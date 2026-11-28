@@ -330,10 +330,68 @@ $malformedPe = New-SyntheticPe -IsPe32Plus $true -Imports @('KERNEL32.dll')
 [BitConverter]::GetBytes([uint32]0x1050).CopyTo($malformedPe, 0x400 + 20 + 16)
 $malformedPath = Join-Path $peDir 'zero-name-rva.dll'
 [System.IO.File]::WriteAllBytes($malformedPath, $malformedPe)
-$threw = $false
-try { Assert-DokanNpKernel32OnlyImports -BinaryPath $malformedPath } catch { $threw = $true }
-if (-not $threw) { throw 'Assert-DokanNpKernel32OnlyImports unexpectedly accepted zero-name-rva descriptor' }
-Write-Output 'build_and_package.ps1 PE import gate unit tests passed.'
+$errMsg = ''
+try { Assert-DokanNpKernel32OnlyImports -BinaryPath $malformedPath } catch { $errMsg = $_.Exception.Message }
+if ($errMsg -notmatch 'zero Name RVA') { throw "Unexpected result for zero-name-rva descriptor: '$errMsg'" }
+
+# Malformed non-terminator delay-load descriptor with zero DllNameRVA must fail closed.
+$malformedDelayPe = New-SyntheticPe -IsPe32Plus $true -Imports @('KERNEL32.dll')
+$optOff64 = 0x84 + 20
+$dirOff64 = $optOff64 + 112
+[BitConverter]::GetBytes([uint32]0x1200).CopyTo($malformedDelayPe, $dirOff64 + (13 * 8))
+[BitConverter]::GetBytes([uint32]1).CopyTo($malformedDelayPe, 0x600)
+$malformedDelayPath = Join-Path $peDir 'zero-delay-name-rva.dll'
+[System.IO.File]::WriteAllBytes($malformedDelayPath, $malformedDelayPe)
+$errMsg = ''
+try { Assert-DokanNpKernel32OnlyImports -BinaryPath $malformedDelayPath } catch { $errMsg = $_.Exception.Message }
+if ($errMsg -notmatch 'zero DllNameRVA') { throw "Unexpected result for zero-delay-name-rva descriptor: '$errMsg'" }
+
+# Truncated Import Directory reaching EOF without null terminator must fail closed.
+$truncImpPe = New-SyntheticPe -IsPe32Plus $true -Imports @('KERNEL32.dll')
+# Point Import Directory RVA near EOF (offset 0xFEC = 4076, room for 1 descriptor = 20 bytes, no terminator).
+[BitConverter]::GetBytes([uint32](0x1000 + (0xFEC - 0x400))).CopyTo($truncImpPe, $dirOff64 + 8)
+[Array]::Copy($truncImpPe, 0x400, $truncImpPe, 0xFEC, 20)
+$truncImpPath = Join-Path $peDir 'truncated-import-dir.dll'
+[System.IO.File]::WriteAllBytes($truncImpPath, $truncImpPe)
+$errMsg = ''
+try { Assert-DokanNpKernel32OnlyImports -BinaryPath $truncImpPath } catch { $errMsg = $_.Exception.Message }
+if ($errMsg -notmatch 'truncated Import Directory') { throw "Unexpected result for truncated import directory: '$errMsg'" }
+
+# Truncated Delay-Load Directory reaching EOF without null terminator must fail closed.
+$truncDelayPe = New-SyntheticPe -IsPe32Plus $true -Imports @('KERNEL32.dll')
+[BitConverter]::GetBytes([uint32](0x1000 + (0xFE0 - 0x400))).CopyTo($truncDelayPe, $dirOff64 + (13 * 8))
+# Valid DllNameRVA pointing to "KERNEL32.dll" at file offset 0x800 (RVA 0x1400) so entry 1 parses and hits EOF.
+[BitConverter]::GetBytes([uint32]0x1400).CopyTo($truncDelayPe, 0xFE0 + 4)
+$truncDelayPath = Join-Path $peDir 'truncated-delay-dir.dll'
+[System.IO.File]::WriteAllBytes($truncDelayPath, $truncDelayPe)
+$errMsg = ''
+try { Assert-DokanNpKernel32OnlyImports -BinaryPath $truncDelayPath } catch { $errMsg = $_.Exception.Message }
+if ($errMsg -notmatch 'truncated Delay-Load Import Directory') { throw "Unexpected result for truncated delay-load directory: '$errMsg'" }
+
+# 2f. build_helper.ps1 Test-DokanStaticCrtImports preserves [string[]] for single-DLL output
+. (Resolve-Path 'scripts/build_helper.ps1').Path
+$fakeBinDir = Join-Path $peDir 'fake_dumpbin'
+New-Item -ItemType Directory -Force -Path $fakeBinDir | Out-Null
+$fakeDumpbin = Join-Path $fakeBinDir 'dumpbin.exe'
+@"
+#!/usr/bin/env bash
+printf '  Section contains the following imports:\n\n    KERNEL32.dll\n      140001000 Import Address Table\n\n  Summary\n'
+"@ | Set-Content -LiteralPath $fakeDumpbin -NoNewline
+chmod +x "$fakeDumpbin"
+$prevPath = $env:PATH
+$env:PATH = "${fakeBinDir}$([System.IO.Path]::PathSeparator)${prevPath}"
+try {
+    $singleDlls = Test-DokanStaticCrtImports -BinaryPath $goodPe64 -Allowlist @('KERNEL32.dll')
+    if (-not ($singleDlls -is [string[]]) -or $singleDlls.Count -ne 1 -or $singleDlls[0] -ne 'KERNEL32.dll') {
+        throw "Test-DokanStaticCrtImports unrolled single-element array: type=$($singleDlls.GetType().FullName)"
+    }
+    $deniedThrew = $false
+    try { [void](Test-DokanStaticCrtImports -BinaryPath $goodPe64 -Allowlist @('ADVAPI32.dll')) } catch { $deniedThrew = $true }
+    if (-not $deniedThrew) { throw 'Test-DokanStaticCrtImports unexpectedly accepted disallowed DLL' }
+} finally {
+    $env:PATH = $prevPath
+}
+Write-Output 'build_and_package.ps1 PE import gate & build_helper.ps1 unit tests passed.'
 
 foreach ($fn in @('Read-GuestLogChunk', 'Open-GuestSession1Process', 'Wait-GuestSession1Task')) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
@@ -574,12 +632,14 @@ VM_TEST_DIR="$WORK_DIR/vm-boot-test"
 MOCK_BIN="$VM_TEST_DIR/bin"
 MOCK_IMG="$VM_TEST_DIR/image"
 MOCK_PAY="$VM_TEST_DIR/payload"
-mkdir -p "$MOCK_BIN" "$MOCK_IMG" "$MOCK_PAY/fstest"
+mkdir -p "$MOCK_BIN" "$MOCK_IMG" "$MOCK_PAY/fstest" "$MOCK_PAY/np/x64" "$MOCK_PAY/np/x86"
 : > "$MOCK_IMG/base.qcow2"
 : > "$MOCK_IMG/id_ed25519"
 : > "$MOCK_PAY/DokanSetup.exe"
 : > "$MOCK_PAY/fsx.exe"
 : > "$MOCK_PAY/fstest/dokan_fstest.exe"
+: > "$MOCK_PAY/np/x64/dokan_np_test.exe"
+: > "$MOCK_PAY/np/x86/dokan_np_test.exe"
 
 cat <<'STUB' > "$MOCK_BIN/lscpu"
 #!/usr/bin/env bash

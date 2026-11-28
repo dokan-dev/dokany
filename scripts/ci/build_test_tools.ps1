@@ -146,9 +146,11 @@ $gflagsExe = Resolve-DokanWindowsTool -ExeName 'gflags.exe' -Candidates @(
 )
 $pageHeapEnabled = $false
 if ($gflagsExe) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
         Write-Host "Enabling PageHeap for dokan_np_unit_test.exe via $gflagsExe..."
-        & $gflagsExe /p /enable dokan_np_unit_test.exe /full | Out-Host
+        & $gflagsExe /p /enable dokan_np_unit_test.exe /full 2>&1 | Out-Host
         if ($LASTEXITCODE -eq 0) {
             $pageHeapEnabled = $true
         } else {
@@ -156,19 +158,38 @@ if ($gflagsExe) {
         }
     } catch {
         Write-Warning "Skipping PageHeap setup: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevPref
     }
 }
+$failedUnitArches = @()
 try {
     foreach ($stageArch in @('x64', 'x86')) {
         $unitExe = $npUnitBinaries[$stageArch]
         $xmlOut = Join-Path $npResultsAbs "dokan_np_unit_test_${stageArch}.xml"
         Write-Host "Running dokan_np_unit_test ($stageArch)..."
-        Exec-External { & $unitExe "--gtest_output=xml:$xmlOut" }
+        try {
+            Exec-External { & $unitExe "--gtest_output=xml:$xmlOut" }
+        } catch {
+            Write-Host "ERROR: dokan_np_unit_test ($stageArch) failed: $($_.Exception.Message)" -ForegroundColor Red
+            $failedUnitArches += $stageArch
+        }
     }
 } finally {
     if ($pageHeapEnabled -and $gflagsExe) {
-        & $gflagsExe /p /disable dokan_np_unit_test.exe | Out-Null
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $gflagsExe /p /disable dokan_np_unit_test.exe 2>&1 | Out-Null
+        } catch {
+            Write-Warning "Failed to disable PageHeap for dokan_np_unit_test.exe: $($_.Exception.Message)"
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
     }
+}
+if ($failedUnitArches.Count -gt 0) {
+    throw "dokan_np_unit_test failed for architecture(s): $($failedUnitArches -join ', ')"
 }
 
 # 2. fsx.exe, so the test VMs do not need Visual Studio.

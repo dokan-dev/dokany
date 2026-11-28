@@ -73,8 +73,9 @@ DWORD DokanNpTableFromMountPointInfo(const DOKAN_MOUNT_POINT_INFO *Entries,
 
   for (ULONG i = 0; i < EntryCount; ++i) {
     const DOKAN_MOUNT_POINT_INFO *entry = &Entries[i];
-    // For elevated/admin callers FSCTL_EVENT_MOUNTPOINT_LIST returns entries
-    // from all sessions; keep only mounts visible in the caller's session.
+    // For callers holding SeImpersonatePrivilege, FSCTL_EVENT_MOUNTPOINT_LIST
+    // returns entries from all sessions; keep only mounts visible in the
+    // caller's session.
     if (entry->SessionId != DOKAN_NP_GLOBAL_SESSION &&
         entry->SessionId != CurrentSessionId) {
       continue;
@@ -131,6 +132,60 @@ static DWORD NpEmptyTable(DOKAN_NP_MOUNT_TABLE **Table) {
   return WN_SUCCESS;
 }
 
+static BOOL NpParseMountDriveLetter(const WCHAR *MountPoint, SIZE_T Length,
+                                    WCHAR *DriveLetter) {
+  if (!NpHasDosDevicesPrefix(MountPoint, Length)) {
+    return FALSE;
+  }
+  const WCHAR *rest = MountPoint + DOKAN_NP_DOS_DEVICES_PREFIX_LENGTH;
+  SIZE_T restLength = Length - DOKAN_NP_DOS_DEVICES_PREFIX_LENGTH;
+  if (restLength == 2 && rest[1] == L':' && NpIsAsciiLetter(rest[0])) {
+    *DriveLetter = NpToUpperAscii(rest[0]);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+// Verifies that a drive-letter mount actually resolves to Entry->DeviceName in
+// the caller's DosDevices namespace, preventing UAC split-token visibility
+// leaks across logon sessions in the same TS session and resolving local vs.
+// global drive-letter shadowing.
+static BOOL NpIsDriveMountVisibleToCaller(const DOKAN_MOUNT_POINT_INFO *Entry,
+                                          ULONG CurrentSessionId) {
+  if (Entry->SessionId != DOKAN_NP_GLOBAL_SESSION &&
+      Entry->SessionId != CurrentSessionId) {
+    return FALSE;
+  }
+  if (Entry->Type != FILE_DEVICE_NETWORK_FILE_SYSTEM) {
+    return FALSE;
+  }
+  SIZE_T mountLength =
+      NpBoundedLength(Entry->MountPoint, ARRAYSIZE(Entry->MountPoint));
+  WCHAR driveLetter = 0;
+  if (!NpParseMountDriveLetter(Entry->MountPoint, mountLength, &driveLetter)) {
+    return TRUE;
+  }
+  SIZE_T deviceLength =
+      NpBoundedLength(Entry->DeviceName, ARRAYSIZE(Entry->DeviceName));
+  if (deviceLength == 0) {
+    return TRUE;
+  }
+  WCHAR driveName[3] = {driveLetter, L':', L'\0'};
+  WCHAR target[256];
+  ZeroMemory(target, sizeof(target));
+  DWORD targetChars = QueryDosDeviceW(driveName, target, ARRAYSIZE(target));
+  if (targetChars == 0) {
+    return FALSE;
+  }
+  SIZE_T limit =
+      targetChars < ARRAYSIZE(target) ? targetChars : ARRAYSIZE(target);
+  SIZE_T firstLength = NpBoundedLength(target, limit);
+  return firstLength == deviceLength &&
+         CompareStringOrdinal(target, (int)firstLength, Entry->DeviceName,
+                              (int)deviceLength,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+}
+
 static HANDLE NpOpenControlDevice(void) {
   // All the control codes used here are FILE_ANY_ACCESS.
   return CreateFileW(DOKAN_NP_GLOBAL_DEVICE_NAME, 0,
@@ -180,12 +235,25 @@ static DWORD NpLiveQueryMounts(PVOID Context, DOKAN_NP_MOUNT_TABLE **Table) {
   }
   CloseHandle(device);
 
+  if (returned % sizeof(DOKAN_MOUNT_POINT_INFO) != 0) {
+    HeapFree(GetProcessHeap(), 0, entries);
+    return NpEmptyTable(Table);
+  }
   ULONG count = (ULONG)(returned / sizeof(DOKAN_MOUNT_POINT_INFO));
   if (count > capacity) {
     count = capacity;
   }
+  ULONG visibleCount = 0;
+  for (ULONG i = 0; i < count; ++i) {
+    if (NpIsDriveMountVisibleToCaller(&entries[i], sessionId)) {
+      if (visibleCount != i) {
+        entries[visibleCount] = entries[i];
+      }
+      ++visibleCount;
+    }
+  }
   DWORD error =
-      DokanNpTableFromMountPointInfo(entries, count, sessionId, Table);
+      DokanNpTableFromMountPointInfo(entries, visibleCount, sessionId, Table);
   HeapFree(GetProcessHeap(), 0, entries);
   if (error == ERROR_NOT_ENOUGH_MEMORY) {
     return WN_OUT_OF_MEMORY;
@@ -218,7 +286,7 @@ static DWORD NpLiveCancelMount(PVOID Context, const DOKAN_NP_MOUNT *Mount,
   }
   request->MaximumLength = (USHORT)(MAX_PATH * sizeof(WCHAR));
   request->Length = (USHORT)(keyLength * sizeof(WCHAR));
-  CopyMemory(request->Buffer, Mount->TransportKey, keyLength * sizeof(WCHAR));
+  NpCopyChars(request->Buffer, Mount->TransportKey, keyLength);
 
   DWORD status = WN_NOT_CONNECTED;
   HANDLE device = NpOpenControlDevice();

@@ -259,7 +259,9 @@ int RunProbeMode() {
     WCHAR remote[512]{};
     DWORD len = 512;
     conn_err = ::WNetGetConnectionW(cfg.probe_drive.c_str(), remote, &len);
-    if (conn_err == NO_ERROR) {
+    if (conn_err == NO_ERROR &&
+        (cfg.probe_unc.empty() ||
+         _wcsicmp(remote, cfg.probe_unc.c_str()) == 0)) {
       conn_visible = true;
     }
   }
@@ -281,8 +283,11 @@ int RunProbeMode() {
     }
   }
 
-  const bool visible = conn_visible || enum_visible;
-  const bool matched = (visible == cfg.probe_expect_visible);
+  const bool matched =
+      cfg.probe_expect_visible
+          ? (conn_visible && enum_visible && open_err == NO_ERROR)
+          : (!conn_visible && !enum_visible &&
+             conn_err == ERROR_NOT_CONNECTED && open_err == NO_ERROR);
 
   std::ostringstream report;
   report << "session=" << session_id << " conn_visible=" << conn_visible

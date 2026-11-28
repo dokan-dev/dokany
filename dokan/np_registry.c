@@ -40,6 +40,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_NP_HWORDER_KEY                                                   \
   L"System\\CurrentControlSet\\Control\\NetworkProvider\\HwOrder"
 #define DOKAN_NP_ORDER_VALUE L"ProviderOrder"
+// Legacy Dokan 2.x claims every UNC path in NPGetResourceInformation, so
+// Dokan3 must precede Dokan2 when both are installed side by side.
+#define DOKAN_NP_LEGACY_V2_NAME L"Dokan2"
 
 // Largest ProviderOrder value accepted, in bytes and WCHARs.
 #define DOKAN_NP_MAX_ORDER_BYTES (1024 * 1024)
@@ -114,13 +117,19 @@ VOID DokanProviderOrderFree(LPWSTR Order) {
   }
 }
 
-DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder) {
+DWORD DokanProviderOrderAddBefore(LPCWSTR Order, LPCWSTR Provider,
+                                  LPCWSTR BeforeProvider, LPWSTR *NewOrder) {
   SIZE_T providerLength = 0;
+  SIZE_T beforeLength = 0;
   if (NewOrder == NULL) {
     return ERROR_INVALID_PARAMETER;
   }
   *NewOrder = NULL;
   if (!NpRegIsValidProvider(Provider, &providerLength)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (BeforeProvider != NULL &&
+      !NpRegIsValidProvider(BeforeProvider, &beforeLength)) {
     return ERROR_INVALID_PARAMETER;
   }
   if (Order == NULL) {
@@ -131,15 +140,42 @@ DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder) {
     return ERROR_INVALID_DATA;
   }
 
+  BOOL hasInsert = FALSE;
+  SIZE_T insertAt = 0;
   SIZE_T start = 0;
   for (SIZE_T i = 0; i <= orderLength; ++i) {
     if (i == orderLength || Order[i] == L',') {
-      if (NpRegTokenEquals(Order + start, i - start, Provider,
+      SIZE_T tokenLength = i - start;
+      if (NpRegTokenEquals(Order + start, tokenLength, Provider,
                            providerLength)) {
         return ERROR_SUCCESS;
       }
+      if (!hasInsert && BeforeProvider != NULL &&
+          NpRegTokenEquals(Order + start, tokenLength, BeforeProvider,
+                           beforeLength)) {
+        hasInsert = TRUE;
+        insertAt = start;
+      }
       start = i + 1;
     }
+  }
+
+  if (hasInsert) {
+    if (orderLength + providerLength + 1 > DOKAN_NP_MAX_ORDER_CHARS) {
+      return ERROR_INVALID_DATA;
+    }
+    LPWSTR result = NpRegAllocString(orderLength + providerLength + 1);
+    if (result == NULL) {
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    SIZE_T position = 0;
+    NpRegAppend(result, &position, Order, insertAt);
+    NpRegAppend(result, &position, Provider, providerLength);
+    NpRegAppend(result, &position, L",", 1);
+    NpRegAppend(result, &position, Order + insertAt, orderLength - insertAt);
+    result[position] = L'\0';
+    *NewOrder = result;
+    return ERROR_SUCCESS;
   }
 
   // Drop trailing separators and blanks so that no empty token is created.
@@ -148,7 +184,11 @@ DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder) {
          (Order[keep - 1] == L',' || NpRegIsBlank(Order[keep - 1]))) {
     --keep;
   }
-  LPWSTR result = NpRegAllocString(keep + 1 + providerLength);
+  SIZE_T newLength = keep + (keep > 0 ? 1 : 0) + providerLength;
+  if (newLength > DOKAN_NP_MAX_ORDER_CHARS) {
+    return ERROR_INVALID_DATA;
+  }
+  LPWSTR result = NpRegAllocString(newLength);
   if (result == NULL) {
     return ERROR_NOT_ENOUGH_MEMORY;
   }
@@ -161,6 +201,10 @@ DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder) {
   result[position] = L'\0';
   *NewOrder = result;
   return ERROR_SUCCESS;
+}
+
+DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder) {
+  return DokanProviderOrderAddBefore(Order, Provider, NULL, NewOrder);
 }
 
 DWORD DokanProviderOrderRemove(LPCWSTR Order, LPCWSTR Provider,
@@ -274,58 +318,51 @@ static DWORD NpRegSetString(HKEY Key, LPCWSTR Name, DWORD Type, LPCWSTR Value) {
                         (DWORD)((length + 1) * sizeof(WCHAR)));
 }
 
-typedef struct _NP_ORDER_PLAN {
-  HKEY Key;
-  LPWSTR NewOrder;
-  DWORD Type;
-} NP_ORDER_PLAN;
-
-static VOID NpOrderPlanClose(NP_ORDER_PLAN *Plan) {
-  DokanProviderOrderFree(Plan->NewOrder);
-  Plan->NewOrder = NULL;
-  if (Plan->Key != NULL) {
-    RegCloseKey(Plan->Key);
-    Plan->Key = NULL;
+// Updates an existing HwOrder\ProviderOrder string value on a best-effort
+// basis. Never creates a missing HwOrder value and never blocks install or
+// uninstall when HwOrder is absent or malformed.
+static VOID NpUpdateOptionalHwOrder(HKEY Root, BOOL Add) {
+  HKEY hwKey = NULL;
+  if (RegOpenKeyExW(Root, DOKAN_NP_HWORDER_KEY, 0,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE, &hwKey) != ERROR_SUCCESS) {
+    return;
   }
+  LPWSTR order = NULL;
+  DWORD type = REG_SZ;
+  if (NpRegReadOrder(hwKey, &order, &type) == ERROR_SUCCESS) {
+    LPWSTR newOrder = NULL;
+    DWORD error =
+        Add ? DokanProviderOrderAddBefore(order, DOKAN_NP_NAME,
+                                          DOKAN_NP_LEGACY_V2_NAME, &newOrder)
+            : DokanProviderOrderRemove(order, DOKAN_NP_NAME, &newOrder);
+    if (error == ERROR_SUCCESS && newOrder != NULL) {
+      (void)NpRegSetString(hwKey, DOKAN_NP_ORDER_VALUE, type, newOrder);
+    }
+    DokanProviderOrderFree(newOrder);
+    DokanProviderOrderFree(order);
+  }
+  RegCloseKey(hwKey);
 }
 
-static DWORD NpOrderPlanPrepare(HKEY Root, LPCWSTR SubKey, BOOL Add,
-                                BOOL KeyRequired, NP_ORDER_PLAN *Plan) {
-  ZeroMemory(Plan, sizeof(*Plan));
-  Plan->Type = REG_SZ;
-  DWORD error = RegOpenKeyExW(Root, SubKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
-                              &Plan->Key);
-  if (error == ERROR_FILE_NOT_FOUND && !KeyRequired) {
-    return ERROR_SUCCESS;
-  }
-  if (error != ERROR_SUCCESS) {
-    return error;
-  }
-
+static DWORD NpComputeInstallOrder(HKEY OrderKey, LPWSTR *NewOrder,
+                                   DWORD *Type) {
+  *NewOrder = NULL;
+  DWORD type = REG_SZ;
   LPWSTR order = NULL;
-  error = NpRegReadOrder(Plan->Key, &order, &Plan->Type);
+  DWORD error = NpRegReadOrder(OrderKey, &order, &type);
   if (error == ERROR_FILE_NOT_FOUND) {
-    // A missing list is an empty list.
+    // A missing ProviderOrder value under Order is treated as an empty list.
     error = ERROR_SUCCESS;
   }
   if (error == ERROR_SUCCESS) {
-    error =
-        Add ? DokanProviderOrderAdd(order, DOKAN_NP_NAME, &Plan->NewOrder)
-            : DokanProviderOrderRemove(order, DOKAN_NP_NAME, &Plan->NewOrder);
+    error = DokanProviderOrderAddBefore(order, DOKAN_NP_NAME,
+                                        DOKAN_NP_LEGACY_V2_NAME, NewOrder);
+  }
+  if (Type != NULL) {
+    *Type = type;
   }
   DokanProviderOrderFree(order);
-  if (error != ERROR_SUCCESS) {
-    NpOrderPlanClose(Plan);
-  }
   return error;
-}
-
-static DWORD NpOrderPlanCommit(const NP_ORDER_PLAN *Plan) {
-  if (Plan->Key == NULL || Plan->NewOrder == NULL) {
-    return ERROR_SUCCESS;
-  }
-  return NpRegSetString(Plan->Key, DOKAN_NP_ORDER_VALUE, Plan->Type,
-                        Plan->NewOrder);
 }
 
 DWORD DokanNetworkProviderInstallAt(HKEY Root) {
@@ -333,20 +370,20 @@ DWORD DokanNetworkProviderInstallAt(HKEY Root) {
     return ERROR_INVALID_HANDLE;
   }
 
-  // Validate both Order and HwOrder before mutating any key so a malformed
-  // value in either list leaves the registry untouched.
-  NP_ORDER_PLAN orderPlan;
-  NP_ORDER_PLAN hwOrderPlan;
-  ZeroMemory(&hwOrderPlan, sizeof(hwOrderPlan));
-  DWORD error = NpOrderPlanPrepare(Root, DOKAN_NP_ORDER_KEY, /*Add=*/TRUE,
-                                   /*KeyRequired=*/TRUE, &orderPlan);
-  if (error == ERROR_SUCCESS) {
-    error = NpOrderPlanPrepare(Root, DOKAN_NP_HWORDER_KEY, /*Add=*/TRUE,
-                               /*KeyRequired=*/FALSE, &hwOrderPlan);
-  }
+  // Validate the primary Order list before mutating any key so a missing or
+  // malformed Order value leaves the registry untouched.
+  HKEY orderKey = NULL;
+  DWORD error = RegOpenKeyExW(Root, DOKAN_NP_ORDER_KEY, 0,
+                              KEY_QUERY_VALUE | KEY_SET_VALUE, &orderKey);
   if (error != ERROR_SUCCESS) {
-    NpOrderPlanClose(&hwOrderPlan);
-    NpOrderPlanClose(&orderPlan);
+    return error;
+  }
+
+  LPWSTR probeOrder = NULL;
+  error = NpComputeInstallOrder(orderKey, &probeOrder, NULL);
+  DokanProviderOrderFree(probeOrder);
+  if (error != ERROR_SUCCESS) {
+    RegCloseKey(orderKey);
     return error;
   }
 
@@ -372,16 +409,23 @@ DWORD DokanNetworkProviderInstallAt(HKEY Root) {
     RegCloseKey(key);
   }
 
-  // The provider key exists before MPR can see the name in the order lists.
+  // Re-read and update Order only after the provider key exists so MPR never
+  // sees Dokan3 before its metadata is written, while minimizing the read/write
+  // race window.
   if (error == ERROR_SUCCESS) {
-    error = NpOrderPlanCommit(&orderPlan);
+    LPWSTR newOrder = NULL;
+    DWORD type = REG_SZ;
+    error = NpComputeInstallOrder(orderKey, &newOrder, &type);
+    if (error == ERROR_SUCCESS && newOrder != NULL) {
+      error = NpRegSetString(orderKey, DOKAN_NP_ORDER_VALUE, type, newOrder);
+    }
+    DokanProviderOrderFree(newOrder);
   }
-  if (error == ERROR_SUCCESS) {
-    error = NpOrderPlanCommit(&hwOrderPlan);
-  }
+  RegCloseKey(orderKey);
 
-  NpOrderPlanClose(&hwOrderPlan);
-  NpOrderPlanClose(&orderPlan);
+  if (error == ERROR_SUCCESS) {
+    NpUpdateOptionalHwOrder(Root, /*Add=*/TRUE);
+  }
   return error;
 }
 
@@ -390,32 +434,44 @@ DWORD DokanNetworkProviderUninstallAt(HKEY Root) {
     return ERROR_INVALID_HANDLE;
   }
 
-  // The name leaves the primary Order list before the provider key goes away.
-  // A corrupt optional HwOrder value is still reported, without blocking
-  // cleanup of the primary Order list and NetworkProvider key.
-  NP_ORDER_PLAN orderPlan;
-  DWORD error = NpOrderPlanPrepare(Root, DOKAN_NP_ORDER_KEY, /*Add=*/FALSE,
-                                   /*KeyRequired=*/FALSE, &orderPlan);
-  if (error != ERROR_SUCCESS) {
-    return error;
-  }
-
-  NP_ORDER_PLAN hwOrderPlan;
-  DWORD hwError = NpOrderPlanPrepare(Root, DOKAN_NP_HWORDER_KEY, /*Add=*/FALSE,
-                                     /*KeyRequired=*/FALSE, &hwOrderPlan);
-
-  error = NpOrderPlanCommit(&orderPlan);
-  if (error == ERROR_SUCCESS && hwError == ERROR_SUCCESS) {
-    hwError = NpOrderPlanCommit(&hwOrderPlan);
-  }
-  if (error == ERROR_SUCCESS) {
-    DWORD deleteError = RegDeleteKeyW(Root, DOKAN_NP_PROVIDER_KEY);
-    if (deleteError != ERROR_SUCCESS && deleteError != ERROR_FILE_NOT_FOUND) {
-      error = deleteError;
+  // Remove Dokan3 from Order before deleting the provider key. If a foreign
+  // ProviderOrder value is missing or malformed, leave it untouched and finish
+  // removing Dokan's own key so MSI uninstall cannot become trapped.
+  DWORD orderError = ERROR_SUCCESS;
+  HKEY orderKey = NULL;
+  DWORD openError = RegOpenKeyExW(Root, DOKAN_NP_ORDER_KEY, 0,
+                                  KEY_QUERY_VALUE | KEY_SET_VALUE, &orderKey);
+  if (openError == ERROR_SUCCESS) {
+    LPWSTR order = NULL;
+    DWORD type = REG_SZ;
+    DWORD readError = NpRegReadOrder(orderKey, &order, &type);
+    if (readError == ERROR_SUCCESS) {
+      LPWSTR newOrder = NULL;
+      DWORD removeError =
+          DokanProviderOrderRemove(order, DOKAN_NP_NAME, &newOrder);
+      if (removeError == ERROR_SUCCESS && newOrder != NULL) {
+        orderError =
+            NpRegSetString(orderKey, DOKAN_NP_ORDER_VALUE, type, newOrder);
+      } else if (removeError != ERROR_SUCCESS) {
+        orderError = removeError;
+      }
+      DokanProviderOrderFree(newOrder);
+      DokanProviderOrderFree(order);
+    } else if (readError != ERROR_FILE_NOT_FOUND &&
+               readError != ERROR_INVALID_DATATYPE &&
+               readError != ERROR_INVALID_DATA) {
+      orderError = readError;
     }
+    RegCloseKey(orderKey);
+  } else if (openError != ERROR_FILE_NOT_FOUND) {
+    orderError = openError;
   }
 
-  NpOrderPlanClose(&hwOrderPlan);
-  NpOrderPlanClose(&orderPlan);
-  return error != ERROR_SUCCESS ? error : hwError;
+  NpUpdateOptionalHwOrder(Root, /*Add=*/FALSE);
+
+  DWORD deleteError = RegDeleteKeyW(Root, DOKAN_NP_PROVIDER_KEY);
+  if (deleteError == ERROR_FILE_NOT_FOUND) {
+    deleteError = ERROR_SUCCESS;
+  }
+  return orderError != ERROR_SUCCESS ? orderError : deleteError;
 }

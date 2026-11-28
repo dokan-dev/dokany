@@ -162,7 +162,7 @@ std::wstring GetSelfExePath() {
   return (len > 0 && len < MAX_PATH) ? std::wstring(buf, len) : L"";
 }
 
-std::wstring GetSharedProbeDir() {
+bool CreateSharedProbeDir(std::wstring *probe_dir_out, std::wstring *diag_out) {
   WCHAR public_dir[MAX_PATH]{};
   DWORD len = ::GetEnvironmentVariableW(L"PUBLIC", public_dir, MAX_PATH);
   std::wstring base = (len > 0 && len < MAX_PATH)
@@ -170,14 +170,25 @@ std::wstring GetSharedProbeDir() {
                           : L"C:\\Users\\Public";
   const std::wstring probe_dir =
       base + L"\\DokanNpProbe_" + std::to_wstring(::GetCurrentProcessId());
-  ::CreateDirectoryW(probe_dir.c_str(), nullptr);
-  DWORD code = 0;
+  if (!::CreateDirectoryW(probe_dir.c_str(), nullptr) &&
+      ::GetLastError() != ERROR_ALREADY_EXISTS) {
+    *diag_out = L"CreateDirectoryW(" + probe_dir + L") failed: " +
+                FormatWin32Error(::GetLastError());
+    return false;
+  }
+  DWORD code = 1;
   std::wstring out;
   // Ensure non-admin secondary user probes can write output files here.
-  RunProcessCapture(L"icacls.exe \"" + probe_dir +
-                        L"\" /grant *S-1-5-32-545:(OI)(CI)F",
-                    10000, &code, &out);
-  return probe_dir;
+  if (!RunProcessCapture(L"icacls.exe \"" + probe_dir +
+                             L"\" /grant *S-1-5-32-545:(OI)(CI)F",
+                         10000, &code, &out) ||
+      code != 0) {
+    DeleteDirectoryRecursive(probe_dir);
+    *diag_out = L"icacls.exe failed (" + std::to_wstring(code) + L"): " + out;
+    return false;
+  }
+  *probe_dir_out = probe_dir;
+  return true;
 }
 
 bool RunScheduledProbeTask(const std::wstring &task_name,
@@ -194,7 +205,7 @@ bool RunScheduledProbeTask(const std::wstring &task_name,
   // Escape inner quotes so schtasks /Create /TR "..." preserves them cleanly.
   std::wostringstream tr;
   tr << L"\\\"" << exe << L"\\\" --probe_mode --probe_drive=" << drive_name
-     << L" --probe_unc=" << unc_name << L" --probe_expect_visible="
+     << L" --probe_unc=\\\"" << unc_name << L"\\\" --probe_expect_visible="
      << (expect_visible ? L"1" : L"0") << L" --probe_out=\\\"" << out_path
      << L"\\\"";
 
@@ -249,7 +260,8 @@ bool RunScheduledProbeTask(const std::wstring &task_name,
       ::DeleteFileW(out_path.c_str());
       const std::string text(buf, read_bytes);
       *diag_out = Utf8ToWide(text);
-      return text.find("matched=1") != std::string::npos;
+      return text.find("session=0 ") != std::string::npos &&
+             text.find("matched=1") != std::string::npos;
     }
     ::Sleep(150);
   }
@@ -309,7 +321,10 @@ TEST(SessionIsolationTest,
         static_cast<DWORD>(NO_ERROR));
   }
 
-  const std::wstring probe_dir = GetSharedProbeDir();
+  std::wstring probe_dir;
+  std::wstring dir_diag;
+  ASSERT_TRUE(CreateSharedProbeDir(&probe_dir, &dir_diag))
+      << WideToUtf8(dir_diag);
   struct ProbeDirGuard {
     std::wstring dir;
     ~ProbeDirGuard() { DeleteDirectoryRecursive(dir); }

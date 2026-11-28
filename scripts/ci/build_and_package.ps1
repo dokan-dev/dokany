@@ -10,7 +10,8 @@
     - Stages:
         * $ReleaseDir: DokanSetup-<version>.exe, dokan-<version>.zip
         * $PayloadDir: what the VM test jobs need (DokanSetup.exe, dokan3.sys and dokan3.pdb for crash analysis)
-    The test tools (dokan_fstest.exe, fsx.exe) are built in parallel by build_test_tools.ps1.
+    - Verifies dokannp3.dll (Win32/x64/ARM64) imports only KERNEL32.dll with zero delay-load imports.
+    The test tools (dokan_fstest.exe, dokan_np_unit_test.exe, dokan_np_test.exe, fsx.exe) are built in parallel by build_test_tools.ps1.
 #>
 param(
     [ValidateSet('Release', 'Debug')]
@@ -128,11 +129,15 @@ function Get-DokanPEImportedDlls {
             if ($impOff -lt 0) {
                 throw "$BinaryPath has invalid Import Directory RVA."
             }
+            $sawImpTerminator = $false
             while ($impOff + 20 -le $bytes.Length) {
                 $origFirstThunk = [BitConverter]::ToUInt32($bytes, $impOff)
+                $timeDateStamp = [BitConverter]::ToUInt32($bytes, $impOff + 4)
+                $forwarderChain = [BitConverter]::ToUInt32($bytes, $impOff + 8)
                 $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
                 $firstThunk = [BitConverter]::ToUInt32($bytes, $impOff + 16)
-                if ($origFirstThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+                if ($origFirstThunk -eq 0 -and $timeDateStamp -eq 0 -and $forwarderChain -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+                    $sawImpTerminator = $true
                     break
                 }
                 if ($nameRva -eq 0) {
@@ -141,6 +146,9 @@ function Get-DokanPEImportedDlls {
                 $dllName = Read-PeAsciiStringAtRva -Rva $nameRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
                 $imports.Add($dllName)
                 $impOff += 20
+            }
+            if (-not $sawImpTerminator) {
+                throw "$BinaryPath has truncated Import Directory (missing null terminator)."
             }
         }
     }
@@ -153,14 +161,30 @@ function Get-DokanPEImportedDlls {
             if ($delayOff -lt 0) {
                 throw "$BinaryPath has invalid Delay-Load Import Directory RVA."
             }
+            $sawDelayTerminator = $false
             while ($delayOff + 32 -le $bytes.Length) {
+                $attrs = [BitConverter]::ToUInt32($bytes, $delayOff)
                 $dllNameRva = [BitConverter]::ToUInt32($bytes, $delayOff + 4)
-                if ($dllNameRva -eq 0) {
+                $modHandleRva = [BitConverter]::ToUInt32($bytes, $delayOff + 8)
+                $iatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 12)
+                $intRva = [BitConverter]::ToUInt32($bytes, $delayOff + 16)
+                $boundIatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 20)
+                $unloadIatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 24)
+                $delayStamp = [BitConverter]::ToUInt32($bytes, $delayOff + 28)
+                if ($attrs -eq 0 -and $dllNameRva -eq 0 -and $modHandleRva -eq 0 -and $iatRva -eq 0 -and
+                    $intRva -eq 0 -and $boundIatRva -eq 0 -and $unloadIatRva -eq 0 -and $delayStamp -eq 0) {
+                    $sawDelayTerminator = $true
                     break
+                }
+                if ($dllNameRva -eq 0) {
+                    throw "$BinaryPath has malformed Delay-Load Import Descriptor with zero DllNameRVA."
                 }
                 $dllName = Read-PeAsciiStringAtRva -Rva $dllNameRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
                 $delayImports.Add($dllName)
                 $delayOff += 32
+            }
+            if (-not $sawDelayTerminator) {
+                throw "$BinaryPath has truncated Delay-Load Import Directory (missing null terminator)."
             }
         }
     }

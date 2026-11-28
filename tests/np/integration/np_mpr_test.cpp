@@ -166,18 +166,24 @@ void VerifyEnumeration(const std::wstring &srv_a, const std::wstring &srv_b,
   EXPECT_TRUE(HasRemote(srv_a_shares, m2.unc_name()));
   EXPECT_FALSE(HasRemote(srv_a_shares, m3.unc_name()));
 
-  // Negative check #952: unrelated nonexistent server MUST NOT return Dokan
-  // shares!
-  WCHAR bogus_srv[] = L"\\\\unrelated_nonexistent_server_952\\share";
-  NETRESOURCEW nr_bogus{};
-  nr_bogus.dwScope = RESOURCE_GLOBALNET;
-  nr_bogus.dwType = RESOURCETYPE_ANY;
-  nr_bogus.lpRemoteName = bogus_srv;
-  std::vector<EnumEntry> bogus_out;
-  const DWORD bogus_err =
-      EnumWNet(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, &nr_bogus, &bogus_out);
-  EXPECT_NE(bogus_err, static_cast<DWORD>(NO_ERROR));
-  EXPECT_TRUE(bogus_out.empty());
+  // Negative check #952: unrelated nonexistent server and share routed
+  // directly to Dokan3 MUST NOT return Dokan shares!
+  for (std::wstring bogus_target :
+       {std::wstring(L"\\\\unrelated_nonexistent_server_952"),
+        std::wstring(L"\\\\unrelated_nonexistent_server_952\\share")}) {
+    NETRESOURCEW nr_bogus{};
+    nr_bogus.dwScope = RESOURCE_GLOBALNET;
+    nr_bogus.dwType = RESOURCETYPE_ANY;
+    nr_bogus.dwUsage = RESOURCEUSAGE_CONTAINER;
+    nr_bogus.lpRemoteName = bogus_target.data();
+    nr_bogus.lpProvider = prov_name;
+    std::vector<EnumEntry> bogus_out;
+    const DWORD bogus_err = EnumWNet(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0,
+                                     &nr_bogus, &bogus_out);
+    EXPECT_NE(bogus_err, static_cast<DWORD>(NO_ERROR))
+        << WideToUtf8(bogus_target);
+    EXPECT_TRUE(bogus_out.empty()) << WideToUtf8(bogus_target);
+  }
 
   // RESOURCE_CONTEXT sees Dokan servers.
   std::vector<EnumEntry> ctx_entries;
@@ -189,6 +195,7 @@ void VerifyEnumeration(const std::wstring &srv_a, const std::wstring &srv_b,
 }
 
 void VerifyResourceInfoAndParent(const std::wstring &srv_a,
+                                 const std::wstring &expected_share,
                                  const MirrorMount &m1) {
   std::vector<uint8_t> buf(2048);
   DWORD sz = static_cast<DWORD>(buf.size());
@@ -255,10 +262,12 @@ void VerifyResourceInfoAndParent(const std::wstring &srv_a,
   ASSERT_EQ(CallWNetFormatNetworkNameW(prov_name, share_unc.data(), fmt,
                                        &fmt_len, WNFMT_INENUM, 80),
             static_cast<DWORD>(NO_ERROR));
-  EXPECT_STREQ(fmt, L"share1");
+  EXPECT_STREQ(fmt, expected_share.c_str());
 }
 
 void VerifyAddConnection(const MirrorMount &m1) {
+  WCHAR prov_name[64]{};
+  wcscpy_s(prov_name, DOKAN_NP_NAME);
   std::wstring remote = m1.unc_name();
   NETRESOURCEW nr{};
   nr.dwType = RESOURCETYPE_DISK;
@@ -273,10 +282,21 @@ void VerifyAddConnection(const MirrorMount &m1) {
   EXPECT_EQ(::WNetAddConnection2W(&nr, nullptr, nullptr, 0),
             static_cast<DWORD>(ERROR_ALREADY_ASSIGNED));
 
-  // Unowned UNC rejected.
+  // Free drive letter alias is not supported in PR 1 -> ERROR_NOT_SUPPORTED.
+  const WCHAR free_letter = AllocateFreeDriveLetter();
+  ASSERT_NE(free_letter, 0);
+  std::wstring free_local = std::wstring(1, free_letter) + L":";
+  nr.lpLocalName = free_local.data();
+  nr.lpProvider = prov_name;
+  EXPECT_EQ(::WNetAddConnection2W(&nr, nullptr, nullptr, 0),
+            static_cast<DWORD>(ERROR_NOT_SUPPORTED));
+  ReleaseDriveLetter(free_letter);
+
+  // Unowned UNC rejected when routed directly to Dokan3.
   WCHAR bad_remote[] = L"\\\\unrelated_nonexistent_server_952\\share";
   nr.lpLocalName = nullptr;
   nr.lpRemoteName = bad_remote;
+  nr.lpProvider = prov_name;
   EXPECT_NE(::WNetAddConnection2W(&nr, nullptr, nullptr, 0),
             static_cast<DWORD>(NO_ERROR));
 }
@@ -335,9 +355,18 @@ void VerifyCancelConnection(const std::wstring &srv_a, MirrorMount &m1,
             0);
   EXPECT_NE(_wcsicmp(remaining[0].remote_name.c_str(), m1_unc.c_str()), 0);
 
-  // Cancel by UNC name on a cancelable mount (m3).
+  // Canceling a drive-letter mount by UNC name must return ERROR_NOT_CONNECTED
+  // and leave the drive-letter mount intact (matching WNetCancelConnection2
+  // semantics for deviceless vs. drive connections).
   const std::wstring m3_drv = m3.drive_name();
-  ASSERT_EQ(::WNetCancelConnection2W(m3.unc_name().c_str(), 0, FALSE),
+  EXPECT_EQ(::WNetCancelConnection2W(m3.unc_name().c_str(), 0, TRUE),
+            static_cast<DWORD>(ERROR_NOT_CONNECTED));
+  len = 256;
+  EXPECT_EQ(::WNetGetConnectionW(m3_drv.c_str(), buf, &len),
+            static_cast<DWORD>(NO_ERROR));
+
+  // Canceling m3 by its drive letter unmounts it cleanly.
+  ASSERT_EQ(::WNetCancelConnection2W(m3_drv.c_str(), 0, FALSE),
             static_cast<DWORD>(NO_ERROR));
   EXPECT_TRUE(m3.WaitForExit(10000));
   len = 256;
@@ -348,12 +377,13 @@ void VerifyCancelConnection(const std::wstring &srv_a, MirrorMount &m1,
 TEST(MprApiTest, EndToEndWNetApisAndUnmountBehavior) {
   const std::wstring srv_a = L"dokantest_a";
   const std::wstring srv_b = L"dokantest_b";
+  const std::wstring share1 = L"share1";
 
   MirrorMount m1;
   MirrorMount m2;
   MirrorMount m3;
   std::wstring err;
-  ASSERT_TRUE(m1.Start(srv_a, L"share1", /*enable_network_unmount=*/true,
+  ASSERT_TRUE(m1.Start(srv_a, share1, /*enable_network_unmount=*/true,
                        /*current_session_only=*/false, &err))
       << WideToUtf8(err);
   ASSERT_TRUE(m2.Start(srv_a, L"share2", /*enable_network_unmount=*/false,
@@ -363,13 +393,13 @@ TEST(MprApiTest, EndToEndWNetApisAndUnmountBehavior) {
                        /*current_session_only=*/false, &err))
       << WideToUtf8(err);
 
-  VerifyGetConnection(m1);
-  VerifyGetUniversalName(m1);
-  VerifyEnumeration(srv_a, srv_b, m1, m2, m3);
-  VerifyResourceInfoAndParent(srv_a, m1);
-  VerifyAddConnection(m1);
-  VerifyNetUse(m1);
-  VerifyCancelConnection(srv_a, m1, m2, m3);
+  ASSERT_NO_FATAL_FAILURE(VerifyGetConnection(m1));
+  ASSERT_NO_FATAL_FAILURE(VerifyGetUniversalName(m1));
+  ASSERT_NO_FATAL_FAILURE(VerifyEnumeration(srv_a, srv_b, m1, m2, m3));
+  ASSERT_NO_FATAL_FAILURE(VerifyResourceInfoAndParent(srv_a, share1, m1));
+  ASSERT_NO_FATAL_FAILURE(VerifyAddConnection(m1));
+  ASSERT_NO_FATAL_FAILURE(VerifyNetUse(m1));
+  ASSERT_NO_FATAL_FAILURE(VerifyCancelConnection(srv_a, m1, m2, m3));
 }
 
 } // namespace

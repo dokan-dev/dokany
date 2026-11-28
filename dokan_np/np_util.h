@@ -20,8 +20,9 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Shared internal constants and CRT-free helpers for dokannp3.dll.
-// Kept inline with no CRT calls so dokannp3.dll imports only KERNEL32.dll.
+// Shared internal constants and helpers for dokannp3.dll.
+// Kept inline without runtime library calls so dokannp3.dll (linked with /MT)
+// imports only KERNEL32.dll.
 
 #ifndef DOKAN_NP_UTIL_H_
 #define DOKAN_NP_UTIL_H_

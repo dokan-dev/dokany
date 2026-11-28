@@ -17,7 +17,34 @@
 namespace dokan_np_integration {
 namespace {
 
-bool ReadEntireFile(const std::wstring &path, std::vector<uint8_t> *out) {
+bool ReadEntireFile(const std::wstring &path, bool disable_wow64_redir,
+                    std::vector<uint8_t> *out) {
+  using Wow64DisableFn = BOOL(WINAPI *)(PVOID *);
+  using Wow64RevertFn = BOOL(WINAPI *)(PVOID);
+  struct Wow64RedirGuard {
+    Wow64RevertFn revert = nullptr;
+    PVOID old_value = nullptr;
+    bool disabled = false;
+    ~Wow64RedirGuard() {
+      if (disabled && revert != nullptr) {
+        revert(old_value);
+      }
+    }
+  } redir_guard;
+
+  if (disable_wow64_redir) {
+    HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
+    auto wow_disable = k32 ? reinterpret_cast<Wow64DisableFn>(::GetProcAddress(
+                                 k32, "Wow64DisableWow64FsRedirection"))
+                           : nullptr;
+    redir_guard.revert = k32 ? reinterpret_cast<Wow64RevertFn>(::GetProcAddress(
+                                   k32, "Wow64RevertWow64FsRedirection"))
+                             : nullptr;
+    if (wow_disable != nullptr && wow_disable(&redir_guard.old_value)) {
+      redir_guard.disabled = true;
+    }
+  }
+
   HANDLE hf =
       ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -78,14 +105,15 @@ bool ReadCStringAtRva(const std::vector<uint8_t> &bytes, DWORD rva,
   return off < bytes.size();
 }
 
-bool ParsePeImports(const std::wstring &path, std::vector<std::string> *imports,
+bool ParsePeImports(const std::wstring &path, bool disable_wow64_redir,
+                    std::vector<std::string> *imports,
                     std::vector<std::string> *delay_imports,
                     std::string *error_out) {
   imports->clear();
   delay_imports->clear();
 
   std::vector<uint8_t> bytes;
-  if (!ReadEntireFile(path, &bytes)) {
+  if (!ReadEntireFile(path, disable_wow64_redir, &bytes)) {
     *error_out = "Failed to read PE file: " + WideToUtf8(path);
     return false;
   }
@@ -157,12 +185,19 @@ bool ParsePeImports(const std::wstring &path, std::vector<std::string> *imports,
       *error_out = "Invalid Import Directory RVA";
       return false;
     }
+    bool saw_imp_terminator = false;
     while (imp_off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= bytes.size()) {
       IMAGE_IMPORT_DESCRIPTOR desc{};
       std::memcpy(&desc, bytes.data() + imp_off, sizeof(desc));
       if (desc.Name == 0 && desc.FirstThunk == 0 &&
-          desc.OriginalFirstThunk == 0) {
+          desc.OriginalFirstThunk == 0 && desc.TimeDateStamp == 0 &&
+          desc.ForwarderChain == 0) {
+        saw_imp_terminator = true;
         break;
+      }
+      if (desc.Name == 0) {
+        *error_out = "Malformed Import Descriptor with zero Name RVA";
+        return false;
       }
       std::string dll_name;
       if (!ReadCStringAtRva(bytes, desc.Name, sections, fh->NumberOfSections,
@@ -172,6 +207,10 @@ bool ParsePeImports(const std::wstring &path, std::vector<std::string> *imports,
       }
       imports->push_back(dll_name);
       imp_off += sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    }
+    if (!saw_imp_terminator) {
+      *error_out = "Truncated Import Directory (missing null terminator)";
+      return false;
     }
   }
 
@@ -184,11 +223,22 @@ bool ParsePeImports(const std::wstring &path, std::vector<std::string> *imports,
       *error_out = "Invalid Delay-Load Import Directory RVA";
       return false;
     }
+    bool saw_delay_terminator = false;
     while (dimp_off + sizeof(IMAGE_DELAYLOAD_DESCRIPTOR) <= bytes.size()) {
       IMAGE_DELAYLOAD_DESCRIPTOR desc{};
       std::memcpy(&desc, bytes.data() + dimp_off, sizeof(desc));
-      if (desc.DllNameRVA == 0) {
+      if (desc.Attributes.AllAttributes == 0 && desc.DllNameRVA == 0 &&
+          desc.ModuleHandleRVA == 0 && desc.ImportAddressTableRVA == 0 &&
+          desc.ImportNameTableRVA == 0 &&
+          desc.BoundImportAddressTableRVA == 0 &&
+          desc.UnloadInformationTableRVA == 0 && desc.TimeDateStamp == 0) {
+        saw_delay_terminator = true;
         break;
+      }
+      if (desc.DllNameRVA == 0) {
+        *error_out =
+            "Malformed Delay-Load Import Descriptor with zero DllNameRVA";
+        return false;
       }
       std::string dll_name;
       if (!ReadCStringAtRva(bytes, desc.DllNameRVA, sections,
@@ -199,21 +249,54 @@ bool ParsePeImports(const std::wstring &path, std::vector<std::string> *imports,
       delay_imports->push_back(dll_name);
       dimp_off += sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);
     }
+    if (!saw_delay_terminator) {
+      *error_out =
+          "Truncated Delay-Load Import Directory (missing null terminator)";
+      return false;
+    }
   }
   return true;
 }
 
-void AssertDokanNpImportsKernel32Only(const std::wstring &dll_path) {
+void AssertDokanNpImportsKernel32Only(const std::wstring &dll_path,
+                                      bool disable_wow64_redir) {
   std::vector<std::string> imports;
   std::vector<std::string> delay_imports;
   std::string err;
-  ASSERT_TRUE(ParsePeImports(dll_path, &imports, &delay_imports, &err)) << err;
+  ASSERT_TRUE(ParsePeImports(dll_path, disable_wow64_redir, &imports,
+                             &delay_imports, &err))
+      << err;
   ASSERT_EQ(imports.size(), 1u)
       << WideToUtf8(dll_path) << " imports unexpected DLLs";
   EXPECT_EQ(_stricmp(imports[0].c_str(), "KERNEL32.dll"), 0)
       << "Unexpected import: " << imports[0];
   EXPECT_TRUE(delay_imports.empty())
       << WideToUtf8(dll_path) << " has delay-load imports";
+}
+
+bool FileExistsMaybeNative(const std::wstring &path, bool disable_wow64_redir) {
+  using Wow64DisableFn = BOOL(WINAPI *)(PVOID *);
+  using Wow64RevertFn = BOOL(WINAPI *)(PVOID);
+  PVOID old_value = nullptr;
+  bool disabled = false;
+  Wow64RevertFn wow_revert = nullptr;
+  if (disable_wow64_redir) {
+    HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
+    auto wow_disable = k32 ? reinterpret_cast<Wow64DisableFn>(::GetProcAddress(
+                                 k32, "Wow64DisableWow64FsRedirection"))
+                           : nullptr;
+    wow_revert = k32 ? reinterpret_cast<Wow64RevertFn>(::GetProcAddress(
+                           k32, "Wow64RevertWow64FsRedirection"))
+                     : nullptr;
+    if (wow_disable != nullptr && wow_disable(&old_value)) {
+      disabled = true;
+    }
+  }
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (disabled && wow_revert != nullptr) {
+    wow_revert(old_value);
+  }
+  return attrs != INVALID_FILE_ATTRIBUTES;
 }
 
 TEST(HygieneTest, InstalledDokanNpImportsOnlyKernel32) {
@@ -223,7 +306,8 @@ TEST(HygieneTest, InstalledDokanNpImportsOnlyKernel32) {
     ASSERT_NE(::GetFileAttributesW(cfg.dokannp_dll.c_str()),
               INVALID_FILE_ATTRIBUTES)
         << WideToUtf8(cfg.dokannp_dll);
-    AssertDokanNpImportsKernel32Only(cfg.dokannp_dll);
+    AssertDokanNpImportsKernel32Only(cfg.dokannp_dll,
+                                     /*disable_wow64_redir=*/false);
     return;
   }
 
@@ -231,53 +315,25 @@ TEST(HygieneTest, InstalledDokanNpImportsOnlyKernel32) {
   ASSERT_GT(::GetSystemDirectoryW(sys_dir, MAX_PATH), 0u);
   const std::wstring native_path = std::wstring(sys_dir) + L"\\" + dll_name;
 
-  // Disable WOW64 FS redirection when running as 32-bit process on 64-bit OS
-  // so System32 inspects the real 64-bit dokannp3.dll too.
-  using Wow64DisableFn = BOOL(WINAPI *)(PVOID *);
-  using Wow64RevertFn = BOOL(WINAPI *)(PVOID);
+  bool checked_any = false;
+  if (FileExistsMaybeNative(native_path, /*disable_wow64_redir=*/true)) {
+    ASSERT_NO_FATAL_FAILURE(AssertDokanNpImportsKernel32Only(
+        native_path, /*disable_wow64_redir=*/true));
+    checked_any = true;
+  }
+
   using GetWow64DirFn = UINT(WINAPI *)(LPWSTR, UINT);
   HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
-  auto wow_disable = k32 ? reinterpret_cast<Wow64DisableFn>(::GetProcAddress(
-                               k32, "Wow64DisableWow64FsRedirection"))
-                         : nullptr;
-  auto wow_revert = k32 ? reinterpret_cast<Wow64RevertFn>(::GetProcAddress(
-                              k32, "Wow64RevertWow64FsRedirection"))
-                        : nullptr;
   auto get_wow64_dir = k32 ? reinterpret_cast<GetWow64DirFn>(::GetProcAddress(
                                  k32, "GetSystemWow64DirectoryW"))
                            : nullptr;
-
-  struct Wow64RedirGuard {
-    Wow64RevertFn revert = nullptr;
-    PVOID old_value = nullptr;
-    bool disabled = false;
-    ~Wow64RedirGuard() {
-      if (disabled && revert != nullptr) {
-        revert(old_value);
-      }
-    }
-  };
-
-  bool checked_any = false;
-  {
-    Wow64RedirGuard redir_guard;
-    redir_guard.revert = wow_revert;
-    if (wow_disable != nullptr && wow_disable(&redir_guard.old_value)) {
-      redir_guard.disabled = true;
-    }
-    const DWORD attrs = ::GetFileAttributesW(native_path.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES) {
-      AssertDokanNpImportsKernel32Only(native_path);
-      checked_any = true;
-    }
-  }
-
   if (get_wow64_dir != nullptr) {
     WCHAR wow_dir[MAX_PATH]{};
     if (get_wow64_dir(wow_dir, MAX_PATH) > 0) {
       const std::wstring wow_path = std::wstring(wow_dir) + L"\\" + dll_name;
       if (::GetFileAttributesW(wow_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        AssertDokanNpImportsKernel32Only(wow_path);
+        ASSERT_NO_FATAL_FAILURE(AssertDokanNpImportsKernel32Only(
+            wow_path, /*disable_wow64_redir=*/false));
         checked_any = true;
       }
     }
@@ -290,6 +346,9 @@ TEST(HygieneTest, InstalledDokanNpImportsOnlyKernel32) {
 }
 
 TEST(HygieneTest, ZeroReleaseOutputDebugStringSpamAcrossWNetCalls) {
+  if (::IsDebuggerPresent()) {
+    GTEST_SKIP() << "Debugger attached; DBWIN capture skipped";
+  }
   // Declared before dbwin so ~DbwinGuard() joins listener before captured_self
   // is destroyed even on early ASSERT_* returns.
   std::vector<std::string> captured_self;
@@ -327,10 +386,12 @@ TEST(HygieneTest, ZeroReleaseOutputDebugStringSpamAcrossWNetCalls) {
     GTEST_SKIP() << "DBWIN_BUFFER_READY already owned by another debugger";
   }
   dbwin.data_ready = ::CreateEventW(nullptr, FALSE, FALSE, L"DBWIN_DATA_READY");
+  if (dbwin.data_ready == nullptr || ::GetLastError() == ERROR_ALREADY_EXISTS) {
+    GTEST_SKIP() << "DBWIN_DATA_READY already owned by another debugger";
+  }
   dbwin.mapping = ::CreateFileMappingW(
       INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, L"DBWIN_BUFFER");
-  if (dbwin.data_ready == nullptr || dbwin.mapping == nullptr ||
-      ::GetLastError() == ERROR_ALREADY_EXISTS) {
+  if (dbwin.mapping == nullptr || ::GetLastError() == ERROR_ALREADY_EXISTS) {
     GTEST_SKIP() << "DBWIN_BUFFER already held by another debugger";
   }
 
@@ -340,29 +401,39 @@ TEST(HygieneTest, ZeroReleaseOutputDebugStringSpamAcrossWNetCalls) {
   }
 
   const DWORD self_pid = ::GetCurrentProcessId();
-  HANDLE listener_ready = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  ASSERT_NE(listener_ready, nullptr);
-  dbwin.listener = std::thread([&]() {
-    ::SetEvent(dbwin.buf_ready);
-    ::SetEvent(listener_ready);
-    while (!dbwin.stop.load()) {
-      const DWORD rc = ::WaitForSingleObject(dbwin.data_ready, 50);
-      if (rc == WAIT_OBJECT_0) {
-        DWORD msg_pid = 0;
-        std::memcpy(&msg_pid, dbwin.view, sizeof(DWORD));
-        const char *text =
-            static_cast<const char *>(dbwin.view) + sizeof(DWORD);
-        const size_t max_len = 4096 - sizeof(DWORD);
-        const size_t len = strnlen(text, max_len);
-        if (msg_pid == self_pid) {
-          captured_self.emplace_back(text, len);
-        }
-        ::SetEvent(dbwin.buf_ready);
+  struct EventGuard {
+    HANDLE h = nullptr;
+    ~EventGuard() {
+      if (h != nullptr) {
+        ::CloseHandle(h);
       }
     }
+  } listener_ready{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  ASSERT_NE(listener_ready.h, nullptr);
+  auto drain_one = [&]() {
+    DWORD msg_pid = 0;
+    std::memcpy(&msg_pid, dbwin.view, sizeof(DWORD));
+    const char *text = static_cast<const char *>(dbwin.view) + sizeof(DWORD);
+    const size_t max_len = 4096 - sizeof(DWORD);
+    const size_t len = strnlen(text, max_len);
+    if (msg_pid == self_pid) {
+      captured_self.emplace_back(text, len);
+    }
+    ::SetEvent(dbwin.buf_ready);
+  };
+  dbwin.listener = std::thread([&]() {
+    ::SetEvent(dbwin.buf_ready);
+    ::SetEvent(listener_ready.h);
+    while (!dbwin.stop.load()) {
+      if (::WaitForSingleObject(dbwin.data_ready, 50) == WAIT_OBJECT_0) {
+        drain_one();
+      }
+    }
+    while (::WaitForSingleObject(dbwin.data_ready, 0) == WAIT_OBJECT_0) {
+      drain_one();
+    }
   });
-  ::WaitForSingleObject(listener_ready, 5000);
-  ::CloseHandle(listener_ready);
+  ASSERT_EQ(::WaitForSingleObject(listener_ready.h, 5000), WAIT_OBJECT_0);
 
   {
     MirrorMount mount;
@@ -481,28 +552,72 @@ TEST(HygieneTest, RegistryInstallUninstallRoundTrip) {
 
   EXPECT_EQ(DokanNetworkProviderInstallAt(hkcu_root),
             static_cast<DWORD>(ERROR_SUCCESS));
-  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan2,Dokan3");
+  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan3,Dokan2");
   EXPECT_EQ(DokanNetworkProviderInstallAt(hkcu_root),
             static_cast<DWORD>(ERROR_SUCCESS));
-  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan2,Dokan3");
+  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan3,Dokan2");
   EXPECT_EQ(DokanNetworkProviderUninstallAt(hkcu_root),
             static_cast<DWORD>(ERROR_SUCCESS));
   EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan2");
   EXPECT_EQ(DokanNetworkProviderInstallAt(hkcu_root),
             static_cast<DWORD>(ERROR_SUCCESS));
-  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan2,Dokan3");
+  EXPECT_EQ(read_hkcu_order(), L"LanmanWorkstation,RDPNP,Dokan3,Dokan2");
 
-  // Live HKLM round-trip only when explicitly requested in VM.
+  // Live HKLM round-trip via the shipped dokan3.dll exports when explicitly
+  // requested in VM.
   if (cfg.test_live_registry) {
     if (!IsProcessElevated()) {
       GTEST_SKIP() << "--test_live_registry requires elevation";
     }
+    struct LibraryGuard {
+      HMODULE mod = nullptr;
+      ~LibraryGuard() {
+        if (mod != nullptr) {
+          ::FreeLibrary(mod);
+        }
+      }
+    } dokan_dll{::LoadLibraryW(L"dokan" DOKAN_MAJOR_API_VERSION L".dll")};
+    ASSERT_NE(dokan_dll.mod, nullptr)
+        << "Failed to load installed dokan" DOKAN_MAJOR_API_VERSION ".dll: "
+        << WideToUtf8(FormatWin32Error(::GetLastError()));
+    using NpRegExportFn = BOOL(WINAPI *)();
+    auto fn_install = reinterpret_cast<NpRegExportFn>(
+        ::GetProcAddress(dokan_dll.mod, "DokanNetworkProviderInstall"));
+    auto fn_uninstall = reinterpret_cast<NpRegExportFn>(
+        ::GetProcAddress(dokan_dll.mod, "DokanNetworkProviderUninstall"));
+    ASSERT_NE(fn_install, nullptr);
+    ASSERT_NE(fn_uninstall, nullptr);
+
     HKEY live_order = nullptr;
     ASSERT_EQ(::RegOpenKeyExW(
                   HKEY_LOCAL_MACHINE,
                   L"SYSTEM\\CurrentControlSet\\Control\\NetworkProvider\\Order",
                   0, KEY_QUERY_VALUE | KEY_SET_VALUE, &live_order),
               ERROR_SUCCESS);
+    struct LiveRestoreGuard {
+      HKEY k = nullptr;
+      bool restore_order = false;
+      bool restore_provider = false;
+      DWORD t = 0;
+      std::vector<WCHAR> data;
+      DWORD b = 0;
+      NpRegExportFn install_fn = nullptr;
+      ~LiveRestoreGuard() {
+        if (k != nullptr) {
+          if (restore_order) {
+            ::RegSetValueExW(k, L"ProviderOrder", 0, t,
+                             reinterpret_cast<const BYTE *>(data.data()), b);
+          }
+          ::RegCloseKey(k);
+        }
+        if (restore_provider && install_fn != nullptr) {
+          install_fn();
+        }
+      }
+    } live_guard;
+    live_guard.k = live_order;
+    live_guard.install_fn = fn_install;
+
     DWORD type = 0;
     DWORD bytes = 0;
     ASSERT_EQ(::RegQueryValueExW(live_order, L"ProviderOrder", nullptr, &type,
@@ -514,30 +629,25 @@ TEST(HygieneTest, RegistryInstallUninstallRoundTrip) {
                                  &bytes),
               ERROR_SUCCESS);
     const std::wstring orig_order(orig_buf.data());
-    EXPECT_NE(orig_order.find(DOKAN_NP_NAME), std::wstring::npos)
-        << "Live ProviderOrder missing Dokan3: " << WideToUtf8(orig_order);
+    const bool had_dokan = orig_order.find(DOKAN_NP_NAME) != std::wstring::npos;
+    live_guard.t = type;
+    live_guard.data = orig_buf;
+    live_guard.b = bytes;
+    live_guard.restore_order = true;
+    live_guard.restore_provider = had_dokan;
+    EXPECT_TRUE(had_dokan) << "Live ProviderOrder missing Dokan3: "
+                           << WideToUtf8(orig_order);
 
-    struct LiveRestoreGuard {
-      HKEY k;
-      DWORD t;
-      std::vector<WCHAR> data;
-      DWORD b;
-      ~LiveRestoreGuard() {
-        ::RegSetValueExW(k, L"ProviderOrder", 0, t,
-                         reinterpret_cast<const BYTE *>(data.data()), b);
-        ::RegCloseKey(k);
-        DokanNetworkProviderInstallAt(HKEY_LOCAL_MACHINE);
-      }
-    } live_guard{live_order, type, orig_buf, bytes};
-
-    ASSERT_EQ(DokanNetworkProviderUninstallAt(HKEY_LOCAL_MACHINE),
-              static_cast<DWORD>(ERROR_SUCCESS));
+    ASSERT_TRUE(fn_uninstall())
+        << "DokanNetworkProviderUninstall failed: "
+        << WideToUtf8(FormatWin32Error(::GetLastError()));
     WCHAR after_un[2048]{};
     DWORD after_sz = sizeof(after_un);
     ASSERT_EQ(::RegQueryValueExW(live_order, L"ProviderOrder", nullptr, nullptr,
                                  reinterpret_cast<BYTE *>(after_un), &after_sz),
               ERROR_SUCCESS);
     const std::wstring after_str(after_un);
+    EXPECT_EQ(after_str.find(DOKAN_NP_NAME), std::wstring::npos);
     if (orig_order.find(L"LanmanWorkstation") != std::wstring::npos) {
       EXPECT_NE(after_str.find(L"LanmanWorkstation"), std::wstring::npos);
     }
@@ -545,8 +655,8 @@ TEST(HygieneTest, RegistryInstallUninstallRoundTrip) {
       EXPECT_NE(after_str.find(L"RDPNP"), std::wstring::npos);
     }
 
-    ASSERT_EQ(DokanNetworkProviderInstallAt(HKEY_LOCAL_MACHINE),
-              static_cast<DWORD>(ERROR_SUCCESS));
+    ASSERT_TRUE(fn_install()) << "DokanNetworkProviderInstall failed: "
+                              << WideToUtf8(FormatWin32Error(::GetLastError()));
     WCHAR after_re[2048]{};
     DWORD re_sz = sizeof(after_re);
     ASSERT_EQ(::RegQueryValueExW(live_order, L"ProviderOrder", nullptr, nullptr,

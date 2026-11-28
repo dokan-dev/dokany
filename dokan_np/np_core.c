@@ -45,6 +45,7 @@ typedef struct _NP_REMOTE_NAME {
 } NP_REMOTE_NAME;
 
 // Description of one NETRESOURCEW to write. NULL strings stay NULL.
+// Non-copyable: LocalName may point into LocalNameBuffer.
 typedef struct _NP_RESOURCE {
   DWORD Scope;
   DWORD Type;
@@ -198,11 +199,6 @@ NpFindPrimaryMount(const DOKAN_NP_MOUNT_TABLE *Table,
   return NULL;
 }
 
-static DWORD NpQueryMounts(const DOKAN_NP_TRANSPORT *Transport,
-                           DOKAN_NP_MOUNT_TABLE **Table) {
-  return DokanNpTransportQueryMounts(Transport, Table);
-}
-
 static SIZE_T NpStringBytes(LPCWSTR Text, SIZE_T Length) {
   return Text != NULL ? (Length + 1) * sizeof(WCHAR) : 0;
 }
@@ -300,7 +296,7 @@ static DWORD NpWriteSingleResource(const NP_RESOURCE *Resource, LPCWSTR System,
   SIZE_T required = sizeof(NETRESOURCEW) + NpResourceStringBytes(Resource) +
                     NpStringBytes(System, SystemLength);
   if (Buffer == NULL || *BufferSize < required) {
-    // Bounded by a few NP_MAX_NAME_LENGTH strings.
+    // Bounded by a few DOKAN_NP_MAX_NAME_LENGTH strings.
     *BufferSize = (DWORD)required;
     return WN_MORE_DATA;
   }
@@ -372,7 +368,7 @@ DWORD DokanNpAddConnection3(const DOKAN_NP_TRANSPORT *Transport, HWND Owner,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status;
   }
@@ -415,15 +411,17 @@ DWORD DokanNpCancelConnection(const DOKAN_NP_TRANSPORT *Transport, LPWSTR Name,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status == WN_OUT_OF_MEMORY ? status : WN_NOT_CONNECTED;
   }
 
+  // Per WNetCancelConnection2, canceling by UNC name only disconnects
+  // deviceless connections; drive-letter mounts must be canceled by drive.
   const DOKAN_NP_MOUNT *mount = driveLetter != 0
                                     ? NpFindDrive(table, driveLetter)
                                     : NpFindPrimaryMount(table, &remote);
-  if (mount == NULL) {
+  if (mount == NULL || (driveLetter == 0 && mount->DriveLetter != 0)) {
     status = WN_NOT_CONNECTED;
   } else if ((mount->Flags & DOKAN_NP_MOUNT_CANCELABLE) == 0) {
     status = WN_ACCESS_DENIED;
@@ -448,7 +446,7 @@ DWORD DokanNpGetConnection(const DOKAN_NP_TRANSPORT *Transport,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status == WN_OUT_OF_MEMORY ? status : WN_NOT_CONNECTED;
   }
@@ -593,7 +591,7 @@ DWORD DokanNpOpenEnum(const DOKAN_NP_TRANSPORT *Transport, DWORD Scope,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  status = NpQueryMounts(Transport, &table);
+  status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status;
   }
@@ -622,7 +620,8 @@ DWORD DokanNpOpenEnum(const DOKAN_NP_TRANSPORT *Transport, DWORD Scope,
   }
   context->Table = table;
   context->Kind = kind;
-  context->Scope = Scope;
+  // Returned NETRESOURCEW items cannot carry RESOURCE_CONTEXT as dwScope.
+  context->Scope = (Scope == RESOURCE_CONTEXT) ? RESOURCE_GLOBALNET : Scope;
   NpCollectEnumItems(context, wantDisk, effectiveUsage, &server);
 
   *Enum = (HANDLE)context;
@@ -734,7 +733,7 @@ DWORD DokanNpGetUniversalName(const DOKAN_NP_TRANSPORT *Transport,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status == WN_OUT_OF_MEMORY ? status : WN_NOT_CONNECTED;
   }
@@ -810,7 +809,7 @@ DWORD DokanNpGetResourceParent(const DOKAN_NP_TRANSPORT *Transport,
   }
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status == WN_OUT_OF_MEMORY ? status : WN_BAD_NETNAME;
   }
@@ -847,12 +846,14 @@ DWORD DokanNpGetResourceInformation(const DOKAN_NP_TRANSPORT *Transport,
   if (System != NULL) {
     *System = NULL;
   }
-  if (NetResource == NULL || NetResource->lpRemoteName == NULL ||
-      BufferSize == NULL) {
+  if (NetResource == NULL || BufferSize == NULL) {
     return WN_BAD_VALUE;
   }
   if (!NpIsOurProvider(NetResource->lpProvider)) {
     return WN_BAD_PROVIDER;
+  }
+  if (NetResource->lpRemoteName == NULL) {
+    return WN_BAD_NETNAME;
   }
   NP_REMOTE_NAME remote;
   if (!NpParseRemoteName(NetResource->lpRemoteName, &remote)) {
@@ -861,7 +862,7 @@ DWORD DokanNpGetResourceInformation(const DOKAN_NP_TRANSPORT *Transport,
   DWORD type = NetResource->dwType;
 
   DOKAN_NP_MOUNT_TABLE *table = NULL;
-  DWORD status = NpQueryMounts(Transport, &table);
+  DWORD status = DokanNpTransportQueryMounts(Transport, &table);
   if (status != WN_SUCCESS) {
     return status == WN_OUT_OF_MEMORY ? status : WN_BAD_NETNAME;
   }
@@ -927,19 +928,31 @@ DWORD DokanNpFormatNetworkName(LPWSTR RemoteName, LPWSTR FormattedName,
 
   LPCWSTR name = RemoteName;
   if (Flags & WNFMT_INENUM) {
-    // Inside an enumeration only the last component is shown.
+    // Inside an enumeration drop trailing slashes, strip "\\" from a bare
+    // server name, and strip "\\server\" from a share or multi-component UNC.
     SIZE_T end = length;
     while (end > 0 && RemoteName[end - 1] == L'\\') {
       --end;
     }
-    SIZE_T begin = end;
-    while (begin > 0 && RemoteName[begin - 1] != L'\\') {
-      --begin;
+    SIZE_T begin = 0;
+    if (end >= 2 && RemoteName[0] == L'\\' && RemoteName[1] == L'\\') {
+      begin = 2;
+      while (begin < end && RemoteName[begin] == L'\\') {
+        ++begin;
+      }
+      SIZE_T slash = begin;
+      while (slash < end && RemoteName[slash] != L'\\') {
+        ++slash;
+      }
+      if (slash < end) {
+        begin = slash + 1;
+        while (begin < end && RemoteName[begin] == L'\\') {
+          ++begin;
+        }
+      }
     }
-    if (begin < end) {
-      name = RemoteName + begin;
-      length = end - begin;
-    }
+    name = RemoteName + begin;
+    length = end - begin;
   }
 
   DWORD required = (DWORD)length + 1;

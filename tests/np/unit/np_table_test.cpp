@@ -174,34 +174,34 @@ TEST(NpTableBuilderTest, RejectsMalformedUncEmbeddedNulBadDriveAndBadFlags) {
 
   // Embedded NUL in TransportKey.
   const wchar_t nul_key[] = L"M\0:";
-  EXPECT_NE(
+  EXPECT_EQ(
       DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, L'M', 0, nul_key, 3),
-      static_cast<DWORD>(ERROR_SUCCESS));
+      Dw(ERROR_INVALID_NAME));
 
   // Invalid drive letters.
   for (const WCHAR bad_drive :
        {L'0', L'9', L'[', L'@', L'\\', static_cast<WCHAR>(0x00C4)}) {
-    EXPECT_NE(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, bad_drive, 0,
+    EXPECT_EQ(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, bad_drive, 0,
                                      L"M:", 2),
-              static_cast<DWORD>(ERROR_SUCCESS));
+              Dw(ERROR_INVALID_NAME));
   }
 
   // Unknown Flags bits.
-  EXPECT_NE(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, L'M', 0x4UL,
+  EXPECT_EQ(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, L'M', 0x4UL,
                                    L"M:", 2),
-            static_cast<DWORD>(ERROR_SUCCESS));
-  EXPECT_NE(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, L'M',
+            Dw(ERROR_INVALID_NAME));
+  EXPECT_EQ(DokanNpTableBuilderAdd(builder, L"\\srv\\share", 10, L'M',
                                    0x80000000UL, L"M:", 2),
-            static_cast<DWORD>(ERROR_SUCCESS));
+            Dw(ERROR_INVALID_NAME));
 
   // Length cap > 32767.
   std::wstring too_long(32770, L'a');
   too_long[0] = L'\\';
   too_long[1] = L'\\';
   too_long[10] = L'\\';
-  EXPECT_NE(DokanNpTableBuilderAdd(builder, too_long.data(), too_long.size(), 0,
+  EXPECT_EQ(DokanNpTableBuilderAdd(builder, too_long.data(), too_long.size(), 0,
                                    0, L"", 0),
-            static_cast<DWORD>(ERROR_SUCCESS));
+            Dw(ERROR_INVALID_NAME));
 
   DOKAN_NP_MOUNT_TABLE *table = nullptr;
   ASSERT_EQ(DokanNpTableBuilderFinish(builder, &table),
@@ -222,9 +222,9 @@ TEST(NpTableBuilderTest, EnforcesMaxEntryCountCap) {
         DokanNpTableBuilderAdd(builder, u.data(), u.size(), 0, 0, L"", 0);
     ASSERT_EQ(last_err, static_cast<DWORD>(ERROR_SUCCESS)) << "i=" << i;
   }
-  // 4097th entry must be rejected cleanly without overflowing.
+  // 4097th entry must be rejected cleanly with ERROR_INVALID_NAME.
   last_err = DokanNpTableBuilderAdd(builder, u.data(), u.size(), 0, 0, L"", 0);
-  EXPECT_NE(last_err, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(last_err, Dw(ERROR_INVALID_NAME));
 
   DOKAN_NP_MOUNT_TABLE *table = nullptr;
   ASSERT_EQ(DokanNpTableBuilderFinish(builder, &table),
@@ -294,7 +294,7 @@ TEST(NpTransportLiveMappingTest,
   EXPECT_TRUE(guard_arr.CheckCanaries());
 
   // Multi-entry synthetic array covering all live mapping rules.
-  std::vector<DOKAN_MOUNT_POINT_INFO> infos(7);
+  std::vector<DOKAN_MOUNT_POINT_INFO> infos(8);
   std::memset(infos.data(), 0, infos.size() * sizeof(DOKAN_MOUNT_POINT_INFO));
 
   // 0: 63-char NUL-terminated UNC, global session (-1), lowercase \dosdevices\z:.
@@ -348,6 +348,14 @@ TEST(NpTransportLiveMappingTest,
   wcscpy_s(infos[6].UNCName, L"\\srv_disk\\folder");
   infos[6].SessionId = 7;
   infos[6].MountOptions = 0;
+
+  // 7: Network mount with malformed single-component UNCName -> skipped
+  // cleanly without aborting valid entries.
+  infos[7].Type = FILE_DEVICE_NETWORK_FILE_SYSTEM;
+  wcscpy_s(infos[7].MountPoint, L"\\DosDevices\\W:");
+  wcscpy_s(infos[7].UNCName, L"\\onlyserver");
+  infos[7].SessionId = 7;
+  infos[7].MountOptions = 0;
 
   DOKAN_NP_MOUNT_TABLE *table = nullptr;
   ASSERT_EQ(DokanNpTableFromMountPointInfo(

@@ -239,7 +239,11 @@ EnumAll(const DOKAN_NP_TRANSPORT *t, DWORD scope, DWORD type, DWORD usage,
     const auto *res = reinterpret_cast<const NETRESOURCEW *>(buf.data());
     AssertNetResourcePointersContained(res, count, buf.data(),
                                        static_cast<DWORD>(buf.size()));
+    const DWORD expected_item_scope =
+        (scope == RESOURCE_CONTEXT) ? static_cast<DWORD>(RESOURCE_GLOBALNET)
+                                    : scope;
     for (DWORD i = 0; i < count; ++i) {
+      EXPECT_EQ(res[i].dwScope, expected_item_scope);
       EXPECT_STREQ(res[i].lpProvider, DOKAN_NP_NAME);
       items.emplace_back(res[i].lpLocalName ? res[i].lpLocalName : L"<NULL>",
                          res[i].lpRemoteName ? res[i].lpRemoteName : L"<NULL>");
@@ -337,11 +341,30 @@ TEST(NpCoreEnumTest, ConnectedGlobalNetContextAndFiltering) {
                             &nr_bad_prov, &bad_h),
             Dw(WN_BAD_PROVIDER));
 
-  // RESOURCE_CONTEXT: NULL -> servers; non-NULL -> WN_BAD_VALUE (or
-  // WN_BAD_PROVIDER if lpProvider mismatches).
+  // RESOURCE_CONTEXT: NULL -> servers (with dwScope == RESOURCE_GLOBALNET so
+  // returned entries feed straight back into NPOpenEnum); non-NULL ->
+  // WN_BAD_VALUE (or WN_BAD_PROVIDER if lpProvider mismatches).
   const auto ctx_servers =
       EnumAll(&t, RESOURCE_CONTEXT, RESOURCETYPE_ANY, 0, nullptr);
   EXPECT_EQ(ctx_servers, root_servers);
+  {
+    HANDLE ctx_h = nullptr;
+    ASSERT_EQ(DokanNpOpenEnum(&t, RESOURCE_CONTEXT, RESOURCETYPE_ANY, 0,
+                              nullptr, &ctx_h),
+              Dw(WN_SUCCESS));
+    std::vector<uint8_t> ctx_buf(1024, 0);
+    DWORD ctx_cnt = 1;
+    DWORD ctx_sz = static_cast<DWORD>(ctx_buf.size());
+    ASSERT_EQ(DokanNpEnumResource(ctx_h, &ctx_cnt, ctx_buf.data(), &ctx_sz),
+              Dw(WN_SUCCESS));
+    ASSERT_EQ(ctx_cnt, 1u);
+    auto *ctx_nr = reinterpret_cast<NETRESOURCEW *>(ctx_buf.data());
+    EXPECT_EQ(ctx_nr->dwScope, static_cast<DWORD>(RESOURCE_GLOBALNET));
+    const auto child_shares =
+        EnumAll(&t, ctx_nr->dwScope, RESOURCETYPE_ANY, 0, ctx_nr);
+    EXPECT_EQ(child_shares, srv1_shares);
+    EXPECT_EQ(DokanNpCloseEnum(ctx_h), Dw(WN_SUCCESS));
+  }
   EXPECT_EQ(DokanNpOpenEnum(&t, RESOURCE_CONTEXT, RESOURCETYPE_ANY, 0,
                             &nr_bad_prov, &bad_h),
             Dw(WN_BAD_PROVIDER));
@@ -604,6 +627,49 @@ TEST(NpCoreResourceInfoAndParentTest, OwnershipCanonicalCasingAndParentWalk) {
   size = static_cast<DWORD>(buf.size());
   EXPECT_EQ(DokanNpGetResourceParent(&t, &nr, buf.data(), &size),
             Dw(WN_BAD_NETNAME));
+
+  // Validation parity: bad provider rejected before NULL lpRemoteName; our
+  // provider with NULL lpRemoteName -> WN_BAD_NETNAME.
+  NETRESOURCEW null_remote{};
+  null_remote.lpProvider = bad_prov;
+  size = static_cast<DWORD>(buf.size());
+  EXPECT_EQ(DokanNpGetResourceInformation(&t, &null_remote, buf.data(), &size,
+                                          &sys_part),
+            Dw(WN_BAD_PROVIDER));
+  null_remote.lpProvider = nullptr;
+  size = static_cast<DWORD>(buf.size());
+  EXPECT_EQ(DokanNpGetResourceInformation(&t, &null_remote, buf.data(), &size,
+                                          &sys_part),
+            Dw(WN_BAD_NETNAME));
+
+  // Input/output buffer aliasing: NetResource and its strings live inside
+  // Buffer (explicitly allowed by npapi.h for both calls).
+  {
+    std::vector<uint8_t> alias_buf(1024, 0);
+    auto *alias_nr = reinterpret_cast<NETRESOURCEW *>(alias_buf.data());
+    auto *alias_str = reinterpret_cast<LPWSTR>(alias_nr + 1);
+    wcscpy_s(alias_str, 128, L"\\\\MYSERVER\\MYSHARE\\AliasDir\\File.txt");
+    alias_nr->dwType = RESOURCETYPE_DISK;
+    alias_nr->lpRemoteName = alias_str;
+    DWORD alias_sz = static_cast<DWORD>(alias_buf.size());
+    LPWSTR alias_sys = nullptr;
+    ASSERT_EQ(DokanNpGetResourceInformation(&t, alias_nr, alias_buf.data(),
+                                            &alias_sz, &alias_sys),
+              Dw(WN_SUCCESS));
+    EXPECT_STREQ(alias_nr->lpRemoteName, L"\\\\MyServer\\MyShare");
+    EXPECT_STREQ(alias_nr->lpProvider, DOKAN_NP_NAME);
+    ASSERT_NE(alias_sys, nullptr);
+    EXPECT_STREQ(alias_sys, L"\\AliasDir\\File.txt");
+
+    // Walk parent in-place using the aliased buffer again.
+    alias_sz = static_cast<DWORD>(alias_buf.size());
+    ASSERT_EQ(
+        DokanNpGetResourceParent(&t, alias_nr, alias_buf.data(), &alias_sz),
+        Dw(WN_SUCCESS));
+    EXPECT_STREQ(alias_nr->lpRemoteName, L"\\\\MyServer");
+    EXPECT_EQ(alias_nr->dwDisplayType,
+              static_cast<DWORD>(RESOURCEDISPLAYTYPE_SERVER));
+  }
 }
 
 TEST(NpCoreFormatNetworkNameTest, InEnumAndNonEnumCharCountContract) {
@@ -622,24 +688,56 @@ TEST(NpCoreFormatNetworkNameTest, InEnumAndNonEnumCharCountContract) {
             Dw(WN_SUCCESS));
   EXPECT_STREQ(out, L"myshare");
 
+  // Multi-component UNC strips "\\server\" rather than collapsing to the last
+  // component so "\\srv1\a\x" and "\\srv1\b\x" remain distinct in enumeration.
   WCHAR deep[] = L"\\\\srv1\\root\\sub1\\";
   len = 64;
   EXPECT_EQ(DokanNpFormatNetworkName(deep, out, &len, WNFMT_INENUM, 80),
             Dw(WN_SUCCESS));
-  EXPECT_STREQ(out, L"sub1");
+  EXPECT_STREQ(out, L"root\\sub1");
 
-  // Exact char count probe.
-  len = 4; // 1 short of "sub1" + NUL (5)
+  WCHAR deep_a[] = L"\\\\srv1\\a\\x";
+  WCHAR deep_b[] = L"\\\\srv1\\b\\x";
+  len = 64;
+  EXPECT_EQ(DokanNpFormatNetworkName(deep_a, out, &len, WNFMT_INENUM, 80),
+            Dw(WN_SUCCESS));
+  EXPECT_STREQ(out, L"a\\x");
+  len = 64;
+  EXPECT_EQ(DokanNpFormatNetworkName(deep_b, out, &len, WNFMT_INENUM, 80),
+            Dw(WN_SUCCESS));
+  EXPECT_STREQ(out, L"b\\x");
+
+  // Exact char count probe ("root\sub1" + NUL = 10).
+  len = 9;
   EXPECT_EQ(DokanNpFormatNetworkName(deep, out, &len, WNFMT_INENUM, 80),
             Dw(WN_MORE_DATA));
-  EXPECT_EQ(len, 5u);
+  EXPECT_EQ(len, 10u);
 
-  // Bare server name with WNFMT_INENUM strips leading backslashes.
+  // Bare server name strips leading backslashes; slash-only input becomes "".
   WCHAR bare_srv[] = L"\\\\srv1";
   len = 64;
   EXPECT_EQ(DokanNpFormatNetworkName(bare_srv, out, &len, WNFMT_INENUM, 80),
             Dw(WN_SUCCESS));
   EXPECT_STREQ(out, L"srv1");
+
+  WCHAR slashes_only[] = L"\\\\";
+  len = 64;
+  EXPECT_EQ(DokanNpFormatNetworkName(slashes_only, out, &len, WNFMT_INENUM, 80),
+            Dw(WN_SUCCESS));
+  EXPECT_STREQ(out, L"");
+
+  // In-place aliasing (FormattedName == RemoteName).
+  WCHAR inplace[64] = L"\\\\srv1\\root\\sub1\\";
+  len = 64;
+  EXPECT_EQ(DokanNpFormatNetworkName(inplace, inplace, &len, WNFMT_INENUM, 80),
+            Dw(WN_SUCCESS));
+  EXPECT_STREQ(inplace, L"root\\sub1");
+
+  WCHAR inplace_raw[64] = L"\\\\srv1\\myshare";
+  len = 64;
+  EXPECT_EQ(DokanNpFormatNetworkName(inplace_raw, inplace_raw, &len, 0, 80),
+            Dw(WN_SUCCESS));
+  EXPECT_STREQ(inplace_raw, L"\\\\srv1\\myshare");
 
   // Without WNFMT_INENUM (including WNFMT_ABBREVIATED): full name preserved
   // verbatim.
@@ -675,13 +773,17 @@ TEST(NpCoreAddAndCancelConnectionTest, AliasDisambiguationAndValidation) {
        DOKAN_NP_MOUNT_CANCELABLE | DOKAN_NP_MOUNT_ALIAS, L"Y:"},
       {L"\\\\srv1\\share1", L'M', DOKAN_NP_MOUNT_CANCELABLE, L"M:"},
       {L"\\\\srv1\\locked", L'L', 0, L"L:"},
+      {L"\\\\srv2\\driveless", L'V',
+       DOKAN_NP_MOUNT_CANCELABLE | DOKAN_NP_MOUNT_ALIAS, L"V:"},
+      {L"\\\\srv2\\driveless", 0, DOKAN_NP_MOUNT_CANCELABLE, L"C:\\mnt\\dl"},
   };
   DOKAN_NP_TRANSPORT t = fake.MakeTransport();
 
   // Precedence: bad provider rejected before bad netname; unowned netname
-  // rejected before bad dwType.
+  // rejected before bad dwType; owned + bad dwType -> WN_BAD_DEV_TYPE.
   WCHAR m_drive[] = L"M:";
   WCHAR unowned[] = L"\\\\other\\share";
+  WCHAR owned[] = L"\\\\srv1\\share1";
   WCHAR wrong_prov[] = L"OtherProvider";
   NETRESOURCEW nr{};
   nr.lpLocalName = m_drive;
@@ -693,10 +795,12 @@ TEST(NpCoreAddAndCancelConnectionTest, AliasDisambiguationAndValidation) {
   nr.lpProvider = nullptr;
   EXPECT_EQ(DokanNpAddConnection3(&t, nullptr, &nr, nullptr, nullptr, 0),
             Dw(WN_BAD_NETNAME));
+  nr.lpRemoteName = owned;
+  EXPECT_EQ(DokanNpAddConnection3(&t, nullptr, &nr, nullptr, nullptr, 0),
+            Dw(WN_BAD_DEV_TYPE));
   nr.dwType = RESOURCETYPE_DISK;
 
   // Owned + CONNECT_REDIRECT with empty local name -> WN_NOT_SUPPORTED.
-  WCHAR owned[] = L"\\\\srv1\\share1";
   nr.lpLocalName = nullptr;
   nr.lpRemoteName = owned;
   EXPECT_EQ(DokanNpAddConnection3(&t, nullptr, &nr, nullptr, nullptr,
@@ -735,8 +839,10 @@ TEST(NpCoreAddAndCancelConnectionTest, AliasDisambiguationAndValidation) {
             Dw(WN_NOT_SUPPORTED));
 
   // CancelConnection("y:\") with trailing slash targets alias;
-  // CancelConnection("\\srv1\share1\") targets primary even when alias came
-  // first in the table!
+  // CancelConnection("\\srv1\share1\") on a drive-letter mount returns
+  // WN_NOT_CONNECTED (per WNetCancelConnection2, UNC cancel only disconnects
+  // deviceless mounts); CancelConnection("\\srv2\driveless\") skips alias V:
+  // and cancels the driveless primary mount!
   WCHAR y_drive[] = L"y:\\";
   EXPECT_EQ(DokanNpCancelConnection(&t, y_drive, FALSE), Dw(WN_SUCCESS));
   ASSERT_EQ(fake.cancels.size(), 1u);
@@ -744,10 +850,16 @@ TEST(NpCoreAddAndCancelConnectionTest, AliasDisambiguationAndValidation) {
   EXPECT_NE(fake.cancels[0].flags & DOKAN_NP_MOUNT_ALIAS, 0u);
 
   WCHAR owned_trail[] = L"\\\\srv1\\share1\\";
-  EXPECT_EQ(DokanNpCancelConnection(&t, owned_trail, TRUE), Dw(WN_SUCCESS));
+  EXPECT_EQ(DokanNpCancelConnection(&t, owned_trail, TRUE),
+            Dw(WN_NOT_CONNECTED));
+  EXPECT_EQ(fake.cancels.size(), 1u);
+
+  WCHAR driveless_trail[] = L"\\\\srv2\\driveless\\";
+  EXPECT_EQ(DokanNpCancelConnection(&t, driveless_trail, TRUE), Dw(WN_SUCCESS));
   ASSERT_EQ(fake.cancels.size(), 2u);
-  EXPECT_EQ(fake.cancels[1].drive_letter, L'M');
+  EXPECT_EQ(fake.cancels[1].drive_letter, 0);
   EXPECT_EQ(fake.cancels[1].flags & DOKAN_NP_MOUNT_ALIAS, 0u);
+  EXPECT_EQ(fake.cancels[1].transport_key, L"C:\\mnt\\dl");
   EXPECT_TRUE(fake.cancels[1].force);
 
   // Non-cancelable mount -> WN_ACCESS_DENIED without calling CancelMount.
@@ -756,6 +868,52 @@ TEST(NpCoreAddAndCancelConnectionTest, AliasDisambiguationAndValidation) {
   EXPECT_EQ(DokanNpCancelConnection(&t, locked_drive, FALSE),
             Dw(WN_ACCESS_DENIED));
   EXPECT_EQ(fake.cancels.size(), cancels_before);
+}
+
+TEST(NpCoreErrorPathsTest, NullParametersAndTransportOomPropagate) {
+  FakeTransport fake;
+  fake.query_status = WN_OUT_OF_MEMORY;
+  const DOKAN_NP_TRANSPORT t = fake.MakeTransport();
+
+  WCHAR m_drive[] = L"M:";
+  WCHAR remote[] = L"\\\\srv\\share";
+  WCHAR buf[64]{};
+  DWORD len = 64;
+  HANDLE h = nullptr;
+  DWORD cnt = 1;
+  NETRESOURCEW nr{};
+  nr.lpRemoteName = remote;
+  LPWSTR sys = nullptr;
+
+  // Null parameter guards.
+  EXPECT_EQ(DokanNpGetConnection(&t, m_drive, buf, nullptr), Dw(WN_BAD_VALUE));
+  EXPECT_EQ(DokanNpGetUniversalName(&t, L"M:\\a", UNIVERSAL_NAME_INFO_LEVEL,
+                                    buf, nullptr),
+            Dw(WN_BAD_VALUE));
+  EXPECT_EQ(DokanNpOpenEnum(&t, RESOURCE_CONNECTED, RESOURCETYPE_ANY, 0,
+                            nullptr, nullptr),
+            Dw(WN_BAD_VALUE));
+  EXPECT_EQ(DokanNpEnumResource(nullptr, &cnt, buf, &len), Dw(WN_BAD_HANDLE));
+  EXPECT_EQ(DokanNpCloseEnum(nullptr), Dw(WN_BAD_HANDLE));
+  EXPECT_EQ(DokanNpGetResourceParent(&t, nullptr, buf, &len), Dw(WN_BAD_VALUE));
+  EXPECT_EQ(DokanNpGetResourceInformation(&t, &nr, buf, nullptr, &sys),
+            Dw(WN_BAD_VALUE));
+  EXPECT_EQ(DokanNpTransportQueryMounts(&t, nullptr), Dw(WN_BAD_VALUE));
+
+  // Transport OOM propagates across query-backed entry points.
+  EXPECT_EQ(DokanNpGetConnection(&t, m_drive, buf, &len), Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(DokanNpGetUniversalName(&t, L"M:\\a", UNIVERSAL_NAME_INFO_LEVEL,
+                                    buf, &len),
+            Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(
+      DokanNpOpenEnum(&t, RESOURCE_CONNECTED, RESOURCETYPE_ANY, 0, nullptr, &h),
+      Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(DokanNpCancelConnection(&t, m_drive, FALSE), Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(DokanNpAddConnection3(&t, nullptr, &nr, nullptr, nullptr, 0),
+            Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(DokanNpGetResourceParent(&t, &nr, buf, &len), Dw(WN_OUT_OF_MEMORY));
+  EXPECT_EQ(DokanNpGetResourceInformation(&t, &nr, buf, &len, &sys),
+            Dw(WN_OUT_OF_MEMORY));
 }
 
 } // namespace

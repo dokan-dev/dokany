@@ -44,17 +44,17 @@ TEST(NpFuzzTest, GetConnectionBoundaryGuardPages) {
 
   for (DWORD chars :
        {0UL, 1UL, 2UL, exact_chars - 1, exact_chars, exact_chars + 1}) {
-    for (const bool use_nonnull_zero :
-         (chars == 0 ? std::vector<bool>{false, true}
-                     : std::vector<bool>{true})) {
+    for (const bool use_nonnull :
+         (chars == 0 || chars >= exact_chars ? std::vector<bool>{false, true}
+                                             : std::vector<bool>{true})) {
       PageGuardedBuffer buf(static_cast<size_t>(chars) * sizeof(WCHAR),
                             sizeof(WCHAR));
       ASSERT_TRUE(buf.valid());
       DWORD len = chars;
-      auto *out = use_nonnull_zero ? static_cast<LPWSTR>(buf.data()) : nullptr;
+      auto *out = use_nonnull ? static_cast<LPWSTR>(buf.data()) : nullptr;
       const DWORD err = DokanNpGetConnection(&t, m_drive, out, &len);
       EXPECT_TRUE(buf.CheckCanaries()) << "chars=" << chars;
-      if (chars < exact_chars) {
+      if (!use_nonnull || chars < exact_chars) {
         EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA)) << "chars=" << chars;
         EXPECT_EQ(len, exact_chars);
       } else {
@@ -68,7 +68,7 @@ TEST(NpFuzzTest, GetConnectionBoundaryGuardPages) {
       DWORD hlen = chars;
       const DWORD herr = DokanNpGetConnection(
           &t, m_drive,
-          use_nonnull_zero ? static_cast<LPWSTR>(hbuf.nonnull_data()) : nullptr,
+          use_nonnull ? static_cast<LPWSTR>(hbuf.nonnull_data()) : nullptr,
           &hlen);
       EXPECT_EQ(herr, err);
     }
@@ -85,8 +85,9 @@ TEST(NpFuzzTest, FormatNetworkNameBoundaryGuardPages) {
 
   for (DWORD chars :
        {0UL, 1UL, 2UL, exact_chars - 1, exact_chars, exact_chars + 1}) {
-    for (const bool use_nonnull : (chars == 0 ? std::vector<bool>{false, true}
-                                              : std::vector<bool>{true})) {
+    for (const bool use_nonnull :
+         (chars == 0 || chars >= exact_chars ? std::vector<bool>{false, true}
+                                             : std::vector<bool>{true})) {
       PageGuardedBuffer buf(static_cast<size_t>(chars) * sizeof(WCHAR),
                             sizeof(WCHAR));
       ASSERT_TRUE(buf.valid());
@@ -95,7 +96,7 @@ TEST(NpFuzzTest, FormatNetworkNameBoundaryGuardPages) {
       const DWORD err =
           DokanNpFormatNetworkName(input, out, &len, WNFMT_INENUM, 80);
       EXPECT_TRUE(buf.CheckCanaries()) << "chars=" << chars;
-      if (chars < exact_chars) {
+      if (!use_nonnull || chars < exact_chars) {
         EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA));
         EXPECT_EQ(len, exact_chars);
       } else {
@@ -126,8 +127,9 @@ TEST(NpFuzzTest, GetUniversalNameBoundaryGuardPages) {
             : static_cast<DWORD>(sizeof(REMOTE_NAME_INFOW));
 
     for (DWORD sz : BoundarySizes(exact, min_struct)) {
-      for (const bool use_nonnull : (sz == 0 ? std::vector<bool>{false, true}
-                                             : std::vector<bool>{true})) {
+      for (const bool use_nonnull :
+           (sz == 0 || sz >= exact ? std::vector<bool>{false, true}
+                                   : std::vector<bool>{true})) {
         PageGuardedBuffer buf(sz, sizeof(void *));
         ASSERT_TRUE(buf.valid());
         DWORD reported = sz;
@@ -135,7 +137,7 @@ TEST(NpFuzzTest, GetUniversalNameBoundaryGuardPages) {
         const DWORD err = DokanNpGetUniversalName(&t, L"M:\\sub\\file.txt",
                                                   level, out, &reported);
         EXPECT_TRUE(buf.CheckCanaries()) << "level=" << level << " sz=" << sz;
-        if (sz < exact) {
+        if (!use_nonnull || sz < exact) {
           EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA))
               << "level=" << level << " sz=" << sz;
           EXPECT_EQ(reported, exact);
@@ -175,7 +177,8 @@ TEST(NpFuzzTest, ResourceInformationAndParentBoundaryGuardPages) {
   for (DWORD sz :
        BoundarySizes(info_exact, static_cast<DWORD>(sizeof(NETRESOURCEW)))) {
     for (const bool use_nonnull :
-         (sz == 0 ? std::vector<bool>{false, true} : std::vector<bool>{true})) {
+         (sz == 0 || sz >= info_exact ? std::vector<bool>{false, true}
+                                      : std::vector<bool>{true})) {
       PageGuardedBuffer buf(sz, alignof(NETRESOURCEW));
       ASSERT_TRUE(buf.valid());
       DWORD reported = sz;
@@ -184,7 +187,7 @@ TEST(NpFuzzTest, ResourceInformationAndParentBoundaryGuardPages) {
       const DWORD err =
           DokanNpGetResourceInformation(&t, &nr, out, &reported, &sys_part);
       EXPECT_TRUE(buf.CheckCanaries()) << "info sz=" << sz;
-      if (sz < info_exact) {
+      if (!use_nonnull || sz < info_exact) {
         EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA)) << "info sz=" << sz;
         EXPECT_EQ(reported, info_exact);
       } else {
@@ -210,15 +213,16 @@ TEST(NpFuzzTest, ResourceInformationAndParentBoundaryGuardPages) {
               static_cast<DWORD>(WN_MORE_DATA));
     for (DWORD sz : BoundarySizes(parent_exact,
                                   static_cast<DWORD>(sizeof(NETRESOURCEW)))) {
-      for (const bool use_nonnull : (sz == 0 ? std::vector<bool>{false, true}
-                                             : std::vector<bool>{true})) {
+      for (const bool use_nonnull :
+           (sz == 0 || sz >= parent_exact ? std::vector<bool>{false, true}
+                                          : std::vector<bool>{true})) {
         PageGuardedBuffer buf(sz, alignof(NETRESOURCEW));
         ASSERT_TRUE(buf.valid());
         DWORD reported = sz;
         void *out = use_nonnull ? buf.data() : nullptr;
         const DWORD err = DokanNpGetResourceParent(&t, &nr, out, &reported);
         EXPECT_TRUE(buf.CheckCanaries()) << "parent sz=" << sz;
-        if (sz < parent_exact) {
+        if (!use_nonnull || sz < parent_exact) {
           EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA))
               << "parent sz=" << sz;
           EXPECT_EQ(reported, parent_exact);
@@ -247,17 +251,37 @@ TEST(NpFuzzTest, EnumResourceBoundaryGuardPagesAcrossScopes) {
     ASSERT_EQ(DokanNpOpenEnum(&t, scope, RESOURCETYPE_ANY, 0, nullptr, &h),
               static_cast<DWORD>(WN_SUCCESS));
 
-    // Probe exact bytes for 1 entry.
+    // Probe exact bytes for entry 1 and entry 2 so we also fuzz the
+    // multi-entry partial-page boundary (copied == 1, entry 2 overflows).
     DWORD count = 1;
     DWORD exact = 0;
     ASSERT_EQ(DokanNpEnumResource(h, &count, nullptr, &exact),
               static_cast<DWORD>(WN_MORE_DATA));
+    std::vector<uint8_t> scratch(exact, 0);
+    count = 1;
+    DWORD scratch_sz = exact;
+    ASSERT_EQ(DokanNpEnumResource(h, &count, scratch.data(), &scratch_sz),
+              static_cast<DWORD>(WN_SUCCESS));
+    DWORD exact_second = 0;
+    count = 1;
+    ASSERT_EQ(DokanNpEnumResource(h, &count, nullptr, &exact_second),
+              static_cast<DWORD>(WN_MORE_DATA));
     EXPECT_EQ(DokanNpCloseEnum(h), static_cast<DWORD>(WN_SUCCESS));
 
-    for (DWORD sz :
+    std::set<DWORD> sizes;
+    for (DWORD s :
          BoundarySizes(exact, static_cast<DWORD>(sizeof(NETRESOURCEW)))) {
-      for (const bool use_nonnull : (sz == 0 ? std::vector<bool>{false, true}
-                                             : std::vector<bool>{true})) {
+      sizes.insert(s);
+    }
+    const DWORD exact_two = exact + exact_second;
+    for (DWORD s : BoundarySizes(exact_two)) {
+      sizes.insert(s);
+    }
+
+    for (DWORD sz : sizes) {
+      for (const bool use_nonnull :
+           (sz == 0 || sz >= exact ? std::vector<bool>{false, true}
+                                   : std::vector<bool>{true})) {
         ASSERT_EQ(DokanNpOpenEnum(&t, scope, RESOURCETYPE_ANY, 0, nullptr, &h),
                   static_cast<DWORD>(WN_SUCCESS));
         PageGuardedBuffer buf(sz, alignof(NETRESOURCEW));
@@ -267,14 +291,15 @@ TEST(NpFuzzTest, EnumResourceBoundaryGuardPagesAcrossScopes) {
         void *out = use_nonnull ? buf.data() : nullptr;
         const DWORD err = DokanNpEnumResource(h, &c, out, &reported);
         EXPECT_TRUE(buf.CheckCanaries()) << "scope=" << scope << " sz=" << sz;
-        if (sz < exact) {
+        if (!use_nonnull || sz < exact) {
           EXPECT_EQ(err, static_cast<DWORD>(WN_MORE_DATA))
               << "scope=" << scope << " sz=" << sz;
           EXPECT_GE(reported, exact);
         } else {
           EXPECT_EQ(err, static_cast<DWORD>(WN_SUCCESS))
               << "scope=" << scope << " sz=" << sz;
-          EXPECT_GE(c, 1u);
+          const DWORD expected_count = (sz < exact_two) ? 1u : 2u;
+          EXPECT_EQ(c, expected_count) << "scope=" << scope << " sz=" << sz;
           AssertNetResourcePointersContained(
               static_cast<const NETRESOURCEW *>(out), c, out, sz);
         }

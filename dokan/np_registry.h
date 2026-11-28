@@ -46,6 +46,12 @@ extern "C" {
 // else a new string to release with DokanProviderOrderFree.
 DWORD DokanProviderOrderAdd(LPCWSTR Order, LPCWSTR Provider, LPWSTR *NewOrder);
 
+// Inserts Provider immediately before BeforeProvider in Order (or appends it
+// when BeforeProvider is NULL or absent) unless Provider is already present.
+// *NewOrder follows the DokanProviderOrderAdd convention.
+DWORD DokanProviderOrderAddBefore(LPCWSTR Order, LPCWSTR Provider,
+                                  LPCWSTR BeforeProvider, LPWSTR *NewOrder);
+
 // Removes every token equal to Provider from Order. Other non-empty tokens are
 // kept, without their surrounding blanks. *NewOrder follows the
 // DokanProviderOrderAdd convention.

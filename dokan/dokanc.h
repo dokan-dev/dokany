@@ -152,7 +152,7 @@ VOID DOKANAPI DokanDebugMode(BOOL Status);
 
 /**
  * \brief Create an start a Windows service.
- * 
+ *
  * Note: This is only used by dokanctl to install the Dokan driver.
  */
 BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
@@ -166,14 +166,22 @@ BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
 BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName);
 
 /**
- * \brief Install dokan network provider.
+ * \brief Install the Dokan network provider.
+ *
+ * Registers the `NetworkProvider` service key and inserts the provider into
+ * `ProviderOrder` (before any legacy `Dokan2` entry). On failure, returns
+ * `FALSE` and sets the Win32 error code via `SetLastError`.
  *
  * Note: This is only used by dokanctl.
  */
 BOOL DOKANAPI DokanNetworkProviderInstall();
 
 /**
- * \brief Uninstall dokan network provider.
+ * \brief Uninstall the Dokan network provider.
+ *
+ * Removes the provider from `ProviderOrder` and deletes its `NetworkProvider`
+ * service key. On failure, returns `FALSE` and sets the Win32 error code via
+ * `SetLastError`.
  *
  * Note: This is only used by dokanctl.
  */
@@ -181,7 +189,7 @@ BOOL DOKANAPI DokanNetworkProviderUninstall();
 
 /**
  * \brief Change the current debug log level in the driver.
- * 
+ *
  * See DOKAN_DEBUG_* in util/log.h of the driver folder
  * for the different options.
  */

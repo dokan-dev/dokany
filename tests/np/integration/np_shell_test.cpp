@@ -208,8 +208,7 @@ TEST(ShellNamespaceTest, ScopedShareDisplayNameAndDisappearanceAfterUnmount) {
                        nullptr);
     if (FAILED(hr) || share_pidl.pidl == nullptr) {
       if (!is_desktop && (hr == REGDB_E_CLASSNOTREG || hr == E_NOTIMPL ||
-                          hr == CLASS_E_CLASSNOTAVAILABLE ||
-                          hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))) {
+                          hr == CLASS_E_CLASSNOTAVAILABLE)) {
         GTEST_SKIP() << "Server Core: Shell network namespace unavailable for "
                         "SHParseDisplayName (hr=0x"
                      << std::hex << hr << ")";

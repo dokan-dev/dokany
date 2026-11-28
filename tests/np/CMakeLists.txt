@@ -10,6 +10,10 @@ if(NOT WIN32)
       "dokan_np_tests targets Windows MPR/Win32 APIs and requires WIN32.")
 endif()
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -234,11 +238,7 @@ add_executable(dokan_np_test
     integration/np_hygiene_test.cpp)
 
 target_include_directories(dokan_np_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/integration"
-    "${_np_repo_root}/dokan"
-    "${_np_repo_root}/sys"
-    "${_np_repo_root}/dokan_np")
-target_compile_definitions(dokan_np_test PRIVATE ${_np_common_defs})
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration")
 target_link_libraries(dokan_np_test PRIVATE
     dokan_np_core_sut
     GTest::gtest

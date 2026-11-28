@@ -573,12 +573,30 @@ public static class TokenPrivileges {
     if ($Shard -in @('all', 'shard2')) {
         $npResultsDir = 'C:\ci\np-results'
         New-Item -ItemType Directory -Force -Path $npResultsDir | Out-Null
-        $npTestX64 = 'C:\ci\np\x64\dokan_np_test.exe'
-        $npTestX86 = 'C:\ci\np\x86\dokan_np_test.exe'
-        Write-Host '=== Running dokan_np_test (x64) ===' -ForegroundColor Cyan
-        Exec-External { & $npTestX64 "--mirror_exe=$mirrorX64" '--secondary_user=dokan_ifstest' '--secondary_pass=D0kan_1fstest' '--test_live_registry' "--gtest_output=xml:$npResultsDir\dokan_np_test_x64.xml" }
-        Write-Host '=== Running dokan_np_test (x86 / WOW64) ===' -ForegroundColor Cyan
-        Exec-External { & $npTestX86 "--mirror_exe=$mirrorX86" '--secondary_user=dokan_ifstest' '--secondary_pass=D0kan_1fstest' "--gtest_output=xml:$npResultsDir\dokan_np_test_x86.xml" }
+        $npRuns = @(
+            @{ Arch = 'x64'; Exe = 'C:\ci\np\x64\dokan_np_test.exe'; Mirror = $mirrorX64; ExtraArgs = @('--test_live_registry') },
+            @{ Arch = 'x86'; Exe = 'C:\ci\np\x86\dokan_np_test.exe'; Mirror = $mirrorX86; ExtraArgs = @() }
+        )
+        $failedNpArches = @()
+        foreach ($run in $npRuns) {
+            Write-Host "=== Running dokan_np_test ($($run.Arch)) ===" -ForegroundColor Cyan
+            $npArgs = @(
+                "--mirror_exe=$($run.Mirror)",
+                '--secondary_user=dokan_ifstest',
+                '--secondary_pass=D0kan_1fstest'
+            ) + $run.ExtraArgs + @(
+                "--gtest_output=xml:$npResultsDir\dokan_np_test_$($run.Arch).xml"
+            )
+            try {
+                Exec-External { & $run.Exe @npArgs }
+            } catch {
+                Write-Host "ERROR: dokan_np_test ($($run.Arch)) failed: $($_.Exception.Message)" -ForegroundColor Red
+                $failedNpArches += $run.Arch
+            }
+        }
+        if ($failedNpArches.Count -gt 0) {
+            throw "dokan_np_test failed for architecture(s): $($failedNpArches -join ', ')"
+        }
     }
 
     Write-Host '=== Driver Verifier statistics ===' -ForegroundColor Cyan

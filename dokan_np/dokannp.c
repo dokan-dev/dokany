@@ -22,7 +22,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 // Network provider entry points (npapi.h) exported by dokannp3.dll. This DLL
 // is loaded into Explorer and into every process using the WNet API, so it
-// keeps no state, does no work in DllMain, imports only KERNEL32.dll and emits
+// keeps no provider state, runs no custom DllMain logic (using the default
+// statically linked /MT CRT entry point), imports only KERNEL32.dll, and emits
 // no debug output in release builds.
 
 #include "np_core.h"

@@ -89,8 +89,9 @@ DWORD DokanNpTableBuilderCreate(DOKAN_NP_TABLE_BUILDER **Builder);
 // 'A'..'Z', 'a'..'z', or 0 (folder or driveless UNC mount). TransportKey may be
 // NULL only when TransportKeyLength is 0.
 // Returns ERROR_SUCCESS when added, ERROR_INVALID_NAME when the entry is
-// rejected (not a valid network-visible mount; the caller continues with the
-// next entry), ERROR_NOT_ENOUGH_MEMORY or ERROR_INVALID_PARAMETER otherwise.
+// rejected (not a valid network-visible mount, or the builder has reached
+// DOKAN_NP_MAX_ENTRIES; the caller continues with the next entry),
+// ERROR_NOT_ENOUGH_MEMORY or ERROR_INVALID_PARAMETER otherwise.
 DWORD DokanNpTableBuilderAdd(DOKAN_NP_TABLE_BUILDER *Builder, LPCWSTR UncName,
                              SIZE_T UncNameLength, WCHAR DriveLetter,
                              ULONG Flags, LPCWSTR TransportKey,
@@ -143,6 +144,9 @@ typedef struct _DOKAN_NP_TRANSPORT {
 static __inline DWORD
 DokanNpTransportQueryMounts(const DOKAN_NP_TRANSPORT *Transport,
                             DOKAN_NP_MOUNT_TABLE **Table) {
+  if (Table == NULL) {
+    return WN_BAD_VALUE;
+  }
   *Table = NULL;
   if (Transport == NULL || Transport->QueryMounts == NULL) {
     return WN_NO_NETWORK;

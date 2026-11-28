@@ -454,5 +454,6 @@ function Test-DokanStaticCrtImports {
         throw ($details -join "`n")
     }
 
-    return [string[]]$importedDlls.ToArray()
+    [string[]]$result = $importedDlls.ToArray()
+    Write-Output -NoEnumerate -InputObject $result
 }
