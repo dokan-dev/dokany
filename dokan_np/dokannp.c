@@ -27,6 +27,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "../dokan/dokan.h"
+#include "public.h"
 #include <limits.h>
 #include <malloc.h>
 #include <npapi.h>

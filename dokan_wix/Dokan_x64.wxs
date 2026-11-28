@@ -200,8 +200,6 @@
 						<Directory Id="DOKANINCLUDEDIR" Name="dokan">
 							<Component Id="IncludeDokanFilesComponent" Guid="{58BD0E34-73EB-45FB-BD4F-426E4FA7A293}" Bitness="always64">
 								<File Id="dokanH" Source="..\dokan\dokan.h" Name="dokan.h" KeyPath="yes"/>
-								<File Id="fileinfoH" Source="..\dokan\fileinfo.h" Name="fileinfo.h" KeyPath="no"/>
-								<File Id="publicH" Source="..\sys\public.h " Name="public.h" KeyPath="no"/>
 							</Component>
 						</Directory>
 						<Component Id="IncludeFuseCompatFilesComponent" Guid="{BCB1964F-DFD1-4EE2-A8A6-5015DAB614F4}" Bitness="always64">

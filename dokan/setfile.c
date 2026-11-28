@@ -83,8 +83,16 @@ DokanSetBasicInformation(PEVENT_CONTEXT EventContext, PDOKAN_FILE_INFO FileInfo,
     return STATUS_NOT_IMPLEMENTED;
   }
 
+  DOKAN_BASIC_INFORMATION dokanBasicInfo;
+  ZeroMemory(&dokanBasicInfo, sizeof(dokanBasicInfo));
+  dokanBasicInfo.CreationTime = basicInfo->CreationTime;
+  dokanBasicInfo.LastAccessTime = basicInfo->LastAccessTime;
+  dokanBasicInfo.LastWriteTime = basicInfo->LastWriteTime;
+  dokanBasicInfo.ChangeTime = basicInfo->ChangeTime;
+  dokanBasicInfo.FileAttributes = basicInfo->FileAttributes;
+
   return DokanOperations->SetFileBasicInformation(
-      EventContext->Operation.SetFile.FileName, basicInfo, FileInfo);
+      EventContext->Operation.SetFile.FileName, &dokanBasicInfo, FileInfo);
 }
 
 NTSTATUS

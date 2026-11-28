@@ -29,9 +29,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 
-#include "fileinfo.h"
-#include "public.h"
-
 /** \cond */
 #ifndef _In_
 #define _In_
@@ -76,6 +73,10 @@ extern "C" {
  */
 /** @{ */
 
+#ifndef DOKAN_MAJOR_API_VERSION
+/** Major API version string used to construct driver and service names. */
+#define DOKAN_MAJOR_API_VERSION L"3"
+#endif
 /** The current Dokan version (300 means ver 3.0.0). \ref DOKAN_OPTIONS.Version */
 #define DOKAN_VERSION 300
 /** Minimum Dokan version (ver 3.0.0) accepted. */
@@ -84,6 +85,156 @@ extern "C" {
 #define DOKAN_DRIVER_NAME L"dokan" DOKAN_MAJOR_API_VERSION L".sys"
 /** Network provider name including the DOKAN_MAJOR_API_VERSION */
 #define DOKAN_NP_NAME L"Dokan" DOKAN_MAJOR_API_VERSION
+#ifndef VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE
+/** Maximum size in bytes of \ref DOKAN_OPTIONS.VolumeSecurityDescriptor. */
+#define VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE (1024 * 16)
+#endif
+
+/** @} */
+
+/**
+ * \defgroup DOKAN_NT_CONSTANTS NT File Operation Constants
+ * \brief Public NT create, disposition, rename, and wildcard constants used
+ *        with \ref DOKAN_OPERATIONS callbacks and \ref DokanIsNameInExpression.
+ *
+ * Each constant is guarded with \c \#ifndef and uses the exact literal value
+ * from the Windows SDK and WDK headers so \c <dokan/dokan.h> can be included
+ * before or after \c <winternl.h> without macro redefinition warnings.
+ */
+/** @{ */
+
+#ifndef FILE_SUPERSEDE
+/** Create disposition: replace existing file or create a new file. */
+#define FILE_SUPERSEDE 0x00000000
+#endif
+#ifndef FILE_OPEN
+/** Create disposition: open existing file; fail if it does not exist. */
+#define FILE_OPEN 0x00000001
+#endif
+#ifndef FILE_CREATE
+/** Create disposition: create a new file; fail if it already exists. */
+#define FILE_CREATE 0x00000002
+#endif
+#ifndef FILE_OPEN_IF
+/** Create disposition: open existing file or create a new file. */
+#define FILE_OPEN_IF 0x00000003
+#endif
+#ifndef FILE_OVERWRITE
+/** Create disposition: open and overwrite existing file; fail if absent. */
+#define FILE_OVERWRITE 0x00000004
+#endif
+#ifndef FILE_OVERWRITE_IF
+/** Create disposition: overwrite existing file or create a new file. */
+#define FILE_OVERWRITE_IF 0x00000005
+#endif
+#ifndef FILE_MAXIMUM_DISPOSITION
+/** Maximum valid NT create disposition value. */
+#define FILE_MAXIMUM_DISPOSITION 0x00000005
+#endif
+
+#ifndef FILE_DIRECTORY_FILE
+/** Create option: target must be a directory. */
+#define FILE_DIRECTORY_FILE 0x00000001
+#endif
+#ifndef FILE_WRITE_THROUGH
+/** Create option: write directly through any intermediate cache. */
+#define FILE_WRITE_THROUGH 0x00000002
+#endif
+#ifndef FILE_SEQUENTIAL_ONLY
+/** Create option: file access will be sequential. */
+#define FILE_SEQUENTIAL_ONLY 0x00000004
+#endif
+#ifndef FILE_NO_INTERMEDIATE_BUFFERING
+/** Create option: bypass system file cache for reads and writes. */
+#define FILE_NO_INTERMEDIATE_BUFFERING 0x00000008
+#endif
+#ifndef FILE_SYNCHRONOUS_IO_ALERT
+/** Create option: synchronous I/O with alertable waits. */
+#define FILE_SYNCHRONOUS_IO_ALERT 0x00000010
+#endif
+#ifndef FILE_SYNCHRONOUS_IO_NONALERT
+/** Create option: synchronous I/O with non-alertable waits. */
+#define FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
+#endif
+#ifndef FILE_NON_DIRECTORY_FILE
+/** Create option: target must not be a directory. */
+#define FILE_NON_DIRECTORY_FILE 0x00000040
+#endif
+#ifndef FILE_NO_EA_KNOWLEDGE
+/** Create option: caller does not understand extended attributes. */
+#define FILE_NO_EA_KNOWLEDGE 0x00000200
+#endif
+#ifndef FILE_RANDOM_ACCESS
+/** Create option: file access will be random. */
+#define FILE_RANDOM_ACCESS 0x00000800
+#endif
+#ifndef FILE_DELETE_ON_CLOSE
+/** Create option: delete the file when the last handle closes. */
+#define FILE_DELETE_ON_CLOSE 0x00001000
+#endif
+#ifndef FILE_OPEN_BY_FILE_ID
+/** Create option: FileName contains a file ID rather than a path. */
+#define FILE_OPEN_BY_FILE_ID 0x00002000
+#endif
+#ifndef FILE_OPEN_FOR_BACKUP_INTENT
+/** Create option: open for backup or restore semantics. */
+#define FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
+#endif
+#ifndef FILE_OPEN_REPARSE_POINT
+/** Create option: open a reparse point directly without normal reparse processing. */
+#define FILE_OPEN_REPARSE_POINT 0x00200000
+#endif
+
+#ifndef FILE_DISPOSITION_DO_NOT_DELETE
+/** Disposition flag: clear delete-on-close disposition. */
+#define FILE_DISPOSITION_DO_NOT_DELETE 0x00000000
+#endif
+#ifndef FILE_DISPOSITION_DELETE
+/** Disposition flag: mark file or directory for deletion. */
+#define FILE_DISPOSITION_DELETE 0x00000001
+#endif
+#ifndef FILE_DISPOSITION_POSIX_SEMANTICS
+/** Disposition flag: request POSIX unlink semantics on delete. */
+#define FILE_DISPOSITION_POSIX_SEMANTICS 0x00000002
+#endif
+#ifndef FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK
+/** Disposition flag: force an image section check before deletion. */
+#define FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK 0x00000004
+#endif
+#ifndef FILE_DISPOSITION_ON_CLOSE
+/** Disposition flag: modify the per-handle delete-on-close state. */
+#define FILE_DISPOSITION_ON_CLOSE 0x00000008
+#endif
+#ifndef FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+/** Disposition flag: allow deletion even when FILE_ATTRIBUTE_READONLY is set. */
+#define FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE 0x00000010
+#endif
+
+#ifndef FILE_RENAME_REPLACE_IF_EXISTS
+/** Rename flag: replace target if it already exists. */
+#define FILE_RENAME_REPLACE_IF_EXISTS 0x00000001
+#endif
+#ifndef FILE_RENAME_POSIX_SEMANTICS
+/** Rename flag: request POSIX replacement semantics on rename. */
+#define FILE_RENAME_POSIX_SEMANTICS 0x00000002
+#endif
+#ifndef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+/** Rename flag: allow replacing a target with FILE_ATTRIBUTE_READONLY set. */
+#define FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040
+#endif
+
+#ifndef DOS_STAR
+/** DOS wildcard: matches zero or more characters without consuming the last '.'. */
+#define DOS_STAR (L'<')
+#endif
+#ifndef DOS_QM
+/** DOS wildcard: matches one non-'.' character, or zero at '.' or end of name. */
+#define DOS_QM (L'>')
+#endif
+#ifndef DOS_DOT
+/** DOS wildcard: matches a literal '.', or zero characters at end of name. */
+#define DOS_DOT (L'"')
+#endif
 
 /** @} */
 
@@ -154,6 +305,103 @@ extern "C" {
 #define DOKAN_OPTION_ALLOW_IPC_BATCHING (1 << 12)
 
 /** @} */
+
+/**
+ * \struct DOKAN_UNICODE_STRING
+ * \brief Layout-compatible counted UTF-16 string descriptor matching NT
+ *        \c UNICODE_STRING without requiring \c <winternl.h>.
+ */
+typedef struct _DOKAN_UNICODE_STRING {
+  /** Length, in bytes, of the string stored in \ref Buffer (excluding any NUL). */
+  USHORT Length;
+  /** Allocated capacity, in bytes, of \ref Buffer. */
+  USHORT MaximumLength;
+  /** Pointer to the UTF-16 character buffer. */
+  PWSTR Buffer;
+} DOKAN_UNICODE_STRING, *PDOKAN_UNICODE_STRING;
+
+/**
+ * \struct DOKAN_ACCESS_STATE
+ * \brief User-mode copy of the kernel \c ACCESS_STATE passed during
+ *        \ref DOKAN_OPERATIONS.ZwCreateFile.
+ */
+typedef struct _DOKAN_ACCESS_STATE {
+  /** Whether security evaluation has already been performed. */
+  BOOLEAN SecurityEvaluated;
+  /** Whether an audit event should be generated for this open. */
+  BOOLEAN GenerateAudit;
+  /** Whether an audit event should be generated when the handle closes. */
+  BOOLEAN GenerateOnClose;
+  /** Whether privilege use should be audited. */
+  BOOLEAN AuditPrivileges;
+  /** Access state flags from the kernel \c ACCESS_STATE. */
+  ULONG Flags;
+  /** Access rights not yet granted to the caller. */
+  ACCESS_MASK RemainingDesiredAccess;
+  /** Access rights already granted to the caller. */
+  ACCESS_MASK PreviouslyGrantedAccess;
+  /** Original access rights requested by the caller. */
+  ACCESS_MASK OriginalDesiredAccess;
+  /** Optional security descriptor for newly created objects, or \c NULL. */
+  PSECURITY_DESCRIPTOR SecurityDescriptor;
+  /** Counted UTF-16 object name from the kernel \c ACCESS_STATE. */
+  DOKAN_UNICODE_STRING ObjectName;
+  /** Counted UTF-16 object type name from the kernel \c ACCESS_STATE. */
+  DOKAN_UNICODE_STRING ObjectType;
+} DOKAN_ACCESS_STATE, *PDOKAN_ACCESS_STATE;
+
+/**
+ * \struct DOKAN_IO_SECURITY_CONTEXT
+ * \brief User-mode copy of the kernel \c IO_SECURITY_CONTEXT passed to
+ *        \ref DOKAN_OPERATIONS.ZwCreateFile.
+ */
+typedef struct _DOKAN_IO_SECURITY_CONTEXT {
+  /** Access state and optional security descriptor for the create request. */
+  DOKAN_ACCESS_STATE AccessState;
+  /** Access rights requested for the create operation. */
+  ACCESS_MASK DesiredAccess;
+} DOKAN_IO_SECURITY_CONTEXT, *PDOKAN_IO_SECURITY_CONTEXT;
+
+/**
+ * \struct DOKAN_MOUNT_POINT_INFO
+ * \brief Active Dokan mount point entry returned by \ref DokanGetMountPointList.
+ */
+typedef struct _DOKAN_MOUNT_POINT_INFO {
+  /** File system device type (disk or network). */
+  ULONG Type;
+  /** Mount point, such as \c "M:\\" (drive letter) or an NTFS directory path. */
+  WCHAR MountPoint[MAX_PATH];
+  /** UNC name used for a network volume, or an empty string. */
+  WCHAR UNCName[64];
+  /** Kernel disk device name. */
+  WCHAR DeviceName[64];
+  /** Session ID of the mounting process, or \c (ULONG)-1 for all sessions. */
+  ULONG SessionId;
+  /** Bitmask of mount options active on this mount point. */
+  ULONG MountOptions;
+} DOKAN_MOUNT_POINT_INFO, *PDOKAN_MOUNT_POINT_INFO;
+
+/**
+ * \struct DOKAN_BASIC_INFORMATION
+ * \brief NT-native timestamps and file attributes passed to
+ *        \ref DOKAN_OPERATIONS.SetFileBasicInformation.
+ *
+ * Per [MS-FSCC], a timestamp value of 0 leaves that timestamp unchanged, -1
+ * freezes automatic updates on the handle, and -2 restores automatic updates.
+ * A \ref FileAttributes value of 0 leaves file attributes unchanged.
+ */
+typedef struct _DOKAN_BASIC_INFORMATION {
+  /** File creation time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
+  LARGE_INTEGER CreationTime;
+  /** File last access time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
+  LARGE_INTEGER LastAccessTime;
+  /** File last write time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
+  LARGE_INTEGER LastWriteTime;
+  /** File metadata change time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
+  LARGE_INTEGER ChangeTime;
+  /** Bitmask of \c FILE_ATTRIBUTE_* flags, or 0 to leave attributes unchanged. */
+  ULONG FileAttributes;
+} DOKAN_BASIC_INFORMATION, *PDOKAN_BASIC_INFORMATION;
 
 typedef VOID *DOKAN_HANDLE, **PDOKAN_HANDLE;
 
@@ -659,13 +907,13 @@ typedef struct _DOKAN_OPERATIONS {
   * means do not modify attributes.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param BasicInfo Pointer to \ref FILE_BASIC_INFORMATION containing timestamps and attributes.
+  * \param BasicInfo Pointer to \ref DOKAN_BASIC_INFORMATION containing timestamps and attributes.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   */
   NTSTATUS(DOKAN_CALLBACK *SetFileBasicInformation)(
       _In_ LPCWSTR FileName,
-      _In_ const FILE_BASIC_INFORMATION *BasicInfo,
+      _In_ const DOKAN_BASIC_INFORMATION *BasicInfo,
       _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
 
   /**

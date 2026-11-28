@@ -455,7 +455,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_findfiles(LPCWSTR filename,
 }
 
 static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
-    LPCWSTR filename, const FILE_BASIC_INFORMATION *basic_info,
+    LPCWSTR filename, const DOKAN_BASIC_INFORMATION *basic_info,
     PDOKAN_FILE_INFO dokanfileinfo) {
   auto filenodes = GET_FS_INSTANCE;
   auto filename_str = std::wstring(filename);

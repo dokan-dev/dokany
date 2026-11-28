@@ -28,11 +28,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <assert.h>
 #include <stddef.h>
 
-C_ASSERT(sizeof(FILE_STANDARD_LINK_INFORMATION) == 12);
-C_ASSERT(sizeof(FILE_STAT_INFORMATION) == 72);
-C_ASSERT(sizeof(FILE_STAT_LX_INFORMATION) == 96);
+C_ASSERT(sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION) == 12);
+C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_INFORMATION) == 72);
+C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION) == 96);
 C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 80);
 C_ASSERT(sizeof(DOKAN_FIND_DATA) == 592);
+C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40);
 
 LARGE_INTEGER DokanResolveChangeTime(LARGE_INTEGER ChangeTime,
                                      LARGE_INTEGER LastWriteTime) {
@@ -279,14 +280,14 @@ DokanFillIdInfo(PFILE_ID_INFORMATION IdInfo,
 }
 
 NTSTATUS
-DokanFillFileStandardLinkInfo(PFILE_STANDARD_LINK_INFORMATION LinkInfo,
+DokanFillFileStandardLinkInfo(PDOKAN_NT_FILE_STANDARD_LINK_INFORMATION LinkInfo,
                               const DOKAN_FILE_INFORMATION *FileInfo,
                               PULONG RemainingLength) {
-  if (*RemainingLength < sizeof(FILE_STANDARD_LINK_INFORMATION)) {
+  if (*RemainingLength < sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION)) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  RtlZeroMemory(LinkInfo, sizeof(FILE_STANDARD_LINK_INFORMATION));
+  RtlZeroMemory(LinkInfo, sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION));
   LinkInfo->NumberOfAccessibleLinks = FileInfo->NumberOfLinks;
   LinkInfo->TotalNumberOfLinks = FileInfo->NumberOfLinks;
   // A future dokan3.sys update will populate DeletePending from
@@ -296,7 +297,7 @@ DokanFillFileStandardLinkInfo(PFILE_STANDARD_LINK_INFORMATION LinkInfo,
   LinkInfo->Directory =
       (FileInfo->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? TRUE : FALSE;
 
-  *RemainingLength -= sizeof(FILE_STANDARD_LINK_INFORMATION);
+  *RemainingLength -= sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION);
 
   return STATUS_SUCCESS;
 }
@@ -320,32 +321,32 @@ DokanFillFileStandardLinkInfo(PFILE_STANDARD_LINK_INFORMATION LinkInfo,
   } while (0)
 
 NTSTATUS
-DokanFillFileStatInfo(PFILE_STAT_INFORMATION StatInfo,
+DokanFillFileStatInfo(PDOKAN_NT_FILE_STAT_INFORMATION StatInfo,
                       const DOKAN_FILE_INFORMATION *FileInfo,
                       PULONG RemainingLength, PDOKAN_INSTANCE DokanInstance) {
-  if (*RemainingLength < sizeof(FILE_STAT_INFORMATION)) {
+  if (*RemainingLength < sizeof(DOKAN_NT_FILE_STAT_INFORMATION)) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
   DOKAN_FILL_STAT_COMMON(StatInfo, FileInfo, DokanInstance->DokanOptions);
 
-  *RemainingLength -= sizeof(FILE_STAT_INFORMATION);
+  *RemainingLength -= sizeof(DOKAN_NT_FILE_STAT_INFORMATION);
 
   return STATUS_SUCCESS;
 }
 
 NTSTATUS
-DokanFillFileStatLxInfo(PFILE_STAT_LX_INFORMATION StatLxInfo,
+DokanFillFileStatLxInfo(PDOKAN_NT_FILE_STAT_LX_INFORMATION StatLxInfo,
                         const DOKAN_FILE_INFORMATION *FileInfo,
                         PULONG RemainingLength, PDOKAN_INSTANCE DokanInstance) {
-  if (*RemainingLength < sizeof(FILE_STAT_LX_INFORMATION)) {
+  if (*RemainingLength < sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION)) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  RtlZeroMemory(StatLxInfo, sizeof(FILE_STAT_LX_INFORMATION));
+  RtlZeroMemory(StatLxInfo, sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION));
   DOKAN_FILL_STAT_COMMON(StatLxInfo, FileInfo, DokanInstance->DokanOptions);
 
-  *RemainingLength -= sizeof(FILE_STAT_LX_INFORMATION);
+  *RemainingLength -= sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION);
 
   return STATUS_SUCCESS;
 }
@@ -504,7 +505,8 @@ DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
     case FileStandardLinkInformation:
       DbgPrint("\tFileStandardLinkInformation\n");
       Status = DokanFillFileStandardLinkInfo(
-          (PFILE_STANDARD_LINK_INFORMATION)IoEvent->EventResult->Buffer,
+          (PDOKAN_NT_FILE_STANDARD_LINK_INFORMATION)
+              IoEvent->EventResult->Buffer,
           DokanFileInfo, &remainingLength);
       break;
 
@@ -563,14 +565,14 @@ DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
     case FileStatInformation:
       DbgPrint("\tFileStatInformation\n");
       Status = DokanFillFileStatInfo(
-          (PFILE_STAT_INFORMATION)IoEvent->EventResult->Buffer, DokanFileInfo,
-          &remainingLength, IoEvent->DokanInstance);
+          (PDOKAN_NT_FILE_STAT_INFORMATION)IoEvent->EventResult->Buffer,
+          DokanFileInfo, &remainingLength, IoEvent->DokanInstance);
       break;
 
     case FileStatLxInformation:
       DbgPrint("\tFileStatLxInformation\n");
       Status = DokanFillFileStatLxInfo(
-          (PFILE_STAT_LX_INFORMATION)IoEvent->EventResult->Buffer,
+          (PDOKAN_NT_FILE_STAT_LX_INFORMATION)IoEvent->EventResult->Buffer,
           DokanFileInfo, &remainingLength, IoEvent->DokanInstance);
       break;
 

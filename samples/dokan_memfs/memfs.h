@@ -29,7 +29,6 @@ THE SOFTWARE.
 #define MEMFS_H_
 
 #include <dokan/dokan.h>
-#include <dokan/fileinfo.h>
 
 #include "filenodes.h"
 #include "memfs_operations.h"
