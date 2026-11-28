@@ -556,6 +556,8 @@ typedef struct _DOKAN_FILE_INFO {
 typedef struct _DOKAN_FILE_INFORMATION {
   /** Bitmask of FILE_ATTRIBUTE_* flags. */
   ULONG FileAttributes;
+  /** Number of hard links to the file. */
+  ULONG NumberOfLinks;
   /** File creation time (100-nanosecond intervals since January 1, 1601 UTC). */
   LARGE_INTEGER CreationTime;
   /** File last access time (100-nanosecond intervals since January 1, 1601 UTC). */
@@ -572,10 +574,6 @@ typedef struct _DOKAN_FILE_INFORMATION {
   LARGE_INTEGER AllocationSize;
   /** Logical file size (end-of-file offset) in bytes. */
   LARGE_INTEGER EndOfFile;
-  /** Volume serial number hosting the file. */
-  ULONG VolumeSerialNumber;
-  /** Number of hard links to the file. */
-  ULONG NumberOfLinks;
   /** 64-bit FileId; zero-extended little-endian into the low 64 bits of FILE_ID_128. */
   ULONG64 FileIndex;
   /** Reparse point tag for FileAttributeTagInformation, FileStatInformation, and FileStatLxInformation. */
@@ -594,6 +592,8 @@ typedef struct _DOKAN_FILE_INFORMATION {
 typedef struct _DOKAN_FIND_DATA {
   /** Bitmask of FILE_ATTRIBUTE_* flags. */
   ULONG FileAttributes;
+  /** Reparse point tag for FileIdExtd* directory queries. */
+  ULONG ReparseTag;
   /** Entry creation time (100-nanosecond intervals since January 1, 1601 UTC). */
   LARGE_INTEGER CreationTime;
   /** Entry last access time (100-nanosecond intervals since January 1, 1601 UTC). */
@@ -612,17 +612,21 @@ typedef struct _DOKAN_FIND_DATA {
   LARGE_INTEGER EndOfFile;
   /** 64-bit FileId; zero-extended little-endian into FILE_ID_128 for FileIdExtd* queries. */
   ULONG64 FileIndex;
-  /** Reparse point tag for FileIdExtd* directory queries. */
-  ULONG ReparseTag;
-  /** NUL-terminated directory entry component name (NTFS max = 255 WCHARs). */
-  WCHAR FileName[MAX_PATH];
+  /**
+   * Non-empty NUL-terminated directory entry component name (at most 32767
+   * WCHARs). Copied by \ref PFillFindData before returning; must remain valid
+   * only for the duration of the \ref PFillFindData call. Passing \c NULL or
+   * an empty string fails the enumeration with \c STATUS_INVALID_PARAMETER;
+   * exceeding 32767 WCHARs fails with \c STATUS_NAME_TOO_LONG.
+   */
+  LPCWSTR FileName;
 } DOKAN_FIND_DATA, *PDOKAN_FIND_DATA;
 
 /**
  * \brief FillFindData Used to add an entry in FindFiles / FindFilesWithPattern operations.
  * \param FindData Directory entry metadata to append.
  * \param DokanFileInfo Information about the directory handle being enumerated.
- * \return 1 if memory allocation failed, otherwise 0.
+ * \return 1 if memory allocation failed or the entry is invalid, otherwise 0.
  */
 typedef int(WINAPI *PFillFindData)(_In_ const DOKAN_FIND_DATA *FindData,
                                    _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
@@ -1131,6 +1135,11 @@ typedef struct _DOKAN_OPERATIONS {
   * \c FILE_READ_ONLY_VOLUME is automatically added to the
   * FileSystemFlags if \ref DOKAN_OPTION_WRITE_PROTECT was
   * specified in DOKAN_OPTIONS when the volume was mounted.
+  *
+  * The returned \p VolumeSerialNumber is cached per mounted instance and is
+  * also used to populate \c FileIdInformation::VolumeSerialNumber. If a
+  * \c FileIdInformation query arrives before any volume query has succeeded,
+  * Dokan may invoke \ref GetVolumeInformation lazily to populate the cache.
   *
   * \param VolumeNameBuffer A pointer to a buffer that receives the name of a specified volume.
   * \param VolumeNameSize The length of a volume name buffer.

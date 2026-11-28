@@ -33,6 +33,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "public.h"
 #include "dokanc.h"
 #include "list.h"
+#include "dokan_dir_list.h"
 #include "dokan_vector.h"
 
 #ifdef __cplusplus
@@ -97,6 +98,10 @@ typedef struct _DOKAN_INSTANCE {
    * Only the first incrementer thread will call it.
    */
   LONG UnmountedCalled;
+  /** Non-zero once CachedVolumeSerialNumber holds a valid volume serial. */
+  volatile LONG VolumeSerialCached;
+  /** Cached volume serial number populated from GetVolumeInformation. */
+  volatile LONG CachedVolumeSerialNumber;
 } DOKAN_INSTANCE, *PDOKAN_INSTANCE;
 
 /**
@@ -111,7 +116,8 @@ typedef struct _DOKAN_OPEN_INFO {
   CRITICAL_SECTION DirScanLock;
   /** Dokan instance linked to the open */
   PDOKAN_INSTANCE DokanInstance;
-  PDOKAN_VECTOR DirList;
+  /** Cached directory enumeration entries for the current scan window. */
+  PDOKAN_DIR_LIST DirList;
   PWCHAR DirListSearchPattern;
   /** Whether the FindFilesWithPattern has returned STATUS_NOT_IMPLEMENTED */
   BOOLEAN UnimplementedFindFilesWithPattern;
@@ -234,6 +240,12 @@ LARGE_INTEGER DokanResolveAllocationSize(LARGE_INTEGER AllocationSize,
 ACCESS_MASK DokanResolveEffectiveAccess(ACCESS_MASK EffectiveAccess);
 
 VOID DokanFillFileId128(ULONG64 FileIndex, FILE_ID_128 *FileId);
+
+VOID DokanCacheVolumeSerialNumber(PDOKAN_INSTANCE DokanInstance,
+                                  ULONG VolumeSerialNumber);
+
+NTSTATUS DokanGetCachedVolumeSerialNumber(PDOKAN_IO_EVENT IoEvent,
+                                          PULONG VolumeSerialNumber);
 
 BOOL DokanMount(PDOKAN_INSTANCE DokanInstance,
                 PDOKAN_OPTIONS DokanOptions);

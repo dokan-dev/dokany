@@ -404,14 +404,12 @@ memfs_getfileInformation(LPCWSTR filename, PDOKAN_FILE_INFORMATION buffer,
   buffer->FileIndex = static_cast<ULONG64>(f->fileindex);
   // We do not track the number of links to the file so we return a fake value.
   buffer->NumberOfLinks = 1;
-  buffer->VolumeSerialNumber = g_volumserial;
 
   spdlog::info(L"GetFileInformation: {} Attributes: {:x} Times: Creation {:x} "
-               L"LastAccess {:x} LastWrite {:x} FileSize {} NumberOfLinks {} "
-               L"VolumeSerialNumber {:x}",
+               L"LastAccess {:x} LastWrite {:x} FileSize {} NumberOfLinks {}",
                filename_str, f->attributes.load(), f->times.creation.load(),
                f->times.lastaccess.load(), f->times.lastwrite.load(), strLength,
-               buffer->NumberOfLinks, buffer->VolumeSerialNumber);
+               buffer->NumberOfLinks);
 
   return STATUS_SUCCESS;
 }
@@ -429,11 +427,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_findfiles(LPCWSTR filename,
   for (const auto& f : files) {
     if (f->main_stream) continue; // Do not list File Streams
     const auto fileNodeName = memfs_helper::GetFileName(f->get_filename());
-    if (fileNodeName.size() >= MAX_PATH)
-      continue;
-    std::copy(fileNodeName.begin(), fileNodeName.end(),
-              std::begin(findData.FileName));
-    findData.FileName[fileNodeName.length()] = L'\0';
+    findData.FileName = fileNodeName.c_str();
     findData.FileAttributes = f->attributes;
     findData.CreationTime.QuadPart = f->times.creation;
     findData.LastAccessTime.QuadPart = f->times.lastaccess;

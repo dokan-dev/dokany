@@ -265,6 +265,7 @@
     <ClCompile Include="create.c" />
     <ClCompile Include="directory.c" />
     <ClCompile Include="dokan.c" />
+    <ClCompile Include="dokan_dir_list.c" />
     <ClCompile Include="dokan_pool.c" />
     <ClCompile Include="dokan_vector.c" />
     <ClCompile Include="fileinfo.c" />
@@ -284,6 +285,7 @@
     <ClInclude Include="dokan.h" />
     <ClInclude Include="dokanc.h" />
     <ClInclude Include="dokani.h" />
+    <ClInclude Include="dokan_dir_list.h" />
     <ClInclude Include="dokan_pool.h" />
     <ClInclude Include="dokan_vector.h" />
     <ClInclude Include="list.h" />

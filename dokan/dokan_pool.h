@@ -71,7 +71,7 @@ PDOKAN_OPEN_INFO PopFileOpenInfo();
 VOID PushFileOpenInfo(PDOKAN_OPEN_INFO FileInfo);
 VOID FreeFileOpenInfo(PDOKAN_OPEN_INFO FileInfo);
 
-PDOKAN_VECTOR PopDirectoryList();
-VOID PushDirectoryList(PDOKAN_VECTOR DirectoryList);
+PDOKAN_DIR_LIST PopDirectoryList();
+VOID PushDirectoryList(PDOKAN_DIR_LIST DirectoryList);
 
 #endif

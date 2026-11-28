@@ -249,8 +249,8 @@ VOID CleanupPool() {
     EnterCriticalSection(&g_DirectoryListCriticalSection);
     {
       for (size_t i = 0; i < DokanVector_GetCount(g_DirectoryListPool); ++i) {
-        DokanVector_Free(
-            *(PDOKAN_VECTOR *)DokanVector_GetItem(g_DirectoryListPool, i));
+        DokanDirList_Free(
+            *(PDOKAN_DIR_LIST *)DokanVector_GetItem(g_DirectoryListPool, i));
       }
       DokanVector_Free(g_DirectoryListPool);
       g_DirectoryListPool = NULL;
@@ -582,7 +582,7 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
 
 VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
   assert(FileInfo);
-  PDOKAN_VECTOR dirList = NULL;
+  PDOKAN_DIR_LIST dirList = NULL;
   EnterCriticalSection(&FileInfo->CriticalSection);
   {
     if (FileInfo->DirListSearchPattern) {
@@ -629,40 +629,42 @@ VOID PushFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
 }
 
 /////////////////// Directory list ///////////////////
-PDOKAN_VECTOR PopDirectoryList() {
-  PDOKAN_VECTOR directoryList = NULL;
+PDOKAN_DIR_LIST PopDirectoryList() {
+  PDOKAN_DIR_LIST directoryList = NULL;
   EnterCriticalSection(&g_DirectoryListCriticalSection);
   {
     if (DokanVector_GetCount(g_DirectoryListPool) > 0) {
       directoryList =
-          *(PDOKAN_VECTOR *)DokanVector_GetLastItem(g_DirectoryListPool);
+          *(PDOKAN_DIR_LIST *)DokanVector_GetLastItem(g_DirectoryListPool);
       DokanVector_PopBack(g_DirectoryListPool);
     }
   }
   LeaveCriticalSection(&g_DirectoryListCriticalSection);
   if (!directoryList) {
-    directoryList = DokanVector_Alloc(sizeof(DOKAN_FIND_DATA));
+    directoryList = DokanDirList_Alloc();
   }
   if (directoryList) {
-    DokanVector_Clear(directoryList);
+    DokanDirList_Clear(directoryList);
   }
   return directoryList;
 }
 
-VOID PushDirectoryList(PDOKAN_VECTOR DirectoryList) {
+VOID PushDirectoryList(PDOKAN_DIR_LIST DirectoryList) {
   assert(DirectoryList);
-  assert(DokanVector_GetItemSize(DirectoryList) == sizeof(DOKAN_FIND_DATA));
-  EnterCriticalSection(&g_DirectoryListCriticalSection);
-  {
-    if (DokanVector_GetCount(g_DirectoryListPool) <
-        DOKAN_DIRECTORY_LIST_POOL_SIZE) {
-      DokanVector_PushBack(g_DirectoryListPool, &DirectoryList);
-      DirectoryList = NULL;
+  if (!DokanDirList_IsOversized(DirectoryList)) {
+    DokanDirList_Clear(DirectoryList);
+    EnterCriticalSection(&g_DirectoryListCriticalSection);
+    {
+      if (DokanVector_GetCount(g_DirectoryListPool) <
+          DOKAN_DIRECTORY_LIST_POOL_SIZE) {
+        DokanVector_PushBack(g_DirectoryListPool, &DirectoryList);
+        DirectoryList = NULL;
+      }
     }
+    LeaveCriticalSection(&g_DirectoryListCriticalSection);
   }
-  LeaveCriticalSection(&g_DirectoryListCriticalSection);
   if (DirectoryList) {
-    DokanVector_Free(DirectoryList);
+    DokanDirList_Free(DirectoryList);
   }
 }
 

@@ -324,16 +324,18 @@ int impl_fuse_context::walk_directory(void *buf, const char *name,
   PDOKAN_FILE_INFO DokanFileInfo = wd->DokanFileInfo;
   std::string dirname = wd->dirname;
 
-  utf8_to_wchar_buf(name, find_data.FileName, MAX_PATH);
+  WCHAR file_name_buf[MAX_PATH] = {0};
+  utf8_to_wchar_buf(name, file_name_buf, MAX_PATH);
   // fix name if wrong encoding
-  if (!find_data.FileName[0]) {
+  if (!file_name_buf[0]) {
     struct FUSE_STAT rename_stbuf = {0};
-    utf8_to_wchar_buf_old(name, find_data.FileName, MAX_PATH);
-    std::string new_name = wchar_to_utf8_cstr(find_data.FileName);
+    utf8_to_wchar_buf_old(name, file_name_buf, MAX_PATH);
+    std::string new_name = wchar_to_utf8_cstr(file_name_buf);
     if (ctx->ops_.getattr && ctx->ops_.rename && new_name.length() &&
         ctx->ops_.getattr(new_name.c_str(), &rename_stbuf) == -ENOENT)
       ctx->ops_.rename(name, new_name.c_str());
   }
+  find_data.FileName = file_name_buf;
 
   struct FUSE_STAT stat = {0};
 

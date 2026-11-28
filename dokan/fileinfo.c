@@ -35,8 +35,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 C_ASSERT(sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION) == 12);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_INFORMATION) == 72);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION) == 96);
-C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 80);
-C_ASSERT(sizeof(DOKAN_FIND_DATA) == 592);
+C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 72);
+C_ASSERT(sizeof(DOKAN_FIND_DATA) == 72);
 C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40);
 C_ASSERT(sizeof(DOKAN_STREAM_DATA) == 24);
 // Bounded by DOKAN_MAX_STREAM_NAME_CHARS, so header + StreamNameLength and its
@@ -275,13 +275,19 @@ DokanFillNetworkOpenInfo(PFILE_NETWORK_OPEN_INFORMATION NetInfo,
 
 NTSTATUS
 DokanFillIdInfo(PFILE_ID_INFORMATION IdInfo,
-                const DOKAN_FILE_INFORMATION *FileInfo,
-                PULONG RemainingLength) {
+                const DOKAN_FILE_INFORMATION *FileInfo, PULONG RemainingLength,
+                PDOKAN_IO_EVENT IoEvent) {
   if (*RemainingLength < sizeof(FILE_ID_INFORMATION)) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  IdInfo->VolumeSerialNumber = FileInfo->VolumeSerialNumber;
+  ULONG volumeSerial = 0;
+  NTSTATUS status = DokanGetCachedVolumeSerialNumber(IoEvent, &volumeSerial);
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+
+  IdInfo->VolumeSerialNumber = volumeSerial;
   DokanFillFileId128(FileInfo->FileIndex, &IdInfo->FileId);
 
   *RemainingLength -= sizeof(FILE_ID_INFORMATION);
@@ -495,7 +501,7 @@ DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
       DbgPrint("\tFileIdInformation\n");
       Status =
           DokanFillIdInfo((PFILE_ID_INFORMATION)IoEvent->EventResult->Buffer,
-                          DokanFileInfo, &remainingLength);
+                          DokanFileInfo, &remainingLength, IoEvent);
       break;
 
     case FileInternalInformation:
