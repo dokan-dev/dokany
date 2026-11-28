@@ -967,12 +967,6 @@ VOID GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
   }
 }
 
-VOID ALIGN_ALLOCATION_SIZE(PLARGE_INTEGER size, PDOKAN_OPTIONS DokanOptions) {
-  long long r = size->QuadPart % DokanOptions->AllocationUnitSize;
-  size->QuadPart =
-      (size->QuadPart + (r > 0 ? DokanOptions->AllocationUnitSize - r : 0));
-}
-
 VOID EventCompletion(PDOKAN_IO_EVENT IoEvent) {
   assert(IoEvent->EventResult);
   ReleaseDokanOpenInfo(IoEvent);

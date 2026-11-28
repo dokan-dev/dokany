@@ -224,8 +224,6 @@ VOID
 GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
                  rsize_t DestinationBufferSizeInElements);
 
-VOID ALIGN_ALLOCATION_SIZE(PLARGE_INTEGER size, PDOKAN_OPTIONS DokanOptions);
-
 LARGE_INTEGER DokanResolveChangeTime(LARGE_INTEGER ChangeTime,
                                      LARGE_INTEGER LastWriteTime);
 
