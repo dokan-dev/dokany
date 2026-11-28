@@ -12,7 +12,9 @@ an introduction of how to use the library. You may find mirror samples using Dok
 
 ### Dokan operations
 
-To create a file system, an application needs to implement functions in the
+To create a file system, an application needs to include the standalone public
+header `dokan/dokan.h` (which requires only `<windows.h>` and `<ntstatus.h>`,
+with no WDK or internal Dokan headers) and implement functions in the
 DOKAN_OPERATIONS structure (declared in dokan.h). Once implemented,
 the  \ref DokanMain function can be invoked with DOKAN_OPERATIONS as a parameter
 in order to mount the file system. The semantics of functions in
@@ -87,7 +89,11 @@ directory listing requests. One of the two functions should be implemented.
 For each directory entry, file system applications should call the function FillFindData (passed as a
 function pointer to FindFiles, FindFilesWithPattern) with the
 \ref DOKAN_FIND_DATA structure filled with directory information:
-\c FillFindData( &dokanFindData, DokanFileInfo ).  It is the
+\c FillFindData( &dokanFindData, DokanFileInfo ).  \ref DOKAN_FIND_DATA.FileName
+(and \ref DOKAN_STREAM_DATA.StreamName for \ref DOKAN_OPERATIONS.FindStreams) is
+a pointer to a NUL-terminated string copied by the fill callback before
+returning, so the buffer only needs to remain valid for the duration of that
+call.  It is the
 responsibility of file systems to process wildcard patterns because
 shells in Windows are not designed to work properly with pattern
 matching. When file system applications only implement FindFiles, the
