@@ -29,6 +29,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <stdio.h>
 
 #include "dokan.h"
+#include "fileinfo.h"
+#include "public.h"
 #include "dokanc.h"
 #include "list.h"
 #include "dokan_vector.h"

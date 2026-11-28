@@ -230,16 +230,6 @@ typedef struct _FILE_DISPOSITION_INFORMATION {
   BOOLEAN DeleteFile;
 } FILE_DISPOSITION_INFORMATION, *PFILE_DISPOSITION_INFORMATION;
 
-#define FILE_DISPOSITION_DO_NOT_DELETE 0x00000000 // Specifies the system should not delete a file.
-#define FILE_DISPOSITION_DELETE 0x00000001 // Specifies the system should delete a file.
-#define FILE_DISPOSITION_POSIX_SEMANTICS  0x00000002 // Specifies the system should perform a POSIX - style delete.
-#define FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK  0x00000004 // Specifies the system should force an image section check.
-#define FILE_DISPOSITION_ON_CLOSE 0x00000008 // Specifies if the system sets or clears the on - close state.
-#ifndef FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
-// Specifies the system should ignore FILE_ATTRIBUTE_READONLY on delete.
-#define FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE 0x00000010
-#endif
-
 /**
  * \struct FILE_DISPOSITION_INFORMATION_EX
  * \brief Used as an argument to the ZwSetInformationFile routine.
@@ -346,15 +336,13 @@ typedef struct _FILE_STANDARD_INFORMATION {
   BOOLEAN Directory;
 } FILE_STANDARD_INFORMATION, *PFILE_STANDARD_INFORMATION;
 
-#ifndef DOKAN_FILE_STANDARD_LINK_INFORMATION_DEFINED
-#define DOKAN_FILE_STANDARD_LINK_INFORMATION_DEFINED
 /**
- * \struct FILE_STANDARD_LINK_INFORMATION
- * \brief Used to query link information for a file.
+ * \struct DOKAN_NT_FILE_STANDARD_LINK_INFORMATION
+ * \brief Private wire layout matching WDK \c FILE_STANDARD_LINK_INFORMATION.
  *
  * The struct is requested during IRP_MJ_QUERY_INFORMATION with query FileStandardLinkInformation
  */
-typedef struct _FILE_STANDARD_LINK_INFORMATION {
+typedef struct _DOKAN_NT_FILE_STANDARD_LINK_INFORMATION {
   /**
    * Number of non-deleted links to this file.
    */
@@ -371,8 +359,8 @@ typedef struct _FILE_STANDARD_LINK_INFORMATION {
    * TRUE to indicate that the file is a directory; otherwise FALSE.
    */
   BOOLEAN Directory;
-} FILE_STANDARD_LINK_INFORMATION, *PFILE_STANDARD_LINK_INFORMATION;
-#endif
+} DOKAN_NT_FILE_STANDARD_LINK_INFORMATION,
+    *PDOKAN_NT_FILE_STANDARD_LINK_INFORMATION;
 
 /**
  * \struct FILE_POSITION_INFORMATION
@@ -871,10 +859,6 @@ typedef struct _FILE_NAMES_INFORMATION {
 #define ANSI_DOS_QM ('>')
 #define ANSI_DOS_DOT ('"')
 
-#define DOS_STAR (L'<')
-#define DOS_QM (L'>')
-#define DOS_DOT (L'"')
-
 /**
  * \struct FILE_INTERNAL_INFORMATION
  * \brief Used to query for the file system's 8-byte file reference number for a file. 
@@ -909,20 +893,13 @@ typedef struct _FILE_ID_INFORMATION {
   FILE_ID_128 FileId;
 } FILE_ID_INFORMATION, *PFILE_ID_INFORMATION;
 
-// Windows SDK (e.g., 10.0.28000) <winnt.h> defines _FILE_STAT_INFORMATION and
-// _FILE_STAT_LX_INFORMATION unconditionally without struct-defined guard
-// macros, and defines LX_FILE_METADATA_HAS_UID right between them. Use
-// !defined(LX_FILE_METADATA_HAS_UID) as the SDK presence proxy guard.
-#if !defined(LX_FILE_METADATA_HAS_UID) &&                                      \
-    !defined(DOKAN_FILE_STAT_INFORMATION_DEFINED)
-#define DOKAN_FILE_STAT_INFORMATION_DEFINED
 /**
- * \struct FILE_STAT_INFORMATION
- * \brief Contains metadata about a file.
+ * \struct DOKAN_NT_FILE_STAT_INFORMATION
+ * \brief Private wire layout matching WDK \c FILE_STAT_INFORMATION.
  *
  * The struct is requested during IRP_MJ_QUERY_INFORMATION with query FileStatInformation
  */
-typedef struct _FILE_STAT_INFORMATION {
+typedef struct _DOKAN_NT_FILE_STAT_INFORMATION {
   /**
    * Specifies the ID of a file.
    */
@@ -970,22 +947,16 @@ typedef struct _FILE_STAT_INFORMATION {
    * Specifies the effective access rights granted to the caller for the file.
    */
   ACCESS_MASK EffectiveAccess;
-} FILE_STAT_INFORMATION, *PFILE_STAT_INFORMATION;
-#endif
+} DOKAN_NT_FILE_STAT_INFORMATION, *PDOKAN_NT_FILE_STAT_INFORMATION;
 
-// See DOKAN_FILE_STAT_INFORMATION_DEFINED above for the
-// LX_FILE_METADATA_HAS_UID Windows SDK <winnt.h> presence proxy guard.
-#if !defined(LX_FILE_METADATA_HAS_UID) &&                                      \
-    !defined(DOKAN_FILE_STAT_LX_INFORMATION_DEFINED)
-#define DOKAN_FILE_STAT_LX_INFORMATION_DEFINED
 /**
- * \struct FILE_STAT_LX_INFORMATION
- * \brief Contains metadata about a file, including Linux subsystem (WSL)
- * attributes.
+ * \struct DOKAN_NT_FILE_STAT_LX_INFORMATION
+ * \brief Private wire layout matching WDK \c FILE_STAT_LX_INFORMATION,
+ * including Linux subsystem (WSL) attributes.
  *
  * The struct is requested during IRP_MJ_QUERY_INFORMATION with query FileStatLxInformation
  */
-typedef struct _FILE_STAT_LX_INFORMATION {
+typedef struct _DOKAN_NT_FILE_STAT_LX_INFORMATION {
   /**
    * Specifies the ID of a file.
    */
@@ -1057,8 +1028,7 @@ typedef struct _FILE_STAT_LX_INFORMATION {
    * Specifies the Linux device minor number for device files.
    */
   ULONG LxDeviceIdMinor;
-} FILE_STAT_LX_INFORMATION, *PFILE_STAT_LX_INFORMATION;
-#endif
+} DOKAN_NT_FILE_STAT_LX_INFORMATION, *PDOKAN_NT_FILE_STAT_LX_INFORMATION;
 
 /**
  * \struct FILE_EA_INFORMATION
@@ -1180,31 +1150,6 @@ typedef struct _FILE_LINK_INFORMATION {
   */
   WCHAR FileName[1];
 } FILE_LINK_INFORMATION, *PFILE_LINK_INFORMATION;
-
-#ifndef FILE_RENAME_REPLACE_IF_EXISTS
-#define FILE_RENAME_REPLACE_IF_EXISTS 0x00000001
-#endif
-#ifndef FILE_RENAME_POSIX_SEMANTICS
-#define FILE_RENAME_POSIX_SEMANTICS 0x00000002
-#endif
-#ifndef FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE
-#define FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE 0x00000004
-#endif
-#ifndef FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE
-#define FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE 0x00000008
-#endif
-#ifndef FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE
-#define FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE 0x00000010
-#endif
-#ifndef FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE
-#define FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE 0x00000020
-#endif
-#ifndef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
-#define FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040
-#endif
-#ifndef FILE_RENAME_FORCE_RESIZE_TARGET_SR
-#define FILE_RENAME_FORCE_RESIZE_TARGET_SR 0x00000080
-#endif
 
 /**
  * \struct FILE_RENAME_INFORMATION
@@ -1506,59 +1451,43 @@ typedef struct _FILE_NETWORK_PHYSICAL_NAME_INFORMATION {
 
 #define IsPtrQuadAligned(Ptr) (QuadAlignPtr(Ptr) == (PVOID)(Ptr))
 
-// from wdm.h
-#define FILE_SUPERSEDE 0x00000000
-#define FILE_OPEN 0x00000001
-#define FILE_CREATE 0x00000002
-#define FILE_OPEN_IF 0x00000003
-#define FILE_OVERWRITE 0x00000004
-#define FILE_OVERWRITE_IF 0x00000005
-#define FILE_MAXIMUM_DISPOSITION 0x00000005
-
-#define FILE_DIRECTORY_FILE 0x00000001
-#define FILE_WRITE_THROUGH 0x00000002
-#define FILE_SEQUENTIAL_ONLY 0x00000004
-#define FILE_NO_INTERMEDIATE_BUFFERING 0x00000008
-
-#define FILE_SYNCHRONOUS_IO_ALERT 0x00000010
-#define FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
-#define FILE_NON_DIRECTORY_FILE 0x00000040
-#define FILE_CREATE_TREE_CONNECTION 0x00000080
-
-#define FILE_COMPLETE_IF_OPLOCKED 0x00000100
-#define FILE_NO_EA_KNOWLEDGE 0x00000200
-#define FILE_OPEN_REMOTE_INSTANCE 0x00000400
-#define FILE_RANDOM_ACCESS 0x00000800
-
-#define FILE_DELETE_ON_CLOSE 0x00001000
-#define FILE_OPEN_BY_FILE_ID 0x00002000
-#define FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
-#define FILE_NO_COMPRESSION 0x00008000
-
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN7)
-#define FILE_OPEN_REQUIRING_OPLOCK 0x00010000
-#define FILE_DISALLOW_EXCLUSIVE 0x00020000
-#endif /* _WIN32_WINNT >= _WIN32_WINNT_WIN7 */
+// Internal-only NT constants from wdm.h (public callback constants live in
+// dokan/dokan.h).
 #if (_WIN32_WINNT >= _WIN32_WINNT_WIN8)
+#ifndef FILE_SESSION_AWARE
 #define FILE_SESSION_AWARE 0x00040000
-#endif /* _WIN32_WINNT >= _WIN32_WINNT_WIN7 */
+#endif
+#endif /* _WIN32_WINNT >= _WIN32_WINNT_WIN8 */
 
-#define FILE_RESERVE_OPFILTER 0x00100000
-#define FILE_OPEN_REPARSE_POINT 0x00200000
-#define FILE_OPEN_NO_RECALL 0x00400000
-#define FILE_OPEN_FOR_FREE_SPACE_QUERY 0x00800000
-
+#ifndef FILE_VALID_OPTION_FLAGS
 #define FILE_VALID_OPTION_FLAGS 0x00ffffff
+#endif
 
+#ifndef FILE_SUPERSEDED
 #define FILE_SUPERSEDED 0x00000000
+#endif
+#ifndef FILE_OPENED
 #define FILE_OPENED 0x00000001
+#endif
+#ifndef FILE_CREATED
 #define FILE_CREATED 0x00000002
+#endif
+#ifndef FILE_OVERWRITTEN
 #define FILE_OVERWRITTEN 0x00000003
+#endif
+#ifndef FILE_EXISTS
 #define FILE_EXISTS 0x00000004
+#endif
+#ifndef FILE_DOES_NOT_EXIST
 #define FILE_DOES_NOT_EXIST 0x00000005
+#endif
 
+#ifndef FILE_WRITE_TO_END_OF_FILE
 #define FILE_WRITE_TO_END_OF_FILE 0xffffffff
+#endif
+#ifndef FILE_USE_FILE_POINTER_POSITION
 #define FILE_USE_FILE_POINTER_POSITION 0xfffffffe
+#endif
 
 /**
  * \struct UNICODE_STRING

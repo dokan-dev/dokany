@@ -5,7 +5,6 @@
 #include "utils.h"
 #include "fusemain.h"
 #include "dokanfuse.h"
-#include "../../dokan/dokani.h"
 #include <stdio.h>
 
 #if defined(__GNUC__)
@@ -26,6 +25,8 @@ static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80,
               "DOKAN_FILE_INFORMATION ABI size mismatch");
 static_assert(sizeof(DOKAN_FIND_DATA) == 592,
               "DOKAN_FIND_DATA ABI size mismatch");
+static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40,
+              "DOKAN_BASIC_INFORMATION ABI size mismatch");
 
 HINSTANCE hFuseDllInstance;
 
@@ -369,7 +370,7 @@ static NTSTATUS DOKAN_CALLBACK FuseSetAllocationSize(
 }
 
 static NTSTATUS DOKAN_CALLBACK FuseSetFileBasicInformation(
-    LPCWSTR FileName, const FILE_BASIC_INFORMATION *BasicInfo,
+    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION *BasicInfo,
     PDOKAN_FILE_INFO DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())

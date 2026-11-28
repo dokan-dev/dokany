@@ -33,7 +33,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define EVENT_CONTEXT_MAX_SIZE (1024 * 32)
 // This is arbitrary. There isn't really an absolute max, but we marshal it in
 // a fixed-size buffer.
+#ifndef VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE
 #define VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE (1024 * 16)
+#endif
 
 #define FSCTL_GET_VERSION \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -174,20 +176,6 @@ typedef struct _DOKAN_ACCESS_STATE_INTERMEDIATE {
   ULONG UnicodeStringObjectTypeOffset;
 } DOKAN_ACCESS_STATE_INTERMEDIATE, *PDOKAN_ACCESS_STATE_INTERMEDIATE;
 
-typedef struct _DOKAN_ACCESS_STATE {
-  BOOLEAN SecurityEvaluated;
-  BOOLEAN GenerateAudit;
-  BOOLEAN GenerateOnClose;
-  BOOLEAN AuditPrivileges;
-  ULONG Flags;
-  ACCESS_MASK RemainingDesiredAccess;
-  ACCESS_MASK PreviouslyGrantedAccess;
-  ACCESS_MASK OriginalDesiredAccess;
-  PSECURITY_DESCRIPTOR SecurityDescriptor;
-  UNICODE_STRING ObjectName;
-  UNICODE_STRING ObjectType;
-} DOKAN_ACCESS_STATE, *PDOKAN_ACCESS_STATE;
-
 /*
  * This structure is used for copying IO_SECURITY_CONTEXT from the kernel mode
  * driver into the user mode driver.
@@ -198,11 +186,6 @@ typedef struct _DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE {
   ACCESS_MASK DesiredAccess;
 } DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE,
     *PDOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE;
-
-typedef struct _DOKAN_IO_SECURITY_CONTEXT {
-  DOKAN_ACCESS_STATE AccessState;
-  ACCESS_MASK DesiredAccess;
-} DOKAN_IO_SECURITY_CONTEXT, *PDOKAN_IO_SECURITY_CONTEXT;
 
 typedef struct _CREATE_CONTEXT {
   DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE SecurityContext;
@@ -495,10 +478,10 @@ typedef struct _DOKAN_RENAME_INFORMATION {
 #endif
 
 /**
-* \struct DOKAN_MOUNT_POINT_INFO
-* \brief Dokan Mount point information
-*/
-typedef struct _DOKAN_MOUNT_POINT_INFO {
+ * \struct EVENT_MOUNT_POINT_INFO
+ * \brief Kernel-userland wire format for Dokan mount point information
+ */
+typedef struct _EVENT_MOUNT_POINT_INFO {
   /** File System Type */
   ULONG Type;
   /** Mount point. Can be "M:\" (drive letter) or "C:\mount\dokan" (path in NTFS) */
@@ -511,7 +494,7 @@ typedef struct _DOKAN_MOUNT_POINT_INFO {
   ULONG SessionId;
   /** Contains information about the flags on the mount */
   ULONG MountOptions;
-} DOKAN_MOUNT_POINT_INFO, *PDOKAN_MOUNT_POINT_INFO;
+} EVENT_MOUNT_POINT_INFO, *PEVENT_MOUNT_POINT_INFO;
 
 // Dokan Major IRP values dispatched to userland for custom request with
 // EVENT_CONTEXT.

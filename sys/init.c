@@ -587,7 +587,7 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_SUCCESS;
   PLIST_ENTRY listEntry;
   PMOUNT_ENTRY mountEntry;
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo;
+  PEVENT_MOUNT_POINT_INFO dokanMountPointInfo;
   USHORT i = 0;
 
   BOOLEAN isAdmin =
@@ -604,7 +604,7 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
       &RequestContext->DokanGlobal->MountPointListLock, TRUE);
 
   dokanMountPointInfo =
-      (PDOKAN_MOUNT_POINT_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+      (PEVENT_MOUNT_POINT_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
 
   for (listEntry = RequestContext->DokanGlobal->MountPointList.Flink;
        listEntry != &RequestContext->DokanGlobal->MountPointList;
@@ -623,7 +623,7 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
       }
 
       if (!ExtendOutputBufferBySize(RequestContext->Irp,
-                                    sizeof(DOKAN_MOUNT_POINT_INFO),
+                                    sizeof(EVENT_MOUNT_POINT_INFO),
                                     /*UpdateInformationOnFailure=*/FALSE)) {
         status = STATUS_BUFFER_OVERFLOW;
         break;

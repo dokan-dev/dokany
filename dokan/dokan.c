@@ -33,6 +33,22 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <strsafe.h>
 #include <assert.h>
 
+// Verify exact ABI parity between the public DOKAN_MOUNT_POINT_INFO struct
+// and the kernel wire EVENT_MOUNT_POINT_INFO struct from sys/public.h.
+C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == sizeof(EVENT_MOUNT_POINT_INFO));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, Type) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, Type));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, MountPoint) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, MountPoint));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, UNCName) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, UNCName));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, DeviceName));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, SessionId) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, SessionId));
+C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, MountOptions) ==
+         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, MountOptions));
+
 #define DokanMapKernelBit(dest, src, userBit, kernelBit)                       \
   if (((src) & (kernelBit)) == (kernelBit))                                    \
   (dest) |= (userBit)

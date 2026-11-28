@@ -27,7 +27,6 @@ THE SOFTWARE.
 */
 
 #include "../../dokan/dokan.h"
-#include "../../dokan/fileinfo.h"
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1149,7 +1148,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetAllocationSize(
 }
 
 static NTSTATUS DOKAN_CALLBACK MirrorSetFileBasicInformation(
-    LPCWSTR FileName, const FILE_BASIC_INFORMATION *BasicInfo,
+    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION *BasicInfo,
     PDOKAN_FILE_INFO DokanFileInfo) {
   WCHAR filePath[DOKAN_MAX_PATH];
   HANDLE handle;
@@ -1436,35 +1435,6 @@ static NTSTATUS DOKAN_CALLBACK MirrorDokanGetDiskFreeSpace(
   }
   return STATUS_SUCCESS;
 }
-
-/**
- * Avoid #include <winternl.h> which as conflict with FILE_INFORMATION_CLASS
- * definition.
- * This only for MirrorFindStreams. Link with ntdll.lib still required.
- *
- * Not needed if you're not using NtQueryInformationFile!
- *
- * BEGIN
- */
-#pragma warning(push)
-#pragma warning(disable : 4201)
-typedef struct _IO_STATUS_BLOCK {
-  union {
-    NTSTATUS Status;
-    PVOID Pointer;
-  } DUMMYUNIONNAME;
-
-  ULONG_PTR Information;
-} IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
-#pragma warning(pop)
-
-NTSYSCALLAPI NTSTATUS NTAPI NtQueryInformationFile(
-    _In_ HANDLE FileHandle, _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-    _Out_writes_bytes_(Length) PVOID FileInformation, _In_ ULONG Length,
-    _In_ FILE_INFORMATION_CLASS FileInformationClass);
-/**
- * END
- */
 
 NTSTATUS DOKAN_CALLBACK
 MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
