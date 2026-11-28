@@ -187,24 +187,33 @@ static VOID DokanWriteDirectoryEntry(FILE_INFORMATION_CLASS DirectoryInfo,
 /**
  * \struct DOKAN_FILL_FIND_CONTEXT
  * \brief Per-dispatch fill context passed via DOKAN_FILE_INFO.ProcessingContext
- * so DokanFillFileData can latch allocation failure even when a filesystem
- * ignores its non-zero return value.
+ * so DokanFillFileData can latch allocation or validation failures even when a
+ * filesystem ignores its non-zero return value.
  */
 typedef struct _DOKAN_FILL_FIND_CONTEXT {
-  /** Destination vector collecting DOKAN_FIND_DATA entries for the chunk. */
-  PDOKAN_VECTOR DirList;
-  /** Latched TRUE if DokanVector_PushBack fails to allocate memory. */
-  BOOL AllocationFailed;
+  /** Destination directory list collecting packed entries for the chunk. */
+  PDOKAN_DIR_LIST DirList;
+  /**
+   * Non-zero NTSTATUS latched if DokanFillFileData fails
+   * (STATUS_NO_MEMORY, STATUS_INVALID_PARAMETER, or STATUS_NAME_TOO_LONG).
+   */
+  NTSTATUS FillError;
 } DOKAN_FILL_FIND_CONTEXT, *PDOKAN_FILL_FIND_CONTEXT;
 
 int WINAPI DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
                              _Inout_ PDOKAN_FILE_INFO FileInfo) {
-  assert(FileInfo->ProcessingContext);
+  assert(FileInfo != NULL && FileInfo->ProcessingContext != NULL);
+  if (FileInfo == NULL || FileInfo->ProcessingContext == NULL) {
+    return 1;
+  }
   PDOKAN_FILL_FIND_CONTEXT fillContext =
       (PDOKAN_FILL_FIND_CONTEXT)FileInfo->ProcessingContext;
-  if (fillContext->AllocationFailed ||
-      !DokanVector_PushBack(fillContext->DirList, FindData)) {
-    fillContext->AllocationFailed = TRUE;
+  if (fillContext->FillError != STATUS_SUCCESS) {
+    return 1;
+  }
+  NTSTATUS status = DokanDirList_PushBack(fillContext->DirList, FindData);
+  if (status != STATUS_SUCCESS) {
+    fillContext->FillError = status;
     return 1;
   }
   return 0;
@@ -214,7 +223,7 @@ int WINAPI DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
 // indices [BaseIndex, BaseIndex + count)) starting at FileIndex into
 // EventResult->Buffer. On STATUS_SUCCESS, *NextIndex receives the next 0-based
 // FileIndex cursor; on error or overflow, *NextIndex stays at FileIndex.
-static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
+static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_DIR_LIST DirList,
                            ULONG BaseIndex, PULONG NextIndex) {
   FILE_INFORMATION_CLASS fileInfoClass =
       IoEvent->EventContext->Operation.Directory.FileInformationClass;
@@ -240,7 +249,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
   }
 
   PCHAR baseBuffer = (PCHAR)IoEvent->EventResult->Buffer;
-  size_t count = DokanVector_GetCount(DirList);
+  size_t count = DokanDirList_GetCount(DirList);
   size_t localStart = (size_t)(startIndex - BaseIndex);
   ULONG usedBytes = 0;
   ULONG lastEntryOffset = 0;
@@ -257,14 +266,10 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
       break;
     }
     ULONG logicalIndex = BaseIndex + (ULONG)i;
-    const DOKAN_FIND_DATA *findData =
-        (const DOKAN_FIND_DATA *)DokanVector_GetItem(DirList, i);
-    size_t nameChars = wcsnlen(findData->FileName, MAX_PATH);
-    if (nameChars >= MAX_PATH) {
-      IoEvent->EventResult->BufferLength = 0;
-      return STATUS_INTERNAL_ERROR;
-    }
-    ULONG nameBytes = (ULONG)nameChars * sizeof(WCHAR);
+    DOKAN_FIND_DATA findData;
+    ULONG nameChars = 0;
+    DokanDirList_GetItem(DirList, i, &findData, &nameChars);
+    ULONG nameBytes = nameChars * (ULONG)sizeof(WCHAR);
     ULONG unalignedSize = headerBytes + nameBytes;
     if (unalignedSize < headerBytes) {
       break;
@@ -276,7 +281,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
         ULONG avail =
             (totalBufferLength - headerBytes) & ~(ULONG)(sizeof(WCHAR) - 1);
         ULONG writtenSize = headerBytes + avail;
-        DokanWriteDirectoryEntry(fileInfoClass, baseBuffer, findData,
+        DokanWriteDirectoryEntry(fileInfoClass, baseBuffer, &findData,
                                  logicalIndex + 1, nameBytes, avail,
                                  IoEvent->DokanInstance);
         IoEvent->EventResult->BufferLength = writtenSize;
@@ -302,7 +307,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
     }
 
     PCHAR entryBuffer = baseBuffer + entryOffset;
-    DokanWriteDirectoryEntry(fileInfoClass, entryBuffer, findData,
+    DokanWriteDirectoryEntry(fileInfoClass, entryBuffer, &findData,
                              logicalIndex + 1, nameBytes, nameBytes,
                              IoEvent->DokanInstance);
 
@@ -328,7 +333,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_VECTOR DirList,
 }
 
 static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
-                                             PDOKAN_VECTOR DirList,
+                                             PDOKAN_DIR_LIST DirList,
                                              BOOL FilterPattern) {
   BOOLEAN currentFolder = FALSE;
   BOOLEAN parentFolder = FALSE;
@@ -358,16 +363,13 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
   }
 
   for (size_t i = 0;
-       (!currentFolder || !parentFolder) && i < DokanVector_GetCount(DirList);
+       (!currentFolder || !parentFolder) && i < DokanDirList_GetCount(DirList);
        ++i) {
-    const DOKAN_FIND_DATA *find =
-        (const DOKAN_FIND_DATA *)DokanVector_GetItem(DirList, i);
-    if (find->FileName[0] == L'.' && find->FileName[1] == L'\0') {
+    ULONG nameChars = 0;
+    LPCWSTR name = DokanDirList_GetName(DirList, i, &nameChars);
+    if (nameChars == 1 && name[0] == L'.') {
       currentFolder = TRUE;
-    }
-
-    if (find->FileName[0] == L'.' && find->FileName[1] == L'.' &&
-        find->FileName[2] == L'\0') {
+    } else if (nameChars == 2 && name[0] == L'.' && name[1] == L'.') {
       parentFolder = TRUE;
     }
   }
@@ -390,18 +392,16 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
     findData.LastWriteTime = sysLi;
     findData.ChangeTime = sysLi;
     if (addCurrent) {
-      findData.FileName[0] = L'.';
-      findData.FileName[1] = L'\0';
+      findData.FileName = L".";
       missingItems[missingCount++] = findData;
     }
     if (addParent) {
-      findData.FileName[0] = L'.';
-      findData.FileName[1] = L'.';
-      findData.FileName[2] = L'\0';
+      findData.FileName = L"..";
       missingItems[missingCount++] = findData;
     }
     if (missingCount > 0) {
-      return DokanVector_PushFrontArray(DirList, missingItems, missingCount);
+      return DokanDirList_PrependDotEntries(DirList, missingItems,
+                                            missingCount);
     }
   }
   return TRUE;
@@ -414,28 +414,21 @@ static BOOL IsDotOrDotDot(LPCWSTR Name) {
 
 // Drop '.' and '..' emitted during continuation chunks so streaming filesystems
 // cannot duplicate synthetic '.' / '..' entries injected on the initial chunk.
-static VOID StripDotAndDotDotEntries(PDOKAN_VECTOR DirList) {
-  size_t count = DokanVector_GetCount(DirList);
+static VOID StripDotAndDotDotEntries(PDOKAN_DIR_LIST DirList) {
+  size_t count = DokanDirList_GetCount(DirList);
   size_t writeIdx = 0;
   for (size_t readIdx = 0; readIdx < count; ++readIdx) {
-    PDOKAN_FIND_DATA entry =
-        (PDOKAN_FIND_DATA)DokanVector_GetItem(DirList, readIdx);
-    if (!IsDotOrDotDot(entry->FileName)) {
-      if (writeIdx != readIdx) {
-        PDOKAN_FIND_DATA dst =
-            (PDOKAN_FIND_DATA)DokanVector_GetItem(DirList, writeIdx);
-        *dst = *entry;
-      }
+    LPCWSTR name = DokanDirList_GetName(DirList, readIdx, NULL);
+    if (!IsDotOrDotDot(name)) {
+      DokanDirList_MoveEntry(DirList, writeIdx, readIdx);
       ++writeIdx;
     }
   }
-  if (writeIdx < count) {
-    DokanVector_PopBackArray(DirList, count - writeIdx);
-  }
+  DokanDirList_Truncate(DirList, writeIdx);
 }
 
 static VOID FilterDirectoryList(PDOKAN_IO_EVENT IoEvent,
-                                PDOKAN_VECTOR DirList) {
+                                PDOKAN_DIR_LIST DirList) {
   PWCHAR pattern = GetDirectorySearchPattern(IoEvent);
   if (!pattern || wcscmp(pattern, L"*") == 0) {
     return;
@@ -443,30 +436,21 @@ static VOID FilterDirectoryList(PDOKAN_IO_EVENT IoEvent,
 
   BOOL caseSensitive = (IoEvent->DokanInstance->DokanOptions->Options &
                         DOKAN_OPTION_CASE_SENSITIVE) != 0;
-  size_t count = DokanVector_GetCount(DirList);
+  size_t count = DokanDirList_GetCount(DirList);
   size_t writeIdx = 0;
   for (size_t readIdx = 0; readIdx < count; ++readIdx) {
-    PDOKAN_FIND_DATA entry =
-        (PDOKAN_FIND_DATA)DokanVector_GetItem(DirList, readIdx);
-    // Keep unterminated names so MatchFiles rejects them with
-    // STATUS_INTERNAL_ERROR rather than reading out of bounds here.
-    if (wcsnlen(entry->FileName, MAX_PATH) >= MAX_PATH ||
-        DokanIsNameInExpression(pattern, entry->FileName, !caseSensitive)) {
-      if (writeIdx != readIdx) {
-        PDOKAN_FIND_DATA dst =
-            (PDOKAN_FIND_DATA)DokanVector_GetItem(DirList, writeIdx);
-        *dst = *entry;
-      }
+    LPCWSTR name = DokanDirList_GetName(DirList, readIdx, NULL);
+    if (DokanIsNameInExpression(pattern, name, !caseSensitive)) {
+      DokanDirList_MoveEntry(DirList, writeIdx, readIdx);
       ++writeIdx;
     }
   }
-  if (writeIdx < count) {
-    DokanVector_PopBackArray(DirList, count - writeIdx);
-  }
+  DokanDirList_Truncate(DirList, writeIdx);
 }
 
 static NTSTATUS WriteDirectoryResults(PDOKAN_IO_EVENT EventInfo,
-                                      PDOKAN_VECTOR dirList, ULONG BaseIndex) {
+                                      PDOKAN_DIR_LIST dirList,
+                                      ULONG BaseIndex) {
   // If this function is called then so far everything should be good
   assert(EventInfo->EventResult->Status == STATUS_SUCCESS);
   // Write the file info to the output buffer
@@ -528,7 +512,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
   NTSTATUS status = STATUS_SUCCESS;
   BOOL forceScan = FALSE;
   BOOL needMoreChunks = FALSE;
-  PDOKAN_VECTOR dirList = NULL;
+  PDOKAN_DIR_LIST dirList = NULL;
   ULONG baseIndex = 0;
   BOOLEAN unimplementedFindFilesWithPattern = FALSE;
 
@@ -558,7 +542,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
     }
 
     if (!forceScan) {
-      size_t cachedCount = DokanVector_GetCount(openInfo->DirList);
+      size_t cachedCount = DokanDirList_GetCount(openInfo->DirList);
       if (openInfo->MoreItems &&
           (uint64_t)openInfo->BaseIndex + (uint64_t)cachedCount <=
               (uint64_t)startIndex) {
@@ -568,9 +552,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
         dirList = openInfo->DirList;
         openInfo->DirList = NULL;
         baseIndex = openInfo->BaseIndex + (ULONG)cachedCount;
-        if (cachedCount > 0) {
-          DokanVector_Clear(dirList);
-        }
+        DokanDirList_Clear(dirList);
         unimplementedFindFilesWithPattern =
             openInfo->UnimplementedFindFilesWithPattern;
       } else {
@@ -593,7 +575,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
     if (!dirList) {
       DbgPrint(
           "Dokan Error: Failed to allocate memory for a new directory list.\n");
-      PDOKAN_VECTOR oldDirList = NULL;
+      PDOKAN_DIR_LIST oldDirList = NULL;
       EnterCriticalSection(&openInfo->CriticalSection);
       oldDirList = openInfo->DirList;
       openInfo->DirList = NULL;
@@ -610,7 +592,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
 
   DOKAN_FILL_FIND_CONTEXT fillContext;
   fillContext.DirList = dirList;
-  fillContext.AllocationFailed = FALSE;
+  fillContext.FillError = STATUS_SUCCESS;
   IoEvent->DokanFileInfo.ProcessingContext = &fillContext;
 
   ULONG findFlags = 0;
@@ -638,19 +620,22 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       break;
     }
 
-    if (fsStatus != STATUS_SUCCESS && fsStatus != STATUS_MORE_ENTRIES) {
+    if (fillContext.FillError != STATUS_SUCCESS &&
+        (fsStatus == STATUS_SUCCESS || fsStatus == STATUS_MORE_ENTRIES ||
+         fsStatus == STATUS_NO_MEMORY ||
+         fsStatus == STATUS_INSUFFICIENT_RESOURCES)) {
+      fsStatus = fillContext.FillError;
       break;
     }
 
-    if (fillContext.AllocationFailed) {
-      fsStatus = STATUS_NO_MEMORY;
+    if (fsStatus != STATUS_SUCCESS && fsStatus != STATUS_MORE_ENTRIES) {
       break;
     }
 
     moreItems = (fsStatus == STATUS_MORE_ENTRIES) ? TRUE : FALSE;
 
     if (moreItems && patternFilterNeeded &&
-        DokanVector_GetCount(dirList) == 0) {
+        DokanDirList_GetCount(dirList) == 0) {
       DbgPrint("Dokan Error: FindFiles returned STATUS_MORE_ENTRIES without "
                "emitting any entries.\n");
       fsStatus = STATUS_INTERNAL_ERROR;
@@ -673,7 +658,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       FilterDirectoryList(IoEvent, dirList);
     }
 
-    size_t chunkCount = DokanVector_GetCount(dirList);
+    size_t chunkCount = DokanDirList_GetCount(dirList);
     if (!moreItems ||
         (uint64_t)baseIndex + (uint64_t)chunkCount > (uint64_t)startIndex) {
       break;
@@ -687,14 +672,14 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       fsStatus = STATUS_INTEGER_OVERFLOW;
       break;
     }
-    DokanVector_Clear(dirList);
+    DokanDirList_Clear(dirList);
     findFlags &= ~(ULONG)DOKAN_FIND_RESTART_SCAN;
   }
 
   if (fsStatus == STATUS_SUCCESS || fsStatus == STATUS_MORE_ENTRIES) {
     status = WriteDirectoryResults(IoEvent, dirList, baseIndex);
 
-    PDOKAN_VECTOR oldDirList = NULL;
+    PDOKAN_DIR_LIST oldDirList = NULL;
     EnterCriticalSection(&openInfo->CriticalSection);
     {
       oldDirList = openInfo->DirList;
@@ -716,7 +701,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       PushDirectoryList(oldDirList);
     }
   } else {
-    PDOKAN_VECTOR oldDirList = NULL;
+    PDOKAN_DIR_LIST oldDirList = NULL;
     EnterCriticalSection(&openInfo->CriticalSection);
     oldDirList = openInfo->DirList;
     openInfo->DirList = NULL;

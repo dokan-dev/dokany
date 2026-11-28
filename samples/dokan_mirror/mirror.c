@@ -795,7 +795,6 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
                          &HandleFileInformation->LastWriteTime);
   HandleFileInformation->EndOfFile.HighPart = (LONG)bhfi.nFileSizeHigh;
   HandleFileInformation->EndOfFile.LowPart = bhfi.nFileSizeLow;
-  HandleFileInformation->VolumeSerialNumber = bhfi.dwVolumeSerialNumber;
   HandleFileInformation->NumberOfLinks = bhfi.nNumberOfLinks;
   HandleFileInformation->FileIndex =
       (((ULONG64)bhfi.nFileIndexHigh) << 32) | (ULONG64)bhfi.nFileIndexLow;
@@ -859,7 +858,7 @@ MirrorFindFiles(LPCWSTR FileName,
                              &dokanFindData.LastWriteTime);
       dokanFindData.EndOfFile.HighPart = (LONG)findData.nFileSizeHigh;
       dokanFindData.EndOfFile.LowPart = findData.nFileSizeLow;
-      wcscpy_s(dokanFindData.FileName, MAX_PATH, findData.cFileName);
+      dokanFindData.FileName = findData.cFileName;
       if (FillFindData(&dokanFindData, DokanFileInfo) != 0) {
         fillFailed = TRUE;
         break;

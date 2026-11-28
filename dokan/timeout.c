@@ -31,6 +31,11 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO FileInfo) {
   ULONG eventInfoSize = sizeof(EVENT_INFORMATION);
   WCHAR rawDeviceName[MAX_PATH];
 
+  if (FileInfo == NULL || FileInfo->DokanContext == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
   ioEvent = (PDOKAN_IO_EVENT)(UINT_PTR)FileInfo->DokanContext;
   if (ioEvent->EventContext == NULL || ioEvent->DokanInstance == NULL) {
     SetLastError(ERROR_INVALID_PARAMETER);

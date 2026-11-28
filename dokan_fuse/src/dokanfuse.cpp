@@ -21,9 +21,9 @@
   reinterpret_cast<impl_fuse_context *>(                                       \
       DokanFileInfo->DokanOptions->GlobalContext)
 
-static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80,
+static_assert(sizeof(DOKAN_FILE_INFORMATION) == 72,
               "DOKAN_FILE_INFORMATION ABI size mismatch");
-static_assert(sizeof(DOKAN_FIND_DATA) == 592,
+static_assert(sizeof(DOKAN_FIND_DATA) == 72,
               "DOKAN_FIND_DATA ABI size mismatch");
 static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40,
               "DOKAN_BASIC_INFORMATION ABI size mismatch");

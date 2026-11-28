@@ -54,9 +54,19 @@ NTSTATUS DOKAN_CALLBACK DokanGetDefaultVolumeInformation(
   return STATUS_SUCCESS;
 }
 
+VOID DokanCacheVolumeSerialNumber(PDOKAN_INSTANCE DokanInstance,
+                                  ULONG VolumeSerialNumber) {
+  if (DokanInstance == NULL) {
+    return;
+  }
+  InterlockedExchange(&DokanInstance->CachedVolumeSerialNumber,
+                      (LONG)VolumeSerialNumber);
+  InterlockedExchange(&DokanInstance->VolumeSerialCached, 1);
+}
+
 NTSTATUS DokanGetVolumeInformation(
-    PDOKAN_OPERATIONS DokanOperations, LPWSTR VolumeNameBuffer,
-    DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
+    PDOKAN_INSTANCE DokanInstance, PDOKAN_OPERATIONS DokanOperations,
+    LPWSTR VolumeNameBuffer, DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
     LPDWORD MaximumComponentLength, LPDWORD FileSystemFlags,
     LPWSTR FileSystemNameBuffer, DWORD FileSystemNameSize,
     PDOKAN_FILE_INFO DokanFileInfo) {
@@ -79,13 +89,57 @@ NTSTATUS DokanGetVolumeInformation(
         FileSystemNameSize, DokanFileInfo);
   }
 
+  if (status == STATUS_SUCCESS && DokanInstance != NULL &&
+      VolumeSerialNumber != NULL) {
+    DokanCacheVolumeSerialNumber(DokanInstance, *VolumeSerialNumber);
+  }
+
   return status;
+}
+
+NTSTATUS DokanGetCachedVolumeSerialNumber(PDOKAN_IO_EVENT IoEvent,
+                                          PULONG VolumeSerialNumber) {
+  if (VolumeSerialNumber == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *VolumeSerialNumber = 0;
+  if (IoEvent == NULL || IoEvent->DokanInstance == NULL ||
+      IoEvent->DokanInstance->DokanOperations == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PDOKAN_INSTANCE dokanInstance = IoEvent->DokanInstance;
+  if (InterlockedCompareExchange(&dokanInstance->VolumeSerialCached, 0, 0) !=
+      0) {
+    *VolumeSerialNumber = (ULONG)InterlockedCompareExchange(
+        &dokanInstance->CachedVolumeSerialNumber, 0, 0);
+    return STATUS_SUCCESS;
+  }
+
+  WCHAR volumeName[MAX_PATH];
+  DWORD volumeSerial = 0;
+  DWORD maxComLength = 0;
+  DWORD fsFlags = 0;
+  WCHAR fsName[MAX_PATH];
+  DOKAN_FILE_INFO localFileInfo = IoEvent->DokanFileInfo;
+  localFileInfo.Context = 0;
+  localFileInfo.ProcessingContext = NULL;
+
+  NTSTATUS status = DokanGetVolumeInformation(
+      dokanInstance, dokanInstance->DokanOperations, volumeName,
+      (DWORD)ARRAYSIZE(volumeName), &volumeSerial, &maxComLength, &fsFlags,
+      fsName, (DWORD)ARRAYSIZE(fsName), &localFileInfo);
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+
+  *VolumeSerialNumber = volumeSerial;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
 DokanFsVolumeInformation(PEVENT_INFORMATION EventInfo,
                          PEVENT_CONTEXT EventContext, PDOKAN_FILE_INFO FileInfo,
-                         PDOKAN_OPERATIONS DokanOperations) {
+                         PDOKAN_INSTANCE DokanInstance) {
   WCHAR volumeName[MAX_PATH];
   DWORD volumeSerial = 0;
   DWORD maxComLength = 0;
@@ -105,7 +159,7 @@ DokanFsVolumeInformation(PEVENT_INFORMATION EventInfo,
   }
 
   status = DokanGetVolumeInformation(
-      DokanOperations,
+      DokanInstance, DokanInstance->DokanOperations,
       volumeName,                         // VolumeNameBuffer
       sizeof(volumeName) / sizeof(WCHAR), // VolumeNameSize
       &volumeSerial,                      // VolumeSerialNumber
@@ -192,9 +246,9 @@ NTSTATUS
 DokanFsAttributeInformation(PEVENT_INFORMATION EventInfo,
                             PEVENT_CONTEXT EventContext,
                             PDOKAN_FILE_INFO FileInfo,
-                            PDOKAN_OPERATIONS DokanOperations) {
+                            PDOKAN_INSTANCE DokanInstance) {
   WCHAR volumeName[MAX_PATH];
-  DWORD volumeSerial;
+  DWORD volumeSerial = 0;
   DWORD maxComLength = 0;
   DWORD fsFlags = 0;
   WCHAR fsName[MAX_PATH];
@@ -212,7 +266,7 @@ DokanFsAttributeInformation(PEVENT_INFORMATION EventInfo,
   }
 
   status = DokanGetVolumeInformation(
-      DokanOperations,
+      DokanInstance, DokanInstance->DokanOperations,
       volumeName,                         // VolumeNameBuffer
       sizeof(volumeName) / sizeof(WCHAR), // VolumeNameSize
       &volumeSerial,                      // VolumeSerialNumber
@@ -322,7 +376,7 @@ VOID DispatchQueryVolumeInformation(PDOKAN_IO_EVENT IoEvent) {
   case FileFsVolumeInformation:
     IoEvent->EventResult->Status = DokanFsVolumeInformation(
         IoEvent->EventResult, IoEvent->EventContext, &IoEvent->DokanFileInfo,
-                                 IoEvent->DokanInstance->DokanOperations);
+        IoEvent->DokanInstance);
     break;
   case FileFsSizeInformation:
     IoEvent->EventResult->Status = DokanFsSizeInformation(
@@ -332,7 +386,7 @@ VOID DispatchQueryVolumeInformation(PDOKAN_IO_EVENT IoEvent) {
   case FileFsAttributeInformation:
     IoEvent->EventResult->Status = DokanFsAttributeInformation(
         IoEvent->EventResult, IoEvent->EventContext, &IoEvent->DokanFileInfo,
-        IoEvent->DokanInstance->DokanOperations);
+        IoEvent->DokanInstance);
     break;
   case FileFsFullSizeInformation:
     IoEvent->EventResult->Status = DokanFsFullSizeInformation(
