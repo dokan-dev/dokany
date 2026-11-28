@@ -27,6 +27,8 @@ static_assert(sizeof(DOKAN_FIND_DATA) == 592,
               "DOKAN_FIND_DATA ABI size mismatch");
 static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40,
               "DOKAN_BASIC_INFORMATION ABI size mismatch");
+static_assert(sizeof(DOKAN_STREAM_DATA) == 24,
+              "DOKAN_STREAM_DATA ABI size mismatch");
 
 HINSTANCE hFuseDllInstance;
 

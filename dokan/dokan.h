@@ -628,13 +628,37 @@ typedef int(WINAPI *PFillFindData)(_In_ const DOKAN_FIND_DATA *FindData,
                                    _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
 
 /**
+ * \struct DOKAN_STREAM_DATA
+ * \brief NT-native stream entry passed to \ref PFillFindStreamData during
+ *        \ref DOKAN_OPERATIONS.FindStreams enumeration.
+ */
+typedef struct _DOKAN_STREAM_DATA {
+  /** Logical stream size in bytes. */
+  LARGE_INTEGER StreamSize;
+  /**
+   * Stream allocation size in bytes. Positive values are reported verbatim;
+   * \ref DOKAN_ALLOCATION_SIZE_ZERO reports 0; 0 (or any other negative value)
+   * auto-aligns StreamSize to \ref DOKAN_OPTIONS.AllocationUnitSize.
+   */
+  LARGE_INTEGER StreamAllocationSize;
+  /**
+   * Non-empty NUL-terminated NT stream name (for example, \c "::$DATA" or
+   * \c ":alt:$DATA", at most 32767 WCHARs). Copied by \ref PFillFindStreamData
+   * before returning. Passing \c NULL or an empty string fails the query with
+   * \c STATUS_INVALID_PARAMETER; exceeding 32767 WCHARs fails with
+   * \c STATUS_NAME_TOO_LONG.
+   */
+  LPCWSTR StreamName;
+} DOKAN_STREAM_DATA, *PDOKAN_STREAM_DATA;
+
+/**
  * \brief FillFindStreamData Used to add an entry in FindStreams.
  * \param FindStreamData Stream metadata entry to append.
  * \param FindStreamContext Opaque context passed to \ref DOKAN_OPERATIONS.FindStreams.
- * \return FALSE if the buffer is full, otherwise TRUE.
+ * \return FALSE if the buffer is full or the entry is invalid, otherwise TRUE.
  */
 typedef BOOL(WINAPI *PFillFindStreamData)(
-    _In_ PWIN32_FIND_STREAM_DATA FindStreamData, _In_ PVOID FindStreamContext);
+    _In_ const DOKAN_STREAM_DATA *FindStreamData, _In_ PVOID FindStreamContext);
 
 // clang-format off
 
@@ -1216,7 +1240,7 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * \since Supported since version 0.8.0. The version must be specified in \ref DOKAN_OPTIONS.Version.
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param FillFindStreamData Callback that has to be called with PWIN32_FIND_STREAM_DATA that contain stream information.
+  * \param FillFindStreamData Callback invoked with each \ref DOKAN_STREAM_DATA entry.
   * \param FindStreamContext Context for the event to pass to the callback FillFindStreamData.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.

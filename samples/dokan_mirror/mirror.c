@@ -1445,6 +1445,7 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
   WCHAR filePath[DOKAN_MAX_PATH];
   HANDLE hFind;
   WIN32_FIND_STREAM_DATA findData;
+  DOKAN_STREAM_DATA streamData;
   DWORD error;
   int count = 0;
 
@@ -1460,11 +1461,18 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
     return DokanNtStatusFromWin32(error);
   }
 
-  BOOL bufferFull = FillFindStreamData(&findData, FindStreamContext);
+  ZeroMemory(&streamData, sizeof(streamData));
+  streamData.StreamSize = findData.StreamSize;
+  streamData.StreamAllocationSize.QuadPart = 0;
+  streamData.StreamName = findData.cStreamName;
+  BOOL bufferFull = FillFindStreamData(&streamData, FindStreamContext);
   if (bufferFull) {
     count++;
     while (FindNextStreamW(hFind, &findData) != 0) {
-      bufferFull = FillFindStreamData(&findData, FindStreamContext);
+      streamData.StreamSize = findData.StreamSize;
+      streamData.StreamAllocationSize.QuadPart = 0;
+      streamData.StreamName = findData.cStreamName;
+      bufferFull = FillFindStreamData(&streamData, FindStreamContext);
       if (!bufferFull)
         break;
       count++;

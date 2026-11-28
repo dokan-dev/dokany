@@ -734,18 +734,16 @@ memfs_findstreams(LPCWSTR filename, PFillFindStreamData fill_findstreamdata,
 
   auto streams = f->get_streams();
 
-  WIN32_FIND_STREAM_DATA stream_data;
-  ZeroMemory(&stream_data, sizeof(WIN32_FIND_STREAM_DATA));
+  DOKAN_STREAM_DATA stream_data;
+  ZeroMemory(&stream_data, sizeof(DOKAN_STREAM_DATA));
 
   if (!f->is_directory) {
     // Add the main stream name - \foo::$DATA by returning ::$DATA
-    std::copy(memfs_helper::DataStreamNameStr.begin(),
-              memfs_helper::DataStreamNameStr.end(),
-              std::begin(stream_data.cStreamName) + 1);
-    stream_data.cStreamName[0] = ':';
-    stream_data.cStreamName[memfs_helper::DataStreamNameStr.length() + 1] =
-        L'\0';
+    const std::wstring main_stream_name =
+        L":" + memfs_helper::DataStreamNameStr;
+    stream_data.StreamName = main_stream_name.c_str();
     stream_data.StreamSize.QuadPart = f->get_filesize();
+    stream_data.StreamAllocationSize.QuadPart = 0;
     if (!fill_findstreamdata(&stream_data, findstreamcontext)) {
       return STATUS_BUFFER_OVERFLOW;
     }
@@ -754,27 +752,15 @@ memfs_findstreams(LPCWSTR filename, PFillFindStreamData fill_findstreamdata,
     return STATUS_END_OF_FILE;
   }
 
-  // Add the alternated stream attached
-  // for \foo:bar we need to return in the form of bar:$DATA
+  // Add the alternate streams attached:
+  // for \foo:bar we return :bar:$DATA
   for (const auto &stream : streams) {
     auto stream_names = memfs_helper::GetStreamNames(stream.first);
-    if (stream_names.second.length() +
-            memfs_helper::DataStreamNameStr.length() + 1 >
-        sizeof(stream_data.cStreamName))
-      continue;
-    // Copy the filename foo
-    std::copy(stream_names.second.begin(), stream_names.second.end(),
-              std::begin(stream_data.cStreamName) + 1);
-    // Concat :$DATA
-    std::copy(memfs_helper::DataStreamNameStr.begin(),
-              memfs_helper::DataStreamNameStr.end(),
-              std::begin(stream_data.cStreamName) +
-                  stream_names.second.length() + 1);
-    stream_data.cStreamName[0] = ':';
-    stream_data.cStreamName[stream_names.second.length() +
-                            memfs_helper::DataStreamNameStr.length() + 1] =
-        L'\0';
+    const std::wstring full_stream_name =
+        L":" + stream_names.second + memfs_helper::DataStreamNameStr;
+    stream_data.StreamName = full_stream_name.c_str();
     stream_data.StreamSize.QuadPart = stream.second->get_filesize();
+    stream_data.StreamAllocationSize.QuadPart = 0;
     spdlog::info(L"FindStreams: {} StreamName: {} Size: {:x}", filename_str,
                  stream_names.second, stream_data.StreamSize.QuadPart);
     if (!fill_findstreamdata(&stream_data, findstreamcontext)) {

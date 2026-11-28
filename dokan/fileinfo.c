@@ -26,7 +26,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <ntstatus.h>
 #include <stdio.h>
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
+#include <wchar.h>
+
+#define DOKAN_MAX_STREAM_NAME_CHARS (USHRT_MAX / sizeof(WCHAR))
 
 C_ASSERT(sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION) == 12);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_INFORMATION) == 72);
@@ -34,6 +38,12 @@ C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION) == 96);
 C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 80);
 C_ASSERT(sizeof(DOKAN_FIND_DATA) == 592);
 C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40);
+C_ASSERT(sizeof(DOKAN_STREAM_DATA) == 24);
+// Bounded by DOKAN_MAX_STREAM_NAME_CHARS, so header + StreamNameLength and its
+// 8-byte QuadAlign cannot overflow ULONG.
+C_ASSERT(FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName) +
+             DOKAN_MAX_STREAM_NAME_CHARS * sizeof(WCHAR) <=
+         ULONG_MAX - (sizeof(ULONGLONG) - 1));
 
 LARGE_INTEGER DokanResolveChangeTime(LARGE_INTEGER ChangeTime,
                                      LARGE_INTEGER LastWriteTime) {
@@ -371,6 +381,8 @@ typedef struct _DOKAN_FIND_STREAM_CONTEXT {
   BOOL HasEntries;
   /** Whether an entry failed to fit in the result buffer. */
   BOOL Overflowed;
+  /** Non-zero NTSTATUS latched when a callback passes an invalid entry. */
+  NTSTATUS EntryError;
 } DOKAN_FIND_STREAM_CONTEXT, *PDOKAN_FIND_STREAM_CONTEXT;
 
 static ULONG GetQueryResultBufferSize(PDOKAN_IO_EVENT IoEvent) {
@@ -380,33 +392,44 @@ static ULONG GetQueryResultBufferSize(PDOKAN_IO_EVENT IoEvent) {
                                             : allocBufferSize;
 }
 
-static BOOL WINAPI DokanFillFindStreamData(
-    _In_ PWIN32_FIND_STREAM_DATA FindStreamData, _In_ PVOID FindStreamContext) {
+static BOOL WINAPI
+DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
+                        _In_ PVOID FindStreamContext) {
   PDOKAN_FIND_STREAM_CONTEXT context =
       (PDOKAN_FIND_STREAM_CONTEXT)FindStreamContext;
-  if (context->Overflowed) {
+  if (context == NULL || context->Overflowed ||
+      context->EntryError != STATUS_SUCCESS) {
+    return FALSE;
+  }
+
+  if (FindStreamData == NULL || FindStreamData->StreamName == NULL) {
+    context->EntryError = STATUS_INVALID_PARAMETER;
+    return FALSE;
+  }
+
+  size_t nameChars =
+      wcsnlen(FindStreamData->StreamName, DOKAN_MAX_STREAM_NAME_CHARS + 1);
+  if (nameChars == 0) {
+    context->EntryError = STATUS_INVALID_PARAMETER;
+    return FALSE;
+  }
+  if (nameChars > DOKAN_MAX_STREAM_NAME_CHARS) {
+    context->EntryError = STATUS_NAME_TOO_LONG;
     return FALSE;
   }
 
   PDOKAN_IO_EVENT ioEvent = context->IoEvent;
   ULONG resultBufferSize = context->ResultBufferSize;
   ULONG headerBytes = (ULONG)FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName);
-  ULONG streamNameLength =
-      (ULONG)wcslen(FindStreamData->cStreamName) * sizeof(WCHAR);
+  ULONG streamNameLength = (ULONG)(nameChars * sizeof(WCHAR));
   ULONG unalignedSize = headerBytes + streamNameLength;
-
-  if (unalignedSize < headerBytes) {
-    context->Overflowed = TRUE;
-    return FALSE;
-  }
 
   PCHAR baseBuffer = (PCHAR)ioEvent->EventResult->Buffer;
   ULONG entryOffset = 0;
 
   if (context->HasEntries) {
     ULONG prevAlignedSize = (ULONG)QuadAlign(context->LastUnalignedSize);
-    if (prevAlignedSize < context->LastUnalignedSize ||
-        context->LastEntryOffset > resultBufferSize ||
+    if (context->LastEntryOffset > resultBufferSize ||
         prevAlignedSize > resultBufferSize - context->LastEntryOffset) {
       context->Overflowed = TRUE;
       return FALSE;
@@ -432,14 +455,12 @@ static BOOL WINAPI DokanFillFindStreamData(
       (PFILE_STREAM_INFORMATION)(baseBuffer + entryOffset);
   streamInfo->NextEntryOffset = 0;
   streamInfo->StreamNameLength = streamNameLength;
-  if (streamNameLength > 0) {
-    RtlCopyMemory(streamInfo->StreamName, FindStreamData->cStreamName,
-                  streamNameLength);
-  }
+  RtlCopyMemory(streamInfo->StreamName, FindStreamData->StreamName,
+                streamNameLength);
   streamInfo->StreamSize = FindStreamData->StreamSize;
-  streamInfo->StreamAllocationSize = FindStreamData->StreamSize;
-  ALIGN_ALLOCATION_SIZE(&streamInfo->StreamAllocationSize,
-                        ioEvent->DokanInstance->DokanOptions);
+  streamInfo->StreamAllocationSize = DokanResolveAllocationSize(
+      FindStreamData->StreamAllocationSize, FindStreamData->StreamSize,
+      ioEvent->DokanInstance->DokanOptions);
 
   context->LastEntryOffset = entryOffset;
   context->LastUnalignedSize = unalignedSize;
@@ -608,7 +629,10 @@ static VOID DokanEndDispatchFindStreams(PDOKAN_FIND_STREAM_CONTEXT Context,
     Status = STATUS_INTERNAL_ERROR;
   }
 
-  if (Status == STATUS_SUCCESS && Context->Overflowed) {
+  if (Context->EntryError != STATUS_SUCCESS &&
+      (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_OVERFLOW)) {
+    Status = Context->EntryError;
+  } else if (Status == STATUS_SUCCESS && Context->Overflowed) {
     Status = STATUS_BUFFER_OVERFLOW;
   }
 
@@ -661,6 +685,7 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
       findStreamContext.LastUnalignedSize = 0;
       findStreamContext.HasEntries = FALSE;
       findStreamContext.Overflowed = FALSE;
+      findStreamContext.EntryError = STATUS_SUCCESS;
 
       status = IoEvent->DokanInstance->DokanOperations->FindStreams(
           IoEvent->EventContext->Operation.File.FileName,
