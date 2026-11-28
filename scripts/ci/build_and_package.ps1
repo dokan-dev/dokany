@@ -10,7 +10,8 @@
     - Stages:
         * $ReleaseDir: DokanSetup-<version>.exe, dokan-<version>.zip
         * $PayloadDir: what the VM test jobs need (DokanSetup.exe, dokan3.sys and dokan3.pdb for crash analysis)
-    The test tools (dokan_fstest.exe, fsx.exe) are built in parallel by build_test_tools.ps1.
+    - Verifies dokannp3.dll (Win32/x64/ARM64) imports only KERNEL32.dll with zero delay-load imports.
+    The test tools (dokan_fstest.exe, dokan_np_unit_test.exe, dokan_np_test.exe, fsx.exe) are built in parallel by build_test_tools.ps1.
 #>
 param(
     [ValidateSet('Release', 'Debug')]
@@ -33,41 +34,176 @@ if ($ArtifactPrefix -notmatch '^[A-Za-z0-9_.-]*$') {
     throw "Invalid ArtifactPrefix '$ArtifactPrefix': only ASCII letters, digits, '_', '.', and '-' are allowed."
 }
 
-function Resolve-TargetPath {
+function Convert-PeRvaToFileOffset {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$BasePath,
-        [Parameter(Mandatory = $true)]
-        [string]$Path
+        [Parameter(Mandatory = $true)][uint32]$Rva,
+        [Parameter(Mandatory = $true)][byte[]]$Bytes,
+        [Parameter(Mandatory = $true)][int]$SectionTableOffset,
+        [Parameter(Mandatory = $true)][uint16]$NumberOfSections
     )
 
-    if ([System.IO.Path]::IsPathRooted($Path)) {
-        return $Path
+    if ($Rva -eq 0) { return -1 }
+    for ($i = 0; $i -lt $NumberOfSections; $i++) {
+        $secOff = $SectionTableOffset + ($i * 40)
+        if ($secOff + 40 -gt $Bytes.Length) { break }
+        $vAddr = [BitConverter]::ToUInt32($Bytes, $secOff + 12)
+        $rawSize = [BitConverter]::ToUInt32($Bytes, $secOff + 16)
+        $rawPtr = [BitConverter]::ToUInt32($Bytes, $secOff + 20)
+        if ($rawSize -eq 0 -or ([int64]$rawPtr + [int64]$rawSize) -gt $Bytes.Length) { continue }
+        if ($Rva -ge $vAddr -and ($Rva - $vAddr) -lt $rawSize) {
+            $off = [int64]$rawPtr + ([int64]$Rva - [int64]$vAddr)
+            return [int]$off
+        }
     }
-    return (Join-Path -Path $BasePath -ChildPath $Path)
+    return -1
 }
 
-function Invoke-WithRetry {
+function Read-PeAsciiStringAtRva {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Description,
-        [Parameter(Mandatory = $true)]
-        [scriptblock]$Action,
-        [int]$MaxAttempts = 3,
-        [int]$DelaySeconds = 10
+        [Parameter(Mandatory = $true)][uint32]$Rva,
+        [Parameter(Mandatory = $true)][byte[]]$Bytes,
+        [Parameter(Mandatory = $true)][int]$SectionTableOffset,
+        [Parameter(Mandatory = $true)][uint16]$NumberOfSections
     )
 
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        try {
-            & $Action
-            return
-        } catch {
-            if ($attempt -ge $MaxAttempts) {
-                throw
+    $off = Convert-PeRvaToFileOffset -Rva $Rva -Bytes $Bytes -SectionTableOffset $SectionTableOffset -NumberOfSections $NumberOfSections
+    if ($off -lt 0) {
+        throw "Invalid PE string RVA 0x$($Rva.ToString('X8'))."
+    }
+    $end = $off
+    while ($end -lt $Bytes.Length -and $Bytes[$end] -ne 0) {
+        $end++
+    }
+    if ($end -ge $Bytes.Length) {
+        throw "Unterminated PE string at offset $off."
+    }
+    return [System.Text.Encoding]::ASCII.GetString($Bytes, $off, $end - $off)
+}
+
+function Get-DokanPEImportedDlls {
+    param([Parameter(Mandatory = $true)][string]$BinaryPath)
+
+    [byte[]]$bytes = [System.IO.File]::ReadAllBytes($BinaryPath)
+    if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "$BinaryPath is not a valid PE file (missing MZ header)."
+    }
+    $lfanew = [int64][BitConverter]::ToInt32($bytes, 60)
+    if ($lfanew -lt 0 -or ($lfanew + 24) -gt $bytes.Length) {
+        throw "$BinaryPath has invalid e_lfanew ($lfanew)."
+    }
+    if ($bytes[$lfanew] -ne 0x50 -or $bytes[$lfanew + 1] -ne 0x45 -or $bytes[$lfanew + 2] -ne 0 -or $bytes[$lfanew + 3] -ne 0) {
+        throw "$BinaryPath is missing PE signature."
+    }
+
+    $fileHeaderOff = [int]$lfanew + 4
+    $numSections = [BitConverter]::ToUInt16($bytes, $fileHeaderOff + 2)
+    $sizeOfOpt = [int][BitConverter]::ToUInt16($bytes, $fileHeaderOff + 16)
+    $optOff = [int64]$fileHeaderOff + 20
+    $secOff = $optOff + $sizeOfOpt
+    if ($sizeOfOpt -lt 2 -or $secOff + ([int64]$numSections * 40) -gt $bytes.Length) {
+        throw "$BinaryPath has truncated OptionalHeader or section headers."
+    }
+
+    $magic = [BitConverter]::ToUInt16($bytes, [int]$optOff)
+    if ($magic -eq 0x010B) {
+        # PE32
+        $numRvaOff = $optOff + 92
+        $dirOff = $optOff + 96
+    } elseif ($magic -eq 0x020B) {
+        # PE32+
+        $numRvaOff = $optOff + 108
+        $dirOff = $optOff + 112
+    } else {
+        throw "$BinaryPath has unsupported OptionalHeader magic 0x$($magic.ToString('X4'))."
+    }
+    if (($numRvaOff + 4) -gt $secOff) {
+        throw "$BinaryPath OptionalHeader truncated before NumberOfRvaAndSizes."
+    }
+    $numRva = [BitConverter]::ToUInt32($bytes, [int]$numRvaOff)
+
+    $imports = New-Object System.Collections.Generic.List[string]
+    if ($numRva -gt 1 -and ($dirOff + 16) -le $secOff) {
+        $impRva = [BitConverter]::ToUInt32($bytes, [int]$dirOff + 8)
+        if ($impRva -ne 0) {
+            $impOff = Convert-PeRvaToFileOffset -Rva $impRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
+            if ($impOff -lt 0) {
+                throw "$BinaryPath has invalid Import Directory RVA."
             }
-            Write-Warning "$Description failed (attempt $attempt/$MaxAttempts): $($_.Exception.Message). Retrying in ${DelaySeconds}s..."
-            Start-Sleep -Seconds $DelaySeconds
+            $sawImpTerminator = $false
+            while ($impOff + 20 -le $bytes.Length) {
+                $origFirstThunk = [BitConverter]::ToUInt32($bytes, $impOff)
+                $timeDateStamp = [BitConverter]::ToUInt32($bytes, $impOff + 4)
+                $forwarderChain = [BitConverter]::ToUInt32($bytes, $impOff + 8)
+                $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
+                $firstThunk = [BitConverter]::ToUInt32($bytes, $impOff + 16)
+                if ($origFirstThunk -eq 0 -and $timeDateStamp -eq 0 -and $forwarderChain -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+                    $sawImpTerminator = $true
+                    break
+                }
+                if ($nameRva -eq 0) {
+                    throw "$BinaryPath has malformed Import Descriptor with zero Name RVA."
+                }
+                $dllName = Read-PeAsciiStringAtRva -Rva $nameRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
+                $imports.Add($dllName)
+                $impOff += 20
+            }
+            if (-not $sawImpTerminator) {
+                throw "$BinaryPath has truncated Import Directory (missing null terminator)."
+            }
         }
+    }
+
+    $delayImports = New-Object System.Collections.Generic.List[string]
+    if ($numRva -gt 13 -and ($dirOff + (14 * 8)) -le $secOff) {
+        $delayRva = [BitConverter]::ToUInt32($bytes, [int]$dirOff + (13 * 8))
+        if ($delayRva -ne 0) {
+            $delayOff = Convert-PeRvaToFileOffset -Rva $delayRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
+            if ($delayOff -lt 0) {
+                throw "$BinaryPath has invalid Delay-Load Import Directory RVA."
+            }
+            $sawDelayTerminator = $false
+            while ($delayOff + 32 -le $bytes.Length) {
+                $attrs = [BitConverter]::ToUInt32($bytes, $delayOff)
+                $dllNameRva = [BitConverter]::ToUInt32($bytes, $delayOff + 4)
+                $modHandleRva = [BitConverter]::ToUInt32($bytes, $delayOff + 8)
+                $iatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 12)
+                $intRva = [BitConverter]::ToUInt32($bytes, $delayOff + 16)
+                $boundIatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 20)
+                $unloadIatRva = [BitConverter]::ToUInt32($bytes, $delayOff + 24)
+                $delayStamp = [BitConverter]::ToUInt32($bytes, $delayOff + 28)
+                if ($attrs -eq 0 -and $dllNameRva -eq 0 -and $modHandleRva -eq 0 -and $iatRva -eq 0 -and
+                    $intRva -eq 0 -and $boundIatRva -eq 0 -and $unloadIatRva -eq 0 -and $delayStamp -eq 0) {
+                    $sawDelayTerminator = $true
+                    break
+                }
+                if ($dllNameRva -eq 0) {
+                    throw "$BinaryPath has malformed Delay-Load Import Descriptor with zero DllNameRVA."
+                }
+                $dllName = Read-PeAsciiStringAtRva -Rva $dllNameRva -Bytes $bytes -SectionTableOffset ([int]$secOff) -NumberOfSections $numSections
+                $delayImports.Add($dllName)
+                $delayOff += 32
+            }
+            if (-not $sawDelayTerminator) {
+                throw "$BinaryPath has truncated Delay-Load Import Directory (missing null terminator)."
+            }
+        }
+    }
+
+    return @{
+        Imports      = @($imports)
+        DelayImports = @($delayImports)
+    }
+}
+
+function Assert-DokanNpKernel32OnlyImports {
+    param([Parameter(Mandatory = $true)][string]$BinaryPath)
+
+    $pe = Get-DokanPEImportedDlls -BinaryPath $BinaryPath
+    if ($pe.Imports.Count -ne 1 -or ($pe.Imports[0] -ine 'KERNEL32.dll')) {
+        throw "PE import check failed for ${BinaryPath}: expected ONLY KERNEL32.dll, got [$($pe.Imports -join ', ')]."
+    }
+    if ($pe.DelayImports.Count -ne 0) {
+        throw "PE delay-load import check failed for ${BinaryPath}: expected none, got [$($pe.DelayImports -join ', ')]."
     }
 }
 
@@ -116,7 +252,7 @@ foreach ($pkg in @($packagesXml.packages.package)) {
 }
 if (-not $packagesComplete) {
     Write-Host 'Restoring WDK NuGet packages from sys\packages.config...'
-    Invoke-WithRetry -Description 'nuget restore sys\packages.config' -Action {
+    Invoke-DokanWithRetry -Description 'nuget restore sys\packages.config' -Action {
         Exec-External { & nuget restore $sysPackagesConfig -PackagesDirectory $packagesDir }
     }
 }
@@ -134,7 +270,7 @@ try {
     }
     foreach ($proj in $wixProjects) {
         $projPath = $proj.FullName
-        Invoke-WithRetry -Description "nuget restore $($proj.Name)" -Action {
+        Invoke-DokanWithRetry -Description "nuget restore $($proj.Name)" -Action {
             Exec-External { & nuget restore $projPath -SolutionDirectory . }
         }
     }
@@ -225,6 +361,16 @@ try {
     Write-Host "Building Dokan parts: $($buildParts -join ', ')"
     Exec-External { & .\scripts\build.ps1 -BuildPart $buildParts -Configurations $Configuration }
 
+    # Verify dokannp3.dll PE import table (Win32, x64, ARM64) imports ONLY KERNEL32.dll.
+    foreach ($arch in @('Win32', 'x64', 'ARM64')) {
+        $npDll = Join-Path $repoRoot "$arch\$Configuration\dokannp3.dll"
+        if (-not (Test-Path -LiteralPath $npDll -PathType Leaf)) {
+            throw "Expected dokannp3.dll not found at $npDll"
+        }
+        Assert-DokanNpKernel32OnlyImports -BinaryPath $npDll
+        Write-Host "PE import check passed ($arch): $npDll imports KERNEL32.dll only."
+    }
+
     # Test-sign all binaries.
     Exec-External { & .\cert\dokan-sign.ps1 }
 
@@ -252,8 +398,8 @@ try {
 }
 
 # 6. Stage release artifacts (same names as the former AppVeyor artifacts).
-$payloadAbs = Resolve-TargetPath -BasePath $repoRoot -Path $PayloadDir
-$releaseAbs = Resolve-TargetPath -BasePath $repoRoot -Path $ReleaseDir
+$payloadAbs = Resolve-DokanTargetPath -BasePath $repoRoot -Path $PayloadDir
+$releaseAbs = Resolve-DokanTargetPath -BasePath $repoRoot -Path $ReleaseDir
 foreach ($dir in @($payloadAbs, $releaseAbs)) {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
