@@ -1,0 +1,191 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
+  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+
+  http://dokan-dev.github.io
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/
+
+/*
+ * mirror_io.h - Handle context, SRWLOCK lifetime, and NT I/O helpers
+ *
+ * Layer: NTFS backend plumbing.
+ *
+ * Encapsulates per-open backing handle state (MIRROR_HANDLE_CONTEXT), SRWLOCK
+ * lifetime synchronization between concurrent I/O callbacks and MirrorCleanup,
+ * async-safe NT/Win32 I/O helpers, transient verbatim handle opens (including
+ * scoped SE_BACKUP_NAME impersonation for execute-only SEC_IMAGE paging
+ * reads), NoBuffering bounce buffer allocation, and read-only directory
+ * emptiness probing.
+ */
+
+#ifndef MIRROR_IO_H_
+#define MIRROR_IO_H_
+
+#include "mirror_nt.h"
+
+#define MIRROR_DIR_ENUM_BUFFER_SIZE 65536U
+#define MIRROR_STREAM_INITIAL_BUFFER_SIZE 4096U
+#define MIRROR_STREAM_MAX_BUFFER_SIZE (16U * 1024U * 1024U)
+
+// Per-open context stored in DokanFileInfo->Context.
+// Handle is closed synchronously in MirrorCleanup (preserving NTFS share-mode
+// semantics) under exclusive HandleLock, while the struct itself stays alive
+// until MirrorCloseFile so post-cleanup PagingIo never observes a freed
+// pointer or races a reused handle value.
+typedef struct _MIRROR_HANDLE_CONTEXT {
+  SRWLOCK HandleLock; // Shared by I/O callbacks, exclusive in MirrorCleanup.
+  HANDLE Handle; // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
+  BOOL IsDirectory;
+  BOOL Synchronous;   // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
+  BOOL NoBuffering;   // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
+  BOOL ExecuteOnly;   // TRUE if FILE_EXECUTE without read-data rights.
+  BOOL DeleteOnClose; // TRUE if FILE_DELETE_ON_CLOSE was requested.
+} MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
+
+static __inline BOOL MirrorIsValidHandle(_In_opt_ HANDLE Handle) {
+  return Handle != NULL && Handle != INVALID_HANDLE_VALUE;
+}
+
+PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo);
+
+// Encodes NTFS AllocationSize for Dokan: returns DOKAN_ALLOCATION_SIZE_ZERO
+// when an NTFS resident/sparse file has AllocationSize == 0 with EndOfFile > 0
+// so dokan3.dll does not treat 0 as "auto-align EndOfFile".
+LARGE_INTEGER MirrorEncodeAllocationSize(_In_ LARGE_INTEGER AllocationSize,
+                                         _In_ LARGE_INTEGER EndOfFile);
+
+// Returns TRUE when a status code indicates an information class is not
+// supported by the host OS or remote filesystem.
+BOOL MirrorIsUnsupportedInfoClassStatus(_In_ NTSTATUS Status);
+
+// Returns the power-of-two alignment threshold (at least 4096, or
+// DokanOptions->SectorSize rounded up to a power of two when larger) used for
+// NoBuffering bounce buffers and EOF-clamped paging-write alignment checks.
+size_t MirrorGetNoBufferingBounceAlignment(_In_ PDOKAN_FILE_INFO DokanFileInfo);
+
+// Allocates an aligned bounce buffer when NoBuffering is TRUE and UserBuffer
+// is not aligned to MirrorGetNoBufferingBounceAlignment. Sets *OutBounceBuf to
+// NULL when no bounce buffer is needed.
+NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
+                                      _In_ BOOL NoBuffering,
+                                      _In_opt_ LPCVOID UserBuffer,
+                                      _In_ DWORD Length, _In_ BOOL CopyFromUser,
+                                      _Out_ PVOID *OutBounceBuf);
+
+// Native NT information and directory query/set wrappers.
+NTSTATUS MirrorNtQueryInformationFile(_In_ HANDLE Handle,
+                                      _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                      _Out_writes_bytes_(Length) PVOID Buffer,
+                                      _In_ ULONG Length,
+                                      _In_ ULONG FileInformationClass);
+
+NTSTATUS MirrorNtSetInformationFile(_In_ HANDLE Handle,
+                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                    _In_reads_bytes_(Length) PVOID Buffer,
+                                    _In_ ULONG Length,
+                                    _In_ ULONG FileInformationClass);
+
+NTSTATUS MirrorNtQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                    _Out_writes_bytes_(Length) PVOID Buffer,
+                                    _In_ ULONG Length,
+                                    _In_ ULONG FileInformationClass,
+                                    _In_ BOOLEAN ReturnSingleEntry,
+                                    _In_opt_ PUNICODE_STRING FileName,
+                                    _In_ BOOLEAN RestartScan);
+
+// Sets or clears delete disposition on a backing NTFS handle using
+// FileDispositionInformationEx (class 64), falling back to legacy
+// FileDispositionInformation (class 13) on unsupported builds.
+NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
+                                      _In_ ULONG DispositionFlags);
+
+// Centralized transient verbatim NT handle openers.
+NTSTATUS MirrorOpenTransientNtHandle(_In_ LPCWSTR FileName,
+                                     _In_ ACCESS_MASK DesiredAccess,
+                                     _In_ ULONG ShareAccess,
+                                     _In_ ULONG CreateOptions,
+                                     _Out_ PHANDLE OutHandle);
+
+NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
+                                       _Out_ PHANDLE OutHandle);
+
+// Opens a transient verbatim read handle under a scoped thread impersonation
+// token with SE_BACKUP_NAME enabled (strictly for paging reads denied on a
+// plain FILE_READ_DATA open). Never leaves a thread token attached.
+NTSTATUS MirrorOpenTransientBackupReadHandle(_In_ LPCWSTR FileName,
+                                             _Out_ PHANDLE OutHandle);
+
+// Queries FileInformationClass on an unpublished handle (e.g. during
+// MirrorCreateFile), falling back to a transient attribute handle on
+// STATUS_ACCESS_DENIED.
+NTSTATUS MirrorQueryInfoWithFallback(_In_ HANDLE Handle, _In_ LPCWSTR FileName,
+                                     _In_ ULONG FileInformationClass,
+                                     _Out_writes_bytes_(Length) PVOID Buffer,
+                                     _In_ ULONG Length);
+
+// Queries FileStandardInformation for an active context under shared
+// HandleLock, falling back to a transient attribute handle outside the lock.
+NTSTATUS MirrorQueryStandardInfoForContext(
+    _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ LPCWSTR FileName,
+    _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo);
+
+// Executes NtSetInformationFile on Ctx->Handle under shared HandleLock.
+NTSTATUS MirrorSetInfoForContext(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                                 _In_reads_bytes_(Length) PVOID Buffer,
+                                 _In_ ULONG Length,
+                                 _In_ ULONG FileInformationClass);
+
+// Async-safe positional ReadFile / WriteFile / LockFileEx / UnlockFileEx.
+NTSTATUS MirrorReadHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                          _Out_writes_bytes_(Length) PVOID Buffer,
+                          _In_ DWORD Length, _Out_ LPDWORD BytesRead,
+                          _In_ LONGLONG Offset);
+
+NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                           _In_reads_bytes_(Length) LPCVOID Buffer,
+                           _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
+                           _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile);
+
+// Opens a transient buffered write handle, performs MirrorWriteHandle, and
+// closes it. *OpenedHandle distinguishes open failure from write failure.
+NTSTATUS MirrorRunTransientWrite(_In_ LPCWSTR FileName,
+                                 _In_reads_bytes_(Length) LPCVOID Buffer,
+                                 _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
+                                 _In_ LONGLONG Offset,
+                                 _In_ BOOL WriteToEndOfFile,
+                                 _Out_ PBOOL OpenedHandle);
+
+// Executes LockFileEx (IsLock=TRUE) or UnlockFileEx (IsLock=FALSE) on
+// Ctx->Handle under shared HandleLock.
+NTSTATUS MirrorLockUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                                _In_ LONGLONG ByteOffset, _In_ LONGLONG Length,
+                                _In_ BOOL IsLock);
+
+// Probes whether a directory has any entry other than "." and ".." using a
+// dedicated transient FILE_LIST_DIRECTORY handle and FileNamesInformation.
+NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
+                                   _Out_ PBOOL OutIsEmpty);
+
+#endif // MIRROR_IO_H_

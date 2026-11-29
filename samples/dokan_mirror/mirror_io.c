@@ -1,0 +1,675 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
+  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+
+  http://dokan-dev.github.io
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/
+
+/*
+ * mirror_io.c - Handle context, SRWLOCK lifetime, and NT I/O helpers
+ *
+ * Layer: NTFS backend plumbing.
+ *
+ * Implements native NT information/directory wrappers, transient verbatim
+ * handle opens (including scoped SE_BACKUP_NAME impersonation for paging reads
+ * on execute-only SEC_IMAGE sections), async-safe OVERLAPPED completion across
+ * ReadFile / WriteFile / LockFileEx / UnlockFileEx, NoBuffering bounce buffer
+ * allocation, and read-only transient directory emptiness probing.
+ */
+
+#include "mirror_io.h"
+#include "mirror.h"
+#include "mirror_path.h"
+#include <malloc.h>
+#include <stdlib.h>
+#include <string.h>
+#include <winbase.h>
+
+PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
+  if (DokanFileInfo == NULL || DokanFileInfo->Context == 0) {
+    return NULL;
+  }
+  return (PMIRROR_HANDLE_CONTEXT)(ULONG_PTR)DokanFileInfo->Context;
+}
+
+LARGE_INTEGER MirrorEncodeAllocationSize(_In_ LARGE_INTEGER AllocationSize,
+                                         _In_ LARGE_INTEGER EndOfFile) {
+  if (AllocationSize.QuadPart == 0 && EndOfFile.QuadPart > 0) {
+    LARGE_INTEGER zeroSentinel;
+    zeroSentinel.QuadPart = DOKAN_ALLOCATION_SIZE_ZERO;
+    return zeroSentinel;
+  }
+  return AllocationSize;
+}
+
+BOOL MirrorIsUnsupportedInfoClassStatus(_In_ NTSTATUS Status) {
+  switch (Status) {
+  case STATUS_INVALID_INFO_CLASS:
+  case STATUS_NOT_SUPPORTED:
+  case STATUS_INVALID_PARAMETER:
+  case STATUS_INVALID_DEVICE_REQUEST:
+  case STATUS_NOT_IMPLEMENTED:
+    return TRUE;
+  default:
+    return FALSE;
+  }
+}
+
+size_t
+MirrorGetNoBufferingBounceAlignment(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
+  size_t align = 4096;
+  if (DokanFileInfo != NULL && DokanFileInfo->DokanOptions != NULL &&
+      DokanFileInfo->DokanOptions->SectorSize > align) {
+    align = (size_t)DokanFileInfo->DokanOptions->SectorSize;
+  }
+  if ((align & (align - 1)) != 0) {
+    size_t pow2 = 4096;
+    while (pow2 < align && pow2 <= (SIZE_MAX / 2)) {
+      pow2 <<= 1;
+    }
+    align = pow2;
+  }
+  return align;
+}
+
+NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
+                                      _In_ BOOL NoBuffering,
+                                      _In_opt_ LPCVOID UserBuffer,
+                                      _In_ DWORD Length, _In_ BOOL CopyFromUser,
+                                      _Out_ PVOID *OutBounceBuf) {
+  *OutBounceBuf = NULL;
+  if (!NoBuffering || Length == 0 || UserBuffer == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  size_t align = MirrorGetNoBufferingBounceAlignment(DokanFileInfo);
+  if (((uintptr_t)UserBuffer & (align - 1)) == 0) {
+    return STATUS_SUCCESS;
+  }
+
+  PVOID bounce = _aligned_malloc(Length, align);
+  if (bounce == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (CopyFromUser) {
+    memcpy(bounce, UserBuffer, Length);
+  }
+  *OutBounceBuf = bounce;
+  return STATUS_SUCCESS;
+}
+
+// NtQueryInformationFile and NtSetInformationFile do not take a caller Event
+// handle and wait internally in the I/O manager when a driver pends the IRP.
+NTSTATUS MirrorNtQueryInformationFile(_In_ HANDLE Handle,
+                                      _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                      _Out_writes_bytes_(Length) PVOID Buffer,
+                                      _In_ ULONG Length,
+                                      _In_ ULONG FileInformationClass) {
+  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
+  return NtQueryInformationFile(Handle, IoStatusBlock, Buffer, Length,
+                                (FILE_INFORMATION_CLASS)FileInformationClass);
+}
+
+NTSTATUS MirrorNtSetInformationFile(_In_ HANDLE Handle,
+                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                    _In_reads_bytes_(Length) PVOID Buffer,
+                                    _In_ ULONG Length,
+                                    _In_ ULONG FileInformationClass) {
+  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
+  return NtSetInformationFile(Handle, IoStatusBlock, Buffer, Length,
+                              (FILE_INFORMATION_CLASS)FileInformationClass);
+}
+
+NTSTATUS MirrorNtQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                    _Out_writes_bytes_(Length) PVOID Buffer,
+                                    _In_ ULONG Length,
+                                    _In_ ULONG FileInformationClass,
+                                    _In_ BOOLEAN ReturnSingleEntry,
+                                    _In_opt_ PUNICODE_STRING FileName,
+                                    _In_ BOOLEAN RestartScan) {
+  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
+  HANDLE event = NULL;
+  if (!Synchronous) {
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (event == NULL) {
+      return DokanNtStatusFromWin32(GetLastError());
+    }
+  }
+
+  NTSTATUS status =
+      NtQueryDirectoryFile(Handle, event, NULL, NULL, IoStatusBlock, Buffer,
+                           Length, (FILE_INFORMATION_CLASS)FileInformationClass,
+                           ReturnSingleEntry, FileName, RestartScan);
+  if (status == STATUS_PENDING) {
+    NTSTATUS waitStatus =
+        NtWaitForSingleObject(event != NULL ? event : Handle, FALSE, NULL);
+    if (!NT_SUCCESS(waitStatus)) {
+      status = waitStatus;
+    } else {
+      status = IoStatusBlock->Status;
+    }
+  }
+
+  if (event != NULL) {
+    CloseHandle(event);
+  }
+  return status;
+}
+
+NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
+                                      _In_ ULONG DispositionFlags) {
+  IO_STATUS_BLOCK iosb;
+  MIRROR_NT_FILE_DISPOSITION_INFORMATION_EX exInfo;
+  exInfo.Flags = DispositionFlags;
+  NTSTATUS status =
+      MirrorNtSetInformationFile(Handle, &iosb, &exInfo, sizeof(exInfo),
+                                 MIRROR_FILE_DISPOSITION_INFORMATION_EX);
+  if (MirrorIsUnsupportedInfoClassStatus(status)) {
+    MIRROR_NT_FILE_DISPOSITION_INFORMATION legacyInfo;
+    legacyInfo.DeleteFile =
+        (BOOLEAN)((DispositionFlags & FILE_DISPOSITION_DELETE) != 0);
+    status = MirrorNtSetInformationFile(Handle, &iosb, &legacyInfo,
+                                        sizeof(legacyInfo),
+                                        MIRROR_FILE_DISPOSITION_INFORMATION);
+  }
+  return status;
+}
+
+NTSTATUS MirrorOpenTransientNtHandle(_In_ LPCWSTR FileName,
+                                     _In_ ACCESS_MASK DesiredAccess,
+                                     _In_ ULONG ShareAccess,
+                                     _In_ ULONG CreateOptions,
+                                     _Out_ PHANDLE OutHandle) {
+  *OutHandle = INVALID_HANDLE_VALUE;
+
+  MIRROR_NT_PATH ntPath;
+  NTSTATUS status = MirrorBuildNtPath(&ntPath, FileName);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  DesiredAccess |= SYNCHRONIZE;
+  if ((CreateOptions & FILE_SYNCHRONOUS_IO_ALERT) == 0) {
+    CreateOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
+  }
+
+  // dokan3.sys keys FCBs by mount-wide DOKAN_OPTION_CASE_SENSITIVE, so mirror
+  // follows g_CaseSensitive instead of per-create DokanFileInfo->CaseSensitive.
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+      &oa, &ntPath.Us, g_CaseSensitive ? 0 : OBJ_CASE_INSENSITIVE, NULL, NULL);
+
+  IO_STATUS_BLOCK iosb;
+  ZeroMemory(&iosb, sizeof(iosb));
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  status = NtCreateFile(&handle, DesiredAccess, &oa, &iosb, NULL, 0,
+                        ShareAccess, FILE_OPEN, CreateOptions, NULL, 0);
+  MirrorFreeNtPath(&ntPath);
+  if (NT_SUCCESS(status) && MirrorIsValidHandle(handle)) {
+    *OutHandle = handle;
+  } else if (NT_SUCCESS(status)) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  return status;
+}
+
+NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
+                                       _Out_ PHANDLE OutHandle) {
+  return MirrorOpenTransientNtHandle(
+      FileName, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT |
+          FILE_SYNCHRONOUS_IO_NONALERT,
+      OutHandle);
+}
+
+NTSTATUS MirrorOpenTransientBackupReadHandle(_In_ LPCWSTR FileName,
+                                             _Out_ PHANDLE OutHandle) {
+  *OutHandle = INVALID_HANDLE_VALUE;
+
+  LUID backupLuid;
+  if (!LookupPrivilegeValueW(NULL, SE_BACKUP_NAME, &backupLuid)) {
+    NTSTATUS errStatus = DokanNtStatusFromWin32(GetLastError());
+    return NT_SUCCESS(errStatus) ? STATUS_ACCESS_DENIED : errStatus;
+  }
+
+  HANDLE procToken = NULL;
+  HANDLE impToken = NULL;
+  BOOL threadTokenSet = FALSE;
+  NTSTATUS status = STATUS_ACCESS_DENIED;
+
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &procToken)) {
+    status = DokanNtStatusFromWin32(GetLastError());
+    return NT_SUCCESS(status) ? STATUS_ACCESS_DENIED : status;
+  }
+
+  if (!DuplicateTokenEx(
+          procToken, TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+          NULL, SecurityImpersonation, TokenImpersonation, &impToken)) {
+    status = DokanNtStatusFromWin32(GetLastError());
+    if (NT_SUCCESS(status)) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    goto cleanup;
+  }
+
+  TOKEN_PRIVILEGES priv;
+  priv.PrivilegeCount = 1;
+  priv.Privileges[0].Luid = backupLuid;
+  priv.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  SetLastError(ERROR_SUCCESS);
+  BOOL adjusted =
+      AdjustTokenPrivileges(impToken, FALSE, &priv, sizeof(priv), NULL, NULL);
+  DWORD adjErr = GetLastError();
+  if (!adjusted || adjErr != ERROR_SUCCESS) {
+    // DokanNtStatusFromWin32(ERROR_NOT_ALL_ASSIGNED) maps to informational
+    // STATUS_NOT_ALL_ASSIGNED (0x00000106), which passes NT_SUCCESS(); report
+    // STATUS_PRIVILEGE_NOT_HELD instead.
+    if (adjErr == ERROR_NOT_ALL_ASSIGNED) {
+      status = STATUS_PRIVILEGE_NOT_HELD;
+    } else {
+      status = DokanNtStatusFromWin32(adjErr);
+      if (NT_SUCCESS(status)) {
+        status = STATUS_ACCESS_DENIED;
+      }
+    }
+    goto cleanup;
+  }
+
+  if (!SetThreadToken(NULL, impToken)) {
+    status = DokanNtStatusFromWin32(GetLastError());
+    if (NT_SUCCESS(status)) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    goto cleanup;
+  }
+  threadTokenSet = TRUE;
+
+  status = MirrorOpenTransientNtHandle(
+      FileName, FILE_READ_DATA | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT, OutHandle);
+
+cleanup:
+  if (threadTokenSet) {
+    if (!SetThreadToken(NULL, NULL)) {
+      MirrorDbgPrint(L"\tSetThreadToken(NULL, NULL) failed: %lu\n",
+                     GetLastError());
+      if (!RevertToSelf()) {
+        MirrorDbgPrint(L"\tRevertToSelf fallback failed: %lu\n",
+                       GetLastError());
+      }
+    }
+  }
+  if (impToken != NULL) {
+    CloseHandle(impToken);
+  }
+  if (procToken != NULL) {
+    CloseHandle(procToken);
+  }
+  return status;
+}
+
+NTSTATUS MirrorQueryInfoWithFallback(_In_ HANDLE Handle, _In_ LPCWSTR FileName,
+                                     _In_ ULONG FileInformationClass,
+                                     _Out_writes_bytes_(Length) PVOID Buffer,
+                                     _In_ ULONG Length) {
+  ZeroMemory(Buffer, Length);
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status = MirrorNtQueryInformationFile(Handle, &iosb, Buffer, Length,
+                                                 FileInformationClass);
+  if (status != STATUS_ACCESS_DENIED) {
+    return status;
+  }
+
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  status = MirrorOpenTransientAttrHandle(FileName, &transient);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  status = MirrorNtQueryInformationFile(transient, &iosb, Buffer, Length,
+                                        FileInformationClass);
+  NtClose(transient);
+  return status;
+}
+
+NTSTATUS MirrorQueryStandardInfoForContext(
+    _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ LPCWSTR FileName,
+    _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo) {
+  ZeroMemory(OutStdInfo, sizeof(*OutStdInfo));
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  BOOL triedLive = FALSE;
+
+  if (Ctx != NULL) {
+    AcquireSRWLockShared(&Ctx->HandleLock);
+    if (MirrorIsValidHandle(Ctx->Handle)) {
+      status = MirrorNtQueryInformationFile(Ctx->Handle, &iosb, OutStdInfo,
+                                            sizeof(*OutStdInfo),
+                                            MIRROR_FILE_STANDARD_INFORMATION);
+      triedLive = TRUE;
+    }
+    ReleaseSRWLockShared(&Ctx->HandleLock);
+    if (triedLive && status != STATUS_ACCESS_DENIED) {
+      return status;
+    }
+  }
+
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  status = MirrorOpenTransientAttrHandle(FileName, &transient);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  status = MirrorNtQueryInformationFile(transient, &iosb, OutStdInfo,
+                                        sizeof(*OutStdInfo),
+                                        MIRROR_FILE_STANDARD_INFORMATION);
+  NtClose(transient);
+  return status;
+}
+
+NTSTATUS MirrorSetInfoForContext(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                                 _In_reads_bytes_(Length) PVOID Buffer,
+                                 _In_ ULONG Length,
+                                 _In_ ULONG FileInformationClass) {
+  if (Ctx == NULL) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  AcquireSRWLockShared(&Ctx->HandleLock);
+  if (MirrorIsValidHandle(Ctx->Handle)) {
+    IO_STATUS_BLOCK iosb;
+    status = MirrorNtSetInformationFile(Ctx->Handle, &iosb, Buffer, Length,
+                                        FileInformationClass);
+  }
+  ReleaseSRWLockShared(&Ctx->HandleLock);
+  return status;
+}
+
+static NTSTATUS MirrorInitOverlapped(_In_ BOOL Synchronous,
+                                     _In_ DWORD OffsetLow,
+                                     _In_ DWORD OffsetHigh,
+                                     _Out_ LPOVERLAPPED Overlapped) {
+  ZeroMemory(Overlapped, sizeof(*Overlapped));
+  Overlapped->Offset = OffsetLow;
+  Overlapped->OffsetHigh = OffsetHigh;
+  if (!Synchronous) {
+    Overlapped->hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (Overlapped->hEvent == NULL) {
+      return DokanNtStatusFromWin32(GetLastError());
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+// Completes a synchronous or overlapped Win32 file I/O call (ReadFile,
+// WriteFile, LockFileEx, UnlockFileEx) and unconditionally closes any local
+// waitable event created by MirrorInitOverlapped.
+static NTSTATUS
+MirrorFinishOverlappedIo(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                         _Inout_ LPOVERLAPPED Overlapped, _In_ BOOL IoSucceeded,
+                         _In_ DWORD ImmediateError, _In_ BOOL MapEof,
+                         _Inout_opt_ LPDWORD BytesTransferred) {
+  DWORD finalErr = ERROR_SUCCESS;
+
+  if (Synchronous) {
+    if (!IoSucceeded) {
+      finalErr = ImmediateError;
+    }
+  } else if ((IoSucceeded && BytesTransferred != NULL) ||
+             (!IoSucceeded && ImmediateError == ERROR_IO_PENDING)) {
+    DWORD transferred = 0;
+    if (!GetOverlappedResult(Handle, Overlapped, &transferred, TRUE)) {
+      finalErr = GetLastError();
+    } else if (BytesTransferred != NULL) {
+      *BytesTransferred = transferred;
+    }
+  } else if (!IoSucceeded) {
+    finalErr = ImmediateError;
+  }
+
+  if (Overlapped->hEvent != NULL) {
+    CloseHandle(Overlapped->hEvent);
+    Overlapped->hEvent = NULL;
+  }
+
+  if (finalErr == ERROR_SUCCESS) {
+    return STATUS_SUCCESS;
+  }
+  if (MapEof && finalErr == ERROR_HANDLE_EOF) {
+    if (BytesTransferred != NULL) {
+      *BytesTransferred = 0;
+    }
+    return STATUS_END_OF_FILE;
+  }
+  return DokanNtStatusFromWin32(finalErr);
+}
+
+NTSTATUS MirrorReadHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                          _Out_writes_bytes_(Length) PVOID Buffer,
+                          _In_ DWORD Length, _Out_ LPDWORD BytesRead,
+                          _In_ LONGLONG Offset) {
+  *BytesRead = 0;
+  ULARGE_INTEGER uOffset;
+  uOffset.QuadPart = (ULONGLONG)Offset;
+  OVERLAPPED ov;
+  NTSTATUS initStatus =
+      MirrorInitOverlapped(Synchronous, uOffset.LowPart, uOffset.HighPart, &ov);
+  if (!NT_SUCCESS(initStatus)) {
+    return initStatus;
+  }
+
+  BOOL ok =
+      ReadFile(Handle, Buffer, Length, Synchronous ? BytesRead : NULL, &ov);
+  DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+  return MirrorFinishOverlappedIo(Handle, Synchronous, &ov, ok, error, TRUE,
+                                  BytesRead);
+}
+
+NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                           _In_reads_bytes_(Length) LPCVOID Buffer,
+                           _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
+                           _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile) {
+  *BytesWritten = 0;
+  DWORD offLow = 0xFFFFFFFFUL;
+  DWORD offHigh = 0xFFFFFFFFUL;
+  if (!WriteToEndOfFile) {
+    ULARGE_INTEGER uOffset;
+    uOffset.QuadPart = (ULONGLONG)Offset;
+    offLow = uOffset.LowPart;
+    offHigh = uOffset.HighPart;
+  }
+  OVERLAPPED ov;
+  NTSTATUS initStatus = MirrorInitOverlapped(Synchronous, offLow, offHigh, &ov);
+  if (!NT_SUCCESS(initStatus)) {
+    return initStatus;
+  }
+
+  BOOL ok =
+      WriteFile(Handle, Buffer, Length, Synchronous ? BytesWritten : NULL, &ov);
+  DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+  return MirrorFinishOverlappedIo(Handle, Synchronous, &ov, ok, error, FALSE,
+                                  BytesWritten);
+}
+
+NTSTATUS MirrorRunTransientWrite(_In_ LPCWSTR FileName,
+                                 _In_reads_bytes_(Length) LPCVOID Buffer,
+                                 _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
+                                 _In_ LONGLONG Offset,
+                                 _In_ BOOL WriteToEndOfFile,
+                                 _Out_ PBOOL OpenedHandle) {
+  *BytesWritten = 0;
+  *OpenedHandle = FALSE;
+
+  HANDLE transientHandle = INVALID_HANDLE_VALUE;
+  NTSTATUS openStatus = MirrorOpenTransientNtHandle(
+      FileName, FILE_WRITE_DATA | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
+  if (!NT_SUCCESS(openStatus) || !MirrorIsValidHandle(transientHandle)) {
+    return NT_SUCCESS(openStatus) ? STATUS_ACCESS_DENIED : openStatus;
+  }
+
+  *OpenedHandle = TRUE;
+  NTSTATUS writeStatus =
+      MirrorWriteHandle(transientHandle, TRUE, Buffer, Length, BytesWritten,
+                        Offset, WriteToEndOfFile);
+  NtClose(transientHandle);
+  return writeStatus;
+}
+
+NTSTATUS MirrorLockUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                                _In_ LONGLONG ByteOffset, _In_ LONGLONG Length,
+                                _In_ BOOL IsLock) {
+  if (Ctx == NULL) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  LARGE_INTEGER offset;
+  LARGE_INTEGER length;
+  offset.QuadPart = ByteOffset;
+  length.QuadPart = Length;
+
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  AcquireSRWLockShared(&Ctx->HandleLock);
+  if (MirrorIsValidHandle(Ctx->Handle)) {
+    OVERLAPPED ov;
+    status = MirrorInitOverlapped(Ctx->Synchronous, offset.LowPart,
+                                  (DWORD)offset.HighPart, &ov);
+    if (NT_SUCCESS(status)) {
+      BOOL ok;
+      if (IsLock) {
+        ok = LockFileEx(Ctx->Handle,
+                        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                        length.LowPart, (DWORD)length.HighPart, &ov);
+      } else {
+        ok = UnlockFileEx(Ctx->Handle, 0, length.LowPart,
+                          (DWORD)length.HighPart, &ov);
+      }
+      DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+      status = MirrorFinishOverlappedIo(Ctx->Handle, Ctx->Synchronous, &ov, ok,
+                                        error, FALSE, NULL);
+    }
+  }
+  ReleaseSRWLockShared(&Ctx->HandleLock);
+  return status;
+}
+
+NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
+                                   _Out_ PBOOL OutIsEmpty) {
+  *OutIsEmpty = FALSE;
+
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  NTSTATUS status = MirrorOpenTransientNtHandle(
+      FileName, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
+          FILE_SYNCHRONOUS_IO_NONALERT,
+      &transient);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  const ULONG bufSize = 4096;
+  PUCHAR probeBuf = (PUCHAR)malloc(bufSize);
+  if (probeBuf == NULL) {
+    NtClose(transient);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  BOOLEAN restartScan = TRUE;
+  const size_t headerSize =
+      offsetof(MIRROR_NT_FILE_NAMES_INFORMATION, FileName);
+
+  for (;;) {
+    IO_STATUS_BLOCK iosb;
+    status = MirrorNtQueryDirectoryFile(transient, TRUE, &iosb, probeBuf,
+                                        bufSize, MIRROR_FILE_NAMES_INFORMATION,
+                                        FALSE, NULL, restartScan);
+    if (status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE) {
+      *OutIsEmpty = TRUE;
+      status = STATUS_SUCCESS;
+      break;
+    }
+    if (!NT_SUCCESS(status)) {
+      goto cleanup;
+    }
+
+    restartScan = FALSE;
+    if (iosb.Information == 0) {
+      *OutIsEmpty = TRUE;
+      break;
+    }
+    if (iosb.Information > bufSize) {
+      status = STATUS_INTERNAL_ERROR;
+      goto cleanup;
+    }
+
+    size_t totalBytes = (size_t)iosb.Information;
+    size_t offset = 0;
+    for (;;) {
+      if (offset > totalBytes || headerSize > totalBytes - offset) {
+        status = STATUS_INTERNAL_ERROR;
+        goto cleanup;
+      }
+
+      const MIRROR_NT_FILE_NAMES_INFORMATION *entry =
+          (const MIRROR_NT_FILE_NAMES_INFORMATION *)(probeBuf + offset);
+      ULONG nameLen = entry->FileNameLength;
+      if ((size_t)nameLen > totalBytes - offset - headerSize) {
+        status = STATUS_INTERNAL_ERROR;
+        goto cleanup;
+      }
+
+      const UCHAR *nameBytes = probeBuf + offset + headerSize;
+      BOOL isDot = nameLen == sizeof(WCHAR) &&
+                   memcmp(nameBytes, L".", sizeof(WCHAR)) == 0;
+      BOOL isDotDot = nameLen == 2 * sizeof(WCHAR) &&
+                      memcmp(nameBytes, L"..", 2 * sizeof(WCHAR)) == 0;
+      if (!isDot && !isDotDot) {
+        *OutIsEmpty = FALSE;
+        status = STATUS_SUCCESS;
+        goto cleanup;
+      }
+
+      if (entry->NextEntryOffset == 0) {
+        break;
+      }
+      if ((size_t)entry->NextEntryOffset > totalBytes - offset) {
+        status = STATUS_INTERNAL_ERROR;
+        goto cleanup;
+      }
+      offset += entry->NextEntryOffset;
+    }
+  }
+
+cleanup:
+  free(probeBuf);
+  NtClose(transient);
+  return status;
+}
