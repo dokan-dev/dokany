@@ -28,37 +28,37 @@ $fsTestPath2 = "C:\FSTMP2"
 $DokanDriverLetter = "M"
 $Configs = @(
 	@{
-		"MirrorArguments" = "/l $DokanDriverLetter";
+		"MirrorArguments" = "/l $DokanDriverLetter /p";
 		"Destination" = "$($DokanDriverLetter):";
 		"Name" = "drive";
 		"Target" = "mirror_drive";
 	},
 	@{
-		"MirrorArguments" = "/l C:\DokanMount";
+		"MirrorArguments" = "/l C:\DokanMount /p";
 		"Destination" = "C:\DokanMount";
 		"Name" = "dirJunction";
 		"Target" = "mirror_junction";
 	},
 	@{
-		"MirrorArguments" = "/l $DokanDriverLetter /m";
+		"MirrorArguments" = "/l $DokanDriverLetter /m /p";
 		"Destination" = "$($DokanDriverLetter):";
 		"Name" = "driveRemovable";
 		"Target" = "mirror_removable";
 	},
 	@{
-		"MirrorArguments" = "/l $DokanDriverLetter /o";
+		"MirrorArguments" = "/l $DokanDriverLetter /o /p";
 		"Destination" = "$($DokanDriverLetter):";
 		"Name" = "driveMntMgr";
 		"Target" = "mirror_mntmgr";
 	},
 	@{
-		"MirrorArguments" = "/l $DokanDriverLetter /o /m";
+		"MirrorArguments" = "/l $DokanDriverLetter /o /m /p";
 		"Destination" = "$($DokanDriverLetter):";
 		"Name" = "driveRemovableMntMgr";
 		"Target" = "mirror_removable_mntmgr";
 	},
 	@{
-		"MirrorArguments" = "/l $DokanDriverLetter /n \myfs\dokan";
+		"MirrorArguments" = "/l $DokanDriverLetter /n \myfs\dokan /p";
 		"Destination" = "\\myfs\dokan";
 		"Name" = "netUnc";
 		"Target" = "mirror_unc";
@@ -117,7 +117,87 @@ $baselineFile = $fsTestPaths.BaselineFile
 $runIfstestScript = Join-Path -Path $repoRoot -ChildPath 'scripts\run_ifstest.ps1'
 Write-Output 'Build test tools done.'
 
+# Protected NTFS data-volume-root DACL so non-admin callers (such as IFSTest
+# dokan_ifstest) receive standard Modify access under /p instead of inheriting
+# C:\'s hardened OS-drive ACL:
+#   BA/SY = FA (Full Control)
+#   AU    = 0x1301bf (Modify (M))
+#   BU    = 0x1200a9 (Read & Execute (RX))
+$mirrorRootSddl = 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;BU)'
+
+function Grant-DokanAdminDirectoryAccess {
+	param(
+		[Parameter(Mandatory = $true)][string]$Path
+	)
+	# Reclaim ownership for BUILTIN\Administrators (locale-independent /A) and
+	# grant Administrators (*S-1-5-32-544) Full Control if a prior aborted run
+	# left a restricted DACL owned by another account.
+	$prevPref = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	try {
+		& takeown.exe /F $Path /A 2>$null | Out-Null
+		& icacls.exe $Path /grant '*S-1-5-32-544:F' /Q 2>$null | Out-Null
+		$global:LASTEXITCODE = 0
+	} finally {
+		$ErrorActionPreference = $prevPref
+	}
+}
+
+function Set-DokanDirectorySddl {
+	param(
+		[Parameter(Mandatory = $true)][string]$Path,
+		[Parameter(Mandatory = $true)][string]$Sddl
+	)
+	$acl = New-Object System.Security.AccessControl.DirectorySecurity
+	$acl.SetSecurityDescriptorSddlForm(
+		$Sddl,
+		[System.Security.AccessControl.AccessControlSections]::Access
+	)
+	$applyAcl = {
+		# Persist via DirectoryInfo.SetAccessControl (not Set-Acl) so only
+		# AccessControlSections::Access (DACL) is written without rewriting SACL.
+		$dirInfo = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+		if ($dirInfo.PSObject.Methods['SetAccessControl']) {
+			$dirInfo.SetAccessControl($acl)
+		} else {
+			[System.IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $acl)
+		}
+	}
+	try {
+		& $applyAcl
+	} catch {
+		Grant-DokanAdminDirectoryAccess -Path $Path
+		& $applyAcl
+	}
+}
+
+function Reset-DokanCleanDirectory {
+	param(
+		[Parameter(Mandatory = $true)][string]$Path,
+		[Parameter(Mandatory = $true)][string]$FsTestExe
+	)
+	$prevPref = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	try {
+		$global:LASTEXITCODE = 0
+		# dokan_fstest --cleanup-dir safely removes nested D:P / non-admin-owned
+		# subtrees, >MAX_PATH trees, and reparse points without following links.
+		& $FsTestExe "--cleanup-dir=$Path" | Out-Null
+		$cleanupExit = $LASTEXITCODE
+	} finally {
+		$ErrorActionPreference = $prevPref
+	}
+	if ($cleanupExit -ne 0) {
+		Grant-DokanAdminDirectoryAccess -Path $Path
+		Invoke-DokanExternal { & $FsTestExe "--cleanup-dir=$Path" } | Out-Null
+	}
+	New-Item -ItemType Directory -Force -Path $Path | Out-Null
+}
+
 if (!(Test-Path $fsTestPath)) { New-Item $fsTestPath -type directory | Out-Null }
+# Ensure intermediate directories under C:\FSTMP grant Authenticated Users
+# traverse/RX (locale-independent well-known SID) for non-admin /p callers.
+Invoke-DokanExternal { & icacls.exe $fsTestPath /grant '*S-1-5-11:(OI)(CI)RX' /Q } | Out-Null
 if (!(Test-Path $fsTestPath2)) { New-Item $fsTestPath2 -type directory | Out-Null }
 
 $activeConfigs = $Configs
@@ -140,19 +220,24 @@ foreach ($mirror in $Mirrors) {
 		$rootArg = if ($destination -match '^[a-zA-Z]:$') { "$destination\" } else { $destination }
 		$Name  = "$mirrorCount\$($Config.Item("Name"))"
 		$MirrorDir = "$fsTestPath\$Name"
-		New-Item -Force -Type Directory $MirrorDir | Out-Null
 
-		# Cleanup mirror folder and second volume folder
-		Remove-Item -Recurse -Force "$MirrorDir\*" | Out-Null
-		Remove-Item -Recurse -Force "$fsTestPath2\*" | Out-Null
+		# Remove any leftover subtrees before applying the protected SDDL so
+		# ACEs are applied only to a clean empty root, then create tmp so it
+		# inherits the protected NTFS data-volume-root DACL.
+		Reset-DokanCleanDirectory -Path $MirrorDir -FsTestExe $FsTestExe
+		Set-DokanDirectorySddl -Path $MirrorDir -Sddl $mirrorRootSddl
+		Reset-DokanCleanDirectory -Path $fsTestPath2 -FsTestExe $FsTestExe
 		# dummy file used for checking that the mount succeeded further below
 		New-Item -Force "$MirrorDir\tmp" | Out-Null
 
 		Write-Output "Test mirror $mirror with args /r $MirrorDir $command with $destination as mount"
 		if ($destination.StartsWith("C:\")) {   # destination is a directory junction
 			# Cleanup mount folder - Ensure the target dir is empty when mounting to a directory junction
-			if (!(Test-Path $destination)) { New-Item $destination -type directory | Out-Null }
-			Remove-Item -Recurse -Force "$($destination)\*" | Out-Null
+			Reset-DokanCleanDirectory -Path $destination -FsTestExe $FsTestExe
+			# Grant Authenticated Users traverse/RX (locale-independent SID) so
+			# non-admin callers (such as IFSTest dokan_ifstest) can traverse the
+			# junction mount point under /p.
+			Invoke-DokanExternal { & icacls.exe $destination /grant '*S-1-5-11:(OI)(CI)RX' /Q } | Out-Null
 		}
 
 		$app = Start-Process -passthru $mirror -ArgumentList "/r $MirrorDir $command"

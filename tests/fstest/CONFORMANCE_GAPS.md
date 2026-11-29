@@ -82,7 +82,6 @@ modifiers live in the JSON manifests under `baselines/`.
 | [GAP-16](#gap-16-memfs-non-empty-dir-delete-and-rename-validation) | `memfs` Non-Empty Dir Delete and Rename Validation | `memfs` | Semantic Bug |
 | [GAP-17](#gap-17-memfs-ads-directory-enumeration-status) | `memfs` ADS Directory Enumeration Status | `memfs` | Semantic Bug |
 | [GAP-18](#gap-18-memfs-alternate-data-stream-semantics) | `memfs` Alternate Data Stream Semantics | `memfs` | Semantic Bug |
-| [GAP-19](#gap-19-mirror-caller-impersonation-and-privileges) | `mirror` Caller Impersonation and Privileges | `mirror` | Semantic Bug |
 | [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-22](#gap-22-reparse-points-symbolic-links-and-junctions) | Reparse Points, Symbolic Links, and Junctions | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -896,40 +895,6 @@ accepts stream names exceeding 255 characters without returning
 - `StreamsTest.StreamSharingModeIndependentPerStream` (`memfs`)
 - `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` (`memfs`)
 
-### GAP-19: `mirror` Caller Impersonation and Privileges
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [File Security and Access Rights][win32-file-security],
-[Privilege Constants][win32-privileges], and
-[MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
-`SeBackupPrivilege`, `SeRestorePrivilege`, and `SeTakeOwnershipPrivilege`
-bypass matching DACL restrictions when enabled on the caller's token,
-restricted tokens without `SeChangeNotifyPrivilege` enforce `FILE_TRAVERSE`,
-and low-integrity callers are denied write-up access to unlabeled files.
-
-**Observed Dokan Behavior:**
-Although `samples/dokan_mirror/` (`mirror_operations.c` / `mirror_io.c`) now
-passes `DesiredAccess` verbatim to `NtCreateFile`, queries/sets security
-descriptors directly via `NtQuerySecurityObject`/`NtSetSecurityObject`, and
-handles execute-only `SEC_IMAGE` paging reads via a scoped `SE_BACKUP_NAME`
-thread token (resolving owner-implicit `READ_CONTROL`/`WRITE_DAC` and
-execute-only image mapping), `mirror.exe` still runs without `/p` caller
-impersonation by default (`samples/mirror_test.ps1`), bypassing
-restricted-token `FILE_TRAVERSE` and low-integrity `NO_WRITE_UP` checks, and
-does not propagate caller `SeBackupPrivilege`, `SeRestorePrivilege`, or
-`SeTakeOwnershipPrivilege` when opening backing NTFS handles.
-
-**Covered Tests:**
-
-- `CreateOpenTest.BackupPrivilegeBypassesDenyDacl` (`mirror`)
-- `CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl` (`mirror`)
-- `SecurityAclTest.DirectoryTraverseAccessEnforcement` (`mirror`)
-- `SecurityAclTest.LowIntegrityCallerDeniedWriteUpToUnlabeledFile` (`mirror`)
-- `SecurityAclTest.TakeOwnershipWithPrivilegeAndWriteOwner` (`mirror`)
-
 ### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
 
 - **Severity:** Unimplemented NTFS Feature
@@ -1434,7 +1399,6 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [win32-fileid-desc]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_descriptor
 [win32-hardlinks]: https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions
 [win32-file-security]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights
-[win32-privileges]: https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants
 [win32-sparse]: https://learn.microsoft.com/en-us/windows/win32/fileio/sparse-files
 [win32-reparse]: https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
 [win32-compression]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-compression-and-decompression
