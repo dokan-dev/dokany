@@ -130,14 +130,14 @@ Users can use the command line to unmount file system like this:
 If mounting is done with \ref DOKAN_OPTION_NETWORK, Dokan Network Provider must be used to ensure correct functionality.
 The files `dokan3.dll` & `dokannp3.dll` *must* be copied to `%%WINDIR%\system32` and the provider can be registered on a system with `dokanctl.exe /i n` command.
 
-Without this [Network Provider](https://msdn.microsoft.com/en-us/library/windows/desktop/aa378776%28v=vs.85%29.aspx), Windows Explorer will not properly handle virtual drives mounted as network shares and drives could appear disconnected.
+Without this [Network Provider](https://learn.microsoft.com/en-us/windows/win32/secauthn/network-provider-api), Windows Explorer will not properly handle virtual drives mounted as network shares and drives could appear disconnected.
 
 If Network Redirector is setup using a UNC Name, Dokan Network Provider will assign a UNC Name to the drive label automatically.
 
 ## Testing a File System
 
 File systems can be tested using different tools.
-Microsoft has their own tools like [Runkarr](https://msdn.microsoft.com/en-us/library/windows/hardware/hh998457%28v=vs.85%29.aspx), [IFSTest](https://msdn.microsoft.com/en-us/library/gg607473%28v=vs.85%29.aspx) or [Device Fundamentals](https://msdn.microsoft.com/windows/hardware/drivers/develop/how-to-select-and-configure-the-device-fundamental-tests).
+Microsoft has their own tools like [Runkarr](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/hck/hh998457%28v=vs.85%29), [IFSTest](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/wlk/gg607473%28v=vs.85%29) or [Device Fundamentals](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/how-to-select-and-configure-the-device-fundamental-tests).
 
 Dokany also includes an in-repo C++20 NTFS conformance test suite in [tests/fstest](https://github.com/dokan-dev/dokany/blob/master/tests/fstest/README.md), which runs in GitHub Actions CI against real NTFS volumes as well as the `memfs` and `mirror` samples across x64 and x86 targets. Known Dokan conformance gaps and Microsoft specification references are tracked in [tests/fstest/CONFORMANCE_GAPS.md](https://github.com/dokan-dev/dokany/blob/master/tests/fstest/CONFORMANCE_GAPS.md).
 
