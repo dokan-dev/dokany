@@ -1,0 +1,123 @@
+# Contributing to Dokany
+
+Thank you for contributing to Dokan. This guide covers the local build/test
+workflow and the C/C++ coding guidelines used across the repository.
+
+## Build & Test Workflow
+
+### Prerequisites
+
+- **Visual Studio 2026** (or 2022) with **Desktop development with C++**,
+  Spectre-mitigated libraries, the **Windows SDK**, and the **Windows Driver
+  Kit** (or restore WDK NuGet packages:
+  `nuget restore sys\packages.config -PackagesDirectory packages`).
+- **Python 3** (for `tests/fstest/scripts/check_conformance_docs.py`).
+- **LLVM `clang-format`** (and `git-clang-format`) for formatting C/C++ diffs,
+  and **LLVM 22+ `clang-tidy`** (bundled with Visual Studio 2026; older LLVM
+  versions ignore or warn on `bugprone-use-after-move.InvalidationFunctions`).
+
+### Local Verification Commands
+
+Before opening or updating a pull request, run the checks relevant to your
+changes:
+
+1. **Build `dokan.sln`** (x64, Win32, ARM64) via Visual Studio or
+   `.\scripts\build.ps1`.
+2. **Build and run `dokan_fstest` self-tests** (`tests/fstest/`):
+
+   ```powershell
+   .\scripts\build_fstest.ps1 -Configuration Release -VerifyStaticCrt -WarningsAsErrors
+   ```
+
+3. **Validate conformance documentation, baselines, and SPDX headers** whenever
+   touching `tests/fstest/`:
+
+   ```bash
+   python3 tests/fstest/scripts/check_conformance_docs.py
+   ```
+
+4. **Format modified C/C++ lines** against `.clang-format`:
+
+   ```bash
+   git clang-format --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
+   ```
+
+5. **Run CI script unit tests** when modifying CI scripts or workflows:
+
+   ```bash
+   ./scripts/ci/test_ci_scripts.sh
+   ```
+
+6. **Run `clang-tidy` locally** against `.clang-tidy`:
+   - In Visual Studio, enable Clang-Tidy code analysis on edited files (Visual
+     Studio discovers the root `.clang-tidy` automatically).
+   - For `tests/fstest/`, pass `-CMakeExtraArgs @('-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')`
+     to `scripts\build_fstest.ps1` and run `clang-tidy -p tests\fstest\build <file>`.
+
+See [`scripts/ci/README.md`](scripts/ci/README.md) and
+[`tests/fstest/README.md`](tests/fstest/README.md) for the full CI matrix and
+real-OS VM testing architecture.
+
+---
+
+## C/C++ Coding Guidelines
+
+### Formatting (`.clang-format`)
+
+- Formatting follows **`BasedOnStyle: Google`** with **`ColumnLimit: 80`** and
+  **`SortIncludes: Never`**.
+- **Never reorder Windows or WDK `#include` blocks.** Headers such as
+  `<windows.h>`, `<ntifs.h>`, `<winternl.h>`, `<sddl.h>`, `<dbt.h>`, and
+  `<dokan/dokan.h>` have strict inclusion-order dependencies; `SortIncludes:
+  Never` is intentional.
+- Only format lines touched by your PR (`git clang-format`), avoiding unrelated
+  formatting churn in untouched legacy code.
+
+### Static Analysis (`.clang-tidy`)
+
+- The root `.clang-tidy` defines a portable LLVM check set aligned with Google
+  C/C++ style (excluding `google-runtime-int` so Win32/WDK `LONG`/`ULONG` types
+  stay idiomatic).
+- Notable enabled checks include `bugprone-use-after-move` (tracking Windows
+  handle/memory invalidation via `CloseHandle`, `LocalFree`, `GlobalFree`, and
+  `UnmapViewOfFile` on LLVM 22.1+), `readability-function-cognitive-complexity`
+  (threshold `25`), and `google-readability-braces-around-statements`
+  (`ShortStatementLines: 2`).
+- In CI, pull requests are analyzed by SonarCloud, CodeQL, Codacy, and MSVC
+  `/W4` alongside `Clang-Format`.
+
+### Win32 Booleans & Control Flow
+
+- Use **`BOOL`** (`TRUE`/`FALSE`) in C and **`bool`** (`true`/`false`) in C++
+  for local boolean flags and helpers.
+- Reserve **`BOOLEAN`** strictly for `[MS-FSCC]`/WDK wire structures and native
+  NT API signatures (`NtQueryDirectoryFile`, `FILE_DISPOSITION_INFORMATION`,
+  etc.).
+- **No boolean-ternary noise:** write `BOOL ok = (flags & BIT) != 0;` rather
+  than `(flags & BIT) != 0 ? TRUE : FALSE` (or `(BOOLEAN)(cond)` when assigning
+  a `BOOLEAN` wire field).
+- **Single-line value ternaries only:** use `cond ? a : b` strictly for short
+  value selection on a single line; use `if`/`else` for branching logic or
+  multi-line expressions.
+
+### Structure, Macros & Encoding
+
+- **Keep callbacks and entrypoints scannable:** decompose complex sample
+  callbacks, IRP dispatchers, and `wmain` into small, single-purpose helpers
+  rather than growing monolithic functions past cognitive complexity `25`.
+- **Safe multi-statement C macros:** always wrap multi-statement C macros in
+  `do { ... } while (0)` so they behave as a single statement inside `if`/`else`
+  blocks (enforced by `bugprone-multiple-statement-macro`).
+- **Pure-ASCII C/C++ sources:** keep all `.c`, `.h`, `.cpp`, and `.hpp` files
+  strictly ASCII (`<= 0x7F`, no UTF-8 BOM). Most `.vcxproj` targets build
+  without `/utf-8`, so non-ASCII bytes in comments or code trigger MSVC `C4819`
+  on DBCS Windows code pages (enforced in `validate-ci`).
+
+## Pull Request Checklist
+
+- Keep commits focused and clean (rebase/squash fixups before review).
+- Reference related issues (`Fixes #NNN` only when fully resolved; `Related
+  #NNN` for partial work).
+- Ensure CI checks (`Clang-Format`, `Validate CI scripts`, `Build and Test`,
+  `CodeQL`, and `SonarCloud`) are green and no new compiler warnings are
+  introduced.

@@ -69,6 +69,26 @@ jobs:
       - name: Run CI script unit tests
         run: ./scripts/ci/test_ci_scripts.sh
 
+      - name: Check non-/utf-8 C/C++ sources are pure ASCII
+        run: |
+          mapfile -d '' files < <(git ls-files -z '*.c' '*.h' '*.cc' '*.cpp' '*.cxx' '*.hpp' '*.hxx' ':!:samples/dokan_memfs/**' ':!:tests/fstest/**')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No C/C++ files matched by ASCII check"
+            exit 1
+          fi
+          set +e
+          bad=$(LC_ALL=C grep -HnP '[\x80-\xFF]' -- "${files[@]}")
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::Non-ASCII bytes found in C/C++ files built without /utf-8 (triggers MSVC C4819 on DBCS code pages):"
+            echo "$bad"
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "::error::ASCII check failed with grep exit code $rc"
+            exit "$rc"
+          fi
+
   build:
     name: Build, sign and package
     if: github.event_name != 'schedule'
