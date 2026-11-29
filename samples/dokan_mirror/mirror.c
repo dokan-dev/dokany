@@ -86,14 +86,17 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
       outputString = Format;
     }
 
-    if (g_UseStdErr)
+    if (g_UseStdErr) {
       fputws(outputString, stderr);
-    else
+    } else {
       OutputDebugStringW(outputString);
-    if (buffer)
+    }
+    if (buffer) {
       _freea(buffer);
-    if (g_UseStdErr)
+    }
+    if (g_UseStdErr) {
       fflush(stderr);
+    }
   }
 }
 
@@ -108,8 +111,9 @@ void MirrorPrintUserName(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
   PTOKEN_USER tokenUser;
   SID_NAME_USE snu;
 
-  if (!g_DebugMode)
+  if (!g_DebugMode) {
     return;
+  }
 
   handle = DokanOpenRequestorToken(DokanFileInfo);
   if (handle == INVALID_HANDLE_VALUE) {
@@ -475,5 +479,5 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
   int status = DokanMain(&dokanOptions, &dokanOperations);
   DokanShutdown();
   PrintDokanStatus(status);
-  return EXIT_SUCCESS;
+  return (status == DOKAN_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -32,23 +32,23 @@ THE SOFTWARE.
  * Layer: NTFS backend plumbing.
  *
  * The Dokan mirror sample links only against the public Dokan SDK header
- * (dokan.h), the Windows SDK (<winternl.h>), and ntdll.lib so it can be built
- * standalone outside the Dokan repository without internal Dokan headers.
+ * (<dokan/dokan.h>), the Windows SDK (<winternl.h>), and ntdll.lib so it can be
+ * built standalone outside the Dokan repository without internal Dokan headers.
  * Because <winternl.h> omits several [MS-FSCC] file information wire structs
  * and ntdll.lib prototypes, this header declares the minimal subset needed by
  * the NTFS backend with compile-time C_ASSERT layout checks.
  *
  * Developers implementing a non-NTFS backend (database, cloud store, archive)
  * do not need this header, mirror_path.*, or mirror_io.*; include only
- * "../../dokan/dokan.h" in your own entry point and callback module.
+ * <dokan/dokan.h> in your own entry point and callback module.
  */
 
 #ifndef MIRROR_NT_H_
 #define MIRROR_NT_H_
 
-// Include dokan.h before <winternl.h> so WIN32_NO_STATUS and <ntstatus.h> are
-// configured prior to Windows SDK native definitions.
-#include "../../dokan/dokan.h"
+// Include <dokan/dokan.h> before <winternl.h> so WIN32_NO_STATUS and
+// <ntstatus.h> are configured prior to Windows SDK native definitions.
+#include <dokan/dokan.h>
 #include <winternl.h>
 #include <limits.h>
 #include <stddef.h>

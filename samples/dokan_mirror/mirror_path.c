@@ -313,14 +313,18 @@ LPCWSTR MirrorGetRootDisplay(void) { return gRootDisplay; }
 
 LPCWSTR MirrorGetRootNtVerbatim(void) { return gRootNtVerbatim; }
 
-NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
-                           _In_ LPCWSTR DokanRelPath) {
+VOID MirrorInitNtPath(_Out_ PMIRROR_NT_PATH Path) {
   Path->HeapBuf = NULL;
   Path->Buffer = Path->StackBuf;
   Path->StackBuf[0] = L'\0';
   Path->Us.Length = 0;
   Path->Us.MaximumLength = 0;
   Path->Us.Buffer = Path->StackBuf;
+}
+
+NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
+                           _In_ LPCWSTR DokanRelPath) {
+  MirrorInitNtPath(Path);
 
   if (DokanRelPath == NULL) {
     return STATUS_OBJECT_NAME_INVALID;
@@ -367,12 +371,7 @@ NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
 }
 
 NTSTATUS MirrorBuildRootWin32VerbatimPath(_Out_ PMIRROR_NT_PATH Path) {
-  Path->HeapBuf = NULL;
-  Path->Buffer = Path->StackBuf;
-  Path->StackBuf[0] = L'\0';
-  Path->Us.Length = 0;
-  Path->Us.MaximumLength = 0;
-  Path->Us.Buffer = Path->StackBuf;
+  MirrorInitNtPath(Path);
 
   size_t rootLen = gRootNtVerbatimLen;
   if (rootLen < 4 || rootLen >= MIRROR_MAX_NT_PATH_CHARS) {
