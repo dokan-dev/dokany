@@ -1,15 +1,14 @@
 # Dokany
 
-[![Github All Releases](https://img.shields.io/github/downloads/dokan-dev/dokany/total.svg)](https://github.com/dokan-dev/dokany/releases)
+[![GitHub Release](https://img.shields.io/github/v/release/dokan-dev/dokany.svg)](https://github.com/dokan-dev/dokany/releases/latest)
+[![GitHub All Releases](https://img.shields.io/github/downloads/dokan-dev/dokany/total.svg)](https://github.com/dokan-dev/dokany/releases)
 [![Build and Test](https://github.com/dokan-dev/dokany/actions/workflows/build-and-test.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/build-and-test.yml?query=branch%3Amaster)
+[![FsTest Real NTFS Conformance](https://github.com/dokan-dev/dokany/actions/workflows/fstest-ntfs.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/fstest-ntfs.yml?query=branch%3Amaster)
+[![CodeQL](https://github.com/dokan-dev/dokany/actions/workflows/github-code-scanning/codeql/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/github-code-scanning/codeql?query=branch%3Amaster)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=dokany&metric=alert_status)](https://sonarcloud.io/dashboard?id=dokany)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/5c2ecf8d8f734437beb795dbe5aaa918)](https://app.codacy.com/gh/dokan-dev/dokany/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
-[![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/1234/badge)](https://bestpractices.coreinfrastructure.org/projects/1234)
-[![FOSSA Status](https://app.fossa.io/api/projects/git%2Bgithub.com%2Fdokan-dev%2Fdokany.svg?type=shield)](https://app.fossa.io/projects/git%2Bgithub.com%2Fdokan-dev%2Fdokany?ref=badge_shield)
-[![Average time to resolve an issue](http://isitmaintained.com/badge/resolution/dokan-dev/dokany.svg)](http://isitmaintained.com/project/dokan-dev/dokany "Average time to resolve an issue")
-[![Percentage of issues still open](http://isitmaintained.com/badge/open/dokan-dev/dokany.svg)](http://isitmaintained.com/project/dokan-dev/dokany "Percentage of issues still open")
 
-![Dokan Demo](http://dokan-dev.github.io/images/screencast.gif)
+![Dokan Demo](https://dokan-dev.github.io/images/screencast.gif)
 
 ## What is Dokan
 
@@ -32,13 +31,13 @@ Since version 0.8.0, dokany broke compatibility with the dokan API. See
 [Choose a version](https://github.com/dokan-dev/dokany/wiki/Installation#choose-a-version)
 for more information.
 
-The API has then again changed over time in [1.1.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.0.0-application-to-Dokany-1.1.0), [2.0.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.1.0-application-to-Dokany-2.0.0), and [3.0.0](https://github.com/dokan-dev/dokany/wiki/Installation#updating-from-dokany-2x-to-30) (upcoming binary/driver major bump; C API unchanged).
+The API has then again changed over time in [1.1.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.0.0-application-to-Dokany-1.1.0), [2.0.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.1.0-application-to-Dokany-2.0.0), and [3.0.0](https://github.com/dokan-dev/dokany/wiki/Installation#updating-from-dokany-2x-to-30) (upcoming major version with `dokan3` binary/driver bump and unified NT-native userland C API/ABI; see [`CHANGELOG.md`](CHANGELOG.md)).
 
 ## Benchmark v1.5.1.1000 vs v2.0.3.1000
 
-A benchmark that is testing multiple scenarios repeaditly and sequentially was run 5 times against the `memfs` sample of v1.5.1.1000 and v2.0.3.1000 in an idle environment to precise results.
+A benchmark that is testing multiple scenarios repeatedly and sequentially was run 5 times against the `memfs` sample of v1.5.1.1000 and v2.0.3.1000 in an idle environment to precise results.
 The detail results can be seen in this spreadsheet [here](https://docs.google.com/spreadsheets/d/1zdJ6fmP_sqUGCM7SLtTle9N3JLyBOEAMRlwDLfUqm4Q/edit?usp=sharing).
-As better threading and memory poll were added in v2, it is expected that concurrent scenarios (like those tests) would be even more highly improved.
+As better threading and memory pool were added in v2, it is expected that concurrent scenarios (like those tests) would be even more highly improved.
 
 A sample of the results:
 ```
@@ -58,6 +57,7 @@ Dokan contains LGPL and MIT licensed programs.
 - installer (DokanSetup.exe)       **LGPL**
 - control program (dokanctl.exe)   **MIT**
 - samples (mirror.exe / memfs.exe) **MIT**
+- conformance tests (tests/fstest) **MIT**
 
 For details, please check the license files.
  * **LGPL** license.lgpl.txt
@@ -95,7 +95,7 @@ routines in order to respond to the requests it received. The results of the
 callback routines will be sent back to the user program.
 
 For example, when Windows Explorer requests to open a directory, the CreateFile
-with Direction option request will be sent to Dokan file system driver and the
+with Directory option request will be sent to Dokan file system driver and the
 driver will invoke the CreateFile callback provided by the file system
 application. The results of this routine are sent back to Windows Explorer as
 the response to the CreateFile request. Therefore, the Dokan file system driver
@@ -117,7 +117,7 @@ For details, see the
 ## Installation
 
 The latest official and signed build can be downloaded from:
-* [Github release page](https://github.com/dokan-dev/dokany/releases)
+* [GitHub release page](https://github.com/dokan-dev/dokany/releases)
 * `choco install dokany2` (or `dokany3` starting with 3.0.0) or
 * `winget install dokan-dev.dokany`
 
@@ -134,6 +134,12 @@ bugs and unimplemented NTFS features are cataloged with Microsoft specification
 references in
 [`tests/fstest/CONFORMANCE_GAPS.md`](tests/fstest/CONFORMANCE_GAPS.md).
 
+GitHub Actions CI builds, test-signs, and packages Dokan, then runs the test
+suites (`dokan_fstest`, `fsx`, and HLK IFSTest) with Driver Verifier enabled in
+cached Windows Server 2016–2025 QEMU/KVM VMs. See
+[`scripts/ci/README.md`](scripts/ci/README.md) for the CI architecture and
+workflow details.
+
 ## Contribute
 
 You want Dokan to get better? Contribute!
@@ -145,5 +151,5 @@ Detect defects and report them on
 [GitHub issue tracker](https://github.com/dokan-dev/dokany/issues).
 
 Ask and answer questions on
-[Github Discussions](https://github.com/dokan-dev/dokany/discussions) or 
-[Google discussion group](https://groups.google.com/forum/#!forum/dokan).
+[GitHub Discussions](https://github.com/dokan-dev/dokany/discussions) or
+[Google discussion group](https://groups.google.com/g/dokan).
