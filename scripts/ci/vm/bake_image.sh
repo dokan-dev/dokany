@@ -141,7 +141,7 @@ watch_install() {
       continue
     fi
     [[ -f "$ppm" ]] || continue
-    sum=$(md5sum "$ppm" 2>/dev/null | cut -d' ' -f1 || true)
+    sum=$(sha256sum "$ppm" 2>/dev/null | cut -d' ' -f1 || true)
     if [[ -n "$sum" && "$sum" == "$last" ]]; then same=$((same + 1)); else same=0; fi
     last="$sum"
     if (( same >= 3 )); then
