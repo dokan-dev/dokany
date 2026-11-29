@@ -1,0 +1,69 @@
+---
+# Portable LLVM clang-tidy configuration aligned with Google C/C++ style
+# (excluding google-runtime-int, which conflicts with Win32/WDK LONG/ULONG).
+Checks: >
+  -*,
+  clang-diagnostic-defaulted-function-deleted,
+  bugprone-argument-comment,
+  bugprone-assert-side-effect,
+  bugprone-bool-pointer-implicit-conversion,
+  bugprone-fold-init-type,
+  bugprone-inaccurate-erase,
+  bugprone-macro-repeated-side-effects,
+  bugprone-multiple-statement-macro,
+  bugprone-string-constructor,
+  bugprone-suspicious-memset-usage,
+  bugprone-undefined-memory-manipulation,
+  bugprone-unused-raii,
+  bugprone-use-after-move,
+  google-build-using-namespace,
+  google-explicit-constructor,
+  google-readability-braces-around-statements,
+  google-readability-function-size,
+  google-readability-namespace-comments,
+  google-runtime-operator,
+  misc-definitions-in-headers,
+  misc-static-assert,
+  misc-uniqueptr-reset-release,
+  modernize-make-unique,
+  modernize-redundant-void-arg,
+  modernize-use-bool-literals,
+  modernize-use-equals-default,
+  modernize-use-nullptr,
+  modernize-use-override,
+  performance-faster-string-find,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-inefficient-algorithm,
+  performance-move-constructor-init,
+  readability-avoid-const-params-in-decls,
+  readability-const-return-type,
+  readability-container-size-empty,
+  readability-function-cognitive-complexity,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  readability-redundant-inline-specifier,
+  readability-redundant-smartptr-get,
+  readability-string-compare
+
+# Analyze repository headers while excluding NuGet packages, submodules, build
+# outputs, and external dependencies (POSIX ERE syntax for llvm::Regex).
+HeaderFilterRegex: '.*'
+ExcludeHeaderFilterRegex: '(^|[\\/])(packages|spdlog|_deps|third_party|build|Program Files)[\\/]'
+
+CheckOptions:
+  # InvalidationFunctions requires LLVM 22.1+ (bundled with Visual Studio 2026).
+  - key: bugprone-use-after-move.InvalidationFunctions
+    value: '^::CloseHandle$;^::LocalFree$;^::GlobalFree$;^::UnmapViewOfFile$'
+  - key: google-readability-braces-around-statements.ShortStatementLines
+    value: '2'
+  - key: google-readability-function-size.ParameterThreshold
+    value: '100'
+  - key: readability-function-cognitive-complexity.DescribeBasicIncrements
+    value: 'false'
+  - key: readability-function-cognitive-complexity.IgnoreMacros
+    value: 'true'
+  - key: readability-function-cognitive-complexity.Threshold
+    value: '25'
+...
