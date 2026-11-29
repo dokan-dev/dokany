@@ -38,7 +38,7 @@ THE SOFTWARE.
 #ifndef MIRROR_OPERATIONS_H_
 #define MIRROR_OPERATIONS_H_
 
-#include "../../dokan/dokan.h"
+#include <dokan/dokan.h>
 
 // Zero-initializes Operations and registers all mirror DOKAN_OPERATIONS
 // callbacks.

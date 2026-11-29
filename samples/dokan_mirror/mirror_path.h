@@ -83,6 +83,9 @@ BOOL MirrorCanonicalizeRootDirectory(_In_ LPCWSTR RawRoot);
 LPCWSTR MirrorGetRootDisplay(void);
 LPCWSTR MirrorGetRootNtVerbatim(void);
 
+// Initializes a MIRROR_NT_PATH to an empty stack-backed state safe to pass to
+// MirrorFreeNtPath.
+VOID MirrorInitNtPath(_Out_ PMIRROR_NT_PATH Path);
 // Builds a verbatim NT UNICODE_STRING path by joining DokanRelPath onto the
 // canonicalized NT root; returns STATUS_NAME_TOO_LONG if it exceeds 16-bit
 // UNICODE_STRING bounds.

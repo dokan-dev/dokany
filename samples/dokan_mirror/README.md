@@ -31,12 +31,12 @@ with your own backend.
 | :--- | :--- |
 | `mirror_io.h` / `mirror_io.c` | `MIRROR_HANDLE_CONTEXT`, `SRWLOCK` handle lifetime synchronization, native `Nt*` query/set/directory wrappers, async-safe `OVERLAPPED` I/O completion, transient verbatim handle opens (including scoped `SE_BACKUP_NAME` reads for execute-only image sections), `NoBuffering` bounce buffers, and read-only directory emptiness probing. |
 | `mirror_path.h` / `mirror_path.c` | `/r` root canonicalization (`\??\...` / `\??\UNC\...`), stack-first `MIRROR_NT_PATH` (`UNICODE_STRING`) builder with heap fallback up to 32,766 UTF-16 code units, `MIRROR_NAME_BUFFER` counted-name scratch buffer, ADS `:stream` suffix splitting, and volume-root resolution. |
-| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes, and `#ifndef`-guarded oplock constants so the sample builds with only `dokan.h` + `<winternl.h>`. |
+| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes, and `#ifndef`-guarded oplock constants so the sample builds with only `<dokan/dokan.h>` + `<winternl.h>`. |
 
 Include hierarchy (strictly acyclic):
 
 ```text
-"../../dokan/dokan.h"
+<dokan/dokan.h>
   ├── mirror.h
   ├── mirror_operations.h
   └── mirror_nt.h (<winternl.h> + [MS-FSCC]/WDK wire structs)
@@ -105,10 +105,15 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
 
 ## Building & Running
 
-Build `dokan_mirror.vcxproj` as part of `dokan.sln` (Win32, x64, or ARM64):
+Build `dokan_mirror.vcxproj` as part of `dokan.sln` (Win32, x64, or ARM64), or
+standalone from an installed Dokan SDK (`sample\mirror\dokan_mirror.vcxproj`):
 
 ```powershell
+# In-repository build
 msbuild dokan.sln /p:Configuration=Release /p:Platform=x64
+
+# Standalone SDK build (from sample\mirror\)
+msbuild dokan_mirror.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
 Mount a directory on a drive letter, an empty NTFS directory, or a UNC share:

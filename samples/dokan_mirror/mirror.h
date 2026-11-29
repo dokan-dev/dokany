@@ -38,7 +38,7 @@ THE SOFTWARE.
 #ifndef MIRROR_H_
 #define MIRROR_H_
 
-#include "../../dokan/dokan.h"
+#include <dokan/dokan.h>
 
 #define MIRROR_VOLUME_NAME_CAPACITY (MAX_PATH + 1)
 

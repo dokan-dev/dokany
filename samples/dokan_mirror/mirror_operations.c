@@ -1041,12 +1041,7 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
                                           _Out_ PMIRROR_NT_PATH NtNewPath,
                                           _Out_ LPCWSTR *OutTargetName,
                                           _Out_ size_t *OutTargetChars) {
-  NtNewPath->HeapBuf = NULL;
-  NtNewPath->Buffer = NtNewPath->StackBuf;
-  NtNewPath->StackBuf[0] = L'\0';
-  NtNewPath->Us.Length = 0;
-  NtNewPath->Us.MaximumLength = 0;
-  NtNewPath->Us.Buffer = NtNewPath->StackBuf;
+  MirrorInitNtPath(NtNewPath);
   *OutTargetName = NULL;
   *OutTargetChars = 0;
 
@@ -1436,24 +1431,58 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
     (void)MirrorCopyString(VolumeNameBuffer, VolumeNameSize, g_VolumeName);
   }
 
-  if (VolumeSerialNumber)
+  if (VolumeSerialNumber) {
     *VolumeSerialNumber = 0x19831116;
-  if (MaximumComponentLength)
+  }
+  if (MaximumComponentLength) {
     *MaximumComponentLength = 255;
+  }
   if (FileSystemFlags) {
     *FileSystemFlags = FILE_CASE_PRESERVED_NAMES |
                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
                        FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS;
-    if (g_CaseSensitive)
+    if (g_CaseSensitive) {
       *FileSystemFlags |= FILE_CASE_SENSITIVE_SEARCH;
+    }
   }
 
-  if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot)) &&
-      GetVolumeInformationW(volumeRoot, NULL, 0, NULL, MaximumComponentLength,
-                            &fsFlags, FileSystemNameBuffer,
-                            FileSystemNameSize)) {
-    if (FileSystemFlags)
+  BOOL gotVolInfo = FALSE;
+  DWORD lastError = ERROR_SUCCESS;
+  DWORD maxComponentLength = 255;
+
+  // Query the verbatim root directly first so >MAX_PATH volume mount points
+  // resolve to the mounted volume rather than falling back to the host drive.
+  MIRROR_NT_PATH win32Root;
+  if (NT_SUCCESS(MirrorBuildRootWin32VerbatimPath(&win32Root))) {
+    gotVolInfo = GetVolumeInformationW(
+        win32Root.Buffer, NULL, 0, NULL, &maxComponentLength, &fsFlags,
+        FileSystemNameBuffer, FileSystemNameSize);
+    if (!gotVolInfo) {
+      lastError = GetLastError();
+    }
+    MirrorFreeNtPath(&win32Root);
+  }
+
+  if (!gotVolInfo) {
+    if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot))) {
+      gotVolInfo = GetVolumeInformationW(
+          volumeRoot, NULL, 0, NULL, &maxComponentLength, &fsFlags,
+          FileSystemNameBuffer, FileSystemNameSize);
+      if (!gotVolInfo) {
+        lastError = GetLastError();
+      }
+    } else if (lastError == ERROR_SUCCESS) {
+      lastError = GetLastError();
+    }
+  }
+
+  if (gotVolInfo) {
+    if (MaximumComponentLength) {
+      *MaximumComponentLength = maxComponentLength;
+    }
+    if (FileSystemFlags) {
       *FileSystemFlags &= fsFlags;
+    }
 
     if (MaximumComponentLength) {
       MirrorDbgPrint(L"GetVolumeInformation: max component length %lu\n",
@@ -1471,7 +1500,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
   } else {
     MirrorDbgPrint(L"GetVolumeInformation: unable to query underlying fs,"
                    L" using defaults. Last error = %lu\n",
-                   GetLastError());
+                   lastError);
 
     // File system name could be anything up to 10 characters, though Windows
     // checks feature availability based on NTFS/FAT names.
@@ -1529,7 +1558,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorDokanGetDiskFreeSpace(
 static NTSTATUS MirrorQueryStreamsOnHandle(_In_ HANDLE Handle,
                                            _Inout_ PUCHAR *Buf,
                                            _Inout_ PULONG BufSize,
-                                           _Out_ PSIZE_T OutTotalBytes) {
+                                           _Out_ size_t *OutTotalBytes) {
   *OutTotalBytes = 0;
   IO_STATUS_BLOCK iosb;
   NTSTATUS status = STATUS_SUCCESS;
