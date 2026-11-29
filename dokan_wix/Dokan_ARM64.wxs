@@ -160,6 +160,8 @@
 								<File Id="mirror_operationsH" Source="..\samples\dokan_mirror\mirror_operations.h" Name="mirror_operations.h" KeyPath="no"/>
 								<File Id="mirror_pathC" Source="..\samples\dokan_mirror\mirror_path.c" Name="mirror_path.c" KeyPath="no"/>
 								<File Id="mirror_pathH" Source="..\samples\dokan_mirror\mirror_path.h" Name="mirror_path.h" KeyPath="no"/>
+								<File Id="mirror_securityC" Source="..\samples\dokan_mirror\mirror_security.c" Name="mirror_security.c" KeyPath="no"/>
+								<File Id="mirror_securityH" Source="..\samples\dokan_mirror\mirror_security.h" Name="mirror_security.h" KeyPath="no"/>
 								<File Id="mirror_readmeMD" Source="..\samples\dokan_mirror\README.md" Name="README.md" KeyPath="no"/>
 							</Component>
 						</Directory>

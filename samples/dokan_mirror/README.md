@@ -18,7 +18,7 @@ every Dokan filesystem must implement versus what is specific to mirroring NTFS:
 
 | File | Responsibility |
 | :--- | :--- |
-| `mirror.h` / `mirror.c` | `wmain`, CLI option parsing, `DOKAN_OPTIONS` setup, `CtrlHandler` unmount hook, process privilege setup (`SE_SECURITY_NAME`, `SE_MANAGE_VOLUME_NAME`), diagnostic logging, and `DokanInit` / `DokanMain` / `DokanShutdown`. |
+| `mirror.h` / `mirror.c` | `wmain`, CLI option parsing, `DOKAN_OPTIONS` setup, `CtrlHandler` unmount hook, process privilege setup (`SE_SECURITY_NAME`, `SE_MANAGE_VOLUME_NAME`, and `SE_IMPERSONATE_NAME` under `/p`), diagnostic logging, and `DokanInit` / `DokanMain` / `DokanShutdown`. |
 | `mirror_operations.h` / `mirror_operations.c` | All `DOKAN_OPERATIONS` callbacks and `MirrorInitOperations`. Every callback documents the Windows / Dokan contract it satisfies. |
 
 If you are building a non-NTFS backend (such as a cloud store or database),
@@ -29,9 +29,10 @@ with your own backend.
 
 | File | Responsibility |
 | :--- | :--- |
-| `mirror_io.h` / `mirror_io.c` | `MIRROR_HANDLE_CONTEXT`, `SRWLOCK` handle lifetime synchronization, native `Nt*` query/set/directory wrappers, async-safe `OVERLAPPED` I/O completion, transient verbatim handle opens (including scoped `SE_BACKUP_NAME` reads for execute-only image sections), `NoBuffering` bounce buffers, and read-only directory emptiness probing. |
+| `mirror_io.h` / `mirror_io.c` | `MIRROR_HANDLE_CONTEXT`, `SRWLOCK` handle lifetime synchronization, native `Nt*` query/set/directory wrappers, async-safe `OVERLAPPED` I/O completion, caller-impersonated transient handle opens, `NoBuffering` bounce buffers, and read-only directory emptiness probing. |
+| `mirror_security.h` / `mirror_security.c` | Scoped fail-closed caller impersonation (`MIRROR_IMPERSONATION`), `OBJECT_ATTRIBUTES` flags (`OBJ_IGNORE_IMPERSONATED_DEVICEMAP`), verbatim NT opens with `SecurityIdentification` QoS, `FileIdInformation` / `FileAccessInformation` queries, and scoped `SE_BACKUP_NAME` reads for execute-only `SEC_IMAGE` paging. |
 | `mirror_path.h` / `mirror_path.c` | `/r` root canonicalization (`\??\...` / `\??\UNC\...`), stack-first `MIRROR_NT_PATH` (`UNICODE_STRING`) builder with heap fallback up to 32,766 UTF-16 code units, `MIRROR_NAME_BUFFER` counted-name scratch buffer, ADS `:stream` suffix splitting, and volume-root resolution. |
-| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes, and `#ifndef`-guarded oplock constants so the sample builds with only `<dokan/dokan.h>` + `<winternl.h>`. |
+| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes, and `#ifndef`-guarded WDK constants so the sample builds with only `<dokan/dokan.h>` + `<winternl.h>`. |
 
 Include hierarchy (strictly acyclic):
 
@@ -41,7 +42,8 @@ Include hierarchy (strictly acyclic):
   ├── mirror_operations.h
   └── mirror_nt.h (<winternl.h> + [MS-FSCC]/WDK wire structs)
         ├── mirror_path.h
-        └── mirror_io.h        (mirror_io.c -> mirror.h, mirror_path.h)
+        ├── mirror_security.h  (mirror_security.c -> mirror.h, mirror_path.h)
+        └── mirror_io.h        (includes mirror_security.h; mirror_io.c -> mirror.h)
 
 mirror.c            -> mirror.h, mirror_operations.h, mirror_path.h
 mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
@@ -98,6 +100,45 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `NtQuerySecurityObject`'s `STATUS_BUFFER_TOO_SMALL` is mapped to
   `STATUS_BUFFER_OVERFLOW` with `*LengthNeeded` populated so Dokan forwards the
   required buffer size to the caller.
+- **Fail-Closed Caller Impersonation (`/p`):**
+  Because `DokanOpenRequestorToken` is valid only during `IRP_MJ_CREATE`,
+  `MirrorCreateFile` captures the live requestor token in `ctx->OpenerToken`
+  (kept immutable until `MirrorCloseFile`), the backing `VolumeSerialNumber` +
+  128-bit `FileId` (`FileIdInformation`, class 59), and real NTFS-granted
+  rights (`FileAccessInformation`, class 8, used to classify `ctx->ExecuteOnly`).
+  `MirrorCreateFile`, `MirrorSetFileSecurity`, `MirrorMoveFile`,
+  `MirrorGetFileInformation` (`FileStatInformation.EffectiveAccess`), and all
+  transient opens wrap backing operations in scoped `MirrorBeginImpersonation` /
+  `MirrorEndImpersonation`, failing closed with `STATUS_ACCESS_DENIED` on any
+  token error and terminating the process if both `SetThreadToken(NULL, NULL)`
+  and `RevertToSelf` fail:
+  - *Device-map isolation & QoS:* Creates and transient opens under `/p` set
+    `OBJ_IGNORE_IMPERSONATED_DEVICEMAP` so `\??\<root>` always resolves in the
+    global/process device map (`FileRenameInformation` has no
+    `OBJECT_ATTRIBUTES`, so rename target resolution still inherits the thread's
+    device map). Process-token opens cap QoS to `SecurityIdentification`.
+  - *`PagingIo` & `SE_BACKUP_NAME` scoping:* Transient paging reads, writes, and
+    EOF clamps open strictly under `ctx->OpenerToken` (never the elevated mirror
+    process token under `/p`), with writes and EOF clamps verifying recorded
+    `FileIdInformation` (`STATUS_FILE_DELETED` on mismatch to block stale dirty
+    writes onto rename-replaced targets). Scoped `SE_BACKUP_NAME` reads are
+    strictly limited to execute-only `SEC_IMAGE` paging reads denied on the
+    plain open and require an exact `FileIdInformation` match after reverting
+    the thread token (backends without class 59 cannot use backup reads).
+    Because `PagingIo` under `/p` impersonates the opener of the `FILE_OBJECT`
+    owning the section's control area, cross-principal mapped writes where a
+    read-only opener created the section first and post-open DACL revocation of
+    the opener's rights will fail to flush after cleanup. In addition, until the
+    kernel narrows `MAXIMUM_ALLOWED` granted access, a read-only
+    `MAXIMUM_ALLOWED` handle can still map writable onto an existing section
+    owned by a writable opener's `FILE_OBJECT`.
+  - *Handle-opener identity & `GetFileSecurity`:* `SetFileSecurity`, `MoveFile`,
+    and `GetFileInformation` impersonate the handle opener (`ctx->OpenerToken`).
+    `GetFileSecurity` fallbacks remain caller-impersonated (requesting only the
+    `READ_CONTROL` / `ACCESS_SYSTEM_SECURITY` bits needed by
+    `*SecurityInformation`), preventing unprivileged DACL bypass while trading
+    off kernel `ObGetObjectSecurity` SACL reads when the opener lacks
+    `SeSecurityPrivilege`.
 - **Verbatim NT Paths (`\??\...` / `\??\UNC\...`):**
   Bypassing Win32 path normalization preserves extended paths beyond
   `MAX_PATH`, 255-character components and stream names, trailing dots/spaces,

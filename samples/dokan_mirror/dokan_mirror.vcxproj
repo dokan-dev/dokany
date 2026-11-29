@@ -295,6 +295,7 @@
     <ClCompile Include="mirror_io.c" />
     <ClCompile Include="mirror_operations.c" />
     <ClCompile Include="mirror_path.c" />
+    <ClCompile Include="mirror_security.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="mirror.h" />
@@ -302,6 +303,7 @@
     <ClInclude Include="mirror_nt.h" />
     <ClInclude Include="mirror_operations.h" />
     <ClInclude Include="mirror_path.h" />
+    <ClInclude Include="mirror_security.h" />
   </ItemGroup>
   <ItemGroup Condition="Exists('..\..\dokan\dokan.vcxproj')">
     <ProjectReference Include="..\..\dokan\dokan.vcxproj">

@@ -33,16 +33,16 @@ THE SOFTWARE.
  *
  * Encapsulates per-open backing handle state (MIRROR_HANDLE_CONTEXT), SRWLOCK
  * lifetime synchronization between concurrent I/O callbacks and MirrorCleanup,
- * async-safe NT/Win32 I/O helpers, transient verbatim handle opens (including
- * scoped SE_BACKUP_NAME impersonation for execute-only SEC_IMAGE paging
- * reads), NoBuffering bounce buffer allocation, and read-only directory
- * emptiness probing.
+ * async-safe NT/Win32 I/O helpers, caller-impersonated transient handle opens
+ * (delegating impersonation, identity checks, and execute-only SEC_IMAGE
+ * SE_BACKUP_NAME reads to mirror_security.*), NoBuffering bounce buffer
+ * allocation, and read-only directory emptiness probing.
  */
 
 #ifndef MIRROR_IO_H_
 #define MIRROR_IO_H_
 
-#include "mirror_nt.h"
+#include "mirror_security.h"
 
 #define MIRROR_DIR_ENUM_BUFFER_SIZE 65536U
 #define MIRROR_STREAM_INITIAL_BUFFER_SIZE 4096U
@@ -56,15 +56,26 @@ THE SOFTWARE.
 typedef struct _MIRROR_HANDLE_CONTEXT {
   SRWLOCK HandleLock; // Shared by I/O callbacks, exclusive in MirrorCleanup.
   HANDLE Handle; // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
+  // Live requestor token captured in MirrorCreateFile when /p is enabled
+  // (INVALID_HANDLE_VALUE otherwise). Immutable after creation and closed in
+  // MirrorCloseFile so post-cleanup callbacks can still impersonate safely.
+  HANDLE OpenerToken;
+  // Backing NTFS object identity captured on the opened handle in
+  // MirrorCreateFile via FileIdInformation. Immutable after creation and used
+  // to verify transient PagingIo writes, EOF clamps, and execute-only SEC_IMAGE
+  // SE_BACKUP_NAME reads against path or rename swaps.
+  BOOL HasFileIdentity;
+  MIRROR_NT_FILE_ID_INFORMATION FileIdentity;
   BOOL IsDirectory;
   BOOL Synchronous;   // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
   BOOL NoBuffering;   // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
-  BOOL ExecuteOnly;   // TRUE if FILE_EXECUTE without read-data rights.
+  BOOL ExecuteOnly;   // TRUE if FILE_EXECUTE without FILE_READ_DATA.
   BOOL DeleteOnClose; // TRUE if FILE_DELETE_ON_CLOSE was requested.
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
-static __inline BOOL MirrorIsValidHandle(_In_opt_ HANDLE Handle) {
-  return Handle != NULL && Handle != INVALID_HANDLE_VALUE;
+static __inline HANDLE MirrorGetOpenerToken(
+    _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx) {
+  return (Ctx != NULL) ? Ctx->OpenerToken : INVALID_HANDLE_VALUE;
 }
 
 PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo);
@@ -91,7 +102,7 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,
-                                      _Out_ PVOID *OutBounceBuf);
+                                      _Out_ PVOID* OutBounceBuf);
 
 // Native NT information and directory query/set wrappers.
 NTSTATUS MirrorNtQueryInformationFile(_In_ HANDLE Handle,
@@ -121,35 +132,44 @@ NTSTATUS MirrorNtQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
 NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
                                       _In_ ULONG DispositionFlags);
 
-// Centralized transient verbatim NT handle openers.
+// Centralized transient verbatim NT handle openers. Under /p
+// (g_ImpersonateCallerUser), enforces fail-closed caller impersonation using
+// OpenerToken; in default mode, caps opens with SecurityIdentification QoS.
 NTSTATUS MirrorOpenTransientNtHandle(_In_ LPCWSTR FileName,
+                                     _In_opt_ HANDLE OpenerToken,
                                      _In_ ACCESS_MASK DesiredAccess,
                                      _In_ ULONG ShareAccess,
                                      _In_ ULONG CreateOptions,
                                      _Out_ PHANDLE OutHandle);
 
 NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
+                                       _In_opt_ HANDLE OpenerToken,
                                        _Out_ PHANDLE OutHandle);
 
-// Opens a transient verbatim read handle under a scoped thread impersonation
-// token with SE_BACKUP_NAME enabled (strictly for paging reads denied on a
-// plain FILE_READ_DATA open). Never leaves a thread token attached.
-NTSTATUS MirrorOpenTransientBackupReadHandle(_In_ LPCWSTR FileName,
-                                             _Out_ PHANDLE OutHandle);
+// Opens a transient verbatim read handle for PagingIo fallbacks under the
+// opener's token (fail-closed under /p). Escalates to a scoped SE_BACKUP_NAME
+// open verified against Ctx->FileIdentity strictly when the plain open fails
+// with STATUS_ACCESS_DENIED on an execute-only handle with recorded identity.
+NTSTATUS MirrorOpenTransientPagingReadHandle(
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _Out_ PHANDLE OutHandle);
 
-// Queries FileInformationClass on an unpublished handle (e.g. during
-// MirrorCreateFile), falling back to a transient attribute handle on
-// STATUS_ACCESS_DENIED.
-NTSTATUS MirrorQueryInfoWithFallback(_In_ HANDLE Handle, _In_ LPCWSTR FileName,
-                                     _In_ ULONG FileInformationClass,
-                                     _Out_writes_bytes_(Length) PVOID Buffer,
-                                     _In_ ULONG Length);
+// Queries FileBasicInformation on an unpublished handle during
+// MirrorCreateFile (for enforcing FILE_DELETE_ON_CLOSE against pre-existing
+// READONLY targets). Falls back to a caller-impersonated attribute open and,
+// if still denied under /p, an identity-verified mirror process-token open.
+NTSTATUS MirrorQueryBasicInfoVerified(
+    _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
+    _In_ ULONG OpenReparseOption,
+    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo);
 
 // Queries FileStandardInformation for an active context under shared
-// HandleLock, falling back to a transient attribute handle outside the lock.
+// HandleLock, falling back outside the lock to a caller-impersonated attribute
+// handle (verified against Ctx->FileIdentity when IsPaging is TRUE).
 NTSTATUS MirrorQueryStandardInfoForContext(
     _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ LPCWSTR FileName,
-    _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo);
+    _In_ BOOL IsPaging, _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo);
 
 // Executes NtSetInformationFile on Ctx->Handle under shared HandleLock.
 NTSTATUS MirrorSetInfoForContext(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
@@ -168,14 +188,14 @@ NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
                            _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
                            _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile);
 
-// Opens a transient buffered write handle, performs MirrorWriteHandle, and
-// closes it. *OpenedHandle distinguishes open failure from write failure.
-NTSTATUS MirrorRunTransientWrite(_In_ LPCWSTR FileName,
-                                 _In_reads_bytes_(Length) LPCVOID Buffer,
-                                 _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
-                                 _In_ LONGLONG Offset,
-                                 _In_ BOOL WriteToEndOfFile,
-                                 _Out_ PBOOL OpenedHandle);
+// Opens a transient buffered write handle under the opener's token (verified
+// against Ctx->FileIdentity when IsPaging is TRUE), performs MirrorWriteHandle,
+// and closes it. *OpenedHandle distinguishes open failure from write failure.
+NTSTATUS MirrorRunTransientWrite(
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ BOOL IsPaging, _In_reads_bytes_(Length) LPCVOID Buffer,
+    _In_ DWORD Length, _Out_ LPDWORD BytesWritten, _In_ LONGLONG Offset,
+    _In_ BOOL WriteToEndOfFile, _Out_ PBOOL OpenedHandle);
 
 // Executes LockFileEx (IsLock=TRUE) or UnlockFileEx (IsLock=FALSE) on
 // Ctx->Handle under shared HandleLock.
@@ -184,8 +204,10 @@ NTSTATUS MirrorLockUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
                                 _In_ BOOL IsLock);
 
 // Probes whether a directory has any entry other than "." and ".." using a
-// dedicated transient FILE_LIST_DIRECTORY handle and FileNamesInformation.
+// dedicated transient FILE_LIST_DIRECTORY handle (impersonating OpenerToken
+// under /p) and FileNamesInformation.
 NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
+                                   _In_opt_ HANDLE OpenerToken,
                                    _Out_ PBOOL OutIsEmpty);
 
 #endif // MIRROR_IO_H_
