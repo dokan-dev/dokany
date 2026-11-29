@@ -6,10 +6,6 @@
       "abstract": true,
       "description": "Shared NTFS conformance gaps across all Dokan mirror mount modes",
       "xfails": {
-        "CreateOpenTest.BackupPrivilegeBypassesDenyDacl": {
-          "reason": "mirror.exe does not propagate caller SeBackupPrivilege when opening backing NTFS file",
-          "gap": "GAP-19"
-        },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
@@ -21,10 +17,6 @@
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
           "gap": "GAP-05"
-        },
-        "CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl": {
-          "reason": "mirror.exe does not propagate caller SeRestorePrivilege when opening backing NTFS file",
-          "gap": "GAP-19"
         },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:552-557) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens/creates with trailing '\\'",
@@ -481,21 +473,9 @@
           "gap": "GAP-04",
           "allow_xpass": true
         },
-        "SecurityAclTest.DirectoryTraverseAccessEnforcement": {
-          "reason": "mirror.exe runs under its own process token without caller impersonation (/p), bypassing traverse check",
-          "gap": "GAP-19"
-        },
-        "SecurityAclTest.LowIntegrityCallerDeniedWriteUpToUnlabeledFile": {
-          "reason": "mirror.exe runs under its own process token without caller impersonation (/p), bypassing low-integrity NO_WRITE_UP checks",
-          "gap": "GAP-19"
-        },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
           "gap": "GAP-06"
-        },
-        "SecurityAclTest.TakeOwnershipWithPrivilegeAndWriteOwner": {
-          "reason": "mirror.exe does not propagate caller SeTakeOwnershipPrivilege for WRITE_OWNER opens",
-          "gap": "GAP-19"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
@@ -525,22 +505,22 @@
     },
     "mirror_drive": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted on a local drive letter (/l M)",
+      "description": "mirror.exe mounted on a local drive letter (/l M /p)",
       "xfails": {}
     },
     "mirror_junction": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted on a directory junction (/l C:\\DokanMount)",
+      "description": "mirror.exe mounted on a directory junction (/l C:\\DokanMount /p)",
       "xfails": {}
     },
     "mirror_removable": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted as a removable drive (/l M /m)",
+      "description": "mirror.exe mounted as a removable drive (/l M /m /p)",
       "xfails": {}
     },
     "mirror_removable_mntmgr": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted as removable drive via Mount Manager (/l M /o /m)",
+      "description": "mirror.exe mounted as removable drive via Mount Manager (/l M /o /m /p)",
       "xfails": {},
       "remove_xfails": [
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats",
@@ -549,7 +529,7 @@
     },
     "mirror_mntmgr": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted via Mount Manager (/l M /o)",
+      "description": "mirror.exe mounted via Mount Manager (/l M /o /p)",
       "xfails": {},
       "remove_xfails": [
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats",
@@ -558,7 +538,7 @@
     },
     "mirror_unc": {
       "extends": "mirror_base",
-      "description": "mirror.exe mounted as a network UNC share (/l M /n \\myfs\\dokan)",
+      "description": "mirror.exe mounted as a network UNC share (/l M /n \\myfs\\dokan /p)",
       "xfails": {
         "CreateOpenTest.ReOpenFileUpgradesAccessAfterRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations does not strip Dcb->UNCName from targetFileObject->FileName, failing MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
