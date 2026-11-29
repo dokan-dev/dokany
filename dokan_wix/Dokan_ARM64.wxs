@@ -150,7 +150,17 @@
 								<File Id="mirrorEXE" Source="..\ARM64\$(var.Configuration)\mirror.exe" Name="mirror.exe" KeyPath="yes"/>
 								<File Id="dokanMirrorDLL" Source="..\ARM64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 								<File Id="dokan_mirrorvcxproj" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj" Name="dokan_mirror.vcxproj" KeyPath="no"/>
+								<File Id="dokan_mirrorvcxprojfilters" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj.filters" Name="dokan_mirror.vcxproj.filters" KeyPath="no"/>
 								<File Id="mirrorC" Source="..\samples\dokan_mirror\mirror.c" Name="mirror.c" KeyPath="no"/>
+								<File Id="mirrorH" Source="..\samples\dokan_mirror\mirror.h" Name="mirror.h" KeyPath="no"/>
+								<File Id="mirror_ioC" Source="..\samples\dokan_mirror\mirror_io.c" Name="mirror_io.c" KeyPath="no"/>
+								<File Id="mirror_ioH" Source="..\samples\dokan_mirror\mirror_io.h" Name="mirror_io.h" KeyPath="no"/>
+								<File Id="mirror_ntH" Source="..\samples\dokan_mirror\mirror_nt.h" Name="mirror_nt.h" KeyPath="no"/>
+								<File Id="mirror_operationsC" Source="..\samples\dokan_mirror\mirror_operations.c" Name="mirror_operations.c" KeyPath="no"/>
+								<File Id="mirror_operationsH" Source="..\samples\dokan_mirror\mirror_operations.h" Name="mirror_operations.h" KeyPath="no"/>
+								<File Id="mirror_pathC" Source="..\samples\dokan_mirror\mirror_path.c" Name="mirror_path.c" KeyPath="no"/>
+								<File Id="mirror_pathH" Source="..\samples\dokan_mirror\mirror_path.h" Name="mirror_path.h" KeyPath="no"/>
+								<File Id="mirror_readmeMD" Source="..\samples\dokan_mirror\README.md" Name="README.md" KeyPath="no"/>
 							</Component>
 						</Directory>
 						<Directory Id="MEMFSDIR" Name="memfs">
