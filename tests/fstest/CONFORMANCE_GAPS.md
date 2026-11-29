@@ -47,8 +47,8 @@ break all UNC renames, or corrupt mapped-file and image-delete invariants:
    Deleting `SEC_IMAGE`-mapped files despite `STATUS_CANNOT_DELETE`
    (`Semantic Bug`):** `DokanCompleteSetInformation` in `sys/fileinfo.c` calls
    `MmFlushImageSection(..., MmFlushForDelete)` only *after* user-mode
-   `DeleteFile` already marked the file for deletion (failing to roll back
-   backing disposition on `mirror`), and `dokan3.sys` retains
+   `SetFileDisposition` already marked the file for deletion (failing to roll
+   back backing disposition on `mirror`), and `dokan3.sys` retains
    `DOKAN_FCB_STATE_DELETE_PENDING` on cached post-unmap `SEC_IMAGE` FCBs
    (`memfs`).
 
@@ -77,12 +77,12 @@ modifiers live in the JSON manifests under `baselines/`.
 | [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-complete-if-oplocked) | Oplock Breaks, Batch Ordering, and `FILE_COMPLETE_IF_OPLOCKED` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
-| [GAP-14](#gap-14-trailing-backslash-and-mirror-non-verbatim-paths) | Trailing Backslash and `mirror` Non-Verbatim Paths | `memfs`, `mirror` | Semantic Bug |
+| [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-15](#gap-15-memfs-case-sensitivity-unicode-folding-and-path-checks) | `memfs` Case Sensitivity, Unicode Folding, and Path Checks | `memfs` | Semantic Bug |
 | [GAP-16](#gap-16-memfs-non-empty-dir-delete-and-rename-validation) | `memfs` Non-Empty Dir Delete and Rename Validation | `memfs` | Semantic Bug |
-| [GAP-17](#gap-17-ads-enumeration-status-and-mirror-stream-rename) | ADS Enumeration Status and `mirror` Stream Rename | `memfs`, `mirror` | Semantic Bug |
+| [GAP-17](#gap-17-memfs-ads-directory-enumeration-status) | `memfs` ADS Directory Enumeration Status | `memfs` | Semantic Bug |
 | [GAP-18](#gap-18-memfs-alternate-data-stream-semantics) | `memfs` Alternate Data Stream Semantics | `memfs` | Semantic Bug |
-| [GAP-19](#gap-19-mirror-privileges-impersonation-and-owner-rights) | `mirror` Privileges, Impersonation, and Owner Rights | `mirror` | Semantic Bug |
+| [GAP-19](#gap-19-mirror-caller-impersonation-and-privileges) | `mirror` Caller Impersonation and Privileges | `mirror` | Semantic Bug |
 | [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-22](#gap-22-reparse-points-symbolic-links-and-junctions) | Reparse Points, Symbolic Links, and Junctions | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -166,7 +166,8 @@ While `DokanDispatchCreate` in `sys/create.c` strips
 `RtlPrefixUnicodeString`, `PopulateRenameEventInformations` in `sys/fileinfo.c`
 copies `targetFileObject->FileName` verbatim into `DOKAN_RENAME_INFORMATION`
 without stripping `Dcb->UNCName`. User-mode `MirrorMoveFile`
-(`samples/dokan_mirror/mirror.c`) then prepends `gRootDirectory` to a path
+(`samples/dokan_mirror/mirror_operations.c`) then prepends `gRootNtVerbatim`
+(via `MirrorBuildNtPath` in `samples/dokan_mirror/mirror_path.c`) to a path
 still starting with `\myfs\dokan\...`, causing every `MoveFileExW`,
 `ReplaceFileW`, and absolute-path `FileRenameInformation` call on UNC mounts
 to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
@@ -183,6 +184,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `LocksOplocksTest.OplockRhBrokenByMoveFileEx` (`mirror_unc`)
 - `LocksOplocksTest.OplockRhBrokenByRenameAndDeleteWithShareDelete`
   (`mirror_unc`)
+- `NamingPathsTest.ExtendedLengthLongPathsOverMaxPath` (`mirror_unc`)
 - `RenameMoveTest.CaseOnlyRenameFileAndDirectory` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentRenameAndEnumerateStress` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
@@ -266,22 +268,22 @@ data-mapped file with `DELETE` access is allowed while legacy
 In `sys/fileinfo.c:876-881`, `DokanCompleteSetInformation` invokes
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)` only
 *after* `DokanSetDispositionInformation` (`dokan/setfile.c`) has already
-invoked user-mode `MirrorSetFileDisposition` (`MirrorDeleteFileHelper` in
-`samples/dokan_mirror/mirror.c`) or `memfs_setfiledisposition`
+invoked user-mode `MirrorSetFileDisposition`
+(`samples/dokan_mirror/mirror_operations.c`) or `memfs_setfiledisposition`
 (`samples/dokan_memfs/memfs_operations.cpp`). On `mirror`,
-`MirrorDeleteFileHelper` has already set `FileDispositionInfo = TRUE` on
-the backing NTFS handle (including for data-mapped files, where
-`MirrorCreateFile` succeeds on `DELETE` opens with `kShareAll`), and
-`dokan3.sys` never sends a rollback request when returning
-`STATUS_CANNOT_DELETE`, so the backing file is deleted as soon as the mapped
-section unmaps. Separately, `memfs_setfiledisposition` is stateless (no
-rollback leak), but on `memfs` (`DeleteImageMappedFileFailsCannotDelete`),
-once an unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`,
-`sys/cleanup.c:138-145` removes the node while Windows Memory Manager
-(builds `>= 17763`, passing on Server 2016 build 14393) retains a cached
-`ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted FCB remains
-in `Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set (only
-cleared on GC reuse at `sys/util/fcb.c:294`), so subsequent opens hit
+`MirrorSetFileDisposition` has already called `NtSetInformationFile`
+(`FileDispositionInformationEx` / `FileDispositionInformation`) on the backing
+NTFS handle (including for data-mapped files, where `MirrorCreateFile` succeeds
+on `DELETE` opens with `kShareAll`), and `dokan3.sys` never sends a rollback
+request when returning `STATUS_CANNOT_DELETE`, so the backing file is deleted
+as soon as the mapped section unmaps. Separately, `memfs_setfiledisposition` is
+stateless (no rollback leak), but on `memfs`
+(`DeleteImageMappedFileFailsCannotDelete`), once an unmapped `SEC_IMAGE` file
+is deleted via `DeleteFileW`, `sys/cleanup.c:138-145` removes the node while
+Windows Memory Manager (builds `>= 17763`, passing on Server 2016 build 14393)
+retains a cached `ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted
+FCB remains in `Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set
+(only cleared on GC reuse at `sys/util/fcb.c:294`), so subsequent opens hit
 `DokanCheckShareAccess` (`sys/create.c:294-295`) and fail with
 `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND`. In
 `sys/create.c`, `DokanDispatchCreate` never calls
@@ -325,42 +327,35 @@ inside a legacy delete-pending directory must fail with
 `DokanCheckShareAccess` in `sys/create.c` (`:1024-1027`) evaluates
 `IoCheckShareAccess` against raw `DesiredAccess` without synthesizing `DELETE`
 for `FILE_SUPERSEDE` or `FILE_WRITE_DATA` for `FILE_OVERWRITE` /
-`FILE_OVERWRITE_IF`, and `DokanMapKernelToUserCreateFileFlags`
-(`dokan/dokan.c`) collapses `FILE_SUPERSEDE` into `CREATE_ALWAYS`, causing
-`MirrorCreateFile` to open backing files with `FILE_OVERWRITE_IF` semantics
-and succeed even when `DELETE` is denied in the DACL. Neither `dokan3.sys`
-nor the sample filesystems evaluate DACLs or strip write/append access bits
-when resolving `MAXIMUM_ALLOWED` on read-only or restricted-DACL files. In
-`samples/dokan_memfs/memfs_operations.cpp`, `memfs_createfile` checks
-`desiredaccess & FILE_WRITE_DATA` for read-only files but omits
-`FILE_APPEND_DATA`. Finally, `DokanCheckShareAccess` (`sys/create.c:294-295`)
-checks `DokanFCBIsPendingDeletion` (`DOKAN_FCB_STATE_DELETE_PENDING`,
-`sys/public.h:108`) only on the target child FCB, never on its parent
-directory FCB, while `MirrorSetFileDisposition` (`MirrorDeleteDirectoryHelper`
-in `samples/dokan_mirror/mirror.c`) and `memfs_setfiledisposition`
-(`samples/dokan_memfs/memfs_operations.cpp`) only check emptiness
-(deferring deletion to `Cleanup` without marking the directory delete-pending).
-In `memfs`, `memfs_createfile`
-(`samples/dokan_memfs/memfs_operations.cpp:163-166`) deliberately replaces
-existing attributes on `FILE_SUPERSEDE` per
-[MS-FSA 2.1.5.1.2][ms-fsa-open-existing] prose instead of retaining
-`FILE_ATTRIBUTE_TEMPORARY` as observed on real NTFS (an NTFS-observed vs
-`[MS-FSA]` prose divergence; `mirror` matches NTFS here only because
-`DokanMapKernelToUserCreateFileFlags` in `dokan/dokan.c` collapses
-`FILE_SUPERSEDE` into `CREATE_ALWAYS`).
+`FILE_OVERWRITE_IF`; while `mirror` now enforces `FILE_SUPERSEDE` sharing and
+DACL checks directly via backing `NtCreateFile`, `memfs` still fails
+`FILE_SUPERSEDE` and read-only overwrite sharing checks. For `MAXIMUM_ALLOWED`,
+`EVENT_INFORMATION.Operation.Create` (`sys/public.h:352-355`) carries no
+`GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
+never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
+`mirror` strips write/append bits on read-only files or restricts granted
+access to DACL-permitted rights. In `samples/dokan_memfs/memfs_operations.cpp`,
+`memfs_createfile` checks `desiredaccess & FILE_WRITE_DATA` for read-only files
+but omits `FILE_APPEND_DATA`, and (`:163-166`) replaces existing attributes on
+`FILE_SUPERSEDE` per [MS-FSA 2.1.5.1.2][ms-fsa-open-existing] prose instead of
+retaining `FILE_ATTRIBUTE_TEMPORARY` as observed on NTFS. Finally,
+`DokanCheckShareAccess` (`sys/create.c:294-295`) checks
+`DokanFCBIsPendingDeletion` (`DOKAN_FCB_STATE_DELETE_PENDING`,
+`sys/public.h:110`) only on the target child FCB, never on its parent directory
+FCB; `mirror` now marks backing directories delete-pending in
+`MirrorSetFileDisposition`, whereas `memfs_setfiledisposition`
+(`samples/dokan_memfs/memfs_operations.cpp`) only checks emptiness and defers
+deletion to `Cleanup`.
 
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
   (`memfs`, `mirror`)
 - `CreateOpenTest.NtSupersedeAndOverwriteIfMergeAttributes` (`memfs`)
-- `CreateOpenTest.NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf`
-  (`memfs`, `mirror`)
-- `CreateOpenTest.NtSupersedeVsOverwriteDaclAccess` (`mirror`)
+- `CreateOpenTest.NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf` (`memfs`)
 - `CreateOpenTest.OverwriteWithReadOnlyAccessChecksWriteShare` (`memfs`)
 - `CreateOpenTest.ReadOnlyFileBlocksWriteOpenAllowsReadAndWriteAttr` (`memfs`)
-- `DeleteTest.CreateChildInDeletePendingDirFailsDeletePending`
-  (`memfs`, `mirror`)
+- `DeleteTest.CreateChildInDeletePendingDirFailsDeletePending` (`memfs`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
 
@@ -420,21 +415,15 @@ the Cache Manager via `CcCopyWrite`, leaving active mapped views stale. For
 `FILE_FLAG_NO_BUFFERING`, Dokan reports `FILE_BYTE_ALIGNMENT` (`0`), which is
 valid for a software virtual device (the suite's
 `NoBufferingBufferAddressHonorsAlignmentRequirement` test gates buffer-address
-rejection on `FileAlignmentInformation`); however, two real Dokan defects
-remain: (1) on `mirror_unc`, MUP/`dokan3.sys` accepts unaligned
-`SetFilePointerEx` offsets instead of returning `ERROR_INVALID_PARAMETER`, and
-(2) `DispatchWrite` (`dokan/write.c:109-113`) forwards
-`(PCHAR)writeIoBatch->EventContext + BufferOffset` (whose address alignment
-depends on `FileName.Length`) straight to `MirrorWriteFile`'s
-`FILE_FLAG_NO_BUFFERING` backing handle, which fails on backing volumes whose
-storage stack enforces stricter buffer-address alignment.
+rejection on `FileAlignmentInformation`), and `samples/dokan_mirror/`
+(`mirror_operations.c` / `mirror_io.c`) now uses an aligned bounce buffer when
+forwarding unaligned IPC buffers to a `FILE_NO_INTERMEDIATE_BUFFERING` backing
+handle; however, on `mirror_unc`, MUP/`dokan3.sys` still accepts unaligned
+`SetFilePointerEx` offsets instead of returning `ERROR_INVALID_PARAMETER`.
 
 **Covered Tests:**
 
 - `DataIoTest.MemoryMappedWriteFileVisibleInView` (`memfs`, `mirror`)
-- `DataIoTest.NoBufferingAlignedRoundTrip` (`mirror`, `allow_xpass`)
-- `DataIoTest.NoBufferingBufferAddressHonorsAlignmentRequirement`
-  (`mirror`, `allow_xpass`)
 - `DataIoTest.NoBufferingUnalignedSeekOffsetRejected` (`mirror_unc`)
 
 ### GAP-09: `ChangeTime` Aliasing, `AllocationSize`, and Dir Sizing
@@ -457,28 +446,26 @@ rejects values `< current VDL` or `> EndOfFile` with
 handle fails with `STATUS_INVALID_PARAMETER`.
 
 **Observed Dokan Behavior:**
-Although the Dokan v3.0 `DOKAN_OPERATIONS` ABI (`dokan/dokan.h`) now carries
+Although the Dokan v3.0 `DOKAN_OPERATIONS` ABI (`dokan/dokan.h`) carries
 NT-native `DOKAN_FILE_INFORMATION` (`ChangeTime`, independent
 `AllocationSize`), atomic `SetFileBasicInformation`, and optional
 `SetValidDataLength` (with central `SeManageVolumePrivilege` capture in
 `dokan/create.c` and validation in `dokan/setfile.c`), `CREATE_CONTEXT`
-(`sys/public.h:207-216`) / `DOKAN_OPERATIONS::ZwCreateFile` still do not
-forward create-time `Irp->Overlay.AllocationSize`. Both `mirror`
-(`MirrorGetFileInformation`, `MirrorSetFileBasicInformation`) and `memfs`
-(`memfs_getfileInformation`, `memfs_setfilebasicinformation`) still use
+(`sys/public.h:190-199`) / `DOKAN_OPERATIONS::ZwCreateFile` still do not
+forward create-time `Irp->Overlay.AllocationSize`. While `mirror`
+(`samples/dokan_mirror/mirror_operations.c`) now queries and sets native NT
+`FileStatInformation`, `FileBasicInformation`, `FileAllocationInformation`, and
+`FileValidDataLengthInformation` directly on backing NTFS handles, `memfs`
+(`memfs_getfileInformation`, `memfs_setfilebasicinformation`) still uses
 mechanical v3 adapters that leave `DOKAN_FILE_INFORMATION::ChangeTime = 0`
 (causing `DokanResolveChangeTime` in `dokan/fileinfo.c` to fall back to
-`LastWriteTime`—note that this fallback makes any assertion checking only that
-`ChangeTime` equals or advances alongside `LastWriteTime` vacuous on `mirror`
-and `memfs`), ignore incoming `ChangeTime` in `SetFileBasicInformation`, leave
-`DOKAN_FILE_INFORMATION::AllocationSize = 0` (causing
-`DokanResolveAllocationSize` to auto-align `EndOfFile` via
-`ALIGN_ALLOCATION_SIZE`), and leave `DOKAN_OPERATIONS::SetValidDataLength`
-`NULL` (returning `STATUS_NOT_IMPLEMENTED`). In addition,
-`DokanInitializeFcb` (`sys/util/fcb.c:54-57`) still initializes
-`ValidDataLength` to `MAXLONGLONG`, `MirrorSetAllocationSize`
-(`samples/dokan_mirror/mirror.c`) ignores `AllocSize > fileSize`, and
-`DokanDispatchRead` (`sys/read.c:146`) / `DokanDispatchWrite`
+`LastWriteTime`), ignore incoming `ChangeTime` in `SetFileBasicInformation`,
+leave `DOKAN_FILE_INFORMATION::AllocationSize = 0` (causing
+`DokanResolveAllocationSize` to auto-align `EndOfFile`), and leave
+`DOKAN_OPERATIONS::SetValidDataLength` `NULL` (returning
+`STATUS_NOT_IMPLEMENTED`). In addition, `DokanInitializeFcb`
+(`sys/util/fcb.c:54-57`) still initializes `ValidDataLength` to `MAXLONGLONG`,
+and `DokanDispatchRead` (`sys/read.c:146`) / `DokanDispatchWrite`
 (`sys/write.c:75`) return `STATUS_INVALID_PARAMETER` instead of
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) on directory
 handles.
@@ -486,20 +473,15 @@ handles.
 **Covered Tests:**
 
 - `CreateOpenTest.NtCreateFileInitialAllocationSize` (`memfs`, `mirror`)
-- `DataIoTest.FileAllocationInfoPreallocateAndTruncate` (`memfs`, `mirror`)
-- `DataIoTest.FileValidDataLengthExtend` (`memfs`, `mirror`)
+- `DataIoTest.FileAllocationInfoPreallocateAndTruncate` (`memfs`)
+- `DataIoTest.FileValidDataLengthExtend` (`memfs`)
 - `DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction`
   (`memfs`, `mirror`)
-- `RenameMoveTest.RenameUpdatesFileChangeTime`
-  (`memfs`, `mirror` without `mirror_unc`)
-- `TimestampsAttrsTest.ExplicitChangeTimeRoundTripsIndependently`
-  (`memfs`, `mirror`)
+- `RenameMoveTest.RenameUpdatesFileChangeTime` (`memfs`)
+- `TimestampsAttrsTest.ExplicitChangeTimeRoundTripsIndependently` (`memfs`)
 - `TimestampsAttrsTest.MetadataChangeUpdatesChangeTimeNotLastWriteTime`
-  (`memfs`, `mirror`)
-- `TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime`
-  (`memfs`, `mirror` without `mirror_unc`)
-- `TimestampsAttrsTest.SecurityChangeUpdatesChangeTimeNotLastWriteTime`
-  (`mirror`)
+  (`memfs`)
+- `TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime` (`memfs`)
 
 ### GAP-10: `memfs` Timestamp Sentinels, Updates, and Archive Bit
 
@@ -616,13 +598,11 @@ the string terminator, and honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) without
 advancing the scan cursor when `SL_NO_CURSOR_UPDATE` (`0x10`) is set.
 
 **Observed Dokan Behavior:**
-`dokan/directory.c` (`DokanWriteDirectoryEntry`) now populates 64-bit `FileId`
-and 128-bit `FILE_ID_128` values from `DOKAN_FIND_DATA.FileIndex` (resolving
-both ID tests on `memfs`), but `samples/dokan_mirror/mirror.c`
-(`MirrorFindFiles`) still enumerates via Win32 `FindFirstFileW` /
-`FindNextFileW` and leaves `FileIndex = 0`, causing
-`NtQueryDirectoryFileIdBothDirectoryInfoReportsFileIds` and
-`NtQueryDirectoryIdFullAndIdExtdInfoClasses` to fail on `mirror`. Separately,
+`dokan/directory.c` (`DokanWriteDirectoryEntry`) and
+`samples/dokan_mirror/mirror_operations.c` (`MirrorFindFiles`, via
+`NtQueryDirectoryFile` with `FileIdExtdBothDirectoryInformation` /
+`FileIdBothDirectoryInformation`) populate 64-bit `FileId` and 128-bit
+`FILE_ID_128` values across both `memfs` and `mirror`. However,
 `DokanQueryDirectory` and `DokanCompleteDirectoryControl`
 (`sys/directory.c:121-153, 316`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
 alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`) (unconditionally advancing
@@ -633,8 +613,6 @@ whenever `initial == FALSE`.
 
 - `DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate`
   (`memfs`, `mirror`)
-- `DirEnumTest.NtQueryDirectoryFileIdBothDirectoryInfoReportsFileIds` (`mirror`)
-- `DirEnumTest.NtQueryDirectoryIdFullAndIdExtdInfoClasses` (`mirror`)
 
 ### GAP-13: File Info Queries, Change Notify, and Mount Manager
 
@@ -705,7 +683,7 @@ alternate data streams (passing on `mirror_mntmgr` and
 
 <!-- markdownlint-enable MD013 -->
 
-### GAP-14: Trailing Backslash and `mirror` Non-Verbatim Paths
+### GAP-14: Trailing Backslash on Regular Files
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
@@ -714,43 +692,22 @@ alternate data streams (passing on `mirror_mntmgr` and
 Per [Naming Files, Paths, and Namespaces][win32-naming] and
 [MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events], opening a regular file with
 a trailing backslash fails (`STATUS_OBJECT_NAME_INVALID` /
-`STATUS_NOT_A_DIRECTORY`), and `\\?\` verbatim paths bypass Win32 path
-normalization—preserving trailing dots and spaces (`...`, `foo.`, `"foo "`),
-allowing literal filenames matching DOS device names (`NUL`, `NUL.txt`), and
-supporting paths beyond `MAX_PATH` (260 characters) with components up to 255
-characters.
+`STATUS_NOT_A_DIRECTORY`).
 
 **Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c`) unconditionally strips a trailing `\`
-from `fileObject->FileName` before checking whether the object is a
-directory, allowing regular files to be opened with a trailing backslash on
-both `memfs` and `mirror`. In `samples/dokan_mirror/mirror.c`, although
-`WIN10_ENABLE_LONG_PATH` defines `DOKAN_MAX_PATH = 32768` (`:39-45`),
-`GetFilePath` concatenates a plain non-verbatim `gRootDirectory`
-(`C:\FSTMP\...`, without a `\\?\` prefix) and passes it to Win32 `CreateFile`
-/ `GetFileAttributes` / `SetFileInformationByHandle`, causing Win32 to strip
-trailing dots/spaces, redirect DOS device names (including `<device>.<ext>` on
-Windows builds `<= 21999`, i.e., `< 22000`), and reject paths exceeding
-`MAX_PATH` (including 255-character components or stream names prefixed by
-`gRootDirectory`).
+`DokanDispatchCreate` (`sys/create.c:552-557`) unconditionally strips a
+trailing `\` from `fileObject->FileName` before forwarding to userland or
+checking whether the target is a directory, allowing regular files to be opened
+or created with a trailing backslash on both `memfs` and `mirror`. (Verbatim
+long paths, 255-character components and stream names, trailing dots/spaces,
+and literal DOS device names now pass on `mirror` via verbatim NT `\??\...`
+paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
+(`mirror_path.c` / `mirror_operations.c`).)
 
 **Covered Tests:**
 
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
-- `NamingPathsTest.ExtendedLengthLongPathsOverMaxPath` (`mirror`)
-- `NamingPathsTest.LeadingSpacesLeadingDotsAndTripleDotNames` (`mirror`)
-- `NamingPathsTest.MaxComponentLength255And256Rejected` (`mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
-- `NamingPathsTest.TrailingDotsAndSpacesWin32VsVerbatim` (`mirror`)
-- `NamingPathsTest.VerbatimDosDeviceNamesWithExtensionsAreLiteralFiles`
-  (`mirror`, `os_max_build: 21999`)
-- `NamingPathsTest.VerbatimReservedDosDeviceNamesAreLiteralFiles`
-  (`mirror`, `skip_crash`)
-- `NamingPathsTest.Win32CreateDirectoryConRejectedBefore24H2` (`mirror`)
-- `NamingPathsTest.Win32DosDeviceNameWithExtensionRedirectedBefore24H2`
-  (`mirror`)
-- `NamingPathsTest.Win32NulDeviceNameNeverReachesFilesystem` (`mirror`)
-- `StreamsTest.StreamNameLengthLimit255` (`mirror`)
 
 ### GAP-15: `memfs` Case Sensitivity, Unicode Folding, and Path Checks
 
@@ -831,49 +788,29 @@ validated.
 - `RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied` (`memfs`)
 - `RenameMoveTest.RenameSameNameNoOp` (`memfs`)
 
-### GAP-17: ADS Enumeration Status and `mirror` Stream Rename
+### GAP-17: `memfs` ADS Directory Enumeration Status
 
 - **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
+- **Affected Targets:** `memfs`
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.12.29 (`FileStreamInformation`)][ms-fsa-streams],
-[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], and
+Per [MS-FSA 2.1.5.12.29 (`FileStreamInformation`)][ms-fsa-streams] and
 [File Streams][win32-file-streams], querying `FileStreamInformation` on a
 directory with no named data streams returns `STATUS_SUCCESS` with zero bytes
-written, opening `dir::$DATA` fails with `STATUS_FILE_IS_A_DIRECTORY`, and
-stream renames accept `:newname:$DATA` targets on the stream handle.
+written.
 
 **Observed Dokan Behavior:**
 For a directory with no named streams, `memfs_findstreams`
 (`samples/dokan_memfs/memfs_operations.cpp:764-766`) explicitly returns
-`STATUS_END_OF_FILE`, and `MirrorFindStreams`
-(`samples/dokan_mirror/mirror.c:1435-1441`) converts `FindFirstStreamW`'s
-`ERROR_HANDLE_EOF` to `STATUS_END_OF_FILE` (the error originates in the
-user-mode filesystem callbacks, not `dokan3.sys`). For stream renames,
-`PopulateRenameEventInformations` (`sys/fileinfo.c`) prepends the base file
-path to `:newstream:$DATA`, so `NewFileName[0]` is always `L'\\'` when
-reaching `MirrorMoveFile` (`samples/dokan_mirror/mirror.c`); its
-`NewFileName[0] != ':'` branch prepends `gRootDirectory` and passes a full
-path to `SetFileInformationByHandle(FileRenameInfo)`, which NTFS rejects. For
-`dir::$DATA`, `MirrorCreateFile` loses `STATUS_FILE_IS_A_DIRECTORY` through
-Win32 `ERROR_ACCESS_DENIED` -> `STATUS_ACCESS_DENIED`. Similarly, because
-`dokan3.sys` keys FCBs by full stream path (`sys/create.c:686`), closing a
-delete-pending base file while a named stream handle stays open drops the base
-FCB while backing NTFS keeps the file delete-pending; subsequent opens reach
-`MirrorCreateFile` (`mirror.c:453, 468`), where Win32 `CreateFileW` collapses
-`STATUS_DELETE_PENDING` into `ERROR_ACCESS_DENIED` -> `STATUS_ACCESS_DENIED`.
+`STATUS_END_OF_FILE` instead of `STATUS_SUCCESS` with zero entries. (On
+`mirror`, `MirrorFindStreams`, `MirrorCreateFile`, and `MirrorMoveFile` now use
+native `NtQueryInformationFile(FileStreamInformation)`, `NtCreateFile`, and
+same-base-file `:stream` `FileRenameInformation`, resolving all `GAP-17` tests
+on `mirror`.)
 
 **Covered Tests:**
 
-- `StreamsTest.BaseFileLegacyDeletePendingWhileNamedStreamOpen` (`mirror`)
-- `StreamsTest.DefaultStreamRenameToNamedStreamMovesData` (`mirror`)
-- `StreamsTest.InvalidStreamSyntaxAndDirectoryDataStreamRejected` (`mirror`)
-- `StreamsTest.NamedStreamRenameOntoEmptyDefaultStream` (`mirror`)
-- `StreamsTest.NtQueryFileStreamInformationSmallBufferAndDir`
-  (`memfs`, `mirror`)
-- `StreamsTest.StreamCaseOnlyRenameAndSelfRename` (`mirror`)
-- `StreamsTest.StreamRenameReplaceAndNoReplace` (`mirror`)
+- `StreamsTest.NtQueryFileStreamInformationSmallBufferAndDir` (`memfs`)
 
 ### GAP-18: `memfs` Alternate Data Stream Semantics
 
@@ -959,7 +896,7 @@ accepts stream names exceeding 255 characters without returning
 - `StreamsTest.StreamSharingModeIndependentPerStream` (`memfs`)
 - `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` (`memfs`)
 
-### GAP-19: `mirror` Privileges, Impersonation, and Owner Rights
+### GAP-19: `mirror` Caller Impersonation and Privileges
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `mirror`
@@ -967,37 +904,30 @@ accepts stream names exceeding 255 characters without returning
 **NTFS Specification (Microsoft proof):**
 Per [File Security and Access Rights][win32-file-security],
 [Privilege Constants][win32-privileges], and
-[MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing], the file
-owner implicitly holds `READ_CONTROL` and `WRITE_DAC` even under an empty
-`D:P` or deny-read DACL, `SeBackupPrivilege` / `SeRestorePrivilege` /
-`SeTakeOwnershipPrivilege` bypass matching DACL restrictions when requested,
+[MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
+`SeBackupPrivilege`, `SeRestorePrivilege`, and `SeTakeOwnershipPrivilege`
+bypass matching DACL restrictions when enabled on the caller's token,
 restricted tokens without `SeChangeNotifyPrivilege` enforce `FILE_TRAVERSE`,
-and an execute-only DACL permits `SEC_IMAGE` mapping while denying
-`FILE_READ_DATA`.
+and low-integrity callers are denied write-up access to unlabeled files.
 
 **Observed Dokan Behavior:**
-In `samples/dokan_mirror/mirror.c`, `MirrorCreateFile` forwards opens through
-Win32 `CreateFile`, which implicitly adds `FILE_READ_ATTRIBUTES | SYNCHRONIZE`
-and causes owner-implicit `READ_CONTROL`/`WRITE_DAC` opens on empty or
-deny-read DACLs to fail with `ERROR_ACCESS_DENIED`. `wmain` enables only
-`SE_SECURITY_NAME` (`AddSeSecurityNamePrivilege`), never propagating caller
-`SeBackupPrivilege`, `SeRestorePrivilege`, or `SeTakeOwnershipPrivilege`. By
-default (`samples/mirror_test.ps1`), `mirror.exe` also runs without `/p`
-caller impersonation (`mirror.c:1522, 1632-1634`), bypassing restricted-token
-`FILE_TRAVERSE` and low-integrity `NO_WRITE_UP` checks. On execute-only files, `MirrorReadFile` fails backing reads (or reopens with
-`GENERIC_READ`), causing `NtCreateSection(SEC_IMAGE)` to fail with
-`STATUS_INVALID_FILE_FOR_SECTION`.
+Although `samples/dokan_mirror/` (`mirror_operations.c` / `mirror_io.c`) now
+passes `DesiredAccess` verbatim to `NtCreateFile`, queries/sets security
+descriptors directly via `NtQuerySecurityObject`/`NtSetSecurityObject`, and
+handles execute-only `SEC_IMAGE` paging reads via a scoped `SE_BACKUP_NAME`
+thread token (resolving owner-implicit `READ_CONTROL`/`WRITE_DAC` and
+execute-only image mapping), `mirror.exe` still runs without `/p` caller
+impersonation by default (`samples/mirror_test.ps1`), bypassing
+restricted-token `FILE_TRAVERSE` and low-integrity `NO_WRITE_UP` checks, and
+does not propagate caller `SeBackupPrivilege`, `SeRestorePrivilege`, or
+`SeTakeOwnershipPrivilege` when opening backing NTFS handles.
 
 **Covered Tests:**
 
 - `CreateOpenTest.BackupPrivilegeBypassesDenyDacl` (`mirror`)
 - `CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl` (`mirror`)
 - `SecurityAclTest.DirectoryTraverseAccessEnforcement` (`mirror`)
-- `SecurityAclTest.FileExecuteOnlyAllowsImageMappingDeniesReadData` (`mirror`)
 - `SecurityAclTest.LowIntegrityCallerDeniedWriteUpToUnlabeledFile` (`mirror`)
-- `SecurityAclTest.NullDaclGrantsAllVsEmptyDaclDeniesAll` (`mirror`)
-- `SecurityAclTest.OwnerImplicitReadControlAndWriteDac` (`mirror`)
-- `SecurityAclTest.OwnerRestoresDaclUnderDenyReadAce` (`mirror`)
 - `SecurityAclTest.TakeOwnershipWithPrivilegeAndWriteOwner` (`mirror`)
 
 ### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
@@ -1095,21 +1025,24 @@ Windows 10 1809+) and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 **Observed Dokan Behavior:**
 `DokanDispatchSetInformation` (`sys/fileinfo.c`) and
 `DokanSetDispositionInformation` (`dokan/setfile.c`) ignore
-`POSIX_SEMANTICS` and `ON_CLOSE` on `FileDispositionInformationEx`. While
-`DokanSetDispositionInformation` honors
-`FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` to bypass its central read-only
-guard (fixing `memfs`), `MirrorSetFileDisposition` (`MirrorDeleteFileHelper` in
-`samples/dokan_mirror/mirror.c`) still calls Win32 `FileDispositionInfo`
-without `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`. On Windows 11 24H2+
-(build `>= 26100`), `DeleteFileW` uses POSIX unlink on data-mapped files, which
-therefore fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
-Likewise, although `DokanSetRenameInformation` (`dokan/setfile.c`) now forwards
+`POSIX_SEMANTICS` and `ON_CLOSE` on `FileDispositionInformationEx`. Both
+`DokanSetDispositionInformation` and `MirrorSetFileDisposition`
+(`samples/dokan_mirror/mirror_operations.c`, via
+`FileDispositionInformationEx`) now honor
+`FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` (resolving
+`DispositionInfoExIgnoreReadOnly` on both `memfs` and `mirror`), but on Windows
+11 24H2+ (build `>= 26100`), `DeleteFileW` uses POSIX unlink on data-mapped
+files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
+Likewise, although `DokanSetRenameInformation` (`dokan/setfile.c`) forwards
 `RenameFlags` to `DOKAN_OPERATIONS::MoveFile`, `PopulateRenameEventInformations`
 (`sys/fileinfo.c`) copies only the 1-byte low-byte flags without POSIX/extended
-kernel rename handling, and `mirror` / `memfs` still inspect only
-`FILE_RENAME_REPLACE_IF_EXISTS` (and on `memfs`, `fs_filenodes::move` also
-fails the pre-check by allowing non-POSIX overwrite of an open data-mapped
-target, per `GAP-16`).
+kernel rename handling, and `MirrorMoveFile` intentionally stays on legacy
+`FileRenameInformation` (class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only
+until `GAP-30` is fixed (`sys/fileinfo.c:864-868` omits `DokanVCBLockRW` on
+`FileRenameInformationEx` before `DokanRenameFcb`, racing
+`FcbGarbageCollectorThread` at `sys/util/fcb.c:407-429`). On `memfs`,
+`fs_filenodes::move` also fails the pre-check by allowing non-POSIX overwrite
+of an open data-mapped target (per `GAP-16`).
 
 **Covered Tests:**
 
@@ -1117,7 +1050,6 @@ target, per `GAP-16`).
   (`memfs`, `mirror`)
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExDeleteOnCloseFlag` (`memfs`, `mirror`)
-- `DeleteTest.DispositionInfoExIgnoreReadOnly` (`mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
 - `RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget` (`memfs`, `mirror`)
@@ -1149,13 +1081,14 @@ in Win32 `FindFirstFileW` (`WIN32_FIND_DATAW::dwReserved0`),
 `STATUS_NOT_A_REPARSE_POINT` for `FSCTL_GET_REPARSE_POINT` and returns
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) for
 `FSCTL_SET_REPARSE_POINT` and `FSCTL_DELETE_REPARSE_POINT`. While
-`DokanFillFileAttributeTagInfo` (`dokan/fileinfo.c`) and
-`DokanWriteDirectoryEntry` (`dokan/directory.c`) now forward
-`DOKAN_FILE_INFORMATION::ReparseTag` and `DOKAN_FIND_DATA::ReparseTag` to
-`FileAttributeTagInformation` and `FileIdExtd*` directory queries, `mirror` and
-`memfs` still leave `ReparseTag = 0`, `DokanWriteDirectoryEntry` leaves
-`EaSize` zero-initialized (used by Win32 `FindFirstFileW` to populate
-`dwReserved0`), and `sys/create.c` has no `STATUS_REPARSE` dispatch path.
+`DokanFillFileAttributeTagInfo` (`dokan/fileinfo.c`),
+`DokanWriteDirectoryEntry` (`dokan/directory.c`), and
+`samples/dokan_mirror/mirror_operations.c` populate and forward
+`DOKAN_FILE_INFORMATION::ReparseTag` and `DOKAN_FIND_DATA::ReparseTag` for
+`FileAttributeTagInformation` and `FileIdExtd*` directory queries, `memfs`
+still leaves `ReparseTag = 0`, `DokanWriteDirectoryEntry` leaves `EaSize`
+zero-initialized (used by Win32 `FindFirstFileW` to populate `dwReserved0`),
+and `sys/create.c` has no `STATUS_REPARSE` dispatch path.
 
 **Covered Tests:**
 
@@ -1310,7 +1243,7 @@ children (unless `FILE_NO_COMPRESSION` is specified), updates
 `FileCompressionInformation`.
 
 **Observed Dokan Behavior:**
-`DokanVolumeUserFsRequest` (`sys/fscontrol.c`) rejects
+`DokanVolumeUserFsRequest` (`sys/fscontrol.c:413`) rejects
 `FSCTL_SET_COMPRESSION` and `FSCTL_GET_COMPRESSION` with
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`), and
 `DokanEndDispatchGetFileInformation` (`dokan/fileinfo.c`) returns
@@ -1421,11 +1354,10 @@ advertising accurate NTFS capability flags.
 queries, `memfs_getvolumeinformation`
 (`samples/dokan_memfs/memfs_operations.cpp`) omits persistent ACL, sparse,
 reparse, hard-link, and EA flags, while `MirrorGetVolumeInformation`
-(`samples/dokan_mirror/mirror.c:1304-1308`) sets `FILE_PERSISTENT_ACLS |
-FILE_NAMED_STREAMS | FILE_UNICODE_ON_DISK | FILE_SUPPORTS_REMOTE_STORAGE` but
-omits sparse, reparse, hard-link, EA, and `FILE_CASE_PRESERVED_NAMES` (and
-passing `/b` overwrites those flags with only
-`FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES`).
+(`samples/dokan_mirror/mirror_operations.c`) sets `FILE_CASE_PRESERVED_NAMES |
+FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS | FILE_UNICODE_ON_DISK |
+FILE_SUPPORTS_REMOTE_STORAGE` (and ORs `FILE_CASE_SENSITIVE_SEARCH` when `/b`
+is passed) but omits sparse, reparse, hard-link, and EA flags.
 
 **Covered Tests:**
 
