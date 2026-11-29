@@ -39,8 +39,8 @@ THE SOFTWARE.
  * the NTFS backend with compile-time C_ASSERT layout checks.
  *
  * Developers implementing a non-NTFS backend (database, cloud store, archive)
- * do not need this header, mirror_path.*, or mirror_io.*; include only
- * <dokan/dokan.h> in your own entry point and callback module.
+ * do not need this header, mirror_path.*, mirror_security.*, or mirror_io.*;
+ * include only <dokan/dokan.h> in your own entry point and callback module.
  */
 
 #ifndef MIRROR_NT_H_
@@ -54,7 +54,11 @@ THE SOFTWARE.
 #include <stddef.h>
 #include <stdint.h>
 
-// Kernel-only oplock and NT create constants from WDK <wdm.h> / <ntifs.h>.
+// Kernel-only oplock, object-attribute, and NT create constants from WDK
+// <wdm.h> / <ntifs.h>.
+#ifndef OBJ_IGNORE_IMPERSONATED_DEVICEMAP
+#define OBJ_IGNORE_IMPERSONATED_DEVICEMAP 0x00000800L
+#endif
 #ifndef FILE_COMPLETE_IF_OPLOCKED
 #define FILE_COMPLETE_IF_OPLOCKED 0x00000100
 #endif
@@ -74,6 +78,7 @@ THE SOFTWARE.
 // [MS-FSCC] Section 2.4 FileInformationClass values.
 #define MIRROR_FILE_BASIC_INFORMATION 4
 #define MIRROR_FILE_STANDARD_INFORMATION 5
+#define MIRROR_FILE_ACCESS_INFORMATION 8
 #define MIRROR_FILE_RENAME_INFORMATION 10
 #define MIRROR_FILE_NAMES_INFORMATION 12
 #define MIRROR_FILE_DISPOSITION_INFORMATION 13
@@ -84,6 +89,7 @@ THE SOFTWARE.
 #define MIRROR_FILE_ATTRIBUTE_TAG_INFORMATION 35
 #define MIRROR_FILE_ID_BOTH_DIR_INFORMATION 37
 #define MIRROR_FILE_VALID_DATA_LENGTH_INFORMATION 39
+#define MIRROR_FILE_ID_INFORMATION 59
 #define MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION 63
 #define MIRROR_FILE_DISPOSITION_INFORMATION_EX 64
 #define MIRROR_FILE_STAT_INFORMATION 68
@@ -149,6 +155,11 @@ typedef struct _MIRROR_NT_FILE_ATTRIBUTE_TAG_INFORMATION {
   ULONG FileAttributes;
   ULONG ReparseTag;
 } MIRROR_NT_FILE_ATTRIBUTE_TAG_INFORMATION;
+
+typedef struct _MIRROR_NT_FILE_ID_INFORMATION {
+  ULONGLONG VolumeSerialNumber;
+  FILE_ID_128 FileId;
+} MIRROR_NT_FILE_ID_INFORMATION, *PMIRROR_NT_FILE_ID_INFORMATION;
 
 typedef struct _MIRROR_NT_FILE_STAT_INFORMATION {
   LARGE_INTEGER FileId;
@@ -249,9 +260,12 @@ typedef struct _MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION {
 // 64-bit Windows targets.
 C_ASSERT(sizeof(MIRROR_NT_FILE_BASIC_INFORMATION) == 40);
 C_ASSERT(sizeof(MIRROR_NT_FILE_STANDARD_INFORMATION) == 24);
+C_ASSERT(sizeof(MIRROR_NT_FILE_ACCESS_INFORMATION) == 4);
 C_ASSERT(FIELD_OFFSET(MIRROR_NT_FILE_ALL_INFORMATION, NameInformation) == 96);
 C_ASSERT(sizeof(MIRROR_NT_FILE_ALL_INFORMATION) == 104);
 C_ASSERT(sizeof(MIRROR_NT_FILE_ATTRIBUTE_TAG_INFORMATION) == 8);
+C_ASSERT(FIELD_OFFSET(MIRROR_NT_FILE_ID_INFORMATION, FileId) == 8);
+C_ASSERT(sizeof(MIRROR_NT_FILE_ID_INFORMATION) == 24);
 C_ASSERT(sizeof(MIRROR_NT_FILE_STAT_INFORMATION) == 72);
 C_ASSERT(sizeof(MIRROR_NT_FILE_ALLOCATION_INFORMATION) == 8);
 C_ASSERT(sizeof(MIRROR_NT_FILE_END_OF_FILE_INFORMATION) == 8);

@@ -27,6 +27,9 @@
     <ClCompile Include="mirror_path.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="mirror_security.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="mirror.h">
@@ -42,6 +45,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="mirror_path.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mirror_security.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

@@ -32,10 +32,11 @@ THE SOFTWARE.
  * Layer: Dokan entry point and shared mount configuration.
  *
  * Parses command-line options, initializes DOKAN_OPTIONS, enables optional
- * process privileges (SE_SECURITY_NAME for SACL operations and
- * SE_MANAGE_VOLUME_NAME for FileValidDataLengthInformation), registers the
- * console Ctrl+C unmount handler, and drives DokanInit / DokanMain /
- * DokanShutdown. All filesystem callbacks live in mirror_operations.c.
+ * process privileges (SE_SECURITY_NAME for SACL operations,
+ * SE_MANAGE_VOLUME_NAME for FileValidDataLengthInformation, and
+ * SE_IMPERSONATE_NAME when /p is enabled), registers the console Ctrl+C unmount
+ * handler, and drives DokanInit / DokanMain / DokanShutdown. All filesystem
+ * callbacks live in mirror_operations.c.
  */
 
 #include "mirror.h"
@@ -116,7 +117,7 @@ void MirrorPrintUserName(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
   }
 
   handle = DokanOpenRequestorToken(DokanFileInfo);
-  if (handle == INVALID_HANDLE_VALUE) {
+  if (handle == NULL || handle == INVALID_HANDLE_VALUE) {
     MirrorDbgPrint(L"  DokanOpenRequestorToken failed\n");
     return;
   }
@@ -224,7 +225,7 @@ static void ShowUsage(void) {
           "  /o (use mount manager)\t\t\t Register device to Windows mount manager.\n\t\t\t\t\t\t This enables advanced Windows features like recycle bin and more...\n"
           "  /c (mount for current session only)\t\t Device only visible for current user session.\n"
           "  /n (Network drive with UNC name ex. \\myfs\\fs1) Show device as network device with a UNC name.\n"
-          "  /p (Impersonate Caller User)\t\t\t Impersonate Caller User when getting the handle in CreateFile for operations.\n\t\t\t\t\t\t This option requires administrator right to work properly.\n"
+          "  /p (Impersonate Caller User)\t\t\t Impersonate Caller User (fail-closed) for CreateFile, MoveFile, SetFileSecurity, GetFileInformation, and transient opens.\n\t\t\t\t\t\t This option requires administrator rights to work properly.\n"
           "  /a Allocation unit size (ex. /a 512)\t\t Allocation Unit Size of the volume. This will behave on the disk file size.\n"
           "  /k Sector size (ex. /k 512)\t\t\t Sector Size of the volume. This will behave on the disk file size.\n"
           "  /f User mode Lock\t\t\t\t Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it.\n"
@@ -462,6 +463,9 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
         L"it\n");
   }
   (void)AddProcessPrivilege(SE_MANAGE_VOLUME_NAME);
+  if (g_ImpersonateCallerUser) {
+    (void)AddProcessPrivilege(SE_IMPERSONATE_NAME);
+  }
 
   if (g_ImpersonateCallerUser && !g_HasSeSecurityPrivilege) {
     fwprintf(

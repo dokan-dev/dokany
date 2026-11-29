@@ -32,10 +32,11 @@ THE SOFTWARE.
  * Layer: Dokan callback contracts.
  *
  * Implements every DOKAN_OPERATIONS callback by forwarding each Windows I/O
- * request to the backing NTFS helpers in mirror_path.c and mirror_io.c. Each
- * callback documents the Windows / Dokan v3.0 contract it fulfills so
- * developers building custom backends (databases, cloud stores, archives) can
- * see what invariants Dokan expects independently of the NTFS storage layer.
+ * request to the backing NTFS helpers in mirror_path.c, mirror_security.c, and
+ * mirror_io.c. Each callback documents the Windows / Dokan v3.0 contract it
+ * fulfills so developers building custom backends (databases, cloud stores,
+ * archives) can see what invariants Dokan expects independently of the NTFS
+ * storage layer.
  */
 
 #include "mirror_operations.h"
@@ -88,43 +89,63 @@ static NTSTATUS MirrorCreateBackingHandle(
     _In_ POBJECT_ATTRIBUTES ObjectAttributes, _In_ ACCESS_MASK BackingAccess,
     _In_ ULONG FileAttributes, _In_ ULONG ShareAccess,
     _In_ ULONG BackingDisposition, _In_ ULONG BackingOptions,
-    _In_ PDOKAN_FILE_INFO DokanFileInfo, _Out_ PHANDLE OutHandle,
+    _In_opt_ HANDLE OpenerToken, _Out_ PHANDLE OutHandle,
     _Out_ PIO_STATUS_BLOCK OutIosb) {
   *OutHandle = INVALID_HANDLE_VALUE;
   ZeroMemory(OutIosb, sizeof(*OutIosb));
 
-  HANDLE userTokenHandle = INVALID_HANDLE_VALUE;
-  BOOL impersonated = FALSE;
-  if (g_ImpersonateCallerUser) {
-    userTokenHandle = DokanOpenRequestorToken(DokanFileInfo);
-    if (userTokenHandle == NULL || userTokenHandle == INVALID_HANDLE_VALUE) {
-      MirrorDbgPrint(L"  DokanOpenRequestorToken failed\n");
-    } else if (!ImpersonateLoggedOnUser(userTokenHandle)) {
-      MirrorDbgPrint(L"\tImpersonateLoggedOnUser failed: %lu\n",
-                     GetLastError());
-    } else {
-      impersonated = TRUE;
-    }
+  MIRROR_IMPERSONATION imp;
+  NTSTATUS status = MirrorBeginImpersonation(OpenerToken, &imp);
+  if (!NT_SUCCESS(status)) {
+    return status;
   }
 
   HANDLE handle = INVALID_HANDLE_VALUE;
-  NTSTATUS status = NtCreateFile(&handle, BackingAccess, ObjectAttributes,
-                                 OutIosb, NULL, FileAttributes, ShareAccess,
-                                 BackingDisposition, BackingOptions, NULL, 0);
+  status = NtCreateFile(&handle, BackingAccess, ObjectAttributes, OutIosb, NULL,
+                        FileAttributes, ShareAccess, BackingDisposition,
+                        BackingOptions, NULL, 0);
+  MirrorEndImpersonation(&imp);
 
-  if (impersonated) {
-    if (!RevertToSelf()) {
-      MirrorDbgPrint(L"\tRevertToSelf failed: %lu\n", GetLastError());
-    }
-  }
-  if (userTokenHandle != NULL && userTokenHandle != INVALID_HANDLE_VALUE) {
-    CloseHandle(userTokenHandle);
-  }
-
-  if (NT_SUCCESS(status)) {
+  if (NT_SUCCESS(status) && MirrorIsValidHandle(handle)) {
     *OutHandle = handle;
+  } else if (NT_SUCCESS(status)) {
+    status = STATUS_INVALID_HANDLE;
   }
   return status;
+}
+
+static BOOL MirrorDetermineIsDirectory(_In_ HANDLE Handle,
+                                       _In_ LPCWSTR FileName,
+                                       _In_opt_ HANDLE OpenerToken,
+                                       _In_ ULONG CreateOptions,
+                                       _In_ PDOKAN_FILE_INFO DokanFileInfo) {
+  if ((CreateOptions & FILE_DIRECTORY_FILE) != 0) {
+    return TRUE;
+  }
+  if ((CreateOptions & FILE_NON_DIRECTORY_FILE) != 0) {
+    return FALSE;
+  }
+
+  IO_STATUS_BLOCK iosb;
+  MIRROR_NT_FILE_STANDARD_INFORMATION stdInfo;
+  ZeroMemory(&stdInfo, sizeof(stdInfo));
+  NTSTATUS status =
+      MirrorNtQueryInformationFile(Handle, &iosb, &stdInfo, sizeof(stdInfo),
+                                   MIRROR_FILE_STANDARD_INFORMATION);
+  if (status == STATUS_ACCESS_DENIED) {
+    HANDLE transient = INVALID_HANDLE_VALUE;
+    status = MirrorOpenTransientAttrHandle(FileName, OpenerToken, &transient);
+    if (NT_SUCCESS(status)) {
+      status = MirrorNtQueryInformationFile(transient, &iosb, &stdInfo,
+                                            sizeof(stdInfo),
+                                            MIRROR_FILE_STANDARD_INFORMATION);
+      NtClose(transient);
+    }
+  }
+  if (NT_SUCCESS(status)) {
+    return stdInfo.Directory != 0;
+  }
+  return DokanFileInfo->IsDirectory != 0;
 }
 
 // Dokan contract (ZwCreateFile):
@@ -185,15 +206,13 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
     downgradedOpenIfReadOnly = TRUE;
   }
 
-  // dokan3.sys keys FCBs by mount-wide DOKAN_OPTION_CASE_SENSITIVE, so mirror
-  // follows g_CaseSensitive instead of per-create DokanFileInfo->CaseSensitive.
   PSECURITY_DESCRIPTOR sd = NULL;
   if (SecurityContext != NULL) {
     sd = SecurityContext->AccessState.SecurityDescriptor;
   }
   OBJECT_ATTRIBUTES oa;
-  InitializeObjectAttributes(
-      &oa, &ntPath.Us, g_CaseSensitive ? 0 : OBJ_CASE_INSENSITIVE, NULL, sd);
+  InitializeObjectAttributes(&oa, &ntPath.Us, MirrorGetObjectAttributesFlags(),
+                             NULL, sd);
 
   // Strip kernel-only oplock flags and defer FILE_DELETE_ON_CLOSE to
   // MirrorCleanup so closing the backing handle aligns with Dokan's
@@ -221,54 +240,64 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
     backingAccess &= ~(ACCESS_MASK)FILE_APPEND_DATA;
   }
 
-  IO_STATUS_BLOCK iosb;
+  HANDLE openerToken = INVALID_HANDLE_VALUE;
   HANDLE handle = INVALID_HANDLE_VALUE;
+  if (g_ImpersonateCallerUser) {
+    openerToken = DokanOpenRequestorToken(DokanFileInfo);
+    if (!MirrorIsValidHandle(openerToken)) {
+      MirrorDbgPrint(L"\tDokanOpenRequestorToken failed: %lu\n\n",
+                     GetLastError());
+      status = STATUS_ACCESS_DENIED;
+      goto fail;
+    }
+  }
+
+  IO_STATUS_BLOCK iosb;
   status = MirrorCreateBackingHandle(
       &oa, backingAccess, FileAttributes, ShareAccess, backingDisposition,
-      backingOptions, DokanFileInfo, &handle, &iosb);
+      backingOptions, openerToken, &handle, &iosb);
   if (!NT_SUCCESS(status)) {
     if (downgradedOpenIfReadOnly && status == STATUS_OBJECT_NAME_NOT_FOUND) {
       status = STATUS_CANNOT_DELETE;
     }
     MirrorDbgPrint(L"\tNtCreateFile error = 0x%08lx\n\n",
                    (unsigned long)status);
-    MirrorFreeNtPath(&ntPath);
-    return status;
+    goto fail;
   }
+
+  // Capture backing volume serial + 128-bit file ID and actual NTFS-granted
+  // rights immediately on the opened handle so PagingIo write/EOF-clamp
+  // verification, execute-only SEC_IMAGE backup reads, and FILE_DELETE_ON_CLOSE
+  // checks use real NTFS identity and grants.
+  MIRROR_NT_FILE_ID_INFORMATION fileIdentity;
+  BOOL hasFileIdentity =
+      NT_SUCCESS(MirrorQueryFileIdentity(handle, &fileIdentity));
+  ACCESS_MASK grantedAccess = 0;
+  BOOL hasGrantedAccess =
+      NT_SUCCESS(MirrorQueryGrantedAccess(handle, &grantedAccess));
 
   // Reject FILE_DELETE_ON_CLOSE when opening a pre-existing read-only object
-  // (closing the handle untouched without modifying its disposition).
+  // (closing the handle untouched without modifying its disposition). Fail
+  // closed if attributes cannot be verified so a READONLY file can never slip
+  // into MirrorCleanup's FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE path.
   if (deleteOnClose && iosb.Information != FILE_CREATED) {
     MIRROR_NT_FILE_BASIC_INFORMATION basicInfo;
-    NTSTATUS attrStatus = MirrorQueryInfoWithFallback(
-        handle, FileName, MIRROR_FILE_BASIC_INFORMATION, &basicInfo,
-        sizeof(basicInfo));
-    if (NT_SUCCESS(attrStatus) &&
+    NTSTATUS attrStatus = MirrorQueryBasicInfoVerified(
+        handle, FileName, openerToken, backingOptions,
+        hasFileIdentity ? &fileIdentity : NULL, &basicInfo);
+    if (!NT_SUCCESS(attrStatus) ||
         (basicInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
       MirrorDbgPrint(
-          L"\tCannot open READONLY file with FILE_DELETE_ON_CLOSE\n\n");
-      NtClose(handle);
-      MirrorFreeNtPath(&ntPath);
-      return STATUS_CANNOT_DELETE;
+          L"\tRejecting FILE_DELETE_ON_CLOSE (attrStatus=0x%08lx, "
+          L"attrs=0x%lx)\n\n",
+          (unsigned long)attrStatus, basicInfo.FileAttributes);
+      status = STATUS_CANNOT_DELETE;
+      goto fail;
     }
   }
 
-  BOOL isDirectory = FALSE;
-  if ((CreateOptions & FILE_DIRECTORY_FILE) != 0) {
-    isDirectory = TRUE;
-  } else if ((CreateOptions & FILE_NON_DIRECTORY_FILE) != 0) {
-    isDirectory = FALSE;
-  } else {
-    MIRROR_NT_FILE_STANDARD_INFORMATION stdInfo;
-    NTSTATUS stdStatus = MirrorQueryInfoWithFallback(
-        handle, FileName, MIRROR_FILE_STANDARD_INFORMATION, &stdInfo,
-        sizeof(stdInfo));
-    if (NT_SUCCESS(stdStatus)) {
-      isDirectory = stdInfo.Directory != 0;
-    } else {
-      isDirectory = DokanFileInfo->IsDirectory != 0;
-    }
-  }
+  BOOL isDirectory = MirrorDetermineIsDirectory(handle, FileName, openerToken,
+                                                CreateOptions, DokanFileInfo);
 
   PMIRROR_HANDLE_CONTEXT ctx =
       (PMIRROR_HANDLE_CONTEXT)malloc(sizeof(MIRROR_HANDLE_CONTEXT));
@@ -282,20 +311,27 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
                        (unsigned long)dispStatus);
       }
     }
-    NtClose(handle);
-    MirrorFreeNtPath(&ntPath);
-    return STATUS_INSUFFICIENT_RESOURCES;
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    goto fail;
   }
 
   ZeroMemory(ctx, sizeof(*ctx));
   InitializeSRWLock(&ctx->HandleLock);
   ctx->Handle = handle;
+  ctx->OpenerToken = openerToken;
+  ctx->HasFileIdentity = hasFileIdentity;
+  ctx->FileIdentity = fileIdentity;
   ctx->IsDirectory = isDirectory;
   ctx->Synchronous = synchronous;
   ctx->NoBuffering = (CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) != 0;
-  ctx->ExecuteOnly = (DesiredAccess & FILE_EXECUTE) != 0 &&
-                     (DesiredAccess & (FILE_READ_DATA | GENERIC_READ |
-                                       GENERIC_ALL | MAXIMUM_ALLOWED)) == 0;
+  if (hasGrantedAccess) {
+    ctx->ExecuteOnly = (grantedAccess & FILE_EXECUTE) != 0 &&
+                       (grantedAccess & FILE_READ_DATA) == 0;
+  } else {
+    ctx->ExecuteOnly = (DesiredAccess & FILE_EXECUTE) != 0 &&
+                       (DesiredAccess & (FILE_READ_DATA | GENERIC_READ |
+                                         GENERIC_ALL | MAXIMUM_ALLOWED)) == 0;
+  }
   ctx->DeleteOnClose = deleteOnClose;
 
   DokanFileInfo->IsDirectory = (UCHAR)(isDirectory != FALSE);
@@ -315,14 +351,24 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
 
   MirrorFreeNtPath(&ntPath);
   return status;
+
+fail:
+  if (MirrorIsValidHandle(handle)) {
+    NtClose(handle);
+  }
+  if (MirrorIsValidHandle(openerToken)) {
+    CloseHandle(openerToken);
+  }
+  MirrorFreeNtPath(&ntPath);
+  return status;
 }
 
 // Dokan contract (Cleanup - IRP_MJ_CLEANUP):
 // Invoked when the last user-mode handle for a FileObject closes. Release
 // backing share locks synchronously here (closing ctx->Handle under exclusive
 // HandleLock), and apply deferred FILE_DELETE_ON_CLOSE before closing, but keep
-// DokanFileInfo->Context alive until CloseFile because memory-mapped sections
-// can still issue PagingIo after Cleanup.
+// DokanFileInfo->Context and ctx->OpenerToken alive until CloseFile because
+// memory-mapped sections can still issue PagingIo after Cleanup.
 static void DOKAN_CALLBACK MirrorCleanup(LPCWSTR FileName,
                                          PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
@@ -359,7 +405,8 @@ static void DOKAN_CALLBACK MirrorCleanup(LPCWSTR FileName,
 
 // Dokan contract (CloseFile - IRP_MJ_CLOSE):
 // Invoked once the kernel drops the final FileObject reference (after all
-// cached/mapped paging I/O has drained). Free DokanFileInfo->Context here.
+// cached/mapped paging I/O has drained). Close ctx->OpenerToken and free
+// DokanFileInfo->Context here.
 static void DOKAN_CALLBACK MirrorCloseFile(LPCWSTR FileName,
                                            PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
@@ -369,6 +416,10 @@ static void DOKAN_CALLBACK MirrorCloseFile(LPCWSTR FileName,
       MirrorDbgPrint(L"\terror : handle was not closed in Cleanup\n\n");
       NtClose(ctx->Handle);
       ctx->Handle = INVALID_HANDLE_VALUE;
+    }
+    if (MirrorIsValidHandle(ctx->OpenerToken)) {
+      CloseHandle(ctx->OpenerToken);
+      ctx->OpenerToken = INVALID_HANDLE_VALUE;
     }
     free(ctx);
     DokanFileInfo->Context = 0;
@@ -439,33 +490,29 @@ static NTSTATUS DOKAN_CALLBACK MirrorReadFile(LPCWSTR FileName, LPVOID Buffer,
   }
 
   // Transient fallback for post-cleanup handles, execute-only SEC_IMAGE paging
-  // reads, or live paging reads denied on the caller's handle. Try a plain
-  // FILE_READ_DATA open first so unelevated image loads succeed without token
-  // work, escalating to a scoped SE_BACKUP_NAME token only on paging
-  // STATUS_ACCESS_DENIED.
+  // reads, or live paging reads denied on the caller's handle. Every fallback
+  // opens under ctx->OpenerToken under /p; PagingIo escalates to a scoped
+  // FileIdInformation-verified SE_BACKUP_NAME open strictly for execute-only
+  // SEC_IMAGE reads denied on the plain open.
   HANDLE transientHandle = INVALID_HANDLE_VALUE;
-  NTSTATUS openStatus = MirrorOpenTransientNtHandle(
-      FileName, FILE_READ_DATA | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
-  if (isPaging && openStatus == STATUS_ACCESS_DENIED) {
-    HANDLE backupHandle = INVALID_HANDLE_VALUE;
-    NTSTATUS backupStatus =
-        MirrorOpenTransientBackupReadHandle(FileName, &backupHandle);
-    if (NT_SUCCESS(backupStatus) && MirrorIsValidHandle(backupHandle)) {
-      transientHandle = backupHandle;
-      openStatus = STATUS_SUCCESS;
-    }
+  NTSTATUS openStatus;
+  if (isPaging) {
+    openStatus =
+        MirrorOpenTransientPagingReadHandle(FileName, ctx, &transientHandle);
+  } else {
+    openStatus = MirrorOpenTransientNtHandle(
+        FileName, MirrorGetOpenerToken(ctx), FILE_READ_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
   }
-  if (!NT_SUCCESS(openStatus) || !MirrorIsValidHandle(transientHandle)) {
-    status = NT_SUCCESS(openStatus) ? STATUS_ACCESS_DENIED : openStatus;
+  if (!NT_SUCCESS(openStatus)) {
     MirrorDbgPrint(L"\ttransient read open failed: 0x%08lx\n\n",
-                   (unsigned long)status);
-    return status;
+                   (unsigned long)openStatus);
+    return openStatus;
   }
 
-  status = MirrorReadHandle(transientHandle, TRUE, Buffer, BufferLength,
-                            ReadLength, Offset);
+  status = MirrorReadHandle(transientHandle, /*Synchronous=*/TRUE, Buffer,
+                            BufferLength, ReadLength, Offset);
   NtClose(transientHandle);
 
 done:
@@ -510,7 +557,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorWriteFile(LPCWSTR FileName, LPCVOID Buffer,
       return STATUS_INVALID_PARAMETER;
     }
     MIRROR_NT_FILE_STANDARD_INFORMATION stdInfo;
-    status = MirrorQueryStandardInfoForContext(ctx, FileName, &stdInfo);
+    status = MirrorQueryStandardInfoForContext(ctx, FileName, /*IsPaging=*/TRUE,
+                                               &stdInfo);
     if (!NT_SUCCESS(status)) {
       MirrorDbgPrint(L"\tcannot query file size for paging write: 0x%08lx\n\n",
                      (unsigned long)status);
@@ -541,8 +589,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorWriteFile(LPCWSTR FileName, LPCVOID Buffer,
         ((UINT64)Offset % (UINT64)align) != 0) {
       BOOL opened = FALSE;
       NTSTATUS transientStatus = MirrorRunTransientWrite(
-          FileName, Buffer, NumberOfBytesToWrite, NumberOfBytesWritten, Offset,
-          writeToEof, &opened);
+          FileName, ctx, /*IsPaging=*/TRUE, Buffer, NumberOfBytesToWrite,
+          NumberOfBytesWritten, Offset, writeToEof, &opened);
       if (opened) {
         status = transientStatus;
         goto done;
@@ -585,8 +633,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorWriteFile(LPCWSTR FileName, LPCVOID Buffer,
   {
     BOOL opened = FALSE;
     NTSTATUS transientStatus = MirrorRunTransientWrite(
-        FileName, Buffer, NumberOfBytesToWrite, NumberOfBytesWritten, Offset,
-        writeToEof, &opened);
+        FileName, ctx, isPaging, Buffer, NumberOfBytesToWrite,
+        NumberOfBytesWritten, Offset, writeToEof, &opened);
     if (opened || !triedLive) {
       status = transientStatus;
     }
@@ -721,18 +769,31 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     LPCWSTR FileName, PDOKAN_FILE_INFORMATION HandleFileInformation,
     PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
+  HANDLE openerToken = MirrorGetOpenerToken(ctx);
   NTSTATUS status = STATUS_INVALID_HANDLE;
   BOOL triedLive = FALSE;
 
   MirrorDbgPrint(L"GetFileInfo : %ls\n", FileName);
 
+  // Impersonate the caller around FileStatInformation (outside HandleLock) so
+  // NTFS computes EffectiveAccess against the caller's token under /p.
   if (ctx != NULL) {
+    MIRROR_IMPERSONATION imp;
+    status = MirrorBeginImpersonation(openerToken, &imp);
+    if (!NT_SUCCESS(status)) {
+      MirrorDbgPrint(L"\tGetFileInfo impersonation error = 0x%08lx\n\n",
+                     (unsigned long)status);
+      return status;
+    }
+
+    status = STATUS_INVALID_HANDLE;
     AcquireSRWLockShared(&ctx->HandleLock);
     if (MirrorIsValidHandle(ctx->Handle)) {
       status = MirrorQueryFileInfoOnHandle(ctx->Handle, HandleFileInformation);
       triedLive = TRUE;
     }
     ReleaseSRWLockShared(&ctx->HandleLock);
+    MirrorEndImpersonation(&imp);
 
     if (triedLive && status != STATUS_ACCESS_DENIED) {
       if (NT_SUCCESS(status)) {
@@ -747,16 +808,28 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     }
   }
 
-  HANDLE transient = INVALID_HANDLE_VALUE;
-  status = MirrorOpenTransientAttrHandle(FileName, &transient);
+  MIRROR_IMPERSONATION imp;
+  status = MirrorBeginImpersonation(openerToken, &imp);
   if (!NT_SUCCESS(status)) {
-    MirrorDbgPrint(L"\ttransient GetFileInfo open error = 0x%08lx\n\n",
+    MirrorDbgPrint(L"\ttransient GetFileInfo impersonation error = 0x%08lx\n\n",
                    (unsigned long)status);
     return status;
   }
 
-  status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
-  NtClose(transient);
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  status = MirrorNtOpenExistingHandle(
+      FileName, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT |
+          FILE_SYNCHRONOUS_IO_NONALERT,
+      /*UseIdentificationQos=*/!g_ImpersonateCallerUser, &transient);
+  if (NT_SUCCESS(status)) {
+    status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
+  }
+  MirrorEndImpersonation(&imp);
+  if (MirrorIsValidHandle(transient)) {
+    NtClose(transient);
+  }
   if (NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tFILE ATTRIBUTE = 0x%lx, EOF = %I64d\n",
                    HandleFileInformation->FileAttributes,
@@ -958,7 +1031,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorFindFiles(LPCWSTR FileName,
 
   HANDLE transient = INVALID_HANDLE_VALUE;
   status = MirrorOpenTransientNtHandle(
-      FileName, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      FileName, MirrorGetOpenerToken(ctx), FILE_LIST_DIRECTORY | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
           FILE_SYNCHRONOUS_IO_NONALERT,
@@ -1013,7 +1086,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
     }
 
     BOOL isEmpty = FALSE;
-    NTSTATUS probeStatus = MirrorProbeDirectoryEmpty(FileName, &isEmpty);
+    NTSTATUS probeStatus =
+        MirrorProbeDirectoryEmpty(FileName, ctx->OpenerToken, &isEmpty);
     if (NT_SUCCESS(probeStatus) && !isEmpty) {
       MirrorDbgPrint(L"\tSetFileDisposition root not empty\n\n");
       return STATUS_DIRECTORY_NOT_EMPTY;
@@ -1151,8 +1225,16 @@ static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
   renameInfo->FileNameLength = (ULONG)nameBytes;
   memcpy(renameInfo->FileName, targetName, nameBytes);
 
-  NTSTATUS status = MirrorSetInfoForContext(ctx, renameInfo, (ULONG)bufferSize,
-                                            MIRROR_FILE_RENAME_INFORMATION);
+  // Impersonate the caller around FileRenameInformation (outside HandleLock) so
+  // NTFS enforces target-directory FILE_ADD_FILE, traverse, and overwrite
+  // checks against the caller's token under /p.
+  MIRROR_IMPERSONATION imp;
+  NTSTATUS status = MirrorBeginImpersonation(ctx->OpenerToken, &imp);
+  if (NT_SUCCESS(status)) {
+    status = MirrorSetInfoForContext(ctx, renameInfo, (ULONG)bufferSize,
+                                     MIRROR_FILE_RENAME_INFORMATION);
+    MirrorEndImpersonation(&imp);
+  }
 
   free(renameInfo);
   MirrorFreeNtPath(&ntNewPath);
@@ -1328,7 +1410,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileSecurity(
   BOOL requestingSacl =
       (secInfo & (SACL_SECURITY_INFORMATION | BACKUP_SECURITY_INFORMATION)) !=
       0;
-  if (!g_HasSeSecurityPrivilege && requestingSacl) {
+  if (!g_ImpersonateCallerUser && !g_HasSeSecurityPrivilege && requestingSacl) {
     secInfo &= ~(SECURITY_INFORMATION)(SACL_SECURITY_INFORMATION |
                                        BACKUP_SECURITY_INFORMATION);
     requestingSacl = FALSE;
@@ -1355,13 +1437,20 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileSecurity(
     }
   }
 
-  ACCESS_MASK access = READ_CONTROL;
+  ACCESS_MASK access = 0;
+  if ((secInfo & ~(SECURITY_INFORMATION)SACL_SECURITY_INFORMATION) != 0) {
+    access |= READ_CONTROL;
+  }
   if (requestingSacl) {
     access |= ACCESS_SYSTEM_SECURITY;
   }
+  if (access == 0) {
+    access = READ_CONTROL;
+  }
   HANDLE transient = INVALID_HANDLE_VALUE;
   NTSTATUS openStatus = MirrorOpenTransientNtHandle(
-      FileName, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FileName, MirrorGetOpenerToken(ctx), access,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT |
           FILE_SYNCHRONOUS_IO_NONALERT,
       &transient);
@@ -1399,13 +1488,25 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileSecurity(
     return STATUS_INVALID_HANDLE;
   }
 
-  NTSTATUS status = STATUS_INVALID_HANDLE;
+  // Impersonate the caller around NtSetSecurityObject (outside HandleLock) so
+  // NTFS validates OWNER_SECURITY_INFORMATION, mandatory labels, and caller
+  // privileges against the caller's token under /p.
+  MIRROR_IMPERSONATION imp;
+  NTSTATUS status = MirrorBeginImpersonation(ctx->OpenerToken, &imp);
+  if (!NT_SUCCESS(status)) {
+    MirrorDbgPrint(L"  MirrorBeginImpersonation error: 0x%08lx\n",
+                   (unsigned long)status);
+    return status;
+  }
+
+  status = STATUS_INVALID_HANDLE;
   AcquireSRWLockShared(&ctx->HandleLock);
   if (MirrorIsValidHandle(ctx->Handle)) {
     status = NtSetSecurityObject(ctx->Handle, *SecurityInformation,
                                  SecurityDescriptor);
   }
   ReleaseSRWLockShared(&ctx->HandleLock);
+  MirrorEndImpersonation(&imp);
 
   if (!NT_SUCCESS(status)) {
     MirrorDbgPrint(L"  NtSetSecurityObject error: 0x%08lx\n",
@@ -1631,7 +1732,8 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
 
   if (!triedLive || status == STATUS_ACCESS_DENIED) {
     HANDLE transient = INVALID_HANDLE_VALUE;
-    NTSTATUS openStatus = MirrorOpenTransientAttrHandle(FileName, &transient);
+    NTSTATUS openStatus = MirrorOpenTransientAttrHandle(
+        FileName, MirrorGetOpenerToken(ctx), &transient);
     if (!NT_SUCCESS(openStatus)) {
       MirrorDbgPrint(L"\ttransient FindStreams open error = 0x%08lx\n\n",
                      (unsigned long)openStatus);
