@@ -287,6 +287,10 @@ Return Value:
 
   UNREFERENCED_PARAMETER(RegistryPath);
 
+  // Initialize driver runtime first so ExAllocatePoolZero detects native pool
+  // zeroing support before any pool allocation or logging occurs.
+  ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
   // Initialize log entry list first before any log.
   InitializeListHead(&g_DokanLogEntryList.Log);
   ExInitializeResourceLite(&g_DokanLogEntryList.Resource);
