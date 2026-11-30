@@ -28,6 +28,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #ifndef DOKAN_H_
 #define DOKAN_H_
 
+#ifndef POOL_ZERO_DOWN_LEVEL_SUPPORT
+#define POOL_ZERO_DOWN_LEVEL_SUPPORT
+#endif
+
 #include <ntifs.h>
 #include <ntdddisk.h>
 #include <ntstrsafe.h>
@@ -109,13 +113,11 @@ extern DokanPtr_FsRtlAreThereWaitingFileLocks
 
 #define DOKAN_MDL_ALLOCATED 0x1
 
-#define DokanAlloc(size) ExAllocatePoolWithTag(NonPagedPoolNx, size, TAG)
+#define DokanAlloc(size) ExAllocatePoolZero(NonPagedPoolNx, size, TAG)
 #define DokanFree(ptr) ExFreePoolWithTag(ptr, TAG)
 
 inline PVOID DokanAllocZero(SIZE_T size) {
-  PVOID buffer = DokanAlloc(size);
-  if (buffer) { RtlZeroMemory(buffer, size); }
-  return buffer;
+  return ExAllocatePoolZero(NonPagedPoolNx, size, TAG);
 }
 
 #define MmGetSystemAddressForMdlNormalSafe(mdl)                                \

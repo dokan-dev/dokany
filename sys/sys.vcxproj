@@ -161,7 +161,7 @@
       <TreatWarningAsError>false</TreatWarningAsError>
       <EnablePREfast>true</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_ARM64_;ARM64;_USE_DECLSPECS_FOR_SAL=1;STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_ARM64_;ARM64;_USE_DECLSPECS_FOR_SAL=1;STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
@@ -169,7 +169,7 @@
       <TreatWarningAsError>false</TreatWarningAsError>
       <EnablePREfast>false</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -178,7 +178,7 @@
       <EnablePREfast>true</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- Keep x64 KeGetCurrentIrql inline (ReadCR8): WDK 26100+ turns it into an ntoskrnl.exe import that older Windows 10 builds may not export. -->
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -187,7 +187,7 @@
       <EnablePREfast>false</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- Keep x64 KeGetCurrentIrql inline (ReadCR8): WDK 26100+ turns it into an ntoskrnl.exe import that older Windows 10 builds may not export. -->
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
