@@ -93,10 +93,10 @@ NTSTATUS acquire_open_handle_locked(const create_request& req,
     return share_status;
   }
 
-  const bool is_named_stream = kind == open_kind::kNamedStream;
   const bool is_directory_open = kind == open_kind::kDirectory;
-  auto new_handle = std::make_unique<open_handle>(
-      target, stream, is_named_stream, reservation, req.delete_on_close());
+  auto new_handle = std::make_unique<open_handle>(target, stream, reservation,
+                                                  req.delete_on_close(),
+                                                  req.request_case_sensitive);
   ++stream->open_handles;
   ++target->total_open_handles;
   *is_directory_out = is_directory_open;

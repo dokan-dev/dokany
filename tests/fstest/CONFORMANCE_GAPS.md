@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-01`–`GAP-30`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-30`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -52,15 +52,14 @@ corrupt mapped-file and image-delete invariants:
 ## Executive Summary
 
 Some tests fail for distinct root causes on different targets (for example,
-`RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails` is tracked under `GAP-01`
-on `memfs` and hits the UNC rename bug in `GAP-03` on `mirror_unc`). Exact
+`RenameMoveTest.RenameUpdatesFileChangeTime` is tracked under `GAP-09` on
+`memfs` and hits the UNC rename bug in `GAP-03` on `mirror_unc`). Exact
 per-target counts and modifiers live in the JSON manifests under `baselines/`.
 
 <!-- markdownlint-disable MD013 -->
 
 | Cluster | Title | Affected Targets | Severity |
 | :--- | :--- | :--- | :--- |
-| [GAP-01](#gap-01-memfs-subtree-rename-validation-gated-pending-strict-re-enablement) | `memfs` Subtree Rename Validation Gated Pending Strict Re-enablement | `memfs` | Semantic Bug |
 | [GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) | UNC Prefix Not Stripped in Fully Qualified Renames | `mirror_unc` | Semantic Bug |
 | [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` (local) | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
@@ -73,7 +72,6 @@ per-target counts and modifiers live in the JSON manifests under `baselines/`.
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-16](#gap-16-memfs-non-empty-dir-delete-and-rename-validation) | `memfs` Non-Empty Dir Delete and Rename Validation | `memfs` | Semantic Bug |
 | [GAP-18](#gap-18-memfs-alternate-data-stream-semantics) | `memfs` Alternate Data Stream Semantics | `memfs` | Semantic Bug |
 | [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -114,31 +112,6 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
 ---
 
 ## Root-Cause Clusters
-
-### GAP-01: `memfs` Subtree Rename Validation Gated Pending Strict Re-enablement
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs` (`skip_crash: true`)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
-[`FILE_RENAME_INFORMATION`][wdk-rename-info], renaming the volume root or
-moving a directory into one of its own descendants is invalid and must fail
-(for example with `STATUS_INVALID_PARAMETER` or `STATUS_ACCESS_DENIED`)
-without mutating the directory hierarchy.
-
-**Observed Dokan Behavior:**
-While `DokanSetRenameInformation` (`dokan/setfile.c`) rejects renaming the
-volume root `L"\\"` centrally with `STATUS_ACCESS_DENIED` and
-`fs_filenodes::move_node` (`samples/dokan_memfs/filenodes_move.cpp`) now rejects
-moving a directory into its own subtree with `STATUS_ACCESS_DENIED` rather than
-infinitely recursing, `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails`
-remains gated (`skip_crash: true`) pending full rename state-machine
-validation and strict test re-enablement.
-
-**Covered Tests:**
-
-- `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails` (`memfs`, `skip_crash`)
 
 ### GAP-03: UNC Prefix Not Stripped in Fully Qualified Renames
 
@@ -685,38 +658,6 @@ paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
 
-### GAP-16: `memfs` Non-Empty Dir Delete and Rename Validation
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], renaming a
-path to itself is a no-op, renaming a delete-pending file or a directory with
-open descendants must fail, non-POSIX replace cannot overwrite an open or
-delete-pending target, and replacing a writable file with a directory follows
-NTFS replace rules.
-
-**Observed Dokan Behavior:**
-While `fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp`) now
-unlinks directories non-recursively and preserves non-empty directories on
-`FILE_FLAG_DELETE_ON_CLOSE` and `NtDeleteFile`, `fs_filenodes::move` still
-returns `STATUS_OBJECT_NAME_COLLISION` for exact same-name renames when
-`ReplaceIfExists` is false, unconditionally rejects replacing a writable file
-with a directory (`STATUS_ACCESS_DENIED`), and does not yet validate
-delete-pending sources/targets, open non-POSIX replace targets, or open
-descendants on directory renames.
-
-**Covered Tests:**
-
-- `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`memfs`)
-- `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`memfs`)
-- `RenameMoveTest.RenameDeletePendingFileFails` (`memfs`)
-- `RenameMoveTest.RenameDirectoryOverExistingFileSemantics` (`memfs`)
-- `RenameMoveTest.RenameDirectoryWithOpenDescendantFails` (`memfs`)
-- `RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied` (`memfs`)
-- `RenameMoveTest.RenameSameNameNoOp` (`memfs`)
-
 ### GAP-18: `memfs` Alternate Data Stream Semantics
 
 - **Severity:** Semantic Bug
@@ -725,36 +666,26 @@ descendants on directory renames.
 **NTFS Specification (Microsoft proof):**
 Per [File Streams][win32-file-streams],
 [MS-FSA 2.1.5.4 (Write)][ms-fsa-events], and
-[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], alternate data
-stream writes must update base-file `LastWriteTime`/`ChangeTime` and set
-`FILE_ATTRIBUTE_ARCHIVE`, case-only and self stream renames succeed as no-ops,
-default-stream-to-named-stream and named-stream-to-empty-default-stream renames
-move data atomically, and replacing a non-empty target stream or renaming a
-stream to a non-stream target must fail with `STATUS_INVALID_PARAMETER`.
+[MS-FSCC 2.6 (`File Attributes`)][ms-fscc-attrs], writing to an alternate data
+stream must update the base file's `LastWriteTime` and `ChangeTime` and set
+`FILE_ATTRIBUTE_ARCHIVE` on the base file.
 
 **Observed Dokan Behavior:**
-`memfs` now models alternate data streams as unified `file_stream` objects on a
+`memfs` models alternate data streams as unified `file_stream` objects on a
 single `filenode` (`samples/dokan_memfs/filenode.h`, `filenodes.cpp`,
 `filenodes_create.cpp`, `filenodes_move.cpp`, `memfs_helper.cpp`) with `$UpCase`
 stream lookup, independent sizes and share modes, strict syntax/internal-type
-validation, `::$DATA` and `::$INDEX_ALLOCATION` aliases, and stream-preserving
-base-file renames.
-However, `fs_filenodes::move` still lacks full stream-rename validation (it
-rejects case-only/self stream renames without `ReplaceIfExists`, allows
-replacing non-empty target streams when `ReplaceIfExists` is set, and does not
-yet implement default-stream-to-named-stream or named-stream-to-default-stream
-renames), and `memfs_writefile` does not yet set `FILE_ATTRIBUTE_ARCHIVE` or
-update `LastWriteTime`/`ChangeTime` on stream writes.
+validation, `::$DATA` and `::$INDEX_ALLOCATION` aliases, stream-preserving
+base-file renames, and full alternate and default stream-rename semantics in
+`fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`). However,
+`memfs_writefile` (`samples/dokan_memfs/memfs_operations.cpp`) does not yet set
+`FILE_ATTRIBUTE_ARCHIVE` or update `LastWriteTime`/`ChangeTime` on the base
+file when writing to an alternate data stream, leaving only
+`StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` failing on
+`memfs`.
 
 **Covered Tests:**
 
-- `StreamsTest.DefaultStreamRenameToNamedStreamMovesData`
-  (`memfs`, `skip_crash`)
-- `StreamsTest.NamedStreamRenameOntoEmptyDefaultStream` (`memfs`, `skip_crash`)
-- `StreamsTest.StreamCaseOnlyRenameAndSelfRename` (`memfs`)
-- `StreamsTest.StreamRenameReplaceNonEmptyTargetFailsInvalidParameter` (`memfs`)
-- `StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter`
-  (`memfs`, `skip_crash`)
 - `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` (`memfs`)
 
 ### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
@@ -869,9 +800,12 @@ kernel rename handling, and `MirrorMoveFile` intentionally stays on legacy
 until `GAP-30` is fixed (`sys/fileinfo.c:864-868` omits `DokanVCBLockRW` on
 `FileRenameInformationEx` before `DokanRenameFcb`, racing
 `FcbGarbageCollectorThread` at `sys/util/fcb.c:407-429`). On `memfs`,
-`fs_filenodes::move` rejects `FILE_RENAME_POSIX_SEMANTICS` with
-`STATUS_NOT_SUPPORTED` (since `FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not
-advertised) and still lacks non-POSIX open-target rejection (per `GAP-16`).
+`fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`) rejects
+`FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED` (since
+`FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not advertised) and intentionally defers
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` while `GAP-30` remains open rather than
+expanding extended `FileRenameInformationEx` features over the unlocked kernel
+rename path.
 
 **Covered Tests:**
 

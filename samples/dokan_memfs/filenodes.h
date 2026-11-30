@@ -126,6 +126,7 @@ class fs_filenodes {
   static bool is_same_or_ancestor_locked(
       const std::shared_ptr<filenode>& ancestor,
       const std::shared_ptr<filenode>& node);
+  static bool has_open_descendant_locked(const std::shared_ptr<filenode> &dir);
 
   NTSTATUS traverse_locked(const parsed_path& parsed, bool exact_case,
                            std::shared_ptr<filenode>* parent_out,
@@ -151,11 +152,16 @@ class fs_filenodes {
   void cleanup_delete_directory_handle(open_handle* handle,
                                        bool kernel_delete_pending);
 
-  NTSTATUS move_named_stream(open_handle* handle,
-                             std::wstring_view new_filename,
-                             bool replace_if_existing);
-  NTSTATUS move_node(open_handle* handle, std::wstring_view new_filename,
-                     bool replace_if_existing);
+  static NTSTATUS validate_subtree_cycle_locked(
+      const std::shared_ptr<filenode> &src,
+      const std::shared_ptr<filenode> &dst_parent);
+  static NTSTATUS rename_node_in_place_locked(
+      const std::shared_ptr<filenode> &src, const std::wstring &dst_name);
+  NTSTATUS move_stream(open_handle *handle, const parsed_path *full_target,
+                       stream_kind dst_kind, std::wstring_view dst_stream_name,
+                       bool replace_if_existing, bool exact_case);
+  NTSTATUS move_node(open_handle *handle, const parsed_path &dst_parsed,
+                     bool replace_if_existing, bool exact_case);
 
   const bool mount_case_sensitive_;
   std::atomic<uint64_t> next_file_index_{2};

@@ -31,6 +31,7 @@ THE SOFTWARE.
 
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace memfs {
 namespace {
@@ -80,19 +81,12 @@ void apply_disposition_flag(bool delete_flag, bool* pending, bool* confirmed) {
   }
 }
 
-void unlink_named_stream_locked(filenode* node,
-                                const std::shared_ptr<file_stream>& stream) {
+void unlink_named_stream_locked(filenode *node,
+                                const std::shared_ptr<file_stream> &stream) {
   const std::wstring key = upcase_string(stream->canonical_name);
   auto it = node->streams.find(key);
   if (it != node->streams.end() && it->second == stream) {
     node->streams.erase(it);
-    return;
-  }
-  for (auto cur = node->streams.begin(); cur != node->streams.end(); ++cur) {
-    if (cur->second == stream) {
-      node->streams.erase(cur);
-      return;
-    }
   }
 }
 
@@ -133,7 +127,7 @@ void release_and_update_delete_state_locked(open_handle* handle,
   const std::shared_ptr<file_stream>& stream = handle->stream;
   release_handle_counts_locked(node.get(), stream.get(),
                                handle->share_reservation_mask);
-  if (handle->is_named_stream) {
+  if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(node.get(), stream,
                                        handle->opened_delete_on_close,
                                        kernel_delete_pending);
@@ -146,6 +140,15 @@ void release_and_update_delete_state_locked(open_handle* handle,
     }
   } else if (stream->open_handles == 0 && !node->delete_confirmed) {
     node->delete_pending = false;
+  }
+}
+
+void push_children_locked(const filenode &parent,
+                          std::vector<const filenode *> *stack) {
+  for (const auto &kv : parent.children) {
+    if (kv.second != nullptr) {
+      stack->push_back(kv.second.get());
+    }
   }
 }
 
@@ -206,6 +209,35 @@ bool fs_filenodes::is_same_or_ancestor_locked(
       return true;
     }
     cur = cur->parent.lock();
+  }
+  return false;
+}
+
+// Walks the subtree under exclusive tree_mutex_ to detect any open descendant
+// handle. Scanning on directory rename is a deliberate sample trade-off: it
+// keeps cleanup_handle free of tree_mutex_ (no parent-chain open counts to
+// update on every close), whereas a large production tree would track
+// descendant handle counts or index open handles separately.
+bool fs_filenodes::has_open_descendant_locked(
+    const std::shared_ptr<filenode> &dir) {
+  if (dir == nullptr) {
+    return false;
+  }
+  std::vector<const filenode *> stack;
+  stack.reserve(dir->children.size());
+  push_children_locked(*dir, &stack);
+  while (!stack.empty()) {
+    const filenode *cur = stack.back();
+    stack.pop_back();
+    {
+      std::shared_lock<std::shared_mutex> node_lock(cur->node_mutex);
+      if (cur->total_open_handles > 0) {
+        return true;
+      }
+    }
+    if (cur->is_directory) {
+      push_children_locked(*cur, &stack);
+    }
   }
   return false;
 }
@@ -281,7 +313,7 @@ void fs_filenodes::cleanup_handle(open_handle* handle,
   // Take exclusive tree_mutex_ upfront only for directory base handles that
   // actively confirm deletion; ordinary directory/file/stream cleanups avoid
   // tree_mutex_ unless the last handle triggers an unlink.
-  if (node->is_directory && !handle->is_named_stream &&
+  if (handle->is_directory_base_handle() &&
       (handle->opened_delete_on_close || kernel_delete_pending)) {
     cleanup_delete_directory_handle(handle, kernel_delete_pending);
     return;
@@ -326,39 +358,42 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
       (disposition_flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) != 0;
   const std::shared_ptr<filenode>& node = handle->node;
 
-  if (handle->is_named_stream) {
-    std::shared_lock<std::shared_mutex> node_lock(node->node_mutex);
+  if (handle->is_directory_base_handle()) {
+    // Shared tree_mutex_ keeps node->children stable for the emptiness check.
+    std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_);
+    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
     if (is_readonly_delete_blocked(node->attributes, delete_flag,
                                    ignore_readonly)) {
       return STATUS_CANNOT_DELETE;
     }
-    std::lock_guard<std::mutex> stream_lock(handle->stream->stream_mutex);
-    apply_disposition_flag(delete_flag, &handle->stream->delete_pending,
-                           &handle->stream->delete_confirmed);
+    if (delete_flag && !node->children.empty()) {
+      return STATUS_DIRECTORY_NOT_EMPTY;
+    }
+    if (delete_flag && node == root_) {
+      return STATUS_CANNOT_DELETE;
+    }
+    apply_disposition_flag(delete_flag, &node->delete_pending,
+                           &node->delete_confirmed);
     return STATUS_SUCCESS;
   }
 
-  // Acquire tree_mutex_ (shared) before node_mutex only for directories so
-  // emptiness checks respect the global tree_mutex_ -> node_mutex lock order.
-  std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_, std::defer_lock);
-  if (node->is_directory) {
-    tree_lock.lock();
-  }
+  // Data stream handles take unique node_mutex -> stream_mutex: a stream rename
+  // can switch the handle's stream between named and unnamed, and deleting the
+  // unnamed ::$DATA stream deletes the whole file.
   std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
   if (is_readonly_delete_blocked(node->attributes, delete_flag,
                                  ignore_readonly)) {
     return STATUS_CANNOT_DELETE;
   }
-  if (node->is_directory && delete_flag) {
-    if (!node->children.empty()) {
-      return STATUS_DIRECTORY_NOT_EMPTY;
-    }
-    if (node == root_) {
-      return STATUS_CANNOT_DELETE;
-    }
+  file_stream &stream = *handle->stream;
+  std::lock_guard<std::mutex> stream_lock(stream.stream_mutex);
+  if (stream.is_named_stream_locked()) {
+    apply_disposition_flag(delete_flag, &stream.delete_pending,
+                           &stream.delete_confirmed);
+  } else {
+    apply_disposition_flag(delete_flag, &node->delete_pending,
+                           &node->delete_confirmed);
   }
-  apply_disposition_flag(delete_flag, &node->delete_pending,
-                         &node->delete_confirmed);
   return STATUS_SUCCESS;
 }
 

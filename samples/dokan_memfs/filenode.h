@@ -106,9 +106,19 @@ struct share_access_table {
   void release(uint8_t reservation);
 };
 
-// Independent data stream belonging to a filenode (default ::$DATA, a named
-// alternate data stream :name:$DATA, or a directory's internal handle-share
-// tracking stream).
+// A data stream owned by a filenode. Every stream plays exactly one role:
+//   - Default data stream (::$DATA) of a regular file: canonical_name is
+//     empty and the stream is stored at filenode::streams[L""].
+//   - Named alternate data stream (:name:$DATA) of a file or directory:
+//     canonical_name is non-empty and the stream is stored at
+//     filenode::streams[$UpCase(name)].
+//   - Directory index stream (filenode::dir_share_stream): tracks share access
+//     and open counts for opens of the directory itself, has an empty
+//     canonical_name, holds no data, and is never listed by FindStreams.
+// canonical_name.empty() tells unnamed streams from named ones, and
+// filenode::is_directory_index_stream() tells the two unnamed roles apart. A
+// stream rename moves the stream object between the first two roles, so every
+// open of it follows the new name.
 struct file_stream {
   explicit file_stream(std::wstring name);
   file_stream(const file_stream&) = delete;
@@ -128,12 +138,15 @@ struct file_stream {
   NTSTATUS set_valid_data_length(LONGLONG new_vdl);
 
   // Caller must hold stream_mutex.
+  bool is_named_stream_locked() const { return !canonical_name.empty(); }
   NTSTATUS resize_data_locked(uint64_t target);
   void truncate_to_zero_locked();
   void get_sizes_locked(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
   void get_sizes(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
 
   mutable std::mutex stream_mutex;
+  // Written under unique filenode::node_mutex + stream_mutex (stream rename);
+  // read under stream_mutex. Empty for unnamed streams (see above).
   std::wstring canonical_name;
   std::vector<uint8_t> data;
   LONGLONG allocation_size = 0;
@@ -165,7 +178,7 @@ struct filenode {
   // Thread-safe metadata and security operations (acquire node_mutex
   // internally in strict lock order).
   void flush_timestamps();
-  void fill_file_information(bool is_named_stream, const file_stream& stream,
+  void fill_file_information(const file_stream &stream,
                              PDOKAN_FILE_INFORMATION out) const;
   NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION& basic_info);
   NTSTATUS query_security(SECURITY_INFORMATION security_information,
@@ -173,6 +186,12 @@ struct filenode {
                           PULONG length_needed) const;
   NTSTATUS set_security(SECURITY_INFORMATION security_information,
                         PSECURITY_DESCRIPTOR modification);
+
+  // True if stream is this directory's index stream (lock-free: identity
+  // fields are immutable after construction).
+  bool is_directory_index_stream(const file_stream &stream) const {
+    return is_directory && &stream == dir_share_stream.get();
+  }
 
   // Immutable identity.
   const uint64_t file_index;
@@ -196,8 +215,8 @@ struct filenode {
   // Data streams keyed by $UpCase(stream_name). Regular files always hold an
   // entry at key L"" for ::$DATA; directories store only named ADS here.
   std::unordered_map<std::wstring, std::shared_ptr<file_stream>> streams;
-  // Directory handle-share & open-count tracker (null for regular files; never
-  // enumerated by FindStreams).
+  // Directory index stream (null for regular files). Set once at construction;
+  // see file_stream.
   std::shared_ptr<file_stream> dir_share_stream;
 };
 
@@ -207,18 +226,24 @@ struct filenode {
 // CloseFile destroys the handle.
 struct open_handle {
   open_handle(std::shared_ptr<filenode> target_node,
-              std::shared_ptr<file_stream> target_stream, bool named_stream,
-              uint8_t share_reservation, bool delete_on_close);
+              std::shared_ptr<file_stream> target_stream,
+              uint8_t share_reservation, bool delete_on_close,
+              bool case_sensitive);
   ~open_handle() = default;
 
   open_handle(const open_handle&) = delete;
   open_handle& operator=(const open_handle&) = delete;
 
+  // True for opens of a directory itself (not of one of its named streams).
+  bool is_directory_base_handle() const {
+    return node->is_directory_index_stream(*stream);
+  }
+
   const std::shared_ptr<filenode> node;
   const std::shared_ptr<file_stream> stream;
-  const bool is_named_stream;
   const uint8_t share_reservation_mask;
   const bool opened_delete_on_close;
+  const bool request_case_sensitive;
   std::atomic<bool> cleaned_up{false};
 };
 

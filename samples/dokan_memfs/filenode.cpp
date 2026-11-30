@@ -458,8 +458,7 @@ void filenode::flush_timestamps() {
   times.last_write = now;
 }
 
-void filenode::fill_file_information(bool is_named_stream,
-                                     const file_stream& stream,
+void filenode::fill_file_information(const file_stream &stream,
                                      PDOKAN_FILE_INFORMATION out) const {
   if (out == nullptr) {
     return;
@@ -472,7 +471,7 @@ void filenode::fill_file_information(bool is_named_stream,
   out->FileIndex = file_index;
   out->NumberOfLinks = 1;
 
-  if (!is_directory || is_named_stream) {
+  if (!is_directory_index_stream(stream)) {
     stream.get_sizes(&out->EndOfFile.QuadPart, &out->AllocationSize.QuadPart);
   } else {
     out->EndOfFile.QuadPart = 0;
@@ -534,12 +533,12 @@ NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
 
 open_handle::open_handle(std::shared_ptr<filenode> target_node,
                          std::shared_ptr<file_stream> target_stream,
-                         bool named_stream, uint8_t share_reservation,
-                         bool delete_on_close)
+                         uint8_t share_reservation, bool delete_on_close,
+                         bool case_sensitive)
     : node(std::move(target_node)),
       stream(std::move(target_stream)),
-      is_named_stream(named_stream),
       share_reservation_mask(share_reservation),
-      opened_delete_on_close(delete_on_close) {}
+      opened_delete_on_close(delete_on_close),
+      request_case_sensitive(case_sensitive) {}
 
 }  // namespace memfs

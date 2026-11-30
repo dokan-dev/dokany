@@ -458,60 +458,27 @@
           "skip_crash": true
         },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "Dokan does not honor FILE_RENAME_IGNORE_READONLY_ATTRIBUTE in FileRenameInformationEx",
+          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) intentionally defers FILE_RENAME_IGNORE_READONLY_ATTRIBUTE while GAP-30 remains open (sys/fileinfo.c:864-868 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:407-429), rather than expanding extended FileRenameInformationEx features over the unlocked kernel rename path",
           "gap": "GAP-21"
-        },
-        "RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace": {
-          "reason": "memfs fs_filenodes::move allows non-POSIX FileRenameInformationEx overwrite of an open target instead of failing STATUS_ACCESS_DENIED",
-          "gap": "GAP-16"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
-          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS replacing an open target",
+          "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
         },
-        "RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails": {
-          "reason": "memfs allows non-POSIX FileRenameInformation overwrite of an open target instead of failing STATUS_ACCESS_DENIED",
-          "gap": "GAP-16"
-        },
         "RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending": {
-          "reason": "Dokan ignores FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx and memfs does not enforce delete-pending rejection on POSIX rename targets",
+          "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
         },
         "RenameMoveTest.PosixRenameReplacesDataMappedTarget": {
-          "reason": "memfs allows non-POSIX FileRenameInformation overwrite of an open data-mapped target, and Dokan ignores FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx",
+          "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics for open data-mapped targets, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
-        },
-        "RenameMoveTest.RenameDeletePendingFileFails": {
-          "reason": "memfs allows renaming a delete-pending file instead of failing STATUS_DELETE_PENDING/STATUS_ACCESS_DENIED",
-          "gap": "GAP-16"
-        },
-        "RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node remains gated pending full rename state-machine validation and strict re-enablement",
-          "gap": "GAP-01",
-          "skip_crash": true
-        },
-        "RenameMoveTest.RenameDirectoryOverExistingFileSemantics": {
-          "reason": "memfs rejects replacing an existing writable file with a directory under MOVEFILE_REPLACE_EXISTING",
-          "gap": "GAP-16"
-        },
-        "RenameMoveTest.RenameDirectoryWithOpenDescendantFails": {
-          "reason": "memfs allows renaming a directory while a descendant handle is open",
-          "gap": "GAP-16"
         },
         "RenameMoveTest.RenameHardLinkOntoSiblingHardLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node lacks both open-target rejection (legacy STATUS_ACCESS_DENIED) and delete-pending validation on rename targets",
-          "gap": "GAP-16"
-        },
-        "RenameMoveTest.RenameSameNameNoOp": {
-          "reason": "memfs fails MoveFileExW(path, path, 0) instead of treating same-name rename as a no-op",
-          "gap": "GAP-16"
-        },
         "RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move does not update source/destination parent directory LastWriteTime on rename",
+          "reason": "samples/dokan_memfs/filenodes_move.cpp fs_filenodes::move does not update source/destination parent directory LastWriteTime on rename",
           "gap": "GAP-10"
         },
         "RenameMoveTest.RenameUpdatesFileChangeTime": {
@@ -626,16 +593,6 @@
           "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
           "gap": "GAP-20"
         },
-        "StreamsTest.DefaultStreamRenameToNamedStreamMovesData": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node does not yet implement renaming the default ::$DATA stream to a named stream (remains gated pending full stream-rename state machine)",
-          "gap": "GAP-18",
-          "skip_crash": true
-        },
-        "StreamsTest.NamedStreamRenameOntoEmptyDefaultStream": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream does not yet implement renaming a named stream onto an empty ::$DATA default stream (remains gated pending full stream-rename state machine)",
-          "gap": "GAP-18",
-          "skip_crash": true
-        },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink a file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
           "gap": "GAP-21"
@@ -648,22 +605,9 @@
           "reason": "Dokan does not support sparse files or sparse alternate data streams",
           "gap": "GAP-24"
         },
-        "StreamsTest.StreamCaseOnlyRenameAndSelfRename": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream rejects case-only and self stream renames without ReplaceIfExists instead of treating them as NTFS no-ops",
-          "gap": "GAP-18"
-        },
         "StreamsTest.StreamIndependentByteRangeLocks": {
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams",
           "gap": "GAP-07"
-        },
-        "StreamsTest.StreamRenameReplaceNonEmptyTargetFailsInvalidParameter": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream unconditionally replaces a non-empty target stream when ReplaceIfExists=TRUE instead of failing STATUS_INVALID_PARAMETER",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream remains gated pending full stream-rename state-machine validation and strict re-enablement",
-          "gap": "GAP-18",
-          "skip_crash": true
         },
         "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName": {
           "reason": "memfs_writefile does not set FILE_ATTRIBUTE_ARCHIVE on the base file when writing to an alternate data stream",
