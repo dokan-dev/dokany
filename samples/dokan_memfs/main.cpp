@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -28,96 +28,203 @@ THE SOFTWARE.
 #include "memfs.h"
 
 #include <spdlog/spdlog.h>
+#include <cwctype>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace {
+
+enum class parse_result {
+  kRun,
+  kHelp,
+  kError,
+};
+
+struct dokan_runtime_guard {
+  dokan_runtime_guard() { DokanInit(); }
+  ~dokan_runtime_guard() { DokanShutdown(); }
+  dokan_runtime_guard(const dokan_runtime_guard&) = delete;
+  dokan_runtime_guard& operator=(const dokan_runtime_guard&) = delete;
+};
 
 void show_usage() {
   // clang-format off
-  spdlog::error("memfs.exe - Dokan Memory filesystem that can be mounted as a local or network drive.\n"
-                "  /l MountPoint (ex. /l m)\t\t\t Mount point. Can be M:\\ (drive letter) or empty NTFS folder C:\\mount\\dokan .\n"
-                "  /m (use removable drive)\t\t\t Show device as removable media.\n"
-                "  /n (Network drive with UNC name ex. \\myfs\\fs1) Show device as network device with a UNC name.\n"
-                "  /c (mount for current session only)\t\t Device only visible for current user session.\n"
-                "  /n (use network drive)\t\t\t Show device as network device.\n"
-                "  /u (UNC provider name ex. \\localhost\\myfs)\t UNC name used for network volume.\n"
-                "  /t Single thread\t\t\t\t Only use a single thread to process events.\n\t\t\t\t\t\t This is highly not recommended as can easily create a bottleneck.\n"
-                "  /d (enable debug output)\t\t\t Enable debug output to an attached debugger.\n"
-                "  /i (Timeout in Milliseconds ex. /i 30000)\t Timeout until a running operation is aborted and the device is unmounted.\n"
-                "  /x (network unmount)\t\t\t\t Allows unmounting network drive from file explorer\n"
-                "  /e Enable Driver Logs\t\t\t\t Forward Kernel logs to userland.\n\n"
-                "Examples:\n"
-                "\tmemfs.exe \t\t\t# Mount as a local filesystem into a drive of letter M:\\.\n"
-                "\tmemfs.exe /l P:\t\t\t# Mount as a local filesystem into a drive of letter P:\\.\n"
-                "\tmemfs.exe /l C:\\mount\\dokan\t# Mount into NTFS folder C:\\mount\\dokan.\n"
-                "\tmemfs.exe /l M: /n /u \\myfs\\myfs1\t# Mount into a network drive M:\\. with UNC \\\\myfs\\myfs1\n\n"
-                "Unmount the drive with CTRL + C in the console or alternatively via \"dokanctl /u MountPoint\".\n");
+  spdlog::error(
+      "memfs.exe - Dokan Memory filesystem that can be mounted as a local or network drive.\n"
+      "  /l MountPoint (ex. /l m)\t\t\t Mount point. Can be M:\\ (drive letter) or empty NTFS folder C:\\mount\\dokan .\n"
+      "  /m (use removable drive)\t\t\t Show device as removable media.\n"
+      "  /b (case sensitive drive)\t\t\t Supports case-sensitive file names.\n"
+      "  /n UNCName (ex. /n \\myfs\\fs1)\t\t\t Show device as network device with a UNC name.\n"
+      "  /c (mount for current session only)\t\t Device only visible for current user session.\n"
+      "  /t Single thread\t\t\t\t Only use a single thread to process events.\n"
+      "\t\t\t\t\t\t This is highly not recommended as can easily create a bottleneck.\n"
+      "  /d (enable debug output)\t\t\t Enable debug output to an attached debugger.\n"
+      "  /i (Timeout in Milliseconds ex. /i 30000)\t Timeout until a running operation is aborted and the device is unmounted.\n"
+      "  /x (network unmount)\t\t\t\t Allows unmounting network drive from file explorer.\n"
+      "  /e Enable Driver Logs\t\t\t\t Forward kernel logs to userland.\n\n"
+      "Examples:\n"
+      "\tmemfs.exe \t\t\t# Mount as a local filesystem into a drive of letter M:\\.\n"
+      "\tmemfs.exe /l P:\t\t\t# Mount as a local filesystem into a drive of letter P:\\.\n"
+      "\tmemfs.exe /l C:\\mount\\dokan\t# Mount into NTFS folder C:\\mount\\dokan.\n"
+      "\tmemfs.exe /l M: /n \\myfs\\myfs1\t# Mount into a network drive M:\\ with UNC \\\\myfs\\myfs1.\n\n"
+      "Unmount the drive with CTRL + C in the console or alternatively via \"dokanctl /u MountPoint\".\n");
   // clang-format on
 }
 
-std::shared_ptr<memfs::memfs> dokan_memfs;
-
-BOOL WINAPI ctrl_handler(DWORD dw_ctrl_type) {
-  switch (dw_ctrl_type) {
-  case CTRL_C_EVENT:
-  case CTRL_BREAK_EVENT:
-  case CTRL_CLOSE_EVENT:
-  case CTRL_LOGOFF_EVENT:
-  case CTRL_SHUTDOWN_EVENT:
-    SetConsoleCtrlHandler(ctrl_handler, FALSE);
-    dokan_memfs->stop();
-    return TRUE;
-  default:
-    return FALSE;
+bool parse_timeout_ms(const std::wstring& value, ULONG* out) {
+  if (value.empty() || std::iswdigit(value.front()) == 0) {
+    return false;
+  }
+  try {
+    size_t pos = 0;
+    const unsigned long parsed = std::stoul(value, &pos);
+    if (pos != value.size()) {
+      return false;
+    }
+    *out = static_cast<ULONG>(parsed);
+    return true;
+  } catch (const std::invalid_argument&) {
+    return false;
+  } catch (const std::out_of_range&) {
+    return false;
   }
 }
 
-int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
-  try {
-    dokan_memfs = std::make_shared<memfs::memfs>();
-    // Parse arguments
-    for (ULONG i = 1; i < argc; ++i) {
-      std::wstring arg = argv[i];
-      if (arg == L"/h") {
+bool is_valid_path_arg(const std::wstring& value) {
+  return !value.empty() && value.size() < MAX_PATH;
+}
+
+bool apply_flag_with_value(std::wstring_view arg, const std::wstring& value,
+                           memfs::memfs_config* config) {
+  if (arg == L"/i") {
+    return parse_timeout_ms(value, &config->timeout);
+  }
+  if (arg == L"/l") {
+    if (!is_valid_path_arg(value)) {
+      return false;
+    }
+    config->mount_point = value;
+    return true;
+  }
+  if (arg == L"/n") {
+    if (!is_valid_path_arg(value)) {
+      return false;
+    }
+    config->network_drive = true;
+    config->unc_name = value;
+    return true;
+  }
+  return false;
+}
+
+parse_result parse_args(ULONG argc, PWCHAR argv[],
+                        memfs::memfs_config* config) {
+  for (ULONG i = 1; i < argc; ++i) {
+    const std::wstring_view arg = argv[i];
+    if (arg == L"/h") {
+      show_usage();
+      return parse_result::kHelp;
+    }
+    if (arg == L"/m") {
+      config->removable_drive = true;
+    } else if (arg == L"/b") {
+      config->case_sensitive = true;
+    } else if (arg == L"/c") {
+      config->current_session = true;
+    } else if (arg == L"/d") {
+      config->debug_log = true;
+    } else if (arg == L"/x") {
+      config->enable_network_unmount = true;
+    } else if (arg == L"/e") {
+      config->dispatch_driver_logs = true;
+    } else if (arg == L"/t") {
+      config->single_thread = true;
+    } else if (arg == L"/i" || arg == L"/l" || arg == L"/n") {
+      if (i + 1 >= argc) {
         show_usage();
-        return 0;
-      } else if (arg == L"/m") {
-        dokan_memfs->removable_drive = true;
-      } else if (arg == L"/c") {
-        dokan_memfs->current_session = true;
-      } else if (arg == L"/d") {
-        dokan_memfs->debug_log = true;
-      } else if (arg == L"/x") {
-        dokan_memfs->enable_network_unmount = true;
-      } else if (arg == L"/e") {
-        dokan_memfs->dispatch_driver_logs = true;
-      } else if (arg == L"/t") {
-        dokan_memfs->single_thread = true;
-      } else {
-        if (i + 1 >= argc) {
-          show_usage();
-          return 1;
-        }
-        std::wstring extra_arg = argv[++i];
-        if (arg == L"/i") {
-          dokan_memfs->timeout = std::stoul(extra_arg);
-        } else if (arg == L"/l") {
-          wcscpy_s(dokan_memfs->mount_point,
-                   sizeof(dokan_memfs->mount_point) / sizeof(WCHAR),
-                   extra_arg.c_str());
-        } else if (arg == L"/n") {
-          dokan_memfs->network_drive = true;
-          wcscpy_s(dokan_memfs->unc_name,
-                   sizeof(dokan_memfs->unc_name) / sizeof(WCHAR),
-                   extra_arg.c_str());
-        }
+        return parse_result::kError;
       }
+      const std::wstring extra_arg = argv[++i];
+      if (!apply_flag_with_value(arg, extra_arg, config)) {
+        show_usage();
+        return parse_result::kError;
+      }
+    } else {
+      show_usage();
+      return parse_result::kError;
+    }
+  }
+  return parse_result::kRun;
+}
+
+std::mutex g_memfs_mutex;
+memfs::memfs* g_active_memfs = nullptr;
+
+BOOL WINAPI ctrl_handler(DWORD dw_ctrl_type) {
+  switch (dw_ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT: {
+      SetConsoleCtrlHandler(ctrl_handler, FALSE);
+      std::lock_guard<std::mutex> lock(g_memfs_mutex);
+      if (g_active_memfs != nullptr) {
+        g_active_memfs->stop();
+      }
+      return TRUE;
+    }
+    default:
+      return FALSE;
+  }
+}
+
+// Publishes the started memfs instance to ctrl_handler and serializes any
+// in-flight handler call before fs teardown and DokanShutdown().
+struct active_mount_guard {
+  explicit active_mount_guard(memfs::memfs* target) {
+    {
+      std::lock_guard<std::mutex> lock(g_memfs_mutex);
+      g_active_memfs = target;
     }
     if (!SetConsoleCtrlHandler(ctrl_handler, TRUE)) {
       spdlog::error("Control Handler is not set: {}", GetLastError());
     }
-    DokanInit();
-    // Start the memory filesystem
-    dokan_memfs->start();
-    dokan_memfs->wait();
-    DokanShutdown();
+  }
+
+  ~active_mount_guard() {
+    SetConsoleCtrlHandler(ctrl_handler, FALSE);
+    std::lock_guard<std::mutex> lock(g_memfs_mutex);
+    g_active_memfs = nullptr;
+  }
+
+  active_mount_guard(const active_mount_guard&) = delete;
+  active_mount_guard& operator=(const active_mount_guard&) = delete;
+};
+
+}  // namespace
+
+int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
+  try {
+    memfs::memfs_config config;
+    const parse_result parsed = parse_args(argc, argv, &config);
+    if (parsed == parse_result::kHelp) {
+      return 0;
+    }
+    if (parsed == parse_result::kError) {
+      return 1;
+    }
+
+    dokan_runtime_guard dokan_runtime;
+    memfs::memfs fs(std::move(config));
+    fs.start();
+    {
+      active_mount_guard mount_guard(&fs);
+      fs.wait();
+    }
   } catch (const std::exception& ex) {
     spdlog::error("dokan_memfs failure: {}", ex.what());
     return 1;

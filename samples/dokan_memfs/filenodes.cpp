@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -27,237 +27,402 @@ THE SOFTWARE.
 
 #include "filenodes.h"
 
-#include <sddl.h>
-#include <spdlog/spdlog.h>
+#include "memfs_security.h"
+
+#include <mutex>
+#include <utility>
 
 namespace memfs {
-fs_filenodes::fs_filenodes() {
-  WCHAR buffer[1024];
-  WCHAR final_buffer[2048];
-  PTOKEN_USER user_token = nullptr;
-  PTOKEN_GROUPS groups_token = nullptr;
-  HANDLE token_handle;
-  LPTSTR user_sid_str = nullptr;
-  LPTSTR group_sid_str = nullptr;
+namespace {
 
-  // Build default root filenode SecurityDescriptor
-  if (OpenProcessToken(GetCurrentProcess(), TOKEN_READ, &token_handle) ==
-      FALSE) {
-    throw std::runtime_error("Failed init root resources");
-  }
-  DWORD return_length;
-  if (!GetTokenInformation(token_handle, TokenUser, buffer, sizeof(buffer),
-                           &return_length)) {
-    CloseHandle(token_handle);
-    throw std::runtime_error("Failed init root resources");
-  }
-  user_token = (PTOKEN_USER)buffer;
-  if (!ConvertSidToStringSid(user_token->User.Sid, &user_sid_str)) {
-    CloseHandle(token_handle);
-    throw std::runtime_error("Failed init root resources");
-  }
-  if (!GetTokenInformation(token_handle, TokenGroups, buffer, sizeof(buffer),
-                           &return_length)) {
-    CloseHandle(token_handle);
-    throw std::runtime_error("Failed init root resources");
-  }
-  groups_token = (PTOKEN_GROUPS)buffer;
-  if (groups_token->GroupCount > 0) {
-    if (!ConvertSidToStringSid(groups_token->Groups[0].Sid, &group_sid_str)) {
-      CloseHandle(token_handle);
-      throw std::runtime_error("Failed init root resources");
-    }
-    swprintf_s(buffer, 1024, L"O:%lsG:%ls", user_sid_str, group_sid_str);
-  } else {
-    swprintf_s(buffer, 1024, L"O:%ls", user_sid_str);
-  }
-  LocalFree(user_sid_str);
-  LocalFree(group_sid_str);
-  CloseHandle(token_handle);
-  swprintf_s(final_buffer, 2048, L"%lsD:PAI(A;OICI;FA;;;AU)", buffer);
-  PSECURITY_DESCRIPTOR security_descriptor = nullptr;
-  ULONG size = 0;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptor(
-          final_buffer, SDDL_REVISION_1, &security_descriptor, &size))
-    throw std::runtime_error("Failed init root resources");
-  auto fileNode = std::make_shared<filenode>(L"\\", true,
-                                             FILE_ATTRIBUTE_DIRECTORY, nullptr);
-  fileNode->security.SetDescriptor(security_descriptor);
-  LocalFree(security_descriptor);
-
-  _filenodes[L"\\"] = fileNode;
-  _directoryPaths.emplace(L"\\", std::set<std::shared_ptr<filenode>>());
+std::wstring format_data_stream_name(std::wstring_view stream_name) {
+  std::wstring formatted;
+  formatted.reserve(1 + stream_name.size() + kDataStreamSuffix.size());
+  formatted.push_back(L':');
+  formatted.append(stream_name);
+  formatted.append(kDataStreamSuffix);
+  return formatted;
 }
 
-NTSTATUS fs_filenodes::add(const std::shared_ptr<filenode> &f,
-                  std::optional<std::pair<std::wstring, std::wstring>> stream_names) {
-  std::scoped_lock lock(_filesnodes_mutex);
+dir_entry_snapshot snapshot_node_for_dir(const std::shared_ptr<filenode>& node,
+                                         std::wstring entry_name) {
+  dir_entry_snapshot entry;
+  entry.name = std::move(entry_name);
+  entry.file_index = node->file_index;
 
-  if (f->fileindex == 0)  // previous init
-    f->fileindex = _fs_fileindex_count++;
-  const auto filename = f->get_filename();
-  const auto parent_path = memfs_helper::GetParentPath(filename);
+  std::shared_lock<std::shared_mutex> node_lock(node->node_mutex);
+  entry.attributes = node->attributes;
+  entry.creation_time = node->times.creation;
+  entry.last_access_time = node->times.last_access;
+  entry.last_write_time = node->times.last_write;
 
-  // Does target folder exist
-  if (!_directoryPaths.count(parent_path)) {
-    spdlog::warn(L"Add: No directory: {} exist FilePath: {}", parent_path,
-                 filename);
-    return STATUS_OBJECT_PATH_NOT_FOUND;
+  if (!node->is_directory) {
+    auto it = node->streams.find(std::wstring());
+    if (it != node->streams.end()) {
+      it->second->get_sizes(&entry.end_of_file, &entry.allocation_size);
+    }
+  }
+  return entry;
+}
+
+bool is_readonly_delete_blocked(DWORD attrs, bool delete_flag,
+                                bool ignore_readonly) {
+  return delete_flag && !ignore_readonly &&
+         (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+}
+
+void apply_disposition_flag(bool delete_flag, bool* pending, bool* confirmed) {
+  if (delete_flag) {
+    *pending = true;
+  } else {
+    *pending = false;
+    *confirmed = false;
+  }
+}
+
+void unlink_named_stream_locked(filenode* node,
+                                const std::shared_ptr<file_stream>& stream) {
+  const std::wstring key = upcase_string(stream->canonical_name);
+  auto it = node->streams.find(key);
+  if (it != node->streams.end() && it->second == stream) {
+    node->streams.erase(it);
+    return;
+  }
+  for (auto cur = node->streams.begin(); cur != node->streams.end(); ++cur) {
+    if (cur->second == stream) {
+      node->streams.erase(cur);
+      return;
+    }
+  }
+}
+
+void release_handle_counts_locked(filenode* node, file_stream* stream,
+                                  uint8_t share_reservation) {
+  stream->share_access.release(share_reservation);
+  if (stream->open_handles > 0) {
+    --stream->open_handles;
+  }
+  if (node->total_open_handles > 0) {
+    --node->total_open_handles;
+  }
+}
+
+void finish_named_stream_cleanup_locked(
+    filenode* node, const std::shared_ptr<file_stream>& stream,
+    bool opened_delete_on_close, bool kernel_delete_pending) {
+  if (opened_delete_on_close || kernel_delete_pending) {
+    stream->delete_pending = true;
+    stream->delete_confirmed = true;
+  } else if (stream->open_handles == 0 && !stream->delete_confirmed) {
+    stream->delete_pending = false;
+  }
+  if (stream->delete_pending && stream->open_handles == 0) {
+    unlink_named_stream_locked(node, stream);
+  }
+}
+
+// Releases handle share state and refcounts, then updates delete state.
+// delete_confirmed distinguishes a committed kernel-confirmed delete (or
+// FILE_DELETE_ON_CLOSE handle) from a speculative SetFileDisposition that the
+// kernel later rejected (for example MmFlushImageSection on SEC_IMAGE); when
+// the last handle closes without confirmation, delete_pending is rolled back.
+void release_and_update_delete_state_locked(open_handle* handle,
+                                            bool kernel_delete_pending,
+                                            bool allow_base_delete) {
+  const std::shared_ptr<filenode>& node = handle->node;
+  const std::shared_ptr<file_stream>& stream = handle->stream;
+  release_handle_counts_locked(node.get(), stream.get(),
+                               handle->share_reservation_mask);
+  if (handle->is_named_stream) {
+    finish_named_stream_cleanup_locked(node.get(), stream,
+                                       handle->opened_delete_on_close,
+                                       kernel_delete_pending);
+    return;
+  }
+  if (handle->opened_delete_on_close || kernel_delete_pending) {
+    if (allow_base_delete) {
+      node->delete_pending = true;
+      node->delete_confirmed = true;
+    }
+  } else if (stream->open_handles == 0 && !node->delete_confirmed) {
+    node->delete_pending = false;
+  }
+}
+
+}  // namespace
+
+fs_filenodes::fs_filenodes(bool case_sensitive)
+    : mount_case_sensitive_(case_sensitive) {
+  constexpr bool kIsDirectory = true;
+  root_ = std::make_shared<filenode>(1, L"\\", kIsDirectory,
+                                     FILE_ATTRIBUTE_DIRECTORY, nullptr);
+  init_root_security_descriptor(&root_->security);
+}
+
+std::wstring fs_filenodes::child_key(std::wstring_view name) const {
+  if (mount_case_sensitive_) {
+    return std::wstring(name);
+  }
+  return upcase_string(name);
+}
+
+std::shared_ptr<filenode> fs_filenodes::find_child_locked(
+    const std::shared_ptr<filenode>& parent, std::wstring_view name,
+    bool exact_case) const {
+  auto it = parent->children.find(child_key(name));
+  if (it == parent->children.end()) {
+    return nullptr;
+  }
+  if (exact_case && it->second->canonical_name != name) {
+    return nullptr;
+  }
+  return it->second;
+}
+
+void fs_filenodes::unlink_child_locked(
+    const std::shared_ptr<filenode>& parent,
+    const std::shared_ptr<filenode>& target) const {
+  auto it = parent->children.find(child_key(target->canonical_name));
+  if (it != parent->children.end() && it->second == target) {
+    parent->children.erase(it);
+  }
+}
+
+void fs_filenodes::unlink_node_from_parent_locked(
+    const std::shared_ptr<filenode>& node) const {
+  std::shared_ptr<filenode> parent = node->parent.lock();
+  if (parent != nullptr) {
+    unlink_child_locked(parent, node);
+  }
+  node->parent.reset();
+}
+
+bool fs_filenodes::is_same_or_ancestor_locked(
+    const std::shared_ptr<filenode>& ancestor,
+    const std::shared_ptr<filenode>& node) {
+  std::shared_ptr<filenode> cur = node;
+  while (cur != nullptr) {
+    if (cur == ancestor) {
+      return true;
+    }
+    cur = cur->parent.lock();
+  }
+  return false;
+}
+
+NTSTATUS fs_filenodes::traverse_locked(
+    const parsed_path& parsed, bool exact_case,
+    std::shared_ptr<filenode>* parent_out,
+    std::shared_ptr<filenode>* target_out) const {
+  if (parsed.is_root()) {
+    *parent_out = nullptr;
+    *target_out = root_;
+    return STATUS_SUCCESS;
   }
 
-  if (!stream_names.has_value())
-    stream_names = memfs_helper::GetStreamNames(filename);
-  if (!stream_names.value().second.empty()) {
-    auto &stream_names_value = stream_names.value();
-    spdlog::info(
-        L"Add file: {} is an alternate stream {} and has {} as main stream",
-        filename, stream_names_value.second, stream_names_value.first);
-    auto main_stream_name =
-        memfs_helper::GetFileNameStreamLess(filename, stream_names_value);
-    auto main_f = find(main_stream_name);
-    if (!main_f)
+  std::shared_ptr<filenode> cur = root_;
+  for (size_t i = 0; i + 1 < parsed.components.size(); ++i) {
+    std::shared_ptr<filenode> next =
+        find_child_locked(cur, parsed.components[i], exact_case);
+    if (next == nullptr || !next->is_directory) {
       return STATUS_OBJECT_PATH_NOT_FOUND;
-    main_f->add_stream(f);
-    f->main_stream = main_f;
-    f->fileindex = main_f->fileindex;
-  }
-
-  // If we have a folder, we add it to our directoryPaths
-  if (f->is_directory && !_directoryPaths.count(filename))
-    _directoryPaths.emplace(filename, std::set<std::shared_ptr<filenode>>());
-
-  // Add our file to the fileNodes and directoryPaths
-  auto previous_f = _filenodes[filename];
-  _filenodes[filename] = f;
-  _directoryPaths[parent_path].insert(f);
-  if (previous_f)
-    _directoryPaths[parent_path].erase(previous_f);
-
-  spdlog::info(L"Add file: {} in folder: {}", filename, parent_path);
-  return STATUS_SUCCESS;
-}
-
-std::shared_ptr<filenode> fs_filenodes::find(const std::wstring& filename) {
-  std::scoped_lock lock(_filesnodes_mutex);
-  auto fileNode = _filenodes.find(filename);
-  return (fileNode != _filenodes.end()) ? fileNode->second : nullptr;
-}
-
-std::set<std::shared_ptr<filenode>> fs_filenodes::list_folder(
-    const std::wstring& fileName) {
-  std::scoped_lock lock(_filesnodes_mutex);
-
-  auto it = _directoryPaths.find(fileName);
-  return (it != _directoryPaths.end()) ? it->second
-                                       : std::set<std::shared_ptr<filenode>>();
-}
-
-void fs_filenodes::remove(const std::wstring& filename) {
-  return remove(find(filename));
-}
-
-void fs_filenodes::remove(const std::shared_ptr<filenode>& f) {
-  if (!f) return;
-
-  std::scoped_lock lock(_filesnodes_mutex);
-  auto fileName = f->get_filename();
-  spdlog::info(L"Remove: {}", fileName);
-
-  // Remove node from fileNodes and directoryPaths
-  _filenodes.erase(fileName);
-  _directoryPaths[memfs_helper::GetParentPath(fileName)].erase(f);
-
-  // if it was a directory we need to remove it from directoryPaths
-  if (f->is_directory) {
-    // but first we need to remove the directory content by looking recursively
-    // into it
-    auto files = list_folder(fileName);
-    for (const auto& file : files) remove(file);
-
-    _directoryPaths.erase(fileName);
-  }
-
-  // Cleanup streams
-  if (f->main_stream) {
-    // Is an alternate stream
-    f->main_stream->remove_stream(f);
-  } else {
-    // Is a main stream
-    // Remove possible alternate stream
-    for (const auto& [stream_name, node] : f->get_streams())
-      remove(stream_name);
-  }
-}
-
-NTSTATUS fs_filenodes::move(const std::wstring& old_filename,
-                            const std::wstring& new_filename,
-                            BOOL replace_if_existing) {
-  auto f = find(old_filename);
-  auto new_f = find(new_filename);
-
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  // Cannot move to an existing destination without replace flag
-  if (!replace_if_existing && new_f) return STATUS_OBJECT_NAME_COLLISION;
-
-  // Cannot replace read only destination
-  if (new_f && new_f->attributes & FILE_ATTRIBUTE_READONLY)
-    return STATUS_ACCESS_DENIED;
-
-  // If destination exist - Cannot move directory or replace a directory
-  if (new_f && (f->is_directory || new_f->is_directory))
-    return STATUS_ACCESS_DENIED;
-
-  auto newParent_path = memfs_helper::GetParentPath(new_filename);
-
-  std::scoped_lock lock(_filesnodes_mutex);
-  if (!_directoryPaths.count(newParent_path)) {
-    spdlog::warn(L"Move: No directory: {} exist FilePath: {}", newParent_path,
-                 new_filename);
-    return STATUS_OBJECT_PATH_NOT_FOUND;
-  }
-
-  // Remove destination
-  remove(new_f);
-
-  // Update current node with new data
-  const auto fileName = f->get_filename();
-  auto oldParentPath = memfs_helper::GetParentPath(fileName);
-  f->set_filename(new_filename);
-
-  // Move fileNode
-  // 1 - by removing current not with oldName as key
-  add(f, {});
-
-  // 2 - If fileNode is a Dir we move content to destination
-  if (f->is_directory) {
-    // recurse remove sub folders/files
-    auto files = list_folder(old_filename);
-    for (const auto& file : files) {
-      const auto sub_fileName = file->get_filename();
-      auto newSubFileName = std::filesystem::path(new_filename)
-                                .append(memfs_helper::GetFileName(sub_fileName))
-                                .wstring();
-      auto n = move(sub_fileName, newSubFileName, replace_if_existing);
-      if (n != STATUS_SUCCESS) {
-        spdlog::warn(
-            L"Move: Subfolder file move {} to {} replaceIfExisting {} failed: "
-            L"{}",
-            sub_fileName, newSubFileName, replace_if_existing, n);
-        return n;  // That's bad...we have not done a full move
-      }
     }
-
-    // remove folder from directories
-    _directoryPaths.erase(old_filename);
+    cur = std::move(next);
   }
 
-  // 3 - Remove fileNode link with oldFilename
-  _filenodes.erase(old_filename);
-  if (oldParentPath != newParent_path)  // Same folder destination
-    _directoryPaths[oldParentPath].erase(f);
-
-  spdlog::info(L"Move file: {} to folder: {}", old_filename, new_filename);
+  *parent_out = cur;
+  *target_out = find_child_locked(cur, parsed.components.back(), exact_case);
   return STATUS_SUCCESS;
 }
+
+void fs_filenodes::cleanup_delete_directory_handle(open_handle* handle,
+                                                   bool kernel_delete_pending) {
+  const std::shared_ptr<filenode>& node = handle->node;
+  const std::shared_ptr<file_stream>& stream = handle->stream;
+
+  // Strict lock order: tree_mutex_ -> node_mutex -> stream_mutex. Holding
+  // tree_mutex_ ensures non-empty directories are never transiently marked
+  // delete-pending on FILE_DELETE_ON_CLOSE or NtDeleteFile.
+  std::unique_lock<std::shared_mutex> tree_lock(tree_mutex_);
+  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+  const bool can_delete_dir = node != root_ && node->children.empty();
+  {
+    std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
+    release_and_update_delete_state_locked(handle, kernel_delete_pending,
+                                           can_delete_dir);
+  }
+
+  if (node->total_open_handles != 0 || !node->delete_pending) {
+    return;
+  }
+  if (can_delete_dir) {
+    unlink_node_from_parent_locked(node);
+  } else {
+    // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
+    // NtDeleteFile intact and must not remain poisoned as delete-pending.
+    node->delete_pending = false;
+    node->delete_confirmed = false;
+  }
+}
+
+void fs_filenodes::cleanup_handle(open_handle* handle,
+                                  bool kernel_delete_pending) {
+  if (handle == nullptr || handle->node == nullptr ||
+      handle->stream == nullptr) {
+    return;
+  }
+  if (handle->cleaned_up.exchange(true)) {
+    return;
+  }
+
+  const std::shared_ptr<filenode>& node = handle->node;
+  const std::shared_ptr<file_stream>& stream = handle->stream;
+
+  // Take exclusive tree_mutex_ upfront only for directory base handles that
+  // actively confirm deletion; ordinary directory/file/stream cleanups avoid
+  // tree_mutex_ unless the last handle triggers an unlink.
+  if (node->is_directory && !handle->is_named_stream &&
+      (handle->opened_delete_on_close || kernel_delete_pending)) {
+    cleanup_delete_directory_handle(handle, kernel_delete_pending);
+    return;
+  }
+
+  bool need_tree_cleanup = false;
+  {
+    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+    std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
+    constexpr bool kAllowBaseDelete = true;
+    release_and_update_delete_state_locked(handle, kernel_delete_pending,
+                                           kAllowBaseDelete);
+    need_tree_cleanup = node->delete_pending && node->total_open_handles == 0;
+  }
+
+  if (!need_tree_cleanup) {
+    return;
+  }
+
+  // Acquire tree_mutex_ -> node_mutex in strict hierarchy order to unlink.
+  std::unique_lock<std::shared_mutex> tree_lock(tree_mutex_);
+  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+  if (!node->delete_pending || node->total_open_handles != 0) {
+    return;
+  }
+  if (!node->is_directory || (node != root_ && node->children.empty())) {
+    unlink_node_from_parent_locked(node);
+  } else {
+    node->delete_pending = false;
+    node->delete_confirmed = false;
+  }
+}
+
+NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
+                                       ULONG disposition_flags) {
+  if (handle == nullptr || handle->node == nullptr ||
+      handle->stream == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  const bool delete_flag = (disposition_flags & FILE_DISPOSITION_DELETE) != 0;
+  const bool ignore_readonly =
+      (disposition_flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) != 0;
+  const std::shared_ptr<filenode>& node = handle->node;
+
+  if (handle->is_named_stream) {
+    std::shared_lock<std::shared_mutex> node_lock(node->node_mutex);
+    if (is_readonly_delete_blocked(node->attributes, delete_flag,
+                                   ignore_readonly)) {
+      return STATUS_CANNOT_DELETE;
+    }
+    std::lock_guard<std::mutex> stream_lock(handle->stream->stream_mutex);
+    apply_disposition_flag(delete_flag, &handle->stream->delete_pending,
+                           &handle->stream->delete_confirmed);
+    return STATUS_SUCCESS;
+  }
+
+  // Acquire tree_mutex_ (shared) before node_mutex only for directories so
+  // emptiness checks respect the global tree_mutex_ -> node_mutex lock order.
+  std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_, std::defer_lock);
+  if (node->is_directory) {
+    tree_lock.lock();
+  }
+  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+  if (is_readonly_delete_blocked(node->attributes, delete_flag,
+                                 ignore_readonly)) {
+    return STATUS_CANNOT_DELETE;
+  }
+  if (node->is_directory && delete_flag) {
+    if (!node->children.empty()) {
+      return STATUS_DIRECTORY_NOT_EMPTY;
+    }
+    if (node == root_) {
+      return STATUS_CANNOT_DELETE;
+    }
+  }
+  apply_disposition_flag(delete_flag, &node->delete_pending,
+                         &node->delete_confirmed);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS fs_filenodes::list_directory(
+    const std::shared_ptr<filenode>& dir_node,
+    std::vector<dir_entry_snapshot>* entries_out) const {
+  if (dir_node == nullptr || entries_out == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!dir_node->is_directory) {
+    return STATUS_NOT_A_DIRECTORY;
+  }
+  entries_out->clear();
+
+  std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_);
+  if (dir_node != root_) {
+    entries_out->push_back(snapshot_node_for_dir(dir_node, L"."));
+    std::shared_ptr<filenode> parent = dir_node->parent.lock();
+    if (parent == nullptr) {
+      parent = dir_node;
+    }
+    entries_out->push_back(snapshot_node_for_dir(parent, L".."));
+  }
+
+  for (const auto& kv : dir_node->children) {
+    entries_out->push_back(
+        snapshot_node_for_dir(kv.second, kv.second->canonical_name));
+  }
+  return STATUS_SUCCESS;
+}
+
+std::vector<stream_entry_snapshot> fs_filenodes::list_streams(
+    const std::shared_ptr<filenode>& node) {
+  std::vector<stream_entry_snapshot> result;
+  if (node == nullptr) {
+    return result;
+  }
+
+  std::shared_lock<std::shared_mutex> node_lock(node->node_mutex);
+  result.reserve(node->streams.size());
+
+  if (!node->is_directory) {
+    auto def_it = node->streams.find(std::wstring());
+    if (def_it != node->streams.end()) {
+      stream_entry_snapshot snap;
+      snap.name = format_data_stream_name(L"");
+      def_it->second->get_sizes(&snap.size, &snap.allocation_size);
+      result.push_back(std::move(snap));
+    }
+  }
+
+  for (const auto& kv : node->streams) {
+    if (kv.first.empty()) {
+      continue;
+    }
+    stream_entry_snapshot snap;
+    {
+      std::lock_guard<std::mutex> stream_lock(kv.second->stream_mutex);
+      snap.name = format_data_stream_name(kv.second->canonical_name);
+      kv.second->get_sizes_locked(&snap.size, &snap.allocation_size);
+    }
+    result.push_back(std::move(snap));
+  }
+  return result;
+}
+
 }  // namespace memfs

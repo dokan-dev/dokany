@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -27,50 +27,78 @@ THE SOFTWARE.
 
 #include "memfs.h"
 
+#include "memfs_operations.h"
+
 #include <spdlog/spdlog.h>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <utility>
 
 namespace memfs {
-void memfs::start() {
-  fs_filenodes = std::make_unique<::memfs::fs_filenodes>();
 
-  DOKAN_OPTIONS dokan_options;
-  ZeroMemory(&dokan_options, sizeof(DOKAN_OPTIONS));
-  dokan_options.Version = DOKAN_VERSION;
-  dokan_options.Options = DOKAN_OPTION_ALT_STREAM |
-                          DOKAN_OPTION_CASE_SENSITIVE;
-  dokan_options.MountPoint = mount_point;
-  dokan_options.SingleThread = single_thread;
-  if (debug_log) {
-    dokan_options.Options |= DOKAN_OPTION_STDERR | DOKAN_OPTION_DEBUG;
-    if (dispatch_driver_logs) {
-      dokan_options.Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
+memfs::memfs(memfs_config config) : config_(std::move(config)) {}
+
+memfs::~memfs() {
+  if (instance_ != nullptr) {
+    stop();
+    wait();
+  }
+}
+
+void memfs::start() {
+  if (config_.mount_point.empty()) {
+    throw std::runtime_error("Mount point error");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mount_point_mutex_);
+    active_mount_point_ = config_.mount_point;
+  }
+
+  tree_ = std::make_unique<fs_filenodes>(config_.case_sensitive);
+
+  // Retain dokan_options_ on the memfs instance: DokanCreateFileSystem stores
+  // the raw pointer for the lifetime of the mount until DokanCloseHandle.
+  // config_.mount_point and config_.unc_name stay immutable for the mount.
+  dokan_options_ = std::make_unique<DOKAN_OPTIONS>();
+  dokan_options_->Version = DOKAN_VERSION;
+  dokan_options_->Options = DOKAN_OPTION_ALT_STREAM;
+  if (config_.case_sensitive) {
+    dokan_options_->Options |= DOKAN_OPTION_CASE_SENSITIVE;
+  }
+  dokan_options_->MountPoint = config_.mount_point.c_str();
+  dokan_options_->SingleThread = config_.single_thread;
+  if (config_.debug_log) {
+    dokan_options_->Options |= DOKAN_OPTION_STDERR | DOKAN_OPTION_DEBUG;
+    if (config_.dispatch_driver_logs) {
+      dokan_options_->Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
     }
   } else {
     spdlog::set_level(spdlog::level::err);
   }
-  // Mount type
-  if (network_drive) {
-    dokan_options.Options |= DOKAN_OPTION_NETWORK;
-    dokan_options.UNCName = unc_name;
-    if (enable_network_unmount) {
-      dokan_options.Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
+  if (config_.network_drive) {
+    dokan_options_->Options |= DOKAN_OPTION_NETWORK;
+    dokan_options_->UNCName = config_.unc_name.c_str();
+    if (config_.enable_network_unmount) {
+      dokan_options_->Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
     }
-  } else if (removable_drive) {
-    dokan_options.Options |= DOKAN_OPTION_REMOVABLE;
+  } else if (config_.removable_drive) {
+    dokan_options_->Options |= DOKAN_OPTION_REMOVABLE;
   } else {
-    dokan_options.Options |= DOKAN_OPTION_MOUNT_MANAGER;
+    dokan_options_->Options |= DOKAN_OPTION_MOUNT_MANAGER;
   }
-  
-  if (current_session
-      && (dokan_options.Options & DOKAN_OPTION_MOUNT_MANAGER) == 0) {
-    dokan_options.Options |= DOKAN_OPTION_CURRENT_SESSION;
-  }
-  
-  dokan_options.Timeout = timeout;
-  dokan_options.GlobalContext = reinterpret_cast<ULONG64>(this);
 
-  NTSTATUS status =
-      DokanCreateFileSystem(&dokan_options, &memfs_operations, &instance);
+  if (config_.current_session &&
+      (dokan_options_->Options & DOKAN_OPTION_MOUNT_MANAGER) == 0) {
+    dokan_options_->Options |= DOKAN_OPTION_CURRENT_SESSION;
+  }
+
+  dokan_options_->Timeout = config_.timeout;
+  dokan_options_->GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(this));
+
+  const NTSTATUS status = DokanCreateFileSystem(dokan_options_.get(),
+                                                &memfs_operations, &instance_);
   switch (status) {
     case DOKAN_SUCCESS:
       break;
@@ -89,17 +117,37 @@ void memfs::start() {
     case DOKAN_VERSION_ERROR:
       throw std::runtime_error("Version error");
     default:
-      spdlog::error(L"DokanMain failed with {}", status);
-      throw std::runtime_error("Unknown error"); // add error status
+      spdlog::error(L"DokanCreateFileSystem failed with {}", status);
+      throw std::runtime_error("Unknown error");
   }
 }
 
 void memfs::wait() {
-  DokanWaitForFileSystemClosed(instance, INFINITE);
-  // Release instance resources
-  DokanCloseHandle(instance);
+  if (instance_ != nullptr) {
+    DokanWaitForFileSystemClosed(instance_, INFINITE);
+    // Release instance resources while dokan_options_ and tree_ remain alive.
+    DokanCloseHandle(instance_);
+    instance_ = nullptr;
+  }
 }
 
-void memfs::stop() { DokanRemoveMountPoint(mount_point); }
+void memfs::stop() {
+  std::wstring target;
+  {
+    std::lock_guard<std::mutex> lock(mount_point_mutex_);
+    target = active_mount_point_;
+  }
+  if (!target.empty()) {
+    DokanRemoveMountPoint(target.c_str());
+  }
+}
 
-} // namespace memfs
+void memfs::set_mounted_point(LPCWSTR mount_point) {
+  if (mount_point == nullptr || mount_point[0] == L'\0') {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mount_point_mutex_);
+  active_mount_point_ = mount_point;
+}
+
+}  // namespace memfs

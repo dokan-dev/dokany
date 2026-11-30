@@ -184,16 +184,23 @@
 									<File Id="memfsX86EXE" Source="..\Win32\$(var.Configuration)\memfs.exe" Name="memfs.exe" KeyPath="yes"/>
 									<File Id="dokanMemFSX86DLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 									<File Id="dokan_memfsX86vcxproj" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj" Name="dokan_memfs.vcxproj" KeyPath="no"/>
+									<File Id="dokan_memfsX86vcxprojfilters" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj.filters" Name="dokan_memfs.vcxproj.filters" KeyPath="no"/>
 									<File Id="filenodeX86CPP" Source="..\samples\dokan_memfs\filenode.cpp" Name="filenode.cpp" KeyPath="no"/>
 									<File Id="filenodeX86H" Source="..\samples\dokan_memfs\filenode.h" Name="filenode.h" KeyPath="no"/>
 									<File Id="filenodesX86CPP" Source="..\samples\dokan_memfs\filenodes.cpp" Name="filenodes.cpp" KeyPath="no"/>
 									<File Id="filenodesX86H" Source="..\samples\dokan_memfs\filenodes.h" Name="filenodes.h" KeyPath="no"/>
+									<File Id="filenodes_createX86CPP" Source="..\samples\dokan_memfs\filenodes_create.cpp" Name="filenodes_create.cpp" KeyPath="no"/>
+									<File Id="filenodes_moveX86CPP" Source="..\samples\dokan_memfs\filenodes_move.cpp" Name="filenodes_move.cpp" KeyPath="no"/>
 									<File Id="mainX86CPP" Source="..\samples\dokan_memfs\main.cpp" Name="main.cpp" KeyPath="no"/>
 									<File Id="memfsX86CPP" Source="..\samples\dokan_memfs\memfs.cpp" Name="memfs.cpp" KeyPath="no"/>
 									<File Id="memfsX86H" Source="..\samples\dokan_memfs\memfs.h" Name="memfs.h" KeyPath="no"/>
+									<File Id="memfs_helperX86CPP" Source="..\samples\dokan_memfs\memfs_helper.cpp" Name="memfs_helper.cpp" KeyPath="no"/>
 									<File Id="memfs_helperX86H" Source="..\samples\dokan_memfs\memfs_helper.h" Name="memfs_helper.h" KeyPath="no"/>
 									<File Id="memfs_operationsX86CPP" Source="..\samples\dokan_memfs\memfs_operations.cpp" Name="memfs_operations.cpp" KeyPath="no"/>
 									<File Id="memfs_operationsX86H" Source="..\samples\dokan_memfs\memfs_operations.h" Name="memfs_operations.h" KeyPath="no"/>
+									<File Id="memfs_securityX86CPP" Source="..\samples\dokan_memfs\memfs_security.cpp" Name="memfs_security.cpp" KeyPath="no"/>
+									<File Id="memfs_securityX86H" Source="..\samples\dokan_memfs\memfs_security.h" Name="memfs_security.h" KeyPath="no"/>
+									<File Id="memfs_readmeX86MD" Source="..\samples\dokan_memfs\README.md" Name="README.md" KeyPath="no"/>
 								</Component>
 							</Directory>
 						</Directory>
@@ -254,16 +261,23 @@
 								<File Id="memfsEXE" Source="..\x64\$(var.Configuration)\memfs.exe" Name="memfs.exe" KeyPath="yes"/>
 								<File Id="dokanMemFSDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 								<File Id="dokan_memfsvcxproj" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj" Name="dokan_memfs.vcxproj" KeyPath="no"/>
+								<File Id="dokan_memfsvcxprojfilters" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj.filters" Name="dokan_memfs.vcxproj.filters" KeyPath="no"/>
 								<File Id="filenodeCPP" Source="..\samples\dokan_memfs\filenode.cpp" Name="filenode.cpp" KeyPath="no"/>
 								<File Id="filenodeH" Source="..\samples\dokan_memfs\filenode.h" Name="filenode.h" KeyPath="no"/>
 								<File Id="filenodesCPP" Source="..\samples\dokan_memfs\filenodes.cpp" Name="filenodes.cpp" KeyPath="no"/>
 								<File Id="filenodesH" Source="..\samples\dokan_memfs\filenodes.h" Name="filenodes.h" KeyPath="no"/>
+								<File Id="filenodes_createCPP" Source="..\samples\dokan_memfs\filenodes_create.cpp" Name="filenodes_create.cpp" KeyPath="no"/>
+								<File Id="filenodes_moveCPP" Source="..\samples\dokan_memfs\filenodes_move.cpp" Name="filenodes_move.cpp" KeyPath="no"/>
 								<File Id="mainCPP" Source="..\samples\dokan_memfs\main.cpp" Name="main.cpp" KeyPath="no"/>
 								<File Id="memfsCPP" Source="..\samples\dokan_memfs\memfs.cpp" Name="memfs.cpp" KeyPath="no"/>
 								<File Id="memfsH" Source="..\samples\dokan_memfs\memfs.h" Name="memfs.h" KeyPath="no"/>
+								<File Id="memfs_helperCPP" Source="..\samples\dokan_memfs\memfs_helper.cpp" Name="memfs_helper.cpp" KeyPath="no"/>
 								<File Id="memfs_helperH" Source="..\samples\dokan_memfs\memfs_helper.h" Name="memfs_helper.h" KeyPath="no"/>
 								<File Id="memfs_operationsCPP" Source="..\samples\dokan_memfs\memfs_operations.cpp" Name="memfs_operations.cpp" KeyPath="no"/>
 								<File Id="memfs_operationsH" Source="..\samples\dokan_memfs\memfs_operations.h" Name="memfs_operations.h" KeyPath="no"/>
+								<File Id="memfs_securityCPP" Source="..\samples\dokan_memfs\memfs_security.cpp" Name="memfs_security.cpp" KeyPath="no"/>
+								<File Id="memfs_securityH" Source="..\samples\dokan_memfs\memfs_security.h" Name="memfs_security.h" KeyPath="no"/>
+								<File Id="memfs_readmeMD" Source="..\samples\dokan_memfs\README.md" Name="README.md" KeyPath="no"/>
 							</Component>
 						</Directory>
 						<Directory Id="FUSEMIRRORDIR" Name="fuse_mirror">
