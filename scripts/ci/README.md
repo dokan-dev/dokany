@@ -39,7 +39,7 @@ runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-d
 
 | Job | Runner | What it does |
 | :--- | :--- | :--- |
-| `Validate CI scripts` | `ubuntu-latest` | [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher), `scripts/run_ifstest.ps1` (`Find-IfsTestCreateProcFailure`), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), and Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`. Skipped on `schedule` and `crash_selftest` runs. |
+| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), `scripts/run_ifstest.ps1` (`Find-IfsTestCreateProcFailure`), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver` path modes), and `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer. Skipped on `schedule` and `crash_selftest` runs. |
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
 | `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests) and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
 | `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
@@ -187,8 +187,9 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 - **Download integrity and cache isolation:** `setup-x86_64.exe` is GPG-verified by [`install_cygwin.ps1`](install_cygwin.ps1) against Cygwin's pinned
   key (`56405CF6FCC81574682A5D561A698DE9E2E56300`, fetched fresh each run with cached outage fallback and `GOODSIG` + `VALIDSIG` enforcement); Win32-OpenSSH (`bake_image.sh`), HLK IFSTest MSIs/CABs
   (`scripts/install_wlk_ifstest.ps1`), and `dokan_fstest` dependencies
-  ([`tests/fstest/deps.json`](../../tests/fstest/deps.json)) are SHA-256 verified. Build caches (WDK
-  NuGet, Cygwin, `fstest-deps`) are read-only on pull requests (`actions/cache/save` is skipped), and any
+  ([`tests/fstest/deps.json`](../../tests/fstest/deps.json)) are SHA-256 verified. Build and analysis caches (`wdk-nuget` via [`.github/actions/restore-wdk-nuget`](../../.github/actions/restore-wdk-nuget/action.yml),
+  `wix-nuget`, `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`, `fstest-deps`, `codeql-whcp`,
+  `sonar-scanner`, `sonar-cache`, and `doxygen-linux`) are read-only on pull requests (`actions/cache/save` is skipped), and any
   VM-image caches created by a pull request are scoped to `refs/pull/<N>/merge` (so they cannot replace
   `master` images) and cleaned up (along with any in-flight `pull_request` runs) when the PR closes or merges by
   [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml).

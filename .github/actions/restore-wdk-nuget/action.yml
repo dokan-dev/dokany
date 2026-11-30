@@ -1,0 +1,32 @@
+name: Restore WDK NuGet packages
+description: Restores Windows Driver Kit NuGet packages into packages/ with Actions caching (read-only on PRs) and 3-attempt retry.
+
+runs:
+  using: composite
+  steps:
+    - name: Restore WDK NuGet packages cache
+      id: wdk-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: packages
+        key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
+
+    - name: Restore WDK NuGet packages
+      if: steps.wdk-cache.outputs.cache-hit != 'true'
+      shell: powershell
+      run: |
+        $ErrorActionPreference = 'Stop'
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+          & nuget restore .\sys\packages.config -PackagesDirectory .\packages
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          if ($attempt -eq 3) { throw "nuget restore failed after 3 attempts (exit code $LASTEXITCODE)" }
+          Write-Warning "nuget restore attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
+          Start-Sleep -Seconds 10
+        }
+
+    - name: Save WDK NuGet packages cache
+      if: github.event_name != 'pull_request' && steps.wdk-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: packages
+        key: ${{ steps.wdk-cache.outputs.cache-primary-key }}

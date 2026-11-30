@@ -8,6 +8,8 @@
 #   5. scripts/ci/vm/run_guest_tests.ps1 Session-0 trampoline & collect_guest_diagnostics.ps1 syntax
 #   6. scripts/ci/vm/run_vm_tests.sh boot retries, idle watchdog, & QEMU monitor stall diagnostics
 #   7. scripts/ci/vm/image_cache_key.sh determinism & independence from runtime-only common.sh
+#   8. scripts/ci/classify_changes.py path modes (code/sonar/driver) & git-diff collection
+#   9. codeql-driver.yml SARIF %SRCROOT% path normalizer
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
 set -euo pipefail
 
@@ -820,42 +822,128 @@ if [[ "$key_before" == "$key_after_prov" ]]; then
 fi
 echo "image_cache_key.sh unit tests passed."
 
-echo "=== 5. build-and-test.yml changes path classifier ==="
+echo "=== 5. Shared scripts/ci/classify_changes.py path classifier ==="
 python3 - << 'EOF'
 import os
-import re
 import subprocess
-import textwrap
+import tempfile
 
-with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
-    workflow = f.read()
-
-m = re.search(
-    r"CHANGED_FILES=\"\$changed_files\" python3 - <<'CHANGES_PY'\n(.*?)\n[ \t]*CHANGES_PY(?:\r?\n|\Z)",
-    workflow,
-    re.S,
-)
-assert m, 'Failed to extract CHANGES_PY heredoc from build-and-test.yml'
-classifier = textwrap.dedent(m.group(1))
-
-def classify(paths):
-    env = dict(os.environ, CHANGED_FILES='\n'.join(paths))
-    return subprocess.check_output(
-        ['python3', '-'],
-        input=classifier.encode('utf-8'),
-        env=env,
+def classify(mode, paths):
+    out = subprocess.check_output(
+        ['python3', 'scripts/ci/classify_changes.py', '--mode', mode, '--from-stdin'],
+        input=('\n'.join(paths) + ('\n' if paths else '')).encode('utf-8'),
     ).decode('utf-8').strip()
+    return out
 
-assert classify(['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md']) == 'false'
-assert classify(['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
-assert classify(['.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/dependabot.yml']) == 'false'
-assert classify(['CHANGELOG.md']) == 'true'
-assert classify(['tests/fstest/LICENSE']) == 'true'
-assert classify(['tests/fstest/baselines/dokan_memfs.json']) == 'true'
-assert classify(['README.md', 'sys/create.c']) == 'true'
-assert classify(['.github/workflows/build-and-test.yml']) == 'true'
-assert classify([]) == 'true'  # fail-open on empty diff
-print('build-and-test.yml changes path classifier unit tests passed.')
+# --mode code (build-and-test.yml)
+assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md']) == 'false'
+assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
+assert classify('code', ['.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
+assert classify('code', ['CHANGELOG.md']) == 'true'
+assert classify('code', ['tests/fstest/LICENSE']) == 'true'
+assert classify('code', ['tests/fstest/baselines/dokan_memfs.json']) == 'true'
+assert classify('code', ['README.md', 'sys/create.c']) == 'true'
+assert classify('code', ['.github/workflows/build-and-test.yml']) == 'true'
+assert classify('code', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
+assert classify('code', ['scripts/ci/classify_changes.py']) == 'true'
+assert classify('code', []) == 'true'  # fail-open on empty diff
+
+# --mode sonar (sonarcloud.yml)
+assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
+assert classify('sonar', ['tests/fstest/core/foo.cpp', 'scripts/ci/classify_changes.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
+assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql-driver.yml']) == 'false'
+assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
+assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
+assert classify('sonar', ['scripts/sonar-build.ps1']) == 'true'
+assert classify('sonar', ['dokan/create.c']) == 'true'
+assert classify('sonar', []) == 'true'  # fail-open on empty diff
+
+# --mode driver (codeql-driver.yml)
+assert classify('driver', ['README.md', 'dokan/create.c', 'samples/mirror/mirror.c', 'scripts/ci/classify_changes.py']) == 'false'
+assert classify('driver', ['sys/dokan.h']) == 'true'
+assert classify('driver', ['sys/util/fcb.c']) == 'true'
+assert classify('driver', ['Dokan.props']) == 'true'
+assert classify('driver', ['dokan.sln']) == 'true'
+assert classify('driver', ['scripts/build_helper.ps1']) == 'true'
+assert classify('driver', ['.github/workflows/codeql-driver.yml']) == 'true'
+assert classify('driver', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
+assert classify('driver', []) == 'true'  # fail-open on empty diff
+
+# --github-output contract (writes <key>=true|false)
+with tempfile.TemporaryDirectory() as tmp:
+    gh_out = os.path.join(tmp, 'github_output.txt')
+    env = dict(os.environ, GITHUB_OUTPUT=gh_out)
+    subprocess.run(
+        ['python3', 'scripts/ci/classify_changes.py', '--mode', 'driver', '--from-stdin', '--github-output', 'driver'],
+        input=b'sys/create.c\n',
+        env=env,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    with open(gh_out, encoding='utf-8') as f:
+        assert f.read().strip() == 'driver=true'
+
+# Real git-diff collection (--event push / pull_request, core.quotePath=false, fail-open)
+classifier_abs = os.path.abspath('scripts/ci/classify_changes.py')
+with tempfile.TemporaryDirectory() as tmp:
+    def git_run(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp, text=True).strip()
+
+    # Non-git directory fails open
+    non_git_out = subprocess.check_output(
+        ['python3', classifier_abs, '--mode', 'code', '--event', 'pull_request'],
+        cwd=tmp,
+        text=True,
+    ).strip()
+    assert non_git_out == 'true'
+
+    git_run('init', '-b', 'master')
+    git_run('config', 'user.email', 'ci-test@example.com')
+    git_run('config', 'user.name', 'CI Test')
+    os.makedirs(os.path.join(tmp, 'documentations'), exist_ok=True)
+    with open(os.path.join(tmp, 'README.md'), 'w', encoding='utf-8') as f:
+        f.write('v1\n')
+    git_run('add', 'README.md')
+    git_run('commit', '-m', 'init')
+    base_sha = git_run('rev-parse', 'HEAD')
+
+    # Non-ASCII doc path must not be octal-quoted into a false positive
+    non_ascii_doc = os.path.join(tmp, 'documentations', 'caf\u00e9.md')
+    with open(non_ascii_doc, 'w', encoding='utf-8') as f:
+        f.write('doc\n')
+    git_run('add', 'documentations')
+    git_run('commit', '-m', 'non-ascii doc')
+
+    for mode in ('code', 'driver', 'sonar'):
+        assert subprocess.check_output(
+            ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
+            cwd=tmp, text=True,
+        ).strip() == 'false'
+        assert subprocess.check_output(
+            ['python3', classifier_abs, '--mode', mode, '--event', 'pull_request'],
+            cwd=tmp, text=True,
+        ).strip() == 'false'
+
+    # Zero SHA and unknown SHA fail open on push
+    for bad_sha in ('0' * 40, 'f' * 40):
+        assert subprocess.check_output(
+            ['python3', classifier_abs, '--mode', 'code', '--event', 'push', '--before-sha', bad_sha],
+            cwd=tmp, text=True,
+        ).strip() == 'true'
+
+    # Driver source file triggers all three modes
+    os.makedirs(os.path.join(tmp, 'sys'), exist_ok=True)
+    with open(os.path.join(tmp, 'sys', 'create.c'), 'w', encoding='utf-8') as f:
+        f.write('/* stub */\n')
+    git_run('add', 'sys/create.c')
+    git_run('commit', '-m', 'driver change')
+    for mode in ('code', 'driver', 'sonar'):
+        assert subprocess.check_output(
+            ['python3', classifier_abs, '--mode', mode, '--event', 'pull_request'],
+            cwd=tmp, text=True,
+        ).strip() == 'true'
+
+print('scripts/ci/classify_changes.py unit tests passed.')
 EOF
 
 echo "=== 6. codeql-driver.yml SARIF %SRCROOT% path normalizer ==="

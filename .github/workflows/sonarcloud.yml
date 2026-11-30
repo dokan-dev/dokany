@@ -4,62 +4,58 @@ on:
   push:
     branches:
       - master
-    paths-ignore:
-      - 'README.md'
-      - '**/README.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - 'CHANGELOG.md'
-      - 'documentations/**'
-      - 'tests/fstest/**'
-      - 'scripts/ci/**'
-      - '.clang-format'
-      - '.clang-tidy'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.github/dependabot.yml'
-      - '.github/workflows/build-and-test.yml'
-      - '.github/workflows/cleanup-pr-caches.yml'
-      - '.github/workflows/docs.yml'
-      - '.github/workflows/clang-format.yml'
-      - '.github/workflows/fstest-ntfs.yml'
-      - '.github/workflows/codeql-driver.yml'
   pull_request:
     types: [opened, synchronize, reopened]
-    paths-ignore:
-      - 'README.md'
-      - '**/README.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - 'CHANGELOG.md'
-      - 'documentations/**'
-      - 'tests/fstest/**'
-      - 'scripts/ci/**'
-      - '.clang-format'
-      - '.clang-tidy'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.github/dependabot.yml'
-      - '.github/workflows/build-and-test.yml'
-      - '.github/workflows/cleanup-pr-caches.yml'
-      - '.github/workflows/docs.yml'
-      - '.github/workflows/clang-format.yml'
-      - '.github/workflows/fstest-ntfs.yml'
-      - '.github/workflows/codeql-driver.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: sonarcloud-${{ github.ref }}
+  group: sonarcloud-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
-  sonarcloud:
-    name: Build & Analyze (SonarCloud)
+  changes:
+    name: Detect SonarCloud changes
     # Skip fork PRs where repository secrets are unavailable.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sonar: ${{ steps.detect.outputs.sonar }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
+            echo "sonar=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/ci/classify_changes.py \
+            --mode sonar \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output sonar
+
+  sonarcloud:
+    name: Build & Analyze (SonarCloud)
+    needs: [changes]
+    # Skip fork PRs where repository secrets are unavailable.
+    if: needs.changes.outputs.sonar == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     steps:
@@ -70,32 +66,8 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Restore WDK NuGet packages cache
-        id: cache-wdk
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: packages
-          key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
-
       - name: Restore WDK NuGet packages
-        if: steps.cache-wdk.outputs.cache-hit != 'true'
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            & nuget restore .\sys\packages.config -PackagesDirectory .\packages
-            if ($LASTEXITCODE -eq 0) { exit 0 }
-            if ($attempt -eq 3) { throw "nuget restore failed after 3 attempts (exit code $LASTEXITCODE)" }
-            Write-Warning "nuget restore attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
-            Start-Sleep -Seconds 10
-          }
-
-      - name: Save WDK NuGet packages cache
-        if: github.event_name != 'pull_request' && steps.cache-wdk.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: packages
-          key: ${{ steps.cache-wdk.outputs.cache-primary-key }}
+        uses: ./.github/actions/restore-wdk-nuget
 
       - name: Restore SonarScanner CLI cache
         id: cache-sonar-tools

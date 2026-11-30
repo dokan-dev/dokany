@@ -64,40 +64,11 @@ jobs:
             echo "driver=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          changed_files=""
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-              changed_files="$(git diff --name-only HEAD^1 HEAD)"
-            fi
-          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            if [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              changed_files="$(git diff --name-only "$BEFORE_SHA" HEAD)"
-            fi
-          fi
-
-          driver=$(CHANGED_FILES="$changed_files" python3 - <<'DRIVER_CHANGES_PY'
-          import os
-
-          DRIVER_EXACT = {
-              'Dokan.props',
-              'dokan.sln',
-              'scripts/build_helper.ps1',
-              '.github/workflows/codeql-driver.yml',
-          }
-
-          files = [line.strip().replace('\\', '/') for line in os.environ.get('CHANGED_FILES', '').splitlines() if line.strip()]
-          # Fail-open when diff is unavailable so driver changes are never skipped.
-          if not files:
-              print('true')
-          elif any(f.startswith('sys/') or f in DRIVER_EXACT for f in files):
-              print('true')
-          else:
-              print('false')
-          DRIVER_CHANGES_PY
-          )
-          echo "driver=${driver}" >> "$GITHUB_OUTPUT"
-          echo "Detected kernel driver input changes: ${driver}"
+          python3 scripts/ci/classify_changes.py \
+            --mode driver \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output driver
 
   analyze:
     name: Analyze dokan3.sys (WHCP 26H1)
@@ -115,32 +86,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Restore WDK NuGet packages cache
-        id: wdk-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: packages
-          key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
-
       - name: Restore WDK NuGet packages
-        if: steps.wdk-cache.outputs.cache-hit != 'true'
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            & nuget restore .\sys\packages.config -PackagesDirectory .\packages
-            if ($LASTEXITCODE -eq 0) { exit 0 }
-            if ($attempt -eq 3) { throw "nuget restore failed after 3 attempts (exit code $LASTEXITCODE)" }
-            Write-Warning "nuget restore attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
-            Start-Sleep -Seconds 10
-          }
-
-      - name: Save WDK NuGet packages cache
-        if: github.event_name != 'pull_request' && steps.wdk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: packages
-          key: ${{ steps.wdk-cache.outputs.cache-primary-key }}
+        uses: ./.github/actions/restore-wdk-nuget
 
       - name: Restore WHCP CodeQL CLI and driver packs cache
         id: codeql-cache
