@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Behavioral unit tests for CI failure/post-merge paths that green CI runs never
 # exercise directly:
-#   1. cleanup-pr-caches.yml jq run-matcher (fork/deleted-fork/same-repo/self/pagination)
+#   1. cleanup-pr-caches.yml jq run-matcher & master cache pruning filter
 #   2. scripts/run_ifstest.ps1 Find-IfsTestCreateProcFailure (Set-StrictMode -Version 2)
 #   3. scripts/ci/install_cygwin.ps1 Assert-CygwinGpgVerification (GOODSIG/EXPKEYSIG/REVKEYSIG)
 #   4. scripts/ci/vm/provisioning/verifier_helpers.ps1 Driver Verifier guards
 #   5. scripts/ci/vm/run_guest_tests.ps1 Session-0 trampoline & collect_guest_diagnostics.ps1 syntax
-#   6. scripts/ci/vm/run_vm_tests.sh boot retries & QEMU monitor stall diagnostics
+#   6. scripts/ci/vm/run_vm_tests.sh boot retries, idle watchdog, & QEMU monitor stall diagnostics
+#   7. scripts/ci/vm/image_cache_key.sh determinism & independence from runtime-only common.sh
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
 set -euo pipefail
 
@@ -98,6 +99,64 @@ assert run_filter(1368, 'b' * 40, '', 'feat') == ['201']
 
 # Closed same-repo PR whose .pull_requests was cleared: matches 201 (pr) and 203 (branch).
 assert run_filter(1368, 'f' * 40, 'dokan-dev/dokany', 'same-repo') == ['201', '203']
+
+m_prune = re.search(
+    r"read -r -d '' prune_jq_filter <<'PRUNE_JQ' \|\| true\n(.*?)\n[ \t]*PRUNE_JQ(?:\r?\n|\Z)",
+    workflow,
+    re.S,
+)
+assert m_prune, 'Failed to extract prune_jq_filter heredoc from cleanup-pr-caches.yml'
+prune_jq_filter = textwrap.dedent(m_prune.group(1))
+
+h1, h2, h3 = '1' * 64, '2' * 64, '3' * 64
+cache_pages = json.dumps({
+    'actions_caches': [
+        # server2022: newest (10) kept; older & stale (11) pruned; older & recently accessed (12) kept
+        {'id': 10, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h3}',
+         'created_at': '2026-11-29T18:00:00.000000000Z', 'last_accessed_at': '2026-11-29T18:30:00.000000000Z', 'size_in_bytes': 3000},
+        {'id': 11, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h1}',
+         'created_at': '2026-11-28T10:00:00.000000000Z', 'last_accessed_at': '2026-11-29T10:00:00.000000000Z', 'size_in_bytes': 3100},
+        {'id': 12, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h2}',
+         'created_at': '2026-11-28T12:00:00.000000000Z', 'last_accessed_at': '2026-11-29T19:30:00.000000000Z', 'size_in_bytes': 3200},
+        # server2025: single entry must never be pruned
+        {'id': 20, 'ref': 'refs/heads/master', 'key': f'vm-image-server2025-{h1}',
+         'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 4000},
+        # legacy cygwin-packages superseded by cygwin-installed -> pruned
+        {'id': 30, 'ref': 'refs/heads/master', 'key': 'cygwin-installed-2026-w48',
+         'created_at': '2026-11-29T12:00:00Z', 'last_accessed_at': '2026-11-29T12:00:00Z', 'size_in_bytes': 200},
+        {'id': 31, 'ref': 'refs/heads/master', 'key': 'cygwin-packages-2026-w48',
+         'created_at': '2026-11-28T12:00:00Z', 'last_accessed_at': '2026-11-29T11:00:00Z', 'size_in_bytes': 150},
+    ]
+}) + '\n' + json.dumps({
+    'actions_caches': [
+        # fstest-tools-bin keeps newest 2 (40, 41) and prunes stale 3rd (42)
+        {'id': 40, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261129-aaa',
+         'created_at': '2026-11-29T15:00:00Z', 'last_accessed_at': '2026-11-29T15:00:00Z', 'size_in_bytes': 50},
+        {'id': 41, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261122-bbb',
+         'created_at': '2026-11-28T15:00:00Z', 'last_accessed_at': '2026-11-28T15:00:00Z', 'size_in_bytes': 50},
+        {'id': 42, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261115-ccc',
+         'created_at': '2026-11-27T15:00:00Z', 'last_accessed_at': '2026-11-27T15:00:00Z', 'size_in_bytes': 50},
+        # sonar-cache keeps newest (45) and prunes stale older entry (46)
+        {'id': 45, 'ref': 'refs/heads/master', 'key': 'sonar-cache-Windows-new',
+         'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 120},
+        {'id': 46, 'ref': 'refs/heads/master', 'key': 'sonar-cache-Windows-old',
+         'created_at': '2026-11-27T16:00:00Z', 'last_accessed_at': '2026-11-27T16:00:00Z', 'size_in_bytes': 120},
+        # Non-master ref and unrecognized key must NEVER be pruned
+        {'id': 50, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-server2022-{h1}',
+         'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 3000},
+        {'id': 60, 'ref': 'refs/heads/master', 'key': 'unknown-custom-cache-1',
+         'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 10},
+        {'id': 61, 'ref': 'refs/heads/master', 'key': 'unknown-custom-cache-2',
+         'created_at': '2026-11-21T00:00:00Z', 'last_accessed_at': '2026-11-21T00:00:00Z', 'size_in_bytes': 10},
+    ]
+})
+
+prune_out = subprocess.check_output(
+    ['jq', '-s', '-r', '--arg', 'cutoff', '2026-11-29T18:00:00Z', prune_jq_filter],
+    input=cache_pages.encode('utf-8'),
+).decode('utf-8').splitlines()
+pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
+assert pruned_ids == ['11', '31', '42', '46'], f'Unexpected pruned cache IDs: {pruned_ids}'
 
 print('cleanup-pr-caches.yml jq unit tests passed.')
 EOF
@@ -516,6 +575,11 @@ while IFS= read -r line; do
   if [[ "$line" == screendump\ * ]]; then
     out_path="${line#screendump }"
     printf 'P6\n1 1\n255\n000' > "$out_path"
+  elif [[ "$line" == "nmi" ]]; then
+    if [[ -n "${MOCK_STATE:-}" ]]; then
+      : > "$MOCK_STATE/nmi_sent"
+    fi
+    printf '\x1b[K(qemu) nmi\r\n'
   else
     printf '\x1b[K(qemu) %s\r\nstub-out: %s\r\n' "$line" "$line"
   fi
@@ -538,7 +602,17 @@ case "$cmd" in
     echo "ready"
     ;;
   *"LastBootUpTime"*)
-    echo "2026-11-27T19:00:00.0000000Z"
+    if [[ -f "$MOCK_STATE/nmi_sent" ]]; then
+      echo "2026-11-27T19:05:00.0000000Z"
+    else
+      echo "2026-11-27T19:00:00.0000000Z"
+    fi
+    ;;
+  *"run_guest_tests.ps1"*)
+    if [[ "${MOCK_HANG_GUEST:-0}" == "1" ]]; then
+      echo "starting guest tests..."
+      sleep 30
+    fi
     ;;
   *"Stop-Computer"*)
     if [[ -f "$MOCK_STATE/qemu.pid" ]]; then
@@ -593,6 +667,11 @@ if grep -Fq 'hv_time' "$STATE_3A/qemu_args"; then
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 fi
+grep -Fq 'cache=unsafe' "$STATE_3A/qemu_args" || {
+  echo "FAIL (3a): expected cache=unsafe on throw-away overlay in qemu args" >&2
+  cat "$STATE_3A/qemu_args" >&2
+  exit 1
+}
 grep -q 'Boot to SSH:.*(retries: 1)' "$OUT_3A" || { echo "FAIL (3a): missing retries: 1 in summary" >&2; cat "$OUT_3A" >&2; exit 1; }
 [[ -s "$RES_3A/no-ssh-screen.ppm" ]] || { echo "FAIL (3a): no-ssh-screen.ppm was not retained on retry recovery" >&2; exit 1; }
 [[ -s "$RES_3A/boot-stall-diag.txt" ]] || { echo "FAIL (3a): boot-stall-diag.txt missing after transient stall" >&2; exit 1; }
@@ -670,13 +749,75 @@ for n in 1 2 3 4; do
   }
 done
 
-# 3c. Invalid boot retry env var is rejected immediately with exit code 2.
+# 3c. Invalid retry/timeout env vars are rejected immediately with exit code 2.
 rc_3c=0
 BOOT_MAX_ATTEMPTS=0 ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3B" shard1 >/dev/null 2>&1 || rc_3c=$?
 if [[ $rc_3c -ne 2 ]]; then
   echo "FAIL (3c): expected exit code 2 for BOOT_MAX_ATTEMPTS=0, got $rc_3c" >&2
   exit 1
 fi
-echo "run_vm_tests.sh boot retry & monitor stall diagnostics unit tests passed."
+rc_3c_idle=0
+GUEST_IDLE_TIMEOUT=-1 ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3B" shard1 >/dev/null 2>&1 || rc_3c_idle=$?
+if [[ $rc_3c_idle -ne 2 ]]; then
+  echo "FAIL (3c): expected exit code 2 for GUEST_IDLE_TIMEOUT=-1, got $rc_3c_idle" >&2
+  exit 1
+fi
+
+# 3d. Idle SSH watchdog fires before GUEST_TEST_TIMEOUT, captures pre-NMI QEMU monitor diagnostics,
+# saves hang-screen.ppm, and injects NMI.
+STATE_3D="$VM_TEST_DIR/state-3d"
+RES_3D="$VM_TEST_DIR/results-3d"
+mkdir -p "$STATE_3D" "$RES_3D"
+OUT_3D="$VM_TEST_DIR/out-3d.log"
+rc_3d=0
+PATH="$MOCK_BIN:$PATH" \
+  MOCK_STATE="$STATE_3D" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_HANG_GUEST=1 \
+  GUEST_TEST_TIMEOUT=60 \
+  GUEST_IDLE_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3D" shard1 > "$OUT_3D" 2>&1 || rc_3d=$?
+if [[ $rc_3d -eq 0 ]]; then
+  echo "FAIL (3d): expected non-zero exit when guest hits idle watchdog" >&2
+  cat "$OUT_3D" >&2
+  exit 1
+fi
+grep -Fq 'idle timeout (1s without guest output)' "$OUT_3D" || {
+  echo "FAIL (3d): expected idle timeout reason in output" >&2
+  cat "$OUT_3D" >&2
+  exit 1
+}
+[[ -f "$STATE_3D/nmi_sent" ]] || { echo "FAIL (3d): NMI was not injected on idle timeout" >&2; exit 1; }
+[[ -s "$RES_3D/hang-screen.ppm" ]] || { echo "FAIL (3d): hang-screen.ppm missing on idle timeout" >&2; exit 1; }
+[[ -s "$RES_3D/boot-stall-diag.txt" ]] || { echo "FAIL (3d): pre-NMI boot-stall-diag.txt missing" >&2; exit 1; }
+grep -Fq 'pre-NMI (idle timeout (1s without guest output))' "$RES_3D/boot-stall-diag.txt" || {
+  echo "FAIL (3d): boot-stall-diag.txt missing pre-NMI context" >&2
+  cat "$RES_3D/boot-stall-diag.txt" >&2
+  exit 1
+}
+echo "run_vm_tests.sh boot retry, idle watchdog, & monitor stall diagnostics unit tests passed."
+
+echo "=== 4. image_cache_key.sh determinism & independence from common.sh ==="
+KEY_COPY="$WORK_DIR/repo-copy"
+mkdir -p "$KEY_COPY/scripts/ci/vm" "$KEY_COPY/scripts" "$KEY_COPY/cert"
+cp -r scripts/ci/vm/os scripts/ci/vm/provisioning "$KEY_COPY/scripts/ci/vm/"
+cp scripts/ci/vm/image_cache_key.sh scripts/ci/vm/bake_image.sh scripts/ci/vm/common.sh "$KEY_COPY/scripts/ci/vm/"
+cp scripts/install_wlk_ifstest.ps1 "$KEY_COPY/scripts/"
+cp cert/DokanCA.cer "$KEY_COPY/cert/"
+key_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+echo "# runtime-only comment" >> "$KEY_COPY/scripts/ci/vm/common.sh"
+key_after_common="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+if [[ "$key_before" != "$key_after_common" ]]; then
+  echo "FAIL (4): image_cache_key.sh changed when runtime-only common.sh changed ($key_before vs $key_after_common)" >&2
+  exit 1
+fi
+echo "# provisioning change" >> "$KEY_COPY/scripts/ci/vm/provisioning/provision_guest.ps1"
+key_after_prov="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+if [[ "$key_before" == "$key_after_prov" ]]; then
+  echo "FAIL (4): image_cache_key.sh did not change when provisioning/provision_guest.ps1 changed" >&2
+  exit 1
+fi
+echo "image_cache_key.sh unit tests passed."
 
 echo "=== All CI script unit tests passed ==="

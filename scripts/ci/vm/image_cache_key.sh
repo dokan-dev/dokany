@@ -16,10 +16,11 @@ fi
 
 mapfile -t files < <(
   {
+    # Intentionally omit scripts/ci/vm/common.sh: it only holds runtime helpers
+    # and QEMU_CPU launch flags, which do not change the baked disk image.
     printf '%s\n' \
       "scripts/ci/vm/os/${OS_ID}.env" \
       "scripts/ci/vm/bake_image.sh" \
-      "scripts/ci/vm/common.sh" \
       "scripts/install_wlk_ifstest.ps1" \
       "cert/DokanCA.cer"
     (cd "$REPO_ROOT" && find scripts/ci/vm/provisioning -type f | LC_ALL=C sort)
