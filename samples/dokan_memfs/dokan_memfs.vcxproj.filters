@@ -15,10 +15,16 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="FileNode.cpp">
+    <ClCompile Include="filenode.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="memfs_operations.cpp">
+    <ClCompile Include="filenodes.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="filenodes_create.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="filenodes_move.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="main.cpp">
@@ -27,27 +33,33 @@
     <ClCompile Include="memfs.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="filenodes.cpp">
+    <ClCompile Include="memfs_helper.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="memfs_helper.cpp">
+    <ClCompile Include="memfs_operations.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="memfs_security.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="FileNode.h">
+    <ClInclude Include="filenode.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="memfs_operations.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="memfs_helper.h">
+    <ClInclude Include="filenodes.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="memfs.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="filenodes.h">
+    <ClInclude Include="memfs_helper.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="memfs_operations.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="memfs_security.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

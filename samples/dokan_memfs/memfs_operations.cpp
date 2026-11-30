@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -26,738 +26,482 @@ THE SOFTWARE.
 */
 
 #include "memfs_operations.h"
+
+#include "memfs.h"
+#include "filenodes.h"
+#include "filenode.h"
 #include "memfs_helper.h"
 
-#include <sddl.h>
 #include <spdlog/spdlog.h>
-#include <iostream>
-#include <mutex>
-#include <sstream>
-#include <unordered_map>
+#include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace memfs {
-static const DWORD g_volumserial = 0x19831116;
+namespace {
 
-static NTSTATUS create_main_stream(
-    fs_filenodes* fs_filenodes, const std::wstring& filename,
-    const std::pair<std::wstring, std::wstring>& stream_names,
-    DWORD file_attributes_and_flags,
-    PDOKAN_IO_SECURITY_CONTEXT security_context) {
-  // When creating a new a alternated stream, we need to be sure
-  // the main stream exist otherwise we create it.
-  auto main_stream_name =
-      memfs_helper::GetFileNameStreamLess(filename, stream_names);
-  if (!fs_filenodes->find(main_stream_name)) {
-    spdlog::info(L"create_main_stream: we create the maing stream {}", main_stream_name);
-    auto n = fs_filenodes->add(std::make_shared<filenode>(main_stream_name, false,
-                                   file_attributes_and_flags, security_context),
-        {});
-    if (n != STATUS_SUCCESS) return n;
+constexpr DWORD kVolumeSerial = 0x19831116;
+constexpr ULONG kDefaultAllocationUnitSize = 4096;
+
+memfs* get_memfs(PDOKAN_FILE_INFO dokan_file_info) {
+  if (dokan_file_info == nullptr || dokan_file_info->DokanOptions == nullptr) {
+    return nullptr;
   }
-  return STATUS_SUCCESS;
+  return reinterpret_cast<memfs*>(
+      static_cast<uintptr_t>(dokan_file_info->DokanOptions->GlobalContext));
 }
 
+fs_filenodes* get_fs(PDOKAN_FILE_INFO dokan_file_info) {
+  memfs* instance = get_memfs(dokan_file_info);
+  if (instance == nullptr) {
+    return nullptr;
+  }
+  return instance->tree();
+}
+
+// Resolves dokan_file_info->Context and enforces the invariant that every valid
+// open_handle pins non-null node and stream references.
+open_handle* get_open_handle(PDOKAN_FILE_INFO dokan_file_info) {
+  if (dokan_file_info == nullptr || dokan_file_info->Context == 0) {
+    return nullptr;
+  }
+  auto* handle = reinterpret_cast<open_handle*>(
+      static_cast<uintptr_t>(dokan_file_info->Context));
+  if (handle->node == nullptr || handle->stream == nullptr) {
+    return nullptr;
+  }
+  return handle;
+}
+
+ULONG get_allocation_unit_size(PDOKAN_FILE_INFO dokan_file_info) {
+  if (dokan_file_info != nullptr && dokan_file_info->DokanOptions != nullptr &&
+      dokan_file_info->DokanOptions->AllocationUnitSize != 0) {
+    return dokan_file_info->DokanOptions->AllocationUnitSize;
+  }
+  return kDefaultAllocationUnitSize;
+}
+
+}  // namespace
+
+// ZwCreateFile contract: sets dokan_file_info->IsDirectory and stores an owned
+// open_handle* in dokan_file_info->Context on every successful open/create. For
+// FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE, returning
+// STATUS_OBJECT_NAME_COLLISION signals Dokan that an existing object was opened
+// (completing with FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED).
 static NTSTATUS DOKAN_CALLBACK
-memfs_createfile(LPCWSTR filename, PDOKAN_IO_SECURITY_CONTEXT security_context,
-                 ACCESS_MASK desiredaccess, ULONG fileattributes,
-                 ULONG /*shareaccess*/, ULONG createdisposition,
-                 ULONG createoptions, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  ACCESS_MASK generic_desiredaccess;
-  DWORD creation_disposition;
-  DWORD file_attributes_and_flags;
-
-  DokanMapKernelToUserCreateFileFlags(
-      desiredaccess, fileattributes, createoptions, createdisposition,
-      &generic_desiredaccess, &file_attributes_and_flags,
-      &creation_disposition);
-
-  auto filename_str = std::wstring(filename);
-  memfs_helper::RemoveStreamType(filename_str);
-
-  auto f = filenodes->find(filename_str);
-  auto stream_names = memfs_helper::GetStreamNames(filename_str);
-
-  spdlog::info(L"CreateFile: {} with node: {}", filename_str, (f != nullptr));
-
-  // We only support filename length under 255.
-  // See GetVolumeInformation - MaximumComponentLength
-  if (stream_names.first.length() > 255) return STATUS_OBJECT_NAME_INVALID;
-
-  // Windows will automatically try to create and access different system
-  // directories.
-  if (filename_str == L"\\System Volume Information" ||
-      filename_str == L"\\$RECYCLE.BIN") {
-    return STATUS_NO_SUCH_FILE;
+memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
+                 ACCESS_MASK desired_access, ULONG file_attributes,
+                 ULONG share_access, ULONG create_disposition,
+                 ULONG create_options, PDOKAN_FILE_INFO dokan_file_info) {
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
 
-  if (f && f->is_directory) {
-    if (createoptions & FILE_NON_DIRECTORY_FILE)
-      return STATUS_FILE_IS_A_DIRECTORY;
-    dokanfileinfo->IsDirectory = true;
-  }
+  create_request req;
+  req.filename = file_name;
+  req.security_context = security_context;
+  req.desired_access = desired_access;
+  req.file_attributes = file_attributes;
+  req.share_access = share_access;
+  req.create_disposition = create_disposition;
+  req.create_options = create_options;
+  req.is_directory_hint = dokan_file_info->IsDirectory != 0;
+  req.request_case_sensitive = dokan_file_info->CaseSensitive != 0;
 
-  // TODO Use AccessCheck to check security rights
+  bool is_directory = false;
+  std::unique_ptr<open_handle> handle;
+  const NTSTATUS status = fs->open_or_create(req, &is_directory, &handle);
 
-  if (dokanfileinfo->IsDirectory) {
-    spdlog::info(L"CreateFile: {} is a Directory", filename_str);
-
-    if (creation_disposition == CREATE_NEW ||
-        creation_disposition == OPEN_ALWAYS) {
-      spdlog::info(L"CreateFile: {} create Directory", filename_str);
-      // Cannot create a stream as directory.
-      if (!stream_names.second.empty()) return STATUS_NOT_A_DIRECTORY;
-
-      if (f) return STATUS_OBJECT_NAME_COLLISION;
-
-      auto newfileNode = std::make_shared<filenode>(
-          filename_str, true, FILE_ATTRIBUTE_DIRECTORY, security_context);
-      return filenodes->add(newfileNode, stream_names);
-    }
-
-    if (f && !f->is_directory) return STATUS_NOT_A_DIRECTORY;
-    if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-    spdlog::info(L"CreateFile: {} open Directory", filename_str);
+  if (handle != nullptr) {
+    dokan_file_info->IsDirectory = static_cast<UCHAR>(is_directory);
+    dokan_file_info->Context =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(handle.release()));
   } else {
-    spdlog::info(L"CreateFile: {} is a File", filename_str);
-
-    // Cannot overwrite an hidden or system file.
-    if (f && (((!(file_attributes_and_flags & FILE_ATTRIBUTE_HIDDEN) &&
-                (f->attributes & FILE_ATTRIBUTE_HIDDEN)) ||
-               (!(file_attributes_and_flags & FILE_ATTRIBUTE_SYSTEM) &&
-                (f->attributes & FILE_ATTRIBUTE_SYSTEM))) &&
-              (creation_disposition == TRUNCATE_EXISTING ||
-               creation_disposition == CREATE_ALWAYS)))
-      return STATUS_ACCESS_DENIED;
-
-    // Cannot delete a file with readonly attributes.
-    if ((f && (f->attributes & FILE_ATTRIBUTE_READONLY) ||
-         (file_attributes_and_flags & FILE_ATTRIBUTE_READONLY)) &&
-        (file_attributes_and_flags & FILE_FLAG_DELETE_ON_CLOSE))
-      return STATUS_CANNOT_DELETE;
-
-    // Cannot open a readonly file for writing.
-    if ((creation_disposition == OPEN_ALWAYS ||
-         creation_disposition == OPEN_EXISTING) &&
-        f && (f->attributes & FILE_ATTRIBUTE_READONLY) &&
-        desiredaccess & FILE_WRITE_DATA)
-      return STATUS_ACCESS_DENIED;
-
-    // Cannot overwrite an existing read only file.
-    // FILE_SUPERSEDE can as it replace and not overwrite.
-    if ((creation_disposition == CREATE_NEW ||
-         (creation_disposition == CREATE_ALWAYS &&
-          createdisposition != FILE_SUPERSEDE) ||
-         creation_disposition == TRUNCATE_EXISTING) &&
-        f && (f->attributes & FILE_ATTRIBUTE_READONLY))
-      return STATUS_ACCESS_DENIED;
-
-    if (creation_disposition == CREATE_NEW ||
-        creation_disposition == CREATE_ALWAYS ||
-        creation_disposition == OPEN_ALWAYS ||
-        creation_disposition == TRUNCATE_EXISTING) {
-      // Combines the file attributes and flags specified by
-      // dwFlagsAndAttributes with FILE_ATTRIBUTE_ARCHIVE.
-      file_attributes_and_flags |= FILE_ATTRIBUTE_ARCHIVE;
-      // We merge the attributes with the existing file attributes
-      // except for FILE_SUPERSEDE.
-      if (f && createdisposition != FILE_SUPERSEDE)
-        file_attributes_and_flags |= f->attributes;
-      // Remove non specific attributes.
-      file_attributes_and_flags &= ~FILE_ATTRIBUTE_STRICTLY_SEQUENTIAL;
-      // FILE_ATTRIBUTE_NORMAL is override if any other attribute is set.
-      file_attributes_and_flags &= ~FILE_ATTRIBUTE_NORMAL;
-    }
-
-    switch (creation_disposition) {
-      case CREATE_ALWAYS: {
-        spdlog::info(L"CreateFile: {} CREATE_ALWAYS", filename_str);
-        /*
-         * Creates a new file, always.
-         *
-         * We handle FILE_SUPERSEDE here as it is converted to TRUNCATE_EXISTING
-         * by DokanMapKernelToUserCreateFileFlags.
-         */
-
-        if (!stream_names.second.empty()) {
-          // The createfile is a alternate stream,
-          // we need to be sure main stream exist
-          auto n =
-              create_main_stream(filenodes, filename_str, stream_names,
-                                 file_attributes_and_flags, security_context);
-          if (n != STATUS_SUCCESS) return n;
-        }
-
-        auto n =
-            filenodes->add(std::make_shared<filenode>(filename_str, false,
-                                                      file_attributes_and_flags,
-                                                      security_context),
-                           stream_names);
-        if (n != STATUS_SUCCESS) return n;
-
-        /*
-         * If the specified file exists and is writable, the function overwrites
-         * the file, the function succeeds, and last-error code is set to
-         * ERROR_ALREADY_EXISTS
-         */
-        if (f) return STATUS_OBJECT_NAME_COLLISION;
-      } break;
-      case CREATE_NEW: {
-        spdlog::info(L"CreateFile: {} CREATE_NEW", filename_str);
-        /*
-         * Creates a new file, only if it does not already exist.
-         */
-        if (f) return STATUS_OBJECT_NAME_COLLISION;
-
-        if (!stream_names.second.empty()) {
-          // The createfile is a alternate stream,
-          // we need to be sure main stream exist
-          auto n =
-              create_main_stream(filenodes, filename_str, stream_names,
-                                 file_attributes_and_flags, security_context);
-          if (n != STATUS_SUCCESS) return n;
-        }
-
-        auto n = filenodes->add(std::make_shared<filenode>(filename_str, false,
-                                                      file_attributes_and_flags,
-                                                      security_context),
-                           stream_names);
-        if (n != STATUS_SUCCESS) return n;
-      } break;
-      case OPEN_ALWAYS: {
-        spdlog::info(L"CreateFile: {} OPEN_ALWAYS", filename_str);
-        /*
-         * Opens a file, always.
-         */
-
-        if (!f) {
-          auto n = filenodes->add(std::make_shared<filenode>(
-              filename_str, false, file_attributes_and_flags,
-                                 security_context),
-                             stream_names);
-          if (n != STATUS_SUCCESS) return n;
-        } else {
-          if (desiredaccess & FILE_EXECUTE) {
-            f->times.lastaccess = filetimes::get_currenttime();
-          }
-        }
-      } break;
-      case OPEN_EXISTING: {
-        spdlog::info(L"CreateFile: {} OPEN_EXISTING", filename_str);
-        /*
-         * Opens a file or device, only if it exists.
-         * If the specified file or device does not exist, the function fails
-         * and the last-error code is set to ERROR_FILE_NOT_FOUND
-         */
-        if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-        if (desiredaccess & FILE_EXECUTE) {
-          f->times.lastaccess = filetimes::get_currenttime();
-        }
-      } break;
-      case TRUNCATE_EXISTING: {
-        spdlog::info(L"CreateFile: {} TRUNCATE_EXISTING", filename_str);
-        /*
-         * Opens a file and truncates it so that its size is zero bytes, only if
-         * it exists. If the specified file does not exist, the function fails
-         * and the last-error code is set to ERROR_FILE_NOT_FOUND
-         */
-        if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-        f->set_endoffile(0);
-        f->times.lastaccess = f->times.lastwrite = filetimes::get_currenttime();
-        f->attributes = file_attributes_and_flags;
-      } break;
-      default:
-        spdlog::info(L"CreateFile: {} Unknown CreationDisposition {}",
-                     filename_str, creation_disposition);
-        break;
+    dokan_file_info->Context = 0;
+    const bool collision_means_success =
+        disposition_uses_collision_for_existing_open(create_disposition);
+    if (status >= 0 ||
+        (status == STATUS_OBJECT_NAME_COLLISION && collision_means_success)) {
+      spdlog::error(L"CreateFile invariant violated for {}: status={:#x}",
+                    file_name, static_cast<ULONG>(status));
+      return STATUS_INTERNAL_ERROR;
     }
   }
 
-  /*
-   * CREATE_NEW && OPEN_ALWAYS
-   * If the specified file exists, the function fails and the last-error code is
-   * set to ERROR_FILE_EXISTS
-   */
-  if (f && (creation_disposition == CREATE_NEW ||
-            creation_disposition == OPEN_ALWAYS))
-    return STATUS_OBJECT_NAME_COLLISION;
-
-  return STATUS_SUCCESS;
+  spdlog::info(L"CreateFile: {} disposition={} status={:#x}", file_name,
+               create_disposition, static_cast<ULONG>(status));
+  return status;
 }
 
-static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR filename,
-                                         PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"Cleanup: {}", filename_str);
-  if (dokanfileinfo->DeletePending) {
-    // Delete happens during cleanup and not in close event.
-    spdlog::info(L"\tDeletePending: {}", filename_str);
-    filenodes->remove(filename_str);
+// IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
+// releases share reservations and unlinks delete-pending objects when the last
+// handle closes, while keeping dokan_file_info->Context alive for post-cleanup
+// PagingIo until CloseFile.
+static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR file_name,
+                                         PDOKAN_FILE_INFO dokan_file_info) {
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs == nullptr) {
+    return;
+  }
+  spdlog::info(L"Cleanup: {} DeletePending={}", file_name,
+               dokan_file_info->DeletePending != 0);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle != nullptr) {
+    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0);
   }
 }
 
-static void DOKAN_CALLBACK memfs_closeFile(LPCWSTR filename,
-                                           PDOKAN_FILE_INFO /*dokanfileinfo*/) {
-  auto filename_str = std::wstring(filename);
-  // Here we should release all resources from the createfile context if we had.
-  spdlog::info(L"CloseFile: {}", filename_str);
-}
-
-static NTSTATUS DOKAN_CALLBACK memfs_readfile(LPCWSTR filename, LPVOID buffer,
-                                              DWORD bufferlength,
-                                              LPDWORD readlength,
-                                              LONGLONG offset,
-                                              PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"ReadFile: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  *readlength = f->read(buffer, bufferlength, offset);
-  spdlog::info(L"\tBufferLength: {} offset: {} readlength: {}", bufferlength,
-               offset, *readlength);
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS DOKAN_CALLBACK memfs_writefile(LPCWSTR filename, LPCVOID buffer,
-                                               DWORD number_of_bytes_to_write,
-                                               LPDWORD number_of_bytes_written,
-                                               LONGLONG offset,
-                                               PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"WriteFile: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  auto file_size = f->get_filesize();
-
-  // An Offset -1 is like the file was opened with FILE_APPEND_DATA
-  // and we need to write at the end of the file.
-  if (offset == -1) offset = file_size;
-
-  if (dokanfileinfo->PagingIo) {
-    // PagingIo cannot extend file size.
-    // We return STATUS_SUCCESS when offset is beyond fileSize
-    // and write the maximum we are allowed to.
-    if (offset >= file_size) {
-      spdlog::info(L"\tPagingIo Outside offset: {} FileSize: {}", offset,
-                   file_size);
-      *number_of_bytes_written = 0;
-      return STATUS_SUCCESS;
-    }
-
-    if ((offset + number_of_bytes_to_write) > file_size) {
-      // resize the write length to not go beyond file size.
-      LONGLONG bytes = file_size - offset;
-      if (bytes >> 32) {
-        number_of_bytes_to_write = static_cast<DWORD>(bytes & 0xFFFFFFFFUL);
-      } else {
-        number_of_bytes_to_write = static_cast<DWORD>(bytes);
-      }
-    }
-    spdlog::info(L"\tPagingIo number_of_bytes_to_write: {}",
-                 number_of_bytes_to_write);
+// IRP_MJ_CLOSE contract: runs once all kernel references (including memory
+// manager sections) drop. Releases the pinned filenode/file_stream and frees
+// the open_handle stored in dokan_file_info->Context.
+static void DOKAN_CALLBACK memfs_closefile(LPCWSTR file_name,
+                                           PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"CloseFile: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return;
   }
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs != nullptr) {
+    // Idempotent fallback in case CloseFile runs after abnormal teardown
+    // without a prior Cleanup.
+    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0);
+  }
+  delete handle;
+  dokan_file_info->Context = 0;
+}
 
-  *number_of_bytes_written = f->write(buffer, number_of_bytes_to_write, offset);
+static NTSTATUS DOKAN_CALLBACK memfs_readfile(
+    LPCWSTR file_name, LPVOID buffer, DWORD buffer_length, LPDWORD read_length,
+    LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info) {
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  const NTSTATUS status =
+      handle->stream->read(buffer, buffer_length, offset, read_length);
+  const DWORD logged_read = read_length != nullptr ? *read_length : 0;
+  spdlog::info(L"ReadFile: {} BufferLength={} Offset={} ReadLength={}",
+               file_name, buffer_length, offset, logged_read);
+  return status;
+}
 
-  spdlog::info(
-      L"\tNumberOfBytesToWrite {} offset: {} number_of_bytes_written: {}",
-      number_of_bytes_to_write, offset, *number_of_bytes_written);
-  return STATUS_SUCCESS;
+// WriteFile contract: honors WriteToEndOfFile (append at current EOF) and
+// clamps PagingIo writes to current EOF without extending the stream.
+static NTSTATUS DOKAN_CALLBACK
+memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
+                DWORD number_of_bytes_to_write, LPDWORD number_of_bytes_written,
+                LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info) {
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  const NTSTATUS status = handle->stream->write(
+      buffer, number_of_bytes_to_write, offset,
+      dokan_file_info->WriteToEndOfFile != 0, dokan_file_info->PagingIo != 0,
+      get_allocation_unit_size(dokan_file_info), number_of_bytes_written);
+  const DWORD logged_written =
+      number_of_bytes_written != nullptr ? *number_of_bytes_written : 0;
+  spdlog::info(L"WriteFile: {} BytesToWrite={} Offset={} Written={}", file_name,
+               number_of_bytes_to_write, offset, logged_written);
+  return status;
 }
 
 static NTSTATUS DOKAN_CALLBACK
-memfs_flushfilebuffers(LPCWSTR filename, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"FlushFileBuffers: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-  // Nothing to flush, we directly write the content into our buffer.
-
-  if (f->main_stream) f = f->main_stream;
-  f->times.lastaccess = f->times.lastwrite = filetimes::get_currenttime();
-
+memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"FlushFileBuffers: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  handle->node->flush_timestamps();
   return STATUS_SUCCESS;
 }
 
+// GetFileInformation contract: reports independent AllocationSize using
+// DOKAN_ALLOCATION_SIZE_ZERO when AllocationSize == 0 and EndOfFile > 0 so
+// dokan3.dll does not auto-align EndOfFile.
 static NTSTATUS DOKAN_CALLBACK
-memfs_getfileInformation(LPCWSTR filename, PDOKAN_FILE_INFORMATION buffer,
-                         PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"GetFileInformation: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-  buffer->FileAttributes = f->attributes;
-  buffer->CreationTime.QuadPart = f->times.creation;
-  buffer->LastAccessTime.QuadPart = f->times.lastaccess;
-  buffer->LastWriteTime.QuadPart = f->times.lastwrite;
-  auto strLength = f->get_filesize();
-  buffer->EndOfFile.QuadPart = strLength;
-  buffer->FileIndex = static_cast<ULONG64>(f->fileindex);
-  // We do not track the number of links to the file so we return a fake value.
-  buffer->NumberOfLinks = 1;
+memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
+                         PDOKAN_FILE_INFO dokan_file_info) {
+  if (buffer == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
 
-  spdlog::info(L"GetFileInformation: {} Attributes: {:x} Times: Creation {:x} "
-               L"LastAccess {:x} LastWrite {:x} FileSize {} NumberOfLinks {}",
-               filename_str, f->attributes.load(), f->times.creation.load(),
-               f->times.lastaccess.load(), f->times.lastwrite.load(), strLength,
-               buffer->NumberOfLinks);
-
+  handle->node->fill_file_information(handle->is_named_stream, *handle->stream,
+                                      buffer);
+  spdlog::info(L"GetFileInformation: {} Attrs={:#x} Size={} Alloc={}",
+               file_name, buffer->FileAttributes, buffer->EndOfFile.QuadPart,
+               buffer->AllocationSize.QuadPart);
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS DOKAN_CALLBACK memfs_findfiles(LPCWSTR filename,
-                                               PFillFindData fill_finddata,
-                                               ULONG /*find_flags*/,
-                                               PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  auto files = filenodes->list_folder(filename_str);
-  DOKAN_FIND_DATA findData;
-  spdlog::info(L"FindFiles: {}", filename_str);
-  ZeroMemory(&findData, sizeof(DOKAN_FIND_DATA));
-  for (const auto& f : files) {
-    if (f->main_stream) continue; // Do not list File Streams
-    const auto fileNodeName = memfs_helper::GetFileName(f->get_filename());
-    findData.FileName = fileNodeName.c_str();
-    findData.FileAttributes = f->attributes;
-    findData.CreationTime.QuadPart = f->times.creation;
-    findData.LastAccessTime.QuadPart = f->times.lastaccess;
-    findData.LastWriteTime.QuadPart = f->times.lastwrite;
-    auto file_size = f->get_filesize();
-    findData.EndOfFile.QuadPart = file_size;
-    findData.FileIndex = static_cast<ULONG64>(f->fileindex);
-    spdlog::info(
-        L"FindFiles: {} fileNode: {} Attributes: {} Times: Creation {} "
-        L"LastAccess {} LastWrite {} FileSize {}",
-        filename_str, fileNodeName, findData.FileAttributes,
-        f->times.creation.load(), f->times.lastaccess.load(),
-        f->times.lastwrite.load(), file_size);
-    if (fill_finddata(&findData, dokanfileinfo) != 0) {
+// FindFiles contract: with FindFilesWithPattern == nullptr, emits "." / ".."
+// (for non-root directories) and all children in one pass, stopping with
+// STATUS_NO_MEMORY if fill_find_data returns non-zero.
+static NTSTATUS DOKAN_CALLBACK
+memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
+                ULONG /*find_flags*/, PDOKAN_FILE_INFO dokan_file_info) {
+  if (fill_find_data == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  spdlog::info(L"FindFiles: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  std::vector<dir_entry_snapshot> entries;
+  const NTSTATUS status = fs->list_directory(handle->node, &entries);
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+
+  DOKAN_FIND_DATA find_data;
+  for (const auto& entry : entries) {
+    ZeroMemory(&find_data, sizeof(DOKAN_FIND_DATA));
+    find_data.FileName = entry.name.c_str();
+    find_data.FileAttributes = entry.attributes;
+    find_data.CreationTime.QuadPart = entry.creation_time;
+    find_data.LastAccessTime.QuadPart = entry.last_access_time;
+    find_data.LastWriteTime.QuadPart = entry.last_write_time;
+    find_data.EndOfFile.QuadPart = entry.end_of_file;
+    find_data.AllocationSize.QuadPart = entry.allocation_size;
+    find_data.FileIndex = entry.file_index;
+    if (fill_find_data(&find_data, dokan_file_info) != 0) {
       return STATUS_NO_MEMORY;
     }
   }
   return STATUS_SUCCESS;
 }
 
+// SetFileBasicInformation contract: FileAttributes == 0 leaves attributes
+// unchanged; positive FILETIME values update only the specified timestamps.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
-    LPCWSTR filename, const DOKAN_BASIC_INFORMATION *basic_info,
-    PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  auto f = filenodes->find(filename_str);
-  spdlog::info(L"SetFileBasicInformation: {} fileattributes {}", filename_str,
+    LPCWSTR file_name, const DOKAN_BASIC_INFORMATION* basic_info,
+    PDOKAN_FILE_INFO dokan_file_info) {
+  if (basic_info == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  spdlog::info(L"SetFileBasicInformation: {} FileAttributes={:#x}", file_name,
                basic_info->FileAttributes);
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  if (basic_info->FileAttributes != 0) {
-    // from https://docs.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileattributesw
-    DWORD const attributes_allowed_to_set =
-        FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL |
-        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE |
-        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM |
-        FILE_ATTRIBUTE_TEMPORARY;
-
-    DWORD fileattributes =
-        basic_info->FileAttributes & attributes_allowed_to_set;
-
-    DWORD new_file_attributes =
-        (f->attributes & ~attributes_allowed_to_set) | fileattributes;
-
-    // FILE_ATTRIBUTE_NORMAL is overriden if any other attribute is set
-    if ((new_file_attributes & FILE_ATTRIBUTE_NORMAL) &&
-        (new_file_attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL)))
-      new_file_attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL);
-
-    f->attributes = new_file_attributes;
-  }
-
-  if (basic_info->CreationTime.QuadPart != 0)
-    f->times.creation = basic_info->CreationTime.QuadPart;
-  if (basic_info->LastAccessTime.QuadPart != 0)
-    f->times.lastaccess = basic_info->LastAccessTime.QuadPart;
-  if (basic_info->LastWriteTime.QuadPart != 0)
-    f->times.lastwrite = basic_info->LastWriteTime.QuadPart;
-
-  return STATUS_SUCCESS;
+  return handle->node->set_basic_information(*basic_info);
 }
 
-static NTSTATUS DOKAN_CALLBACK memfs_setfiledisposition(
-    LPCWSTR filename, ULONG disposition_flags, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"SetFileDisposition: {} flags={:#x} is_dir={}", filename_str,
-               disposition_flags, dokanfileinfo->IsDirectory != 0);
-
-  if ((disposition_flags & FILE_DISPOSITION_DELETE) == 0) {
-    return STATUS_SUCCESS;
+static NTSTATUS DOKAN_CALLBACK
+memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
+                         PDOKAN_FILE_INFO dokan_file_info) {
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
-
-  if (dokanfileinfo->IsDirectory) {
-    if (filenodes->list_folder(filename_str).size())
-      return STATUS_DIRECTORY_NOT_EMPTY;
-    return STATUS_SUCCESS;
-  }
-
-  auto f = filenodes->find(filename_str);
-  if (!f)
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-  if (f->is_directory)
-    return STATUS_ACCESS_DENIED;
-  return STATUS_SUCCESS;
+  spdlog::info(L"SetFileDisposition: {} flags={:#x} is_dir={}", file_name,
+               disposition_flags, dokan_file_info->IsDirectory != 0);
+  return fs->set_disposition(get_open_handle(dokan_file_info),
+                             disposition_flags);
 }
 
-static NTSTATUS DOKAN_CALLBACK memfs_movefile(LPCWSTR filename,
-                                              LPCWSTR new_filename,
-                                              ULONG rename_flags,
-                                              PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  auto new_filename_str = std::wstring(new_filename);
-  spdlog::info(L"MoveFile: {} to {}", filename_str, new_filename_str);
-  memfs_helper::RemoveStreamType(new_filename_str);
-  auto new_stream_names = memfs_helper::GetStreamNames(new_filename_str);
-  if (new_stream_names.first.empty()) {
-    // new_filename is a stream name :<stream name>:<stream type>
-    // We removed the stream type and now need to concat the filename and the
-    // new stream name
-    auto stream_names = memfs_helper::GetStreamNames(filename_str);
-    new_filename_str =
-        memfs_helper::GetFileNameStreamLess(filename, stream_names) +
-                       L":" + new_stream_names.second;
+static NTSTATUS DOKAN_CALLBACK
+memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
+               PDOKAN_FILE_INFO dokan_file_info) {
+  if (new_file_name == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
-  spdlog::info(L"MoveFile: after {} to {}", filename_str, new_filename_str);
-  BOOL replace_if_existing =
-      (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0 ? TRUE : FALSE;
-  return filenodes->move(filename_str, new_filename_str, replace_if_existing);
+  fs_filenodes* fs = get_fs(dokan_file_info);
+  if (fs == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  spdlog::info(L"MoveFile: {} to {} flags={:#x}", file_name, new_file_name,
+               rename_flags);
+  return fs->move(get_open_handle(dokan_file_info), new_file_name,
+                  rename_flags);
 }
 
 static NTSTATUS DOKAN_CALLBACK memfs_setendoffile(
-    LPCWSTR filename, LONGLONG ByteOffset, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"SetEndOfFile: {} ByteOffset {}", filename_str, ByteOffset);
-  auto f = filenodes->find(filename_str);
-
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-  f->set_endoffile(ByteOffset);
-  return STATUS_SUCCESS;
+    LPCWSTR file_name, LONGLONG byte_offset, PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"SetEndOfFile: {} ByteOffset={}", file_name, byte_offset);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  return handle->stream->set_end_of_file(
+      byte_offset, get_allocation_unit_size(dokan_file_info));
 }
 
 static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
-    LPCWSTR filename, LONGLONG alloc_size, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"SetAllocationSize: {} AllocSize {}", filename_str, alloc_size);
-  auto f = filenodes->find(filename_str);
-
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-  f->set_endoffile(alloc_size);
-  return STATUS_SUCCESS;
+    LPCWSTR file_name, LONGLONG alloc_size, PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"SetAllocationSize: {} AllocSize={}", file_name, alloc_size);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  return handle->stream->set_allocation_size(
+      alloc_size, get_allocation_unit_size(dokan_file_info));
 }
 
-static NTSTATUS DOKAN_CALLBACK memfs_lockfile(LPCWSTR filename,
-                                              LONGLONG byte_offset,
-                                              LONGLONG length,
-                                              PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"LockFile: {} ByteOffset {} Length {}", filename_str,
-               byte_offset, length);
+static NTSTATUS DOKAN_CALLBACK
+memfs_setvaliddatalength(LPCWSTR file_name, LONGLONG valid_data_length,
+                         PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"SetValidDataLength: {} Vdl={}", file_name, valid_data_length);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  return handle->stream->set_valid_data_length(valid_data_length);
+}
+
+static NTSTATUS DOKAN_CALLBACK
+memfs_lockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
+               PDOKAN_FILE_INFO /*dokan_file_info*/) {
+  spdlog::info(L"LockFile: {} ByteOffset={} Length={}", file_name, byte_offset,
+               length);
   return STATUS_NOT_IMPLEMENTED;
 }
 
 static NTSTATUS DOKAN_CALLBACK
-memfs_unlockfile(LPCWSTR filename, LONGLONG byte_offset, LONGLONG length,
-                 PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"UnlockFile: {} ByteOffset {} Length {}", filename_str,
+memfs_unlockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
+                 PDOKAN_FILE_INFO /*dokan_file_info*/) {
+  spdlog::info(L"UnlockFile: {} ByteOffset={} Length={}", file_name,
                byte_offset, length);
   return STATUS_NOT_IMPLEMENTED;
 }
 
 static NTSTATUS DOKAN_CALLBACK memfs_getdiskfreespace(
     PULONGLONG free_bytes_available, PULONGLONG total_number_of_bytes,
-    PULONGLONG total_number_of_free_bytes, PDOKAN_FILE_INFO dokanfileinfo) {
+    PULONGLONG total_number_of_free_bytes,
+    PDOKAN_FILE_INFO /*dokan_file_info*/) {
   spdlog::info(L"GetDiskFreeSpace");
-  *free_bytes_available = (ULONGLONG)(512 * 1024 * 1024);
-  *total_number_of_bytes = MAXLONGLONG;
-  *total_number_of_free_bytes = MAXLONGLONG;
+  if (free_bytes_available != nullptr) {
+    *free_bytes_available = static_cast<ULONGLONG>(512ULL * 1024ULL * 1024ULL);
+  }
+  if (total_number_of_bytes != nullptr) {
+    *total_number_of_bytes = MAXLONGLONG;
+  }
+  if (total_number_of_free_bytes != nullptr) {
+    *total_number_of_free_bytes = MAXLONGLONG;
+  }
   return STATUS_SUCCESS;
 }
 
+// GetVolumeInformation contract: advertises FILE_CASE_SENSITIVE_SEARCH because
+// memfs honors per-request SL_CASE_SENSITIVE (DokanFileInfo->CaseSensitive) as
+// well as mount-wide /b, alongside case preservation and alternate streams.
 static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
-    LPWSTR volumename_buffer, DWORD volumename_size,
-    LPDWORD volume_serialnumber, LPDWORD maximum_component_length,
+    LPWSTR volume_name_buffer, DWORD volume_name_size,
+    LPDWORD volume_serial_number, LPDWORD maximum_component_length,
     LPDWORD filesystem_flags, LPWSTR filesystem_name_buffer,
-    DWORD filesystem_name_size, PDOKAN_FILE_INFO /*dokanfileinfo*/) {
+    DWORD filesystem_name_size, PDOKAN_FILE_INFO /*dokan_file_info*/) {
   spdlog::info(L"GetVolumeInformation");
-  wcscpy_s(volumename_buffer, volumename_size, L"Dokan MemFS");
-  *volume_serialnumber = g_volumserial;
-  *maximum_component_length = 255;
-  *filesystem_flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                      FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
-                      FILE_NAMED_STREAMS;
+  if (volume_name_buffer != nullptr && volume_name_size > 0) {
+    wcscpy_s(volume_name_buffer, volume_name_size, L"Dokan MemFS");
+  }
+  if (volume_serial_number != nullptr) {
+    *volume_serial_number = kVolumeSerial;
+  }
+  if (maximum_component_length != nullptr) {
+    *maximum_component_length = static_cast<DWORD>(kMaxComponentLength);
+  }
+  if (filesystem_flags != nullptr) {
+    *filesystem_flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
+                        FILE_NAMED_STREAMS;
+  }
+  if (filesystem_name_buffer != nullptr && filesystem_name_size > 0) {
+    wcscpy_s(filesystem_name_buffer, filesystem_name_size, L"NTFS");
+  }
+  return STATUS_SUCCESS;
+}
 
-  wcscpy_s(filesystem_name_buffer, filesystem_name_size, L"NTFS");
+static NTSTATUS DOKAN_CALLBACK memfs_mounted(LPCWSTR mount_point,
+                                             PDOKAN_FILE_INFO dokan_file_info) {
+  spdlog::info(L"Mounted as {}", mount_point);
+  memfs* instance = get_memfs(dokan_file_info);
+  if (instance != nullptr) {
+    instance->set_mounted_point(mount_point);
+  }
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS DOKAN_CALLBACK
-memfs_mounted(LPCWSTR MountPoint, PDOKAN_FILE_INFO dokanfileinfo) {
-  spdlog::info(L"Mounted as {}", MountPoint);
-  WCHAR *mount_point =
-      (reinterpret_cast<memfs *>(dokanfileinfo->DokanOptions->GlobalContext))
-          ->mount_point;
-  wcscpy_s(mount_point, sizeof(WCHAR) * MAX_PATH, MountPoint);
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS DOKAN_CALLBACK
-memfs_unmounted(PDOKAN_FILE_INFO /*dokanfileinfo*/) {
+memfs_unmounted(PDOKAN_FILE_INFO /*dokan_file_info*/) {
   spdlog::info(L"Unmounted");
   return STATUS_SUCCESS;
 }
 
+// GetFileSecurity contract: returning STATUS_NOT_IMPLEMENTED when no explicit
+// security descriptor is stored lets Dokan synthesize a default descriptor;
+// oversized descriptors return STATUS_BUFFER_OVERFLOW with *length_needed set.
 static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
-    LPCWSTR filename, PSECURITY_INFORMATION security_information,
-    PSECURITY_DESCRIPTOR security_descriptor, ULONG bufferlength,
-    PULONG length_needed, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"GetFileSecurity: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  std::shared_lock lockFile(f->security);
-
-  // This will make dokan library return a default security descriptor
-  if (!f->security.descriptor) return STATUS_NOT_IMPLEMENTED;
-
-  // We have a Security Descriptor but we need to extract only informations
-  // requested 1 - Convert the Security Descriptor to SDDL string with the
-  // informations requested
-  LPTSTR pStringBuffer = nullptr;
-  if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
-          f->security.descriptor.get(), SDDL_REVISION_1, *security_information,
-          &pStringBuffer, nullptr)) {
-    return STATUS_NOT_IMPLEMENTED;
+    LPCWSTR file_name, PSECURITY_INFORMATION security_information,
+    PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
+    PULONG length_needed, PDOKAN_FILE_INFO dokan_file_info) {
+  if (security_information == nullptr || length_needed == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
-
-  // 2 - Convert the SDDL string back to Security Descriptor
-  PSECURITY_DESCRIPTOR SecurityDescriptorTmp = nullptr;
-  ULONG Size = 0;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptor(
-          pStringBuffer, SDDL_REVISION_1, &SecurityDescriptorTmp, &Size)) {
-    LocalFree(pStringBuffer);
-    return STATUS_NOT_IMPLEMENTED;
+  spdlog::info(L"GetFileSecurity: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
   }
-  LocalFree(pStringBuffer);
-
-  *length_needed = Size;
-  if (Size > bufferlength) {
-    LocalFree(SecurityDescriptorTmp);
-    return STATUS_BUFFER_OVERFLOW;
-  }
-
-  // 3 - Copy the new SecurityDescriptor to destination
-  memcpy(security_descriptor, SecurityDescriptorTmp, Size);
-  LocalFree(SecurityDescriptorTmp);
-
-  return STATUS_SUCCESS;
+  return handle->node->query_security(
+      *security_information, security_descriptor, buffer_length, length_needed);
 }
 
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
-    LPCWSTR filename, PSECURITY_INFORMATION security_information,
-    PSECURITY_DESCRIPTOR security_descriptor, ULONG /*bufferlength*/,
-    PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"SetFileSecurity: {}", filename_str);
-  static GENERIC_MAPPING memfs_mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-                                          FILE_GENERIC_EXECUTE,
-                                          FILE_ALL_ACCESS};
-  auto f = filenodes->find(filename_str);
-
-  if (!f) return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  std::unique_lock securityLock(f->security);
-
-  // SetPrivateObjectSecurity - ObjectsSecurityDescriptor
-  // The memory for the security descriptor must be allocated from the process
-  // heap (GetProcessHeap) with the HeapAlloc function.
-  // https://devblogs.microsoft.com/oldnewthing/20170727-00/?p=96705
-  HANDLE pHeap = GetProcessHeap();
-  PSECURITY_DESCRIPTOR heapSecurityDescriptor =
-      HeapAlloc(pHeap, 0, f->security.descriptor_size);
-  if (!heapSecurityDescriptor) return STATUS_INSUFFICIENT_RESOURCES;
-  // Copy our current descriptor into heap memory
-  memcpy(heapSecurityDescriptor, f->security.descriptor.get(),
-         f->security.descriptor_size);
-
-  if (!SetPrivateObjectSecurity(*security_information, security_descriptor,
-                                &heapSecurityDescriptor, &memfs_mapping, 0)) {
-    HeapFree(pHeap, 0, heapSecurityDescriptor);
-    return DokanNtStatusFromWin32(GetLastError());
+    LPCWSTR file_name, PSECURITY_INFORMATION security_information,
+    PSECURITY_DESCRIPTOR security_descriptor, ULONG /*buffer_length*/,
+    PDOKAN_FILE_INFO dokan_file_info) {
+  if (security_information == nullptr || security_descriptor == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
-
-  f->security.SetDescriptor(heapSecurityDescriptor);
-  HeapFree(pHeap, 0, heapSecurityDescriptor);
-
-  return STATUS_SUCCESS;
+  spdlog::info(L"SetFileSecurity: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
+  }
+  return handle->node->set_security(*security_information, security_descriptor);
 }
 
+// FindStreams contract: enumerates "::$DATA" (for regular files) and all named
+// ":name:$DATA" alternate streams on the owning filenode. Returns
+// STATUS_SUCCESS with zero entries for directories without named streams, and
+// STATUS_BUFFER_OVERFLOW when fill_find_stream_data returns FALSE.
 static NTSTATUS DOKAN_CALLBACK
-memfs_findstreams(LPCWSTR filename, PFillFindStreamData fill_findstreamdata,
-                  PVOID findstreamcontext, PDOKAN_FILE_INFO dokanfileinfo) {
-  auto filenodes = GET_FS_INSTANCE;
-  auto filename_str = std::wstring(filename);
-  spdlog::info(L"FindStreams: {}", filename_str);
-  auto f = filenodes->find(filename_str);
-
-  if (!f)
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-
-  auto streams = f->get_streams();
-
-  DOKAN_STREAM_DATA stream_data;
-  ZeroMemory(&stream_data, sizeof(DOKAN_STREAM_DATA));
-
-  if (!f->is_directory) {
-    // Add the main stream name - \foo::$DATA by returning ::$DATA
-    const std::wstring main_stream_name =
-        L":" + memfs_helper::DataStreamNameStr;
-    stream_data.StreamName = main_stream_name.c_str();
-    stream_data.StreamSize.QuadPart = f->get_filesize();
-    stream_data.StreamAllocationSize.QuadPart = 0;
-    if (!fill_findstreamdata(&stream_data, findstreamcontext)) {
-      return STATUS_BUFFER_OVERFLOW;
-    }
-  } else if (streams.empty()) {
-    // The node is a directory without any alternate streams
-    return STATUS_END_OF_FILE;
+memfs_findstreams(LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
+                  PVOID find_stream_context, PDOKAN_FILE_INFO dokan_file_info) {
+  if (fill_find_stream_data == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  spdlog::info(L"FindStreams: {}", file_name);
+  open_handle* handle = get_open_handle(dokan_file_info);
+  if (handle == nullptr) {
+    return STATUS_INVALID_HANDLE;
   }
 
-  // Add the alternate streams attached:
-  // for \foo:bar we return :bar:$DATA
-  for (const auto &stream : streams) {
-    auto stream_names = memfs_helper::GetStreamNames(stream.first);
-    const std::wstring full_stream_name =
-        L":" + stream_names.second + memfs_helper::DataStreamNameStr;
-    stream_data.StreamName = full_stream_name.c_str();
-    stream_data.StreamSize.QuadPart = stream.second->get_filesize();
-    stream_data.StreamAllocationSize.QuadPart = 0;
-    spdlog::info(L"FindStreams: {} StreamName: {} Size: {:x}", filename_str,
-                 stream_names.second, stream_data.StreamSize.QuadPart);
-    if (!fill_findstreamdata(&stream_data, findstreamcontext)) {
+  const std::vector<stream_entry_snapshot> streams =
+      fs_filenodes::list_streams(handle->node);
+
+  DOKAN_STREAM_DATA stream_data;
+  for (const auto& stream : streams) {
+    ZeroMemory(&stream_data, sizeof(DOKAN_STREAM_DATA));
+    stream_data.StreamName = stream.name.c_str();
+    stream_data.StreamSize.QuadPart = stream.size;
+    stream_data.StreamAllocationSize.QuadPart = stream.allocation_size;
+    if (!fill_find_stream_data(&stream_data, find_stream_context)) {
       return STATUS_BUFFER_OVERFLOW;
     }
   }
@@ -768,11 +512,11 @@ static DOKAN_OPERATIONS make_memfs_operations() {
   DOKAN_OPERATIONS ops{};
   ops.ZwCreateFile = memfs_createfile;
   ops.Cleanup = memfs_cleanup;
-  ops.CloseFile = memfs_closeFile;
+  ops.CloseFile = memfs_closefile;
   ops.ReadFile = memfs_readfile;
   ops.WriteFile = memfs_writefile;
   ops.FlushFileBuffers = memfs_flushfilebuffers;
-  ops.GetFileInformation = memfs_getfileInformation;
+  ops.GetFileInformation = memfs_getfileinformation;
   ops.FindFiles = memfs_findfiles;
   ops.FindFilesWithPattern = nullptr;
   ops.SetFileBasicInformation = memfs_setfilebasicinformation;
@@ -780,7 +524,7 @@ static DOKAN_OPERATIONS make_memfs_operations() {
   ops.MoveFile = memfs_movefile;
   ops.SetEndOfFile = memfs_setendoffile;
   ops.SetAllocationSize = memfs_setallocationsize;
-  ops.SetValidDataLength = nullptr;
+  ops.SetValidDataLength = memfs_setvaliddatalength;
   ops.LockFile = memfs_lockfile;
   ops.UnlockFile = memfs_unlockfile;
   ops.GetDiskFreeSpace = memfs_getdiskfreespace;
@@ -794,4 +538,5 @@ static DOKAN_OPERATIONS make_memfs_operations() {
 }
 
 DOKAN_OPERATIONS memfs_operations = make_memfs_operations();
+
 }  // namespace memfs

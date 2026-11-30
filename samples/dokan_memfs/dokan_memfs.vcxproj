@@ -271,19 +271,23 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="memfs.cpp" />
-    <ClCompile Include="main.cpp" />
     <ClCompile Include="filenode.cpp" />
     <ClCompile Include="filenodes.cpp" />
+    <ClCompile Include="filenodes_create.cpp" />
+    <ClCompile Include="filenodes_move.cpp" />
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="memfs.cpp" />
     <ClCompile Include="memfs_helper.cpp" />
     <ClCompile Include="memfs_operations.cpp" />
+    <ClCompile Include="memfs_security.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="memfs.h" />
     <ClInclude Include="filenode.h" />
     <ClInclude Include="filenodes.h" />
+    <ClInclude Include="memfs.h" />
     <ClInclude Include="memfs_helper.h" />
     <ClInclude Include="memfs_operations.h" />
+    <ClInclude Include="memfs_security.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\dokan\dokan.vcxproj">

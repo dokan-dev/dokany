@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -28,94 +28,48 @@ THE SOFTWARE.
 #ifndef MEMFS_HELPER_H_
 #define MEMFS_HELPER_H_
 
-#include <Windows.h>
+#include <dokan/dokan.h>
+
+#include <cstddef>
 #include <string>
-#include <filesystem>
+#include <string_view>
+#include <vector>
 
 namespace memfs {
-// Memfs helpers
-class memfs_helper {
- public:
-   static inline std::wstring GetFileName(const std::wstring &path) {
-     std::size_t x = path.find_last_of('\\');
-     return path.substr(x + 1);
-   }
 
-  static inline std::wstring GetParentPath(const std::wstring& path) {
-    std::size_t x = path.find_last_of('\\');
-    if (x == 0)
-      return L"\\";
-    return path.substr(0, x);
-  }
+inline constexpr size_t kMaxComponentLength = 255;
+inline constexpr size_t kMaxStreamNameLength = 255;
+inline constexpr std::wstring_view kDataStreamSuffix = L":$DATA";
 
-  static inline LONGLONG FileTimeToLlong(const FILETIME& f) {
-    return DDwLowHighToLlong(f.dwLowDateTime, f.dwHighDateTime);
-  }
-
-  static inline void LlongToFileTime(LONGLONG v, FILETIME& filetime) {
-    LlongToDwLowHigh(v, filetime.dwLowDateTime, filetime.dwHighDateTime);
-  }
-
-  static inline LONGLONG DDwLowHighToLlong(const DWORD& low,
-                                           const DWORD& high) {
-    return static_cast<LONGLONG>(high) << 32 | low;
-  }
-
-  static inline void LlongToDwLowHigh(const LONGLONG& v, DWORD& low,
-                                      DWORD& hight) {
-    hight = v >> 32;
-    low = static_cast<DWORD>(v);
-  }
-
-  static const std::wstring DataStreamNameStr;
-  // Remove the stream type from the filename
-  // Stream type are not supported so we ignore / remove them.
-  static inline void RemoveStreamType(std::wstring& filename) {
-    // Remove $DATA stream if exist as it is the default / main stream.
-    auto data_stream_pos = filename.rfind(DataStreamNameStr);
-    if (data_stream_pos == (filename.length() - DataStreamNameStr.length()))
-      filename = filename.substr(0, data_stream_pos);
-    // TODO: Remove $INDEX_ALLOCATION & $BITMAP
-  }
-
-  // Return a pair containing for example for \foo:bar
-  // first: filename: foo
-  // second: alternated stream name: bar
-  // If the filename do not contain an alternated stream, second is empty.
-  static inline std::pair<std::wstring, std::wstring> GetStreamNames(
-      const std::wstring& filename) {
-    // real_fileName - foo or foo:bar
-    const auto real_fileName = memfs_helper::GetFileName(filename);
-    auto stream_pos = real_fileName.find(L":");
-    // foo does not have alternated stream, return an empty alternated stream.
-    if (stream_pos == std::string::npos)
-      return std::pair<std::wstring, std::wstring>(real_fileName,
-                                                   std::wstring());
-
-    // foo:bar has an alternated stream
-    // return first the file name and second the file stream name
-    // first: foo - second: bar
-    const auto main_stream = real_fileName.substr(0, stream_pos);
-    ++stream_pos;
-    const auto alternate_stream =
-        real_fileName.substr(stream_pos, real_fileName.length() - stream_pos);
-    return std::pair<std::wstring, std::wstring>(main_stream, alternate_stream);
-  }
-
-  // Return the filename without any stream informations.
-  // <filename>:<stream name>:<stream type>
-  static inline std::wstring GetFileNameStreamLess(
-      const std::wstring& filename,
-      const std::pair<std::wstring, std::wstring>& stream_names) {
-    auto file_name = memfs_helper::GetParentPath(filename);
-    if (file_name != L"\\") {
-      // return \ when filename is at root.
-      file_name += L"\\";
-    }
-    file_name += stream_names.first;
-    return file_name;
-  }
+enum class stream_kind {
+  kDefaultData,
+  kNamedData,
+  kDirectoryIndex,
 };
+
+struct parsed_path {
+  std::vector<std::wstring> components;
+  stream_kind kind = stream_kind::kDefaultData;
+  bool explicit_stream_syntax = false;
+  std::wstring stream_name;
+
+  bool is_root() const { return components.empty(); }
+};
+
+// 1:1 per-UTF-16-code-unit uppercase folding matching the OS $UpCase table.
+std::wstring upcase_string(std::wstring_view text);
+
+// Parses the stream portion following the first ':' in an NT path or
+// stream-only rename target (e.g. "$DATA", "alt", "alt:$DATA",
+// ":$INDEX_ALLOCATION", "$I30:$INDEX_ALLOCATION").
+NTSTATUS parse_stream_spec(std::wstring_view spec_after_colon,
+                           stream_kind* kind_out,
+                           std::wstring* stream_name_out);
+
+// Parses a volume-relative NT path into validated path components and optional
+// stream specification.
+NTSTATUS parse_path(std::wstring_view raw_path, parsed_path* out);
+
 }  // namespace memfs
 
-#endif MEMFS_HELPER_H_
+#endif  // MEMFS_HELPER_H_

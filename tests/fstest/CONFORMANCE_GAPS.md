@@ -23,27 +23,22 @@ behavior in `dokan3.sys` (`sys/`), `dokan3.dll` (`dokan/`), `memfs.exe`
 
 ## Top Critical Bugs
 
-Four high-impact defects stand out because they crash the filesystem daemon,
-break all UNC renames, or corrupt mapped-file and image-delete invariants:
+Three high-impact defects stand out because they break all UNC renames or
+corrupt mapped-file and image-delete invariants:
 
-1. **[GAP-01](#gap-01-recursive-move-crash-on-subtree-or-volume-root) —
-   Infinite recursion crash in `memfs` (`Crash / Handle Leak`):**
-   `fs_filenodes::move` in `samples/dokan_memfs/filenodes.cpp` does not reject
-   moving a directory into its own descendant, causing unbounded recursion and
-   a stack-overflow crash in `memfs.exe`.
-2. **[GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) —
+1. **[GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) —
    Broken renames on UNC mounts (`Semantic Bug`):**
    `PopulateRenameEventInformations` in `sys/fileinfo.c` copies
    `targetFileObject->FileName` verbatim without stripping `Dcb->UNCName`,
    failing `MoveFileExW`, `ReplaceFileW`, and absolute-path
    `FileRenameInformation` tests on `mirror_unc`.
-3. **[GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) —
+2. **[GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) —
    Path-keyed FCB aliasing on rename over data-mapped files (`Semantic Bug`):**
    `DokanCompareFcb` and `DokanRenameFcb` in `sys/util/fcb.c` key
    `Vcb->FcbTable` strictly by path name; when a data-mapped file is replaced
    by rename, subsequent paging reads on the old section fault bytes from the
    replacement file at that path.
-4. **[GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) —
+3. **[GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) —
    Deleting `SEC_IMAGE`-mapped files despite `STATUS_CANNOT_DELETE`
    (`Semantic Bug`):** `DokanCompleteSetInformation` in `sys/fileinfo.c` calls
    `MmFlushImageSection(..., MmFlushForDelete)` only *after* user-mode
@@ -57,17 +52,17 @@ break all UNC renames, or corrupt mapped-file and image-delete invariants:
 ## Executive Summary
 
 Some tests fail for distinct root causes on different targets (for example,
-`RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails` hits the `memfs` crash in
-`GAP-01` and the UNC rename bug in `GAP-03`). Exact per-target counts and
-modifiers live in the JSON manifests under `baselines/`.
+`RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails` is tracked under `GAP-01`
+on `memfs` and hits the UNC rename bug in `GAP-03` on `mirror_unc`). Exact
+per-target counts and modifiers live in the JSON manifests under `baselines/`.
 
 <!-- markdownlint-disable MD013 -->
 
 | Cluster | Title | Affected Targets | Severity |
 | :--- | :--- | :--- | :--- |
-| [GAP-01](#gap-01-recursive-move-crash-on-subtree-or-volume-root) | Recursive Move Crash on Subtree or Volume Root | `memfs` | Crash / Handle Leak |
+| [GAP-01](#gap-01-memfs-subtree-rename-validation-gated-pending-strict-re-enablement) | `memfs` Subtree Rename Validation Gated Pending Strict Re-enablement | `memfs` | Semantic Bug |
 | [GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) | UNC Prefix Not Stripped in Fully Qualified Renames | `mirror_unc` | Semantic Bug |
-| [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `memfs`, `mirror` (local) | Semantic Bug |
+| [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` (local) | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-06](#gap-06-supersede-maximum-allowed-and-read-only-opens) | `FILE_SUPERSEDE`, `MAXIMUM_ALLOWED`, and Read-Only Opens | `memfs`, `mirror` | Semantic Bug |
 | [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
@@ -78,9 +73,7 @@ modifiers live in the JSON manifests under `baselines/`.
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-15](#gap-15-memfs-case-sensitivity-unicode-folding-and-path-checks) | `memfs` Case Sensitivity, Unicode Folding, and Path Checks | `memfs` | Semantic Bug |
 | [GAP-16](#gap-16-memfs-non-empty-dir-delete-and-rename-validation) | `memfs` Non-Empty Dir Delete and Rename Validation | `memfs` | Semantic Bug |
-| [GAP-17](#gap-17-memfs-ads-directory-enumeration-status) | `memfs` ADS Directory Enumeration Status | `memfs` | Semantic Bug |
 | [GAP-18](#gap-18-memfs-alternate-data-stream-semantics) | `memfs` Alternate Data Stream Semantics | `memfs` | Semantic Bug |
 | [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -122,9 +115,9 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
 
 ## Root-Cause Clusters
 
-### GAP-01: Recursive Move Crash on Subtree or Volume Root
+### GAP-01: `memfs` Subtree Rename Validation Gated Pending Strict Re-enablement
 
-- **Severity:** Crash / Handle Leak
+- **Severity:** Semantic Bug
 - **Affected Targets:** `memfs` (`skip_crash: true`)
 
 **NTFS Specification (Microsoft proof):**
@@ -136,12 +129,12 @@ without mutating the directory hierarchy.
 
 **Observed Dokan Behavior:**
 While `DokanSetRenameInformation` (`dokan/setfile.c`) rejects renaming the
-volume root `L"\\"` centrally with `STATUS_ACCESS_DENIED`, `fs_filenodes::move`
-in `samples/dokan_memfs/filenodes.cpp` never checks whether `old_filename` is
-an ancestor prefix of `new_filename`. It first calls `add(f, {})` (inserting
-the moved directory inside its own descendant map) and then iterates
-`list_folder(old_filename)`, calling `move(...)` recursively until stack
-exhaustion crashes `memfs.exe`.
+volume root `L"\\"` centrally with `STATUS_ACCESS_DENIED` and
+`fs_filenodes::move_node` (`samples/dokan_memfs/filenodes_move.cpp`) now rejects
+moving a directory into its own subtree with `STATUS_ACCESS_DENIED` rather than
+infinitely recursing, `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails`
+remains gated (`skip_crash: true`) pending full rename state-machine
+validation and strict test re-enablement.
 
 **Covered Tests:**
 
@@ -221,8 +214,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 ### GAP-04: Path-Keyed FCB Aliasing on Mapped Rename
 
 - **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror` without `mirror_unc` (`allow_xpass`
-  on local `mirror`)
+- **Affected Targets:** `mirror` without `mirror_unc` (`allow_xpass` on local
+  `mirror`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
@@ -239,13 +232,16 @@ replaces an existing mapped target, `DokanRenameFcb` marks the displaced FCB
 `ReplacedByRename = TRUE` but leaves its `Fcb->FileName` unchanged. When
 paging I/O (`DokanDispatchRead` in `sys/read.c`) later faults non-resident
 pages for the old section, `dokan3.sys` dispatches that path name to user
-mode (`MirrorReadFile` / `memfs_readfile`), which reads from the newly
-renamed replacement file instead of the unlinked original object.
+mode; `MirrorReadFile` re-opens the path after `MirrorCleanup` closed its
+backing handle and reads from the newly renamed replacement file instead of
+the unlinked original object. (`memfs` now resolves all post-create I/O via
+handle-pinned `open_handle` references in `samples/dokan_memfs/filenode.h`
+until `CloseFile`, preserving displaced mapped views cleanly.)
 
 **Covered Tests:**
 
 - `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView`
-  (`memfs`; `mirror` without `mirror_unc`, `allow_xpass`)
+  (`mirror` without `mirror_unc`, `allow_xpass`)
 
 ### GAP-05: Deleting Image-Mapped and User-Mapped Files
 
@@ -275,10 +271,12 @@ invoked user-mode `MirrorSetFileDisposition`
 NTFS handle (including for data-mapped files, where `MirrorCreateFile` succeeds
 on `DELETE` opens with `kShareAll`), and `dokan3.sys` never sends a rollback
 request when returning `STATUS_CANNOT_DELETE`, so the backing file is deleted
-as soon as the mapped section unmaps. Separately, `memfs_setfiledisposition` is
-stateless (no rollback leak), but on `memfs`
-(`DeleteImageMappedFileFailsCannotDelete`), once an unmapped `SEC_IMAGE` file
-is deleted via `DeleteFileW`, `sys/cleanup.c:138-145` removes the node while
+as soon as the mapped section unmaps. Separately, `memfs` rolls back
+unconfirmed user-mode `delete_pending` state on `Cleanup` when the kernel
+completion path rejects deletion, so `DispositionInfoExForceImageSectionCheck`
+passes, but on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once an
+unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:138-145`
+removes the node while
 Windows Memory Manager (builds `>= 17763`, passing on Server 2016 build 14393)
 retains a cached `ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted
 FCB remains in `Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set
@@ -326,35 +324,23 @@ inside a legacy delete-pending directory must fail with
 `DokanCheckShareAccess` in `sys/create.c` (`:1024-1027`) evaluates
 `IoCheckShareAccess` against raw `DesiredAccess` without synthesizing `DELETE`
 for `FILE_SUPERSEDE` or `FILE_WRITE_DATA` for `FILE_OVERWRITE` /
-`FILE_OVERWRITE_IF`; while `mirror` now enforces `FILE_SUPERSEDE` sharing and
-DACL checks directly via backing `NtCreateFile`, `memfs` still fails
-`FILE_SUPERSEDE` and read-only overwrite sharing checks. For `MAXIMUM_ALLOWED`,
+`FILE_OVERWRITE_IF`, and checks `DokanFCBIsPendingDeletion`
+(`sys/create.c:294-295`) only on the target child FCB rather than its parent
+directory FCB; both `mirror` (via backing `NtCreateFile`) and `memfs` (via
+per-stream `share_access_table`, `FILE_ATTRIBUTE_TEMPORARY` retention across
+`FILE_SUPERSEDE`, read-only `FILE_APPEND_DATA` checks, and parent
+`delete_pending` validation in `samples/dokan_memfs/filenodes_create.cpp`) now
+enforce those rules in user mode. For `MAXIMUM_ALLOWED`, however,
 `EVENT_INFORMATION.Operation.Create` (`sys/public.h:352-355`) carries no
 `GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
 never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
-`mirror` strips write/append bits on read-only files or restricts granted
-access to DACL-permitted rights. In `samples/dokan_memfs/memfs_operations.cpp`,
-`memfs_createfile` checks `desiredaccess & FILE_WRITE_DATA` for read-only files
-but omits `FILE_APPEND_DATA`, and (`:163-166`) replaces existing attributes on
-`FILE_SUPERSEDE` per [MS-FSA 2.1.5.1.2][ms-fsa-open-existing] prose instead of
-retaining `FILE_ATTRIBUTE_TEMPORARY` as observed on NTFS. Finally,
-`DokanCheckShareAccess` (`sys/create.c:294-295`) checks
-`DokanFCBIsPendingDeletion` (`DOKAN_FCB_STATE_DELETE_PENDING`,
-`sys/public.h:110`) only on the target child FCB, never on its parent directory
-FCB; `mirror` now marks backing directories delete-pending in
-`MirrorSetFileDisposition`, whereas `memfs_setfiledisposition`
-(`samples/dokan_memfs/memfs_operations.cpp`) only checks emptiness and defers
-deletion to `Cleanup`.
+`mirror` can strip write/append bits on read-only files or restrict granted
+access to DACL-permitted rights.
 
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
   (`memfs`, `mirror`)
-- `CreateOpenTest.NtSupersedeAndOverwriteIfMergeAttributes` (`memfs`)
-- `CreateOpenTest.NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf` (`memfs`)
-- `CreateOpenTest.OverwriteWithReadOnlyAccessChecksWriteShare` (`memfs`)
-- `CreateOpenTest.ReadOnlyFileBlocksWriteOpenAllowsReadAndWriteAttr` (`memfs`)
-- `DeleteTest.CreateChildInDeletePendingDirFailsDeletePending` (`memfs`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
 
@@ -377,12 +363,8 @@ writes even from the locking handle) with `STATUS_FILE_LOCK_CONFLICT`
 (`sys/read.c:233`) calls `FsRtlCheckLockForReadAccess`, but
 `DokanDispatchWrite` (`sys/write.c`) never calls
 `FsRtlCheckLockForWriteAccess`. As a result, `WriteFile` succeeds across
-conflicting exclusive and shared locks on both main and alternate streams. In
-`memfs`, `StreamsTest.StreamIndependentByteRangeLocks` first hits `GAP-18`
-(`memfs_helper::RemoveStreamType` at `memfs_helper.h:73-77` strips `:$DATA`
-from `::$DATA`, leaving a trailing `:` that fails `CreateFileW` with
-`ERROR_FILE_NOT_FOUND` before `LockFileEx`), with `GAP-07` as the secondary
-blocker.
+conflicting exclusive and shared locks on both main and alternate streams on
+both `memfs` and `mirror`.
 
 **Covered Tests:**
 
@@ -451,18 +433,14 @@ NT-native `DOKAN_FILE_INFORMATION` (`ChangeTime`, independent
 `SetValidDataLength` (with central `SeManageVolumePrivilege` capture in
 `dokan/create.c` and validation in `dokan/setfile.c`), `CREATE_CONTEXT`
 (`sys/public.h:190-199`) / `DOKAN_OPERATIONS::ZwCreateFile` still do not
-forward create-time `Irp->Overlay.AllocationSize`. While `mirror`
-(`samples/dokan_mirror/mirror_operations.c`) now queries and sets native NT
-`FileStatInformation`, `FileBasicInformation`, `FileAllocationInformation`, and
-`FileValidDataLengthInformation` directly on backing NTFS handles, `memfs`
-(`memfs_getfileInformation`, `memfs_setfilebasicinformation`) still uses
-mechanical v3 adapters that leave `DOKAN_FILE_INFORMATION::ChangeTime = 0`
-(causing `DokanResolveChangeTime` in `dokan/fileinfo.c` to fall back to
-`LastWriteTime`), ignore incoming `ChangeTime` in `SetFileBasicInformation`,
-leave `DOKAN_FILE_INFORMATION::AllocationSize = 0` (causing
-`DokanResolveAllocationSize` to auto-align `EndOfFile`), and leave
-`DOKAN_OPERATIONS::SetValidDataLength` `NULL` (returning
-`STATUS_NOT_IMPLEMENTED`). In addition, `DokanInitializeFcb`
+forward create-time `Irp->Overlay.AllocationSize`. Both `mirror`
+(`samples/dokan_mirror/mirror_operations.c`) and `memfs`
+(`samples/dokan_memfs/filenode.cpp`, `memfs_operations.cpp`) now persist
+independent `AllocationSize` and implement `SetValidDataLength`, but `memfs`
+still leaves `DOKAN_FILE_INFORMATION::ChangeTime = 0` (causing
+`DokanResolveChangeTime` in `dokan/fileinfo.c` to fall back to
+`LastWriteTime`) and ignores incoming `ChangeTime` in
+`SetFileBasicInformation`. In addition, `DokanInitializeFcb`
 (`sys/util/fcb.c:54-57`) still initializes `ValidDataLength` to `MAXLONGLONG`,
 and `DokanDispatchRead` (`sys/read.c:146`) / `DokanDispatchWrite`
 (`sys/write.c:75`) return `STATUS_INVALID_PARAMETER` instead of
@@ -472,8 +450,6 @@ handles.
 **Covered Tests:**
 
 - `CreateOpenTest.NtCreateFileInitialAllocationSize` (`memfs`, `mirror`)
-- `DataIoTest.FileAllocationInfoPreallocateAndTruncate` (`memfs`)
-- `DataIoTest.FileValidDataLengthExtend` (`memfs`)
 - `DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction`
   (`memfs`, `mirror`)
 - `RenameMoveTest.RenameUpdatesFileChangeTime` (`memfs`)
@@ -501,21 +477,22 @@ and 15-second metadata tunneling preserves `CreationTime` across rapid
 delete/rename-and-recreate cycles.
 
 **Observed Dokan Behavior:**
-In `samples/dokan_memfs/memfs_operations.cpp`, `memfs_createfile` (`:156-162`)
-sets `FILE_ATTRIBUTE_ARCHIVE` on create/truncate, but `memfs_writefile`,
+In `samples/dokan_memfs/filenodes_create.cpp` and `memfs_operations.cpp`, file
+create and overwrite paths set `FILE_ATTRIBUTE_ARCHIVE`, but `memfs_writefile`,
 `memfs_setendoffile`, and `memfs_setallocationsize` never update
-`times.lastwrite` or re-set `FILE_ATTRIBUTE_ARCHIVE` (breaking both
+`times.last_write` or re-set `FILE_ATTRIBUTE_ARCHIVE` (breaking both
 `SetEndOfFile` and Win32 `TRUNCATE_EXISTING`, which truncates via
 `SetAllocationSize`/`SetEndOfFile`). `memfs_setfilebasicinformation` stores any
-non-zero timestamp verbatim without tracking per-handle freeze/unfreeze state
+positive timestamp verbatim without tracking per-handle freeze/unfreeze state
 for explicit sets, `-1`, or `-2`; and `memfs_readfile` never advances
-`times.lastaccess` when the host NTFS
+`times.last_access` when the host NTFS
 `NtfsDisableLastAccessUpdate` registry policy enables last-access updates
 (note: that policy key is `ntfs.sys`-private). In
-`samples/dokan_memfs/filenodes.cpp`, `fs_filenodes::add`,
-`fs_filenodes::remove`, and `fs_filenodes::move` never update parent directory
-`filenode` `times.lastwrite`, and `memfs` implements no 15-second metadata
-tunneling cache (`FsRtlAddToTunnelCache` / `FsRtlFindInTunnelCache`).
+`samples/dokan_memfs/filenodes_create.cpp`, `filenodes.cpp`, and
+`filenodes_move.cpp`, `fs_filenodes::open_or_create`,
+`fs_filenodes::cleanup_handle`, and `fs_filenodes::move` never update parent
+directory `filenode` `times.last_write`, and `memfs` implements no 15-second
+metadata tunneling cache (`FsRtlAddToTunnelCache` / `FsRtlFindInTunnelCache`).
 
 **Covered Tests:**
 
@@ -708,77 +685,30 @@ paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
 
-### GAP-15: `memfs` Case Sensitivity, Unicode Folding, and Path Checks
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [Naming Files, Paths, and Namespaces][win32-naming],
-[MS-FSA 2.1.4.4 (Wildcard Expression Matching)][ms-fsa-wildcard], and
-[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events], standard NTFS volumes are
-case-preserving and case-insensitive (both for path lookups using the volume
-Unicode `$UpCase` table and for directory wildcard queries), reject invalid
-filename characters (`< > : " / \ | ? *` and control characters `0x00`–`0x1F`),
-and return `STATUS_OBJECT_PATH_NOT_FOUND` (`ERROR_PATH_NOT_FOUND`) when an
-intermediate path component is a regular file.
-
-**Observed Dokan Behavior:**
-`memfs::start` (`samples/dokan_memfs/memfs.cpp:39-40`) unconditionally sets
-`DOKAN_OPTION_CASE_SENSITIVE`, which causes `FilterDirectoryList`
-(`dokan/directory.c`) to invoke
-`DokanIsNameInExpression(..., IgnoreCase=FALSE)` during directory wildcard
-enumeration. Likewise, `fs_filenodes` (`samples/dokan_memfs/filenodes.h`)
-indexes nodes in an exact-match `std::unordered_map<std::wstring, ...>`
-(`_filenodes`), breaking both ASCII and Unicode `$UpCase` case-insensitive
-lookups. `memfs_createfile` (`samples/dokan_memfs/memfs_operations.cpp`)
-performs no invalid-character validation, and
-`fs_filenodes::find` (`samples/dokan_memfs/filenodes.cpp:140-144`) returns
-`std::shared_ptr<filenode>` (`nullptr`) rather than an `NTSTATUS`;
-`memfs_createfile` and `memfs_getfileInformation` translate `nullptr` into
-`STATUS_OBJECT_NAME_NOT_FOUND` (`ERROR_FILE_NOT_FOUND`) without checking
-whether an ancestor path component is missing or is a regular file (including
-source opens during `MoveFileExW`).
-
-**Covered Tests:**
-
-- `DirEnumTest.NtQueryDirectoryCaseInsensitiveWildcards` (`memfs`)
-- `NamingPathsTest.CaseInsensitiveLookupAndCasePreservation` (`memfs`)
-- `NamingPathsTest.InvalidFilenameCharactersRejected` (`memfs`)
-- `NamingPathsTest.ParentIsFilePathErrorsAllApis` (`memfs`)
-- `NamingPathsTest.UnicodeCaseFoldingInsensitive` (`memfs`)
-- `RenameMoveTest.RenameMissingSourceFailsNotFound` (`memfs`)
-
 ### GAP-16: `memfs` Non-Empty Dir Delete and Rename Validation
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.5 (Close)][ms-fsa-events],
-[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp], and
-[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], deleting a
-non-empty directory via `FILE_FLAG_DELETE_ON_CLOSE` or `NtDeleteFile` must
-fail and preserve its contents, renaming a path to itself is a no-op,
-renaming a delete-pending file or a directory with open descendants must
-fail, non-POSIX replace cannot overwrite an open target, and replacing a
-writable file with a directory follows NTFS replace rules.
+Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], renaming a
+path to itself is a no-op, renaming a delete-pending file or a directory with
+open descendants must fail, non-POSIX replace cannot overwrite an open or
+delete-pending target, and replacing a writable file with a directory follows
+NTFS replace rules.
 
 **Observed Dokan Behavior:**
-In `samples/dokan_memfs/filenodes.cpp`, `fs_filenodes::remove` recursively
-deletes all children whenever `memfs_cleanup` runs with `DeletePending` set
-(bypassing `memfs_setfiledisposition` directory emptiness checks on
-`FILE_FLAG_DELETE_ON_CLOSE` and `NtDeleteFile`). In `fs_filenodes::move`,
-self-renames hit `!replace_if_existing && new_f` and return
-`STATUS_OBJECT_NAME_COLLISION`, the `f->is_directory || new_f->is_directory`
-guard unconditionally returns `STATUS_ACCESS_DENIED`, and neither
-delete-pending state nor open handles on the target or descendants are
-validated.
+While `fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp`) now
+unlinks directories non-recursively and preserves non-empty directories on
+`FILE_FLAG_DELETE_ON_CLOSE` and `NtDeleteFile`, `fs_filenodes::move` still
+returns `STATUS_OBJECT_NAME_COLLISION` for exact same-name renames when
+`ReplaceIfExists` is false, unconditionally rejects replacing a writable file
+with a directory (`STATUS_ACCESS_DENIED`), and does not yet validate
+delete-pending sources/targets, open non-POSIX replace targets, or open
+descendants on directory renames.
 
 **Covered Tests:**
 
-- `DeleteTest.DeleteOnCloseNonEmptyDirectorySurvivesClose` (`memfs`)
-- `DeleteTest.NtDeleteFileLeavesNonEmptyDirectoryIntact` (`memfs`)
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`memfs`)
 - `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`memfs`)
 - `RenameMoveTest.RenameDeletePendingFileFails` (`memfs`)
@@ -787,30 +717,6 @@ validated.
 - `RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied` (`memfs`)
 - `RenameMoveTest.RenameSameNameNoOp` (`memfs`)
 
-### GAP-17: `memfs` ADS Directory Enumeration Status
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.12.29 (`FileStreamInformation`)][ms-fsa-streams] and
-[File Streams][win32-file-streams], querying `FileStreamInformation` on a
-directory with no named data streams returns `STATUS_SUCCESS` with zero bytes
-written.
-
-**Observed Dokan Behavior:**
-For a directory with no named streams, `memfs_findstreams`
-(`samples/dokan_memfs/memfs_operations.cpp:764-766`) explicitly returns
-`STATUS_END_OF_FILE` instead of `STATUS_SUCCESS` with zero entries. (On
-`mirror`, `MirrorFindStreams`, `MirrorCreateFile`, and `MirrorMoveFile` now use
-native `NtQueryInformationFile(FileStreamInformation)`, `NtCreateFile`, and
-same-base-file `:stream` `FileRenameInformation`, resolving all `GAP-17` tests
-on `mirror`.)
-
-**Covered Tests:**
-
-- `StreamsTest.NtQueryFileStreamInformationSmallBufferAndDir` (`memfs`)
-
 ### GAP-18: `memfs` Alternate Data Stream Semantics
 
 - **Severity:** Semantic Bug
@@ -818,81 +724,37 @@ on `mirror`.)
 
 **NTFS Specification (Microsoft proof):**
 Per [File Streams][win32-file-streams],
-[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events],
-[MS-FSA 2.1.5.12.29 (`FileStreamInformation`)][ms-fsa-streams], and
+[MS-FSA 2.1.5.4 (Write)][ms-fsa-events], and
 [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], alternate data
-streams (ADS) belong to a single MFT file record: they share file attributes,
-timestamps, and `FileIndex` with the base file (setting `FILE_ATTRIBUTE_ARCHIVE`
-on stream writes), move together with the base file across renames, maintain
-independent stream sizes and per-stream sharing modes, use case-insensitive
-stream names, reject internal attribute types (such as `:$EA`) and `dir::$DATA`,
-recognize `::$DATA` and directory `::$INDEX_ALLOCATION` /
-`:$I30:$INDEX_ALLOCATION` aliases, reject non-stream rename targets (missing
-leading `:`) and replacing non-empty target streams with
-`STATUS_INVALID_PARAMETER`, block stream mutation on read-only files, and keep
-the default stream accessible when an ADS is unlinked.
+stream writes must update base-file `LastWriteTime`/`ChangeTime` and set
+`FILE_ATTRIBUTE_ARCHIVE`, case-only and self stream renames succeed as no-ops,
+default-stream-to-named-stream and named-stream-to-empty-default-stream renames
+move data atomically, and replacing a non-empty target stream or renaming a
+stream to a non-stream target must fail with `STATUS_INVALID_PARAMETER`.
 
 **Observed Dokan Behavior:**
-`memfs` models each alternate stream as a separate case-sensitive `filenode`
-object (`samples/dokan_memfs/filenode.h`, `memfs_helper.h`,
-`memfs_operations.cpp`). `memfs_helper::RemoveStreamType` strips only trailing
-`:$DATA` without validating stream syntax, internal types, directory aliases,
-or explicit `::$DATA` deletes. Separate `filenode` instances keep divergent
-timestamps and attributes, omit `FILE_ATTRIBUTE_ARCHIVE` updates on stream
-writes and read-only checks on stream operations, fail `CopyFileW` /
-`CopyFileExW` / `BackupRead` stream preservation, fail stream-path
-`FindFirstStreamW` queries (`memfs_findstreams` at
-`samples/dokan_memfs/memfs_operations.cpp:742-772` works on base files, but
-looks up the stream node rather than its base file when queried via `f:bar`),
-and fail independent per-stream sharing or default-stream access when deleting
-an open ADS. In
-`samples/dokan_memfs/filenodes.cpp`, `fs_filenodes::move` moves only the base
-`filenode` without relocating its attached streams in `_filenodes`,
-unconditionally replaces non-empty target streams when `ReplaceIfExists=TRUE`,
-duplicates entries on case-only stream renames, and—via `memfs_movefile`
-(`memfs_operations.cpp:538-559`)—accepts renaming a stream to a non-stream
-path without a leading `:`, leaving the moved `filenode` with
-`main_stream != nullptr` inside `_directoryPaths` (invisible to
-`memfs_findfiles:431` and missed by `fs_filenodes::remove` on the base file),
-which poisons temp-directory teardown with `ERROR_DIR_NOT_EMPTY` (`skip_crash`
-on `StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter`,
-`StreamsTest.DefaultStreamRenameToNamedStreamMovesData`, and
-`StreamsTest.NamedStreamRenameOntoEmptyDefaultStream`). Furthermore, because
-`dokan3.sys` keys FCBs by full stream path (`sys/create.c:686`), a base file
-and its named streams have independent `UncleanCount` and
-`DOKAN_FCB_STATE_DELETE_PENDING` state, so closing the base handle deletes the
-file on `memfs` even while a named stream handle remains open. `memfs` also
-accepts stream names exceeding 255 characters without returning
-`ERROR_INVALID_NAME`.
+`memfs` now models alternate data streams as unified `file_stream` objects on a
+single `filenode` (`samples/dokan_memfs/filenode.h`, `filenodes.cpp`,
+`filenodes_create.cpp`, `filenodes_move.cpp`, `memfs_helper.cpp`) with `$UpCase`
+stream lookup, independent sizes and share modes, strict syntax/internal-type
+validation, `::$DATA` and `::$INDEX_ALLOCATION` aliases, and stream-preserving
+base-file renames.
+However, `fs_filenodes::move` still lacks full stream-rename validation (it
+rejects case-only/self stream renames without `ReplaceIfExists`, allows
+replacing non-empty target streams when `ReplaceIfExists` is set, and does not
+yet implement default-stream-to-named-stream or named-stream-to-default-stream
+renames), and `memfs_writefile` does not yet set `FILE_ATTRIBUTE_ARCHIVE` or
+update `LastWriteTime`/`ChangeTime` on stream writes.
 
 **Covered Tests:**
 
-- `DataIoTest.CopyFileExPreservesAlternateStreams` (`memfs`)
-- `RenameMoveTest.RenamePreservesAlternateDataStreams` (`memfs`)
-- `StreamsTest.BackupReadAndBackupWritePreservesStreams` (`memfs`)
-- `StreamsTest.BaseAttributeChangeVisibleThroughStream` (`memfs`)
-- `StreamsTest.BaseFileLegacyDeletePendingWhileNamedStreamOpen` (`memfs`)
-- `StreamsTest.BaseTimestampChangeVisibleThroughStream` (`memfs`)
-- `StreamsTest.CopyFileWPreservesAlternateStreams` (`memfs`)
-- `StreamsTest.DefaultDataStreamAliasCreateNewFailsFileExists` (`memfs`)
 - `StreamsTest.DefaultStreamRenameToNamedStreamMovesData`
   (`memfs`, `skip_crash`)
-- `StreamsTest.DeleteDefaultStreamByExplicitName` (`memfs`)
-- `StreamsTest.DirectoryDefaultIndexAllocationAliases` (`memfs`)
-- `StreamsTest.FileStreamInternalAttributeTypesRejected` (`memfs`)
-- `StreamsTest.FindStreamsOnStreamPathEnumeratesAllStreams` (`memfs`)
-- `StreamsTest.InvalidStreamSyntaxAndDirectoryDataStreamRejected` (`memfs`)
 - `StreamsTest.NamedStreamRenameOntoEmptyDefaultStream` (`memfs`, `skip_crash`)
-- `StreamsTest.PerStreamDataAndSizeIndependentOfDefaultStream` (`memfs`)
-- `StreamsTest.ReadOnlyFileBlocksStreamCreateModifyAndDelete` (`memfs`)
-- `StreamsTest.StreamCaseInsensitiveLookupAndPreservation` (`memfs`)
 - `StreamsTest.StreamCaseOnlyRenameAndSelfRename` (`memfs`)
-- `StreamsTest.StreamDeleteWhileOpenLegacyDeletePending` (`memfs`)
-- `StreamsTest.StreamNameLengthLimit255` (`memfs`)
 - `StreamsTest.StreamRenameReplaceNonEmptyTargetFailsInvalidParameter` (`memfs`)
 - `StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter`
   (`memfs`, `skip_crash`)
-- `StreamsTest.StreamSharingModeIndependentPerStream` (`memfs`)
 - `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` (`memfs`)
 
 ### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
@@ -913,17 +775,18 @@ privileges), map generic directory rights, and support `NtSetSecurityObject`
 for DACLs, owners, and SACLs.
 
 **Observed Dokan Behavior:**
-`memfs_createfile` (`samples/dokan_memfs/memfs_operations.cpp:100`) carries an
-unimplemented `// TODO Use AccessCheck to check security rights` comment: it
-never evaluates DACLs, never propagates inheritable ACEs from parent
-directories, and does not advertise `FILE_PERSISTENT_ACLS`. Although `memfs`
-implements `memfs_getfilesecurity` and `memfs_setfilesecurity`
-(`samples/dokan_memfs/memfs_operations.cpp:647-734`), `filenode::filenode`
-(`samples/dokan_memfs/filenode.cpp:40-43`) leaves `descriptor == nullptr` and
-`descriptor_size == 0` on default-created nodes (whenever no explicit
-`SecurityDescriptor` is passed at create time). Subsequent `memfs_setfilesecurity` calls (`:717-728`) therefore pass a 0-byte
-`HeapAlloc` buffer to `SetPrivateObjectSecurity`, which fails and rejects
-`SetFileSecurity` / `NtSetSecurityObject` DACL and SACL updates.
+`memfs_createfile` (`samples/dokan_memfs/memfs_operations.cpp`) and
+`fs_filenodes::open_or_create` (`samples/dokan_memfs/filenodes_create.cpp`) do
+not evaluate DACLs, do not propagate inheritable ACEs from parent directories,
+and `memfs_getvolumeinformation` does not advertise `FILE_PERSISTENT_ACLS`.
+Although `memfs` implements `memfs_getfilesecurity` and
+`memfs_setfilesecurity` (`samples/dokan_memfs/memfs_operations.cpp`, delegating
+to `security_descriptor` in `samples/dokan_memfs/memfs_security.cpp`),
+`filenode::filenode` (`samples/dokan_memfs/filenode.cpp`) leaves
+`security.data == nullptr` and `security.size == 0` on default-created nodes
+(whenever no explicit `SecurityDescriptor` is passed at create time). Subsequent
+`memfs_setfilesecurity` calls therefore return `STATUS_INVALID_SECURITY_DESCR`
+and reject `SetFileSecurity` / `NtSetSecurityObject` DACL and SACL updates.
 
 **Covered Tests:**
 
@@ -1006,8 +869,9 @@ kernel rename handling, and `MirrorMoveFile` intentionally stays on legacy
 until `GAP-30` is fixed (`sys/fileinfo.c:864-868` omits `DokanVCBLockRW` on
 `FileRenameInformationEx` before `DokanRenameFcb`, racing
 `FcbGarbageCollectorThread` at `sys/util/fcb.c:407-429`). On `memfs`,
-`fs_filenodes::move` also fails the pre-check by allowing non-POSIX overwrite
-of an open data-mapped target (per `GAP-16`).
+`fs_filenodes::move` rejects `FILE_RENAME_POSIX_SEMANTICS` with
+`STATUS_NOT_SUPPORTED` (since `FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not
+advertised) and still lacks non-POSIX open-target rejection (per `GAP-16`).
 
 **Covered Tests:**
 
@@ -1371,7 +1235,6 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [ms-fsa-open-existing]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/fcb0b2d4-1a91-4c74-9f79-c5c8e31a89f9
 [ms-fsa-wildcard]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/38f095fc-efd0-4054-a690-3a1ec4b9015c
 [ms-fsa-allinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/f67e52b2-f327-463d-8621-e1262d1487ea
-[ms-fsa-streams]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/b50fa789-22a4-4a41-b8ea-0b5c9ea0bebc
 [ms-fsa-normname]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/074a169b-2a78-4389-9dbd-0275ccb9552d
 [ms-fsa-alloc]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/3c415516-7787-430b-9db7-27bde29a39ca
 [ms-fsa-basic]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/68e3bdae-4cf0-424a-93ef-97b5e408ec96

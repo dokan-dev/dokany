@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -31,104 +31,197 @@ THE SOFTWARE.
 #include <dokan/dokan.h>
 
 #include "memfs_helper.h"
+#include "memfs_security.h"
 
-#include <WinBase.h>
 #include <atomic>
-#include <filesystem>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace memfs {
 
-// Safe class wrapping a Win32 Security Descriptor
-struct security_informations : std::shared_mutex {
-  std::unique_ptr<byte[]> descriptor = nullptr;
-  DWORD descriptor_size = 0;
+// Strict global lock hierarchy across memfs:
+//   1. fs_filenodes::tree_mutex_   (namespace topology & parent->children maps)
+//   2. filenode::node_mutex        (file metadata, security, streams map)
+//   3. file_stream::stream_mutex   (per-stream data, sizes, VDL, share table)
+//
+// Callers must never acquire an earlier lock while holding a later lock, and
+// must never recursively lock any mutex.
 
-  security_informations() = default;
-  security_informations(const security_informations &) = delete;
-  security_informations &operator=(const security_informations &) = delete;
+// Settable file and directory attributes shared across create, overwrite, and
+// SetFileBasicInformation paths.
+inline constexpr DWORD kAllowedFileAttributes =
+    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL |
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE |
+    FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY;
 
-  void SetDescriptor(PSECURITY_DESCRIPTOR securitydescriptor) {
-    if (!securitydescriptor) return;
-    descriptor_size = GetSecurityDescriptorLength(securitydescriptor);
-    descriptor = std::make_unique<byte[]>(descriptor_size);
-    memcpy(descriptor.get(), securitydescriptor, descriptor_size);
-  }
+inline constexpr DWORD kAllowedDirAttributes =
+    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE |
+    FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM;
+
+// Access rights that write or append stream data (shared between share-mode
+// accounting and FILE_ATTRIBUTE_READONLY enforcement).
+inline constexpr ACCESS_MASK kWriteDataAccessMask =
+    FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL;
+
+// Attribute normalization helpers shared across create and overwrite paths.
+DWORD normalize_new_file_attributes(ULONG requested_attrs);
+DWORD normalize_new_dir_attributes(ULONG requested_attrs);
+DWORD merge_overwrite_file_attributes(DWORD existing_attrs,
+                                      ULONG requested_attrs, ULONG disposition);
+
+// Per-stream NT share-access table implementing [MS-FSA] 2.1.5.1.2.2 /
+// IoCheckShareAccess semantics. Callers must hold file_stream::stream_mutex.
+struct share_access_table {
+  static constexpr uint8_t kBitRead = 0x01;
+  static constexpr uint8_t kBitWrite = 0x02;
+  static constexpr uint8_t kBitDelete = 0x04;
+  static constexpr uint8_t kBitShareRead = 0x08;
+  static constexpr uint8_t kBitShareWrite = 0x10;
+  static constexpr uint8_t kBitShareDelete = 0x20;
+  static constexpr uint8_t kBitActive = 0x40;
+
+  uint32_t open_count = 0;
+  uint32_t readers = 0;
+  uint32_t writers = 0;
+  uint32_t deleters = 0;
+  uint32_t shared_read = 0;
+  uint32_t shared_write = 0;
+  uint32_t shared_delete = 0;
+
+  // Validates desired_access | synthesized_access against existing opens and
+  // reserves desired_access + share_access on success. Pure metadata-only opens
+  // (no read/write/delete data rights and no synthesized check bits) bypass
+  // share-mode conflicts and reserve nothing (*reservation_out = 0).
+  NTSTATUS check_and_acquire(ACCESS_MASK desired_access,
+                             ACCESS_MASK synthesized_access, ULONG share_access,
+                             uint8_t* reservation_out);
+
+  // Releases the exact bits previously returned by check_and_acquire.
+  void release(uint8_t reservation);
 };
 
-// Contains file time metadata from a node
-// The information can safely be accessed from any thread.
+// Independent data stream belonging to a filenode (default ::$DATA, a named
+// alternate data stream :name:$DATA, or a directory's internal handle-share
+// tracking stream).
+struct file_stream {
+  explicit file_stream(std::wstring name);
+  file_stream(const file_stream&) = delete;
+  file_stream& operator=(const file_stream&) = delete;
+
+  static LONGLONG align_allocation_size(LONGLONG size, ULONG allocation_unit);
+  static LONGLONG encode_dokan_allocation_size(LONGLONG alloc_size,
+                                               LONGLONG eof);
+
+  NTSTATUS read(LPVOID buffer, DWORD buffer_length, LONGLONG offset,
+                LPDWORD read_length) const;
+  NTSTATUS write(LPCVOID buffer, DWORD bytes_to_write, LONGLONG offset,
+                 bool write_to_eof, bool paging_io, ULONG allocation_unit,
+                 LPDWORD bytes_written);
+  NTSTATUS set_end_of_file(LONGLONG new_eof, ULONG allocation_unit);
+  NTSTATUS set_allocation_size(LONGLONG new_alloc, ULONG allocation_unit);
+  NTSTATUS set_valid_data_length(LONGLONG new_vdl);
+
+  // Caller must hold stream_mutex.
+  NTSTATUS resize_data_locked(uint64_t target);
+  void truncate_to_zero_locked();
+  void get_sizes_locked(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
+  void get_sizes(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
+
+  mutable std::mutex stream_mutex;
+  std::wstring canonical_name;
+  std::vector<uint8_t> data;
+  LONGLONG allocation_size = 0;
+  LONGLONG valid_data_length = 0;
+  uint32_t open_handles = 0;
+  bool delete_pending = false;
+  bool delete_confirmed = false;
+  share_access_table share_access;
+};
+
+// File timestamp metadata shared across all streams of a filenode.
+// Protected by the owning filenode::node_mutex.
 struct filetimes {
-  void reset() {
-    lastaccess = lastwrite = creation = get_currenttime();
-  }
+  LONGLONG creation = 0;
+  LONGLONG last_access = 0;
+  LONGLONG last_write = 0;
 
-  static bool empty(const FILETIME* filetime) {
-    return filetime->dwHighDateTime == 0 && filetime->dwLowDateTime == 0;
-  }
-
-  static LONGLONG get_currenttime() {
-    FILETIME t;
-    GetSystemTimeAsFileTime(&t);
-    return memfs_helper::DDwLowHighToLlong(t.dwLowDateTime, t.dwHighDateTime);
-  }
-
-  std::atomic<LONGLONG> creation;
-  std::atomic<LONGLONG> lastaccess;
-  std::atomic<LONGLONG> lastwrite;
+  void reset();
+  static LONGLONG get_current_time();
 };
 
-// Memfs file context
-// Each file/directory on the memfs has his own filenode instance
-// Alternated streams are also filenode where the main stream \myfile::$DATA
-// has all the alternated streams (e.g. \myfile:foo:$DATA) attached to him
-// and the alternated has main_stream assigned to the main stream filenode.
-class filenode {
- public:
-  filenode(const std::wstring &filename, bool is_directory, DWORD file_attr,
-           const PDOKAN_IO_SECURITY_CONTEXT security_context);
+// Unified file/directory node owning shared MFT-level metadata and all streams.
+struct filenode {
+  filenode(uint64_t index, std::wstring name, bool directory, DWORD file_attr,
+           PDOKAN_IO_SECURITY_CONTEXT security_context);
+  filenode(const filenode&) = delete;
+  filenode& operator=(const filenode&) = delete;
 
-  filenode(const filenode& f) = delete;
+  // Thread-safe metadata and security operations (acquire node_mutex
+  // internally in strict lock order).
+  void flush_timestamps();
+  void fill_file_information(bool is_named_stream, const file_stream& stream,
+                             PDOKAN_FILE_INFORMATION out) const;
+  NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION& basic_info);
+  NTSTATUS query_security(SECURITY_INFORMATION security_information,
+                          PSECURITY_DESCRIPTOR out_buffer, ULONG buffer_length,
+                          PULONG length_needed) const;
+  NTSTATUS set_security(SECURITY_INFORMATION security_information,
+                        PSECURITY_DESCRIPTOR modification);
 
-  DWORD read(LPVOID buffer, DWORD bufferlength, LONGLONG offset);
-  DWORD write(LPCVOID buffer, DWORD number_of_bytes_to_write, LONGLONG offset);
+  // Immutable identity.
+  const uint64_t file_index;
+  const bool is_directory;
 
-  const LONGLONG get_filesize();
-  void set_endoffile(const LONGLONG& byte_offset);
+  // Protected by fs_filenodes::tree_mutex_.
+  std::wstring canonical_name;
+  std::weak_ptr<filenode> parent;
+  // Direct children keyed by canonical_name on case-sensitive (/b) mounts and
+  // by $UpCase(canonical_name) on default case-insensitive mounts.
+  std::unordered_map<std::wstring, std::shared_ptr<filenode>> children;
 
-  // Filename can during a move so we need to protect it behind a lock
-  const std::wstring get_filename();
-  void set_filename(const std::wstring& filename);
-
-  // Alternated streams
-  void add_stream(const std::shared_ptr<filenode>& stream);
-  void remove_stream(const std::shared_ptr<filenode>& stream);
-  std::unordered_map<std::wstring, std::shared_ptr<filenode> > get_streams();
-
-  // No lock needed above
-  std::atomic<bool> is_directory = false;
-  std::atomic<DWORD> attributes = 0;
-  LONGLONG fileindex = 0;
-  std::shared_ptr<filenode> main_stream;
-
+  // Protected by node_mutex.
+  mutable std::shared_mutex node_mutex;
+  DWORD attributes = 0;
   filetimes times;
-  security_informations security;
-
- private:
-  filenode() = default;
-
-  std::shared_mutex _data_mutex;
-  // _data_mutex need to be aquired
-  std::vector<uint8_t> _data;
-  std::unordered_map<std::wstring, std::shared_ptr<filenode> > _streams;
-
-  std::shared_mutex _fileName_mutex;
-  // _fileName_mutex need to be aquired
-  std::wstring _fileName;
+  security_descriptor security;
+  bool delete_pending = false;
+  bool delete_confirmed = false;
+  uint32_t total_open_handles = 0;
+  // Data streams keyed by $UpCase(stream_name). Regular files always hold an
+  // entry at key L"" for ::$DATA; directories store only named ADS here.
+  std::unordered_map<std::wstring, std::shared_ptr<file_stream>> streams;
+  // Directory handle-share & open-count tracker (null for regular files; never
+  // enumerated by FindStreams).
+  std::shared_ptr<file_stream> dir_share_stream;
 };
+
+// Per-open handle context stored in DOKAN_FILE_INFO::Context.
+// Keeps the owning filenode and file_stream alive across post-cleanup paging
+// I/O (such as active memory-mapped views after rename replacement) until
+// CloseFile destroys the handle.
+struct open_handle {
+  open_handle(std::shared_ptr<filenode> target_node,
+              std::shared_ptr<file_stream> target_stream, bool named_stream,
+              uint8_t share_reservation, bool delete_on_close);
+  ~open_handle() = default;
+
+  open_handle(const open_handle&) = delete;
+  open_handle& operator=(const open_handle&) = delete;
+
+  const std::shared_ptr<filenode> node;
+  const std::shared_ptr<file_stream> stream;
+  const bool is_named_stream;
+  const uint8_t share_reservation_mask;
+  const bool opened_delete_on_close;
+  std::atomic<bool> cleaned_up{false};
+};
+
 }  // namespace memfs
 
 #endif  // FILENODE_H_

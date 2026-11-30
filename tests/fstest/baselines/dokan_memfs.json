@@ -10,20 +10,12 @@
           "gap": "GAP-20"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "dokan3.sys/memfs MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
-          "reason": "dokan3.sys CREATE_CONTEXT and DOKAN_OPERATIONS::ZwCreateFile do not forward initial AllocationSize, and memfs leaves DOKAN_FILE_INFORMATION::AllocationSize = 0 so DokanFillFileStandardInfo auto-aligns EndOfFile",
+          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h:190-199) and DokanDispatchCreate (sys/create.c:895-918) do not forward Irp->Overlay.AllocationSize to DOKAN_OPERATIONS::ZwCreateFile",
           "gap": "GAP-09"
-        },
-        "CreateOpenTest.NtSupersedeAndOverwriteIfMergeAttributes": {
-          "reason": "Observed-NTFS vs [MS-FSA] 2.1.5.1.2 divergence: memfs_createfile (samples/dokan_memfs/memfs_operations.cpp:163-166) replaces attributes on FILE_SUPERSEDE per [MS-FSA] instead of retaining FILE_ATTRIBUTE_TEMPORARY as NTFS does (reporting 0x1020 instead of 0x1120)",
-          "gap": "GAP-06"
-        },
-        "CreateOpenTest.NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf": {
-          "reason": "dokan3.sys/memfs FILE_SUPERSEDE does not enforce FILE_SHARE_DELETE sharing check",
-          "gap": "GAP-06"
         },
         "CreateOpenTest.NtSupersedeVsOverwriteDaclAccess": {
           "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity and does not evaluate DACLs",
@@ -32,14 +24,6 @@
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
           "gap": "GAP-05"
-        },
-        "CreateOpenTest.OverwriteWithReadOnlyAccessChecksWriteShare": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:1024-1027) passes raw DesiredAccess to DokanCheckShareAccess without synthesizing FILE_WRITE_DATA for FILE_OVERWRITE/FILE_OVERWRITE_IF, allowing memfs to truncate under a deny-write handle",
-          "gap": "GAP-06"
-        },
-        "CreateOpenTest.ReadOnlyFileBlocksWriteOpenAllowsReadAndWriteAttr": {
-          "reason": "memfs allows FILE_APPEND_DATA open on READONLY files",
-          "gap": "GAP-06"
         },
         "CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl": {
           "reason": "memfs does not enforce persistent DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
@@ -57,21 +41,9 @@
           "reason": "Dokan does not support NTFS file compression (FSCTL_SET_COMPRESSION returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-25"
         },
-        "DataIoTest.CopyFileExPreservesAlternateStreams": {
-          "reason": "memfs CopyFileExW fails with ERROR_FILE_NOT_FOUND when copying files with alternate data streams",
-          "gap": "GAP-18"
-        },
         "DataIoTest.DirectoryCompressionInheritanceAndNoCompressionOption": {
           "reason": "Dokan does not support NTFS file compression (FSCTL_SET_COMPRESSION returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-25"
-        },
-        "DataIoTest.FileAllocationInfoPreallocateAndTruncate": {
-          "reason": "memfs does not persist preallocated FileAllocationInformation size separately from EOF",
-          "gap": "GAP-09"
-        },
-        "DataIoTest.FileValidDataLengthExtend": {
-          "reason": "dokan3.sys initializes ValidDataLength to MAXLONGLONG without privilege or range checks, and memfs leaves DOKAN_OPERATIONS::SetValidDataLength NULL (returning STATUS_NOT_IMPLEMENTED)",
-          "gap": "GAP-09"
         },
         "DataIoTest.ImageMappedFileRejectsWriteOpen": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmFlushImageSection(..., MmFlushForWrite) on write opens against an active SEC_IMAGE section, allowing GENERIC_WRITE instead of STATUS_SHARING_VIOLATION",
@@ -137,10 +109,6 @@
           "reason": "Dokan does not support sparse files (FSCTL_SET_SPARSE returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
         },
-        "DeleteTest.CreateChildInDeletePendingDirFailsDeletePending": {
-          "reason": "dokan3.sys DokanDispatchCreate only checks DOKAN_FCB_STATE_DELETE_PENDING (sys/public.h:108, via DokanFCBIsPendingDeletion at sys/create.c:294-295) on the target FCB, not on parent directory FCBs, and memfs_setfiledisposition defers directory deletion to Cleanup without marking the directory delete-pending",
-          "gap": "GAP-06"
-        },
         "DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2": {
           "reason": "Dokan does not implement POSIX immediate-unlink delete semantics expected by Windows 11 24H2+ DeleteFileW on data-mapped files",
           "gap": "GAP-21"
@@ -154,10 +122,6 @@
           "gap": "GAP-05",
           "os_min_build": 17763,
           "allow_xpass": true
-        },
-        "DeleteTest.DeleteOnCloseNonEmptyDirectorySurvivesClose": {
-          "reason": "memfs fs_filenodes::remove recursively removes non-empty directory on FILE_FLAG_DELETE_ON_CLOSE instead of preserving it",
-          "gap": "GAP-16"
         },
         "DeleteTest.DeleteOnCloseThroughHardLinkRemovesOnlyThatLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
@@ -183,10 +147,6 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "DeleteTest.NtDeleteFileLeavesNonEmptyDirectoryIntact": {
-          "reason": "memfs deletes non-empty directory on NtDeleteFile instead of preserving it",
-          "gap": "GAP-16"
-        },
         "DirEnumTest.FileFullDirectoryInfoReportsEaSize": {
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
@@ -194,10 +154,6 @@
         "DirEnumTest.FileIdExtdDirectoryInfoReportsReparseTag": {
           "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION and memfs leaves DOKAN_FIND_DATA::ReparseTag = 0)",
           "gap": "GAP-22"
-        },
-        "DirEnumTest.NtQueryDirectoryCaseInsensitiveWildcards": {
-          "reason": "memfs::start unconditionally sets DOKAN_OPTION_CASE_SENSITIVE, causing dokan/directory.c FilterDirectoryList to invoke DokanIsNameInExpression with IgnoreCase=FALSE",
-          "gap": "GAP-15"
         },
         "DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate": {
           "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) alongside SL_RETURN_SINGLE_ENTRY (0x02) in NtQueryDirectoryFileEx (always advancing ccb->Context at sys/directory.c:316) and ignores non-initial QueryDirectory.FileName patterns when initial == FALSE (sys/directory.c:121-153)",
@@ -264,7 +220,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
-          "reason": "memfs case-insensitive open or FileNormalizedNameInformation does not preserve canonical case",
+          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c:104-120) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName (sys/util/fcb.c:288-290) rather than canonical on-disk casing",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
@@ -476,21 +432,9 @@
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
           "gap": "GAP-07"
         },
-        "NamingPathsTest.CaseInsensitiveLookupAndCasePreservation": {
-          "reason": "memfs filenode map uses case-sensitive lookup by default",
-          "gap": "GAP-15"
-        },
-        "NamingPathsTest.InvalidFilenameCharactersRejected": {
-          "reason": "memfs accepts invalid Win32/NTFS filename characters",
-          "gap": "GAP-15"
-        },
         "NamingPathsTest.MetadataTunnelingPreservesCreationTime": {
           "reason": "memfs does not implement an NTFS 15-second metadata tunneling cache, assigning a fresh CreationTime when a deleted or renamed file is immediately recreated",
           "gap": "GAP-10"
-        },
-        "NamingPathsTest.ParentIsFilePathErrorsAllApis": {
-          "reason": "memfs_createfile and memfs_getfileInformation translate fs_filenodes::find nullptr into STATUS_OBJECT_NAME_NOT_FOUND (ERROR_FILE_NOT_FOUND) without checking whether an ancestor component is a regular file",
-          "gap": "GAP-15"
         },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
           "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
@@ -507,10 +451,6 @@
         "NamingPathsTest.TrailingBackslashOnRegularFileFails": {
           "reason": "dokan3.sys/memfs allows opening a regular file path with a trailing backslash",
           "gap": "GAP-14"
-        },
-        "NamingPathsTest.UnicodeCaseFoldingInsensitive": {
-          "reason": "memfs filenode lookup is case-sensitive and does not perform NTFS Unicode $UpCase folding",
-          "gap": "GAP-15"
         },
         "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:864-868) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:894-907), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
@@ -546,7 +486,7 @@
           "gap": "GAP-16"
         },
         "RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move infinitely recurses and crashes memfs.exe when moving a directory into its own subtree",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node remains gated pending full rename state-machine validation and strict re-enablement",
           "gap": "GAP-01",
           "skip_crash": true
         },
@@ -562,21 +502,9 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "RenameMoveTest.RenameMissingSourceFailsNotFound": {
-          "reason": "memfs_createfile (samples/dokan_memfs/memfs_operations.cpp:253) translates fs_filenodes::find nullptr into STATUS_OBJECT_NAME_NOT_FOUND (ERROR_FILE_NOT_FOUND) instead of STATUS_OBJECT_PATH_NOT_FOUND (ERROR_PATH_NOT_FOUND) when MoveFileExW opens a source under a missing parent directory",
-          "gap": "GAP-15"
-        },
         "RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied": {
-          "reason": "samples/dokan_memfs/filenodes.cpp:200-218 fs_filenodes::move lacks both open-target rejection (legacy STATUS_ACCESS_DENIED) and delete-pending validation on rename targets",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node lacks both open-target rejection (legacy STATUS_ACCESS_DENIED) and delete-pending validation on rename targets",
           "gap": "GAP-16"
-        },
-        "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
-          "reason": "memfs does not preserve data-mapped view contents when replacing a mapped target",
-          "gap": "GAP-04"
-        },
-        "RenameMoveTest.RenamePreservesAlternateDataStreams": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move renames only the base filenode and never moves its attached alternate data streams in _filenodes",
-          "gap": "GAP-18"
         },
         "RenameMoveTest.RenameSameNameNoOp": {
           "reason": "memfs fails MoveFileExW(path, path, 0) instead of treating same-name rename as a no-op",
@@ -647,7 +575,7 @@
           "gap": "GAP-20"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "dokan3.sys/memfs does not evaluate DACLs when resolving MAXIMUM_ALLOWED",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
           "gap": "GAP-06"
         },
         "SecurityAclTest.NtQueryAndSetSecurityObjectDirect": {
@@ -698,116 +626,44 @@
           "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
           "gap": "GAP-20"
         },
-        "StreamsTest.BackupReadAndBackupWritePreservesStreams": {
-          "reason": "memfs BackupRead fails on alternate data streams",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.BaseAttributeChangeVisibleThroughStream": {
-          "reason": "memfs models alternate streams as separate filenodes and does not synchronize file attributes across streams",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.BaseFileLegacyDeletePendingWhileNamedStreamOpen": {
-          "reason": "dokan3.sys keys FCBs by full stream path (sys/create.c:686), giving base file and named streams independent UncleanCount/DELETE_PENDING state so closing the base handle deletes the file on memfs while a named stream handle remains open",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.BaseTimestampChangeVisibleThroughStream": {
-          "reason": "memfs models alternate streams as separate filenodes and does not synchronize timestamps across streams",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.CopyFileWPreservesAlternateStreams": {
-          "reason": "memfs CopyFileW fails with ERROR_FILE_NOT_FOUND when copying files with alternate data streams",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.DefaultDataStreamAliasCreateNewFailsFileExists": {
-          "reason": "memfs does not recognize explicit '::$DATA' default-stream alias as the existing base file on CREATE_NEW",
-          "gap": "GAP-18"
-        },
         "StreamsTest.DefaultStreamRenameToNamedStreamMovesData": {
-          "reason": "samples/dokan_memfs/memfs_operations.cpp memfs_movefile renames the default stream away from the base filenode, leaving an orphaned entry in _directoryPaths invisible to memfs_findfiles and poisoning temp-directory teardown with ERROR_DIR_NOT_EMPTY",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_node does not yet implement renaming the default ::$DATA stream to a named stream (remains gated pending full stream-rename state machine)",
           "gap": "GAP-18",
           "skip_crash": true
-        },
-        "StreamsTest.DeleteDefaultStreamByExplicitName": {
-          "reason": "memfs fails DeleteFileW on explicit '::$DATA' default stream syntax",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.DirectoryDefaultIndexAllocationAliases": {
-          "reason": "memfs does not handle '::$INDEX_ALLOCATION' / ':$I30:$INDEX_ALLOCATION' directory stream aliases",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.FileStreamInternalAttributeTypesRejected": {
-          "reason": "memfs does not reject internal NTFS stream attribute types such as ':$EA'",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.FindStreamsOnStreamPathEnumeratesAllStreams": {
-          "reason": "memfs_findstreams (samples/dokan_memfs/memfs_operations.cpp:742-772) looks up the stream filenode instead of its base file when FindFirstStreamW is called on a stream path",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.InvalidStreamSyntaxAndDirectoryDataStreamRejected": {
-          "reason": "memfs does not reject invalid stream syntax or '::$DATA' on directories",
-          "gap": "GAP-18"
         },
         "StreamsTest.NamedStreamRenameOntoEmptyDefaultStream": {
-          "reason": "samples/dokan_memfs/memfs_operations.cpp memfs_movefile accepts non-replacing rename of a named stream onto '::$DATA' and leaves an orphaned entry in _directoryPaths invisible to memfs_findfiles, poisoning temp-directory teardown with ERROR_DIR_NOT_EMPTY",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream does not yet implement renaming a named stream onto an empty ::$DATA default stream (remains gated pending full stream-rename state machine)",
           "gap": "GAP-18",
           "skip_crash": true
-        },
-        "StreamsTest.NtQueryFileStreamInformationSmallBufferAndDir": {
-          "reason": "memfs_findstreams returns STATUS_END_OF_FILE instead of STATUS_SUCCESS for FileStreamInformation on a directory with no named streams",
-          "gap": "GAP-17"
-        },
-        "StreamsTest.PerStreamDataAndSizeIndependentOfDefaultStream": {
-          "reason": "memfs stamps per-stream filenode timestamps independently instead of sharing MFT timestamps",
-          "gap": "GAP-18"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink a file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
           "gap": "GAP-21"
         },
-        "StreamsTest.ReadOnlyFileBlocksStreamCreateModifyAndDelete": {
-          "reason": "memfs does not block alternate stream creation/modification on READONLY files",
-          "gap": "GAP-18"
-        },
         "StreamsTest.SecurityDescriptorSharedBetweenBaseFileAndAlternateStream": {
-          "reason": "memfs models streams as separate filenodes with null default security descriptors, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
+          "reason": "memfs leaves default filenode security descriptors null, causing memfs_setfilesecurity to return STATUS_INVALID_SECURITY_DESCR",
           "gap": "GAP-20"
         },
         "StreamsTest.SparseNamedStreamZeroDataAndAllocatedRanges": {
           "reason": "Dokan does not support sparse files or sparse alternate data streams",
           "gap": "GAP-24"
         },
-        "StreamsTest.StreamCaseInsensitiveLookupAndPreservation": {
-          "reason": "memfs alternate data stream names are case-sensitive",
-          "gap": "GAP-18"
-        },
         "StreamsTest.StreamCaseOnlyRenameAndSelfRename": {
-          "reason": "memfs stream rename creates duplicate stream entries instead of NTFS no-op/rename",
-          "gap": "GAP-18"
-        },
-        "StreamsTest.StreamDeleteWhileOpenLegacyDeletePending": {
-          "reason": "memfs default stream becomes inaccessible when deleting an open alternate data stream",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream rejects case-only and self stream renames without ReplaceIfExists instead of treating them as NTFS no-ops",
           "gap": "GAP-18"
         },
         "StreamsTest.StreamIndependentByteRangeLocks": {
-          "reason": "memfs first hits GAP-18 (memfs_helper::RemoveStreamType strips ':$DATA' from '::$DATA' leaving a trailing ':', failing CreateFileW with ERROR_FILE_NOT_FOUND before LockFileEx), and dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess (GAP-07)",
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams",
           "gap": "GAP-07"
         },
-        "StreamsTest.StreamNameLengthLimit255": {
-          "reason": "samples/dokan_memfs/memfs_operations.cpp accepts a 256-character alternate stream name instead of rejecting it with ERROR_INVALID_NAME",
-          "gap": "GAP-18"
-        },
         "StreamsTest.StreamRenameReplaceNonEmptyTargetFailsInvalidParameter": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move unconditionally replaces a non-empty target stream when ReplaceIfExists=TRUE instead of failing STATUS_INVALID_PARAMETER",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream unconditionally replaces a non-empty target stream when ReplaceIfExists=TRUE instead of failing STATUS_INVALID_PARAMETER",
           "gap": "GAP-18"
         },
         "StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter": {
-          "reason": "samples/dokan_memfs/memfs_operations.cpp memfs_movefile accepts renaming an alternate stream to a non-stream path without a leading ':', leaving a filenode with main_stream != nullptr orphaned in _directoryPaths (invisible to memfs_findfiles) and poisoning temp-directory teardown with ERROR_DIR_NOT_EMPTY",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::move_named_stream remains gated pending full stream-rename state-machine validation and strict re-enablement",
           "gap": "GAP-18",
           "skip_crash": true
-        },
-        "StreamsTest.StreamSharingModeIndependentPerStream": {
-          "reason": "memfs does not track sharing modes independently per stream",
-          "gap": "GAP-18"
         },
         "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName": {
           "reason": "memfs_writefile does not set FILE_ATTRIBUTE_ARCHIVE on the base file when writing to an alternate data stream",
@@ -818,7 +674,7 @@
           "gap": "GAP-10"
         },
         "TimestampsAttrsTest.ExplicitChangeTimeRoundTripsIndependently": {
-          "reason": "memfs_setfilebasicinformation ignores ChangeTime and memfs_getfileInformation leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime), so memfs does not persist ChangeTime independently",
+          "reason": "memfs_setfilebasicinformation ignores ChangeTime and memfs_getfileinformation leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime), so memfs does not persist ChangeTime independently",
           "gap": "GAP-09"
         },
         "TimestampsAttrsTest.HandleExplicitSetFileTimeFreezesSubsequentAutoUpdateOnSameHandle": {
@@ -834,7 +690,7 @@
           "gap": "GAP-09"
         },
         "TimestampsAttrsTest.ParentDirLastWriteTimeOnChildCreateDeleteNotWrite": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::add and fs_filenodes::remove do not update the parent directory filenode's LastWriteTime on child creation or deletion",
+          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::open_or_create and fs_filenodes::cleanup_handle do not update the parent directory filenode's LastWriteTime on child creation or deletion",
           "gap": "GAP-10"
         },
         "TimestampsAttrsTest.ReadAdvancesLastAccessTimeWhenUpdatesEnabled": {
@@ -858,7 +714,7 @@
           "gap": "GAP-10"
         },
         "TimestampsAttrsTest.SetEndOfFileAndTruncateUpdateLastWriteAndArchive": {
-          "reason": "memfs_setendoffile and memfs_setallocationsize resize _data without updating LastWriteTime/ChangeTime or setting FILE_ATTRIBUTE_ARCHIVE",
+          "reason": "memfs_setendoffile and memfs_setallocationsize resize file_stream::data without updating LastWriteTime/ChangeTime or setting FILE_ATTRIBUTE_ARCHIVE",
           "gap": "GAP-10"
         },
         "TimestampsAttrsTest.SetFileAttributesCannotClearSparseFlag": {

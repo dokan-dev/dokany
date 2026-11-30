@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -28,71 +28,141 @@ THE SOFTWARE.
 #ifndef FILENODES_H_
 #define FILENODES_H_
 
+#include <dokan/dokan.h>
+
 #include "filenode.h"
+#include "memfs_helper.h"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
-#include <mutex>
-
-#include <optional>
-#include <iostream>
-#include <set>
-#include <unordered_map>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace memfs {
-// Memfs filenode storage
-// There is only one instance of fs_filenodes per dokan mount
-// as fs_filenodes describre the whole filesystem hierarchy context.
+
+struct dir_entry_snapshot {
+  std::wstring name;
+  ULONG attributes = 0;
+  LONGLONG creation_time = 0;
+  LONGLONG last_access_time = 0;
+  LONGLONG last_write_time = 0;
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
+  ULONG64 file_index = 0;
+};
+
+struct stream_entry_snapshot {
+  std::wstring name;
+  LONGLONG size = 0;
+  LONGLONG allocation_size = 0;
+};
+
+struct create_request {
+  LPCWSTR filename = nullptr;
+  PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr;
+  ACCESS_MASK desired_access = 0;
+  ULONG file_attributes = 0;
+  ULONG share_access = 0;
+  ULONG create_disposition = 0;
+  ULONG create_options = 0;
+  bool is_directory_hint = false;
+  bool request_case_sensitive = false;
+
+  bool wants_directory() const {
+    return (create_options & FILE_DIRECTORY_FILE) != 0 || is_directory_hint;
+  }
+  bool wants_non_directory() const {
+    return (create_options & FILE_NON_DIRECTORY_FILE) != 0;
+  }
+  bool delete_on_close() const {
+    return (create_options & FILE_DELETE_ON_CLOSE) != 0;
+  }
+};
+
+// Returns true for NT create dispositions where returning
+// STATUS_OBJECT_NAME_COLLISION from ZwCreateFile signals Dokan that an existing
+// object was opened (FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED).
+inline bool disposition_uses_collision_for_existing_open(ULONG disposition) {
+  return disposition == FILE_OPEN_IF || disposition == FILE_OVERWRITE_IF ||
+         disposition == FILE_SUPERSEDE;
+}
+
+// In-memory directory tree owning the root filenode and namespace topology.
+// One instance exists per Dokan mount.
 class fs_filenodes {
  public:
-  fs_filenodes();
+  explicit fs_filenodes(bool case_sensitive = false);
+  fs_filenodes(const fs_filenodes&) = delete;
+  fs_filenodes& operator=(const fs_filenodes&) = delete;
 
-  // Add a new filenode to the filesystem hierarchy.
-  // The file will directly be visible on the filesystem.
-  // An already processed GetStreamNames can optional be provided
-  NTSTATUS
-  add(const std::shared_ptr<filenode> &filenode,
-      std::optional<std::pair<std::wstring, std::wstring>> stream_names);
+  NTSTATUS open_or_create(const create_request& req, bool* is_directory_out,
+                          std::unique_ptr<open_handle>* handle_out);
 
-  // Return the filenode linked to the filename if present.
-  std::shared_ptr<filenode> find(const std::wstring& filename);
+  void cleanup_handle(open_handle* handle, bool kernel_delete_pending);
 
-  // Return all filenode of the directory scope give in param.
-  std::set<std::shared_ptr<filenode>> list_folder(const std::wstring& filename);
+  NTSTATUS set_disposition(open_handle* handle, ULONG disposition_flags);
 
-  // Remove filenode from the filesystem hierarchy.
-  // If the filenode has alternated streams attached, they will also be removed.
-  // If the filenode is a directory not empty, all sub filenode will be removed
-  // recursively.
-  void remove(const std::wstring& filename);
-  void remove(const std::shared_ptr<filenode>& filenode);
+  NTSTATUS list_directory(const std::shared_ptr<filenode>& dir_node,
+                          std::vector<dir_entry_snapshot>* entries_out) const;
 
-  // Move the current filenode position to the new one in the filesystem
-  // hierarchy.
-  NTSTATUS move(const std::wstring& old_filename,
-                const std::wstring& new_filename, BOOL replace_if_existing);
+  static std::vector<stream_entry_snapshot> list_streams(
+      const std::shared_ptr<filenode>& node);
 
-  // Help - return a pair containing for example for \foo:bar
-  // first: filename: foo
-  // second: alternated stream name: bar
-  // If the filename do not contain an alternated stream, second is empty.
-  static std::pair<std::wstring, std::wstring> get_stream_names(
-      std::wstring real_filename);
+  NTSTATUS move(open_handle* handle, std::wstring_view new_filename,
+                ULONG rename_flags);
 
  private:
-  // Global FS FileIndex count.
-  // Note: Alternated stream and main stream share the same FileIndex.
-  std::atomic<LONGLONG> _fs_fileindex_count = 1;
+  std::wstring child_key(std::wstring_view name) const;
+  std::shared_ptr<filenode> find_child_locked(
+      const std::shared_ptr<filenode>& parent, std::wstring_view name,
+      bool exact_case) const;
+  void unlink_child_locked(const std::shared_ptr<filenode>& parent,
+                           const std::shared_ptr<filenode>& target) const;
+  void unlink_node_from_parent_locked(
+      const std::shared_ptr<filenode>& node) const;
+  static bool is_same_or_ancestor_locked(
+      const std::shared_ptr<filenode>& ancestor,
+      const std::shared_ptr<filenode>& node);
 
-  // Mutex need to be aquired when using fileNodes / directoryPaths.
-  std::recursive_mutex _filesnodes_mutex;
-  // Global map of filename / filenode for all the filesystem.
-  std::unordered_map<std::wstring, std::shared_ptr<filenode>> _filenodes;
-  // Directory map of directoryname / sub filenodes in the scope.
-  // A directory \foo with 2 files bar and coco will have one entry:
-  // first: foo - second: set filenode { bar, coco }
-  std::unordered_map<std::wstring, std::set<std::shared_ptr<filenode>>>
-      _directoryPaths;
+  NTSTATUS traverse_locked(const parsed_path& parsed, bool exact_case,
+                           std::shared_ptr<filenode>* parent_out,
+                           std::shared_ptr<filenode>* target_out) const;
+
+  NTSTATUS open_or_create_locked(const create_request& req,
+                                 const parsed_path& parsed, bool exact_case,
+                                 bool allow_create, bool* is_directory_out,
+                                 std::unique_ptr<open_handle>* handle_out);
+
+  NTSTATUS open_existing_node_locked(const create_request& req,
+                                     const parsed_path& parsed,
+                                     const std::shared_ptr<filenode>& target,
+                                     bool* is_directory_out,
+                                     std::unique_ptr<open_handle>* handle_out);
+
+  NTSTATUS create_new_node_locked(const create_request& req,
+                                  const parsed_path& parsed,
+                                  const std::shared_ptr<filenode>& parent,
+                                  bool* is_directory_out,
+                                  std::unique_ptr<open_handle>* handle_out);
+
+  void cleanup_delete_directory_handle(open_handle* handle,
+                                       bool kernel_delete_pending);
+
+  NTSTATUS move_named_stream(open_handle* handle,
+                             std::wstring_view new_filename,
+                             bool replace_if_existing);
+  NTSTATUS move_node(open_handle* handle, std::wstring_view new_filename,
+                     bool replace_if_existing);
+
+  const bool mount_case_sensitive_;
+  std::atomic<uint64_t> next_file_index_{2};
+  mutable std::shared_mutex tree_mutex_;
+  std::shared_ptr<filenode> root_;
 };
+
 }  // namespace memfs
 
-#endif // FILENODES_H_
+#endif  // FILENODES_H_

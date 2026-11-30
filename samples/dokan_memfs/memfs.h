@@ -2,7 +2,7 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2019 Adrien J. <liryna.stark@gmail.com>
-  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2020 - 2026 Google, Inc.
 
   http://dokan-dev.github.io
 
@@ -31,37 +31,53 @@ THE SOFTWARE.
 #include <dokan/dokan.h>
 
 #include "filenodes.h"
-#include "memfs_operations.h"
 
-#include <WinBase.h>
-#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
 
 namespace memfs {
-class memfs {
- public:
-  memfs() = default;
-  // Start the memory filesystem and block until unmount.
-  void start();
-  void wait();
-  void stop();
 
-  DOKAN_HANDLE instance = nullptr;
-
-  // FileSystem mount options
-  WCHAR mount_point[MAX_PATH] = L"M:\\";
-  WCHAR unc_name[MAX_PATH] = L"";
+struct memfs_config {
+  std::wstring mount_point = L"M:\\";
+  std::wstring unc_name;
   bool single_thread = false;
   bool network_drive = false;
   bool removable_drive = false;
   bool current_session = false;
+  bool case_sensitive = false;
   bool debug_log = false;
   bool enable_network_unmount = false;
   bool dispatch_driver_logs = false;
   ULONG timeout = 0;
-
-  // Memory FileSystem runtime context.
-  std::unique_ptr<fs_filenodes> fs_filenodes;
 };
+
+class memfs {
+ public:
+  explicit memfs(memfs_config config = {});
+  ~memfs();
+  memfs(const memfs&) = delete;
+  memfs& operator=(const memfs&) = delete;
+
+  // Start the memory filesystem, wait for unmount, or request unmount.
+  void start();
+  void wait();
+  void stop();
+
+  fs_filenodes* tree() const { return tree_.get(); }
+  void set_mounted_point(LPCWSTR mount_point);
+
+ private:
+  memfs_config config_;
+  DOKAN_HANDLE instance_ = nullptr;
+  // DokanCreateFileSystem retains a raw pointer to dokan_options_ until
+  // DokanCloseHandle(instance_) completes.
+  std::unique_ptr<DOKAN_OPTIONS> dokan_options_;
+  std::unique_ptr<fs_filenodes> tree_;
+  mutable std::mutex mount_point_mutex_;
+  std::wstring active_mount_point_;
+};
+
 }  // namespace memfs
 
 #endif  // MEMFS_H_
