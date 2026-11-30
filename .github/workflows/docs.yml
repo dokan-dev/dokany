@@ -26,13 +26,16 @@ jobs:
   docs:
     name: Build & Publish Doxygen Documentation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout dokany
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Cache Doxygen binary and theme
+      - name: Restore Doxygen binary and theme cache
         id: cache-doxygen
-        uses: actions/cache@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cache/doxygen-${{ env.DOXYGEN_VERSION }}
@@ -59,13 +62,22 @@ jobs:
             "${THEME_CSS_SHA256}" "${THEME_DIR}" \
             "${THEME_SIDEBAR_CSS_SHA256}" "${THEME_DIR}" | sha256sum -c -
 
+      - name: Save Doxygen binary and theme cache
+        if: github.event_name != 'pull_request' && steps.cache-doxygen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/doxygen-${{ env.DOXYGEN_VERSION }}
+            ~/.cache/doxygen-awesome-${{ env.THEME_VERSION }}
+          key: ${{ steps.cache-doxygen.outputs.cache-primary-key }}
+
       - name: Add Doxygen to PATH
         run: |
           echo "$HOME/.cache/doxygen-${DOXYGEN_VERSION}/bin" >> "$GITHUB_PATH"
 
       - name: Checkout dokan-dev/dokany-doc (gh-pages)
         if: github.repository == 'dokan-dev/dokany' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: dokan-dev/dokany-doc
           ref: gh-pages

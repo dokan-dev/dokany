@@ -984,7 +984,7 @@ WARN_LAYOUT_FILE       = YES
 # Possible values are: NO, YES, FAIL_ON_WARNINGS and FAIL_ON_WARNINGS_PRINT.
 # The default value is: NO.
 
-WARN_AS_ERROR          = NO
+WARN_AS_ERROR          = FAIL_ON_WARNINGS
 
 # The WARN_FORMAT tag determines the format of the warning messages that Doxygen
 # can produce. The string should contain the $file, $line, and $text tags, which
@@ -1030,7 +1030,8 @@ WARN_LOGFILE           =
 # public C library API documentation.
 
 INPUT                  = mainpage.md \
-                         ../dokan/
+                         ../dokan/dokan.h \
+                         ../dokan/fileinfo.h
 
 # This tag can be used to specify the character encoding of the source files
 # that Doxygen parses. Internally Doxygen uses the UTF-8 encoding. Doxygen uses
@@ -2538,7 +2539,8 @@ INCLUDE_FILE_PATTERNS  =
 
 PREDEFINED             = DOKAN_CALLBACK= \
                          DOKANAPI= \
-                         DUMMYUNIONNAME=
+                         DUMMYUNIONNAME= \
+                         VOID=void
 
 # If the MACRO_EXPANSION and EXPAND_ONLY_PREDEF tags are set to YES then this
 # tag can be used to specify a list of macro names that should be expanded. The

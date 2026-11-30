@@ -14,11 +14,13 @@ jobs:
   clang-format:
     name: Check C/C++ formatting
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout PR merge commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       - name: Ensure clang-format and git-clang-format are installed
         run: |
@@ -52,9 +54,8 @@ jobs:
 
           if [ -s "$DIFF_FILE" ]; then
             echo "has_diff=true" >> "$GITHUB_OUTPUT"
-            echo "::warning title=Formatting suggestions::clang-format suggested changes for this PR. Download the diff artifact or run 'git clang-format --style=file ${BASE_SHA}' locally."
             {
-              echo "### clang-format suggestions"
+              echo "### clang-format check failed"
               echo ""
               echo "Formatting differences were found in modified C/C++ lines. Run locally:"
               echo '```bash'
@@ -79,9 +80,17 @@ jobs:
 
       - name: Upload formatting diff artifact
         if: steps.format.outputs.has_diff == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: clang-format-diff
           path: ${{ steps.format.outputs.diff_file }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Fail if formatting differences were found
+        if: steps.format.outputs.has_diff == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "::error title=Formatting check failed::clang-format found formatting differences in modified C/C++ lines. Download the 'clang-format-diff' artifact or run 'git clang-format --style=file ${BASE_SHA}' locally."
+          exit 1

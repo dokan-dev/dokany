@@ -202,7 +202,7 @@ jobs:
             elif startswith("codeql-whcp-") then "codeql-whcp"
             elif startswith("sonar-scanner-") then "sonar-scanner"
             elif startswith("sonar-cache-") then "sonar-cache"
-            elif startswith("doxygen-windows-") then "doxygen-windows"
+            elif test("^doxygen-(linux|windows)-") then "doxygen"
             else null
             end;
 
