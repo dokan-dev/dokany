@@ -101,15 +101,15 @@ VOID MirrorFreeNtPath(_Inout_ PMIRROR_NT_PATH Path);
 // names returned by NtQueryDirectoryFile / FileStreamInformation.
 VOID MirrorInitNameBuffer(_Out_ PMIRROR_NAME_BUFFER NameBuf);
 VOID MirrorFreeNameBuffer(_Inout_ PMIRROR_NAME_BUFFER NameBuf);
-NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR* Src,
+NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR *Src,
                                _In_ ULONG ByteLength,
                                _Inout_ PMIRROR_NAME_BUFFER NameBuf,
-                               _Out_ LPCWSTR* OutName);
+                               _Out_ LPCWSTR *OutName);
 
 // Splits a Dokan path at the first ':' in its final component (for ADS rename
 // detection). *StreamSuffix points to ':' or NULL if no stream suffix exists.
-VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t* BaseLenChars,
-                             _Out_ LPCWSTR* StreamSuffix);
+VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t *BaseLenChars,
+                             _Out_ LPCWSTR *StreamSuffix);
 
 // Resolves the backing volume root path (with trailing '\') for
 // GetVolumeInformationW and GetDiskFreeSpaceExW.

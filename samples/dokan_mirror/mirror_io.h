@@ -76,7 +76,7 @@ typedef struct _MIRROR_HANDLE_CONTEXT {
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
 static __inline HANDLE MirrorGetOpenerToken(
-    _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx) {
+    _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx) {
   return (Ctx != NULL) ? Ctx->OpenerToken : INVALID_HANDLE_VALUE;
 }
 
@@ -120,7 +120,7 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,
-                                      _Out_ PVOID* OutBounceBuf);
+                                      _Out_ PVOID *OutBounceBuf);
 
 // Async-safe NtQueryDirectoryFile wrapper.
 NTSTATUS MirrorQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
@@ -144,7 +144,7 @@ NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
 // if Impersonation is NULL or inactive, and caps QoS to SecurityIdentification
 // whenever impersonation is not active.
 NTSTATUS MirrorOpenAttrHandleInScope(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION* Impersonation,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION *Impersonation,
     _Out_ PHANDLE OutHandle);
 
 // Centralized transient verbatim NT handle openers. Under /p
@@ -166,7 +166,7 @@ NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
 // open verified against Ctx->FileIdentity strictly when the plain open fails
 // with STATUS_ACCESS_DENIED on an execute-only handle with recorded identity.
 NTSTATUS MirrorOpenTransientPagingReadHandle(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _Out_ PHANDLE OutHandle);
 
 // Queries FileBasicInformation on an unpublished handle during
@@ -176,7 +176,7 @@ NTSTATUS MirrorOpenTransientPagingReadHandle(
 NTSTATUS MirrorQueryBasicInfoVerified(
     _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
     _In_ ULONG OpenReparseOption,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
     _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo);
 
 // Queries FileStandardInformation for an active context under shared
@@ -207,7 +207,7 @@ NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
 // against Ctx->FileIdentity when IsPaging is TRUE), performs MirrorWriteHandle,
 // and closes it. *OpenedHandle distinguishes open failure from write failure.
 NTSTATUS MirrorRunTransientWrite(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _In_ BOOL IsPaging, _In_reads_bytes_(Length) LPCVOID Buffer,
     _In_ DWORD Length, _Out_ LPDWORD BytesWritten, _In_ LONGLONG Offset,
     _In_ BOOL WriteToEndOfFile, _Out_ PBOOL OpenedHandle);

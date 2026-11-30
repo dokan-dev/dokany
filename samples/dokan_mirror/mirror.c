@@ -62,8 +62,8 @@ static WCHAR gUNCName[DOKAN_MAX_PATH] = L"";
 
 void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
   if (g_DebugMode) {
-    const WCHAR* outputString;
-    WCHAR* buffer = NULL;
+    const WCHAR *outputString;
+    WCHAR *buffer = NULL;
     int formattedLen;
     size_t length;
     va_list argp;
@@ -74,7 +74,7 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
 
     if (formattedLen >= 0) {
       length = (size_t)formattedLen + 1;
-      buffer = (WCHAR*)_malloca(length * sizeof(WCHAR));
+      buffer = (WCHAR *)_malloca(length * sizeof(WCHAR));
       if (buffer) {
         va_start(argp, Format);
         vswprintf_s(buffer, length, Format, argp);

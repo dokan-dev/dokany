@@ -820,15 +820,15 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
 }
 
 static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
-                                 _In_ const UCHAR* EntryPtr,
+                                 _In_ const UCHAR *EntryPtr,
                                  _Out_ PDOKAN_FIND_DATA OutFindData,
                                  _Out_ PULONG OutNextEntryOffset,
                                  _Out_ PULONG OutNameLen,
-                                 _Out_ const WCHAR** OutNamePtr) {
+                                 _Out_ const WCHAR **OutNamePtr) {
   ZeroMemory(OutFindData, sizeof(*OutFindData));
   if (InfoClass == MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION) {
-    const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION* entry =
-        (const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION*)EntryPtr;
+    const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *entry =
+        (const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *)EntryPtr;
     *OutNextEntryOffset = entry->NextEntryOffset;
     *OutNameLen = entry->FileNameLength;
     *OutNamePtr = entry->FileName;
@@ -846,8 +846,8 @@ static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
     memcpy(&OutFindData->FileIndex, entry->FileId.Identifier,
            sizeof(OutFindData->FileIndex));
   } else {
-    const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION* entry =
-        (const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION*)EntryPtr;
+    const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION *entry =
+        (const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION *)EntryPtr;
     *OutNextEntryOffset = entry->NextEntryOffset;
     *OutNameLen = entry->FileNameLength;
     *OutNamePtr = entry->FileName;
@@ -930,7 +930,7 @@ static NTSTATUS MirrorEnumDirectoryOnHandle(
       DOKAN_FIND_DATA dokanFindData;
       ULONG nextEntryOffset = 0;
       ULONG nameLen = 0;
-      const WCHAR* namePtr = NULL;
+      const WCHAR *namePtr = NULL;
       MirrorUnpackDirEntry(infoClass, dirBuf + offset, &dokanFindData,
                            &nextEntryOffset, &nameLen, &namePtr);
 
@@ -1092,8 +1092,8 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
                                           _In_ LPCWSTR NewFileName,
                                           _Out_ PMIRROR_NT_PATH NtNewPath,
                                           _Out_ PHANDLE OutRootDirectory,
-                                          _Out_ LPCWSTR* OutTargetName,
-                                          _Out_ size_t* OutTargetChars) {
+                                          _Out_ LPCWSTR *OutTargetName,
+                                          _Out_ size_t *OutTargetChars) {
   MirrorInitNtPath(NtNewPath);
   *OutRootDirectory = NULL;
   *OutTargetName = NULL;
@@ -1328,7 +1328,7 @@ MirrorSetValidDataLength(LPCWSTR FileName, LONGLONG ValidDataLength,
 }
 
 static NTSTATUS DOKAN_CALLBACK MirrorSetFileBasicInformation(
-    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION* BasicInfo,
+    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION *BasicInfo,
     PDOKAN_FILE_INFO DokanFileInfo) {
   MirrorDbgPrint(L"SetFileBasicInformation %ls 0x%lx\n", FileName,
                  BasicInfo->FileAttributes);
@@ -1658,9 +1658,9 @@ static NTSTATUS DOKAN_CALLBACK MirrorDokanGetDiskFreeSpace(
 }
 
 static NTSTATUS MirrorQueryStreamsOnHandle(_In_ HANDLE Handle,
-                                           _Inout_ PUCHAR* Buf,
+                                           _Inout_ PUCHAR *Buf,
                                            _Inout_ PULONG BufSize,
-                                           _Out_ size_t* OutTotalBytes) {
+                                           _Out_ size_t *OutTotalBytes) {
   *OutTotalBytes = 0;
   IO_STATUS_BLOCK iosb;
   NTSTATUS status = STATUS_SUCCESS;
@@ -1770,8 +1770,8 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
       goto cleanup;
     }
 
-    const MIRROR_NT_FILE_STREAM_INFORMATION* entry =
-        (const MIRROR_NT_FILE_STREAM_INFORMATION*)(streamBuf + offset);
+    const MIRROR_NT_FILE_STREAM_INFORMATION *entry =
+        (const MIRROR_NT_FILE_STREAM_INFORMATION *)(streamBuf + offset);
     if ((size_t)entry->StreamNameLength > totalBytes - offset - headerSize) {
       status = STATUS_INTERNAL_ERROR;
       goto cleanup;

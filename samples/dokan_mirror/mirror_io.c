@@ -128,7 +128,7 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,
-                                      _Out_ PVOID* OutBounceBuf) {
+                                      _Out_ PVOID *OutBounceBuf) {
   *OutBounceBuf = NULL;
   if (!NoBuffering || Length == 0 || UserBuffer == NULL) {
     return STATUS_SUCCESS;
@@ -228,7 +228,7 @@ NTSTATUS MirrorOpenTransientNtHandle(_In_ LPCWSTR FileName,
 }
 
 NTSTATUS MirrorOpenAttrHandleInScope(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION* Impersonation,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION *Impersonation,
     _Out_ PHANDLE OutHandle) {
   *OutHandle = INVALID_HANDLE_VALUE;
   BOOL active = Impersonation != NULL && Impersonation->Active;
@@ -249,7 +249,7 @@ NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
 }
 
 NTSTATUS MirrorOpenTransientPagingReadHandle(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _Out_ PHANDLE OutHandle) {
   *OutHandle = INVALID_HANDLE_VALUE;
 
@@ -283,7 +283,7 @@ NTSTATUS MirrorOpenTransientPagingReadHandle(
 }
 
 static NTSTATUS MirrorOpenVerifiedCallerHandle(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _In_ ACCESS_MASK DesiredAccess, _In_ ULONG ShareAccess,
     _In_ ULONG CreateOptions, _Out_ PHANDLE OutHandle) {
   *OutHandle = INVALID_HANDLE_VALUE;
@@ -308,7 +308,7 @@ static NTSTATUS MirrorOpenVerifiedCallerHandle(
 
 static NTSTATUS MirrorVerifyAndQueryBasicInfo(
     _In_ HANDLE TransientHandle,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
     _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo) {
   ZeroMemory(OutBasicInfo, sizeof(*OutBasicInfo));
   if (ExpectedIdentity != NULL &&
@@ -330,7 +330,7 @@ static NTSTATUS MirrorVerifyAndQueryBasicInfo(
 NTSTATUS MirrorQueryBasicInfoVerified(
     _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
     _In_ ULONG OpenReparseOption,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
     _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo) {
   ZeroMemory(OutBasicInfo, sizeof(*OutBasicInfo));
   IO_STATUS_BLOCK iosb;
@@ -535,7 +535,7 @@ NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
 }
 
 NTSTATUS MirrorRunTransientWrite(
-    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT* Ctx,
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _In_ BOOL IsPaging, _In_reads_bytes_(Length) LPCVOID Buffer,
     _In_ DWORD Length, _Out_ LPDWORD BytesWritten, _In_ LONGLONG Offset,
     _In_ BOOL WriteToEndOfFile, _Out_ PBOOL OpenedHandle) {
@@ -661,15 +661,15 @@ NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
         goto cleanup;
       }
 
-      const MIRROR_NT_FILE_NAMES_INFORMATION* entry =
-          (const MIRROR_NT_FILE_NAMES_INFORMATION*)(probeBuf + offset);
+      const MIRROR_NT_FILE_NAMES_INFORMATION *entry =
+          (const MIRROR_NT_FILE_NAMES_INFORMATION *)(probeBuf + offset);
       ULONG nameLen = entry->FileNameLength;
       if ((size_t)nameLen > totalBytes - offset - headerSize) {
         status = STATUS_INTERNAL_ERROR;
         goto cleanup;
       }
 
-      const UCHAR* nameBytes = probeBuf + offset + headerSize;
+      const UCHAR *nameBytes = probeBuf + offset + headerSize;
       BOOL isDot = nameLen == sizeof(WCHAR) &&
                    memcmp(nameBytes, L".", sizeof(WCHAR)) == 0;
       BOOL isDotDot = nameLen == 2 * sizeof(WCHAR) &&
