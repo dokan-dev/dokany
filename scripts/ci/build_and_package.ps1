@@ -182,6 +182,10 @@ $env:Path += ";$($signtool.DirectoryName)"
 $env:CERTISSUER = 'DokanCA'
 $env:ADDITIONALCERT = "$repoRoot\cert\DokanCA.cer"
 $env:SIGNTOOL = $signtool.FullName
+# CI test-signing does not need external timestamp servers (avoids DigiCert TSA
+# latency/outages on throw-away test-signed builds).
+$env:DOKAN_SKIP_TIMESTAMP = '1'
+Remove-Item Env:\SHA1_CERTTHUMBPRINT -ErrorAction SilentlyContinue
 
 # 4. Stamp assembly versions.
 Push-Location "$repoRoot\dokan_wix"

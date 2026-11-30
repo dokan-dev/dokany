@@ -1,35 +1,97 @@
-. .\scripts\build_helper.ps1
+param(
+	[string[]]$Files = @(),
+	[switch]$Sha2Only
+)
+
+. (Join-Path -Path $PSScriptRoot -ChildPath 'build_helper.ps1')
 
 $ErrorActionPreference = "Stop"
 
-Add-VisualStudio-Path
-
-# This powershell script need SIGNTOOL, SHA1_CERTTHUMBPRINT, SHA2_CERTTHUMBPRINT and EV_CERTTHUMBPRINT env variable set
-# SIGNTOOL - Signtool path
-# SHA1_CERTTHUMBPRINT - SHA1 Sign certificat thumb print
-# SHA2_CERTTHUMBPRINT - SHA2 Sign certificat thumb print
-# EV_CERTTHUMBPRINT - EV Sign certificat thumb print
+# Environment variables:
+# SIGNTOOL             - Required. Full path to signtool.exe
+# SHA2_CERTTHUMBPRINT  - Required. SHA-256 signing certificate thumbprint
+# SHA1_CERTTHUMBPRINT  - Optional. Legacy SHA-1 dual-signing certificate thumbprint (Win7/Server 2008 R2)
+# EV_CERTTHUMBPRINT    - Optional. If set in default repo mode, strips test signatures from *.sys
+# DOKAN_TIMESTAMP_URL  - Optional. Timestamp server URL (default: http://timestamp.digicert.com)
+# DOKAN_SKIP_TIMESTAMP - Optional. Set to '1' or 'true' to skip external TSA calls (e.g. CI test-signing)
 
 if ([string]::IsNullOrEmpty($env:SIGNTOOL)) {
 	throw ("SIGNTOOL env variable is not set.");
 }
 
-if ([string]::IsNullOrEmpty($env:SHA1_CERTTHUMBPRINT) -or [string]::IsNullOrEmpty($env:SHA2_CERTTHUMBPRINT)) {
-	throw ("SHA1_CERTTHUMBPRINT or SHA2_CERTTHUMBPRINT env variable are not set.");
+if ([string]::IsNullOrEmpty($env:SHA2_CERTTHUMBPRINT)) {
+	throw ("SHA2_CERTTHUMBPRINT env variable is not set.");
 }
 
-
-set-alias st "$env:SIGNTOOL"
-
-Write-Host Sign Dokan ...
-New-Item -ItemType Directory -Force -Path Win32,x64,ARM64 | Out-Null
-$files = Get-ChildItem -path Win32,x64,ARM64 -recurse -Include *.dll,*.exe
-Exec-External { st sign /v /fd sha1 /sha1 "$env:SHA1_CERTTHUMBPRINT" /t http://timestamp.digicert.com $files }
-Exec-External { st sign /v /tr http://timestamp.digicert.com /td sha256 /fd sha256 /as /sha1 "$env:SHA2_CERTTHUMBPRINT" $files }
-if (-not ([string]::IsNullOrEmpty($env:EV_CERTTHUMBPRINT)))
-{
-	# Remove test signatures before submiting to Microsoft hardware dashboard.
-	$drive_files = Get-ChildItem -path Win32,x64,ARM64 -recurse -Include *.sys
-	Exec-External { st remove /s $drive_files }
+$skipTimestamp = $env:DOKAN_SKIP_TIMESTAMP -in @('1', 'true', 'TRUE', 'True')
+$timestampUrl = if (-not [string]::IsNullOrWhiteSpace($env:DOKAN_TIMESTAMP_URL)) {
+	$env:DOKAN_TIMESTAMP_URL
+} else {
+	'http://timestamp.digicert.com'
 }
-Write-Host Sign Dokan done !
+
+function Invoke-SignToolWithRetry {
+	param(
+		[Parameter(Mandatory = $true)]
+		[string[]]$Arguments,
+		[int]$MaxAttempts = 3,
+		[int]$DelaySeconds = 10
+	)
+
+	for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+		try {
+			Exec-External { & $env:SIGNTOOL @Arguments }
+			return
+		} catch {
+			if ($attempt -ge $MaxAttempts) {
+				throw
+			}
+			Write-Warning "signtool failed (attempt $attempt/$MaxAttempts): $($_.Exception.Message). Retrying in ${DelaySeconds}s..."
+			Start-Sleep -Seconds $DelaySeconds
+		}
+	}
+}
+
+$explicitFilesMode = $Files.Count -gt 0
+if ($explicitFilesMode) {
+	$targetFiles = @($Files)
+} else {
+	Add-VisualStudio-Path
+	Write-Host Sign Dokan ...
+	New-Item -ItemType Directory -Force -Path Win32,x64,ARM64 | Out-Null
+	$targetFiles = @(Get-ChildItem -path Win32,x64,ARM64 -recurse -Include *.dll,*.exe | ForEach-Object { $_.FullName })
+}
+
+if ($targetFiles.Count -gt 0) {
+	$dualSignSha1 = (-not $Sha2Only) -and (-not [string]::IsNullOrWhiteSpace($env:SHA1_CERTTHUMBPRINT))
+	if ($dualSignSha1) {
+		$sha1Args = @('sign', '/v', '/fd', 'sha1', '/sha1', $env:SHA1_CERTTHUMBPRINT)
+		if (-not $skipTimestamp) {
+			$sha1Args += @('/t', $timestampUrl)
+		}
+		$sha1Args += $targetFiles
+		Invoke-SignToolWithRetry -Arguments $sha1Args
+	}
+
+	$sha2Args = @('sign', '/v', '/fd', 'sha256')
+	if ($dualSignSha1) {
+		$sha2Args += '/as'
+	}
+	if (-not $skipTimestamp) {
+		$sha2Args += @('/tr', $timestampUrl, '/td', 'sha256')
+	}
+	$sha2Args += @('/sha1', $env:SHA2_CERTTHUMBPRINT)
+	$sha2Args += $targetFiles
+	Invoke-SignToolWithRetry -Arguments $sha2Args
+}
+
+if (-not $explicitFilesMode) {
+	if (-not ([string]::IsNullOrEmpty($env:EV_CERTTHUMBPRINT))) {
+		# Remove test signatures before submitting to Microsoft hardware dashboard.
+		$drive_files = @(Get-ChildItem -path Win32,x64,ARM64 -recurse -Include *.sys | ForEach-Object { $_.FullName })
+		if ($drive_files.Count -gt 0) {
+			Exec-External { & $env:SIGNTOOL remove /s @drive_files }
+		}
+	}
+	Write-Host Sign Dokan done !
+}

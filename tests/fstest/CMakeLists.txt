@@ -55,6 +55,7 @@ string(JSON _fstest_json_sha256 GET "${_fstest_deps_json}" nlohmann_json sha256)
 # ---------------------------------------------------------------------------
 option(FSTEST_WERROR "Treat compiler warnings as errors" OFF)
 option(FSTEST_BUILD_CLI "Build dokan_fstest CLI and unit self-tests" ON)
+option(FSTEST_USE_PCH "Use precompiled headers for faster standalone builds" ON)
 
 option(FSTEST_USE_SYSTEM_GTEST
        "Use find_package(GTest REQUIRED) instead of FetchContent" OFF)
@@ -316,6 +317,15 @@ if(FSTEST_CORE_NO_EXCEPTIONS)
   target_compile_definitions(ntfs_helpers PUBLIC _HAS_EXCEPTIONS=0)
 endif()
 
+if(FSTEST_USE_PCH AND PROJECT_IS_TOP_LEVEL AND NOT FSTEST_CORE_NO_EXCEPTIONS)
+  target_precompile_headers(ntfs_helpers PRIVATE
+      <fstest/core/win_headers.h>
+      <cstdint>
+      <string>
+      <string_view>
+      <vector>)
+endif()
+
 # ---------------------------------------------------------------------------
 # Layer 2a: ntfs_suite_base (Fixture, config, metadata — NO JSON, NO CLI)
 # ---------------------------------------------------------------------------
@@ -366,6 +376,20 @@ fstest_apply_compiler_flags(ntfs_suite)
 if(FSTEST_CORE_NO_EXCEPTIONS AND MSVC)
   target_compile_options(ntfs_suite PRIVATE /EHs-c- /GR-)
 endif()
+if(FSTEST_USE_PCH AND PROJECT_IS_TOP_LEVEL AND NOT FSTEST_CORE_NO_EXCEPTIONS)
+  target_precompile_headers(ntfs_suite PRIVATE
+      <fstest/core/win_headers.h>
+      <gtest/gtest.h>
+      <algorithm>
+      <array>
+      <cstdint>
+      <cstring>
+      <memory>
+      <sstream>
+      <string>
+      <string_view>
+      <vector>)
+endif()
 
 # ---------------------------------------------------------------------------
 # Layer 3: dokan_fstest CLI & fstest_self_test unit tests
@@ -389,6 +413,15 @@ if(FSTEST_BUILD_CLI)
       GTest::gtest
       fstest_nlohmann_json)
   fstest_apply_compiler_flags(fstest_cli_lib)
+  if(FSTEST_USE_PCH AND PROJECT_IS_TOP_LEVEL AND NOT FSTEST_CORE_NO_EXCEPTIONS)
+    target_precompile_headers(fstest_cli_lib PRIVATE
+        <fstest/core/win_headers.h>
+        <gtest/gtest.h>
+        <nlohmann/json.hpp>
+        <string>
+        <string_view>
+        <vector>)
+  endif()
 
   add_executable(dokan_fstest
       cli/src/main.cpp)
@@ -430,6 +463,15 @@ if(FSTEST_BUILD_CLI)
       fstest_cli_lib
       GTest::gtest_main)
   fstest_apply_compiler_flags(fstest_self_test)
+  if(FSTEST_USE_PCH AND PROJECT_IS_TOP_LEVEL AND NOT FSTEST_CORE_NO_EXCEPTIONS)
+    target_precompile_headers(fstest_self_test PRIVATE
+        <fstest/core/win_headers.h>
+        <gtest/gtest.h>
+        <nlohmann/json.hpp>
+        <string>
+        <string_view>
+        <vector>)
+  endif()
   if(MSVC)
     target_link_options(fstest_self_test PRIVATE
         $<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>)

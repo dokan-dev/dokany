@@ -3,18 +3,32 @@
     Downloads, GPG-verifies, and installs the Cygwin build toolchain for Dokan CI.
 
 .DESCRIPTION
-    Caches setup-x86_64.exe, its detached GPG signature, and downloaded Cygwin packages
-    under $PackageDir. Always attempts a fresh download of Cygwin's pubring.asc outside
-    the weekly cache so signing-key expiry extensions and revocations take effect
-    immediately, falling back with a warning to the weekly cached keyring only if
-    cygwin.com is transiently unreachable.
+    Supports two cache modes:
+      * Installed-tree archive (-InstalledArchive): unpacks a store-mode .7z
+        snapshot of $InstallRoot (preserving Cygwin's NTFS SYSTEM symlink
+        attributes) and verifies cmake/gcc/g++/make/pkg-config with a compile
+        smoke test, falling back to full GPG-verified setup-x86_64.exe on any
+        error. When -SaveInstalledArchive is set after a fresh install, writes
+        the .7z snapshot for subsequent runs.
+      * Package cache ($PackageDir without -InstalledArchive): caches
+        setup-x86_64.exe, its detached GPG signature, and downloaded packages.
+
+    Whenever setup-x86_64.exe runs, it always attempts a fresh download of
+    Cygwin's pubring.asc outside the weekly cache so signing-key expiry
+    extensions and revocations take effect immediately, falling back with a
+    warning to the weekly cached keyring only if cygwin.com is transiently
+    unreachable.
 #>
 param(
     [Parameter(Mandatory = $true)]
     [string]$PackageDir,
     [string]$InstallRoot = 'C:\cygwin64',
-    # True when $PackageDir was restored from the weekly Actions cache.
-    [switch]$CacheHit
+    # True when the configured cache ($InstalledArchive if provided, else $PackageDir) hit.
+    [switch]$CacheHit,
+    # Optional path to a .7z archive caching the installed $InstallRoot tree.
+    [string]$InstalledArchive = '',
+    # Pack $InstallRoot into $InstalledArchive after a fresh setup-x86_64.exe install.
+    [switch]$SaveInstalledArchive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,6 +80,91 @@ function Invoke-DownloadWithRetry {
             Write-Warning "Download of $Uri failed (attempt $attempt/$MaxAttempts): $($_.Exception.Message); retrying in ${DelaySeconds}s..."
             Start-Sleep -Seconds $DelaySeconds
         }
+    }
+}
+
+function Resolve-SevenZip {
+    $cmd = Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+        return $cmd.Source
+    }
+    $fallback = 'C:\Program Files\7-Zip\7z.exe'
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+        return $fallback
+    }
+    return $null
+}
+
+function Test-CygwinToolchain {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Root
+    )
+
+    $bash = Join-Path -Path $Root -ChildPath 'bin\bash.exe'
+    if (-not (Test-Path -LiteralPath $bash -PathType Leaf)) {
+        return $false
+    }
+
+    $smokeCmd = @'
+set -e
+for tool in cmake gcc g++ make pkg-config; do
+    command -v "$tool" >/dev/null 2>&1 || exit 1
+done
+cmake --version >/dev/null
+gcc --version >/dev/null
+g++ --version >/dev/null
+make --version >/dev/null
+pkg-config --version >/dev/null
+tmp_exe="/tmp/cygwin-smoke-$$.exe"
+trap 'rm -f "$tmp_exe"' EXIT
+printf 'int main(void) { return 0; }\n' | gcc -x c - -o "$tmp_exe"
+"$tmp_exe"
+'@ -replace "`r`n", "`n"
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $bash -l -c $smokeCmd 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+$resolvedInstallRoot = $InstallRoot.TrimEnd('\')
+$sevenZip = $null
+if (-not [string]::IsNullOrWhiteSpace($InstalledArchive)) {
+    $sevenZip = Resolve-SevenZip
+}
+
+# Fast path: restore pre-installed Cygwin tree from store-mode .7z archive (preserves
+# NTFS FILE_ATTRIBUTE_SYSTEM required by Cygwin !<symlink> files).
+if ($CacheHit -and -not [string]::IsNullOrWhiteSpace($InstalledArchive) -and (Test-Path -LiteralPath $InstalledArchive -PathType Leaf)) {
+    if (-not $sevenZip) {
+        Write-Warning "7z.exe not found; cannot restore $InstalledArchive. Falling back to setup-x86_64.exe."
+    } else {
+        Write-Host "Restoring Cygwin toolchain from $InstalledArchive..."
+        Remove-Item -LiteralPath $resolvedInstallRoot -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $resolvedInstallRoot | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $sevenZip x -y -bd "-o$resolvedInstallRoot" -- $InstalledArchive | Out-Null
+            $extractRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($extractRc -eq 0 -and (Test-CygwinToolchain -Root $resolvedInstallRoot)) {
+            Write-Host "Restored and verified Cygwin toolchain at $resolvedInstallRoot."
+            exit 0
+        }
+        Write-Warning "Restored Cygwin archive failed verification (extract exit $extractRc); falling back to setup-x86_64.exe."
+        Remove-Item -LiteralPath $resolvedInstallRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -185,28 +284,63 @@ try {
     Remove-Item -LiteralPath $freshPubring -Force -ErrorAction SilentlyContinue
 }
 
-$resolvedInstallRoot = $InstallRoot.TrimEnd('\')
 $setupArgs = @(
     '-gqnNdO', '-R', "`"$resolvedInstallRoot`"", '-l', "`"$resolvedPackageDir`"",
     '-P', 'cmake', '-P', 'make', '-P', 'gcc-core', '-P', 'gcc-g++', '-P', 'pkg-config'
 )
-# Packages downloaded this week are installed offline; otherwise (or if that fails) fall back to HTTPS mirrors.
-if ($CacheHit) {
+$installed = $false
+# In package-cache mode (no -InstalledArchive), install offline first; fall back to HTTPS mirrors on error.
+if ($CacheHit -and [string]::IsNullOrWhiteSpace($InstalledArchive)) {
     $p = Start-Process -FilePath $setup -ArgumentList ($setupArgs + '-L') -Wait -PassThru
     if ($p.ExitCode -eq 0) {
-        exit 0
+        $installed = $true
+    } else {
+        Write-Warning "Offline Cygwin install failed with exit code $($p.ExitCode); falling back to HTTPS mirrors."
     }
-    Write-Warning "Offline Cygwin install failed with exit code $($p.ExitCode); falling back to HTTPS mirrors."
 }
-$mirrors = @(
-    'https://mirrors.kernel.org/sourceware/cygwin/',
-    'https://mirrors.rit.edu/cygwin/'
-)
-foreach ($mirror in $mirrors) {
-    $p = Start-Process -FilePath $setup -ArgumentList ($setupArgs + @('-s', $mirror)) -Wait -PassThru
-    if ($p.ExitCode -eq 0) {
-        exit 0
+if (-not $installed) {
+    $mirrors = @(
+        'https://mirrors.kernel.org/sourceware/cygwin/',
+        'https://mirrors.rit.edu/cygwin/'
+    )
+    foreach ($mirror in $mirrors) {
+        $p = Start-Process -FilePath $setup -ArgumentList ($setupArgs + @('-s', $mirror)) -Wait -PassThru
+        if ($p.ExitCode -eq 0) {
+            $installed = $true
+            break
+        }
+        Write-Warning "Cygwin setup failed with mirror $mirror (exit code $($p.ExitCode))."
     }
-    Write-Warning "Cygwin setup failed with mirror $mirror (exit code $($p.ExitCode))."
 }
-throw "Cygwin setup failed across all mirrors (last exit code $($p.ExitCode))"
+if (-not $installed) {
+    throw "Cygwin setup failed across all mirrors (last exit code $($p.ExitCode))"
+}
+
+if (-not (Test-CygwinToolchain -Root $resolvedInstallRoot)) {
+    throw "Fresh Cygwin installation at $resolvedInstallRoot failed toolchain smoke verification."
+}
+
+if ($SaveInstalledArchive -and -not [string]::IsNullOrWhiteSpace($InstalledArchive)) {
+    if (-not $sevenZip) {
+        Write-Warning "7z.exe not found; skipping installed Cygwin archive save to $InstalledArchive."
+    } else {
+        $archiveParent = Split-Path -Parent $InstalledArchive
+        if (-not [string]::IsNullOrWhiteSpace($archiveParent)) {
+            New-Item -ItemType Directory -Force -Path $archiveParent | Out-Null
+        }
+        Remove-Item -LiteralPath $InstalledArchive -Force -ErrorAction SilentlyContinue
+        Write-Host "Packing $resolvedInstallRoot into $InstalledArchive (store mode)..."
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $sevenZip a -t7z -mx=0 -bd -y -- $InstalledArchive "$resolvedInstallRoot\*" | Out-Null
+            $packRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($packRc -ne 0 -or -not (Test-Path -LiteralPath $InstalledArchive -PathType Leaf)) {
+            Remove-Item -LiteralPath $InstalledArchive -Force -ErrorAction SilentlyContinue
+            Write-Warning "7z failed to pack $resolvedInstallRoot into $InstalledArchive (exit code $packRc); continuing without saving installed Cygwin cache."
+        }
+    }
+}

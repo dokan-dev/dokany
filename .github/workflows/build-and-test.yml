@@ -132,8 +132,8 @@ jobs:
           path: packages
           key: ${{ steps.wdk-cache.outputs.cache-primary-key }}
 
-      - name: Compute Cygwin package cache key
-        id: cygwin-cache-key
+      - name: Compute toolchain cache keys
+        id: toolchain-keys
         shell: powershell
         run: |
           $utc = [DateTime]::UtcNow.Date
@@ -143,36 +143,78 @@ jobs:
             [System.Globalization.CalendarWeekRule]::FirstFourDayWeek,
             [DayOfWeek]::Monday
           )
+          $runnerImage = if (-not [string]::IsNullOrWhiteSpace($env:ImageVersion)) { $env:ImageVersion } else { 'unknown' }
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("week={0:D4}-w{1:D2}" -f $thu.Year, $week)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("runner_image={0}" -f $runnerImage)
 
-      - name: Restore Cygwin package cache
+      - name: Restore WiX NuGet packages cache
+        id: wix-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.nuget/packages
+            dokan_wix/packages
+          key: wix-nuget-${{ hashFiles('dokan_wix/**/*.wixproj', 'dokan_wix/**/packages.config') }}
+
+      - name: Restore Cygwin installed toolchain cache
         id: cygwin-cache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/cygwin-packages
-          key: cygwin-packages-${{ steps.cygwin-cache-key.outputs.week }}
+          path: ${{ runner.temp }}/cygwin-installed
+          key: cygwin-installed-${{ steps.toolchain-keys.outputs.week }}
 
       - name: Install Cygwin toolchain
+        id: install-cygwin
         shell: powershell
         env:
           CYGWIN_CACHE_HIT: ${{ steps.cygwin-cache.outputs.cache-hit }}
+          SAVE_CYGWIN_ARCHIVE: ${{ github.event_name != 'pull_request' && steps.cygwin-cache.outputs.cache-hit != 'true' }}
         run: |
           $cacheHit = $env:CYGWIN_CACHE_HIT -eq 'true'
+          $saveArchive = $env:SAVE_CYGWIN_ARCHIVE -eq 'true'
+          $archivePath = "$env:RUNNER_TEMP\cygwin-installed\cygwin64.7z"
           .\scripts\ci\install_cygwin.ps1 `
             -PackageDir "$env:RUNNER_TEMP\cygwin-packages" `
-            -CacheHit:$cacheHit
+            -InstalledArchive $archivePath `
+            -CacheHit:$cacheHit `
+            -SaveInstalledArchive:$saveArchive
+          $archiveReady = $saveArchive -and (Test-Path -LiteralPath $archivePath -PathType Leaf)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("archive_ready={0}" -f $archiveReady.ToString().ToLowerInvariant())
 
-      - name: Save Cygwin package cache
-        if: github.event_name != 'pull_request' && steps.cygwin-cache.outputs.cache-hit != 'true'
+      - name: Save Cygwin installed toolchain cache
+        if: github.event_name != 'pull_request' && steps.cygwin-cache.outputs.cache-hit != 'true' && steps.install-cygwin.outputs.archive_ready == 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ runner.temp }}/cygwin-packages
+          path: ${{ runner.temp }}/cygwin-installed
           key: ${{ steps.cygwin-cache.outputs.cache-primary-key }}
+
+      - name: Restore MSYS2 toolchains cache
+        id: msys2-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            C:\msys64\mingw32
+            C:\msys64\ucrt64
+            C:\msys64\usr\bin\make.exe
+          key: msys2-toolchains-${{ steps.toolchain-keys.outputs.week }}-${{ steps.toolchain-keys.outputs.runner_image }}
 
       - name: Install MSYS2 toolchains (MINGW32, UCRT64)
         shell: powershell
+        env:
+          MSYS2_CACHE_HIT: ${{ steps.msys2-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:MSYS2_CACHE_HIT -eq 'true') {
+            $ErrorActionPreference = 'Continue'
+            & C:\msys64\usr\bin\bash.exe --login -c '/mingw32/bin/gcc.exe --version >/dev/null && /mingw32/bin/g++.exe --version >/dev/null && /mingw32/bin/windres.exe --version >/dev/null && /ucrt64/bin/gcc.exe --version >/dev/null && /ucrt64/bin/g++.exe --version >/dev/null && /ucrt64/bin/windres.exe --version >/dev/null && /usr/bin/make.exe --version >/dev/null'
+            $verifyRc = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($verifyRc -eq 0) {
+              Write-Host 'Verified cached MSYS2 MINGW32/UCRT64 toolchains.'
+              exit 0
+            }
+            Write-Warning "Cached MSYS2 toolchains failed verification (exit code $verifyRc); reinstalling via pacman."
+          }
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             & C:\msys64\usr\bin\bash.exe --login -c "pacman -Sy --needed --noconfirm msys2-keyring && pacman -S --needed --noconfirm make mingw-w64-i686-gcc mingw-w64-ucrt-x86_64-gcc"
             if ($LASTEXITCODE -eq 0) { exit 0 }
@@ -180,6 +222,16 @@ jobs:
             Write-Warning "pacman attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
             Start-Sleep -Seconds 10
           }
+
+      - name: Save MSYS2 toolchains cache
+        if: github.event_name != 'pull_request' && steps.msys2-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            C:\msys64\mingw32
+            C:\msys64\ucrt64
+            C:\msys64\usr\bin\make.exe
+          key: ${{ steps.msys2-cache.outputs.cache-primary-key }}
 
       - name: Build, sign and package Dokan
         id: build
@@ -192,6 +244,15 @@ jobs:
             -ArtifactPrefix "$env:ARTIFACT_PREFIX" `
             -RequireFuse `
             -InstallTestCert
+
+      - name: Save WiX NuGet packages cache
+        if: github.event_name != 'pull_request' && steps.wix-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.nuget/packages
+            dokan_wix/packages
+          key: ${{ steps.wix-cache.outputs.cache-primary-key }}
 
       - name: Upload VM test payload
         uses: actions/upload-artifact@v7
@@ -231,7 +292,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Compute runner image key
+        id: runner-image
+        shell: powershell
+        run: |
+          $runnerImage = if (-not [string]::IsNullOrWhiteSpace($env:ImageVersion)) { $env:ImageVersion } else { 'unknown' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("version={0}" -f $runnerImage)
+
+      - name: Restore prebuilt test tools cache
+        id: tools-bin-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/fstest-tools-bin
+          key: fstest-tools-bin-${{ steps.runner-image.outputs.version }}-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
+
       - name: Restore dokan_fstest dependencies cache
+        if: steps.tools-bin-cache.outputs.cache-hit != 'true'
         id: fstest-cache
         uses: actions/cache/restore@v6
         with:
@@ -241,16 +317,31 @@ jobs:
       - name: Build dokan_fstest and fsx
         id: build
         shell: powershell
+        env:
+          PREBUILT_CACHE_HIT: ${{ steps.tools-bin-cache.outputs.cache-hit }}
+          SAVE_PREBUILT_BIN: ${{ github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' }}
         run: |
+          $binCacheHit = $env:PREBUILT_CACHE_HIT -eq 'true'
+          $saveBin = $env:SAVE_PREBUILT_BIN -eq 'true'
           .\scripts\ci\build_test_tools.ps1 `
             -BuildNumber ([int]$env:GITHUB_RUN_NUMBER + [int]$env:BUILD_NUMBER_OFFSET) `
             -OutputDir ci-test-tools `
             -ReleaseDir ci-release-fstest `
             -ArtifactPrefix "$env:ARTIFACT_PREFIX" `
-            -FsTestDepsCacheDir "$env:RUNNER_TEMP\fstest-deps"
+            -FsTestDepsCacheDir "$env:RUNNER_TEMP\fstest-deps" `
+            -PrebuiltBinDir "$env:RUNNER_TEMP\fstest-tools-bin" `
+            -PrebuiltCacheHit:$binCacheHit `
+            -SavePrebuiltBin:$saveBin
+
+      - name: Save prebuilt test tools cache
+        if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/fstest-tools-bin
+          key: ${{ steps.tools-bin-cache.outputs.cache-primary-key }}
 
       - name: Save dokan_fstest dependencies cache
-        if: github.event_name != 'pull_request' && steps.fstest-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' && steps.fstest-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/fstest-deps
