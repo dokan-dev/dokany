@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -56,11 +56,11 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...);
 // Logs the requesting user's account and domain when g_DebugMode is enabled.
 void MirrorPrintUserName(_In_ PDOKAN_FILE_INFO DokanFileInfo);
 
-#define MirrorCheckFlag(val, flag)                                             \
-  do {                                                                         \
-    if ((val) & (flag)) {                                                      \
-      MirrorDbgPrint(L"\t" L#flag L"\n");                                      \
-    }                                                                          \
+#define MirrorCheckFlag(val, flag)        \
+  do {                                    \
+    if ((val) & (flag)) {                 \
+      MirrorDbgPrint(L"\t" L#flag L"\n"); \
+    }                                     \
   } while (0)
 
-#endif // MIRROR_H_
+#endif  // MIRROR_H_
