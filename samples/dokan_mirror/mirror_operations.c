@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -80,9 +80,10 @@ static void MirrorLogCreateFlags(_In_ ULONG ShareAccess,
   MirrorCheckFlag(DesiredAccess, STANDARD_RIGHTS_WRITE);
   MirrorCheckFlag(DesiredAccess, STANDARD_RIGHTS_EXECUTE);
 
-  MirrorDbgPrint(L"\tFileAttributes = 0x%lx, CreateDisposition = 0x%lx, "
-                 L"CreateOptions = 0x%lx\n",
-                 FileAttributes, CreateDisposition, CreateOptions);
+  MirrorDbgPrint(
+      L"\tFileAttributes = 0x%lx, CreateDisposition = 0x%lx, "
+      L"CreateOptions = 0x%lx\n",
+      FileAttributes, CreateDisposition, CreateOptions);
 }
 
 static NTSTATUS MirrorCreateBackingHandle(
@@ -689,9 +690,8 @@ MirrorFlushFileBuffers(LPCWSTR FileName, PDOKAN_FILE_INFO DokanFileInfo) {
   return DokanNtStatusFromWin32(error);
 }
 
-static NTSTATUS
-MirrorQueryFileInfoOnHandle(_In_ HANDLE Handle,
-                            _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
+static NTSTATUS MirrorQueryFileInfoOnHandle(
+    _In_ HANDLE Handle, _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
   ZeroMemory(OutInfo, sizeof(*OutInfo));
   IO_STATUS_BLOCK iosb;
   MIRROR_NT_FILE_STAT_INFORMATION statInfo;
@@ -820,15 +820,15 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
 }
 
 static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
-                                 _In_ const UCHAR *EntryPtr,
+                                 _In_ const UCHAR* EntryPtr,
                                  _Out_ PDOKAN_FIND_DATA OutFindData,
                                  _Out_ PULONG OutNextEntryOffset,
                                  _Out_ PULONG OutNameLen,
-                                 _Out_ const WCHAR **OutNamePtr) {
+                                 _Out_ const WCHAR** OutNamePtr) {
   ZeroMemory(OutFindData, sizeof(*OutFindData));
   if (InfoClass == MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION) {
-    const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *entry =
-        (const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *)EntryPtr;
+    const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION* entry =
+        (const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION*)EntryPtr;
     *OutNextEntryOffset = entry->NextEntryOffset;
     *OutNameLen = entry->FileNameLength;
     *OutNamePtr = entry->FileName;
@@ -846,8 +846,8 @@ static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
     memcpy(&OutFindData->FileIndex, entry->FileId.Identifier,
            sizeof(OutFindData->FileIndex));
   } else {
-    const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION *entry =
-        (const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION *)EntryPtr;
+    const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION* entry =
+        (const MIRROR_NT_FILE_ID_BOTH_DIR_INFORMATION*)EntryPtr;
     *OutNextEntryOffset = entry->NextEntryOffset;
     *OutNameLen = entry->FileNameLength;
     *OutNamePtr = entry->FileName;
@@ -930,7 +930,7 @@ static NTSTATUS MirrorEnumDirectoryOnHandle(
       DOKAN_FIND_DATA dokanFindData;
       ULONG nextEntryOffset = 0;
       ULONG nameLen = 0;
-      const WCHAR *namePtr = NULL;
+      const WCHAR* namePtr = NULL;
       MirrorUnpackDirEntry(infoClass, dirBuf + offset, &dokanFindData,
                            &nextEntryOffset, &nameLen, &namePtr);
 
@@ -1328,7 +1328,7 @@ MirrorSetValidDataLength(LPCWSTR FileName, LONGLONG ValidDataLength,
 }
 
 static NTSTATUS DOKAN_CALLBACK MirrorSetFileBasicInformation(
-    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION *BasicInfo,
+    LPCWSTR FileName, const DOKAN_BASIC_INFORMATION* BasicInfo,
     PDOKAN_FILE_INFO DokanFileInfo) {
   MirrorDbgPrint(L"SetFileBasicInformation %ls 0x%lx\n", FileName,
                  BasicInfo->FileAttributes);
@@ -1593,14 +1593,16 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
                      FileSystemNameBuffer);
     }
     if (FileSystemFlags) {
-      MirrorDbgPrint(L"GetVolumeInformation: got file system flags 0x%08lx,"
-                     L" returning 0x%08lx\n",
-                     fsFlags, *FileSystemFlags);
+      MirrorDbgPrint(
+          L"GetVolumeInformation: got file system flags 0x%08lx,"
+          L" returning 0x%08lx\n",
+          fsFlags, *FileSystemFlags);
     }
   } else {
-    MirrorDbgPrint(L"GetVolumeInformation: unable to query underlying fs,"
-                   L" using defaults. Last error = %lu\n",
-                   lastError);
+    MirrorDbgPrint(
+        L"GetVolumeInformation: unable to query underlying fs,"
+        L" using defaults. Last error = %lu\n",
+        lastError);
 
     // File system name could be anything up to 10 characters, though Windows
     // checks feature availability based on NTFS/FAT names.
@@ -1656,9 +1658,9 @@ static NTSTATUS DOKAN_CALLBACK MirrorDokanGetDiskFreeSpace(
 }
 
 static NTSTATUS MirrorQueryStreamsOnHandle(_In_ HANDLE Handle,
-                                           _Inout_ PUCHAR *Buf,
+                                           _Inout_ PUCHAR* Buf,
                                            _Inout_ PULONG BufSize,
-                                           _Out_ size_t *OutTotalBytes) {
+                                           _Out_ size_t* OutTotalBytes) {
   *OutTotalBytes = 0;
   IO_STATUS_BLOCK iosb;
   NTSTATUS status = STATUS_SUCCESS;
@@ -1745,9 +1747,10 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
   }
 
   if (!NT_SUCCESS(status)) {
-    MirrorDbgPrint(L"\tNtQueryInformationFile(FileStreamInformation) error = "
-                   L"0x%08lx\n\n",
-                   (unsigned long)status);
+    MirrorDbgPrint(
+        L"\tNtQueryInformationFile(FileStreamInformation) error = "
+        L"0x%08lx\n\n",
+        (unsigned long)status);
     goto cleanup;
   }
 
@@ -1767,8 +1770,8 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
       goto cleanup;
     }
 
-    const MIRROR_NT_FILE_STREAM_INFORMATION *entry =
-        (const MIRROR_NT_FILE_STREAM_INFORMATION *)(streamBuf + offset);
+    const MIRROR_NT_FILE_STREAM_INFORMATION* entry =
+        (const MIRROR_NT_FILE_STREAM_INFORMATION*)(streamBuf + offset);
     if ((size_t)entry->StreamNameLength > totalBytes - offset - headerSize) {
       status = STATUS_INTERNAL_ERROR;
       goto cleanup;
@@ -1789,9 +1792,10 @@ MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
     streamData.StreamName = streamName;
 
     if (!FillFindStreamData(&streamData, FindStreamContext)) {
-      MirrorDbgPrint(L"\tFindStreams returned %d entries in %ls with "
-                     L"STATUS_BUFFER_OVERFLOW\n\n",
-                     count, FileName);
+      MirrorDbgPrint(
+          L"\tFindStreams returned %d entries in %ls with "
+          L"STATUS_BUFFER_OVERFLOW\n\n",
+          count, FileName);
       status = STATUS_BUFFER_OVERFLOW;
       goto cleanup;
     }

@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -56,8 +56,8 @@ THE SOFTWARE.
 // until MirrorCloseFile so post-cleanup PagingIo never observes a freed
 // pointer or races a reused handle value.
 typedef struct _MIRROR_HANDLE_CONTEXT {
-  SRWLOCK HandleLock; // Shared by I/O callbacks, exclusive in MirrorCleanup.
-  HANDLE Handle; // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
+  SRWLOCK HandleLock;  // Shared by I/O callbacks, exclusive in MirrorCleanup.
+  HANDLE Handle;  // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
   // Live requestor token captured in MirrorCreateFile when /p is enabled
   // (INVALID_HANDLE_VALUE otherwise). Immutable after creation and closed in
   // MirrorCloseFile so post-cleanup callbacks can still impersonate safely.
@@ -69,10 +69,10 @@ typedef struct _MIRROR_HANDLE_CONTEXT {
   BOOL HasFileIdentity;
   MIRROR_NT_FILE_ID_INFORMATION FileIdentity;
   BOOL IsDirectory;
-  BOOL Synchronous;   // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
-  BOOL NoBuffering;   // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
-  BOOL ExecuteOnly;   // TRUE if FILE_EXECUTE without FILE_READ_DATA.
-  BOOL DeleteOnClose; // TRUE if FILE_DELETE_ON_CLOSE was requested.
+  BOOL Synchronous;    // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
+  BOOL NoBuffering;    // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
+  BOOL ExecuteOnly;    // TRUE if FILE_EXECUTE without FILE_READ_DATA.
+  BOOL DeleteOnClose;  // TRUE if FILE_DELETE_ON_CLOSE was requested.
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
 static __inline HANDLE MirrorGetOpenerToken(
@@ -225,4 +225,4 @@ NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
                                    _In_opt_ HANDLE OpenerToken,
                                    _Out_ PBOOL OutIsEmpty);
 
-#endif // MIRROR_IO_H_
+#endif  // MIRROR_IO_H_

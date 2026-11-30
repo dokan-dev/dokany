@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -51,4 +51,4 @@ void MirrorInitOperations(_Out_ PDOKAN_OPERATIONS Operations);
 NTSTATUS MirrorInitBackend(void);
 void MirrorShutdownBackend(void);
 
-#endif // MIRROR_OPERATIONS_H_
+#endif  // MIRROR_OPERATIONS_H_

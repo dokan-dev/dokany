@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -62,8 +62,8 @@ static WCHAR gUNCName[DOKAN_MAX_PATH] = L"";
 
 void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
   if (g_DebugMode) {
-    const WCHAR *outputString;
-    WCHAR *buffer = NULL;
+    const WCHAR* outputString;
+    WCHAR* buffer = NULL;
     int formattedLen;
     size_t length;
     va_list argp;
@@ -74,7 +74,7 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
 
     if (formattedLen >= 0) {
       length = (size_t)formattedLen + 1;
-      buffer = (WCHAR *)_malloca(length * sizeof(WCHAR));
+      buffer = (WCHAR*)_malloca(length * sizeof(WCHAR));
       if (buffer) {
         va_start(argp, Format);
         vswprintf_s(buffer, length, Format, argp);
@@ -197,16 +197,16 @@ static BOOL AddProcessPrivilege(_In_ LPCWSTR PrivilegeName) {
 
 static BOOL WINAPI CtrlHandler(DWORD dwCtrlType) {
   switch (dwCtrlType) {
-  case CTRL_C_EVENT:
-  case CTRL_BREAK_EVENT:
-  case CTRL_CLOSE_EVENT:
-  case CTRL_LOGOFF_EVENT:
-  case CTRL_SHUTDOWN_EVENT:
-    SetConsoleCtrlHandler(CtrlHandler, FALSE);
-    DokanRemoveMountPoint(gMountPoint);
-    return TRUE;
-  default:
-    return FALSE;
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+      SetConsoleCtrlHandler(CtrlHandler, FALSE);
+      DokanRemoveMountPoint(gMountPoint);
+      return TRUE;
+    default:
+      return FALSE;
   }
 }
 
@@ -241,12 +241,12 @@ static void ShowUsage(void) {
   // clang-format on
 }
 
-#define CHECK_CMD_ARG(command, argc)                                           \
-  do {                                                                         \
-    if (++(command) == (argc)) {                                               \
-      fwprintf(stderr, L"Option is missing an argument.\n");                   \
-      return FALSE;                                                            \
-    }                                                                          \
+#define CHECK_CMD_ARG(command, argc)                         \
+  do {                                                       \
+    if (++(command) == (argc)) {                             \
+      fwprintf(stderr, L"Option is missing an argument.\n"); \
+      return FALSE;                                          \
+    }                                                        \
   } while (0)
 
 static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
@@ -272,99 +272,99 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
       return FALSE;
     }
     switch (towlower(argv[command][1])) {
-    case L'r':
-      CHECK_CMD_ARG(command, argc);
-      rawRootDirectory = argv[command];
-      if (rawRootDirectory[0] == L'\0') {
-        fwprintf(stderr, L"Invalid RootDirectory\n");
+      case L'r':
+        CHECK_CMD_ARG(command, argc);
+        rawRootDirectory = argv[command];
+        if (rawRootDirectory[0] == L'\0') {
+          fwprintf(stderr, L"Invalid RootDirectory\n");
+          return FALSE;
+        }
+        break;
+      case L'l':
+        CHECK_CMD_ARG(command, argc);
+        if (!MirrorCopyString(gMountPoint, ARRAYSIZE(gMountPoint),
+                              argv[command])) {
+          fwprintf(stderr, L"MountPoint is too long.\n");
+          return FALSE;
+        }
+        DokanOptions->MountPoint = gMountPoint;
+        break;
+      case L't':
+        DokanOptions->SingleThread = TRUE;
+        break;
+      case L'd':
+        g_DebugMode = TRUE;
+        break;
+      case L's':
+        g_UseStdErr = TRUE;
+        break;
+      case L'm':
+        DokanOptions->Options |= DOKAN_OPTION_REMOVABLE;
+        break;
+      case L'w':
+        DokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
+        break;
+      case L'o':
+        DokanOptions->Options |= DOKAN_OPTION_MOUNT_MANAGER;
+        break;
+      case L'c':
+        DokanOptions->Options |= DOKAN_OPTION_CURRENT_SESSION;
+        break;
+      case L'f':
+        DokanOptions->Options |= DOKAN_OPTION_FILELOCK_USER_MODE;
+        break;
+      case L'x':
+        DokanOptions->Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
+        break;
+      case L'e':
+        DokanOptions->Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
+        break;
+      case L'g':
+        DokanOptions->Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
+        break;
+      case L'b':
+        // Only works when mirroring a folder with per-directory case
+        // sensitivity enabled on Windows 10+.
+        DokanOptions->Options |= DOKAN_OPTION_CASE_SENSITIVE;
+        g_CaseSensitive = TRUE;
+        break;
+      case L'n':
+        CHECK_CMD_ARG(command, argc);
+        DokanOptions->Options |= DOKAN_OPTION_NETWORK;
+        if (!MirrorCopyString(gUNCName, ARRAYSIZE(gUNCName), argv[command])) {
+          fwprintf(stderr, L"UNCName is too long.\n");
+          return FALSE;
+        }
+        DokanOptions->UNCName = gUNCName;
+        MirrorDbgPrint(L"UNC Name: %ls\n", gUNCName);
+        break;
+      case L'v':
+        CHECK_CMD_ARG(command, argc);
+        if (!MirrorCopyString(g_VolumeName, ARRAYSIZE(g_VolumeName),
+                              argv[command])) {
+          fwprintf(stderr, L"VolumeName is too long.\n");
+          return FALSE;
+        }
+        MirrorDbgPrint(L"Volume Name: %ls\n", g_VolumeName);
+        break;
+      case L'p':
+        g_ImpersonateCallerUser = TRUE;
+        break;
+      case L'i':
+        CHECK_CMD_ARG(command, argc);
+        DokanOptions->Timeout = (ULONG)_wtol(argv[command]);
+        break;
+      case L'a':
+        CHECK_CMD_ARG(command, argc);
+        DokanOptions->AllocationUnitSize = (ULONG)_wtol(argv[command]);
+        break;
+      case L'k':
+        CHECK_CMD_ARG(command, argc);
+        DokanOptions->SectorSize = (ULONG)_wtol(argv[command]);
+        break;
+      default:
+        fwprintf(stderr, L"unknown command: %ls\n", argv[command]);
         return FALSE;
-      }
-      break;
-    case L'l':
-      CHECK_CMD_ARG(command, argc);
-      if (!MirrorCopyString(gMountPoint, ARRAYSIZE(gMountPoint),
-                            argv[command])) {
-        fwprintf(stderr, L"MountPoint is too long.\n");
-        return FALSE;
-      }
-      DokanOptions->MountPoint = gMountPoint;
-      break;
-    case L't':
-      DokanOptions->SingleThread = TRUE;
-      break;
-    case L'd':
-      g_DebugMode = TRUE;
-      break;
-    case L's':
-      g_UseStdErr = TRUE;
-      break;
-    case L'm':
-      DokanOptions->Options |= DOKAN_OPTION_REMOVABLE;
-      break;
-    case L'w':
-      DokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
-      break;
-    case L'o':
-      DokanOptions->Options |= DOKAN_OPTION_MOUNT_MANAGER;
-      break;
-    case L'c':
-      DokanOptions->Options |= DOKAN_OPTION_CURRENT_SESSION;
-      break;
-    case L'f':
-      DokanOptions->Options |= DOKAN_OPTION_FILELOCK_USER_MODE;
-      break;
-    case L'x':
-      DokanOptions->Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
-      break;
-    case L'e':
-      DokanOptions->Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
-      break;
-    case L'g':
-      DokanOptions->Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
-      break;
-    case L'b':
-      // Only works when mirroring a folder with per-directory case sensitivity
-      // enabled on Windows 10+.
-      DokanOptions->Options |= DOKAN_OPTION_CASE_SENSITIVE;
-      g_CaseSensitive = TRUE;
-      break;
-    case L'n':
-      CHECK_CMD_ARG(command, argc);
-      DokanOptions->Options |= DOKAN_OPTION_NETWORK;
-      if (!MirrorCopyString(gUNCName, ARRAYSIZE(gUNCName), argv[command])) {
-        fwprintf(stderr, L"UNCName is too long.\n");
-        return FALSE;
-      }
-      DokanOptions->UNCName = gUNCName;
-      MirrorDbgPrint(L"UNC Name: %ls\n", gUNCName);
-      break;
-    case L'v':
-      CHECK_CMD_ARG(command, argc);
-      if (!MirrorCopyString(g_VolumeName, ARRAYSIZE(g_VolumeName),
-                            argv[command])) {
-        fwprintf(stderr, L"VolumeName is too long.\n");
-        return FALSE;
-      }
-      MirrorDbgPrint(L"Volume Name: %ls\n", g_VolumeName);
-      break;
-    case L'p':
-      g_ImpersonateCallerUser = TRUE;
-      break;
-    case L'i':
-      CHECK_CMD_ARG(command, argc);
-      DokanOptions->Timeout = (ULONG)_wtol(argv[command]);
-      break;
-    case L'a':
-      CHECK_CMD_ARG(command, argc);
-      DokanOptions->AllocationUnitSize = (ULONG)_wtol(argv[command]);
-      break;
-    case L'k':
-      CHECK_CMD_ARG(command, argc);
-      DokanOptions->SectorSize = (ULONG)_wtol(argv[command]);
-      break;
-    default:
-      fwprintf(stderr, L"unknown command: %ls\n", argv[command]);
-      return FALSE;
     }
   }
 
@@ -406,33 +406,33 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
 
 static void PrintDokanStatus(int Status) {
   switch (Status) {
-  case DOKAN_SUCCESS:
-    fprintf(stderr, "Success\n");
-    break;
-  case DOKAN_ERROR:
-    fprintf(stderr, "Error\n");
-    break;
-  case DOKAN_DRIVE_LETTER_ERROR:
-    fprintf(stderr, "Bad Drive letter\n");
-    break;
-  case DOKAN_DRIVER_INSTALL_ERROR:
-    fprintf(stderr, "Can't install driver\n");
-    break;
-  case DOKAN_START_ERROR:
-    fprintf(stderr, "Driver something wrong\n");
-    break;
-  case DOKAN_MOUNT_ERROR:
-    fprintf(stderr, "Can't assign a drive letter or mount point\n");
-    break;
-  case DOKAN_MOUNT_POINT_ERROR:
-    fprintf(stderr, "Mount point error\n");
-    break;
-  case DOKAN_VERSION_ERROR:
-    fprintf(stderr, "Version error\n");
-    break;
-  default:
-    fprintf(stderr, "Unknown error: %d\n", Status);
-    break;
+    case DOKAN_SUCCESS:
+      fprintf(stderr, "Success\n");
+      break;
+    case DOKAN_ERROR:
+      fprintf(stderr, "Error\n");
+      break;
+    case DOKAN_DRIVE_LETTER_ERROR:
+      fprintf(stderr, "Bad Drive letter\n");
+      break;
+    case DOKAN_DRIVER_INSTALL_ERROR:
+      fprintf(stderr, "Can't install driver\n");
+      break;
+    case DOKAN_START_ERROR:
+      fprintf(stderr, "Driver something wrong\n");
+      break;
+    case DOKAN_MOUNT_ERROR:
+      fprintf(stderr, "Can't assign a drive letter or mount point\n");
+      break;
+    case DOKAN_MOUNT_POINT_ERROR:
+      fprintf(stderr, "Mount point error\n");
+      break;
+    case DOKAN_VERSION_ERROR:
+      fprintf(stderr, "Version error\n");
+      break;
+    default:
+      fprintf(stderr, "Unknown error: %d\n", Status);
+      break;
   }
 }
 

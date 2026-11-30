@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -274,7 +274,7 @@ C_ASSERT(sizeof(MIRROR_NT_FILE_VALID_DATA_LENGTH_INFORMATION) == 8);
 C_ASSERT(sizeof(MIRROR_NT_FILE_DISPOSITION_INFORMATION) == 1);
 C_ASSERT(sizeof(MIRROR_NT_FILE_DISPOSITION_INFORMATION_EX) == 4);
 C_ASSERT(FIELD_OFFSET(MIRROR_NT_FILE_RENAME_INFORMATION, FileName) ==
-         (sizeof(void *) == 8 ? 20 : 12));
+         (sizeof(void*) == 8 ? 20 : 12));
 C_ASSERT(FIELD_OFFSET(MIRROR_NT_FILE_NAMES_INFORMATION, FileName) == 12);
 C_ASSERT(sizeof(MIRROR_NT_FILE_NAMES_INFORMATION) == 16);
 C_ASSERT(FIELD_OFFSET(MIRROR_NT_FILE_STREAM_INFORMATION, StreamName) == 24);
@@ -340,4 +340,4 @@ static __inline NTSTATUS MirrorNtSetInformationFile(
                               (FILE_INFORMATION_CLASS)FileInformationClass);
 }
 
-#endif // MIRROR_NT_H_
+#endif  // MIRROR_NT_H_

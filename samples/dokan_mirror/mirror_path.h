@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -101,19 +101,19 @@ VOID MirrorFreeNtPath(_Inout_ PMIRROR_NT_PATH Path);
 // names returned by NtQueryDirectoryFile / FileStreamInformation.
 VOID MirrorInitNameBuffer(_Out_ PMIRROR_NAME_BUFFER NameBuf);
 VOID MirrorFreeNameBuffer(_Inout_ PMIRROR_NAME_BUFFER NameBuf);
-NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR *Src,
+NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR* Src,
                                _In_ ULONG ByteLength,
                                _Inout_ PMIRROR_NAME_BUFFER NameBuf,
-                               _Out_ LPCWSTR *OutName);
+                               _Out_ LPCWSTR* OutName);
 
 // Splits a Dokan path at the first ':' in its final component (for ADS rename
 // detection). *StreamSuffix points to ':' or NULL if no stream suffix exists.
-VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t *BaseLenChars,
-                             _Out_ LPCWSTR *StreamSuffix);
+VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t* BaseLenChars,
+                             _Out_ LPCWSTR* StreamSuffix);
 
 // Resolves the backing volume root path (with trailing '\') for
 // GetVolumeInformationW and GetDiskFreeSpaceExW.
 BOOL MirrorGetVolumeRoot(_Out_writes_(CapChars) PWCHAR OutRoot,
                          _In_ size_t CapChars);
 
-#endif // MIRROR_PATH_H_
+#endif  // MIRROR_PATH_H_

@@ -2,8 +2,8 @@
   Dokan : user-mode file system library for Windows
 
   Copyright (C) 2020 - 2025 Google, Inc.
-  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
-  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C.
+<maxime@islog.com> Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
 
   http://dokan-dev.github.io
 
@@ -96,19 +96,19 @@ LARGE_INTEGER MirrorEncodeAllocationSize(_In_ LARGE_INTEGER AllocationSize,
 
 BOOL MirrorIsUnsupportedInfoClassStatus(_In_ NTSTATUS Status) {
   switch (Status) {
-  case STATUS_INVALID_INFO_CLASS:
-  case STATUS_NOT_SUPPORTED:
-  case STATUS_INVALID_PARAMETER:
-  case STATUS_INVALID_DEVICE_REQUEST:
-  case STATUS_NOT_IMPLEMENTED:
-    return TRUE;
-  default:
-    return FALSE;
+    case STATUS_INVALID_INFO_CLASS:
+    case STATUS_NOT_SUPPORTED:
+    case STATUS_INVALID_PARAMETER:
+    case STATUS_INVALID_DEVICE_REQUEST:
+    case STATUS_NOT_IMPLEMENTED:
+      return TRUE;
+    default:
+      return FALSE;
   }
 }
 
-size_t
-MirrorGetNoBufferingBounceAlignment(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
+size_t MirrorGetNoBufferingBounceAlignment(
+    _In_ PDOKAN_FILE_INFO DokanFileInfo) {
   size_t align = 4096;
   if (DokanFileInfo != NULL && DokanFileInfo->DokanOptions != NULL &&
       DokanFileInfo->DokanOptions->SectorSize > align) {
@@ -128,7 +128,7 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,
-                                      _Out_ PVOID *OutBounceBuf) {
+                                      _Out_ PVOID* OutBounceBuf) {
   *OutBounceBuf = NULL;
   if (!NoBuffering || Length == 0 || UserBuffer == NULL) {
     return STATUS_SUCCESS;
@@ -448,11 +448,10 @@ static NTSTATUS MirrorInitOverlapped(_In_ BOOL Synchronous,
 // Completes a synchronous or overlapped Win32 file I/O call (ReadFile,
 // WriteFile, LockFileEx, UnlockFileEx) and unconditionally closes any local
 // waitable event created by MirrorInitOverlapped.
-static NTSTATUS
-MirrorFinishOverlappedIo(_In_ HANDLE Handle, _In_ BOOL Synchronous,
-                         _Inout_ LPOVERLAPPED Overlapped, _In_ BOOL IoSucceeded,
-                         _In_ DWORD ImmediateError, _In_ BOOL MapEof,
-                         _Inout_opt_ LPDWORD BytesTransferred) {
+static NTSTATUS MirrorFinishOverlappedIo(
+    _In_ HANDLE Handle, _In_ BOOL Synchronous, _Inout_ LPOVERLAPPED Overlapped,
+    _In_ BOOL IoSucceeded, _In_ DWORD ImmediateError, _In_ BOOL MapEof,
+    _Inout_opt_ LPDWORD BytesTransferred) {
   DWORD finalErr = ERROR_SUCCESS;
 
   if (Synchronous) {
@@ -662,15 +661,15 @@ NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
         goto cleanup;
       }
 
-      const MIRROR_NT_FILE_NAMES_INFORMATION *entry =
-          (const MIRROR_NT_FILE_NAMES_INFORMATION *)(probeBuf + offset);
+      const MIRROR_NT_FILE_NAMES_INFORMATION* entry =
+          (const MIRROR_NT_FILE_NAMES_INFORMATION*)(probeBuf + offset);
       ULONG nameLen = entry->FileNameLength;
       if ((size_t)nameLen > totalBytes - offset - headerSize) {
         status = STATUS_INTERNAL_ERROR;
         goto cleanup;
       }
 
-      const UCHAR *nameBytes = probeBuf + offset + headerSize;
+      const UCHAR* nameBytes = probeBuf + offset + headerSize;
       BOOL isDot = nameLen == sizeof(WCHAR) &&
                    memcmp(nameBytes, L".", sizeof(WCHAR)) == 0;
       BOOL isDotDot = nameLen == 2 * sizeof(WCHAR) &&
