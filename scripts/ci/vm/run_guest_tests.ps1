@@ -15,9 +15,9 @@
     (WinSta0\Default) via a one-shot Scheduled Task so IFSTest multi-process security tests
     (CreateProcessWithLogonW) succeed and do not suffer Session 0 desktop/namespace failures.
 
-    Shards (measured 10-16 min each under Driver Verifier, shard1 being the longer one):
-        shard1: real NTFS --strict gate, memfs x64 + x86, mirror x64 (drive, dirJunction, driveRemovable, netUnc)
-        shard2: mirror x64 (driveMntMgr, driveRemovableMntMgr), mirror x86 (drive, netUnc)
+    Shards (balanced ~11-16 min each under Driver Verifier):
+        shard1: real NTFS --strict gate, memfs x64 + x86, mirror x64 (drive, dirJunction, driveRemovable)
+        shard2: mirror x64 (driveMntMgr, driveRemovableMntMgr, netUnc), mirror x86 (drive, netUnc)
         all:    everything above
 #>
 param(
@@ -553,10 +553,10 @@ public static class TokenPrivileges {
         switch ($Shard) {
             'shard1' {
                 .\memfs_test.ps1 -Memfs $memfs @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'driveRemovable', 'netUnc') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'driveRemovable') @fsTestArgs
             }
             'shard2' {
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveMntMgr', 'driveRemovableMntMgr') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveMntMgr', 'driveRemovableMntMgr', 'netUnc') @fsTestArgs
                 .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive', 'netUnc') @fsTestArgs
             }
             'all' {

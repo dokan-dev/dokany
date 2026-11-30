@@ -6,7 +6,9 @@ It runs on pull requests (ignoring `README.md` and `documentations/**`), on push
 (which restores cached VM images to prevent 7-day inactivity eviction without running tests), and on
 demand (`workflow_dispatch`, with optional `os` and `crash_selftest` inputs). A companion workflow,
 [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml), cancels any in-flight `pull_request` runs and deletes
-`refs/pull/<N>/merge` caches as soon as a pull request is closed or merged.
+`refs/pull/<N>/merge` caches as soon as a pull request is closed or merged, and prunes superseded
+`refs/heads/master` caches (keeping the newest per logical family and respecting a 2-hour active-access
+grace window) after `master` builds complete and on a weekly schedule.
 
 ```text
             ┌───────────────────────────────────┐
@@ -60,8 +62,8 @@ former AppVeyor FsTest coverage:
 
 | Shard | Tests |
 | :--- | :--- |
-| `shard1` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64, x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `driveRemovable`, `netUnc`) |
-| `shard2` | `samples/mirror_test.ps1` x64 (`driveMntMgr`, `driveRemovableMntMgr`), x86 (`drive`, `netUnc`) |
+| `shard1` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64, x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `driveRemovable`) |
+| `shard2` | `samples/mirror_test.ps1` x64 (`driveMntMgr`, `driveRemovableMntMgr`, `netUnc`), x86 (`drive`, `netUnc`) |
 
 Each mount runs `fsx`, `dokan_fstest` against the `tests/fstest/baselines` manifests, and HLK IFSTest,
 using the same `samples/*.ps1` harnesses as local runs. Because Win32-OpenSSH executes in non-interactive
@@ -79,9 +81,11 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
 ## Crashes and hangs
 
 - **BugCheck:** the guest writes a kernel memory dump and reboots; the host copies `C:\Windows\MEMORY.DMP`.
-- **Hang:** if a shard exceeds its timeout, or SSH stops answering while the VM still runs, the host
-  injects an NMI through the QEMU monitor. The image sets `CrashControl\NMICrashDump=1`, so Windows
-  bugchecks with `0x80` and the hang becomes a regular dump.
+- **Hang:** if a shard exceeds its wall-clock timeout (`GUEST_TEST_TIMEOUT`, default 1800s) or
+  produces no SSH output for `GUEST_IDLE_TIMEOUT` (default 300s), or SSH stops answering while the VM
+  still runs, the host captures pre-NMI QEMU monitor diagnostics and injects an NMI through the QEMU
+  monitor. The image sets `CrashControl\NMICrashDump=1`, so Windows bugchecks with `0x80` and the hang
+  becomes a regular dump.
 
 Dumps are uploaded as `crash-dump-<os>-<shard>-a<run_attempt>` and analyzed by `kd.exe` with
 `.reload /f dokan3.sys`, `!analyze -v`, `kP 30`, `dv /t /i /V`, `lmvm dokan3`, `!running -it`, `!locks`,
@@ -125,8 +129,9 @@ disk; `actions/cache` compresses the result (~2.6–3.9 GiB per OS).
 
 [`vm/image_cache_key.sh`](vm/image_cache_key.sh) computes the deterministic per-OS cache key shared by
 `vm-image`, `vm-test`, and `crash-selftest`. It hashes `scripts/ci/vm/os/<os>.env`,
-`scripts/ci/vm/bake_image.sh`, `scripts/ci/vm/common.sh`, `scripts/ci/vm/provisioning/**`,
-`scripts/install_wlk_ifstest.ps1`, and `cert/DokanCA.cer`. Updating one `<os>.env` only rebakes that OS;
+`scripts/ci/vm/bake_image.sh`, `scripts/ci/vm/provisioning/**`,
+`scripts/install_wlk_ifstest.ps1`, and `cert/DokanCA.cer` (deliberately omitting runtime-only
+`scripts/ci/vm/common.sh` so `QEMU_CPU` launch tweaks do not rebake the cached images). Updating one `<os>.env` only rebakes that OS;
 changing shared provisioning files rebakes all four images in parallel (~10–20 minutes).
 
 **Evaluation ISO trade-offs and fork cache quota:** Windows Update is disabled during baking so images

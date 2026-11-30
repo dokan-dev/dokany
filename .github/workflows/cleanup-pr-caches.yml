@@ -1,25 +1,40 @@
 name: Cleanup PR Caches
 
-# Cancels any in-flight pull_request workflow runs for a closed or merged pull
-# request and deletes Actions caches scoped to that PR so a mid-bake VM image
-# job (or SonarCloud/docs job) cannot finish later and leave orphaned caches.
-# Uses pull_request_target solely so fork PR runs can be cancelled and caches
-# deleted; checks out no code and validates all PR inputs strictly before use.
+# 1. On PR close/merge (pull_request_target): cancels any in-flight pull_request
+#    workflow runs for that PR and deletes Actions caches scoped to
+#    refs/pull/<N>/merge so a mid-bake VM image job (or SonarCloud/docs job)
+#    cannot finish later and leave orphaned caches. Uses pull_request_target
+#    solely so fork PR runs can be cancelled and caches deleted; checks out no
+#    code and validates all PR inputs strictly before use.
+# 2. On master Build and Test completion / weekly schedule / manual dispatch:
+#    prunes superseded Actions caches on refs/heads/master (keeping the newest
+#    entry per logical cache family and never deleting caches accessed in the
+#    last 2 hours) so obsolete ~3-4 GB VM images and old weekly toolchains do
+#    not accumulate against the repository cache budget.
 
 on:
   pull_request_target:
     types: [closed]
+  workflow_run:
+    workflows: ["Build and Test"]
+    types: [completed]
+    branches: [master]
+  schedule:
+    # Weekly sweep (Sundays 04:00 UTC) for superseded master caches.
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
 
 permissions:
   actions: write
 
 concurrency:
-  group: cleanup-pr-caches-${{ github.event.pull_request.number }}
+  group: cleanup-caches-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || 'master-prune' }}
   cancel-in-progress: false
 
 jobs:
   cleanup:
     name: Delete caches for closed PR
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -159,3 +174,81 @@ jobs:
           ref="refs/pull/${PR_NUMBER}/merge"
           echo "Cleaning up Actions caches for ${ref}"
           gh cache delete --all --ref "$ref" --succeed-on-no-caches
+
+  prune-master-caches:
+    name: Prune superseded master caches
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete superseded caches on refs/heads/master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+
+          read -r -d '' prune_jq_filter <<'PRUNE_JQ' || true
+          def family:
+            if test("^vm-image-[a-z0-9_-]+-[0-9a-f]{64}$") then
+              capture("^(?<f>vm-image-[a-z0-9_-]+)-[0-9a-f]{64}$").f
+            elif test("^cygwin-(packages|installed)-") then "cygwin"
+            elif startswith("msys2-toolchains-") then "msys2"
+            elif startswith("wdk-nuget-") then "wdk-nuget"
+            elif startswith("wix-nuget-") then "wix-nuget"
+            elif startswith("fstest-tools-bin-") then "fstest-tools-bin"
+            elif startswith("fstest-deps-") then "fstest-deps"
+            elif startswith("codeql-whcp-") then "codeql-whcp"
+            elif startswith("sonar-scanner-") then "sonar-scanner"
+            elif startswith("sonar-cache-") then "sonar-cache"
+            elif startswith("doxygen-windows-") then "doxygen-windows"
+            else null
+            end;
+
+          def keep_count:
+            if . == "fstest-tools-bin" then 2 else 1 end;
+
+          [ .[].actions_caches[]?
+            | select(.ref == "refs/heads/master")
+            | . + { _family: (.key | family) }
+            | select(._family != null)
+          ]
+          | group_by(._family)
+          | map(
+              sort_by(.created_at) | reverse
+              | .[((.[0]._family | keep_count)):]
+              | .[]
+              | select(((.last_accessed_at // .created_at) | sub("\\.[0-9]+Z$"; "Z")) < $cutoff)
+            )
+          | .[]
+          | [.id, (.size_in_bytes // 0), .key]
+          | @tsv
+          PRUNE_JQ
+
+          candidates=$(
+            gh api --paginate "repos/${GH_REPO}/actions/caches?ref=refs/heads/master&per_page=100" |
+              jq -s -r --arg cutoff "$cutoff" "$prune_jq_filter"
+          )
+
+          if [[ -z "$candidates" ]]; then
+            echo "No superseded master caches eligible for pruning (cutoff: ${cutoff})."
+            exit 0
+          fi
+
+          deleted=0
+          freed_bytes=0
+          while IFS=$'\t' read -r cache_id size_bytes cache_key; do
+            [[ "$cache_id" =~ ^[0-9]+$ ]] || continue
+            echo "Deleting superseded cache ${cache_id} (${size_bytes} B): ${cache_key}"
+            if del_err=$(gh api -X DELETE "repos/${GH_REPO}/actions/caches/${cache_id}" 2>&1); then
+              deleted=$((deleted + 1))
+              freed_bytes=$((freed_bytes + size_bytes))
+            elif [[ "$del_err" == *"HTTP 404"* ]]; then
+              echo "Cache ${cache_id} was already deleted."
+            else
+              echo "::warning::Failed to delete cache ${cache_id} (${cache_key}): ${del_err}"
+            fi
+          done <<< "$candidates"
+
+          echo "Pruned ${deleted} superseded master cache(s), freeing ~$((freed_bytes / 1048576)) MiB."

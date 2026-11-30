@@ -10,6 +10,8 @@
 #
 # Environment:
 #   GUEST_TEST_TIMEOUT    Seconds before a running shard is declared hung (default: 1800; 300 for bugcheck, 120 for hang).
+#   GUEST_IDLE_TIMEOUT    Seconds of SSH output silence before a running shard is declared hung
+#                         (default: 300; 0 for simulate=hang; set 0 to disable).
 #   SSH_PORT              Loopback port forwarded to guest SSH (default: 2222; override for concurrent local runs).
 #   QEMU_CPU              Override the QEMU -cpu model (for investigations).
 #   BOOT_MAX_ATTEMPTS     Number of fresh-overlay boot attempts before failing (default: 4).
@@ -36,20 +38,25 @@ case "$SIMULATE" in none|bugcheck|hang) ;; *) echo "ERROR: invalid simulate mode
 
 if [[ "$SIMULATE" == "hang" ]]; then
   GUEST_TEST_TIMEOUT="${GUEST_TEST_TIMEOUT:-120}"
+  GUEST_IDLE_TIMEOUT="${GUEST_IDLE_TIMEOUT:-0}"
 elif [[ "$SIMULATE" == "bugcheck" ]]; then
   GUEST_TEST_TIMEOUT="${GUEST_TEST_TIMEOUT:-300}"
+  GUEST_IDLE_TIMEOUT="${GUEST_IDLE_TIMEOUT:-300}"
 else
   GUEST_TEST_TIMEOUT="${GUEST_TEST_TIMEOUT:-1800}"
+  GUEST_IDLE_TIMEOUT="${GUEST_IDLE_TIMEOUT:-300}"
 fi
 SSH_PORT="${SSH_PORT:-2222}"
 ALLOW_PATCHGUARD_0X109="${ALLOW_PATCHGUARD_0X109:-false}"
 BOOT_MAX_ATTEMPTS="${BOOT_MAX_ATTEMPTS:-4}"
 BOOT_ATTEMPT_TIMEOUT="${BOOT_ATTEMPT_TIMEOUT:-60}"
 BOOT_STALL_DIAG_DELAY="${BOOT_STALL_DIAG_DELAY:-5}"
-if [[ ! "$BOOT_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
+if [[ ! "$GUEST_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$GUEST_IDLE_TIMEOUT" =~ ^[0-9]+$ ]] \
+    || [[ ! "$BOOT_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BOOT_ATTEMPT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BOOT_STALL_DIAG_DELAY" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: BOOT_MAX_ATTEMPTS and BOOT_ATTEMPT_TIMEOUT must be positive integers and BOOT_STALL_DIAG_DELAY must be a non-negative integer." >&2
+  echo "ERROR: GUEST_TEST_TIMEOUT, BOOT_MAX_ATTEMPTS, and BOOT_ATTEMPT_TIMEOUT must be positive integers; GUEST_IDLE_TIMEOUT and BOOT_STALL_DIAG_DELAY must be non-negative integers." >&2
   exit 2
 fi
 
@@ -131,7 +138,7 @@ start_qemu() {
     -monitor "unix:$MON_SOCK,server,nowait" \
     -serial "file:$SERIAL_LOG" \
     -device ahci,id=ahci \
-    -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=writeback" \
+    -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=unsafe" \
     -device ide-hd,drive=hd0,bus=ahci.0 \
     -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device e1000e,netdev=net0 &
@@ -281,10 +288,110 @@ stage_guest_files() {
 }
 
 NMI_INJECTED=false
+TEST_TIMEOUT_REASON=""
 inject_nmi() {
-  log "Guest is unresponsive: saving screenshot and injecting NMI (BugCheck 0x80 -> MEMORY.DMP)"
+  local reason="${1:-unresponsive guest}"
+  log "Guest is unresponsive ($reason): capturing monitor diagnostics, saving screenshot, and injecting NMI (BugCheck 0x80 -> MEMORY.DMP)"
+  collect_boot_stall_diagnostics "pre-NMI ($reason)"
   qemu_monitor "screendump $RESULTS_DIR/hang-screen.ppm" "nmi"
   NMI_INJECTED=true
+}
+
+# Streams guest SSH output live while enforcing both overall wall-clock (GUEST_TEST_TIMEOUT)
+# and output-silence (GUEST_IDLE_TIMEOUT) watchdogs. Returns 124 on either timeout and records
+# the trigger reason in TEST_TIMEOUT_REASON.
+run_guest_with_watchdog() {
+  local guest_cmd="$1"
+  local reason_file="$WORK_DIR/watchdog_reason.txt"
+  local rc=0
+  rm -f "$reason_file"
+  TEST_TIMEOUT_REASON=""
+
+  set +e
+  python3 - "$GUEST_TEST_TIMEOUT" "$GUEST_IDLE_TIMEOUT" "$reason_file" -- \
+      ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd" <<'PY'
+import os
+import select
+import subprocess
+import sys
+import time
+
+overall_timeout = int(sys.argv[1])
+idle_timeout = int(sys.argv[2])
+reason_file = sys.argv[3]
+assert sys.argv[4] == '--'
+cmd = sys.argv[5:]
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+)
+assert proc.stdout is not None
+fd = proc.stdout.fileno()
+start = time.monotonic()
+last_output = start
+timed_out_reason = None
+
+try:
+    while True:
+        now = time.monotonic()
+        elapsed = now - start
+        idle = now - last_output
+        if elapsed >= overall_timeout:
+            timed_out_reason = f'overall timeout ({overall_timeout}s)'
+            break
+        if idle_timeout > 0 and idle >= idle_timeout:
+            timed_out_reason = f'idle timeout ({idle_timeout}s without guest output)'
+            break
+
+        remaining = overall_timeout - elapsed
+        if idle_timeout > 0:
+            remaining = min(remaining, idle_timeout - idle)
+        wait_sec = min(1.0, max(0.05, remaining))
+
+        readable, _, _ = select.select([fd], [], [], wait_sec)
+        if readable:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            last_output = time.monotonic()
+        elif proc.poll() is not None:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            break
+finally:
+    if timed_out_reason is not None:
+        with open(reason_file, 'w', encoding='utf-8') as f:
+            f.write(timed_out_reason)
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    proc.stdout.close()
+
+if timed_out_reason is not None:
+    sys.exit(124)
+
+rc = proc.wait()
+sys.exit(rc if rc >= 0 else 128 + (-rc))
+PY
+  rc=$?
+  set -e
+
+  if [[ -f "$reason_file" ]]; then
+    TEST_TIMEOUT_REASON="$(cat "$reason_file")"
+  fi
+  return "$rc"
 }
 
 DUMP_COLLECTED=false
@@ -303,10 +410,13 @@ collect_failure_diagnostics() {
 
 # Brings the guest back after a crash or hang if needed, then copies logs, scorecards and MEMORY.DMP.
 collect_results() {
-  local test_rc="$1" prev_boot="$2" guest_up=false expect_crash=0
+  local test_rc="$1" prev_boot="$2" guest_up=false expect_crash=0 test_rc_zero=0
+  if [[ $test_rc -eq 0 ]]; then
+    test_rc_zero=1
+  fi
   if [[ $test_rc -eq 124 ]]; then
-    echo "Test shard exceeded ${GUEST_TEST_TIMEOUT}s."
-    inject_nmi
+    echo "Test shard timed out (${TEST_TIMEOUT_REASON:-exceeded ${GUEST_TEST_TIMEOUT}s})."
+    inject_nmi "${TEST_TIMEOUT_REASON:-timeout ${GUEST_TEST_TIMEOUT}s}"
     expect_crash=1
     sleep 10
     if wait_for_ssh 480 "$prev_boot"; then guest_up=true; fi
@@ -319,7 +429,7 @@ collect_results() {
     if wait_for_ssh 180; then
       guest_up=true
     elif kill -0 "$QEMU_PID" 2>/dev/null; then
-      inject_nmi
+      inject_nmi "SSH unreachable after exit code ${test_rc}"
       expect_crash=1
       sleep 10
       if wait_for_ssh 480 "$prev_boot"; then guest_up=true; fi
@@ -336,15 +446,17 @@ collect_results() {
   local dump_rc=0
   : > "$BUGCHECK_LOG"
   # After a crash, wait (up to ~45s) for SaveDump to finish copying C:\Windows\MEMORY.DMP from pagefile.sys.
-  # Never break early when a crash/NMI is expected or while MEMORY.DMP is still growing.
+  # On a clean green shard (test_rc == 0, after guest Assert-NoBugCheck), a single check suffices;
+  # never break early when a crash/NMI is expected or while MEMORY.DMP is still growing.
   # shellcheck disable=SC2016 # PowerShell variables, expanded by the guest.
   guest_ssh "
     \$expectCrash = ($expect_crash -ne 0)
+    \$testRcZero = ($test_rc_zero -ne 0)
     \$dump = 'C:\Windows\MEMORY.DMP'
     for (\$i = 0; \$i -lt 15; \$i++) {
       \$crashed = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -MaxEvents 1 -ErrorAction SilentlyContinue
       \$hasDump = Test-Path -LiteralPath \$dump
-      if (-not \$expectCrash -and -not \$crashed -and -not \$hasDump -and \$i -ge 2) { break }
+      if (-not \$expectCrash -and -not \$crashed -and -not \$hasDump -and (\$testRcZero -or \$i -ge 2)) { break }
       if (\$hasDump) {
         \$size = (Get-Item -LiteralPath \$dump).Length; Start-Sleep -Seconds 3
         if (\$size -gt 0 -and \$size -eq (Get-Item -LiteralPath \$dump).Length) { break }
@@ -381,9 +493,9 @@ collect_results() {
     collect_failure_diagnostics "$test_rc" "$dump_rc"
   fi
 
-  # Best-effort graceful shutdown with a 15s cap (overlay is throw-away and artifacts are already copied).
+  # Best-effort graceful shutdown with a 5s cap (overlay is throw-away and artifacts are already copied).
   guest_ssh 'Stop-Computer -Force' >/dev/null 2>&1 || true
-  for _ in $(seq 1 15); do
+  for _ in $(seq 1 5); do
     kill -0 "$QEMU_PID" 2>/dev/null || break
     sleep 1
   done
@@ -458,12 +570,10 @@ while true; do
     none|*) ;;
   esac
 
-  log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s)"
+  log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
   t_test=$(date +%s)
-  set +e
-  timeout "$GUEST_TEST_TIMEOUT" ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd"
-  test_rc=$?
-  set -e
+  test_rc=0
+  run_guest_with_watchdog "$guest_cmd" || test_rc=$?
   test_secs=$(( $(date +%s) - t_test ))
   log "Guest tests exited with code $test_rc after ${test_secs}s"
 
