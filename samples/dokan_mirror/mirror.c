@@ -479,9 +479,18 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
 
   MirrorInitOperations(&dokanOperations);
 
+  NTSTATUS backendStatus = MirrorInitBackend();
+  if (!NT_SUCCESS(backendStatus)) {
+    fwprintf(stderr,
+             L"[Mirror] Failed to initialize backend (root %ls): 0x%08lx\n",
+             MirrorGetRootDisplay(), (unsigned long)backendStatus);
+    return EXIT_FAILURE;
+  }
+
   DokanInit();
   int status = DokanMain(&dokanOptions, &dokanOperations);
   DokanShutdown();
+  MirrorShutdownBackend();
   PrintDokanStatus(status);
   return (status == DOKAN_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

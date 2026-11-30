@@ -78,12 +78,12 @@ ULONG MirrorGetObjectAttributesFlags(void);
 // security context. When UseIdentificationQos is TRUE, caps the open's
 // impersonation level to SecurityIdentification. Guarantees *OutHandle is a
 // valid handle whenever NT_SUCCESS(status).
-NTSTATUS MirrorNtOpenExistingHandle(_In_ LPCWSTR FileName,
-                                    _In_ ACCESS_MASK DesiredAccess,
-                                    _In_ ULONG ShareAccess,
-                                    _In_ ULONG CreateOptions,
-                                    _In_ BOOL UseIdentificationQos,
-                                    _Out_ PHANDLE OutHandle);
+NTSTATUS MirrorOpenExistingHandle(_In_ LPCWSTR FileName,
+                                  _In_ ACCESS_MASK DesiredAccess,
+                                  _In_ ULONG ShareAccess,
+                                  _In_ ULONG CreateOptions,
+                                  _In_ BOOL UseIdentificationQos,
+                                  _Out_ PHANDLE OutHandle);
 
 // Queries the backing volume serial number and 128-bit file identifier on
 // Handle via FileIdInformation (class 59).

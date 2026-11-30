@@ -19,7 +19,7 @@ every Dokan filesystem must implement versus what is specific to mirroring NTFS:
 | File | Responsibility |
 | :--- | :--- |
 | `mirror.h` / `mirror.c` | `wmain`, CLI option parsing, `DOKAN_OPTIONS` setup, `CtrlHandler` unmount hook, process privilege setup (`SE_SECURITY_NAME`, `SE_MANAGE_VOLUME_NAME`, and `SE_IMPERSONATE_NAME` under `/p`), diagnostic logging, and `DokanInit` / `DokanMain` / `DokanShutdown`. |
-| `mirror_operations.h` / `mirror_operations.c` | All `DOKAN_OPERATIONS` callbacks and `MirrorInitOperations`. Every callback documents the Windows / Dokan contract it satisfies. |
+| `mirror_operations.h` / `mirror_operations.c` | All `DOKAN_OPERATIONS` callbacks, `MirrorInitOperations`, and backend lifecycle hooks (`MirrorInitBackend` / `MirrorShutdownBackend`). Every callback documents the Windows / Dokan contract it satisfies. |
 
 If you are building a non-NTFS backend (such as a cloud store or database),
 start with `mirror.c` and `mirror_operations.c` and replace the storage calls
@@ -29,10 +29,10 @@ with your own backend.
 
 | File | Responsibility |
 | :--- | :--- |
-| `mirror_io.h` / `mirror_io.c` | `MIRROR_HANDLE_CONTEXT`, `SRWLOCK` handle lifetime synchronization, native `Nt*` query/set/directory wrappers, async-safe `OVERLAPPED` I/O completion, caller-impersonated transient handle opens, `NoBuffering` bounce buffers, and read-only directory emptiness probing. |
+| `mirror_io.h` / `mirror_io.c` | `MIRROR_HANDLE_CONTEXT`, startup-opened backing root handle for `/p` `MoveFile` (`MirrorInitIo` / `MirrorShutdownIo`), `SRWLOCK` handle lifetime synchronization, async-safe directory query wrapper (`MirrorQueryDirectoryFile`), async-safe `OVERLAPPED` I/O completion, caller-impersonated transient handle opens, `NoBuffering` bounce buffers, and read-only directory emptiness probing. |
 | `mirror_security.h` / `mirror_security.c` | Scoped fail-closed caller impersonation (`MIRROR_IMPERSONATION`), `OBJECT_ATTRIBUTES` flags (`OBJ_IGNORE_IMPERSONATED_DEVICEMAP`), verbatim NT opens with `SecurityIdentification` QoS, `FileIdInformation` / `FileAccessInformation` queries, and scoped `SE_BACKUP_NAME` reads for execute-only `SEC_IMAGE` paging. |
 | `mirror_path.h` / `mirror_path.c` | `/r` root canonicalization (`\??\...` / `\??\UNC\...`), stack-first `MIRROR_NT_PATH` (`UNICODE_STRING`) builder with heap fallback up to 32,766 UTF-16 code units, `MIRROR_NAME_BUFFER` counted-name scratch buffer, ADS `:stream` suffix splitting, and volume-root resolution. |
-| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes, and `#ifndef`-guarded WDK constants so the sample builds with only `<dokan/dokan.h>` + `<winternl.h>`. |
+| `mirror_nt.h` | Standalone `[MS-FSCC]` / WDK wire structs (`C_ASSERT`-checked for 32-bit and 64-bit), `ntdll.lib` prototypes (plus `MirrorNtQueryInformationFile` / `MirrorNtSetInformationFile`), and `#ifndef`-guarded WDK constants so the sample builds with only `<dokan/dokan.h>` + `<winternl.h>`. |
 
 Include hierarchy (strictly acyclic):
 
@@ -114,9 +114,15 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   and `RevertToSelf` fail:
   - *Device-map isolation & QoS:* Creates and transient opens under `/p` set
     `OBJ_IGNORE_IMPERSONATED_DEVICEMAP` so `\??\<root>` always resolves in the
-    global/process device map (`FileRenameInformation` has no
-    `OBJECT_ATTRIBUTES`, so rename target resolution still inherits the thread's
-    device map). Process-token opens cap QoS to `SecurityIdentification`.
+    global/process device map. Under `/p`, `MirrorInitBackend` opens and caches
+    a backing root directory handle before `DokanInit` (failing startup if the
+    backing root cannot be opened) and `MoveFile` supplies it in
+    `FILE_RENAME_INFORMATION.RootDirectory` with a root-relative target path so
+    neither opens nor renames depend on a caller's per-LUID DosDevices map. The
+    cached handle pins the startup backing root directory object for the mount
+    lifetime (if the backing root or a root junction is recreated or retargeted
+    while mounted, renames keep resolving against the startup directory object
+    until remounted). Process-token opens cap QoS to `SecurityIdentification`.
   - *`PagingIo` & `SE_BACKUP_NAME` scoping:* Transient paging reads, writes, and
     EOF clamps open strictly under `ctx->OpenerToken` (never the elevated mirror
     process token under `/p`), with writes and EOF clamps verifying recorded

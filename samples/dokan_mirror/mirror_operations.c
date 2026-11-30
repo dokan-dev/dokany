@@ -770,72 +770,50 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
   HANDLE openerToken = MirrorGetOpenerToken(ctx);
-  NTSTATUS status = STATUS_INVALID_HANDLE;
   BOOL triedLive = FALSE;
 
   MirrorDbgPrint(L"GetFileInfo : %ls\n", FileName);
 
-  // Impersonate the caller around FileStatInformation (outside HandleLock) so
-  // NTFS computes EffectiveAccess against the caller's token under /p.
-  if (ctx != NULL) {
-    MIRROR_IMPERSONATION imp;
-    status = MirrorBeginImpersonation(openerToken, &imp);
-    if (!NT_SUCCESS(status)) {
-      MirrorDbgPrint(L"\tGetFileInfo impersonation error = 0x%08lx\n\n",
-                     (unsigned long)status);
-      return status;
-    }
+  // Impersonate the caller around FileStatInformation and any transient
+  // fallback open (outside HandleLock) so NTFS computes EffectiveAccess and
+  // enforces DACLs against the caller's token under /p.
+  MIRROR_IMPERSONATION imp;
+  NTSTATUS status = MirrorBeginImpersonation(openerToken, &imp);
+  if (!NT_SUCCESS(status)) {
+    MirrorDbgPrint(L"\tGetFileInfo impersonation error = 0x%08lx\n\n",
+                   (unsigned long)status);
+    return status;
+  }
 
-    status = STATUS_INVALID_HANDLE;
+  status = STATUS_INVALID_HANDLE;
+  if (ctx != NULL) {
     AcquireSRWLockShared(&ctx->HandleLock);
     if (MirrorIsValidHandle(ctx->Handle)) {
       status = MirrorQueryFileInfoOnHandle(ctx->Handle, HandleFileInformation);
       triedLive = TRUE;
     }
     ReleaseSRWLockShared(&ctx->HandleLock);
-    MirrorEndImpersonation(&imp);
-
-    if (triedLive && status != STATUS_ACCESS_DENIED) {
-      if (NT_SUCCESS(status)) {
-        MirrorDbgPrint(L"\tFILE ATTRIBUTE = 0x%lx, EOF = %I64d\n",
-                       HandleFileInformation->FileAttributes,
-                       HandleFileInformation->EndOfFile.QuadPart);
-      } else {
-        MirrorDbgPrint(L"\tMirrorQueryFileInfoOnHandle error = 0x%08lx\n",
-                       (unsigned long)status);
-      }
-      return status;
-    }
-  }
-
-  MIRROR_IMPERSONATION imp;
-  status = MirrorBeginImpersonation(openerToken, &imp);
-  if (!NT_SUCCESS(status)) {
-    MirrorDbgPrint(L"\ttransient GetFileInfo impersonation error = 0x%08lx\n\n",
-                   (unsigned long)status);
-    return status;
   }
 
   HANDLE transient = INVALID_HANDLE_VALUE;
-  status = MirrorNtOpenExistingHandle(
-      FileName, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT |
-          FILE_SYNCHRONOUS_IO_NONALERT,
-      /*UseIdentificationQos=*/!g_ImpersonateCallerUser, &transient);
-  if (NT_SUCCESS(status)) {
-    status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
+  if (!triedLive || status == STATUS_ACCESS_DENIED) {
+    status = MirrorOpenAttrHandleInScope(FileName, &imp, &transient);
+    if (NT_SUCCESS(status)) {
+      status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
+    }
   }
+
   MirrorEndImpersonation(&imp);
   if (MirrorIsValidHandle(transient)) {
     NtClose(transient);
   }
+
   if (NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tFILE ATTRIBUTE = 0x%lx, EOF = %I64d\n",
                    HandleFileInformation->FileAttributes,
                    HandleFileInformation->EndOfFile.QuadPart);
   } else {
-    MirrorDbgPrint(L"\tMirrorQueryFileInfoOnHandle fallback error = 0x%08lx\n",
+    MirrorDbgPrint(L"\tMirrorQueryFileInfoOnHandle error = 0x%08lx\n",
                    (unsigned long)status);
   }
   return status;
@@ -907,9 +885,9 @@ static NTSTATUS MirrorEnumDirectoryOnHandle(
 
   for (;;) {
     IO_STATUS_BLOCK iosb;
-    status = MirrorNtQueryDirectoryFile(Handle, Synchronous, &iosb, dirBuf,
-                                        MIRROR_DIR_ENUM_BUFFER_SIZE, infoClass,
-                                        FALSE, NULL, restartScan);
+    status = MirrorQueryDirectoryFile(Handle, Synchronous, &iosb, dirBuf,
+                                      MIRROR_DIR_ENUM_BUFFER_SIZE, infoClass,
+                                      FALSE, NULL, restartScan);
     if (restartScan && infoClass == MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION &&
         MirrorIsUnsupportedInfoClassStatus(status)) {
       infoClass = MIRROR_FILE_ID_BOTH_DIR_INFORMATION;
@@ -1113,9 +1091,11 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
 static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
                                           _In_ LPCWSTR NewFileName,
                                           _Out_ PMIRROR_NT_PATH NtNewPath,
-                                          _Out_ LPCWSTR *OutTargetName,
-                                          _Out_ size_t *OutTargetChars) {
+                                          _Out_ PHANDLE OutRootDirectory,
+                                          _Out_ LPCWSTR* OutTargetName,
+                                          _Out_ size_t* OutTargetChars) {
   MirrorInitNtPath(NtNewPath);
+  *OutRootDirectory = NULL;
   *OutTargetName = NULL;
   *OutTargetChars = 0;
 
@@ -1156,6 +1136,23 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
     return STATUS_SUCCESS;
   }
 
+  // Under /p, pass the startup-opened backing root handle with a root-relative
+  // path so FileRenameInformation bypasses the caller's DosDevices map.
+  HANDLE rootDir = MirrorGetRootDirectoryHandle();
+  if (MirrorIsValidHandle(rootDir) && NewFileName[0] == L'\\' &&
+      NewFileName[1] != L'\0' && NewFileName[1] != L'\\' &&
+      NewFileName[1] != L':') {
+    LPCWSTR relTarget = NewFileName + 1;
+    size_t chars = wcsnlen(relTarget, MIRROR_MAX_NT_PATH_CHARS + 1);
+    if (chars > MIRROR_MAX_NT_PATH_CHARS) {
+      return STATUS_NAME_TOO_LONG;
+    }
+    *OutRootDirectory = rootDir;
+    *OutTargetName = relTarget;
+    *OutTargetChars = chars;
+    return STATUS_SUCCESS;
+  }
+
   NTSTATUS pathStatus = MirrorBuildNtPath(NtNewPath, NewFileName);
   if (!NT_SUCCESS(pathStatus)) {
     return pathStatus;
@@ -1186,10 +1183,12 @@ static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
   }
 
   MIRROR_NT_PATH ntNewPath;
+  HANDLE rootDirectory = NULL;
   LPCWSTR targetName = NULL;
   size_t targetChars = 0;
-  NTSTATUS resolveStatus = MirrorResolveRenameTarget(
-      FileName, NewFileName, &ntNewPath, &targetName, &targetChars);
+  NTSTATUS resolveStatus =
+      MirrorResolveRenameTarget(FileName, NewFileName, &ntNewPath,
+                                &rootDirectory, &targetName, &targetChars);
   if (!NT_SUCCESS(resolveStatus)) {
     MirrorFreeNtPath(&ntNewPath);
     return resolveStatus;
@@ -1221,7 +1220,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
   // until kernel FileRenameInformationEx locking support lands.
   renameInfo->ReplaceIfExists =
       (BOOLEAN)((RenameFlags & FILE_RENAME_REPLACE_IF_EXISTS) != 0);
-  renameInfo->RootDirectory = NULL;
+  renameInfo->RootDirectory = rootDirectory;
   renameInfo->FileNameLength = (ULONG)nameBytes;
   memcpy(renameInfo->FileName, targetName, nameBytes);
 
@@ -1860,3 +1859,7 @@ void MirrorInitOperations(_Out_ PDOKAN_OPERATIONS Operations) {
   Operations->FindStreams = MirrorFindStreams;
   Operations->Mounted = MirrorMounted;
 }
+
+NTSTATUS MirrorInitBackend(void) { return MirrorInitIo(); }
+
+void MirrorShutdownBackend(void) { MirrorShutdownIo(); }

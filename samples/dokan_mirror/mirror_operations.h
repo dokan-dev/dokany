@@ -31,8 +31,9 @@ THE SOFTWARE.
  *
  * Layer: Dokan callback contracts.
  *
- * Exposes a single registration entry point that populates a DOKAN_OPERATIONS
- * dispatch table with the mirror sample's filesystem callbacks.
+ * Exposes callback registration (MirrorInitOperations) and backend mount
+ * lifecycle hooks (MirrorInitBackend / MirrorShutdownBackend) so mirror.c stays
+ * decoupled from the NTFS storage plumbing.
  */
 
 #ifndef MIRROR_OPERATIONS_H_
@@ -43,5 +44,11 @@ THE SOFTWARE.
 // Zero-initializes Operations and registers all mirror DOKAN_OPERATIONS
 // callbacks.
 void MirrorInitOperations(_Out_ PDOKAN_OPERATIONS Operations);
+
+// Initializes and tears down backend resources around DokanInit / DokanMain /
+// DokanShutdown. Custom non-NTFS backends replace these hooks with their own
+// startup and teardown logic.
+NTSTATUS MirrorInitBackend(void);
+void MirrorShutdownBackend(void);
 
 #endif // MIRROR_OPERATIONS_H_

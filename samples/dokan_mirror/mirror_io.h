@@ -31,12 +31,14 @@ THE SOFTWARE.
  *
  * Layer: NTFS backend plumbing.
  *
- * Encapsulates per-open backing handle state (MIRROR_HANDLE_CONTEXT), SRWLOCK
- * lifetime synchronization between concurrent I/O callbacks and MirrorCleanup,
- * async-safe NT/Win32 I/O helpers, caller-impersonated transient handle opens
- * (delegating impersonation, identity checks, and execute-only SEC_IMAGE
- * SE_BACKUP_NAME reads to mirror_security.*), NoBuffering bounce buffer
- * allocation, and read-only directory emptiness probing.
+ * Encapsulates per-open backing handle state (MIRROR_HANDLE_CONTEXT), mount-
+ * lifetime backend state (MirrorInitIo / MirrorShutdownIo cached /p root
+ * handle), SRWLOCK lifetime synchronization between concurrent I/O callbacks
+ * and MirrorCleanup, async-safe directory query and OVERLAPPED NT/Win32 I/O
+ * helpers, caller-impersonated transient handle opens (delegating
+ * impersonation, identity checks, and execute-only SEC_IMAGE SE_BACKUP_NAME
+ * reads to mirror_security.*), NoBuffering bounce buffer allocation, and
+ * read-only directory emptiness probing.
  */
 
 #ifndef MIRROR_IO_H_
@@ -80,6 +82,22 @@ static __inline HANDLE MirrorGetOpenerToken(
 
 PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo);
 
+// Initializes NTFS backend I/O state before DokanInit / DokanMain. Under /p,
+// opens and caches a backing handle to the mirrored root directory ("\\") under
+// the mirror process token (pinning the startup backing root directory object
+// for the mount lifetime) so FileRenameInformation can pass RootDirectory with
+// a root-relative path instead of relying on an impersonated thread's
+// DosDevices map. Returns a failure NTSTATUS if the /p root open fails.
+NTSTATUS MirrorInitIo(void);
+
+// Releases NTFS backend I/O state (closing the cached backing root directory
+// handle, if open) after DokanMain / DokanShutdown returns.
+VOID MirrorShutdownIo(void);
+
+// Returns the cached backing root directory handle (INVALID_HANDLE_VALUE when
+// /p is not enabled). Immutable during DokanMain.
+HANDLE MirrorGetRootDirectoryHandle(void);
+
 // Encodes NTFS AllocationSize for Dokan: returns DOKAN_ALLOCATION_SIZE_ZERO
 // when an NTFS resident/sparse file has AllocationSize == 0 with EndOfFile > 0
 // so dokan3.dll does not treat 0 as "auto-align EndOfFile".
@@ -104,33 +122,30 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,
                                       _Out_ PVOID* OutBounceBuf);
 
-// Native NT information and directory query/set wrappers.
-NTSTATUS MirrorNtQueryInformationFile(_In_ HANDLE Handle,
-                                      _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                      _Out_writes_bytes_(Length) PVOID Buffer,
-                                      _In_ ULONG Length,
-                                      _In_ ULONG FileInformationClass);
-
-NTSTATUS MirrorNtSetInformationFile(_In_ HANDLE Handle,
-                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                    _In_reads_bytes_(Length) PVOID Buffer,
-                                    _In_ ULONG Length,
-                                    _In_ ULONG FileInformationClass);
-
-NTSTATUS MirrorNtQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
-                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                    _Out_writes_bytes_(Length) PVOID Buffer,
-                                    _In_ ULONG Length,
-                                    _In_ ULONG FileInformationClass,
-                                    _In_ BOOLEAN ReturnSingleEntry,
-                                    _In_opt_ PUNICODE_STRING FileName,
-                                    _In_ BOOLEAN RestartScan);
+// Async-safe NtQueryDirectoryFile wrapper.
+NTSTATUS MirrorQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                  _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                  _Out_writes_bytes_(Length) PVOID Buffer,
+                                  _In_ ULONG Length,
+                                  _In_ ULONG FileInformationClass,
+                                  _In_ BOOLEAN ReturnSingleEntry,
+                                  _In_opt_ PUNICODE_STRING FileName,
+                                  _In_ BOOLEAN RestartScan);
 
 // Sets or clears delete disposition on a backing NTFS handle using
 // FileDispositionInformationEx (class 64), falling back to legacy
 // FileDispositionInformation (class 13) on unsupported builds.
 NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
                                       _In_ ULONG DispositionFlags);
+
+// Opens an existing backing attribute handle (FILE_READ_ATTRIBUTES,
+// FILE_OPEN_REPARSE_POINT, FILE_OPEN_FOR_BACKUP_INTENT) inside an active
+// MIRROR_IMPERSONATION scope. Fails closed with STATUS_ACCESS_DENIED under /p
+// if Impersonation is NULL or inactive, and caps QoS to SecurityIdentification
+// whenever impersonation is not active.
+NTSTATUS MirrorOpenAttrHandleInScope(
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION* Impersonation,
+    _Out_ PHANDLE OutHandle);
 
 // Centralized transient verbatim NT handle openers. Under /p
 // (g_ImpersonateCallerUser), enforces fail-closed caller impersonation using
