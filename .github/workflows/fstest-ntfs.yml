@@ -27,12 +27,13 @@ permissions:
 
 concurrency:
   group: fstest-ntfs-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   ntfs-strict:
     name: Real NTFS --strict (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -41,10 +42,13 @@ jobs:
           - windows-2025-vs2026
     steps:
       - name: Checkout dokany
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Cache fstest dependencies
-        uses: actions/cache@v6
+      - name: Restore fstest dependencies cache
+        id: fstest-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
@@ -138,9 +142,16 @@ jobs:
             -FsTestExe '.\tests\fstest\build\bin\Release\dokan_fstest.exe' `
             -JsonOut ".\fstest-results\ntfs_strict_volroot_$($env:RUNNER_IMAGE).json"
 
+      - name: Save fstest dependencies cache
+        if: github.event_name != 'pull_request' && steps.fstest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: ${{ steps.fstest-cache.outputs.cache-primary-key }}
+
       - name: Upload NTFS conformance scorecard
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fstest-ntfs-scorecard-${{ matrix.os }}
           path: fstest-results/*.json
@@ -150,12 +161,16 @@ jobs:
   clang-cl-portability:
     name: Portability & clang-cl Build (Win8 no-exceptions + CLI)
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - name: Checkout dokany
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Cache fstest dependencies
-        uses: actions/cache@v6
+      - name: Restore fstest dependencies cache
+        id: fstest-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
@@ -192,3 +207,10 @@ jobs:
             -BuildDir tests\fstest\build-clang-cli `
             -CacheDir $env:DEPS_CACHE_DIR `
             -WarningsAsErrors
+
+      - name: Save fstest dependencies cache
+        if: github.event_name != 'pull_request' && steps.fstest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: ${{ steps.fstest-cache.outputs.cache-primary-key }}

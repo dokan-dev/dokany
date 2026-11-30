@@ -6,14 +6,46 @@ on:
       - master
     paths-ignore:
       - 'README.md'
+      - '**/README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
       - 'documentations/**'
       - 'tests/fstest/**'
+      - 'scripts/ci/**'
+      - '.clang-format'
+      - '.clang-tidy'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/dependabot.yml'
+      - '.github/workflows/build-and-test.yml'
+      - '.github/workflows/cleanup-pr-caches.yml'
+      - '.github/workflows/docs.yml'
+      - '.github/workflows/clang-format.yml'
+      - '.github/workflows/fstest-ntfs.yml'
+      - '.github/workflows/codeql-driver.yml'
   pull_request:
     types: [opened, synchronize, reopened]
     paths-ignore:
       - 'README.md'
+      - '**/README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
       - 'documentations/**'
       - 'tests/fstest/**'
+      - 'scripts/ci/**'
+      - '.clang-format'
+      - '.clang-tidy'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/dependabot.yml'
+      - '.github/workflows/build-and-test.yml'
+      - '.github/workflows/cleanup-pr-caches.yml'
+      - '.github/workflows/docs.yml'
+      - '.github/workflows/clang-format.yml'
+      - '.github/workflows/fstest-ntfs.yml'
+      - '.github/workflows/codeql-driver.yml'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +53,7 @@ permissions:
 
 concurrency:
   group: sonarcloud-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   sonarcloud:
@@ -29,16 +61,18 @@ jobs:
     # Skip fork PRs where repository secrets are unavailable.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2025-vs2026
+    timeout-minutes: 30
     steps:
       - name: Checkout dokany
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
-      - name: Cache WDK NuGet packages
+      - name: Restore WDK NuGet packages cache
         id: cache-wdk
-        uses: actions/cache@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: packages
           key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
@@ -46,10 +80,33 @@ jobs:
       - name: Restore WDK NuGet packages
         if: steps.cache-wdk.outputs.cache-hit != 'true'
         shell: powershell
-        run: nuget restore .\sys\packages.config -PackagesDirectory .\packages
+        run: |
+          $ErrorActionPreference = 'Stop'
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & nuget restore .\sys\packages.config -PackagesDirectory .\packages
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -eq 3) { throw "nuget restore failed after 3 attempts (exit code $LASTEXITCODE)" }
+            Write-Warning "nuget restore attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
+            Start-Sleep -Seconds 10
+          }
 
-      - name: Cache SonarCloud scanner cache
-        uses: actions/cache@v6
+      - name: Save WDK NuGet packages cache
+        if: github.event_name != 'pull_request' && steps.cache-wdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: packages
+          key: ${{ steps.cache-wdk.outputs.cache-primary-key }}
+
+      - name: Restore SonarScanner CLI cache
+        id: cache-sonar-tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/sonar-tools
+          key: sonar-scanner-${{ hashFiles('scripts/sonar-build.ps1') }}
+
+      - name: Restore SonarCloud analyzer cache
+        id: cache-sonar
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~\.sonar\cache
           key: sonar-cache-${{ runner.os }}-${{ hashFiles('scripts/sonar-build.ps1') }}
@@ -80,4 +137,18 @@ jobs:
           }
           $buildVersion = "$dokanVersion-$env:GITHUB_RUN_NUMBER"
           Write-Host "Running SonarCloud analysis for version $buildVersion..."
-          .\scripts\sonar-build.ps1 $buildVersion
+          .\scripts\sonar-build.ps1 -BUILD_VERSION $buildVersion -ToolsCacheDir "$env:RUNNER_TEMP\sonar-tools"
+
+      - name: Save SonarScanner CLI cache
+        if: github.event_name != 'pull_request' && steps.cache-sonar-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/sonar-tools
+          key: ${{ steps.cache-sonar-tools.outputs.cache-primary-key }}
+
+      - name: Save SonarCloud analyzer cache
+        if: github.event_name != 'pull_request' && steps.cache-sonar.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~\.sonar\cache
+          key: ${{ steps.cache-sonar.outputs.cache-primary-key }}

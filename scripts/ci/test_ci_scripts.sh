@@ -820,4 +820,42 @@ if [[ "$key_before" == "$key_after_prov" ]]; then
 fi
 echo "image_cache_key.sh unit tests passed."
 
+echo "=== 5. build-and-test.yml changes path classifier ==="
+python3 - << 'EOF'
+import os
+import re
+import subprocess
+import textwrap
+
+with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
+    workflow = f.read()
+
+m = re.search(
+    r"CHANGED_FILES=\"\$changed_files\" python3 - <<'CHANGES_PY'\n(.*?)\n[ \t]*CHANGES_PY(?:\r?\n|\Z)",
+    workflow,
+    re.S,
+)
+assert m, 'Failed to extract CHANGES_PY heredoc from build-and-test.yml'
+classifier = textwrap.dedent(m.group(1))
+
+def classify(paths):
+    env = dict(os.environ, CHANGED_FILES='\n'.join(paths))
+    return subprocess.check_output(
+        ['python3', '-'],
+        input=classifier.encode('utf-8'),
+        env=env,
+    ).decode('utf-8').strip()
+
+assert classify(['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md']) == 'false'
+assert classify(['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
+assert classify(['.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/dependabot.yml']) == 'false'
+assert classify(['CHANGELOG.md']) == 'true'
+assert classify(['tests/fstest/LICENSE']) == 'true'
+assert classify(['tests/fstest/baselines/dokan_memfs.json']) == 'true'
+assert classify(['README.md', 'sys/create.c']) == 'true'
+assert classify(['.github/workflows/build-and-test.yml']) == 'true'
+assert classify([]) == 'true'  # fail-open on empty diff
+print('build-and-test.yml changes path classifier unit tests passed.')
+EOF
+
 echo "=== All CI script unit tests passed ==="
