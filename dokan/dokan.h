@@ -286,7 +286,7 @@ extern "C" {
 /**
  * Enable Case sensitive path.
  * By default all path are case insensitive.
- * For case sensitive: \dir\File & \diR\\file are different files
+ * For case sensitive: \c \\dir\\File and \c \\diR\\file are different files
  * but for case insensitive they are the same.
  */
 #define DOKAN_OPTION_CASE_SENSITIVE (1 << 9)
@@ -298,9 +298,10 @@ extern "C" {
  */
 #define DOKAN_OPTION_DISPATCH_DRIVER_LOGS (1 << 11)
 /**
- * Pull batches of events from the driver instead of a single one and execute them parallelly.
- * This option should only be used on computers with low cpu count
- * and userland filesystem taking time to process requests (like remote storage).
+ * Pull batches of events from the driver instead of a single one and execute
+ * them parallelly. This option should only be used on computers with low cpu
+ * count and userland filesystem taking time to process requests (like remote
+ * storage).
  */
 #define DOKAN_OPTION_ALLOW_IPC_BATCHING (1 << 12)
 
@@ -403,7 +404,10 @@ typedef struct _DOKAN_BASIC_INFORMATION {
   ULONG FileAttributes;
 } DOKAN_BASIC_INFORMATION, *PDOKAN_BASIC_INFORMATION;
 
-typedef VOID *DOKAN_HANDLE, **PDOKAN_HANDLE;
+/** Opaque handle to a running Dokan file system instance. */
+typedef VOID* DOKAN_HANDLE;
+/** Pointer to a \ref DOKAN_HANDLE. */
+typedef DOKAN_HANDLE* PDOKAN_HANDLE;
 
 /**
  * \struct DOKAN_OPTIONS
@@ -419,7 +423,10 @@ typedef struct _DOKAN_OPTIONS {
   ULONG Options;
   /** FileSystem can store anything here. */
   ULONG64 GlobalContext;
-  /** Mount point. It can be a driver letter like "M:\" or an existing empty folder path "C:\mount\dokan" on a NTFS partition. */
+  /**
+   * Mount point. It can be a drive letter like \c "M:\\" or an existing empty
+   * folder path \c "C:\\mount\\dokan" on an NTFS partition.
+   */
   LPCWSTR MountPoint;
   /**
    * UNC Name for the Network Redirector
@@ -504,8 +511,11 @@ typedef struct _DOKAN_FILE_INFO {
   UCHAR CaseSensitive;
 } DOKAN_FILE_INFO, *PDOKAN_FILE_INFO;
 
+/** Exception raised when Dokan APIs are called before \ref DokanInit. */
 #define DOKAN_EXCEPTION_NOT_INITIALIZED 0x0f0ff0ff
+/** Exception raised when \ref DokanInit fails to initialize resources. */
 #define DOKAN_EXCEPTION_INITIALIZATION_FAILED 0x0fbadbad
+/** Exception raised when \ref DokanShutdown fails to release resources. */
 #define DOKAN_EXCEPTION_SHUTDOWN_FAILED 0x0fbadf00
 
 /**
@@ -1417,8 +1427,10 @@ BOOL DOKANAPI DokanUnmount(WCHAR DriveLetter);
 /**
  * \brief Unmount a Dokan device from a mount point
  *
- * \param MountPoint Mount point to unmount ("Z", "Z:", "Z:\", "Z:\MyMountPoint").
- * \return \c TRUE if device was unmounted or \c FALSE in case of failure or device not found.
+ * \param MountPoint Mount point to unmount (\c "Z", \c "Z:", \c "Z:\\",
+ *        \c "Z:\\MyMountPoint").
+ * \return \c TRUE if device was unmounted or \c FALSE in case of failure or
+ * device not found.
  */
 BOOL DOKANAPI DokanRemoveMountPoint(LPCWSTR MountPoint);
 
@@ -1501,11 +1513,12 @@ PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly, PULONG nbR
 /**
  * \brief Release Mount point list resources from \ref DokanGetMountPointList.
  *
- * After \ref DokanGetMountPointList call you will receive a dynamically allocated array of DOKAN_MOUNT_POINT_INFO.
- * This array needs to be released when no longer needed by calling this function.
+ * After \ref DokanGetMountPointList call you will receive a dynamically
+ * allocated array of DOKAN_MOUNT_POINT_INFO. This array needs to be released
+ * when no longer needed by calling this function.
  *
- * \param list Allocated array of DOKAN_MOUNT_POINT_INFO from \ref DokanGetMountPointList.
- * \return Nothing.
+ * \param list Allocated array of DOKAN_MOUNT_POINT_INFO from \ref
+ * DokanGetMountPointList.
  */
 VOID DOKANAPI DokanReleaseMountPointList(PDOKAN_MOUNT_POINT_INFO list);
 
