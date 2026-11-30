@@ -858,4 +858,73 @@ assert classify([]) == 'true'  # fail-open on empty diff
 print('build-and-test.yml changes path classifier unit tests passed.')
 EOF
 
+echo "=== 6. codeql-driver.yml SARIF %SRCROOT% path normalizer ==="
+python3 - << 'EOF'
+import json
+import os
+import re
+import subprocess
+import tempfile
+import textwrap
+
+with open('.github/workflows/codeql-driver.yml', encoding='utf-8') as f:
+    workflow = f.read()
+
+m = re.search(
+    r"\$py = @'\n(.*?)\n[ \t]*'@(?:\r?\n|\Z)",
+    workflow,
+    re.S,
+)
+assert m, 'Failed to extract SARIF normalizer heredoc from codeql-driver.yml'
+normalizer = textwrap.dedent(m.group(1))
+
+sample = {
+    'version': '2.1.0',
+    'runs': [{
+        'tool': {
+            'extensions': [{
+                'locations': [{'uri': 'file:///C:/Users/runneradmin/.codeql/packages/qlpack.yml'}],
+            }],
+        },
+        'artifacts': [
+            {'location': {'uri': 'dokan.h', 'uriBaseId': '%SRCROOT%', 'index': 0}},
+            {'location': {'uri': 'util/log.c', 'uriBaseId': '%SRCROOT%', 'index': 1}},
+            {'location': {'uri': 'sys/already.c', 'uriBaseId': '%SRCROOT%', 'index': 2}},
+            {'location': {'uri': '../dokan/public.h', 'uriBaseId': '%SRCROOT%', 'index': 3}},
+        ],
+        'results': [{
+            'ruleId': 'cpp/drivers/wdk-deprecated-api',
+            'locations': [{
+                'physicalLocation': {
+                    'artifactLocation': {'uri': 'dokan.h', 'uriBaseId': '%SRCROOT%', 'index': 0},
+                },
+            }],
+            'relatedLocations': [{
+                'physicalLocation': {
+                    'artifactLocation': {'uri': 'util/log.c', 'uriBaseId': '%SRCROOT%', 'index': 1},
+                },
+            }],
+        }],
+    }],
+}
+
+with tempfile.TemporaryDirectory() as tmp:
+    src = os.path.join(tmp, 'in.sarif')
+    dst = os.path.join(tmp, 'out.sarif')
+    with open(src, 'w', encoding='utf-8') as f:
+        json.dump(sample, f)
+    subprocess.run(['python3', '-', src, dst], input=normalizer.encode('utf-8'), check=True)
+    with open(dst, encoding='utf-8') as f:
+        out = json.load(f)
+
+run = out['runs'][0]
+assert run['tool']['extensions'][0]['locations'][0]['uri'].startswith('file:///')
+assert [a['location']['uri'] for a in run['artifacts']] == [
+    'sys/dokan.h', 'sys/util/log.c', 'sys/already.c', '../dokan/public.h',
+]
+assert run['results'][0]['locations'][0]['physicalLocation']['artifactLocation']['uri'] == 'sys/dokan.h'
+assert run['results'][0]['relatedLocations'][0]['physicalLocation']['artifactLocation']['uri'] == 'sys/util/log.c'
+print('codeql-driver.yml SARIF path normalizer unit tests passed.')
+EOF
+
 echo "=== All CI script unit tests passed ==="

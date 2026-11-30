@@ -10,7 +10,10 @@ job classifies modified paths so docs/non-code-only changes skip builds and VM t
 [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml), cancels any in-flight `pull_request` runs and deletes
 `refs/pull/<N>/merge` caches as soon as a pull request is closed or merged, and prunes superseded
 `refs/heads/master` caches (keeping the newest per logical family and respecting a 2-hour active-access
-grace window) after `master` builds complete and on a weekly schedule.
+grace window) after `master` builds complete and on a weekly schedule. Kernel driver static analysis
+against Microsoft's WHCP 26H1 CodeQL suites (`mustfix.qls` blocking + uploaded to GitHub Code
+Scanning on same-repo runs, plus raw `mustfix.qls` and `recommended.qls` SARIF artifacts)
+runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-driver.yml).
 
 ```text
             ┌───────────────────────────────────┐
