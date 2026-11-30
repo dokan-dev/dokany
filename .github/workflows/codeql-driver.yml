@@ -1,0 +1,482 @@
+name: CodeQL Driver (WHCP)
+
+# Runs Microsoft's WHCP 26H1 Windows kernel driver CodeQL query suites
+# (microsoft/windows-drivers@1.10.0 mustfix.qls + recommended.qls) against a
+# real MSBuild compilation of dokan3.sys (sys/sys.vcxproj).
+#
+# Uses an in-workflow changes filter + final gate job so branch rulesets can
+# require "CodeQL Driver (WHCP)" without blocking non-driver PRs or wasting
+# Windows runner time on unrelated changes.
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  schedule:
+    # Weekly run (Mondays 07:00 UTC) to catch runner/WDK drift and keep caches warm.
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      include_slow_irql:
+        description: 'Run unmodified recommended.qls including slow upstream IRQL queries (WDDST #195)'
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: codeql-driver-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  # WHCP 26H1 pinned versions (microsoft/Windows-Driver-Developer-Supplemental-Tools).
+  CODEQL_CLI_VERSION: 2.25.5
+  CODEQL_CLI_SHA256: db470e09a5f94e9d262f0e1a67af1ff1c72571d567898d3a44c4b09c581afc6e
+  WINDOWS_DRIVERS_PACK_VERSION: 1.10.0
+  CPP_QUERIES_PACK_VERSION: 0.0.5
+
+jobs:
+  changes:
+    name: Detect driver changes
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      driver: ${{ steps.detect.outputs.driver }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          persist-credentials: false
+
+      - name: Check whether kernel driver inputs changed
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
+            echo "driver=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files=""
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only HEAD^1 HEAD)"
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              changed_files="$(git diff --name-only "$BEFORE_SHA" HEAD)"
+            fi
+          fi
+
+          driver=$(CHANGED_FILES="$changed_files" python3 - <<'DRIVER_CHANGES_PY'
+          import os
+
+          DRIVER_EXACT = {
+              'Dokan.props',
+              'dokan.sln',
+              'scripts/build_helper.ps1',
+              '.github/workflows/codeql-driver.yml',
+          }
+
+          files = [line.strip().replace('\\', '/') for line in os.environ.get('CHANGED_FILES', '').splitlines() if line.strip()]
+          # Fail-open when diff is unavailable so driver changes are never skipped.
+          if not files:
+              print('true')
+          elif any(f.startswith('sys/') or f in DRIVER_EXACT for f in files):
+              print('true')
+          else:
+              print('false')
+          DRIVER_CHANGES_PY
+          )
+          echo "driver=${driver}" >> "$GITHUB_OUTPUT"
+          echo "Detected kernel driver input changes: ${driver}"
+
+  analyze:
+    name: Analyze dokan3.sys (WHCP 26H1)
+    needs: [changes]
+    if: needs.changes.outputs.driver == 'true'
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: ${{ inputs.include_slow_irql && 45 || 15 }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Restore WDK NuGet packages cache
+        id: wdk-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: packages
+          key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
+
+      - name: Restore WDK NuGet packages
+        if: steps.wdk-cache.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & nuget restore .\sys\packages.config -PackagesDirectory .\packages
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -eq 3) { throw "nuget restore failed after 3 attempts (exit code $LASTEXITCODE)" }
+            Write-Warning "nuget restore attempt $attempt failed (exit code $LASTEXITCODE); retrying in 10s..."
+            Start-Sleep -Seconds 10
+          }
+
+      - name: Save WDK NuGet packages cache
+        if: github.event_name != 'pull_request' && steps.wdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: packages
+          key: ${{ steps.wdk-cache.outputs.cache-primary-key }}
+
+      - name: Restore WHCP CodeQL CLI and driver packs cache
+        id: codeql-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/codeql-cli
+            ~/.codeql/packages
+          key: codeql-whcp-${{ env.CODEQL_CLI_VERSION }}-wd${{ env.WINDOWS_DRIVERS_PACK_VERSION }}-cpp${{ env.CPP_QUERIES_PACK_VERSION }}
+
+      - name: Install WHCP CodeQL CLI and driver query packs
+        if: steps.codeql-cache.outputs.cache-hit != 'true'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $cliRoot = Join-Path $env:RUNNER_TEMP 'codeql-cli'
+          $zipPath = Join-Path $env:RUNNER_TEMP "codeql-win64-$($env:CODEQL_CLI_VERSION).zip"
+          $url = "https://github.com/github/codeql-cli-binaries/releases/download/v$($env:CODEQL_CLI_VERSION)/codeql-win64.zip"
+
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+              Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zipPath
+              $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $env:CODEQL_CLI_SHA256.ToLowerInvariant()) {
+                throw "CodeQL CLI SHA-256 mismatch: got $actual, expected $($env:CODEQL_CLI_SHA256)"
+              }
+              break
+            } catch {
+              Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+              if ($attempt -ge 3) { throw }
+              Write-Warning "CodeQL CLI download attempt $attempt/3 failed: $($_.Exception.Message); retrying in 10s..."
+              Start-Sleep -Seconds 10
+            }
+          }
+
+          Remove-Item -LiteralPath $cliRoot -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $cliRoot | Out-Null
+          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          & $sevenZip x -y -bd "-o$cliRoot" -- $zipPath | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $zipPath (exit $LASTEXITCODE)" }
+          Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+
+          $codeql = Join-Path $cliRoot 'codeql\codeql.exe'
+          if (-not (Test-Path -LiteralPath $codeql -PathType Leaf)) {
+            throw "codeql.exe not found at $codeql"
+          }
+          & $codeql version
+
+          $packs = @(
+            "microsoft/windows-drivers@$($env:WINDOWS_DRIVERS_PACK_VERSION)",
+            "microsoft/cpp-queries@$($env:CPP_QUERIES_PACK_VERSION)"
+          )
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $env:GH_TOKEN | & $codeql pack download --github-auth-stdin @packs
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -ge 3) { throw "codeql pack download failed after 3 attempts (exit $LASTEXITCODE)" }
+            Write-Warning "codeql pack download attempt $attempt/3 failed (exit $LASTEXITCODE); retrying in 10s..."
+            Start-Sleep -Seconds 10
+          }
+
+      - name: Save WHCP CodeQL CLI and driver packs cache
+        if: github.event_name != 'pull_request' && steps.codeql-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/codeql-cli
+            ~/.codeql/packages
+          key: ${{ steps.codeql-cache.outputs.cache-primary-key }}
+
+      - name: Create CodeQL database and run WHCP mustfix + recommended suites
+        id: codeql
+        shell: powershell
+        env:
+          INCLUDE_SLOW_IRQL: ${{ inputs.include_slow_irql == true }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+
+          $repoRoot = (Get-Location).Path
+          $codeql = Join-Path $env:RUNNER_TEMP 'codeql-cli\codeql\codeql.exe'
+          if (-not (Test-Path -LiteralPath $codeql -PathType Leaf)) {
+            throw "codeql.exe not found at $codeql"
+          }
+
+          $dbDir = Join-Path $env:RUNNER_TEMP 'codeql-db-dokan3'
+          $sarifDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif'
+          Remove-Item -LiteralPath $dbDir, $sarifDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $sarifDir | Out-Null
+
+          $buildCmd = 'msbuild ..\dokan.sln /m /nodeReuse:False /t:sys:Rebuild /p:Configuration=Release /p:Platform=x64'
+          $driverSourceRoot = Join-Path $repoRoot 'sys'
+          Write-Host "Creating CodeQL C/C++ database for dokan3.sys (source-root: $driverSourceRoot)..."
+          # Scope --source-root to sys\ so NuGet WDK headers under packages\ are treated as external
+          # system headers rather than driver source files (avoids WDK wdm.h/ntstrsafe.h false positives).
+          # codeql database create runs --command with CWD set to --source-root (sys\), hence ..\dokan.sln.
+          Exec-External {
+            & $codeql database create $dbDir `
+              --language=cpp `
+              "--source-root=$driverSourceRoot" `
+              --overwrite `
+              "--command=$buildCmd"
+          }
+
+          $mustfixSarif = Join-Path $sarifDir 'dokan3-mustfix.sarif'
+          $recommendedSarif = Join-Path $sarifDir 'dokan3-recommended.sarif'
+          $wdPack = "microsoft/windows-drivers@$($env:WINDOWS_DRIVERS_PACK_VERSION)"
+
+          Write-Host "Analyzing with ${wdPack}:windows-driver-suites/mustfix.qls..."
+          Exec-External {
+            & $codeql database analyze $dbDir `
+              "${wdPack}:windows-driver-suites/mustfix.qls" `
+              --format=sarifv2.1.0 `
+              "--output=$mustfixSarif" `
+              --ram=10240 `
+              --threads=0
+          }
+
+          $includeSlowIrql = ($env:INCLUDE_SLOW_IRQL -eq 'true')
+          if ($includeSlowIrql) {
+            $recommendedSuite = "${wdPack}:windows-driver-suites/recommended.qls"
+            Write-Host "Analyzing with $recommendedSuite (full unmodified suite)..."
+          } else {
+            # Exclude 3 IRQL queries that suffer unbounded interprocedural CFG recursion on WDM
+            # filesystem drivers (microsoft/Windows-Driver-Developer-Supplemental-Tools#195).
+            # All 31 blocking mustfix.qls queries and the remaining 72/75 recommended queries still run.
+            $recommendedSuite = Join-Path $env:RUNNER_TEMP 'recommended-ci.qls'
+            @(
+              '- description: WHCP 26H1 recommended driver queries excluding slow upstream IRQL queries (WDDST #195)'
+              '- import: windows-driver-suites/recommended.qls'
+              '  from: microsoft/windows-drivers'
+              '- exclude:'
+              '    id:'
+              '      - cpp/drivers/irql-set-too-high'
+              '      - cpp/drivers/irql-too-high'
+              '      - cpp/drivers/irql-too-low'
+            ) | Set-Content -Path $recommendedSuite -Encoding ascii
+            Write-Host "Analyzing with recommended.qls (excluding 3 slow IRQL queries tracked in WDDST #195)..."
+          }
+          Exec-External {
+            & $codeql database analyze $dbDir `
+              $recommendedSuite `
+              --format=sarifv2.1.0 `
+              "--output=$recommendedSarif" `
+              --ram=10240 `
+              --threads=0
+          }
+
+          function Read-SarifFindings {
+            param([Parameter(Mandatory = $true)][string]$Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+              throw "Expected SARIF output missing: $Path"
+            }
+            $json = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+            $runs = @($json.runs)
+            if ($runs.Count -eq 0) {
+              throw "SARIF file $Path contains no analysis runs."
+            }
+            $findings = New-Object System.Collections.Generic.List[object]
+            foreach ($run in $runs) {
+              foreach ($res in @($run.results)) {
+                $loc = @($res.locations | Select-Object -First 1)
+                $uri = if ($loc.Count -gt 0 -and $loc[0].physicalLocation.artifactLocation.uri) {
+                  $rawUri = [string]$loc[0].physicalLocation.artifactLocation.uri
+                  if ($rawUri -notmatch '^(sys/|\.\./|file:|/|https?:)' -and $rawUri -ne '<unknown>') {
+                    "sys/$rawUri"
+                  } else {
+                    $rawUri
+                  }
+                } else {
+                  '<unknown>'
+                }
+                $line = if ($loc.Count -gt 0 -and $loc[0].physicalLocation.region.startLine) {
+                  [int]$loc[0].physicalLocation.region.startLine
+                } else {
+                  1
+                }
+                $msg = if ($res.message.text) { ([string]$res.message.text -replace '[\r\n]+', ' ').Trim() } else { '' }
+                $findings.Add([PSCustomObject]@{
+                  RuleId  = [string]$res.ruleId
+                  Level   = if ($res.level) { [string]$res.level } else { 'warning' }
+                  File    = $uri
+                  Line    = $line
+                  Message = $msg
+                })
+              }
+            }
+            return ,$findings
+          }
+
+          $mustfixFindings = Read-SarifFindings -Path $mustfixSarif
+          $recommendedFindings = Read-SarifFindings -Path $recommendedSarif
+
+          $bt = '`'
+          $summary = New-Object System.Collections.Generic.List[string]
+          $summary.Add("### WHCP 26H1 Kernel Driver CodeQL (${bt}dokan3.sys${bt})")
+          $summary.Add("")
+          $summary.Add("- **CodeQL CLI**: ${bt}$($env:CODEQL_CLI_VERSION)${bt} | **Packs**: ${bt}microsoft/windows-drivers@$($env:WINDOWS_DRIVERS_PACK_VERSION)${bt}, ${bt}microsoft/cpp-queries@$($env:CPP_QUERIES_PACK_VERSION)${bt}")
+          $summary.Add("- **Must-Fix findings (blocking)**: **$($mustfixFindings.Count)**")
+          $recommendedNote = if ($includeSlowIrql) { '' } else { ' *(excludes 3 slow IRQL queries tracked in WDDST #195; pass `include_slow_irql=true` on manual dispatch for all 106)*' }
+          $summary.Add("- **Recommended findings (advisory)**: **$($recommendedFindings.Count)**$recommendedNote")
+          $summary.Add("")
+
+          if ($mustfixFindings.Count -gt 0) {
+            $summary.Add("#### Must-Fix Findings")
+            $summary.Add("| Rule | Location | Message |")
+            $summary.Add("| :--- | :--- | :--- |")
+            foreach ($f in $mustfixFindings) {
+              $safeMsg = $f.Message -replace '\|', '\|'
+              $summary.Add("| ${bt}$($f.RuleId)${bt} | ${bt}$($f.File):$($f.Line)${bt} | $safeMsg |")
+              Write-Host "::error file=$($f.File),line=$($f.Line),title=WHCP CodeQL Must-Fix ($($f.RuleId))::$($f.Message)"
+            }
+            $summary.Add("")
+          }
+
+          if ($recommendedFindings.Count -gt 0) {
+            $summary.Add("<details><summary>Recommended Findings ($($recommendedFindings.Count))</summary>")
+            $summary.Add("")
+            $summary.Add("| Rule | Level | Location | Message |")
+            $summary.Add("| :--- | :--- | :--- | :--- |")
+            foreach ($f in ($recommendedFindings | Select-Object -First 100)) {
+              $safeMsg = $f.Message -replace '\|', '\|'
+              $summary.Add("| ${bt}$($f.RuleId)${bt} | $($f.Level) | ${bt}$($f.File):$($f.Line)${bt} | $safeMsg |")
+            }
+            $summary.Add("")
+            $summary.Add("</details>")
+          }
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n")
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "mustfix_count=$($mustfixFindings.Count)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "recommended_count=$($recommendedFindings.Count)"
+
+      - name: Upload WHCP CodeQL SARIF artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-driver-whcp-sarif
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: warn
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
+
+      - name: Prepare WHCP must-fix SARIF for Code Scanning
+        id: prepare-sarif
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:RUNNER_TEMP 'codeql-sarif\dokan3-mustfix.sarif'
+          if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'ready=false'
+            exit 0
+          }
+          $dstDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif-upload'
+          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+          $dst = Join-Path $dstDir 'dokan3-mustfix.sarif'
+          # codeql database create used --source-root=sys\, so %SRCROOT% URIs in the raw WHCP
+          # SARIF are relative to sys/. Prefix them with sys/ in a dedicated upload copy so GitHub
+          # Code Scanning resolves repo-root paths while leaving the raw DVL artifact untouched.
+          $py = @'
+          import json
+          import sys
+
+          src_path, dst_path = sys.argv[1], sys.argv[2]
+          with open(src_path, encoding='utf-8') as f:
+              sarif = json.load(f)
+
+          def normalize_srcroot(node):
+              if isinstance(node, dict):
+                  if node.get('uriBaseId') == '%SRCROOT%' and isinstance(node.get('uri'), str):
+                      uri = node['uri']
+                      if uri and not uri.startswith(('sys/', '../', '/', 'file:', 'http:', 'https:')):
+                          node['uri'] = 'sys/' + uri
+                  for val in node.values():
+                      normalize_srcroot(val)
+              elif isinstance(node, list):
+                  for item in node:
+                      normalize_srcroot(item)
+
+          normalize_srcroot(sarif)
+          with open(dst_path, 'w', encoding='utf-8') as f:
+              json.dump(sarif, f)
+          '@
+          $py | & python - $src $dst
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+            throw "Failed to normalize SARIF paths for GitHub Code Scanning (exit $LASTEXITCODE)"
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'ready=true'
+
+      - name: Upload WHCP must-fix SARIF to GitHub Code Scanning
+        if: always() && steps.prepare-sarif.outputs.ready == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif-upload/dokan3-mustfix.sarif
+          category: dokan3-whcp-mustfix
+          wait-for-processing: true
+
+      - name: Enforce zero WHCP must-fix findings
+        if: steps.codeql.outputs.mustfix_count != '0'
+        shell: powershell
+        run: |
+          throw "WHCP CodeQL mustfix.qls reported $($env:MUSTFIX_COUNT) blocking finding(s). Download the 'codeql-driver-whcp-sarif' artifact for full SARIF details."
+        env:
+          MUSTFIX_COUNT: ${{ steps.codeql.outputs.mustfix_count }}
+
+  codeql-driver-gate:
+    name: CodeQL Driver (WHCP)
+    needs: [changes, analyze]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate WHCP CodeQL driver gate
+        env:
+          DRIVER_CHANGED: ${{ needs.changes.outputs.driver }}
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_ANALYZE: ${{ needs.analyze.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::changes job did not succeed ($RES_CHANGES)"
+            exit 1
+          fi
+          if [[ "$DRIVER_CHANGED" != "true" ]]; then
+            echo "No kernel driver inputs changed: WHCP CodeQL analysis skipped."
+            exit 0
+          fi
+          if [[ "$RES_ANALYZE" != "success" ]]; then
+            echo "::error::WHCP CodeQL driver analysis did not succeed ($RES_ANALYZE)"
+            exit 1
+          fi
+          echo "WHCP CodeQL driver analysis passed with zero must-fix findings."
