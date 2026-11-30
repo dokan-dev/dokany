@@ -86,16 +86,17 @@ real-OS VM testing architecture.
 - In CI, pull requests are analyzed by SonarCloud, CodeQL, Codacy, and MSVC
   `/W4` alongside `Clang-Format`.
 
-### Win32 Booleans & Control Flow
+### Win32 / WDK Booleans & Control Flow
 
-- Use **`BOOL`** (`TRUE`/`FALSE`) in C and **`bool`** (`true`/`false`) in C++
-  for local boolean flags and helpers.
-- Reserve **`BOOLEAN`** strictly for `[MS-FSCC]`/WDK wire structures and native
-  NT API signatures (`NtQueryDirectoryFile`, `FILE_DISPOSITION_INFORMATION`,
-  etc.).
+- Use **`BOOL`** (`TRUE`/`FALSE`) in user-mode Win32 C (`dokan/`,
+  `samples/dokan_mirror/`, `dokan_control/`, `dokan_np/`) and **`bool`**
+  (`true`/`false`) in C++ for local boolean flags and helpers.
+- Use **`BOOLEAN`** for kernel-mode WDK C (`sys/`), `[MS-FSCC]`/WDK wire
+  structures, and native NT API signatures (`NtQueryDirectoryFile`,
+  `FILE_DISPOSITION_INFORMATION`, etc.).
 - **No boolean-ternary noise:** write `BOOL ok = (flags & BIT) != 0;` rather
   than `(flags & BIT) != 0 ? TRUE : FALSE` (or `(BOOLEAN)(cond)` when assigning
-  a `BOOLEAN` wire field).
+  a `BOOLEAN`).
 - **Single-line value ternaries only:** use `cond ? a : b` strictly for short
   value selection on a single line; use `if`/`else` for branching logic or
   multi-line expressions.
