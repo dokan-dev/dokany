@@ -170,7 +170,7 @@ NTSTATUS MirrorQueryFileIdentity(_In_ HANDLE Handle,
 }
 
 NTSTATUS MirrorQueryGrantedAccess(_In_ HANDLE Handle,
-                                  _Out_ ACCESS_MASK* OutGrantedAccess) {
+                                  _Out_ ACCESS_MASK *OutGrantedAccess) {
   *OutGrantedAccess = 0;
   IO_STATUS_BLOCK iosb;
   MIRROR_NT_FILE_ACCESS_INFORMATION accessInfo;
@@ -189,7 +189,7 @@ NTSTATUS MirrorQueryGrantedAccess(_In_ HANDLE Handle,
 }
 
 BOOL MirrorVerifyFileIdentity(
-    _In_ HANDLE Handle, _In_ const MIRROR_NT_FILE_ID_INFORMATION* Expected) {
+    _In_ HANDLE Handle, _In_ const MIRROR_NT_FILE_ID_INFORMATION *Expected) {
   MIRROR_NT_FILE_ID_INFORMATION actual;
   if (!NT_SUCCESS(MirrorQueryFileIdentity(Handle, &actual))) {
     return FALSE;
@@ -201,7 +201,7 @@ BOOL MirrorVerifyFileIdentity(
 
 NTSTATUS MirrorOpenScopedBackupReadHandle(
     _In_ LPCWSTR FileName,
-    _In_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _In_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
     _Out_ PHANDLE OutHandle) {
   *OutHandle = INVALID_HANDLE_VALUE;
 

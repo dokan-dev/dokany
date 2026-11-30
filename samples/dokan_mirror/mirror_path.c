@@ -75,7 +75,7 @@ static BOOL MirrorValidateUncBody(_In_ LPCWSTR Body) {
   if (Body == NULL || Body[0] == L'\0' || Body[0] == L'\\') {
     return FALSE;
   }
-  const WCHAR* slash = wcschr(Body, L'\\');
+  const WCHAR *slash = wcschr(Body, L'\\');
   if (slash == NULL || slash == Body || slash[1] == L'\0' ||
       slash[1] == L'\\') {
     return FALSE;
@@ -91,8 +91,8 @@ static BOOL MirrorValidateUncBody(_In_ LPCWSTR Body) {
 // strips any trailing backslashes so joining L"\\" never creates "\\\\".
 static BOOL MirrorCopyAndTrimPrefixBody(_In_ LPCWSTR Src,
                                         _In_ size_t PrefixChars,
-                                        _Out_ PWCHAR* OutBuf,
-                                        _Out_ size_t* OutLen) {
+                                        _Out_ PWCHAR *OutBuf,
+                                        _Out_ size_t *OutLen) {
   *OutBuf = NULL;
   *OutLen = 0;
 
@@ -125,9 +125,9 @@ static BOOL MirrorCopyAndTrimPrefixBody(_In_ LPCWSTR Src,
 }
 
 static BOOL MirrorResolveRootBody(_In_ LPCWSTR RawRoot,
-                                  _Out_ PWCHAR* OutWorkBuf,
-                                  _Out_ LPCWSTR* OutBody,
-                                  _Out_ size_t* OutBodyLen,
+                                  _Out_ PWCHAR *OutWorkBuf,
+                                  _Out_ LPCWSTR *OutBody,
+                                  _Out_ size_t *OutBodyLen,
                                   _Out_ PBOOL OutIsUnc) {
   *OutWorkBuf = NULL;
   *OutBody = NULL;
@@ -427,10 +427,10 @@ VOID MirrorFreeNameBuffer(_Inout_ PMIRROR_NAME_BUFFER NameBuf) {
   NameBuf->HeapCap = 0;
 }
 
-NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR* Src,
+NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR *Src,
                                _In_ ULONG ByteLength,
                                _Inout_ PMIRROR_NAME_BUFFER NameBuf,
-                               _Out_ LPCWSTR* OutName) {
+                               _Out_ LPCWSTR *OutName) {
   *OutName = NULL;
   if (ByteLength == 0 || (ByteLength & (sizeof(WCHAR) - 1)) != 0) {
     return STATUS_INVALID_PARAMETER;
@@ -464,11 +464,11 @@ NTSTATUS MirrorCopyCountedName(_In_reads_bytes_(ByteLength) const WCHAR* Src,
   return STATUS_SUCCESS;
 }
 
-VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t* BaseLenChars,
-                             _Out_ LPCWSTR* StreamSuffix) {
-  const WCHAR* lastSep = wcsrchr(Path, L'\\');
-  const WCHAR* compStart = (lastSep != NULL) ? (lastSep + 1) : Path;
-  const WCHAR* colon = wcschr(compStart, L':');
+VOID MirrorSplitStreamSuffix(_In_ LPCWSTR Path, _Out_ size_t *BaseLenChars,
+                             _Out_ LPCWSTR *StreamSuffix) {
+  const WCHAR *lastSep = wcsrchr(Path, L'\\');
+  const WCHAR *compStart = (lastSep != NULL) ? (lastSep + 1) : Path;
+  const WCHAR *colon = wcschr(compStart, L':');
   if (colon != NULL) {
     *BaseLenChars = (size_t)(colon - Path);
     *StreamSuffix = colon;
@@ -500,10 +500,10 @@ BOOL MirrorGetVolumeRoot(_Out_writes_(CapChars) PWCHAR OutRoot,
   }
 
   if (gRootDisplay[0] == L'\\' && gRootDisplay[1] == L'\\') {
-    const WCHAR* server = gRootDisplay + 2;
-    const WCHAR* shareSep = wcschr(server, L'\\');
+    const WCHAR *server = gRootDisplay + 2;
+    const WCHAR *shareSep = wcschr(server, L'\\');
     if (shareSep != NULL && shareSep[1] != L'\0') {
-      const WCHAR* shareEnd = wcschr(shareSep + 1, L'\\');
+      const WCHAR *shareEnd = wcschr(shareSep + 1, L'\\');
       size_t rootLen = wcslen(gRootDisplay);
       if (shareEnd != NULL) {
         rootLen = (size_t)(shareEnd - gRootDisplay);

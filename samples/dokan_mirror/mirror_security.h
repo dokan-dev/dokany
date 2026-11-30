@@ -93,12 +93,12 @@ NTSTATUS MirrorQueryFileIdentity(_In_ HANDLE Handle,
 // Queries the actual NTFS-granted access mask on Handle via
 // FileAccessInformation (class 8).
 NTSTATUS MirrorQueryGrantedAccess(_In_ HANDLE Handle,
-                                  _Out_ ACCESS_MASK* OutGrantedAccess);
+                                  _Out_ ACCESS_MASK *OutGrantedAccess);
 
 // Returns TRUE iff Handle resolves to the exact same (VolumeSerialNumber,
 // 128-bit FileId) backing object as Expected.
 BOOL MirrorVerifyFileIdentity(
-    _In_ HANDLE Handle, _In_ const MIRROR_NT_FILE_ID_INFORMATION* Expected);
+    _In_ HANDLE Handle, _In_ const MIRROR_NT_FILE_ID_INFORMATION *Expected);
 
 // Opens a transient verbatim read handle under a scoped thread impersonation
 // token with SE_BACKUP_NAME enabled and SecurityIdentification QoS (strictly
@@ -107,7 +107,7 @@ BOOL MirrorVerifyFileIdentity(
 // FileIdInformation equality against ExpectedIdentity before returning.
 NTSTATUS MirrorOpenScopedBackupReadHandle(
     _In_ LPCWSTR FileName,
-    _In_ const MIRROR_NT_FILE_ID_INFORMATION* ExpectedIdentity,
+    _In_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
     _Out_ PHANDLE OutHandle);
 
 #endif  // MIRROR_SECURITY_H_
