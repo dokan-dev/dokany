@@ -64,8 +64,8 @@ real-OS VM testing architecture.
 
 ### Formatting (`.clang-format`)
 
-- Formatting follows **`BasedOnStyle: Google`** with **`ColumnLimit: 80`** and
-  **`SortIncludes: Never`**.
+- Formatting follows **`BasedOnStyle: Google`** with **`ColumnLimit: 80`**,
+  **`PointerAlignment: Right`**, and **`SortIncludes: Never`**.
 - **Never reorder Windows or WDK `#include` blocks.** Headers such as
   `<windows.h>`, `<ntifs.h>`, `<winternl.h>`, `<sddl.h>`, `<dbt.h>`, and
   `<dokan/dokan.h>` have strict inclusion-order dependencies; `SortIncludes:
