@@ -33,7 +33,7 @@ Dokan integration plumbing from the in-memory storage engine:
 | `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, timestamps, security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context. |
 | `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
 | `filenodes_create.cpp` | `fs_filenodes::open_or_create` path resolution, create/open disposition and read-only enforcement, share-access acquisition, and new file/directory/ADS creation. |
-| `filenodes_move.cpp` | `fs_filenodes::move`, node moves (preserving alternate streams and `FileIndex`), and named-stream renames. |
+| `filenodes_move.cpp` | `fs_filenodes::move`: node rename and stream rename state machines (see [Rename Semantics](#rename-semantics-movefile)). |
 
 Include hierarchy (strictly acyclic):
 
@@ -120,6 +120,58 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   The sample sources compile strictly against the public `<dokan/dokan.h>`
   header, standard Win32/C++17 headers, and `spdlog`, without internal headers
   (`dokan/fileinfo.h`, `sys/public.h`), `<winternl.h>`, or `ntdll.lib`.
+
+## Rename Semantics (`MoveFile`)
+
+`fs_filenodes::move` follows the non-POSIX rename rules of `[MS-FSA]`
+2.1.5.15.12. A target with stream syntax (`:new`, `::$DATA`, or a full path
+such as `\dir\file:new`, which is how `dokan3.sys` expands stream-only targets)
+renames a stream of the open file; any other target moves the whole `filenode`,
+keeping its `FileIndex` and alternate streams. Path lookups honor `/b` and the
+`SL_CASE_SENSITIVE` flag of the open: `DokanFileInfo->CaseSensitive` is only
+populated during `ZwCreateFile`, so `open_handle` captures it at open time.
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` is not honored, and
+`FILE_RENAME_POSIX_SEMANTICS` fails with `STATUS_NOT_SUPPORTED` because the
+volume does not advertise `FILE_SUPPORTS_POSIX_UNLINK_RENAME` (`[MS-FSCC]`
+2.4.43). Path and stream syntax errors (`STATUS_OBJECT_NAME_INVALID`, or
+`STATUS_ACCESS_DENIED` for internal NTFS attribute types) are rejected first;
+the remaining checks apply in table order.
+
+Node renames:
+
+| Condition | NTSTATUS | Rationale |
+| :--- | :--- | :--- |
+| The handle is open on a named stream | `STATUS_INVALID_PARAMETER` | A named-stream open can only rename streams. |
+| The source is delete-pending or unlinked, or the target is the volume root | `STATUS_ACCESS_DENIED` | |
+| A parent directory of the target does not exist | `STATUS_OBJECT_PATH_NOT_FOUND` | |
+| A directory is renamed into itself | `STATUS_INVALID_PARAMETER` | `[MS-FSA]` 2.1.5.15.12. |
+| A directory is moved beneath one of its descendants | `STATUS_ACCESS_DENIED` | Keeps the tree acyclic. Through Dokan the target parent is an open descendant, which is how NTFS arrives at the same status. |
+| The target parent directory is delete-pending | `STATUS_DELETE_PENDING` | Prevents moving an entry into a directory queued for deletion. |
+| A case-sensitive open targets a name that differs from an existing sibling only in case (case-insensitive mount) | `STATUS_OBJECT_NAME_COLLISION` | The `$UpCase`-keyed children map can hold only one of the two names. |
+| The target is the source itself | `STATUS_SUCCESS` | Same name: no-op, even without `FILE_RENAME_REPLACE_IF_EXISTS`. Case-only change: the stored name is updated in place, unless the source is a directory with open descendants (`STATUS_ACCESS_DENIED`). |
+| The source is a directory with open descendants | `STATUS_ACCESS_DENIED` | Opens of the directory itself are allowed. |
+| The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
+| The target is a directory, or is open, delete-pending, or read-only | `STATUS_ACCESS_DENIED` | Only a closed, writable regular file can be replaced, by a file or a directory. |
+
+Stream renames:
+
+| Condition | NTSTATUS | Rationale |
+| :--- | :--- | :--- |
+| The handle is open on a directory itself, or the target is `::$DATA` on a directory or an `$INDEX_ALLOCATION` stream | `STATUS_INVALID_PARAMETER` | A directory has no unnamed data stream (`[MS-FSA]` 2.1.5.15.12.1). |
+| A full target path names another file or no file | `STATUS_INVALID_PARAMETER` | A stream rename stays within its file. |
+| The file or the source stream is delete-pending | `STATUS_ACCESS_DENIED` | |
+| The target is the source stream, in any case | `STATUS_SUCCESS` | No-op that keeps the stored stream name. |
+| The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
+| The target stream is open or delete-pending | `STATUS_ACCESS_DENIED` | |
+| The target stream is not empty | `STATUS_INVALID_PARAMETER` | Only an empty stream can be replaced. |
+
+A stream rename moves the `file_stream` object itself to its new key in
+`filenode::streams`, just as `[MS-FSA]` 2.1.5.15.12.1 (Algorithm for Performing
+Stream Rename) updates `Open.Stream` to the renamed stream. Every open of the
+stream, with its share reservations, delete disposition, and memory-mapped
+views, therefore follows the rename. Renaming `::$DATA` to a named stream leaves
+a new empty `::$DATA` stream behind, and renaming a named stream onto an empty
+`::$DATA` stream makes it the file's unnamed stream.
 
 ## Building & Running
 

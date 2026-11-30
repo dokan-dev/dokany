@@ -233,8 +233,7 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
     return STATUS_INVALID_HANDLE;
   }
 
-  handle->node->fill_file_information(handle->is_named_stream, *handle->stream,
-                                      buffer);
+  handle->node->fill_file_information(*handle->stream, buffer);
   spdlog::info(L"GetFileInformation: {} Attrs={:#x} Size={} Alloc={}",
                file_name, buffer->FileAttributes, buffer->EndOfFile.QuadPart,
                buffer->AllocationSize.QuadPart);
@@ -302,6 +301,10 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
   return handle->node->set_basic_information(*basic_info);
 }
 
+// SetFileDisposition contract: marks or clears delete_pending on the pinned
+// directory, base file, or named stream (honoring FILE_DISPOSITION_DELETE and
+// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE); actual unlinking runs in Cleanup
+// when the last handle closes.
 static NTSTATUS DOKAN_CALLBACK
 memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
                          PDOKAN_FILE_INFO dokan_file_info) {
@@ -315,6 +318,14 @@ memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
                              disposition_flags);
 }
 
+// MoveFile contract: moves or renames the open handle in Context (file_name is
+// logged only). dokan3.sys expands stream-only ":name" targets against the
+// source path (for example "\dir\file:name"), so both bare ':' and full-path
+// stream targets rename a stream of the open file while other targets move the
+// filenode. DokanFileInfo->CaseSensitive is only populated during ZwCreateFile
+// and is captured on open_handle. Honors FILE_RENAME_REPLACE_IF_EXISTS, rejects
+// FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED, and defers
+// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE.
 static NTSTATUS DOKAN_CALLBACK
 memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
                PDOKAN_FILE_INFO dokan_file_info) {
