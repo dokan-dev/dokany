@@ -8,15 +8,7 @@ on:
   push:
     branches:
       - master
-    paths-ignore:
-      - 'README.md'
-      - 'documentations/**'
   pull_request:
-    # Safe while no Build and Test job is a required status check in the master ruleset;
-    # if one becomes required later, remove paths-ignore here so docs-only PRs can merge.
-    paths-ignore:
-      - 'README.md'
-      - 'documentations/**'
   schedule:
     # Keep cached VM images warm on master (Actions evicts caches after 7 days without access).
     - cron: '0 5 */5 * *'
@@ -45,7 +37,7 @@ permissions: {}
 
 concurrency:
   group: build-and-test-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   # Added to version.xml BuildVersion (1000) + GITHUB_RUN_NUMBER -> 3.0.0.2001+, continuing after
@@ -53,18 +45,111 @@ env:
   BUILD_NUMBER_OFFSET: 1000
 
 jobs:
+  changes:
+    name: Detect code changes
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files=""
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only HEAD^1 HEAD)"
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              changed_files="$(git diff --name-only "$BEFORE_SHA" HEAD)"
+            fi
+          fi
+
+          code=$(CHANGED_FILES="$changed_files" python3 - <<'CHANGES_PY'
+          import fnmatch
+          import os
+
+          # Non-code paths that do not affect builds or VM tests.
+          # CHANGELOG.md is intentionally NOT ignored (parsed by SetAssemblyVersion).
+          NON_CODE_PATTERNS = (
+              'README.md',
+              '*/README.md',
+              'CONTRIBUTING.md',
+              'SECURITY.md',
+              'scripts/ci/README.md',
+              '.clang-format',
+              '.clang-tidy',
+              '.github/PULL_REQUEST_TEMPLATE.md',
+              '.github/dependabot.yml',
+              '.github/workflows/docs.yml',
+              '.github/workflows/clang-format.yml',
+              '.github/workflows/sonarcloud.yml',
+              '.github/workflows/fstest-ntfs.yml',
+              '.github/workflows/codeql-driver.yml',
+          )
+
+          def is_non_code(path: str) -> bool:
+              p = path.strip().replace('\\', '/')
+              if not p:
+                  return True
+              lower = p.lower()
+              if lower.startswith('license') and lower.endswith('.txt') and '/' not in lower:
+                  return True
+              if p == 'README.md' or p.endswith('/README.md'):
+                  return True
+              if p.startswith('documentations/') or p.startswith('.github/ISSUE_TEMPLATE/'):
+                  return True
+              if p.startswith('tests/fstest/') and lower.endswith('.md'):
+                  return True
+              return any(fnmatch.fnmatch(p, pat) for pat in NON_CODE_PATTERNS)
+
+          files = [line.strip() for line in os.environ.get('CHANGED_FILES', '').splitlines() if line.strip()]
+          # Fail-open when diff is empty/unavailable so code changes are never skipped.
+          code_changed = (len(files) == 0) or any(not is_non_code(f) for f in files)
+          print('true' if code_changed else 'false')
+          CHANGES_PY
+          )
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "Detected code changes: ${code}"
+          if [[ -n "$changed_files" ]]; then
+            echo "Changed files:"
+            printf '%s\n' "$changed_files"
+          fi
+
   validate-ci:
     name: Validate CI scripts
-    if: github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Lint CI shell scripts with shellcheck
+        run: shellcheck scripts/ci/test_ci_scripts.sh scripts/ci/vm/*.sh
 
       - name: Run CI script unit tests
         run: ./scripts/ci/test_ci_scripts.sh
@@ -91,7 +176,8 @@ jobs:
 
   build:
     name: Build, sign and package
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule'
     permissions:
       contents: read
     runs-on: windows-2025-vs2026
@@ -100,14 +186,14 @@ jobs:
       ARTIFACT_PREFIX: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
           persist-credentials: false
 
       - name: Restore WDK NuGet packages cache
         id: wdk-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: packages
           key: wdk-nuget-${{ hashFiles('sys/packages.config') }}
@@ -127,7 +213,7 @@ jobs:
 
       - name: Save WDK NuGet packages cache
         if: github.event_name != 'pull_request' && steps.wdk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: packages
           key: ${{ steps.wdk-cache.outputs.cache-primary-key }}
@@ -149,7 +235,7 @@ jobs:
 
       - name: Restore WiX NuGet packages cache
         id: wix-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.nuget/packages
@@ -158,7 +244,7 @@ jobs:
 
       - name: Restore Cygwin installed toolchain cache
         id: cygwin-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/cygwin-installed
           key: cygwin-installed-${{ steps.toolchain-keys.outputs.week }}
@@ -183,14 +269,14 @@ jobs:
 
       - name: Save Cygwin installed toolchain cache
         if: github.event_name != 'pull_request' && steps.cygwin-cache.outputs.cache-hit != 'true' && steps.install-cygwin.outputs.archive_ready == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/cygwin-installed
           key: ${{ steps.cygwin-cache.outputs.cache-primary-key }}
 
       - name: Restore MSYS2 toolchains cache
         id: msys2-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             C:\msys64\mingw32
@@ -225,7 +311,7 @@ jobs:
 
       - name: Save MSYS2 toolchains cache
         if: github.event_name != 'pull_request' && steps.msys2-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             C:\msys64\mingw32
@@ -247,7 +333,7 @@ jobs:
 
       - name: Save WiX NuGet packages cache
         if: github.event_name != 'pull_request' && steps.wix-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.nuget/packages
@@ -255,14 +341,14 @@ jobs:
           key: ${{ steps.wix-cache.outputs.cache-primary-key }}
 
       - name: Upload VM test payload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dokan-test-payload
           path: ci-payload/
           retention-days: 7
 
       - name: Upload Dokan installer
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
           path: ci-release/${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
@@ -270,7 +356,7 @@ jobs:
           retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
 
       - name: Upload Dokan binary archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
           path: ci-release/${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
@@ -279,7 +365,8 @@ jobs:
 
   build-test-tools:
     name: Build test tools
-    if: github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
     permissions:
       contents: read
     runs-on: windows-2025-vs2026
@@ -288,7 +375,7 @@ jobs:
       ARTIFACT_PREFIX: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -301,7 +388,7 @@ jobs:
 
       - name: Restore prebuilt test tools cache
         id: tools-bin-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-tools-bin
           key: fstest-tools-bin-${{ steps.runner-image.outputs.version }}-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
@@ -309,7 +396,7 @@ jobs:
       - name: Restore dokan_fstest dependencies cache
         if: steps.tools-bin-cache.outputs.cache-hit != 'true'
         id: fstest-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
@@ -335,27 +422,27 @@ jobs:
 
       - name: Save prebuilt test tools cache
         if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-tools-bin
           key: ${{ steps.tools-bin-cache.outputs.cache-primary-key }}
 
       - name: Save dokan_fstest dependencies cache
         if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' && steps.fstest-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: ${{ steps.fstest-cache.outputs.cache-primary-key }}
 
       - name: Upload test tools for the VMs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dokan-test-tools
           path: ci-test-tools/
           retention-days: 7
 
       - name: Upload dokan-fstest release artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.ARTIFACT_PREFIX }}dokan-fstest-${{ steps.build.outputs.version }}.zip
           path: ci-release-fstest/${{ env.ARTIFACT_PREFIX }}dokan-fstest-${{ steps.build.outputs.version }}.zip
@@ -364,6 +451,8 @@ jobs:
 
   vm-image:
     name: Prepare VM image (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -374,7 +463,7 @@ jobs:
         os: ${{ fromJSON((inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || (inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || '["server2016","server2019","server2022","server2025"]') }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -388,7 +477,7 @@ jobs:
 
       - name: Check / keep alive cached image
         id: image-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vm-image
           key: ${{ steps.image-key.outputs.key }}
@@ -406,7 +495,7 @@ jobs:
 
       - name: Upload provisioning diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vm-image-diagnostics-${{ matrix.os }}
           path: |
@@ -417,15 +506,15 @@ jobs:
 
       - name: Save image to cache
         if: steps.image-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vm-image
           key: ${{ steps.image-key.outputs.key }}
 
   vm-test:
     name: Test (${{ matrix.os }}, ${{ matrix.shard }})
-    needs: [vm-image, build, build-test-tools]
-    if: always() && !cancelled() && github.event_name != 'schedule' && needs.build.result == 'success' && needs.build-test-tools.result == 'success' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    needs: [changes, vm-image, build, build-test-tools]
+    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && needs.build.result == 'success' && needs.build-test-tools.result == 'success' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -437,7 +526,7 @@ jobs:
         shard: [shard1, shard2]
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -453,20 +542,20 @@ jobs:
         uses: ./.github/actions/setup-qemu-kvm
 
       - name: Restore VM image
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vm-image
           key: ${{ steps.image-key.outputs.key }}
           fail-on-cache-miss: true
 
       - name: Download Dokan test payload
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: dokan-test-payload
           path: ${{ runner.temp }}/payload
 
       - name: Download test tools
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: dokan-test-tools
           path: ${{ runner.temp }}/payload
@@ -488,7 +577,7 @@ jobs:
 
       - name: Upload test logs and scorecards
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vm-logs-${{ matrix.os }}-${{ matrix.shard }}
           path: |
@@ -512,7 +601,7 @@ jobs:
 
       - name: Upload crash dump
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crash-dump-${{ matrix.os }}-${{ matrix.shard }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/crash-upload/
@@ -521,15 +610,15 @@ jobs:
 
   crash-selftest:
     name: Crash-capture self-test (server2022)
-    needs: [vm-image, build]
-    if: inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang'
+    needs: [changes, vm-image, build]
+    if: needs.changes.outputs.code == 'true' && (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang')
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -543,14 +632,14 @@ jobs:
         uses: ./.github/actions/setup-qemu-kvm
 
       - name: Restore VM image
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vm-image
           key: ${{ steps.image-key.outputs.key }}
           fail-on-cache-miss: true
 
       - name: Download Dokan test payload
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: dokan-test-payload
           path: ${{ runner.temp }}/payload
@@ -580,7 +669,7 @@ jobs:
 
       - name: Upload crash dump
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crash-dump-selftest-${{ inputs.crash_selftest }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/crash-upload/
@@ -620,18 +709,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Download symbols (dokan3.sys, dokan3.pdb)
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: dokan-test-payload
           path: ${{ runner.temp }}/payload
 
       - name: Download crash dumps
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: crash-dump-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/crash-dumps
@@ -651,9 +740,92 @@ jobs:
 
       - name: Upload crash analysis reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crash-analysis
           path: ${{ runner.temp }}/crash-analysis/
           if-no-files-found: ignore
           retention-days: 14
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - validate-ci
+      - build
+      - build-test-tools
+      - vm-image
+      - vm-test
+      - crash-selftest
+      - find-crash-dumps
+      - analyze-crash-dumps
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate CI results
+        env:
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          CRASH_SELFTEST: ${{ inputs.crash_selftest || 'none' }}
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_VALIDATE: ${{ needs.validate-ci.result }}
+          RES_BUILD: ${{ needs.build.result }}
+          RES_TOOLS: ${{ needs.build-test-tools.result }}
+          RES_VM_IMAGE: ${{ needs.vm-image.result }}
+          RES_VM_TEST: ${{ needs.vm-test.result }}
+          RES_CRASH_SELFTEST: ${{ needs.crash-selftest.result }}
+          RES_FIND_DUMPS: ${{ needs.find-crash-dumps.result }}
+          RES_ANALYZE_DUMPS: ${{ needs.analyze-crash-dumps.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::changes job did not succeed ($RES_CHANGES)"
+            exit 1
+          fi
+          if [[ "$CODE_CHANGED" != "true" ]]; then
+            echo "Non-code/docs-only change: build and VM test jobs skipped."
+            exit 0
+          fi
+
+          for pair in \
+            "validate-ci:${RES_VALIDATE}" \
+            "build:${RES_BUILD}" \
+            "build-test-tools:${RES_TOOLS}" \
+            "vm-image:${RES_VM_IMAGE}" \
+            "vm-test:${RES_VM_TEST}" \
+            "crash-selftest:${RES_CRASH_SELFTEST}" \
+            "find-crash-dumps:${RES_FIND_DUMPS}" \
+            "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              echo "::error::Job '${name}' ended with status '${res}'"
+              exit 1
+            fi
+          done
+
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            if [[ "$RES_VM_IMAGE" != "success" ]]; then
+              echo "::error::Scheduled vm-image keep-alive did not succeed ($RES_VM_IMAGE)"
+              exit 1
+            fi
+          elif [[ "$CRASH_SELFTEST" == "bugcheck" || "$CRASH_SELFTEST" == "hang" ]]; then
+            for pair in "build:${RES_BUILD}" "vm-image:${RES_VM_IMAGE}" "crash-selftest:${RES_CRASH_SELFTEST}" "find-crash-dumps:${RES_FIND_DUMPS}" "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"; do
+              name="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "$res" != "success" ]]; then
+                echo "::error::Required crash-selftest job '${name}' did not succeed (${res})"
+                exit 1
+              fi
+            done
+          else
+            for pair in "validate-ci:${RES_VALIDATE}" "build:${RES_BUILD}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
+              name="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "$res" != "success" ]]; then
+                echo "::error::Required CI job '${name}' did not succeed (${res})"
+                exit 1
+              fi
+            done
+          fi
+          echo "All required Build and Test jobs succeeded."

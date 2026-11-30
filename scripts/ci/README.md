@@ -2,9 +2,11 @@
 
 Dokan's CI is the GitHub Actions workflow
 [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml) ("Build and Test").
-It runs on pull requests (ignoring `README.md` and `documentations/**`), on pushes to `master`, on a 5-day `schedule:` keep-alive on `master`
+It runs on pull requests, on pushes to `master`, on a 5-day `schedule:` keep-alive on `master`
 (which restores cached VM images to prevent 7-day inactivity eviction without running tests), and on
-demand (`workflow_dispatch`, with optional `os` and `crash_selftest` inputs). A companion workflow,
+demand (`workflow_dispatch`, with optional `os` and `crash_selftest` inputs). An in-workflow `changes`
+job classifies modified paths so docs/non-code-only changes skip builds and VM tests while the final
+`CI Gate` (`ci-gate`) aggregator job still reports a clean green check for branch rulesets. A companion workflow,
 [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml), cancels any in-flight `pull_request` runs and deletes
 `refs/pull/<N>/merge` caches as soon as a pull request is closed or merged, and prunes superseded
 `refs/heads/master` caches (keeping the newest per logical family and respecting a 2-hour active-access
