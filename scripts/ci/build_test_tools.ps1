@@ -15,6 +15,11 @@ param(
     [string]$OutputDir = 'ci-test-tools',
     [string]$ReleaseDir = 'ci-release-fstest',
     [string]$FsTestDepsCacheDir = '',
+    # Optional directory caching prebuilt dokan_fstest.exe, fsx.exe, and LICENSE-googletest.txt.
+    # Baselines and repo license files are ALWAYS staged fresh from the current checkout.
+    [string]$PrebuiltBinDir = '',
+    [switch]$PrebuiltCacheHit,
+    [switch]$SavePrebuiltBin,
     # Optional filename prefix for the staged release archive (e.g. 'pr-42-' on pull requests).
     [string]$ArtifactPrefix = ''
 )
@@ -68,8 +73,6 @@ Set-Location $repoRoot
 
 . .\scripts\build_helper.ps1
 . .\scripts\fstest_common.ps1
-Add-VisualStudio-Path
-$msbuild = (Get-Command msbuild.exe -CommandType Application | Select-Object -First 1).Source
 
 $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $sevenZip) {
@@ -79,37 +82,102 @@ if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
     throw "7z.exe not found at $sevenZip"
 }
 
-$fstoolsRevision = Get-DokanFsToolsRevision
 $version = (& "$PSScriptRoot\get_version.ps1" -BuildNumber $BuildNumber | Select-Object -First 1).ToString().Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw "Invalid version '$version' returned by get_version.ps1"
 }
 
-# 1. dokan_fstest.exe: static CRT, Server 2016 import gate, self-tests.
-$fsTestArgs = @{ Configuration = 'Release'; VerifyStaticCrt = $true }
-if (-not [string]::IsNullOrWhiteSpace($FsTestDepsCacheDir)) {
-    $fsTestArgs['CacheDir'] = $FsTestDepsCacheDir
-}
-& .\scripts\build_fstest.ps1 @fsTestArgs
-if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-    throw "scripts\build_fstest.ps1 failed with exit code $LASTEXITCODE"
+$prebuiltAbs = if (-not [string]::IsNullOrWhiteSpace($PrebuiltBinDir)) {
+    Resolve-TargetPath -BasePath $repoRoot -Path $PrebuiltBinDir
+} else {
+    ''
 }
 
-# 2. fsx.exe, so the test VMs do not need Visual Studio.
-$fstoolsDir = Join-Path $repoRoot 'build\fstools'
-New-Item -ItemType Directory -Force -Path $fstoolsDir | Out-Null
-Push-Location -LiteralPath $fstoolsDir
-try {
-    if (-not (Test-Path -LiteralPath '.git')) {
-        Exec-External { & git init -q }
+$fsTestExePath = ''
+$fsxExePath = ''
+$gtestLicensePath = ''
+$usedPrebuilt = $false
+
+if ($PrebuiltCacheHit -and -not [string]::IsNullOrWhiteSpace($prebuiltAbs)) {
+    $cachedFsTest = Join-Path $prebuiltAbs 'dokan_fstest.exe'
+    $cachedFsx = Join-Path $prebuiltAbs 'fsx.exe'
+    $cachedGtestLicense = Join-Path $prebuiltAbs 'LICENSE-googletest.txt'
+    if ((Test-Path -LiteralPath $cachedFsTest -PathType Leaf) -and
+        (Test-Path -LiteralPath $cachedFsx -PathType Leaf) -and
+        (Test-Path -LiteralPath $cachedGtestLicense -PathType Leaf)) {
+        try {
+            $listOut = @(Exec-External { & $cachedFsTest --gtest_list_tests })
+            $testCount = @($listOut | Where-Object { $_ -match '^\s+\S' }).Count
+            if ($testCount -le 0) {
+                throw "Cached dokan_fstest.exe listed 0 tests."
+            }
+            Write-Host "Using cached prebuilt test tools from $prebuiltAbs ($testCount fstest tests)."
+            $fsTestExePath = $cachedFsTest
+            $fsxExePath = $cachedFsx
+            $gtestLicensePath = $cachedGtestLicense
+            $usedPrebuilt = $true
+        } catch {
+            Write-Warning "Cached prebuilt test tools failed verification ($($_.Exception.Message)); rebuilding from source."
+        }
+    } else {
+        Write-Warning "Prebuilt cache hit reported, but expected files are missing in $prebuiltAbs; rebuilding from source."
     }
-    Invoke-WithRetry -Description "git fetch fstools $fstoolsRevision" -Action {
-        Exec-External { & git fetch -q --depth 1 https://github.com/Liryna/fstools.git $fstoolsRevision }
+}
+
+if (-not $usedPrebuilt) {
+    Add-VisualStudio-Path
+    $msbuild = (Get-Command msbuild.exe -CommandType Application | Select-Object -First 1).Source
+    $fstoolsRevision = Get-DokanFsToolsRevision
+
+    # 1. dokan_fstest.exe: static CRT, Server 2016 import gate, self-tests, warnings-as-errors.
+    $fsTestArgs = @{
+        Configuration    = 'Release'
+        VerifyStaticCrt  = $true
+        WarningsAsErrors = $true
     }
-    Exec-External { & git checkout -q --detach FETCH_HEAD }
-    Exec-External { & $msbuild '.\winfstest.sln' '/m' '/p:Configuration=Release' '/p:Platform=x64' }
-} finally {
-    Pop-Location
+    if (-not [string]::IsNullOrWhiteSpace($FsTestDepsCacheDir)) {
+        $fsTestArgs['CacheDir'] = $FsTestDepsCacheDir
+    }
+    & .\scripts\build_fstest.ps1 @fsTestArgs
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "scripts\build_fstest.ps1 failed with exit code $LASTEXITCODE"
+    }
+
+    # 2. fsx.exe, so the test VMs do not need Visual Studio.
+    $fstoolsDir = Join-Path $repoRoot 'build\fstools'
+    New-Item -ItemType Directory -Force -Path $fstoolsDir | Out-Null
+    Push-Location -LiteralPath $fstoolsDir
+    try {
+        if (-not (Test-Path -LiteralPath '.git')) {
+            Exec-External { & git init -q }
+        }
+        Invoke-WithRetry -Description "git fetch fstools $fstoolsRevision" -Action {
+            Exec-External { & git fetch -q --depth 1 https://github.com/Liryna/fstools.git $fstoolsRevision }
+        }
+        Exec-External { & git checkout -q --detach FETCH_HEAD }
+        Exec-External { & $msbuild '.\winfstest.sln' '/m' '/p:Configuration=Release' '/p:Platform=x64' }
+    } finally {
+        Pop-Location
+    }
+
+    $fsTestExePath = "$repoRoot\tests\fstest\build\bin\Release\dokan_fstest.exe"
+    $fsxExePath = "$fstoolsDir\src\fsx\fsx.exe"
+    $gtestLicensePath = "$repoRoot\tests\fstest\build\_deps\googletest-src\LICENSE"
+
+    if ($SavePrebuiltBin -and -not [string]::IsNullOrWhiteSpace($prebuiltAbs)) {
+        Remove-Item -LiteralPath $prebuiltAbs -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $prebuiltAbs | Out-Null
+        Copy-Item -LiteralPath $fsTestExePath -Destination (Join-Path $prebuiltAbs 'dokan_fstest.exe')
+        Copy-Item -LiteralPath $fsxExePath -Destination (Join-Path $prebuiltAbs 'fsx.exe')
+        Copy-Item -LiteralPath $gtestLicensePath -Destination (Join-Path $prebuiltAbs 'LICENSE-googletest.txt')
+    }
+}
+
+# Validate current repo baselines against the active dokan_fstest.exe (catches baseline drift
+# even on prebuilt binary cache hits when only tests/fstest/baselines/** changed).
+foreach ($baselineName in @('dokan_memfs.json', 'dokan_mirror.json')) {
+    $baselinePath = Join-Path $repoRoot "tests\fstest\baselines\$baselineName"
+    Exec-External { & $fsTestExePath "--validate-baseline=$baselinePath" }
 }
 
 # 3. Stage the tools and the dokan-fstest release zip (same layout as the former AppVeyor artifact).
@@ -121,12 +189,12 @@ foreach ($dir in @($outputAbs, $releaseAbs)) {
 }
 $fsTestStage = Join-Path $outputAbs 'fstest'
 New-Item -ItemType Directory -Force -Path $fsTestStage | Out-Null
-Copy-Item -LiteralPath "$repoRoot\tests\fstest\build\bin\Release\dokan_fstest.exe" -Destination $fsTestStage
+Copy-Item -LiteralPath $fsTestExePath -Destination "$fsTestStage\dokan_fstest.exe"
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\baselines" -Destination $fsTestStage -Recurse
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE" -Destination "$fsTestStage\LICENSE"
-Copy-Item -LiteralPath "$repoRoot\tests\fstest\build\_deps\googletest-src\LICENSE" -Destination "$fsTestStage\LICENSE-googletest.txt"
+Copy-Item -LiteralPath $gtestLicensePath -Destination "$fsTestStage\LICENSE-googletest.txt"
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE-nlohmann-json.txt" -Destination "$fsTestStage\LICENSE-nlohmann-json.txt"
-Copy-Item -LiteralPath "$fstoolsDir\src\fsx\fsx.exe" -Destination "$outputAbs\fsx.exe"
+Copy-Item -LiteralPath $fsxExePath -Destination "$outputAbs\fsx.exe"
 
 $releaseZip = Join-Path $releaseAbs "${ArtifactPrefix}dokan-fstest-$version.zip"
 Exec-External { & $sevenZip a -tzip $releaseZip "$fsTestStage\*" | Out-Null }

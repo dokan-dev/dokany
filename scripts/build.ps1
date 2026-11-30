@@ -23,7 +23,7 @@ if ($BuildPart -contains 'win') {
 	foreach ($Configuration in $Configurations) {
 		foreach ($Platform in $Platforms) {
 			Write-Host Build dokan $Configuration $Platform ...
-			Exec-External { buildWrapper .\dokan.sln /p:Configuration=$Configuration /p:Platform=$Platform /t:Build }
+			Exec-External { buildWrapper .\dokan.sln /m /p:Configuration=$Configuration /p:Platform=$Platform /t:Build }
 			Write-Host Build dokan $Configuration $Platform done !
 		}
 	}
