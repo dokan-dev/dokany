@@ -36,7 +36,8 @@ THE SOFTWARE.
  * built standalone outside the Dokan repository without internal Dokan headers.
  * Because <winternl.h> omits several [MS-FSCC] file information wire structs
  * and ntdll.lib prototypes, this header declares the minimal subset needed by
- * the NTFS backend with compile-time C_ASSERT layout checks.
+ * the NTFS backend with compile-time C_ASSERT layout checks, along with the
+ * inline MirrorNtQueryInformationFile / MirrorNtSetInformationFile wrappers.
  *
  * Developers implementing a non-NTFS backend (database, cloud store, archive)
  * do not need this header, mirror_path.*, mirror_security.*, or mirror_io.*;
@@ -318,5 +319,25 @@ NTSTATUS NTAPI NtQuerySecurityObject(
 NTSTATUS NTAPI NtSetSecurityObject(
     _In_ HANDLE Handle, _In_ SECURITY_INFORMATION SecurityInformation,
     _In_ PSECURITY_DESCRIPTOR SecurityDescriptor);
+
+// NtQueryInformationFile and NtSetInformationFile do not take a caller Event
+// handle and wait internally in the I/O manager when a driver pends the IRP.
+static __inline NTSTATUS MirrorNtQueryInformationFile(
+    _In_ HANDLE Handle, _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+    _Out_writes_bytes_(Length) PVOID Buffer, _In_ ULONG Length,
+    _In_ ULONG FileInformationClass) {
+  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
+  return NtQueryInformationFile(Handle, IoStatusBlock, Buffer, Length,
+                                (FILE_INFORMATION_CLASS)FileInformationClass);
+}
+
+static __inline NTSTATUS MirrorNtSetInformationFile(
+    _In_ HANDLE Handle, _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+    _In_reads_bytes_(Length) PVOID Buffer, _In_ ULONG Length,
+    _In_ ULONG FileInformationClass) {
+  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
+  return NtSetInformationFile(Handle, IoStatusBlock, Buffer, Length,
+                              (FILE_INFORMATION_CLASS)FileInformationClass);
+}
 
 #endif // MIRROR_NT_H_

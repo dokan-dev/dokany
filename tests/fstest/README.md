@@ -440,12 +440,12 @@ Supported `-ConfigNames` and baseline targets:
 | Harness | Config Name | Mount Arguments | Baseline Target |
 | :--- | :--- | :--- | :--- |
 | `samples/memfs_test.ps1` | `drive` | `/l M` | `memfs_drive` |
-| `samples/mirror_test.ps1` | `drive` | `/l M` | `mirror_drive` |
-| `samples/mirror_test.ps1` | `dirJunction` | `/l C:\DokanMount` | `mirror_junction` |
-| `samples/mirror_test.ps1` | `driveRemovable` | `/l M /m` | `mirror_removable` |
-| `samples/mirror_test.ps1` | `driveMntMgr` | `/l M /o` | `mirror_mntmgr` |
-| `samples/mirror_test.ps1` | `driveRemovableMntMgr` | `/l M /o /m` | `mirror_removable_mntmgr` |
-| `samples/mirror_test.ps1` | `netUnc` | `/l M /n \myfs\dokan` | `mirror_unc` |
+| `samples/mirror_test.ps1` | `drive` | `/l M /p` | `mirror_drive` |
+| `samples/mirror_test.ps1` | `dirJunction` | `/l C:\DokanMount /p` | `mirror_junction` |
+| `samples/mirror_test.ps1` | `driveRemovable` | `/l M /m /p` | `mirror_removable` |
+| `samples/mirror_test.ps1` | `driveMntMgr` | `/l M /o /p` | `mirror_mntmgr` |
+| `samples/mirror_test.ps1` | `driveRemovableMntMgr` | `/l M /o /m /p` | `mirror_removable_mntmgr` |
+| `samples/mirror_test.ps1` | `netUnc` | `/l M /n \myfs\dokan /p` | `mirror_unc` |
 
 <!-- markdownlint-enable MD013 -->
 

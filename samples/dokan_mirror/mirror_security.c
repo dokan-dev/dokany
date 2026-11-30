@@ -101,12 +101,12 @@ ULONG MirrorGetObjectAttributesFlags(void) {
   return objAttrs;
 }
 
-NTSTATUS MirrorNtOpenExistingHandle(_In_ LPCWSTR FileName,
-                                    _In_ ACCESS_MASK DesiredAccess,
-                                    _In_ ULONG ShareAccess,
-                                    _In_ ULONG CreateOptions,
-                                    _In_ BOOL UseIdentificationQos,
-                                    _Out_ PHANDLE OutHandle) {
+NTSTATUS MirrorOpenExistingHandle(_In_ LPCWSTR FileName,
+                                  _In_ ACCESS_MASK DesiredAccess,
+                                  _In_ ULONG ShareAccess,
+                                  _In_ ULONG CreateOptions,
+                                  _In_ BOOL UseIdentificationQos,
+                                  _Out_ PHANDLE OutHandle) {
   *OutHandle = INVALID_HANDLE_VALUE;
 
   MIRROR_NT_PATH ntPath;
@@ -156,10 +156,8 @@ NTSTATUS MirrorQueryFileIdentity(_In_ HANDLE Handle,
                                  _Out_ PMIRROR_NT_FILE_ID_INFORMATION OutId) {
   ZeroMemory(OutId, sizeof(*OutId));
   IO_STATUS_BLOCK iosb;
-  ZeroMemory(&iosb, sizeof(iosb));
-  NTSTATUS status = NtQueryInformationFile(
-      Handle, &iosb, OutId, sizeof(*OutId),
-      (FILE_INFORMATION_CLASS)MIRROR_FILE_ID_INFORMATION);
+  NTSTATUS status = MirrorNtQueryInformationFile(
+      Handle, &iosb, OutId, sizeof(*OutId), MIRROR_FILE_ID_INFORMATION);
   if (!NT_SUCCESS(status)) {
     ZeroMemory(OutId, sizeof(*OutId));
     return status;
@@ -175,12 +173,11 @@ NTSTATUS MirrorQueryGrantedAccess(_In_ HANDLE Handle,
                                   _Out_ ACCESS_MASK* OutGrantedAccess) {
   *OutGrantedAccess = 0;
   IO_STATUS_BLOCK iosb;
-  ZeroMemory(&iosb, sizeof(iosb));
   MIRROR_NT_FILE_ACCESS_INFORMATION accessInfo;
   ZeroMemory(&accessInfo, sizeof(accessInfo));
-  NTSTATUS status = NtQueryInformationFile(
+  NTSTATUS status = MirrorNtQueryInformationFile(
       Handle, &iosb, &accessInfo, sizeof(accessInfo),
-      (FILE_INFORMATION_CLASS)MIRROR_FILE_ACCESS_INFORMATION);
+      MIRROR_FILE_ACCESS_INFORMATION);
   if (!NT_SUCCESS(status)) {
     return status;
   }
@@ -257,7 +254,7 @@ NTSTATUS MirrorOpenScopedBackupReadHandle(
   }
   threadTokenSet = TRUE;
 
-  status = MirrorNtOpenExistingHandle(
+  status = MirrorOpenExistingHandle(
       FileName, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,

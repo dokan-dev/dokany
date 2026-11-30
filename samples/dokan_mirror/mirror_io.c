@@ -31,12 +31,14 @@ THE SOFTWARE.
  *
  * Layer: NTFS backend plumbing.
  *
- * Implements native NT information/directory wrappers, caller-impersonated
- * transient handle opens (with FileIdInformation verification for PagingIo
- * writes, EOF clamps, and execute-only SEC_IMAGE SE_BACKUP_NAME reads),
- * async-safe OVERLAPPED completion across ReadFile / WriteFile / LockFileEx /
- * UnlockFileEx, NoBuffering bounce buffer allocation, and read-only transient
- * directory emptiness probing.
+ * Implements mount-lifetime backend state (MirrorInitIo / MirrorShutdownIo
+ * cached /p root handle), async-safe directory querying
+ * (MirrorQueryDirectoryFile), caller-impersonated transient handle opens (with
+ * FileIdInformation verification for PagingIo writes, EOF clamps, and
+ * execute-only SEC_IMAGE SE_BACKUP_NAME reads), async-safe OVERLAPPED
+ * completion across ReadFile / WriteFile / LockFileEx / UnlockFileEx,
+ * NoBuffering bounce buffer allocation, and read-only transient directory
+ * emptiness probing.
  */
 
 #include "mirror_io.h"
@@ -45,6 +47,35 @@ THE SOFTWARE.
 #include <stdlib.h>
 #include <string.h>
 #include <winbase.h>
+
+#define MIRROR_SHARE_ALL \
+  (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+#define MIRROR_ATTR_OPEN_ACCESS (FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+#define MIRROR_ATTR_OPEN_OPTIONS                           \
+  (FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT | \
+   FILE_SYNCHRONOUS_IO_NONALERT)
+
+static HANDLE gRootDirHandle = INVALID_HANDLE_VALUE;
+
+NTSTATUS MirrorInitIo(void) {
+  if (!g_ImpersonateCallerUser) {
+    return STATUS_SUCCESS;
+  }
+  return MirrorOpenExistingHandle(
+      L"\\", MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
+      FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
+          FILE_SYNCHRONOUS_IO_NONALERT,
+      /*UseIdentificationQos=*/TRUE, &gRootDirHandle);
+}
+
+VOID MirrorShutdownIo(void) {
+  if (MirrorIsValidHandle(gRootDirHandle)) {
+    NtClose(gRootDirHandle);
+    gRootDirHandle = INVALID_HANDLE_VALUE;
+  }
+}
+
+HANDLE MirrorGetRootDirectoryHandle(void) { return gRootDirHandle; }
 
 PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
   if (DokanFileInfo == NULL || DokanFileInfo->Context == 0) {
@@ -119,36 +150,14 @@ NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
   return STATUS_SUCCESS;
 }
 
-// NtQueryInformationFile and NtSetInformationFile do not take a caller Event
-// handle and wait internally in the I/O manager when a driver pends the IRP.
-NTSTATUS MirrorNtQueryInformationFile(_In_ HANDLE Handle,
-                                      _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                      _Out_writes_bytes_(Length) PVOID Buffer,
-                                      _In_ ULONG Length,
-                                      _In_ ULONG FileInformationClass) {
-  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
-  return NtQueryInformationFile(Handle, IoStatusBlock, Buffer, Length,
-                                (FILE_INFORMATION_CLASS)FileInformationClass);
-}
-
-NTSTATUS MirrorNtSetInformationFile(_In_ HANDLE Handle,
-                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                    _In_reads_bytes_(Length) PVOID Buffer,
-                                    _In_ ULONG Length,
-                                    _In_ ULONG FileInformationClass) {
-  ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
-  return NtSetInformationFile(Handle, IoStatusBlock, Buffer, Length,
-                              (FILE_INFORMATION_CLASS)FileInformationClass);
-}
-
-NTSTATUS MirrorNtQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
-                                    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
-                                    _Out_writes_bytes_(Length) PVOID Buffer,
-                                    _In_ ULONG Length,
-                                    _In_ ULONG FileInformationClass,
-                                    _In_ BOOLEAN ReturnSingleEntry,
-                                    _In_opt_ PUNICODE_STRING FileName,
-                                    _In_ BOOLEAN RestartScan) {
+NTSTATUS MirrorQueryDirectoryFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                  _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                                  _Out_writes_bytes_(Length) PVOID Buffer,
+                                  _In_ ULONG Length,
+                                  _In_ ULONG FileInformationClass,
+                                  _In_ BOOLEAN ReturnSingleEntry,
+                                  _In_opt_ PUNICODE_STRING FileName,
+                                  _In_ BOOLEAN RestartScan) {
   ZeroMemory(IoStatusBlock, sizeof(*IoStatusBlock));
   HANDLE event = NULL;
   if (!Synchronous) {
@@ -211,22 +220,32 @@ NTSTATUS MirrorOpenTransientNtHandle(_In_ LPCWSTR FileName,
     return impStatus;
   }
 
-  NTSTATUS status = MirrorNtOpenExistingHandle(
+  NTSTATUS status = MirrorOpenExistingHandle(
       FileName, DesiredAccess, ShareAccess, CreateOptions,
       /*UseIdentificationQos=*/!g_ImpersonateCallerUser, OutHandle);
   MirrorEndImpersonation(&imp);
   return status;
 }
 
+NTSTATUS MirrorOpenAttrHandleInScope(
+    _In_ LPCWSTR FileName, _In_opt_ const MIRROR_IMPERSONATION* Impersonation,
+    _Out_ PHANDLE OutHandle) {
+  *OutHandle = INVALID_HANDLE_VALUE;
+  BOOL active = Impersonation != NULL && Impersonation->Active;
+  if (g_ImpersonateCallerUser && !active) {
+    return STATUS_ACCESS_DENIED;
+  }
+  return MirrorOpenExistingHandle(FileName, MIRROR_ATTR_OPEN_ACCESS,
+                                  MIRROR_SHARE_ALL, MIRROR_ATTR_OPEN_OPTIONS,
+                                  /*UseIdentificationQos=*/!active, OutHandle);
+}
+
 NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
                                        _In_opt_ HANDLE OpenerToken,
                                        _Out_ PHANDLE OutHandle) {
-  return MirrorOpenTransientNtHandle(
-      FileName, OpenerToken, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT |
-          FILE_SYNCHRONOUS_IO_NONALERT,
-      OutHandle);
+  return MirrorOpenTransientNtHandle(FileName, OpenerToken,
+                                     MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
+                                     MIRROR_ATTR_OPEN_OPTIONS, OutHandle);
 }
 
 NTSTATUS MirrorOpenTransientPagingReadHandle(
@@ -242,9 +261,8 @@ NTSTATUS MirrorOpenTransientPagingReadHandle(
   }
 
   HANDLE handle = INVALID_HANDLE_VALUE;
-  NTSTATUS status = MirrorNtOpenExistingHandle(
-      FileName, FILE_READ_DATA | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  NTSTATUS status = MirrorOpenExistingHandle(
+      FileName, FILE_READ_DATA | SYNCHRONIZE, MIRROR_SHARE_ALL,
       FILE_SYNCHRONOUS_IO_NONALERT,
       /*UseIdentificationQos=*/!g_ImpersonateCallerUser, &handle);
   MirrorEndImpersonation(&imp);
@@ -328,9 +346,8 @@ NTSTATUS MirrorQueryBasicInfoVerified(
                         (OpenReparseOption & FILE_OPEN_REPARSE_POINT);
   HANDLE transient = INVALID_HANDLE_VALUE;
   status = MirrorOpenTransientNtHandle(
-      FileName, OpenerToken, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, createOptions,
-      &transient);
+      FileName, OpenerToken, MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
+      createOptions, &transient);
   if (NT_SUCCESS(status)) {
     return MirrorVerifyAndQueryBasicInfo(transient, ExpectedIdentity,
                                          OutBasicInfo);
@@ -341,10 +358,9 @@ NTSTATUS MirrorQueryBasicInfoVerified(
     return status;
   }
 
-  status = MirrorNtOpenExistingHandle(
-      FileName, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, createOptions,
-      /*UseIdentificationQos=*/TRUE, &transient);
+  status = MirrorOpenExistingHandle(FileName, MIRROR_ATTR_OPEN_ACCESS,
+                                    MIRROR_SHARE_ALL, createOptions,
+                                    /*UseIdentificationQos=*/TRUE, &transient);
   if (!NT_SUCCESS(status)) {
     return status;
   }
@@ -377,8 +393,7 @@ NTSTATUS MirrorQueryStandardInfoForContext(
   HANDLE transient = INVALID_HANDLE_VALUE;
   if (IsPaging) {
     status = MirrorOpenVerifiedCallerHandle(
-        FileName, Ctx, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FileName, Ctx, MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
         FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT, &transient);
   } else {
     status = MirrorOpenTransientAttrHandle(FileName, MirrorGetOpenerToken(Ctx),
@@ -532,14 +547,12 @@ NTSTATUS MirrorRunTransientWrite(
   NTSTATUS openStatus;
   if (IsPaging) {
     openStatus = MirrorOpenVerifiedCallerHandle(
-        FileName, Ctx, FILE_WRITE_DATA | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FileName, Ctx, FILE_WRITE_DATA | SYNCHRONIZE, MIRROR_SHARE_ALL,
         FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
   } else {
     openStatus = MirrorOpenTransientNtHandle(
         FileName, MirrorGetOpenerToken(Ctx), FILE_WRITE_DATA | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
+        MIRROR_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
   }
   if (!NT_SUCCESS(openStatus)) {
     return openStatus;
@@ -598,7 +611,7 @@ NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
   HANDLE transient = INVALID_HANDLE_VALUE;
   NTSTATUS status = MirrorOpenTransientNtHandle(
       FileName, OpenerToken, FILE_LIST_DIRECTORY | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      MIRROR_SHARE_ALL,
       FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
           FILE_SYNCHRONOUS_IO_NONALERT,
       &transient);
@@ -619,9 +632,9 @@ NTSTATUS MirrorProbeDirectoryEmpty(_In_ LPCWSTR FileName,
 
   for (;;) {
     IO_STATUS_BLOCK iosb;
-    status = MirrorNtQueryDirectoryFile(transient, TRUE, &iosb, probeBuf,
-                                        bufSize, MIRROR_FILE_NAMES_INFORMATION,
-                                        FALSE, NULL, restartScan);
+    status = MirrorQueryDirectoryFile(transient, TRUE, &iosb, probeBuf, bufSize,
+                                      MIRROR_FILE_NAMES_INFORMATION, FALSE,
+                                      NULL, restartScan);
     if (status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE) {
       *OutIsEmpty = TRUE;
       status = STATUS_SUCCESS;
