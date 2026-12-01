@@ -17,8 +17,6 @@
 #   BOOT_MAX_ATTEMPTS     Number of fresh-overlay boot attempts before failing (default: 4).
 #   BOOT_ATTEMPT_TIMEOUT  Seconds per boot attempt to wait for SSH (default: 60).
 #   BOOT_STALL_DIAG_DELAY Seconds between the two QEMU monitor snapshots captured on timeout (default: 5).
-#   ALLOW_PATCHGUARD_0X109  If 'true', retry once on known nested-KVM PatchGuard 0x109 (type 0x115) and warn
-#                           instead of failing if it reproduces (dump is still uploaded for kd.exe verification).
 #
 # Guest network: user-mode NAT with restrict=on (no outbound access); only SSH is forwarded to localhost.
 # A hung guest gets an NMI (the image sets CrashControl\NMICrashDump=1), turning the hang into MEMORY.DMP.
@@ -47,7 +45,6 @@ else
   GUEST_IDLE_TIMEOUT="${GUEST_IDLE_TIMEOUT:-300}"
 fi
 SSH_PORT="${SSH_PORT:-2222}"
-ALLOW_PATCHGUARD_0X109="${ALLOW_PATCHGUARD_0X109:-false}"
 BOOT_MAX_ATTEMPTS="${BOOT_MAX_ATTEMPTS:-4}"
 BOOT_ATTEMPT_TIMEOUT="${BOOT_ATTEMPT_TIMEOUT:-60}"
 BOOT_STALL_DIAG_DELAY="${BOOT_STALL_DIAG_DELAY:-5}"
@@ -397,7 +394,7 @@ PY
 DUMP_COLLECTED=false
 # Failure-only guest diagnostics (System/Application/TaskScheduler/WMI events, live test processes,
 # and trampoline files/task state). Runs collect_guest_diagnostics.ps1 staged into C:\ci\ so it
-# never slows passing runs or interferes with MEMORY.DMP collection or ALLOW_PATCHGUARD_0X109.
+# never slows passing runs or interferes with MEMORY.DMP collection.
 collect_failure_diagnostics() {
   local test_rc="$1" dump_rc="$2" diag_file="$RESULTS_DIR/guest_diagnostics.txt"
   log "Collecting failure diagnostics -> $diag_file"
@@ -504,111 +501,78 @@ collect_results() {
   [[ $dump_rc -eq 0 && "$DUMP_COLLECTED" != true && "$NMI_INJECTED" != true ]]
 }
 
-is_known_patchguard_0x109() {
-  [[ "$DUMP_COLLECTED" == true ]] \
-    && grep -qiE '0x0*109\b' "$BUGCHECK_LOG" \
-    && grep -qiE '0x0*115\b' "$BUGCHECK_LOG"
-}
-
 validate_payload
 
-max_attempts=1
-if [[ "$SIMULATE" == "none" && "$ALLOW_PATCHGUARD_0X109" == "true" ]]; then
-  max_attempts=2
-fi
-
-attempt=1
+NMI_INJECTED=false
+DUMP_COLLECTED=false
 boot_secs=0
 boot_retries=0
 test_secs=0
 test_rc=0
 collect_rc=0
-patchguard_tolerated=false
 
-while true; do
-  NMI_INJECTED=false
-  DUMP_COLLECTED=false
-  boot_retries=0
-  rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
-    "$RESULTS_DIR/no-ssh-screen.ppm" "$RESULTS_DIR/hang-screen.ppm" \
-    "$RESULTS_DIR/boot-stall-diag.txt" \
-    "$RESULTS_DIR/guest_tests.log" "$RESULTS_DIR/guest_diagnostics.txt" \
-    "$RESULTS_DIR"/dokan_install*.log
+rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
+  "$RESULTS_DIR/no-ssh-screen.ppm" "$RESULTS_DIR/hang-screen.ppm" \
+  "$RESULTS_DIR/boot-stall-diag.txt" \
+  "$RESULTS_DIR/guest_tests.log" "$RESULTS_DIR/guest_diagnostics.txt" \
+  "$RESULTS_DIR"/dokan_install*.log
 
-  log "Booting guest (shard=$SHARD, simulate=$SIMULATE, attempt=$attempt/$max_attempts)"
-  t_boot_total=$(date +%s)
-  boot_ok=false
-  # Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
-  # overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
-  # Retain boot-stall-diag.txt and no-ssh-screen.ppm even when a retry succeeds so transient
-  # stalls still upload monitor dumps in vm-logs.
-  for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
-    start_qemu
-    if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (max_wait=${BOOT_ATTEMPT_TIMEOUT}s)"; then
-      boot_ok=true
-      break
-    fi
-    if (( boot_attempt < BOOT_MAX_ATTEMPTS )); then
-      boot_retries=$((boot_retries + 1))
-      echo "WARNING: guest not reachable after ${BOOT_ATTEMPT_TIMEOUT}s (boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS}); retrying with a fresh overlay." >&2
-    fi
-  done
-  if [[ "$boot_ok" != true ]]; then
-    echo "ERROR: guest failed to boot after ${BOOT_MAX_ATTEMPTS} attempts." >&2
-    exit 1
+log "Booting guest (shard=$SHARD, simulate=$SIMULATE)"
+t_boot_total=$(date +%s)
+boot_ok=false
+# Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
+# overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
+# Retain boot-stall-diag.txt and no-ssh-screen.ppm even when a retry succeeds so transient
+# stalls still upload monitor dumps in vm-logs.
+for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
+  start_qemu
+  if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (max_wait=${BOOT_ATTEMPT_TIMEOUT}s)"; then
+    boot_ok=true
+    break
   fi
-  boot_secs=$(( $(date +%s) - t_boot_total ))
-  log "Guest reachable over SSH after ${boot_secs}s (boot retries: ${boot_retries})"
-
-  pre_boot_time="$(get_guest_boot_time || true)"
-  stage_guest_files
-
-  guest_cmd="& C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
-  case "$SIMULATE" in
-    bugcheck) guest_cmd+=" -SimulateBugCheck" ;;
-    hang) guest_cmd+=" -SimulateHang" ;;
-    none|*) ;;
-  esac
-
-  log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
-  t_test=$(date +%s)
-  test_rc=0
-  run_guest_with_watchdog "$guest_cmd" || test_rc=$?
-  test_secs=$(( $(date +%s) - t_test ))
-  log "Guest tests exited with code $test_rc after ${test_secs}s"
-
-  collect_rc=0
-  collect_results "$test_rc" "$pre_boot_time" || collect_rc=$?
-
-  if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $collect_rc -ne 0 ) && "$ALLOW_PATCHGUARD_0X109" == "true" ]]; then
-    if is_known_patchguard_0x109; then
-      if (( attempt < max_attempts )); then
-        echo "::warning::Known nested-KVM PatchGuard 0x109 (type 0x115) hit on attempt $attempt; retrying once on a fresh overlay."
-        attempt=$((attempt + 1))
-        continue
-      fi
-      echo "::warning::Known nested-KVM PatchGuard 0x109 (type 0x115) reproduced on attempt $attempt; dump uploaded for kd.exe verification."
-      patchguard_tolerated=true
-    fi
+  if (( boot_attempt < BOOT_MAX_ATTEMPTS )); then
+    boot_retries=$((boot_retries + 1))
+    echo "WARNING: guest not reachable after ${BOOT_ATTEMPT_TIMEOUT}s (boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS}); retrying with a fresh overlay." >&2
   fi
-  break
 done
+if [[ "$boot_ok" != true ]]; then
+  echo "ERROR: guest failed to boot after ${BOOT_MAX_ATTEMPTS} attempts." >&2
+  exit 1
+fi
+boot_secs=$(( $(date +%s) - t_boot_total ))
+log "Guest reachable over SSH after ${boot_secs}s (boot retries: ${boot_retries})"
+
+pre_boot_time="$(get_guest_boot_time || true)"
+stage_guest_files
+
+guest_cmd="& C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
+case "$SIMULATE" in
+  bugcheck) guest_cmd+=" -SimulateBugCheck" ;;
+  hang) guest_cmd+=" -SimulateHang" ;;
+  none|*) ;;
+esac
+
+log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
+t_test=$(date +%s)
+test_rc=0
+run_guest_with_watchdog "$guest_cmd" || test_rc=$?
+test_secs=$(( $(date +%s) - t_test ))
+log "Guest tests exited with code $test_rc after ${test_secs}s"
+
+collect_rc=0
+collect_results "$test_rc" "$pre_boot_time" || collect_rc=$?
 
 cat <<EOF
 === Summary ===
 Boot to SSH:           ${boot_secs}s (retries: ${boot_retries})
-Tests:                 ${test_secs}s (exit code $test_rc, attempts: $attempt)
+Tests:                 ${test_secs}s (exit code $test_rc)
 NMI injected:          $NMI_INJECTED
 Crash dump collected:  $DUMP_COLLECTED
-PatchGuard tolerated:  $patchguard_tolerated
 EOF
 
 if [[ "$SIMULATE" != "none" ]]; then
   # Self-test: success means a dump was produced and collected.
   [[ "$DUMP_COLLECTED" == true ]]
   exit $?
-fi
-if [[ "$patchguard_tolerated" == true ]]; then
-  exit 0
 fi
 [[ $test_rc -eq 0 && $collect_rc -eq 0 ]]

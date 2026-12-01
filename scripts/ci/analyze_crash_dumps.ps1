@@ -255,12 +255,10 @@ foreach ($archive in $archives) {
 
     $safeLabel = $label -replace '`', "'"
     $summary = @("## Crash dump: ``$safeLabel``", '')
-    $fields = @{}
     foreach ($key in @('BUGCHECK_CODE', 'BUGCHECK_P1', 'BUGCHECK_P2', 'BUGCHECK_P3', 'BUGCHECK_P4', 'PROCESS_NAME', 'MODULE_NAME', 'IMAGE_NAME', 'FAILURE_BUCKET_ID')) {
         $match = [regex]::Match($reportText, "(?m)^${key}:\s*(.+)$")
         if ($match.Success) {
             $val = $match.Groups[1].Value.Trim()
-            $fields[$key] = $val
             $safeVal = $val -replace '`', "'"
             $summary += "- **${key}**: ``$safeVal``"
         }
@@ -275,15 +273,6 @@ foreach ($archive in $archives) {
         Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n")
     }
     $report | Select-String -Pattern '^(BUGCHECK_CODE|MODULE_NAME|IMAGE_NAME|FAILURE_BUCKET_ID):' | ForEach-Object { Write-Host $_.Line }
-
-    # Best-effort check on tolerated Server 2025 shard1 dumps: fail if dokan3 is directly named
-    # (note: asynchronous PatchGuard 0x109 usually blames nt/ntkrnlmp.exe, so inspect the summary too).
-    if ($label -match '^crash-dump-server2025-shard1' -and (
-        ($fields['MODULE_NAME'] -match 'dokan3') -or ($fields['IMAGE_NAME'] -match 'dokan3')
-    )) {
-        Write-Host "::error::Crash dump '$label' implicates dokan3 (MODULE_NAME='$($fields['MODULE_NAME'])', IMAGE_NAME='$($fields['IMAGE_NAME'])'); failing analysis."
-        $failed = $true
-    }
 }
 
 if ($failed) {
