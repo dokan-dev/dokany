@@ -60,6 +60,8 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
 
   Fcb->AdvancedFCBHeader.AllocationSize.QuadPart = 4096;
   Fcb->AdvancedFCBHeader.FileSize.QuadPart = 4096;
+  Fcb->AllocationSizePopulated = FALSE;
+  Fcb->AllocationSizeGeneration = 0;
 
   Fcb->AdvancedFCBHeader.IsFastIoPossible = FastIoIsNotPossible;
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
@@ -294,6 +296,7 @@ VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
     DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
     DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_DIRECTORY);
     DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
+    DokanInvalidateFcbAllocationSize(Fcb);
   } else {
     // It's not actually scheduled for GC, so this function is a no-op aside
     // from its obligation to clean up the string.

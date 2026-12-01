@@ -220,6 +220,10 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
     RtlCopyMemory(eventContext->Operation.Write.FileName, fcb->FileName.Buffer,
                   fcb->FileName.Length);
 
+    // Invalidate before dispatch too: a canceled or timed-out write never
+    // reaches DokanCompleteWrite (see AllocationSizePopulated in dokan.h).
+    DokanInvalidateFcbAllocationSize(fcb);
+
     // When eventlength is less than event notification buffer,
     // returns it to user-mode using pending event.
     if (eventLength <= EVENT_CONTEXT_MAX_SIZE) {
@@ -347,6 +351,9 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
+    if (EventInfo->BufferLength != 0) {
+      DokanInvalidateFcbAllocationSize(fcb);
+    }
 
     //Check if file size changed
     if (fcb->AdvancedFCBHeader.FileSize.QuadPart <

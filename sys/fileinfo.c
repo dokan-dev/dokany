@@ -56,6 +56,12 @@ NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN IsAllocationSizeQueryClass(FILE_INFORMATION_CLASS InfoClass) {
+  return InfoClass == FileAllInformation ||
+         InfoClass == FileStandardInformation ||
+         InfoClass == FileNetworkOpenInformation;
+}
+
 NTSTATUS
 DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -206,6 +212,11 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
     RtlCopyMemory(eventContext->Operation.File.FileName, fcb->FileName.Buffer,
                   fcb->FileName.Length);
 
+    if (IsAllocationSizeQueryClass(infoClass)) {
+      RequestContext->QueryAllocationSizeGeneration =
+          DokanGetFcbAllocationSizeGeneration(fcb);
+    }
+
     // register this IRP to pending IRP list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
@@ -261,27 +272,27 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
 
     //Update file size to FCB
+    FILE_INFORMATION_CLASS queryInfoClass =
+        RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass;
     if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-        (RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileAllInformation ||
-         RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileStandardInformation ||
-         RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileNetworkOpenInformation)) {
-
+        IsAllocationSizeQueryClass(queryInfoClass)) {
       FSRTL_ADVANCED_FCB_HEADER *header =
           RequestContext->IrpSp->FileObject->FsContext;
       LONGLONG allocationSize = 0;
       LONGLONG fileSize = 0;
+      BOOLEAN hasValidAllocationSize = FALSE;
 
       ASSERT(header != NULL);
 
       BOOLEAN deletePending = DokanFCBIsPendingDeletion(fcb);
-      if (RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-          FileAllInformation) {
+      if (queryInfoClass == FileAllInformation) {
         PFILE_ALL_INFORMATION allInfo = (PFILE_ALL_INFORMATION)buffer;
         allocationSize = allInfo->StandardInformation.AllocationSize.QuadPart;
         fileSize = allInfo->StandardInformation.EndOfFile.QuadPart;
+        hasValidAllocationSize =
+            EventInfo->BufferLength >=
+            FIELD_OFFSET(FILE_ALL_INFORMATION, StandardInformation) +
+                sizeof(FILE_STANDARD_INFORMATION);
 
         allInfo->PositionInformation.CurrentByteOffset =
             RequestContext->IrpSp->FileObject->CurrentByteOffset;
@@ -290,24 +301,27 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
         RequestContext->Irp->IoStatus.Status = FillNameInformation(
             RequestContext, ccb->Fcb, &allInfo->NameInformation);
         DokanFCBUnlock(ccb->Fcb);
-      } else if (RequestContext->IrpSp->Parameters.QueryFile
-                     .FileInformationClass == FileStandardInformation) {
+      } else if (queryInfoClass == FileStandardInformation) {
         PFILE_STANDARD_INFORMATION standardInfo =
             (PFILE_STANDARD_INFORMATION)buffer;
         allocationSize = standardInfo->AllocationSize.QuadPart;
         fileSize = standardInfo->EndOfFile.QuadPart;
+        hasValidAllocationSize =
+            EventInfo->BufferLength >= sizeof(FILE_STANDARD_INFORMATION);
         standardInfo->DeletePending = deletePending;
-      } else if (RequestContext->IrpSp->Parameters.QueryFile
-                     .FileInformationClass ==
-                 FileNetworkOpenInformation) {
-
+      } else if (queryInfoClass == FileNetworkOpenInformation) {
         PFILE_NETWORK_OPEN_INFORMATION networkInfo =
             (PFILE_NETWORK_OPEN_INFORMATION)buffer;
         allocationSize = networkInfo->AllocationSize.QuadPart;
         fileSize = networkInfo->EndOfFile.QuadPart;
+        hasValidAllocationSize =
+            EventInfo->BufferLength >= sizeof(FILE_NETWORK_OPEN_INFORMATION);
       }
 
-      InterlockedExchange64(&header->AllocationSize.QuadPart, allocationSize);
+      if (hasValidAllocationSize) {
+        DokanSetFcbAllocationSize(
+            fcb, allocationSize, RequestContext->QueryAllocationSizeGeneration);
+      }
       InterlockedExchange64(&header->FileSize.QuadPart, fileSize);
 
       DOKAN_LOG_FINE_IRP(RequestContext,
@@ -553,8 +567,9 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
 
         LARGE_INTEGER AllocationSize =
             ((PFILE_ALLOCATION_INFORMATION)buffer)->AllocationSize;
-        if (AllocationSize.QuadPart <
-                fcb->AdvancedFCBHeader.AllocationSize.QuadPart &&
+        LARGE_INTEGER currentAllocationSize = {0};
+        if ((!DokanTryGetFcbAllocationSize(fcb, &currentAllocationSize) ||
+             AllocationSize.QuadPart < currentAllocationSize.QuadPart) &&
             !MmCanFileBeTruncated(fileObject->SectionObjectPointer,
                                   &AllocationSize)) {
           status = STATUS_USER_MAPPED_FILE;
@@ -752,6 +767,15 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     RtlCopyMemory(eventContext->Operation.SetFile.FileName,
                   fcb->FileName.Buffer, fcb->FileName.Length);
 
+    // Invalidate before dispatching to userland (see AllocationSizePopulated
+    // comment in dokan.h): a canceled/timed-out IRP never reaches completion.
+    if (RequestContext->IrpSp->Parameters.SetFile.FileInformationClass ==
+            FileAllocationInformation ||
+        RequestContext->IrpSp->Parameters.SetFile.FileInformationClass ==
+            FileEndOfFileInformation) {
+      DokanInvalidateFcbAllocationSize(fcb);
+    }
+
     // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
     status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
                               DokanOplockComplete,
@@ -916,6 +940,7 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
 
     switch (infoClass) {
     case FileAllocationInformation:
+      DokanInvalidateFcbAllocationSize(fcb);
       DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
                               FILE_ACTION_MODIFIED);
       break;
@@ -927,6 +952,7 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
           FILE_ACTION_MODIFIED);
       break;
     case FileEndOfFileInformation:
+      DokanInvalidateFcbAllocationSize(fcb);
       DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
                               FILE_ACTION_MODIFIED);
       break;

@@ -560,6 +560,22 @@ typedef struct _DokanFileControlBlock {
   // but due to a Dokan bug, this is actually possible. Until it is fixed, we
   // reproduce the behavior prior to the Avl table.
   BOOLEAN ReplacedByRename;
+
+  // TRUE once AdvancedFCBHeader.AllocationSize has been populated from a
+  // successful userland QueryInformation response and has not been invalidated
+  // by a subsequent size-modifying dispatch/completion, last-handle cleanup, or
+  // FCB garbage-collection reuse. Known limitation: if a canceled or timed-out
+  // size-modifying IRP is still applied by userland after a QueryInformation
+  // dispatched later has already published the pre-modification size, the
+  // cached value under-reports AllocationSize until the next invalidation.
+  // While FALSE, AdvancedFCBHeader.AllocationSize holds the placeholder initial
+  // value (4096) or a potentially stale value and must not be used to skip
+  // oplock or truncation checks.
+  // AllocationSizeGeneration increments on every invalidation so an in-flight
+  // QueryInformation completion cannot republish a pre-modification value.
+  // Locking: AdvancedFCBHeaderMutex (leaf lock via Dokan*FcbAllocationSize).
+  BOOLEAN AllocationSizePopulated;
+  ULONG64 AllocationSizeGeneration;
 } DokanFCB, *PDokanFCB;
 
 #define DokanResourceLockRO(resource)                                          \
@@ -808,6 +824,10 @@ typedef struct _REQUEST_CONTEXT {
 
   // Whether if we are the top-level IRP.
   BOOLEAN IsTopLevelIrp;
+
+  // Snapshot of Fcb->AllocationSizeGeneration taken before dispatching a
+  // size-reporting QueryInformation IRP to userland.
+  ULONG64 QueryAllocationSizeGeneration;
 } REQUEST_CONTEXT, *PREQUEST_CONTEXT;
 
 // IRP list which has pending status
@@ -1261,6 +1281,58 @@ __inline VOID DokanClearFlag(PULONG Flags, ULONG FlagBit) {
 
 #define DokanFCBIsPendingDeletion(fcb)                                           \
   (DokanFCBFlagsIsSet(fcb, DOKAN_FCB_STATE_DELETE_PENDING) != 0)
+
+// Snapshots the FCB's AllocationSize invalidation generation before
+// dispatching a QueryInformation IRP to userland.
+_IRQL_requires_max_(APC_LEVEL) static __inline ULONG64
+    DokanGetFcbAllocationSizeGeneration(_In_ PDokanFCB Fcb) {
+  ExAcquireFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  ULONG64 generation = Fcb->AllocationSizeGeneration;
+  ExReleaseFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  return generation;
+}
+
+// Publishes a non-negative userland-reported AllocationSize on the FCB if no
+// invalidating operation occurred since ExpectedGeneration was snapshotted.
+_IRQL_requires_max_(APC_LEVEL) static __inline VOID
+    DokanSetFcbAllocationSize(_In_ PDokanFCB Fcb, _In_ LONGLONG AllocationSize,
+                              _In_ ULONG64 ExpectedGeneration) {
+  if (AllocationSize < 0) {
+    return;
+  }
+  ExAcquireFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  if (Fcb->AllocationSizeGeneration == ExpectedGeneration) {
+    Fcb->AdvancedFCBHeader.AllocationSize.QuadPart = AllocationSize;
+    Fcb->AllocationSizePopulated = TRUE;
+  }
+  ExReleaseFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+}
+
+// Marks the FCB's cached AllocationSize as stale/unpopulated and advances its
+// generation so in-flight QueryInformation completions cannot republish a
+// pre-modification value.
+_IRQL_requires_max_(APC_LEVEL) static __inline VOID
+    DokanInvalidateFcbAllocationSize(_In_ PDokanFCB Fcb) {
+  ExAcquireFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  Fcb->AllocationSizePopulated = FALSE;
+  ++Fcb->AllocationSizeGeneration;
+  ExReleaseFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+}
+
+// Reads the FCB's AllocationSize under AdvancedFCBHeaderMutex if it has been
+// populated from userland and not invalidated. Returns TRUE with
+// *AllocationSize set when known; returns FALSE (and zeroes *AllocationSize)
+// otherwise.
+_IRQL_requires_max_(APC_LEVEL) static __inline BOOLEAN
+    DokanTryGetFcbAllocationSize(_In_ PDokanFCB Fcb,
+                                 _Out_ PLARGE_INTEGER AllocationSize) {
+  ExAcquireFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  BOOLEAN populated = Fcb->AllocationSizePopulated;
+  AllocationSize->QuadPart =
+      populated ? Fcb->AdvancedFCBHeader.AllocationSize.QuadPart : 0;
+  ExReleaseFastMutex(&Fcb->AdvancedFCBHeaderMutex);
+  return populated;
+}
 
 #define DokanCCBFlagsGet DokanFCBFlagsGet
 #define DokanCCBFlagsIsSet DokanFCBFlagsIsSet

@@ -64,16 +64,18 @@ DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext) {
   //  based on the state of the file oplocks.
   //
 
+  LARGE_INTEGER allocationSize = {0};
+
   if (!DokanFsRtlAreThereWaitingFileLocks ||
-      // For >= NTDDI_WIN8 we check the file state
-      // Fcb's AllocationSize is constant after creation.
+      // For >= NTDDI_WIN8 we check the file state. When AllocationSize has not
+      // been populated from userland yet (or was invalidated), do not suppress
+      // DokanCheckOplock using the placeholder/stale AllocationSize.
       ((IRP_MN_LOCK == RequestContext->IrpSp->MinorFunction) &&
-       ((ULONGLONG)
-            RequestContext->IrpSp->Parameters.LockControl.ByteOffset.QuadPart <
-        (ULONGLONG)fcb->AdvancedFCBHeader.AllocationSize.QuadPart)) ||
+       (!DokanTryGetFcbAllocationSize(fcb, &allocationSize) ||
+        ((ULONGLONG)RequestContext->IrpSp->Parameters.LockControl.ByteOffset
+             .QuadPart < (ULONGLONG)allocationSize.QuadPart))) ||
       ((IRP_MN_LOCK != RequestContext->IrpSp->MinorFunction) &&
        DokanFsRtlAreThereWaitingFileLocks(&fcb->FileLock))) {
-
     //
     //  Check whether we can proceed based on the state of file oplocks if doing
     //  an operation that interferes with oplocks. Those operations are:

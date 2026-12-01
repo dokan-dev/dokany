@@ -10,7 +10,7 @@
           "gap": "GAP-20"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1304-1394) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
@@ -216,11 +216,11 @@
           "gap": "GAP-28"
         },
         "InfoQueriesTest.NtQueryFileInternalAndAllInfo": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:256-288) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:267-299) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
-          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c:104-120) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName (sys/util/fcb.c:288-290) rather than canonical on-disk casing",
+          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c:110-126) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName (sys/util/fcb.c:290-292) rather than canonical on-disk casing",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
@@ -236,7 +236,7 @@
           "gap": "GAP-27"
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:919-925) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:947-953) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesExExtendedInfo": {
@@ -244,7 +244,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
-          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:117-120), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
+          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:379) and never clears it in DokanDispatchCleanup (sys/cleanup.c:119-122), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSecurityFilter": {
@@ -252,7 +252,7 @@
           "gap": "GAP-20"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:352) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:311)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:359) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:325)",
           "allow_xpass": true,
           "gap": "GAP-13"
         },
@@ -449,12 +449,12 @@
           "gap": "GAP-14"
         },
         "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:864-868) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:894-907), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:888-892) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:918-931), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
           "gap": "GAP-30",
           "skip_crash": true
         },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) intentionally defers FILE_RENAME_IGNORE_READONLY_ATTRIBUTE while GAP-30 remains open (sys/fileinfo.c:864-868 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:407-429), rather than expanding extended FileRenameInformationEx features over the unlocked kernel rename path",
+          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) intentionally defers FILE_RENAME_IGNORE_READONLY_ATTRIBUTE while GAP-30 remains open (sys/fileinfo.c:888-892 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:410-432), rather than expanding extended FileRenameInformationEx features over the unlocked kernel rename path",
           "gap": "GAP-21"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
@@ -530,7 +530,7 @@
           "gap": "GAP-20"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1304-1394) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
           "gap": "GAP-06"
         },
         "SecurityAclTest.NtQueryAndSetSecurityObjectDirect": {

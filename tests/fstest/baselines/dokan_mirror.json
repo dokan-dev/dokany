@@ -7,7 +7,7 @@
       "description": "Shared NTFS conformance gaps across all Dokan mirror mount modes",
       "xfails": {
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1304-1394) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
@@ -95,7 +95,7 @@
           "gap": "GAP-24"
         },
         "DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2": {
-          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:876-881) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
+          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:900-905) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2": {
@@ -111,7 +111,7 @@
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteMappedFileFailsCannotDelete": {
-          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:876-881) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
+          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:900-905) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteOnCloseThroughHardLinkRemovesOnlyThatLink": {
@@ -123,7 +123,7 @@
           "gap": "GAP-21"
         },
         "DeleteTest.DispositionInfoExForceImageSectionCheck": {
-          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:876-881) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition, deleting the SEC_IMAGE file on unmap",
+          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:900-905) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition, deleting the SEC_IMAGE file on unmap",
           "gap": "GAP-05"
         },
         "DeleteTest.DispositionInfoExPosixOnEmptyDirectory": {
@@ -207,7 +207,7 @@
           "gap": "GAP-22"
         },
         "InfoQueriesTest.NtQueryFileCompressionInformation": {
-          "reason": "dokan3.sys DokanVolumeUserFsRequest (sys/fscontrol.c:413) rejects FSCTL_SET_COMPRESSION with STATUS_INVALID_DEVICE_REQUEST and dokan/fileinfo.c DokanEndDispatchGetFileInformation returns STATUS_NOT_IMPLEMENTED for FileCompressionInformation",
+          "reason": "dokan3.sys DokanVolumeUserFsRequest (sys/fscontrol.c:417) rejects FSCTL_SET_COMPRESSION with STATUS_INVALID_DEVICE_REQUEST and dokan/fileinfo.c DokanEndDispatchGetFileInformation returns STATUS_NOT_IMPLEMENTED for FileCompressionInformation",
           "gap": "GAP-25"
         },
         "InfoQueriesTest.NtQueryFileFsSectorSizeInformation": {
@@ -215,7 +215,7 @@
           "gap": "GAP-28"
         },
         "InfoQueriesTest.NtQueryFileInternalAndAllInfo": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:256-288) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:267-299) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
@@ -235,7 +235,7 @@
           "gap": "GAP-27"
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:919-925) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:947-953) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesExExtendedInfo": {
@@ -243,11 +243,11 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
-          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:117-120), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
+          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:379) and never clears it in DokanDispatchCleanup (sys/cleanup.c:119-122), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:352) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:311)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:359) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:325)",
           "allow_xpass": true,
           "gap": "GAP-13"
         },
@@ -444,12 +444,12 @@
           "gap": "GAP-14"
         },
         "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:864-868) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:894-907), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:888-892) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:918-931), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
           "gap": "GAP-30",
           "skip_crash": true
         },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "MirrorMoveFile uses legacy FileRenameInformation (class 10) rather than FileRenameInformationEx until GAP-30 is fixed (sys/fileinfo.c:864-868 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:407-429)",
+          "reason": "MirrorMoveFile uses legacy FileRenameInformation (class 10) rather than FileRenameInformationEx until GAP-30 is fixed (sys/fileinfo.c:888-892 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:410-432)",
           "gap": "GAP-21"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
@@ -474,7 +474,7 @@
           "allow_xpass": true
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1304-1394) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
           "gap": "GAP-06"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {

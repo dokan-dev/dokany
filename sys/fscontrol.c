@@ -197,17 +197,21 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
           //  Byte-range locks are only valid on files.
           //
           if (!DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-
             //
             //  Set OplockCount to nonzero if FsRtl denies access
-            //  based on current byte-range lock state.
+            //  based on current byte-range lock state. When AllocationSize has
+            //  not been populated from userland yet, fall back to checking for
+            //  any locks so locks at offset >= 4096 are not ignored.
             //
-            if (DokanFsRtlCheckLockForOplockRequest) // Win8+
+            LARGE_INTEGER allocationSize = {0};
+            if (DokanFsRtlCheckLockForOplockRequest &&
+                DokanTryGetFcbAllocationSize(fcb, &allocationSize)) {
               oplockCount = (ULONG)!DokanFsRtlCheckLockForOplockRequest(
-                  &fcb->FileLock, &fcb->AdvancedFCBHeader.AllocationSize);
-            else
+                  &fcb->FileLock, &allocationSize);
+            } else {
               oplockCount = (ULONG)FsRtlAreThereCurrentOrInProgressFileLocks(
                   &fcb->FileLock);
+            }
           }
         } else {
           oplockCount = fcb->UncleanCount;

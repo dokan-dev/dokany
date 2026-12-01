@@ -48,7 +48,9 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
 
   DokanFCBLockRW(fcb);
 
-  InterlockedDecrement(&fcb->UncleanCount);
+  if (InterlockedDecrement(&fcb->UncleanCount) == 0) {
+    DokanInvalidateFcbAllocationSize(fcb);
+  }
 
   IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
 

@@ -232,7 +232,7 @@ data-mapped file with `DELETE` access is allowed while legacy
 `FileDispositionInformation` rejects deletion while mapped.
 
 **Observed Dokan Behavior:**
-In `sys/fileinfo.c:876-881`, `DokanCompleteSetInformation` invokes
+In `sys/fileinfo.c:900-905`, `DokanCompleteSetInformation` invokes
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)` only
 *after* `DokanSetDispositionInformation` (`dokan/setfile.c`) has already
 invoked user-mode `MirrorSetFileDisposition`
@@ -247,12 +247,12 @@ as soon as the mapped section unmaps. Separately, `memfs` rolls back
 unconfirmed user-mode `delete_pending` state on `Cleanup` when the kernel
 completion path rejects deletion, so `DispositionInfoExForceImageSectionCheck`
 passes, but on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once an
-unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:138-145`
+unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:140-147`
 removes the node while
 Windows Memory Manager (builds `>= 17763`, passing on Server 2016 build 14393)
 retains a cached `ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted
 FCB remains in `Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set
-(only cleared on GC reuse at `sys/util/fcb.c:294`), so subsequent opens hit
+(only cleared on GC reuse at `sys/util/fcb.c:296`), so subsequent opens hit
 `DokanCheckShareAccess` (`sys/create.c:294-295`) and fail with
 `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND`. In
 `sys/create.c`, `DokanDispatchCreate` never calls
@@ -304,7 +304,7 @@ per-stream `share_access_table`, `FILE_ATTRIBUTE_TEMPORARY` retention across
 `delete_pending` validation in `samples/dokan_memfs/filenodes_create.cpp`) now
 enforce those rules in user mode. For `MAXIMUM_ALLOWED`, however,
 `EVENT_INFORMATION.Operation.Create` (`sys/public.h:352-355`) carries no
-`GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
+`GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1304-1394`)
 never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
 `mirror` can strip write/append bits on read-only files or restrict granted
 access to DACL-permitted rights.
@@ -446,7 +446,7 @@ non-conflicting `FILE_COMPLETE_IF_OPLOCKED` opens (where both handles pass
 break and returns `STATUS_OPLOCK_BREAK_IN_PROGRESS`, but `DokanDispatchCreate`
 immediately overwrites `status` via
 `FsRtlCheckOplockEx(..., OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY, ...)`
-(`sys/create.c:1185-1187`), and `DokanCompleteCreate` (`sys/create.c:1313`)
+(`sys/create.c:1185-1187`), and `DokanCompleteCreate` (`sys/create.c:1319`)
 completes the IRP with user-mode `EventInfo->Status` (`STATUS_SUCCESS`).
 (Separately, when a sharing conflict *does* occur alongside
 `FILE_COMPLETE_IF_OPLOCKED`, `sys/create.c:1045-1139` bypasses
@@ -510,7 +510,7 @@ mounts resolve DOS and volume-GUID paths (including on alternate data stream
 handles).
 
 **Observed Dokan Behavior:**
-`DokanCompleteQueryInformation` (`sys/fileinfo.c:256-288`) runs `RtlZeroMemory`
+`DokanCompleteQueryInformation` (`sys/fileinfo.c:267-299`) runs `RtlZeroMemory`
 and overwrites the entire `FILE_ALL_INFORMATION` buffer from user mode,
 refilling only `Position`, `DeletePending`, and `Name`—wiping the
 I/O-manager-prefilled `AccessInformation` and `ModeInformation` fields (unlike
@@ -521,15 +521,15 @@ canonical on-disk casing. `dokan3.sys` does not complete pending
 `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
-(`sys/write.c:352`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
+(`sys/write.c:359`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
 growth unless a host minifilter first updates `FileSize` via
-`FileStandardInformation` (`sys/fileinfo.c:311`),
-`DokanCompleteSetInformation` (`sys/fileinfo.c:919-925`) unconditionally fires
+`FileStandardInformation` (`sys/fileinfo.c:325`),
+`DokanCompleteSetInformation` (`sys/fileinfo.c:947-953`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
-`FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:372`) sets
+`FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:379`) sets
 `DOKAN_FILE_CHANGE_LAST_WRITE` without `DokanDispatchCleanup`
-(`sys/cleanup.c:117-120`) ever clearing it (emitting spurious
+(`sys/cleanup.c:119-122`) ever clearing it (emitting spurious
 `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes while the
 FCB stays live), and `DokanDispatchDirectoryControl` (`sys/directory.c`)
 does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`, failing
@@ -696,9 +696,9 @@ Likewise, although `DokanSetRenameInformation` (`dokan/setfile.c`) forwards
 (`sys/fileinfo.c`) copies only the 1-byte low-byte flags without POSIX/extended
 kernel rename handling, and `MirrorMoveFile` intentionally stays on legacy
 `FileRenameInformation` (class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only
-until `GAP-30` is fixed (`sys/fileinfo.c:864-868` omits `DokanVCBLockRW` on
+until `GAP-30` is fixed (`sys/fileinfo.c:888-892` omits `DokanVCBLockRW` on
 `FileRenameInformationEx` before `DokanRenameFcb`, racing
-`FcbGarbageCollectorThread` at `sys/util/fcb.c:407-429`). On `memfs`,
+`FcbGarbageCollectorThread` at `sys/util/fcb.c:410-432`). On `memfs`,
 `fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`) rejects
 `FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED` (since
 `FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not advertised) and intentionally defers
@@ -905,7 +905,7 @@ children (unless `FILE_NO_COMPRESSION` is specified), updates
 `FileCompressionInformation`.
 
 **Observed Dokan Behavior:**
-`DokanVolumeUserFsRequest` (`sys/fscontrol.c:413`) rejects
+`DokanVolumeUserFsRequest` (`sys/fscontrol.c:417`) rejects
 `FSCTL_SET_COMPRESSION` and `FSCTL_GET_COMPRESSION` with
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`), and
 `DokanEndDispatchGetFileInformation` (`dokan/fileinfo.c`) returns
@@ -1003,7 +1003,7 @@ advertising accurate NTFS capability flags.
 `DokanEndDispatchGetFileInformation` (`dokan/fileinfo.c`) and
 `DispatchSetInformation` (`dokan/setfile.c`) do not recognize
 `FileCaseSensitiveInformation` (and `DokanCompareFcb` at
-`sys/util/fcb.c:457-459` compares FCBs globally by
+`sys/util/fcb.c:460-462` compares FCBs globally by
 `DOKAN_EVENT_CASE_SENSITIVE`), falling through to
 `STATUS_INVALID_PARAMETER`. Likewise,
 `DokanDispatchQueryVolumeInformation` (`sys/volume.c:55-234`) handles only
@@ -1047,15 +1047,15 @@ on the same namespace must synchronize FCB table mutations without memory
 corruption or kernel crashes.
 
 **Observed Dokan Behavior:**
-In `sys/fileinfo.c:864-868`, `DokanCompleteSetInformation` acquires
+In `sys/fileinfo.c:888-892`, `DokanCompleteSetInformation` acquires
 `DokanVCBLockRW(RequestContext->Vcb)` only when
 `infoClass == FileRenameInformation`, omitting `FileRenameInformationEx`. At
-`sys/fileinfo.c:894-907`, both `FileRenameInformation` and
-`FileRenameInformationEx` invoke `DokanRenameFcb` (`sys/util/fcb.c:489-500`),
+`sys/fileinfo.c:918-931`, both `FileRenameInformation` and
+`FileRenameInformationEx` invoke `DokanRenameFcb` (`sys/util/fcb.c:492-503`),
 mutating the `Vcb->FcbTable` AVL tree without holding the VCB lock and racing
 concurrent `DokanDispatchCreate` FCB lookups (risking a kernel BSOD under
 concurrent `FileRenameInformationEx` + `CreateFileW` stress; `skip_crash` is
-set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
+set preemptively to prevent VM bugchecks until `sys/fileinfo.c:889` is fixed).
 
 **Covered Tests:**
 

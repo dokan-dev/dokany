@@ -2227,6 +2227,42 @@ TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockHeld) {
   harness.CloseHandle();
 }
 
+// Spec: [MS-FSA] 2.1.5.18 / [MS-FSCC] 2.3 -- requesting a legacy Level 2 or
+// modern Read (R) oplock while another handle holds a byte-range lock at offset
+// >= 4096 inside an 8 KiB file fails ERROR_OPLOCK_NOT_GRANTED even when no
+// handle has queried file size since reopen; once unlocked, acquiring Read
+// succeeds.
+TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path =
+      TestPath(L"oplock_rejected_while_locked_above_4k.dat");
+  // Write 8 KiB and close all handles so the next open starts from a fresh
+  // FCB/stream state without a prior size query.
+  ASSERT_WIN32_OK(core::WriteFileContents(path, std::string(8192, 'L')));
+
+  auto h1 = OpenRw(path);
+  ASSERT_WIN32_OK(h1);
+  ASSERT_WIN32_TRUE(
+      LockRange(h1.value->get(), 4096, 4096,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ));
+
+  EXPECT_TRUE(harness.ExpectRequestRejected(
+      nt::kFsctlRequestOplockLevel2,
+      static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED)));
+  EXPECT_TRUE(harness.ExpectRequestRejected(
+      nt::kFsctlRequestOplock, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED),
+      OPLOCK_LEVEL_CACHE_READ));
+
+  ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 4096, 4096));
+  ASSERT_TRUE(harness.RequestModern(OPLOCK_LEVEL_CACHE_READ));
+  harness.CloseHandle();
+}
+
 // Spec: [MS-FSA] 2.1.5.8 / 2.1.4.12 -- a byte-range lock taken through another
 // open breaks a shared Read (R) oplock to None.
 TEST_F(LocksOplocksTest, ByteRangeLockBreaksReadOplock) {

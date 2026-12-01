@@ -1230,6 +1230,12 @@ Return Value:
       }
     }
 
+    if (!FlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY) &&
+        (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE ||
+         disposition == FILE_OVERWRITE_IF)) {
+      DokanInvalidateFcbAllocationSize(fcb);
+    }
+
     // register this IRP to waiting IPR list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
@@ -1356,6 +1362,12 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
     }
 
     InterlockedIncrement(&fcb->UncleanCount);
+    if (!DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY) &&
+        (RequestContext->Irp->IoStatus.Information == FILE_CREATED ||
+         RequestContext->Irp->IoStatus.Information == FILE_OVERWRITTEN ||
+         RequestContext->Irp->IoStatus.Information == FILE_SUPERSEDED)) {
+      DokanInvalidateFcbAllocationSize(fcb);
+    }
     if (RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
       if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
         DokanNotifyReportChange(RequestContext, fcb,
