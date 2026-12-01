@@ -765,7 +765,7 @@ and `fstest/suite/test_fixture.h`:
     `volume_quotas`, `usn_journal`, `short_names`, `can_create_symlinks`,
     `oplocks`, `change_notifications`, and `sector_size`
     (`std::optional<uint32_t>` for `FILE_FLAG_NO_BUFFERING`).
-  - `timing` (`fstest::TimingConfig`): `cleanup_retries` (default `5`),
+  - `timing` (`fstest::TimingConfig`): `cleanup_retries` (default `11`),
     `cleanup_initial_backoff_ms` (default `10`), and `async_timeout_ms`
     (default `5000`).
   - `hooks` (`fstest::LifecycleHooks`): optional suite-level and per-test
@@ -813,7 +813,7 @@ int main(int argc, char **argv) {
   config.capability_overrides.object_ids = false;
   config.capability_overrides.sector_size = 4096;
   config.timing.async_timeout_ms = 10000;
-  config.timing.cleanup_retries = 8;
+  config.timing.cleanup_retries = 16;
 
   config.hooks.before_suite = [](std::string_view suite_name,
                                  std::wstring *active_root_out,

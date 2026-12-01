@@ -50,9 +50,11 @@ struct CapabilityOverrides {
 
 /// \brief Retry and timeout parameters used by `NtfsTestBase` and asynchronous tests.
 struct TimingConfig {
-  /// Maximum retry count for per-test temp-directory cleanup.
-  uint32_t cleanup_retries = 5;
-  /// Initial exponential backoff delay in milliseconds between cleanup retries.
+  /// Maximum retry count for per-test temp-directory cleanup (matches
+  /// `core::CleanupOptions::retries`).
+  uint32_t cleanup_retries = 11;
+  /// Initial exponential backoff delay in milliseconds between cleanup retries
+  /// (matches `core::CleanupOptions::initial_backoff_ms`).
   uint32_t cleanup_initial_backoff_ms = 10;
   /// Default timeout in milliseconds for async/overlapped/notification waits.
   uint32_t async_timeout_ms = 5000;

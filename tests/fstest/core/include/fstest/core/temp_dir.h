@@ -17,10 +17,16 @@ namespace fstest::core {
 
 /// \brief Retry and exponential-backoff settings for ForceRemoveAll.
 ///
-/// Regardless of these values, each per-entry backoff step is capped at
-/// 500 ms and the total sleep spent retrying one entry at 10 s.
+/// The defaults (`retries = 11`, `initial_backoff_ms = 10`) provide up to
+/// 3130 ms of exponential backoff (`10, 20, 40, 80, 160, 320, 500*5` ms) per
+/// retry phase so transient filter-driver or antivirus handles on
+/// delete-pending entries can drain without adding delay to clean teardowns
+/// (0 ms on first-attempt success). Regardless of caller-supplied values, each
+/// backoff step is capped at 500 ms and the total sleep spent in one retry
+/// phase (entry removal, and root zero-debris verification each receive their
+/// own budget) is capped at 10 s.
 struct CleanupOptions {
-  uint32_t retries = 5; ///< Number of retries after initial failure.
+  uint32_t retries = 11;  ///< Number of retries after initial failure.
   uint32_t initial_backoff_ms = 10; ///< Initial retry sleep duration in ms.
 };
 
@@ -74,7 +80,10 @@ bool IsSafeCleanupTarget(std::wstring_view path,
 /// or symlinks), clears `R`/`H`/`S` attributes, resets restrictive DACLs using
 /// `FILE_OPEN_REPARSE_POINT`, handles case-distinct filenames inside
 /// case-sensitive directories, retries transient sharing/lock errors with
-/// exponential backoff, and verifies zero debris remains on disk.
+/// exponential backoff, treats delete-pending entries as draining rather than
+/// hard errors (deferring non-root delete-pending children to their parent
+/// directory's `RemoveDirectoryW` retry window), and verifies zero debris
+/// remains on disk (retrying while the root itself is delete-pending).
 /// \param path File or directory tree path to remove.
 /// \param options Retry and backoff configuration.
 /// \param error_out Optional diagnostic message on failure.
