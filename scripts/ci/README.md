@@ -79,7 +79,7 @@ Session 0 (where IFSTest multi-process security tests using `CreateProcessWithLo
 `SetOwnerSecurityTest` or `DirectoryTraverseTest` reports `IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`.
 Scorecards (`fstest-results/*.json`), install logs, `guest_tests.log`, the serial console log,
 (on boot/SSH stalls, even if a retry recovers) `no-ssh-screen.ppm` and `boot-stall-diag.txt`
-(host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s apart; [`vm/common.sh`](vm/common.sh) also omits `hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot `AP #2 TPR=0xf0` deadlock), and
+(host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s apart; [`vm/common.sh`](vm/common.sh) omits `hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot `AP #2 TPR=0xf0` deadlock, and selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx` on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in Windows PatchGuard `0x109`/`0x115`), and
 (on test failures) `guest_diagnostics.txt` (recent `System`/`Application`/`TaskScheduler`/`WMI-Activity`
 events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
 
@@ -95,20 +95,8 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
 Dumps are uploaded as `crash-dump-<os>-<shard>-a<run_attempt>` and analyzed by `kd.exe` with
 `.reload /f dokan3.sys`, `!analyze -v`, `kP 30`, `dv /t /i /V`, `lmvm dokan3`, `!running -it`, `!locks`,
 `!stacks 2 dokan`, and `!verifier 0x1`. The full raw output is uploaded in the `crash-analysis` artifact,
-and key bugcheck/stack/lock/Dokan/Verifier sections are posted to the job summary.
-
-**Known intermittent (Server 2025 `shard1` PatchGuard):** on Server 2025, `shard1` has occasionally hit
-PatchGuard (`CRITICAL_STRUCTURE_CORRUPTION`, `0x109`, type `0x115`) under nested KVM during IFSTest. The
-dumps show all Dokan threads idle and no lock contention, and it has not been reproduced outside nested
-KVM. Rather than using a blanket `continue-on-error`, `build-and-test.yml` passes
-`ALLOW_PATCHGUARD_0X109=true` to `run_vm_tests.sh` for `server2025` `shard1` only: if System Event 1001
-matches both `0x109` and `0x115`, `run_vm_tests.sh` retries once on a fresh overlay, and tolerates it with
-a warning only if `0x109`/`0x115` reproduces on the retry — while still uploading `MEMORY.DMP.7z` for
-`kd.exe` analysis (`analyze_crash_dumps.ps1` posts the excerpt to the job summary and fails if
-`MODULE_NAME`/`IMAGE_NAME` directly names `dokan3`, though asynchronous PatchGuard `0x109` usually blames
-`nt`/`ntkrnlmp.exe` regardless, so the real protection is the other 7 matrix legs failing hard on `0x109`
-plus reviewing the posted dump summary). Every other test failure, hang, or crash on Server 2025 `shard1`
-fails hard.
+and key bugcheck/stack/lock/Dokan/Verifier sections are posted to the job summary. Every crash or hang
+on all 8 matrix legs fails hard.
 
 ## VM images
 
@@ -164,10 +152,7 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
    `--strict` gate condition (`if ($Shard -in @('all', 'shard1'))`), and the `switch ($Shard)` block
    (keeping `all` equal to the union of all shards).
 2. Update [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml): update
-   `jobs.vm-test.strategy.matrix.shard`, and keep the `ALLOW_PATCHGUARD_0X109` env expression in
-   `vm-test`'s `Run tests in VM` step (plus the matching `crash-dump-server2025-shard1` check in
-   [`analyze_crash_dumps.ps1`](analyze_crash_dumps.ps1)) aligned with whichever shard runs the Server
-   2025 IFSTest workload.
+   `jobs.vm-test.strategy.matrix.shard`.
 
 ## Security model for pull requests
 
