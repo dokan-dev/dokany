@@ -146,11 +146,6 @@ NTSTATUS rename_stream_locked(filenode *node,
   return STATUS_SUCCESS;
 }
 
-bool is_node_delete_pending(const filenode &node) {
-  std::shared_lock<std::shared_mutex> node_lock(node.node_mutex);
-  return node.delete_pending;
-}
-
 // A node rename needs an open of the node itself or of its unnamed ::$DATA
 // stream; opens of named streams can only rename streams.
 NTSTATUS check_move_source(const open_handle &handle) {
@@ -166,8 +161,10 @@ NTSTATUS check_move_source(const open_handle &handle) {
 }
 
 // Non-POSIX replacement rules for an existing target node: only a closed,
-// writable, non-delete-pending regular file can be replaced.
-NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing) {
+// writable, non-delete-pending regular file whose DELETE access (or parent
+// FILE_DELETE_CHILD) is granted can be replaced.
+NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing,
+                            HANDLE imp_token, bool parent_allows_delete_child) {
   if (!replace_if_existing) {
     return STATUS_OBJECT_NAME_COLLISION;
   }
@@ -178,6 +175,35 @@ NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing) {
   if (target.delete_pending || target.total_open_handles > 0 ||
       (target.attributes & FILE_ATTRIBUTE_READONLY) != 0) {
     return STATUS_ACCESS_DENIED;
+  }
+  if (!parent_allows_delete_child &&
+      !target.security.check_single_right(imp_token, DELETE)) {
+    return STATUS_ACCESS_DENIED;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS check_dst_parent_move_access(const filenode &dst_parent,
+                                      bool src_is_directory, bool check_add,
+                                      bool check_delete_child, HANDLE imp_token,
+                                      bool restore_bypass,
+                                      bool *delete_child_allowed_out) {
+  *delete_child_allowed_out = restore_bypass;
+  std::shared_lock<std::shared_mutex> parent_lock(dst_parent.node_mutex);
+  if (dst_parent.delete_pending) {
+    return STATUS_DELETE_PENDING;
+  }
+  if (check_add && !restore_bypass) {
+    const ACCESS_MASK add_right =
+        src_is_directory ? static_cast<ACCESS_MASK>(FILE_ADD_SUBDIRECTORY)
+                         : static_cast<ACCESS_MASK>(FILE_ADD_FILE);
+    if (!dst_parent.security.check_single_right(imp_token, add_right)) {
+      return STATUS_ACCESS_DENIED;
+    }
+  }
+  if (check_delete_child && !restore_bypass) {
+    *delete_child_allowed_out =
+        dst_parent.security.check_single_right(imp_token, FILE_DELETE_CHILD);
   }
   return STATUS_SUCCESS;
 }
@@ -283,14 +309,18 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
   std::shared_ptr<file_stream> replaced_stream;
 
   // A full target path must name the handle's own file; shared tree_mutex_
-  // keeps that resolution valid until the rename commits.
+  // keeps that resolution valid until the rename commits. Skip ancestor
+  // FILE_TRAVERSE here because dokan3.sys expands bare stream-only targets
+  // (":new") into full paths, and [MS-FSA] 2.1.5.15.12.1 does not re-traverse
+  // ancestor directories for stream renames on an already-open handle.
   std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_, std::defer_lock);
   if (full_target != nullptr) {
     tree_lock.lock();
     std::shared_ptr<filenode> dst_parent;
     std::shared_ptr<filenode> dst_node;
     const NTSTATUS trav =
-        traverse_locked(*full_target, exact_case, &dst_parent, &dst_node);
+        traverse_locked(*full_target, exact_case, /*imp_token=*/nullptr,
+                        /*bypass_traverse=*/true, &dst_parent, &dst_node);
     if (trav != STATUS_SUCCESS || dst_node != node) {
       return STATUS_INVALID_PARAMETER;
     }
@@ -315,7 +345,9 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
 // rename rules of [MS-FSA] 2.1.5.15.12.
 NTSTATUS fs_filenodes::move_node(open_handle *handle,
                                  const parsed_path &dst_parsed,
-                                 bool replace_if_existing, bool exact_case) {
+                                 bool replace_if_existing, bool exact_case,
+                                 HANDLE imp_token, bool bypass_traverse,
+                                 bool restore_bypass) {
   // Declared before tree_lock so a replaced node is destroyed after unlock.
   std::shared_ptr<filenode> old_parent;
   std::shared_ptr<filenode> dst_parent;
@@ -333,16 +365,14 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
   }
 
   const NTSTATUS trav =
-      traverse_locked(dst_parsed, exact_case, &dst_parent, &dst_node);
+      traverse_locked(dst_parsed, exact_case, imp_token, bypass_traverse,
+                      &dst_parent, &dst_node);
   if (trav != STATUS_SUCCESS) {
     return trav;
   }
   const NTSTATUS cycle_status = validate_subtree_cycle_locked(src, dst_parent);
   if (cycle_status != STATUS_SUCCESS) {
     return cycle_status;
-  }
-  if (is_node_delete_pending(*dst_parent)) {
-    return STATUS_DELETE_PENDING;
   }
 
   const std::wstring &dst_name = dst_parsed.components.back();
@@ -355,7 +385,18 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
       return STATUS_OBJECT_NAME_COLLISION;
     }
   }
-  if (dst_node == src) {
+
+  const bool moving_entry = dst_node != src;
+  bool dst_parent_allows_delete_child = false;
+  const NTSTATUS parent_status = check_dst_parent_move_access(
+      *dst_parent, src->is_directory, /*check_add=*/moving_entry,
+      /*check_delete_child=*/moving_entry && dst_node != nullptr, imp_token,
+      restore_bypass, &dst_parent_allows_delete_child);
+  if (parent_status != STATUS_SUCCESS) {
+    return parent_status;
+  }
+
+  if (!moving_entry) {
     return rename_node_in_place_locked(src, old_parent, dst_name,
                                        handle->frozen_times_mask);
   }
@@ -364,7 +405,8 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
   }
   if (dst_node != nullptr) {
     const NTSTATUS replace_status =
-        check_node_replace(*dst_node, replace_if_existing);
+        check_node_replace(*dst_node, replace_if_existing, imp_token,
+                           dst_parent_allows_delete_child);
     if (replace_status != STATUS_SUCCESS) {
       return replace_status;
     }
@@ -403,6 +445,9 @@ NTSTATUS fs_filenodes::move(open_handle *handle, std::wstring_view new_filename,
     // reject POSIX rename semantics per [MS-FSCC] 2.4.43.
     return STATUS_NOT_SUPPORTED;
   }
+  if ((handle->granted_access & DELETE) == 0) {
+    return STATUS_ACCESS_DENIED;
+  }
 
   // Only FILE_RENAME_REPLACE_IF_EXISTS is honored; read-only targets are
   // always rejected.
@@ -437,7 +482,20 @@ NTSTATUS fs_filenodes::move(open_handle *handle, std::wstring_view new_filename,
     return move_stream(handle, &dst_parsed, dst_parsed.kind,
                        dst_parsed.stream_name, replace_if_existing, exact_case);
   }
-  return move_node(handle, dst_parsed, replace_if_existing, exact_case);
+
+  scoped_handle imp_token;
+  const NTSTATUS dup_status =
+      duplicate_to_impersonation_token(handle->opener_token.get(), &imp_token);
+  if (dup_status != STATUS_SUCCESS) {
+    return dup_status;
+  }
+  const bool restore_bypass =
+      handle->opened_for_backup_intent &&
+      has_enabled_privilege(imp_token.get(), privilege_kind::kRestore);
+  const bool bypass_traverse =
+      can_bypass_traverse(imp_token.get(), handle->opened_for_backup_intent);
+  return move_node(handle, dst_parsed, replace_if_existing, exact_case,
+                   imp_token.get(), bypass_traverse, restore_bypass);
 }
 
 }  // namespace memfs

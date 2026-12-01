@@ -29,11 +29,11 @@ Dokan integration plumbing from the in-memory storage engine:
 | File | Responsibility |
 | :--- | :--- |
 | `memfs_helper.h` / `memfs_helper.cpp` | Strict NT path and stream parser (`::$DATA`, `:name:$DATA`, `::$INDEX_ALLOCATION`, `:$I30:$INDEX_ALLOCATION`, internal NTFS attribute rejection), component validation (`<= 255` UTF-16 code units), and 1:1 `$UpCase` folding via dynamically resolved `ntdll!RtlUpcaseUnicodeChar` (no `ntdll.lib` dependency). |
-| `memfs_security.h` / `memfs_security.cpp` | Self-relative `security_descriptor` query/update wrapper (backed by internal RAII Win32 handle/heap/SDDL guards) and root security descriptor initialization from `TokenUser` and `TokenPrimaryGroup`. |
-| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, four independent timestamps including `ChangeTime`, security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context (including per-handle timestamp freeze mask). |
-| `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, startup registry policy readers, bounded metadata tunneling cache under `tree_mutex_`, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
-| `filenodes_create.cpp` | `fs_filenodes::open_or_create` path resolution, create/open disposition and read-only enforcement, share-access acquisition, and new file/directory/ADS creation. |
-| `filenodes_move.cpp` | `fs_filenodes::move`: node rename and stream rename state machines (see [Rename Semantics](#rename-semantics-movefile)). |
+| `memfs_security.h` / `memfs_security.cpp` | Move-only `scoped_handle`, on-demand `DuplicateTokenEx` impersonation helper, privilege checks, `security_descriptor` backed by `CreatePrivateObjectSecurityEx` / `GetPrivateObjectSecurity` / `SetPrivateObjectSecurityEx` / `DestroyPrivateObjectSecurity`, `AccessCheck` evaluation, owner-assignability validation, and root descriptor initialization. |
+| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, four independent timestamps including `ChangeTime`, persistent security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context (retaining live `opener_token`, `granted_access`, backup-intent flag, and per-handle timestamp freeze mask). |
+| `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, `FILE_TRAVERSE` ancestor checking, startup registry policy readers, bounded metadata tunneling cache under `tree_mutex_`, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
+| `filenodes_create.cpp` | `fs_filenodes::open_or_create` path resolution, `AccessCheck` and privilege enforcement, child security descriptor inheritance, create/open disposition and read-only enforcement, share-access acquisition, and new file/directory/ADS creation. |
+| `filenodes_move.cpp` | `fs_filenodes::move`: `DELETE` / `FILE_ADD_*` / `FILE_DELETE_CHILD` access enforcement plus node rename and stream rename state machines (see [Rename Semantics](#rename-semantics-movefile)). |
 
 Include hierarchy (strictly acyclic):
 
@@ -50,7 +50,7 @@ filenodes.cpp        -> filenodes.h, memfs_security.h
 filenodes_create.cpp -> filenodes.h
 filenodes_move.cpp   -> filenodes.h
 memfs.cpp            -> memfs.h, memfs_operations.h
-memfs_operations.cpp -> memfs_operations.h, memfs.h, filenodes.h, filenode.h, memfs_helper.h
+memfs_operations.cpp -> memfs_operations.h, memfs.h, filenodes.h, filenode.h, memfs_helper.h, memfs_security.h
 main.cpp             -> memfs.h
 ```
 
@@ -109,13 +109,17 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   `FindFiles`, and `FindStreams` encode `AllocationSize == 0` with
   `EndOfFile > 0` as `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not
   auto-align `EndOfFile`.
-- **Directory Enumeration (`FindFiles`) & Security Sizing (`GetFileSecurity`):**
+- **Directory Enumeration (`FindFiles`) & Persistent Security (`FILE_PERSISTENT_ACLS`):**
   With `FindFilesWithPattern = nullptr`, `memfs_findfiles` snapshots `.`, `..`
   (on non-root directories), and all children in one pass and aborts with
-  `STATUS_NO_MEMORY` if `FillFindData` returns non-zero. `memfs_getfilesecurity`
-  returns `STATUS_NOT_IMPLEMENTED` when a node has no explicit descriptor (so
-  Dokan synthesizes a default descriptor) and `STATUS_BUFFER_OVERFLOW` with
-  `*LengthNeeded` when the caller buffer is too small.
+  `STATUS_NO_MEMORY` if `FillFindData` returns non-zero.
+  `memfs_getvolumeinformation` advertises `FILE_PERSISTENT_ACLS`, every
+  `filenode` owns a persistent self-relative security descriptor shared across
+  all of its alternate data streams, `memfs_getfilesecurity` queries it
+  directly via `GetPrivateObjectSecurity` (returning `STATUS_BUFFER_OVERFLOW`
+  with `*LengthNeeded` when the buffer is too small), and
+  `memfs_getfileinformation` populates `DOKAN_FILE_INFORMATION::EffectiveAccess`
+  via `AccessCheck(..., MAXIMUM_ALLOWED, ...)`.
 - **Public SDK Header Surface:**
   The sample sources compile strictly against the public `<dokan/dokan.h>`
   header, standard Win32/C++17 headers, and `spdlog`, without internal headers
@@ -146,8 +150,8 @@ Node renames:
 | A parent directory of the target does not exist | `STATUS_OBJECT_PATH_NOT_FOUND` | |
 | A directory is renamed into itself | `STATUS_INVALID_PARAMETER` | `[MS-FSA]` 2.1.5.15.12. |
 | A directory is moved beneath one of its descendants | `STATUS_ACCESS_DENIED` | Keeps the tree acyclic. Through Dokan the target parent is an open descendant, which is how NTFS arrives at the same status. |
-| The target parent directory is delete-pending | `STATUS_DELETE_PENDING` | Prevents moving an entry into a directory queued for deletion. |
 | A case-sensitive open targets a name that differs from an existing sibling only in case (case-insensitive mount) | `STATUS_OBJECT_NAME_COLLISION` | The `$UpCase`-keyed children map can hold only one of the two names. |
+| The target parent directory is delete-pending (or lacks `FILE_ADD_*` for a moving entry) | `STATUS_DELETE_PENDING` / `STATUS_ACCESS_DENIED` | Prevents moving an entry into a directory queued for deletion or without add permission (see [Security Descriptors, ACL Inheritance & `AccessCheck`](#security-descriptors-acl-inheritance--accesscheck)). |
 | The target is the source itself | `STATUS_SUCCESS` | Same name: no-op, even without `FILE_RENAME_REPLACE_IF_EXISTS`. Case-only change: the stored name is updated in place, unless the source is a directory with open descendants (`STATUS_ACCESS_DENIED`). |
 | The source is a directory with open descendants | `STATUS_ACCESS_DENIED` | Opens of the directory itself are allowed. |
 | The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
@@ -236,6 +240,57 @@ capped at `65536`; disabled if either registry value is `0`):
 | Directory create or non-replacing rename-in | Erase any stale entry for `(parent_index, key)` | Directories never consume tunneled `CreationTime` (nor populate on delete/rename-out) |
 | Replacing rename (`move_node`, `dst_node != nullptr`) | No destination lookup (occupied target has no live entry) | Keeps `src`'s own `CreationTime`; never records replaced `dst_node` |
 | Case-only or self rename (`dst_node == src`) | No tunnel record or consume | Preserves `src`'s `CreationTime` |
+
+## Security Descriptors, ACL Inheritance & `AccessCheck`
+
+Every `filenode` owns a persistent self-relative Win32 `SECURITY_DESCRIPTOR`
+managed by the Private Object Security API (`CreatePrivateObjectSecurityEx`,
+`GetPrivateObjectSecurity`, `SetPrivateObjectSecurityEx`, and
+`DestroyPrivateObjectSecurity`) using the standard file/directory
+`GENERIC_MAPPING` (`FILE_GENERIC_READ`, `FILE_GENERIC_WRITE`,
+`FILE_GENERIC_EXECUTE`, `FILE_ALL_ACCESS`). Alternate data streams share the
+owning `filenode`'s descriptor.
+
+- **Requestor Token Discipline:** `memfs_createfile` calls
+  `DokanOpenRequestorToken` before acquiring any store lock and fails closed
+  with `STATUS_ACCESS_DENIED` if the token cannot be opened. The live token
+  handle is owned by `open_handle::opener_token` (RAII `scoped_handle`, closed
+  in `~open_handle` / `CloseFile` and on every error path). Before calling
+  Win32 security APIs (`AccessCheck`, `CreatePrivateObjectSecurityEx`,
+  `SetPrivateObjectSecurityEx`, `PrivilegeCheck`), `memfs` duplicates the live
+  token on demand via `DuplicateTokenEx(..., SecurityImpersonation,
+  TokenImpersonation, ...)` outside store locks so both primary caller tokens
+  and post-open privilege adjustments (such as disabling `SeRestorePrivilege`
+  after opening a handle) are reflected accurately. Because Dokan exposes
+  `DokanOpenRequestorToken` only during `ZwCreateFile`, later-operation checks
+  (`MoveFile`, `SetFileSecurity`, `GetFileInformation`) evaluate that opener
+  token rather than a separate later-caller subject context.
+- **Root Descriptor & Child Inheritance:** The volume root `\` is initialized
+  at startup from a duplicated process impersonation token with the protected
+  NTFS data-volume-root DACL (`BA: FA`, `SY: FA`, `AU: 0x1301bf`,
+  `BU: 0x1200a9`) and `SE_DACL_AUTO_INHERITED`. New children inherit from
+  their parent via `CreatePrivateObjectSecurityEx` with
+  `SEF_AVOID_PRIVILEGE_CHECK`, adding `SEF_DACL_AUTO_INHERIT` and
+  `SEF_SACL_AUTO_INHERIT` whenever the creator omits an explicit ACL (or
+  requests auto-inheritance) so explicit non-auto-inherited descriptors such as
+  `D:P(...)` preserve their exact control flags (and omitting
+  `SEF_DEFAULT_OWNER_FROM_PARENT` and `SEF_DEFAULT_GROUP_FROM_PARENT` so
+  children default owner/group from the creator token and expand `CREATOR
+  OWNER` / `CREATOR GROUP` ACEs). Intra-volume moves preserve the source node's
+  security descriptor without re-inheriting the destination directory's DACL.
+
+Access enforcement rules (`[MS-FSA]` 2.1.5.1, 2.1.5.14, 2.1.5.15.12, 2.1.5.17):
+
+| Operation / Condition | Rule | Status on Failure |
+| :--- | :--- | :--- |
+| Ancestor directory walk (`CreateFile`, `MoveFile`) | Checks `FILE_TRAVERSE` on each ancestor directory unless `SeChangeNotifyPrivilege` (or `SeBackupPrivilege` / `SeRestorePrivilege` with `FILE_OPEN_FOR_BACKUP_INTENT`) is enabled. | `STATUS_ACCESS_DENIED` |
+| New child creation (`CreateFile`) | Requires `FILE_ADD_FILE` (file) or `FILE_ADD_SUBDIRECTORY` (directory) on the parent directory unless bypassed by `SeRestorePrivilege` + `FILE_OPEN_FOR_BACKUP_INTENT`. Creator SDs with audit/alarm SACL ACEs require `SeSecurityPrivilege` (`STATUS_PRIVILEGE_NOT_HELD`), and mandatory labels exceeding the caller's integrity level require `SeRelabelPrivilege` (`STATUS_INVALID_LABEL`). | `STATUS_ACCESS_DENIED` / `STATUS_PRIVILEGE_NOT_HELD` / `STATUS_INVALID_LABEL` |
+| Existing open (`CreateFile`) | Bypasses DACL evaluation only when `DesiredAccess == 0` (never for `SYNCHRONIZE`-only opens). Evaluates mapped `DesiredAccess` plus synthesized disposition rights (`DELETE` for `FILE_SUPERSEDE`, `FILE_WRITE_DATA` for `FILE_OVERWRITE*` and new ADS creation) via `AccessCheck` (handling NULL vs. empty DACLs, explicit deny vs. inherited allow, owner implicit `READ_CONTROL \| WRITE_DAC`, Low IL `NO_WRITE_UP`, and `FILE_EXECUTE`-only image mapping). | `STATUS_ACCESS_DENIED` |
+| Parent Grants & Privilege Overrides (`CreateFile`) | Parent `FILE_DELETE_CHILD` satisfies `DELETE` and parent `FILE_LIST_DIRECTORY` satisfies `FILE_READ_ATTRIBUTES` even when the child's DACL denies them (`[MS-FSA]` 2.1.5.1.2.1). `FILE_OPEN_FOR_BACKUP_INTENT` applies `SeBackupPrivilege` (read/traverse rights) and `SeRestorePrivilege` (`FILE_GENERIC_WRITE \| WRITE_DAC \| WRITE_OWNER \| DELETE`); `SeTakeOwnershipPrivilege` grants `WRITE_OWNER`; `ACCESS_SYSTEM_SECURITY` requires enabled `SeSecurityPrivilege`. | `STATUS_ACCESS_DENIED` / `STATUS_PRIVILEGE_NOT_HELD` |
+| Delete Disposition (`SetFileDisposition`) | Handle must hold `DELETE` in `granted_access`. | `STATUS_ACCESS_DENIED` |
+| Node / Stream Rename (`MoveFile`) | Source handle must hold `DELETE`. Non-in-place node moves require `FILE_ADD_FILE` / `FILE_ADD_SUBDIRECTORY` on destination parent, and replacing an existing file requires `DELETE` on the target or `FILE_DELETE_CHILD` on the destination parent (unless `SeRestorePrivilege` + backup intent). Stream renames do not re-traverse ancestor directories (`[MS-FSA]` 2.1.5.15.12.1). | `STATUS_ACCESS_DENIED` |
+| `GetFileSecurity` / `SetFileSecurity` | Enforces handle `granted_access` (`READ_CONTROL` for owner/group/DACL/label/attribute/scope queries; `WRITE_DAC` for DACL/attribute/scope updates; `WRITE_OWNER` for owner/group/label updates; `ACCESS_SYSTEM_SECURITY` for SACL). `OWNER_SECURITY_INFORMATION` additionally requires the new owner SID to match `TokenUser`, an enabled `SE_GROUP_OWNER` group in `TokenGroups`, or enabled `SeRestorePrivilege`; `LABEL_SECURITY_INFORMATION` enforces `SeRelabelPrivilege` for labels above the caller's integrity level. | `STATUS_ACCESS_DENIED` / `STATUS_INVALID_OWNER` / `STATUS_INVALID_LABEL` |
+| `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...) \| handle->granted_access` against a fresh impersonation duplicate of `open_handle::opener_token` (ORing `granted_access` avoids reporting `0`, which `dokan3.dll` maps to `FILE_ALL_ACCESS`). | *(reported in `FileStat*`)* |
 
 ## Building & Running
 

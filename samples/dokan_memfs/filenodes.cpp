@@ -131,6 +131,23 @@ void apply_disposition_flag(bool delete_flag, bool* pending, bool* confirmed) {
   }
 }
 
+void apply_base_disposition_flag(bool delete_flag, filenode *node,
+                                 open_handle *handle) {
+  apply_disposition_flag(delete_flag, &node->delete_pending,
+                         &node->delete_confirmed);
+  if (delete_flag) {
+    if (!handle->set_base_delete_pending) {
+      handle->set_base_delete_pending = true;
+      ++node->delete_setter_handles;
+    }
+  } else if (handle->set_base_delete_pending) {
+    handle->set_base_delete_pending = false;
+    if (node->delete_setter_handles > 0) {
+      --node->delete_setter_handles;
+    }
+  }
+}
+
 bool unlink_named_stream_locked(filenode *node,
                                 const std::shared_ptr<file_stream> &stream) {
   const std::wstring key = upcase_string(stream->canonical_name);
@@ -142,11 +159,15 @@ bool unlink_named_stream_locked(filenode *node,
   return false;
 }
 
-void release_handle_counts_locked(filenode* node, file_stream* stream,
-                                  uint8_t share_reservation) {
+void release_handle_counts_locked(filenode *node, file_stream *stream,
+                                  uint8_t share_reservation,
+                                  bool plain_base_file) {
   stream->share_access.release(share_reservation);
   if (stream->open_handles > 0) {
     --stream->open_handles;
+  }
+  if (plain_base_file && stream->plain_base_open_handles > 0) {
+    --stream->plain_base_open_handles;
   }
   if (node->total_open_handles > 0) {
     --node->total_open_handles;
@@ -174,16 +195,26 @@ void finish_named_stream_cleanup_locked(
 // Releases handle share state and refcounts, then updates delete state.
 // delete_confirmed distinguishes a committed kernel-confirmed delete (or
 // FILE_DELETE_ON_CLOSE handle) from a speculative SetFileDisposition that the
-// kernel later rejected (for example MmFlushImageSection on SEC_IMAGE); when
-// the last handle closes without confirmation, delete_pending is rolled back.
+// kernel later rejected (for example MmFlushImageSection on SEC_IMAGE).
+// dokan3.sys only sets DeletePending on the last handle's Cleanup
+// (sys/cleanup.c:138-139), so we only roll back here when the last handle on
+// the stream closes without confirmation; mid-flight reconciliation while
+// another plain base-file handle stays open runs in open_existing_node_locked.
 void release_and_update_delete_state_locked(open_handle *handle,
                                             bool kernel_delete_pending,
                                             bool allow_base_delete,
                                             bool update_last_access) {
   const std::shared_ptr<filenode>& node = handle->node;
   const std::shared_ptr<file_stream>& stream = handle->stream;
+  if (handle->set_base_delete_pending) {
+    handle->set_base_delete_pending = false;
+    if (node->delete_setter_handles > 0) {
+      --node->delete_setter_handles;
+    }
+  }
   release_handle_counts_locked(node.get(), stream.get(),
-                               handle->share_reservation_mask);
+                               handle->share_reservation_mask,
+                               handle->opened_plain_base_file);
   if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(
         node.get(), stream, handle->opened_delete_on_close,
@@ -226,7 +257,7 @@ fs_filenodes::fs_filenodes(bool case_sensitive)
       tunnel_max_entries_(query_tunnel_max_entries()) {
   constexpr bool kIsDirectory = true;
   root_ = std::make_shared<filenode>(1, L"\\", kIsDirectory,
-                                     FILE_ATTRIBUTE_DIRECTORY, nullptr);
+                                     FILE_ATTRIBUTE_DIRECTORY);
   init_root_security_descriptor(&root_->security);
 }
 
@@ -423,17 +454,28 @@ bool fs_filenodes::has_open_descendant_locked(
 }
 
 NTSTATUS fs_filenodes::traverse_locked(
-    const parsed_path& parsed, bool exact_case,
-    std::shared_ptr<filenode>* parent_out,
-    std::shared_ptr<filenode>* target_out) const {
+    const parsed_path &parsed, bool exact_case, HANDLE imp_token,
+    bool bypass_traverse, std::shared_ptr<filenode> *parent_out,
+    std::shared_ptr<filenode> *target_out) const {
   if (parsed.is_root()) {
     *parent_out = nullptr;
     *target_out = root_;
     return STATUS_SUCCESS;
   }
 
+  auto check_traverse = [&](const filenode &dir) {
+    if (bypass_traverse) {
+      return true;
+    }
+    std::shared_lock<std::shared_mutex> node_lock(dir.node_mutex);
+    return dir.security.check_single_right(imp_token, FILE_TRAVERSE);
+  };
+
   std::shared_ptr<filenode> cur = root_;
   for (size_t i = 0; i + 1 < parsed.components.size(); ++i) {
+    if (!check_traverse(*cur)) {
+      return STATUS_ACCESS_DENIED;
+    }
     std::shared_ptr<filenode> next =
         find_child_locked(cur, parsed.components[i], exact_case);
     if (next == nullptr || !next->is_directory) {
@@ -442,6 +484,9 @@ NTSTATUS fs_filenodes::traverse_locked(
     cur = std::move(next);
   }
 
+  if (!check_traverse(*cur)) {
+    return STATUS_ACCESS_DENIED;
+  }
   *parent_out = cur;
   *target_out = find_child_locked(cur, parsed.components.back(), exact_case);
   return STATUS_SUCCESS;
@@ -552,6 +597,9 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
       handle->stream == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
+  if ((handle->granted_access & DELETE) == 0) {
+    return STATUS_ACCESS_DENIED;
+  }
   const bool delete_flag = (disposition_flags & FILE_DISPOSITION_DELETE) != 0;
   const bool ignore_readonly =
       (disposition_flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) != 0;
@@ -571,8 +619,7 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
     if (delete_flag && node == root_) {
       return STATUS_CANNOT_DELETE;
     }
-    apply_disposition_flag(delete_flag, &node->delete_pending,
-                           &node->delete_confirmed);
+    apply_base_disposition_flag(delete_flag, node.get(), handle);
     return STATUS_SUCCESS;
   }
 
@@ -590,8 +637,7 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
     apply_disposition_flag(delete_flag, &stream.delete_pending,
                            &stream.delete_confirmed);
   } else {
-    apply_disposition_flag(delete_flag, &node->delete_pending,
-                           &node->delete_confirmed);
+    apply_base_disposition_flag(delete_flag, node.get(), handle);
   }
   return STATUS_SUCCESS;
 }
