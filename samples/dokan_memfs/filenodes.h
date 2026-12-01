@@ -83,6 +83,9 @@ struct create_request {
   bool delete_on_close() const {
     return (create_options & FILE_DELETE_ON_CLOSE) != 0;
   }
+  bool backup_intent() const {
+    return (create_options & FILE_OPEN_FOR_BACKUP_INTENT) != 0;
+  }
 };
 
 // Returns true for NT create dispositions where returning
@@ -93,6 +96,9 @@ inline bool disposition_uses_collision_for_existing_open(ULONG disposition) {
          disposition == FILE_SUPERSEDE;
 }
 
+// Per-open context internal to filenodes_create.cpp.
+struct open_context;
+
 // In-memory directory tree owning the root filenode and namespace topology.
 // One instance exists per Dokan mount.
 class fs_filenodes {
@@ -101,8 +107,9 @@ class fs_filenodes {
   fs_filenodes(const fs_filenodes&) = delete;
   fs_filenodes& operator=(const fs_filenodes&) = delete;
 
-  NTSTATUS open_or_create(const create_request& req, bool* is_directory_out,
-                          std::unique_ptr<open_handle>* handle_out);
+  NTSTATUS open_or_create(const create_request &req, scoped_handle opener_token,
+                          bool *is_directory_out,
+                          std::unique_ptr<open_handle> *handle_out);
 
   void cleanup_handle(open_handle* handle, bool kernel_delete_pending);
 
@@ -171,26 +178,20 @@ class fs_filenodes {
       const std::shared_ptr<filenode>& node);
   static bool has_open_descendant_locked(const std::shared_ptr<filenode> &dir);
 
-  NTSTATUS traverse_locked(const parsed_path& parsed, bool exact_case,
-                           std::shared_ptr<filenode>* parent_out,
-                           std::shared_ptr<filenode>* target_out) const;
+  NTSTATUS traverse_locked(const parsed_path &parsed, bool exact_case,
+                           HANDLE imp_token, bool bypass_traverse,
+                           std::shared_ptr<filenode> *parent_out,
+                           std::shared_ptr<filenode> *target_out) const;
 
-  NTSTATUS open_or_create_locked(const create_request& req,
-                                 const parsed_path& parsed, bool exact_case,
-                                 bool allow_create, bool* is_directory_out,
-                                 std::unique_ptr<open_handle>* handle_out);
+  NTSTATUS open_or_create_locked(bool exact_case, bool allow_create,
+                                 open_context *ctx);
 
-  NTSTATUS open_existing_node_locked(const create_request& req,
-                                     const parsed_path& parsed,
-                                     const std::shared_ptr<filenode>& target,
-                                     bool* is_directory_out,
-                                     std::unique_ptr<open_handle>* handle_out);
+  NTSTATUS open_existing_node_locked(const std::shared_ptr<filenode> &parent,
+                                     const std::shared_ptr<filenode> &target,
+                                     open_context *ctx);
 
-  NTSTATUS create_new_node_locked(const create_request& req,
-                                  const parsed_path& parsed,
-                                  const std::shared_ptr<filenode>& parent,
-                                  bool* is_directory_out,
-                                  std::unique_ptr<open_handle>* handle_out);
+  NTSTATUS create_new_node_locked(const std::shared_ptr<filenode> &parent,
+                                  open_context *ctx);
 
   void finish_delete_unlink_locked(
       const std::shared_ptr<filenode> &node, bool can_unlink,
@@ -215,7 +216,9 @@ class fs_filenodes {
                        stream_kind dst_kind, std::wstring_view dst_stream_name,
                        bool replace_if_existing, bool exact_case);
   NTSTATUS move_node(open_handle *handle, const parsed_path &dst_parsed,
-                     bool replace_if_existing, bool exact_case);
+                     bool replace_if_existing, bool exact_case,
+                     HANDLE imp_token, bool bypass_traverse,
+                     bool restore_bypass);
 
   const bool mount_case_sensitive_;
   const bool last_access_updates_enabled_;

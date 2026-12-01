@@ -475,7 +475,7 @@ LONGLONG filetimes::get_current_time() {
 }
 
 filenode::filenode(uint64_t index, std::wstring name, bool directory,
-                   DWORD file_attr, PDOKAN_IO_SECURITY_CONTEXT security_context)
+                   DWORD file_attr)
     : file_index(index),
       is_directory(directory),
       canonical_name(std::move(name)),
@@ -485,10 +485,6 @@ filenode::filenode(uint64_t index, std::wstring name, bool directory,
     dir_share_stream = std::make_shared<file_stream>(L"");
   } else {
     streams.emplace(std::wstring(), std::make_shared<file_stream>(L""));
-  }
-  if (security_context != nullptr &&
-      security_context->AccessState.SecurityDescriptor != nullptr) {
-    security.assign(security_context->AccessState.SecurityDescriptor);
   }
 }
 
@@ -555,11 +551,20 @@ void filenode::touch_directory_modified() {
                                  /*update_last_access=*/false);
 }
 
-void filenode::fill_file_information(const file_stream &stream,
-                                     PDOKAN_FILE_INFORMATION out) const {
+NTSTATUS filenode::fill_file_information(const file_stream &stream,
+                                         HANDLE opener_token,
+                                         ACCESS_MASK granted_access,
+                                         PDOKAN_FILE_INFORMATION out) const {
   if (out == nullptr) {
-    return;
+    return STATUS_INVALID_PARAMETER;
   }
+  scoped_handle imp_token;
+  const NTSTATUS dup_status =
+      duplicate_to_impersonation_token(opener_token, &imp_token);
+  if (dup_status != STATUS_SUCCESS) {
+    return dup_status;
+  }
+
   std::shared_lock<std::shared_mutex> node_lock(node_mutex);
   out->FileAttributes = attributes;
   out->CreationTime.QuadPart = times.creation;
@@ -568,6 +573,11 @@ void filenode::fill_file_information(const file_stream &stream,
   out->ChangeTime.QuadPart = times.change;
   out->FileIndex = file_index;
   out->NumberOfLinks = 1;
+  // OR in granted_access so backup/restore/parent-derived handles never report
+  // 0 (which dokan3.dll treats as an unpopulated sentinel and maps to
+  // FILE_ALL_ACCESS).
+  out->EffectiveAccess =
+      security.compute_effective_access(imp_token.get()) | granted_access;
 
   if (!is_directory_index_stream(stream)) {
     stream.get_sizes(&out->EndOfFile.QuadPart, &out->AllocationSize.QuadPart);
@@ -575,6 +585,7 @@ void filenode::fill_file_information(const file_stream &stream,
     out->EndOfFile.QuadPart = 0;
     out->AllocationSize.QuadPart = 0;
   }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS filenode::set_basic_information(
@@ -620,9 +631,15 @@ NTSTATUS filenode::set_basic_information(
 }
 
 NTSTATUS filenode::query_security(SECURITY_INFORMATION security_information,
+                                  ACCESS_MASK granted_access,
                                   PSECURITY_DESCRIPTOR out_buffer,
                                   ULONG buffer_length,
                                   PULONG length_needed) const {
+  const ACCESS_MASK required =
+      required_access_for_query_security(security_information);
+  if ((granted_access & required) != required) {
+    return STATUS_ACCESS_DENIED;
+  }
   std::shared_lock<std::shared_mutex> node_lock(node_mutex);
   return security.query(security_information, out_buffer, buffer_length,
                         length_needed);
@@ -630,9 +647,40 @@ NTSTATUS filenode::query_security(SECURITY_INFORMATION security_information,
 
 NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
                                 PSECURITY_DESCRIPTOR modification,
+                                ACCESS_MASK granted_access, HANDLE opener_token,
                                 const std::atomic<uint8_t> &frozen_times_mask) {
+  if (modification == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const ACCESS_MASK required =
+      required_access_for_set_security(security_information);
+  if ((granted_access & required) != required) {
+    return STATUS_ACCESS_DENIED;
+  }
+  scoped_handle imp_token;
+  const NTSTATUS dup_status =
+      duplicate_to_impersonation_token(opener_token, &imp_token);
+  if (dup_status != STATUS_SUCCESS) {
+    return dup_status;
+  }
+  if ((security_information & OWNER_SECURITY_INFORMATION) != 0) {
+    const NTSTATUS owner_status =
+        validate_owner_assignable(imp_token.get(), modification);
+    if (owner_status != STATUS_SUCCESS) {
+      return owner_status;
+    }
+  }
+  if ((security_information & LABEL_SECURITY_INFORMATION) != 0) {
+    const NTSTATUS label_status =
+        validate_label_assignable(imp_token.get(), modification);
+    if (label_status != STATUS_SUCCESS) {
+      return label_status;
+    }
+  }
+
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-  const NTSTATUS status = security.update(security_information, modification);
+  const NTSTATUS status =
+      security.update(security_information, modification, imp_token.get());
   if (status == STATUS_SUCCESS) {
     bump_change_time_locked(frozen_times_mask.load(std::memory_order_acquire));
   }
@@ -641,12 +689,18 @@ NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
 
 open_handle::open_handle(std::shared_ptr<filenode> target_node,
                          std::shared_ptr<file_stream> target_stream,
+                         scoped_handle token, ACCESS_MASK granted,
                          uint8_t share_reservation, bool delete_on_close,
-                         bool case_sensitive)
+                         bool backup_intent, bool case_sensitive,
+                         bool plain_base_file)
     : node(std::move(target_node)),
       stream(std::move(target_stream)),
+      opener_token(std::move(token)),
+      granted_access(granted),
       share_reservation_mask(share_reservation),
       opened_delete_on_close(delete_on_close),
-      request_case_sensitive(case_sensitive) {}
+      opened_for_backup_intent(backup_intent),
+      request_case_sensitive(case_sensitive),
+      opened_plain_base_file(plain_base_file) {}
 
 }  // namespace memfs

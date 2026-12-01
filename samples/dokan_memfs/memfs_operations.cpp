@@ -31,6 +31,7 @@ THE SOFTWARE.
 #include "filenodes.h"
 #include "filenode.h"
 #include "memfs_helper.h"
+#include "memfs_security.h"
 
 #include <spdlog/spdlog.h>
 #include <cstdint>
@@ -83,12 +84,14 @@ ULONG get_allocation_unit_size(PDOKAN_FILE_INFO dokan_file_info) {
 
 }  // namespace
 
-// ZwCreateFile contract: sets dokan_file_info->IsDirectory and stores an owned
-// open_handle* in dokan_file_info->Context on every successful open/create. For
-// FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE, returning
-// STATUS_OBJECT_NAME_COLLISION signals Dokan that an existing object was opened
-// (completing with FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED). Timestamp
-// and tunneling rules for create/overwrite live in fs_filenodes (see README).
+// ZwCreateFile contract: acquires the caller's live requestor token before
+// taking any store lock (failing closed with STATUS_ACCESS_DENIED on failure),
+// delegates access checking, inheritance, and share validation to fs_filenodes,
+// and stores an owned open_handle* in dokan_file_info->Context on every
+// successful open/create. For FILE_OPEN_IF, FILE_OVERWRITE_IF, and
+// FILE_SUPERSEDE, returning STATUS_OBJECT_NAME_COLLISION signals Dokan that an
+// existing object was opened (completing with FILE_OPENED / FILE_OVERWRITTEN /
+// FILE_SUPERSEDED).
 static NTSTATUS DOKAN_CALLBACK
 memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
                  ACCESS_MASK desired_access, ULONG file_attributes,
@@ -97,6 +100,13 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs == nullptr) {
     return STATUS_INVALID_PARAMETER;
+  }
+
+  scoped_handle opener_token(DokanOpenRequestorToken(dokan_file_info));
+  if (!opener_token.valid()) {
+    spdlog::error(L"CreateFile: DokanOpenRequestorToken failed for {}",
+                  file_name);
+    return STATUS_ACCESS_DENIED;
   }
 
   create_request req;
@@ -112,7 +122,8 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
 
   bool is_directory = false;
   std::unique_ptr<open_handle> handle;
-  const NTSTATUS status = fs->open_or_create(req, &is_directory, &handle);
+  const NTSTATUS status =
+      fs->open_or_create(req, std::move(opener_token), &is_directory, &handle);
 
   if (handle != nullptr) {
     dokan_file_info->IsDirectory = static_cast<UCHAR>(is_directory);
@@ -244,9 +255,10 @@ memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
 }
 
 // GetFileInformation contract: reports all four independent timestamps
-// (including ChangeTime) and independent AllocationSize using
+// (including ChangeTime), independent AllocationSize (using
 // DOKAN_ALLOCATION_SIZE_ZERO when AllocationSize == 0 and EndOfFile > 0 so
-// dokan3.dll does not auto-align EndOfFile.
+// dokan3.dll does not auto-align EndOfFile), and EffectiveAccess evaluated
+// against the node's security descriptor via AccessCheck(..., MAXIMUM_ALLOWED).
 static NTSTATUS DOKAN_CALLBACK
 memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
                          PDOKAN_FILE_INFO dokan_file_info) {
@@ -258,7 +270,14 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
     return STATUS_INVALID_HANDLE;
   }
 
-  handle->node->fill_file_information(*handle->stream, buffer);
+  const NTSTATUS status = handle->node->fill_file_information(
+      *handle->stream, handle->opener_token.get(), handle->granted_access,
+      buffer);
+  if (status != STATUS_SUCCESS) {
+    spdlog::warn(L"GetFileInformation: {} failed status={:#x}", file_name,
+                 static_cast<ULONG>(status));
+    return status;
+  }
   spdlog::info(L"GetFileInformation: {} Attrs={:#x} Size={} Alloc={}",
                file_name, buffer->FileAttributes, buffer->EndOfFile.QuadPart,
                buffer->AllocationSize.QuadPart);
@@ -472,7 +491,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_getdiskfreespace(
 
 // GetVolumeInformation contract: advertises FILE_CASE_SENSITIVE_SEARCH because
 // memfs honors per-request SL_CASE_SENSITIVE (DokanFileInfo->CaseSensitive) as
-// well as mount-wide /b, alongside case preservation and alternate streams.
+// well as mount-wide /b, alongside case preservation, persistent ACLs, and
+// alternate streams.
 static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
     LPWSTR volume_name_buffer, DWORD volume_name_size,
     LPDWORD volume_serial_number, LPDWORD maximum_component_length,
@@ -490,8 +510,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
   }
   if (filesystem_flags != nullptr) {
     *filesystem_flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
-                        FILE_NAMED_STREAMS;
+                        FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS |
+                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_NAMED_STREAMS;
   }
   if (filesystem_name_buffer != nullptr && filesystem_name_size > 0) {
     wcscpy_s(filesystem_name_buffer, filesystem_name_size, L"NTFS");
@@ -515,9 +535,10 @@ memfs_unmounted(PDOKAN_FILE_INFO /*dokan_file_info*/) {
   return STATUS_SUCCESS;
 }
 
-// GetFileSecurity contract: returning STATUS_NOT_IMPLEMENTED when no explicit
-// security descriptor is stored lets Dokan synthesize a default descriptor;
-// oversized descriptors return STATUS_BUFFER_OVERFLOW with *length_needed set.
+// GetFileSecurity contract: enforces READ_CONTROL / ACCESS_SYSTEM_SECURITY on
+// the open handle and queries the owning filenode's persistent self-relative
+// descriptor via GetPrivateObjectSecurity, returning STATUS_BUFFER_OVERFLOW
+// with *length_needed set when the caller buffer is too small.
 static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
@@ -531,12 +552,15 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
     return STATUS_INVALID_HANDLE;
   }
   return handle->node->query_security(
-      *security_information, security_descriptor, buffer_length, length_needed);
+      *security_information, handle->granted_access, security_descriptor,
+      buffer_length, length_needed);
 }
 
-// SetFileSecurity contract: applies the requested security modification to the
-// owning filenode and, on success, advances unfrozen ChangeTime without
-// modifying LastWriteTime.
+// SetFileSecurity contract: enforces handle WRITE_DAC / WRITE_OWNER /
+// ACCESS_SYSTEM_SECURITY, validates OWNER_SECURITY_INFORMATION assignability
+// against a fresh impersonation duplicate of opener_token, updates the node's
+// persistent descriptor via SetPrivateObjectSecurityEx, and advances unfrozen
+// ChangeTime without modifying LastWriteTime on success.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG /*buffer_length*/,
@@ -549,8 +573,9 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
-  return handle->node->set_security(*security_information, security_descriptor,
-                                    handle->frozen_times_mask);
+  return handle->node->set_security(
+      *security_information, security_descriptor, handle->granted_access,
+      handle->opener_token.get(), handle->frozen_times_mask);
 }
 
 // FindStreams contract: enumerates "::$DATA" (for regular files) and all named

@@ -5,10 +5,6 @@
     "memfs_drive": {
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
-        "CreateOpenTest.BackupPrivilegeBypassesDenyDacl": {
-          "reason": "memfs does not enforce persistent DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
@@ -17,25 +13,13 @@
           "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h:190-199) and DokanDispatchCreate (sys/create.c:895-918) do not forward Irp->Overlay.AllocationSize to DOKAN_OPERATIONS::ZwCreateFile",
           "gap": "GAP-09"
         },
-        "CreateOpenTest.NtSupersedeVsOverwriteDaclAccess": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity and does not evaluate DACLs",
-          "gap": "GAP-20"
-        },
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
           "gap": "GAP-05"
         },
-        "CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl": {
-          "reason": "memfs does not enforce persistent DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
           "reason": "dokan3.sys DokanDispatchCreate unconditionally strips trailing backslashes before checking directory status, allowing regular-file opens/creates with trailing '\\'",
           "gap": "GAP-14"
-        },
-        "CreateOpenTest.ZeroDesiredAccessOpensMetadataThroughExclusiveAndDenyDacl": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
         },
         "DataIoTest.CompressionSetGetAndCompressedFileSize": {
           "reason": "Dokan does not support NTFS file compression (FSCTL_SET_COMPRESSION returns ERROR_INVALID_FUNCTION)",
@@ -200,7 +184,7 @@
           "gap": "GAP-26"
         },
         "InfoQueriesTest.GetVolumeInformationNtfsFeatureFlags": {
-          "reason": "memfs does not advertise full NTFS volume capability flags (persistent ACLs, sparse, reparse, hard links, EAs)",
+          "reason": "memfs does not advertise full NTFS volume capability flags (sparse, reparse, hard links, EAs)",
           "gap": "GAP-28"
         },
         "InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint": {
@@ -246,10 +230,6 @@
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
           "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:117-120), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesSecurityFilter": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
           "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:352) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:311)",
@@ -473,121 +453,13 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "SecurityAclTest.CopyFileInheritsDestinationDaclUnlikeMove": {
-          "reason": "memfs does not implement DACL inheritance/access checks and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.CreatorGroupSidExpandsOnInheritedAce": {
-          "reason": "memfs does not implement DACL inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.CreatorOwnerSidExpandsOnInheritedAce": {
-          "reason": "memfs does not implement DACL inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DaclInheritanceFromParentDirectory": {
-          "reason": "memfs does not implement DACL inheritance/access checks and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DeleteRightVsParentDeleteChildRight": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DirectoryAddFileVsAddSubdirectoryRightsDistinct": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DirectoryGenericRightsMapToSpecificRights": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DirectoryListAndCreateFileAccessEnforcement": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.DirectoryTraverseAccessEnforcement": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.ExplicitDenyOverridesAllowAndExplicitChildAllowOverridesInheritedDeny": {
-          "reason": "memfs does not evaluate DACLs or inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.FileExecuteOnlyAllowsImageMappingDeniesReadData": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.GranularAttributeAndEaAccessRightsEnforcement": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.InheritanceFlagsInheritOnlyAndNoPropagate": {
-          "reason": "memfs does not implement DACL inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.LowIntegrityCallerDeniedWriteUpToUnlabeledFile": {
-          "reason": "memfs does not evaluate DACLs or mandatory integrity labels during memfs_createfile",
-          "gap": "GAP-20"
-        },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
           "gap": "GAP-06"
         },
-        "SecurityAclTest.NtQueryAndSetSecurityObjectDirect": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.NullDaclGrantsAllVsEmptyDaclDeniesAll": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.ObjectInheritOnlyVsContainerInheritOnly": {
-          "reason": "memfs does not implement DACL inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.OwnerImplicitReadControlAndWriteDac": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.RenameAllowedByParentDeleteChildWhenFileDeniesDelete": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.RenameDeniedWithoutDeleteOrParentDeleteChild": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.SaclGetAndSet": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename": {
-          "reason": "memfs does not implement DACL inheritance and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.SecurityObjectApisEnforceHandleAccessMasks": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.SetDenyReadDaclEnforcesAccessDenied": {
-          "reason": "memfs does not enforce deny-read DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.TakeOwnershipWithPrivilegeAndWriteOwner": {
-          "reason": "memfs does not evaluate DACLs/ownership and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
-        "SecurityAclTest.WriteDataAndAppendDataAccessEnforcement": {
-          "reason": "memfs does not evaluate DACLs and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
-          "gap": "GAP-20"
-        },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink a file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
           "gap": "GAP-21"
-        },
-        "StreamsTest.SecurityDescriptorSharedBetweenBaseFileAndAlternateStream": {
-          "reason": "memfs leaves default filenode security descriptors null, causing memfs_setfilesecurity to return STATUS_INVALID_SECURITY_DESCR",
-          "gap": "GAP-20"
         },
         "StreamsTest.SparseNamedStreamZeroDataAndAllocatedRanges": {
           "reason": "Dokan does not support sparse files or sparse alternate data streams",
@@ -600,10 +472,6 @@
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
-        },
-        "TimestampsAttrsTest.SecurityChangeUpdatesChangeTimeNotLastWriteTime": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
-          "gap": "GAP-20"
         },
         "TimestampsAttrsTest.SetFileAttributesCannotClearSparseFlag": {
           "reason": "Dokan does not support sparse files (FSCTL_SET_SPARSE returns ERROR_INVALID_FUNCTION)",

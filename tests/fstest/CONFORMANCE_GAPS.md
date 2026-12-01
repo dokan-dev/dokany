@@ -52,8 +52,8 @@ corrupt mapped-file and image-delete invariants:
 ## Executive Summary
 
 Some tests fail for distinct root causes on different targets (for example,
-`SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename` is tracked
-under `GAP-20` on `memfs` and hits the UNC rename bug in `GAP-03` on
+`RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` is tracked under
+`GAP-04` on local `mirror` and hits the UNC rename bug in `GAP-03` on
 `mirror_unc`). Exact per-target counts and modifiers live in the JSON manifests
 under `baselines/`.
 
@@ -72,7 +72,6 @@ under `baselines/`.
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-22](#gap-22-reparse-points-symbolic-links-and-junctions) | Reparse Points, Symbolic Links, and Junctions | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-23](#gap-23-hard-links-filelinkinformation-and-enumeration) | Hard Links (`FileLinkInformation`) and Enumeration | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -587,82 +586,6 @@ paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
 
-### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
-
-- **Severity:** Unimplemented NTFS Feature
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [File Security and Access Rights][win32-file-security],
-[MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing], and
-[MS-FSA 2.1.5.17 (Setting Security Information)][ms-fsa-setsec], NTFS volumes
-store persistent security descriptors (shared between a base file and its
-alternate streams), inherit ACEs according to `OI`/`CI`/`IO`/`NP` flags on
-create and copy while preserving them across intra-volume rename, enforce
-DACL evaluation (including explicit-deny precedence, `DELETE` vs
-`FILE_DELETE_CHILD`, `FILE_TRAVERSE`, owner rights, handle access masks, and
-privileges), map generic directory rights, and support `NtSetSecurityObject`
-for DACLs, owners, and SACLs.
-
-**Observed Dokan Behavior:**
-`memfs_createfile` (`samples/dokan_memfs/memfs_operations.cpp`) and
-`fs_filenodes::open_or_create` (`samples/dokan_memfs/filenodes_create.cpp`) do
-not evaluate DACLs, do not propagate inheritable ACEs from parent directories,
-and `memfs_getvolumeinformation` does not advertise `FILE_PERSISTENT_ACLS`.
-Although `memfs` implements `memfs_getfilesecurity` and
-`memfs_setfilesecurity` (`samples/dokan_memfs/memfs_operations.cpp`, delegating
-to `security_descriptor` in `samples/dokan_memfs/memfs_security.cpp`),
-`filenode::filenode` (`samples/dokan_memfs/filenode.cpp`) leaves
-`security.data == nullptr` and `security.size == 0` on default-created nodes
-(whenever no explicit `SecurityDescriptor` is passed at create time). Subsequent
-`memfs_setfilesecurity` calls therefore return `STATUS_INVALID_SECURITY_DESCR`
-and reject `SetFileSecurity` / `NtSetSecurityObject` DACL and SACL updates.
-
-**Covered Tests:**
-
-<!-- markdownlint-disable MD013 -->
-
-- `CreateOpenTest.BackupPrivilegeBypassesDenyDacl` (`memfs`)
-- `CreateOpenTest.NtSupersedeVsOverwriteDaclAccess` (`memfs`)
-- `CreateOpenTest.RestorePrivilegeBypassesWriteDenyDacl` (`memfs`)
-- `CreateOpenTest.ZeroDesiredAccessOpensMetadataThroughExclusiveAndDenyDacl`
-  (`memfs`)
-- `InfoQueriesTest.ReadDirectoryChangesSecurityFilter` (`memfs`)
-- `SecurityAclTest.CopyFileInheritsDestinationDaclUnlikeMove` (`memfs`)
-- `SecurityAclTest.CreatorGroupSidExpandsOnInheritedAce` (`memfs`)
-- `SecurityAclTest.CreatorOwnerSidExpandsOnInheritedAce` (`memfs`)
-- `SecurityAclTest.DaclInheritanceFromParentDirectory` (`memfs`)
-- `SecurityAclTest.DeleteRightVsParentDeleteChildRight` (`memfs`)
-- `SecurityAclTest.DirectoryAddFileVsAddSubdirectoryRightsDistinct` (`memfs`)
-- `SecurityAclTest.DirectoryGenericRightsMapToSpecificRights` (`memfs`)
-- `SecurityAclTest.DirectoryListAndCreateFileAccessEnforcement` (`memfs`)
-- `SecurityAclTest.DirectoryTraverseAccessEnforcement` (`memfs`)
-- `SecurityAclTest.ExplicitDenyOverridesAllowAndExplicitChildAllowOverridesInheritedDeny`
-  (`memfs`)
-- `SecurityAclTest.FileExecuteOnlyAllowsImageMappingDeniesReadData` (`memfs`)
-- `SecurityAclTest.GranularAttributeAndEaAccessRightsEnforcement` (`memfs`)
-- `SecurityAclTest.InheritanceFlagsInheritOnlyAndNoPropagate` (`memfs`)
-- `SecurityAclTest.LowIntegrityCallerDeniedWriteUpToUnlabeledFile` (`memfs`)
-- `SecurityAclTest.NtQueryAndSetSecurityObjectDirect` (`memfs`)
-- `SecurityAclTest.NullDaclGrantsAllVsEmptyDaclDeniesAll` (`memfs`)
-- `SecurityAclTest.ObjectInheritOnlyVsContainerInheritOnly` (`memfs`)
-- `SecurityAclTest.OwnerImplicitReadControlAndWriteDac` (`memfs`)
-- `SecurityAclTest.RenameAllowedByParentDeleteChildWhenFileDeniesDelete`
-  (`memfs`)
-- `SecurityAclTest.RenameDeniedWithoutDeleteOrParentDeleteChild` (`memfs`)
-- `SecurityAclTest.SaclGetAndSet` (`memfs`)
-- `SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename` (`memfs`)
-- `SecurityAclTest.SecurityObjectApisEnforceHandleAccessMasks` (`memfs`)
-- `SecurityAclTest.SetDenyReadDaclEnforcesAccessDenied` (`memfs`)
-- `SecurityAclTest.TakeOwnershipWithPrivilegeAndWriteOwner` (`memfs`)
-- `SecurityAclTest.WriteDataAndAppendDataAccessEnforcement` (`memfs`)
-- `StreamsTest.SecurityDescriptorSharedBetweenBaseFileAndAlternateStream`
-  (`memfs`)
-- `TimestampsAttrsTest.SecurityChangeUpdatesChangeTimeNotLastWriteTime`
-  (`memfs`)
-
-<!-- markdownlint-enable MD013 -->
-
 ### GAP-21: POSIX Delete, Rename, and Extended Disposition Flags
 
 - **Severity:** Unimplemented NTFS Feature
@@ -1012,14 +935,15 @@ advertising accurate NTFS capability flags.
 `STATUS_INVALID_PARAMETER` for `FileFsSectorSizeInformation` and
 `FileFsControlInformation`, while `DokanVolumeUserFsRequest`
 (`sys/fscontrol.c`) rejects `FSCTL_READ_FILE_USN_DATA` with
-`STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`). In volume
-queries, `memfs_getvolumeinformation`
-(`samples/dokan_memfs/memfs_operations.cpp`) omits persistent ACL, sparse,
-reparse, hard-link, and EA flags, while `MirrorGetVolumeInformation`
+`STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`). In volume queries,
+`memfs_getvolumeinformation` (`samples/dokan_memfs/memfs_operations.cpp`) sets
+`FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS | FILE_SUPPORTS_REMOTE_STORAGE |
+FILE_NAMED_STREAMS`, and `MirrorGetVolumeInformation`
 (`samples/dokan_mirror/mirror_operations.c`) sets `FILE_CASE_PRESERVED_NAMES |
 FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS | FILE_UNICODE_ON_DISK |
 FILE_SUPPORTS_REMOTE_STORAGE` (and ORs `FILE_CASE_SENSITIVE_SEARCH` when `/b`
-is passed) but omits sparse, reparse, hard-link, and EA flags.
+is passed); both omit sparse, reparse, hard-link, and EA flags.
 
 **Covered Tests:**
 
@@ -1074,7 +998,6 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [ms-fsa-ea]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/837b03b6-963e-46cb-8457-4d7a8d9b1eef
 [ms-fsa-link]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/df33b8a1-6385-48b4-8255-a0cd7c963a70
 [ms-fsa-rename]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/48574d75-4dcf-448c-af9f-5ccab3d5c90a
-[ms-fsa-setsec]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4873729e-c85e-47a3-b457-3bf7962624d5
 [ms-fsa-oplock]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/38f0898f-517f-47dc-9f06-e17f0e5eb46d
 [ms-fscc-fsctl]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/e44db832-51e6-4034-81c8-ce79490e6df0
 [ms-fscc-fileinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/a9bcadbf-8d26-47ab-af96-3bc55627685e
@@ -1089,7 +1012,6 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [win32-rdc-ex]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesexw
 [win32-fileid-desc]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_descriptor
 [win32-hardlinks]: https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions
-[win32-file-security]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights
 [win32-sparse]: https://learn.microsoft.com/en-us/windows/win32/fileio/sparse-files
 [win32-reparse]: https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
 [win32-compression]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-compression-and-decompression

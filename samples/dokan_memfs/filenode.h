@@ -161,6 +161,7 @@ struct file_stream {
   LONGLONG allocation_size = 0;
   LONGLONG valid_data_length = 0;
   uint32_t open_handles = 0;
+  uint32_t plain_base_open_handles = 0;
   bool delete_pending = false;
   bool delete_confirmed = false;
   share_access_table share_access;
@@ -180,8 +181,7 @@ struct filetimes {
 
 // Unified file/directory node owning shared MFT-level metadata and all streams.
 struct filenode {
-  filenode(uint64_t index, std::wstring name, bool directory, DWORD file_attr,
-           PDOKAN_IO_SECURITY_CONTEXT security_context);
+  filenode(uint64_t index, std::wstring name, bool directory, DWORD file_attr);
   filenode(const filenode&) = delete;
   filenode& operator=(const filenode&) = delete;
 
@@ -201,15 +201,18 @@ struct filenode {
   void touch_last_access(const std::atomic<uint8_t> &frozen_times_mask);
   void touch_renamed(const std::atomic<uint8_t> &frozen_times_mask);
   void touch_directory_modified();
-  void fill_file_information(const file_stream &stream,
-                             PDOKAN_FILE_INFORMATION out) const;
+  NTSTATUS fill_file_information(const file_stream &stream, HANDLE opener_token,
+                                 ACCESS_MASK granted_access,
+                                 PDOKAN_FILE_INFORMATION out) const;
   NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION &basic_info,
                                  std::atomic<uint8_t> &frozen_times_mask);
   NTSTATUS query_security(SECURITY_INFORMATION security_information,
+                          ACCESS_MASK granted_access,
                           PSECURITY_DESCRIPTOR out_buffer, ULONG buffer_length,
                           PULONG length_needed) const;
   NTSTATUS set_security(SECURITY_INFORMATION security_information,
                         PSECURITY_DESCRIPTOR modification,
+                        ACCESS_MASK granted_access, HANDLE opener_token,
                         const std::atomic<uint8_t> &frozen_times_mask);
 
   // True if stream is this directory's index stream (lock-free: identity
@@ -236,6 +239,7 @@ struct filenode {
   security_descriptor security;
   bool delete_pending = false;
   bool delete_confirmed = false;
+  uint32_t delete_setter_handles = 0;
   uint32_t total_open_handles = 0;
   // Data streams keyed by $UpCase(stream_name). Regular files always hold an
   // entry at key L"" for ::$DATA; directories store only named ADS here.
@@ -251,9 +255,10 @@ struct filenode {
 // CloseFile destroys the handle.
 struct open_handle {
   open_handle(std::shared_ptr<filenode> target_node,
-              std::shared_ptr<file_stream> target_stream,
-              uint8_t share_reservation, bool delete_on_close,
-              bool case_sensitive);
+              std::shared_ptr<file_stream> target_stream, scoped_handle token,
+              ACCESS_MASK granted, uint8_t share_reservation,
+              bool delete_on_close, bool backup_intent, bool case_sensitive,
+              bool plain_base_file);
   ~open_handle() = default;
 
   open_handle(const open_handle&) = delete;
@@ -266,11 +271,19 @@ struct open_handle {
 
   const std::shared_ptr<filenode> node;
   const std::shared_ptr<file_stream> stream;
+  const scoped_handle opener_token;
+  const ACCESS_MASK granted_access;
   const uint8_t share_reservation_mask;
   const bool opened_delete_on_close;
+  const bool opened_for_backup_intent;
   const bool request_case_sensitive;
+  const bool opened_plain_base_file;
   std::atomic<bool> cleaned_up{false};
   std::atomic<uint8_t> frozen_times_mask{0};
+  // Protected by node->node_mutex: tracks whether this handle set base
+  // node->delete_pending via SetFileDisposition (paired with
+  // filenode::delete_setter_handles).
+  bool set_base_delete_pending = false;
 };
 
 }  // namespace memfs
