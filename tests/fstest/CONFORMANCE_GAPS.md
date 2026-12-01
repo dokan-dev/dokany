@@ -52,9 +52,10 @@ corrupt mapped-file and image-delete invariants:
 ## Executive Summary
 
 Some tests fail for distinct root causes on different targets (for example,
-`RenameMoveTest.RenameUpdatesFileChangeTime` is tracked under `GAP-09` on
-`memfs` and hits the UNC rename bug in `GAP-03` on `mirror_unc`). Exact
-per-target counts and modifiers live in the JSON manifests under `baselines/`.
+`SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename` is tracked
+under `GAP-20` on `memfs` and hits the UNC rename bug in `GAP-03` on
+`mirror_unc`). Exact per-target counts and modifiers live in the JSON manifests
+under `baselines/`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -66,13 +67,11 @@ per-target counts and modifiers live in the JSON manifests under `baselines/`.
 | [GAP-06](#gap-06-supersede-maximum-allowed-and-read-only-opens) | `FILE_SUPERSEDE`, `MAXIMUM_ALLOWED`, and Read-Only Opens | `memfs`, `mirror` | Semantic Bug |
 | [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
 | [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
-| [GAP-09](#gap-09-changetime-aliasing-allocationsize-and-dir-sizing) | `ChangeTime` Aliasing, `AllocationSize`, and Dir Sizing | `memfs`, `mirror` | Semantic Bug |
-| [GAP-10](#gap-10-memfs-timestamp-sentinels-updates-and-archive-bit) | `memfs` Timestamp Sentinels, Updates, and Archive Bit | `memfs` | Semantic Bug |
+| [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
 | [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-complete-if-oplocked) | Oplock Breaks, Batch Ordering, and `FILE_COMPLETE_IF_OPLOCKED` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-18](#gap-18-memfs-alternate-data-stream-semantics) | `memfs` Alternate Data Stream Semantics | `memfs` | Semantic Bug |
 | [GAP-20](#gap-20-memfs-persistent-acls-inheritance-and-access-checks) | `memfs` Persistent ACLs, Inheritance, and Access Checks | `memfs` | Unimplemented NTFS Feature |
 | [GAP-21](#gap-21-posix-delete-rename-and-extended-disposition-flags) | POSIX Delete/Rename and Extended Disposition Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-22](#gap-22-reparse-points-symbolic-links-and-junctions) | Reparse Points, Symbolic Links, and Junctions | `memfs`, `mirror` | Unimplemented NTFS Feature |
@@ -380,40 +379,31 @@ handle; however, on `mirror_unc`, MUP/`dokan3.sys` still accepts unaligned
 - `DataIoTest.MemoryMappedWriteFileVisibleInView` (`memfs`, `mirror`)
 - `DataIoTest.NoBufferingUnalignedSeekOffsetRejected` (`mirror_unc`)
 
-### GAP-09: `ChangeTime` Aliasing, `AllocationSize`, and Dir Sizing
+### GAP-09: Initial `AllocationSize` and Directory Read-Write Status
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1.1–2.1.5.1.2 (`AllocationSize`)][ms-fsa-open-existing],
-[MS-FSA 2.1.5.15.1 (`FileAllocationInformation`)][ms-fsa-alloc],
-[MS-FSA 2.1.5.15.2 (`FileBasicInformation`)][ms-fsa-basic],
-[MS-FSA 2.1.5.15.5 (`FileEndOfFileInformation`)][ms-fsa-eof], and
-[`FILE_VALID_DATA_LENGTH_INFORMATION`][wdk-vdl-info], `ChangeTime` is stored
-independently from `LastWriteTime` (updating on metadata and rename operations
-without altering `LastWriteTime`), `AllocationSize` honors create-time
-preallocation and persists independently above `EndOfFile`, setting
-`FileValidDataLengthInformation` requires `SeManageVolumePrivilege` and
-rejects values `< current VDL` or `> EndOfFile` with
-`STATUS_INVALID_PARAMETER`, and setting EOF or allocation size on a directory
-handle fails with `STATUS_INVALID_PARAMETER`.
+[`ZwCreateFile`][wdk-zwcreatefile], and
+[MS-FSA 2.1.5.3 / 2.1.5.4 (Read / Write)][ms-fsa-events], creating a file with
+a non-zero `AllocationSize` preallocates space independently above `EndOfFile`,
+and `ReadFile` / `WriteFile` on a directory handle fail with
+`STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) without modifying
+the directory.
 
 **Observed Dokan Behavior:**
 Although the Dokan v3.0 `DOKAN_OPERATIONS` ABI (`dokan/dokan.h`) carries
 NT-native `DOKAN_FILE_INFORMATION` (`ChangeTime`, independent
 `AllocationSize`), atomic `SetFileBasicInformation`, and optional
 `SetValidDataLength` (with central `SeManageVolumePrivilege` capture in
-`dokan/create.c` and validation in `dokan/setfile.c`), `CREATE_CONTEXT`
-(`sys/public.h:190-199`) / `DOKAN_OPERATIONS::ZwCreateFile` still do not
-forward create-time `Irp->Overlay.AllocationSize`. Both `mirror`
+`dokan/create.c` and validation in `dokan/setfile.c`), and both `mirror`
 (`samples/dokan_mirror/mirror_operations.c`) and `memfs`
-(`samples/dokan_memfs/filenode.cpp`, `memfs_operations.cpp`) now persist
-independent `AllocationSize` and implement `SetValidDataLength`, but `memfs`
-still leaves `DOKAN_FILE_INFORMATION::ChangeTime = 0` (causing
-`DokanResolveChangeTime` in `dokan/fileinfo.c` to fall back to
-`LastWriteTime`) and ignores incoming `ChangeTime` in
-`SetFileBasicInformation`. In addition, `DokanInitializeFcb`
+(`samples/dokan_memfs/`) persist independent `ChangeTime` and `AllocationSize`
+and implement `SetValidDataLength`, `CREATE_CONTEXT` (`sys/public.h:190-199`) /
+`DOKAN_OPERATIONS::ZwCreateFile` still do not forward create-time
+`Irp->Overlay.AllocationSize`. In addition, `DokanInitializeFcb`
 (`sys/util/fcb.c:54-57`) still initializes `ValidDataLength` to `MAXLONGLONG`,
 and `DokanDispatchRead` (`sys/read.c:146`) / `DokanDispatchWrite`
 (`sys/write.c:75`) return `STATUS_INVALID_PARAMETER` instead of
@@ -425,67 +415,6 @@ handles.
 - `CreateOpenTest.NtCreateFileInitialAllocationSize` (`memfs`, `mirror`)
 - `DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction`
   (`memfs`, `mirror`)
-- `RenameMoveTest.RenameUpdatesFileChangeTime` (`memfs`)
-- `TimestampsAttrsTest.ExplicitChangeTimeRoundTripsIndependently` (`memfs`)
-- `TimestampsAttrsTest.MetadataChangeUpdatesChangeTimeNotLastWriteTime`
-  (`memfs`)
-- `TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime` (`memfs`)
-
-### GAP-10: `memfs` Timestamp Sentinels, Updates, and Archive Bit
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.2 (`FileBasicInformation`)][ms-fsa-basic],
-[MS-FSA 2.1.5.15.5 (`FileEndOfFileInformation`)][ms-fsa-eof],
-[MS-FSCC 2.6 (`File Attributes`)][ms-fscc-attrs], and Windows NTFS metadata
-tunneling, writes, `SetEndOfFile`, and `TRUNCATE_EXISTING` advance
-`LastWriteTime` and `ChangeTime` and set `FILE_ATTRIBUTE_ARCHIVE`; creating or
-deleting a child advances the parent directory's `LastWriteTime`; explicit
-timestamp sets freeze subsequent auto-updates on that handle; sentinel `-1`
-freezes updates; sentinel `-2` (Windows 10 1809+) resumes auto-updates;
-negative `FILETIME` values below `-2` fail with `STATUS_INVALID_PARAMETER`;
-and 15-second metadata tunneling preserves `CreationTime` across rapid
-delete/rename-and-recreate cycles.
-
-**Observed Dokan Behavior:**
-In `samples/dokan_memfs/filenodes_create.cpp` and `memfs_operations.cpp`, file
-create and overwrite paths set `FILE_ATTRIBUTE_ARCHIVE`, but `memfs_writefile`,
-`memfs_setendoffile`, and `memfs_setallocationsize` never update
-`times.last_write` or re-set `FILE_ATTRIBUTE_ARCHIVE` (breaking both
-`SetEndOfFile` and Win32 `TRUNCATE_EXISTING`, which truncates via
-`SetAllocationSize`/`SetEndOfFile`). `memfs_setfilebasicinformation` stores any
-positive timestamp verbatim without tracking per-handle freeze/unfreeze state
-for explicit sets, `-1`, or `-2`; and `memfs_readfile` never advances
-`times.last_access` when the host NTFS
-`NtfsDisableLastAccessUpdate` registry policy enables last-access updates
-(note: that policy key is `ntfs.sys`-private). In
-`samples/dokan_memfs/filenodes_create.cpp`, `filenodes.cpp`, and
-`filenodes_move.cpp`, `fs_filenodes::open_or_create`,
-`fs_filenodes::cleanup_handle`, and `fs_filenodes::move` never update parent
-directory `filenode` `times.last_write`, and `memfs` implements no 15-second
-metadata tunneling cache (`FsRtlAddToTunnelCache` / `FsRtlFindInTunnelCache`).
-
-**Covered Tests:**
-
-<!-- markdownlint-disable MD013 -->
-
-- `NamingPathsTest.MetadataTunnelingPreservesCreationTime` (`memfs`)
-- `RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes` (`memfs`)
-- `TimestampsAttrsTest.ArchiveBitSetOnCreateAndWriteAfterClear` (`memfs`)
-- `TimestampsAttrsTest.HandleExplicitSetFileTimeFreezesSubsequentAutoUpdateOnSameHandle`
-  (`memfs`)
-- `TimestampsAttrsTest.ParentDirLastWriteTimeOnChildCreateDeleteNotWrite`
-  (`memfs`)
-- `TimestampsAttrsTest.ReadAdvancesLastAccessTimeWhenUpdatesEnabled` (`memfs`)
-- `TimestampsAttrsTest.SentinelMinusOneFreezesTimestampUpdates` (`memfs`)
-- `TimestampsAttrsTest.SentinelMinusTwoRestoresTimestampUpdates` (`memfs`)
-- `TimestampsAttrsTest.SetEndOfFileAndTruncateUpdateLastWriteAndArchive`
-  (`memfs`)
-- `TimestampsAttrsTest.WriteUpdatesLastWriteTimeAndChangeTime` (`memfs`)
-
-<!-- markdownlint-enable MD013 -->
 
 ### GAP-11: Oplock Breaks, Batch Ordering, and Complete-If-Oplocked
 
@@ -657,36 +586,6 @@ paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
 
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
-
-### GAP-18: `memfs` Alternate Data Stream Semantics
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [File Streams][win32-file-streams],
-[MS-FSA 2.1.5.4 (Write)][ms-fsa-events], and
-[MS-FSCC 2.6 (`File Attributes`)][ms-fscc-attrs], writing to an alternate data
-stream must update the base file's `LastWriteTime` and `ChangeTime` and set
-`FILE_ATTRIBUTE_ARCHIVE` on the base file.
-
-**Observed Dokan Behavior:**
-`memfs` models alternate data streams as unified `file_stream` objects on a
-single `filenode` (`samples/dokan_memfs/filenode.h`, `filenodes.cpp`,
-`filenodes_create.cpp`, `filenodes_move.cpp`, `memfs_helper.cpp`) with `$UpCase`
-stream lookup, independent sizes and share modes, strict syntax/internal-type
-validation, `::$DATA` and `::$INDEX_ALLOCATION` aliases, stream-preserving
-base-file renames, and full alternate and default stream-rename semantics in
-`fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`). However,
-`memfs_writefile` (`samples/dokan_memfs/memfs_operations.cpp`) does not yet set
-`FILE_ATTRIBUTE_ARCHIVE` or update `LastWriteTime`/`ChangeTime` on the base
-file when writing to an alternate data stream, leaving only
-`StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` failing on
-`memfs`.
-
-**Covered Tests:**
-
-- `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName` (`memfs`)
 
 ### GAP-20: `memfs` Persistent ACLs, Inheritance, and Access Checks
 
@@ -1170,11 +1069,8 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [ms-fsa-wildcard]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/38f095fc-efd0-4054-a690-3a1ec4b9015c
 [ms-fsa-allinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/f67e52b2-f327-463d-8621-e1262d1487ea
 [ms-fsa-normname]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/074a169b-2a78-4389-9dbd-0275ccb9552d
-[ms-fsa-alloc]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/3c415516-7787-430b-9db7-27bde29a39ca
-[ms-fsa-basic]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/68e3bdae-4cf0-424a-93ef-97b5e408ec96
 [ms-fsa-disp]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/d316718d-ef57-45db-9ff0-eb31e0b3c66f
 [ms-fsa-disp-ex]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/114c000d-5aae-4e78-8314-e05ee73e73cc
-[ms-fsa-eof]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/b15e0a0d-3e2b-42fa-b0f3-b3c99008985c
 [ms-fsa-ea]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/837b03b6-963e-46cb-8457-4d7a8d9b1eef
 [ms-fsa-link]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/df33b8a1-6385-48b4-8255-a0cd7c963a70
 [ms-fsa-rename]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/48574d75-4dcf-448c-af9f-5ccab3d5c90a
@@ -1183,10 +1079,8 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [ms-fscc-fsctl]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/e44db832-51e6-4034-81c8-ce79490e6df0
 [ms-fscc-fileinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/a9bcadbf-8d26-47ab-af96-3bc55627685e
 [ms-fscc-fsinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/9611b714-f5a0-4a87-9bb8-dc921869e5d4
-[ms-fscc-attrs]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/b34bc2eb-1fbf-4729-b68e-ad7a99f18b3d
 [ms-fscc-notify]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/3c678a3a-3c75-472d-82d2-5a415a999fa1
 [win32-naming]: https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
-[win32-file-streams]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams
 [win32-file-buffering]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-buffering
 [win32-file-view]: https://learn.microsoft.com/en-us/windows/win32/memory/reading-and-writing-from-a-file-view
 [win32-finalpath]: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
@@ -1205,7 +1099,6 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 [wdk-zwcreatefile]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatefile
 [wdk-disp-ex]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_disposition_information_ex
 [wdk-rename-info]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information
-[wdk-vdl-info]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_valid_data_length_information
 [wdk-casesens]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_case_sensitive_information
 
 <!-- markdownlint-enable MD013 -->

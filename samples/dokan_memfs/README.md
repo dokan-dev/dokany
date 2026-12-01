@@ -30,8 +30,8 @@ Dokan integration plumbing from the in-memory storage engine:
 | :--- | :--- |
 | `memfs_helper.h` / `memfs_helper.cpp` | Strict NT path and stream parser (`::$DATA`, `:name:$DATA`, `::$INDEX_ALLOCATION`, `:$I30:$INDEX_ALLOCATION`, internal NTFS attribute rejection), component validation (`<= 255` UTF-16 code units), and 1:1 `$UpCase` folding via dynamically resolved `ntdll!RtlUpcaseUnicodeChar` (no `ntdll.lib` dependency). |
 | `memfs_security.h` / `memfs_security.cpp` | Self-relative `security_descriptor` query/update wrapper (backed by internal RAII Win32 handle/heap/SDDL guards) and root security descriptor initialization from `TokenUser` and `TokenPrimaryGroup`. |
-| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, timestamps, security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context. |
-| `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
+| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, four independent timestamps including `ChangeTime`, security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context (including per-handle timestamp freeze mask). |
+| `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, startup registry policy readers, bounded metadata tunneling cache under `tree_mutex_`, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
 | `filenodes_create.cpp` | `fs_filenodes::open_or_create` path resolution, create/open disposition and read-only enforcement, share-access acquisition, and new file/directory/ADS creation. |
 | `filenodes_move.cpp` | `fs_filenodes::move`: node rename and stream rename state machines (see [Rename Semantics](#rename-semantics-movefile)). |
 
@@ -60,7 +60,7 @@ All mutations and queries obey a single strict global lock order to prevent
 deadlocks and lock inversions:
 
 ```text
-1. fs_filenodes::tree_mutex_   (namespace topology & flat parent->children maps)
+1. fs_filenodes::tree_mutex_   (topology, children maps, tunnel cache)
 2. filenode::node_mutex        (file attributes, timestamps, security, streams map)
 3. file_stream::stream_mutex   (stream bytes, AllocationSize, VDL, share table)
 ```
@@ -172,6 +172,70 @@ stream, with its share reservations, delete disposition, and memory-mapped
 views, therefore follows the rename. Renaming `::$DATA` to a named stream leaves
 a new empty `::$DATA` stream behind, and renaming a named stream onto an empty
 `::$DATA` stream makes it the file's unnamed stream.
+
+## Timestamps, Per-Handle Freeze & Metadata Tunneling
+
+Each `filenode` stores four independent 64-bit 100-nanosecond UTC timestamps
+(`CreationTime`, `LastAccessTime`, `LastWriteTime`, `ChangeTime`), reported in
+both `DOKAN_FILE_INFORMATION` (`GetFileInformation`) and `DOKAN_FIND_DATA`
+(`FindFiles`). Each `open_handle` tracks an independent per-handle freeze mask
+(`frozen_times_mask`), and `fs_filenodes` reads host policy values once at mount
+startup from `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`
+(`NtfsDisableLastAccessUpdate`, `MaximumTunnelEntryAgeInSeconds`, and
+`MaximumTunnelEntries`). If `NtfsDisableLastAccessUpdate` is absent or
+unreadable, last-access updates default to disabled; otherwise bit 0 set
+disables updates across both legacy (`0`/`1`) and Windows 10 1803+
+(`0x80000000`..`0x80000003`) encodings.
+
+`SetFileBasicInformation` timestamp sentinels (`[MS-FSA]` 2.1.5.15.2):
+
+| Value | Timestamp Effect | Handle Freeze Bit | Notes |
+| :--- | :--- | :--- | :--- |
+| `< -2` | Rejected (`STATUS_INVALID_PARAMETER`) | Unchanged | Pre-validated atomically before mutating attributes or timestamps (alongside `FILE_ATTRIBUTE_TEMPORARY` on directories). |
+| `0` | Unchanged | Unchanged | `FileAttributes == 0` likewise leaves attributes unchanged. |
+| `-1` | Unchanged | Set (frozen) | Suppresses automatic updates for that field on this handle only. |
+| `-2` | Unchanged | Cleared (unfrozen) | Resumes automatic updates on this handle without immediately advancing the timestamp. |
+| `> 0` | Stored verbatim (100ns) | Set (frozen) | Applies uniformly to all four fields, including `ChangeTime`. |
+
+When `FileAttributes != 0` or any non-`ChangeTime` field is `> 0`, and
+`ChangeTime <= 0` with `ChangeTime` unfrozen after processing all sentinels,
+`ChangeTime` advances to the current time (sentinel-only `-1`/`-2` or all-zero
+calls do not advance `ChangeTime`).
+
+Automatic timestamp and `FILE_ATTRIBUTE_ARCHIVE` updates (`[MS-FSA]` 2.1.4.17;
+freeze bits never suppress `FILE_ATTRIBUTE_ARCHIVE`; directories never auto-set
+`ARCHIVE`; setting `ARCHIVE` on a regular file clears `FILE_ATTRIBUTE_NORMAL`;
+"policy-gated `LastAccessTime`" updates only when `NtfsDisableLastAccessUpdate`
+is present with bit 0 clear):
+
+| Operation | Node Timestamps | Parent Directory | `FILE_ATTRIBUTE_ARCHIVE` |
+| :--- | :--- | :--- | :--- |
+| `WriteFile` (non-`PagingIo`, `> 0` bytes, default or named ADS) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Set on regular files |
+| `SetEndOfFile` / `SetAllocationSize` (non-`PagingIo`, size/alloc changed) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Set on regular files |
+| Overwrite / supersede (`FILE_OVERWRITE` / `FILE_OVERWRITE_IF` / `FILE_SUPERSEDE`, default or named ADS) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime`; `CreationTime` preserved | Unchanged | Merged on regular files |
+| Named ADS create or delete unlink on existing node | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (honoring freeze on cleanup) | Unchanged | Set on regular files |
+| `ReadFile` (non-`PagingIo`, `> 0` bytes) | Policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Unchanged |
+| `SetValidDataLength` (`[MS-FSA]` 2.1.5.15.15) | Unchanged | Unchanged | Unchanged |
+| `FlushFileBuffers` / `PagingIo` / 0-byte I/O / metadata opens | Unchanged | Unchanged | Unchanged |
+| `SetFileSecurity` (on success) | `ChangeTime` (if unfrozen) | Unchanged | Unchanged |
+| Child create or delete unlink | New node stamped on create (`CreationTime` may be tunneled for regular files) | `LastWriteTime`, `ChangeTime` | Unchanged on parent |
+| Node rename / move (non-no-op; case-only, same-parent, or cross-parent) | `ChangeTime` (if unfrozen); `LastWriteTime` preserved | Source and distinct destination parents: `LastWriteTime`, `ChangeTime` | Set on regular files (unchanged on directories) |
+| Stream rename (non-no-op) | `ChangeTime` (if unfrozen); `LastWriteTime` preserved | Unchanged | Unchanged |
+
+Bounded metadata tunneling cache (regular files only; inside `fs_filenodes`,
+protected by `tree_mutex_`, keyed by `(parent->file_index, child_key(name))`,
+monotonic `GetTickCount64()` expiry with defaults `15` s and `1024` entries
+capped at `65536`; disabled if either registry value is `0`):
+
+| Event | Tunnel Cache Action | `CreationTime` Effect |
+| :--- | :--- | :--- |
+| Regular-file delete unlink from `parent->children` | Record `(parent_index, child_key(name), node->times.creation)` | Saved for rapid recreation within age window |
+| Regular-file rename-out (`move_node`, `dst_node != src`) | Record `(old_parent_index, old_key, src_orig_creation)` | Preserves source's original `CreationTime` for safe-save recreation at the vacated name |
+| New regular-file create (`create_new_node_locked`, after validation succeeds) | Consume one-shot entry for `(parent_index, key)` if unexpired | Overrides new file's `CreationTime`; keeps `LastAccessTime`/`LastWriteTime`/`ChangeTime` at now |
+| Regular-file non-replacing rename-in (`move_node`, `dst_node == nullptr`) | Consume one-shot entry for `(dst_parent_index, dst_key)` before recording `old_key` | Applies tunneled `CreationTime` to `src` unless handle froze `CreationTime` |
+| Directory create or non-replacing rename-in | Erase any stale entry for `(parent_index, key)` | Directories never consume tunneled `CreationTime` (nor populate on delete/rename-out) |
+| Replacing rename (`move_node`, `dst_node != nullptr`) | No destination lookup (occupied target has no live entry) | Keeps `src`'s own `CreationTime`; never records replaced `dst_node` |
+| Case-only or self rename (`dst_node == src`) | No tunnel record or consume | Preserves `src`'s `CreationTime` |
 
 ## Building & Running
 

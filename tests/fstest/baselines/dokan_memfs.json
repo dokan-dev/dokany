@@ -432,10 +432,6 @@
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
           "gap": "GAP-07"
         },
-        "NamingPathsTest.MetadataTunnelingPreservesCreationTime": {
-          "reason": "memfs does not implement an NTFS 15-second metadata tunneling cache, assigning a fresh CreationTime when a deleted or renamed file is immediately recreated",
-          "gap": "GAP-10"
-        },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
           "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
@@ -476,14 +472,6 @@
         "RenameMoveTest.RenameHardLinkOntoSiblingHardLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
-        },
-        "RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes": {
-          "reason": "samples/dokan_memfs/filenodes_move.cpp fs_filenodes::move does not update source/destination parent directory LastWriteTime on rename",
-          "gap": "GAP-10"
-        },
-        "RenameMoveTest.RenameUpdatesFileChangeTime": {
-          "reason": "memfs does not track ChangeTime and leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime in dokan/fileinfo.c), so memfs never reports an updated file ChangeTime after rename",
-          "gap": "GAP-09"
         },
         "SecurityAclTest.CopyFileInheritsDestinationDaclUnlikeMove": {
           "reason": "memfs does not implement DACL inheritance/access checks and leaves default filenode security descriptors null, causing memfs_setfilesecurity to fail SetPrivateObjectSecurity",
@@ -609,65 +597,17 @@
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams",
           "gap": "GAP-07"
         },
-        "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName": {
-          "reason": "memfs_writefile does not set FILE_ATTRIBUTE_ARCHIVE on the base file when writing to an alternate data stream",
-          "gap": "GAP-18"
-        },
-        "TimestampsAttrsTest.ArchiveBitSetOnCreateAndWriteAfterClear": {
-          "reason": "memfs_createfile sets FILE_ATTRIBUTE_ARCHIVE on create/truncate, but memfs_writefile does not re-set FILE_ATTRIBUTE_ARCHIVE on write after it is cleared",
-          "gap": "GAP-10"
-        },
-        "TimestampsAttrsTest.ExplicitChangeTimeRoundTripsIndependently": {
-          "reason": "memfs_setfilebasicinformation ignores ChangeTime and memfs_getfileinformation leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime), so memfs does not persist ChangeTime independently",
-          "gap": "GAP-09"
-        },
-        "TimestampsAttrsTest.HandleExplicitSetFileTimeFreezesSubsequentAutoUpdateOnSameHandle": {
-          "reason": "memfs does not implement NTFS per-handle timestamp freeze semantics",
-          "gap": "GAP-10"
-        },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "TimestampsAttrsTest.MetadataChangeUpdatesChangeTimeNotLastWriteTime": {
-          "reason": "memfs does not update ChangeTime on metadata changes",
-          "gap": "GAP-09"
-        },
-        "TimestampsAttrsTest.ParentDirLastWriteTimeOnChildCreateDeleteNotWrite": {
-          "reason": "samples/dokan_memfs/filenodes.cpp fs_filenodes::open_or_create and fs_filenodes::cleanup_handle do not update the parent directory filenode's LastWriteTime on child creation or deletion",
-          "gap": "GAP-10"
-        },
-        "TimestampsAttrsTest.ReadAdvancesLastAccessTimeWhenUpdatesEnabled": {
-          "reason": "memfs_readfile never updates LastAccessTime on reads when the host NTFS NtfsDisableLastAccessUpdate registry policy enables last-access updates (note: that registry key is ntfs.sys-private)",
-          "gap": "GAP-10"
-        },
-        "TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime": {
-          "reason": "memfs does not track ChangeTime and leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime in dokan/fileinfo.c), so memfs never reports an updated ChangeTime after rename",
-          "gap": "GAP-09"
-        },
         "TimestampsAttrsTest.SecurityChangeUpdatesChangeTimeNotLastWriteTime": {
-          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity, and memfs leaves DOKAN_FILE_INFORMATION::ChangeTime = 0 (falling back to LastWriteTime)",
+          "reason": "memfs leaves default filenode security descriptors null so memfs_setfilesecurity fails SetPrivateObjectSecurity",
           "gap": "GAP-20"
-        },
-        "TimestampsAttrsTest.SentinelMinusOneFreezesTimestampUpdates": {
-          "reason": "memfs does not implement -1 sentinel timestamp freeze semantics",
-          "gap": "GAP-10"
-        },
-        "TimestampsAttrsTest.SentinelMinusTwoRestoresTimestampUpdates": {
-          "reason": "memfs does not implement -2 sentinel timestamp unfreeze semantics",
-          "gap": "GAP-10"
-        },
-        "TimestampsAttrsTest.SetEndOfFileAndTruncateUpdateLastWriteAndArchive": {
-          "reason": "memfs_setendoffile and memfs_setallocationsize resize file_stream::data without updating LastWriteTime/ChangeTime or setting FILE_ATTRIBUTE_ARCHIVE",
-          "gap": "GAP-10"
         },
         "TimestampsAttrsTest.SetFileAttributesCannotClearSparseFlag": {
           "reason": "Dokan does not support sparse files (FSCTL_SET_SPARSE returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
-        },
-        "TimestampsAttrsTest.WriteUpdatesLastWriteTimeAndChangeTime": {
-          "reason": "memfs does not update LastWriteTime and ChangeTime on WriteFile",
-          "gap": "GAP-10"
         }
       }
     }
