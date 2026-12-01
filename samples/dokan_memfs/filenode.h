@@ -45,7 +45,7 @@ THE SOFTWARE.
 namespace memfs {
 
 // Strict global lock hierarchy across memfs:
-//   1. fs_filenodes::tree_mutex_   (namespace topology & parent->children maps)
+//   1. fs_filenodes::tree_mutex_   (topology, children maps, tunnel cache)
 //   2. filenode::node_mutex        (file metadata, security, streams map)
 //   3. file_stream::stream_mutex   (per-stream data, sizes, VDL, share table)
 //
@@ -68,6 +68,13 @@ inline constexpr DWORD kAllowedDirAttributes =
 // accounting and FILE_ATTRIBUTE_READONLY enforcement).
 inline constexpr ACCESS_MASK kWriteDataAccessMask =
     FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL;
+
+// Per-handle timestamp freeze bits set by SetFileBasicInformation (> 0 or -1)
+// and cleared by -2 per [MS-FSA] 2.1.5.15.2.
+inline constexpr uint8_t kFreezeCreation = 0x01;
+inline constexpr uint8_t kFreezeLastAccess = 0x02;
+inline constexpr uint8_t kFreezeLastWrite = 0x04;
+inline constexpr uint8_t kFreezeChange = 0x08;
 
 // Attribute normalization helpers shared across create and overwrite paths.
 DWORD normalize_new_file_attributes(ULONG requested_attrs);
@@ -133,8 +140,10 @@ struct file_stream {
   NTSTATUS write(LPCVOID buffer, DWORD bytes_to_write, LONGLONG offset,
                  bool write_to_eof, bool paging_io, ULONG allocation_unit,
                  LPDWORD bytes_written);
-  NTSTATUS set_end_of_file(LONGLONG new_eof, ULONG allocation_unit);
-  NTSTATUS set_allocation_size(LONGLONG new_alloc, ULONG allocation_unit);
+  NTSTATUS set_end_of_file(LONGLONG new_eof, ULONG allocation_unit,
+                           bool *changed_out);
+  NTSTATUS set_allocation_size(LONGLONG new_alloc, ULONG allocation_unit,
+                               bool *changed_out);
   NTSTATUS set_valid_data_length(LONGLONG new_vdl);
 
   // Caller must hold stream_mutex.
@@ -163,6 +172,7 @@ struct filetimes {
   LONGLONG creation = 0;
   LONGLONG last_access = 0;
   LONGLONG last_write = 0;
+  LONGLONG change = 0;
 
   void reset();
   static LONGLONG get_current_time();
@@ -175,17 +185,32 @@ struct filenode {
   filenode(const filenode&) = delete;
   filenode& operator=(const filenode&) = delete;
 
+  // Caller must hold unique node_mutex.
+  void set_archive_attribute_locked();
+  void bump_change_time_locked(uint8_t frozen_mask);
+  void apply_rename_locked(uint8_t frozen_mask);
+  void apply_data_modification_locked(uint8_t frozen_mask,
+                                      bool update_last_access);
+
   // Thread-safe metadata and security operations (acquire node_mutex
-  // internally in strict lock order).
-  void flush_timestamps();
+  // internally in strict lock order). Methods take frozen_times_mask by atomic
+  // reference so the mask is loaded under node_mutex, serializing auto-updates
+  // against concurrent SetFileBasicInformation calls on the same handle.
+  void touch_data_modification(const std::atomic<uint8_t> &frozen_times_mask,
+                               bool update_last_access);
+  void touch_last_access(const std::atomic<uint8_t> &frozen_times_mask);
+  void touch_renamed(const std::atomic<uint8_t> &frozen_times_mask);
+  void touch_directory_modified();
   void fill_file_information(const file_stream &stream,
                              PDOKAN_FILE_INFORMATION out) const;
-  NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION& basic_info);
+  NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION &basic_info,
+                                 std::atomic<uint8_t> &frozen_times_mask);
   NTSTATUS query_security(SECURITY_INFORMATION security_information,
                           PSECURITY_DESCRIPTOR out_buffer, ULONG buffer_length,
                           PULONG length_needed) const;
   NTSTATUS set_security(SECURITY_INFORMATION security_information,
-                        PSECURITY_DESCRIPTOR modification);
+                        PSECURITY_DESCRIPTOR modification,
+                        const std::atomic<uint8_t> &frozen_times_mask);
 
   // True if stream is this directory's index stream (lock-free: identity
   // fields are immutable after construction).
@@ -245,6 +270,7 @@ struct open_handle {
   const bool opened_delete_on_close;
   const bool request_case_sensitive;
   std::atomic<bool> cleaned_up{false};
+  std::atomic<uint8_t> frozen_times_mask{0};
 };
 
 }  // namespace memfs

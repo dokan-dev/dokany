@@ -87,7 +87,8 @@ ULONG get_allocation_unit_size(PDOKAN_FILE_INFO dokan_file_info) {
 // open_handle* in dokan_file_info->Context on every successful open/create. For
 // FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE, returning
 // STATUS_OBJECT_NAME_COLLISION signals Dokan that an existing object was opened
-// (completing with FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED).
+// (completing with FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED). Timestamp
+// and tunneling rules for create/overwrite live in fs_filenodes (see README).
 static NTSTATUS DOKAN_CALLBACK
 memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
                  ACCESS_MASK desired_access, ULONG file_attributes,
@@ -136,8 +137,9 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
 
 // IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
 // releases share reservations and unlinks delete-pending objects when the last
-// handle closes, while keeping dokan_file_info->Context alive for post-cleanup
-// PagingIo until CloseFile.
+// handle closes (delegating unlink timestamps and tunneling to fs_filenodes),
+// while keeping dokan_file_info->Context alive for post-cleanup PagingIo until
+// CloseFile.
 static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR file_name,
                                          PDOKAN_FILE_INFO dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
@@ -172,6 +174,9 @@ static void DOKAN_CALLBACK memfs_closefile(LPCWSTR file_name,
   dokan_file_info->Context = 0;
 }
 
+// ReadFile contract: reads from the pinned stream; on non-PagingIo reads that
+// return bytes, delegates to fs_filenodes::note_data_read to advance unfrozen
+// LastAccessTime when host policy enables last-access updates.
 static NTSTATUS DOKAN_CALLBACK memfs_readfile(
     LPCWSTR file_name, LPVOID buffer, DWORD buffer_length, LPDWORD read_length,
     LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info) {
@@ -179,16 +184,26 @@ static NTSTATUS DOKAN_CALLBACK memfs_readfile(
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
+  const bool paging_io = dokan_file_info->PagingIo != 0;
   const NTSTATUS status =
       handle->stream->read(buffer, buffer_length, offset, read_length);
-  const DWORD logged_read = read_length != nullptr ? *read_length : 0;
+  const DWORD bytes_read = read_length != nullptr ? *read_length : 0;
+  if (status == STATUS_SUCCESS && !paging_io && bytes_read > 0) {
+    fs_filenodes *fs = get_fs(dokan_file_info);
+    if (fs != nullptr) {
+      fs->note_data_read(*handle);
+    }
+  }
   spdlog::info(L"ReadFile: {} BufferLength={} Offset={} ReadLength={}",
-               file_name, buffer_length, offset, logged_read);
+               file_name, buffer_length, offset, bytes_read);
   return status;
 }
 
 // WriteFile contract: honors WriteToEndOfFile (append at current EOF) and
-// clamps PagingIo writes to current EOF without extending the stream.
+// clamps PagingIo writes to current EOF without extending the stream or
+// modifying metadata. On non-PagingIo writes of > 0 bytes (default or named
+// stream), notes data modification (unfrozen LastWriteTime/ChangeTime,
+// policy-gated LastAccessTime, and FILE_ATTRIBUTE_ARCHIVE on regular files).
 static NTSTATUS DOKAN_CALLBACK
 memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
                 DWORD number_of_bytes_to_write, LPDWORD number_of_bytes_written,
@@ -197,17 +212,27 @@ memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
+  const bool paging_io = dokan_file_info->PagingIo != 0;
   const NTSTATUS status = handle->stream->write(
       buffer, number_of_bytes_to_write, offset,
-      dokan_file_info->WriteToEndOfFile != 0, dokan_file_info->PagingIo != 0,
+      dokan_file_info->WriteToEndOfFile != 0, paging_io,
       get_allocation_unit_size(dokan_file_info), number_of_bytes_written);
-  const DWORD logged_written =
+  const DWORD bytes_written =
       number_of_bytes_written != nullptr ? *number_of_bytes_written : 0;
+  if (status == STATUS_SUCCESS && !paging_io && bytes_written > 0) {
+    fs_filenodes *fs = get_fs(dokan_file_info);
+    if (fs != nullptr) {
+      fs->note_data_modified(*handle);
+    }
+  }
   spdlog::info(L"WriteFile: {} BytesToWrite={} Offset={} Written={}", file_name,
-               number_of_bytes_to_write, offset, logged_written);
+               number_of_bytes_to_write, offset, bytes_written);
   return status;
 }
 
+// FlushFileBuffers contract: validates the open handle and succeeds without
+// mutating timestamps; in-memory writes commit data and unfrozen timestamps
+// synchronously, so flushing must preserve per-handle frozen timestamps.
 static NTSTATUS DOKAN_CALLBACK
 memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
   spdlog::info(L"FlushFileBuffers: {}", file_name);
@@ -215,11 +240,11 @@ memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
-  handle->node->flush_timestamps();
   return STATUS_SUCCESS;
 }
 
-// GetFileInformation contract: reports independent AllocationSize using
+// GetFileInformation contract: reports all four independent timestamps
+// (including ChangeTime) and independent AllocationSize using
 // DOKAN_ALLOCATION_SIZE_ZERO when AllocationSize == 0 and EndOfFile > 0 so
 // dokan3.dll does not auto-align EndOfFile.
 static NTSTATUS DOKAN_CALLBACK
@@ -241,8 +266,9 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
 }
 
 // FindFiles contract: with FindFilesWithPattern == nullptr, emits "." / ".."
-// (for non-root directories) and all children in one pass, stopping with
-// STATUS_NO_MEMORY if fill_find_data returns non-zero.
+// (for non-root directories) and all children (including independent
+// ChangeTime) in one pass, stopping with STATUS_NO_MEMORY if fill_find_data
+// returns non-zero.
 static NTSTATUS DOKAN_CALLBACK
 memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
                 ULONG /*find_flags*/, PDOKAN_FILE_INFO dokan_file_info) {
@@ -273,6 +299,7 @@ memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
     find_data.CreationTime.QuadPart = entry.creation_time;
     find_data.LastAccessTime.QuadPart = entry.last_access_time;
     find_data.LastWriteTime.QuadPart = entry.last_write_time;
+    find_data.ChangeTime.QuadPart = entry.change_time;
     find_data.EndOfFile.QuadPart = entry.end_of_file;
     find_data.AllocationSize.QuadPart = entry.allocation_size;
     find_data.FileIndex = entry.file_index;
@@ -283,8 +310,12 @@ memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
   return STATUS_SUCCESS;
 }
 
-// SetFileBasicInformation contract: FileAttributes == 0 leaves attributes
-// unchanged; positive FILETIME values update only the specified timestamps.
+// SetFileBasicInformation contract: rejects timestamps < -2 and
+// FILE_ATTRIBUTE_TEMPORARY on directories atomically; FileAttributes == 0
+// leaves attributes unchanged; per timestamp, 0 is a no-op, -1 freezes and -2
+// unfreezes automatic updates on this handle, and > 0 stores the exact 100ns
+// value and freezes that field; bumps unfrozen ChangeTime when attributes or
+// another timestamp are set and ChangeTime <= 0.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
     LPCWSTR file_name, const DOKAN_BASIC_INFORMATION* basic_info,
     PDOKAN_FILE_INFO dokan_file_info) {
@@ -298,7 +329,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
 
   spdlog::info(L"SetFileBasicInformation: {} FileAttributes={:#x}", file_name,
                basic_info->FileAttributes);
-  return handle->node->set_basic_information(*basic_info);
+  return handle->node->set_basic_information(*basic_info,
+                                             handle->frozen_times_mask);
 }
 
 // SetFileDisposition contract: marks or clears delete_pending on the pinned
@@ -325,7 +357,8 @@ memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
 // filenode. DokanFileInfo->CaseSensitive is only populated during ZwCreateFile
 // and is captured on open_handle. Honors FILE_RENAME_REPLACE_IF_EXISTS, rejects
 // FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED, and defers
-// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE.
+// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE; rename timestamp, archive, and
+// tunneling rules are implemented in fs_filenodes::finish_move_metadata_locked.
 static NTSTATUS DOKAN_CALLBACK
 memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
                PDOKAN_FILE_INFO dokan_file_info) {
@@ -342,6 +375,9 @@ memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
                   rename_flags);
 }
 
+// SetEndOfFile contract: resizes the pinned stream and, on non-PagingIo size
+// changes, notes data modification (unfrozen LastWriteTime/ChangeTime,
+// policy-gated LastAccessTime, and FILE_ATTRIBUTE_ARCHIVE on regular files).
 static NTSTATUS DOKAN_CALLBACK memfs_setendoffile(
     LPCWSTR file_name, LONGLONG byte_offset, PDOKAN_FILE_INFO dokan_file_info) {
   spdlog::info(L"SetEndOfFile: {} ByteOffset={}", file_name, byte_offset);
@@ -349,10 +385,24 @@ static NTSTATUS DOKAN_CALLBACK memfs_setendoffile(
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
-  return handle->stream->set_end_of_file(
-      byte_offset, get_allocation_unit_size(dokan_file_info));
+  const bool paging_io = dokan_file_info->PagingIo != 0;
+  bool changed = false;
+  const NTSTATUS status = handle->stream->set_end_of_file(
+      byte_offset, get_allocation_unit_size(dokan_file_info), &changed);
+  if (status == STATUS_SUCCESS && changed && !paging_io) {
+    fs_filenodes *fs = get_fs(dokan_file_info);
+    if (fs != nullptr) {
+      fs->note_data_modified(*handle);
+    }
+  }
+  return status;
 }
 
+// SetAllocationSize contract: handles explicit FileAllocationInformation
+// requests by updating aligned allocation size (truncating EOF if needed) and,
+// on non-PagingIo allocation or EOF changes, notes data modification (unfrozen
+// LastWriteTime/ChangeTime, policy-gated LastAccessTime, and
+// FILE_ATTRIBUTE_ARCHIVE on regular files).
 static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
     LPCWSTR file_name, LONGLONG alloc_size, PDOKAN_FILE_INFO dokan_file_info) {
   spdlog::info(L"SetAllocationSize: {} AllocSize={}", file_name, alloc_size);
@@ -360,10 +410,22 @@ static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
-  return handle->stream->set_allocation_size(
-      alloc_size, get_allocation_unit_size(dokan_file_info));
+  const bool paging_io = dokan_file_info->PagingIo != 0;
+  bool changed = false;
+  const NTSTATUS status = handle->stream->set_allocation_size(
+      alloc_size, get_allocation_unit_size(dokan_file_info), &changed);
+  if (status == STATUS_SUCCESS && changed && !paging_io) {
+    fs_filenodes *fs = get_fs(dokan_file_info);
+    if (fs != nullptr) {
+      fs->note_data_modified(*handle);
+    }
+  }
+  return status;
 }
 
+// SetValidDataLength contract: enforces monotonic 0 <= VDL <= EOF and
+// zero-fills newly exposed bytes; per [MS-FSA] 2.1.5.15.15, extending valid
+// data length does not update timestamps or FILE_ATTRIBUTE_ARCHIVE.
 static NTSTATUS DOKAN_CALLBACK
 memfs_setvaliddatalength(LPCWSTR file_name, LONGLONG valid_data_length,
                          PDOKAN_FILE_INFO dokan_file_info) {
@@ -472,6 +534,9 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
       *security_information, security_descriptor, buffer_length, length_needed);
 }
 
+// SetFileSecurity contract: applies the requested security modification to the
+// owning filenode and, on success, advances unfrozen ChangeTime without
+// modifying LastWriteTime.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG /*buffer_length*/,
@@ -484,7 +549,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
-  return handle->node->set_security(*security_information, security_descriptor);
+  return handle->node->set_security(*security_information, security_descriptor,
+                                    handle->frozen_times_mask);
 }
 
 // FindStreams contract: enumerates "::$DATA" (for regular files) and all named

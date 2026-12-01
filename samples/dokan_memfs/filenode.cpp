@@ -98,6 +98,37 @@ DWORD clamp_paging_write_length(uint64_t uoffset, uint64_t eof,
       (std::min)(static_cast<uint64_t>(requested), remaining));
 }
 
+void apply_basic_time_field(LONGLONG requested, LONGLONG *target,
+                            uint8_t freeze_bit, uint8_t *freeze_mask,
+                            bool *explicit_set) {
+  if (requested > 0) {
+    *target = requested;
+    *freeze_mask |= freeze_bit;
+    *explicit_set = true;
+  } else if (requested == -1) {
+    *freeze_mask |= freeze_bit;
+  } else if (requested == -2) {
+    *freeze_mask &= static_cast<uint8_t>(~freeze_bit);
+  }
+}
+
+DWORD apply_basic_file_attributes(DWORD current_attrs, ULONG requested_attrs,
+                                  bool is_directory) {
+  const DWORD allowed =
+      is_directory ? kAllowedDirAttributes : kAllowedFileAttributes;
+  const DWORD requested = requested_attrs & allowed;
+  DWORD new_attributes = (current_attrs & ~allowed) | requested;
+
+  // FILE_ATTRIBUTE_NORMAL is cleared when any other attribute bit is set.
+  if ((new_attributes & FILE_ATTRIBUTE_NORMAL) != 0 &&
+      (new_attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL)) != 0) {
+    new_attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL);
+  } else if (!is_directory && new_attributes == 0) {
+    new_attributes = FILE_ATTRIBUTE_NORMAL;
+  }
+  return new_attributes;
+}
+
 }  // namespace
 
 DWORD normalize_new_file_attributes(ULONG requested_attrs) {
@@ -330,7 +361,9 @@ NTSTATUS file_stream::write(LPCVOID buffer, DWORD bytes_to_write,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS file_stream::set_end_of_file(LONGLONG new_eof, ULONG allocation_unit) {
+NTSTATUS file_stream::set_end_of_file(LONGLONG new_eof, ULONG allocation_unit,
+                                      bool *changed_out) {
+  *changed_out = false;
   if (new_eof < 0) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -352,26 +385,33 @@ NTSTATUS file_stream::set_end_of_file(LONGLONG new_eof, ULONG allocation_unit) {
   if (new_eof < old_eof || new_eof > allocation_size) {
     allocation_size = align_allocation_size(new_eof, allocation_unit);
   }
+  *changed_out = new_eof != old_eof;
   return STATUS_SUCCESS;
 }
 
 NTSTATUS file_stream::set_allocation_size(LONGLONG new_alloc,
-                                          ULONG allocation_unit) {
+                                          ULONG allocation_unit,
+                                          bool *changed_out) {
+  *changed_out = false;
   if (new_alloc < 0) {
     return STATUS_INVALID_PARAMETER;
   }
 
   std::lock_guard<std::mutex> lock(stream_mutex);
+  const LONGLONG old_alloc = allocation_size;
   const LONGLONG aligned = align_allocation_size(new_alloc, allocation_unit);
   allocation_size = aligned;
 
   const uint64_t aligned_u = static_cast<uint64_t>(aligned);
+  bool eof_truncated = false;
   if (aligned_u < data.size()) {
     data.resize(static_cast<size_t>(aligned_u));
+    eof_truncated = true;
     if (valid_data_length > aligned) {
       valid_data_length = aligned;
     }
   }
+  *changed_out = aligned != old_alloc || eof_truncated;
   return STATUS_SUCCESS;
 }
 
@@ -422,6 +462,7 @@ void filetimes::reset() {
   creation = now;
   last_access = now;
   last_write = now;
+  change = now;
 }
 
 LONGLONG filetimes::get_current_time() {
@@ -451,11 +492,67 @@ filenode::filenode(uint64_t index, std::wstring name, bool directory,
   }
 }
 
-void filenode::flush_timestamps() {
-  std::unique_lock<std::shared_mutex> node_lock(node_mutex);
+void filenode::set_archive_attribute_locked() {
+  if (!is_directory) {
+    attributes = (attributes | FILE_ATTRIBUTE_ARCHIVE) &
+                 ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL);
+  }
+}
+
+void filenode::bump_change_time_locked(uint8_t frozen_mask) {
+  if ((frozen_mask & kFreezeChange) == 0) {
+    times.change = filetimes::get_current_time();
+  }
+}
+
+void filenode::apply_rename_locked(uint8_t frozen_mask) {
+  bump_change_time_locked(frozen_mask);
+  set_archive_attribute_locked();
+}
+
+void filenode::apply_data_modification_locked(uint8_t frozen_mask,
+                                              bool update_last_access) {
   const LONGLONG now = filetimes::get_current_time();
-  times.last_access = now;
-  times.last_write = now;
+  if ((frozen_mask & kFreezeLastWrite) == 0) {
+    times.last_write = now;
+  }
+  if ((frozen_mask & kFreezeChange) == 0) {
+    times.change = now;
+  }
+  if (update_last_access && (frozen_mask & kFreezeLastAccess) == 0) {
+    times.last_access = now;
+  }
+  set_archive_attribute_locked();
+}
+
+void filenode::touch_data_modification(
+    const std::atomic<uint8_t> &frozen_times_mask, bool update_last_access) {
+  std::unique_lock<std::shared_mutex> node_lock(node_mutex);
+  apply_data_modification_locked(
+      frozen_times_mask.load(std::memory_order_acquire), update_last_access);
+}
+
+// NTFS batches LastAccessTime updates at ~1-hour granularity; memfs updates
+// immediately on non-paging reads when host policy enables last-access updates.
+void filenode::touch_last_access(
+    const std::atomic<uint8_t> &frozen_times_mask) {
+  std::unique_lock<std::shared_mutex> node_lock(node_mutex);
+  if ((frozen_times_mask.load(std::memory_order_acquire) & kFreezeLastAccess) !=
+      0) {
+    return;
+  }
+  times.last_access = filetimes::get_current_time();
+}
+
+void filenode::touch_renamed(const std::atomic<uint8_t> &frozen_times_mask) {
+  std::unique_lock<std::shared_mutex> node_lock(node_mutex);
+  apply_rename_locked(frozen_times_mask.load(std::memory_order_acquire));
+}
+
+void filenode::touch_directory_modified() {
+  std::unique_lock<std::shared_mutex> node_lock(node_mutex);
+  apply_data_modification_locked(/*frozen_mask=*/0,
+                                 /*update_last_access=*/false);
 }
 
 void filenode::fill_file_information(const file_stream &stream,
@@ -468,6 +565,7 @@ void filenode::fill_file_information(const file_stream &stream,
   out->CreationTime.QuadPart = times.creation;
   out->LastAccessTime.QuadPart = times.last_access;
   out->LastWriteTime.QuadPart = times.last_write;
+  out->ChangeTime.QuadPart = times.change;
   out->FileIndex = file_index;
   out->NumberOfLinks = 1;
 
@@ -480,38 +578,43 @@ void filenode::fill_file_information(const file_stream &stream,
 }
 
 NTSTATUS filenode::set_basic_information(
-    const DOKAN_BASIC_INFORMATION& basic_info) {
+    const DOKAN_BASIC_INFORMATION &basic_info,
+    std::atomic<uint8_t> &frozen_times_mask) {
+  if (basic_info.CreationTime.QuadPart < -2 ||
+      basic_info.LastAccessTime.QuadPart < -2 ||
+      basic_info.LastWriteTime.QuadPart < -2 ||
+      basic_info.ChangeTime.QuadPart < -2) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (is_directory &&
+      (basic_info.FileAttributes & FILE_ATTRIBUTE_TEMPORARY) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-
   if (basic_info.FileAttributes != 0) {
-    if (is_directory &&
-        (basic_info.FileAttributes & FILE_ATTRIBUTE_TEMPORARY) != 0) {
-      return STATUS_INVALID_PARAMETER;
-    }
-
-    const DWORD allowed =
-        is_directory ? kAllowedDirAttributes : kAllowedFileAttributes;
-    const DWORD requested = basic_info.FileAttributes & allowed;
-    DWORD new_attributes = (attributes & ~allowed) | requested;
-
-    // FILE_ATTRIBUTE_NORMAL is cleared when any other attribute bit is set.
-    if ((new_attributes & FILE_ATTRIBUTE_NORMAL) != 0 &&
-        (new_attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL)) != 0) {
-      new_attributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL);
-    } else if (!is_directory && new_attributes == 0) {
-      new_attributes = FILE_ATTRIBUTE_NORMAL;
-    }
-    attributes = new_attributes;
+    attributes = apply_basic_file_attributes(
+        attributes, basic_info.FileAttributes, is_directory);
   }
 
-  if (basic_info.CreationTime.QuadPart > 0) {
-    times.creation = basic_info.CreationTime.QuadPart;
-  }
-  if (basic_info.LastAccessTime.QuadPart > 0) {
-    times.last_access = basic_info.LastAccessTime.QuadPart;
-  }
-  if (basic_info.LastWriteTime.QuadPart > 0) {
-    times.last_write = basic_info.LastWriteTime.QuadPart;
+  uint8_t freeze_mask = frozen_times_mask.load(std::memory_order_acquire);
+
+  bool non_change_time_set = false;
+  bool change_time_set = false;
+  apply_basic_time_field(basic_info.CreationTime.QuadPart, &times.creation,
+                         kFreezeCreation, &freeze_mask, &non_change_time_set);
+  apply_basic_time_field(basic_info.LastAccessTime.QuadPart, &times.last_access,
+                         kFreezeLastAccess, &freeze_mask, &non_change_time_set);
+  apply_basic_time_field(basic_info.LastWriteTime.QuadPart, &times.last_write,
+                         kFreezeLastWrite, &freeze_mask, &non_change_time_set);
+  apply_basic_time_field(basic_info.ChangeTime.QuadPart, &times.change,
+                         kFreezeChange, &freeze_mask, &change_time_set);
+
+  frozen_times_mask.store(freeze_mask, std::memory_order_release);
+
+  if ((basic_info.FileAttributes != 0 || non_change_time_set) &&
+      !change_time_set) {
+    bump_change_time_locked(freeze_mask);
   }
   return STATUS_SUCCESS;
 }
@@ -526,9 +629,14 @@ NTSTATUS filenode::query_security(SECURITY_INFORMATION security_information,
 }
 
 NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
-                                PSECURITY_DESCRIPTOR modification) {
+                                PSECURITY_DESCRIPTOR modification,
+                                const std::atomic<uint8_t> &frozen_times_mask) {
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-  return security.update(security_information, modification);
+  const NTSTATUS status = security.update(security_information, modification);
+  if (status == STATUS_SUCCESS) {
+    bump_change_time_locked(frozen_times_mask.load(std::memory_order_acquire));
+  }
+  return status;
 }
 
 open_handle::open_handle(std::shared_ptr<filenode> target_node,

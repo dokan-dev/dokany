@@ -35,10 +35,12 @@ THE SOFTWARE.
 
 #include <atomic>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace memfs {
@@ -49,6 +51,7 @@ struct dir_entry_snapshot {
   LONGLONG creation_time = 0;
   LONGLONG last_access_time = 0;
   LONGLONG last_write_time = 0;
+  LONGLONG change_time = 0;
   LONGLONG end_of_file = 0;
   LONGLONG allocation_size = 0;
   ULONG64 file_index = 0;
@@ -114,15 +117,55 @@ class fs_filenodes {
   NTSTATUS move(open_handle* handle, std::wstring_view new_filename,
                 ULONG rename_flags);
 
+  // Layer 1 -> Layer 2 data-I/O timestamp seam encapsulating host last-access
+  // update policy (NtfsDisableLastAccessUpdate).
+  void note_data_read(const open_handle &handle) const;
+  void note_data_modified(const open_handle &handle) const;
+
  private:
+  struct tunnel_key {
+    uint64_t parent_file_index = 0;
+    std::wstring name_key;
+
+    bool operator==(const tunnel_key &other) const {
+      return parent_file_index == other.parent_file_index &&
+             name_key == other.name_key;
+    }
+  };
+
+  struct tunnel_key_hash {
+    size_t operator()(const tunnel_key &key) const;
+  };
+
+  struct tunnel_entry {
+    tunnel_key key;
+    LONGLONG creation_time = 0;
+    ULONGLONG added_tick_ms = 0;
+  };
+
+  bool tunnel_enabled() const {
+    return tunnel_max_age_ms_ > 0 && tunnel_max_entries_ > 0;
+  }
+  void prune_expired_tunnel_entries_locked(ULONGLONG now_ms);
+  void record_tunnel_entry_locked(uint64_t parent_file_index,
+                                  const std::wstring &name_key,
+                                  LONGLONG creation_time);
+  bool consume_tunnel_entry_locked(uint64_t parent_file_index,
+                                   const std::wstring &name_key,
+                                   LONGLONG *creation_time_out);
+  void erase_tunnel_entry_locked(uint64_t parent_file_index,
+                                 const std::wstring &name_key);
+
   std::wstring child_key(std::wstring_view name) const;
   std::shared_ptr<filenode> find_child_locked(
       const std::shared_ptr<filenode>& parent, std::wstring_view name,
       bool exact_case) const;
-  void unlink_child_locked(const std::shared_ptr<filenode>& parent,
-                           const std::shared_ptr<filenode>& target) const;
-  void unlink_node_from_parent_locked(
-      const std::shared_ptr<filenode>& node) const;
+  bool unlink_child_locked(const std::shared_ptr<filenode> &parent,
+                           const std::shared_ptr<filenode> &target,
+                           std::wstring *unlinked_key_out) const;
+  std::shared_ptr<filenode> unlink_node_from_parent_locked(
+      const std::shared_ptr<filenode> &node,
+      std::wstring *unlinked_key_out) const;
   static bool is_same_or_ancestor_locked(
       const std::shared_ptr<filenode>& ancestor,
       const std::shared_ptr<filenode>& node);
@@ -149,6 +192,9 @@ class fs_filenodes {
                                   bool* is_directory_out,
                                   std::unique_ptr<open_handle>* handle_out);
 
+  void finish_delete_unlink_locked(
+      const std::shared_ptr<filenode> &node, bool can_unlink,
+      std::unique_lock<std::shared_mutex> *node_lock);
   void cleanup_delete_directory_handle(open_handle* handle,
                                        bool kernel_delete_pending);
 
@@ -156,7 +202,15 @@ class fs_filenodes {
       const std::shared_ptr<filenode> &src,
       const std::shared_ptr<filenode> &dst_parent);
   static NTSTATUS rename_node_in_place_locked(
-      const std::shared_ptr<filenode> &src, const std::wstring &dst_name);
+      const std::shared_ptr<filenode> &src,
+      const std::shared_ptr<filenode> &parent, const std::wstring &dst_name,
+      const std::atomic<uint8_t> &frozen_times_mask);
+  void finish_move_metadata_locked(
+      const std::shared_ptr<filenode> &src,
+      const std::shared_ptr<filenode> &old_parent,
+      const std::shared_ptr<filenode> &dst_parent, const std::wstring &old_key,
+      const std::wstring &dst_key, bool replaced_existing,
+      const std::atomic<uint8_t> &frozen_times_mask);
   NTSTATUS move_stream(open_handle *handle, const parsed_path *full_target,
                        stream_kind dst_kind, std::wstring_view dst_stream_name,
                        bool replace_if_existing, bool exact_case);
@@ -164,9 +218,25 @@ class fs_filenodes {
                      bool replace_if_existing, bool exact_case);
 
   const bool mount_case_sensitive_;
+  const bool last_access_updates_enabled_;
+  const uint64_t tunnel_max_age_ms_;
+  const size_t tunnel_max_entries_;
   std::atomic<uint64_t> next_file_index_{2};
   mutable std::shared_mutex tree_mutex_;
   std::shared_ptr<filenode> root_;
+  // Bounded NTFS metadata tunneling cache (FsRtlAddToTunnelCache /
+  // FsRtlFindInTunnelCache), protected by exclusive tree_mutex_. Briefly
+  // remembers the CreationTime of a vacated regular-file name (delete or
+  // rename-out) so "safe-save" delete+recreate and rename-out+recreate
+  // sequences preserve the original CreationTime within
+  // MaximumTunnelEntryAgeInSeconds. Entries are one-shot and regular-file-only
+  // (only CreationTime is tunneled; memfs has no 8.3 short names or object
+  // IDs), and occupied names never hold a live entry. Ordered oldest-first
+  // (front) to newest-last (back) by added_tick_ms.
+  std::list<tunnel_entry> tunnel_order_;
+  std::unordered_map<tunnel_key, std::list<tunnel_entry>::iterator,
+                     tunnel_key_hash>
+      tunnel_index_;
 };
 
 }  // namespace memfs

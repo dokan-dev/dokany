@@ -29,12 +29,61 @@ THE SOFTWARE.
 
 #include "memfs_security.h"
 
+#include <algorithm>
+#include <functional>
+#include <iterator>
 #include <mutex>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace memfs {
 namespace {
+
+constexpr LPCWSTR kFileSystemRegKey =
+    L"SYSTEM\\CurrentControlSet\\Control\\FileSystem";
+constexpr DWORD kDefaultTunnelAgeSeconds = 15;
+constexpr size_t kDefaultTunnelEntries = 1024;
+constexpr size_t kMaxTunnelEntriesCap = 65536;
+
+bool read_filesystem_reg_dword(LPCWSTR value_name, DWORD *out) {
+  DWORD value = 0;
+  DWORD size = sizeof(value);
+  const LSTATUS status =
+      RegGetValueW(HKEY_LOCAL_MACHINE, kFileSystemRegKey, value_name,
+                   RRF_RT_REG_DWORD, nullptr, &value, &size);
+  if (status != ERROR_SUCCESS) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+// Mirrors host NtfsDisableLastAccessUpdate policy: bit 0 set disables updates
+// across both legacy (0/1) and Windows 10 1803+ (0x80000000..0x80000003) forms.
+bool query_last_access_updates_enabled() {
+  DWORD value = 0;
+  if (!read_filesystem_reg_dword(L"NtfsDisableLastAccessUpdate", &value)) {
+    return false;
+  }
+  return (value & 1u) == 0u;
+}
+
+uint64_t query_tunnel_max_age_ms() {
+  DWORD seconds = 0;
+  if (!read_filesystem_reg_dword(L"MaximumTunnelEntryAgeInSeconds", &seconds)) {
+    return static_cast<uint64_t>(kDefaultTunnelAgeSeconds) * 1000ULL;
+  }
+  return static_cast<uint64_t>(seconds) * 1000ULL;
+}
+
+size_t query_tunnel_max_entries() {
+  DWORD entries = 0;
+  if (!read_filesystem_reg_dword(L"MaximumTunnelEntries", &entries)) {
+    return kDefaultTunnelEntries;
+  }
+  return (std::min)(static_cast<size_t>(entries), kMaxTunnelEntriesCap);
+}
 
 std::wstring format_data_stream_name(std::wstring_view stream_name) {
   std::wstring formatted;
@@ -56,6 +105,7 @@ dir_entry_snapshot snapshot_node_for_dir(const std::shared_ptr<filenode>& node,
   entry.creation_time = node->times.creation;
   entry.last_access_time = node->times.last_access;
   entry.last_write_time = node->times.last_write;
+  entry.change_time = node->times.change;
 
   if (!node->is_directory) {
     auto it = node->streams.find(std::wstring());
@@ -81,13 +131,15 @@ void apply_disposition_flag(bool delete_flag, bool* pending, bool* confirmed) {
   }
 }
 
-void unlink_named_stream_locked(filenode *node,
+bool unlink_named_stream_locked(filenode *node,
                                 const std::shared_ptr<file_stream> &stream) {
   const std::wstring key = upcase_string(stream->canonical_name);
   auto it = node->streams.find(key);
   if (it != node->streams.end() && it->second == stream) {
     node->streams.erase(it);
+    return true;
   }
+  return false;
 }
 
 void release_handle_counts_locked(filenode* node, file_stream* stream,
@@ -102,8 +154,9 @@ void release_handle_counts_locked(filenode* node, file_stream* stream,
 }
 
 void finish_named_stream_cleanup_locked(
-    filenode* node, const std::shared_ptr<file_stream>& stream,
-    bool opened_delete_on_close, bool kernel_delete_pending) {
+    filenode *node, const std::shared_ptr<file_stream> &stream,
+    bool opened_delete_on_close, bool kernel_delete_pending,
+    uint8_t frozen_times_mask, bool update_last_access) {
   if (opened_delete_on_close || kernel_delete_pending) {
     stream->delete_pending = true;
     stream->delete_confirmed = true;
@@ -111,7 +164,10 @@ void finish_named_stream_cleanup_locked(
     stream->delete_pending = false;
   }
   if (stream->delete_pending && stream->open_handles == 0) {
-    unlink_named_stream_locked(node, stream);
+    if (unlink_named_stream_locked(node, stream)) {
+      node->apply_data_modification_locked(frozen_times_mask,
+                                           update_last_access);
+    }
   }
 }
 
@@ -120,17 +176,20 @@ void finish_named_stream_cleanup_locked(
 // FILE_DELETE_ON_CLOSE handle) from a speculative SetFileDisposition that the
 // kernel later rejected (for example MmFlushImageSection on SEC_IMAGE); when
 // the last handle closes without confirmation, delete_pending is rolled back.
-void release_and_update_delete_state_locked(open_handle* handle,
+void release_and_update_delete_state_locked(open_handle *handle,
                                             bool kernel_delete_pending,
-                                            bool allow_base_delete) {
+                                            bool allow_base_delete,
+                                            bool update_last_access) {
   const std::shared_ptr<filenode>& node = handle->node;
   const std::shared_ptr<file_stream>& stream = handle->stream;
   release_handle_counts_locked(node.get(), stream.get(),
                                handle->share_reservation_mask);
   if (stream->is_named_stream_locked()) {
-    finish_named_stream_cleanup_locked(node.get(), stream,
-                                       handle->opened_delete_on_close,
-                                       kernel_delete_pending);
+    finish_named_stream_cleanup_locked(
+        node.get(), stream, handle->opened_delete_on_close,
+        kernel_delete_pending,
+        handle->frozen_times_mask.load(std::memory_order_acquire),
+        update_last_access);
     return;
   }
   if (handle->opened_delete_on_close || kernel_delete_pending) {
@@ -154,12 +213,123 @@ void push_children_locked(const filenode &parent,
 
 }  // namespace
 
+size_t fs_filenodes::tunnel_key_hash::operator()(const tunnel_key &key) const {
+  const size_t h1 = std::hash<uint64_t>{}(key.parent_file_index);
+  const size_t h2 = std::hash<std::wstring>{}(key.name_key);
+  return h1 ^ (h2 + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+}
+
 fs_filenodes::fs_filenodes(bool case_sensitive)
-    : mount_case_sensitive_(case_sensitive) {
+    : mount_case_sensitive_(case_sensitive),
+      last_access_updates_enabled_(query_last_access_updates_enabled()),
+      tunnel_max_age_ms_(query_tunnel_max_age_ms()),
+      tunnel_max_entries_(query_tunnel_max_entries()) {
   constexpr bool kIsDirectory = true;
   root_ = std::make_shared<filenode>(1, L"\\", kIsDirectory,
                                      FILE_ATTRIBUTE_DIRECTORY, nullptr);
   init_root_security_descriptor(&root_->security);
+}
+
+void fs_filenodes::note_data_read(const open_handle &handle) const {
+  if (last_access_updates_enabled_) {
+    handle.node->touch_last_access(handle.frozen_times_mask);
+  }
+}
+
+void fs_filenodes::note_data_modified(const open_handle &handle) const {
+  handle.node->touch_data_modification(handle.frozen_times_mask,
+                                       last_access_updates_enabled_);
+}
+
+void fs_filenodes::prune_expired_tunnel_entries_locked(ULONGLONG now_ms) {
+  while (!tunnel_order_.empty()) {
+    const tunnel_entry &oldest = tunnel_order_.front();
+    if (now_ms - oldest.added_tick_ms < tunnel_max_age_ms_) {
+      break;
+    }
+    tunnel_index_.erase(oldest.key);
+    tunnel_order_.pop_front();
+  }
+}
+
+void fs_filenodes::record_tunnel_entry_locked(uint64_t parent_file_index,
+                                              const std::wstring &name_key,
+                                              LONGLONG creation_time) {
+  if (!tunnel_enabled()) {
+    return;
+  }
+  const ULONGLONG now_ms = GetTickCount64();
+  prune_expired_tunnel_entries_locked(now_ms);
+
+  bool pushed = false;
+  try {
+    tunnel_key key{parent_file_index, name_key};
+    auto existing = tunnel_index_.find(key);
+    if (existing != tunnel_index_.end()) {
+      existing->second->creation_time = creation_time;
+      existing->second->added_tick_ms = now_ms;
+      tunnel_order_.splice(tunnel_order_.end(), tunnel_order_,
+                           existing->second);
+      return;
+    }
+
+    while (tunnel_order_.size() >= tunnel_max_entries_) {
+      tunnel_index_.erase(tunnel_order_.front().key);
+      tunnel_order_.pop_front();
+    }
+
+    tunnel_order_.push_back(tunnel_entry{key, creation_time, now_ms});
+    pushed = true;
+    tunnel_index_.emplace(std::move(key), std::prev(tunnel_order_.end()));
+  } catch (const std::bad_alloc &) {
+    if (pushed) {
+      tunnel_order_.pop_back();
+    }
+    // Best-effort cache: ignore allocation failures so unlink/rename commits
+    // never fail after mutating the namespace tree.
+  }
+}
+
+bool fs_filenodes::consume_tunnel_entry_locked(uint64_t parent_file_index,
+                                               const std::wstring &name_key,
+                                               LONGLONG *creation_time_out) {
+  if (!tunnel_enabled() || tunnel_index_.empty()) {
+    return false;
+  }
+  const ULONGLONG now_ms = GetTickCount64();
+  prune_expired_tunnel_entries_locked(now_ms);
+  if (tunnel_index_.empty()) {
+    return false;
+  }
+
+  try {
+    auto it = tunnel_index_.find(tunnel_key{parent_file_index, name_key});
+    if (it == tunnel_index_.end()) {
+      return false;
+    }
+    *creation_time_out = it->second->creation_time;
+    tunnel_order_.erase(it->second);
+    tunnel_index_.erase(it);
+    return true;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+}
+
+void fs_filenodes::erase_tunnel_entry_locked(uint64_t parent_file_index,
+                                             const std::wstring &name_key) {
+  if (tunnel_index_.empty()) {
+    return;
+  }
+  try {
+    auto it = tunnel_index_.find(tunnel_key{parent_file_index, name_key});
+    if (it != tunnel_index_.end()) {
+      tunnel_order_.erase(it->second);
+      tunnel_index_.erase(it);
+    }
+  } catch (const std::bad_alloc &) {
+    // Best-effort cache invalidation.
+  }
 }
 
 std::wstring fs_filenodes::child_key(std::wstring_view name) const {
@@ -182,22 +352,32 @@ std::shared_ptr<filenode> fs_filenodes::find_child_locked(
   return it->second;
 }
 
-void fs_filenodes::unlink_child_locked(
-    const std::shared_ptr<filenode>& parent,
-    const std::shared_ptr<filenode>& target) const {
-  auto it = parent->children.find(child_key(target->canonical_name));
+bool fs_filenodes::unlink_child_locked(const std::shared_ptr<filenode> &parent,
+                                       const std::shared_ptr<filenode> &target,
+                                       std::wstring *unlinked_key_out) const {
+  std::wstring key = child_key(target->canonical_name);
+  auto it = parent->children.find(key);
   if (it != parent->children.end() && it->second == target) {
     parent->children.erase(it);
+    *unlinked_key_out = std::move(key);
+    return true;
   }
+  return false;
 }
 
-void fs_filenodes::unlink_node_from_parent_locked(
-    const std::shared_ptr<filenode>& node) const {
+std::shared_ptr<filenode> fs_filenodes::unlink_node_from_parent_locked(
+    const std::shared_ptr<filenode> &node,
+    std::wstring *unlinked_key_out) const {
   std::shared_ptr<filenode> parent = node->parent.lock();
+  bool removed = false;
   if (parent != nullptr) {
-    unlink_child_locked(parent, node);
+    removed = unlink_child_locked(parent, node, unlinked_key_out);
   }
   node->parent.reset();
+  if (!removed) {
+    return nullptr;
+  }
+  return parent;
 }
 
 bool fs_filenodes::is_same_or_ancestor_locked(
@@ -267,10 +447,44 @@ NTSTATUS fs_filenodes::traverse_locked(
   return STATUS_SUCCESS;
 }
 
-void fs_filenodes::cleanup_delete_directory_handle(open_handle* handle,
+// Unlinks node (or clears stale delete-pending on a non-empty directory / root)
+// under exclusive tree_mutex_ + node_lock, releases node_lock, and then updates
+// the tunnel cache (regular files only) and parent directory timestamps so two
+// node_mutexes are never held simultaneously.
+void fs_filenodes::finish_delete_unlink_locked(
+    const std::shared_ptr<filenode> &node, bool can_unlink,
+    std::unique_lock<std::shared_mutex> *node_lock) {
+  std::shared_ptr<filenode> unlinked_parent;
+  std::wstring unlinked_key;
+  LONGLONG unlinked_creation = 0;
+
+  if (node->delete_pending && node->total_open_handles == 0) {
+    if (can_unlink) {
+      unlinked_creation = node->times.creation;
+      unlinked_parent = unlink_node_from_parent_locked(node, &unlinked_key);
+    } else {
+      // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
+      // NtDeleteFile intact and must not remain poisoned as delete-pending.
+      node->delete_pending = false;
+      node->delete_confirmed = false;
+    }
+  }
+
+  node_lock->unlock();
+
+  if (unlinked_parent != nullptr) {
+    if (!node->is_directory) {
+      record_tunnel_entry_locked(unlinked_parent->file_index, unlinked_key,
+                                 unlinked_creation);
+    }
+    unlinked_parent->touch_directory_modified();
+  }
+}
+
+void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
                                                    bool kernel_delete_pending) {
-  const std::shared_ptr<filenode>& node = handle->node;
-  const std::shared_ptr<file_stream>& stream = handle->stream;
+  const std::shared_ptr<filenode> &node = handle->node;
+  const std::shared_ptr<file_stream> &stream = handle->stream;
 
   // Strict lock order: tree_mutex_ -> node_mutex -> stream_mutex. Holding
   // tree_mutex_ ensures non-empty directories are never transiently marked
@@ -281,23 +495,13 @@ void fs_filenodes::cleanup_delete_directory_handle(open_handle* handle,
   {
     std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
     release_and_update_delete_state_locked(handle, kernel_delete_pending,
-                                           can_delete_dir);
+                                           can_delete_dir,
+                                           last_access_updates_enabled_);
   }
-
-  if (node->total_open_handles != 0 || !node->delete_pending) {
-    return;
-  }
-  if (can_delete_dir) {
-    unlink_node_from_parent_locked(node);
-  } else {
-    // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
-    // NtDeleteFile intact and must not remain poisoned as delete-pending.
-    node->delete_pending = false;
-    node->delete_confirmed = false;
-  }
+  finish_delete_unlink_locked(node, can_delete_dir, &node_lock);
 }
 
-void fs_filenodes::cleanup_handle(open_handle* handle,
+void fs_filenodes::cleanup_handle(open_handle *handle,
                                   bool kernel_delete_pending) {
   if (handle == nullptr || handle->node == nullptr ||
       handle->stream == nullptr) {
@@ -307,8 +511,8 @@ void fs_filenodes::cleanup_handle(open_handle* handle,
     return;
   }
 
-  const std::shared_ptr<filenode>& node = handle->node;
-  const std::shared_ptr<file_stream>& stream = handle->stream;
+  const std::shared_ptr<filenode> &node = handle->node;
+  const std::shared_ptr<file_stream> &stream = handle->stream;
 
   // Take exclusive tree_mutex_ upfront only for directory base handles that
   // actively confirm deletion; ordinary directory/file/stream cleanups avoid
@@ -325,7 +529,8 @@ void fs_filenodes::cleanup_handle(open_handle* handle,
     std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
     constexpr bool kAllowBaseDelete = true;
     release_and_update_delete_state_locked(handle, kernel_delete_pending,
-                                           kAllowBaseDelete);
+                                           kAllowBaseDelete,
+                                           last_access_updates_enabled_);
     need_tree_cleanup = node->delete_pending && node->total_open_handles == 0;
   }
 
@@ -336,15 +541,9 @@ void fs_filenodes::cleanup_handle(open_handle* handle,
   // Acquire tree_mutex_ -> node_mutex in strict hierarchy order to unlink.
   std::unique_lock<std::shared_mutex> tree_lock(tree_mutex_);
   std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
-  if (!node->delete_pending || node->total_open_handles != 0) {
-    return;
-  }
-  if (!node->is_directory || (node != root_ && node->children.empty())) {
-    unlink_node_from_parent_locked(node);
-  } else {
-    node->delete_pending = false;
-    node->delete_confirmed = false;
-  }
+  const bool can_unlink =
+      !node->is_directory || (node != root_ && node->children.empty());
+  finish_delete_unlink_locked(node, can_unlink, &node_lock);
 }
 
 NTSTATUS fs_filenodes::set_disposition(open_handle* handle,

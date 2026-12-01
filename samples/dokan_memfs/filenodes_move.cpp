@@ -110,7 +110,9 @@ NTSTATUS rename_stream_locked(filenode *node,
                               const std::shared_ptr<file_stream> &stream,
                               std::wstring_view dst_stream_name,
                               bool replace_if_existing,
-                              std::shared_ptr<file_stream> *replaced_out) {
+                              std::shared_ptr<file_stream> *replaced_out,
+                              bool *renamed_out) {
+  *renamed_out = false;
   const std::wstring dst_key = upcase_string(dst_stream_name);
   auto dst_it = node->streams.find(dst_key);
   if (dst_it == node->streams.end() || dst_it->second == stream) {
@@ -120,6 +122,7 @@ NTSTATUS rename_stream_locked(filenode *node,
     }
     if (dst_it == node->streams.end()) {
       commit_stream_rename_locked(node, stream, dst_key, dst_stream_name);
+      *renamed_out = true;
     }
     // Same stream (possibly differing only in case) is a casing-preserving
     // no-op.
@@ -139,6 +142,7 @@ NTSTATUS rename_stream_locked(filenode *node,
     return replace_status;
   }
   commit_stream_rename_locked(node, stream, dst_key, dst_stream_name);
+  *renamed_out = true;
   return STATUS_SUCCESS;
 }
 
@@ -203,7 +207,9 @@ NTSTATUS fs_filenodes::validate_subtree_cycle_locked(
 }
 
 NTSTATUS fs_filenodes::rename_node_in_place_locked(
-    const std::shared_ptr<filenode> &src, const std::wstring &dst_name) {
+    const std::shared_ptr<filenode> &src,
+    const std::shared_ptr<filenode> &parent, const std::wstring &dst_name,
+    const std::atomic<uint8_t> &frozen_times_mask) {
   if (src->canonical_name == dst_name) {
     return STATUS_SUCCESS;
   }
@@ -212,7 +218,56 @@ NTSTATUS fs_filenodes::rename_node_in_place_locked(
   }
   // Case-only rename on a case-insensitive mount keeps the same $UpCase key.
   src->canonical_name = dst_name;
+  src->touch_renamed(frozen_times_mask);
+  parent->touch_directory_modified();
   return STATUS_SUCCESS;
+}
+
+void fs_filenodes::finish_move_metadata_locked(
+    const std::shared_ptr<filenode> &src,
+    const std::shared_ptr<filenode> &old_parent,
+    const std::shared_ptr<filenode> &dst_parent, const std::wstring &old_key,
+    const std::wstring &dst_key, bool replaced_existing,
+    const std::atomic<uint8_t> &frozen_times_mask) {
+  // Consume any tunneled CreationTime at the destination before recording the
+  // vacated source name, so moving a -> b applies b's tunneled CreationTime to
+  // src while caching src's original CreationTime at a. Atomic replacing
+  // renames skip destination lookup (src keeps its own CreationTime, and an
+  // occupied target has no live entry). Directories never tunnel; erasing any
+  // stale entry on directory rename-in prevents a deleted file's CreationTime
+  // from leaking across a directory occupying that name.
+  LONGLONG tunneled_creation = 0;
+  bool has_tunneled_creation = false;
+  if (!replaced_existing) {
+    if (src->is_directory) {
+      erase_tunnel_entry_locked(dst_parent->file_index, dst_key);
+    } else {
+      has_tunneled_creation = consume_tunnel_entry_locked(
+          dst_parent->file_index, dst_key, &tunneled_creation);
+    }
+  }
+
+  LONGLONG src_orig_creation = 0;
+  {
+    std::unique_lock<std::shared_mutex> src_lock(src->node_mutex);
+    // Capture pre-move CreationTime before applying any tunneled value so the
+    // vacated source name records src's original CreationTime.
+    src_orig_creation = src->times.creation;
+    const uint8_t frozen = frozen_times_mask.load(std::memory_order_acquire);
+    if (has_tunneled_creation && (frozen & kFreezeCreation) == 0) {
+      src->times.creation = tunneled_creation;
+    }
+    src->apply_rename_locked(frozen);
+  }
+
+  if (!src->is_directory) {
+    record_tunnel_entry_locked(old_parent->file_index, old_key,
+                               src_orig_creation);
+  }
+  old_parent->touch_directory_modified();
+  if (dst_parent != old_parent) {
+    dst_parent->touch_directory_modified();
+  }
 }
 
 NTSTATUS fs_filenodes::move_stream(open_handle *handle,
@@ -245,8 +300,15 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
   if (node->delete_pending) {
     return STATUS_ACCESS_DENIED;
   }
-  return rename_stream_locked(node.get(), handle->stream, dst_stream_name,
-                              replace_if_existing, &replaced_stream);
+  bool renamed = false;
+  const NTSTATUS status =
+      rename_stream_locked(node.get(), handle->stream, dst_stream_name,
+                           replace_if_existing, &replaced_stream, &renamed);
+  if (status == STATUS_SUCCESS && renamed) {
+    node->bump_change_time_locked(
+        handle->frozen_times_mask.load(std::memory_order_acquire));
+  }
+  return status;
 }
 
 // Moves a filenode, with its streams and FileIndex, following the non-POSIX
@@ -294,7 +356,8 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
     }
   }
   if (dst_node == src) {
-    return rename_node_in_place_locked(src, dst_name);
+    return rename_node_in_place_locked(src, old_parent, dst_name,
+                                       handle->frozen_times_mask);
   }
   if (src->is_directory && has_open_descendant_locked(src)) {
     return STATUS_ACCESS_DENIED;
@@ -307,11 +370,13 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
     }
   }
 
-  // Allocate the old key, new name, and new map slot before mutating anything
-  // so std::bad_alloc leaves the tree unchanged.
+  // Allocate the old key, new key, new name, and map slot before mutating
+  // anything so std::bad_alloc leaves the tree unchanged.
+  const bool replaced_existing = dst_node != nullptr;
   const std::wstring old_key = child_key(src->canonical_name);
+  const std::wstring dst_key = child_key(dst_name);
   std::wstring new_name = dst_name;
-  std::shared_ptr<filenode> &slot = dst_parent->children[child_key(dst_name)];
+  std::shared_ptr<filenode> &slot = dst_parent->children[dst_key];
   if (slot != nullptr) {
     slot->parent.reset();  // Unlink the replaced target.
   }
@@ -319,6 +384,8 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
   old_parent->children.erase(old_key);
   src->canonical_name = std::move(new_name);
   src->parent = dst_parent;
+  finish_move_metadata_locked(src, old_parent, dst_parent, old_key, dst_key,
+                              replaced_existing, handle->frozen_times_mask);
   return STATUS_SUCCESS;
 }
 

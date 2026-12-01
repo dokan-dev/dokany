@@ -161,10 +161,11 @@ NTSTATUS open_existing_directory_locked(
 }
 
 NTSTATUS open_existing_data_stream_locked(
-    const create_request& req, const parsed_path& parsed,
-    const std::shared_ptr<filenode>& target,
-    const std::shared_ptr<file_stream>& stream, open_kind kind,
-    bool* is_directory_out, std::unique_ptr<open_handle>* handle_out) {
+    const create_request &req, const parsed_path &parsed,
+    const std::shared_ptr<filenode> &target,
+    const std::shared_ptr<file_stream> &stream, open_kind kind,
+    bool last_access_updates_enabled, bool *is_directory_out,
+    std::unique_ptr<open_handle> *handle_out) {
   std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
   if (stream->delete_pending) {
     return STATUS_DELETE_PENDING;
@@ -199,25 +200,22 @@ NTSTATUS open_existing_data_stream_locked(
       target->attributes = merge_overwrite_file_attributes(
           target->attributes, req.file_attributes, req.create_disposition);
     }
-    if (kind == open_kind::kFileDefault) {
-      const LONGLONG now = filetimes::get_current_time();
-      target->times.last_access = now;
-      target->times.last_write = now;
-    }
+    target->apply_data_modification_locked(/*frozen_mask=*/0,
+                                           last_access_updates_enabled);
   }
   return existing_open_success_status(req.create_disposition);
 }
 
 NTSTATUS open_or_create_named_stream_locked(
-    const create_request& req, const parsed_path& parsed,
-    const std::shared_ptr<filenode>& target, bool* is_directory_out,
-    std::unique_ptr<open_handle>* handle_out) {
+    const create_request &req, const parsed_path &parsed,
+    const std::shared_ptr<filenode> &target, bool last_access_updates_enabled,
+    bool *is_directory_out, std::unique_ptr<open_handle> *handle_out) {
   const std::wstring stream_key = upcase_string(parsed.stream_name);
   auto it = target->streams.find(stream_key);
   if (it != target->streams.end()) {
-    return open_existing_data_stream_locked(req, parsed, target, it->second,
-                                            open_kind::kNamedStream,
-                                            is_directory_out, handle_out);
+    return open_existing_data_stream_locked(
+        req, parsed, target, it->second, open_kind::kNamedStream,
+        last_access_updates_enabled, is_directory_out, handle_out);
   }
 
   if (req.create_disposition == FILE_OPEN ||
@@ -243,6 +241,8 @@ NTSTATUS open_or_create_named_stream_locked(
     return status;
   }
   target->streams.emplace(stream_key, std::move(new_stream));
+  target->apply_data_modification_locked(/*frozen_mask=*/0,
+                                         last_access_updates_enabled);
   return STATUS_SUCCESS;
 }
 
@@ -334,6 +334,7 @@ NTSTATUS fs_filenodes::open_existing_node_locked(
   }
   if (parsed.kind == stream_kind::kNamedData) {
     return open_or_create_named_stream_locked(req, parsed, target,
+                                              last_access_updates_enabled_,
                                               is_directory_out, handle_out);
   }
   if (target->is_directory) {
@@ -346,7 +347,7 @@ NTSTATUS fs_filenodes::open_existing_node_locked(
   }
   return open_existing_data_stream_locked(
       req, parsed, target, stream_it->second, open_kind::kFileDefault,
-      is_directory_out, handle_out);
+      last_access_updates_enabled_, is_directory_out, handle_out);
 }
 
 NTSTATUS fs_filenodes::create_new_node_locked(
@@ -380,12 +381,34 @@ NTSTATUS fs_filenodes::create_new_node_locked(
   const bool req_dir =
       req.wants_directory() || parsed.kind == stream_kind::kDirectoryIndex;
   const uint64_t new_index = next_file_index_.fetch_add(1);
+  NTSTATUS status = STATUS_SUCCESS;
   if (req_dir) {
-    return create_new_directory_locked(req, parsed, parent, key, new_index,
-                                       is_directory_out, handle_out);
+    status = create_new_directory_locked(req, parsed, parent, key, new_index,
+                                         is_directory_out, handle_out);
+  } else {
+    status = create_new_file_locked(req, parsed, parent, key, new_index,
+                                    is_directory_out, handle_out);
   }
-  return create_new_file_locked(req, parsed, parent, key, new_index,
-                                is_directory_out, handle_out);
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+
+  if (req_dir) {
+    // Directories do not consume tunneled CreationTime; clear any stale entry
+    // left by a deleted file at this name so it cannot leak across
+    // rmdir+create.
+    erase_tunnel_entry_locked(parent->file_index, key);
+  } else {
+    LONGLONG tunneled_creation = 0;
+    if (consume_tunnel_entry_locked(parent->file_index, key,
+                                    &tunneled_creation)) {
+      std::unique_lock<std::shared_mutex> child_lock(
+          (*handle_out)->node->node_mutex);
+      (*handle_out)->node->times.creation = tunneled_creation;
+    }
+  }
+  parent->touch_directory_modified();
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS fs_filenodes::open_or_create_locked(
