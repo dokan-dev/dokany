@@ -429,7 +429,10 @@ conflicting opens (including `ShareMode = 0`) must break an existing Batch
 oplock *before* share-access validation so the holder can acknowledge with
 `FSCTL_OPBATCH_ACK_CLOSE_PENDING` and close cleanly, and opens specifying
 `FILE_COMPLETE_IF_OPLOCKED` against a conflicting oplock must initiate an
-oplock break and return `STATUS_OPLOCK_BREAK_IN_PROGRESS`.
+oplock break and return `STATUS_OPLOCK_BREAK_IN_PROGRESS`. Per MS-FSA 2.1.5.8
+and [`LockFileEx`][win32-lockfileex], acquiring a byte-range lock starting
+within the file's allocation size must break a held shared Read (`R`) oplock to
+`None`.
 
 **Observed Dokan Behavior:**
 `DokanDispatchCreate` (`sys/create.c`) checks oplocks only on the target
@@ -449,10 +452,20 @@ immediately overwrites `status` via
 completes the IRP with user-mode `EventInfo->Status` (`STATUS_SUCCESS`).
 (Separately, when a sharing conflict *does* occur alongside
 `FILE_COMPLETE_IF_OPLOCKED`, `sys/create.c:1045-1139` bypasses
-`FsRtlOplockBreakH` and fails with `STATUS_SHARING_VIOLATION`.)
+`FsRtlOplockBreakH` and fails with `STATUS_SHARING_VIOLATION`.) Finally,
+`DokanInitializeFcb` (`sys/util/fcb.c:61`) initializes
+`AdvancedFCBHeader.AllocationSize` to `4096` and `DokanCommonLockControl`
+(`sys/lock.c:70-73`) only invokes `DokanCheckOplock` when
+`ByteOffset < AllocationSize`, so after `FcbGarbageCollectorThread` reclaims
+an FCB a byte-range lock at offset `>= 4096` on a larger file skips the Read
+oplock break unless a host minifilter first updates `AllocationSize` via
+`FileStandardInformation` / `FileNetworkOpenInformation` / `FileAllInformation`
+(`sys/fileinfo.c:310`) — deferred to the kernel metadata cache (#1390).
 
 **Covered Tests:**
 
+- `LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock`
+  (`memfs`, `mirror`, `allow_xpass`)
 - `LocksOplocksTest.DirectoryOplockBreaksOnChildCreate` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockCompleteIfOplockedFlag` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener`

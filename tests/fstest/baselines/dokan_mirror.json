@@ -407,6 +407,11 @@
           "reason": "Dokan does not support symbolic links",
           "gap": "GAP-22"
         },
+        "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:61) initializes AdvancedFCBHeader.AllocationSize to 4096 and DokanCommonLockControl (sys/lock.c:70-73) only invokes DokanCheckOplock when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 after FCB GC unless a host minifilter first updates AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (sys/fileinfo.c:310)",
+          "allow_xpass": true,
+          "gap": "GAP-11"
+        },
         "LocksOplocksTest.DirectoryOplockBreaksOnChildCreate": {
           "reason": "dokan3.sys does not break directory RH oplocks on child file creation",
           "gap": "GAP-11"
