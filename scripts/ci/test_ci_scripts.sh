@@ -640,12 +640,15 @@ STUB
 chmod +x "$MOCK_BIN"/*
 
 # 3a. Transient boot stall on attempt 1, recovery on attempt 2: preserves boot-stall-diag.txt & screenshot,
-# and verifies the default QEMU_CPU from common.sh omits hv_time.
+# and verifies the default QEMU_CPU from common.sh omits hv_time (non-AMD host uses host pass-through;
+# AMD kvm_amd host selects Broadwell-noTSX,vendor=GenuineIntel,-vmx to prevent PatchGuard 0x109/0x115).
 STATE_3A="$VM_TEST_DIR/state-3a"
 RES_3A="$VM_TEST_DIR/results-3a"
-mkdir -p "$STATE_3A" "$RES_3A"
+MOCK_KVM_AMD="$VM_TEST_DIR/mock-kvm-amd"
+mkdir -p "$STATE_3A" "$RES_3A" "$MOCK_KVM_AMD"
 OUT_3A="$VM_TEST_DIR/out-3a.log"
 PATH="$MOCK_BIN:$PATH" \
+  KVM_AMD_SYSFS="$VM_TEST_DIR/no-kvm-amd" \
   QEMU_CPU="" \
   MOCK_STATE="$STATE_3A" \
   MOCK_SUCCEED_ON_BOOT=2 \
@@ -660,13 +663,39 @@ if [[ "$(cat "$STATE_3A/qemu_starts")" != "2" ]]; then
   exit 1
 fi
 grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic' "$STATE_3A/qemu_args" || {
-  echo "FAIL (3a): expected default QEMU_CPU without hv_time in qemu args" >&2
+  echo "FAIL (3a): expected non-AMD default QEMU_CPU without hv_time in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 }
 if grep -Fq 'hv_time' "$STATE_3A/qemu_args"; then
   echo "FAIL (3a): default QEMU_CPU unexpectedly included hv_time" >&2
   cat "$STATE_3A/qemu_args" >&2
+  exit 1
+fi
+
+# 3a-amd. On AMD kvm_amd hosts, default QEMU_CPU selects Broadwell-noTSX with vendor=GenuineIntel and -vmx
+# (without hv_time) so Windows clears PF_VIRT_FIRMWARE_ENABLED and never arms the broken int1 check.
+STATE_3A_AMD="$VM_TEST_DIR/state-3a-amd"
+RES_3A_AMD="$VM_TEST_DIR/results-3a-amd"
+mkdir -p "$STATE_3A_AMD" "$RES_3A_AMD"
+OUT_3A_AMD="$VM_TEST_DIR/out-3a-amd.log"
+PATH="$MOCK_BIN:$PATH" \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
+  QEMU_CPU="" \
+  MOCK_STATE="$STATE_3A_AMD" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  BOOT_MAX_ATTEMPTS=2 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
+grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic' "$STATE_3A_AMD/qemu_args" || {
+  echo "FAIL (3a-amd): expected AMD kvm_amd default QEMU_CPU (Broadwell-noTSX,vendor=GenuineIntel,-vmx) in qemu args" >&2
+  cat "$STATE_3A_AMD/qemu_args" >&2
+  exit 1
+}
+if grep -Fq 'hv_time' "$STATE_3A_AMD/qemu_args"; then
+  echo "FAIL (3a-amd): AMD default QEMU_CPU unexpectedly included hv_time" >&2
+  cat "$STATE_3A_AMD/qemu_args" >&2
   exit 1
 fi
 grep -Fq 'cache=unsafe' "$STATE_3A/qemu_args" || {
@@ -712,6 +741,7 @@ mkdir -p "$STATE_3B" "$RES_3B"
 OUT_3B="$VM_TEST_DIR/out-3b.log"
 rc_3b=0
 PATH="$MOCK_BIN:$PATH" \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
   QEMU_CPU="host,hv_relaxed" \
   MOCK_STATE="$STATE_3B" \
   MOCK_SUCCEED_ON_BOOT=99 \
