@@ -52,12 +52,13 @@ $ifstestParameters = @(
 	"-t", "EaInformationTest",             # reason: extended file attributes not supported
 	"-t", "FullDirectoryInformationTest",  # reason: Fail because extended attributes is incorrect
 	"-t", "CreatePagingFileTest",          # reason: Paging files are not supported
-	# Memfs not supported features
-	"-g", "Security",                      # reason: ACL are not really supporting.
-	"-g", "CloseCleanupDelete",            # reason: We do not update info during cleanup.
-	# Features should work but have some issues needed to be debug
-	"-t", "NotificationCleanupAttribTest",
-	"-t", "NotificationSecurityTest",
+	# UpdateOnCloseTest variant 2 (CloseDel!uponc!24) expects an explicitly set
+	# LastWriteTime to persist while the modifying handles stay open. memfs applies
+	# [MS-FSA] 2.1.4.17 eagerly, advancing unfrozen LastWriteTime on each non-paging
+	# write (filenode::apply_data_modification_locked in
+	# samples/dokan_memfs/filenode.cpp), whereas NTFS defers write-driven
+	# LastWriteTime updates until the writing handle is cleaned up.
+	"-t", "UpdateOnCloseTest",
 	# Disable not supported features
 	"-g", "ChangeJournal",
 	"-g", "Virus",
