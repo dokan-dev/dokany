@@ -53,7 +53,6 @@ $ifstestParameters = @(
 	"-t", "FullDirectoryInformationTest",  # reason: Fail because extended attributes is incorrect
 	"-t", "CreatePagingFileTest",          # reason: Paging files are not supported
 	# Memfs not supported features
-	"-t", "ArchiveAttributeTest"           # reason: We do not set Archive attr after close.
 	"-g", "Security",                      # reason: ACL are not really supporting.
 	"-g", "CloseCleanupDelete",            # reason: We do not update info during cleanup.
 	# Features should work but have some issues needed to be debug
