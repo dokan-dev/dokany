@@ -22,9 +22,9 @@ namespace {
 
 std::atomic<uint32_t> g_temp_dir_seq{0};
 
-// Per-step backoff cap and total per-entry sleep budget applied on top of the
-// caller-supplied CleanupOptions so huge `retries`/`initial_backoff_ms` values
-// cannot stall teardown indefinitely.
+// Per-step backoff cap and total per-retry-phase sleep budget applied on top of
+// the caller-supplied CleanupOptions so huge `retries`/`initial_backoff_ms`
+// values cannot stall teardown indefinitely.
 constexpr DWORD kMaxBackoffMs = 500;
 constexpr uint64_t kMaxTotalRetrySleepMs = 10000;
 
@@ -37,7 +37,8 @@ bool IsNotFoundError(DWORD err) noexcept {
 
 bool IsRetryableDeleteError(DWORD err) noexcept {
   return err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ||
-         err == ERROR_DIR_NOT_EMPTY || err == ERROR_LOCK_VIOLATION;
+         err == ERROR_DIR_NOT_EMPTY || err == ERROR_LOCK_VIOLATION ||
+         err == ERROR_DELETE_PENDING;
 }
 
 bool IsSameOrSubpathIgnoreCase(std::wstring_view candidate,
@@ -373,57 +374,171 @@ std::vector<ProtectedDir> BuildProtectedDirs() {
   return dirs;
 }
 
-bool DeleteSingleEntryWithRetry(const std::wstring &ext_path, bool is_dir,
-                                bool child_failed,
-                                const CleanupOptions &options,
-                                std::string *error_out) {
+// Exponential backoff tracker enforcing both the caller's retry count and the
+// per-phase step and total sleep caps without integer overflow.
+class RetryBackoff {
+ public:
+  explicit RetryBackoff(const CleanupOptions &options) noexcept
+      : max_retries_(options.retries),
+        next_backoff_ms_(
+            std::clamp<DWORD>(options.initial_backoff_ms, 1, kMaxBackoffMs)) {}
+
+  // Sleeps for the next backoff interval and returns true iff another attempt
+  // is allowed within both the retry count and total sleep budget.
+  bool WaitForNextAttempt() noexcept {
+    if (retries_used_ >= max_retries_ || slept_ms_ >= kMaxTotalRetrySleepMs) {
+      return false;
+    }
+    const uint64_t remaining_ms = kMaxTotalRetrySleepMs - slept_ms_;
+    const DWORD sleep_ms =
+        static_cast<DWORD>(std::min<uint64_t>(next_backoff_ms_, remaining_ms));
+    ::Sleep(sleep_ms);
+    slept_ms_ += sleep_ms;
+    ++retries_used_;
+    next_backoff_ms_ = static_cast<DWORD>(std::min<uint64_t>(
+        static_cast<uint64_t>(next_backoff_ms_) * 2, kMaxBackoffMs));
+    return true;
+  }
+
+ private:
+  uint32_t max_retries_ = 0;
+  uint32_t retries_used_ = 0;
+  DWORD next_backoff_ms_ = 1;
+  uint64_t slept_ms_ = 0;
+};
+
+enum class NtProbeState {
+  kAbsent,
+  kDeletePending,
+  kOther,
+};
+
+// Disambiguates Win32 ERROR_ACCESS_DENIED via native NtOpenFile (without
+// following reparse points), because RtlNtStatusToDosError maps
+// STATUS_DELETE_PENDING to ERROR_ACCESS_DENIED.
+NtProbeState ProbePathNtState(const std::wstring &ext_path) {
+  const auto res = NtOpenFilePath(
+      VerbatimToNtPath(ext_path), FILE_READ_ATTRIBUTES, kShareAll,
+      nt::kFileOpenForBackupIntent | nt::kFileOpenReparsePoint);
+  if (res.status == STATUS_DELETE_PENDING) {
+    return NtProbeState::kDeletePending;
+  }
+  if (res.status == STATUS_OBJECT_NAME_NOT_FOUND ||
+      res.status == STATUS_OBJECT_PATH_NOT_FOUND) {
+    return NtProbeState::kAbsent;
+  }
+  return NtProbeState::kOther;
+}
+
+enum class NodeQueryStatus {
+  kOk,             ///< Node exists and attributes were retrieved.
+  kAbsent,         ///< Node no longer exists.
+  kDeletePending,  ///< Node is already marked delete-pending and draining.
+  kFailed,         ///< Hard error; caller should handle or record failure.
+};
+
+NodeQueryStatus ClassifyAccessError(const std::wstring &ext_path, DWORD err) {
+  if (IsNotFoundError(err)) {
+    return NodeQueryStatus::kAbsent;
+  }
+  if (err == ERROR_DELETE_PENDING) {
+    return NodeQueryStatus::kDeletePending;
+  }
+  if (err == ERROR_ACCESS_DENIED) {
+    const NtProbeState probe = ProbePathNtState(ext_path);
+    if (probe == NtProbeState::kAbsent) {
+      return NodeQueryStatus::kAbsent;
+    }
+    if (probe == NtProbeState::kDeletePending) {
+      return NodeQueryStatus::kDeletePending;
+    }
+  }
+  return NodeQueryStatus::kFailed;
+}
+
+BOOL InvokeWin32Delete(const std::wstring &ext_path, bool is_dir) noexcept {
+  return is_dir ? ::RemoveDirectoryW(ext_path.c_str())
+                : ::DeleteFileW(ext_path.c_str());
+}
+
+// Clears R/H/S attributes if set. Returns true iff the entry is already absent.
+bool ClearBlockingAttributes(const std::wstring &ext_path,
+                             bool is_dir) noexcept {
   constexpr DWORD kClearMask =
       FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
 
-  DWORD backoff_ms =
-      std::clamp<DWORD>(options.initial_backoff_ms, 1, kMaxBackoffMs);
-  // Widen before adding so `retries == UINT32_MAX` cannot wrap to 0 attempts.
-  const uint64_t max_attempts = static_cast<uint64_t>(options.retries) + 1;
-  uint64_t slept_ms = 0;
+  const DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    return IsNotFoundError(::GetLastError());
+  }
+  if ((attrs & kClearMask) != 0) {
+    const DWORD desired =
+        is_dir ? (attrs & ~kClearMask) : FILE_ATTRIBUTE_NORMAL;
+    ::SetFileAttributesW(ext_path.c_str(),
+                         desired != 0 ? desired : FILE_ATTRIBUTE_NORMAL);
+  }
+  return false;
+}
+
+// Attempts one Win32 delete/rmdir after clearing R/H/S attributes, recovering
+// once from a restrictive DACL on genuine ERROR_ACCESS_DENIED. Returns true iff
+// the entry was removed or is already absent.
+bool TryDeleteEntryOnce(const std::wstring &ext_path, bool is_dir,
+                        DWORD *last_error_out) {
+  if (ClearBlockingAttributes(ext_path, is_dir)) {
+    return true;
+  }
+  if (InvokeWin32Delete(ext_path, is_dir) != FALSE) {
+    return true;
+  }
+
+  DWORD err = ::GetLastError();
+  NodeQueryStatus status = ClassifyAccessError(ext_path, err);
+  if (status == NodeQueryStatus::kFailed && err == ERROR_ACCESS_DENIED) {
+    ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
+    ::SetFileAttributesW(ext_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (InvokeWin32Delete(ext_path, is_dir) != FALSE) {
+      return true;
+    }
+    err = ::GetLastError();
+    status = ClassifyAccessError(ext_path, err);
+  }
+
+  if (status == NodeQueryStatus::kAbsent) {
+    return true;
+  }
+  *last_error_out = (status == NodeQueryStatus::kDeletePending)
+                        ? static_cast<DWORD>(ERROR_DELETE_PENDING)
+                        : err;
+  return false;
+}
+
+enum class DeleteResult {
+  kRemoved,                ///< Entry was deleted or already absent.
+  kDeferredDeletePending,  ///< Non-root entry is delete-pending; parent drains.
+  kFailed,                 ///< Removal failed; `*error_out` is populated.
+};
+
+DeleteResult DeleteSingleEntryWithRetry(const std::wstring &ext_path,
+                                        bool is_dir, bool child_failed,
+                                        bool defer_delete_pending,
+                                        std::wstring_view deferred_child,
+                                        const CleanupOptions &options,
+                                        std::string *error_out) {
+  RetryBackoff backoff(options);
   DWORD last_error = ERROR_SUCCESS;
 
-  for (uint64_t attempt = 0; attempt < max_attempts; ++attempt) {
-    const DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-      const DWORD attr_err = ::GetLastError();
-      if (IsNotFoundError(attr_err)) {
-        return true;
-      }
-    } else if ((attrs & kClearMask) != 0) {
-      const DWORD desired =
-          is_dir ? (attrs & ~kClearMask) : FILE_ATTRIBUTE_NORMAL;
-      ::SetFileAttributesW(ext_path.c_str(),
-                           desired != 0 ? desired : FILE_ATTRIBUTE_NORMAL);
+  for (;;) {
+    if (TryDeleteEntryOnce(ext_path, is_dir, &last_error)) {
+      return DeleteResult::kRemoved;
     }
 
-    const BOOL ok = is_dir ? ::RemoveDirectoryW(ext_path.c_str())
-                           : ::DeleteFileW(ext_path.c_str());
-    if (ok != FALSE) {
-      return true;
-    }
-
-    last_error = ::GetLastError();
-    if (IsNotFoundError(last_error)) {
-      return true;
-    }
-
-    if (last_error == ERROR_ACCESS_DENIED) {
-      ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
-      ::SetFileAttributesW(ext_path.c_str(), FILE_ATTRIBUTE_NORMAL);
-      const BOOL retry_ok = is_dir ? ::RemoveDirectoryW(ext_path.c_str())
-                                   : ::DeleteFileW(ext_path.c_str());
-      if (retry_ok != FALSE) {
-        return true;
-      }
-      last_error = ::GetLastError();
-      if (IsNotFoundError(last_error)) {
-        return true;
-      }
+    // Non-root entries already marked delete-pending (with no failed
+    // descendants) are deferred to the parent's RemoveDirectoryW retry window
+    // so multiple draining children share one backoff budget.
+    if (defer_delete_pending && !child_failed &&
+        last_error == ERROR_DELETE_PENDING) {
+      return DeleteResult::kDeferredDeletePending;
     }
 
     // A directory whose child already failed to delete stays non-empty, so
@@ -431,82 +546,117 @@ bool DeleteSingleEntryWithRetry(const std::wstring &ext_path, bool is_dir,
     if (is_dir && child_failed && last_error == ERROR_DIR_NOT_EMPTY) {
       break;
     }
-    if (!IsRetryableDeleteError(last_error) || attempt + 1 >= max_attempts ||
-        slept_ms + backoff_ms > kMaxTotalRetrySleepMs) {
+    if (!IsRetryableDeleteError(last_error) || !backoff.WaitForNextAttempt()) {
       break;
     }
-    ::Sleep(backoff_ms);
-    slept_ms += backoff_ms;
-    backoff_ms = std::min<DWORD>(backoff_ms * 2, kMaxBackoffMs);
   }
 
   if (error_out != nullptr) {
     *error_out = "Failed to remove '" + WideToUtf8(ext_path) +
                  "': " + FormatWin32Error(last_error);
+    if (is_dir && !child_failed && last_error == ERROR_DIR_NOT_EMPTY &&
+        !deferred_child.empty()) {
+      *error_out += " (delete-pending child still open: '" +
+                    WideToUtf8(deferred_child) + "')";
+    }
   }
-  return false;
+  return DeleteResult::kFailed;
 }
 
 // Queries attributes of `ext_path`, resetting a restrictive DACL once on
-// ERROR_ACCESS_DENIED. Returns false on a hard error; sets `*absent_out` when
-// the node does not exist.
-bool QueryNodeAttributes(const std::wstring &ext_path, DWORD *attrs_out,
-                         bool *absent_out, std::string *error_out) {
-  *absent_out = false;
+// genuine ERROR_ACCESS_DENIED (while distinguishing already delete-pending
+// entries so they do not falsely trip parent `child_failed`).
+NodeQueryStatus QueryNodeAttributes(const std::wstring &ext_path,
+                                    DWORD *attrs_out, std::string *error_out) {
   DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
-  if (attrs == INVALID_FILE_ATTRIBUTES) {
-    DWORD err = ::GetLastError();
-    if (err == ERROR_ACCESS_DENIED) {
-      ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
-      attrs = ::GetFileAttributesW(ext_path.c_str());
-      err = attrs == INVALID_FILE_ATTRIBUTES ? ::GetLastError() : ERROR_SUCCESS;
+  if (attrs != INVALID_FILE_ATTRIBUTES) {
+    *attrs_out = attrs;
+    return NodeQueryStatus::kOk;
+  }
+
+  DWORD err = ::GetLastError();
+  NodeQueryStatus status = ClassifyAccessError(ext_path, err);
+  if (status != NodeQueryStatus::kFailed) {
+    return status;
+  }
+
+  if (err == ERROR_ACCESS_DENIED) {
+    ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
+    attrs = ::GetFileAttributesW(ext_path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+      *attrs_out = attrs;
+      return NodeQueryStatus::kOk;
     }
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-      if (IsNotFoundError(err)) {
-        *absent_out = true;
-        return true;
-      }
-      *error_out = "GetFileAttributesW failed on '" + WideToUtf8(ext_path) +
-                   "': " + FormatWin32Error(err);
-      return false;
+    err = ::GetLastError();
+    status = ClassifyAccessError(ext_path, err);
+    if (status != NodeQueryStatus::kFailed) {
+      return status;
     }
   }
-  *attrs_out = attrs;
-  return true;
+
+  *error_out = "GetFileAttributesW failed on '" + WideToUtf8(ext_path) +
+               "': " + FormatWin32Error(err);
+  return NodeQueryStatus::kFailed;
 }
 
 enum class EnumResult {
-  kOk,      ///< All children listed.
-  kPartial, ///< FindNextFileW failed mid-way; listed children are valid.
-  kFailed,  ///< FindFirstFileW failed; directory cannot be processed.
+  kOk,             ///< All children listed (or directory already absent).
+  kDeletePending,  ///< Directory is already marked delete-pending and draining.
+  kPartial,        ///< FindNextFileW failed mid-way; listed children are valid.
+  kFailed,         ///< FindFirstFileW failed; directory cannot be processed.
 };
 
+EnumResult OpenDirFindHandle(const std::wstring &ext_path,
+                             UniqueFindHandle *find_out,
+                             WIN32_FIND_DATAW *find_data_out,
+                             std::string *error_out) {
+  const std::wstring search_pattern = JoinPath(ext_path, L"*");
+  find_out->reset(::FindFirstFileW(search_pattern.c_str(), find_data_out));
+  if (*find_out) {
+    return EnumResult::kOk;
+  }
+
+  DWORD err = ::GetLastError();
+  if (err == ERROR_NO_MORE_FILES) {
+    return EnumResult::kOk;
+  }
+  NodeQueryStatus status = ClassifyAccessError(ext_path, err);
+  if (status == NodeQueryStatus::kFailed && err == ERROR_ACCESS_DENIED) {
+    ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
+    find_out->reset(::FindFirstFileW(search_pattern.c_str(), find_data_out));
+    if (*find_out) {
+      return EnumResult::kOk;
+    }
+    err = ::GetLastError();
+    if (err == ERROR_NO_MORE_FILES) {
+      return EnumResult::kOk;
+    }
+    status = ClassifyAccessError(ext_path, err);
+  }
+
+  if (status == NodeQueryStatus::kAbsent) {
+    return EnumResult::kOk;
+  }
+  if (status == NodeQueryStatus::kDeletePending) {
+    return EnumResult::kDeletePending;
+  }
+  *error_out = "FindFirstFileW failed on '" + WideToUtf8(ext_path) +
+               "': " + FormatWin32Error(err);
+  return EnumResult::kFailed;
+}
+
 // Lists the children of a regular directory (resetting the DACL once on
-// access denied), preserving exact case so case-distinct names in
+// genuine access denied), preserving exact case so case-distinct names in
 // case-sensitive directories (e.g. "foo.txt" and "FOO.txt") are all deleted.
 EnumResult EnumerateChildren(const std::wstring &ext_path,
                              std::vector<std::wstring> *children,
                              std::string *error_out) {
-  const std::wstring search_pattern = JoinPath(ext_path, L"*");
   WIN32_FIND_DATAW find_data{};
-  UniqueFindHandle find(::FindFirstFileW(search_pattern.c_str(), &find_data));
-  if (!find) {
-    DWORD err = ::GetLastError();
-    if (err == ERROR_ACCESS_DENIED) {
-      ResetDaclToFullControl(ext_path, /*is_reparse_point=*/true);
-      find.reset(::FindFirstFileW(search_pattern.c_str(), &find_data));
-      if (!find) {
-        err = ::GetLastError();
-      }
-    }
-    if (!find) {
-      if (IsNotFoundError(err) || err == ERROR_NO_MORE_FILES) {
-        return EnumResult::kOk;
-      }
-      *error_out = "FindFirstFileW failed on '" + WideToUtf8(ext_path) +
-                   "': " + FormatWin32Error(err);
-      return EnumResult::kFailed;
-    }
+  UniqueFindHandle find;
+  const EnumResult open_res =
+      OpenDirFindHandle(ext_path, &find, &find_data, error_out);
+  if (open_res != EnumResult::kOk || !find) {
+    return open_res;
   }
 
   std::set<std::wstring> seen_exact;
@@ -530,26 +680,22 @@ EnumResult EnumerateChildren(const std::wstring &ext_path,
   return EnumResult::kOk;
 }
 
-// Post-order tree removal driven by an explicit heap-allocated work stack, so
-// arbitrarily deep `\\?\` trees cannot overflow the thread stack. A directory
-// entry stays on the stack (expanded) beneath its children and is removed once
-// all of them have been popped. Reparse points are NEVER descended into: only
-// the link itself is removed so junction/symlink targets are untouched.
-bool RemoveTree(const std::wstring &root, const CleanupOptions &options,
-                std::string *error_out) {
+struct TreeRemoveState {
   struct WorkItem {
     std::wstring path;
     size_t parent = kNoParent; ///< Stack index of the parent directory.
     bool expanded = false;     ///< Children have been pushed.
     bool child_failed = false; ///< Some descendant could not be removed.
+    /// First direct child deferred while delete-pending (for diagnostics).
+    std::wstring first_deferred_delete_pending{};
   };
 
   std::vector<WorkItem> stack;
-  stack.push_back(WorkItem{root, kNoParent});
   std::string first_error;
   bool all_ok = true;
+
   // Records a failure and marks the directory at `dir_index` as non-empty.
-  auto record_failure = [&](size_t dir_index, std::string err) {
+  void RecordFailure(size_t dir_index, std::string err) {
     all_ok = false;
     if (first_error.empty()) {
       first_error = std::move(err);
@@ -557,72 +703,177 @@ bool RemoveTree(const std::wstring &root, const CleanupOptions &options,
     if (dir_index != kNoParent) {
       stack[dir_index].child_failed = true;
     }
-  };
+  }
 
-  while (!stack.empty()) {
-    const size_t top = stack.size() - 1;
-    std::string err;
+  // Records the first deferred delete-pending direct child of `dir_index`.
+  void RecordDeferredDeletePending(size_t dir_index,
+                                   const std::wstring &child_path) {
+    if (dir_index != kNoParent &&
+        stack[dir_index].first_deferred_delete_pending.empty()) {
+      stack[dir_index].first_deferred_delete_pending = child_path;
+    }
+  }
+};
 
-    if (stack[top].expanded) {
-      const WorkItem item = std::move(stack[top]);
-      stack.pop_back();
-      if (!DeleteSingleEntryWithRetry(item.path, /*is_dir=*/true,
-                                      item.child_failed, options, &err)) {
-        record_failure(item.parent, std::move(err));
+void ExpandOrDeleteNode(TreeRemoveState *state, const CleanupOptions &options) {
+  const size_t top = state->stack.size() - 1;
+  std::string err;
+
+  DWORD attrs = 0;
+  const NodeQueryStatus query_status =
+      QueryNodeAttributes(state->stack[top].path, &attrs, &err);
+  if (query_status == NodeQueryStatus::kFailed) {
+    const size_t parent = state->stack[top].parent;
+    state->stack.pop_back();
+    state->RecordFailure(parent, std::move(err));
+    return;
+  }
+  if (query_status == NodeQueryStatus::kAbsent) {
+    state->stack.pop_back();
+    return;
+  }
+  if (query_status == NodeQueryStatus::kDeletePending) {
+    // Draining delete-pending: record for diagnostics and leave parent
+    // `child_failed` false so parent `RemoveDirectoryW` retries in one shared
+    // window (or VerifyZeroDebrisWithRetry waits if this node is the root).
+    const TreeRemoveState::WorkItem item = std::move(state->stack[top]);
+    state->stack.pop_back();
+    state->RecordDeferredDeletePending(item.parent, item.path);
+    return;
+  }
+
+  const bool is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (is_reparse || !is_dir) {
+    const TreeRemoveState::WorkItem item = std::move(state->stack[top]);
+    state->stack.pop_back();
+    const DeleteResult del_res = DeleteSingleEntryWithRetry(
+        item.path, is_dir, /*child_failed=*/false,
+        /*defer_delete_pending=*/item.parent != kNoParent,
+        /*deferred_child=*/{}, options, &err);
+    if (del_res == DeleteResult::kDeferredDeletePending) {
+      state->RecordDeferredDeletePending(item.parent, item.path);
+    } else if (del_res == DeleteResult::kFailed) {
+      state->RecordFailure(item.parent, std::move(err));
+    }
+    return;
+  }
+
+  std::vector<std::wstring> children;
+  const EnumResult enum_result =
+      EnumerateChildren(state->stack[top].path, &children, &err);
+  if (enum_result == EnumResult::kFailed) {
+    const size_t parent = state->stack[top].parent;
+    state->stack.pop_back();
+    state->RecordFailure(parent, std::move(err));
+    return;
+  }
+  if (enum_result == EnumResult::kDeletePending) {
+    const TreeRemoveState::WorkItem item = std::move(state->stack[top]);
+    state->stack.pop_back();
+    state->RecordDeferredDeletePending(item.parent, item.path);
+    return;
+  }
+  if (enum_result == EnumResult::kPartial) {
+    state->RecordFailure(top, std::move(err));
+  }
+
+  state->stack[top].expanded = true;
+  // Copy: push_back below may reallocate and invalidate state->stack[top].
+  const std::wstring dir_path = state->stack[top].path;
+  for (auto it = children.rbegin(); it != children.rend(); ++it) {
+    state->stack.push_back(
+        TreeRemoveState::WorkItem{JoinPath(dir_path, *it), top});
+  }
+}
+
+// Post-order tree removal driven by an explicit heap-allocated work stack, so
+// arbitrarily deep `\\?\` trees cannot overflow the thread stack. A directory
+// entry stays on the stack (expanded) beneath its children and is removed once
+// all of them have been popped. Reparse points are NEVER descended into: only
+// the link itself is removed so junction/symlink targets are untouched.
+bool RemoveTree(const std::wstring &root, const CleanupOptions &options,
+                std::string *error_out) {
+  TreeRemoveState state;
+  state.stack.push_back(TreeRemoveState::WorkItem{root, kNoParent});
+
+  while (!state.stack.empty()) {
+    if (state.stack.back().expanded) {
+      const TreeRemoveState::WorkItem item = std::move(state.stack.back());
+      state.stack.pop_back();
+      std::string err;
+      const DeleteResult del_res = DeleteSingleEntryWithRetry(
+          item.path, /*is_dir=*/true, item.child_failed,
+          /*defer_delete_pending=*/item.parent != kNoParent,
+          item.first_deferred_delete_pending, options, &err);
+      if (del_res == DeleteResult::kDeferredDeletePending) {
+        state.RecordDeferredDeletePending(item.parent, item.path);
+      } else if (del_res == DeleteResult::kFailed) {
+        state.RecordFailure(item.parent, std::move(err));
       }
-      continue;
-    }
-
-    DWORD attrs = 0;
-    bool absent = false;
-    if (!QueryNodeAttributes(stack[top].path, &attrs, &absent, &err)) {
-      const size_t parent = stack[top].parent;
-      stack.pop_back();
-      record_failure(parent, std::move(err));
-      continue;
-    }
-    if (absent) {
-      stack.pop_back();
-      continue;
-    }
-
-    const bool is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (is_reparse || !is_dir) {
-      const WorkItem item = std::move(stack[top]);
-      stack.pop_back();
-      if (!DeleteSingleEntryWithRetry(item.path, is_dir,
-                                      /*child_failed=*/false, options, &err)) {
-        record_failure(item.parent, std::move(err));
-      }
-      continue;
-    }
-
-    std::vector<std::wstring> children;
-    const EnumResult enum_result =
-        EnumerateChildren(stack[top].path, &children, &err);
-    if (enum_result == EnumResult::kFailed) {
-      const size_t parent = stack[top].parent;
-      stack.pop_back();
-      record_failure(parent, std::move(err));
-      continue;
-    }
-    if (enum_result == EnumResult::kPartial) {
-      record_failure(top, std::move(err));
-    }
-
-    stack[top].expanded = true;
-    // Copy: push_back below may reallocate and invalidate stack[top].
-    const std::wstring dir_path = stack[top].path;
-    for (auto it = children.rbegin(); it != children.rend(); ++it) {
-      stack.push_back(WorkItem{JoinPath(dir_path, *it), top});
+    } else {
+      ExpandOrDeleteNode(&state, options);
     }
   }
 
-  if (!all_ok && error_out != nullptr) {
-    *error_out = std::move(first_error);
+  if (!state.all_ok && error_out != nullptr) {
+    *error_out = std::move(state.first_error);
   }
-  return all_ok;
+  return state.all_ok;
+}
+
+// Probes whether `ext_path` is absent after removal. Returns kAbsent when
+// verified gone, kDeletePending while a pending deletion is still draining, or
+// kFailed with `*error_out` populated on remaining debris or a hard error.
+NodeQueryStatus ProbeZeroDebrisOnce(const std::wstring &ext_path,
+                                    std::string *error_out) {
+  const DWORD verify_attrs = ::GetFileAttributesW(ext_path.c_str());
+  if (verify_attrs != INVALID_FILE_ATTRIBUTES) {
+    const NtProbeState probe = ProbePathNtState(ext_path);
+    if (probe == NtProbeState::kAbsent) {
+      return NodeQueryStatus::kAbsent;
+    }
+    if (probe == NtProbeState::kDeletePending) {
+      return NodeQueryStatus::kDeletePending;
+    }
+    if (error_out != nullptr) {
+      *error_out =
+          "Zero-debris check failed: path still exists after removal: " +
+          WideToUtf8(ext_path);
+    }
+    return NodeQueryStatus::kFailed;
+  }
+
+  const DWORD verify_err = ::GetLastError();
+  const NodeQueryStatus status = ClassifyAccessError(ext_path, verify_err);
+  if (status == NodeQueryStatus::kFailed && error_out != nullptr) {
+    *error_out = "Zero-debris check unexpected error on '" +
+                 WideToUtf8(ext_path) + "': " + FormatWin32Error(verify_err);
+  }
+  return status;
+}
+
+bool VerifyZeroDebrisWithRetry(const std::wstring &ext_path,
+                               const CleanupOptions &options,
+                               std::string *error_out) {
+  RetryBackoff backoff(options);
+  for (;;) {
+    const NodeQueryStatus status = ProbeZeroDebrisOnce(ext_path, error_out);
+    if (status == NodeQueryStatus::kAbsent) {
+      return true;
+    }
+    if (status != NodeQueryStatus::kDeletePending) {
+      return false;
+    }
+    if (!backoff.WaitForNextAttempt()) {
+      if (error_out != nullptr) {
+        *error_out = "Zero-debris check failed: '" + WideToUtf8(ext_path) +
+                     "' still delete-pending after retry budget: " +
+                     FormatWin32Error(ERROR_DELETE_PENDING);
+      }
+      return false;
+    }
+  }
 }
 
 bool RejectCleanupTarget(std::string *reason_out, std::string reason) {
@@ -926,25 +1177,9 @@ bool ForceRemoveAll(std::wstring_view path, const CleanupOptions &options,
     return false;
   }
 
-  // Zero-debris verification.
-  const DWORD verify_attrs = ::GetFileAttributesW(ext_path.c_str());
-  if (verify_attrs != INVALID_FILE_ATTRIBUTES) {
-    if (error_out != nullptr) {
-      *error_out = "Zero-debris check failed: path still exists after "
-                   "removal: " +
-                   WideToUtf8(ext_path);
-    }
-    return false;
-  }
-  const DWORD verify_err = ::GetLastError();
-  if (!IsNotFoundError(verify_err)) {
-    if (error_out != nullptr) {
-      *error_out = "Zero-debris check unexpected error on '" +
-                   WideToUtf8(ext_path) + "': " + FormatWin32Error(verify_err);
-    }
-    return false;
-  }
-  return true;
+  // Zero-debris verification (waits if the root itself is still draining
+  // delete-pending, but fails immediately on remaining debris or hard errors).
+  return VerifyZeroDebrisWithRetry(ext_path, options, error_out);
 }
 
 ScopedTempDir::~ScopedTempDir() {

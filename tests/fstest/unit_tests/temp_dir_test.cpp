@@ -13,7 +13,10 @@
 
 #include "gtest/gtest.h"
 
+#include <atomic>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fstest::core {
@@ -90,6 +93,99 @@ bool TryCreateDirSymlink(const std::wstring &link, const std::wstring &target,
     return false;
   }
   return true;
+}
+
+// Shared state for DelayedHandleCloser; heap-owned via std::shared_ptr so even
+// an unexpected join timeout cannot cause use-after-free.
+struct DelayedCloseState {
+  UniqueHandle start_event;
+  UniqueHandle target_handle;
+  DWORD delay_ms = 0;
+  std::atomic<bool> closing{false};
+};
+
+// Closes a pinned handle from a worker thread after Trigger() and `delay_ms`.
+class DelayedHandleCloser {
+ public:
+  DelayedHandleCloser() = default;
+  ~DelayedHandleCloser() { Join(); }
+
+  DelayedHandleCloser(const DelayedHandleCloser &) = delete;
+  DelayedHandleCloser &operator=(const DelayedHandleCloser &) = delete;
+
+  bool Start(UniqueHandle target_handle, DWORD delay_ms) {
+    Join();
+    state_ = std::make_shared<DelayedCloseState>();
+    state_->start_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                             /*bInitialState=*/FALSE, nullptr));
+    if (!state_->start_event.valid()) {
+      return false;
+    }
+    state_->target_handle = std::move(target_handle);
+    state_->delay_ms = delay_ms;
+
+    auto holder = std::make_unique<std::shared_ptr<DelayedCloseState>>(state_);
+    thread_.reset(
+        ::CreateThread(nullptr, 0, ThreadProc, holder.get(), 0, nullptr));
+    if (!thread_.valid()) {
+      return false;
+    }
+    static_cast<void>(holder.release());
+    return true;
+  }
+
+  void Trigger() noexcept {
+    if (state_ && state_->start_event.valid()) {
+      ::SetEvent(state_->start_event.get());
+    }
+  }
+
+  bool HandleClosing() const noexcept {
+    return state_ && state_->closing.load(std::memory_order_seq_cst);
+  }
+
+  bool Join(DWORD timeout_ms = 10000) noexcept {
+    if (!thread_.valid()) {
+      return true;
+    }
+    Trigger();
+    const DWORD wait = ::WaitForSingleObject(thread_.get(), timeout_ms);
+    thread_.reset();
+    return wait == WAIT_OBJECT_0;
+  }
+
+ private:
+  static DWORD WINAPI ThreadProc(LPVOID param) {
+    std::unique_ptr<std::shared_ptr<DelayedCloseState>> holder(
+        static_cast<std::shared_ptr<DelayedCloseState> *>(param));
+    std::shared_ptr<DelayedCloseState> state = std::move(*holder);
+    holder.reset();
+    if (::WaitForSingleObject(state->start_event.get(), 10000) ==
+        WAIT_OBJECT_0) {
+      ::Sleep(state->delay_ms);
+      state->closing.store(true, std::memory_order_seq_cst);
+      state->target_handle.reset();
+    }
+    return 0;
+  }
+
+  std::shared_ptr<DelayedCloseState> state_;
+  UniqueHandle thread_;
+};
+
+// Marks an existing file or directory legacy delete-pending via
+// FileDispositionInformation (class 13) so the name stays listed until open
+// handles close even on Windows 10 1903+ NTFS where DeleteFileW uses POSIX
+// unlink.
+void MarkLegacyDeletePending(const std::wstring &ext_path, bool is_dir) {
+  const DWORD flags =
+      is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+  auto h_del = CreateWin32File(ext_path, DELETE | SYNCHRONIZE, kShareAll,
+                               OPEN_EXISTING, flags);
+  ASSERT_TRUE(h_del.ok()) << FormatWin32Error(h_del.error);
+  const auto disp = SetDisposition(h_del.value->get(), /*delete_file=*/true);
+  ASSERT_TRUE(disp.ok()) << FormatNtStatus(disp.status);
+  h_del.value->reset();
 }
 
 TEST(TempDirTest, IsSafeCleanupTargetRejectsUnsafePaths) {
@@ -704,6 +800,161 @@ TEST(TempDirTest, ForceRemoveAllHandlesCaseSensitiveCollidingNames) {
 
   const std::wstring root_ext = dir.value->ExtendedPath();
   std::string err;
+  EXPECT_TRUE(dir.value->Cleanup(&err)) << err;
+  EXPECT_FALSE(PathExists(root_ext));
+}
+
+TEST(TempDirTest, ForceRemoveAllDrainsTransientDeletePendingChild) {
+  const std::wstring host_tmp = GetHostTempDir();
+  ASSERT_FALSE(host_tmp.empty());
+
+  auto dir = ScopedTempDir::Create(host_tmp, L"fstdpc");
+  ASSERT_TRUE(dir.ok()) << FormatWin32Error(dir.error);
+
+  const std::wstring child = dir.value->ChildExtendedPath(L"pinned_scan.dat");
+  ASSERT_TRUE(WriteFileContents(child, "payload").ok());
+
+  auto h_pin = CreateWin32File(child, GENERIC_READ, kShareAll, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_pin.ok()) << FormatWin32Error(h_pin.error);
+  ASSERT_NO_FATAL_FAILURE(MarkLegacyDeletePending(child, /*is_dir=*/false));
+
+  // Verify non-vacuously that the legacy delete-pending child blocks removal of
+  // the parent directory until `h_pin` closes.
+  const std::wstring root_ext = dir.value->ExtendedPath();
+  const BOOL rm_ok = ::RemoveDirectoryW(root_ext.c_str());
+  const DWORD rm_err = ::GetLastError();
+  ASSERT_EQ(rm_ok, FALSE);
+  ASSERT_EQ(rm_err, static_cast<DWORD>(ERROR_DIR_NOT_EMPTY));
+
+  // Hold the handle past the historical 310 ms window while staying comfortably
+  // within the default retry/backoff budget (~3.13 s).
+  DelayedHandleCloser closer;
+  ASSERT_TRUE(closer.Start(std::move(*h_pin.value), /*delay_ms=*/450));
+  closer.Trigger();
+
+  std::string err;
+  EXPECT_TRUE(dir.value->Cleanup(&err)) << err;
+  EXPECT_TRUE(closer.HandleClosing());
+  EXPECT_FALSE(PathExists(root_ext));
+  EXPECT_TRUE(closer.Join());
+}
+
+TEST(TempDirTest, ForceRemoveAllFailsWhenDeletePendingChildRemainsPinned) {
+  const std::wstring host_tmp = GetHostTempDir();
+  ASSERT_FALSE(host_tmp.empty());
+
+  auto dir = ScopedTempDir::Create(host_tmp, L"fstdps");
+  ASSERT_TRUE(dir.ok()) << FormatWin32Error(dir.error);
+
+  const std::wstring child = dir.value->ChildExtendedPath(L"stuck_dp.dat");
+  ASSERT_TRUE(WriteFileContents(child, "pinned").ok());
+
+  auto h_pin = CreateWin32File(child, GENERIC_READ, kShareAll, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_pin.ok()) << FormatWin32Error(h_pin.error);
+  ASSERT_NO_FATAL_FAILURE(MarkLegacyDeletePending(child, /*is_dir=*/false));
+
+  const std::wstring root_ext = dir.value->ExtendedPath();
+  CleanupOptions short_opts;
+  short_opts.retries = 2;
+  short_opts.initial_backoff_ms = 5;
+
+  std::string err;
+  EXPECT_FALSE(ForceRemoveAll(root_ext, short_opts, &err));
+  EXPECT_NE(err.find("ERROR_DIR_NOT_EMPTY"), std::string::npos) << err;
+  EXPECT_NE(err.find("stuck_dp.dat"), std::string::npos) << err;
+  EXPECT_TRUE(PathExists(root_ext));
+
+  h_pin.value->reset();
+  err.clear();
+  EXPECT_TRUE(dir.value->Cleanup(&err)) << err;
+  EXPECT_FALSE(PathExists(root_ext));
+}
+
+TEST(TempDirTest, ForceRemoveAllDrainsTransientDeletePendingRoot) {
+  const std::wstring host_tmp = GetHostTempDir();
+  ASSERT_FALSE(host_tmp.empty());
+
+  auto parent = ScopedTempDir::Create(host_tmp, L"fstdpr");
+  ASSERT_TRUE(parent.ok()) << FormatWin32Error(parent.error);
+
+  const std::wstring target_dir = parent.value->ChildExtendedPath(L"dp_root");
+  ASSERT_NE(::CreateDirectoryW(target_dir.c_str(), nullptr), FALSE)
+      << FormatWin32Error(::GetLastError());
+
+  auto h_pin =
+      CreateWin32File(target_dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                      kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_TRUE(h_pin.ok()) << FormatWin32Error(h_pin.error);
+  ASSERT_NO_FATAL_FAILURE(MarkLegacyDeletePending(target_dir, /*is_dir=*/true));
+
+  // With zero retries (and zero initial backoff), a still-pinned delete-pending
+  // root must fail zero-debris verification with ERROR_DELETE_PENDING.
+  CleanupOptions no_retry_opts;
+  no_retry_opts.retries = 0;
+  no_retry_opts.initial_backoff_ms = 0;
+  std::string err;
+  EXPECT_FALSE(ForceRemoveAll(target_dir, no_retry_opts, &err));
+  EXPECT_NE(err.find("ERROR_DELETE_PENDING"), std::string::npos) << err;
+
+  DelayedHandleCloser closer;
+  ASSERT_TRUE(closer.Start(std::move(*h_pin.value), /*delay_ms=*/200));
+  closer.Trigger();
+
+  err.clear();
+  EXPECT_TRUE(ForceRemoveAll(target_dir, CleanupOptions{}, &err)) << err;
+  EXPECT_TRUE(closer.HandleClosing());
+  EXPECT_FALSE(PathExists(target_dir));
+  EXPECT_TRUE(closer.Join());
+
+  EXPECT_TRUE(parent.value->Cleanup(&err)) << err;
+}
+
+TEST(TempDirTest, ForceRemoveAllShortCircuitsAncestorsOnStuckChild) {
+  const std::wstring host_tmp = GetHostTempDir();
+  ASSERT_FALSE(host_tmp.empty());
+
+  auto dir = ScopedTempDir::Create(host_tmp, L"fstsc");
+  ASSERT_TRUE(dir.ok()) << FormatWin32Error(dir.error);
+
+  // Build 20 nested subdirectories above a genuinely stuck child. With
+  // retries=4 and initial_backoff_ms=25, one entry's backoff sum is 375 ms,
+  // whereas retrying all 21 ancestor directories would take ~8.25 s.
+  constexpr int kDepth = 20;
+  std::wstring cur = dir.value->ExtendedPath();
+  for (int i = 0; i < kDepth; ++i) {
+    cur = JoinPath(cur, L"d" + std::to_wstring(i));
+    ASSERT_NE(::CreateDirectoryW(cur.c_str(), nullptr), FALSE)
+        << FormatWin32Error(::GetLastError());
+  }
+  const std::wstring stuck_file = JoinPath(cur, L"stuck.dat");
+  ASSERT_TRUE(WriteFileContents(stuck_file, "locked").ok());
+
+  auto h_lock = CreateWin32File(stuck_file, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_lock.ok()) << FormatWin32Error(h_lock.error);
+
+  const std::wstring root_ext = dir.value->ExtendedPath();
+  CleanupOptions opts;
+  opts.retries = 4;
+  opts.initial_backoff_ms = 25;
+
+  const ULONGLONG start_ms = ::GetTickCount64();
+  std::string err;
+  EXPECT_FALSE(ForceRemoveAll(root_ext, opts, &err));
+  const ULONGLONG elapsed_ms = ::GetTickCount64() - start_ms;
+
+  EXPECT_NE(err.find("ERROR_SHARING_VIOLATION"), std::string::npos) << err;
+  EXPECT_TRUE(PathExists(stuck_file));
+  EXPECT_LT(elapsed_ms, 4000ULL)
+      << "Expected ancestor directories to short-circuit on child_failed "
+         "(elapsed_ms="
+      << elapsed_ms << ")";
+
+  h_lock.value->reset();
+  err.clear();
   EXPECT_TRUE(dir.value->Cleanup(&err)) << err;
   EXPECT_FALSE(PathExists(root_ext));
 }

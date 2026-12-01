@@ -11,6 +11,12 @@
 namespace fstest {
 namespace {
 
+static_assert(TimingConfig{}.cleanup_retries ==
+                      core::CleanupOptions{}.retries &&
+                  TimingConfig{}.cleanup_initial_backoff_ms ==
+                      core::CleanupOptions{}.initial_backoff_ms,
+              "TimingConfig cleanup defaults must match CleanupOptions");
+
 struct SuiteRuntimeState {
   bool setup_failed = false;
   bool setup_skipped = false;
