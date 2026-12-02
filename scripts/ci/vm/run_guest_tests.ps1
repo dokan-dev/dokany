@@ -8,7 +8,8 @@
         C:\ci\verifier_helpers.ps1
         C:\ci\fstest\dokan_fstest.exe, C:\ci\fstest\baselines\
         C:\ci\repo\samples\memfs_test.ps1, mirror_test.ps1, fstools\src\fsx\fsx.exe
-        C:\ci\repo\scripts\run_ifstest.ps1, fstest_common.ps1, build_helper.ps1
+        C:\ci\repo\scripts\run_ifstest.ps1, ifstest_baseline.ps1, fstest_common.ps1, build_helper.ps1
+        C:\ci\repo\tests\ifstest\baselines\*.json
     The samples\ harnesses are the same scripts developers run locally, so CI and local runs stay identical.
 
     When invoked over Win32-OpenSSH (Session 0), relaunches itself inside interactive Session 1

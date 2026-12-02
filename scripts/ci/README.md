@@ -39,7 +39,7 @@ runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-d
 
 | Job | Runner | What it does |
 | :--- | :--- | :--- |
-| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), `scripts/run_ifstest.ps1` (`Find-IfsTestCreateProcFailure`), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver` path modes), and `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer. Skipped on `schedule` and `crash_selftest` runs. |
+| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`scripts/ifstest_baseline.ps1`](../ifstest_baseline.ps1) & [`scripts/run_ifstest.ps1`](../run_ifstest.ps1) (HLK IFSTest parser, baseline resolver, evaluator, scorecard formatting, and `Find-IfsTestCreateProcFailure`), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer, strict JSON/schema/exclusion validation of [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/), and [`summarize_vm_results.py`](summarize_vm_results.py). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
 | `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests) and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
 | `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
@@ -70,14 +70,19 @@ former AppVeyor FsTest coverage:
 | `shard1` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64, x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `driveRemovable`) |
 | `shard2` | `samples/mirror_test.ps1` x64 (`driveMntMgr`, `driveRemovableMntMgr`, `netUnc`), x86 (`drive`, `netUnc`) |
 
-Each mount runs `fsx`, `dokan_fstest` against the `tests/fstest/baselines` manifests, and HLK IFSTest,
+Each mount runs `fsx`, `dokan_fstest` against the `tests/fstest/baselines` manifests, and HLK IFSTest
+against the [`tests/ifstest/baselines`](../../tests/ifstest/baselines/schema.md) manifests,
 using the same `samples/*.ps1` harnesses as local runs. Because Win32-OpenSSH executes in non-interactive
 Session 0 (where IFSTest multi-process security tests using `CreateProcessWithLogonW` fail with
 `C0000095`), [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) trampolines into interactive Session 1
 (`AutoAdminLogon` / `WinSta0\Default`) via a one-shot Scheduled Task and streams output back over SSH;
-[`scripts/run_ifstest.ps1`](../run_ifstest.ps1) explicitly fails the run (in both CI and local runs) if
-`SetOwnerSecurityTest` or `DirectoryTraverseTest` reports `IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`.
-Scorecards (`fstest-results/*.json`), install logs, `guest_tests.log`, the serial console log,
+[`scripts/run_ifstest.ps1`](../run_ifstest.ps1) and [`scripts/ifstest_baseline.ps1`](../ifstest_baseline.ps1)
+evaluate every HLK IFSTest result against the target baseline (failing CI on unexpected failures,
+status-code mismatches, disallowed `XPASS`es, unobserved active baseline entries, truncated groups, or unmaskable `C0000095` regressions on
+`SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>`) and emit `ifstest_*.json` scorecards
+alongside `dokan_fstest` scorecards.
+Scorecards (`fstest-results/*.json`, summarized into the GitHub Actions job summary by
+[`summarize_vm_results.py`](summarize_vm_results.py)), install logs, `guest_tests.log`, the serial console log,
 (on boot/SSH stalls, even if a retry recovers) `no-ssh-screen.ppm` and `boot-stall-diag.txt`
 (host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s apart; [`vm/common.sh`](vm/common.sh) omits `hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot `AP #2 TPR=0xf0` deadlock, and selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx` on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in Windows PatchGuard `0x109`/`0x115`), and
 (on test failures) `guest_diagnostics.txt` (recent `System`/`Application`/`TaskScheduler`/`WMI-Activity`
@@ -142,7 +147,8 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 3. Add `<os>` to the default `fromJSON(...)` OS lists in `jobs.vm-image.strategy.matrix.os` and
    `jobs.vm-test.strategy.matrix.os`, and to `on.workflow_dispatch.inputs.os.options` in
    [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml).
-4. Review [`tests/fstest/baselines/`](../../tests/fstest/baselines/) for OS-build predicates
+4. Review [`tests/fstest/baselines/`](../../tests/fstest/baselines/) and
+   [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/) for OS-build predicates
    (`os_min_build` / `os_max_build`) and confirm repository Actions cache quota can accommodate another
    ~2.6–3.9 GiB image.
 

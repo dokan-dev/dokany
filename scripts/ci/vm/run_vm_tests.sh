@@ -265,11 +265,11 @@ wait_for_ssh() {
 }
 
 # Stage the guest's C:\ci tree: the installer, run_guest_tests.ps1, the samples\ harnesses as in
-# the repository (with fsx.exe where they expect it), and the dokan_fstest runner + baselines.
+# the repository (with fsx.exe where they expect it), and the dokan_fstest / IFSTest runners + baselines.
 stage_guest_files() {
   local stage="$WORK_DIR/guest-ci"
   rm -rf "$stage"
-  mkdir -p "$stage/repo/samples/fstools/src/fsx" "$stage/repo/scripts"
+  mkdir -p "$stage/repo/samples/fstools/src/fsx" "$stage/repo/scripts" "$stage/repo/tests/ifstest/baselines"
   cp "$PAYLOAD_DIR/DokanSetup.exe" "$stage/"
   if [[ -f "$PAYLOAD_DIR/fsx.exe" ]]; then
     cp "$PAYLOAD_DIR/fsx.exe" "$stage/repo/samples/fstools/src/fsx/"
@@ -279,7 +279,8 @@ stage_guest_files() {
   fi
   cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/"
   cp "$REPO_ROOT/samples/memfs_test.ps1" "$REPO_ROOT/samples/mirror_test.ps1" "$stage/repo/samples/"
-  cp "$REPO_ROOT/scripts/run_ifstest.ps1" "$REPO_ROOT/scripts/fstest_common.ps1" "$REPO_ROOT/scripts/build_helper.ps1" "$stage/repo/scripts/"
+  cp "$REPO_ROOT/scripts/run_ifstest.ps1" "$REPO_ROOT/scripts/ifstest_baseline.ps1" "$REPO_ROOT/scripts/fstest_common.ps1" "$REPO_ROOT/scripts/build_helper.ps1" "$stage/repo/scripts/"
+  cp "$REPO_ROOT/tests/ifstest/baselines"/*.json "$stage/repo/tests/ifstest/baselines/"
   guest_ssh 'Remove-Item -Recurse -Force C:\ci -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path C:\ci | Out-Null'
   scp "${SCP_OPTS[@]}" -r "$stage"/* "Administrator@127.0.0.1:C:/ci/"
 }
