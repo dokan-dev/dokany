@@ -70,7 +70,7 @@ NTSTATUS existing_open_success_status(ULONG disposition) {
   return STATUS_SUCCESS;
 }
 
-ACCESS_MASK synthesized_share_access_for_disposition(ULONG disposition) {
+ACCESS_MASK synthesized_access_for_disposition(ULONG disposition) {
   if (disposition == FILE_SUPERSEDE) {
     return DELETE;
   }
@@ -179,7 +179,7 @@ ACCESS_MASK compute_parent_granted_rights(
   }
   const ACCESS_MASK mapped =
       map_generic_file_access(ctx.req.desired_access) |
-      synthesized_share_access_for_disposition(ctx.req.create_disposition);
+      synthesized_access_for_disposition(ctx.req.create_disposition);
   const bool check_delete = (mapped & (DELETE | MAXIMUM_ALLOWED)) != 0;
   const bool check_read_attrs =
       (mapped & (FILE_READ_ATTRIBUTES | MAXIMUM_ALLOWED)) != 0;
@@ -211,22 +211,33 @@ NTSTATUS init_child_security(const std::shared_ptr<filenode> &parent,
                                         is_directory, ctx.imp_token);
 }
 
+// Enforces [MS-FSA] 2.1.5.1.2 / 2.1.5.1.2.1 attribute and delete-on-close
+// rules against an existing regular file before opening or superseding it:
+// - FILE_ATTRIBUTE_READONLY blocks data-write access (explicit or synthesized
+//   by FILE_OVERWRITE / FILE_OVERWRITE_IF). FILE_SUPERSEDE synthesizes DELETE
+//   rather than FILE_WRITE_DATA, so it succeeds on a read-only file unless the
+//   caller also requests write/append data access.
+// - FILE_OVERWRITE / FILE_OVERWRITE_IF / FILE_SUPERSEDE of the default data
+//   stream must re-specify any existing HIDDEN or SYSTEM attributes.
+// - FILE_DELETE_ON_CLOSE on an already-read-only file fails
+//   STATUS_CANNOT_DELETE after access and protected-attribute checks.
 NTSTATUS validate_readonly_and_overwrite_file(const create_request &req,
+                                              open_kind kind,
+                                              ACCESS_MASK synthesized_access,
                                               DWORD existing_attrs) {
   const bool existing_ro = (existing_attrs & FILE_ATTRIBUTE_READONLY) != 0;
-  const bool req_ro = (req.file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
-  const bool overwriting = is_overwrite_or_supersede(req.create_disposition);
+  const ACCESS_MASK effective_access = req.desired_access | synthesized_access;
 
-  if (req.delete_on_close() && (existing_ro || (overwriting && req_ro))) {
-    return STATUS_CANNOT_DELETE;
+  if (existing_ro && (effective_access & kWriteDataAccessMask) != 0) {
+    return STATUS_ACCESS_DENIED;
   }
-  if (has_protected_attr_mismatch(existing_attrs, req.file_attributes,
+  if (kind == open_kind::kFileDefault &&
+      has_protected_attr_mismatch(existing_attrs, req.file_attributes,
                                   req.create_disposition)) {
     return STATUS_ACCESS_DENIED;
   }
-  if (existing_ro &&
-      (overwriting || (req.desired_access & kWriteDataAccessMask) != 0)) {
-    return STATUS_ACCESS_DENIED;
+  if (req.delete_on_close() && existing_ro) {
+    return STATUS_CANNOT_DELETE;
   }
   return STATUS_SUCCESS;
 }
@@ -294,7 +305,7 @@ NTSTATUS open_existing_data_stream_locked(
   }
 
   const ACCESS_MASK synth =
-      synthesized_share_access_for_disposition(ctx->req.create_disposition);
+      synthesized_access_for_disposition(ctx->req.create_disposition);
   ACCESS_MASK granted_access = 0;
   const NTSTATUS access_status = target->security.check_open_access(
       ctx->imp_token, ctx->req.desired_access, synth, ctx->req.create_options,
@@ -304,8 +315,8 @@ NTSTATUS open_existing_data_stream_locked(
   }
 
   if (!target->is_directory) {
-    const NTSTATUS attr_status =
-        validate_readonly_and_overwrite_file(ctx->req, target->attributes);
+    const NTSTATUS attr_status = validate_readonly_and_overwrite_file(
+        ctx->req, kind, synth, target->attributes);
     if (attr_status != STATUS_SUCCESS) {
       return attr_status;
     }
@@ -319,7 +330,11 @@ NTSTATUS open_existing_data_stream_locked(
 
   if (is_overwrite_or_supersede(ctx->req.create_disposition)) {
     stream->truncate_to_zero_locked();
-    if (!target->is_directory) {
+    // File attributes belong to the base file, not individual alternate data
+    // streams: overwriting or superseding a named stream truncates only that
+    // stream and leaves existing base attributes intact (only ARCHIVE is set
+    // below via apply_data_modification_locked) per [MS-FSA] 2.1.5.1.2.
+    if (!target->is_directory && kind == open_kind::kFileDefault) {
       target->attributes = merge_overwrite_file_attributes(
           target->attributes, ctx->req.file_attributes,
           ctx->req.create_disposition);

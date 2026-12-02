@@ -138,10 +138,10 @@ bool HasStreamSuffix(std::wstring_view path,
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Domain 8: Streams — Operations, Locking, Sparse ADS, Backup & Security
+// Domain 8: Streams -- Operations, Locking, Sparse ADS, Backup & Security
 // ---------------------------------------------------------------------------
 
-// Spec: [MS-FSA] 2.1.5.12.29 & Win32 File Streams — each stream stores
+// Spec: [MS-FSA] 2.1.5.12.29 & Win32 File Streams -- each stream stores
 // independent bytes and size while sharing FileIndex, attributes, and times.
 TEST_F(StreamsTest, PerStreamDataAndSizeIndependentOfDefaultStream) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -216,7 +216,7 @@ TEST_F(StreamsTest, PerStreamDataAndSizeIndependentOfDefaultStream) {
   }
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation — stream renames move the
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- stream renames move the
 // payload to the new name and enforce ReplaceIfExists on collisions.
 TEST_F(StreamsTest, StreamRenameReplaceAndNoReplace) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -264,7 +264,7 @@ TEST_F(StreamsTest, StreamRenameReplaceAndNoReplace) {
   EXPECT_TRUE(helpers::CheckFileContents(dst_stream, "payload-old"));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation — a stream handle can only
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- a stream handle can only
 // be renamed to another stream of the same file: a target without a leading
 // ':' fails STATUS_INVALID_PARAMETER and leaves the stream untouched.
 TEST_F(StreamsTest, StreamRenameToNonStreamTargetFailsInvalidParameter) {
@@ -345,7 +345,7 @@ TEST_F(StreamsTest, StreamRenameReplaceNonEmptyTargetFailsInvalidParameter) {
       base, {L"::$DATA", L":src:$DATA", L":dst:$DATA"}));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.5 FileEndOfFileInformation — truncating one stream
+// Spec: [MS-FSA] 2.1.5.15.5 FileEndOfFileInformation -- truncating one stream
 // via TRUNCATE_EXISTING or SetEndOfFile leaves sibling streams untouched.
 TEST_F(StreamsTest, StreamTruncationIndependent) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -384,7 +384,7 @@ TEST_F(StreamsTest, StreamTruncationIndependent) {
   EXPECT_TRUE(helpers::CheckFileContents(stream_b, payload_b));
 }
 
-// Spec: [MS-FSA] 2.1.5.1.2 Open of an Existing File — share modes are
+// Spec: [MS-FSA] 2.1.5.1.2 Open of an Existing File -- share modes are
 // enforced independently per stream across ::$DATA and sibling ADS.
 TEST_F(StreamsTest, StreamSharingModeIndependentPerStream) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -420,7 +420,7 @@ TEST_F(StreamsTest, StreamSharingModeIndependentPerStream) {
   EXPECT_WIN32_OK(h_def);
 }
 
-// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.15.3 — FILE_ATTRIBUTE_READONLY blocks
+// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.15.3 -- FILE_ATTRIBUTE_READONLY blocks
 // creating, writing, and deleting alternate streams while allowing reads.
 TEST_F(StreamsTest, ReadOnlyFileBlocksStreamCreateModifyAndDelete) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -460,7 +460,86 @@ TEST_F(StreamsTest, ReadOnlyFileBlocksStreamCreateModifyAndDelete) {
   EXPECT_WIN32_TRUE(::DeleteFileW(existing_ads.c_str()));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.3 FileDispositionInformation — deleting a named ADS
+// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE and
+// FILE_OVERWRITE_IF on an existing named alternate data stream truncate only
+// that stream without requiring HIDDEN/SYSTEM re-specification or merging
+// requested attributes onto the base file; on a FILE_ATTRIBUTE_READONLY file,
+// FILE_SUPERSEDE succeeds without data-write access while data-write opens and
+// FILE_OVERWRITE_IF fail STATUS_ACCESS_DENIED.
+TEST_F(StreamsTest, NamedStreamSupersedeAndOverwriteOnReadOnlyHiddenFile) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  const std::wstring base = TestPath(L"ads_sup_ro_hid.dat");
+  const std::wstring ads = base + L":ads";
+  const std::wstring nt_ads = TestNtPath(L"ads_sup_ro_hid.dat:ads");
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base-intact"));
+  ASSERT_WIN32_OK(core::WriteFileContents(ads, "ads-payload"));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(
+      base.c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+
+  // Data-write FILE_SUPERSEDE and FILE_OVERWRITE_IF on :ads fail
+  // STATUS_ACCESS_DENIED while the base file is READONLY.
+  auto sup_write = core::NtCreateFilePath(
+      nt_ads, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileSupersede, kSyncFile);
+  EXPECT_NT_STATUS(sup_write.status, STATUS_ACCESS_DENIED);
+  if (sup_write) {
+    sup_write.value->reset();
+  }
+
+  auto ovr_ro = core::NtCreateFilePath(nt_ads, FILE_WRITE_DATA | SYNCHRONIZE,
+                                       FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile);
+  EXPECT_NT_STATUS(ovr_ro.status, STATUS_ACCESS_DENIED);
+  if (ovr_ro) {
+    ovr_ro.value->reset();
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(ads, "ads-payload"));
+
+  // Non-write FILE_SUPERSEDE on :ads succeeds even though NORMAL omits HIDDEN
+  // and READONLY: only :ads is truncated, base data is untouched, and base
+  // attributes keep READONLY | HIDDEN while setting ARCHIVE.
+  auto sup_ok = core::NtCreateFilePath(nt_ads, DELETE | SYNCHRONIZE,
+                                       FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                       nt::kFileSupersede, kSyncFile);
+  ASSERT_NT_STATUS(sup_ok.status, STATUS_SUCCESS);
+  EXPECT_EQ(sup_ok.information, nt::kFileSuperseded);
+  sup_ok.value->reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(ads, ""));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "base-intact"));
+  auto attrs_after_sup = core::QueryWin32Attributes(base);
+  ASSERT_WIN32_OK(attrs_after_sup);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs_after_sup.value),
+            DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY |
+                  FILE_ATTRIBUTE_HIDDEN});
+
+  // Clear READONLY (keeping HIDDEN), re-seed :ads, clear ARCHIVE, and verify
+  // FILE_OVERWRITE_IF with OFFLINE (omitting HIDDEN) truncates :ads without
+  // failing HIDDEN mismatch or merging OFFLINE onto the base file.
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(base.c_str(), FILE_ATTRIBUTE_HIDDEN));
+  ASSERT_WIN32_OK(core::WriteFileContents(ads, "ads-reseeded"));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(base.c_str(), FILE_ATTRIBUTE_HIDDEN));
+
+  auto ovr_ok = core::NtCreateFilePath(nt_ads, FILE_WRITE_DATA | SYNCHRONIZE,
+                                       FILE_ATTRIBUTE_OFFLINE, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile);
+  ASSERT_NT_STATUS(ovr_ok.status, STATUS_SUCCESS);
+  EXPECT_EQ(ovr_ok.information, nt::kFileOverwritten);
+  ovr_ok.value->reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(ads, ""));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "base-intact"));
+  auto attrs_after_ovr = core::QueryWin32Attributes(base);
+  ASSERT_WIN32_OK(attrs_after_ovr);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs_after_ovr.value),
+            DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN});
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 FileDispositionInformation -- deleting a named ADS
 // that another handle holds open leaves it delete-pending (new opens fail
 // STATUS_DELETE_PENDING) until the last handle closes; the default stream
 // stays accessible throughout.
@@ -507,7 +586,7 @@ TEST_F(StreamsTest, StreamDeleteWhileOpenLegacyDeletePending) {
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.3 / 2.1.5.1.2 FileDispositionInformation — marking a
+// Spec: [MS-FSA] 2.1.5.15.3 / 2.1.5.1.2 FileDispositionInformation -- marking a
 // base file for legacy deletion while a named ADS handle is open keeps the
 // file alive until the ADS handle closes and fails new opens of the base file
 // and any stream with STATUS_DELETE_PENDING.
@@ -558,7 +637,7 @@ TEST_F(StreamsTest, BaseFileLegacyDeletePendingWhileNamedStreamOpen) {
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(keep));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.4 FileDispositionInformationEx — on NTFS,
+// Spec: [MS-FSA] 2.1.5.15.4 FileDispositionInformationEx -- on NTFS,
 // FILE_DISPOSITION_POSIX_SEMANTICS applied to a named ADS that another handle
 // holds open does NOT unlink the stream name immediately: the stream stays
 // delete-pending (new opens fail STATUS_DELETE_PENDING) until the last stream
@@ -604,7 +683,7 @@ TEST_F(StreamsTest, StreamPosixDeleteWhileOpenStaysDeletePending) {
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.4 FileDispositionInformationEx — POSIX-semantics
+// Spec: [MS-FSA] 2.1.5.15.4 FileDispositionInformationEx -- POSIX-semantics
 // deletion of a file whose ADS another handle holds open unlinks the file
 // name immediately while the open ADS handle keeps reading its data.
 TEST_F(StreamsTest, PosixDeleteFileWhileStreamHandleOpenUnlinksName) {
@@ -641,7 +720,7 @@ TEST_F(StreamsTest, PosixDeleteFileWhileStreamHandleOpenUnlinksName) {
   EXPECT_TRUE(helpers::CheckFileNotFound(f2));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation — direct case-only and
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- direct case-only and
 // self stream renames succeed as no-ops; two-step renames update casing.
 TEST_F(StreamsTest, StreamCaseOnlyRenameAndSelfRename) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -687,7 +766,7 @@ TEST_F(StreamsTest, StreamCaseOnlyRenameAndSelfRename) {
   EXPECT_TRUE(helpers::CheckFileContents(mixed, "preserve-bytes"));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation — renaming the default
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- renaming the default
 // data stream (handle opened on the base file) to a named stream moves the
 // file's bytes into the named stream and leaves an empty default stream.
 TEST_F(StreamsTest, DefaultStreamRenameToNamedStreamMovesData) {
@@ -709,7 +788,7 @@ TEST_F(StreamsTest, DefaultStreamRenameToNamedStreamMovesData) {
       streams_internal::CheckStreamNames(base, {L"::$DATA", L":moved:$DATA"}));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation — renaming a named stream
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- renaming a named stream
 // onto the default data stream ("::$DATA") collides unless ReplaceIfExists is
 // set, and with ReplaceIfExists replaces a zero-length default stream.
 TEST_F(StreamsTest, NamedStreamRenameOntoEmptyDefaultStream) {
@@ -832,7 +911,7 @@ TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadataAndQueriesStreamName) {
   EXPECT_TRUE(helpers::CheckFileContents(ads, ads_updated));
 }
 
-// Spec: [MS-FSA] 2.1.5.8 Byte-Range Lock — exclusive byte-range locks on
+// Spec: [MS-FSA] 2.1.5.8 Byte-Range Lock -- exclusive byte-range locks on
 // one stream block peer handles on that stream without affecting siblings.
 TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -911,7 +990,7 @@ TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
   ASSERT_WIN32_TRUE(::UnlockFileEx(h_a2.value->get(), 0, 32, 0, &ov_try));
 }
 
-// Spec: [MS-FSA] 2.1.5.10 & [MS-FSCC] 2.3 — sparse FSCTLs deallocate holes
+// Spec: [MS-FSA] 2.1.5.10 & [MS-FSCC] 2.3 -- sparse FSCTLs deallocate holes
 // and report allocated ranges on a named ADS without altering ::$DATA.
 TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -1018,7 +1097,7 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
   EXPECT_TRUE(helpers::CheckFileContents(base, "primary-untouched"));
 }
 
-// Spec: Win32 BackupRead / BackupWrite — backup-stream serialization and
+// Spec: Win32 BackupRead / BackupWrite -- backup-stream serialization and
 // restore preserve primary and alternate data stream names and payloads.
 TEST_F(StreamsTest, BackupReadAndBackupWritePreservesStreams) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
@@ -1088,7 +1167,7 @@ TEST_F(StreamsTest, BackupReadAndBackupWritePreservesStreams) {
   EXPECT_TRUE(helpers::CheckFileContents(dst + L":extra", extra_payload));
 }
 
-// Spec: [MS-FSA] 2.1.5.14 / 2.1.5.17 — base files and alternate data
+// Spec: [MS-FSA] 2.1.5.14 / 2.1.5.17 -- base files and alternate data
 // streams share a single security descriptor across DACL updates.
 TEST_F(StreamsTest, SecurityDescriptorSharedBetweenBaseFileAndAlternateStream) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);

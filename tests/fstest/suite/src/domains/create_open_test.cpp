@@ -860,6 +860,212 @@ TEST_F(CreateOpenTest, NtSupersedeAndOverwriteRejectHiddenOrSystemMismatch) {
   }
 }
 
+// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE synthesizes DELETE
+// rather than FILE_WRITE_DATA, so it supersedes an existing
+// FILE_ATTRIBUTE_READONLY file when DesiredAccess requests no data-write rights
+// (replacing attributes with ARCHIVE plus requested flags), whereas requesting
+// data-write access (FILE_WRITE_DATA / GENERIC_WRITE), FILE_OVERWRITE*, or
+// omitting existing HIDDEN/SYSTEM attributes fails STATUS_ACCESS_DENIED.
+TEST_F(CreateOpenTest, NtSupersedeOnReadOnlyFileSemantics) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  const std::wstring path = TestPath(L"sup_ro.dat");
+  const std::wstring nt_path = TestNtPath(L"sup_ro.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "readonly_payload"));
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  struct DeniedCase {
+    const char *label;
+    ACCESS_MASK access;
+    ULONG req_attrs;
+    ULONG disposition;
+  };
+  constexpr DeniedCase kDeniedCases[] = {
+      {"FILE_OVERWRITE + FILE_WRITE_DATA", FILE_WRITE_DATA | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, nt::kFileOverwrite},
+      {"FILE_OVERWRITE + DELETE only", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, nt::kFileOverwrite},
+      {"FILE_OVERWRITE_IF + FILE_WRITE_DATA", FILE_WRITE_DATA | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, nt::kFileOverwriteIf},
+      {"FILE_OVERWRITE_IF + DELETE only", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, nt::kFileOverwriteIf},
+      {"FILE_SUPERSEDE + DELETE|FILE_WRITE_DATA (NORMAL)",
+       DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+       nt::kFileSupersede},
+      {"FILE_SUPERSEDE + DELETE|FILE_APPEND_DATA (NORMAL)",
+       DELETE | FILE_APPEND_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+       nt::kFileSupersede},
+      {"FILE_SUPERSEDE + DELETE|GENERIC_WRITE (NORMAL)",
+       DELETE | GENERIC_WRITE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+       nt::kFileSupersede},
+      {"FILE_SUPERSEDE + DELETE|FILE_WRITE_DATA (READONLY)",
+       DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY,
+       nt::kFileSupersede},
+  };
+
+  for (const auto &c : kDeniedCases) {
+    SCOPED_TRACE(c.label);
+    auto res =
+        core::NtCreateFilePath(nt_path, c.access, c.req_attrs, core::kShareAll,
+                               c.disposition, kSyncFile);
+    EXPECT_NT_STATUS(res.status, STATUS_ACCESS_DENIED);
+    if (res) {
+      res.value->reset();
+    }
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(path, "readonly_payload"));
+  EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_READONLY}));
+
+  // FILE_SUPERSEDE with DELETE | SYNCHRONIZE requesting READONLY succeeds,
+  // truncates the file, and leaves ARCHIVE | READONLY.
+  auto sup_keep_ro = core::NtCreateFilePath(
+      nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY, core::kShareAll,
+      nt::kFileSupersede, kSyncFile);
+  ASSERT_NT_STATUS(sup_keep_ro.status, STATUS_SUCCESS);
+  EXPECT_EQ(sup_keep_ro.information, nt::kFileSuperseded);
+  sup_keep_ro.value->reset();
+  EXPECT_TRUE(CheckFileSize(path, 0));
+  EXPECT_TRUE(CheckPolicyAttributes(
+      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY}));
+
+  // Re-populate and re-apply READONLY, then supersede with NORMAL to clear
+  // READONLY and leave only ARCHIVE.
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "reseeded_ro"));
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  auto sup_clear_ro = core::NtCreateFilePath(
+      nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileSupersede, kSyncFile);
+  ASSERT_NT_STATUS(sup_clear_ro.status, STATUS_SUCCESS);
+  EXPECT_EQ(sup_clear_ro.information, nt::kFileSuperseded);
+  sup_clear_ro.value->reset();
+  EXPECT_TRUE(CheckFileSize(path, 0));
+  EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_ARCHIVE}));
+
+  auto reopen_write =
+      core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(reopen_write);
+  reopen_write.value->reset();
+
+  // READONLY combined with HIDDEN or SYSTEM still requires re-specifying the
+  // protected HIDDEN/SYSTEM bit on FILE_SUPERSEDE while clearing READONLY.
+  for (const DWORD protected_attr :
+       {DWORD{FILE_ATTRIBUTE_HIDDEN}, DWORD{FILE_ATTRIBUTE_SYSTEM}}) {
+    const std::wstring rel = (protected_attr == FILE_ATTRIBUTE_HIDDEN)
+                                 ? L"sup_ro_hidden.dat"
+                                 : L"sup_ro_system.dat";
+    SCOPED_TRACE(core::WideToUtf8(rel));
+    const std::wstring prot_path = TestPath(rel);
+    const std::wstring nt_prot_path = TestNtPath(rel);
+    ASSERT_WIN32_OK(core::WriteFileContents(prot_path, "ro_protected"));
+    ASSERT_WIN32_TRUE(::SetFileAttributesW(
+        prot_path.c_str(), FILE_ATTRIBUTE_READONLY | protected_attr));
+
+    auto bad = core::NtCreateFilePath(nt_prot_path, DELETE | SYNCHRONIZE,
+                                      FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                      nt::kFileSupersede, kSyncFile);
+    EXPECT_NT_STATUS(bad.status, STATUS_ACCESS_DENIED);
+    if (bad) {
+      bad.value->reset();
+    }
+    EXPECT_TRUE(helpers::CheckFileContents(prot_path, "ro_protected"));
+
+    auto ok = core::NtCreateFilePath(nt_prot_path, DELETE | SYNCHRONIZE,
+                                     protected_attr, core::kShareAll,
+                                     nt::kFileSupersede, kSyncFile);
+    ASSERT_NT_STATUS(ok.status, STATUS_SUCCESS);
+    EXPECT_EQ(ok.information, nt::kFileSuperseded);
+    ok.value->reset();
+    EXPECT_TRUE(CheckFileSize(prot_path, 0));
+    EXPECT_TRUE(CheckPolicyAttributes(
+        prot_path, DWORD{FILE_ATTRIBUTE_ARCHIVE | protected_attr}));
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE combined with
+// FILE_DELETE_ON_CLOSE against an existing FILE_ATTRIBUTE_READONLY file is
+// evaluated against the pre-existing file: non-write opens fail
+// STATUS_CANNOT_DELETE and data-write opens fail STATUS_ACCESS_DENIED, leaving
+// the file and its attributes intact.
+TEST_F(CreateOpenTest, NtSupersedeDeleteOnCloseOnReadOnlyFileFails) {
+  constexpr ULONG kSyncDoc = nt::kFileNonDirectoryFile |
+                             nt::kFileSynchronousIoNonalert |
+                             nt::kFileDeleteOnClose;
+
+  const std::wstring path = TestPath(L"sup_ro_doc.dat");
+  const std::wstring nt_path = TestNtPath(L"sup_ro_doc.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "keep_readonly_doc"));
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  struct DocCase {
+    const char *label;
+    ACCESS_MASK access;
+    ULONG req_attrs;
+    NTSTATUS expected_status;
+  };
+  constexpr DocCase kCases[] = {
+      {"DELETE|SYNCHRONIZE, NORMAL", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, STATUS_CANNOT_DELETE},
+      {"DELETE|SYNCHRONIZE, READONLY", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_READONLY, STATUS_CANNOT_DELETE},
+      {"DELETE|FILE_WRITE_DATA|SYNCHRONIZE, NORMAL",
+       DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+       STATUS_ACCESS_DENIED},
+      {"DELETE|FILE_WRITE_DATA|SYNCHRONIZE, READONLY",
+       DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY,
+       STATUS_ACCESS_DENIED},
+  };
+
+  for (const auto &c : kCases) {
+    SCOPED_TRACE(c.label);
+    auto res =
+        core::NtCreateFilePath(nt_path, c.access, c.req_attrs, core::kShareAll,
+                               nt::kFileSupersede, kSyncDoc);
+    EXPECT_NT_STATUS(res.status, c.expected_status);
+    if (res) {
+      res.value->reset();
+    }
+    EXPECT_TRUE(helpers::CheckFileContents(path, "keep_readonly_doc"));
+    EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_READONLY}));
+  }
+
+  // Protected HIDDEN mismatch takes precedence over STATUS_CANNOT_DELETE on a
+  // READONLY | HIDDEN file.
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(
+      path.c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
+  auto hidden_mismatch = core::NtCreateFilePath(
+      nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileSupersede, kSyncDoc);
+  EXPECT_NT_STATUS(hidden_mismatch.status, STATUS_ACCESS_DENIED);
+  if (hidden_mismatch) {
+    hidden_mismatch.value->reset();
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(path, "keep_readonly_doc"));
+  EXPECT_TRUE(CheckPolicyAttributes(
+      path, DWORD{FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN}));
+
+  // Positive control: once READONLY is cleared, FILE_SUPERSEDE with
+  // FILE_DELETE_ON_CLOSE succeeds even when requesting FILE_ATTRIBUTE_READONLY,
+  // truncating the file, applying ARCHIVE | READONLY, and deleting it on close.
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+  auto sup_doc = core::NtCreateFilePath(
+      nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY, core::kShareAll,
+      nt::kFileSupersede, kSyncDoc);
+  ASSERT_NT_STATUS(sup_doc.status, STATUS_SUCCESS);
+  EXPECT_EQ(sup_doc.information, nt::kFileSuperseded);
+  EXPECT_TRUE(CheckFileSize(path, 0));
+  EXPECT_TRUE(CheckPolicyAttributes(
+      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY}));
+  sup_doc.value->reset();
+  EXPECT_TRUE(helpers::CheckFileNotFound(path));
+}
+
 // Spec: Win32 CreateFileW / [MS-FSA] 2.1.5.1 -- file-creating dispositions
 // aimed at an existing directory never replace it: with FILE_NON_DIRECTORY_FILE
 // (including Win32 CreateFileW without FILE_FLAG_BACKUP_SEMANTICS), CREATE_NEW,
