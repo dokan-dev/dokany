@@ -12,10 +12,13 @@
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fstest {
@@ -207,6 +210,200 @@ struct MappedFileGuard {
   }
   // Close the file handle so only the active mapped view pins the file.
   h_file.value->reset();
+  return ::testing::AssertionSuccess();
+}
+
+// State shared by the closer threads of one CloseHandlesConcurrently() call.
+// Heap-allocated and co-owned by every worker context, so a worker that
+// outlives its Join() timeout never touches a dead stack frame.
+struct ConcurrentCloseShared {
+  core::UniqueHandle go_event;
+  std::atomic<int> parked{0};
+  DWORD wait_timeout_ms = 0;
+};
+
+struct ConcurrentCloseWorker {
+  std::shared_ptr<ConcurrentCloseShared> shared;
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  DWORD close_error = ERROR_SUCCESS;
+
+  static DWORD WINAPI Run(LPVOID param) {
+    auto *self = static_cast<ConcurrentCloseWorker *>(param);
+    self->shared->parked.fetch_add(1, std::memory_order_release);
+    ::WaitForSingleObject(self->shared->go_event.get(),
+                          self->shared->wait_timeout_ms);
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CloseHandle(self->handle) == FALSE) {
+      self->close_error = ::GetLastError();
+    }
+    return 0;
+  }
+};
+
+// Closes every handle in `handles` from its own thread. All threads park on
+// one manual-reset event and are released together, so the IRP_MJ_CLEANUP
+// requests of the handles reach the filesystem at (nearly) the same time.
+::testing::AssertionResult CloseHandlesConcurrently(
+    std::vector<core::UniqueHandle> handles, DWORD timeout_ms) {
+  auto shared = std::make_shared<ConcurrentCloseShared>();
+  shared->wait_timeout_ms = timeout_ms;
+  ::SetLastError(ERROR_SUCCESS);
+  shared->go_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                        /*bInitialState=*/FALSE, nullptr));
+  if (!shared->go_event.valid()) {
+    const DWORD err = ::GetLastError();
+    return ::testing::AssertionFailure()
+           << "CreateEventW failed: " << core::FormatWin32Error(err);
+  }
+
+  std::vector<std::shared_ptr<ConcurrentCloseWorker>> workers;
+  std::vector<ScopedThread> threads(handles.size());
+  ::testing::AssertionResult result = ::testing::AssertionSuccess();
+  for (size_t i = 0; i < handles.size(); ++i) {
+    auto worker = std::make_shared<ConcurrentCloseWorker>();
+    worker->shared = shared;
+    worker->handle = handles[i].release();
+    if (!threads[i].Start(&ConcurrentCloseWorker::Run, worker)) {
+      ::CloseHandle(worker->handle);
+      result = ::testing::AssertionFailure()
+               << "CreateThread failed: "
+               << core::FormatWin32Error(threads[i].LastError());
+      break;
+    }
+    workers.push_back(std::move(worker));
+  }
+
+  // Release the closers only once every started thread is about to wait, so
+  // a single SetEvent lets them all race into CloseHandle together.
+  const int started = static_cast<int>(workers.size());
+  while (shared->parked.load(std::memory_order_acquire) < started) {
+    ::Sleep(0);
+  }
+  ::SetEvent(shared->go_event.get());
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    if (!threads[i].Join(timeout_ms)) {
+      return ::testing::AssertionFailure()
+             << "Closer thread " << i << " did not exit: "
+             << core::FormatWin32Error(threads[i].LastError());
+    }
+    if (result && workers[i]->close_error != ERROR_SUCCESS) {
+      result = ::testing::AssertionFailure()
+               << "CloseHandle on closer thread " << i << " failed: "
+               << core::FormatWin32Error(workers[i]->close_error);
+    }
+  }
+  return result;
+}
+
+// How a ConcurrentCleanupRounds() target is marked for deletion.
+enum class DeleteMark {
+  kDeleteOnCloseHandle,  // One handle is opened with FILE_FLAG_DELETE_ON_CLOSE.
+  kDispositionInfo,      // FileDispositionInformation(TRUE) on one handle.
+};
+
+struct ConcurrentCleanupOptions {
+  std::wstring_view name_prefix;
+  bool directory = false;
+  DeleteMark mark = DeleteMark::kDeleteOnCloseHandle;
+  int rounds = 0;
+  int handles_per_round = 0;
+  DWORD timeout_ms = 0;
+};
+
+// Creates the fresh file (or empty directory) `path` for one round.
+::testing::AssertionResult CreateConcurrentCleanupTarget(
+    const std::wstring &path, bool directory) {
+  if (directory) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CreateDirectoryW(path.c_str(), nullptr) == FALSE) {
+      const DWORD err = ::GetLastError();
+      return ::testing::AssertionFailure()
+             << "CreateDirectoryW('" << core::WideToUtf8(path)
+             << "') failed: " << core::FormatWin32Error(err);
+    }
+  } else if (auto wr = core::WriteFileContents(path, "cleanup_race"); !wr) {
+    return ::testing::AssertionFailure()
+           << "Failed to create '" << core::WideToUtf8(path)
+           << "': " << core::FormatWin32Error(wr.error);
+  }
+  return ::testing::AssertionSuccess();
+}
+
+// Opens `opts.handles_per_round` FILE_SHARE_* handles on `path` and marks the
+// target for deletion through the last one, as selected by `opts.mark`.
+::testing::AssertionResult OpenDeleteMarkedHandles(
+    const std::wstring &path, const ConcurrentCleanupOptions &opts,
+    std::vector<core::UniqueHandle> *handles) {
+  const DWORD base_flags = opts.directory ? FILE_FLAG_BACKUP_SEMANTICS : 0;
+  for (int i = 0; i < opts.handles_per_round; ++i) {
+    const bool marker = (i == opts.handles_per_round - 1);
+    DWORD access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    DWORD flags = base_flags;
+    if (marker) {
+      access |= DELETE;
+      if (opts.mark == DeleteMark::kDeleteOnCloseHandle) {
+        flags |= FILE_FLAG_DELETE_ON_CLOSE;
+      }
+    }
+    auto h = core::CreateWin32File(path, access, core::kShareAll, OPEN_EXISTING,
+                                   flags);
+    if (!h) {
+      return ::testing::AssertionFailure()
+             << "opening handle " << i << " on '" << core::WideToUtf8(path)
+             << "' failed: " << core::FormatWin32Error(h.error);
+    }
+    handles->push_back(std::move(*h.value));
+  }
+  if (opts.mark == DeleteMark::kDispositionInfo) {
+    auto disp =
+        core::SetDisposition(handles->back().get(), /*delete_file=*/true);
+    if (disp.status != STATUS_SUCCESS) {
+      return ::testing::AssertionFailure()
+             << "FileDispositionInformation(TRUE) failed: "
+             << core::FormatNtStatus(disp.status);
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+// For each of `opts.rounds` fresh targets: creates it, opens and marks it via
+// OpenDeleteMarkedHandles(), closes every handle concurrently, and checks that
+// the target is gone. Reports how many targets survived.
+::testing::AssertionResult ConcurrentCleanupRounds(
+    std::wstring_view dir, const ConcurrentCleanupOptions &opts) {
+  int survivors = 0;
+  std::string first_survivor;
+  for (int round = 0; round < opts.rounds; ++round) {
+    const std::wstring path = std::wstring(dir) + L"\\" +
+                              std::wstring(opts.name_prefix) +
+                              std::to_wstring(round);
+    if (auto created = CreateConcurrentCleanupTarget(path, opts.directory);
+        !created) {
+      return created;
+    }
+    std::vector<core::UniqueHandle> handles;
+    if (auto opened = OpenDeleteMarkedHandles(path, opts, &handles); !opened) {
+      return opened << " (round " << round << ")";
+    }
+    if (auto closed =
+            CloseHandlesConcurrently(std::move(handles), opts.timeout_ms);
+        !closed) {
+      return closed << " (round " << round << ")";
+    }
+    if (auto gone = helpers::CheckFileNotFound(path); !gone) {
+      if (survivors++ == 0) {
+        first_survivor = "round " + std::to_string(round) + ": " +
+                         std::string(gone.message());
+      }
+    }
+  }
+  if (survivors != 0) {
+    return ::testing::AssertionFailure()
+           << survivors << " of " << opts.rounds
+           << " targets survived after every handle was closed; first at "
+           << first_survivor;
+  }
   return ::testing::AssertionSuccess();
 }
 
@@ -1212,6 +1409,74 @@ TEST_F(DeleteTest, CreateChildInDeletePendingDirFailsDeletePending) {
   ASSERT_WIN32_TRUE(::CreateDirectoryW(child_sub.c_str(), nullptr));
   EXPECT_TRUE(helpers::CheckFileContents(child_file, "restored_child"));
   EXPECT_TRUE(CheckIsDirectory(child_sub));
+}
+
+// Shared shape of the ConcurrentCleanup* tests below: every round closes all
+// open handles of a fresh delete-marked target from separate threads released
+// together, so their cleanups overlap in either order across rounds. Enough
+// rounds run that an ordering-dependent last-close decision fails reliably,
+// while the whole test still finishes in well under a second on NTFS.
+constexpr int kConcurrentCleanupRounds = 64;
+constexpr int kConcurrentCleanupHandles = 2;
+
+// Spec: [MS-FSA] 2.1.5.5 -- closing a FILE_DELETE_ON_CLOSE open marks the link
+// deleted, and the link is removed when the last open of the file is closed,
+// however the cleanups of the other opens interleave with it. Closing a
+// FILE_FLAG_DELETE_ON_CLOSE handle and a second FILE_SHARE_DELETE handle
+// concurrently must never leave the file behind. A filesystem that latches
+// FILE_DELETE_ON_CLOSE per open at create time and applies it in its own
+// cleanup passes this regardless of which cleanup the driver reports as the
+// last one; one that relies solely on the driver's last-cleanup delete
+// indication does not. The test guards both designs.
+TEST_F(DeleteTest, ConcurrentCleanupHonorsDeleteOnClose) {
+  const std::wstring dir = TestPath(L"cleanup_race_doc");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+  EXPECT_TRUE(ConcurrentCleanupRounds(
+      dir, {.name_prefix = L"doc_",
+            .directory = false,
+            .mark = DeleteMark::kDeleteOnCloseHandle,
+            .rounds = kConcurrentCleanupRounds,
+            .handles_per_round = kConcurrentCleanupHandles,
+            .timeout_ms = Config().timing.async_timeout_ms}));
+  EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
+}
+
+// Spec: [MS-FSA] 2.1.5.5 & 2.1.5.15.3 / [MS-FSCC] 2.4.11 --
+// FileDispositionInformation(TRUE) sets DeletePending, and the file is
+// removed when the last open is closed regardless of which handle's cleanup
+// finishes last. Closing the marking handle and a second FILE_SHARE_DELETE
+// handle concurrently must never leave the file behind.
+TEST_F(DeleteTest, ConcurrentCleanupHonorsDispositionInfo) {
+  const std::wstring dir = TestPath(L"cleanup_race_disp");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+  EXPECT_TRUE(ConcurrentCleanupRounds(
+      dir, {.name_prefix = L"disp_",
+            .directory = false,
+            .mark = DeleteMark::kDispositionInfo,
+            .rounds = kConcurrentCleanupRounds,
+            .handles_per_round = kConcurrentCleanupHandles,
+            .timeout_ms = Config().timing.async_timeout_ms}));
+  EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
+}
+
+// Spec: [MS-FSA] 2.1.5.5 & 2.1.5.15.3 -- the same last-close rule applies to
+// an empty directory marked with FileDispositionInformation(TRUE): closing
+// the marking handle and a second FILE_SHARE_DELETE handle concurrently must
+// always remove the directory.
+TEST_F(DeleteTest, ConcurrentCleanupRemovesDeletePendingDirectory) {
+  const std::wstring dir = TestPath(L"cleanup_race_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+  EXPECT_TRUE(ConcurrentCleanupRounds(
+      dir, {.name_prefix = L"sub_",
+            .directory = true,
+            .mark = DeleteMark::kDispositionInfo,
+            .rounds = kConcurrentCleanupRounds,
+            .handles_per_round = kConcurrentCleanupHandles,
+            .timeout_ms = Config().timing.async_timeout_ms}));
+  EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
 }
 
 } // namespace fstest

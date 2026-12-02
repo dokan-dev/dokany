@@ -225,6 +225,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ++Vcb->VolumeMetrics.FcbDeletions;
 
   ASSERT(Fcb->UncleanCount == 0);
+  ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
 
   if (DeleteFromTable) {

@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Deliver `DOKAN_DELETE_ON_CLOSE` and the `FILE_ACTION_REMOVED` notification on the last of several concurrent `IRP_MJ_CLEANUP` requests: `DokanDispatchCleanup` now counts cleanups in flight under the exclusive FCB lock and compares that count with `UncleanCount`, which only drops after user mode replies, so overlapping cleanups no longer all see another open handle and drop a pending delete. As a result, the `Cleanup` that carries `DokanFileInfo->DeletePending` can now reach user mode while the `Cleanup` of another handle on the same file is still in progress; that `Cleanup` arrives with `DeletePending` FALSE and must tolerate the file already being deleted (#1445).
 - Kernel - Fix IRP cancellation race condition in `RegisterPendingIrpMain` and `IRQL_NOT_LESS_OR_EQUAL` BSOD in `DokanIrpCancelRoutine` by deferring `DokanExecuteCleanup` until after releasing the spinlock.
 - Library - `DokanStart` - Move large `EVENT_START` struct from stack to heap.
 - Library - Fix `DOKAN_OPTION_ALLOW_IPC_BATCHING` flag truncation to zero when cast to `BOOLEAN` in `DokanCreateFileSystem` (#1340).

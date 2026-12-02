@@ -196,10 +196,12 @@ void finish_named_stream_cleanup_locked(
 // delete_confirmed distinguishes a committed kernel-confirmed delete (or
 // FILE_DELETE_ON_CLOSE handle) from a speculative SetFileDisposition that the
 // kernel later rejected (for example MmFlushImageSection on SEC_IMAGE).
-// dokan3.sys only sets DeletePending on the last handle's Cleanup
-// (sys/cleanup.c:138-139), so we only roll back here when the last handle on
-// the stream closes without confirmation; mid-flight reconciliation while
-// another plain base-file handle stays open runs in open_existing_node_locked.
+// dokan3.sys sets DeletePending on exactly one Cleanup, the last handle's
+// (DokanDispatchCleanup), which may reach us before the Cleanup of another
+// handle that is still in flight. So we only roll back here when the last
+// handle on the stream closes without confirmation; mid-flight reconciliation
+// while another plain base-file handle stays open runs in
+// open_existing_node_locked.
 void release_and_update_delete_state_locked(open_handle *handle,
                                             bool kernel_delete_pending,
                                             bool allow_base_delete,

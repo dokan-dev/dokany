@@ -490,6 +490,9 @@ typedef struct _DokanFileControlBlock {
   // Locking: Atomics - not behind an accessor.
   LONG OpenCount; /* Reference between Create - Close */
   LONG UncleanCount; /* Reference between Create Success - Cleanup */
+  // Locking: DokanFCBLockRW. Cleanups dispatched whose `DokanExecuteCleanup`
+  // has not run yet (still counted in `UncleanCount`).
+  LONG PendingCleanupCount;
 
   // Locking: Use atomic flag operations - DokanFCBFlags*
   ULONG Flags;
