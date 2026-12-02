@@ -228,7 +228,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
-          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:117-120), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
+          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:119-122), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {

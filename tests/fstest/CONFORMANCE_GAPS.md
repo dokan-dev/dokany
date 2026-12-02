@@ -246,7 +246,7 @@ as soon as the mapped section unmaps. Separately, `memfs` rolls back
 unconfirmed user-mode `delete_pending` state on `Cleanup` when the kernel
 completion path rejects deletion, so `DispositionInfoExForceImageSectionCheck`
 passes, but on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once an
-unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:138-145`
+unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:146-154`
 removes the node while
 Windows Memory Manager (builds `>= 17763`, passing on Server 2016 build 14393)
 retains a cached `ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted
@@ -541,7 +541,7 @@ all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
 `FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:372`) sets
 `DOKAN_FILE_CHANGE_LAST_WRITE` without `DokanDispatchCleanup`
-(`sys/cleanup.c:117-120`) ever clearing it (emitting spurious
+(`sys/cleanup.c:119-122`) ever clearing it (emitting spurious
 `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes while the
 FCB stays live), and `DokanDispatchDirectoryControl` (`sys/directory.c`)
 does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`, failing

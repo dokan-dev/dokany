@@ -49,6 +49,8 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
   DokanFCBLockRW(fcb);
 
   InterlockedDecrement(&fcb->UncleanCount);
+  ASSERT(fcb->PendingCleanupCount > 0);
+  --fcb->PendingCleanupCount;
 
   IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
 
@@ -113,7 +115,7 @@ Return Value:
   fcb = ccb->Fcb;
   ASSERT(fcb != NULL);
 
-  DokanFCBLockRO(fcb);
+  DokanFCBLockRW(fcb);
   if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_CHANGE_LAST_WRITE)) {
     DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_LAST_WRITE,
                             FILE_ACTION_MODIFIED);
@@ -135,8 +137,14 @@ Return Value:
   }
   // The Fcb is marked for deletion due to DeleteOnClose or through
   // FileDisposition, the last handle will execute the deletion.
-  BOOLEAN deletePending =
-      fcb->UncleanCount == 1 && DokanFCBIsPendingDeletion(fcb);
+  // `UncleanCount` only drops in `DokanExecuteCleanup`, after user mode has
+  // answered, so cleanups that overlap that round trip cannot tell from it
+  // which of them is the last. Counting cleanups in flight under the exclusive
+  // Fcb lock lets exactly one of them see that every handle is closing.
+  ++fcb->PendingCleanupCount;
+  ASSERT(fcb->PendingCleanupCount <= fcb->UncleanCount);
+  BOOLEAN isLastHandle = fcb->PendingCleanupCount == fcb->UncleanCount;
+  BOOLEAN deletePending = isLastHandle && DokanFCBIsPendingDeletion(fcb);
   BOOLEAN isDirectory = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY);
   if (deletePending) {
     DokanNotifyReportChange(RequestContext, fcb,

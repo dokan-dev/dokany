@@ -36,7 +36,8 @@ The framework is organized into three strictly decoupled layers:
 2. `delete` (`DeleteTest`) — Legacy delete-pending
    (`FileDispositionInformation`), POSIX unlink
    (`FileDispositionInformationEx`), `IGNORE_READONLY`, non-empty/read-only
-   dirs, mapped-file protection.
+   dirs, mapped-file protection, last-close deletion under concurrent
+   cleanups.
 3. `dir_enum` (`DirEnumTest`) — `FindFirstFile[Ex]W`,
    `NtQueryDirectoryFile[Ex]` across directory info classes, small-buffer
    pagination, large-directory strict multiset verification, Win32 & DOS
