@@ -481,12 +481,22 @@ typedef struct _DOKAN_FILE_INFO {
    */
   UCHAR IsDirectory;
   /**
-   * Flag if the file has to be deleted during \ref DOKAN_OPERATIONS.Cleanup event.
+   * Flag indicating whether the file or directory must be deleted during
+   * \ref DOKAN_OPERATIONS.Cleanup. During
+   * \ref DOKAN_OPERATIONS.SetFileDisposition, it mirrors the requested
+   * \c FILE_DISPOSITION_DELETE flag.
    *
-   * If a prior \ref DOKAN_OPERATIONS.ZwCreateFile call with \c FILE_DELETE_ON_CLOSE or
-   * \ref DOKAN_OPERATIONS.SetFileDisposition with \c FILE_DISPOSITION_DELETE set
-   * succeeds on an object, the last handle open on that object will have this variable set to
-   * \c TRUE and therefore will have to delete the object.
+   * If a prior \ref DOKAN_OPERATIONS.ZwCreateFile call with
+   * \c FILE_DELETE_ON_CLOSE or \ref DOKAN_OPERATIONS.SetFileDisposition with
+   * \c FILE_DISPOSITION_DELETE succeeds and the object remains marked for
+   * deletion, the driver sets this field to \c TRUE on the
+   * \ref DOKAN_OPERATIONS.Cleanup request of the last open handle to enter
+   * kernel cleanup dispatch on that object, without waiting for earlier
+   * in-flight cleanups on the same object to return from user mode.
+   *
+   * Under concurrent closes on the same object, this Cleanup can arrive
+   * while another handle's Cleanup (\c DeletePending set to \c FALSE) is
+   * still queued or running; see \ref DOKAN_OPERATIONS.Cleanup.
    */
   UCHAR DeletePending;
   /** Read or write is paging IO. */
@@ -740,10 +750,30 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * Cleanup request before \ref CloseFile is called.
   *
-  * When DOKAN_FILE_INFO.DeletePending is \c TRUE, the file in Cleanup must be deleted.
-  * The function cannot fail therefore the filesystem needs to ensure ahead
-  * that the delete can safely happen during Cleanup.
-  * See \ref SetFileDisposition documentation for explanation.
+  * When \ref DOKAN_FILE_INFO.DeletePending is \c TRUE, the file or directory
+  * must be deleted during Cleanup. Because Cleanup cannot fail, the filesystem
+  * must ensure ahead of time (for example, in \ref SetFileDisposition or
+  * \ref ZwCreateFile) that deletion can safely happen during Cleanup.
+  * See \ref SetFileDisposition for details.
+  *
+  * When multiple handles on the same file or directory are closed concurrently,
+  * the driver sets \ref DOKAN_FILE_INFO.DeletePending to \c TRUE on the last
+  * open handle to enter kernel cleanup dispatch on that object without waiting
+  * for earlier in-flight cleanups on that object to return from user mode.
+  * Consequently, the Cleanup with \c DeletePending set to \c TRUE can arrive in
+  * user mode while another handle's Cleanup (\c DeletePending set to \c FALSE)
+  * on the same object is still queued or running.
+  *
+  * Because of this concurrent delivery, a Cleanup with \c DeletePending set to
+  * \c TRUE must not assume other handles on the same object have already
+  * finished Cleanup: filesystems that defer unlinking until every per-handle
+  * Cleanup completes must latch the confirmed delete decision so the last
+  * completing Cleanup unlinks the object even if it arrives with
+  * \c DeletePending set to \c FALSE. Conversely, a Cleanup with
+  * \c DeletePending set to \c FALSE must tolerate the object already being
+  * unlinked (completing per-handle teardown without crashing or assuming a path
+  * lookup succeeds) and must not clear or undo a deletion already confirmed or
+  * performed by the concurrent \c DeletePending Cleanup.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param DokanFileInfo Information about the file or directory.
@@ -972,8 +1002,12 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * The object should not be unlinked here; instead validate that deletion can succeed
   * (for example, checking that a directory is empty and returning \c STATUS_DIRECTORY_NOT_EMPTY
-  * otherwise). When \c STATUS_SUCCESS is returned, a \ref Cleanup call follows on the last
-  * open handle with \ref DOKAN_FILE_INFO.DeletePending set to \c TRUE.
+  * otherwise). When \c STATUS_SUCCESS is returned with \c FILE_DISPOSITION_DELETE set
+  * (and the disposition is not later cleared or rejected by the kernel), the last open
+  * handle to enter kernel cleanup dispatch receives a \ref Cleanup call with
+  * \ref DOKAN_FILE_INFO.DeletePending set to \c TRUE. Under concurrent closes, that
+  * \ref Cleanup call can arrive while another handle's \ref Cleanup on the same object
+  * is still queued or running (see \ref Cleanup).
   *
   * \param FileName File or directory path requested by the Kernel on the FileSystem.
   * \param DispositionFlags Bitmask of \c FILE_DISPOSITION_* flags.
