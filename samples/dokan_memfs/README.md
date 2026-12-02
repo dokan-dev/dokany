@@ -85,10 +85,13 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   For `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`, returning
   `STATUS_OBJECT_NAME_COLLISION` with a valid `Context` tells Dokan that an
   existing object was opened (completing with `FILE_OPENED` /
-  `FILE_OVERWRITTEN` / `FILE_SUPERSEDED`). Share-mode validation synthesizes
-  `DELETE` for `FILE_SUPERSEDE` and `FILE_WRITE_DATA` for `FILE_OVERWRITE*`
-  without recording transient synthesized rights in the share table per
-  `[MS-FSA]` 2.1.5.1.2.2.
+  `FILE_OVERWRITTEN` / `FILE_SUPERSEDED`). Access and share-mode validation
+  synthesizes `DELETE` for `FILE_SUPERSEDE` and `FILE_WRITE_DATA` for
+  `FILE_OVERWRITE*` without recording transient synthesized rights in the share
+  table per `[MS-FSA]` 2.1.5.1.2.1-2.1.5.1.2.2; as a result, `FILE_OVERWRITE*`
+  always fails `STATUS_ACCESS_DENIED` on `FILE_ATTRIBUTE_READONLY` files,
+  whereas `FILE_SUPERSEDE` succeeds unless data-write access or
+  `FILE_DELETE_ON_CLOSE` is also requested.
 - **NTFS `$UpCase` Lookup & Case Sensitivity (`/b` & `SL_CASE_SENSITIVE`):**
   Default mounts perform case-preserving, case-insensitive lookup using 1:1
   UTF-16 folding via dynamically resolved `RtlUpcaseUnicodeChar` (matching the
@@ -216,7 +219,7 @@ is present with bit 0 clear):
 | :--- | :--- | :--- | :--- |
 | `WriteFile` (non-`PagingIo`, `> 0` bytes, default or named ADS) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Set on regular files |
 | `SetEndOfFile` / `SetAllocationSize` (non-`PagingIo`, size/alloc changed) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Set on regular files |
-| Overwrite / supersede (`FILE_OVERWRITE` / `FILE_OVERWRITE_IF` / `FILE_SUPERSEDE`, default or named ADS) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime`; `CreationTime` preserved | Unchanged | Merged on regular files |
+| Overwrite / supersede (`FILE_OVERWRITE` / `FILE_OVERWRITE_IF` / `FILE_SUPERSEDE`, default or named ADS) | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime`; `CreationTime` preserved | Unchanged | Merged on default stream; set on regular-file named ADS |
 | Named ADS create or delete unlink on existing node | `LastWriteTime`, `ChangeTime`, policy-gated `LastAccessTime` (honoring freeze on cleanup) | Unchanged | Set on regular files |
 | `ReadFile` (non-`PagingIo`, `> 0` bytes) | Policy-gated `LastAccessTime` (if unfrozen) | Unchanged | Unchanged |
 | `SetValidDataLength` (`[MS-FSA]` 2.1.5.15.15) | Unchanged | Unchanged | Unchanged |

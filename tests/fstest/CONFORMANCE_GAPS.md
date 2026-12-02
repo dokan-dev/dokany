@@ -284,12 +284,16 @@ Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
 [MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp], and
 [`ZwCreateFile`][wdk-zwcreatefile], `FILE_SUPERSEDE` requires `DELETE`
 compatibility (both `FILE_SHARE_DELETE` on existing handles and `DELETE` or
-parent `FILE_DELETE_CHILD` DACL permission), `MAXIMUM_ALLOWED` on a
-`FILE_ATTRIBUTE_READONLY` file must strip `FILE_WRITE_DATA` and
-`FILE_APPEND_DATA` from granted access, explicit `FILE_APPEND_DATA` opens on
-a read-only file must fail with `STATUS_ACCESS_DENIED`, and creating a child
-inside a legacy delete-pending directory must fail with
-`STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED`).
+parent `FILE_DELETE_CHILD` DACL permission), `FILE_SUPERSEDE` combined with
+`FILE_DELETE_ON_CLOSE` on an existing `FILE_ATTRIBUTE_READONLY` file fails
+`STATUS_CANNOT_DELETE` for non-write opens and `STATUS_ACCESS_DENIED` for
+data-write opens (or `HIDDEN`/`SYSTEM` mismatch) while succeeding on existing
+writable files even when requesting `FILE_ATTRIBUTE_READONLY`,
+`MAXIMUM_ALLOWED` on a `FILE_ATTRIBUTE_READONLY` file must strip
+`FILE_WRITE_DATA` and `FILE_APPEND_DATA` from granted access, explicit
+`FILE_APPEND_DATA` opens on a read-only file must fail with
+`STATUS_ACCESS_DENIED`, and creating a child inside a legacy delete-pending
+directory must fail with `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED`).
 
 **Observed Dokan Behavior:**
 `DokanCheckShareAccess` in `sys/create.c` (`:1024-1027`) evaluates
@@ -306,12 +310,22 @@ enforce those rules in user mode. For `MAXIMUM_ALLOWED`, however,
 `GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
 never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
 `mirror` can strip write/append bits on read-only files or restrict granted
-access to DACL-permitted rights.
+access to DACL-permitted rights. On `mirror`, `MirrorCreateFile`
+(`samples/dokan_mirror/mirror_operations.c:221-224, 284-298`) also strips
+`FILE_DELETE_ON_CLOSE` before forwarding `FILE_SUPERSEDE` to backing NTFS and
+checks `FILE_ATTRIBUTE_READONLY` only afterward, so backing NTFS supersedes and
+clears `READONLY` before `:284-298` runs (causing `MirrorCreateFile` to miss
+`READONLY` and allow supersede + delete-on-close to succeed instead of failing
+`STATUS_CANNOT_DELETE`), and pre-rejects `FILE_DELETE_ON_CLOSE` +
+`FILE_ATTRIBUTE_READONLY` (`:193-200`) with `STATUS_CANNOT_DELETE` before the
+write-on-`READONLY` `STATUS_ACCESS_DENIED` check and on existing writable
+files.
 
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
   (`memfs`, `mirror`)
+- `CreateOpenTest.NtSupersedeDeleteOnCloseOnReadOnlyFileFails` (`mirror`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
 
