@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "description": "Tracked HLK IFSTest baselines for Dokan mirror sample across mount modes (dokan-dev/dokany)",
+  "targets": {
+    "mirror_base": {
+      "abstract": true,
+      "description": "Shared HLK IFSTest gaps across all Dokan mirror mount modes",
+      "xfails": {
+        "ChangeNotification.NotificationDeleteTest": {
+          "reason": "dokan3.sys does not deliver the expected FILE_NOTIFY_CHANGE_FILE_NAME delete notification within the IFSTest wait window",
+          "expected_statuses": [
+            "C0000046"
+          ]
+        },
+        "CloseCleanupDelete.DeleteOnLastCloseTest": {
+          "reason": "MirrorCleanup applies FILE_DISPOSITION_DELETE to the backing NTFS handle when the delete-on-close handle closes while other handles remain open, marking the backing file delete-pending so subsequent transient backing opens/queries fail with STATUS_DELETE_PENDING (IFSTEST_TEST_NTAPI_FAILURE_CODE)",
+          "expected_statuses": [
+            "C000001E"
+          ]
+        },
+        "FileLocking.LockKeyTest": {
+          "reason": "Intermittent HLK IFSTest Process-B CreateProcessWithLogonW startup flake (C0000095); pinned to C0000095 so actual lock semantics regressions still fail",
+          "expected_statuses": [
+            "C0000095"
+          ],
+          "allow_xpass": true
+        },
+        "FileLocking.LockRangeTest": {
+          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing Process B to write into a conflicting byte-range lock",
+          "expected_statuses": [
+            "C000001E"
+          ]
+        },
+        "OpLocks.CompleteImmediatelyTest": {
+          "reason": "Intermittent multi-process oplock break race when opening with FILE_COMPLETE_IF_OPLOCKED (STATUS_OPLOCK_BREAK_IN_PROGRESS overwritten by subsequent oplock check)",
+          "expected_statuses": [
+            "C0000051"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.LockOplockBreakTest": {
+          "reason": "dokan3.sys lock-control oplock break path fails in Process D under Dokan's FCB allocation-size / oplock-check logic",
+          "expected_statuses": [
+            "40000008"
+          ]
+        },
+        "OpLocks.OplockBreakIItoNoneTest": {
+          "reason": "Intermittent multi-process Level I -> Level II -> None oplock break timing race in Process D read/write verification",
+          "expected_statuses": [
+            "C000004B",
+            "C000004C"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.OplockBreakIandIIOnCloseTest": {
+          "reason": "Intermittent multi-process oplock break-on-close timing race during Process D Level II read verification",
+          "expected_statuses": [
+            "C000001E"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.OplockBreakItoIITest": {
+          "reason": "Intermittent multi-process Level I -> Level II oplock break timing race during Process D read verification",
+          "expected_statuses": [
+            "40000008"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.OplockIIWriteBreakingTest": {
+          "reason": "Intermittent multi-process Level II oplock break-on-write timing race in Process D",
+          "expected_statuses": [
+            "40000008"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.OplockReadBreakItoIITest": {
+          "reason": "Intermittent multi-process Level I -> Level II read-break timing race during Process D write verification",
+          "expected_statuses": [
+            "40000008"
+          ],
+          "allow_xpass": true
+        },
+        "OpLocks.OplockSetInfoBreakTest": {
+          "reason": "dokan3.sys evaluates share access before breaking the active oplock on a conflicting Delete open, returning NTSTATUS STATUS_SHARING_VIOLATION (0xC0000043; IFSTest status C0000025)",
+          "expected_statuses": [
+            "C0000025"
+          ]
+        },
+        "OpenCreateParameters.FileAllocationSizeTest": {
+          "reason": "dokan3.sys CREATE_CONTEXT and DokanDispatchCreate do not forward Irp->Overlay.AllocationSize to user mode on create",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "OpenCreateParameters.OverwriteAlwaysAllocTest": {
+          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE_IF",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "OpenCreateParameters.OverwriteFileAllocTest": {
+          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "OpenCreateParameters.SupersedeFileAllocTest": {
+          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_SUPERSEDE",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "SectionsCaching.DataImageCoherencyTest": {
+          "reason": "dokan3.sys does not implement FSCTL_FILESYSTEM_GET_STATISTICS required by SectionsCaching statistics verification",
+          "expected_statuses": [
+            "C0000010"
+          ]
+        },
+        "SectionsCaching.FlushBuffersRootTest": {
+          "reason": "dokan3.sys does not implement FSCTL_FILESYSTEM_GET_STATISTICS required by SectionsCaching flush-root statistics verification",
+          "expected_statuses": [
+            "C0000010"
+          ]
+        },
+        "SectionsCaching.MaintainSectionMappingTest": {
+          "reason": "dokan3.sys/mirror does not synchronize WriteFile with active memory-mapped section views",
+          "expected_statuses": [
+            "C0000024"
+          ]
+        },
+        "StreamEnhancements.StreamNotifyNameTest": {
+          "reason": "dokan3.sys does not emit FILE_NOTIFY_CHANGE_STREAM_NAME notifications when alternate data streams are deleted",
+          "expected_statuses": [
+            "C0000046"
+          ]
+        },
+        "StreamEnhancements.StreamNotifySizeTest": {
+          "reason": "Intermittent FILE_NOTIFY_CHANGE_STREAM_SIZE timeout (primarily on Server 2016/2019) due to dokan3.sys's 4 KiB initial FCB FileSize threshold for size notifications",
+          "expected_statuses": [
+            "C0000046"
+          ],
+          "allow_xpass": true
+        }
+      }
+    },
+    "mirror_volume_base": {
+      "abstract": true,
+      "extends": "mirror_base",
+      "description": "Shared HLK IFSTest gaps across drive-letter Dokan mirror mount modes",
+      "xfails": {
+        "CloseCleanupDelete.TruncateOnCloseTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (4 KiB multiple) instead of Dokan's advertised 512-byte allocation unit",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "CloseCleanupDelete.UpdateOnCloseTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (0x1000) instead of Dokan's advertised 512-byte allocation unit (0x400)",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "DirectoryInformation.BothDirectoryInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileBothDirectoryInformation instead of Dokan's advertised allocation unit",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "DirectoryInformation.FileDirectoryInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileDirectoryInformation instead of Dokan's advertised allocation unit",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "FileInformation.AllocationInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (0x1000) instead of Dokan's advertised allocation unit (0x800)",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "FileInformation.FileNetworkOpenInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize instead of IFSTest's resident allocation expectation",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "FileInformation.StandardInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileStandardInformation instead of IFSTest's resident expectation",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        },
+        "FileInformation.StatInformationTest": {
+          "reason": "dokan3.sys does not implement FileStatInformation query by name on Windows Server 2019/2022 (returns STATUS_NOT_IMPLEMENTED; passes on Server 2025, absent on Server 2016)",
+          "expected_statuses": [
+            "C000001E"
+          ],
+          "os_min_build": 17763,
+          "os_max_build": 20348
+        },
+        "FileInformation.TimeStampTest": {
+          "reason": "TimeStampTest variant 00000002 checks ChangeTime behavior across SetReparsePoint, which Dokan does not implement",
+          "expected_statuses": [
+            "C000001C"
+          ]
+        },
+        "FileInformation.ZeroAllocationInformationTest": {
+          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize instead of IFSTest's resident expectation",
+          "expected_statuses": [
+            "C0000014"
+          ]
+        }
+      }
+    },
+    "mirror_drive": {
+      "extends": "mirror_volume_base",
+      "description": "mirror.exe mounted on a local drive letter (/l M /p)",
+      "xfails": {}
+    },
+    "mirror_junction": {
+      "extends": "mirror_base",
+      "description": "mirror.exe mounted on a directory junction (/l C:\\DokanMount /p)",
+      "xfails": {
+        "FileInformation.FileInformation": {
+          "reason": "IFSTest queries host volume C:\\ capabilities on a directory junction mount and attempts to create compressed \\comp.dat during FileInformation group setup, failing with NTSTATUS STATUS_INVALID_DEVICE_REQUEST (0xC0000010; IFSTest status C0000012 IFSTEST_TEST_SETUP_NTAPI_FAILURE)",
+          "expected_statuses": [
+            "C0000012"
+          ]
+        },
+        "VolumeInformation.AttributeInformationTest": {
+          "reason": "IFSTest compares Dokan mirror's FileFsAttributeInformation against the host NTFS volume C:\\ parameter block on a directory junction mount",
+          "expected_statuses": [
+            "C0000040"
+          ]
+        },
+        "VolumeInformation.DeviceInformationTest": {
+          "reason": "IFSTest compares Dokan mirror's FileFsDeviceInformation characteristics against the host NTFS volume C:\\ parameter block on a directory junction mount",
+          "expected_statuses": [
+            "C000003F"
+          ]
+        },
+        "VolumeInformation.SizeInformationTest": {
+          "reason": "IFSTest compares Dokan mirror's FileFsSizeInformation allocation units against the host NTFS volume C:\\ parameter block on a directory junction mount",
+          "expected_statuses": [
+            "C000003B"
+          ]
+        },
+        "VolumeInformation.VolumeInformationTest": {
+          "reason": "IFSTest compares Dokan mirror's FileFsVolumeInformation creation time against the host NTFS volume C:\\ parameter block on a directory junction mount",
+          "expected_statuses": [
+            "C0000037"
+          ]
+        }
+      }
+    },
+    "mirror_mntmgr": {
+      "extends": "mirror_volume_base",
+      "description": "mirror.exe mounted via Mount Manager (/l M /o /p)",
+      "xfails": {}
+    },
+    "mirror_removable": {
+      "extends": "mirror_volume_base",
+      "description": "mirror.exe mounted as a removable drive (/l M /m /p)",
+      "xfails": {}
+    },
+    "mirror_removable_mntmgr": {
+      "extends": "mirror_volume_base",
+      "description": "mirror.exe mounted as a removable drive via Mount Manager (/l M /o /m /p)",
+      "xfails": {}
+    }
+  }
+}

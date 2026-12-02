@@ -1,9 +1,51 @@
+# No param() block by design: PowerShell positional parameter binding and
+# parameter-prefix matching would otherwise steal ad-hoc ifstest.exe arguments
+# (such as -t, -g, /v, M:\). Runner options (-Baseline, -BaselineTarget, -Arch,
+# -JsonOut, -XpassPolicy, -FailurePolicy, -IfsTestArgs) are parsed explicitly
+# from $args via Split-IfsTestRunnerArgs.
+
 Set-StrictMode -Version 2
+
+. (Join-Path -Path $PSScriptRoot -ChildPath 'ifstest_baseline.ps1')
+
+try {
+    $runnerCfg = Split-IfsTestRunnerArgs -RawArgs $args
+} catch {
+    Write-Error "Invalid IFSTest runner arguments: $($_.Exception.Message)" -ErrorAction Continue
+    Exit 2
+}
+
+$Baseline = $runnerCfg.Baseline
+$BaselineTarget = $runnerCfg.BaselineTarget
+$Arch = $runnerCfg.Arch
+$JsonOut = $runnerCfg.JsonOut
+$XpassPolicy = $runnerCfg.XpassPolicy
+$FailurePolicy = $runnerCfg.FailurePolicy
+$useBaseline = $runnerCfg.UseBaseline
+$effectiveIfsArgs = @($runnerCfg.IfsTestArgs)
+
 #TODO: Get Path via some MSI-CmdLet or Registry instead of hardcoding it
 $os_version = [Version](Get-CimInstance Win32_OperatingSystem).Version
 if ($os_version -lt [Version]'10.0.10240') {
     throw "Unsupported Windows version: $os_version. Windows 10 (build 10240) or newer is required."
 }
+
+$resolvedBaseline = $null
+$effectiveArch = ''
+if ($useBaseline) {
+    try {
+        $effectiveArch = ConvertTo-IfsTestNormalizedArch -Arch $Arch
+        $resolvedBaseline = Resolve-IfsTestBaselineTarget `
+            -Path $Baseline `
+            -Target $BaselineTarget `
+            -OsBuild ([uint32]$os_version.Build) `
+            -Arch $effectiveArch
+    } catch {
+        Write-Error "Invalid IFSTest baseline configuration: $($_.Exception.Message)" -ErrorAction Continue
+        Exit 2
+    }
+}
+
 $hlk_path = "C:\Program Files (x86)\Windows Kits\10\Hardware Lab Kit"
 
 $nttest_path = "${hlk_path}\Tests\${env:PROCESSOR_ARCHITECTURE}\NTTEST"
@@ -13,75 +55,86 @@ if (!(Test-Path $ifstest_exe)) {
     throw "$ifstest_exe not found!"
 }
 
-#IFSTest does not return error for wrong param so we need to analyse stderr
-& $ifstest_exe $args 2>&1 | Tee-Object -Variable allOutput | ForEach-Object {
-    if ($_ -is [System.Management.Automation.ErrorRecord]) {
-        Write-Host $_.Exception.Message -ForegroundColor Red
-    }
-    else {
-        $_
-    }
-}
-$stderr = $allOutput | ?{ $_ -is [System.Management.Automation.ErrorRecord] }
-if ($stderr) {
-   Write-Error "IFSTest printed error"
-   Exit 1
-}
+$invocationMeta = Get-IfsTestInvocationMeta -IfsTestArgs $effectiveIfsArgs
+$rootPath = $invocationMeta.RootPath
+$isFilteredRun = $invocationMeta.IsFilteredRun
 
-if ($LASTEXITCODE -ne 0) {
-   Write-Error "Non-zero exit-code: $LASTEXITCODE"
-   Exit $LASTEXITCODE
-}
-
-function Find-IfsTestCreateProcFailure {
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param(
-        [AllowNull()]
-        [AllowEmptyCollection()]
-        $OutputLines
-    )
-
-    $guardedTests = @('SetOwnerSecurityTest', 'DirectoryTraverseTest')
-    $guarded = [ordered]@{}
-    $other = [ordered]@{}
-    $currentTest = $null
-
-    foreach ($item in $OutputLines) {
-        if ($item -isnot [string]) {
-            continue
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+$allOutput = @()
+$ifstestExitCode = 0
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    #IFSTest does not return error for wrong param so we need to analyse stderr
+    & $ifstest_exe @effectiveIfsArgs 2>&1 | Tee-Object -Variable allOutput | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            Write-Host $_.Exception.Message -ForegroundColor Red
         }
-        if ($item -match '^\s*\d*Test\s*:\s*(\S+)') {
-            $currentTest = $Matches[1]
-        } elseif ($item -match '^\s*(-{10,}|\+{3})') {
-            $currentTest = $null
-        } elseif ($item -match 'IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE') {
-            $testName = if ($null -ne $currentTest) { $currentTest } else { '<unknown>' }
-            $entry = "${testName}: $($item.Trim())"
-            $bucket = if ($null -eq $currentTest -or ($guardedTests -contains $testName)) { $guarded } else { $other }
-            if (-not $bucket.Contains($testName)) {
-                $bucket[$testName] = $entry
-            }
+        else {
+            $_
         }
     }
-
-    return @{
-        Guarded = @($guarded.Values)
-        Other   = @($other.Values)
-    }
+    $ifstestExitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
 }
+$stopwatch.Stop()
 
-# Regression guard: ifstest.exe exits 0 even when multi-process security tests
-# (CreateProcessWithLogonW) fail setup with C0000095 (e.g., Session 0 or broken
-# logon/account setup). Scoped to SetOwnerSecurityTest and DirectoryTraverseTest
-# (plus <unknown> to fail closed on output-format drift) so transient LockKeyTest
-# C0000095 flakes warn without failing the run.
-$createProcFailures = Find-IfsTestCreateProcFailure -OutputLines $allOutput
-if ($createProcFailures.Other.Count -gt 0) {
-    Write-Warning "Non-guarded IFSTest C0000095 occurrence(s) (not failing run): $($createProcFailures.Other -join '; ')"
-}
-if ($createProcFailures.Guarded.Count -gt 0) {
-    Write-Error "IFSTest CreateProcessWithLogonW regression detected ($($createProcFailures.Guarded -join '; '))."
+$stderr = @($allOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+if ($stderr.Count -gt 0) {
+    Write-Error 'IFSTest printed error' -ErrorAction Continue
     Exit 1
 }
 
+if ($ifstestExitCode -ne 0) {
+    Write-Error "Non-zero exit-code: $ifstestExitCode" -ErrorAction Continue
+    Exit $ifstestExitCode
+}
+
+if (-not $useBaseline) {
+    # Regression guard for ad-hoc runs without -Baseline: ifstest.exe exits 0 even
+    # when multi-process security tests (CreateProcessWithLogonW) fail setup with
+    # C0000095 (e.g., Session 0 or broken logon/account setup). Scoped to
+    # SetOwnerSecurityTest and DirectoryTraverseTest (plus <unknown> to fail closed
+    # on output-format drift) so transient LockKeyTest C0000095 flakes warn without
+    # failing the run.
+    $createProcFailures = Find-IfsTestCreateProcFailure -OutputLines $allOutput
+    if ($createProcFailures.Other.Count -gt 0) {
+        Write-Warning "Non-guarded IFSTest C0000095 occurrence(s) (not failing run): $($createProcFailures.Other -join '; ')"
+    }
+    if ($createProcFailures.Guarded.Count -gt 0) {
+        Write-Error "IFSTest CreateProcessWithLogonW regression detected ($($createProcFailures.Guarded -join '; '))." -ErrorAction Continue
+        Exit 1
+    }
+    Exit 0
+}
+
+$parsed = ConvertFrom-IfsTestOutput -OutputLines $allOutput
+$evaluation = Invoke-IfsTestEvaluation `
+    -ParsedOutput $parsed `
+    -ResolvedBaseline $resolvedBaseline `
+    -XpassPolicy $XpassPolicy `
+    -FailurePolicy $FailurePolicy `
+    -RootPath $rootPath `
+    -OsVersion $os_version.ToString() `
+    -OsBuild ([uint32]$os_version.Build) `
+    -Arch $effectiveArch `
+    -DurationMs $stopwatch.ElapsedMilliseconds `
+    -IsFilteredRun:$isFilteredRun
+
+Write-Output (Format-IfsTestScorecardTable -Evaluation $evaluation)
+
+if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
+    Write-IfsTestScorecardJson -Path $JsonOut -Evaluation $evaluation
+}
+
+foreach ($warning in @($evaluation.Warnings)) {
+    Write-Warning $warning
+}
+
+if ($evaluation.ExitCode -ne 0) {
+    Write-Error $evaluation.ErrorSummary -ErrorAction Continue
+    Exit $evaluation.ExitCode
+}
+
+Exit 0

@@ -1,0 +1,254 @@
+<!-- markdownlint-disable MD043 -->
+
+# HLK IFSTest Baseline Manifest Schema (`schema_version: 1`)
+
+This document describes the JSON schema, validation rules, evaluation semantics,
+and maintenance workflow for Windows Hardware Lab Kit (HLK) `ifstest.exe` xfail
+baseline manifests evaluated by [`scripts/ifstest_baseline.ps1`](../../../scripts/ifstest_baseline.ps1)
+and [`scripts/run_ifstest.ps1`](../../../scripts/run_ifstest.ps1).
+
+## Purpose
+
+An IFSTest baseline manifest tracks **known, expected HLK IFSTest failures** per
+filesystem implementation and mount mode (for example, `memfs_drive`,
+`mirror_drive`, or `mirror_junction`) so CI detects regressions immediately and
+tracks pass/fail progress across Windows Server versions and architectures.
+
+Key principles:
+
+- **Baselined tests still execute on every run.** Known failures run normally
+  and classify as `XFAIL` (exit `0`), so hangs, crashes, or regressions in any
+  other test still fail CI.
+- **Fixes and stale entries surface immediately as exit `3`.** When a
+  deterministic baselined test starts passing (`XPASS`), or when an active
+  baseline entry does not appear in an unfiltered run (`unobserved_xfails`,
+  such as a resolved group-level setup failure or a skipped group),
+  `run_ifstest.ps1` exits with code `3` (under the default `-XpassPolicy fail`)
+  so stale entries and silent group skips are caught promptly.
+- **Failure-mode drift is caught via `expected_statuses`.** When an entry pins
+  `expected_statuses`, any observed non-`00000000` status code outside that list
+  classifies as an unexpected `FAIL` (exit `1`) rather than `XFAIL`.
+- **Session / process setup regressions and truncation are never masked.**
+  `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
+  `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>` always
+  classifies as an unmaskable `FAIL` (exit `1`), even if listed in a baseline or
+  run with `-FailurePolicy warn`. Zero parsed tests, malformed records, or any
+  test group that terminates without `40000006` (`IFSTEST_INFO_END_OF_GROUP`)
+  or a group-level setup failure record always fail with exit code `2`.
+- **Group-setup failures are never dropped as trailers.** Only records with
+  status `40000006` (`IFSTEST_INFO_END_OF_GROUP`) are treated as group trailers.
+  Group-level failures where `Test == Group` (such as
+  `FileInformation.FileInformation` with `C0000012`) are evaluated as normal
+  test records.
+- **Cleanup warnings are tracked separately.** Empty-name `IfsTestRtl` records
+  with status `4000000C` (`IFSTEST_INFO_PROBLEM_IN_CLEANUP`) are captured in
+  `cleanup_warnings` rather than failing or masking individual test outcomes.
+- **Exact canonical test IDs only.** Every test ID must match
+  `<Group>.<TestName>` (`^[A-Za-z0-9_]+\.[A-Za-z0-9_]+$`). Wildcards (`*`, `?`)
+  and whitespace are rejected.
+
+## Top-Level Schema
+
+```json
+{
+  "schema_version": 1,
+  "description": "Human-readable description of this baseline file",
+  "targets": {
+    "<target_name>": { ... }
+  }
+}
+```
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `schema_version` | integer | Yes | Must be `1`. |
+| `description` | string | No | Optional summary of the manifest. |
+| `targets` | object | Yes | Non-empty map of `<target_name>` to target definitions. |
+
+Runtime manifest loading rejects UTF-8 BOMs, invalid JSON, unknown schema
+fields, invalid types, and inheritance cycles with exit code `2`. Strict RFC
+8259 syntax and canonical formatting for committed manifests (no duplicate
+object keys, no comments or trailing commas, LF line endings, trailing newline,
+canonical key ordering, and lexicographically sorted `xfails`) are enforced in
+CI by `scripts/ci/test_ci_scripts.sh`.
+
+## Target Object Schema
+
+```json
+{
+  "abstract": false,
+  "extends": "mirror_base",
+  "extends_file": "dokan_mirror.json",
+  "description": "Optional target description",
+  "xfails": {
+    "GroupName.TestName": { ... }
+  },
+  "remove_xfails": [
+    "GroupName.InheritedTestPassingOnThisTarget"
+  ]
+}
+```
+
+<!-- markdownlint-disable MD013 -->
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `abstract` | boolean | No | Default `false`. Abstract targets serve as reusable bases and cannot be selected directly via `-BaselineTarget`. |
+| `extends` | string | No | Name of a parent target to inherit `xfails` from. Multi-level inheritance is supported; cycles fail with exit `2`. |
+| `extends_file` | string | No | Relative (or absolute) path to another manifest file containing the parent named by `extends`. Requires `extends`. |
+| `description` | string | No | Optional human-readable description of the mount/target mode. |
+| `xfails` | object | No | Map of exact canonical HLK IFSTest IDs (`Group.TestName`) to xfail entry objects. Child entries override parent entries with the same ID. |
+| `remove_xfails` | array of strings | No | Exact test IDs inherited from the parent that pass on this child target. Requires `extends`, every ID must exist in the resolved parent, and an ID cannot appear in both `remove_xfails` and `xfails` of the same target. |
+
+<!-- markdownlint-enable MD013 -->
+
+If `-BaselineTarget` is omitted, `run_ifstest.ps1` automatically selects the
+sole non-abstract target in the manifest (or exits `2` if zero or multiple
+concrete targets exist).
+
+## Xfail Entry Schema
+
+```json
+{
+  "reason": "Root cause explanation grounded in WDK/NTFS/HLK behavior",
+  "expected_statuses": ["C0000014"],
+  "os_min_build": 17763,
+  "os_max_build": 20348,
+  "arch": ["x64", "x86"],
+  "allow_xpass": false
+}
+```
+
+<!-- markdownlint-disable MD013 -->
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `reason` | string | Yes | Non-empty explanation of why the test fails on this target. |
+| `expected_statuses` | array of strings | No | Optional non-empty list of unique 8-digit uppercase hex HLK IFSTest `Status` field codes (`^[0-9A-F]{8}$`, excluding `00000000` and `40000006`). These are IFSTest `Status` codes—**not** `LastNtStatus` or `ExpectedNtStatus` NTSTATUS values, even though both use `C000xxxx` hex codes. When present, every observed non-`00000000` status across all blocks of the test must be in this list; otherwise the test classifies as `FAIL` (`status_mismatch: true`). |
+| `os_min_build` | uint32 | No | Entry applies only when the host Windows build is `>= os_min_build`. |
+| `os_max_build` | uint32 | No | Entry applies only when the host Windows build is `<= os_max_build`. Must satisfy `os_min_build <= os_max_build` when both are set. |
+| `arch` | array of strings | No | Non-empty list of unique values in `{"x64", "x86", "arm64"}`. Entry applies only when the tested sample architecture (`-Arch`) is in this list (omitted = matches all architectures). |
+| `allow_xpass` | boolean | No | Default `false`. Escape hatch for known intermittent/racy tests: a pass classifies as `XPASS_ALLOWED` (exit `0`) rather than `XPASS` (exit `3`). |
+
+<!-- markdownlint-enable MD013 -->
+
+## Evaluation Outcomes and Exit Codes
+
+For each parsed test (`Group.TestName`, aggregating multiple blocks/variants):
+
+- `PASS`: all blocks returned `00000000` (`IFSTEST_SUCCESS`) and no active xfail
+  entry applies.
+- `XFAIL`: one or more blocks returned a non-`00000000` status, an active xfail
+  entry applies, the failure is not unmaskable, and every observed failure
+  status matches `expected_statuses` (if specified).
+- `XPASS`: all blocks returned `00000000` while an active xfail entry with
+  `allow_xpass: false` applies.
+- `XPASS_ALLOWED`: all blocks returned `00000000` while an active xfail entry
+  with `allow_xpass: true` applies.
+- `FAIL`: any unbaselined failure, any status-code mismatch against
+  `expected_statuses`, or any unmaskable `C0000095` failure on
+  `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>`.
+
+Exit code summary:
+
+| Exit Code | Meaning | Downgraded by `-FailurePolicy warn`? |
+| :---: | :--- | :---: |
+| `0` | All tests passed or matched expected xfails (or only `XPASS_ALLOWED` / `-XpassPolicy warn` / filtered-run unobserved entries). | N/A |
+| `1` | Unmaskable `C0000095` failure, or unexpected `FAIL` / status mismatch. | Unmaskable `C0000095`: **No**. Normal `FAIL`: Yes (warns, exits `0`). |
+| `2` | Invalid manifest/arguments, zero parsed tests, truncated group, or malformed record. | **No**. |
+| `3` | Disallowed `XPASS` or unobserved active baseline entry (on unfiltered runs) under `-XpassPolicy fail`. | Yes (warns, exits `0`). |
+
+Evaluation precedence order (highest to lowest):
+
+1. Unmaskable `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
+   `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>` -> exit `1`
+   (never downgraded).
+2. Zero parsed tests, truncated group missing `40000006`, or malformed record
+   -> exit `2` (never downgraded).
+3. Unexpected `FAIL` or `expected_statuses` mismatch -> exit `1` (or exit `0`
+   with warning under `-FailurePolicy warn`).
+4. Disallowed `XPASS`, or unobserved active baseline entry on an unfiltered run
+   (no `+t`/`+g` inclusion switch) -> exit `3` under `-XpassPolicy fail` (or
+   exit `0` with warning under `-XpassPolicy warn` or `-FailurePolicy warn`).
+5. Otherwise -> exit `0`.
+
+Non-zero `ifstest.exe` exit codes and stderr output always fail immediately
+before baseline evaluation, regardless of `-FailurePolicy`.
+
+Active baseline entries that do not appear in the run output are always listed
+under `unobserved_xfails` in the console scorecard, warnings, and JSON report.
+On unfiltered runs (such as CI), unobserved active entries fail with exit code
+`3` under `-XpassPolicy fail` so fixed group-level failures (like
+`FileInformation.FileInformation`), silently skipped groups, or renamed HLK
+tests are caught immediately. On ad-hoc inclusion-filtered runs (`+t` or `+g`),
+unobserved entries warn without failing the run.
+
+## Governance for `allow_xpass`
+
+Because `allow_xpass: true` suppresses automatic CI `XPASS` (exit `3`)
+notifications when an intermittent test passes:
+
+- **Pin `expected_statuses` on every `allow_xpass: true` entry.** For example,
+  `FileLocking.LockKeyTest` pins `["C0000095"]` so transient
+  `CreateProcessWithLogonW` flakes do not break CI while real byte-range lock
+  regressions (`C000001E`, etc.) still fail immediately.
+- **Manually prune entries after fixing the underlying race.** Contributors
+  fixing an intermittent failure should remove the entry from the baseline JSON
+  and verify clean passes across the Windows Server matrix.
+
+## Maintenance Guidelines
+
+1. **Keep abstract bases clean.** Place only failures shared across every child
+   mount mode in an abstract base (for example, `mirror_base` for all mirror
+   modes and `mirror_volume_base` for drive-letter mirror modes excluding
+   `mirror_junction`).
+2. **Never baseline tests excluded by `-t` or `-g`.** Tests or groups excluded
+   in `samples/memfs_test.ps1` or `samples/mirror_test.ps1` must not appear in
+   concrete targets (enforced by `scripts/ci/test_ci_scripts.sh`).
+3. **Deterministic JSON formatting.** Use 2-space indentation, lexicographically
+   sorted keys inside `xfails`, fixed entry key order (`reason`,
+   `expected_statuses`, `os_min_build`, `os_max_build`, `arch`, `allow_xpass`),
+   LF line endings, and a single trailing newline without a UTF-8 BOM.
+4. **Running locally:**
+
+   ```powershell
+   .\samples\memfs_test.ps1 `
+     -ResultsDir ".\fstest-results" `
+     -IfsTestFailurePolicy enforce `
+     -IfsTestXpassPolicy fail
+
+   .\samples\mirror_test.ps1 `
+     -ConfigNames @('drive', 'dirJunction') `
+     -ResultsDir ".\fstest-results"
+   ```
+
+   To validate baseline manifests and CI helpers without booting a Windows VM:
+
+   ```sh
+   ./scripts/ci/test_ci_scripts.sh
+   ```
+
+5. **External overlays:** Out-of-tree filesystems can inherit from an upstream
+   target using `extends_file`:
+
+   ```json
+   {
+     "schema_version": 1,
+     "description": "Custom filesystem IFSTest overlay",
+     "targets": {
+       "custom_drive": {
+         "extends_file": "dokan_memfs.json",
+         "extends": "memfs_drive",
+         "remove_xfails": [
+           "FileInformation.TimeStampTest"
+         ],
+         "xfails": {
+           "Security.SetSaclSecurityTest": {
+             "reason": "SACL storage not implemented on custom backend",
+             "expected_statuses": ["C000001E"]
+           }
+         }
+       }
+     }
+   }
+   ```

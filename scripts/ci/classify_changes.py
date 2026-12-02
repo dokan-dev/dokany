@@ -70,7 +70,9 @@ def _is_shared_non_code(path: str) -> bool:
     return True
   if p.startswith('documentations/') or p.startswith('.github/ISSUE_TEMPLATE/'):
     return True
-  if p.startswith('tests/fstest/') and lower.endswith('.md'):
+  if (
+      p.startswith('tests/fstest/') or p.startswith('tests/ifstest/')
+  ) and lower.endswith('.md'):
     return True
   return p in SHARED_NON_CODE_FILES
 
@@ -86,6 +88,7 @@ def _is_sonar_ignored(path: str) -> bool:
     return True
   if (
       p.startswith('tests/fstest/')
+      or p.startswith('tests/ifstest/')
       or p.startswith('scripts/ci/')
       or p.startswith('.github/actions/setup-qemu-kvm/')
   ):
