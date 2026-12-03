@@ -987,11 +987,14 @@ TEST_F(CreateOpenTest, NtSupersedeOnReadOnlyFileSemantics) {
   }
 }
 
-// Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE combined with
-// FILE_DELETE_ON_CLOSE against an existing FILE_ATTRIBUTE_READONLY file is
-// evaluated against the pre-existing file: non-write opens fail
-// STATUS_CANNOT_DELETE and data-write opens fail STATUS_ACCESS_DENIED, leaving
-// the file and its attributes intact.
+// Spec: [MS-FSA] 2.1.5.1.1, 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE and
+// FILE_OVERWRITE* combined with FILE_DELETE_ON_CLOSE against an existing
+// FILE_ATTRIBUTE_READONLY file evaluate data-write access and protected
+// HIDDEN/SYSTEM attributes (STATUS_ACCESS_DENIED) ahead of
+// STATUS_CANNOT_DELETE while leaving the file intact; on an existing writable
+// file they succeed even when requesting FILE_ATTRIBUTE_READONLY and delete on
+// close, whereas creating an absent file with FILE_DELETE_ON_CLOSE and
+// FILE_ATTRIBUTE_READONLY fails STATUS_CANNOT_DELETE without leaving an orphan.
 TEST_F(CreateOpenTest, NtSupersedeDeleteOnCloseOnReadOnlyFileFails) {
   constexpr ULONG kSyncDoc = nt::kFileNonDirectoryFile |
                              nt::kFileSynchronousIoNonalert |
@@ -1007,26 +1010,30 @@ TEST_F(CreateOpenTest, NtSupersedeDeleteOnCloseOnReadOnlyFileFails) {
     const char *label;
     ACCESS_MASK access;
     ULONG req_attrs;
+    ULONG disposition;
     NTSTATUS expected_status;
   };
   constexpr DocCase kCases[] = {
-      {"DELETE|SYNCHRONIZE, NORMAL", DELETE | SYNCHRONIZE,
-       FILE_ATTRIBUTE_NORMAL, STATUS_CANNOT_DELETE},
-      {"DELETE|SYNCHRONIZE, READONLY", DELETE | SYNCHRONIZE,
-       FILE_ATTRIBUTE_READONLY, STATUS_CANNOT_DELETE},
-      {"DELETE|FILE_WRITE_DATA|SYNCHRONIZE, NORMAL",
+      {"SUPERSEDE DELETE|SYNCHRONIZE, NORMAL", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_NORMAL, nt::kFileSupersede, STATUS_CANNOT_DELETE},
+      {"SUPERSEDE DELETE|SYNCHRONIZE, READONLY", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_READONLY, nt::kFileSupersede, STATUS_CANNOT_DELETE},
+      {"SUPERSEDE DELETE|FILE_WRITE_DATA|SYNCHRONIZE, NORMAL",
        DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
-       STATUS_ACCESS_DENIED},
-      {"DELETE|FILE_WRITE_DATA|SYNCHRONIZE, READONLY",
+       nt::kFileSupersede, STATUS_ACCESS_DENIED},
+      {"SUPERSEDE DELETE|FILE_WRITE_DATA|SYNCHRONIZE, READONLY",
        DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY,
-       STATUS_ACCESS_DENIED},
+       nt::kFileSupersede, STATUS_ACCESS_DENIED},
+      {"OVERWRITE DELETE|SYNCHRONIZE, READONLY", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_READONLY, nt::kFileOverwrite, STATUS_ACCESS_DENIED},
+      {"OVERWRITE_IF DELETE|SYNCHRONIZE, READONLY", DELETE | SYNCHRONIZE,
+       FILE_ATTRIBUTE_READONLY, nt::kFileOverwriteIf, STATUS_ACCESS_DENIED},
   };
 
   for (const auto &c : kCases) {
     SCOPED_TRACE(c.label);
-    auto res =
-        core::NtCreateFilePath(nt_path, c.access, c.req_attrs, core::kShareAll,
-                               nt::kFileSupersede, kSyncDoc);
+    auto res = core::NtCreateFilePath(nt_path, c.access, c.req_attrs,
+                                      core::kShareAll, c.disposition, kSyncDoc);
     EXPECT_NT_STATUS(res.status, c.expected_status);
     if (res) {
       res.value->reset();
@@ -1050,20 +1057,85 @@ TEST_F(CreateOpenTest, NtSupersedeDeleteOnCloseOnReadOnlyFileFails) {
   EXPECT_TRUE(CheckPolicyAttributes(
       path, DWORD{FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN}));
 
-  // Positive control: once READONLY is cleared, FILE_SUPERSEDE with
-  // FILE_DELETE_ON_CLOSE succeeds even when requesting FILE_ATTRIBUTE_READONLY,
-  // truncating the file, applying ARCHIVE | READONLY, and deleting it on close.
+  // Positive control: once READONLY is cleared, FILE_SUPERSEDE, FILE_OVERWRITE,
+  // and FILE_OVERWRITE_IF with FILE_DELETE_ON_CLOSE succeed even when
+  // requesting FILE_ATTRIBUTE_READONLY, truncating the file, applying
+  // ARCHIVE | READONLY, and deleting it on close.
   ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
-  auto sup_doc = core::NtCreateFilePath(
-      nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY, core::kShareAll,
-      nt::kFileSupersede, kSyncDoc);
-  ASSERT_NT_STATUS(sup_doc.status, STATUS_SUCCESS);
-  EXPECT_EQ(sup_doc.information, nt::kFileSuperseded);
-  EXPECT_TRUE(CheckFileSize(path, 0));
-  EXPECT_TRUE(CheckPolicyAttributes(
-      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY}));
-  sup_doc.value->reset();
-  EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  struct WritableDocCase {
+    const char *label;
+    ACCESS_MASK access;
+    ULONG disposition;
+    ULONG_PTR expected_info;
+  };
+  constexpr WritableDocCase kWritableCases[] = {
+      {"FILE_SUPERSEDE", DELETE | SYNCHRONIZE, nt::kFileSupersede,
+       nt::kFileSuperseded},
+      {"FILE_OVERWRITE", DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+       nt::kFileOverwrite, nt::kFileOverwritten},
+      {"FILE_OVERWRITE_IF", DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+       nt::kFileOverwriteIf, nt::kFileOverwritten},
+  };
+  for (const auto &c : kWritableCases) {
+    SCOPED_TRACE(c.label);
+    ASSERT_WIN32_OK(core::WriteFileContents(path, "writable_doc_payload"));
+    ASSERT_WIN32_TRUE(
+        ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+    auto res =
+        core::NtCreateFilePath(nt_path, c.access, FILE_ATTRIBUTE_READONLY,
+                               core::kShareAll, c.disposition, kSyncDoc);
+    ASSERT_NT_STATUS(res.status, STATUS_SUCCESS);
+    EXPECT_EQ(res.information, c.expected_info);
+    EXPECT_TRUE(CheckFileSize(path, 0));
+    EXPECT_TRUE(CheckPolicyAttributes(
+        path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY}));
+    res.value->reset();
+    EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  }
+
+  // Existing writable target with FILE_OPEN_IF | FILE_DELETE_ON_CLOSE and
+  // FILE_ATTRIBUTE_READONLY opens untouched and deletes on close.
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "writable_open_if"));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+  {
+    auto open_if_doc = core::NtCreateFilePath(
+        nt_path, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_READONLY, core::kShareAll,
+        nt::kFileOpenIf, kSyncDoc);
+    ASSERT_NT_STATUS(open_if_doc.status, STATUS_SUCCESS);
+    EXPECT_EQ(open_if_doc.information, nt::kFileOpened);
+    EXPECT_TRUE(helpers::CheckFileContents(path, "writable_open_if"));
+    EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_NORMAL}));
+    open_if_doc.value->reset();
+    EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  }
+
+  // Absent-target control: creating a new file with FILE_DELETE_ON_CLOSE and
+  // FILE_ATTRIBUTE_READONLY fails STATUS_CANNOT_DELETE without leaving an
+  // orphan (and FILE_OVERWRITE fails STATUS_OBJECT_NAME_NOT_FOUND).
+  struct AbsentDocCase {
+    const char *label;
+    ULONG disposition;
+    NTSTATUS expected_status;
+  };
+  constexpr AbsentDocCase kAbsentCases[] = {
+      {"absent FILE_CREATE", nt::kFileCreate, STATUS_CANNOT_DELETE},
+      {"absent FILE_OPEN_IF", nt::kFileOpenIf, STATUS_CANNOT_DELETE},
+      {"absent FILE_OVERWRITE_IF", nt::kFileOverwriteIf, STATUS_CANNOT_DELETE},
+      {"absent FILE_SUPERSEDE", nt::kFileSupersede, STATUS_CANNOT_DELETE},
+      {"absent FILE_OVERWRITE", nt::kFileOverwrite,
+       STATUS_OBJECT_NAME_NOT_FOUND},
+  };
+  for (const auto &c : kAbsentCases) {
+    SCOPED_TRACE(c.label);
+    auto res = core::NtCreateFilePath(
+        nt_path, DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_READONLY, core::kShareAll, c.disposition, kSyncDoc);
+    EXPECT_NT_STATUS(res.status, c.expected_status);
+    if (res) {
+      res.value->reset();
+    }
+    EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  }
 }
 
 // Spec: Win32 CreateFileW / [MS-FSA] 2.1.5.1 -- file-creating dispositions

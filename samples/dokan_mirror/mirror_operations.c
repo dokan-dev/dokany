@@ -149,13 +149,31 @@ static BOOL MirrorDetermineIsDirectory(_In_ HANDLE Handle,
   return DokanFileInfo->IsDirectory != 0;
 }
 
+// Matches the mount root L"\\" and its default directory index aliases
+// (NTFS opens a directory's default $I30 index via ::$INDEX_ALLOCATION or
+// :$I30:$INDEX_ALLOCATION; dokan3.sys omits the leading '\\' when opened
+// relative to a root directory handle). Named $DATA streams on the root
+// (e.g. L"\\:ads" or L":ads") do not match and remain deletable.
+static BOOL MirrorIsMountRootPath(_In_ LPCWSTR FileName) {
+  if (wcscmp(FileName, L"\\") == 0) {
+    return TRUE;
+  }
+  LPCWSTR stream = (FileName[0] == L'\\') ? (FileName + 1) : FileName;
+  return _wcsicmp(stream, L"::$INDEX_ALLOCATION") == 0 ||
+         _wcsicmp(stream, L":$I30:$INDEX_ALLOCATION") == 0;
+}
+
 // Dokan contract (ZwCreateFile):
 // - Populate DokanFileInfo->IsDirectory and DokanFileInfo->Context on success.
 // - For FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE, return
 //   STATUS_OBJECT_NAME_COLLISION (NOT STATUS_SUCCESS) when an existing object
 //   was opened/overwritten so Dokan reports FILE_OPENED / FILE_OVERWRITTEN /
 //   FILE_SUPERSEDED (and Win32 GetLastError() == ERROR_ALREADY_EXISTS).
-// - Enforce FILE_DELETE_ON_CLOSE against read-only objects and the volume root.
+// - Guard the mount root L"\\" (and its $INDEX_ALLOCATION aliases) against
+//   FILE_DELETE_ON_CLOSE upfront and forward FILE_DELETE_ON_CLOSE directly to
+//   backing NTFS so NTFS enforces read-only, overwrite, supersede, and
+//   zero-orphan creation rules atomically and deletes when MirrorCleanup closes
+//   ctx->Handle.
 static NTSTATUS DOKAN_CALLBACK
 MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
                  ACCESS_MASK DesiredAccess, ULONG FileAttributes,
@@ -178,33 +196,10 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   MirrorLogCreateFlags(ShareAccess, DesiredAccess, FileAttributes,
                        CreateDisposition, CreateOptions);
 
-  BOOL deleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0;
-  if (deleteOnClose && wcscmp(FileName, L"\\") == 0) {
+  if ((CreateOptions & FILE_DELETE_ON_CLOSE) != 0 &&
+      MirrorIsMountRootPath(FileName)) {
     MirrorFreeNtPath(&ntPath);
     return STATUS_CANNOT_DELETE;
-  }
-
-  // Pre-reject FILE_DELETE_ON_CLOSE + FILE_ATTRIBUTE_READONLY for dispositions
-  // that always create or overwrite/truncate, preventing orphan read-only
-  // creates or destructive truncation before rejection. For FILE_OPEN_IF,
-  // downgrade the backing disposition to FILE_OPEN so an existing writable
-  // target succeeds while a missing path fails atomically with
-  // STATUS_CANNOT_DELETE without creating an orphan file on disk.
-  if (deleteOnClose && (FileAttributes & FILE_ATTRIBUTE_READONLY) != 0 &&
-      (CreateDisposition == FILE_CREATE ||
-       CreateDisposition == FILE_OVERWRITE ||
-       CreateDisposition == FILE_OVERWRITE_IF ||
-       CreateDisposition == FILE_SUPERSEDE)) {
-    MirrorFreeNtPath(&ntPath);
-    return STATUS_CANNOT_DELETE;
-  }
-
-  ULONG backingDisposition = CreateDisposition;
-  BOOL downgradedOpenIfReadOnly = FALSE;
-  if (deleteOnClose && CreateDisposition == FILE_OPEN_IF &&
-      (FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
-    backingDisposition = FILE_OPEN;
-    downgradedOpenIfReadOnly = TRUE;
   }
 
   PSECURITY_DESCRIPTOR sd = NULL;
@@ -215,13 +210,16 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   InitializeObjectAttributes(&oa, &ntPath.Us, MirrorGetObjectAttributesFlags(),
                              NULL, sd);
 
-  // Strip kernel-only oplock flags and defer FILE_DELETE_ON_CLOSE to
-  // MirrorCleanup so closing the backing handle aligns with Dokan's
-  // delete-pending lifecycle.
+  // Strip kernel-only oplock flags (dokan3.sys owns oplocks on the virtual
+  // FCB), but forward FILE_DELETE_ON_CLOSE directly to backing NTFS so
+  // [MS-FSA] 2.1.5.1.2 / 2.1.5.1.2.1 read-only, overwrite, supersede, and
+  // absent-create checks run atomically under NTFS's lock without TOCTOU,
+  // orphan files, or premature truncation, and deletion triggers on NtClose in
+  // MirrorCleanup.
   ULONG backingOptions = CreateOptions & FILE_VALID_OPTION_FLAGS;
   backingOptions &=
       ~(ULONG)(FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_REQUIRING_OPLOCK |
-               FILE_RESERVE_OPFILTER | FILE_DELETE_ON_CLOSE);
+               FILE_RESERVE_OPFILTER);
 
   if ((DesiredAccess & SYNCHRONIZE) != 0 &&
       (backingOptions & FILE_SYNCHRONOUS_IO_ALERT) == 0) {
@@ -242,7 +240,7 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   }
 
   HANDLE openerToken = INVALID_HANDLE_VALUE;
-  HANDLE handle = INVALID_HANDLE_VALUE;
+  PMIRROR_HANDLE_CONTEXT ctx = NULL;
   if (g_ImpersonateCallerUser) {
     openerToken = DokanOpenRequestorToken(DokanFileInfo);
     if (!MirrorIsValidHandle(openerToken)) {
@@ -253,14 +251,21 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
     }
   }
 
+  // Allocate MIRROR_HANDLE_CONTEXT before opening the backing handle so no
+  // post-open failure path can close an opened FILE_DELETE_ON_CLOSE handle
+  // (which would delete an existing backing file on OOM) or orphan a new file.
+  ctx = (PMIRROR_HANDLE_CONTEXT)malloc(sizeof(MIRROR_HANDLE_CONTEXT));
+  if (ctx == NULL) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    goto fail;
+  }
+
+  HANDLE handle = INVALID_HANDLE_VALUE;
   IO_STATUS_BLOCK iosb;
   status = MirrorCreateBackingHandle(
-      &oa, backingAccess, FileAttributes, ShareAccess, backingDisposition,
+      &oa, backingAccess, FileAttributes, ShareAccess, CreateDisposition,
       backingOptions, openerToken, &handle, &iosb);
   if (!NT_SUCCESS(status)) {
-    if (downgradedOpenIfReadOnly && status == STATUS_OBJECT_NAME_NOT_FOUND) {
-      status = STATUS_CANNOT_DELETE;
-    }
     MirrorDbgPrint(L"\tNtCreateFile error = 0x%08lx\n\n",
                    (unsigned long)status);
     goto fail;
@@ -268,8 +273,8 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
 
   // Capture backing volume serial + 128-bit file ID and actual NTFS-granted
   // rights immediately on the opened handle so PagingIo write/EOF-clamp
-  // verification, execute-only SEC_IMAGE backup reads, and FILE_DELETE_ON_CLOSE
-  // checks use real NTFS identity and grants.
+  // verification and execute-only SEC_IMAGE backup reads use real NTFS
+  // identity and grants.
   MIRROR_NT_FILE_ID_INFORMATION fileIdentity;
   BOOL hasFileIdentity =
       NT_SUCCESS(MirrorQueryFileIdentity(handle, &fileIdentity));
@@ -277,44 +282,8 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   BOOL hasGrantedAccess =
       NT_SUCCESS(MirrorQueryGrantedAccess(handle, &grantedAccess));
 
-  // Reject FILE_DELETE_ON_CLOSE when opening a pre-existing read-only object
-  // (closing the handle untouched without modifying its disposition). Fail
-  // closed if attributes cannot be verified so a READONLY file can never slip
-  // into MirrorCleanup's FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE path.
-  if (deleteOnClose && iosb.Information != FILE_CREATED) {
-    MIRROR_NT_FILE_BASIC_INFORMATION basicInfo;
-    NTSTATUS attrStatus = MirrorQueryBasicInfoVerified(
-        handle, FileName, openerToken, backingOptions,
-        hasFileIdentity ? &fileIdentity : NULL, &basicInfo);
-    if (!NT_SUCCESS(attrStatus) ||
-        (basicInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
-      MirrorDbgPrint(
-          L"\tRejecting FILE_DELETE_ON_CLOSE (attrStatus=0x%08lx, "
-          L"attrs=0x%lx)\n\n",
-          (unsigned long)attrStatus, basicInfo.FileAttributes);
-      status = STATUS_CANNOT_DELETE;
-      goto fail;
-    }
-  }
-
   BOOL isDirectory = MirrorDetermineIsDirectory(handle, FileName, openerToken,
                                                 CreateOptions, DokanFileInfo);
-
-  PMIRROR_HANDLE_CONTEXT ctx =
-      (PMIRROR_HANDLE_CONTEXT)malloc(sizeof(MIRROR_HANDLE_CONTEXT));
-  if (ctx == NULL) {
-    if (iosb.Information == FILE_CREATED) {
-      NTSTATUS dispStatus = MirrorSetDispositionOnHandle(
-          handle,
-          FILE_DISPOSITION_DELETE | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE);
-      if (!NT_SUCCESS(dispStatus)) {
-        MirrorDbgPrint(L"\tOOM create rollback disposition status = 0x%08lx\n",
-                       (unsigned long)dispStatus);
-      }
-    }
-    status = STATUS_INSUFFICIENT_RESOURCES;
-    goto fail;
-  }
 
   ZeroMemory(ctx, sizeof(*ctx));
   InitializeSRWLock(&ctx->HandleLock);
@@ -333,7 +302,6 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
                        (DesiredAccess & (FILE_READ_DATA | GENERIC_READ |
                                          GENERIC_ALL | MAXIMUM_ALLOWED)) == 0;
   }
-  ctx->DeleteOnClose = deleteOnClose;
 
   DokanFileInfo->IsDirectory = (UCHAR)(isDirectory != FALSE);
   DokanFileInfo->Context = (ULONG64)(ULONG_PTR)ctx;
@@ -354,8 +322,8 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   return status;
 
 fail:
-  if (MirrorIsValidHandle(handle)) {
-    NtClose(handle);
+  if (ctx != NULL) {
+    free(ctx);
   }
   if (MirrorIsValidHandle(openerToken)) {
     CloseHandle(openerToken);
@@ -367,9 +335,11 @@ fail:
 // Dokan contract (Cleanup - IRP_MJ_CLEANUP):
 // Invoked when the last user-mode handle for a FileObject closes. Release
 // backing share locks synchronously here (closing ctx->Handle under exclusive
-// HandleLock), and apply deferred FILE_DELETE_ON_CLOSE before closing, but keep
-// DokanFileInfo->Context and ctx->OpenerToken alive until CloseFile because
-// memory-mapped sections can still issue PagingIo after Cleanup.
+// HandleLock), which also lets backing NTFS execute FILE_DELETE_ON_CLOSE
+// atomically (multi-handle delete-pending, post-open READONLY files, and
+// non-empty directory preservation), while keeping DokanFileInfo->Context and
+// ctx->OpenerToken alive until CloseFile because memory-mapped sections can
+// still issue PagingIo after Cleanup.
 static void DOKAN_CALLBACK MirrorCleanup(LPCWSTR FileName,
                                          PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
@@ -378,26 +348,12 @@ static void DOKAN_CALLBACK MirrorCleanup(LPCWSTR FileName,
     return;
   }
 
-  MirrorDbgPrint(L"Cleanup: %ls (DeletePending=%u, DeleteOnClose=%u)\n\n",
-                 FileName, (unsigned)DokanFileInfo->DeletePending,
-                 (unsigned)ctx->DeleteOnClose);
+  MirrorDbgPrint(L"Cleanup: %ls (DeletePending=%u)\n\n", FileName,
+                 (unsigned)DokanFileInfo->DeletePending);
 
   AcquireSRWLockExclusive(&ctx->HandleLock);
   HANDLE handle = ctx->Handle;
   if (MirrorIsValidHandle(handle)) {
-    if (ctx->DeleteOnClose && wcscmp(FileName, L"\\") != 0) {
-      // Transfer FILE_DELETE_ON_CLOSE to backing NTFS before closing so
-      // multi-handle delete-pending, post-open READONLY files, and atomic
-      // non-empty directory rejection are enforced by NTFS.
-      NTSTATUS dispStatus = MirrorSetDispositionOnHandle(
-          handle,
-          FILE_DISPOSITION_DELETE | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE);
-      if (!NT_SUCCESS(dispStatus)) {
-        MirrorDbgPrint(
-            L"\tCleanup DeleteOnClose disposition status = 0x%08lx\n",
-            (unsigned long)dispStatus);
-      }
-    }
     ctx->Handle = INVALID_HANDLE_VALUE;
     NtClose(handle);
   }
@@ -1028,10 +984,10 @@ static NTSTATUS DOKAN_CALLBACK MirrorFindFiles(LPCWSTR FileName,
 
 // Dokan contract (SetFileDisposition):
 // Unified file + directory delete disposition callback. Never allow marking
-// the mounted root directory L"\\" for deletion (probe emptiness read-only on
-// a transient handle to report STATUS_DIRECTORY_NOT_EMPTY vs
-// STATUS_CANNOT_DELETE without perturbing caller directory cursors or marking
-// the backing root delete-pending).
+// the mounted root directory L"\\" (or its $INDEX_ALLOCATION aliases) for
+// deletion (probe emptiness read-only on a transient handle to report
+// STATUS_DIRECTORY_NOT_EMPTY vs STATUS_CANNOT_DELETE without perturbing caller
+// directory cursors or marking the backing root delete-pending).
 static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
     LPCWSTR FileName, ULONG DispositionFlags, PDOKAN_FILE_INFO DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
@@ -1049,7 +1005,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
   ULONG flags = DispositionFlags & (FILE_DISPOSITION_DELETE |
                                     FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE);
 
-  if (wcscmp(FileName, L"\\") == 0) {
+  if (MirrorIsMountRootPath(FileName)) {
     BOOL handleValid = FALSE;
     AcquireSRWLockShared(&ctx->HandleLock);
     handleValid = MirrorIsValidHandle(ctx->Handle);
@@ -1065,7 +1021,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
 
     BOOL isEmpty = FALSE;
     NTSTATUS probeStatus =
-        MirrorProbeDirectoryEmpty(FileName, ctx->OpenerToken, &isEmpty);
+        MirrorProbeDirectoryEmpty(L"\\", ctx->OpenerToken, &isEmpty);
     if (NT_SUCCESS(probeStatus) && !isEmpty) {
       MirrorDbgPrint(L"\tSetFileDisposition root not empty\n\n");
       return STATUS_DIRECTORY_NOT_EMPTY;

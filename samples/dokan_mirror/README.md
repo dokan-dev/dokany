@@ -63,11 +63,14 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   For `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`, returning
   `STATUS_OBJECT_NAME_COLLISION` when an existing object was opened tells Dokan
   to complete with `FILE_OPENED` / `FILE_OVERWRITTEN` / `FILE_SUPERSEDED`
-  (setting Win32 `ERROR_ALREADY_EXISTS`). `FILE_DELETE_ON_CLOSE` is rejected
-  with `STATUS_CANNOT_DELETE` on read-only targets and the mount root `L"\\"`
-  (while allowing `FILE_OPEN_IF` on an existing writable file even when
-  `FILE_ATTRIBUTE_READONLY` is passed), and transferred to NTFS in `Cleanup`
-  before closing the backing handle.
+  (setting Win32 `ERROR_ALREADY_EXISTS`). `MirrorCreateFile` rejects
+  `FILE_DELETE_ON_CLOSE` on the mount root (`L"\\"`, including root directory
+  `$INDEX_ALLOCATION` aliases) upfront, pre-allocates `MIRROR_HANDLE_CONTEXT`
+  so no post-open failure can close an opened handle, and forwards
+  `FILE_DELETE_ON_CLOSE` directly to backing NTFS `NtCreateFile` so NTFS
+  enforces read-only, overwrite, supersede, and zero-orphan creation rules
+  atomically and executes delete-on-close when `MirrorCleanup` closes
+  `ctx->Handle`.
 - **`FILE_NO_INTERMEDIATE_BUFFERING` & Paging EOF Clamping:**
   Because Dokan IPC buffers may not satisfy backing volume address alignment,
   `MirrorReadFile` and `MirrorWriteFile` allocate an aligned bounce buffer only
@@ -86,11 +89,11 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   in one call (skipping `.` and `..` on `L"\\"`) and stops immediately with
   `STATUS_NO_MEMORY` if `FillFindData` returns non-zero.
 - **Mount-Root Delete Protection:**
-  `SetFileDisposition` on `L"\\"` never marks the backing root directory
-  delete-pending; it probes emptiness read-only via a dedicated transient
-  handle (`FileNamesInformation`) so active caller enumeration cursors are
-  never reset, returning `STATUS_DIRECTORY_NOT_EMPTY` or
-  `STATUS_CANNOT_DELETE`.
+  `SetFileDisposition` on `L"\\"` (and its `$INDEX_ALLOCATION` aliases) never
+  marks the backing root directory delete-pending; it probes emptiness
+  read-only via a dedicated transient handle (`FileNamesInformation`) so active
+  caller enumeration cursors are never reset, returning
+  `STATUS_DIRECTORY_NOT_EMPTY` or `STATUS_CANNOT_DELETE`.
 - **Alternate Data Streams (`:stream`):**
   `FindStreams` returns `STATUS_SUCCESS` with zero entries for directories
   without named streams (and `STATUS_BUFFER_OVERFLOW` if `FillFindStreamData`

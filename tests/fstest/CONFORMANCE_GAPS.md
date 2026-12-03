@@ -64,7 +64,7 @@ under `baselines/`.
 | [GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) | UNC Prefix Not Stripped in Fully Qualified Renames | `mirror_unc` | Semantic Bug |
 | [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` (local) | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-06](#gap-06-supersede-maximum-allowed-and-read-only-opens) | `FILE_SUPERSEDE`, `MAXIMUM_ALLOWED`, and Read-Only Opens | `memfs`, `mirror` | Semantic Bug |
+| [GAP-06](#gap-06-maximum-allowed-granted-access-not-narrowed) | `MAXIMUM_ALLOWED` Granted Access Not Narrowed | `memfs`, `mirror` | Semantic Bug |
 | [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
 | [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
@@ -274,58 +274,33 @@ instead of failing `STATUS_SHARING_VIOLATION`, and never calls
 - `DeleteTest.DeleteMappedFileFailsCannotDelete` (`mirror`)
 - `DeleteTest.DispositionInfoExForceImageSectionCheck` (`mirror`)
 
-### GAP-06: Supersede, Maximum-Allowed, and Read-Only Opens
+### GAP-06: Maximum-Allowed Granted Access Not Narrowed
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
-[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp], and
-[`ZwCreateFile`][wdk-zwcreatefile], `FILE_SUPERSEDE` requires `DELETE`
-compatibility (both `FILE_SHARE_DELETE` on existing handles and `DELETE` or
-parent `FILE_DELETE_CHILD` DACL permission), `FILE_SUPERSEDE` combined with
-`FILE_DELETE_ON_CLOSE` on an existing `FILE_ATTRIBUTE_READONLY` file fails
-`STATUS_CANNOT_DELETE` for non-write opens and `STATUS_ACCESS_DENIED` for
-data-write opens (or `HIDDEN`/`SYSTEM` mismatch) while succeeding on existing
-writable files even when requesting `FILE_ATTRIBUTE_READONLY`,
-`MAXIMUM_ALLOWED` on a `FILE_ATTRIBUTE_READONLY` file must strip
-`FILE_WRITE_DATA` and `FILE_APPEND_DATA` from granted access, explicit
-`FILE_APPEND_DATA` opens on a read-only file must fail with
-`STATUS_ACCESS_DENIED`, and creating a child inside a legacy delete-pending
-directory must fail with `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED`).
+Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing] and
+[`ZwCreateFile`][wdk-zwcreatefile], opening an existing file with
+`MAXIMUM_ALLOWED` must grant only rights permitted by the object's DACL and
+must strip `FILE_WRITE_DATA` and `FILE_APPEND_DATA` when
+`FILE_ATTRIBUTE_READONLY` is set, with the narrowed effective mask reported by
+`FileAccessInformation`.
 
 **Observed Dokan Behavior:**
-`DokanCheckShareAccess` in `sys/create.c` (`:1024-1027`) evaluates
-`IoCheckShareAccess` against raw `DesiredAccess` without synthesizing `DELETE`
-for `FILE_SUPERSEDE` or `FILE_WRITE_DATA` for `FILE_OVERWRITE` /
-`FILE_OVERWRITE_IF`, and checks `DokanFCBIsPendingDeletion`
-(`sys/create.c:294-295`) only on the target child FCB rather than its parent
-directory FCB; both `mirror` (via backing `NtCreateFile`) and `memfs` (via
-per-stream `share_access_table`, `FILE_ATTRIBUTE_TEMPORARY` retention across
-`FILE_SUPERSEDE`, read-only `FILE_APPEND_DATA` checks, and parent
-`delete_pending` validation in `samples/dokan_memfs/filenodes_create.cpp`) now
-enforce those rules in user mode. For `MAXIMUM_ALLOWED`, however,
 `EVENT_INFORMATION.Operation.Create` (`sys/public.h:352-355`) carries no
 `GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
 never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
-`mirror` can strip write/append bits on read-only files or restrict granted
-access to DACL-permitted rights. On `mirror`, `MirrorCreateFile`
-(`samples/dokan_mirror/mirror_operations.c:221-224, 284-298`) also strips
-`FILE_DELETE_ON_CLOSE` before forwarding `FILE_SUPERSEDE` to backing NTFS and
-checks `FILE_ATTRIBUTE_READONLY` only afterward, so backing NTFS supersedes and
-clears `READONLY` before `:284-298` runs (causing `MirrorCreateFile` to miss
-`READONLY` and allow supersede + delete-on-close to succeed instead of failing
-`STATUS_CANNOT_DELETE`), and pre-rejects `FILE_DELETE_ON_CLOSE` +
-`FILE_ATTRIBUTE_READONLY` (`:193-200`) with `STATUS_CANNOT_DELETE` before the
-write-on-`READONLY` `STATUS_ACCESS_DENIED` check and on existing writable
-files.
+`mirror` can narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted rights
+or strip write/append bits on read-only files. (All other `FILE_SUPERSEDE`,
+`FILE_DELETE_ON_CLOSE`, read-only `FILE_APPEND_DATA`, and delete-pending parent
+rules previously tracked here are now enforced in user mode by both `memfs` and
+`mirror`.)
 
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
   (`memfs`, `mirror`)
-- `CreateOpenTest.NtSupersedeDeleteOnCloseOnReadOnlyFileFails` (`mirror`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
 
