@@ -37,13 +37,15 @@ changes:
    python3 tests/fstest/scripts/check_conformance_docs.py
    ```
 
-4. **Format modified C/C++ lines** against `.clang-format` (CI pins LLVM 21;
-   pass `--binary clang-format-21` if your default `clang-format` differs):
+4. **Format modified C/C++ lines** against `.clang-format`:
 
    ```bash
-   git clang-format --binary clang-format-21 --style=file \
-     --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
+   git clang-format --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
    ```
+
+   CI pins LLVM 21. If your default `clang-format` is a different major
+   version, add `--binary <path to LLVM 21 clang-format>` (for example
+   `--binary clang-format-21` on Ubuntu).
 
 5. **Run CI script unit tests** when modifying CI scripts or workflows:
 
