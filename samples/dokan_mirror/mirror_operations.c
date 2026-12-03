@@ -829,8 +829,7 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
                    HandleFileInformation->FileAttributes,
                    HandleFileInformation->EndOfFile.QuadPart);
   } else {
-    MirrorDbgPrint(L"\tMirrorQueryFileInfoOnHandle error = 0x%08lx\n",
-                   (unsigned long)status);
+    MirrorDbgPrint(L"\tGetFileInfo error = 0x%08lx\n", (unsigned long)status);
   }
   return status;
 }
