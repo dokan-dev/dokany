@@ -3,14 +3,10 @@
   "description": "Tracked HLK IFSTest baseline for Dokan memfs sample (dokan-dev/dokany)",
   "targets": {
     "memfs_drive": {
+      "extends_file": "dokan_common.json",
+      "extends": "dokan_base",
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
-        "ChangeNotification.NotificationDeleteTest": {
-          "reason": "dokan3.sys does not deliver the expected FILE_NOTIFY_CHANGE_FILE_NAME delete notification within the IFSTest wait window",
-          "expected_statuses": [
-            "C0000046"
-          ]
-        },
         "FileInformation.FileNetworkOpenInformationTest": {
           "reason": "memfs rounds resident file AllocationSize up to the cluster/block granularity rather than matching IFSTest's resident allocation expectation",
           "expected_statuses": [
@@ -23,140 +19,10 @@
             "C0000014"
           ]
         },
-        "FileInformation.StatInformationTest": {
-          "reason": "dokan3.sys does not implement FileStatInformation query by name on Windows Server 2019/2022 (returns STATUS_NOT_IMPLEMENTED; passes on Server 2025, absent on Server 2016)",
-          "expected_statuses": [
-            "C000001E"
-          ],
-          "os_min_build": 17763,
-          "os_max_build": 20348
-        },
-        "FileInformation.TimeStampTest": {
-          "reason": "TimeStampTest variant 00000002 checks ChangeTime behavior across SetReparsePoint, which Dokan does not implement",
-          "expected_statuses": [
-            "C000001C"
-          ]
-        },
         "FileInformation.ZeroAllocationInformationTest": {
           "reason": "memfs reports non-resident rounded AllocationSize instead of IFSTest's expected resident allocation size",
           "expected_statuses": [
             "C0000014"
-          ]
-        },
-        "FileLocking.LockKeyTest": {
-          "reason": "Intermittent HLK IFSTest Process-B CreateProcessWithLogonW startup flake (C0000095); pinned to C0000095 so actual lock semantics regressions still fail",
-          "expected_statuses": [
-            "C0000095"
-          ],
-          "allow_xpass": true
-        },
-        "FileLocking.LockRangeTest": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing Process B to write into a conflicting byte-range lock",
-          "expected_statuses": [
-            "C000001E"
-          ]
-        },
-        "OpLocks.CompleteImmediatelyTest": {
-          "reason": "Intermittent multi-process oplock break race when opening with FILE_COMPLETE_IF_OPLOCKED (STATUS_OPLOCK_BREAK_IN_PROGRESS overwritten by subsequent oplock check)",
-          "expected_statuses": [
-            "C0000051"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.LockOplockBreakTest": {
-          "reason": "dokan3.sys lock-control oplock break path fails in Process D under Dokan's FCB allocation-size / oplock-check logic",
-          "expected_statuses": [
-            "40000008"
-          ]
-        },
-        "OpLocks.OplockBreakIItoNoneTest": {
-          "reason": "Intermittent multi-process Level I -> Level II -> None oplock break timing race in Process D read/write verification",
-          "expected_statuses": [
-            "C000004B",
-            "C000004C"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.OplockBreakIandIIOnCloseTest": {
-          "reason": "Intermittent multi-process oplock break-on-close timing race during Process D Level II read verification",
-          "expected_statuses": [
-            "C000001E"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.OplockBreakItoIITest": {
-          "reason": "Intermittent multi-process Level I -> Level II oplock break timing race during Process D read verification",
-          "expected_statuses": [
-            "40000008"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.OplockIIWriteBreakingTest": {
-          "reason": "Intermittent multi-process Level II oplock break-on-write timing race in Process D",
-          "expected_statuses": [
-            "40000008"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.OplockReadBreakItoIITest": {
-          "reason": "Intermittent multi-process Level I -> Level II read-break timing race during Process D write verification",
-          "expected_statuses": [
-            "40000008"
-          ],
-          "allow_xpass": true
-        },
-        "OpLocks.OplockSetInfoBreakTest": {
-          "reason": "dokan3.sys evaluates share access before breaking the active oplock on a conflicting Delete open, returning NTSTATUS STATUS_SHARING_VIOLATION (0xC0000043; IFSTest status C0000025)",
-          "expected_statuses": [
-            "C0000025"
-          ]
-        },
-        "OpenCreateParameters.FileAllocationSizeTest": {
-          "reason": "dokan3.sys CREATE_CONTEXT and DokanDispatchCreate do not forward Irp->Overlay.AllocationSize to user mode on create",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.OverwriteAlwaysAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE_IF",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.OverwriteFileAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.SupersedeFileAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_SUPERSEDE",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "SectionsCaching.DataImageCoherencyTest": {
-          "reason": "dokan3.sys does not implement FSCTL_FILESYSTEM_GET_STATISTICS required by SectionsCaching statistics verification",
-          "expected_statuses": [
-            "C0000010"
-          ]
-        },
-        "SectionsCaching.FlushBuffersRootTest": {
-          "reason": "dokan3.sys does not implement FSCTL_FILESYSTEM_GET_STATISTICS required by SectionsCaching flush-root statistics verification",
-          "expected_statuses": [
-            "C0000010"
-          ]
-        },
-        "SectionsCaching.MaintainSectionMappingTest": {
-          "reason": "dokan3.sys/memfs does not synchronize WriteFile with active memory-mapped section views",
-          "expected_statuses": [
-            "C0000024"
-          ]
-        },
-        "StreamEnhancements.StreamNotifyNameTest": {
-          "reason": "dokan3.sys does not emit FILE_NOTIFY_CHANGE_STREAM_NAME notifications when alternate data streams are deleted",
-          "expected_statuses": [
-            "C0000046"
           ]
         },
         "StreamEnhancements.StreamNotifySizeTest": {

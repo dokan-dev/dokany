@@ -58,6 +58,8 @@ if (!(Test-Path $ifstest_exe)) {
 $invocationMeta = Get-IfsTestInvocationMeta -IfsTestArgs $effectiveIfsArgs
 $rootPath = $invocationMeta.RootPath
 $isFilteredRun = $invocationMeta.IsFilteredRun
+$excludedGroups = @($invocationMeta.ExcludedGroups)
+$excludedTests = @($invocationMeta.ExcludedTests)
 
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $allOutput = @()
@@ -120,7 +122,9 @@ $evaluation = Invoke-IfsTestEvaluation `
     -OsBuild ([uint32]$os_version.Build) `
     -Arch $effectiveArch `
     -DurationMs $stopwatch.ElapsedMilliseconds `
-    -IsFilteredRun:$isFilteredRun
+    -IsFilteredRun:$isFilteredRun `
+    -ExcludedGroups $excludedGroups `
+    -ExcludedTests $excludedTests
 
 Write-Output (Format-IfsTestScorecardTable -Evaluation $evaluation)
 

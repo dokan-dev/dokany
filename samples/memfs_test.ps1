@@ -91,15 +91,12 @@ $fsTestPaths = Resolve-DokanFsTestPaths `
 $FsTestExe = $fsTestPaths.FsTestExe
 $BaselinesDir = $fsTestPaths.BaselinesDir
 $baselineFile = $fsTestPaths.BaselineFile
-$runIfstestScript = Join-Path -Path $repoRoot -ChildPath 'scripts\run_ifstest.ps1'
-if ([string]::IsNullOrWhiteSpace($IfsTestBaselinesDir)) {
-	$IfsTestBaselinesDir = Join-Path -Path $repoRoot -ChildPath 'tests\ifstest\baselines'
-}
-$ifsTestBaselineFile = Join-Path -Path $IfsTestBaselinesDir -ChildPath 'dokan_memfs.json'
-if (-not (Test-Path -LiteralPath $ifsTestBaselineFile -PathType Leaf)) {
-	throw "IFSTest baseline manifest not found at $ifsTestBaselineFile"
-}
-$effectiveIfsXpassPolicy = if ([string]::IsNullOrWhiteSpace($IfsTestXpassPolicy)) { $XpassPolicy } else { $IfsTestXpassPolicy }
+$ifsTestPaths = Resolve-DokanIfsTestPaths `
+	-RepoRoot $repoRoot `
+	-BaselineFileName 'dokan_memfs.json' `
+	-IfsTestBaselinesDir $IfsTestBaselinesDir `
+	-XpassPolicy $XpassPolicy `
+	-IfsTestXpassPolicy $IfsTestXpassPolicy
 Write-Output 'Build test tools done.'
 
 if (!(Test-Path $fsTestPath2)) { New-Item $fsTestPath2 -type directory | Out-Null }
@@ -148,26 +145,18 @@ foreach ($mfs in $Memfs) {
 			Invoke-DokanExternal { & $FsTestExe @fsTestArgs }
 			Write-Output "Dokan FsTest finished"
 
-			if ($destination -match "[a-zA-Z]:") {
-				$ifsTestCallArgs = @(
-					'-Baseline', $ifsTestBaselineFile,
-					'-BaselineTarget', $targetName,
-					'-Arch', $archTag,
-					'-XpassPolicy', $effectiveIfsXpassPolicy,
-					'-FailurePolicy', $IfsTestFailurePolicy
-				)
-				if (-not [string]::IsNullOrWhiteSpace($ResultsDir)) {
-					New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
-					$ifsTestCallArgs += '-JsonOut'
-					$ifsTestCallArgs += (Join-Path $ResultsDir "ifstest_memfs_${archTag}_$($Config.Item('Name')).json")
-				}
-				$ifsTestExeArgs = @($ifstestParameters) + @("$($destination)\")
-				Write-Output "Start IFSTest ($targetName / $archTag)"
-				Invoke-DokanExternal { & $runIfstestScript @ifsTestCallArgs -IfsTestArgs $ifsTestExeArgs }
-				Write-Output "IFSTest finished"
-			} else {
-				Write-Output "Skipping IFSTest, because it cannot be run against UNC-Paths"
-			}
+			Invoke-DokanIfsTest `
+				-RunIfsTestScript $ifsTestPaths.RunIfsTestScript `
+				-BaselineFile $ifsTestPaths.BaselineFile `
+				-TargetName $targetName `
+				-ArchTag $archTag `
+				-Destination $destination `
+				-ConfigName $Config.Item('Name') `
+				-SamplePrefix 'memfs' `
+				-IfsTestParameters $ifstestParameters `
+				-ResultsDir $ResultsDir `
+				-XpassPolicy $ifsTestPaths.EffectiveXpassPolicy `
+				-FailurePolicy $IfsTestFailurePolicy
 		} finally {
 			Stop-DokanMountProcess `
 				-Process $app `

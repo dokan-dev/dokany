@@ -1,17 +1,34 @@
 # Shared PowerShell 5.1+ / PowerShell 7 helpers for parsing HLK IFSTest output,
-# resolving xfail baseline manifests, evaluating regressions/XPASSes, and
-# emitting console and JSON scorecards.
+# resolving xfail baseline manifests, evaluating regressions/XPASSes/group
+# coverage, and emitting console and JSON scorecards.
 
 Set-StrictMode -Version 2
 
 $script:IfsTestAllowedTopLevelKeys = @('schema_version', 'description', 'targets')
-$script:IfsTestAllowedTargetKeys = @('abstract', 'description', 'extends', 'extends_file', 'xfails', 'remove_xfails')
+$script:IfsTestAllowedTargetKeys = @('abstract', 'description', 'extends', 'extends_file', 'expected_groups', 'xfails', 'remove_xfails')
 $script:IfsTestAllowedEntryKeys = @('reason', 'expected_statuses', 'os_min_build', 'os_max_build', 'arch', 'allow_xpass')
 $script:IfsTestAllowedArches = @('x64', 'x86', 'arm64')
 $script:IfsTestGuardedCreateProcTests = @('SetOwnerSecurityTest', 'DirectoryTraverseTest')
 
 function Get-IfsTestOrdinalDictionary {
     return [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+}
+
+function Test-IfsTestOrdinalContains {
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Items,
+        [AllowEmptyString()][string]$Value
+    )
+
+    if ($null -eq $Items) {
+        return $false
+    }
+    foreach ($item in $Items) {
+        if ($item -ceq $Value) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Resolve-IfsTestFullPath {
@@ -85,6 +102,8 @@ function Sort-IfsTestRecordsById {
     return , $sorted.ToArray()
 }
 
+# --- Runner option and invocation metadata helpers ---
+
 function Split-IfsTestRunnerArgs {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -126,18 +145,10 @@ function Split-IfsTestRunnerArgs {
             }
 
             switch ($optKey) {
-                'baseline' {
-                    $baseline = if ($null -ne $val) { [string]$val } else { '' }
-                }
-                'baselinetarget' {
-                    $baselineTarget = if ($null -ne $val) { [string]$val } else { '' }
-                }
-                'arch' {
-                    $arch = if ($null -ne $val) { [string]$val } else { '' }
-                }
-                'jsonout' {
-                    $jsonOut = if ($null -ne $val) { [string]$val } else { '' }
-                }
+                'baseline'       { $baseline = if ($null -ne $val) { [string]$val } else { '' } }
+                'baselinetarget' { $baselineTarget = if ($null -ne $val) { [string]$val } else { '' } }
+                'arch'           { $arch = if ($null -ne $val) { [string]$val } else { '' } }
+                'jsonout'        { $jsonOut = if ($null -ne $val) { [string]$val } else { '' } }
                 'xpasspolicy' {
                     $s = if ($null -ne $val) { [string]$val } else { '' }
                     if ($s -ne 'fail' -and $s -ne 'warn') {
@@ -154,9 +165,7 @@ function Split-IfsTestRunnerArgs {
                 }
                 'ifstestargs' {
                     if ($null -ne $val) {
-                        foreach ($a in @($val)) {
-                            $explicitIfsArgs.Add([string]$a)
-                        }
+                        foreach ($a in @($val)) { $explicitIfsArgs.Add([string]$a) }
                     }
                 }
             }
@@ -164,9 +173,7 @@ function Split-IfsTestRunnerArgs {
         }
 
         if ($null -ne $tok) {
-            foreach ($a in @($tok)) {
-                $passthroughArgs.Add([string]$a)
-            }
+            foreach ($a in @($tok)) { $passthroughArgs.Add([string]$a) }
         }
     }
 
@@ -204,10 +211,26 @@ function Get-IfsTestInvocationMeta {
     $argsArr = if ($null -eq $IfsTestArgs) { @() } else { @($IfsTestArgs) }
     $valueSwitches = @('-t', '-g', '+t', '+g', '/d', '/r', '/u', '/f', '/n', '/p')
     $isFilteredRun = $false
-    foreach ($tok in $argsArr) {
+    $excludedGroups = [System.Collections.Generic.List[string]]::new()
+    $excludedTests = [System.Collections.Generic.List[string]]::new()
+    $seenGroups = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $seenTests = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $argsArr.Count; $i++) {
+        $tok = [string]$argsArr[$i]
         if ($tok -eq '+t' -or $tok -eq '+g') {
             $isFilteredRun = $true
-            break
+        } elseif ($tok -eq '-g' -and ($i + 1) -lt $argsArr.Count) {
+            $val = [string]$argsArr[$i + 1]
+            if (-not [string]::IsNullOrWhiteSpace($val) -and $seenGroups.Add($val)) {
+                $excludedGroups.Add($val)
+            }
+            $i++
+        } elseif ($tok -eq '-t' -and ($i + 1) -lt $argsArr.Count) {
+            $val = [string]$argsArr[$i + 1]
+            if (-not [string]::IsNullOrWhiteSpace($val) -and $seenTests.Add($val)) {
+                $excludedTests.Add($val)
+            }
+            $i++
         }
     }
 
@@ -225,8 +248,10 @@ function Get-IfsTestInvocationMeta {
     }
 
     return @{
-        RootPath      = $rootPath
-        IsFilteredRun = $isFilteredRun
+        RootPath       = $rootPath
+        IsFilteredRun  = $isFilteredRun
+        ExcludedGroups = $excludedGroups.ToArray()
+        ExcludedTests  = $excludedTests.ToArray()
     }
 }
 
@@ -234,13 +259,13 @@ function ConvertTo-IfsTestNormalizedArch {
     [CmdletBinding()]
     [OutputType([string])]
     param(
-        [AllowEmptyString()]
-        [string]$Arch = ''
+        [AllowEmptyString()][string]$Arch = ''
     )
 
-    $candidate = $Arch
-    if ([string]::IsNullOrWhiteSpace($candidate)) {
-        $candidate = if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE } else { '' }
+    $candidate = if ([string]::IsNullOrWhiteSpace($Arch)) {
+        if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE } else { '' }
+    } else {
+        $Arch
     }
     switch ($candidate.Trim().ToLowerInvariant()) {
         'amd64' { return 'x64' }
@@ -317,61 +342,7 @@ function ConvertFrom-IfsTestJson {
     return $normalized
 }
 
-# --- Unmaskable CreateProcessWithLogonW (C0000095) detector ---
-
-function Find-IfsTestCreateProcFailure {
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param(
-        [AllowNull()]
-        [AllowEmptyCollection()]
-        $OutputLines
-    )
-
-    $guardedTests = $script:IfsTestGuardedCreateProcTests
-    $guarded = Get-IfsTestOrdinalDictionary
-    $other = Get-IfsTestOrdinalDictionary
-    $currentTest = $null
-
-    foreach ($item in $OutputLines) {
-        if ($item -isnot [string]) {
-            continue
-        }
-        $subLines = if ($item.IndexOf("`n") -ge 0) { $item -split "`r?`n" } else { @($item) }
-        foreach ($line in $subLines) {
-            if ([string]::IsNullOrWhiteSpace($line)) {
-                $currentTest = $null
-                continue
-            }
-            if ($line -match '^\s*(-{10,}|\+{3})') {
-                $currentTest = $null
-                continue
-            }
-            if (($null -eq $currentTest -and $line -match '^\s*\d*Test\s*:(.*)$') -or
-                ($line -match '^\d*Test\s*:(.*)$')) {
-                $candidateTest = $Matches[1].Trim()
-                $currentTest = if ($candidateTest -match '^(\S+)') { $Matches[1] } else { $null }
-                continue
-            }
-            if ($line -match 'IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE' -or
-                $line -match '^\s*Status\s*:\s*C0000095\b') {
-                $testName = if ($null -ne $currentTest) { $currentTest } else { '<unknown>' }
-                $entry = "${testName}: $($line.Trim())"
-                $bucket = if ($null -eq $currentTest -or ($guardedTests -contains $testName)) { $guarded } else { $other }
-                if (-not $bucket.Contains($testName)) {
-                    $bucket[$testName] = $entry
-                }
-            }
-        }
-    }
-
-    return @{
-        Guarded = @($guarded.Values)
-        Other   = @($other.Values)
-    }
-}
-
-# --- HLK IFSTest verbose output parser ---
+# --- Single-pass HLK IFSTest verbose output parser ---
 
 function Format-IfsTestBlockDiagnostic {
     param(
@@ -391,16 +362,32 @@ function Format-IfsTestBlockDiagnostic {
         }
         $parts.Add($ntPart)
     }
-    if ($FieldMap.ContainsKey('SystemText') -and -not [string]::IsNullOrWhiteSpace($FieldMap['SystemText'])) {
-        $parts.Add("SystemText=$($FieldMap['SystemText'])")
-    }
-    if ($FieldMap.ContainsKey('WSystemText') -and -not [string]::IsNullOrWhiteSpace($FieldMap['WSystemText'])) {
-        $parts.Add("WSystemText=$($FieldMap['WSystemText'])")
+    foreach ($extraKey in @('SystemText', 'WSystemText')) {
+        if ($FieldMap.ContainsKey($extraKey) -and -not [string]::IsNullOrWhiteSpace($FieldMap[$extraKey])) {
+            $parts.Add("$extraKey=$($FieldMap[$extraKey])")
+        }
     }
     if ($FieldMap.ContainsKey('Description') -and -not [string]::IsNullOrWhiteSpace($FieldMap['Description'])) {
         $parts.Add($FieldMap['Description'])
     }
     return ($parts.ToArray() -join ' | ')
+}
+
+function Add-IfsTestCreateProcHit {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$State,
+        [AllowNull()][AllowEmptyString()][string]$TestToken,
+        [Parameter(Mandatory = $true)][string]$TrimmedLine
+    )
+
+    $hasToken = -not [string]::IsNullOrWhiteSpace($TestToken)
+    $testName = if ($hasToken) { $TestToken } else { '<unknown>' }
+    $entry = "${testName}: $TrimmedLine"
+    $isGuarded = (-not $hasToken) -or ($script:IfsTestGuardedCreateProcTests -contains $testName)
+    $bucket = if ($isGuarded) { $State.CreateProcGuarded } else { $State.CreateProcOther }
+    if (-not $bucket.Contains($testName)) {
+        $bucket[$testName] = $entry
+    }
 }
 
 function Invoke-IfsTestRecordFlush {
@@ -422,16 +409,13 @@ function Invoke-IfsTestRecordFlush {
     $group = if ($fieldMap.ContainsKey('Group')) { $fieldMap['Group'].Trim() } else { '' }
     $statusRaw = if ($fieldMap.ContainsKey('Status')) { $fieldMap['Status'].Trim() } else { '' }
 
-    $statusCode = ''
-    $statusName = ''
-    $statusMalformed = $false
+    $statusCode = 'UNKNOWN'
+    $statusName = $statusRaw
+    $statusMalformed = $true
     if ($statusRaw -match '\A([0-9A-Fa-f]{8})\s*(?:\(([^)]*)\))?\z') {
         $statusCode = $Matches[1].ToUpperInvariant()
         $statusName = if ($Matches.ContainsKey(2) -and $null -ne $Matches[2]) { $Matches[2].Trim() } else { '' }
-    } else {
-        $statusCode = 'UNKNOWN'
-        $statusName = $statusRaw
-        $statusMalformed = $true
+        $statusMalformed = $false
     }
 
     # Cleanup warning: empty Test name + Group IfsTestRtl + 4000000C
@@ -461,12 +445,15 @@ function Invoke-IfsTestRecordFlush {
 
     $effectiveGroup = if (-not [string]::IsNullOrWhiteSpace($group)) { $group } else { '<unknown>' }
     $effectiveTest = if (-not [string]::IsNullOrWhiteSpace($testName)) { $testName } else { '<unknown>' }
+    $effectiveToken = if (-not [string]::IsNullOrWhiteSpace($Block.TestToken)) { $Block.TestToken } else { '<unknown>' }
     $testId = "${effectiveGroup}.${effectiveTest}"
 
     if ($statusMalformed) {
         $State.MalformedBlocks.Add("${testId}: malformed or missing Status field ('$statusRaw').")
     } elseif ($effectiveGroup -eq '<unknown>' -or $effectiveTest -eq '<unknown>') {
         $State.MalformedBlocks.Add("${testId}: record missing Group or Test name (Status=$statusRaw).")
+    } elseif ($effectiveTest -cnotmatch '\A[A-Za-z0-9_]+\z') {
+        $State.MalformedBlocks.Add("${testId}: malformed Test name '$effectiveTest' (Status=$statusRaw).")
     }
 
     if ($effectiveGroup -ne '<unknown>' -and -not $State.ActiveGroups.Contains($effectiveGroup)) {
@@ -474,8 +461,7 @@ function Invoke-IfsTestRecordFlush {
     }
 
     $isPassBlock = ($statusCode -ceq '00000000')
-    $isGroupFailure = (-not $isPassBlock -and $effectiveTest -ceq $effectiveGroup -and $effectiveGroup -ne '<unknown>')
-    if ($isGroupFailure) {
+    if (-not $isPassBlock -and $effectiveTest -ceq $effectiveGroup -and $effectiveGroup -ne '<unknown>') {
         $State.GroupLevelFailedGroups[$effectiveGroup] = $true
     }
 
@@ -484,9 +470,12 @@ function Invoke-IfsTestRecordFlush {
             Id               = $testId
             Group            = $effectiveGroup
             TestName         = $effectiveTest
+            TestToken        = $effectiveToken
             BlockCount       = 0
             FailedBlockCount = 0
             Passed           = $true
+            HasCreateProcHit = $false
+            CreateProcLine   = ''
             Statuses         = [System.Collections.Generic.List[string]]::new()
             FailureStatuses  = [System.Collections.Generic.List[string]]::new()
             Diagnostics      = [System.Collections.Generic.List[string]]::new()
@@ -497,6 +486,16 @@ function Invoke-IfsTestRecordFlush {
     $rec.BlockCount++
     if (-not $rec.Statuses.Contains($statusCode)) {
         $rec.Statuses.Add($statusCode)
+    }
+    if ($Block.HasCreateProcHit -or $statusCode -ceq 'C0000095') {
+        $rec.HasCreateProcHit = $true
+        if ([string]::IsNullOrEmpty($rec.CreateProcLine)) {
+            $rec.CreateProcLine = if (-not [string]::IsNullOrEmpty($Block.CreateProcLine)) {
+                "${effectiveTest}: $($Block.CreateProcLine)"
+            } else {
+                "${testId}: C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)"
+            }
+        }
     }
     if (-not $isPassBlock) {
         $rec.FailedBlockCount++
@@ -512,9 +511,7 @@ function ConvertFrom-IfsTestOutput {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [AllowNull()]
-        [AllowEmptyCollection()]
-        $OutputLines
+        [AllowNull()][AllowEmptyCollection()]$OutputLines
     )
 
     $parseState = @{
@@ -522,6 +519,9 @@ function ConvertFrom-IfsTestOutput {
         ActiveGroups           = Get-IfsTestOrdinalDictionary
         CompletedGroups        = Get-IfsTestOrdinalDictionary
         GroupLevelFailedGroups = Get-IfsTestOrdinalDictionary
+        CreateProcGuarded      = Get-IfsTestOrdinalDictionary
+        CreateProcOther        = Get-IfsTestOrdinalDictionary
+        OrphanedCreateProcHits = [System.Collections.Generic.List[string]]::new()
         CleanupWarnings        = [System.Collections.Generic.List[object]]::new()
         MalformedBlocks        = [System.Collections.Generic.List[string]]::new()
     }
@@ -533,14 +533,7 @@ function ConvertFrom-IfsTestOutput {
         }
         $subLines = if ($item.IndexOf("`n") -ge 0) { $item -split "`r?`n" } else { @($item) }
         foreach ($line in $subLines) {
-            if ([string]::IsNullOrWhiteSpace($line)) {
-                if ($null -ne $currentBlock) {
-                    Invoke-IfsTestRecordFlush -Block $currentBlock -State $parseState
-                    $currentBlock = $null
-                }
-                continue
-            }
-            if ($line -match '^\s*(-{10,}|\+{3})') {
+            if ([string]::IsNullOrWhiteSpace($line) -or ($line -match '^\s*(-{10,}|\+{3})')) {
                 if ($null -ne $currentBlock) {
                     Invoke-IfsTestRecordFlush -Block $currentBlock -State $parseState
                     $currentBlock = $null
@@ -552,12 +545,36 @@ function ConvertFrom-IfsTestOutput {
                 if ($null -ne $currentBlock) {
                     Invoke-IfsTestRecordFlush -Block $currentBlock -State $parseState
                 }
+                $rawName = $Matches[1].Trim()
+                $token = if ($rawName -match '^(\S+)') { $Matches[1] } else { $null }
                 $currentBlock = @{
-                    TestName = $Matches[1].Trim()
-                    Fields   = [System.Collections.Generic.List[object]]::new()
+                    TestName         = $rawName
+                    TestToken        = $token
+                    HasCreateProcHit = $false
+                    CreateProcLine   = ''
+                    Fields           = [System.Collections.Generic.List[object]]::new()
                 }
                 continue
             }
+
+            $isCreateProcLine = ($line -match 'IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE' -or
+                $line -match '^\s*Status\s*:\s*C0000095\b')
+            if ($isCreateProcLine) {
+                $trimmedHit = $line.Trim()
+                if ($null -ne $currentBlock) {
+                    if (-not $currentBlock.HasCreateProcHit) {
+                        $currentBlock.HasCreateProcHit = $true
+                        $currentBlock.CreateProcLine = $trimmedHit
+                    }
+                    Add-IfsTestCreateProcHit -State $parseState -TestToken $currentBlock.TestToken -TrimmedLine $trimmedHit
+                } else {
+                    if (-not $parseState.CreateProcGuarded.Contains('<unknown>')) {
+                        $parseState.OrphanedCreateProcHits.Add("<unknown>: $trimmedHit")
+                    }
+                    Add-IfsTestCreateProcHit -State $parseState -TestToken $null -TrimmedLine $trimmedHit
+                }
+            }
+
             if ($null -ne $currentBlock) {
                 if ($line -match '^([A-Za-z][A-Za-z0-9_]*)\s*:(.*)$') {
                     $currentBlock.Fields.Add(@($Matches[1], $Matches[2].Trim()))
@@ -566,11 +583,7 @@ function ConvertFrom-IfsTestOutput {
                     $trimmed = $line.Trim()
                     if ($trimmed.Length -gt 0) {
                         $prev = $currentBlock.Fields[$lastIdx][1]
-                        if ($prev.Length -gt 0) {
-                            $currentBlock.Fields[$lastIdx][1] = "$prev $trimmed"
-                        } else {
-                            $currentBlock.Fields[$lastIdx][1] = $trimmed
-                        }
+                        $currentBlock.Fields[$lastIdx][1] = if ($prev.Length -gt 0) { "$prev $trimmed" } else { $trimmed }
                     }
                 }
             }
@@ -578,10 +591,8 @@ function ConvertFrom-IfsTestOutput {
     }
     if ($null -ne $currentBlock) {
         Invoke-IfsTestRecordFlush -Block $currentBlock -State $parseState
-        $currentBlock = $null
     }
 
-    # Freeze Lists on each test record into string[] for clean StrictMode access.
     foreach ($tid in @($parseState.TestsById.Keys)) {
         $r = $parseState.TestsById[$tid]
         $r.Statuses = $r.Statuses.ToArray()
@@ -596,17 +607,29 @@ function ConvertFrom-IfsTestOutput {
         }
     }
 
-    $createProcFailures = Find-IfsTestCreateProcFailure -OutputLines $OutputLines
-
     return @{
-        Tests              = @($parseState.TestsById.Values)
-        TestsById          = $parseState.TestsById
-        Groups             = @($parseState.ActiveGroups.Keys)
-        IncompleteGroups   = $incompleteGroups.ToArray()
-        CleanupWarnings    = $parseState.CleanupWarnings.ToArray()
-        CreateProcFailures = $createProcFailures
-        MalformedBlocks    = $parseState.MalformedBlocks.ToArray()
+        Tests                  = @($parseState.TestsById.Values)
+        TestsById              = $parseState.TestsById
+        Groups                 = @($parseState.ActiveGroups.Keys)
+        IncompleteGroups       = $incompleteGroups.ToArray()
+        CleanupWarnings        = $parseState.CleanupWarnings.ToArray()
+        MalformedBlocks        = $parseState.MalformedBlocks.ToArray()
+        OrphanedCreateProcHits = $parseState.OrphanedCreateProcHits.ToArray()
+        CreateProcFailures     = @{
+            Guarded = @($parseState.CreateProcGuarded.Values)
+            Other   = @($parseState.CreateProcOther.Values)
+        }
     }
+}
+
+function Find-IfsTestCreateProcFailure {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [AllowNull()][AllowEmptyCollection()]$OutputLines
+    )
+
+    return (ConvertFrom-IfsTestOutput -OutputLines $OutputLines).CreateProcFailures
 }
 
 # --- Baseline schema validation and target inheritance resolver ---
@@ -616,13 +639,20 @@ function Test-IfsTestId {
         [AllowEmptyString()][string]$TestId
     )
 
-    if ([string]::IsNullOrEmpty($TestId)) {
-        return $false
-    }
-    if ($TestId.IndexOf([char]0) -ge 0) {
-        return $false
-    }
-    return ($TestId -cmatch '\A[A-Za-z0-9_]+\.[A-Za-z0-9_]+\z')
+    return (-not [string]::IsNullOrEmpty($TestId)) -and
+        ($TestId.IndexOf([char]0) -lt 0) -and
+        ($TestId -cmatch '\A[A-Za-z0-9_]+\.[A-Za-z0-9_]+\z')
+}
+
+function Test-IfsTestGroupName {
+    param(
+        [AllowEmptyString()][string]$GroupName
+    )
+
+    return (-not [string]::IsNullOrEmpty($GroupName)) -and
+        ($GroupName.IndexOf([char]0) -lt 0) -and
+        ($GroupName -cmatch '\A[A-Za-z0-9_]+\z') -and
+        ($GroupName -cne 'IfsTestRtl')
 }
 
 function Assert-StrictAllowedKeys {
@@ -633,14 +663,7 @@ function Assert-StrictAllowedKeys {
     )
 
     foreach ($k in @($Dict.Keys)) {
-        $matched = $false
-        foreach ($allowed in $AllowedKeys) {
-            if ($k -ceq $allowed) {
-                $matched = $true
-                break
-            }
-        }
-        if (-not $matched) {
+        if (-not (Test-IfsTestOrdinalContains -Items $AllowedKeys -Value ([string]$k))) {
             throw "Unknown field '$k' in $Context."
         }
     }
@@ -663,6 +686,83 @@ function ConvertTo-StrictUInt32 {
     return [uint32]$n
 }
 
+function Read-IfsTestStringField {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.IDictionary]$Dict,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Context,
+        [switch]$Required,
+        [switch]$AllowEmpty
+    )
+
+    if (-not $Dict.Contains($Key)) {
+        if ($Required) {
+            throw "Missing required field '$Key' in $Context."
+        }
+        return ''
+    }
+    $val = $Dict[$Key]
+    if (-not ($val -is [string]) -or $val.IndexOf([char]0) -ge 0) {
+        throw "Field '$Key' in $Context must be a string without NUL characters."
+    }
+    if (-not $AllowEmpty -and [string]::IsNullOrWhiteSpace($val)) {
+        throw "Field '$Key' in $Context must be a non-empty string."
+    }
+    return $val
+}
+
+function Read-IfsTestBoolField {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.IDictionary]$Dict,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Context,
+        [bool]$Default = $false
+    )
+
+    if (-not $Dict.Contains($Key)) {
+        return $Default
+    }
+    $val = $Dict[$Key]
+    if (-not ($val -is [bool])) {
+        throw "Field '$Key' in $Context must be a boolean."
+    }
+    return [bool]$val
+}
+
+function Read-IfsTestStringArrayField {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.IDictionary]$Dict,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Context,
+        [switch]$NonEmpty,
+        [AllowNull()][scriptblock]$ValidateItem = $null
+    )
+
+    if (-not $Dict.Contains($Key)) {
+        return , @()
+    }
+    $raw = $Dict[$Key]
+    if (-not ($raw -is [System.Array]) -or ($NonEmpty -and $raw.Count -eq 0)) {
+        $qual = if ($NonEmpty) { 'non-empty ' } else { '' }
+        throw "Field '$Key' in $Context must be a ${qual}JSON array."
+    }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($elem in $raw) {
+        if (-not ($elem -is [string])) {
+            throw "Entries in '$Key' of $Context must be strings."
+        }
+        if ($null -ne $ValidateItem) {
+            & $ValidateItem $elem $Context
+        }
+        if (-not $seen.Add($elem)) {
+            throw "Duplicate value '$elem' in '$Key' of $Context."
+        }
+        $out.Add($elem)
+    }
+    return , $out.ToArray()
+}
+
 function Read-IfsTestXfailEntry {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$TargetName,
@@ -679,87 +779,34 @@ function Read-IfsTestXfailEntry {
     }
     Assert-StrictAllowedKeys -Dict $RawEntry -AllowedKeys $script:IfsTestAllowedEntryKeys -Context $ctx
 
-    if (-not $RawEntry.Contains('reason')) {
-        throw "Missing required field 'reason' in $ctx."
-    }
-    $reason = $RawEntry['reason']
-    if (-not ($reason -is [string]) -or [string]::IsNullOrWhiteSpace($reason) -or $reason.IndexOf([char]0) -ge 0) {
-        throw "Field 'reason' in $ctx must be a non-empty string without NUL characters."
+    $reason = Read-IfsTestStringField -Dict $RawEntry -Key 'reason' -Context $ctx -Required
+    $expectedStatuses = Read-IfsTestStringArrayField -Dict $RawEntry -Key 'expected_statuses' -Context $ctx -NonEmpty -ValidateItem {
+        param($st, $c)
+        if (-not ($st -cmatch '\A[0-9A-F]{8}\z')) {
+            throw "Invalid status '$st' in 'expected_statuses' of $c (expected 8 uppercase hex digits)."
+        }
+        if ($st -ceq '00000000' -or $st -ceq '40000006') {
+            throw "Status '$st' is not permitted in 'expected_statuses' of $c."
+        }
     }
 
-    $expectedStatuses = @()
-    if ($RawEntry.Contains('expected_statuses')) {
-        $rawStatuses = $RawEntry['expected_statuses']
-        if (-not ($rawStatuses -is [System.Array]) -or $rawStatuses.Count -eq 0) {
-            throw "Field 'expected_statuses' in $ctx must be a non-empty array of 8-digit uppercase hex status codes."
-        }
-        $seenStatuses = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $statusList = [System.Collections.Generic.List[string]]::new()
-        foreach ($st in $rawStatuses) {
-            if (-not ($st -is [string]) -or -not ($st -cmatch '\A[0-9A-F]{8}\z')) {
-                throw "Invalid status '$st' in 'expected_statuses' of $ctx (expected 8 uppercase hex digits)."
-            }
-            if ($st -ceq '00000000' -or $st -ceq '40000006') {
-                throw "Status '$st' is not permitted in 'expected_statuses' of $ctx."
-            }
-            if (-not $seenStatuses.Add($st)) {
-                throw "Duplicate status '$st' in 'expected_statuses' of $ctx."
-            }
-            $statusList.Add($st)
-        }
-        $expectedStatuses = $statusList.ToArray()
-    }
-
-    $osMinBuild = $null
-    if ($RawEntry.Contains('os_min_build')) {
-        $osMinBuild = ConvertTo-StrictUInt32 -Value $RawEntry['os_min_build'] -FieldName 'os_min_build' -Context $ctx
-    }
-    $osMaxBuild = $null
-    if ($RawEntry.Contains('os_max_build')) {
-        $osMaxBuild = ConvertTo-StrictUInt32 -Value $RawEntry['os_max_build'] -FieldName 'os_max_build' -Context $ctx
-    }
+    $osMinBuild = if ($RawEntry.Contains('os_min_build')) {
+        ConvertTo-StrictUInt32 -Value $RawEntry['os_min_build'] -FieldName 'os_min_build' -Context $ctx
+    } else { $null }
+    $osMaxBuild = if ($RawEntry.Contains('os_max_build')) {
+        ConvertTo-StrictUInt32 -Value $RawEntry['os_max_build'] -FieldName 'os_max_build' -Context $ctx
+    } else { $null }
     if ($null -ne $osMinBuild -and $null -ne $osMaxBuild -and $osMinBuild -gt $osMaxBuild) {
         throw "Invalid build range in ${ctx}: os_min_build ($osMinBuild) > os_max_build ($osMaxBuild)."
     }
 
-    $archList = @()
-    if ($RawEntry.Contains('arch')) {
-        $rawArch = $RawEntry['arch']
-        if (-not ($rawArch -is [System.Array]) -or $rawArch.Count -eq 0) {
-            throw "Field 'arch' in $ctx must be a non-empty array of arch strings."
+    $archList = Read-IfsTestStringArrayField -Dict $RawEntry -Key 'arch' -Context $ctx -NonEmpty -ValidateItem {
+        param($a, $c)
+        if (-not (Test-IfsTestOrdinalContains -Items $script:IfsTestAllowedArches -Value $a)) {
+            throw "Invalid arch '$a' in $c (expected one of: x64, x86, arm64)."
         }
-        $seenArch = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $parsedArch = [System.Collections.Generic.List[string]]::new()
-        foreach ($a in $rawArch) {
-            if (-not ($a -is [string])) {
-                throw "Field 'arch' in $ctx must contain only strings."
-            }
-            $validArch = $false
-            foreach ($allowed in $script:IfsTestAllowedArches) {
-                if ($a -ceq $allowed) {
-                    $validArch = $true
-                    break
-                }
-            }
-            if (-not $validArch) {
-                throw "Invalid arch '$a' in $ctx (expected one of: x64, x86, arm64)."
-            }
-            if (-not $seenArch.Add($a)) {
-                throw "Duplicate arch '$a' in $ctx."
-            }
-            $parsedArch.Add($a)
-        }
-        $archList = $parsedArch.ToArray()
     }
-
-    $allowXpass = $false
-    if ($RawEntry.Contains('allow_xpass')) {
-        $rawAllow = $RawEntry['allow_xpass']
-        if (-not ($rawAllow -is [bool])) {
-            throw "Field 'allow_xpass' in $ctx must be a boolean."
-        }
-        $allowXpass = $rawAllow
-    }
+    $allowXpass = Read-IfsTestBoolField -Dict $RawEntry -Key 'allow_xpass' -Context $ctx -Default $false
 
     return @{
         TestId           = $TestId
@@ -776,8 +823,7 @@ function Read-IfsTestBaselineManifest {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path
+        [Parameter(Mandatory = $true)][string]$Path
     )
 
     $fullPath = Resolve-IfsTestFullPath -Path $Path
@@ -788,84 +834,56 @@ function Read-IfsTestBaselineManifest {
     if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
         throw "Invalid JSON in '$Path': UTF-8 BOM is not permitted."
     }
-    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
-    $rawText = $utf8Strict.GetString($rawBytes)
+    $rawText = [System.Text.UTF8Encoding]::new($false, $true).GetString($rawBytes)
     $root = ConvertFrom-IfsTestJson -Json $rawText
 
+    $manifestCtx = "manifest '$Path'"
     if ($null -eq $root -or -not ($root -is [System.Collections.IDictionary])) {
-        throw "Baseline manifest '$Path' root must be a JSON object."
+        throw "Baseline $manifestCtx root must be a JSON object."
     }
-    Assert-StrictAllowedKeys -Dict $root -AllowedKeys $script:IfsTestAllowedTopLevelKeys -Context "manifest '$Path'"
+    Assert-StrictAllowedKeys -Dict $root -AllowedKeys $script:IfsTestAllowedTopLevelKeys -Context $manifestCtx
 
     if (-not $root.Contains('schema_version')) {
-        throw "Missing required field 'schema_version' in manifest '$Path'."
+        throw "Missing required field 'schema_version' in $manifestCtx."
     }
     $schemaVer = $root['schema_version']
     if ($schemaVer -is [bool] -or -not ($schemaVer -is [int64] -or $schemaVer -is [int32]) -or [int64]$schemaVer -ne 1) {
-        throw "Unsupported 'schema_version' in manifest '$Path' (expected integer 1)."
+        throw "Unsupported 'schema_version' in $manifestCtx (expected integer 1)."
     }
 
-    $description = ''
-    if ($root.Contains('description')) {
-        $rawDesc = $root['description']
-        if (-not ($rawDesc -is [string]) -or $rawDesc.IndexOf([char]0) -ge 0) {
-            throw "Field 'description' in manifest '$Path' must be a string without NUL characters."
-        }
-        $description = $rawDesc
-    }
+    $description = Read-IfsTestStringField -Dict $root -Key 'description' -Context $manifestCtx -AllowEmpty
 
     if (-not $root.Contains('targets')) {
-        throw "Missing required field 'targets' in manifest '$Path'."
+        throw "Missing required field 'targets' in $manifestCtx."
     }
     $rawTargets = $root['targets']
     if ($null -eq $rawTargets -or -not ($rawTargets -is [System.Collections.IDictionary]) -or @($rawTargets.Keys).Count -eq 0) {
-        throw "Field 'targets' in manifest '$Path' must be a non-empty JSON object."
+        throw "Field 'targets' in $manifestCtx must be a non-empty JSON object."
     }
 
     $targets = Get-IfsTestOrdinalDictionary
     foreach ($tName in @($rawTargets.Keys)) {
         if ([string]::IsNullOrWhiteSpace($tName) -or $tName.IndexOf([char]0) -ge 0) {
-            throw "Invalid target name '$tName' in manifest '$Path'."
+            throw "Invalid target name '$tName' in $manifestCtx."
         }
         $rawTarget = $rawTargets[$tName]
         if ($null -eq $rawTarget -or -not ($rawTarget -is [System.Collections.IDictionary])) {
-            throw "Target '$tName' in manifest '$Path' must be a JSON object."
+            throw "Target '$tName' in $manifestCtx must be a JSON object."
         }
-        $tCtx = "target '$tName' in manifest '$Path'"
+        $tCtx = "target '$tName' in $manifestCtx"
         Assert-StrictAllowedKeys -Dict $rawTarget -AllowedKeys $script:IfsTestAllowedTargetKeys -Context $tCtx
 
-        $isAbstract = $false
-        if ($rawTarget.Contains('abstract')) {
-            if (-not ($rawTarget['abstract'] -is [bool])) {
-                throw "Field 'abstract' in $tCtx must be a boolean."
-            }
-            $isAbstract = [bool]$rawTarget['abstract']
-        }
+        $isAbstract = Read-IfsTestBoolField -Dict $rawTarget -Key 'abstract' -Context $tCtx -Default $false
+        $tDesc = Read-IfsTestStringField -Dict $rawTarget -Key 'description' -Context $tCtx -AllowEmpty
+        $extends = Read-IfsTestStringField -Dict $rawTarget -Key 'extends' -Context $tCtx
+        $extendsFile = Read-IfsTestStringField -Dict $rawTarget -Key 'extends_file' -Context $tCtx
 
-        $tDesc = ''
-        if ($rawTarget.Contains('description')) {
-            if (-not ($rawTarget['description'] -is [string]) -or $rawTarget['description'].IndexOf([char]0) -ge 0) {
-                throw "Field 'description' in $tCtx must be a string without NUL characters."
+        $hasExpectedGroups = $rawTarget.Contains('expected_groups')
+        $expectedGroups = Read-IfsTestStringArrayField -Dict $rawTarget -Key 'expected_groups' -Context $tCtx -NonEmpty -ValidateItem {
+            param($g, $c)
+            if (-not (Test-IfsTestGroupName -GroupName $g)) {
+                throw "Invalid group name '$g' in 'expected_groups' of $c."
             }
-            $tDesc = $rawTarget['description']
-        }
-
-        $extends = ''
-        if ($rawTarget.Contains('extends')) {
-            $e = $rawTarget['extends']
-            if (-not ($e -is [string]) -or [string]::IsNullOrWhiteSpace($e) -or $e.IndexOf([char]0) -ge 0) {
-                throw "Field 'extends' in $tCtx must be a non-empty string."
-            }
-            $extends = $e
-        }
-
-        $extendsFile = ''
-        if ($rawTarget.Contains('extends_file')) {
-            $ef = $rawTarget['extends_file']
-            if (-not ($ef -is [string]) -or [string]::IsNullOrWhiteSpace($ef) -or $ef.IndexOf([char]0) -ge 0) {
-                throw "Field 'extends_file' in $tCtx must be a non-empty string."
-            }
-            $extendsFile = $ef
         }
 
         $xfails = Get-IfsTestOrdinalDictionary
@@ -879,34 +897,18 @@ function Read-IfsTestBaselineManifest {
             }
         }
 
-        $removeXfails = @()
-        if ($rawTarget.Contains('remove_xfails')) {
-            $rawRem = $rawTarget['remove_xfails']
-            if (-not ($rawRem -is [System.Array])) {
-                throw "Field 'remove_xfails' in $tCtx must be a JSON array."
+        $removeXfails = Read-IfsTestStringArrayField -Dict $rawTarget -Key 'remove_xfails' -Context $tCtx -ValidateItem {
+            param($rid, $c)
+            if (-not (Test-IfsTestId -TestId $rid)) {
+                throw "Invalid test ID '$rid' in 'remove_xfails' of $c."
             }
-            $seenRem = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $remList = [System.Collections.Generic.List[string]]::new()
-            foreach ($rid in $rawRem) {
-                if (-not ($rid -is [string])) {
-                    throw "Entries in 'remove_xfails' of $tCtx must be strings."
-                }
-                if (-not (Test-IfsTestId -TestId $rid)) {
-                    throw "Invalid test ID '$rid' in 'remove_xfails' of $tCtx."
-                }
-                if (-not $seenRem.Add($rid)) {
-                    throw "Duplicate test ID '$rid' in 'remove_xfails' of $tCtx."
-                }
-                $remList.Add($rid)
-            }
-            $removeXfails = $remList.ToArray()
         }
 
         if (-not [string]::IsNullOrEmpty($extendsFile) -and [string]::IsNullOrEmpty($extends)) {
-            throw "Target '$tName' in manifest '$Path' specifies 'extends_file' without 'extends'."
+            throw "Target '$tName' in $manifestCtx specifies 'extends_file' without 'extends'."
         }
         if ($removeXfails.Count -gt 0 -and [string]::IsNullOrEmpty($extends)) {
-            throw "Target '$tName' in manifest '$Path' specifies 'remove_xfails' without 'extends'."
+            throw "Target '$tName' in $manifestCtx specifies 'remove_xfails' without 'extends'."
         }
         foreach ($rid in $removeXfails) {
             if ($xfails.Contains($rid)) {
@@ -915,13 +917,15 @@ function Read-IfsTestBaselineManifest {
         }
 
         $targets[$tName] = @{
-            Name         = $tName
-            IsAbstract   = $isAbstract
-            Description  = $tDesc
-            Extends      = $extends
-            ExtendsFile  = $extendsFile
-            Xfails       = $xfails
-            RemoveXfails = $removeXfails
+            Name              = $tName
+            IsAbstract        = $isAbstract
+            Description       = $tDesc
+            Extends           = $extends
+            ExtendsFile       = $extendsFile
+            HasExpectedGroups = $hasExpectedGroups
+            ExpectedGroups    = $expectedGroups
+            Xfails            = $xfails
+            RemoveXfails      = $removeXfails
         }
     }
 
@@ -945,7 +949,7 @@ function Get-IfsTestNormalizedFileKey {
     return $full
 }
 
-function Resolve-IfsTestTargetEntriesRecursive {
+function Resolve-IfsTestTargetRecursive {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string]$TargetName,
@@ -958,7 +962,6 @@ function Resolve-IfsTestTargetEntriesRecursive {
         $ManifestCache[$fileKey] = Read-IfsTestBaselineManifest -Path $FilePath
     }
     $manifest = $ManifestCache[$fileKey]
-
     if (-not $manifest.Targets.Contains($TargetName)) {
         throw "Baseline target '$TargetName' not found in manifest '$($manifest.Path)'."
     }
@@ -974,7 +977,8 @@ function Resolve-IfsTestTargetEntriesRecursive {
     $VisitStack.Add($nodeKey)
     try {
         $targetDef = $manifest.Targets[$TargetName]
-        $resolved = Get-IfsTestOrdinalDictionary
+        $resolvedEntries = Get-IfsTestOrdinalDictionary
+        $resolvedGroups = @()
 
         if (-not [string]::IsNullOrEmpty($targetDef.Extends)) {
             $parentFile = $manifest.Path
@@ -986,28 +990,35 @@ function Resolve-IfsTestTargetEntriesRecursive {
                     $parentFile = [System.IO.Path]::GetFullPath((Join-Path -Path $parentDir -ChildPath $targetDef.ExtendsFile))
                 }
             }
-            $parentEntries = Resolve-IfsTestTargetEntriesRecursive `
+            $parentRes = Resolve-IfsTestTargetRecursive `
                 -FilePath $parentFile `
                 -TargetName $targetDef.Extends `
                 -ManifestCache $ManifestCache `
                 -VisitStack $VisitStack
 
-            foreach ($k in @($parentEntries.Keys)) {
-                $resolved[$k] = $parentEntries[$k]
+            foreach ($k in @($parentRes.Entries.Keys)) {
+                $resolvedEntries[$k] = $parentRes.Entries[$k]
             }
+            $resolvedGroups = @($parentRes.ExpectedGroups)
             foreach ($remId in $targetDef.RemoveXfails) {
-                if (-not $resolved.Contains($remId)) {
+                if (-not $resolvedEntries.Contains($remId)) {
                     throw "Target '$TargetName' remove_xfails entry '$remId' does not exist in resolved parent '$($targetDef.Extends)'."
                 }
-                $resolved.Remove($remId)
+                $resolvedEntries.Remove($remId)
             }
         }
 
+        if ($targetDef.HasExpectedGroups) {
+            $resolvedGroups = @($targetDef.ExpectedGroups)
+        }
         foreach ($tid in @($targetDef.Xfails.Keys)) {
-            $resolved[$tid] = $targetDef.Xfails[$tid]
+            $resolvedEntries[$tid] = $targetDef.Xfails[$tid]
         }
 
-        return $resolved
+        return @{
+            Entries        = $resolvedEntries
+            ExpectedGroups = $resolvedGroups
+        }
     } finally {
         $VisitStack.RemoveAt($VisitStack.Count - 1)
     }
@@ -1026,17 +1037,8 @@ function Test-IfsTestEntryMatchesHost {
     if ($null -ne $Entry.OsMaxBuild -and $OsBuild -gt [uint32]$Entry.OsMaxBuild) {
         return $false
     }
-    if (@($Entry.Arch).Count -gt 0) {
-        $matched = $false
-        foreach ($a in $Entry.Arch) {
-            if ($a -ceq $Arch) {
-                $matched = $true
-                break
-            }
-        }
-        if (-not $matched) {
-            return $false
-        }
+    if (@($Entry.Arch).Count -gt 0 -and -not (Test-IfsTestOrdinalContains -Items @($Entry.Arch) -Value $Arch)) {
+        return $false
     }
     return $true
 }
@@ -1045,14 +1047,10 @@ function Resolve-IfsTestBaselineTarget {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [AllowEmptyString()]
-        [string]$Target = '',
-        [Parameter(Mandatory = $true)]
-        [uint32]$OsBuild,
-        [Parameter(Mandatory = $true)]
-        [string]$Arch
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyString()][string]$Target = '',
+        [Parameter(Mandatory = $true)][uint32]$OsBuild,
+        [Parameter(Mandatory = $true)][string]$Arch
     )
 
     $normalizedArch = ConvertTo-IfsTestNormalizedArch -Arch $Arch
@@ -1087,28 +1085,29 @@ function Resolve-IfsTestBaselineTarget {
     $cache = @{}
     $cache[(Get-IfsTestNormalizedFileKey -FilePath $fullPath)] = $manifest
     $stack = [System.Collections.Generic.List[string]]::new()
-    $allEntries = Resolve-IfsTestTargetEntriesRecursive `
+    $resolved = Resolve-IfsTestTargetRecursive `
         -FilePath $fullPath `
         -TargetName $selectedTarget `
         -ManifestCache $cache `
         -VisitStack $stack
 
     $activeEntries = Get-IfsTestOrdinalDictionary
-    foreach ($tid in @($allEntries.Keys)) {
-        $entry = $allEntries[$tid]
+    foreach ($tid in @($resolved.Entries.Keys)) {
+        $entry = $resolved.Entries[$tid]
         if (Test-IfsTestEntryMatchesHost -Entry $entry -OsBuild $OsBuild -Arch $normalizedArch) {
             $activeEntries[$tid] = $entry
         }
     }
 
     return @{
-        ManifestPath  = $Path
-        FullPath      = $fullPath
-        Target        = $selectedTarget
-        OsBuild       = $OsBuild
-        Arch          = $normalizedArch
-        AllEntries    = $allEntries
-        ActiveEntries = $activeEntries
+        ManifestPath   = $Path
+        FullPath       = $fullPath
+        Target         = $selectedTarget
+        OsBuild        = $OsBuild
+        Arch           = $normalizedArch
+        ExpectedGroups = @($resolved.ExpectedGroups)
+        AllEntries     = $resolved.Entries
+        ActiveEntries  = $activeEntries
     }
 }
 
@@ -1116,8 +1115,8 @@ function Test-IfsTestBaselineManifest {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$AllowAbstractOnly
     )
 
     $fullPath = Resolve-IfsTestFullPath -Path $Path
@@ -1128,7 +1127,7 @@ function Test-IfsTestBaselineManifest {
     $concreteCount = 0
     foreach ($tName in @($manifest.Targets.Keys)) {
         $stack = [System.Collections.Generic.List[string]]::new()
-        [void](Resolve-IfsTestTargetEntriesRecursive `
+        [void](Resolve-IfsTestTargetRecursive `
             -FilePath $fullPath `
             -TargetName $tName `
             -ManifestCache $cache `
@@ -1137,7 +1136,7 @@ function Test-IfsTestBaselineManifest {
             $concreteCount++
         }
     }
-    if ($concreteCount -eq 0) {
+    if ($concreteCount -eq 0 -and -not $AllowAbstractOnly) {
         throw "Baseline manifest '$Path' contains no non-abstract targets."
     }
     return @{
@@ -1188,6 +1187,136 @@ function Add-IfsTestOutcomeToCounts {
     }
 }
 
+function Resolve-IfsTestRecordOutcome {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Record,
+        [AllowNull()][hashtable]$ActiveEntry
+    )
+
+    $recToken = if ($Record.ContainsKey('TestToken')) { $Record.TestToken } else { $Record.TestName }
+    $isGuardedName = ($script:IfsTestGuardedCreateProcTests -contains $Record.TestName) -or
+        ($script:IfsTestGuardedCreateProcTests -contains $recToken) -or
+        ($Record.TestName -eq '<unknown>') -or
+        ($recToken -eq '<unknown>')
+    $isUnmaskable = $Record.HasCreateProcHit -and $isGuardedName
+    $statusMismatch = $false
+    $outcome = 'FAIL'
+
+    if ($isUnmaskable) {
+        $outcome = 'FAIL'
+    } elseif ($Record.Passed) {
+        if ($null -eq $ActiveEntry) {
+            $outcome = 'PASS'
+        } elseif ($ActiveEntry.AllowXpass) {
+            $outcome = 'XPASS_ALLOWED'
+        } else {
+            $outcome = 'XPASS'
+        }
+    } elseif ($null -ne $ActiveEntry) {
+        $expected = @($ActiveEntry.ExpectedStatuses)
+        if ($expected.Count -gt 0) {
+            foreach ($obsSt in @($Record.FailureStatuses)) {
+                if (-not (Test-IfsTestOrdinalContains -Items $expected -Value $obsSt)) {
+                    $statusMismatch = $true
+                    break
+                }
+            }
+        }
+        $outcome = if ($statusMismatch) { 'FAIL' } else { 'XFAIL' }
+    }
+
+    return @{
+        Outcome        = $outcome
+        Unmaskable     = $isUnmaskable
+        StatusMismatch = $statusMismatch
+    }
+}
+
+function Resolve-IfsTestExitPolicy {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Summary,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$UnmaskableFailures,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$IncompleteGroups,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$MissingGroups,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$MalformedBlocks,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$UnobservedXfails,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$CleanupWarnings,
+        [Parameter(Mandatory = $true)][string]$XpassPolicy,
+        [Parameter(Mandatory = $true)][string]$FailurePolicy,
+        [bool]$IsFilteredRun
+    )
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $exitCode = 0
+    $errorSummary = ''
+    $unobservedGated = (-not $IsFilteredRun -and $UnobservedXfails.Count -gt 0)
+    $warnedOnUnobserved = $false
+
+    # Exit code precedence:
+    #   1. Unmaskable C0000095 failure -> exit 1 (never downgraded)
+    #   2. Zero tests / truncated group / missing expected group / malformed block -> exit 2 (never downgraded)
+    #   3. Unexpected FAIL / status mismatch -> exit 1 (or 0 + warning under FailurePolicy=warn)
+    #   4. Disallowed XPASS or unfiltered unobserved active baseline entries under XpassPolicy=fail
+    #      -> exit 3 (or 0 + warning under FailurePolicy=warn)
+    #   5. Otherwise -> exit 0
+    if ($UnmaskableFailures.Count -gt 0) {
+        $exitCode = 1
+        $errorSummary = "IFSTest CreateProcessWithLogonW regression detected ($($UnmaskableFailures -join '; '))."
+    } elseif ($Summary.total -eq 0) {
+        $exitCode = 2
+        $errorSummary = 'IFSTest produced zero parsed test results.'
+    } elseif ($IncompleteGroups.Count -gt 0 -or $MissingGroups.Count -gt 0 -or $MalformedBlocks.Count -gt 0) {
+        $exitCode = 2
+        $parts = [System.Collections.Generic.List[string]]::new()
+        if ($IncompleteGroups.Count -gt 0) {
+            $parts.Add("truncated group(s) missing IFSTEST_INFO_END_OF_GROUP: $($IncompleteGroups -join ', ')")
+        }
+        if ($MissingGroups.Count -gt 0) {
+            $parts.Add("missing expected group(s): $($MissingGroups -join ', ')")
+        }
+        if ($MalformedBlocks.Count -gt 0) {
+            $parts.Add("malformed record(s): $($MalformedBlocks -join '; ')")
+        }
+        $errorSummary = "IFSTest output incomplete or malformed ($($parts.ToArray() -join '; '))."
+    } elseif ($Summary.fail -gt 0) {
+        if ($FailurePolicy -eq 'warn') {
+            $warnings.Add("IFSTest reported $($Summary.fail) unexpected failure(s) under FailurePolicy=warn (not failing run).")
+        } else {
+            $exitCode = 1
+            $errorSummary = "IFSTest reported $($Summary.fail) unexpected failure(s)."
+        }
+    } elseif ($XpassPolicy -eq 'fail' -and ($Summary.xpass -gt 0 -or $unobservedGated)) {
+        $staleParts = [System.Collections.Generic.List[string]]::new()
+        if ($Summary.xpass -gt 0) {
+            $staleParts.Add("$($Summary.xpass) unexpected pass(es) (XPASS)")
+        }
+        if ($unobservedGated) {
+            $staleParts.Add("$($UnobservedXfails.Count) unobserved active baseline entry/entries ($($UnobservedXfails -join ', '))")
+            $warnedOnUnobserved = $true
+        }
+        $staleDesc = $staleParts.ToArray() -join ' and '
+        if ($FailurePolicy -eq 'warn') {
+            $warnings.Add("IFSTest reported $staleDesc under FailurePolicy=warn (not failing run).")
+        } else {
+            $exitCode = 3
+            $errorSummary = "IFSTest reported $staleDesc; update baseline manifest or check for skipped test groups."
+        }
+    }
+
+    if ($UnobservedXfails.Count -gt 0 -and -not $warnedOnUnobserved) {
+        $warnings.Add("IFSTest baseline has $($UnobservedXfails.Count) active entry/entries not observed in output: $($UnobservedXfails -join ', ').")
+    }
+    if ($CleanupWarnings.Count -gt 0) {
+        $warnings.Add("IFSTest emitted $($CleanupWarnings.Count) IfsTestRtl cleanup warning(s) (4000000C).")
+    }
+
+    return @{
+        ExitCode     = $exitCode
+        ErrorSummary = $errorSummary
+        Warnings     = $warnings.ToArray()
+    }
+}
+
 function Invoke-IfsTestEvaluation {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -1201,7 +1330,9 @@ function Invoke-IfsTestEvaluation {
         [uint32]$OsBuild = 0,
         [AllowEmptyString()][string]$Arch = '',
         [int64]$DurationMs = 0,
-        [switch]$IsFilteredRun
+        [switch]$IsFilteredRun,
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExcludedGroups = @(),
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExcludedTests = @()
     )
 
     $effectiveBuild = if ($OsBuild -gt 0) { $OsBuild } else { [uint32]$ResolvedBaseline.OsBuild }
@@ -1211,216 +1342,110 @@ function Invoke-IfsTestEvaluation {
         $ResolvedBaseline.Arch
     }
     $activeEntries = $ResolvedBaseline.ActiveEntries
-    $guardedNames = $script:IfsTestGuardedCreateProcTests
 
     $evaluatedTests = [System.Collections.Generic.List[object]]::new()
     $summary = Get-IfsTestEmptyCounts
     $byGroup = Get-IfsTestOrdinalDictionary
     $unmaskableFailures = [System.Collections.Generic.List[string]]::new()
-    $guardedSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $guardedLineByName = Get-IfsTestOrdinalDictionary
-    if ($ParsedOutput.ContainsKey('CreateProcFailures') -and $null -ne $ParsedOutput.CreateProcFailures) {
-        foreach ($gLine in @($ParsedOutput.CreateProcFailures.Guarded)) {
-            $gName = if ($gLine -match '^([^:]+):') { $Matches[1].Trim() } else { '<unknown>' }
-            if (-not $guardedLineByName.Contains($gName)) {
-                $guardedLineByName[$gName] = $gLine
-            }
-        }
-    }
 
     foreach ($rec in @($ParsedOutput.Tests)) {
-        $testId = $rec.Id
-        $group = $rec.Group
-        $testName = $rec.TestName
-        $activeEntry = if ($activeEntries.Contains($testId)) { $activeEntries[$testId] } else { $null }
-
-        $isUnmaskable = $false
-        $hasC0000095 = $false
-        foreach ($st in @($rec.FailureStatuses)) {
-            if ($st -ceq 'C0000095') {
-                $hasC0000095 = $true
-                break
-            }
+        $activeEntry = if ($activeEntries.Contains($rec.Id)) { $activeEntries[$rec.Id] } else { $null }
+        $cls = Resolve-IfsTestRecordOutcome -Record $rec -ActiveEntry $activeEntry
+        if ($cls.Unmaskable) {
+            $unmaskableFailures.Add($rec.CreateProcLine)
         }
-        $hasGuardedCreateProcHit = $guardedLineByName.Contains($testName)
-        if (($hasC0000095 -or $hasGuardedCreateProcHit) -and (($guardedNames -contains $testName) -or $testName -eq '<unknown>')) {
-            $isUnmaskable = $true
-            [void]$guardedSeen.Add($testName)
-            $unmaskDetail = if ($hasGuardedCreateProcHit) { $guardedLineByName[$testName] } else { "${testId}: C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)" }
-            $unmaskableFailures.Add($unmaskDetail)
+        if (-not $byGroup.Contains($rec.Group)) {
+            $byGroup[$rec.Group] = Get-IfsTestEmptyCounts
         }
-
-        $statusMismatch = $false
-        $outcome = 'FAIL'
-        if ($isUnmaskable) {
-            $outcome = 'FAIL'
-        } elseif ($rec.Passed) {
-            if ($null -eq $activeEntry) {
-                $outcome = 'PASS'
-            } elseif ($activeEntry.AllowXpass) {
-                $outcome = 'XPASS_ALLOWED'
-            } else {
-                $outcome = 'XPASS'
-            }
-        } else {
-            if ($null -eq $activeEntry) {
-                $outcome = 'FAIL'
-            } else {
-                $expected = @($activeEntry.ExpectedStatuses)
-                if ($expected.Count -gt 0) {
-                    foreach ($obsSt in @($rec.FailureStatuses)) {
-                        $matched = $false
-                        foreach ($expSt in $expected) {
-                            if ($obsSt -ceq $expSt) {
-                                $matched = $true
-                                break
-                            }
-                        }
-                        if (-not $matched) {
-                            $statusMismatch = $true
-                            break
-                        }
-                    }
-                }
-                if ($statusMismatch) {
-                    $outcome = 'FAIL'
-                } else {
-                    $outcome = 'XFAIL'
-                }
-            }
-        }
-
-        if (-not $byGroup.Contains($group)) {
-            $byGroup[$group] = Get-IfsTestEmptyCounts
-        }
-        Add-IfsTestOutcomeToCounts -Counts $summary -Outcome $outcome
-        Add-IfsTestOutcomeToCounts -Counts $byGroup[$group] -Outcome $outcome
+        Add-IfsTestOutcomeToCounts -Counts $summary -Outcome $cls.Outcome
+        Add-IfsTestOutcomeToCounts -Counts $byGroup[$rec.Group] -Outcome $cls.Outcome
 
         $evaluatedTests.Add(@{
-            Id               = $testId
-            Group            = $group
-            TestName         = $testName
-            Outcome          = $outcome
+            Id               = $rec.Id
+            Group            = $rec.Group
+            TestName         = $rec.TestName
+            Outcome          = $cls.Outcome
             Blocks           = [int]$rec.BlockCount
             FailedBlocks     = [int]$rec.FailedBlockCount
             Statuses         = @($rec.Statuses)
             FailureStatuses  = @($rec.FailureStatuses)
-            Unmaskable       = $isUnmaskable
-            StatusMismatch   = $statusMismatch
+            Unmaskable       = [bool]$cls.Unmaskable
+            StatusMismatch   = [bool]$cls.StatusMismatch
             XfailReason      = if ($null -ne $activeEntry) { $activeEntry.Reason } else { '' }
             ExpectedStatuses = if ($null -ne $activeEntry) { @($activeEntry.ExpectedStatuses) } else { @() }
             Diagnostics      = @($rec.Diagnostics)
         })
     }
 
-    # Catch orphaned/unparseable guarded CreateProcessWithLogonW (C0000095) lines
-    # (for example, outside any valid Test block -> '<unknown>').
-    if ($ParsedOutput.ContainsKey('CreateProcFailures') -and $null -ne $ParsedOutput.CreateProcFailures) {
-        foreach ($gLine in @($ParsedOutput.CreateProcFailures.Guarded)) {
-            $gName = if ($gLine -match '^([^:]+):') { $Matches[1].Trim() } else { '<unknown>' }
-            if (-not $guardedSeen.Contains($gName)) {
-                [void]$guardedSeen.Add($gName)
-                $unmaskableFailures.Add($gLine)
-                $synthGroup = '<unknown>'
-                $synthId = "${synthGroup}.${gName}"
-                if (-not $byGroup.Contains($synthGroup)) {
-                    $byGroup[$synthGroup] = Get-IfsTestEmptyCounts
-                }
-                Add-IfsTestOutcomeToCounts -Counts $summary -Outcome 'FAIL'
-                Add-IfsTestOutcomeToCounts -Counts $byGroup[$synthGroup] -Outcome 'FAIL'
-                $evaluatedTests.Add(@{
-                    Id               = $synthId
-                    Group            = $synthGroup
-                    TestName         = $gName
-                    Outcome          = 'FAIL'
-                    Blocks           = 1
-                    FailedBlocks     = 1
-                    Statuses         = @('C0000095')
-                    FailureStatuses  = @('C0000095')
-                    Unmaskable       = $true
-                    StatusMismatch   = $false
-                    XfailReason      = ''
-                    ExpectedStatuses = @()
-                    Diagnostics      = @($gLine)
-                })
+    foreach ($orphanLine in @($ParsedOutput.OrphanedCreateProcHits)) {
+        $unmaskableFailures.Add($orphanLine)
+        $synthGroup = '<unknown>'
+        if (-not $byGroup.Contains($synthGroup)) {
+            $byGroup[$synthGroup] = Get-IfsTestEmptyCounts
+        }
+        Add-IfsTestOutcomeToCounts -Counts $summary -Outcome 'FAIL'
+        Add-IfsTestOutcomeToCounts -Counts $byGroup[$synthGroup] -Outcome 'FAIL'
+        $evaluatedTests.Add(@{
+            Id               = '<unknown>.<unknown>'
+            Group            = $synthGroup
+            TestName         = '<unknown>'
+            Outcome          = 'FAIL'
+            Blocks           = 1
+            FailedBlocks     = 1
+            Statuses         = @('C0000095')
+            FailureStatuses  = @('C0000095')
+            Unmaskable       = $true
+            StatusMismatch   = $false
+            XfailReason      = ''
+            ExpectedStatuses = @()
+            Diagnostics      = @($orphanLine)
+        })
+    }
+
+    $exclGroupsArr = if ($null -eq $ExcludedGroups) { @() } else { @($ExcludedGroups) }
+    $exclTestsArr = if ($null -eq $ExcludedTests) { @() } else { @($ExcludedTests) }
+
+    $unobserved = [System.Collections.Generic.List[string]]::new()
+    foreach ($tid in (Sort-IfsTestStringsOrdinal -Values @($activeEntries.Keys))) {
+        if (-not $ParsedOutput.TestsById.Contains($tid)) {
+            $idParts = $tid.Split('.', 2)
+            $isExcluded = ($idParts.Count -eq 2) -and (
+                (Test-IfsTestOrdinalContains -Items $exclGroupsArr -Value $idParts[0]) -or
+                (Test-IfsTestOrdinalContains -Items $exclTestsArr -Value $idParts[1])
+            )
+            if (-not $isExcluded) {
+                $unobserved.Add($tid)
             }
         }
     }
 
-    # Unobserved active baseline entries (sorted lexicographically).
-    $unobserved = [System.Collections.Generic.List[string]]::new()
-    $sortedActiveKeys = Sort-IfsTestStringsOrdinal -Values @($activeEntries.Keys)
-    foreach ($tid in $sortedActiveKeys) {
-        if (-not $ParsedOutput.TestsById.Contains($tid)) {
-            $unobserved.Add($tid)
+    $missingGroups = [System.Collections.Generic.List[string]]::new()
+    if (-not $IsFilteredRun -and $ResolvedBaseline.ContainsKey('ExpectedGroups')) {
+        $observedGroups = @($ParsedOutput.Groups)
+        foreach ($eg in (Sort-IfsTestStringsOrdinal -Values @($ResolvedBaseline.ExpectedGroups))) {
+            if ((Test-IfsTestOrdinalContains -Items $exclGroupsArr -Value $eg)) {
+                continue
+            }
+            if (-not (Test-IfsTestOrdinalContains -Items $observedGroups -Value $eg)) {
+                $missingGroups.Add($eg)
+            }
         }
     }
 
     $incompleteGroups = @($ParsedOutput.IncompleteGroups)
     $malformedBlocks = @($ParsedOutput.MalformedBlocks)
     $cleanupWarnings = @($ParsedOutput.CleanupWarnings)
-    $warnings = [System.Collections.Generic.List[string]]::new()
-    $exitCode = 0
-    $errorSummary = ''
-
-    # Exit code precedence:
-    #   1. Unmaskable C0000095 failure -> exit 1 (even under FailurePolicy=warn)
-    #   2. Zero tests / truncated group / malformed block -> exit 2 (even under FailurePolicy=warn)
-    #   3. Unexpected FAIL / status mismatch -> exit 1 (or 0 + warning under FailurePolicy=warn)
-    #   4. Disallowed XPASS or unfiltered unobserved active baseline entries under xpass_policy=fail
-    #      -> exit 3 (or 0 + warning under FailurePolicy=warn)
-    #   5. Otherwise -> exit 0
-    $unobservedGated = (-not $IsFilteredRun -and $unobserved.Count -gt 0)
-    $warnedOnUnobserved = $false
-    if ($unmaskableFailures.Count -gt 0) {
-        $exitCode = 1
-        $errorSummary = "IFSTest CreateProcessWithLogonW regression detected ($($unmaskableFailures.ToArray() -join '; '))."
-    } elseif ($summary.total -eq 0) {
-        $exitCode = 2
-        $errorSummary = 'IFSTest produced zero parsed test results.'
-    } elseif ($incompleteGroups.Count -gt 0 -or $malformedBlocks.Count -gt 0) {
-        $exitCode = 2
-        $parts = [System.Collections.Generic.List[string]]::new()
-        if ($incompleteGroups.Count -gt 0) {
-            $parts.Add("truncated group(s) missing IFSTEST_INFO_END_OF_GROUP: $($incompleteGroups -join ', ')")
-        }
-        if ($malformedBlocks.Count -gt 0) {
-            $parts.Add("malformed record(s): $($malformedBlocks -join '; ')")
-        }
-        $errorSummary = "IFSTest output incomplete or malformed ($($parts.ToArray() -join '; '))."
-    } elseif ($summary.fail -gt 0) {
-        if ($FailurePolicy -eq 'warn') {
-            $exitCode = 0
-            $warnings.Add("IFSTest reported $($summary.fail) unexpected failure(s) under FailurePolicy=warn (not failing run).")
-        } else {
-            $exitCode = 1
-            $errorSummary = "IFSTest reported $($summary.fail) unexpected failure(s)."
-        }
-    } elseif ($XpassPolicy -eq 'fail' -and ($summary.xpass -gt 0 -or $unobservedGated)) {
-        $staleParts = [System.Collections.Generic.List[string]]::new()
-        if ($summary.xpass -gt 0) {
-            $staleParts.Add("$($summary.xpass) unexpected pass(es) (XPASS)")
-        }
-        if ($unobservedGated) {
-            $staleParts.Add("$($unobserved.Count) unobserved active baseline entry/entries ($($unobserved.ToArray() -join ', '))")
-            $warnedOnUnobserved = $true
-        }
-        $staleDesc = $staleParts.ToArray() -join ' and '
-        if ($FailurePolicy -eq 'warn') {
-            $exitCode = 0
-            $warnings.Add("IFSTest reported $staleDesc under FailurePolicy=warn (not failing run).")
-        } else {
-            $exitCode = 3
-            $errorSummary = "IFSTest reported $staleDesc; update baseline manifest or check for skipped test groups."
-        }
-    }
-
-    if ($unobserved.Count -gt 0 -and -not $warnedOnUnobserved) {
-        $warnings.Add("IFSTest baseline has $($unobserved.Count) active entry/entries not observed in output: $($unobserved.ToArray() -join ', ').")
-    }
-    if ($cleanupWarnings.Count -gt 0) {
-        $warnings.Add("IFSTest emitted $($cleanupWarnings.Count) IfsTestRtl cleanup warning(s) (4000000C).")
-    }
+    $policy = Resolve-IfsTestExitPolicy `
+        -Summary $summary `
+        -UnmaskableFailures $unmaskableFailures.ToArray() `
+        -IncompleteGroups $incompleteGroups `
+        -MissingGroups $missingGroups.ToArray() `
+        -MalformedBlocks $malformedBlocks `
+        -UnobservedXfails $unobserved.ToArray() `
+        -CleanupWarnings $cleanupWarnings `
+        -XpassPolicy $XpassPolicy `
+        -FailurePolicy $FailurePolicy `
+        -IsFilteredRun ([bool]$IsFilteredRun)
 
     return @{
         Target             = $ResolvedBaseline.Target
@@ -1433,14 +1458,15 @@ function Invoke-IfsTestEvaluation {
         FailurePolicy      = $FailurePolicy
         IsFilteredRun      = [bool]$IsFilteredRun
         DurationMs         = $DurationMs
-        ExitCode           = $exitCode
-        ErrorSummary       = $errorSummary
-        Warnings           = $warnings.ToArray()
+        ExitCode           = $policy.ExitCode
+        ErrorSummary       = $policy.ErrorSummary
+        Warnings           = $policy.Warnings
         Summary            = $summary
         ByGroup            = $byGroup
         Tests              = $evaluatedTests.ToArray()
         UnobservedXfails   = $unobserved.ToArray()
         IncompleteGroups   = $incompleteGroups
+        MissingGroups      = $missingGroups.ToArray()
         MalformedBlocks    = $malformedBlocks
         CleanupWarnings    = $cleanupWarnings
         UnmaskableFailures = $unmaskableFailures.ToArray()
@@ -1474,21 +1500,11 @@ function Format-IfsTestScorecardRow {
     $label = Format-IfsTestTruncatedLabel -Label $GroupLabel -Width 24
     $passCol = $Counts.pass + $Counts.xpass_allowed
     $pct = Get-IfsTestScorePercent -Counts $Counts
-    $scoreCell = if ($null -eq $pct) {
-        '    N/A'
-    } else {
-        [string]::Format($inv, '{0,6:F1}%', $pct)
-    }
+    $scoreCell = if ($null -eq $pct) { '    N/A' } else { [string]::Format($inv, '{0,6:F1}%', $pct) }
     return [string]::Format(
         $inv,
         '{0,-24} | {1,5} | {2,5} | {3,5} | {4,5} | {5,4} | {6}',
-        $label,
-        $Counts.total,
-        $passCol,
-        $Counts.xfail,
-        $Counts.xpass,
-        $Counts.fail,
-        $scoreCell
+        $label, $Counts.total, $passCol, $Counts.xfail, $Counts.xpass, $Counts.fail, $scoreCell
     )
 }
 
@@ -1506,21 +1522,12 @@ function Format-IfsTestScorecardTable {
 
     $lines.Add('')
     $lines.Add($bar)
-    $header = "HLK IFSTest Scorecard [target: $($Evaluation.Target) | arch: $($Evaluation.Arch)]"
-    $lines.Add($header)
+    $lines.Add("HLK IFSTest Scorecard [target: $($Evaluation.Target) | arch: $($Evaluation.Arch)]")
     $metaParts = [System.Collections.Generic.List[string]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($Evaluation.RootPath)) {
-        $metaParts.Add("Root: $($Evaluation.RootPath)")
-    }
-    if ($Evaluation.OsBuild -gt 0) {
-        $metaParts.Add("OS build $($Evaluation.OsBuild)")
-    }
-    if ($Evaluation.FailurePolicy -eq 'warn') {
-        $metaParts.Add('Policy: warn')
-    }
-    if ($metaParts.Count -gt 0) {
-        $lines.Add(($metaParts.ToArray() -join ' | '))
-    }
+    if (-not [string]::IsNullOrWhiteSpace($Evaluation.RootPath)) { $metaParts.Add("Root: $($Evaluation.RootPath)") }
+    if ($Evaluation.OsBuild -gt 0) { $metaParts.Add("OS build $($Evaluation.OsBuild)") }
+    if ($Evaluation.FailurePolicy -eq 'warn') { $metaParts.Add('Policy: warn') }
+    if ($metaParts.Count -gt 0) { $lines.Add(($metaParts.ToArray() -join ' | ')) }
     $lines.Add($bar)
     $lines.Add('Group                    | Total |  Pass | XFail | XPass | Fail |   Score')
     $lines.Add($sep)
@@ -1544,15 +1551,10 @@ function Format-IfsTestScorecardTable {
     $footerParts = [System.Collections.Generic.List[string]]::new()
     $footerParts.Add("Result: $exitLabel (exit $($Evaluation.ExitCode))")
     $footerParts.Add("Elapsed: $elapsedSec")
-    if ($Evaluation.Summary.xpass_allowed -gt 0) {
-        $footerParts.Add("XPassAllowed: $($Evaluation.Summary.xpass_allowed) (in Pass)")
-    }
-    if (@($Evaluation.UnobservedXfails).Count -gt 0) {
-        $footerParts.Add("UnobservedXFails: $(@($Evaluation.UnobservedXfails).Count)")
-    }
-    if (@($Evaluation.CleanupWarnings).Count -gt 0) {
-        $footerParts.Add("CleanupWarnings: $(@($Evaluation.CleanupWarnings).Count)")
-    }
+    if ($Evaluation.Summary.xpass_allowed -gt 0) { $footerParts.Add("XPassAllowed: $($Evaluation.Summary.xpass_allowed) (in Pass)") }
+    if (@($Evaluation.UnobservedXfails).Count -gt 0) { $footerParts.Add("UnobservedXFails: $(@($Evaluation.UnobservedXfails).Count)") }
+    if (@($Evaluation.MissingGroups).Count -gt 0) { $footerParts.Add("MissingGroups: $(@($Evaluation.MissingGroups).Count)") }
+    if (@($Evaluation.CleanupWarnings).Count -gt 0) { $footerParts.Add("CleanupWarnings: $(@($Evaluation.CleanupWarnings).Count)") }
     $lines.Add(($footerParts.ToArray() -join ' | '))
 
     $sortedTests = Sort-IfsTestRecordsById -Records $Evaluation.Tests
@@ -1564,15 +1566,11 @@ function Format-IfsTestScorecardTable {
         foreach ($t in $failTests) {
             $tags = [System.Collections.Generic.List[string]]::new()
             if ($t.Unmaskable) { $tags.Add('unmaskable') }
-            if ($t.StatusMismatch) {
-                $tags.Add("status mismatch; expected: $($t.ExpectedStatuses -join ', ')")
-            }
+            if ($t.StatusMismatch) { $tags.Add("status mismatch; expected: $($t.ExpectedStatuses -join ', ')") }
             $tagSuffix = if ($tags.Count -gt 0) { " ($($tags.ToArray() -join '; '))" } else { '' }
             $statusSuffix = if (@($t.FailureStatuses).Count -gt 0) { " [$($t.FailureStatuses -join ', ')]" } else { '' }
             $lines.Add("  [FAIL] $($t.Id)$statusSuffix$tagSuffix")
-            if (@($t.Diagnostics).Count -gt 0) {
-                $lines.Add("    $($t.Diagnostics[0])")
-            }
+            if (@($t.Diagnostics).Count -gt 0) { $lines.Add("    $($t.Diagnostics[0])") }
         }
     }
 
@@ -1582,9 +1580,7 @@ function Format-IfsTestScorecardTable {
         $lines.Add("Unexpected PASSES / XPASS ($($xpassTests.Count)):")
         foreach ($t in $xpassTests) {
             $lines.Add("  [XPASS] $($t.Id)")
-            if (-not [string]::IsNullOrWhiteSpace($t.XfailReason)) {
-                $lines.Add("    Baseline reason: $($t.XfailReason)")
-            }
+            if (-not [string]::IsNullOrWhiteSpace($t.XfailReason)) { $lines.Add("    Baseline reason: $($t.XfailReason)") }
         }
     }
 
@@ -1593,6 +1589,14 @@ function Format-IfsTestScorecardTable {
         $lines.Add("Incomplete Groups ($(@($Evaluation.IncompleteGroups).Count)):")
         foreach ($ig in @($Evaluation.IncompleteGroups)) {
             $lines.Add("  [INCOMPLETE] $ig (missing 40000006 IFSTEST_INFO_END_OF_GROUP)")
+        }
+    }
+
+    if (@($Evaluation.MissingGroups).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add("Missing Expected Groups ($(@($Evaluation.MissingGroups).Count)):")
+        foreach ($mg in @($Evaluation.MissingGroups)) {
+            $lines.Add("  [MISSING] $mg")
         }
     }
 
@@ -1665,6 +1669,7 @@ function Build-IfsTestScorecardObject {
     $summaryObj['unobserved_xfails'] = @($Evaluation.UnobservedXfails).Count
     $summaryObj['cleanup_warnings'] = @($Evaluation.CleanupWarnings).Count
     $summaryObj['incomplete_groups'] = @($Evaluation.IncompleteGroups).Count
+    $summaryObj['missing_groups'] = @($Evaluation.MissingGroups).Count
     $summaryObj['malformed_blocks'] = @($Evaluation.MalformedBlocks).Count
     $root['summary'] = $summaryObj
 
@@ -1676,12 +1681,12 @@ function Build-IfsTestScorecardObject {
 
     $root['unobserved_xfails'] = @($Evaluation.UnobservedXfails)
     $root['incomplete_groups'] = @($Evaluation.IncompleteGroups)
+    $root['missing_groups'] = @($Evaluation.MissingGroups)
     $root['malformed_blocks'] = @($Evaluation.MalformedBlocks)
     $root['cleanup_warnings'] = @($Evaluation.CleanupWarnings)
 
     $testsList = [System.Collections.Generic.List[object]]::new()
-    $sortedTests = Sort-IfsTestRecordsById -Records $Evaluation.Tests
-    foreach ($t in $sortedTests) {
+    foreach ($t in (Sort-IfsTestRecordsById -Records $Evaluation.Tests)) {
         $rec = Get-IfsTestOrdinalDictionary
         $rec['id'] = $t.Id
         $rec['group'] = $t.Group
@@ -1719,6 +1724,5 @@ function Write-IfsTestScorecardJson {
     if (-not $json.EndsWith("`n")) {
         $json += "`n"
     }
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText($fullPath, $json, $utf8NoBom)
+    [System.IO.File]::WriteAllText($fullPath, $json, [System.Text.UTF8Encoding]::new($false))
 }

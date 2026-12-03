@@ -142,28 +142,30 @@ def _collect_card_diagnostics(
   xpasses = [t for t in tests_list if isinstance(t, dict) and t.get('outcome') == 'XPASS']
   raw_incomplete = data.get('incomplete_groups')
   incomplete = [str(g) for g in raw_incomplete] if isinstance(raw_incomplete, list) else []
+  raw_missing = data.get('missing_groups')
+  missing = [str(g) for g in raw_missing] if isinstance(raw_missing, list) else []
   raw_malformed = data.get('malformed_blocks')
   malformed = [str(m) for m in raw_malformed] if isinstance(raw_malformed, list) else []
   raw_unobserved = data.get('unobserved_xfails')
   unobserved = [str(u) for u in raw_unobserved] if isinstance(raw_unobserved, list) else []
   exit_code = _as_int(data.get('exit_code'), 0)
 
-  if not fails and not xpasses and not incomplete and not malformed and not unobserved and exit_code == 0:
+  if not fails and not xpasses and not incomplete and not missing and not malformed and not unobserved and exit_code == 0:
     return []
 
   lines: list[str] = [f'#### {_escape_md_inline(suite_label)}: `{_escape_md_inline(target)}` ({_escape_md_inline(arch)})']
-  if (
+  if exit_code == 2 and _as_int(data.get('summary', {}).get('total')) == 0:
+    lines.append('- Exited with code `2` (zero parsed test results).')
+  elif (
       exit_code != 0
       and not fails
       and not xpasses
       and not incomplete
+      and not missing
       and not malformed
       and not (exit_code == 3 and unobserved)
   ):
-    if exit_code == 2 and _as_int(data.get('summary', {}).get('total')) == 0:
-      lines.append('- Exited with code `2` (zero parsed test results).')
-    else:
-      lines.append(f'- Exited with code `{exit_code}`.')
+    lines.append(f'- Exited with code `{exit_code}`.')
 
   for t in fails:
     tid = _escape_md_inline(str(t.get('id') or '<unknown>'))
@@ -212,6 +214,10 @@ def _collect_card_diagnostics(
   if incomplete:
     joined = ', '.join(f'`{_escape_md_inline(g)}`' for g in incomplete)
     lines.append(f'- **Incomplete groups** (missing `40000006` trailer): {joined}')
+
+  if missing:
+    joined = ', '.join(f'`{_escape_md_inline(g)}`' for g in missing)
+    lines.append(f'- **Missing expected groups**: {joined}')
 
   if malformed:
     for msg in malformed:
