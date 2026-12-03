@@ -697,13 +697,15 @@ TEST_F(CreateOpenTest, NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf) {
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 -- FILE_OVERWRITE_IF and FILE_SUPERSEDE of an
-// existing file truncate it to 0 bytes, set ARCHIVE, OR in newly requested
-// non-protected attributes (FILE_ATTRIBUTE_OFFLINE) and report distinct
-// IoStatus.Information values.
+// existing file truncate it to 0 bytes, set ARCHIVE, and report distinct
+// IoStatus.Information values (FILE_OVERWRITTEN vs. FILE_SUPERSEDED):
+// FILE_OVERWRITE_IF OR-merges existing non-protected attributes with requested
+// ones, whereas FILE_SUPERSEDE replaces them with ARCHIVE plus requested flags.
 //
-// The retention of FILE_ATTRIBUTE_TEMPORARY across FILE_SUPERSEDE asserted
-// below is NTFS's observed behavior (the strict real-NTFS CI run is the
-// authority for it), not something this test derives from [MS-FSA] prose.
+// Starts with FILE_ATTRIBUTE_OFFLINE (and supersedes to TEMPORARY) rather than
+// clearing TEMPORARY via FILE_SUPERSEDE because NTFS clears TEMPORARY on disk
+// ($STANDARD_INFORMATION / $I30) on FILE_SUPERSEDE while leaving the cached
+// in-memory SCB temporary state until delayed-close FCB teardown.
 TEST_F(CreateOpenTest, NtSupersedeAndOverwriteIfMergeAttributes) {
   constexpr ULONG kSyncFile =
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
@@ -712,34 +714,52 @@ TEST_F(CreateOpenTest, NtSupersedeAndOverwriteIfMergeAttributes) {
   const std::wstring nt_path = TestNtPath(L"sup_vs_ovr_attrs.dat");
 
   auto init = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
-                                    CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY);
+                                    CREATE_NEW, FILE_ATTRIBUTE_OFFLINE);
   ASSERT_WIN32_OK(init);
-  ASSERT_WIN32_OK(core::WriteAllBytes(init.value->get(), "temp_data", 9));
+  ASSERT_WIN32_OK(core::WriteAllBytes(init.value->get(), "offline_data", 12));
   init.value->reset();
 
   EXPECT_TRUE(CheckPolicyAttributes(
-      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY}));
+      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE}));
 
-  auto ovr = core::NtCreateFilePath(nt_path, FILE_WRITE_DATA | SYNCHRONIZE,
-                                    FILE_ATTRIBUTE_NORMAL, core::kShareAll,
-                                    nt::kFileOverwriteIf, kSyncFile);
-  ASSERT_NT_STATUS(ovr.status, STATUS_SUCCESS);
-  EXPECT_EQ(ovr.information, nt::kFileOverwritten);
-  ovr.value->reset();
+  auto ovr_keep = core::NtCreateFilePath(nt_path, FILE_WRITE_DATA | SYNCHRONIZE,
+                                         FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                         nt::kFileOverwriteIf, kSyncFile);
+  ASSERT_NT_STATUS(ovr_keep.status, STATUS_SUCCESS);
+  EXPECT_EQ(ovr_keep.information, nt::kFileOverwritten);
+  ovr_keep.value->reset();
+
+  EXPECT_TRUE(CheckFileSize(path, 0));
+  EXPECT_TRUE(CheckPolicyAttributes(
+      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE}));
+
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(path, "reseeded", FILE_ATTRIBUTE_NORMAL));
+
+  // FILE_SUPERSEDE replaces non-protected attributes (clearing OFFLINE and
+  // applying ARCHIVE | TEMPORARY).
+  auto sup = core::NtCreateFilePath(
+      nt_path, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_TEMPORARY,
+      core::kShareAll, nt::kFileSupersede, kSyncFile);
+  ASSERT_NT_STATUS(sup.status, STATUS_SUCCESS);
+  EXPECT_EQ(sup.information, nt::kFileSuperseded);
+  sup.value->reset();
 
   EXPECT_TRUE(CheckFileSize(path, 0));
   EXPECT_TRUE(CheckPolicyAttributes(
       path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY}));
 
   ASSERT_WIN32_OK(
-      core::WriteFileContents(path, "reseeded", FILE_ATTRIBUTE_NORMAL));
+      core::WriteFileContents(path, "reseeded2", FILE_ATTRIBUTE_NORMAL));
 
-  auto sup = core::NtCreateFilePath(
-      nt_path, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_OFFLINE,
-      core::kShareAll, nt::kFileSupersede, kSyncFile);
-  ASSERT_NT_STATUS(sup.status, STATUS_SUCCESS);
-  EXPECT_EQ(sup.information, nt::kFileSuperseded);
-  sup.value->reset();
+  // FILE_OVERWRITE_IF OR-merges newly requested OFFLINE with existing
+  // TEMPORARY.
+  auto ovr_merge = core::NtCreateFilePath(
+      nt_path, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_OFFLINE,
+      core::kShareAll, nt::kFileOverwriteIf, kSyncFile);
+  ASSERT_NT_STATUS(ovr_merge.status, STATUS_SUCCESS);
+  EXPECT_EQ(ovr_merge.information, nt::kFileOverwritten);
+  ovr_merge.value->reset();
 
   EXPECT_TRUE(CheckFileSize(path, 0));
   EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_ARCHIVE |
