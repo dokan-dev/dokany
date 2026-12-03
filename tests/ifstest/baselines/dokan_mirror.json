@@ -8,12 +8,6 @@
       "extends": "dokan_base",
       "description": "Shared HLK IFSTest gaps across all Dokan mirror mount modes",
       "xfails": {
-        "CloseCleanupDelete.DeleteOnLastCloseTest": {
-          "reason": "MirrorCleanup applies FILE_DISPOSITION_DELETE to the backing NTFS handle when the delete-on-close handle closes while other handles remain open, marking the backing file delete-pending so subsequent transient backing opens/queries fail with STATUS_DELETE_PENDING (IFSTEST_TEST_NTAPI_FAILURE_CODE)",
-          "expected_statuses": [
-            "C000001E"
-          ]
-        },
         "StreamEnhancements.StreamNotifySizeTest": {
           "reason": "Intermittent FILE_NOTIFY_CHANGE_STREAM_SIZE timeout (primarily on Server 2016/2019) due to dokan3.sys's 4 KiB initial FCB FileSize threshold for size notifications",
           "expected_statuses": [
