@@ -226,8 +226,8 @@ static void ShowUsage(void) {
           "  /c (mount for current session only)\t\t Device only visible for current user session.\n"
           "  /n (Network drive with UNC name ex. \\myfs\\fs1) Show device as network device with a UNC name.\n"
           "  /p (Impersonate Caller User)\t\t\t Impersonate Caller User (fail-closed) for CreateFile, MoveFile, SetFileSecurity, GetFileInformation, and transient opens.\n\t\t\t\t\t\t This option requires administrator rights to work properly.\n"
-          "  /a Allocation unit size (ex. /a 512)\t\t Allocation Unit Size of the volume. This will behave on the disk file size.\n"
-          "  /k Sector size (ex. /k 512)\t\t\t Sector Size of the volume. This will behave on the disk file size.\n"
+          "  /a Allocation unit size (ex. /a 4096)\t\t Allocation Unit Size of the volume (defaults to backing volume cluster size).\n"
+          "  /k Sector size (ex. /k 512)\t\t\t Sector Size of the volume (defaults to backing volume sector size).\n"
           "  /f User mode Lock\t\t\t\t Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it.\n"
           "  /i Timeout in Milliseconds (ex. /i 30000)\t Timeout until a running operation is aborted and the device is unmounted.\n"
           "  /x Network unmount\t\t\t\t Allows unmounting network drive from file explorer.\n"
@@ -241,6 +241,109 @@ static void ShowUsage(void) {
   // clang-format on
 }
 
+static BOOL QueryDiskGeometryForPath(_In_ LPCWSTR Path,
+                                     _Out_ PULONG OutAllocationUnitSize,
+                                     _Out_ PULONG OutSectorSize) {
+  DWORD sectorsPerCluster = 0;
+  DWORD bytesPerSector = 0;
+  DWORD freeClusters = 0;
+  DWORD totalClusters = 0;
+
+  if (!GetDiskFreeSpaceW(Path, &sectorsPerCluster, &bytesPerSector,
+                         &freeClusters, &totalClusters)) {
+    return FALSE;
+  }
+  if (sectorsPerCluster == 0 || bytesPerSector == 0) {
+    SetLastError(ERROR_INVALID_DATA);
+    return FALSE;
+  }
+  ULONGLONG clusterBytes =
+      (ULONGLONG)sectorsPerCluster * (ULONGLONG)bytesPerSector;
+  if (clusterBytes > (ULONGLONG)ULONG_MAX) {
+    SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+    return FALSE;
+  }
+  *OutAllocationUnitSize = (ULONG)clusterBytes;
+  *OutSectorSize = (ULONG)bytesPerSector;
+  return TRUE;
+}
+
+// Queries the backing root volume's cluster and sector sizes so Dokan's
+// FileFsSizeInformation / FileFsFullSizeInformation geometry matches the
+// AllocationSize values forwarded verbatim from backing NTFS.
+static BOOL QueryBackingVolumeGeometry(_Out_ PULONG OutAllocationUnitSize,
+                                       _Out_ PULONG OutSectorSize) {
+  *OutAllocationUnitSize = 0;
+  *OutSectorSize = 0;
+
+  // Query the Win32 verbatim root first so >MAX_PATH roots and nested volume
+  // mount points resolve to the mounted backing volume rather than the host
+  // drive letter.
+  MIRROR_NT_PATH win32Root;
+  DWORD lastError = ERROR_SUCCESS;
+  if (NT_SUCCESS(MirrorBuildRootWin32VerbatimPath(&win32Root))) {
+    BOOL ok = QueryDiskGeometryForPath(win32Root.Buffer, OutAllocationUnitSize,
+                                       OutSectorSize);
+    if (!ok) {
+      lastError = GetLastError();
+    }
+    MirrorFreeNtPath(&win32Root);
+    if (ok) {
+      return TRUE;
+    }
+  }
+
+  WCHAR volumeRoot[MAX_PATH + 1];
+  if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot))) {
+    if (QueryDiskGeometryForPath(volumeRoot, OutAllocationUnitSize,
+                                 OutSectorSize)) {
+      return TRUE;
+    }
+    lastError = GetLastError();
+  }
+
+  MirrorDbgPrint(
+      L"Unable to query backing volume geometry for %ls (error=%lu); "
+      L"using Dokan defaults\n",
+      MirrorGetRootDisplay(), lastError);
+  return FALSE;
+}
+
+// Populates omitted /a and /k options from the backing root volume while
+// preserving explicit CLI overrides independently and falling back cleanly to 0
+// (Dokan defaults) if the backing volume cannot be queried.
+static void ApplyDefaultVolumeGeometry(_Inout_ PDOKAN_OPTIONS DokanOptions,
+                                       _In_ BOOL ExplicitAllocationUnit,
+                                       _In_ BOOL ExplicitSectorSize) {
+  if (ExplicitAllocationUnit && ExplicitSectorSize) {
+    return;
+  }
+
+  ULONG backingAllocUnit = 0;
+  ULONG backingSectorSize = 0;
+  if (!QueryBackingVolumeGeometry(&backingAllocUnit, &backingSectorSize)) {
+    return;
+  }
+
+  // Do not auto-fill a partner value that would make Dokan's
+  // AllocationUnitSize >= SectorSize clamp override an explicit /a or /k.
+  if (!ExplicitSectorSize &&
+      (!ExplicitAllocationUnit ||
+       backingSectorSize <= DokanOptions->AllocationUnitSize)) {
+    DokanOptions->SectorSize = backingSectorSize;
+  }
+  if (!ExplicitAllocationUnit &&
+      (!ExplicitSectorSize || backingAllocUnit >= DokanOptions->SectorSize)) {
+    DokanOptions->AllocationUnitSize = backingAllocUnit;
+  }
+
+  MirrorDbgPrint(
+      L"Backing volume geometry: AllocationUnitSize=%lu, SectorSize=%lu "
+      L"(options: AllocationUnitSize=%lu, SectorSize=%lu)\n",
+      backingAllocUnit, backingSectorSize, DokanOptions->AllocationUnitSize,
+      DokanOptions->SectorSize);
+}
+
 #define CHECK_CMD_ARG(command, argc)                         \
   do {                                                       \
     if (++(command) == (argc)) {                             \
@@ -252,6 +355,8 @@ static void ShowUsage(void) {
 static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
                              _Out_ PDOKAN_OPTIONS DokanOptions) {
   LPCWSTR rawRootDirectory = L"C:\\";
+  BOOL explicitAllocationUnit = FALSE;
+  BOOL explicitSectorSize = FALSE;
 
   ZeroMemory(DokanOptions, sizeof(*DokanOptions));
   DokanOptions->Version = DOKAN_VERSION;
@@ -357,10 +462,12 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
       case L'a':
         CHECK_CMD_ARG(command, argc);
         DokanOptions->AllocationUnitSize = (ULONG)_wtol(argv[command]);
+        explicitAllocationUnit = DokanOptions->AllocationUnitSize != 0;
         break;
       case L'k':
         CHECK_CMD_ARG(command, argc);
         DokanOptions->SectorSize = (ULONG)_wtol(argv[command]);
+        explicitSectorSize = DokanOptions->SectorSize != 0;
         break;
       default:
         fwprintf(stderr, L"unknown command: %ls\n", argv[command]);
@@ -401,6 +508,9 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
     DokanOptions->Options |= DOKAN_OPTION_STDERR;
   }
   DokanOptions->Options |= DOKAN_OPTION_ALT_STREAM;
+
+  ApplyDefaultVolumeGeometry(DokanOptions, explicitAllocationUnit,
+                             explicitSectorSize);
   return TRUE;
 }
 

@@ -159,6 +159,113 @@ TEST_F(InfoQueriesTest, GetDiskFreeSpaceExValidGeometry) {
   EXPECT_GE(fs_size.sectors_per_allocation_unit, 1u);
 }
 
+// Spec: [MS-FSCC] 2.5.8/4 (FileFsSizeInformation / FileFsFullSizeInformation)
+// & [MS-FSA] 2.1.5.15.1 (FileAllocationInformation) -- non-resident file
+// AllocationSize in FileStandardInformation and FileNetworkOpenInformation is
+// rounded to the volume's advertised allocation unit (BytesPerSector *
+// SectorsPerAllocationUnit).
+TEST_F(InfoQueriesTest, FileAllocationSizeMatchesVolumeAllocationUnit) {
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+
+  nt::IoStatusBlock size_iosb{};
+  nt::FileFsSizeInfo fs_size{};
+  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
+      dir_h.value->get(), &size_iosb, &fs_size, sizeof(fs_size),
+      nt::FsInfoClass::FileFsSizeInformation));
+
+  nt::IoStatusBlock full_iosb{};
+  nt::FileFsFullSizeInfo full_size{};
+  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
+      dir_h.value->get(), &full_iosb, &full_size, sizeof(full_size),
+      nt::FsInfoClass::FileFsFullSizeInformation));
+
+  EXPECT_EQ(full_size.bytes_per_sector, fs_size.bytes_per_sector);
+  EXPECT_EQ(full_size.sectors_per_allocation_unit,
+            fs_size.sectors_per_allocation_unit);
+  ASSERT_GE(fs_size.bytes_per_sector, 512u);
+  ASSERT_GE(fs_size.sectors_per_allocation_unit, 1u);
+
+  const uint64_t alloc_unit =
+      static_cast<uint64_t>(fs_size.bytes_per_sector) *
+      static_cast<uint64_t>(fs_size.sectors_per_allocation_unit);
+  ASSERT_GE(alloc_unit, 512ULL);
+  ASSERT_EQ(alloc_unit & (alloc_unit - 1ULL), 0ULL)
+      << "Volume allocation unit is not a power of two: " << alloc_unit;
+  ASSERT_LE(alloc_unit, 32ULL * 1024ULL * 1024ULL)
+      << "Unexpectedly large allocation unit: " << alloc_unit;
+
+  // Choose an unaligned size > max(alloc_unit, 4 KiB) so NTFS stores the file
+  // non-resident rather than inline in the MFT record.
+  const uint64_t payload_size = std::max<uint64_t>(alloc_unit, 4096ULL) + 1ULL;
+  const uint64_t expected_alloc =
+      ((payload_size + alloc_unit - 1ULL) / alloc_unit) * alloc_unit;
+
+  const std::wstring file_path = TestPath(L"alloc_unit_match.dat");
+  const std::string payload(static_cast<size_t>(payload_size), 'A');
+  // WriteFileContents closes the writer handle so NTFS trims any speculative
+  // write-time preallocation before we query AllocationSize.
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, payload));
+
+  {
+    auto fh = core::CreateWin32File(
+        file_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+
+    auto std_info = core::QueryStandardInfo(fh.value->get());
+    ASSERT_NT_SUCCESS(std_info.status);
+    EXPECT_EQ(std_info.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(payload_size));
+    EXPECT_EQ(std_info.value->allocation_size.QuadPart,
+              static_cast<LONGLONG>(expected_alloc));
+
+    nt::IoStatusBlock net_iosb{};
+    nt::FileNetworkOpenInfo net_open{};
+    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
+        fh.value->get(), &net_iosb, &net_open, sizeof(net_open),
+        nt::FileInfoClass::FileNetworkOpenInformation));
+    EXPECT_EQ(net_open.end_of_file.QuadPart,
+              static_cast<LONGLONG>(payload_size));
+    EXPECT_EQ(net_open.allocation_size.QuadPart,
+              static_cast<LONGLONG>(expected_alloc));
+  }
+
+  // Verify FileAllocationInformation rounds unaligned preallocation and shrink
+  // requests to multiples of the advertised volume allocation unit.
+  {
+    auto fh = core::CreateWin32File(
+        file_path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+
+    ASSERT_NT_SUCCESS(
+        core::SetAllocationSizeNt(fh.value->get(),
+                                  static_cast<int64_t>(expected_alloc + 1ULL))
+            .status);
+    auto grown = core::QueryStandardInfo(fh.value->get());
+    ASSERT_NT_SUCCESS(grown.status);
+    EXPECT_EQ(grown.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(payload_size));
+    EXPECT_EQ(grown.value->allocation_size.QuadPart,
+              static_cast<LONGLONG>(expected_alloc + alloc_unit));
+
+    ASSERT_NT_SUCCESS(core::SetAllocationSizeNt(
+                          fh.value->get(), static_cast<int64_t>(payload_size))
+                          .status);
+    auto shrunk = core::QueryStandardInfo(fh.value->get());
+    ASSERT_NT_SUCCESS(shrunk.status);
+    EXPECT_EQ(shrunk.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(payload_size));
+    EXPECT_EQ(shrunk.value->allocation_size.QuadPart,
+              static_cast<LONGLONG>(expected_alloc));
+  }
+}
+
 // Spec: GetFileInformationByHandle returns a non-zero FileIndex that is
 // distinct across files, identical across handles, and stable across rename.
 TEST_F(InfoQueriesTest, FileIndexStabilityAndUniqueness) {
