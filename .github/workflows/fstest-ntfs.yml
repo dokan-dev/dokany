@@ -19,8 +19,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: fstest-ntfs-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Isolate schedule/dispatch runs and only cancel superseded PR runs, so an
+  # unrelated master push (which now always triggers this workflow) cannot
+  # cancel an in-flight master, weekly, or manual run.
+  group: fstest-ntfs-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
