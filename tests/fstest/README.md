@@ -479,22 +479,35 @@ Supported `-ConfigNames` and baseline targets:
 
 ### GitHub Actions (`.github/workflows/fstest-ntfs.yml`)
 
-Runs on path-filtered pushes to `master` and pull requests (`tests/fstest/**`,
-`scripts/build_fstest.ps1`, `scripts/fstest_common.ps1`,
-`.github/workflows/fstest-ntfs.yml`), on a weekly `schedule:`, and on manual
-`workflow_dispatch`:
+Runs on every push to `master` and pull request, on a weekly `schedule:`, and
+on manual `workflow_dispatch`. A Linux `changes` job
+([`scripts/ci/classify_changes.py`](../../scripts/ci/classify_changes.py)
+`--mode fstest` / `--mode fstest-build`) decides which jobs run, and a final
+`FsTest Real NTFS Conformance` gate job always reports a result so branch
+rulesets can require it without blocking unrelated pull requests:
 
+- No `tests/fstest/**`, `scripts/build_fstest.ps1`,
+  `scripts/build_helper.ps1`, `scripts/fstest_common.ps1`,
+  `scripts/ci/classify_changes.py`, or `.github/workflows/fstest-ntfs.yml`
+  changes: all jobs are skipped and the gate passes.
+- Only `tests/fstest/**/*.md` or `tests/fstest/baselines/**` changes: only the
+  Linux documentation check runs (baselines are also validated against the
+  compiled suite by `Build test tools` in `build-and-test.yml`).
+- Any other matching change (and every `schedule:` / `workflow_dispatch` run):
+  all jobs below run.
+
+- **`conformance-docs` (`ubuntu-latest`):** runs
+  `python3 tests/fstest/scripts/check_conformance_docs.py` (verifies
+  `// Spec:` citations, zero orphan baseline IDs, `"gap"` field validity,
+  `CONFORMANCE_GAPS.md` per-target/modifier JSON parity, and MIT SPDX
+  headers).
 - **`ntfs-strict` matrix (`windows-2022` and `windows-2025-vs2026`):**
-  1. Runs `python tests/fstest/scripts/check_conformance_docs.py` (verifies
-     `// Spec:` citations, zero orphan baseline IDs, `"gap"` field validity,
-     `CONFORMANCE_GAPS.md` per-target/modifier JSON parity, and MIT SPDX
-     headers).
-  2. Builds with `scripts\build_fstest.ps1 -VerifyStaticCrt -WarningsAsErrors`
+  1. Builds with `scripts\build_fstest.ps1 -VerifyStaticCrt -WarningsAsErrors`
      (including all `fstest_self_test.exe` self-tests).
-  3. Runs `dokan_fstest.exe --validate-baseline` on both
+  2. Runs `dokan_fstest.exe --validate-baseline` on both
      `tests/fstest/baselines/dokan_memfs.json` and
      `tests/fstest/baselines/dokan_mirror.json`.
-  4. Executes the real NTFS `--strict` conformance suite on `C:\fstest_ntfs`
+  3. Executes the real NTFS `--strict` conformance suite on `C:\fstest_ntfs`
      (skipping `REQUIRE_VOLUME_ROOT()` and legacy-OS/8.3-gated tests) and
      uploads `fstest-ntfs-scorecard-<os>`.
 - **`clang-cl-portability` (`windows-2022`):**

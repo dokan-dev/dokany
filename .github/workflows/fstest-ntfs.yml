@@ -1,22 +1,15 @@
 name: FsTest Real NTFS Conformance
 
+# Uses an in-workflow changes filter + final gate job (like codeql-driver.yml)
+# so branch rulesets can require "FsTest Real NTFS Conformance" without
+# blocking PRs that do not touch tests/fstest/. Docs/baseline-only changes run
+# only the Linux documentation check; build inputs also run the Windows jobs.
+
 on:
   push:
     branches:
       - master
-    paths:
-      - 'tests/fstest/**'
-      - 'scripts/build_fstest.ps1'
-      - 'scripts/build_helper.ps1'
-      - 'scripts/fstest_common.ps1'
-      - '.github/workflows/fstest-ntfs.yml'
   pull_request:
-    paths:
-      - 'tests/fstest/**'
-      - 'scripts/build_fstest.ps1'
-      - 'scripts/build_helper.ps1'
-      - 'scripts/fstest_common.ps1'
-      - '.github/workflows/fstest-ntfs.yml'
   schedule:
     # Weekly run (Mondays 06:00 UTC) to catch hosted-runner NTFS/MSVC image drift.
     - cron: '0 6 * * 1'
@@ -30,8 +23,62 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
+  changes:
+    name: Detect fstest changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      fstest: ${{ steps.detect.outputs.fstest }}
+      fstest_build: ${{ steps.detect.outputs.fstest_build }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
+            echo "fstest=true" >> "$GITHUB_OUTPUT"
+            echo "fstest_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/ci/classify_changes.py \
+            --mode fstest \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output fstest
+          python3 scripts/ci/classify_changes.py \
+            --mode fstest-build \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output fstest_build
+
+  conformance-docs:
+    name: Check conformance docs, spec citations, baselines, and SPDX headers
+    needs: [changes]
+    if: needs.changes.outputs.fstest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout dokany
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run check_conformance_docs.py
+        run: python3 tests/fstest/scripts/check_conformance_docs.py
+
   ntfs-strict:
     name: Real NTFS --strict (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.fstest_build == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -52,15 +99,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
-
-      - name: Check conformance docs, spec citations, baselines, and SPDX headers
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & python tests/fstest/scripts/check_conformance_docs.py
-          if ($LASTEXITCODE -ne 0) {
-            throw "check_conformance_docs.py failed with exit code $LASTEXITCODE"
-          }
 
       - name: Build dokan_fstest (MSVC x64 /MT) and run self-tests
         shell: powershell
@@ -160,6 +198,8 @@ jobs:
 
   clang-cl-portability:
     name: Portability & clang-cl Build (Win8 no-exceptions + CLI)
+    needs: [changes]
+    if: needs.changes.outputs.fstest_build == 'true'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -214,3 +254,46 @@ jobs:
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: ${{ steps.fstest-cache.outputs.cache-primary-key }}
+
+  fstest-ntfs-gate:
+    name: FsTest Real NTFS Conformance
+    needs: [changes, conformance-docs, ntfs-strict, clang-cl-portability]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate FsTest gate
+        env:
+          FSTEST_CHANGED: ${{ needs.changes.outputs.fstest }}
+          FSTEST_BUILD: ${{ needs.changes.outputs.fstest_build }}
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_DOCS: ${{ needs.conformance-docs.result }}
+          RES_NTFS: ${{ needs.ntfs-strict.result }}
+          RES_CLANG: ${{ needs.clang-cl-portability.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::changes job did not succeed ($RES_CHANGES)"
+            exit 1
+          fi
+          if [[ "$FSTEST_CHANGED" != "true" ]]; then
+            echo "No fstest inputs changed: FsTest jobs skipped."
+            exit 0
+          fi
+          if [[ "$RES_DOCS" != "success" ]]; then
+            echo "::error::Conformance docs check did not succeed ($RES_DOCS)"
+            exit 1
+          fi
+          if [[ "$FSTEST_BUILD" != "true" ]]; then
+            echo "Docs/baseline-only fstest change: Windows build jobs skipped."
+            exit 0
+          fi
+          for pair in "ntfs-strict:${RES_NTFS}" "clang-cl-portability:${RES_CLANG}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required FsTest job '${name}' did not succeed (${res})"
+              exit 1
+            fi
+          done
+          echo "All required FsTest jobs succeeded."
