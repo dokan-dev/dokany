@@ -490,11 +490,14 @@ rulesets can require it without blocking unrelated pull requests:
   `scripts/build_helper.ps1`, `scripts/fstest_common.ps1`,
   `scripts/ci/classify_changes.py`, or `.github/workflows/fstest-ntfs.yml`
   changes: all jobs are skipped and the gate passes.
-- Only `tests/fstest/**/*.md` or `tests/fstest/baselines/**` changes: only the
-  Linux documentation check runs (baselines are also validated against the
-  compiled suite by `Build test tools` in `build-and-test.yml`).
+- Only `tests/fstest/**/*.md`, `tests/fstest/baselines/**`, or
+  `tests/fstest/scripts/**` changes: only the Linux documentation check runs
+  (baselines are also validated against the compiled suite by
+  `Build test tools` in `build-and-test.yml`).
 - Any other matching change (and every `schedule:` / `workflow_dispatch` run):
   all jobs below run.
+
+Jobs:
 
 - **`conformance-docs` (`ubuntu-latest`):** runs
   `python3 tests/fstest/scripts/check_conformance_docs.py` (verifies

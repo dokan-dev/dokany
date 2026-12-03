@@ -10,7 +10,7 @@
 #   5. scripts/ci/vm/run_guest_tests.ps1 Session-0 trampoline & .ps1 syntax checks
 #   6. scripts/ci/vm/run_vm_tests.sh staging, boot retries, idle watchdog, & stall diagnostics
 #   7. scripts/ci/vm/image_cache_key.sh determinism & independence from runtime-only common.sh
-#   8. scripts/ci/classify_changes.py path modes (code/sonar/driver) & git-diff collection
+#   8. scripts/ci/classify_changes.py path modes (code/sonar/driver/fstest/fstest-build) & git-diff collection
 #   9. codeql-driver.yml SARIF %SRCROOT% path normalizer
 #  10. scripts/ci/lint_ifstest_baselines.py strict RFC 8259 formatting lints
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
@@ -887,11 +887,12 @@ assert classify('fstest', ['tests/fstest/CONFORMANCE_GAPS.md']) == 'true'
 assert classify('fstest-build', ['tests/fstest/CONFORMANCE_GAPS.md']) == 'false'
 assert classify('fstest', ['tests/fstest/baselines/dokan_mirror.json']) == 'true'
 assert classify('fstest-build', ['tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/README.md']) == 'false'
+assert classify('fstest', ['tests/fstest/scripts/check_conformance_docs.py']) == 'true'
+assert classify('fstest-build', ['tests/fstest/scripts/check_conformance_docs.py']) == 'false'
 for build_path in (
     'tests/fstest/suite/src/domains/delete_test.cpp',
     'tests/fstest/CMakeLists.txt',
     'tests/fstest/deps.json',
-    'tests/fstest/scripts/check_conformance_docs.py',
     'scripts/build_fstest.ps1',
     'scripts/build_helper.ps1',
     'scripts/fstest_common.ps1',
@@ -949,7 +950,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git_run('add', 'documentations')
     git_run('commit', '-m', 'non-ascii doc')
 
-    for mode in ('code', 'driver', 'sonar'):
+    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build'):
         assert subprocess.check_output(
             ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
             cwd=tmp, text=True,

@@ -121,15 +121,19 @@ def _is_fstest_input(path: str) -> bool:
 def _is_fstest_build_input(path: str) -> bool:
   """Changes that require rebuilding dokan_fstest on Windows.
 
-  Markdown docs and baseline manifests only need the Linux documentation check
-  (baselines are also validated against the compiled suite in
-  build-and-test.yml).
+  Markdown docs, baseline manifests, and the Linux-only documentation checker
+  (tests/fstest/scripts/) only need the Linux documentation check (baselines
+  are also validated against the compiled suite in build-and-test.yml).
   """
   p = _normalize(path)
   if not _is_fstest_input(p):
     return False
   if p.startswith('tests/fstest/'):
-    if p.lower().endswith('.md') or p.startswith('tests/fstest/baselines/'):
+    if (
+        p.lower().endswith('.md')
+        or p.startswith('tests/fstest/baselines/')
+        or p.startswith('tests/fstest/scripts/')
+    ):
       return False
   return True
 
