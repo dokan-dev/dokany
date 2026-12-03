@@ -91,8 +91,9 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not auto-align `EndOfFile`.
 - **Directory Enumeration (`FindFiles`):**
   With `FindFilesWithPattern = NULL`, `MirrorFindFiles` enumerates every entry
-  in one call (skipping `.` and `..` on `L"\\"`) and stops immediately with
-  `STATUS_NO_MEMORY` if `FillFindData` returns non-zero.
+  in one call (skipping `.` and `..` on `L"\\"` and its `$INDEX_ALLOCATION`
+  aliases) and stops immediately with `STATUS_NO_MEMORY` if `FillFindData`
+  returns non-zero.
 - **Mount-Root Delete Protection:**
   `SetFileDisposition` on `L"\\"` (and its `$INDEX_ALLOCATION` aliases) never
   marks the backing root directory delete-pending; it probes emptiness
@@ -100,10 +101,17 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   caller enumeration cursors are never reset, returning
   `STATUS_DIRECTORY_NOT_EMPTY` or `STATUS_CANNOT_DELETE`.
 - **Alternate Data Streams (`:stream`):**
-  `FindStreams` returns `STATUS_SUCCESS` with zero entries for directories
-  without named streams (and `STATUS_BUFFER_OVERFLOW` if `FillFindStreamData`
-  returns `FALSE`). `MoveFile` detects same-base-file stream renames and passes
-  only the `:stream` suffix to NTFS `FileRenameInformation`.
+  `MirrorBuildNtPath` tracks whether the canonicalized `/r` root is a backing
+  volume/share root (`X:\`, `\\?\Volume{GUID}\`,
+  `\\?\GLOBALROOT\Device\<device>\`, `\\server\share`) or a backing
+  subdirectory so mount-root streams (`\:ads`, `\::$INDEX_ALLOCATION`,
+  `\:$I30:$INDEX_ALLOCATION`, or root-relative `:ads`) omit the `\` before `:`
+  on subdirectory-backed mounts (`\??\C:\data:ads`) while preserving it on
+  volume/share roots (`\??\C:\:ads`), matching NTFS path grammar. `FindStreams`
+  returns `STATUS_SUCCESS` with zero entries for directories without named
+  streams (and `STATUS_BUFFER_OVERFLOW` if `FillFindStreamData` returns
+  `FALSE`). `MoveFile` detects same-base-file stream renames and passes only
+  the `:stream` suffix to NTFS `FileRenameInformation`.
 - **Security Descriptor Sizing (`GetFileSecurity`):**
   `NtQuerySecurityObject`'s `STATUS_BUFFER_TOO_SMALL` is mapped to
   `STATUS_BUFFER_OVERFLOW` with `*LengthNeeded` populated so Dokan forwards the

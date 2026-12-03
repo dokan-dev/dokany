@@ -159,8 +159,10 @@ static BOOL MirrorIsMountRootPath(_In_ LPCWSTR FileName) {
     return TRUE;
   }
   LPCWSTR stream = (FileName[0] == L'\\') ? (FileName + 1) : FileName;
-  return _wcsicmp(stream, L"::$INDEX_ALLOCATION") == 0 ||
-         _wcsicmp(stream, L":$I30:$INDEX_ALLOCATION") == 0;
+  return CompareStringOrdinal(stream, -1, L"::$INDEX_ALLOCATION", -1,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL ||
+         CompareStringOrdinal(stream, -1, L":$I30:$INDEX_ALLOCATION", -1,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
 }
 
 // Dokan contract (ZwCreateFile):
@@ -894,7 +896,7 @@ static NTSTATUS MirrorEnumDirectoryOnHandle(
   NTSTATUS status = STATUS_SUCCESS;
   int count = 0;
 
-  BOOL rootFolder = wcscmp(FileName, L"\\") == 0;
+  BOOL rootFolder = MirrorIsMountRootPath(FileName);
   ULONG infoClass = MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION;
   BOOLEAN restartScan = TRUE;
 
@@ -1131,13 +1133,24 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
   MirrorSplitStreamSuffix(FileName, &srcBaseLen, &srcStream);
   MirrorSplitStreamSuffix(NewFileName, &dstBaseLen, &dstStream);
 
+  // NewFileName[0] == L':' already returned above, whereas dokan3.sys omits
+  // the leading '\\' on root-handle-relative stream opens (FileName = L":ads")
+  // while root-relative rename targets carry L"\\:new".
+  BOOL srcIsRootBase = (srcBaseLen == 0 && srcStream != NULL) ||
+                       (srcBaseLen == 1 && FileName[0] == L'\\');
+  BOOL dstIsRootBase = dstBaseLen == 1 && NewFileName[0] == L'\\';
+
   BOOL sameBaseStreamRename = FALSE;
-  if (dstStream != NULL && srcBaseLen == dstBaseLen && srcBaseLen > 0 &&
-      srcBaseLen <= (size_t)INT_MAX) {
-    BOOL ignoreCase = !g_CaseSensitive;
-    if (CompareStringOrdinal(FileName, (int)srcBaseLen, NewFileName,
-                             (int)dstBaseLen, ignoreCase) == CSTR_EQUAL) {
+  if (dstStream != NULL) {
+    if (srcIsRootBase && dstIsRootBase) {
       sameBaseStreamRename = TRUE;
+    } else if (srcBaseLen == dstBaseLen && srcBaseLen > 0 &&
+               srcBaseLen <= (size_t)INT_MAX) {
+      BOOL ignoreCase = !g_CaseSensitive;
+      if (CompareStringOrdinal(FileName, (int)srcBaseLen, NewFileName,
+                               (int)dstBaseLen, ignoreCase) == CSTR_EQUAL) {
+        sameBaseStreamRename = TRUE;
+      }
     }
   }
 

@@ -7,6 +7,7 @@
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fstest {
@@ -130,6 +132,191 @@ CheckSharedFileIdentity(std::wstring_view base, std::wstring_view stream,
            << "Base file and stream disagree on shared file metadata:" << text;
   }
   return ::testing::AssertionSuccess();
+}
+
+std::wstring RootPrefixWithSlash(const core::NormalizedRoot &root,
+                                 bool use_extended) {
+  std::wstring p = use_extended ? root.extended_root : root.win32_root;
+  if (!p.empty() && p.back() != L'\\') {
+    p.push_back(L'\\');
+  }
+  return p;
+}
+
+std::wstring RootNtPrefixWithSlash(const core::NormalizedRoot &root) {
+  std::wstring p = root.nt_root;
+  if (!p.empty() && p.back() != L'\\') {
+    p.push_back(L'\\');
+  }
+  return p;
+}
+
+core::Win32Result<core::UniqueHandle> OpenMountRootHandle(
+    const core::NormalizedRoot &root, DWORD access) {
+  auto h = core::CreateWin32File(
+      RootPrefixWithSlash(root, /*use_extended=*/true), access, core::kShareAll,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  if (!h && root.kind == core::RootKind::kUncShare) {
+    h = core::CreateWin32File(RootPrefixWithSlash(root, /*use_extended=*/false),
+                              access, core::kShareAll, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS);
+  }
+  return h;
+}
+
+bool IsDirectVolumeRoot(const core::NormalizedRoot &root) noexcept {
+  return root.kind != core::RootKind::kSubdirectory &&
+         root.kind != core::RootKind::kUncSubdirectory;
+}
+
+// Deletes any named alternate streams created on the mount root during a test
+// via handle-relative FILE_DELETE_ON_CLOSE so a mid-test ASSERT_* never leaves
+// residue on a real volume root (including directory-junction mount points).
+class ScopedRootStreamCleanup {
+ public:
+  explicit ScopedRootStreamCleanup(HANDLE root_handle) noexcept
+      : root_handle_(root_handle) {}
+  ~ScopedRootStreamCleanup() {
+    if (root_handle_ == nullptr || root_handle_ == INVALID_HANDLE_VALUE) {
+      return;
+    }
+    for (const std::wstring &stream_spec : stream_specs_) {
+      auto h = core::NtCreateFilePath(
+          stream_spec, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          core::kShareAll, nt::kFileOpen,
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
+              nt::kFileDeleteOnClose,
+          /*root_directory=*/root_handle_);
+      static_cast<void>(h);
+    }
+  }
+
+  ScopedRootStreamCleanup(const ScopedRootStreamCleanup &) = delete;
+  ScopedRootStreamCleanup &operator=(const ScopedRootStreamCleanup &) = delete;
+
+  void Track(std::wstring stream_spec) {
+    stream_specs_.push_back(std::move(stream_spec));
+  }
+
+ private:
+  HANDLE root_handle_ = nullptr;
+  std::vector<std::wstring> stream_specs_;
+};
+
+bool ContainsStreamName(const std::vector<core::StreamEntry> &entries,
+                        std::wstring_view expected_name) {
+  for (const auto &entry : entries) {
+    if (entry.name == expected_name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContainsStreamNameIgnoreCase(const std::vector<core::StreamEntry> &entries,
+                                  std::wstring_view expected_name) {
+  for (const auto &entry : entries) {
+    if (core::EqualsIgnoreCase(entry.name, expected_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+NTSTATUS EnumerateDirNamesNt(HANDLE dir_handle,
+                             std::vector<std::wstring> *names_out) {
+  names_out->clear();
+  const auto &ntdll = core::Ntdll();
+  if (ntdll.NtQueryDirectoryFile == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+
+  std::vector<uint8_t> buf(8192, 0);
+  BOOLEAN restart = TRUE;
+  for (;;) {
+    nt::IoStatusBlock iosb{};
+    const NTSTATUS st = ntdll.NtQueryDirectoryFile(
+        dir_handle, /*event=*/nullptr, /*apc_routine=*/nullptr,
+        /*apc_context=*/nullptr, &iosb, buf.data(),
+        static_cast<ULONG>(buf.size()), nt::FileInfoClass::FileNamesInformation,
+        /*return_single_entry=*/FALSE, /*file_name=*/nullptr, restart);
+    restart = FALSE;
+    if (st == STATUS_NO_MORE_FILES) {
+      return STATUS_SUCCESS;
+    }
+    if (!nt::NtSuccess(st)) {
+      return st;
+    }
+    const size_t returned = static_cast<size_t>(iosb.information);
+    if (returned == 0 || returned > buf.size()) {
+      return STATUS_INTERNAL_ERROR;
+    }
+    constexpr size_t kHeaderSize = offsetof(nt::FileNamesInfo, file_name);
+    size_t offset = 0;
+    for (;;) {
+      if (offset > returned || kHeaderSize > returned - offset) {
+        return STATUS_INTERNAL_ERROR;
+      }
+      const auto *entry =
+          reinterpret_cast<const nt::FileNamesInfo *>(buf.data() + offset);
+      const size_t name_bytes = static_cast<size_t>(entry->file_name_length);
+      if (name_bytes > returned - offset - kHeaderSize) {
+        return STATUS_INTERNAL_ERROR;
+      }
+      names_out->emplace_back(entry->file_name, name_bytes / sizeof(wchar_t));
+      if (entry->next_entry_offset == 0) {
+        break;
+      }
+      if (static_cast<size_t>(entry->next_entry_offset) > returned - offset) {
+        return STATUS_INTERNAL_ERROR;
+      }
+      offset += static_cast<size_t>(entry->next_entry_offset);
+    }
+  }
+}
+
+::testing::AssertionResult CheckMountRootEntriesOmitDots(
+    const std::vector<std::wstring> &names, std::wstring_view expected_child) {
+  bool found_child = false;
+  for (const std::wstring &name : names) {
+    if (name == L"." || name == L"..") {
+      return ::testing::AssertionFailure()
+             << "Mount root enumeration unexpectedly returned '"
+             << core::WideToUtf8(name) << "'";
+    }
+    if (core::EqualsIgnoreCase(name, expected_child)) {
+      found_child = true;
+    }
+  }
+  if (!found_child) {
+    return ::testing::AssertionFailure()
+           << "Mount root enumeration missing expected temp dir '"
+           << core::WideToUtf8(expected_child) << "'";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+void VerifyRootAliasDeleteDispositionRejected(core::UniqueHandle *handle,
+                                              std::string_view label) {
+  const auto disp = core::SetDisposition(handle->get(), /*delete_file=*/true);
+  if (disp.ok()) {
+    // Roll back before the handle closes so a buggy filesystem cannot commit a
+    // delete of the volume/mount root.
+    const auto undo =
+        core::SetDisposition(handle->get(), /*delete_file=*/false);
+    if (!undo.ok()) {
+      (void)handle->release();
+      FAIL() << "Delete disposition was accepted on mount root alias '" << label
+             << "' and could not be rolled back ("
+             << core::FormatNtStatus(undo.status)
+             << "); handle leaked to protect the volume root.";
+    }
+    handle->reset();
+    FAIL() << "Delete disposition was accepted on mount root alias '" << label
+           << "' (expected STATUS_DIRECTORY_NOT_EMPTY); it was rolled back.";
+  }
+  EXPECT_NT_STATUS(disp.status, STATUS_DIRECTORY_NOT_EMPTY) << label;
+  handle->reset();
 }
 
 } // namespace
@@ -810,6 +997,342 @@ TEST_F(StreamsTest, CopyFileWPreservesAlternateStreams) {
   EXPECT_TRUE(streams_internal::CheckStreamNames(
       src, {L"::$DATA", L":meta:$DATA", L":extra:$DATA"}));
   EXPECT_TRUE(helpers::CheckFileContents(src + L":meta", meta_payload));
+}
+
+// Spec: [MS-FSA] 2.1.5.1 & [MS-FSCC] 2.1.5.3 / CreateFileW & NtCreateFile -- a
+// volume/mount root accepts named :$DATA streams via both slash-prefixed
+// ("\:<stream>") and handle-relative (":<stream>") opens, shares FileIndex with
+// the root, enumerates in FileStreamInformation (without ::$DATA), supports
+// same-base stream rename, and deletes cleanly via DeleteFileW and
+// FILE_DELETE_ON_CLOSE without disturbing the mount root.
+TEST_F(StreamsTest, MountRootNamedDataStreams) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  REQUIRE_VOLUME_ROOT();
+  // Standard users lack FILE_WRITE_DATA on an NTFS volume root.
+  REQUIRE_ADMIN();
+
+  const bool is_direct_root = IsDirectVolumeRoot(Root());
+  const std::wstring root_prefix =
+      RootPrefixWithSlash(Root(), /*use_extended=*/false);
+  const std::wstring tag = TempDir().Basename();
+  const std::wstring name_a = L"root_ads_a_" + tag;
+  const std::wstring name_b = L"root_ads_b_" + tag;
+  const std::wstring name_ren = L"root_ads_ren_" + tag;
+  const std::wstring spec_a = L":" + name_a;
+  const std::wstring spec_b = L":" + name_b;
+  const std::wstring spec_ren = L":" + name_ren;
+  const std::wstring path_a = root_prefix + spec_a;
+  const std::wstring path_b = root_prefix + spec_b;
+  const std::wstring path_ren = root_prefix + spec_ren;
+
+  auto root_h = OpenMountRootHandle(Root(), FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_WIN32_OK(root_h);
+  auto root_idx = core::GetFileIndex(root_h.value->get());
+  ASSERT_WIN32_OK(root_idx);
+
+  // Declared after root_h so destructor cleans up before root_h closes.
+  ScopedRootStreamCleanup cleanup(root_h.value->get());
+  cleanup.Track(spec_a);
+  cleanup.Track(spec_b);
+  cleanup.Track(spec_ren);
+
+  const std::string payload_a = "mount-root-path-stream-payload";
+  if (is_direct_root) {
+    // Path-based create, write, read, explicit :$DATA alias, and FileIndex.
+    // Skipped on directory-junction mount points because the hosting NTFS
+    // volume rejects "<junction>\:<stream>" before traversing the junction.
+    ASSERT_TRUE(CreateNewEmpty(path_a));
+    EXPECT_TRUE(CheckCreateNewExists(path_a));
+    EXPECT_TRUE(CheckCreateNewExists(path_a + L":$DATA"));
+    ASSERT_WIN32_OK(core::WriteFileContents(path_a, payload_a));
+    EXPECT_TRUE(helpers::CheckFileContents(path_a, payload_a));
+    EXPECT_TRUE(helpers::CheckFileContents(path_a + L":$DATA", payload_a));
+
+    auto idx_a = core::QueryPathFileIndex(path_a);
+    ASSERT_WIN32_OK(idx_a);
+    EXPECT_EQ(*idx_a.value, *root_idx.value);
+  } else {
+    auto rel_a_create = core::NtCreateFilePath(
+        spec_a,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(rel_a_create.status);
+    ASSERT_TRUE(rel_a_create.value.has_value());
+    EXPECT_EQ(rel_a_create.information, nt::kFileCreated);
+    ASSERT_WIN32_OK(core::WriteAllBytes(rel_a_create.value->get(),
+                                        payload_a.data(), payload_a.size()));
+    auto idx_a = core::GetFileIndex(rel_a_create.value->get());
+    ASSERT_WIN32_OK(idx_a);
+    EXPECT_EQ(*idx_a.value, *root_idx.value);
+  }
+
+  // Handle-relative NT open on the mount root handle reads spec_a (and checks
+  // its explicit :$DATA alias) and creates spec_b (exercising ":<stream>"
+  // without a leading '\').
+  {
+    auto rel_a = core::NtCreateFilePath(
+        spec_a, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(rel_a.status);
+    ASSERT_TRUE(rel_a.value.has_value());
+    auto bytes = core::ReadAllBytes(rel_a.value->get());
+    ASSERT_WIN32_OK(bytes);
+    EXPECT_EQ(*bytes.value, payload_a);
+
+    auto rel_a_dup = core::NtCreateFilePath(
+        spec_a + L":$DATA", FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    EXPECT_FALSE(rel_a_dup);
+    EXPECT_NT_STATUS(rel_a_dup.status, STATUS_OBJECT_NAME_COLLISION);
+  }
+
+  const std::string payload_b = "mount-root-relative-stream-payload";
+  {
+    auto rel_b = core::NtCreateFilePath(
+        spec_b,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(rel_b.status);
+    ASSERT_TRUE(rel_b.value.has_value());
+    EXPECT_EQ(rel_b.information, nt::kFileCreated);
+    ASSERT_WIN32_OK(core::WriteAllBytes(rel_b.value->get(), payload_b.data(),
+                                        payload_b.size()));
+    auto idx_b = core::GetFileIndex(rel_b.value->get());
+    ASSERT_WIN32_OK(idx_b);
+    EXPECT_EQ(*idx_b.value, *root_idx.value);
+  }
+  if (is_direct_root) {
+    EXPECT_TRUE(helpers::CheckFileContents(path_b, payload_b));
+  }
+
+  // FileStreamInformation on the mount root lists both named streams and never
+  // includes an unnamed ::$DATA stream (directories have no default $DATA).
+  {
+    auto streams = core::ListStreamsNt(root_h.value->get());
+    ASSERT_NT_SUCCESS(streams.status);
+    ASSERT_TRUE(streams.value.has_value());
+    EXPECT_TRUE(ContainsStreamName(*streams.value, spec_a + L":$DATA"));
+    EXPECT_TRUE(ContainsStreamName(*streams.value, spec_b + L":$DATA"));
+    EXPECT_FALSE(ContainsStreamNameIgnoreCase(*streams.value, L"::$DATA"));
+  }
+
+  // Same-base stream rename and DeleteFileW on direct volume roots; on
+  // junction mount points, delete spec_a via handle-relative SetDisposition.
+  if (is_direct_root) {
+    {
+      auto h_ren =
+          core::CreateWin32File(path_a, DELETE | SYNCHRONIZE, core::kShareAll,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h_ren);
+      auto ren_res = core::SetRenameInfo(h_ren.value->get(), spec_ren,
+                                         /*root_dir=*/nullptr,
+                                         /*replace_if_exists=*/false);
+      ASSERT_NT_SUCCESS(ren_res.status);
+    }
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(path_a));
+    EXPECT_TRUE(helpers::CheckFileContents(path_ren, payload_a));
+
+    ASSERT_WIN32_TRUE(::DeleteFileW(path_ren.c_str()));
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(path_ren));
+  } else {
+    auto h_del = core::NtCreateFilePath(
+        spec_a, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(h_del.status);
+    ASSERT_TRUE(h_del.value.has_value());
+    auto disp = core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+    ASSERT_NT_SUCCESS(disp.status);
+  }
+
+  // Delete spec_b via handle-relative FILE_DELETE_ON_CLOSE; verify absent.
+  {
+    auto h_doc = core::NtCreateFilePath(
+        spec_b, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
+            nt::kFileDeleteOnClose,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(h_doc.status);
+    ASSERT_TRUE(h_doc.value.has_value());
+  }
+  {
+    auto missing_b = core::NtCreateFilePath(
+        spec_b, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    EXPECT_FALSE(missing_b);
+    EXPECT_NT_STATUS(missing_b.status, STATUS_OBJECT_NAME_NOT_FOUND);
+  }
+
+  {
+    auto streams_after = core::ListStreamsNt(root_h.value->get());
+    ASSERT_NT_SUCCESS(streams_after.status);
+    ASSERT_TRUE(streams_after.value.has_value());
+    EXPECT_FALSE(
+        ContainsStreamNameIgnoreCase(*streams_after.value, spec_a + L":$DATA"));
+    EXPECT_FALSE(
+        ContainsStreamNameIgnoreCase(*streams_after.value, spec_b + L":$DATA"));
+    EXPECT_FALSE(ContainsStreamNameIgnoreCase(*streams_after.value,
+                                              spec_ren + L":$DATA"));
+  }
+
+  const std::wstring sentinel = TestPath(L"root_stream_intact.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(sentinel, "root-healthy"));
+  EXPECT_TRUE(helpers::CheckFileContents(sentinel, "root-healthy"));
+}
+
+// Spec: [MS-FSA] 2.1.5.1 & [MS-FSA] 2.1.5.6.3 / NtCreateFile &
+// FileDispositionInformation -- a volume/mount root opens through its
+// ::$INDEX_ALLOCATION and :$I30:$INDEX_ALLOCATION directory index aliases (both
+// slash-prefixed and handle-relative), shares FileIndex, omits '.' and '..'
+// during enumeration, rejects FILE_NON_DIRECTORY_FILE and ::$DATA with
+// STATUS_FILE_IS_A_DIRECTORY, and rejects delete disposition while non-empty.
+TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  REQUIRE_VOLUME_ROOT();
+  // Standard users lack DELETE right on an NTFS volume root.
+  REQUIRE_ADMIN();
+
+  const bool is_direct_root = IsDirectVolumeRoot(Root());
+  const std::wstring root_prefix =
+      RootPrefixWithSlash(Root(), /*use_extended=*/false);
+  const std::wstring nt_root_prefix = RootNtPrefixWithSlash(Root());
+
+  auto root_h = OpenMountRootHandle(
+      Root(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_WIN32_OK(root_h);
+  auto root_idx = core::GetFileIndex(root_h.value->get());
+  ASSERT_WIN32_OK(root_idx);
+
+  constexpr std::array<std::wstring_view, 2> kAliases = {
+      L"::$INDEX_ALLOCATION", L":$I30:$INDEX_ALLOCATION"};
+
+  for (const std::wstring_view alias : kAliases) {
+    const std::string alias_utf8 = core::WideToUtf8(alias);
+    SCOPED_TRACE(alias_utf8);
+
+    // Path-based Win32 open, FileIndex check, and directory enumeration
+    // (direct volume roots only; hosting NTFS rejects "<junction>\:<alias>").
+    const std::wstring full_alias = root_prefix + std::wstring(alias);
+    if (is_direct_root) {
+      auto h_path = core::CreateWin32File(
+          full_alias, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+      ASSERT_WIN32_OK(h_path) << "Path open failed for " << alias_utf8;
+
+      auto info = core::GetByHandleInfo(h_path.value->get());
+      ASSERT_WIN32_OK(info);
+      EXPECT_NE(info.value->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY,
+                DWORD{0});
+      EXPECT_EQ(core::FileIndexOf(*info.value), *root_idx.value);
+
+      std::vector<std::wstring> entries;
+      ASSERT_NT_SUCCESS(EnumerateDirNamesNt(h_path.value->get(), &entries));
+      EXPECT_TRUE(CheckMountRootEntriesOmitDots(entries, TempDir().Basename()));
+    }
+
+    // Handle-relative NT open on root_h, FileIndex check, and enumeration.
+    {
+      auto h_rel = core::NtCreateFilePath(
+          alias, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+          nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/root_h.value->get());
+      ASSERT_NT_SUCCESS(h_rel.status)
+          << "Relative open failed for " << alias_utf8;
+      ASSERT_TRUE(h_rel.value.has_value());
+
+      auto info = core::GetByHandleInfo(h_rel.value->get());
+      ASSERT_WIN32_OK(info);
+      EXPECT_NE(info.value->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY,
+                DWORD{0});
+      EXPECT_EQ(core::FileIndexOf(*info.value), *root_idx.value);
+
+      std::vector<std::wstring> entries;
+      ASSERT_NT_SUCCESS(EnumerateDirNamesNt(h_rel.value->get(), &entries));
+      EXPECT_TRUE(CheckMountRootEntriesOmitDots(entries, TempDir().Basename()));
+    }
+
+    // FILE_NON_DIRECTORY_FILE on directory index aliases fails
+    // STATUS_FILE_IS_A_DIRECTORY for both full and handle-relative opens.
+    {
+      if (is_direct_root) {
+        auto bad_full = core::NtCreateFilePath(
+            nt_root_prefix + std::wstring(alias),
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+            core::kShareAll, nt::kFileOpen,
+            nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+        EXPECT_FALSE(bad_full);
+        EXPECT_NT_STATUS(bad_full.status, STATUS_FILE_IS_A_DIRECTORY);
+      }
+
+      auto bad_rel = core::NtCreateFilePath(
+          alias, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          core::kShareAll, nt::kFileOpen,
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/root_h.value->get());
+      EXPECT_FALSE(bad_rel);
+      EXPECT_NT_STATUS(bad_rel.status, STATUS_FILE_IS_A_DIRECTORY);
+    }
+
+    // Delete disposition on a non-empty mount root via index aliases fails
+    // STATUS_DIRECTORY_NOT_EMPTY (TempDir() guarantees non-emptiness).
+    {
+      if (is_direct_root) {
+        auto del_path = core::CreateWin32File(
+            full_alias, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+        ASSERT_WIN32_OK(del_path);
+        VerifyRootAliasDeleteDispositionRejected(&*del_path.value,
+                                                 "path:" + alias_utf8);
+      }
+
+      auto del_rel = core::NtCreateFilePath(
+          alias, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+          nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/root_h.value->get());
+      ASSERT_NT_SUCCESS(del_rel.status);
+      ASSERT_TRUE(del_rel.value.has_value());
+      VerifyRootAliasDeleteDispositionRejected(&*del_rel.value,
+                                               "relative:" + alias_utf8);
+    }
+  }
+
+  // Opening or creating the unnamed default ::$DATA stream on the mount root
+  // fails STATUS_FILE_IS_A_DIRECTORY for both full and handle-relative paths.
+  {
+    if (is_direct_root) {
+      auto data_full = core::NtCreateFilePath(
+          nt_root_prefix + L"::$DATA", GENERIC_WRITE | SYNCHRONIZE,
+          FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpenIf,
+          nt::kFileSynchronousIoNonalert);
+      EXPECT_FALSE(data_full);
+      EXPECT_NT_STATUS(data_full.status, STATUS_FILE_IS_A_DIRECTORY);
+    }
+
+    auto data_rel = core::NtCreateFilePath(
+        L"::$DATA", GENERIC_WRITE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpenIf, nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    EXPECT_FALSE(data_rel);
+    EXPECT_NT_STATUS(data_rel.status, STATUS_FILE_IS_A_DIRECTORY);
+  }
+
+  const std::wstring sentinel = TestPath(L"root_alias_intact.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(sentinel, "root-healthy"));
+  EXPECT_TRUE(helpers::CheckFileContents(sentinel, "root-healthy"));
 }
 
 void ForceLink_Streams() {}

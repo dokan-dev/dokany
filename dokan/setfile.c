@@ -181,7 +181,7 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext,
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
   PWCHAR newFileName = NULL;
 
-  if (wcscmp(EventContext->Operation.SetFile.FileName, L"\\") == 0) {
+  if (DokanIsVolumeRootPath(EventContext->Operation.SetFile.FileName)) {
     return STATUS_ACCESS_DENIED;
   }
 

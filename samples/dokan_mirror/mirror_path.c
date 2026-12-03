@@ -46,6 +46,7 @@ THE SOFTWARE.
 static WCHAR gRootDisplay[DOKAN_MAX_PATH] = L"C:\\";
 static WCHAR gRootNtVerbatim[DOKAN_MAX_PATH] = L"\\??\\C:";
 static size_t gRootNtVerbatimLen = 6;
+static BOOL gRootIsVolumeRoot = TRUE;
 
 static BOOL MirrorIsAsciiDriveLetter(WCHAR ch) {
   return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
@@ -235,8 +236,40 @@ static BOOL MirrorResolveRootBody(_In_ LPCWSTR RawRoot,
   return TRUE;
 }
 
+// Returns TRUE when the canonicalized backing root body addresses a volume or
+// UNC share root (drive root "X:", verbatim single-component volume root such
+// as "Volume{GUID}", verbatim "GLOBALROOT\Device\<device>" volume/VSS root, or
+// UNC share root "server\share") rather than a backing subdirectory. On NTFS,
+// streams attached to a volume/share root require '\' before ':'
+// ("\??\C:\:ads"), whereas subdirectories attach streams directly to the
+// directory name ("\??\C:\data:ads").
+static BOOL MirrorIsBackingVolumeRoot(_In_reads_(BodyLen) LPCWSTR Body,
+                                      _In_ size_t BodyLen, _In_ BOOL IsUnc) {
+  if (IsUnc) {
+    const WCHAR *shareSep = wmemchr(Body, L'\\', BodyLen);
+    if (shareSep == NULL) {
+      return FALSE;
+    }
+    size_t afterSep = (size_t)(shareSep - Body) + 1;
+    return wmemchr(Body + afterSep, L'\\', BodyLen - afterSep) == NULL;
+  }
+  if (BodyLen >= 2 && MirrorIsAsciiDriveLetter(Body[0]) && Body[1] == L':') {
+    return BodyLen == 2;
+  }
+  static const WCHAR kGlobalRootDevicePrefix[] = L"GLOBALROOT\\Device\\";
+  const size_t prefixLen = ARRAYSIZE(kGlobalRootDevicePrefix) - 1;
+  if (BodyLen > prefixLen &&
+      CompareStringOrdinal(Body, (int)prefixLen, kGlobalRootDevicePrefix,
+                           (int)prefixLen, TRUE) == CSTR_EQUAL) {
+    return wmemchr(Body + prefixLen, L'\\', BodyLen - prefixLen) == NULL;
+  }
+  return wmemchr(Body, L'\\', BodyLen) == NULL;
+}
+
 static BOOL MirrorStoreCanonicalRoot(_In_reads_(BodyLen) LPCWSTR Body,
                                      _In_ size_t BodyLen, _In_ BOOL IsUnc) {
+  BOOL isVolumeRoot = MirrorIsBackingVolumeRoot(Body, BodyLen, IsUnc);
+
   if (IsUnc) {
     // Prefix length is 8 ("\??\UNC\"); reserve at least 1 WCHAR so joining
     // L"\\" stays within MIRROR_MAX_NT_PATH_CHARS.
@@ -248,6 +281,7 @@ static BOOL MirrorStoreCanonicalRoot(_In_reads_(BodyLen) LPCWSTR Body,
     memcpy(gRootNtVerbatim + 8, Body, BodyLen * sizeof(WCHAR));
     gRootNtVerbatimLen = 8 + BodyLen;
     gRootNtVerbatim[gRootNtVerbatimLen] = L'\0';
+    gRootIsVolumeRoot = isVolumeRoot;
 
     memcpy(gRootDisplay, L"\\\\", 2 * sizeof(WCHAR));
     memcpy(gRootDisplay + 2, Body, BodyLen * sizeof(WCHAR));
@@ -267,6 +301,7 @@ static BOOL MirrorStoreCanonicalRoot(_In_reads_(BodyLen) LPCWSTR Body,
   memcpy(gRootNtVerbatim + 4, Body, BodyLen * sizeof(WCHAR));
   gRootNtVerbatimLen = 4 + BodyLen;
   gRootNtVerbatim[gRootNtVerbatimLen] = L'\0';
+  gRootIsVolumeRoot = isVolumeRoot;
 
   if (isDriveRooted) {
     if (BodyLen == 2) {
@@ -330,14 +365,31 @@ NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
     return STATUS_OBJECT_NAME_INVALID;
   }
 
+  LPCWSTR relPath = DokanRelPath;
+  size_t needSep = 0;
+  if (relPath[0] == L':') {
+    // Root-relative stream on the mount root (e.g. ":ads",
+    // "::$INDEX_ALLOCATION"): NTFS requires '\' before ':' only on a backing
+    // volume/share root, never on a backing subdirectory.
+    needSep = gRootIsVolumeRoot ? 1 : 0;
+  } else if (relPath[0] == L'\\' && relPath[1] == L':') {
+    // Slash-prefixed stream on the mount root (e.g. "\:ads",
+    // "\::$INDEX_ALLOCATION"): drop the '\' for subdirectory-backed mounts so
+    // the stream attaches directly to the backing directory name.
+    if (!gRootIsVolumeRoot) {
+      relPath++;
+    }
+  } else if (relPath[0] != L'\\') {
+    needSep = 1;
+  }
+
   size_t rootLen = gRootNtVerbatimLen;
-  size_t needSep = (DokanRelPath[0] != L'\\') ? 1 : 0;
   if (rootLen + needSep > MIRROR_MAX_NT_PATH_CHARS) {
     return STATUS_NAME_TOO_LONG;
   }
 
   size_t maxRelLen = MIRROR_MAX_NT_PATH_CHARS - rootLen - needSep;
-  size_t relLen = wcsnlen(DokanRelPath, maxRelLen + 1);
+  size_t relLen = wcsnlen(relPath, maxRelLen + 1);
   if (relLen > maxRelLen) {
     return STATUS_NAME_TOO_LONG;
   }
@@ -359,7 +411,7 @@ NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
     dst[rootLen] = L'\\';
   }
   if (relLen > 0) {
-    memcpy(dst + rootLen + needSep, DokanRelPath, relLen * sizeof(WCHAR));
+    memcpy(dst + rootLen + needSep, relPath, relLen * sizeof(WCHAR));
   }
   dst[totalChars] = L'\0';
 

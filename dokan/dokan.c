@@ -1013,6 +1013,24 @@ VOID CheckFileName(LPWSTR FileName) {
     FileName[len - 1] = '\0';
 }
 
+// Matches the volume root L"\\" and its default directory index aliases
+// (::$INDEX_ALLOCATION and :$I30:$INDEX_ALLOCATION, with or without the
+// leading '\\' that dokan3.sys omits on root-handle-relative opens). Named
+// $DATA streams on the root (e.g. L"\\:ads" or L":ads") return FALSE.
+BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName) {
+  if (FileName == NULL) {
+    return FALSE;
+  }
+  if (wcscmp(FileName, L"\\") == 0) {
+    return TRUE;
+  }
+  LPCWSTR stream = (FileName[0] == L'\\') ? (FileName + 1) : FileName;
+  return CompareStringOrdinal(stream, -1, L"::$INDEX_ALLOCATION", -1,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL ||
+         CompareStringOrdinal(stream, -1, L":$I30:$INDEX_ALLOCATION", -1,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+}
+
 ULONG DispatchGetEventInformationLength(ULONG bufferSize) {
   // EVENT_INFORMATION has a buffer of size 8 already
   // we remote it to the struct size and add the requested buffer size

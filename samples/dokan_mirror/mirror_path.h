@@ -87,8 +87,9 @@ LPCWSTR MirrorGetRootNtVerbatim(void);
 // MirrorFreeNtPath.
 VOID MirrorInitNtPath(_Out_ PMIRROR_NT_PATH Path);
 // Builds a verbatim NT UNICODE_STRING path by joining DokanRelPath onto the
-// canonicalized NT root; returns STATUS_NAME_TOO_LONG if it exceeds 16-bit
-// UNICODE_STRING bounds.
+// canonicalized NT root (omitting '\' before ':' for mount-root streams on
+// subdirectory-backed mounts while preserving it on volume/share roots);
+// returns STATUS_NAME_TOO_LONG if it exceeds 16-bit UNICODE_STRING bounds.
 NTSTATUS MirrorBuildNtPath(_Out_ PMIRROR_NT_PATH Path,
                            _In_ LPCWSTR DokanRelPath);
 // Builds the Win32 verbatim root path ("\\?\<body>\" or "\\?\UNC\...\")
