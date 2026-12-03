@@ -22,50 +22,20 @@
       "extends": "mirror_base",
       "description": "Shared HLK IFSTest gaps across drive-letter Dokan mirror mount modes",
       "xfails": {
-        "CloseCleanupDelete.TruncateOnCloseTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (4 KiB multiple) instead of Dokan's advertised 512-byte allocation unit",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "CloseCleanupDelete.UpdateOnCloseTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (0x1000) instead of Dokan's advertised 512-byte allocation unit (0x400)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "DirectoryInformation.BothDirectoryInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileBothDirectoryInformation instead of Dokan's advertised allocation unit",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "DirectoryInformation.FileDirectoryInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileDirectoryInformation instead of Dokan's advertised allocation unit",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "FileInformation.AllocationInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize (0x1000) instead of Dokan's advertised allocation unit (0x800)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
         "FileInformation.FileNetworkOpenInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize instead of IFSTest's resident allocation expectation",
+          "reason": "IFSTest treats 1000-byte \\netopen.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.StandardInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize in FileStandardInformation instead of IFSTest's resident expectation",
+          "reason": "IFSTest treats 1000-byte \\stand.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.ZeroAllocationInformationTest": {
-          "reason": "mirror.exe reports backing NTFS cluster-rounded AllocationSize instead of IFSTest's resident expectation",
+          "reason": "IFSTest treats 1000-byte \\zalloc.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
           "expected_statuses": [
             "C0000014"
           ]
@@ -101,12 +71,6 @@
           "reason": "IFSTest compares Dokan mirror's FileFsDeviceInformation characteristics against the host NTFS volume C:\\ parameter block on a directory junction mount",
           "expected_statuses": [
             "C000003F"
-          ]
-        },
-        "VolumeInformation.SizeInformationTest": {
-          "reason": "IFSTest compares Dokan mirror's FileFsSizeInformation allocation units against the host NTFS volume C:\\ parameter block on a directory junction mount",
-          "expected_statuses": [
-            "C000003B"
           ]
         },
         "VolumeInformation.VolumeInformationTest": {

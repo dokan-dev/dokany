@@ -79,11 +79,16 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   with `STATUS_INVALID_PARAMETER`. Paging writes clamp to current `EndOfFile`
   and fall back to a transient buffered handle if clamping yields a
   non-sector-aligned length.
-- **Independent `AllocationSize` (`DOKAN_ALLOCATION_SIZE_ZERO`):**
-  `GetFileInformation`, `FindFiles`, and `FindStreams` report NTFS's real
-  `AllocationSize`, encoding `AllocationSize == 0` with `EndOfFile > 0`
-  (resident or sparse files) as `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll`
-  does not auto-align `EndOfFile`.
+- **Independent `AllocationSize` (`DOKAN_ALLOCATION_SIZE_ZERO`) & Volume
+  Geometry:**
+  When `/a` (`AllocationUnitSize`) or `/k` (`SectorSize`) is omitted, `mirror.c`
+  queries the backing root volume's cluster and sector sizes via
+  `GetDiskFreeSpaceW` (falling back to Dokan's 512-byte defaults if querying
+  fails) so `FileFsSizeInformation` and `FileFsFullSizeInformation` match the
+  backing filesystem's allocation granularity. `GetFileInformation`,
+  `FindFiles`, and `FindStreams` report NTFS's real `AllocationSize`, encoding
+  `AllocationSize == 0` with `EndOfFile > 0` (resident or sparse files) as
+  `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not auto-align `EndOfFile`.
 - **Directory Enumeration (`FindFiles`):**
   With `FindFilesWithPattern = NULL`, `MirrorFindFiles` enumerates every entry
   in one call (skipping `.` and `..` on `L"\\"`) and stops immediately with

@@ -265,21 +265,44 @@ BOOL CheckDriveLetterAvailability(WCHAR DriveLetter) {
   return TRUE;
 }
 
+#define DOKAN_MIN_SECTOR_SIZE 512U
+#define DOKAN_MAX_SECTOR_SIZE 65536U
+#define DOKAN_MIN_ALLOCATION_UNIT_SIZE 512U
+// Windows NTFS supports cluster sizes up to 2 MiB (Windows 10 1709+) and exFAT
+// up to 32 MiB; accept valid power-of-two Windows allocation unit sizes.
+#define DOKAN_MAX_ALLOCATION_UNIT_SIZE (32U * 1024U * 1024U)
+
+static BOOL IsValidPowerOfTwoInRange(ULONG Value, ULONG MinValue,
+                                     ULONG MaxValue) {
+  return Value >= MinValue && Value <= MaxValue && (Value & (Value - 1)) == 0;
+}
+
 VOID CheckAllocationUnitSectorSize(PDOKAN_OPTIONS DokanOptions) {
   ULONG allocationUnitSize = DokanOptions->AllocationUnitSize;
   ULONG sectorSize = DokanOptions->SectorSize;
 
-  if ((allocationUnitSize < 512 || allocationUnitSize > 65536 ||
-       (allocationUnitSize & (allocationUnitSize - 1)) != 0) // Is power of two
-      || (sectorSize < 512 || sectorSize > 65536 ||
-          (sectorSize & (sectorSize - 1)))) { // Is power of two
-    // Reset to default if values does not fit windows FAT/NTFS value
-    // https://support.microsoft.com/en-us/kb/140365
-    DokanOptions->SectorSize = DOKAN_DEFAULT_SECTOR_SIZE;
-    DokanOptions->AllocationUnitSize = DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  BOOL sectorValid = IsValidPowerOfTwoInRange(sectorSize, DOKAN_MIN_SECTOR_SIZE,
+                                              DOKAN_MAX_SECTOR_SIZE);
+  BOOL allocValid = IsValidPowerOfTwoInRange(allocationUnitSize,
+                                             DOKAN_MIN_ALLOCATION_UNIT_SIZE,
+                                             DOKAN_MAX_ALLOCATION_UNIT_SIZE);
+
+  if (!sectorValid) {
+    sectorSize = DOKAN_DEFAULT_SECTOR_SIZE;
+  }
+  if (!allocValid) {
+    allocationUnitSize = DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  }
+  if (allocationUnitSize < sectorSize) {
+    // A cluster must contain at least one sector so SectorsPerAllocationUnit
+    // (= AllocationUnitSize / SectorSize) in FileFsSizeInformation is >= 1.
+    allocationUnitSize = sectorSize;
   }
 
-  DbgPrintW(L"AllocationUnitSize: %d SectorSize: %d\n",
+  DokanOptions->SectorSize = sectorSize;
+  DokanOptions->AllocationUnitSize = allocationUnitSize;
+
+  DbgPrintW(L"AllocationUnitSize: %lu SectorSize: %lu\n",
             DokanOptions->AllocationUnitSize, DokanOptions->SectorSize);
 }
 
