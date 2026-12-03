@@ -342,8 +342,8 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
 
   assert(DirList);
 
-  if (wcscmp(IoEvent->EventContext->Operation.Directory.DirectoryName, L"\\") ==
-      0) {
+  if (DokanIsVolumeRootPath(
+          IoEvent->EventContext->Operation.Directory.DirectoryName)) {
     return TRUE;
   }
 

@@ -263,7 +263,7 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
     goto fail;
   }
 
-  if (openTargetDirectory && wcscmp(fileName, L"\\") == 0) {
+  if (openTargetDirectory && DokanIsVolumeRootPath(fileName)) {
     // Per [MS-FSA 2.1.5.1.2], the volume root has no parent directory.
     // Defense-in-depth: current dokan3.sys (sys/create.c) intercepts L"\\"
     // with STATUS_ACCESS_DENIED before userland dispatch.

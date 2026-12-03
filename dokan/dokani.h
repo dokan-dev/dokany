@@ -293,6 +293,8 @@ BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint);
 
 VOID CheckFileName(LPWSTR FileName);
 
+BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName);
+
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent);
 
 VOID DokanNotifyUnmounted(PDOKAN_INSTANCE DokanInstance);
