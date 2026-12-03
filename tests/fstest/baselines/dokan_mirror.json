@@ -14,10 +14,6 @@
           "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h:190-199) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize",
           "gap": "GAP-09"
         },
-        "CreateOpenTest.NtSupersedeDeleteOnCloseOnReadOnlyFileFails": {
-          "reason": "MirrorCreateFile (samples/dokan_mirror/mirror_operations.c:221-224,284-298) strips FILE_DELETE_ON_CLOSE before forwarding FILE_SUPERSEDE to backing NTFS and only checks FILE_ATTRIBUTE_READONLY afterward, so backing NTFS supersedes and clears READONLY before :284-298 runs (causing MirrorCreateFile to miss READONLY and allow supersede + delete-on-close to succeed instead of failing STATUS_CANNOT_DELETE), and pre-rejects FILE_DELETE_ON_CLOSE + FILE_ATTRIBUTE_READONLY (:193-200) with STATUS_CANNOT_DELETE before the write-on-READONLY STATUS_ACCESS_DENIED check and on existing writable files",
-          "gap": "GAP-06"
-        },
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
           "gap": "GAP-05"

@@ -464,8 +464,10 @@ TEST_F(StreamsTest, ReadOnlyFileBlocksStreamCreateModifyAndDelete) {
 // FILE_OVERWRITE_IF on an existing named alternate data stream truncate only
 // that stream without requiring HIDDEN/SYSTEM re-specification or merging
 // requested attributes onto the base file; on a FILE_ATTRIBUTE_READONLY file,
-// FILE_SUPERSEDE succeeds without data-write access while data-write opens and
-// FILE_OVERWRITE_IF fail STATUS_ACCESS_DENIED.
+// FILE_SUPERSEDE succeeds without data-write access (unless
+// FILE_DELETE_ON_CLOSE is also set, which fails STATUS_CANNOT_DELETE without
+// truncating the stream) while data-write opens and FILE_OVERWRITE_IF fail
+// STATUS_ACCESS_DENIED.
 TEST_F(StreamsTest, NamedStreamSupersedeAndOverwriteOnReadOnlyHiddenFile) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
 
@@ -497,7 +499,32 @@ TEST_F(StreamsTest, NamedStreamSupersedeAndOverwriteOnReadOnlyHiddenFile) {
   if (ovr_ro) {
     ovr_ro.value->reset();
   }
+
+  // FILE_SUPERSEDE | FILE_DELETE_ON_CLOSE on :ads while the base file is
+  // READONLY | HIDDEN fails STATUS_CANNOT_DELETE for non-write opens (named
+  // streams do not require re-specifying base HIDDEN) and STATUS_ACCESS_DENIED
+  // for data-write opens, leaving :ads bytes and base attributes intact.
+  auto sup_doc_ro = core::NtCreateFilePath(
+      nt_ads, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileSupersede, kSyncFile | nt::kFileDeleteOnClose);
+  EXPECT_NT_STATUS(sup_doc_ro.status, STATUS_CANNOT_DELETE);
+  if (sup_doc_ro) {
+    sup_doc_ro.value->reset();
+  }
+
+  auto sup_doc_write_ro = core::NtCreateFilePath(
+      nt_ads, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileSupersede, kSyncFile | nt::kFileDeleteOnClose);
+  EXPECT_NT_STATUS(sup_doc_write_ro.status, STATUS_ACCESS_DENIED);
+  if (sup_doc_write_ro) {
+    sup_doc_write_ro.value->reset();
+  }
   EXPECT_TRUE(helpers::CheckFileContents(ads, "ads-payload"));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "base-intact"));
+  auto attrs_before_sup = core::QueryWin32Attributes(base);
+  ASSERT_WIN32_OK(attrs_before_sup);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs_before_sup.value),
+            DWORD{FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN});
 
   // Non-write FILE_SUPERSEDE on :ads succeeds even though NORMAL omits HIDDEN
   // and READONLY: only :ads is truncated, base data is untouched, and base

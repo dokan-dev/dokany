@@ -306,68 +306,6 @@ static NTSTATUS MirrorOpenVerifiedCallerHandle(
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS MirrorVerifyAndQueryBasicInfo(
-    _In_ HANDLE TransientHandle,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
-    _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo) {
-  ZeroMemory(OutBasicInfo, sizeof(*OutBasicInfo));
-  if (ExpectedIdentity != NULL &&
-      !MirrorVerifyFileIdentity(TransientHandle, ExpectedIdentity)) {
-    MirrorDbgPrint(
-        L"\tDeleteOnClose attribute probe identity mismatch; failing "
-        L"closed\n");
-    NtClose(TransientHandle);
-    return STATUS_ACCESS_DENIED;
-  }
-  IO_STATUS_BLOCK iosb;
-  NTSTATUS status = MirrorNtQueryInformationFile(
-      TransientHandle, &iosb, OutBasicInfo, sizeof(*OutBasicInfo),
-      MIRROR_FILE_BASIC_INFORMATION);
-  NtClose(TransientHandle);
-  return status;
-}
-
-NTSTATUS MirrorQueryBasicInfoVerified(
-    _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
-    _In_ ULONG OpenReparseOption,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
-    _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo) {
-  ZeroMemory(OutBasicInfo, sizeof(*OutBasicInfo));
-  IO_STATUS_BLOCK iosb;
-  NTSTATUS status = MirrorNtQueryInformationFile(Handle, &iosb, OutBasicInfo,
-                                                 sizeof(*OutBasicInfo),
-                                                 MIRROR_FILE_BASIC_INFORMATION);
-  if (status != STATUS_ACCESS_DENIED) {
-    return status;
-  }
-
-  ULONG createOptions = FILE_OPEN_FOR_BACKUP_INTENT |
-                        FILE_SYNCHRONOUS_IO_NONALERT |
-                        (OpenReparseOption & FILE_OPEN_REPARSE_POINT);
-  HANDLE transient = INVALID_HANDLE_VALUE;
-  status = MirrorOpenTransientNtHandle(
-      FileName, OpenerToken, MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
-      createOptions, &transient);
-  if (NT_SUCCESS(status)) {
-    return MirrorVerifyAndQueryBasicInfo(transient, ExpectedIdentity,
-                                         OutBasicInfo);
-  }
-
-  if (status != STATUS_ACCESS_DENIED || !g_ImpersonateCallerUser ||
-      ExpectedIdentity == NULL) {
-    return status;
-  }
-
-  status = MirrorOpenExistingHandle(FileName, MIRROR_ATTR_OPEN_ACCESS,
-                                    MIRROR_SHARE_ALL, createOptions,
-                                    /*UseIdentificationQos=*/TRUE, &transient);
-  if (!NT_SUCCESS(status)) {
-    return status;
-  }
-  return MirrorVerifyAndQueryBasicInfo(transient, ExpectedIdentity,
-                                       OutBasicInfo);
-}
-
 NTSTATUS MirrorQueryStandardInfoForContext(
     _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ LPCWSTR FileName,
     _In_ BOOL IsPaging, _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo) {

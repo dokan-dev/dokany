@@ -69,10 +69,9 @@ typedef struct _MIRROR_HANDLE_CONTEXT {
   BOOL HasFileIdentity;
   MIRROR_NT_FILE_ID_INFORMATION FileIdentity;
   BOOL IsDirectory;
-  BOOL Synchronous;    // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
-  BOOL NoBuffering;    // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
-  BOOL ExecuteOnly;    // TRUE if FILE_EXECUTE without FILE_READ_DATA.
-  BOOL DeleteOnClose;  // TRUE if FILE_DELETE_ON_CLOSE was requested.
+  BOOL Synchronous;  // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
+  BOOL NoBuffering;  // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
+  BOOL ExecuteOnly;  // TRUE if FILE_EXECUTE without FILE_READ_DATA.
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
 static __inline HANDLE MirrorGetOpenerToken(
@@ -168,16 +167,6 @@ NTSTATUS MirrorOpenTransientAttrHandle(_In_ LPCWSTR FileName,
 NTSTATUS MirrorOpenTransientPagingReadHandle(
     _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _Out_ PHANDLE OutHandle);
-
-// Queries FileBasicInformation on an unpublished handle during
-// MirrorCreateFile (for enforcing FILE_DELETE_ON_CLOSE against pre-existing
-// READONLY targets). Falls back to a caller-impersonated attribute open and,
-// if still denied under /p, an identity-verified mirror process-token open.
-NTSTATUS MirrorQueryBasicInfoVerified(
-    _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
-    _In_ ULONG OpenReparseOption,
-    _In_opt_ const MIRROR_NT_FILE_ID_INFORMATION *ExpectedIdentity,
-    _Out_ PMIRROR_NT_FILE_BASIC_INFORMATION OutBasicInfo);
 
 // Queries FileStandardInformation for an active context under shared
 // HandleLock, falling back outside the lock to a caller-impersonated attribute
