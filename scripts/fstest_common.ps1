@@ -137,6 +137,97 @@ function Resolve-DokanFsTestPaths {
     }
 }
 
+function Resolve-DokanIfsTestPaths {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [Parameter(Mandatory = $true)]
+        [string]$BaselineFileName,
+        [AllowEmptyString()]
+        [string]$IfsTestBaselinesDir = '',
+        [ValidateSet('fail', 'warn')]
+        [string]$XpassPolicy = 'fail',
+        [ValidateSet('', 'fail', 'warn')]
+        [string]$IfsTestXpassPolicy = ''
+    )
+
+    $runIfstestScript = [System.IO.Path]::Combine($RepoRoot, 'scripts', 'run_ifstest.ps1')
+    if (-not (Test-Path -LiteralPath $runIfstestScript -PathType Leaf)) {
+        throw "IFSTest runner script not found at $runIfstestScript"
+    }
+    if ([string]::IsNullOrWhiteSpace($IfsTestBaselinesDir)) {
+        $IfsTestBaselinesDir = [System.IO.Path]::Combine($RepoRoot, 'tests', 'ifstest', 'baselines')
+    }
+    $baselineFile = Join-Path -Path $IfsTestBaselinesDir -ChildPath $BaselineFileName
+    if (-not (Test-Path -LiteralPath $baselineFile -PathType Leaf)) {
+        throw "IFSTest baseline manifest not found at $baselineFile"
+    }
+    $effectiveXpassPolicy = if ([string]::IsNullOrWhiteSpace($IfsTestXpassPolicy)) {
+        $XpassPolicy
+    } else {
+        $IfsTestXpassPolicy
+    }
+
+    return @{
+        RunIfsTestScript     = $runIfstestScript
+        BaselinesDir         = $IfsTestBaselinesDir
+        BaselineFile         = $baselineFile
+        EffectiveXpassPolicy = $effectiveXpassPolicy
+    }
+}
+
+function Invoke-DokanIfsTest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RunIfsTestScript,
+        [Parameter(Mandatory = $true)]
+        [string]$BaselineFile,
+        [Parameter(Mandatory = $true)]
+        [string]$TargetName,
+        [Parameter(Mandatory = $true)]
+        [string]$ArchTag,
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigName,
+        [Parameter(Mandatory = $true)]
+        [string]$SamplePrefix,
+        [Parameter(Mandatory = $true)]
+        [string[]]$IfsTestParameters,
+        [AllowEmptyString()]
+        [string]$ResultsDir = '',
+        [ValidateSet('fail', 'warn')]
+        [string]$XpassPolicy = 'fail',
+        [ValidateSet('enforce', 'warn')]
+        [string]$FailurePolicy = 'enforce'
+    )
+
+    if ($Destination -notmatch '[a-zA-Z]:') {
+        Write-Output 'Skipping IFSTest, because it cannot be run against UNC-Paths'
+        return
+    }
+
+    $ifsTestCallArgs = @(
+        '-Baseline', $BaselineFile,
+        '-BaselineTarget', $TargetName,
+        '-Arch', $ArchTag,
+        '-XpassPolicy', $XpassPolicy,
+        '-FailurePolicy', $FailurePolicy
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ResultsDir)) {
+        New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
+        $ifsTestCallArgs += '-JsonOut'
+        $ifsTestCallArgs += (Join-Path -Path $ResultsDir -ChildPath "ifstest_${SamplePrefix}_${ArchTag}_${ConfigName}.json")
+    }
+    $ifsTestExeArgs = @($IfsTestParameters) + @("$Destination\")
+    Write-Output "Start IFSTest ($TargetName / $ArchTag)"
+    Invoke-DokanExternal { & $RunIfsTestScript @ifsTestCallArgs -IfsTestArgs $ifsTestExeArgs }
+    Write-Output 'IFSTest finished'
+}
+
 function Stop-DokanMountProcess {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(

@@ -1,0 +1,1021 @@
+# Standalone PowerShell 5.1+ / PowerShell 7 unit and AST contract tests for:
+#   - scripts/ifstest_baseline.ps1 (parser, baseline resolver, evaluator, scorecard)
+#   - scripts/run_ifstest.ps1 (no param() block guard, runner arg splitting)
+#   - scripts/fstest_common.ps1 (Resolve-DokanIfsTestPaths, Invoke-DokanIfsTest)
+#   - tests/ifstest/baselines/dokan_*.json (schema, inheritance, expected_groups,
+#     and PowerShell AST -t/-g/$Configs cross-check against samples/*_test.ps1)
+# Pass -EmitScorecardDir <dir> to emit real JSON scorecards for cross-language
+# contract verification in scripts/ci/test_summarize_vm_results.py.
+
+param(
+    [AllowEmptyString()]
+    [string]$EmitScorecardDir = ''
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$emitDirFull = ''
+if (-not [string]::IsNullOrWhiteSpace($EmitScorecardDir)) {
+    $emitDirFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EmitScorecardDir)
+}
+
+function Write-Utf8File {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
+    )
+
+    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Get-AstStringTokens {
+    param(
+        [AllowNull()]$Node
+    )
+
+    $tokens = [System.Collections.Generic.List[hashtable]]::new()
+    if ($null -eq $Node) {
+        return , $tokens.ToArray()
+    }
+    if ($Node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        $tokens.Add(@{ Text = $Node.Value; IsDynamic = $false })
+    } elseif ($Node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+        $hasNested = ($null -ne $Node.NestedExpressions) -and ($Node.NestedExpressions.Count -gt 0)
+        $tokens.Add(@{ Text = $Node.Value; IsDynamic = $hasNested })
+    } elseif ($Node -is [System.Management.Automation.Language.VariableExpressionAst]) {
+        $tokens.Add(@{ Text = ('$' + $Node.VariablePath.UserPath); IsDynamic = $true })
+    } elseif ($Node -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+        foreach ($elem in $Node.Elements) {
+            foreach ($t in (Get-AstStringTokens -Node $elem)) { $tokens.Add($t) }
+        }
+    } elseif ($Node -is [System.Management.Automation.Language.ArrayExpressionAst]) {
+        foreach ($stmt in $Node.SubExpression.Statements) {
+            foreach ($t in (Get-AstStringTokens -Node $stmt)) { $tokens.Add($t) }
+        }
+    } elseif ($Node -is [System.Management.Automation.Language.PipelineAst]) {
+        foreach ($pe in $Node.PipelineElements) {
+            foreach ($t in (Get-AstStringTokens -Node $pe)) { $tokens.Add($t) }
+        }
+    } elseif ($Node -is [System.Management.Automation.Language.CommandExpressionAst]) {
+        foreach ($t in (Get-AstStringTokens -Node $Node.Expression)) { $tokens.Add($t) }
+    } elseif ($Node -is [System.Management.Automation.Language.ParenExpressionAst]) {
+        foreach ($t in (Get-AstStringTokens -Node $Node.Pipeline)) { $tokens.Add($t) }
+    } else {
+        # Emit a dynamic placeholder for any other expression node so array
+        # element positions (and subsequent -t/-g value pairings) never shift.
+        $tokens.Add(@{ Text = $Node.Extent.Text; IsDynamic = $true })
+    }
+    return , $tokens.ToArray()
+}
+
+function Get-SampleIfsTestContract {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "Parse error(s) in ${Path}: $(($parseErrors | ForEach-Object { $_.Message }) -join '; ')"
+    }
+
+    $paramsAssign = $ast.Find({
+        param($n)
+        $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+        $n.Left.VariablePath.UserPath -eq 'ifstestParameters'
+    }, $true)
+    if ($null -eq $paramsAssign) {
+        throw "Failed to find `$ifstestParameters assignment in $Path"
+    }
+
+    $flat = Get-AstStringTokens -Node $paramsAssign.Right
+    $exclTests = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $exclGroups = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    for ($i = 0; $i + 1 -lt $flat.Count; $i++) {
+        $flagTok = $flat[$i]
+        $valTok = $flat[$i + 1]
+        if (-not $flagTok.IsDynamic -and $flagTok.Text -eq '-t') {
+            if ($valTok.IsDynamic) {
+                throw "Dynamic -t exclusion '$($valTok.Text)' is not supported in $Path"
+            }
+            [void]$exclTests.Add($valTok.Text)
+            $i++
+        } elseif (-not $flagTok.IsDynamic -and $flagTok.Text -eq '-g') {
+            if ($valTok.IsDynamic) {
+                throw "Dynamic -g exclusion '$($valTok.Text)' is not supported in $Path"
+            }
+            [void]$exclGroups.Add($valTok.Text)
+            $i++
+        }
+    }
+    if ($exclTests.Count -eq 0 -or $exclGroups.Count -eq 0) {
+        throw "Failed to extract -t/-g exclusions from `$ifstestParameters in $Path"
+    }
+
+    $configsAssign = $ast.Find({
+        param($n)
+        $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+        $n.Left.VariablePath.UserPath -eq 'Configs'
+    }, $true)
+    if ($null -eq $configsAssign) {
+        throw "Failed to find `$Configs assignment in $Path"
+    }
+
+    $nonUncTargets = [System.Collections.Generic.List[string]]::new()
+    $htNodes = $configsAssign.Right.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.HashtableAst]
+    }, $true)
+    foreach ($ht in $htNodes) {
+        $dest = $null
+        $target = $null
+        foreach ($kv in $ht.KeyValuePairs) {
+            if ($kv.Item1 -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                continue
+            }
+            $k = $kv.Item1.Value
+            $vals = Get-AstStringTokens -Node $kv.Item2
+            if ($vals.Count -ne 1) {
+                continue
+            }
+            if ($k -eq 'Destination') { $dest = $vals[0].Text }
+            elseif ($k -eq 'Target') {
+                if ($vals[0].IsDynamic) {
+                    throw "Dynamic `$Configs Target '$($vals[0].Text)' is not supported in $Path"
+                }
+                $target = $vals[0].Text
+            }
+        }
+        if ($null -eq $dest -or $null -eq $target) {
+            throw "Malformed `$Configs hashtable entry in $Path"
+        }
+        if (-not $dest.StartsWith('\\')) {
+            $nonUncTargets.Add($target)
+        }
+    }
+    if ($nonUncTargets.Count -eq 0) {
+        throw "No non-UNC targets extracted from `$Configs in $Path"
+    }
+
+    return @{
+        ExcludedTests  = $exclTests
+        ExcludedGroups = $exclGroups
+        NonUncTargets  = (Sort-IfsTestStringsOrdinal -Values $nonUncTargets.ToArray())
+    }
+}
+
+$ifsTmpDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('dokan_ifstest_unit_' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $ifsTmpDir | Out-Null
+
+Push-Location -LiteralPath $repoRoot
+try {
+    # 1. Syntax checks across all IFSTest / sample harness PowerShell files
+    foreach ($psFile in @(
+        'scripts/fstest_common.ps1',
+        'scripts/ifstest_baseline.ps1',
+        'scripts/run_ifstest.ps1',
+        'samples/memfs_test.ps1',
+        'samples/mirror_test.ps1'
+    )) {
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count -gt 0) {
+            throw "Parse error(s) in ${psFile}: $(($parseErrors | ForEach-Object { $_.Message }) -join '; ')"
+        }
+    }
+
+    # Verify run_ifstest.ps1 has NO param() block so PowerShell never steals ad-hoc
+    # positional arguments (/v, M:\) or prefix-collides with ifstest.exe -t/-g.
+    $runIfsAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/run_ifstest.ps1').Path, [ref]$null, [ref]$null)
+    if ($null -ne $runIfsAst.ParamBlock) {
+        throw 'run_ifstest.ps1 must not declare a param() block (positional binding steals ad-hoc ifstest.exe arguments)'
+    }
+
+    . (Resolve-Path 'scripts/ifstest_baseline.ps1').Path
+    . (Resolve-Path 'scripts/fstest_common.ps1').Path
+
+    # 2. Split-IfsTestRunnerArgs: ad-hoc, -t/-g, array/hashtable splats, colon syntax, errors
+    $invokeNoParam = { Split-IfsTestRunnerArgs -RawArgs $args }
+    $adhocSimple = & $invokeNoParam /v 'M:\'
+    if ($adhocSimple.UseBaseline -or ($adhocSimple.IfsTestArgs -join '|') -ne '/v|M:\') {
+        throw "Ad-hoc '/v M:\' runner-arg parse failed"
+    }
+    $adhocFlags = & $invokeNoParam -t EndOfFileInformationTest -g ChangeJournal -t A -t B -t C /v 'M:\'
+    if ($adhocFlags.UseBaseline -or ($adhocFlags.IfsTestArgs -join '|') -ne '-t|EndOfFileInformationTest|-g|ChangeJournal|-t|A|-t|B|-t|C|/v|M:\') {
+        throw "Ad-hoc '-t/-g' runner-arg parse failed"
+    }
+    $arrSplat = @(
+        '-Baseline', 'tests/ifstest/baselines/dokan_memfs.json',
+        '-BaselineTarget', 'memfs_drive',
+        '-Arch', 'x86',
+        '-JsonOut', 'out.json',
+        '-XpassPolicy', 'warn',
+        '-FailurePolicy', 'warn'
+    )
+    $exeArgs = @('-t', 'Foo', '/v', 'M:\')
+    $parsedArrSplat = & $invokeNoParam @arrSplat -IfsTestArgs $exeArgs
+    if (-not $parsedArrSplat.UseBaseline -or $parsedArrSplat.BaselineTarget -ne 'memfs_drive' -or
+        $parsedArrSplat.Arch -ne 'x86' -or $parsedArrSplat.JsonOut -ne 'out.json' -or
+        $parsedArrSplat.XpassPolicy -ne 'warn' -or $parsedArrSplat.FailurePolicy -ne 'warn' -or
+        ($parsedArrSplat.IfsTestArgs -join '|') -ne '-t|Foo|/v|M:\') {
+        throw 'Array-splat runner-arg parse failed'
+    }
+    $htSplat = @{
+        Baseline       = 'tests/ifstest/baselines/dokan_memfs.json'
+        BaselineTarget = 'memfs_drive'
+        IfsTestArgs    = @('-g', 'Quotas', '/v', 'M:\')
+    }
+    $parsedHtSplat = & $invokeNoParam @htSplat
+    if (-not $parsedHtSplat.UseBaseline -or $parsedHtSplat.BaselineTarget -ne 'memfs_drive' -or
+        ($parsedHtSplat.IfsTestArgs -join '|') -ne '-g|Quotas|/v|M:\') {
+        throw 'Hashtable-splat runner-arg parse failed'
+    }
+    $htSplatEmpty = @{
+        Baseline       = 'tests/ifstest/baselines/dokan_memfs.json'
+        BaselineTarget = ''
+        IfsTestArgs    = @('/v', 'M:\')
+    }
+    $parsedHtSplatEmpty = & $invokeNoParam @htSplatEmpty
+    if (-not $parsedHtSplatEmpty.UseBaseline -or $parsedHtSplatEmpty.BaselineTarget -ne '' -or
+        ($parsedHtSplatEmpty.IfsTestArgs -join '|') -ne '/v|M:\') {
+        throw 'Hashtable-splat empty BaselineTarget parse failed'
+    }
+    $parsedExplicitEmptyColon = & $invokeNoParam -Baseline 'b.json' -BaselineTarget:'' /v 'M:\'
+    if (-not $parsedExplicitEmptyColon.UseBaseline -or $parsedExplicitEmptyColon.BaselineTarget -ne '' -or
+        ($parsedExplicitEmptyColon.IfsTestArgs -join '|') -ne '/v|M:\') {
+        throw 'Explicit empty -BaselineTarget:"" runner-arg parse failed'
+    }
+    $parsedInlineColon = Split-IfsTestRunnerArgs -RawArgs @('-Baseline:b.json', '-XpassPolicy:warn', '-t', 'Foo', 'M:\')
+    if (-not $parsedInlineColon.UseBaseline -or $parsedInlineColon.Baseline -ne 'b.json' -or
+        $parsedInlineColon.XpassPolicy -ne 'warn' -or ($parsedInlineColon.IfsTestArgs -join '|') -ne '-t|Foo|M:\') {
+        throw 'Inline colon runner-arg parse failed'
+    }
+    foreach ($badRunnerArgs in @(
+        @('-BaselineTarget', 'memfs_drive', '/v', 'M:\'),
+        @('-JsonOut', 'out.json', '/v', 'M:\'),
+        @('-Baseline'),
+        @('-Baseline', 'b.json', '-XpassPolicy', 'bogus'),
+        @('-Baseline', 'b.json', '-FailurePolicy', 'bogus')
+    )) {
+        $threw = $false
+        try { [void](Split-IfsTestRunnerArgs -RawArgs $badRunnerArgs) } catch { $threw = $true }
+        if (-not $threw) { throw "Split-IfsTestRunnerArgs unexpectedly accepted: $($badRunnerArgs -join ' ')" }
+    }
+
+    # 3. Get-IfsTestInvocationMeta & ordinal sorting helpers
+    $metaStd = Get-IfsTestInvocationMeta -IfsTestArgs @('-t', 'EndOfFileInformationTest', '-g', 'ChangeJournal', '-g', 'Quotas', '/v', 'M:\')
+    if ($metaStd.RootPath -ne 'M:\' -or $metaStd.IsFilteredRun -or
+        (@($metaStd.ExcludedTests) -join ',') -ne 'EndOfFileInformationTest' -or
+        (@($metaStd.ExcludedGroups) -join ',') -ne 'ChangeJournal,Quotas') {
+        throw "Get-IfsTestInvocationMeta standard run failed: root='$($metaStd.RootPath)' filtered=$($metaStd.IsFilteredRun)"
+    }
+    $metaPlusAfter = Get-IfsTestInvocationMeta -IfsTestArgs @('M:\', '+g', 'FileInformation')
+    if ($metaPlusAfter.RootPath -ne 'M:\' -or -not $metaPlusAfter.IsFilteredRun) {
+        throw "Get-IfsTestInvocationMeta '+g' after root failed: root='$($metaPlusAfter.RootPath)' filtered=$($metaPlusAfter.IsFilteredRun)"
+    }
+    $metaPlusTest = Get-IfsTestInvocationMeta -IfsTestArgs @('+t', 'TimeStampTest', '/v', 'C:\DokanMount')
+    if ($metaPlusTest.RootPath -ne 'C:\DokanMount' -or -not $metaPlusTest.IsFilteredRun) {
+        throw "Get-IfsTestInvocationMeta '+t' run failed: root='$($metaPlusTest.RootPath)' filtered=$($metaPlusTest.IsFilteredRun)"
+    }
+
+    $s0 = Sort-IfsTestStringsOrdinal -Values @()
+    $s1 = Sort-IfsTestStringsOrdinal -Values @('only')
+    $sN = Sort-IfsTestStringsOrdinal -Values @('b', 'B', 'a', 'A')
+    if ($s0.Count -ne 0 -or $s1.Count -ne 1 -or $s1[0] -ne 'only' -or ($sN -join ',') -ne 'A,B,a,b') {
+        throw "Sort-IfsTestStringsOrdinal failed: $($sN -join ',')"
+    }
+    $rSort0 = Sort-IfsTestRecordsById -Records @()
+    $rSort1 = Sort-IfsTestRecordsById -Records @(@{ Id = 'A.One' })
+    $rSortN = Sort-IfsTestRecordsById -Records @(@{ Id = 'b.2' }, @{ Id = 'B.1' }, @{ Id = 'a.1' })
+    if ($rSort0.Count -ne 0 -or $rSort1.Count -ne 1 -or (($rSortN | ForEach-Object { $_.Id }) -join ',') -ne 'B.1,a.1,b.2') {
+        throw 'Sort-IfsTestRecordsById failed'
+    }
+
+    # 4. Shared harness helpers in scripts/fstest_common.ps1 (Resolve-DokanIfsTestPaths & Invoke-DokanIfsTest)
+    $resolvedDefault = Resolve-DokanIfsTestPaths -RepoRoot $repoRoot -BaselineFileName 'dokan_memfs.json' -XpassPolicy 'warn'
+    if ($resolvedDefault.EffectiveXpassPolicy -ne 'warn' -or
+        -not (Test-Path -LiteralPath $resolvedDefault.RunIfsTestScript -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $resolvedDefault.BaselineFile -PathType Leaf)) {
+        throw 'Resolve-DokanIfsTestPaths default resolution failed'
+    }
+    $resolvedOverride = Resolve-DokanIfsTestPaths -RepoRoot $repoRoot -BaselineFileName 'dokan_mirror.json' -XpassPolicy 'fail' -IfsTestXpassPolicy 'warn'
+    if ($resolvedOverride.EffectiveXpassPolicy -ne 'warn') {
+        throw 'Resolve-DokanIfsTestPaths -IfsTestXpassPolicy override failed'
+    }
+    $threw = $false
+    try { [void](Resolve-DokanIfsTestPaths -RepoRoot $repoRoot -BaselineFileName 'does_not_exist.json') } catch { $threw = $true }
+    if (-not $threw) { throw 'Resolve-DokanIfsTestPaths accepted missing baseline file' }
+
+    $stubRunner = Join-Path -Path $ifsTmpDir -ChildPath 'stub_run_ifstest.ps1'
+    $capturePath = Join-Path -Path $ifsTmpDir -ChildPath 'captured_runner_cfg.json'
+    $baselineLibPath = (Resolve-Path 'scripts/ifstest_baseline.ps1').Path
+    Write-Utf8File -Path $stubRunner -Content @"
+Set-StrictMode -Version 2
+. '$($baselineLibPath.Replace("'", "''"))'
+`$cfg = Split-IfsTestRunnerArgs -RawArgs `$args
+[System.IO.File]::WriteAllText('$($capturePath.Replace("'", "''"))', (`$cfg | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new(`$false))
+"@
+    $uncOut = Invoke-DokanIfsTest `
+        -RunIfsTestScript $stubRunner `
+        -BaselineFile $resolvedOverride.BaselineFile `
+        -TargetName 'mirror_unc' `
+        -ArchTag 'x64' `
+        -Destination '\\myfs\dokan' `
+        -ConfigName 'netUnc' `
+        -SamplePrefix 'mirror' `
+        -IfsTestParameters @('-t', 'Foo', '/v')
+    if (($uncOut -join ' ') -notmatch 'Skipping IFSTest' -or [System.IO.File]::Exists($capturePath)) {
+        throw 'Invoke-DokanIfsTest did not skip UNC destination cleanly'
+    }
+
+    $stubResultsDir = Join-Path -Path $ifsTmpDir -ChildPath 'stub_results'
+    [void](Invoke-DokanIfsTest `
+        -RunIfsTestScript $stubRunner `
+        -BaselineFile $resolvedDefault.BaselineFile `
+        -TargetName 'memfs_drive' `
+        -ArchTag 'x86' `
+        -Destination 'M:' `
+        -ConfigName 'drive' `
+        -SamplePrefix 'memfs' `
+        -IfsTestParameters @('-t', 'Foo', '/v') `
+        -ResultsDir $stubResultsDir `
+        -XpassPolicy 'warn' `
+        -FailurePolicy 'warn')
+    $captured = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($capturePath))
+    $expectedJsonOut = Join-Path -Path $stubResultsDir -ChildPath 'ifstest_memfs_x86_drive.json'
+    if (-not $captured['UseBaseline'] -or $captured['BaselineTarget'] -ne 'memfs_drive' -or
+        $captured['Arch'] -ne 'x86' -or $captured['XpassPolicy'] -ne 'warn' -or
+        $captured['FailurePolicy'] -ne 'warn' -or $captured['JsonOut'] -ne $expectedJsonOut -or
+        (@($captured['IfsTestArgs']) -join '|') -ne '-t|Foo|/v|M:\') {
+        throw "Invoke-DokanIfsTest runner-arg wiring mismatch: $($captured | ConvertTo-Json -Compress)"
+    }
+
+    Remove-Item -LiteralPath $capturePath -Force
+    [void](Invoke-DokanIfsTest `
+        -RunIfsTestScript $stubRunner `
+        -BaselineFile $resolvedDefault.BaselineFile `
+        -TargetName 'memfs_drive' `
+        -ArchTag 'x64' `
+        -Destination 'C:\DokanMount' `
+        -ConfigName 'dirJunction' `
+        -SamplePrefix 'mirror' `
+        -IfsTestParameters @('/v'))
+    $capturedNoRes = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($capturePath))
+    if (-not [string]::IsNullOrEmpty($capturedNoRes['JsonOut']) -or
+        (@($capturedNoRes['IfsTestArgs']) -join '|') -ne '/v|C:\DokanMount\') {
+        throw 'Invoke-DokanIfsTest empty ResultsDir / junction path wiring failed'
+    }
+
+    # 5. Find-IfsTestCreateProcFailure (single-pass scanner wrapper)
+    foreach ($emptyInput in @(@(), $null, 'single line')) {
+        $r = Find-IfsTestCreateProcFailure -OutputLines $emptyInput
+        if ($r.Guarded.Count -ne 0 -or $r.Other.Count -ne 0) { throw 'Empty/null/scalar case failed' }
+    }
+    $rOther = Find-IfsTestCreateProcFailure -OutputLines @(
+        '--------------------------------------------------',
+        '1Test         :SetDaclSecurityTest',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'Test         :SetOwnerSecurityTest',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'Test         :DirectoryTraverseTest',
+        'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
+        'Test         :LockKeyTest',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)',
+        'Description  :IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE repeated'
+    )
+    if ($rOther.Guarded.Count -ne 0 -or $rOther.Other.Count -ne 1 -or $rOther.Other[0] -notmatch '^LockKeyTest:') {
+        throw 'Non-guarded LockKeyTest case failed'
+    }
+    $rGuarded = Find-IfsTestCreateProcFailure -OutputLines @(
+        '1Test         :SetOwnerSecurityTest',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)',
+        'Description  :IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE duplicate',
+        'Test         :DirectoryTraverseTest',
+        'Status       :C0000095 ()'
+    )
+    if ($rGuarded.Guarded.Count -ne 2 -or $rGuarded.Other.Count -ne 0 -or
+        $rGuarded.Guarded[0] -notmatch '^SetOwnerSecurityTest:' -or
+        $rGuarded.Guarded[1] -notmatch '^DirectoryTraverseTest:') {
+        throw 'Guarded deduplication/ordering case failed'
+    }
+    $rUnknown = Find-IfsTestCreateProcFailure -OutputLines @(
+        'Test         :LockKeyTest',
+        '--------------------------------------------------',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)'
+    )
+    if ($rUnknown.Guarded.Count -ne 1 -or $rUnknown.Guarded[0] -notmatch '^<unknown>:') {
+        throw 'Unknown fail-closed case failed'
+    }
+    $rBlankReset = Find-IfsTestCreateProcFailure -OutputLines @(
+        'Test         :LockKeyTest',
+        'Group        :FileLocking',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)'
+    )
+    if ($rBlankReset.Guarded.Count -ne 1 -or $rBlankReset.Other.Count -ne 0 -or $rBlankReset.Guarded[0] -notmatch '^<unknown>:') {
+        throw 'Blank-line reset fail-closed case failed'
+    }
+    $rIndentedDesc = Find-IfsTestCreateProcFailure -OutputLines @(
+        'Test         :SetOwnerSecurityTest',
+        'Group        :Security',
+        'Description  :Details',
+        '              Test :LockKeyTest',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)'
+    )
+    if ($rIndentedDesc.Guarded.Count -ne 1 -or $rIndentedDesc.Other.Count -ne 0 -or $rIndentedDesc.Guarded[0] -notmatch '^SetOwnerSecurityTest:') {
+        throw 'Indented Test: inside Description hijacked Find-IfsTestCreateProcFailure'
+    }
+
+    # 6. JSON loader checks
+    $parsedJson = ConvertFrom-IfsTestJson -Json '{"a": 1, "b": true, "arr": ["x"], "empty": [], "nil": null}'
+    if ($parsedJson['a'] -ne 1 -or $parsedJson['b'] -ne $true -or @($parsedJson['arr']).Count -ne 1 -or
+        $parsedJson['arr'][0] -ne 'x' -or @($parsedJson['empty']).Count -ne 0 -or $null -ne $parsedJson['nil']) {
+        throw 'ConvertFrom-IfsTestJson valid object case failed'
+    }
+    foreach ($badJson in @('', '   ', '{not valid json', '{} trailing', "$([char]0xFEFF){}")) {
+        $threw = $false
+        try { [void](ConvertFrom-IfsTestJson -Json $badJson) } catch { $threw = $true }
+        if (-not $threw) { throw "ConvertFrom-IfsTestJson unexpectedly accepted: $badJson" }
+    }
+
+    # 7. Single-pass IFSTest verbose output parser quirks
+    $sampleOutput = @(
+        '--------------------------------------------------',
+        '+++Microsoft (R) Installable File System Test+++',
+        '--------------------------------------------------',
+        '',
+        '1Test         :SetDaclSecurityTest',
+        'Group        :Security',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Test         :Security',
+        'Group        :Security',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
+        '',
+        'Test         :FileInformation',
+        'Group        :FileInformation',
+        'Status       :C0000012 (IFSTEST_TEST_SETUP_NTAPI_FAILURE)',
+        'Description  :{Msg# FileInfo!util!19} Failure to create file',
+        '              \comp.dat required by this test group.',
+        '',
+        'Test         :TimeStampTest',
+        'Group        :TimeGroup',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Test         :TimeStampTest',
+        'Group        :TimeGroup',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Test         :TimeStampTest',
+        'Group        :TimeGroup',
+        'Status       :C000001C (IFSTEST_TEST_FILE_TIME_ERROR)',
+        'TestVariant  :00000002',
+        'Description  :{Msg# FileInfo!timestamp!25} ChangeTime mismatch',
+        '              TimeStampOperation: SetReparsePoint',
+        '              Test :not a new test header',
+        '              Caller line number: 741',
+        '',
+        'Test         :TimeGroup',
+        'Group        :TimeGroup',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
+        '',
+        'Test         :DeleteOnLastCloseTest',
+        'Group        :CloseCleanupDelete',
+        'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
+        'LastNtStatus     :C0000056 STATUS_DELETE_PENDING',
+        'ExpectedNtStatus :00000000 STATUS_SUCCESS',
+        'TestVariant  :00000001',
+        'Description  :Variant 1 failure',
+        '',
+        'Test         :DeleteOnLastCloseTest',
+        'Group        :CloseCleanupDelete',
+        'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
+        'TestVariant  :00000002',
+        'Description  :Variant 2 failure',
+        '',
+        'Test         :CloseCleanupDelete',
+        'Group        :CloseCleanupDelete',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
+        '',
+        'Test         :',
+        'Group        :IfsTestRtl',
+        'Status       :4000000C (IFSTEST_INFO_PROBLEM_IN_CLEANUP)',
+        'LastNtStatus     :C0000056 STATUS_DELETE_PENDING',
+        'ExpectedNtStatus :00000000 STATUS_SUCCESS',
+        'Description  :Could not delete \delolc1.dat',
+        '',
+        'Test         :LockOplockBreakTest',
+        'Group        :OpLocks',
+        'Status       :40000008 (IFSTEST_INFO_EXTRA)',
+        'SystemText   :ABC123',
+        'Description  :Process D failure',
+        '',
+        'Test         :OpLocks',
+        'Group        :OpLocks',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
+        '',
+        'Test         :DataImageCoherencyTest',
+        'Group        :SectionsCaching',
+        'Status       :C0000010 ()',
+        'Description  :Failure while getting statistics.',
+        '',
+        'Test         :UnknownCodeTest',
+        'Group        :SectionsCaching',
+        'Status       :80001234 (CUSTOM_UNKNOWN)',
+        '',
+        'Test         :SectionsCaching',
+        'Group        :SectionsCaching',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $parsed = ConvertFrom-IfsTestOutput -OutputLines $sampleOutput
+    if ($parsed.Tests.Count -ne 7 -or $parsed.CleanupWarnings.Count -ne 1 -or
+        $parsed.IncompleteGroups.Count -ne 0 -or $parsed.MalformedBlocks.Count -ne 0) {
+        throw "ConvertFrom-IfsTestOutput counts mismatch: tests=$($parsed.Tests.Count) cleanups=$($parsed.CleanupWarnings.Count) incomplete=$($parsed.IncompleteGroups.Count)"
+    }
+    if (-not $parsed.TestsById.Contains('Security.SetDaclSecurityTest') -or
+        -not $parsed.TestsById['Security.SetDaclSecurityTest'].Passed) {
+        throw 'Leading-digit 1Test parse failed'
+    }
+    if (-not $parsed.TestsById.Contains('FileInformation.FileInformation') -or
+        $parsed.TestsById['FileInformation.FileInformation'].Passed -or
+        $parsed.TestsById['FileInformation.FileInformation'].FailureStatuses[0] -ne 'C0000012') {
+        throw 'FileInformation.FileInformation C0000012 group-setup failure parse failed'
+    }
+    $tsRec = $parsed.TestsById['TimeGroup.TimeStampTest']
+    if ($tsRec.BlockCount -ne 3 -or $tsRec.FailedBlockCount -ne 1 -or $tsRec.Passed -or
+        $tsRec.Diagnostics[0] -notmatch 'TimeStampOperation: SetReparsePoint') {
+        throw 'TimeStampTest multi-block / continuation parse failed'
+    }
+    $delRec = $parsed.TestsById['CloseCleanupDelete.DeleteOnLastCloseTest']
+    if ($delRec.BlockCount -ne 2 -or $delRec.FailedBlockCount -ne 2 -or $delRec.Diagnostics.Count -ne 2) {
+        throw 'DeleteOnLastCloseTest multi-variant parse failed'
+    }
+    if ($parsed.TestsById['OpLocks.LockOplockBreakTest'].Passed -or
+        $parsed.TestsById['SectionsCaching.DataImageCoherencyTest'].Passed -or
+        $parsed.TestsById['SectionsCaching.UnknownCodeTest'].Passed) {
+        throw 'Non-00000000 statuses must fail closed'
+    }
+
+    # 8. Committed manifests validation, cross-file inheritance, and AST -t/-g/$Configs cross-check
+    $threw = $false
+    try { [void](Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_common.json') } catch { $threw = $true }
+    if (-not $threw) { throw 'Abstract-only dokan_common.json should fail Test-IfsTestBaselineManifest without -AllowAbstractOnly' }
+    $commonVal = Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_common.json' -AllowAbstractOnly
+    if ($commonVal.TargetCount -ne 1 -or $commonVal.ConcreteCount -ne 0) {
+        throw "Unexpected dokan_common.json counts: targets=$($commonVal.TargetCount) concrete=$($commonVal.ConcreteCount)"
+    }
+    $memfsVal = Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_memfs.json'
+    $mirrorVal = Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_mirror.json'
+    if ($memfsVal.ConcreteCount -ne 1 -or $mirrorVal.ConcreteCount -ne 5) {
+        throw "Unexpected concrete target counts: memfs=$($memfsVal.ConcreteCount) mirror=$($mirrorVal.ConcreteCount)"
+    }
+
+    $memfsAuto = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target '' -OsBuild 20348 -Arch 'x64'
+    if ($memfsAuto.Target -ne 'memfs_drive' -or
+        @($memfsAuto.ExpectedGroups).Count -ne 14 -or
+        @($memfsAuto.ActiveEntries.Keys).Count -ne 25 -or
+        -not $memfsAuto.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        -not $memfsAuto.ActiveEntries.Contains('SectionsCaching.MaintainSectionMappingTest')) {
+        throw "memfs_drive 20348 resolution mismatch: target=$($memfsAuto.Target) groups=$(@($memfsAuto.ExpectedGroups).Count) entries=$(@($memfsAuto.ActiveEntries.Keys).Count)"
+    }
+    $memfs2016 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 14393 -Arch 'x86'
+    $memfs2025 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 26100 -Arch 'x64'
+    if ($memfs2016.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        $memfs2025.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        @($memfs2016.ActiveEntries.Keys).Count -ne 24 -or
+        @($memfs2025.ActiveEntries.Keys).Count -ne 24) {
+        throw 'StatInformationTest os_min_build/os_max_build predicate failed'
+    }
+    $juncRes = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_junction' -OsBuild 20348 -Arch 'x64'
+    if (@($juncRes.ExpectedGroups).Count -ne 14 -or
+        -not $juncRes.ActiveEntries.Contains('FileInformation.FileInformation') -or
+        $juncRes.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        $juncRes.ActiveEntries.Contains('FileInformation.TimeStampTest') -or
+        -not $juncRes.ActiveEntries.Contains('SectionsCaching.MaintainSectionMappingTest')) {
+        throw 'mirror_junction inheritance / remove_xfails mismatch'
+    }
+
+    foreach ($pair in @(
+        @{ Sample = 'samples/memfs_test.ps1'; Manifest = 'tests/ifstest/baselines/dokan_memfs.json' },
+        @{ Sample = 'samples/mirror_test.ps1'; Manifest = 'tests/ifstest/baselines/dokan_mirror.json' }
+    )) {
+        $contract = Get-SampleIfsTestContract -Path $pair.Sample
+        $rawManifest = Read-IfsTestBaselineManifest -Path $pair.Manifest
+        $concreteTargets = Sort-IfsTestStringsOrdinal -Values @(
+            foreach ($tn in @($rawManifest.Targets.Keys)) {
+                if (-not $rawManifest.Targets[$tn].IsAbstract) { $tn }
+            }
+        )
+        if (($concreteTargets -join ',') -ne ($contract.NonUncTargets -join ',')) {
+            throw "Concrete targets in $($pair.Manifest) ($($concreteTargets -join ',')) != non-UNC targets in $($pair.Sample) ($($contract.NonUncTargets -join ','))"
+        }
+        foreach ($tn in $concreteTargets) {
+            $res = Resolve-IfsTestBaselineTarget -Path $pair.Manifest -Target $tn -OsBuild 20348 -Arch 'x64'
+            if (@($res.ExpectedGroups).Count -eq 0) {
+                throw "$($pair.Manifest):$tn must define or inherit expected_groups"
+            }
+            foreach ($eg in @($res.ExpectedGroups)) {
+                if ($contract.ExcludedGroups.Contains($eg)) {
+                    throw "$($pair.Manifest):$tn lists expected group '$eg' excluded by -g in $($pair.Sample)"
+                }
+            }
+            foreach ($tid in @($res.AllEntries.Keys)) {
+                $parts = $tid.Split('.', 2)
+                if ($contract.ExcludedGroups.Contains($parts[0])) {
+                    throw "$($pair.Manifest):$tn baselines $tid whose group '$($parts[0])' is excluded by -g in $($pair.Sample)"
+                }
+                if ($contract.ExcludedTests.Contains($parts[1])) {
+                    throw "$($pair.Manifest):$tn baselines $tid whose test '$($parts[1])' is excluded by -t in $($pair.Sample)"
+                }
+                if (-not (Test-IfsTestOrdinalContains -Items @($res.ExpectedGroups) -Value $parts[0])) {
+                    throw "$($pair.Manifest):$tn baselines $tid whose group '$($parts[0])' is not listed in expected_groups"
+                }
+            }
+        }
+    }
+
+    # 9. Synthetic manifests: extends_file, remove_xfails, expected_groups inheritance/override, cycles, schema rejections
+    $baseJsonPath = Join-Path $ifsTmpDir 'base.json'
+    $childJsonPath = Join-Path $ifsTmpDir 'child.json'
+    $missingGrpJsonPath = Join-Path $ifsTmpDir 'missing_grp.json'
+    $unmaskJsonPath = Join-Path $ifsTmpDir 'unmask.json'
+    $cycA = Join-Path $ifsTmpDir 'cyc_a.json'
+    $cycB = Join-Path $ifsTmpDir 'cyc_b.json'
+
+    Write-Utf8File -Path $baseJsonPath -Content @'
+{
+  "schema_version": 1,
+  "targets": {
+    "base_abs": {
+      "abstract": true,
+      "expected_groups": ["FileInformation", "FileLocking"],
+      "xfails": {
+        "FileLocking.LockKeyTest": {
+          "reason": "Transient C0000095 flake",
+          "expected_statuses": ["C0000095"],
+          "allow_xpass": true
+        },
+        "FileInformation.DetFailTest": {
+          "reason": "Deterministic failure",
+          "expected_statuses": ["C0000014"]
+        },
+        "FileInformation.RemovedInChildTest": {
+          "reason": "Inherited then removed"
+        },
+        "FileInformation.ArchOnlyTest": {
+          "reason": "x86 only",
+          "arch": ["x86"]
+        }
+      }
+    }
+  }
+}
+'@
+    Write-Utf8File -Path $childJsonPath -Content @'
+{
+  "schema_version": 1,
+  "targets": {
+    "child_concrete": {
+      "extends_file": "base.json",
+      "extends": "base_abs",
+      "remove_xfails": ["FileInformation.RemovedInChildTest"],
+      "xfails": {
+        "FileInformation.DetFailTest": {
+          "reason": "Child override reason",
+          "expected_statuses": ["C0000014"]
+        }
+      }
+    }
+  }
+}
+'@
+    Write-Utf8File -Path $missingGrpJsonPath -Content @'
+{
+  "schema_version": 1,
+  "targets": {
+    "child_concrete": {
+      "extends_file": "base.json",
+      "extends": "base_abs",
+      "expected_groups": ["FileInformation", "FileLocking", "Security"],
+      "remove_xfails": ["FileInformation.RemovedInChildTest"]
+    }
+  }
+}
+'@
+    Write-Utf8File -Path $unmaskJsonPath -Content @'
+{
+  "schema_version": 1,
+  "targets": {
+    "unmask_concrete": {
+      "extends_file": "base.json",
+      "extends": "base_abs",
+      "xfails": {
+        "Security.SetOwnerSecurityTest": {
+          "reason": "Testing unmaskable guard",
+          "expected_statuses": ["C0000095"]
+        }
+      }
+    }
+  }
+}
+'@
+
+    $childX64 = Resolve-IfsTestBaselineTarget -Path $childJsonPath -Target '' -OsBuild 20348 -Arch 'x64'
+    $missingGrpX64 = Resolve-IfsTestBaselineTarget -Path $missingGrpJsonPath -Target '' -OsBuild 20348 -Arch 'x64'
+    $unmaskX64 = Resolve-IfsTestBaselineTarget -Path $unmaskJsonPath -Target '' -OsBuild 20348 -Arch 'x64'
+    if ($childX64.Target -ne 'child_concrete' -or
+        (@($childX64.ExpectedGroups) -join ',') -ne 'FileInformation,FileLocking' -or
+        (@($missingGrpX64.ExpectedGroups) -join ',') -ne 'FileInformation,FileLocking,Security' -or
+        $childX64.ActiveEntries.Contains('FileInformation.RemovedInChildTest') -or
+        $childX64.ActiveEntries.Contains('FileInformation.ArchOnlyTest') -or
+        $childX64.ActiveEntries['FileInformation.DetFailTest'].Reason -ne 'Child override reason') {
+        throw 'extends_file / expected_groups / remove_xfails / arch resolution failed'
+    }
+    $childX86 = Resolve-IfsTestBaselineTarget -Path $childJsonPath -Target 'child_concrete' -OsBuild 20348 -Arch 'x86'
+    if (-not $childX86.ActiveEntries.Contains('FileInformation.ArchOnlyTest')) {
+        throw 'arch predicate matching x86 failed'
+    }
+
+    Write-Utf8File -Path $cycA -Content '{"schema_version":1,"targets":{"a":{"extends_file":"cyc_b.json","extends":"b"}}}'
+    Write-Utf8File -Path $cycB -Content '{"schema_version":1,"targets":{"b":{"extends_file":"cyc_a.json","extends":"a"}}}'
+    $threw = $false
+    try { [void](Resolve-IfsTestBaselineTarget -Path $cycA -Target 'a' -OsBuild 20348 -Arch 'x64') } catch { $threw = ($_.Exception.Message -match 'cycle') }
+    if (-not $threw) { throw 'Cross-file inheritance cycle was not rejected' }
+
+    $badManifests = @(
+        '{"schema_version":2,"targets":{"t":{}}}',
+        '{"schema_version":1,"extra":true,"targets":{"t":{}}}',
+        '{"schema_version":1,"targets":{"t":{"unknown_field":1}}}',
+        '{"schema_version":1,"targets":{"t":{"abstract":true}}}',
+        '{"schema_version":1,"targets":{"t":{"extends_file":"base.json"}}}',
+        '{"schema_version":1,"targets":{"t":{"remove_xfails":["A.B"]}}}',
+        '{"schema_version":1,"targets":{"p":{"abstract":true},"t":{"extends":"p","remove_xfails":["A.B"]}}}',
+        '{"schema_version":1,"targets":{"p":{"abstract":true,"xfails":{"A.B":{"reason":"r"}}},"t":{"extends":"p","remove_xfails":["A.B"],"xfails":{"A.B":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"expected_groups":[]}}}',
+        '{"schema_version":1,"targets":{"t":{"expected_groups":["Security","Security"]}}}',
+        '{"schema_version":1,"targets":{"t":{"expected_groups":["IfsTestRtl"]}}}',
+        '{"schema_version":1,"targets":{"t":{"expected_groups":["Bad.Group"]}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.*":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"NoDot":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":[]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["00000000"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["40000006"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["c0000014"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","os_min_build":20348,"os_max_build":17763}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","arch":["mips"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","arch":["x64","x64"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","gap":"GAP-01"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B\n":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014\n"]}}}}}'
+    )
+    $idxBad = 0
+    foreach ($bm in $badManifests) {
+        $idxBad++
+        $p = Join-Path $ifsTmpDir "bad_$idxBad.json"
+        Write-Utf8File -Path $p -Content $bm
+        $threw = $false
+        try { [void](Test-IfsTestBaselineManifest -Path $p) } catch { $threw = $true }
+        if (-not $threw) { throw "Invalid manifest #$idxBad was unexpectedly accepted: $bm" }
+    }
+
+    # 10. Evaluation scenarios: exit codes 0, 1, 2 (zero/truncated/missing_groups/malformed), 3 (XPASS/UNOBSERVED), unmaskable C0000095
+    $okLines = @(
+        'Test         :PassTest',
+        'Group        :FileInformation',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Test         :DetFailTest',
+        'Group        :FileInformation',
+        'Status       :C0000014 (IFSTEST_TEST_ALLOCATION_SIZE_ERROR)',
+        '',
+        'Test         :FileInformation',
+        'Group        :FileInformation',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
+        '',
+        'Test         :LockKeyTest',
+        'Group        :FileLocking',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        'Test         :FileLocking',
+        'Group        :FileLocking',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $parsedOk = ConvertFrom-IfsTestOutput -OutputLines $okLines
+    $evOk = Invoke-IfsTestEvaluation -ParsedOutput $parsedOk -ResolvedBaseline $childX64 -RootPath 'M:\' -OsVersion '10.0.20348' -OsBuild 20348 -Arch 'x64' -DurationMs 1500
+    if ($evOk.ExitCode -ne 0 -or $evOk.Summary.pass -ne 1 -or $evOk.Summary.xfail -ne 1 -or
+        $evOk.Summary.xpass_allowed -ne 1 -or $evOk.Summary.fail -ne 0 -or
+        @($evOk.UnobservedXfails).Count -ne 0 -or @($evOk.MissingGroups).Count -ne 0) {
+        throw "Happy-path evaluation failed: exit=$($evOk.ExitCode) summary=$($evOk.Summary | ConvertTo-Json -Compress)"
+    }
+
+    # Missing expected group ALWAYS exits 2 on unfiltered runs (even under FailurePolicy=warn),
+    # suppressed on -IsFilteredRun or when explicitly excluded via -ExcludedGroups (-g).
+    $evMissingGroup = Invoke-IfsTestEvaluation -ParsedOutput $parsedOk -ResolvedBaseline $missingGrpX64 -RootPath 'M:\' -OsVersion '10.0.20348' -OsBuild 20348 -Arch 'x64' -DurationMs 1200
+    $evMissingGroupWarn = Invoke-IfsTestEvaluation -ParsedOutput $parsedOk -ResolvedBaseline $missingGrpX64 -FailurePolicy 'warn'
+    $evMissingGroupFilt = Invoke-IfsTestEvaluation -ParsedOutput $parsedOk -ResolvedBaseline $missingGrpX64 -IsFilteredRun
+    $evMissingGroupExcl = Invoke-IfsTestEvaluation -ParsedOutput $parsedOk -ResolvedBaseline $missingGrpX64 -ExcludedGroups @('Security')
+    if ($evMissingGroup.ExitCode -ne 2 -or (@($evMissingGroup.MissingGroups) -join ',') -ne 'Security' -or
+        $evMissingGroupWarn.ExitCode -ne 2 -or $evMissingGroupFilt.ExitCode -ne 0 -or @($evMissingGroupFilt.MissingGroups).Count -ne 0 -or
+        $evMissingGroupExcl.ExitCode -ne 0 -or @($evMissingGroupExcl.MissingGroups).Count -ne 0) {
+        throw "Missing expected_groups gating failed: enforce=$($evMissingGroup.ExitCode) warn=$($evMissingGroupWarn.ExitCode) filt=$($evMissingGroupFilt.ExitCode) excl=$($evMissingGroupExcl.ExitCode)"
+    }
+    $missingTable = Format-IfsTestScorecardTable -Evaluation $evMissingGroup
+    if ($missingTable -notmatch 'MissingGroups: 1' -or $missingTable -notmatch 'Missing Expected Groups \(1\):' -or $missingTable -notmatch '\[MISSING\] Security') {
+        throw 'Missing expected groups console scorecard formatting failed'
+    }
+
+    # Unobserved active baseline entry fails with exit 3 on unfiltered runs, warns under
+    # -XpassPolicy warn / -FailurePolicy warn / -IsFilteredRun, and is skipped when excluded via -t/-g.
+    $unobsLines = @(
+        'Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :LockKeyTest', 'Group        :FileLocking', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $parsedUnobs = ConvertFrom-IfsTestOutput -OutputLines $unobsLines
+    $evUnobsFail = Invoke-IfsTestEvaluation -ParsedOutput $parsedUnobs -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'enforce'
+    $evUnobsXpW = Invoke-IfsTestEvaluation -ParsedOutput $parsedUnobs -ResolvedBaseline $childX64 -XpassPolicy 'warn' -FailurePolicy 'enforce'
+    $evUnobsPolW = Invoke-IfsTestEvaluation -ParsedOutput $parsedUnobs -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'warn'
+    $evUnobsFilt = Invoke-IfsTestEvaluation -ParsedOutput $parsedUnobs -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'enforce' -IsFilteredRun
+    $evUnobsExclTest = Invoke-IfsTestEvaluation -ParsedOutput $parsedUnobs -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'enforce' -ExcludedTests @('DetFailTest')
+    if ($evUnobsFail.ExitCode -ne 3 -or @($evUnobsFail.UnobservedXfails).Count -ne 1 -or
+        $evUnobsFail.UnobservedXfails[0] -ne 'FileInformation.DetFailTest' -or
+        $evUnobsXpW.ExitCode -ne 0 -or $evUnobsXpW.Warnings.Count -lt 1 -or
+        $evUnobsPolW.ExitCode -ne 0 -or $evUnobsPolW.Warnings.Count -lt 1 -or
+        $evUnobsFilt.ExitCode -ne 0 -or -not $evUnobsFilt.IsFilteredRun -or
+        $evUnobsExclTest.ExitCode -ne 0 -or @($evUnobsExclTest.UnobservedXfails).Count -ne 0) {
+        throw "Unobserved entry gating failed: fail=$($evUnobsFail.ExitCode) xpW=$($evUnobsXpW.ExitCode) polW=$($evUnobsPolW.ExitCode) filt=$($evUnobsFilt.ExitCode) excl=$($evUnobsExclTest.ExitCode)"
+    }
+    $unobsTable = Format-IfsTestScorecardTable -Evaluation $evUnobsFail
+    if ($unobsTable -notmatch 'Result: UNOBSERVED \(exit 3\)' -or $unobsTable -notmatch '\[UNOBSERVED\] FileInformation\.DetFailTest') {
+        throw 'Unobserved scorecard table formatting failed'
+    }
+
+    # LockKeyTest C0000095 -> XFAIL (exit 0 on filtered run); LockKeyTest C000001E -> status mismatch FAIL (exit 1)
+    $lk95 = @(
+        'Test         :LockKeyTest', 'Group        :FileLocking', 'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evLk95 = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $lk95) -ResolvedBaseline $childX64 -IsFilteredRun
+    if ($evLk95.ExitCode -ne 0 -or $evLk95.Summary.xfail -ne 1 -or $evLk95.Summary.fail -ne 0) {
+        throw "LockKeyTest C0000095 XFAIL case failed (exit=$($evLk95.ExitCode))"
+    }
+    $lk1e = @(
+        'Test         :LockKeyTest', 'Group        :FileLocking', 'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evLk1e = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $lk1e) -ResolvedBaseline $childX64 -IsFilteredRun
+    if ($evLk1e.ExitCode -ne 1 -or $evLk1e.Summary.fail -ne 1 -or -not $evLk1e.Tests[0].StatusMismatch) {
+        throw "LockKeyTest status-mismatch FAIL case failed (exit=$($evLk1e.ExitCode))"
+    }
+
+    # Disallowed XPASS -> exit 3 under xpass_policy=fail, exit 0 under xpass_policy=warn / FailurePolicy=warn
+    $xpLines = @(
+        'Test         :DetFailTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evXpFail = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $xpLines) -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'enforce' -IsFilteredRun
+    $evXpWarn = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $xpLines) -ResolvedBaseline $childX64 -XpassPolicy 'warn' -FailurePolicy 'enforce' -IsFilteredRun
+    $evXpPolW = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $xpLines) -ResolvedBaseline $childX64 -XpassPolicy 'fail' -FailurePolicy 'warn' -IsFilteredRun
+    if ($evXpFail.ExitCode -ne 3 -or $evXpWarn.ExitCode -ne 0 -or $evXpPolW.ExitCode -ne 0) {
+        throw "XPASS policy exits failed: fail=$($evXpFail.ExitCode) warn=$($evXpWarn.ExitCode) polWarn=$($evXpPolW.ExitCode)"
+    }
+
+    # FAIL precedes XPASS (exit 1), and FailurePolicy=warn downgrades normal FAIL to 0
+    $bothLines = @(
+        'Test         :DetFailTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :NewRegressTest', 'Group        :FileInformation', 'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :LockKeyTest', 'Group        :FileLocking', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evBoth = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $bothLines) -ResolvedBaseline $childX64
+    $evBothWarn = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $bothLines) -ResolvedBaseline $childX64 -FailurePolicy 'warn'
+    if ($evBoth.ExitCode -ne 1 -or $evBothWarn.ExitCode -ne 0 -or $evBothWarn.Warnings.Count -lt 1) {
+        throw "FAIL precedence / FailurePolicy=warn case failed: enforce=$($evBoth.ExitCode) warn=$($evBothWarn.ExitCode)"
+    }
+
+    # Zero tests and truncated group ALWAYS exit 2 even under FailurePolicy=warn
+    $evZero = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines @()) -ResolvedBaseline $childX64 -FailurePolicy 'warn'
+    $truncLines = @('Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)')
+    $evTrunc = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $truncLines) -ResolvedBaseline $childX64 -FailurePolicy 'warn'
+    if ($evZero.ExitCode -ne 2 -or $evTrunc.ExitCode -ne 2 -or $evTrunc.IncompleteGroups[0] -ne 'FileInformation') {
+        throw "Zero/truncated exit 2 guard failed: zero=$($evZero.ExitCode) trunc=$($evTrunc.ExitCode)"
+    }
+
+    # Unmaskable C0000095 on SetOwnerSecurityTest (even if baselined!) & orphaned <unknown> -> ALWAYS exit 1 even under FailurePolicy=warn
+    $unmaskLines = @(
+        'Test         :SetOwnerSecurityTest', 'Group        :Security', 'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)', '',
+        'Test         :Security', 'Group        :Security', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evUnmask = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $unmaskLines) -ResolvedBaseline $unmaskX64 -FailurePolicy 'warn' -IsFilteredRun
+    if ($evUnmask.ExitCode -ne 1 -or $evUnmask.Summary.fail -ne 1 -or -not $evUnmask.Tests[0].Unmaskable) {
+        throw "Unmaskable SetOwnerSecurityTest C0000095 failed: exit=$($evUnmask.ExitCode)"
+    }
+    $orphan95 = @(
+        'Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        '--------------------------------------------------',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)'
+    )
+    $evOrphan = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $orphan95) -ResolvedBaseline $unmaskX64 -FailurePolicy 'warn'
+    if ($evOrphan.ExitCode -ne 1 -or $evOrphan.UnmaskableFailures.Count -lt 1) {
+        throw "Unmaskable orphaned <unknown> C0000095 failed: exit=$($evOrphan.ExitCode)"
+    }
+    $guardedDescMention = @(
+        'Test         :SetOwnerSecurityTest', 'Group        :Security', 'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
+        'Description  :IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE in child helper', '',
+        'Test         :Security', 'Group        :Security', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evGuardedDesc = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $guardedDescMention) -ResolvedBaseline $unmaskX64 -FailurePolicy 'warn'
+    if ($evGuardedDesc.ExitCode -ne 1 -or $evGuardedDesc.Summary.total -ne 1 -or $evGuardedDesc.Summary.fail -ne 1 -or -not $evGuardedDesc.Tests[0].Unmaskable) {
+        throw "Guarded description reconciliation failed: exit=$($evGuardedDesc.ExitCode) total=$($evGuardedDesc.Summary.total)"
+    }
+    $guardedSuffix = @(
+        'Test         :SetOwnerSecurityTest (variant 1)', 'Group        :Security', 'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)', '',
+        'Test         :Security', 'Group        :Security', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evGuardedSuffix = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $guardedSuffix) -ResolvedBaseline $unmaskX64 -FailurePolicy 'warn'
+    if ($evGuardedSuffix.ExitCode -ne 1 -or -not $evGuardedSuffix.Tests[0].Unmaskable -or @($evGuardedSuffix.MalformedBlocks).Count -lt 1) {
+        throw "Guarded suffixed Test name parity check failed: exit=$($evGuardedSuffix.ExitCode) mal=$(@($evGuardedSuffix.MalformedBlocks).Count)"
+    }
+
+    # 11. Scorecard table (<= 80 cols), JSON round-trip, malformed records, relative path resolution
+    $tableText = Format-IfsTestScorecardTable -Evaluation $evBoth
+    if ($tableText -notmatch 'HLK IFSTest Scorecard' -or $tableText -notmatch 'TOTAL' -or
+        $tableText -notmatch 'Unexpected FAILURES' -or $tableText -notmatch 'Unexpected PASSES / XPASS') {
+        throw 'Format-IfsTestScorecardTable missing expected sections'
+    }
+    foreach ($tLine in ($tableText -split "`n")) {
+        if ($tLine -match '^(===|---|Group|TOTAL|FileInformation)' -and $tLine.Length -gt 80) {
+            throw "Scorecard table line exceeded 80 columns ($($tLine.Length)): $tLine"
+        }
+    }
+
+    $jsonOutPath = Join-Path $ifsTmpDir 'scorecard.json'
+    Write-IfsTestScorecardJson -Path $jsonOutPath -Evaluation $evOk
+    $rawJsonBytes = [System.IO.File]::ReadAllBytes($jsonOutPath)
+    if ($rawJsonBytes.Length -ge 3 -and $rawJsonBytes[0] -eq 0xEF -and $rawJsonBytes[1] -eq 0xBB -and $rawJsonBytes[2] -eq 0xBF) {
+        throw 'Write-IfsTestScorecardJson wrote a UTF-8 BOM'
+    }
+    $rawJsonText = [System.Text.UTF8Encoding]::new($false, $true).GetString($rawJsonBytes)
+    if ($rawJsonText.IndexOf("`r") -ge 0 -or -not $rawJsonText.EndsWith("`n")) {
+        throw 'Write-IfsTestScorecardJson did not use LF endings with trailing newline'
+    }
+    $roundTrip = ConvertFrom-IfsTestJson -Json $rawJsonText
+    if ($roundTrip['schema_version'] -ne 1 -or $roundTrip['suite'] -ne 'hlk_ifstest' -or
+        $roundTrip['filtered_run'] -ne $false -or
+        $roundTrip['summary']['total'] -ne 3 -or $roundTrip['summary']['xpass_allowed'] -ne 1 -or
+        $roundTrip['summary']['missing_groups'] -ne 0 -or @($roundTrip['missing_groups']).Count -ne 0 -or
+        $roundTrip['summary']['malformed_blocks'] -ne 0 -or @($roundTrip['malformed_blocks']).Count -ne 0 -or
+        @($roundTrip['tests']).Count -ne 3) {
+        throw 'Write-IfsTestScorecardJson round-trip mismatch'
+    }
+
+    $malformedLines = @(
+        'Test         :BrokenStatusTest', 'Group        :FileInformation', 'Status       :NOTHEX', '',
+        'Test         :MissingStatusTest', 'Group        :FileInformation', '',
+        'Test         :MissingGroupTest', 'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evMal = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $malformedLines) -ResolvedBaseline $childX64 -FailurePolicy 'warn' -IsFilteredRun
+    $malJsonPath = Join-Path $ifsTmpDir 'malformed.json'
+    Write-IfsTestScorecardJson -Path $malJsonPath -Evaluation $evMal
+    $malParsed = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($malJsonPath))
+    if ($evMal.ExitCode -ne 2 -or @($evMal.IncompleteGroups).Count -ne 0 -or
+        $malParsed['summary']['malformed_blocks'] -ne 3 -or @($malParsed['malformed_blocks']).Count -ne 3) {
+        throw "Malformed block exit 2 / IncompleteGroups isolation failed: exit=$($evMal.ExitCode) incomp=$(@($evMal.IncompleteGroups).Count) mal=$($malParsed['summary']['malformed_blocks'])"
+    }
+
+    Push-Location -LiteralPath $ifsTmpDir
+    try {
+        $relVal = Test-IfsTestBaselineManifest -Path 'child.json'
+        if ($relVal.ConcreteCount -ne 1) { throw 'Relative Test-IfsTestBaselineManifest after Push-Location failed' }
+        Write-IfsTestScorecardJson -Path 'rel_sub/score.json' -Evaluation $evOk
+        if (-not [System.IO.File]::Exists((Join-Path $ifsTmpDir 'rel_sub/score.json'))) {
+            throw 'Relative Write-IfsTestScorecardJson wrote outside Push-Location $PWD'
+        }
+    } finally {
+        Pop-Location
+    }
+
+    # Optional cross-language contract output for scripts/ci/test_summarize_vm_results.py
+    if (-not [string]::IsNullOrWhiteSpace($emitDirFull)) {
+        New-Item -ItemType Directory -Force -Path $emitDirFull | Out-Null
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_01_happy.json') -Evaluation $evOk
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_02_unobserved.json') -Evaluation $evUnobsFail
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_03_missing_group.json') -Evaluation $evMissingGroup
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_04_unmaskable.json') -Evaluation $evUnmask
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_05_zero.json') -Evaluation $evZero
+    }
+
+    Write-Output 'scripts/ci/test_ifstest_baseline.ps1 unit & AST contract tests passed.'
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $ifsTmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}

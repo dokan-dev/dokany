@@ -4,8 +4,9 @@
 
 This document describes the JSON schema, validation rules, evaluation semantics,
 and maintenance workflow for Windows Hardware Lab Kit (HLK) `ifstest.exe` xfail
-baseline manifests evaluated by [`scripts/ifstest_baseline.ps1`](../../../scripts/ifstest_baseline.ps1)
-and [`scripts/run_ifstest.ps1`](../../../scripts/run_ifstest.ps1).
+baseline manifests evaluated by
+[`scripts/ifstest_baseline.ps1`](../../../scripts/ifstest_baseline.ps1) and
+[`scripts/run_ifstest.ps1`](../../../scripts/run_ifstest.ps1).
 
 ## Purpose
 
@@ -28,13 +29,14 @@ Key principles:
 - **Failure-mode drift is caught via `expected_statuses`.** When an entry pins
   `expected_statuses`, any observed non-`00000000` status code outside that list
   classifies as an unexpected `FAIL` (exit `1`) rather than `XFAIL`.
-- **Session / process setup regressions and truncation are never masked.**
-  `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
+- **Session / process setup regressions, missing groups, and truncation are
+  never masked.** `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
   `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>` always
   classifies as an unmaskable `FAIL` (exit `1`), even if listed in a baseline or
-  run with `-FailurePolicy warn`. Zero parsed tests, malformed records, or any
-  test group that terminates without `40000006` (`IFSTEST_INFO_END_OF_GROUP`)
-  or a group-level setup failure record always fail with exit code `2`.
+  run with `-FailurePolicy warn`. Zero parsed tests, malformed records, any
+  missing group listed in `expected_groups` (on unfiltered runs), or any test
+  group that terminates without `40000006` (`IFSTEST_INFO_END_OF_GROUP`) or a
+  group-level setup failure record always fail with exit code `2`.
 - **Group-setup failures are never dropped as trailers.** Only records with
   status `40000006` (`IFSTEST_INFO_END_OF_GROUP`) are treated as group trailers.
   Group-level failures where `Test == Group` (such as
@@ -63,7 +65,7 @@ Key principles:
 | :--- | :--- | :---: | :--- |
 | `schema_version` | integer | Yes | Must be `1`. |
 | `description` | string | No | Optional summary of the manifest. |
-| `targets` | object | Yes | Non-empty map of `<target_name>` to target definitions. |
+| `targets` | object | Yes | Non-empty map of target names to definitions. |
 
 Runtime manifest loading rejects UTF-8 BOMs, invalid JSON, unknown schema
 fields, invalid types, and inheritance cycles with exit code `2`. Strict RFC
@@ -77,15 +79,19 @@ CI by `scripts/ci/test_ci_scripts.sh`.
 ```json
 {
   "abstract": false,
-  "extends": "mirror_base",
-  "extends_file": "dokan_mirror.json",
+  "extends_file": "dokan_common.json",
+  "extends": "dokan_base",
   "description": "Optional target description",
-  "xfails": {
-    "GroupName.TestName": { ... }
-  },
+  "expected_groups": [
+    "Security",
+    "FileInformation"
+  ],
   "remove_xfails": [
     "GroupName.InheritedTestPassingOnThisTarget"
-  ]
+  ],
+  "xfails": {
+    "GroupName.TestName": { ... }
+  }
 }
 ```
 
@@ -94,11 +100,12 @@ CI by `scripts/ci/test_ci_scripts.sh`.
 | Field | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `abstract` | boolean | No | Default `false`. Abstract targets serve as reusable bases and cannot be selected directly via `-BaselineTarget`. |
-| `extends` | string | No | Name of a parent target to inherit `xfails` from. Multi-level inheritance is supported; cycles fail with exit `2`. |
-| `extends_file` | string | No | Relative (or absolute) path to another manifest file containing the parent named by `extends`. Requires `extends`. |
+| `extends` | string | No | Name of a parent target to inherit `xfails` and `expected_groups` from. Multi-level inheritance is supported; cycles fail with exit `2`. |
+| `extends_file` | string | No | Relative (or absolute) path to another manifest file containing the parent named by `extends` (for example, `dokan_common.json`). Requires `extends`. |
 | `description` | string | No | Optional human-readable description of the mount/target mode. |
+| `expected_groups` | array of strings | No | Optional non-empty list of unique HLK IFSTest group names (`^[A-Za-z0-9_]+$`, excluding `IfsTestRtl`) expected to run on unfiltered invocations. Inherited from the parent target unless overridden. Any missing expected group fails with exit `2` (never downgraded by `-FailurePolicy warn`), catching silently skipped zero-xfail groups. |
 | `xfails` | object | No | Map of exact canonical HLK IFSTest IDs (`Group.TestName`) to xfail entry objects. Child entries override parent entries with the same ID. |
-| `remove_xfails` | array of strings | No | Exact test IDs inherited from the parent that pass on this child target. Requires `extends`, every ID must exist in the resolved parent, and an ID cannot appear in both `remove_xfails` and `xfails` of the same target. |
+| `remove_xfails` | array of strings | No | Exact test IDs inherited from the parent that pass or do not execute on this child target. Requires `extends`, every ID must exist in the resolved parent, and an ID cannot appear in both `remove_xfails` and `xfails` of the same target. |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -157,7 +164,7 @@ Exit code summary:
 | :---: | :--- | :---: |
 | `0` | All tests passed or matched expected xfails (or only `XPASS_ALLOWED` / `-XpassPolicy warn` / filtered-run unobserved entries). | N/A |
 | `1` | Unmaskable `C0000095` failure, or unexpected `FAIL` / status mismatch. | Unmaskable `C0000095`: **No**. Normal `FAIL`: Yes (warns, exits `0`). |
-| `2` | Invalid manifest/arguments, zero parsed tests, truncated group, or malformed record. | **No**. |
+| `2` | Invalid manifest/arguments, zero parsed tests, truncated group, missing expected group, or malformed record. | **No**. |
 | `3` | Disallowed `XPASS` or unobserved active baseline entry (on unfiltered runs) under `-XpassPolicy fail`. | Yes (warns, exits `0`). |
 
 <!-- markdownlint-enable MD013 -->
@@ -167,8 +174,9 @@ Evaluation precedence order (highest to lowest):
 1. Unmaskable `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
    `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>` -> exit `1`
    (never downgraded).
-2. Zero parsed tests, truncated group missing `40000006`, or malformed record
-   -> exit `2` (never downgraded).
+2. Zero parsed tests, truncated group missing `40000006`, missing group listed
+   in `expected_groups` (on unfiltered runs), or malformed record -> exit `2`
+   (never downgraded).
 3. Unexpected `FAIL` or `expected_statuses` mismatch -> exit `1` (or exit `0`
    with warning under `-FailurePolicy warn`).
 4. Disallowed `XPASS`, or unobserved active baseline entry on an unfiltered run
@@ -184,8 +192,10 @@ under `unobserved_xfails` in the console scorecard, warnings, and JSON report.
 On unfiltered runs (such as CI), unobserved active entries fail with exit code
 `3` under `-XpassPolicy fail` so fixed group-level failures (like
 `FileInformation.FileInformation`), silently skipped groups, or renamed HLK
-tests are caught immediately. On ad-hoc inclusion-filtered runs (`+t` or `+g`),
-unobserved entries warn without failing the run.
+tests are caught immediately. Groups or tests explicitly excluded on the
+invocation command line via `-g` or `-t` are omitted from `missing_groups` and
+`unobserved_xfails`. On ad-hoc inclusion-filtered runs (`+t` or `+g`),
+`expected_groups` is skipped and unobserved entries warn without failing.
 
 ## Governance for `allow_xpass`
 
@@ -202,17 +212,27 @@ notifications when an intermittent test passes:
 
 ## Maintenance Guidelines
 
-1. **Keep abstract bases clean.** Place only failures shared across every child
-   mount mode in an abstract base (for example, `mirror_base` for all mirror
-   modes and `mirror_volume_base` for drive-letter mirror modes excluding
-   `mirror_junction`).
-2. **Never baseline tests excluded by `-t` or `-g`.** Tests or groups excluded
-   in `samples/memfs_test.ps1` or `samples/mirror_test.ps1` must not appear in
-   concrete targets (enforced by `scripts/ci/test_ci_scripts.sh`).
+1. **Keep abstract bases clean.** Shared `dokan3.sys` and HLK harness gaps
+   (plus the shared `expected_groups` inventory) live once in
+   [`dokan_common.json`](dokan_common.json) (`dokan_base`) and are inherited via
+   `extends_file` by both [`dokan_memfs.json`](dokan_memfs.json) and
+   [`dokan_mirror.json`](dokan_mirror.json). Keep mount-mode-specific entries in
+   their respective child targets (`mirror_base`, `mirror_volume_base`,
+   `mirror_junction`, `memfs_drive`).
+2. **Never baseline tests or expected groups excluded by `-t` or `-g`.** Tests
+   or groups excluded in `samples/memfs_test.ps1` or `samples/mirror_test.ps1`
+   must not appear in resolved concrete targets or `expected_groups` (enforced
+   via PowerShell AST cross-check in `scripts/ci/test_ifstest_baseline.ps1`).
 3. **Deterministic JSON formatting.** Use 2-space indentation, lexicographically
-   sorted keys inside `xfails`, fixed entry key order (`reason`,
-   `expected_statuses`, `os_min_build`, `os_max_build`, `arch`, `allow_xpass`),
-   LF line endings, and a single trailing newline without a UTF-8 BOM.
+   sorted keys inside `xfails` (and sorted `expected_groups` / `remove_xfails`),
+   canonical key ordering, LF line endings, and a single trailing newline
+   without a UTF-8 BOM. Run the canonical formatter/linter after hand edits:
+
+   ```sh
+   python3 scripts/ci/lint_ifstest_baselines.py --write
+   python3 scripts/ci/lint_ifstest_baselines.py --check
+   ```
+
 4. **Running locally:**
 
    ```powershell
