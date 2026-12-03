@@ -143,6 +143,14 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
     owned by a writable opener's `FILE_OBJECT`.
   - *Handle-opener identity & `GetFileSecurity`:* `SetFileSecurity`, `MoveFile`,
     and `GetFileInformation` impersonate the handle opener (`ctx->OpenerToken`).
+    When `GetFileInformation` runs on a live handle opened without
+    `FILE_READ_ATTRIBUTES`, it attempts a caller-impersonated transient
+    attribute open (`MirrorOpenAttrHandleInScope`) first to preserve full
+    metadata and `/p` DACL enforcement; if that path-based reopen fails with
+    `STATUS_DELETE_PENDING` while the live handle remains open, it falls back
+    to zero-access queries (`FileStandardInformation` +
+    `FileInternalInformation`) directly on the live handle so zero-access
+    information classes continue to succeed without relaxing DACLs.
     `GetFileSecurity` fallbacks remain caller-impersonated (requesting only the
     `READ_CONTROL` / `ACCESS_SYSTEM_SECURITY` bits needed by
     `*SecurityInformation`), preventing unprivileged DACL bypass while trading

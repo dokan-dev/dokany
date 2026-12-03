@@ -716,11 +716,58 @@ static NTSTATUS MirrorQueryFileInfoOnHandle(
   return STATUS_SUCCESS;
 }
 
+// Queries the zero-access subset of DOKAN_FILE_INFORMATION
+// (FileStandardInformation and FileInternalInformation) on Ctx->Handle under
+// shared HandleLock, returning ClosedStatus if MirrorCleanup already closed
+// the backing handle. Timestamps, non-directory FileAttributes (left 0),
+// ReparseTag, and EffectiveAccess intentionally stay zero because the Windows
+// I/O Manager rejects user-mode queries for classes requiring
+// FILE_READ_ATTRIBUTES before reaching Dokan.
+static NTSTATUS MirrorQueryZeroAccessInfoForContext(
+    _In_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ NTSTATUS ClosedStatus,
+    _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
+  ZeroMemory(OutInfo, sizeof(*OutInfo));
+  NTSTATUS status = ClosedStatus;
+  AcquireSRWLockShared(&Ctx->HandleLock);
+  if (MirrorIsValidHandle(Ctx->Handle)) {
+    IO_STATUS_BLOCK iosb;
+    MIRROR_NT_FILE_STANDARD_INFORMATION stdInfo;
+    ZeroMemory(&stdInfo, sizeof(stdInfo));
+    status = MirrorNtQueryInformationFile(Ctx->Handle, &iosb, &stdInfo,
+                                          sizeof(stdInfo),
+                                          MIRROR_FILE_STANDARD_INFORMATION);
+    if (NT_SUCCESS(status)) {
+      if (stdInfo.Directory != 0) {
+        OutInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+      }
+      OutInfo->NumberOfLinks = stdInfo.NumberOfLinks;
+      OutInfo->AllocationSize =
+          MirrorEncodeAllocationSize(stdInfo.AllocationSize, stdInfo.EndOfFile);
+      OutInfo->EndOfFile = stdInfo.EndOfFile;
+
+      MIRROR_NT_FILE_INTERNAL_INFORMATION internalInfo;
+      ZeroMemory(&internalInfo, sizeof(internalInfo));
+      NTSTATUS internalStatus = MirrorNtQueryInformationFile(
+          Ctx->Handle, &iosb, &internalInfo, sizeof(internalInfo),
+          MIRROR_FILE_INTERNAL_INFORMATION);
+      if (NT_SUCCESS(internalStatus)) {
+        OutInfo->FileIndex = (ULONG64)internalInfo.IndexNumber.QuadPart;
+      }
+    }
+  }
+  ReleaseSRWLockShared(&Ctx->HandleLock);
+  return status;
+}
+
 // Dokan contract (GetFileInformation):
 // Populate DOKAN_FILE_INFORMATION including independent ChangeTime, FileIndex,
 // ReparseTag, and AllocationSize (encoding true zero allocation on non-empty
-// files via DOKAN_ALLOCATION_SIZE_ZERO). Falls back to a transient attribute
-// handle when the caller's handle was opened without FILE_READ_ATTRIBUTES.
+// files via DOKAN_ALLOCATION_SIZE_ZERO). Falls back to a caller-impersonated
+// transient attribute handle when the caller's handle was opened without
+// FILE_READ_ATTRIBUTES; if that path-based open fails with
+// STATUS_DELETE_PENDING while the live handle is still open, falls back to
+// zero-access queries (FileStandardInformation + FileInternalInformation) on
+// the live handle so zero-access info classes succeed without relaxing DACLs.
 static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     LPCWSTR FileName, PDOKAN_FILE_INFORMATION HandleFileInformation,
     PDOKAN_FILE_INFO DokanFileInfo) {
@@ -753,9 +800,22 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
 
   HANDLE transient = INVALID_HANDLE_VALUE;
   if (!triedLive || status == STATUS_ACCESS_DENIED) {
-    status = MirrorOpenAttrHandleInScope(FileName, &imp, &transient);
-    if (NT_SUCCESS(status)) {
+    // Try a caller-impersonated attribute reopen first so full metadata
+    // (timestamps, FileAttributes, ReparseTag, EffectiveAccess) is preserved
+    // whenever the file can still be opened and /p DACL denials stay enforced.
+    NTSTATUS openStatus =
+        MirrorOpenAttrHandleInScope(FileName, &imp, &transient);
+    if (NT_SUCCESS(openStatus)) {
       status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
+    } else if (ctx != NULL && triedLive &&
+               openStatus == STATUS_DELETE_PENDING) {
+      // Backing NTFS rejects all path-based opens on a delete-pending object
+      // ([MS-FSA] 2.1.5.1.2), but existing handles remain valid for
+      // zero-access queries such as FileStandardInformation.
+      status = MirrorQueryZeroAccessInfoForContext(ctx, openStatus,
+                                                   HandleFileInformation);
+    } else {
+      status = openStatus;
     }
   }
 

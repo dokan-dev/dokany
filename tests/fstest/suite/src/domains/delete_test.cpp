@@ -717,6 +717,111 @@ TEST_F(DeleteTest, DeleteOnCloseWhileOtherHandleOpen) {
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
 }
 
+// Spec: [MS-FSA] 2.1.5.5 & [MS-FSCC] 2.4.47 / 2.4.27 -- the Windows I/O
+// Manager permits FileStandardInformation and FileInternalInformation with
+// zero handle access rights. After a sibling FILE_FLAG_DELETE_ON_CLOSE handle
+// closes and marks a file or empty directory delete-pending, an open handle
+// lacking FILE_READ_ATTRIBUTES must still succeed on FileStandardInformation
+// (reporting DeletePending == TRUE) and FileInternalInformation while
+// FileBasicInformation remains STATUS_ACCESS_DENIED.
+TEST_F(DeleteTest, DeleteOnCloseQueryInfoWithoutReadAttributes) {
+  // 1. Regular file case.
+  {
+    const std::wstring path = TestPath(L"doc_no_read_attr.dat");
+    const std::wstring nt_path = TestNtPath(L"doc_no_read_attr.dat");
+    const std::string payload = "delete_pending_query";
+    ASSERT_WIN32_OK(core::WriteFileContents(path, payload));
+
+    auto expected_index = core::QueryPathFileIndex(path);
+    ASSERT_WIN32_OK(expected_index);
+
+    // Use NtOpenFilePath directly: CreateFileW silently adds
+    // FILE_READ_ATTRIBUTES.
+    auto h1 = core::NtOpenFilePath(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, core::kShareAll,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+
+    auto access = helpers::QueryFileAccessMask(h1.value->get());
+    ASSERT_NT_SUCCESS(access.status);
+    ASSERT_EQ(*access.value & FILE_READ_ATTRIBUTES, ACCESS_MASK{0});
+    EXPECT_NT_STATUS(core::QueryBasicInfo(h1.value->get()).status,
+                     STATUS_ACCESS_DENIED);
+
+    auto h2 = OpenForDelete(path, DELETE, FILE_FLAG_DELETE_ON_CLOSE);
+    ASSERT_WIN32_OK(h2);
+    h2.value->reset();
+
+    EXPECT_NT_STATUS(TryNtOpenExisting(nt_path), STATUS_DELETE_PENDING);
+
+    auto std_info = core::QueryStandardInfo(h1.value->get());
+    ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
+    EXPECT_EQ(std_info.value->delete_pending, TRUE);
+    EXPECT_EQ(std_info.value->directory, FALSE);
+    EXPECT_EQ(std_info.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(payload.size()));
+    EXPECT_GE(std_info.value->allocation_size.QuadPart,
+              std_info.value->end_of_file.QuadPart);
+
+    auto internal = core::QueryInternalInfo(h1.value->get());
+    ASSERT_NT_STATUS(internal.status, STATUS_SUCCESS);
+    EXPECT_EQ(static_cast<uint64_t>(internal.value->index_number.QuadPart),
+              *expected_index.value);
+
+    EXPECT_NT_STATUS(core::QueryBasicInfo(h1.value->get()).status,
+                     STATUS_ACCESS_DENIED);
+
+    h1.value->reset();
+    EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  }
+
+  // 2. Empty directory case.
+  {
+    const std::wstring dir = TestPath(L"doc_no_read_attr_dir");
+    const std::wstring nt_dir = TestNtPath(L"doc_no_read_attr_dir");
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+    auto expected_index =
+        core::QueryPathFileIndex(dir, /*backup_semantics=*/true);
+    ASSERT_WIN32_OK(expected_index);
+
+    auto dh1 = core::NtOpenFilePath(
+        nt_dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, core::kShareAll,
+        nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_STATUS(dh1.status, STATUS_SUCCESS);
+
+    auto access = helpers::QueryFileAccessMask(dh1.value->get());
+    ASSERT_NT_SUCCESS(access.status);
+    ASSERT_EQ(*access.value & FILE_READ_ATTRIBUTES, ACCESS_MASK{0});
+    EXPECT_NT_STATUS(core::QueryBasicInfo(dh1.value->get()).status,
+                     STATUS_ACCESS_DENIED);
+
+    auto dh2 = OpenForDelete(
+        dir, DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE);
+    ASSERT_WIN32_OK(dh2);
+    dh2.value->reset();
+
+    EXPECT_NT_STATUS(TryNtOpenExisting(nt_dir, nt::kFileDirectoryFile),
+                     STATUS_DELETE_PENDING);
+
+    auto std_info = core::QueryStandardInfo(dh1.value->get());
+    ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
+    EXPECT_EQ(std_info.value->delete_pending, TRUE);
+    EXPECT_EQ(std_info.value->directory, TRUE);
+
+    auto internal = core::QueryInternalInfo(dh1.value->get());
+    ASSERT_NT_STATUS(internal.status, STATUS_SUCCESS);
+    EXPECT_EQ(static_cast<uint64_t>(internal.value->index_number.QuadPart),
+              *expected_index.value);
+
+    EXPECT_NT_STATUS(core::QueryBasicInfo(dh1.value->get()).status,
+                     STATUS_ACCESS_DENIED);
+
+    dh1.value->reset();
+    EXPECT_TRUE(helpers::CheckFileNotFound(dir));
+  }
+}
+
 // Spec: [MS-FSA] 2.1.5.5 -- FILE_FLAG_DELETE_ON_CLOSE on an empty directory
 // (opened with FILE_FLAG_BACKUP_SEMANTICS) removes it when the handle closes.
 TEST_F(DeleteTest, DeleteOnCloseEmptyDirectoryRemovedOnClose) {
