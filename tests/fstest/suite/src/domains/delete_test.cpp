@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -725,21 +726,27 @@ TEST_F(DeleteTest, DeleteOnCloseWhileOtherHandleOpen) {
 // (reporting DeletePending == TRUE) and FileInternalInformation while
 // FileBasicInformation remains STATUS_ACCESS_DENIED.
 TEST_F(DeleteTest, DeleteOnCloseQueryInfoWithoutReadAttributes) {
-  // 1. Regular file case.
-  {
-    const std::wstring path = TestPath(L"doc_no_read_attr.dat");
-    const std::wstring nt_path = TestNtPath(L"doc_no_read_attr.dat");
-    const std::string payload = "delete_pending_query";
-    ASSERT_WIN32_OK(core::WriteFileContents(path, payload));
+  auto verify_target = [&](std::wstring_view name, bool is_directory,
+                           std::optional<LONGLONG> expected_size) {
+    SCOPED_TRACE(is_directory ? "directory" : "file");
+    const std::wstring path = TestPath(name);
+    const std::wstring nt_path = TestNtPath(name);
+    const ULONG type_opt =
+        is_directory ? nt::kFileDirectoryFile : nt::kFileNonDirectoryFile;
+    const DWORD win32_flags = is_directory ? FILE_FLAG_BACKUP_SEMANTICS : 0UL;
+    const ACCESS_MASK open_access =
+        (is_directory ? ACCESS_MASK{FILE_LIST_DIRECTORY}
+                      : ACCESS_MASK{FILE_READ_DATA}) |
+        SYNCHRONIZE;
 
-    auto expected_index = core::QueryPathFileIndex(path);
+    auto expected_index =
+        core::QueryPathFileIndex(path, /*backup_semantics=*/is_directory);
     ASSERT_WIN32_OK(expected_index);
 
     // Use NtOpenFilePath directly: CreateFileW silently adds
     // FILE_READ_ATTRIBUTES.
-    auto h1 = core::NtOpenFilePath(
-        nt_path, FILE_READ_DATA | SYNCHRONIZE, core::kShareAll,
-        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    auto h1 = core::NtOpenFilePath(nt_path, open_access, core::kShareAll,
+                                   type_opt | nt::kFileSynchronousIoNonalert);
     ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
 
     auto access = helpers::QueryFileAccessMask(h1.value->get());
@@ -748,20 +755,23 @@ TEST_F(DeleteTest, DeleteOnCloseQueryInfoWithoutReadAttributes) {
     EXPECT_NT_STATUS(core::QueryBasicInfo(h1.value->get()).status,
                      STATUS_ACCESS_DENIED);
 
-    auto h2 = OpenForDelete(path, DELETE, FILE_FLAG_DELETE_ON_CLOSE);
+    auto h2 =
+        OpenForDelete(path, DELETE, win32_flags | FILE_FLAG_DELETE_ON_CLOSE);
     ASSERT_WIN32_OK(h2);
     h2.value->reset();
 
-    EXPECT_NT_STATUS(TryNtOpenExisting(nt_path), STATUS_DELETE_PENDING);
+    EXPECT_NT_STATUS(TryNtOpenExisting(nt_path, type_opt),
+                     STATUS_DELETE_PENDING);
 
     auto std_info = core::QueryStandardInfo(h1.value->get());
     ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
     EXPECT_EQ(std_info.value->delete_pending, TRUE);
-    EXPECT_EQ(std_info.value->directory, FALSE);
-    EXPECT_EQ(std_info.value->end_of_file.QuadPart,
-              static_cast<LONGLONG>(payload.size()));
-    EXPECT_GE(std_info.value->allocation_size.QuadPart,
-              std_info.value->end_of_file.QuadPart);
+    EXPECT_EQ(std_info.value->directory != FALSE, is_directory);
+    if (expected_size.has_value()) {
+      EXPECT_EQ(std_info.value->end_of_file.QuadPart, *expected_size);
+      EXPECT_GE(std_info.value->allocation_size.QuadPart,
+                std_info.value->end_of_file.QuadPart);
+    }
 
     auto internal = core::QueryInternalInfo(h1.value->get());
     ASSERT_NT_STATUS(internal.status, STATUS_SUCCESS);
@@ -773,53 +783,17 @@ TEST_F(DeleteTest, DeleteOnCloseQueryInfoWithoutReadAttributes) {
 
     h1.value->reset();
     EXPECT_TRUE(helpers::CheckFileNotFound(path));
-  }
+  };
 
-  // 2. Empty directory case.
-  {
-    const std::wstring dir = TestPath(L"doc_no_read_attr_dir");
-    const std::wstring nt_dir = TestNtPath(L"doc_no_read_attr_dir");
-    ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  constexpr std::wstring_view kFileName = L"doc_no_read_attr.dat";
+  const std::string payload = "delete_pending_query";
+  ASSERT_WIN32_OK(core::WriteFileContents(TestPath(kFileName), payload));
+  verify_target(kFileName, /*is_directory=*/false,
+                static_cast<LONGLONG>(payload.size()));
 
-    auto expected_index =
-        core::QueryPathFileIndex(dir, /*backup_semantics=*/true);
-    ASSERT_WIN32_OK(expected_index);
-
-    auto dh1 = core::NtOpenFilePath(
-        nt_dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, core::kShareAll,
-        nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
-    ASSERT_NT_STATUS(dh1.status, STATUS_SUCCESS);
-
-    auto access = helpers::QueryFileAccessMask(dh1.value->get());
-    ASSERT_NT_SUCCESS(access.status);
-    ASSERT_EQ(*access.value & FILE_READ_ATTRIBUTES, ACCESS_MASK{0});
-    EXPECT_NT_STATUS(core::QueryBasicInfo(dh1.value->get()).status,
-                     STATUS_ACCESS_DENIED);
-
-    auto dh2 = OpenForDelete(
-        dir, DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE);
-    ASSERT_WIN32_OK(dh2);
-    dh2.value->reset();
-
-    EXPECT_NT_STATUS(TryNtOpenExisting(nt_dir, nt::kFileDirectoryFile),
-                     STATUS_DELETE_PENDING);
-
-    auto std_info = core::QueryStandardInfo(dh1.value->get());
-    ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
-    EXPECT_EQ(std_info.value->delete_pending, TRUE);
-    EXPECT_EQ(std_info.value->directory, TRUE);
-
-    auto internal = core::QueryInternalInfo(dh1.value->get());
-    ASSERT_NT_STATUS(internal.status, STATUS_SUCCESS);
-    EXPECT_EQ(static_cast<uint64_t>(internal.value->index_number.QuadPart),
-              *expected_index.value);
-
-    EXPECT_NT_STATUS(core::QueryBasicInfo(dh1.value->get()).status,
-                     STATUS_ACCESS_DENIED);
-
-    dh1.value->reset();
-    EXPECT_TRUE(helpers::CheckFileNotFound(dir));
-  }
+  constexpr std::wstring_view kDirName = L"doc_no_read_attr_dir";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(TestPath(kDirName).c_str(), nullptr));
+  verify_target(kDirName, /*is_directory=*/true, std::nullopt);
 }
 
 // Spec: [MS-FSA] 2.1.5.5 -- FILE_FLAG_DELETE_ON_CLOSE on an empty directory
