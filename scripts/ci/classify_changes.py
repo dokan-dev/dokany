@@ -2,8 +2,9 @@
 """Shared CI changed-path classifier for GitHub Actions workflows.
 
 Centralizes path filtering across build-and-test.yml (--mode code),
-codeql-driver.yml (--mode driver), and sonarcloud.yml (--mode sonar) so
-documentation, test-tool, and workflow lists stay in sync in one place.
+codeql-driver.yml (--mode driver), sonarcloud.yml (--mode sonar), and
+fstest-ntfs.yml (--mode fstest / fstest-build) so documentation, test-tool,
+and workflow lists stay in sync in one place.
 """
 
 from __future__ import annotations
@@ -50,6 +51,16 @@ DRIVER_EXACT_INPUTS: frozenset[str] = frozenset({
     'scripts/build_helper.ps1',
     '.github/workflows/codeql-driver.yml',
     '.github/actions/restore-wdk-nuget/action.yml',
+})
+
+# Exact non-tests/fstest/ files whose changes affect the fstest-ntfs.yml
+# Windows builds (--mode fstest-build) and documentation check (--mode fstest).
+FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
+    'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/fstest_common.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/fstest-ntfs.yml',
 })
 
 _ZERO_SHA_RE = re.compile(r'^0+$')
@@ -101,6 +112,28 @@ def _is_driver_input(path: str) -> bool:
   return p.startswith('sys/') or p in DRIVER_EXACT_INPUTS
 
 
+def _is_fstest_input(path: str) -> bool:
+  """Any change validated by fstest-ntfs.yml (docs, baselines, or build)."""
+  p = _normalize(path)
+  return p.startswith('tests/fstest/') or p in FSTEST_EXACT_INPUTS
+
+
+def _is_fstest_build_input(path: str) -> bool:
+  """Changes that require rebuilding dokan_fstest on Windows.
+
+  Markdown docs and baseline manifests only need the Linux documentation check
+  (baselines are also validated against the compiled suite in
+  build-and-test.yml).
+  """
+  p = _normalize(path)
+  if not _is_fstest_input(p):
+    return False
+  if p.startswith('tests/fstest/'):
+    if p.lower().endswith('.md') or p.startswith('tests/fstest/baselines/'):
+      return False
+  return True
+
+
 def classify_paths(mode: str, paths: list[str]) -> bool:
   """Returns True when the workflow for `mode` should run for `paths`.
 
@@ -116,6 +149,10 @@ def classify_paths(mode: str, paths: list[str]) -> bool:
     return any(not _is_sonar_ignored(p) for p in cleaned)
   if mode == 'driver':
     return any(_is_driver_input(p) for p in cleaned)
+  if mode == 'fstest':
+    return any(_is_fstest_input(p) for p in cleaned)
+  if mode == 'fstest-build':
+    return any(_is_fstest_build_input(p) for p in cleaned)
   raise ValueError(f'Unknown classification mode: {mode!r}')
 
 
@@ -169,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       '--mode',
       required=True,
-      choices=('code', 'driver', 'sonar'),
+      choices=('code', 'driver', 'sonar', 'fstest', 'fstest-build'),
       help='Workflow classification mode.',
   )
   parser.add_argument(

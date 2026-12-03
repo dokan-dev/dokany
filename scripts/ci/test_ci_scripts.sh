@@ -880,6 +880,30 @@ assert classify('driver', ['.github/workflows/codeql-driver.yml']) == 'true'
 assert classify('driver', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
 assert classify('driver', []) == 'true'  # fail-open on empty diff
 
+# --mode fstest / fstest-build (fstest-ntfs.yml)
+assert classify('fstest', ['README.md', 'sys/create.c', 'dokan/create.c', 'tests/ifstest/baselines/dokan_memfs.json']) == 'false'
+assert classify('fstest-build', ['README.md', 'sys/create.c', 'dokan/create.c', 'tests/ifstest/baselines/dokan_memfs.json']) == 'false'
+assert classify('fstest', ['tests/fstest/CONFORMANCE_GAPS.md']) == 'true'
+assert classify('fstest-build', ['tests/fstest/CONFORMANCE_GAPS.md']) == 'false'
+assert classify('fstest', ['tests/fstest/baselines/dokan_mirror.json']) == 'true'
+assert classify('fstest-build', ['tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/README.md']) == 'false'
+for build_path in (
+    'tests/fstest/suite/src/domains/delete_test.cpp',
+    'tests/fstest/CMakeLists.txt',
+    'tests/fstest/deps.json',
+    'tests/fstest/scripts/check_conformance_docs.py',
+    'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/fstest_common.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/fstest-ntfs.yml',
+):
+    assert classify('fstest', [build_path]) == 'true', build_path
+    assert classify('fstest-build', [build_path]) == 'true', build_path
+assert classify('fstest-build', ['tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/core/src/temp_dir.cpp']) == 'true'
+assert classify('fstest', []) == 'true'  # fail-open on empty diff
+assert classify('fstest-build', []) == 'true'  # fail-open on empty diff
+
 # --github-output contract (writes <key>=true|false)
 with tempfile.TemporaryDirectory() as tmp:
     gh_out = os.path.join(tmp, 'github_output.txt')
