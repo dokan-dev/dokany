@@ -151,10 +151,10 @@ DWORD merge_overwrite_file_attributes(DWORD existing_attrs,
                                       ULONG disposition) {
   DWORD merged =
       (requested_attrs & kAllowedFileAttributes) | FILE_ATTRIBUTE_ARCHIVE;
-  if (disposition == FILE_SUPERSEDE) {
-    // NTFS retains FILE_ATTRIBUTE_TEMPORARY across FILE_SUPERSEDE.
-    merged |= (existing_attrs & FILE_ATTRIBUTE_TEMPORARY);
-  } else {
+  if (disposition != FILE_SUPERSEDE) {
+    // FILE_OVERWRITE / FILE_OVERWRITE_IF OR-merge existing attributes;
+    // FILE_SUPERSEDE replaces them with requested | ARCHIVE per [MS-FSA]
+    // 2.1.5.1.2.
     merged |= (existing_attrs & kAllowedFileAttributes);
   }
   merged &= ~static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL);
