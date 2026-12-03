@@ -136,12 +136,19 @@ cache_pages = json.dumps({
 }) + '\n' + json.dumps({
     'actions_caches': [
         # fstest-tools-bin keeps newest 2 (40, 41) and prunes stale 3rd (42)
-        {'id': 40, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261129-aaa',
+        {'id': 40, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-aaa',
          'created_at': '2026-11-29T15:00:00Z', 'last_accessed_at': '2026-11-29T15:00:00Z', 'size_in_bytes': 50},
-        {'id': 41, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261122-bbb',
+        {'id': 41, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-bbb',
          'created_at': '2026-11-28T15:00:00Z', 'last_accessed_at': '2026-11-28T15:00:00Z', 'size_in_bytes': 50},
-        {'id': 42, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-20261115-ccc',
+        {'id': 42, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-ccc',
          'created_at': '2026-11-27T15:00:00Z', 'last_accessed_at': '2026-11-27T15:00:00Z', 'size_in_bytes': 50},
+        # msys2 keeps newest 2 (43, 44) across concurrent runner image versions and prunes stale 3rd (47)
+        {'id': 43, 'ref': 'refs/heads/master', 'key': 'msys2-toolchains-2026-w48-20261129.326.1',
+         'created_at': '2026-11-29T15:30:00Z', 'last_accessed_at': '2026-11-29T15:30:00Z', 'size_in_bytes': 215},
+        {'id': 44, 'ref': 'refs/heads/master', 'key': 'msys2-toolchains-2026-w48-20261123.321.1',
+         'created_at': '2026-11-28T15:30:00Z', 'last_accessed_at': '2026-11-28T15:30:00Z', 'size_in_bytes': 215},
+        {'id': 47, 'ref': 'refs/heads/master', 'key': 'msys2-toolchains-2026-w47-20261116.310.1',
+         'created_at': '2026-11-22T15:30:00Z', 'last_accessed_at': '2026-11-22T15:30:00Z', 'size_in_bytes': 215},
         # sonar-cache keeps newest (45) and prunes stale older entry (46)
         {'id': 45, 'ref': 'refs/heads/master', 'key': 'sonar-cache-Windows-new',
          'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 120},
@@ -150,6 +157,12 @@ cache_pages = json.dumps({
         # Non-master ref and unrecognized key must NEVER be pruned
         {'id': 50, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-server2022-{h1}',
          'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 3000},
+        {'id': 51, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-server2025-{h1}',
+         'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 3500},
+        {'id': 52, 'ref': 'refs/pull/105/merge', 'key': f'vm-image-server2019-{h1}',
+         'created_at': '2026-11-21T00:00:00Z', 'last_accessed_at': '2026-11-21T00:00:00Z', 'size_in_bytes': 3000},
+        {'id': 53, 'ref': 'refs/pull/notanumber/merge', 'key': 'bad-ref-cache',
+         'created_at': '2026-11-21T00:00:00Z', 'last_accessed_at': '2026-11-21T00:00:00Z', 'size_in_bytes': 10},
         {'id': 60, 'ref': 'refs/heads/master', 'key': 'unknown-custom-cache-1',
          'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 10},
         {'id': 61, 'ref': 'refs/heads/master', 'key': 'unknown-custom-cache-2',
@@ -162,7 +175,20 @@ prune_out = subprocess.check_output(
     input=cache_pages.encode('utf-8'),
 ).decode('utf-8').splitlines()
 pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
-assert pruned_ids == ['11', '31', '42', '46'], f'Unexpected pruned cache IDs: {pruned_ids}'
+assert pruned_ids == ['11', '31', '42', '46', '47'], f'Unexpected pruned cache IDs: {pruned_ids}'
+
+m_pr_refs = re.search(
+    r"read -r -d '' pr_cache_refs_jq_filter <<'PR_CACHE_JQ' \|\| true\n(.*?)\n[ \t]*PR_CACHE_JQ(?:\r?\n|\Z)",
+    workflow,
+    re.S,
+)
+assert m_pr_refs, 'Failed to extract pr_cache_refs_jq_filter heredoc from cleanup-pr-caches.yml'
+pr_cache_refs_jq_filter = textwrap.dedent(m_pr_refs.group(1))
+pr_refs_out = subprocess.check_output(
+    ['jq', '-s', '-r', pr_cache_refs_jq_filter],
+    input=cache_pages.encode('utf-8'),
+).decode('utf-8').splitlines()
+assert pr_refs_out == ['105', '42'], f'Unexpected PR cache refs: {pr_refs_out}'
 
 print('cleanup-pr-caches.yml jq unit tests passed.')
 EOF
@@ -677,8 +703,13 @@ if grep -Fq 'hv_time' "$STATE_3A_AMD/qemu_args"; then
   cat "$STATE_3A_AMD/qemu_args" >&2
   exit 1
 fi
-grep -Fq 'cache=unsafe' "$STATE_3A/qemu_args" || {
-  echo "FAIL (3a): expected cache=unsafe on throw-away overlay in qemu args" >&2
+grep -Fq 'cache=unsafe,discard=unmap' "$STATE_3A/qemu_args" || {
+  echo "FAIL (3a): expected cache=unsafe,discard=unmap on throw-away overlay in qemu args" >&2
+  cat "$STATE_3A/qemu_args" >&2
+  exit 1
+}
+grep -Fq 'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1' "$STATE_3A/qemu_args" || {
+  echo "FAIL (3a): expected rotation_rate=1 on AHCI ide-hd for guest TRIM in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 }

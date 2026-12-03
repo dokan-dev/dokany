@@ -7,10 +7,13 @@ It runs on pull requests, on pushes to `master`, on a 5-day `schedule:` keep-ali
 demand (`workflow_dispatch`, with optional `os` and `crash_selftest` inputs). An in-workflow `changes`
 job classifies modified paths so docs/non-code-only changes skip builds and VM tests while the final
 `CI Gate` (`ci-gate`) aggregator job still reports a clean green check for branch rulesets. A companion workflow,
-[`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml), cancels any in-flight `pull_request` runs and deletes
-`refs/pull/<N>/merge` caches as soon as a pull request is closed or merged, and prunes superseded
-`refs/heads/master` caches (keeping the newest per logical family and respecting a 2-hour active-access
-grace window) after `master` builds complete and on a weekly schedule. Kernel driver static analysis
+[`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml),
+cancels in-flight `pull_request` runs and deletes `refs/pull/<N>/merge` caches
+when a same-repo PR is closed or merged (`pull_request: [closed]`), and prunes
+superseded `refs/heads/master` caches (keeping the newest per logical family,
+or 2 for `fstest-tools-bin` and `msys2`, with a 2-hour access grace window) plus
+any remaining closed-PR `refs/pull/<N>/merge` caches (including fork PRs) after
+`master` builds complete and on a daily schedule. Kernel driver static analysis
 against Microsoft's WHCP 26H1 CodeQL suites (`mustfix.qls` blocking + uploaded to GitHub Code
 Scanning on same-repo runs, plus raw `mustfix.qls` and `recommended.qls` SARIF artifacts)
 runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-driver.yml).
@@ -171,7 +174,9 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
   on every checkout. Test signing uses only the public test certificate already checked into `cert/`.
   **Never run this workflow on self-hosted runners and never add secrets or production signing keys to
   it.**
-- **Guest isolation:** QEMU/KVM copy-on-write overlays (discarded after each shard) and `restrict=on`
+- **Guest isolation:** QEMU/KVM copy-on-write overlays (discarded after each
+  shard, with `discard=unmap` and `rotation_rate=1` so Windows issues SATA TRIM
+  and keeps overlay growth bounded) and `restrict=on`
   user-mode networking (no outbound access; only SSH forwarded to `127.0.0.1`) isolate kernel-mode driver
   installation, test-signing, Driver Verifier, and BugChecks/NMIs from the runner OS and keep test runs
   offline. During image baking, `bake_image.sh` enables outbound NAT so the guest can download Microsoft
@@ -182,16 +187,21 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
   ([`tests/fstest/deps.json`](../../tests/fstest/deps.json)) are SHA-256 verified. Build and analysis caches (`wdk-nuget` via [`.github/actions/restore-wdk-nuget`](../../.github/actions/restore-wdk-nuget/action.yml),
   `wix-nuget`, `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`, `fstest-deps`, `codeql-whcp`,
   `sonar-scanner`, `sonar-cache`, and `doxygen-linux`) are read-only on pull requests (`actions/cache/save` is skipped), and any
-  VM-image caches created by a pull request are scoped to `refs/pull/<N>/merge` (so they cannot replace
-  `master` images) and cleaned up (along with any in-flight `pull_request` runs) when the PR closes or merges by
-  [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml).
+  VM-image caches created by a pull request are scoped to `refs/pull/<N>/merge`
+  (so they cannot replace `master` images) and cleaned up by
+  [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml)
+  on same-repo PR close/merge (including cancelling in-flight runs) and via a
+  post-`master`/daily closed-PR cache sweep (covering fork PRs).
 
 ## Running locally
 
-Any x86-64 Linux machine with `/dev/kvm` works (install the packages listed in
-[`.github/actions/setup-qemu-kvm/action.yml`](../../.github/actions/setup-qemu-kvm/action.yml)). Do **not**
-copy the `MODE="0666"` udev rule from that action onto a multi-user local Linux machine; instead add your
-user to the `kvm` group (`sudo usermod -aG kvm "$USER"` and log back in).
+Any x86-64 Linux machine with `/dev/kvm` works; install
+`qemu-system-x86`, `qemu-utils`, `socat`, `openssh-client`, `genisoimage`,
+`libxml2-utils`, and `p7zip-full` (the full bake + run package union from
+[`.github/actions/setup-qemu-kvm/action.yml`](../../.github/actions/setup-qemu-kvm/action.yml)).
+Do **not** copy the `MODE="0666"` udev rule from that action onto a multi-user
+local Linux machine; instead add your user to the `kvm` group
+(`sudo usermod -aG kvm "$USER"` and log back in).
 
 ```sh
 scripts/ci/vm/bake_image.sh server2022 ~/dokan-vm/server2022

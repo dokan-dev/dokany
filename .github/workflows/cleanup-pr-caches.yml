@@ -1,40 +1,45 @@
 name: Cleanup PR Caches
 
-# 1. On PR close/merge (pull_request_target): cancels any in-flight pull_request
-#    workflow runs for that PR and deletes Actions caches scoped to
+# 1. On same-repo PR close/merge (pull_request: [closed]): cancels any in-flight
+#    pull_request workflow runs for that PR and deletes Actions caches scoped to
 #    refs/pull/<N>/merge so a mid-bake VM image job (or SonarCloud/docs job)
-#    cannot finish later and leave orphaned caches. Uses pull_request_target
-#    solely so fork PR runs can be cancelled and caches deleted; checks out no
-#    code and validates all PR inputs strictly before use.
-# 2. On master Build and Test completion / weekly schedule / manual dispatch:
+#    cannot finish later and leave orphaned caches. Uses pull_request instead of
+#    pull_request_target (blocked by default on public repositories since
+#    December 2026) and skips fork PRs whose pull_request token is read-only.
+# 2. On master Build and Test completion / daily schedule / manual dispatch:
 #    prunes superseded Actions caches on refs/heads/master (keeping the newest
-#    entry per logical cache family and never deleting caches accessed in the
-#    last 2 hours) so obsolete ~3-4 GB VM images and old weekly toolchains do
-#    not accumulate against the repository cache budget.
+#    entry per logical cache family, or 2 for fstest-tools-bin and msys2, and
+#    never deleting caches accessed in the last 2 hours) and sweeps any
+#    remaining refs/pull/<N>/merge caches belonging to closed/merged PRs
+#    (including fork PRs) so obsolete ~3-4 GB VM images and old weekly
+#    toolchains do not accumulate against the repository cache budget.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
   workflow_run:
     workflows: ["Build and Test"]
     types: [completed]
     branches: [master]
   schedule:
-    # Weekly sweep (Sundays 04:00 UTC) for superseded master caches.
-    - cron: '0 4 * * 0'
+    # Daily sweep (04:00 UTC) for superseded master caches and closed-PR caches.
+    - cron: '0 4 * * *'
   workflow_dispatch:
 
-permissions:
-  actions: write
+permissions: {}
 
 concurrency:
-  group: cleanup-caches-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || 'master-prune' }}
+  group: cleanup-caches-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'master-prune' }}
   cancel-in-progress: false
 
 jobs:
   cleanup:
     name: Delete caches for closed PR
-    if: github.event_name == 'pull_request_target'
+    # Skip fork PRs where pull_request downgrades GITHUB_TOKEN to read-only;
+    # prune-master-caches sweeps closed fork PR caches on master runs and daily.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -66,12 +71,13 @@ jobs:
             exit 1
           fi
 
-          # GitHub's Actions API leaves .pull_requests empty for fork PRs (and for
-          # closed/merged same-repo PRs once the branch is deleted). Query both
-          # recent runs (last 24h, catching superseded SHAs still winding down)
-          # and all runs at PR_HEAD_SHA (catching re-runs or delayed-approval fork
-          # runs whose attempt-1 created_at is older than 24h) across every
-          # cache-producing pull_request workflow.
+          # GitHub's Actions API clears .pull_requests on closed/merged same-repo
+          # PRs once the branch is deleted (and leaves it empty for fork PRs).
+          # Query both recent runs (last 24h, catching superseded SHAs still
+          # winding down) and all runs at PR_HEAD_SHA (catching re-runs whose
+          # attempt-1 created_at is older than 24h). The head_repository fallback
+          # checks are retained intentionally as defense-in-depth and verified by
+          # scripts/ci/test_ci_scripts.sh.
           read -r -d '' jq_filter <<'JQ' || true
           .workflow_runs[]?
           | select(.status != "completed" and .id != $self_id)
@@ -176,8 +182,11 @@ jobs:
           gh cache delete --all --ref "$ref" --succeed-on-no-caches
 
   prune-master-caches:
-    name: Prune superseded master caches
-    if: github.event_name != 'pull_request_target'
+    name: Prune superseded master and closed-PR caches
+    if: github.event_name != 'pull_request'
+    permissions:
+      actions: write
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -207,7 +216,7 @@ jobs:
             end;
 
           def keep_count:
-            if . == "fstest-tools-bin" then 2 else 1 end;
+            if . == "fstest-tools-bin" or . == "msys2" then 2 else 1 end;
 
           [ .[].actions_caches[]?
             | select(.ref == "refs/heads/master")
@@ -252,3 +261,54 @@ jobs:
           done <<< "$candidates"
 
           echo "Pruned ${deleted} superseded master cache(s), freeing ~$((freed_bytes / 1048576)) MiB."
+
+      - name: Sweep caches for closed PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          read -r -d '' pr_cache_refs_jq_filter <<'PR_CACHE_JQ' || true
+          [ .[].actions_caches[]?
+            | .ref // ""
+            | select(test("^refs/pull/[0-9]+/merge$"))
+            | capture("^refs/pull/(?<n>[0-9]+)/merge$").n
+          ]
+          | unique
+          | .[]
+          PR_CACHE_JQ
+
+          pr_numbers=$(
+            gh api --paginate "repos/${GH_REPO}/actions/caches?per_page=100" |
+              jq -s -r "$pr_cache_refs_jq_filter"
+          )
+
+          if [[ -z "$pr_numbers" ]]; then
+            echo "No PR-scoped Actions caches found."
+            exit 0
+          fi
+
+          swept=0
+          while IFS= read -r pr_num; do
+            [[ "$pr_num" =~ ^[0-9]+$ ]] || continue
+            if ! pr_state=$(gh api "repos/${GH_REPO}/pulls/${pr_num}" --jq '.state' 2>&1); then
+              echo "::warning::Failed to query state of PR #${pr_num}: ${pr_state}"
+              continue
+            fi
+            if [[ "$pr_state" != "closed" ]]; then
+              echo "PR #${pr_num} is ${pr_state}; keeping refs/pull/${pr_num}/merge caches."
+              continue
+            fi
+            ref="refs/pull/${pr_num}/merge"
+            echo "PR #${pr_num} is closed; deleting Actions caches for ${ref}"
+            if del_err=$(gh cache delete --all --ref "$ref" --succeed-on-no-caches 2>&1); then
+              swept=$((swept + 1))
+            elif [[ "$del_err" == *"HTTP 404"* ]]; then
+              echo "Caches for ${ref} were already deleted."
+            else
+              echo "::warning::Failed to delete caches for ${ref}: ${del_err}"
+            fi
+          done <<< "$pr_numbers"
+
+          echo "Swept caches for ${swept} closed PR(s)."
