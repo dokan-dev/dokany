@@ -135,8 +135,8 @@ start_qemu() {
     -monitor "unix:$MON_SOCK,server,nowait" \
     -serial "file:$SERIAL_LOG" \
     -device ahci,id=ahci \
-    -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=unsafe" \
-    -device ide-hd,drive=hd0,bus=ahci.0 \
+    -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=unsafe,discard=unmap" \
+    -device ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1 \
     -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device e1000e,netdev=net0 &
   QEMU_PID=$!

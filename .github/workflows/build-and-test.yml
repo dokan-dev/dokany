@@ -298,19 +298,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compute runner image key
-        id: runner-image
-        shell: powershell
-        run: |
-          $runnerImage = if (-not [string]::IsNullOrWhiteSpace($env:ImageVersion)) { $env:ImageVersion } else { 'unknown' }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value ("version={0}" -f $runnerImage)
-
       - name: Restore prebuilt test tools cache
         id: tools-bin-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-tools-bin
-          key: fstest-tools-bin-${{ steps.runner-image.outputs.version }}-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
+          key: fstest-tools-bin-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
       - name: Restore dokan_fstest dependencies cache
         if: steps.tools-bin-cache.outputs.cache-hit != 'true'
@@ -405,6 +398,8 @@ jobs:
       - name: Set up QEMU/KVM
         if: steps.image-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: bake
 
       - name: Install and provision Windows
         if: steps.image-cache.outputs.cache-hit != 'true'
@@ -459,6 +454,8 @@ jobs:
 
       - name: Set up QEMU/KVM
         uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: run
 
       - name: Restore VM image
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -555,6 +552,8 @@ jobs:
 
       - name: Set up QEMU/KVM
         uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: run
 
       - name: Restore VM image
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

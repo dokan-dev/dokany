@@ -12,9 +12,10 @@ workflow and the C/C++ coding guidelines used across the repository.
   Kit** (or restore WDK NuGet packages:
   `nuget restore sys\packages.config -PackagesDirectory packages`).
 - **Python 3** (for `tests/fstest/scripts/check_conformance_docs.py`).
-- **LLVM `clang-format`** (and `git-clang-format`) for formatting C/C++ diffs,
-  and **LLVM 22+ `clang-tidy`** (bundled with Visual Studio 2026; older LLVM
-  versions ignore or warn on `bugprone-use-after-move.InvalidationFunctions`).
+- **LLVM 21 `clang-format`** (and `git-clang-format`, matching the pinned CI
+  check on `ubuntu-latest`) for formatting C/C++ diffs, and **LLVM 22+
+  `clang-tidy`** (bundled with Visual Studio 2026; older LLVM versions ignore
+  or warn on `bugprone-use-after-move.InvalidationFunctions`).
 
 ### Local Verification Commands
 
@@ -36,10 +37,12 @@ changes:
    python3 tests/fstest/scripts/check_conformance_docs.py
    ```
 
-4. **Format modified C/C++ lines** against `.clang-format`:
+4. **Format modified C/C++ lines** against `.clang-format` (CI pins LLVM 21;
+   pass `--binary clang-format-21` if your default `clang-format` differs):
 
    ```bash
-   git clang-format --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
+   git clang-format --binary clang-format-21 --style=file \
+     --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
    ```
 
 5. **Run CI script unit tests** when modifying CI scripts or workflows:

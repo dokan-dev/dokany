@@ -1,25 +1,72 @@
 name: Set up QEMU/KVM
 description: Installs QEMU and the helper tools used by scripts/ci/vm and gives the runner user access to /dev/kvm.
 
+inputs:
+  mode:
+    description: 'Package profile: "run" (runtime VM execution) or "bake" (ISO unattended install and provisioning).'
+    required: false
+    default: 'bake'
+
 runs:
   using: composite
   steps:
     - name: Install QEMU and helper tools
       shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
-        export DEBIAN_FRONTEND=noninteractive
+        case "$MODE" in
+          run|bake) ;;
+          *)
+            echo "ERROR: invalid setup-qemu-kvm mode '$MODE' (expected 'run' or 'bake')." >&2
+            exit 2
+            ;;
+        esac
+
+        pkgs=(qemu-system-x86 qemu-utils socat)
+        if ! command -v ssh >/dev/null 2>&1 || ! command -v scp >/dev/null 2>&1 \
+            || { [[ "$MODE" == "bake" ]] && ! command -v ssh-keygen >/dev/null 2>&1; }; then
+          pkgs+=(openssh-client)
+        fi
+        if [[ "$MODE" == "run" ]]; then
+          if ! command -v 7z >/dev/null 2>&1; then
+            pkgs+=(p7zip-full)
+          fi
+        else
+          pkgs+=(genisoimage libxml2-utils)
+        fi
+
+        fallback_to_canonical_ubuntu_mirrors() {
+          echo "Switching APT mirrors to canonical archive.ubuntu.com / security.ubuntu.com..." >&2
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            printf 'https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\n' \
+              | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          for src in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [[ -f "$src" ]]; then
+              sudo sed -i -E \
+                's#https?://(azure\.archive|[a-z0-9-]+\.ec2\.archive)\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' \
+                "$src"
+            fi
+          done
+        }
+
         for attempt in 1 2 3; do
-          if sudo -E apt-get update -qq -o Acquire::Retries=3 \
-              && sudo -E apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 \
-                qemu-system-x86 qemu-utils genisoimage libxml2-utils openssh-client p7zip-full socat unzip; then
+          if sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 \
+                "${pkgs[@]}"; then
             break
           fi
           if [[ $attempt -eq 3 ]]; then
-            echo "ERROR: apt-get failed after 3 attempts." >&2
+            echo "ERROR: apt-get failed after 3 attempts (mode=${MODE}, pkgs=${pkgs[*]})." >&2
             exit 1
           fi
-          echo "WARNING: apt-get attempt $attempt failed; retrying in 10s..." >&2
+          echo "WARNING: apt-get attempt $attempt failed; clearing /var/lib/apt/lists/* and retrying in 10s..." >&2
+          sudo rm -rf /var/lib/apt/lists/*
+          if [[ $attempt -eq 1 ]]; then
+            fallback_to_canonical_ubuntu_mirrors
+          fi
           sleep 10
         done
 

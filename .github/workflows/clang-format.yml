@@ -15,6 +15,8 @@ jobs:
     name: Check C/C++ formatting
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      CLANG_FORMAT_VERSION: '21'
     steps:
       - name: Checkout PR merge commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -22,27 +24,81 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Ensure clang-format and git-clang-format are installed
+      - name: Check for modified C/C++ files
+        id: changed
         run: |
-          if ! command -v clang-format >/dev/null 2>&1 || ! command -v git-clang-format >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang-format
+          set -euo pipefail
+          # Fail open if HEAD^1 is unavailable so formatting checks are never silently skipped.
+          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "has_cpp=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          clang-format --version
+
+          has_cpp=false
+          shopt -s nocasematch
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ \.(c|h|cc|cpp|cxx|hpp|hxx)$ ]]; then
+              has_cpp=true
+              break
+            fi
+          done < <(git diff -z --name-only --diff-filter=ACMR HEAD^1 HEAD)
+
+          echo "has_cpp=${has_cpp}" >> "$GITHUB_OUTPUT"
+          if [[ "$has_cpp" != "true" ]]; then
+            echo "No C/C++ files modified in this PR; skipping clang-format."
+            {
+              echo "### clang-format"
+              echo "No C/C++ files modified in this PR."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Resolve pinned clang-format and git-clang-format
+        id: tools
+        if: steps.changed.outputs.has_cpp == 'true'
+        run: |
+          set -euo pipefail
+          ver="${CLANG_FORMAT_VERSION}"
+          resolve_tools() {
+            cf="$(command -v "clang-format-${ver}" || true)"
+            gcf="$(command -v "git-clang-format-${ver}" || true)"
+            if [[ -z "$gcf" && -x "/usr/lib/llvm-${ver}/bin/git-clang-format" ]]; then
+              gcf="/usr/lib/llvm-${ver}/bin/git-clang-format"
+            fi
+          }
+
+          resolve_tools
+          if [[ -z "$cf" || -z "$gcf" ]]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 \
+              "clang-format-${ver}"
+            resolve_tools
+          fi
+
+          if [[ -z "$cf" || -z "$gcf" ]]; then
+            echo "::error::Failed to locate clang-format-${ver} or git-clang-format-${ver}"
+            exit 1
+          fi
+
+          "$cf" --version
+          echo "clang_format=${cf}" >> "$GITHUB_OUTPUT"
+          echo "git_clang_format=${gcf}" >> "$GITHUB_OUTPUT"
 
       - name: Run git clang-format on C/C++ changes
         id: format
+        if: steps.changed.outputs.has_cpp == 'true'
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLANG_FORMAT_BIN: ${{ steps.tools.outputs.clang_format }}
+          GIT_CLANG_FORMAT_BIN: ${{ steps.tools.outputs.git_clang_format }}
         run: |
           DIFF_FILE="clang-format-pr-${PR_NUMBER}.diff"
           echo "diff_file=${DIFF_FILE}" >> "$GITHUB_OUTPUT"
 
           # HEAD^1 is the base branch parent of GitHub's PR merge commit.
           set +e
-          git clang-format --quiet --style=file --diff \
+          "$GIT_CLANG_FORMAT_BIN" --binary "$CLANG_FORMAT_BIN" --quiet --style=file --diff \
             --extensions c,h,cc,cpp,cxx,hpp,hxx HEAD^1 > "$DIFF_FILE"
           status=$?
           set -e
@@ -57,9 +113,9 @@ jobs:
             {
               echo "### clang-format check failed"
               echo ""
-              echo "Formatting differences were found in modified C/C++ lines. Run locally:"
+              echo "Formatting differences were found in modified C/C++ lines (checked with LLVM ${CLANG_FORMAT_VERSION}). Run locally:"
               echo '```bash'
-              echo "git clang-format --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx ${BASE_SHA}"
+              echo "git clang-format --binary clang-format-${CLANG_FORMAT_VERSION} --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx ${BASE_SHA}"
               echo '```'
               echo ""
               echo "The full patch is uploaded as the \`clang-format-diff\` workflow artifact."
@@ -92,5 +148,5 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          echo "::error title=Formatting check failed::clang-format found formatting differences in modified C/C++ lines. Download the 'clang-format-diff' artifact or run 'git clang-format --style=file ${BASE_SHA}' locally."
+          echo "::error title=Formatting check failed::clang-format-${CLANG_FORMAT_VERSION} found formatting differences in modified C/C++ lines. Download the 'clang-format-diff' artifact or run 'git clang-format --binary clang-format-${CLANG_FORMAT_VERSION} --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx ${BASE_SHA}' locally."
           exit 1
