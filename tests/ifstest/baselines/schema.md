@@ -151,12 +151,16 @@ For each parsed test (`Group.TestName`, aggregating multiple blocks/variants):
 
 Exit code summary:
 
+<!-- markdownlint-disable MD013 -->
+
 | Exit Code | Meaning | Downgraded by `-FailurePolicy warn`? |
 | :---: | :--- | :---: |
 | `0` | All tests passed or matched expected xfails (or only `XPASS_ALLOWED` / `-XpassPolicy warn` / filtered-run unobserved entries). | N/A |
 | `1` | Unmaskable `C0000095` failure, or unexpected `FAIL` / status mismatch. | Unmaskable `C0000095`: **No**. Normal `FAIL`: Yes (warns, exits `0`). |
 | `2` | Invalid manifest/arguments, zero parsed tests, truncated group, or malformed record. | **No**. |
 | `3` | Disallowed `XPASS` or unobserved active baseline entry (on unfiltered runs) under `-XpassPolicy fail`. | Yes (warns, exits `0`). |
+
+<!-- markdownlint-enable MD013 -->
 
 Evaluation precedence order (highest to lowest):
 

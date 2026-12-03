@@ -10,7 +10,7 @@ $script:IfsTestAllowedEntryKeys = @('reason', 'expected_statuses', 'os_min_build
 $script:IfsTestAllowedArches = @('x64', 'x86', 'arm64')
 $script:IfsTestGuardedCreateProcTests = @('SetOwnerSecurityTest', 'DirectoryTraverseTest')
 
-function New-OrdinalOrderedDictionary {
+function Get-IfsTestOrdinalDictionary {
     return [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
 }
 
@@ -265,14 +265,14 @@ function ConvertFrom-IfsTestJsonValue {
         return $null
     }
     if ($Value -is [System.Management.Automation.PSCustomObject]) {
-        $dict = New-OrdinalOrderedDictionary
+        $dict = Get-IfsTestOrdinalDictionary
         foreach ($prop in $Value.PSObject.Properties) {
             $dict[$prop.Name] = ConvertFrom-IfsTestJsonValue -Value $prop.Value
         }
         return $dict
     }
     if ($Value -is [System.Collections.IDictionary]) {
-        $dict = New-OrdinalOrderedDictionary
+        $dict = Get-IfsTestOrdinalDictionary
         foreach ($k in @($Value.Keys)) {
             $dict[[string]$k] = ConvertFrom-IfsTestJsonValue -Value $Value[$k]
         }
@@ -289,7 +289,6 @@ function ConvertFrom-IfsTestJsonValue {
 }
 
 function ConvertFrom-IfsTestJson {
-    [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyString()]
@@ -330,8 +329,8 @@ function Find-IfsTestCreateProcFailure {
     )
 
     $guardedTests = $script:IfsTestGuardedCreateProcTests
-    $guarded = New-OrdinalOrderedDictionary
-    $other = New-OrdinalOrderedDictionary
+    $guarded = Get-IfsTestOrdinalDictionary
+    $other = Get-IfsTestOrdinalDictionary
     $currentTest = $null
 
     foreach ($item in $OutputLines) {
@@ -437,7 +436,7 @@ function Invoke-IfsTestRecordFlush {
 
     # Cleanup warning: empty Test name + Group IfsTestRtl + 4000000C
     if ($testName -eq '' -and $group -ceq 'IfsTestRtl' -and $statusCode -ceq '4000000C') {
-        $warnObj = New-OrdinalOrderedDictionary
+        $warnObj = Get-IfsTestOrdinalDictionary
         $warnObj['group'] = $group
         $warnObj['status_code'] = $statusCode
         $warnObj['status_name'] = $statusName
@@ -519,10 +518,10 @@ function ConvertFrom-IfsTestOutput {
     )
 
     $parseState = @{
-        TestsById              = New-OrdinalOrderedDictionary
-        ActiveGroups           = New-OrdinalOrderedDictionary
-        CompletedGroups        = New-OrdinalOrderedDictionary
-        GroupLevelFailedGroups = New-OrdinalOrderedDictionary
+        TestsById              = Get-IfsTestOrdinalDictionary
+        ActiveGroups           = Get-IfsTestOrdinalDictionary
+        CompletedGroups        = Get-IfsTestOrdinalDictionary
+        GroupLevelFailedGroups = Get-IfsTestOrdinalDictionary
         CleanupWarnings        = [System.Collections.Generic.List[object]]::new()
         MalformedBlocks        = [System.Collections.Generic.List[string]]::new()
     }
@@ -823,7 +822,7 @@ function Read-IfsTestBaselineManifest {
         throw "Field 'targets' in manifest '$Path' must be a non-empty JSON object."
     }
 
-    $targets = New-OrdinalOrderedDictionary
+    $targets = Get-IfsTestOrdinalDictionary
     foreach ($tName in @($rawTargets.Keys)) {
         if ([string]::IsNullOrWhiteSpace($tName) -or $tName.IndexOf([char]0) -ge 0) {
             throw "Invalid target name '$tName' in manifest '$Path'."
@@ -869,7 +868,7 @@ function Read-IfsTestBaselineManifest {
             $extendsFile = $ef
         }
 
-        $xfails = New-OrdinalOrderedDictionary
+        $xfails = Get-IfsTestOrdinalDictionary
         if ($rawTarget.Contains('xfails')) {
             $rawXfails = $rawTarget['xfails']
             if ($null -eq $rawXfails -or -not ($rawXfails -is [System.Collections.IDictionary])) {
@@ -975,7 +974,7 @@ function Resolve-IfsTestTargetEntriesRecursive {
     $VisitStack.Add($nodeKey)
     try {
         $targetDef = $manifest.Targets[$TargetName]
-        $resolved = New-OrdinalOrderedDictionary
+        $resolved = Get-IfsTestOrdinalDictionary
 
         if (-not [string]::IsNullOrEmpty($targetDef.Extends)) {
             $parentFile = $manifest.Path
@@ -1094,7 +1093,7 @@ function Resolve-IfsTestBaselineTarget {
         -ManifestCache $cache `
         -VisitStack $stack
 
-    $activeEntries = New-OrdinalOrderedDictionary
+    $activeEntries = Get-IfsTestOrdinalDictionary
     foreach ($tid in @($allEntries.Keys)) {
         $entry = $allEntries[$tid]
         if (Test-IfsTestEntryMatchesHost -Entry $entry -OsBuild $OsBuild -Arch $normalizedArch) {
@@ -1150,7 +1149,7 @@ function Test-IfsTestBaselineManifest {
 
 # --- Evaluation engine ---
 
-function New-IfsTestCountsObject {
+function Get-IfsTestEmptyCounts {
     return @{
         total         = 0
         pass          = 0
@@ -1215,11 +1214,11 @@ function Invoke-IfsTestEvaluation {
     $guardedNames = $script:IfsTestGuardedCreateProcTests
 
     $evaluatedTests = [System.Collections.Generic.List[object]]::new()
-    $summary = New-IfsTestCountsObject
-    $byGroup = New-OrdinalOrderedDictionary
+    $summary = Get-IfsTestEmptyCounts
+    $byGroup = Get-IfsTestOrdinalDictionary
     $unmaskableFailures = [System.Collections.Generic.List[string]]::new()
     $guardedSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $guardedLineByName = New-OrdinalOrderedDictionary
+    $guardedLineByName = Get-IfsTestOrdinalDictionary
     if ($ParsedOutput.ContainsKey('CreateProcFailures') -and $null -ne $ParsedOutput.CreateProcFailures) {
         foreach ($gLine in @($ParsedOutput.CreateProcFailures.Guarded)) {
             $gName = if ($gLine -match '^([^:]+):') { $Matches[1].Trim() } else { '<unknown>' }
@@ -1292,7 +1291,7 @@ function Invoke-IfsTestEvaluation {
         }
 
         if (-not $byGroup.Contains($group)) {
-            $byGroup[$group] = New-IfsTestCountsObject
+            $byGroup[$group] = Get-IfsTestEmptyCounts
         }
         Add-IfsTestOutcomeToCounts -Counts $summary -Outcome $outcome
         Add-IfsTestOutcomeToCounts -Counts $byGroup[$group] -Outcome $outcome
@@ -1325,7 +1324,7 @@ function Invoke-IfsTestEvaluation {
                 $synthGroup = '<unknown>'
                 $synthId = "${synthGroup}.${gName}"
                 if (-not $byGroup.Contains($synthGroup)) {
-                    $byGroup[$synthGroup] = New-IfsTestCountsObject
+                    $byGroup[$synthGroup] = Get-IfsTestEmptyCounts
                 }
                 Add-IfsTestOutcomeToCounts -Counts $summary -Outcome 'FAIL'
                 Add-IfsTestOutcomeToCounts -Counts $byGroup[$synthGroup] -Outcome 'FAIL'
@@ -1625,7 +1624,7 @@ function ConvertTo-IfsTestCountsJsonObject {
 
     $pct = Get-IfsTestScorePercent -Counts $Counts
     $roundedPct = if ($null -ne $pct) { [math]::Round([double]$pct, 2, [System.MidpointRounding]::AwayFromZero) } else { $null }
-    $obj = New-OrdinalOrderedDictionary
+    $obj = Get-IfsTestOrdinalDictionary
     $obj['total'] = [int]$Counts.total
     $obj['pass'] = [int]$Counts.pass
     $obj['xfail'] = [int]$Counts.xfail
@@ -1643,7 +1642,7 @@ function Build-IfsTestScorecardObject {
         [Parameter(Mandatory = $true)][hashtable]$Evaluation
     )
 
-    $root = New-OrdinalOrderedDictionary
+    $root = Get-IfsTestOrdinalDictionary
     $root['schema_version'] = 1
     $root['suite'] = 'hlk_ifstest'
     $root['mode'] = 'baseline'
@@ -1657,7 +1656,7 @@ function Build-IfsTestScorecardObject {
     $root['exit_code'] = [int]$Evaluation.ExitCode
     $root['duration_ms'] = [int64]$Evaluation.DurationMs
 
-    $osObj = New-OrdinalOrderedDictionary
+    $osObj = Get-IfsTestOrdinalDictionary
     $osObj['version'] = $Evaluation.OsVersion
     $osObj['build'] = [uint32]$Evaluation.OsBuild
     $root['os'] = $osObj
@@ -1669,7 +1668,7 @@ function Build-IfsTestScorecardObject {
     $summaryObj['malformed_blocks'] = @($Evaluation.MalformedBlocks).Count
     $root['summary'] = $summaryObj
 
-    $groupsObj = New-OrdinalOrderedDictionary
+    $groupsObj = Get-IfsTestOrdinalDictionary
     foreach ($gName in @($Evaluation.ByGroup.Keys)) {
         $groupsObj[$gName] = ConvertTo-IfsTestCountsJsonObject -Counts $Evaluation.ByGroup[$gName]
     }
@@ -1683,7 +1682,7 @@ function Build-IfsTestScorecardObject {
     $testsList = [System.Collections.Generic.List[object]]::new()
     $sortedTests = Sort-IfsTestRecordsById -Records $Evaluation.Tests
     foreach ($t in $sortedTests) {
-        $rec = New-OrdinalOrderedDictionary
+        $rec = Get-IfsTestOrdinalDictionary
         $rec['id'] = $t.Id
         $rec['group'] = $t.Group
         $rec['test'] = $t.TestName
