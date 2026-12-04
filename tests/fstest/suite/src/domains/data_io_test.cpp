@@ -343,16 +343,11 @@ bool SeekTo(HANDLE h, int64_t offset, DWORD method,
 }
 
 NTSTATUS SetValidDataLengthNt(HANDLE h, LONGLONG vdl) noexcept {
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtSetInformationFile == nullptr) {
-    return STATUS_NOT_IMPLEMENTED;
-  }
   nt::FileValidDataLengthInfo vdl_info{};
   vdl_info.valid_data_length.QuadPart = vdl;
-  nt::IoStatusBlock iosb{};
-  return ntdll.NtSetInformationFile(
-      h, &iosb, &vdl_info, sizeof(vdl_info),
-      nt::FileInfoClass::FileValidDataLengthInformation);
+  return core::SetFixedFileInfo(
+             h, nt::FileInfoClass::FileValidDataLengthInformation, vdl_info)
+      .status;
 }
 
 // NtReadFile / NtWriteFile at `byte_offset` with a stack IO_STATUS_BLOCK. Only

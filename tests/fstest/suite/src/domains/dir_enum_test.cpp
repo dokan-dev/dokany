@@ -142,18 +142,11 @@ ExpectedFileIds QueryFileIds(std::wstring_view path, bool is_dir,
     res.id64 = internal.value->index_number.QuadPart;
   }
   if (include_id128) {
-    const auto &ntdll = core::Ntdll();
-    EXPECT_NE(ntdll.NtQueryInformationFile, nullptr);
-    if (ntdll.NtQueryInformationFile != nullptr) {
-      nt::IoStatusBlock iosb{};
-      nt::FileIdInfo id_info{};
-      const NTSTATUS st = ntdll.NtQueryInformationFile(
-          h.value->get(), &iosb, &id_info, sizeof(id_info),
-          nt::FileInfoClass::FileIdInformation);
-      EXPECT_NT_SUCCESS(st);
-      if (nt::NtSuccess(st)) {
-        res.id128 = id_info.file_id;
-      }
+    auto id_res = core::QueryFixedFileInfo<nt::FileIdInfo>(
+        h.value->get(), nt::FileInfoClass::FileIdInformation);
+    EXPECT_NT_SUCCESS(id_res.status);
+    if (id_res) {
+      res.id128 = id_res.value->file_id;
     }
   }
   return res;
@@ -1786,7 +1779,6 @@ TEST_F(DirEnumTest, FileFullDirectoryInfoReportsEaSize) {
 
   const auto &ntdll = core::Ntdll();
   ASSERT_NE(ntdll.NtSetEaFile, nullptr);
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
 
   const std::wstring sub = TestPath(L"full_dir_ea");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
@@ -1810,12 +1802,11 @@ TEST_F(DirEnumTest, FileFullDirectoryInfoReportsEaSize) {
     ASSERT_NT_SUCCESS(ntdll.NtSetEaFile(fh.value->get(), &iosb, ea_buf.data(),
                                         static_cast<ULONG>(ea_buf.size())));
 
-    nt::FileEaInfo ea_info{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &ea_info, sizeof(ea_info),
-        nt::FileInfoClass::FileEaInformation));
-    ASSERT_GT(ea_info.ea_size, 0u);
-    expected_ea_size = ea_info.ea_size;
+    auto ea_info = core::QueryFixedFileInfo<nt::FileEaInfo>(
+        fh.value->get(), nt::FileInfoClass::FileEaInformation);
+    ASSERT_NT_SUCCESS(ea_info.status);
+    ASSERT_GT(ea_info.value->ea_size, 0u);
+    expected_ea_size = ea_info.value->ea_size;
   }
 
   std::vector<NtDirEntry> entries;

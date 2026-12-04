@@ -3,6 +3,7 @@
 
 #include "fstest/core/os_info.h"
 
+#include "fstest/core/file_ops.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
 #include "fstest/core/security.h"
@@ -160,12 +161,10 @@ bool ProbeHostCanSetCaseSensitiveDir(uint32_t os_build, bool is_elevated) {
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   if (dh) {
-    nt::FileCaseSensitiveInfo cs_info{nt::kFileCsFlagCaseSensitiveDir};
-    nt::IoStatusBlock iosb{};
-    const NTSTATUS st = ntdll.NtSetInformationFile(
-        dh.get(), &iosb, &cs_info, sizeof(cs_info),
-        nt::FileInfoClass::FileCaseSensitiveInformation);
-    supported = nt::NtSuccess(st);
+    const NtResult<void> set_res = SetFixedFileInfo(
+        dh.get(), nt::FileInfoClass::FileCaseSensitiveInformation,
+        nt::FileCaseSensitiveInfo{nt::kFileCsFlagCaseSensitiveDir});
+    supported = set_res.ok();
     dh.reset();
   }
   ::RemoveDirectoryW(probe_dir.c_str());

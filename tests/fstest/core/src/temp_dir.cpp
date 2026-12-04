@@ -230,7 +230,7 @@ CanonicalDir OpenCanonicalDirectory(const std::wstring &path,
     info.error = open_err != ERROR_SUCCESS ? open_err : ERROR_INVALID_HANDLE;
     return info;
   }
-  FILE_ATTRIBUTE_TAG_INFO tag_info{};
+  alignas(nt::kInfoBufferAlignment) FILE_ATTRIBUTE_TAG_INFO tag_info{};
   if (::GetFileInformationByHandleEx(h.get(), FileAttributeTagInfo, &tag_info,
                                      sizeof(tag_info)) == FALSE) {
     const DWORD err = ::GetLastError();

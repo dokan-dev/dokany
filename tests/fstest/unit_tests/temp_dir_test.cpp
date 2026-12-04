@@ -3,7 +3,6 @@
 
 #include "fstest/core/file_ops.h"
 #include "fstest/core/nt_types.h"
-#include "fstest/core/ntdll.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/security.h"
@@ -771,11 +770,11 @@ TEST(TempDirTest, ForceRemoveAllHandlesCaseSensitiveCollidingNames) {
                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
   ASSERT_TRUE(dh.ok()) << FormatWin32Error(dh.error);
 
-  nt::FileCaseSensitiveInfo cs_info{nt::kFileCsFlagCaseSensitiveDir};
-  nt::IoStatusBlock iosb{};
-  const NTSTATUS st = Ntdll().NtSetInformationFile(
-      dh.value->get(), &iosb, &cs_info, sizeof(cs_info),
-      nt::FileInfoClass::FileCaseSensitiveInformation);
+  const NTSTATUS st =
+      SetFixedFileInfo(
+          dh.value->get(), nt::FileInfoClass::FileCaseSensitiveInformation,
+          nt::FileCaseSensitiveInfo{nt::kFileCsFlagCaseSensitiveDir})
+          .status;
   dh.value->reset();
 
   if (!nt::NtSuccess(st)) {

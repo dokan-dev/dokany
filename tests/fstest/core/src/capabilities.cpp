@@ -205,42 +205,32 @@ VolumeCapabilities ProbeVolumeCapabilities(const NormalizedRoot &root,
   }
 
   // 2. FileFsSizeInformation
-  {
-    nt::FileFsSizeInfo size_info{};
-    nt::IoStatusBlock iosb{};
-    const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
-        handle.value->get(), &iosb, &size_info, sizeof(size_info),
-        nt::FsInfoClass::FileFsSizeInformation);
-    if (nt::NtSuccess(st)) {
-      if (size_info.bytes_per_sector > 0) {
-        caps.bytes_per_sector = size_info.bytes_per_sector;
-      }
-      if (size_info.sectors_per_allocation_unit > 0 &&
-          caps.bytes_per_sector > 0) {
-        caps.bytes_per_cluster =
-            size_info.sectors_per_allocation_unit * caps.bytes_per_sector;
-      }
+  if (auto size_res = QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
+          handle.value->get(), nt::FsInfoClass::FileFsSizeInformation);
+      size_res) {
+    if (size_res.value->bytes_per_sector > 0) {
+      caps.bytes_per_sector = size_res.value->bytes_per_sector;
+    }
+    if (size_res.value->sectors_per_allocation_unit > 0 &&
+        caps.bytes_per_sector > 0) {
+      caps.bytes_per_cluster =
+          size_res.value->sectors_per_allocation_unit * caps.bytes_per_sector;
     }
   }
 
   // 3. FileFsSectorSizeInformation (class 11; optional on older/custom FSs)
   caps.physical_bytes_per_sector = caps.bytes_per_sector;
-  {
-    nt::FileFsSectorSizeInfo sector_info{};
-    nt::IoStatusBlock iosb{};
-    const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
-        handle.value->get(), &iosb, &sector_info, sizeof(sector_info),
-        nt::FsInfoClass::FileFsSectorSizeInformation);
-    if (nt::NtSuccess(st)) {
-      if (sector_info.logical_bytes_per_sector > 0) {
-        caps.bytes_per_sector = sector_info.logical_bytes_per_sector;
-      }
-      if (sector_info.physical_bytes_per_sector_for_atomicity > 0) {
-        caps.physical_bytes_per_sector =
-            sector_info.physical_bytes_per_sector_for_atomicity;
-      } else {
-        caps.physical_bytes_per_sector = caps.bytes_per_sector;
-      }
+  if (auto sector_res = QueryFixedVolumeInfo<nt::FileFsSectorSizeInfo>(
+          handle.value->get(), nt::FsInfoClass::FileFsSectorSizeInformation);
+      sector_res) {
+    if (sector_res.value->logical_bytes_per_sector > 0) {
+      caps.bytes_per_sector = sector_res.value->logical_bytes_per_sector;
+    }
+    if (sector_res.value->physical_bytes_per_sector_for_atomicity > 0) {
+      caps.physical_bytes_per_sector =
+          sector_res.value->physical_bytes_per_sector_for_atomicity;
+    } else {
+      caps.physical_bytes_per_sector = caps.bytes_per_sector;
     }
   }
 

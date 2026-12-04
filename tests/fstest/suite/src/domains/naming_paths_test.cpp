@@ -6,7 +6,6 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
-#include "fstest/core/ntdll.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/security.h"
@@ -105,33 +104,21 @@ bool IsMetadataTunnelingDisabledByRegistry(std::string *reason_out) {
 }
 
 NTSTATUS SetCaseSensitiveFlag(HANDLE dir_handle, ULONG flags) {
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtSetInformationFile == nullptr) {
-    return STATUS_NOT_IMPLEMENTED;
-  }
-  nt::IoStatusBlock iosb{};
-  nt::FileCaseSensitiveInfo cs_info{};
-  cs_info.flags = flags;
-  return ntdll.NtSetInformationFile(
-      dir_handle, &iosb, &cs_info, sizeof(cs_info),
-      nt::FileInfoClass::FileCaseSensitiveInformation);
+  return core::SetFixedFileInfo(dir_handle,
+                                nt::FileInfoClass::FileCaseSensitiveInformation,
+                                nt::FileCaseSensitiveInfo{flags})
+      .status;
 }
 
 core::NtResult<ULONG> QueryCaseSensitiveFlag(HANDLE dir_handle) {
+  auto queried = core::QueryFixedFileInfo<nt::FileCaseSensitiveInfo>(
+      dir_handle, nt::FileInfoClass::FileCaseSensitiveInformation,
+      nt::FileCaseSensitiveInfo{0xFFFFFFFFUL});
   core::NtResult<ULONG> result{};
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
-    result.status = STATUS_NOT_IMPLEMENTED;
-    return result;
-  }
-  nt::IoStatusBlock iosb{};
-  nt::FileCaseSensitiveInfo queried{};
-  queried.flags = 0xFFFFFFFFUL;
-  result.status = ntdll.NtQueryInformationFile(
-      dir_handle, &iosb, &queried, sizeof(queried),
-      nt::FileInfoClass::FileCaseSensitiveInformation);
-  if (nt::NtSuccess(result.status)) {
-    result.value = queried.flags;
+  result.status = queried.status;
+  result.information = queried.information;
+  if (queried) {
+    result.value = queried.value->flags;
   }
   return result;
 }
