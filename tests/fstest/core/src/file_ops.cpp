@@ -14,42 +14,6 @@
 namespace fstest::core {
 namespace {
 
-template <typename T>
-NtResult<T> QueryFixedFileInfo(HANDLE h, nt::FileInfoClass info_class) {
-  NtResult<T> result{};
-  const auto &ntdll = Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
-    result.status = STATUS_NOT_IMPLEMENTED;
-    return result;
-  }
-  nt::IoStatusBlock iosb{};
-  T info{};
-  result.status =
-      ntdll.NtQueryInformationFile(h, &iosb, &info, sizeof(info), info_class);
-  result.information = iosb.information;
-  if (nt::NtSuccess(result.status)) {
-    result.value = info;
-  }
-  return result;
-}
-
-template <typename T>
-NtResult<void> SetFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
-                                const T &info) {
-  NtResult<void> result{};
-  const auto &ntdll = Ntdll();
-  if (ntdll.NtSetInformationFile == nullptr) {
-    result.status = STATUS_NOT_IMPLEMENTED;
-    return result;
-  }
-  nt::IoStatusBlock iosb{};
-  T copy = info;
-  result.status =
-      ntdll.NtSetInformationFile(h, &iosb, &copy, sizeof(copy), info_class);
-  result.information = iosb.information;
-  return result;
-}
-
 NtResult<void> SetRenameOrLinkImpl(HANDLE h, nt::FileInfoClass info_class,
                                    std::wstring_view target_name,
                                    HANDLE root_dir, ULONG flags,

@@ -10,13 +10,17 @@
 
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
 #include "fstest/core/status.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -157,6 +161,94 @@ Win32Result<std::string> ReadFileContents(std::wstring_view path);
 
 /// \name NT Metadata Query and Set Helpers
 /// \{
+
+/// \brief Queries a fixed-size file information structure via
+/// `NtQueryInformationFile` into a stack buffer aligned to at least
+/// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
+/// \tparam T Trivially copyable fixed-size NT file info struct.
+/// \param h Open file or directory handle.
+/// \param info_class Target `FILE_INFORMATION_CLASS`.
+/// \param initial Optional initial buffer contents (e.g., sentinel bytes).
+/// \return Populated `NtResult<T>` with status and `IoStatusBlock.information`.
+template <typename T>
+NtResult<T> QueryFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
+                               const T &initial = T{}) {
+  static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>);
+  NtResult<T> result{};
+  const auto &ntdll = Ntdll();
+  if (ntdll.NtQueryInformationFile == nullptr) {
+    result.status = STATUS_NOT_IMPLEMENTED;
+    return result;
+  }
+  nt::IoStatusBlock iosb{};
+  alignas(std::max<size_t>(alignof(T), nt::kInfoBufferAlignment)) T info =
+      initial;
+  result.status = ntdll.NtQueryInformationFile(
+      h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
+  result.information = iosb.information;
+  if (nt::NtSuccess(result.status)) {
+    result.value = info;
+  }
+  return result;
+}
+
+/// \brief Sets a fixed-size file information structure via
+/// `NtSetInformationFile` from a stack buffer aligned to at least
+/// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
+/// \tparam T Trivially copyable fixed-size NT file info struct.
+/// \param h Open file or directory handle.
+/// \param info_class Target `FILE_INFORMATION_CLASS`.
+/// \param info Structure contents to copy into the aligned buffer.
+/// \return `NtResult<void>` with status and `IoStatusBlock.information`.
+template <typename T>
+NtResult<void> SetFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
+                                const T &info) {
+  static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>);
+  NtResult<void> result{};
+  const auto &ntdll = Ntdll();
+  if (ntdll.NtSetInformationFile == nullptr) {
+    result.status = STATUS_NOT_IMPLEMENTED;
+    return result;
+  }
+  nt::IoStatusBlock iosb{};
+  // Over-align to >= nt::kInfoBufferAlignment for defensive symmetry with
+  // QueryFixedFileInfo; sizeof(T) and the Length argument are unchanged.
+  alignas(std::max<size_t>(alignof(T), nt::kInfoBufferAlignment)) T copy = info;
+  result.status = ntdll.NtSetInformationFile(
+      h, &iosb, &copy, static_cast<ULONG>(sizeof(copy)), info_class);
+  result.information = iosb.information;
+  return result;
+}
+
+/// \brief Queries a fixed-size volume information structure via
+/// `NtQueryVolumeInformationFile` into a stack buffer aligned to at least
+/// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
+/// \tparam T Trivially copyable fixed-size NT volume info struct.
+/// \param h Open file or directory handle on the target volume.
+/// \param info_class Target `FS_INFORMATION_CLASS`.
+/// \param initial Optional initial buffer contents (e.g., sentinel bytes).
+/// \return Populated `NtResult<T>` with status and `IoStatusBlock.information`.
+template <typename T>
+NtResult<T> QueryFixedVolumeInfo(HANDLE h, nt::FsInfoClass info_class,
+                                 const T &initial = T{}) {
+  static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>);
+  NtResult<T> result{};
+  const auto &ntdll = Ntdll();
+  if (ntdll.NtQueryVolumeInformationFile == nullptr) {
+    result.status = STATUS_NOT_IMPLEMENTED;
+    return result;
+  }
+  nt::IoStatusBlock iosb{};
+  alignas(std::max<size_t>(alignof(T), nt::kInfoBufferAlignment)) T info =
+      initial;
+  result.status = ntdll.NtQueryVolumeInformationFile(
+      h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
+  result.information = iosb.information;
+  if (nt::NtSuccess(result.status)) {
+    result.value = info;
+  }
+  return result;
+}
 
 /// \brief Queries `FileBasicInformation` via `NtQueryInformationFile`.
 NtResult<nt::FileBasicInfo> QueryBasicInfo(HANDLE h);

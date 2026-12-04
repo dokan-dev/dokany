@@ -73,6 +73,16 @@ inline constexpr NTSTATUS kStatusCannotBreakOplock =
 /// `UNICODE_STRING` without overflowing 16-bit `MaximumLength`.
 inline constexpr size_t kMaxUnicodeStringChars = 32766u;
 
+/// \brief Minimum alignment in bytes for stack buffers passed to NT file and
+/// volume information syscalls (`NtQueryInformationFile`,
+/// `NtSetInformationFile`, `NtQueryVolumeInformationFile`, etc.).
+///
+/// The I/O manager's alignment probe can require 8-byte alignment even for
+/// fixed-size structs whose natural alignment is smaller (for example,
+/// `FileStandardLinkInfo`, `alignof == 4`), so callers over-align the buffer
+/// variable without altering `sizeof(T)`.
+inline constexpr size_t kInfoBufferAlignment = 8u;
+
 // ---------------------------------------------------------------------------
 // Object attributes & NT create / disposition / rename / link / query flags
 // ---------------------------------------------------------------------------

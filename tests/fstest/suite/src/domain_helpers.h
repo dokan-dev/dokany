@@ -6,7 +6,6 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
-#include "fstest/core/ntdll.h"
 #include "fstest/core/status.h"
 
 #include "gtest/gtest.h"
@@ -547,40 +546,26 @@ inline PathBasicInfoResult QueryPathBasicInfo(std::wstring_view path) {
 // FILE_512_BYTE_ALIGNMENT = 0x1FF). For FILE_FLAG_NO_BUFFERING I/O, a user
 // buffer address is misaligned iff `(address & mask) != 0`.
 inline core::NtResult<ULONG> QueryAlignmentRequirement(HANDLE h) {
+  auto info = core::QueryFixedFileInfo<nt::FileAlignmentInfo>(
+      h, nt::FileInfoClass::FileAlignmentInformation);
   core::NtResult<ULONG> res{};
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
-    res.status = STATUS_NOT_IMPLEMENTED;
-    return res;
-  }
-  nt::FileAlignmentInfo info{};
-  nt::IoStatusBlock iosb{};
-  res.status = ntdll.NtQueryInformationFile(
-      h, &iosb, &info, static_cast<ULONG>(sizeof(info)),
-      nt::FileInfoClass::FileAlignmentInformation);
-  res.information = iosb.information;
-  if (nt::NtSuccess(res.status)) {
-    res.value = info.alignment_requirement;
+  res.status = info.status;
+  res.information = info.information;
+  if (info) {
+    res.value = info.value->alignment_requirement;
   }
   return res;
 }
 
 // Queries FileAccessInformation: the access mask granted to handle `h`.
 inline core::NtResult<ACCESS_MASK> QueryFileAccessMask(HANDLE h) {
+  auto info = core::QueryFixedFileInfo<nt::FileAccessInfo>(
+      h, nt::FileInfoClass::FileAccessInformation);
   core::NtResult<ACCESS_MASK> res{};
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
-    res.status = STATUS_NOT_IMPLEMENTED;
-    return res;
-  }
-  nt::IoStatusBlock iosb{};
-  nt::FileAccessInfo info{};
-  res.status = ntdll.NtQueryInformationFile(
-      h, &iosb, &info, static_cast<ULONG>(sizeof(info)),
-      nt::FileInfoClass::FileAccessInformation);
-  res.information = iosb.information;
-  if (nt::NtSuccess(res.status)) {
-    res.value = info.access_flags;
+  res.status = info.status;
+  res.information = info.information;
+  if (info) {
+    res.value = info.value->access_flags;
   }
   return res;
 }

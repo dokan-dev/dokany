@@ -1163,5 +1163,96 @@ TEST(CoreHelpersTest,
   EXPECT_EQ(stopped.size(), 1u);
 }
 
+TEST(CoreHelpersTest, QueryStandardLinkInfoAndDispositionHelpers) {
+  // These helpers pass structs with natural alignment < 8 bytes directly to
+  // NtQueryInformationFile / NtSetInformationFile; verify they succeed without
+  // STATUS_DATATYPE_MISALIGNMENT across Debug and Release stack layouts.
+  static_assert(alignof(nt::FileDispositionInfo) < nt::kInfoBufferAlignment);
+  static_assert(alignof(nt::FileDispositionInfoEx) < nt::kInfoBufferAlignment);
+  static_assert(alignof(nt::FileStandardLinkInfo) < nt::kInfoBufferAlignment);
+
+  ScopedTestDirectory dir(L"fstalign");
+  ASSERT_TRUE(dir.ok());
+
+  const std::wstring fpath = dir.ChildExtendedPath(L"target.dat");
+  ASSERT_TRUE(WriteFileContents(fpath, "align-check").ok());
+
+  auto fh = CreateWin32File(fpath, FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                            kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(fh.ok()) << FormatWin32Error(fh.error);
+
+  const uint32_t build = GetOsInfo().build;
+
+  // SetDisposition (alignof(FileDispositionInfo) == 1) round-trip.
+  auto set_disp = SetDisposition(fh.value->get(), /*delete_file=*/true);
+  ASSERT_TRUE(set_disp.ok()) << FormatNtStatus(set_disp.status);
+  auto std_pending = QueryStandardInfo(fh.value->get());
+  ASSERT_TRUE(std_pending.ok()) << FormatNtStatus(std_pending.status);
+  EXPECT_EQ(std_pending.value->delete_pending, TRUE);
+
+  if (build >= kBuildWin10_1809) {
+    auto link_pending = QueryStandardLinkInfo(fh.value->get());
+    ASSERT_TRUE(link_pending.ok()) << FormatNtStatus(link_pending.status);
+    EXPECT_EQ(link_pending.value->delete_pending, TRUE);
+    EXPECT_EQ(link_pending.value->directory, FALSE);
+  }
+
+  auto clear_disp = SetDisposition(fh.value->get(), /*delete_file=*/false);
+  ASSERT_TRUE(clear_disp.ok()) << FormatNtStatus(clear_disp.status);
+  auto std_cleared = QueryStandardInfo(fh.value->get());
+  ASSERT_TRUE(std_cleared.ok()) << FormatNtStatus(std_cleared.status);
+  EXPECT_EQ(std_cleared.value->delete_pending, FALSE);
+
+  // SetDispositionEx (alignof(FileDispositionInfoEx) == 4) round-trip.
+  if (build >= kBuildWin10_1709) {
+    auto set_ex = SetDispositionEx(fh.value->get(), nt::kFileDispositionDelete);
+    ASSERT_TRUE(set_ex.ok()) << FormatNtStatus(set_ex.status);
+    auto ex_pending = QueryStandardInfo(fh.value->get());
+    ASSERT_TRUE(ex_pending.ok()) << FormatNtStatus(ex_pending.status);
+    EXPECT_EQ(ex_pending.value->delete_pending, TRUE);
+
+    auto clear_ex =
+        SetDispositionEx(fh.value->get(), nt::kFileDispositionDoNotDelete);
+    ASSERT_TRUE(clear_ex.ok()) << FormatNtStatus(clear_ex.status);
+    auto ex_cleared = QueryStandardInfo(fh.value->get());
+    ASSERT_TRUE(ex_cleared.ok()) << FormatNtStatus(ex_cleared.status);
+    EXPECT_EQ(ex_cleared.value->delete_pending, FALSE);
+  }
+
+  // QueryStandardLinkInfo (alignof(FileStandardLinkInfo) == 4) on file and dir.
+  if (build >= kBuildWin10_1809) {
+    auto file_link = QueryStandardLinkInfo(fh.value->get());
+    ASSERT_TRUE(file_link.ok()) << FormatNtStatus(file_link.status);
+    EXPECT_EQ(file_link.value->number_of_accessible_links, 1u);
+    EXPECT_EQ(file_link.value->total_number_of_links, 1u);
+    EXPECT_EQ(file_link.value->delete_pending, FALSE);
+    EXPECT_EQ(file_link.value->directory, FALSE);
+
+    auto dh =
+        CreateWin32File(dir.ExtendedPath(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_TRUE(dh.ok()) << FormatWin32Error(dh.error);
+    auto dir_link = QueryStandardLinkInfo(dh.value->get());
+    ASSERT_TRUE(dir_link.ok()) << FormatNtStatus(dir_link.status);
+    EXPECT_EQ(dir_link.value->number_of_accessible_links, 1u);
+    EXPECT_EQ(dir_link.value->total_number_of_links, 1u);
+    EXPECT_EQ(dir_link.value->delete_pending, FALSE);
+    EXPECT_EQ(dir_link.value->directory, TRUE);
+  }
+
+  // Direct QueryFixedFileInfo and QueryFixedVolumeInfo on < 8-byte structs.
+  static_assert(alignof(nt::FileModeInfo) < nt::kInfoBufferAlignment);
+  static_assert(alignof(nt::FileFsDeviceInfo) < nt::kInfoBufferAlignment);
+  auto mode_res = QueryFixedFileInfo<nt::FileModeInfo>(
+      fh.value->get(), nt::FileInfoClass::FileModeInformation);
+  ASSERT_TRUE(mode_res.ok()) << FormatNtStatus(mode_res.status);
+  EXPECT_NE(mode_res.value->mode & nt::kFileSynchronousIoNonalert, 0u);
+
+  auto dev_res = QueryFixedVolumeInfo<nt::FileFsDeviceInfo>(
+      fh.value->get(), nt::FsInfoClass::FileFsDeviceInformation);
+  ASSERT_TRUE(dev_res.ok()) << FormatNtStatus(dev_res.status);
+  EXPECT_NE(dev_res.value->device_type, 0u);
+}
+
 } // namespace
 } // namespace fstest::core

@@ -537,18 +537,13 @@ NTSTATUS SetEaEntries(HANDLE handle,
 }
 
 core::NtResult<ULONG> QueryEaSize(HANDLE handle) {
+  auto info = core::QueryFixedFileInfo<nt::FileEaInfo>(
+      handle, nt::FileInfoClass::FileEaInformation);
   core::NtResult<ULONG> result{};
-  const auto &ntdll = core::Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
-    result.status = STATUS_NOT_IMPLEMENTED;
-    return result;
-  }
-  nt::IoStatusBlock iosb{};
-  nt::FileEaInfo info{};
-  result.status = ntdll.NtQueryInformationFile(
-      handle, &iosb, &info, sizeof(info), nt::FileInfoClass::FileEaInformation);
-  if (nt::NtSuccess(result.status)) {
-    result.value = info.ea_size;
+  result.status = info.status;
+  result.information = info.information;
+  if (info) {
+    result.value = info.value->ea_size;
   }
   return result;
 }

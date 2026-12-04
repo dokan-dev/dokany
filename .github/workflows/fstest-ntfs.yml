@@ -199,6 +199,85 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  ntfs-strict-debug:
+    name: Real NTFS --strict Debug (windows-2025-vs2026)
+    needs: [changes]
+    if: needs.changes.outputs.fstest_build == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Checkout dokany
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Restore fstest dependencies cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
+
+      - name: Build dokan_fstest (MSVC x64 Debug /MTd) and run self-tests
+        shell: powershell
+        env:
+          DEPS_CACHE_DIR: ${{ runner.temp }}\fstest-deps
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\build_fstest.ps1 `
+            -Configuration Debug `
+            -BuildDir tests\fstest\build-debug `
+            -CacheDir $env:DEPS_CACHE_DIR `
+            -WarningsAsErrors
+
+      - name: Add Windows Defender exclusion for Debug test root (best-effort)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\fstest_common.ps1
+          Add-DokanDefenderExclusion -Path 'C:\fstest_ntfs_debug'
+
+      - name: Run real NTFS --strict conformance suite (Debug)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fsTestExe = '.\tests\fstest\build-debug\bin\Debug\dokan_fstest.exe'
+          $resultsDir = '.\fstest-results'
+          $ntfsRoot = 'C:\fstest_ntfs_debug'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+
+          if (Test-Path -LiteralPath $ntfsRoot) {
+            & $fsTestExe "--cleanup-dir=$ntfsRoot"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Pre-cleanup of $ntfsRoot failed with exit code $LASTEXITCODE"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path $ntfsRoot | Out-Null
+
+          $jsonOut = Join-Path $resultsDir 'ntfs_strict_debug_windows-2025-vs2026.json'
+          try {
+            & $fsTestExe "--root=$ntfsRoot" '--strict' "--json-out=$jsonOut"
+            if ($LASTEXITCODE -ne 0) {
+              throw "dokan_fstest (Debug) --strict failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $ntfsRoot) {
+              & $fsTestExe "--cleanup-dir=$ntfsRoot"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "dokan_fstest --cleanup-dir failed (exit $LASTEXITCODE); falling back to cmd rmdir \\?\$ntfsRoot"
+                & cmd.exe /d /c "rmdir /s /q \\?\$ntfsRoot"
+              }
+            }
+          }
+
+      - name: Upload NTFS Debug conformance scorecard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fstest-ntfs-scorecard-debug-windows-2025-vs2026
+          path: fstest-results/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
   clang-cl-portability:
     name: Portability & clang-cl Build (Win8 no-exceptions + CLI)
     needs: [changes]
@@ -260,7 +339,7 @@ jobs:
 
   fstest-ntfs-gate:
     name: FsTest Real NTFS Conformance
-    needs: [changes, conformance-docs, ntfs-strict, clang-cl-portability]
+    needs: [changes, conformance-docs, ntfs-strict, ntfs-strict-debug, clang-cl-portability]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -272,6 +351,7 @@ jobs:
           RES_CHANGES: ${{ needs.changes.result }}
           RES_DOCS: ${{ needs.conformance-docs.result }}
           RES_NTFS: ${{ needs.ntfs-strict.result }}
+          RES_NTFS_DEBUG: ${{ needs.ntfs-strict-debug.result }}
           RES_CLANG: ${{ needs.clang-cl-portability.result }}
         run: |
           set -euo pipefail
@@ -291,7 +371,7 @@ jobs:
             echo "Docs/baseline-only fstest change: Windows build jobs skipped."
             exit 0
           fi
-          for pair in "ntfs-strict:${RES_NTFS}" "clang-cl-portability:${RES_CLANG}"; do
+          for pair in "ntfs-strict:${RES_NTFS}" "ntfs-strict-debug:${RES_NTFS_DEBUG}" "clang-cl-portability:${RES_CLANG}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
             if [[ "$res" != "success" ]]; then

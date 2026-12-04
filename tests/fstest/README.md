@@ -513,6 +513,13 @@ Jobs:
   3. Executes the real NTFS `--strict` conformance suite on `C:\fstest_ntfs`
      (skipping `REQUIRE_VOLUME_ROOT()` and legacy-OS/8.3-gated tests) and
      uploads `fstest-ntfs-scorecard-<os>`.
+- **`ntfs-strict-debug` (`windows-2025-vs2026`):**
+  1. Builds with `scripts\build_fstest.ps1 -Configuration Debug
+     -WarningsAsErrors` (MSVC `/Od /RTC1` `/MTd`, including all
+     `fstest_self_test.exe` self-tests).
+  2. Executes the real NTFS `--strict` conformance suite in `Debug`
+     configuration on `C:\fstest_ntfs_debug` and uploads
+     `fstest-ntfs-scorecard-debug-windows-2025-vs2026`.
 - **`clang-cl-portability` (`windows-2022`):**
   1. Builds Layer 1 + Layer 2 (`ntfs_helpers`, `ntfs_suite`) with
      `-Compiler clang-cl -SkipCli -WarningsAsErrors` under Win8

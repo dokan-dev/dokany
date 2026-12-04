@@ -143,14 +143,10 @@ TEST_F(InfoQueriesTest, GetDiskFreeSpaceExValidGeometry) {
   auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
   ASSERT_WIN32_OK(dir_h);
 
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
-  nt::FileFsSizeInfo fs_size{};
-  nt::IoStatusBlock iosb{};
-  const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &iosb, &fs_size, sizeof(fs_size),
-      nt::FsInfoClass::FileFsSizeInformation);
-  ASSERT_NT_SUCCESS(st);
+  auto fs_size_res = core::QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_NT_SUCCESS(fs_size_res.status);
+  const nt::FileFsSizeInfo &fs_size = *fs_size_res.value;
 
   EXPECT_GT(fs_size.total_allocation_units.QuadPart, 0LL);
   EXPECT_GE(fs_size.bytes_per_sector, 512u);
@@ -165,24 +161,18 @@ TEST_F(InfoQueriesTest, GetDiskFreeSpaceExValidGeometry) {
 // rounded to the volume's advertised allocation unit (BytesPerSector *
 // SectorsPerAllocationUnit).
 TEST_F(InfoQueriesTest, FileAllocationSizeMatchesVolumeAllocationUnit) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
   ASSERT_WIN32_OK(dir_h);
 
-  nt::IoStatusBlock size_iosb{};
-  nt::FileFsSizeInfo fs_size{};
-  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &size_iosb, &fs_size, sizeof(fs_size),
-      nt::FsInfoClass::FileFsSizeInformation));
+  auto fs_size_res = core::QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_NT_SUCCESS(fs_size_res.status);
+  const nt::FileFsSizeInfo &fs_size = *fs_size_res.value;
 
-  nt::IoStatusBlock full_iosb{};
-  nt::FileFsFullSizeInfo full_size{};
-  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &full_iosb, &full_size, sizeof(full_size),
-      nt::FsInfoClass::FileFsFullSizeInformation));
+  auto full_size_res = core::QueryFixedVolumeInfo<nt::FileFsFullSizeInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsFullSizeInformation);
+  ASSERT_NT_SUCCESS(full_size_res.status);
+  const nt::FileFsFullSizeInfo &full_size = *full_size_res.value;
 
   EXPECT_EQ(full_size.bytes_per_sector, fs_size.bytes_per_sector);
   EXPECT_EQ(full_size.sectors_per_allocation_unit,
@@ -224,14 +214,12 @@ TEST_F(InfoQueriesTest, FileAllocationSizeMatchesVolumeAllocationUnit) {
     EXPECT_EQ(std_info.value->allocation_size.QuadPart,
               static_cast<LONGLONG>(expected_alloc));
 
-    nt::IoStatusBlock net_iosb{};
-    nt::FileNetworkOpenInfo net_open{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &net_iosb, &net_open, sizeof(net_open),
-        nt::FileInfoClass::FileNetworkOpenInformation));
-    EXPECT_EQ(net_open.end_of_file.QuadPart,
+    auto net_open_res = core::QueryFixedFileInfo<nt::FileNetworkOpenInfo>(
+        fh.value->get(), nt::FileInfoClass::FileNetworkOpenInformation);
+    ASSERT_NT_SUCCESS(net_open_res.status);
+    EXPECT_EQ(net_open_res.value->end_of_file.QuadPart,
               static_cast<LONGLONG>(payload_size));
-    EXPECT_EQ(net_open.allocation_size.QuadPart,
+    EXPECT_EQ(net_open_res.value->allocation_size.QuadPart,
               static_cast<LONGLONG>(expected_alloc));
   }
 
@@ -672,9 +660,6 @@ TEST_F(InfoQueriesTest, OpenFileByIdAndNtOpenByFileId) {
 // Spec: [MS-FSCC] 2.4.26 — FileIdInformation returns a non-zero 128-bit FileId
 // and volume serial that are unique per file and stable across rename.
 TEST_F(InfoQueriesTest, FileId128BitInformation) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   const std::wstring path_a = TestPath(L"id128_a.dat");
   const std::wstring path_b = TestPath(L"id128_b.dat");
   const std::wstring path_a_renamed = TestPath(L"id128_a_renamed.dat");
@@ -682,12 +667,10 @@ TEST_F(InfoQueriesTest, FileId128BitInformation) {
   ASSERT_WIN32_OK(core::WriteFileContents(path_b, "128b"));
 
   auto query_id128 = [&](HANDLE h) -> nt::FileIdInfo {
-    nt::IoStatusBlock iosb{};
-    nt::FileIdInfo info{};
-    const NTSTATUS st = ntdll.NtQueryInformationFile(
-        h, &iosb, &info, sizeof(info), nt::FileInfoClass::FileIdInformation);
-    EXPECT_NT_SUCCESS(st);
-    return info;
+    auto info = core::QueryFixedFileInfo<nt::FileIdInfo>(
+        h, nt::FileInfoClass::FileIdInformation);
+    EXPECT_NT_SUCCESS(info.status);
+    return info ? *info.value : nt::FileIdInfo{};
   };
 
   nt::FileIdInfo id_a1{};
@@ -737,21 +720,14 @@ TEST_F(InfoQueriesTest, FileId128BitInformation) {
 // Spec: [MS-FSCC] 2.4.40 FilePositionInformation — tracks synchronous
 // read/write offsets and honors explicit NtSetInformationFile seeks.
 TEST_F(InfoQueriesTest, NtQueryAndSetFilePositionInformation) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-  ASSERT_NE(ntdll.NtSetInformationFile, nullptr);
-
   const std::wstring file_path = TestPath(L"pos_info.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(file_path, "0123456789abcdef"));
 
   auto query_pos = [&](HANDLE h) -> LONGLONG {
-    nt::IoStatusBlock iosb{};
-    nt::FilePositionInfo info{};
-    const NTSTATUS st = ntdll.NtQueryInformationFile(
-        h, &iosb, &info, sizeof(info),
-        nt::FileInfoClass::FilePositionInformation);
-    EXPECT_NT_SUCCESS(st);
-    return info.current_byte_offset.QuadPart;
+    auto info = core::QueryFixedFileInfo<nt::FilePositionInfo>(
+        h, nt::FileInfoClass::FilePositionInformation);
+    EXPECT_NT_SUCCESS(info.status);
+    return info ? info.value->current_byte_offset.QuadPart : -1LL;
   };
 
   auto fh = core::CreateWin32File(file_path, GENERIC_READ | GENERIC_WRITE,
@@ -769,10 +745,10 @@ TEST_F(InfoQueriesTest, NtQueryAndSetFilePositionInformation) {
 
   nt::FilePositionInfo set_pos{};
   set_pos.current_byte_offset.QuadPart = 10;
-  nt::IoStatusBlock iosb{};
-  ASSERT_NT_SUCCESS(ntdll.NtSetInformationFile(
-      fh.value->get(), &iosb, &set_pos, sizeof(set_pos),
-      nt::FileInfoClass::FilePositionInformation));
+  ASSERT_NT_SUCCESS(
+      core::SetFixedFileInfo(
+          fh.value->get(), nt::FileInfoClass::FilePositionInformation, set_pos)
+          .status);
   EXPECT_EQ(query_pos(fh.value->get()), 10LL);
 
   ASSERT_WIN32_TRUE(::ReadFile(fh.value->get(), buf, 4, &read, nullptr));
@@ -789,19 +765,14 @@ TEST_F(InfoQueriesTest, NtQueryAndSetFilePositionInformation) {
 // Spec: [MS-FSCC] 2.4.3/31 — FileModeInformation reflects synchronous,
 // write-through, and no-buffering flags; AlignmentRequirement is a valid mask.
 TEST_F(InfoQueriesTest, NtQueryFileModeAndAlignmentInformation) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   const std::wstring file_path = TestPath(L"mode_align.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(file_path, "mode-alignment"));
 
   auto query_mode = [&](HANDLE h) -> ULONG {
-    nt::IoStatusBlock iosb{};
-    nt::FileModeInfo info{};
-    const NTSTATUS st = ntdll.NtQueryInformationFile(
-        h, &iosb, &info, sizeof(info), nt::FileInfoClass::FileModeInformation);
-    EXPECT_NT_SUCCESS(st);
-    return info.mode;
+    auto info = core::QueryFixedFileInfo<nt::FileModeInfo>(
+        h, nt::FileInfoClass::FileModeInformation);
+    EXPECT_NT_SUCCESS(info.status);
+    return info ? info.value->mode : 0UL;
   };
 
   // Standard synchronous handle.
@@ -814,15 +785,12 @@ TEST_F(InfoQueriesTest, NtQueryFileModeAndAlignmentInformation) {
     EXPECT_EQ(mode & nt::kFileWriteThrough, 0u);
     EXPECT_EQ(mode & nt::kFileNoIntermediateBuffering, 0u);
 
-    nt::IoStatusBlock iosb{};
-    nt::FileAlignmentInfo align{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        h.value->get(), &iosb, &align, sizeof(align),
-        nt::FileInfoClass::FileAlignmentInformation));
-    EXPECT_EQ(align.alignment_requirement & (align.alignment_requirement + 1u),
-              0u)
-        << "Invalid AlignmentRequirement mask: 0x" << std::hex
-        << align.alignment_requirement;
+    auto align_res = core::QueryFixedFileInfo<nt::FileAlignmentInfo>(
+        h.value->get(), nt::FileInfoClass::FileAlignmentInformation);
+    ASSERT_NT_SUCCESS(align_res.status);
+    const ULONG req = align_res.value->alignment_requirement;
+    EXPECT_EQ(req & (req + 1u), 0u)
+        << "Invalid AlignmentRequirement mask: 0x" << std::hex << req;
   }
 
   // Synchronous + WRITE_THROUGH + NO_BUFFERING.
@@ -852,7 +820,6 @@ TEST_F(InfoQueriesTest, NtQueryFileModeAndAlignmentInformation) {
 // and NtQueryFullAttributesFile agree on attributes, sizes, and timestamps.
 TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
   const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
   ASSERT_NE(ntdll.NtQueryAttributesFile, nullptr);
   ASSERT_NE(ntdll.NtQueryFullAttributesFile, nullptr);
 
@@ -871,13 +838,10 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
   auto basic = core::QueryBasicInfo(fh.value->get());
   ASSERT_NT_SUCCESS(basic.status);
 
-  nt::FileNetworkOpenInfo net_open{};
-  {
-    nt::IoStatusBlock iosb{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &net_open, sizeof(net_open),
-        nt::FileInfoClass::FileNetworkOpenInformation));
-  }
+  auto net_open_res = core::QueryFixedFileInfo<nt::FileNetworkOpenInfo>(
+      fh.value->get(), nt::FileInfoClass::FileNetworkOpenInformation);
+  ASSERT_NT_SUCCESS(net_open_res.status);
+  const nt::FileNetworkOpenInfo &net_open = *net_open_res.value;
   fh.value->reset();
 
   EXPECT_EQ(net_open.end_of_file.QuadPart,
@@ -944,9 +908,6 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
 // Spec: [MS-FSCC] 2.4.6 FileAttributeTagInformation — returns ReparseTag==0
 // and matching non-reparse attributes for regular files.
 TEST_F(InfoQueriesTest, NtQueryFileAttributeTagRegularFile) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   const std::wstring plain_path = TestPath(L"plain_tag.dat");
   ASSERT_WIN32_OK(
       core::WriteFileContents(plain_path, "no-reparse",
@@ -960,15 +921,13 @@ TEST_F(InfoQueriesTest, NtQueryFileAttributeTagRegularFile) {
   auto basic = core::QueryBasicInfo(fh.value->get());
   ASSERT_NT_SUCCESS(basic.status);
 
-  nt::IoStatusBlock iosb{};
-  nt::FileAttributeTagInfo tag_info{};
-  ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-      fh.value->get(), &iosb, &tag_info, sizeof(tag_info),
-      nt::FileInfoClass::FileAttributeTagInformation));
-  EXPECT_EQ(MaskPolicyAttributes(tag_info.file_attributes),
+  auto tag_res = core::QueryFixedFileInfo<nt::FileAttributeTagInfo>(
+      fh.value->get(), nt::FileInfoClass::FileAttributeTagInformation);
+  ASSERT_NT_SUCCESS(tag_res.status);
+  EXPECT_EQ(MaskPolicyAttributes(tag_res.value->file_attributes),
             MaskPolicyAttributes(basic.value->file_attributes));
-  EXPECT_EQ(tag_info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
-  EXPECT_EQ(tag_info.reparse_tag, 0u);
+  EXPECT_EQ(tag_res.value->file_attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  EXPECT_EQ(tag_res.value->reparse_tag, 0u);
 }
 
 // Spec: [MS-FSCC] 2.4.6 FileAttributeTagInformation — returns
@@ -976,9 +935,6 @@ TEST_F(InfoQueriesTest, NtQueryFileAttributeTagRegularFile) {
 TEST_F(InfoQueriesTest, NtQueryFileAttributeTagJunctionReparsePoint) {
   REQUIRE_FS_CAPABILITY(FsCapability::kReparsePoints);
   REQUIRE_LOCAL_VOLUME();
-
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
 
   const std::wstring target_dir = TestPath(L"tag_target");
   const std::wstring junc_dir = TestPath(L"tag_junction");
@@ -993,14 +949,13 @@ TEST_F(InfoQueriesTest, NtQueryFileAttributeTagJunctionReparsePoint) {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     ASSERT_WIN32_OK(jh);
 
-    nt::IoStatusBlock iosb{};
-    nt::FileAttributeTagInfo tag_info{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        jh.value->get(), &iosb, &tag_info, sizeof(tag_info),
-        nt::FileInfoClass::FileAttributeTagInformation));
-    EXPECT_NE(tag_info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
-    EXPECT_NE(tag_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
-    EXPECT_EQ(tag_info.reparse_tag,
+    auto tag_res = core::QueryFixedFileInfo<nt::FileAttributeTagInfo>(
+        jh.value->get(), nt::FileInfoClass::FileAttributeTagInformation);
+    ASSERT_NT_SUCCESS(tag_res.status);
+    EXPECT_NE(tag_res.value->file_attributes & FILE_ATTRIBUTE_REPARSE_POINT,
+              0u);
+    EXPECT_NE(tag_res.value->file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+    EXPECT_EQ(tag_res.value->reparse_tag,
               static_cast<ULONG>(IO_REPARSE_TAG_MOUNT_POINT));
   }
 
@@ -1012,9 +967,6 @@ TEST_F(InfoQueriesTest, NtQueryFileAttributeTagJunctionReparsePoint) {
 // plus zeroed LX metadata on non-WSL NTFS files.
 TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
-
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
 
   const std::wstring file_path = TestPath(L"stat_info.dat");
   const std::string payload(256, 'T');
@@ -1053,27 +1005,25 @@ TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
 
   // FileStatInformation (class 68)
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileStatInfo stat{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &stat, sizeof(stat),
-        nt::FileInfoClass::FileStatInformation));
-    verify_stat_fields(stat);
+    auto stat_res = core::QueryFixedFileInfo<nt::FileStatInfo>(
+        fh.value->get(), nt::FileInfoClass::FileStatInformation);
+    ASSERT_NT_SUCCESS(stat_res.status);
+    verify_stat_fields(*stat_res.value);
   }
 
   // FileStatLxInformation (class 70)
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileStatLxInfo stat_lx{};
-    stat_lx.lx_flags = 0xFFFFFFFFu;
-    stat_lx.lx_uid = 0xFFFFFFFFu;
-    stat_lx.lx_gid = 0xFFFFFFFFu;
-    stat_lx.lx_mode = 0xFFFFFFFFu;
-    stat_lx.lx_device_id_major = 0xFFFFFFFFu;
-    stat_lx.lx_device_id_minor = 0xFFFFFFFFu;
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &stat_lx, sizeof(stat_lx),
-        nt::FileInfoClass::FileStatLxInformation));
+    nt::FileStatLxInfo sentinel{};
+    sentinel.lx_flags = 0xFFFFFFFFu;
+    sentinel.lx_uid = 0xFFFFFFFFu;
+    sentinel.lx_gid = 0xFFFFFFFFu;
+    sentinel.lx_mode = 0xFFFFFFFFu;
+    sentinel.lx_device_id_major = 0xFFFFFFFFu;
+    sentinel.lx_device_id_minor = 0xFFFFFFFFu;
+    auto stat_lx_res = core::QueryFixedFileInfo<nt::FileStatLxInfo>(
+        fh.value->get(), nt::FileInfoClass::FileStatLxInformation, sentinel);
+    ASSERT_NT_SUCCESS(stat_lx_res.status);
+    const nt::FileStatLxInfo &stat_lx = *stat_lx_res.value;
     verify_stat_fields(stat_lx);
     EXPECT_EQ(stat_lx.lx_flags, 0u);
     EXPECT_EQ(stat_lx.lx_uid, 0u);
@@ -1115,11 +1065,10 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
 
   // 2. FileFsDeviceInformation (class 4)
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileFsDeviceInfo dev{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-        dir_h.value->get(), &iosb, &dev, sizeof(dev),
-        nt::FsInfoClass::FileFsDeviceInformation));
+    auto dev_res = core::QueryFixedVolumeInfo<nt::FileFsDeviceInfo>(
+        dir_h.value->get(), nt::FsInfoClass::FileFsDeviceInformation);
+    ASSERT_NT_SUCCESS(dev_res.status);
+    const nt::FileFsDeviceInfo &dev = *dev_res.value;
     const bool valid_device_type =
         dev.device_type == FILE_DEVICE_DISK ||
         dev.device_type == FILE_DEVICE_NETWORK_FILE_SYSTEM ||
@@ -1133,11 +1082,10 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
 
   // 3. FileFsFullSizeInformation (class 7)
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileFsFullSizeInfo full_size{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-        dir_h.value->get(), &iosb, &full_size, sizeof(full_size),
-        nt::FsInfoClass::FileFsFullSizeInformation));
+    auto full_size_res = core::QueryFixedVolumeInfo<nt::FileFsFullSizeInfo>(
+        dir_h.value->get(), nt::FsInfoClass::FileFsFullSizeInformation);
+    ASSERT_NT_SUCCESS(full_size_res.status);
+    const nt::FileFsFullSizeInfo &full_size = *full_size_res.value;
     EXPECT_GT(full_size.total_allocation_units.QuadPart, 0LL);
     EXPECT_LE(full_size.caller_available_allocation_units.QuadPart,
               full_size.actual_available_allocation_units.QuadPart);
@@ -1154,9 +1102,6 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
 // FilePositionInformation — explicit-offset overlapped WriteFile and ReadFile
 // I/O never advances CurrentByteOffset in FilePositionInformation.
 TEST_F(InfoQueriesTest, OverlappedHandleFilePositionRemainsZero) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   const std::wstring file_path = TestPath(L"ovl_pos_zero.dat");
   auto fh = core::CreateWin32File(file_path, GENERIC_READ | GENERIC_WRITE,
                                   core::kShareAll, CREATE_NEW,
@@ -1205,14 +1150,12 @@ TEST_F(InfoQueriesTest, OverlappedHandleFilePositionRemainsZero) {
   }
 
   // 3. FilePositionInformation must remain 0 on an overlapped handle.
-  nt::IoStatusBlock iosb{};
-  nt::FilePositionInfo pos{};
-  pos.current_byte_offset.QuadPart = -1;
-  const NTSTATUS st =
-      ntdll.NtQueryInformationFile(fh.value->get(), &iosb, &pos, sizeof(pos),
-                                   nt::FileInfoClass::FilePositionInformation);
-  ASSERT_NT_STATUS(st, STATUS_SUCCESS);
-  EXPECT_EQ(pos.current_byte_offset.QuadPart, 0LL);
+  nt::FilePositionInfo sentinel{};
+  sentinel.current_byte_offset.QuadPart = -1;
+  auto pos_res = core::QueryFixedFileInfo<nt::FilePositionInfo>(
+      fh.value->get(), nt::FileInfoClass::FilePositionInformation, sentinel);
+  ASSERT_NT_STATUS(pos_res.status, STATUS_SUCCESS);
+  EXPECT_EQ(pos_res.value->current_byte_offset.QuadPart, 0LL);
 }
 
 // Spec: [MS-FSCC] 2.5.1 — querying FileFsAttributeInformation into a truncated
@@ -1354,9 +1297,6 @@ TEST_F(InfoQueriesTest, NtQueryFileAlternateNameInformation) {
 TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
   REQUIRE_FS_CAPABILITY(FsCapability::kFileCompression);
 
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   constexpr size_t kLogicalSize = 256u * 1024u;
   const std::wstring file_path = TestPath(L"compression_info.dat");
   auto fh =
@@ -1371,14 +1311,12 @@ TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
 
   // Initially uncompressed.
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileCompressionInfo before{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &before, sizeof(before),
-        nt::FileInfoClass::FileCompressionInformation));
-    EXPECT_EQ(before.compression_format,
+    auto before_res = core::QueryFixedFileInfo<nt::FileCompressionInfo>(
+        fh.value->get(), nt::FileInfoClass::FileCompressionInformation);
+    ASSERT_NT_SUCCESS(before_res.status);
+    EXPECT_EQ(before_res.value->compression_format,
               static_cast<USHORT>(COMPRESSION_FORMAT_NONE));
-    EXPECT_EQ(before.compressed_file_size.QuadPart,
+    EXPECT_EQ(before_res.value->compressed_file_size.QuadPart,
               static_cast<LONGLONG>(kLogicalSize));
   }
 
@@ -1389,17 +1327,15 @@ TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
   ASSERT_WIN32_TRUE(::FlushFileBuffers(fh.value->get()));
 
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileCompressionInfo after{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &after, sizeof(after),
-        nt::FileInfoClass::FileCompressionInformation));
-    EXPECT_EQ(after.compression_format,
+    auto after_res = core::QueryFixedFileInfo<nt::FileCompressionInfo>(
+        fh.value->get(), nt::FileInfoClass::FileCompressionInformation);
+    ASSERT_NT_SUCCESS(after_res.status);
+    EXPECT_EQ(after_res.value->compression_format,
               static_cast<USHORT>(COMPRESSION_FORMAT_LZNT1));
-    EXPECT_GT(after.compressed_file_size.QuadPart, 0LL);
-    EXPECT_LT(after.compressed_file_size.QuadPart,
+    EXPECT_GT(after_res.value->compressed_file_size.QuadPart, 0LL);
+    EXPECT_LT(after_res.value->compressed_file_size.QuadPart,
               static_cast<LONGLONG>(kLogicalSize));
-    EXPECT_GT(after.compression_unit_shift, 0u);
+    EXPECT_GT(after_res.value->compression_unit_shift, 0u);
   }
 
   // Disable compression and confirm format returns to COMPRESSION_FORMAT_NONE.
@@ -1407,12 +1343,10 @@ TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
       core::SetCompressionState(fh.value->get(), COMPRESSION_FORMAT_NONE);
   ASSERT_WIN32_OK(clear_comp);
   {
-    nt::IoStatusBlock iosb{};
-    nt::FileCompressionInfo restored{};
-    ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &restored, sizeof(restored),
-        nt::FileInfoClass::FileCompressionInformation));
-    EXPECT_EQ(restored.compression_format,
+    auto restored_res = core::QueryFixedFileInfo<nt::FileCompressionInfo>(
+        fh.value->get(), nt::FileInfoClass::FileCompressionInformation);
+    ASSERT_NT_SUCCESS(restored_res.status);
+    EXPECT_EQ(restored_res.value->compression_format,
               static_cast<USHORT>(COMPRESSION_FORMAT_NONE));
   }
 }
@@ -1421,23 +1355,18 @@ TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
 // NtQueryVolumeInformationFile reports valid power-of-two logical and physical
 // sector sizes consistent with FileFsSizeInformation.
 TEST_F(InfoQueriesTest, NtQueryFileFsSectorSizeInformation) {
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
-
   auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
   ASSERT_WIN32_OK(dir_h);
 
-  nt::IoStatusBlock size_iosb{};
-  nt::FileFsSizeInfo fs_size{};
-  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &size_iosb, &fs_size, sizeof(fs_size),
-      nt::FsInfoClass::FileFsSizeInformation));
+  auto fs_size_res = core::QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_NT_SUCCESS(fs_size_res.status);
+  const nt::FileFsSizeInfo &fs_size = *fs_size_res.value;
 
-  nt::IoStatusBlock sec_iosb{};
-  nt::FileFsSectorSizeInfo sec{};
-  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &sec_iosb, &sec, sizeof(sec),
-      nt::FsInfoClass::FileFsSectorSizeInformation));
+  auto sec_res = core::QueryFixedVolumeInfo<nt::FileFsSectorSizeInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsSectorSizeInformation);
+  ASSERT_NT_SUCCESS(sec_res.status);
+  const nt::FileFsSectorSizeInfo &sec = *sec_res.value;
 
   EXPECT_GE(sec.logical_bytes_per_sector, 512u);
   EXPECT_EQ(sec.logical_bytes_per_sector & (sec.logical_bytes_per_sector - 1u),
@@ -1498,9 +1427,6 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsControlInformation) {
   REQUIRE_FS_CAPABILITY(FsCapability::kVolumeQuotas);
   REQUIRE_LOCAL_VOLUME();
 
-  const auto &ntdll = core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
-
   // FILE_LIST_DIRECTORY shares its bit with FILE_READ_DATA, which satisfies
   // the I/O manager's access requirement for querying this class.
   auto dir_h = core::CreateWin32File(
@@ -1509,16 +1435,16 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsControlInformation) {
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
   ASSERT_WIN32_OK(dir_h);
 
-  nt::IoStatusBlock iosb{};
-  FileFsControlInfo control{};
-  control.file_system_control_flags = 0xFFFFFFFFUL;
-  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &iosb, &control, static_cast<ULONG>(sizeof(control)),
-      nt::FsInfoClass::FileFsControlInformation));
-  EXPECT_EQ(iosb.information, sizeof(FileFsControlInfo));
-  EXPECT_EQ(control.file_system_control_flags & ~kFileVcValidMask, 0u)
+  FileFsControlInfo sentinel{};
+  sentinel.file_system_control_flags = 0xFFFFFFFFUL;
+  auto control_res = core::QueryFixedVolumeInfo<FileFsControlInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsControlInformation, sentinel);
+  ASSERT_NT_SUCCESS(control_res.status);
+  EXPECT_EQ(control_res.information, sizeof(FileFsControlInfo));
+  EXPECT_EQ(control_res.value->file_system_control_flags & ~kFileVcValidMask,
+            0u)
       << "Undefined FileSystemControlFlags bits: 0x" << std::hex
-      << control.file_system_control_flags;
+      << control_res.value->file_system_control_flags;
 }
 
 // Spec: FSCTL_READ_FILE_USN_DATA (NTFS change journal) returns a USN_RECORD_V2
