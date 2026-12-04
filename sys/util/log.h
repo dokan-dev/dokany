@@ -29,6 +29,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_DEBUG_LOCK 2
 #define DOKAN_DEBUG_OPLOCKS 4
 
+// Build-time override for the initial g_Debug mask.
+#ifndef DOKAN_INITIAL_DEBUG_MODE
+#define DOKAN_INITIAL_DEBUG_MODE DOKAN_DEBUG_DEFAULT
+#endif
+
 // Whether DbgPrint is enabled or not.
 extern ULONG g_Debug;
 
@@ -66,10 +71,15 @@ VOID IncrementVcbLogCacheCount();
 // Stringify variable name
 #define STR(x) #x
 
+// Build-time override for the KdPrintEx log prefix.
+#ifndef DOKAN_DRIVER_NAME_STR
+#define DOKAN_DRIVER_NAME_STR "dokan3"
+#endif
+
 // Main print function which should not be used directly.
-#define DDbgPrint(Format, ...)                                                 \
-  KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL, "[dokan3]" Format "\n",  \
-             __VA_ARGS__));
+#define DDbgPrint(Format, ...)                        \
+  KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL, \
+             "[" DOKAN_DRIVER_NAME_STR "]" Format "\n", __VA_ARGS__));
 
 #define DOKAN_PUSH_LOG(RequestContext, Format, ...)                          \
   {                                                                          \

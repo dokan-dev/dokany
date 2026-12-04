@@ -1148,8 +1148,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
         // even sure how to achieve it naturally. It can be triggered
         // artificially by adding an applicable deleted volume record under
         // HKLM\System\MountedDevices.
-        DokanLogError(&logger, 0,
-                      L"Warning: mount point creation is being forced.");
+        DokanLogInfo(&logger,
+                     L"Warning: mount point creation is being forced.");
         driverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
         DokanCreateMountPoint(dcb);
         if (!dcb->MountPointDetermined) {
