@@ -54,6 +54,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Validate `FILE_FS_LABEL_INFORMATION::VolumeLabelLength` against the
+  IRP input buffer bounds, `WCHAR` alignment, `MAXIMUM_VOLUME_LABEL_LENGTH`,
+  and embedded NUL characters in `DokanDispatchSetVolumeInformation`, free
+  `Dcb->VolumeLabel` on DCB teardown, and synchronize custom `VolumeLabel` /
+  `FILE_READ_ONLY_VOLUME` updates directly on the IRP output buffer (returning
+  `STATUS_BUFFER_OVERFLOW` on label truncation) in
+  `DokanCompleteQueryVolumeInformation` (#1381).
 - Kernel - Fix `PAGE_FAULT_IN_NONPAGED_AREA` (`0x50`) use-after-free in
   `DokanCompareFcb` when renaming a displaced FCB (`ReplacedByRename == TRUE`)
   and fix NULL dereference on `RtlInsertElementGenericTableAvl` allocation

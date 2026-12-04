@@ -254,49 +254,71 @@ VOID DokanCompleteQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext,
     return;
   }
 
-  // If this is an attribute request and the volume
-  // is write protected, ensure read-only flag is present
-  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
-          FileFsAttributeInformation &&
-      IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject)) {
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Adding FILE_READ_ONLY_VOLUME flag to attributes");
-    PFILE_FS_ATTRIBUTE_INFORMATION attrInfo =
-        (PFILE_FS_ATTRIBUTE_INFORMATION)EventInfo->Buffer;
-    attrInfo->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
-  }
-
   // copy the information from user-mode to specified buffer
   ASSERT(buffer != NULL);
 
-  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
-          FileFsVolumeInformation &&
-      RequestContext->Dcb->VolumeLabel != NULL) {
-    PFILE_FS_VOLUME_INFORMATION volumeInfo =
-        (PFILE_FS_VOLUME_INFORMATION)EventInfo->Buffer;
-
-    ULONG remainingLength = bufferLen;
-    remainingLength -= FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
-    ULONG bytesToCopy =
-        (ULONG)wcslen(RequestContext->Dcb->VolumeLabel) * sizeof(WCHAR);
-    if (remainingLength < bytesToCopy) {
-      bytesToCopy = remainingLength;
-    }
-
-    volumeInfo->VolumeLabelLength = bytesToCopy;
-    RtlCopyMemory(volumeInfo->VolumeLabel, RequestContext->Dcb->VolumeLabel,
-                  bytesToCopy);
-    remainingLength -= bytesToCopy;
-
-    EventInfo->BufferLength = bufferLen - remainingLength;
+  RtlZeroMemory(buffer, bufferLen);
+  if (EventInfo->BufferLength > 0) {
+    RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
   }
 
-  RtlZeroMemory(buffer, bufferLen);
-  RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
+  ULONG writtenLength = EventInfo->BufferLength;
+  NTSTATUS status = EventInfo->Status;
+  const BOOLEAN hasValidOutput = NT_SUCCESS(EventInfo->Status) ||
+                                 EventInfo->Status == STATUS_BUFFER_OVERFLOW;
+
+  // If this is an attribute request and the volume
+  // is write protected, ensure read-only flag is present
+  const ULONG attrHeaderSize =
+      FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName[0]);
+  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
+          FileFsAttributeInformation &&
+      IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject) &&
+      hasValidOutput && writtenLength >= attrHeaderSize) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Adding FILE_READ_ONLY_VOLUME flag to attributes");
+    PFILE_FS_ATTRIBUTE_INFORMATION attrInfo =
+        (PFILE_FS_ATTRIBUTE_INFORMATION)buffer;
+    attrInfo->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
+  }
+
+  const ULONG volumeHeaderSize =
+      FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
+  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
+          FileFsVolumeInformation &&
+      hasValidOutput && bufferLen >= volumeHeaderSize &&
+      writtenLength >= volumeHeaderSize) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&RequestContext->Dcb->Resource, TRUE);
+    if (RequestContext->Dcb->VolumeLabel != NULL) {
+      PFILE_FS_VOLUME_INFORMATION volumeInfo =
+          (PFILE_FS_VOLUME_INFORMATION)buffer;
+      ULONG remainingLength = bufferLen - volumeHeaderSize;
+      size_t labelBytes =
+          wcslen(RequestContext->Dcb->VolumeLabel) * sizeof(WCHAR);
+      ULONG bytesToCopy = (labelBytes > remainingLength)
+                              ? (remainingLength & ~(ULONG)(sizeof(WCHAR) - 1))
+                              : (ULONG)labelBytes;
+
+      if (remainingLength > 0) {
+        RtlZeroMemory(volumeInfo->VolumeLabel, remainingLength);
+      }
+      volumeInfo->VolumeLabelLength = bytesToCopy;
+      if (bytesToCopy > 0) {
+        RtlCopyMemory(volumeInfo->VolumeLabel, RequestContext->Dcb->VolumeLabel,
+                      bytesToCopy);
+      }
+      writtenLength = volumeHeaderSize + bytesToCopy;
+      status = (labelBytes > remainingLength) ? STATUS_BUFFER_OVERFLOW
+                                              : STATUS_SUCCESS;
+    }
+    ExReleaseResourceLite(&RequestContext->Dcb->Resource);
+    KeLeaveCriticalRegion();
+  }
 
   // the written length
-  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+  RequestContext->Irp->IoStatus.Information = writtenLength;
+  RequestContext->Irp->IoStatus.Status = status;
 }
 
 NTSTATUS
@@ -317,21 +339,45 @@ DokanDispatchSetVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
                      DokanGetFsInformationClassStr(fsInformationClass));
   switch (fsInformationClass) {
     case FileFsLabelInformation: {
-      if (sizeof(FILE_FS_LABEL_INFORMATION) >
-          RequestContext->IrpSp->Parameters.SetVolume.Length) {
+      const ULONG headerSize =
+          FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel);
+      const ULONG inputLength =
+          RequestContext->IrpSp->Parameters.SetVolume.Length;
+      if (buffer == NULL || inputLength < headerSize) {
         return STATUS_INVALID_PARAMETER;
       }
 
+      const ULONG maxLabelBytes = inputLength - headerSize;
       PFILE_FS_LABEL_INFORMATION Info = (PFILE_FS_LABEL_INFORMATION)buffer;
+      if (Info->VolumeLabelLength > maxLabelBytes ||
+          (Info->VolumeLabelLength % sizeof(WCHAR)) != 0) {
+        return STATUS_INVALID_PARAMETER;
+      }
+      if (Info->VolumeLabelLength > MAXIMUM_VOLUME_LABEL_LENGTH) {
+        return STATUS_INVALID_VOLUME_LABEL;
+      }
+
+      const ULONG labelChars = Info->VolumeLabelLength / sizeof(WCHAR);
+      for (ULONG i = 0; i < labelChars; ++i) {
+        if (Info->VolumeLabel[i] == L'\0') {
+          return STATUS_INVALID_VOLUME_LABEL;
+        }
+      }
+
       PWCHAR newVolumeLabel =
-          DokanAlloc(Info->VolumeLabelLength + sizeof(WCHAR));
+          DokanAllocZero((SIZE_T)Info->VolumeLabelLength + sizeof(WCHAR));
       if (newVolumeLabel == NULL) {
         DOKAN_LOG_FINE_IRP(RequestContext, "Can't allocate VolumeLabel");
         return STATUS_INSUFFICIENT_RESOURCES;
       }
 
-      RtlCopyMemory(newVolumeLabel, Info->VolumeLabel, Info->VolumeLabelLength);
-      newVolumeLabel[Info->VolumeLabelLength / sizeof(WCHAR)] = L'\0';
+      if (Info->VolumeLabelLength > 0) {
+        RtlCopyMemory(newVolumeLabel, Info->VolumeLabel,
+                      Info->VolumeLabelLength);
+      }
+
+      DOKAN_LOG_FINE_IRP(RequestContext, "Volume label changing to %ws",
+                         newVolumeLabel);
 
       KeEnterCriticalRegion();
       ExAcquireResourceExclusiveLite(&RequestContext->Dcb->Resource, TRUE);
@@ -341,9 +387,6 @@ DokanDispatchSetVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       RequestContext->Dcb->VolumeLabel = newVolumeLabel;
       ExReleaseResourceLite(&RequestContext->Dcb->Resource);
       KeLeaveCriticalRegion();
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Volume label changed to %ws",
-                         RequestContext->Dcb->VolumeLabel);
 
       return STATUS_SUCCESS;
     }
