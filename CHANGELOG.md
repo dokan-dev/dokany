@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix `PAGE_FAULT_IN_NONPAGED_AREA` (`0x50`) use-after-free in
+  `DokanCompareFcb` when renaming a displaced FCB (`ReplacedByRename == TRUE`),
+  fix NULL dereference on `RtlInsertElementGenericTableAvl` allocation failure
+  in `DokanRenameFcb`, and acquire `Vcb->Resource` RW for
+  `FileRenameInformationEx` in `DokanCompleteSetInformation` (#1381).
 - Library / Mirror - Validate `DOKAN_OPTIONS::SectorSize` and
   `AllocationUnitSize` independently, accept power-of-two allocation units up
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so

@@ -557,11 +557,12 @@ typedef struct _DokanFileControlBlock {
   // owned by the VCB and guarded by the VCB lock.
   BOOLEAN GarbageCollectionGracePeriodPassed;
 
-  // The Fcb was removed from the Avl table and is waiting to be deleted when
-  // all existing handles are being closed. This can happen when a file is
-  // renamed with the destination having an open handle. NTFS denies this action
-  // but due to a Dokan bug, this is actually possible. Until it is fixed, we
-  // reproduce the behavior prior to the Avl table.
+  // TRUE iff this FCB is detached from Vcb->FcbTable (either displaced by
+  // another FCB renamed onto its name while handles/sections remained open, or
+  // left outside the table because AVL node allocation failed during rename).
+  // Cleared back to FALSE if a subsequent DokanRenameFcb re-inserts the FCB;
+  // final close must not remove a detached FCB from Vcb->FcbTable. Guarded by
+  // the VCB lock.
   BOOLEAN ReplacedByRename;
 } DokanFCB, *PDokanFCB;
 
