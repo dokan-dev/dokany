@@ -328,19 +328,23 @@ Otherwise, STATUS_SHARING_VIOLATION is returned.
 // re-dispatched or queues it to get failed asynchronously by calling
 // DokanCompleteCreate in a safe context.
 VOID DokanRetryCreateAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
+  PIRP_ENTRY cancelEntry = (PIRP_ENTRY)Context;
+  ASSERT(cancelEntry != NULL);
+  PDEVICE_OBJECT deviceObject = cancelEntry->RequestContext.DeviceObject;
   REQUEST_CONTEXT requestContext;
-  NTSTATUS status =
-      DokanBuildRequestContext((PDEVICE_OBJECT)Context, Irp,
-                               /*IsTopLevelIrp=*/FALSE, &requestContext);
+  NTSTATUS status = DokanBuildRequestContext(
+      deviceObject, Irp, /*IsTopLevelIrp=*/FALSE, &requestContext);
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
                DokanGetNTSTATUSStr(status));
+    DokanFreeIrpEntry(cancelEntry);
     return;
   }
   if (NT_SUCCESS(Irp->IoStatus.Status)) {
-    DokanRegisterPendingRetryIrp(&requestContext);
+    DokanRegisterPendingRetryIrp(&requestContext, cancelEntry);
   } else {
-    DokanRegisterAsyncCreateFailure(&requestContext, Irp->IoStatus.Status);
+    DokanRegisterAsyncCreateFailure(&requestContext, cancelEntry,
+                                    Irp->IoStatus.Status);
   }
 }
 
@@ -1067,10 +1071,16 @@ Return Value:
                                 DOKAN_OPLOCK_DEBUG_EXPLICIT_BREAK_IN_CREATE);
           OplockDebugRecordProcess(fcb);
 
+          PIRP_ENTRY cancelEntry =
+              DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
+          if (cancelEntry == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            __leave;
+          }
+
           OplockBreakStatus = FsRtlOplockBreakH(
-              oplock, RequestContext->Irp, 0, RequestContext->DeviceObject,
-              DokanRetryCreateAfterOplockBreak,
-              DokanPrePostIrp);
+              oplock, RequestContext->Irp, 0, cancelEntry,
+              DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
 
           //
           //  If FsRtlOplockBreakH returned STATUS_PENDING,
@@ -1085,7 +1095,9 @@ Return Value:
             //  If FsRtlOplockBreakH returned an error
             //  we want to return that now.
             //
-          } else if (!NT_SUCCESS(OplockBreakStatus)) {
+          }
+          DokanFreeIrpEntry(cancelEntry);
+          if (!NT_SUCCESS(OplockBreakStatus)) {
             DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlOplockBreakH returned 0x%x %s",
                           OplockBreakStatus,
                           DokanGetNTSTATUSStr(OplockBreakStatus));
@@ -1173,9 +1185,16 @@ Return Value:
     //  to give the caller.
     //
     if (fcb->UncleanCount != 0) {
+      PIRP_ENTRY cancelEntry =
+          DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
+      if (cancelEntry == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        __leave;
+      }
+
       status = FsRtlCheckOplock(DokanGetFcbOplock(fcb), RequestContext->Irp,
-                           RequestContext->DeviceObject,
-                           DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+                                cancelEntry, DokanRetryCreateAfterOplockBreak,
+                                DokanPrePostIrp);
 
       //
       //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
@@ -1188,6 +1207,7 @@ Return Value:
                            fcb, fcb->OpenCount, fcb->UncleanCount);
         __leave;
       }
+      DokanFreeIrpEntry(cancelEntry);
     }
 
     //

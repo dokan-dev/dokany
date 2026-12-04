@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Kernel - Enforce symmetric global-vs-per-session mount collision checks in
+  `FindMountEntry` and ignore `DOKAN_EVENT_CURRENT_SESSION` for non-network
+  Mount Manager mounts (which are always globally visible) (#1381).
 - Kernel / Security - Restrict unmount requests (`FSCTL_EVENT_RELEASE` on both
   the global and volume disk devices, used by `DokanRemoveMountPoint`,
   `DokanUnmount`, and `dokanctl /u`) to kernel-mode callers, non-sandboxed
@@ -51,6 +54,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix IRP cancellation, oplock-retry, teardown, reply-bounds, and
+  mount-handoff races: defer `IoMarkIrpPending` until after `Irp->Cancel`
+  back-out under `ListLock`, defer `IRP_MJ_CREATE` and `IRP_MJ_CLEANUP`
+  cancellation cleanup to pre-allocated `PASSIVE_LEVEL` work items guarded by
+  `CancelWorkRundown`, execute local `DokanExecuteCleanup` on synchronous
+  `DokanDispatchCleanup` registration/OOM failure, pre-allocate oplock-retry
+  fallback cancel entries before `FsRtlOplockBreakH`/`FsRtlCheckOplock`,
+  synchronize `DokanCreateIrpCancelRoutine` with `ListLock`, pair batched
+  `EVENT_INFORMATION` replies per entry (`irpEntry->EventInfo`), free stashed
+  large-write `DRIVER_CONTEXT_EVENT` on synchronous registration and oplock
+  failures, validate reply sizes with `TryGetEventInfoSize` (restricting
+  fixed-size `STATUS_BUFFER_OVERFLOW` replies to `IRP_MJ_QUERY_SECURITY`), hold
+  `RemoveLock` across the `DokanEventStart` post-unlock `IoVerifyVolume`/Mount
+  Manager handoff and look up by immutable `DeviceName`, and harden
+  `MountPointListLock`, fail-closed `SessionId` resolution, and
+  `FindMountEntryByName` bounds checks (#1381).
 - Kernel - Avoid VMware App Volumes Agent mount-context deadlocks by rejecting
   pre-`IOCTL_EVENT_WAIT` opens of `\snapvol.cfg` with `STATUS_NO_SUCH_FILE`,
   avoid caching or dispatching volume driver logs during unmount or before
