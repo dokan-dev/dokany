@@ -202,7 +202,9 @@ Return Value:
 
   if (eventContext == NULL) {
     DokanFCBUnlock(fcb);
-    return STATUS_INSUFFICIENT_RESOURCES;
+    fileObject->Flags |= FO_CLEANUP_COMPLETE;
+    DokanExecuteCleanup(RequestContext);
+    return STATUS_SUCCESS;
   }
 
   fileObject->Flags |= FO_CLEANUP_COMPLETE;
@@ -218,8 +220,17 @@ Return Value:
 
   DokanFCBUnlock(fcb);
 
-  // register this IRP to pending IRP list
-  return DokanRegisterPendingIrp(RequestContext, eventContext);
+  // Register this IRP to the pending IRP list. If synchronous registration
+  // fails (e.g. unmount, cancellation, or OOM), tear down local handle state
+  // now so UncleanCount/PendingCleanupCount/ShareAccess never leak and
+  // IRP_MJ_CLEANUP still completes with STATUS_SUCCESS.
+  NTSTATUS registerStatus =
+      DokanRegisterPendingIrp(RequestContext, eventContext);
+  if (registerStatus != STATUS_PENDING) {
+    DokanExecuteCleanup(RequestContext);
+    return STATUS_SUCCESS;
+  }
+  return STATUS_PENDING;
 }
 
 VOID DokanCompleteCleanup(__in PREQUEST_CONTEXT RequestContext,

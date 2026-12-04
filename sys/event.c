@@ -29,26 +29,161 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #pragma alloc_text(PAGE, DokanOplockComplete)
 #endif
 
+VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry) {
+  if (IrpEntry->CancelWorkItem != NULL) {
+    IoFreeWorkItem(IrpEntry->CancelWorkItem);
+    IrpEntry->CancelWorkItem = NULL;
+  }
+  if (IrpEntry->CancelRundownAcquired) {
+    IrpEntry->CancelRundownAcquired = FALSE;
+    ExReleaseRundownProtection(
+        &IrpEntry->RequestContext.Dcb->CancelWorkRundown);
+  }
+  ExFreeToLookasideListEx(&DokanIrpEntryLookasideList, IrpEntry);
+}
+
+// Completes a canceled or failed IRP_MJ_CREATE at PASSIVE_LEVEL without holding
+// any FCB/VCB locks. Owns both IoWorkItem and irpEntry (whose DokanFreeIrpEntry
+// releases CancelWorkRundown after completion).
+static IO_WORKITEM_ROUTINE_EX DokanCancelCreateIrpWorkItem;
+static VOID DokanCancelCreateIrpWorkItem(_In_ PVOID IoObject,
+                                         _In_opt_ PVOID Context,
+                                         _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
+  ASSERT(irpEntry != NULL);
+  IoFreeWorkItem(IoWorkItem);
+  // DokanCancelCreateIrp enters and exits the file system critical region
+  // internally.
+  DokanCancelCreateIrp(&irpEntry->RequestContext, irpEntry->AsyncStatus);
+  DokanFreeIrpEntry(irpEntry);
+}
+
+// Executes DokanExecuteCleanup and completes a canceled IRP_MJ_CLEANUP on a
+// PASSIVE_LEVEL system worker thread rather than on an arbitrary IoCancelIrp
+// caller context. Owns both IoWorkItem and irpEntry.
+static IO_WORKITEM_ROUTINE_EX DokanCancelCleanupIrpWorkItem;
+static VOID DokanCancelCleanupIrpWorkItem(_In_ PVOID IoObject,
+                                          _In_opt_ PVOID Context,
+                                          _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
+  ASSERT(irpEntry != NULL);
+  IoFreeWorkItem(IoWorkItem);
+  DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
+  DokanFreeIrpEntry(irpEntry);
+}
+
+PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject) {
+  PIRP_ENTRY irpEntry = DokanAllocateIrpEntry();
+  if (irpEntry == NULL) {
+    return NULL;
+  }
+  RtlZeroMemory(irpEntry, sizeof(IRP_ENTRY));
+  InitializeListHead(&irpEntry->ListEntry);
+  irpEntry->RequestContext.DeviceObject = DeviceObject;
+  irpEntry->CancelWorkItem = IoAllocateWorkItem(DeviceObject);
+  if (irpEntry->CancelWorkItem == NULL) {
+    DokanFreeIrpEntry(irpEntry);
+    return NULL;
+  }
+  return irpEntry;
+}
+
+VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
+  PVOID writeEventContext =
+      Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
+  if (writeEventContext != NULL) {
+    DokanFreeEventContext(writeEventContext);
+    Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+  }
+}
+
+// Defers DokanCancelCreateIrp to a PASSIVE_LEVEL system worker thread using
+// the pre-allocated CancelEntry (zero failure-time allocations). Always takes
+// ownership of CancelEntry. If CancelWorkRundown has already finished during
+// volume teardown, still queues the work item with CancelRundownAcquired=FALSE
+// and STATUS_NO_SUCH_DEVICE so CCB/FCB/ShareAccess cleanup always runs while
+// IoQueueWorkItemEx and the pending IRP keep VolumeDeviceObject alive until
+// DeleteDeviceDelayed deletes it.
+static VOID DokanQueueAsyncCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
+                                           __in PIRP_ENTRY CancelEntry,
+                                           __in NTSTATUS Status) {
+  ASSERT(CancelEntry != NULL);
+  if (RequestContext->IrpSp->MajorFunction != IRP_MJ_CREATE ||
+      RequestContext->IrpSp->FileObject == NULL ||
+      RequestContext->IrpSp->FileObject->FsContext2 == NULL) {
+    DokanFreeIrpEntry(CancelEntry);
+    RequestContext->Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(RequestContext->Irp, Status);
+    return;
+  }
+
+  NTSTATUS cancelStatus = Status;
+  if (RequestContext->Dcb != NULL) {
+    if (ExAcquireRundownProtection(&RequestContext->Dcb->CancelWorkRundown)) {
+      CancelEntry->CancelRundownAcquired = TRUE;
+    } else {
+      cancelStatus = STATUS_NO_SUCH_DEVICE;
+    }
+  }
+
+  PIO_WORKITEM workItem = CancelEntry->CancelWorkItem;
+  CancelEntry->CancelWorkItem = NULL;
+  ASSERT(workItem != NULL);
+  CancelEntry->RequestContext = *RequestContext;
+  CancelEntry->AsyncStatus = cancelStatus;
+  IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem, DelayedWorkQueue,
+                    CancelEntry);
+}
+
 VOID DokanCreateIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
                                  _Inout_ _IRQL_uses_cancel_ PIRP Irp) {
   // Cancellation of a Create is handled like a timeout. The whole effect of
-  // this routine is just to set the IRP entry's tick count so as to trigger a
-  // timeout, and then force the timeout thread to wake up. This simplifies the
-  // complex cleanup that needs to be done and can't be done on the unknown
-  // context where the cancel routine runs. For other types of IRPs, the cancel
-  // routine actually does cancelation/cleanup.
+  // this routine is normally to set the IRP entry's tick count so as to trigger
+  // a timeout, and then force the timeout thread to wake up. This simplifies
+  // the complex cleanup that needs to be done and can't be done on the unknown
+  // context where the cancel routine runs. Synchronize with IrpList->ListLock
+  // so DokanCompleteIrp / MoveIrpList cannot observe IoSetCancelRoutine == NULL
+  // with ForcedCanceled == FALSE and orphan the entry.
   IoReleaseCancelSpinLock(Irp->CancelIrql);
   PIRP_ENTRY irpEntry =
       Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY];
-  if (irpEntry != NULL) {
-    Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
-    InterlockedAnd64(&irpEntry->TickCount.QuadPart, 0);
-    irpEntry->AsyncStatus = STATUS_CANCELLED;
-    irpEntry->RequestContext.ForcedCanceled = TRUE;
-    PDokanVCB vcb = DeviceObject->DeviceExtension;
-    PDokanDCB dcb = vcb->Dcb;
-    KeSetEvent(&dcb->ForceTimeoutEvent, 0, FALSE);
+  if (irpEntry == NULL) {
+    return;
   }
+
+  PKSPIN_LOCK lock = &irpEntry->IrpList->ListLock;
+  KIRQL oldIrql;
+  ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+  KeAcquireSpinLock(lock, &oldIrql);
+
+  PDokanVCB vcb = DeviceObject->DeviceExtension;
+  PDokanDCB dcb = vcb->Dcb;
+  Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+  Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+
+  if (irpEntry->CancelRoutineFreeMemory) {
+    // DokanCompleteIrp, MoveIrpList, or ReleaseTimeoutPendingIrp already
+    // unlinked irpEntry and transferred ownership to this cancel routine.
+    // Always defer to the pre-allocated CancelWorkItem so DokanCancelCreateIrp
+    // never runs on an arbitrary IoCancelIrp caller context (which may hold
+    // filter locks or a guarded region even at PASSIVE_LEVEL).
+    PIO_WORKITEM workItem = irpEntry->CancelWorkItem;
+    irpEntry->CancelWorkItem = NULL;
+    irpEntry->AsyncStatus = STATUS_CANCELLED;
+    KeReleaseSpinLock(lock, oldIrql);
+    ASSERT(workItem != NULL);
+    IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem, DelayedWorkQueue,
+                      irpEntry);
+    return;
+  }
+
+  InterlockedAnd64(&irpEntry->TickCount.QuadPart, 0);
+  irpEntry->AsyncStatus = STATUS_CANCELLED;
+  irpEntry->RequestContext.ForcedCanceled = TRUE;
+  KeSetEvent(&dcb->ForceTimeoutEvent, 0, FALSE);
+  KeReleaseSpinLock(lock, oldIrql);
 }
 
 // Only used for non-Create IRPs.
@@ -56,10 +191,9 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
                            _Inout_ _IRQL_uses_cancel_ PIRP Irp) {
   KIRQL oldIrql;
   PIRP_ENTRY irpEntry;
-  ULONG serialNumber = 0;
+  PIRP_ENTRY cleanupIrpEntry = NULL;
   REQUEST_CONTEXT requestContext;
   NTSTATUS status;
-  BOOLEAN needExecuteCleanup = FALSE;
 
   // Release the cancel spinlock
   IoReleaseCancelSpinLock(Irp->CancelIrql);
@@ -83,8 +217,6 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
 
     DOKAN_LOG_FINE_IRP((&requestContext), "Start cancel");
 
-    serialNumber = irpEntry->SerialNumber;
-
     RemoveEntryList(&irpEntry->ListEntry);
     InitializeListHead(&irpEntry->ListEntry);
 
@@ -94,48 +226,44 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
                                         requestContext.IrpSp->MinorFunction),
                requestContext.IrpSp->FileObject);
 
-    // If Write is canceld before completion and buffer that saves writing
-    // content is not freed, free it here
-    if (requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      PVOID eventContext =
-          Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
-      if (eventContext != NULL) {
-        DokanFreeEventContext(eventContext);
-      }
-      Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
-    } else if (requestContext.IrpSp->MajorFunction == IRP_MJ_CLEANUP) {
-      // Cannot call DokanExecuteCleanup here because it requires PASSIVE_LEVEL
-      // (it acquires ERESOURCE locks). Mark for execution after spinlock release.
-      needExecuteCleanup = TRUE;
-    }
-
     if (IsListEmpty(&irpEntry->IrpList->ListHead)) {
       KeClearEvent(&irpEntry->IrpList->NotEmpty);
     }
 
-    irpEntry->RequestContext.Irp = NULL;
+    Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
 
-    if (irpEntry->CancelRoutineFreeMemory == FALSE) {
-      InitializeListHead(&irpEntry->ListEntry);
+    // If Write is canceled before completion and buffer that saves writing
+    // content is not freed, free it here
+    if (requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) {
+      DokanFreePendingWriteEventContext(Irp);
+      DokanFreeIrpEntry(irpEntry);
+      irpEntry = NULL;
+    } else if (requestContext.IrpSp->MajorFunction == IRP_MJ_CLEANUP) {
+      // Cannot call DokanExecuteCleanup under spinlock or on an arbitrary
+      // IoCancelIrp caller context (which may be > PASSIVE_LEVEL or hold
+      // filter locks / a guarded region). Keep irpEntry alive for the
+      // pre-allocated CancelWorkItem.
+      cleanupIrpEntry = irpEntry;
     } else {
       DokanFreeIrpEntry(irpEntry);
       irpEntry = NULL;
     }
 
-    Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
-
     KeReleaseSpinLock(lock, oldIrql);
     DOKAN_LOG_FINE_IRP((&requestContext), "Canceled");
 
-    // Execute cleanup at PASSIVE_LEVEL after releasing spinlock
-    if (needExecuteCleanup) {
-      DokanExecuteCleanup(&requestContext);
+    if (cleanupIrpEntry != NULL) {
+      PIO_WORKITEM workItem = cleanupIrpEntry->CancelWorkItem;
+      cleanupIrpEntry->CancelWorkItem = NULL;
+      ASSERT(workItem != NULL);
+      IoQueueWorkItemEx(workItem, DokanCancelCleanupIrpWorkItem,
+                        DelayedWorkQueue, cleanupIrpEntry);
+      return;
     }
   }
 
   Irp->IoStatus.Information = 0;
-  DokanCompleteIrpRequest(Irp, needExecuteCleanup ? STATUS_SUCCESS
-                                                  : STATUS_CANCELLED);
+  DokanCompleteIrpRequest(Irp, STATUS_CANCELLED);
 }
 
 VOID DokanOplockComplete(IN PVOID Context, IN PIRP Irp)
@@ -178,8 +306,18 @@ None.
   //  Check on the return value in the Irp.
   //
   if (Irp->IoStatus.Status == STATUS_SUCCESS) {
-    DokanRegisterPendingIrp(&requestContext, (PEVENT_CONTEXT)Context);
+    status = DokanRegisterPendingIrp(&requestContext, (PEVENT_CONTEXT)Context);
+    if (status != STATUS_PENDING) {
+      Irp->IoStatus.Information = 0;
+      DokanCompleteIrpRequest(Irp, status);
+    }
   } else {
+    if (Context != NULL) {
+      DokanFreeEventContext((PEVENT_CONTEXT)Context);
+    }
+    if (requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) {
+      DokanFreePendingWriteEventContext(Irp);
+    }
     Irp->IoStatus.Information = 0;
     DokanCompleteIrpRequest(Irp, Irp->IoStatus.Status);
   }
@@ -232,6 +370,21 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
   irpEntry->IrpList = IrpList;
   irpEntry->AsyncStatus = CurrentStatus;
 
+  if (RequestContext->Dcb != NULL &&
+      (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE ||
+       RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP)) {
+    irpEntry->CancelWorkItem = IoAllocateWorkItem(RequestContext->DeviceObject);
+    if (irpEntry->CancelWorkItem == NULL) {
+      DokanFreeIrpEntry(irpEntry);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!ExAcquireRundownProtection(&RequestContext->Dcb->CancelWorkRundown)) {
+      DokanFreeIrpEntry(irpEntry);
+      return STATUS_NO_SUCH_DEVICE;
+    }
+    irpEntry->CancelRundownAcquired = TRUE;
+  }
+
   // Update the irp timeout for the entry
   if (RequestContext->Vcb) {
     ExAcquireResourceExclusiveLite(&RequestContext->Dcb->Resource, TRUE);
@@ -261,10 +414,9 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
     irpEntry->SerialNumber = EventContext->SerialNumber;
   }
 
-  // WDM Best Practice: Initialize IRP state and link structures BEFORE setting the
-  // cancel routine, to ensure that if the cancel routine fires immediately, it has
-  // valid pointers to work with (e.g., irpEntry).
-  IoMarkIrpPending(RequestContext->Irp);
+  // WDM Best Practice: Initialize IRP state and link structures BEFORE setting
+  // the cancel routine, to ensure that if the cancel routine fires immediately,
+  // it has valid pointers to work with (e.g., irpEntry).
   irpEntry->CancelRoutineFreeMemory = FALSE;
   RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] =
       irpEntry;
@@ -275,7 +427,9 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
     IoSetCancelRoutine(RequestContext->Irp, DokanIrpCancelRoutine);
   }
 
-  // If the IRP was canceled just before or during our setup, try to back out.
+  // If the IRP was canceled just before or during our setup, try to back out
+  // before calling IoMarkIrpPending so returning STATUS_CANCELLED never leaves
+  // SL_PENDING_RETURNED set (which triggers Driver Verifier 0xC9).
   if (RequestContext->Irp->Cancel) {
     if (IoSetCancelRoutine(RequestContext->Irp, NULL) != NULL) {
       // We successfully unregistered the cancel routine before the OS fired it.
@@ -286,11 +440,12 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
       return STATUS_CANCELLED;
     }
     // If IoSetCancelRoutine returned NULL here, the OS has already taken the
-    // cancel routine. We MUST continue and insert the entry into the list.
-    // The cancel routine (which might be blocking on IrpList->ListLock right now)
-    // will safely remove it and complete the IRP once we release the lock.
+    // cancel routine. Because we still hold IrpList->ListLock, the cancel
+    // routine blocks on ListLock until we mark the IRP pending, insert it, and
+    // release the lock.
   }
 
+  IoMarkIrpPending(RequestContext->Irp);
   InsertTailList(&IrpList->ListHead, &irpEntry->ListEntry);
 
   if (IrpList->EventEnabled) {
@@ -339,14 +494,19 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                            EventContext);
   } else {
     DokanFreeEventContext(EventContext);
+    if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
+      DokanFreePendingWriteEventContext(RequestContext->Irp);
+    }
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Pending Registration: %s", DokanGetNTSTATUSStr(status));
   return status;
 }
 
-VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext) {
+VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
+                                  __in PIRP_ENTRY FallbackCancelEntry) {
   if (!RequestContext->Vcb) {
+    DokanFreeIrpEntry(FallbackCancelEntry);
     return;
   }
   if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE) {
@@ -358,21 +518,32 @@ VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext) {
     DokanCCBFlagsSetBit(ccb, DOKAN_RETRY_CREATE);
     OplockDebugRecordFlag(ccb->Fcb, DOKAN_OPLOCK_DEBUG_CREATE_RETRY_QUEUED);
   }
-  RegisterPendingIrpMain(RequestContext, /*EventContext=*/NULL,
-                         &RequestContext->Dcb->PendingRetryIrp,
-                         /*CheckMount=*/TRUE,
-                         /*CurrentStatus=*/STATUS_SUCCESS);
+  NTSTATUS status = RegisterPendingIrpMain(
+      RequestContext, /*EventContext=*/NULL,
+      &RequestContext->Dcb->PendingRetryIrp, /*CheckMount=*/TRUE,
+      /*CurrentStatus=*/STATUS_SUCCESS);
+  if (status == STATUS_PENDING) {
+    DokanFreeIrpEntry(FallbackCancelEntry);
+  } else {
+    // Never invoke DokanCancelCreateIrp inline here: our caller
+    // DokanRetryCreateAfterOplockBreak runs under FsRtl oplock completion with
+    // FCB locks held (or at elevated IRQL). Reuse FallbackCancelEntry so no
+    // failure-time allocation is needed.
+    DokanQueueAsyncCancelCreateIrp(RequestContext, FallbackCancelEntry, status);
+  }
 }
 
 VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
+                                     __in PIRP_ENTRY CancelEntry,
                                      __in NTSTATUS Status) {
   if (!RequestContext->Vcb) {
+    DokanFreeIrpEntry(CancelEntry);
     return;
   }
-  RegisterPendingIrpMain(RequestContext, /*EventContext=*/NULL,
-                         &RequestContext->Dcb->PendingIrp,
-                         /*CheckMount=*/TRUE, /*CurrentStatus=*/Status);
-  KeSetEvent(&RequestContext->Dcb->ForceTimeoutEvent, 0, FALSE);
+  // Always defer DokanCancelCreateIrp to a PASSIVE_LEVEL system worker thread:
+  // DokanRetryCreateAfterOplockBreak may run with FCB locks held or at
+  // DISPATCH_LEVEL when an oplock-queued Create IRP is canceled.
+  DokanQueueAsyncCancelCreateIrp(RequestContext, CancelEntry, Status);
 }
 
 void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
@@ -433,22 +604,29 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
                    irpEntry->RequestContext.Irp->IoStatus.Status);
 }
 
-ULONG
-GetEventInfoSize(__in ULONG MajorFunction, __in PEVENT_INFORMATION EventInfo) {
+static BOOLEAN TryGetEventInfoSize(__in ULONG MajorFunction,
+                                   __in PEVENT_INFORMATION EventInfo,
+                                   __out PULONG EventInfoSize) {
   if (MajorFunction == IRP_MJ_WRITE) {
     // For writes only, the reply is a fixed size and the BufferLength inside it
     // is the "bytes written" value as opposed to the reply size.
-    return sizeof(EVENT_INFORMATION);
+    *EventInfoSize = sizeof(EVENT_INFORMATION);
+    return TRUE;
   }
-  if (EventInfo->Status == STATUS_BUFFER_OVERFLOW) {
-    // For buffer overflow replies, the BufferLength is the needed length and
-    // not the used length. The caller needs to take precautions in case the
-    // used length is a value not specified in the struct.
-    return sizeof(EVENT_INFORMATION);
+  if (MajorFunction == IRP_MJ_QUERY_SECURITY &&
+      EventInfo->Status == STATUS_BUFFER_OVERFLOW) {
+    // For QuerySecurity buffer-overflow replies, BufferLength reports the
+    // required descriptor size rather than payload bytes in Buffer.
+    *EventInfoSize = sizeof(EVENT_INFORMATION);
+    return TRUE;
   }
-  return max((ULONG)sizeof(EVENT_INFORMATION),
-             FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]) +
-                 (ULONG)EventInfo->BufferLength);
+  const ULONG headerSize = FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]);
+  if (EventInfo->BufferLength > MAXULONG - headerSize) {
+    return FALSE;
+  }
+  *EventInfoSize = max((ULONG)sizeof(EVENT_INFORMATION),
+                       headerSize + EventInfo->BufferLength);
+  return TRUE;
 }
 
 // When user-mode file system application returns EventInformation,
@@ -510,6 +688,15 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     if (irpEntry->SerialNumber != eventInfo->SerialNumber) {
       continue;
     }
+    if (!TryGetEventInfoSize(irpEntry->RequestContext.IrpSp->MajorFunction,
+                             eventInfo, &eventInfoSize) ||
+        eventInfoSize > bufferLength - offset) {
+      result = DokanLogError(
+          &logger, STATUS_INVALID_PARAMETER,
+          L"Full EVENT_INFORMATION size too large for passed-in buffer.");
+      badUsageByCaller = TRUE;
+      break;
+    }
     RemoveEntryList(thisEntry);
     if (irpEntry->RequestContext.Irp == NULL) {
       // This IRP is already canceled; just discard it.
@@ -535,20 +722,10 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
       // Clear it to prevent to be completed by CancelRoutine twice
       irpEntry->RequestContext.Irp->Tail.Overlay
           .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+      irpEntry->EventInfo = eventInfo;
       InsertTailList(&completeList, thisEntry);
     }
-    offset += GetEventInfoSize(irpEntry->RequestContext.IrpSp->MajorFunction,
-                               eventInfo);
-    // Everything through offset - 1 must be readable by the completion function
-    // that receives the EVENT_INFORMATION object.
-    if (offset > bufferLength) {
-      result = DokanLogError(
-          &logger,
-          STATUS_INVALID_PARAMETER,
-          L"Full EVENT_INFORMATION size too large for passed-in buffer.");
-      badUsageByCaller = TRUE;
-      break;
-    }
+    offset += eventInfoSize;
     // Batching is currently not allowed for buffer overflow replies, and the
     // checks below don't work for them. Essentially, if user mode populated a
     // partial object, it has no way of indicating the real size of that
@@ -575,7 +752,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     }
     // Don't loop if the next thing in the batch is a fragment of an
     // EVENT_INFORMATION object.
-    if (offset + sizeof(EVENT_INFORMATION) > bufferLength) {
+    if (bufferLength - offset < sizeof(EVENT_INFORMATION)) {
       DokanLogInfo(&logger, L"Wrong input buffer length.");
       badUsageByCaller = TRUE;
       break;
@@ -588,6 +765,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   // call DokanCancelCreateIrp, but we removed these entries from the list so
   // the timeout thread cannot find them. Discard the user-mode reply and
   // cancel each such IRP with STATUS_CANCELLED.
+  BOOLEAN hadForceCanceled = !IsListEmpty(&forceCancelList);
   while (!IsListEmpty(&forceCancelList)) {
     listHead = RemoveHeadList(&forceCancelList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
@@ -595,9 +773,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     DokanFreeIrpEntry(irpEntry);
   }
 
-  offset = 0;
-  eventInfo = NULL;
-  if (IsListEmpty(&completeList)) {
+  if (IsListEmpty(&completeList) && !hadForceCanceled) {
     DokanLogInfo(&logger, L"Warning: no matching IRPs found for reply.");
   }
   while (!IsListEmpty(&completeList)) {
@@ -608,18 +784,11 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
       // These IRPs were already removed from PendingIrp with their cancel
       // routines cleared; ReleasePendingIrp cannot see them, so unwind and
       // complete every entry in completeList before returning.
-      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
+      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
       result = STATUS_NO_SUCH_DEVICE;
-    } else if (offset >= bufferLength) {
-      DokanLogInfo(&logger, L"Unexpected end of event info list.");
-      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
     } else {
-      eventInfo = (PEVENT_INFORMATION)(buffer + offset);
-      eventInfoSize = GetEventInfoSize(
-          irpEntry->RequestContext.IrpSp->MajorFunction,
-                                       eventInfo);
-      DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry, eventInfo);
-      offset += eventInfoSize;
+      DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                              irpEntry->EventInfo);
     }
     DokanFreeIrpEntry(irpEntry);
     irpEntry = NULL;
@@ -799,7 +968,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN useMountManager = FALSE;
   BOOLEAN mountGlobally = TRUE;
   BOOLEAN fileLockUserMode = FALSE;
-  ULONG sessionId = (ULONG)-1;
+  ULONG sessionId = DOKAN_GLOBAL_SESSION_ID;
   PSECURITY_DESCRIPTOR volumeSecurityDescriptor = NULL;
   BOOLEAN startFailure = FALSE;
   BOOLEAN isMountPointDriveLetter = FALSE;
@@ -895,9 +1064,28 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   if (eventStart->Flags & DOKAN_EVENT_CURRENT_SESSION) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Mounting on current session only");
-    mountGlobally = FALSE;
-    sessionId = GetCurrentSessionId(RequestContext);
+    if (useMountManager && deviceType != FILE_DEVICE_NETWORK_FILE_SYSTEM) {
+      // Mount Manager drive letters and directory reparse points are always
+      // globally visible, so keep SessionId as DOKAN_GLOBAL_SESSION_ID to
+      // avoid mislabeling a global mount as per-session.
+      DokanLogInfo(&logger,
+                   L"Ignoring DOKAN_EVENT_CURRENT_SESSION because Mount "
+                   L"Manager mounts are always global.");
+    } else {
+      ULONG callerSessionId = GetCurrentSessionId(RequestContext);
+      if (callerSessionId == DOKAN_GLOBAL_SESSION_ID) {
+        driverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
+        driverInfo->Status = DOKAN_START_FAILED;
+        RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
+        RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
+        DokanFree(eventStart);
+        DokanFree(baseGuidString);
+        return STATUS_SUCCESS;
+      }
+      DOKAN_LOG_FINE_IRP(RequestContext, "Mounting on current session only");
+      mountGlobally = FALSE;
+      sessionId = callerSessionId;
+    }
   }
 
   if (eventStart->Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
@@ -954,6 +1142,19 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_SUCCESS;
   }
 
+  // Snapshot and pin oldDevice now, then release foundPrevEntry->Resource
+  // before GUID/device creation so a concurrent RemoveMountEntry cannot stall
+  // MountPointListLock waiting on foundPrevEntry->Resource.
+  PDEVICE_OBJECT oldDevice = NULL;
+  PDokanDCB oldDcb = NULL;
+  if (foundPrevEntry != NULL) {
+    oldDevice = foundPrevEntry->MountControl.DiskDeviceObject;
+    oldDcb = foundPrevEntry->MountControl.Dcb;
+    ObReferenceObject(oldDevice);
+    ExReleaseResourceLite(&foundPrevEntry->Resource);
+    foundPrevEntry = NULL;
+  }
+
   baseGuid.Data2 =
       (USHORT)(RequestContext->DokanGlobal->MountId & 0xFFFF) ^ baseGuid.Data2;
   baseGuid.Data3 =
@@ -961,8 +1162,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   status = RtlStringFromGUID(&baseGuid, &unicodeGuid);
   if (!NT_SUCCESS(status)) {
-    if (foundPrevEntry) {
-      ExReleaseResourceLite(&foundPrevEntry->Resource);
+    if (oldDevice != NULL) {
+      ObDereferenceObject(oldDevice);
     }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
@@ -992,8 +1193,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       mountGlobally, useMountManager, &dokanControl);
 
   if (!NT_SUCCESS(status)) {
-    if (foundPrevEntry) {
-      ExReleaseResourceLite(&foundPrevEntry->Resource);
+    if (oldDevice != NULL) {
+      ObDereferenceObject(oldDevice);
     }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
@@ -1022,10 +1223,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // various explicit mount manager IOCTLs that dokan historically issues, we
   // need a stricter flag to avoid clobbering dokan drives than to avoid
   // clobbering real ones.
-  if (foundPrevEntry != NULL) {
-    PDEVICE_OBJECT oldDevice = foundPrevEntry->MountControl.DiskDeviceObject;
-    PDokanDCB oldDcb = foundPrevEntry->MountControl.Dcb;
-    ExReleaseResourceLite(&foundPrevEntry->Resource);
+  if (oldDevice != NULL) {
     if (MaybeUnmountOldDrive(RequestContext, &logger,
                              RequestContext->DokanGlobal, oldDevice, oldDcb,
                              &dokanControl)) {
@@ -1034,6 +1232,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       driverInfo->Flags |= DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED;
       dcb->ForceDriveLetterAutoAssignment = TRUE;
     }
+    ObDereferenceObject(oldDevice);
   } else if (eventStart->Flags & DOKAN_EVENT_DRIVE_LETTER_IN_USE) {
     // The drive letter is perceived as being in use in user mode, and this
     // driver doesn't own it. In this case we explicitly ask not to use it.
@@ -1118,14 +1317,102 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   DokanStartEventNotificationThread(dcb);
 
+  // Pin diskDeviceObject (preventing pool deallocation) and acquire
+  // dcb->RemoveLock (blocking any concurrent DokanEventRelease before
+  // DokanDeleteDeviceObject -> DeleteDeviceDelayed -> FreeDcbNames) across the
+  // post-unlock Mount Manager and directory reparse handoff.
+  PDEVICE_OBJECT diskDeviceObject = dcb->DeviceObject;
+  ObReferenceObject(diskDeviceObject);
+  NTSTATUS removeLockStatus =
+      IoAcquireRemoveLock(&dcb->RemoveLock, RequestContext);
+  ASSERT(NT_SUCCESS(removeLockStatus));
+
   ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
   KeLeaveCriticalRegion();
 
-  IoVerifyVolume(dcb->DeviceObject, FALSE);
+  IoVerifyVolume(diskDeviceObject, FALSE);
 
-  PMOUNT_ENTRY mountEntry =
-      FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
-                     /*ExclusiveLock=*/FALSE);
+  BOOLEAN unmountPending = !NT_SUCCESS(removeLockStatus);
+  if (NT_SUCCESS(removeLockStatus)) {
+    unmountPending = IsUnmountPending(diskDeviceObject);
+    if (useMountManager && !unmountPending) {
+      // Run forced drive-letter creation and directory reparse setup before
+      // acquiring mountEntry->Resource so re-entrant
+      // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
+      // mountEntry->Resource exclusively.
+      if (isMountPointDriveLetter) {
+        if (!dcb->MountPointDetermined) {
+          // Getting into this block is considered very rare, and we are not
+          // even sure how to achieve it naturally. It can be triggered
+          // artificially by adding an applicable deleted volume record under
+          // HKLM\System\MountedDevices.
+          DokanLogError(&logger, 0,
+                        L"Warning: mount point creation is being forced.");
+          driverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
+          DokanCreateMountPoint(dcb);
+          if (!dcb->MountPointDetermined) {
+            // This is not believed to be possible. We have historical evidence
+            // that DokanCreateMountPoint always works, but we don't have proof
+            // that it always updates MountPointDetermined synchronously, so we
+            // still report success in this case.
+            DokanLogError(&logger, 0,
+                          L"Mount point was still not assigned after forcing.");
+            driverInfo->Status = DOKAN_START_FAILED;
+            driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+          }
+        }
+      } else if (dcb->PersistentSymbolicLinkName) {
+        // Set our existing directory path as reparse point.
+        // It needs to be done outside IoVerifyVolume/DokanMountVolume as the
+        // MountManager will also call IoVerifyVolume on the device which will
+        // lead on a deadlock while trying to acquire the MountManager
+        // database.
+        ULONG setReparseInputlength = 0;
+        PCHAR setReparseInput = CreateSetReparsePointRequest(
+            RequestContext, dcb->PersistentSymbolicLinkName,
+            &setReparseInputlength);
+        if (setReparseInput) {
+          status = SendDirectoryFsctl(RequestContext, dcb->MountPoint,
+                                      FSCTL_SET_REPARSE_POINT, setReparseInput,
+                                      setReparseInputlength);
+          DokanFree(setReparseInput);
+          if (NT_SUCCESS(status)) {
+            // Inform MountManager of the new mount point.
+            NotifyDirectoryMountPointCreated(dcb);
+          } else {
+            DokanLogError(&logger, status,
+                          L"Failed to set reparse point on MountPoint \"%wZ\"",
+                          dcb->MountPoint);
+            driverInfo->Status = DOKAN_START_FAILED;
+            driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
+                                 DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+          }
+        }
+      }
+    }
+    unmountPending = unmountPending || IsUnmountPending(diskDeviceObject);
+    // Release RemoveLock before FindMountEntry and before any error-path
+    // DokanEventRelease (which calls IoReleaseRemoveLockAndWait).
+    IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext);
+  }
+  ObDereferenceObject(diskDeviceObject);
+
+  if (unmountPending) {
+    DokanFree(eventStart);
+    DokanFree(baseGuidString);
+    return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
+                         L"The device is unmounting before DokanEventStart "
+                         L"completed.");
+  }
+
+  // Look up by immutable stack-local DeviceName (clearing MountPoint in-place
+  // to reuse dokanControl without a second stack copy): Mount Manager may have
+  // auto-assigned a different drive letter during IoVerifyVolume, and avoiding
+  // FindMountEntryByName avoids both a fallible pool allocation and touching
+  // dcb after RemoveLock release.
+  dokanControl.MountPoint[0] = L'\0';
+  PMOUNT_ENTRY mountEntry = FindMountEntry(
+      RequestContext->DokanGlobal, &dokanControl, /*ExclusiveLock=*/FALSE);
   if (!mountEntry) {
     // The device was removed right after being mounted and before we finish.
     DokanFree(eventStart);
@@ -1135,73 +1422,32 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
                          L"IoVerifyVolume. The device must have been removed.");
   }
 
-  if (useMountManager) {
+  if (useMountManager && isMountPointDriveLetter) {
     // The mount entry now has the actual mount point, because IoVerifyVolume
     // re-entrantly invokes DokanMountVolume, which calls DokanCreateMountPoint,
     // which re-entrantly issues IOCTL_MOUNTDEV_LINK_CREATED, and that updates
     // the mount entry. We now copy the actual drive letter to the returned
     // info. We expect it to be in the form \DosDevices\G:. If it's a directory
     // mount point, this value is unused by the library.
-    if (isMountPointDriveLetter) {
-      if (!dcb->MountPointDetermined) {
-        // Getting into this block is considered very rare, and we are not
-        // even sure how to achieve it naturally. It can be triggered
-        // artificially by adding an applicable deleted volume record under
-        // HKLM\System\MountedDevices.
-        DokanLogError(&logger, 0,
-                      L"Warning: mount point creation is being forced.");
-        driverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
-        DokanCreateMountPoint(dcb);
-        if (!dcb->MountPointDetermined) {
-          // This is not believed to be possible. We have historical evidence
-          // that DokanCreateMountPoint always works, but we don't have proof
-          // that it always updates MountPointDetermined synchronously, so we
-          // still report success in this case.
-          DokanLogError(&logger, 0,
-                        L"Mount point was still not assigned after forcing.");
-          driverInfo->Status = DOKAN_START_FAILED;
-          driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
-        }
-      }
-      if (RtlCompareMemory(mountEntry->MountControl.MountPoint,
-                           L"\\DosDevices\\", 24) == 24) {
-        driverInfo->ActualDriveLetter = mountEntry->MountControl.MountPoint[12];
-        DokanLogInfo(&logger, L"Returning actual mount point %c",
-                     driverInfo->ActualDriveLetter);
-      } else {
-        DokanLogInfo(
-            &logger,
-            L"Warning: actual mount point %s does not have expected prefix.",
-            mountEntry->MountControl.MountPoint);
-      }
-    } else if (!isMountPointDriveLetter && dcb->PersistentSymbolicLinkName) {
-      // Set our existing directory path as reparse point.
-      // It needs to be done outside IoVerifyVolume/DokanMountVolume as the
-      // MountManager will also call IoVerifyVolume on the device which will
-      // lead on a deadlock while trying to acquire the MountManager database.
-      ULONG setReparseInputlength = 0;
-      PCHAR setReparseInput = CreateSetReparsePointRequest(
-          RequestContext, dcb->PersistentSymbolicLinkName,
-          &setReparseInputlength);
-      if (setReparseInput) {
-        status = SendDirectoryFsctl(RequestContext, dcb->MountPoint,
-                                    FSCTL_SET_REPARSE_POINT, setReparseInput,
-                                    setReparseInputlength);
-        DokanFree(setReparseInput);
-        if (NT_SUCCESS(status)) {
-          // Inform MountManager of the new mount point.
-          NotifyDirectoryMountPointCreated(dcb);
-        } else {
-          DokanLogError(&logger, status,
-                        L"Failed to set reparse point on MountPoint \"%wZ\"",
-                        dcb->MountPoint);
-          driverInfo->Status = DOKAN_START_FAILED;
-          driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
-                               DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
-        }
-      }
+    if (RtlCompareMemory(mountEntry->MountControl.MountPoint, L"\\DosDevices\\",
+                         24) == 24) {
+      driverInfo->ActualDriveLetter = mountEntry->MountControl.MountPoint[12];
+      DokanLogInfo(&logger, L"Returning actual mount point %c",
+                   driverInfo->ActualDriveLetter);
+    } else {
+      DokanLogInfo(
+          &logger,
+          L"Warning: actual mount point %s does not have expected prefix.",
+          mountEntry->MountControl.MountPoint);
     }
   }
+
+  PDEVICE_OBJECT volumeDeviceObject =
+      mountEntry->MountControl.VolumeDeviceObject;
+  if (volumeDeviceObject != NULL) {
+    ObReferenceObject(volumeDeviceObject);
+  }
+  ExReleaseResourceLite(&mountEntry->Resource);
 
   RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
   RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
@@ -1209,13 +1455,14 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   DokanFree(eventStart);
   DokanFree(baseGuidString);
 
-  PDEVICE_OBJECT volumeDeviceObject =
-      mountEntry->MountControl.VolumeDeviceObject;
-  ExReleaseResourceLite(&mountEntry->Resource);
   if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
     DokanEventRelease(RequestContext, volumeDeviceObject);
     driverInfo->DeviceNumber = 0;
     driverInfo->MountId = 0;
+  }
+
+  if (volumeDeviceObject != NULL) {
+    ObDereferenceObject(volumeDeviceObject);
   }
 
   DokanLogInfo(&logger, L"Finished event start with status %d and flags: %I32x",
