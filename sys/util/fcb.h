@@ -95,8 +95,10 @@ PVOID DokanAllocateFcbAvl(__in struct _RTL_AVL_TABLE* Table,
 // Deallocation callback routine for the AVL table.
 VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 
-// Update the filename of the given Fcb.
-// The Vcb & Fcb must be acquired priore to the call.
+// Update the filename of the given Fcb and re-index it in Vcb->FcbTable.
+// On AVL node allocation failure, updates Fcb->FileName and leaves Fcb
+// detached (ReplacedByRename = TRUE). The Vcb & Fcb must be acquired prior
+// to the call.
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT Request, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength);
 
