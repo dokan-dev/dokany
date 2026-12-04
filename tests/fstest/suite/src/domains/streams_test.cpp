@@ -7,6 +7,7 @@
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/register_suites.h"
@@ -1196,8 +1197,9 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
 // FileDispositionInformation -- a volume/mount root opens through its
 // ::$INDEX_ALLOCATION and :$I30:$INDEX_ALLOCATION directory index aliases (both
 // slash-prefixed and handle-relative), shares FileIndex, omits '.' and '..'
-// during enumeration, rejects FILE_NON_DIRECTORY_FILE and ::$DATA with
-// STATUS_FILE_IS_A_DIRECTORY, and rejects delete disposition while non-empty.
+// during enumeration, rejects ::$DATA (and FILE_NON_DIRECTORY_FILE on
+// build 26100+) with STATUS_FILE_IS_A_DIRECTORY, and rejects delete disposition
+// while non-empty.
 TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
   REQUIRE_VOLUME_ROOT();
@@ -1264,17 +1266,35 @@ TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
       EXPECT_TRUE(CheckMountRootEntriesOmitDots(entries, TempDir().Basename()));
     }
 
-    // FILE_NON_DIRECTORY_FILE on directory index aliases fails
-    // STATUS_FILE_IS_A_DIRECTORY for both full and handle-relative opens.
+    // FILE_NON_DIRECTORY_FILE on directory index aliases: Windows 11 24H2 /
+    // Server 2025 (build 26100+) NTFS rejects both full and handle-relative
+    // opens with STATUS_FILE_IS_A_DIRECTORY, whereas pre-24H2 NTFS (Server
+    // 2016-2022, builds 14393-20348) returns STATUS_SUCCESS. On pre-24H2
+    // builds accept either status so filesystems following [MS-FSA] do not
+    // need an OS-version-dependent branch, while still rejecting path-syntax
+    // errors such as STATUS_OBJECT_NAME_INVALID.
     {
+      const auto check_non_dir_open = [&](const auto &res,
+                                          std::string_view label) {
+        if (Os().build >= core::kBuildWin11_24H2) {
+          EXPECT_FALSE(res) << label;
+          EXPECT_NT_STATUS(res.status, STATUS_FILE_IS_A_DIRECTORY) << label;
+        } else {
+          EXPECT_TRUE(res.status == STATUS_FILE_IS_A_DIRECTORY ||
+                      res.status == STATUS_SUCCESS)
+              << label << ": expected STATUS_FILE_IS_A_DIRECTORY or "
+              << "STATUS_SUCCESS on pre-24H2 builds, got "
+              << core::FormatNtStatus(res.status);
+        }
+      };
+
       if (is_direct_root) {
         auto bad_full = core::NtCreateFilePath(
             nt_root_prefix + std::wstring(alias),
             FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
             core::kShareAll, nt::kFileOpen,
             nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
-        EXPECT_FALSE(bad_full);
-        EXPECT_NT_STATUS(bad_full.status, STATUS_FILE_IS_A_DIRECTORY);
+        check_non_dir_open(bad_full, "full");
       }
 
       auto bad_rel = core::NtCreateFilePath(
@@ -1282,8 +1302,7 @@ TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
           core::kShareAll, nt::kFileOpen,
           nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
           /*root_directory=*/root_h.value->get());
-      EXPECT_FALSE(bad_rel);
-      EXPECT_NT_STATUS(bad_rel.status, STATUS_FILE_IS_A_DIRECTORY);
+      check_non_dir_open(bad_rel, "relative");
     }
 
     // Delete disposition on a non-empty mount root via index aliases fails
