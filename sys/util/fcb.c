@@ -488,34 +488,62 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE *Table, __in PVOID Buffer) {
 
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength) {
-  BOOLEAN removed =
-      RtlDeleteElementGenericTableAvl(&RequestContext->Vcb->FcbTable, &Fcb);
-  ASSERT(removed);
-  UNREFERENCED_PARAMETER(removed);
+  // Only remove Fcb from FcbTable if it is still the active entry for its old
+  // name. A displaced FCB (ReplacedByRename == TRUE) retains its old FileName
+  // after another FCB took its slot, so deleting by &Fcb would compare by
+  // FileName and evict the replacement FCB instead.
+  if (!Fcb->ReplacedByRename) {
+    BOOLEAN removed =
+        RtlDeleteElementGenericTableAvl(&RequestContext->Vcb->FcbTable, &Fcb);
+    ASSERT(removed);
+    UNREFERENCED_PARAMETER(removed);
+  }
 
   Fcb->FileName = DokanWrapUnicodeString(FileName, FileNameLength);
 
   BOOLEAN newElement = FALSE;
   PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(
       &RequestContext->Vcb->FcbTable, &Fcb, sizeof(PDokanFCB), &newElement);
-  ASSERT(fcbInTable);
+  if (fcbInTable == NULL) {
+    // AVL node allocation failed; Fcb is not in FcbTable, so keep/mark it
+    // detached to prevent NULL dereference now and a bogus table delete on
+    // close.
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Failed to insert renamed FCB %p into FcbTable; "
+                       "detaching FCB",
+                       Fcb);
+    Fcb->ReplacedByRename = TRUE;
+    return;
+  }
   if (newElement) {
+    Fcb->ReplacedByRename = FALSE;
     return;
   }
 
   PDokanFCB conflictingFcb = *fcbInTable;
+  if (conflictingFcb == Fcb) {
+    // Defensive guard against an inconsistent table or failed prior delete in
+    // release builds so Fcb never self-evicts.
+    Fcb->ReplacedByRename = FALSE;
+    return;
+  }
+
   ASSERT(!conflictingFcb->ReplacedByRename);
   // An Fcb with the same name already exists in the table and needs to be
   // removed to allow the new Fcb to take over.
   if (conflictingFcb->NextGarbageCollectableFcb.Flink) {
-    // The Fcb is pending GC. Force it's deletion now.
+    // The Fcb is pending GC. Force its deletion now.
     GarbageCollectFCB(RequestContext->Vcb, conflictingFcb,
                       /*RemoveFromTable=*/FALSE);
   } else {
-    // This cannot happen on NTFS. See Fcb::PendingDeletion doc.
+    // An existing open handle or section object still references the target FCB
+    // (for example, a POSIX-semantics replace or an active data-mapped view
+    // after handle cleanup). Mark it detached so close does not remove the
+    // replacement entry from FcbTable.
     conflictingFcb->ReplacedByRename = TRUE;
   }
 
-  // Reinsert the Fcb with the updated name
+  // Reinsert the Fcb with the updated name.
   *fcbInTable = Fcb;
+  Fcb->ReplacedByRename = FALSE;
 }
