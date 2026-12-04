@@ -16,9 +16,9 @@
     (WinSta0\Default) via a one-shot Scheduled Task so IFSTest multi-process security tests
     (CreateProcessWithLogonW) succeed and do not suffer Session 0 desktop/namespace failures.
 
-    Shards (balanced ~11-16 min each under Driver Verifier):
-        shard1: real NTFS --strict gate, memfs x64 + x86, mirror x64 (drive, dirJunction, driveRemovable)
-        shard2: mirror x64 (driveMntMgr, driveRemovableMntMgr, netUnc), mirror x86 (drive, netUnc)
+    Shards (minimax-balanced across Server 2016-2025 under Driver Verifier):
+        shard1: memfs x86, mirror x64 (drive, dirJunction, netUnc), mirror x86 (drive)
+        shard2: real NTFS --strict gate, memfs x64, mirror x64 (driveRemovable, driveMntMgr, driveRemovableMntMgr), mirror x86 (netUnc)
         all:    everything above
 #>
 param(
@@ -531,11 +531,13 @@ public static class TokenPrivileges {
     New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
     $fsTestArgs = @{ FsTestExe = $fsTestExe; BaselinesDir = $baselinesDir; ResultsDir = $resultsDir }
 
-    $memfs = @("$env:DokanLibrary3\sample\memfs\memfs.exe", "$env:DokanLibrary3\x86\sample\memfs\memfs.exe")
+    $memfsX64 = "$env:DokanLibrary3\sample\memfs\memfs.exe"
+    $memfsX86 = "$env:DokanLibrary3\x86\sample\memfs\memfs.exe"
+    $memfs = @($memfsX64, $memfsX86)
     $mirrorX64 = "$env:DokanLibrary3\sample\mirror\mirror.exe"
     $mirrorX86 = "$env:DokanLibrary3\x86\sample\mirror\mirror.exe"
 
-    if ($Shard -in @('all', 'shard1')) {
+    if ($Shard -in @('all', 'shard2')) {
         Write-Host '=== Real NTFS --strict gate (C:\fstest_ntfs) ===' -ForegroundColor Cyan
         $ntfsRoot = 'C:\fstest_ntfs'
         New-Item -ItemType Directory -Force -Path $ntfsRoot | Out-Null
@@ -553,12 +555,14 @@ public static class TokenPrivileges {
     try {
         switch ($Shard) {
             'shard1' {
-                .\memfs_test.ps1 -Memfs $memfs @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'driveRemovable') @fsTestArgs
+                .\memfs_test.ps1 -Memfs @($memfsX86) @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'netUnc') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive') @fsTestArgs
             }
             'shard2' {
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveMntMgr', 'driveRemovableMntMgr', 'netUnc') @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive', 'netUnc') @fsTestArgs
+                .\memfs_test.ps1 -Memfs @($memfsX64) @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveRemovable', 'driveMntMgr', 'driveRemovableMntMgr') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('netUnc') @fsTestArgs
             }
             'all' {
                 .\memfs_test.ps1 -Memfs $memfs @fsTestArgs

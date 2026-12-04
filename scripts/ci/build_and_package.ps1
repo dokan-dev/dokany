@@ -101,49 +101,57 @@ if ($RequireFuse -and -not ($hasCygwin -and $hasMsys2)) {
     throw "Cygwin ($cygwinDir, found: $hasCygwin) and MSYS2 MINGW32/UCRT64 ($msys2Dir, found: $hasMsys2) toolchains are required for dokan_fuse."
 }
 
+function Test-NuGetPackagesComplete {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PackagesConfigPath,
+        [Parameter(Mandatory = $true)]
+        [string]$PackagesDirectory
+    )
+
+    $packagesXml = [xml](Get-Content -LiteralPath $PackagesConfigPath)
+    foreach ($pkg in @($packagesXml.packages.package)) {
+        $pkgDir = Join-Path $PackagesDirectory "$($pkg.id).$($pkg.version)"
+        if (-not (Test-Path -LiteralPath $pkgDir -PathType Container) -or
+            -not (Get-ChildItem -LiteralPath $pkgDir -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            return $false
+        }
+    }
+    return $true
+}
+
 # 1. Restore all NuGet packages BEFORE importing the public DokanCA test Root CA.
 $sysPackagesConfig = Join-Path $repoRoot 'sys\packages.config'
 $packagesDir = Join-Path $repoRoot 'packages'
-$packagesXml = [xml](Get-Content -LiteralPath $sysPackagesConfig)
-$packagesComplete = $true
-foreach ($pkg in @($packagesXml.packages.package)) {
-    $pkgDir = Join-Path $packagesDir "$($pkg.id).$($pkg.version)"
-    if (-not (Test-Path -LiteralPath $pkgDir -PathType Container) -or
-        -not (Get-ChildItem -LiteralPath $pkgDir -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-        $packagesComplete = $false
-        break
-    }
-}
-if (-not $packagesComplete) {
+if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $sysPackagesConfig -PackagesDirectory $packagesDir)) {
     Write-Host 'Restoring WDK NuGet packages from sys\packages.config...'
     Invoke-WithRetry -Description 'nuget restore sys\packages.config' -Action {
         Exec-External { & nuget restore $sysPackagesConfig -PackagesDirectory $packagesDir }
     }
 }
 
+$wixcaPackagesConfig = Join-Path $repoRoot 'dokan_wix\WiXCA\packages.config'
+$wixPackagesDir = Join-Path $repoRoot 'dokan_wix\packages'
+if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $wixcaPackagesConfig -PackagesDirectory $wixPackagesDir)) {
+    Write-Output 'Restoring WiXCA NuGet packages from dokan_wix\WiXCA\packages.config...'
+    Invoke-WithRetry -Description 'nuget restore dokan_wix\WiXCA\packages.config' -Action {
+        Exec-External { & nuget restore $wixcaPackagesConfig -PackagesDirectory $wixPackagesDir }
+    }
+}
+
 Push-Location "$repoRoot\dokan_wix"
 try {
-    # Avoid `Get-ChildItem -Path .\* -Include ... -Recurse -File`: in Windows PowerShell 5.1,
-    # `-File` with a wildcard `-Path` filters out subdirectories before recursion.
-    $wixProjects = @(
-        Get-ChildItem -LiteralPath "$repoRoot\dokan_wix" -Recurse -File |
-            Where-Object { $_.Extension -in @('.wixproj', '.vcxproj') }
-    )
-    if ($wixProjects.Count -eq 0) {
-        throw "No .wixproj or .vcxproj files found under $repoRoot\dokan_wix"
-    }
-    foreach ($proj in $wixProjects) {
-        $projPath = $proj.FullName
-        Invoke-WithRetry -Description "nuget restore $($proj.Name)" -Action {
-            Exec-External { & nuget restore $projPath -SolutionDirectory . }
-        }
+    Invoke-WithRetry -Description 'msbuild Dokan_WiX.sln /t:Restore' -Action {
+        Exec-External { & $msbuild 'Dokan_WiX.sln' '/t:Restore' '/m' '/nodeReuse:False' "/p:Configuration=$Configuration" '/p:Platform=Mixed Platforms' }
     }
 } finally {
     Pop-Location
 }
 
 # 2. Compute the installer version and stamp only the first matching version in lines 1..10 of CHANGELOG.md
-#    (matching SetAssemblyVersion/Program.cs:103 so historical releases and WDK versions stay untouched).
+#    (matching scripts/set_assembly_version.ps1 so historical releases and WDK versions stay untouched).
 $installerVersion = (& "$PSScriptRoot\get_version.ps1" -BuildNumber $BuildNumber | Select-Object -First 1).ToString().Trim()
 if ($installerVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw "Invalid installer version '$installerVersion' returned by get_version.ps1"
@@ -188,13 +196,10 @@ $env:DOKAN_SKIP_TIMESTAMP = '1'
 Remove-Item Env:\SHA1_CERTTHUMBPRINT -ErrorAction SilentlyContinue
 
 # 4. Stamp assembly versions.
-Push-Location "$repoRoot\dokan_wix"
-try {
-    Exec-External { & $msbuild 'SetAssemblyVersion.sln' '/m' '/p:Configuration=Release' '/p:Platform=Any CPU' }
-    Exec-External { & .\SetAssemblyVersion\bin\Release\SetAssemblyVersion.exe ..\CHANGELOG.md version.xml ..\ }
-} finally {
-    Pop-Location
-}
+& (Join-Path $repoRoot 'scripts\set_assembly_version.ps1') `
+    -ChangelogPath $changelogPath `
+    -VersionXmlPath (Join-Path $repoRoot 'dokan_wix\version.xml') `
+    -RepoRoot $repoRoot
 
 # 5. Temporarily import test-signing certs, build Dokan, test-sign binaries, and build the WiX bundle.
 #    cert/dokan-import.ps1 is not used because it also runs 'bcdedit /set testsigning on', which is

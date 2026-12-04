@@ -17,8 +17,8 @@ import sys
 
 # Shared non-code files that never affect Windows builds, VM tests, or
 # SonarCloud analysis.
-# Note: CHANGELOG.md is NOT listed here because SetAssemblyVersion parses it
-# during build-and-test.yml (SonarCloud ignores it separately below).
+# Note: CHANGELOG.md is NOT listed here because scripts/set_assembly_version.ps1
+# parses it during build-and-test.yml (SonarCloud ignores it separately below).
 SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
     'CONTRIBUTING.md',
     'SECURITY.md',

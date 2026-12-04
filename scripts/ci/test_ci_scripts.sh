@@ -196,7 +196,7 @@ EOF
 echo "=== 2a. HLK IFSTest baseline module, harness helpers & AST contract tests ==="
 pwsh -NoProfile -File scripts/ci/test_ifstest_baseline.ps1 -EmitScorecardDir "$WORK_DIR/ps_scorecards"
 
-echo "=== 2b. PowerShell behavioral unit tests (install_cygwin, Verifier guards, trampoline) ==="
+echo "=== 2b. PowerShell unit tests (install_cygwin, Verifier, shards, NuGet, version stamper, trampoline) ==="
 cat <<'PWSH' > "$WORK_DIR/test_ps.ps1"
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -275,14 +275,226 @@ foreach ($badCase in @(
 }
 Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed.'
 
-# 2d. Session-0 -> Session-1 trampoline (scripts/ci/vm/run_guest_tests.ps1) & collect_guest_diagnostics.ps1 syntax
-foreach ($psFile in @('scripts/ci/vm/run_guest_tests.ps1', 'scripts/ci/vm/collect_guest_diagnostics.ps1')) {
+# 2d. Session-0 -> Session-1 trampoline (scripts/ci/vm/run_guest_tests.ps1),
+#     shard partition contract, build helpers, & .ps1 syntax checks
+foreach ($psFile in @(
+    'scripts/ci/vm/run_guest_tests.ps1',
+    'scripts/ci/vm/collect_guest_diagnostics.ps1',
+    'scripts/ci/build_and_package.ps1',
+    'scripts/build_and_release.ps1',
+    'scripts/set_assembly_version.ps1'
+)) {
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$null, [ref]$parseErrors)
     if ($parseErrors.Count -gt 0) {
         throw "Parse error(s) in ${psFile}: $(($parseErrors | ForEach-Object { $_.Message }) -join '; ')"
     }
 }
+
+# Test-NuGetPackagesComplete (scripts/ci/build_and_package.ps1)
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/build_and_package.ps1' -FunctionName 'Test-NuGetPackagesComplete')
+$nugetTestDir = Join-Path -Path $PSScriptRoot -ChildPath 'nuget_pkg_check'
+$nugetPkgRoot = Join-Path -Path $nugetTestDir -ChildPath 'packages'
+New-Item -ItemType Directory -Force -Path $nugetPkgRoot | Out-Null
+$nugetCfg = Join-Path -Path $nugetTestDir -ChildPath 'packages.config'
+[System.IO.File]::WriteAllText($nugetCfg, '<?xml version="1.0"?><packages><package id="PkgA" version="1.0.0" /><package id="PkgB" version="2.0.0" /></packages>', [System.Text.Encoding]::ASCII)
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty packages dir'
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.1.0.0') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgB.2.0.0') | Out-Null
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty package subdirectories'
+}
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgA.1.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgB.2.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
+if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot)) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned false when all packages were present'
+}
+Write-Output 'build_and_package.ps1 Test-NuGetPackagesComplete unit tests passed.'
+
+# Shard partition invariant: shard1 U shard2 == all with zero duplicates
+$guestAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path, [ref]$null, [ref]$null)
+$mirrorAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'samples/mirror_test.ps1').Path, [ref]$null, [ref]$null)
+$mirrorAllConfigs = @()
+$configsAssign = $mirrorAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$Configs'
+}, $true)
+if ($null -eq $configsAssign) { throw 'Could not find $Configs in samples/mirror_test.ps1' }
+foreach ($kv in $configsAssign.Right.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.HashtableAst]
+}, $true)) {
+    foreach ($pair in $kv.KeyValuePairs) {
+        if ($pair.Item1.SafeGetValue() -eq 'Name') {
+            $mirrorAllConfigs += $pair.Item2.PipelineElements[0].Expression.SafeGetValue()
+        }
+    }
+}
+if ($mirrorAllConfigs.Count -lt 6) { throw "Expected >= 6 mirror configs, got $($mirrorAllConfigs.Count)" }
+
+$guestText = Get-Content -LiteralPath (Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path -Raw
+$ntfsGateMatch = [regex]::Match($guestText, "if\s*\(\`$Shard\s+-in\s+@\('all',\s*'(shard\d+)'\)\)")
+if (-not $ntfsGateMatch.Success) { throw 'Could not find real NTFS --strict shard gate condition in run_guest_tests.ps1' }
+$ntfsGateShard = $ntfsGateMatch.Groups[1].Value
+
+$shardSwitch = $guestAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.SwitchStatementAst] -and
+    $n.Condition.Extent.Text -eq '$Shard'
+}, $true)
+if ($null -eq $shardSwitch) { throw 'Could not find switch ($Shard) in run_guest_tests.ps1' }
+
+$shardItems = @{}
+foreach ($clause in $shardSwitch.Clauses) {
+    $key = $clause.Item1.SafeGetValue()
+    $cmds = $clause.Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    $items = @()
+    foreach ($cmd in $cmds) {
+        $cmdText = $cmd.Extent.Text
+        if ($cmdText -match 'memfs_test\.ps1') {
+            $matchedMemfs = $false
+            if ($cmdText -match '\$memfsX64') { $items += 'memfs:x64'; $matchedMemfs = $true }
+            if ($cmdText -match '\$memfsX86') { $items += 'memfs:x86'; $matchedMemfs = $true }
+            if (-not $matchedMemfs) {
+                if ($cmdText -match '-Memfs\s+\$memfs\b') { $items += @('memfs:x64', 'memfs:x86') }
+                else { throw "Unrecognized memfs invocation in ${key}: $cmdText" }
+            }
+        } elseif ($cmdText -match 'mirror_test\.ps1') {
+            $arch = if ($cmdText -match '\$mirrorX64') { 'x64' } elseif ($cmdText -match '\$mirrorX86') { 'x86' } else { throw "Unrecognized mirror arch in ${key}: $cmdText" }
+            $cfgMatch = [regex]::Match($cmdText, '-ConfigNames\s+@\(([^)]+)\)')
+            if ($cfgMatch.Success) {
+                $cfgs = @([regex]::Matches($cfgMatch.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+            } else {
+                $cfgs = $mirrorAllConfigs
+            }
+            foreach ($cfg in $cfgs) { $items += "mirror:${arch}:${cfg}" }
+        }
+    }
+    $shardItems[$key] = $items
+}
+if (-not $shardItems.ContainsKey('all')) { throw 'switch ($Shard) is missing an ''all'' clause' }
+if (-not $shardItems.ContainsKey($ntfsGateShard)) { throw "ntfs_strict gate shard '$ntfsGateShard' not found in switch (`$Shard)" }
+$shardItems[$ntfsGateShard] += 'ntfs_strict'
+$shardItems['all'] += 'ntfs_strict'
+$shardKeys = @($shardItems.Keys | Where-Object { $_ -ne 'all' } | Sort-Object)
+if ($shardKeys.Count -lt 1) { throw 'No non-all shards found in switch ($Shard)' }
+$combined = @()
+foreach ($sk in $shardKeys) { $combined += @($shardItems[$sk]) }
+$combinedSorted = @($combined | Sort-Object)
+$uniqueSorted = @($combined | Sort-Object -Unique)
+$allSorted = @($shardItems['all'] | Sort-Object)
+if ($combinedSorted.Count -ne $uniqueSorted.Count) {
+    throw "Duplicate mount(s) across shards ($($shardKeys -join ', ')): $($combinedSorted -join ', ')"
+}
+if (($combinedSorted -join ',') -ne ($allSorted -join ',')) {
+    throw "Union of ($($shardKeys -join ', ')) ($($combinedSorted -join ',')) != all ($($allSorted -join ','))"
+}
+Write-Output 'run_guest_tests.ps1 shard partition contract tests passed.'
+
+# scripts/set_assembly_version.ps1 end-to-end fixture tests (including relative paths when $PWD != [Environment]::CurrentDirectory)
+$savScriptPath = (Resolve-Path 'scripts/set_assembly_version.ps1').Path
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$savFixture = Join-Path -Path $PSScriptRoot -ChildPath 'set_assembly_version_fixture'
+foreach ($sub in @('dokan', 'dokan_fuse/src', 'dokan_np', 'sys', 'dokan_wix', 'packages/fake')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $savFixture $sub) | Out-Null
+}
+foreach ($rel in @('CHANGELOG.md', 'Dokan.props', 'dokan/dokan.h', 'sys/public.h', 'dokan/dokan.rc', 'dokan_fuse/src/dokanfuse.rc', 'dokan_np/dokan_np.rc', 'sys/dokan.rc', 'dokan_wix/version.xml')) {
+    Copy-Item -LiteralPath (Resolve-Path $rel).Path -Destination (Join-Path $savFixture $rel)
+}
+$ignoredRc = Join-Path $savFixture 'packages/fake/ignored.rc'
+[System.IO.File]::WriteAllText($ignoredRc, "FILEVERSION 9,9,9,9999`r`n`"FileVersion`", `"9.9.9.9999`"`r`n", $utf8NoBom)
+$fixtureChangelog = Join-Path $savFixture 'CHANGELOG.md'
+$clText = [System.IO.File]::ReadAllText($fixtureChangelog, $utf8NoBom)
+$clText = ([regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
+[System.IO.File]::WriteAllText($fixtureChangelog, $clText, $utf8NoBom)
+if (-not $clText.Contains('2.3.1.1000') -and -not ([regex]'## \[\d+\.\d+\.\d+\.\d+\]').IsMatch($clText)) {
+    throw 'Fixture CHANGELOG.md lost historical versions during test setup'
+}
+
+# Exercise relative paths from Push-Location where PowerShell $PWD differs from [Environment]::CurrentDirectory
+Push-Location -LiteralPath $savFixture
+try {
+    & $savScriptPath `
+        -ChangelogPath '.\CHANGELOG.md' `
+        -VersionXmlPath '.\dokan_wix\version.xml' `
+        -RepoRoot '.' `
+        -Timestamp ([DateTime]::new(2026, 12, 4, 16, 55, 3)) | Out-Null
+} finally {
+    Pop-Location
+}
+$vXmlBytes = [System.IO.File]::ReadAllBytes((Join-Path $savFixture 'dokan_wix/version.xml'))
+if ($vXmlBytes.Length -ge 3 -and $vXmlBytes[0] -eq 0xEF -and $vXmlBytes[1] -eq 0xBB -and $vXmlBytes[2] -eq 0xBF) {
+    throw 'set_assembly_version.ps1 wrote a UTF-8 BOM to version.xml'
+}
+$vXmlText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
+foreach ($needle in @(
+    'ProductCodeX64="{182C144F-B7FC-0301-0002-261204165503}"',
+    'ProductCodeARM64="{FE223531-25E1-0301-0002-261204165503}"',
+    'BaseVersion="3.1.2"',
+    'MajorVersion="3"',
+    'BuildVersion="0042"'
+)) {
+    if (-not $vXmlText.Contains($needle)) {
+        throw "version.xml missing expected '$needle':`n$vXmlText"
+    }
+}
+if ($vXmlText.Contains("`r`n")) {
+    throw 'set_assembly_version.ps1 converted LF version.xml to CRLF'
+}
+foreach ($rcRel in @('dokan/dokan.rc', 'dokan_fuse/src/dokanfuse.rc', 'dokan_np/dokan_np.rc', 'sys/dokan.rc')) {
+    $origCrlf = ([System.IO.File]::ReadAllText((Resolve-Path $rcRel).Path, $utf8NoBom)).Contains("`r`n")
+    $rcFull = Join-Path $savFixture $rcRel
+    $rcBytes = [System.IO.File]::ReadAllBytes($rcFull)
+    if ($rcBytes.Length -ge 3 -and $rcBytes[0] -eq 0xEF -and $rcBytes[1] -eq 0xBB -and $rcBytes[2] -eq 0xBF) {
+        throw "set_assembly_version.ps1 wrote a UTF-8 BOM to $rcRel"
+    }
+    $rcText = [System.IO.File]::ReadAllText($rcFull, $utf8NoBom)
+    if (-not $rcText.Contains('FILEVERSION 3,1,2,0042') -or -not $rcText.Contains('"ProductVersion", "3.1.2.0042"') -or ($rcText.Contains("`r`n") -ne $origCrlf)) {
+        throw "RC file $rcRel did not get expected version or line-ending preservation (expected crlf=$origCrlf)"
+    }
+}
+if (-not ([System.IO.File]::ReadAllText($ignoredRc, $utf8NoBom)).Contains('9.9.9.9999')) {
+    throw 'set_assembly_version.ps1 unexpectedly modified packages/fake/ignored.rc'
+}
+$propsText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'Dokan.props'), $utf8NoBom)
+if (-not $propsText.Contains('<DOKANAPIVersion>3</DOKANAPIVersion>') -or -not $propsText.Contains('<DOKANVersion>3.1.2</DOKANVersion>')) {
+    throw "Dokan.props not updated as expected:`n$propsText"
+}
+$dokanHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan/dokan.h'), $utf8NoBom)
+if (-not $dokanHText.Contains('#define DOKAN_VERSION 312') -or -not $dokanHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $dokanHText.Contains("`r`n")) {
+    throw 'dokan/dokan.h not updated as expected or line endings changed'
+}
+$publicHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'sys/public.h'), $utf8NoBom)
+if (-not $publicHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $publicHText.Contains("`r`n")) {
+    throw 'sys/public.h not updated as expected or line endings changed'
+}
+
+# Negative cases: missing version, out-of-range component, missing version.xml anchor
+$badChangelog = Join-Path $savFixture 'BAD_CHANGELOG.md'
+[System.IO.File]::WriteAllText($badChangelog, "# Change Log`nNo version here`n", $utf8NoBom)
+foreach ($neg in @(
+    @{ Name = 'missing-version'; Cl = $badChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
+    @{ Name = 'out-of-range'; Cl = (Join-Path $savFixture 'OOR_CHANGELOG.md'); Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
+    @{ Name = 'missing-xml-anchor'; Cl = $fixtureChangelog; Xml = (Join-Path $savFixture 'dokan_wix/bad_version.xml') }
+)) {
+    if ($neg.Name -eq 'out-of-range') {
+        [System.IO.File]::WriteAllText($neg.Cl, "## [Unreleased] - 3.10.0.1000`n", $utf8NoBom)
+    } elseif ($neg.Name -eq 'missing-xml-anchor') {
+        [System.IO.File]::WriteAllText($neg.Xml, "<Include>`n<?define MajorVersion=`"3`" ?>`n</Include>`n", $utf8NoBom)
+    }
+    $threw = $false
+    try {
+        & (Resolve-Path 'scripts/set_assembly_version.ps1').Path `
+            -ChangelogPath $neg.Cl -VersionXmlPath $neg.Xml -RepoRoot $savFixture | Out-Null
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw "set_assembly_version.ps1 unexpectedly accepted $($neg.Name)" }
+}
+Write-Output 'scripts/set_assembly_version.ps1 unit tests passed.'
 
 foreach ($fn in @('Read-GuestLogChunk', 'Open-GuestSession1Process', 'Wait-GuestSession1Task')) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)

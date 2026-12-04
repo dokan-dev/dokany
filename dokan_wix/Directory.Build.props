@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <!--
+    DokanMSI_x64.wixproj and DokanMSI_ARM64.wixproj live in the same directory
+    and both use Sdk="WixToolset.Sdk/5.0.1". Give each project its own
+    BaseIntermediateOutputPath and MSBuildProjectExtensionsPath before Sdk.props
+    evaluates so a single solution-level restore does not overwrite a shared
+    dokan_wix\obj\project.assets.json.
+  -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'DokanMSI_x64' or '$(MSBuildProjectName)' == 'DokanMSI_ARM64'">
+    <BaseIntermediateOutputPath>obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
+</Project>
