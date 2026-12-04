@@ -362,22 +362,57 @@ VOID FlushFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
   }
 }
 
-VOID FlushIfDescendant(__in PREQUEST_CONTEXT RequestContext,
-                       __in PDokanFCB FcbRelatedTo, __in PDokanFCB Fcb) {
+#define DOKAN_INLINE_FLUSH_FCB_COUNT 16
+
+static BOOLEAN IsCachedDescendantFcb(__in PREQUEST_CONTEXT RequestContext,
+                                     __in PDokanFCB FcbRelatedTo,
+                                     __in PDokanFCB Fcb) {
   if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "FCB=%p is directory so skip it.", Fcb);
-    return;
+    return FALSE;
+  }
+
+  if (Fcb->SectionObjectPointers.DataSectionObject == NULL &&
+      Fcb->SectionObjectPointers.ImageSectionObject == NULL) {
+    return FALSE;
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Check \"%wZ\" if is related to \"%wZ\"",
                      &Fcb->FileName, &FcbRelatedTo->FileName);
 
-  if (!StartsWith(&Fcb->FileName, &FcbRelatedTo->FileName)) {
-    return;
+  return StartsWith(&Fcb->FileName, &FcbRelatedTo->FileName);
+}
+
+static BOOLEAN EnsureFcbArrayCapacity(__in PREQUEST_CONTEXT RequestContext,
+                                      __inout PDokanFCB **Fcbs,
+                                      __in PDokanFCB *StackFcbs,
+                                      __in ULONG Count,
+                                      __inout PULONG Capacity) {
+  if (Count < *Capacity) {
+    return TRUE;
   }
-  DOKAN_LOG_FINE_IRP(RequestContext, "Flush \"%wZ\" if it is possible.",
-                     &Fcb->FileName);
-  FlushFcb(RequestContext, Fcb, NULL);
+  if (*Capacity > MAXULONG / 2 / sizeof(PDokanFCB)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "FlushAllCachedFcb capacity overflow.");
+    return FALSE;
+  }
+
+  ULONG newCapacity = (*Capacity) * 2;
+  PDokanFCB *newArray = DokanAllocZero(newCapacity * sizeof(PDokanFCB));
+  if (newArray == NULL) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "FlushAllCachedFcb failed to grow FCB list to %lu entries.",
+        newCapacity);
+    return FALSE;
+  }
+
+  RtlCopyMemory(newArray, *Fcbs, Count * sizeof(PDokanFCB));
+  if (*Fcbs != StackFcbs) {
+    DokanFree(*Fcbs);
+  }
+  *Fcbs = newArray;
+  *Capacity = newCapacity;
+  return TRUE;
 }
 
 VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
@@ -396,17 +431,56 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
     return;
   }
 
-  DokanVCBLockRW(FcbRelatedTo->Vcb);
+  PDokanVCB vcb = FcbRelatedTo->Vcb;
+  PDokanFCB stackFcbs[DOKAN_INLINE_FLUSH_FCB_COUNT];
+  PDokanFCB *fcbs = stackFcbs;
+  ULONG capacity = DOKAN_INLINE_FLUSH_FCB_COUNT;
+  ULONG count = 0;
 
-  for (PDokanFCB* fcbInTable = (PDokanFCB*)RtlEnumerateGenericTableAvl(
-	  &RequestContext->Vcb->FcbTable, /*Restart=*/TRUE);
-	  fcbInTable != NULL;
-	  fcbInTable = (PDokanFCB*)RtlEnumerateGenericTableAvl(
-		  &RequestContext->Vcb->FcbTable, /*Restart=*/FALSE)) {
-	  FlushIfDescendant(RequestContext, FcbRelatedTo, *fcbInTable);
+  // Pin matching cached descendant FCBs under a shared VCB lock, then release
+  // Vcb->Resource BEFORE calling Cc/Mm flush and purge routines so we never
+  // invert the FastFAT / WDK lock order (Vcb->Resource vs Cc/Mm and FCB locks,
+  // or recursive IRP_MJ_CLOSE -> DokanFreeFCB acquiring Vcb->Resource RW).
+  DokanVCBLockRO(vcb);
+
+  PVOID restartKey = NULL;
+  for (PDokanFCB *fcbInTable =
+           (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+               &vcb->FcbTable, &restartKey);
+       fcbInTable != NULL;
+       fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+           &vcb->FcbTable, &restartKey)) {
+    PDokanFCB fcb = *fcbInTable;
+    if (!IsCachedDescendantFcb(RequestContext, FcbRelatedTo, fcb)) {
+      continue;
+    }
+    // Grow storage BEFORE pinning so an OOM break never leaves an unstored pin
+    // that would need DokanUnpinFcb while Vcb->Resource is still held.
+    // Pre-rename descendant flushing is best-effort (as CcPurgeCacheSection
+    // failures already are), so breaking on OOM flushes all pinned entries so
+    // far without failing the rename.
+    if (!EnsureFcbArrayCapacity(RequestContext, &fcbs, stackFcbs, count,
+                                &capacity)) {
+      break;
+    }
+    if (!DokanTryPinFcb(fcb)) {
+      continue;
+    }
+    fcbs[count++] = fcb;
   }
 
-  DokanVCBUnlock(FcbRelatedTo->Vcb);
+  DokanVCBUnlock(vcb);
+
+  for (ULONG i = 0; i < count; ++i) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Flush pinned FCB=%p if it is possible.",
+                       fcbs[i]);
+    FlushFcb(RequestContext, fcbs[i], NULL);
+    DokanUnpinFcb(vcb, fcbs[i]);
+  }
+
+  if (fcbs != stackFcbs) {
+    DokanFree(fcbs);
+  }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Finished");
 }
@@ -865,7 +939,8 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       // currently open FCBs for a matching name. However, we need to lock that
       // before the FCB so that the lock order is consistent everywhere.
       if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-          infoClass == FileRenameInformation) {
+          (infoClass == FileRenameInformation ||
+           infoClass == FileRenameInformationEx)) {
         DokanVCBLockRW(RequestContext->Vcb);
         vcbLocked = TRUE;
       }
