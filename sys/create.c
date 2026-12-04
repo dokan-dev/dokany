@@ -32,6 +32,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 static const UNICODE_STRING systemVolumeInformationFileName =
     RTL_CONSTANT_STRING(L"\\System Volume Information");
 
+static const UNICODE_STRING snapvolCfgFileName =
+    RTL_CONSTANT_STRING(L"\\snapvol.cfg");
+
 // DokanAllocateCCB must be called with exlusive Fcb lock held.
 PDokanCCB DokanAllocateCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb) {
   PDokanCCB ccb = ExAllocateFromLookasideListEx(&g_DokanCCBLookasideList);
@@ -463,6 +466,17 @@ Return Value:
                 RequestContext,
                 "It's an access to System Volume, so don't return "
                 "SUCCESS. We don't have one.");
+            status = STATUS_NO_SUCH_FILE;
+            __leave;
+          }
+          // VMware App Volumes Agent would immediately issue an unmount request
+          // if a dummy handle were returned for this file before startup
+          // finishes, which can deadlock in that mount context.
+          if (RtlEqualUnicodeString(&fileObject->FileName, &snapvolCfgFileName,
+                                    /*CaseInsensitive=*/TRUE)) {
+            DokanLogInfo(&logger,
+                         L"Failing open request for snapvol.cfg before "
+                         L"IOCTL_EVENT_WAIT");
             status = STATUS_NO_SUCH_FILE;
             __leave;
           }
