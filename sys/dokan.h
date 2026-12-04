@@ -684,10 +684,6 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
       }                                                          \
     } while (0)
 
-// Locks the given VCB for read-write and returns TRUE, if it is not already
-// locked at all by another thread; otherwise returns FALSE.
-BOOLEAN DokanVCBTryLockRW(PDokanVCB vcb);
-
 #define DokanVCBLockRW(vcb)                                      \
     do {                                                         \
       if (DokanLockDebugEnabled()) {                        \

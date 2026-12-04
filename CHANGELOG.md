@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix `DokanResourceLockWithDebugInfo` polling interval (10 ms instead
+  of 10 us), derive exclusive lock-debug depth from
+  `ExIsResourceAcquiredSharedLite` to self-heal across dynamic
+  `DOKAN_DEBUG_LOCK` toggles, remove unused `DokanVCBTryLockRW`, and fix the
+  `#ifdef DEBUG_` typo in `DriverEntry` to `#if DBG` (#1381).
 - Library / Mirror - Validate `DOKAN_OPTIONS::SectorSize` and
   `AllocationUnitSize` independently, accept power-of-two allocation units up
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so
