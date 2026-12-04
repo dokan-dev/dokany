@@ -25,7 +25,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <mountmgr.h>
 
-static VOID InitMultiVersionResources();
 static RTL_AVL_COMPARE_ROUTINE DokanProbeFcbAvlCompare;
 static RTL_AVL_ALLOCATE_ROUTINE DokanProbeFcbAvlAllocate;
 static RTL_AVL_FREE_ROUTINE DokanProbeFcbAvlFree;
@@ -33,7 +32,6 @@ static size_t DokanProbeFcbAvlNodeSize();
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
-#pragma alloc_text(INIT, InitMultiVersionResources)
 #pragma alloc_text(INIT, DokanProbeFcbAvlCompare)
 #pragma alloc_text(INIT, DokanProbeFcbAvlAllocate)
 #pragma alloc_text(INIT, DokanProbeFcbAvlFree)
@@ -52,9 +50,6 @@ LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
 
 FAST_IO_DISPATCH FastIoDispatch;
 FAST_IO_CHECK_IF_POSSIBLE DokanFastIoCheckIfPossible;
-
-DokanPtr_FsRtlCheckLockForOplockRequest *DokanFsRtlCheckLockForOplockRequest = NULL;
-DokanPtr_FsRtlAreThereWaitingFileLocks *DokanFsRtlAreThereWaitingFileLocks = NULL;
 
 BOOLEAN
 DokanFastIoCheckIfPossible(__in PFILE_OBJECT FileObject,
@@ -207,20 +202,6 @@ VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
   ExDeleteResourceLite(&dokanGlobal->MountManagerLock);
 }
 
-VOID InitMultiVersionResources() {
-  if (RtlIsNtDdiVersionAvailable(NTDDI_WIN8)) {
-    UNICODE_STRING SystemRoutineName;
-    RtlInitUnicodeString(&SystemRoutineName, L"FsRtlCheckLockForOplockRequest");
-    DokanFsRtlCheckLockForOplockRequest =
-        (DokanPtr_FsRtlCheckLockForOplockRequest *)MmGetSystemRoutineAddress(
-            &SystemRoutineName);
-    RtlInitUnicodeString(&SystemRoutineName, L"FsRtlAreThereWaitingFileLocks");
-    DokanFsRtlAreThereWaitingFileLocks =
-        (DokanPtr_FsRtlAreThereWaitingFileLocks *)MmGetSystemRoutineAddress(
-            &SystemRoutineName);
-  }
-}
-
 static RTL_GENERIC_COMPARE_RESULTS
 DokanProbeFcbAvlCompare(struct _RTL_AVL_TABLE *Table, PVOID FirstStruct,
                         PVOID SecondStruct) {
@@ -299,8 +280,6 @@ Return Value:
   DOKAN_LOG_("ver.%x, %s %s", DOKAN_DRIVER_VERSION, __DATE__,
             __TIME__);
 #endif
-
-  InitMultiVersionResources();
 
   status = DokanCreateGlobalDiskDevice(DriverObject, &dokanGlobal);
 
