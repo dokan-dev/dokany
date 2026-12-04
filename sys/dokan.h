@@ -961,6 +961,10 @@ DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
 NTSTATUS
 DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext);
 
+BOOLEAN
+DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
+                                  __in_opt PDEVICE_OBJECT OwnerDeviceObject);
+
 NTSTATUS
 DokanExceptionFilter(__in PIRP Irp, __in PEXCEPTION_POINTERS ExceptionPointer);
 

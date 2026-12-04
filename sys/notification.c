@@ -418,6 +418,180 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
   return sessionNumber;
 }
 
+// Returns TRUE (fail-closed) when the caller token is restricted, an
+// AppContainer token, or runs below Medium integrity level. Because
+// FSCTL_EVENT_RELEASE uses FILE_ANY_ACCESS on the global control device
+// (DOKAN_GLOBAL_DEVICE_NAME, default Medium IL NO_WRITE_UP), a
+// Low/Untrusted-IL, AppContainer, or restricted child process running as the
+// same user can open the control device for FILE_READ_ATTRIBUTES and send
+// FSCTL_EVENT_RELEASE. Rejecting sandboxed tokens before both privilege and
+// owner checks intentionally prevents sandboxed processes from unmounting
+// volumes via the global control device.
+static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
+  if (SeTokenIsRestricted(Token)) {
+    return TRUE;
+  }
+
+  BOOLEAN sandboxed = TRUE;
+  HANDLE tokenHandle = NULL;
+  __try {
+    NTSTATUS status =
+        ObOpenObjectByPointer(Token, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
+                              *SeTokenObjectType, KernelMode, &tokenHandle);
+    if (!NT_SUCCESS(status)) {
+      __leave;
+    }
+
+    ULONG isAppContainer = 0;
+    ULONG returnLength = 0;
+    status = ZwQueryInformationToken(tokenHandle, TokenIsAppContainer,
+                                     &isAppContainer, sizeof(isAppContainer),
+                                     &returnLength);
+    if (!NT_SUCCESS(status) || returnLength < sizeof(isAppContainer) ||
+        isAppContainer != 0) {
+      __leave;
+    }
+
+    union {
+      TOKEN_MANDATORY_LABEL Label;
+      UCHAR Buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    } labelStorage;
+    RtlZeroMemory(&labelStorage, sizeof(labelStorage));
+    status =
+        ZwQueryInformationToken(tokenHandle, TokenIntegrityLevel, &labelStorage,
+                                sizeof(labelStorage), &returnLength);
+    if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL) ||
+        labelStorage.Label.Label.Sid == NULL ||
+        !RtlValidSid(labelStorage.Label.Label.Sid)) {
+      __leave;
+    }
+
+    PUCHAR subAuthorityCount =
+        RtlSubAuthorityCountSid(labelStorage.Label.Label.Sid);
+    if (*subAuthorityCount == 0) {
+      __leave;
+    }
+
+    ULONG integrityRid = *RtlSubAuthoritySid(labelStorage.Label.Label.Sid,
+                                             (ULONG)(*subAuthorityCount - 1));
+    if (integrityRid >= SECURITY_MANDATORY_MEDIUM_RID) {
+      sandboxed = FALSE;
+    }
+  } __finally {
+    if (tokenHandle != NULL) {
+      ZwClose(tokenHandle);
+    }
+  }
+
+  return sandboxed;
+}
+
+BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
+                                          __in_opt PDEVICE_OBJECT
+                                              OwnerDeviceObject) {
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return TRUE;
+  }
+
+  BOOLEAN authorized = FALSE;
+  BOOLEAN subjectLocked = FALSE;
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  PSECURITY_DESCRIPTOR deviceSd = NULL;
+  BOOLEAN memoryAllocated = FALSE;
+  PTOKEN_USER callerUser = NULL;
+
+  SeCaptureSubjectContext(&subjectContext);
+  __try {
+    // Reject anonymous/identification-level impersonation tokens before
+    // inspecting privileges, group membership, or token user identity.
+    if (subjectContext.ClientToken != NULL &&
+        subjectContext.ImpersonationLevel < SecurityImpersonation) {
+      __leave;
+    }
+
+    PACCESS_TOKEN token = SeQuerySubjectContextToken(&subjectContext);
+    if (token == NULL) {
+      __leave;
+    }
+
+    if (IsSandboxedCallerToken(token)) {
+      __leave;
+    }
+
+    // Elevated administrators (and LocalSystem) have BUILTIN\Administrators
+    // enabled in their effective token even when SeLoadDriverPrivilege has not
+    // been explicitly enabled in user mode.
+    if (SeTokenIsAdmin(token)) {
+      authorized = TRUE;
+      __leave;
+    }
+
+    PRIVILEGE_SET privilegeSet;
+    privilegeSet.PrivilegeCount = 1;
+    privilegeSet.Control = PRIVILEGE_SET_ALL_NECESSARY;
+    privilegeSet.Privilege[0].Luid =
+        RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE);
+    privilegeSet.Privilege[0].Attributes = 0;
+    SeLockSubjectContext(&subjectContext);
+    subjectLocked = TRUE;
+    BOOLEAN hasLoadDriverPrivilege = SePrivilegeCheck(
+        &privilegeSet, &subjectContext, RequestContext->Irp->RequestorMode);
+    SeUnlockSubjectContext(&subjectContext);
+    subjectLocked = FALSE;
+    if (hasLoadDriverPrivilege) {
+      authorized = TRUE;
+      __leave;
+    }
+
+    if (OwnerDeviceObject == NULL) {
+      __leave;
+    }
+
+    // The device owner SID identifies the mount creator because:
+    // (a) disk mounts call IoCreateDeviceSecure in the mounter's thread
+    //     (init.c) and network mounts do so synchronously via IoVerifyVolume
+    //     (fscontrol.c), so Ob stamps the mounter's default owner SID (user
+    //     SID for standard users; BUILTIN\Administrators for elevated admins,
+    //     which already passed SeTokenIsAdmin above);
+    // (b) DokanSetVolumeSecurity applies DACL_SECURITY_INFORMATION only, so
+    //     caller-supplied volume SDs cannot alter the owner; and
+    // (c) sddl grants no WRITE_OWNER access to Everyone (WD).
+    NTSTATUS status =
+        ObGetObjectSecurity(OwnerDeviceObject, &deviceSd, &memoryAllocated);
+    if (!NT_SUCCESS(status) || deviceSd == NULL) {
+      __leave;
+    }
+
+    PSID deviceOwnerSid = NULL;
+    BOOLEAN ownerDefaulted = FALSE;
+    status = RtlGetOwnerSecurityDescriptor(deviceSd, &deviceOwnerSid,
+                                           &ownerDefaulted);
+    if (!NT_SUCCESS(status) || deviceOwnerSid == NULL) {
+      __leave;
+    }
+
+    status = SeQueryInformationToken(token, TokenUser, (PVOID *)&callerUser);
+    if (NT_SUCCESS(status) && callerUser != NULL &&
+        callerUser->User.Sid != NULL &&
+        RtlEqualSid(callerUser->User.Sid, deviceOwnerSid)) {
+      authorized = TRUE;
+    }
+  } __finally {
+    if (subjectLocked) {
+      SeUnlockSubjectContext(&subjectContext);
+    }
+    if (callerUser != NULL) {
+      ExFreePoolWithTag(callerUser, 0);
+    }
+    if (deviceSd != NULL) {
+      ObReleaseObjectSecurity(deviceSd, memoryAllocated);
+    }
+    SeReleaseSubjectContext(&subjectContext);
+  }
+
+  return authorized;
+}
+
 NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
   PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint;
   DOKAN_CONTROL dokanControl;
@@ -434,8 +608,9 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
     dokanControl.MountPoint[13] = L':';
     dokanControl.MountPoint[14] = L'\0';
   } else {
-    if (szMountPoint->Length >
-        sizeof(dokanControl.MountPoint) - 12 * sizeof(WCHAR)) {
+    if ((szMountPoint->Length % sizeof(WCHAR)) != 0 ||
+        szMountPoint->Length >=
+            sizeof(dokanControl.MountPoint) - 12 * sizeof(WCHAR)) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Mount point buffer has invalid size");
       return STATUS_BUFFER_OVERFLOW;
     }
@@ -443,6 +618,8 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
                   szMountPoint->Length);
   }
 
+  // FindMountEntry already enforces session scoping for session-scoped mounts
+  // (matching the caller's session or global SessionId == (ULONG)-1).
   dokanControl.SessionId = GetCurrentSessionId(RequestContext);
   mountEntry = FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
                  /*ExclusiveLock=*/FALSE);
@@ -452,19 +629,31 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_BUFFER_TOO_SMALL;
   }
 
+  // Network mounts create DiskDeviceObject unnamed (IoCreateDevice) and stamp
+  // the mounter's owner SD on VolumeDeviceObject (IoCreateDeviceSecure); disk
+  // mounts do the opposite.
   PDEVICE_OBJECT volumeDeviceObject =
       mountEntry->MountControl.VolumeDeviceObject;
-  PDEVICE_OBJECT diskDeviceObject = mountEntry->MountControl.DiskDeviceObject;
+  PDEVICE_OBJECT ownerDeviceObject =
+      (mountEntry->MountControl.Type == FILE_DEVICE_NETWORK_FILE_SYSTEM)
+          ? volumeDeviceObject
+          : mountEntry->MountControl.DiskDeviceObject;
   if (volumeDeviceObject != NULL) {
     ObReferenceObject(volumeDeviceObject);
   }
-  if (diskDeviceObject != NULL) {
-    ObReferenceObject(diskDeviceObject);
+  if (ownerDeviceObject != NULL && ownerDeviceObject != volumeDeviceObject) {
+    ObReferenceObject(ownerDeviceObject);
   }
   ExReleaseResourceLite(&mountEntry->Resource);
 
   NTSTATUS status;
-  if (volumeDeviceObject == NULL || IsDeletePending(volumeDeviceObject)) {
+  if (!DokanIsCallerAuthorizedForRelease(RequestContext, ownerDeviceObject)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Caller is not authorized to release mount point %ws",
+                       dokanControl.MountPoint);
+    status = STATUS_ACCESS_DENIED;
+  } else if (volumeDeviceObject == NULL ||
+             IsDeletePending(volumeDeviceObject)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
     status = STATUS_DEVICE_REMOVED;
   } else if (!IsMounted(volumeDeviceObject)) {
@@ -477,11 +666,11 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
     status = DokanEventRelease(RequestContext, volumeDeviceObject);
   }
 
+  if (ownerDeviceObject != NULL && ownerDeviceObject != volumeDeviceObject) {
+    ObDereferenceObject(ownerDeviceObject);
+  }
   if (volumeDeviceObject != NULL) {
     ObDereferenceObject(volumeDeviceObject);
-  }
-  if (diskDeviceObject != NULL) {
-    ObDereferenceObject(diskDeviceObject);
   }
   return status;
 }
