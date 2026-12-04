@@ -109,6 +109,12 @@ PDokanFCB GetOrCreateUninitializedFcb(__in PREQUEST_CONTEXT RequestContext,
   return *fcbInTable;
 }
 
+static VOID DokanResetFcbOpenLifetimeFlags(__in PDokanFCB Fcb) {
+  DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
+  DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_DIRECTORY);
+  DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
+}
+
 PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
                       __in PWCHAR FileName, __in USHORT FileNameLength) {
   UNICODE_STRING fn = DokanWrapUnicodeString(FileName, FileNameLength);
@@ -146,11 +152,85 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
     DOKAN_LOG_FINE_IRP(RequestContext, "Found existing FCB %p for %wZ", fcb,
                        &fcb->FileName);
     DokanCancelFcbGarbageCollection(fcb, &fn);
+    if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) == 0) {
+      // No open handles remain (either the FCB is kept alive by a transient
+      // kernel pin such as FlushAllCachedFcb, or its last DokanFreeFCB just
+      // decremented OpenCount before acquiring Vcb->Resource). Reset
+      // per-open-lifetime flags without freeing FileName.Buffer while
+      // references remain active.
+      DokanResetFcbOpenLifetimeFlags(fcb);
+    }
   }
 
+  InterlockedIncrement(&fcb->RefCount);
   InterlockedIncrement(&fcb->OpenCount);
   DokanVCBUnlock(RequestContext->Vcb);
   return fcb;
+}
+
+static VOID DokanReleaseFcbReference(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
+  // Locklessly drop non-final references (RefCount > 1) without acquiring
+  // Vcb->Resource. This preserves the fast path for recursive IRP_MJ_CLOSE
+  // triggered by CcPurgeCacheSection while an outer handle or flush pin holds
+  // a reference (when an FCB lock may already be held on the stack). Keep our
+  // final reference (RefCount >= 1) alive while waiting on Vcb->Resource so no
+  // concurrent DokanGetFCB + DokanFreeFCB cycle can free Fcb out from under
+  // us.
+  LONG oldRef = InterlockedCompareExchange(&Fcb->RefCount, 0, 0);
+  ASSERT(oldRef > 0);
+  while (oldRef > 1) {
+    LONG prevRef =
+        InterlockedCompareExchange(&Fcb->RefCount, oldRef - 1, oldRef);
+    if (prevRef == oldRef) {
+      return;
+    }
+    oldRef = prevRef;
+  }
+
+  DokanVCBLockRW(Vcb);
+  if (InterlockedDecrement(&Fcb->RefCount) != 0) {
+    DokanVCBUnlock(Vcb);
+    return;
+  }
+
+  DokanFCBLockRW(Fcb);
+  // Every caller that increments RefCount from 0 holds Vcb->Resource
+  // exclusively, so RefCount == 0 is stable while we hold Vcb->Resource.
+  if (!DokanScheduleFcbForGarbageCollection(Vcb, Fcb)) {
+    // We get here when garbage collection is disabled or ReplacedByRename is
+    // set.
+    DokanDeleteFcb(Vcb, Fcb, /*RemoveFromTable=*/!Fcb->ReplacedByRename);
+  } else {
+    DokanFCBUnlock(Fcb);
+  }
+
+  DokanVCBUnlock(Vcb);
+}
+
+BOOLEAN DokanTryPinFcb(__in PDokanFCB Fcb) {
+  ASSERT(Fcb != NULL);
+  ASSERT(ExIsResourceAcquiredSharedLite(&Fcb->Vcb->Resource));
+  if (InterlockedCompareExchange(&Fcb->OpenCount, 0, 0) <= 0) {
+    return FALSE;
+  }
+
+  LONG oldRef = InterlockedCompareExchange(&Fcb->RefCount, 0, 0);
+  while (oldRef > 0) {
+    LONG prevRef =
+        InterlockedCompareExchange(&Fcb->RefCount, oldRef + 1, oldRef);
+    if (prevRef == oldRef) {
+      return TRUE;
+    }
+    oldRef = prevRef;
+  }
+  return FALSE;
+}
+
+VOID DokanUnpinFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
+  ASSERT(Vcb != NULL);
+  ASSERT(Fcb != NULL);
+  ASSERT(Fcb->Vcb == Vcb);
+  DokanReleaseFcbReference(Vcb, Fcb);
 }
 
 NTSTATUS
@@ -193,30 +273,8 @@ DokanFreeFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
 
   ASSERT(Fcb->Vcb == Vcb);
 
-  // We need to be able to remove a FileObject that is not the final one,
-  // without the VCB lock. This is because CcPurgeCacheSection may trigger a
-  // close of one FileObject from within a cleanup of another (with the same
-  // FCB). In that case, there is already a FCB lock held below us on the stack,
-  // making it unsafe to acquire a VCB lock.
-  if (InterlockedDecrement(&Fcb->OpenCount) != 0) {
-    return STATUS_SUCCESS;
-  }
-
-  DokanVCBLockRW(Vcb);
-  DokanFCBLockRW(Fcb);
-
-  // Note that the OpenCount could theoretically be nonzero if incremented by
-  // another thread after the early return and before the locking of the VCB.
-  // The code that increments it does so with the VCB locked, so at this point
-  // we are sure.
-  if (Fcb->OpenCount == 0 && !DokanScheduleFcbForGarbageCollection(Vcb, Fcb)) {
-    // We get here when garbage collection is disabled.
-    DokanDeleteFcb(Vcb, Fcb, /*RemoveFromTable=*/!Fcb->ReplacedByRename);
-  } else {
-    DokanFCBUnlock(Fcb);
-  }
-
-  DokanVCBUnlock(Vcb);
+  InterlockedDecrement(&Fcb->OpenCount);
+  DokanReleaseFcbReference(Vcb, Fcb);
   return STATUS_SUCCESS;
 }
 
@@ -227,6 +285,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ASSERT(Fcb->UncleanCount == 0);
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
+  ASSERT(Fcb->RefCount == 0);
 
   if (DeleteFromTable) {
     BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &Fcb);
@@ -292,9 +351,7 @@ VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
     RemoveEntryList(&Fcb->NextGarbageCollectableFcb);
     Fcb->NextGarbageCollectableFcb.Flink = NULL;
     Fcb->GarbageCollectionGracePeriodPassed = FALSE;
-    DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
-    DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_DIRECTORY);
-    DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
+    DokanResetFcbOpenLifetimeFlags(Fcb);
   } else {
     // It's not actually scheduled for GC, so this function is a no-op aside
     // from its obligation to clean up the string.
