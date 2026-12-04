@@ -54,6 +54,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix `PAGE_FAULT_IN_NONPAGED_AREA` (`0x50`) use-after-free in
+  `DokanCompareFcb` when renaming a displaced FCB (`ReplacedByRename == TRUE`)
+  and fix NULL dereference on `RtlInsertElementGenericTableAvl` allocation
+  failure in `DokanRenameFcb` (#1381).
 - Kernel - Fix IRP cancellation, oplock-retry, teardown, reply-bounds, and
   mount-handoff races: defer `IoMarkIrpPending` until after `Irp->Cancel`
   back-out under `ListLock`, defer `IRP_MJ_CREATE` and `IRP_MJ_CLEANUP`
