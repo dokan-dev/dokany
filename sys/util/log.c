@@ -249,10 +249,8 @@ PCHAR DokanGetMinorFunctionStr(UCHAR MajorFunction, UCHAR MinorFunction) {
     case IRP_MJ_FLUSH_BUFFERS: {
       switch (MinorFunction) {
         CASE_STR(IRP_MN_FLUSH_AND_PURGE)
-#if (NTDDI_VERSION >= NTDDI_WIN8)
         CASE_STR(IRP_MN_FLUSH_DATA_ONLY)
         CASE_STR(IRP_MN_FLUSH_NO_SYNC)
-#endif
 #if (NTDDI_VERSION >= NTDDI_WIN10_RS1)
         CASE_STR(IRP_MN_FLUSH_DATA_SYNC_ONLY)
 #endif
