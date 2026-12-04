@@ -202,12 +202,8 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
             //  Set OplockCount to nonzero if FsRtl denies access
             //  based on current byte-range lock state.
             //
-            if (DokanFsRtlCheckLockForOplockRequest) // Win8+
-              oplockCount = (ULONG)!DokanFsRtlCheckLockForOplockRequest(
-                  &fcb->FileLock, &fcb->AdvancedFCBHeader.AllocationSize);
-            else
-              oplockCount = (ULONG)FsRtlAreThereCurrentOrInProgressFileLocks(
-                  &fcb->FileLock);
+            oplockCount = (ULONG)!FsRtlCheckLockForOplockRequest(
+                &fcb->FileLock, &fcb->AdvancedFCBHeader.AllocationSize);
           }
         } else {
           oplockCount = fcb->UncleanCount;
@@ -539,7 +535,7 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
       status == STATUS_BUFFER_TOO_SMALL ? 0 : eventInfo->PullEventTimeoutMs;
   LARGE_INTEGER timeout;
   if (waitTimeoutMs) {
-    DokanQuerySystemTime(&timeout);
+    KeQuerySystemTimePrecise(&timeout);
     timeout.QuadPart += (LONGLONG)waitTimeoutMs * 10000; // Ms to 100 nano
   }
 
