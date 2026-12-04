@@ -1226,8 +1226,11 @@ ULONG PointerAlignSize(ULONG sizeInBytes);
 
 VOID DokanCreateMountPoint(__in PDokanDCB Dcb);
 
-VOID FlushFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB fcb,
-              __in_opt PFILE_OBJECT fileObject);
+VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
+                           __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
+                           __in_opt PLARGE_INTEGER FileOffset,
+                           __in ULONG Length, __in BOOLEAN Purge,
+                           __in BOOLEAN FlushImageSection);
 
 BOOLEAN
 DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement);
