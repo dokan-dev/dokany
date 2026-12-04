@@ -119,10 +119,8 @@ inline PVOID DokanAllocZero(SIZE_T size) {
 #define DOKAN_CHECK_INTERVAL (1000 * 5)                     // in millisecond
 
 extern LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
-#define DokanAllocateIrpEntry()                                                \
+#define DokanAllocateIrpEntry() \
   ExAllocateFromLookasideListEx(&DokanIrpEntryLookasideList)
-#define DokanFreeIrpEntry(IrpEntry)                                            \
-  ExFreeToLookasideListEx(&DokanIrpEntryLookasideList, IrpEntry)
 
 //
 //  Undocumented definition of ExtensionFlags
@@ -266,6 +264,7 @@ typedef struct _DokanDiskControlBlock {
   ULONG IrpTimeout;
   ULONG SessionId;
   IO_REMOVE_LOCK RemoveLock;
+  EX_RUNDOWN_REF CancelWorkRundown;
 
   // If true, we know the requested mount point is occupied by a dokan drive we
   // can't remove, so force the mount manager to auto-assign a different drive
@@ -298,6 +297,10 @@ typedef struct _DokanDiskControlBlock {
   ULONG MountOptions;
 
 } DokanDCB, *PDokanDCB;
+
+// Sentinel SessionId marking a mount visible across all sessions (global), and
+// returned by GetCurrentSessionId when IoGetRequestorSessionId fails.
+#define DOKAN_GLOBAL_SESSION_ID ((ULONG) - 1)
 
 #define MAX_PATH 260
 
@@ -798,6 +801,17 @@ typedef struct _IRP_ENTRY {
   NTSTATUS AsyncStatus;
   LARGE_INTEGER TickCount;
   PIRP_LIST IrpList;
+  // Transient non-owning pointer into the FSCTL_EVENT_PROCESS_N_PULL input
+  // buffer; only valid synchronously during DokanCompleteIrp before
+  // DokanFreeIrpEntry.
+  PEVENT_INFORMATION EventInfo;
+  // Pre-allocated work item for PASSIVE_LEVEL cancellation cleanup of
+  // IRP_MJ_CREATE and IRP_MJ_CLEANUP IRPs (freed by DokanFreeIrpEntry if
+  // unused).
+  PIO_WORKITEM CancelWorkItem;
+  // TRUE while this IRP_ENTRY holds a reference on
+  // RequestContext.Dcb->CancelWorkRundown (released by DokanFreeIrpEntry).
+  BOOLEAN CancelRundownAcquired;
 } IRP_ENTRY, *PIRP_ENTRY;
 
 typedef struct _DEVICE_ENTRY {
@@ -989,13 +1003,36 @@ AllocateEventContext(__in PREQUEST_CONTEXT RequestContext,
 
 VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
 
+// Frees any stashed large-write EVENT_CONTEXT stored in
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT].
+VOID DokanFreePendingWriteEventContext(__in PIRP Irp);
+
+// Frees an IRP_ENTRY to DokanIrpEntryLookasideList, releasing any unused
+// CancelWorkItem and CancelWorkRundown reference. Safe at <= DISPATCH_LEVEL.
+VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry);
+
+// Pre-allocates an IRP_ENTRY with a CancelWorkItem for an oplock-parked
+// IRP_MJ_CREATE without acquiring CancelWorkRundown (so unmount cannot deadlock
+// waiting on a parked oplock). Returns NULL on OOM.
+PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject);
+
 NTSTATUS
 DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_CONTEXT EventContext);
 
-VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext);
+// Registers an oplock-broken IRP_MJ_CREATE for retry, falling back to async
+// cancellation on failure. Unconditionally takes ownership of
+// FallbackCancelEntry (which must be allocated via
+// DokanAllocateCreateCancelEntry).
+VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
+                                  __in PIRP_ENTRY FallbackCancelEntry);
 
+// Defers DokanCancelCreateIrp for a failed/canceled oplock-parked Create IRP
+// to a PASSIVE_LEVEL system worker thread; safe at <= DISPATCH_LEVEL or with
+// FCB locks held. Unconditionally takes ownership of CancelEntry (which must
+// be allocated via DokanAllocateCreateCancelEntry).
 VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
+                                     __in PIRP_ENTRY CancelEntry,
                                      __in NTSTATUS Status);
 
 VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
@@ -1165,17 +1202,21 @@ BOOLEAN IsDeletePending(__in PDEVICE_OBJECT DeviceObject);
 
 BOOLEAN IsUnmountPendingVcb(__in PDokanVCB vcb);
 
-// Insert a new mount entry for the given DokanControl.
-BOOLEAN InsertMountEntry(PDOKAN_GLOBAL DokanGlobal,
-                         PDOKAN_CONTROL DokanControl);
+// Inserts a new mount entry for the given DokanControl. Returns TRUE on
+// success, or FALSE if allocation fails.
+BOOLEAN InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
+                         __in PDOKAN_CONTROL DokanControl);
 
 // Returns the mount entry for the given DokanControl if present.
 // The mount entry returned has its resource locked
 // and must be released when its access is no longer required.
-// This function should not be called while already holding a MountEntry lock.
+// Caller must be in a critical region and must not hold any MountEntry lock.
+// clang-format off
 _Ret_maybenull_
-_When_(ExclusiveLock, _Acquires_exclusive_lock_(return->Resource))
-_When_(!ExclusiveLock, _Acquires_shared_lock_(return->Resource))
+_When_(return != NULL && ExclusiveLock,
+       _Acquires_exclusive_lock_(return->Resource))
+_When_(return != NULL && !ExclusiveLock,
+       _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
                             __in PDOKAN_CONTROL DokanControl,
                             __in BOOLEAN ExclusiveLock);
@@ -1183,13 +1224,17 @@ PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
 // Returns the mount entry for the given names if present.
 // The mount entry returned has its resource locked
 // and must be released when its access is no longer required.
+// Caller must be in a critical region and must not hold any MountEntry lock.
 _Ret_maybenull_
-_When_(ExclusiveLock, _Acquires_exclusive_lock_(return->Resource))
-_When_(!ExclusiveLock, _Acquires_shared_lock_(return->Resource))
+_When_(return != NULL && ExclusiveLock,
+       _Acquires_exclusive_lock_(return->Resource))
+_When_(return != NULL && !ExclusiveLock,
+       _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
                                   __in PUNICODE_STRING DiskDeviceName,
-                                  __in PUNICODE_STRING UNCName,
+                                  __in_opt PUNICODE_STRING UNCName,
                                   __in BOOLEAN ExclusiveLock);
+// clang-format on
 
 NTSTATUS DokanAllocateMdl(__in PREQUEST_CONTEXT RequestContext,
                           __in ULONG Length);

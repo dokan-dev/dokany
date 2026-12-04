@@ -921,7 +921,8 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
   RtlCopyMemory(dokanControl.DeviceName, dcb->DiskDeviceName->Buffer,
                 dcb->DiskDeviceName->Length);
-  if (dcb->UNCName->Buffer != NULL && dcb->UNCName->Length > 0) {
+  if (dcb->UNCName != NULL && dcb->UNCName->Buffer != NULL &&
+      dcb->UNCName->Length > 0) {
     RtlCopyMemory(dokanControl.UNCName, dcb->UNCName->Buffer,
                   dcb->UNCName->Length);
   }

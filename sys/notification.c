@@ -183,18 +183,14 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     DokanCancelCreateIrp(RequestContext, Status);
   } else {
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP) {
+      FsRtlEnterFileSystem();
       DokanExecuteCleanup(RequestContext);
+      FsRtlExitFileSystem();
       // Windows FSDs must never fail IRP_MJ_CLEANUP once local handle state
       // has been torn down (see DokanDispatchCleanup).
       Status = STATUS_SUCCESS;
     } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      PVOID eventContext =
-          RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
-      if (eventContext != NULL) {
-        DokanFreeEventContext(eventContext);
-        RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
-            NULL;
-      }
+      DokanFreePendingWriteEventContext(RequestContext->Irp);
     }
     RequestContext->Irp->IoStatus.Information = 0;
     DokanCompleteIrpRequest(RequestContext->Irp, Status);
@@ -212,13 +208,15 @@ VOID ReleasePendingIrp(__in PIRP_LIST PendingIrp) {
     listHead = RemoveHeadList(&completeList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     requestContext = irpEntry->RequestContext;
-    DokanFreeIrpEntry(irpEntry);
     DOKAN_LOG_("[%s][%s] FileObject=%p",
                DokanGetMajorFunctionStr(requestContext.IrpSp->MajorFunction),
                DokanGetMinorFunctionStr(requestContext.IrpSp->MajorFunction,
                                         requestContext.IrpSp->MinorFunction),
                requestContext.IrpSp->FileObject);
     DokanCancelPendingIrp(&requestContext, STATUS_CANCELLED);
+    // Free after completion so CancelWorkRundown remains held until cleanup
+    // finishes.
+    DokanFreeIrpEntry(irpEntry);
   }
 }
 
@@ -245,17 +243,22 @@ VOID RetryIrps(__in PIRP_LIST PendingRetryIrp) {
   PLIST_ENTRY listHead;
   LIST_ENTRY retryList;
   PIRP_ENTRY irpEntry;
-  PIRP irp;
-  PDEVICE_OBJECT deviceObject = NULL;
 
   MoveIrpList(PendingRetryIrp, &retryList);
   while (!IsListEmpty(&retryList)) {
     listHead = RemoveHeadList(&retryList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    irp = irpEntry->RequestContext.Irp;
-    deviceObject = irpEntry->RequestContext.DeviceObject;
+    REQUEST_CONTEXT requestContext = irpEntry->RequestContext;
+    if (requestContext.ForcedCanceled) {
+      DokanCancelCreateIrp(&requestContext, STATUS_CANCELLED);
+    } else if (IsUnmountPendingVcb(requestContext.Vcb)) {
+      DokanCancelPendingIrp(&requestContext, STATUS_NO_SUCH_DEVICE);
+    } else {
+      DokanBuildRequest(requestContext.DeviceObject, requestContext.Irp);
+    }
+    // Keep irpEntry alive across retry/cancel so CancelWorkRundown is not
+    // released before completion finishes.
     DokanFreeIrpEntry(irpEntry);
-    DokanBuildRequest(deviceObject, irp);
   }
 }
 
@@ -394,6 +397,9 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanStopFcbGarbageCollectorThread(vcb);
   ClearLongFlag(vcb->Flags, VCB_MOUNTED);
 
+  // Wait for all in-flight cancel work items before tearing down device
+  // objects.
+  ExWaitForRundownProtectionRelease(&dcb->CancelWorkRundown);
   DokanCleanupAllChangeNotificationWaiters(vcb);
   IoReleaseRemoveLockAndWait(&dcb->RemoveLock, RequestContext);
 
@@ -412,7 +418,7 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "IoGetRequestorSessionId failed %s",
                        DokanGetNTSTATUSStr(status));
-    return (ULONG)-1;
+    return DOKAN_GLOBAL_SESSION_ID;
   }
   DOKAN_LOG_FINE_IRP(RequestContext, "Session number: %lu", sessionNumber);
   return sessionNumber;
@@ -618,11 +624,19 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
                   szMountPoint->Length);
   }
 
-  // FindMountEntry already enforces session scoping for session-scoped mounts
-  // (matching the caller's session or global SessionId == (ULONG)-1).
-  dokanControl.SessionId = GetCurrentSessionId(RequestContext);
+  // FindMountEntry enforces session scoping for session-scoped mounts
+  // (matching the caller's session or global DOKAN_GLOBAL_SESSION_ID).
+  ULONG sessionId = GetCurrentSessionId(RequestContext);
+  if (RequestContext->Irp->RequestorMode != KernelMode &&
+      sessionId == DOKAN_GLOBAL_SESSION_ID) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unable to resolve requestor session ID for %ws",
+                       dokanControl.MountPoint);
+    return STATUS_ACCESS_DENIED;
+  }
+  dokanControl.SessionId = sessionId;
   mountEntry = FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
-                 /*ExclusiveLock=*/FALSE);
+                              /*ExclusiveLock=*/FALSE);
   if (mountEntry == NULL) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Cannot found device associated to mount point %ws",
                   dokanControl.MountPoint);
