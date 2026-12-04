@@ -186,14 +186,18 @@ Return Value:
     // Request will not reach Userland and therefore `DokanCompleteCleanup`
     // will not run, releasing the resources now.
     if (!fcb->BlockUserModeDispatch) {
-      FlushFcb(RequestContext, fcb, fileObject);
+      DokanFlushAndPurgeFcb(RequestContext, fcb, fileObject,
+                            /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
+                            /*FlushImageSection=*/TRUE);
     }
     fileObject->Flags |= FO_CLEANUP_COMPLETE;
     DokanExecuteCleanup(RequestContext);
     return STATUS_SUCCESS;
   }
 
-  FlushFcb(RequestContext, fcb, fileObject);
+  DokanFlushAndPurgeFcb(RequestContext, fcb, fileObject, /*FileOffset=*/NULL,
+                        /*Length=*/0, /*Purge=*/TRUE,
+                        /*FlushImageSection=*/TRUE);
 
   DokanFCBLockRW(fcb);
 

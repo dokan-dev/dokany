@@ -157,11 +157,11 @@ Return Value:
       noCache = TRUE;
     }
 
-    if (!isPagingIo && (fileObject->SectionObjectPointer != NULL) &&
-        (fileObject->SectionObjectPointer->DataSectionObject != NULL)) {
-      CcFlushCache(&fcb->SectionObjectPointers,
-                   &RequestContext->IrpSp->Parameters.Read.ByteOffset,
-                   RequestContext->IrpSp->Parameters.Read.Length, NULL);
+    if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
+      DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
+                            &RequestContext->IrpSp->Parameters.Read.ByteOffset,
+                            RequestContext->IrpSp->Parameters.Read.Length,
+                            /*Purge=*/FALSE, /*FlushImageSection=*/FALSE);
     }
 
     DokanFCBLockRO(fcb);
