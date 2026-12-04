@@ -72,10 +72,14 @@ integrity / HVCI checks for `dokan3.sys`) active from the first load of the
 driver. Each OS runs two shards in parallel; together they match the full
 former AppVeyor FsTest coverage:
 
+<!-- markdownlint-disable MD013 -->
+
 | Shard | Tests |
 | :--- | :--- |
-| `shard1` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64, x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `driveRemovable`) |
-| `shard2` | `samples/mirror_test.ps1` x64 (`driveMntMgr`, `driveRemovableMntMgr`, `netUnc`), x86 (`drive`, `netUnc`) |
+| `shard1` | `samples/memfs_test.ps1` (x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `netUnc`), x86 (`drive`) |
+| `shard2` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64); `samples/mirror_test.ps1` x64 (`driveRemovable`, `driveMntMgr`, `driveRemovableMntMgr`), x86 (`netUnc`) |
+
+<!-- markdownlint-enable MD013 -->
 
 Each mount runs `fsx`, `dokan_fstest` against the `tests/fstest/baselines` manifests, and HLK IFSTest
 against the [`tests/ifstest/baselines`](../../tests/ifstest/baselines/schema.md) manifests,
@@ -162,9 +166,13 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 
 ### Changing or rebalancing shards
 
-1. Update [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1): update `[ValidateSet(...)]`, the real-NTFS
-   `--strict` gate condition (`if ($Shard -in @('all', 'shard1'))`), and the `switch ($Shard)` block
-   (keeping `all` equal to the union of all shards).
+1. Update [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1): update
+   `[ValidateSet(...)]`, the real-NTFS `--strict` gate condition
+   (`if ($Shard -in @('all', 'shard2'))` — keep the literal
+   `if ($Shard -in @('all', 'shardN'))` form expected by
+   `scripts/ci/test_ci_scripts.sh`), and the `switch ($Shard)` block (keeping
+   `all` equal to the disjoint union of all shards, which `test_ci_scripts.sh`
+   verifies).
 2. Update [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml): update
    `jobs.vm-test.strategy.matrix.shard`.
 

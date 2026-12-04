@@ -9,10 +9,7 @@ Add-VisualStudio-Path
 # EV_CERTTHUMBPRINT - EV Sign certificat thumb print
 # CHOCO_API_KEY - Chocolatey API key to publish new installers
 
-if (!(Test-Path -Path .\dokan_wix\SetAssemblyVersion\bin\Release\SetAssemblyVersion.exe)) {
-	Exec-External { msbuild .\dokan_wix\SetAssemblyVersion.sln /p:Configuration=Release /p:Platform="Any CPU" /t:rebuild }
-}
-Exec-External { .\dokan_wix\SetAssemblyVersion\bin\Release\SetAssemblyVersion CHANGELOG.md .\dokan_wix\version.xml . }
+& .\scripts\set_assembly_version.ps1 -ChangelogPath .\CHANGELOG.md -VersionXmlPath .\dokan_wix\version.xml -RepoRoot .
 Write-Host Build dokan version done !
 
 Exec-External { .\scripts\build.ps1 }
@@ -49,8 +46,8 @@ if (Test-Path -LiteralPath (Join-Path $msys2Dir 'usr\bin\bash.exe') -PathType Le
 }
 
 Write-Output "Build installer ..."
-# Nuget restore sln fails to restore all the project of the solution for some reason so lets do it manually
-Get-ChildItem .\dokan_wix -Include ('*.wixproj', '*.vcxproj') -Recurse | ForEach-Object { nuget restore $_.FullName -SolutionDirectory .\dokan_wix }
+Exec-External { nuget restore .\dokan_wix\WiXCA\packages.config -PackagesDirectory .\dokan_wix\packages }
+Exec-External { msbuild .\dokan_wix\Dokan_WiX.sln /t:Restore /m /nodeReuse:False /p:Platform="Mixed Platforms" }
 Exec-External { msbuild .\dokan_wix\Dokan_WiX.sln /p:Configuration=Release /p:Platform="Mixed Platforms" /t:rebuild /fileLogger }
 copy .\dokan_wix\Bootstrapper\bin\x86\Release\DokanSetup.exe .\dokan_wix\
 copy .\dokan_wix\bin\x64\Release\Dokan_x64.msi .\dokan_wix\
