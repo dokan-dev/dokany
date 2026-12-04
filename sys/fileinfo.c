@@ -317,15 +317,29 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
-VOID FlushFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
-              __in_opt PFILE_OBJECT FileObject) {
-  UNREFERENCED_PARAMETER(RequestContext);
+// Centralizes cache flush, paging-I/O drain fence, and optional cache purge /
+// cache-map teardown for an FCB. Callers must not hold Vcb->Resource,
+// PagingIoResource, or Fcb->AdvancedFCBHeader.Resource (MainResource) across
+// this call: paging I/O paths still acquire MainResource to copy Fcb->FileName
+// (so holding MainResource across CcFlushCache would deadlock with Cc/Mm, and
+// this helper deliberately defers acquiring MainResource until paging paths
+// stop taking it). PagingIoResource is acquired only briefly as a
+// serialization fence between CcFlushCache and CcPurgeCacheSection.
+VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
+                           __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
+                           __in_opt PLARGE_INTEGER FileOffset,
+                           __in ULONG Length, __in BOOLEAN Purge,
+                           __in BOOLEAN FlushImageSection) {
+  ASSERT(FileObject == NULL || Purge);
 
   if (Fcb == NULL) {
     return;
   }
 
-  if (Fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+  ASSERT(!ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
+
+  if (FlushImageSection &&
+      Fcb->SectionObjectPointers.ImageSectionObject != NULL) {
     DOKAN_LOG_FINE_IRP(
         RequestContext,
         "MmFlushImageSection FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
@@ -343,17 +357,20 @@ VOID FlushFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
           RequestContext,
           "CcFlushCache FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
           Fcb->OpenCount, Fcb->UncleanCount);
-      CcFlushCache(&Fcb->SectionObjectPointers, NULL, 0, NULL);
+      CcFlushCache(&Fcb->SectionObjectPointers, FileOffset, Length, NULL);
     }
 
-    DokanPagingIoLockRW(Fcb);
-    DokanPagingIoUnlock(Fcb);
+    if (Purge) {
+      DokanPagingIoLockRW(Fcb);
+      DokanPagingIoUnlock(Fcb);
 
-    CcPurgeCacheSection(&Fcb->SectionObjectPointers, NULL, 0, FALSE);
-    if (FileObject != NULL) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "CcUninitializeCacheMap FileObject=%p",
-                         FileObject);
-      CcUninitializeCacheMap(FileObject, NULL, NULL);
+      CcPurgeCacheSection(&Fcb->SectionObjectPointers, FileOffset, Length,
+                          FALSE);
+      if (FileObject != NULL) {
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "CcUninitializeCacheMap FileObject=%p", FileObject);
+        CcUninitializeCacheMap(FileObject, NULL, NULL);
+      }
     }
     DOKAN_LOG_FINE_IRP(
         RequestContext,
@@ -427,7 +444,9 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
         RequestContext,
         "FlushAllCachedFcb file passed in. Flush only: FCB=%p FileObject=%p.",
         FcbRelatedTo, FileObject);
-    FlushFcb(RequestContext, FcbRelatedTo, FileObject);
+    DokanFlushAndPurgeFcb(RequestContext, FcbRelatedTo, FileObject,
+                          /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
+                          /*FlushImageSection=*/TRUE);
     return;
   }
 
@@ -474,7 +493,9 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
   for (ULONG i = 0; i < count; ++i) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Flush pinned FCB=%p if it is possible.",
                        fcbs[i]);
-    FlushFcb(RequestContext, fcbs[i], NULL);
+    DokanFlushAndPurgeFcb(RequestContext, fcbs[i], /*FileObject=*/NULL,
+                          /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
+                          /*FlushImageSection=*/TRUE);
     DokanUnpinFcb(vcb, fcbs[i]);
   }
 
@@ -676,12 +697,9 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
         }
 
         if (!isPagingIo) {
-          CcFlushCache(&fcb->SectionObjectPointers, NULL, 0, NULL);
-
-          DokanPagingIoLockRW(fcb);
-          DokanPagingIoUnlock(fcb);
-
-          CcPurgeCacheSection(&fcb->SectionObjectPointers, NULL, 0, FALSE);
+          DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
+                                /*FileOffset=*/NULL, /*Length=*/0,
+                                /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
         }
       }
       DOKAN_LOG_FINE_IRP(
@@ -826,21 +844,24 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     RtlCopyMemory(eventContext->Operation.SetFile.FileName,
                   fcb->FileName.Buffer, fcb->FileName.Length);
 
-    // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
-    status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
-                              DokanOplockComplete,
-                              DokanPrePostIrp);
-    //
-    //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
-    //  to service an oplock break and we need to leave now.
-    //
-    if (status != STATUS_SUCCESS) {
-      if (status == STATUS_PENDING) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned STATUS_PENDING");
-      } else {
-        DokanFreeEventContext(eventContext);
+    if (!isPagingIo) {
+      // FsRtlCheckOpLock is called with non-NULL completion routine - not
+      // blocking.
+      status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
+                                DokanOplockComplete, DokanPrePostIrp);
+      //
+      //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
+      //  to service an oplock break and we need to leave now.
+      //
+      if (status != STATUS_SUCCESS) {
+        if (status == STATUS_PENDING) {
+          DOKAN_LOG_FINE_IRP(RequestContext,
+                             "FsRtlCheckOplock returned STATUS_PENDING");
+        } else {
+          DokanFreeEventContext(eventContext);
+        }
+        __leave;
       }
-      __leave;
     }
 
     // register this IRP to waiting IRP list and make it pending status
@@ -931,22 +952,23 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       __leave;
     }
 
-    // Note that we do not acquire the resource for paging file
-    // operations in order to avoid deadlock with Mm
-    if (!(RequestContext->Irp->Flags & IRP_PAGING_IO)) {
-      // If we are going to change the FileName on the FCB, then we want the VCB
-      // locked so that we don't race with the loop in create.c that searches
-      // currently open FCBs for a matching name. However, we need to lock that
-      // before the FCB so that the lock order is consistent everywhere.
-      if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-          (infoClass == FileRenameInformation ||
-           infoClass == FileRenameInformationEx)) {
-        DokanVCBLockRW(RequestContext->Vcb);
-        vcbLocked = TRUE;
-      }
-      DokanFCBLockRW(fcb);
-      fcbLocked = TRUE;
+    // Do not acquire FCB/VCB locks or emit change notifications for paging I/O
+    // to avoid deadlock with Mm/Cc and unlocked FCB FileName reads.
+    if (BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
+      __leave;
     }
+
+    // If we are going to change the FileName on the FCB, then we want the VCB
+    // locked so that we don't race with the loop in create.c that searches
+    // currently open FCBs for a matching name. However, we need to lock that
+    // before the FCB so that the lock order is consistent everywhere.
+    if (infoClass == FileRenameInformation ||
+        infoClass == FileRenameInformationEx) {
+      DokanVCBLockRW(RequestContext->Vcb);
+      vcbLocked = TRUE;
+    }
+    DokanFCBLockRW(fcb);
+    fcbLocked = TRUE;
 
     switch (infoClass) {
     case FileDispositionInformation:

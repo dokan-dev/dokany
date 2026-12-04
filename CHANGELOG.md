@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix unlocked `Fcb->FileName` reads during paging-I/O change
+  notifications in `DokanCompleteWrite` and `DokanCompleteSetInformation`
+  (racing `DokanRenameFcb`), skip `DokanCheckOplock` on paging
+  `IRP_MJ_SET_INFORMATION`, and centralize FCB cache flush/purge calls into
+  `DokanFlushAndPurgeFcb` (#1381).
 - Kernel - Avoid holding `Vcb->Resource` across Cc/Mm flush and purge calls in
   `FlushAllCachedFcb` by pinning matching cached descendant FCBs under a shared
   VCB lock (`RtlEnumerateGenericTableWithoutSplayingAvl` + `DokanTryPinFcb` /

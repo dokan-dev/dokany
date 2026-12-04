@@ -104,23 +104,13 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       isSynchronousIo = TRUE;
     }
 
-    if (!isPagingIo && (fileObject->SectionObjectPointer != NULL) &&
-        (fileObject->SectionObjectPointer->DataSectionObject != NULL)) {
-
-      CcFlushCache(&fcb->SectionObjectPointers,
-                   writeToEoF
-                       ? NULL
-                       : &RequestContext->IrpSp->Parameters.Write.ByteOffset,
-                   RequestContext->IrpSp->Parameters.Write.Length, NULL);
-
-      DokanPagingIoLockRW(fcb);
-      DokanPagingIoUnlock(fcb);
-
-      CcPurgeCacheSection(
-          &fcb->SectionObjectPointers,
+    if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
+      DokanFlushAndPurgeFcb(
+          RequestContext, fcb, /*FileObject=*/NULL,
           writeToEoF ? NULL
                      : &RequestContext->IrpSp->Parameters.Write.ByteOffset,
-          RequestContext->IrpSp->Parameters.Write.Length, FALSE);
+          writeToEoF ? 0 : RequestContext->IrpSp->Parameters.Write.Length,
+          /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
     }
 
     // Cannot write at end of the file when using paging IO
@@ -347,23 +337,21 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
-
-    //Check if file size changed
+    // Check if file size changed
     if (fcb->AdvancedFCBHeader.FileSize.QuadPart <
         EventInfo->Operation.Write.CurrentByteOffset.QuadPart) {
-
+      // Skip change notifications on paging I/O: we do not acquire the FCB
+      // lock on paging writes (avoiding deadlock with Mm/Cc), and reading
+      // fcb->FileName unlocked would race DokanRenameFcb. Paging-only writes
+      // report size/write changes on SetEndOfFile or Cleanup.
       if (!isPagingIo) {
         DokanFCBLockRO(fcb);
-      }
-
-      DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
-                              FILE_ACTION_MODIFIED);
-
-      if (!isPagingIo) {
+        DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
+                                FILE_ACTION_MODIFIED);
         DokanFCBUnlock(fcb);
       }
 
-      //Update size with new offset
+      // Update size with new offset
       InterlockedExchange64(
           &fcb->AdvancedFCBHeader.FileSize.QuadPart,
           EventInfo->Operation.Write.CurrentByteOffset.QuadPart);
