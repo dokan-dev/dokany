@@ -394,8 +394,25 @@ if (($combinedSorted -join ',') -ne ($allSorted -join ',')) {
 }
 Write-Output 'run_guest_tests.ps1 shard partition contract tests passed.'
 
-# scripts/set_assembly_version.ps1 end-to-end fixture tests (including relative paths when $PWD != [Environment]::CurrentDirectory)
+# scripts/set_assembly_version.ps1: verify tracked .rc manifest stays in sync with git ls-files '*.rc'
 $savScriptPath = (Resolve-Path 'scripts/set_assembly_version.ps1').Path
+$savAst = [System.Management.Automation.Language.Parser]::ParseFile($savScriptPath, [ref]$null, [ref]$null)
+$rcAssign = $savAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$script:ResourceFiles'
+}, $true)
+if ($null -eq $rcAssign) { throw 'Could not find $script:ResourceFiles in scripts/set_assembly_version.ps1' }
+$declaredRcs = @($rcAssign.Right.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.StringConstantExpressionAst]
+}, $true) | ForEach-Object { $_.Value } | Sort-Object)
+$trackedRcs = @(& git ls-files '*.rc' | Sort-Object)
+if (($declaredRcs -join ',') -ne ($trackedRcs -join ',')) {
+    throw "set_assembly_version.ps1 ResourceFiles ($($declaredRcs -join ',')) != git ls-files '*.rc' ($($trackedRcs -join ','))"
+}
+
+# scripts/set_assembly_version.ps1 end-to-end fixture tests (including relative paths when $PWD != [Environment]::CurrentDirectory)
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $savFixture = Join-Path -Path $PSScriptRoot -ChildPath 'set_assembly_version_fixture'
 foreach ($sub in @('dokan', 'dokan_fuse/src', 'dokan_np', 'sys', 'dokan_wix', 'packages/fake')) {
@@ -410,8 +427,20 @@ $fixtureChangelog = Join-Path $savFixture 'CHANGELOG.md'
 $clText = [System.IO.File]::ReadAllText($fixtureChangelog, $utf8NoBom)
 $clText = ([regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
 [System.IO.File]::WriteAllText($fixtureChangelog, $clText, $utf8NoBom)
-if (-not $clText.Contains('2.3.1.1000') -and -not ([regex]'## \[\d+\.\d+\.\d+\.\d+\]').IsMatch($clText)) {
+if (-not ([regex]'## \[(?!3\.1\.2\.0042\])\d+\.\d+\.\d+\.\d+\]').IsMatch($clText)) {
     throw 'Fixture CHANGELOG.md lost historical versions during test setup'
+}
+
+# Exercise -WhatIf (must not modify any files)
+$beforeXml = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
+Push-Location -LiteralPath $savFixture
+try {
+    & $savScriptPath -ChangelogPath '.\CHANGELOG.md' -VersionXmlPath '.\dokan_wix\version.xml' -RepoRoot '.' -WhatIf | Out-Null
+} finally {
+    Pop-Location
+}
+if ([System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom) -cne $beforeXml) {
+    throw 'set_assembly_version.ps1 -WhatIf unexpectedly modified version.xml'
 }
 
 # Exercise relative paths from Push-Location where PowerShell $PWD differs from [Environment]::CurrentDirectory
