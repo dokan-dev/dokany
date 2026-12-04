@@ -71,18 +71,12 @@ VOID IncrementVcbLogCacheCount();
   KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL, "[dokan3]" Format "\n",  \
              __VA_ARGS__));
 
-#if (NTDDI_VERSION >= NTDDI_WIN8)
-#define DokanQuerySystemTime KeQuerySystemTimePrecise
-#else
-#define DokanQuerySystemTime KeQuerySystemTime
-#endif
-
 #define DOKAN_PUSH_LOG(RequestContext, Format, ...)                          \
   {                                                                          \
     LARGE_INTEGER SysTime;                                                   \
     LARGE_INTEGER LocalTime;                                                 \
     TIME_FIELDS TimeFields;                                                  \
-    DokanQuerySystemTime(&SysTime);                                          \
+    KeQuerySystemTimePrecise(&SysTime);                                      \
     ExSystemTimeToLocalTime(&SysTime, &LocalTime);                           \
     RtlTimeToTimeFields(&LocalTime, &TimeFields);                            \
     PushDokanLogEntry(RequestContext, "[%02d:%02d:%02d.%03d]" Format,        \

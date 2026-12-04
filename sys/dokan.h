@@ -54,18 +54,6 @@ extern LOOKASIDE_LIST_EX g_DokanFcbAvlNodeLookasideList;
 extern size_t g_DokanFcbAvlNodeSize;
 extern BOOLEAN g_FixFileNameForReparseMountPoint;
 
-// GetSystemRoutineAddress Function Pointer
-typedef NTKERNELAPI BOOLEAN DokanPtr_FsRtlCheckLockForOplockRequest(
-    _In_ PFILE_LOCK FileLock, _In_ PLARGE_INTEGER AllocationSize);
-typedef NTKERNELAPI BOOLEAN
-DokanPtr_FsRtlAreThereWaitingFileLocks(_In_ PFILE_LOCK FileLock);
-
-// extern GetSystemRoutineAddress
-extern DokanPtr_FsRtlCheckLockForOplockRequest
-    *DokanFsRtlCheckLockForOplockRequest;
-extern DokanPtr_FsRtlAreThereWaitingFileLocks
-    *DokanFsRtlAreThereWaitingFileLocks;
-
 #define DOKAN_DISK_DEVICE_NAME L"\\Device\\Volume"
 #define DOKAN_SYMBOLIC_LINK_NAME L"\\DosDevices\\Global\\Volume"
 
@@ -512,14 +500,6 @@ typedef struct _DokanFileControlBlock {
   // Locking: FsRtl routines should be enough after initialization.
   FILE_LOCK FileLock;
 
-  //
-  //  The following field is used by the oplock module
-  //  to maintain current oplock information for < NTDDI_WIN8.
-  //  OPLOCK is part of FSRTL_ADVANCED_FCB_HEADER since NTDDI_WIN8.
-  //
-  // Locking: DokanFCBLock{RO,RW}
-  OPLOCK Oplock;
-
   // uint32 ReferenceCount;
   // uint32 OpenHandleCount;
   DokanResourceDebugInfo ResourceDebugInfo;
@@ -767,15 +747,9 @@ typedef struct _DokanContextControlBlock {
 } DokanCCB, *PDokanCCB;
 
 //
-//  The following macro is used to retrieve the oplock structure within
-//  the Fcb. This structure was moved to the advanced Fcb header
-//  in Win8.
+//  Retrieves the oplock structure embedded in FSRTL_ADVANCED_FCB_HEADER.
 //
-#if (NTDDI_VERSION >= NTDDI_WIN8)
 #define DokanGetFcbOplock(F) &(F)->AdvancedFCBHeader.Oplock
-#else
-#define DokanGetFcbOplock(F) &(F)->Oplock
-#endif
 
 // Calls FsRtlCheckOplock if oplocks are enabled for the volume associated with
 // the given FCB. Otherwise, returns STATUS_SUCCESS.
