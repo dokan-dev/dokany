@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Kernel / Security - Restrict unmount requests (`FSCTL_EVENT_RELEASE` on both
+  the global and volume disk devices, used by `DokanRemoveMountPoint`,
+  `DokanUnmount`, and `dokanctl /u`) to kernel-mode callers, non-sandboxed
+  elevated administrators, callers holding `SeLoadDriverPrivilege`, or the
+  non-sandboxed Medium-or-higher integrity mount owner; unauthorized callers
+  now fail with `STATUS_ACCESS_DENIED` / `ERROR_ACCESS_DENIED` (#1401).
 - Kernel - Regenerate `sys/util/ntstatus_log.inc` and `sys/util/ioctl.inc` from
   WDK `10.0.28000`, stripping the UTF-8 BOM from `ntstatus_log.inc`, guarding
   all status cases with `#ifdef`, and fixing truncated status names (#1381).

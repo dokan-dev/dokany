@@ -568,12 +568,26 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
     case FSCTL_EVENT_PROCESS_N_PULL:
       return DokanProcessAndPullEvents(&requestContext);
-    case FSCTL_EVENT_RELEASE:
+    case FSCTL_EVENT_RELEASE: {
       if (requestContext.Vcb == NULL) {
         return STATUS_INVALID_PARAMETER;
       }
+      // Network mounts stamp the mounter's owner SD on VolumeDeviceObject;
+      // disk mounts stamp it on DiskDeviceObject.
+      PDEVICE_OBJECT ownerDeviceObject =
+          (requestContext.Dcb->VolumeDeviceType ==
+           FILE_DEVICE_NETWORK_FILE_SYSTEM)
+              ? requestContext.Vcb->DeviceObject
+              : requestContext.Dcb->DeviceObject;
+      if (!DokanIsCallerAuthorizedForRelease(&requestContext,
+                                             ownerDeviceObject)) {
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "Caller is not authorized to release volume");
+        return STATUS_ACCESS_DENIED;
+      }
       return DokanEventRelease(&requestContext,
                                requestContext.Vcb->DeviceObject);
+    }
     case FSCTL_EVENT_WRITE:
       return DokanEventWrite(&requestContext);
     case FSCTL_GET_VOLUME_METRICS:
