@@ -34,6 +34,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Avoid holding `Vcb->Resource` across Cc/Mm flush and purge calls in
+  `FlushAllCachedFcb` by pinning matching cached descendant FCBs under a shared
+  VCB lock (`RtlEnumerateGenericTableWithoutSplayingAvl` + `DokanTryPinFcb` /
+  `DokanUnpinFcb`, dropping the final FCB reference only while holding
+  `Vcb->Resource` exclusively), and acquire `Vcb->Resource` RW for
+  `FileRenameInformationEx` in `DokanCompleteSetInformation` (#1381).
 - Library / Mirror - Validate `DOKAN_OPTIONS::SectorSize` and
   `AllocationUnitSize` independently, accept power-of-two allocation units up
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so

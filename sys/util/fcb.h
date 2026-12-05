@@ -27,10 +27,22 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 extern const UNICODE_STRING g_KeepAliveFileName;
 extern const UNICODE_STRING g_NotificationFileName;
 
-// Decrements the OpenCount on the given Fcb, which either deletes it or
-// schedules it for garbage collection if the OpenCount becomes 0.
+// Decrements the OpenCount and RefCount on the given Fcb, which either deletes
+// it or schedules it for garbage collection if RefCount becomes 0.
 NTSTATUS
 DokanFreeFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb);
+
+// Attempts to add a transient lifetime reference (RefCount) to an active FCB
+// without modifying OpenCount. Must be called while holding Vcb->Resource
+// (shared or exclusive). Returns FALSE if the FCB has no active handles or is
+// already tearing down/scheduled for garbage collection. On TRUE, the caller
+// must call DokanUnpinFcb(Vcb, Fcb) after releasing Vcb->Resource.
+BOOLEAN DokanTryPinFcb(__in PDokanFCB Fcb);
+
+// Releases a transient reference acquired by DokanTryPinFcb. Must NOT be called
+// while holding Vcb->Resource, because dropping the final reference acquires
+// Vcb->Resource exclusively to schedule garbage collection or delete the FCB.
+VOID DokanUnpinFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb);
 
 // Return the FCB instance attached to the FileName if already present in the
 // VolumeControlBlock Fcb list.
