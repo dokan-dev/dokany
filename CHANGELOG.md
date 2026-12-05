@@ -34,6 +34,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Avoid VMware App Volumes Agent mount-context deadlocks by rejecting
+  pre-`IOCTL_EVENT_WAIT` opens of `\snapvol.cfg` with `STATUS_NO_SUCH_FILE`,
+  avoid caching or dispatching volume driver logs during unmount or before
+  `HasEventWait`, log `DokanLogError` entries at Error severity
+  (`DOKANFS_ERROR_MSG`), drop obsolete `_NO_CRT_STDIO_INLINE`, and add
+  build-time override macros for log header, prefix, and initial debug mode
+  (#1381).
 - Library / Mirror - Validate `DOKAN_OPTIONS::SectorSize` and
   `AllocationUnitSize` independently, accept power-of-two allocation units up
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so

@@ -18,9 +18,6 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Tmp fix for unresolve external symbol vswprintf build error on last WDK.
-#define _NO_CRT_STDIO_INLINE
-
 #include "../dokan.h"
 #include "log.h"
 
@@ -31,9 +28,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <ntddstor.h>
 #include <ntifs.h>
 
-#include "../dokanfs_msg.h"
+// Build-time override for the generated Event Log message header.
+#ifndef DOKAN_MSG_HEADER
+#define DOKAN_MSG_HEADER "../dokanfs_msg.h"
+#endif
+#include DOKAN_MSG_HEADER
 
-ULONG g_Debug = DOKAN_DEBUG_DEFAULT;
+ULONG g_Debug = DOKAN_INITIAL_DEBUG_MODE;
 // Has any mount since startup has requested to cache driver logs. It is only at
 // this moment that we will start to record global logs.
 BOOLEAN g_DokanDriverLogCacheEnabled = FALSE;
@@ -147,7 +148,7 @@ NTSTATUS DokanLogError(__in PDOKAN_LOGGER Logger,
   va_list args;
   va_start(args, Format);
   DokanPrintToSysLog(Logger->DriverObject, Logger->MajorFunctionCode,
-                     DOKANFS_INFO_MSG, Status, Format, args);
+                     DOKANFS_ERROR_MSG, Status, Format, args);
   va_end(args);
   return Status;
 }
@@ -494,6 +495,27 @@ PCHAR DokanGetIoctlStr(ULONG ControlCode) {
   return "Unknown";
 }
 
+// Silent unmount check safe to call inside PushDokanLogEntry without
+// re-entering DOKAN_LOG / PushDokanLogEntry via IsUnmountPendingVcb.
+static BOOLEAN IsVcbUnmountingQuiet(_In_ PDokanVCB Vcb) {
+  if (IsFlagOn(Vcb->Flags, VCB_DISMOUNT_PENDING)) {
+    return TRUE;
+  }
+  PDokanDCB dcb = Vcb->Dcb;
+  if (dcb == NULL || IsFlagOn(dcb->Flags, DCB_DELETE_PENDING)) {
+    return TRUE;
+  }
+  PDEVICE_OBJECT deviceObject = dcb->DeviceObject;
+  if (deviceObject == NULL ||
+      (deviceObject->DeviceObjectExtension != NULL &&
+       (deviceObject->DeviceObjectExtension->ExtensionFlags &
+        (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING | DOE_REMOVE_PENDING |
+         DOE_REMOVE_PROCESSED)) != 0)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
 VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
   PREQUEST_CONTEXT requestContext = RequestContext;
   PDOKAN_LOG_ENTRY logEntry;
@@ -503,7 +525,8 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
   // Is that a global log or a Vcb log that has driver log disptached
   // enabled ?
   if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
-      !requestContext->Vcb->Dcb->DispatchDriverLogs) {
+      (!requestContext->Vcb->Dcb->DispatchDriverLogs ||
+       IsVcbUnmountingQuiet(requestContext->Vcb))) {
     return;
   }
 
@@ -546,7 +569,9 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
     ++g_DokanLogEntryList.NumberOfCachedEntries;
     InsertTailList(&g_DokanLogEntryList.Log, &logEntry->ListEntry);
 
-    if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb) {
+    if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
+        requestContext->Vcb->HasEventWait &&
+        !IsVcbUnmountingQuiet(requestContext->Vcb)) {
       PopDokanLogEntry(requestContext, requestContext->Vcb);
     }
   } __finally {
