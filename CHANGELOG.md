@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Kernel / Security - Restrict unmount requests (`FSCTL_EVENT_RELEASE` on both
+  the global and volume disk devices, used by `DokanRemoveMountPoint`,
+  `DokanUnmount`, and `dokanctl /u`) to kernel-mode callers, non-sandboxed
+  elevated administrators, callers holding `SeLoadDriverPrivilege`, or the
+  non-sandboxed Medium-or-higher integrity mount owner; unauthorized callers
+  now fail with `STATUS_ACCESS_DENIED` / `ERROR_ACCESS_DENIED` (#1401).
 - Breaking / Library - Decouple public `dokan/dokan.h` from internal `dokan/fileinfo.h` and `sys/public.h` headers: expose standalone `DOKAN_UNICODE_STRING` (changing `DOKAN_ACCESS_STATE::ObjectName`/`ObjectType` from `UNICODE_STRING` to layout-identical `DOKAN_UNICODE_STRING`), `DOKAN_BASIC_INFORMATION` (used by `SetFileBasicInformation`), `#ifndef`-guarded NT `FILE_*` and `DOS_*` wildcard constants, and ABI-pinned `DOKAN_ACCESS_STATE`/`DOKAN_IO_SECURITY_CONTEXT`/`DOKAN_MOUNT_POINT_INFO` definitions; rename internal wire structs in `dokan/fileinfo.h` to private `DOKAN_NT_*` types; remove `fileinfo.h` and `public.h` from the WiX SDK installer headers (#1393).
 - Breaking / Library - Replace `WIN32_FIND_STREAM_DATA` in `PFillFindStreamData` / `FindStreams` with NT-native `DOKAN_STREAM_DATA` (`StreamSize`, `StreamAllocationSize` with `DOKAN_ALLOCATION_SIZE_ZERO` / auto-alignment via `DokanResolveAllocationSize`, and `LPCWSTR StreamName`) (#1396).
 - Breaking / Library - Slim userland ABI structs: remove `VolumeSerialNumber` from `DOKAN_FILE_INFORMATION` (80 -> 72 bytes, zero padding) and cache the volume serial number lazily on `DOKAN_INSTANCE` from `GetVolumeInformation` for `FileIdInformation`; pack `ReparseTag` and change `DOKAN_FIND_DATA::FileName` from `WCHAR[MAX_PATH]` to `LPCWSTR` (592 -> 72 bytes) backed by a pooled `DOKAN_DIR_LIST` descriptor array and contiguous WCHAR string arena (#1398).

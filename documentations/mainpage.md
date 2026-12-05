@@ -125,6 +125,12 @@ mounted.
 Users can use the command line to unmount file system like this:
    > dokanctl.exe /u DriveLetter
 
+Global unmount requests (\ref DokanUnmount, \ref DokanRemoveMountPoint, and
+`dokanctl.exe /u`) require an elevated administrator, a caller holding
+`SeLoadDriverPrivilege`, or the non-sandboxed user account that created the
+mount (at Medium integrity level or higher); unauthorized callers receive
+`ERROR_ACCESS_DENIED`.
+
 ## Network Provider
 
 If mounting is done with \ref DOKAN_OPTION_NETWORK, Dokan Network Provider must be used to ensure correct functionality.
