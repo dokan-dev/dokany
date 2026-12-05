@@ -1127,11 +1127,13 @@ function Test-IfsTestBaselineManifest {
     $concreteCount = 0
     foreach ($tName in @($manifest.Targets.Keys)) {
         $stack = [System.Collections.Generic.List[string]]::new()
-        [void](Resolve-IfsTestTargetRecursive `
-            -FilePath $fullPath `
-            -TargetName $tName `
-            -ManifestCache $cache `
-            -VisitStack $stack)
+        $resolveParams = @{
+            FilePath      = $fullPath
+            TargetName    = $tName
+            ManifestCache = $cache
+            VisitStack    = $stack
+        }
+        [void](Resolve-IfsTestTargetRecursive @resolveParams)
         if (-not $manifest.Targets[$tName].IsAbstract) {
             $concreteCount++
         }

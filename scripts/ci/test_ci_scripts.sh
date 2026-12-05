@@ -10,8 +10,8 @@
 #   5. scripts/ci/vm/run_guest_tests.ps1 Session-0 trampoline & .ps1 syntax checks
 #   6. scripts/ci/vm/run_vm_tests.sh staging, boot retries, idle watchdog, & stall diagnostics
 #   7. scripts/ci/vm/image_cache_key.sh determinism & independence from runtime-only common.sh
-#   8. scripts/ci/classify_changes.py path modes (code/sonar/driver/fstest/fstest-build) & git-diff collection
-#   9. codeql-driver.yml SARIF %SRCROOT% path normalizer
+#   8. scripts/ci/classify_changes.py path modes (code/sonar/driver/fstest/fstest-build/codeql-*) & git-diff collection
+#   9. codeql-driver.yml SARIF %SRCROOT% path normalizer & codeql.yml third-party SARIF filter
 #  10. scripts/ci/lint_ifstest_baselines.py strict RFC 8259 formatting lints
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
@@ -282,7 +282,8 @@ foreach ($psFile in @(
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
     'scripts/ci/build_and_package.ps1',
     'scripts/build_and_release.ps1',
-    'scripts/set_assembly_version.ps1'
+    'scripts/set_assembly_version.ps1',
+    'scripts/sonar-build.ps1'
 )) {
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$null, [ref]$parseErrors)
@@ -1119,7 +1120,7 @@ def classify(mode, paths):
 # --mode code (build-and-test.yml)
 assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md']) == 'false'
 assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
-assert classify('code', ['.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
+assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
 assert classify('code', ['CHANGELOG.md']) == 'true'
 assert classify('code', ['tests/fstest/LICENSE']) == 'true'
 assert classify('code', ['tests/fstest/baselines/dokan_memfs.json']) == 'true'
@@ -1134,7 +1135,7 @@ assert classify('code', []) == 'true'  # fail-open on empty diff
 # --mode sonar (sonarcloud.yml)
 assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
 assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
-assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql-driver.yml']) == 'false'
+assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
 assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
 assert classify('sonar', ['scripts/sonar-build.ps1']) == 'true'
@@ -1176,6 +1177,59 @@ for build_path in (
 assert classify('fstest-build', ['tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/core/src/temp_dir.cpp']) == 'true'
 assert classify('fstest', []) == 'true'  # fail-open on empty diff
 assert classify('fstest-build', []) == 'true'  # fail-open on empty diff
+
+# --mode codeql-* (codeql.yml)
+assert classify('codeql-cpp', ['README.md', 'samples/dokan_memfs/README.md', 'tests/fstest/core/foo.cpp', '.github/workflows/docs.yml']) == 'false'
+for cpp_path in (
+    'sys/create.c',
+    'dokan/dokan.c',
+    'dokan_control/dokanctl.c',
+    'dokan_np/dokannp.c',
+    'dokan_fuse/src/dokanfuse.cpp',
+    'samples/dokan_mirror/mirror.c',
+    'samples/dokan_memfs/memfs.cpp',
+    'Dokan.props',
+    'dokan.sln',
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/actions/restore-wdk-nuget/action.yml',
+    '.github/workflows/codeql.yml',
+):
+    assert classify('codeql-cpp', [cpp_path]) == 'true', cpp_path
+assert classify('codeql-cpp', []) == 'true'
+
+assert classify('codeql-fstest', ['README.md', 'dokan/dokan.c', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/scripts/check_conformance_docs.py', '.github/workflows/fstest-ntfs.yml']) == 'false'
+for fstest_path in (
+    'tests/fstest/suite/src/domains/delete_test.cpp',
+    'tests/fstest/CMakeLists.txt',
+    'tests/fstest/deps.json',
+    'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/codeql.yml',
+):
+    assert classify('codeql-fstest', [fstest_path]) == 'true', fstest_path
+assert classify('codeql-fstest', []) == 'true'
+
+assert classify('codeql-python', ['README.md', 'dokan/dokan.c', '.github/workflows/docs.yml']) == 'false'
+for py_path in (
+    'scripts/ci/classify_changes.py',
+    'scripts/ci/summarize_vm_results.py',
+    'tests/fstest/scripts/check_conformance_docs.py',
+    '.github/workflows/codeql.yml',
+):
+    assert classify('codeql-python', [py_path]) == 'true', py_path
+assert classify('codeql-python', []) == 'true'
+
+assert classify('codeql-actions', ['README.md', 'dokan/dokan.c', 'scripts/ci/summarize_vm_results.py']) == 'false'
+for act_path in (
+    '.github/workflows/codeql.yml',
+    '.github/workflows/build-and-test.yml',
+    '.github/actions/restore-wdk-nuget/action.yml',
+    'scripts/ci/classify_changes.py',
+):
+    assert classify('codeql-actions', [act_path]) == 'true', act_path
+assert classify('codeql-actions', []) == 'true'
 
 # --github-output contract (writes <key>=true|false)
 with tempfile.TemporaryDirectory() as tmp:
@@ -1222,7 +1276,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git_run('add', 'documentations')
     git_run('commit', '-m', 'non-ascii doc')
 
-    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build'):
+    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-fstest', 'codeql-python', 'codeql-actions'):
         assert subprocess.check_output(
             ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
             cwd=tmp, text=True,
@@ -1321,6 +1375,64 @@ assert [a['location']['uri'] for a in run['artifacts']] == [
 assert run['results'][0]['locations'][0]['physicalLocation']['artifactLocation']['uri'] == 'sys/dokan.h'
 assert run['results'][0]['relatedLocations'][0]['physicalLocation']['artifactLocation']['uri'] == 'sys/util/log.c'
 print('codeql-driver.yml SARIF path normalizer unit tests passed.')
+
+with open('.github/workflows/codeql.yml', encoding='utf-8') as f:
+    codeql_wf = f.read()
+
+m_filter = re.search(
+    r"\$py = @'\n(.*?)\n[ \t]*'@(?:\r?\n|\Z)",
+    codeql_wf,
+    re.S,
+)
+assert m_filter, 'Failed to extract SARIF filter heredoc from codeql.yml'
+sarif_filter = textwrap.dedent(m_filter.group(1))
+
+codeql_sample = {
+    'version': '2.1.0',
+    'runs': [{
+        'results': [
+            {
+                'ruleId': 'cpp/keep-dokan',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'dokan/create.c'}}}],
+            },
+            {
+                'ruleId': 'cpp/keep-memfs',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'samples/dokan_memfs/memfs.cpp'}}}],
+            },
+            {
+                'ruleId': 'cpp/keep-no-loc',
+                'locations': [],
+            },
+            {
+                'ruleId': 'cpp/drop-spdlog',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'samples/dokan_memfs/spdlog/include/spdlog/fmt/bundled/core.h'}}}],
+            },
+            {
+                'ruleId': 'cpp/drop-spdlog-backslash',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': '.\\Samples\\dokan_memfs\\spdlog\\include\\spdlog\\spdlog.h'}}}],
+            },
+            {
+                'ruleId': 'cpp/drop-wdk-packages',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'packages/Microsoft.Windows.WDK.x64/c/Include/km/wdm.h'}}}],
+            },
+        ],
+    }],
+}
+
+with tempfile.TemporaryDirectory() as tmp:
+    src_dir = os.path.join(tmp, 'in')
+    dst_dir = os.path.join(tmp, 'out')
+    os.makedirs(src_dir)
+    os.makedirs(dst_dir)
+    with open(os.path.join(src_dir, 'cpp.sarif'), 'w', encoding='utf-8') as f:
+        json.dump(codeql_sample, f)
+    subprocess.run(['python3', '-', src_dir, dst_dir], input=sarif_filter.encode('utf-8'), check=True)
+    with open(os.path.join(dst_dir, 'cpp.sarif'), encoding='utf-8') as f:
+        filtered = json.load(f)
+
+kept_rules = [r['ruleId'] for r in filtered['runs'][0]['results']]
+assert kept_rules == ['cpp/keep-dokan', 'cpp/keep-memfs', 'cpp/keep-no-loc'], f'Unexpected kept rules: {kept_rules}'
+print('codeql.yml third-party SARIF filter unit tests passed.')
 EOF
 
 echo "=== 7. tests/ifstest/baselines strict RFC 8259 lints ==="

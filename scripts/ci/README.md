@@ -14,29 +14,41 @@ superseded `refs/heads/master` caches (keeping the newest per logical family,
 or 2 for `fstest-tools-bin` and `msys2`, with a 2-hour access grace window) plus
 any remaining closed-PR `refs/pull/<N>/merge` caches (including fork PRs) after
 `master` builds complete and on a daily schedule. Kernel driver static analysis
-against Microsoft's WHCP 26H1 CodeQL suites (`mustfix.qls` blocking + uploaded to GitHub Code
-Scanning on same-repo runs, plus raw `mustfix.qls` and `recommended.qls` SARIF artifacts)
-runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-driver.yml).
+against Microsoft's WHCP 26H1 CodeQL suites (`mustfix.qls` blocking + uploaded
+to GitHub Code Scanning on same-repo runs, plus raw `mustfix.qls` and
+`recommended.qls` SARIF artifacts) runs in
+[`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-driver.yml).
+Repository-wide CodeQL (`security-extended`) for `dokan.sln`, `tests/fstest/`,
+Python scripts, and GitHub Actions workflows runs under separate SARIF
+categories in [`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml),
+while SonarCloud (`Debug|x64`) runs in
+[`.github/workflows/sonarcloud.yml`](../../.github/workflows/sonarcloud.yml).
+
+<!-- markdownlint-disable MD013 -->
 
 ```text
-            ┌───────────────────────────────────┐
-            │ Validate CI scripts (Linux)       │  (unit tests for CI helpers)
-            ├───────────────────────────────────┤
-            │ Build, sign and package (Windows) │──► DokanSetup-<ver>.exe, dokan-<ver>.zip
-            │                                   │──► dokan-test-payload ───────┐
- push / PR ─┼───────────────────────────────────┤                              │ (needs +
-            │ Build test tools (Windows)        │──► dokan-fstest-<ver>.zip    │  download-artifact)
-            │                                   │──► dokan-test-tools ─────────┤
-            ├───────────────────────────────────┤                              ▼
-            │ Prepare VM image (×4, cached)     │──────────────────────────► Test (<os>, shard1|shard2)
-            └───────────────────────────────────┘                            (×8, Linux + QEMU/KVM)
-                                                                                       │ crash or hang
-                                                                                       ▼
-                                                                               Find crash dumps
-                                                                                       │ if any dump exists
-                                                                                       ▼
-                                                                        Analyze crash dumps (kd.exe)
+            ┌────────────────────────────────────┐
+            │ Validate CI scripts (Linux)        │  (unit tests for CI helpers)
+            ├────────────────────────────────────┤
+            │ Build Debug (Win32/x64/ARM64, Win) │  (Debug compile verification)
+            ├────────────────────────────────────┤
+            │ Build, sign and package (Windows)  │──► DokanSetup-<ver>.exe, dokan-<ver>.zip
+            │                                    │──► dokan-test-payload ───────┐
+ push / PR ─┼────────────────────────────────────┤                              │ (needs +
+            │ Build test tools (Windows)         │──► dokan-fstest-<ver>.zip    │  download-artifact)
+            │                                    │──► dokan-test-tools ─────────┤
+            ├────────────────────────────────────┤                              ▼
+            │ Prepare VM image (×4, cached)      │──────────────────────────► Test (<os>, shard1|shard2)
+            └────────────────────────────────────┘                            (×8, Linux + QEMU/KVM)
+                                                                                        │ crash or hang
+                                                                                        ▼
+                                                                                Find crash dumps
+                                                                                        │ if any dump exists
+                                                                                        ▼
+                                                                         Analyze crash dumps (kd.exe)
 ```
+
+<!-- markdownlint-enable MD013 -->
 
 ## Jobs
 
@@ -44,8 +56,9 @@ runs in [`.github/workflows/codeql-driver.yml`](../../.github/workflows/codeql-d
 
 | Job | Runner | What it does |
 | :--- | :--- | :--- |
-| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), and [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks). Skipped on `schedule` and `crash_selftest` runs. |
+| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & `codeql.yml`'s third-party SARIF filter, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), and [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
+| `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:RunCodeAnalysis=false /p:SignMode=Off`) in parallel with the Release build so `_DEBUG` regressions across all architectures are caught on every PR (including fork PRs). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests) and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
 | `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
 | `Test (<os>, <shard>)` | `ubuntu-latest` | Depends on `Build, sign and package`, `Build test tools`, and `Prepare VM image`. Restores the cached image, downloads `dokan-test-payload` and `dokan-test-tools` via `actions/download-artifact`, and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (QEMU/KVM) and [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) inside the guest. |

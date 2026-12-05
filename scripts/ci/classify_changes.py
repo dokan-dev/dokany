@@ -2,14 +2,16 @@
 """Shared CI changed-path classifier for GitHub Actions workflows.
 
 Centralizes path filtering across build-and-test.yml (--mode code),
-codeql-driver.yml (--mode driver), sonarcloud.yml (--mode sonar), and
-fstest-ntfs.yml (--mode fstest / fstest-build) so documentation, test-tool,
-and workflow lists stay in sync in one place.
+codeql-driver.yml (--mode driver), codeql.yml (--mode codeql-*),
+sonarcloud.yml (--mode sonar), and fstest-ntfs.yml (--mode fstest /
+fstest-build) so documentation, test-tool, and workflow lists stay in sync in
+one place.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import os
 import re
 import subprocess
@@ -29,6 +31,7 @@ SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
     '.github/workflows/docs.yml',
     '.github/workflows/clang-format.yml',
     '.github/workflows/fstest-ntfs.yml',
+    '.github/workflows/codeql.yml',
     '.github/workflows/codeql-driver.yml',
 })
 
@@ -61,6 +64,35 @@ FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'scripts/fstest_common.ps1',
     'scripts/ci/classify_changes.py',
     '.github/workflows/fstest-ntfs.yml',
+})
+
+# Source directories built by dokan.sln for CodeQL C/C++ analysis.
+CODEQL_CPP_PREFIXES: tuple[str, ...] = (
+    'sys/',
+    'dokan/',
+    'dokan_control/',
+    'dokan_np/',
+    'dokan_fuse/',
+    'samples/dokan_mirror/',
+    'samples/dokan_memfs/',
+)
+
+# Exact files outside CODEQL_CPP_PREFIXES that affect the dokan.sln CodeQL run.
+CODEQL_CPP_EXACT_INPUTS: frozenset[str] = frozenset({
+    'Dokan.props',
+    'dokan.sln',
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/actions/restore-wdk-nuget/action.yml',
+    '.github/workflows/codeql.yml',
+})
+
+# Exact non-tests/fstest/ files that affect the tests/fstest CodeQL run.
+CODEQL_FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
+    'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/codeql.yml',
 })
 
 _ZERO_SHA_RE = re.compile(r'^0+$')
@@ -118,6 +150,19 @@ def _is_fstest_input(path: str) -> bool:
   return p.startswith('tests/fstest/') or p in FSTEST_EXACT_INPUTS
 
 
+def _is_fstest_build_source(path: str) -> bool:
+  """Returns True when a path under tests/fstest/ affects compiling dokan_fstest.
+
+  Markdown docs, baseline manifests, and the Linux-only documentation checker
+  (tests/fstest/scripts/) do not require rebuilding Windows binaries.
+  """
+  return path.startswith('tests/fstest/') and not (
+      path.lower().endswith('.md')
+      or path.startswith('tests/fstest/baselines/')
+      or path.startswith('tests/fstest/scripts/')
+  )
+
+
 def _is_fstest_build_input(path: str) -> bool:
   """Changes that require rebuilding dokan_fstest on Windows.
 
@@ -126,16 +171,53 @@ def _is_fstest_build_input(path: str) -> bool:
   are also validated against the compiled suite in build-and-test.yml).
   """
   p = _normalize(path)
-  if not _is_fstest_input(p):
+  return p in FSTEST_EXACT_INPUTS or _is_fstest_build_source(p)
+
+
+def _is_codeql_cpp_input(path: str) -> bool:
+  """Changes that affect the dokan.sln C/C++ CodeQL scan."""
+  p = _normalize(path)
+  if p in CODEQL_CPP_EXACT_INPUTS:
+    return True
+  if _is_shared_non_code(p):
     return False
-  if p.startswith('tests/fstest/'):
-    if (
-        p.lower().endswith('.md')
-        or p.startswith('tests/fstest/baselines/')
-        or p.startswith('tests/fstest/scripts/')
-    ):
-      return False
-  return True
+  return p.startswith(CODEQL_CPP_PREFIXES)
+
+
+def _is_codeql_fstest_input(path: str) -> bool:
+  """Changes that affect the tests/fstest C/C++ CodeQL scan."""
+  p = _normalize(path)
+  return p in CODEQL_FSTEST_EXACT_INPUTS or _is_fstest_build_source(p)
+
+
+def _is_codeql_python_input(path: str) -> bool:
+  """Changes that affect the Python CodeQL scan."""
+  p = _normalize(path)
+  return p.lower().endswith('.py') or p == '.github/workflows/codeql.yml'
+
+
+def _is_codeql_actions_input(path: str) -> bool:
+  """Changes that affect the GitHub Actions CodeQL scan."""
+  p = _normalize(path)
+  lower = p.lower()
+  if p.startswith('.github/workflows/') and (
+      lower.endswith('.yml') or lower.endswith('.yaml')
+  ):
+    return True
+  return p.startswith('.github/actions/') or p == 'scripts/ci/classify_changes.py'
+
+
+_MODE_PREDICATES: dict[str, Callable[[str], bool]] = {
+    'code': lambda p: not _is_code_ignored(p),
+    'driver': _is_driver_input,
+    'sonar': lambda p: not _is_sonar_ignored(p),
+    'fstest': _is_fstest_input,
+    'fstest-build': _is_fstest_build_input,
+    'codeql-cpp': _is_codeql_cpp_input,
+    'codeql-fstest': _is_codeql_fstest_input,
+    'codeql-python': _is_codeql_python_input,
+    'codeql-actions': _is_codeql_actions_input,
+}
 
 
 def classify_paths(mode: str, paths: list[str]) -> bool:
@@ -144,20 +226,13 @@ def classify_paths(mode: str, paths: list[str]) -> bool:
   Fails open (returns True) when `paths` is empty so unavailable git diffs
   never silently skip required builds or scans.
   """
+  predicate = _MODE_PREDICATES.get(mode)
+  if predicate is None:
+    raise ValueError(f'Unknown classification mode: {mode!r}')
   cleaned = [_normalize(p) for p in paths if _normalize(p)]
   if not cleaned:
     return True
-  if mode == 'code':
-    return any(not _is_code_ignored(p) for p in cleaned)
-  if mode == 'sonar':
-    return any(not _is_sonar_ignored(p) for p in cleaned)
-  if mode == 'driver':
-    return any(_is_driver_input(p) for p in cleaned)
-  if mode == 'fstest':
-    return any(_is_fstest_input(p) for p in cleaned)
-  if mode == 'fstest-build':
-    return any(_is_fstest_build_input(p) for p in cleaned)
-  raise ValueError(f'Unknown classification mode: {mode!r}')
+  return any(predicate(p) for p in cleaned)
 
 
 def _git_succeeds(args: list[str]) -> bool:
@@ -210,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       '--mode',
       required=True,
-      choices=('code', 'driver', 'sonar', 'fstest', 'fstest-build'),
+      choices=tuple(_MODE_PREDICATES),
       help='Workflow classification mode.',
   )
   parser.add_argument(

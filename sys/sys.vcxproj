@@ -159,7 +159,6 @@
     </Link>
     <ClCompile>
       <TreatWarningAsError>false</TreatWarningAsError>
-      <EnablePREfast>true</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_ARM64_;ARM64;_USE_DECLSPECS_FOR_SAL=1;STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
@@ -175,7 +174,6 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <TreatWarningAsError>false</TreatWarningAsError>
-      <EnablePREfast>true</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- Keep x64 KeGetCurrentIrql inline (ReadCR8): WDK 26100+ turns it into an ntoskrnl.exe import that older Windows 10 builds may not export. -->
       <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>

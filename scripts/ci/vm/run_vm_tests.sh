@@ -257,7 +257,12 @@ wait_for_ssh() {
     if (( $(date +%s) - start >= max_wait )); then
       echo "ERROR: no SSH after ${max_wait}s; saving screenshot and monitor diagnostics." >&2
       qemu_monitor "screendump $RESULTS_DIR/no-ssh-screen.ppm"
-      collect_boot_stall_diagnostics "${diag_label:-wait_for_ssh timeout (max_wait=${max_wait}s, prev_boot=${prev_boot:-none})}"
+      local stall_label="$diag_label"
+      if [[ -z "$stall_label" ]]; then
+        local prev_boot_desc="${prev_boot:-none}"
+        stall_label="wait_for_ssh timeout (max_wait=${max_wait}s, prev_boot=${prev_boot_desc})"
+      fi
+      collect_boot_stall_diagnostics "$stall_label"
       return 1
     fi
     sleep "$poll_sleep"
@@ -413,8 +418,14 @@ collect_results() {
     test_rc_zero=1
   fi
   if [[ $test_rc -eq 124 ]]; then
-    echo "Test shard timed out (${TEST_TIMEOUT_REASON:-exceeded ${GUEST_TEST_TIMEOUT}s})."
-    inject_nmi "${TEST_TIMEOUT_REASON:-timeout ${GUEST_TEST_TIMEOUT}s}"
+    local timeout_msg="$TEST_TIMEOUT_REASON"
+    local nmi_reason="$TEST_TIMEOUT_REASON"
+    if [[ -z "$timeout_msg" ]]; then
+      timeout_msg="exceeded ${GUEST_TEST_TIMEOUT}s"
+      nmi_reason="timeout ${GUEST_TEST_TIMEOUT}s"
+    fi
+    echo "Test shard timed out (${timeout_msg})."
+    inject_nmi "$nmi_reason"
     expect_crash=1
     sleep 10
     if wait_for_ssh 480 "$prev_boot"; then guest_up=true; fi

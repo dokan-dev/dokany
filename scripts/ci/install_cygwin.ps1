@@ -50,9 +50,9 @@ function Assert-CygwinGpgVerification {
     )
 
     $expectedKeyId = $ExpectedFingerprint.Substring($ExpectedFingerprint.Length - 16)
-    if ($ExitCode -ne 0 `
-        -or $StatusOutput -notmatch "(?m)^\[GNUPG:\] GOODSIG ${expectedKeyId}\b" `
-        -or $StatusOutput -notmatch "(?m)^\[GNUPG:\] VALIDSIG ${ExpectedFingerprint}\b") {
+    if ($ExitCode -ne 0 -or
+        $StatusOutput -notmatch "(?m)^\[GNUPG:\] GOODSIG ${expectedKeyId}\b" -or
+        $StatusOutput -notmatch "(?m)^\[GNUPG:\] VALIDSIG ${ExpectedFingerprint}\b") {
         throw "GPG verification of Cygwin setup-x86_64.exe failed (exit code $ExitCode)."
     }
 }
