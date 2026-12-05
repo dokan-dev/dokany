@@ -87,7 +87,7 @@ Remove-Item -LiteralPath $buildWrapperZip -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath "bw-output" -Force -Recurse -ErrorAction SilentlyContinue
 
 function buildWrapper {
-	& $env:SONAR_DIRECTORY/build-wrapper-win-x86/build-wrapper-win-x86-64.exe --out-dir bw-output msbuild /nodeReuse:False $args
+	& $env:SONAR_DIRECTORY/build-wrapper-win-x86/build-wrapper-win-x86-64.exe --out-dir bw-output msbuild /nodeReuse:False /p:RunCodeAnalysis=false /p:SignMode=Off $args
 }
 
 .\scripts\build.ps1 -BuildPart win -Platforms x64 -Configurations Debug
@@ -111,7 +111,7 @@ try {
 	  -D"sonar.projectBaseDir=$repoRoot" `
 	  -D"sonar.projectVersion=$BUILD_VERSION" `
 	  -D"sonar.sources=." `
-	  -D"sonar.exclusions=.sonar/**,bw-output/**,packages/**,samples/dokan_memfs/spdlog/**,tests/fstest/**" `
+	  -D"sonar.exclusions=.sonar/**,bw-output/**,packages/**,samples/dokan_memfs/spdlog/**,tests/fstest/**,tests/ifstest/**,scripts/ci/**,**/*.cs,**/*.ico,**/*.png,**/*.cer,**/*.pfx,**/*.bmp" `
 	  -D"sonar.cfamily.compile-commands=$compileCommands" `
 	  -D"sonar.host.url=https://sonarcloud.io"
 	$scannerExitCode = $LASTEXITCODE

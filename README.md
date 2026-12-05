@@ -4,9 +4,9 @@
 [![GitHub All Releases](https://img.shields.io/github/downloads/dokan-dev/dokany/total.svg)](https://github.com/dokan-dev/dokany/releases)
 [![Build and Test](https://github.com/dokan-dev/dokany/actions/workflows/build-and-test.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/build-and-test.yml?query=branch%3Amaster)
 [![FsTest Real NTFS Conformance](https://github.com/dokan-dev/dokany/actions/workflows/fstest-ntfs.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/fstest-ntfs.yml?query=branch%3Amaster)
-[![CodeQL](https://github.com/dokan-dev/dokany/actions/workflows/github-code-scanning/codeql/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/github-code-scanning/codeql?query=branch%3Amaster)
+[![CodeQL](https://github.com/dokan-dev/dokany/actions/workflows/codeql.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/codeql.yml?query=branch%3Amaster)
+[![CodeQL Driver (WHCP)](https://github.com/dokan-dev/dokany/actions/workflows/codeql-driver.yml/badge.svg?branch=master)](https://github.com/dokan-dev/dokany/actions/workflows/codeql-driver.yml?query=branch%3Amaster)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=dokany&metric=alert_status)](https://sonarcloud.io/dashboard?id=dokany)
-[![Codacy Badge](https://app.codacy.com/project/badge/Grade/5c2ecf8d8f734437beb795dbe5aaa918)](https://app.codacy.com/gh/dokan-dev/dokany/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 
 ![Dokan Demo](https://dokan-dev.github.io/images/screencast.gif)
 

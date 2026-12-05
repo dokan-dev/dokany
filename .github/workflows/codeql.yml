@@ -1,0 +1,421 @@
+name: CodeQL
+
+# Runs GitHub CodeQL (security-extended) across Dokan's C/C++ codebase
+# (dokan.sln and tests/fstest/), Python CI/conformance scripts, and GitHub
+# Actions workflows/composite actions using distinct SARIF categories that
+# complement WHCP 26H1 kernel driver analysis (codeql-driver.yml,
+# category: dokan3-whcp-mustfix).
+#
+# Uses an in-workflow changes filter + final always-run gate job so branch
+# rulesets can require "CodeQL Gate" without deadlocking unrelated PRs or
+# wasting Windows runner time.
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  schedule:
+    # Weekly run (Mondays 08:00 UTC) to catch query/toolchain updates.
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Only cancel superseded PR runs so an unrelated master push (which diffs
+  # only BEFORE_SHA..HEAD) cannot cancel an in-flight master scan for another
+  # language bucket.
+  group: codeql-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect CodeQL changes
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cpp: ${{ steps.detect.outputs.cpp }}
+      fstest: ${{ steps.detect.outputs.fstest }}
+      python: ${{ steps.detect.outputs.python }}
+      actions: ${{ steps.detect.outputs.actions }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
+            {
+              echo "cpp=true"
+              echo "fstest=true"
+              echo "python=true"
+              echo "actions=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/ci/classify_changes.py \
+            --mode codeql-cpp \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output cpp
+          python3 scripts/ci/classify_changes.py \
+            --mode codeql-fstest \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output fstest
+          python3 scripts/ci/classify_changes.py \
+            --mode codeql-python \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output python
+          python3 scripts/ci/classify_changes.py \
+            --mode codeql-actions \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output actions
+
+  analyze-cpp:
+    name: CodeQL C/C++ (dokan.sln)
+    needs: [changes]
+    if: needs.changes.outputs.cpp == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore WDK NuGet packages
+        uses: ./.github/actions/restore-wdk-nuget
+
+      - name: Stage WDK NuGet packages outside workspace
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dst = Join-Path $env:RUNNER_TEMP 'wdk-packages'
+          Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
+          # Move NuGet WDK/SDK headers outside $GITHUB_WORKSPACE so CodeQL's
+          # C/C++ extractor treats them as external system headers rather than
+          # first-party repository files.
+          Move-Item -LiteralPath .\packages -Destination $dst
+
+      - name: Initialize CodeQL (C/C++)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build dokan.sln (Release|x64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          $wdkDir = Join-Path $env:RUNNER_TEMP 'wdk-packages'
+          Exec-External {
+            msbuild .\dokan.sln /m /nodeReuse:False /p:Configuration=Release /p:Platform=x64 "/p:WdkPackagesDir=$wdkDir" /p:SignMode=Off /t:Rebuild
+          }
+
+      - name: Perform CodeQL Analysis (dokan.sln)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:cpp-dokan
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: never
+          upload-database: ${{ github.event_name == 'push' }}
+
+      - name: Filter third-party SARIF findings
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $srcDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif'
+          $dstDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif-filtered'
+          Remove-Item -LiteralPath $dstDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+          # Compiled C/C++ manual builds ignore CodeQL paths-ignore, so filter
+          # vendored submodule (samples/dokan_memfs/spdlog/) and defense-in-depth
+          # packages/ findings out of the SARIF before uploading.
+          $py = @'
+          import glob
+          import json
+          import os
+          import sys
+
+          src_dir, dst_dir = sys.argv[1], sys.argv[2]
+          ignored_prefixes = ('packages/', 'samples/dokan_memfs/spdlog/')
+
+          def is_ignored(result):
+              locs = result.get('locations') or []
+              if not locs:
+                  return False
+              uri = (
+                  locs[0]
+                  .get('physicalLocation', {})
+                  .get('artifactLocation', {})
+                  .get('uri', '')
+              )
+              if not isinstance(uri, str):
+                  return False
+              norm = uri.replace('\\', '/').lstrip('/')
+              while norm.startswith('./'):
+                  norm = norm[2:]
+              lower = norm.lower()
+              return lower.startswith(ignored_prefixes)
+
+          sarif_files = sorted(glob.glob(os.path.join(src_dir, '*.sarif')))
+          if not sarif_files:
+              raise SystemExit(f'No SARIF files found in {src_dir}')
+
+          total_kept = 0
+          total_dropped = 0
+          for src_path in sarif_files:
+              with open(src_path, encoding='utf-8') as f:
+                  sarif = json.load(f)
+              for run in sarif.get('runs') or []:
+                  results = run.get('results')
+                  if not isinstance(results, list):
+                      continue
+                  kept = [r for r in results if not is_ignored(r)]
+                  total_kept += len(kept)
+                  total_dropped += len(results) - len(kept)
+                  run['results'] = kept
+              dst_path = os.path.join(dst_dir, os.path.basename(src_path))
+              with open(dst_path, 'w', encoding='utf-8') as f:
+                  json.dump(sarif, f)
+          print(f'Filtered {len(sarif_files)} SARIF file(s): kept={total_kept}, dropped={total_dropped}')
+          '@
+          $py | & python - $srcDir $dstDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to filter CodeQL SARIF files (exit $LASTEXITCODE)"
+          }
+
+      - name: Upload filtered SARIF to GitHub Code Scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif-filtered
+          category: /language:cpp-dokan
+          wait-for-processing: true
+
+      - name: Upload SARIF artifact (fork PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-cpp-dokan
+          path: ${{ runner.temp }}/codeql-sarif-filtered/*.sarif
+          if-no-files-found: warn
+          retention-days: 14
+
+  analyze-fstest:
+    name: CodeQL C/C++ (tests/fstest)
+    needs: [changes]
+    if: needs.changes.outputs.fstest == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Restore dokan_fstest dependencies cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
+
+      - name: Initialize CodeQL (tests/fstest)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build tests/fstest (Release)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Build outside the workspace so fetched GoogleTest / nlohmann_json
+          # sources under _deps/ are treated as external headers rather than
+          # first-party repository files.
+          .\scripts\build_fstest.ps1 `
+            -Configuration Release `
+            -BuildDir "$env:RUNNER_TEMP\fstest-codeql-build" `
+            -CacheDir "$env:RUNNER_TEMP\fstest-deps" `
+            -SkipSelfTest
+
+      - name: Perform CodeQL Analysis (tests/fstest)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:cpp-fstest
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}
+          # Keep analyze-cpp as the single uploaded cpp database on push.
+          upload-database: false
+
+      - name: Upload SARIF artifact (fork PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-cpp-fstest
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: warn
+          retention-days: 14
+
+  analyze-python:
+    name: CodeQL Python
+    needs: [changes]
+    if: needs.changes.outputs.python == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL (Python)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: python
+          build-mode: none
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis (Python)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:python
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}
+          upload-database: ${{ github.event_name == 'push' }}
+
+      - name: Upload SARIF artifact (fork PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-python
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: warn
+          retention-days: 14
+
+  analyze-actions:
+    name: CodeQL Actions
+    needs: [changes]
+    if: needs.changes.outputs.actions == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL (Actions)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: actions
+          build-mode: none
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis (Actions)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:actions
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}
+          upload-database: ${{ github.event_name == 'push' }}
+
+      - name: Upload SARIF artifact (fork PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-actions
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: warn
+          retention-days: 14
+
+  codeql-gate:
+    name: CodeQL Gate
+    needs: [changes, analyze-cpp, analyze-fstest, analyze-python, analyze-actions]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate CodeQL gate
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          NEED_CPP: ${{ needs.changes.outputs.cpp }}
+          NEED_FSTEST: ${{ needs.changes.outputs.fstest }}
+          NEED_PYTHON: ${{ needs.changes.outputs.python }}
+          NEED_ACTIONS: ${{ needs.changes.outputs.actions }}
+          RES_CPP: ${{ needs.analyze-cpp.result }}
+          RES_FSTEST: ${{ needs.analyze-fstest.result }}
+          RES_PYTHON: ${{ needs.analyze-python.result }}
+          RES_ACTIONS: ${{ needs.analyze-actions.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::changes job did not succeed ($RES_CHANGES)"
+            exit 1
+          fi
+
+          ran_any=false
+          check_job() {
+            local label="$1" needed="$2" res="$3"
+            if [[ "$needed" != "true" && "$needed" != "false" ]]; then
+              echo "::error::Unexpected changes output '${needed}' for CodeQL job '${label}'"
+              exit 1
+            fi
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              echo "::error::CodeQL job '${label}' ended with status '${res}'"
+              exit 1
+            fi
+            if [[ "$needed" == "true" ]]; then
+              ran_any=true
+              if [[ "$res" != "success" ]]; then
+                echo "::error::Required CodeQL job '${label}' did not succeed (${res})"
+                exit 1
+              fi
+            fi
+          }
+
+          check_job "analyze-cpp" "$NEED_CPP" "$RES_CPP"
+          check_job "analyze-fstest" "$NEED_FSTEST" "$RES_FSTEST"
+          check_job "analyze-python" "$NEED_PYTHON" "$RES_PYTHON"
+          check_job "analyze-actions" "$NEED_ACTIONS" "$RES_ACTIONS"
+
+          if [[ "$ran_any" != "true" ]]; then
+            echo "No CodeQL-relevant inputs changed: analysis skipped."
+          else
+            echo "All required CodeQL analysis jobs succeeded."
+          fi

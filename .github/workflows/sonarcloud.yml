@@ -11,8 +11,10 @@ on:
 permissions: {}
 
 concurrency:
+  # Only cancel superseded PR runs so a subsequent non-Sonar master push
+  # (which diffs only BEFORE_SHA..HEAD) cannot cancel an in-flight master scan.
   group: sonarcloud-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -81,8 +83,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~\.sonar\cache
+          # Exact key only (no restore-keys) so cache misses populate a clean
+          # single-generation plugin cache instead of accumulating stale JARs.
           key: sonar-cache-${{ runner.os }}-${{ hashFiles('scripts/sonar-build.ps1') }}
-          restore-keys: sonar-cache-${{ runner.os }}-
 
       - name: Build and run SonarCloud analysis
         shell: powershell

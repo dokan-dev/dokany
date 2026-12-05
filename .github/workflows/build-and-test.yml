@@ -282,6 +282,37 @@ jobs:
           archive: false
           retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
 
+  build-debug:
+    name: Build Debug (Win32, x64, ARM64)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    permissions:
+      contents: read
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore WDK NuGet packages
+        uses: ./.github/actions/restore-wdk-nuget
+
+      - name: Build dokan.sln Debug (Win32, x64, ARM64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          foreach ($platform in @('Win32', 'x64', 'ARM64')) {
+            Write-Host "Building dokan.sln Debug|$platform..."
+            Exec-External {
+              msbuild .\dokan.sln /m /nodeReuse:False /p:Configuration=Debug /p:Platform=$platform /p:RunCodeAnalysis=false /p:SignMode=Off /t:Build
+            }
+          }
+
   build-test-tools:
     name: Build test tools
     needs: [changes]
@@ -677,6 +708,7 @@ jobs:
       - changes
       - validate-ci
       - build
+      - build-debug
       - build-test-tools
       - vm-image
       - vm-test
@@ -694,6 +726,7 @@ jobs:
           RES_CHANGES: ${{ needs.changes.result }}
           RES_VALIDATE: ${{ needs.validate-ci.result }}
           RES_BUILD: ${{ needs.build.result }}
+          RES_BUILD_DEBUG: ${{ needs.build-debug.result }}
           RES_TOOLS: ${{ needs.build-test-tools.result }}
           RES_VM_IMAGE: ${{ needs.vm-image.result }}
           RES_VM_TEST: ${{ needs.vm-test.result }}
@@ -714,6 +747,7 @@ jobs:
           for pair in \
             "validate-ci:${RES_VALIDATE}" \
             "build:${RES_BUILD}" \
+            "build-debug:${RES_BUILD_DEBUG}" \
             "build-test-tools:${RES_TOOLS}" \
             "vm-image:${RES_VM_IMAGE}" \
             "vm-test:${RES_VM_TEST}" \
@@ -743,7 +777,7 @@ jobs:
               fi
             done
           else
-            for pair in "validate-ci:${RES_VALIDATE}" "build:${RES_BUILD}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
+            for pair in "validate-ci:${RES_VALIDATE}" "build:${RES_BUILD}" "build-debug:${RES_BUILD_DEBUG}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
               name="${pair%%:*}"
               res="${pair#*:}"
               if [[ "$res" != "success" ]]; then

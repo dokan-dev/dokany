@@ -88,8 +88,8 @@ real-OS VM testing architecture.
   `UnmapViewOfFile` on LLVM 22.1+), `readability-function-cognitive-complexity`
   (threshold `25`), and `google-readability-braces-around-statements`
   (`ShortStatementLines: 2`).
-- In CI, pull requests are analyzed by SonarCloud, CodeQL, Codacy, and MSVC
-  `/W4` alongside `Clang-Format`.
+- In CI, pull requests are analyzed by SonarCloud, CodeQL, and MSVC `/W4`
+  alongside `Clang-Format`.
 
 ### Win32 / WDK Booleans & Control Flow
 

@@ -334,18 +334,20 @@ Set-StrictMode -Version 2
     }
 
     $stubResultsDir = Join-Path -Path $ifsTmpDir -ChildPath 'stub_results'
-    [void](Invoke-DokanIfsTest `
-        -RunIfsTestScript $stubRunner `
-        -BaselineFile $resolvedDefault.BaselineFile `
-        -TargetName 'memfs_drive' `
-        -ArchTag 'x86' `
-        -Destination 'M:' `
-        -ConfigName 'drive' `
-        -SamplePrefix 'memfs' `
-        -IfsTestParameters @('-t', 'Foo', '/v') `
-        -ResultsDir $stubResultsDir `
-        -XpassPolicy 'warn' `
-        -FailurePolicy 'warn')
+    $invokeWithResults = @{
+        RunIfsTestScript  = $stubRunner
+        BaselineFile      = $resolvedDefault.BaselineFile
+        TargetName        = 'memfs_drive'
+        ArchTag           = 'x86'
+        Destination       = 'M:'
+        ConfigName        = 'drive'
+        SamplePrefix      = 'memfs'
+        IfsTestParameters = @('-t', 'Foo', '/v')
+        ResultsDir        = $stubResultsDir
+        XpassPolicy       = 'warn'
+        FailurePolicy     = 'warn'
+    }
+    [void](Invoke-DokanIfsTest @invokeWithResults)
     $captured = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($capturePath))
     $expectedJsonOut = Join-Path -Path $stubResultsDir -ChildPath 'ifstest_memfs_x86_drive.json'
     if (-not $captured['UseBaseline'] -or $captured['BaselineTarget'] -ne 'memfs_drive' -or
@@ -356,15 +358,17 @@ Set-StrictMode -Version 2
     }
 
     Remove-Item -LiteralPath $capturePath -Force
-    [void](Invoke-DokanIfsTest `
-        -RunIfsTestScript $stubRunner `
-        -BaselineFile $resolvedDefault.BaselineFile `
-        -TargetName 'memfs_drive' `
-        -ArchTag 'x64' `
-        -Destination 'C:\DokanMount' `
-        -ConfigName 'dirJunction' `
-        -SamplePrefix 'mirror' `
-        -IfsTestParameters @('/v'))
+    $invokeNoResults = @{
+        RunIfsTestScript  = $stubRunner
+        BaselineFile      = $resolvedDefault.BaselineFile
+        TargetName        = 'memfs_drive'
+        ArchTag           = 'x64'
+        Destination       = 'C:\DokanMount'
+        ConfigName        = 'dirJunction'
+        SamplePrefix      = 'mirror'
+        IfsTestParameters = @('/v')
+    }
+    [void](Invoke-DokanIfsTest @invokeNoResults)
     $capturedNoRes = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($capturePath))
     if (-not [string]::IsNullOrEmpty($capturedNoRes['JsonOut']) -or
         (@($capturedNoRes['IfsTestArgs']) -join '|') -ne '/v|C:\DokanMount\') {
