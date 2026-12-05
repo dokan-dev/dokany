@@ -295,7 +295,7 @@ Return Value:
   InitializeListHead(&g_DokanLogEntryList.Log);
   ExInitializeResourceLite(&g_DokanLogEntryList.Resource);
 
-#ifdef DEBUG_
+#if DBG
   DOKAN_LOG_("ver.%x, %s %s", DOKAN_DRIVER_VERSION, __DATE__,
             __TIME__);
 #endif
@@ -692,7 +692,7 @@ PointerAlignSize(ULONG sizeInBytes) {
 }
 
 #define DOKAN_RESOURCE_LOCK_DEBUG_INTERVAL_MSEC 10
-#define DOKAN_RESOURCE_LOCK_WARNING_MSEC 1000000 // 1 sec
+#define DOKAN_RESOURCE_LOCK_WARNING_USEC 1000000  // 1 sec
 
 static const UNICODE_STRING noName = RTL_CONSTANT_STRING(L"<no name>");
 
@@ -723,7 +723,7 @@ VOID DokanLockWarn(__in const ERESOURCE *Resource,
     // This is like DDbgPrint but gets written "unconditionally" as long as you
     // have the Debug Print Filter set up in the registry. Normal DDbgPrint
     // calls are utterly stripped from release builds. We know that
-    // DokanLockWarn doesn't get invoked unless DriveFS is in lock debug mode,
+    // DokanLockWarn doesn't get invoked unless lock debugging is enabled,
     // so this is OK.
     DbgPrintEx(
         DPFLTR_IHVDRIVER_ID,
@@ -785,10 +785,10 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in const char *Site,
                                     __in const UNICODE_STRING *ObjectName,
                                     __in const void *ObjectPointer) {
-  // The wait is in 100ns units. Negative means "from now" as opposed to an
-  // absolute wake up time.
+  // The wait is in 100ns units (10,000 ticks per millisecond). Negative means
+  // "from now" as opposed to an absolute wake up time.
   LARGE_INTEGER wait = RtlConvertLongToLargeInteger(
-      -DOKAN_RESOURCE_LOCK_DEBUG_INTERVAL_MSEC * 10);
+      -DOKAN_RESOURCE_LOCK_DEBUG_INTERVAL_MSEC * 10000);
   LARGE_INTEGER lastWarnTime = {0};
   LARGE_INTEGER systemTime = {0};
   BOOLEAN warned = FALSE;
@@ -807,8 +807,8 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
     KeQuerySystemTime(&systemTime);
     if (lastWarnTime.QuadPart == 0) {
       lastWarnTime = systemTime;
-    } else if ((systemTime.QuadPart - lastWarnTime.QuadPart) / 10
-               >= DOKAN_RESOURCE_LOCK_WARNING_MSEC) {
+    } else if ((systemTime.QuadPart - lastWarnTime.QuadPart) / 10 >=
+               DOKAN_RESOURCE_LOCK_WARNING_USEC) {
       DokanLockWarn(Resource, DebugInfo, Logger, Site, ObjectName,
                     ObjectPointer);
       warned = TRUE;
@@ -818,13 +818,17 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
   }
 
   if (ExIsResourceAcquiredExclusiveLite(Resource)) {
-    if (DebugInfo->ExclusiveLockCount == 0) {
+    // ExIsResourceAcquiredSharedLite returns the current thread's exclusive
+    // acquisition count, self-healing across dynamic DOKAN_DEBUG_LOCK toggles.
+    // Set Site before OwnerThread so a concurrent DokanLockWarn does not
+    // observe a non-NULL owner with a NULL site.
+    ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);
+    if (acquiredCount <= 1 || DebugInfo->ExclusiveLockCount == 0 ||
+        DebugInfo->ExclusiveOwnerThread != KeGetCurrentThread()) {
       DebugInfo->ExclusiveLockSite = Site;
       DebugInfo->ExclusiveOwnerThread = KeGetCurrentThread();
     }
-    // Note that we may need this increment even for a non-writable request,
-    // since any recursive acquire of an exclusive lock is exclusive.
-    ++DebugInfo->ExclusiveLockCount;
+    DebugInfo->ExclusiveLockCount = acquiredCount;
   }
   if (warned) {
     DokanLockNotifyResolved(Resource, Logger);
@@ -835,22 +839,19 @@ VOID DokanResourceUnlockWithDebugInfo(
     __in PERESOURCE Resource,
     __in PDokanResourceDebugInfo DebugInfo) {
   if (ExIsResourceAcquiredExclusiveLite(Resource)) {
-    if (--DebugInfo->ExclusiveLockCount == 0) {
-      DebugInfo->ExclusiveLockSite = NULL;
+    ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);
+    if (acquiredCount <= 1) {
+      // Clear OwnerThread before Site so a concurrent DokanLockWarn does not
+      // observe a non-NULL owner with a NULL site.
       DebugInfo->ExclusiveOwnerThread = NULL;
+      DebugInfo->ExclusiveLockSite = NULL;
+      DebugInfo->ExclusiveLockCount = 0;
+    } else {
+      DebugInfo->ExclusiveLockCount = acquiredCount - 1;
     }
   }
   ExReleaseResourceLite(Resource);
   KeLeaveCriticalRegion();
-}
-
-BOOLEAN DokanVCBTryLockRW(PDokanVCB Vcb) {
-  KeEnterCriticalRegion();
-  BOOLEAN result = ExAcquireResourceExclusiveLite(&(Vcb)->Resource, FALSE);
-  if (!result) {
-    KeLeaveCriticalRegion();
-  }
-  return result;
 }
 
 ULONG GetOplockControlDebugInfoBit(ULONG FsControlCode) {
