@@ -1,32 +1,104 @@
-﻿param(
-    [Parameter(Mandatory=$false)][Array] $Memfs = @(),
-    [Parameter(Mandatory=$false)][string] $FsTestExe = "",
-    [Parameter(Mandatory=$false)][string] $BaselinesDir = "",
-    [Parameter(Mandatory=$false)][string] $ResultsDir = "",
-    [Parameter(Mandatory=$false)][ValidateSet("fail", "warn")][string] $XpassPolicy = "fail",
-    [Parameter(Mandatory=$false)][string] $IfsTestBaselinesDir = "",
-    [Parameter(Mandatory=$false)][ValidateSet("", "fail", "warn")][string] $IfsTestXpassPolicy = "",
-    [Parameter(Mandatory=$false)][ValidateSet("enforce", "warn")][string] $IfsTestFailurePolicy = "enforce"
+﻿<#
+.SYNOPSIS
+    Runs FSX, Dokan FsTest, and HLK IFSTest suites against dokan_memfs.
+
+.DESCRIPTION
+    Mounts one or more memfs.exe binaries and executes FSX, dokan_fstest, and
+    HLK IFSTest.
+
+    For local developer runs on machines without Windows HLK installed, pass
+    -SkipIfsTest (and optionally -SkipFsx) to run only the suites you need.
+    Defaults remain unchanged for CI.
+
+.PARAMETER Memfs
+    One or more memfs.exe paths to test. When omitted, auto-detects built
+    x64\Release\memfs.exe and/or Win32\Release\memfs.exe under the repo root.
+
+.PARAMETER ConfigNames
+    Optional subset of mount configs to run (drive). Defaults to all configs.
+
+.PARAMETER DriveLetter
+    Unused drive letter to mount memfs on (default: M).
+
+.PARAMETER SecondaryTempRoot
+    Scratch directory passed to IFSTest /r (default: C:\FSTMP2). Only used when
+    IFSTest is enabled; must be empty or contain a .dokan_test_scratch marker
+    and is wiped before every config run.
+
+.PARAMETER IfsTestCredential
+    Optional PSCredential for the IFSTest logon account. When omitted, uses the
+    default CI VM account.
+
+.PARAMETER SkipFsx
+    Skip building and running FSX.
+
+.PARAMETER SkipFsTest
+    Skip building and running dokan_fstest.
+
+.PARAMETER SkipIfsTest
+    Skip HLK IFSTest (useful on developer machines without Windows HLK).
+
+.EXAMPLE
+    .\samples\memfs_test.ps1 -SkipIfsTest
+    Runs FSX and dokan_fstest against auto-detected Release memfs.exe builds
+    on drive M: without requiring HLK ifstest.exe.
+
+.EXAMPLE
+    .\samples\memfs_test.ps1 -Memfs @('.\x64\Debug\memfs.exe') -DriveLetter N -SkipFsx -SkipIfsTest
+    Runs only dokan_fstest against a Debug x64 memfs build mounted on N:.
+
+.EXAMPLE
+    .\samples\memfs_test.ps1 -IfsTestCredential (Get-Credential)
+    Prompts for an IFSTest account credential instead of using the default CI VM account.
+#>
+param(
+    [Parameter(Mandatory = $false)][string[]] $Memfs = @(),
+    [Parameter(Mandatory = $false)][string[]] $ConfigNames = @(),
+    [Parameter(Mandatory = $false)][string] $FsTestExe = "",
+    [Parameter(Mandatory = $false)][string] $BaselinesDir = "",
+    [Parameter(Mandatory = $false)][string] $ResultsDir = "",
+    [Parameter(Mandatory = $false)][ValidateSet("fail", "warn")][string] $XpassPolicy = "fail",
+    [Parameter(Mandatory = $false)][string] $IfsTestBaselinesDir = "",
+    [Parameter(Mandatory = $false)][ValidateSet("", "fail", "warn")][string] $IfsTestXpassPolicy = "",
+    [Parameter(Mandatory = $false)][ValidateSet("enforce", "warn")][string] $IfsTestFailurePolicy = "enforce",
+    [Parameter(Mandatory = $false)][string] $DriveLetter = "M",
+    [Parameter(Mandatory = $false)][string] $SecondaryTempRoot = "C:\FSTMP2",
+    [Parameter(Mandatory = $false)][PSCredential] $IfsTestCredential = $null,
+    [Parameter(Mandatory = $false)][switch] $SkipFsx,
+    [Parameter(Mandatory = $false)][switch] $SkipFsTest,
+    [Parameter(Mandatory = $false)][switch] $SkipIfsTest
 )
-#TODO: enable specifying own mirror-commands and own test-commands
+
+$ErrorActionPreference = 'Stop'
+
+if ($SkipFsx -and $SkipFsTest -and $SkipIfsTest) {
+    throw 'At least one test suite must remain enabled (cannot combine -SkipFsx, -SkipFsTest, and -SkipIfsTest).'
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path -Path $repoRoot -ChildPath 'scripts\fstest_common.ps1')
 
-if (-not $PSBoundParameters.ContainsKey('Memfs')) {
-    $Memfs = @(
+$Memfs = Resolve-DokanTestExecutables `
+    -ParameterName 'Memfs' `
+    -ExplicitPaths $Memfs `
+    -WasExplicitlyBound ($PSBoundParameters.ContainsKey('Memfs')) `
+    -DefaultCandidates @(
         (Join-Path -Path $repoRoot -ChildPath 'x64\Release\memfs.exe'),
         (Join-Path -Path $repoRoot -ChildPath 'Win32\Release\memfs.exe')
     )
-}
 
+$fsTestPath2 = Resolve-DokanNonRootDirectoryPath -Path $SecondaryTempRoot -ParameterName 'SecondaryTempRoot'
+
+# Default CI VM IFSTest logon account; pass -IfsTestCredential on local dev
+# machines to supply a custom account without putting a password on the CLI.
 $ifstest_user = "dokan_ifstest"
 $ifstest_pass = "D0kan_1fstest"
-# TODO: read password from command-line or file to keep dev-machines secure
+if ($null -ne $IfsTestCredential -and $IfsTestCredential -ne [PSCredential]::Empty) {
+    $ifstest_user = $IfsTestCredential.UserName
+    $ifstest_pass = $IfsTestCredential.GetNetworkCredential().Password
+}
 
-$fsTestPath2 = "C:\FSTMP2"
-
-$DokanDriverLetter = "M"
+$DokanDriverLetter = Resolve-DokanDriveLetter -DriveLetter $DriveLetter
 $Configs = @(
 	@{
 		"MemFSArguments" = "/l $DokanDriverLetter";
@@ -81,82 +153,120 @@ $ifstestParameters = @(
 	"/U", $ifstest_pass
 )
 
-Write-Output 'Build test tools'
-$fsxExe = Initialize-DokanFsxTool -RepoRoot $repoRoot
-$fsTestPaths = Resolve-DokanFsTestPaths `
-	-RepoRoot $repoRoot `
-	-BaselineFileName 'dokan_memfs.json' `
-	-FsTestExe $FsTestExe `
-	-BaselinesDir $BaselinesDir
-$FsTestExe = $fsTestPaths.FsTestExe
-$BaselinesDir = $fsTestPaths.BaselinesDir
-$baselineFile = $fsTestPaths.BaselineFile
-$ifsTestPaths = Resolve-DokanIfsTestPaths `
-	-RepoRoot $repoRoot `
-	-BaselineFileName 'dokan_memfs.json' `
-	-IfsTestBaselinesDir $IfsTestBaselinesDir `
-	-XpassPolicy $XpassPolicy `
-	-IfsTestXpassPolicy $IfsTestXpassPolicy
-Write-Output 'Build test tools done.'
+$activeConfigs = Select-DokanTestConfigs -Configs $Configs -ConfigNames $ConfigNames
 
-if (!(Test-Path $fsTestPath2)) { New-Item $fsTestPath2 -type directory | Out-Null }
+Assert-DokanDriveLetterAvailable -DriveLetter $DokanDriverLetter -TimeoutMs 5000
+if (-not $SkipIfsTest) {
+	Initialize-DokanOwnedScratchDirectory -Path $fsTestPath2 -ParameterName 'SecondaryTempRoot'
+}
+
+Write-Output 'Build test tools'
+$fsxExe = ''
+if (-not $SkipFsx) {
+	$fsxExe = Initialize-DokanFsxTool -RepoRoot $repoRoot
+}
+$baselineFile = ''
+$cleanupFsTestExe = ''
+if (-not $SkipFsTest) {
+	$fsTestPaths = Resolve-DokanFsTestPaths `
+		-RepoRoot $repoRoot `
+		-BaselineFileName 'dokan_memfs.json' `
+		-FsTestExe $FsTestExe `
+		-BaselinesDir $BaselinesDir
+	$FsTestExe = $fsTestPaths.FsTestExe
+	$BaselinesDir = $fsTestPaths.BaselinesDir
+	$baselineFile = $fsTestPaths.BaselineFile
+	$cleanupFsTestExe = $FsTestExe
+} else {
+	$cleanupFsTestExe = Find-DokanFsTestExe -RepoRoot $repoRoot -FsTestExe $FsTestExe
+}
+$ifsTestPaths = $null
+if (-not $SkipIfsTest) {
+	$ifsTestPaths = Resolve-DokanIfsTestPaths `
+		-RepoRoot $repoRoot `
+		-BaselineFileName 'dokan_memfs.json' `
+		-IfsTestBaselinesDir $IfsTestBaselinesDir `
+		-XpassPolicy $XpassPolicy `
+		-IfsTestXpassPolicy $IfsTestXpassPolicy
+}
+Write-Output 'Build test tools done.'
 
 foreach ($mfs in $Memfs) {
 	$archTag = if ($mfs -match '(?i)(^|[\\/])(x86|Win32)[\\/]') { 'x86' } elseif ($mfs -match '(?i)(^|[\\/])arm64[\\/]') { 'arm64' } else { 'x64' }
-	foreach ($Config in $Configs) {
+	foreach ($Config in $activeConfigs) {
 		$command = $Config.Item("MemFSArguments")
 		$destination = $Config.Item("Destination")
 		$targetName = $Config.Item("Target")
 		$rootArg = if ($destination -match '^[a-zA-Z]:$') { "$destination\" } else { $destination }
 
-		# Cleanup second volume folder
-		Remove-Item -Recurse -Force "$fsTestPath2\*" | Out-Null
+		Assert-DokanDriveLetterAvailable -DriveLetter $DokanDriverLetter -TimeoutMs 5000
+
+		if (-not $SkipIfsTest) {
+			# Cleanup second volume folder without following reparse points
+			Reset-DokanCleanDirectory -Path $fsTestPath2 -FsTestExe $cleanupFsTestExe
+			Initialize-DokanOwnedScratchDirectory -Path $fsTestPath2 -ParameterName 'SecondaryTempRoot'
+		}
 
 		Write-Output "Test memfs $mfs with args $command with $destination as mount"
 
-		$app = Start-Process -passthru $mfs -ArgumentList "$command"
+		$app = Start-Process -PassThru -FilePath $mfs -ArgumentList "$command"
 		try {
 			# When memfs finished mounting, Test-Path will return success.
 			$count = 20;
-			while (!(Test-Path "$($destination)\") -and ($count -ne 0)) { Start-Sleep -m 250; $count -= 1 }
+			while (!(Test-Path -LiteralPath "$($destination)\") -and ($count -ne 0)) {
+				if ($app.HasExited) {
+					throw "MemFS process exited prematurely with code $($app.ExitCode) for command $command"
+				}
+				Start-Sleep -Milliseconds 250
+				$count -= 1
+			}
 
+			if ($app.HasExited) {
+				throw "MemFS process exited prematurely with code $($app.ExitCode) for command $command"
+			}
 			if ($count -eq 0) {
 				throw ("Impossible to mount for command $command")
 			}
 
-			Write-Output "Start FSX Test"
-			Invoke-DokanExternal { & $fsxExe -N 5000 "$($destination)\fsxtest" }
-			Write-Output "FSX Test finished"
-
-			$fsTestArgs = @(
-				"--root=$rootArg",
-				"--baseline=$baselineFile",
-				"--target=$targetName",
-				"--target-arch=$archTag",
-				"--xpass-policy=$XpassPolicy"
-			)
-			if (-not [string]::IsNullOrWhiteSpace($ResultsDir)) {
-				New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
-				$jsonOut = Join-Path $ResultsDir "memfs_${archTag}_$($Config.Item('Name')).json"
-				$fsTestArgs += "--json-out=$jsonOut"
+			if (-not $SkipFsx) {
+				Write-Output "Start FSX Test"
+				Invoke-DokanExternal { & $fsxExe -N 5000 "$($destination)\fsxtest" }
+				Write-Output "FSX Test finished"
 			}
 
-			Write-Output "Start Dokan FsTest ($targetName / $archTag)"
-			Invoke-DokanExternal { & $FsTestExe @fsTestArgs }
-			Write-Output "Dokan FsTest finished"
+			if (-not $SkipFsTest) {
+				$fsTestArgs = @(
+					"--root=$rootArg",
+					"--baseline=$baselineFile",
+					"--target=$targetName",
+					"--target-arch=$archTag",
+					"--xpass-policy=$XpassPolicy"
+				)
+				if (-not [string]::IsNullOrWhiteSpace($ResultsDir)) {
+					New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
+					$jsonOut = Join-Path $ResultsDir "memfs_${archTag}_$($Config.Item('Name')).json"
+					$fsTestArgs += "--json-out=$jsonOut"
+				}
 
-			Invoke-DokanIfsTest `
-				-RunIfsTestScript $ifsTestPaths.RunIfsTestScript `
-				-BaselineFile $ifsTestPaths.BaselineFile `
-				-TargetName $targetName `
-				-ArchTag $archTag `
-				-Destination $destination `
-				-ConfigName $Config.Item('Name') `
-				-SamplePrefix 'memfs' `
-				-IfsTestParameters $ifstestParameters `
-				-ResultsDir $ResultsDir `
-				-XpassPolicy $ifsTestPaths.EffectiveXpassPolicy `
-				-FailurePolicy $IfsTestFailurePolicy
+				Write-Output "Start Dokan FsTest ($targetName / $archTag)"
+				Invoke-DokanExternal { & $FsTestExe @fsTestArgs }
+				Write-Output "Dokan FsTest finished"
+			}
+
+			if (-not $SkipIfsTest) {
+				Invoke-DokanIfsTest `
+					-RunIfsTestScript $ifsTestPaths.RunIfsTestScript `
+					-BaselineFile $ifsTestPaths.BaselineFile `
+					-TargetName $targetName `
+					-ArchTag $archTag `
+					-Destination $destination `
+					-ConfigName $Config.Item('Name') `
+					-SamplePrefix 'memfs' `
+					-IfsTestParameters $ifstestParameters `
+					-ResultsDir $ResultsDir `
+					-XpassPolicy $ifsTestPaths.EffectiveXpassPolicy `
+					-FailurePolicy $IfsTestFailurePolicy
+			}
 		} finally {
 			Stop-DokanMountProcess `
 				-Process $app `

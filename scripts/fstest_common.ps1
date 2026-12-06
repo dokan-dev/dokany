@@ -69,6 +69,574 @@ function Initialize-DokanFsxTool {
     return $fsxExe
 }
 
+function Find-DokanFsTestExe {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [AllowEmptyString()]
+        [string]$FsTestExe = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($FsTestExe)) {
+        if (Test-Path -LiteralPath $FsTestExe -PathType Leaf) {
+            return $FsTestExe
+        }
+        return ''
+    }
+
+    $candidates = @(
+        (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\ci-bin\dokan_fstest.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\bin\Release\dokan_fstest.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\Release\dokan_fstest.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\dokan_fstest.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    return ''
+}
+
+function Resolve-DokanDriveLetter {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$DriveLetter
+    )
+
+    $trimmed = $DriveLetter.Trim()
+    if ($trimmed -notmatch '^[A-Za-z]:?$') {
+        throw "Invalid -DriveLetter '$DriveLetter'. Expected a single drive letter such as 'M' or 'M:'."
+    }
+    return $trimmed.Substring(0, 1).ToUpperInvariant()
+}
+
+function Assert-DokanDriveLetterAvailable {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+        [int]$TimeoutMs = 0
+    )
+
+    $letter = Resolve-DokanDriveLetter -DriveLetter $DriveLetter
+    $driveRoot = "${letter}:\"
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(0, $TimeoutMs))
+    while ($true) {
+        $existingDrives = @([System.IO.DriveInfo]::GetDrives() | ForEach-Object {
+            if ($_.Name.Length -ge 1) { $_.Name.Substring(0, 1).ToUpperInvariant() }
+        })
+        if (($existingDrives -notcontains $letter) -and -not (Test-Path -LiteralPath $driveRoot)) {
+            return
+        }
+        if ((Get-Date) -ge $deadline) {
+            throw "Drive ${letter}: is already in use. Choose a free drive letter with -DriveLetter."
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function ConvertTo-DokanComparableWinPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $slashed = $Path.Replace('/', '\').TrimEnd('\')
+    $parts = @($slashed -split '\\')
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        if ($i -gt 0 -and -not [string]::IsNullOrEmpty($parts[$i])) {
+            $parts[$i] = $parts[$i].TrimEnd('.', ' ')
+        }
+    }
+    return ($parts -join '\').TrimEnd('\')
+}
+
+function Test-DokanPathEqualsOrUnder {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$BasePath,
+        [switch]$AllowDescendants
+    )
+
+    if ($Path -ieq $BasePath) {
+        return $true
+    }
+    if (-not $AllowDescendants) {
+        return $false
+    }
+    $prefix = $BasePath.TrimEnd('\') + '\'
+    return $Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-DokanMatchesEnvProtectedPath {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ComparablePath,
+        [Parameter(Mandatory = $true)]
+        [string[]]$EnvNames,
+        [switch]$AllowDescendants
+    )
+
+    foreach ($envName in $EnvNames) {
+        $val = [System.Environment]::GetEnvironmentVariable($envName)
+        if ([string]::IsNullOrWhiteSpace($val)) {
+            continue
+        }
+        $prot = ConvertTo-DokanComparableWinPath -Path $val
+        if (Test-DokanPathEqualsOrUnder -Path $ComparablePath -BasePath $prot -AllowDescendants:$AllowDescendants) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-DokanProtectedDirectoryPath {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$NormalizedPath
+    )
+
+    $comparable = ConvertTo-DokanComparableWinPath -Path $NormalizedPath
+    if ($comparable -match '^[A-Za-z]:\\(.*)$') {
+        $tail = $Matches[1]
+        $topLevelExact = @(
+            'Users', 'Program Files', 'Program Files (x86)',
+            'ProgramData', 'System Volume Information', '$Recycle.Bin'
+        )
+        if ($topLevelExact -contains $tail) {
+            return $true
+        }
+        if ((Test-DokanPathEqualsOrUnder -Path $tail -BasePath 'Windows' -AllowDescendants) -or
+            (Test-DokanPathEqualsOrUnder -Path $tail -BasePath 'Boot' -AllowDescendants)) {
+            return $true
+        }
+    }
+
+    if (Test-DokanMatchesEnvProtectedPath -ComparablePath $comparable -EnvNames @('SystemRoot', 'windir') -AllowDescendants) {
+        return $true
+    }
+    return Test-DokanMatchesEnvProtectedPath -ComparablePath $comparable -EnvNames @(
+        'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData',
+        'USERPROFILE', 'ALLUSERSPROFILE', 'PUBLIC'
+    )
+}
+
+function Assert-DokanRawDirectoryPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "-$ParameterName must not be empty."
+    }
+    $trimmed = $Path.Trim()
+    if ($trimmed -match '[\x00-\x1F"]') {
+        throw "-$ParameterName contains unsupported characters: '$Path'."
+    }
+    if ($trimmed -match '^[\\/]+$') {
+        throw "-$ParameterName ('$Path') must be a subdirectory path, not a drive or filesystem root."
+    }
+    if ($trimmed -match '^[A-Za-z]:(?![\\/])') {
+        throw "-$ParameterName ('$Path') must not be a bare drive or drive-relative path."
+    }
+    if ($trimmed -match '^[\\/]{2}[\.\?]([\\/]|$)' -or $trimmed -match '^\\\?\?([\\/]|$)') {
+        throw "-$ParameterName ('$Path') must not use extended or device namespace prefixes."
+    }
+    if ($trimmed -match '^[A-Za-z][A-Za-z0-9+.-]+:') {
+        throw "-$ParameterName ('$Path') must be a filesystem path, not a PowerShell provider path."
+    }
+    if ($trimmed -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "-$ParameterName ('$Path') must not contain '..' path segments."
+    }
+    return $trimmed
+}
+
+function ConvertTo-DokanWindowsDirectoryPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TrimmedPath,
+        [Parameter(Mandatory = $true)]
+        [string]$WithoutTrailing
+    )
+
+    if ($TrimmedPath -match '^[A-Za-z]:[\\/]' -or $TrimmedPath -match '^[\\/]{2}') {
+        $inputPath = if ($WithoutTrailing -match '^[A-Za-z]:$') { "$WithoutTrailing\" } else { $WithoutTrailing }
+        return ([System.IO.Path]::GetFullPath($inputPath)).TrimEnd('\', '/')
+    }
+    $fsCwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    if ($TrimmedPath -match '^[\\/]') {
+        $driveRoot = [System.IO.Path]::GetPathRoot($fsCwd)
+        $rel = $WithoutTrailing.TrimStart('\', '/')
+        return ([System.IO.Path]::GetFullPath((Join-Path -Path $driveRoot -ChildPath $rel))).TrimEnd('\', '/')
+    }
+    return ([System.IO.Path]::GetFullPath((Join-Path -Path $fsCwd -ChildPath $WithoutTrailing))).TrimEnd('\', '/')
+}
+
+function ConvertTo-DokanNormalizedDirectoryPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TrimmedPath
+    )
+
+    $withoutTrailing = $TrimmedPath.TrimEnd('\', '/')
+    if ($env:OS -eq 'Windows_NT') {
+        return ConvertTo-DokanWindowsDirectoryPath -TrimmedPath $TrimmedPath -WithoutTrailing $withoutTrailing
+    }
+
+    if ($TrimmedPath -match '^[\\/]{2}') {
+        $slashNorm = $withoutTrailing.Replace('/', '\')
+        return ('\\' + ($slashNorm.Substring(2) -replace '\\{2,}', '\')).TrimEnd('\')
+    }
+    if ($TrimmedPath -match '^[A-Za-z]:[\\/]') {
+        $slashNorm = $withoutTrailing.Replace('/', '\')
+        return ($slashNorm.Substring(0, 2) + ($slashNorm.Substring(2) -replace '\\{2,}', '\')).TrimEnd('\')
+    }
+
+    $fsCwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $joined = if ($withoutTrailing.StartsWith('/')) { $withoutTrailing } else { Join-Path -Path $fsCwd -ChildPath $withoutTrailing }
+    return ([System.IO.Path]::GetFullPath($joined)).TrimEnd('\', '/')
+}
+
+function Resolve-DokanNonRootDirectoryPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName
+    )
+
+    $trimmed = Assert-DokanRawDirectoryPath -Path $Path -ParameterName $ParameterName
+    $normalized = ConvertTo-DokanNormalizedDirectoryPath -TrimmedPath $trimmed
+
+    if ([string]::IsNullOrWhiteSpace($normalized) -or
+        $normalized -match '^[A-Za-z]:$' -or
+        $normalized -match '^[\\/]{2}[^\\/]+[\\/][^\\/]+$' -or
+        $normalized -match '^[\\/]{2}[^\\/]+$') {
+        throw "-$ParameterName ('$Path') must be a subdirectory path, not a drive, filesystem, or UNC share root."
+    }
+    if ($normalized -match '(?i)^[\\/]{2}[^\\/]+[\\/]([A-Za-z]\$|ADMIN\$|IPC\$)([\\/]|$)') {
+        throw "-$ParameterName ('$Path') must not target a UNC administrative share."
+    }
+    if (Test-DokanProtectedDirectoryPath -NormalizedPath $normalized) {
+        throw "-$ParameterName ('$Path') targets a protected system or user directory."
+    }
+    return $normalized
+}
+
+function Assert-DokanDistinctDirectoryPaths {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [hashtable[]]$Entries
+    )
+
+    for ($i = 0; $i -lt $Entries.Count; $i++) {
+        $pathA = ConvertTo-DokanComparableWinPath -Path $Entries[$i].Path
+        for ($j = $i + 1; $j -lt $Entries.Count; $j++) {
+            $pathB = ConvertTo-DokanComparableWinPath -Path $Entries[$j].Path
+            if ((Test-DokanPathEqualsOrUnder -Path $pathA -BasePath $pathB -AllowDescendants) -or
+                (Test-DokanPathEqualsOrUnder -Path $pathB -BasePath $pathA -AllowDescendants)) {
+                throw "-$($Entries[$i].Name) ('$($Entries[$i].Path)') and -$($Entries[$j].Name) ('$($Entries[$j].Path)') must not overlap."
+            }
+        }
+    }
+}
+
+function Assert-DokanDirectoryNotReparsePoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $item = $null
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return
+    }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to operate on reparse point (junction/symlink): '$Path'."
+    }
+    if (-not $item.PSIsContainer) {
+        throw "Expected a directory at '$Path', found a file."
+    }
+}
+
+function Assert-DokanDirectoryEmptyOrMissing {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName
+    )
+
+    Assert-DokanDirectoryNotReparsePoint -Path $Path
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return
+    }
+    $firstChild = Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1
+    if ($null -ne $firstChild) {
+        throw "-$ParameterName ('$Path') must be an empty directory. Clear it manually or specify a different empty path."
+    }
+}
+
+function Initialize-DokanOwnedScratchDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName,
+        [string]$MarkerFileName = '.dokan_test_scratch'
+    )
+
+    Assert-DokanDirectoryNotReparsePoint -Path $Path
+    $markerPath = Join-Path -Path $Path -ChildPath $MarkerFileName
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $firstChild = Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1
+        if ($null -ne $firstChild -and -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+            throw "-$ParameterName ('$Path') is not empty and does not contain a '$MarkerFileName' marker. Refusing to wipe an unrecognized directory; clear it manually or pass an empty directory."
+        }
+    } else {
+        New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        [System.IO.File]::WriteAllText($markerPath, "Managed by Dokan sample test harness.`n", [System.Text.Encoding]::ASCII)
+    }
+}
+
+function Grant-DokanAdminDirectoryAccess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Assert-DokanDirectoryNotReparsePoint -Path $Path
+    if ($env:OS -ne 'Windows_NT') {
+        return
+    }
+    # Reclaim ownership for BUILTIN\Administrators (locale-independent /A) and
+    # grant Administrators (*S-1-5-32-544) Full Control (/L avoids traversing a
+    # reparse point) if a prior aborted run left a restricted DACL.
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & takeown.exe /F $Path /A 2>$null | Out-Null
+        & icacls.exe $Path /grant '*S-1-5-32-544:F' /L /Q 2>$null | Out-Null
+        $global:LASTEXITCODE = 0
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
+function Remove-DokanFileSystemEntryNoFollow {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.FileSystemInfo]$Entry
+    )
+
+    if (-not $PSCmdlet.ShouldProcess($Entry.FullName, 'Remove filesystem entry')) {
+        return
+    }
+    $isReparse = ($Entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+    if (-not $isReparse -and (($Entry.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0)) {
+        try {
+            $Entry.Attributes = $Entry.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        } catch {
+            Write-Verbose "Ignoring attribute reset error on '$($Entry.FullName)': $($_.Exception.Message)"
+        }
+    }
+    if ($Entry -is [System.IO.DirectoryInfo]) {
+        [System.IO.Directory]::Delete($Entry.FullName, $false)
+    } else {
+        [System.IO.File]::Delete($Entry.FullName)
+    }
+}
+
+function Remove-DokanTreeNoFollow {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Assert-DokanDirectoryNotReparsePoint -Path $Path
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Remove directory tree without following reparse points')) {
+        return
+    }
+
+    try {
+        $rootDir = [System.IO.DirectoryInfo]::new($Path)
+        foreach ($child in $rootDir.EnumerateFileSystemInfos()) {
+            $isReparse = ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+            if (($child -is [System.IO.DirectoryInfo]) -and -not $isReparse) {
+                Remove-DokanTreeNoFollow -Path $child.FullName
+            } else {
+                Remove-DokanFileSystemEntryNoFollow -Entry $child
+            }
+        }
+        Remove-DokanFileSystemEntryNoFollow -Entry $rootDir
+    } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+        throw "Failed to remove '$Path' without dokan_fstest.exe ($($_.Exception.Message)). Build dokan_fstest.exe via scripts\build_fstest.ps1 or remove '$Path' manually."
+    }
+}
+
+function Reset-DokanCleanDirectory {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [AllowEmptyString()]
+        [string]$FsTestExe = ''
+    )
+
+    $safePath = Resolve-DokanNonRootDirectoryPath -Path $Path -ParameterName 'Path'
+    Assert-DokanDirectoryNotReparsePoint -Path $safePath
+    if (-not $PSCmdlet.ShouldProcess($safePath, 'Reset clean directory')) {
+        return
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($FsTestExe)) {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $cleanupOutput = @()
+        try {
+            $global:LASTEXITCODE = 0
+            # dokan_fstest --cleanup-dir safely removes nested D:P / non-admin-owned
+            # subtrees, >MAX_PATH trees, and reparse points without following links.
+            $cleanupOutput = @(& $FsTestExe "--cleanup-dir=$safePath" 2>&1)
+            $cleanupExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        if ($cleanupExit -ne 0) {
+            $cleanupText = ($cleanupOutput | ForEach-Object { $_.ToString() }) -join "`n"
+            $isRootOpenAccessDenied = $cleanupText -match 'Failed to open cleanup target .*: ERROR_ACCESS_DENIED\b'
+            if (($cleanupText -match 'Refused unsafe --cleanup-dir target') -and -not $isRootOpenAccessDenied) {
+                throw "dokan_fstest refused unsafe cleanup target '$safePath': $cleanupText"
+            }
+            Grant-DokanAdminDirectoryAccess -Path $safePath
+            Invoke-DokanExternal { & $FsTestExe "--cleanup-dir=$safePath" } | Out-Null
+        }
+    } elseif (Test-Path -LiteralPath $safePath) {
+        Remove-DokanTreeNoFollow -Path $safePath
+    }
+    New-Item -ItemType Directory -Force -Path $safePath | Out-Null
+}
+
+function Resolve-DokanSingleExecutablePath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Executable specified in -$ParameterName was not found at '$Path'."
+    }
+    $pathInfo = Resolve-Path -LiteralPath $Path -ErrorAction Stop
+    if ($pathInfo.Provider.Name -ne 'FileSystem') {
+        throw "Executable specified in -$ParameterName must be a filesystem path: '$Path'."
+    }
+    return $pathInfo.ProviderPath
+}
+
+function Resolve-DokanTestExecutables {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName,
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]]$ExplicitPaths,
+        [Parameter(Mandatory = $true)]
+        [bool]$WasExplicitlyBound,
+        [Parameter(Mandatory = $true)]
+        [string[]]$DefaultCandidates
+    )
+
+    if ($WasExplicitlyBound) {
+        $candidates = @($ExplicitPaths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($candidates.Count -eq 0) {
+            throw "At least one executable path must be provided for -$ParameterName."
+        }
+        $resolved = @($candidates | ForEach-Object {
+            Resolve-DokanSingleExecutablePath -Path $_ -ParameterName $ParameterName
+        })
+        return , [string[]]$resolved
+    }
+
+    $detected = @($DefaultCandidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Resolve-DokanSingleExecutablePath -Path $_ -ParameterName $ParameterName })
+    if ($detected.Count -eq 0) {
+        $searched = $DefaultCandidates -join ', '
+        throw "No sample executable found for -$ParameterName. Searched: $searched. Build the solution or pass -$ParameterName explicitly."
+    }
+    return , [string[]]$detected
+}
+
+function Select-DokanTestConfigs {
+    [CmdletBinding()]
+    [OutputType([hashtable[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [hashtable[]]$Configs,
+        [AllowEmptyCollection()]
+        [string[]]$ConfigNames = @()
+    )
+
+    if ($ConfigNames.Count -eq 0) {
+        return , [hashtable[]]$Configs
+    }
+    $validNames = @($Configs | ForEach-Object { $_.Item('Name') })
+    $unknownNames = @($ConfigNames | Where-Object { $validNames -notcontains $_ })
+    if ($unknownNames.Count -gt 0) {
+        throw "Unknown config name(s): $($unknownNames -join ', '). Valid names: $($validNames -join ', ')"
+    }
+    return , [hashtable[]]@($Configs | Where-Object { $ConfigNames -contains $_.Item('Name') })
+}
+
 function Resolve-DokanFsTestPaths {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -84,18 +652,7 @@ function Resolve-DokanFsTestPaths {
     )
 
     if ([string]::IsNullOrWhiteSpace($FsTestExe)) {
-        $candidates = @(
-            (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\ci-bin\dokan_fstest.exe'),
-            (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\bin\Release\dokan_fstest.exe'),
-            (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\Release\dokan_fstest.exe'),
-            (Join-Path -Path $RepoRoot -ChildPath 'tests\fstest\build\dokan_fstest.exe')
-        )
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $FsTestExe = $candidate
-                break
-            }
-        }
+        $FsTestExe = Find-DokanFsTestExe -RepoRoot $RepoRoot
         if ([string]::IsNullOrWhiteSpace($FsTestExe)) {
             if ($env:CI) {
                 throw 'dokan_fstest.exe not found in CI; pass -FsTestExe (or stage it at tests\fstest\ci-bin\dokan_fstest.exe)'
@@ -248,21 +805,27 @@ function Stop-DokanMountProcess {
         return
     }
 
-    $dokanCtl = if ($env:DokanLibrary3) {
-        Join-Path -Path $env:DokanLibrary3 -ChildPath 'dokanctl.exe'
-    } else {
-        Join-Path -Path $RepoRoot -ChildPath 'x64\Release\dokanctl.exe'
+    $dokanCtlCandidates = @()
+    if ($env:DokanLibrary3) {
+        $dokanCtlCandidates += (Join-Path -Path $env:DokanLibrary3 -ChildPath 'dokanctl.exe')
     }
+    $dokanCtlCandidates += @(
+        (Join-Path -Path $RepoRoot -ChildPath 'x64\Release\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'x64\Debug\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Release\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Debug\dokanctl.exe')
+    )
+    $dokanCtl = $dokanCtlCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     $unmounted = $false
-    if ($dokanCtl -and (Test-Path -LiteralPath $dokanCtl -PathType Leaf)) {
-        $unmountTarget = if ($Destination -like '\\*') { "$($DokanDriveLetter):" } else { $Destination }
-        $ctlProc = Start-Process -FilePath $dokanCtl -ArgumentList @('/u', $unmountTarget) -WindowStyle Hidden -PassThru
+    if ($dokanCtl) {
+        $unmountTarget = if ($Destination -like '\\*') { "$($DokanDriveLetter):" } else { $Destination.TrimEnd('\', '/') }
+        $ctlProc = Start-Process -FilePath $dokanCtl -ArgumentList "/u `"$unmountTarget`"" -WindowStyle Hidden -PassThru
         if ($ctlProc -and -not $ctlProc.WaitForExit(10000)) {
             Stop-Process -Id $ctlProc.Id -Force -ErrorAction SilentlyContinue
         }
         $unmounted = $Process.WaitForExit(10000)
     } else {
-        Write-Warning "dokanctl.exe not found at '$dokanCtl'; falling back to direct termination of mount process PID $($Process.Id)."
+        Write-Warning "dokanctl.exe not found (searched: $($dokanCtlCandidates -join ', ')); falling back to direct termination of mount process PID $($Process.Id)."
     }
 
     if (-not $unmounted -and -not $Process.HasExited) {
