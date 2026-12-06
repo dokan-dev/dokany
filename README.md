@@ -33,6 +33,14 @@ for more information.
 
 The API has then again changed over time in [1.1.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.0.0-application-to-Dokany-1.1.0), [2.0.0](https://github.com/dokan-dev/dokany/wiki/Update-Dokan-1.1.0-application-to-Dokany-2.0.0), and [3.0.0](https://github.com/dokan-dev/dokany/wiki/Installation#updating-from-dokany-2x-to-30) (upcoming major version with `dokan3` binary/driver bump and unified NT-native userland C API/ABI; see [`CHANGELOG.md`](CHANGELOG.md)).
 
+## Documentation
+
+- The [project website](https://dokan-dev.github.io/) provides release and project information.
+- The [Dokany wiki](https://github.com/dokan-dev/dokany/wiki) contains installation, build, upgrade, FUSE, and packaging guides.
+- The generated [C/C++ API reference](https://dokan-dev.github.io/dokany-doc/html/) documents the native library.
+- The [samples](https://github.com/dokan-dev/dokany/tree/master/samples), especially `dokan_memfs` and `mirror`, show complete filesystem implementations.
+- For the .NET wrapper, see [Dokan.NET](https://github.com/dokan-dev/dokan-dotnet) and its [API reference](https://dokan-dev.github.io/dokan-dotnet-doc/html/).
+
 ## Benchmark v1.5.1.1000 vs v2.0.3.1000
 
 A benchmark that is testing multiple scenarios repeatedly and sequentially was run 5 times against the `memfs` sample of v1.5.1.1000 and v2.0.3.1000 in an idle environment to precise results.
