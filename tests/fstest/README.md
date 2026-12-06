@@ -408,33 +408,49 @@ Both PowerShell harnesses mount the Dokan sample binaries, run `fsx.exe`, run
 `dokan_fstest.exe` with the matching baseline target and `--target-arch`, and
 run `IFSTest` (for drive-letter/junction mounts). When `-FsTestExe` is omitted
 locally, the harness automatically locates `dokan_fstest.exe` (or builds it via
-`scripts\build_fstest.ps1`). Run from the `samples\` directory in an elevated
+`scripts\build_fstest.ps1`), and when `-Memfs` / `-Mirrors` is omitted it
+auto-detects whichever `x64\Release` / `Win32\Release` binaries are built.
+
+For local developer machines without the Windows HLK (`ifstest.exe`) installed,
+pass `-SkipIfsTest` (and optionally `-SkipFsx`, `-SkipFsTest`, `-DriveLetter`,
+`-TempRoot`, or `-MountJunctionPath`). When running IFSTest locally, pass
+`-IfsTestCredential (Get-Credential)` to use a non-default account and
+`-SecondaryTempRoot` to override the `C:\FSTMP2` scratch volume path. Run
+`Get-Help .\samples\mirror_test.ps1 -Detailed` for parameter details and
+scratch-directory behavior. Run from the repository root in an elevated
 PowerShell session after installing the Dokan driver:
 
 ```powershell
-Push-Location samples
+# Quick local run without HLK IFSTest (auto-detects built Release binaries):
+.\samples\memfs_test.ps1 -SkipIfsTest
+.\samples\mirror_test.ps1 -SkipIfsTest -ConfigNames @("drive")
 
-# Run memfs (x64 only) and capture JSON scorecards:
-.\memfs_test.ps1 `
-  -Memfs @("..\x64\Release\memfs.exe") `
-  -FsTestExe "..\tests\fstest\build\bin\Release\dokan_fstest.exe" `
-  -BaselinesDir "..\tests\fstest\baselines" `
-  -ResultsDir "..\fstest-results" `
+# Run only dokan_fstest on a custom drive letter against a Debug build:
+.\samples\mirror_test.ps1 `
+  -Mirrors @(".\x64\Debug\mirror.exe") `
+  -ConfigNames @("drive", "driveMntMgr") `
+  -DriveLetter N `
+  -SkipFsx -SkipIfsTest
+
+# Full CI-equivalent run (including HLK IFSTest) with JSON scorecards:
+.\samples\memfs_test.ps1 `
+  -Memfs @(".\x64\Release\memfs.exe") `
+  -FsTestExe ".\tests\fstest\build\bin\Release\dokan_fstest.exe" `
+  -BaselinesDir ".\tests\fstest\baselines" `
+  -ResultsDir ".\fstest-results" `
   -XpassPolicy fail
 
-# Run selected mirror mount modes (x64):
-.\mirror_test.ps1 `
-  -Mirrors @("..\x64\Release\mirror.exe") `
+.\samples\mirror_test.ps1 `
+  -Mirrors @(".\x64\Release\mirror.exe") `
   -ConfigNames @("drive", "driveMntMgr", "driveRemovableMntMgr", "netUnc") `
-  -FsTestExe "..\tests\fstest\build\bin\Release\dokan_fstest.exe" `
-  -BaselinesDir "..\tests\fstest\baselines" `
-  -ResultsDir "..\fstest-results" `
+  -FsTestExe ".\tests\fstest\build\bin\Release\dokan_fstest.exe" `
+  -BaselinesDir ".\tests\fstest\baselines" `
+  -ResultsDir ".\fstest-results" `
   -XpassPolicy fail
-
-Pop-Location
 ```
 
-Supported `-ConfigNames` and baseline targets:
+Supported `-ConfigNames` and baseline targets (default `-DriveLetter M` and
+`-MountJunctionPath C:\DokanMount` can be overridden):
 
 <!-- markdownlint-disable MD013 -->
 

@@ -375,6 +375,238 @@ Set-StrictMode -Version 2
         throw 'Invoke-DokanIfsTest empty ResultsDir / junction path wiring failed'
     }
 
+    # 4b. Local-dev sample harness helpers in scripts/fstest_common.ps1 & parameter contracts
+    if ((Resolve-DokanDriveLetter -DriveLetter 'm') -ne 'M' -or
+        (Resolve-DokanDriveLetter -DriveLetter ' N: ') -ne 'N') {
+        throw 'Resolve-DokanDriveLetter valid normalization failed'
+    }
+    foreach ($badDrive in @('', '  ', 'MN', '1', 'M:\', ':')) {
+        $threw = $false
+        try { [void](Resolve-DokanDriveLetter -DriveLetter $badDrive) } catch { $threw = ($_.Exception.Message -match 'Invalid -DriveLetter') }
+        if (-not $threw) { throw "Resolve-DokanDriveLetter unexpectedly accepted '$badDrive'" }
+    }
+
+    if ((Resolve-DokanNonRootDirectoryPath -Path 'C:\FSTMP\' -ParameterName 'TempRoot') -ne 'C:\FSTMP' -or
+        (Resolve-DokanNonRootDirectoryPath -Path 'D:\Dev Tests\Mount\' -ParameterName 'MountJunctionPath') -ne 'D:\Dev Tests\Mount') {
+        throw 'Resolve-DokanNonRootDirectoryPath valid normalization failed'
+    }
+    $emptyThrew = $false
+    try { [void](Resolve-DokanNonRootDirectoryPath -Path '' -ParameterName 'TempRoot') } catch { $emptyThrew = ($_.Exception.Message -match '-TempRoot must not be empty') }
+    if (-not $emptyThrew) { throw 'Resolve-DokanNonRootDirectoryPath empty string did not emit custom error' }
+
+    $badRootPaths = @(
+        '   ', 'C:', 'C:subdir', 'C:\', 'd:/', '\', '/',
+        '//server/share', '\\server\share\', '\\?\C:\FSTMP', '\\?\UNC\server\share\',
+        '\\.\GLOBALROOT\Device\HarddiskVolume1', '//?/C:/sub', '\??\C:\FSTMP',
+        'HKLM:\SOFTWARE\Foo', '\\host\C$\tmp', '\\host\ADMIN$\tmp',
+        'C:\FSTMP\..', '/tmp/..', 'C:\Windows', 'C:\Windows\System32',
+        'C:\Windows.\', 'C:\Windows .', 'C:\Users', 'C:\Users.\',
+        'C:\Program Files', 'C:\ProgramData',
+        'C:\bad"path', "C:\bad$([char]0)path"
+    )
+    foreach ($badPath in $badRootPaths) {
+        $threw = $false
+        try { [void](Resolve-DokanNonRootDirectoryPath -Path $badPath -ParameterName 'TempRoot') } catch { $threw = $true }
+        if (-not $threw) { throw "Resolve-DokanNonRootDirectoryPath unexpectedly accepted '$badPath'" }
+    }
+
+    # Pairwise overlap, empty-dir, and scratch-marker guards
+    Assert-DokanDistinctDirectoryPaths -Entries @(
+        @{ Name = 'TempRoot'; Path = 'C:\FSTMP' },
+        @{ Name = 'SecondaryTempRoot'; Path = 'C:\FSTMP2' },
+        @{ Name = 'MountJunctionPath'; Path = 'C:\DokanMount' }
+    )
+    foreach ($overlapPair in @(
+        @(@{ Name = 'TempRoot'; Path = 'C:\FSTMP' }, @{ Name = 'SecondaryTempRoot'; Path = 'C:\FSTMP' }),
+        @(@{ Name = 'TempRoot'; Path = 'C:\FSTMP' }, @{ Name = 'MountJunctionPath'; Path = 'C:\FSTMP\mount' })
+    )) {
+        $threw = $false
+        try { Assert-DokanDistinctDirectoryPaths -Entries $overlapPair } catch { $threw = ($_.Exception.Message -match 'must not overlap') }
+        if (-not $threw) { throw 'Assert-DokanDistinctDirectoryPaths failed to reject overlapping paths' }
+    }
+
+    $emptyTestDir = Join-Path -Path $ifsTmpDir -ChildPath 'empty_guard'
+    Assert-DokanDirectoryEmptyOrMissing -Path $emptyTestDir -ParameterName 'MountJunctionPath'
+    New-Item -ItemType Directory -Force -Path $emptyTestDir | Out-Null
+    Assert-DokanDirectoryEmptyOrMissing -Path $emptyTestDir -ParameterName 'MountJunctionPath'
+    Write-Utf8File -Path (Join-Path $emptyTestDir 'user_file.txt') -Content 'keep'
+    $threw = $false
+    try { Assert-DokanDirectoryEmptyOrMissing -Path $emptyTestDir -ParameterName 'MountJunctionPath' } catch { $threw = ($_.Exception.Message -match 'must be an empty directory') }
+    if (-not $threw) { throw 'Assert-DokanDirectoryEmptyOrMissing accepted a non-empty directory' }
+
+    $scratchOwnedDir = Join-Path -Path $ifsTmpDir -ChildPath 'scratch_owned'
+    Initialize-DokanOwnedScratchDirectory -Path $scratchOwnedDir -ParameterName 'SecondaryTempRoot'
+    if (-not (Test-Path -LiteralPath (Join-Path $scratchOwnedDir '.dokan_test_scratch') -PathType Leaf)) {
+        throw 'Initialize-DokanOwnedScratchDirectory did not create marker file'
+    }
+    Write-Utf8File -Path (Join-Path $scratchOwnedDir 'extra.txt') -Content 'scratch'
+    Initialize-DokanOwnedScratchDirectory -Path $scratchOwnedDir -ParameterName 'SecondaryTempRoot'
+    $threw = $false
+    try { Initialize-DokanOwnedScratchDirectory -Path $emptyTestDir -ParameterName 'SecondaryTempRoot' } catch { $threw = ($_.Exception.Message -match 'dokan_test_scratch') }
+    if (-not $threw) { throw 'Initialize-DokanOwnedScratchDirectory accepted non-empty directory without marker' }
+
+    # Reset-DokanCleanDirectory --cleanup-dir refusal vs ERROR_ACCESS_DENIED recovery
+    $stubCleanupDir = Join-Path -Path $ifsTmpDir -ChildPath 'stub_cleanup_target'
+    New-Item -ItemType Directory -Force -Path $stubCleanupDir | Out-Null
+    $stubRefuseExe = Join-Path -Path $ifsTmpDir -ChildPath 'stub_fstest_refuse.ps1'
+    Write-Utf8File -Path $stubRefuseExe -Content @"
+Write-Output 'Error: Refused unsafe --cleanup-dir target "x": Refusing to clean up protected system directory'
+`$global:LASTEXITCODE = 2
+"@
+    $refusedClean = $false
+    try { Reset-DokanCleanDirectory -Path $stubCleanupDir -FsTestExe $stubRefuseExe } catch { $refusedClean = ($_.Exception.Message -match 'refused unsafe cleanup target') }
+    if (-not $refusedClean) { throw 'Reset-DokanCleanDirectory did not fail fast on unsafe-target refusal' }
+
+    $stubDeniedCountFile = Join-Path -Path $ifsTmpDir -ChildPath 'stub_denied_count.txt'
+    $stubDeniedExe = Join-Path -Path $ifsTmpDir -ChildPath 'stub_fstest_denied.ps1'
+    Write-Utf8File -Path $stubDeniedExe -Content @"
+`$countFile = '$($stubDeniedCountFile.Replace("'", "''"))'
+`$n = if ([System.IO.File]::Exists(`$countFile)) { [int]([System.IO.File]::ReadAllText(`$countFile).Trim()) + 1 } else { 1 }
+[System.IO.File]::WriteAllText(`$countFile, "`$n", [System.Text.UTF8Encoding]::new(`$false))
+if (`$n -eq 1) {
+    Write-Output 'Error: Refused unsafe --cleanup-dir target "x": Failed to open cleanup target ''x'': ERROR_ACCESS_DENIED (5 / 0x5): Access is denied.'
+    `$global:LASTEXITCODE = 2
+} else {
+    `$global:LASTEXITCODE = 0
+}
+"@
+    Reset-DokanCleanDirectory -Path $stubCleanupDir -FsTestExe $stubDeniedExe
+    if ([int]([System.IO.File]::ReadAllText($stubDeniedCountFile).Trim()) -ne 2) {
+        throw 'Reset-DokanCleanDirectory did not recover and retry on ERROR_ACCESS_DENIED open failure'
+    }
+
+    # Reset-DokanCleanDirectory safe non-following cleanup & reparse-point refusal
+    $cleanRoot = Join-Path -Path $ifsTmpDir -ChildPath 'clean_test'
+    $protectedTarget = Join-Path -Path $ifsTmpDir -ChildPath 'link_target'
+    $sentinelFile = Join-Path -Path $protectedTarget -ChildPath 'keep.txt'
+    New-Item -ItemType Directory -Force -Path $protectedTarget | Out-Null
+    Write-Utf8File -Path $sentinelFile -Content 'do-not-delete'
+    New-Item -ItemType Directory -Force -Path (Join-Path $cleanRoot 'sub') | Out-Null
+    Write-Utf8File -Path (Join-Path $cleanRoot 'sub/drop.txt') -Content 'bye'
+    $nestedLink = Join-Path -Path $cleanRoot -ChildPath 'nested_link'
+    $topLink = Join-Path -Path $ifsTmpDir -ChildPath 'top_link'
+    $createdLinks = $false
+    try {
+        if ($env:OS -eq 'Windows_NT') {
+            New-Item -ItemType Junction -Path $nestedLink -Target $protectedTarget -ErrorAction Stop | Out-Null
+            New-Item -ItemType Junction -Path $topLink -Target $protectedTarget -ErrorAction Stop | Out-Null
+        } else {
+            New-Item -ItemType SymbolicLink -Path $nestedLink -Target $protectedTarget -ErrorAction Stop | Out-Null
+            New-Item -ItemType SymbolicLink -Path $topLink -Target $protectedTarget -ErrorAction Stop | Out-Null
+        }
+        $createdLinks = $true
+    } catch {
+        Write-Verbose "Skipping symlink/junction creation in non-elevated environment: $($_.Exception.Message)"
+    }
+    Reset-DokanCleanDirectory -Path $cleanRoot
+    if (-not (Test-Path -LiteralPath $cleanRoot -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $cleanRoot -Force).Count -ne 0) {
+        throw 'Reset-DokanCleanDirectory did not leave an empty directory'
+    }
+    if ($createdLinks) {
+        if (-not [System.IO.File]::Exists($sentinelFile)) {
+            throw 'Reset-DokanCleanDirectory followed a nested reparse point and deleted target contents'
+        }
+        $refusedTopLink = $false
+        try { Reset-DokanCleanDirectory -Path $topLink } catch { $refusedTopLink = ($_.Exception.Message -match 'reparse point') }
+        if (-not $refusedTopLink -or -not [System.IO.File]::Exists($sentinelFile)) {
+            throw 'Reset-DokanCleanDirectory failed to refuse a top-level reparse point'
+        }
+        [System.IO.Directory]::Delete($topLink, $false)
+    }
+
+    $fakeBinDir = Join-Path -Path $ifsTmpDir -ChildPath 'fake_bins'
+    New-Item -ItemType Directory -Force -Path $fakeBinDir | Out-Null
+    $fakeExe1 = Join-Path -Path $fakeBinDir -ChildPath 'mirror_x64.exe'
+    $fakeExeMissing = Join-Path -Path $fakeBinDir -ChildPath 'mirror_x86.exe'
+    Write-Utf8File -Path $fakeExe1 -Content 'stub'
+    $canonicalExe1 = (Resolve-Path -LiteralPath $fakeExe1).ProviderPath
+    $autoDetected = Resolve-DokanTestExecutables `
+        -ParameterName 'Mirrors' `
+        -ExplicitPaths @() `
+        -WasExplicitlyBound $false `
+        -DefaultCandidates @($fakeExe1, $fakeExeMissing)
+    if ($autoDetected.Count -ne 1 -or $autoDetected[0] -ne $canonicalExe1) {
+        throw 'Resolve-DokanTestExecutables unbound auto-detection failed'
+    }
+    Push-Location -LiteralPath $fakeBinDir
+    try {
+        $explicitRel = Resolve-DokanTestExecutables `
+            -ParameterName 'Mirrors' `
+            -ExplicitPaths @('mirror_x64.exe') `
+            -WasExplicitlyBound $true `
+            -DefaultCandidates @($fakeExeMissing)
+        if ($explicitRel.Count -ne 1 -or $explicitRel[0] -ne $canonicalExe1) {
+            throw "Resolve-DokanTestExecutables did not return canonical path for relative input: $($explicitRel -join ',')"
+        }
+    } finally {
+        Pop-Location
+    }
+    foreach ($badExeCase in @(
+        @{ Explicit = @(); Bound = $true; Defaults = @($fakeExe1) },
+        @{ Explicit = @($fakeExeMissing); Bound = $true; Defaults = @($fakeExe1) },
+        @{ Explicit = @(); Bound = $false; Defaults = @($fakeExeMissing) }
+    )) {
+        $threw = $false
+        try {
+            [void](Resolve-DokanTestExecutables `
+                -ParameterName 'Mirrors' `
+                -ExplicitPaths $badExeCase.Explicit `
+                -WasExplicitlyBound $badExeCase.Bound `
+                -DefaultCandidates $badExeCase.Defaults)
+        } catch { $threw = $true }
+        if (-not $threw) { throw 'Resolve-DokanTestExecutables unexpectedly accepted missing/empty binaries' }
+    }
+
+    $sampleCfgs = @(
+        @{ Name = 'drive'; Target = 't1' },
+        @{ Name = 'netUnc'; Target = 't2' }
+    )
+    if ((Select-DokanTestConfigs -Configs $sampleCfgs).Count -ne 2 -or
+        (Select-DokanTestConfigs -Configs $sampleCfgs -ConfigNames @('netUnc')).Count -ne 1 -or
+        (Select-DokanTestConfigs -Configs $sampleCfgs -ConfigNames @('netUnc'))[0].Name -ne 'netUnc') {
+        throw 'Select-DokanTestConfigs valid selection failed'
+    }
+    $threw = $false
+    try { [void](Select-DokanTestConfigs -Configs $sampleCfgs -ConfigNames @('bogus')) } catch { $threw = $true }
+    if (-not $threw) { throw 'Select-DokanTestConfigs accepted unknown config name' }
+
+    $fakeRepo = Join-Path -Path $ifsTmpDir -ChildPath 'fake_repo'
+    $fakeFsTestBin = [System.IO.Path]::Combine($fakeRepo, 'tests', 'fstest', 'build', 'bin', 'Release', 'dokan_fstest.exe')
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fakeFsTestBin) | Out-Null
+    Write-Utf8File -Path $fakeFsTestBin -Content 'stub'
+    if ((Find-DokanFsTestExe -RepoRoot $fakeRepo) -ne $fakeFsTestBin -or
+        (Find-DokanFsTestExe -RepoRoot $fakeRepo -FsTestExe $fakeExe1) -ne $fakeExe1 -or
+        (Find-DokanFsTestExe -RepoRoot $fakeRepo -FsTestExe $fakeExeMissing) -ne '' -or
+        (Find-DokanFsTestExe -RepoRoot $fakeBinDir) -ne '') {
+        throw 'Find-DokanFsTestExe lookup behavior failed'
+    }
+
+    foreach ($harnessSpec in @(
+        @{
+            Path           = 'samples/memfs_test.ps1'
+            RequiredParams = @('Memfs', 'ConfigNames', 'DriveLetter', 'SecondaryTempRoot', 'IfsTestCredential', 'SkipFsx', 'SkipFsTest', 'SkipIfsTest')
+        },
+        @{
+            Path           = 'samples/mirror_test.ps1'
+            RequiredParams = @('Mirrors', 'ConfigNames', 'DriveLetter', 'TempRoot', 'SecondaryTempRoot', 'MountJunctionPath', 'IfsTestCredential', 'SkipFsx', 'SkipFsTest', 'SkipIfsTest')
+        }
+    )) {
+        $hPath = (Resolve-Path $harnessSpec.Path).Path
+        $hAst = [System.Management.Automation.Language.Parser]::ParseFile($hPath, [ref]$null, [ref]$null)
+        $paramNames = @($hAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        foreach ($reqParam in $harnessSpec.RequiredParams) {
+            if ($paramNames -notcontains $reqParam) {
+                throw "$($harnessSpec.Path) is missing expected parameter -$reqParam"
+            }
+        }
+        $threw = $false
+        try { & $hPath -SkipFsx -SkipFsTest -SkipIfsTest } catch { $threw = ($_.Exception.Message -match 'At least one test suite') }
+        if (-not $threw) {
+            throw "$($harnessSpec.Path) did not reject combining -SkipFsx, -SkipFsTest, and -SkipIfsTest"
+        }
+    }
+
     # 5. Find-IfsTestCreateProcFailure (single-pass scanner wrapper)
     foreach ($emptyInput in @(@(), $null, 'single line')) {
         $r = Find-IfsTestCreateProcFailure -OutputLines $emptyInput

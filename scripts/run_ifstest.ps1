@@ -61,6 +61,24 @@ $isFilteredRun = $invocationMeta.IsFilteredRun
 $excludedGroups = @($invocationMeta.ExcludedGroups)
 $excludedTests = @($invocationMeta.ExcludedTests)
 
+$nativeIfsArgs = @($effectiveIfsArgs)
+$nativePassing = Get-Variable -Name 'PSNativeCommandArgumentPassing' -ValueOnly -ErrorAction SilentlyContinue
+if ($nativePassing -in @($null, 'Legacy')) {
+    # Legacy PowerShell native argument passing (Windows PowerShell 5.1,
+    # PowerShell 7.0-7.2, or 7.3+ with Legacy mode) drops unescaped quotes and
+    # wraps whitespace-containing arguments without escaping trailing
+    # backslashes, causing MSVC argv parsing to misinterpret \". Escape both
+    # embedded quotes and trailing backslashes so ifstest.exe receives exact args.
+    $nativeIfsArgs = @($effectiveIfsArgs | ForEach-Object {
+        $argStr = [regex]::Replace([string]$_, '(\\*)"', '$1$1\"')
+        if ($argStr -match '\s' -and $argStr -match '(\\+)$') {
+            $argStr + $Matches[1]
+        } else {
+            $argStr
+        }
+    })
+}
+
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $allOutput = @()
 $ifstestExitCode = 0
@@ -68,7 +86,7 @@ $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
     #IFSTest does not return error for wrong param so we need to analyse stderr
-    & $ifstest_exe @effectiveIfsArgs 2>&1 | Tee-Object -Variable allOutput | ForEach-Object {
+    & $ifstest_exe @nativeIfsArgs 2>&1 | Tee-Object -Variable allOutput | ForEach-Object {
         if ($_ -is [System.Management.Automation.ErrorRecord]) {
             Write-Host $_.Exception.Message -ForegroundColor Red
         }
