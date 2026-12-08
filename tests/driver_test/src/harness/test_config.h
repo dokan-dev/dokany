@@ -38,6 +38,7 @@ struct TestConfig {
   DWORD negative_wait_ms = 250;
   std::wstring unprivileged_user;
   std::wstring unprivileged_password_env;
+  int rename_iters = 50;
   std::string baseline_path;
   std::string target;
   std::string validate_baseline_path;

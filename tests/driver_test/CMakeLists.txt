@@ -59,7 +59,8 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/smoke_test.cpp
     src/suites/cancel_test.cpp
     src/suites/teardown_and_mount_test.cpp
-    src/suites/ioctl_security_and_bounds_test.cpp)
+    src/suites/ioctl_security_and_bounds_test.cpp
+    src/suites/paging_and_fcb_lock_test.cpp)
 
 add_executable(dokan_driver_test
     src/main.cpp
