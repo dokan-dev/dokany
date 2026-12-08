@@ -23,6 +23,10 @@
           "os_max_build": 26100,
           "skip_crash": true
         },
+        "IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength": {
+          "reason": "DokanGlobalEventRelease checks (Length / sizeof(WCHAR)) < 4 before checking WCHAR alignment, so odd byte lengths in {1, 3, 5, 7} release the mount (#1401).",
+          "gap": "GAP-05"
+        },
         "TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady": {
           "reason": "Startup race: DokanCreateFileSystem invokes Mounted before pull threads set Vcb->HasEventWait, leaving early opens with FsContext2 == NULL (#1488).",
           "gap": "GAP-04",

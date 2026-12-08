@@ -21,10 +21,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/subprocess_helpers.h"
 
+#include "harness/test_config.h"
 #include "fstest/core/status.h"
 
 #include <atomic>
 #include <cstdio>
+#include <cwchar>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 
@@ -95,6 +98,50 @@ fstest::core::UniqueHandle CreateKillOnCloseJob(std::string *error_out) {
   return job;
 }
 
+struct EnvStringsDeleter {
+  void operator()(wchar_t *block) const noexcept {
+    if (block != nullptr) {
+      ::FreeEnvironmentStringsW(block);
+    }
+  }
+};
+
+// Copies the current Unicode environment block while omitting `excluded_name`
+// (case-insensitive ordinal match), avoiding USERENV.dll imports.
+bool BuildFilteredEnvironmentBlock(std::wstring_view excluded_name,
+                                   std::vector<wchar_t> *block_out,
+                                   std::string *error_out) {
+  block_out->clear();
+  std::unique_ptr<wchar_t, EnvStringsDeleter> raw(::GetEnvironmentStringsW());
+  if (raw == nullptr) {
+    *error_out = "GetEnvironmentStringsW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const wchar_t *cursor = raw.get();
+  while (*cursor != L'\0') {
+    const size_t len = std::wcslen(cursor);
+    const std::wstring_view entry(cursor, len);
+    const size_t search_from = entry.starts_with(L'=') ? 1u : 0u;
+    const size_t eq = entry.find(L'=', search_from);
+    const bool skip =
+        (eq != std::wstring_view::npos && eq == excluded_name.size() &&
+         ::CompareStringOrdinal(entry.data(), static_cast<int>(eq),
+                                excluded_name.data(),
+                                static_cast<int>(excluded_name.size()),
+                                /*bIgnoreCase=*/TRUE) == CSTR_EQUAL);
+    if (!skip) {
+      block_out->insert(block_out->end(), cursor, cursor + len + 1);
+    }
+    cursor += len + 1;
+  }
+  if (block_out->empty()) {
+    block_out->push_back(L'\0');
+  }
+  block_out->push_back(L'\0');
+  return true;
+}
+
 }  // namespace
 
 void RegisterSubprocessHelper(std::wstring name, SubprocessHelperFn fn) {
@@ -124,7 +171,7 @@ ChildHelperProcess::~ChildHelperProcess() { Close(); }
 
 bool ChildHelperProcess::Launch(std::wstring_view mode,
                                 const std::vector<std::wstring> &args,
-                                std::string *error_out) {
+                                std::string *error_out, HANDLE token) {
   Close();
   const std::wstring exe = GetSelfExecutablePath();
   if (exe.empty()) {
@@ -147,13 +194,28 @@ bool ChildHelperProcess::Launch(std::wstring_view mode,
   std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
   mutable_cmd.push_back(L'\0');
 
+  std::vector<wchar_t> filtered_env;
+  LPVOID env_ptr = nullptr;
+  const std::wstring &secret_env = GetTestConfig().unprivileged_password_env;
+  if (token != nullptr && !secret_env.empty()) {
+    if (!BuildFilteredEnvironmentBlock(secret_env, &filtered_env, error_out)) {
+      return false;
+    }
+    env_ptr = filtered_env.data();
+  }
+
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
   const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-  const BOOL ok = ::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr,
-                                   nullptr, /*bInheritHandles=*/FALSE, flags,
-                                   nullptr, nullptr, &si, &pi);
+  const BOOL ok =
+      (token != nullptr)
+          ? ::CreateProcessAsUserW(token, exe.c_str(), mutable_cmd.data(),
+                                   nullptr, nullptr, /*bInheritHandles=*/FALSE,
+                                   flags, env_ptr, nullptr, &si, &pi)
+          : ::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr,
+                             /*bInheritHandles=*/FALSE, flags, nullptr, nullptr,
+                             &si, &pi);
   if (ok == FALSE) {
     *error_out = "Failed to spawn helper process: " +
                  fstest::core::FormatWin32Error(::GetLastError());

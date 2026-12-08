@@ -38,6 +38,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-04](#gap-04-mounted-callback-fires-before-pull-threads-set-haseventwait) | Mounted Callback Fires Before Pull Threads Set HasEventWait | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
+| [GAP-05](#gap-05-dokanglobaleventrelease-short-branch-odd-length-alignment-bypass) | DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -122,5 +123,26 @@ because hitting the startup window across parallel mounts is a genuine race.
 **Covered Tests:**
 
 - `TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady` (`dokan_driver`) (`allow_xpass`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-05: DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+In `sys/event.c` (`DokanGlobalEventRelease`), the short drive-letter branch
+checks `(szMountPoint->Length / sizeof(WCHAR)) < 4` before checking
+`(szMountPoint->Length % sizeof(WCHAR)) != 0`. An odd `Length` in `{1, 3, 5, 7}`
+therefore bypasses WCHAR alignment validation and releases the drive named by
+`Buffer[0]`. Executes live and fails with exit `3` (`XPASS`) once alignment is
+enforced for all lengths.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

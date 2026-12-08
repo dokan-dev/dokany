@@ -563,13 +563,56 @@ public static class TokenPrivileges {
             throw "dokan_driver.json baseline not found at $driverBaseline."
         }
         Write-Host '=== Driver kernel-integration suite (dokan_driver_test.exe) ===' -ForegroundColor Cyan
-        Exec-External {
-            & $driverTestExe `
-                "--dokan-dll=$env:DokanLibrary3\dokan3.dll" `
-                "--baseline=$driverBaseline" `
-                '--xpass-policy=fail' `
-                "--json-out=$resultsDir\driver_test.json" `
-                "--gtest_output=xml:$resultsDir\driver_test.xml"
+        $dtUser = 'dokan_dt_unpriv'
+        $dtUserCreated = $false
+        $dtArgs = @(
+            "--dokan-dll=$env:DokanLibrary3\dokan3.dll"
+            "--baseline=$driverBaseline"
+            '--xpass-policy=fail'
+            "--json-out=$resultsDir\driver_test.json"
+            "--gtest_output=xml:$resultsDir\driver_test.xml"
+        )
+        $rng = $null
+        $rngBytes = $null
+        $dtPwdSecure = $null
+        try {
+            $rngBytes = New-Object byte[] 18
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $rng.GetBytes($rngBytes)
+            $dtPwdPlain = 'Dt!' + [Convert]::ToBase64String($rngBytes) + '9a'
+            $dtPwdSecure = ConvertTo-SecureString -String $dtPwdPlain -AsPlainText -Force
+            if (Get-LocalUser -Name $dtUser -ErrorAction SilentlyContinue) {
+                Remove-LocalUser -Name $dtUser -ErrorAction Stop
+            }
+            New-LocalUser -Name $dtUser -Password $dtPwdSecure -PasswordNeverExpires -UserMayNotChangePassword -Description 'Temporary unprivileged driver_test account' | Out-Null
+            $dtUserCreated = $true
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $dtUser -ErrorAction Stop
+            $env:DOKAN_DRIVER_TEST_USER_PWD = $dtPwdPlain
+            $dtPwdPlain = $null
+            $dtArgs += @(
+                "--unprivileged-user=$dtUser"
+                '--unprivileged-password-env=DOKAN_DRIVER_TEST_USER_PWD'
+            )
+            Exec-External { & $driverTestExe @dtArgs }
+        } finally {
+            Remove-Item -Path 'Env:DOKAN_DRIVER_TEST_USER_PWD' -ErrorAction SilentlyContinue
+            $dtPwdPlain = $null
+            if ($null -ne $rngBytes) {
+                [Array]::Clear($rngBytes, 0, $rngBytes.Length)
+            }
+            if ($null -ne $dtPwdSecure) {
+                $dtPwdSecure.Dispose()
+            }
+            if ($null -ne $rng) {
+                $rng.Dispose()
+            }
+            if ($dtUserCreated) {
+                $rmErr = @()
+                Remove-LocalUser -Name $dtUser -ErrorAction Continue -ErrorVariable rmErr
+                if ($rmErr) {
+                    Write-Warning "Failed to remove ${dtUser}: $rmErr"
+                }
+            }
         }
     }
 
