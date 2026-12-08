@@ -15,8 +15,11 @@ FSCTL/IOCTL calls to `\\.\Dokan_3` and mounted volume/disk devices.
   `nlohmann/json` definitions from `tests/fstest/deps.json` via
   `add_subdirectory(... EXCLUDE_FROM_ALL)` without compiling `ntfs_suite`,
   `dokan_fstest`, or `fstest_self_test`.
-- Built without `/utf-8`; keep every `.h` and `.cpp` file strictly pure ASCII
-  (`<= 0x7F`, no UTF-8 BOM).
+- Built with `/utf-8` (matching `tests/fstest/` and its linked `ntfs_helpers` /
+  `fstest_cli_lib` targets, so third-party `<nlohmann/json.hpp>` and shared
+  headers stay safe on DBCS code pages); `driver_test`'s own `.h`/`.cpp`
+  sources and `baselines/dokan_driver.json` remain pure ASCII (`<= 0x7F`, no
+  UTF-8 BOM) per `CONTRIBUTING.md`.
 - Built with static CRT (`/MT`) and dynamic `LoadLibraryExW` loading of
   `dokan3.dll` so it stays independent of the driver build job and adheres to
   the Windows Server 2016 base-OS import allowlist.

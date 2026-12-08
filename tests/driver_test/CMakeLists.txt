@@ -71,17 +71,19 @@ target_link_libraries(dokan_driver_test PRIVATE
     ntfs_helpers
     GTest::gtest)
 
-# Compiled intentionally without /utf-8 so repository ASCII checks protect
-# non-UTF-8 MSVC builds across Windows DBCS code pages.
+# Compiled with /utf-8 to match the linked ntfs_helpers and fstest_cli_lib
+# targets and protect third-party (<nlohmann/json.hpp>) and shared
+# tests/fstest/ headers across Windows DBCS code pages. driver_test's own
+# .h/.cpp sources stay pure ASCII (enforced by validate-ci per CONTRIBUTING.md).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
   target_compile_options(dokan_driver_test PRIVATE
-      /W4 /clang:-Wall /clang:-Wextra)
+      /W4 /utf-8 /clang:-Wall /clang:-Wextra)
   if(DRIVER_TEST_WERROR)
     target_compile_options(dokan_driver_test PRIVATE /WX)
   endif()
 elseif(MSVC)
   target_compile_options(dokan_driver_test PRIVATE
-      /W4 /permissive- /Zc:__cplusplus /MP)
+      /W4 /permissive- /utf-8 /Zc:__cplusplus /MP)
   if(DRIVER_TEST_WERROR)
     target_compile_options(dokan_driver_test PRIVATE /WX)
   endif()
