@@ -10,9 +10,11 @@ FSCTL/IOCTL calls to `\\.\Dokan_3` and mounted volume/disk devices.
 ## Reuse & Encoding Conventions
 
 - Excluded from `dokan.sln` (matching `tests/fstest/`).
-- Reuses `ntfs_helpers` (`tests/fstest/core/`) and the pinned GoogleTest version
-  from `tests/fstest/deps.json` via `add_subdirectory(... EXCLUDE_FROM_ALL)`
-  with `FSTEST_BUILD_CLI=OFF`.
+- Reuses `ntfs_helpers` (`tests/fstest/core/`), `fstest_cli_lib` (JSON
+  baseline/xfail engine and scorecard), and the pinned GoogleTest and
+  `nlohmann/json` definitions from `tests/fstest/deps.json` via
+  `add_subdirectory(... EXCLUDE_FROM_ALL)` without compiling `ntfs_suite`,
+  `dokan_fstest`, or `fstest_self_test`.
 - Built without `/utf-8`; keep every `.h` and `.cpp` file strictly pure ASCII
   (`<= 0x7F`, no UTF-8 BOM).
 - Built with static CRT (`/MT`) and dynamic `LoadLibraryExW` loading of
@@ -37,7 +39,9 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 
 ```powershell
 .\tests\driver_test\build\bin\Release\dokan_driver_test.exe `
-  --dokan-dll="$env:DokanLibrary3\dokan3.dll"
+  --dokan-dll="$env:DokanLibrary3\dokan3.dll" `
+  --baseline=tests\driver_test\baselines\dokan_driver.json `
+  --xpass-policy=fail
 ```
 
 ### CLI Flags
@@ -45,11 +49,38 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--dokan-dll=<path>`: explicit path to `dokan3.dll` (defaults to
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
+- `--baseline=<path>`: path to a `schema_version: 1` JSON baseline manifest
+  (such as `tests/driver_test/baselines/dokan_driver.json`).
+- `--target=<name>`: target profile inside `--baseline` (auto-selects the sole
+  concrete target `dokan_driver` when omitted).
+- `--xpass-policy=<fail|warn>`: exit `3` on unexpected pass (`fail`, default)
+  or warn and exit `0` (`warn`).
+- `--validate-baseline=<path>`: standalone utility mode validating a baseline
+  manifest against all compiled test IDs (exits `0` or `2` without loading
+  `dokan3.dll`).
+- `--json-out=<path>`: write a structured `schema_version: 1` JSON scorecard
+  (`"suite": "dokan_driver_test"`).
+- `--verbose`: print full failure traces for expected `XFAIL` tests.
 - `--helper=<mode>`: internal self-re-exec entrypoint for isolated child
   helpers (bound to a kill-on-close Job Object).
 - All remaining flags (such as `--gtest_filter`, `--gtest_repeat`, and
   `--gtest_output`) are forwarded to GoogleTest; unrecognized arguments exit
   with code `2`.
+
+### Known Issues & Baseline Maintenance
+
+Known driver or OS-specific defects are tracked in
+[`baselines/dokan_driver.json`](baselines/dokan_driver.json) and cataloged in
+[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) (`GAP-XX` IDs in this directory are scoped
+to `tests/driver_test/`, independent of `tests/fstest/CONFORMANCE_GAPS.md`)
+instead of GTest `DISABLED_` prefixes, so every non-`skip_crash` regression
+still executes in CI and fails with exit `3` (`XPASS`) once fixed. After editing
+`baselines/dokan_driver.json`, sync and validate:
+
+```sh
+python3 tests/driver_test/scripts/check_known_issues.py --sync
+python3 tests/driver_test/scripts/check_known_issues.py --self-test
+```
 
 ## Adding Suites (Extension Hooks)
 

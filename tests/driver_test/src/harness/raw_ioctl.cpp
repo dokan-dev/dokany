@@ -35,7 +35,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <vector>
 
 namespace dokan_driver_test {
-namespace {
 
 std::wstring KernelDeviceToNtPath(std::wstring_view kernel_name) {
   if (kernel_name.starts_with(L"\\Device\\") ||
@@ -47,6 +46,8 @@ std::wstring KernelDeviceToNtPath(std::wstring_view kernel_name) {
   }
   return std::wstring(L"\\Device\\") + std::wstring(kernel_name);
 }
+
+namespace {
 
 std::wstring ExtractFixedWide(const wchar_t *buf, size_t max_chars) {
   size_t len = 0;
@@ -391,7 +392,10 @@ bool RawDriverSession::OpenDiskDevice(std::string *error_out) {
     return false;
   }
   const std::wstring nt_path = KernelDeviceToNtPath(info_.device_name);
-  auto opened = OpenNtObject(nt_path, GENERIC_READ | GENERIC_WRITE,
+  // Open the raw disk device with attribute-only access (matching Win32
+  // CreateFileW(..., 0, ...) in dokan/dokan.c) so FSCTLs route to the DCB
+  // (DokanDiskUserFsRequest) instead of traversing the VPB to the VCB.
+  auto opened = OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
   if (!opened.ok()) {
     *error_out = "Failed to open raw disk device '" +
@@ -418,7 +422,7 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
   }
   if (!released && !info_.device_name.empty()) {
     const std::wstring nt_path = KernelDeviceToNtPath(info_.device_name);
-    auto opened = OpenNtObject(nt_path, GENERIC_READ | GENERIC_WRITE,
+    auto opened = OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
     if (opened.ok()) {
       const FsctlOutcome res =

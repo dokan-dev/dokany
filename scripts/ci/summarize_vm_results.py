@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarizes dokan_fstest and HLK IFSTest JSON scorecards into Markdown.
+"""Summarizes dokan_fstest, dokan_driver_test, and HLK IFSTest JSON scorecards.
 
 Reads JSON scorecards produced inside a CI VM shard (under
 ``$RUNNER_TEMP/vm-results/fstest-results``) and writes GitHub-Flavored Markdown
@@ -89,13 +89,19 @@ def _format_result(
 
 def _load_scorecards(
     results_dir: Path,
-) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]], list[str]]:
+) -> tuple[
+    list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
+    list[str],
+]:
   fstest_cards: list[tuple[str, dict[str, Any]]] = []
+  driver_test_cards: list[tuple[str, dict[str, Any]]] = []
   ifstest_cards: list[tuple[str, dict[str, Any]]] = []
   parse_errors: list[str] = []
 
   if not results_dir.is_dir():
-    return fstest_cards, ifstest_cards, parse_errors
+    return fstest_cards, driver_test_cards, ifstest_cards, parse_errors
 
   for path in sorted(results_dir.glob('*.json'), key=lambda p: p.name):
     try:
@@ -109,12 +115,15 @@ def _load_scorecards(
       parse_errors.append(f'{path.name}: missing top-level scorecard object or summary')
       continue
 
-    if data.get('suite') == 'hlk_ifstest':
+    suite = data.get('suite')
+    if suite == 'hlk_ifstest':
       ifstest_cards.append((path.name, data))
+    elif suite == 'dokan_driver_test':
+      driver_test_cards.append((path.name, data))
     else:
       fstest_cards.append((path.name, data))
 
-  return fstest_cards, ifstest_cards, parse_errors
+  return fstest_cards, driver_test_cards, ifstest_cards, parse_errors
 
 
 def _card_label(filename: str, data: dict[str, Any]) -> tuple[str, str]:
@@ -231,56 +240,66 @@ def _collect_card_diagnostics(
   return lines
 
 
+def _append_gtest_table_section(
+    lines: list[str],
+    heading: str,
+    cards: list[tuple[str, dict[str, Any]]],
+) -> None:
+  if not cards:
+    return
+  lines.append(f'### {heading}')
+  lines.append('')
+  lines.append('| Target | Arch | Mode | Total | Pass | XFail | XPass | Fail | Skip | Score | Result |')
+  lines.append('| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |')
+  any_xpass_allowed = False
+  any_crash_skipped = False
+  for fname, data in cards:
+    target, arch = _card_label(fname, data)
+    mode = str(data.get('mode') or '-')
+    summary = data['summary']
+    total = _as_int(summary.get('total'))
+    xpass_allowed = _as_int(summary.get('xpass_allowed'))
+    pass_col = _as_int(summary.get('pass')) + xpass_allowed
+    xfail = _as_int(summary.get('xfail'))
+    crash_skipped = _as_int(summary.get('crash_skipped'))
+    xpass = _as_int(summary.get('xpass'))
+    fail = _as_int(summary.get('fail'))
+    skip = _as_int(summary.get('skip'))
+    score = _format_score(summary.get('score_pct'))
+    result = _format_result(
+        data.get('exit_code'),
+        summary,
+        xpass_policy=str(data.get('xpass_policy') or ''),
+    )
+    any_xpass_allowed = any_xpass_allowed or (xpass_allowed > 0)
+    any_crash_skipped = any_crash_skipped or (crash_skipped > 0)
+    lines.append(
+        f'| `{_escape_md_cell(target)}` | {_escape_md_cell(arch)} | {_escape_md_cell(mode)} '
+        f'| {total} | {pass_col} | {xfail} | {xpass} | {fail} | {skip} | {score} | {_escape_md_cell(result)} |'
+    )
+  notes: list[str] = []
+  if any_xpass_allowed:
+    notes.append('`Pass` includes `xpass_allowed`')
+  if any_crash_skipped:
+    notes.append('`XFail` includes `crash_skipped`')
+  if notes:
+    lines.append('')
+    lines.append(f"_{'; '.join(notes)}._")
+  lines.append('')
+
+
 def render_summary_markdown(results_dir: Path, title: str) -> str:
   """Renders a GitHub-Flavored Markdown summary for all scorecards in results_dir."""
-  fstest_cards, ifstest_cards, parse_errors = _load_scorecards(results_dir)
+  fstest_cards, driver_test_cards, ifstest_cards, parse_errors = _load_scorecards(results_dir)
   lines: list[str] = [f'## {_escape_md_inline(title)}', '']
 
-  if not fstest_cards and not ifstest_cards and not parse_errors:
+  if not fstest_cards and not driver_test_cards and not ifstest_cards and not parse_errors:
     lines.append('_No test scorecard JSON files were found._')
     lines.append('')
     return '\n'.join(lines)
 
-  if fstest_cards:
-    lines.append('### dokan_fstest')
-    lines.append('')
-    lines.append('| Target | Arch | Mode | Total | Pass | XFail | XPass | Fail | Skip | Score | Result |')
-    lines.append('| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |')
-    any_xpass_allowed = False
-    any_crash_skipped = False
-    for fname, data in fstest_cards:
-      target, arch = _card_label(fname, data)
-      mode = str(data.get('mode') or '-')
-      summary = data['summary']
-      total = _as_int(summary.get('total'))
-      xpass_allowed = _as_int(summary.get('xpass_allowed'))
-      pass_col = _as_int(summary.get('pass')) + xpass_allowed
-      xfail = _as_int(summary.get('xfail'))
-      crash_skipped = _as_int(summary.get('crash_skipped'))
-      xpass = _as_int(summary.get('xpass'))
-      fail = _as_int(summary.get('fail'))
-      skip = _as_int(summary.get('skip'))
-      score = _format_score(summary.get('score_pct'))
-      result = _format_result(
-          data.get('exit_code'),
-          summary,
-          xpass_policy=str(data.get('xpass_policy') or ''),
-      )
-      any_xpass_allowed = any_xpass_allowed or (xpass_allowed > 0)
-      any_crash_skipped = any_crash_skipped or (crash_skipped > 0)
-      lines.append(
-          f'| `{_escape_md_cell(target)}` | {_escape_md_cell(arch)} | {_escape_md_cell(mode)} '
-          f'| {total} | {pass_col} | {xfail} | {xpass} | {fail} | {skip} | {score} | {_escape_md_cell(result)} |'
-      )
-    notes: list[str] = []
-    if any_xpass_allowed:
-      notes.append('`Pass` includes `xpass_allowed`')
-    if any_crash_skipped:
-      notes.append('`XFail` includes `crash_skipped`')
-    if notes:
-      lines.append('')
-      lines.append(f"_{'; '.join(notes)}._")
-    lines.append('')
+  _append_gtest_table_section(lines, 'dokan_fstest', fstest_cards)
+  _append_gtest_table_section(lines, 'dokan_driver_test', driver_test_cards)
 
   if ifstest_cards:
     lines.append('### HLK IFSTest')
@@ -321,6 +340,8 @@ def render_summary_markdown(results_dir: Path, title: str) -> str:
   detail_lines: list[str] = []
   for fname, data in fstest_cards:
     detail_lines.extend(_collect_card_diagnostics('dokan_fstest', fname, data))
+  for fname, data in driver_test_cards:
+    detail_lines.extend(_collect_card_diagnostics('dokan_driver_test', fname, data))
   for fname, data in ifstest_cards:
     detail_lines.extend(_collect_card_diagnostics('HLK IFSTest', fname, data))
   if parse_errors:
@@ -342,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       '--results-dir',
       required=True,
-      help='Directory containing dokan_fstest / HLK IFSTest JSON scorecards.',
+      help='Directory containing dokan_fstest / dokan_driver_test / HLK IFSTest JSON scorecards.',
   )
   parser.add_argument(
       '--title',

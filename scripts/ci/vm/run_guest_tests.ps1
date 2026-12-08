@@ -7,7 +7,7 @@
         C:\ci\DokanSetup.exe
         C:\ci\verifier_helpers.ps1
         C:\ci\fstest\dokan_fstest.exe, C:\ci\fstest\baselines\
-        C:\ci\driver_test\dokan_driver_test.exe
+        C:\ci\driver_test\dokan_driver_test.exe, C:\ci\driver_test\baselines\
         C:\ci\repo\samples\memfs_test.ps1, mirror_test.ps1, fstools\src\fsx\fsx.exe
         C:\ci\repo\scripts\run_ifstest.ps1, ifstest_baseline.ps1, fstest_common.ps1, build_helper.ps1
         C:\ci\repo\tests\ifstest\baselines\*.json
@@ -558,10 +558,17 @@ public static class TokenPrivileges {
         if (-not (Test-Path -LiteralPath $driverTestExe -PathType Leaf)) {
             throw "dokan_driver_test.exe not found at $driverTestExe."
         }
+        $driverBaseline = 'C:\ci\driver_test\baselines\dokan_driver.json'
+        if (-not (Test-Path -LiteralPath $driverBaseline -PathType Leaf)) {
+            throw "dokan_driver.json baseline not found at $driverBaseline."
+        }
         Write-Host '=== Driver kernel-integration suite (dokan_driver_test.exe) ===' -ForegroundColor Cyan
         Exec-External {
             & $driverTestExe `
                 "--dokan-dll=$env:DokanLibrary3\dokan3.dll" `
+                "--baseline=$driverBaseline" `
+                '--xpass-policy=fail' `
+                "--json-out=$resultsDir\driver_test.json" `
                 "--gtest_output=xml:$resultsDir\driver_test.xml"
         }
     }

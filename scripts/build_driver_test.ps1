@@ -7,6 +7,7 @@ param(
     [string]$BuildDir = 'tests\driver_test\build',
     [string]$CacheDir = '',
     [string]$GTestSourceDir = '',
+    [string]$JsonSourceDir = '',
     [ValidateSet('msvc', 'clang-cl')]
     [string]$Compiler = 'msvc',
     [switch]$VerifyStaticCrt,
@@ -28,7 +29,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'CMakeLists.txt') -PathTy
 
 $deps = Get-DokanTestDependencyPins `
     -DepsJsonPath (Join-Path $repoRoot 'tests\fstest\deps.json') `
-    -RequiredDependencies @('googletest')
+    -RequiredDependencies @('googletest', 'nlohmann_json')
 
 $resolvedBuildDir = if ($PSBoundParameters.ContainsKey('BuildDir')) {
     Resolve-CallerPath -Path $BuildDir
@@ -45,18 +46,37 @@ $resolvedGTestSourceDir = if (-not [string]::IsNullOrWhiteSpace($GTestSourceDir)
 } else {
     ''
 }
+$resolvedJsonSourceDir = if (-not [string]::IsNullOrWhiteSpace($JsonSourceDir)) {
+    Resolve-CallerPath -Path $JsonSourceDir
+} else {
+    ''
+}
 
 $gtestArchiveUrl = ''
-if (-not [string]::IsNullOrWhiteSpace($resolvedCacheDir) -and [string]::IsNullOrWhiteSpace($resolvedGTestSourceDir)) {
-    $gt = $deps['googletest']
-    $gtestCache = Get-CachedDependency `
-        -CacheDirectory $resolvedCacheDir `
-        -Url $gt.Url `
-        -FileName $gt.FileName `
-        -ExpectedSha256 $gt.Sha256
-    $gtestArchiveUrl = $gtestCache.CMakeUrl
-    $hitState = if ($gtestCache.CacheHit) { 'cache hit' } else { 'downloaded' }
-    Write-Output "GoogleTest v$($gt.Version) ($hitState): $($gtestCache.Path)"
+$jsonArchiveUrl = ''
+if (-not [string]::IsNullOrWhiteSpace($resolvedCacheDir)) {
+    if ([string]::IsNullOrWhiteSpace($resolvedGTestSourceDir)) {
+        $gt = $deps['googletest']
+        $gtestCache = Get-CachedDependency `
+            -CacheDirectory $resolvedCacheDir `
+            -Url $gt.Url `
+            -FileName $gt.FileName `
+            -ExpectedSha256 $gt.Sha256
+        $gtestArchiveUrl = $gtestCache.CMakeUrl
+        $hitState = if ($gtestCache.CacheHit) { 'cache hit' } else { 'downloaded' }
+        Write-Output "GoogleTest v$($gt.Version) ($hitState): $($gtestCache.Path)"
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedJsonSourceDir)) {
+        $js = $deps['nlohmann_json']
+        $jsonCache = Get-CachedDependency `
+            -CacheDirectory $resolvedCacheDir `
+            -Url $js.Url `
+            -FileName $js.FileName `
+            -ExpectedSha256 $js.Sha256
+        $jsonArchiveUrl = $jsonCache.CMakeUrl
+        $hitState = if ($jsonCache.CacheHit) { 'cache hit' } else { 'downloaded' }
+        Write-Output "nlohmann/json v$($js.Version) ($hitState): $($jsonCache.Path)"
+    }
 }
 
 $vsInfo = Resolve-VisualStudioInfo
@@ -88,6 +108,12 @@ Invoke-WithVsDevEnvironment -VsPath $vsInfo.Path -Arch $vsArch -Action {
         $cmakeArgs += ("-DFSTEST_GTEST_SOURCE_DIR=" + ($resolvedGTestSourceDir -replace '\\', '/'))
     } elseif (-not [string]::IsNullOrWhiteSpace($gtestArchiveUrl)) {
         $cmakeArgs += "-DFSTEST_GTEST_URL=$gtestArchiveUrl"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($resolvedJsonSourceDir)) {
+        $cmakeArgs += ("-DFSTEST_JSON_SOURCE_DIR=" + ($resolvedJsonSourceDir -replace '\\', '/'))
+    } elseif (-not [string]::IsNullOrWhiteSpace($jsonArchiveUrl)) {
+        $cmakeArgs += "-DFSTEST_JSON_URL=$jsonArchiveUrl"
     }
 
     if ($CMakeExtraArgs -and $CMakeExtraArgs.Count -gt 0) {

@@ -1143,6 +1143,7 @@ def classify(mode, paths):
 
 # --mode code (build-and-test.yml)
 assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
+assert classify('code', ['tests/driver_test/KNOWN_ISSUES.md']) == 'true'
 assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
 assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
 assert classify('code', ['CHANGELOG.md']) == 'true'
@@ -1155,6 +1156,7 @@ assert classify('code', ['.github/workflows/build-and-test.yml']) == 'true'
 assert classify('code', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
 assert classify('code', ['scripts/ci/classify_changes.py']) == 'true'
 assert classify('code', ['tests/driver_test/src/main.cpp']) == 'true'
+assert classify('code', ['tests/driver_test/baselines/dokan_driver.json']) == 'true'
 assert classify('code', ['scripts/cmake_test_helper.ps1']) == 'true'
 assert classify('code', []) == 'true'  # fail-open on empty diff
 
@@ -1468,5 +1470,8 @@ python3 -B scripts/ci/lint_ifstest_baselines.py --check --self-test
 
 echo "=== 8. scripts/ci/summarize_vm_results.py unit & PS/C++ contract tests ==="
 python3 -B scripts/ci/test_summarize_vm_results.py --ps-scorecard-dir "$WORK_DIR/ps_scorecards"
+
+echo "=== 9. tests/driver_test baseline and KNOWN_ISSUES.md validation ==="
+python3 -B tests/driver_test/scripts/check_known_issues.py --self-test
 
 echo "=== All CI script unit tests passed ==="

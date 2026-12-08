@@ -126,6 +126,10 @@ def _is_shared_non_code(path: str) -> bool:
 
 def _is_code_ignored(path: str) -> bool:
   p = _normalize(path)
+  # tests/driver_test/KNOWN_ISSUES.md is validated in validate-ci by
+  # tests/driver_test/scripts/check_known_issues.py (SonarCloud ignores it).
+  if p == 'tests/driver_test/KNOWN_ISSUES.md':
+    return False
   return _is_shared_non_code(p) or p in CODE_EXTRA_IGNORED
 
 

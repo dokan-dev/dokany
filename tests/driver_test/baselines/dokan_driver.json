@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "description": "Known dokan3.sys / dokan3.dll issues tracked by tests/driver_test/.",
+  "targets": {
+    "dokan_driver": {
+      "description": "dokan_driver_test.exe against installed dokan3.sys under Driver Verifier",
+      "xfails": {}
+    }
+  }
+}

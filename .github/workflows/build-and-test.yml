@@ -341,7 +341,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/driver-test-bin
-          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'dokan/dokan.h', 'sys/public.h', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
+          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/cli/**', 'tests/fstest/suite/include/**', 'tests/fstest/suite/src/test_config.cpp', 'tests/fstest/suite/src/test_fixture.cpp', 'tests/fstest/suite/src/test_metadata.cpp', 'dokan/dokan.h', 'sys/public.h', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
       - name: Restore dokan_fstest dependencies cache
         if: steps.tools-bin-cache.outputs.cache-hit != 'true' || steps.driver-test-bin-cache.outputs.cache-hit != 'true'
@@ -392,7 +392,7 @@ jobs:
           key: ${{ steps.driver-test-bin-cache.outputs.cache-primary-key }}
 
       - name: Save dokan_fstest dependencies cache
-        if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' && steps.fstest-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && (steps.tools-bin-cache.outputs.cache-hit != 'true' || steps.driver-test-bin-cache.outputs.cache-hit != 'true') && steps.fstest-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps

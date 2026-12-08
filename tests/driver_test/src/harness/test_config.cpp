@@ -99,12 +99,83 @@ bool ParseWideFlag(std::string_view arg, std::string_view prefix,
   return true;
 }
 
+bool ParseNonEmptyUtf8Flag(std::string_view arg, std::string_view prefix,
+                           std::string *target, std::string *error_out) {
+  std::string_view raw;
+  if (!TryStripPrefix(arg, prefix, &raw)) {
+    return false;
+  }
+  if (raw.empty()) {
+    *error_out = "Empty value for " + std::string(prefix);
+    return true;
+  }
+  *target = std::string(raw);
+  return true;
+}
+
+bool ParseXpassPolicyFlag(std::string_view arg, bool *xpass_warn,
+                          std::string *error_out) {
+  std::string_view raw;
+  if (!TryStripPrefix(arg, "--xpass-policy=", &raw)) {
+    return false;
+  }
+  if (raw == "fail") {
+    *xpass_warn = false;
+  } else if (raw == "warn") {
+    *xpass_warn = true;
+  } else {
+    *error_out = "Invalid value for --xpass-policy=: '" + std::string(raw) +
+                 "' (expected 'fail' or 'warn').";
+  }
+  return true;
+}
+
+bool ParseFlagValue(std::string_view arg, TestConfig *config,
+                    std::string *error_out) {
+  if (arg == "--verbose") {
+    config->verbose = true;
+    return true;
+  }
+  return ParseWideFlag(arg, "--dokan-dll=", &config->dokan_dll_path,
+                       error_out) ||
+         ParseDwordFlag(arg, "--timeout-ms=", 1000, 300000, &config->timeout_ms,
+                        error_out) ||
+         ParseNonEmptyUtf8Flag(arg, "--baseline=", &config->baseline_path,
+                               error_out) ||
+         ParseNonEmptyUtf8Flag(arg, "--target=", &config->target, error_out) ||
+         ParseNonEmptyUtf8Flag(arg, "--validate-baseline=",
+                               &config->validate_baseline_path, error_out) ||
+         ParseNonEmptyUtf8Flag(arg, "--json-out=", &config->json_out_path,
+                               error_out) ||
+         ParseXpassPolicyFlag(arg, &config->xpass_warn, error_out) ||
+         ParseWideFlag(arg, "--helper=", &config->helper_mode, error_out);
+}
+
+bool ValidateConfigCombinations(const TestConfig &config,
+                                int non_validate_flag_count,
+                                std::string *error_out) {
+  if (!config.validate_baseline_path.empty()) {
+    if (non_validate_flag_count > 0) {
+      *error_out =
+          "--validate-baseline cannot be combined with execution flags.";
+      return false;
+    }
+    return true;
+  }
+  if (!config.target.empty() && config.baseline_path.empty()) {
+    *error_out = "--target requires --baseline.";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool ParseTestConfig(int *argc, char **argv, TestConfig *config,
                      std::string *error_out) {
   error_out->clear();
   int write_idx = 1;
+  int non_validate_flag_count = 0;
   bool in_helper_mode = false;
   for (int i = 1; i < *argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -122,26 +193,27 @@ bool ParseTestConfig(int *argc, char **argv, TestConfig *config,
       *error_out = "Empty value for --helper=.";
       return false;
     }
-    const bool matched =
-        ParseWideFlag(arg, "--dokan-dll=", &config->dokan_dll_path,
-                      error_out) ||
-        ParseDwordFlag(arg, "--timeout-ms=", 1000, 300000, &config->timeout_ms,
-                       error_out) ||
-        ParseWideFlag(arg, "--helper=", &config->helper_mode, error_out);
+    const bool is_validate_flag = arg.starts_with("--validate-baseline=");
+    const bool matched = ParseFlagValue(arg, config, error_out);
     if (!error_out->empty()) {
       return false;
     }
     if (matched) {
+      if (!is_validate_flag) {
+        ++non_validate_flag_count;
+      }
       if (!config->helper_mode.empty()) {
         in_helper_mode = true;
       }
       continue;
     }
+    ++non_validate_flag_count;
     argv[write_idx++] = argv[i];
   }
   argv[write_idx] = nullptr;
   *argc = write_idx;
-  return true;
+  return ValidateConfigCombinations(*config, non_validate_flag_count,
+                                    error_out);
 }
 
 void SetTestConfig(TestConfig config) { g_config = std::move(config); }
