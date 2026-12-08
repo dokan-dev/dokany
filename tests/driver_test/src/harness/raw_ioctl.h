@@ -72,6 +72,10 @@ struct RawMountInfo {
   wchar_t actual_drive_letter = L'\0';
 };
 
+// Normalizes a kernel device name (for example "\\Volume{...}" or
+// "\\Device\\Volume{...}") into an NT object path.
+std::wstring KernelDeviceToNtPath(std::wstring_view kernel_name);
+
 // Opens the Dokan global control device (\\.\Dokan_3) with FILE_FLAG_OVERLAPPED
 // support so callers can enforce bounded waits via CancelIoEx.
 fstest::core::Win32Result<fstest::core::UniqueHandle> OpenGlobalControlDevice(

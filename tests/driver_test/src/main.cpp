@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/baseline_runner.h"
 #include "harness/dokan_loader.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
@@ -78,13 +79,35 @@ int wmain(int argc, wchar_t **argv) {
     return 2;
   }
   dokan_driver_test::SetTestConfig(std::move(config));
+  const dokan_driver_test::TestConfig &active_config =
+      dokan_driver_test::GetTestConfig();
+  if (!active_config.validate_baseline_path.empty()) {
+    if (::testing::GTEST_FLAG(list_tests)) {
+      std::fprintf(stderr,
+                   "Argument error: --validate-baseline cannot be combined "
+                   "with --gtest_list_tests.\n");
+      return 2;
+    }
+    return dokan_driver_test::RunValidateBaselineMode(
+        active_config.validate_baseline_path);
+  }
   if (::testing::GTEST_FLAG(list_tests)) {
     return RUN_ALL_TESTS();
   }
 
+  const bool use_scorecard_runner = !active_config.baseline_path.empty() ||
+                                    !active_config.json_out_path.empty();
+  dokan_driver_test::PreparedBaseline prepared_baseline;
+  if (use_scorecard_runner) {
+    if (!dokan_driver_test::PrepareBaselineRun(active_config,
+                                               &prepared_baseline, &error)) {
+      std::fprintf(stderr, "Error: %s\n", error.c_str());
+      return 2;
+    }
+  }
+
   dokan_driver_test::DokanRuntime runtime;
-  if (!runtime.Initialize(dokan_driver_test::GetTestConfig().dokan_dll_path,
-                          &error)) {
+  if (!runtime.Initialize(active_config.dokan_dll_path, &error)) {
     std::fprintf(stderr, "Initialization error: %s\n", error.c_str());
     return 1;
   }
@@ -93,13 +116,19 @@ int wmain(int argc, wchar_t **argv) {
               runtime.api().Version(), runtime.api().DriverVersion());
 
   dokan_driver_test::SetDokanApi(&runtime.api());
-  int rc = RUN_ALL_TESTS();
-  dokan_driver_test::SetDokanApi(nullptr);
-  if (rc == 0 && dokan_driver_test::HasAbandonedMounts()) {
-    std::fprintf(stderr,
-                 "Failing run because one or more mounts were abandoned after "
-                 "unmount timeout.\n");
-    rc = 1;
+  int rc = 0;
+  if (use_scorecard_runner) {
+    rc = dokan_driver_test::RunWithBaselineAndScorecard(active_config,
+                                                        prepared_baseline);
+  } else {
+    rc = RUN_ALL_TESTS();
+    if (rc == 0 && dokan_driver_test::HasAbandonedMounts()) {
+      std::fprintf(stderr,
+                   "Failing run because one or more mounts were abandoned "
+                   "after unmount timeout.\n");
+      rc = 1;
+    }
   }
+  dokan_driver_test::SetDokanApi(nullptr);
   return rc;
 }

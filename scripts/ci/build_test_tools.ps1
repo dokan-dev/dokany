@@ -7,7 +7,7 @@
     Independent of the Dokan build, so CI runs it in its own job in parallel.
     Stages:
         * $OutputDir\fstest: dokan_fstest.exe, baselines\ and license files
-        * $OutputDir\driver_test: dokan_driver_test.exe
+        * $OutputDir\driver_test: dokan_driver_test.exe and baselines\
         * $OutputDir\fsx.exe
         * $ReleaseDir\dokan-fstest-<version>.zip (contents of $OutputDir\fstest)
 #>
@@ -223,7 +223,13 @@ if (-not $usedDriverPrebuilt) {
     $localGTestSrc = Join-Path $repoRoot 'tests\fstest\build\_deps\googletest-src'
     if (Test-Path -LiteralPath (Join-Path $localGTestSrc 'CMakeLists.txt') -PathType Leaf) {
         $driverTestArgs['GTestSourceDir'] = $localGTestSrc
-    } elseif (-not [string]::IsNullOrWhiteSpace($FsTestDepsCacheDir)) {
+    }
+    $localJsonSrc = Join-Path $repoRoot 'tests\fstest\build\_deps\nlohmann_json-src'
+    if ((Test-Path -LiteralPath (Join-Path $localJsonSrc 'include\nlohmann\json.hpp') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $localJsonSrc 'nlohmann\json.hpp') -PathType Leaf)) {
+        $driverTestArgs['JsonSourceDir'] = $localJsonSrc
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FsTestDepsCacheDir)) {
         $driverTestArgs['CacheDir'] = $FsTestDepsCacheDir
     }
     & .\scripts\build_driver_test.ps1 @driverTestArgs
@@ -237,6 +243,11 @@ if (-not $usedDriverPrebuilt) {
         Copy-Item -LiteralPath $driverTestExePath -Destination (Join-Path $driverPrebuiltAbs 'dokan_driver_test.exe')
     }
 }
+
+# Validate current repo driver-test baseline against the active dokan_driver_test.exe
+# (catches baseline drift even on prebuilt binary cache hits).
+$driverBaselinePath = Join-Path $repoRoot 'tests\driver_test\baselines\dokan_driver.json'
+Exec-External { & $driverTestExePath "--validate-baseline=$driverBaselinePath" }
 
 # 3. Stage the tools and the dokan-fstest release zip (same layout as the former AppVeyor artifact).
 $outputAbs = Resolve-TargetPath -BasePath $repoRoot -Path $OutputDir
@@ -254,6 +265,7 @@ Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE" -Destination "$fsTestSta
 Copy-Item -LiteralPath $gtestLicensePath -Destination "$fsTestStage\LICENSE-googletest.txt"
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE-nlohmann-json.txt" -Destination "$fsTestStage\LICENSE-nlohmann-json.txt"
 Copy-Item -LiteralPath $driverTestExePath -Destination "$driverTestStage\dokan_driver_test.exe"
+Copy-Item -LiteralPath "$repoRoot\tests\driver_test\baselines" -Destination $driverTestStage -Recurse
 Copy-Item -LiteralPath $fsxExePath -Destination "$outputAbs\fsx.exe"
 
 $releaseZip = Join-Path $releaseAbs "${ArtifactPrefix}dokan-fstest-$version.zip"

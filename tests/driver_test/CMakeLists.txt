@@ -28,9 +28,11 @@ endif()
 
 option(DRIVER_TEST_WERROR "Treat compiler warnings as errors" OFF)
 
-# Reuse Layer 1 helpers (ntfs_helpers) and the single pinned GoogleTest v1.17.0
-# definition from tests/fstest/deps.json without compiling ntfs_suite or CLI.
-set(FSTEST_BUILD_CLI OFF CACHE BOOL "" FORCE)
+# Reuse Layer 1 helpers (ntfs_helpers), fstest_cli_lib (JSON baseline/xfail
+# engine and scorecard), and the single pinned GoogleTest / nlohmann/json
+# definitions from tests/fstest/deps.json via EXCLUDE_FROM_ALL without building
+# ntfs_suite, dokan_fstest, or fstest_self_test.
+set(FSTEST_BUILD_CLI ON CACHE BOOL "" FORCE)
 set(FSTEST_WERROR OFF CACHE BOOL "" FORCE)
 set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
@@ -41,6 +43,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../fstest"
                  EXCLUDE_FROM_ALL)
 
 set(DRIVER_TEST_HARNESS_SOURCES
+    src/harness/baseline_runner.cpp
     src/harness/controllable_fs.cpp
     src/harness/dokan_loader.cpp
     src/harness/gate.cpp
@@ -64,6 +67,7 @@ target_include_directories(dokan_driver_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 target_link_libraries(dokan_driver_test PRIVATE
+    fstest_cli_lib
     ntfs_helpers
     GTest::gtest)
 

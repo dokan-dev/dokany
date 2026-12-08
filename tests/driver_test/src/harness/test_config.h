@@ -32,6 +32,12 @@ namespace dokan_driver_test {
 struct TestConfig {
   std::wstring dokan_dll_path;
   DWORD timeout_ms = 15000;
+  std::string baseline_path;
+  std::string target;
+  std::string validate_baseline_path;
+  std::string json_out_path;
+  bool xpass_warn = false;
+  bool verbose = false;
   std::wstring helper_mode;
   std::vector<std::wstring> helper_args;
 };

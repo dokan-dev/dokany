@@ -26,6 +26,7 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUMMARIZER = REPO_ROOT / 'scripts' / 'ci' / 'summarize_vm_results.py'
 FSTEST_SCORECARD_CPP = REPO_ROOT / 'tests' / 'fstest' / 'cli' / 'src' / 'scorecard.cpp'
+DRIVER_RUNNER_CPP = REPO_ROOT / 'tests' / 'driver_test' / 'src' / 'harness' / 'baseline_runner.cpp'
 
 
 def verify_fstest_cpp_contract() -> None:
@@ -64,6 +65,10 @@ def verify_fstest_cpp_contract() -> None:
     assert token in cpp_text, (
         f'dokan_fstest contract drift: key {key!r} ({token}) missing from {FSTEST_SCORECARD_CPP}'
     )
+  driver_text = DRIVER_RUNNER_CPP.read_text(encoding='utf-8')
+  assert 'report["suite"] = "dokan_driver_test";' in driver_text, (
+      f'dokan_driver_test suite marker missing from {DRIVER_RUNNER_CPP}'
+  )
 
 
 def verify_ps_emitted_scorecards(ps_dir: Path) -> None:
@@ -122,6 +127,14 @@ def run_synthetic_tests() -> None:
           'tests': [
               {'id': 'CreateOpenTest.FixedOne', 'outcome': 'XPASS', 'xfail_reason': 'Fixed bug <tag> | `code`'},
           ],
+      }, f)
+    with open(os.path.join(res_dir, 'driver_test.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'schema_version': 1, 'suite': 'dokan_driver_test', 'mode': 'baseline',
+          'target': 'dokan_driver', 'target_arch': 'x64',
+          'xpass_policy': 'fail', 'exit_code': 0,
+          'summary': {'total': 10, 'pass': 8, 'xfail': 2, 'crash_skipped': 1, 'xpass': 0, 'xpass_allowed': 0, 'fail': 0, 'skip': 0, 'score_pct': 80.0},
+          'tests': [],
       }, f)
     with open(os.path.join(res_dir, 'ifstest_memfs_x64_drive.json'), 'w', encoding='utf-8') as f:
       json.dump({
@@ -207,7 +220,9 @@ def run_synthetic_tests() -> None:
 
     assert md.startswith('existing line\n## VM Test Scorecards (server2022, shard1)\n')
     assert '### dokan_fstest' in md
+    assert '### dokan_driver_test' in md
     assert '### HLK IFSTest' in md
+    assert '| `dokan_driver` | x64 | baseline | 10 | 8 | 2 | 0 | 0 | 0 | 80.0% | PASS |' in md
     assert '| `ntfs_strict` | x64 | strict | 200 | 195 | 0 | 0 | 0 | 5 | 100.0% | PASS |' in md
     assert '| `memfs_drive` | x64 | baseline | 200 | 141 | 58 | 1 | 0 | 0 | 71.0% | XPASS (exit 3) |' in md
     assert '| `memfs_drive` | x64 | enforce/fail | 113 | 92 | 19 | 0 | 2 | 81.4% | FAIL (exit 1) |' in md

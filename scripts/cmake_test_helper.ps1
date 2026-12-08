@@ -397,17 +397,8 @@ function Get-DokanCMakeGeneratorArgs {
     return $cmakeArgs
 }
 
-function Test-StaticCrtImports {
-    param(
-        [Parameter(Mandatory = $true)][string]$BinaryPath,
-        [string[]]$Allowlist = @(
-            'KERNEL32.dll',
-            'ADVAPI32.dll',
-            'ntdll.dll',
-            'bcrypt.dll',
-            'bcryptprimitives.dll'
-        )
-    )
+function Get-DumpbinImportedDlls {
+    param([Parameter(Mandatory = $true)][string]$BinaryPath)
 
     $dumpbinCmd = Get-Command dumpbin.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $dumpbinCmd) {
@@ -442,7 +433,22 @@ function Test-StaticCrtImports {
             }
         }
     }
+    return @($importedDlls)
+}
 
+function Test-StaticCrtImports {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinaryPath,
+        [string[]]$Allowlist = @(
+            'KERNEL32.dll',
+            'ADVAPI32.dll',
+            'ntdll.dll',
+            'bcrypt.dll',
+            'bcryptprimitives.dll'
+        )
+    )
+
+    $importedDlls = @(Get-DumpbinImportedDlls -BinaryPath $BinaryPath)
     if ($importedDlls.Count -eq 0) {
         throw "Failed to parse any imported DLLs from dumpbin /imports output for $BinaryPath."
     }
@@ -456,19 +462,11 @@ function Test-StaticCrtImports {
         'dokan*'
     )
 
-    $deniedHits = @()
-    $disallowedHits = @()
-    foreach ($dll in $importedDlls) {
-        foreach ($pattern in $denylistPatterns) {
-            if ($dll -like $pattern) {
-                $deniedHits += $dll
-                break
-            }
-        }
-        if ($Allowlist -notcontains $dll) {
-            $disallowedHits += $dll
-        }
-    }
+    $deniedHits = @($importedDlls | Where-Object {
+        $dllName = $_
+        @($denylistPatterns | Where-Object { $dllName -like $_ }).Count -gt 0
+    })
+    $disallowedHits = @($importedDlls | Where-Object { $Allowlist -notcontains $_ })
 
     if ($deniedHits.Count -gt 0 -or $disallowedHits.Count -gt 0) {
         $details = @("Import portability gate failed for $BinaryPath.")
