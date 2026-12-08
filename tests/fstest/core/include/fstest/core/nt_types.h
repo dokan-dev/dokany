@@ -765,6 +765,15 @@ struct FileFsVolumeInfo {
   WCHAR volume_label[1];
 };
 
+/// \brief [MS-FSCC] Section 2.5.5 `FileFsLabelInformation`.
+struct FileFsLabelInfo {
+  ULONG volume_label_length;
+  WCHAR volume_label[1];
+};
+
+/// \brief WDK `MAXIMUM_VOLUME_LABEL_LENGTH` in bytes (32 UTF-16 code units).
+inline constexpr ULONG kMaximumVolumeLabelLength = 32 * sizeof(WCHAR);
+
 /// \brief [MS-FSCC] Section 2.5.8 `FileFsSizeInformation`.
 struct FileFsSizeInfo {
   LARGE_INTEGER total_allocation_units;
@@ -918,6 +927,7 @@ static_assert(offsetof(FileNotifyExtendedInfo, file_name) == 84);
 static_assert(sizeof(FileNotifyExtendedInfo) == 88);
 
 static_assert(offsetof(FileFsVolumeInfo, volume_label) == 18);
+static_assert(offsetof(FileFsLabelInfo, volume_label) == 4);
 static_assert(sizeof(FileFsSizeInfo) == 24);
 static_assert(sizeof(FileFsDeviceInfo) == 8);
 static_assert(offsetof(FileFsAttributeInfo, file_system_name) == 12);

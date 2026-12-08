@@ -2505,6 +2505,243 @@ TEST_F(LocksOplocksTest, ConcurrentLockUnlockAndReadWriteStress) {
       std::string_view(*final_data.value).substr(kRegionSize), '\0'));
 }
 
+namespace {
+
+::testing::AssertionResult CancelBlockedSyncWorker(HANDLE thread,
+                                                   HANDLE done_event,
+                                                   DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  bool cancel_issued = false;
+  DWORD last_cancel_err = ERROR_SUCCESS;
+  while (::GetTickCount64() < deadline) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelSynchronousIo(thread) != FALSE) {
+      cancel_issued = true;
+    } else {
+      last_cancel_err = ::GetLastError();
+    }
+    const DWORD wait_rc =
+        ::WaitForSingleObject(done_event, /*dwMilliseconds=*/10);
+    if (wait_rc == kWaitObject0) {
+      return ::testing::AssertionSuccess();
+    }
+    if (wait_rc != kWaitTimeout) {
+      return ::testing::AssertionFailure()
+             << "WaitForSingleObject(worker done) failed: "
+             << core::FormatWin32Error(::GetLastError());
+    }
+  }
+  return ::testing::AssertionFailure()
+         << "Blocked synchronous worker did not finish after "
+            "CancelSynchronousIo"
+         << " (cancel_issued=" << (cancel_issued ? "true" : "false")
+         << ", last_cancel_err=" << core::FormatWin32Error(last_cancel_err)
+         << ")";
+}
+
+}  // namespace
+
+// Spec: Win32 CancelSynchronousIo; [MS-FSA] 2.1.5.1 (blocking oplock break wait
+// during Server Requests an Open of a File). Cancelling a synchronous open
+// blocked awaiting an oplock grant or break acknowledgment unblocks the caller
+// promptly with ERROR_OPERATION_ABORTED / STATUS_CANCELLED without releasing
+// the holder's handle.
+TEST_F(LocksOplocksTest, CancelSynchronousIoAbortsOplockBreakWaitCreate) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_cancel_sync_create.dat");
+  const std::wstring nt_path = TestNtPath(L"oplock_cancel_sync_create.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "cancel_sync_payload"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  // Subcase 1: Conflicting Win32 CreateFileW waiting on an RWH oplock break.
+  {
+    OplockHarness harness;
+    ASSERT_TRUE(harness.Init());
+    ASSERT_TRUE(harness.Open(path, GENERIC_READ | GENERIC_WRITE));
+    ASSERT_TRUE(harness.RequestModern(kOplockRwh));
+    ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ | GENERIC_WRITE));
+
+    ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+    EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
+              0u);
+    EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 0),
+              kWaitTimeout);
+
+    ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
+                                        harness.WorkerDoneEvent(), timeout_ms));
+    ASSERT_TRUE(harness.worker.Join(timeout_ms))
+        << core::FormatWin32Error(harness.worker.LastError());
+    EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
+    EXPECT_EQ(harness.worker_ctx->err.load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+
+    ASSERT_TRUE(harness.SendModernAck(0));
+    harness.CloseHandle();
+  }
+
+  // Subcase 2: Conflicting synchronous NtCreateFile waiting on an
+  // unacknowledged FILE_OPEN_REQUIRING_OPLOCK handle.
+  {
+    OplockHarness harness;
+    ASSERT_TRUE(harness.Init());
+    auto h1 = core::NtCreateFilePath(
+        nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileOpenRequiringOplock);
+    ASSERT_NT_SUCCESS(h1.status);
+    ASSERT_TRUE(h1.value.has_value());
+    harness.handle = std::move(*h1.value);
+
+    ASSERT_TRUE(harness.NewWorkerContext());
+    harness.worker_ctx->action = OplockWorkerContext::Action::kNtCreate;
+    harness.worker_ctx->path = nt_path;
+    harness.worker_ctx->desired_access =
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
+    harness.worker_ctx->share_mode = 0;
+    harness.worker_ctx->creation_disposition = nt::kFileOpen;
+    harness.worker_ctx->nt_create_options =
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+    ASSERT_TRUE(harness.StartWorker());
+
+    ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
+                                        harness.WorkerDoneEvent(), timeout_ms));
+    ASSERT_TRUE(harness.worker.Join(timeout_ms))
+        << core::FormatWin32Error(harness.worker.LastError());
+    EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
+    EXPECT_NT_STATUS(
+        harness.worker_ctx->nt_status.load(std::memory_order_acquire),
+        STATUS_CANCELLED);
+    harness.CloseHandle();
+  }
+
+  auto verify_open = OpenRw(path);
+  ASSERT_WIN32_OK(verify_open);
+}
+
+// Spec: [MS-FSA] 2.1.5.18 (FSCTL_REQUEST_OPLOCK); [MS-FSA] 2.1.5.11 (directory
+// change notifications). Page-fault reads and FlushViewOfFile paging writes on
+// the oplock-holding open complete cleanly without deadlocking or breaking the
+// holder's R, RH, or RW oplock while ReadDirectoryChangesW monitors the parent
+// directory.
+TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  constexpr DWORD kFileSize = 64u * 1024u;
+  constexpr DWORD kOplockRw =
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+  struct LevelCase {
+    const char *name;
+    DWORD level;
+    char fill;
+  };
+  const std::array<LevelCase, 3> cases = {{
+      {"R", OPLOCK_LEVEL_CACHE_READ, 'R'},
+      {"RH", kOplockRh, 'H'},
+      {"RW", kOplockRw, 'W'},
+  }};
+
+  const std::wstring watch_dir = TestPath(L"oplock_paging_watch");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  auto dir_handle = core::CreateWin32File(
+      watch_dir, FILE_LIST_DIRECTORY, core::kShareAll, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+  ASSERT_WIN32_OK(dir_handle);
+
+  core::UniqueHandle watch_event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(watch_event.valid()) << core::FormatWin32Error(::GetLastError());
+  std::vector<BYTE> notify_buf(4096, 0);
+  OVERLAPPED watch_ov = MakeOffsetOverlapped(0, watch_event.get());
+  PendingIoGuard watch_guard;
+
+  auto arm_watch = [&]() -> ::testing::AssertionResult {
+    ::ResetEvent(watch_event.get());
+    watch_ov = MakeOffsetOverlapped(0, watch_event.get());
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::ReadDirectoryChangesW(
+        dir_handle.value->get(), notify_buf.data(),
+        static_cast<DWORD>(notify_buf.size()), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+            FILE_NOTIFY_CHANGE_LAST_WRITE,
+        nullptr, &watch_ov, nullptr);
+    if (ok == FALSE) {
+      return ::testing::AssertionFailure()
+             << "ReadDirectoryChangesW failed: "
+             << core::FormatWin32Error(::GetLastError());
+    }
+    watch_guard.Arm(dir_handle.value->get(), &watch_ov);
+    return ::testing::AssertionSuccess();
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::wstring file_path =
+        watch_dir + L"\\mapped_" +
+        std::wstring(1, static_cast<wchar_t>(tc.fill)) + L".bin";
+    const std::string initial(kFileSize, 'A');
+    ASSERT_WIN32_OK(core::WriteFileContents(file_path, initial));
+
+    watch_guard.CancelAndDrain();
+    ASSERT_TRUE(arm_watch());
+
+    OplockHarness harness;
+    ASSERT_TRUE(harness.Init());
+    ASSERT_TRUE(harness.Open(file_path, GENERIC_READ | GENERIC_WRITE));
+    ASSERT_TRUE(harness.RequestModern(tc.level));
+
+    core::UniqueHandle mapping(::CreateFileMappingW(
+        harness.handle.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+    ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(::GetLastError());
+    core::UniqueViewOfFile view(::MapViewOfFile(
+        mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+    ASSERT_TRUE(view.valid()) << core::FormatWin32Error(::GetLastError());
+
+    const bool initial_ok = helpers::AllBytesEqual(
+        std::string_view(static_cast<const char *>(view.get()), kFileSize),
+        'A');
+    if (initial_ok) {
+      std::memset(view.get(), tc.fill, kFileSize);
+    }
+    const BOOL flushed =
+        initial_ok ? ::FlushViewOfFile(view.get(), kFileSize) : FALSE;
+    const DWORD flush_err = ::GetLastError();
+    EXPECT_NE(::UnmapViewOfFile(view.release()), FALSE);
+    mapping.reset();
+
+    ASSERT_TRUE(initial_ok) << "Mapped page fault returned unexpected bytes";
+    ASSERT_NE(flushed, FALSE) << core::FormatWin32Error(flush_err);
+    EXPECT_EQ(::WaitForSingleObject(harness.break_event.get(), 0),
+              kWaitTimeout);
+
+    harness.CloseHandle();
+
+    auto read_back =
+        core::CreateWin32File(file_path, GENERIC_READ, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_NO_BUFFERING);
+    ASSERT_WIN32_OK(read_back);
+    auto free_pages = [](void *ptr) noexcept {
+      if (ptr != nullptr) {
+        ::VirtualFree(ptr, 0, MEM_RELEASE);
+      }
+    };
+    std::unique_ptr<void, decltype(free_pages)> disk_buf(
+        ::VirtualAlloc(nullptr, kFileSize, MEM_COMMIT | MEM_RESERVE,
+                       PAGE_READWRITE),
+        free_pages);
+    ASSERT_NE(disk_buf, nullptr) << core::FormatWin32Error(::GetLastError());
+    DWORD bytes_read = 0;
+    ASSERT_NE(::ReadFile(read_back.value->get(), disk_buf.get(), kFileSize,
+                         &bytes_read, nullptr),
+              FALSE)
+        << core::FormatWin32Error(::GetLastError());
+    ASSERT_EQ(bytes_read, kFileSize);
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(static_cast<const char *>(disk_buf.get()), kFileSize),
+        tc.fill));
+  }
+}
+
 void ForceLink_LocksOplocks() {}
 
 } // namespace fstest
