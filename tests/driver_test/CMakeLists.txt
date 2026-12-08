@@ -55,7 +55,8 @@ set(DRIVER_TEST_HARNESS_SOURCES
 
 # Drop-in list of regression suites (see README 'Adding Suites').
 set(DRIVER_TEST_SUITE_SOURCES
-    src/suites/smoke_test.cpp)
+    src/suites/smoke_test.cpp
+    src/suites/cancel_test.cpp)
 
 add_executable(dokan_driver_test
     src/main.cpp

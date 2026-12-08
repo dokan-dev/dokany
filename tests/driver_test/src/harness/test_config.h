@@ -31,7 +31,9 @@ namespace dokan_driver_test {
 // Process-wide configuration populated from CLI flags prior to GTest init.
 struct TestConfig {
   std::wstring dokan_dll_path;
+  int iterations = 200;
   DWORD timeout_ms = 15000;
+  DWORD negative_wait_ms = 250;
   std::string baseline_path;
   std::string target;
   std::string validate_baseline_path;

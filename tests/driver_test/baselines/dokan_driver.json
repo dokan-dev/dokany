@@ -4,7 +4,26 @@
   "targets": {
     "dokan_driver": {
       "description": "dokan_driver_test.exe against installed dokan3.sys under Driver Verifier",
-      "xfails": {}
+      "xfails": {
+        "CancelSuite.CancelSynchronousCreateAtGate": {
+          "reason": "Build 26100 (Windows Server 2025): CancelSynchronousIo on a gated synchronous IRP_MJ_CREATE stalls until the 15 s Dokan IRP timeout (#1497).",
+          "gap": "GAP-02",
+          "os_min_build": 26100,
+          "os_max_build": 26100
+        },
+        "CancelSuite.CancelSynchronousSetEndOfFileAtGate": {
+          "reason": "Windows Server 2016-2025 (builds <= 26100): CancelSynchronousIo on a gated synchronous SetEndOfFile stalls until timeout (#1498).",
+          "gap": "GAP-03",
+          "os_max_build": 26100
+        },
+        "CancelSuite.PendingRetryIrpOplockCancelRaces": {
+          "reason": "Build 26100 (Windows Server 2025): canceling an oplock-break-wait IRP_MJ_CREATE hangs the guest past the 300 s idle timeout (#1496).",
+          "gap": "GAP-01",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        }
+      }
     }
   }
 }
