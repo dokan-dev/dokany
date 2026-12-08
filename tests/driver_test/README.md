@@ -58,6 +58,10 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
 - `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
   `250`).
+- `--unprivileged-user=<name>`: optional local standard account name exercised
+  by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE` authorization checks.
+- `--unprivileged-password-env=<var>`: environment variable holding the
+  password for `--unprivileged-user` (never passed directly on argv).
 - `--baseline=<path>`: path to a `schema_version: 1` JSON baseline manifest
   (such as `tests/driver_test/baselines/dokan_driver.json`).
 - `--target=<name>`: target profile inside `--baseline` (auto-selects the sole

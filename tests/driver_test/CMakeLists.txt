@@ -51,13 +51,15 @@ set(DRIVER_TEST_HARNESS_SOURCES
     src/harness/raw_ioctl.cpp
     src/harness/scoped_mount.cpp
     src/harness/subprocess_helpers.cpp
-    src/harness/test_config.cpp)
+    src/harness/test_config.cpp
+    src/harness/token_helpers.cpp)
 
 # Drop-in list of regression suites (see README 'Adding Suites').
 set(DRIVER_TEST_SUITE_SOURCES
     src/suites/smoke_test.cpp
     src/suites/cancel_test.cpp
-    src/suites/teardown_and_mount_test.cpp)
+    src/suites/teardown_and_mount_test.cpp
+    src/suites/ioctl_security_and_bounds_test.cpp)
 
 add_executable(dokan_driver_test
     src/main.cpp

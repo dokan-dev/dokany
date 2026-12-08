@@ -62,7 +62,7 @@ class ChildHelperProcess {
   ChildHelperProcess &operator=(const ChildHelperProcess &) = delete;
 
   bool Launch(std::wstring_view mode, const std::vector<std::wstring> &args,
-              std::string *error_out);
+              std::string *error_out, HANDLE token = nullptr);
   bool Wait(DWORD timeout_ms, DWORD *exit_code_out) const;
   bool Terminate(UINT exit_code, DWORD wait_timeout_ms);
   void Close() noexcept;

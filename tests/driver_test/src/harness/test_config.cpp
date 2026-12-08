@@ -148,6 +148,10 @@ bool ParseFlagValue(std::string_view arg, TestConfig *config,
                         error_out) ||
          ParseDwordFlag(arg, "--negative-wait-ms=", 10, 10000,
                         &config->negative_wait_ms, error_out) ||
+         ParseWideFlag(arg, "--unprivileged-user=", &config->unprivileged_user,
+                       error_out) ||
+         ParseWideFlag(arg, "--unprivileged-password-env=",
+                       &config->unprivileged_password_env, error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--baseline=", &config->baseline_path,
                                error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--target=", &config->target, error_out) ||
@@ -172,6 +176,13 @@ bool ValidateConfigCombinations(const TestConfig &config,
   }
   if (!config.target.empty() && config.baseline_path.empty()) {
     *error_out = "--target requires --baseline.";
+    return false;
+  }
+  if (config.unprivileged_user.empty() !=
+      config.unprivileged_password_env.empty()) {
+    *error_out =
+        "--unprivileged-user and --unprivileged-password-env must be provided "
+        "together.";
     return false;
   }
   return true;
@@ -222,6 +233,30 @@ bool ParseTestConfig(int *argc, char **argv, TestConfig *config,
   *argc = write_idx;
   return ValidateConfigCombinations(*config, non_validate_flag_count,
                                     error_out);
+}
+
+bool ReadUnprivilegedPassword(const TestConfig &config,
+                              std::wstring *password_out) {
+  password_out->clear();
+  if (config.unprivileged_password_env.empty()) {
+    return false;
+  }
+  const DWORD needed = ::GetEnvironmentVariableW(
+      config.unprivileged_password_env.c_str(), nullptr, 0);
+  if (needed <= 1) {
+    return false;
+  }
+  password_out->assign(needed, L'\0');
+  const DWORD copied = ::GetEnvironmentVariableW(
+      config.unprivileged_password_env.c_str(), password_out->data(), needed);
+  if (copied == 0 || copied >= needed) {
+    ::SecureZeroMemory(password_out->data(),
+                       password_out->size() * sizeof(wchar_t));
+    password_out->clear();
+    return false;
+  }
+  password_out->resize(copied);
+  return true;
 }
 
 void SetTestConfig(TestConfig config) { g_config = std::move(config); }

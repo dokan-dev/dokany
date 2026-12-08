@@ -36,6 +36,8 @@ struct TestConfig {
   int churn_rounds = 5;
   DWORD timeout_ms = 15000;
   DWORD negative_wait_ms = 250;
+  std::wstring unprivileged_user;
+  std::wstring unprivileged_password_env;
   std::string baseline_path;
   std::string target;
   std::string validate_baseline_path;
@@ -45,6 +47,11 @@ struct TestConfig {
   std::wstring helper_mode;
   std::vector<std::wstring> helper_args;
 };
+
+// Reads the password referenced by config.unprivileged_password_env (never
+// passed on the command line). Returns false if unset or empty.
+bool ReadUnprivilegedPassword(const TestConfig &config,
+                              std::wstring *password_out);
 
 // Strips dokan_driver_test flags in place from argc/argv, leaving unrecognized
 // arguments (such as --gtest_*) for GoogleTest. Returns false on invalid input.

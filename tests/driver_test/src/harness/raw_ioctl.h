@@ -72,8 +72,9 @@ struct RawMountInfo {
   wchar_t actual_drive_letter = L'\0';
 };
 
-// Normalizes a kernel device name (for example "\\Volume{...}" or
-// "\\Device\\Volume{...}") into an NT object path.
+// Normalizes a Dokan kernel device name (for example "\Volume{...}") into a
+// full NT object path ("\Device\Volume{...}"), preserving existing "\Device\"
+// or "\??\" prefixes.
 std::wstring KernelDeviceToNtPath(std::wstring_view kernel_name);
 
 // Opens the Dokan global control device (\\.\Dokan_3) with FILE_FLAG_OVERLAPPED
