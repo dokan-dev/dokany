@@ -1,0 +1,231 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "harness/subprocess_helpers.h"
+
+#include "fstest/core/status.h"
+
+#include <atomic>
+#include <cstdio>
+#include <unordered_map>
+#include <utility>
+
+namespace dokan_driver_test {
+namespace {
+
+std::unordered_map<std::wstring, SubprocessHelperFn> &HelperRegistry() {
+  static auto *registry =
+      new std::unordered_map<std::wstring, SubprocessHelperFn>();
+  return *registry;
+}
+
+std::wstring GetSelfExecutablePath() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(),
+                                           static_cast<DWORD>(buf.size()));
+    if (len == 0) {
+      return {};
+    }
+    if (len < buf.size()) {
+      buf.resize(len);
+      return buf;
+    }
+    buf.resize(buf.size() * 2);
+  }
+}
+
+std::wstring QuoteWindowsArg(std::wstring_view arg) {
+  if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring_view::npos) {
+    return std::wstring(arg);
+  }
+  std::wstring out(1, L'"');
+  size_t backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++backslashes;
+    } else if (ch == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(ch);
+      backslashes = 0;
+    }
+  }
+  out.append(backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
+}
+
+fstest::core::UniqueHandle CreateKillOnCloseJob(std::string *error_out) {
+  fstest::core::UniqueHandle job(::CreateJobObjectW(nullptr, nullptr));
+  if (!job.valid()) {
+    *error_out = "CreateJobObjectW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return {};
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+  info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (::SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
+                                &info, sizeof(info)) == FALSE) {
+    *error_out = "SetInformationJobObject failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return {};
+  }
+  return job;
+}
+
+}  // namespace
+
+void RegisterSubprocessHelper(std::wstring name, SubprocessHelperFn fn) {
+  HelperRegistry()[std::move(name)] = std::move(fn);
+}
+
+int RunSubprocessHelper(const std::wstring &mode,
+                        const std::vector<std::wstring> &args) {
+  const auto &registry = HelperRegistry();
+  const auto it = registry.find(mode);
+  if (it == registry.end()) {
+    std::fprintf(stderr, "Unknown --helper mode: %s\n",
+                 fstest::core::WideToUtf8(mode).c_str());
+    return 2;
+  }
+  return it->second(args);
+}
+
+std::wstring MakeUniqueKernelObjectName(std::wstring_view tag) {
+  static std::atomic<uint64_t> counter{0};
+  const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  return L"Local\\dokan_dt_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
+         std::to_wstring(seq) + L"_" + std::wstring(tag);
+}
+
+ChildHelperProcess::~ChildHelperProcess() { Close(); }
+
+bool ChildHelperProcess::Launch(std::wstring_view mode,
+                                const std::vector<std::wstring> &args,
+                                std::string *error_out) {
+  Close();
+  const std::wstring exe = GetSelfExecutablePath();
+  if (exe.empty()) {
+    *error_out = "GetModuleFileNameW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle job = CreateKillOnCloseJob(error_out);
+  if (!job.valid()) {
+    return false;
+  }
+
+  std::wstring cmdline = QuoteWindowsArg(exe);
+  cmdline += L" ";
+  cmdline += QuoteWindowsArg(L"--helper=" + std::wstring(mode));
+  for (const auto &arg : args) {
+    cmdline += L" ";
+    cmdline += QuoteWindowsArg(arg);
+  }
+  std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+  mutable_cmd.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+  const BOOL ok = ::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr,
+                                   nullptr, /*bInheritHandles=*/FALSE, flags,
+                                   nullptr, nullptr, &si, &pi);
+  if (ok == FALSE) {
+    *error_out = "Failed to spawn helper process: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+
+  fstest::core::UniqueHandle proc(pi.hProcess);
+  fstest::core::UniqueHandle thread(pi.hThread);
+  if (::AssignProcessToJobObject(job.get(), proc.get()) == FALSE) {
+    const DWORD err = ::GetLastError();
+    ::TerminateProcess(proc.get(), 1);
+    *error_out = "AssignProcessToJobObject failed: " +
+                 fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  if (::ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
+    const DWORD err = ::GetLastError();
+    ::TerminateProcess(proc.get(), 1);
+    *error_out = "ResumeThread failed: " + fstest::core::FormatWin32Error(err);
+    return false;
+  }
+
+  job_ = std::move(job);
+  process_ = std::move(proc);
+  pid_ = pi.dwProcessId;
+  return true;
+}
+
+bool ChildHelperProcess::Wait(DWORD timeout_ms, DWORD *exit_code_out) const {
+  if (!process_.valid()) {
+    return false;
+  }
+  if (::WaitForSingleObject(process_.get(), timeout_ms) != WAIT_OBJECT_0) {
+    return false;
+  }
+  if (exit_code_out != nullptr) {
+    ::GetExitCodeProcess(process_.get(), exit_code_out);
+  }
+  return true;
+}
+
+bool ChildHelperProcess::Terminate(UINT exit_code, DWORD wait_timeout_ms) {
+  if (!process_.valid()) {
+    return true;
+  }
+  ::TerminateProcess(process_.get(), exit_code);
+  return ::WaitForSingleObject(process_.get(), wait_timeout_ms) ==
+         WAIT_OBJECT_0;
+}
+
+void ChildHelperProcess::Close() noexcept {
+  if (process_.valid()) {
+    if (::WaitForSingleObject(process_.get(), 0) != WAIT_OBJECT_0) {
+      ::TerminateProcess(process_.get(), 1);
+      ::WaitForSingleObject(process_.get(), 5000);
+    }
+    process_.reset();
+  }
+  job_.reset();
+  pid_ = 0;
+}
+
+bool GetHelperArgValue(const std::vector<std::wstring> &args,
+                       std::wstring_view key, std::wstring *value_out) {
+  const std::wstring prefix = L"--" + std::wstring(key) + L"=";
+  for (const auto &arg : args) {
+    if (arg.starts_with(prefix)) {
+      *value_out = arg.substr(prefix.size());
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace dokan_driver_test

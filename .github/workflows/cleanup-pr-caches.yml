@@ -207,6 +207,7 @@ jobs:
             elif startswith("wdk-nuget-") then "wdk-nuget"
             elif startswith("wix-nuget-") then "wix-nuget"
             elif startswith("fstest-tools-bin-") then "fstest-tools-bin"
+            elif startswith("driver-test-bin-") then "driver-test-bin"
             elif startswith("fstest-deps-") then "fstest-deps"
             elif startswith("codeql-whcp-") then "codeql-whcp"
             elif startswith("sonar-scanner-") then "sonar-scanner"
@@ -216,7 +217,7 @@ jobs:
             end;
 
           def keep_count:
-            if . == "fstest-tools-bin" or . == "msys2" then 2 else 1 end;
+            if . == "fstest-tools-bin" or . == "driver-test-bin" or . == "msys2" then 2 else 1 end;
 
           [ .[].actions_caches[]?
             | select(.ref == "refs/heads/master")

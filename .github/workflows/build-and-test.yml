@@ -334,25 +334,36 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-tools-bin
-          key: fstest-tools-bin-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
+          key: fstest-tools-bin-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
+
+      - name: Restore prebuilt driver test cache
+        id: driver-test-bin-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/driver-test-bin
+          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'dokan/dokan.h', 'sys/public.h', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
       - name: Restore dokan_fstest dependencies cache
-        if: steps.tools-bin-cache.outputs.cache-hit != 'true'
+        if: steps.tools-bin-cache.outputs.cache-hit != 'true' || steps.driver-test-bin-cache.outputs.cache-hit != 'true'
         id: fstest-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
 
-      - name: Build dokan_fstest and fsx
+      - name: Build dokan_fstest, dokan_driver_test and fsx
         id: build
         shell: powershell
         env:
           PREBUILT_CACHE_HIT: ${{ steps.tools-bin-cache.outputs.cache-hit }}
           SAVE_PREBUILT_BIN: ${{ github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' }}
+          DRIVER_TEST_CACHE_HIT: ${{ steps.driver-test-bin-cache.outputs.cache-hit }}
+          SAVE_DRIVER_TEST_BIN: ${{ github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true' }}
         run: |
           $binCacheHit = $env:PREBUILT_CACHE_HIT -eq 'true'
           $saveBin = $env:SAVE_PREBUILT_BIN -eq 'true'
+          $driverCacheHit = $env:DRIVER_TEST_CACHE_HIT -eq 'true'
+          $saveDriverBin = $env:SAVE_DRIVER_TEST_BIN -eq 'true'
           .\scripts\ci\build_test_tools.ps1 `
             -BuildNumber ([int]$env:GITHUB_RUN_NUMBER + [int]$env:BUILD_NUMBER_OFFSET) `
             -OutputDir ci-test-tools `
@@ -361,7 +372,10 @@ jobs:
             -FsTestDepsCacheDir "$env:RUNNER_TEMP\fstest-deps" `
             -PrebuiltBinDir "$env:RUNNER_TEMP\fstest-tools-bin" `
             -PrebuiltCacheHit:$binCacheHit `
-            -SavePrebuiltBin:$saveBin
+            -SavePrebuiltBin:$saveBin `
+            -DriverTestPrebuiltBinDir "$env:RUNNER_TEMP\driver-test-bin" `
+            -DriverTestPrebuiltCacheHit:$driverCacheHit `
+            -SaveDriverTestPrebuiltBin:$saveDriverBin
 
       - name: Save prebuilt test tools cache
         if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true'
@@ -369,6 +383,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/fstest-tools-bin
           key: ${{ steps.tools-bin-cache.outputs.cache-primary-key }}
+
+      - name: Save prebuilt driver test cache
+        if: github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/driver-test-bin
+          key: ${{ steps.driver-test-bin-cache.outputs.cache-primary-key }}
 
       - name: Save dokan_fstest dependencies cache
         if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' && steps.fstest-cache.outputs.cache-hit != 'true'

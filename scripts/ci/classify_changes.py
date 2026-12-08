@@ -61,6 +61,7 @@ DRIVER_EXACT_INPUTS: frozenset[str] = frozenset({
 FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'scripts/build_fstest.ps1',
     'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
     'scripts/fstest_common.ps1',
     'scripts/ci/classify_changes.py',
     '.github/workflows/fstest-ntfs.yml',
@@ -91,6 +92,7 @@ CODEQL_CPP_EXACT_INPUTS: frozenset[str] = frozenset({
 CODEQL_FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'scripts/build_fstest.ps1',
     'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
     'scripts/ci/classify_changes.py',
     '.github/workflows/codeql.yml',
 })
@@ -114,7 +116,9 @@ def _is_shared_non_code(path: str) -> bool:
   if p.startswith('documentations/') or p.startswith('.github/ISSUE_TEMPLATE/'):
     return True
   if (
-      p.startswith('tests/fstest/') or p.startswith('tests/ifstest/')
+      p.startswith('tests/fstest/')
+      or p.startswith('tests/ifstest/')
+      or p.startswith('tests/driver_test/')
   ) and lower.endswith('.md'):
     return True
   return p in SHARED_NON_CODE_FILES
@@ -132,6 +136,7 @@ def _is_sonar_ignored(path: str) -> bool:
   if (
       p.startswith('tests/fstest/')
       or p.startswith('tests/ifstest/')
+      or p.startswith('tests/driver_test/')
       or p.startswith('scripts/ci/')
       or p.startswith('.github/actions/setup-qemu-kvm/')
   ):

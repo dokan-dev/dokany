@@ -1,0 +1,87 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include "harness/controllable_fs.h"
+#include "harness/mount_allocator.h"
+
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace dokan_driver_test {
+
+enum class MountKind {
+  kDriveLetter,
+  kJunction,
+  kMountManagerDrive,
+};
+
+struct MountConfig {
+  MountKind kind = MountKind::kDriveLetter;
+  std::wstring explicit_mount_point;
+  ULONG extra_options = 0;
+  ULONG timeout_ms = 0;
+  ULONG allocation_unit_size = 4096;
+  ULONG sector_size = 512;
+  bool single_thread = false;
+};
+
+// RAII owner for an in-process DokanCreateFileSystem mount backed by a
+// ControllableFs. Disarms and releases all tracked CallbackGates before
+// requesting unmount and pins the ControllableFs lifetime until closed.
+class ScopedMount {
+ public:
+  ScopedMount() = default;
+  ~ScopedMount();
+
+  ScopedMount(const ScopedMount &) = delete;
+  ScopedMount &operator=(const ScopedMount &) = delete;
+
+  bool Mount(std::shared_ptr<ControllableFs> fs, const MountConfig &config,
+             std::string *error_out);
+
+  // Disarms gates, calls DokanRemoveMountPoint, waits for shutdown, and closes
+  // the instance handle. Safe to call multiple times.
+  bool Unmount(DWORD timeout_ms, std::string *error_out);
+
+  bool is_mounted() const noexcept { return instance_ != nullptr; }
+  const std::wstring &mount_point() const noexcept { return mount_point_; }
+  std::wstring Path(std::wstring_view relative) const;
+  std::wstring VolumeDevicePath() const;
+  const std::shared_ptr<ControllableFs> &fs() const noexcept { return fs_; }
+
+ private:
+  struct PinnedMountContext;
+
+  MountSlot slot_;
+  std::wstring mount_point_;
+  std::shared_ptr<ControllableFs> fs_;
+  DOKAN_HANDLE instance_ = nullptr;
+  // Heap-owned bundle holding ControllableFs, mount-point storage,
+  // DOKAN_OPTIONS, and DOKAN_OPERATIONS because dokan3.dll stores raw pointers
+  // to DokanOptions and DokanOperations until DokanCloseHandle returns.
+  // Intentionally leaked alongside instance_ if unmount times out.
+  PinnedMountContext *pinned_context_ = nullptr;
+};
+
+}  // namespace dokan_driver_test

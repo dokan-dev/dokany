@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-    Builds the file system test tools for CI: dokan_fstest.exe (tests/fstest) and fsx.exe (Liryna/fstools).
+    Builds the file system test tools for CI: dokan_fstest.exe (tests/fstest),
+    dokan_driver_test.exe (tests/driver_test), and fsx.exe (Liryna/fstools).
 
 .DESCRIPTION
     Independent of the Dokan build, so CI runs it in its own job in parallel.
     Stages:
         * $OutputDir\fstest: dokan_fstest.exe, baselines\ and license files
+        * $OutputDir\driver_test: dokan_driver_test.exe
         * $OutputDir\fsx.exe
         * $ReleaseDir\dokan-fstest-<version>.zip (contents of $OutputDir\fstest)
 #>
@@ -20,6 +22,10 @@ param(
     [string]$PrebuiltBinDir = '',
     [switch]$PrebuiltCacheHit,
     [switch]$SavePrebuiltBin,
+    # Optional directory caching prebuilt dokan_driver_test.exe.
+    [string]$DriverTestPrebuiltBinDir = '',
+    [switch]$DriverTestPrebuiltCacheHit,
+    [switch]$SaveDriverTestPrebuiltBin,
     # Optional filename prefix for the staged release archive (e.g. 'pr-42-' on pull requests).
     [string]$ArtifactPrefix = ''
 )
@@ -180,6 +186,58 @@ foreach ($baselineName in @('dokan_memfs.json', 'dokan_mirror.json')) {
     Exec-External { & $fsTestExePath "--validate-baseline=$baselinePath" }
 }
 
+# 2b. dokan_driver_test.exe: static CRT, dynamic dokan3.dll loading, Server 2016 import gate.
+$driverPrebuiltAbs = if (-not [string]::IsNullOrWhiteSpace($DriverTestPrebuiltBinDir)) {
+    Resolve-TargetPath -BasePath $repoRoot -Path $DriverTestPrebuiltBinDir
+} else {
+    ''
+}
+$driverTestExePath = ''
+$usedDriverPrebuilt = $false
+if ($DriverTestPrebuiltCacheHit -and -not [string]::IsNullOrWhiteSpace($driverPrebuiltAbs)) {
+    $cachedDriverTest = Join-Path $driverPrebuiltAbs 'dokan_driver_test.exe'
+    if (Test-Path -LiteralPath $cachedDriverTest -PathType Leaf) {
+        try {
+            $dtListOut = @(Exec-External { & $cachedDriverTest --gtest_list_tests })
+            $dtCount = @($dtListOut | Where-Object { $_ -match '^\s+\S' }).Count
+            if ($dtCount -le 0) {
+                throw 'Cached dokan_driver_test.exe listed 0 tests.'
+            }
+            Write-Host "Using cached prebuilt dokan_driver_test.exe from $driverPrebuiltAbs ($dtCount tests)."
+            $driverTestExePath = $cachedDriverTest
+            $usedDriverPrebuilt = $true
+        } catch {
+            Write-Warning "Cached dokan_driver_test.exe failed verification ($($_.Exception.Message)); rebuilding from source."
+        }
+    } else {
+        Write-Warning "Driver-test cache hit reported, but dokan_driver_test.exe is missing in $driverPrebuiltAbs; rebuilding from source."
+    }
+}
+
+if (-not $usedDriverPrebuilt) {
+    $driverTestArgs = @{
+        Configuration    = 'Release'
+        VerifyStaticCrt  = $true
+        WarningsAsErrors = $true
+    }
+    $localGTestSrc = Join-Path $repoRoot 'tests\fstest\build\_deps\googletest-src'
+    if (Test-Path -LiteralPath (Join-Path $localGTestSrc 'CMakeLists.txt') -PathType Leaf) {
+        $driverTestArgs['GTestSourceDir'] = $localGTestSrc
+    } elseif (-not [string]::IsNullOrWhiteSpace($FsTestDepsCacheDir)) {
+        $driverTestArgs['CacheDir'] = $FsTestDepsCacheDir
+    }
+    & .\scripts\build_driver_test.ps1 @driverTestArgs
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "scripts\build_driver_test.ps1 failed with exit code $LASTEXITCODE"
+    }
+    $driverTestExePath = "$repoRoot\tests\driver_test\build\bin\Release\dokan_driver_test.exe"
+    if ($SaveDriverTestPrebuiltBin -and -not [string]::IsNullOrWhiteSpace($driverPrebuiltAbs)) {
+        Remove-Item -LiteralPath $driverPrebuiltAbs -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $driverPrebuiltAbs | Out-Null
+        Copy-Item -LiteralPath $driverTestExePath -Destination (Join-Path $driverPrebuiltAbs 'dokan_driver_test.exe')
+    }
+}
+
 # 3. Stage the tools and the dokan-fstest release zip (same layout as the former AppVeyor artifact).
 $outputAbs = Resolve-TargetPath -BasePath $repoRoot -Path $OutputDir
 $releaseAbs = Resolve-TargetPath -BasePath $repoRoot -Path $ReleaseDir
@@ -188,12 +246,14 @@ foreach ($dir in @($outputAbs, $releaseAbs)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 }
 $fsTestStage = Join-Path $outputAbs 'fstest'
-New-Item -ItemType Directory -Force -Path $fsTestStage | Out-Null
+$driverTestStage = Join-Path $outputAbs 'driver_test'
+New-Item -ItemType Directory -Force -Path $fsTestStage, $driverTestStage | Out-Null
 Copy-Item -LiteralPath $fsTestExePath -Destination "$fsTestStage\dokan_fstest.exe"
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\baselines" -Destination $fsTestStage -Recurse
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE" -Destination "$fsTestStage\LICENSE"
 Copy-Item -LiteralPath $gtestLicensePath -Destination "$fsTestStage\LICENSE-googletest.txt"
 Copy-Item -LiteralPath "$repoRoot\tests\fstest\LICENSE-nlohmann-json.txt" -Destination "$fsTestStage\LICENSE-nlohmann-json.txt"
+Copy-Item -LiteralPath $driverTestExePath -Destination "$driverTestStage\dokan_driver_test.exe"
 Copy-Item -LiteralPath $fsxExePath -Destination "$outputAbs\fsx.exe"
 
 $releaseZip = Join-Path $releaseAbs "${ArtifactPrefix}dokan-fstest-$version.zip"

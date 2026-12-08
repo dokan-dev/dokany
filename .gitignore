@@ -64,4 +64,6 @@ ReleasePS
 /tests/fstest/build/
 /tests/fstest/build-*/
 /tests/fstest/ci-bin/
+/tests/driver_test/build/
+/tests/driver_test/build-*/
 /fstest-results/

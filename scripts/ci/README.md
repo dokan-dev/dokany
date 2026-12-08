@@ -59,7 +59,7 @@ while SonarCloud (`Debug|x64`) runs in
 | `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & `codeql.yml`'s third-party SARIF filter, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), and [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
 | `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:RunCodeAnalysis=false /p:SignMode=Off`) in parallel with the Release build so `_DEBUG` regressions across all architectures are caught on every PR (including fork PRs). Skipped on `schedule` and `crash_selftest` runs. |
-| `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests) and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
+| `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests), `dokan_driver_test.exe` (static CRT, Server 2016 import gate, `--gtest_list_tests` smoke check), and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests, unchanged `fstest`-only layout) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
 | `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
 | `Test (<os>, <shard>)` | `ubuntu-latest` | Depends on `Build, sign and package`, `Build test tools`, and `Prepare VM image`. Restores the cached image, downloads `dokan-test-payload` and `dokan-test-tools` via `actions/download-artifact`, and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (QEMU/KVM) and [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) inside the guest. |
 | `Find crash dumps` / `Analyze crash dumps` | `ubuntu-latest` / `windows-2022` | When any `crash-dump-*-a<attempt>` artifact exists for the current run attempt, [`analyze_crash_dumps.ps1`](analyze_crash_dumps.ps1) runs `kd.exe` with `dokan3.sys`/`dokan3.pdb`, uploads the full reports in the `crash-analysis` artifact, and writes a summary to the job summary. |
@@ -90,7 +90,7 @@ former AppVeyor FsTest coverage:
 | Shard | Tests |
 | :--- | :--- |
 | `shard1` | `samples/memfs_test.ps1` (x86); `samples/mirror_test.ps1` x64 (`drive`, `dirJunction`, `netUnc`), x86 (`drive`) |
-| `shard2` | Real NTFS `dokan_fstest --strict` gate; `samples/memfs_test.ps1` (x64); `samples/mirror_test.ps1` x64 (`driveRemovable`, `driveMntMgr`, `driveRemovableMntMgr`), x86 (`netUnc`) |
+| `shard2` | Real NTFS `dokan_fstest --strict` gate; `dokan_driver_test.exe` kernel-integration suite; `samples/memfs_test.ps1` (x64); `samples/mirror_test.ps1` x64 (`driveRemovable`, `driveMntMgr`, `driveRemovableMntMgr`), x86 (`netUnc`) |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -180,12 +180,14 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 ### Changing or rebalancing shards
 
 1. Update [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1): update
-   `[ValidateSet(...)]`, the real-NTFS `--strict` gate condition
+   `[ValidateSet(...)]` (note the standalone `driver` selector runs only
+   `dokan_driver_test.exe`), the real-NTFS `--strict` gate condition
    (`if ($Shard -in @('all', 'shard2'))` — keep the literal
    `if ($Shard -in @('all', 'shardN'))` form expected by
-   `scripts/ci/test_ci_scripts.sh`), and the `switch ($Shard)` block (keeping
-   `all` equal to the disjoint union of all shards, which `test_ci_scripts.sh`
-   verifies).
+   `scripts/ci/test_ci_scripts.sh`), the separate `dokan_driver_test.exe`
+   gate (`if ($Shard -in @('all', 'shard2', 'driver'))`), and the
+   `switch ($Shard)` block (keeping `all` equal to the disjoint union of all
+   shards, which `test_ci_scripts.sh` verifies).
 2. Update [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml): update
    `jobs.vm-test.strategy.matrix.shard`.
 
