@@ -1,0 +1,118 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Release', 'Debug')]
+    [string]$Configuration = 'Release',
+    [ValidateSet('x64', 'Win32')]
+    [string]$Platform = 'x64',
+    [string]$BuildDir = 'tests\driver_test\build',
+    [string]$CacheDir = '',
+    [string]$GTestSourceDir = '',
+    [ValidateSet('msvc', 'clang-cl')]
+    [string]$Compiler = 'msvc',
+    [switch]$VerifyStaticCrt,
+    [switch]$SkipSmokeCheck,
+    [switch]$WarningsAsErrors,
+    [string[]]$CMakeExtraArgs = @()
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path -Path $PSScriptRoot -ChildPath 'build_helper.ps1')
+. (Join-Path -Path $PSScriptRoot -ChildPath 'cmake_test_helper.ps1')
+
+$sourceDir = Join-Path $repoRoot 'tests\driver_test'
+if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'CMakeLists.txt') -PathType Leaf)) {
+    throw "tests/driver_test/CMakeLists.txt not found at $sourceDir"
+}
+
+$deps = Get-DokanTestDependencyPins `
+    -DepsJsonPath (Join-Path $repoRoot 'tests\fstest\deps.json') `
+    -RequiredDependencies @('googletest')
+
+$resolvedBuildDir = if ($PSBoundParameters.ContainsKey('BuildDir')) {
+    Resolve-CallerPath -Path $BuildDir
+} else {
+    Join-Path $repoRoot $BuildDir
+}
+$resolvedCacheDir = if (-not [string]::IsNullOrWhiteSpace($CacheDir)) {
+    Resolve-CallerPath -Path $CacheDir
+} else {
+    ''
+}
+$resolvedGTestSourceDir = if (-not [string]::IsNullOrWhiteSpace($GTestSourceDir)) {
+    Resolve-CallerPath -Path $GTestSourceDir
+} else {
+    ''
+}
+
+$gtestArchiveUrl = ''
+if (-not [string]::IsNullOrWhiteSpace($resolvedCacheDir) -and [string]::IsNullOrWhiteSpace($resolvedGTestSourceDir)) {
+    $gt = $deps['googletest']
+    $gtestCache = Get-CachedDependency `
+        -CacheDirectory $resolvedCacheDir `
+        -Url $gt.Url `
+        -FileName $gt.FileName `
+        -ExpectedSha256 $gt.Sha256
+    $gtestArchiveUrl = $gtestCache.CMakeUrl
+    $hitState = if ($gtestCache.CacheHit) { 'cache hit' } else { 'downloaded' }
+    Write-Output "GoogleTest v$($gt.Version) ($hitState): $($gtestCache.Path)"
+}
+
+$vsInfo = Resolve-VisualStudioInfo
+$cmakeExe = Resolve-WindowsCMake -VsPath $vsInfo.Path
+$vsArch = if ($Platform -eq 'Win32') { 'x86' } else { 'amd64' }
+Write-Output "Using Visual Studio: $($vsInfo.Path) (version $($vsInfo.Version))"
+Write-Output "Using CMake: $cmakeExe"
+
+Invoke-WithVsDevEnvironment -VsPath $vsInfo.Path -Arch $vsArch -Action {
+    $cmakeArgs = @(Get-DokanCMakeGeneratorArgs `
+        -SourceDir $sourceDir `
+        -BuildDir $resolvedBuildDir `
+        -Configuration $Configuration `
+        -Compiler $Compiler `
+        -CMakeExe $cmakeExe `
+        -VsInfo $vsInfo `
+        -Platform $Platform)
+
+    $werrorValue = if ($WarningsAsErrors) { 'ON' } else { 'OFF' }
+    $cmakeArgs += @(
+        '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>',
+        '-Dgtest_force_shared_crt=OFF',
+        '-DBUILD_GMOCK=OFF',
+        '-DINSTALL_GTEST=OFF',
+        "-DDRIVER_TEST_WERROR=$werrorValue"
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($resolvedGTestSourceDir)) {
+        $cmakeArgs += ("-DFSTEST_GTEST_SOURCE_DIR=" + ($resolvedGTestSourceDir -replace '\\', '/'))
+    } elseif (-not [string]::IsNullOrWhiteSpace($gtestArchiveUrl)) {
+        $cmakeArgs += "-DFSTEST_GTEST_URL=$gtestArchiveUrl"
+    }
+
+    if ($CMakeExtraArgs -and $CMakeExtraArgs.Count -gt 0) {
+        $cmakeArgs += $CMakeExtraArgs
+    }
+
+    Write-Output "Configuring tests/driver_test ($Configuration, $Platform, compiler=$Compiler)..."
+    Invoke-DokanExternal { & $cmakeExe @cmakeArgs }
+
+    Write-Output "Building tests/driver_test ($Configuration, $Platform)..."
+    Invoke-DokanExternal { & $cmakeExe --build $resolvedBuildDir --config $Configuration --parallel }
+
+    $driverTestExe = Join-Path $resolvedBuildDir "bin\$Configuration\dokan_driver_test.exe"
+    if (-not (Test-Path -LiteralPath $driverTestExe -PathType Leaf)) {
+        throw "Expected binary not found after build: $driverTestExe"
+    }
+
+    if ($VerifyStaticCrt) {
+        Write-Output "Verifying static CRT & Server 2016 base-OS imports for $driverTestExe..."
+        $verifiedDlls = Test-StaticCrtImports -BinaryPath $driverTestExe
+        Write-Output "Import gate passed. Imported DLLs: $($verifiedDlls -join ', ')"
+    }
+
+    if (-not $SkipSmokeCheck) {
+        $testCount = Test-GTestExecutableSmoke -ExecutablePath $driverTestExe
+        Write-Output "Smoke check passed: $driverTestExe lists $testCount tests."
+    }
+}

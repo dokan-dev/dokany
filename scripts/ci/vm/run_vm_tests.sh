@@ -3,10 +3,10 @@
 # runs one test shard, and collects logs, fstest scorecards and crash dumps.
 #
 # Usage: run_vm_tests.sh <image_dir> <payload_dir> <results_dir> [shard] [simulate]
-#   shard:    all | shard1 | shard2 (validated by run_guest_tests.ps1; default: all)
+#   shard:    all | shard1 | shard2 | driver (validated by run_guest_tests.ps1; default: all)
 #   simulate: none | bugcheck | hang (default: none; crash-capture self-test)
 #
-# <payload_dir> must contain DokanSetup.exe (plus fsx.exe and fstest/dokan_fstest.exe when simulate=none).
+# <payload_dir> must contain DokanSetup.exe (plus fsx.exe, fstest/dokan_fstest.exe, and driver_test/dokan_driver_test.exe when simulate=none).
 #
 # Environment:
 #   GUEST_TEST_TIMEOUT    Seconds before a running shard is declared hung (default: 1800; 300 for bugcheck, 120 for hang).
@@ -83,8 +83,8 @@ validate_payload() {
     exit 1
   fi
   if [[ "$SIMULATE" == "none" ]]; then
-    if [[ ! -f "$PAYLOAD_DIR/fsx.exe" || ! -f "$PAYLOAD_DIR/fstest/dokan_fstest.exe" ]]; then
-      echo "ERROR: payload is incomplete (need DokanSetup.exe, fsx.exe, fstest/dokan_fstest.exe under $PAYLOAD_DIR)." >&2
+    if [[ ! -f "$PAYLOAD_DIR/fsx.exe" || ! -f "$PAYLOAD_DIR/fstest/dokan_fstest.exe" || ! -f "$PAYLOAD_DIR/driver_test/dokan_driver_test.exe" ]]; then
+      echo "ERROR: payload is incomplete (need DokanSetup.exe, fsx.exe, fstest/dokan_fstest.exe, driver_test/dokan_driver_test.exe under $PAYLOAD_DIR)." >&2
       exit 1
     fi
   fi
@@ -281,6 +281,9 @@ stage_guest_files() {
   fi
   if [[ -d "$PAYLOAD_DIR/fstest" ]]; then
     cp -r "$PAYLOAD_DIR/fstest" "$stage/"
+  fi
+  if [[ -d "$PAYLOAD_DIR/driver_test" ]]; then
+    cp -r "$PAYLOAD_DIR/driver_test" "$stage/"
   fi
   cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/"
   cp "$REPO_ROOT/samples/memfs_test.ps1" "$REPO_ROOT/samples/mirror_test.ps1" "$stage/repo/samples/"

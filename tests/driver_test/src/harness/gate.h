@@ -1,0 +1,118 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include "harness/dokan_headers.h"
+#include "fstest/core/handle.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+namespace dokan_driver_test {
+
+// Deterministic callback stall primitive.
+// Callback threads call Enter(), notifying entered_cv_ waiters and blocking
+// until ReleaseAll(), DisarmAndReleaseAll(), or safety_timeout_ms elapses.
+// Hooks should capture CallbackGate by std::shared_ptr so refcounting governs
+// gate lifetime across concurrent callbacks.
+class CallbackGate {
+ public:
+  explicit CallbackGate(DWORD safety_timeout_ms = 30000);
+  ~CallbackGate();
+
+  CallbackGate(const CallbackGate &) = delete;
+  CallbackGate &operator=(const CallbackGate &) = delete;
+
+  static std::shared_ptr<CallbackGate> Create(DWORD safety_timeout_ms = 30000);
+
+  bool valid() const noexcept;
+
+  // Blocks the calling thread while armed and unreleased. Returns true if
+  // released explicitly (or already disarmed), false if safety_timeout_ms hit.
+  bool Enter();
+
+  // Waits until EnteredCount() >= min_count or timeout_ms elapses.
+  bool WaitForEntries(int min_count, DWORD timeout_ms) const;
+
+  // Waits until ActiveCount() == 0 or timeout_ms elapses.
+  bool WaitForDrain(DWORD timeout_ms) const;
+
+  // Releases all currently blocked and subsequent callers until Reset().
+  void ReleaseAll() noexcept;
+
+  // Permanently disarms the gate and releases all waiters (used on teardown).
+  void DisarmAndReleaseAll() noexcept;
+
+  // Re-arms a drained gate for the next iteration. Returns false if waiters
+  // are still active or if the gate was permanently disarmed.
+  bool Reset() noexcept;
+
+  int EnteredCount() const noexcept;
+  int ActiveCount() const noexcept;
+
+ private:
+  mutable SRWLOCK lock_ = SRWLOCK_INIT;
+  mutable CONDITION_VARIABLE entered_cv_ = CONDITION_VARIABLE_INIT;
+  mutable CONDITION_VARIABLE drained_cv_ = CONDITION_VARIABLE_INIT;
+  fstest::core::UniqueHandle release_event_;
+  DWORD safety_timeout_ms_ = 30000;
+  int entered_count_ = 0;
+  int active_count_ = 0;
+  bool released_ = false;
+  bool disarmed_ = false;
+};
+
+// Bounded-join Win32 worker thread wrapper for suites.
+// Owns the callable via std::shared_ptr so if a timed-out teardown abandons a
+// wedged kernel thread, the callable closure remains allocated instead of
+// causing use-after-free. Store mutable outputs inside std::shared_ptr state
+// captured by value whenever a worker may outlive a timeout.
+class ScopedWorker {
+ public:
+  explicit ScopedWorker(DWORD teardown_timeout_ms = 15000) noexcept;
+  ~ScopedWorker();
+
+  ScopedWorker(const ScopedWorker &) = delete;
+  ScopedWorker &operator=(const ScopedWorker &) = delete;
+  ScopedWorker(ScopedWorker &&other) noexcept;
+  ScopedWorker &operator=(ScopedWorker &&other) noexcept;
+
+  bool Start(std::function<void()> fn);
+  bool Join(DWORD timeout_ms) noexcept;
+  bool CancelSyncIo() noexcept;
+
+  bool joinable() const noexcept { return handle_.valid(); }
+  HANDLE native_handle() const noexcept { return handle_.get(); }
+  DWORD last_error() const noexcept { return last_error_; }
+
+ private:
+  static DWORD WINAPI ThreadProc(LPVOID param) noexcept;
+  void Teardown() noexcept;
+
+  fstest::core::UniqueHandle handle_;
+  std::shared_ptr<std::function<void()>> task_;
+  DWORD teardown_timeout_ms_ = 15000;
+  DWORD last_error_ = ERROR_SUCCESS;
+};
+
+}  // namespace dokan_driver_test

@@ -7,6 +7,7 @@
         C:\ci\DokanSetup.exe
         C:\ci\verifier_helpers.ps1
         C:\ci\fstest\dokan_fstest.exe, C:\ci\fstest\baselines\
+        C:\ci\driver_test\dokan_driver_test.exe
         C:\ci\repo\samples\memfs_test.ps1, mirror_test.ps1, fstools\src\fsx\fsx.exe
         C:\ci\repo\scripts\run_ifstest.ps1, ifstest_baseline.ps1, fstest_common.ps1, build_helper.ps1
         C:\ci\repo\tests\ifstest\baselines\*.json
@@ -18,11 +19,12 @@
 
     Shards (minimax-balanced across Server 2016-2025 under Driver Verifier):
         shard1: memfs x86, mirror x64 (drive, dirJunction, netUnc), mirror x86 (drive)
-        shard2: real NTFS --strict gate, memfs x64, mirror x64 (driveRemovable, driveMntMgr, driveRemovableMntMgr), mirror x86 (netUnc)
+        shard2: real NTFS --strict gate, driver_test x64, memfs x64, mirror x64 (driveRemovable, driveMntMgr, driveRemovableMntMgr), mirror x86 (netUnc)
+        driver: driver_test x64 only (for targeted local/manual runs)
         all:    everything above
 #>
 param(
-    [ValidateSet('all', 'shard1', 'shard2')]
+    [ValidateSet('all', 'shard1', 'shard2', 'driver')]
     [string]$Shard = 'all',
     # Crash-capture self-tests: crash or hang the guest after Dokan is loaded under Driver Verifier.
     [switch]$SimulateBugCheck,
@@ -548,6 +550,19 @@ public static class TokenPrivileges {
             if ($LASTEXITCODE -ne 0) {
                 & cmd.exe /d /c "rmdir /s /q \\?\$ntfsRoot"
             }
+        }
+    }
+
+    if ($Shard -in @('all', 'shard2', 'driver')) {
+        $driverTestExe = 'C:\ci\driver_test\dokan_driver_test.exe'
+        if (-not (Test-Path -LiteralPath $driverTestExe -PathType Leaf)) {
+            throw "dokan_driver_test.exe not found at $driverTestExe."
+        }
+        Write-Host '=== Driver kernel-integration suite (dokan_driver_test.exe) ===' -ForegroundColor Cyan
+        Exec-External {
+            & $driverTestExe `
+                "--dokan-dll=$env:DokanLibrary3\dokan3.dll" `
+                "--gtest_output=xml:$resultsDir\driver_test.xml"
         }
     }
 

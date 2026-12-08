@@ -1,0 +1,86 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(dokan_driver_test LANGUAGES CXX)
+
+if(NOT WIN32)
+  message(FATAL_ERROR
+      "dokan_driver_test targets Windows kernel driver APIs and requires WIN32.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(PROJECT_IS_TOP_LEVEL)
+  if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+
+  get_property(_dt_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(NOT _dt_is_multi_config AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build configuration" FORCE)
+  endif()
+
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>")
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>")
+endif()
+
+option(DRIVER_TEST_WERROR "Treat compiler warnings as errors" OFF)
+
+# Reuse Layer 1 helpers (ntfs_helpers) and the single pinned GoogleTest v1.17.0
+# definition from tests/fstest/deps.json without compiling ntfs_suite or CLI.
+set(FSTEST_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(FSTEST_WERROR OFF CACHE BOOL "" FORCE)
+set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../fstest"
+                 "${CMAKE_BINARY_DIR}/_deps/fstest-build"
+                 EXCLUDE_FROM_ALL)
+
+set(DRIVER_TEST_HARNESS_SOURCES
+    src/harness/controllable_fs.cpp
+    src/harness/dokan_loader.cpp
+    src/harness/gate.cpp
+    src/harness/mount_allocator.cpp
+    src/harness/raw_ioctl.cpp
+    src/harness/scoped_mount.cpp
+    src/harness/subprocess_helpers.cpp
+    src/harness/test_config.cpp)
+
+# Drop-in list of regression suites (see README 'Adding Suites').
+set(DRIVER_TEST_SUITE_SOURCES
+    src/suites/smoke_test.cpp)
+
+add_executable(dokan_driver_test
+    src/main.cpp
+    ${DRIVER_TEST_HARNESS_SOURCES}
+    ${DRIVER_TEST_SUITE_SOURCES})
+
+target_include_directories(dokan_driver_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
+target_link_libraries(dokan_driver_test PRIVATE
+    ntfs_helpers
+    GTest::gtest)
+
+# Compiled intentionally without /utf-8 so repository ASCII checks protect
+# non-UTF-8 MSVC builds across Windows DBCS code pages.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
+  target_compile_options(dokan_driver_test PRIVATE
+      /W4 /clang:-Wall /clang:-Wextra)
+  if(DRIVER_TEST_WERROR)
+    target_compile_options(dokan_driver_test PRIVATE /WX)
+  endif()
+elseif(MSVC)
+  target_compile_options(dokan_driver_test PRIVATE
+      /W4 /permissive- /Zc:__cplusplus /MP)
+  if(DRIVER_TEST_WERROR)
+    target_compile_options(dokan_driver_test PRIVATE /WX)
+  endif()
+  target_link_options(dokan_driver_test PRIVATE
+      $<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>)
+endif()

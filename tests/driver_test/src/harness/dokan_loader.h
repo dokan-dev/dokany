@@ -1,0 +1,95 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+
+#include "harness/dokan_headers.h"
+
+#include <string>
+
+namespace dokan_driver_test {
+
+// Dynamically resolved dispatch table for dokan3.dll exports.
+struct DokanApi {
+  using FnInit = VOID(DOKANAPI *)();
+  using FnShutdown = VOID(DOKANAPI *)();
+  using FnCreateFileSystem = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS,
+                                             DOKAN_HANDLE *);
+  using FnIsFileSystemRunning = BOOL(DOKANAPI *)(DOKAN_HANDLE);
+  using FnWaitForFileSystemClosed = DWORD(DOKANAPI *)(DOKAN_HANDLE, DWORD);
+  using FnCloseHandle = VOID(DOKANAPI *)(DOKAN_HANDLE);
+  using FnRemoveMountPoint = BOOL(DOKANAPI *)(LPCWSTR);
+  using FnGetMountPointList = PDOKAN_MOUNT_POINT_INFO(DOKANAPI *)(BOOL, PULONG);
+  using FnReleaseMountPointList = VOID(DOKANAPI *)(PDOKAN_MOUNT_POINT_INFO);
+  using FnResetTimeout = BOOL(DOKANAPI *)(ULONG, PDOKAN_FILE_INFO);
+  using FnVersion = ULONG(DOKANAPI *)();
+  using FnDriverVersion = ULONG(DOKANAPI *)();
+  using FnNtStatusFromWin32 = NTSTATUS(DOKANAPI *)(DWORD);
+
+  HMODULE module = nullptr;
+  std::wstring loaded_path;
+  FnInit Init = nullptr;
+  FnShutdown Shutdown = nullptr;
+  FnCreateFileSystem CreateFileSystem = nullptr;
+  FnIsFileSystemRunning IsFileSystemRunning = nullptr;
+  FnWaitForFileSystemClosed WaitForFileSystemClosed = nullptr;
+  FnCloseHandle CloseHandle = nullptr;
+  FnRemoveMountPoint RemoveMountPoint = nullptr;
+  FnGetMountPointList GetMountPointList = nullptr;
+  FnReleaseMountPointList ReleaseMountPointList = nullptr;
+  FnResetTimeout ResetTimeout = nullptr;
+  FnVersion Version = nullptr;
+  FnDriverVersion DriverVersion = nullptr;
+  FnNtStatusFromWin32 NtStatusFromWin32 = nullptr;
+
+  bool loaded() const noexcept { return module != nullptr; }
+};
+
+// Loads dokan3.dll (explicit override, %DokanLibrary3%\dokan3.dll, or the
+// directory beside the executable) and calls DokanInit()/DokanShutdown() once.
+class DokanRuntime {
+ public:
+  DokanRuntime() = default;
+  ~DokanRuntime();
+
+  DokanRuntime(const DokanRuntime &) = delete;
+  DokanRuntime &operator=(const DokanRuntime &) = delete;
+
+  bool Initialize(const std::wstring &override_path, std::string *error_out);
+  void Shutdown() noexcept;
+  const DokanApi &api() const noexcept { return api_; }
+
+ private:
+  DokanApi api_{};
+  bool initialized_ = false;
+};
+
+// Returns the process-wide initialized DokanApi table (initialized in main()).
+const DokanApi &GetDokanApi() noexcept;
+void SetDokanApi(const DokanApi *api) noexcept;
+
+// Records that at least one ScopedMount timed out during unmount and was left
+// pinned so DokanRuntime::Shutdown() skips DokanShutdown()/FreeLibrary() and
+// avoids waiting indefinitely on wedged instances at process exit.
+void MarkMountAbandoned() noexcept;
+bool HasAbandonedMounts() noexcept;
+
+}  // namespace dokan_driver_test

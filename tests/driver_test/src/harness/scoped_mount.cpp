@@ -1,0 +1,202 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "harness/scoped_mount.h"
+
+#include "harness/dokan_loader.h"
+#include "harness/mount_allocator.h"
+#include "harness/test_config.h"
+#include "fstest/core/path.h"
+#include "fstest/core/status.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdio>
+#include <cwctype>
+#include <memory>
+#include <utility>
+
+namespace dokan_driver_test {
+
+struct ScopedMount::PinnedMountContext {
+  std::shared_ptr<ControllableFs> fs;
+  std::wstring mount_point;
+  DOKAN_OPTIONS options{};
+  DOKAN_OPERATIONS operations{};
+};
+
+ScopedMount::~ScopedMount() {
+  std::string err;
+  if (!Unmount(GetTestConfig().timeout_ms, &err)) {
+    std::fprintf(stderr, "[ScopedMount] teardown failure: %s\n", err.c_str());
+    ADD_FAILURE() << "[ScopedMount] teardown failure: " << err;
+  }
+}
+
+bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
+                        const MountConfig &config, std::string *error_out) {
+  if (instance_ != nullptr) {
+    *error_out = "ScopedMount already holds an active mount.";
+    return false;
+  }
+  const auto &api = GetDokanApi();
+  if (!api.loaded()) {
+    *error_out = "dokan3.dll is not loaded.";
+    return false;
+  }
+
+  std::wstring target = config.explicit_mount_point;
+  MountSlot reserved;
+  if (target.empty()) {
+    const bool ok = (config.kind == MountKind::kJunction)
+                        ? MountSlot::ReserveJunctionDir(&reserved, error_out)
+                        : MountSlot::ReserveDriveLetter(&reserved, error_out);
+    if (!ok) {
+      return false;
+    }
+    target = reserved.mount_point();
+  }
+
+  auto pinned = std::make_unique<PinnedMountContext>();
+  pinned->fs = fs;
+  pinned->mount_point = target;
+  pinned->operations = fs->BuildOperations();
+  pinned->options.Version = DOKAN_VERSION;
+  pinned->options.SingleThread = static_cast<BOOLEAN>(config.single_thread);
+  pinned->options.Options = config.extra_options;
+  if (config.kind == MountKind::kMountManagerDrive) {
+    pinned->options.Options |= DOKAN_OPTION_MOUNT_MANAGER;
+  }
+  pinned->options.GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&pinned->fs));
+  pinned->options.MountPoint = pinned->mount_point.c_str();
+  pinned->options.Timeout = config.timeout_ms;
+  pinned->options.AllocationUnitSize = config.allocation_unit_size;
+  pinned->options.SectorSize = config.sector_size;
+
+  DOKAN_HANDLE handle = nullptr;
+  const int rc =
+      api.CreateFileSystem(&pinned->options, &pinned->operations, &handle);
+  if (rc != DOKAN_SUCCESS || handle == nullptr) {
+    *error_out = "DokanCreateFileSystem failed for '" +
+                 fstest::core::WideToUtf8(target) + "' with status " +
+                 std::to_string(rc);
+    return false;
+  }
+
+  slot_ = std::move(reserved);
+  mount_point_ = std::move(target);
+  fs_ = std::move(fs);
+  instance_ = handle;
+  pinned_context_ = pinned.release();
+
+  const DWORD wait_ms = GetTestConfig().timeout_ms;
+  if (!fs_->WaitForMounted(wait_ms)) {
+    std::string unmount_err;
+    Unmount(wait_ms, &unmount_err);
+    *error_out = "Timed out waiting for Mounted callback on '" +
+                 fstest::core::WideToUtf8(mount_point_) + "'";
+    if (!unmount_err.empty()) {
+      *error_out += " (unmount: " + unmount_err + ")";
+    }
+    return false;
+  }
+  const std::wstring assigned = fs_->MountedPoint();
+  if (!assigned.empty()) {
+    mount_point_ = assigned;
+  }
+  return true;
+}
+
+bool ScopedMount::Unmount(DWORD timeout_ms, std::string *error_out) {
+  if (instance_ == nullptr) {
+    slot_.Release();
+    return true;
+  }
+  if (fs_ != nullptr) {
+    fs_->DisarmAndReleaseAllHooks();
+  }
+  const auto &api = GetDokanApi();
+  if (api.IsFileSystemRunning(instance_) != FALSE) {
+    api.RemoveMountPoint(mount_point_.c_str());
+  }
+  const DWORD wait_rc = api.WaitForFileSystemClosed(instance_, timeout_ms);
+  if (wait_rc != WAIT_OBJECT_0) {
+    const std::string active =
+        (fs_ != nullptr) ? fs_->FormatActiveCallbacks() : std::string("n/a");
+    if (error_out != nullptr) {
+      *error_out = "Timed out waiting for unmount of '" +
+                   fstest::core::WideToUtf8(mount_point_) +
+                   "' (wait_rc=" + std::to_string(wait_rc) +
+                   ", active_callbacks=" + active + ")";
+    }
+    // Intentionally keep instance_ and pinned_context_ alive so late kernel
+    // completions cannot dereference torn-down options, operations, or fs state
+    // while subsequent tests proceed on a fresh mount slot.
+    MarkMountAbandoned();
+    instance_ = nullptr;
+    pinned_context_ = nullptr;
+    slot_.Abandon();
+    fs_.reset();
+    return false;
+  }
+
+  api.CloseHandle(instance_);
+  instance_ = nullptr;
+  delete pinned_context_;
+  pinned_context_ = nullptr;
+  fs_.reset();
+  slot_.Release();
+  return true;
+}
+
+std::wstring ScopedMount::Path(std::wstring_view relative) const {
+  return fstest::core::JoinPath(mount_point_, relative);
+}
+
+std::wstring ScopedMount::VolumeDevicePath() const {
+  std::wstring_view mp = mount_point_;
+  if (mp.starts_with(L"\\\\?\\") || mp.starts_with(L"\\\\.\\")) {
+    mp.remove_prefix(4);
+  }
+  while (mp.size() > 2 && mp.back() == L'\\') {
+    mp.remove_suffix(1);
+  }
+  if (mp.size() == 2 && std::iswalpha(mp[0]) != 0 && mp[1] == L':') {
+    return std::wstring(L"\\\\.\\") + mp[0] + L":";
+  }
+  std::wstring device_name;
+  std::string ignored_err;
+  if (FindActiveMountPoint(mount_point_, &device_name, &ignored_err) &&
+      !device_name.empty()) {
+    if (device_name.starts_with(L"\\Device\\") ||
+        device_name.starts_with(L"\\??\\")) {
+      return L"\\\\?\\GLOBALROOT" + device_name;
+    }
+    if (device_name.starts_with(L"\\")) {
+      return L"\\\\?\\GLOBALROOT\\Device" + device_name;
+    }
+    return L"\\\\?\\GLOBALROOT\\Device\\" + device_name;
+  }
+  return {};
+}
+
+}  // namespace dokan_driver_test

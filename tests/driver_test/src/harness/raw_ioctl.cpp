@@ -1,0 +1,444 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "harness/raw_ioctl.h"
+
+#include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
+#include "fstest/core/status.h"
+#include "sys/public.h"
+
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
+namespace dokan_driver_test {
+namespace {
+
+std::wstring KernelDeviceToNtPath(std::wstring_view kernel_name) {
+  if (kernel_name.starts_with(L"\\Device\\") ||
+      kernel_name.starts_with(L"\\??\\")) {
+    return std::wstring(kernel_name);
+  }
+  if (kernel_name.starts_with(L"\\")) {
+    return std::wstring(L"\\Device") + std::wstring(kernel_name);
+  }
+  return std::wstring(L"\\Device\\") + std::wstring(kernel_name);
+}
+
+std::wstring ExtractFixedWide(const wchar_t *buf, size_t max_chars) {
+  size_t len = 0;
+  while (len < max_chars && buf[len] != L'\0') {
+    ++len;
+  }
+  return std::wstring(buf, len);
+}
+
+constexpr DWORD kCancelDrainTimeoutMs = 5000;
+
+bool CancelSingleAndDrain(HANDLE handle, LPOVERLAPPED target,
+                          HANDLE event_handle) noexcept {
+  ::CancelIoEx(handle, target);
+  return ::WaitForSingleObject(event_handle, kCancelDrainTimeoutMs) ==
+         WAIT_OBJECT_0;
+}
+
+struct AsyncFsctlState {
+  fstest::core::UniqueHandle event;
+  fstest::nt::IoStatusBlock iosb{};
+  std::vector<uint8_t> in_copy;
+  std::vector<uint8_t> out_copy;
+};
+
+struct AsyncIoctlState {
+  fstest::core::UniqueHandle event;
+  OVERLAPPED ov{};
+  std::vector<uint8_t> in_copy;
+  std::vector<uint8_t> out_copy;
+};
+
+}  // namespace
+
+fstest::core::Win32Result<fstest::core::UniqueHandle> OpenGlobalControlDevice(
+    ACCESS_MASK desired_access) {
+  fstest::core::Win32Result<fstest::core::UniqueHandle> result;
+  HANDLE raw = ::CreateFileW(kDokanGlobalDevicePath, desired_access,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+  if (raw == INVALID_HANDLE_VALUE) {
+    result.error = ::GetLastError();
+    return result;
+  }
+  result.value.emplace(raw);
+  return result;
+}
+
+fstest::core::NtResult<fstest::core::UniqueHandle> OpenNtObject(
+    std::wstring_view nt_path, ACCESS_MASK desired_access, ULONG share_access,
+    ULONG create_options) {
+  fstest::core::NtResult<fstest::core::UniqueHandle> result;
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtCreateFile == nullptr) {
+    result.status = STATUS_PROCEDURE_NOT_FOUND;
+    return result;
+  }
+  std::wstring storage(nt_path);
+  if (storage.size() > fstest::nt::kMaxUnicodeStringChars) {
+    result.status = STATUS_NAME_TOO_LONG;
+    return result;
+  }
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(storage.data(), storage.size());
+  fstest::nt::ObjectAttributes oa =
+      fstest::nt::MakeObjectAttributes(&us, fstest::nt::kObjCaseInsensitive);
+  fstest::nt::IoStatusBlock iosb{};
+  HANDLE raw = nullptr;
+  result.status = ntdll.NtCreateFile(&raw, desired_access, &oa, &iosb, nullptr,
+                                     FILE_ATTRIBUTE_NORMAL, share_access,
+                                     FILE_OPEN, create_options, nullptr, 0);
+  result.information = iosb.information;
+  if (fstest::nt::NtSuccess(result.status)) {
+    result.value.emplace(raw);
+  }
+  return result;
+}
+
+FsctlOutcome SendFsctlBounded(HANDLE handle, ULONG fsctl_code,
+                              const void *in_buffer, ULONG in_size,
+                              void *out_buffer, ULONG out_size,
+                              DWORD timeout_ms) {
+  FsctlOutcome outcome;
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtFsControlFile == nullptr) {
+    outcome.status = STATUS_PROCEDURE_NOT_FOUND;
+    return outcome;
+  }
+  auto state = std::make_unique<AsyncFsctlState>();
+  state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  if (!state->event.valid()) {
+    outcome.status = STATUS_INSUFFICIENT_RESOURCES;
+    return outcome;
+  }
+  void *in_ptr = nullptr;
+  if (in_buffer != nullptr && in_size > 0) {
+    state->in_copy.resize(in_size);
+    std::memcpy(state->in_copy.data(), in_buffer, in_size);
+    in_ptr = state->in_copy.data();
+  }
+  void *out_ptr = nullptr;
+  if (out_buffer != nullptr && out_size > 0) {
+    state->out_copy.resize(out_size, 0);
+    out_ptr = state->out_copy.data();
+  }
+  const NTSTATUS st = ntdll.NtFsControlFile(
+      handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
+      fsctl_code, in_ptr, in_size, out_ptr, out_size);
+  if (st == STATUS_PENDING) {
+    const DWORD wait_rc = ::WaitForSingleObject(state->event.get(), timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+      if (!CancelSingleAndDrain(handle,
+                                reinterpret_cast<LPOVERLAPPED>(&state->iosb),
+                                state->event.get())) {
+        std::fprintf(stderr,
+                     "[raw_ioctl] FSCTL 0x%08lX did not drain within %lu ms; "
+                     "abandoning async state to avoid late-completion UAF.\n",
+                     fsctl_code, kCancelDrainTimeoutMs);
+        static_cast<void>(state.release());
+      }
+      outcome.timed_out = true;
+      outcome.status = STATUS_IO_TIMEOUT;
+      return outcome;
+    }
+    outcome.status = state->iosb.status;
+    outcome.information = state->iosb.information;
+  } else {
+    outcome.status = st;
+    outcome.information = state->iosb.information;
+  }
+  if (out_ptr != nullptr) {
+    std::memcpy(out_buffer, out_ptr, out_size);
+  }
+  return outcome;
+}
+
+IoctlOutcome SendIoctlBounded(HANDLE handle, ULONG ioctl_code,
+                              const void *in_buffer, DWORD in_size,
+                              void *out_buffer, DWORD out_size,
+                              DWORD timeout_ms) {
+  IoctlOutcome outcome;
+  auto state = std::make_unique<AsyncIoctlState>();
+  state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  if (!state->event.valid()) {
+    outcome.win32_error = ::GetLastError();
+    return outcome;
+  }
+  void *in_ptr = nullptr;
+  if (in_buffer != nullptr && in_size > 0) {
+    state->in_copy.resize(in_size);
+    std::memcpy(state->in_copy.data(), in_buffer, in_size);
+    in_ptr = state->in_copy.data();
+  }
+  void *out_ptr = nullptr;
+  if (out_buffer != nullptr && out_size > 0) {
+    state->out_copy.resize(out_size, 0);
+    out_ptr = state->out_copy.data();
+  }
+  state->ov.hEvent = state->event.get();
+  DWORD returned = 0;
+  const BOOL ok = ::DeviceIoControl(handle, ioctl_code, in_ptr, in_size,
+                                    out_ptr, out_size, &returned, &state->ov);
+  if (ok != FALSE) {
+    outcome.succeeded = true;
+    outcome.bytes_returned = returned;
+    if (out_ptr != nullptr) {
+      std::memcpy(out_buffer, out_ptr, out_size);
+    }
+    return outcome;
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_IO_PENDING) {
+    outcome.win32_error = err;
+    if (out_ptr != nullptr) {
+      std::memcpy(out_buffer, out_ptr, out_size);
+    }
+    return outcome;
+  }
+  if (::WaitForSingleObject(state->event.get(), timeout_ms) != WAIT_OBJECT_0) {
+    if (!CancelSingleAndDrain(handle, &state->ov, state->event.get())) {
+      std::fprintf(stderr,
+                   "[raw_ioctl] IOCTL 0x%08lX did not drain within %lu ms; "
+                   "abandoning async state to avoid late-completion UAF.\n",
+                   ioctl_code, kCancelDrainTimeoutMs);
+      static_cast<void>(state.release());
+    }
+    outcome.timed_out = true;
+    outcome.win32_error = ERROR_TIMEOUT;
+    return outcome;
+  }
+  if (::GetOverlappedResult(handle, &state->ov, &returned, /*bWait=*/FALSE) !=
+      FALSE) {
+    outcome.succeeded = true;
+    outcome.bytes_returned = returned;
+  } else {
+    outcome.win32_error = ::GetLastError();
+  }
+  if (out_ptr != nullptr) {
+    std::memcpy(out_buffer, out_ptr, out_size);
+  }
+  return outcome;
+}
+
+bool QueryDriverVersionRaw(ULONG *version_out, DWORD timeout_ms,
+                           std::string *error_out) {
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES);
+  if (!global.ok()) {
+    *error_out = "Failed to open Dokan global device: " +
+                 fstest::core::FormatWin32Error(global.error);
+    return false;
+  }
+  ULONG version = 0;
+  const FsctlOutcome res =
+      SendFsctlBounded(global.value->get(), FSCTL_GET_VERSION, nullptr, 0,
+                       &version, sizeof(version), timeout_ms);
+  if (!res.ok()) {
+    *error_out =
+        "FSCTL_GET_VERSION failed: " + fstest::core::FormatNtStatus(res.status);
+    return false;
+  }
+  *version_out = version;
+  return true;
+}
+
+bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
+                           VolumeMetricsSnapshot *metrics_out, DWORD timeout_ms,
+                           std::string *error_out) {
+  const std::wstring nt_path = KernelDeviceToNtPath(kernel_device_name);
+  auto handle = OpenNtObject(nt_path, FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!handle.ok()) {
+    *error_out = "Failed to open disk device '" +
+                 fstest::core::WideToUtf8(nt_path) +
+                 "': " + fstest::core::FormatNtStatus(handle.status);
+    return false;
+  }
+  VOLUME_METRICS raw{};
+  const FsctlOutcome res =
+      SendFsctlBounded(handle.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr,
+                       0, &raw, sizeof(raw), timeout_ms);
+  if (!res.ok()) {
+    *error_out = "FSCTL_GET_VOLUME_METRICS failed: " +
+                 fstest::core::FormatNtStatus(res.status);
+    return false;
+  }
+  metrics_out->normal_gc_cycles = raw.NormalFcbGarbageCollectionCycles;
+  metrics_out->normal_gc_passes = raw.NormalFcbGarbageCollectionPasses;
+  metrics_out->forced_gc_passes = raw.ForcedFcbGarbageCollectionPasses;
+  metrics_out->fcb_allocations = raw.FcbAllocations;
+  metrics_out->fcb_deletions = raw.FcbDeletions;
+  metrics_out->fcb_gc_cancellations = raw.FcbGarbageCollectionCancellations;
+  metrics_out->large_irp_canceled = raw.LargeIRPRegistrationCanceled;
+  return true;
+}
+
+FsctlOutcome ReleaseMountByNameRaw(HANDLE global_handle,
+                                   std::wstring_view mount_point,
+                                   DWORD timeout_ms) {
+  const size_t max_chars =
+      ((std::numeric_limits<USHORT>::max)() - sizeof(WCHAR)) / sizeof(WCHAR);
+  if (mount_point.size() > max_chars) {
+    FsctlOutcome outcome;
+    outcome.status = STATUS_NAME_TOO_LONG;
+    return outcome;
+  }
+  const ULONG byte_len = static_cast<ULONG>(mount_point.size() * sizeof(WCHAR));
+  const size_t total_size =
+      FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) + byte_len +
+      sizeof(WCHAR);
+  std::vector<uint8_t> buf(total_size, 0);
+  auto *header =
+      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(buf.data());
+  header->Length = static_cast<USHORT>(byte_len);
+  header->MaximumLength = static_cast<USHORT>(byte_len + sizeof(WCHAR));
+  if (byte_len > 0) {
+    std::memcpy(header->Buffer, mount_point.data(), byte_len);
+  }
+  return SendFsctlBounded(global_handle, FSCTL_EVENT_RELEASE, buf.data(),
+                          static_cast<ULONG>(buf.size()), nullptr, 0,
+                          timeout_ms);
+}
+
+RawDriverSession::~RawDriverSession() { Release(15000); }
+
+bool RawDriverSession::Start(std::wstring_view mount_point, ULONG event_flags,
+                             ULONG gc_interval_ms, DWORD timeout_ms,
+                             std::string *error_out) {
+  Release(timeout_ms);
+  if (mount_point.size() >= std::extent_v<decltype(EVENT_START::MountPoint)>) {
+    *error_out = "Mount point exceeds EVENT_START::MountPoint capacity.";
+    return false;
+  }
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  if (!global.ok()) {
+    *error_out = "Failed to open Dokan global device: " +
+                 fstest::core::FormatWin32Error(global.error);
+    return false;
+  }
+  std::vector<uint8_t> start_storage(sizeof(EVENT_START), 0);
+  auto *start = reinterpret_cast<PEVENT_START>(start_storage.data());
+  start->UserVersion = DOKAN_DRIVER_VERSION;
+  start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+  start->Flags = event_flags;
+  start->FcbGarbageCollectionIntervalMs = gc_interval_ms;
+  if (!mount_point.empty()) {
+    std::wmemcpy(start->MountPoint, mount_point.data(), mount_point.size());
+  }
+
+  EVENT_DRIVER_INFO driver_info{};
+  const FsctlOutcome res = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_START, start, sizeof(EVENT_START),
+      &driver_info, sizeof(driver_info), timeout_ms);
+  if (!res.ok()) {
+    *error_out =
+        "FSCTL_EVENT_START failed: " + fstest::core::FormatNtStatus(res.status);
+    return false;
+  }
+  if (driver_info.Status != DOKAN_MOUNTED) {
+    *error_out = "FSCTL_EVENT_START returned driver status " +
+                 std::to_string(driver_info.Status) +
+                 " (flags=" + std::to_string(driver_info.Flags) + ")";
+    return false;
+  }
+  mount_point_ = std::wstring(mount_point);
+  info_.driver_version = driver_info.DriverVersion;
+  info_.status = driver_info.Status;
+  info_.flags = driver_info.Flags;
+  info_.device_number = driver_info.DeviceNumber;
+  info_.mount_id = driver_info.MountId;
+  info_.device_name = ExtractFixedWide(driver_info.DeviceName,
+                                       std::size(driver_info.DeviceName));
+  info_.actual_drive_letter = driver_info.ActualDriveLetter;
+  active_ = true;
+  return true;
+}
+
+bool RawDriverSession::OpenDiskDevice(std::string *error_out) {
+  if (!active_ || info_.device_name.empty()) {
+    *error_out = "RawDriverSession is not active.";
+    return false;
+  }
+  const std::wstring nt_path = KernelDeviceToNtPath(info_.device_name);
+  auto opened = OpenNtObject(nt_path, GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!opened.ok()) {
+    *error_out = "Failed to open raw disk device '" +
+                 fstest::core::WideToUtf8(nt_path) +
+                 "': " + fstest::core::FormatNtStatus(opened.status);
+    return false;
+  }
+  disk_handle_ = std::move(*opened.value);
+  return true;
+}
+
+bool RawDriverSession::Release(DWORD timeout_ms) {
+  if (!active_) {
+    disk_handle_.reset();
+    return true;
+  }
+  bool released = false;
+  if (disk_handle_.valid()) {
+    const FsctlOutcome res =
+        SendFsctlBounded(disk_handle_.get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                         nullptr, 0, timeout_ms);
+    released = res.ok();
+    disk_handle_.reset();
+  }
+  if (!released && !info_.device_name.empty()) {
+    const std::wstring nt_path = KernelDeviceToNtPath(info_.device_name);
+    auto opened = OpenNtObject(nt_path, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (opened.ok()) {
+      const FsctlOutcome res =
+          SendFsctlBounded(opened.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                           nullptr, 0, timeout_ms);
+      released = res.ok();
+    }
+  }
+  if (!released && !mount_point_.empty()) {
+    auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+    if (global.ok()) {
+      const FsctlOutcome res =
+          ReleaseMountByNameRaw(global.value->get(), mount_point_, timeout_ms);
+      released = res.ok();
+    }
+  }
+  active_ = false;
+  info_ = RawMountInfo{};
+  mount_point_.clear();
+  return released;
+}
+
+}  // namespace dokan_driver_test

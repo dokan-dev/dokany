@@ -142,6 +142,13 @@ cache_pages = json.dumps({
          'created_at': '2026-11-28T15:00:00Z', 'last_accessed_at': '2026-11-28T15:00:00Z', 'size_in_bytes': 50},
         {'id': 42, 'ref': 'refs/heads/master', 'key': 'fstest-tools-bin-ccc',
          'created_at': '2026-11-27T15:00:00Z', 'last_accessed_at': '2026-11-27T15:00:00Z', 'size_in_bytes': 50},
+        # driver-test-bin keeps newest 2 (48, 49) and prunes stale 3rd (490)
+        {'id': 48, 'ref': 'refs/heads/master', 'key': 'driver-test-bin-aaa',
+         'created_at': '2026-11-29T15:00:00Z', 'last_accessed_at': '2026-11-29T15:00:00Z', 'size_in_bytes': 40},
+        {'id': 49, 'ref': 'refs/heads/master', 'key': 'driver-test-bin-bbb',
+         'created_at': '2026-11-28T15:00:00Z', 'last_accessed_at': '2026-11-28T15:00:00Z', 'size_in_bytes': 40},
+        {'id': 490, 'ref': 'refs/heads/master', 'key': 'driver-test-bin-ccc',
+         'created_at': '2026-11-27T15:00:00Z', 'last_accessed_at': '2026-11-27T15:00:00Z', 'size_in_bytes': 40},
         # msys2 keeps newest 2 (43, 44) across concurrent runner image versions and prunes stale 3rd (47)
         {'id': 43, 'ref': 'refs/heads/master', 'key': 'msys2-toolchains-2026-w48-20261129.326.1',
          'created_at': '2026-11-29T15:30:00Z', 'last_accessed_at': '2026-11-29T15:30:00Z', 'size_in_bytes': 215},
@@ -175,7 +182,7 @@ prune_out = subprocess.check_output(
     input=cache_pages.encode('utf-8'),
 ).decode('utf-8').splitlines()
 pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
-assert pruned_ids == ['11', '31', '42', '46', '47'], f'Unexpected pruned cache IDs: {pruned_ids}'
+assert pruned_ids == ['11', '31', '42', '46', '47', '490'], f'Unexpected pruned cache IDs: {pruned_ids}'
 
 m_pr_refs = re.search(
     r"read -r -d '' pr_cache_refs_jq_filter <<'PR_CACHE_JQ' \|\| true\n(.*?)\n[ \t]*PR_CACHE_JQ(?:\r?\n|\Z)",
@@ -281,7 +288,11 @@ foreach ($psFile in @(
     'scripts/ci/vm/run_guest_tests.ps1',
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
     'scripts/ci/build_and_package.ps1',
+    'scripts/ci/build_test_tools.ps1',
     'scripts/build_and_release.ps1',
+    'scripts/build_driver_test.ps1',
+    'scripts/build_fstest.ps1',
+    'scripts/cmake_test_helper.ps1',
     'scripts/set_assembly_version.ps1',
     'scripts/sonar-build.ps1'
 )) {
@@ -380,6 +391,12 @@ if (-not $shardItems.ContainsKey('all')) { throw 'switch ($Shard) is missing an 
 if (-not $shardItems.ContainsKey($ntfsGateShard)) { throw "ntfs_strict gate shard '$ntfsGateShard' not found in switch (`$Shard)" }
 $shardItems[$ntfsGateShard] += 'ntfs_strict'
 $shardItems['all'] += 'ntfs_strict'
+$driverGateMatch = [regex]::Match($guestText, "if\s*\(\`$Shard\s+-in\s+@\('all',\s*'(shard\d+)',\s*'driver'\)\)")
+if (-not $driverGateMatch.Success) { throw 'Could not find driver_test shard gate condition in run_guest_tests.ps1' }
+$driverGateShard = $driverGateMatch.Groups[1].Value
+if (-not $shardItems.ContainsKey($driverGateShard)) { throw "driver_test gate shard '$driverGateShard' not found in switch (`$Shard)" }
+$shardItems[$driverGateShard] += 'driver_test'
+$shardItems['all'] += 'driver_test'
 $shardKeys = @($shardItems.Keys | Where-Object { $_ -ne 'all' } | Sort-Object)
 if ($shardKeys.Count -lt 1) { throw 'No non-all shards found in switch ($Shard)' }
 $combined = @()
@@ -765,12 +782,13 @@ VM_TEST_DIR="$WORK_DIR/vm-boot-test"
 MOCK_BIN="$VM_TEST_DIR/bin"
 MOCK_IMG="$VM_TEST_DIR/image"
 MOCK_PAY="$VM_TEST_DIR/payload"
-mkdir -p "$MOCK_BIN" "$MOCK_IMG" "$MOCK_PAY/fstest"
+mkdir -p "$MOCK_BIN" "$MOCK_IMG" "$MOCK_PAY/fstest" "$MOCK_PAY/driver_test"
 : > "$MOCK_IMG/base.qcow2"
 : > "$MOCK_IMG/id_ed25519"
 : > "$MOCK_PAY/DokanSetup.exe"
 : > "$MOCK_PAY/fsx.exe"
 : > "$MOCK_PAY/fstest/dokan_fstest.exe"
+: > "$MOCK_PAY/driver_test/dokan_driver_test.exe"
 
 cat <<'STUB' > "$MOCK_BIN/lscpu"
 #!/usr/bin/env bash
@@ -861,6 +879,8 @@ if [[ -n "${MOCK_STATE:-}" ]]; then
   for arg in "$@"; do
     if [[ -d "$arg" && "${arg##*/}" == "repo" ]]; then
       (cd "$arg" && find . -type f | sort) > "$MOCK_STATE/staged_repo_files"
+    elif [[ -d "$arg" && "${arg##*/}" == "driver_test" ]]; then
+      (cd "$arg" && find . -type f | sort) > "$MOCK_STATE/staged_driver_test_files"
     fi
   done
 fi
@@ -909,6 +929,10 @@ for staged in \
     exit 1
   }
 done
+grep -Fxq './dokan_driver_test.exe' "$STATE_3A/staged_driver_test_files" || {
+  echo "FAIL (3a): stage_guest_files did not stage driver_test/dokan_driver_test.exe" >&2
+  exit 1
+}
 grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic' "$STATE_3A/qemu_args" || {
   echo "FAIL (3a): expected non-AMD default QEMU_CPU without hv_time in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
@@ -1118,7 +1142,7 @@ def classify(mode, paths):
     return out
 
 # --mode code (build-and-test.yml)
-assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md']) == 'false'
+assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
 assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
 assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
 assert classify('code', ['CHANGELOG.md']) == 'true'
@@ -1130,11 +1154,13 @@ assert classify('code', ['README.md', 'sys/create.c']) == 'true'
 assert classify('code', ['.github/workflows/build-and-test.yml']) == 'true'
 assert classify('code', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
 assert classify('code', ['scripts/ci/classify_changes.py']) == 'true'
+assert classify('code', ['tests/driver_test/src/main.cpp']) == 'true'
+assert classify('code', ['scripts/cmake_test_helper.ps1']) == 'true'
 assert classify('code', []) == 'true'  # fail-open on empty diff
 
 # --mode sonar (sonarcloud.yml)
 assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
-assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
+assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
 assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
@@ -1168,6 +1194,7 @@ for build_path in (
     'tests/fstest/deps.json',
     'scripts/build_fstest.ps1',
     'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
     'scripts/fstest_common.ps1',
     'scripts/ci/classify_changes.py',
     '.github/workflows/fstest-ntfs.yml',
@@ -1205,6 +1232,7 @@ for fstest_path in (
     'tests/fstest/deps.json',
     'scripts/build_fstest.ps1',
     'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
     'scripts/ci/classify_changes.py',
     '.github/workflows/codeql.yml',
 ):

@@ -1,0 +1,1240 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "harness/controllable_fs.h"
+
+#include <algorithm>
+#include <cstring>
+#include <cwchar>
+#include <limits>
+#include <sstream>
+#include <utility>
+
+namespace dokan_driver_test {
+namespace {
+
+constexpr ULONGLONG kVolumeTotalBytes = 512ull * 1024ull * 1024ull;
+constexpr DWORD kAllocationUnit = 4096;
+constexpr DWORD kVolumeSerial = 0xD0CA3001u;
+constexpr DWORD kMaxComponentLen = 255;
+constexpr DWORD kDefaultFsFlags =
+    FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+
+constexpr const char *kOpNames[] = {
+    "Create",   "Cleanup",      "Close",        "Read",         "Write",
+    "Flush",    "GetFileInfo",  "FindFiles",    "SetBasicInfo", "SetDisp",
+    "MoveFile", "SetEndOfFile", "SetAllocSize",
+};
+static_assert(std::size(kOpNames) == static_cast<size_t>(FsOp::kCount));
+
+class ScopedSrwExclusive {
+ public:
+  explicit ScopedSrwExclusive(SRWLOCK *lock) noexcept : lock_(lock) {
+    ::AcquireSRWLockExclusive(lock_);
+  }
+  ~ScopedSrwExclusive() { ::ReleaseSRWLockExclusive(lock_); }
+  ScopedSrwExclusive(const ScopedSrwExclusive &) = delete;
+  ScopedSrwExclusive &operator=(const ScopedSrwExclusive &) = delete;
+
+ private:
+  SRWLOCK *lock_;
+};
+
+class ScopedSrwShared {
+ public:
+  explicit ScopedSrwShared(SRWLOCK *lock) noexcept : lock_(lock) {
+    ::AcquireSRWLockShared(lock_);
+  }
+  ~ScopedSrwShared() { ::ReleaseSRWLockShared(lock_); }
+  ScopedSrwShared(const ScopedSrwShared &) = delete;
+  ScopedSrwShared &operator=(const ScopedSrwShared &) = delete;
+
+ private:
+  SRWLOCK *lock_;
+};
+
+class ScopedActiveCounter {
+ public:
+  explicit ScopedActiveCounter(std::atomic<int> *counter) noexcept
+      : counter_(counter) {
+    counter_->fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~ScopedActiveCounter() { counter_->fetch_sub(1, std::memory_order_acq_rel); }
+  ScopedActiveCounter(const ScopedActiveCounter &) = delete;
+  ScopedActiveCounter &operator=(const ScopedActiveCounter &) = delete;
+
+ private:
+  std::atomic<int> *counter_;
+};
+
+std::wstring NormalizeDisplayPath(std::wstring_view raw) {
+  std::wstring out;
+  out.reserve(raw.size() + 1);
+  if (raw.empty() || (raw.front() != L'\\' && raw.front() != L'/')) {
+    out.push_back(L'\\');
+  }
+  for (wchar_t ch : raw) {
+    const wchar_t slash = (ch == L'/') ? L'\\' : ch;
+    if (slash == L'\\' && !out.empty() && out.back() == L'\\') {
+      continue;
+    }
+    out.push_back(slash);
+  }
+  while (out.size() > 1 && out.back() == L'\\') {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool NonNegativeToSize(LONGLONG value, size_t *out) noexcept {
+  if (value < 0) {
+    return false;
+  }
+  const uint64_t uval = static_cast<uint64_t>(value);
+  if (uval > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+    return false;
+  }
+  *out = static_cast<size_t>(uval);
+  return true;
+}
+
+LONGLONG RoundUpAlloc(size_t size) noexcept {
+  if (size == 0) {
+    return 0;
+  }
+  const uint64_t unit = kAllocationUnit;
+  const uint64_t cap = std::min<uint64_t>(
+      (std::numeric_limits<size_t>::max)(),
+      static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()));
+  const uint64_t usize = static_cast<uint64_t>(size);
+  if (usize > cap - (unit - 1)) {
+    return static_cast<LONGLONG>((cap / unit) * unit);
+  }
+  return static_cast<LONGLONG>(((usize + unit - 1) / unit) * unit);
+}
+
+void ApplyTimestamp(LARGE_INTEGER *dst, LARGE_INTEGER value) noexcept {
+  if (value.QuadPart > 0) {
+    *dst = value;
+  }
+}
+
+void CopyWideStringTrunc(LPWSTR dst, DWORD dst_chars, std::wstring_view src) {
+  if (dst == nullptr || dst_chars == 0) {
+    return;
+  }
+  const size_t copy_len =
+      std::min(src.size(), static_cast<size_t>(dst_chars - 1));
+  if (copy_len > 0) {
+    std::wmemcpy(dst, src.data(), copy_len);
+  }
+  dst[copy_len] = L'\0';
+}
+
+}  // namespace
+
+std::shared_ptr<ControllableFs> ControllableFs::Create(
+    std::wstring volume_label) {
+  return std::shared_ptr<ControllableFs>(
+      new ControllableFs(std::move(volume_label)));
+}
+
+ControllableFs::ControllableFs(std::wstring volume_label)
+    : volume_label_(std::move(volume_label)),
+      mounted_event_(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr)) {
+  const LARGE_INTEGER now = CurrentFileTime();
+  Node root;
+  root.id = next_node_id_++;
+  root.file_index = root.id;
+  root.is_directory = true;
+  root.attributes = FILE_ATTRIBUTE_DIRECTORY;
+  root.creation_time = now;
+  root.last_access_time = now;
+  root.last_write_time = now;
+  root.change_time = now;
+  root.display_path = L"\\";
+  root.context_refs = 1;
+  nodes_.emplace(root.id, std::move(root));
+  path_index_.emplace(L"\\", 1);
+}
+
+DOKAN_OPERATIONS ControllableFs::BuildOperations() noexcept {
+  DOKAN_OPERATIONS ops{};
+  ops.ZwCreateFile = &ThunkCreate;
+  ops.Cleanup = &ThunkCleanup;
+  ops.CloseFile = &ThunkClose;
+  ops.ReadFile = &ThunkRead;
+  ops.WriteFile = &ThunkWrite;
+  ops.FlushFileBuffers = &ThunkFlush;
+  ops.GetFileInformation = &ThunkGetFileInfo;
+  ops.FindFiles = &ThunkFindFiles;
+  ops.SetFileBasicInformation = &ThunkSetBasicInfo;
+  ops.SetFileDisposition = &ThunkSetDisposition;
+  ops.MoveFile = &ThunkMoveFile;
+  ops.SetEndOfFile = &ThunkSetEndOfFile;
+  ops.SetAllocationSize = &ThunkSetAllocationSize;
+  ops.GetDiskFreeSpace = &ThunkGetDiskFreeSpace;
+  ops.GetVolumeInformation = &ThunkGetVolumeInfo;
+  ops.Mounted = &ThunkMounted;
+  ops.Unmounted = &ThunkUnmounted;
+  return ops;
+}
+
+std::wstring ControllableFs::NormalizeKey(std::wstring_view path) {
+  const std::wstring display = NormalizeDisplayPath(path);
+  const int len = static_cast<int>(display.size());
+  const int needed =
+      ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, display.data(),
+                      len, nullptr, 0, nullptr, nullptr, 0);
+  if (needed <= 0) {
+    return display;
+  }
+  std::wstring upper(static_cast<size_t>(needed), L'\0');
+  ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, display.data(), len,
+                  upper.data(), needed, nullptr, nullptr, 0);
+  return upper;
+}
+
+void ControllableFs::SeedDirectory(std::wstring_view path) {
+  const std::wstring display = NormalizeDisplayPath(path);
+  const std::wstring key = NormalizeKey(display);
+  if (key == L"\\") {
+    return;
+  }
+  ScopedSrwExclusive guard(&data_lock_);
+  if (path_index_.contains(key)) {
+    return;
+  }
+  const LARGE_INTEGER now = CurrentFileTime();
+  Node node;
+  node.id = next_node_id_++;
+  node.file_index = node.id;
+  node.is_directory = true;
+  node.attributes = FILE_ATTRIBUTE_DIRECTORY;
+  node.creation_time = now;
+  node.last_access_time = now;
+  node.last_write_time = now;
+  node.change_time = now;
+  node.display_path = display;
+  const uint64_t id = node.id;
+  nodes_.emplace(id, std::move(node));
+  path_index_.emplace(key, id);
+}
+
+void ControllableFs::SeedFile(std::wstring_view path,
+                              std::vector<uint8_t> data) {
+  const std::wstring display = NormalizeDisplayPath(path);
+  const std::wstring key = NormalizeKey(display);
+  if (key == L"\\") {
+    return;
+  }
+  ScopedSrwExclusive guard(&data_lock_);
+  const auto existing = path_index_.find(key);
+  const LARGE_INTEGER now = CurrentFileTime();
+  if (existing != path_index_.end()) {
+    Node &node = nodes_.at(existing->second);
+    node.allocation_size = RoundUpAlloc(data.size());
+    node.data = std::move(data);
+    node.last_write_time = now;
+    node.change_time = now;
+    return;
+  }
+  Node node;
+  node.id = next_node_id_++;
+  node.file_index = node.id;
+  node.is_directory = false;
+  node.attributes = FILE_ATTRIBUTE_ARCHIVE;
+  node.creation_time = now;
+  node.last_access_time = now;
+  node.last_write_time = now;
+  node.change_time = now;
+  node.allocation_size = RoundUpAlloc(data.size());
+  node.display_path = display;
+  node.data = std::move(data);
+  const uint64_t id = node.id;
+  nodes_.emplace(id, std::move(node));
+  path_index_.emplace(key, id);
+}
+
+bool ControllableFs::ReadNodeBytes(std::wstring_view path,
+                                   std::vector<uint8_t> *out) const {
+  const std::wstring key = NormalizeKey(path);
+  ScopedSrwShared guard(&data_lock_);
+  const auto it = path_index_.find(key);
+  if (it == path_index_.end()) {
+    return false;
+  }
+  const auto node_it = nodes_.find(it->second);
+  if (node_it == nodes_.end() || node_it->second.is_directory) {
+    return false;
+  }
+  *out = node_it->second.data;
+  return true;
+}
+
+void ControllableFs::TrackGate(const std::shared_ptr<CallbackGate> &gate) {
+  if (!gate) {
+    return;
+  }
+  ScopedSrwExclusive guard(&hook_lock_);
+  if (hooks_disarmed_) {
+    gate->DisarmAndReleaseAll();
+    return;
+  }
+  tracked_gates_.push_back(gate);
+}
+
+void ControllableFs::SetHook(FsOp op, OpHook hook) {
+  ScopedSrwExclusive guard(&hook_lock_);
+  if (hooks_disarmed_) {
+    return;
+  }
+  hooks_[static_cast<size_t>(op)] = std::move(hook);
+}
+
+void ControllableFs::ClearHooks() {
+  std::vector<std::shared_ptr<CallbackGate>> gates_to_release;
+  {
+    ScopedSrwExclusive guard(&hook_lock_);
+    for (auto &hook : hooks_) {
+      hook = nullptr;
+    }
+    for (const auto &weak_gate : tracked_gates_) {
+      if (auto gate = weak_gate.lock()) {
+        gates_to_release.push_back(std::move(gate));
+      }
+    }
+    tracked_gates_.clear();
+  }
+  for (const auto &gate : gates_to_release) {
+    gate->ReleaseAll();
+  }
+}
+
+void ControllableFs::DisarmAndReleaseAllHooks() {
+  std::vector<std::shared_ptr<CallbackGate>> gates_to_release;
+  {
+    ScopedSrwExclusive guard(&hook_lock_);
+    hooks_disarmed_ = true;
+    for (auto &hook : hooks_) {
+      hook = nullptr;
+    }
+    for (const auto &weak_gate : tracked_gates_) {
+      if (auto gate = weak_gate.lock()) {
+        gates_to_release.push_back(std::move(gate));
+      }
+    }
+    tracked_gates_.clear();
+  }
+  for (const auto &gate : gates_to_release) {
+    gate->DisarmAndReleaseAll();
+  }
+}
+
+int ControllableFs::ActiveCallbacks(FsOp op) const noexcept {
+  return active_ops_[static_cast<size_t>(op)].load(std::memory_order_acquire);
+}
+
+std::string ControllableFs::FormatActiveCallbacks() const {
+  std::ostringstream out;
+  bool first = true;
+  for (size_t i = 0; i < static_cast<size_t>(FsOp::kCount); ++i) {
+    const int count = active_ops_[i].load(std::memory_order_acquire);
+    if (count > 0) {
+      if (!first) {
+        out << ", ";
+      }
+      out << kOpNames[i] << "=" << count;
+      first = false;
+    }
+  }
+  return first ? std::string("none") : out.str();
+}
+
+std::vector<CleanupRecord> ControllableFs::SnapshotCleanupRecords() const {
+  ScopedSrwShared guard(&data_lock_);
+  return cleanup_records_;
+}
+
+void ControllableFs::ClearCleanupRecords() {
+  ScopedSrwExclusive guard(&data_lock_);
+  cleanup_records_.clear();
+}
+
+bool ControllableFs::WaitForMounted(DWORD timeout_ms) const {
+  if (!mounted_event_.valid()) {
+    return false;
+  }
+  return ::WaitForSingleObject(mounted_event_.get(), timeout_ms) ==
+         WAIT_OBJECT_0;
+}
+
+std::wstring ControllableFs::MountedPoint() const {
+  ScopedSrwShared guard(&data_lock_);
+  return mounted_point_;
+}
+
+ControllableFs *ControllableFs::FromInfo(PDOKAN_FILE_INFO info) noexcept {
+  if (info == nullptr || info->DokanOptions == nullptr ||
+      info->DokanOptions->GlobalContext == 0) {
+    return nullptr;
+  }
+  auto *holder = reinterpret_cast<std::shared_ptr<ControllableFs> *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  return holder->get();
+}
+
+LARGE_INTEGER ControllableFs::CurrentFileTime() noexcept {
+  FILETIME ft{};
+  ::GetSystemTimeAsFileTime(&ft);
+  LARGE_INTEGER li{};
+  li.LowPart = ft.dwLowDateTime;
+  li.HighPart = static_cast<LONG>(ft.dwHighDateTime);
+  return li;
+}
+
+std::wstring ControllableFs::ParentKey(std::wstring_view normalized_key) {
+  if (normalized_key.size() <= 1) {
+    return L"\\";
+  }
+  const size_t slash = normalized_key.find_last_of(L'\\');
+  if (slash == std::wstring_view::npos || slash == 0) {
+    return L"\\";
+  }
+  return std::wstring(normalized_key.substr(0, slash));
+}
+
+std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
+  const size_t slash = display_path.find_last_of(L'\\');
+  if (slash == std::wstring_view::npos) {
+    return std::wstring(display_path);
+  }
+  return std::wstring(display_path.substr(slash + 1));
+}
+
+bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
+                             NTSTATUS *status_out) {
+  OpHook hook;
+  {
+    ScopedSrwShared guard(&hook_lock_);
+    if (!hooks_disarmed_) {
+      hook = hooks_[static_cast<size_t>(op)];
+    }
+  }
+  if (!hook) {
+    return false;
+  }
+  OpContext ctx;
+  ctx.op = op;
+  ctx.normalized_path =
+      NormalizeKey(raw_path != nullptr ? std::wstring_view(raw_path) : L"");
+  ctx.file_info = info;
+  return hook(ctx, status_out);
+}
+
+void ControllableFs::ReleaseNodeRefLocked(uint64_t node_id) {
+  const auto it = nodes_.find(node_id);
+  if (it == nodes_.end()) {
+    return;
+  }
+  if (it->second.context_refs > 0) {
+    --it->second.context_refs;
+  }
+  if (it->second.unlinked && it->second.context_refs == 0 && node_id != 1) {
+    nodes_.erase(it);
+  }
+}
+
+bool ControllableFs::DirectoryHasChildrenLocked(
+    std::wstring_view dir_key) const {
+  const std::wstring prefix =
+      (dir_key == L"\\") ? L"\\" : (std::wstring(dir_key) + L"\\");
+  for (const auto &entry : path_index_) {
+    if (entry.first.size() > prefix.size() && entry.first.starts_with(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ControllableFs::RelocateDescendantsLocked(std::wstring_view old_key,
+                                               std::wstring_view old_display,
+                                               std::wstring_view new_display) {
+  const std::wstring old_prefix = std::wstring(old_key) + L"\\";
+  std::vector<std::pair<std::wstring, uint64_t>> moved;
+  for (const auto &entry : path_index_) {
+    if (entry.first.starts_with(old_prefix)) {
+      moved.push_back(entry);
+    }
+  }
+  for (const auto &entry : moved) {
+    path_index_.erase(entry.first);
+  }
+  for (const auto &entry : moved) {
+    Node &child = nodes_.at(entry.second);
+    const std::wstring suffix = child.display_path.substr(old_display.size());
+    child.display_path = std::wstring(new_display) + suffix;
+    path_index_[NormalizeKey(child.display_path)] = child.id;
+  }
+}
+
+ControllableFs::Node *ControllableFs::ResolveNodeLocked(LPCWSTR raw_path,
+                                                        PDOKAN_FILE_INFO info) {
+  if (info != nullptr && info->Context != 0) {
+    const auto it = nodes_.find(info->Context);
+    return (it != nodes_.end()) ? &it->second : nullptr;
+  }
+  if (raw_path == nullptr) {
+    return nullptr;
+  }
+  const auto path_it = path_index_.find(NormalizeKey(raw_path));
+  if (path_it == path_index_.end()) {
+    return nullptr;
+  }
+  const auto node_it = nodes_.find(path_it->second);
+  return (node_it != nodes_.end()) ? &node_it->second : nullptr;
+}
+
+NTSTATUS ControllableFs::OpenExistingNodeLocked(
+    Node *node, ULONG file_attributes, ULONG create_disposition, bool want_dir,
+    bool want_non_dir, PDOKAN_FILE_INFO info) {
+  if (want_dir && !node->is_directory) {
+    return STATUS_NOT_A_DIRECTORY;
+  }
+  if (want_non_dir && node->is_directory) {
+    return STATUS_FILE_IS_A_DIRECTORY;
+  }
+  if (create_disposition == FILE_CREATE) {
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  if (node->is_directory) {
+    info->IsDirectory = TRUE;
+  } else if (create_disposition == FILE_SUPERSEDE ||
+             create_disposition == FILE_OVERWRITE ||
+             create_disposition == FILE_OVERWRITE_IF) {
+    node->data.clear();
+    node->allocation_size = 0;
+    const LARGE_INTEGER now = CurrentFileTime();
+    node->last_write_time = now;
+    node->change_time = now;
+    const ULONG clean_attrs = file_attributes & ~FILE_ATTRIBUTE_DIRECTORY;
+    if (clean_attrs != 0) {
+      node->attributes = (create_disposition == FILE_SUPERSEDE)
+                             ? clean_attrs
+                             : (node->attributes | clean_attrs);
+    }
+  }
+  ++node->open_handles;
+  ++node->context_refs;
+  info->Context = node->id;
+  const bool report_collision = (create_disposition == FILE_OPEN_IF ||
+                                 create_disposition == FILE_OVERWRITE_IF ||
+                                 create_disposition == FILE_SUPERSEDE);
+  return report_collision ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::CreateNewNodeLocked(
+    const std::wstring &display, const std::wstring &key, ULONG file_attributes,
+    ULONG create_disposition, bool want_dir, PDOKAN_FILE_INFO info) {
+  if (create_disposition == FILE_OPEN || create_disposition == FILE_OVERWRITE) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  const auto parent_it = path_index_.find(ParentKey(key));
+  if (parent_it == path_index_.end() ||
+      !nodes_.at(parent_it->second).is_directory) {
+    return STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  const LARGE_INTEGER now = CurrentFileTime();
+  Node node;
+  node.id = next_node_id_++;
+  node.file_index = node.id;
+  node.is_directory = want_dir;
+  if (want_dir) {
+    node.attributes = file_attributes | FILE_ATTRIBUTE_DIRECTORY;
+  } else {
+    node.attributes =
+        (file_attributes != 0) ? file_attributes : FILE_ATTRIBUTE_ARCHIVE;
+  }
+  node.creation_time = now;
+  node.last_access_time = now;
+  node.last_write_time = now;
+  node.change_time = now;
+  node.display_path = display;
+  node.open_handles = 1;
+  node.context_refs = 1;
+  const uint64_t id = node.id;
+  nodes_.emplace(id, std::move(node));
+  path_index_.emplace(key, id);
+  info->IsDirectory = static_cast<UCHAR>(want_dir);
+  info->Context = id;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleCreate(
+    LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
+    ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
+    ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(security_context);
+  UNREFERENCED_PARAMETER(desired_access);
+  UNREFERENCED_PARAMETER(share_access);
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCreate)]);
+
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kCreate, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  const std::wstring display =
+      NormalizeDisplayPath(file_name != nullptr ? file_name : L"");
+  const std::wstring key = NormalizeKey(display);
+  const bool want_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
+  const bool want_non_dir = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
+
+  ScopedSrwExclusive guard(&data_lock_);
+  const auto existing = path_index_.find(key);
+  if (existing != path_index_.end()) {
+    return OpenExistingNodeLocked(&nodes_.at(existing->second), file_attributes,
+                                  create_disposition, want_dir, want_non_dir,
+                                  info);
+  }
+  return CreateNewNodeLocked(display, key, file_attributes, create_disposition,
+                             want_dir, info);
+}
+
+void ControllableFs::HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCleanup)]);
+
+  NTSTATUS ignored = STATUS_SUCCESS;
+  RunHook(FsOp::kCleanup, file_name, info, &ignored);
+
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return;
+  }
+  if (node->open_handles > 0) {
+    --node->open_handles;
+  }
+  const bool delete_pending = info->DeletePending != FALSE;
+  CleanupRecord record;
+  record.node_id = node->id;
+  record.path = (file_name != nullptr) ? file_name : node->display_path;
+  record.delete_pending = delete_pending;
+  record.remaining_open_handles = node->open_handles;
+  cleanup_records_.push_back(std::move(record));
+
+  if (delete_pending && node->id != 1) {
+    if (!node->unlinked) {
+      const std::wstring key = NormalizeKey(node->display_path);
+      const auto it = path_index_.find(key);
+      if (it != path_index_.end() && it->second == node->id) {
+        path_index_.erase(it);
+      }
+      node->unlinked = true;
+    }
+  }
+}
+
+void ControllableFs::HandleClose(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kClose)]);
+
+  NTSTATUS ignored = STATUS_SUCCESS;
+  RunHook(FsOp::kClose, file_name, info, &ignored);
+
+  if (info == nullptr || info->Context == 0) {
+    return;
+  }
+  const uint64_t node_id = info->Context;
+  info->Context = 0;
+  ScopedSrwExclusive guard(&data_lock_);
+  ReleaseNodeRefLocked(node_id);
+}
+
+NTSTATUS ControllableFs::HandleRead(LPCWSTR file_name, LPVOID buffer,
+                                    DWORD buffer_length, LPDWORD read_length,
+                                    LONGLONG offset, PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kRead)]);
+  *read_length = 0;
+
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kRead, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  if (offset < 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ScopedSrwShared guard(&data_lock_);
+  const Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (node->is_directory) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  size_t start = 0;
+  if (!NonNegativeToSize(offset, &start)) {
+    return STATUS_END_OF_FILE;
+  }
+  if (start >= node->data.size()) {
+    return STATUS_END_OF_FILE;
+  }
+  const size_t available = node->data.size() - start;
+  const size_t to_copy =
+      std::min(available, static_cast<size_t>(buffer_length));
+  if (to_copy > 0) {
+    std::memcpy(buffer, node->data.data() + start, to_copy);
+  }
+  *read_length = static_cast<DWORD>(to_copy);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
+                                     DWORD bytes_to_write,
+                                     LPDWORD bytes_written, LONGLONG offset,
+                                     PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kWrite)]);
+  *bytes_written = 0;
+
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kWrite, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (node->is_directory) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+
+  const bool paging = info->PagingIo != FALSE;
+  const bool append = info->WriteToEndOfFile != FALSE;
+  const size_t current_size = node->data.size();
+  size_t start = current_size;
+  if (!append && !NonNegativeToSize(offset, &start)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (bytes_to_write > (std::numeric_limits<size_t>::max)() - start) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  size_t to_write = bytes_to_write;
+  if (paging) {
+    // Paging I/O must not extend logical EndOfFile.
+    if (start >= current_size) {
+      return STATUS_SUCCESS;
+    }
+    to_write = std::min(to_write, current_size - start);
+  } else if (start + to_write > current_size) {
+    node->data.resize(start + to_write, 0);
+    const LONGLONG min_alloc = RoundUpAlloc(node->data.size());
+    if (node->allocation_size < min_alloc) {
+      node->allocation_size = min_alloc;
+    }
+  }
+
+  if (to_write > 0) {
+    std::memcpy(node->data.data() + start, buffer, to_write);
+  }
+  if (!paging) {
+    const LARGE_INTEGER now = CurrentFileTime();
+    node->last_write_time = now;
+    node->change_time = now;
+  }
+  *bytes_written = static_cast<DWORD>(to_write);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleFlush(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kFlush)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kFlush, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleGetFileInfo(LPCWSTR file_name,
+                                           PDOKAN_FILE_INFORMATION buffer,
+                                           PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kGetFileInfo)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kGetFileInfo, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  ScopedSrwShared guard(&data_lock_);
+  const Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  buffer->FileAttributes = node->attributes;
+  buffer->NumberOfLinks = node->unlinked ? 0u : 1u;
+  buffer->CreationTime = node->creation_time;
+  buffer->LastAccessTime = node->last_access_time;
+  buffer->LastWriteTime = node->last_write_time;
+  buffer->ChangeTime = node->change_time;
+  buffer->EndOfFile.QuadPart = static_cast<LONGLONG>(node->data.size());
+  buffer->AllocationSize.QuadPart =
+      node->is_directory ? 0 : node->allocation_size;
+  buffer->FileIndex = node->file_index;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
+                                         PFillFindData fill_find_data,
+                                         ULONG find_flags,
+                                         PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(find_flags);
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kFindFiles)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kFindFiles, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  struct SnapshotEntry {
+    DOKAN_FIND_DATA data{};
+    std::wstring name;
+  };
+  std::vector<SnapshotEntry> entries;
+  {
+    ScopedSrwShared guard(&data_lock_);
+    const Node *dir = ResolveNodeLocked(file_name, info);
+    if (dir == nullptr) {
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (!dir->is_directory) {
+      return STATUS_NOT_A_DIRECTORY;
+    }
+    const std::wstring dir_key = NormalizeKey(dir->display_path);
+    for (const auto &entry : path_index_) {
+      if (entry.first == dir_key || ParentKey(entry.first) != dir_key) {
+        continue;
+      }
+      const Node &child = nodes_.at(entry.second);
+      SnapshotEntry item;
+      item.name = LeafName(child.display_path);
+      item.data.FileAttributes = child.attributes;
+      item.data.CreationTime = child.creation_time;
+      item.data.LastAccessTime = child.last_access_time;
+      item.data.LastWriteTime = child.last_write_time;
+      item.data.ChangeTime = child.change_time;
+      item.data.EndOfFile.QuadPart = static_cast<LONGLONG>(child.data.size());
+      item.data.AllocationSize.QuadPart =
+          child.is_directory ? 0 : child.allocation_size;
+      item.data.FileIndex = child.file_index;
+      entries.push_back(std::move(item));
+    }
+  }
+  for (auto &item : entries) {
+    item.data.FileName = item.name.c_str();
+    if (fill_find_data(&item.data, info) != 0) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleSetBasicInfo(
+    LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
+    PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kSetBasicInfo)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kSetBasicInfo, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  ApplyTimestamp(&node->creation_time, basic_info->CreationTime);
+  ApplyTimestamp(&node->last_access_time, basic_info->LastAccessTime);
+  ApplyTimestamp(&node->last_write_time, basic_info->LastWriteTime);
+  ApplyTimestamp(&node->change_time, basic_info->ChangeTime);
+  if (basic_info->FileAttributes != 0) {
+    node->attributes = basic_info->FileAttributes;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleSetDisposition(LPCWSTR file_name,
+                                              ULONG disposition_flags,
+                                              PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kSetDisposition)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kSetDisposition, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (node->id == 1) {
+    return STATUS_CANNOT_DELETE;
+  }
+  const bool want_delete = (disposition_flags & FILE_DISPOSITION_DELETE) != 0;
+  if (want_delete && node->is_directory && !node->unlinked &&
+      DirectoryHasChildrenLocked(NormalizeKey(node->display_path))) {
+    return STATUS_DIRECTORY_NOT_EMPTY;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
+                                        LPCWSTR new_file_name,
+                                        ULONG rename_flags,
+                                        PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kMoveFile)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kMoveFile, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  if (new_file_name == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const std::wstring new_display = NormalizeDisplayPath(new_file_name);
+  const std::wstring new_key = NormalizeKey(new_display);
+  const bool replace = (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
+  const bool posix = (rename_flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
+
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *src = ResolveNodeLocked(file_name, info);
+  if (src == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  const std::wstring old_display = src->display_path;
+  const std::wstring old_key = NormalizeKey(old_display);
+  if (!src->unlinked && old_key == new_key) {
+    src->display_path = new_display;
+    return STATUS_SUCCESS;
+  }
+
+  const auto parent_it = path_index_.find(ParentKey(new_key));
+  if (parent_it == path_index_.end() ||
+      !nodes_.at(parent_it->second).is_directory) {
+    return STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+
+  const auto dst_it = path_index_.find(new_key);
+  if (dst_it != path_index_.end() && dst_it->second != src->id) {
+    Node &dst = nodes_.at(dst_it->second);
+    if (!replace) {
+      return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (dst.is_directory || src->is_directory) {
+      return STATUS_ACCESS_DENIED;
+    }
+    if (dst.open_handles > 0 && !posix) {
+      return STATUS_ACCESS_DENIED;
+    }
+    const uint64_t displaced_id = dst.id;
+    dst.unlinked = true;
+    path_index_.erase(dst_it);
+    if (dst.context_refs == 0) {
+      nodes_.erase(displaced_id);
+    }
+  }
+
+  if (!src->unlinked) {
+    const auto src_path_it = path_index_.find(old_key);
+    if (src_path_it != path_index_.end() && src_path_it->second == src->id) {
+      path_index_.erase(src_path_it);
+    }
+  }
+  const bool was_directory = src->is_directory;
+  const bool was_unlinked = src->unlinked;
+  src->display_path = new_display;
+  src->unlinked = false;
+  src->change_time = CurrentFileTime();
+  path_index_[new_key] = src->id;
+  if (was_directory && !was_unlinked) {
+    RelocateDescendantsLocked(old_key, old_display, new_display);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleSetEndOfFile(LPCWSTR file_name,
+                                            LONGLONG byte_offset,
+                                            PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kSetEndOfFile)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kSetEndOfFile, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  if (byte_offset < 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (node->is_directory) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  size_t new_size = 0;
+  if (!NonNegativeToSize(byte_offset, &new_size)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  node->data.resize(new_size, 0);
+  node->allocation_size = RoundUpAlloc(node->data.size());
+  const LARGE_INTEGER now = CurrentFileTime();
+  node->last_write_time = now;
+  node->change_time = now;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
+                                                 LONGLONG alloc_size,
+                                                 PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kSetAllocationSize)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kSetAllocationSize, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  if (alloc_size < 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ScopedSrwExclusive guard(&data_lock_);
+  Node *node = ResolveNodeLocked(file_name, info);
+  if (node == nullptr) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (node->is_directory) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  size_t new_alloc = 0;
+  if (!NonNegativeToSize(alloc_size, &new_alloc)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  node->allocation_size = RoundUpAlloc(new_alloc);
+  if (static_cast<LONGLONG>(node->data.size()) > node->allocation_size) {
+    node->data.resize(static_cast<size_t>(node->allocation_size));
+  }
+  node->change_time = CurrentFileTime();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleGetDiskFreeSpace(PULONGLONG free_bytes,
+                                                PULONGLONG total_bytes,
+                                                PULONGLONG total_free_bytes,
+                                                PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(info);
+  *total_bytes = kVolumeTotalBytes;
+  *free_bytes = kVolumeTotalBytes / 2;
+  *total_free_bytes = kVolumeTotalBytes / 2;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleGetVolumeInfo(
+    LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
+    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
+    PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(info);
+  ScopedSrwShared guard(&data_lock_);
+  CopyWideStringTrunc(volume_name, volume_name_size, volume_label_);
+  *volume_serial = kVolumeSerial;
+  *max_component = kMaxComponentLen;
+  *fs_flags = kDefaultFsFlags;
+  CopyWideStringTrunc(fs_name, fs_name_size, L"NTFS");
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleMounted(LPCWSTR mount_point,
+                                       PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(info);
+  {
+    ScopedSrwExclusive guard(&data_lock_);
+    mounted_point_ = (mount_point != nullptr) ? mount_point : L"";
+  }
+  if (mounted_event_.valid()) {
+    ::SetEvent(mounted_event_.get());
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ControllableFs::HandleUnmounted(PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(info);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkCreate(
+    LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
+    ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
+    ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleCreate(file_name, security_context, desired_access,
+                                  file_attributes, share_access,
+                                  create_disposition, create_options, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+void DOKAN_CALLBACK ControllableFs::ThunkCleanup(LPCWSTR file_name,
+                                                 PDOKAN_FILE_INFO info) {
+  if (ControllableFs *self = FromInfo(info); self != nullptr) {
+    self->HandleCleanup(file_name, info);
+  }
+}
+
+void DOKAN_CALLBACK ControllableFs::ThunkClose(LPCWSTR file_name,
+                                               PDOKAN_FILE_INFO info) {
+  if (ControllableFs *self = FromInfo(info); self != nullptr) {
+    self->HandleClose(file_name, info);
+  }
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkRead(
+    LPCWSTR file_name, LPVOID buffer, DWORD buffer_length, LPDWORD read_length,
+    LONGLONG offset, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleRead(file_name, buffer, buffer_length,
+                                              read_length, offset, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkWrite(
+    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
+    LPDWORD bytes_written, LONGLONG offset, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleWrite(file_name, buffer, bytes_to_write,
+                                 bytes_written, offset, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkFlush(LPCWSTR file_name,
+                                                   PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleFlush(file_name, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileInfo(
+    LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleGetFileInfo(file_name, buffer, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
+                               ULONG find_flags, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleFindFiles(file_name, fill_find_data,
+                                                   find_flags, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetBasicInfo(
+    LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
+    PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleSetBasicInfo(file_name, basic_info, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetDisposition(
+    LPCWSTR file_name, ULONG disposition_flags, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleSetDisposition(file_name, disposition_flags, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkMoveFile(LPCWSTR file_name,
+                                                      LPCWSTR new_file_name,
+                                                      ULONG rename_flags,
+                                                      PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleMoveFile(file_name, new_file_name,
+                                                  rename_flags, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetEndOfFile(
+    LPCWSTR file_name, LONGLONG byte_offset, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleSetEndOfFile(file_name, byte_offset, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
+    LPCWSTR file_name, LONGLONG alloc_size, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleSetAllocationSize(file_name, alloc_size, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetDiskFreeSpace(
+    PULONGLONG free_bytes, PULONGLONG total_bytes, PULONGLONG total_free_bytes,
+    PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleGetDiskFreeSpace(free_bytes, total_bytes,
+                                            total_free_bytes, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetVolumeInfo(
+    LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
+    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
+    PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleGetVolumeInfo(volume_name, volume_name_size,
+                                         volume_serial, max_component, fs_flags,
+                                         fs_name, fs_name_size, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkMounted(LPCWSTR mount_point,
+                                                     PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleMounted(mount_point, info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnmounted(PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr) ? self->HandleUnmounted(info)
+                           : STATUS_DEVICE_REMOVED;
+}
+
+}  // namespace dokan_driver_test
