@@ -152,6 +152,8 @@ bool ParseFlagValue(std::string_view arg, TestConfig *config,
                        error_out) ||
          ParseWideFlag(arg, "--unprivileged-password-env=",
                        &config->unprivileged_password_env, error_out) ||
+         ParseIntFlag(arg, "--rename-iters=", 1, 10000, &config->rename_iters,
+                      error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--baseline=", &config->baseline_path,
                                error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--target=", &config->target, error_out) ||

@@ -62,6 +62,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE` authorization checks.
 - `--unprivileged-password-env=<var>`: environment variable holding the
   password for `--unprivileged-user` (never passed directly on argv).
+- `--rename-iters=<N>`: iterations for `PagingAndFcbLockSuite`'s rename-replace
+  FCB lifetime stress loop (default `50`).
 - `--baseline=<path>`: path to a `schema_version: 1` JSON baseline manifest
   (such as `tests/driver_test/baselines/dokan_driver.json`).
 - `--target=<name>`: target profile inside `--baseline` (auto-selects the sole
@@ -103,8 +105,6 @@ modes self-register via `ScopedHelperRegistration`. Planned follow-up areas
 that fit directly onto the existing harness seams include:
 
 - Pull-queue teardown and alertable worker cancellation (`RawDriverSession`).
-- Handle-based I/O racing against concurrent rename (`ControllableFs` keys open
-  handles by opaque node ID rather than path).
 - Wire-ABI framing validation, keepalive-handle teardown, and Win32 (`-Platform
   Win32`) WoW64 helper checks (`RawDriverSession` + `ChildHelperProcess`).
 - Direct-MDL data-path reply validation (`RawDriverSession` custom
