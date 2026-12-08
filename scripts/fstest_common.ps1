@@ -871,9 +871,10 @@ function Invoke-DokanFsTestVhdxVolumeRoot {
 
     # Volume-root-only tests skip under a subdirectory root, so run them against
     # the root of a throwaway NTFS VHDX: 6 MountRoot*, DotDotTraversalClamps-
-    # AtVolumeRoot, and 3 CrossVolumeMove* (temp dir lives on another volume).
-    $gtestFilter = '*MountRoot*:*DotDotTraversalClampsAtVolumeRoot*:*CrossVolumeMove*'
-    $minPassed = 10
+    # AtVolumeRoot, 3 CrossVolumeMove* (temp dir lives on another volume), and
+    # FileFsLabelInfoValidationAndRoundTrip.
+    $gtestFilter = '*MountRoot*:*DotDotTraversalClampsAtVolumeRoot*:*CrossVolumeMove*:InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip'
+    $minPassed = 11
 
     if ([string]::IsNullOrWhiteSpace($TempDir)) {
         $TempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }

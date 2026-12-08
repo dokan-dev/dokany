@@ -183,6 +183,14 @@
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
         },
+        "InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip": {
+          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c:352-365) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
+          "gap": "GAP-31"
+        },
+        "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
+          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c:178-190) returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, sys/volume.c:299-313 rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
+          "gap": "GAP-31"
+        },
         "InfoQueriesTest.GetVolumeInformationNtfsFeatureFlags": {
           "reason": "memfs does not advertise full NTFS volume capability flags (sparse, reparse, hard links, EAs)",
           "gap": "GAP-28"
@@ -447,6 +455,10 @@
           "gap": "GAP-21"
         },
         "RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending": {
+          "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
+          "gap": "GAP-21"
+        },
+        "RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates": {
           "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
         },

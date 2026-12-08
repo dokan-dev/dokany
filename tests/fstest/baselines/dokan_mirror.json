@@ -194,6 +194,14 @@
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
         },
+        "InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip": {
+          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c:352-365) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
+          "gap": "GAP-31"
+        },
+        "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
+          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c:178-190) returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, sys/volume.c:299-313 rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
+          "gap": "GAP-31"
+        },
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats": {
           "reason": "GetFinalPathNameByHandleW requires Mount Manager registration (/o)",
           "gap": "GAP-13"
@@ -465,6 +473,10 @@
           "reason": "Dokan ignores FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx",
           "gap": "GAP-21"
         },
+        "RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates": {
+          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open target (returns STATUS_ACCESS_DENIED)",
+          "gap": "GAP-21"
+        },
         "RenameMoveTest.PosixRenameReplacesDataMappedTarget": {
           "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open data-mapped target",
           "gap": "GAP-21"
@@ -675,6 +687,10 @@
           "gap": "GAP-03"
         },
         "RenameMoveTest.RenameSameNameNoOp": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "RenameMoveTest.RenameSubtreeWithDirtyCachedAndUnmappedSections": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },

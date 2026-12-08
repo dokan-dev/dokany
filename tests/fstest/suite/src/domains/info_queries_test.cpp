@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ios>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +51,118 @@ static_assert(offsetof(FileFsControlInfo, file_system_control_flags) == 40);
 // FILE_FS_CONTROL_INFORMATION (FILE_VC_QUOTA_TRACK through
 // FILE_VC_QUOTAS_REBUILDING).
 constexpr ULONG kFileVcValidMask = 0x000003FFUL;
+
+core::NtResult<std::wstring> QueryVolumeLabelString(HANDLE handle) {
+  core::NtResult<std::wstring> result{};
+  const auto &ntdll = core::Ntdll();
+  if (ntdll.NtQueryVolumeInformationFile == nullptr) {
+    result.status = STATUS_PROCEDURE_NOT_FOUND;
+    return result;
+  }
+  std::vector<uint64_t> words(128, 0ULL);
+  nt::IoStatusBlock iosb{};
+  result.status = ntdll.NtQueryVolumeInformationFile(
+      handle, &iosb, words.data(),
+      static_cast<ULONG>(words.size() * sizeof(uint64_t)),
+      nt::FsInfoClass::FileFsVolumeInformation);
+  result.information = iosb.information;
+  if (!nt::NtSuccess(result.status)) {
+    return result;
+  }
+  const auto *info =
+      reinterpret_cast<const nt::FileFsVolumeInfo *>(words.data());
+  const size_t max_bytes = words.size() * sizeof(uint64_t) -
+                           offsetof(nt::FileFsVolumeInfo, volume_label);
+  const size_t label_bytes =
+      std::min<size_t>(info->volume_label_length, max_bytes);
+  result.value.emplace(info->volume_label, label_bytes / sizeof(wchar_t));
+  return result;
+}
+
+NTSTATUS SetVolumeLabelRaw(HANDLE handle, ULONG declared_length,
+                           const void *payload, size_t payload_bytes,
+                           ULONG total_input_length) {
+  const auto &ntdll = core::Ntdll();
+  if (ntdll.NtSetVolumeInformationFile == nullptr) {
+    return STATUS_PROCEDURE_NOT_FOUND;
+  }
+  const size_t alloc_bytes = std::max<size_t>(
+      std::max<size_t>(
+          total_input_length,
+          offsetof(nt::FileFsLabelInfo, volume_label) + payload_bytes),
+      sizeof(uint64_t));
+  std::vector<uint64_t> words(
+      (alloc_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0ULL);
+  auto *bytes = reinterpret_cast<uint8_t *>(words.data());
+  std::memcpy(bytes, &declared_length, sizeof(declared_length));
+  if (payload != nullptr && payload_bytes > 0) {
+    std::memcpy(bytes + offsetof(nt::FileFsLabelInfo, volume_label), payload,
+                payload_bytes);
+  }
+  nt::IoStatusBlock iosb{};
+  return ntdll.NtSetVolumeInformationFile(
+      handle, &iosb, words.data(), total_input_length,
+      nt::FsInfoClass::FileFsLabelInformation);
+}
+
+NTSTATUS SetVolumeLabelString(HANDLE handle, std::wstring_view label) {
+  const size_t byte_len = label.size() * sizeof(wchar_t);
+  // The I/O manager enforces a minimum buffer size of
+  // sizeof(FILE_FS_LABEL_INFORMATION) (including the trailing WCHAR[1] slot
+  // and padding) even when VolumeLabelLength is 0 to clear the label.
+  const ULONG total_len = static_cast<ULONG>(
+      std::max<size_t>(sizeof(nt::FileFsLabelInfo),
+                       offsetof(nt::FileFsLabelInfo, volume_label) + byte_len));
+  return SetVolumeLabelRaw(handle, static_cast<ULONG>(byte_len), label.data(),
+                           byte_len, total_len);
+}
+
+core::Win32Result<core::UniqueHandle> OpenVolumeForLabelWrite(
+    const core::NormalizedRoot &root) {
+  std::wstring target = root.extended_root;
+  if (root.kind != core::RootKind::kDriveLetter &&
+      root.kind != core::RootKind::kVolumeGuid) {
+    std::wstring with_slash = root.extended_root;
+    if (!with_slash.empty() && with_slash.back() != L'\\') {
+      with_slash.push_back(L'\\');
+    }
+    wchar_t volume_guid[MAX_PATH] = {};
+    if (::GetVolumeNameForVolumeMountPointW(
+            with_slash.c_str(), volume_guid,
+            static_cast<DWORD>(std::size(volume_guid))) != FALSE) {
+      target = volume_guid;
+    }
+  }
+  while (target.size() > 1 && target.back() == L'\\') {
+    target.pop_back();
+  }
+  // NtSetVolumeInformationFile(FileFsLabelInformation) requires a volume
+  // (UserVolumeOpen / DASD) handle with no trailing backslash (for example,
+  // "\\\\?\\V:" or "\\\\?\\Volume{GUID}"). Non-drive mount-point roots resolve
+  // through GetVolumeNameForVolumeMountPointW above, falling back to the
+  // stripped root when no Mount Manager volume GUID is registered.
+  return core::CreateWin32File(
+      target, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+}
+
+class ScopedVolumeLabelRestore {
+ public:
+  ScopedVolumeLabelRestore(HANDLE handle, std::wstring original)
+      : handle_(handle), original_(std::move(original)) {}
+  ~ScopedVolumeLabelRestore() {
+    if (handle_ != nullptr) {
+      static_cast<void>(SetVolumeLabelString(handle_, original_));
+    }
+  }
+  ScopedVolumeLabelRestore(const ScopedVolumeLabelRestore &) = delete;
+  ScopedVolumeLabelRestore &operator=(const ScopedVolumeLabelRestore &) =
+      delete;
+
+ private:
+  HANDLE handle_ = nullptr;
+  std::wstring original_;
+};
 
 } // namespace
 
@@ -1500,6 +1613,145 @@ TEST_F(InfoQueriesTest, ReadFileUsnDataMatchesFileIdParentAndName) {
   EXPECT_TRUE(core::EqualsIgnoreCase(rec_name, file_name))
       << "USN_RECORD FileName '" << core::WideToUtf8(rec_name) << "' != '"
       << core::WideToUtf8(file_name) << "'";
+}
+
+// Spec: [MS-FSCC] 2.5.5 / NtSetVolumeInformationFile (FileFsLabelInformation)
+// accepts empty, MAXIMUM_VOLUME_LABEL_LENGTH (32 WCHAR), and embedded-NUL
+// counted UTF-16LE labels, while rejecting truncated headers
+// (STATUS_INFO_LENGTH_MISMATCH), lengths exceeding the input buffer
+// (STATUS_INVALID_PARAMETER), and odd byte lengths or overlong labels
+// (STATUS_INVALID_VOLUME_LABEL).
+TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
+  REQUIRE_VOLUME_ROOT();
+  REQUIRE_LOCAL_VOLUME();
+  REQUIRE_ADMIN();
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto root_h = OpenVolumeForLabelWrite(Root());
+  ASSERT_WIN32_OK(root_h);
+
+  auto original = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(original.status);
+  ScopedVolumeLabelRestore restore(root_h.value->get(), *original.value);
+
+  // Empty label (0 bytes).
+  ASSERT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), L""),
+                   STATUS_SUCCESS);
+  auto empty_q = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(empty_q.status);
+  EXPECT_EQ(*empty_q.value, L"");
+
+  // Maximum valid length (MAXIMUM_VOLUME_LABEL_LENGTH = 64 bytes / 32 WCHARs).
+  const std::wstring max_label(nt::kMaximumVolumeLabelLength / sizeof(wchar_t),
+                               L'L');
+  ASSERT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), max_label),
+                   STATUS_SUCCESS);
+  auto max_q = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(max_q.status);
+  EXPECT_EQ(*max_q.value, max_label);
+
+  // Overlong label (33 WCHARs / 66 bytes).
+  const std::wstring overlong_label(
+      nt::kMaximumVolumeLabelLength / sizeof(wchar_t) + 1, L'X');
+  EXPECT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), overlong_label),
+                   STATUS_INVALID_VOLUME_LABEL);
+
+  // Non-WCHAR-aligned (odd) byte length inside a sufficiently sized buffer.
+  const wchar_t sample[] = L"ABCD";
+  EXPECT_NT_STATUS(SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/3,
+                                     sample, sizeof(sample),
+                                     /*total_input_length=*/16),
+                   STATUS_INVALID_VOLUME_LABEL);
+
+  // Declared VolumeLabelLength extending past the end of the input buffer.
+  EXPECT_NT_STATUS(
+      SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/16, sample, 4,
+                        /*total_input_length=*/8),
+      STATUS_INVALID_PARAMETER);
+
+  // Input buffers smaller than sizeof(FILE_FS_LABEL_INFORMATION) (both below
+  // offsetof(..., volume_label) = 4 and between offsetof and sizeof = 8).
+  for (const ULONG truncated_len : {ULONG{2}, ULONG{6}}) {
+    EXPECT_NT_STATUS(
+        SetVolumeLabelRaw(root_h.value->get(),
+                          /*declared_length=*/0, nullptr, 0, truncated_len),
+        STATUS_INFO_LENGTH_MISMATCH)
+        << "truncated_len=" << truncated_len;
+  }
+
+  // Embedded NUL code unit within the counted VolumeLabelLength: NTFS stores
+  // the volume label as a counted UTF-16LE attribute and round-trips it intact.
+  const wchar_t embedded_nul[] = {L'A', L'\0', L'B'};
+  const std::wstring expected_embedded(embedded_nul, std::size(embedded_nul));
+  ASSERT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), expected_embedded),
+                   STATUS_SUCCESS);
+  auto embedded_q = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(embedded_q.status);
+  EXPECT_EQ(*embedded_q.value, expected_embedded);
+}
+
+// Spec: [MS-FSCC] 2.5.9 / [MS-FSA] 2.1.5.13 / NtQueryVolumeInformationFile
+// (FileFsVolumeInformation) returns STATUS_BUFFER_OVERFLOW, reports the full
+// VolumeLabelLength, and fills the caller's remaining buffer bytes (preserving
+// all complete leading UTF-16 code units) when the buffer is at least
+// sizeof(FILE_FS_VOLUME_INFORMATION) bytes and holds only a proper prefix of
+// VolumeLabel.
+TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+
+  core::UniqueHandle root_write_h;
+  std::optional<ScopedVolumeLabelRestore> restore;
+  auto full_label_res = QueryVolumeLabelString(dir_h.value->get());
+  ASSERT_NT_SUCCESS(full_label_res.status);
+  std::wstring full_label = *full_label_res.value;
+  if (full_label.size() < 4) {
+    if (!IsVolumeRoot() || !core::IsLocalKind(Root().kind)) {
+      RecordSkipCategory("volume_root");
+      GTEST_SKIP() << "Volume label has fewer than 4 characters and target is "
+                      "not a local volume root.";
+    }
+    REQUIRE_ADMIN();
+    auto rw = OpenVolumeForLabelWrite(Root());
+    ASSERT_WIN32_OK(rw);
+    root_write_h = std::move(*rw.value);
+    restore.emplace(root_write_h.get(), full_label);
+    full_label = L"FSTEST_VOL";
+    ASSERT_NT_STATUS(SetVolumeLabelString(root_write_h.get(), full_label),
+                     STATUS_SUCCESS);
+  }
+
+  constexpr size_t kHeaderSize = offsetof(nt::FileFsVolumeInfo, volume_label);
+  constexpr size_t kTruncChars = 3;
+  static_assert(kHeaderSize + kTruncChars * sizeof(wchar_t) >=
+                sizeof(nt::FileFsVolumeInfo));
+  const std::wstring expected_prefix = full_label.substr(0, kTruncChars);
+
+  for (const size_t odd_pad : {size_t{0}, size_t{1}}) {
+    const size_t small_size =
+        kHeaderSize + kTruncChars * sizeof(wchar_t) + odd_pad;
+    std::vector<uint64_t> words(
+        (small_size + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0ULL);
+    nt::IoStatusBlock iosb{};
+    const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
+        dir_h.value->get(), &iosb, words.data(), static_cast<ULONG>(small_size),
+        nt::FsInfoClass::FileFsVolumeInformation);
+    ASSERT_NT_STATUS(st, STATUS_BUFFER_OVERFLOW) << "odd_pad=" << odd_pad;
+    EXPECT_EQ(iosb.information, small_size) << "odd_pad=" << odd_pad;
+    const auto *small_info =
+        reinterpret_cast<const nt::FileFsVolumeInfo *>(words.data());
+    EXPECT_EQ(small_info->volume_label_length,
+              full_label.size() * sizeof(wchar_t))
+        << "odd_pad=" << odd_pad;
+    EXPECT_EQ(std::wstring(small_info->volume_label, kTruncChars),
+              expected_prefix)
+        << "odd_pad=" << odd_pad;
+  }
 }
 
 void ForceLink_InfoQueries() {}

@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-30`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-31`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -81,6 +81,7 @@ under `baselines/`.
 | [GAP-27](#gap-27-open-by-file-id-and-ntfs-object-ids) | Open-by-File-ID and NTFS Object IDs | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-30](#gap-30-missing-vcb-lock-on-filerenameinformationex-fcb-rename) | Missing VCB Lock on `FileRenameInformationEx` FCB Rename | `memfs`, `mirror` | Crash / Handle Leak |
+| [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -170,6 +171,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.RenamePreservesFileIndexAndData` (`mirror_unc`)
 - `RenameMoveTest.RenameReadOnlySourceSucceedsAndKeepsReadOnly` (`mirror_unc`)
 - `RenameMoveTest.RenameSameNameNoOp` (`mirror_unc`)
+- `RenameMoveTest.RenameSubtreeWithDirtyCachedAndUnmappedSections`
+  (`mirror_unc`)
 - `RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes` (`mirror_unc`)
 - `RenameMoveTest.RenameUpdatesFileChangeTime` (`mirror_unc`)
 - `RenameMoveTest.RenameWhileOpenWithShareDelete` (`mirror_unc`)
@@ -643,6 +646,8 @@ rename path.
 - `RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget` (`memfs`, `mirror`)
 - `RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending`
   (`memfs`, `mirror`)
+- `RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates`
+  (`memfs`, `mirror`)
 - `RenameMoveTest.PosixRenameReplacesDataMappedTarget` (`memfs`, `mirror`)
 - `StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName`
   (`memfs`, `mirror`)
@@ -987,6 +992,48 @@ set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
 
 - `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress`
   (`memfs`, `mirror`, `skip_crash`)
+
+### GAP-31: Volume Label Validation and `FileFsVolumeInformation` Truncation
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSCC 2.5.5 (`FileFsLabelInformation`)][ms-fscc-fsinfo] and
+[MS-FSCC 2.5.9 (`FileFsVolumeInformation`)][ms-fscc-fsinfo] (verified against
+NTFS on Windows 11 build 26200):
+
+- `NtSetVolumeInformationFile(FileFsLabelInformation)` returns
+  `STATUS_INVALID_VOLUME_LABEL` (`0xC0000086`) for odd (non-`WCHAR`-aligned)
+  `VolumeLabelLength` values and accepts embedded NUL code units within the
+  counted UTF-16LE label.
+- When `NtQueryVolumeInformationFile(FileFsVolumeInformation)` receives a
+  buffer of at least `sizeof(FILE_FS_VOLUME_INFORMATION)` (24 bytes) that is
+  smaller than the full label, it returns `STATUS_BUFFER_OVERFLOW`, reports the
+  full untruncated `VolumeLabelLength`, fills all remaining bytes of the output
+  buffer (preserving the complete leading UTF-16 code units), and sets
+  `IoStatus.Information` to the supplied buffer length.
+
+**Observed Dokan Behavior:**
+- `DokanDispatchSetVolumeInformation` (`sys/volume.c:352-365`) returns
+  `STATUS_INVALID_PARAMETER` instead of `STATUS_INVALID_VOLUME_LABEL` for odd
+  `VolumeLabelLength`, and rejects embedded NUL code units with
+  `STATUS_INVALID_VOLUME_LABEL` (storing `Dcb->VolumeLabel` as a
+  NUL-terminated string).
+- On truncated `FileFsVolumeInformation` queries, before `Dcb->VolumeLabel` is
+  set, `DokanFsVolumeInformation` (`dokan/volume.c:178-190`) silently truncates
+  the volume label, sets `VolumeLabelLength` to the truncated byte count, and
+  returns `STATUS_SUCCESS` instead of `STATUS_BUFFER_OVERFLOW`. Once
+  `Dcb->VolumeLabel` is populated, `DokanCompleteQueryVolumeInformation`
+  (`sys/volume.c:299-313`) returns `STATUS_BUFFER_OVERFLOW` but writes the
+  truncated `VolumeLabelLength` and masks `bytesToCopy` down to an even
+  `sizeof(WCHAR)` multiple, setting `IoStatus.Information` to
+  `OutputBufferLength - 1` when the remaining space is odd.
+
+**Covered Tests:**
+
+- `InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip` (`memfs`, `mirror`)
+- `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
 
 <!-- markdownlint-disable MD013 -->
 

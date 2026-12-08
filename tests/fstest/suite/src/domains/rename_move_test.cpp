@@ -82,6 +82,45 @@ struct RenameEnumStressShared {
   }
 };
 
+// Declared after ScopedThread instances so early ASSERT unwinds signal workers
+// to exit before ~ScopedThread() joins them.
+struct StressStopGuard {
+  std::shared_ptr<RenameEnumStressShared> state;
+  ~StressStopGuard() {
+    if (state != nullptr) {
+      state->stop.store(true, std::memory_order_release);
+      if (state->start_event.valid()) {
+        ::SetEvent(state->start_event.get());
+      }
+    }
+  }
+};
+
+::testing::AssertionResult PosixDeleteFile(const std::wstring &path,
+                                           bool ignore_missing) {
+  auto h = core::CreateWin32File(path, DELETE | SYNCHRONIZE, core::kShareAll,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  if (!h) {
+    if (ignore_missing &&
+        (h.error == ERROR_FILE_NOT_FOUND || h.error == ERROR_PATH_NOT_FOUND)) {
+      return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "open for POSIX delete failed on '" << core::WideToUtf8(path)
+           << "': " << core::FormatWin32Error(h.error);
+  }
+  const auto res = core::SetDispositionEx(
+      h.value->get(),
+      nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
+  if (!nt::NtSuccess(res.status)) {
+    return ::testing::AssertionFailure()
+           << "SetDispositionEx(POSIX delete) failed on '"
+           << core::WideToUtf8(path)
+           << "': " << core::FormatNtStatus(res.status);
+  }
+  return ::testing::AssertionSuccess();
+}
+
 struct RenameWorkerContext {
   std::shared_ptr<RenameEnumStressShared> shared;
   std::wstring path_a;
@@ -178,6 +217,7 @@ struct ConcurrentOpenWorkerContext {
   std::vector<std::wstring> paths;
   int worker_id = 0;
   int max_iterations = 0;
+  bool allow_access_denied = false;
 };
 
 core::Win32Result<NTSTATUS> OpenAndRenameEx(std::wstring_view src_path,
@@ -246,7 +286,11 @@ DWORD WINAPI ConcurrentOpenWorkerProc(LPVOID param) {
       auto h =
           core::CreateWin32File(path, FILE_READ_ATTRIBUTES, core::kShareAll,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-      if (!h && h.error != static_cast<DWORD>(ERROR_FILE_NOT_FOUND)) {
+      const bool tolerated =
+          h.error == static_cast<DWORD>(ERROR_FILE_NOT_FOUND) ||
+          (ctx->allow_access_denied &&
+           h.error == static_cast<DWORD>(ERROR_ACCESS_DENIED));
+      if (!h && !tolerated) {
         ctx->shared->RecordError(
             "opener " + std::to_string(ctx->worker_id) + " iter " +
             std::to_string(i) + " '" + core::WideToUtf8(path) +
@@ -1777,17 +1821,7 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
 
   // Declared after the ScopedThreads so early ASSERT unwinds unblock and stop
   // workers before ~ScopedThread() joins them.
-  struct StopGuard {
-    std::shared_ptr<RenameEnumStressShared> state;
-    ~StopGuard() {
-      if (state != nullptr) {
-        state->stop.store(true, std::memory_order_release);
-        if (state->start_event.valid()) {
-          ::SetEvent(state->start_event.get());
-        }
-      }
-    }
-  } stop_guard{shared};
+  StressStopGuard stop_guard{shared};
 
   for (int i = 0; i < 2; ++i) {
     auto r_ctx = std::make_shared<RenameExWorkerContext>();
@@ -1909,6 +1943,211 @@ TEST_F(RenameMoveTest, CrossVolumeMoveCopyAllowedIntoVolumeCreatesTarget) {
 
   EXPECT_TRUE(helpers::CheckFileNotFound(src));
   EXPECT_TRUE(helpers::CheckFileContents(dst, "moved_in_payload"));
+}
+
+// Spec: Win32 MoveFileExW / [MS-FSA] 2.1.5.15.12 -- renaming a directory
+// subtree whose descendant files hold cached dirty writes and unmapped dirty
+// sections concurrently with sibling creates/opens/closes succeeds and
+// preserves every descendant's modified bytes.
+TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
+  const std::wstring sub_a = TestPath(L"dirty_tree_a");
+  const std::wstring sub_b = TestPath(L"dirty_tree_b");
+  const std::wstring sib_dir = TestPath(L"dirty_tree_sib");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW((sub_a + L"\\nested").c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sib_dir.c_str(), nullptr));
+
+  constexpr int kFilesPerKind = 3;
+  constexpr size_t kMappedSize = 8192;
+  std::vector<std::pair<std::wstring, std::string>> expected;
+  for (int i = 0; i < kFilesPerKind; ++i) {
+    const std::wstring cached_rel =
+        L"nested\\cached_" + std::to_wstring(i) + L".dat";
+    const std::string cached_data(4096, static_cast<char>('C' + i));
+    ASSERT_WIN32_OK(
+        core::WriteFileContents(sub_a + L"\\" + cached_rel, cached_data));
+    expected.emplace_back(cached_rel, cached_data);
+
+    const std::wstring mapped_rel =
+        L"nested\\mapped_" + std::to_wstring(i) + L".dat";
+    const std::wstring mapped_path = sub_a + L"\\" + mapped_rel;
+    const std::string mapped_data(kMappedSize, static_cast<char>('M' + i));
+    ASSERT_WIN32_OK(
+        core::WriteFileContents(mapped_path, std::string(kMappedSize, '0')));
+    auto fh = core::CreateWin32File(mapped_path, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    core::UniqueHandle mapping(::CreateFileMappingW(
+        fh.value->get(), nullptr, PAGE_READWRITE, 0, kMappedSize, nullptr));
+    ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(::GetLastError());
+    core::UniqueViewOfFile view(::MapViewOfFile(
+        mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kMappedSize));
+    ASSERT_TRUE(view.valid()) << core::FormatWin32Error(::GetLastError());
+    std::memcpy(view.get(), mapped_data.data(), mapped_data.size());
+    // Intentionally unmap and close without FlushViewOfFile so modified pages
+    // remain dirty in the cache/section across the directory rename.
+    view.reset();
+    mapping.reset();
+    fh.value->reset();
+    expected.emplace_back(mapped_rel, mapped_data);
+  }
+
+  auto shared = std::make_shared<RenameEnumStressShared>();
+  shared->start_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(shared->start_event.valid());
+
+  struct SiblingWorkerCtx {
+    std::shared_ptr<RenameEnumStressShared> shared;
+    std::wstring dir;
+    int worker_id = 0;
+  };
+  auto sib_proc = [](LPVOID param) -> DWORD {
+    auto *ctx = static_cast<SiblingWorkerCtx *>(param);
+    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+    for (int i = 0;
+         i < 2000 && !ctx->shared->stop.load(std::memory_order_acquire); ++i) {
+      const std::wstring p = ctx->dir + L"\\w" +
+                             std::to_wstring(ctx->worker_id) + L"_" +
+                             std::to_wstring(i % 8) + L".tmp";
+      auto h = core::CreateWin32File(p, GENERIC_READ | GENERIC_WRITE | DELETE,
+                                     core::kShareAll, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL);
+      if (!h) {
+        ctx->shared->RecordError("sibling create failed: " +
+                                 core::FormatWin32Error(h.error));
+        return 1;
+      }
+    }
+    return 0;
+  };
+
+  ScopedThread workers[2];
+  StressStopGuard stop_guard{shared};
+
+  for (int i = 0; i < 2; ++i) {
+    auto ctx = std::make_shared<SiblingWorkerCtx>();
+    ctx->shared = shared;
+    ctx->dir = sib_dir;
+    ctx->worker_id = i;
+    ASSERT_TRUE(workers[i].Start(sib_proc, std::move(ctx)));
+  }
+
+  ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_WIN32_TRUE(::MoveFileExW(sub_a.c_str(), sub_b.c_str(), 0))
+        << "iter=" << i;
+    ASSERT_WIN32_TRUE(::MoveFileExW(sub_b.c_str(), sub_a.c_str(), 0))
+        << "iter=" << i;
+  }
+
+  shared->stop.store(true, std::memory_order_release);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms * 4;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(workers[i].Join(timeout_ms));
+  }
+  EXPECT_EQ(shared->error_count.load(std::memory_order_relaxed), 0)
+      << shared->FormatErrors("; ");
+
+  for (const auto &[rel, data] : expected) {
+    EXPECT_TRUE(helpers::CheckFileContents(sub_a + L"\\" + rel, data))
+        << core::WideToUtf8(rel);
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / FileRenameInformationEx -- chained POSIX
+// renames over open handles detach displaced targets without invalidating open
+// handle reads/queries, and concurrent creates at the old and new paths
+// complete cleanly across handle close.
+TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+
+  const std::wstring dir = TestPath(L"replace_chain_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  const std::wstring path_a = dir + L"\\a.dat";
+  const std::wstring path_b = dir + L"\\b.dat";
+  const std::wstring path_c = dir + L"\\c.dat";
+  const std::wstring path_d = dir + L"\\d.dat";
+  const std::wstring nt_b = TestNtPath(L"replace_chain_dir\\b.dat");
+  const std::wstring nt_c = TestNtPath(L"replace_chain_dir\\c.dat");
+  const std::wstring nt_d = TestNtPath(L"replace_chain_dir\\d.dat");
+  const ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+
+  auto shared = std::make_shared<RenameEnumStressShared>();
+  shared->start_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(shared->start_event.valid());
+
+  auto opener_ctx = std::make_shared<ConcurrentOpenWorkerContext>();
+  opener_ctx->shared = shared;
+  opener_ctx->paths = {path_a, path_b, path_c, path_d};
+  opener_ctx->worker_id = 0;
+  opener_ctx->max_iterations = 4000;
+  // Unlinking/deleting files with open handles transiently maps
+  // STATUS_DELETE_PENDING to ERROR_ACCESS_DENIED on concurrent opens.
+  opener_ctx->allow_access_denied = true;
+
+  ScopedThread opener;
+  StressStopGuard stop_guard{shared};
+
+  ASSERT_TRUE(opener.Start(&ConcurrentOpenWorkerProc, std::move(opener_ctx)));
+  ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
+
+  for (int i = 0; i < 15; ++i) {
+    ASSERT_WIN32_OK(core::WriteFileContents(path_a, "payload_a"));
+    ASSERT_WIN32_OK(core::WriteFileContents(path_b, "payload_b"));
+    ASSERT_WIN32_OK(core::WriteFileContents(path_c, "payload_c"));
+
+    auto h_b = core::CreateWin32File(
+        path_b, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+        core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_b);
+    auto h_c = core::CreateWin32File(
+        path_c, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+        core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_c);
+
+    auto r1 = OpenAndRenameEx(path_a, nt_b, kPosixReplace);
+    ASSERT_WIN32_OK(r1);
+    ASSERT_NT_STATUS(*r1.value, STATUS_SUCCESS) << "iter=" << i;
+
+    auto r2 = OpenAndRenameEx(path_b, nt_c, kPosixReplace);
+    ASSERT_WIN32_OK(r2);
+    ASSERT_NT_STATUS(*r2.value, STATUS_SUCCESS) << "iter=" << i;
+
+    // Displaced single-link handles remain readable until closed.
+    auto rd_b = core::ReadAllBytes(h_b.value->get());
+    ASSERT_WIN32_OK(rd_b);
+    EXPECT_EQ(*rd_b.value, "payload_b");
+    auto rd_c = core::ReadAllBytes(h_c.value->get());
+    ASSERT_WIN32_OK(rd_c);
+    EXPECT_EQ(*rd_c.value, "payload_c");
+
+    // Re-create at the vacated source path while replaced handles remain open.
+    ASSERT_WIN32_OK(core::WriteFileContents(path_a, "fresh_a"));
+
+    // Attempt re-renaming the displaced handle; NTFS rejects unlinked 0-link
+    // handles with STATUS_ACCESS_DENIED or STATUS_OBJECT_NAME_NOT_FOUND.
+    const auto re_ren =
+        core::SetRenameInfoEx(h_b.value->get(), nt_d, nullptr, kPosixReplace);
+    EXPECT_TRUE(re_ren.status == STATUS_ACCESS_DENIED ||
+                re_ren.status == STATUS_OBJECT_NAME_NOT_FOUND)
+        << "unexpected status re-renaming unlinked handle: "
+        << core::FormatNtStatus(re_ren.status);
+
+    h_b.value->reset();
+    h_c.value->reset();
+    EXPECT_TRUE(helpers::CheckFileContents(path_c, "payload_a"));
+    EXPECT_TRUE(helpers::CheckFileContents(path_a, "fresh_a"));
+    ASSERT_TRUE(PosixDeleteFile(path_a, /*ignore_missing=*/false));
+    ASSERT_TRUE(PosixDeleteFile(path_c, /*ignore_missing=*/false));
+    static_cast<void>(PosixDeleteFile(path_d, /*ignore_missing=*/true));
+  }
+
+  shared->stop.store(true, std::memory_order_release);
+  ASSERT_TRUE(opener.Join(Config().timing.async_timeout_ms * 4));
+  EXPECT_EQ(shared->error_count.load(std::memory_order_relaxed), 0)
+      << shared->FormatErrors("; ");
 }
 
 } // namespace fstest
