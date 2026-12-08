@@ -37,6 +37,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-01](#gap-01-oplock-break-wait-create-cancellation-hang-on-build-26100) | Oplock-Break-Wait Create Cancellation Hang on Build 26100 | [#1496](https://github.com/dokan-dev/dokany/issues/1496) | Crash / Hang |
 | [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
+| [GAP-04](#gap-04-mounted-callback-fires-before-pull-threads-set-haseventwait) | Mounted Callback Fires Before Pull Threads Set HasEventWait | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -99,5 +100,27 @@ gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousSetEndOfFileAtGate` (`dokan_driver`) (build `<= 26100`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-04: Mounted Callback Fires Before Pull Threads Set HasEventWait
+
+**Tracking Issue:** [#1488](https://github.com/dokan-dev/dokany/issues/1488)
+
+`DokanCreateFileSystem` queues pull threads via `QueueIoEvent` and invokes
+`DOKAN_OPERATIONS::Mounted` before the first `FSCTL_EVENT_PROCESS_N_PULL` sets
+`Vcb->HasEventWait`. Opens issued immediately after `Mounted` fires can enter
+`DokanDispatchCreate`'s pre-`IOCTL_EVENT_WAIT` dummy-handle branch (leaving
+`FsContext2 == NULL`), causing subsequent `WriteFile` calls to fail
+`DokanCheckCCB` with `ERROR_INVALID_PARAMETER`. Marked `allow_xpass: true`
+because hitting the startup window across parallel mounts is a genuine race.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->

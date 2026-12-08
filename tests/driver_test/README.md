@@ -53,6 +53,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
   is capped at `25`; default `200`).
+- `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
+- `--churn-rounds=<N>`: rounds per mount-churn worker (default `5`).
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
 - `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
   `250`).
