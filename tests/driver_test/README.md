@@ -51,7 +51,11 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 
 - `--dokan-dll=<path>`: explicit path to `dokan3.dll` (defaults to
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
+- `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
+  is capped at `25`; default `200`).
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
+- `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
+  `250`).
 - `--baseline=<path>`: path to a `schema_version: 1` JSON baseline manifest
   (such as `tests/driver_test/baselines/dokan_driver.json`).
 - `--target=<name>`: target profile inside `--baseline` (auto-selects the sole

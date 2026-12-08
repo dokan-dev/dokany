@@ -138,8 +138,12 @@ bool ParseFlagValue(std::string_view arg, TestConfig *config,
   }
   return ParseWideFlag(arg, "--dokan-dll=", &config->dokan_dll_path,
                        error_out) ||
+         ParseIntFlag(arg, "--iterations=", 1, 100000, &config->iterations,
+                      error_out) ||
          ParseDwordFlag(arg, "--timeout-ms=", 1000, 300000, &config->timeout_ms,
                         error_out) ||
+         ParseDwordFlag(arg, "--negative-wait-ms=", 10, 10000,
+                        &config->negative_wait_ms, error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--baseline=", &config->baseline_path,
                                error_out) ||
          ParseNonEmptyUtf8Flag(arg, "--target=", &config->target, error_out) ||
