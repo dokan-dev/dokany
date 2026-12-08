@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-31`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-32`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -82,6 +82,7 @@ under `baselines/`.
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-30](#gap-30-missing-vcb-lock-on-filerenameinformationex-fcb-rename) | Missing VCB Lock on `FileRenameInformationEx` FCB Rename | `memfs`, `mirror` | Crash / Handle Leak |
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
+| [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1034,6 +1035,39 @@ NTFS on Windows 11 build 26200):
 
 - `InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
+
+### GAP-32: Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100
+
+- **Severity:** Crash / Handle Leak
+- **Affected Targets:** `memfs`, `mirror` (Windows build `26100`)
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.1][ms-fsa-open-existing] and
+[MS-FSA 2.1.5.18][ms-fsa-oplock], canceling a synchronous `CreateFileW` /
+`NtCreateFile` blocked awaiting an oplock break acknowledgment (via
+`CancelSynchronousIo`) unblocks the caller promptly with
+`ERROR_OPERATION_ABORTED` / `STATUS_CANCELLED` without deadlocking the holder
+handle (verified against NTFS `--strict` in 14 ms on Windows Server 2025 build
+26100.1742).
+
+**Observed Dokan Behavior:**
+On Windows Server 2025 build 26100.1742 in CI, invoking `CancelSynchronousIo`
+against a synchronous open waiting on an oplock break
+(`FsRtlOplockBreakH` / `FsRtlCheckOplock` with
+`DokanRetryCreateAfterOplockBreak` and `DokanQueueAsyncCancelCreateIrp` in
+`sys/create.c` and `sys/event.c`) hangs the guest past the 300 s idle timeout
+(requiring NMI BugCheck `0x80`). This reproduced deterministically on both
+`memfs_drive` x86 and `memfs_drive` x64 (before `mirror_*` targets executed on
+the same guest), while passing on Server 2016 (14393), Server 2019 (17763),
+Server 2022 (20348), and Windows 11 25H2 (26200). Both `dokan_memfs.json` and
+`dokan_mirror.json` (`mirror_base`) mark the test `skip_crash` strictly on build
+`26100` until the kernel hang is fixed (re-verify with `--strict` once fixed).
+
+**Covered Tests:**
+
+- `LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate`
+  (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
+  `skip_crash`)
 
 <!-- markdownlint-disable MD013 -->
 

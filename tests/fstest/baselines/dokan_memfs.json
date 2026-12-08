@@ -405,6 +405,13 @@
           "allow_xpass": true,
           "gap": "GAP-11"
         },
+        "LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate": {
+          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (reproduced on memfs_drive x86 and x64 while Real NTFS --strict passes in 14 ms on the same build; passes on builds 14393, 17763, 20348, and 26200)",
+          "gap": "GAP-32",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
         "LocksOplocksTest.DirectoryOplockBreaksOnChildCreate": {
           "reason": "dokan3.sys does not break directory RH oplocks on child file creation",
           "gap": "GAP-11"
