@@ -32,6 +32,8 @@ namespace dokan_driver_test {
 struct TestConfig {
   std::wstring dokan_dll_path;
   int iterations = 200;
+  int churn_mounts = 3;
+  int churn_rounds = 5;
   DWORD timeout_ms = 15000;
   DWORD negative_wait_ms = 250;
   std::string baseline_path;

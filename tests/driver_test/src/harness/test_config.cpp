@@ -140,6 +140,10 @@ bool ParseFlagValue(std::string_view arg, TestConfig *config,
                        error_out) ||
          ParseIntFlag(arg, "--iterations=", 1, 100000, &config->iterations,
                       error_out) ||
+         ParseIntFlag(arg, "--churn-mounts=", 1, 8, &config->churn_mounts,
+                      error_out) ||
+         ParseIntFlag(arg, "--churn-rounds=", 1, 1000, &config->churn_rounds,
+                      error_out) ||
          ParseDwordFlag(arg, "--timeout-ms=", 1000, 300000, &config->timeout_ms,
                         error_out) ||
          ParseDwordFlag(arg, "--negative-wait-ms=", 10, 10000,

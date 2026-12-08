@@ -22,6 +22,11 @@
           "os_min_build": 26100,
           "os_max_build": 26100,
           "skip_crash": true
+        },
+        "TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady": {
+          "reason": "Startup race: DokanCreateFileSystem invokes Mounted before pull threads set Vcb->HasEventWait, leaving early opens with FsContext2 == NULL (#1488).",
+          "gap": "GAP-04",
+          "allow_xpass": true
         }
       }
     }
