@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/fcb.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
@@ -32,20 +33,10 @@ NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
   PCHAR dest = (PCHAR)&NameInfo->FileName;
   NameInfo->FileNameLength = fileName->Length;
 
-  BOOLEAN isNetworkDevice = (RequestContext->Dcb->VolumeDeviceType ==
-                             FILE_DEVICE_NETWORK_FILE_SYSTEM);
-  if (isNetworkDevice) {
-    PUNICODE_STRING devicePath = RequestContext->Dcb->UNCName->Length
-                                     ? RequestContext->Dcb->UNCName
-                                     : RequestContext->Dcb->DiskDeviceName;
-    NameInfo->FileNameLength += devicePath->Length;
-
-    if (!AppendVarSizeOutputString(RequestContext->Irp, dest, devicePath,
-                                   /*UpdateInformationOnFailure=*/FALSE,
-                                   /*FillSpaceWithPartialString=*/TRUE)) {
-      return STATUS_BUFFER_OVERFLOW;
-    }
-    dest += devicePath->Length;
+  NTSTATUS status =
+      DokanAppendNetworkNamePrefix(RequestContext, NameInfo, &dest);
+  if (!NT_SUCCESS(status)) {
+    return status;
   }
 
   if (!AppendVarSizeOutputString(RequestContext->Irp, dest, fileName,
@@ -144,31 +135,15 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
       }
       break;
     case FileNetworkPhysicalNameInformation: {
-      // This info class is generally not worth passing to the DLL. It will be
-      // filled in with info that is accessible to the driver.
-
-      PFILE_NETWORK_PHYSICAL_NAME_INFORMATION netInfo;
-      if (!PrepareOutputHelper(
-              RequestContext->Irp, &netInfo,
-              FIELD_OFFSET(FILE_NETWORK_PHYSICAL_NAME_INFORMATION, FileName),
-              /*SetInformationOnFailure=*/FALSE)) {
-        status = STATUS_BUFFER_OVERFLOW;
-        __leave;
-      }
-
+#if DOKAN_ENABLE_NETWORK_FS
       if (!fcbLocked) {
         DokanFCBLockRO(fcb);
         fcbLocked = TRUE;
       }
-
-      if (!AppendVarSizeOutputString(RequestContext->Irp, &netInfo->FileName,
-                                     &fcb->FileName,
-                                     /*UpdateInformationOnFailure=*/FALSE,
-                                     /*FillSpaceWithPartialString=*/FALSE)) {
-        status = STATUS_BUFFER_OVERFLOW;
-        __leave;
-      }
-      status = STATUS_SUCCESS;
+      status = DokanQueryNetworkPhysicalName(RequestContext, fcb);
+#else
+      status = STATUS_INVALID_PARAMETER;
+#endif  // DOKAN_ENABLE_NETWORK_FS
       __leave;
     }
     default:

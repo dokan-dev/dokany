@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/fcb.h"
 #include "util/mountmgr.h"
 #include "util/irp_buffer_helper.h"
@@ -283,9 +284,6 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
 }
 
 NTSTATUS
-DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext);
-
-NTSTATUS
 DokanVolumeUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject = NULL;
   PDokanCCB ccb = NULL;
@@ -395,13 +393,9 @@ DokanVolumeUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
     case FSCTL_GET_REPARSE_POINT:
       return STATUS_NOT_A_REPARSE_POINT;
   }
-  // TODO(someone): Find if there is a way to send FSCTL to Disk type for DokanRedirector
-  if (RequestContext->Dcb && RequestContext->Dcb->VolumeDeviceType ==
-                                 FILE_DEVICE_NETWORK_FILE_SYSTEM) {
-    NTSTATUS status = DokanDiskUserFsRequest(RequestContext);
-    if (status != STATUS_INVALID_DEVICE_REQUEST) {
-      return status;
-    }
+  NTSTATUS status = DokanDispatchNetworkRedirectorFsctl(RequestContext);
+  if (status != STATUS_INVALID_DEVICE_REQUEST) {
+    return status;
   }
   DOKAN_LOG_FINE_IRP(
       RequestContext, "Unsupported FsControlCode %x",
@@ -415,16 +409,22 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
     case FSCTL_EVENT_START:
       return DokanEventStart(RequestContext);
 
+    case FSCTL_EVENT_RELEASE:
+      return DokanGlobalEventRelease(RequestContext);
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
     case FSCTL_SET_DEBUG_MODE: {
+      if (!DokanIsCallerPrivileged(RequestContext)) {
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "Caller is not authorized to set debug mode");
+        return STATUS_ACCESS_DENIED;
+      }
       PULONG pDebug = NULL;
       GET_IRP_BUFFER_OR_RETURN(RequestContext->Irp, pDebug);
       g_Debug = *pDebug;
       DOKAN_LOG_FINE_IRP(RequestContext, "Set debug mode: %d", g_Debug);
       return STATUS_SUCCESS;
-    };
-
-    case FSCTL_EVENT_RELEASE:
-      return DokanGlobalEventRelease(RequestContext);
+    }
 
     case FSCTL_EVENT_MOUNTPOINT_LIST:
       return DokanGetMountPointList(RequestContext);
@@ -437,11 +437,12 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       }
       *version = (ULONG)DOKAN_DRIVER_VERSION;
       return STATUS_SUCCESS;
-    };
+    }
 
     case FSCTL_MOUNTPOINT_CLEANUP:
       RemoveSessionDevices(RequestContext, GetCurrentSessionId(RequestContext));
       return STATUS_SUCCESS;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   }
   DOKAN_LOG_FINE_IRP(
       RequestContext, "Unsupported FsControlCode %x",
@@ -575,8 +576,7 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       // Network mounts stamp the mounter's owner SD on VolumeDeviceObject;
       // disk mounts stamp it on DiskDeviceObject.
       PDEVICE_OBJECT ownerDeviceObject =
-          (requestContext.Dcb->VolumeDeviceType ==
-           FILE_DEVICE_NETWORK_FILE_SYSTEM)
+          DokanIsNetworkFileSystem(requestContext.Dcb->VolumeDeviceType)
               ? requestContext.Vcb->DeviceObject
               : requestContext.Dcb->DeviceObject;
       if (!DokanIsCallerAuthorizedForRelease(&requestContext,
@@ -592,10 +592,12 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       return DokanEventWrite(&requestContext);
     case FSCTL_GET_VOLUME_METRICS:
       return DokanGetVolumeMetrics(&requestContext);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
     case FSCTL_RESET_TIMEOUT:
       return DokanResetPendingIrpTimeout(&requestContext);
     case FSCTL_GET_ACCESS_TOKEN:
       return DokanGetAccessToken(&requestContext);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   }
   DOKAN_LOG_FINE_IRP(
       RequestContext, "Unsupported FsControlCode %x",
@@ -842,8 +844,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
                          L"This is a remount try of the device.");
   }
 
-  BOOLEAN isNetworkFileSystem =
-      (dcb->VolumeDeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM);
+  BOOLEAN isNetworkFileSystem = DokanIsNetworkFileSystem(dcb->VolumeDeviceType);
 
   DokanLogInfo(&logger,
                L"Mounting volume using MountPoint \"%wZ\" device \"%wZ\"",
@@ -979,9 +980,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     DokanCreateMountPoint(dcb);
   }
 
-  if (isNetworkFileSystem) {
-    RunAsSystem(DokanRegisterUncProvider, dcb);
-  }
+  DokanMaybeRegisterUncProvider(dcb);
 
   InterlockedOr(&hasMountedAnyDisk, 1);
   DokanLogInfo(&logger, L"Mounting successfully done.");

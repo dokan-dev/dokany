@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/irp_buffer_helper.h"
 #include "util/mountmgr.h"
 #include "util/str.h"
@@ -922,6 +923,7 @@ BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
   return TRUE;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
 VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
                           __in ULONG sessionId) {
   if (sessionId == (ULONG)-1) {
@@ -950,6 +952,7 @@ VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
   ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
   KeLeaveCriticalRegion();
 }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 // start event dispatching
 NTSTATUS
@@ -1016,10 +1019,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     startFailure = TRUE;
   }
 
-  if (eventStart->DeviceType == DOKAN_NETWORK_FILE_SYSTEM &&
-      DokanSearchStringChar(eventStart->UNCName, sizeof(eventStart->UNCName),
-                            '\0') == -1) {
-    DokanLogInfo(&logger, L"Network filesystem is enabled without UNCName.");
+  if (!DokanValidateNetworkMountRequest(eventStart, &logger)) {
     startFailure = TRUE;
   }
 
@@ -1036,16 +1036,19 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   switch (eventStart->DeviceType) {
-  case DOKAN_DISK_FILE_SYSTEM:
-    deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
-    break;
-  case DOKAN_NETWORK_FILE_SYSTEM:
-    deviceType = FILE_DEVICE_NETWORK_FILE_SYSTEM;
-    deviceCharacteristics |= FILE_REMOTE_DEVICE;
-    break;
-  default:
-    DOKAN_LOG_FINE_IRP(RequestContext, "Unknown device type: %d", eventStart->DeviceType);
-    deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+    case DOKAN_DISK_FILE_SYSTEM:
+      deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+      break;
+#if DOKAN_ENABLE_NETWORK_FS
+    case DOKAN_NETWORK_FILE_SYSTEM:
+      deviceType = FILE_DEVICE_NETWORK_FILE_SYSTEM;
+      deviceCharacteristics |= FILE_REMOTE_DEVICE;
+      break;
+#endif  // DOKAN_ENABLE_NETWORK_FS
+    default:
+      DOKAN_LOG_FINE_IRP(RequestContext, "Unknown device type: %d",
+                         eventStart->DeviceType);
+      deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
   }
 
   if (eventStart->Flags & DOKAN_EVENT_REMOVABLE) {
@@ -1064,7 +1067,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   if (eventStart->Flags & DOKAN_EVENT_CURRENT_SESSION) {
-    if (useMountManager && deviceType != FILE_DEVICE_NETWORK_FILE_SYSTEM) {
+    if (useMountManager && !DokanIsNetworkFileSystem(deviceType)) {
       // Mount Manager drive letters and directory reparse points are always
       // globally visible, so keep SessionId as DOKAN_GLOBAL_SESSION_ID to
       // avoid mislabeling a global mount as per-session.

@@ -39,6 +39,17 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "public.h"
 #include "util/log.h"
 
+// Compile-time feature toggles (both default to 1, all features enabled;
+// valid values: 0 or 1). Set to 0 via MSBuild /p:DOKAN_ENABLE_NETWORK_FS=0
+// and/or /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 for minimal local-disk-only builds.
+#ifndef DOKAN_ENABLE_NETWORK_FS
+#define DOKAN_ENABLE_NETWORK_FS 1
+#endif
+
+#ifndef DOKAN_ENABLE_OPTIONAL_FSCTLS
+#define DOKAN_ENABLE_OPTIONAL_FSCTLS 1
+#endif
+
 //
 // DEFINES
 //
@@ -952,18 +963,23 @@ VOID DokanPrePostIrp(IN PVOID Context, IN PIRP Irp);
 NTSTATUS
 DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext);
 
-NTSTATUS DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext);
+NTSTATUS
+DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext);
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+NTSTATUS DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext);
+
+NTSTATUS
+DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 NTSTATUS
 DokanCheckShareAccess(_In_ PREQUEST_CONTEXT RequestContext,
                       _In_ PFILE_OBJECT FileObject, _In_ PDokanFCB FcbOrDcb,
                       _In_ ACCESS_MASK DesiredAccess, _In_ ULONG ShareAccess);
-
-NTSTATUS
-DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
@@ -975,6 +991,9 @@ DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
 
 NTSTATUS
 DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext);
+
+BOOLEAN
+DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext);
 
 BOOLEAN
 DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
@@ -1134,9 +1153,6 @@ VOID RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine, PVOID StartContext);
 NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext);
 NTSTATUS DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext);
 
-// Register the UNCName to system multiple UNC provider.
-VOID DokanRegisterUncProvider(__in PVOID pDcb);
-
 // Complete the IRP. This can happen at the end of the dispatch routines if
 // dispatch to userland is not needed or only happen after we received the
 // answer from userland.
@@ -1255,15 +1271,17 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
 BOOLEAN
 DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement);
 
-PDEVICE_ENTRY
-FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal, ULONG sessionId);
-
 BOOLEAN DeleteMountPointSymbolicLink(__in PUNICODE_STRING MountPoint);
 
 ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext);
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+PDEVICE_ENTRY
+FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal, ULONG sessionId);
+
 VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
                           __in ULONG sessionId);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 static UNICODE_STRING sddl = RTL_CONSTANT_STRING(
     L"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGX;;;RC)");

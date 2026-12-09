@@ -59,7 +59,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
   `250`).
 - `--unprivileged-user=<name>`: optional local standard account name exercised
-  by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE` authorization checks.
+  by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE` and
+  `FSCTL_SET_DEBUG_MODE` authorization checks.
 - `--unprivileged-password-env=<var>`: environment variable holding the
   password for `--unprivileged-user` (never passed directly on argv).
 - `--rename-iters=<N>`: iterations for `PagingAndFcbLockSuite`'s rename-replace

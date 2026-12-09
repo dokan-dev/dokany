@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/irp_buffer_helper.h"
 #include "util/mountmgr.h"
 #include "util/str.h"
@@ -110,10 +111,19 @@ InsertDeviceToDelete(PDOKAN_GLOBAL dokanGlobal, PDEVICE_OBJECT DiskDeviceObject,
 
 PDEVICE_ENTRY
 InsertDcbToDelete(PDokanDCB Dcb, PDEVICE_OBJECT VolumeDeviceObject) {
+#if !DOKAN_ENABLE_OPTIONAL_FSCTLS
+  // Without FSCTL_MOUNTPOINT_CLEANUP / RemoveSessionDevices, no later path
+  // clears a retained SessionId on DeviceDeleteList entries. Reset SessionId
+  // to DOKAN_GLOBAL_SESSION_ID so DeleteDeviceDelayed frees the entry once
+  // both device objects are deleted; a per-session mount point link that could
+  // not be deleted at unmount is then not cleaned up by the driver.
+  Dcb->SessionId = DOKAN_GLOBAL_SESSION_ID;
+#else
   if (IsFlagOn(Dcb->Flags, DCB_MOUNTPOINT_DELETED)) {
     DOKAN_LOG("MountPoint has been deleted so reset the sessionid");
-    Dcb->SessionId = (ULONG)-1;
+    Dcb->SessionId = DOKAN_GLOBAL_SESSION_ID;
   }
+#endif  // !DOKAN_ENABLE_OPTIONAL_FSCTLS
   return InsertDeviceToDelete(Dcb->Global, Dcb->DeviceObject,
                               VolumeDeviceObject, Dcb->SessionId,
                               Dcb->MountPoint);
@@ -138,6 +148,7 @@ InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   return TRUE;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
 PDEVICE_ENTRY FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal,
                                              ULONG sessionId) {
   PLIST_ENTRY listHead = &dokanGlobal->DeviceDeleteList;
@@ -165,6 +176,7 @@ PDEVICE_ENTRY FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal,
   }
   return NULL;
 }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 VOID DeleteDeviceDelayed(PDOKAN_GLOBAL dokanGlobal) {
 
@@ -616,6 +628,7 @@ PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
   return mountEntry;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
 NTSTATUS
 DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_SUCCESS;
@@ -682,6 +695,7 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
 
   return status;
 }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 NTSTATUS
 DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
@@ -818,32 +832,6 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
 
   *DokanGlobal = dokanGlobal;
   return STATUS_SUCCESS;
-}
-
-KSTART_ROUTINE DokanRegisterUncProvider;
-VOID DokanRegisterUncProvider(__in PVOID pDcb) {
-  NTSTATUS status;
-  PDokanDCB Dcb = pDcb;
-
-  if (Dcb->UNCName != NULL && Dcb->UNCName->Length > 0) {
-    status =
-        FsRtlRegisterUncProvider(&(Dcb->MupHandle), Dcb->DiskDeviceName, FALSE);
-    DOKAN_LOG_("FsRtlRegisterUncProvider %s", DokanGetNTSTATUSStr(status));
-    if (!NT_SUCCESS(status)) {
-      Dcb->MupHandle = 0;
-    }
-  }
-  PsTerminateSystemThread(STATUS_SUCCESS);
-}
-
-KSTART_ROUTINE DokanDeregisterUncProvider;
-VOID DokanDeregisterUncProvider(__in PVOID pDcb) {
-  PDokanDCB Dcb = pDcb;
-  if (Dcb->MupHandle) {
-    FsRtlDeregisterUncProvider(Dcb->MupHandle);
-    Dcb->MupHandle = 0;
-  }
-  PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 KSTART_ROUTINE DokanCreateMountPointSysProc;
@@ -1008,7 +996,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
   NTSTATUS status = STATUS_SUCCESS;
   DOKAN_INIT_LOGGER(logger, DriverObject, 0);
 
-  isNetworkFileSystem = (DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM);
+  isNetworkFileSystem = DokanIsNetworkFileSystem(DeviceType);
   __try {
     DokanLogInfo(&logger,
                  L"Creating disk device; mount point = %s; mount ID = %ul",
@@ -1254,14 +1242,9 @@ VOID DokanDeleteDeviceObject(__in_opt PREQUEST_CONTEXT RequestContext,
   mountEntry =
       FindMountEntry(Dcb->Global, &dokanControl, /*ExclusiveLock=*/FALSE);
   if (mountEntry != NULL) {
-    BOOLEAN isNetworkDrive =
-        mountEntry->MountControl.Type == FILE_DEVICE_NETWORK_FILE_SYSTEM;
     ExReleaseResourceLite(&mountEntry->Resource);
     KeLeaveCriticalRegion();
-    if (isNetworkDrive) {
-      // Run FsRtlDeregisterUncProvider in System thread.
-      RunAsSystem(DokanDeregisterUncProvider, Dcb);
-    }
+    DokanMaybeDeregisterUncProvider(Dcb);
     DokanLogInfo(&logger, L"Removing mount entry.");
     RemoveMountEntry(Dcb->Global, &dokanControl);
   } else {

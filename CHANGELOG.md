@@ -10,6 +10,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Kernel / Build - Extract MUP/UNC/network-redirector logic into
+  `sys/network.{h,c}` and add overridable MSBuild feature properties
+  `DOKAN_ENABLE_NETWORK_FS` (`0`/`1`, default `1`),
+  `DOKAN_ENABLE_OPTIONAL_FSCTLS` (`0`/`1`, default `1`), and
+  `DOKAN_TREAT_WARNING_AS_ERROR` (`true`/`false`, default `false`) in
+  `sys/sys.vcxproj`. Setting `DOKAN_ENABLE_NETWORK_FS=0` rejects
+  `DOKAN_NETWORK_FILE_SYSTEM` mounts with `DOKAN_START_FAILED` and compiles out
+  MUP/UNC registration and redirector paths; setting
+  `DOKAN_ENABLE_OPTIONAL_FSCTLS=0` causes `FSCTL_SET_DEBUG_MODE`,
+  `FSCTL_EVENT_MOUNTPOINT_LIST`, `FSCTL_GET_VERSION`,
+  `FSCTL_MOUNTPOINT_CLEANUP`, `FSCTL_RESET_TIMEOUT`, and
+  `FSCTL_GET_ACCESS_TOKEN` to return `STATUS_INVALID_DEVICE_REQUEST` (any
+  per-session mount point link that could not be deleted at unmount is then not
+  cleaned up by the driver) (#1413).
+- Kernel / Security - Restrict global debug-mode changes
+  (`FSCTL_SET_DEBUG_MODE`, used by `DokanSetDebugMode` and `dokanctl /d`) to
+  kernel-mode callers, non-sandboxed elevated administrators, or callers holding
+  `SeLoadDriverPrivilege`; unauthorized callers now fail with
+  `STATUS_ACCESS_DENIED` / `ERROR_ACCESS_DENIED` (#1401).
 - Kernel - Enforce symmetric global-vs-per-session mount collision checks in
   `FindMountEntry` and ignore `DOKAN_EVENT_CURRENT_SESSION` for non-network
   Mount Manager mounts (which are always globally visible) (#1381).

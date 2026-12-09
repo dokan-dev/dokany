@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokan.h"
 #include "util/irp_buffer_helper.h"
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
 NTSTATUS
 DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
   KIRQL oldIrql = 0;
@@ -113,3 +114,11 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
   }
   return status;
 }
+#else   // !DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Non-empty stub prevents MSVC C4206 (empty translation unit) under /WX.
+NTSTATUS
+DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
+  UNREFERENCED_PARAMETER(RequestContext);
+  return STATUS_INVALID_DEVICE_REQUEST;
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS

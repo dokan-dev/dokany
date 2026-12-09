@@ -45,6 +45,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -214,30 +215,66 @@ int RunRestrictedReleaseHelper(const std::vector<std::wstring> &args) {
 const ScopedHelperRegistration kRegisterRestrictedRelease(
     L"restricted-release", &RunRestrictedReleaseHelper);
 
-void RunHelperWithTokenExpectDenied(const char *label, HANDLE token,
-                                    const std::wstring &mount_point,
-                                    const std::wstring &disk_nt_path,
-                                    DWORD timeout_ms) {
+bool VerifySetDebugModeDeniedOnHandle(HANDLE global, DWORD timeout_ms,
+                                      std::string *detail_out) {
+  ULONG debug_mode = 1;
+  const FsctlOutcome out =
+      SendFsctlBounded(global, FSCTL_SET_DEBUG_MODE, &debug_mode,
+                       sizeof(debug_mode), nullptr, 0, timeout_ms);
+  if (out.timed_out || out.status != STATUS_ACCESS_DENIED) {
+    *detail_out = "FSCTL_SET_DEBUG_MODE returned timed_out=" +
+                  std::to_string(out.timed_out ? 1 : 0) +
+                  " status=" + fstest::core::FormatNtStatus(out.status);
+    return false;
+  }
+  return true;
+}
+
+bool VerifySetDebugModeDeniedInCurrentContext(DWORD timeout_ms,
+                                              std::string *detail_out) {
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  if (!global.ok()) {
+    *detail_out = "OpenGlobalControlDevice failed: " +
+                  fstest::core::FormatWin32Error(global.error);
+    return false;
+  }
+  return VerifySetDebugModeDeniedOnHandle(global.value->get(), timeout_ms,
+                                          detail_out);
+}
+
+int RunRestrictedSetDebugModeHelper(const std::vector<std::wstring> &args) {
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  std::string detail;
+  if (!VerifySetDebugModeDeniedInCurrentContext(timeout_ms, &detail)) {
+    std::fprintf(stderr, "[restricted-set-debug-mode] %s\n", detail.c_str());
+    return 20;
+  }
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterRestrictedSetDebugMode(
+    L"restricted-set-debug-mode", &RunRestrictedSetDebugModeHelper);
+
+void RunSetDebugModeHelperWithTokenExpectDenied(const char *label, HANDLE token,
+                                                DWORD timeout_ms) {
   SCOPED_TRACE(label);
   ChildHelperProcess child;
   std::string error;
-  ASSERT_TRUE(child.Launch(
-      L"restricted-release",
-      {L"--mount-point=" + mount_point, L"--disk-device=" + disk_nt_path,
-       L"--timeout-ms=" + std::to_wstring(timeout_ms)},
-      &error, token))
+  ASSERT_TRUE(child.Launch(L"restricted-set-debug-mode",
+                           {L"--timeout-ms=" + std::to_wstring(timeout_ms)},
+                           &error, token))
       << error;
   DWORD exit_code = 1;
   ASSERT_TRUE(child.Wait(timeout_ms, &exit_code))
       << label << " helper timed out";
-  EXPECT_EQ(exit_code, 0u) << label << " release was not denied cleanly";
+  EXPECT_EQ(exit_code, 0u) << label
+                           << " FSCTL_SET_DEBUG_MODE was not denied cleanly";
 }
 
-void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
-                                 bool is_primary,
-                                 const std::wstring &mount_point,
-                                 const std::wstring &disk_nt_path,
-                                 DWORD timeout_ms) {
+void RunImpersonatedCheck(
+    const char *label, HANDLE primary_or_imp_token, bool is_primary,
+    DWORD timeout_ms,
+    std::function<bool(std::string *detail_out)> check_in_context) {
   SCOPED_TRACE(label);
   HANDLE dup = nullptr;
   if (is_primary) {
@@ -255,31 +292,12 @@ void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
         << fstest::core::FormatWin32Error(::GetLastError());
   }
   auto imp_token = std::make_shared<fstest::core::UniqueHandle>(dup);
-  std::shared_ptr<fstest::core::UniqueHandle> preopen_global;
-  std::shared_ptr<fstest::core::UniqueHandle> preopen_disk;
-  if (!is_primary) {
-    // Object Manager rejects CreateFileW/NtCreateFile while impersonating at
-    // SecurityIdentification before an IRP reaches the driver. Pre-open both
-    // device handles with attribute-only access so FSCTL_EVENT_RELEASE executes
-    // inside DokanGlobalEventRelease and DokanDiskUserFsRequest under the
-    // identification-level thread token.
-    auto g = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-    ASSERT_TRUE(g.ok()) << fstest::core::FormatWin32Error(g.error);
-    auto d = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE,
-                          /*create_options=*/0);
-    ASSERT_TRUE(d.ok()) << fstest::core::FormatNtStatus(d.status);
-    preopen_global =
-        std::make_shared<fstest::core::UniqueHandle>(std::move(*g.value));
-    preopen_disk =
-        std::make_shared<fstest::core::UniqueHandle>(std::move(*d.value));
-  }
   auto ok_flag = std::make_shared<std::atomic<bool>>(false);
   auto detail = std::make_shared<std::string>();
   ScopedWorker worker(timeout_ms);
-  ASSERT_TRUE(worker.Start([imp_token, is_primary, preopen_global, preopen_disk,
-                            mount_point, disk_nt_path, timeout_ms, ok_flag,
-                            detail] {
+  ASSERT_TRUE(worker.Start([imp_token, is_primary,
+                            check_in_context = std::move(check_in_context),
+                            ok_flag, detail] {
     ScopedThreadImpersonation imp;
     if (!imp.Impersonate(imp_token->get(), detail.get())) {
       return;
@@ -310,17 +328,88 @@ void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
         return;
       }
     }
-    const bool denied =
-        (preopen_global != nullptr && preopen_disk != nullptr)
-            ? VerifyReleaseDeniedOnHandles(preopen_global->get(),
-                                           preopen_disk->get(), mount_point,
-                                           timeout_ms, detail.get())
-            : VerifyReleaseDeniedInCurrentContext(mount_point, disk_nt_path,
-                                                  timeout_ms, detail.get());
-    ok_flag->store(denied, std::memory_order_release);
+    ok_flag->store(check_in_context(detail.get()), std::memory_order_release);
   }));
   ASSERT_TRUE(worker.Join(timeout_ms));
   EXPECT_TRUE(ok_flag->load(std::memory_order_acquire)) << *detail;
+}
+
+void RunSetDebugModeImpersonatedExpectDenied(const char *label,
+                                             HANDLE primary_or_imp_token,
+                                             bool is_primary,
+                                             DWORD timeout_ms) {
+  std::shared_ptr<fstest::core::UniqueHandle> preopen_global;
+  if (!is_primary) {
+    auto g = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_TRUE(g.ok()) << fstest::core::FormatWin32Error(g.error);
+    preopen_global =
+        std::make_shared<fstest::core::UniqueHandle>(std::move(*g.value));
+  }
+  RunImpersonatedCheck(label, primary_or_imp_token, is_primary, timeout_ms,
+                       [preopen_global, timeout_ms](std::string *detail_out) {
+                         return (preopen_global != nullptr)
+                                    ? VerifySetDebugModeDeniedOnHandle(
+                                          preopen_global->get(), timeout_ms,
+                                          detail_out)
+                                    : VerifySetDebugModeDeniedInCurrentContext(
+                                          timeout_ms, detail_out);
+                       });
+}
+
+void RunHelperWithTokenExpectDenied(const char *label, HANDLE token,
+                                    const std::wstring &mount_point,
+                                    const std::wstring &disk_nt_path,
+                                    DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  ChildHelperProcess child;
+  std::string error;
+  ASSERT_TRUE(child.Launch(
+      L"restricted-release",
+      {L"--mount-point=" + mount_point, L"--disk-device=" + disk_nt_path,
+       L"--timeout-ms=" + std::to_wstring(timeout_ms)},
+      &error, token))
+      << error;
+  DWORD exit_code = 1;
+  ASSERT_TRUE(child.Wait(timeout_ms, &exit_code))
+      << label << " helper timed out";
+  EXPECT_EQ(exit_code, 0u) << label << " release was not denied cleanly";
+}
+
+void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
+                                 bool is_primary,
+                                 const std::wstring &mount_point,
+                                 const std::wstring &disk_nt_path,
+                                 DWORD timeout_ms) {
+  std::shared_ptr<fstest::core::UniqueHandle> preopen_global;
+  std::shared_ptr<fstest::core::UniqueHandle> preopen_disk;
+  if (!is_primary) {
+    // Object Manager rejects CreateFileW/NtCreateFile while impersonating at
+    // SecurityIdentification before an IRP reaches the driver. Pre-open both
+    // device handles with attribute-only access so FSCTL_EVENT_RELEASE executes
+    // inside DokanGlobalEventRelease and DokanDiskUserFsRequest under the
+    // identification-level thread token.
+    auto g = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_TRUE(g.ok()) << fstest::core::FormatWin32Error(g.error);
+    auto d = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          /*create_options=*/0);
+    ASSERT_TRUE(d.ok()) << fstest::core::FormatNtStatus(d.status);
+    preopen_global =
+        std::make_shared<fstest::core::UniqueHandle>(std::move(*g.value));
+    preopen_disk =
+        std::make_shared<fstest::core::UniqueHandle>(std::move(*d.value));
+  }
+  RunImpersonatedCheck(
+      label, primary_or_imp_token, is_primary, timeout_ms,
+      [preopen_global, preopen_disk, mount_point, disk_nt_path,
+       timeout_ms](std::string *detail_out) {
+        return (preopen_global != nullptr && preopen_disk != nullptr)
+                   ? VerifyReleaseDeniedOnHandles(
+                         preopen_global->get(), preopen_disk->get(),
+                         mount_point, timeout_ms, detail_out)
+                   : VerifyReleaseDeniedInCurrentContext(
+                         mount_point, disk_nt_path, timeout_ms, detail_out);
+      });
 }
 
 NTSTATUS SetVolumeLabelRaw(HANDLE handle, ULONG declared_length,
@@ -620,6 +709,61 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
   EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
       << error;
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeHelperWithTokenExpectDenied(
+      "filtered_admin_token", filtered_admin.get(), timeout_ms));
+
+  fstest::core::UniqueHandle true_restricted;
+  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
+      "restricted_token", true_restricted.get(), /*is_primary=*/true,
+      timeout_ms));
+
+  fstest::core::UniqueHandle low_il;
+  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
+      "low_il_token", low_il.get(), /*is_primary=*/true, timeout_ms));
+
+  fstest::core::UniqueHandle ident_token;
+  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
+      "identification_impersonation", ident_token.get(), /*is_primary=*/false,
+      timeout_ms));
+
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+        << "--unprivileged-user was set without a populated "
+           "--unprivileged-password-env variable";
+    fstest::core::UniqueHandle user_token;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_token, &error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
+        "standard_local_user", user_token.get(), /*is_primary=*/true,
+        timeout_ms));
+  }
+
+  // Elevated administrator succeeds and restores DOKAN_DEBUG_DEFAULT (1).
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  ULONG debug_mode = 1;
+  const FsctlOutcome admin_out =
+      SendFsctlBounded(global.value->get(), FSCTL_SET_DEBUG_MODE, &debug_mode,
+                       sizeof(debug_mode), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(admin_out.timed_out);
+  EXPECT_EQ(admin_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(admin_out.status);
 }
 
 // Known dokan3.sys validation bug tracked as GAP-05 (#1401) in

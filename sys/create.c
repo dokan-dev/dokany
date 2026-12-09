@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/fcb.h"
 #include "util/str.h"
 
@@ -439,8 +440,8 @@ Return Value:
     FixFileNameForReparseMountPoint(RequestContext->Dcb->MountPoint,
                                     RequestContext->Irp, RequestContext->IrpSp);
 
-    BOOLEAN isNetworkFileSystem = (RequestContext->Dcb->VolumeDeviceType ==
-                                   FILE_DEVICE_NETWORK_FILE_SYSTEM);
+    BOOLEAN isNetworkFileSystem =
+        DokanIsNetworkFileSystem(RequestContext->Dcb->VolumeDeviceType);
 
     if (!isNetworkFileSystem) {
       if (relatedFileObject != NULL) {
@@ -643,24 +644,7 @@ Return Value:
     }
 
     // Remove possible UNCName prefix
-    if (RequestContext->Dcb->UNCName != NULL) {
-      UNICODE_STRING fileNameUS =
-          DokanWrapUnicodeString(fileName, (USHORT)fileNameLength);
-      if (RtlPrefixUnicodeString(RequestContext->Dcb->UNCName, &fileNameUS,
-                                 /*CaseInSensitive=*/TRUE)) {
-        fileNameLength -= RequestContext->Dcb->UNCName->Length;
-        if (fileNameLength == 0) {
-          fileName[0] = '\\';
-          fileName[1] = '\0';
-          fileNameLength = sizeof(WCHAR);
-        } else {
-          RtlMoveMemory(fileName,
-                        (PCHAR)fileName + RequestContext->Dcb->UNCName->Length,
-                        fileNameLength);
-          fileName[fileNameLength / sizeof(WCHAR)] = '\0';
-        }
-      }
-    }
+    DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
 
     // Fail if device is read-only and request involves a write operation
     if (IS_DEVICE_READ_ONLY(RequestContext->DeviceObject) &&
