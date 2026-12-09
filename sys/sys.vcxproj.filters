@@ -64,6 +64,9 @@
     <ClCompile Include="lock.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="network.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="notification.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -106,6 +109,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dokan.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="network.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="public.h">

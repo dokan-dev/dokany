@@ -170,6 +170,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   return STATUS_SUCCESS;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
 NTSTATUS
 DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext) {
   KIRQL oldIrql;
@@ -208,6 +209,7 @@ DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext) {
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
   return STATUS_SUCCESS;
 }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 KSTART_ROUTINE DokanTimeoutThread;
 VOID DokanTimeoutThread(PVOID pDcb)

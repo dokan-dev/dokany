@@ -101,7 +101,11 @@
   <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="PropertySheets">
     <Import Project="..\Dokan.props" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Label="UserMacros">
+    <DOKAN_ENABLE_NETWORK_FS Condition="'$(DOKAN_ENABLE_NETWORK_FS)' == ''">1</DOKAN_ENABLE_NETWORK_FS>
+    <DOKAN_ENABLE_OPTIONAL_FSCTLS Condition="'$(DOKAN_ENABLE_OPTIONAL_FSCTLS)' == ''">1</DOKAN_ENABLE_OPTIONAL_FSCTLS>
+    <DOKAN_TREAT_WARNING_AS_ERROR Condition="'$(DOKAN_TREAT_WARNING_AS_ERROR)' == ''">false</DOKAN_TREAT_WARNING_AS_ERROR>
+  </PropertyGroup>
   <PropertyGroup />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <CodeAnalysisRuleSet>$(WDKContentRoot)CodeAnalysis\DriverRecommendedRules.ruleset</CodeAnalysisRuleSet>
@@ -158,34 +162,34 @@
       <TreatLinkerWarningAsErrors>false</TreatLinkerWarningAsErrors>
     </Link>
     <ClCompile>
-      <TreatWarningAsError>false</TreatWarningAsError>
+      <TreatWarningAsError>$(DOKAN_TREAT_WARNING_AS_ERROR)</TreatWarningAsError>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_ARM64_;ARM64;_USE_DECLSPECS_FOR_SAL=1;STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);DOKAN_ENABLE_NETWORK_FS=$(DOKAN_ENABLE_NETWORK_FS);DOKAN_ENABLE_OPTIONAL_FSCTLS=$(DOKAN_ENABLE_OPTIONAL_FSCTLS);_DEBUG;_ARM64_;ARM64;_USE_DECLSPECS_FOR_SAL=1;STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <ClCompile>
-      <TreatWarningAsError>false</TreatWarningAsError>
+      <TreatWarningAsError>$(DOKAN_TREAT_WARNING_AS_ERROR)</TreatWarningAsError>
       <EnablePREfast>false</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);DOKAN_ENABLE_NETWORK_FS=$(DOKAN_ENABLE_NETWORK_FS);DOKAN_ENABLE_OPTIONAL_FSCTLS=$(DOKAN_ENABLE_OPTIONAL_FSCTLS);STD_CALL;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
-      <TreatWarningAsError>false</TreatWarningAsError>
+      <TreatWarningAsError>$(DOKAN_TREAT_WARNING_AS_ERROR)</TreatWarningAsError>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- Keep x64 KeGetCurrentIrql inline (ReadCR8): WDK 26100+ turns it into an ntoskrnl.exe import that older Windows 10 builds may not export. -->
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_DEBUG;_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);DOKAN_ENABLE_NETWORK_FS=$(DOKAN_ENABLE_NETWORK_FS);DOKAN_ENABLE_OPTIONAL_FSCTLS=$(DOKAN_ENABLE_OPTIONAL_FSCTLS);_DEBUG;_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
-      <TreatWarningAsError>false</TreatWarningAsError>
+      <TreatWarningAsError>$(DOKAN_TREAT_WARNING_AS_ERROR)</TreatWarningAsError>
       <EnablePREfast>false</EnablePREfast>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- Keep x64 KeGetCurrentIrql inline (ReadCR8): WDK 26100+ turns it into an ntoskrnl.exe import that older Windows 10 builds may not export. -->
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);DOKAN_ENABLE_NETWORK_FS=$(DOKAN_ENABLE_NETWORK_FS);DOKAN_ENABLE_OPTIONAL_FSCTLS=$(DOKAN_ENABLE_OPTIONAL_FSCTLS);_WIN64;_AMD64_;AMD64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000000;NT_INLINE_GET_CURRENT_IRQL;POOL_ZERO_DOWN_LEVEL_SUPPORT</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -208,6 +212,7 @@
     <ClCompile Include="fscontrol.c" />
     <ClCompile Include="init.c" />
     <ClCompile Include="lock.c" />
+    <ClCompile Include="network.c" />
     <ClCompile Include="notification.c" />
     <ClCompile Include="read.c" />
     <ClCompile Include="security.c" />
@@ -222,6 +227,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dokan.h" />
+    <ClInclude Include="network.h" />
     <ClInclude Include="public.h" />
     <ClInclude Include="util\fcb.h" />
     <ClInclude Include="util\irp_buffer_helper.h" />
@@ -272,4 +278,12 @@
   </PropertyGroup>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <Target Name="ValidateDokanBuildFlags" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(DOKAN_ENABLE_NETWORK_FS)' != '0' and '$(DOKAN_ENABLE_NETWORK_FS)' != '1'"
+           Text="Invalid DOKAN_ENABLE_NETWORK_FS='$(DOKAN_ENABLE_NETWORK_FS)'; expected '0' or '1'." />
+    <Error Condition="'$(DOKAN_ENABLE_OPTIONAL_FSCTLS)' != '0' and '$(DOKAN_ENABLE_OPTIONAL_FSCTLS)' != '1'"
+           Text="Invalid DOKAN_ENABLE_OPTIONAL_FSCTLS='$(DOKAN_ENABLE_OPTIONAL_FSCTLS)'; expected '0' or '1'." />
+    <Error Condition="'$(DOKAN_TREAT_WARNING_AS_ERROR)' != 'true' and '$(DOKAN_TREAT_WARNING_AS_ERROR)' != 'false'"
+           Text="Invalid DOKAN_TREAT_WARNING_AS_ERROR='$(DOKAN_TREAT_WARNING_AS_ERROR)'; expected 'true' or 'false'." />
+  </Target>
 </Project>

@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
 
@@ -492,109 +493,9 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
     } break;
 
     case IOCTL_REDIR_QUERY_PATH_EX:
-    case IOCTL_REDIR_QUERY_PATH: {
-      PQUERY_PATH_RESPONSE pathResp;
-      BOOLEAN prefixOk = FALSE;
-
-      if (dcb->UNCName != NULL && dcb->UNCName->Length > 0) {
-        if (RequestContext->Irp->RequestorMode != KernelMode) {
-          break;
-        }
-
-        WCHAR* lpPath = NULL;
-        ULONG ulPath = 0;
-
-        if (RequestContext->IrpSp->Parameters.DeviceIoControl.IoControlCode ==
-            IOCTL_REDIR_QUERY_PATH) {
-          PQUERY_PATH_REQUEST pathReq;
-
-          GET_IRP_BUFFER_OR_BREAK(RequestContext->Irp, pathReq);
-
-          DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %d",
-                             pathReq->PathNameLength);
-          DOKAN_LOG_FINE_IRP(RequestContext, "SecurityContext = %p",
-                             pathReq->SecurityContext);
-          DOKAN_LOG_FINE_IRP(
-              RequestContext, "FilePathName = %.*ls",
-              (unsigned int)(pathReq->PathNameLength / sizeof(WCHAR)),
-              pathReq->FilePathName);
-
-          lpPath = pathReq->FilePathName;
-          ulPath = pathReq->PathNameLength / sizeof(WCHAR);
-
-          if (pathReq->PathNameLength >= dcb->UNCName->Length / sizeof(WCHAR)) {
-            prefixOk = (_wcsnicmp(pathReq->FilePathName, dcb->UNCName->Buffer,
-                                  dcb->UNCName->Length / sizeof(WCHAR)) == 0);
-          }
-        } else {
-          PQUERY_PATH_REQUEST_EX pathReqEx;
-
-          GET_IRP_BUFFER_OR_BREAK(RequestContext->Irp, pathReqEx);
-
-          DOKAN_LOG_FINE_IRP(RequestContext, "pSecurityContext = %p",
-                             pathReqEx->pSecurityContext);
-          DOKAN_LOG_FINE_IRP(RequestContext, "EaLength = %d",
-                             pathReqEx->EaLength);
-          DOKAN_LOG_FINE_IRP(RequestContext, "pEaBuffer = %p",
-                             pathReqEx->pEaBuffer);
-          DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %d",
-                             pathReqEx->PathName.Length);
-          DOKAN_LOG_FINE_IRP(
-              RequestContext, "FilePathName = %*ls",
-              (unsigned int)(pathReqEx->PathName.Length / sizeof(WCHAR)),
-              pathReqEx->PathName.Buffer);
-
-          lpPath = pathReqEx->PathName.Buffer;
-          ulPath = pathReqEx->PathName.Length / sizeof(WCHAR);
-
-          if (pathReqEx->PathName.Length >= dcb->UNCName->Length) {
-            prefixOk =
-                (_wcsnicmp(pathReqEx->PathName.Buffer, dcb->UNCName->Buffer,
-                           dcb->UNCName->Length / sizeof(WCHAR)) == 0);
-          }
-        }
-
-        unsigned int i = 1;
-        for (; i < ulPath && i * sizeof(WCHAR) < dcb->UNCName->Length &&
-               !prefixOk;
-             ++i) {
-          if (_wcsnicmp(&lpPath[i], &dcb->UNCName->Buffer[i], 1) != 0) {
-            break;
-          }
-
-          if ((i + 1) * sizeof(WCHAR) < dcb->UNCName->Length) {
-            prefixOk = (dcb->UNCName->Buffer[i + 1] == L'\\');
-          }
-        }
-
-        if (!prefixOk) {
-          status = STATUS_BAD_NETWORK_PATH;
-          break;
-        }
-
-        for (;
-             i < ulPath && i * sizeof(WCHAR) < dcb->UNCName->Length && prefixOk;
-             ++i) {
-          if (_wcsnicmp(&lpPath[i], &dcb->UNCName->Buffer[i], 1) != 0) {
-            prefixOk = FALSE;
-          }
-        }
-
-        if (!prefixOk) {
-          status = STATUS_BAD_NETWORK_NAME;
-          break;
-        }
-
-        if (!PREPARE_OUTPUT(RequestContext->Irp, pathResp,
-                            /*SetInformationOnFailure=*/FALSE)) {
-          status = STATUS_BUFFER_TOO_SMALL;
-          break;
-        }
-
-        pathResp->LengthAccepted = dcb->UNCName->Length;
-        status = STATUS_SUCCESS;
-      }
-    } break;
+    case IOCTL_REDIR_QUERY_PATH:
+      status = DokanHandleQueryPathIoctl(RequestContext, dcb);
+      break;
 
     case IOCTL_STORAGE_GET_MEDIA_TYPES_EX: {
       PGET_MEDIA_TYPES mediaTypes = NULL;

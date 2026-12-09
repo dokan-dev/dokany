@@ -43,6 +43,7 @@ FSCTL_EVENT_PROCESS_N_PULL:
 */
 
 #include "dokan.h"
+#include "network.h"
 #include "util/fcb.h"
 #include "util/irp_buffer_helper.h"
 
@@ -426,13 +427,13 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
 
 // Returns TRUE (fail-closed) when the caller token is restricted, an
 // AppContainer token, or runs below Medium integrity level. Because
-// FSCTL_EVENT_RELEASE uses FILE_ANY_ACCESS on the global control device
-// (DOKAN_GLOBAL_DEVICE_NAME, default Medium IL NO_WRITE_UP), a
-// Low/Untrusted-IL, AppContainer, or restricted child process running as the
-// same user can open the control device for FILE_READ_ATTRIBUTES and send
-// FSCTL_EVENT_RELEASE. Rejecting sandboxed tokens before both privilege and
-// owner checks intentionally prevents sandboxed processes from unmounting
-// volumes via the global control device.
+// FSCTL_EVENT_RELEASE and FSCTL_SET_DEBUG_MODE use FILE_ANY_ACCESS on the
+// global control device (DOKAN_GLOBAL_DEVICE_NAME, default Medium IL
+// NO_WRITE_UP), a Low/Untrusted-IL, AppContainer, or restricted child process
+// running as the same user can open the control device for
+// FILE_READ_ATTRIBUTES and issue privileged control FSCTLs. Rejecting
+// sandboxed tokens before both privilege and owner checks prevents sandboxed
+// processes from unmounting volumes or changing the global debug mode.
 static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
   if (SeTokenIsRestricted(Token)) {
     return TRUE;
@@ -492,6 +493,68 @@ static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
   return sandboxed;
 }
 
+// Checks whether the captured caller subject context represents an unsandboxed
+// administrator or holds SeLoadDriverPrivilege (with at least
+// SecurityImpersonation when impersonating). Optionally outputs the effective
+// token so callers that perform additional owner checks avoid a second capture.
+static BOOLEAN IsCallerPrivilegedSubjectContext(
+    __inout PSECURITY_SUBJECT_CONTEXT SubjectContext,
+    __in KPROCESSOR_MODE AccessMode, __out_opt PACCESS_TOKEN *EffectiveToken) {
+  if (EffectiveToken != NULL) {
+    *EffectiveToken = NULL;
+  }
+
+  // Reject anonymous/identification-level impersonation tokens before
+  // inspecting privileges, group membership, or token user identity.
+  if (SubjectContext->ClientToken != NULL &&
+      SubjectContext->ImpersonationLevel < SecurityImpersonation) {
+    return FALSE;
+  }
+
+  PACCESS_TOKEN token = SeQuerySubjectContextToken(SubjectContext);
+  if (token == NULL || IsSandboxedCallerToken(token)) {
+    return FALSE;
+  }
+
+  if (EffectiveToken != NULL) {
+    *EffectiveToken = token;
+  }
+
+  // Elevated administrators (and LocalSystem) have BUILTIN\Administrators
+  // enabled in their effective token even when SeLoadDriverPrivilege has not
+  // been explicitly enabled in user mode.
+  if (SeTokenIsAdmin(token)) {
+    return TRUE;
+  }
+
+  PRIVILEGE_SET privilegeSet;
+  privilegeSet.PrivilegeCount = 1;
+  privilegeSet.Control = PRIVILEGE_SET_ALL_NECESSARY;
+  privilegeSet.Privilege[0].Luid =
+      RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE);
+  privilegeSet.Privilege[0].Attributes = 0;
+
+  SeLockSubjectContext(SubjectContext);
+  BOOLEAN hasLoadDriverPrivilege =
+      SePrivilegeCheck(&privilegeSet, SubjectContext, AccessMode);
+  SeUnlockSubjectContext(SubjectContext);
+  return hasLoadDriverPrivilege;
+}
+
+BOOLEAN DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext) {
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return TRUE;
+  }
+
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  SeCaptureSubjectContext(&subjectContext);
+  BOOLEAN privileged = IsCallerPrivilegedSubjectContext(
+      &subjectContext, RequestContext->Irp->RequestorMode,
+      /*EffectiveToken=*/NULL);
+  SeReleaseSubjectContext(&subjectContext);
+  return privileged;
+}
+
 BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
                                           __in_opt PDEVICE_OBJECT
                                               OwnerDeviceObject) {
@@ -500,56 +563,21 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
   }
 
   BOOLEAN authorized = FALSE;
-  BOOLEAN subjectLocked = FALSE;
   SECURITY_SUBJECT_CONTEXT subjectContext;
+  PACCESS_TOKEN token = NULL;
   PSECURITY_DESCRIPTOR deviceSd = NULL;
   BOOLEAN memoryAllocated = FALSE;
   PTOKEN_USER callerUser = NULL;
 
   SeCaptureSubjectContext(&subjectContext);
   __try {
-    // Reject anonymous/identification-level impersonation tokens before
-    // inspecting privileges, group membership, or token user identity.
-    if (subjectContext.ClientToken != NULL &&
-        subjectContext.ImpersonationLevel < SecurityImpersonation) {
-      __leave;
-    }
-
-    PACCESS_TOKEN token = SeQuerySubjectContextToken(&subjectContext);
-    if (token == NULL) {
-      __leave;
-    }
-
-    if (IsSandboxedCallerToken(token)) {
-      __leave;
-    }
-
-    // Elevated administrators (and LocalSystem) have BUILTIN\Administrators
-    // enabled in their effective token even when SeLoadDriverPrivilege has not
-    // been explicitly enabled in user mode.
-    if (SeTokenIsAdmin(token)) {
+    if (IsCallerPrivilegedSubjectContext(
+            &subjectContext, RequestContext->Irp->RequestorMode, &token)) {
       authorized = TRUE;
       __leave;
     }
 
-    PRIVILEGE_SET privilegeSet;
-    privilegeSet.PrivilegeCount = 1;
-    privilegeSet.Control = PRIVILEGE_SET_ALL_NECESSARY;
-    privilegeSet.Privilege[0].Luid =
-        RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE);
-    privilegeSet.Privilege[0].Attributes = 0;
-    SeLockSubjectContext(&subjectContext);
-    subjectLocked = TRUE;
-    BOOLEAN hasLoadDriverPrivilege = SePrivilegeCheck(
-        &privilegeSet, &subjectContext, RequestContext->Irp->RequestorMode);
-    SeUnlockSubjectContext(&subjectContext);
-    subjectLocked = FALSE;
-    if (hasLoadDriverPrivilege) {
-      authorized = TRUE;
-      __leave;
-    }
-
-    if (OwnerDeviceObject == NULL) {
+    if (token == NULL || OwnerDeviceObject == NULL) {
       __leave;
     }
 
@@ -583,9 +611,6 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
       authorized = TRUE;
     }
   } __finally {
-    if (subjectLocked) {
-      SeUnlockSubjectContext(&subjectContext);
-    }
     if (callerUser != NULL) {
       ExFreePoolWithTag(callerUser, 0);
     }
@@ -649,7 +674,7 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
   PDEVICE_OBJECT volumeDeviceObject =
       mountEntry->MountControl.VolumeDeviceObject;
   PDEVICE_OBJECT ownerDeviceObject =
-      (mountEntry->MountControl.Type == FILE_DEVICE_NETWORK_FILE_SYSTEM)
+      DokanIsNetworkFileSystem(mountEntry->MountControl.Type)
           ? volumeDeviceObject
           : mountEntry->MountControl.DiskDeviceObject;
   if (volumeDeviceObject != NULL) {
