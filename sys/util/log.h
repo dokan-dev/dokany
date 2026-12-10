@@ -77,9 +77,11 @@ VOID IncrementVcbLogCacheCount();
 #endif
 
 // Main print function which should not be used directly.
-#define DDbgPrint(Format, ...)                        \
-  KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL, \
-             "[" DOKAN_DRIVER_NAME_STR "]" Format "\n", __VA_ARGS__));
+// Uses __VA_OPT__ (supported by MSVC's conforming preprocessor under /std:c11).
+#define DDbgPrint(Format, ...)                                        \
+  KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                 \
+             "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, ) \
+             __VA_ARGS__));
 
 #define DOKAN_PUSH_LOG(RequestContext, Format, ...)                          \
   {                                                                          \
@@ -91,19 +93,19 @@ VOID IncrementVcbLogCacheCount();
     RtlTimeToTimeFields(&LocalTime, &TimeFields);                            \
     PushDokanLogEntry(RequestContext, "[%02d:%02d:%02d.%03d]" Format,        \
                       TimeFields.Hour, TimeFields.Minute, TimeFields.Second, \
-                      TimeFields.Milliseconds, __VA_ARGS__);                 \
+                      TimeFields.Milliseconds __VA_OPT__(, ) __VA_ARGS__);   \
   }
 
 // Log and push to the cache the log message
-#define DOKAN_CACHED_LOG(RequestContext, Format, ...)                  \
-  {                                                                    \
-    KIRQL Kirql = KeGetCurrentIrql();                                  \
-    if (g_Debug) {                                                     \
-      DDbgPrint("[%d]" Format, Kirql, __VA_ARGS__)                     \
-    }                                                                  \
-    if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled(RequestContext)) { \
-      DOKAN_PUSH_LOG(RequestContext, Format, __VA_ARGS__)              \
-    }                                                                  \
+#define DOKAN_CACHED_LOG(RequestContext, Format, ...)                   \
+  {                                                                     \
+    KIRQL Kirql = KeGetCurrentIrql();                                   \
+    if (g_Debug) {                                                      \
+      DDbgPrint("[%d]" Format, Kirql __VA_OPT__(, ) __VA_ARGS__)        \
+    }                                                                   \
+    if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled(RequestContext)) {  \
+      DOKAN_PUSH_LOG(RequestContext, Format __VA_OPT__(, ) __VA_ARGS__) \
+    }                                                                   \
   }
 
 // Log without caching the message. Must be only used for logging during the log
@@ -119,9 +121,10 @@ VOID IncrementVcbLogCacheCount();
 #define DOKAN_LOG_HEADER "[" __FUNCTION__ "]"
 
 // Internal formating log function.
-#define DOKAN_LOG_INTERNAL(RequestContext, Format, ...)                    \
-  if (!RequestContext || !RequestContext->DoNotLogActivity) {              \
-    DOKAN_CACHED_LOG(RequestContext, DOKAN_LOG_HEADER Format, __VA_ARGS__) \
+#define DOKAN_LOG_INTERNAL(RequestContext, Format, ...)                  \
+  if (!RequestContext || !RequestContext->DoNotLogActivity) {            \
+    DOKAN_CACHED_LOG(RequestContext,                                     \
+                     DOKAN_LOG_HEADER Format __VA_OPT__(, ) __VA_ARGS__) \
   }
 
 // Default log function.
@@ -132,26 +135,29 @@ VOID IncrementVcbLogCacheCount();
   } while (0)
 
 // Default log function with variable params.
-#define DOKAN_LOG_(Format, ...)                                   \
-  do {                                                            \
-    PREQUEST_CONTEXT dRequestContext = NULL;                      \
-    DOKAN_LOG_INTERNAL(dRequestContext, ": " Format, __VA_ARGS__) \
+#define DOKAN_LOG_(Format, ...)                                \
+  do {                                                         \
+    PREQUEST_CONTEXT dRequestContext = NULL;                   \
+    DOKAN_LOG_INTERNAL(dRequestContext,                        \
+                       ": " Format __VA_OPT__(, ) __VA_ARGS__) \
   } while (0)
 
 // Logging function that should be used in an Irp context.
-#define DOKAN_LOG_FINE_IRP(RequestContext, Format, ...) \
-  DOKAN_LOG_INTERNAL(RequestContext, "[%p]: " Format,   \
-                     (RequestContext ? RequestContext->Irp : 0), __VA_ARGS__)
+#define DOKAN_LOG_FINE_IRP(RequestContext, Format, ...)                       \
+  DOKAN_LOG_INTERNAL(RequestContext, "[%p]: " Format,                         \
+                     (RequestContext ? RequestContext->Irp : 0)__VA_OPT__(, ) \
+                     __VA_ARGS__)
 
 // Logging function that should be used in an VCB context.
-#define DOKAN_LOG_VCB(dVcb, Format, ...)                               \
-  do {                                                                 \
-    REQUEST_CONTEXT vcbRequestContext;                                 \
-    RtlZeroMemory(&vcbRequestContext, sizeof(REQUEST_CONTEXT));        \
-    vcbRequestContext.DoNotLogActivity = FALSE;                        \
-    vcbRequestContext.Vcb = (dVcb);                                    \
-    vcbRequestContext.Dcb = (dVcb)->Dcb;                               \
-    DOKAN_LOG_INTERNAL((&vcbRequestContext), ": " Format, __VA_ARGS__) \
+#define DOKAN_LOG_VCB(dVcb, Format, ...)                        \
+  do {                                                          \
+    REQUEST_CONTEXT vcbRequestContext;                          \
+    RtlZeroMemory(&vcbRequestContext, sizeof(REQUEST_CONTEXT)); \
+    vcbRequestContext.DoNotLogActivity = FALSE;                 \
+    vcbRequestContext.Vcb = (dVcb);                             \
+    vcbRequestContext.Dcb = (dVcb)->Dcb;                        \
+    DOKAN_LOG_INTERNAL((&vcbRequestContext),                    \
+                       ": " Format __VA_OPT__(, ) __VA_ARGS__)  \
   } while (0)
 
 // Only allow logging events that are not pulling events to avoid unnecessary log
@@ -163,23 +169,24 @@ VOID IncrementVcbLogCacheCount();
        FSCTL_EVENT_PROCESS_N_PULL)
 
 // Log the Irp FSCTL or IOCTL Control code.
-#define DOKAN_LOG_IOCTL(RequestContext, ControlCode, format, ...)              \
-  do {                                                                         \
-    if (!RequestContext->DoNotLogActivity) {                                   \
-      DOKAN_LOG_INTERNAL(RequestContext, "[%p][%s]: " format,                  \
-                         RequestContext->Irp, DokanGetIoctlStr(ControlCode),   \
-                         __VA_ARGS__)                                          \
-    }                                                                          \
+#define DOKAN_LOG_IOCTL(RequestContext, ControlCode, format, ...)   \
+  do {                                                              \
+    if (!RequestContext->DoNotLogActivity) {                        \
+      DOKAN_LOG_INTERNAL(                                           \
+          RequestContext, "[%p][%s]: " format, RequestContext->Irp, \
+          DokanGetIoctlStr(ControlCode) __VA_OPT__(, ) __VA_ARGS__) \
+    }                                                               \
   } while (0)
 
 // Log the whole Irp informations.
-#define DOKAN_LOG_MJ_IRP(RequestContext, Format, ...)                          \
-  DOKAN_LOG_INTERNAL(                                                          \
-      RequestContext, "[%p][%s][%s][%s]: " Format, RequestContext->Irp,        \
-      DokanGetIdTypeStr(RequestContext->DeviceObject->DeviceExtension),        \
-      DokanGetMajorFunctionStr(RequestContext->IrpSp->MajorFunction),          \
-      DokanGetMinorFunctionStr(RequestContext->IrpSp->MajorFunction,           \
-                               RequestContext->IrpSp->MinorFunction),          \
+#define DOKAN_LOG_MJ_IRP(RequestContext, Format, ...)                   \
+  DOKAN_LOG_INTERNAL(                                                   \
+      RequestContext, "[%p][%s][%s][%s]: " Format, RequestContext->Irp, \
+      DokanGetIdTypeStr(RequestContext->DeviceObject->DeviceExtension), \
+      DokanGetMajorFunctionStr(RequestContext->IrpSp->MajorFunction),   \
+      DokanGetMinorFunctionStr(RequestContext->IrpSp->MajorFunction,    \
+                               RequestContext->IrpSp->MinorFunction)    \
+          __VA_OPT__(, )                                                \
       __VA_ARGS__)
 
 // Log the Irp at dispatch time.

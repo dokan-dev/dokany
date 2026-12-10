@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ## [Unreleased] - 3.0.0.1000
 
 ### Added
+- Kernel / Testing - Add portable pure-C11 (`uint16_t`-only) `sys/core/`
+  modules (`wire_validate`, `path_rules`, `irp_math`) with GoogleTest CMake
+  suite (`tests/sys_core/`), enable `stdc11` in `sys/sys.vcxproj` and
+  `dokan/dokan.vcxproj`, and add Layer 2 compile-time ABI assertions in
+  `sys/abi_static_asserts.c` (#1409).
 - FsTest - Add standalone C++20 NTFS conformance test suite and CLI runner (`tests/fstest/`: `ntfs_helpers`, 472-test `ntfs_suite` across 12 NTFS domains, `dokan_fstest.exe` baseline/scorecard runner, `memfs`/`mirror` baseline manifests, and `CONFORMANCE_GAPS.md` defect catalog) (#1365).
 - Documentation - Add `winget` installation instructions (#1319).
 

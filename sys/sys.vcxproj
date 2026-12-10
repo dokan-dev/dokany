@@ -137,6 +137,11 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
+      <!-- Keep both LanguageStandard_C and explicit /std:c11: some WDK
+           WindowsKernelModeDriver10.0 MSBuild targets do not forward
+           LanguageStandard_C into CL command lines reliably. -->
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
       <ControlFlowGuard>Guard</ControlFlowGuard>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <SupportJustMyCode>false</SupportJustMyCode>
@@ -197,9 +202,13 @@
     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="abi_static_asserts.c" />
     <ClCompile Include="access.c" />
     <ClCompile Include="cleanup.c" />
     <ClCompile Include="close.c" />
+    <ClCompile Include="core\irp_math.c" />
+    <ClCompile Include="core\path_rules.c" />
+    <ClCompile Include="core\wire_validate.c" />
     <ClCompile Include="create.c" />
     <ClCompile Include="device.c" />
     <ClCompile Include="directory.c" />
@@ -226,6 +235,10 @@
     <ClCompile Include="write.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="core\core_types.h" />
+    <ClInclude Include="core\irp_math.h" />
+    <ClInclude Include="core\path_rules.h" />
+    <ClInclude Include="core\wire_validate.h" />
     <ClInclude Include="dokan.h" />
     <ClInclude Include="network.h" />
     <ClInclude Include="public.h" />

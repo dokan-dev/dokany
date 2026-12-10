@@ -1,0 +1,54 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#ifndef DOKAN_CORE_PATH_RULES_H_
+#define DOKAN_CORE_PATH_RULES_H_
+
+#include "core_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Returns true if UTF-16 byte sequence `str` (`str_bytes` bytes) begins with
+// `prefix` (`prefix_bytes` bytes). Rejects odd byte lengths; an empty prefix
+// (`prefix_bytes == 0`) matches any even-length `str` (including NULL with 0
+// bytes), while a NULL `prefix` or `str` with `prefix_bytes > 0` returns false.
+bool DokanCoreStartsWithUtf16(const uint16_t *str, size_t str_bytes,
+                              const uint16_t *prefix, size_t prefix_bytes);
+
+// Returns true if `mount_point` (of length `byte_len` bytes) has the exact
+// form `\DosDevices\<X>:` (28 bytes) or `\DosDevices\<X>:\0` (30 bytes with
+// trailing NUL code unit).
+bool DokanCoreIsMountPointDriveLetter(const uint16_t *mount_point,
+                                      size_t byte_len);
+
+// Searches up to the first `INT32_MAX` UTF-16 code units of `str`
+// (`byte_len / 2` code units) for the first occurrence of `target`. Returns
+// its 0-based code-unit index, or -1 if `str` is NULL or `target` is not found
+// within that range.
+int32_t DokanCoreSearchUtf16Char(const uint16_t *str, size_t byte_len,
+                                 uint16_t target);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // DOKAN_CORE_PATH_RULES_H_

@@ -96,22 +96,22 @@ static VOID DokanDbgPrintW(LPCWSTR format, ...) {
 
 #if defined(_MSC_VER)
 
-#define DbgPrint(format, ...)                                                  \
-  do {                                                                         \
-    if (g_DebugMode) {                                                         \
-      DokanDbgPrint(format, __VA_ARGS__);                                      \
-    }                                                                          \
-  }                                                                            \
-  __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0)          \
+#define DbgPrint(...)                                                 \
+  do {                                                                \
+    if (g_DebugMode) {                                                \
+      DokanDbgPrint(__VA_ARGS__);                                     \
+    }                                                                 \
+  }                                                                   \
+  __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0) \
       __pragma(warning(pop))
 
-#define DbgPrintW(format, ...)                                                 \
-  do {                                                                         \
-    if (g_DebugMode) {                                                         \
-      DokanDbgPrintW(format, __VA_ARGS__);                                     \
-    }                                                                          \
-  }                                                                            \
-  __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0)          \
+#define DbgPrintW(...)                                                \
+  do {                                                                \
+    if (g_DebugMode) {                                                \
+      DokanDbgPrintW(__VA_ARGS__);                                    \
+    }                                                                 \
+  }                                                                   \
+  __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0) \
       __pragma(warning(pop))
 
 #endif // defined(_MSC_VER)

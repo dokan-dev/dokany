@@ -30,14 +30,24 @@ changes:
    .\scripts\build_fstest.ps1 -Configuration Release -VerifyStaticCrt -WarningsAsErrors
    ```
 
-3. **Validate conformance documentation, baselines, and SPDX headers** whenever
+3. **Build and run `sys/core/` pure-C11 unit tests** (`tests/sys_core/`,
+   Linux or Windows; on Windows add `--config Release` / `-C Release`, see
+   [`sys/core/README.md`](sys/core/README.md)):
+
+   ```bash
+   cmake -S tests/sys_core -B tests/sys_core/build -DSYS_CORE_SANITIZERS=ON
+   cmake --build tests/sys_core/build
+   ctest --test-dir tests/sys_core/build --output-on-failure
+   ```
+
+4. **Validate conformance documentation, baselines, and SPDX headers** whenever
    touching `tests/fstest/`:
 
    ```bash
    python3 tests/fstest/scripts/check_conformance_docs.py
    ```
 
-4. **Format modified C/C++ lines** against `.clang-format`:
+5. **Format modified C/C++ lines** against `.clang-format`:
 
    ```bash
    git clang-format --style=file --extensions c,h,cc,cpp,cxx,hpp,hxx origin/master
@@ -47,13 +57,13 @@ changes:
    version, add `--binary <path to LLVM 21 clang-format>` (for example
    `--binary clang-format-21` on Ubuntu).
 
-5. **Run CI script unit tests** when modifying CI scripts or workflows:
+6. **Run CI script unit tests** when modifying CI scripts or workflows:
 
    ```bash
    ./scripts/ci/test_ci_scripts.sh
    ```
 
-6. **Run `clang-tidy` locally** against `.clang-tidy`:
+7. **Run `clang-tidy` locally** against `.clang-tidy`:
    - In Visual Studio, enable Clang-Tidy code analysis on edited files (Visual
      Studio discovers the root `.clang-tidy` automatically).
    - For `tests/fstest/`, pass `-CMakeExtraArgs @('-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')`
@@ -96,9 +106,11 @@ real-OS VM testing architecture.
 - Use **`BOOL`** (`TRUE`/`FALSE`) in user-mode Win32 C (`dokan/`,
   `samples/dokan_mirror/`, `dokan_control/`, `dokan_np/`) and **`bool`**
   (`true`/`false`) in C++ for local boolean flags and helpers.
-- Use **`BOOLEAN`** for kernel-mode WDK C (`sys/`), `[MS-FSCC]`/WDK wire
-  structures, and native NT API signatures (`NtQueryDirectoryFile`,
-  `FILE_DISPOSITION_INFORMATION`, etc.).
+- Use **`BOOLEAN`** for kernel-mode WDK C (`sys/` outside `sys/core/`),
+  `[MS-FSCC]`/WDK wire structures, and native NT API signatures
+  (`NtQueryDirectoryFile`, `FILE_DISPOSITION_INFORMATION`, etc.). Inside
+  portable pure-C11 `sys/core/`, use C11 **`bool`** (`true`/`false`) and
+  fixed-width integer types (`sys/core/core_types.h`) with no WDK headers.
 - **No boolean-ternary noise:** write `BOOL ok = (flags & BIT) != 0;` rather
   than `(flags & BIT) != 0 ? TRUE : FALSE` (or `(BOOLEAN)(cond)` when assigning
   a `BOOLEAN`).
