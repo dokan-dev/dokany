@@ -18,6 +18,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "../core/path_rules.h"
 #include "../dokan.h"
 #include "str.h"
 
@@ -97,18 +98,13 @@ BOOLEAN StartsWith(__in const UNICODE_STRING* Str,
     return TRUE;
   }
 
-  if (Str == NULL || Prefix->Length > Str->Length) {
+  if (Str == NULL) {
     return FALSE;
   }
 
-  USHORT charCount = Prefix->Length / sizeof(WCHAR);
-  for (USHORT i = 0; i < charCount; ++i) {
-    if (Str->Buffer[i] != Prefix->Buffer[i]) {
-      return FALSE;
-    }
-  }
-
-  return TRUE;
+  return (BOOLEAN)DokanCoreStartsWithUtf16(
+      (const uint16_t *)Str->Buffer, Str->Length,
+      (const uint16_t *)Prefix->Buffer, Prefix->Length);
 }
 
 BOOLEAN StartsWithDosDevicesPrefix(__in const UNICODE_STRING* Str) {
@@ -159,17 +155,11 @@ PUNICODE_STRING ChangePrefix(const UNICODE_STRING* Str,
 }
 
 BOOLEAN IsMountPointDriveLetter(__in const UNICODE_STRING* MountPoint) {
-  size_t colonIndex = g_DosDevicesPrefix.Length / sizeof(WCHAR) + 1;
-  size_t driveLetterLength = g_DosDevicesPrefix.Length + 2 * sizeof(WCHAR);
-  BOOLEAN nonTerminatedDriveLetterLength =
-      MountPoint->Length == driveLetterLength;
-  BOOLEAN nullTerminatedDriveLetterLength =
-      MountPoint->Length == driveLetterLength + sizeof(WCHAR)
-      && MountPoint->Buffer[colonIndex + 1] == L'\0';
-  // Note: the size range is for an optional null char.
-  return StartsWithDosDevicesPrefix(MountPoint)
-      && (nonTerminatedDriveLetterLength || nullTerminatedDriveLetterLength)
-      && MountPoint->Buffer[colonIndex] == L':';
+  if (MountPoint == NULL) {
+    return FALSE;
+  }
+  return (BOOLEAN)DokanCoreIsMountPointDriveLetter(
+      (const uint16_t *)MountPoint->Buffer, MountPoint->Length);
 }
 
 ULONG DokanSearchWcharinUnicodeStringWithUlong(
@@ -206,10 +196,6 @@ LONG DokanSearchUnicodeStringChar(__in PUNICODE_STRING UnicodeString,
 
 LONG DokanSearchStringChar(__in PWCHAR String, __in ULONG Length,
                            __in WCHAR Char) {
-  for (ULONG i = 0; i < Length / sizeof(WCHAR); ++i) {
-    if (String[i] == Char) {
-      return i;
-    }
-  }
-  return -1;
+  return DokanCoreSearchUtf16Char((const uint16_t *)String, Length,
+                                  (uint16_t)Char);
 }

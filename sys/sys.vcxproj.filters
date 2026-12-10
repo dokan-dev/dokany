@@ -17,6 +17,12 @@
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A14}</UniqueIdentifier>
       <Extensions>inf;inv;inx;mof;mc;</Extensions>
     </Filter>
+    <Filter Include="Header Files\core">
+      <UniqueIdentifier>{6a50a3c7-1e8b-4a94-94b1-4b4cb0e17201}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\core">
+      <UniqueIdentifier>{8d71c4d2-3c1a-4b5e-8d9f-2f89c3b61a02}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Header Files\util">
       <UniqueIdentifier>{c53075fc-b3b8-49c2-ac3d-d1e93402c45b}</UniqueIdentifier>
     </Filter>
@@ -25,6 +31,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="abi_static_asserts.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="access.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -91,6 +100,15 @@
     <ClCompile Include="dispatch.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="core\irp_math.c">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\path_rules.c">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\wire_validate.c">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
     <ClCompile Include="util\irp_buffer_helper.c">
       <Filter>Source Files\util</Filter>
     </ClCompile>
@@ -116,6 +134,18 @@
     </ClInclude>
     <ClInclude Include="public.h">
       <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="core\core_types.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\irp_math.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\path_rules.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\wire_validate.h">
+      <Filter>Header Files\core</Filter>
     </ClInclude>
     <ClInclude Include="util\irp_buffer_helper.h">
       <Filter>Header Files\util</Filter>

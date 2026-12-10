@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/wire_validate.h"
 #include "dokan.h"
 #include "network.h"
 #include "util/irp_buffer_helper.h"
@@ -608,25 +609,22 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
 static BOOLEAN TryGetEventInfoSize(__in ULONG MajorFunction,
                                    __in PEVENT_INFORMATION EventInfo,
                                    __out PULONG EventInfoSize) {
-  if (MajorFunction == IRP_MJ_WRITE) {
-    // For writes only, the reply is a fixed size and the BufferLength inside it
-    // is the "bytes written" value as opposed to the reply size.
+  // For writes, BufferLength carries bytes written rather than inline Buffer
+  // bytes. For QuerySecurity buffer-overflow replies, BufferLength reports the
+  // required security descriptor size rather than inline payload bytes.
+  if (MajorFunction == IRP_MJ_WRITE ||
+      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
+       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
     *EventInfoSize = sizeof(EVENT_INFORMATION);
     return TRUE;
   }
-  if (MajorFunction == IRP_MJ_QUERY_SECURITY &&
-      EventInfo->Status == STATUS_BUFFER_OVERFLOW) {
-    // For QuerySecurity buffer-overflow replies, BufferLength reports the
-    // required descriptor size rather than payload bytes in Buffer.
-    *EventInfoSize = sizeof(EVENT_INFORMATION);
-    return TRUE;
-  }
-  const ULONG headerSize = FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]);
-  if (EventInfo->BufferLength > MAXULONG - headerSize) {
+  uint32_t computedSize = 0;
+  if (!DokanCoreCalcReplySize(sizeof(EVENT_INFORMATION),
+                              FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]),
+                              EventInfo->BufferLength, &computedSize)) {
     return FALSE;
   }
-  *EventInfoSize = max((ULONG)sizeof(EVENT_INFORMATION),
-                       headerSize + EventInfo->BufferLength);
+  *EventInfoSize = computedSize;
   return TRUE;
 }
 

@@ -18,6 +18,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "../core/irp_math.h"
 #include "../dokan.h"
 #include "irp_buffer_helper.h"
 
@@ -148,14 +149,16 @@ BOOLEAN ExtendOutputBufferBySize(_Inout_ PIRP Irp, _In_ ULONG AdditionalSize,
     // This is really misuse of the function.
     return FALSE;
   }
-  if (providedSize < usedSize + AdditionalSize) {
+  size_t newUsedSize = usedSize;
+  if (!DokanCoreCalcExtendOutput(providedSize, usedSize, AdditionalSize,
+                                 &newUsedSize)) {
     if (UpdateInformationOnFailure) {
-      Irp->IoStatus.Information += AdditionalSize;
+      Irp->IoStatus.Information = newUsedSize;
     }
     return FALSE;
   }
   RtlZeroMemory(buffer + usedSize, AdditionalSize);
-  Irp->IoStatus.Information += AdditionalSize;
+  Irp->IoStatus.Information = newUsedSize;
   return TRUE;
 }
 
@@ -181,8 +184,14 @@ BOOLEAN AppendVarSizeOutputString(_Inout_ PIRP Irp, _Inout_ PVOID Dest,
                                   UpdateInformationOnFailure)) {
       if (FillSpaceWithPartialString) {
         ULONG providedSize = GetProvidedOutputSize(Irp);
-        // Only copy whole characters, like NTFS.
-        copySize = (providedSize - destOffset) & ~(ULONG_PTR)1;
+        size_t partialBytes = 0;
+        // ExtendOutputBufferBySize already failed, so full fit is unreachable;
+        // compute the largest whole UTF-16 prefix that fits, like NTFS.
+        BOOLEAN fits = (BOOLEAN)DokanCoreCalcPartialUtf16Copy(
+            providedSize, destOffset, Str->Length, &partialBytes);
+        ASSERT(!fits);
+        DBG_UNREFERENCED_LOCAL_VARIABLE(fits);
+        copySize = partialBytes;
         Irp->IoStatus.Information = copySize + destOffset;
       } else {
         return FALSE;
