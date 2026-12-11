@@ -1,0 +1,64 @@
+# Generated at installer build time from dokan_wix/version.xml.
+# Architecture validation is intentionally performed in DokanConfig.cmake so an
+# x64 Dokan SDK installation (which ships both x64 and WOW64 Win32 libraries) is
+# not rejected prematurely when configuring a 32-bit (-A Win32) consumer build.
+
+set(PACKAGE_VERSION "@DOKAN_VERSION@")
+set(_dokan_package_major "@DOKAN_MAJOR_VERSION@")
+
+if(PACKAGE_FIND_VERSION_RANGE)
+  if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION_MIN)
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+  elseif(PACKAGE_FIND_VERSION_RANGE_MAX STREQUAL "EXCLUDE")
+    if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION_MAX)
+      set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    else()
+      set(PACKAGE_VERSION_COMPATIBLE FALSE)
+    endif()
+  else()
+    # Inclusive upper bound: compare using the precision specified in MAX so
+    # ranges like 3.0...3.0 accept 3.0.0.1000 while rejecting 3.1.0.1000.
+    string(REPLACE "." ";" _dokan_ver_parts "${PACKAGE_VERSION}")
+    list(LENGTH _dokan_ver_parts _dokan_ver_len)
+    set(_dokan_max_count "${PACKAGE_FIND_VERSION_MAX_COUNT}")
+    if(NOT _dokan_max_count OR _dokan_max_count GREATER _dokan_ver_len)
+      set(_dokan_max_count "${_dokan_ver_len}")
+    endif()
+    set(_dokan_cmp_parts "")
+    set(_dokan_idx 0)
+    while(_dokan_idx LESS _dokan_max_count)
+      list(GET _dokan_ver_parts ${_dokan_idx} _dokan_part)
+      list(APPEND _dokan_cmp_parts "${_dokan_part}")
+      math(EXPR _dokan_idx "${_dokan_idx} + 1")
+    endwhile()
+    string(REPLACE ";" "." _dokan_cmp_ver "${_dokan_cmp_parts}")
+
+    if(_dokan_cmp_ver VERSION_GREATER PACKAGE_FIND_VERSION_MAX)
+      set(PACKAGE_VERSION_COMPATIBLE FALSE)
+    else()
+      set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    endif()
+
+    unset(_dokan_ver_parts)
+    unset(_dokan_ver_len)
+    unset(_dokan_max_count)
+    unset(_dokan_cmp_parts)
+    unset(_dokan_idx)
+    unset(_dokan_part)
+    unset(_dokan_cmp_ver)
+  endif()
+elseif("${PACKAGE_FIND_VERSION}" STREQUAL "")
+  set(PACKAGE_VERSION_COMPATIBLE TRUE)
+else()
+  if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION
+     OR NOT _dokan_package_major STREQUAL "${PACKAGE_FIND_VERSION_MAJOR}")
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+  else()
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    if(PACKAGE_FIND_VERSION VERSION_EQUAL PACKAGE_VERSION)
+      set(PACKAGE_VERSION_EXACT TRUE)
+    endif()
+  endif()
+endif()
+
+unset(_dokan_package_major)

@@ -1,0 +1,4 @@
+# Generated at installer build time from dokan_wix/version.xml.
+set(_DOKAN_PACKAGE_VERSION "@DOKAN_VERSION@")
+set(_DOKAN_MAJOR_VERSION "@DOKAN_MAJOR_VERSION@")
+set(_DOKAN_INSTALLED_ARCHS "@DOKAN_INSTALLED_ARCHS@")

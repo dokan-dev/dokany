@@ -1,17 +1,80 @@
-﻿$ErrorActionPreference = 'Stop';
+﻿$ErrorActionPreference = 'Stop'
 
-$packageName    = 'dokany3'
-$toolsDir       = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
-$file64         = "$toolsDir\Dokan_x64.msi"
+$packageName = 'dokany3'
+$toolsDir    = Split-Path -Parent $MyInvocation.MyCommand.Definition
+$fileX64     = Join-Path $toolsDir 'Dokan_x64.msi'
+$fileArm64   = Join-Path $toolsDir 'Dokan_ARM64.msi'
 
-$packageArgs = @{
-  packageName   = $packageName
-  fileType      = 'MSI'
-  silentArgs    = "/passive /norestart"
-  file64        = $file64
-  validExitCodes= @(0, 3010, 1641)
-  softwareName  = 'Dokan Library 3*'
+# Read the native OS architecture from the HKLM Session Manager key first:
+# Chocolatey often runs inside an x64- or WOW64-emulated PowerShell host on
+# Windows ARM64, where process environment variables report AMD64/x86 instead
+# of the true native ARM64 OS architecture needed to pick the right kernel MSI.
+function Get-NativeOsArch {
+    try {
+        $regArch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' `
+            -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        if (-not [string]::IsNullOrWhiteSpace($regArch)) {
+            return [string]$regArch
+        }
+    } catch {
+        Write-Verbose "Registry architecture lookup failed; falling back to environment: $($_.Exception.Message)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+        return [string]$env:PROCESSOR_ARCHITEW6432
+    }
+    return [string]$env:PROCESSOR_ARCHITECTURE
 }
 
-Install-ChocolateyInstallPackage @packageArgs
-Remove-Item $file64 -Force -EA SilentlyContinue | Out-Null
+$nativeArch = Get-NativeOsArch
+$selectedMsi = ''
+if ($nativeArch -ieq 'ARM64') {
+    $selectedMsi = $fileArm64
+} elseif ($nativeArch -ieq 'AMD64') {
+    $selectedMsi = $fileX64
+} else {
+    throw "Dokan 3.x requires 64-bit Windows (x64 or ARM64); detected unsupported architecture '$nativeArch'."
+}
+
+if (-not (Test-Path -LiteralPath $selectedMsi -PathType Leaf)) {
+    throw "Expected Dokan 3.x MSI for architecture '$nativeArch' not found: $selectedMsi"
+}
+
+$pp = Get-PackageParameters
+$installDevFiles = $false
+if ($pp.ContainsKey('DevFiles')) {
+    $rawVal = [string]$pp['DevFiles']
+    if ($rawVal -notin @('0', 'false', 'False', 'no', 'No')) {
+        $installDevFiles = $true
+    }
+}
+
+$pkgVer = if (-not [string]::IsNullOrWhiteSpace($env:chocolateyPackageVersion)) {
+    $env:chocolateyPackageVersion
+} else {
+    '3'
+}
+$logFile = Join-Path $env:TEMP "$packageName.$pkgVer.MsiInstall.log"
+$silentArgs = "/qn /norestart /l*v `"$logFile`""
+if ($installDevFiles) {
+    # Pass ADDLOCAL alongside INSTALLDEVFILES=1 so both fresh installs/upgrades
+    # and same-version maintenance reinstalls (--force --params "'/DevFiles'")
+    # add the development features without dropping DokanDriverFeature.
+    $silentArgs += ' INSTALLDEVFILES=1 ADDLOCAL=DokanDriverFeature,DokanDevFeature,DokanLibBFeature,DokanPDBFeature'
+}
+
+$packageArgs = @{
+    packageName    = $packageName
+    fileType       = 'MSI'
+    file           = $selectedMsi
+    file64         = $selectedMsi
+    silentArgs     = $silentArgs
+    validExitCodes = @(0, 3010, 1641)
+    softwareName   = 'Dokan Library 3*'
+}
+
+try {
+    Install-ChocolateyInstallPackage @packageArgs
+} finally {
+    Remove-Item -LiteralPath $fileX64 -Force -ErrorAction SilentlyContinue | Out-Null
+    Remove-Item -LiteralPath $fileArm64 -Force -ErrorAction SilentlyContinue | Out-Null
+}

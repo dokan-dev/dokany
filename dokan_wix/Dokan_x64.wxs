@@ -100,6 +100,9 @@
 				<ComponentRef Id="IncludeFuseFilesComponent"/>
 				<ComponentRef Id="LibFilesComponent"/>
 				<ComponentRef Id="LibX86FilesComponent"/>
+				<ComponentRef Id="CmakeConfigFilesComponent"/>
+				<ComponentRef Id="CmakePackageRegistryComponent"/>
+				<ComponentRef Id="CmakePackageRegistryX86Component"/>
 				<ComponentRef Id="SampleMirrorFilesComponent"/>
 				<ComponentRef Id="SampleMirrorFilesComponentX86"/>
 				<ComponentRef Id="SampleMemFSFilesComponent"/>
@@ -161,6 +164,20 @@
 							<File Id="dokanfuseLIB" Source="..\x64\$(var.Configuration)\dokanfuse$(var.MajorVersion).lib" Name="dokanfuse$(var.MajorVersion).lib" KeyPath="no"/>
 							<File Id="dokannpLIB" Source="..\x64\$(var.Configuration)\dokannp$(var.MajorVersion).lib" Name="dokannp$(var.MajorVersion).lib" KeyPath="no"/>
 						</Component>
+						<Directory Id="CMAKEDIR" Name="cmake">
+							<Directory Id="CMAKECONFIGDIR" Name="Dokan">
+								<Component Id="CmakeConfigFilesComponent" Guid="{CAF9AF7D-4946-4ED9-A0B0-BF4E0BD2BE34}" Bitness="always64">
+									<File Id="DokanConfigCmake" Source="..\cmake\DokanConfig.cmake" Name="DokanConfig.cmake" KeyPath="yes"/>
+									<File Id="DokanConfigVersionCmake" Source="$(var.CmakeGenDir)\DokanConfigVersion.cmake" Name="DokanConfigVersion.cmake" KeyPath="no"/>
+									<File Id="DokanTargetsMetaCmake" Source="$(var.CmakeGenDir)\DokanTargetsMeta.cmake" Name="DokanTargetsMeta.cmake" KeyPath="no"/>
+								</Component>
+								<Component Id="CmakePackageRegistryComponent" Guid="{239F961B-9D42-41B4-B4B8-078ADE4D64F5}" Bitness="always64">
+									<RegistryKey Root="HKLM" Key="SOFTWARE\Kitware\CMake\Packages\Dokan">
+										<RegistryValue Type="string" Name="DokanLibrary$(var.MajorVersion)" Value="[CMAKECONFIGDIR]" KeyPath="yes"/>
+									</RegistryKey>
+								</Component>
+							</Directory>
+						</Directory>
 					</Directory>
 					<Directory Id="X86PROGRAMSDIR" Name="x86">
 						<Component Id="X86PROGRAMFiles" Guid="{3233FBD2-CB05-4964-9AE7-93C59D6F04A6}">
@@ -312,6 +329,11 @@
 		<StandardDirectory Id="ProgramFilesFolder">
 			<Component Id="DokanDependencyProvider" Guid="{54EB5054-3C36-4387-9773-2D692343C776}" Bitness="always32">
 				<Provides Key="DokanLibrary_$(var.MajorVersion)_x64" DisplayName="$(var.ProductName) $(var.MajorVersion) (x64)"/>
+			</Component>
+			<Component Id="CmakePackageRegistryX86Component" Guid="{885D33D2-8FEB-462A-88F8-E1AEED05024B}" Bitness="always32">
+				<RegistryKey Root="HKLM" Key="SOFTWARE\Kitware\CMake\Packages\Dokan">
+					<RegistryValue Type="string" Name="DokanLibrary$(var.MajorVersion)" Value="[CMAKECONFIGDIR]" KeyPath="yes"/>
+				</RegistryKey>
 			</Component>
 		</StandardDirectory>
 		<StandardDirectory Id="WindowsFolder">

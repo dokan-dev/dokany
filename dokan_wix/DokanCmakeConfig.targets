@@ -1,0 +1,52 @@
+<Project>
+  <!-- Render CMake version/metadata files with native MSBuild property
+       functions rather than spawning PowerShell so MSI builds succeed under
+       WDAC/AppLocker ConstrainedLanguage. Keep .cmake.in templates ASCII-only
+       to match WriteLinesToFile Encoding="ASCII" (no UTF-8 BOM). -->
+  <PropertyGroup>
+    <_DokanCmakeOutDir>$(IntermediateOutputPath)cmake</_DokanCmakeOutDir>
+    <_DokanCmakeVersionOut>$(_DokanCmakeOutDir)\DokanConfigVersion.cmake</_DokanCmakeVersionOut>
+    <_DokanCmakeMetaOut>$(_DokanCmakeOutDir)\DokanTargetsMeta.cmake</_DokanCmakeMetaOut>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FileWrites Include="$(_DokanCmakeVersionOut);$(_DokanCmakeMetaOut)" />
+  </ItemGroup>
+
+  <Target Name="GenerateCmakeConfig"
+          BeforeTargets="BeforeBuild"
+          Inputs="$(MSBuildProjectFullPath);$(MSBuildThisFileFullPath);$(MSBuildThisFileDirectory)version.xml;$(MSBuildThisFileDirectory)..\cmake\DokanConfigVersion.cmake.in;$(MSBuildThisFileDirectory)..\cmake\DokanTargetsMeta.cmake.in"
+          Outputs="$(_DokanCmakeVersionOut);$(_DokanCmakeMetaOut)">
+    <PropertyGroup>
+      <_VersionXmlPath>$(MSBuildThisFileDirectory)version.xml</_VersionXmlPath>
+      <_VersionXmlText>$([System.IO.File]::ReadAllText('$(_VersionXmlPath)'))</_VersionXmlText>
+      <_DokanBaseVer>$([System.Text.RegularExpressions.Regex]::Match($(_VersionXmlText), '&lt;\?define\s+BaseVersion="([^"]+)"\s*\?&gt;').Groups[1].Value.Trim())</_DokanBaseVer>
+      <_DokanBuildVer>$([System.Text.RegularExpressions.Regex]::Match($(_VersionXmlText), '&lt;\?define\s+BuildVersion="([^"]+)"\s*\?&gt;').Groups[1].Value.Trim())</_DokanBuildVer>
+      <_DokanMajorVer>$([System.Text.RegularExpressions.Regex]::Match($(_VersionXmlText), '&lt;\?define\s+MajorVersion="([^"]+)"\s*\?&gt;').Groups[1].Value.Trim())</_DokanMajorVer>
+      <_DokanFullVer>$(_DokanBaseVer).$(_DokanBuildVer)</_DokanFullVer>
+    </PropertyGroup>
+
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_DokanBaseVer)', '^\d+\.\d+\.\d+$'))"
+           Text="Invalid or missing BaseVersion '$(_DokanBaseVer)' in $(_VersionXmlPath)." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_DokanBuildVer)', '^\d+$'))"
+           Text="Invalid or missing BuildVersion '$(_DokanBuildVer)' in $(_VersionXmlPath)." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_DokanMajorVer)', '^\d+$'))"
+           Text="Invalid or missing MajorVersion '$(_DokanMajorVer)' in $(_VersionXmlPath)." />
+    <Error Condition="'$(DokanCmakeArchs)' == ''"
+           Text="DokanCmakeArchs property must be set before importing DokanCmakeConfig.targets." />
+
+    <PropertyGroup>
+      <_VersionTemplate>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\cmake\DokanConfigVersion.cmake.in'))</_VersionTemplate>
+      <_VersionRendered>$(_VersionTemplate.Replace('@DOKAN_VERSION@', '$(_DokanFullVer)').Replace('@DOKAN_MAJOR_VERSION@', '$(_DokanMajorVer)'))</_VersionRendered>
+      <_VersionEscaped>$([MSBuild]::Escape($(_VersionRendered)))</_VersionEscaped>
+
+      <_MetaTemplate>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\cmake\DokanTargetsMeta.cmake.in'))</_MetaTemplate>
+      <_MetaRendered>$(_MetaTemplate.Replace('@DOKAN_VERSION@', '$(_DokanFullVer)').Replace('@DOKAN_MAJOR_VERSION@', '$(_DokanMajorVer)').Replace('@DOKAN_INSTALLED_ARCHS@', '$(DokanCmakeArchs)'))</_MetaRendered>
+      <_MetaEscaped>$([MSBuild]::Escape($(_MetaRendered)))</_MetaEscaped>
+    </PropertyGroup>
+
+    <MakeDir Directories="$(_DokanCmakeOutDir)" />
+    <WriteLinesToFile File="$(_DokanCmakeVersionOut)" Lines="$(_VersionEscaped)" Overwrite="true" Encoding="ASCII" />
+    <WriteLinesToFile File="$(_DokanCmakeMetaOut)" Lines="$(_MetaEscaped)" Overwrite="true" Encoding="ASCII" />
+  </Target>
+</Project>
