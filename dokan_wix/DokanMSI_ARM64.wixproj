@@ -2,22 +2,25 @@
   <PropertyGroup>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
-  </PropertyGroup>
-  <PropertyGroup>
     <Platform Condition=" '$(Platform)' == '' ">ARM64</Platform>
     <OutputName>Dokan_ARM64</OutputName>
     <Name>DokanMSI_ARM64</Name>
+    <!-- ICE61 warns on AllowSameVersionUpgrades="yes", which is required so
+         4th-field revision bumps (e.g. 3.0.0.1000 -> 3.0.0.2001) upgrade in place.
+         4th-field downgrades (e.g. 3.0.0.2001 -> 3.0.0.1000) are blocked by
+         CheckFourthFieldDowngrade in WiXCA. -->
+    <SuppressIces>ICE61</SuppressIces>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|ARM64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
+    <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
     <DefineConstants>Debug;SourceDir=.\Sources</DefineConstants>
     <SuppressPdbOutput>False</SuppressPdbOutput>
-    <SuppressIces>ICE61</SuppressIces>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|ARM64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
-    <DefineConstants>Debug;SourceDir=.\Sources</DefineConstants>
-    <SuppressIces>ICE61</SuppressIces>
+    <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
+    <DefineConstants>SourceDir=.\Sources</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Dokan_ARM64.wxs" />
@@ -36,17 +39,6 @@
       <RefTargetDir>INSTALLFOLDER</RefTargetDir>
     </ProjectReference>
   </ItemGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|ARM64' ">
-    <DefineConstants>Debug</DefineConstants>
-    <DefineConstants>SourceDir=.\Sources</DefineConstants>
-    <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
-    <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
-  </PropertyGroup>
-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|ARM64' ">
-    <DefineConstants>SourceDir=.\Sources</DefineConstants>
-    <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
-    <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
-  </PropertyGroup>
   <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(SIGNTOOL)' != '' and '$(SHA2_CERTTHUMBPRINT)' != '' and '$(Configuration)' == 'Release'">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\scripts\sign.ps1&quot; -Sha2Only -Files &quot;$(TargetDir)$(TargetFileName)&quot;" />
   </Target>

@@ -2,15 +2,15 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal" xmlns:dep="http://wixtoolset.org/schemas/v4/wxs/dependency" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 	<Bundle Name="$(var.ProductName) $(var.BaseVersion).$(var.BuildVersion) Bundle" IconSourceFile="..\dokan.ico" Version="$(var.BaseVersion).$(var.BuildVersion)" Manufacturer="$(var.CompanyName)" ProviderKey="$(var.ProviderKey)" UpgradeCode="$(var.BundleUpgradeCode)" UpdateUrl="$(var.UpdateURL)" DisableModify="yes">
 		<BootstrapperApplication>
-			<bal:WixStandardBootstrapperApplication LicenseFile="Resources\licdata.rtf" LogoFile="Resources\dokan.png" ShowVersion="yes" SuppressOptionsUI="no" SuppressRepair="yes" Theme="rtfLicense" ThemeFile="Resources\RtfTheme.xml" LocalizationFile="Resources\RtfTheme.wxl"/>
+			<bal:WixStandardBootstrapperApplication LicenseFile="Resources\licdata.rtf" LogoFile="Resources\dokan.png" ShowVersion="yes" SuppressOptionsUI="no" SuppressRepair="no" Theme="rtfLicense" ThemeFile="Resources\RtfTheme.xml" LocalizationFile="Resources\RtfTheme.wxl"/>
 			<Payload Name="Resources\RtfTheme.wxl" SourceFile="Resources\RtfTheme.wxl"/>
 			<Payload Name="dokan.ico" SourceFile="..\dokan.ico" Compressed="yes"/>
 		</BootstrapperApplication>
-		<Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles6432Folder]Dokan\Dokan Library-$(var.BaseVersion)"/>
+		<Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles6432Folder]Dokan\DokanLibrary-$(var.MajorVersion)" bal:Overridable="yes"/>
 		<Variable Name="CommandLineArgument" bal:Overridable="yes"/>
-		<Variable Name="DevFilesCheckbox" Type="numeric" Value="1"/>
-		<bal:Condition Message="Installation failed because your version of Windows is not supported. Dokan requires Windows 10 or newer." Condition="Installed OR VersionNT &gt;= v10.0"/>
-		<bal:Condition Message="Installation failed because 32-bit Windows is not supported. Dokan requires a 64-bit version of Windows." Condition="Installed OR VersionNT64"/>
+		<Variable Name="DevFilesCheckbox" Type="numeric" Value="1" bal:Overridable="yes"/>
+		<bal:Condition Message="Installation failed because your version of Windows is not supported. Dokan requires 64-bit Windows 10 or Windows Server 2016 or newer." Condition="Installed OR VersionNT &gt;= v10.0"/>
+		<bal:Condition Message="Installation failed because 32-bit Windows is not supported. Dokan requires a 64-bit version of Windows (x64 or ARM64)." Condition="Installed OR VersionNT64"/>
 		<Chain>
 			<!-- IMAGE_FILE_MACHINE_AMD64 = 34404-->
 			<MsiPackage SourceFile="..\bin\x64\$(var.Configuration)\Dokan_x64.msi" InstallCondition="(VersionNT64 AND NOT NativeMachine) OR (NativeMachine = 34404)" Compressed="yes" Visible="no">

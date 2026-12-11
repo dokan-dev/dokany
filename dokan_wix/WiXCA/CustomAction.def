@@ -2,5 +2,8 @@ LIBRARY "WiXCA"
 
 EXPORTS
 	ExecuteInstall
+	ExecuteInstallRollback
 	ExecuteUninstall
-	ServicePendingStop
+	CheckRebootRequired
+	CheckFourthFieldDowngrade
+	CapturePreInstallDriverState

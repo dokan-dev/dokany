@@ -147,6 +147,9 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
   switch (option) {
   // Admin rights required
   case L'i': {
+    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
+      return DefaultCaseOption();
+    }
     WCHAR type = towlower(argv[2][0]);
     int result = EXIT_SUCCESS;
     if (type != L'd' && type != L'n' && type != L'a') {
@@ -168,6 +171,9 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
   }
 
   case L'r': {
+    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
+      return DefaultCaseOption();
+    }
     WCHAR type = towlower(argv[2][0]);
     int result = EXIT_SUCCESS;
     if (type != L'd' && type != L'n' && type != L'a') {
@@ -176,19 +182,21 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
     if (type == L'd' || type == L'a') {
       result = DeleteDokanService(DOKAN_DRIVER_SERVICE);
     }
-    if (result != EXIT_SUCCESS || (type != L'n' && type != L'a')) {
-      return result;
-    }
-    if (DokanNetworkProviderUninstall()) {
-      fprintf(stdout, "Network provider remove ok\n");
-    } else {
-      fprintf(stderr, "Network provider remove failed\n");
-      result = EXIT_FAILURE;
+    if (type == L'n' || type == L'a') {
+      if (DokanNetworkProviderUninstall()) {
+        fprintf(stdout, "Network provider remove ok\n");
+      } else {
+        fprintf(stderr, "Network provider remove failed\n");
+        result = EXIT_FAILURE;
+      }
     }
     return result;
   }
 
   case L'd': {
+    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
+      return DefaultCaseOption();
+    }
     WCHAR type = towlower(argv[2][0]);
     if (L'0' > type || type > L'7')
       return DefaultCaseOption();
