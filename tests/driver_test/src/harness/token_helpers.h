@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/dokan_headers.h"
 #include "fstest/core/handle.h"
+#include "fstest/core/status.h"
 
 #include <string>
 #include <string_view>
@@ -75,6 +76,10 @@ bool LogonLocalUserPrimaryToken(std::wstring_view username,
                                 std::wstring_view password,
                                 fstest::core::UniqueHandle *token_out,
                                 std::string *error_out);
+
+// Queries GrantedAccess for an NT object handle via
+// NtQueryObject(ObjectBasicInformation).
+fstest::core::NtResult<ACCESS_MASK> QueryObjectGrantedAccess(HANDLE handle);
 
 // RAII wrapper for SetThreadToken(nullptr, impersonation_token) that
 // unconditionally calls RevertToSelf() on scope exit.

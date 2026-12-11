@@ -171,7 +171,8 @@ ControllableFs::ControllableFs(std::wstring volume_label)
                                     /*bInitialState=*/FALSE, nullptr)) {
   const LARGE_INTEGER now = CurrentFileTime();
   Node root;
-  root.id = next_node_id_++;
+  root.id = kRootNodeId;
+  next_node_id_ = kRootNodeId + 1;
   root.file_index = root.id;
   root.is_directory = true;
   root.attributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -182,7 +183,7 @@ ControllableFs::ControllableFs(std::wstring volume_label)
   root.display_path = L"\\";
   root.context_refs = 1;
   nodes_.emplace(root.id, std::move(root));
-  path_index_.emplace(L"\\", 1);
+  path_index_.emplace(L"\\", kRootNodeId);
 }
 
 DOKAN_OPERATIONS ControllableFs::BuildOperations() noexcept {
@@ -490,7 +491,8 @@ void ControllableFs::ReleaseNodeRefLocked(uint64_t node_id) {
   if (it->second.context_refs > 0) {
     --it->second.context_refs;
   }
-  if (it->second.unlinked && it->second.context_refs == 0 && node_id != 1) {
+  if (it->second.unlinked && it->second.context_refs == 0 &&
+      node_id != kRootNodeId) {
     nodes_.erase(it);
   }
 }
@@ -675,7 +677,7 @@ void ControllableFs::HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
   record.remaining_open_handles = node->open_handles;
   cleanup_records_.push_back(std::move(record));
 
-  if (delete_pending && node->id != 1) {
+  if (delete_pending && node->id != kRootNodeId) {
     if (!node->unlinked) {
       const std::wstring key = NormalizeKey(node->display_path);
       const auto it = path_index_.find(key);
@@ -932,7 +934,7 @@ NTSTATUS ControllableFs::HandleSetDisposition(LPCWSTR file_name,
   if (node == nullptr) {
     return STATUS_OBJECT_NAME_NOT_FOUND;
   }
-  if (node->id == 1) {
+  if (node->id == kRootNodeId) {
     return STATUS_CANNOT_DELETE;
   }
   const bool want_delete = (disposition_flags & FILE_DISPOSITION_DELETE) != 0;

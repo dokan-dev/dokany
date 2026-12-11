@@ -439,10 +439,15 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
       released = res.ok();
     }
   }
+  MarkReleased();
+  return released;
+}
+
+void RawDriverSession::MarkReleased() noexcept {
+  disk_handle_.reset();
   active_ = false;
   info_ = RawMountInfo{};
   mount_point_.clear();
-  return released;
 }
 
 }  // namespace dokan_driver_test

@@ -31,6 +31,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -1264,7 +1265,8 @@ TEST(TeardownAndMountSuite, VolumeLockUnlockAndDismountContract) {
         << fstest::core::FormatNtStatus(lock_ok.status);
 
     // Concurrent file opens must be rejected while the volume is locked.
-    const std::wstring blocked_nt = L"\\??\\" + mount.Path(L"blocked.txt");
+    const std::wstring blocked_nt =
+        fstest::core::VerbatimToNtPath(mount.Path(L"blocked.txt"));
     auto blocked =
         OpenNtObject(blocked_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
@@ -1449,13 +1451,6 @@ void AppendNotifyRecords(const uint8_t *buf, DWORD bytes,
   }
 }
 
-std::wstring MakeExtendedWin32Path(const std::wstring &path) {
-  if (path.starts_with(L"\\\\?\\")) {
-    return path;
-  }
-  return L"\\\\?\\" + path;
-}
-
 void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
                           const std::function<void()> &trigger,
                           const std::vector<NotifyEventRecord> &expected) {
@@ -1540,7 +1535,7 @@ void RunNotifyPathGuardForMount(const char *label, MountKind kind,
   const auto &api = GetDokanApi();
 
   const std::wstring file_std = mount.Path(L"watch\\ext_item.txt");
-  const std::wstring file_ext = MakeExtendedWin32Path(file_std);
+  const std::wstring file_ext = fstest::core::ToExtendedWin32Path(file_std);
   ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
       watch_h.get(), filter, timeout_ms,
       [&] {
@@ -1561,7 +1556,7 @@ void RunNotifyPathGuardForMount(const char *label, MountKind kind,
 
   const std::wstring old_dir_std = mount.Path(L"watch\\dir_old");
   const std::wstring new_dir_ext =
-      MakeExtendedWin32Path(mount.Path(L"watch\\dir_new"));
+      fstest::core::ToExtendedWin32Path(mount.Path(L"watch\\dir_new"));
   ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
       watch_h.get(), filter, timeout_ms,
       [&] {
@@ -1573,9 +1568,8 @@ void RunNotifyPathGuardForMount(const char *label, MountKind kind,
       {{FILE_ACTION_RENAMED_OLD_NAME, L"dir_old"},
        {FILE_ACTION_RENAMED_NEW_NAME, L"dir_new"}}));
 
-  const std::wstring dir_ext =
-      MakeExtendedWin32Path(mount.Path(L"watch\\ext_dir"));
   const std::wstring dir_std = mount.Path(L"watch\\ext_dir");
+  const std::wstring dir_ext = fstest::core::ToExtendedWin32Path(dir_std);
   ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
       watch_h.get(), filter, timeout_ms,
       [&] {
@@ -1646,9 +1640,9 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
   EXPECT_TRUE(keepalive_unmounted)
       << "Closing activated raw keepalive handle did not unmount volume";
   if (keepalive_unmounted) {
-    // Keepalive close already tore down the mount; clear RawDriverSession's
-    // active state so ~RawDriverSession does not attempt a second release.
-    session.Release(timeout_ms);
+    // Keepalive close already tore down the mount; mark the session released
+    // so ~RawDriverSession does not issue a redundant FSCTL_EVENT_RELEASE.
+    session.MarkReleased();
     slot_guard.Disarm();
   } else {
     // Only disarm SlotAbandonGuard if fallback release confirms the mount is

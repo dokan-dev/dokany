@@ -21,11 +21,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/token_helpers.h"
 
+#include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
 
 #include <sddl.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -44,6 +46,39 @@ struct LocalFreeDeleter {
 };
 
 using UniqueLocalPtr = std::unique_ptr<void, LocalFreeDeleter>;
+
+// Matches WDK PUBLIC_OBJECT_BASIC_INFORMATION for NtQueryObject class 0.
+struct PublicObjectBasicInfo {
+  ULONG attributes;
+  ACCESS_MASK granted_access;
+  ULONG handle_count;
+  ULONG pointer_count;
+  ULONG reserved[10];
+};
+static_assert(sizeof(PublicObjectBasicInfo) == 56);
+static_assert(offsetof(PublicObjectBasicInfo, granted_access) == 4);
+
+constexpr ULONG kObjectBasicInformation = 0;
+using FnNtQueryObject = NTSTATUS(NTAPI *)(HANDLE handle,
+                                          ULONG object_information_class,
+                                          PVOID object_information,
+                                          ULONG object_information_length,
+                                          PULONG return_length);
+
+FnNtQueryObject ResolveNtQueryObject() noexcept {
+  HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    return nullptr;
+  }
+  const FARPROC proc = ::GetProcAddress(ntdll, "NtQueryObject");
+  if (proc == nullptr) {
+    return nullptr;
+  }
+  FnNtQueryObject fn = nullptr;
+  static_assert(sizeof(fn) == sizeof(FARPROC));
+  std::memcpy(&fn, &proc, sizeof(fn));
+  return fn;
+}
 
 bool OpenCurrentProcessToken(DWORD access,
                              fstest::core::UniqueHandle *token_out,
@@ -238,6 +273,25 @@ bool LogonLocalUserPrimaryToken(std::wstring_view username,
                fstest::core::WideToUtf8(user) +
                "': " + fstest::core::FormatWin32Error(last_err);
   return false;
+}
+
+fstest::core::NtResult<ACCESS_MASK> QueryObjectGrantedAccess(HANDLE handle) {
+  fstest::core::NtResult<ACCESS_MASK> result{};
+  const FnNtQueryObject nt_query_object = ResolveNtQueryObject();
+  if (nt_query_object == nullptr) {
+    result.status = STATUS_PROCEDURE_NOT_FOUND;
+    return result;
+  }
+  PublicObjectBasicInfo basic{};
+  ULONG returned_len = 0;
+  result.status =
+      nt_query_object(handle, kObjectBasicInformation, &basic,
+                      static_cast<ULONG>(sizeof(basic)), &returned_len);
+  result.information = returned_len;
+  if (fstest::nt::NtSuccess(result.status)) {
+    result.value = basic.granted_access;
+  }
+  return result;
 }
 
 ScopedThreadImpersonation::~ScopedThreadImpersonation() { Revert(); }

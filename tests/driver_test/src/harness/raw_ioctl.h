@@ -129,6 +129,10 @@ class RawDriverSession {
              ULONG gc_interval_ms, DWORD timeout_ms, std::string *error_out);
   bool OpenDiskDevice(std::string *error_out);
   bool Release(DWORD timeout_ms);
+  // Clears session state without issuing FSCTL_EVENT_RELEASE when the caller
+  // has already verified teardown via another path (for example, keepalive
+  // handle closure).
+  void MarkReleased() noexcept;
 
   const RawMountInfo &info() const noexcept { return info_; }
   HANDLE disk_handle() const noexcept { return disk_handle_.get(); }

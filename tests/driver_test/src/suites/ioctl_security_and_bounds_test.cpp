@@ -32,6 +32,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -73,39 +74,6 @@ struct FsLabelInfo {
   ULONG volume_label_length;
   wchar_t volume_label[1];
 };
-
-// Matches WDK PUBLIC_OBJECT_BASIC_INFORMATION for NtQueryObject class 0.
-struct PublicObjectBasicInfo {
-  ULONG attributes;
-  ACCESS_MASK granted_access;
-  ULONG handle_count;
-  ULONG pointer_count;
-  ULONG reserved[10];
-};
-static_assert(sizeof(PublicObjectBasicInfo) == 56);
-static_assert(offsetof(PublicObjectBasicInfo, granted_access) == 4);
-
-constexpr ULONG kObjectBasicInformation = 0;
-using FnNtQueryObject = NTSTATUS(NTAPI *)(HANDLE handle,
-                                          ULONG object_information_class,
-                                          PVOID object_information,
-                                          ULONG object_information_length,
-                                          PULONG return_length);
-
-FnNtQueryObject ResolveNtQueryObject() noexcept {
-  HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-  if (ntdll == nullptr) {
-    return nullptr;
-  }
-  const FARPROC proc = ::GetProcAddress(ntdll, "NtQueryObject");
-  if (proc == nullptr) {
-    return nullptr;
-  }
-  FnNtQueryObject fn = nullptr;
-  static_assert(sizeof(fn) == sizeof(FARPROC));
-  std::memcpy(&fn, &proc, sizeof(fn));
-  return fn;
-}
 
 void WaitBoundedMs(DWORD delay_ms) noexcept {
   fstest::core::UniqueHandle ev(::CreateEventW(
@@ -280,34 +248,36 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
                                               std::string *detail_out) {
   std::string failures;
 
-  // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before KQUEUE wait.
-  const FsctlOutcome pull_out = SendFsctlBounded(
-      disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
-  AppendFsctlMismatch(&failures, "FSCTL_EVENT_PROCESS_N_PULL", pull_out);
+  if (disk != nullptr && disk != INVALID_HANDLE_VALUE) {
+    // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before KQUEUE wait.
+    const FsctlOutcome pull_out = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_EVENT_PROCESS_N_PULL", pull_out);
 
-  // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
-  EVENT_INFORMATION probe_in{};
-  probe_in.SerialNumber = 0xFFFFFFFFu;
-  const FsctlOutcome write_out = SendFsctlBounded(
-      disk, FSCTL_EVENT_WRITE, &probe_in, static_cast<ULONG>(sizeof(probe_in)),
-      nullptr, 0, timeout_ms);
-  AppendFsctlMismatch(&failures, "FSCTL_EVENT_WRITE", write_out);
+    // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
+    EVENT_INFORMATION probe_in{};
+    probe_in.SerialNumber = 0xFFFFFFFFu;
+    const FsctlOutcome write_out = SendFsctlBounded(
+        disk, FSCTL_EVENT_WRITE, &probe_in,
+        static_cast<ULONG>(sizeof(probe_in)), nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_EVENT_WRITE", write_out);
 
-  const FsctlOutcome reset_out = SendFsctlBounded(
-      disk, FSCTL_RESET_TIMEOUT, &probe_in,
-      static_cast<ULONG>(sizeof(probe_in)), nullptr, 0, timeout_ms);
-  AppendFsctlMismatch(&failures, "FSCTL_RESET_TIMEOUT", reset_out);
+    const FsctlOutcome reset_out = SendFsctlBounded(
+        disk, FSCTL_RESET_TIMEOUT, &probe_in,
+        static_cast<ULONG>(sizeof(probe_in)), nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_RESET_TIMEOUT", reset_out);
 
-  EVENT_INFORMATION token_out{};
-  const FsctlOutcome tok_res =
-      SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &probe_in,
-                       static_cast<ULONG>(sizeof(probe_in)), &token_out,
-                       static_cast<ULONG>(sizeof(token_out)), timeout_ms);
-  if (tok_res.ok() && token_out.Operation.AccessToken.Handle != nullptr &&
-      token_out.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
-    ::CloseHandle(token_out.Operation.AccessToken.Handle);
+    EVENT_INFORMATION token_out{};
+    const FsctlOutcome tok_res =
+        SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &probe_in,
+                         static_cast<ULONG>(sizeof(probe_in)), &token_out,
+                         static_cast<ULONG>(sizeof(token_out)), timeout_ms);
+    if (tok_res.ok() && token_out.Operation.AccessToken.Handle != nullptr &&
+        token_out.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(token_out.Operation.AccessToken.Handle);
+    }
+    AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res);
   }
-  AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res);
 
   // Regular volume file: accept STATUS_ACCESS_DENIED or
   // STATUS_INVALID_PARAMETER (if the driver validates FCB type before caller
@@ -341,10 +311,16 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
 bool VerifyVolumeControlFsctlsDeniedInCurrentContext(
     std::wstring_view disk_nt_path, std::wstring_view file_nt_path,
     DWORD timeout_ms, std::string *detail_out) {
+  // Open the raw DCB handle; tolerate create-time STATUS_ACCESS_DENIED in
+  // self-open contexts (dispatch-time denial is still enforced by the
+  // pre-opened identification_impersonation subcase).
   auto disk = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            /*create_options=*/0);
-  if (!disk.ok()) {
+  HANDLE disk_handle = nullptr;
+  if (disk.ok()) {
+    disk_handle = disk.value->get();
+  } else if (disk.status != STATUS_ACCESS_DENIED) {
     *detail_out = "OpenNtObject(disk) failed: " +
                   fstest::core::FormatNtStatus(disk.status);
     return false;
@@ -374,8 +350,7 @@ bool VerifyVolumeControlFsctlsDeniedInCurrentContext(
     return false;
   }
   return VerifyVolumeControlFsctlsDeniedOnHandles(
-      disk.value->get(), file.value->get(), notify_handle, timeout_ms,
-      detail_out);
+      disk_handle, file.value->get(), notify_handle, timeout_ms, detail_out);
 }
 
 int RunRestrictedVolumeFsctlsHelper(const std::vector<std::wstring> &args) {
@@ -605,6 +580,50 @@ void RunVolumeFsctlsImpersonatedExpectDenied(const char *label,
       });
 }
 
+void RunUnauthorizedTokenMatrix(
+    const std::function<void(const char *label, HANDLE token)> &run_helper,
+    const std::function<void(const char *label, HANDLE token, bool is_primary)>
+        &run_impersonated) {
+  std::string error;
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(
+      run_helper("filtered_admin_token", filtered_admin.get()));
+
+  fstest::core::UniqueHandle true_restricted;
+  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "restricted_token", true_restricted.get(), /*is_primary=*/true));
+
+  fstest::core::UniqueHandle low_il;
+  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(
+      run_impersonated("low_il_token", low_il.get(), /*is_primary=*/true));
+
+  fstest::core::UniqueHandle ident_token;
+  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated("identification_impersonation",
+                                           ident_token.get(),
+                                           /*is_primary=*/false));
+
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+        << "--unprivileged-user was set without a populated "
+           "--unprivileged-password-env variable";
+    fstest::core::UniqueHandle user_token;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_token, &error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(run_impersonated(
+        "standard_local_user", user_token.get(), /*is_primary=*/true));
+  }
+}
+
 NTSTATUS SetVolumeLabelRaw(HANDLE handle, ULONG declared_length,
                            const void *payload, size_t payload_bytes,
                            ULONG total_input_length) {
@@ -821,46 +840,15 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
       << error;
   const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
 
-  fstest::core::UniqueHandle filtered_admin;
-  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunHelperWithTokenExpectDenied(
-      "filtered_admin_token", filtered_admin.get(), mount.mount_point(),
-      disk_nt, timeout_ms));
-
-  fstest::core::UniqueHandle true_restricted;
-  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunImpersonatedExpectDenied(
-      "restricted_token", true_restricted.get(), /*is_primary=*/true,
-      mount.mount_point(), disk_nt, timeout_ms));
-
-  fstest::core::UniqueHandle low_il;
-  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunImpersonatedExpectDenied(
-      "low_il_token", low_il.get(), /*is_primary=*/true, mount.mount_point(),
-      disk_nt, timeout_ms));
-
-  fstest::core::UniqueHandle ident_token;
-  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
-      << error;
-  ASSERT_NO_FATAL_FAILURE(RunImpersonatedExpectDenied(
-      "identification_impersonation", ident_token.get(), /*is_primary=*/false,
-      mount.mount_point(), disk_nt, timeout_ms));
-
-  const TestConfig &cfg = GetTestConfig();
-  if (!cfg.unprivileged_user.empty()) {
-    std::wstring password;
-    ScopedWstringScrub wipe{&password};
-    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
-        << "--unprivileged-user was set without a populated "
-           "--unprivileged-password-env variable";
-    fstest::core::UniqueHandle user_token;
-    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
-                                           &user_token, &error))
-        << error;
-    ASSERT_NO_FATAL_FAILURE(RunImpersonatedExpectDenied(
-        "standard_local_user", user_token.get(), /*is_primary=*/true,
-        mount.mount_point(), disk_nt, timeout_ms));
-  }
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        RunHelperWithTokenExpectDenied(label, token, mount.mount_point(),
+                                       disk_nt, timeout_ms);
+      },
+      [&](const char *label, HANDLE token, bool is_primary) {
+        RunImpersonatedExpectDenied(label, token, is_primary,
+                                    mount.mount_point(), disk_nt, timeout_ms);
+      }));
 
   // Malformed MountPoint validation on \\.\Dokan_3 (odd byte length >= 8 and
   // declared Length exceeding the passed DOKAN_UNICODE_STRING_INTERMEDIATE).
@@ -905,46 +893,15 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
 
 TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
-  std::string error;
 
-  fstest::core::UniqueHandle filtered_admin;
-  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeHelperWithTokenExpectDenied(
-      "filtered_admin_token", filtered_admin.get(), timeout_ms));
-
-  fstest::core::UniqueHandle true_restricted;
-  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
-      "restricted_token", true_restricted.get(), /*is_primary=*/true,
-      timeout_ms));
-
-  fstest::core::UniqueHandle low_il;
-  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
-      "low_il_token", low_il.get(), /*is_primary=*/true, timeout_ms));
-
-  fstest::core::UniqueHandle ident_token;
-  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
-      << error;
-  ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
-      "identification_impersonation", ident_token.get(), /*is_primary=*/false,
-      timeout_ms));
-
-  const TestConfig &cfg = GetTestConfig();
-  if (!cfg.unprivileged_user.empty()) {
-    std::wstring password;
-    ScopedWstringScrub wipe{&password};
-    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
-        << "--unprivileged-user was set without a populated "
-           "--unprivileged-password-env variable";
-    fstest::core::UniqueHandle user_token;
-    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
-                                           &user_token, &error))
-        << error;
-    ASSERT_NO_FATAL_FAILURE(RunSetDebugModeImpersonatedExpectDenied(
-        "standard_local_user", user_token.get(), /*is_primary=*/true,
-        timeout_ms));
-  }
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [timeout_ms](const char *label, HANDLE token) {
+        RunSetDebugModeHelperWithTokenExpectDenied(label, token, timeout_ms);
+      },
+      [timeout_ms](const char *label, HANDLE token, bool is_primary) {
+        RunSetDebugModeImpersonatedExpectDenied(label, token, is_primary,
+                                                timeout_ms);
+      }));
 
   // Elevated administrator succeeds and restores DOKAN_DEBUG_DEFAULT (1).
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
@@ -1419,48 +1376,18 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
       << error;
   const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
-  const std::wstring file_nt = L"\\??\\" + mount.Path(L"notify_probe.txt");
+  const std::wstring file_nt =
+      fstest::core::VerbatimToNtPath(mount.Path(L"notify_probe.txt"));
 
-  fstest::core::UniqueHandle filtered_admin;
-  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunVolumeFsctlsHelperWithTokenExpectDenied(
-      "filtered_admin_token", filtered_admin.get(), disk_nt, file_nt,
-      timeout_ms));
-
-  fstest::core::UniqueHandle true_restricted;
-  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunVolumeFsctlsImpersonatedExpectDenied(
-      "restricted_token", true_restricted.get(), /*is_primary=*/true, disk_nt,
-      file_nt, timeout_ms));
-
-  fstest::core::UniqueHandle low_il;
-  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(RunVolumeFsctlsImpersonatedExpectDenied(
-      "low_il_token", low_il.get(), /*is_primary=*/true, disk_nt, file_nt,
-      timeout_ms));
-
-  fstest::core::UniqueHandle ident_token;
-  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
-      << error;
-  ASSERT_NO_FATAL_FAILURE(RunVolumeFsctlsImpersonatedExpectDenied(
-      "identification_impersonation", ident_token.get(), /*is_primary=*/false,
-      disk_nt, file_nt, timeout_ms));
-
-  const TestConfig &cfg = GetTestConfig();
-  if (!cfg.unprivileged_user.empty()) {
-    std::wstring password;
-    ScopedWstringScrub wipe{&password};
-    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
-        << "--unprivileged-user was set without a populated "
-           "--unprivileged-password-env variable";
-    fstest::core::UniqueHandle user_token;
-    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
-                                           &user_token, &error))
-        << error;
-    ASSERT_NO_FATAL_FAILURE(RunVolumeFsctlsImpersonatedExpectDenied(
-        "standard_local_user", user_token.get(), /*is_primary=*/true, disk_nt,
-        file_nt, timeout_ms));
-  }
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        RunVolumeFsctlsHelperWithTokenExpectDenied(label, token, disk_nt,
+                                                   file_nt, timeout_ms);
+      },
+      [&](const char *label, HANDLE token, bool is_primary) {
+        RunVolumeFsctlsImpersonatedExpectDenied(label, token, is_primary,
+                                                disk_nt, file_nt, timeout_ms);
+      }));
 
   error.clear();
   EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
@@ -1473,9 +1400,6 @@ TEST(IoctlSecurityAndBoundsSuite,
 // with GENERIC_ALL from KernelMode, granting mutation rights on the requestor's
 // token handle.
 TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
-  const FnNtQueryObject nt_query_object = ResolveNtQueryObject();
-  ASSERT_NE(nt_query_object, nullptr) << "Failed to resolve NtQueryObject";
-
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"TokenRightsVol");
   fs->SeedFile(L"\\token_probe.bin", {'t'});
@@ -1497,49 +1421,49 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   };
   auto probe = std::make_shared<TokenProbeResult>();
   const DWORD self_pid = ::GetCurrentProcessId();
-  fs->SetHook(FsOp::kCreate, [probe, self_pid, nt_query_object](
-                                 const OpContext &ctx, NTSTATUS *) {
-    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
-        ctx.normalized_path != L"\\TOKEN_PROBE.BIN" ||
-        probe->invoked.exchange(true, std::memory_order_acq_rel)) {
+  {
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kCreate, [probe, self_pid](const OpContext &ctx,
+                                                 NTSTATUS *) {
+      if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+          ctx.normalized_path != L"\\TOKEN_PROBE.BIN" ||
+          probe->invoked.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+      }
+      ::SetLastError(ERROR_SUCCESS);
+      HANDLE raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
+      if (raw_tok == nullptr || raw_tok == INVALID_HANDLE_VALUE) {
+        probe->open_err.store(::GetLastError(), std::memory_order_release);
+        return false;
+      }
+      fstest::core::UniqueHandle token(raw_tok);
+      probe->token_valid.store(true, std::memory_order_release);
+
+      const auto access_res = QueryObjectGrantedAccess(token.get());
+      probe->query_status.store(access_res.status, std::memory_order_release);
+      if (access_res.ok()) {
+        probe->granted_access.store(*access_res.value,
+                                    std::memory_order_release);
+      }
+
+      ::SetLastError(ERROR_SUCCESS);
+      if (::ImpersonateLoggedOnUser(token.get()) != FALSE) {
+        probe->impersonate_ok.store(true, std::memory_order_release);
+        probe->revert_ok.store(::RevertToSelf() != FALSE,
+                               std::memory_order_release);
+      } else {
+        probe->impersonate_err.store(::GetLastError(),
+                                     std::memory_order_release);
+      }
       return false;
-    }
-    ::SetLastError(ERROR_SUCCESS);
-    HANDLE raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
-    if (raw_tok == nullptr || raw_tok == INVALID_HANDLE_VALUE) {
-      probe->open_err.store(::GetLastError(), std::memory_order_release);
-      return false;
-    }
-    fstest::core::UniqueHandle token(raw_tok);
-    probe->token_valid.store(true, std::memory_order_release);
+    });
 
-    PublicObjectBasicInfo basic{};
-    ULONG returned_len = 0;
-    const NTSTATUS q_st =
-        nt_query_object(token.get(), kObjectBasicInformation, &basic,
-                        static_cast<ULONG>(sizeof(basic)), &returned_len);
-    probe->query_status.store(q_st, std::memory_order_release);
-    probe->granted_access.store(basic.granted_access,
-                                std::memory_order_release);
-
-    ::SetLastError(ERROR_SUCCESS);
-    if (::ImpersonateLoggedOnUser(token.get()) != FALSE) {
-      probe->impersonate_ok.store(true, std::memory_order_release);
-      probe->revert_ok.store(::RevertToSelf() != FALSE,
-                             std::memory_order_release);
-    } else {
-      probe->impersonate_err.store(::GetLastError(), std::memory_order_release);
-    }
-    return false;
-  });
-
-  const std::wstring target = mount.Path(L"token_probe.bin");
-  fstest::core::UniqueHandle h(::CreateFileW(target.c_str(), GENERIC_READ,
-                                             kShareAll, nullptr, OPEN_EXISTING,
-                                             FILE_ATTRIBUTE_NORMAL, nullptr));
-  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
-  h.reset();
-  fs->ClearHooks();
+    const std::wstring target = mount.Path(L"token_probe.bin");
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(target.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  }
 
   ASSERT_TRUE(probe->invoked.load(std::memory_order_acquire))
       << "kCreate hook never observed \\token_probe.bin";
