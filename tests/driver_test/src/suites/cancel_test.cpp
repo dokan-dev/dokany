@@ -58,15 +58,6 @@ constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
                              OPLOCK_LEVEL_CACHE_WRITE |
                              OPLOCK_LEVEL_CACHE_HANDLE;
 
-struct ScopedClearHooks {
-  std::shared_ptr<ControllableFs> fs;
-  ~ScopedClearHooks() {
-    if (fs != nullptr) {
-      fs->ClearHooks();
-    }
-  }
-};
-
 // Cyclic barrier built solely on SRWLOCK + CONDITION_VARIABLE so the binary
 // avoids MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
 class ReusableBarrier {
@@ -111,6 +102,71 @@ class ReusableBarrier {
   int parties_ = 0;
   int waiting_ = 0;
   uint64_t generation_ = 0;
+};
+
+// Coordinates a background worker thread that fires CancelIoEx on a target
+// OVERLAPPED synchronized by start/done barriers, stopping cleanly on unwind.
+class BarrierCancelDriver {
+ public:
+  BarrierCancelDriver(HANDLE handle, DWORD timeout_ms)
+      : shared_(std::make_shared<Shared>()), worker_(timeout_ms) {
+    shared_->handle = handle;
+  }
+  ~BarrierCancelDriver() { Stop(); }
+
+  BarrierCancelDriver(const BarrierCancelDriver &) = delete;
+  BarrierCancelDriver &operator=(const BarrierCancelDriver &) = delete;
+
+  bool Start() {
+    auto st = shared_;
+    return worker_.Start([st] {
+      for (;;) {
+        st->start_barrier.ArriveAndWait();
+        if (st->stop.load(std::memory_order_acquire)) {
+          return;
+        }
+        LPOVERLAPPED ov = st->target_ov.load(std::memory_order_acquire);
+        ::CancelIoEx(st->handle, ov);
+        st->done_barrier.ArriveAndWait();
+      }
+    });
+  }
+
+  void RaceCancel(LPOVERLAPPED ov,
+                  const std::function<void()> &between_barriers = nullptr) {
+    shared_->target_ov.store(ov, std::memory_order_release);
+    shared_->start_barrier.ArriveAndWait();
+    if (between_barriers) {
+      between_barriers();
+    }
+    shared_->done_barrier.ArriveAndWait();
+  }
+
+  void Stop() noexcept {
+    if (!stopped_) {
+      stopped_ = true;
+      shared_->stop.store(true, std::memory_order_release);
+      shared_->start_barrier.ArriveAndDrop();
+    }
+  }
+
+  bool Join(DWORD timeout_ms) noexcept {
+    Stop();
+    return worker_.Join(timeout_ms);
+  }
+
+ private:
+  struct Shared {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::atomic<LPOVERLAPPED> target_ov{nullptr};
+    std::atomic<bool> stop{false};
+    ReusableBarrier start_barrier{2};
+    ReusableBarrier done_barrier{2};
+  };
+
+  std::shared_ptr<Shared> shared_;
+  ScopedWorker worker_;
+  bool stopped_ = false;
 };
 
 struct VirtualBuffer {
@@ -835,41 +891,8 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
     return false;
   });
 
-  struct RaceShared {
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    std::atomic<LPOVERLAPPED> target_ov{nullptr};
-    std::atomic<bool> stop{false};
-    ReusableBarrier start_barrier{2};
-    ReusableBarrier done_barrier{2};
-  };
-  auto shared = std::make_shared<RaceShared>();
-  shared->handle = h.get();
-
-  ScopedWorker canceler(timeout_ms);
-  ASSERT_TRUE(canceler.Start([shared] {
-    for (;;) {
-      shared->start_barrier.ArriveAndWait();
-      if (shared->stop.load(std::memory_order_acquire)) {
-        return;
-      }
-      LPOVERLAPPED ov = shared->target_ov.load(std::memory_order_acquire);
-      ::CancelIoEx(shared->handle, ov);
-      shared->done_barrier.ArriveAndWait();
-    }
-  }));
-
-  struct StopCanceler {
-    std::shared_ptr<RaceShared> state;
-    bool stopped = false;
-    void Stop() {
-      if (!stopped) {
-        stopped = true;
-        state->stop.store(true, std::memory_order_release);
-        state->start_barrier.ArriveAndDrop();
-      }
-    }
-    ~StopCanceler() { Stop(); }
-  } stop_guard{shared};
+  BarrierCancelDriver canceler(h.get(), timeout_ms);
+  ASSERT_TRUE(canceler.Start());
 
   AsyncRequestGuard req_guard{h.get(),
                               std::make_unique<AsyncRequest>(kBlockSize)};
@@ -885,10 +908,7 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
         << "iter=" << i;
     ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms)) << "iter=" << i;
 
-    shared->target_ov.store(&req_guard.req->ov, std::memory_order_release);
-    shared->start_barrier.ArriveAndWait();
-    gate->ReleaseAll();
-    shared->done_barrier.ArriveAndWait();
+    canceler.RaceCancel(&req_guard.req->ov, [&gate] { gate->ReleaseAll(); });
 
     DWORD err = ERROR_SUCCESS;
     DWORD bytes = 0;
@@ -910,7 +930,6 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
     ASSERT_TRUE(gate->WaitForDrain(timeout_ms)) << "iter=" << i;
   }
 
-  stop_guard.Stop();
   ASSERT_TRUE(canceler.Join(timeout_ms));
   fs->ClearHooks();
   std::printf(
@@ -1516,40 +1535,8 @@ void AssertLargeOverlappedWrite(HANDLE handle, uint64_t offset, uint8_t seed,
 
 void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
                                  DWORD timeout_ms) {
-  struct RaceShared {
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    std::atomic<LPOVERLAPPED> target_ov{nullptr};
-    std::atomic<bool> stop{false};
-    ReusableBarrier start_barrier{2};
-    ReusableBarrier done_barrier{2};
-  };
-  auto shared = std::make_shared<RaceShared>();
-  shared->handle = handle;
-
-  ScopedWorker canceler(timeout_ms);
-  ASSERT_TRUE(canceler.Start([shared] {
-    for (;;) {
-      shared->start_barrier.ArriveAndWait();
-      if (shared->stop.load(std::memory_order_acquire)) {
-        return;
-      }
-      LPOVERLAPPED ov = shared->target_ov.load(std::memory_order_acquire);
-      ::CancelIoEx(shared->handle, ov);
-      shared->done_barrier.ArriveAndWait();
-    }
-  }));
-  struct StopCanceler {
-    std::shared_ptr<RaceShared> state;
-    bool stopped = false;
-    void Stop() {
-      if (!stopped) {
-        stopped = true;
-        state->stop.store(true, std::memory_order_release);
-        state->start_barrier.ArriveAndDrop();
-      }
-    }
-    ~StopCanceler() { Stop(); }
-  } stop_guard{shared};
+  BarrierCancelDriver canceler(handle, timeout_ms);
+  ASSERT_TRUE(canceler.Start());
 
   AsyncRequestGuard wr{handle, std::make_unique<AsyncRequest>(kLargeWriteSize)};
   ASSERT_TRUE(wr.req->valid());
@@ -1573,9 +1560,7 @@ void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
         << "iter=" << i << ": " << fstest::core::FormatWin32Error(start_err);
     wr.req->pending = true;
 
-    shared->target_ov.store(&wr.req->ov, std::memory_order_release);
-    shared->start_barrier.ArriveAndWait();
-    shared->done_barrier.ArriveAndWait();
+    canceler.RaceCancel(&wr.req->ov);
 
     DWORD err = ERROR_SUCCESS;
     DWORD bytes = 0;
@@ -1591,7 +1576,6 @@ void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
           << "iter=" << i << ": " << fstest::core::FormatWin32Error(err);
     }
   }
-  stop_guard.Stop();
   ASSERT_TRUE(canceler.Join(timeout_ms));
   std::printf(
       "[LargeNonBufferedWriteCancelRacesEventWrite] iters=%d ok=%d "
@@ -1638,12 +1622,18 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
       ASSERT_TRUE(gate->valid());
       fs->TrackGate(gate);
       ScopedClearHooks clear_hooks{fs};
-      fs->SetHook(FsOp::kWrite, [gate](const OpContext &ctx, NTSTATUS *) {
-        if (ctx.normalized_path == L"\\LARGE_WRITE.BIN") {
-          gate->Enter();
-        }
-        return false;
-      });
+      fs->SetHook(FsOp::kWrite,
+                  [gate](const OpContext &ctx, NTSTATUS *status_out) {
+                    if (ctx.normalized_path == L"\\LARGE_WRITE.BIN") {
+                      gate->Enter();
+                      // Return STATUS_CANCELLED so the late callback does not
+                      // race the follow-up write to the same offset in
+                      // ControllableFs after WaitForDrain returns.
+                      *status_out = STATUS_CANCELLED;
+                      return true;
+                    }
+                    return false;
+                  });
       // Declare wr before gate_guard so scope unwind releases the gate before
       // AsyncRequestGuard::CancelAndDrain waits for the overlapped write.
       AsyncRequestGuard wr{h.get(), std::make_unique<AsyncRequest>(

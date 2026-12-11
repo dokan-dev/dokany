@@ -78,6 +78,8 @@ struct CleanupRecord {
 // stay addressable until CloseFile.
 class ControllableFs {
  public:
+  static constexpr uint64_t kRootNodeId = 1;
+
   static std::shared_ptr<ControllableFs> Create(
       std::wstring volume_label = L"DokanDriverTest");
 
@@ -263,6 +265,17 @@ class ControllableFs {
 
   std::atomic<int> active_ops_[static_cast<size_t>(FsOp::kCount)]{};
   fstest::core::UniqueHandle mounted_event_;
+};
+
+// RAII guard that unconditionally clears all ControllableFs hooks (and releases
+// tracked gates) on scope exit.
+struct ScopedClearHooks {
+  std::shared_ptr<ControllableFs> fs;
+  ~ScopedClearHooks() {
+    if (fs != nullptr) {
+      fs->ClearHooks();
+    }
+  }
 };
 
 }  // namespace dokan_driver_test

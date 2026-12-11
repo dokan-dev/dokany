@@ -29,7 +29,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
-#include "fstest/core/ntdll.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -181,6 +181,39 @@ struct AsyncIoGuard {
     }
   }
 };
+
+::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
+                                                     AsyncIoGuard *guard) {
+  auto state =
+      std::make_unique<AsyncBufferState>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  if (!state->event.valid()) {
+    return ::testing::AssertionFailure()
+           << "Failed to allocate AsyncBufferState event";
+  }
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = level;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  DWORD returned = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok = ::DeviceIoControl(
+      handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf), state->buf.data(),
+      static_cast<DWORD>(state->buf.size()), &returned, &state->ov);
+  if (ok != FALSE) {
+    return ::testing::AssertionFailure()
+           << "FSCTL_REQUEST_OPLOCK completed synchronously";
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_IO_PENDING) {
+    return ::testing::AssertionFailure() << "FSCTL_REQUEST_OPLOCK failed: "
+                                         << fstest::core::FormatWin32Error(err);
+  }
+  state->pending = true;
+  guard->handle = handle;
+  guard->state = std::move(state);
+  return ::testing::AssertionSuccess();
+}
 
 void WaitBoundedMs(DWORD delay_ms) noexcept {
   fstest::core::UniqueHandle ev(::CreateEventW(
@@ -683,25 +716,9 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
       << fstest::core::FormatWin32Error(::GetLastError());
   watch_guard.state->pending = true;
 
-  AsyncIoGuard oplock_guard{
-      file_h->get(),
-      std::make_unique<AsyncBufferState>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER))};
-  ASSERT_TRUE(oplock_guard.state->event.valid());
-  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
-  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-  in_buf.StructureLength = sizeof(in_buf);
-  in_buf.RequestedOplockLevel = tc.level;
-  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
-  DWORD returned = 0;
-  ::SetLastError(ERROR_SUCCESS);
-  ASSERT_EQ(
-      ::DeviceIoControl(file_h->get(), FSCTL_REQUEST_OPLOCK, &in_buf,
-                        sizeof(in_buf), oplock_guard.state->buf.data(),
-                        static_cast<DWORD>(oplock_guard.state->buf.size()),
-                        &returned, &oplock_guard.state->ov),
-      FALSE);
-  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
-  oplock_guard.state->pending = true;
+  AsyncIoGuard oplock_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(file_h->get(), tc.level, &oplock_guard));
 
   // Install paging hooks only after the oplock is granted so a post-create
   // filter read during CreateFileW cannot stall on read_gate before the worker
@@ -1476,26 +1493,25 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  ASSERT_GE(mount.mount_point().size(), 2u);
-  const std::wstring nt_drive = L"\\??\\" + mount.mount_point().substr(0, 2);
-  const std::wstring root_nt = nt_drive + L"\\";
+  const std::wstring root_nt =
+      fstest::core::VerbatimToNtPath(mount.mount_point());
+  ASSERT_TRUE(root_nt.ends_with(L'\\')) << fstest::core::WideToUtf8(root_nt);
 
   struct RootAliasCase {
     const char *name;
     const wchar_t *suffix;
   };
   const std::array<RootAliasCase, 3> cases = {{
-      {"root", L"\\"},
-      {"root_index_allocation", L"\\::$INDEX_ALLOCATION"},
-      {"root_i30_index_allocation", L"\\:$I30:$INDEX_ALLOCATION"},
+      {"root", L""},
+      {"root_index_allocation", L"::$INDEX_ALLOCATION"},
+      {"root_i30_index_allocation", L":$I30:$INDEX_ALLOCATION"},
   }};
 
-  for (size_t i = 0; i < cases.size(); ++i) {
-    const auto &tc = cases[i];
+  for (const auto &tc : cases) {
     SCOPED_TRACE(tc.name);
     fs->ClearCleanupRecords();
 
-    const std::wstring alias_nt = nt_drive + tc.suffix;
+    const std::wstring alias_nt = root_nt + tc.suffix;
 
     // Hold a sibling FILE_READ_ATTRIBUTES handle on the root (and on the
     // specific alias when distinct) so the kernel FCB stays pinned across close
@@ -1561,7 +1577,8 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
     root_pin.value->reset();
 
     for (const auto &rec : fs->SnapshotCleanupRecords()) {
-      if (rec.node_id == 1 || ControllableFs::IsVolumeRootPath(rec.path)) {
+      if (rec.node_id == ControllableFs::kRootNodeId ||
+          ControllableFs::IsVolumeRootPath(rec.path)) {
         EXPECT_FALSE(rec.delete_pending)
             << "Cleanup reported DeletePending == TRUE for root path '"
             << fstest::core::WideToUtf8(rec.path) << "'";
@@ -1579,9 +1596,6 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
 // 0 on zero-allocated placeholder files.
 TEST(PagingAndFcbLockSuite,
      PlaceholderZeroAllocationSizeStillBreaksReadOplock) {
-  const auto &ntdll = fstest::core::Ntdll();
-  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
-
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"PlaceholderVol");
   fs->SeedFile(L"\\placeholder.bin", std::vector<uint8_t>(kFileSize, 0x7Eu));
@@ -1601,35 +1615,16 @@ TEST(PagingAndFcbLockSuite,
 
   // Populate AdvancedFCBHeader.AllocationSize via FileStandardInformation and
   // confirm userland reported AllocationSize == 0 for the 64 KiB placeholder.
-  alignas(fstest::nt::kInfoBufferAlignment)
-      fstest::nt::FileStandardInfo std_info{};
-  fstest::nt::IoStatusBlock iosb{};
-  const NTSTATUS q_st = ntdll.NtQueryInformationFile(
-      h1.get(), &iosb, &std_info, static_cast<ULONG>(sizeof(std_info)),
-      fstest::nt::FileInfoClass::FileStandardInformation);
-  ASSERT_EQ(q_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(q_st);
-  ASSERT_EQ(std_info.end_of_file.QuadPart, static_cast<LONGLONG>(kFileSize));
-  ASSERT_EQ(std_info.allocation_size.QuadPart, 0);
+  const auto std_info = fstest::core::QueryStandardInfo(h1.get());
+  ASSERT_EQ(std_info.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(std_info.status);
+  ASSERT_EQ(std_info.value->end_of_file.QuadPart,
+            static_cast<LONGLONG>(kFileSize));
+  ASSERT_EQ(std_info.value->allocation_size.QuadPart, 0);
 
-  AsyncIoGuard oplock_guard{
-      h1.get(),
-      std::make_unique<AsyncBufferState>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER))};
-  ASSERT_TRUE(oplock_guard.state->event.valid());
-  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
-  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-  in_buf.StructureLength = sizeof(in_buf);
-  in_buf.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
-  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
-  DWORD returned = 0;
-  ::SetLastError(ERROR_SUCCESS);
-  ASSERT_EQ(
-      ::DeviceIoControl(h1.get(), FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
-                        oplock_guard.state->buf.data(),
-                        static_cast<DWORD>(oplock_guard.state->buf.size()),
-                        &returned, &oplock_guard.state->ov),
-      FALSE);
-  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
-  oplock_guard.state->pending = true;
+  AsyncIoGuard oplock_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(h1.get(), OPLOCK_LEVEL_CACHE_READ,
+                                        &oplock_guard));
 
   fstest::core::UniqueHandle h2(
       ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
