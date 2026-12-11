@@ -640,6 +640,42 @@ TEST_F(InfoQueriesTest, NtQueryFileStandardLinkInfo) {
   }
 }
 
+// Spec: [MS-FSCC] 2.4.48 FileStandardLinkInformation (Win10 1809+) --
+// DeletePending reflects active FileDispositionInformation state across open
+// handles and clears back to FALSE when delete disposition is cancelled.
+TEST_F(InfoQueriesTest, NtQueryFileStandardLinkInfoDeletePending) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  const std::wstring file_path = TestPath(L"std_link_delete_pending.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "std-link-pending"));
+
+  auto h1 = core::CreateWin32File(
+      file_path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h1);
+
+  auto h2 = core::CreateWin32File(file_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  core::kShareAll, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h2);
+
+  auto before = core::QueryStandardLinkInfo(h2.value->get());
+  ASSERT_NT_SUCCESS(before.status);
+  EXPECT_EQ(before.value->delete_pending, FALSE);
+
+  ASSERT_NT_SUCCESS(
+      core::SetDisposition(h1.value->get(), /*delete_file=*/true).status);
+  auto pending = core::QueryStandardLinkInfo(h2.value->get());
+  ASSERT_NT_SUCCESS(pending.status);
+  EXPECT_EQ(pending.value->delete_pending, TRUE);
+
+  ASSERT_NT_SUCCESS(
+      core::SetDisposition(h1.value->get(), /*delete_file=*/false).status);
+  auto cleared = core::QueryStandardLinkInfo(h2.value->get());
+  ASSERT_NT_SUCCESS(cleared.status);
+  EXPECT_EQ(cleared.value->delete_pending, FALSE);
+}
+
 // Spec: GetFinalPathNameByHandleW (VOLUME_NAME_DOS and VOLUME_NAME_NONE)
 // returns normalized paths tracking case renames and cross-directory moves.
 TEST_F(InfoQueriesTest, GetFinalPathNameByHandleWFormats) {

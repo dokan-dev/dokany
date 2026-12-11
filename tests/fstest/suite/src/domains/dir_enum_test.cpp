@@ -1512,8 +1512,9 @@ TEST_F(DirEnumTest, NtQueryDirectoryIdFullAndIdExtdInfoClasses) {
   ASSERT_NO_FATAL_FAILURE(verify_id_class(nt::FileIdExtdDirInfo{}));
 }
 
-// Spec: [MS-FSA] 2.1.5.6.3 — the search pattern bound on the first query is
-// immutable on subsequent calls and preserved across RestartScan=TRUE.
+// Spec: [MS-FSA] 2.1.5.6.3 -- the search pattern bound on the first query is
+// immutable on subsequent non-restart calls and preserved across
+// RestartScan=TRUE when no new FileName is supplied.
 TEST_F(DirEnumTest, NtQueryDirectoryPatternImmutabilityAndRestartScan) {
   const std::wstring sub = TestPath(L"pattern_immut");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
@@ -1565,6 +1566,81 @@ TEST_F(DirEnumTest, NtQueryDirectoryPatternImmutabilityAndRestartScan) {
                        /*return_single_entry=*/true, L"", &pass2),
                    STATUS_NO_MORE_FILES);
   EXPECT_MULTISET_EQ(ExtractNames(pass2), expected_txt);
+}
+
+// Spec: [MS-FSA] 2.1.5.6.3 / NtQueryDirectoryFile -- after draining a
+// directory scan initiated with FileName=nullptr, issuing RestartScan=TRUE
+// with a new FileName pattern evaluates the new pattern rather than replaying
+// the prior wildcard scan (returning STATUS_NO_MORE_FILES for a non-existent
+// pattern and matching only the requested entry for an existing literal).
+TEST_F(DirEnumTest, NtQueryDirectoryRestartScanWithNewPattern) {
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryDirectoryFile, nullptr);
+
+  const std::wstring sub = TestPath(L"restart_new_pattern");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"a1.txt")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"b1.dat")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"c1.log")));
+  const std::vector<std::wstring> expected_all = {L".", L"..", L"a1.txt",
+                                                  L"b1.dat", L"c1.log"};
+
+  auto drain_default_scan = [&](HANDLE h) {
+    std::vector<NtDirEntry> entries;
+    const NTSTATUS st = ForEachDirEntryWithQuery<nt::FileDirectoryInfo>(
+        /*buffer_size=*/4096, /*return_single_entry=*/false,
+        [&](void *buf, ULONG len, bool /*first*/, nt::IoStatusBlock *iosb) {
+          return ntdll.NtQueryDirectoryFile(
+              h, /*event=*/nullptr, /*apc_routine=*/nullptr,
+              /*apc_context=*/nullptr, iosb, buf, len,
+              nt::FileInfoClass::FileDirectoryInformation,
+              /*return_single_entry=*/FALSE, /*file_name=*/nullptr,
+              /*restart_scan=*/FALSE);
+        },
+        [&entries](NtDirEntry entry) { entries.push_back(std::move(entry)); });
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_NT_STATUS(st, STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(entries), expected_all);
+  };
+
+  // 1. Drain with FileName=nullptr, RestartScan=FALSE, then restart with a
+  // non-existent literal pattern: NTFS returns STATUS_NO_MORE_FILES (not
+  // STATUS_SUCCESS).
+  {
+    auto dh = OpenDirForEnum(sub);
+    ASSERT_WIN32_OK(dh);
+    ASSERT_NO_FATAL_FAILURE(drain_default_scan(dh.value->get()));
+
+    std::vector<uint8_t> buf(4096, 0);
+    NtDirEntry unused_entry{};
+    const NTSTATUS st = QuerySingleDirEntry<nt::FileDirectoryInfo>(
+        dh.value->get(), &buf, /*restart_scan=*/true, L"NON_EXISTENT_FILE",
+        &unused_entry);
+    EXPECT_NT_STATUS(st, STATUS_NO_MORE_FILES);
+  }
+
+  // 2. Drain with FileName=nullptr, RestartScan=FALSE, then restart with an
+  // existing non-final literal pattern ("a1.txt", with "b1.dat" and "c1.log"
+  // sorting after it): NTFS returns only "a1.txt", followed by
+  // STATUS_NO_MORE_FILES on the next call (proving the handle's bound pattern
+  // was updated rather than replaying the prior match-all scan).
+  {
+    auto dh = OpenDirForEnum(sub);
+    ASSERT_WIN32_OK(dh);
+    ASSERT_NO_FATAL_FAILURE(drain_default_scan(dh.value->get()));
+
+    std::vector<uint8_t> buf(4096, 0);
+    NtDirEntry matched{};
+    const NTSTATUS st = QuerySingleDirEntry<nt::FileDirectoryInfo>(
+        dh.value->get(), &buf, /*restart_scan=*/true, L"a1.txt", &matched);
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+    EXPECT_EQ(matched.name, L"a1.txt");
+
+    NtDirEntry trailing{};
+    const NTSTATUS end_st = QuerySingleDirEntry<nt::FileDirectoryInfo>(
+        dh.value->get(), &buf, /*restart_scan=*/false, L"", &trailing);
+    EXPECT_NT_STATUS(end_st, STATUS_NO_MORE_FILES);
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 — separate directory handles maintain independent

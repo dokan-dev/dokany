@@ -114,6 +114,10 @@
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c:876-881) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
           "gap": "GAP-05"
         },
+        "DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete": {
+          "reason": "dokan3.sys DokanDispatchCreate and DokanCompleteCreate (sys/create.c) accept FILE_DELETE_ON_CLOSE on an active SEC_IMAGE-mapped file without calling MmFlushImageSection(..., MmFlushForDelete), deleting the backing file on close instead of failing STATUS_CANNOT_DELETE (#1338)",
+          "gap": "GAP-05"
+        },
         "DeleteTest.DeleteOnCloseThroughHardLinkRemovesOnlyThatLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
@@ -152,6 +156,10 @@
         },
         "DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate": {
           "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) alongside SL_RETURN_SINGLE_ENTRY (0x02) in NtQueryDirectoryFileEx (always advancing ccb->Context at sys/directory.c:316) and ignores non-initial QueryDirectory.FileName patterns when initial == FALSE (sys/directory.c:121-153)",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern": {
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c:121-153) binds the search pattern only on the initial query and ignores a new QueryDirectory.FileName passed with SL_RESTART_SCAN, replaying the prior scan instead of evaluating the new pattern (#1158)",
           "gap": "GAP-12"
         },
         "InfoQueriesTest.ExtendedAttributesCreateWithEaBuffer": {
@@ -228,6 +236,10 @@
         },
         "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller casing instead of canonical on-disk casing",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending": {
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:239-291) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c:312) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
@@ -463,13 +475,8 @@
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:552-557) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
           "gap": "GAP-14"
         },
-        "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:864-868) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:894-907), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
-          "gap": "GAP-30",
-          "skip_crash": true
-        },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "MirrorMoveFile uses legacy FileRenameInformation (class 10) rather than FileRenameInformationEx until GAP-30 is fixed (sys/fileinfo.c:864-868 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:407-429)",
+          "reason": "MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) uses legacy FileRenameInformation (class 10) with FILE_RENAME_REPLACE_IF_EXISTS only and does not forward FILE_RENAME_IGNORE_READONLY_ATTRIBUTE via FileRenameInformationEx",
           "gap": "GAP-21"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
@@ -500,6 +507,10 @@
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
           "gap": "GAP-06"
+        },
+        "StreamsTest.MountRootHandleRelativeStreamRenameAndFcbIdentity": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:580-645) drops the leading '\\' while keeping relatedFileName->Length on handle-relative mount-root ADS opens (storing L\":stream\\0\" in Vcb->FcbTable, splitting FCB identity from L\"\\:stream\") and PopulateRenameEventInformations (sys/fileinfo.c:524-530) treats L':' at index 0 as absent, breaking same-base stream rename (#1472)",
+          "gap": "GAP-33"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
@@ -615,6 +626,10 @@
         },
         "RenameMoveTest.CaseOnlyRenameFileAndDirectory": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
         "RenameMoveTest.ConcurrentRenameAndEnumerateStress": {

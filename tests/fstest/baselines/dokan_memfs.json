@@ -107,6 +107,10 @@
           "os_min_build": 17763,
           "allow_xpass": true
         },
+        "DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete": {
+          "reason": "dokan3.sys DokanDispatchCreate and DokanCompleteCreate (sys/create.c) accept FILE_DELETE_ON_CLOSE on an active SEC_IMAGE-mapped file without calling MmFlushImageSection(..., MmFlushForDelete), deleting the backing file on close instead of failing STATUS_CANNOT_DELETE (#1338)",
+          "gap": "GAP-05"
+        },
         "DeleteTest.DeleteOnCloseThroughHardLinkRemovesOnlyThatLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
@@ -141,6 +145,10 @@
         },
         "DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate": {
           "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) alongside SL_RETURN_SINGLE_ENTRY (0x02) in NtQueryDirectoryFileEx (always advancing ccb->Context at sys/directory.c:316) and ignores non-initial QueryDirectory.FileName patterns when initial == FALSE (sys/directory.c:121-153)",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern": {
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c:121-153) binds the search pattern only on the initial query and ignores a new QueryDirectory.FileName passed with SL_RESTART_SCAN, replaying the prior scan instead of evaluating the new pattern (#1158)",
           "gap": "GAP-12"
         },
         "InfoQueriesTest.ExtendedAttributesCreateWithEaBuffer": {
@@ -213,6 +221,10 @@
         },
         "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c:104-120) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName (sys/util/fcb.c:288-290) rather than canonical on-disk casing",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending": {
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:239-291) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c:312) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
@@ -448,13 +460,8 @@
           "reason": "dokan3.sys/memfs allows opening a regular file path with a trailing backslash",
           "gap": "GAP-14"
         },
-        "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:864-868) acquires DokanVCBLockRW only for FileRenameInformation and omits FileRenameInformationEx while calling DokanRenameFcb (:894-907), racing DokanDispatchCreate on Vcb->FcbTable and risking a kernel BSOD",
-          "gap": "GAP-30",
-          "skip_crash": true
-        },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) intentionally defers FILE_RENAME_IGNORE_READONLY_ATTRIBUTE while GAP-30 remains open (sys/fileinfo.c:864-868 omits DokanVCBLockRW on FileRenameInformationEx before DokanRenameFcb, racing FcbGarbageCollectorThread at sys/util/fcb.c:407-429), rather than expanding extended FileRenameInformationEx features over the unlocked kernel rename path",
+          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) honors only FILE_RENAME_REPLACE_IF_EXISTS and does not yet implement FILE_RENAME_IGNORE_READONLY_ATTRIBUTE",
           "gap": "GAP-21"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
@@ -480,6 +487,10 @@
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
           "gap": "GAP-06"
+        },
+        "StreamsTest.MountRootHandleRelativeStreamRenameAndFcbIdentity": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:580-645) drops the leading '\\' while keeping relatedFileName->Length on handle-relative mount-root ADS opens (storing L\":stream\\0\" in Vcb->FcbTable, splitting FCB identity from L\"\\:stream\") and PopulateRenameEventInformations (sys/fileinfo.c:524-530) treats L':' at index 0 as absent, breaking same-base stream rename (#1472)",
+          "gap": "GAP-33"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink a file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
