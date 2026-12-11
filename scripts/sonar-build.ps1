@@ -111,7 +111,7 @@ try {
 	  -D"sonar.projectBaseDir=$repoRoot" `
 	  -D"sonar.projectVersion=$BUILD_VERSION" `
 	  -D"sonar.sources=." `
-	  -D"sonar.exclusions=.sonar/**,bw-output/**,packages/**,samples/dokan_memfs/spdlog/**,tests/fstest/**,tests/ifstest/**,tests/driver_test/**,scripts/ci/**,**/*.cs,**/*.ico,**/*.png,**/*.cer,**/*.pfx,**/*.bmp" `
+	  -D"sonar.exclusions=.sonar/**,bw-output/**,packages/**,samples/dokan_memfs/spdlog/**,tests/fstest/**,tests/ifstest/**,tests/driver_test/**,tests/sys_core/**,sys/tools/**,scripts/ci/**,**/*.cs,**/*.ico,**/*.png,**/*.cer,**/*.pfx,**/*.bmp" `
 	  -D"sonar.cfamily.compile-commands=$compileCommands" `
 	  -D"sonar.host.url=https://sonarcloud.io"
 	$scannerExitCode = $LASTEXITCODE

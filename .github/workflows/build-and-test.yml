@@ -97,6 +97,9 @@ jobs:
       - name: Run CI script unit tests
         run: ./scripts/ci/test_ci_scripts.sh
 
+      - name: Run sys/ hygiene checks
+        run: python3 sys/tools/ci_hygiene_check.py
+
       - name: Check non-/utf-8 C/C++ sources are pure ASCII
         run: |
           mapfile -d '' files < <(git ls-files -z '*.c' '*.h' '*.cc' '*.cpp' '*.cxx' '*.hpp' '*.hxx' ':!:samples/dokan_memfs/**' ':!:tests/fstest/**')
@@ -116,6 +119,40 @@ jobs:
             echo "::error::ASCII check failed with grep exit code $rc"
             exit "$rc"
           fi
+
+  sys-core-test:
+    name: Test sys/core (Linux GCC + Clang ASan/UBSan)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build and run tests/sys_core (GCC + Clang ASan/UBSan)
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          CC=gcc CXX=g++ cmake -S tests/sys_core -B "$RUNNER_TEMP/sys-core-gcc" \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DSYS_CORE_WERROR=ON \
+            -DSYS_CORE_SANITIZERS=ON
+          cmake --build "$RUNNER_TEMP/sys-core-gcc" --parallel
+          ctest --test-dir "$RUNNER_TEMP/sys-core-gcc" --output-on-failure
+
+          CC=clang CXX=clang++ cmake -S tests/sys_core -B "$RUNNER_TEMP/sys-core-clang" \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DSYS_CORE_WERROR=ON \
+            -DSYS_CORE_SANITIZERS=ON \
+            "-DSYS_CORE_GTEST_SOURCE_DIR=$RUNNER_TEMP/sys-core-gcc/_deps/googletest-src"
+          cmake --build "$RUNNER_TEMP/sys-core-clang" --parallel
+          ctest --test-dir "$RUNNER_TEMP/sys-core-clang" --output-on-failure
 
   build:
     name: Build, sign and package
@@ -309,9 +346,74 @@ jobs:
           foreach ($platform in @('Win32', 'x64', 'ARM64')) {
             Write-Host "Building dokan.sln Debug|$platform..."
             Exec-External {
-              msbuild .\dokan.sln /m /nodeReuse:False /p:Configuration=Debug /p:Platform=$platform /p:RunCodeAnalysis=false /p:SignMode=Off /t:Build
+              msbuild .\dokan.sln /m /nodeReuse:False /p:Configuration=Debug /p:Platform=$platform /p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off /t:Build
             }
           }
+
+      - name: Build dokan3.sys minimal config (Release/Debug, x64/ARM64, /WX)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          foreach ($config in @('Release', 'Debug')) {
+            foreach ($platform in @('x64', 'ARM64')) {
+              Write-Host "Building sys/sys.vcxproj minimal {0,0} $config|$platform with /WX..."
+              Exec-External {
+                msbuild .\sys\sys.vcxproj /m /nodeReuse:False /t:Rebuild `
+                  /p:Configuration=$config /p:Platform=$platform `
+                  /p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 `
+                  /p:DOKAN_TREAT_WARNING_AS_ERROR=true `
+                  /p:RunCodeAnalysis=false /p:SignMode=Off
+              }
+            }
+          }
+
+      - name: Restore GoogleTest archive cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
+
+      - name: Build and run tests/sys_core (Windows MSVC ASan)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          . .\scripts\cmake_test_helper.ps1
+          $vsInfo = Resolve-VisualStudioInfo
+          $cmakeExe = Resolve-WindowsCMake -VsPath $vsInfo.Path
+          $ctestExe = Join-Path (Split-Path -Parent $cmakeExe) 'ctest.exe'
+          if (-not (Test-Path -LiteralPath $ctestExe -PathType Leaf)) {
+            $ctestExe = 'ctest'
+          }
+          $sourceDir = Join-Path (Get-Location).Path 'tests\sys_core'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'sys-core-msvc-asan'
+          Invoke-WithVsDevEnvironment -VsPath $vsInfo.Path -Arch amd64 -Action {
+            $cmakeArgs = @(Get-DokanCMakeGeneratorArgs `
+              -SourceDir $sourceDir `
+              -BuildDir $buildDir `
+              -Configuration Release `
+              -Compiler msvc `
+              -CMakeExe $cmakeExe `
+              -VsInfo $vsInfo `
+              -Platform x64)
+            $cmakeArgs += @(
+              '-DSYS_CORE_WERROR=ON',
+              '-DSYS_CORE_SANITIZERS=ON'
+            )
+            $gtestFilename = (Get-Content -LiteralPath 'tests/fstest/deps.json' -Raw | ConvertFrom-Json).googletest.filename
+            if (-not [string]::IsNullOrWhiteSpace($gtestFilename)) {
+              $cachedTar = Join-Path $env:RUNNER_TEMP "fstest-deps\$gtestFilename"
+              if (Test-Path -LiteralPath $cachedTar -PathType Leaf) {
+                $cachedTarUrl = $cachedTar -replace '\\', '/'
+                $cmakeArgs += "-DSYS_CORE_GTEST_URL=$cachedTarUrl"
+              }
+            }
+            Exec-External { & $cmakeExe @cmakeArgs }
+            Exec-External { & $cmakeExe --build $buildDir --config Release --parallel }
+          }
+          Exec-External { & $ctestExe --test-dir $buildDir -C Release --interactive-debug-mode 0 --output-on-failure }
 
   build-test-tools:
     name: Build test tools
@@ -728,6 +830,7 @@ jobs:
     needs:
       - changes
       - validate-ci
+      - sys-core-test
       - build
       - build-debug
       - build-test-tools
@@ -746,6 +849,7 @@ jobs:
           CRASH_SELFTEST: ${{ inputs.crash_selftest || 'none' }}
           RES_CHANGES: ${{ needs.changes.result }}
           RES_VALIDATE: ${{ needs.validate-ci.result }}
+          RES_SYS_CORE: ${{ needs.sys-core-test.result }}
           RES_BUILD: ${{ needs.build.result }}
           RES_BUILD_DEBUG: ${{ needs.build-debug.result }}
           RES_TOOLS: ${{ needs.build-test-tools.result }}
@@ -767,6 +871,7 @@ jobs:
 
           for pair in \
             "validate-ci:${RES_VALIDATE}" \
+            "sys-core-test:${RES_SYS_CORE}" \
             "build:${RES_BUILD}" \
             "build-debug:${RES_BUILD_DEBUG}" \
             "build-test-tools:${RES_TOOLS}" \
@@ -798,7 +903,7 @@ jobs:
               fi
             done
           else
-            for pair in "validate-ci:${RES_VALIDATE}" "build:${RES_BUILD}" "build-debug:${RES_BUILD_DEBUG}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
+            for pair in "validate-ci:${RES_VALIDATE}" "sys-core-test:${RES_SYS_CORE}" "build:${RES_BUILD}" "build-debug:${RES_BUILD_DEBUG}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
               name="${pair%%:*}"
               res="${pair#*:}"
               if [[ "$res" != "success" ]]; then

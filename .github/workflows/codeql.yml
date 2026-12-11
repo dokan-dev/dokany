@@ -4,7 +4,7 @@ name: CodeQL
 # (dokan.sln and tests/fstest/), Python CI/conformance scripts, and GitHub
 # Actions workflows/composite actions using distinct SARIF categories that
 # complement WHCP 26H1 kernel driver analysis (codeql-driver.yml,
-# category: dokan3-whcp-mustfix).
+# categories: dokan3-whcp-mustfix and dokan3-whcp-mustfix-minimal).
 #
 # Uses an in-workflow changes filter + final always-run gate job so branch
 # rulesets can require "CodeQL Gate" without deadlocking unrelated PRs or

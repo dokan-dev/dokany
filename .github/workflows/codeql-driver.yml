@@ -71,7 +71,7 @@ jobs:
             --github-output driver
 
   analyze:
-    name: Analyze dokan3.sys (WHCP 26H1)
+    name: Analyze dokan3.sys (WHCP 26H1, ${{ matrix.config }})
     needs: [changes]
     if: needs.changes.outputs.driver == 'true'
     permissions:
@@ -80,6 +80,20 @@ jobs:
       security-events: write
     runs-on: windows-2025-vs2026
     timeout-minutes: ${{ inputs.include_slow_irql && 45 || 15 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: full
+            label: Full (default)
+            msbuild_props: ''
+            sarif_category: dokan3-whcp-mustfix
+            artifact_name: codeql-driver-whcp-sarif
+          - config: minimal
+            label: Minimal (network=0, optional_fsctls=0)
+            msbuild_props: '/p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0'
+            sarif_category: dokan3-whcp-mustfix-minimal
+            artifact_name: codeql-driver-whcp-sarif-minimal
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -155,7 +169,7 @@ jobs:
           }
 
       - name: Save WHCP CodeQL CLI and driver packs cache
-        if: github.event_name != 'pull_request' && steps.codeql-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && matrix.config == 'full' && steps.codeql-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -168,6 +182,9 @@ jobs:
         shell: powershell
         env:
           INCLUDE_SLOW_IRQL: ${{ inputs.include_slow_irql == true }}
+          DRIVER_CONFIG: ${{ matrix.config }}
+          DRIVER_CONFIG_LABEL: ${{ matrix.label }}
+          MSBUILD_EXTRA_PROPS: ${{ matrix.msbuild_props }}
         run: |
           $ErrorActionPreference = 'Stop'
           . .\scripts\build_helper.ps1
@@ -179,14 +196,17 @@ jobs:
             throw "codeql.exe not found at $codeql"
           }
 
-          $dbDir = Join-Path $env:RUNNER_TEMP 'codeql-db-dokan3'
+          $dbDir = Join-Path $env:RUNNER_TEMP "codeql-db-dokan3-$($env:DRIVER_CONFIG)"
           $sarifDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif'
           Remove-Item -LiteralPath $dbDir, $sarifDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $sarifDir | Out-Null
 
           $buildCmd = 'msbuild ..\dokan.sln /m /nodeReuse:False /t:sys:Rebuild /p:Configuration=Release /p:Platform=x64'
+          if (-not [string]::IsNullOrWhiteSpace($env:MSBUILD_EXTRA_PROPS)) {
+            $buildCmd = "$buildCmd $($env:MSBUILD_EXTRA_PROPS)"
+          }
           $driverSourceRoot = Join-Path $repoRoot 'sys'
-          Write-Host "Creating CodeQL C/C++ database for dokan3.sys (source-root: $driverSourceRoot)..."
+          Write-Host "Creating CodeQL C/C++ database for dokan3.sys [$($env:DRIVER_CONFIG_LABEL)] (source-root: $driverSourceRoot)..."
           # Scope --source-root to sys\ so NuGet WDK headers under packages\ are treated as external
           # system headers rather than driver source files (avoids WDK wdm.h/ntstrsafe.h false positives).
           # codeql database create runs --command with CWD set to --source-root (sys\), hence ..\dokan.sln.
@@ -289,7 +309,7 @@ jobs:
 
           $bt = '`'
           $summary = New-Object System.Collections.Generic.List[string]
-          $summary.Add("### WHCP 26H1 Kernel Driver CodeQL (${bt}dokan3.sys${bt})")
+          $summary.Add("### WHCP 26H1 Kernel Driver CodeQL (${bt}dokan3.sys${bt} - $($env:DRIVER_CONFIG_LABEL))")
           $summary.Add("")
           $summary.Add("- **CodeQL CLI**: ${bt}$($env:CODEQL_CLI_VERSION)${bt} | **Packs**: ${bt}microsoft/windows-drivers@$($env:WINDOWS_DRIVERS_PACK_VERSION)${bt}, ${bt}microsoft/cpp-queries@$($env:CPP_QUERIES_PACK_VERSION)${bt}")
           $summary.Add("- **Must-Fix findings (blocking)**: **$($mustfixFindings.Count)**")
@@ -332,7 +352,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: codeql-driver-whcp-sarif
+          name: ${{ matrix.artifact_name }}
           path: ${{ runner.temp }}/codeql-sarif/*.sarif
           if-no-files-found: warn
           retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
@@ -389,16 +409,18 @@ jobs:
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: ${{ runner.temp }}/codeql-sarif-upload/dokan3-mustfix.sarif
-          category: dokan3-whcp-mustfix
+          category: ${{ matrix.sarif_category }}
           wait-for-processing: true
 
       - name: Enforce zero WHCP must-fix findings
         if: steps.codeql.outputs.mustfix_count != '0'
         shell: powershell
         run: |
-          throw "WHCP CodeQL mustfix.qls reported $($env:MUSTFIX_COUNT) blocking finding(s). Download the 'codeql-driver-whcp-sarif' artifact for full SARIF details."
+          throw "WHCP CodeQL mustfix.qls [$($env:DRIVER_CONFIG)] reported $($env:MUSTFIX_COUNT) blocking finding(s). Download the '$($env:ARTIFACT_NAME)' artifact for full SARIF details."
         env:
           MUSTFIX_COUNT: ${{ steps.codeql.outputs.mustfix_count }}
+          DRIVER_CONFIG: ${{ matrix.config }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
 
   codeql-driver-gate:
     name: CodeQL Driver (WHCP)

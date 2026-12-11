@@ -57,13 +57,21 @@ changes:
    version, add `--binary <path to LLVM 21 clang-format>` (for example
    `--binary clang-format-21` on Ubuntu).
 
-6. **Run CI script unit tests** when modifying CI scripts or workflows:
+6. **Run `sys/` hygiene checks** when adding, renaming, or editing kernel
+   sources or `sys/sys.vcxproj*` (pass `--skip-eol` on Windows checkouts with
+   `core.autocrlf=true`; CI enforces LF strictly on Linux):
+
+   ```bash
+   python3 sys/tools/ci_hygiene_check.py
+   ```
+
+7. **Run CI script unit tests** when modifying CI scripts or workflows:
 
    ```bash
    ./scripts/ci/test_ci_scripts.sh
    ```
 
-7. **Run `clang-tidy` locally** against `.clang-tidy`:
+8. **Run `clang-tidy` locally** against `.clang-tidy`:
    - In Visual Studio, enable Clang-Tidy code analysis on edited files (Visual
      Studio discovers the root `.clang-tidy` automatically).
    - For `tests/fstest/`, pass `-CMakeExtraArgs @('-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')`

@@ -14,6 +14,7 @@
 #   9. codeql-driver.yml SARIF %SRCROOT% path normalizer & codeql.yml third-party SARIF filter
 #  10. scripts/ci/lint_ifstest_baselines.py strict RFC 8259 formatting lints
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
+#  12. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene self-tests
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
 set -euo pipefail
 
@@ -1157,12 +1158,16 @@ assert classify('code', ['.github/actions/restore-wdk-nuget/action.yml']) == 'tr
 assert classify('code', ['scripts/ci/classify_changes.py']) == 'true'
 assert classify('code', ['tests/driver_test/src/main.cpp']) == 'true'
 assert classify('code', ['tests/driver_test/baselines/dokan_driver.json']) == 'true'
+assert classify('code', ['tests/sys_core/CMakeLists.txt']) == 'true'
+assert classify('code', ['tests/sys_core/irp_math_test.cpp']) == 'true'
+assert classify('code', ['tests/sys_core/README.md']) == 'false'
+assert classify('code', ['sys/tools/ci_hygiene_check.py']) == 'true'
 assert classify('code', ['scripts/cmake_test_helper.ps1']) == 'true'
 assert classify('code', []) == 'true'  # fail-open on empty diff
 
 # --mode sonar (sonarcloud.yml)
 assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
-assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
+assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
 assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
@@ -1171,7 +1176,7 @@ assert classify('sonar', ['dokan/create.c']) == 'true'
 assert classify('sonar', []) == 'true'  # fail-open on empty diff
 
 # --mode driver (codeql-driver.yml)
-assert classify('driver', ['README.md', 'dokan/create.c', 'samples/mirror/mirror.c', 'scripts/ci/classify_changes.py']) == 'false'
+assert classify('driver', ['README.md', 'sys/core/README.md', 'sys/tools/ci_hygiene_check.py', 'dokan/create.c', 'samples/mirror/mirror.c', 'scripts/ci/classify_changes.py']) == 'false'
 assert classify('driver', ['sys/dokan.h']) == 'true'
 assert classify('driver', ['sys/util/fcb.c']) == 'true'
 assert classify('driver', ['Dokan.props']) == 'true'
@@ -1208,7 +1213,7 @@ assert classify('fstest', []) == 'true'  # fail-open on empty diff
 assert classify('fstest-build', []) == 'true'  # fail-open on empty diff
 
 # --mode codeql-* (codeql.yml)
-assert classify('codeql-cpp', ['README.md', 'samples/dokan_memfs/README.md', 'tests/fstest/core/foo.cpp', '.github/workflows/docs.yml']) == 'false'
+assert classify('codeql-cpp', ['README.md', 'sys/core/README.md', 'sys/tools/ci_hygiene_check.py', 'samples/dokan_memfs/README.md', 'tests/fstest/core/foo.cpp', '.github/workflows/docs.yml']) == 'false'
 for cpp_path in (
     'sys/create.c',
     'dokan/dokan.c',
@@ -1245,6 +1250,7 @@ assert classify('codeql-python', ['README.md', 'dokan/dokan.c', '.github/workflo
 for py_path in (
     'scripts/ci/classify_changes.py',
     'scripts/ci/summarize_vm_results.py',
+    'sys/tools/ci_hygiene_check.py',
     'tests/fstest/scripts/check_conformance_docs.py',
     '.github/workflows/codeql.yml',
 ):
@@ -1473,5 +1479,8 @@ python3 -B scripts/ci/test_summarize_vm_results.py --ps-scorecard-dir "$WORK_DIR
 
 echo "=== 9. tests/driver_test baseline and KNOWN_ISSUES.md validation ==="
 python3 -B tests/driver_test/scripts/check_known_issues.py --self-test
+
+echo "=== 10. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene ==="
+python3 -B sys/tools/ci_hygiene_check.py --self-test
 
 echo "=== All CI script unit tests passed ==="

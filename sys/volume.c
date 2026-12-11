@@ -49,7 +49,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   ULONGLONG freeBytesAvailable = 512 * 1024 * 1024;
   ULONGLONG totalBytes = 1024 * 1024 * 1024;
 
-  // TODO(drivefs-team): The block below returns hard coded defaults to
+  // TODO: The block below returns hard coded defaults to
   // filter drivers that make requests during mount. We should either
   // eliminate the need for this or pass real defaults in the mount options.
   switch (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass) {
