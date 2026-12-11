@@ -1,0 +1,22 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community
+in verifying that this package's contents are trustworthy.
+
+Upstream repository: https://github.com/dokan-dev/dokany
+Official release:    https://github.com/dokan-dev/dokany/releases/tag/v[[PackageVersion]]
+
+Included installers (direct official release assets):
+1. Dokan_x64.msi
+   URL:    https://github.com/dokan-dev/dokany/releases/download/v[[PackageVersion]]/Dokan_x64.msi
+   SHA256: [[X64Sha256]]
+
+2. Dokan_ARM64.msi
+   URL:    https://github.com/dokan-dev/dokany/releases/download/v[[PackageVersion]]/Dokan_ARM64.msi
+   SHA256: [[Arm64Sha256]]
+
+To verify integrity with PowerShell:
+  Get-FileHash .\tools\Dokan_x64.msi -Algorithm SHA256
+  Get-FileHash .\tools\Dokan_ARM64.msi -Algorithm SHA256
+
+Compare the output against the official release assets at the tag URL above.
+LICENSE.txt is copied from the upstream repository's LGPL/MIT license files.

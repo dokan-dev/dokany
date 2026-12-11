@@ -81,6 +81,8 @@
 				<ComponentRef Id="IncludeFuseCompatFilesComponent"/>
 				<ComponentRef Id="IncludeFuseFilesComponent"/>
 				<ComponentRef Id="LibFilesComponent"/>
+				<ComponentRef Id="CmakeConfigFilesComponent"/>
+				<ComponentRef Id="CmakePackageRegistryComponent"/>
 				<ComponentRef Id="SampleMirrorFilesComponent"/>
 				<ComponentRef Id="SampleMemFSFilesComponent"/>
 			</Feature>
@@ -136,6 +138,20 @@
 							<File Id="dokanfuseLIB" Source="..\ARM64\$(var.Configuration)\dokanfuse$(var.MajorVersion).lib" Name="dokanfuse$(var.MajorVersion).lib" KeyPath="no"/>
 							<File Id="dokannpLIB" Source="..\ARM64\$(var.Configuration)\dokannp$(var.MajorVersion).lib" Name="dokannp$(var.MajorVersion).lib" KeyPath="no"/>
 						</Component>
+						<Directory Id="CMAKEDIR" Name="cmake">
+							<Directory Id="CMAKECONFIGDIR" Name="Dokan">
+								<Component Id="CmakeConfigFilesComponent" Guid="{D7348C38-3245-4271-BB4E-18BE3F7CBC6F}" Bitness="always64">
+									<File Id="DokanConfigCmake" Source="..\cmake\DokanConfig.cmake" Name="DokanConfig.cmake" KeyPath="yes"/>
+									<File Id="DokanConfigVersionCmake" Source="$(var.CmakeGenDir)\DokanConfigVersion.cmake" Name="DokanConfigVersion.cmake" KeyPath="no"/>
+									<File Id="DokanTargetsMetaCmake" Source="$(var.CmakeGenDir)\DokanTargetsMeta.cmake" Name="DokanTargetsMeta.cmake" KeyPath="no"/>
+								</Component>
+								<Component Id="CmakePackageRegistryComponent" Guid="{4F2247DD-29BF-49DE-99D2-8636544B9822}" Bitness="always64">
+									<RegistryKey Root="HKLM" Key="SOFTWARE\Kitware\CMake\Packages\Dokan">
+										<RegistryValue Type="string" Name="DokanLibrary$(var.MajorVersion)" Value="[CMAKECONFIGDIR]" KeyPath="yes"/>
+									</RegistryKey>
+								</Component>
+							</Directory>
+						</Directory>
 					</Directory>
 					<Directory Id="DRIVERDIR" Name="driver">
 						<Component Id="Driver_ARM64" Guid="{AD14596D-8CD4-4EEA-842B-A4B15AB863C3}">

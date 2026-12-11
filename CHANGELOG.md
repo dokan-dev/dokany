@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ## [Unreleased] - 3.0.0.1000
 
 ### Added
+- Packaging / CMake - Add relocatable `DokanConfig.cmake` and
+  `DokanConfigVersion.cmake` (`SameMajorVersion`, `Dokan::dokan` and optional
+  `Dokan::fuse` imported targets, x64/Win32/ARM64 dispatch), package them in
+  `Dokan_x64.msi` and `Dokan_ARM64.msi` with CMake Windows Package Registry
+  registration, add `tests/packaging/` CMake consumer tests, and update the
+  `dokany3` Chocolatey package for dual-architecture (`x64`/`ARM64`) silent
+  install/uninstall, `/DevFiles` parameter support, and generated SHA-256
+  `VERIFICATION.txt` (#1402, #1385).
 - Installer / Docs - Add in-place 3.x minor/patch `MajorUpgrade` support
   (`Schedule="afterInstallExecute"`, stable `DokanLibrary-3` install path,
   `UPGRADINGPRODUCTCODE` uninstall guard, and idempotent service/network

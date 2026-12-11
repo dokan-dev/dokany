@@ -10,17 +10,18 @@
          4th-field downgrades (e.g. 3.0.0.2001 -> 3.0.0.1000) are blocked by
          CheckFourthFieldDowngrade in WiXCA. -->
     <SuppressIces>ICE61</SuppressIces>
+    <DokanCmakeArchs>x64;x86</DokanCmakeArchs>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
     <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
-    <DefineConstants>Debug;SourceDir=.\Sources</DefineConstants>
+    <DefineConstants>Debug;SourceDir=.\Sources;CmakeGenDir=$(IntermediateOutputPath)cmake</DefineConstants>
     <SuppressPdbOutput>False</SuppressPdbOutput>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
     <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\</IntermediateOutputPath>
-    <DefineConstants>SourceDir=.\Sources</DefineConstants>
+    <DefineConstants>SourceDir=.\Sources;CmakeGenDir=$(IntermediateOutputPath)cmake</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Dokan_x64.wxs" />
@@ -39,6 +40,7 @@
       <RefTargetDir>INSTALLFOLDER</RefTargetDir>
     </ProjectReference>
   </ItemGroup>
+  <Import Project="DokanCmakeConfig.targets" />
   <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(SIGNTOOL)' != '' and '$(SHA2_CERTTHUMBPRINT)' != '' and '$(Configuration)' == 'Release'">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\scripts\sign.ps1&quot; -Sha2Only -Files &quot;$(TargetDir)$(TargetFileName)&quot;" />
   </Target>

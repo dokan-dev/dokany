@@ -135,8 +135,12 @@ Minimal WiX v5 Burn chain example:
 
 - **Silent runtime install (MSI):**
   `msiexec /i Dokan_x64.msi /qn /norestart /l*v dokan_install.log`
-  (pass `INSTALLDEVFILES=1` to include headers, import libs, PDBs, and
-  samples).
+  (pass `INSTALLDEVFILES=1` on a fresh install to include headers, import libs,
+  PDBs, samples, and CMake package configuration files; when Dokan 3.x is
+  already installed -- same version or upgrade, since `MajorUpgrade` migrates
+  feature states -- also pass
+  `ADDLOCAL=DokanDriverFeature,DokanDevFeature,DokanLibBFeature,DokanPDBFeature`
+  alongside `INSTALLDEVFILES=1`).
 - **Silent bundle install (`DokanSetup.exe`):**
   `DokanSetup.exe /quiet /norestart /log dokan_install.log`
   (pass `DevFilesCheckbox=0` to omit development files, or `InstallFolder=...`
@@ -168,6 +172,59 @@ Minimal WiX v5 Burn chain example:
   - `1603` (`ERROR_INSTALL_FAILURE`) — check the install log (common causes:
     pending reboot from an earlier uninstall, downgrade attempt, unsupported
     OS/architecture, or a conflicting non-MSI `Dokan3` service).
+
+## CMake Package Discovery (`find_package(Dokan)`)
+
+When installed with development files (`INSTALLDEVFILES=1`, enabled by default
+in `DokanSetup.exe` and via `--params="'/DevFiles'"` in Chocolatey), Dokan 3.x
+installs relocatable CMake config files under
+`%DokanLibrary3%\lib\cmake\Dokan\` and registers the installation in the CMake
+Windows Package Registry (`HKLM\SOFTWARE\Kitware\CMake\Packages\Dokan`, plus
+the WOW6432Node view on `x64` for 32-bit CMake / `REGISTRY_VIEW 32` discovery).
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(my_dokan_fs LANGUAGES C)
+
+find_package(Dokan 3.0 CONFIG REQUIRED)
+add_executable(my_dokan_fs main.c)
+target_link_libraries(my_dokan_fs PRIVATE Dokan::dokan)
+```
+
+- **Targets:** `Dokan::dokan` (native Win32/NT library) and optional
+  `Dokan::fuse` (selectable via `COMPONENTS fuse`).
+- **Architecture selection:** `DokanConfig.cmake` automatically resolves `x64`,
+  `x86` (`-A Win32` on an `x64` SDK), or `ARM64` import libraries and DLLs.
+- **Version matching:** `DokanConfigVersion.cmake` enforces `SameMajorVersion`
+  for single versions (`3.x` satisfies `find_package(Dokan 3.0)` and rejects
+  `2.0` or `4.0`). Version ranges (`3.0...<4.0`, inclusive precision-matched
+  upper bounds such as `3.0...3.0`, and cross-major ranges such as `2.0...3.5`)
+  are also supported.
+- **Explicit prefix override:** Pass `-DCMAKE_PREFIX_PATH=<DokanLibrary-3>` or
+  `-DDokan_DIR=<DokanLibrary-3>\lib\cmake\Dokan` when building against an
+  unregistered or admin-extracted SDK (`msiexec /a`).
+- **Runtime DLL loading:** Prefer loading the MSI-installed `dokan3.dll` from
+  `System32`/`SysWOW64` rather than copying `$<TARGET_FILE:Dokan::dokan>` or
+  `$<TARGET_RUNTIME_DLLS:...>` next to your production executable (see
+  [Application DLL Deployment Recommendation][dll-deploy]).
+
+[dll-deploy]: #application-dll-deployment-recommendation
+
+## Chocolatey Package (`dokany3`)
+
+The `dokany3` Chocolatey package bundles both `Dokan_x64.msi` and
+`Dokan_ARM64.msi`, selects the native 64-bit MSI at install time, and installs
+the runtime silently (`/qn /norestart`):
+
+```powershell
+# Runtime only (default, INSTALLDEVFILES=0)
+choco install dokany3
+
+# Runtime + headers, import libraries, PDBs, samples, and CMake config
+choco install dokany3 --params="'/DevFiles'"
+```
+
+`dokany3` installs side by side with `dokany2`.
 
 ## Application DLL Deployment Recommendation
 
