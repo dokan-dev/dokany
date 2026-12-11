@@ -107,6 +107,14 @@ VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext) {
   DokanFree(driverEventContext);
 }
 
+VOID DokanSignalNotifyIrpEventQueue(__in PDokanDCB Dcb) {
+  ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+  if (!IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) &&
+      !KeReadStateQueue(&Dcb->NotifyIrpEventQueue)) {
+    KeInsertQueue(&Dcb->NotifyIrpEventQueue, &Dcb->NotifyIrpEventQueueList);
+  }
+}
+
 VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
                             __in PIRP_LIST NotifyEvent,
                             __in PEVENT_CONTEXT EventContext) {
@@ -120,10 +128,7 @@ VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
   KIRQL oldIrql;
   KeAcquireSpinLock(&NotifyEvent->ListLock, &oldIrql);
   InsertTailList(&NotifyEvent->ListHead, &driverEventContext->ListEntry);
-  if (!KeReadStateQueue(&RequestContext->Dcb->NotifyIrpEventQueue)) {
-    KeInsertQueue(&RequestContext->Dcb->NotifyIrpEventQueue,
-                  &RequestContext->Dcb->NotifyIrpEventQueueList);
-  }
+  DokanSignalNotifyIrpEventQueue(RequestContext->Dcb);
   KeReleaseSpinLock(&NotifyEvent->ListLock, oldIrql);
 }
 
@@ -385,12 +390,26 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanLogInfo(&logger, L"Starting unmount for device \"%wZ\"",
                         dcb->DiskDeviceName);
 
+  // Spinlock barrier: drain any in-flight NotifyEvent->ListLock holder
+  // (DokanEventNotification / PullEvents) and publish DCB_DELETE_PENDING so
+  // no KeInsertQueue call can race with or follow KeRundownQueue.
+  {
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&dcb->NotifyEvent.ListLock, &oldIrql);
+    KeReleaseSpinLock(&dcb->NotifyEvent.ListLock, oldIrql);
+  }
+
+  // Wake all blocked pull threads regardless of KQUEUE::MaximumCount and
+  // detach KQUEUE::ThreadListHead, then wait for all active/late pullers to
+  // release PullEventRundown before draining lists or deleting devices.
+  KeRundownQueue(&dcb->NotifyIrpEventQueue);
+  ExWaitForRundownProtectionRelease(&dcb->PullEventRundown);
+
   ReleasePendingIrp(&dcb->PendingIrp);
   ReleasePendingIrp(&dcb->PendingRetryIrp);
   ReleaseNotifyEvent(&dcb->NotifyEvent);
   DokanStopCheckThread(dcb);
   DokanStopEventNotificationThread(dcb);
-  KeRundownQueue(&dcb->NotifyIrpEventQueue);
 
   // Note that the garbage collector thread also gets signalled to stop by
   // DokanStopEventNotificationThread. TODO(drivefs-team): maybe seperate out

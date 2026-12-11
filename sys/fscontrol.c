@@ -493,17 +493,74 @@ NTSTATUS PullEvents(__in PREQUEST_CONTEXT RequestContext,
       break;
     }
   }
-  // If there is still pending items we need to reflag the queue for when we come back
-  if (!IsListEmpty(&NotifyEvent->ListHead) &&
-       !KeReadStateQueue(&RequestContext->Dcb->NotifyIrpEventQueue)) {
-     KeInsertQueue(&RequestContext->Dcb->NotifyIrpEventQueue,
-                   &RequestContext->Dcb->NotifyIrpEventQueueList);
+  // If there are still pending items we need to reflag the queue for when we
+  // come back, unless unmount has started.
+  if (!IsListEmpty(&NotifyEvent->ListHead)) {
+    DokanSignalNotifyIrpEventQueue(RequestContext->Dcb);
   }
   KeReleaseSpinLock(&NotifyEvent->ListLock, workQueueIrql);
   RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
   return RequestContext->Irp->IoStatus.Status;
 }
 
+static NTSTATUS DokanMapInterruptedPullStatus(__in ULONG Removed,
+                                              __in_opt PLIST_ENTRY ListEntry,
+                                              __in BOOLEAN Unmounting) {
+  if (Unmounting) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  NTSTATUS queueStatus = STATUS_UNSUCCESSFUL;
+  if (Removed == 1) {
+    queueStatus = (NTSTATUS)(ULONG_PTR)ListEntry;
+  } else if (Removed != 0) {
+    queueStatus = (NTSTATUS)Removed;
+  }
+  if (queueStatus == STATUS_ABANDONED_WAIT_0) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  if (queueStatus == STATUS_TIMEOUT) {
+    return STATUS_SUCCESS;
+  }
+  if (queueStatus == STATUS_ALERTED || queueStatus == STATUS_USER_APC) {
+    return STATUS_CANCELLED;
+  }
+  return queueStatus;
+}
+
+static NTSTATUS DokanWaitAndPullEvents(__in PREQUEST_CONTEXT RequestContext,
+                                       __in PDokanDCB Dcb,
+                                       __in ULONG WaitTimeoutMs) {
+  if (RequestContext->Vcb == NULL || IsUnmountPendingVcb(RequestContext->Vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  // 3 - Flag the device as having workers starting to pull events.
+  RequestContext->Vcb->HasEventWait = TRUE;
+
+  LARGE_INTEGER timeout;
+  PLARGE_INTEGER timeoutPtr = NULL;
+  if (WaitTimeoutMs) {
+    timeout.QuadPart = -((LONGLONG)WaitTimeoutMs * 10000);  // Ms to 100 nano
+    timeoutPtr = &timeout;
+  }
+
+  // 4 - Wait for a new event on KQUEUE (preserving LIFO locality and
+  // MaximumCount = KeNumberProcessors throttling), indefinitely on the main
+  // pull thread or for the requested timeout on pool workers.
+  PLIST_ENTRY listEntry = NULL;
+  ULONG removed = KeRemoveQueueEx(&Dcb->NotifyIrpEventQueue, KernelMode, TRUE,
+                                  timeoutPtr, &listEntry, 1);
+  if (removed != 1 || listEntry != &Dcb->NotifyIrpEventQueueList) {
+    return DokanMapInterruptedPullStatus(
+        removed, listEntry, IsUnmountPendingVcb(RequestContext->Vcb));
+  }
+
+  if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+
+  // 5 - Fill the provided buffer as much as we can with events.
+  return PullEvents(RequestContext, &Dcb->NotifyEvent);
+}
 
 NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
   // 1 - Complete the optional event.
@@ -524,40 +581,20 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
     DOKAN_LOG_FINE_IRP(RequestContext, "No output buffer provided");
     return status;
   }
-  if (RequestContext->Vcb == NULL || IsUnmountPendingVcb(RequestContext->Vcb)) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  // 3 - Flag the device as having workers starting to pull events.
-  RequestContext->Vcb->HasEventWait = TRUE;
 
   PEVENT_INFORMATION eventInfo =
       (PEVENT_INFORMATION)(RequestContext->Irp->AssociatedIrp.SystemBuffer);
   ULONG waitTimeoutMs =
       status == STATUS_BUFFER_TOO_SMALL ? 0 : eventInfo->PullEventTimeoutMs;
-  LARGE_INTEGER timeout;
-  if (waitTimeoutMs) {
-    KeQuerySystemTimePrecise(&timeout);
-    timeout.QuadPart += (LONGLONG)waitTimeoutMs * 10000; // Ms to 100 nano
+
+  PDokanDCB dcb = RequestContext->Dcb;
+  if (!ExAcquireRundownProtection(&dcb->PullEventRundown)) {
+    return STATUS_NO_SUCH_DEVICE;
   }
-
-  // 4 - Wait for new event indefinitely if we are the main pull thread
-  // or wait for the requested time.
-  PLIST_ENTRY listEntry;
-  KeRemoveQueueEx(&RequestContext->Dcb->NotifyIrpEventQueue, KernelMode, TRUE,
-                  waitTimeoutMs ? &timeout : NULL, &listEntry, 1);
-  if (listEntry != &RequestContext->Dcb->NotifyIrpEventQueueList) {
-    // Here we got interrupted: Alert / Timeout.
-    // In that case listEntry is an NTSTATUS (See KeRemoveQueue doc).
-
-    // Were we awake due to the device being unmount ?
-    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
-      return STATUS_NO_SUCH_DEVICE;
-    }
-    return STATUS_SUCCESS;
-  }
-
-  // 5 - Fill the provided buffer as much as we can with events.
-  return PullEvents(RequestContext, &RequestContext->Dcb->NotifyEvent);
+  NTSTATUS pullStatus =
+      DokanWaitAndPullEvents(RequestContext, dcb, waitTimeoutMs);
+  ExReleaseRundownProtection(&dcb->PullEventRundown);
+  return pullStatus;
 }
 
 NTSTATUS

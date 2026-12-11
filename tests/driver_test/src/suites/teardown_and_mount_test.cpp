@@ -32,6 +32,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/status.h"
+#include "sys/public.h"
 
 #include <gtest/gtest.h>
 
@@ -1042,6 +1043,242 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
 
   EXPECT_TRUE(session.Release(timeout_ms));
   EXPECT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+}
+
+struct RawPullStormState {
+  explicit RawPullStormState(int parties) : barrier(parties) {}
+  SyncBarrier barrier;
+  SRWLOCK err_lock = SRWLOCK_INIT;
+  std::vector<std::string> errors;
+  std::atomic<int> exited_pullers{0};
+  std::atomic<int> non_empty_events{0};
+  std::atomic<int> empty_wakes{0};
+
+  void AddError(std::string msg) {
+    ::AcquireSRWLockExclusive(&err_lock);
+    errors.push_back(std::move(msg));
+    ::ReleaseSRWLockExclusive(&err_lock);
+  }
+
+  std::vector<std::string> TakeErrors() {
+    ::AcquireSRWLockExclusive(&err_lock);
+    std::vector<std::string> out = std::move(errors);
+    errors.clear();
+    ::ReleaseSRWLockExclusive(&err_lock);
+    return out;
+  }
+};
+
+void RunRawPullerWorker(const std::shared_ptr<RawPullStormState> &state,
+                        const std::wstring &disk_nt, DWORD timeout_ms,
+                        int worker_index) {
+  auto h = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!state->barrier.ArriveAndWait()) {
+    return;
+  }
+  if (!h.ok()) {
+    state->AddError("puller " + std::to_string(worker_index) +
+                    " open failed: " + fstest::core::FormatNtStatus(h.status));
+    return;
+  }
+
+  constexpr int kMaxConsecutiveEmptyWakes = 32;
+  int consecutive_empty = 0;
+  std::vector<uint8_t> out(EVENT_CONTEXT_MAX_SIZE, 0);
+  for (;;) {
+    const FsctlOutcome res = SendFsctlBounded(
+        h.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, out.data(),
+        static_cast<ULONG>(out.size()), timeout_ms);
+    if (res.timed_out) {
+      state->AddError("puller " + std::to_string(worker_index) +
+                      " timed out waiting for unmount wake");
+      break;
+    }
+    if (res.status == STATUS_NO_SUCH_DEVICE) {
+      break;
+    }
+    if (res.status != STATUS_SUCCESS) {
+      state->AddError("puller " + std::to_string(worker_index) +
+                      " expected STATUS_NO_SUCH_DEVICE, got " +
+                      fstest::core::FormatNtStatus(res.status));
+      break;
+    }
+    if (res.information >= sizeof(EVENT_CONTEXT)) {
+      state->non_empty_events.fetch_add(1, std::memory_order_relaxed);
+      consecutive_empty = 0;
+      continue;
+    }
+    if (res.information > 0) {
+      state->AddError("puller " + std::to_string(worker_index) +
+                      " returned truncated STATUS_SUCCESS with " +
+                      std::to_string(res.information) + " bytes");
+      break;
+    }
+    state->empty_wakes.fetch_add(1, std::memory_order_relaxed);
+    if (++consecutive_empty > kMaxConsecutiveEmptyWakes) {
+      state->AddError("puller " + std::to_string(worker_index) +
+                      " spun on >32 consecutive 0-byte STATUS_SUCCESS replies");
+      break;
+    }
+  }
+  state->exited_pullers.fetch_add(1, std::memory_order_release);
+}
+
+void RunRawPullFiniteTimeoutPhase(const MountSlot &slot, DWORD timeout_ms,
+                                  bool *slot_clean) {
+  std::string error;
+  RawDriverSession session;
+  *slot_clean = false;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  EVENT_INFORMATION pull_in{};
+  pull_in.PullEventTimeoutMs = 100;
+  std::vector<uint8_t> pull_out(EVENT_CONTEXT_MAX_SIZE, 0);
+  bool observed_idle_timeout = false;
+  constexpr int kMaxIdleAttempts = 10;
+  for (int attempt = 0; attempt < kMaxIdleAttempts; ++attempt) {
+    const FsctlOutcome res =
+        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                         &pull_in, sizeof(pull_in), pull_out.data(),
+                         static_cast<ULONG>(pull_out.size()), timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    if (res.status == STATUS_SUCCESS && res.information == 0) {
+      observed_idle_timeout = true;
+      break;
+    }
+    // Any incidental OS probe on the freshly mounted drive letter must deliver
+    // a complete EVENT_CONTEXT rather than a truncated frame.
+    EXPECT_GE(res.information, sizeof(EVENT_CONTEXT));
+  }
+  EXPECT_TRUE(observed_idle_timeout)
+      << "Never observed idle 0-byte STATUS_SUCCESS on finite timeout pull";
+
+  ASSERT_TRUE(session.Release(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  *slot_clean = true;
+}
+
+void RunRawPullUnmountRound(const MountSlot &slot, DWORD timeout_ms,
+                            int num_pullers, int num_io_probes,
+                            DWORD release_delay_ms, bool *slot_clean) {
+  std::string error;
+  RawDriverSession session;
+  *slot_clean = false;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  const std::wstring probe_nt =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\storm_probe.txt";
+
+  auto state =
+      std::make_shared<RawPullStormState>(num_pullers + num_io_probes + 1);
+  std::vector<ScopedWorker> workers;
+  struct BarrierAbortGuard {
+    std::shared_ptr<RawPullStormState> st;
+    ~BarrierAbortGuard() {
+      if (st != nullptr) {
+        st->barrier.Abort();
+      }
+    }
+  } abort_guard{state};
+  workers.reserve(static_cast<size_t>(num_pullers + num_io_probes));
+
+  for (int i = 0; i < num_pullers; ++i) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([state, disk_nt, timeout_ms, i] {
+      RunRawPullerWorker(state, disk_nt, timeout_ms, i);
+    }));
+  }
+  for (int i = 0; i < num_io_probes; ++i) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([state, probe_nt] {
+      if (!state->barrier.ArriveAndWait()) {
+        return;
+      }
+      // Trigger DokanEventNotification concurrently with pullers and unmount;
+      // expected to fail once unmount cancels PendingIrp.
+      static_cast<void>(OpenNtObject(probe_nt,
+                                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                     kShareAll, FILE_SYNCHRONOUS_IO_NONALERT));
+    }));
+  }
+
+  ASSERT_TRUE(state->barrier.ArriveAndWait());
+  ::Sleep(release_delay_ms);
+  ASSERT_TRUE(session.Release(timeout_ms));
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    EXPECT_TRUE(workers[i].Join(timeout_ms))
+        << "worker " << i << " stayed blocked after FSCTL_EVENT_RELEASE";
+  }
+  EXPECT_EQ(state->exited_pullers.load(std::memory_order_acquire), num_pullers);
+  if (num_io_probes == 0 &&
+      state->non_empty_events.load(std::memory_order_relaxed) == 0) {
+    EXPECT_EQ(state->empty_wakes.load(std::memory_order_relaxed), 0)
+        << "Quiet-volume unmount woke puller with 0-byte STATUS_SUCCESS";
+  }
+  const std::vector<std::string> round_errors = state->TakeErrors();
+  std::string combined;
+  for (const auto &e : round_errors) {
+    if (!combined.empty()) {
+      combined += "\n  ";
+    }
+    combined += e;
+  }
+  EXPECT_TRUE(round_errors.empty()) << "Storm failures:\n  " << combined;
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  *slot_clean = true;
+}
+
+TEST(TeardownAndMountSuite, RawPullTimeoutAndMultiThreadUnmountStorm) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  bool slot_clean = true;
+  struct SlotAbandonGuard {
+    MountSlot *slot_ptr;
+    const bool *clean;
+    ~SlotAbandonGuard() {
+      if (!*clean) {
+        slot_ptr->Abandon();
+      }
+    }
+  } slot_guard{&slot, &slot_clean};
+
+  // Phase 1: Finite PullEventTimeoutMs must preserve STATUS_SUCCESS with 0
+  // bytes returned so dokan3.dll's idle worker-pool threads exit cleanly.
+  RunRawPullFiniteTimeoutPhase(slot, timeout_ms, &slot_clean);
+  ASSERT_TRUE(slot_clean);
+
+  // Phase 2: Quiet-volume multi-puller unmount (8 pullers > typical vCPU count)
+  // verifies every blocked puller exits promptly with STATUS_NO_SUCH_DEVICE.
+  {
+    SCOPED_TRACE("quiet_unmount");
+    RunRawPullUnmountRound(slot, timeout_ms, /*num_pullers=*/8,
+                           /*num_io_probes=*/0, /*release_delay_ms=*/50,
+                           &slot_clean);
+    ASSERT_TRUE(slot_clean);
+  }
+
+  // Phase 3: Race 8 indefinite-wait FSCTL_EVENT_PROCESS_N_PULL threads and
+  // concurrent volume opens against FSCTL_EVENT_RELEASE across staggered
+  // windows; every puller's terminal status must be STATUS_NO_SUCH_DEVICE.
+  constexpr int kRounds = 6;
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("storm_round=" + std::to_string(round));
+    const DWORD delay_ms = static_cast<DWORD>(15 + (round % 3) * 20);
+    RunRawPullUnmountRound(slot, timeout_ms, /*num_pullers=*/8,
+                           /*num_io_probes=*/2, delay_ms, &slot_clean);
+    ASSERT_TRUE(slot_clean);
+  }
 }
 
 }  // namespace

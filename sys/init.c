@@ -1104,6 +1104,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     KeInitializeEvent(&dcb->ForceTimeoutEvent, NotificationEvent, FALSE);
     IoInitializeRemoveLock(&dcb->RemoveLock, TAG, 1, 100);
     ExInitializeRundownProtection(&dcb->CancelWorkRundown);
+    ExInitializeRundownProtection(&dcb->PullEventRundown);
     //
     // Establish user-buffer access method.
     //
