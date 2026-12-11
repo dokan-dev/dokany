@@ -1354,6 +1354,116 @@ TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
   EXPECT_TRUE(helpers::CheckFileContents(sentinel, "root-healthy"));
 }
 
+// Spec: [MS-FSA] 2.1.5.1 & 2.1.5.15.12.1 / NtCreateFile &
+// FileRenameInformation -- a mount-root named alternate data stream opened
+// handle-relative to a root handle (RootDirectory = root_h, ObjectName =
+// ":<stream>") supports same-base stream rename and shares one FCB /
+// share-access reservation with absolute "\:<stream>" opens on direct volume
+// roots.
+TEST_F(StreamsTest, MountRootHandleRelativeStreamRenameAndFcbIdentity) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  REQUIRE_VOLUME_ROOT();
+  // Standard users lack FILE_WRITE_DATA on an NTFS volume root.
+  REQUIRE_ADMIN();
+
+  auto root_h = OpenMountRootHandle(Root(), FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_WIN32_OK(root_h);
+
+  const std::wstring tag = TempDir().Basename();
+  const std::wstring spec_src = L":rel_src_" + tag;
+  const std::wstring spec_dst = L":rel_dst_" + tag;
+  const std::string payload = "mount-root-handle-relative-stream-payload";
+
+  // Declared after root_h so destructor cleans up before root_h closes.
+  ScopedRootStreamCleanup cleanup(root_h.value->get());
+  cleanup.Track(spec_src);
+  cleanup.Track(spec_dst);
+
+  // Create :rel_src_<tag> handle-relative to root_h, write payload, and close.
+  {
+    auto h_create = core::NtCreateFilePath(
+        spec_src,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(h_create.status);
+    ASSERT_TRUE(h_create.value.has_value());
+    EXPECT_EQ(h_create.information, nt::kFileCreated);
+    ASSERT_WIN32_OK(core::WriteAllBytes(h_create.value->get(), payload.data(),
+                                        payload.size()));
+  }
+
+  // Re-open :rel_src_<tag> handle-relative with DELETE | SYNCHRONIZE and issue
+  // a same-base FileRenameInformation to :rel_dst_<tag> (RootDirectory = null).
+  NTSTATUS rename_status = STATUS_UNSUCCESSFUL;
+  {
+    auto h_ren = core::NtCreateFilePath(
+        spec_src, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_SUCCESS(h_ren.status);
+    ASSERT_TRUE(h_ren.value.has_value());
+    auto ren_res = core::SetRenameInfo(h_ren.value->get(), spec_dst,
+                                       /*root_dir=*/nullptr,
+                                       /*replace_if_exists=*/false);
+    rename_status = ren_res.status;
+    EXPECT_NT_STATUS(rename_status, STATUS_SUCCESS);
+  }
+
+  // Verify :rel_src_<tag> is absent and :rel_dst_<tag> holds the original
+  // payload via handle-relative opens (works on both direct roots and junction
+  // mount points).
+  bool dst_present = false;
+  if (nt::NtSuccess(rename_status)) {
+    auto missing_src = core::NtCreateFilePath(
+        spec_src, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    EXPECT_FALSE(missing_src);
+    EXPECT_NT_STATUS(missing_src.status, STATUS_OBJECT_NAME_NOT_FOUND);
+
+    auto h_dst = core::NtCreateFilePath(
+        spec_dst, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    EXPECT_NT_STATUS(h_dst.status, STATUS_SUCCESS);
+    if (h_dst) {
+      dst_present = true;
+      auto rd = core::ReadAllBytes(h_dst.value->get());
+      ASSERT_WIN32_OK(rd);
+      EXPECT_EQ(*rd.value, payload);
+    }
+  }
+
+  // On direct volume roots, a handle-relative exclusive open (ShareMode = 0)
+  // must block an absolute "<root>\:<stream>" open with
+  // STATUS_SHARING_VIOLATION, catching split FCB table keys between
+  // handle-relative and absolute mount-root stream opens.
+  if (IsDirectVolumeRoot(Root())) {
+    const std::wstring &live_spec = dst_present ? spec_dst : spec_src;
+    const std::wstring abs_nt_path = RootNtPrefixWithSlash(Root()) + live_spec;
+
+    auto h_rel_excl = core::NtCreateFilePath(
+        live_spec, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        /*share_access=*/0, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_STATUS(h_rel_excl.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_rel_excl.value.has_value());
+
+    auto h_abs = core::NtCreateFilePath(
+        abs_nt_path, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    EXPECT_FALSE(h_abs);
+    EXPECT_NT_STATUS(h_abs.status, STATUS_SHARING_VIOLATION);
+  }
+}
+
 void ForceLink_Streams() {}
 
 } // namespace fstest

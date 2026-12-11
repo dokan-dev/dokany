@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-32`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-33`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -80,9 +80,9 @@ under `baselines/`.
 | [GAP-26](#gap-26-extended-attributes-query-and-set) | Extended Attributes (`IRP_MJ_QUERY_EA` / `SET_EA`) | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-27](#gap-27-open-by-file-id-and-ntfs-object-ids) | Open-by-File-ID and NTFS Object IDs | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
-| [GAP-30](#gap-30-missing-vcb-lock-on-filerenameinformationex-fcb-rename) | Missing VCB Lock on `FileRenameInformationEx` FCB Rename | `memfs`, `mirror` | Crash / Handle Leak |
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
 | [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
+| [GAP-33](#gap-33-handle-relative-mount-root-ads-fcb-key-and-stream-rename) | Handle-Relative Mount-Root ADS FCB Key and Stream Rename | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -151,6 +151,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
   (`mirror_unc`)
 - `NamingPathsTest.ExtendedLengthLongPathsOverMaxPath` (`mirror_unc`)
 - `RenameMoveTest.CaseOnlyRenameFileAndDirectory` (`mirror_unc`)
+- `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentRenameAndEnumerateStress` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`mirror_unc`)
@@ -266,7 +267,11 @@ handle was closed), allowing `GENERIC_WRITE` opens on `SEC_IMAGE`-mapped files
 instead of failing `STATUS_SHARING_VIOLATION`, and never calls
 `MmCanFileBeTruncated` on overwrite/supersede (`CREATE_ALWAYS` /
 `TRUNCATE_EXISTING` / `FILE_SUPERSEDE`) against an active user-mapped section
-(allowing truncation instead of `STATUS_USER_MAPPED_FILE`).
+(allowing truncation instead of `STATUS_USER_MAPPED_FILE`), and accepts
+`FILE_DELETE_ON_CLOSE` opens against an active `ImageSectionObject` without
+calling `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)`
+(allowing a running or `SEC_IMAGE`-mapped executable to be deleted on close
+instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338).
 
 **Covered Tests:**
 
@@ -276,6 +281,8 @@ instead of failing `STATUS_SHARING_VIOLATION`, and never calls
 - `DeleteTest.DeleteImageMappedFileFailsCannotDelete`
   (`memfs`, `os_min_build: 17763`, `allow_xpass`; `mirror`)
 - `DeleteTest.DeleteMappedFileFailsCannotDelete` (`mirror`)
+- `DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete`
+  (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExForceImageSectionCheck` (`mirror`)
 
 ### GAP-06: Maximum-Allowed Granted Access Not Narrowed
@@ -477,8 +484,9 @@ Per [MS-FSA 2.1.5.6 (Directory Query)][ms-fsa-events],
 regular-file handles with `STATUS_INVALID_PARAMETER`, populate real 64-bit and
 128-bit `FileId` values across directory ID info classes, match `?`, `DOS_QM`
 (`'>'`), and `DOS_DOT` (`'"'`) wildcards per NTFS rules without reading past
-the string terminator, and honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) without
-advancing the scan cursor when `SL_NO_CURSOR_UPDATE` (`0x10`) is set.
+the string terminator, honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) without
+advancing the scan cursor when `SL_NO_CURSOR_UPDATE` (`0x10`) is set, and
+evaluate a new `FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`).
 
 **Observed Dokan Behavior:**
 `dokan/directory.c` (`DokanWriteDirectoryEntry`) and
@@ -489,13 +497,15 @@ advancing the scan cursor when `SL_NO_CURSOR_UPDATE` (`0x10`) is set.
 `DokanQueryDirectory` and `DokanCompleteDirectoryControl`
 (`sys/directory.c:121-153, 316`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
 alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`) (unconditionally advancing
-`ccb->Context`) and ignore non-initial `QueryDirectory.FileName` patterns
-whenever `initial == FALSE`.
+`ccb->Context`) and ignore a new `QueryDirectory.FileName` pattern whenever
+`initial == FALSE`, including when `SL_RESTART_SCAN` is set (replaying the
+prior scan instead of evaluating the new pattern, tracked in #1158).
 
 **Covered Tests:**
 
 - `DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate`
   (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern` (`memfs`, `mirror`)
 
 ### GAP-13: File Info Queries, Change Notify, and Mount Manager
 
@@ -505,14 +515,16 @@ whenever `initial == FALSE`.
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.12.3 (`FileAllInformation`)][ms-fsa-allinfo],
 [MS-FSA 2.1.5.12.30 (`FileNormalizedNameInformation`)][ms-fsa-normname],
+[MS-FSCC 2.4 (`FileStandardLinkInformation`)][ms-fscc-fileinfo],
 [MS-FSCC 2.7 (`Directory Change Notifications`)][ms-fscc-notify],
 [`ReadDirectoryChangesExW`][win32-rdc-ex], and
 [`GetFinalPathNameByHandleW`][win32-finalpath], `FileAllInformation` populates
 granted access and file mode, `FileNormalizedNameInformation` returns
-canonical on-disk casing, file-size growth emits `FILE_NOTIFY_CHANGE_SIZE`,
-`ReadDirectoryChangesExW` delivers extended records, and volume-registered
-mounts resolve DOS and volume-GUID paths (including on alternate data stream
-handles).
+canonical on-disk casing, `FileStandardLinkInformation.DeletePending` reflects
+active delete disposition across handles, file-size growth emits
+`FILE_NOTIFY_CHANGE_SIZE`, `ReadDirectoryChangesExW` delivers extended records,
+and volume-registered mounts resolve DOS and volume-GUID paths (including on
+alternate data stream handles).
 
 **Observed Dokan Behavior:**
 `DokanCompleteQueryInformation` (`sys/fileinfo.c:256-288`) runs `RtlZeroMemory`
@@ -522,8 +534,12 @@ I/O-manager-prefilled `AccessInformation` and `ModeInformation` fields (unlike
 FastFAT/NTFS, which skip those sub-structs). `DokanDispatchQueryInformation`
 (`sys/fileinfo.c`) routes `FileNormalizedNameInformation` to
 `FillNameInformation`, returning `Fcb->FileName` in caller casing rather than
-canonical on-disk casing. `dokan3.sys` does not complete pending
-`ReadDirectoryChangesW` watches when the watched directory becomes
+canonical on-disk casing, and `DokanCompleteQueryInformation`
+(`sys/fileinfo.c:239-291`) omits `FileStandardLinkInformation` (class 54) from
+its `DokanFCBIsPendingDeletion(fcb)` overwrite while
+`DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:312`) hardcodes
+`DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
+pending `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
 (`sys/write.c:352`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
@@ -552,6 +568,7 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.NtQueryFileInternalAndAllInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo`
   (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
+- `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)
@@ -623,17 +640,14 @@ files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
 Likewise, although `DokanSetRenameInformation` (`dokan/setfile.c`) forwards
 `RenameFlags` to `DOKAN_OPERATIONS::MoveFile`, `PopulateRenameEventInformations`
 (`sys/fileinfo.c`) copies only the 1-byte low-byte flags without POSIX/extended
-kernel rename handling, and `MirrorMoveFile` intentionally stays on legacy
-`FileRenameInformation` (class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only
-until `GAP-30` is fixed (`sys/fileinfo.c:864-868` omits `DokanVCBLockRW` on
-`FileRenameInformationEx` before `DokanRenameFcb`, racing
-`FcbGarbageCollectorThread` at `sys/util/fcb.c:407-429`). On `memfs`,
-`fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`) rejects
+kernel rename handling, and `MirrorMoveFile`
+(`samples/dokan_mirror/mirror_operations.c`) uses legacy `FileRenameInformation`
+(class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only without forwarding
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` via `FileRenameInformationEx`. On
+`memfs`, `fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`) rejects
 `FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED` (since
-`FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not advertised) and intentionally defers
-`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` while `GAP-30` remains open rather than
-expanding extended `FileRenameInformationEx` features over the unlocked kernel
-rename path.
+`FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not advertised) and does not yet
+implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 
 **Covered Tests:**
 
@@ -966,34 +980,6 @@ is passed); both omit sparse, reparse, hard-link, and EA flags.
 - `NamingPathsTest.PerDirectoryCaseSensitivityRejectedOnNonEmptyDirectory`
   (`memfs`, `mirror`)
 
-### GAP-30: Missing VCB Lock on `FileRenameInformationEx` FCB Rename
-
-- **Severity:** Crash / Handle Leak
-- **Affected Targets:** `memfs`, `mirror` (`skip_crash: true`)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
-[`FILE_RENAME_INFORMATION`][wdk-rename-info], concurrent
-`FileRenameInformationEx` (class 65) renames and `IRP_MJ_CREATE` path lookups
-on the same namespace must synchronize FCB table mutations without memory
-corruption or kernel crashes.
-
-**Observed Dokan Behavior:**
-In `sys/fileinfo.c:864-868`, `DokanCompleteSetInformation` acquires
-`DokanVCBLockRW(RequestContext->Vcb)` only when
-`infoClass == FileRenameInformation`, omitting `FileRenameInformationEx`. At
-`sys/fileinfo.c:894-907`, both `FileRenameInformation` and
-`FileRenameInformationEx` invoke `DokanRenameFcb` (`sys/util/fcb.c:489-500`),
-mutating the `Vcb->FcbTable` AVL tree without holding the VCB lock and racing
-concurrent `DokanDispatchCreate` FCB lookups (risking a kernel BSOD under
-concurrent `FileRenameInformationEx` + `CreateFileW` stress; `skip_crash` is
-set preemptively to prevent VM bugchecks until `sys/fileinfo.c:865` is fixed).
-
-**Covered Tests:**
-
-- `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress`
-  (`memfs`, `mirror`, `skip_crash`)
-
 ### GAP-31: Volume Label Validation and `FileFsVolumeInformation` Truncation
 
 - **Severity:** Semantic Bug
@@ -1068,6 +1054,38 @@ Server 2022 (20348), and Windows 11 25H2 (26200). Both `dokan_memfs.json` and
 - `LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate`
   (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
   `skip_crash`)
+
+### GAP-33: Handle-Relative Mount-Root ADS FCB Key and Stream Rename
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] and
+[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], opening a named
+alternate data stream on the volume root handle-relative to a root handle
+(`RootDirectory = root_h`, `ObjectName = L":<stream>"`) must resolve to the
+same stream identity and share-access reservation as an absolute
+`"\:<stream>"` open and support same-base stream rename (`":<new>"` with
+`RootDirectory == NULL`).
+
+**Observed Dokan Behavior:**
+In `DokanDispatchCreate` (`sys/create.c:580-645`), when `relatedFileName` is
+`L"\\"` and `fileObject->FileName` starts with `L':'`, `fileNameLength` still
+includes `relatedFileName->Length` (`sizeof(WCHAR)`) even though
+`alternateDataStreamOfRootDir = TRUE` skips copying the leading `'\\'`, storing
+`Fcb->FileName = L":stream\0"` (with a trailing embedded NUL) in
+`Vcb->FcbTable` instead of `L"\\:stream"`. As a result, handle-relative and
+absolute opens of the same mount-root stream map to distinct FCBs (breaking
+cross-path share-access enforcement), and `PopulateRenameEventInformations`
+(`sys/fileinfo.c:524-530`) mistakes `L':'` at index `0` for "not found",
+appending the target stream name after the embedded NUL instead of replacing
+the stream suffix (tracked in #1472).
+
+**Covered Tests:**
+
+- `StreamsTest.MountRootHandleRelativeStreamRenameAndFcbIdentity`
+  (`memfs`, `mirror`)
 
 <!-- markdownlint-disable MD013 -->
 

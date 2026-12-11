@@ -1096,6 +1096,45 @@ TEST_F(DeleteTest, DeleteImageMappedFileFailsCannotDelete) {
   EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
 }
 
+// Spec: [MS-FSA] 2.1.5.1.2 & WDK MmFlushImageSection -- opening a file that
+// backs an active SEC_IMAGE mapping with FILE_DELETE_ON_CLOSE must fail with
+// STATUS_CANNOT_DELETE and leave the file intact after unmapping.
+TEST_F(DeleteTest, DeleteOnCloseOnImageMappedFileFailsCannotDelete) {
+  const std::wstring img_path = TestPath(L"doc_mapped_image.exe");
+  const std::wstring nt_img_path = TestNtPath(L"doc_mapped_image.exe");
+  auto copy_res = fstest::CopyCurrentExecutableTo(img_path);
+  ASSERT_WIN32_OK(copy_res);
+
+  auto orig_info = core::QueryInfoByPath(img_path);
+  ASSERT_WIN32_OK(orig_info);
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
+                               PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
+                               &mapped));
+
+  {
+    auto doc_open = core::NtCreateFilePath(
+        nt_img_path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+        nt::kFileDeleteOnClose | nt::kFileNonDirectoryFile);
+    EXPECT_FALSE(doc_open);
+    EXPECT_NT_STATUS(doc_open.status, STATUS_CANNOT_DELETE);
+  }
+
+  mapped.view.reset();
+  mapped.mapping.reset();
+
+  // The rejected FILE_DELETE_ON_CLOSE open must leave the image file intact.
+  auto after_info = core::QueryInfoByPath(img_path);
+  EXPECT_WIN32_OK(after_info);
+  if (after_info) {
+    EXPECT_EQ(after_info.value->nFileSizeHigh, orig_info.value->nFileSizeHigh);
+    EXPECT_EQ(after_info.value->nFileSizeLow, orig_info.value->nFileSizeLow);
+    EXPECT_WIN32_TRUE(::DeleteFileW(img_path.c_str()));
+  }
+}
+
 // Spec: Win32 DuplicateHandle / [MS-FSA] 2.1.5.5 -- closing the original
 // handle keeps delete-pending alive until the final duplicated handle closes.
 TEST_F(DeleteTest, DuplicateHandleKeepsDeletePendingAliveUntilLastClose) {
