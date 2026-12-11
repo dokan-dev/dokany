@@ -80,4 +80,8 @@ class ChildHelperProcess {
 bool GetHelperArgValue(const std::vector<std::wstring> &args,
                        std::wstring_view key, std::wstring *value_out);
 
+// Parses "--timeout-ms=<N>" from helper argv, clamped to [1000, 300000] ms.
+DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
+                           DWORD fallback_ms) noexcept;
+
 }  // namespace dokan_driver_test

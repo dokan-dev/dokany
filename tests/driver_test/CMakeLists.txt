@@ -43,6 +43,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../fstest"
                  EXCLUDE_FROM_ALL)
 
 set(DRIVER_TEST_HARNESS_SOURCES
+    src/harness/async_io.cpp
     src/harness/baseline_runner.cpp
     src/harness/controllable_fs.cpp
     src/harness/dokan_loader.cpp

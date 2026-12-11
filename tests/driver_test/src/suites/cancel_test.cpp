@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
@@ -27,8 +28,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
+#include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -48,61 +51,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 namespace dokan_driver_test {
 namespace {
 
-constexpr DWORD kShareAll =
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+using fstest::core::kShareAll;
 constexpr DWORD kBlockSize = 4096;
 constexpr DWORD kLargeWriteSize = 64u * 1024u;
 static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
-constexpr DWORD kCancelDrainMs = 5000;
 constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
                              OPLOCK_LEVEL_CACHE_WRITE |
                              OPLOCK_LEVEL_CACHE_HANDLE;
-
-// Cyclic barrier built solely on SRWLOCK + CONDITION_VARIABLE so the binary
-// avoids MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
-class ReusableBarrier {
- public:
-  explicit ReusableBarrier(int parties) noexcept : parties_(parties) {}
-  ReusableBarrier(const ReusableBarrier &) = delete;
-  ReusableBarrier &operator=(const ReusableBarrier &) = delete;
-  ReusableBarrier(ReusableBarrier &&) = delete;
-  ReusableBarrier &operator=(ReusableBarrier &&) = delete;
-
-  void ArriveAndWait() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    const uint64_t gen = generation_;
-    if (++waiting_ == parties_) {
-      waiting_ = 0;
-      ++generation_;
-      ::WakeAllConditionVariable(&cv_);
-    } else {
-      while (generation_ == gen) {
-        ::SleepConditionVariableSRW(&cv_, &lock_, INFINITE, 0);
-      }
-    }
-    ::ReleaseSRWLockExclusive(&lock_);
-  }
-
-  void ArriveAndDrop() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    if (parties_ > 0) {
-      --parties_;
-    }
-    if (waiting_ >= parties_) {
-      waiting_ = 0;
-      ++generation_;
-      ::WakeAllConditionVariable(&cv_);
-    }
-    ::ReleaseSRWLockExclusive(&lock_);
-  }
-
- private:
-  SRWLOCK lock_ = SRWLOCK_INIT;
-  CONDITION_VARIABLE cv_ = CONDITION_VARIABLE_INIT;
-  int parties_ = 0;
-  int waiting_ = 0;
-  uint64_t generation_ = 0;
-};
 
 // Coordinates a background worker thread that fires CancelIoEx on a target
 // OVERLAPPED synchronized by start/done barriers, stopping cleanly on unwind.
@@ -121,13 +76,15 @@ class BarrierCancelDriver {
     auto st = shared_;
     return worker_.Start([st] {
       for (;;) {
-        st->start_barrier.ArriveAndWait();
-        if (st->stop.load(std::memory_order_acquire)) {
+        if (!st->start_barrier.ArriveAndWait() ||
+            st->stop.load(std::memory_order_acquire)) {
           return;
         }
         LPOVERLAPPED ov = st->target_ov.load(std::memory_order_acquire);
         ::CancelIoEx(st->handle, ov);
-        st->done_barrier.ArriveAndWait();
+        if (!st->done_barrier.ArriveAndWait()) {
+          return;
+        }
       }
     });
   }
@@ -135,7 +92,9 @@ class BarrierCancelDriver {
   void RaceCancel(LPOVERLAPPED ov,
                   const std::function<void()> &between_barriers = nullptr) {
     shared_->target_ov.store(ov, std::memory_order_release);
-    shared_->start_barrier.ArriveAndWait();
+    if (!shared_->start_barrier.ArriveAndWait()) {
+      return;
+    }
     if (between_barriers) {
       between_barriers();
     }
@@ -146,7 +105,8 @@ class BarrierCancelDriver {
     if (!stopped_) {
       stopped_ = true;
       shared_->stop.store(true, std::memory_order_release);
-      shared_->start_barrier.ArriveAndDrop();
+      shared_->start_barrier.Abort();
+      shared_->done_barrier.Abort();
     }
   }
 
@@ -160,82 +120,13 @@ class BarrierCancelDriver {
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::atomic<LPOVERLAPPED> target_ov{nullptr};
     std::atomic<bool> stop{false};
-    ReusableBarrier start_barrier{2};
-    ReusableBarrier done_barrier{2};
+    SyncBarrier start_barrier{2};
+    SyncBarrier done_barrier{2};
   };
 
   std::shared_ptr<Shared> shared_;
   ScopedWorker worker_;
   bool stopped_ = false;
-};
-
-struct VirtualBuffer {
-  void *ptr = nullptr;
-  DWORD size = 0;
-
-  explicit VirtualBuffer(DWORD bytes) noexcept : size(bytes) {
-    ptr = ::VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
-                         PAGE_READWRITE);
-  }
-  ~VirtualBuffer() {
-    if (ptr != nullptr) {
-      ::VirtualFree(ptr, 0, MEM_RELEASE);
-    }
-  }
-  VirtualBuffer(const VirtualBuffer &) = delete;
-  VirtualBuffer &operator=(const VirtualBuffer &) = delete;
-};
-
-// Heap-owned overlapped request state; if cancellation fails to drain before
-// timeout, intentionally abandon the instance so late completion cannot touch
-// freed memory.
-struct AsyncRequest {
-  fstest::core::UniqueHandle event;
-  OVERLAPPED ov{};
-  VirtualBuffer buf;
-  bool pending = false;
-
-  explicit AsyncRequest(DWORD bytes, uint64_t offset = 0)
-      : event(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                             /*bInitialState=*/FALSE, nullptr)),
-        buf(bytes) {
-    ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
-    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
-    ov.hEvent = event.get();
-  }
-
-  bool valid() const noexcept { return event.valid() && buf.ptr != nullptr; }
-
-  void Reset(uint64_t offset = 0) noexcept {
-    ::ResetEvent(event.get());
-    ov = OVERLAPPED{};
-    ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
-    ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
-    ov.hEvent = event.get();
-    pending = false;
-  }
-};
-
-struct AsyncRequestGuard {
-  HANDLE handle = INVALID_HANDLE_VALUE;
-  std::unique_ptr<AsyncRequest> req;
-
-  ~AsyncRequestGuard() { CancelAndDrain(); }
-
-  void CancelAndDrain() noexcept {
-    if (req == nullptr || !req->pending || handle == INVALID_HANDLE_VALUE) {
-      return;
-    }
-    req->pending = false;
-    ::CancelIoEx(handle, &req->ov);
-    if (::WaitForSingleObject(req->event.get(), kCancelDrainMs) !=
-        WAIT_OBJECT_0) {
-      std::fprintf(stderr,
-                   "[cancel_test] Overlapped request failed to drain; "
-                   "abandoning AsyncRequest state.\n");
-      static_cast<void>(req.release());
-    }
-  }
 };
 
 ::testing::AssertionResult StartPendingRead(HANDLE handle, AsyncRequest *req,
@@ -275,27 +166,6 @@ struct AsyncRequestGuard {
            << fstest::core::FormatWin32Error(err);
   }
   req->pending = true;
-  return ::testing::AssertionSuccess();
-}
-
-::testing::AssertionResult WaitOverlappedError(HANDLE handle, AsyncRequest *req,
-                                               DWORD timeout_ms, DWORD *err_out,
-                                               DWORD *bytes_out = nullptr) {
-  const DWORD wait_rc = ::WaitForSingleObject(req->event.get(), timeout_ms);
-  if (wait_rc != WAIT_OBJECT_0) {
-    return ::testing::AssertionFailure()
-           << "Timed out waiting for overlapped completion (wait_rc=" << wait_rc
-           << ")";
-  }
-  req->pending = false;
-  DWORD transferred = 0;
-  ::SetLastError(ERROR_SUCCESS);
-  const BOOL ok =
-      ::GetOverlappedResult(handle, &req->ov, &transferred, /*bWait=*/FALSE);
-  *err_out = (ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
-  if (bytes_out != nullptr) {
-    *bytes_out = transferred;
-  }
   return ::testing::AssertionSuccess();
 }
 
@@ -377,10 +247,6 @@ void AssertHealthyDirectRead(HANDLE handle, uint8_t expected_fill,
                   [expected_fill](uint8_t b) { return b == expected_fill; }));
 }
 
-std::wstring Win32DrivePathToNtPath(const std::wstring &path) {
-  return L"\\??\\" + path;
-}
-
 DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
   const auto *path = static_cast<const std::wstring *>(param);
   fstest::core::UniqueHandle h(::CreateFileW(path->c_str(), GENERIC_READ,
@@ -396,25 +262,6 @@ DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
   DWORD read_bytes = 0;
   ::ReadFile(h.get(), buf.ptr, kBlockSize, &read_bytes, nullptr);
   return 0;
-}
-
-DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
-                           DWORD fallback_ms) noexcept {
-  std::wstring raw;
-  if (!GetHelperArgValue(args, L"timeout-ms", &raw) || raw.empty()) {
-    return fallback_ms;
-  }
-  uint64_t val = 0;
-  for (const wchar_t ch : raw) {
-    if (ch < L'0' || ch > L'9') {
-      return fallback_ms;
-    }
-    val = val * 10u + static_cast<uint64_t>(ch - L'0');
-    if (val > 300000u) {
-      return 300000u;
-    }
-  }
-  return static_cast<DWORD>(std::max<uint64_t>(val, 1000u));
 }
 
 int RunTerminateThreadClient(const std::vector<std::wstring> &args) {
@@ -524,39 +371,6 @@ void RunGatedSyncCancelCase(const char *label, FsOp op,
       << fstest::core::FormatWin32Error(worker.last_error());
   EXPECT_EQ(state->err.load(std::memory_order_acquire),
             static_cast<DWORD>(ERROR_OPERATION_ABORTED));
-}
-
-::testing::AssertionResult StartRwhOplock(HANDLE handle,
-                                          AsyncRequestGuard *guard) {
-  auto req = std::make_unique<AsyncRequest>(
-      static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  if (!req->valid()) {
-    return ::testing::AssertionFailure() << "Failed to allocate AsyncRequest";
-  }
-  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
-  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-  in_buf.StructureLength = sizeof(in_buf);
-  in_buf.RequestedOplockLevel = kOplockRwh;
-  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
-  DWORD returned = 0;
-  ::SetLastError(ERROR_SUCCESS);
-  const BOOL ok = ::DeviceIoControl(
-      handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf), req->buf.ptr,
-      static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)), &returned,
-      &req->ov);
-  if (ok != FALSE) {
-    return ::testing::AssertionFailure()
-           << "FSCTL_REQUEST_OPLOCK completed synchronously";
-  }
-  const DWORD err = ::GetLastError();
-  if (err != ERROR_IO_PENDING) {
-    return ::testing::AssertionFailure() << "FSCTL_REQUEST_OPLOCK failed: "
-                                         << fstest::core::FormatWin32Error(err);
-  }
-  req->pending = true;
-  guard->handle = handle;
-  guard->req = std::move(req);
-  return ::testing::AssertionSuccess();
 }
 
 IoctlOutcome AckOplockToNone(HANDLE handle, DWORD timeout_ms) {
@@ -1037,7 +851,7 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
 
   const std::wstring path = mount.Path(L"oplock.bin");
-  const std::wstring nt_path = Win32DrivePathToNtPath(path);
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
 
   // Subcase 1: A not-yet-requested FILE_OPEN_REQUIRING_OPLOCK handle rejects a
   // second FILE_OPEN_REQUIRING_OPLOCK immediately with
@@ -1098,7 +912,9 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
     ASSERT_TRUE(holder.valid()) << "iter=" << i;
 
     AsyncRequestGuard break_guard;
-    ASSERT_TRUE(StartRwhOplock(holder.get(), &break_guard)) << "iter=" << i;
+    ASSERT_TRUE(
+        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard))
+        << "iter=" << i;
 
     struct OpenerState {
       std::wstring target;
@@ -1129,14 +945,16 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
     ASSERT_EQ(break_err, ERROR_SUCCESS)
         << "iter=" << i << ": " << fstest::core::FormatWin32Error(break_err);
 
-    auto gate_barrier = std::make_shared<ReusableBarrier>(2);
+    auto gate_barrier = std::make_shared<SyncBarrier>(2);
     const HANDLE opener_thread = opener.native_handle();
     ScopedWorker canceler(timeout_ms);
+    BarrierAbortGuard abort_guard{gate_barrier};
     ASSERT_TRUE(canceler.Start([gate_barrier, opener_thread] {
-      gate_barrier->ArriveAndWait();
-      ::CancelSynchronousIo(opener_thread);
+      if (gate_barrier->ArriveAndWait()) {
+        ::CancelSynchronousIo(opener_thread);
+      }
     }));
-    gate_barrier->ArriveAndWait();
+    ASSERT_TRUE(gate_barrier->ArriveAndWait());
     const IoctlOutcome ack = AckOplockToNone(holder.get(), timeout_ms);
     ASSERT_TRUE(canceler.Join(timeout_ms)) << "iter=" << i;
     ASSERT_TRUE(ack.succeeded && !ack.timed_out)
@@ -1170,7 +988,8 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
     ASSERT_TRUE(holder.valid());
     AsyncRequestGuard break_guard;
-    ASSERT_TRUE(StartRwhOplock(holder.get(), &break_guard));
+    ASSERT_TRUE(
+        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
 
     const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
     auto retry_gate = CallbackGate::Create(wait_ms);

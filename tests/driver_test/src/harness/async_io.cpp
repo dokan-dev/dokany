@@ -1,0 +1,145 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "harness/async_io.h"
+
+#include "fstest/core/status.h"
+
+#include <winioctl.h>
+
+#include <cstdio>
+#include <utility>
+
+namespace dokan_driver_test {
+namespace {
+
+constexpr DWORD kCancelDrainTimeoutMs = 5000;
+
+}  // namespace
+
+VirtualBuffer::VirtualBuffer(DWORD bytes) noexcept : size(bytes) {
+  ptr =
+      ::VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+VirtualBuffer::~VirtualBuffer() {
+  if (ptr != nullptr) {
+    ::VirtualFree(ptr, 0, MEM_RELEASE);
+  }
+}
+
+AsyncRequest::AsyncRequest(DWORD bytes, uint64_t offset)
+    : event(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                           /*bInitialState=*/FALSE, nullptr)),
+      buf(bytes) {
+  ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+  ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+  ov.hEvent = event.get();
+}
+
+void AsyncRequest::Reset(uint64_t offset) noexcept {
+  ::ResetEvent(event.get());
+  ov = OVERLAPPED{};
+  ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+  ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+  ov.hEvent = event.get();
+  pending = false;
+}
+
+void AsyncRequestGuard::CancelAndDrain() noexcept {
+  if (req == nullptr || !req->pending || handle == nullptr ||
+      handle == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  req->pending = false;
+  ::CancelIoEx(handle, &req->ov);
+  if (::WaitForSingleObject(req->event.get(), kCancelDrainTimeoutMs) !=
+      WAIT_OBJECT_0) {
+    std::fprintf(stderr,
+                 "[async_io] Overlapped request failed to drain; "
+                 "abandoning AsyncRequest state.\n");
+    static_cast<void>(req.release());
+  }
+}
+
+::testing::AssertionResult WaitOverlappedError(HANDLE handle, AsyncRequest *req,
+                                               DWORD timeout_ms, DWORD *err_out,
+                                               DWORD *bytes_out) {
+  if (req == nullptr || err_out == nullptr || !req->event.valid()) {
+    return ::testing::AssertionFailure()
+           << "WaitOverlappedError called with invalid AsyncRequest or output";
+  }
+  const DWORD wait_rc = ::WaitForSingleObject(req->event.get(), timeout_ms);
+  if (wait_rc != WAIT_OBJECT_0) {
+    return ::testing::AssertionFailure()
+           << "Timed out waiting for overlapped completion (wait_rc=" << wait_rc
+           << ")";
+  }
+  req->pending = false;
+  DWORD transferred = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok =
+      ::GetOverlappedResult(handle, &req->ov, &transferred, /*bWait=*/FALSE);
+  *err_out = (ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+  if (bytes_out != nullptr) {
+    *bytes_out = transferred;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
+                                                     AsyncRequestGuard *guard) {
+  if (guard == nullptr) {
+    return ::testing::AssertionFailure()
+           << "StartPendingOplockRequest called with null AsyncRequestGuard";
+  }
+  guard->CancelAndDrain();
+  auto req = std::make_unique<AsyncRequest>(
+      static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
+  if (!req->valid()) {
+    return ::testing::AssertionFailure() << "Failed to allocate AsyncRequest";
+  }
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = level;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  DWORD returned = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok =
+      ::DeviceIoControl(handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
+                        req->buf.ptr, req->size(), &returned, &req->ov);
+  if (ok != FALSE) {
+    return ::testing::AssertionFailure()
+           << "FSCTL_REQUEST_OPLOCK completed synchronously";
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_IO_PENDING) {
+    return ::testing::AssertionFailure() << "FSCTL_REQUEST_OPLOCK failed: "
+                                         << fstest::core::FormatWin32Error(err);
+  }
+  req->pending = true;
+  guard->handle = handle;
+  guard->req = std::move(req);
+  return ::testing::AssertionSuccess();
+}
+
+}  // namespace dokan_driver_test

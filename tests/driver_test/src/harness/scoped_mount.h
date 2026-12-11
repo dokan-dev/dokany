@@ -91,4 +91,10 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
                           const ScopedMount &mount, DWORD timeout_ms,
                           std::string *error_out);
 
+// Matches dokan3.dll's pull-thread calculation (process affinity popcount
+// clamped to [DOKAN_MAIN_PULL_THREAD_COUNT_MIN,
+// DOKAN_MAIN_PULL_THREAD_COUNT_MAX] = [2, 16]) so tests waiting on
+// simultaneously parked callbacks never starve on low-vCPU hosts.
+int ComputePullThreadCount() noexcept;
+
 }  // namespace dokan_driver_test

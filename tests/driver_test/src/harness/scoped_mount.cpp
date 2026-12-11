@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/mount_allocator.h"
 #include "harness/test_config.h"
+#include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
@@ -225,16 +226,14 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
     ~HookReset() { target->SetHook(FsOp::kCreate, nullptr); }
   } reset_hook{fs.get()};
 
-  constexpr DWORD kShareAll =
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
   const std::wstring probe = mount.Path(L"__dispatch_ready__");
   fstest::core::UniqueHandle wait_ev(::CreateEventW(
       nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
   while (!observed->load(std::memory_order_acquire)) {
-    fstest::core::UniqueHandle h(
-        ::CreateFileW(probe.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    fstest::core::UniqueHandle h(::CreateFileW(
+        probe.c_str(), FILE_READ_ATTRIBUTES, fstest::core::kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (observed->load(std::memory_order_acquire)) {
       return true;
     }
@@ -252,6 +251,23 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
     }
   }
   return true;
+}
+
+int ComputePullThreadCount() noexcept {
+  constexpr int kMinPullThreads = 2;
+  constexpr int kMaxPullThreads = 16;
+  DWORD_PTR proc_mask = 0;
+  DWORD_PTR sys_mask = 0;
+  if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) ==
+      FALSE) {
+    return kMinPullThreads;
+  }
+  int bits = 0;
+  while (proc_mask != 0) {
+    bits += static_cast<int>(proc_mask & 1u);
+    proc_mask >>= 1u;
+  }
+  return std::clamp(bits, kMinPullThreads, kMaxPullThreads);
 }
 
 }  // namespace dokan_driver_test

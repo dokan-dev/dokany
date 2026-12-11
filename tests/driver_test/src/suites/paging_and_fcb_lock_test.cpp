@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/gate.h"
@@ -41,7 +42,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -52,180 +52,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 namespace dokan_driver_test {
 namespace {
 
-constexpr DWORD kShareAll =
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+using fstest::core::kShareAll;
 constexpr DWORD kFileSize = 64u * 1024u;
 constexpr DWORD kBlockSize = 4096u;
-constexpr DWORD kCancelDrainMs = 5000u;
 constexpr DWORD kGcWaitMs = 2500u;
-// Mirrors ResolvePullThreadsAndIpcBatching() (DOKAN_MAIN_PULL_THREAD_COUNT_MIN
-// / DOKAN_MAIN_PULL_THREAD_COUNT_MAX in dokan/dokan_pool.h) so the parked
-// callback cap stays within dokan3.dll's active pull-thread pool size.
-constexpr int kMinPullThreads = 2;
-constexpr int kMaxPullThreads = 16;
 
 constexpr UCHAR kIrpMjCreate = 0x00;
 constexpr UCHAR kIrpMjClose = 0x02;
 constexpr UCHAR kIrpMjCleanup = 0x12;
-
-int ComputePullThreadCount() noexcept {
-  DWORD_PTR proc_mask = 0;
-  DWORD_PTR sys_mask = 0;
-  if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) ==
-      FALSE) {
-    return kMinPullThreads;
-  }
-  int bits = 0;
-  while (proc_mask != 0) {
-    bits += static_cast<int>(proc_mask & 1u);
-    proc_mask >>= 1u;
-  }
-  return std::clamp(bits, kMinPullThreads, kMaxPullThreads);
-}
-
-// Cyclic abortable barrier on SRWLOCK + CONDITION_VARIABLE so the binary avoids
-// MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
-class SyncBarrier {
- public:
-  explicit SyncBarrier(int parties) noexcept : parties_(parties) {}
-  SyncBarrier(const SyncBarrier &) = delete;
-  SyncBarrier &operator=(const SyncBarrier &) = delete;
-  SyncBarrier(SyncBarrier &&) = delete;
-  SyncBarrier &operator=(SyncBarrier &&) = delete;
-
-  bool ArriveAndWait() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    if (aborted_) {
-      ::ReleaseSRWLockExclusive(&lock_);
-      return false;
-    }
-    const uint64_t gen = generation_;
-    if (++waiting_ == parties_) {
-      waiting_ = 0;
-      ++generation_;
-      ::WakeAllConditionVariable(&cv_);
-    } else {
-      while (generation_ == gen && !aborted_) {
-        ::SleepConditionVariableSRW(&cv_, &lock_, INFINITE, 0);
-      }
-    }
-    const bool ok = !aborted_;
-    ::ReleaseSRWLockExclusive(&lock_);
-    return ok;
-  }
-
-  void Abort() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    aborted_ = true;
-    ::WakeAllConditionVariable(&cv_);
-    ::ReleaseSRWLockExclusive(&lock_);
-  }
-
- private:
-  SRWLOCK lock_ = SRWLOCK_INIT;
-  CONDITION_VARIABLE cv_ = CONDITION_VARIABLE_INIT;
-  int parties_ = 0;
-  int waiting_ = 0;
-  uint64_t generation_ = 0;
-  bool aborted_ = false;
-};
-
-struct VirtualBuffer {
-  void *ptr = nullptr;
-
-  explicit VirtualBuffer(DWORD bytes) noexcept
-      : ptr(::VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
-                           PAGE_READWRITE)) {}
-  ~VirtualBuffer() {
-    if (ptr != nullptr) {
-      ::VirtualFree(ptr, 0, MEM_RELEASE);
-    }
-  }
-  VirtualBuffer(const VirtualBuffer &) = delete;
-  VirtualBuffer &operator=(const VirtualBuffer &) = delete;
-};
-
-struct AsyncBufferState {
-  fstest::core::UniqueHandle event;
-  OVERLAPPED ov{};
-  std::vector<uint8_t> buf;
-  bool pending = false;
-
-  explicit AsyncBufferState(size_t bytes)
-      : event(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                             /*bInitialState=*/FALSE, nullptr)),
-        buf(bytes, 0) {
-    ov.hEvent = event.get();
-  }
-};
-
-struct AsyncIoGuard {
-  HANDLE handle = INVALID_HANDLE_VALUE;
-  std::unique_ptr<AsyncBufferState> state;
-
-  ~AsyncIoGuard() { CancelAndDrain(); }
-
-  void CancelAndDrain() noexcept {
-    if (state == nullptr || !state->pending || handle == nullptr ||
-        handle == INVALID_HANDLE_VALUE) {
-      return;
-    }
-    state->pending = false;
-    ::CancelIoEx(handle, &state->ov);
-    if (::WaitForSingleObject(state->event.get(), kCancelDrainMs) !=
-        WAIT_OBJECT_0) {
-      std::fprintf(stderr,
-                   "[paging_test] overlapped IO failed to drain; abandoning "
-                   "AsyncBufferState.\n");
-      static_cast<void>(state.release());
-    }
-  }
-};
-
-::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
-                                                     AsyncIoGuard *guard) {
-  auto state =
-      std::make_unique<AsyncBufferState>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
-  if (!state->event.valid()) {
-    return ::testing::AssertionFailure()
-           << "Failed to allocate AsyncBufferState event";
-  }
-  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
-  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-  in_buf.StructureLength = sizeof(in_buf);
-  in_buf.RequestedOplockLevel = level;
-  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
-  DWORD returned = 0;
-  ::SetLastError(ERROR_SUCCESS);
-  const BOOL ok = ::DeviceIoControl(
-      handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf), state->buf.data(),
-      static_cast<DWORD>(state->buf.size()), &returned, &state->ov);
-  if (ok != FALSE) {
-    return ::testing::AssertionFailure()
-           << "FSCTL_REQUEST_OPLOCK completed synchronously";
-  }
-  const DWORD err = ::GetLastError();
-  if (err != ERROR_IO_PENDING) {
-    return ::testing::AssertionFailure() << "FSCTL_REQUEST_OPLOCK failed: "
-                                         << fstest::core::FormatWin32Error(err);
-  }
-  state->pending = true;
-  guard->handle = handle;
-  guard->state = std::move(state);
-  return ::testing::AssertionSuccess();
-}
-
-void WaitBoundedMs(DWORD delay_ms) noexcept {
-  fstest::core::UniqueHandle ev(::CreateEventW(
-      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
-  if (ev.valid()) {
-    ::WaitForSingleObject(ev.get(), delay_ms);
-  }
-}
-
-std::wstring Win32DrivePathToNtPath(const std::wstring &path) {
-  return L"\\??\\" + path;
-}
 
 bool AllBytesEqual(const std::vector<uint8_t> &buf, uint8_t value) noexcept {
   for (const uint8_t b : buf) {
@@ -702,21 +536,21 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
       nullptr));
   ASSERT_TRUE(watch_dir.valid());
-  AsyncIoGuard watch_guard{watch_dir.get(),
-                           std::make_unique<AsyncBufferState>(4096)};
-  ASSERT_TRUE(watch_guard.state->event.valid());
-  ASSERT_NE(::ReadDirectoryChangesW(
-                watch_dir.get(), watch_guard.state->buf.data(),
-                static_cast<DWORD>(watch_guard.state->buf.size()),
-                /*bWatchSubtree=*/FALSE,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                    FILE_NOTIFY_CHANGE_LAST_WRITE,
-                nullptr, &watch_guard.state->ov, nullptr),
+  AsyncRequestGuard watch_guard{watch_dir.get(),
+                                std::make_unique<AsyncRequest>(kBlockSize)};
+  ASSERT_TRUE(watch_guard.req->valid());
+  ASSERT_NE(::ReadDirectoryChangesW(watch_dir.get(), watch_guard.req->buf.ptr,
+                                    watch_guard.req->size(),
+                                    /*bWatchSubtree=*/FALSE,
+                                    FILE_NOTIFY_CHANGE_FILE_NAME |
+                                        FILE_NOTIFY_CHANGE_SIZE |
+                                        FILE_NOTIFY_CHANGE_LAST_WRITE,
+                                    nullptr, &watch_guard.req->ov, nullptr),
             FALSE)
       << fstest::core::FormatWin32Error(::GetLastError());
-  watch_guard.state->pending = true;
+  watch_guard.req->pending = true;
 
-  AsyncIoGuard oplock_guard;
+  AsyncRequestGuard oplock_guard;
   ASSERT_TRUE(
       StartPendingOplockRequest(file_h->get(), tc.level, &oplock_guard));
 
@@ -760,15 +594,15 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
   }));
 
   ASSERT_TRUE(read_gate->WaitForEntries(1, timeout_ms));
-  EXPECT_EQ(::WaitForSingleObject(oplock_guard.state->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
   read_gate->ReleaseAll();
   EXPECT_TRUE(read_gate->WaitForDrain(timeout_ms));
 
   ASSERT_TRUE(write_gate->WaitForEntries(1, timeout_ms));
-  EXPECT_EQ(::WaitForSingleObject(oplock_guard.state->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
-  EXPECT_EQ(::WaitForSingleObject(watch_guard.state->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
   write_gate->ReleaseAll();
   EXPECT_TRUE(write_gate->WaitForDrain(timeout_ms));
@@ -777,9 +611,9 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
   fs->ClearHooks();
   EXPECT_EQ(flush_err->load(std::memory_order_acquire), ERROR_SUCCESS);
   EXPECT_TRUE(io_ok->load(std::memory_order_acquire));
-  EXPECT_EQ(::WaitForSingleObject(oplock_guard.state->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
-  EXPECT_EQ(::WaitForSingleObject(watch_guard.state->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
 
   oplock_guard.CancelAndDrain();
@@ -883,18 +717,8 @@ void RunConcurrentDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
 
   auto barrier = std::make_shared<SyncBarrier>(handle_count);
   std::vector<ScopedWorker> workers;
-  struct CleanupGuards {
-    std::shared_ptr<SyncBarrier> b;
-    std::shared_ptr<CallbackGate> g;
-    ~CleanupGuards() {
-      if (b != nullptr) {
-        b->Abort();
-      }
-      if (g != nullptr) {
-        g->ReleaseAll();
-      }
-    }
-  } guards{barrier, gate};
+  BarrierAbortGuard abort_guard{barrier};
+  GateReleaseGuard gate_guard{gate};
 
   workers.reserve(static_cast<size_t>(handle_count));
   for (int i = 0; i < handle_count; ++i) {
@@ -1062,9 +886,9 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
   const std::wstring path_b = mount.Path(L"rn_b.bin");
   const std::wstring path_c = mount.Path(L"rn_c.bin");
   const std::wstring path_d = mount.Path(L"rn_d.bin");
-  const std::wstring nt_b = Win32DrivePathToNtPath(path_b);
-  const std::wstring nt_c = Win32DrivePathToNtPath(path_c);
-  const std::wstring nt_d = Win32DrivePathToNtPath(path_d);
+  const std::wstring nt_b = fstest::core::VerbatimToNtPath(path_b);
+  const std::wstring nt_c = fstest::core::VerbatimToNtPath(path_c);
+  const std::wstring nt_d = fstest::core::VerbatimToNtPath(path_d);
   const ULONG kPosixReplace = fstest::nt::kFileRenameReplaceIfExists |
                               fstest::nt::kFileRenamePosixSemantics;
 
@@ -1318,23 +1142,6 @@ struct RawCleanupPumpState {
   DWORD timeout_ms = 0;
 };
 
-struct SessionReleaseGuard {
-  RawDriverSession *session = nullptr;
-  std::shared_ptr<std::atomic<bool>> stop;
-  DWORD timeout_ms = 0;
-  bool released = false;
-
-  void ReleaseNow() noexcept {
-    if (stop != nullptr) {
-      stop->store(true, std::memory_order_release);
-    }
-    if (session != nullptr && !released) {
-      released = session->Release(timeout_ms);
-    }
-  }
-  ~SessionReleaseGuard() { ReleaseNow(); }
-};
-
 void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION reply{};
@@ -1427,7 +1234,7 @@ void RunRawCleanupStatusSubcase(DWORD timeout_ms) {
   ScopedWorker pump(timeout_ms);
   // Stop and release the session before ~ScopedWorker() joins so an early
   // ASSERT return unblocks FSCTL_EVENT_PROCESS_N_PULL immediately.
-  SessionReleaseGuard release_guard{
+  RawSessionStopGuard release_guard{
       &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
   ASSERT_TRUE(pump.Start([st] { RunRawCleanupPump(st); }));
 
@@ -1622,7 +1429,7 @@ TEST(PagingAndFcbLockSuite,
             static_cast<LONGLONG>(kFileSize));
   ASSERT_EQ(std_info.value->allocation_size.QuadPart, 0);
 
-  AsyncIoGuard oplock_guard;
+  AsyncRequestGuard oplock_guard;
   ASSERT_TRUE(StartPendingOplockRequest(h1.get(), OPLOCK_LEVEL_CACHE_READ,
                                         &oplock_guard));
 
@@ -1630,7 +1437,7 @@ TEST(PagingAndFcbLockSuite,
       ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   ASSERT_TRUE(h2.valid()) << fstest::core::FormatWin32Error(::GetLastError());
-  ASSERT_EQ(::WaitForSingleObject(oplock_guard.state->event.get(), 0),
+  ASSERT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
 
   // Acquiring a byte-range lock at offset 4096 (within logical EndOfFile) must
@@ -1646,22 +1453,21 @@ TEST(PagingAndFcbLockSuite,
             FALSE)
       << fstest::core::FormatWin32Error(::GetLastError());
 
-  const DWORD break_rc =
-      ::WaitForSingleObject(oplock_guard.state->event.get(), timeout_ms);
-  if (break_rc == WAIT_OBJECT_0) {
-    oplock_guard.state->pending = false;
-    DWORD out_bytes = 0;
-    EXPECT_NE(::GetOverlappedResult(h1.get(), &oplock_guard.state->ov,
-                                    &out_bytes, /*bWait=*/FALSE),
-              FALSE)
-        << fstest::core::FormatWin32Error(::GetLastError());
-    if (out_bytes >= sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)) {
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD out_bytes = 0;
+  const auto break_wait = WaitOverlappedError(
+      h1.get(), oplock_guard.req.get(), timeout_ms, &break_err, &out_bytes);
+  if (break_wait) {
+    EXPECT_EQ(break_err, ERROR_SUCCESS)
+        << fstest::core::FormatWin32Error(break_err);
+    if (break_err == ERROR_SUCCESS &&
+        out_bytes >= sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)) {
       const auto *out = reinterpret_cast<const REQUEST_OPLOCK_OUTPUT_BUFFER *>(
-          oplock_guard.state->buf.data());
+          oplock_guard.req->buf.ptr);
       EXPECT_EQ(out->NewOplockLevel, 0u);
     }
   }
-  EXPECT_EQ(break_rc, WAIT_OBJECT_0)
+  EXPECT_TRUE(break_wait)
       << "Read oplock did not break on byte-range lock when AllocationSize == "
          "0";
 
