@@ -70,4 +70,5 @@ ReleasePS
 /tests/sys_core/build-*/
 /tests/bench/build/
 /tests/bench/build-*/
+/bench-results/
 /fstest-results/

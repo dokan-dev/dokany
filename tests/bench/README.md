@@ -130,3 +130,79 @@ write a schema v1 JSON report (see [`schema.md`](schema.md)):
   4k/64k/256k/1m/4m I/O (64 MiB file), 1/4/auto threads.
 - `full`: `warmup=2`, `reps=9`, 1k/10k/50k dirs, all I/O sizes (128 MiB file),
   1/4/auto threads.
+
+## Side-by-Side v2 vs. v3 vs. NTFS Harness (`scripts/run_bench.ps1`)
+
+`scripts/run_bench.ps1` runs the exact same `dokan_bench.exe` binary across raw
+NTFS, pinned Dokan `v2.3.1.1000` (`tests/bench/v2_baseline.json`, SHA-256
+verified), and Dokan 3.x (`memfs` and `mirror`), then generates a Markdown delta
+table and JSON summary:
+
+```powershell
+.\scripts\run_bench.ps1 `
+  -Profile quick `
+  -EnsureDokan2 `
+  -OutputDir C:\BenchResults\run1
+```
+
+Key defaults and safeguards:
+
+- **Driver Verifier guard:** Checks `verifier.exe /query` and registry
+  `VerifyDrivers` before running and aborts with `verifier /reset` + reboot
+  guidance if any driver is verified (override with `-AllowDriverVerifier`).
+- **Pinned Dokan 2.x opt-in (`-EnsureDokan2`):** Downloads and verifies
+  `Dokan_x64.msi` (`v2.3.1.1000`) against `tests/bench/v2_baseline.json` and
+  installs side-by-side (`INSTALLDEVFILES=1 /qn /norestart`) only when
+  `-EnsureDokan2` is explicitly passed and Dokan 2.3.1 is absent.
+- **Mount option parity:** Passes `/b` to Dokan 3.x `memfs.exe` by default for
+  case-sensitivity parity with Dokan 2.3.1 (`-MemfsCaseInsensitive` opts out),
+  and omits `/p` on `mirror.exe` by default (`-MirrorImpersonate` opts in).
+- **Defender exclusions (`-AddDefenderExclusions`):** Disabled by default so
+  local developer machines are never silently modified. Pass
+  `-AddDefenderExclusions` (elevated; recommended on ephemeral CI VMs) to
+  exclude `-ScratchDir` and the benchmark drive root.
+- **Clean output directories:** `-OutputDir` must be empty or absent so stale
+  JSON reports from earlier runs are never silently mixed into a suite report.
+- **A/B flag testing:** Pass `-Dokan3MemfsExtraArgs` or
+  `-Dokan3MirrorExtraArgs` with `-ExtraTargetLabel` to run an extra Dokan 3.x
+  mount (for example, metadata/FastIO cache enabled vs. disabled) in the same
+  suite directory.
+
+## Comparison Report & Python Unit Tests (`compare_bench.py`)
+
+`tests/bench/scripts/compare_bench.py` uses pure Python 3 stdlib (zero external
+packages) to compare reports with an exact two-sided Mann-Whitney U test
+(`p < 0.05`), IQR noise-floor check (`> 1.5x` max relative IQR), practical
+threshold (`>= 5%`), informational peak FS RSS alerts (`>= 15%` and `>= 4 MiB`,
+non-gating), and small-`n` power guard (`UNDERPOWERED` whenever
+`2 / C(n1 + n2, n1) >= alpha`):
+
+```bash
+python3 tests/bench/scripts/compare_bench.py \
+  --suite-dir C:\BenchResults\run1 \
+  --markdown-out C:\BenchResults\run1\report.md \
+  --json-out C:\BenchResults\run1\comparison.json
+```
+
+Pair mode compares any two reports with an optional NTFS reference:
+
+```bash
+python3 tests/bench/scripts/compare_bench.py \
+  --baseline dokan2_memfs.json \
+  --candidate dokan3_memfs.json \
+  --reference ntfs.json \
+  --fail-on-regression
+```
+
+With `--fail-on-regression`, `compare_bench.py` exits `0` when no gated
+regressions occur, `1` if any gated pair has `REGRESSED` or any pair has
+`ERROR`, and `2` if any pair is `UNDERPOWERED` or has zero overlapping
+workloads (preventing low-`n` or mismatched runs from silently passing green).
+Synthesized `<target> overhead vs ntfs (informational)` fallback pairs in
+`--suite-dir` are non-gating for regression verdicts.
+
+Run the hermetic Python unit tests (Linux or Windows):
+
+```bash
+python3 -m unittest discover -s tests/bench/scripts -v
+```
