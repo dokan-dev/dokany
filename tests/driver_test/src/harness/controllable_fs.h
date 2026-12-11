@@ -56,6 +56,8 @@ struct OpContext {
   FsOp op = FsOp::kCreate;
   std::wstring normalized_path;
   PDOKAN_FILE_INFO file_info = nullptr;
+  ACCESS_MASK desired_access = 0;
+  ULONG create_options = 0;
 };
 
 // Optional interceptor executed outside ControllableFs's internal SRWLOCK.
@@ -84,10 +86,18 @@ class ControllableFs {
   // Normalizes a Dokan callback path (leading '\', stripped trailing '\'
   // except on root "\", upper-cased ASCII/BMP via LCMapStringEx ordinal fold).
   static std::wstring NormalizeKey(std::wstring_view path);
+  // Returns true for the volume root ("\") and its NTFS default directory
+  // index stream aliases ("\::$INDEX_ALLOCATION", "\:$I30:$INDEX_ALLOCATION").
+  static bool IsVolumeRootPath(std::wstring_view path);
 
   // Seeds initial files or directories directly without traversing the driver.
   void SeedDirectory(std::wstring_view path);
   void SeedFile(std::wstring_view path, std::vector<uint8_t> data);
+  // Overrides the AllocationSize reported by GetFileInformation / FindFiles for
+  // an existing seeded file (for example, DOKAN_ALLOCATION_SIZE_ZERO). Returns
+  // false if the path does not exist or refers to a directory.
+  [[nodiscard]] bool SetNodeAllocationSize(std::wstring_view path,
+                                           LONGLONG allocation_size);
   bool ReadNodeBytes(std::wstring_view path, std::vector<uint8_t> *out) const;
 
   // Registers a hook and tracks gates so teardown unconditionally unblocks all
@@ -131,7 +141,8 @@ class ControllableFs {
   static std::wstring LeafName(std::wstring_view display_path);
 
   bool RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
-               NTSTATUS *status_out);
+               NTSTATUS *status_out, ACCESS_MASK desired_access = 0,
+               ULONG create_options = 0);
   void ReleaseNodeRefLocked(uint64_t node_id);
   bool DirectoryHasChildrenLocked(std::wstring_view dir_key) const;
   void RelocateDescendantsLocked(std::wstring_view old_key,

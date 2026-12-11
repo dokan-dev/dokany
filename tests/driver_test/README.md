@@ -52,15 +52,15 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--dokan-dll=<path>`: explicit path to `dokan3.dll` (defaults to
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
-  is capped at `25`; default `200`).
+  is capped at `25`, large-write cancel race at `50`; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
 - `--churn-rounds=<N>`: rounds per mount-churn worker (default `5`).
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
 - `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
   `250`).
 - `--unprivileged-user=<name>`: optional local standard account name exercised
-  by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE` and
-  `FSCTL_SET_DEBUG_MODE` authorization checks.
+  by `IoctlSecurityAndBoundsSuite` `FSCTL_EVENT_RELEASE`,
+  `FSCTL_SET_DEBUG_MODE`, and volume control FSCTL authorization checks.
 - `--unprivileged-password-env=<var>`: environment variable holding the
   password for `--unprivileged-user` (never passed directly on argv).
 - `--rename-iters=<N>`: iterations for `PagingAndFcbLockSuite`'s rename-replace
@@ -106,8 +106,8 @@ modes self-register via `ScopedHelperRegistration`. Planned follow-up areas
 that fit directly onto the existing harness seams include:
 
 - Pull-queue teardown and alertable worker cancellation (`RawDriverSession`).
-- Wire-ABI framing validation, keepalive-handle teardown, and Win32 (`-Platform
-  Win32`) WoW64 helper checks (`RawDriverSession` + `ChildHelperProcess`).
+- Wire-ABI framing validation and Win32 (`-Platform Win32`) WoW64 helper checks
+  (`RawDriverSession` + `ChildHelperProcess`).
 - Direct-MDL data-path reply validation (`RawDriverSession` custom
   `SerialNumber` framing and overlapped cancellation).
 - Pre-queue byte-range lock checks and VCB/DCB/VPB teardown lifecycle suites

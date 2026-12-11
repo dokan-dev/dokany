@@ -82,6 +82,18 @@ class CallbackGate {
   bool disarmed_ = false;
 };
 
+// RAII guard that unconditionally releases a CallbackGate on scope exit.
+// Declare after any AsyncRequestGuard / ScopedWorker so scope unwind releases
+// parked callbacks before cancelling or joining callers waiting on them.
+struct GateReleaseGuard {
+  std::shared_ptr<CallbackGate> gate;
+  ~GateReleaseGuard() {
+    if (gate != nullptr) {
+      gate->ReleaseAll();
+    }
+  }
+};
+
 // Bounded-join Win32 worker thread wrapper for suites.
 // Owns the callable via std::shared_ptr so if a timed-out teardown abandons a
 // wedged kernel thread, the callable closure remains allocated instead of

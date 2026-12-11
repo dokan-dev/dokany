@@ -30,6 +30,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
+#include "sys/public.h"
 
 #include <gtest/gtest.h>
 
@@ -50,10 +51,21 @@ namespace {
 constexpr DWORD kShareAll =
     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 constexpr DWORD kBlockSize = 4096;
+constexpr DWORD kLargeWriteSize = 64u * 1024u;
+static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
 constexpr DWORD kCancelDrainMs = 5000;
 constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
                              OPLOCK_LEVEL_CACHE_WRITE |
                              OPLOCK_LEVEL_CACHE_HANDLE;
+
+struct ScopedClearHooks {
+  std::shared_ptr<ControllableFs> fs;
+  ~ScopedClearHooks() {
+    if (fs != nullptr) {
+      fs->ClearHooks();
+    }
+  }
+};
 
 // Cyclic barrier built solely on SRWLOCK + CONDITION_VARIABLE so the binary
 // avoids MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
@@ -1284,6 +1296,494 @@ TEST(CancelSuite, IrpTimeoutRacesLateUserModeCompletion) {
   h.reset();
   ASSERT_NO_FATAL_FAILURE(AssertHealthyVolume(mount, L"post_timeout.txt"));
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+void RunTimedOutCreateOrphanSubcase(
+    const char *label, const std::shared_ptr<ControllableFs> &fs,
+    const ScopedMount &mount, ULONG64 tracked_ctx, DWORD desired_access,
+    DWORD flags_and_attrs, ACCESS_MASK required_access_mask,
+    ULONG required_create_options, DWORD timeout_ms, DWORD sweep_wait_ms) {
+  SCOPED_TRACE(label);
+  auto gate = CallbackGate::Create(sweep_wait_ms);
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+
+  auto parked_once = std::make_shared<std::atomic<bool>>(false);
+  auto reset_ok = std::make_shared<std::atomic<int>>(0);
+  auto cleanup_count = std::make_shared<std::atomic<int>>(0);
+  auto cleanup_delete_pending = std::make_shared<std::atomic<bool>>(false);
+  auto close_count = std::make_shared<std::atomic<int>>(0);
+  auto cleanup_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  auto close_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(cleanup_ev->valid() && close_ev->valid());
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  // Filter by desired_access and create_options so PreCreate minifilter probes
+  // do not steal the gate. If a minifilter reissues the matching create after
+  // the timed-out IRP completes with STATUS_INSUFFICIENT_RESOURCES (observed
+  // with FILE_FLAG_DELETE_ON_CLOSE under WdFilter on Windows 11), fail the
+  // reissue with STATUS_INSUFFICIENT_RESOURCES instead of falling through to
+  // ControllableFs and opening/deleting the file.
+  fs->SetHook(FsOp::kCreate, [gate, parked_once, reset_ok, self_pid,
+                              tracked_ctx, required_access_mask,
+                              required_create_options](const OpContext &ctx,
+                                                       NTSTATUS *status_out) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\ORPHAN_CREATE.BIN" &&
+        (ctx.desired_access & required_access_mask) == required_access_mask &&
+        (ctx.create_options & required_create_options) ==
+            required_create_options) {
+      if (!parked_once->exchange(true, std::memory_order_acq_rel)) {
+        ctx.file_info->Context = tracked_ctx;
+        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        gate->Enter();
+        *status_out = STATUS_SUCCESS;
+        return true;
+      }
+      *status_out = STATUS_INSUFFICIENT_RESOURCES;
+      return true;
+    }
+    return false;
+  });
+  fs->SetHook(
+      FsOp::kCleanup, [tracked_ctx, cleanup_count, cleanup_delete_pending,
+                       cleanup_ev](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+          if (ctx.file_info->DeletePending != FALSE) {
+            cleanup_delete_pending->store(true, std::memory_order_release);
+          }
+          cleanup_count->fetch_add(1, std::memory_order_acq_rel);
+          ::SetEvent(cleanup_ev->get());
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kClose, [tracked_ctx, close_count, close_ev](
+                                const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+      close_count->fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(close_ev->get());
+    }
+    return false;
+  });
+
+  struct OpenerState {
+    std::wstring path;
+    DWORD access = 0;
+    DWORD flags = 0;
+    fstest::core::UniqueHandle done;
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto opener_st = std::make_shared<OpenerState>();
+  opener_st->path = mount.Path(L"orphan_create.bin");
+  opener_st->access = desired_access;
+  opener_st->flags = flags_and_attrs;
+  opener_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(opener_st->done.valid());
+
+  ScopedWorker opener(sweep_wait_ms);
+  GateReleaseGuard gate_guard{gate};
+  ASSERT_TRUE(opener.Start([opener_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(opener_st->path.c_str(), opener_st->access, kShareAll,
+                      nullptr, OPEN_EXISTING, opener_st->flags, nullptr));
+    opener_st->err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
+                         std::memory_order_release);
+    ::SetEvent(opener_st->done.get());
+  }));
+
+  const bool entered = gate->WaitForEntries(1, sweep_wait_ms);
+  const DWORD done_wait =
+      entered ? ::WaitForSingleObject(opener_st->done.get(), sweep_wait_ms)
+              : WAIT_TIMEOUT;
+  // Release user mode only after the caller's CreateFileW fails with timeout so
+  // the STATUS_SUCCESS + non-zero Context reply arrives after PendingIrp
+  // removal.
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(sweep_wait_ms));
+  ASSERT_TRUE(opener.Join(sweep_wait_ms));
+
+  ASSERT_TRUE(entered) << "Gated ZwCreateFile never entered callback";
+  EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+  ASSERT_EQ(done_wait, WAIT_OBJECT_0);
+  const DWORD err = opener_st->err.load(std::memory_order_acquire);
+  EXPECT_EQ(err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+      << fstest::core::FormatWin32Error(err);
+
+  const HANDLE orphan_events[2] = {cleanup_ev->get(), close_ev->get()};
+  const DWORD orphan_wait =
+      ::WaitForMultipleObjects(2, orphan_events, /*bWaitAll=*/TRUE, timeout_ms);
+  fs->ClearHooks();
+
+  EXPECT_EQ(orphan_wait, WAIT_OBJECT_0)
+      << "Timed out waiting for synthetic orphan Cleanup/CloseFile (cleanup="
+      << cleanup_count->load(std::memory_order_acquire)
+      << ", close=" << close_count->load(std::memory_order_acquire) << ")";
+  EXPECT_EQ(cleanup_count->load(std::memory_order_acquire), 1);
+  EXPECT_FALSE(cleanup_delete_pending->load(std::memory_order_acquire));
+  EXPECT_EQ(close_count->load(std::memory_order_acquire), 1);
+}
+
+// Known dokan3.sys context leak tracked as GAP-06 (#1461) in
+// baselines/dokan_driver.json: when a pending IRP_MJ_CREATE times out before
+// user mode returns STATUS_SUCCESS + non-zero Context, DokanCompleteIrp
+// discards the late reply without delivering synthetic Cleanup/CloseFile.
+TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  const std::vector<uint8_t> seeded(kBlockSize, 0x4Du);
+  fs->SeedFile(L"\\orphan_create.bin", seeded);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  ASSERT_NO_FATAL_FAILURE(RunTimedOutCreateOrphanSubcase(
+      "normal_open", fs, mount, 0x0000D0CA14610001ULL,
+      GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL,
+      FILE_READ_DATA | FILE_WRITE_ATTRIBUTES, /*required_create_options=*/0,
+      timeout_ms, sweep_wait_ms));
+
+  ASSERT_NO_FATAL_FAILURE(RunTimedOutCreateOrphanSubcase(
+      "delete_on_close", fs, mount, 0x0000D0CA14610002ULL,
+      DELETE | FILE_READ_ATTRIBUTES, FILE_FLAG_DELETE_ON_CLOSE, DELETE,
+      FILE_DELETE_ON_CLOSE, timeout_ms, sweep_wait_ms));
+
+  // Verify \orphan_create.bin survived the discarded FILE_FLAG_DELETE_ON_CLOSE
+  // open and was neither unlinked nor left delete-pending.
+  const std::wstring target = mount.Path(L"orphan_create.bin");
+  fstest::core::UniqueHandle verify_h(
+      ::CreateFileW(target.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(verify_h.valid())
+      << "orphan_create.bin did not survive timed-out DELETE_ON_CLOSE: "
+      << fstest::core::FormatWin32Error(::GetLastError());
+  std::vector<uint8_t> read_back(kBlockSize, 0);
+  DWORD bytes_read = 0;
+  ASSERT_NE(::ReadFile(verify_h.get(), read_back.data(), kBlockSize,
+                       &bytes_read, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(bytes_read, kBlockSize);
+  EXPECT_EQ(read_back, seeded);
+  verify_h.reset();
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\orphan_create.bin", &stored));
+  EXPECT_EQ(stored, seeded);
+
+  ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
+}
+
+void FillLargePattern(void *buf, DWORD bytes, uint8_t seed) noexcept {
+  auto *out = static_cast<uint8_t *>(buf);
+  for (DWORD i = 0; i < bytes; ++i) {
+    out[i] = static_cast<uint8_t>((i * 37u + seed) & 0xFFu);
+  }
+}
+
+void AssertLargeOverlappedWrite(HANDLE handle, uint64_t offset, uint8_t seed,
+                                DWORD timeout_ms) {
+  AsyncRequestGuard wr{handle,
+                       std::make_unique<AsyncRequest>(kLargeWriteSize, offset)};
+  ASSERT_TRUE(wr.req->valid());
+  FillLargePattern(wr.req->buf.ptr, kLargeWriteSize, seed);
+
+  DWORD transferred = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok = ::WriteFile(handle, wr.req->buf.ptr, kLargeWriteSize,
+                              &transferred, &wr.req->ov);
+  DWORD err = ERROR_SUCCESS;
+  if (ok == FALSE) {
+    err = ::GetLastError();
+    if (err == ERROR_IO_PENDING) {
+      wr.req->pending = true;
+      ASSERT_TRUE(WaitOverlappedError(handle, wr.req.get(), timeout_ms, &err,
+                                      &transferred));
+    }
+  }
+  ASSERT_EQ(err, ERROR_SUCCESS) << fstest::core::FormatWin32Error(err);
+  EXPECT_EQ(transferred, kLargeWriteSize);
+}
+
+void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
+                                 DWORD timeout_ms) {
+  struct RaceShared {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::atomic<LPOVERLAPPED> target_ov{nullptr};
+    std::atomic<bool> stop{false};
+    ReusableBarrier start_barrier{2};
+    ReusableBarrier done_barrier{2};
+  };
+  auto shared = std::make_shared<RaceShared>();
+  shared->handle = handle;
+
+  ScopedWorker canceler(timeout_ms);
+  ASSERT_TRUE(canceler.Start([shared] {
+    for (;;) {
+      shared->start_barrier.ArriveAndWait();
+      if (shared->stop.load(std::memory_order_acquire)) {
+        return;
+      }
+      LPOVERLAPPED ov = shared->target_ov.load(std::memory_order_acquire);
+      ::CancelIoEx(shared->handle, ov);
+      shared->done_barrier.ArriveAndWait();
+    }
+  }));
+  struct StopCanceler {
+    std::shared_ptr<RaceShared> state;
+    bool stopped = false;
+    void Stop() {
+      if (!stopped) {
+        stopped = true;
+        state->stop.store(true, std::memory_order_release);
+        state->start_barrier.ArriveAndDrop();
+      }
+    }
+    ~StopCanceler() { Stop(); }
+  } stop_guard{shared};
+
+  AsyncRequestGuard wr{handle, std::make_unique<AsyncRequest>(kLargeWriteSize)};
+  ASSERT_TRUE(wr.req->valid());
+  FillLargePattern(wr.req->buf.ptr, kLargeWriteSize, 0x51u);
+
+  int ok_count = 0;
+  int abort_count = 0;
+  for (int i = 0; i < iterations; ++i) {
+    wr.req->Reset(0);
+    DWORD immediate = 0;
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::WriteFile(handle, wr.req->buf.ptr, kLargeWriteSize,
+                                &immediate, &wr.req->ov);
+    if (ok != FALSE) {
+      ++ok_count;
+      EXPECT_EQ(immediate, kLargeWriteSize) << "iter=" << i;
+      continue;
+    }
+    const DWORD start_err = ::GetLastError();
+    ASSERT_EQ(start_err, static_cast<DWORD>(ERROR_IO_PENDING))
+        << "iter=" << i << ": " << fstest::core::FormatWin32Error(start_err);
+    wr.req->pending = true;
+
+    shared->target_ov.store(&wr.req->ov, std::memory_order_release);
+    shared->start_barrier.ArriveAndWait();
+    shared->done_barrier.ArriveAndWait();
+
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(
+        WaitOverlappedError(handle, wr.req.get(), timeout_ms, &err, &bytes))
+        << "iter=" << i;
+    if (err == ERROR_SUCCESS) {
+      ++ok_count;
+      EXPECT_EQ(bytes, kLargeWriteSize) << "iter=" << i;
+    } else {
+      ++abort_count;
+      EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+          << "iter=" << i << ": " << fstest::core::FormatWin32Error(err);
+    }
+  }
+  stop_guard.Stop();
+  ASSERT_TRUE(canceler.Join(timeout_ms));
+  std::printf(
+      "[LargeNonBufferedWriteCancelRacesEventWrite] iters=%d ok=%d "
+      "aborted=%d\n",
+      iterations, ok_count, abort_count);
+}
+
+// Regression guard (#1403): exercises the > EVENT_CONTEXT_MAX_SIZE (32 KiB)
+// FSCTL_EVENT_WRITE large-write path across round-trip data integrity, gated
+// CancelIoEx after FSCTL_EVENT_WRITE completion, and gated unmount under
+// Driver Verifier.
+TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  {
+    auto fs = ControllableFs::Create();
+    fs->SeedFile(L"\\large_write.bin",
+                 std::vector<uint8_t>(kLargeWriteSize * 2, 0u));
+
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring path = mount.Path(L"large_write.bin");
+    fstest::core::UniqueHandle h(::CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+    // 1. Full 64 KiB non-buffered overlapped write round-trip.
+    ASSERT_NO_FATAL_FAILURE(
+        AssertLargeOverlappedWrite(h.get(), /*offset=*/0, 0x13u, timeout_ms));
+    std::vector<uint8_t> expected_first(kLargeWriteSize, 0u);
+    FillLargePattern(expected_first.data(), kLargeWriteSize, 0x13u);
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write.bin", &stored));
+    ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+    EXPECT_EQ(
+        std::memcmp(stored.data(), expected_first.data(), kLargeWriteSize), 0);
+
+    // 2. Gated 64 KiB write cancelled via CancelIoEx while parked in WriteFile.
+    {
+      auto gate = CallbackGate::Create(timeout_ms);
+      ASSERT_TRUE(gate->valid());
+      fs->TrackGate(gate);
+      ScopedClearHooks clear_hooks{fs};
+      fs->SetHook(FsOp::kWrite, [gate](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.normalized_path == L"\\LARGE_WRITE.BIN") {
+          gate->Enter();
+        }
+        return false;
+      });
+      // Declare wr before gate_guard so scope unwind releases the gate before
+      // AsyncRequestGuard::CancelAndDrain waits for the overlapped write.
+      AsyncRequestGuard wr{h.get(), std::make_unique<AsyncRequest>(
+                                        kLargeWriteSize, kLargeWriteSize)};
+      GateReleaseGuard gate_guard{gate};
+      ASSERT_TRUE(wr.req->valid());
+      FillLargePattern(wr.req->buf.ptr, kLargeWriteSize, 0x29u);
+
+      ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kLargeWriteSize));
+      ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
+      ASSERT_NE(::CancelIoEx(h.get(), &wr.req->ov), FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+
+      DWORD wr_err = ERROR_SUCCESS;
+      EXPECT_TRUE(
+          WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err));
+      EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+          << fstest::core::FormatWin32Error(wr_err);
+
+      gate->ReleaseAll();
+      EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+      fs->ClearHooks();
+    }
+
+    // Verify follow-up 64 KiB write commits cleanly after gated cancellation.
+    ASSERT_NO_FATAL_FAILURE(AssertLargeOverlappedWrite(h.get(), kLargeWriteSize,
+                                                       0x7Bu, timeout_ms));
+    std::vector<uint8_t> expected_second(kLargeWriteSize, 0u);
+    FillLargePattern(expected_second.data(), kLargeWriteSize, 0x7Bu);
+    stored.clear();
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write.bin", &stored));
+    ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+    EXPECT_EQ(std::memcmp(stored.data() + kLargeWriteSize,
+                          expected_second.data(), kLargeWriteSize),
+              0);
+
+    h.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+
+  // 3. Unmount while a 64 KiB non-buffered overlapped write is parked in
+  // user mode must unblock the caller promptly and tear down cleanly.
+  {
+    auto fs = ControllableFs::Create();
+    fs->SeedFile(L"\\large_unmount.bin",
+                 std::vector<uint8_t>(kLargeWriteSize, 0u));
+
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring path = mount.Path(L"large_unmount.bin");
+    fstest::core::UniqueHandle h(::CreateFileW(
+        path.c_str(), GENERIC_WRITE, kShareAll, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+    DWORD wr_err = ERROR_SUCCESS;
+    ::testing::AssertionResult wait_res = ::testing::AssertionFailure();
+    {
+      auto gate = CallbackGate::Create(timeout_ms);
+      ASSERT_TRUE(gate->valid());
+      fs->TrackGate(gate);
+      ScopedClearHooks clear_hooks{fs};
+      fs->SetHook(FsOp::kWrite, [gate](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.normalized_path == L"\\LARGE_UNMOUNT.BIN") {
+          gate->Enter();
+        }
+        return false;
+      });
+      // Declare wr before gate_guard inside a scope that ends before h.reset()
+      // so scope unwind releases the gate and drains overlapped I/O while h is
+      // still open.
+      AsyncRequestGuard wr{h.get(),
+                           std::make_unique<AsyncRequest>(kLargeWriteSize, 0)};
+      GateReleaseGuard gate_guard{gate};
+      ASSERT_TRUE(wr.req->valid());
+      FillLargePattern(wr.req->buf.ptr, kLargeWriteSize, 0x99u);
+
+      ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kLargeWriteSize));
+      ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
+
+      EXPECT_NE(GetDokanApi().RemoveMountPoint(mount.mount_point().c_str()),
+                FALSE);
+      wait_res =
+          WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err);
+      gate->ReleaseAll();
+      EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+    }
+    h.reset();
+
+    ASSERT_TRUE(wait_res);
+    EXPECT_NE(wr_err, ERROR_SUCCESS);
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+// Known dokan3.sys Driver Verifier 0xC9 (0x7) BugCheck tracked as GAP-12
+// (#1403) in baselines/dokan_driver.json (skip_crash): when CancelIoEx races
+// FSCTL_EVENT_WRITE, DokanEventWrite (sys/event.c) calls
+// IoSetCancelRoutine(writeIrp, DokanIrpCancelRoutine) while IoCancelIrp has
+// already cleared CancelRoutine to NULL, re-installing DokanIrpCancelRoutine
+// without clearing it back to NULL before DokanIrpCancelRoutine completes the
+// IRP.
+TEST(CancelSuite, LargeNonBufferedWriteCancelRacesEventWrite) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\large_write_race.bin",
+               std::vector<uint8_t>(kLargeWriteSize * 2, 0u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"large_write_race.bin");
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  const int race_iters = std::min(GetTestConfig().iterations, 50);
+  ASSERT_NO_FATAL_FAILURE(
+      RunLargeWriteCancelRaceLoop(h.get(), race_iters, timeout_ms));
+
+  // Verify a follow-up 64 KiB write commits cleanly after cancel races.
+  ASSERT_NO_FATAL_FAILURE(
+      AssertLargeOverlappedWrite(h.get(), kLargeWriteSize, 0x7Bu, timeout_ms));
+  std::vector<uint8_t> expected_second(kLargeWriteSize, 0u);
+  FillLargePattern(expected_second.data(), kLargeWriteSize, 0x7Bu);
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write_race.bin", &stored));
+  ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+  EXPECT_EQ(std::memcmp(stored.data() + kLargeWriteSize, expected_second.data(),
+                        kLargeWriteSize),
+            0);
+
+  h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

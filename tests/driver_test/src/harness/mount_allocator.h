@@ -64,6 +64,29 @@ class MountSlot {
   bool abandoned_ = false;
 };
 
+// RAII guard that abandons a MountSlot on scope exit unless Disarm() is called.
+class SlotAbandonGuard {
+ public:
+  explicit SlotAbandonGuard(MountSlot *slot, bool armed = true) noexcept
+      : slot_(slot), armed_(armed) {}
+  ~SlotAbandonGuard() {
+    if (armed_ && slot_ != nullptr) {
+      slot_->Abandon();
+    }
+  }
+
+  SlotAbandonGuard(const SlotAbandonGuard &) = delete;
+  SlotAbandonGuard &operator=(const SlotAbandonGuard &) = delete;
+
+  void Arm() noexcept { armed_ = true; }
+  void Disarm() noexcept { armed_ = false; }
+  bool is_armed() const noexcept { return armed_; }
+
+ private:
+  MountSlot *slot_ = nullptr;
+  bool armed_ = true;
+};
+
 // Queries DokanGetMountPointList and returns true if mount_point is registered.
 // When device_name_out is non-null, writes the matching kernel DeviceName.
 bool FindActiveMountPoint(const std::wstring &mount_point,

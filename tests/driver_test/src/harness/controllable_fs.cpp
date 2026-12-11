@@ -104,6 +104,14 @@ std::wstring NormalizeDisplayPath(std::wstring_view raw) {
   return out;
 }
 
+// Matches the volume root and its NTFS default directory index stream aliases
+// after NormalizeKey() upper-casing.
+bool IsVolumeRootAliasKey(std::wstring_view normalized_key) noexcept {
+  return normalized_key == L"\\" ||
+         normalized_key == L"\\::$INDEX_ALLOCATION" ||
+         normalized_key == L"\\:$I30:$INDEX_ALLOCATION";
+}
+
 bool NonNegativeToSize(LONGLONG value, size_t *out) noexcept {
   if (value < 0) {
     return false;
@@ -275,6 +283,26 @@ void ControllableFs::SeedFile(std::wstring_view path,
   path_index_.emplace(key, id);
 }
 
+bool ControllableFs::IsVolumeRootPath(std::wstring_view path) {
+  return IsVolumeRootAliasKey(NormalizeKey(path));
+}
+
+bool ControllableFs::SetNodeAllocationSize(std::wstring_view path,
+                                           LONGLONG allocation_size) {
+  const std::wstring key = NormalizeKey(path);
+  ScopedSrwExclusive guard(&data_lock_);
+  const auto it = path_index_.find(key);
+  if (it == path_index_.end()) {
+    return false;
+  }
+  const auto node_it = nodes_.find(it->second);
+  if (node_it == nodes_.end() || node_it->second.is_directory) {
+    return false;
+  }
+  node_it->second.allocation_size = allocation_size;
+  return true;
+}
+
 bool ControllableFs::ReadNodeBytes(std::wstring_view path,
                                    std::vector<uint8_t> *out) const {
   const std::wstring key = NormalizeKey(path);
@@ -432,7 +460,8 @@ std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
 }
 
 bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
-                             NTSTATUS *status_out) {
+                             NTSTATUS *status_out, ACCESS_MASK desired_access,
+                             ULONG create_options) {
   OpHook hook;
   {
     ScopedSrwShared guard(&hook_lock_);
@@ -448,6 +477,8 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
   ctx.normalized_path =
       NormalizeKey(raw_path != nullptr ? std::wstring_view(raw_path) : L"");
   ctx.file_info = info;
+  ctx.desired_access = desired_access;
+  ctx.create_options = create_options;
   return hook(ctx, status_out);
 }
 
@@ -594,12 +625,12 @@ NTSTATUS ControllableFs::HandleCreate(
     ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
     ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
   UNREFERENCED_PARAMETER(security_context);
-  UNREFERENCED_PARAMETER(desired_access);
   UNREFERENCED_PARAMETER(share_access);
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCreate)]);
 
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kCreate, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kCreate, file_name, info, &hook_status, desired_access,
+              create_options)) {
     return hook_status;
   }
 
@@ -610,7 +641,9 @@ NTSTATUS ControllableFs::HandleCreate(
   const bool want_non_dir = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
 
   ScopedSrwExclusive guard(&data_lock_);
-  const auto existing = path_index_.find(key);
+  const std::wstring lookup_key =
+      IsVolumeRootAliasKey(key) ? std::wstring(L"\\") : key;
+  const auto existing = path_index_.find(lookup_key);
   if (existing != path_index_.end()) {
     return OpenExistingNodeLocked(&nodes_.at(existing->second), file_attributes,
                                   create_disposition, want_dir, want_non_dir,
