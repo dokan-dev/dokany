@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
@@ -29,6 +30,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
 #include "harness/token_helpers.h"
+#include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
@@ -57,8 +59,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 namespace dokan_driver_test {
 namespace {
 
-constexpr DWORD kShareAll =
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+using fstest::core::kShareAll;
 constexpr DWORD kBlockSize = 4096u;
 constexpr DWORD kMountDevControlType = 0x0000004Du;
 constexpr DWORD kIoctlMountDevQueryDeviceName =
@@ -74,33 +75,6 @@ struct FsLabelInfo {
   ULONG volume_label_length;
   wchar_t volume_label[1];
 };
-
-void WaitBoundedMs(DWORD delay_ms) noexcept {
-  fstest::core::UniqueHandle ev(::CreateEventW(
-      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
-  if (ev.valid()) {
-    ::WaitForSingleObject(ev.get(), delay_ms);
-  }
-}
-
-DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
-                           DWORD fallback_ms) {
-  std::wstring raw;
-  if (!GetHelperArgValue(args, L"timeout-ms", &raw) || raw.empty()) {
-    return fallback_ms;
-  }
-  uint64_t val = 0;
-  for (const wchar_t ch : raw) {
-    if (ch < L'0' || ch > L'9') {
-      return fallback_ms;
-    }
-    val = val * 10u + static_cast<uint64_t>(ch - L'0');
-    if (val > 300000u) {
-      return 300000u;
-    }
-  }
-  return static_cast<DWORD>(std::max<uint64_t>(val, 1000u));
-}
 
 bool VerifyReleaseDeniedOnHandles(HANDLE global, HANDLE disk,
                                   std::wstring_view mount_point,
@@ -725,12 +699,10 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
          ::GetTickCount64() < deadline) {
     auto h = OpenNtObject(st->target, access, kShareAll, options);
     if (h.ok() && st->trigger_read) {
-      void *buf = ::VirtualAlloc(nullptr, kBlockSize, MEM_COMMIT | MEM_RESERVE,
-                                 PAGE_READWRITE);
-      if (buf != nullptr) {
+      VirtualBuffer buf(kBlockSize);
+      if (buf.ptr != nullptr) {
         DWORD read_bytes = 0;
-        ::ReadFile(h.value->get(), buf, kBlockSize, &read_bytes, nullptr);
-        ::VirtualFree(buf, 0, MEM_RELEASE);
+        ::ReadFile(h.value->get(), buf.ptr, kBlockSize, &read_bytes, nullptr);
       }
     }
     if (!st->tested.load(std::memory_order_acquire)) {
@@ -738,23 +710,6 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
     }
   }
 }
-
-struct SessionStopGuard {
-  RawDriverSession *session = nullptr;
-  std::shared_ptr<std::atomic<bool>> stop;
-  DWORD timeout_ms = 0;
-  bool released = false;
-
-  void ReleaseNow() noexcept {
-    if (stop != nullptr) {
-      stop->store(true, std::memory_order_release);
-    }
-    if (session != nullptr && !released) {
-      released = session->Release(timeout_ms);
-    }
-  }
-  ~SessionStopGuard() { ReleaseNow(); }
-};
 
 void RunMalformedReplyCase(const char *label, bool trigger_read,
                            ULONG bad_buffer_length, NTSTATUS reply_status,
@@ -795,7 +750,7 @@ void RunMalformedReplyCase(const char *label, bool trigger_read,
   ScopedWorker client(timeout_ms);
   // Stop and release the session before ScopedWorker destructors join so an
   // early ASSERT return unblocks FSCTL_EVENT_PROCESS_N_PULL immediately.
-  SessionStopGuard stop_guard{
+  RawSessionStopGuard stop_guard{
       &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
 
   ASSERT_TRUE(pump.Start([st] { RunMalformedReplyPump(st); }));

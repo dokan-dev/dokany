@@ -161,6 +161,42 @@ int CallbackGate::ActiveCount() const noexcept {
   return count;
 }
 
+bool SyncBarrier::ArriveAndWait() noexcept {
+  ::AcquireSRWLockExclusive(&lock_);
+  if (aborted_ || parties_ <= 0) {
+    ::ReleaseSRWLockExclusive(&lock_);
+    return false;
+  }
+  const uint64_t gen = generation_;
+  if (++waiting_ == parties_) {
+    waiting_ = 0;
+    ++generation_;
+    ::WakeAllConditionVariable(&cv_);
+  } else {
+    while (generation_ == gen && !aborted_) {
+      ::SleepConditionVariableSRW(&cv_, &lock_, INFINITE, 0);
+    }
+  }
+  const bool ok = !aborted_;
+  ::ReleaseSRWLockExclusive(&lock_);
+  return ok;
+}
+
+void SyncBarrier::Abort() noexcept {
+  ::AcquireSRWLockExclusive(&lock_);
+  aborted_ = true;
+  ::WakeAllConditionVariable(&cv_);
+  ::ReleaseSRWLockExclusive(&lock_);
+}
+
+void WaitBoundedMs(DWORD delay_ms) noexcept {
+  fstest::core::UniqueHandle ev(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  if (ev.valid()) {
+    ::WaitForSingleObject(ev.get(), delay_ms);
+  }
+}
+
 ScopedWorker::ScopedWorker(DWORD teardown_timeout_ms) noexcept
     : teardown_timeout_ms_(teardown_timeout_ms) {}
 

@@ -26,9 +26,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace dokan_driver_test {
 
@@ -143,6 +146,36 @@ class RawDriverSession {
   RawMountInfo info_{};
   fstest::core::UniqueHandle disk_handle_;
   bool active_ = false;
+};
+
+// RAII guard that signals a shared stop flag and releases a RawDriverSession
+// on scope exit. Declare after ScopedWorker instances so early ASSERT returns
+// unblock FSCTL_EVENT_PROCESS_N_PULL before worker joins run.
+struct RawSessionStopGuard {
+  RawDriverSession *session = nullptr;
+  std::shared_ptr<std::atomic<bool>> stop;
+  DWORD timeout_ms = 0;
+  bool released = false;
+
+  RawSessionStopGuard(RawDriverSession *target_session,
+                      std::shared_ptr<std::atomic<bool>> stop_flag,
+                      DWORD release_timeout_ms) noexcept
+      : session(target_session),
+        stop(std::move(stop_flag)),
+        timeout_ms(release_timeout_ms) {}
+  ~RawSessionStopGuard() { ReleaseNow(); }
+
+  RawSessionStopGuard(const RawSessionStopGuard &) = delete;
+  RawSessionStopGuard &operator=(const RawSessionStopGuard &) = delete;
+
+  void ReleaseNow() noexcept {
+    if (stop != nullptr) {
+      stop->store(true, std::memory_order_release);
+    }
+    if (session != nullptr && !released) {
+      released = session->Release(timeout_ms);
+    }
+  }
 };
 
 }  // namespace dokan_driver_test

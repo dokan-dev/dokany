@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
@@ -28,6 +29,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
+#include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
@@ -53,127 +55,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 namespace dokan_driver_test {
 namespace {
 
-constexpr DWORD kShareAll =
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+using fstest::core::kShareAll;
 constexpr DWORD kBlockSize = 4096;
-constexpr int kMinPullThreads = 2;
-constexpr int kMaxPullThreads = 16;
-
-// Matches dokan3.dll's pull-thread calculation (affinity popcount clamped to
-// [2, 16]) so tests waiting on simultaneously parked callbacks never starve on
-// low-vCPU hosts.
-int ComputePullThreadCount() noexcept {
-  DWORD_PTR proc_mask = 0;
-  DWORD_PTR sys_mask = 0;
-  if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) ==
-      FALSE) {
-    return kMinPullThreads;
-  }
-  int bits = 0;
-  while (proc_mask != 0) {
-    bits += static_cast<int>(proc_mask & 1u);
-    proc_mask >>= 1u;
-  }
-  return std::clamp(bits, kMinPullThreads, kMaxPullThreads);
-}
-
-// Cyclic barrier built on SRWLOCK + CONDITION_VARIABLE to avoid pulling
-// MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
-class SyncBarrier {
- public:
-  explicit SyncBarrier(int parties) noexcept : parties_(parties) {}
-  SyncBarrier(const SyncBarrier &) = delete;
-  SyncBarrier &operator=(const SyncBarrier &) = delete;
-  SyncBarrier(SyncBarrier &&) = delete;
-  SyncBarrier &operator=(SyncBarrier &&) = delete;
-
-  bool ArriveAndWait() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    if (aborted_) {
-      ::ReleaseSRWLockExclusive(&lock_);
-      return false;
-    }
-    const uint64_t gen = generation_;
-    if (++waiting_ == parties_) {
-      waiting_ = 0;
-      ++generation_;
-      ::WakeAllConditionVariable(&cv_);
-    } else {
-      while (generation_ == gen && !aborted_) {
-        ::SleepConditionVariableSRW(&cv_, &lock_, INFINITE, 0);
-      }
-    }
-    const bool ok = !aborted_;
-    ::ReleaseSRWLockExclusive(&lock_);
-    return ok;
-  }
-
-  void Abort() noexcept {
-    ::AcquireSRWLockExclusive(&lock_);
-    aborted_ = true;
-    ::WakeAllConditionVariable(&cv_);
-    ::ReleaseSRWLockExclusive(&lock_);
-  }
-
- private:
-  SRWLOCK lock_ = SRWLOCK_INIT;
-  CONDITION_VARIABLE cv_ = CONDITION_VARIABLE_INIT;
-  int parties_ = 0;
-  int waiting_ = 0;
-  uint64_t generation_ = 0;
-  bool aborted_ = false;
-};
-
-struct VirtualBuffer {
-  void *ptr = nullptr;
-
-  explicit VirtualBuffer(DWORD bytes) noexcept
-      : ptr(::VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
-                           PAGE_READWRITE)) {}
-  ~VirtualBuffer() {
-    if (ptr != nullptr) {
-      ::VirtualFree(ptr, 0, MEM_RELEASE);
-    }
-  }
-  VirtualBuffer(const VirtualBuffer &) = delete;
-  VirtualBuffer &operator=(const VirtualBuffer &) = delete;
-};
-
-struct WatchState {
-  fstest::core::UniqueHandle event;
-  OVERLAPPED ov{};
-  std::vector<uint8_t> buf;
-  bool pending = false;
-
-  WatchState()
-      : event(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                             /*bInitialState=*/FALSE, nullptr)),
-        buf(4096, 0) {
-    ov.hEvent = event.get();
-  }
-};
-
-struct WatchGuard {
-  HANDLE dir_handle = INVALID_HANDLE_VALUE;
-  std::unique_ptr<WatchState> state;
-
-  ~WatchGuard() { CancelAndDrain(); }
-
-  void CancelAndDrain() noexcept {
-    if (state == nullptr || !state->pending ||
-        dir_handle == INVALID_HANDLE_VALUE) {
-      return;
-    }
-    state->pending = false;
-    ::CancelIoEx(dir_handle, &state->ov);
-    if (::WaitForSingleObject(state->event.get(), 5000) != WAIT_OBJECT_0) {
-      std::fprintf(stderr,
-                   "[teardown_test] ReadDirectoryChangesW failed to drain; "
-                   "abandoning WatchState.\n");
-      static_cast<void>(state.release());
-    }
-  }
-};
 
 bool WaitUntilMountAbsent(const std::wstring &mount_point, DWORD timeout_ms) {
   fstest::core::UniqueHandle wait_ev(::CreateEventW(
@@ -506,17 +389,18 @@ TEST(TeardownAndMountSuite,
   ASSERT_TRUE(read_h->valid() && write_h->valid() && close_h->valid() &&
               watch_h.valid());
 
-  WatchGuard watch_guard{watch_h.get(), std::make_unique<WatchState>()};
-  ASSERT_TRUE(watch_guard.state->event.valid());
-  ASSERT_NE(::ReadDirectoryChangesW(
-                watch_h.get(), watch_guard.state->buf.data(),
-                static_cast<DWORD>(watch_guard.state->buf.size()),
-                /*bWatchSubtree=*/FALSE,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                nullptr, &watch_guard.state->ov, nullptr),
-            FALSE)
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(kBlockSize)};
+  ASSERT_TRUE(watch_guard.req->valid());
+  ASSERT_NE(
+      ::ReadDirectoryChangesW(
+          watch_h.get(), watch_guard.req->buf.ptr, watch_guard.req->size(),
+          /*bWatchSubtree=*/FALSE,
+          FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, nullptr,
+          &watch_guard.req->ov, nullptr),
+      FALSE)
       << fstest::core::FormatWin32Error(::GetLastError());
-  watch_guard.state->pending = true;
+  watch_guard.req->pending = true;
 
   auto gate = CallbackGate::Create(timeout_ms);
   ASSERT_TRUE(gate->valid());
@@ -606,9 +490,9 @@ TEST(TeardownAndMountSuite,
     }
   }
   const DWORD watch_rc =
-      ::WaitForSingleObject(watch_guard.state->event.get(), timeout_ms);
+      ::WaitForSingleObject(watch_guard.req->event.get(), timeout_ms);
   if (watch_rc == WAIT_OBJECT_0) {
-    watch_guard.state->pending = false;
+    watch_guard.req->pending = false;
   }
 
   gate->ReleaseAll();
@@ -811,14 +695,8 @@ void RunParallelMountChurn(bool wait_dispatch_ready) {
   std::vector<ScopedWorker> workers;
   // Declared after workers so an early ASSERT aborts barrier waiters before
   // ~ScopedWorker joins them.
-  struct BarrierAbortGuard {
-    std::shared_ptr<Shared> state;
-    ~BarrierAbortGuard() {
-      if (state != nullptr) {
-        state->barrier.Abort();
-      }
-    }
-  } abort_guard{shared};
+  BarrierAbortGuard abort_guard{
+      std::shared_ptr<SyncBarrier>(shared, &shared->barrier)};
   const DWORD churn_budget_ms = static_cast<DWORD>(
       std::min<uint64_t>(static_cast<uint64_t>(timeout_ms) *
                              static_cast<uint64_t>(std::max(4, num_rounds + 1)),
@@ -1116,14 +994,8 @@ void RunRawPullUnmountRound(const MountSlot &slot, DWORD timeout_ms,
   auto state =
       std::make_shared<RawPullStormState>(num_pullers + num_io_probes + 1);
   std::vector<ScopedWorker> workers;
-  struct BarrierAbortGuard {
-    std::shared_ptr<RawPullStormState> st;
-    ~BarrierAbortGuard() {
-      if (st != nullptr) {
-        st->barrier.Abort();
-      }
-    }
-  } abort_guard{state};
+  BarrierAbortGuard abort_guard{
+      std::shared_ptr<SyncBarrier>(state, &state->barrier)};
   workers.reserve(static_cast<size_t>(num_pullers + num_io_probes));
 
   for (int i = 0; i < num_pullers; ++i) {
@@ -1454,21 +1326,18 @@ void AppendNotifyRecords(const uint8_t *buf, DWORD bytes,
 void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
                           const std::function<void()> &trigger,
                           const std::vector<NotifyEventRecord> &expected) {
-  WatchGuard guard{watch_h, std::make_unique<WatchState>()};
-  ASSERT_TRUE(guard.state->event.valid());
+  AsyncRequestGuard guard{watch_h, std::make_unique<AsyncRequest>(kBlockSize)};
+  ASSERT_TRUE(guard.req->valid());
 
   auto arm_watch = [&]() -> bool {
-    ::ResetEvent(guard.state->event.get());
-    guard.state->ov = OVERLAPPED{};
-    guard.state->ov.hEvent = guard.state->event.get();
-    std::memset(guard.state->buf.data(), 0, guard.state->buf.size());
-    if (::ReadDirectoryChangesW(watch_h, guard.state->buf.data(),
-                                static_cast<DWORD>(guard.state->buf.size()),
+    guard.req->Reset();
+    std::memset(guard.req->buf.ptr, 0, guard.req->size());
+    if (::ReadDirectoryChangesW(watch_h, guard.req->buf.ptr, guard.req->size(),
                                 /*bWatchSubtree=*/FALSE, filter, nullptr,
-                                &guard.state->ov, nullptr) == FALSE) {
+                                &guard.req->ov, nullptr) == FALSE) {
       return false;
     }
-    guard.state->pending = true;
+    guard.req->pending = true;
     return true;
   };
 
@@ -1484,17 +1353,17 @@ void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
     }
     const DWORD wait_ms =
         static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, timeout_ms));
-    const DWORD rc = ::WaitForSingleObject(guard.state->event.get(), wait_ms);
+    const DWORD rc = ::WaitForSingleObject(guard.req->event.get(), wait_ms);
     if (rc != WAIT_OBJECT_0) {
       break;
     }
-    guard.state->pending = false;
+    guard.req->pending = false;
     DWORD bytes = 0;
-    ASSERT_NE(::GetOverlappedResult(watch_h, &guard.state->ov, &bytes,
+    ASSERT_NE(::GetOverlappedResult(watch_h, &guard.req->ov, &bytes,
                                     /*bWait=*/FALSE),
               FALSE)
         << fstest::core::FormatWin32Error(::GetLastError());
-    AppendNotifyRecords(guard.state->buf.data(), bytes, &observed);
+    AppendNotifyRecords(guard.req->bytes(), bytes, &observed);
     if (observed.size() < expected.size()) {
       ASSERT_TRUE(arm_watch())
           << fstest::core::FormatWin32Error(::GetLastError());

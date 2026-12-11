@@ -27,6 +27,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <utility>
 
 namespace dokan_driver_test {
 
@@ -87,12 +88,61 @@ class CallbackGate {
 // parked callbacks before cancelling or joining callers waiting on them.
 struct GateReleaseGuard {
   std::shared_ptr<CallbackGate> gate;
+
+  explicit GateReleaseGuard(std::shared_ptr<CallbackGate> target_gate) noexcept
+      : gate(std::move(target_gate)) {}
   ~GateReleaseGuard() {
     if (gate != nullptr) {
       gate->ReleaseAll();
     }
   }
+
+  GateReleaseGuard(const GateReleaseGuard &) = delete;
+  GateReleaseGuard &operator=(const GateReleaseGuard &) = delete;
 };
+
+// Cyclic abortable barrier built on SRWLOCK + CONDITION_VARIABLE so the binary
+// avoids MSVC <barrier>'s api-ms-win-core-synch-l1-2-0.dll import dependency.
+class SyncBarrier {
+ public:
+  explicit SyncBarrier(int parties) noexcept : parties_(parties) {}
+  SyncBarrier(const SyncBarrier &) = delete;
+  SyncBarrier &operator=(const SyncBarrier &) = delete;
+  SyncBarrier(SyncBarrier &&) = delete;
+  SyncBarrier &operator=(SyncBarrier &&) = delete;
+
+  bool ArriveAndWait() noexcept;
+  void Abort() noexcept;
+
+ private:
+  SRWLOCK lock_ = SRWLOCK_INIT;
+  CONDITION_VARIABLE cv_ = CONDITION_VARIABLE_INIT;
+  int parties_ = 0;
+  int waiting_ = 0;
+  uint64_t generation_ = 0;
+  bool aborted_ = false;
+};
+
+// RAII guard that aborts a SyncBarrier on scope exit so early ASSERT returns
+// unblock waiting workers before ScopedWorker destructors join them.
+struct BarrierAbortGuard {
+  std::shared_ptr<SyncBarrier> barrier;
+
+  explicit BarrierAbortGuard(
+      std::shared_ptr<SyncBarrier> target_barrier) noexcept
+      : barrier(std::move(target_barrier)) {}
+  ~BarrierAbortGuard() {
+    if (barrier != nullptr) {
+      barrier->Abort();
+    }
+  }
+
+  BarrierAbortGuard(const BarrierAbortGuard &) = delete;
+  BarrierAbortGuard &operator=(const BarrierAbortGuard &) = delete;
+};
+
+// Waits for `delay_ms` using a private waitable event rather than Sleep().
+void WaitBoundedMs(DWORD delay_ms) noexcept;
 
 // Bounded-join Win32 worker thread wrapper for suites.
 // Owns the callable via std::shared_ptr so if a timed-out teardown abandons a

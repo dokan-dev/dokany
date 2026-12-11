@@ -24,7 +24,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/test_config.h"
 #include "fstest/core/status.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <memory>
@@ -288,6 +290,33 @@ bool GetHelperArgValue(const std::vector<std::wstring> &args,
     }
   }
   return false;
+}
+
+DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
+                           DWORD fallback_ms) noexcept {
+  constexpr std::wstring_view kPrefix = L"--timeout-ms=";
+  std::wstring_view raw;
+  for (const auto &arg : args) {
+    const std::wstring_view view(arg);
+    if (view.starts_with(kPrefix)) {
+      raw = view.substr(kPrefix.size());
+      break;
+    }
+  }
+  if (raw.empty()) {
+    return fallback_ms;
+  }
+  uint64_t val = 0;
+  for (const wchar_t ch : raw) {
+    if (ch < L'0' || ch > L'9') {
+      return fallback_ms;
+    }
+    val = val * 10u + static_cast<uint64_t>(ch - L'0');
+    if (val > 300000u) {
+      return 300000u;
+    }
+  }
+  return static_cast<DWORD>(std::max<uint64_t>(val, 1000u));
 }
 
 }  // namespace dokan_driver_test

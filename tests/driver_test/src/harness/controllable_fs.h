@@ -31,6 +31,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace dokan_driver_test {
@@ -271,11 +272,17 @@ class ControllableFs {
 // tracked gates) on scope exit.
 struct ScopedClearHooks {
   std::shared_ptr<ControllableFs> fs;
+
+  explicit ScopedClearHooks(std::shared_ptr<ControllableFs> target_fs) noexcept
+      : fs(std::move(target_fs)) {}
   ~ScopedClearHooks() {
     if (fs != nullptr) {
       fs->ClearHooks();
     }
   }
+
+  ScopedClearHooks(const ScopedClearHooks &) = delete;
+  ScopedClearHooks &operator=(const ScopedClearHooks &) = delete;
 };
 
 }  // namespace dokan_driver_test
