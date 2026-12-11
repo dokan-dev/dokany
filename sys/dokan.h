@@ -226,6 +226,10 @@ typedef struct _DokanDiskControlBlock {
   IRP_LIST NotifyEvent;
   LIST_ENTRY NotifyIrpEventQueueList;
   KQUEUE NotifyIrpEventQueue;
+  // Held by DokanProcessAndPullEvents pullers across KeRemoveQueueEx and
+  // PullEvents; run down by DokanEventRelease after KeRundownQueue so DCB
+  // memory stays alive until every waking or late puller exits.
+  EX_RUNDOWN_REF PullEventRundown;
   // IRPs that need to be retried in kernel mode, e.g. due to oplock breaks
   // asynchronously requested on an earlier try. These are IRPs that have never
   // yet been dispatched to user mode. The IRPs are supposed to be added here at
@@ -1054,6 +1058,10 @@ VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
 VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
                                      __in PIRP_ENTRY CancelEntry,
                                      __in NTSTATUS Status);
+
+// Signals NotifyIrpEventQueue if the volume is not tearing down and the queue
+// is empty. Caller must hold NotifyEvent->ListLock at DISPATCH_LEVEL.
+VOID DokanSignalNotifyIrpEventQueue(__in PDokanDCB Dcb);
 
 VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
                             __in PIRP_LIST NotifyEvent,

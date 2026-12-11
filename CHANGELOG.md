@@ -78,6 +78,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Eliminate `KQUEUE` teardown races on `Dcb->NotifyIrpEventQueue` while
+  preserving `KQUEUE` LIFO locality and `MaximumCount = KeNumberProcessors`
+  throttling: guard `DokanProcessAndPullEvents` with
+  `EX_RUNDOWN_REF PullEventRundown`, synchronize `KeInsertQueue` producers in
+  `DokanEventRelease` via a `NotifyEvent.ListLock` spinlock barrier after
+  setting `DCB_DELETE_PENDING`, run `KeRundownQueue` before
+  `ExWaitForRundownProtectionRelease(&dcb->PullEventRundown)` so all blocked and
+  racing pull threads exit with `STATUS_NO_SUCH_DEVICE`, and map
+  `STATUS_ALERTED` / `STATUS_USER_APC` interruptions to `STATUS_CANCELLED`
+  instead of `STATUS_SUCCESS` (preserving `STATUS_TIMEOUT` -> `STATUS_SUCCESS`
+  with 0 bytes for idle worker-pool threads) (#1381).
 - Kernel - Validate `FILE_FS_LABEL_INFORMATION::VolumeLabelLength` against the
   IRP input buffer bounds, `WCHAR` alignment, `MAXIMUM_VOLUME_LABEL_LENGTH`,
   and embedded NUL characters in `DokanDispatchSetVolumeInformation`, free
