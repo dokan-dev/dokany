@@ -123,6 +123,9 @@ The latest official and signed build can be downloaded from:
 
 For manual installation, see the
 [installation page](https://github.com/dokan-dev/dokany/wiki/Installation).
+For downstream bundling, WiX Burn reference counting, silent deployment, and
+upgrade behavior, see
+[`documentations/packaging.md`](documentations/packaging.md).
 
 ## Testing
 

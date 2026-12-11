@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ## [Unreleased] - 3.0.0.1000
 
 ### Added
+- Installer / Docs - Add in-place 3.x minor/patch `MajorUpgrade` support
+  (`Schedule="afterInstallExecute"`, stable `DokanLibrary-3` install path,
+  `UPGRADINGPRODUCTCODE` uninstall guard, and idempotent service/network
+  provider reconciliation), WiX dependency provider registration
+  (`DokanLibrary_3_x64` / `DokanLibrary_3_ARM64`), stable
+  `HKLM\SOFTWARE\Dokan\DokanLibrary3` discovery metadata, enabled Repair
+  support, per-DLL `System32`/`SysWOW64` MSI components, and
+  `documentations/packaging.md` (#321, #322, #425, #1385).
 - Kernel / Testing - Add portable pure-C11 (`uint16_t`-only) `sys/core/`
   modules (`wire_validate`, `path_rules`, `irp_math`) with GoogleTest CMake
   suite (`tests/sys_core/`), enable `stdc11` in `sys/sys.vcxproj` and
@@ -78,6 +86,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Installer / Control - Harden `WiXCA` custom actions (quote `dokanctl.exe`
+  `CreateProcessW` invocation, drain stdout pipe before waiting, cap output
+  buffer, replace raw allocations/handles with RAII, add deferred install
+  rollback, and request reboot on uninstall only when the driver remains loaded
+  or marked for deletion), enforce the 64-bit Windows 10 / Server 2016+ OS and
+  native-architecture floor in both `Dokan_x64.msi` and `Dokan_ARM64.msi` plus
+  `WiXCA/targetver.h`, switch `dokan_wix` service registry probes from
+  `ControlSet001` to `CurrentControlSet`, and ensure `dokanctl /r a` always
+  removes the network provider even if driver service deletion fails (#1385,
+  #1400).
 - Kernel - Eliminate `KQUEUE` teardown races on `Dcb->NotifyIrpEventQueue` while
   preserving `KQUEUE` LIFO locality and `MaximumCount = KeNumberProcessors`
   throttling: guard `DokanProcessAndPullEvents` with
