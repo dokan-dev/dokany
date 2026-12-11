@@ -412,7 +412,7 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanStopEventNotificationThread(dcb);
 
   // Note that the garbage collector thread also gets signalled to stop by
-  // DokanStopEventNotificationThread. TODO(drivefs-team): maybe seperate out
+  // DokanStopEventNotificationThread. TODO: maybe separate out
   // the signal to stop.
   DokanStopFcbGarbageCollectorThread(vcb);
   ClearLongFlag(vcb->Flags, VCB_MOUNTED);

@@ -124,7 +124,7 @@ if(MSVC)
   if(SYS_CORE_SANITIZERS)
     target_compile_options(dokan_sys_core PRIVATE /fsanitize=address /Zi)
     target_compile_options(dokan_sys_core_test PRIVATE /fsanitize=address /Zi)
-    target_link_options(dokan_sys_core_test PRIVATE /INCREMENTAL:NO)
+    target_link_options(dokan_sys_core_test PRIVATE /INCREMENTAL:NO /DEBUG)
     # Keep STL ASan container annotations consistent across in-tree gtest
     # objects to avoid MSVC LNK2038 (annotate_string/vector/optional).
     if(_sys_core_acquired_gtest)
@@ -137,6 +137,20 @@ if(MSVC)
         endif()
       endforeach()
     endif()
+    # Copy MSVC's dynamic ASan runtime DLL next to the test executable before
+    # gtest_discover_tests runs it so test discovery and ctest succeed even
+    # when the Visual Studio toolchain bin directory is not on PATH.
+    get_filename_component(_msvc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB _msvc_asan_dlls
+         "${_msvc_bin_dir}/clang_rt.asan*dynamic*.dll")
+    if(_msvc_asan_dlls)
+      add_custom_command(TARGET dokan_sys_core_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          ${_msvc_asan_dlls}
+          $<TARGET_FILE_DIR:dokan_sys_core_test>
+        COMMENT "Copying MSVC ASan runtime DLL(s) next to dokan_sys_core_test"
+      )
+    endif()
   endif()
 else()
   target_compile_options(dokan_sys_core PRIVATE
@@ -148,7 +162,11 @@ else()
     $<$<BOOL:${SYS_CORE_WERROR}>:-Werror>
   )
   if(SYS_CORE_SANITIZERS)
-    set(_san_flags -fsanitize=address,undefined -fno-omit-frame-pointer)
+    set(_san_flags
+      -fsanitize=address,undefined
+      -fno-sanitize-recover=all
+      -fno-omit-frame-pointer
+    )
     target_compile_options(dokan_sys_core PRIVATE ${_san_flags})
     target_compile_options(dokan_sys_core_test PRIVATE ${_san_flags})
     target_link_options(dokan_sys_core_test PRIVATE ${_san_flags})

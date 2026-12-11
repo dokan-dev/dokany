@@ -119,6 +119,7 @@ def _is_shared_non_code(path: str) -> bool:
       p.startswith('tests/fstest/')
       or p.startswith('tests/ifstest/')
       or p.startswith('tests/driver_test/')
+      or p.startswith('tests/sys_core/')
   ) and lower.endswith('.md'):
     return True
   return p in SHARED_NON_CODE_FILES
@@ -141,6 +142,8 @@ def _is_sonar_ignored(path: str) -> bool:
       p.startswith('tests/fstest/')
       or p.startswith('tests/ifstest/')
       or p.startswith('tests/driver_test/')
+      or p.startswith('tests/sys_core/')
+      or p.startswith('sys/tools/')
       or p.startswith('scripts/ci/')
       or p.startswith('.github/actions/setup-qemu-kvm/')
   ):
@@ -150,7 +153,11 @@ def _is_sonar_ignored(path: str) -> bool:
 
 def _is_driver_input(path: str) -> bool:
   p = _normalize(path)
-  return p.startswith('sys/') or p in DRIVER_EXACT_INPUTS
+  if p in DRIVER_EXACT_INPUTS:
+    return True
+  if _is_shared_non_code(p) or p.startswith('sys/tools/'):
+    return False
+  return p.startswith('sys/')
 
 
 def _is_fstest_input(path: str) -> bool:
@@ -188,7 +195,7 @@ def _is_codeql_cpp_input(path: str) -> bool:
   p = _normalize(path)
   if p in CODEQL_CPP_EXACT_INPUTS:
     return True
-  if _is_shared_non_code(p):
+  if _is_shared_non_code(p) or p.startswith('sys/tools/'):
     return False
   return p.startswith(CODEQL_CPP_PREFIXES)
 

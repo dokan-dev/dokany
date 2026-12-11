@@ -600,7 +600,7 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
 NTSTATUS
 DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   REQUEST_CONTEXT requestContext = *RequestContext;
-  // TODO(adrienj): Fake the request target the Vcb until we migrate the
+  // TODO: Fake the request target the Vcb until we migrate the
   // following function to expected being called to a Dcb.
   requestContext.Vcb = requestContext.Dcb->Vcb;
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
@@ -802,7 +802,7 @@ NTSTATUS SendDirectoryFsctl(PREQUEST_CONTEXT RequestContext,
   return status;
 }
 
-// TODO(adrienj): Change DDbgPrint in this function to DokanLogInfo when we will
+// TODO: Change DDbgPrint in this function to DokanLogInfo when we have
 // better logging.
 NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   PDokanDCB dcb = NULL;
@@ -850,7 +850,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     if (currentDeviceObject != NULL && !hasMountedAnyDisk) {
       DOKAN_LOG_FINE_IRP(RequestContext,
                          "Processing the lower level DeviceObject, in case"
-                         " this is a DriveFS device wrapped by a filter.");
+                         " this is a Dokan device wrapped by a filter.");
     }
   }
   if (lowerDeviceObject != NULL) {
@@ -864,8 +864,8 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       DOKAN_LOG_FINE_IRP(
           RequestContext,
           "Not mounting because there is no matching DCB. This is"
-          " expected, if a non-DriveFS device is being mounted. If"
-          " this prevents DriveFS startup, it may mean the DriveFS"
+          " expected, if a non-Dokan device is being mounted. If"
+          " this prevents mounting, it may mean the Dokan"
           " device has its identity obscured by a filter driver.");
     }
     return STATUS_UNRECOGNIZED_VOLUME;

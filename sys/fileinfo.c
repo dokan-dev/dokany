@@ -749,7 +749,7 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
                              DokanGetNTSTATUSStr(status));
           __leave;
         }
-        // TODO(adrienj): Create a helper to get FCB directly from FsContext2
+        // TODO: Create a helper to get FCB directly from FsContext2
         PDokanCCB rootDirectoryCcb = (PDokanCCB)rootDirObject->FsContext2;
         if (DokanCheckCCB(RequestContext, rootDirectoryCcb)) {
           rootDirectoryFcb = (PDokanFCB)rootDirectoryCcb->Fcb;
@@ -887,7 +887,7 @@ BOOLEAN IsInSameDirectory(PUNICODE_STRING fileName1,
     return FALSE;
   }
   for (LONG i = 0; i < parentEndingIndex; i++) {
-    // TODO(ttdinhtrong): This code assumes case sensitive, which is not always
+    // TODO: This code assumes case sensitive, which is not always
     // true. As of now we do not know if the user is in case sensitive or case
     // insensitive mode.
     if (fileName1->Buffer[i] != fileName2->Buffer[i]) {
