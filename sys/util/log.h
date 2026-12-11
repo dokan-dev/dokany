@@ -81,7 +81,7 @@ VOID IncrementVcbLogCacheCount();
 #define DDbgPrint(Format, ...)                                        \
   KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                 \
              "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, ) \
-             __VA_ARGS__));
+                 __VA_ARGS__));
 
 #define DOKAN_PUSH_LOG(RequestContext, Format, ...)                          \
   {                                                                          \
@@ -146,7 +146,7 @@ VOID IncrementVcbLogCacheCount();
 #define DOKAN_LOG_FINE_IRP(RequestContext, Format, ...)                       \
   DOKAN_LOG_INTERNAL(RequestContext, "[%p]: " Format,                         \
                      (RequestContext ? RequestContext->Irp : 0)__VA_OPT__(, ) \
-                     __VA_ARGS__)
+                         __VA_ARGS__)
 
 // Logging function that should be used in an VCB context.
 #define DOKAN_LOG_VCB(dVcb, Format, ...)                        \
@@ -186,8 +186,7 @@ VOID IncrementVcbLogCacheCount();
       DokanGetMajorFunctionStr(RequestContext->IrpSp->MajorFunction),   \
       DokanGetMinorFunctionStr(RequestContext->IrpSp->MajorFunction,    \
                                RequestContext->IrpSp->MinorFunction)    \
-          __VA_OPT__(, )                                                \
-      __VA_ARGS__)
+          __VA_OPT__(, ) __VA_ARGS__)
 
 // Log the Irp at dispatch time.
 #define DOKAN_LOG_BEGIN_MJ(RequestContext)                                     \
