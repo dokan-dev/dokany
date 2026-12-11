@@ -68,4 +68,6 @@ ReleasePS
 /tests/driver_test/build-*/
 /tests/sys_core/build/
 /tests/sys_core/build-*/
+/tests/bench/build/
+/tests/bench/build-*/
 /fstest-results/
