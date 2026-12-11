@@ -19,9 +19,9 @@ All entries follow the `schema_version: 1` baseline schema documented in
 - Normal baselined tests still execute on every CI run; once a fix lands,
   `dokan_driver_test.exe` exits with code `3` (`XPASS`) under the default
   `--xpass-policy=fail` so stale entries are pruned promptly.
-- `skip_crash: true` excludes a test from execution only on the pinned OS build
-  range (`os_min_build` / `os_max_build`) where it triggers a kernel hang or
-  BugCheck.
+- `skip_crash: true` excludes a test from execution (either across all builds or
+  on the pinned `os_min_build` / `os_max_build` range) where it triggers a
+  kernel hang or BugCheck.
 - `allow_xpass: true` is reserved for genuine race conditions whose reproduction
   rate is nondeterministic; entries using it must still cite a `GAP-XX` section
   and a tracking issue.
@@ -39,6 +39,13 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-04](#gap-04-mounted-callback-fires-before-pull-threads-set-haseventwait) | Mounted Callback Fires Before Pull Threads Set HasEventWait | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 | [GAP-05](#gap-05-dokanglobaleventrelease-short-branch-odd-length-alignment-bypass) | DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
+| [GAP-06](#gap-06-timed-out-irp_mj_create-skips-orphan-cleanup-and-closefile) | Timed-Out IRP_MJ_CREATE Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
+| [GAP-07](#gap-07-volume-control-fsctls-lack-caller-authorization-checks) | Volume Control FSCTLs Lack Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
+| [GAP-08](#gap-08-dokangetaccesstoken-grants-generic_all-token-mutation-rights) | DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights | [#1350](https://github.com/dokan-dev/dokany/issues/1350) | High |
+| [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
+| [GAP-10](#gap-10-volume-root-file_delete_on_close-poisons-root-fcb-state) | Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State | [#1459](https://github.com/dokan-dev/dokany/issues/1459) | Medium |
+| [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
+| [GAP-12](#gap-12-dokaneventwrite-cancel-routine-race-bugchecks-under-verifier) | DokanEventWrite Cancel-Routine Race BugChecks Under Verifier | [#1403](https://github.com/dokan-dev/dokany/issues/1403) | Crash / BugCheck |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -144,5 +151,160 @@ enforced for all lengths.
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-06: Timed-Out IRP_MJ_CREATE Skips Orphan Cleanup and CloseFile
+
+**Tracking Issue:** [#1461](https://github.com/dokan-dev/dokany/issues/1461)
+
+When a pending `IRP_MJ_CREATE` times out in `dokan3.sys` after user mode has
+already entered `ZwCreateFile`, `DokanCompleteIrp` (`sys/event.c`) discards the
+late `STATUS_SUCCESS` reply carrying a non-zero `Context` because the entry was
+already removed from `PendingIrp`, without delivering synthetic `Cleanup`
+(`DeletePending == FALSE`) and `CloseFile` callbacks. Executes live and fails
+with exit `3` (`XPASS`) once orphaned create replies trigger clean teardown.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-07: Volume Control FSCTLs Lack Caller Authorization Checks
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+In `sys/fscontrol.c`, `DokanDiskUserFsRequest` dispatches
+`FSCTL_EVENT_PROCESS_N_PULL`, `FSCTL_EVENT_WRITE`, `FSCTL_RESET_TIMEOUT`, and
+`FSCTL_GET_ACCESS_TOKEN`, and `DokanVolumeUserFsRequest` dispatches
+`FSCTL_NOTIFY_PATH` without enforcing caller authorization against the mount
+owner or administrator privileges. Executes live and fails with exit `3`
+(`XPASS`) once unauthorized callers receive `STATUS_ACCESS_DENIED`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.VolumeControlFsctlsRejectUnauthorizedCallers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-08: DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights
+
+**Tracking Issue:** [#1350](https://github.com/dokan-dev/dokany/issues/1350)
+
+In `sys/access.c` (`DokanGetAccessToken`), `ObOpenObjectByPointer` opens the
+requestor's `ACCESS_TOKEN` in `KernelMode` with `GENERIC_ALL`, granting
+user-mode handles token mutation rights (`WRITE_DAC`, `WRITE_OWNER`, `DELETE`,
+`TOKEN_ADJUST_*`, and `TOKEN_ASSIGN_PRIMARY`). Executes live and fails with
+exit `3` (`XPASS`) once the handle is narrowed to read/impersonation rights.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.RequestorTokenDoesNotGrantMutationRights` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-09: Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract
+
+**Tracking Issue:** [#1412](https://github.com/dokan-dev/dokany/issues/1412)
+
+In `sys/fscontrol.c` (`DokanVolumeUserFsRequest`), `FSCTL_LOCK_VOLUME` and
+`FSCTL_UNLOCK_VOLUME` return `STATUS_SUCCESS` unconditionally without tracking
+single-handle volume lock ownership or rejecting concurrent opens, and
+`FSCTL_DISMOUNT_VOLUME` falls through with `STATUS_INVALID_DEVICE_REQUEST`.
+Executes live and fails with exit `3` (`XPASS`) once WDK FastFAT lock, unlock,
+and dismount semantics are wired into `VcbCondition`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `TeardownAndMountSuite.VolumeLockUnlockAndDismountContract` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-10: Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State
+
+**Tracking Issue:** [#1459](https://github.com/dokan-dev/dokany/issues/1459)
+
+In `sys/create.c` and `sys/cleanup.c`, opening the volume root (`\` or its
+default directory index aliases `\::$INDEX_ALLOCATION` /
+`\:$I30:$INDEX_ALLOCATION`) with `FILE_DELETE_ON_CLOSE` causes
+`DokanDispatchCleanup` to set `DOKAN_FCB_STATE_DELETE_PENDING` on the root FCB
+and deliver `DeletePending == TRUE` on last-handle cleanup, poisoning
+subsequent root opens with `STATUS_DELETE_PENDING` while any sibling handle
+pins the FCB. Executes live and fails with exit `3` (`XPASS`) once root opens
+suppress `DOKAN_DELETE_ON_CLOSE` / `DOKAN_FCB_STATE_DELETE_PENDING` or reject
+root `FILE_DELETE_ON_CLOSE` with `STATUS_CANNOT_DELETE` (FastFAT parity).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.VolumeRootDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-11: Zero AllocationSize Placeholders Skip Read Oplock Breaks
+
+**Tracking Issue:** [#1411](https://github.com/dokan-dev/dokany/issues/1411)
+
+In `sys/fileinfo.c` (`DokanCompleteQueryInformation`), userland-reported
+`AllocationSize == 0` (`DOKAN_ALLOCATION_SIZE_ZERO`) is copied verbatim into
+`AdvancedFCBHeader.AllocationSize`. `DokanCommonLockControl` (`sys/lock.c`)
+only checks oplocks when `ByteOffset < AdvancedFCBHeader.AllocationSize`, so a
+byte-range lock inside a non-empty zero-allocated placeholder file fails to
+break an active `R` oplock. Executes live and fails with exit `3` (`XPASS`)
+once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-12: DokanEventWrite Cancel-Routine Race BugChecks Under Verifier
+
+**Tracking Issue:** [#1403](https://github.com/dokan-dev/dokany/issues/1403)
+
+In `sys/event.c` (`DokanEventWrite`), when `CancelIoEx` races a `> 32 KiB`
+`FSCTL_EVENT_WRITE` request, `IoCancelIrp` clears `writeIrp->CancelRoutine` to
+`NULL` and enters `DokanIrpCancelRoutine` (blocked on `PendingIrp.ListLock`).
+`DokanEventWrite` calls `IoSetCancelRoutine(writeIrp, DokanIrpCancelRoutine)`,
+which returns `NULL` while unconditionally writing `DokanIrpCancelRoutine` back
+into `writeIrp->CancelRoutine`, then releases `PendingIrp.ListLock` without
+restoring `NULL`. `DokanIrpCancelRoutine` then calls `IoCompleteRequest` with a
+non-NULL cancel routine, triggering Driver Verifier BugCheck `0xC9` (`Arg1 =
+0x7`: `DRIVER_VERIFIER_IOMANAGER_VIOLATION`). Skipped via `skip_crash: true`
+until `DokanEventWrite` fixes the cancel-routine swap or Direct-MDL (`#1403`)
+removes `FSCTL_EVENT_WRITE`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `CancelSuite.LargeNonBufferedWriteCancelRacesEventWrite` (`dokan_driver`) (`skip_crash`)
 
 <!-- markdownlint-enable MD013 -->

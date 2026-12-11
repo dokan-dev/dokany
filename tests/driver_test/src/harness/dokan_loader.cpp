@@ -132,6 +132,14 @@ bool BindExports(HMODULE module, DokanApi *api, std::string *error_out) {
                     &api->ReleaseMountPointList, error_out) &&
          LoadExport(module, "DokanResetTimeout", &api->ResetTimeout,
                     error_out) &&
+         LoadExport(module, "DokanOpenRequestorToken", &api->OpenRequestorToken,
+                    error_out) &&
+         LoadExport(module, "DokanNotifyCreate", &api->NotifyCreate,
+                    error_out) &&
+         LoadExport(module, "DokanNotifyDelete", &api->NotifyDelete,
+                    error_out) &&
+         LoadExport(module, "DokanNotifyRename", &api->NotifyRename,
+                    error_out) &&
          LoadExport(module, "DokanVersion", &api->Version, error_out) &&
          LoadExport(module, "DokanDriverVersion", &api->DriverVersion,
                     error_out) &&

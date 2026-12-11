@@ -24,11 +24,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/mount_allocator.h"
 #include "harness/test_config.h"
+#include "fstest/core/handle.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cwctype>
 #include <memory>
@@ -197,6 +200,58 @@ std::wstring ScopedMount::VolumeDevicePath() const {
     return L"\\\\?\\GLOBALROOT\\Device\\" + device_name;
   }
   return {};
+}
+
+bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
+                          const ScopedMount &mount, DWORD timeout_ms,
+                          std::string *error_out) {
+  // DokanCreateFileSystem queues pull threads via QueueIoEvent and calls
+  // DokanMount() without waiting for the first FSCTL_EVENT_PROCESS_N_PULL to
+  // set Vcb->HasEventWait. Opens arriving during that window hit
+  // DokanDispatchCreate's pre-IOCTL_EVENT_WAIT dummy-handle branch (leaving
+  // FsContext2 == NULL), so subsequent operations fail DokanCheckCCB with
+  // ERROR_INVALID_PARAMETER.
+  auto observed = std::make_shared<std::atomic<bool>>(false);
+  fs->SetHook(FsOp::kCreate, [observed](const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path == L"\\__DISPATCH_READY__") {
+      observed->store(true, std::memory_order_release);
+      *st = STATUS_OBJECT_NAME_NOT_FOUND;
+      return true;
+    }
+    return false;
+  });
+  struct HookReset {
+    ControllableFs *target;
+    ~HookReset() { target->SetHook(FsOp::kCreate, nullptr); }
+  } reset_hook{fs.get()};
+
+  constexpr DWORD kShareAll =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const std::wstring probe = mount.Path(L"__dispatch_ready__");
+  fstest::core::UniqueHandle wait_ev(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!observed->load(std::memory_order_acquire)) {
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(probe.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (observed->load(std::memory_order_acquire)) {
+      return true;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      *error_out = "timed out waiting for user-mode Create dispatch readiness";
+      return false;
+    }
+    const DWORD step =
+        static_cast<DWORD>(std::min<ULONGLONG>(10, deadline - now));
+    if (wait_ev.valid()) {
+      ::WaitForSingleObject(wait_ev.get(), step);
+    } else {
+      ::Sleep(step);
+    }
+  }
+  return true;
 }
 
 }  // namespace dokan_driver_test

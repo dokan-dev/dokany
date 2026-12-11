@@ -40,6 +40,11 @@ struct DokanApi {
   using FnGetMountPointList = PDOKAN_MOUNT_POINT_INFO(DOKANAPI *)(BOOL, PULONG);
   using FnReleaseMountPointList = VOID(DOKANAPI *)(PDOKAN_MOUNT_POINT_INFO);
   using FnResetTimeout = BOOL(DOKANAPI *)(ULONG, PDOKAN_FILE_INFO);
+  using FnOpenRequestorToken = HANDLE(DOKANAPI *)(PDOKAN_FILE_INFO);
+  using FnNotifyCreate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
+  using FnNotifyDelete = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
+  using FnNotifyRename = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, LPCWSTR, BOOL,
+                                          BOOL);
   using FnVersion = ULONG(DOKANAPI *)();
   using FnDriverVersion = ULONG(DOKANAPI *)();
   using FnNtStatusFromWin32 = NTSTATUS(DOKANAPI *)(DWORD);
@@ -56,6 +61,10 @@ struct DokanApi {
   FnGetMountPointList GetMountPointList = nullptr;
   FnReleaseMountPointList ReleaseMountPointList = nullptr;
   FnResetTimeout ResetTimeout = nullptr;
+  FnOpenRequestorToken OpenRequestorToken = nullptr;
+  FnNotifyCreate NotifyCreate = nullptr;
+  FnNotifyDelete NotifyDelete = nullptr;
+  FnNotifyRename NotifyRename = nullptr;
   FnVersion Version = nullptr;
   FnDriverVersion DriverVersion = nullptr;
   FnNtStatusFromWin32 NtStatusFromWin32 = nullptr;

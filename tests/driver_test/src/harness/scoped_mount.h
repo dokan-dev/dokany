@@ -65,6 +65,7 @@ class ScopedMount {
   bool Unmount(DWORD timeout_ms, std::string *error_out);
 
   bool is_mounted() const noexcept { return instance_ != nullptr; }
+  DOKAN_HANDLE dokan_handle() const noexcept { return instance_; }
   const std::wstring &mount_point() const noexcept { return mount_point_; }
   std::wstring Path(std::wstring_view relative) const;
   std::wstring VolumeDevicePath() const;
@@ -83,5 +84,11 @@ class ScopedMount {
   // Intentionally leaked alongside instance_ if unmount times out.
   PinnedMountContext *pinned_context_ = nullptr;
 };
+
+// Probes user-mode CreateFile dispatch until at least one pull thread has
+// entered FSCTL_EVENT_PROCESS_N_PULL and set Vcb->HasEventWait.
+bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
+                          const ScopedMount &mount, DWORD timeout_ms,
+                          std::string *error_out);
 
 }  // namespace dokan_driver_test
