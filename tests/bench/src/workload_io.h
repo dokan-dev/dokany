@@ -59,4 +59,29 @@ class SharedIncompressibleFile {
   std::wstring file_path_;
 };
 
+// Lazily creates a directory populated with N empty files under
+// shared_scratch_dir (optionally 1% match_*.txt / 99% entry_*.bin for wildcard
+// enumeration) and removes it when the final referencing workload ends.
+class SharedDirCorpus {
+ public:
+  SharedDirCorpus(uint32_t entry_count, std::wstring dir_prefix,
+                  bool with_wildcard_pattern);
+
+  bool EnsureCreated(std::wstring_view shared_scratch_dir,
+                     std::string *error_out);
+
+  const std::wstring &Path() const noexcept { return temp_dir_.Path(); }
+  uint32_t EntryCount() const noexcept { return entry_count_; }
+  uint32_t ExpectedWildcardMatches() const noexcept {
+    return with_wildcard_pattern_ ? ((entry_count_ + 99U) / 100U) : 0U;
+  }
+
+ private:
+  uint32_t entry_count_;
+  std::wstring dir_prefix_;
+  bool with_wildcard_pattern_;
+  bool ready_ = false;
+  fstest::core::ScopedTempDir temp_dir_;
+};
+
 }  // namespace dokan_bench

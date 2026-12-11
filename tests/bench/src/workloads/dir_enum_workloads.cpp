@@ -8,12 +8,9 @@
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
-#include "fstest/core/path.h"
 #include "fstest/core/status.h"
-#include "fstest/core/temp_dir.h"
 #include "fstest/core/win_headers.h"
 
-#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,64 +26,6 @@ std::string FormatEntrySizeTag(uint32_t entries) {
   }
   return std::to_string(entries);
 }
-
-// Lazily creates a directory populated with N empty files (1% match_*.txt,
-// 99% entry_*.bin) under shared_scratch_dir and removes it as soon as the final
-// referencing workload completes Teardown.
-class SharedDirCorpus {
- public:
-  explicit SharedDirCorpus(uint32_t entry_count) : entry_count_(entry_count) {}
-
-  bool EnsureCreated(std::wstring_view shared_scratch_dir,
-                     std::string *error_out) {
-    if (ready_) {
-      return true;
-    }
-    auto td = fstest::core::ScopedTempDir::Create(shared_scratch_dir, L"dir");
-    if (!td.ok()) {
-      *error_out = "ScopedTempDir::Create failed: " +
-                   fstest::core::FormatWin32Error(td.error);
-      return false;
-    }
-
-    const std::wstring dir_path = td.value->Path();
-    wchar_t name_buf[64];
-    for (uint32_t i = 0; i < entry_count_; ++i) {
-      if ((i % 100U) == 0U) {
-        std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
-                      L"match_%05u.txt", i);
-      } else {
-        std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
-                      L"entry_%05u.bin", i);
-      }
-      const std::wstring file_path = fstest::core::JoinPath(dir_path, name_buf);
-      fstest::core::UniqueHandle h(::CreateFileW(
-          file_path.c_str(), GENERIC_WRITE, fstest::core::kShareAll, nullptr,
-          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-      if (!h.valid()) {
-        *error_out = "Failed to populate directory entry: " +
-                     fstest::core::FormatWin32Error(::GetLastError());
-        td.value->Cleanup();
-        return false;
-      }
-    }
-
-    temp_dir_ = std::move(*td.value);
-    ready_ = true;
-    return true;
-  }
-
-  const std::wstring &Path() const noexcept { return temp_dir_.Path(); }
-  uint32_t EntryCount() const noexcept { return entry_count_; }
-  uint32_t ExpectedWildcardMatches() const noexcept {
-    return (entry_count_ + 99U) / 100U;
-  }
-
- private:
-  uint32_t entry_count_;
-  bool ready_ = false;
-  fstest::core::ScopedTempDir temp_dir_;
-};
 
 fstest::core::UniqueHandle OpenDirForQuery(const std::wstring &path,
                                            DWORD *error_out) {
@@ -325,7 +264,8 @@ class DirEnumWorkload final : public Workload {
 void RegisterDirEnumWorkloads(const BenchConfig &config,
                               std::vector<std::unique_ptr<Workload>> *out) {
   for (uint32_t entries : config.dir_sizes) {
-    auto corpus = std::make_shared<SharedDirCorpus>(entries);
+    auto corpus = std::make_shared<SharedDirCorpus>(
+        entries, L"dir", /*with_wildcard_pattern=*/true);
     out->push_back(
         std::make_unique<DirEnumWorkload>(corpus, DirEnumMode::kTtfe));
     out->push_back(

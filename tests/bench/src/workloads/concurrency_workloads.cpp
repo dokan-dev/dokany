@@ -187,49 +187,6 @@ class SharedMtMetaCorpus {
   std::vector<std::wstring> paths_;
 };
 
-class SharedMtDir1k {
- public:
-  explicit SharedMtDir1k(uint32_t entries) : entries_(entries) {}
-
-  bool EnsureCreated(std::wstring_view shared_scratch_dir,
-                     std::string *error_out) {
-    if (ready_) {
-      return true;
-    }
-    auto td = fstest::core::ScopedTempDir::Create(shared_scratch_dir, L"mtd");
-    if (!td.ok()) {
-      *error_out = "ScopedTempDir::Create failed: " +
-                   fstest::core::FormatWin32Error(td.error);
-      return false;
-    }
-    wchar_t name[64];
-    for (uint32_t i = 0; i < entries_; ++i) {
-      std::swprintf(name, sizeof(name) / sizeof(name[0]), L"e_%05u.bin", i);
-      const std::wstring p = fstest::core::JoinPath(td.value->Path(), name);
-      fstest::core::UniqueHandle h(
-          ::CreateFileW(p.c_str(), GENERIC_WRITE, fstest::core::kShareAll,
-                        nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-      if (!h.valid()) {
-        *error_out = "CreateFileW(mt dir setup) failed: " +
-                     fstest::core::FormatWin32Error(::GetLastError());
-        td.value->Cleanup();
-        return false;
-      }
-    }
-    temp_dir_ = std::move(*td.value);
-    ready_ = true;
-    return true;
-  }
-
-  const std::wstring &Path() const noexcept { return temp_dir_.Path(); }
-  uint32_t Entries() const noexcept { return entries_; }
-
- private:
-  uint32_t entries_;
-  bool ready_ = false;
-  fstest::core::ScopedTempDir temp_dir_;
-};
-
 class MtMetaStatWorkload final : public Workload {
  public:
   MtMetaStatWorkload(uint32_t threads,
@@ -529,9 +486,9 @@ class MtCreateDeleteDisjointWorkload final : public Workload {
 class MtDirEnumSharedWorkload final : public Workload {
  public:
   MtDirEnumSharedWorkload(uint32_t threads,
-                          std::shared_ptr<SharedMtDir1k> dir_corpus)
+                          std::shared_ptr<SharedDirCorpus> dir_corpus)
       : threads_(threads),
-        entry_count_(dir_corpus->Entries()),
+        entry_count_(dir_corpus->EntryCount()),
         dir_corpus_(std::move(dir_corpus)) {}
 
   std::string Id() const override {
@@ -660,7 +617,7 @@ class MtDirEnumSharedWorkload final : public Workload {
 
   uint32_t threads_;
   uint32_t entry_count_;
-  std::shared_ptr<SharedMtDir1k> dir_corpus_;
+  std::shared_ptr<SharedDirCorpus> dir_corpus_;
 };
 
 }  // namespace
@@ -680,7 +637,8 @@ void RegisterConcurrencyWorkloads(const BenchConfig &config,
       config.dir_sizes.empty()
           ? 1000U
           : std::min<uint32_t>(config.dir_sizes.front(), 1000U);
-  auto dir_corpus = std::make_shared<SharedMtDir1k>(dir_entries);
+  auto dir_corpus = std::make_shared<SharedDirCorpus>(
+      dir_entries, L"mtd", /*with_wildcard_pattern=*/false);
 
   for (uint32_t t : config.thread_counts) {
     out->push_back(std::make_unique<MtMetaStatWorkload>(t, meta_corpus));

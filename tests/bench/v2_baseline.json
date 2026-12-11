@@ -1,0 +1,11 @@
+{
+  "dokan2_x64_msi": {
+    "version": "2.3.1.1000",
+    "url": "https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi",
+    "filename": "Dokan_x64-2.3.1.1000.msi",
+    "sha256": "69ff8cb37bfec3a75921c85ffd1c6370b50a9ec4ecef2cf3a009d488dcbf5465",
+    "default_install_dir": "C:\\Program Files\\Dokan\\DokanLibrary-2.3.1",
+    "service_name": "dokan2",
+    "msi_properties": "INSTALLDEVFILES=1"
+  }
+}

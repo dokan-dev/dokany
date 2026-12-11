@@ -29,23 +29,13 @@ std::wstring FormatIndexedName(const wchar_t *prefix, uint32_t index,
 
 bool CreateSmallFile(const std::wstring &path, const uint8_t *payload,
                      DWORD payload_len, std::string *error_out) {
-  fstest::core::UniqueHandle h(
-      ::CreateFileW(path.c_str(), GENERIC_WRITE, fstest::core::kShareAll,
-                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (!h.valid()) {
-    *error_out = "CreateFileW failed: " +
-                 fstest::core::FormatWin32Error(::GetLastError());
+  const auto res = fstest::core::WriteFileContents(
+      path,
+      std::string_view(reinterpret_cast<const char *>(payload), payload_len));
+  if (!res.ok()) {
+    *error_out = "WriteFileContents failed: " +
+                 fstest::core::FormatWin32Error(res.error);
     return false;
-  }
-  if (payload_len > 0U) {
-    DWORD written = 0;
-    const BOOL ok =
-        ::WriteFile(h.get(), payload, payload_len, &written, nullptr);
-    if (ok == FALSE || written != payload_len) {
-      const DWORD err = (ok == FALSE) ? ::GetLastError() : ERROR_WRITE_FAULT;
-      *error_out = "WriteFile failed: " + fstest::core::FormatWin32Error(err);
-      return false;
-    }
   }
   return true;
 }

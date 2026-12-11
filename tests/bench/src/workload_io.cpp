@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <utility>
 
 namespace dokan_bench {
@@ -118,6 +119,55 @@ bool SharedIncompressibleFile::EnsureCreated(
   }
   temp_dir_ = std::move(*td.value);
   file_path_ = path;
+  ready_ = true;
+  return true;
+}
+
+SharedDirCorpus::SharedDirCorpus(uint32_t entry_count, std::wstring dir_prefix,
+                                 bool with_wildcard_pattern)
+    : entry_count_(entry_count),
+      dir_prefix_(std::move(dir_prefix)),
+      with_wildcard_pattern_(with_wildcard_pattern) {}
+
+bool SharedDirCorpus::EnsureCreated(std::wstring_view shared_scratch_dir,
+                                    std::string *error_out) {
+  if (ready_) {
+    return true;
+  }
+  auto td =
+      fstest::core::ScopedTempDir::Create(shared_scratch_dir, dir_prefix_);
+  if (!td.ok()) {
+    *error_out = "ScopedTempDir::Create failed: " +
+                 fstest::core::FormatWin32Error(td.error);
+    return false;
+  }
+
+  const std::wstring dir_path = td.value->Path();
+  wchar_t name_buf[64];
+  for (uint32_t i = 0; i < entry_count_; ++i) {
+    if (with_wildcard_pattern_ && (i % 100U) == 0U) {
+      std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
+                    L"match_%05u.txt", i);
+    } else if (with_wildcard_pattern_) {
+      std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
+                    L"entry_%05u.bin", i);
+    } else {
+      std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
+                    L"e_%05u.bin", i);
+    }
+    const std::wstring file_path = fstest::core::JoinPath(dir_path, name_buf);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(file_path.c_str(), GENERIC_WRITE, fstest::core::kShareAll,
+                      nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h.valid()) {
+      *error_out = "Failed to populate directory entry: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      td.value->Cleanup();
+      return false;
+    }
+  }
+
+  temp_dir_ = std::move(*td.value);
   ready_ = true;
   return true;
 }
