@@ -1213,7 +1213,7 @@ assert classify('fstest', []) == 'true'  # fail-open on empty diff
 assert classify('fstest-build', []) == 'true'  # fail-open on empty diff
 
 # --mode codeql-* (codeql.yml)
-assert classify('codeql-cpp', ['README.md', 'sys/core/README.md', 'sys/tools/ci_hygiene_check.py', 'samples/dokan_memfs/README.md', 'tests/fstest/core/foo.cpp', '.github/workflows/docs.yml']) == 'false'
+assert classify('codeql-cpp', ['README.md', 'sys/core/README.md', 'sys/tools/ci_hygiene_check.py', 'samples/dokan_memfs/README.md', 'tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', '.github/workflows/docs.yml']) == 'false'
 for cpp_path in (
     'sys/create.c',
     'dokan/dokan.c',
@@ -1232,7 +1232,7 @@ for cpp_path in (
     assert classify('codeql-cpp', [cpp_path]) == 'true', cpp_path
 assert classify('codeql-cpp', []) == 'true'
 
-assert classify('codeql-fstest', ['README.md', 'dokan/dokan.c', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/scripts/check_conformance_docs.py', '.github/workflows/fstest-ntfs.yml']) == 'false'
+assert classify('codeql-fstest', ['README.md', 'dokan/dokan.c', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/scripts/check_conformance_docs.py', 'tests/driver_test/src/main.cpp', '.github/workflows/fstest-ntfs.yml']) == 'false'
 for fstest_path in (
     'tests/fstest/suite/src/domains/delete_test.cpp',
     'tests/fstest/CMakeLists.txt',
@@ -1246,12 +1246,50 @@ for fstest_path in (
     assert classify('codeql-fstest', [fstest_path]) == 'true', fstest_path
 assert classify('codeql-fstest', []) == 'true'
 
+assert classify('codeql-driver-test', [
+    'README.md',
+    'dokan/dokan.c',
+    'sys/create.c',
+    'tests/driver_test/README.md',
+    'tests/driver_test/KNOWN_ISSUES.md',
+    'tests/driver_test/baselines/dokan_driver.json',
+    'tests/driver_test/scripts/check_known_issues.py',
+    'tests/fstest/core/README.md',
+    'tests/fstest/suite/src/domains/delete_test.cpp',
+    'tests/fstest/unit_tests/path_test.cpp',
+    'scripts/build_fstest.ps1',
+    '.github/workflows/fstest-ntfs.yml',
+]) == 'false'
+for driver_test_path in (
+    'tests/driver_test/src/main.cpp',
+    'tests/driver_test/src/harness/async_io.cpp',
+    'tests/driver_test/CMakeLists.txt',
+    'tests/fstest/CMakeLists.txt',
+    'tests/fstest/deps.json',
+    'tests/fstest/core/src/path.cpp',
+    'tests/fstest/cli/src/baseline.cpp',
+    'tests/fstest/suite/include/fstest/suite/test_config.h',
+    'tests/fstest/suite/src/test_config.cpp',
+    'tests/fstest/suite/src/test_fixture.cpp',
+    'tests/fstest/suite/src/test_metadata.cpp',
+    'dokan/dokan.h',
+    'sys/public.h',
+    'scripts/build_driver_test.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/codeql.yml',
+):
+    assert classify('codeql-driver-test', [driver_test_path]) == 'true', driver_test_path
+assert classify('codeql-driver-test', []) == 'true'
+
 assert classify('codeql-python', ['README.md', 'dokan/dokan.c', '.github/workflows/docs.yml']) == 'false'
 for py_path in (
     'scripts/ci/classify_changes.py',
     'scripts/ci/summarize_vm_results.py',
     'sys/tools/ci_hygiene_check.py',
     'tests/fstest/scripts/check_conformance_docs.py',
+    'tests/driver_test/scripts/check_known_issues.py',
     '.github/workflows/codeql.yml',
 ):
     assert classify('codeql-python', [py_path]) == 'true', py_path
@@ -1312,7 +1350,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git_run('add', 'documentations')
     git_run('commit', '-m', 'non-ascii doc')
 
-    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-fstest', 'codeql-python', 'codeql-actions'):
+    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-fstest', 'codeql-driver-test', 'codeql-python', 'codeql-actions'):
         assert subprocess.check_output(
             ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
             cwd=tmp, text=True,

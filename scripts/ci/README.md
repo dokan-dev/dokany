@@ -22,9 +22,10 @@ and minimal `{0,0}` with `DOKAN_ENABLE_NETWORK_FS=0` and
 `dokan3-whcp-mustfix` and `dokan3-whcp-mustfix-minimal` on same-repo runs, plus
 per-config raw `mustfix.qls` and `recommended.qls` SARIF artifacts).
 Repository-wide CodeQL (`security-extended`) for `dokan.sln`, `tests/fstest/`,
-Python scripts, and GitHub Actions workflows runs under separate SARIF
-categories in [`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml),
-while SonarCloud (`Debug|x64`) runs in
+`tests/driver_test/`, Python scripts, and GitHub Actions workflows runs under
+separate SARIF categories in
+[`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), while
+SonarCloud (`Debug|x64`) runs in
 [`.github/workflows/sonarcloud.yml`](../../.github/workflows/sonarcloud.yml).
 
 <!-- markdownlint-disable MD013 -->
