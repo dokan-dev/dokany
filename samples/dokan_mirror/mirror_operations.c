@@ -1542,9 +1542,137 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileSecurity(
   return status;
 }
 
+// Cached backing volume root for MirrorGetVolumeInformation, resolved once in
+// MirrorInitBackend() (immutable while DokanMain runs, so callbacks read it
+// without locking) and released in MirrorShutdownBackend(). Like the /p root
+// handle, adding or removing a volume mount point at the backing root while
+// mounted is not observed until remount. Remains NULL if startup probing fails
+// so callbacks fall back to uncached resolution.
+static PWCHAR gVolumeInfoRoot = NULL;
+
+static BOOL MirrorQueryVolumeInfoAtRoot(
+    _In_ LPCWSTR RootPath, _Out_ LPDWORD MaxComponentLength,
+    _Out_ LPDWORD FsFlags, _Out_writes_opt_z_(FsNameSize) LPWSTR FsNameBuffer,
+    _In_ DWORD FsNameSize, _Out_ LPDWORD LastError) {
+  *MaxComponentLength = 0;
+  *FsFlags = 0;
+  *LastError = ERROR_SUCCESS;
+  if (FsNameBuffer != NULL && FsNameSize > 0) {
+    FsNameBuffer[0] = L'\0';
+  }
+  BOOL ok = GetVolumeInformationW(RootPath, NULL, 0, NULL, MaxComponentLength,
+                                  FsFlags, FsNameBuffer, FsNameSize);
+  if (ok) {
+    if (FsNameBuffer != NULL && FsNameSize > 0) {
+      FsNameBuffer[FsNameSize - 1] = L'\0';
+    }
+  } else {
+    *LastError = GetLastError();
+  }
+  return ok;
+}
+
+static BOOL MirrorQueryVolumeInfoUncached(_Out_ LPDWORD MaxComponentLength,
+                                          _Out_ LPDWORD FsFlags,
+                                          _Out_writes_opt_z_(FsNameSize)
+                                              LPWSTR FsNameBuffer,
+                                          _In_ DWORD FsNameSize,
+                                          _Out_ LPDWORD LastError) {
+  *MaxComponentLength = 0;
+  *FsFlags = 0;
+  *LastError = ERROR_SUCCESS;
+  if (FsNameBuffer != NULL && FsNameSize > 0) {
+    FsNameBuffer[0] = L'\0';
+  }
+
+  // Query the verbatim root directly first so >MAX_PATH volume mount points
+  // resolve to the mounted volume rather than falling back to the host drive.
+  MIRROR_NT_PATH win32Root;
+  if (NT_SUCCESS(MirrorBuildRootWin32VerbatimPath(&win32Root))) {
+    BOOL ok = MirrorQueryVolumeInfoAtRoot(win32Root.Buffer, MaxComponentLength,
+                                          FsFlags, FsNameBuffer, FsNameSize,
+                                          LastError);
+    MirrorFreeNtPath(&win32Root);
+    if (ok) {
+      return TRUE;
+    }
+  }
+
+  WCHAR volumeRoot[MAX_PATH + 1];
+  if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot))) {
+    return MirrorQueryVolumeInfoAtRoot(volumeRoot, MaxComponentLength, FsFlags,
+                                       FsNameBuffer, FsNameSize, LastError);
+  }
+  if (*LastError == ERROR_SUCCESS) {
+    *LastError = GetLastError();
+  }
+  return FALSE;
+}
+
+static PWCHAR MirrorProbeVolumeInfoRoot(void) {
+  // Issue the same FileFsAttributeInformation query as runtime so a root is
+  // cached only when attribute retrieval succeeds. Match
+  // MirrorQueryVolumeInfoUncached order so >MAX_PATH volume mount points
+  // resolve to the mounted volume.
+  DWORD maxComponentLength = 0;
+  DWORD fsFlags = 0;
+  DWORD lastError = ERROR_SUCCESS;
+  WCHAR fsName[MAX_PATH + 1];
+
+  MIRROR_NT_PATH win32Root;
+  if (NT_SUCCESS(MirrorBuildRootWin32VerbatimPath(&win32Root))) {
+    BOOL ok = MirrorQueryVolumeInfoAtRoot(win32Root.Buffer, &maxComponentLength,
+                                          &fsFlags, fsName, ARRAYSIZE(fsName),
+                                          &lastError);
+    PWCHAR cached = ok ? _wcsdup(win32Root.Buffer) : NULL;
+    MirrorFreeNtPath(&win32Root);
+    if (ok) {
+      return cached;
+    }
+  }
+
+  WCHAR volumeRoot[MAX_PATH + 1];
+  if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot)) &&
+      MirrorQueryVolumeInfoAtRoot(volumeRoot, &maxComponentLength, &fsFlags,
+                                  fsName, ARRAYSIZE(fsName), &lastError)) {
+    return _wcsdup(volumeRoot);
+  }
+  return NULL;
+}
+
+static void MirrorCacheVolumeInfoRoot(void) {
+  gVolumeInfoRoot = MirrorProbeVolumeInfoRoot();
+  if (gVolumeInfoRoot != NULL) {
+    MirrorDbgPrint(L"GetVolumeInformation: cached backing volume root %ls\n",
+                   gVolumeInfoRoot);
+  } else {
+    MirrorDbgPrint(
+        L"GetVolumeInformation: backing volume root not cached;"
+        L" resolving per query\n");
+  }
+}
+
+static BOOL MirrorQueryVolumeInfo(_Out_ LPDWORD MaxComponentLength,
+                                  _Out_ LPDWORD FsFlags,
+                                  _Out_writes_opt_z_(FsNameSize)
+                                      LPWSTR FsNameBuffer,
+                                  _In_ DWORD FsNameSize,
+                                  _Out_ LPDWORD LastError) {
+  if (gVolumeInfoRoot == NULL) {
+    return MirrorQueryVolumeInfoUncached(MaxComponentLength, FsFlags,
+                                         FsNameBuffer, FsNameSize, LastError);
+  }
+  return MirrorQueryVolumeInfoAtRoot(gVolumeInfoRoot, MaxComponentLength,
+                                     FsFlags, FsNameBuffer, FsNameSize,
+                                     LastError);
+}
+
 // Dokan contract (GetVolumeInformation):
 // Advertise volume label, serial number, maximum component length, and the
 // intersection of capabilities supported by the mirror sample and backing FS.
+// Volume root resolution is cached at mount startup to avoid repeating a
+// failing subdirectory GetVolumeInformationW lookup and GetVolumePathNameW walk
+// on every query, while keeping the GetVolumeInformationW call itself live.
 static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
     LPWSTR VolumeNameBuffer, DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
     LPDWORD MaximumComponentLength, LPDWORD FileSystemFlags,
@@ -1552,20 +1680,16 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
     PDOKAN_FILE_INFO DokanFileInfo) {
   UNREFERENCED_PARAMETER(DokanFileInfo);
 
-  WCHAR volumeRoot[MAX_PATH + 1];
-  DWORD fsFlags = 0;
-
   if (VolumeNameBuffer != NULL && VolumeNameSize > 0) {
     (void)MirrorCopyString(VolumeNameBuffer, VolumeNameSize, g_VolumeName);
   }
-
-  if (VolumeSerialNumber) {
+  if (VolumeSerialNumber != NULL) {
     *VolumeSerialNumber = 0x19831116;
   }
-  if (MaximumComponentLength) {
+  if (MaximumComponentLength != NULL) {
     *MaximumComponentLength = 255;
   }
-  if (FileSystemFlags) {
+  if (FileSystemFlags != NULL) {
     *FileSystemFlags = FILE_CASE_PRESERVED_NAMES |
                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
                        FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS;
@@ -1574,59 +1698,12 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
     }
   }
 
-  BOOL gotVolInfo = FALSE;
+  DWORD fsFlags = 0;
   DWORD lastError = ERROR_SUCCESS;
-  DWORD maxComponentLength = 255;
-
-  // Query the verbatim root directly first so >MAX_PATH volume mount points
-  // resolve to the mounted volume rather than falling back to the host drive.
-  MIRROR_NT_PATH win32Root;
-  if (NT_SUCCESS(MirrorBuildRootWin32VerbatimPath(&win32Root))) {
-    gotVolInfo = GetVolumeInformationW(
-        win32Root.Buffer, NULL, 0, NULL, &maxComponentLength, &fsFlags,
-        FileSystemNameBuffer, FileSystemNameSize);
-    if (!gotVolInfo) {
-      lastError = GetLastError();
-    }
-    MirrorFreeNtPath(&win32Root);
-  }
-
-  if (!gotVolInfo) {
-    if (MirrorGetVolumeRoot(volumeRoot, ARRAYSIZE(volumeRoot))) {
-      gotVolInfo = GetVolumeInformationW(
-          volumeRoot, NULL, 0, NULL, &maxComponentLength, &fsFlags,
-          FileSystemNameBuffer, FileSystemNameSize);
-      if (!gotVolInfo) {
-        lastError = GetLastError();
-      }
-    } else if (lastError == ERROR_SUCCESS) {
-      lastError = GetLastError();
-    }
-  }
-
-  if (gotVolInfo) {
-    if (MaximumComponentLength) {
-      *MaximumComponentLength = maxComponentLength;
-    }
-    if (FileSystemFlags) {
-      *FileSystemFlags &= fsFlags;
-    }
-
-    if (MaximumComponentLength) {
-      MirrorDbgPrint(L"GetVolumeInformation: max component length %lu\n",
-                     *MaximumComponentLength);
-    }
-    if (FileSystemNameBuffer) {
-      MirrorDbgPrint(L"GetVolumeInformation: file system name %ls\n",
-                     FileSystemNameBuffer);
-    }
-    if (FileSystemFlags) {
-      MirrorDbgPrint(
-          L"GetVolumeInformation: got file system flags 0x%08lx,"
-          L" returning 0x%08lx\n",
-          fsFlags, *FileSystemFlags);
-    }
-  } else {
+  DWORD maxComponentLength = 0;
+  if (!MirrorQueryVolumeInfo(&maxComponentLength, &fsFlags,
+                             FileSystemNameBuffer, FileSystemNameSize,
+                             &lastError)) {
     MirrorDbgPrint(
         L"GetVolumeInformation: unable to query underlying fs,"
         L" using defaults. Last error = %lu\n",
@@ -1637,6 +1714,24 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
     if (FileSystemNameBuffer != NULL && FileSystemNameSize > 0) {
       (void)MirrorCopyString(FileSystemNameBuffer, FileSystemNameSize, L"NTFS");
     }
+    return STATUS_SUCCESS;
+  }
+
+  if (MaximumComponentLength != NULL) {
+    *MaximumComponentLength = maxComponentLength;
+    MirrorDbgPrint(L"GetVolumeInformation: max component length %lu\n",
+                   *MaximumComponentLength);
+  }
+  if (FileSystemNameBuffer != NULL) {
+    MirrorDbgPrint(L"GetVolumeInformation: file system name %ls\n",
+                   FileSystemNameBuffer);
+  }
+  if (FileSystemFlags != NULL) {
+    *FileSystemFlags &= fsFlags;
+    MirrorDbgPrint(
+        L"GetVolumeInformation: got file system flags 0x%08lx,"
+        L" returning 0x%08lx\n",
+        fsFlags, *FileSystemFlags);
   }
 
   return STATUS_SUCCESS;
@@ -1892,6 +1987,17 @@ void MirrorInitOperations(_Out_ PDOKAN_OPERATIONS Operations) {
   Operations->Mounted = MirrorMounted;
 }
 
-NTSTATUS MirrorInitBackend(void) { return MirrorInitIo(); }
+NTSTATUS MirrorInitBackend(void) {
+  NTSTATUS status = MirrorInitIo();
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  MirrorCacheVolumeInfoRoot();
+  return STATUS_SUCCESS;
+}
 
-void MirrorShutdownBackend(void) { MirrorShutdownIo(); }
+void MirrorShutdownBackend(void) {
+  free(gVolumeInfoRoot);
+  gVolumeInfoRoot = NULL;
+  MirrorShutdownIo();
+}
