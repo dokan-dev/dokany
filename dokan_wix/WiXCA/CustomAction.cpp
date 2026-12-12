@@ -7,43 +7,18 @@
 
 namespace {
 
-constexpr DWORD kDokanCtlTimeoutMs = 120000;
-constexpr DWORD kPipePollIntervalMs = 50;
-constexpr DWORD kTerminateWaitMs = 5000;
-constexpr DWORD kPostExitDrainMs = 1000;
-constexpr size_t kMaxCapturedOutputBytes = 65536;
-constexpr size_t kMaxLogChunkBytes = 1024;
-// Fallback only when SERVICENAME is absent; must match $(var.MajorVersion)
+constexpr DWORD kStopWaitTimeoutMs = 2000;
+constexpr DWORD kStopPollIntervalMs = 100;
+// Fallback only when MSI properties are absent; must match $(var.MajorVersion)
 // in dokan_wix/version.xml and DOKAN_DRIVER_SERVICE in dokan/dokanc.h.
 constexpr LPCWSTR kDefaultServiceName = L"Dokan3";
 
-class ScopedHandle {
- public:
-  ScopedHandle() = default;
-  explicit ScopedHandle(HANDLE handle) : handle_(handle) {}
-  ~ScopedHandle() { Reset(); }
-
-  ScopedHandle(const ScopedHandle &) = delete;
-  ScopedHandle &operator=(const ScopedHandle &) = delete;
-
-  HANDLE Get() const { return handle_; }
-  HANDLE *Put() {
-    Reset();
-    return &handle_;
-  }
-  bool IsValid() const {
-    return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-  }
-  void Reset(HANDLE handle = nullptr) {
-    if (IsValid()) {
-      CloseHandle(handle_);
-    }
-    handle_ = handle;
-  }
-
- private:
-  HANDLE handle_ = nullptr;
-};
+// Keep service type, start type, error control, and binary path aligned with
+// DokanServiceInstall in dokan/mount.c and DOKAN_DRIVER_FULL_PATH in
+// dokan_control/dokanctl.c.
+constexpr DWORD kDriverServiceType = SERVICE_FILE_SYSTEM_DRIVER;
+constexpr DWORD kDriverStartType = SERVICE_AUTO_START;
+constexpr DWORD kDriverErrorControl = SERVICE_ERROR_IGNORE;
 
 class ScopedScHandle {
  public:
@@ -94,8 +69,8 @@ class ScopedRegKey {
 };
 
 struct ActionParams {
-  std::wstring install_folder;
-  std::wstring service_name = kDefaultServiceName;
+  std::wstring service_name;
+  std::wstring major_version;
   bool is_upgrade = false;
   bool is_installed = false;
 };
@@ -163,15 +138,6 @@ bool IsVersionGreater(const DWORD lhs[4], const DWORD rhs[4]) {
   return false;
 }
 
-std::wstring BuildDokanCtlPath(const std::wstring &install_folder) {
-  std::wstring path = install_folder;
-  if (!path.empty() && path.back() != L'\\' && path.back() != L'/') {
-    path.push_back(L'\\');
-  }
-  path += L"dokanctl.exe";
-  return path;
-}
-
 HRESULT GetMsiProperty(MSIHANDLE hInstall, LPCWSTR property_name,
                        std::wstring *out_value) {
   out_value->clear();
@@ -197,6 +163,7 @@ HRESULT GetMsiProperty(MSIHANDLE hInstall, LPCWSTR property_name,
 }
 
 bool ParseCustomActionData(const std::wstring &raw_data, ActionParams *params) {
+  *params = ActionParams{};
   size_t pos = 0;
   while (pos < raw_data.size()) {
     size_t sep = raw_data.find(L'|', pos);
@@ -207,10 +174,10 @@ bool ParseCustomActionData(const std::wstring &raw_data, ActionParams *params) {
     if (eq != std::wstring::npos) {
       std::wstring key = token.substr(0, eq);
       std::wstring val = token.substr(eq + 1);
-      if (key == L"INSTALLFOLDER") {
-        params->install_folder = val;
-      } else if (key == L"SERVICENAME" && !val.empty()) {
+      if (key == L"SERVICENAME" && !val.empty()) {
         params->service_name = val;
+      } else if (key == L"MAJORVERSION" && !val.empty()) {
+        params->major_version = val;
       } else if (key == L"IS_UPGRADE") {
         params->is_upgrade = !val.empty() && val != L"0";
       } else if (key == L"IS_INSTALLED") {
@@ -222,168 +189,32 @@ bool ParseCustomActionData(const std::wstring &raw_data, ActionParams *params) {
     }
     pos = sep + 1;
   }
-  return !params->install_folder.empty();
+  return !params->service_name.empty();
 }
 
-void LogCapturedOutput(const std::string &output) {
-  if (output.empty()) {
-    WcaLog(LOGMSG_STANDARD, "dokanctl produced no output.");
-    return;
+HRESULT ExpandEnvString(const std::wstring &input, std::wstring *out_expanded) {
+  out_expanded->clear();
+  DWORD needed = ExpandEnvironmentStringsW(input.c_str(), nullptr, 0);
+  if (needed == 0) {
+    return HRESULT_FROM_WIN32(GetLastError());
   }
-  size_t offset = 0;
-  while (offset < output.size()) {
-    size_t chunk_len = std::min(kMaxLogChunkBytes, output.size() - offset);
-    std::string chunk = output.substr(offset, chunk_len);
-    WcaLog(LOGMSG_STANDARD, "dokanctl output: %s", chunk.c_str());
-    offset += chunk_len;
-  }
-}
-
-void AppendCapturedChunk(const char *chunk, DWORD bytes_read,
-                         std::string *captured) {
-  if (captured->size() < kMaxCapturedOutputBytes) {
-    size_t remaining = kMaxCapturedOutputBytes - captured->size();
-    size_t to_append = std::min(remaining, static_cast<size_t>(bytes_read));
-    captured->append(chunk, to_append);
-  }
-}
-
-void DrainAvailablePipe(HANDLE read_pipe, ULONGLONG deadline_ms,
-                        std::string *captured) {
-  char chunk[512];
-  while (GetTickCount64() < deadline_ms) {
-    DWORD bytes_avail = 0;
-    if (!PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &bytes_avail, nullptr) ||
-        bytes_avail == 0) {
-      return;
-    }
-    DWORD to_read =
-        std::min<DWORD>(bytes_avail, static_cast<DWORD>(sizeof(chunk)));
-    DWORD bytes_read = 0;
-    if (!ReadFile(read_pipe, chunk, to_read, &bytes_read, nullptr) ||
-        bytes_read == 0) {
-      return;
-    }
-    AppendCapturedChunk(chunk, bytes_read, captured);
-  }
-}
-
-HRESULT StartDokanCtlProcess(const std::wstring &install_folder,
-                             const std::wstring &args) {
-  if (install_folder.empty()) {
-    WcaLog(LOGMSG_STANDARD, "INSTALLFOLDER is empty.");
-    return E_INVALIDARG;
-  }
-
-  std::wstring exe_path = BuildDokanCtlPath(install_folder);
-  std::wstring cmd_line = L"\"" + exe_path + L"\" " + args;
-  WcaLog(LOGMSG_STANDARD, "Executing dokanctl: \"%ls\" %ls", exe_path.c_str(),
-         args.c_str());
-
-  SECURITY_ATTRIBUTES sa = {};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-
-  ScopedHandle stdout_read;
-  ScopedHandle stdout_write;
-  if (!CreatePipe(stdout_read.Put(), stdout_write.Put(), &sa, 0)) {
+  std::wstring buffer(needed, L'\0');
+  DWORD written = ExpandEnvironmentStringsW(input.c_str(), &buffer[0], needed);
+  if (written == 0 || written > needed) {
     DWORD err = GetLastError();
-    WcaLog(LOGMSG_STANDARD, "CreatePipe failed (%lu).", err);
-    return HRESULT_FROM_WIN32(err);
+    return HRESULT_FROM_WIN32(err != ERROR_SUCCESS ? err
+                                                   : ERROR_INSUFFICIENT_BUFFER);
   }
-  if (!SetHandleInformation(stdout_read.Get(), HANDLE_FLAG_INHERIT, 0)) {
-    DWORD err = GetLastError();
-    WcaLog(LOGMSG_STANDARD, "SetHandleInformation failed (%lu).", err);
-    return HRESULT_FROM_WIN32(err);
-  }
-
-  STARTUPINFOW si = {};
-  si.cb = sizeof(si);
-  si.hStdOutput = stdout_write.Get();
-  si.hStdError = stdout_write.Get();
-  si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-  si.wShowWindow = SW_HIDE;
-
-  PROCESS_INFORMATION pi = {};
-  std::vector<WCHAR> mutable_cmd(cmd_line.begin(), cmd_line.end());
-  mutable_cmd.push_back(L'\0');
-
-  if (!CreateProcessW(exe_path.c_str(), mutable_cmd.data(), nullptr, nullptr,
-                      TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-    DWORD err = GetLastError();
-    WcaLog(LOGMSG_STANDARD, "CreateProcessW failed (%lu) for \"%ls\".", err,
-           exe_path.c_str());
-    return HRESULT_FROM_WIN32(err);
-  }
-
-  ScopedHandle proc_handle(pi.hProcess);
-  ScopedHandle thread_handle(pi.hThread);
-
-  // Close the write end in the parent so PeekNamedPipe observes pipe closure
-  // once dokanctl exits, while enforcing kDokanCtlTimeoutMs during draining.
-  stdout_write.Reset();
-
-  std::string captured_output;
-  ULONGLONG deadline_ms = GetTickCount64() + kDokanCtlTimeoutMs;
-  bool process_exited = false;
-  DWORD wait_error = ERROR_SUCCESS;
-
-  for (;;) {
-    DrainAvailablePipe(stdout_read.Get(), deadline_ms, &captured_output);
-
-    ULONGLONG now_ms = GetTickCount64();
-    DWORD remaining_ms = (now_ms < deadline_ms)
-                             ? static_cast<DWORD>(std::min<ULONGLONG>(
-                                   deadline_ms - now_ms, kPipePollIntervalMs))
-                             : 0;
-
-    DWORD wait_res = WaitForSingleObject(proc_handle.Get(), remaining_ms);
-    if (wait_res == WAIT_OBJECT_0) {
-      process_exited = true;
-      break;
-    }
-    if (wait_res == WAIT_FAILED) {
-      wait_error = GetLastError();
-      break;
-    }
-    if (GetTickCount64() >= deadline_ms) {
-      break;
-    }
-  }
-
-  if (!process_exited) {
-    if (wait_error != ERROR_SUCCESS) {
-      LogCapturedOutput(captured_output);
-      WcaLog(LOGMSG_STANDARD, "WaitForSingleObject failed (%lu).", wait_error);
-      return HRESULT_FROM_WIN32(wait_error);
-    }
-    WcaLog(LOGMSG_STANDARD, "dokanctl timed out after %lu ms; terminating.",
-           kDokanCtlTimeoutMs);
-    TerminateProcess(proc_handle.Get(), 1);
-    WaitForSingleObject(proc_handle.Get(), kTerminateWaitMs);
-    DrainAvailablePipe(stdout_read.Get(), GetTickCount64() + kPostExitDrainMs,
-                       &captured_output);
-    LogCapturedOutput(captured_output);
-    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-  }
-
-  DrainAvailablePipe(stdout_read.Get(), GetTickCount64() + kPostExitDrainMs,
-                     &captured_output);
-  LogCapturedOutput(captured_output);
-
-  DWORD exit_code = 1;
-  if (!GetExitCodeProcess(proc_handle.Get(), &exit_code)) {
-    DWORD err = GetLastError();
-    WcaLog(LOGMSG_STANDARD, "GetExitCodeProcess failed (%lu).", err);
-    return HRESULT_FROM_WIN32(err);
-  }
-
-  if (exit_code != 0) {
-    WcaLog(LOGMSG_STANDARD, "dokanctl returned non-zero exit code (%lu).",
-           exit_code);
-    return E_FAIL;
-  }
+  buffer.resize(written - 1);
+  *out_expanded = std::move(buffer);
   return S_OK;
+}
+
+LONG SetRegStringValue(HKEY key, LPCWSTR value_name, DWORD reg_type,
+                       const std::wstring &value) {
+  return RegSetValueExW(key, value_name, 0, reg_type,
+                        reinterpret_cast<const BYTE *>(value.c_str()),
+                        static_cast<DWORD>((value.size() + 1) * sizeof(WCHAR)));
 }
 
 bool IsServiceMarkedForDelete(const std::wstring &service_name) {
@@ -403,7 +234,7 @@ bool IsServiceMarkedForDelete(const std::wstring &service_name) {
   return status == ERROR_SUCCESS && type == REG_DWORD && delete_flag == 1;
 }
 
-bool QueryRegistryWideBuffer(HKEY key, LPCWSTR value_name, DWORD expected_type,
+LONG QueryRegistryWideBuffer(HKEY key, LPCWSTR value_name, DWORD expected_type,
                              std::vector<WCHAR> *out_buffer,
                              size_t *out_wchar_count) {
   out_buffer->clear();
@@ -414,8 +245,16 @@ bool QueryRegistryWideBuffer(HKEY key, LPCWSTR value_name, DWORD expected_type,
     DWORD byte_count = 0;
     LONG status =
         RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &byte_count);
-    if (status != ERROR_SUCCESS || type != expected_type || byte_count == 0) {
-      return false;
+    if (status != ERROR_SUCCESS) {
+      return status;
+    }
+    if (type != expected_type) {
+      return ERROR_DATATYPE_MISMATCH;
+    }
+    if (byte_count == 0) {
+      out_buffer->assign(2, L'\0');
+      *out_wchar_count = 0;
+      return ERROR_SUCCESS;
     }
 
     size_t wchar_count = (byte_count + sizeof(WCHAR) - 1) / sizeof(WCHAR);
@@ -427,40 +266,94 @@ bool QueryRegistryWideBuffer(HKEY key, LPCWSTR value_name, DWORD expected_type,
     if (status == ERROR_MORE_DATA) {
       continue;
     }
-    if (status != ERROR_SUCCESS || type != expected_type) {
-      return false;
+    if (status != ERROR_SUCCESS) {
+      return status;
+    }
+    if (type != expected_type) {
+      return ERROR_DATATYPE_MISMATCH;
     }
     *out_wchar_count = (read_bytes + sizeof(WCHAR) - 1) / sizeof(WCHAR);
-    return true;
+    return ERROR_SUCCESS;
   }
-  return false;
+  return ERROR_MORE_DATA;
 }
 
-std::wstring RemoveCommaSeparatedToken(const std::wstring &csv,
-                                       const std::wstring &target_lower,
-                                       bool *removed) {
-  *removed = false;
-  std::wstring updated;
+std::vector<std::wstring> SplitCommaSeparatedTokens(const std::wstring &csv) {
+  std::vector<std::wstring> tokens;
   size_t pos = 0;
   while (pos <= csv.size()) {
     size_t comma = csv.find(L',', pos);
     std::wstring token = (comma == std::wstring::npos)
                              ? csv.substr(pos)
                              : csv.substr(pos, comma - pos);
-    if (ToLowerAscii(token) == target_lower) {
-      *removed = true;
-    } else if (!token.empty()) {
-      if (!updated.empty()) {
-        updated.push_back(L',');
-      }
-      updated += token;
+    if (!token.empty()) {
+      tokens.push_back(std::move(token));
     }
     if (comma == std::wstring::npos) {
       break;
     }
     pos = comma + 1;
   }
-  return updated;
+  return tokens;
+}
+
+std::wstring JoinCommaSeparatedTokens(const std::vector<std::wstring> &tokens) {
+  std::wstring joined;
+  for (const std::wstring &token : tokens) {
+    if (!joined.empty()) {
+      joined.push_back(L',');
+    }
+    joined += token;
+  }
+  return joined;
+}
+
+std::wstring AddCommaSeparatedToken(const std::wstring &csv,
+                                    const std::wstring &token_value,
+                                    bool *added) {
+  *added = false;
+  std::wstring target_lower = ToLowerAscii(token_value);
+  std::vector<std::wstring> tokens = SplitCommaSeparatedTokens(csv);
+  for (const std::wstring &token : tokens) {
+    if (ToLowerAscii(token) == target_lower) {
+      return csv;
+    }
+  }
+  tokens.push_back(token_value);
+  *added = true;
+  return JoinCommaSeparatedTokens(tokens);
+}
+
+std::wstring RemoveCommaSeparatedToken(const std::wstring &csv,
+                                       const std::wstring &token_value,
+                                       bool *removed) {
+  *removed = false;
+  std::wstring target_lower = ToLowerAscii(token_value);
+  std::vector<std::wstring> kept;
+  for (std::wstring &token : SplitCommaSeparatedTokens(csv)) {
+    if (ToLowerAscii(token) == target_lower) {
+      *removed = true;
+    } else {
+      kept.push_back(std::move(token));
+    }
+  }
+  return JoinCommaSeparatedTokens(kept);
+}
+
+std::wstring BuildDriverBinaryPath(const std::wstring &lower_service_name) {
+  return L"%SystemRoot%\\System32\\drivers\\" + lower_service_name + L".sys";
+}
+
+HRESULT StartDriverService(SC_HANDLE svc, const std::wstring &service_name) {
+  if (!StartServiceW(svc, 0, nullptr)) {
+    DWORD err = GetLastError();
+    if (err != ERROR_SERVICE_ALREADY_RUNNING) {
+      WcaLog(LOGMSG_STANDARD, "StartServiceW(%ls) failed (%lu).",
+             service_name.c_str(), err);
+      return HRESULT_FROM_WIN32(err);
+    }
+  }
+  return S_OK;
 }
 
 bool IsDriverFilePendingRename(const std::wstring &service_name) {
@@ -475,8 +368,10 @@ bool IsDriverFilePendingRename(const std::wstring &service_name) {
 
   std::vector<WCHAR> buffer;
   size_t wchar_count = 0;
-  if (!QueryRegistryWideBuffer(key.Get(), L"PendingFileRenameOperations",
-                               REG_MULTI_SZ, &buffer, &wchar_count)) {
+  if (QueryRegistryWideBuffer(key.Get(), L"PendingFileRenameOperations",
+                              REG_MULTI_SZ, &buffer,
+                              &wchar_count) != ERROR_SUCCESS ||
+      wchar_count == 0) {
     return false;
   }
 
@@ -539,16 +434,22 @@ void EnsureDriverEventLog(const std::wstring &lower_service_name) {
     return;
   }
 
-  std::wstring sys_path =
-      L"%SystemRoot%\\System32\\drivers\\" + lower_service_name + L".sys";
-  RegSetValueExW(key.Get(), L"EventMessageFile", 0, REG_EXPAND_SZ,
-                 reinterpret_cast<const BYTE *>(sys_path.c_str()),
-                 static_cast<DWORD>((sys_path.size() + 1) * sizeof(WCHAR)));
+  std::wstring sys_path = BuildDriverBinaryPath(lower_service_name);
+  status = SetRegStringValue(key.Get(), L"EventMessageFile", REG_EXPAND_SZ,
+                             sys_path);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Warning: failed to write EventMessageFile (%ld).",
+           status);
+  }
 
   DWORD types_supported = 0x7;
-  RegSetValueExW(key.Get(), L"TypesSupported", 0, REG_DWORD,
-                 reinterpret_cast<const BYTE *>(&types_supported),
-                 sizeof(types_supported));
+  status = RegSetValueExW(key.Get(), L"TypesSupported", 0, REG_DWORD,
+                          reinterpret_cast<const BYTE *>(&types_supported),
+                          sizeof(types_supported));
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Warning: failed to write TypesSupported (%ld).",
+           status);
+  }
 }
 
 void RemoveDriverEventLog(const std::wstring &lower_service_name) {
@@ -561,6 +462,86 @@ void RemoveDriverEventLog(const std::wstring &lower_service_name) {
     return;
   }
   RegDeleteKeyExW(key.Get(), lower_service_name.c_str(), KEY_WOW64_64KEY, 0);
+}
+
+HRESULT EnsureNetworkProviderRegistration(const std::wstring &service_name,
+                                          const std::wstring &major_version) {
+  std::wstring np_key_path = L"SYSTEM\\CurrentControlSet\\Services\\" +
+                             service_name + L"\\NetworkProvider";
+  ScopedRegKey np_key;
+  LONG status =
+      RegCreateKeyExW(HKEY_LOCAL_MACHINE, np_key_path.c_str(), 0, nullptr,
+                      REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                      nullptr, np_key.Put(), nullptr);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Failed to create %ls (%ld).", np_key_path.c_str(),
+           status);
+    return HRESULT_FROM_WIN32(status);
+  }
+
+  std::wstring device_name = L"\\Device\\DokanRedirector" + major_version;
+  std::wstring provider_path =
+      L"%SystemRoot%\\System32\\dokannp" + major_version + L".dll";
+
+  status = SetRegStringValue(np_key.Get(), L"DeviceName", REG_SZ, device_name);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Failed to set NetworkProvider\\DeviceName (%ld).",
+           status);
+    return HRESULT_FROM_WIN32(status);
+  }
+  status = SetRegStringValue(np_key.Get(), L"Name", REG_SZ, service_name);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Failed to set NetworkProvider\\Name (%ld).",
+           status);
+    return HRESULT_FROM_WIN32(status);
+  }
+  status = SetRegStringValue(np_key.Get(), L"ProviderPath", REG_EXPAND_SZ,
+                             provider_path);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD,
+           "Failed to set NetworkProvider\\ProviderPath (%ld).", status);
+    return HRESULT_FROM_WIN32(status);
+  }
+
+  ScopedRegKey order_key;
+  status = RegOpenKeyExW(
+      HKEY_LOCAL_MACHINE,
+      L"SYSTEM\\CurrentControlSet\\Control\\NetworkProvider\\Order", 0,
+      KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, order_key.Put());
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Failed to open NetworkProvider\\Order (%ld).",
+           status);
+    return HRESULT_FROM_WIN32(status);
+  }
+
+  std::vector<WCHAR> buffer;
+  size_t wchar_count = 0;
+  status = QueryRegistryWideBuffer(order_key.Get(), L"ProviderOrder", REG_SZ,
+                                   &buffer, &wchar_count);
+  std::wstring current_order;
+  if (status == ERROR_SUCCESS && wchar_count > 0) {
+    current_order = std::wstring(buffer.data());
+  } else if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) {
+    WcaLog(LOGMSG_STANDARD, "Failed to query ProviderOrder (%ld).", status);
+    return HRESULT_FROM_WIN32(status);
+  }
+
+  bool added = false;
+  std::wstring updated_order =
+      AddCommaSeparatedToken(current_order, service_name, &added);
+  if (!added) {
+    return S_OK;
+  }
+
+  status = SetRegStringValue(order_key.Get(), L"ProviderOrder", REG_SZ,
+                             updated_order);
+  if (status != ERROR_SUCCESS) {
+    WcaLog(LOGMSG_STANDARD, "Failed to update ProviderOrder (%ld).", status);
+    return HRESULT_FROM_WIN32(status);
+  }
+  WcaLog(LOGMSG_STANDARD, "Registered %ls in NetworkProvider\\Order.",
+         service_name.c_str());
+  return S_OK;
 }
 
 void RemoveNetworkProviderRegistration(const std::wstring &service_name) {
@@ -598,22 +579,21 @@ void RemoveNetworkProviderRegistration(const std::wstring &service_name) {
 
   std::vector<WCHAR> buffer;
   size_t wchar_count = 0;
-  if (!QueryRegistryWideBuffer(order_key.Get(), L"ProviderOrder", REG_SZ,
-                               &buffer, &wchar_count)) {
+  if (QueryRegistryWideBuffer(order_key.Get(), L"ProviderOrder", REG_SZ,
+                              &buffer, &wchar_count) != ERROR_SUCCESS ||
+      wchar_count == 0) {
     return;
   }
 
   bool removed = false;
-  std::wstring updated = RemoveCommaSeparatedToken(
-      std::wstring(buffer.data()), ToLowerAscii(service_name), &removed);
+  std::wstring updated = RemoveCommaSeparatedToken(std::wstring(buffer.data()),
+                                                   service_name, &removed);
   if (!removed) {
     return;
   }
 
   LONG set_status =
-      RegSetValueExW(order_key.Get(), L"ProviderOrder", 0, REG_SZ,
-                     reinterpret_cast<const BYTE *>(updated.c_str()),
-                     static_cast<DWORD>((updated.size() + 1) * sizeof(WCHAR)));
+      SetRegStringValue(order_key.Get(), L"ProviderOrder", REG_SZ, updated);
   if (set_status != ERROR_SUCCESS) {
     WcaLog(LOGMSG_STANDARD,
            "RemoveNetworkProviderRegistration: failed to update "
@@ -622,14 +602,60 @@ void RemoveNetworkProviderRegistration(const std::wstring &service_name) {
   }
 }
 
-// Keep service type, start type, error control, and binary path aligned with
-// DokanServiceInstall in dokan/mount.c and DOKAN_DRIVER_FULL_PATH in
-// dokan_control/dokanctl.c.
+HRESULT InstallAndStartDriverService(const std::wstring &service_name) {
+  std::wstring lower_name = ToLowerAscii(service_name);
+  std::wstring driver_path = BuildDriverBinaryPath(lower_name);
+
+  std::wstring expanded_path;
+  HRESULT hr = ExpandEnvString(driver_path, &expanded_path);
+  if (FAILED(hr)) {
+    WcaLog(LOGMSG_STANDARD, "Failed to expand driver path \"%ls\" (0x%08lx).",
+           driver_path.c_str(), hr);
+    return hr;
+  }
+  if (GetFileAttributesW(expanded_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    WcaLog(LOGMSG_STANDARD, "Driver file \"%ls\" is missing (%lu).",
+           expanded_path.c_str(), err);
+    return HRESULT_FROM_WIN32(err != ERROR_SUCCESS ? err
+                                                   : ERROR_FILE_NOT_FOUND);
+  }
+
+  ScopedScHandle scm(OpenSCManagerW(
+      nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT));
+  if (!scm.IsValid()) {
+    DWORD err = GetLastError();
+    WcaLog(LOGMSG_STANDARD, "OpenSCManagerW failed (%lu).", err);
+    return HRESULT_FROM_WIN32(err);
+  }
+
+  ScopedScHandle svc(
+      CreateServiceW(scm.Get(), service_name.c_str(), service_name.c_str(),
+                     SERVICE_START | SERVICE_QUERY_STATUS, kDriverServiceType,
+                     kDriverStartType, kDriverErrorControl, driver_path.c_str(),
+                     nullptr, nullptr, nullptr, nullptr, nullptr));
+  if (!svc.IsValid()) {
+    DWORD err = GetLastError();
+    WcaLog(LOGMSG_STANDARD, "CreateServiceW(%ls) failed (%lu).",
+           service_name.c_str(), err);
+    return HRESULT_FROM_WIN32(err);
+  }
+
+  EnsureDriverEventLog(lower_name);
+
+  hr = StartDriverService(svc.Get(), service_name);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  WcaLog(LOGMSG_STANDARD, "Installed and started driver service %ls.",
+         service_name.c_str());
+  return S_OK;
+}
+
 HRESULT RepairExistingDriverService(const std::wstring &service_name,
                                     DWORD current_state) {
   std::wstring lower_name = ToLowerAscii(service_name);
-  std::wstring driver_path =
-      L"%SystemRoot%\\system32\\drivers\\" + lower_name + L".sys";
+  std::wstring driver_path = BuildDriverBinaryPath(lower_name);
 
   ScopedScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
   if (!scm.IsValid()) {
@@ -648,10 +674,10 @@ HRESULT RepairExistingDriverService(const std::wstring &service_name,
     return HRESULT_FROM_WIN32(err);
   }
 
-  if (!ChangeServiceConfigW(svc.Get(), SERVICE_FILE_SYSTEM_DRIVER,
-                            SERVICE_AUTO_START, SERVICE_ERROR_IGNORE,
-                            driver_path.c_str(), nullptr, nullptr, nullptr,
-                            nullptr, nullptr, service_name.c_str())) {
+  if (!ChangeServiceConfigW(svc.Get(), kDriverServiceType, kDriverStartType,
+                            kDriverErrorControl, driver_path.c_str(), nullptr,
+                            nullptr, nullptr, nullptr, nullptr,
+                            service_name.c_str())) {
     DWORD err = GetLastError();
     WcaLog(LOGMSG_STANDARD, "ChangeServiceConfigW(%ls) failed (%lu).",
            service_name.c_str(), err);
@@ -662,13 +688,9 @@ HRESULT RepairExistingDriverService(const std::wstring &service_name,
 
   bool pending_rename = IsDriverFilePendingRename(service_name);
   if (current_state == SERVICE_STOPPED && !pending_rename) {
-    if (!StartServiceW(svc.Get(), 0, nullptr)) {
-      DWORD err = GetLastError();
-      if (err != ERROR_SERVICE_ALREADY_RUNNING) {
-        WcaLog(LOGMSG_STANDARD, "StartServiceW(%ls) failed (%lu).",
-               service_name.c_str(), err);
-        return HRESULT_FROM_WIN32(err);
-      }
+    HRESULT hr = StartDriverService(svc.Get(), service_name);
+    if (FAILED(hr)) {
+      return hr;
     }
     WcaLog(LOGMSG_STANDARD, "Started existing driver service %ls.",
            service_name.c_str());
@@ -682,45 +704,72 @@ HRESULT RepairExistingDriverService(const std::wstring &service_name,
   return S_OK;
 }
 
-void TryDirectServiceCleanup(const std::wstring &service_name) {
-  RemoveDriverEventLog(ToLowerAscii(service_name));
-  RemoveNetworkProviderRegistration(service_name);
+void WaitBrieflyForServiceStop(SC_HANDLE svc) {
+  ULONGLONG deadline_ms = GetTickCount64() + kStopWaitTimeoutMs;
+  while (GetTickCount64() < deadline_ms) {
+    SERVICE_STATUS status = {};
+    if (!QueryServiceStatus(svc, &status) ||
+        status.dwCurrentState == SERVICE_STOPPED) {
+      return;
+    }
+    Sleep(kStopPollIntervalMs);
+  }
+}
+
+HRESULT StopAndDeleteDriverService(const std::wstring &service_name) {
   ScopedScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
   if (!scm.IsValid()) {
-    WcaLog(LOGMSG_STANDARD,
-           "TryDirectServiceCleanup: OpenSCManagerW failed (%lu).",
-           GetLastError());
-    return;
+    DWORD err = GetLastError();
+    WcaLog(LOGMSG_STANDARD, "StopAndDeleteDriverService: OpenSCManagerW (%lu).",
+           err);
+    return HRESULT_FROM_WIN32(err);
   }
+
   ScopedScHandle svc(
       OpenServiceW(scm.Get(), service_name.c_str(),
                    SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE));
   if (!svc.IsValid()) {
     DWORD err = GetLastError();
-    if (err != ERROR_SERVICE_DOES_NOT_EXIST) {
-      WcaLog(LOGMSG_STANDARD,
-             "TryDirectServiceCleanup: OpenServiceW(%ls) failed (%lu).",
-             service_name.c_str(), err);
+    if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
+      return S_OK;
     }
-    return;
+    WcaLog(LOGMSG_STANDARD,
+           "StopAndDeleteDriverService: OpenServiceW(%ls) failed (%lu).",
+           service_name.c_str(), err);
+    return HRESULT_FROM_WIN32(err);
   }
+
   SERVICE_STATUS status = {};
-  if (!ControlService(svc.Get(), SERVICE_CONTROL_STOP, &status)) {
-    DWORD err = GetLastError();
-    if (err != ERROR_SERVICE_NOT_ACTIVE) {
-      WcaLog(LOGMSG_STANDARD,
-             "TryDirectServiceCleanup: ControlService(%ls, STOP) failed (%lu).",
-             service_name.c_str(), err);
+  if (QueryServiceStatus(svc.Get(), &status)) {
+    if (status.dwCurrentState == SERVICE_STOP_PENDING) {
+      WaitBrieflyForServiceStop(svc.Get());
+    } else if (status.dwCurrentState != SERVICE_STOPPED) {
+      if (ControlService(svc.Get(), SERVICE_CONTROL_STOP, &status)) {
+        if (status.dwCurrentState != SERVICE_STOPPED) {
+          WaitBrieflyForServiceStop(svc.Get());
+        }
+      } else {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_NOT_ACTIVE) {
+          WcaLog(LOGMSG_STANDARD,
+                 "StopAndDeleteDriverService: ControlService(%ls, STOP) (%lu).",
+                 service_name.c_str(), err);
+        }
+      }
     }
   }
+
   if (!DeleteService(svc.Get())) {
     DWORD err = GetLastError();
-    if (err != ERROR_SERVICE_MARKED_FOR_DELETE) {
+    if (err != ERROR_SERVICE_MARKED_FOR_DELETE &&
+        err != ERROR_SERVICE_DOES_NOT_EXIST) {
       WcaLog(LOGMSG_STANDARD,
-             "TryDirectServiceCleanup: DeleteService(%ls) failed (%lu).",
+             "StopAndDeleteDriverService: DeleteService(%ls) failed (%lu).",
              service_name.c_str(), err);
+      return HRESULT_FROM_WIN32(err);
     }
   }
+  return S_OK;
 }
 
 }  // namespace
@@ -737,7 +786,11 @@ UINT __stdcall ExecuteInstall(MSIHANDLE hInstall) {
     ActionParams params;
     if (!ParseCustomActionData(raw_data, &params)) {
       hr = E_INVALIDARG;
-      ExitOnFailure(hr, "CustomActionData is missing INSTALLFOLDER");
+      ExitOnFailure(hr, "CustomActionData is missing SERVICENAME");
+    }
+    if (params.major_version.empty()) {
+      hr = E_INVALIDARG;
+      ExitOnFailure(hr, "CustomActionData is missing MAJORVERSION");
     }
 
     if (IsServiceMarkedForDelete(params.service_name)) {
@@ -755,8 +808,8 @@ UINT __stdcall ExecuteInstall(MSIHANDLE hInstall) {
     ExitOnFailure(hr, "Failed to query driver service state");
 
     if (!service_exists) {
-      hr = StartDokanCtlProcess(params.install_folder, L"/i a");
-      ExitOnFailure(hr, "dokanctl /i a failed");
+      hr = InstallAndStartDriverService(params.service_name);
+      ExitOnFailure(hr, "Failed to install and start driver service");
     } else {
       WcaLog(
           LOGMSG_STANDARD,
@@ -766,10 +819,11 @@ UINT __stdcall ExecuteInstall(MSIHANDLE hInstall) {
           params.is_installed ? 1 : 0);
       hr = RepairExistingDriverService(params.service_name, service_state);
       ExitOnFailure(hr, "Failed to reconcile existing driver service");
-
-      hr = StartDokanCtlProcess(params.install_folder, L"/i n");
-      ExitOnFailure(hr, "dokanctl /i n failed");
     }
+
+    hr = EnsureNetworkProviderRegistration(params.service_name,
+                                           params.major_version);
+    ExitOnFailure(hr, "Failed to register network provider");
   }
 
   WcaLog(LOGMSG_STANDARD, "ExecuteInstall completed successfully.");
@@ -789,15 +843,16 @@ UINT __stdcall ExecuteInstallRollback(MSIHANDLE hInstall) {
   if (SUCCEEDED(GetMsiProperty(hInstall, L"CustomActionData", &raw_data))) {
     ActionParams params;
     if (ParseCustomActionData(raw_data, &params)) {
-      std::wstring exe_path = BuildDokanCtlPath(params.install_folder);
-      if (GetFileAttributesW(exe_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        HRESULT rb_hr = StartDokanCtlProcess(params.install_folder, L"/r a");
+      RemoveDriverEventLog(ToLowerAscii(params.service_name));
+      RemoveNetworkProviderRegistration(params.service_name);
+      if (!IsServiceMarkedForDelete(params.service_name)) {
+        HRESULT rb_hr = StopAndDeleteDriverService(params.service_name);
         if (FAILED(rb_hr)) {
           WcaLog(LOGMSG_STANDARD,
-                 "Rollback dokanctl /r a returned 0x%08lx (ignored).", rb_hr);
+                 "Rollback StopAndDeleteDriverService returned 0x%08lx "
+                 "(ignored).",
+                 rb_hr);
         }
-      } else {
-        TryDirectServiceCleanup(params.service_name);
       }
     }
   }
@@ -817,36 +872,20 @@ UINT __stdcall ExecuteUninstall(MSIHANDLE hInstall) {
     ActionParams params;
     if (!ParseCustomActionData(raw_data, &params)) {
       hr = E_INVALIDARG;
-      ExitOnFailure(hr, "CustomActionData is missing INSTALLFOLDER");
+      ExitOnFailure(hr, "CustomActionData is missing SERVICENAME");
     }
 
-    bool already_marked_for_delete =
-        IsServiceMarkedForDelete(params.service_name);
-    if (already_marked_for_delete) {
+    RemoveDriverEventLog(ToLowerAscii(params.service_name));
+    RemoveNetworkProviderRegistration(params.service_name);
+
+    if (IsServiceMarkedForDelete(params.service_name)) {
       WcaLog(LOGMSG_STANDARD,
-             "Service %ls is already marked for deletion; cleaning network "
-             "provider and event log without re-deleting the service.",
+             "Service %ls is already marked for deletion; cleaned event log "
+             "and network provider without re-deleting the service.",
              params.service_name.c_str());
-      RemoveDriverEventLog(ToLowerAscii(params.service_name));
-    }
-
-    std::wstring exe_path = BuildDokanCtlPath(params.install_folder);
-    if (GetFileAttributesW(exe_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-      LPCWSTR uninstall_args = already_marked_for_delete ? L"/r n" : L"/r a";
-      hr = StartDokanCtlProcess(params.install_folder, uninstall_args);
-      ExitOnFailure(hr, "dokanctl uninstall failed");
-    } else if (!already_marked_for_delete) {
-      WcaLog(LOGMSG_STANDARD,
-             "dokanctl.exe not found at \"%ls\"; falling back to direct "
-             "service and network provider cleanup.",
-             exe_path.c_str());
-      TryDirectServiceCleanup(params.service_name);
     } else {
-      WcaLog(LOGMSG_STANDARD,
-             "dokanctl.exe not found at \"%ls\"; cleaning network provider "
-             "registration directly.",
-             exe_path.c_str());
-      RemoveNetworkProviderRegistration(params.service_name);
+      hr = StopAndDeleteDriverService(params.service_name);
+      ExitOnFailure(hr, "Failed to stop and delete driver service");
     }
   }
 
@@ -872,10 +911,10 @@ UINT __stdcall CheckFourthFieldDowngrade(MSIHANDLE hInstall) {
   DWORD package_ver[4] = {};
   if (ParseFourPartVersion(installed_str, installed_ver) &&
       ParseFourPartVersion(package_str, package_ver) &&
-      IsVersionGreater(installed_ver, package_ver)) {
+      !IsVersionGreater(package_ver, installed_ver)) {
     WcaLog(LOGMSG_STANDARD,
-           "CheckFourthFieldDowngrade: installed version %ls is newer than "
-           "package version %ls; blocking downgrade.",
+           "CheckFourthFieldDowngrade: installed version %ls is the same as or "
+           "newer than package version %ls; blocking install.",
            installed_str.c_str(), package_str.c_str());
     MsiSetPropertyW(hInstall, L"DOKANFOURTHFIELDDOWNGRADE", L"1");
   }

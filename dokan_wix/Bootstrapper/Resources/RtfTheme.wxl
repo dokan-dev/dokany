@@ -19,6 +19,7 @@
   <String Id="OptionsHeader" Value="Setup Options" />
   <String Id="OptionsLocationLabel" Value="Install location:" />
   <String Id="OptionsBrowseButton" Value="&amp;Browse" />
+  <String Id="OptionsDevFilesCheckbox" Value="Install &amp;development files (headers, libraries, CMake, PDBs, samples)" />
   <String Id="OptionsOkButton" Value="&amp;OK" />
   <String Id="OptionsCancelButton" Value="&amp;Cancel" />
   <String Id="ProgressHeader" Value="Setup Progress" />

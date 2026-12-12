@@ -7,10 +7,12 @@
     <Name>DokanMSI_x64</Name>
     <!-- ICE61 warns on AllowSameVersionUpgrades="yes", which is required so
          4th-field revision bumps (e.g. 3.0.0.1000 -> 3.0.0.2001) upgrade in place.
-         4th-field downgrades (e.g. 3.0.0.2001 -> 3.0.0.1000) are blocked by
+         Equal or lower 4th-field versions across distinct ProductCodes (e.g.
+         rebuilt 3.0.0.1000 or 3.0.0.2001 -> 3.0.0.1000) are blocked by
          CheckFourthFieldDowngrade in WiXCA. -->
     <SuppressIces>ICE61</SuppressIces>
     <DokanCmakeArchs>x64;x86</DokanCmakeArchs>
+    <DokanWiXCAPlatform>x64</DokanWiXCAPlatform>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <OutputPath>bin\$(Platform)\$(Configuration)\</OutputPath>
@@ -34,6 +36,7 @@
     <ProjectReference Include="WiXCA\WiXCA.vcxproj">
       <Name>WiXCA</Name>
       <Project>{457a77f5-a390-4dcb-82e1-391c45b42c6d}</Project>
+      <SetPlatform>Platform=x64</SetPlatform>
       <Private>True</Private>
       <DoNotHarvest>True</DoNotHarvest>
       <RefProjectOutputGroups>Binaries;Content;Satellites</RefProjectOutputGroups>
@@ -41,6 +44,7 @@
     </ProjectReference>
   </ItemGroup>
   <Import Project="DokanCmakeConfig.targets" />
+  <Import Project="DokanWiXCA.targets" />
   <Target Name="PostBuild" AfterTargets="PostBuildEvent" Condition="'$(SIGNTOOL)' != '' and '$(SHA2_CERTTHUMBPRINT)' != '' and '$(Configuration)' == 'Release'">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\scripts\sign.ps1&quot; -Sha2Only -Files &quot;$(TargetDir)$(TargetFileName)&quot;" />
   </Target>

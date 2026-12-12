@@ -17,6 +17,10 @@ deployment tools can detect, bundle, upgrade, and reference-count Dokan 3.x.
   DLL, environment variable, and MSI GUID namespaces (`dokan3.sys`, `Dokan3`,
   `dokan3.dll`, `dokannp3.dll`, `dokanfuse3.dll`, `DokanLibrary3`) and installs
   side by side with Dokan 2.x without interference.
+- **Offline driver copy:** `%DokanLibrary3%\driver\` retains the signed
+  `dokan3.sys`, `dokan3.cat`, and `dokan.inf` files for enterprise/WinPE or
+  manual deployment, while the MSI deploys `System32\drivers\dokan3.sys`
+  directly and registers the `Dokan3` service and network provider in-process.
 
 ## Stable Identifiers (Dokan 3.x)
 
@@ -41,7 +45,8 @@ deployment tools can detect, bundle, upgrade, and reference-count Dokan 3.x.
 
 Use Windows Installer `UpgradeCode` discovery (`util:ProductSearch` in WiX Burn
 or `<Upgrade>` / `MsiEnumRelatedProducts` in an MSI) to query the installed
-version without hardcoding per-release `ProductCode` GUIDs:
+version without hardcoding per-release `ProductCode` GUIDs (WiX v5
+auto-generates a fresh `ProductCode` on every MSI build):
 
 <!-- markdownlint-disable MD013 -->
 
@@ -144,7 +149,8 @@ Minimal WiX v5 Burn chain example:
 - **Silent bundle install (`DokanSetup.exe`):**
   `DokanSetup.exe /quiet /norestart /log dokan_install.log`
   (pass `DevFilesCheckbox=0` to omit development files, or `InstallFolder=...`
-  to customize the install directory).
+  to customize the install directory; both options are also available in the
+  interactive **Options** dialog).
 - **Repair:**
   `DokanSetup.exe /repair /quiet /norestart` or
   `msiexec /i Dokan_x64.msi REINSTALL=ALL REINSTALLMODE=omus /qn /norestart`
@@ -155,16 +161,16 @@ Minimal WiX v5 Burn chain example:
 - **In-place `3.x` minor/patch upgrades:**
   Running a newer `3.x` `DokanSetup.exe` or `Dokan_x64.msi` / `Dokan_ARM64.msi`
   directly over an existing `3.x` installation performs an atomic MSI
-  `MajorUpgrade` (`Schedule="afterInstallExecute"`). In-place upgrades require
-  an increasing 4-part version; installing an equal or lower 4-part version is
-  not supported (lower versions, such as a `3.0.0.1000` release over a
-  `3.0.0.2xxx` CI snapshot, are blocked until the newer build is uninstalled).
-  When `dokan3.sys` is loaded before the upgrade, Windows Installer updates the
-  on-disk driver files, preserves the `Dokan3` service and `ProviderOrder`, and
-  exits with code `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`) so the new driver
-  loads on a single reboot. When `dokan3.sys` is stopped and neither
-  `dokan3.sys` nor `dokannp3.dll` is held open by another process (such as
-  Explorer/WNet), replacement completes with exit code `0` and no reboot.
+  `MajorUpgrade` (`Schedule="afterInstallInitialize"`). In-place upgrades
+  require an increasing 4-part version; installing an equal or lower 4-part
+  version (including a rebuilt MSI with a different auto-generated
+  `ProductCode` at the same 4-part version) is blocked until the existing build
+  is uninstalled. When `dokan3.sys` is loaded before the upgrade, Windows
+  Installer updates the on-disk driver files, preserves the `Dokan3` service and
+  `ProviderOrder`, and exits with code `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`)
+  so the new driver loads on a single reboot. When `dokan3.sys` is stopped and
+  neither `dokan3.sys` nor `dokannp3.dll` is held open by another process (such
+  as Explorer/WNet), replacement completes with exit code `0` and no reboot.
 - **Common exit codes:**
   - `0` (`ERROR_SUCCESS`) — completed without reboot.
   - `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`) — completed; reboot required to

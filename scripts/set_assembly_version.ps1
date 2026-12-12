@@ -5,7 +5,7 @@
 .DESCRIPTION
     Reads the first 4-part version (Major.Minor.Build.Revision) from the top 10
     lines of CHANGELOG.md and updates:
-      - dokan_wix/version.xml  (ProductCode* GUIDs, MajorVersion, BaseVersion, BuildVersion)
+      - dokan_wix/version.xml  (MajorVersion, BaseVersion, BuildVersion)
       - Resource scripts       (FILEVERSION, PRODUCTVERSION, FileVersion, ProductVersion)
       - Dokan.props            (DOKANAPIVersion, DOKANVersion)
       - dokan/dokan.h          (DOKAN_VERSION, DOKAN_MAJOR_API_VERSION)
@@ -27,8 +27,7 @@
 param(
     [string]$ChangelogPath = '',
     [string]$VersionXmlPath = '',
-    [string]$RepoRoot = '',
-    [DateTime]$Timestamp = [DateTime]::Now
+    [string]$RepoRoot = ''
 )
 
 Set-StrictMode -Version 2
@@ -98,9 +97,7 @@ function Update-VersionXml {
         [Parameter(Mandatory = $true)]
         [string]$Path,
         [Parameter(Mandatory = $true)]
-        [version]$ProductVersion,
-        [Parameter(Mandatory = $true)]
-        [DateTime]$Now
+        [version]$ProductVersion
     )
 
     $resolvedPath = Resolve-ExistingPath -Path $Path -PathType Leaf -Description 'Version XML file'
@@ -113,30 +110,21 @@ function Update-VersionXml {
         $lines = @($lines[0..($lines.Length - 2)])
     }
 
-    # ProductCode GUID layout: {XXXXXXXX-XXXX-MMmm-BBBB-yyMMddHHmmss}
-    # Preserves each architecture's 8-4 prefix and stamps hex Major/Minor/Build + local-time yyMMddHHmmss digits.
-    $dateDigits = $Now.ToString('yyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
-    $guidSuffix = '{0:X2}{1:X2}-{2:X4}-{3}' -f $ProductVersion.Major, $ProductVersion.Minor, $ProductVersion.Build, $dateDigits
     $baseVersion = "$($ProductVersion.Major).$($ProductVersion.Minor).$($ProductVersion.Build)"
     $buildPadded = $ProductVersion.Revision.ToString('0000', [System.Globalization.CultureInfo]::InvariantCulture)
 
     $ignoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    $productCodeRx = [regex]::new('^(\s*<\?define\s+ProductCode(?:X86|X64|ARM64)="\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-)[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(\}"\s*\?>\s*)$', $ignoreCase)
     $majorRx = [regex]::new('^(\s*<\?define\s+MajorVersion=")[^"]*("\s*\?>\s*)$', $ignoreCase)
     $baseRx = [regex]::new('^(\s*<\?define\s+BaseVersion=")[^"]*("\s*\?>\s*)$', $ignoreCase)
     $buildRx = [regex]::new('^(\s*<\?define\s+BuildVersion=")[^"]*("\s*\?>\s*)$', $ignoreCase)
 
-    $productCodeCount = 0
     $sawMajor = $false
     $sawBase = $false
     $sawBuild = $false
 
     for ($i = 0; $i -lt $lines.Length; $i++) {
         $line = $lines[$i]
-        if ($productCodeRx.IsMatch($line)) {
-            $lines[$i] = $productCodeRx.Replace($line, ('${1}' + $guidSuffix + '${2}'), 1)
-            $productCodeCount++
-        } elseif ($majorRx.IsMatch($line)) {
+        if ($majorRx.IsMatch($line)) {
             $lines[$i] = $majorRx.Replace($line, ('${1}' + $ProductVersion.Major + '${2}'), 1)
             $sawMajor = $true
         } elseif ($baseRx.IsMatch($line)) {
@@ -148,8 +136,8 @@ function Update-VersionXml {
         }
     }
 
-    if ($productCodeCount -eq 0 -or -not $sawMajor -or -not $sawBase -or -not $sawBuild) {
-        throw "Version XML '$resolvedPath' is missing required defines (ProductCode*=$productCodeCount, MajorVersion=$sawMajor, BaseVersion=$sawBase, BuildVersion=$sawBuild)."
+    if (-not $sawMajor -or -not $sawBase -or -not $sawBuild) {
+        throw "Version XML '$resolvedPath' is missing required defines (MajorVersion=$sawMajor, BaseVersion=$sawBase, BuildVersion=$sawBuild)."
     }
 
     $output = ($lines -join $newline) + $(if ($hasTrailingNewline) { $newline } else { '' })
@@ -214,7 +202,7 @@ $baseVersion = "$($productVersion.Major).$($productVersion.Minor).$($productVers
 $dokanVersionInt = "$($productVersion.Major)$($productVersion.Minor)$($productVersion.Build)"
 $dokanMajorMacro = "#define DOKAN_MAJOR_API_VERSION L`"$($productVersion.Major)`""
 
-Update-VersionXml -Path $effectiveVersionXml -ProductVersion $productVersion -Now $Timestamp
+Update-VersionXml -Path $effectiveVersionXml -ProductVersion $productVersion
 
 foreach ($relRc in $script:ResourceFiles) {
     $rcPath = Join-Path $resolvedRepoRoot $relRc
