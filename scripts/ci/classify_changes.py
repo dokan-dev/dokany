@@ -33,6 +33,7 @@ SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
     '.github/workflows/fstest-ntfs.yml',
     '.github/workflows/codeql.yml',
     '.github/workflows/codeql-driver.yml',
+    '.github/workflows/benchmark.yml',
 })
 
 # Additional exact paths ignored only by build-and-test.yml (--mode code).
@@ -145,6 +146,7 @@ def _is_shared_non_code(path: str) -> bool:
       or p.startswith('tests/ifstest/')
       or p.startswith('tests/driver_test/')
       or p.startswith('tests/sys_core/')
+      or p.startswith('tests/bench/')
   ) and lower.endswith('.md'):
     return True
   return p in SHARED_NON_CODE_FILES
@@ -168,6 +170,7 @@ def _is_sonar_ignored(path: str) -> bool:
       or p.startswith('tests/ifstest/')
       or p.startswith('tests/driver_test/')
       or p.startswith('tests/sys_core/')
+      or p.startswith('tests/bench/')
       or p.startswith('sys/tools/')
       or p.startswith('scripts/ci/')
       or p.startswith('.github/actions/setup-qemu-kvm/')

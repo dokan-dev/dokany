@@ -27,6 +27,9 @@ separate SARIF categories in
 [`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), while
 SonarCloud (`Debug|x64`) runs in
 [`.github/workflows/sonarcloud.yml`](../../.github/workflows/sonarcloud.yml).
+On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
+[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)
+(`workflow_dispatch`).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -62,7 +65,7 @@ SonarCloud (`Debug|x64`) runs in
 
 | Job | Runner | What it does |
 | :--- | :--- | :--- |
-| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, runs [`sys/tools/ci_hygiene_check.py`](../../sys/tools/ci_hygiene_check.py) (Layer 1 `sys/core/` header/token/wide-literal firewall, `sys/public.h` self-containment, pure ASCII/no-BOM/LF, default `DOKAN_ENABLE_*`/`DOKAN_TREAT_WARNING_AS_ERROR` toggles, and `sys/sys.vcxproj*` manifest parity), and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & `codeql.yml`'s third-party SARIF filter, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), [`check_known_issues.py`](../../tests/driver_test/scripts/check_known_issues.py) (strict JSON/doc sync and zero-`DISABLED_` enforcement for [`tests/driver_test/baselines/dokan_driver.json`](../../tests/driver_test/baselines/dokan_driver.json) and [`KNOWN_ISSUES.md`](../../tests/driver_test/KNOWN_ISSUES.md)), [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks), and `sys/tools/ci_hygiene_check.py --self-test`. Skipped on `schedule` and `crash_selftest` runs. |
+| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, runs [`sys/tools/ci_hygiene_check.py`](../../sys/tools/ci_hygiene_check.py) (Layer 1 `sys/core/` header/token/wide-literal firewall, `sys/public.h` self-containment, pure ASCII/no-BOM/LF, default `DOKAN_ENABLE_*`/`DOKAN_TREAT_WARNING_AS_ERROR` toggles, and `sys/sys.vcxproj*` manifest parity), and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & `codeql.yml`'s third-party SARIF filter, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), [`check_known_issues.py`](../../tests/driver_test/scripts/check_known_issues.py) (strict JSON/doc sync and zero-`DISABLED_` enforcement for [`tests/driver_test/baselines/dokan_driver.json`](../../tests/driver_test/baselines/dokan_driver.json) and [`KNOWN_ISSUES.md`](../../tests/driver_test/KNOWN_ISSUES.md)), [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks), and `sys/tools/ci_hygiene_check.py --self-test`, plus [`tests/bench/scripts/test_compare_bench.py`](../../tests/bench/scripts/test_compare_bench.py), [`tests/bench/v2_baseline.json`](../../tests/bench/v2_baseline.json) schema validation, [`scripts/run_bench.ps1`](../run_bench.ps1) helper tests, and [`vm/run_vm_bench.sh`](vm/run_vm_bench.sh) mock-QEMU tests. Skipped on `schedule` and `crash_selftest` runs. |
 | `Test sys/core (Linux GCC + Clang ASan/UBSan)` | `ubuntu-latest` | Compiles and runs [`tests/sys_core/`](../../tests/sys_core/) with both GCC and Clang (`-Werror`, `-fsanitize=address,undefined -fno-sanitize-recover=all`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`), verifying portable Layer 1 `sys/core/` C11 logic on Linux. Skipped on `schedule` and `crash_selftest` runs. |
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
 | `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off`), rebuilds `sys/sys.vcxproj` across all 4 minimal `{0,0}` configs (`Release`/`Debug` × `x64`/`ARM64` with `/p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 /p:DOKAN_TREAT_WARNING_AS_ERROR=true`), and builds/runs [`tests/sys_core/`](../../tests/sys_core/) under Windows MSVC ASan (`Release|x64`, `SYS_CORE_WERROR=ON`, `ctest --interactive-debug-mode 0`) via [`scripts/cmake_test_helper.ps1`](../cmake_test_helper.ps1). Skipped on `schedule` and `crash_selftest` runs. |
@@ -226,6 +229,37 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
   [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml)
   on same-repo PR close/merge (including cancelling in-flight runs) and via a
   post-`master`/daily closed-PR cache sweep (covering fork PRs).
+
+## Benchmark workflow
+
+[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml) is an
+on-demand (`workflow_dispatch`) benchmark pipeline that compares raw NTFS,
+pinned Dokan `v2.3.1.1000`, and Dokan 3.x (`memfs` and `mirror`, plus optional
+extra Dokan 3.x A/B flag targets) on any cached Windows Server Core VM image
+(`server2016`-`server2025`, default `server2022`).
+
+- [`build_bench_payload.ps1`](build_bench_payload.ps1) builds and test-signs
+  only `Release|x64` (`dokan3.sys`, `dokan3.dll`, `dokannp3.dll`,
+  `dokanctl.exe`, `memfs.exe`, `mirror.exe`) plus `dokan_bench.exe` (static
+  CRT, `/WX`, `bench_self_test.exe`).
+- The Linux runner downloads and SHA-256-verifies the pinned Dokan 2.x MSI from
+  [`tests/bench/v2_baseline.json`](../../tests/bench/v2_baseline.json) before
+  booting QEMU so the guest remains completely offline (`restrict=on`).
+- [`vm/run_vm_bench.sh`](vm/run_vm_bench.sh) and
+  [`vm/run_guest_bench.ps1`](vm/run_guest_bench.ps1) reset the baked image's
+  Driver Verifier settings (`verifier /reset`), reboot the VM once, assert zero
+  active Verifier drivers, activate High Performance power mode, stop noisy
+  background services (`WSearch`, `SysMain`, `wuauserv`, `UsoSvc`,
+  `TrustedInstaller`, `DiagTrack`), log `fltmc filters`, install Dokan 3.x via
+  `dokanctl.exe /i d`, and run [`scripts/run_bench.ps1`](../run_bench.ps1).
+- Back on the Linux runner,
+  [compare_bench.py](../../tests/bench/scripts/compare_bench.py)
+  generates `report.md` (posted directly to `$GITHUB_STEP_SUMMARY`) and
+  `comparison.json`, uploaded alongside the raw JSONs and VM logs as
+  `bench-results-<os>-<profile>`. Because GitHub-hosted runners share host
+  hypervisors, use CI runs for smoke validation, deterministic counters
+  (`FS IO Other`, `FS Peak RSS`), and gross regressions (`> 15-20%`), and use a
+  dedicated quiet VM or bare-metal host for fine `3-10%` performance tuning.
 
 ## Running locally
 

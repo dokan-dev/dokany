@@ -19,6 +19,7 @@ void PrintWorkloadSummaryLine(const dokan_bench::WorkloadResult &res) {
   if (res.status != "ok") {
     std::printf("  %-40s ERROR: %s\n", res.id.c_str(),
                 res.error_message.c_str());
+    std::fflush(stdout);
     return;
   }
   if (res.mb_per_sec.has_value()) {
@@ -32,6 +33,7 @@ void PrintWorkloadSummaryLine(const dokan_bench::WorkloadResult &res) {
                 res.latency_ns.p50_median / 1000.0,
                 res.latency_ns.p99_median / 1000.0);
   }
+  std::fflush(stdout);
 }
 
 bool CheckDriverVerifierGate(const dokan_bench::EnvironmentInfo &env,
@@ -60,6 +62,7 @@ bool RunWorkloadSuite(
                 config.label.c_str(), report->normalized_root_utf8.c_str(),
                 report->volume.filesystem_name.c_str(), catalog.size(),
                 config.measured_reps);
+    std::fflush(stdout);
   }
 
   bool all_ok = true;

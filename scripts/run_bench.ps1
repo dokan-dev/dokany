@@ -198,6 +198,62 @@ function Get-DokanDllVersion {
     return ''
 }
 
+function Get-Dokan3SearchDirectory {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [AllowEmptyString()][string]$ExplicitDir = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        return [string[]]@((Resolve-CallerPath -Path $ExplicitDir))
+    }
+    $rawDirs = @(
+        (Join-Path $RepoRoot 'x64\Release'),
+        [System.Environment]::GetEnvironmentVariable('DokanLibrary3', 'Machine'),
+        $env:DokanLibrary3,
+        'C:\Program Files\Dokan\DokanLibrary-3',
+        'C:\Program Files\Dokan\DokanLibrary-3.0.0',
+        'C:\Program Files\Dokan\Dokan Library-3.0.0'
+    )
+    return [string[]]@($rawDirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+}
+
+function Find-Dokan3BinariesInDir {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory = $true)][string]$Dir)
+
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        return $null
+    }
+    $memfsExe = @(
+        (Join-Path $Dir 'memfs.exe'),
+        (Join-Path $Dir 'sample\memfs\memfs.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    $mirrorExe = @(
+        (Join-Path $Dir 'mirror.exe'),
+        (Join-Path $Dir 'sample\mirror\mirror.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    $ctlPath = Join-Path $Dir 'dokanctl.exe'
+    if (-not ($memfsExe -and $mirrorExe -and (Test-Path -LiteralPath $ctlPath -PathType Leaf))) {
+        return $null
+    }
+
+    $ver = Get-DokanDllVersion -InstallDir $Dir -DllName 'dokan3.dll'
+    if ([string]::IsNullOrWhiteSpace($ver)) {
+        $ver = '3.0.0'
+    }
+    return @{
+        RootDir   = $Dir
+        MemfsExe  = $memfsExe
+        MirrorExe = $mirrorExe
+        DokanCtl  = $ctlPath
+        Version   = $ver
+    }
+}
+
 function Resolve-Dokan3Binaries {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -206,51 +262,11 @@ function Resolve-Dokan3Binaries {
         [AllowEmptyString()][string]$ExplicitDir = ''
     )
 
-    $searchDirs = @()
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
-        $searchDirs += Resolve-CallerPath -Path $ExplicitDir
-    } else {
-        $searchDirs += (Join-Path $RepoRoot 'x64\Release')
-        $machineV3 = [System.Environment]::GetEnvironmentVariable('DokanLibrary3', 'Machine')
-        if (-not [string]::IsNullOrWhiteSpace($machineV3)) {
-            $searchDirs += $machineV3
-        }
-        if (-not [string]::IsNullOrWhiteSpace($env:DokanLibrary3)) {
-            $searchDirs += $env:DokanLibrary3
-        }
-        $searchDirs += 'C:\Program Files\Dokan\DokanLibrary-3'
-        $searchDirs += 'C:\Program Files\Dokan\DokanLibrary-3.0.0'
-        $searchDirs += 'C:\Program Files\Dokan\Dokan Library-3.0.0'
-    }
-    $searchDirs = @($searchDirs | Select-Object -Unique)
-
+    $searchDirs = @(Get-Dokan3SearchDirectory -RepoRoot $RepoRoot -ExplicitDir $ExplicitDir)
     foreach ($dir in $searchDirs) {
-        if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) {
-            continue
-        }
-        $memfsCandidates = @(
-            (Join-Path $dir 'memfs.exe'),
-            (Join-Path $dir 'sample\memfs\memfs.exe')
-        )
-        $mirrorCandidates = @(
-            (Join-Path $dir 'mirror.exe'),
-            (Join-Path $dir 'sample\mirror\mirror.exe')
-        )
-        $ctlPath = Join-Path $dir 'dokanctl.exe'
-        $memfsExe = $memfsCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        $mirrorExe = $mirrorCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if ($memfsExe -and $mirrorExe -and (Test-Path -LiteralPath $ctlPath -PathType Leaf)) {
-            $ver = Get-DokanDllVersion -InstallDir $dir -DllName 'dokan3.dll'
-            if ([string]::IsNullOrWhiteSpace($ver)) {
-                $ver = '3.0.0'
-            }
-            return @{
-                RootDir   = $dir
-                MemfsExe  = $memfsExe
-                MirrorExe = $mirrorExe
-                DokanCtl  = $ctlPath
-                Version   = $ver
-            }
+        $found = Find-Dokan3BinariesInDir -Dir $dir
+        if ($null -ne $found) {
+            return $found
         }
     }
 
@@ -298,6 +314,61 @@ function Install-PinnedDokan2 {
     return $InstallDir
 }
 
+function Get-NormalizedUniquePath {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [AllowEmptyString()]
+        [string[]]$Paths
+    )
+
+    if ($null -eq $Paths) {
+        return [string[]]@()
+    }
+    $seen = @{}
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($rawDir in $Paths) {
+        if ([string]::IsNullOrWhiteSpace($rawDir)) {
+            continue
+        }
+        $dir = $rawDir.Trim()
+        if ($dir.Length -gt 3) {
+            $dir = $dir.TrimEnd('\', '/')
+        }
+        if ([string]::IsNullOrWhiteSpace($dir) -or $seen.ContainsKey($dir)) {
+            continue
+        }
+        $seen[$dir] = $true
+        $result.Add($dir)
+    }
+    return [string[]]$result.ToArray()
+}
+
+function Read-Dokan2BinariesInDir {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory = $true)][string]$Dir)
+
+    $memfsExe = Join-Path $Dir 'sample\memfs\memfs.exe'
+    $mirrorExe = Join-Path $Dir 'sample\mirror\mirror.exe'
+    $ctlPath = Join-Path $Dir 'dokanctl.exe'
+    if (-not ((Test-Path -LiteralPath $memfsExe -PathType Leaf) -and
+              (Test-Path -LiteralPath $mirrorExe -PathType Leaf) -and
+              (Test-Path -LiteralPath $ctlPath -PathType Leaf))) {
+        return $null
+    }
+    return @{
+        RootDir   = $Dir
+        MemfsExe  = $memfsExe
+        MirrorExe = $mirrorExe
+        DokanCtl  = $ctlPath
+        Version   = (Get-DokanDllVersion -InstallDir $Dir -DllName 'dokan2.dll')
+    }
+}
+
 function Find-Dokan2InstallDir {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -311,44 +382,61 @@ function Find-Dokan2InstallDir {
     )
 
     $mismatches = @()
-    $seen = @{}
-    if ($null -eq $Candidates) {
-        return @{ Match = $null; Mismatches = $mismatches }
-    }
-    foreach ($rawDir in $Candidates) {
-        if ([string]::IsNullOrWhiteSpace($rawDir)) {
+    foreach ($dir in @(Get-NormalizedUniquePath -Paths $Candidates)) {
+        $entry = Read-Dokan2BinariesInDir -Dir $dir
+        if ($null -eq $entry) {
             continue
         }
-        $dir = $rawDir.Trim()
-        if ($dir.Length -gt 3) {
-            $dir = $dir.TrimEnd('\', '/')
+        if ([string]::IsNullOrWhiteSpace($ExpectedVersion) -or ($entry.Version -eq $ExpectedVersion)) {
+            return @{ Match = $entry; Mismatches = $mismatches }
         }
-        if ([string]::IsNullOrWhiteSpace($dir) -or $seen.ContainsKey($dir)) {
-            continue
-        }
-        $seen[$dir] = $true
-        $memfsExe = Join-Path $dir 'sample\memfs\memfs.exe'
-        $mirrorExe = Join-Path $dir 'sample\mirror\mirror.exe'
-        $ctlPath = Join-Path $dir 'dokanctl.exe'
-        if ((Test-Path -LiteralPath $memfsExe -PathType Leaf) -and
-            (Test-Path -LiteralPath $mirrorExe -PathType Leaf) -and
-            (Test-Path -LiteralPath $ctlPath -PathType Leaf)) {
-            $ver = Get-DokanDllVersion -InstallDir $dir -DllName 'dokan2.dll'
-            $entry = @{
-                RootDir   = $dir
-                MemfsExe  = $memfsExe
-                MirrorExe = $mirrorExe
-                DokanCtl  = $ctlPath
-                Version   = $ver
-            }
-            if ([string]::IsNullOrWhiteSpace($ExpectedVersion) -or ($ver -eq $ExpectedVersion)) {
-                return @{ Match = $entry; Mismatches = $mismatches }
-            }
-            $verLabel = if ([string]::IsNullOrWhiteSpace($ver)) { 'unknown' } else { "v$ver" }
-            $mismatches += "$dir ($verLabel)"
-        }
+        $verLabel = if ([string]::IsNullOrWhiteSpace($entry.Version)) { 'unknown' } else { "v$($entry.Version)" }
+        $mismatches += "$dir ($verLabel)"
     }
     return @{ Match = $null; Mismatches = $mismatches }
+}
+
+function Get-Dokan2CandidateDir {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowEmptyString()][string]$DefaultDir = '',
+        [AllowEmptyString()][string]$InstalledDir = ''
+    )
+
+    return [string[]]@(
+        [System.Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine'),
+        $env:DokanLibrary2,
+        $InstalledDir,
+        $DefaultDir,
+        'C:\Program Files\Dokan\DokanLibrary-2.3.1',
+        'C:\Program Files\Dokan\Dokan Library-2.3.1'
+    )
+}
+
+function Resolve-ExplicitDokan2Dir {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory = $true)][string]$ExplicitDir,
+        [Parameter(Mandatory = $true)][string]$PinnedVersion,
+        [Parameter(Mandatory = $true)][string]$ServiceName
+    )
+
+    $explicitResolved = Resolve-CallerPath -Path $ExplicitDir
+    $explicitProbe = Find-Dokan2InstallDir -Candidates @($explicitResolved)
+    if ($null -eq $explicitProbe.Match) {
+        throw "Dokan 2.x binaries not found under explicitly specified -Dokan2Dir '$explicitResolved' (expected sample\memfs\memfs.exe, sample\mirror\mirror.exe, dokanctl.exe)."
+    }
+    $foundExplicit = $explicitProbe.Match
+    if ([string]::IsNullOrWhiteSpace($foundExplicit.Version)) {
+        Write-Warning "Could not determine dokan2.dll version under explicit -Dokan2Dir '$explicitResolved'; recording version as 'unknown'."
+        $foundExplicit['Version'] = 'unknown'
+    } elseif ($foundExplicit.Version -ne $PinnedVersion) {
+        Write-Warning "Explicit -Dokan2Dir '$explicitResolved' has Dokan v$($foundExplicit.Version) (pinned baseline is v$PinnedVersion); recording detected version."
+    }
+    $foundExplicit['ServiceName'] = $ServiceName
+    return $foundExplicit
 }
 
 function Resolve-Dokan2Binaries {
@@ -375,62 +463,36 @@ function Resolve-Dokan2Binaries {
         $msiProps = 'INSTALLDEVFILES=1'
     }
 
-    $hasExplicitDir = -not [string]::IsNullOrWhiteSpace($ExplicitDir)
-    if ($hasExplicitDir) {
-        $explicitResolved = Resolve-CallerPath -Path $ExplicitDir
-        $explicitProbe = Find-Dokan2InstallDir -Candidates @($explicitResolved)
-        if ($null -eq $explicitProbe.Match) {
-            throw "Dokan 2.x binaries not found under explicitly specified -Dokan2Dir '$explicitResolved' (expected sample\memfs\memfs.exe, sample\mirror\mirror.exe, dokanctl.exe)."
-        }
-        $foundExplicit = $explicitProbe.Match
-        if ([string]::IsNullOrWhiteSpace($foundExplicit.Version)) {
-            Write-Warning "Could not determine dokan2.dll version under explicit -Dokan2Dir '$explicitResolved'; recording version as 'unknown'."
-            $foundExplicit['Version'] = 'unknown'
-        } elseif ($foundExplicit.Version -ne $pin.Version) {
-            Write-Warning "Explicit -Dokan2Dir '$explicitResolved' has Dokan v$($foundExplicit.Version) (pinned baseline is v$($pin.Version)); recording detected version."
-        }
-        $foundExplicit['ServiceName'] = $serviceName
-        return $foundExplicit
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        return Resolve-ExplicitDokan2Dir -ExplicitDir $ExplicitDir -PinnedVersion $pin.Version -ServiceName $serviceName
     }
 
-    $candidates = @(
-        [System.Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine'),
-        $env:DokanLibrary2,
-        $defaultDir,
-        'C:\Program Files\Dokan\DokanLibrary-2.3.1',
-        'C:\Program Files\Dokan\Dokan Library-2.3.1'
-    )
+    $candidates = Get-Dokan2CandidateDir -DefaultDir $defaultDir
     $probe = Find-Dokan2InstallDir -Candidates $candidates -ExpectedVersion $pin.Version
-    $found = $probe.Match
-    if ($null -eq $found) {
-        if ($probe.Mismatches.Count -gt 0) {
-            throw "Found Dokan 2.x installation(s) that do not match pinned baseline v$($pin.Version): $($probe.Mismatches -join '; '). Uninstall the non-pinned Dokan 2.x release and re-run with -EnsureDokan2 to install v$($pin.Version), or pass -Dokan2Dir explicitly to benchmark a non-pinned 2.x build."
-        }
-        if (-not $AllowInstall) {
-            $searched = ($candidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique) -join ', '
-            throw "Dokan v$($pin.Version) binaries not found (searched: $searched). Pass -EnsureDokan2 to install pinned Dokan v$($pin.Version) side-by-side, or omit dokan2_* from -Targets."
-        }
-        $installedDir = Install-PinnedDokan2 -Pin $pin -InstallDir $defaultDir -MsiProperties $msiProps -CacheDirectory $CacheDirectory
-        $postCandidates = @(
-            [System.Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine'),
-            $installedDir,
-            $defaultDir,
-            'C:\Program Files\Dokan\DokanLibrary-2.3.1',
-            'C:\Program Files\Dokan\Dokan Library-2.3.1'
-        )
-        $postProbe = Find-Dokan2InstallDir -Candidates $postCandidates -ExpectedVersion $pin.Version
-        $found = $postProbe.Match
-        if ($null -eq $found) {
-            if ($postProbe.Mismatches.Count -gt 0) {
-                throw "Dokan 2.x MSI finished but found version mismatch(es) against pinned v$($pin.Version): $($postProbe.Mismatches -join '; ')."
-            }
-            $searched = ($postCandidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique) -join ', '
-            throw "Dokan v$($pin.Version) MSI finished but expected binaries were not found (searched: $searched)."
-        }
+    if ($null -ne $probe.Match) {
+        $probe.Match['ServiceName'] = $serviceName
+        return $probe.Match
+    }
+    if ($probe.Mismatches.Count -gt 0) {
+        throw "Found Dokan 2.x installation(s) that do not match pinned baseline v$($pin.Version): $($probe.Mismatches -join '; '). Uninstall the non-pinned Dokan 2.x release and re-run with -EnsureDokan2 to install v$($pin.Version), or pass -Dokan2Dir explicitly to benchmark a non-pinned 2.x build."
+    }
+    if (-not $AllowInstall) {
+        $searched = (Get-NormalizedUniquePath -Paths $candidates) -join ', '
+        throw "Dokan v$($pin.Version) binaries not found (searched: $searched). Pass -EnsureDokan2 to install pinned Dokan v$($pin.Version) side-by-side, or omit dokan2_* from -Targets."
     }
 
-    $found['ServiceName'] = $serviceName
-    return $found
+    $installedDir = Install-PinnedDokan2 -Pin $pin -InstallDir $defaultDir -MsiProperties $msiProps -CacheDirectory $CacheDirectory
+    $postCandidates = Get-Dokan2CandidateDir -DefaultDir $defaultDir -InstalledDir $installedDir
+    $postProbe = Find-Dokan2InstallDir -Candidates $postCandidates -ExpectedVersion $pin.Version
+    if ($null -ne $postProbe.Match) {
+        $postProbe.Match['ServiceName'] = $serviceName
+        return $postProbe.Match
+    }
+    if ($postProbe.Mismatches.Count -gt 0) {
+        throw "Dokan 2.x MSI finished but found version mismatch(es) against pinned v$($pin.Version): $($postProbe.Mismatches -join '; ')."
+    }
+    $searched = (Get-NormalizedUniquePath -Paths $postCandidates) -join ', '
+    throw "Dokan v$($pin.Version) MSI finished but expected binaries were not found (searched: $searched)."
 }
 
 function Assert-DokanKernelServiceRunning {
@@ -519,6 +581,55 @@ function Format-QuotedWinArg {
     return $Value
 }
 
+function Get-BenchArgumentList {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$FsImpl,
+        [Parameter(Mandatory = $true)][string]$JsonOutPath,
+        [AllowEmptyString()][string]$DokanVersion = '',
+        [string[]]$MountOptions = @(),
+        [int]$TargetPid = 0
+    )
+
+    $benchArgs = New-Object System.Collections.Generic.List[string]
+    foreach ($arg in @(
+        "--root=$RootPath",
+        "--label=$Label",
+        "--fs-impl=$FsImpl",
+        "--profile=$Profile",
+        "--json-out=$JsonOutPath"
+    )) {
+        $benchArgs.Add($arg)
+    }
+
+    $optionalFlags = @(
+        @{ Flag = '--dokan-version'; Value = $DokanVersion; Include = (-not [string]::IsNullOrWhiteSpace($DokanVersion)) },
+        @{ Flag = '--target-pid';    Value = $TargetPid;    Include = ($TargetPid -gt 0) },
+        @{ Flag = '--filter';        Value = $Filter;       Include = (-not [string]::IsNullOrWhiteSpace($Filter)) },
+        @{ Flag = '--reps';          Value = $Reps;         Include = ($Reps -gt 0) },
+        @{ Flag = '--warmup-reps';   Value = $WarmupReps;   Include = ($WarmupReps -ge 0) },
+        @{ Flag = '--target-rep-ms'; Value = $TargetRepMs;  Include = ($TargetRepMs -gt 0) },
+        @{ Flag = '--io-file-mb';    Value = $IoFileMb;     Include = ($IoFileMb -gt 0) },
+        @{ Flag = '--cold-wait-ms';  Value = $ColdWaitMs;   Include = ($ColdWaitMs -ge 0) },
+        @{ Flag = '--seed';          Value = $Seed;         Include = (-not [string]::IsNullOrWhiteSpace($Seed)) }
+    )
+    foreach ($entry in $optionalFlags) {
+        if ($entry.Include) {
+            $benchArgs.Add("$($entry.Flag)=$($entry.Value)")
+        }
+    }
+    foreach ($opt in @($MountOptions | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $benchArgs.Add("--mount-opt=$opt")
+    }
+    if (-not $AllowDriverVerifier) {
+        $benchArgs.Add('--fail-on-verifier')
+    }
+    return [string[]]$benchArgs.ToArray()
+}
+
 function Invoke-BenchRun {
     [CmdletBinding()]
     param(
@@ -532,48 +643,14 @@ function Invoke-BenchRun {
         [int]$TargetPid = 0
     )
 
-    $benchArgs = @(
-        "--root=$RootPath",
-        "--label=$Label",
-        "--fs-impl=$FsImpl",
-        "--profile=$Profile",
-        "--json-out=$JsonOutPath"
-    )
-    if (-not [string]::IsNullOrWhiteSpace($DokanVersion)) {
-        $benchArgs += "--dokan-version=$DokanVersion"
-    }
-    foreach ($opt in $MountOptions) {
-        if (-not [string]::IsNullOrWhiteSpace($opt)) {
-            $benchArgs += "--mount-opt=$opt"
-        }
-    }
-    if ($TargetPid -gt 0) {
-        $benchArgs += "--target-pid=$TargetPid"
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Filter)) {
-        $benchArgs += "--filter=$Filter"
-    }
-    if ($Reps -gt 0) {
-        $benchArgs += "--reps=$Reps"
-    }
-    if ($WarmupReps -ge 0) {
-        $benchArgs += "--warmup-reps=$WarmupReps"
-    }
-    if ($TargetRepMs -gt 0) {
-        $benchArgs += "--target-rep-ms=$TargetRepMs"
-    }
-    if ($IoFileMb -gt 0) {
-        $benchArgs += "--io-file-mb=$IoFileMb"
-    }
-    if ($ColdWaitMs -ge 0) {
-        $benchArgs += "--cold-wait-ms=$ColdWaitMs"
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Seed)) {
-        $benchArgs += "--seed=$Seed"
-    }
-    if (-not $AllowDriverVerifier) {
-        $benchArgs += '--fail-on-verifier'
-    }
+    $benchArgs = Get-BenchArgumentList `
+        -RootPath $RootPath `
+        -Label $Label `
+        -FsImpl $FsImpl `
+        -JsonOutPath $JsonOutPath `
+        -DokanVersion $DokanVersion `
+        -MountOptions $MountOptions `
+        -TargetPid $TargetPid
 
     Write-Output "=== Running benchmark target: $Label (root=$RootPath) ===" | Out-Host
     $global:LASTEXITCODE = 0
@@ -693,17 +770,16 @@ function Test-HasComparableBenchPair {
     if ($stemSet.ContainsKey('ntfs')) {
         return $true
     }
-    if ($stemSet.ContainsKey('dokan2_memfs') -and $stemSet.ContainsKey('dokan3_memfs')) {
-        return $true
-    }
-    if ($stemSet.ContainsKey('dokan2_mirror') -and $stemSet.ContainsKey('dokan3_mirror')) {
-        return $true
-    }
-    foreach ($s in $validStems) {
-        if ($s.StartsWith('dokan3_memfs_') -and ($stemSet.ContainsKey('dokan3_memfs') -or $stemSet.ContainsKey('dokan2_memfs'))) {
+    foreach ($family in @('memfs', 'mirror')) {
+        $hasV2 = $stemSet.ContainsKey("dokan2_$family")
+        $hasV3 = $stemSet.ContainsKey("dokan3_$family")
+        if ($hasV2 -and $hasV3) {
             return $true
         }
-        if ($s.StartsWith('dokan3_mirror_') -and ($stemSet.ContainsKey('dokan3_mirror') -or $stemSet.ContainsKey('dokan2_mirror'))) {
+        $prefix = "dokan3_${family}_"
+        $hasExtra = @($validStems | Where-Object { $_.StartsWith($prefix) }).Count -gt 0
+        $hasBase = $hasV3 -or $hasV2
+        if ($hasExtra -and $hasBase) {
             return $true
         }
     }
