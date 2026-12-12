@@ -46,6 +46,10 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-10](#gap-10-volume-root-file_delete_on_close-poisons-root-fcb-state) | Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State | [#1459](https://github.com/dokan-dev/dokany/issues/1459) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-12](#gap-12-dokaneventwrite-cancel-routine-race-bugchecks-under-verifier) | DokanEventWrite Cancel-Routine Race BugChecks Under Verifier | [#1403](https://github.com/dokan-dev/dokany/issues/1403) | Crash / BugCheck |
+| [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
+| [GAP-14](#gap-14-dokannotify-returns-true-after-unmount-completes) | DokanNotify* Returns TRUE After Unmount Completes | Unfiled | Low |
+| [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
+| [GAP-16](#gap-16-fsctl_notify_path-accepts-empty-odd-length-and-relative-paths) | FSCTL_NOTIFY_PATH Accepts Empty, Odd-Length, and Relative Paths | Unfiled | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -306,5 +310,104 @@ removes `FSCTL_EVENT_WRITE`.
 **Covered Tests:**
 
 - `CancelSuite.LargeNonBufferedWriteCancelRacesEventWrite` (`dokan_driver`) (`skip_crash`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-13: DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter
+
+**Tracking Issue:** Unfiled
+
+`DokanNotifyXAttrUpdate` (`dokan/dokan.c:1810-1814`) forwards
+`FILE_NOTIFY_CHANGE_ATTRIBUTES` with `FILE_ACTION_MODIFIED` rather than
+`FILE_NOTIFY_CHANGE_EA` (`0x00000080`), even though `dokan/dokan.h:1641`
+documents it as reporting extended attribute changes. On Windows 11 (`26200`),
+`ReadDirectoryChangesW` accepts `FILE_NOTIFY_CHANGE_EA`, times out on
+`DokanNotifyXAttrUpdate`, and instead signals a parallel watcher registered for
+`FILE_NOTIFY_CHANGE_ATTRIBUTES`. Executes live and fails with exit `3` (`XPASS`)
+if behavior changes.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.NotifyXAttrUpdateDeliversEaChange` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-14: DokanNotify* Returns TRUE After Unmount Completes
+
+**Tracking Issue:** Unfiled
+
+`OnDeviceIoCtlFailed` (`dokan/dokan.c:438-451`) signals
+`DeviceClosedWaitHandle` without closing `DokanInstance->NotifyHandle` (it stays
+open until `DeleteDokanInstance` at `dokan/dokan.c:168-171`), and the
+`FSCTL_NOTIFY_PATH` branch of `DokanVolumeUserFsRequest`
+(`sys/fscontrol.c:337-375`) does not check `IsUnmountPendingVcb`. Calling
+`DokanNotifyCreate`, `DokanNotifyDelete`, `DokanNotifyUpdate`,
+`DokanNotifyXAttrUpdate`, or `DokanNotifyRename` after `DokanRemoveMountPoint`
+and `DokanWaitForFileSystemClosed` return (prior to `DokanCloseHandle`)
+therefore still returns `TRUE`. Executes live and fails with exit `3` (`XPASS`)
+if behavior changes.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.NotifyPathAfterUnmountReturnsFalse` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-15: DokanNotifyRename on Alternate Streams Diverges From NTFS
+
+**Tracking Issue:** Unfiled
+
+`DokanNotifyRename` (`dokan/dokan.c:1816-1842`) sends
+`FILE_NOTIFY_CHANGE_FILE_NAME` with `FILE_ACTION_RENAMED_OLD_NAME` and
+`FILE_ACTION_RENAMED_NEW_NAME`. For paths containing `:`,
+`DokanNotifyReportChange0` (`sys/dokan.c:507-537`) maps the filter to
+`FILE_NOTIFY_CHANGE_STREAM_NAME`, leaves `FILE_ACTION_RENAMED_OLD_NAME` and
+`FILE_ACTION_RENAMED_NEW_NAME` unconverted (only remapping `ADDED`, `REMOVED`,
+and `MODIFIED`), and clears all non-stream filter bits. Watchers waiting on real
+NTFS stream-rename events (`FILE_ACTION_MODIFIED` on the host file under
+`FILE_NOTIFY_CHANGE_LAST_WRITE` and `FILE_ACTION_MODIFIED_STREAM` on the renamed
+stream under `FILE_NOTIFY_CHANGE_STREAM_WRITE`) time out. Executes live and
+fails with exit `3` (`XPASS`) if behavior changes.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.NotifyPathAlternateDataStreamRename` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-16: FSCTL_NOTIFY_PATH Accepts Empty, Odd-Length, and Relative Paths
+
+**Tracking Issue:** Unfiled
+
+`DOKAN_NOTIFY_PATH_INTERMEDIATE_SIZE_COMPARE`
+(`sys/util/irp_buffer_helper.h:67-71`, invoked by
+`GET_IRP_NOTIFY_PATH_INTERMEDIATE_OR_RETURN` at lines 115-118) and
+`DokanVolumeUserFsRequest` (`sys/fscontrol.c:337-375`) check only that
+`InputBufferLength` holds the header and `Length` payload bytes. Sending
+`Length == 0`, an odd byte length (`3`), or a path without a leading `\`
+(`no_slash.txt`) returns `STATUS_SUCCESS` instead of rejecting the request; in
+addition, `DokanSearchWcharinUnicodeStringWithUlong` (`sys/util/str.c:170-175`)
+compares a `WCHAR` offset against `MaximumLength` (in bytes). Executes live and
+fails with exit `3` (`XPASS`) if behavior changes.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.RawFsctlNotifyPathRejectsInvalidPathEncoding` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

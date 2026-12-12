@@ -43,6 +43,7 @@ namespace dokan_driver_test {
 struct ScopedMount::PinnedMountContext {
   std::shared_ptr<ControllableFs> fs;
   std::wstring mount_point;
+  std::wstring unc_name;
   DOKAN_OPTIONS options{};
   DOKAN_OPERATIONS operations{};
 };
@@ -82,6 +83,7 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   auto pinned = std::make_unique<PinnedMountContext>();
   pinned->fs = fs;
   pinned->mount_point = target;
+  pinned->unc_name = config.unc_name;
   pinned->operations = fs->BuildOperations();
   pinned->options.Version = DOKAN_VERSION;
   pinned->options.SingleThread = static_cast<BOOLEAN>(config.single_thread);
@@ -92,6 +94,9 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   pinned->options.GlobalContext =
       static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&pinned->fs));
   pinned->options.MountPoint = pinned->mount_point.c_str();
+  if (!pinned->unc_name.empty()) {
+    pinned->options.UNCName = pinned->unc_name.c_str();
+  }
   pinned->options.Timeout = config.timeout_ms;
   pinned->options.AllocationUnitSize = config.allocation_unit_size;
   pinned->options.SectorSize = config.sector_size;
@@ -110,6 +115,7 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   mount_point_ = std::move(target);
   fs_ = std::move(fs);
   instance_ = handle;
+  closed_wait_complete_ = false;
   pinned_context_ = pinned.release();
 
   const DWORD wait_ms = GetTestConfig().timeout_ms;
@@ -130,9 +136,12 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   return true;
 }
 
-bool ScopedMount::Unmount(DWORD timeout_ms, std::string *error_out) {
+bool ScopedMount::UnmountKeepHandle(DWORD timeout_ms, std::string *error_out) {
   if (instance_ == nullptr) {
     slot_.Release();
+    return true;
+  }
+  if (closed_wait_complete_) {
     return true;
   }
   if (fs_ != nullptr) {
@@ -157,14 +166,26 @@ bool ScopedMount::Unmount(DWORD timeout_ms, std::string *error_out) {
     // while subsequent tests proceed on a fresh mount slot.
     MarkMountAbandoned();
     instance_ = nullptr;
+    closed_wait_complete_ = false;
     pinned_context_ = nullptr;
     slot_.Abandon();
     fs_.reset();
     return false;
   }
+  closed_wait_complete_ = true;
+  return true;
+}
 
-  api.CloseHandle(instance_);
+bool ScopedMount::Unmount(DWORD timeout_ms, std::string *error_out) {
+  if (!UnmountKeepHandle(timeout_ms, error_out)) {
+    return false;
+  }
+  if (instance_ == nullptr) {
+    return true;
+  }
+  GetDokanApi().CloseHandle(instance_);
   instance_ = nullptr;
+  closed_wait_complete_ = false;
   delete pinned_context_;
   pinned_context_ = nullptr;
   fs_.reset();

@@ -182,9 +182,11 @@ inline constexpr ULONG kFlushFlagsFileDataOnly = 0x00000001UL;
 inline constexpr ULONG kFlushFlagsNoSync = 0x00000002UL;
 inline constexpr ULONG kFlushFlagsFileDataSyncOnly = 0x00000004UL;
 
-// ReadDirectoryChangesExW information class constants (Windows 10 1709+).
+// ReadDirectoryChangesExW information class constants (Windows 10 1709+ /
+// Windows 11 22H2+ for FullInformation).
 inline constexpr ULONG kReadDirectoryNotifyInformation = 1UL;
 inline constexpr ULONG kReadDirectoryNotifyExtendedInformation = 2UL;
+inline constexpr ULONG kReadDirectoryNotifyFullInformation = 3UL;
 
 // Extended Attribute entry flags
 inline constexpr UCHAR kFileNeedEa = 0x80;
@@ -749,6 +751,29 @@ struct FileNotifyExtendedInfo {
   LARGE_INTEGER file_id;
   LARGE_INTEGER parent_file_id;
   ULONG file_name_length;
+  WCHAR file_name[1];
+};
+
+/// \brief [MS-FSCC] Section 2.7.3 `FILE_NOTIFY_FULL_INFORMATION` (Win11 22H2+).
+struct FileNotifyFullInfo {
+  ULONG next_entry_offset;
+  ULONG action;
+  LARGE_INTEGER creation_time;
+  LARGE_INTEGER last_modification_time;
+  LARGE_INTEGER last_change_time;
+  LARGE_INTEGER last_access_time;
+  LARGE_INTEGER allocated_length;
+  LARGE_INTEGER file_size;
+  ULONG file_attributes;
+  union {
+    ULONG reparse_point_tag;
+    ULONG ea_size;
+  };
+  LARGE_INTEGER file_id;
+  LARGE_INTEGER parent_file_id;
+  USHORT file_name_length;
+  UCHAR file_name_flags;
+  UCHAR reserved;
   WCHAR file_name[1];
 };
 
