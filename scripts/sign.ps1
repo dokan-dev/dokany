@@ -1,6 +1,7 @@
 param(
 	[string[]]$Files = @(),
-	[switch]$Sha2Only
+	[switch]$Sha2Only,
+	[string]$CertThumbprint = ''
 )
 
 . (Join-Path -Path $PSScriptRoot -ChildPath 'build_helper.ps1')
@@ -9,18 +10,23 @@ $ErrorActionPreference = "Stop"
 
 # Environment variables:
 # SIGNTOOL             - Required. Full path to signtool.exe
-# SHA2_CERTTHUMBPRINT  - Required. SHA-256 signing certificate thumbprint
+# SHA2_CERTTHUMBPRINT  - Required unless -CertThumbprint is passed. SHA-256 signing certificate thumbprint
 # SHA1_CERTTHUMBPRINT  - Optional. Legacy SHA-1 dual-signing certificate thumbprint (Win7/Server 2008 R2)
 # EV_CERTTHUMBPRINT    - Optional. If set in default repo mode, strips test signatures from *.sys
 # DOKAN_TIMESTAMP_URL  - Optional. Timestamp server URL (default: http://timestamp.digicert.com)
 # DOKAN_SKIP_TIMESTAMP - Optional. Set to '1' or 'true' to skip external TSA calls (e.g. CI test-signing)
 
-if ([string]::IsNullOrEmpty($env:SIGNTOOL)) {
+if ([string]::IsNullOrWhiteSpace($env:SIGNTOOL)) {
 	throw ("SIGNTOOL env variable is not set.");
 }
 
-if ([string]::IsNullOrEmpty($env:SHA2_CERTTHUMBPRINT)) {
-	throw ("SHA2_CERTTHUMBPRINT env variable is not set.");
+$sha2Thumbprint = if (-not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
+	$CertThumbprint
+} else {
+	$env:SHA2_CERTTHUMBPRINT
+}
+if ([string]::IsNullOrWhiteSpace($sha2Thumbprint)) {
+	throw ("SHA2_CERTTHUMBPRINT env variable is not set (or pass -CertThumbprint).");
 }
 
 $skipTimestamp = $env:DOKAN_SKIP_TIMESTAMP -in @('1', 'true', 'TRUE', 'True')
@@ -80,13 +86,13 @@ if ($targetFiles.Count -gt 0) {
 	if (-not $skipTimestamp) {
 		$sha2Args += @('/tr', $timestampUrl, '/td', 'sha256')
 	}
-	$sha2Args += @('/sha1', $env:SHA2_CERTTHUMBPRINT)
+	$sha2Args += @('/sha1', $sha2Thumbprint)
 	$sha2Args += $targetFiles
 	Invoke-SignToolWithRetry -Arguments $sha2Args
 }
 
 if (-not $explicitFilesMode) {
-	if (-not ([string]::IsNullOrEmpty($env:EV_CERTTHUMBPRINT))) {
+	if (-not ([string]::IsNullOrWhiteSpace($env:EV_CERTTHUMBPRINT))) {
 		# Remove test signatures before submitting to Microsoft hardware dashboard.
 		$drive_files = @(Get-ChildItem -path Win32,x64,ARM64 -recurse -Include *.sys | ForEach-Object { $_.FullName })
 		if ($drive_files.Count -gt 0) {

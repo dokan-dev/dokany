@@ -22,7 +22,9 @@ import sys
 # Note: CHANGELOG.md is NOT listed here because scripts/set_assembly_version.ps1
 # parses it during build-and-test.yml (SonarCloud ignores it separately below).
 SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
+    'AGENTS.md',
     'CONTRIBUTING.md',
+    'RELEASING.md',
     'SECURITY.md',
     '.clang-format',
     '.clang-tidy',

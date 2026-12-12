@@ -83,43 +83,15 @@ Add-VisualStudio-Path
 $msbuild = (Get-Command msbuild.exe -CommandType Application | Select-Object -First 1).Source
 Write-Host "Using MSBuild: $msbuild"
 
-$sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if (-not $sevenZip) {
-    $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
-}
-if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
-    throw "7z.exe not found at $sevenZip"
-}
+$sevenZip = Resolve-SevenZipPath
 
-$cygwinDir = if (-not [string]::IsNullOrWhiteSpace($env:CYGWIN_INST_DIR)) { $env:CYGWIN_INST_DIR } else { 'C:\cygwin64' }
-$msys2Dir = if (-not [string]::IsNullOrWhiteSpace($env:MSYS2_INST_DIR)) { $env:MSYS2_INST_DIR } else { 'C:\msys64' }
-$hasCygwin = Test-Path -LiteralPath (Join-Path $cygwinDir 'bin\bash.exe') -PathType Leaf
-$hasMsys2 = (Test-Path -LiteralPath (Join-Path $msys2Dir 'ucrt64\bin\gcc.exe') -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $msys2Dir 'mingw32\bin\gcc.exe') -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $msys2Dir 'usr\bin\make.exe') -PathType Leaf)
+$fuse = Get-DokanFuseToolchainStatus
+$cygwinDir = $fuse.CygwinDir
+$msys2Dir = $fuse.Msys2Dir
+$hasCygwin = $fuse.HasCygwin
+$hasMsys2 = $fuse.HasMsys2
 if ($RequireFuse -and -not ($hasCygwin -and $hasMsys2)) {
     throw "Cygwin ($cygwinDir, found: $hasCygwin) and MSYS2 MINGW32/UCRT64 ($msys2Dir, found: $hasMsys2) toolchains are required for dokan_fuse."
-}
-
-function Test-NuGetPackagesComplete {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$PackagesConfigPath,
-        [Parameter(Mandatory = $true)]
-        [string]$PackagesDirectory
-    )
-
-    $packagesXml = [xml](Get-Content -LiteralPath $PackagesConfigPath)
-    foreach ($pkg in @($packagesXml.packages.package)) {
-        $pkgDir = Join-Path $PackagesDirectory "$($pkg.id).$($pkg.version)"
-        if (-not (Test-Path -LiteralPath $pkgDir -PathType Container) -or
-            -not (Get-ChildItem -LiteralPath $pkgDir -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-            return $false
-        }
-    }
-    return $true
 }
 
 # 1. Restore all NuGet packages BEFORE importing the public DokanCA test Root CA.

@@ -287,6 +287,26 @@ jobs:
             -RequireFuse `
             -InstallTestCert
 
+      - name: Verify Chocolatey staging and release CAB inputs
+        shell: powershell
+        env:
+          DOKAN_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          .\chocolatey\package.ps1 -Version $env:DOKAN_VERSION -SkipPack
+          $cabSections = Get-DokanCabEntries -DdfPath '.\dokan_wix\dokan.ddf'
+          foreach ($section in @('Releasex64', 'ReleaseARM64')) {
+            if (-not $cabSections.ContainsKey($section) -or $cabSections[$section].Count -eq 0) {
+              throw "Missing or empty section '$section' in dokan_wix\dokan.ddf"
+            }
+            foreach ($relPath in $cabSections[$section]) {
+              if (-not (Test-Path -LiteralPath $relPath -PathType Leaf)) {
+                throw "Missing dokan_wix\dokan.ddf ($section) input: $relPath"
+              }
+            }
+          }
+
       - name: Save WiX NuGet packages cache
         if: github.event_name != 'pull_request' && steps.wix-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -347,6 +367,23 @@ jobs:
             Write-Host "Building dokan.sln Debug|$platform..."
             Exec-External {
               msbuild .\dokan.sln /m /nodeReuse:False /p:Configuration=Debug /p:Platform=$platform /p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off /t:Build
+            }
+          }
+
+      - name: Verify debug CAB inputs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          $cabSections = Get-DokanCabEntries -DdfPath '.\dokan_wix\dokan.ddf'
+          foreach ($section in @('Debugx64', 'DebugARM64')) {
+            if (-not $cabSections.ContainsKey($section) -or $cabSections[$section].Count -eq 0) {
+              throw "Missing or empty section '$section' in dokan_wix\dokan.ddf"
+            }
+            foreach ($relPath in $cabSections[$section]) {
+              if (-not (Test-Path -LiteralPath $relPath -PathType Leaf)) {
+                throw "Missing dokan_wix\dokan.ddf ($section) input: $relPath"
+              }
             }
           }
 
