@@ -71,6 +71,9 @@ jobs:
       - name: Restore WDK NuGet packages
         uses: ./.github/actions/restore-wdk-nuget
 
+      - name: Restore WiXCA NuGet packages
+        uses: ./.github/actions/restore-wixca-nuget
+
       - name: Restore SonarScanner CLI cache
         id: cache-sonar-tools
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

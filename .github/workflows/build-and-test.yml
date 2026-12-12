@@ -287,14 +287,11 @@ jobs:
             -RequireFuse `
             -InstallTestCert
 
-      - name: Verify Chocolatey staging and release CAB inputs
+      - name: Verify release CAB inputs
         shell: powershell
-        env:
-          DOKAN_VERSION: ${{ steps.build.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           . .\scripts\build_helper.ps1
-          .\chocolatey\package.ps1 -Version $env:DOKAN_VERSION -SkipPack
           $cabSections = Get-DokanCabEntries -DdfPath '.\dokan_wix\dokan.ddf'
           foreach ($section in @('Releasex64', 'ReleaseARM64')) {
             if (-not $cabSections.ContainsKey($section) -or $cabSections[$section].Count -eq 0) {
@@ -315,6 +312,104 @@ jobs:
             ~/.nuget/packages
             dokan_wix/packages
           key: ${{ steps.wix-cache.outputs.cache-primary-key }}
+
+      - name: Smoke-test CMake package config
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msiPath = (Resolve-Path -LiteralPath '.\dokan_wix\bin\x64\Release\Dokan_x64.msi').ProviderPath
+          $adminDir = Join-Path $env:RUNNER_TEMP 'dokan-admin-extract'
+          $workDir = Join-Path $env:RUNNER_TEMP 'cmake-config-test'
+          $msiLog = Join-Path $env:RUNNER_TEMP 'dokan-admin-extract.log'
+          Remove-Item -LiteralPath $adminDir, $workDir, $msiLog -Recurse -Force -ErrorAction SilentlyContinue
+          try {
+            $msiArgs = "/a `"$msiPath`" /qn TARGETDIR=`"$adminDir`" /l*v `"$msiLog`""
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $msiLog -PathType Leaf) {
+                Get-Content -LiteralPath $msiLog -Tail 80 | Write-Host
+              }
+              throw "msiexec /a failed for $msiPath with exit code $($proc.ExitCode)"
+            }
+            $configs = @(Get-ChildItem -LiteralPath $adminDir -Filter 'DokanConfig.cmake' -Recurse -File)
+            if ($configs.Count -ne 1) {
+              throw "Expected 1 DokanConfig.cmake under $adminDir, found $($configs.Count): $($configs.FullName -join ', ')"
+            }
+            $cmakeDir = $configs[0].DirectoryName
+            $prefix = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $cmakeDir))
+            $expectedSuffix = '\Dokan\DokanLibrary-3\lib\cmake\Dokan'
+            if (-not $cmakeDir.EndsWith($expectedSuffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Unexpected CMake package directory inside administrative extract: $cmakeDir"
+            }
+            Write-Host "Running CMake package config smoke test against $prefix..."
+            & .\tests\packaging\test_cmake_config.ps1 -Prefix $prefix -TestFuse -WorkDir $workDir
+          } finally {
+            Remove-Item -LiteralPath $adminDir, $workDir, $msiLog -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Smoke-test Chocolatey package build
+        shell: powershell
+        env:
+          DOKAN_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $chocoOut = Join-Path $env:RUNNER_TEMP 'choco-out'
+          Remove-Item -LiteralPath $chocoOut -Recurse -Force -ErrorAction SilentlyContinue
+          try {
+            & .\chocolatey\package.ps1 -Version $env:DOKAN_VERSION -OutputDir $chocoOut
+            $nupkg = Join-Path $chocoOut "dokany3.$($env:DOKAN_VERSION).nupkg"
+            if (-not (Test-Path -LiteralPath $nupkg -PathType Leaf)) {
+              throw "Expected Chocolatey package not found: $nupkg"
+            }
+            $x64Msi = '.\dokan_wix\bin\x64\Release\Dokan_x64.msi'
+            $arm64Msi = '.\dokan_wix\bin\ARM64\Release\Dokan_ARM64.msi'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+            try {
+              $entryMap = @{}
+              foreach ($entry in $zip.Entries) {
+                $entryMap[($entry.FullName -replace '\\', '/')] = $entry
+              }
+              foreach ($req in @(
+                'dokany3.nuspec',
+                'tools/chocolateyinstall.ps1',
+                'tools/chocolateyuninstall.ps1',
+                'tools/VERIFICATION.txt',
+                'tools/LICENSE.txt',
+                'tools/Dokan_x64.msi',
+                'tools/Dokan_ARM64.msi'
+              )) {
+                if (-not $entryMap.ContainsKey($req)) {
+                  throw "Missing '$req' in $nupkg (found: $(($entryMap.Keys | Sort-Object) -join ', '))"
+                }
+              }
+              if ($entryMap['tools/Dokan_x64.msi'].Length -ne (Get-Item -LiteralPath $x64Msi).Length) {
+                throw 'tools/Dokan_x64.msi size mismatch inside Chocolatey package.'
+              }
+              if ($entryMap['tools/Dokan_ARM64.msi'].Length -ne (Get-Item -LiteralPath $arm64Msi).Length) {
+                throw 'tools/Dokan_ARM64.msi size mismatch inside Chocolatey package.'
+              }
+              $reader = New-Object System.IO.StreamReader($entryMap['tools/VERIFICATION.txt'].Open(), [System.Text.Encoding]::UTF8)
+              try {
+                $verText = $reader.ReadToEnd()
+              } finally {
+                $reader.Dispose()
+              }
+            } finally {
+              $zip.Dispose()
+            }
+            if ($verText -match '\[\[[^\]]+\]\]') {
+              throw 'Unreplaced template placeholder found in tools/VERIFICATION.txt.'
+            }
+            $x64Sha = (Get-FileHash -LiteralPath $x64Msi -Algorithm SHA256).Hash.ToUpperInvariant()
+            $arm64Sha = (Get-FileHash -LiteralPath $arm64Msi -Algorithm SHA256).Hash.ToUpperInvariant()
+            if (-not $verText.Contains($x64Sha) -or -not $verText.Contains($arm64Sha)) {
+              throw 'tools/VERIFICATION.txt does not contain expected MSI SHA-256 digests.'
+            }
+            Write-Host "Verified $nupkg ($($entryMap.Count) entries, MSI sizes and SHA-256 digests match)."
+          } finally {
+            Remove-Item -LiteralPath '.\chocolatey\build', $chocoOut -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload VM test payload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -356,6 +451,9 @@ jobs:
 
       - name: Restore WDK NuGet packages
         uses: ./.github/actions/restore-wdk-nuget
+
+      - name: Restore WiXCA NuGet packages
+        uses: ./.github/actions/restore-wixca-nuget
 
       - name: Build dokan.sln Debug (Win32, x64, ARM64)
         shell: powershell
@@ -403,6 +501,19 @@ jobs:
                   /p:DOKAN_TREAT_WARNING_AS_ERROR=true `
                   /p:RunCodeAnalysis=false /p:SignMode=Off
               }
+            }
+          }
+
+      - name: Build dokan_wix/WiXCA Debug (x64, ARM64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          foreach ($platform in @('x64', 'ARM64')) {
+            Write-Host "Building dokan_wix/WiXCA/WiXCA.vcxproj Debug|$platform..."
+            Exec-External {
+              msbuild .\dokan_wix\WiXCA\WiXCA.vcxproj /m /nodeReuse:False /p:Configuration=Debug /p:Platform=$platform /t:Build
             }
           }
 
@@ -721,6 +832,133 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  vm-installer-test:
+    name: Test installer & coexistence (server2022)
+    needs: [changes, vm-image, build]
+    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && needs.build.result == 'success' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DOKAN2_VERSION: '2.3.1.1000'
+      DOKAN2_URL: 'https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/DokanSetup.exe'
+      DOKAN2_SHA256: 'bf602263a594f595b4fdd8c4e822172b103de93f07fd6a51a8ff69569bfd1460'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compute VM image cache key
+        id: image-key
+        run: |
+          key="$(./scripts/ci/vm/image_cache_key.sh server2022)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU/KVM
+        uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: run
+
+      - name: Restore VM image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/vm-image
+          key: ${{ steps.image-key.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Download Dokan test payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dokan-test-payload
+          path: ${{ runner.temp }}/payload
+
+      - name: Restore Dokan 2.x installer cache
+        id: dokan2-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/dokan2-cache
+          key: dokan2-installer-${{ env.DOKAN2_VERSION }}-${{ env.DOKAN2_SHA256 }}
+
+      - name: Fetch and verify Dokan 2.x installer
+        run: |
+          set -euo pipefail
+          cache_dir="$RUNNER_TEMP/dokan2-cache"
+          mkdir -p "$cache_dir"
+          cached="$cache_dir/DokanSetup_${DOKAN2_VERSION}.exe"
+          if [[ -f "$cached" ]] && ! printf '%s  %s\n' "$DOKAN2_SHA256" "$cached" | sha256sum -c -; then
+            echo "::warning::Cached Dokan ${DOKAN2_VERSION} installer failed SHA-256 check; re-downloading."
+            rm -f "$cached"
+          fi
+          if [[ ! -f "$cached" ]]; then
+            tmp="${cached}.tmp"
+            rm -f "$tmp"
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+              --retry 3 --retry-delay 5 --output "$tmp" "$DOKAN2_URL"
+            if ! printf '%s  %s\n' "$DOKAN2_SHA256" "$tmp" | sha256sum -c -; then
+              rm -f "$tmp"
+              exit 1
+            fi
+            mv "$tmp" "$cached"
+          fi
+          cp "$cached" "$RUNNER_TEMP/payload/DokanSetup_v2.exe"
+
+      - name: Save Dokan 2.x installer cache
+        if: github.event_name != 'pull_request' && steps.dokan2-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/dokan2-cache
+          key: ${{ steps.dokan2-cache.outputs.cache-primary-key }}
+
+      - name: Run installer lifecycle and coexistence tests in VM
+        env:
+          GUEST_TEST_TIMEOUT: 900
+        run: |
+          ./scripts/ci/vm/run_vm_tests.sh \
+            "$RUNNER_TEMP/vm-image" \
+            "$RUNNER_TEMP/payload" \
+            "$RUNNER_TEMP/vm-results" \
+            installer
+
+      - name: Publish installer scorecard summary
+        if: always()
+        run: |
+          python3 scripts/ci/summarize_vm_results.py \
+            --results-dir "$RUNNER_TEMP/vm-results/installer-results" \
+            --title "Installer & Coexistence Scorecards (server2022)" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload installer test logs and scorecards
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vm-installer-logs-server2022
+          path: |
+            ${{ runner.temp }}/vm-results/
+            !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Stage crash dump for upload
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/crash-upload"
+          if [[ -f "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" ]]; then
+            dir="$RUNNER_TEMP/crash-upload/crash-dump-server2022-installer-a${GITHUB_RUN_ATTEMPT}"
+            mkdir -p "$dir"
+            mv "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" "$dir/MEMORY.DMP.7z"
+          fi
+
+      - name: Upload crash dump
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crash-dump-server2022-installer-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crash-upload/
+          if-no-files-found: ignore
+          retention-days: 14
+
   crash-selftest:
     name: Crash-capture self-test (server2022)
     needs: [changes, vm-image, build]
@@ -793,8 +1031,8 @@ jobs:
 
   find-crash-dumps:
     name: Find crash dumps
-    needs: [vm-test, crash-selftest]
-    if: ${{ always() && !cancelled() && github.event_name != 'schedule' && (needs.vm-test.result != 'skipped' || needs.crash-selftest.result != 'skipped') }}
+    needs: [vm-test, vm-installer-test, crash-selftest]
+    if: ${{ always() && !cancelled() && github.event_name != 'schedule' && (needs.vm-test.result != 'skipped' || needs.vm-installer-test.result != 'skipped' || needs.crash-selftest.result != 'skipped') }}
     permissions:
       actions: read
     runs-on: ubuntu-latest
@@ -873,6 +1111,7 @@ jobs:
       - build-test-tools
       - vm-image
       - vm-test
+      - vm-installer-test
       - crash-selftest
       - find-crash-dumps
       - analyze-crash-dumps
@@ -884,6 +1123,7 @@ jobs:
         env:
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           CRASH_SELFTEST: ${{ inputs.crash_selftest || 'none' }}
+          TARGET_OS: ${{ inputs.os || 'all' }}
           RES_CHANGES: ${{ needs.changes.result }}
           RES_VALIDATE: ${{ needs.validate-ci.result }}
           RES_SYS_CORE: ${{ needs.sys-core-test.result }}
@@ -892,6 +1132,7 @@ jobs:
           RES_TOOLS: ${{ needs.build-test-tools.result }}
           RES_VM_IMAGE: ${{ needs.vm-image.result }}
           RES_VM_TEST: ${{ needs.vm-test.result }}
+          RES_VM_INSTALLER: ${{ needs.vm-installer-test.result }}
           RES_CRASH_SELFTEST: ${{ needs.crash-selftest.result }}
           RES_FIND_DUMPS: ${{ needs.find-crash-dumps.result }}
           RES_ANALYZE_DUMPS: ${{ needs.analyze-crash-dumps.result }}
@@ -914,6 +1155,7 @@ jobs:
             "build-test-tools:${RES_TOOLS}" \
             "vm-image:${RES_VM_IMAGE}" \
             "vm-test:${RES_VM_TEST}" \
+            "vm-installer-test:${RES_VM_INSTALLER}" \
             "crash-selftest:${RES_CRASH_SELFTEST}" \
             "find-crash-dumps:${RES_FIND_DUMPS}" \
             "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"; do
@@ -940,7 +1182,19 @@ jobs:
               fi
             done
           else
-            for pair in "validate-ci:${RES_VALIDATE}" "sys-core-test:${RES_SYS_CORE}" "build:${RES_BUILD}" "build-debug:${RES_BUILD_DEBUG}" "build-test-tools:${RES_TOOLS}" "vm-image:${RES_VM_IMAGE}" "vm-test:${RES_VM_TEST}"; do
+            required_jobs=(
+              "validate-ci:${RES_VALIDATE}"
+              "sys-core-test:${RES_SYS_CORE}"
+              "build:${RES_BUILD}"
+              "build-debug:${RES_BUILD_DEBUG}"
+              "build-test-tools:${RES_TOOLS}"
+              "vm-image:${RES_VM_IMAGE}"
+              "vm-test:${RES_VM_TEST}"
+            )
+            if [[ "$TARGET_OS" == "all" || "$TARGET_OS" == "server2022" ]]; then
+              required_jobs+=("vm-installer-test:${RES_VM_INSTALLER}")
+            fi
+            for pair in "${required_jobs[@]}"; do
               name="${pair%%:*}"
               res="${pair#*:}"
               if [[ "$res" != "success" ]]; then

@@ -87,7 +87,17 @@ CODEQL_CPP_EXACT_INPUTS: frozenset[str] = frozenset({
     'dokan.sln',
     'scripts/build_helper.ps1',
     'scripts/ci/classify_changes.py',
+    'scripts/ci/filter_codeql_sarif.py',
     '.github/actions/restore-wdk-nuget/action.yml',
+    '.github/workflows/codeql.yml',
+})
+
+# Exact non-dokan_wix/WiXCA/ files that affect the WiXCA CodeQL run.
+CODEQL_WIXCA_EXACT_INPUTS: frozenset[str] = frozenset({
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    'scripts/ci/filter_codeql_sarif.py',
+    '.github/actions/restore-wixca-nuget/action.yml',
     '.github/workflows/codeql.yml',
 })
 
@@ -230,6 +240,14 @@ def _is_codeql_cpp_input(path: str) -> bool:
   return p.startswith(CODEQL_CPP_PREFIXES)
 
 
+def _is_codeql_wixca_input(path: str) -> bool:
+  """Changes that affect the dokan_wix/WiXCA C/C++ CodeQL scan."""
+  p = _normalize(path)
+  if p in CODEQL_WIXCA_EXACT_INPUTS:
+    return True
+  return p.startswith('dokan_wix/WiXCA/') and not p.lower().endswith('.md')
+
+
 def _is_codeql_fstest_input(path: str) -> bool:
   """Changes that affect the tests/fstest C/C++ CodeQL scan."""
   p = _normalize(path)
@@ -275,6 +293,7 @@ _MODE_PREDICATES: dict[str, Callable[[str], bool]] = {
     'fstest': _is_fstest_input,
     'fstest-build': _is_fstest_build_input,
     'codeql-cpp': _is_codeql_cpp_input,
+    'codeql-wixca': _is_codeql_wixca_input,
     'codeql-fstest': _is_codeql_fstest_input,
     'codeql-driver-test': _is_codeql_driver_test_input,
     'codeql-python': _is_codeql_python_input,

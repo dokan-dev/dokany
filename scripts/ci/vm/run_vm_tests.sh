@@ -3,15 +3,17 @@
 # runs one test shard, and collects logs, fstest scorecards and crash dumps.
 #
 # Usage: run_vm_tests.sh <image_dir> <payload_dir> <results_dir> [shard] [simulate]
-#   shard:    all | shard1 | shard2 | driver (validated by run_guest_tests.ps1; default: all)
-#   simulate: none | bugcheck | hang (default: none; crash-capture self-test)
+#   shard:    all | shard1 | shard2 | driver | installer (default: all)
+#   simulate: none | bugcheck | hang (default: none; crash-capture self-test; disallowed for installer)
 #
-# <payload_dir> must contain DokanSetup.exe (plus fsx.exe, fstest/dokan_fstest.exe, and driver_test/dokan_driver_test.exe when simulate=none).
+# <payload_dir> must contain DokanSetup.exe (plus DokanSetup_v2.exe when shard=installer,
+# or fsx.exe, fstest/dokan_fstest.exe, and driver_test/dokan_driver_test.exe when simulate=none).
 #
 # Environment:
-#   GUEST_TEST_TIMEOUT    Seconds before a running shard is declared hung (default: 1800; 300 for bugcheck, 120 for hang).
-#   GUEST_IDLE_TIMEOUT    Seconds of SSH output silence before a running shard is declared hung
-#                         (default: 300; 0 for simulate=hang; set 0 to disable).
+#   GUEST_TEST_TIMEOUT       Seconds before a running shard is declared hung (default: 1800; 300 for bugcheck, 120 for hang).
+#   GUEST_IDLE_TIMEOUT       Seconds of SSH output silence before a running shard is declared hung
+#                            (default: 300; 0 for simulate=hang; set 0 to disable).
+#   INSTALLER_REBOOT_TIMEOUT Seconds to wait for the guest reboot between PreReboot and PostReboot phases (default: 240).
 #   SSH_PORT              Loopback port forwarded to guest SSH (default: 2222; override for concurrent local runs).
 #   QEMU_CPU              Override the QEMU -cpu model (for investigations).
 #   BOOT_MAX_ATTEMPTS     Number of fresh-overlay boot attempts before failing (default: 4).
@@ -33,6 +35,10 @@ if [[ ! "$SHARD" =~ ^[a-zA-Z0-9_-]+$ ]]; then
   exit 2
 fi
 case "$SIMULATE" in none|bugcheck|hang) ;; *) echo "ERROR: invalid simulate mode '$SIMULATE'. $usage" >&2; exit 2 ;; esac
+if [[ "$SHARD" == "installer" && "$SIMULATE" != "none" ]]; then
+  echo "ERROR: simulate mode '$SIMULATE' is not supported with shard 'installer'. $usage" >&2
+  exit 2
+fi
 
 if [[ "$SIMULATE" == "hang" ]]; then
   GUEST_TEST_TIMEOUT="${GUEST_TEST_TIMEOUT:-120}"
@@ -48,12 +54,14 @@ SSH_PORT="${SSH_PORT:-2222}"
 BOOT_MAX_ATTEMPTS="${BOOT_MAX_ATTEMPTS:-4}"
 BOOT_ATTEMPT_TIMEOUT="${BOOT_ATTEMPT_TIMEOUT:-60}"
 BOOT_STALL_DIAG_DELAY="${BOOT_STALL_DIAG_DELAY:-5}"
+INSTALLER_REBOOT_TIMEOUT="${INSTALLER_REBOOT_TIMEOUT:-240}"
 if [[ ! "$GUEST_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$GUEST_IDLE_TIMEOUT" =~ ^[0-9]+$ ]] \
     || [[ ! "$BOOT_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BOOT_ATTEMPT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
-    || [[ ! "$BOOT_STALL_DIAG_DELAY" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: GUEST_TEST_TIMEOUT, BOOT_MAX_ATTEMPTS, and BOOT_ATTEMPT_TIMEOUT must be positive integers; GUEST_IDLE_TIMEOUT and BOOT_STALL_DIAG_DELAY must be non-negative integers." >&2
+    || [[ ! "$BOOT_STALL_DIAG_DELAY" =~ ^[0-9]+$ ]] \
+    || [[ ! "$INSTALLER_REBOOT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: GUEST_TEST_TIMEOUT, BOOT_MAX_ATTEMPTS, BOOT_ATTEMPT_TIMEOUT, and INSTALLER_REBOOT_TIMEOUT must be positive integers; GUEST_IDLE_TIMEOUT and BOOT_STALL_DIAG_DELAY must be non-negative integers." >&2
   exit 2
 fi
 
@@ -73,7 +81,9 @@ MON_SOCK="$WORK_DIR/monitor.sock"
 SERIAL_LOG="$RESULTS_DIR/serial.log"
 BUGCHECK_LOG="$WORK_DIR/bugcheck_events.txt"
 chmod 600 "$SSH_KEY"
-: > "$SERIAL_LOG"
+if [[ "$SHARD" != "installer" ]]; then
+  : > "$SERIAL_LOG"
+fi
 
 log "Host CPU: $(host_cpu_model); QEMU CPU model: $QEMU_CPU"
 
@@ -82,7 +92,16 @@ validate_payload() {
     echo "ERROR: payload is missing $PAYLOAD_DIR/DokanSetup.exe." >&2
     exit 1
   fi
-  if [[ "$SIMULATE" == "none" ]]; then
+  if [[ "$SHARD" == "installer" ]]; then
+    if [[ ! -f "$PAYLOAD_DIR/DokanSetup_v2.exe" ]]; then
+      echo "ERROR: payload is missing $PAYLOAD_DIR/DokanSetup_v2.exe." >&2
+      exit 1
+    fi
+    if [[ ! -f "$REPO_ROOT/tests/installer/verify_installer_coexistence.ps1" ]]; then
+      echo "ERROR: missing $REPO_ROOT/tests/installer/verify_installer_coexistence.ps1." >&2
+      exit 1
+    fi
+  elif [[ "$SIMULATE" == "none" ]]; then
     if [[ ! -f "$PAYLOAD_DIR/fsx.exe" || ! -f "$PAYLOAD_DIR/fstest/dokan_fstest.exe" || ! -f "$PAYLOAD_DIR/driver_test/dokan_driver_test.exe" ]]; then
       echo "ERROR: payload is incomplete (need DokanSetup.exe, fsx.exe, fstest/dokan_fstest.exe, driver_test/dokan_driver_test.exe under $PAYLOAD_DIR)." >&2
       exit 1
@@ -121,9 +140,9 @@ trap cleanup EXIT
 
 start_qemu() {
   stop_qemu
-  rm -f "$OVERLAY_IMG" "$MON_SOCK"
+  rm -f "$OVERLAY_IMG" "$MON_SOCK" || return 1
   # Throw-away copy-on-write overlay: the cached base image is never modified.
-  qemu-img create -q -f qcow2 -b "$BASE_IMG" -F qcow2 "$OVERLAY_IMG"
+  qemu-img create -q -f qcow2 -b "$BASE_IMG" -F qcow2 "$OVERLAY_IMG" || return 1
   qemu-system-x86_64 \
     -enable-kvm \
     -machine q35,accel=kvm \
@@ -273,24 +292,31 @@ wait_for_ssh() {
 # the repository (with fsx.exe where they expect it), and the dokan_fstest / IFSTest runners + baselines.
 stage_guest_files() {
   local stage="$WORK_DIR/guest-ci"
-  rm -rf "$stage"
-  mkdir -p "$stage/repo/samples/fstools/src/fsx" "$stage/repo/scripts" "$stage/repo/tests/ifstest/baselines"
-  cp "$PAYLOAD_DIR/DokanSetup.exe" "$stage/"
-  if [[ -f "$PAYLOAD_DIR/fsx.exe" ]]; then
-    cp "$PAYLOAD_DIR/fsx.exe" "$stage/repo/samples/fstools/src/fsx/"
+  rm -rf "$stage" || return 1
+  if [[ "$SHARD" == "installer" ]]; then
+    mkdir -p "$stage" || return 1
+    cp "$PAYLOAD_DIR/DokanSetup.exe" "$PAYLOAD_DIR/DokanSetup_v2.exe" \
+      "$SCRIPT_DIR/collect_guest_diagnostics.ps1" \
+      "$REPO_ROOT/tests/installer/verify_installer_coexistence.ps1" "$stage/" || return 1
+  else
+    mkdir -p "$stage/repo/samples/fstools/src/fsx" "$stage/repo/scripts" "$stage/repo/tests/ifstest/baselines" || return 1
+    cp "$PAYLOAD_DIR/DokanSetup.exe" "$stage/" || return 1
+    if [[ -f "$PAYLOAD_DIR/fsx.exe" ]]; then
+      cp "$PAYLOAD_DIR/fsx.exe" "$stage/repo/samples/fstools/src/fsx/" || return 1
+    fi
+    if [[ -d "$PAYLOAD_DIR/fstest" ]]; then
+      cp -r "$PAYLOAD_DIR/fstest" "$stage/" || return 1
+    fi
+    if [[ -d "$PAYLOAD_DIR/driver_test" ]]; then
+      cp -r "$PAYLOAD_DIR/driver_test" "$stage/" || return 1
+    fi
+    cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/" || return 1
+    cp "$REPO_ROOT/samples/memfs_test.ps1" "$REPO_ROOT/samples/mirror_test.ps1" "$stage/repo/samples/" || return 1
+    cp "$REPO_ROOT/scripts/run_ifstest.ps1" "$REPO_ROOT/scripts/ifstest_baseline.ps1" "$REPO_ROOT/scripts/fstest_common.ps1" "$REPO_ROOT/scripts/build_helper.ps1" "$stage/repo/scripts/" || return 1
+    cp "$REPO_ROOT/tests/ifstest/baselines"/*.json "$stage/repo/tests/ifstest/baselines/" || return 1
   fi
-  if [[ -d "$PAYLOAD_DIR/fstest" ]]; then
-    cp -r "$PAYLOAD_DIR/fstest" "$stage/"
-  fi
-  if [[ -d "$PAYLOAD_DIR/driver_test" ]]; then
-    cp -r "$PAYLOAD_DIR/driver_test" "$stage/"
-  fi
-  cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/"
-  cp "$REPO_ROOT/samples/memfs_test.ps1" "$REPO_ROOT/samples/mirror_test.ps1" "$stage/repo/samples/"
-  cp "$REPO_ROOT/scripts/run_ifstest.ps1" "$REPO_ROOT/scripts/ifstest_baseline.ps1" "$REPO_ROOT/scripts/fstest_common.ps1" "$REPO_ROOT/scripts/build_helper.ps1" "$stage/repo/scripts/"
-  cp "$REPO_ROOT/tests/ifstest/baselines"/*.json "$stage/repo/tests/ifstest/baselines/"
-  guest_ssh 'Remove-Item -Recurse -Force C:\ci -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path C:\ci | Out-Null'
-  scp "${SCP_OPTS[@]}" -r "$stage"/* "Administrator@127.0.0.1:C:/ci/"
+  guest_ssh 'Remove-Item -Recurse -Force C:\ci -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path C:\ci | Out-Null' || return 1
+  scp "${SCP_OPTS[@]}" -r "$stage"/* "Administrator@127.0.0.1:C:/ci/" || return 1
 }
 
 NMI_INJECTED=false
@@ -405,7 +431,8 @@ DUMP_COLLECTED=false
 # and trampoline files/task state). Runs collect_guest_diagnostics.ps1 staged into C:\ci\ so it
 # never slows passing runs or interferes with MEMORY.DMP collection.
 collect_failure_diagnostics() {
-  local test_rc="$1" dump_rc="$2" diag_file="$RESULTS_DIR/guest_diagnostics.txt"
+  local test_rc="$1" dump_rc="$2" scenario_tag="${3:-}"
+  local diag_file="$RESULTS_DIR/guest_diagnostics${scenario_tag:+-$scenario_tag}.txt"
   log "Collecting failure diagnostics -> $diag_file"
   {
     printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nDump collected: %s\n' \
@@ -416,7 +443,7 @@ collect_failure_diagnostics() {
 
 # Brings the guest back after a crash or hang if needed, then copies logs, scorecards and MEMORY.DMP.
 collect_results() {
-  local test_rc="$1" prev_boot="$2" guest_up=false expect_crash=0 test_rc_zero=0
+  local test_rc="$1" prev_boot="$2" scenario_tag="${3:-}" guest_up=false expect_crash=0 test_rc_zero=0
   if [[ $test_rc -eq 0 ]]; then
     test_rc_zero=1
   fi
@@ -481,9 +508,16 @@ collect_results() {
   " > "$BUGCHECK_LOG" || dump_rc=$?
   cat "$BUGCHECK_LOG"
 
-  scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/dokan_install*.log" "$RESULTS_DIR/" 2>/dev/null || true
-  scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/guest_tests.log" "$RESULTS_DIR/" 2>/dev/null || true
-  scp "${SCP_OPTS[@]}" -r "Administrator@127.0.0.1:C:/ci/fstest-results" "$RESULTS_DIR/" 2>/dev/null || true
+  if [[ "$SHARD" == "installer" ]]; then
+    mkdir -p "$RESULTS_DIR/installer-logs" "$RESULTS_DIR/installer-results"
+    rm -rf "$RESULTS_DIR/installer-logs/$scenario_tag"
+    scp "${SCP_OPTS[@]}" -r "Administrator@127.0.0.1:C:/ci/installer-logs/$scenario_tag" "$RESULTS_DIR/installer-logs/" 2>/dev/null || true
+    scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/installer-results/*.json" "$RESULTS_DIR/installer-results/" 2>/dev/null || true
+  else
+    scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/dokan_install*.log" "$RESULTS_DIR/" 2>/dev/null || true
+    scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/guest_tests.log" "$RESULTS_DIR/" 2>/dev/null || true
+    scp "${SCP_OPTS[@]}" -r "Administrator@127.0.0.1:C:/ci/fstest-results" "$RESULTS_DIR/" 2>/dev/null || true
+  fi
 
   if [[ $dump_rc -eq 42 ]]; then
     log "Collecting C:\\Windows\\MEMORY.DMP"
@@ -502,7 +536,7 @@ collect_results() {
   fi
 
   if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 ) ]]; then
-    collect_failure_diagnostics "$test_rc" "$dump_rc"
+    collect_failure_diagnostics "$test_rc" "$dump_rc" "$scenario_tag"
   fi
 
   # Best-effort graceful shutdown with a 5s cap (overlay is throw-away and artifacts are already copied).
@@ -526,56 +560,148 @@ test_secs=0
 test_rc=0
 collect_rc=0
 
-rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
+boot_guest() {
+  local label="$1" t_boot boot_ok=false boot_attempt elapsed retries_this=0
+  log "Booting guest ($label)"
+  t_boot=$(date +%s)
+  # Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
+  # overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
+  # Retain boot-stall-diag.txt and no-ssh-screen.ppm even when a retry succeeds so transient
+  # stalls still upload monitor dumps in vm-logs.
+  for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
+    if ! start_qemu; then
+      echo "ERROR: failed to launch QEMU for ${label}." >&2
+      return 1
+    fi
+    if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (${label}, max_wait=${BOOT_ATTEMPT_TIMEOUT}s)"; then
+      boot_ok=true
+      break
+    fi
+    if (( boot_attempt < BOOT_MAX_ATTEMPTS )); then
+      retries_this=$((retries_this + 1))
+      boot_retries=$((boot_retries + 1))
+      echo "WARNING: guest not reachable after ${BOOT_ATTEMPT_TIMEOUT}s (boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS}); retrying with a fresh overlay." >&2
+    fi
+  done
+  if [[ "$boot_ok" != true ]]; then
+    echo "ERROR: guest failed to boot after ${BOOT_MAX_ATTEMPTS} attempts." >&2
+    return 1
+  fi
+  elapsed=$(( $(date +%s) - t_boot ))
+  boot_secs=$((boot_secs + elapsed))
+  log "Guest reachable over SSH after ${elapsed}s (boot retries: ${retries_this})"
+}
+
+run_installer_scenario() {
+  local scenario="$1" pre_boot_time="" reboot_before="" base_cmd="" pre_cmd="" post_cmd=""
+  local t_phase scen_rc=0 scen_collect_rc=0 shutdown_rc=0 phase_secs=0
+  SERIAL_LOG="$RESULTS_DIR/serial-${scenario}.log"
+  : > "$SERIAL_LOG"
+  NMI_INJECTED=false
+  DUMP_COLLECTED=false
+  TEST_TIMEOUT_REASON=""
+
+  if ! boot_guest "shard=installer, scenario=${scenario}"; then
+    test_rc=1
+    return 0
+  fi
+
+  pre_boot_time="$(get_guest_boot_time || true)"
+  if ! stage_guest_files; then
+    echo "ERROR: failed to stage installer files for ${scenario}." >&2
+    scen_rc=1
+  else
+    # The baked image clears the pagefile at shutdown only so baking compacts well; skip that on test overlays.
+    guest_ssh "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0" || echo "WARNING: failed to disable ClearPageFileAtShutdown." >&2
+    base_cmd="& C:\\ci\\verify_installer_coexistence.ps1 -Dokan3Installer C:\\ci\\DokanSetup.exe -Dokan2Installer C:\\ci\\DokanSetup_v2.exe -Scenario ${scenario} -StateFile C:\\ci\\state.json -LogDir C:\\ci\\installer-logs\\${scenario} -InstallDevFiles \$true -CleanupSurvivor"
+    pre_cmd="${base_cmd} -Phase PreReboot -ResultsJson C:\\ci\\installer-results\\${scenario}_pre.json"
+    log "Running installer scenario ${scenario} (PreReboot, timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
+    t_phase=$(date +%s)
+    run_guest_with_watchdog "$pre_cmd" || scen_rc=$?
+    phase_secs=$(( $(date +%s) - t_phase ))
+    test_secs=$((test_secs + phase_secs))
+    log "Installer scenario ${scenario} PreReboot exited with code ${scen_rc} after ${phase_secs}s"
+  fi
+
+  if [[ $scen_rc -eq 0 ]]; then
+    reboot_before="$(get_guest_boot_time || true)"
+    if [[ -z "$reboot_before" ]]; then
+      echo "ERROR: failed to read guest LastBootUpTime before rebooting after ${scenario} PreReboot." >&2
+      scen_rc=1
+    elif [[ -n "$pre_boot_time" && "$reboot_before" != "$pre_boot_time" ]]; then
+      echo "ERROR: guest unexpectedly rebooted during ${scenario} PreReboot (${pre_boot_time} -> ${reboot_before})." >&2
+      pre_boot_time="$reboot_before"
+      scen_rc=1
+    else
+      pre_boot_time="$reboot_before"
+      log "Rebooting guest after ${scenario} PreReboot (boot time: ${reboot_before})"
+      guest_ssh 'shutdown.exe /r /t 2 /f' >/dev/null 2>&1 || shutdown_rc=$?
+      if [[ $shutdown_rc -ne 0 && $shutdown_rc -ne 255 ]]; then
+        echo "WARNING: shutdown.exe returned exit code ${shutdown_rc}; still waiting for reboot." >&2
+      fi
+      if wait_for_ssh "$INSTALLER_REBOOT_TIMEOUT" "$reboot_before" "installer ${scenario} reboot (max_wait=${INSTALLER_REBOOT_TIMEOUT}s)"; then
+        pre_boot_time="$(get_guest_boot_time || true)"
+        post_cmd="${base_cmd} -Phase PostReboot -ResultsJson C:\\ci\\installer-results\\${scenario}_post.json"
+        log "Running installer scenario ${scenario} (PostReboot, timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
+        t_phase=$(date +%s)
+        run_guest_with_watchdog "$post_cmd" || scen_rc=$?
+        phase_secs=$(( $(date +%s) - t_phase ))
+        test_secs=$((test_secs + phase_secs))
+        log "Installer scenario ${scenario} PostReboot exited with code ${scen_rc} after ${phase_secs}s"
+      elif kill -0 "$QEMU_PID" 2>/dev/null; then
+        scen_rc=124
+        TEST_TIMEOUT_REASON="reboot timeout after ${scenario} PreReboot (${INSTALLER_REBOOT_TIMEOUT}s)"
+      else
+        scen_rc=1
+      fi
+    fi
+  fi
+
+  collect_results "$scen_rc" "$pre_boot_time" "$scenario" || scen_collect_rc=$?
+  test_rc="$scen_rc"
+  collect_rc="$scen_collect_rc"
+}
+
+rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/installer-logs" \
+  "$RESULTS_DIR/installer-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
   "$RESULTS_DIR/no-ssh-screen.ppm" "$RESULTS_DIR/hang-screen.ppm" \
   "$RESULTS_DIR/boot-stall-diag.txt" \
   "$RESULTS_DIR/guest_tests.log" "$RESULTS_DIR/guest_diagnostics.txt" \
+  "$RESULTS_DIR"/guest_diagnostics-*.txt "$RESULTS_DIR"/serial-*.log \
   "$RESULTS_DIR"/dokan_install*.log
+if [[ "$SHARD" == "installer" ]]; then
+  rm -f "$RESULTS_DIR/serial.log"
+  for scenario in All CoexistenceUninstall2First; do
+    run_installer_scenario "$scenario"
+    if [[ $test_rc -ne 0 || $collect_rc -ne 0 ]]; then
+      break
+    fi
+  done
+else
+  if ! boot_guest "shard=$SHARD, simulate=$SIMULATE"; then
+    exit 1
+  fi
 
-log "Booting guest (shard=$SHARD, simulate=$SIMULATE)"
-t_boot_total=$(date +%s)
-boot_ok=false
-# Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
-# overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
-# Retain boot-stall-diag.txt and no-ssh-screen.ppm even when a retry succeeds so transient
-# stalls still upload monitor dumps in vm-logs.
-for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
-  start_qemu
-  if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (max_wait=${BOOT_ATTEMPT_TIMEOUT}s)"; then
-    boot_ok=true
-    break
-  fi
-  if (( boot_attempt < BOOT_MAX_ATTEMPTS )); then
-    boot_retries=$((boot_retries + 1))
-    echo "WARNING: guest not reachable after ${BOOT_ATTEMPT_TIMEOUT}s (boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS}); retrying with a fresh overlay." >&2
-  fi
-done
-if [[ "$boot_ok" != true ]]; then
-  echo "ERROR: guest failed to boot after ${BOOT_MAX_ATTEMPTS} attempts." >&2
-  exit 1
+  pre_boot_time="$(get_guest_boot_time || true)"
+  stage_guest_files
+
+  guest_cmd="& C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
+  case "$SIMULATE" in
+    bugcheck) guest_cmd+=" -SimulateBugCheck" ;;
+    hang) guest_cmd+=" -SimulateHang" ;;
+    none|*) ;;
+  esac
+
+  log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
+  t_test=$(date +%s)
+  test_rc=0
+  run_guest_with_watchdog "$guest_cmd" || test_rc=$?
+  test_secs=$(( $(date +%s) - t_test ))
+  log "Guest tests exited with code $test_rc after ${test_secs}s"
+
+  collect_rc=0
+  collect_results "$test_rc" "$pre_boot_time" || collect_rc=$?
 fi
-boot_secs=$(( $(date +%s) - t_boot_total ))
-log "Guest reachable over SSH after ${boot_secs}s (boot retries: ${boot_retries})"
-
-pre_boot_time="$(get_guest_boot_time || true)"
-stage_guest_files
-
-guest_cmd="& C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
-case "$SIMULATE" in
-  bugcheck) guest_cmd+=" -SimulateBugCheck" ;;
-  hang) guest_cmd+=" -SimulateHang" ;;
-  none|*) ;;
-esac
-
-log "Running: $guest_cmd (timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
-t_test=$(date +%s)
-test_rc=0
-run_guest_with_watchdog "$guest_cmd" || test_rc=$?
-test_secs=$(( $(date +%s) - t_test ))
-log "Guest tests exited with code $test_rc after ${test_secs}s"
-
-collect_rc=0
-collect_results "$test_rc" "$pre_boot_time" || collect_rc=$?
 
 cat <<EOF
 === Summary ===
