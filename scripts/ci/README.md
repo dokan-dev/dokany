@@ -21,11 +21,11 @@ and minimal `{0,0}` with `DOKAN_ENABLE_NETWORK_FS=0` and
 (`mustfix.qls` blocking + uploaded to GitHub Code Scanning under
 `dokan3-whcp-mustfix` and `dokan3-whcp-mustfix-minimal` on same-repo runs, plus
 per-config raw `mustfix.qls` and `recommended.qls` SARIF artifacts).
-Repository-wide CodeQL (`security-extended`) for `dokan.sln`, `tests/fstest/`,
-`tests/driver_test/`, Python scripts, and GitHub Actions workflows runs under
-separate SARIF categories in
+Repository-wide CodeQL (`security-extended`) for `dokan.sln`,
+`dokan_wix/WiXCA/`, `tests/fstest/`, `tests/driver_test/`, Python scripts, and
+GitHub Actions workflows runs under separate SARIF categories in
 [`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), while
-SonarCloud (`Debug|x64`) runs in
+SonarCloud (`Debug|x64`, covering `dokan.sln` and `dokan_wix/WiXCA/`) runs in
 [`.github/workflows/sonarcloud.yml`](../../.github/workflows/sonarcloud.yml).
 On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
 [`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)
@@ -49,6 +49,8 @@ On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
             ├────────────────────────────────────┤                              ▼
             │ Prepare VM image (×4, cached)      │──────────────────────────► Test (<os>, shard1|shard2)
             └────────────────────────────────────┘                            (×8, Linux + QEMU/KVM)
+                                                 │                            Test installer & coexistence
+                                                 └──────────────────────────► (server2022, Linux + QEMU/KVM)
                                                                                         │ crash or hang
                                                                                         ▼
                                                                                 Find crash dumps
@@ -65,13 +67,14 @@ On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
 
 | Job | Runner | What it does |
 | :--- | :--- | :--- |
-| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, runs [`sys/tools/ci_hygiene_check.py`](../../sys/tools/ci_hygiene_check.py) (Layer 1 `sys/core/` header/token/wide-literal firewall, `sys/public.h` self-containment, pure ASCII/no-BOM/LF, default `DOKAN_ENABLE_*`/`DOKAN_TREAT_WARNING_AS_ERROR` toggles, and `sys/sys.vcxproj*` manifest parity), and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & `codeql.yml`'s third-party SARIF filter, [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), [`check_known_issues.py`](../../tests/driver_test/scripts/check_known_issues.py) (strict JSON/doc sync and zero-`DISABLED_` enforcement for [`tests/driver_test/baselines/dokan_driver.json`](../../tests/driver_test/baselines/dokan_driver.json) and [`KNOWN_ISSUES.md`](../../tests/driver_test/KNOWN_ISSUES.md)), [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks), and `sys/tools/ci_hygiene_check.py --self-test`, plus [`tests/bench/scripts/test_compare_bench.py`](../../tests/bench/scripts/test_compare_bench.py), [`tests/bench/v2_baseline.json`](../../tests/bench/v2_baseline.json) schema validation, [`scripts/run_bench.ps1`](../run_bench.ps1) helper tests, and [`vm/run_vm_bench.sh`](vm/run_vm_bench.sh) mock-QEMU tests, and local-release contract checks (standalone PowerShell script AST guard against CI env vars, `build_helper.ps1` helper tests, `sign.ps1` mock-`signtool` tests, and `dokan_wix/dokan.ddf` manifest parity). Skipped on `schedule` and `crash_selftest` runs. |
+| `Validate CI scripts` | `ubuntu-latest` | Runs `shellcheck` on CI shell scripts, checks non-`/utf-8` C/C++ files are pure ASCII, runs [`sys/tools/ci_hygiene_check.py`](../../sys/tools/ci_hygiene_check.py) (Layer 1 `sys/core/` header/token/wide-literal firewall, `sys/public.h` self-containment, pure ASCII/no-BOM/LF, default `DOKAN_ENABLE_*`/`DOKAN_TREAT_WARNING_AS_ERROR` toggles, and `sys/sys.vcxproj*` manifest parity), and executes [`test_ci_scripts.sh`](test_ci_scripts.sh): behavioral unit tests for `cleanup-pr-caches.yml` (`jq` run matcher & `prune-master-caches`), [`test_ifstest_baseline.ps1`](test_ifstest_baseline.ps1) (HLK IFSTest parser, baseline resolver, evaluator, `expected_groups`, `fstest_common.ps1` helpers, PowerShell AST `-t`/`-g`/`$Configs` cross-check, and live scorecard emission), `scripts/ci/install_cygwin.ps1` (`Assert-CygwinGpgVerification`), Driver Verifier checks in `vm/provisioning/verifier_helpers.ps1`, Session-1 trampoline & VM boot-retry/idle-watchdog logic, [`classify_changes.py`](classify_changes.py) (`code`/`sonar`/`driver`/`fstest`/`fstest-build`/`codeql-*` path modes), `codeql-driver.yml`'s SARIF `%SRCROOT%` path normalizer & [`filter_codeql_sarif.py`](filter_codeql_sarif.py), [`lint_ifstest_baselines.py`](lint_ifstest_baselines.py) (strict RFC 8259 lint & canonical formatting for [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/)), [`check_known_issues.py`](../../tests/driver_test/scripts/check_known_issues.py) (strict JSON/doc sync and zero-`DISABLED_` enforcement for [`tests/driver_test/baselines/dokan_driver.json`](../../tests/driver_test/baselines/dokan_driver.json) and [`KNOWN_ISSUES.md`](../../tests/driver_test/KNOWN_ISSUES.md)), [`test_summarize_vm_results.py`](test_summarize_vm_results.py) (Markdown summary plus live PowerShell and static C++ scorecard contract checks), `sys/tools/ci_hygiene_check.py --self-test`, [`tests/bench/scripts/test_compare_bench.py`](../../tests/bench/scripts/test_compare_bench.py), [`tests/bench/v2_baseline.json`](../../tests/bench/v2_baseline.json) schema validation, [`scripts/run_bench.ps1`](../run_bench.ps1) helper tests, [`vm/run_vm_bench.sh`](vm/run_vm_bench.sh) mock-QEMU tests, and local-release contract checks (standalone PowerShell script AST guard against CI env vars, `build_helper.ps1` helper tests, `sign.ps1` mock-`signtool` tests, and `dokan_wix/dokan.ddf` manifest parity). Skipped on `schedule` and `crash_selftest` runs. |
 | `Test sys/core (Linux GCC + Clang ASan/UBSan)` | `ubuntu-latest` | Compiles and runs [`tests/sys_core/`](../../tests/sys_core/) with both GCC and Clang (`-Werror`, `-fsanitize=address,undefined -fno-sanitize-recover=all`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`), verifying portable Layer 1 `sys/core/` C11 logic on Linux. Skipped on `schedule` and `crash_selftest` runs. |
-| `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle, runs `chocolatey/package.ps1 -SkipPack`, and verifies `dokan_wix/dokan.ddf` Release CAB inputs exist. Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
-| `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off`), verifies `dokan_wix/dokan.ddf` Debug CAB inputs exist, rebuilds `sys/sys.vcxproj` across all 4 minimal `{0,0}` configs (`Release`/`Debug` × `x64`/`ARM64` with `/p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 /p:DOKAN_TREAT_WARNING_AS_ERROR=true`), and builds/runs [`tests/sys_core/`](../../tests/sys_core/) under Windows MSVC ASan (`Release|x64`, `SYS_CORE_WERROR=ON`, `ctest --interactive-debug-mode 0`) via [`scripts/cmake_test_helper.ps1`](../cmake_test_helper.ps1). Skipped on `schedule` and `crash_selftest` runs. |
+| `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle, verifies `dokan_wix/dokan.ddf` Release CAB inputs exist, smoke-tests [`tests/packaging/test_cmake_config.ps1`](../../tests/packaging/test_cmake_config.ps1) (`-TestFuse`) against an `msiexec /a` administrative extract of `Dokan_x64.msi`, and packs + verifies `dokany3.<version>.nupkg` via [`chocolatey/package.ps1`](../../chocolatey/package.ps1). Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
+| `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off`), verifies `dokan_wix/dokan.ddf` Debug CAB inputs exist, rebuilds `sys/sys.vcxproj` across all 4 minimal `{0,0}` configs (`Release`/`Debug` × `x64`/`ARM64` with `/p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 /p:DOKAN_TREAT_WARNING_AS_ERROR=true`), builds `dokan_wix/WiXCA/WiXCA.vcxproj` `Debug` for `x64` and `ARM64`, and builds/runs [`tests/sys_core/`](../../tests/sys_core/) under Windows MSVC ASan (`Release|x64`, `SYS_CORE_WERROR=ON`, `ctest --interactive-debug-mode 0`) via [`scripts/cmake_test_helper.ps1`](../cmake_test_helper.ps1). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests), `dokan_driver_test.exe` (static CRT, Server 2016 import gate, `--gtest_list_tests` smoke check), and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests, unchanged `fstest`-only layout) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
 | `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
 | `Test (<os>, <shard>)` | `ubuntu-latest` | Depends on `Build, sign and package`, `Build test tools`, and `Prepare VM image`. Restores the cached image, downloads `dokan-test-payload` and `dokan-test-tools` via `actions/download-artifact`, and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (QEMU/KVM) and [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) inside the guest. |
+| `Test installer & coexistence (server2022)` | `ubuntu-latest` | Depends on `Build, sign and package` and `Prepare VM image`. Restores the cached Server 2022 image, downloads `dokan-test-payload`, fetches/caches SHA-256-verified Dokan `2.3.1.1000` (staged as `DokanSetup_v2.exe`), and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (`installer` shard, `GUEST_TEST_TIMEOUT=900` per phase inside a 60-minute job timeout) executing [`tests/installer/verify_installer_coexistence.ps1`](../../tests/installer/verify_installer_coexistence.ps1) `All` and `CoexistenceUninstall2First` on separate fresh overlays with a clean reboot between `PreReboot` and `PostReboot`. |
 | `Find crash dumps` / `Analyze crash dumps` | `ubuntu-latest` / `windows-2022` | When any `crash-dump-*-a<attempt>` artifact exists for the current run attempt, [`analyze_crash_dumps.ps1`](analyze_crash_dumps.ps1) runs `kd.exe` with `dokan3.sys`/`dokan3.pdb`, uploads the full reports in the `crash-analysis` artifact, and writes a summary to the job summary. |
 | `Crash-capture self-test (server2022)` | `ubuntu-latest` | Manual only (`workflow_dispatch` `crash_selftest` input: `bugcheck` or `hang`). Depends only on `Prepare VM image (server2022)` and `Build, sign and package` (skips `Build test tools`), and crashes or hangs a Server 2022 VM with Dokan loaded to verify the dump and `kd.exe` pipeline end to end. |
 
@@ -135,8 +138,9 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
 Dumps are uploaded as `crash-dump-<os>-<shard>-a<run_attempt>` and analyzed by `kd.exe` with
 `.reload /f dokan3.sys`, `!analyze -v`, `kP 30`, `dv /t /i /V`, `lmvm dokan3`, `!running -it`, `!locks`,
 `!stacks 2 dokan`, and `!verifier 0x1`. The full raw output is uploaded in the `crash-analysis` artifact,
-and key bugcheck/stack/lock/Dokan/Verifier sections are posted to the job summary. Every crash or hang
-on all 8 matrix legs fails hard.
+and key bugcheck/stack/lock/Dokan/Verifier sections are posted to the job
+summary. Every crash or hang on all 8 `vm-test` matrix legs and
+`vm-installer-test` fails hard.
 
 ## VM images
 
@@ -161,7 +165,8 @@ at bake shutdown, and runs `Optimize-Volume -DriveLetter C -ReTrim` (with QEMU
 disk; `actions/cache` compresses the result (~2.6–3.9 GiB per OS).
 
 [`vm/image_cache_key.sh`](vm/image_cache_key.sh) computes the deterministic per-OS cache key shared by
-`vm-image`, `vm-test`, and `crash-selftest`. It hashes `scripts/ci/vm/os/<os>.env`,
+`vm-image`, `vm-test`, `vm-installer-test`, and `crash-selftest`. It hashes
+`scripts/ci/vm/os/<os>.env`,
 `scripts/ci/vm/bake_image.sh`, `scripts/ci/vm/provisioning/**`,
 `scripts/install_wlk_ifstest.ps1`, and `cert/DokanCA.cer` (deliberately omitting runtime-only
 `scripts/ci/vm/common.sh` so `QEMU_CPU` launch tweaks do not rebake the cached images). Updating one `<os>.env` only rebakes that OS;
@@ -225,7 +230,11 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
   key (`56405CF6FCC81574682A5D561A698DE9E2E56300`, fetched fresh each run with cached outage fallback and `GOODSIG` + `VALIDSIG` enforcement); Win32-OpenSSH (`bake_image.sh`), HLK IFSTest MSIs/CABs
   (`scripts/install_wlk_ifstest.ps1`), and `dokan_fstest` dependencies
   ([`tests/fstest/deps.json`](../../tests/fstest/deps.json)) are SHA-256 verified. Build and analysis caches (`wdk-nuget` via [`.github/actions/restore-wdk-nuget`](../../.github/actions/restore-wdk-nuget/action.yml),
-  `wix-nuget`, `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`, `fstest-deps`, `codeql-whcp`,
+  `wix-nuget`, `wixca-nuget` (via
+  [`.github/actions/restore-wixca-nuget`](../../.github/actions/restore-wixca-nuget/action.yml)),
+  `dokan2-installer` (SHA-256 verified against pinned Dokan `2.3.1.1000`),
+  `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`, `fstest-deps`,
+  `codeql-whcp`,
   `sonar-scanner`, `sonar-cache`, and `doxygen-linux`) are read-only on pull requests (`actions/cache/save` is skipped), and any
   VM-image caches created by a pull request are scoped to `refs/pull/<N>/merge`
   (so they cannot replace `master` images) and cleaned up by
@@ -280,4 +289,7 @@ scripts/ci/vm/bake_image.sh server2022 ~/dokan-vm/server2022
 scripts/ci/vm/run_vm_tests.sh ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-1 shard1
 # Override SSH_PORT (default 2222) when running multiple shards concurrently on the same host:
 SSH_PORT=2223 scripts/ci/vm/run_vm_tests.sh ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-2 shard2
+# Installer & coexistence (copy Dokan 2.3.1.1000 as DokanSetup_v2.exe):
+scripts/ci/vm/run_vm_tests.sh \
+  ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-inst installer
 ```

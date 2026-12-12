@@ -206,6 +206,8 @@ jobs:
             elif startswith("msys2-toolchains-") then "msys2"
             elif startswith("wdk-nuget-") then "wdk-nuget"
             elif startswith("wix-nuget-") then "wix-nuget"
+            elif startswith("wixca-nuget-") then "wixca-nuget"
+            elif startswith("dokan2-installer-") then "dokan2-installer"
             elif startswith("fstest-tools-bin-") then "fstest-tools-bin"
             elif startswith("driver-test-bin-") then "driver-test-bin"
             elif startswith("fstest-deps-") then "fstest-deps"

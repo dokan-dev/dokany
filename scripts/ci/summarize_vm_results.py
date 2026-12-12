@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Summarizes dokan_fstest, dokan_driver_test, and HLK IFSTest JSON scorecards.
+"""Summarizes VM test JSON scorecards into GitHub-Flavored Markdown.
 
-Reads JSON scorecards produced inside a CI VM shard (under
-``$RUNNER_TEMP/vm-results/fstest-results``) and writes GitHub-Flavored Markdown
+Reads JSON scorecards produced inside a CI VM shard (dokan_fstest,
+dokan_driver_test, HLK IFSTest, or installer_coexistence) and writes Markdown
 tables plus FAIL/XPASS/truncation diagnostics to ``$GITHUB_STEP_SUMMARY`` (or
 stdout when ``--summary-file`` is omitted).
 """
@@ -93,15 +93,17 @@ def _load_scorecards(
     list[tuple[str, dict[str, Any]]],
     list[tuple[str, dict[str, Any]]],
     list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
     list[str],
 ]:
   fstest_cards: list[tuple[str, dict[str, Any]]] = []
   driver_test_cards: list[tuple[str, dict[str, Any]]] = []
   ifstest_cards: list[tuple[str, dict[str, Any]]] = []
+  installer_cards: list[tuple[str, dict[str, Any]]] = []
   parse_errors: list[str] = []
 
   if not results_dir.is_dir():
-    return fstest_cards, driver_test_cards, ifstest_cards, parse_errors
+    return fstest_cards, driver_test_cards, ifstest_cards, installer_cards, parse_errors
 
   for path in sorted(results_dir.glob('*.json'), key=lambda p: p.name):
     try:
@@ -120,10 +122,19 @@ def _load_scorecards(
       ifstest_cards.append((path.name, data))
     elif suite == 'dokan_driver_test':
       driver_test_cards.append((path.name, data))
+    elif suite == 'installer_coexistence':
+      installer_cards.append((path.name, data))
     else:
       fstest_cards.append((path.name, data))
 
-  return fstest_cards, driver_test_cards, ifstest_cards, parse_errors
+  installer_cards.sort(
+      key=lambda item: (
+          _installer_card_label(item[0], item[1])[0],
+          {'PreReboot': 0, 'PostReboot': 1}.get(_installer_card_label(item[0], item[1])[1], 2),
+          item[0],
+      )
+  )
+  return fstest_cards, driver_test_cards, ifstest_cards, installer_cards, parse_errors
 
 
 def _card_label(filename: str, data: dict[str, Any]) -> tuple[str, str]:
@@ -288,18 +299,82 @@ def _append_gtest_table_section(
   lines.append('')
 
 
+def _installer_card_label(filename: str, data: dict[str, Any]) -> tuple[str, str, str]:
+  scenario = str(data.get('scenario') or '').strip() or Path(filename).stem
+  phase = str(data.get('phase') or '').strip() or '-'
+  arch = str(data.get('arch') or '').strip() or '-'
+  return scenario, phase, arch
+
+
+def _collect_installer_diagnostics(
+    filename: str,
+    data: dict[str, Any],
+) -> list[str]:
+  scenario, phase, arch = _installer_card_label(filename, data)
+  checks = data.get('checks')
+  checks_list = checks if isinstance(checks, list) else []
+  fails = [c for c in checks_list if isinstance(c, dict) and c.get('status') == 'FAIL']
+  raw_exit = data.get('exit_code')
+  exit_code = _as_int(raw_exit, 0)
+  if not fails and exit_code == 0 and isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+    return []
+
+  lines: list[str] = [
+      f'#### Installer & Coexistence: `{_escape_md_inline(scenario)}` '
+      f'({_escape_md_inline(phase)}, {_escape_md_inline(arch)})'
+  ]
+  if not fails:
+    if not isinstance(raw_exit, int) or isinstance(raw_exit, bool):
+      lines.append('- Missing or non-integer `exit_code`.')
+    else:
+      lines.append(f'- Exited with code `{exit_code}`.')
+  for c in fails:
+    name = _escape_md_inline(str(c.get('name') or '<unknown>'))
+    detail = _escape_md_inline(str(c.get('detail') or ''))
+    detail_part = f' — {detail}' if detail else ''
+    lines.append(f'- **FAIL** `{name}`{detail_part}')
+  lines.append('')
+  return lines
+
+
+def _append_installer_table_section(
+    lines: list[str],
+    cards: list[tuple[str, dict[str, Any]]],
+) -> None:
+  if not cards:
+    return
+  lines.append('### Installer & Coexistence')
+  lines.append('')
+  lines.append('| Scenario | Phase | Arch | Total | Pass | Fail | Skip | Result |')
+  lines.append('| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :--- |')
+  for fname, data in cards:
+    scenario, phase, arch = _installer_card_label(fname, data)
+    summary = data['summary']
+    total = _as_int(summary.get('total'))
+    passed = _as_int(summary.get('pass'))
+    fail = _as_int(summary.get('fail'))
+    skipped = _as_int(summary.get('skipped'))
+    result = _format_result(data.get('exit_code'), summary)
+    lines.append(
+        f'| `{_escape_md_cell(scenario)}` | {_escape_md_cell(phase)} | {_escape_md_cell(arch)} '
+        f'| {total} | {passed} | {fail} | {skipped} | {_escape_md_cell(result)} |'
+    )
+  lines.append('')
+
+
 def render_summary_markdown(results_dir: Path, title: str) -> str:
   """Renders a GitHub-Flavored Markdown summary for all scorecards in results_dir."""
-  fstest_cards, driver_test_cards, ifstest_cards, parse_errors = _load_scorecards(results_dir)
+  fstest_cards, driver_test_cards, ifstest_cards, installer_cards, parse_errors = _load_scorecards(results_dir)
   lines: list[str] = [f'## {_escape_md_inline(title)}', '']
 
-  if not fstest_cards and not driver_test_cards and not ifstest_cards and not parse_errors:
+  if not fstest_cards and not driver_test_cards and not ifstest_cards and not installer_cards and not parse_errors:
     lines.append('_No test scorecard JSON files were found._')
     lines.append('')
     return '\n'.join(lines)
 
   _append_gtest_table_section(lines, 'dokan_fstest', fstest_cards)
   _append_gtest_table_section(lines, 'dokan_driver_test', driver_test_cards)
+  _append_installer_table_section(lines, installer_cards)
 
   if ifstest_cards:
     lines.append('### HLK IFSTest')
@@ -344,6 +419,8 @@ def render_summary_markdown(results_dir: Path, title: str) -> str:
     detail_lines.extend(_collect_card_diagnostics('dokan_driver_test', fname, data))
   for fname, data in ifstest_cards:
     detail_lines.extend(_collect_card_diagnostics('HLK IFSTest', fname, data))
+  for fname, data in installer_cards:
+    detail_lines.extend(_collect_installer_diagnostics(fname, data))
   if parse_errors:
     detail_lines.append('#### Unreadable Scorecards')
     for err in parse_errors:
@@ -363,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       '--results-dir',
       required=True,
-      help='Directory containing dokan_fstest / dokan_driver_test / HLK IFSTest JSON scorecards.',
+      help='Directory containing VM test JSON scorecards.',
   )
   parser.add_argument(
       '--title',

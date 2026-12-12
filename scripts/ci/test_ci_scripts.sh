@@ -8,10 +8,10 @@
 #   3. scripts/ci/install_cygwin.ps1 Assert-CygwinGpgVerification (GOODSIG/EXPKEYSIG/REVKEYSIG)
 #   4. scripts/ci/vm/provisioning/verifier_helpers.ps1 Driver Verifier guards
 #   5. scripts/ci/vm/run_guest_tests.ps1 Session-0 trampoline & .ps1 syntax checks
-#   6. scripts/ci/vm/run_vm_tests.sh staging, boot retries, idle watchdog, & stall diagnostics
+#   6. scripts/ci/vm/run_vm_tests.sh staging, boot retries, idle watchdog, installer shard (fresh overlays, reboot, staging failure), & stall diagnostics
 #   7. scripts/ci/vm/image_cache_key.sh determinism & independence from runtime-only common.sh
 #   8. scripts/ci/classify_changes.py path modes (code/sonar/driver/fstest/fstest-build/codeql-*) & git-diff collection
-#   9. codeql-driver.yml SARIF %SRCROOT% path normalizer & codeql.yml third-party SARIF filter
+#   9. codeql-driver.yml SARIF %SRCROOT% path normalizer & scripts/ci/filter_codeql_sarif.py
 #  10. scripts/ci/lint_ifstest_baselines.py strict RFC 8259 formatting lints
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
 #  12. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene self-tests
@@ -164,6 +164,15 @@ cache_pages = json.dumps({
          'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 120},
         {'id': 46, 'ref': 'refs/heads/master', 'key': 'sonar-cache-Windows-old',
          'created_at': '2026-11-27T16:00:00Z', 'last_accessed_at': '2026-11-27T16:00:00Z', 'size_in_bytes': 120},
+        # wixca-nuget and dokan2-installer each keep newest and prune stale older entry
+        {'id': 461, 'ref': 'refs/heads/master', 'key': 'wixca-nuget-new',
+         'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 5},
+        {'id': 462, 'ref': 'refs/heads/master', 'key': 'wixca-nuget-old',
+         'created_at': '2026-11-27T16:00:00Z', 'last_accessed_at': '2026-11-27T16:00:00Z', 'size_in_bytes': 5},
+        {'id': 463, 'ref': 'refs/heads/master', 'key': 'dokan2-installer-2.3.1.1000-new',
+         'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 20},
+        {'id': 464, 'ref': 'refs/heads/master', 'key': 'dokan2-installer-2.3.0.1000-old',
+         'created_at': '2026-11-27T16:00:00Z', 'last_accessed_at': '2026-11-27T16:00:00Z', 'size_in_bytes': 20},
         # Non-master ref and unrecognized key must NEVER be pruned
         {'id': 50, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-server2022-{h1}',
          'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 3000},
@@ -185,7 +194,7 @@ prune_out = subprocess.check_output(
     input=cache_pages.encode('utf-8'),
 ).decode('utf-8').splitlines()
 pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
-assert pruned_ids == ['11', '31', '42', '46', '47', '490'], f'Unexpected pruned cache IDs: {pruned_ids}'
+assert pruned_ids == ['11', '31', '42', '46', '462', '464', '47', '490'], f'Unexpected pruned cache IDs: {pruned_ids}'
 
 m_pr_refs = re.search(
     r"read -r -d '' pr_cache_refs_jq_filter <<'PR_CACHE_JQ' \|\| true\n(.*?)\n[ \t]*PR_CACHE_JQ(?:\r?\n|\Z)",
@@ -1094,9 +1103,28 @@ case "$cmd" in
   *"LastBootUpTime"*)
     if [[ -f "$MOCK_STATE/nmi_sent" ]]; then
       echo "2026-11-27T19:05:00.0000000Z"
+    elif [[ -f "$MOCK_STATE/reboot_count" ]]; then
+      echo "2026-11-27T19:0$(cat "$MOCK_STATE/reboot_count"):00.0000000Z"
     else
       echo "2026-11-27T19:00:00.0000000Z"
     fi
+    ;;
+  *"ClearPageFileAtShutdown"*)
+    printf '%s\n' "$cmd" >> "$MOCK_STATE/clear_pagefile_cmds"
+    ;;
+  *"verify_installer_coexistence.ps1"*)
+    printf '%s\n' "$cmd" >> "$MOCK_STATE/installer_cmds"
+    if [[ "${MOCK_UNEXPECTED_REBOOT:-0}" == "1" && "$cmd" == *"-Phase PreReboot"* ]]; then
+      echo "9" > "$MOCK_STATE/reboot_count"
+    fi
+    ;;
+  *"shutdown.exe /r"*)
+    printf '%s\n' "$cmd" >> "$MOCK_STATE/installer_cmds"
+    rcount=0
+    if [[ -f "$MOCK_STATE/reboot_count" ]]; then
+      rcount="$(cat "$MOCK_STATE/reboot_count")"
+    fi
+    echo $((rcount + 1)) > "$MOCK_STATE/reboot_count"
     ;;
   *"run_guest_tests.ps1"*)
     if [[ "${MOCK_HANG_GUEST:-0}" == "1" ]]; then
@@ -1123,6 +1151,11 @@ if [[ -n "${MOCK_STATE:-}" ]]; then
       (cd "$arg" && find . -type f | sort) > "$MOCK_STATE/staged_repo_files"
     elif [[ -d "$arg" && "${arg##*/}" == "driver_test" ]]; then
       (cd "$arg" && find . -type f | sort) > "$MOCK_STATE/staged_driver_test_files"
+    elif [[ "$arg" == *":C:/ci/"* && "${MOCK_FAIL_SCP:-0}" == "1" ]]; then
+      echo "scp: simulated failure" >&2
+      exit 1
+    elif [[ -f "$arg" ]]; then
+      printf '%s\n' "${arg##*/}" >> "$MOCK_STATE/staged_top_files"
     fi
   done
 fi
@@ -1346,7 +1379,125 @@ grep -Fq 'pre-NMI (idle timeout (1s without guest output))' "$RES_3D/boot-stall-
   cat "$RES_3D/boot-stall-diag.txt" >&2
   exit 1
 }
-echo "run_vm_tests.sh boot retry, idle watchdog, & monitor stall diagnostics unit tests passed."
+# 3e. Installer shard runs All and CoexistenceUninstall2First on separate fresh overlays
+# with a guest reboot between PreReboot and PostReboot, without requiring fstest/fsx binaries.
+MOCK_INST_PAY="$VM_TEST_DIR/installer-payload"
+mkdir -p "$MOCK_INST_PAY"
+: > "$MOCK_INST_PAY/DokanSetup.exe"
+rc_3e_missing=0
+./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$VM_TEST_DIR/results-3e-miss" installer >/dev/null 2>&1 || rc_3e_missing=$?
+if [[ $rc_3e_missing -ne 1 ]]; then
+  echo "FAIL (3e): expected exit code 1 when DokanSetup_v2.exe is missing, got $rc_3e_missing" >&2
+  exit 1
+fi
+: > "$MOCK_INST_PAY/DokanSetup_v2.exe"
+rc_3e_sim=0
+./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$VM_TEST_DIR/results-3e-sim" installer bugcheck >/dev/null 2>&1 || rc_3e_sim=$?
+if [[ $rc_3e_sim -ne 2 ]]; then
+  echo "FAIL (3e): expected exit code 2 for installer + bugcheck, got $rc_3e_sim" >&2
+  exit 1
+fi
+rc_3e_rbt=0
+INSTALLER_REBOOT_TIMEOUT=0 ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$VM_TEST_DIR/results-3e-rbt" installer >/dev/null 2>&1 || rc_3e_rbt=$?
+if [[ $rc_3e_rbt -ne 2 ]]; then
+  echo "FAIL (3e): expected exit code 2 for INSTALLER_REBOOT_TIMEOUT=0, got $rc_3e_rbt" >&2
+  exit 1
+fi
+
+STATE_3E="$VM_TEST_DIR/state-3e"
+RES_3E="$VM_TEST_DIR/results-3e"
+mkdir -p "$STATE_3E" "$RES_3E"
+OUT_3E="$VM_TEST_DIR/out-3e.log"
+PATH="$MOCK_BIN:$PATH" \
+  MOCK_STATE="$STATE_3E" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  BOOT_MAX_ATTEMPTS=2 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  INSTALLER_REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3E" installer > "$OUT_3E" 2>&1
+if [[ "$(cat "$STATE_3E/qemu_starts")" != "2" ]]; then
+  echo "FAIL (3e): expected 2 fresh-overlay QEMU starts for installer shard, got $(cat "$STATE_3E/qemu_starts")" >&2
+  cat "$OUT_3E" >&2
+  exit 1
+fi
+for staged in DokanSetup.exe DokanSetup_v2.exe verify_installer_coexistence.ps1 collect_guest_diagnostics.ps1; do
+  grep -Fxq "$staged" "$STATE_3E/staged_top_files" || {
+    echo "FAIL (3e): installer shard did not stage '$staged'" >&2
+    exit 1
+  }
+done
+python3 - "$STATE_3E/installer_cmds" <<'PY'
+import sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    lines = [line.strip() for line in f if line.strip()]
+assert len(lines) == 6, f'Expected 6 guest commands (Pre/reboot/Post x2), got {len(lines)}: {lines}'
+assert '-Scenario All ' in lines[0] and '-Phase PreReboot' in lines[0], lines[0]
+assert 'shutdown.exe /r /t 2 /f' in lines[1], lines[1]
+assert '-Scenario All ' in lines[2] and '-Phase PostReboot' in lines[2], lines[2]
+assert '-Scenario CoexistenceUninstall2First ' in lines[3] and '-Phase PreReboot' in lines[3], lines[3]
+assert 'shutdown.exe /r /t 2 /f' in lines[4], lines[4]
+assert '-Scenario CoexistenceUninstall2First ' in lines[5] and '-Phase PostReboot' in lines[5], lines[5]
+PY
+[[ -f "$RES_3E/serial-All.log" && -f "$RES_3E/serial-CoexistenceUninstall2First.log" ]] || {
+  echo "FAIL (3e): expected per-scenario serial logs in $RES_3E" >&2
+  exit 1
+}
+clear_pf_count="$(wc -l < "$STATE_3E/clear_pagefile_cmds" 2>/dev/null || echo 0)"
+if [[ "$clear_pf_count" != "2" ]]; then
+  echo "FAIL (3e): expected ClearPageFileAtShutdown reset once per scenario (2), got $clear_pf_count" >&2
+  exit 1
+fi
+
+# 3f. Unexpected reboot during PreReboot fails the installer shard before PostReboot.
+STATE_3F="$VM_TEST_DIR/state-3f"
+RES_3F="$VM_TEST_DIR/results-3f"
+mkdir -p "$STATE_3F" "$RES_3F"
+OUT_3F="$VM_TEST_DIR/out-3f.log"
+rc_3f=0
+PATH="$MOCK_BIN:$PATH" \
+  MOCK_STATE="$STATE_3F" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_UNEXPECTED_REBOOT=1 \
+  BOOT_MAX_ATTEMPTS=2 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  INSTALLER_REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3F" installer > "$OUT_3F" 2>&1 || rc_3f=$?
+if [[ $rc_3f -eq 0 ]]; then
+  echo "FAIL (3f): expected non-zero exit when guest unexpectedly reboots during PreReboot" >&2
+  exit 1
+fi
+grep -Fq 'unexpectedly rebooted during All PreReboot' "$OUT_3F" || {
+  echo "FAIL (3f): missing unexpected reboot diagnostic" >&2
+  cat "$OUT_3F" >&2
+  exit 1
+}
+
+# 3g. Staging (scp) failure inside installer shard fails fast without running PreReboot.
+STATE_3G="$VM_TEST_DIR/state-3g"
+RES_3G="$VM_TEST_DIR/results-3g"
+mkdir -p "$STATE_3G" "$RES_3G"
+OUT_3G="$VM_TEST_DIR/out-3g.log"
+rc_3g=0
+PATH="$MOCK_BIN:$PATH" \
+  MOCK_STATE="$STATE_3G" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_FAIL_SCP=1 \
+  BOOT_MAX_ATTEMPTS=2 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3G" installer > "$OUT_3G" 2>&1 || rc_3g=$?
+if [[ $rc_3g -eq 0 ]]; then
+  echo "FAIL (3g): expected non-zero exit when installer file staging fails" >&2
+  exit 1
+fi
+if [[ -f "$STATE_3G/installer_cmds" ]]; then
+  echo "FAIL (3g): installer commands ran despite staging failure" >&2
+  cat "$STATE_3G/installer_cmds" >&2
+  exit 1
+fi
+echo "run_vm_tests.sh boot retry, idle watchdog, installer shard, & monitor stall diagnostics unit tests passed."
 
 echo "=== 4. image_cache_key.sh determinism & independence from common.sh ==="
 KEY_COPY="$WORK_DIR/repo-copy"
@@ -1477,11 +1628,26 @@ for cpp_path in (
     'dokan.sln',
     'scripts/build_helper.ps1',
     'scripts/ci/classify_changes.py',
+    'scripts/ci/filter_codeql_sarif.py',
     '.github/actions/restore-wdk-nuget/action.yml',
     '.github/workflows/codeql.yml',
 ):
     assert classify('codeql-cpp', [cpp_path]) == 'true', cpp_path
 assert classify('codeql-cpp', []) == 'true'
+
+assert classify('codeql-wixca', ['README.md', 'dokan/dokan.c', 'dokan_wix/Dokan_x64.wxs', 'dokan_wix/WiXCA/README.md', '.github/workflows/docs.yml']) == 'false'
+for wixca_path in (
+    'dokan_wix/WiXCA/CustomAction.cpp',
+    'dokan_wix/WiXCA/WiXCA.vcxproj',
+    'dokan_wix/WiXCA/packages.config',
+    'scripts/build_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    'scripts/ci/filter_codeql_sarif.py',
+    '.github/actions/restore-wixca-nuget/action.yml',
+    '.github/workflows/codeql.yml',
+):
+    assert classify('codeql-wixca', [wixca_path]) == 'true', wixca_path
+assert classify('codeql-wixca', []) == 'true'
 
 assert classify('codeql-fstest', ['README.md', 'dokan/dokan.c', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/fstest/baselines/dokan_mirror.json', 'tests/fstest/scripts/check_conformance_docs.py', 'tests/driver_test/src/main.cpp', '.github/workflows/fstest-ntfs.yml']) == 'false'
 for fstest_path in (
@@ -1603,7 +1769,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git_run('add', 'documentations')
     git_run('commit', '-m', 'non-ascii doc')
 
-    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-fstest', 'codeql-driver-test', 'codeql-python', 'codeql-actions'):
+    for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-wixca', 'codeql-fstest', 'codeql-driver-test', 'codeql-python', 'codeql-actions'):
         assert subprocess.check_output(
             ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
             cwd=tmp, text=True,
@@ -1706,13 +1872,14 @@ print('codeql-driver.yml SARIF path normalizer unit tests passed.')
 with open('.github/workflows/codeql.yml', encoding='utf-8') as f:
     codeql_wf = f.read()
 
-m_filter = re.search(
-    r"\$py = @'\n(.*?)\n[ \t]*'@(?:\r?\n|\Z)",
-    codeql_wf,
-    re.S,
-)
-assert m_filter, 'Failed to extract SARIF filter heredoc from codeql.yml'
-sarif_filter = textwrap.dedent(m_filter.group(1))
+assert (
+    r'& python .\scripts\ci\filter_codeql_sarif.py --src-dir $srcDir --dst-dir $dstDir '
+    '--ignore-prefix packages/ --ignore-prefix samples/dokan_memfs/spdlog/'
+) in codeql_wf, 'analyze-cpp is missing expected filter_codeql_sarif.py invocation'
+assert (
+    r'& python .\scripts\ci\filter_codeql_sarif.py --src-dir $srcDir --dst-dir $dstDir '
+    '--ignore-prefix dokan_wix/packages/'
+) in codeql_wf, 'analyze-wixca is missing expected filter_codeql_sarif.py invocation'
 
 codeql_sample = {
     'version': '2.1.0',
@@ -1750,16 +1917,76 @@ with tempfile.TemporaryDirectory() as tmp:
     src_dir = os.path.join(tmp, 'in')
     dst_dir = os.path.join(tmp, 'out')
     os.makedirs(src_dir)
-    os.makedirs(dst_dir)
     with open(os.path.join(src_dir, 'cpp.sarif'), 'w', encoding='utf-8') as f:
         json.dump(codeql_sample, f)
-    subprocess.run(['python3', '-', src_dir, dst_dir], input=sarif_filter.encode('utf-8'), check=True)
+    subprocess.run(
+        [
+            'python3', '-B', 'scripts/ci/filter_codeql_sarif.py',
+            '--src-dir', src_dir,
+            '--dst-dir', dst_dir,
+            '--ignore-prefix', 'packages/',
+            '--ignore-prefix', 'samples/dokan_memfs/spdlog/',
+        ],
+        check=True,
+    )
     with open(os.path.join(dst_dir, 'cpp.sarif'), encoding='utf-8') as f:
         filtered = json.load(f)
 
 kept_rules = [r['ruleId'] for r in filtered['runs'][0]['results']]
 assert kept_rules == ['cpp/keep-dokan', 'cpp/keep-memfs', 'cpp/keep-no-loc'], f'Unexpected kept rules: {kept_rules}'
-print('codeql.yml third-party SARIF filter unit tests passed.')
+
+wixca_sample = {
+    'version': '2.1.0',
+    'runs': [{
+        'results': [
+            {
+                'ruleId': 'cpp/keep-wixca',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'dokan_wix/WiXCA/CustomAction.cpp'}}}],
+            },
+            {
+                'ruleId': 'cpp/drop-wix-pkg',
+                'locations': [{'physicalLocation': {'artifactLocation': {'uri': '.\\dokan_wix\\packages\\WixToolset.WcaUtil.5.0.1\\build\\native\\include\\wcautil.h'}}}],
+            },
+        ],
+    }],
+}
+with tempfile.TemporaryDirectory() as tmp:
+    src_dir = os.path.join(tmp, 'in')
+    dst_dir = os.path.join(tmp, 'out')
+    os.makedirs(src_dir)
+    with open(os.path.join(src_dir, 'wixca.sarif'), 'w', encoding='utf-8') as f:
+        json.dump(wixca_sample, f)
+    subprocess.run(
+        [
+            'python3', '-B', 'scripts/ci/filter_codeql_sarif.py',
+            '--src-dir', src_dir,
+            '--dst-dir', dst_dir,
+            '--ignore-prefix', 'dokan_wix/packages/',
+        ],
+        check=True,
+    )
+    with open(os.path.join(dst_dir, 'wixca.sarif'), encoding='utf-8') as f:
+        wixca_filtered = json.load(f)
+wixca_kept = [r['ruleId'] for r in wixca_filtered['runs'][0]['results']]
+assert wixca_kept == ['cpp/keep-wixca'], f'Unexpected WiXCA kept rules: {wixca_kept}'
+
+# Empty input directory and empty normalized prefix fail cleanly.
+with tempfile.TemporaryDirectory() as tmp:
+    empty_in = os.path.join(tmp, 'empty')
+    os.makedirs(empty_in)
+    res_empty = subprocess.run(
+        ['python3', '-B', 'scripts/ci/filter_codeql_sarif.py', '--src-dir', empty_in, '--dst-dir', os.path.join(tmp, 'out'), '--ignore-prefix', 'packages/'],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_empty.returncode != 0
+    with open(os.path.join(empty_in, 'a.sarif'), 'w', encoding='utf-8') as f:
+        json.dump(wixca_sample, f)
+    res_blank = subprocess.run(
+        ['python3', '-B', 'scripts/ci/filter_codeql_sarif.py', '--src-dir', empty_in, '--dst-dir', os.path.join(tmp, 'out2'), '--ignore-prefix', './'],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_blank.returncode != 0
+print('scripts/ci/filter_codeql_sarif.py unit tests passed.')
 EOF
 
 echo "=== 7. tests/ifstest/baselines strict RFC 8259 lints ==="

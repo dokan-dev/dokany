@@ -1,9 +1,9 @@
 name: CodeQL
 
 # Runs GitHub CodeQL (security-extended) across Dokan's C/C++ codebase
-# (dokan.sln, tests/fstest/, and tests/driver_test/), Python CI/conformance
-# scripts, and GitHub Actions workflows/composite actions using distinct SARIF
-# categories that complement WHCP 26H1 kernel driver analysis
+# (dokan.sln, dokan_wix/WiXCA/, tests/fstest/, and tests/driver_test/), Python
+# CI/conformance scripts, and GitHub Actions workflows/composite actions using
+# distinct SARIF categories that complement WHCP 26H1 kernel driver analysis
 # (codeql-driver.yml, categories: dokan3-whcp-mustfix and
 # dokan3-whcp-mustfix-minimal).
 #
@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       cpp: ${{ steps.detect.outputs.cpp }}
+      wixca: ${{ steps.detect.outputs.wixca }}
       fstest: ${{ steps.detect.outputs.fstest }}
       driver_test: ${{ steps.detect.outputs.driver_test }}
       python: ${{ steps.detect.outputs.python }}
@@ -60,6 +61,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
             {
               echo "cpp=true"
+              echo "wixca=true"
               echo "fstest=true"
               echo "driver_test=true"
               echo "python=true"
@@ -72,6 +74,11 @@ jobs:
             --event "$GITHUB_EVENT_NAME" \
             --before-sha "$BEFORE_SHA" \
             --github-output cpp
+          python3 scripts/ci/classify_changes.py \
+            --mode codeql-wixca \
+            --event "$GITHUB_EVENT_NAME" \
+            --before-sha "$BEFORE_SHA" \
+            --github-output wixca
           python3 scripts/ci/classify_changes.py \
             --mode codeql-fstest \
             --event "$GITHUB_EVENT_NAME" \
@@ -157,60 +164,10 @@ jobs:
           $srcDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif'
           $dstDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif-filtered'
           Remove-Item -LiteralPath $dstDir -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
           # Compiled C/C++ manual builds ignore CodeQL paths-ignore, so filter
           # vendored submodule (samples/dokan_memfs/spdlog/) and defense-in-depth
           # packages/ findings out of the SARIF before uploading.
-          $py = @'
-          import glob
-          import json
-          import os
-          import sys
-
-          src_dir, dst_dir = sys.argv[1], sys.argv[2]
-          ignored_prefixes = ('packages/', 'samples/dokan_memfs/spdlog/')
-
-          def is_ignored(result):
-              locs = result.get('locations') or []
-              if not locs:
-                  return False
-              uri = (
-                  locs[0]
-                  .get('physicalLocation', {})
-                  .get('artifactLocation', {})
-                  .get('uri', '')
-              )
-              if not isinstance(uri, str):
-                  return False
-              norm = uri.replace('\\', '/').lstrip('/')
-              while norm.startswith('./'):
-                  norm = norm[2:]
-              lower = norm.lower()
-              return lower.startswith(ignored_prefixes)
-
-          sarif_files = sorted(glob.glob(os.path.join(src_dir, '*.sarif')))
-          if not sarif_files:
-              raise SystemExit(f'No SARIF files found in {src_dir}')
-
-          total_kept = 0
-          total_dropped = 0
-          for src_path in sarif_files:
-              with open(src_path, encoding='utf-8') as f:
-                  sarif = json.load(f)
-              for run in sarif.get('runs') or []:
-                  results = run.get('results')
-                  if not isinstance(results, list):
-                      continue
-                  kept = [r for r in results if not is_ignored(r)]
-                  total_kept += len(kept)
-                  total_dropped += len(results) - len(kept)
-                  run['results'] = kept
-              dst_path = os.path.join(dst_dir, os.path.basename(src_path))
-              with open(dst_path, 'w', encoding='utf-8') as f:
-                  json.dump(sarif, f)
-          print(f'Filtered {len(sarif_files)} SARIF file(s): kept={total_kept}, dropped={total_dropped}')
-          '@
-          $py | & python - $srcDir $dstDir
+          & python .\scripts\ci\filter_codeql_sarif.py --src-dir $srcDir --dst-dir $dstDir --ignore-prefix packages/ --ignore-prefix samples/dokan_memfs/spdlog/
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to filter CodeQL SARIF files (exit $LASTEXITCODE)"
           }
@@ -228,6 +185,82 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: codeql-sarif-cpp-dokan
+          path: ${{ runner.temp }}/codeql-sarif-filtered/*.sarif
+          if-no-files-found: warn
+          retention-days: 14
+
+  analyze-wixca:
+    name: CodeQL C/C++ (dokan_wix/WiXCA)
+    needs: [changes]
+    if: needs.changes.outputs.wixca == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Restore WiXCA NuGet packages
+        uses: ./.github/actions/restore-wixca-nuget
+
+      - name: Initialize CodeQL (dokan_wix/WiXCA)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build dokan_wix/WiXCA (Release|x64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          Exec-External {
+            msbuild .\dokan_wix\WiXCA\WiXCA.vcxproj /m /nodeReuse:False /p:Configuration=Release /p:Platform=x64 /t:Rebuild
+          }
+
+      - name: Perform CodeQL Analysis (dokan_wix/WiXCA)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:cpp-wixca
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: never
+          # Keep analyze-cpp as the single uploaded cpp database on push.
+          upload-database: false
+
+      - name: Filter WiXCA NuGet SARIF findings
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $srcDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif'
+          $dstDir = Join-Path $env:RUNNER_TEMP 'codeql-sarif-filtered'
+          Remove-Item -LiteralPath $dstDir -Recurse -Force -ErrorAction SilentlyContinue
+          # WiXCA.vcxproj references ..\packages relative to dokan_wix/WiXCA/, so
+          # filter restored WiX NuGet headers out of the SARIF before uploading.
+          & python .\scripts\ci\filter_codeql_sarif.py --src-dir $srcDir --dst-dir $dstDir --ignore-prefix dokan_wix/packages/
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to filter CodeQL SARIF files (exit $LASTEXITCODE)"
+          }
+
+      - name: Upload filtered SARIF to GitHub Code Scanning
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif-filtered
+          category: /language:cpp-wixca
+          wait-for-processing: true
+
+      - name: Upload SARIF artifact (fork PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codeql-sarif-cpp-wixca
           path: ${{ runner.temp }}/codeql-sarif-filtered/*.sarif
           if-no-files-found: warn
           retention-days: 14
@@ -436,7 +469,7 @@ jobs:
 
   codeql-gate:
     name: CodeQL Gate
-    needs: [changes, analyze-cpp, analyze-fstest, analyze-driver-test, analyze-python, analyze-actions]
+    needs: [changes, analyze-cpp, analyze-wixca, analyze-fstest, analyze-driver-test, analyze-python, analyze-actions]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -445,11 +478,13 @@ jobs:
         env:
           RES_CHANGES: ${{ needs.changes.result }}
           NEED_CPP: ${{ needs.changes.outputs.cpp }}
+          NEED_WIXCA: ${{ needs.changes.outputs.wixca }}
           NEED_FSTEST: ${{ needs.changes.outputs.fstest }}
           NEED_DRIVER_TEST: ${{ needs.changes.outputs.driver_test }}
           NEED_PYTHON: ${{ needs.changes.outputs.python }}
           NEED_ACTIONS: ${{ needs.changes.outputs.actions }}
           RES_CPP: ${{ needs.analyze-cpp.result }}
+          RES_WIXCA: ${{ needs.analyze-wixca.result }}
           RES_FSTEST: ${{ needs.analyze-fstest.result }}
           RES_DRIVER_TEST: ${{ needs.analyze-driver-test.result }}
           RES_PYTHON: ${{ needs.analyze-python.result }}
@@ -482,6 +517,7 @@ jobs:
           }
 
           check_job "analyze-cpp" "$NEED_CPP" "$RES_CPP"
+          check_job "analyze-wixca" "$NEED_WIXCA" "$RES_WIXCA"
           check_job "analyze-fstest" "$NEED_FSTEST" "$RES_FSTEST"
           check_job "analyze-driver-test" "$NEED_DRIVER_TEST" "$RES_DRIVER_TEST"
           check_job "analyze-python" "$NEED_PYTHON" "$RES_PYTHON"

@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SUMMARIZER = REPO_ROOT / 'scripts' / 'ci' / 'summarize_vm_results.py'
 FSTEST_SCORECARD_CPP = REPO_ROOT / 'tests' / 'fstest' / 'cli' / 'src' / 'scorecard.cpp'
 DRIVER_RUNNER_CPP = REPO_ROOT / 'tests' / 'driver_test' / 'src' / 'harness' / 'baseline_runner.cpp'
+INSTALLER_HARNESS_PS1 = REPO_ROOT / 'tests' / 'installer' / 'verify_installer_coexistence.ps1'
 
 
 def verify_fstest_cpp_contract() -> None:
@@ -69,6 +70,25 @@ def verify_fstest_cpp_contract() -> None:
   assert 'report["suite"] = "dokan_driver_test";' in driver_text, (
       f'dokan_driver_test suite marker missing from {DRIVER_RUNNER_CPP}'
   )
+  installer_text = INSTALLER_HARNESS_PS1.read_text(encoding='utf-8')
+  for token in (
+      "suite     = 'installer_coexistence'",
+      'scenario  = $RunScenario',
+      'phase     = $RunPhase',
+      'arch      = [string]$env:PROCESSOR_ARCHITECTURE',
+      'exit_code = $ExitCode',
+      'total   = $checkArray.Count',
+      'pass    = $passCount',
+      'fail    = $failCount',
+      'skipped = $skipCount',
+      'checks    = $checkArray',
+      'name        = $Name',
+      'status      = $Status',
+      'detail      = $Detail',
+  ):
+    assert token in installer_text, (
+        f'installer_coexistence contract drift: {token!r} missing from {INSTALLER_HARNESS_PS1}'
+    )
 
 
 def verify_ps_emitted_scorecards(ps_dir: Path) -> None:
@@ -241,6 +261,45 @@ def run_synthetic_tests() -> None:
     assert '| `zero_target` | x64 | enforce/fail | 0 | 0 | 0 | 0 | 0 | N/A | ERROR (exit 2) |' in md
     assert 'Exited with code `2` (zero parsed test results).' in md
     assert '#### Unreadable Scorecards' in md and 'zz_corrupt.json' in md and 'zz_bad_utf8.json' in md
+
+    # 3. Installer & coexistence scorecards (PASS, FAIL with check detail + escaping, non-zero exit without FAIL check)
+    inst_dir = os.path.join(tmp, 'installer-results')
+    os.makedirs(inst_dir)
+    with open(os.path.join(inst_dir, 'All_pre.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'suite': 'installer_coexistence', 'scenario': 'All', 'phase': 'PreReboot',
+          'arch': 'AMD64', 'os_build': 20348, 'exit_code': 0,
+          'summary': {'total': 4, 'pass': 4, 'fail': 0, 'skipped': 0},
+          'checks': [{'name': 'All.InstallAndVerifyDokan3', 'status': 'PASS', 'detail': 'ok', 'duration_ms': 100}],
+      }, f)
+    with open(os.path.join(inst_dir, 'All_post.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'suite': 'installer_coexistence', 'scenario': 'All', 'phase': 'PostReboot',
+          'arch': 'AMD64', 'os_build': 20348, 'exit_code': 1,
+          'summary': {'total': 2, 'pass': 1, 'fail': 1, 'skipped': 0},
+          'checks': [
+              {'name': 'All.PostReboot.Dokan3ZeroLeaks', 'status': 'FAIL', 'detail': 'leftover <key> | `Dokan3`', 'duration_ms': 50},
+          ],
+      }, f)
+    with open(os.path.join(inst_dir, 'Coex_post.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'suite': 'installer_coexistence', 'scenario': 'CoexistenceUninstall2First', 'phase': 'PostReboot',
+          'arch': 'AMD64', 'os_build': 20348, 'exit_code': 1,
+          'summary': {'total': 0, 'pass': 0, 'fail': 0, 'skipped': 0},
+          'checks': [],
+      }, f)
+    inst_md = subprocess.check_output(
+        [sys.executable, str(SUMMARIZER), '--results-dir', inst_dir, '--title', 'Installer & Coexistence Scorecards (server2022)'],
+        text=True,
+    )
+    assert '### Installer & Coexistence' in inst_md
+    assert '| `All` | PreReboot | AMD64 | 4 | 4 | 0 | 0 | PASS |' in inst_md
+    assert '| `All` | PostReboot | AMD64 | 2 | 1 | 1 | 0 | FAIL (exit 1) |' in inst_md
+    assert inst_md.index('| `All` | PreReboot |') < inst_md.index('| `All` | PostReboot |')
+    assert '| `CoexistenceUninstall2First` | PostReboot | AMD64 | 0 | 0 | 0 | 0 | FAIL (exit 1) |' in inst_md
+    assert '**FAIL** `All.PostReboot.Dokan3ZeroLeaks` — leftover &lt;key&gt; | \'Dokan3\'' in inst_md
+    assert '#### Installer & Coexistence: `CoexistenceUninstall2First` (PostReboot, AMD64)' in inst_md
+    assert '- Exited with code `1`.' in inst_md
 
 
 def main(argv: list[str] | None = None) -> int:
