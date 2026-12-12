@@ -97,6 +97,31 @@ CODEQL_FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
     '.github/workflows/codeql.yml',
 })
 
+# Exact files outside tests/driver_test/ that affect the tests/driver_test
+# CodeQL run (public headers, shared fstest CMake/sources, build scripts).
+CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
+    'dokan/dokan.h',
+    'sys/public.h',
+    'tests/fstest/CMakeLists.txt',
+    'tests/fstest/deps.json',
+    'tests/fstest/suite/src/test_config.cpp',
+    'tests/fstest/suite/src/test_fixture.cpp',
+    'tests/fstest/suite/src/test_metadata.cpp',
+    'scripts/build_driver_test.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    '.github/workflows/codeql.yml',
+})
+
+# Shared tests/fstest/ subtrees compiled into dokan_driver_test via
+# add_subdirectory(... EXCLUDE_FROM_ALL).
+CODEQL_DRIVER_TEST_SHARED_PREFIXES: tuple[str, ...] = (
+    'tests/fstest/core/',
+    'tests/fstest/cli/',
+    'tests/fstest/suite/include/',
+)
+
 _ZERO_SHA_RE = re.compile(r'^0+$')
 
 
@@ -166,16 +191,16 @@ def _is_fstest_input(path: str) -> bool:
   return p.startswith('tests/fstest/') or p in FSTEST_EXACT_INPUTS
 
 
-def _is_fstest_build_source(path: str) -> bool:
-  """Returns True when a path under tests/fstest/ affects compiling dokan_fstest.
+def _is_suite_build_source(path: str, suite_prefix: str) -> bool:
+  """Returns True when a normalized path under `suite_prefix` affects compiling.
 
-  Markdown docs, baseline manifests, and the Linux-only documentation checker
-  (tests/fstest/scripts/) do not require rebuilding Windows binaries.
+  Markdown docs, baseline manifests, and Linux-only suite scripts under
+  `<suite_prefix>scripts/` do not require rebuilding Windows C++ binaries.
   """
-  return path.startswith('tests/fstest/') and not (
+  return path.startswith(suite_prefix) and not (
       path.lower().endswith('.md')
-      or path.startswith('tests/fstest/baselines/')
-      or path.startswith('tests/fstest/scripts/')
+      or path.startswith(f'{suite_prefix}baselines/')
+      or path.startswith(f'{suite_prefix}scripts/')
   )
 
 
@@ -187,7 +212,7 @@ def _is_fstest_build_input(path: str) -> bool:
   are also validated against the compiled suite in build-and-test.yml).
   """
   p = _normalize(path)
-  return p in FSTEST_EXACT_INPUTS or _is_fstest_build_source(p)
+  return p in FSTEST_EXACT_INPUTS or _is_suite_build_source(p, 'tests/fstest/')
 
 
 def _is_codeql_cpp_input(path: str) -> bool:
@@ -203,7 +228,22 @@ def _is_codeql_cpp_input(path: str) -> bool:
 def _is_codeql_fstest_input(path: str) -> bool:
   """Changes that affect the tests/fstest C/C++ CodeQL scan."""
   p = _normalize(path)
-  return p in CODEQL_FSTEST_EXACT_INPUTS or _is_fstest_build_source(p)
+  return p in CODEQL_FSTEST_EXACT_INPUTS or _is_suite_build_source(
+      p, 'tests/fstest/'
+  )
+
+
+def _is_codeql_driver_test_input(path: str) -> bool:
+  """Changes that affect the tests/driver_test C/C++ CodeQL scan."""
+  p = _normalize(path)
+  if p in CODEQL_DRIVER_TEST_EXACT_INPUTS:
+    return True
+  if _is_suite_build_source(p, 'tests/driver_test/'):
+    return True
+  return (
+      p.startswith(CODEQL_DRIVER_TEST_SHARED_PREFIXES)
+      and not p.lower().endswith('.md')
+  )
 
 
 def _is_codeql_python_input(path: str) -> bool:
@@ -231,6 +271,7 @@ _MODE_PREDICATES: dict[str, Callable[[str], bool]] = {
     'fstest-build': _is_fstest_build_input,
     'codeql-cpp': _is_codeql_cpp_input,
     'codeql-fstest': _is_codeql_fstest_input,
+    'codeql-driver-test': _is_codeql_driver_test_input,
     'codeql-python': _is_codeql_python_input,
     'codeql-actions': _is_codeql_actions_input,
 }
