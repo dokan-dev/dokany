@@ -15,6 +15,7 @@
 #  10. scripts/ci/lint_ifstest_baselines.py strict RFC 8259 formatting lints
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
 #  12. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene self-tests
+#  13. tests/bench/scripts/test_compare_bench.py, v2_baseline.json schema, run_bench.ps1 helpers, & run_vm_bench.sh tests
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
 set -euo pipefail
 
@@ -287,13 +288,17 @@ Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed
 #     shard partition contract, build helpers, & .ps1 syntax checks
 foreach ($psFile in @(
     'scripts/ci/vm/run_guest_tests.ps1',
+    'scripts/ci/vm/run_guest_bench.ps1',
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
     'scripts/ci/build_and_package.ps1',
+    'scripts/ci/build_bench_payload.ps1',
     'scripts/ci/build_test_tools.ps1',
     'scripts/build_and_release.ps1',
+    'scripts/build_bench.ps1',
     'scripts/build_driver_test.ps1',
     'scripts/build_fstest.ps1',
     'scripts/cmake_test_helper.ps1',
+    'scripts/run_bench.ps1',
     'scripts/set_assembly_version.ps1',
     'scripts/sonar-build.ps1'
 )) {
@@ -325,6 +330,38 @@ if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDire
     throw 'Test-NuGetPackagesComplete unexpectedly returned false when all packages were present'
 }
 Write-Output 'build_and_package.ps1 Test-NuGetPackagesComplete unit tests passed.'
+
+# Benchmark harness pure helper unit tests (scripts/run_bench.ps1 & scripts/ci/vm/run_guest_bench.ps1)
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-NormalizedUniquePath')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Test-HasComparableBenchPair')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Add-OptionalBenchParam')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Get-RunBenchParameterMap')
+
+$normEmpty = @(Get-NormalizedUniquePath -Paths @($null, '', '   '))
+if ($normEmpty.Count -ne 0) { throw "Expected 0 normalized paths, got $($normEmpty.Count)" }
+$normDedup = @(Get-NormalizedUniquePath -Paths @($null, 'C:\', 'C:\Dokan\v2\', 'c:\dokan\v2', '  C:\Dokan\v2/  '))
+if (($normDedup -join '|') -ne 'C:\|C:\Dokan\v2') { throw "Unexpected normalized paths: $($normDedup -join '|')" }
+
+if (Test-HasComparableBenchPair -Stems @()) { throw 'Empty stems should not be comparable' }
+if (Test-HasComparableBenchPair -Stems @('', 'ntfs')) { throw 'Single valid stem should not be comparable' }
+if (Test-HasComparableBenchPair -Stems @('dokan3_memfs', 'dokan3_mirror')) { throw 'Unpaired memfs+mirror should not be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('ntfs', 'dokan3_memfs'))) { throw 'ntfs + dokan3_memfs should be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('dokan2_memfs', 'dokan3_memfs'))) { throw 'v2 + v3 memfs should be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('dokan3_mirror', 'dokan3_mirror_cache'))) { throw 'v3 mirror + extra should be comparable' }
+
+$cfgObj = '{"profile":"quick","targets":["ntfs","dokan2_memfs","dokan3_memfs"],"filter":"meta.*","reps":5,"warmup_reps":1,"target_rep_ms":100,"io_file_mb":8,"seed":"0x1234","memfs_case_insensitive":true,"mirror_impersonate":false,"dokan3_memfs_extra_args":["/i","10000"],"dokan3_mirror_extra_args":[],"extra_target_label":"ab"}' | ConvertFrom-Json
+$parsedBench = Get-RunBenchParameterMap -Config $cfgObj
+if (-not $parsedBench['EnsureDokan2']) { throw 'Expected EnsureDokan2=true when dokan2_memfs is requested' }
+if (-not $parsedBench['MemfsCaseInsensitive']) { throw 'Expected MemfsCaseInsensitive=true' }
+if ($parsedBench.ContainsKey('MirrorImpersonate')) { throw 'Unexpected MirrorImpersonate when false' }
+if (($parsedBench['Dokan3MemfsExtraArgs'] -join ' ') -ne '/i 10000') { throw 'Unexpected Dokan3MemfsExtraArgs' }
+if ($parsedBench['ExtraTargetLabel'] -ne 'ab') { throw 'Unexpected ExtraTargetLabel' }
+
+$cfgNoV2 = '{"profile":"standard","targets":["ntfs","dokan3_mirror"],"filter":"","reps":null,"warmup_reps":null,"target_rep_ms":null,"io_file_mb":null,"seed":"","memfs_case_insensitive":false,"mirror_impersonate":true,"dokan3_memfs_extra_args":[],"dokan3_mirror_extra_args":[],"extra_target_label":"extra"}' | ConvertFrom-Json
+$parsedNoV2 = Get-RunBenchParameterMap -Config $cfgNoV2
+if ($parsedNoV2.ContainsKey('EnsureDokan2')) { throw 'Unexpected EnsureDokan2 when no dokan2_* targets requested' }
+if (-not $parsedNoV2['MirrorImpersonate']) { throw 'Expected MirrorImpersonate=true' }
+Write-Output 'run_bench.ps1 and run_guest_bench.ps1 helper unit tests passed.'
 
 # Shard partition invariant: shard1 U shard2 == all with zero duplicates
 $guestAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path, [ref]$null, [ref]$null)
@@ -1143,7 +1180,12 @@ def classify(mode, paths):
 assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
 assert classify('code', ['tests/driver_test/KNOWN_ISSUES.md']) == 'true'
 assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
-assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/dependabot.yml']) == 'false'
+assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/workflows/benchmark.yml', '.github/dependabot.yml']) == 'false'
+assert classify('code', ['tests/bench/README.md', 'tests/bench/schema.md']) == 'false'
+assert classify('code', ['tests/bench/src/main.cpp']) == 'true'
+assert classify('code', ['tests/bench/scripts/compare_bench.py']) == 'true'
+assert classify('code', ['tests/bench/v2_baseline.json']) == 'true'
+assert classify('code', ['scripts/run_bench.ps1']) == 'true'
 assert classify('code', ['CHANGELOG.md']) == 'true'
 assert classify('code', ['tests/fstest/LICENSE']) == 'true'
 assert classify('code', ['tests/fstest/baselines/dokan_memfs.json']) == 'true'
@@ -1164,8 +1206,9 @@ assert classify('code', []) == 'true'  # fail-open on empty diff
 
 # --mode sonar (sonarcloud.yml)
 assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
-assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
-assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml']) == 'false'
+assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'tests/bench/src/main.cpp', 'tests/bench/README.md', 'tests/bench/schema.md', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
+assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/benchmark.yml']) == 'false'
+assert classify('sonar', ['scripts/run_bench.ps1']) == 'true'
 assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
 assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
 assert classify('sonar', ['scripts/sonar-build.ps1']) == 'true'
@@ -1287,6 +1330,7 @@ for py_path in (
     'sys/tools/ci_hygiene_check.py',
     'tests/fstest/scripts/check_conformance_docs.py',
     'tests/driver_test/scripts/check_known_issues.py',
+    'tests/bench/scripts/compare_bench.py',
     '.github/workflows/codeql.yml',
 ):
     assert classify('codeql-python', [py_path]) == 'true', py_path
@@ -1296,6 +1340,7 @@ assert classify('codeql-actions', ['README.md', 'dokan/dokan.c', 'scripts/ci/sum
 for act_path in (
     '.github/workflows/codeql.yml',
     '.github/workflows/build-and-test.yml',
+    '.github/workflows/benchmark.yml',
     '.github/actions/restore-wdk-nuget/action.yml',
     'scripts/ci/classify_changes.py',
 ):
@@ -1517,5 +1562,212 @@ python3 -B tests/driver_test/scripts/check_known_issues.py --self-test
 
 echo "=== 10. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene ==="
 python3 -B sys/tools/ci_hygiene_check.py --self-test
+
+echo "=== 11. tests/bench comparator unit tests, v2_baseline.json schema & run_vm_bench.sh ==="
+python3 -B -m unittest discover -s tests/bench/scripts -v
+python3 -B - <<'EOF'
+import json
+import re
+
+with open('tests/bench/v2_baseline.json', encoding='utf-8') as f:
+    data = json.load(f)
+pin = data['dokan2_x64_msi']
+assert pin['url'].startswith('https://'), f"Non-HTTPS URL: {pin['url']}"
+assert re.match(r'^[0-9a-f]{64}$', pin['sha256'].lower()), f"Invalid sha256: {pin['sha256']}"
+assert re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*$', pin['filename']), f"Unsafe filename: {pin['filename']}"
+assert pin['version'] and pin['default_install_dir'], 'Missing version or default_install_dir'
+print('tests/bench/v2_baseline.json schema check passed.')
+
+# Validate benchmark.yml inline has_pair helper against single, pair, and corrupt JSON dirs.
+import os
+import subprocess
+import tempfile
+import textwrap
+
+with open('.github/workflows/benchmark.yml', encoding='utf-8') as f:
+    bench_wf = f.read()
+m_hp = re.search(
+    r"python3 -B - \"\$json_dir\" <<'BENCH_HAS_PAIR_PY'\n(.*?)\n[ \t]*BENCH_HAS_PAIR_PY",
+    bench_wf,
+    re.S,
+)
+assert m_hp, 'Failed to extract BENCH_HAS_PAIR_PY heredoc from benchmark.yml'
+hp_code = textwrap.dedent(m_hp.group(1))
+
+def make_min_report(label):
+    return {
+        'schema_version': 1,
+        'target': {'label': label},
+        'environment': {},
+        'config': {'profile': 'quick', 'seed': '0x1', 'measured_reps': 5},
+        'benchmarks': [],
+    }
+
+with tempfile.TemporaryDirectory() as tmp:
+    d_single = os.path.join(tmp, 'single')
+    os.makedirs(d_single)
+    with open(os.path.join(d_single, 'ntfs.json'), 'w', encoding='utf-8') as f:
+        json.dump(make_min_report('ntfs'), f)
+    out_single = subprocess.check_output(['python3', '-B', '-', d_single], input=hp_code.encode('utf-8')).decode('utf-8').strip()
+    assert out_single == 'false', f'Expected false for single target, got {out_single!r}'
+
+    d_pair = os.path.join(tmp, 'pair')
+    os.makedirs(d_pair)
+    for stem in ('dokan2_memfs', 'dokan3_memfs'):
+        with open(os.path.join(d_pair, f'{stem}.json'), 'w', encoding='utf-8') as f:
+            json.dump(make_min_report(stem), f)
+    out_pair = subprocess.check_output(['python3', '-B', '-', d_pair], input=hp_code.encode('utf-8')).decode('utf-8').strip()
+    assert out_pair == 'true', f'Expected true for comparable pair, got {out_pair!r}'
+
+    d_bad = os.path.join(tmp, 'corrupt')
+    os.makedirs(d_bad)
+    with open(os.path.join(d_bad, 'ntfs.json'), 'w', encoding='utf-8') as f:
+        f.write('{corrupt')
+    out_bad = subprocess.check_output(['python3', '-B', '-', d_bad], input=hp_code.encode('utf-8')).decode('utf-8').strip()
+    assert out_bad == 'true', f'Expected true on corrupt JSON so compare_bench.py fails closed, got {out_bad!r}'
+print('benchmark.yml has_pair helper unit tests passed.')
+EOF
+
+BENCH_VM_DIR="$WORK_DIR/bench-vm-test"
+BENCH_BIN="$BENCH_VM_DIR/bin"
+BENCH_IMG="$BENCH_VM_DIR/img"
+BENCH_PAY="$BENCH_VM_DIR/pay"
+BENCH_STATE="$BENCH_VM_DIR/state"
+BENCH_RES="$BENCH_VM_DIR/res"
+mkdir -p "$BENCH_BIN" "$BENCH_IMG" "$BENCH_PAY/dokan3" "$BENCH_PAY/bench-cache" "$BENCH_STATE" "$BENCH_RES"
+: > "$BENCH_IMG/base.qcow2"
+: > "$BENCH_IMG/id_ed25519"
+: > "$BENCH_PAY/dokan_bench.exe"
+for f in dokan3.sys dokan3.dll dokannp3.dll dokanctl.exe memfs.exe mirror.exe; do
+  : > "$BENCH_PAY/dokan3/$f"
+done
+v2_msi_name="$(python3 -B -c "import json; print(json.load(open('tests/bench/v2_baseline.json'))['dokan2_x64_msi']['filename'])")"
+: > "$BENCH_PAY/bench-cache/$v2_msi_name"
+
+cat <<'STUB' > "$BENCH_BIN/qemu-img"
+#!/usr/bin/env bash
+: > "${@: -1}"
+STUB
+cat <<'STUB' > "$BENCH_BIN/qemu-system-x86_64"
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$BENCH_MOCK_STATE/qemu_args"
+echo "$$" > "$BENCH_MOCK_STATE/qemu.pid"
+exec sleep 60
+STUB
+cat <<'STUB' > "$BENCH_BIN/socat"
+#!/usr/bin/env bash
+while IFS= read -r line; do
+  if [[ "$line" == "system_reset" && -n "${BENCH_MOCK_STATE:-}" ]]; then
+    : > "$BENCH_MOCK_STATE/system_reset_sent"
+  fi
+done
+exit 0
+STUB
+cat <<'STUB' > "$BENCH_BIN/ssh"
+#!/usr/bin/env bash
+cmd="${@: -1}"
+printf '%s\n' "$cmd" >> "$BENCH_MOCK_STATE/ssh_cmds"
+case "$cmd" in
+  *"Write-Output ready"*) echo "ready" ;;
+  *"LastBootUpTime"*)
+    if [[ -f "$BENCH_MOCK_STATE/rebooted" ]]; then
+      if [[ "${BENCH_STALL_FIRST_REBOOT:-0}" == "1" && ! -f "$BENCH_MOCK_STATE/system_reset_sent" ]]; then
+        echo "2026-12-12T00:00:00.0000000Z"
+      else
+        echo "2026-12-12T00:05:00.0000000Z"
+      fi
+    else
+      echo "2026-12-12T00:00:00.0000000Z"
+    fi
+    ;;
+  *"Restart-Computer"*)
+    : > "$BENCH_MOCK_STATE/rebooted"
+    ;;
+  *"Stop-Computer"*)
+    if [[ -f "$BENCH_MOCK_STATE/qemu.pid" ]]; then
+      kill "$(cat "$BENCH_MOCK_STATE/qemu.pid")" 2>/dev/null || true
+    fi
+    ;;
+esac
+exit 0
+STUB
+cat <<'STUB' > "$BENCH_BIN/scp"
+#!/usr/bin/env bash
+last_arg="${@: -1}"
+for arg in "$@"; do
+  if [[ -f "$arg" && "${arg##*/}" == "bench_config.json" ]]; then
+    cp "$arg" "$BENCH_MOCK_STATE/staged_bench_config.json"
+  elif [[ "$arg" == *"bench-results/*.json" && "${BENCH_EMPTY_SCP:-0}" != "1" ]]; then
+    mkdir -p "$last_arg"
+    printf '{"schema_version":1}\n' > "$last_arg/ntfs.json"
+  fi
+done
+exit 0
+STUB
+chmod +x "$BENCH_BIN"/*
+
+# 11a. Validation rejects invalid inputs with exit 2.
+for bad_env in \
+    "BENCH_PROFILE=bogus" \
+    "BENCH_TARGETS=ntfs,unknown" \
+    "BENCH_FILTER=meta;rm" \
+    "BENCH_REPS=0" \
+    "BENCH_EXTRA_LABEL=bad/label" \
+    "BENCH_DOKAN3_MEMFS_EXTRA_ARGS=/b;whoami"; do
+  rc_bad=0
+  env "$bad_env" ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES" >/dev/null 2>&1 || rc_bad=$?
+  if [[ $rc_bad -ne 2 ]]; then
+    echo "FAIL (11a): expected exit 2 for $bad_env, got $rc_bad" >&2
+    exit 1
+  fi
+done
+
+# 11b. Mock happy path with transient reboot stall: verifies offline restrict=on QEMU launch,
+# ResetVerifier + system_reset reboot recovery, staged bench_config.json, RunBenchmarks, and JSON collection.
+BENCH_OUT="$BENCH_VM_DIR/out.log"
+PATH="$BENCH_BIN:$PATH" \
+  BENCH_MOCK_STATE="$BENCH_STATE" \
+  BENCH_STALL_FIRST_REBOOT=1 \
+  BENCH_PROFILE=quick \
+  BENCH_TARGETS='ntfs,dokan2_memfs,dokan3_memfs' \
+  BENCH_DOKAN3_MEMFS_EXTRA_ARGS='/i 10000' \
+  BENCH_EXTRA_LABEL='ab_test' \
+  BOOT_ATTEMPT_TIMEOUT=2 \
+  REBOOT_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES" > "$BENCH_OUT" 2>&1
+grep -Fq 'restrict=on' "$BENCH_STATE/qemu_args" || { echo "FAIL (11b): QEMU missing restrict=on" >&2; exit 1; }
+grep -Fq 'run_guest_bench.ps1 -Phase ResetVerifier' "$BENCH_STATE/ssh_cmds" || { echo "FAIL (11b): missing ResetVerifier phase" >&2; exit 1; }
+grep -Fq 'Restart-Computer -Force' "$BENCH_STATE/ssh_cmds" || { echo "FAIL (11b): missing verifier-reset reboot" >&2; exit 1; }
+[[ -f "$BENCH_STATE/system_reset_sent" ]] || { echo "FAIL (11b): missing system_reset recovery on reboot stall" >&2; exit 1; }
+grep -Fq 'run_guest_bench.ps1 -Phase RunBenchmarks -ConfigPath C:\ci\bench_config.json' "$BENCH_STATE/ssh_cmds" || { echo "FAIL (11b): missing RunBenchmarks phase" >&2; exit 1; }
+[[ -s "$BENCH_RES/json/ntfs.json" ]] || { echo "FAIL (11b): expected collected ntfs.json" >&2; exit 1; }
+python3 -B - "$BENCH_STATE/staged_bench_config.json" <<'EOF'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    cfg = json.load(f)
+assert cfg['profile'] == 'quick'
+assert cfg['targets'] == ['ntfs', 'dokan2_memfs', 'dokan3_memfs']
+assert cfg['dokan3_memfs_extra_args'] == ['/i', '10000']
+assert cfg['extra_target_label'] == 'ab_test'
+EOF
+
+# 11c. Fail closed when guest exits 0 but zero JSON files are collected by scp.
+BENCH_STATE_EMPTY="$BENCH_VM_DIR/state-empty"
+BENCH_RES_EMPTY="$BENCH_VM_DIR/res-empty"
+mkdir -p "$BENCH_STATE_EMPTY" "$BENCH_RES_EMPTY"
+rc_empty=0
+PATH="$BENCH_BIN:$PATH" \
+  BENCH_MOCK_STATE="$BENCH_STATE_EMPTY" \
+  BENCH_EMPTY_SCP=1 \
+  BENCH_PROFILE=quick \
+  BENCH_TARGETS='ntfs' \
+  BOOT_ATTEMPT_TIMEOUT=2 \
+  REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_EMPTY" >/dev/null 2>&1 || rc_empty=$?
+if [[ $rc_empty -eq 0 ]]; then
+  echo "FAIL (11c): expected non-zero exit when zero benchmark JSON files are collected" >&2
+  exit 1
+fi
+echo "run_vm_bench.sh unit tests passed."
 
 echo "=== All CI script unit tests passed ==="

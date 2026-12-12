@@ -206,3 +206,33 @@ Run the hermetic Python unit tests (Linux or Windows):
 ```bash
 python3 -m unittest discover -s tests/bench/scripts -v
 ```
+
+## On-Demand GitHub Actions Workflow (`benchmark.yml`)
+
+Trigger
+[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)
+manually via `workflow_dispatch` to run a clean Dokan v2 vs. v3 vs. NTFS
+comparison on a cached Windows Server Core VM (`server2016`, `server2019`,
+`server2022`, or `server2025`):
+
+- **Fast x64 Release build (`scripts/ci/build_bench_payload.ps1`):** Builds and
+  test-signs Dokan 3.x (`Release|x64`) and `dokan_bench.exe` (static CRT, `/WX`)
+  without Win32/ARM64/FUSE/WiX overhead.
+- **Driver Verifier reset & offline guest (`scripts/ci/vm/run_vm_bench.sh`,
+  `run_guest_bench.ps1`):** Pre-fetches and SHA-256-verifies the pinned Dokan
+  2.x MSI on the Linux host so the QEMU guest stays offline (`restrict=on`),
+  resets the VM image's Driver Verifier settings and reboots once before
+  benchmarking, and asserts zero active Verifier drivers prior to running
+  `scripts/run_bench.ps1`.
+- **Report & artifacts:** Runs `compare_bench.py` on the Linux runner, writes
+  `report.md` directly into `$GITHUB_STEP_SUMMARY`, and uploads
+  `bench-results-<os>-<profile>` (raw JSONs, `report.md`, `comparison.json`, and
+  VM logs).
+- **Inputs:** `os` (`server2022`), `profile` (`quick`/`standard`/`full`),
+  `targets`, `filter`, `reps`, `memfs_case_insensitive`, `mirror_impersonate`,
+  `dokan3_memfs_extra_args`, `dokan3_mirror_extra_args`, `extra_target_label`,
+  and `fail_on_regression`.
+- **Runner tiering:** Shared GitHub-hosted runners are suited for end-to-end
+  smoke checks, deterministic counters (`FS IO Other`, `FS Peak RSS`), and
+  gross regression detection (`> 15-20%`). Use a dedicated quiet VM (sole VM
+  on host) or bare-metal machine for fine `3-10%` performance tuning.
