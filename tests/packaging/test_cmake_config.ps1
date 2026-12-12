@@ -40,8 +40,8 @@ function Get-HostArchTag {
 
     $nativeArch = ''
     try {
-        $regArch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' `
-            -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        $envKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        $regArch = (Get-ItemProperty -LiteralPath $envKey -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
         if (-not [string]::IsNullOrWhiteSpace($regArch)) {
             $nativeArch = [string]$regArch
         }
@@ -108,8 +108,15 @@ function Invoke-CmakeCaptured {
 
     $proc = $null
     try {
-        $proc = Start-Process -FilePath $CmakeExe -ArgumentList $argLine -PassThru -NoNewWindow `
-            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $startArgs = @{
+            FilePath               = $CmakeExe
+            ArgumentList           = $argLine
+            PassThru               = $true
+            NoNewWindow            = $true
+            RedirectStandardOutput = $outFile
+            RedirectStandardError  = $errFile
+        }
+        $proc = Start-Process @startArgs
         $null = $proc.Handle
         if (-not $proc.WaitForExit(300000)) {
             try { $proc.Kill() } catch { Write-Verbose "Failed to kill timed-out cmake: $($_.Exception.Message)" }
@@ -314,14 +321,32 @@ New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
 foreach ($arch in $Architectures) {
     if (-not [string]::IsNullOrWhiteSpace($Prefix)) {
-        Assert-ConsumerBuild -CmakeExe $cmakeExe -SourceDir $consumerSrc `
-            -BuildDir (Join-Path $WorkDir "explicit_$arch") -LogWorkDir $WorkDir -Arch $arch `
-            -Label 'ExplicitPrefix' -CmakeGenerator $Generator -PrefixPath $Prefix -RequireFuse ([bool]$TestFuse)
+        $explicitArgs = @{
+            CmakeExe       = $cmakeExe
+            SourceDir      = $consumerSrc
+            BuildDir       = (Join-Path $WorkDir "explicit_$arch")
+            LogWorkDir     = $WorkDir
+            Arch           = $arch
+            Label          = 'ExplicitPrefix'
+            CmakeGenerator = $Generator
+            PrefixPath     = $Prefix
+            RequireFuse    = [bool]$TestFuse
+        }
+        Assert-ConsumerBuild @explicitArgs
     }
     if ($TestRegistryDiscovery) {
-        Assert-ConsumerBuild -CmakeExe $cmakeExe -SourceDir $consumerSrc `
-            -BuildDir (Join-Path $WorkDir "registry_$arch") -LogWorkDir $WorkDir -Arch $arch `
-            -Label 'RegistryDiscovery' -CmakeGenerator $Generator -PrefixPath '' -RequireFuse ([bool]$TestFuse)
+        $registryArgs = @{
+            CmakeExe       = $cmakeExe
+            SourceDir      = $consumerSrc
+            BuildDir       = (Join-Path $WorkDir "registry_$arch")
+            LogWorkDir     = $WorkDir
+            Arch           = $arch
+            Label          = 'RegistryDiscovery'
+            CmakeGenerator = $Generator
+            PrefixPath     = ''
+            RequireFuse    = [bool]$TestFuse
+        }
+        Assert-ConsumerBuild @registryArgs
     }
 }
 
@@ -332,46 +357,31 @@ if (-not [string]::IsNullOrWhiteSpace($Prefix)) {
     }
     $primaryArch = $Architectures[0]
 
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectV2' `
-        -FindStatement 'find_package(Dokan 2.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false
+    $probes = @(
+        @{ ProbeName = 'RejectV2';                FindStatement = 'find_package(Dokan 2.0 CONFIG REQUIRED)';                       ExpectSuccess = $false; ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'RejectV4';                FindStatement = 'find_package(Dokan 4.0 CONFIG REQUIRED)';                       ExpectSuccess = $false; ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'RejectHigherMinor';       FindStatement = 'find_package(Dokan 3.99 CONFIG REQUIRED)';                      ExpectSuccess = $false; ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'AcceptRangeExcludeUpper'; FindStatement = 'find_package(Dokan 3.0...<4.0 CONFIG REQUIRED)';                ExpectSuccess = $true;  ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'AcceptRangeIncludeUpper'; FindStatement = 'find_package(Dokan 3.0...3.0 CONFIG REQUIRED)';                 ExpectSuccess = $true;  ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'AcceptCrossMajorRange';   FindStatement = 'find_package(Dokan 2.0...3.5 CONFIG REQUIRED)';                 ExpectSuccess = $true;  ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'RejectRangeBelowV3';      FindStatement = 'find_package(Dokan 2.0...<3.0 CONFIG REQUIRED)';                ExpectSuccess = $false; ExpectedErrorSubstring = '' },
+        @{ ProbeName = 'RejectBadComponent';      FindStatement = 'find_package(Dokan 3.0 CONFIG REQUIRED COMPONENTS nonexistent)'; ExpectSuccess = $false; ExpectedErrorSubstring = 'Unsupported Dokan component' }
+    )
 
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectV4' `
-        -FindStatement 'find_package(Dokan 4.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectHigherMinor' `
-        -FindStatement 'find_package(Dokan 3.99 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'AcceptRangeExcludeUpper' `
-        -FindStatement 'find_package(Dokan 3.0...<4.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $true
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'AcceptRangeIncludeUpper' `
-        -FindStatement 'find_package(Dokan 3.0...3.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $true
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'AcceptCrossMajorRange' `
-        -FindStatement 'find_package(Dokan 2.0...3.5 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $true
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectRangeBelowV3' `
-        -FindStatement 'find_package(Dokan 2.0...<3.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false
-
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectBadComponent' `
-        -FindStatement 'find_package(Dokan 3.0 CONFIG REQUIRED COMPONENTS nonexistent)' `
-        -Arch $primaryArch -DokanDir $dokanConfigDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false `
-        -ExpectedErrorSubstring 'Unsupported Dokan component'
+    foreach ($probe in $probes) {
+        $probeArgs = @{
+            CmakeExe               = $cmakeExe
+            ProbeName              = $probe.ProbeName
+            FindStatement          = $probe.FindStatement
+            Arch                   = $primaryArch
+            DokanDir               = $dokanConfigDir
+            ProbeWorkDir           = $WorkDir
+            CmakeGenerator         = $Generator
+            ExpectSuccess          = $probe.ExpectSuccess
+            ExpectedErrorSubstring = $probe.ExpectedErrorSubstring
+        }
+        Assert-FindPackageProbe @probeArgs
+    }
 
     # Synthetic arch-mismatch test: copy config files with mismatched installed archs.
     $mismatchArch = if ($primaryArch -eq 'ARM64') { 'x64' } else { 'ARM64' }
@@ -387,11 +397,18 @@ set(_DOKAN_INSTALLED_ARCHS "$mismatchArch")
 "@
     [System.IO.File]::WriteAllText((Join-Path $synDir 'DokanTargetsMeta.cmake'), $metaText, $utf8NoBom)
 
-    Assert-FindPackageProbe -CmakeExe $cmakeExe -ProbeName 'RejectArchMismatch' `
-        -FindStatement 'find_package(Dokan 3.0 CONFIG REQUIRED)' `
-        -Arch $primaryArch -DokanDir $synDir -ProbeWorkDir $WorkDir `
-        -CmakeGenerator $Generator -ExpectSuccess $false `
-        -ExpectedErrorSubstring 'does not include target architecture'
+    $archMismatchArgs = @{
+        CmakeExe               = $cmakeExe
+        ProbeName              = 'RejectArchMismatch'
+        FindStatement          = 'find_package(Dokan 3.0 CONFIG REQUIRED)'
+        Arch                   = $primaryArch
+        DokanDir               = $synDir
+        ProbeWorkDir           = $WorkDir
+        CmakeGenerator         = $Generator
+        ExpectSuccess          = $false
+        ExpectedErrorSubstring = 'does not include target architecture'
+    }
+    Assert-FindPackageProbe @archMismatchArgs
 }
 
 [Console]::WriteLine('[PASS] All Dokan CMake package configuration tests succeeded.')

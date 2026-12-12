@@ -11,8 +11,8 @@ $fileArm64   = Join-Path $toolsDir 'Dokan_ARM64.msi'
 # of the true native ARM64 OS architecture needed to pick the right kernel MSI.
 function Get-NativeOsArch {
     try {
-        $regArch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' `
-            -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        $envKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        $regArch = (Get-ItemProperty -LiteralPath $envKey -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
         if (-not [string]::IsNullOrWhiteSpace($regArch)) {
             return [string]$regArch
         }
