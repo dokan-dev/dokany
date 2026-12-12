@@ -69,6 +69,12 @@ public:
 
   void EnableExtendedInfo(FnReadDirectoryChangesExW fn) noexcept {
     read_dir_changes_ex_ = fn;
+    notify_info_class_ = nt::kReadDirectoryNotifyExtendedInformation;
+  }
+
+  void EnableFullInfo(FnReadDirectoryChangesExW fn) noexcept {
+    read_dir_changes_ex_ = fn;
+    notify_info_class_ = nt::kReadDirectoryNotifyFullInformation;
   }
 
   DWORD Open(std::wstring_view dir_path, size_t buffer_size = 8192) {
@@ -84,8 +90,8 @@ public:
     if (!ev) {
       return ::GetLastError();
     }
-    // 8-byte aligned storage satisfies both FILE_NOTIFY_INFORMATION and
-    // nt::FileNotifyExtendedInfo.
+    // 8-byte aligned storage satisfies FILE_NOTIFY_INFORMATION,
+    // nt::FileNotifyExtendedInfo, and nt::FileNotifyFullInfo.
     const size_t qwords =
         (buffer_size + sizeof(uint64_t) - 1) / sizeof(uint64_t);
     auto io = std::make_unique<IoState>();
@@ -110,11 +116,10 @@ public:
     ::SetLastError(ERROR_SUCCESS);
     const BOOL ok =
         (read_dir_changes_ex_ != nullptr)
-            ? read_dir_changes_ex_(dir_handle_.get(), io_->buf.data(),
-                                   static_cast<DWORD>(buf_bytes_),
-                                   watch_subtree ? TRUE : FALSE, notify_filter,
-                                   nullptr, &io_->ov, nullptr,
-                                   nt::kReadDirectoryNotifyExtendedInformation)
+            ? read_dir_changes_ex_(
+                  dir_handle_.get(), io_->buf.data(),
+                  static_cast<DWORD>(buf_bytes_), watch_subtree ? TRUE : FALSE,
+                  notify_filter, nullptr, &io_->ov, nullptr, notify_info_class_)
             : ::ReadDirectoryChangesW(
                   dir_handle_.get(), io_->buf.data(),
                   static_cast<DWORD>(buf_bytes_), watch_subtree ? TRUE : FALSE,
@@ -169,7 +174,11 @@ public:
     if (out != nullptr && transferred > 0) {
       const auto *raw = reinterpret_cast<const uint8_t *>(io_->buf.data());
       if (read_dir_changes_ex_ != nullptr) {
-        ParseExtendedNotifyBuffer(raw, transferred, buf_bytes_, out);
+        if (notify_info_class_ == nt::kReadDirectoryNotifyFullInformation) {
+          ParseFullNotifyBuffer(raw, transferred, buf_bytes_, out);
+        } else {
+          ParseExtendedNotifyBuffer(raw, transferred, buf_bytes_, out);
+        }
       } else {
         ParseStandardNotifyBuffer(raw, transferred, buf_bytes_, out);
       }
@@ -313,43 +322,36 @@ private:
     }
   }
 
-  static void ParseExtendedNotifyBuffer(const uint8_t *data, DWORD bytes,
-                                        size_t buf_len,
-                                        std::vector<NotifyRecord> *out) {
+  template <typename EntryT>
+  static void ParseNotifyExBuffer(const uint8_t *data, DWORD bytes,
+                                  size_t buf_len, const char *type_name,
+                                  std::vector<NotifyRecord> *out) {
     EXPECT_LE(static_cast<size_t>(bytes), buf_len);
     if (static_cast<size_t>(bytes) > buf_len) {
       return;
     }
-    constexpr size_t kHeaderBytes =
-        offsetof(nt::FileNotifyExtendedInfo, file_name);
+    constexpr size_t kHeaderBytes = offsetof(EntryT, file_name);
     size_t offset = 0;
     const size_t total = static_cast<size_t>(bytes);
     while (offset + kHeaderBytes <= total) {
-      // FILE_NOTIFY_EXTENDED_INFORMATION entries are 4-byte aligned while
-      // LARGE_INTEGER fields have 8-byte C++ alignment; load via std::memcpy.
+      // Extended and full notify entries are 4-byte aligned while LARGE_INTEGER
+      // fields have 8-byte C++ alignment; load via std::memcpy.
       const uint8_t *base = data + offset;
       ULONG next_entry_offset = 0;
       ULONG action = 0;
       LARGE_INTEGER file_id{};
       ULONG file_attributes = 0;
-      ULONG file_name_length = 0;
+      decltype(EntryT::file_name_length) file_name_length = 0;
       std::memcpy(&next_entry_offset,
-                  base +
-                      offsetof(nt::FileNotifyExtendedInfo, next_entry_offset),
+                  base + offsetof(EntryT, next_entry_offset),
                   sizeof(next_entry_offset));
-      std::memcpy(&action, base + offsetof(nt::FileNotifyExtendedInfo, action),
-                  sizeof(action));
-      std::memcpy(&file_id,
-                  base + offsetof(nt::FileNotifyExtendedInfo, file_id),
-                  sizeof(file_id));
-      std::memcpy(&file_attributes,
-                  base + offsetof(nt::FileNotifyExtendedInfo, file_attributes),
+      std::memcpy(&action, base + offsetof(EntryT, action), sizeof(action));
+      std::memcpy(&file_id, base + offsetof(EntryT, file_id), sizeof(file_id));
+      std::memcpy(&file_attributes, base + offsetof(EntryT, file_attributes),
                   sizeof(file_attributes));
-      std::memcpy(&file_name_length,
-                  base + offsetof(nt::FileNotifyExtendedInfo, file_name_length),
+      std::memcpy(&file_name_length, base + offsetof(EntryT, file_name_length),
                   sizeof(file_name_length));
-      const size_t name_start = offset + kHeaderBytes;
-      const size_t max_bytes = total - name_start;
+      const size_t max_bytes = total - (offset + kHeaderBytes);
       const size_t name_bytes = static_cast<size_t>(file_name_length);
       EXPECT_EQ(name_bytes % sizeof(wchar_t), size_t{0});
       EXPECT_LE(name_bytes, max_bytes);
@@ -372,20 +374,34 @@ private:
         break;
       }
       if ((next_entry_offset % 4u) != 0u) {
-        ADD_FAILURE() << "FileNotifyExtendedInfo.next_entry_offset "
-                      << next_entry_offset << " is not 4-byte aligned";
+        ADD_FAILURE() << type_name << ".next_entry_offset " << next_entry_offset
+                      << " is not 4-byte aligned";
         break;
       }
       if (static_cast<size_t>(next_entry_offset) < kHeaderBytes + name_bytes ||
           static_cast<size_t>(next_entry_offset) > total - offset) {
-        ADD_FAILURE() << "FileNotifyExtendedInfo.next_entry_offset "
-                      << next_entry_offset << " out of bounds for entry size "
+        ADD_FAILURE() << type_name << ".next_entry_offset " << next_entry_offset
+                      << " out of bounds for entry size "
                       << (kHeaderBytes + name_bytes) << " and remaining bytes "
                       << (total - offset);
         break;
       }
       offset += next_entry_offset;
     }
+  }
+
+  static void ParseExtendedNotifyBuffer(const uint8_t *data, DWORD bytes,
+                                        size_t buf_len,
+                                        std::vector<NotifyRecord> *out) {
+    ParseNotifyExBuffer<nt::FileNotifyExtendedInfo>(
+        data, bytes, buf_len, "FileNotifyExtendedInfo", out);
+  }
+
+  static void ParseFullNotifyBuffer(const uint8_t *data, DWORD bytes,
+                                    size_t buf_len,
+                                    std::vector<NotifyRecord> *out) {
+    ParseNotifyExBuffer<nt::FileNotifyFullInfo>(data, bytes, buf_len,
+                                                "FileNotifyFullInfo", out);
   }
 
   // Memory the kernel writes to while a request is in flight. Heap-allocated
@@ -401,6 +417,7 @@ private:
   std::unique_ptr<IoState> io_;
   size_t buf_bytes_ = 0;
   FnReadDirectoryChangesExW read_dir_changes_ex_ = nullptr;
+  ULONG notify_info_class_ = nt::kReadDirectoryNotifyExtendedInformation;
   bool pending_ = false;
 };
 
@@ -418,6 +435,76 @@ const NotifyRecord *FindNotifyEvent(const std::vector<NotifyRecord> &records,
 bool HasNotifyEvent(const std::vector<NotifyRecord> &records, DWORD action,
                     std::wstring_view filename) {
   return FindNotifyEvent(records, action, filename) != nullptr;
+}
+
+bool HasExactCaseNotifyEvent(const std::vector<NotifyRecord> &records,
+                             DWORD action, std::wstring_view filename) {
+  for (const auto &rec : records) {
+    if (rec.action == action && rec.filename == filename) {
+      return true;
+    }
+  }
+  return false;
+}
+
+FnReadDirectoryChangesExW ResolveReadDirectoryChangesExW() noexcept {
+  HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+  FARPROC proc = (kernel32 != nullptr)
+                     ? ::GetProcAddress(kernel32, "ReadDirectoryChangesExW")
+                     : nullptr;
+  if (proc == nullptr) {
+    return nullptr;
+  }
+  FnReadDirectoryChangesExW fn = nullptr;
+  static_assert(sizeof(fn) == sizeof(proc));
+  std::memcpy(&fn, &proc, sizeof(fn));
+  return fn;
+}
+
+class ScopedFindChangeHandle {
+ public:
+  explicit ScopedFindChangeHandle(HANDLE h = INVALID_HANDLE_VALUE) noexcept
+      : handle_(h) {}
+  ~ScopedFindChangeHandle() {
+    if (valid()) {
+      ::FindCloseChangeNotification(handle_);
+    }
+  }
+
+  ScopedFindChangeHandle(const ScopedFindChangeHandle &) = delete;
+  ScopedFindChangeHandle &operator=(const ScopedFindChangeHandle &) = delete;
+
+  bool valid() const noexcept {
+    return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+  }
+  HANDLE get() const noexcept { return handle_; }
+
+ private:
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+class ScopedFileDelete {
+ public:
+  explicit ScopedFileDelete(std::wstring path) : path_(std::move(path)) {}
+  ~ScopedFileDelete() {
+    if (!path_.empty()) {
+      ::DeleteFileW(path_.c_str());
+    }
+  }
+
+  ScopedFileDelete(const ScopedFileDelete &) = delete;
+  ScopedFileDelete &operator=(const ScopedFileDelete &) = delete;
+
+ private:
+  std::wstring path_;
+};
+
+void AssertNoNotifyEvent(AsyncDirWatcher *watcher, DWORD quiet_ms,
+                         const char *context) {
+  std::vector<NotifyRecord> unexpected;
+  EXPECT_WIN32_ERROR_CODE(watcher->Wait(quiet_ms, &unexpected), ERROR_TIMEOUT)
+      << context;
+  EXPECT_TRUE(unexpected.empty()) << context;
 }
 
 // True iff `records` holds `action` for an alternate data stream of
@@ -492,6 +579,36 @@ WaitForModifiedNotify(AsyncDirWatcher *watcher, DWORD filter, DWORD timeout_ms,
       [file_name](const std::vector<NotifyRecord> &r) {
         return HasNotifyEvent(r, FILE_ACTION_MODIFIED, file_name);
       });
+}
+
+void AssertSetFileTimeNotifies(const std::wstring &watch_dir,
+                               const std::wstring &target, DWORD filter,
+                               const FILETIME *creation,
+                               const FILETIME *last_access,
+                               const FILETIME *last_write, DWORD timeout_ms,
+                               const char *label) {
+  SCOPED_TRACE(label);
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(filter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+  {
+    auto fh = core::CreateWin32File(target, FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    ASSERT_WIN32_TRUE(
+        ::SetFileTime(fh.value->get(), creation, last_access, last_write));
+  }
+  const size_t sep = target.find_last_of(L"\\/");
+  const std::wstring_view file_name =
+      (sep == std::wstring::npos) ? std::wstring_view(target)
+                                  : std::wstring_view(target).substr(sep + 1);
+  ASSERT_FALSE(file_name.empty());
+  std::vector<NotifyRecord> events;
+  EXPECT_WIN32_OK(
+      WaitForModifiedNotify(&watcher, filter, timeout_ms, file_name, &events))
+      << "Waiting for " << label;
 }
 
 std::vector<uint8_t>
@@ -881,17 +998,12 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesExExtendedInfo) {
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
 
-  HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
-  FARPROC proc = (kernel32 != nullptr)
-                     ? ::GetProcAddress(kernel32, "ReadDirectoryChangesExW")
-                     : nullptr;
-  if (proc == nullptr) {
+  FnReadDirectoryChangesExW read_dir_changes_ex =
+      ResolveReadDirectoryChangesExW();
+  if (read_dir_changes_ex == nullptr) {
     RecordSkipCategory("os_build");
     GTEST_SKIP() << "ReadDirectoryChangesExW is unavailable on this host OS.";
   }
-  FnReadDirectoryChangesExW read_dir_changes_ex = nullptr;
-  static_assert(sizeof(read_dir_changes_ex) == sizeof(proc));
-  std::memcpy(&read_dir_changes_ex, &proc, sizeof(read_dir_changes_ex));
 
   const std::wstring watch_dir = TestPath(L"watch_ext");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
@@ -1486,6 +1598,1220 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesStreamSizeWriteModifiedStream) {
         return HasStreamNotifyEvent(r, kFileActionModifiedStream, L"host.txt");
       });
   EXPECT_WIN32_OK(res) << "Waiting for FILE_ACTION_MODIFIED_STREAM on host.txt";
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2.1 / Win32 ReadDirectoryChangesW -- overwriting an
+// existing file via CREATE_ALWAYS, TRUNCATE_EXISTING, or NtCreateFile with
+// FILE_SUPERSEDE delivers FILE_ACTION_MODIFIED (not FILE_ACTION_ADDED).
+TEST_F(InfoQueriesTest, ReadDirectoryChangesOverwriteAndSupersede) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_overwrite");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target = core::JoinPath(watch_dir, L"target.dat");
+  const std::string seed(8192, 'A');
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME |
+                            FILE_NOTIFY_CHANGE_LAST_WRITE |
+                            FILE_NOTIFY_CHANGE_SIZE;
+
+  // 1. CREATE_ALWAYS (FILE_OVERWRITE_IF).
+  ASSERT_WIN32_OK(core::WriteFileContents(target, seed));
+  {
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                            ERROR_SUCCESS);
+    auto fh = core::CreateWin32File(target, GENERIC_WRITE, core::kShareAll,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    fh.value->reset();
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, kFilter, timeout_ms,
+                                          L"target.dat", &recs))
+        << "CREATE_ALWAYS overwrite";
+    EXPECT_FALSE(HasNotifyEvent(recs, FILE_ACTION_ADDED, L"target.dat"));
+  }
+
+  // 2. TRUNCATE_EXISTING (FILE_OVERWRITE) under FILE_NOTIFY_CHANGE_SIZE alone.
+  ASSERT_WIN32_OK(core::WriteFileContents(target, seed));
+  {
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_SIZE, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    auto fh = core::CreateWin32File(target, GENERIC_WRITE, core::kShareAll,
+                                    TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    fh.value->reset();
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, FILE_NOTIFY_CHANGE_SIZE,
+                                          timeout_ms, L"target.dat", &recs))
+        << "TRUNCATE_EXISTING overwrite";
+  }
+
+  // 3. NtCreateFile with FILE_SUPERSEDE.
+  ASSERT_WIN32_OK(core::WriteFileContents(target, seed));
+  {
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                            ERROR_SUCCESS);
+    auto fh = core::NtCreateFilePath(
+        TestNtPath(L"watch_overwrite\\target.dat"),
+        DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileSupersede,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_SUCCESS(fh.status);
+    ASSERT_EQ(fh.information, nt::kFileSuperseded);
+    fh.value->reset();
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, kFilter, timeout_ms,
+                                          L"target.dat", &recs))
+        << "FILE_SUPERSEDE create";
+    EXPECT_FALSE(HasNotifyEvent(recs, FILE_ACTION_ADDED, L"target.dat"));
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.15.1 / 2.1.5.15.6 / Win32 ReadDirectoryChangesW --
+// shrinking or extending a file via FileEndOfFileInformation or resizing its
+// allocation via FileAllocationInformation reports FILE_ACTION_MODIFIED under
+// FILE_NOTIFY_CHANGE_SIZE.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesSetEndOfFileAndAllocationSize) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_set_size");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target = core::JoinPath(watch_dir, L"sized.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(target, std::string(8192, 'B')));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  auto run_size_op = [&](const char *label, auto &&op) {
+    SCOPED_TRACE(label);
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_SIZE, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    {
+      auto fh = core::CreateWin32File(target, GENERIC_WRITE, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(fh);
+      ASSERT_NT_SUCCESS(op(fh.value->get()).status);
+    }
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, FILE_NOTIFY_CHANGE_SIZE,
+                                          timeout_ms, L"sized.dat", &recs))
+        << label;
+  };
+
+  run_size_op("SetEndOfFile shrink 8192 -> 1024",
+              [](HANDLE h) { return core::SetEndOfFileNt(h, 1024); });
+  run_size_op("SetEndOfFile extend 1024 -> 16384",
+              [](HANDLE h) { return core::SetEndOfFileNt(h, 16384); });
+  run_size_op("SetAllocationSize extend -> 65536",
+              [](HANDLE h) { return core::SetAllocationSizeNt(h, 65536); });
+}
+
+// Spec: [MS-FSA] 2.1.5.15.14 / SetFileValidData / Win32 ReadDirectoryChangesW
+// -- extending valid data length up to the existing EndOfFile does not change
+// file size and must not emit FILE_NOTIFY_CHANGE_SIZE (verified on NTFS), while
+// a subsequent SetEndOfFile extension does.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesSetValidDataLengthNoSizeNotify) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_LOCAL_VOLUME();
+
+  core::ScopedPrivilege manage_vol(SE_MANAGE_VOLUME_NAME, true);
+  if (!manage_vol) {
+    RecordSkipCategory("privilege");
+    GTEST_SKIP() << "SeManageVolumePrivilege unavailable: "
+                 << core::FormatWin32Error(manage_vol.error());
+  }
+
+  const std::wstring watch_dir = TestPath(L"watch_vdl");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target = core::JoinPath(watch_dir, L"vdl.dat");
+  auto fh =
+      core::CreateWin32File(target, GENERIC_READ | GENERIC_WRITE,
+                            core::kShareAll, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(fh);
+  auto info = core::GetByHandleInfo(fh.value->get());
+  ASSERT_WIN32_OK(info);
+  if ((info.value->dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED) != 0) {
+    ASSERT_WIN32_OK(
+        core::SetCompressionState(fh.value->get(), COMPRESSION_FORMAT_NONE));
+  }
+  constexpr LONGLONG kSize = 65536;
+  ASSERT_NT_SUCCESS(core::SetEndOfFileNt(fh.value->get(), kSize).status);
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_SIZE, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::SetFileValidData(fh.value->get(), kSize));
+  AssertNoNotifyEvent(
+      &watcher, quiet_ms,
+      "SetFileValidData should not emit FILE_NOTIFY_CHANGE_SIZE");
+
+  // Positive control: extending EndOfFile on the same handle fires SIZE.
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_SIZE, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_NT_SUCCESS(core::SetEndOfFileNt(fh.value->get(), kSize * 2).status);
+  fh.value->reset();
+
+  std::vector<NotifyRecord> recs;
+  EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, FILE_NOTIFY_CHANGE_SIZE,
+                                        timeout_ms, L"vdl.dat", &recs))
+      << "Waiting for FILE_NOTIFY_CHANGE_SIZE sentinel after SetEndOfFile";
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- replacing an
+// existing sibling file with MoveFileExW(MOVEFILE_REPLACE_EXISTING) emits
+// FILE_ACTION_REMOVED for the displaced target plus paired RENAMED_OLD_NAME
+// and RENAMED_NEW_NAME records for the source and destination.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesRenameReplaceExistingTarget) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_rename_replace");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring src = core::JoinPath(watch_dir, L"src.txt");
+  const std::wstring dst = core::JoinPath(watch_dir, L"dst.txt");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "source"));
+  ASSERT_WIN32_OK(core::WriteFileContents(dst, "target"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(
+      ::MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_REMOVED, L"dst.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME, L"src.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME, L"dst.txt");
+      });
+  EXPECT_WIN32_OK(res)
+      << "Waiting for REMOVED(dst.txt) + RENAMED_OLD(src.txt) + "
+         "RENAMED_NEW(dst.txt)";
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- a recursive watch
+// over a cross-directory MoveFileExW(MOVEFILE_REPLACE_EXISTING) reports
+// FILE_ACTION_REMOVED for the displaced destination and the source plus
+// FILE_ACTION_ADDED at the destination.
+TEST_F(InfoQueriesTest,
+       ReadDirectoryChangesCrossDirRenameReplaceExistingTarget) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_cross_replace");
+  const std::wstring dir_a = core::JoinPath(watch_dir, L"a");
+  const std::wstring dir_b = core::JoinPath(watch_dir, L"b");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
+  const std::wstring src = core::JoinPath(dir_a, L"src.txt");
+  const std::wstring dst = core::JoinPath(dir_b, L"dst.txt");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "source"));
+  ASSERT_WIN32_OK(core::WriteFileContents(dst, "target"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(
+      ::MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_REMOVED, L"b\\dst.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_REMOVED, L"a\\src.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_ADDED, L"b\\dst.txt");
+      });
+  EXPECT_WIN32_OK(res)
+      << "Waiting for REMOVED(b\\dst.txt), REMOVED(a\\src.txt), and "
+         "ADDED(b\\dst.txt)";
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- a case-only file
+// rename delivers FILE_ACTION_RENAMED_OLD_NAME and FILE_ACTION_RENAMED_NEW_NAME
+// carrying the exact old and new UTF-16 casing.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesCaseOnlyRename) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_FS_CAPABILITY(FsCapability::kCasePreservedNames);
+
+  const std::wstring watch_dir = TestPath(L"watch_case_rename");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring lower = core::JoinPath(watch_dir, L"mixedname.txt");
+  const std::wstring upper = core::JoinPath(watch_dir, L"MixedName.TXT");
+  ASSERT_WIN32_OK(core::WriteFileContents(lower, "case"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(lower.c_str(), upper.c_str(), 0));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME,
+                                       L"mixedname.txt") &&
+               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME,
+                                       L"MixedName.TXT");
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for exact-case RENAMED_OLD/NEW pair";
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- a recursive watch
+// reports an in-subdirectory rename with subtree-relative paths for both
+// FILE_ACTION_RENAMED_OLD_NAME and FILE_ACTION_RENAMED_NEW_NAME.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesSubtreeRenameInChildDir) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_sub_rename");
+  const std::wstring sub = core::JoinPath(watch_dir, L"sub");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  const std::wstring old_path = core::JoinPath(sub, L"old.txt");
+  const std::wstring new_path = core::JoinPath(sub, L"new.txt");
+  ASSERT_WIN32_OK(core::WriteFileContents(old_path, "nested"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(old_path.c_str(), new_path.c_str(), 0));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME,
+                              L"sub\\old.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME, L"sub\\new.txt");
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for subtree RENAMED_OLD/NEW pair";
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- moving a child
+// directory across parent folders under a recursive FILE_NOTIFY_CHANGE_DIR_NAME
+// watch reports REMOVED and ADDED rather than a RENAMED pair.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesCrossDirectoryDirMove) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_cross_dir_move");
+  const std::wstring dir_a = core::JoinPath(watch_dir, L"move_a");
+  const std::wstring dir_b = core::JoinPath(watch_dir, L"move_b");
+  const std::wstring src = core::JoinPath(dir_a, L"sub");
+  const std::wstring dst = core::JoinPath(dir_b, L"sub");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(src.c_str(), nullptr));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(src, L"leaf.txt"), "leaf"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_DIR_NAME, /*watch_subtree=*/true),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(src.c_str(), dst.c_str(), 0));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_DIR_NAME, /*watch_subtree=*/true, timeout_ms,
+      &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_REMOVED, L"move_a\\sub") &&
+               HasNotifyEvent(r, FILE_ACTION_ADDED, L"move_b\\sub");
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for cross-dir folder REMOVED + ADDED";
+  EXPECT_FALSE(
+      HasNotifyEvent(recs, FILE_ACTION_RENAMED_OLD_NAME, L"move_a\\sub"));
+  EXPECT_FALSE(
+      HasNotifyEvent(recs, FILE_ACTION_RENAMED_NEW_NAME, L"move_b\\sub"));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / Win32 ReadDirectoryChangesW -- moving a file
+// between two separately watched non-recursive directories delivers REMOVED to
+// the source watcher and ADDED to the destination watcher.
+TEST_F(InfoQueriesTest,
+       ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring dir_a = TestPath(L"watch_dual_a");
+  const std::wstring dir_b = TestPath(L"watch_dual_b");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
+  const std::wstring src = core::JoinPath(dir_a, L"item.dat");
+  const std::wstring dst = core::JoinPath(dir_b, L"item.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "dual"));
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  AsyncDirWatcher src_watcher;
+  AsyncDirWatcher dst_watcher;
+  ASSERT_WIN32_ERROR_CODE(src_watcher.Open(dir_a), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(dst_watcher.Open(dir_b), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      src_watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      dst_watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(src.c_str(), dst.c_str(), 0));
+
+  std::vector<NotifyRecord> src_recs;
+  auto src_res = CollectUntil(
+      &src_watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &src_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_REMOVED, L"item.dat");
+      });
+  std::vector<NotifyRecord> dst_recs;
+  auto dst_res = CollectUntil(
+      &dst_watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &dst_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"item.dat");
+      });
+  EXPECT_WIN32_OK(src_res) << "Source watcher missing REMOVED(item.dat)";
+  EXPECT_WIN32_OK(dst_res) << "Destination watcher missing ADDED(item.dat)";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / 2.1.5.15.12 / Win32 ReadDirectoryChangesW --
+// renaming a directory while a change-notify watch handle is open (shared with
+// FILE_SHARE_DELETE) preserves notification delivery for children created under
+// the directory's new name.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesWatchedDirectoryRenamed) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring old_dir = TestPath(L"watch_self_old");
+  const std::wstring new_dir = TestPath(L"watch_self_new_longer_name");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(old_dir.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(old_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(old_dir.c_str(), new_dir.c_str(), 0));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(new_dir, L"after.txt"), "after"));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"after.txt");
+      });
+  EXPECT_WIN32_OK(res)
+      << "Watcher on renamed directory missed FILE_ACTION_ADDED(after.txt)";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / 2.1.5.15.3 / Win32 ReadDirectoryChangesW --
+// FILE_FLAG_DELETE_ON_CLOSE emits FILE_ACTION_REMOVED on close, deferred
+// disposition deletion stays silent until the last handle closes (with the path
+// removed once notified), and clearing disposition emits no removal.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesDeleteOnCloseAndDeferredLastClose) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_del_modes");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+
+  // 1. FILE_FLAG_DELETE_ON_CLOSE.
+  {
+    const std::wstring doc_path = core::JoinPath(watch_dir, L"doc.txt");
+    auto fh =
+        core::CreateWin32File(doc_path, GENERIC_WRITE | DELETE, core::kShareAll,
+                              CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE);
+    ASSERT_WIN32_OK(fh);
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    fh.value->reset();
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(CollectUntil(&watcher, FILE_NOTIFY_CHANGE_FILE_NAME,
+                                 /*watch_subtree=*/false, timeout_ms, &recs,
+                                 [](const std::vector<NotifyRecord> &r) {
+                                   return HasNotifyEvent(r, FILE_ACTION_REMOVED,
+                                                         L"doc.txt");
+                                 }))
+        << "Waiting for REMOVED on FILE_FLAG_DELETE_ON_CLOSE";
+  }
+
+  // 2. Deferred delete waits for last handle close.
+  {
+    const std::wstring def_path = core::JoinPath(watch_dir, L"deferred.txt");
+    ASSERT_WIN32_OK(core::WriteFileContents(def_path, "hold"));
+    auto h1 =
+        core::CreateWin32File(def_path, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    auto h2 = core::CreateWin32File(def_path, GENERIC_READ, core::kShareAll,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h1);
+    ASSERT_WIN32_OK(h2);
+
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_NT_SUCCESS(
+        core::SetDisposition(h1.value->get(), /*delete_file=*/true).status);
+    h1.value->reset();
+    AssertNoNotifyEvent(&watcher, quiet_ms,
+                        "Premature REMOVED while sibling handle still open");
+
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    h2.value->reset();
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(CollectUntil(&watcher, FILE_NOTIFY_CHANGE_FILE_NAME,
+                                 /*watch_subtree=*/false, timeout_ms, &recs,
+                                 [](const std::vector<NotifyRecord> &r) {
+                                   return HasNotifyEvent(r, FILE_ACTION_REMOVED,
+                                                         L"deferred.txt");
+                                 }))
+        << "Waiting for REMOVED after last handle closes";
+    EXPECT_TRUE(helpers::CheckFileNotFound(def_path));
+  }
+
+  // 3. Cleared delete disposition produces no REMOVED notification.
+  {
+    const std::wstring keep_path = core::JoinPath(watch_dir, L"kept.txt");
+    ASSERT_WIN32_OK(core::WriteFileContents(keep_path, "keep"));
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    {
+      auto fh = core::CreateWin32File(keep_path, DELETE | SYNCHRONIZE,
+                                      core::kShareAll, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(fh);
+      ASSERT_NT_SUCCESS(
+          core::SetDisposition(fh.value->get(), /*delete_file=*/true).status);
+      ASSERT_NT_SUCCESS(
+          core::SetDisposition(fh.value->get(), /*delete_file=*/false).status);
+    }
+    AssertNoNotifyEvent(&watcher, quiet_ms,
+                        "Spurious REMOVED after clearing delete disposition");
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.15.2 / SetFileTime / Win32 ReadDirectoryChangesW --
+// explicitly setting creation, last-access, or last-write time delivers
+// FILE_ACTION_MODIFIED for the corresponding notify filter.
+TEST_F(InfoQueriesTest,
+       ReadDirectoryChangesCreationLastAccessAndSetFileTimeWrite) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_times");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target = core::JoinPath(watch_dir, L"target.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(target, "time"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  const FILETIME ft_create = core::MakeUtcFileTime(2022, 1, 10, 8, 0, 0);
+  const FILETIME ft_access = core::MakeUtcFileTime(2022, 2, 11, 9, 0, 0);
+  const FILETIME ft_write = core::MakeUtcFileTime(2022, 3, 12, 10, 0, 0);
+
+  AssertSetFileTimeNotifies(watch_dir, target, FILE_NOTIFY_CHANGE_CREATION,
+                            &ft_create, nullptr, nullptr, timeout_ms,
+                            "FILE_NOTIFY_CHANGE_CREATION");
+  AssertSetFileTimeNotifies(watch_dir, target, FILE_NOTIFY_CHANGE_LAST_ACCESS,
+                            nullptr, &ft_access, nullptr, timeout_ms,
+                            "FILE_NOTIFY_CHANGE_LAST_ACCESS");
+  AssertSetFileTimeNotifies(watch_dir, target, FILE_NOTIFY_CHANGE_LAST_WRITE,
+                            nullptr, nullptr, &ft_write, timeout_ms,
+                            "FILE_NOTIFY_CHANGE_LAST_WRITE");
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- changing a child
+// directory's attributes or DACL delivers FILE_ACTION_MODIFIED under
+// FILE_NOTIFY_CHANGE_ATTRIBUTES and FILE_NOTIFY_CHANGE_SECURITY respectively.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesDirectoryAttributesAndSecurity) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_dir_meta");
+  const std::wstring child = core::JoinPath(watch_dir, L"sub_meta");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(child.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  {
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_ATTRIBUTES, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_WIN32_TRUE(
+        ::SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_HIDDEN));
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher,
+                                          FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                                          timeout_ms, L"sub_meta", &recs))
+        << "Child directory ATTRIBUTES modify";
+  }
+
+  std::string acl_skip_reason;
+  if (!ShouldSkipForFsCapability(FsCapability::kPersistentAcls,
+                                 &acl_skip_reason)) {
+    AsyncDirWatcher watcher;
+    ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_SECURITY, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_WIN32_OK(core::SetFileSddl(child, DACL_SECURITY_INFORMATION,
+                                      L"D:P(A;OICI;FA;;;WD)"));
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(WaitForModifiedNotify(&watcher, FILE_NOTIFY_CHANGE_SECURITY,
+                                          timeout_ms, L"sub_meta", &recs))
+        << "Child directory SECURITY modify";
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- independent watcher
+// handles on the same directory each receive only events matching their own
+// latched CompletionFilter and bWatchSubtree flag.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesMultipleConcurrentWatchers) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_multi");
+  const std::wstring sub = core::JoinPath(watch_dir, L"sub");
+  const std::wstring seed = core::JoinPath(watch_dir, L"seed.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(seed, "seed"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+
+  AsyncDirWatcher w_name;
+  AsyncDirWatcher w_attr;
+  AsyncDirWatcher w_tree;
+  ASSERT_WIN32_ERROR_CODE(w_name.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(w_attr.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(w_tree.Open(watch_dir), ERROR_SUCCESS);
+
+  auto arm_all = [&]() {
+    ASSERT_WIN32_ERROR_CODE(
+        w_name.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        w_attr.Arm(FILE_NOTIFY_CHANGE_ATTRIBUTES, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_WIN32_ERROR_CODE(
+        w_tree.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true),
+        ERROR_SUCCESS);
+  };
+
+  // Nested file create reaches only the recursive watcher.
+  ASSERT_NO_FATAL_FAILURE(arm_all());
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(sub, L"deep.txt"), "deep"));
+  std::vector<NotifyRecord> tree_recs;
+  EXPECT_WIN32_OK(CollectUntil(
+      &w_tree, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true, timeout_ms,
+      &tree_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"sub\\deep.txt");
+      }));
+  AssertNoNotifyEvent(&w_name, quiet_ms, "Non-recursive name watcher fired");
+  AssertNoNotifyEvent(&w_attr, quiet_ms, "Attribute watcher fired on create");
+
+  // Direct-child attribute change reaches only the attribute watcher.
+  ASSERT_NO_FATAL_FAILURE(arm_all());
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(seed.c_str(), FILE_ATTRIBUTE_HIDDEN));
+  std::vector<NotifyRecord> attr_recs;
+  EXPECT_WIN32_OK(WaitForModifiedNotify(&w_attr, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                                        timeout_ms, L"seed.dat", &attr_recs));
+  AssertNoNotifyEvent(&w_name, quiet_ms, "Name watcher fired on attr change");
+  AssertNoNotifyEvent(&w_tree, quiet_ms, "Tree watcher fired on attr change");
+
+  // Direct-child file create reaches both name watchers, not attribute watcher.
+  ASSERT_NO_FATAL_FAILURE(arm_all());
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"top.txt"), "top"));
+  std::vector<NotifyRecord> name_recs;
+  std::vector<NotifyRecord> tree_top_recs;
+  EXPECT_WIN32_OK(CollectUntil(
+      &w_name, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &name_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"top.txt");
+      }));
+  EXPECT_WIN32_OK(CollectUntil(
+      &w_tree, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/true, timeout_ms,
+      &tree_top_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"top.txt");
+      }));
+  AssertNoNotifyEvent(&w_attr, quiet_ms, "Attribute watcher fired on top.txt");
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- matching changes
+// that occur between consecutive ReadDirectoryChangesW calls on the same handle
+// are buffered without loss when they fit inside the handle's notify buffer.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesQueuedEventsBetweenRearms) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_queued");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir, /*buffer_size=*/8192),
+                          ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"seed.txt"), "seed"));
+  std::vector<NotifyRecord> seed_recs;
+  ASSERT_WIN32_ERROR_CODE(watcher.Wait(timeout_ms, &seed_recs), ERROR_SUCCESS);
+
+  // Create three files while no ReadDirectoryChangesW IRP is pending.
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"q_1.txt"), "1"));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"q_2.txt"), "2"));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"q_3.txt"), "3"));
+
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"q_1.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_ADDED, L"q_2.txt") &&
+               HasNotifyEvent(r, FILE_ACTION_ADDED, L"q_3.txt");
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for all 3 buffered FILE_ACTION_ADDED events";
+}
+
+// Spec: [MS-FSCC] 2.7.1 / Win32 ReadDirectoryChangesW -- create, rename, and
+// delete notifications preserve non-ASCII UTF-16 filenames verbatim.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesNonAsciiUnicodeName) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_unicode");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring name_a = L"caf\u00E9_\u043F\u0430\u043F\u043A\u0430.txt";
+  const std::wstring name_b = L"\u65E5\u672C\u8A9E_\u00FC.txt";
+  const std::wstring path_a = core::JoinPath(watch_dir, name_a);
+  const std::wstring path_b = core::JoinPath(watch_dir, name_b);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(path_a, "uni"));
+  ASSERT_WIN32_TRUE(::MoveFileExW(path_a.c_str(), path_b.c_str(), 0));
+  ASSERT_WIN32_TRUE(::DeleteFileW(path_b.c_str()));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [&](const std::vector<NotifyRecord> &r) {
+        return HasExactCaseNotifyEvent(r, FILE_ACTION_ADDED, name_a) &&
+               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME,
+                                       name_a) &&
+               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME,
+                                       name_b) &&
+               HasExactCaseNotifyEvent(r, FILE_ACTION_REMOVED, name_b);
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for Unicode ADDED/RENAMED/REMOVED records";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- watching the volume
+// or mount root reports direct-child file creation and deletion without a
+// leading backslash.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesMountRootWatch) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_VOLUME_ROOT();
+  REQUIRE_ADMIN();
+
+  const std::wstring root_path = VolumeRootPath();
+  const std::wstring file_name =
+      L"fstest_root_notify_" + TempDir().Basename() + L".tmp";
+  const std::wstring file_path = core::JoinPath(root_path, file_name);
+  ScopedFileDelete cleanup(file_path);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(root_path), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "root"));
+  ASSERT_WIN32_TRUE(::DeleteFileW(file_path.c_str()));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [&](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, file_name) &&
+               HasNotifyEvent(r, FILE_ACTION_REMOVED, file_name);
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for volume-root ADDED and REMOVED";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- issuing a change
+// notification request against a regular file handle fails with
+// STATUS_INVALID_PARAMETER (ERROR_INVALID_PARAMETER).
+TEST_F(InfoQueriesTest, ReadDirectoryChangesRegularFileHandleRejected) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring file_path = TestPath(L"not_a_dir.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "file"));
+  auto fh =
+      core::CreateWin32File(file_path, FILE_LIST_DIRECTORY, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+  ASSERT_WIN32_OK(fh);
+
+  struct ProbeIo {
+    OVERLAPPED ov{};
+    std::vector<uint64_t> buf;
+  };
+  auto io = std::make_unique<ProbeIo>();
+  io->buf.assign(32, 0ULL);
+  core::UniqueHandle ev(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(ev.valid());
+  io->ov.hEvent = ev.get();
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok = ::ReadDirectoryChangesW(
+      fh.value->get(), io->buf.data(),
+      static_cast<DWORD>(io->buf.size() * sizeof(uint64_t)),
+      /*bWatchSubtree=*/FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, nullptr, &io->ov,
+      nullptr);
+  if (ok != FALSE) {
+    const DWORD wait_rc = ::WaitForSingleObject(ev.get(), timeout_ms);
+    if (wait_rc != static_cast<DWORD>(WAIT_OBJECT_0)) {
+      ADD_FAILURE() << "ReadDirectoryChangesW stayed pending on regular file "
+                       "(wait_rc="
+                    << wait_rc << ")";
+      ::CancelIoEx(fh.value->get(), &io->ov);
+      if (::WaitForSingleObject(ev.get(), timeout_ms) !=
+          static_cast<DWORD>(WAIT_OBJECT_0)) {
+        // Deliberately leak OVERLAPPED and output buffer if cancellation does
+        // not complete before returning.
+        (void)io.release();
+      }
+      return;
+    }
+    DWORD transferred = 0;
+    const BOOL done = ::GetOverlappedResult(fh.value->get(), &io->ov,
+                                            &transferred, /*bWait=*/FALSE);
+    EXPECT_FALSE(done);
+    EXPECT_WIN32_ERROR_CODE(::GetLastError(), ERROR_INVALID_PARAMETER);
+  } else {
+    EXPECT_WIN32_ERROR_CODE(::GetLastError(), ERROR_INVALID_PARAMETER);
+  }
+}
+
+// Spec: [MS-FSCC] 2.7.3 / Win32 ReadDirectoryChangesExW -- Windows 11 22H2+
+// ReadDirectoryNotifyFullInformation delivers FileNotifyFullInfo carrying the
+// matching 64-bit FileId and non-zero FileAttributes.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesExFullInfo) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin11_22H2);
+
+  FnReadDirectoryChangesExW read_dir_changes_ex =
+      ResolveReadDirectoryChangesExW();
+  if (read_dir_changes_ex == nullptr) {
+    RecordSkipCategory("os_build");
+    GTEST_SKIP() << "ReadDirectoryChangesExW is unavailable on this host OS.";
+  }
+
+  const std::wstring watch_dir = TestPath(L"watch_full");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring file_path = core::JoinPath(watch_dir, L"full_notify.dat");
+  constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME |
+                            FILE_NOTIFY_CHANGE_ATTRIBUTES |
+                            FILE_NOTIFY_CHANGE_SIZE;
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  watcher.EnableFullInfo(read_dir_changes_ex);
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "hello-full-notify"));
+  auto expected_id = core::QueryPathFileIndex(file_path);
+  ASSERT_WIN32_OK(expected_id);
+  ASSERT_NE(*expected_id.value, 0ULL);
+
+  std::vector<NotifyRecord> events;
+  auto found = CollectUntil(
+      &watcher, kFilter, /*watch_subtree=*/false, timeout_ms, &events,
+      [](const std::vector<NotifyRecord> &recs) {
+        return HasNotifyEvent(recs, FILE_ACTION_ADDED, L"full_notify.dat");
+      });
+  EXPECT_WIN32_OK(found) << "Waiting for full-info FILE_ACTION_ADDED";
+
+  const NotifyRecord *rec =
+      FindNotifyEvent(events, FILE_ACTION_ADDED, L"full_notify.dat");
+  if (rec != nullptr) {
+    EXPECT_TRUE(rec->has_extended_info);
+    EXPECT_EQ(static_cast<uint64_t>(rec->file_id), *expected_id.value);
+    EXPECT_NE(rec->file_attributes, 0u);
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.7.1 / Win32 ReadDirectoryChangesW --
+// on real Windows 11 NTFS, renaming a named alternate data stream does not
+// trigger FILE_NOTIFY_CHANGE_STREAM_NAME; instead it reports
+// FILE_ACTION_MODIFIED on the host file under FILE_NOTIFY_CHANGE_LAST_WRITE and
+// FILE_ACTION_MODIFIED_STREAM on the new stream name under
+// FILE_NOTIFY_CHANGE_STREAM_WRITE.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesStreamRename) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring watch_dir = TestPath(L"watch_stream_rename");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring host = core::JoinPath(watch_dir, L"host.txt");
+  const std::wstring old_stream = host + L":old";
+  ASSERT_WIN32_OK(core::WriteFileContents(host, "host"));
+  ASSERT_WIN32_OK(core::WriteFileContents(old_stream, "stream-body"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher host_watcher;
+  AsyncDirWatcher stream_watcher;
+  ASSERT_WIN32_ERROR_CODE(host_watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(stream_watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      host_watcher.Arm(FILE_NOTIFY_CHANGE_LAST_WRITE, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      stream_watcher.Arm(kFileNotifyChangeStreamWrite, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  {
+    auto sh =
+        core::CreateWin32File(old_stream, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(sh);
+    ASSERT_NT_SUCCESS(core::SetRenameInfo(sh.value->get(), L":new",
+                                          /*root_dir=*/nullptr,
+                                          /*replace_if_exists=*/false)
+                          .status);
+  }
+
+  std::vector<NotifyRecord> host_recs;
+  EXPECT_WIN32_OK(WaitForModifiedNotify(&host_watcher,
+                                        FILE_NOTIFY_CHANGE_LAST_WRITE,
+                                        timeout_ms, L"host.txt", &host_recs))
+      << "Waiting for FILE_ACTION_MODIFIED on host.txt after stream rename";
+
+  std::vector<NotifyRecord> stream_recs;
+  auto stream_res = CollectUntil(
+      &stream_watcher, kFileNotifyChangeStreamWrite, /*watch_subtree=*/false,
+      timeout_ms, &stream_recs, [](const std::vector<NotifyRecord> &r) {
+        for (const auto &rec : r) {
+          if (rec.action == kFileActionModifiedStream &&
+              (core::EqualsIgnoreCase(rec.filename, L"host.txt:new") ||
+               core::EqualsIgnoreCase(rec.filename, L"host.txt:new:$DATA"))) {
+            return true;
+          }
+        }
+        return false;
+      });
+  EXPECT_WIN32_OK(stream_res)
+      << "Waiting for FILE_ACTION_MODIFIED_STREAM on host.txt:new after stream "
+         "rename";
+}
+
+// Note: Real Windows 11 NTFS (build 26200) does not emit a
+// ReadDirectoryChangesW record (even with notify filter 0x0FFF) immediately
+// after writing through MapViewOfFile, calling FlushViewOfFile and
+// FlushFileBuffers, unmapping, and closing the handle, so mapped-write notify
+// delivery is intentionally not asserted here.
+
+// Spec: [MS-FSA] 2.1.5.11 / 2.1.5.15.12 / Win32 ReadDirectoryChangesW --
+// moving a watched directory to a different parent folder while its watch
+// handle stays open preserves notification delivery for new children.
+TEST_F(InfoQueriesTest,
+       ReadDirectoryChangesWatchedDirectoryMovedAcrossParents) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring parent_a = TestPath(L"watch_move_pa");
+  const std::wstring parent_b = TestPath(L"watch_move_pb");
+  const std::wstring old_dir = core::JoinPath(parent_a, L"watched");
+  const std::wstring new_dir = core::JoinPath(parent_b, L"watched_moved");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(parent_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(parent_b.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(old_dir.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(old_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(old_dir.c_str(), new_dir.c_str(), 0));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(new_dir, L"after.txt"), "after"));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"after.txt");
+      });
+  EXPECT_WIN32_OK(res)
+      << "Watcher on cross-parent moved dir missed FILE_ACTION_ADDED";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- opening an existing
+// file with read/write access and closing it without modifying data or metadata
+// must not emit a change notification.
+TEST_F(InfoQueriesTest,
+       ReadDirectoryChangesNoOpReadWriteOpenCloseNoSpuriousNotify) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_noop_rw");
+  const std::wstring target = core::JoinPath(watch_dir, L"idle.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, "idle"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+  constexpr DWORD kFilter =
+      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES |
+      FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+  {
+    auto fh = core::CreateWin32File(target, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+  }
+  AssertNoNotifyEvent(&watcher, quiet_ms,
+                      "No-op read/write open+close emitted change notify");
+
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(WriteAndFlushExistingFile(target, "changed"));
+  std::vector<NotifyRecord> recs;
+  EXPECT_WIN32_OK(
+      WaitForModifiedNotify(&watcher, kFilter, timeout_ms, L"idle.dat", &recs))
+      << "Waiting for active sentinel on idle.dat";
+}
+
+// Spec: [MS-FSA] 2.1.5.4 / 2.1.5.11 / Win32 ReadDirectoryChangesW -- a
+// zero-byte WriteFile that leaves content and size unchanged must not emit
+// FILE_NOTIFY_CHANGE_LAST_WRITE or FILE_NOTIFY_CHANGE_SIZE.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesZeroByteWriteNoSpuriousNotify) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_zero_write");
+  const std::wstring target = core::JoinPath(watch_dir, L"zero.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, "hello"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+  constexpr DWORD kFilter =
+      FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+  {
+    auto fh = core::CreateWin32File(target, GENERIC_WRITE, core::kShareAll,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    DWORD written = 1;
+    const char dummy = 0;
+    ASSERT_WIN32_TRUE(
+        ::WriteFile(fh.value->get(), &dummy, 0, &written, nullptr));
+    EXPECT_EQ(written, 0u);
+  }
+  AssertNoNotifyEvent(&watcher, quiet_ms,
+                      "Zero-byte WriteFile emitted LAST_WRITE/SIZE notify");
+
+  ASSERT_WIN32_ERROR_CODE(watcher.Arm(kFilter, /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(WriteAndFlushExistingFile(target, "non-empty"));
+  std::vector<NotifyRecord> recs;
+  EXPECT_WIN32_OK(
+      WaitForModifiedNotify(&watcher, kFilter, timeout_ms, L"zero.dat", &recs))
+      << "Waiting for active sentinel on zero.dat";
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- the filesystem
+// latches CompletionFilter from the first request issued on a directory handle
+// and ignores a different filter passed on subsequent requests.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesFilterLatchedOnFirstCall) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_latch");
+  const std::wstring target = core::JoinPath(watch_dir, L"target.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, "seed"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"seed1.txt"), "1"));
+  std::vector<NotifyRecord> first_recs;
+  ASSERT_WIN32_ERROR_CODE(watcher.Wait(timeout_ms, &first_recs), ERROR_SUCCESS);
+
+  // Re-arm the same handle requesting ATTRIBUTES; FILE_NAME must remain active.
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_ATTRIBUTES, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_HIDDEN));
+  AssertNoNotifyEvent(&watcher, quiet_ms,
+                      "Subsequent filter replaced latched FILE_NAME filter");
+
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_ATTRIBUTES, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"seed2.txt"), "2"));
+  std::vector<NotifyRecord> second_recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_ATTRIBUTES, /*watch_subtree=*/false,
+      timeout_ms, &second_recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"seed2.txt");
+      });
+  EXPECT_WIN32_OK(res) << "Latched FILE_NAME filter stopped delivering events";
+}
+
+// Spec: Win32 FindFirstChangeNotificationW / FindNextChangeNotification --
+// creating a child signals the wait handle, re-arming stays unsignaled while
+// idle, and a second child creation signals it again.
+TEST_F(InfoQueriesTest, FindFirstChangeNotificationCreateAndReset) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_ffcn");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+
+  ScopedFindChangeHandle handle(
+      ::FindFirstChangeNotificationW(watch_dir.c_str(), /*bWatchSubtree=*/FALSE,
+                                     FILE_NOTIFY_CHANGE_FILE_NAME));
+  ASSERT_TRUE(handle.valid()) << core::FormatWin32Error(::GetLastError());
+
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"a.txt"), "first"));
+  EXPECT_EQ(::WaitForSingleObject(handle.get(), timeout_ms),
+            static_cast<DWORD>(WAIT_OBJECT_0));
+
+  ASSERT_WIN32_TRUE(::FindNextChangeNotification(handle.get()));
+  EXPECT_EQ(::WaitForSingleObject(handle.get(), quiet_ms),
+            static_cast<DWORD>(WAIT_TIMEOUT));
+
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(watch_dir, L"b.txt"), "second"));
+  EXPECT_EQ(::WaitForSingleObject(handle.get(), timeout_ms),
+            static_cast<DWORD>(WAIT_OBJECT_0));
+}
+
+// Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- creating a file from
+// a separate child process delivers FILE_ACTION_ADDED to the watching process.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesCrossProcessMutation) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  wchar_t sys_dir_buf[MAX_PATH]{};
+  const UINT sys_len = ::GetSystemDirectoryW(sys_dir_buf, MAX_PATH);
+  ASSERT_GT(sys_len, 0u);
+  ASSERT_LT(sys_len, static_cast<UINT>(MAX_PATH));
+  const std::wstring sys_dir(sys_dir_buf, sys_len);
+  const std::wstring cmd_exe = core::JoinPath(sys_dir, L"cmd.exe");
+
+  const std::wstring watch_dir = TestPath(L"watch_xproc");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target = core::JoinPath(watch_dir, L"child_proc.txt");
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  std::wstring cmd_line =
+      L"\"" + cmd_exe + L"\" /d /c \"echo x>\"" + target + L"\"\"";
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  ASSERT_WIN32_TRUE(
+      ::CreateProcessW(cmd_exe.c_str(), cmd_line.data(), nullptr, nullptr,
+                       /*bInheritHandles=*/FALSE, CREATE_NO_WINDOW, nullptr,
+                       sys_dir.c_str(), &si, &pi));
+  core::UniqueHandle proc(pi.hProcess);
+  core::UniqueHandle thread(pi.hThread);
+  const DWORD wait_rc = ::WaitForSingleObject(proc.get(), timeout_ms);
+  if (wait_rc != static_cast<DWORD>(WAIT_OBJECT_0)) {
+    ::TerminateProcess(proc.get(), 1);
+    ::WaitForSingleObject(proc.get(), 5000);
+  }
+  ASSERT_EQ(wait_rc, static_cast<DWORD>(WAIT_OBJECT_0));
+  DWORD exit_code = 1;
+  ASSERT_WIN32_TRUE(::GetExitCodeProcess(proc.get(), &exit_code));
+  ASSERT_EQ(exit_code, 0u);
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [](const std::vector<NotifyRecord> &r) {
+        return HasNotifyEvent(r, FILE_ACTION_ADDED, L"child_proc.txt");
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for cross-process ADDED(child_proc.txt)";
 }
 
 // Spec: [MS-FSCC] 2.4.16 — NtSetEaFile/NtQueryEaFile preserve binary values,

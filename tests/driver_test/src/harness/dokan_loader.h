@@ -43,6 +43,8 @@ struct DokanApi {
   using FnOpenRequestorToken = HANDLE(DOKANAPI *)(PDOKAN_FILE_INFO);
   using FnNotifyCreate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
   using FnNotifyDelete = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
+  using FnNotifyUpdate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR);
+  using FnNotifyXAttrUpdate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR);
   using FnNotifyRename = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, LPCWSTR, BOOL,
                                           BOOL);
   using FnVersion = ULONG(DOKANAPI *)();
@@ -64,6 +66,8 @@ struct DokanApi {
   FnOpenRequestorToken OpenRequestorToken = nullptr;
   FnNotifyCreate NotifyCreate = nullptr;
   FnNotifyDelete NotifyDelete = nullptr;
+  FnNotifyUpdate NotifyUpdate = nullptr;
+  FnNotifyXAttrUpdate NotifyXAttrUpdate = nullptr;
   FnNotifyRename NotifyRename = nullptr;
   FnVersion Version = nullptr;
   FnDriverVersion DriverVersion = nullptr;

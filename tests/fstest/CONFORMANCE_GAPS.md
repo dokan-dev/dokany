@@ -139,13 +139,28 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 
 **Covered Tests:**
 
+<!-- markdownlint-disable MD013 -->
+
 - `CreateOpenTest.ReOpenFileUpgradesAccessAfterRename` (`mirror_unc`)
 - `CreateOpenTest.ReadOnlyDirectoryAllowsChildCreateModifyDelete` (`mirror_unc`)
 - `InfoQueriesTest.FileId128BitInformation` (`mirror_unc`)
 - `InfoQueriesTest.FileIndexStabilityAndUniqueness` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
+  (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryDirMove` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMove` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers`
+  (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesDirNameRenamed` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeName` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
+  (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesSubtreeRenameInChildDir` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryMovedAcrossParents`
+  (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryRenamed` (`mirror_unc`)
 - `LocksOplocksTest.OplockRhBrokenByMoveFileEx` (`mirror_unc`)
 - `LocksOplocksTest.OplockRhBrokenByRenameAndDeleteWithShareDelete`
   (`mirror_unc`)
@@ -186,6 +201,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter`
   (`mirror_unc`)
 - `TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime` (`mirror_unc`)
+
+<!-- markdownlint-enable MD013 -->
 
 ### GAP-04: Path-Keyed FCB Aliasing on Mapped Rename
 
@@ -552,9 +569,25 @@ all four basic-info notify filters
 `DOKAN_FILE_CHANGE_LAST_WRITE` without `DokanDispatchCleanup`
 (`sys/cleanup.c:119-122`) ever clearing it (emitting spurious
 `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes while the
-FCB stays live), and `DokanDispatchDirectoryControl` (`sys/directory.c`)
+FCB stays live), and `DokanDispatchDirectoryControl` (`sys/directory.c:43-51`)
 does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`, failing
-`ReadDirectoryChangesExW` with `STATUS_INVALID_PARAMETER`. Finally,
+`ReadDirectoryChangesExW` (both `ReadDirectoryNotifyExtendedInformation` and
+`ReadDirectoryNotifyFullInformation`) with `STATUS_INVALID_PARAMETER`. In
+addition, `DokanCompleteCreate` (`sys/create.c:1377-1386`) emits notifications
+only when `IoStatus.Information == FILE_CREATED` (omitting
+`FILE_ACTION_MODIFIED` on `FILE_OVERWRITTEN` via `CREATE_ALWAYS` and
+`FILE_SUPERSEDED` via `FILE_SUPERSEDE`), `DokanCompleteSetInformation`
+(`sys/fileinfo.c:1007-1029`) omits `FILE_ACTION_REMOVED` for a displaced target
+on both same-directory and cross-directory replace renames,
+`DokanCompleteSetInformation` (`sys/fileinfo.c:1033-1035`) emits
+`FILE_NOTIFY_CHANGE_SIZE` on `FileValidDataLengthInformation` even when
+`EndOfFile` is unchanged (whereas NTFS stays silent), and alternate-stream
+renames route through `DokanNotifyReportChange0` (`sys/dokan.c:507-537`), which
+maps them to `FILE_NOTIFY_CHANGE_STREAM_NAME` with unconverted
+`FILE_ACTION_RENAMED_OLD_NAME`/`FILE_ACTION_RENAMED_NEW_NAME` actions and clears
+non-stream filter bits instead of NTFS's `FILE_ACTION_MODIFIED` (`LAST_WRITE`)
+on the host file and `FILE_ACTION_MODIFIED_STREAM` (`STREAM_WRITE`) on the
+renamed stream. Finally,
 non-Mount-Manager mounts (`/o` omitted) do not register with Mount Manager,
 failing `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` on both base files and
 alternate data streams (passing on `mirror_mntmgr` and
@@ -571,11 +604,21 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
   (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
+  (`memfs`, `mirror` without `mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesExFullInfo` (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede`
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify`
+  (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
+  (`memfs`, `mirror` without `mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSizeFilter`
   (`memfs`, `mirror`, `allow_xpass`)
+- `InfoQueriesTest.ReadDirectoryChangesStreamRename` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch`
   (`memfs`, `mirror`)
 - `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName`

@@ -138,6 +138,10 @@ bool BindExports(HMODULE module, DokanApi *api, std::string *error_out) {
                     error_out) &&
          LoadExport(module, "DokanNotifyDelete", &api->NotifyDelete,
                     error_out) &&
+         LoadExport(module, "DokanNotifyUpdate", &api->NotifyUpdate,
+                    error_out) &&
+         LoadExport(module, "DokanNotifyXAttrUpdate", &api->NotifyXAttrUpdate,
+                    error_out) &&
          LoadExport(module, "DokanNotifyRename", &api->NotifyRename,
                     error_out) &&
          LoadExport(module, "DokanVersion", &api->Version, error_out) &&

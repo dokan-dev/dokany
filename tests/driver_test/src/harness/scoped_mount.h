@@ -39,6 +39,7 @@ enum class MountKind {
 struct MountConfig {
   MountKind kind = MountKind::kDriveLetter;
   std::wstring explicit_mount_point;
+  std::wstring unc_name;
   ULONG extra_options = 0;
   ULONG timeout_ms = 0;
   ULONG allocation_unit_size = 4096;
@@ -60,11 +61,18 @@ class ScopedMount {
   bool Mount(std::shared_ptr<ControllableFs> fs, const MountConfig &config,
              std::string *error_out);
 
+  // Disarms gates, calls DokanRemoveMountPoint, and waits for shutdown while
+  // keeping dokan_handle() and pinned state alive until Unmount() or
+  // ~ScopedMount() calls DokanCloseHandle. Safe to call multiple times.
+  bool UnmountKeepHandle(DWORD timeout_ms, std::string *error_out);
+
   // Disarms gates, calls DokanRemoveMountPoint, waits for shutdown, and closes
   // the instance handle. Safe to call multiple times.
   bool Unmount(DWORD timeout_ms, std::string *error_out);
 
-  bool is_mounted() const noexcept { return instance_ != nullptr; }
+  bool is_mounted() const noexcept {
+    return instance_ != nullptr && !closed_wait_complete_;
+  }
   DOKAN_HANDLE dokan_handle() const noexcept { return instance_; }
   const std::wstring &mount_point() const noexcept { return mount_point_; }
   std::wstring Path(std::wstring_view relative) const;
@@ -78,6 +86,7 @@ class ScopedMount {
   std::wstring mount_point_;
   std::shared_ptr<ControllableFs> fs_;
   DOKAN_HANDLE instance_ = nullptr;
+  bool closed_wait_complete_ = false;
   // Heap-owned bundle holding ControllableFs, mount-point storage,
   // DOKAN_OPTIONS, and DOKAN_OPERATIONS because dokan3.dll stores raw pointers
   // to DokanOptions and DokanOperations until DokanCloseHandle returns.

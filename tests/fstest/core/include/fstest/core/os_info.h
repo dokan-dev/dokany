@@ -28,6 +28,8 @@ inline constexpr uint32_t kBuildWin10_1903 =
 inline constexpr uint32_t kBuildServer2022 = 20348; ///< Server 2022.
 inline constexpr uint32_t kBuildWin11_21H2 =
     22000; ///< Win11 21H2 (DOS-device path overhaul).
+inline constexpr uint32_t kBuildWin11_22H2 =
+    22621;  ///< Win11 22H2 (`ReadDirectoryNotifyFullInformation`).
 inline constexpr uint32_t kBuildWin11_24H2 = 26100; ///< Server 2025 / 24H2.
 /// \}
 

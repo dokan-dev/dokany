@@ -258,17 +258,41 @@
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:919-925) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
           "gap": "GAP-13"
         },
+        "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1018-1029) emits only FILE_ACTION_REMOVED for the source and FILE_ACTION_ADDED for the destination on cross-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.ReadDirectoryChangesExExtendedInfo": {
           "reason": "dokan3.sys does not support ReadDirectoryChangesExW extended notifications (ERROR_INVALID_PARAMETER)",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesExFullInfo": {
+          "reason": "dokan3.sys DokanDispatchDirectoryControl (sys/directory.c:43-51) does not handle IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, failing ReadDirectoryChangesExW(ReadDirectoryNotifyFullInformation) with ERROR_INVALID_PARAMETER",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede": {
+          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c:1377-1386) emits change notifications only for FILE_CREATED, omitting FILE_ACTION_MODIFIED for FILE_OVERWRITTEN (CREATE_ALWAYS) and FILE_SUPERSEDED (FILE_SUPERSEDE)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
           "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:119-122), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
         },
+        "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1033-1035) emits FILE_NOTIFY_CHANGE_SIZE on FileValidDataLengthInformation even when EndOfFile is unchanged, whereas NTFS emits no notification",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
           "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:352) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:311)",
           "allow_xpass": true,
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesStreamRename": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) and DokanNotifyReportChange0 (sys/dokan.c:507-537) map alternate-stream renames to FILE_NOTIFY_CHANGE_STREAM_NAME with unconverted RENAMED_OLD_NAME/NEW_NAME actions instead of NTFS's FILE_ACTION_MODIFIED (LAST_WRITE) on the host file and FILE_ACTION_MODIFIED_STREAM (STREAM_WRITE) on the renamed stream",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch": {
@@ -600,7 +624,23 @@
           "gap": "GAP-13",
           "os_min_build": 17763
         },
+        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryDirMove": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
         "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMove": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
@@ -608,7 +648,27 @@
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
+        "InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeName": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
         "InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesSubtreeRenameInChildDir": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryMovedAcrossParents": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryRenamed": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
