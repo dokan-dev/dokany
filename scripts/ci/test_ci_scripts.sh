@@ -16,6 +16,7 @@
 #  11. scripts/ci/test_summarize_vm_results.py Markdown summary & PS/C++ contract tests
 #  12. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene self-tests
 #  13. tests/bench/scripts/test_compare_bench.py, v2_baseline.json schema, run_bench.ps1 helpers, & run_vm_bench.sh tests
+#  14. Local-release contract: CI-env AST guard, build_helper.ps1 helpers, dokan.ddf/WiX parity, & sign.ps1 mock-signtool
 # Uses only tools preinstalled on ubuntu-latest (jq, pwsh, python3 stdlib).
 set -euo pipefail
 
@@ -205,7 +206,7 @@ EOF
 echo "=== 2a. HLK IFSTest baseline module, harness helpers & AST contract tests ==="
 pwsh -NoProfile -File scripts/ci/test_ifstest_baseline.ps1 -EmitScorecardDir "$WORK_DIR/ps_scorecards"
 
-echo "=== 2b. PowerShell unit tests (install_cygwin, Verifier, shards, NuGet, version stamper, trampoline) ==="
+echo "=== 2b. PowerShell unit tests (install_cygwin, Verifier, release/build_helper, sign.ps1, dokan.ddf, shards, version stamper, trampoline) ==="
 cat <<'PWSH' > "$WORK_DIR/test_ps.ps1"
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -293,14 +294,20 @@ foreach ($psFile in @(
     'scripts/ci/build_and_package.ps1',
     'scripts/ci/build_bench_payload.ps1',
     'scripts/ci/build_test_tools.ps1',
+    'scripts/build.ps1',
     'scripts/build_and_release.ps1',
     'scripts/build_bench.ps1',
     'scripts/build_driver_test.ps1',
     'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
     'scripts/cmake_test_helper.ps1',
     'scripts/run_bench.ps1',
     'scripts/set_assembly_version.ps1',
-    'scripts/sonar-build.ps1'
+    'scripts/sign.ps1',
+    'scripts/sonar-build.ps1',
+    'dokan_fuse/build.ps1',
+    'chocolatey/package.ps1',
+    'chocolatey/release.ps1'
 )) {
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$null, [ref]$parseErrors)
@@ -309,8 +316,70 @@ foreach ($psFile in @(
     }
 }
 
-# Test-NuGetPackagesComplete (scripts/ci/build_and_package.ps1)
-Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/build_and_package.ps1' -FunctionName 'Test-NuGetPackagesComplete')
+# Standalone local-release scripts must never reference CI/GitHub Actions env vars (see RELEASING.md).
+function Find-CiEnvVarViolation {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $FilePath).Path, [ref]$null, [ref]$null)
+    $hits = @()
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            $vp = $node.VariablePath
+            if ($vp.IsDriveQualified -and $vp.DriveName -ieq 'env') {
+                $name = $vp.UserPath -replace '^env:', ''
+                return ($name -ieq 'CI' -or $name -ilike 'GITHUB_*' -or $name -ilike 'RUNNER_*')
+            }
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Member.Value -ieq 'GetEnvironmentVariable') {
+            return ($node.Extent.Text -match '(?i)[''"](CI|GITHUB_[^''"]*|RUNNER_[^''"]*)[''"]')
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            return ($node.Value -match '(?i)^env:\\?(CI$|GITHUB_|RUNNER_)')
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    return @($hits)
+}
+
+$badCiFixture = Join-Path -Path $PSScriptRoot -ChildPath 'bad_ci_env_fixture.ps1'
+[System.IO.File]::WriteAllText($badCiFixture, "`$x = `$env:GITHUB_SHA`n`$y = [Environment]::GetEnvironmentVariable('CI')`n`$z = Test-Path Env:RUNNER_OS`n`$ok = `$obj.`$dynMethod()`n", [System.Text.Encoding]::ASCII)
+$fixtureHits = @(Find-CiEnvVarViolation -FilePath $badCiFixture)
+if ($fixtureHits.Count -ne 3) {
+    throw "Find-CiEnvVarViolation positive fixture expected 3 hits, got $($fixtureHits.Count): $($fixtureHits -join ', ')"
+}
+
+foreach ($releaseScript in @(
+    'scripts/build_and_release.ps1',
+    'scripts/set_assembly_version.ps1',
+    'scripts/build.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/sign.ps1',
+    'dokan_fuse/build.ps1',
+    'chocolatey/package.ps1',
+    'chocolatey/release.ps1'
+)) {
+    $violations = @(Find-CiEnvVarViolation -FilePath $releaseScript)
+    if ($violations.Count -gt 0) {
+        throw "Standalone release script '${releaseScript}' references CI environment variable(s): $($violations -join ', ')"
+    }
+}
+Write-Output 'Standalone local-release script CI-independence checks passed.'
+
+# Shared helpers in scripts/build_helper.ps1
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Test-NuGetPackagesComplete')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Get-DokanFuseToolchainStatus')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Resolve-SevenZipPath')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Get-DokanCabEntries')
 $nugetTestDir = Join-Path -Path $PSScriptRoot -ChildPath 'nuget_pkg_check'
 $nugetPkgRoot = Join-Path -Path $nugetTestDir -ChildPath 'packages'
 New-Item -ItemType Directory -Force -Path $nugetPkgRoot | Out-Null
@@ -319,17 +388,155 @@ $nugetCfg = Join-Path -Path $nugetTestDir -ChildPath 'packages.config'
 if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
     throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty packages dir'
 }
-New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.1.0.0') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.0.9.0') | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgA.0.9.0/marker.txt'), 'old', [System.Text.Encoding]::ASCII)
 New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgB.2.0.0') | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgB.2.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
 if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
-    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty package subdirectories'
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for stale package version'
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.1.0.0') | Out-Null
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty package subdirectory'
 }
 [System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgA.1.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
-[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgB.2.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
 if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot)) {
     throw 'Test-NuGetPackagesComplete unexpectedly returned false when all packages were present'
 }
-Write-Output 'build_and_package.ps1 Test-NuGetPackagesComplete unit tests passed.'
+
+# Get-DokanFuseToolchainStatus and Resolve-SevenZipPath
+$helperEnvBackup = @{
+    CYGWIN_INST_DIR = $env:CYGWIN_INST_DIR
+    MSYS2_INST_DIR  = $env:MSYS2_INST_DIR
+    ProgramFiles    = $env:ProgramFiles
+}
+try {
+    $fakeTools = Join-Path -Path $PSScriptRoot -ChildPath 'fake_tools'
+    $fakeCyg = Join-Path -Path $fakeTools -ChildPath 'cygwin64'
+    $fakeMsys = Join-Path -Path $fakeTools -ChildPath 'msys64'
+    $fakePf = Join-Path -Path $fakeTools -ChildPath 'pf'
+    $env:CYGWIN_INST_DIR = $fakeCyg
+    $env:MSYS2_INST_DIR = $fakeMsys
+    $env:ProgramFiles = $fakePf
+    $stEmpty = Get-DokanFuseToolchainStatus
+    if ($stEmpty.HasCygwin -or $stEmpty.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus unexpectedly reported toolchains present'
+    }
+    New-Item -ItemType Directory -Force -Path ([System.IO.Path]::Combine($fakeCyg, 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'mingw32', 'bin')) | Out-Null
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeCyg, 'bin', 'bash.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin', 'gcc.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'mingw32', 'bin', 'gcc.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin', 'make.exe'), '', [System.Text.Encoding]::ASCII)
+    $stNoBash = Get-DokanFuseToolchainStatus
+    if (-not $stNoBash.HasCygwin -or $stNoBash.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus must require MSYS2 usr/bin/bash.exe'
+    }
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin', 'bash.exe'), '', [System.Text.Encoding]::ASCII)
+    $stFull = Get-DokanFuseToolchainStatus
+    if (-not ($stFull.HasCygwin -and $stFull.HasMsys2)) {
+        throw 'Get-DokanFuseToolchainStatus failed to detect complete toolchains'
+    }
+    Remove-Item -LiteralPath ([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin', 'gcc.exe')) -Force
+    $stMissingGcc = Get-DokanFuseToolchainStatus
+    if ($stMissingGcc.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus must require MSYS2 UCRT64/MINGW32 gcc and make, not just bash.exe'
+    }
+    if (-not (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        $missing7zThrew = $false
+        try { [void](Resolve-SevenZipPath) } catch { $missing7zThrew = $true }
+        if (-not $missing7zThrew) { throw 'Resolve-SevenZipPath unexpectedly succeeded when 7z.exe was absent' }
+        $fake7zDir = Join-Path -Path $fakePf -ChildPath '7-Zip'
+        New-Item -ItemType Directory -Force -Path $fake7zDir | Out-Null
+        $fake7z = Join-Path -Path $fake7zDir -ChildPath '7z.exe'
+        [System.IO.File]::WriteAllText($fake7z, '', [System.Text.Encoding]::ASCII)
+        if ((Resolve-SevenZipPath) -ne $fake7z) { throw 'Resolve-SevenZipPath did not return ProgramFiles fallback' }
+    }
+} finally {
+    foreach ($k in $helperEnvBackup.Keys) {
+        if ($null -eq $helperEnvBackup[$k]) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$k" $helperEnvBackup[$k] }
+    }
+}
+
+# dokan_wix/dokan.ddf contract vs Dokan.props and WiX manifests
+$propsXml = [xml](Get-Content -LiteralPath 'Dokan.props')
+$apiVer = $propsXml.SelectSingleNode('//*[local-name()="DOKANAPIVersion"]').InnerText.Trim()
+$cabSections = Get-DokanCabEntries -DdfPath 'dokan_wix/dokan.ddf'
+$expectedCab = @{
+    Releasex64   = @("x64\Release\Driver\sys\dokan.inf", "x64\Release\Driver\sys\dokan${apiVer}.sys", "x64\Release\Driver\sys\dokan${apiVer}.cat", "x64\Release\Driver\dokan${apiVer}.pdb")
+    ReleaseARM64 = @("ARM64\Release\Driver\sys\dokan.inf", "ARM64\Release\Driver\sys\dokan${apiVer}.sys", "ARM64\Release\Driver\sys\dokan${apiVer}.cat", "ARM64\Release\Driver\dokan${apiVer}.pdb")
+    Debugx64     = @("x64\Debug\Driver\sys\dokan.inf", "x64\Debug\Driver\sys\dokan${apiVer}.sys", "x64\Debug\Driver\sys\dokan${apiVer}.cat", "x64\Debug\Driver\dokan${apiVer}.pdb")
+    DebugARM64   = @("ARM64\Debug\Driver\sys\dokan.inf", "ARM64\Debug\Driver\sys\dokan${apiVer}.sys", "ARM64\Debug\Driver\sys\dokan${apiVer}.cat", "ARM64\Debug\Driver\dokan${apiVer}.pdb")
+}
+if ($cabSections.Count -ne $expectedCab.Count) {
+    throw "Unexpected section count in dokan_wix/dokan.ddf: $($cabSections.Keys -join ', ')"
+}
+foreach ($sec in $expectedCab.Keys) {
+    if (-not $cabSections.ContainsKey($sec) -or (($cabSections[$sec] -join '|') -ne ($expectedCab[$sec] -join '|'))) {
+        throw "dokan_wix/dokan.ddf mismatch in section '$sec': got '$($cabSections[$sec] -join '|')'"
+    }
+}
+foreach ($arch in @('x64', 'ARM64')) {
+    $wxsRaw = Get-Content -LiteralPath "dokan_wix/Dokan_${arch}.wxs" -Raw
+    foreach ($needle in @(
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan`$(var.MajorVersion).sys",
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan`$(var.MajorVersion).cat",
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan.inf",
+        "..\${arch}\`$(var.Configuration)\Driver\dokan`$(var.MajorVersion).pdb"
+    )) {
+        if (-not $wxsRaw.Contains($needle)) {
+            throw "dokan_wix/Dokan_${arch}.wxs is missing expected driver source '$needle'"
+        }
+    }
+}
+Write-Output 'build_helper.ps1 and dokan_wix/dokan.ddf unit tests passed.'
+
+# scripts/sign.ps1 explicit-file signing behavior (EV -CertThumbprint, default timestamping, dual-sign)
+$signTestDir = Join-Path -Path $PSScriptRoot -ChildPath 'sign_ps1_test'
+New-Item -ItemType Directory -Force -Path $signTestDir | Out-Null
+$mockSignLog = Join-Path -Path $signTestDir -ChildPath 'calls.log'
+$mockSignTool = Join-Path -Path $signTestDir -ChildPath 'mock-signtool.sh'
+$mockCab = Join-Path -Path $signTestDir -ChildPath 'Dokan.cab'
+[System.IO.File]::WriteAllText($mockCab, 'cab', [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($mockSignTool, "#!/bin/sh`nprintf '%s\n' `"`$*`" >> `"$mockSignLog`"`n", [System.Text.Encoding]::ASCII)
+& /bin/chmod +x $mockSignTool
+$signEnvBackup = @{
+    SIGNTOOL             = $env:SIGNTOOL
+    SHA1_CERTTHUMBPRINT  = $env:SHA1_CERTTHUMBPRINT
+    SHA2_CERTTHUMBPRINT  = $env:SHA2_CERTTHUMBPRINT
+    DOKAN_TIMESTAMP_URL  = $env:DOKAN_TIMESTAMP_URL
+    DOKAN_SKIP_TIMESTAMP = $env:DOKAN_SKIP_TIMESTAMP
+}
+try {
+    $env:SIGNTOOL = $mockSignTool
+    Remove-Item Env:\SHA1_CERTTHUMBPRINT, Env:\SHA2_CERTTHUMBPRINT, Env:\DOKAN_TIMESTAMP_URL, Env:\DOKAN_SKIP_TIMESTAMP -ErrorAction SilentlyContinue
+    $noThumbThrew = $false
+    try { & (Resolve-Path 'scripts/sign.ps1').Path -Files $mockCab } catch { $noThumbThrew = $true }
+    if (-not $noThumbThrew) { throw 'sign.ps1 unexpectedly succeeded without SHA2_CERTTHUMBPRINT or -CertThumbprint' }
+
+    $env:SHA1_CERTTHUMBPRINT = 'AAA111'
+    $env:SHA2_CERTTHUMBPRINT = 'BBB222'
+    $env:DOKAN_TIMESTAMP_URL = 'http://tsa.example.test'
+    & (Resolve-Path 'scripts/sign.ps1').Path -Sha2Only -CertThumbprint 'EV999' -Files $mockCab
+    $evCalls = @(Get-Content -LiteralPath $mockSignLog)
+    if ($evCalls.Count -ne 1 -or $evCalls[0] -ne "sign /v /fd sha256 /tr http://tsa.example.test /td sha256 /sha1 EV999 $mockCab") {
+        throw "Unexpected EV sign.ps1 invocation: $($evCalls -join ' || ')"
+    }
+
+    Remove-Item -LiteralPath $mockSignLog -Force
+    Remove-Item Env:\DOKAN_TIMESTAMP_URL -ErrorAction SilentlyContinue
+    & (Resolve-Path 'scripts/sign.ps1').Path -Files $mockCab
+    $dualCalls = @(Get-Content -LiteralPath $mockSignLog)
+    if ($dualCalls.Count -ne 2 -or
+        $dualCalls[0] -ne "sign /v /fd sha1 /sha1 AAA111 /t http://timestamp.digicert.com $mockCab" -or
+        $dualCalls[1] -ne "sign /v /fd sha256 /as /tr http://timestamp.digicert.com /td sha256 /sha1 BBB222 $mockCab") {
+        throw "Unexpected dual-sign sign.ps1 invocations: $($dualCalls -join ' || ')"
+    }
+} finally {
+    foreach ($k in $signEnvBackup.Keys) {
+        if ($null -eq $signEnvBackup[$k]) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$k" $signEnvBackup[$k] }
+    }
+}
+Write-Output 'scripts/sign.ps1 unit tests passed.'
 
 # Benchmark harness pure helper unit tests (scripts/run_bench.ps1 & scripts/ci/vm/run_guest_bench.ps1)
 Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-NormalizedUniquePath')
@@ -1177,7 +1384,11 @@ def classify(mode, paths):
     return out
 
 # --mode code (build-and-test.yml)
-assert classify('code', ['README.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
+assert classify('code', ['README.md', 'AGENTS.md', 'RELEASING.md', 'CONTRIBUTING.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
+assert classify('code', ['scripts/build_and_release.ps1']) == 'true'
+assert classify('code', ['scripts/sign.ps1']) == 'true'
+assert classify('code', ['chocolatey/package.ps1']) == 'true'
+assert classify('code', ['dokan_wix/dokan.ddf']) == 'true'
 assert classify('code', ['tests/driver_test/KNOWN_ISSUES.md']) == 'true'
 assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
 assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/workflows/benchmark.yml', '.github/dependabot.yml']) == 'false'
@@ -1205,7 +1416,7 @@ assert classify('code', ['scripts/cmake_test_helper.ps1']) == 'true'
 assert classify('code', []) == 'true'  # fail-open on empty diff
 
 # --mode sonar (sonarcloud.yml)
-assert classify('sonar', ['README.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
+assert classify('sonar', ['README.md', 'AGENTS.md', 'RELEASING.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
 assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'tests/bench/src/main.cpp', 'tests/bench/README.md', 'tests/bench/schema.md', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
 assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/benchmark.yml']) == 'false'
 assert classify('sonar', ['scripts/run_bench.ps1']) == 'true'

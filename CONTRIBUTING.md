@@ -81,6 +81,14 @@ See [`scripts/ci/README.md`](scripts/ci/README.md) and
 [`tests/fstest/README.md`](tests/fstest/README.md) for the full CI matrix and
 real-OS VM testing architecture.
 
+### Local Releases
+
+Official releases are built and signed locally on Windows (not in GitHub
+Actions) because the EV signing key is held on local maintainer hardware and
+Microsoft Hardware Dev Center submission is a manual step. See
+[`RELEASING.md`](RELEASING.md) before changing release, signing, WiX, or
+Chocolatey scripts, and keep them independent of GitHub Actions.
+
 ---
 
 ## C/C++ Coding Guidelines

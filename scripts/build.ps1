@@ -16,9 +16,13 @@ if (!([bool](Get-Command -Name buildWrapper -ErrorAction SilentlyContinue))) {
 }
 
 if ($BuildPart -contains 'win') {
-	if (!(Test-Path -Path '.\packages\Microsoft.Windows.WDK.x64.*') -and (Get-Command -Name nuget -ErrorAction SilentlyContinue)) {
-		Write-Host "Restoring WDK NuGet packages for sys..."
-		Exec-External { nuget restore .\sys\packages.config -PackagesDirectory .\packages }
+	if (-not (Test-NuGetPackagesComplete -PackagesConfigPath '.\sys\packages.config' -PackagesDirectory '.\packages')) {
+		if (Get-Command -Name nuget -ErrorAction SilentlyContinue) {
+			Write-Output "Restoring WDK NuGet packages for sys..."
+			Exec-External { nuget restore .\sys\packages.config -PackagesDirectory .\packages }
+		} else {
+			Write-Warning "WDK NuGet packages in sys\packages.config are incomplete and 'nuget' was not found on PATH; relying on a standalone WDK installation."
+		}
 	}
 	foreach ($Configuration in $Configurations) {
 		foreach ($Platform in $Platforms) {

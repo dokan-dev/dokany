@@ -136,3 +136,94 @@ function Add-VisualStudio-Path {
 
     $env:Path = "$msBuild_VSPath;$env:Path"
 }
+
+function Test-NuGetPackagesComplete {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PackagesConfigPath,
+        [Parameter(Mandatory = $true)]
+        [string]$PackagesDirectory
+    )
+
+    $packagesXml = [xml](Get-Content -LiteralPath $PackagesConfigPath)
+    foreach ($pkg in @($packagesXml.packages.package)) {
+        $pkgDir = Join-Path -Path $PackagesDirectory -ChildPath "$($pkg.id).$($pkg.version)"
+        if (-not (Test-Path -LiteralPath $pkgDir -PathType Container) -or
+            -not (Get-ChildItem -LiteralPath $pkgDir -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-DokanFuseToolchainStatus {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+
+    $cygwinDir = if (-not [string]::IsNullOrWhiteSpace($env:CYGWIN_INST_DIR)) { $env:CYGWIN_INST_DIR } else { 'C:\cygwin64' }
+    $msys2Dir = if (-not [string]::IsNullOrWhiteSpace($env:MSYS2_INST_DIR)) { $env:MSYS2_INST_DIR } else { 'C:\msys64' }
+    $hasCygwin = Test-Path -LiteralPath ([System.IO.Path]::Combine($cygwinDir, 'bin', 'bash.exe')) -PathType Leaf
+    $hasMsys2 = (Test-Path -LiteralPath ([System.IO.Path]::Combine($msys2Dir, 'usr', 'bin', 'bash.exe')) -PathType Leaf) -and
+        (Test-Path -LiteralPath ([System.IO.Path]::Combine($msys2Dir, 'ucrt64', 'bin', 'gcc.exe')) -PathType Leaf) -and
+        (Test-Path -LiteralPath ([System.IO.Path]::Combine($msys2Dir, 'mingw32', 'bin', 'gcc.exe')) -PathType Leaf) -and
+        (Test-Path -LiteralPath ([System.IO.Path]::Combine($msys2Dir, 'usr', 'bin', 'make.exe')) -PathType Leaf)
+    return @{
+        CygwinDir = $cygwinDir
+        Msys2Dir  = $msys2Dir
+        HasCygwin = $hasCygwin
+        HasMsys2  = $hasMsys2
+    }
+}
+
+function Resolve-SevenZipPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $cmd = Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+        return $cmd.Source
+    }
+    $programFiles = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $env:ProgramFiles } else { 'C:\Program Files' }
+    $fallback = [System.IO.Path]::Combine($programFiles, '7-Zip', '7z.exe')
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+        return $fallback
+    }
+    throw "7z.exe not found on PATH or at $fallback"
+}
+
+function Get-DokanCabEntries {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DdfPath
+    )
+
+    $sections = @{}
+    $current = ''
+    foreach ($rawLine in (Get-Content -LiteralPath $DdfPath)) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrEmpty($line) -or $line.StartsWith(';')) {
+            continue
+        }
+        if ($line -match '^\.Set\s+DestinationDir=(.+)$') {
+            $current = $Matches[1].Trim()
+            if (-not $sections.ContainsKey($current)) {
+                $sections[$current] = @()
+            }
+            continue
+        }
+        if ($line.StartsWith('.')) {
+            continue
+        }
+        if ([string]::IsNullOrEmpty($current)) {
+            throw "Entry '$line' appears before any .Set DestinationDir directive in $DdfPath"
+        }
+        $sections[$current] += $line
+    }
+    return $sections
+}
