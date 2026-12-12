@@ -1,0 +1,363 @@
+name: Benchmark Suite
+
+# On-demand side-by-side Dokan v2 vs. v3 vs. raw NTFS benchmark workflow.
+# Reuses cached Windows Server Core VM images from Build and Test, resets Driver
+# Verifier with a clean reboot before measuring, keeps QEMU guests offline
+# (restrict=on) with a pre-verified Dokan 2.x MSI cache, and posts the Markdown
+# delta report to the workflow step summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 'Target Windows Server VM image'
+        type: choice
+        options:
+          - server2022
+          - server2016
+          - server2019
+          - server2025
+        default: server2022
+      profile:
+        description: 'Benchmark profile (quick=5 reps, standard=7 reps, full=9 reps)'
+        type: choice
+        options:
+          - quick
+          - standard
+          - full
+        default: quick
+      targets:
+        description: 'Comma-separated targets (subset of ntfs,dokan2_memfs,dokan2_mirror,dokan3_memfs,dokan3_mirror)'
+        type: string
+        default: 'ntfs,dokan2_memfs,dokan2_mirror,dokan3_memfs,dokan3_mirror'
+      filter:
+        description: 'Optional comma-separated workload glob filter (e.g. meta.*,io.seq_read.*)'
+        type: string
+        default: ''
+      reps:
+        description: 'Optional override for measured repetitions (leave empty for profile default)'
+        type: string
+        default: ''
+      memfs_case_insensitive:
+        description: 'Omit /b on Dokan 3.x memfs (case-insensitive instead of Dokan 2.3.1 parity)'
+        type: boolean
+        default: false
+      mirror_impersonate:
+        description: 'Pass /p (caller impersonation) to both v2 and v3 mirror.exe'
+        type: boolean
+        default: false
+      dokan3_memfs_extra_args:
+        description: 'Optional extra whitespace-separated flags for a second Dokan 3.x memfs A/B run'
+        type: string
+        default: ''
+      dokan3_mirror_extra_args:
+        description: 'Optional extra whitespace-separated flags for a second Dokan 3.x mirror A/B run'
+        type: string
+        default: ''
+      extra_target_label:
+        description: 'Suffix label for the extra Dokan 3.x A/B target(s)'
+        type: string
+        default: 'extra'
+      fail_on_regression:
+        description: 'Fail the job if compare_bench.py detects a statistically verified regression or underpowered run'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: benchmark-${{ github.ref }}-${{ inputs.os }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Dokan 3.x (x64 Release) & dokan_bench
+    permissions:
+      contents: read
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore WDK NuGet packages
+        uses: ./.github/actions/restore-wdk-nuget
+
+      - name: Restore dokan_bench / fstest dependencies cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
+
+      - name: Build and test-sign Dokan 3.x (x64 Release) and dokan_bench.exe
+        shell: powershell
+        run: |
+          .\scripts\ci\build_bench_payload.ps1 `
+            -OutputDir ci-bench-payload `
+            -FsTestDepsCacheDir "$env:RUNNER_TEMP\fstest-deps" `
+            -InstallTestCert
+
+      - name: Upload benchmark payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dokan-bench-payload
+          path: ci-bench-payload/
+          retention-days: 7
+
+  vm-image:
+    name: Prepare VM image (${{ inputs.os }})
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compute VM image cache key
+        id: image-key
+        env:
+          OS_ID: ${{ inputs.os }}
+        run: |
+          key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Check cached VM image
+        id: image-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/vm-image
+          key: ${{ steps.image-key.outputs.key }}
+          lookup-only: true
+
+      - name: Set up QEMU/KVM
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: bake
+
+      - name: Install and provision Windows
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        env:
+          OS_ID: ${{ inputs.os }}
+        run: ./scripts/ci/vm/bake_image.sh "$OS_ID" "$RUNNER_TEMP/vm-image"
+
+      - name: Upload provisioning diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vm-image-diagnostics-bench-${{ inputs.os }}
+          path: |
+            ${{ runner.temp }}/vm-bake-${{ inputs.os }}/serial.log
+            ${{ runner.temp }}/vm-bake-${{ inputs.os }}/diag*/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save image to cache
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/vm-image
+          key: ${{ steps.image-key.outputs.key }}
+
+  benchmark:
+    name: Run benchmarks (${{ inputs.os }}, ${{ inputs.profile }})
+    needs: [build, vm-image]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compute VM image cache key
+        id: image-key
+        env:
+          OS_ID: ${{ inputs.os }}
+        run: |
+          key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU/KVM
+        uses: ./.github/actions/setup-qemu-kvm
+        with:
+          mode: run
+
+      - name: Restore VM image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/vm-image
+          key: ${{ steps.image-key.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Download benchmark payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dokan-bench-payload
+          path: ${{ runner.temp }}/payload
+
+      - name: Fetch and verify pinned Dokan 2.x MSI (offline guest cache)
+        env:
+          BENCH_TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 -B - "$RUNNER_TEMP/payload/bench-cache" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.request
+
+          raw_targets = os.environ.get('BENCH_TARGETS', '').strip() or 'ntfs,dokan2_memfs,dokan2_mirror,dokan3_memfs,dokan3_mirror'
+          targets = [t.strip() for t in raw_targets.split(',') if t.strip()]
+          if not any(t.startswith('dokan2_') for t in targets):
+            print('No dokan2_* targets requested; skipping pinned Dokan 2.x MSI fetch.')
+            sys.exit(0)
+
+          cache_dir = sys.argv[1]
+          os.makedirs(cache_dir, exist_ok=True)
+          with open('tests/bench/v2_baseline.json', encoding='utf-8') as f:
+            pin = json.load(f)['dokan2_x64_msi']
+
+          url = pin['url']
+          filename = pin['filename']
+          expected_sha = pin['sha256'].lower()
+          if not url.startswith('https://'):
+            raise SystemExit(f'Refusing non-HTTPS URL in v2_baseline.json: {url}')
+          if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*$', filename):
+            raise SystemExit(f'Unsafe filename in v2_baseline.json: {filename}')
+          if not re.match(r'^[0-9a-f]{64}$', expected_sha):
+            raise SystemExit(f'Invalid SHA-256 in v2_baseline.json: {expected_sha}')
+
+          dest = os.path.join(cache_dir, filename)
+          tmp = dest + '.tmp'
+          last_err = None
+          for attempt in range(1, 4):
+            try:
+              req = urllib.request.Request(url, headers={'User-Agent': 'dokany-bench-ci'})
+              h = hashlib.sha256()
+              with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, 'wb') as out:
+                while True:
+                  chunk = resp.read(65536)
+                  if not chunk:
+                    break
+                  out.write(chunk)
+                  h.update(chunk)
+              actual_sha = h.hexdigest().lower()
+              if actual_sha != expected_sha:
+                os.remove(tmp)
+                raise RuntimeError(f'SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}')
+              os.replace(tmp, dest)
+              print(f'Verified {filename} (sha256={actual_sha})')
+              sys.exit(0)
+            except Exception as exc:
+              last_err = exc
+              if os.path.exists(tmp):
+                os.remove(tmp)
+              if attempt < 3:
+                print(f'Download attempt {attempt}/3 failed ({exc}); retrying in 5s...', file=sys.stderr)
+                time.sleep(5)
+          raise SystemExit(f'Failed to download {filename} after 3 attempts: {last_err}')
+          PY
+
+      - name: Run benchmarks in VM (Driver Verifier reset + reboot)
+        id: run-vm
+        env:
+          BENCH_PROFILE: ${{ inputs.profile }}
+          BENCH_TARGETS: ${{ inputs.targets }}
+          BENCH_FILTER: ${{ inputs.filter }}
+          BENCH_REPS: ${{ inputs.reps }}
+          BENCH_MEMFS_CASE_INSENSITIVE: ${{ inputs.memfs_case_insensitive }}
+          BENCH_MIRROR_IMPERSONATE: ${{ inputs.mirror_impersonate }}
+          BENCH_DOKAN3_MEMFS_EXTRA_ARGS: ${{ inputs.dokan3_memfs_extra_args }}
+          BENCH_DOKAN3_MIRROR_EXTRA_ARGS: ${{ inputs.dokan3_mirror_extra_args }}
+          BENCH_EXTRA_LABEL: ${{ inputs.extra_target_label }}
+        run: |
+          ./scripts/ci/vm/run_vm_bench.sh \
+            "$RUNNER_TEMP/vm-image" \
+            "$RUNNER_TEMP/payload" \
+            "$RUNNER_TEMP/bench-results"
+
+      - name: Generate comparison report and step summary
+        if: always() && !cancelled() && steps.run-vm.outcome != 'skipped'
+        env:
+          FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
+          RUN_VM_OUTCOME: ${{ steps.run-vm.outcome }}
+        run: |
+          set -euo pipefail
+          json_dir="$RUNNER_TEMP/bench-results/json"
+          md_out="$RUNNER_TEMP/bench-results/report.md"
+          cmp_out="$RUNNER_TEMP/bench-results/comparison.json"
+
+          shopt -s nullglob
+          json_files=("$json_dir"/*.json)
+          shopt -u nullglob
+          if [[ "${#json_files[@]}" -eq 0 ]]; then
+            if [[ "$RUN_VM_OUTCOME" == "success" ]]; then
+              echo "::error::VM benchmark step succeeded but zero JSON files were collected."
+              exit 1
+            fi
+            echo "::warning::No benchmark JSON files were collected from the VM."
+            exit 0
+          fi
+
+          # Only invoke compare_bench.py when at least one comparable pair exists
+          # (or always invoke when fail_on_regression is true so missing pairs fail closed).
+          has_pair="$(python3 -B - "$json_dir" <<'BENCH_HAS_PAIR_PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, str(Path('tests/bench/scripts').resolve()))
+          import compare_bench
+
+          try:
+            pairs, _ = compare_bench.discover_suite_pairs(Path(sys.argv[1]))
+          except (OSError, ValueError, json.JSONDecodeError):
+            # Let compare_bench.py report parse/schema errors cleanly.
+            pairs = [True]
+          print('true' if pairs else 'false')
+          BENCH_HAS_PAIR_PY
+          )"
+          if [[ "$has_pair" != "true" && "$FAIL_ON_REGRESSION" != "true" ]]; then
+            echo "Single or non-pairable target run (${#json_files[@]} JSON file(s)); skipping delta report."
+            exit 0
+          fi
+
+          args=(
+            tests/bench/scripts/compare_bench.py
+            --suite-dir "$json_dir"
+            --markdown-out "$md_out"
+            --json-out "$cmp_out"
+          )
+          if [[ "$FAIL_ON_REGRESSION" == "true" ]]; then
+            args+=(--fail-on-regression)
+          fi
+
+          set +e
+          python3 -B "${args[@]}"
+          cmp_rc=$?
+          set -e
+
+          if [[ -f "$md_out" ]]; then
+            cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$cmp_rc"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-results-${{ inputs.os }}-${{ inputs.profile }}
+          path: ${{ runner.temp }}/bench-results/
+          if-no-files-found: ignore
+          retention-days: 30
