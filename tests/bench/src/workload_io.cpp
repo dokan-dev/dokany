@@ -18,6 +18,12 @@
 
 namespace dokan_bench {
 
+uint64_t AlignIoFileSizeBytes(uint32_t requested_mb) noexcept {
+  constexpr uint64_t kAlignBytes = 4ULL * 1024ULL * 1024ULL;
+  const uint64_t raw = static_cast<uint64_t>(requested_mb) * 1024ULL * 1024ULL;
+  return ((raw + kAlignBytes - 1ULL) / kAlignBytes) * kAlignBytes;
+}
+
 AlignedBuffer AllocateAlignedBuffer(size_t size, size_t alignment) noexcept {
   const size_t align = std::max<size_t>(alignment, 4096U);
   return AlignedBuffer(static_cast<uint8_t *>(::_aligned_malloc(size, align)));
@@ -61,6 +67,42 @@ bool PopulateIncompressibleFile(const std::wstring &path, uint64_t total_bytes,
     remaining -= written;
   }
   ::FlushFileBuffers(h.get());
+  return true;
+}
+
+bool WarmFileIntoCache(const std::wstring &path, uint64_t total_bytes,
+                       std::string *error_out) {
+  // Omit FILE_FLAG_SEQUENTIAL_SCAN so Cache Manager retains read pages for
+  // subsequent random buffered read measurements.
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ, fstest::core::kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!h.valid()) {
+    *error_out = "CreateFileW(cache warm) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  constexpr size_t kChunk = 1024U * 1024U;
+  AlignedBuffer buf = AllocateAlignedBuffer(kChunk, 4096U);
+  if (!buf) {
+    *error_out = "Aligned allocation failed during cache warm";
+    return false;
+  }
+  uint64_t remaining = total_bytes;
+  while (remaining > 0U) {
+    const DWORD to_read =
+        static_cast<DWORD>(std::min<uint64_t>(remaining, kChunk));
+    DWORD got = 0;
+    const BOOL ok = ::ReadFile(h.get(), buf.get(), to_read, &got, nullptr);
+    if (ok == FALSE || got == 0U) {
+      const DWORD err = (ok == FALSE) ? ::GetLastError() : ERROR_HANDLE_EOF;
+      *error_out = "ReadFile(cache warm) failed (remaining=" +
+                   std::to_string(remaining) +
+                   "): " + fstest::core::FormatWin32Error(err);
+      return false;
+    }
+    remaining -= got;
+  }
   return true;
 }
 

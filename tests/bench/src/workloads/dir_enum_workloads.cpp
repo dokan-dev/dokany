@@ -114,9 +114,11 @@ class DirEnumWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
+    SplitMix64 lat_rng(DeriveSeed(
+        ctx.config.seed,
+        940ULL + static_cast<uint64_t>(mode_) * 1000000ULL + entry_count_,
+        (is_warmup ? 0ULL : 100000ULL) + rep_index));
     std::vector<uint64_t> aligned_buf(kDirQueryBufferBytes / sizeof(uint64_t),
                                       0U);
     auto *raw_buf = reinterpret_cast<uint8_t *>(aligned_buf.data());
@@ -127,18 +129,13 @@ class DirEnumWorkload final : public Workload {
     const uint64_t min_scans =
         (mode_ == DirEnumMode::kTtfe || mode_ == DirEnumMode::kFirstPage) ? 8U
                                                                           : 1U;
-    const uint64_t max_scans =
-        (mode_ == DirEnumMode::kTtfe || mode_ == DirEnumMode::kFirstPage)
-            ? 2048U
-            : 128U;
 
     const uint64_t rep_start = ctx.clock.NowTicks();
     uint64_t scans = 0;
     uint64_t total_ops = 0;
 
     while (scans < min_scans ||
-           (scans < max_scans && ctx.clock.TicksToNs(ctx.clock.NowTicks() -
-                                                     rep_start) < target_ns)) {
+           ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start) < target_ns) {
       const uint64_t op_start = ctx.clock.NowTicks();
       uint32_t scanned_entries = 0;
       if (!RunSingleScan(raw_buf, buf_len, &scanned_entries, &out)) {
@@ -146,7 +143,7 @@ class DirEnumWorkload final : public Workload {
       }
       const uint64_t op_ns =
           ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, scans);
+      RecordLatencySample(&out.latencies_ns, op_ns, scans, &lat_rng);
       ++scans;
       if (mode_ == DirEnumMode::kFullScan) {
         total_ops += scanned_entries;

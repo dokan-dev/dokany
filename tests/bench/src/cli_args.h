@@ -49,6 +49,7 @@ struct BenchConfig {
 
   uint64_t seed = kDefaultBenchSeed;
   bool fail_on_verifier = false;
+  bool check_verifier = false;
   bool list_only = false;
   bool show_help = false;
   bool quiet = false;

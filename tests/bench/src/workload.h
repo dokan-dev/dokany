@@ -5,6 +5,7 @@
 
 #include "cli_args.h"
 #include "env_info.h"
+#include "prng.h"
 #include "process_metrics.h"
 #include "stats.h"
 
@@ -55,6 +56,7 @@ struct RepetitionRecord {
   std::optional<double> mb_per_sec;
   LatencyStats latency_ns;
   std::optional<ProcessMetricsSample> fs_process;
+  ClientCpuSample client_process;
 };
 
 struct WorkloadResult {
@@ -70,6 +72,7 @@ struct WorkloadResult {
   std::optional<ScalarStats> mb_per_sec;
   AggregateLatencyStats latency_ns;
   std::optional<AggregateProcessMetrics> fs_process;
+  std::optional<AggregateClientCpuMetrics> client_process;
   std::vector<RepetitionRecord> repetitions;
 
   std::string error_message;
@@ -135,11 +138,11 @@ class Workload {
   virtual void Teardown(const WorkloadRunContext &ctx) { (void)ctx; }
 };
 
-// Appends a sample to a bounded buffer, overwriting via deterministic
-// ring-buffer indexing once kMaxLatencySamplesPerRep is reached (retaining the
-// trailing window of operations).
+// Records a latency sample into a bounded buffer using deterministic Algorithm
+// R reservoir sampling once kMaxLatencySamplesPerRep is reached, giving every
+// operation in the repetition equal inclusion probability.
 void RecordLatencySample(std::vector<uint64_t> *samples, uint64_t sample_ns,
-                         uint64_t op_index);
+                         uint64_t op_index, SplitMix64 *rng);
 
 // Appends up to min(budget, max_total - dst->size()) evenly strided samples
 // from src into dst using ceiling-division stride downsampling.

@@ -31,6 +31,10 @@ TEST(CliArgsTest, RequiresRootUnlessListOrHelp) {
   const CliParseResult help_res = RunParse({L"--help"});
   EXPECT_TRUE(help_res.ok);
   EXPECT_TRUE(help_res.config.show_help);
+
+  const CliParseResult chk_res = RunParse({L"--check-verifier"});
+  EXPECT_TRUE(chk_res.ok);
+  EXPECT_TRUE(chk_res.config.check_verifier);
 }
 
 TEST(CliArgsTest, QuickProfileUsesFiveMeasuredReps) {
@@ -80,6 +84,7 @@ TEST(CliArgsTest, RejectsInvalidFlagsAndValues) {
   EXPECT_FALSE(RunParse({L"--list", L"--root="}).ok);
   EXPECT_FALSE(RunParse({L"--root=M:\\", L"--threads=1,,4"}).ok);
   EXPECT_FALSE(RunParse({L"--root=M:\\", L"--list=1"}).ok);
+  EXPECT_FALSE(RunParse({L"--root=M:\\", L"--check-verifier=1"}).ok);
   EXPECT_FALSE(RunParse({L"bare_arg"}).ok);
 }
 

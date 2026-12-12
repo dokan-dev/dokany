@@ -1,8 +1,10 @@
 # `dokan_bench` JSON Output Schema (`schema_version: 1`)
 
 `dokan_bench.exe --json-out=<path>` emits a single UTF-8 JSON document per
-target run. All fields described below are guaranteed present when
-`schema_version == 1`.
+target run. Base `schema_version == 1` fields are guaranteed present; additive
+fields added in `tool.version` `1.1.0` (cycle counts, `client_process`, per-op
+I/O op/byte fields, `config.io_file_bytes`, and live `driver_verifier` runtime
+fields) may be absent in `1.0.0` reports.
 
 ## Top-Level Structure
 
@@ -11,11 +13,11 @@ target run. All fields described below are guaranteed present when
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `schema_version` | integer | Always `1` for this schema. |
-| `tool` | object | `{ "name": "dokan_bench", "version": "1.0.0" }`. |
+| `tool` | object | `{ "name": "dokan_bench", "version": "1.1.0" }`. |
 | `run_id` | string | Compact UTC timestamp + label (`YYYYMMDDTHHMMSSZ-<label>`). |
 | `timestamp_utc` | string | ISO-8601 UTC start timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
 | `target` | object | Target path, probed volume geometry, Dokan metadata, and optional FS PID. |
-| `environment` | object | OS version, CPU brand/cores, RAM, and Driver Verifier registry state. |
+| `environment` | object | OS version, CPU brand/cores, RAM, and Driver Verifier registry and live runtime state. |
 | `config` | object | Effective profile, PRNG seed (`0x...`), repetition counts, sizes, threads, and filter. |
 | `benchmarks` | array | Ordered array of per-workload result objects. |
 
@@ -44,8 +46,12 @@ target run. All fields described below are guaranteed present when
   `process_arch`, `is_elevated`, `version_string`.
 - `cpu`: `brand`, `logical_processors`, `physical_cores`.
 - `total_ram_bytes` (integer): Physical memory from `GlobalMemoryStatusEx`.
-- `driver_verifier`: `configured` (bool), `verify_drivers` (array of strings),
-  `verify_level_hex` (string), `warnings` (array of strings).
+- `driver_verifier`: `configured` (bool; `VerifyDrivers` non-empty or
+  `VerifierSettingState` non-zero), `setting_state_nonzero` (bool),
+  `verify_drivers` (array of strings), `verify_level_hex` (string),
+  `runtime_active` (bool or `null` if live query failed), `runtime_level_hex`
+  (string or `null`), `runtime_driver_count` (integer or `null`),
+  `runtime_probe_ntstatus` (integer or `null`), `warnings` (array of strings).
 
 ## `benchmarks[]` Entry
 
@@ -83,12 +89,27 @@ target run. All fields described below are guaranteed present when
     `pooled_p99`, `pooled_max`. Percentiles use NIST R-7 linear interpolation.
   - `fs_process` (object or `null`): Aggregated target FS process metrics when
     `--target-pid` is set: `cpu_total_ms_median`, `cpu_user_ms_median`,
-    `cpu_kernel_ms_median`, `cpu_us_per_op_median`, `rss_steady_bytes_median`,
-    `rss_peak_bytes_max`, `private_peak_bytes_max`, `rss_delta_bytes_median`
-    (median of per-repetition `rss_peak_bytes - rss_start_bytes`),
-    `page_faults_delta_median`, `context_switches_delta_median` (nullable if
-    unavailable or if worker threads contracted), `io_other_ops_delta_median`.
+    `cpu_kernel_ms_median`, `cpu_us_per_op_median`, `cpu_cycles_delta_median`
+    (nullable, from `QueryProcessCycleTime`), `cpu_cycles_per_op_median`
+    (nullable), `rss_steady_bytes_median`, `rss_peak_bytes_max`,
+    `private_peak_bytes_max`, `rss_delta_bytes_median` (median of per-repetition
+    `rss_peak_bytes - rss_start_bytes`), `page_faults_delta_median`,
+    `context_switches_delta_median` (nullable if unavailable or if any thread
+    present at repetition start exited), `io_read_ops_delta_median`,
+    `io_write_ops_delta_median`, `io_other_ops_delta_median`,
+    `io_read_ops_per_op_median`, `io_write_ops_per_op_median`,
+    `io_other_ops_per_op_median`, `io_read_bytes_delta_median`,
+    `io_write_bytes_delta_median`, `io_other_bytes_delta_median`,
+    `io_read_bytes_per_op_median`, `io_write_bytes_per_op_median`,
+    `io_other_bytes_per_op_median`.
+  - `client_process` (object or `null`): Aggregated `dokan_bench.exe` CPU and
+    cycle deltas (`cpu_total_ms_median`, `cpu_user_ms_median`,
+    `cpu_kernel_ms_median`, `cpu_us_per_op_median`, `cpu_cycles_delta_median`,
+    `cpu_cycles_per_op_median`) captured on every target including `ntfs`.
 - `repetitions` (array): Raw per-repetition records (`rep_index`, `elapsed_ns`,
-  `ops`, `bytes`, `ops_per_sec`, `mb_per_sec`, `latency_ns`, `fs_process`) so
-  downstream statistical comparators can run nonparametric tests directly on
-  per-repetition samples.
+  `ops`, `bytes`, `ops_per_sec`, `mb_per_sec`, `latency_ns`, `fs_process`,
+  `client_process`, including the per-repetition cycle counts and per-op I/O op
+  and transfer-byte deltas) so downstream statistical comparators can run
+  nonparametric tests directly on per-repetition samples. Note
+  `config.io_file_bytes` records the effective 4 MiB-aligned file size used by
+  `data_io` and `concurrency` workloads.

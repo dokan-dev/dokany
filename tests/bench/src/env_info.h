@@ -5,7 +5,9 @@
 
 #include "fstest/core/os_info.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,10 +22,19 @@ struct CpuInfo {
 
 struct DriverVerifierInfo {
   bool configured = false;
+  bool setting_state_nonzero = false;
   std::vector<std::string> verify_drivers;
   uint32_t verify_level = 0;
   std::string verify_level_hex = "0x00000000";
+  std::optional<bool> runtime_active;
+  std::optional<std::string> runtime_level_hex;
+  std::optional<uint32_t> runtime_driver_count;
+  std::optional<int32_t> runtime_probe_ntstatus;
   std::vector<std::string> warnings;
+
+  bool IsActiveOrConfigured() const noexcept {
+    return configured || runtime_active.value_or(false);
+  }
 };
 
 struct VolumeInfo {
@@ -43,8 +54,17 @@ struct EnvironmentInfo {
 uint32_t QueryLogicalProcessorCount() noexcept;
 
 // Queries CPU brand, core counts, RAM, OS info, and Driver Verifier registry
-// configuration.
+// and live runtime state.
 EnvironmentInfo ProbeEnvironmentInfo();
+
+// Parses a raw SystemVerifierInformation (class 51) buffer header sequence
+// into (active_driver_count, combined_level). Pure helper for unit testing.
+struct RuntimeVerifierSummary {
+  uint32_t driver_count = 0;
+  uint32_t level = 0;
+};
+RuntimeVerifierSummary ParseRuntimeVerifierBuffer(const uint8_t *data,
+                                                  size_t size) noexcept;
 
 // Probes volume filesystem name, sector size, and cluster/allocation unit size
 // for a normalized directory or drive root.

@@ -28,12 +28,6 @@ std::string FormatBlockTag(uint32_t bytes) {
   return std::to_string(bytes) + "b";
 }
 
-uint64_t ComputeAlignedFileSize(uint32_t requested_mb) noexcept {
-  constexpr uint64_t kAlignBytes = 4ULL * 1024ULL * 1024ULL;
-  const uint64_t raw = static_cast<uint64_t>(requested_mb) * 1024ULL * 1024ULL;
-  return ((raw + kAlignBytes - 1ULL) / kAlignBytes) * kAlignBytes;
-}
-
 class DataIoWorkload final : public Workload {
  public:
   DataIoWorkload(bool is_write, bool is_random, bool buffered,
@@ -61,7 +55,7 @@ class DataIoWorkload final : public Workload {
   bool ReportsBandwidth() const override { return true; }
 
   nlohmann::json Params() const override {
-    return {
+    nlohmann::json p = {
         {"pattern", is_random_ ? "random" : "sequential"},
         {"direction", is_write_ ? "write" : "read"},
         {"buffered", buffered_},
@@ -69,6 +63,10 @@ class DataIoWorkload final : public Workload {
         {"file_size_bytes", file_bytes_},
         {"threads", 1},
     };
+    if (!is_write_) {
+      p["cache_prewarmed"] = buffered_;
+    }
+    return p;
   }
 
   bool Setup(const WorkloadRunContext &ctx, std::string *error_out) override {
@@ -99,6 +97,9 @@ class DataIoWorkload final : public Workload {
         return false;
       }
       file_path_ = shared_read_->FilePath();
+      if (buffered_ && !WarmFileIntoCache(file_path_, file_bytes_, error_out)) {
+        return false;
+      }
     }
 
     DWORD flags = FILE_ATTRIBUTE_NORMAL;
@@ -131,6 +132,8 @@ class DataIoWorkload final : public Workload {
     SplitMix64 rng(DeriveSeed(ctx.config.seed,
                               (is_warmup ? 100ULL : 200ULL) + block_size_,
                               rep_index));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 950ULL + block_size_,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
     const uint64_t rep_start = ctx.clock.NowTicks();
     uint64_t ops = 0;
@@ -173,7 +176,7 @@ class DataIoWorkload final : public Workload {
                             "/" + std::to_string(block_size_) + ")";
         return out;
       }
-      RecordLatencySample(&out.latencies_ns, op_ns, ops);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
       ++ops;
       total_bytes += xfer;
     }
@@ -217,17 +220,24 @@ class DataIoWorkload final : public Workload {
 
 void RegisterDataIoWorkloads(const BenchConfig &config,
                              std::vector<std::unique_ptr<Workload>> *out) {
-  const uint64_t file_bytes = ComputeAlignedFileSize(config.io_file_mb);
-  auto shared_read = std::make_shared<SharedIncompressibleFile>(
-      file_bytes, DeriveSeed(config.seed, 20), L"ior", L"read_corpus.bin");
+  const uint64_t file_bytes = AlignIoFileSizeBytes(config.io_file_mb);
+  // Keep buffered and unbuffered read files separate so cache flags from one
+  // phase never disturb the other.
+  auto shared_buffered_read = std::make_shared<SharedIncompressibleFile>(
+      file_bytes, DeriveSeed(config.seed, 20), L"iorb", L"read_buffered.bin");
+  auto shared_unbuffered_read = std::make_shared<SharedIncompressibleFile>(
+      file_bytes, DeriveSeed(config.seed, 21), L"ioru", L"read_unbuffered.bin");
 
   for (bool is_write : {false, true}) {
     for (bool is_random : {false, true}) {
       for (bool buffered : {true, false}) {
+        std::shared_ptr<SharedIncompressibleFile> backing;
+        if (!is_write) {
+          backing = buffered ? shared_buffered_read : shared_unbuffered_read;
+        }
         for (uint32_t block_size : config.io_block_sizes) {
           out->push_back(std::make_unique<DataIoWorkload>(
-              is_write, is_random, buffered, block_size, file_bytes,
-              is_write ? nullptr : shared_read));
+              is_write, is_random, buffered, block_size, file_bytes, backing));
         }
       }
     }

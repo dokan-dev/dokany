@@ -525,8 +525,15 @@ run_guest_with_watchdog '& C:\ci\run_guest_bench.ps1 -Phase RunBenchmarks -Confi
 log "Guest benchmark script exited with code $bench_rc after $(( $(date +%s) - t_bench ))s"
 
 if wait_for_ssh 60; then
+  has_rounds="$(guest_ssh 'if (Test-Path -LiteralPath C:\ci\bench-results\rounds -PathType Container) { Write-Output yes }' 2>/dev/null | tr -d '\r\n' || true)"
   scp_rc=0
-  if [[ $bench_rc -eq 0 ]]; then
+  if [[ "$has_rounds" == "yes" ]]; then
+    if [[ $bench_rc -eq 0 ]]; then
+      scp "${SCP_OPTS[@]}" -r "Administrator@127.0.0.1:C:/ci/bench-results/rounds" "$RESULTS_DIR/json/" || scp_rc=$?
+    else
+      scp "${SCP_OPTS[@]}" -r "Administrator@127.0.0.1:C:/ci/bench-results/rounds" "$RESULTS_DIR/json/" 2>/dev/null || scp_rc=$?
+    fi
+  elif [[ $bench_rc -eq 0 ]]; then
     scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/bench-results/*.json" "$RESULTS_DIR/json/" || scp_rc=$?
   else
     scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/bench-results/*.json" "$RESULTS_DIR/json/" 2>/dev/null || scp_rc=$?
@@ -534,7 +541,7 @@ if wait_for_ssh 60; then
   scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/ci/bench-cache/dokan2_install_*.log" "$RESULTS_DIR/" 2>/dev/null || true
 
   shopt -s nullglob
-  collected_jsons=("$RESULTS_DIR/json"/*.json)
+  collected_jsons=("$RESULTS_DIR/json"/*.json "$RESULTS_DIR/json"/rounds/round_*/*.json)
   shopt -u nullglob
   if [[ $bench_rc -eq 0 && ( $scp_rc -ne 0 || ${#collected_jsons[@]} -eq 0 ) ]]; then
     echo "ERROR: guest benchmark exited 0 but JSON result collection failed (scp_rc=$scp_rc, collected=${#collected_jsons[@]})." >&2
