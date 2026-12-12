@@ -95,8 +95,8 @@ function Get-HostArchTag {
     $procArch = [string]$env:PROCESSOR_ARCHITECTURE
     $nativeArch = ''
     try {
-        $regArch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' `
-            -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        $envKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        $regArch = (Get-ItemProperty -LiteralPath $envKey -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
         if (-not [string]::IsNullOrWhiteSpace($regArch)) {
             $nativeArch = [string]$regArch
         }
@@ -325,8 +325,14 @@ function Invoke-ProcessCaptured {
     $outPath = Join-Path $LogDir ("proc_{0:D3}_out.log" -f $script:LogCounter)
     $errPath = Join-Path $LogDir ("proc_{0:D3}_err.log" -f $script:LogCounter)
 
-    $code = Invoke-ProcessWithTimeout -FilePath $FilePath -ArgumentList $ArgumentList -TimeoutSec $TimeoutSec `
-        -RedirectStdOut $outPath -RedirectStdErr $errPath
+    $procArgs = @{
+        FilePath       = $FilePath
+        ArgumentList   = $ArgumentList
+        TimeoutSec     = $TimeoutSec
+        RedirectStdOut = $outPath
+        RedirectStdErr = $errPath
+    }
+    $code = Invoke-ProcessWithTimeout @procArgs
 
     $stdout = if (Test-Path -LiteralPath $outPath) { (Get-Content -LiteralPath $outPath -Raw -ErrorAction SilentlyContinue) } else { '' }
     $stderr = if (Test-Path -LiteralPath $errPath) { (Get-Content -LiteralPath $errPath -Raw -ErrorAction SilentlyContinue) } else { '' }
@@ -475,8 +481,8 @@ function Get-PendingFileRenameEntries {
     [OutputType([object[]])]
     param()
 
-    $item = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' `
-        -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
+    $smKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    $item = Get-ItemProperty -LiteralPath $smKey -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
     if ($null -eq $item -or $null -eq $item.PendingFileRenameOperations) {
         return ,@()
     }
@@ -885,8 +891,15 @@ function Invoke-MemFsMountIoCheck {
             $script:LogCounter++
             $outPath = Join-Path $LogDir ("memfs_{0:D3}_{1}.out.log" -f $script:LogCounter, $m.Label)
             $errPath = Join-Path $LogDir ("memfs_{0:D3}_{1}.err.log" -f $script:LogCounter, $m.Label)
-            $proc = Start-Process -FilePath $m.MemFsExe -ArgumentList "/l $drive" -PassThru -NoNewWindow `
-                -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+            $startArgs = @{
+                FilePath               = $m.MemFsExe
+                ArgumentList           = "/l $drive"
+                PassThru               = $true
+                NoNewWindow            = $true
+                RedirectStandardOutput = $outPath
+                RedirectStandardError  = $errPath
+            }
+            $proc = Start-Process @startArgs
             $null = $proc.Handle
 
             $started.Add(@{
@@ -1315,13 +1328,15 @@ function Invoke-UpgradeScenario {
         "base=$($ctx.BaseInfo.Version)"
     }
 
-    $ctx.UpgradedInfo = Invoke-Dokan3UpgradeAndDowngradeCheck `
-        -BaseInstallerPath $resolved3 `
-        -UpgradeInstallerPath $resolvedUp `
-        -BaseInfo $ctx.BaseInfo `
-        -UpgradeCheckName 'Upgrade.InPlaceUpgrade' `
-        -DowngradeCheckName 'Upgrade.BlockDowngrade' `
-        -LogPrefix 'upgrade'
+    $upgradeArgs = @{
+        BaseInstallerPath    = $resolved3
+        UpgradeInstallerPath = $resolvedUp
+        BaseInfo             = $ctx.BaseInfo
+        UpgradeCheckName     = 'Upgrade.InPlaceUpgrade'
+        DowngradeCheckName   = 'Upgrade.BlockDowngrade'
+        LogPrefix            = 'upgrade'
+    }
+    $ctx.UpgradedInfo = Invoke-Dokan3UpgradeAndDowngradeCheck @upgradeArgs
 
     if ($PhaseMode -eq 'PreReboot') {
         Save-RunState -Path $StateFile -State @{
@@ -1516,13 +1531,15 @@ function Invoke-AllScenario {
     Invoke-Dokan3RepairCheck -CheckName 'All.RepairDokan3' -InstallerPath $activeDokan3 -Info3 $ctx.Info3 -LogTag 'all_repair_v3'
 
     if (-not [string]::IsNullOrWhiteSpace($resolvedUp)) {
-        $ctx.Info3 = Invoke-Dokan3UpgradeAndDowngradeCheck `
-            -BaseInstallerPath $activeDokan3 `
-            -UpgradeInstallerPath $resolvedUp `
-            -BaseInfo $ctx.Info3 `
-            -UpgradeCheckName 'All.InPlaceUpgrade' `
-            -DowngradeCheckName 'All.BlockDowngrade' `
-            -LogPrefix 'all'
+        $allUpgradeArgs = @{
+            BaseInstallerPath    = $activeDokan3
+            UpgradeInstallerPath = $resolvedUp
+            BaseInfo             = $ctx.Info3
+            UpgradeCheckName     = 'All.InPlaceUpgrade'
+            DowngradeCheckName   = 'All.BlockDowngrade'
+            LogPrefix            = 'all'
+        }
+        $ctx.Info3 = Invoke-Dokan3UpgradeAndDowngradeCheck @allUpgradeArgs
         $activeDokan3 = $resolvedUp
     }
 
