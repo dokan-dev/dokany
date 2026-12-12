@@ -1775,8 +1775,13 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesSetValidDataLengthNoSizeNotify) {
 // existing sibling file with MoveFileExW(MOVEFILE_REPLACE_EXISTING) emits
 // FILE_ACTION_REMOVED for the displaced target plus paired RENAMED_OLD_NAME
 // and RENAMED_NEW_NAME records for the source and destination.
+// OS-build threshold provenance: Windows Server 2016 (build 14393) ntfs.sys
+// times out waiting for FILE_ACTION_REMOVED on the displaced target, whereas
+// Server 2019 (build 17763) and later emit it (intermediate Win10 builds
+// 15063-17134 are untested, so gate at kBuildWin10_1809).
 TEST_F(InfoQueriesTest, ReadDirectoryChangesRenameReplaceExistingTarget) {
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
   const std::wstring watch_dir = TestPath(L"watch_rename_replace");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
@@ -1812,9 +1817,13 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesRenameReplaceExistingTarget) {
 // over a cross-directory MoveFileExW(MOVEFILE_REPLACE_EXISTING) reports
 // FILE_ACTION_REMOVED for the displaced destination and the source plus
 // FILE_ACTION_ADDED at the destination.
+// OS-build threshold provenance: Windows Server 2016 (build 14393) ntfs.sys
+// times out waiting for FILE_ACTION_REMOVED on the displaced target, whereas
+// Server 2019 (build 17763) and later emit it.
 TEST_F(InfoQueriesTest,
        ReadDirectoryChangesCrossDirRenameReplaceExistingTarget) {
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
   const std::wstring watch_dir = TestPath(L"watch_cross_replace");
   const std::wstring dir_a = core::JoinPath(watch_dir, L"a");
