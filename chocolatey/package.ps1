@@ -132,12 +132,9 @@ $verificationContent = $verificationTemplate.
     Replace('[[Arm64Sha256]]', $arm64Sha)
 [System.IO.File]::WriteAllText((Join-Path $buildToolsDir 'VERIFICATION.txt'), $verificationContent, $utf8NoBom)
 
-Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\chocolateyinstall.ps1.template') `
-    -Destination (Join-Path $buildToolsDir 'chocolateyinstall.ps1')
-Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\chocolateyuninstall.ps1') `
-    -Destination (Join-Path $buildToolsDir 'chocolateyuninstall.ps1')
-Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\LICENSE.txt') `
-    -Destination (Join-Path $buildToolsDir 'LICENSE.txt')
+Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\chocolateyinstall.ps1.template') -Destination (Join-Path $buildToolsDir 'chocolateyinstall.ps1')
+Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\chocolateyuninstall.ps1') -Destination (Join-Path $buildToolsDir 'chocolateyuninstall.ps1')
+Copy-Item -LiteralPath (Join-Path $scriptDir 'tools\LICENSE.txt') -Destination (Join-Path $buildToolsDir 'LICENSE.txt')
 Copy-Item -LiteralPath $x64Msi -Destination (Join-Path $buildToolsDir 'Dokan_x64.msi')
 Copy-Item -LiteralPath $arm64Msi -Destination (Join-Path $buildToolsDir 'Dokan_ARM64.msi')
 
