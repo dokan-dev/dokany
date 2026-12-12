@@ -57,8 +57,6 @@ std::wstring ExtractFixedWide(const wchar_t *buf, size_t max_chars) {
   return std::wstring(buf, len);
 }
 
-constexpr DWORD kCancelDrainTimeoutMs = 5000;
-
 bool CancelSingleAndDrain(HANDLE handle, LPOVERLAPPED target,
                           HANDLE event_handle) noexcept {
   ::CancelIoEx(handle, target);

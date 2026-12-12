@@ -225,7 +225,7 @@ std::wstring ScopedMount::VolumeDevicePath() const {
 }
 
 bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
-                          const ScopedMount &mount, DWORD timeout_ms,
+                          std::wstring_view mount_point, DWORD timeout_ms,
                           std::string *error_out) {
   // DokanCreateFileSystem queues pull threads via QueueIoEvent and calls
   // DokanMount() without waiting for the first FSCTL_EVENT_PROCESS_N_PULL to
@@ -247,7 +247,8 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
     ~HookReset() { target->SetHook(FsOp::kCreate, nullptr); }
   } reset_hook{fs.get()};
 
-  const std::wstring probe = mount.Path(L"__dispatch_ready__");
+  const std::wstring probe =
+      fstest::core::JoinPath(mount_point, L"__dispatch_ready__");
   fstest::core::UniqueHandle wait_ev(::CreateEventW(
       nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
@@ -272,6 +273,12 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
     }
   }
   return true;
+}
+
+bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
+                          const ScopedMount &mount, DWORD timeout_ms,
+                          std::string *error_out) {
+  return WaitForDispatchReady(fs, mount.mount_point(), timeout_ms, error_out);
 }
 
 int ComputePullThreadCount() noexcept {
