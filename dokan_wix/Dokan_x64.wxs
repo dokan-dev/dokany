@@ -7,13 +7,14 @@
 <?define BuildMsys2="false" ?>
 <?endif?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
-	<Package Name="$(var.ProductName) $(var.BaseVersion).$(var.BuildVersion) (x64)" Language="1033" Version="$(var.BaseVersion).$(var.BuildVersion)" Manufacturer="$(var.CompanyName)" UpgradeCode="$(var.UpgradeCodeX64)" ProductCode="$(var.ProductCodeX64)">
+	<Package Name="$(var.ProductName) $(var.BaseVersion).$(var.BuildVersion) (x64)" Language="1033" Version="$(var.BaseVersion).$(var.BuildVersion)" Manufacturer="$(var.CompanyName)" UpgradeCode="$(var.UpgradeCodeX64)">
 		<Icon Id="DokanIcon" SourceFile="Dokan.ico"/>
-		<MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of [ProductName] is already installed."/>
+		<MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of [ProductName] is already installed."/>
 		<Property Id="ARPNOMODIFY" Value="1"/>
 		<Property Id="ARPPRODUCTICON" Value="DokanIcon"/>
 		<Property Id="MSIUNINSTALLSUPERSEDEDCOMPONENTS" Value="1"/>
-		<Property Id="INSTALLDEVFILES" Value="0"/>
+		<Property Id="INSTALLDEVFILES" Value="0" Secure="yes"/>
+		<Property Id="INSTALLDIR" Secure="yes"/>
 		<Property Id="SERVICENAME" Value="Dokan$(var.MajorVersion)"/>
 		<Property Id="WINDOWSBUILDNUMBER" Secure="yes">
 			<RegistrySearch Id="WindowsBuildNumberSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Bitness="always64"/>
@@ -34,19 +35,19 @@
 		<util:QueryNativeMachine/>
 		<Launch Condition="Installed OR (VersionNT64 AND NOT WIX_NATIVE_MACHINE) OR WIX_NATIVE_MACHINE = 34404" Message="Installation failed because the x64 version of Dokan requires a 64-bit x64 version of Windows."/>
 		<Launch Condition="Installed OR (VersionNT &gt;= 603 AND WINDOWSBUILDNUMBER &gt;= 10240)" Message="Installation failed because your version of Windows is too old. Dokan requires 64-bit Windows 10 or Windows Server 2016 or newer."/>
-		<Binary Id="SetupCA2" SourceFile="WiXCA\bin\$(var.Configuration)\WiXCA.dll"/>
+		<Binary Id="SetupCA2" SourceFile="WiXCA\bin\x64\$(var.Configuration)\WiXCA.dll"/>
 		<CustomAction Id="CheckForRebootPending" Error="Installation failed because a Windows reboot is still pending after a Dokan driver uninstall."/>
 		<CustomAction Id="CheckServicePresent" Error="Installation failed because Dokan driver is already installed by another installer. Please uninstall it before retrying."/>
 		<CustomAction Id="CheckFourthFieldDowngradeAction" DllEntry="CheckFourthFieldDowngrade" Execute="immediate" Return="ignore" BinaryRef="SetupCA2"/>
-		<CustomAction Id="PreventFourthFieldDowngrade" Error="A newer version of [ProductName] is already installed."/>
+		<CustomAction Id="PreventFourthFieldDowngrade" Error="The same or a newer version of [ProductName] is already installed."/>
 		<CustomAction Id="CapturePreInstallDriverStateAction" DllEntry="CapturePreInstallDriverState" Execute="immediate" Return="ignore" BinaryRef="SetupCA2"/>
 		<CustomAction Id="SetARPINSTALLLOCATION" Property="ARPINSTALLLOCATION" Value="[INSTALLDIR]"/>
 		<CustomAction Id="GetInstallDir" Return="check" Property="INSTALLDIR" Value="[REGINSTALLDIR]"/>
-		<CustomAction Id="SetInstallRollbackValue" Return="check" Property="ExecuteInstallRollbackAction" Value="SERVICENAME=[SERVICENAME]|INSTALLFOLDER=[INSTALLDIR]"/>
+		<CustomAction Id="SetInstallRollbackValue" Return="check" Property="ExecuteInstallRollbackAction" Value="SERVICENAME=[SERVICENAME]"/>
 		<CustomAction Id="ExecuteInstallRollbackAction" DllEntry="ExecuteInstallRollback" Execute="rollback" Return="ignore" Impersonate="no" BinaryRef="SetupCA2"/>
-		<CustomAction Id="SetFolderValue" Return="check" Property="ExecuteInstallAction" Value="SERVICENAME=[SERVICENAME]|IS_UPGRADE=[WIX_UPGRADE_DETECTED]|IS_INSTALLED=[Installed]|INSTALLFOLDER=[INSTALLDIR]"/>
+		<CustomAction Id="SetFolderValue" Return="check" Property="ExecuteInstallAction" Value="SERVICENAME=[SERVICENAME]|MAJORVERSION=$(var.MajorVersion)|IS_UPGRADE=[WIX_UPGRADE_DETECTED]|IS_INSTALLED=[Installed]"/>
 		<CustomAction Id="ExecuteInstallAction" DllEntry="ExecuteInstall" Execute="deferred" Return="check" Impersonate="no" BinaryRef="SetupCA2"/>
-		<CustomAction Id="SetUninstallFolderValue" Return="check" Property="ExecuteUninstallAction" Value="SERVICENAME=[SERVICENAME]|INSTALLFOLDER=[INSTALLDIR]"/>
+		<CustomAction Id="SetUninstallFolderValue" Return="check" Property="ExecuteUninstallAction" Value="SERVICENAME=[SERVICENAME]"/>
 		<CustomAction Id="ExecuteUninstallAction" DllEntry="ExecuteUninstall" Execute="deferred" Return="check" Impersonate="no" BinaryRef="SetupCA2"/>
 		<CustomAction Id="InitRebootRequiredProp" Property="DOKANREBOOTREQUIRED" Value="0"/>
 		<CustomAction Id="CheckRebootRequiredAction" DllEntry="CheckRebootRequired" Execute="immediate" Return="ignore" BinaryRef="SetupCA2"/>
@@ -71,9 +72,10 @@
 		<Media Id="1" Cabinet="Dokan.cab" EmbedCab="yes"/>
 		<Feature Id="DokanDriverFeature" Title="Dokan Core" Description="Dokan driver, Dokan library and FUSE library" Level="1" Display="expand" AllowAbsent="no">
 			<ComponentRef Id="ProgramFilesComponent"/>
+			<ComponentRef Id="ProgramFilesDokanFuseDll"/>
+			<ComponentRef Id="ProgramFilesDokanCtlExe"/>
 			<ComponentRef Id="DokanRegistrationComponent"/>
 			<ComponentRef Id="DokanDependencyProvider"/>
-			<ComponentRef Id="UninstallMetaComponent"/>
 			<ComponentRef Id="Driver_x64"/>
 			<ComponentRef Id="Sys32DokanDll"/>
 			<ComponentRef Id="Sys32DokanNpDll"/>
@@ -83,6 +85,8 @@
 			<ComponentRef Id="SysWOW64DokanNpDll"/>
 			<ComponentRef Id="SysWOW64DokanFuseDll"/>
 			<ComponentRef Id="X86PROGRAMFiles"/>
+			<ComponentRef Id="X86ProgramDokanFuseDll"/>
+			<ComponentRef Id="X86ProgramDokanCtlExe"/>
 			<?if $(var.BuildCygwin)=true ?>
 			<ComponentRef Id="ProgramFilesCygwinComponent"/>
 			<?endif?>
@@ -104,11 +108,17 @@
 				<ComponentRef Id="CmakePackageRegistryComponent"/>
 				<ComponentRef Id="CmakePackageRegistryX86Component"/>
 				<ComponentRef Id="SampleMirrorFilesComponent"/>
+				<ComponentRef Id="SampleMirrorDokanDll"/>
 				<ComponentRef Id="SampleMirrorFilesComponentX86"/>
+				<ComponentRef Id="SampleMirrorDokanDllX86"/>
 				<ComponentRef Id="SampleMemFSFilesComponent"/>
+				<ComponentRef Id="SampleMemFSDokanDll"/>
 				<ComponentRef Id="SampleMemFSFilesComponentX86"/>
+				<ComponentRef Id="SampleMemFSDokanDllX86"/>
 				<?if $(var.BuildCygwin)=true ?>
 				<ComponentRef Id="SampleFuseMirrorCygwinComponent"/>
+				<ComponentRef Id="SampleFuseMirrorDokanDll"/>
+				<ComponentRef Id="SampleFuseMirrorCygDll"/>
 				<?endif?>
 			</Feature>
 			<Feature Id="DokanPDBFeature" Title="Symbols" Description="Dokan Core PDB debug files" Level="2" Display="expand">
@@ -130,12 +140,16 @@
 					<Component Id="ProgramFilesComponent" Guid="{FDD74A86-319C-40FC-A7F4-85AD5E3E1106}" Bitness="always64">
 						<Environment Id="DokanLibraryEnvPath" Name="DokanLibrary$(var.MajorVersion)" Value="[INSTALLDIR]" Permanent="no" Part="all" Action="set" System="yes"/>
 						<File Id="DokanDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
-						<File Id="DokanfuseDLL" Source="..\x64\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="no"/>
-						<File Id="dokanctlEXE" Source="..\x64\$(var.Configuration)\dokanctl.exe" Name="dokanctl.exe" KeyPath="no"/>
 						<File Id="READMEurl" Source="README.url" Name="README.url" KeyPath="no"/>
 						<File Id="licenselgplTXT" Source="..\license.lgpl.txt" Name="license.lgpl.txt" KeyPath="no"/>
 						<File Id="licensemitTXT" Source="..\license.mit.txt" Name="license.mit.txt" KeyPath="no"/>
 						<RemoveFolder Id="RemoveINSTALLDIR" On="uninstall"/>
+					</Component>
+					<Component Id="ProgramFilesDokanFuseDll" Guid="{CE91B87F-A550-4355-A39C-DEA4CE896B95}" Bitness="always64">
+						<File Id="DokanfuseDLL" Source="..\x64\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
+					</Component>
+					<Component Id="ProgramFilesDokanCtlExe" Guid="{1FC5D747-3702-48B8-A957-AAD8FF87215A}" Bitness="always64">
+						<File Id="dokanctlEXE" Source="..\x64\$(var.Configuration)\dokanctl.exe" Name="dokanctl.exe" KeyPath="yes"/>
 					</Component>
 					<Component Id="DokanRegistrationComponent" Guid="{98BCDA12-4472-42AA-9DB8-9CF558ECF89A}" Bitness="always64">
 						<RegistryKey Root="HKLM" Key="SOFTWARE\Dokan\DokanLibrary$(var.MajorVersion)">
@@ -144,12 +158,6 @@
 							<RegistryValue Type="string" Name="ProductCode" Value="[ProductCode]" KeyPath="no"/>
 							<RegistryValue Type="string" Name="UpgradeCode" Value="$(var.UpgradeCodeX64)" KeyPath="no"/>
 							<RegistryValue Type="string" Name="Architecture" Value="x64" KeyPath="no"/>
-						</RegistryKey>
-					</Component>
-					<Component Id="UninstallMetaComponent" Guid="*" Bitness="always64">
-						<RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$(var.ProductCodeX64)">
-							<RegistryValue Type="string" Name="AppLocation" Value="[INSTALLDIR]" KeyPath="yes"/>
-							<RegistryValue Type="string" Name="FullVersion" Value="$(var.BaseVersion).$(var.BuildVersion)" KeyPath="no"/>
 						</RegistryKey>
 					</Component>
 					<Component Id="SysPDBFiles" Guid="{BD450C80-4254-4441-B706-13002104C468}">
@@ -180,10 +188,14 @@
 						</Directory>
 					</Directory>
 					<Directory Id="X86PROGRAMSDIR" Name="x86">
-						<Component Id="X86PROGRAMFiles" Guid="{3233FBD2-CB05-4964-9AE7-93C59D6F04A6}">
+						<Component Id="X86PROGRAMFiles" Guid="{3233FBD2-CB05-4964-9AE7-93C59D6F04A6}" Bitness="always64">
 							<File Id="X86DokanDLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
-							<File Id="X86DokanFuseDLL" Source="..\Win32\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="no"/>
-							<File Id="X86dokanctlEXE" Source="..\Win32\$(var.Configuration)\dokanctl.exe" Name="dokanctl.exe" KeyPath="no"/>
+						</Component>
+						<Component Id="X86ProgramDokanFuseDll" Guid="{A337181A-A2D4-4DF9-8AC6-F978031665BD}" Bitness="always64">
+							<File Id="X86DokanFuseDLL" Source="..\Win32\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
+						</Component>
+						<Component Id="X86ProgramDokanCtlExe" Guid="{E9E69A8E-8495-4215-A7E1-B82B4BB46905}" Bitness="always64">
+							<File Id="X86dokanctlEXE" Source="..\Win32\$(var.Configuration)\dokanctl.exe" Name="dokanctl.exe" KeyPath="yes"/>
 						</Component>
 						<Component Id="SysX86PDBFiles" Guid="{2A8833FC-3C9B-4D2E-85BF-A5F31B7CB8A3}">
 							<File Id="DokanX86PDB" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).pdb" Name="dokan$(var.MajorVersion).pdb" KeyPath="yes"/>
@@ -202,7 +214,6 @@
 							<Directory Id="MIRRORX86DIR" Name="mirror">
 								<Component Id="SampleMirrorFilesComponentX86" Guid="{0DA45C58-7B76-4D32-AAF2-583361E8BFB7}" Bitness="always64">
 									<File Id="mirrorEXEX86" Source="..\Win32\$(var.Configuration)\mirror.exe" Name="mirror.exe" KeyPath="yes"/>
-									<File Id="dokanMirrorDLLX86" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 									<File Id="dokan_mirrorX86vcxproj" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj" Name="dokan_mirror.vcxproj" KeyPath="no"/>
 									<File Id="dokan_mirrorX86vcxprojfilters" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj.filters" Name="dokan_mirror.vcxproj.filters" KeyPath="no"/>
 									<File Id="mirrorX86C" Source="..\samples\dokan_mirror\mirror.c" Name="mirror.c" KeyPath="no"/>
@@ -218,11 +229,13 @@
 									<File Id="mirror_securityX86H" Source="..\samples\dokan_mirror\mirror_security.h" Name="mirror_security.h" KeyPath="no"/>
 									<File Id="mirror_readmeX86MD" Source="..\samples\dokan_mirror\README.md" Name="README.md" KeyPath="no"/>
 								</Component>
+								<Component Id="SampleMirrorDokanDllX86" Guid="{7DB8ED8E-DC90-40F7-BCB5-E9BC413CD27E}" Bitness="always64">
+									<File Id="dokanMirrorDLLX86" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+								</Component>
 							</Directory>
 							<Directory Id="MEMFSX86DIR" Name="memfs">
 								<Component Id="SampleMemFSFilesComponentX86" Guid="{16245DF2-AAA6-41D3-8B41-3A45757CB7FA}" Bitness="always64">
 									<File Id="memfsX86EXE" Source="..\Win32\$(var.Configuration)\memfs.exe" Name="memfs.exe" KeyPath="yes"/>
-									<File Id="dokanMemFSX86DLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 									<File Id="dokan_memfsX86vcxproj" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj" Name="dokan_memfs.vcxproj" KeyPath="no"/>
 									<File Id="dokan_memfsX86vcxprojfilters" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj.filters" Name="dokan_memfs.vcxproj.filters" KeyPath="no"/>
 									<File Id="filenodeX86CPP" Source="..\samples\dokan_memfs\filenode.cpp" Name="filenode.cpp" KeyPath="no"/>
@@ -242,9 +255,13 @@
 									<File Id="memfs_securityX86H" Source="..\samples\dokan_memfs\memfs_security.h" Name="memfs_security.h" KeyPath="no"/>
 									<File Id="memfs_readmeX86MD" Source="..\samples\dokan_memfs\README.md" Name="README.md" KeyPath="no"/>
 								</Component>
+								<Component Id="SampleMemFSDokanDllX86" Guid="{4C4AF010-0032-4149-A88E-760FDFD05F9C}" Bitness="always64">
+									<File Id="dokanMemFSX86DLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+								</Component>
 							</Directory>
 						</Directory>
 					</Directory>
+					<!-- Retained as an offline/WHCP driver bundle (signed .sys/.cat/.inf) for manual or WinPE deployment; the MSI installs System64Folder\drivers\dokan3.sys directly and registers the service in-process via WiXCA. -->
 					<Directory Id="DRIVERDIR" Name="driver">
 						<Component Id="Driver_x64" Guid="{C52C890F-C493-4C00-8B77-E29F315AD08B}">
 							<File Id="Driver_Sys" Source="..\x64\$(var.Configuration)\Driver\sys\dokan$(var.MajorVersion).sys" Name="dokan$(var.MajorVersion).sys" KeyPath="yes"/>
@@ -279,7 +296,6 @@
 						<Directory Id="MIRRORDIR" Name="mirror">
 							<Component Id="SampleMirrorFilesComponent" Guid="{67DBDA53-5B48-4ABC-B187-41BA724712FA}" Bitness="always64">
 								<File Id="mirrorEXE" Source="..\x64\$(var.Configuration)\mirror.exe" Name="mirror.exe" KeyPath="yes"/>
-								<File Id="dokanMirrorDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 								<File Id="dokan_mirrorvcxproj" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj" Name="dokan_mirror.vcxproj" KeyPath="no"/>
 								<File Id="dokan_mirrorvcxprojfilters" Source="..\samples\dokan_mirror\dokan_mirror.vcxproj.filters" Name="dokan_mirror.vcxproj.filters" KeyPath="no"/>
 								<File Id="mirrorC" Source="..\samples\dokan_mirror\mirror.c" Name="mirror.c" KeyPath="no"/>
@@ -295,11 +311,13 @@
 								<File Id="mirror_securityH" Source="..\samples\dokan_mirror\mirror_security.h" Name="mirror_security.h" KeyPath="no"/>
 								<File Id="mirror_readmeMD" Source="..\samples\dokan_mirror\README.md" Name="README.md" KeyPath="no"/>
 							</Component>
+							<Component Id="SampleMirrorDokanDll" Guid="{4405B62B-D1C9-4093-81C2-B0DF9D5DF99A}" Bitness="always64">
+								<File Id="dokanMirrorDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+							</Component>
 						</Directory>
 						<Directory Id="MEMFSDIR" Name="memfs">
 							<Component Id="SampleMemFSFilesComponent" Guid="{D7D54052-881D-43FB-8CCB-59C4B12D6321}" Bitness="always64">
 								<File Id="memfsEXE" Source="..\x64\$(var.Configuration)\memfs.exe" Name="memfs.exe" KeyPath="yes"/>
-								<File Id="dokanMemFSDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
 								<File Id="dokan_memfsvcxproj" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj" Name="dokan_memfs.vcxproj" KeyPath="no"/>
 								<File Id="dokan_memfsvcxprojfilters" Source="..\samples\dokan_memfs\dokan_memfs.vcxproj.filters" Name="dokan_memfs.vcxproj.filters" KeyPath="no"/>
 								<File Id="filenodeCPP" Source="..\samples\dokan_memfs\filenode.cpp" Name="filenode.cpp" KeyPath="no"/>
@@ -319,6 +337,9 @@
 								<File Id="memfs_securityH" Source="..\samples\dokan_memfs\memfs_security.h" Name="memfs_security.h" KeyPath="no"/>
 								<File Id="memfs_readmeMD" Source="..\samples\dokan_memfs\README.md" Name="README.md" KeyPath="no"/>
 							</Component>
+							<Component Id="SampleMemFSDokanDll" Guid="{953E6551-102B-4495-B77B-2CA158F95058}" Bitness="always64">
+								<File Id="dokanMemFSDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+							</Component>
 						</Directory>
 						<Directory Id="FUSEMIRRORDIR" Name="fuse_mirror">
 						</Directory>
@@ -336,34 +357,32 @@
 				</RegistryKey>
 			</Component>
 		</StandardDirectory>
-		<StandardDirectory Id="WindowsFolder">
-			<Directory Id="Sys32Folder" Name="System32">
-				<Component Id="Sys32DokanDll" Guid="{48142F35-1347-4F03-A470-3E515C3480E1}" Bitness="always64">
-					<File Id="DokanSysDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
-				</Component>
-				<Component Id="Sys32DokanNpDll" Guid="{146C89B4-96E0-4C76-AC76-E49876A380ED}" Bitness="always64">
-					<File Id="DokannpDLL" Source="..\x64\$(var.Configuration)\dokannp$(var.MajorVersion).dll" Name="dokannp$(var.MajorVersion).dll" KeyPath="yes"/>
-				</Component>
-				<Component Id="Sys32DokanFuseDll" Guid="{A05EF62D-0A9B-488B-B262-EACD4A861B14}" Bitness="always64">
-					<File Id="DokanfuseSysDLL" Source="..\x64\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
-				</Component>
-				<Directory Id="DriversFolder" Name="drivers">
-					<Component Id="Sys32DriversFiles" Guid="{3A62F61F-5019-4EF5-9DED-C1A39BD8FA3B}" Bitness="always64">
-						<File Id="Registered_Driver_Sys" Source="..\x64\$(var.Configuration)\Driver\sys\dokan$(var.MajorVersion).sys" Name="dokan$(var.MajorVersion).sys" KeyPath="yes"/>
-					</Component>
-				</Directory>
-			</Directory>
-			<Directory Id="Sys64Folder" Name="SysWOW64">
-				<Component Id="SysWOW64DokanDll" Guid="{4491B150-B15C-4716-ABFB-4FF30A3922AB}" Bitness="always64">
-					<File Id="DokanSysx86DLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
-				</Component>
-				<Component Id="SysWOW64DokanNpDll" Guid="{3E209D32-75DB-480A-829E-642B1542F21D}" Bitness="always64">
-					<File Id="Dokannpx86DLL" Source="..\Win32\$(var.Configuration)\dokannp$(var.MajorVersion).dll" Name="dokannp$(var.MajorVersion).dll" KeyPath="yes"/>
-				</Component>
-				<Component Id="SysWOW64DokanFuseDll" Guid="{8FEEEDD1-B7E7-4424-A03E-FB64A2C9D920}" Bitness="always64">
-					<File Id="DokanfuseSysx86DLL" Source="..\Win32\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
+		<StandardDirectory Id="System64Folder">
+			<Component Id="Sys32DokanDll" Guid="{48142F35-1347-4F03-A470-3E515C3480E1}" Bitness="always64">
+				<File Id="DokanSysDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
+			<Component Id="Sys32DokanNpDll" Guid="{146C89B4-96E0-4C76-AC76-E49876A380ED}" Bitness="always64">
+				<File Id="DokannpDLL" Source="..\x64\$(var.Configuration)\dokannp$(var.MajorVersion).dll" Name="dokannp$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
+			<Component Id="Sys32DokanFuseDll" Guid="{A05EF62D-0A9B-488B-B262-EACD4A861B14}" Bitness="always64">
+				<File Id="DokanfuseSysDLL" Source="..\x64\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
+			<Directory Id="DriversFolder" Name="drivers">
+				<Component Id="Sys32DriversFiles" Guid="{3A62F61F-5019-4EF5-9DED-C1A39BD8FA3B}" Bitness="always64">
+					<File Id="Registered_Driver_Sys" Source="..\x64\$(var.Configuration)\Driver\sys\dokan$(var.MajorVersion).sys" Name="dokan$(var.MajorVersion).sys" KeyPath="yes"/>
 				</Component>
 			</Directory>
+		</StandardDirectory>
+		<StandardDirectory Id="SystemFolder">
+			<Component Id="SysWOW64DokanDll" Guid="{B645D39F-6D8A-4BD1-AEF4-D7281621A264}" Bitness="always32">
+				<File Id="DokanSysx86DLL" Source="..\Win32\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
+			<Component Id="SysWOW64DokanNpDll" Guid="{FDF62D14-6458-4F1B-9514-B467D38334A5}" Bitness="always32">
+				<File Id="Dokannpx86DLL" Source="..\Win32\$(var.Configuration)\dokannp$(var.MajorVersion).dll" Name="dokannp$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
+			<Component Id="SysWOW64DokanFuseDll" Guid="{B83074A0-AA6C-4501-AF80-DA2CD4533D57}" Bitness="always32">
+				<File Id="DokanfuseSysx86DLL" Source="..\Win32\$(var.Configuration)\dokanfuse$(var.MajorVersion).dll" Name="dokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
+			</Component>
 		</StandardDirectory>
 	</Package>
 	<Fragment>
@@ -372,9 +391,13 @@
 		</Component>
 		<Component Id="SampleFuseMirrorCygwinComponent" Guid="{FAB44AC9-67FE-4794-9B4C-2191F43703E8}" Directory="FUSEMIRRORDIR" Bitness="always64">
 			<File Id="fuseMirrorEXE" Source="..\x64\Cygwin\mirror.exe" Name="mirror.exe" KeyPath="yes"/>
-			<File Id="dokanFuseMirrorDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="no"/>
-			<File Id="dokanCygFuseMirrorDLL" Source="..\x64\Cygwin\cygdokanfuse$(var.MajorVersion).dll" Name="cygdokanfuse$(var.MajorVersion).dll" KeyPath="no"/>
 			<File Id="fuseMirrorC" Source="..\samples\fuse_mirror\fusexmp.c" Name="fusexmp.c" KeyPath="no"/>
+		</Component>
+		<Component Id="SampleFuseMirrorDokanDll" Guid="{F3B5192F-6B40-4FA8-B93A-A226B48C70AD}" Directory="FUSEMIRRORDIR" Bitness="always64">
+			<File Id="dokanFuseMirrorDLL" Source="..\x64\$(var.Configuration)\dokan$(var.MajorVersion).dll" Name="dokan$(var.MajorVersion).dll" KeyPath="yes"/>
+		</Component>
+		<Component Id="SampleFuseMirrorCygDll" Guid="{7979434A-5A4E-44C7-8C8D-D9C3B826E949}" Directory="FUSEMIRRORDIR" Bitness="always64">
+			<File Id="dokanCygFuseMirrorDLL" Source="..\x64\Cygwin\cygdokanfuse$(var.MajorVersion).dll" Name="cygdokanfuse$(var.MajorVersion).dll" KeyPath="yes"/>
 		</Component>
 	</Fragment>
 	<Fragment>

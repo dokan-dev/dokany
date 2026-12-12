@@ -1,0 +1,37 @@
+<Project>
+  <!-- Dokan_WiX.sln's "Mixed Platforms" configuration can only map WiXCA to one
+       platform (x64), so AssignProjectConfiguration overrides SetPlatform on
+       the WiXCA ProjectReference. Re-pin WiXCA to $(DokanWiXCAPlatform) so
+       DokanMSI_x64 always builds/cleans/embeds x64 WiXCA.dll and DokanMSI_ARM64
+       always builds/cleans/embeds ARM64 WiXCA.dll (including under Mixed
+       Platforms, /m, Rebuild, and Visual Studio IDE builds). -->
+  <Target Name="PinWiXCAPlatform" AfterTargets="AssignProjectConfiguration">
+    <Error Condition="'$(DokanWiXCAPlatform)' == ''"
+           Text="DokanWiXCAPlatform property must be set before importing DokanWiXCA.targets." />
+    <ItemGroup>
+      <ProjectReferenceWithConfiguration Condition="'%(ProjectReferenceWithConfiguration.Filename)' == 'WiXCA'">
+        <SetPlatform>Platform=$(DokanWiXCAPlatform)</SetPlatform>
+        <Platform>$(DokanWiXCAPlatform)</Platform>
+        <FullConfiguration>$(Configuration)|$(DokanWiXCAPlatform)</FullConfiguration>
+        <BuildReference>true</BuildReference>
+      </ProjectReferenceWithConfiguration>
+      <_ProjectReferenceWithConfiguration Condition="'%(_ProjectReferenceWithConfiguration.Filename)' == 'WiXCA'">
+        <SetPlatform>Platform=$(DokanWiXCAPlatform)</SetPlatform>
+        <Platform>$(DokanWiXCAPlatform)</Platform>
+        <FullConfiguration>$(Configuration)|$(DokanWiXCAPlatform)</FullConfiguration>
+        <BuildReference>true</BuildReference>
+      </_ProjectReferenceWithConfiguration>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="BuildNativeWiXCAForIDE"
+          BeforeTargets="ResolveNativeProjectReferences"
+          Condition="('$(BuildingInsideVisualStudio)' == 'true' or '$(BuildProjectReferences)' != 'true') and '$(BuildingProject)' == 'true'">
+    <Error Condition="'$(DokanWiXCAPlatform)' == ''"
+           Text="DokanWiXCAPlatform property must be set before importing DokanWiXCA.targets." />
+    <MSBuild Projects="$(MSBuildThisFileDirectory)WiXCA\WiXCA.vcxproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=$(DokanWiXCAPlatform)"
+             RemoveProperties="CurrentSolutionConfigurationContents" />
+  </Target>
+</Project>

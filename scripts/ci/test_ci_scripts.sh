@@ -465,11 +465,7 @@ if ([System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'
 # Exercise relative paths from Push-Location where PowerShell $PWD differs from [Environment]::CurrentDirectory
 Push-Location -LiteralPath $savFixture
 try {
-    & $savScriptPath `
-        -ChangelogPath '.\CHANGELOG.md' `
-        -VersionXmlPath '.\dokan_wix\version.xml' `
-        -RepoRoot '.' `
-        -Timestamp ([DateTime]::new(2026, 12, 4, 16, 55, 3)) | Out-Null
+    & $savScriptPath -ChangelogPath '.\CHANGELOG.md' -VersionXmlPath '.\dokan_wix\version.xml' -RepoRoot '.' | Out-Null
 } finally {
     Pop-Location
 }
@@ -479,8 +475,6 @@ if ($vXmlBytes.Length -ge 3 -and $vXmlBytes[0] -eq 0xEF -and $vXmlBytes[1] -eq 0
 }
 $vXmlText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
 foreach ($needle in @(
-    'ProductCodeX64="{182C144F-B7FC-0301-0002-261204165503}"',
-    'ProductCodeARM64="{FE223531-25E1-0301-0002-261204165503}"',
     'BaseVersion="3.1.2"',
     'MajorVersion="3"',
     'BuildVersion="0042"'
@@ -488,6 +482,9 @@ foreach ($needle in @(
     if (-not $vXmlText.Contains($needle)) {
         throw "version.xml missing expected '$needle':`n$vXmlText"
     }
+}
+if ($vXmlText -match 'ProductCode(?:X86|X64|ARM64)') {
+    throw "version.xml should not hardcode ProductCode* defines (WiX v5 auto-generates ProductCode):`n$vXmlText"
 }
 if ($vXmlText.Contains("`r`n")) {
     throw 'set_assembly_version.ps1 converted LF version.xml to CRLF'

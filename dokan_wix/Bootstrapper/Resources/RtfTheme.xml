@@ -45,6 +45,7 @@
                 <Text>#(loc.OptionsBrowseButton)</Text>
                 <BrowseDirectoryAction VariableName="InstallFolder" />
             </Button>
+            <Checkbox Name="DevFilesCheckbox" X="11" Y="178" Width="-11" Height="17" TabStop="yes" FontId="3">#(loc.OptionsDevFilesCheckbox)</Checkbox>
             <Button Name="OptionsOkButton" X="-91" Y="-11" Width="75" Height="23" TabStop="yes" FontId="0">
                 <Text>#(loc.OptionsOkButton)</Text>
                 <ChangePageAction Page="Install" />

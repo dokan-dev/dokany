@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   install/uninstall, `/DevFiles` parameter support, and generated SHA-256
   `VERIFICATION.txt` (#1402, #1385).
 - Installer / Docs - Add in-place 3.x minor/patch `MajorUpgrade` support
-  (`Schedule="afterInstallExecute"`, stable `DokanLibrary-3` install path,
+  (`Schedule="afterInstallInitialize"`, stable `DokanLibrary-3` install path,
   `UPGRADINGPRODUCTCODE` uninstall guard, and idempotent service/network
   provider reconciliation), WiX dependency provider registration
   (`DokanLibrary_3_x64` / `DokanLibrary_3_ARM64`), stable
@@ -31,6 +31,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Installer / WiXCA - Build native `x64` and `ARM64` `WiXCA.dll` binaries
+  (replacing the shared 32-bit `Win32` custom action DLL), move fresh-install,
+  rollback, and uninstall SCM/EventLog (`REG_EXPAND_SZ`)/token-safe
+  `ProviderOrder` registration in-process (eliminating the `dokanctl.exe`
+  subprocess hop), mark `INSTALLDEVFILES` and `INSTALLDIR` `Secure="yes"`,
+  wire `DevFilesCheckbox` into `RtfTheme.xml` / `RtfTheme.wxl` and replace
+  `Bundle` `UpdateUrl` with `AboutUrl`, switch system DLL directories to
+  standard `System64Folder` / `SystemFolder`, split multi-binary MSI components
+  to one PE binary per component with `MajorUpgrade`
+  `Schedule="afterInstallInitialize"`, and auto-generate WiX v5 `ProductCode`
+  GUIDs per build (#1385).
 - Kernel / Build - Extract MUP/UNC/network-redirector logic into
   `sys/network.{h,c}` and add overridable MSBuild feature properties
   `DOKAN_ENABLE_NETWORK_FS` (`0`/`1`, default `1`),
@@ -94,11 +105,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
-- Installer / Control - Harden `WiXCA` custom actions (quote `dokanctl.exe`
-  `CreateProcessW` invocation, drain stdout pipe before waiting, cap output
-  buffer, replace raw allocations/handles with RAII, add deferred install
-  rollback, and request reboot on uninstall only when the driver remains loaded
-  or marked for deletion), enforce the 64-bit Windows 10 / Server 2016+ OS and
+- Installer / Control - Harden `WiXCA` custom actions (replace raw
+  allocations/handles with RAII, add deferred install rollback, and request
+  reboot on uninstall only when the driver remains loaded or marked for
+  deletion), enforce the 64-bit Windows 10 / Server 2016+ OS and
   native-architecture floor in both `Dokan_x64.msi` and `Dokan_ARM64.msi` plus
   `WiXCA/targetver.h`, switch `dokan_wix` service registry probes from
   `ControlSet001` to `CurrentControlSet`, and ensure `dokanctl /r a` always
