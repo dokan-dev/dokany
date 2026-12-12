@@ -550,6 +550,8 @@ Write-Output 'scripts/sign.ps1 unit tests passed.'
 # Benchmark harness pure helper unit tests (scripts/run_bench.ps1 & scripts/ci/vm/run_guest_bench.ps1)
 Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-NormalizedUniquePath')
 Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Test-HasComparableBenchPair')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Resolve-BenchRoundCount')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-BenchRoundTargetOrder')
 Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Add-OptionalBenchParam')
 Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Get-RunBenchParameterMap')
 
@@ -577,6 +579,16 @@ $cfgNoV2 = '{"profile":"standard","targets":["ntfs","dokan3_mirror"],"filter":""
 $parsedNoV2 = Get-RunBenchParameterMap -Config $cfgNoV2
 if ($parsedNoV2.ContainsKey('EnsureDokan2')) { throw 'Unexpected EnsureDokan2 when no dokan2_* targets requested' }
 if (-not $parsedNoV2['MirrorImpersonate']) { throw 'Expected MirrorImpersonate=true' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('ntfs')) -ne 1) { throw 'Single target should default to 1 round' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('ntfs', 'dokan3_memfs')) -ne 6) { throw 'Multi-target should default to 6 rounds' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('dokan3_memfs') -HasMemfsExtra $true) -ne 6) { throw 'Single target with extra A/B args should default to 6 rounds' }
+if ((Resolve-BenchRoundCount -RequestedRounds 3 -TargetList @('ntfs', 'dokan3_memfs')) -ne 3) { throw 'Explicit -Rounds should override default' }
+$oddOrder = (Get-BenchRoundTargetOrder -TargetList @('ntfs', 'dokan2_memfs', 'dokan2_mirror', 'dokan3_memfs', 'dokan3_mirror') -RoundIndex 1) -join ','
+$evenOrder = (Get-BenchRoundTargetOrder -TargetList @('ntfs', 'dokan2_memfs', 'dokan2_mirror', 'dokan3_memfs', 'dokan3_mirror') -RoundIndex 2) -join ','
+if ($oddOrder -ne 'ntfs,dokan2_memfs,dokan3_memfs,dokan2_mirror,dokan3_mirror') { throw "Unexpected odd round order: $oddOrder" }
+if ($evenOrder -ne 'dokan3_mirror,dokan2_mirror,dokan3_memfs,dokan2_memfs,ntfs') { throw "Unexpected even round order: $evenOrder" }
+$mixedOrder = (Get-BenchRoundTargetOrder -TargetList @('NTFS', 'dokan3_memfs') -RoundIndex 1) -join ','
+if ($mixedOrder -ne 'ntfs,dokan3_memfs') { throw "Mixed-case targets should not duplicate: $mixedOrder" }
 Write-Output 'run_bench.ps1 and run_guest_bench.ps1 helper unit tests passed.'
 
 # Shard partition invariant: shard1 U shard2 == all with zero duplicates
@@ -2121,6 +2133,11 @@ case "$cmd" in
   *"Restart-Computer"*)
     : > "$BENCH_MOCK_STATE/rebooted"
     ;;
+  *"bench-results\\rounds"*)
+    if [[ "${BENCH_USE_ROUNDS:-0}" == "1" ]]; then
+      echo "yes"
+    fi
+    ;;
   *"Stop-Computer"*)
     if [[ -f "$BENCH_MOCK_STATE/qemu.pid" ]]; then
       kill "$(cat "$BENCH_MOCK_STATE/qemu.pid")" 2>/dev/null || true
@@ -2135,6 +2152,9 @@ last_arg="${@: -1}"
 for arg in "$@"; do
   if [[ -f "$arg" && "${arg##*/}" == "bench_config.json" ]]; then
     cp "$arg" "$BENCH_MOCK_STATE/staged_bench_config.json"
+  elif [[ "$arg" == *"bench-results/rounds" && "${BENCH_EMPTY_SCP:-0}" != "1" ]]; then
+    mkdir -p "$last_arg/rounds/round_01"
+    printf '{"schema_version":1}\n' > "$last_arg/rounds/round_01/ntfs.json"
   elif [[ "$arg" == *"bench-results/*.json" && "${BENCH_EMPTY_SCP:-0}" != "1" ]]; then
     mkdir -p "$last_arg"
     printf '{"schema_version":1}\n' > "$last_arg/ntfs.json"
@@ -2206,6 +2226,19 @@ if [[ $rc_empty -eq 0 ]]; then
   echo "FAIL (11c): expected non-zero exit when zero benchmark JSON files are collected" >&2
   exit 1
 fi
+# 11d. Interleaved rounds/ directory collection path.
+BENCH_STATE_RNDS="$BENCH_VM_DIR/state-rounds"
+BENCH_RES_RNDS="$BENCH_VM_DIR/res-rounds"
+mkdir -p "$BENCH_STATE_RNDS" "$BENCH_RES_RNDS"
+PATH="$BENCH_BIN:$PATH" \
+  BENCH_MOCK_STATE="$BENCH_STATE_RNDS" \
+  BENCH_USE_ROUNDS=1 \
+  BENCH_PROFILE=quick \
+  BENCH_TARGETS='ntfs,dokan3_memfs' \
+  BOOT_ATTEMPT_TIMEOUT=2 \
+  REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_RNDS" >/dev/null 2>&1
+[[ -s "$BENCH_RES_RNDS/json/rounds/round_01/ntfs.json" ]] || { echo "FAIL (11d): expected collected rounds/round_01/ntfs.json" >&2; exit 1; }
 echo "run_vm_bench.sh unit tests passed."
 
 echo "=== All CI script unit tests passed ==="

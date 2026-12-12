@@ -48,6 +48,7 @@ TEST(WorkloadsSmokeTest, AllFiveCategoriesRunCleanlyOnHostTemp) {
       "dir_enum.first_page.100",
       "dir_enum.full.100",
       "dir_enum.wildcard.100",
+      "io.rand_read.buffered.4k",
       "io.seq_read.unbuffered.64k",
       "io.rand_write.buffered.4k",
       "micro.create_close",
@@ -93,6 +94,10 @@ TEST(WorkloadsSmokeTest, AllFiveCategoriesRunCleanlyOnHostTemp) {
     EXPECT_EQ(res.repetitions.size(), 1U) << w->Id();
     EXPECT_GT(res.ops_per_sec.median, 0.0) << w->Id();
     EXPECT_TRUE(res.fs_process.has_value()) << w->Id();
+    EXPECT_TRUE(res.client_process.has_value()) << w->Id();
+    if (w->Id() == "io.rand_read.buffered.4k") {
+      EXPECT_TRUE(res.params.at("cache_prewarmed").get<bool>());
+    }
     report.benchmarks.push_back(std::move(res));
   }
 
@@ -129,6 +134,29 @@ TEST(WorkloadsSmokeTest, AppendStridedLatencySamplesRespectsQuotaAndCap) {
   EXPECT_EQ(dst.size(), 13U);
   AppendStridedLatencySamples({}, /*budget=*/10U, /*max_total=*/100U, &dst);
   EXPECT_EQ(dst.size(), 13U);
+}
+
+TEST(WorkloadsSmokeTest, RecordLatencySampleUsesDeterministicReservoir) {
+  std::vector<uint64_t> a;
+  std::vector<uint64_t> b;
+  SplitMix64 rng_a(0xCAFEBABEULL);
+  SplitMix64 rng_b(0xCAFEBABEULL);
+  const uint64_t total = kMaxLatencySamplesPerRep * 3ULL;
+  for (uint64_t i = 0; i < total; ++i) {
+    RecordLatencySample(&a, i, i, &rng_a);
+    RecordLatencySample(&b, i, i, &rng_b);
+  }
+  ASSERT_EQ(a.size(), kMaxLatencySamplesPerRep);
+  EXPECT_EQ(a, b);
+  // Unlike a trailing ring buffer, early-third samples must survive at ~1/3.
+  size_t early_count = 0;
+  for (uint64_t v : a) {
+    if (v < kMaxLatencySamplesPerRep) {
+      ++early_count;
+    }
+  }
+  EXPECT_GT(early_count, kMaxLatencySamplesPerRep / 4U);
+  EXPECT_LT(early_count, kMaxLatencySamplesPerRep / 2U);
 }
 
 }  // namespace

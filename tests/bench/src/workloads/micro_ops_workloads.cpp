@@ -11,6 +11,8 @@
 #include "fstest/core/win_headers.h"
 #include "prng.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -77,27 +79,49 @@ class CreateCloseWorkload final : public Workload {
     if (!EnsureDirectory(rep_dir_, error_out)) {
       return false;
     }
-    paths_.clear();
-    paths_.reserve(batch_size_);
-    for (uint32_t i = 0; i < batch_size_; ++i) {
-      paths_.push_back(FormatBatchFile(rep_dir_, L"c", i));
+    dir_prefix_ = rep_dir_;
+    if (!dir_prefix_.empty() && dir_prefix_.back() != L'\\') {
+      dir_prefix_.push_back(L'\\');
     }
     return true;
   }
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
-    out.latencies_ns.reserve(paths_.size());
+    out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep, 4096U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 960ULL + write_bytes_,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
+
+    const uint64_t target_ns =
+        static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
+    const uint64_t max_ops =
+        std::max<uint64_t>(batch_size_, write_bytes_ > 0U ? 8192ULL : 16384ULL);
+    std::wstring path = dir_prefix_;
+    const size_t prefix_len = path.size();
+    path.reserve(prefix_len + 32U);
+    wchar_t suffix[32];
 
     const uint64_t rep_start = ctx.clock.NowTicks();
-    for (size_t i = 0; i < paths_.size(); ++i) {
+    uint64_t ops = 0;
+    while (ops < batch_size_ ||
+           (ops < max_ops && ctx.clock.TicksToNs(ctx.clock.NowTicks() -
+                                                 rep_start) < target_ns)) {
+      const int written_chars =
+          std::swprintf(suffix, sizeof(suffix) / sizeof(suffix[0]),
+                        L"c_%06llu.tmp", static_cast<unsigned long long>(ops));
+      if (written_chars <= 0) {
+        out.ok = false;
+        out.error_message = "Failed to format micro-op filename";
+        return out;
+      }
+      path.resize(prefix_len);
+      path.append(suffix, static_cast<size_t>(written_chars));
+
       const uint64_t op_start = ctx.clock.NowTicks();
-      fstest::core::UniqueHandle h(::CreateFileW(
-          paths_[i].c_str(), GENERIC_WRITE, fstest::core::kShareAll, nullptr,
-          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+      fstest::core::UniqueHandle h(
+          ::CreateFileW(path.c_str(), GENERIC_WRITE, fstest::core::kShareAll,
+                        nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
       if (!h.valid()) {
         out.ok = false;
         out.win32_error = ::GetLastError();
@@ -124,12 +148,13 @@ class CreateCloseWorkload final : public Workload {
       h.reset();
       const uint64_t op_ns =
           ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, i);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
+      ++ops;
     }
 
     out.elapsed_ns = ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start);
-    out.ops = paths_.size();
-    out.bytes = paths_.size() * static_cast<uint64_t>(write_bytes_);
+    out.ops = ops;
+    out.bytes = ops * static_cast<uint64_t>(write_bytes_);
     return out;
   }
 
@@ -141,7 +166,7 @@ class CreateCloseWorkload final : public Workload {
     if (!rep_dir_.empty()) {
       fstest::core::ForceRemoveAll(rep_dir_);
       rep_dir_.clear();
-      paths_.clear();
+      dir_prefix_.clear();
     }
   }
 
@@ -150,7 +175,7 @@ class CreateCloseWorkload final : public Workload {
   uint32_t write_bytes_;
   std::vector<uint8_t> payload_;
   std::wstring rep_dir_;
-  std::vector<std::wstring> paths_;
+  std::wstring dir_prefix_;
 };
 
 class RenameWorkload final : public Workload {
@@ -195,32 +220,41 @@ class RenameWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
-    out.latencies_ns.reserve(batch_size_);
+    out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep, 4096U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 970ULL,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
-    const auto &src_list = phase_a_to_b_ ? names_a_ : names_b_;
-    const auto &dst_list = phase_a_to_b_ ? names_b_ : names_a_;
+    const uint64_t target_ns =
+        static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
     const uint64_t rep_start = ctx.clock.NowTicks();
+    uint64_t ops = 0;
 
-    for (size_t i = 0; i < src_list.size(); ++i) {
-      const uint64_t op_start = ctx.clock.NowTicks();
-      if (::MoveFileExW(src_list[i].c_str(), dst_list[i].c_str(), 0) == FALSE) {
-        out.ok = false;
-        out.win32_error = ::GetLastError();
-        out.error_message = "MoveFileExW failed: " +
-                            fstest::core::FormatWin32Error(out.win32_error);
-        return out;
+    // Run complete batch_size_ passes so phase_a_to_b_ stays valid across reps.
+    while (ops < batch_size_ ||
+           ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start) < target_ns) {
+      const auto &src_list = phase_a_to_b_ ? names_a_ : names_b_;
+      const auto &dst_list = phase_a_to_b_ ? names_b_ : names_a_;
+      for (size_t i = 0; i < src_list.size(); ++i) {
+        const uint64_t op_start = ctx.clock.NowTicks();
+        if (::MoveFileExW(src_list[i].c_str(), dst_list[i].c_str(), 0) ==
+            FALSE) {
+          out.ok = false;
+          out.win32_error = ::GetLastError();
+          out.error_message = "MoveFileExW failed: " +
+                              fstest::core::FormatWin32Error(out.win32_error);
+          return out;
+        }
+        const uint64_t op_ns =
+            ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
+        RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
+        ++ops;
       }
-      const uint64_t op_ns =
-          ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, i);
+      phase_a_to_b_ = !phase_a_to_b_;
     }
 
-    phase_a_to_b_ = !phase_a_to_b_;
     out.elapsed_ns = ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start);
-    out.ops = src_list.size();
+    out.ops = ops;
     return out;
   }
 
@@ -233,7 +267,8 @@ class RenameWorkload final : public Workload {
 
 class DeleteWorkload final : public Workload {
  public:
-  explicit DeleteWorkload(uint32_t batch_size) : batch_size_(batch_size) {}
+  explicit DeleteWorkload(uint32_t batch_size)
+      : batch_size_(batch_size), target_count_(batch_size) {}
 
   std::string Id() const override { return "micro.delete"; }
   std::string Category() const override { return "micro_ops"; }
@@ -244,6 +279,13 @@ class DeleteWorkload final : public Workload {
     return {{"batch_size", batch_size_}};
   }
 
+  bool Setup(const WorkloadRunContext &ctx, std::string *error_out) override {
+    (void)ctx;
+    (void)error_out;
+    target_count_ = batch_size_;
+    return true;
+  }
+
   bool PrepareRepetition(const WorkloadRunContext &ctx, uint32_t rep_index,
                          bool is_warmup, std::string *error_out) override {
     rep_dir_ = FormatRepSubdir(ctx.scratch_dir, L"del", rep_index, is_warmup);
@@ -251,8 +293,8 @@ class DeleteWorkload final : public Workload {
       return false;
     }
     paths_.clear();
-    paths_.reserve(batch_size_);
-    for (uint32_t i = 0; i < batch_size_; ++i) {
+    paths_.reserve(target_count_);
+    for (uint32_t i = 0; i < target_count_; ++i) {
       std::wstring p = FormatBatchFile(rep_dir_, L"d", i);
       fstest::core::UniqueHandle h(
           ::CreateFileW(p.c_str(), GENERIC_WRITE, fstest::core::kShareAll,
@@ -269,10 +311,11 @@ class DeleteWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
-    out.latencies_ns.reserve(paths_.size());
+    out.latencies_ns.reserve(
+        std::min<size_t>(kMaxLatencySamplesPerRep, paths_.size()));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 980ULL,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
     const uint64_t rep_start = ctx.clock.NowTicks();
     for (size_t i = 0; i < paths_.size(); ++i) {
@@ -286,11 +329,22 @@ class DeleteWorkload final : public Workload {
       }
       const uint64_t op_ns =
           ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, i);
+      RecordLatencySample(&out.latencies_ns, op_ns, i, &lat_rng);
     }
 
     out.elapsed_ns = ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start);
     out.ops = paths_.size();
+    if (is_warmup && out.elapsed_ns > 0U) {
+      const double target_ns =
+          static_cast<double>(ctx.config.target_rep_ms) * 1000000.0;
+      const double max_count =
+          static_cast<double>(std::max<uint32_t>(batch_size_, 8192U));
+      const double scaled = std::ceil(static_cast<double>(paths_.size()) *
+                                      (target_ns / out.elapsed_ns) * 1.10);
+      const double clamped =
+          std::clamp(scaled, static_cast<double>(batch_size_), max_count);
+      target_count_ = static_cast<uint32_t>(clamped);
+    }
     return out;
   }
 
@@ -308,6 +362,7 @@ class DeleteWorkload final : public Workload {
 
  private:
   uint32_t batch_size_;
+  uint32_t target_count_;
   std::wstring rep_dir_;
   std::vector<std::wstring> paths_;
 };
@@ -345,13 +400,19 @@ class CreateRenameDeleteWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
-    out.latencies_ns.reserve(batch_size_);
+    out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep, 4096U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 990ULL,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
+    const uint64_t target_ns =
+        static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
+    const size_t n = src_paths_.size();
     const uint64_t rep_start = ctx.clock.NowTicks();
-    for (size_t i = 0; i < src_paths_.size(); ++i) {
+    uint64_t ops = 0;
+    while (ops < n ||
+           ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start) < target_ns) {
+      const size_t i = static_cast<size_t>(ops % n);
       const uint64_t op_start = ctx.clock.NowTicks();
       fstest::core::UniqueHandle h(::CreateFileW(
           src_paths_[i].c_str(), GENERIC_WRITE, fstest::core::kShareAll,
@@ -381,11 +442,12 @@ class CreateRenameDeleteWorkload final : public Workload {
       }
       const uint64_t op_ns =
           ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, i);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
+      ++ops;
     }
 
     out.elapsed_ns = ctx.clock.TicksToNs(ctx.clock.NowTicks() - rep_start);
-    out.ops = src_paths_.size();
+    out.ops = ops;
     return out;
   }
 

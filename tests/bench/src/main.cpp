@@ -38,11 +38,11 @@ void PrintWorkloadSummaryLine(const dokan_bench::WorkloadResult &res) {
 
 bool CheckDriverVerifierGate(const dokan_bench::EnvironmentInfo &env,
                              bool fail_on_verifier) {
-  if (!env.driver_verifier.configured) {
-    return true;
-  }
   for (const std::string &warn : env.driver_verifier.warnings) {
     std::cerr << "[WARN] " << warn << "\n";
+  }
+  if (!env.driver_verifier.IsActiveOrConfigured()) {
+    return true;
   }
   if (fail_on_verifier) {
     std::cerr << "Aborting due to --fail-on-verifier.\n";
@@ -94,6 +94,25 @@ int __cdecl wmain(int argc, wchar_t *argv[]) {
   }
   if (parsed.config.show_help) {
     std::cout << dokan_bench::FormatCliUsage();
+    return 0;
+  }
+
+  if (parsed.config.check_verifier) {
+    const dokan_bench::EnvironmentInfo env =
+        dokan_bench::ProbeEnvironmentInfo();
+    for (const std::string &warn : env.driver_verifier.warnings) {
+      std::cerr << "[WARN] " << warn << "\n";
+    }
+    if (env.driver_verifier.IsActiveOrConfigured()) {
+      return 1;
+    }
+    if (env.driver_verifier.runtime_active.has_value()) {
+      std::cout << "Driver Verifier check: clean (no drivers configured or "
+                   "active).\n";
+    } else {
+      std::cout << "Driver Verifier check: registry clean (live runtime state "
+                   "unavailable).\n";
+    }
     return 0;
   }
 

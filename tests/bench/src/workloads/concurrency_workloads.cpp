@@ -214,14 +214,15 @@ class MtMetaStatWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     const auto &paths = corpus_->Paths();
     const size_t n = paths.size();
+    const uint64_t lat_seed = DeriveSeed(
+        ctx.config.seed, 1010ULL, (is_warmup ? 0ULL : 100000ULL) + rep_index);
     return RunConcurrentWindow(
         ctx, threads_,
         [&](uint32_t tid, uint64_t start_ticks, uint64_t target_ns,
             std::atomic<bool> *abort_flag, ThreadWorkerResult *res) {
+          SplitMix64 lat_rng(DeriveSeed(lat_seed, tid));
           size_t idx = (tid * 31U) % n;
           while (!abort_flag->load(std::memory_order_relaxed)) {
             const uint64_t op_start = ctx.clock.NowTicks();
@@ -237,7 +238,7 @@ class MtMetaStatWorkload final : public Workload {
               abort_flag->store(true, std::memory_order_relaxed);
               return;
             }
-            RecordLatencySample(&res->latencies_ns, op_ns, res->ops);
+            RecordLatencySample(&res->latencies_ns, op_ns, res->ops, &lat_rng);
             ++res->ops;
             idx = (idx + 1U) % n;
             if (res->ops >= 64U &&
@@ -336,6 +337,7 @@ class MtUnbufferedReadWorkload final : public Workload {
         [&](uint32_t tid, uint64_t start_ticks, uint64_t target_ns,
             std::atomic<bool> *abort_flag, ThreadWorkerResult *res) {
           SplitMix64 rng(DeriveSeed(seed_base, tid, block_size_));
+          SplitMix64 lat_rng(DeriveSeed(seed_base, tid + 1024ULL, block_size_));
           HANDLE h = handles_[tid].get();
           uint8_t *buf = buffers_[tid].get();
           while (!abort_flag->load(std::memory_order_relaxed)) {
@@ -362,7 +364,7 @@ class MtUnbufferedReadWorkload final : public Workload {
               abort_flag->store(true, std::memory_order_relaxed);
               return;
             }
-            RecordLatencySample(&res->latencies_ns, op_ns, res->ops);
+            RecordLatencySample(&res->latencies_ns, op_ns, res->ops, &lat_rng);
             ++res->ops;
             res->bytes += xfer;
             if (res->ops >= 4U &&
@@ -431,17 +433,32 @@ class MtCreateDeleteDisjointWorkload final : public Workload {
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
     const uint32_t rep_salt = (is_warmup ? 10000U : 20000U) + rep_index;
+    const uint64_t lat_seed = DeriveSeed(
+        ctx.config.seed, 1020ULL, (is_warmup ? 0ULL : 100000ULL) + rep_index);
     return RunConcurrentWindow(
         ctx, threads_,
         [&](uint32_t tid, uint64_t start_ticks, uint64_t target_ns,
             std::atomic<bool> *abort_flag, ThreadWorkerResult *res) {
-          wchar_t name[64];
+          SplitMix64 lat_rng(DeriveSeed(lat_seed, tid));
+          std::wstring p = thread_dirs_[tid];
+          if (!p.empty() && p.back() != L'\\') {
+            p.push_back(L'\\');
+          }
+          const size_t prefix_len = p.size();
+          p.reserve(prefix_len + 48U);
+          wchar_t name[48];
           while (!abort_flag->load(std::memory_order_relaxed)) {
-            std::swprintf(name, sizeof(name) / sizeof(name[0]),
-                          L"f_%u_%llu.tmp", rep_salt,
-                          static_cast<unsigned long long>(res->ops));
-            const std::wstring p =
-                fstest::core::JoinPath(thread_dirs_[tid], name);
+            const int written = std::swprintf(
+                name, sizeof(name) / sizeof(name[0]), L"f_%u_%llu.tmp",
+                rep_salt, static_cast<unsigned long long>(res->ops));
+            if (written <= 0) {
+              res->ok = false;
+              res->error_message = "Failed to format concurrent filename";
+              abort_flag->store(true, std::memory_order_relaxed);
+              return;
+            }
+            p.resize(prefix_len);
+            p.append(name, static_cast<size_t>(written));
             const uint64_t op_start = ctx.clock.NowTicks();
             fstest::core::UniqueHandle h(::CreateFileW(
                 p.c_str(), GENERIC_WRITE, fstest::core::kShareAll, nullptr,
@@ -467,7 +484,7 @@ class MtCreateDeleteDisjointWorkload final : public Workload {
             }
             const uint64_t op_ns =
                 ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-            RecordLatencySample(&res->latencies_ns, op_ns, res->ops);
+            RecordLatencySample(&res->latencies_ns, op_ns, res->ops, &lat_rng);
             ++res->ops;
             if (res->ops >= 16U &&
                 ctx.clock.TicksToNs(ctx.clock.NowTicks() - start_ticks) >=
@@ -520,14 +537,14 @@ class MtDirEnumSharedWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     const std::wstring dir_path = dir_corpus_->Path();
+    const uint64_t lat_seed = DeriveSeed(
+        ctx.config.seed, 1030ULL, (is_warmup ? 0ULL : 100000ULL) + rep_index);
     return RunConcurrentWindow(
         ctx, threads_,
         [&](uint32_t tid, uint64_t start_ticks, uint64_t target_ns,
             std::atomic<bool> *abort_flag, ThreadWorkerResult *res) {
-          (void)tid;
+          SplitMix64 lat_rng(DeriveSeed(lat_seed, tid));
           std::vector<uint64_t> buf(8192U, 0U);
           auto *raw = reinterpret_cast<uint8_t *>(buf.data());
           const ULONG buf_len =
@@ -540,7 +557,7 @@ class MtDirEnumSharedWorkload final : public Workload {
             }
             const uint64_t op_ns =
                 ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-            RecordLatencySample(&res->latencies_ns, op_ns, res->ops);
+            RecordLatencySample(&res->latencies_ns, op_ns, res->ops, &lat_rng);
             ++res->ops;
             if (res->ops >= 2U &&
                 ctx.clock.TicksToNs(ctx.clock.NowTicks() - start_ticks) >=
@@ -626,11 +643,7 @@ void RegisterConcurrencyWorkloads(const BenchConfig &config,
                                   std::vector<std::unique_ptr<Workload>> *out) {
   auto meta_corpus =
       std::make_shared<SharedMtMetaCorpus>(config.meta_corpus_size);
-  constexpr uint64_t kAlignBytes = 4ULL * 1024ULL * 1024ULL;
-  const uint64_t raw_io_bytes =
-      static_cast<uint64_t>(config.io_file_mb) * 1024ULL * 1024ULL;
-  const uint64_t io_bytes =
-      ((raw_io_bytes + kAlignBytes - 1ULL) / kAlignBytes) * kAlignBytes;
+  const uint64_t io_bytes = AlignIoFileSizeBytes(config.io_file_mb);
   auto read_file = std::make_shared<SharedIncompressibleFile>(
       io_bytes, DeriveSeed(config.seed, 70), L"mti", L"mt_read.bin");
   const uint32_t dir_entries =

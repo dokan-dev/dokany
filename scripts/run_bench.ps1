@@ -39,6 +39,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_-]+$')]
     [string]$ExtraTargetLabel = 'extra',
     [string]$Filter = '',
+    [int]$Rounds = 0,
     [int]$Reps = 0,
     [int]$WarmupReps = -1,
     [int]$TargetRepMs = 0,
@@ -59,50 +60,32 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path -Path $PSScriptRoot -ChildPath 'cmake_test_helper.ps1')
 . (Join-Path -Path $PSScriptRoot -ChildPath 'fstest_common.ps1')
 
-function Test-DriverVerifierHygiene {
+function Test-DriverVerifierRegistryHygiene {
     [CmdletBinding()]
     param([switch]$AllowVerifier)
 
-    $regDrivers = @()
+    $findings = @()
     $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
     try {
         $props = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
         if ($props -and -not [string]::IsNullOrWhiteSpace([string]$props.VerifyDrivers)) {
             $regDrivers = @(([string]$props.VerifyDrivers).Trim() -split '\s+' | Where-Object { $_ })
+            if ($regDrivers.Count -gt 0) {
+                $findings += "VerifyDrivers=$($regDrivers -join ', ')"
+            }
+        }
+        if ($props -and ($props.VerifierSettingState -is [byte[]]) -and
+            (@($props.VerifierSettingState | Where-Object { $_ -ne 0 }).Count -gt 0)) {
+            $findings += 'VerifierSettingState has non-zero bits'
         }
     } catch {
         Write-Verbose "Registry Driver Verifier probe skipped: $($_.Exception.Message)"
     }
 
-    $runtimeDrivers = @()
-    $verifierCmd = Get-Command verifier.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($verifierCmd) {
-        $prevPref = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $out = @(& $verifierCmd.Source /query 2>&1)
-            foreach ($line in $out) {
-                $text = [string]$line
-                if ($text -match '^\s*MODULE:\s+(\S+)') {
-                    $runtimeDrivers += $Matches[1]
-                } elseif ($text -match '^\s*Name:\s+([^,\s]+)') {
-                    $runtimeDrivers += $Matches[1]
-                }
-            }
-            $global:LASTEXITCODE = 0
-        } finally {
-            $ErrorActionPreference = $prevPref
-        }
-    }
-
-    $allDrivers = @($regDrivers + $runtimeDrivers | Select-Object -Unique)
-    if ($allDrivers.Count -eq 0) {
-        Write-Output 'Driver Verifier check: clean (no drivers configured or active).' | Out-Host
+    if ($findings.Count -eq 0) {
         return
     }
-
-    $driverList = $allDrivers -join ', '
-    $msg = "Driver Verifier is configured or active for: $driverList. " +
+    $msg = "Driver Verifier is configured in registry ($($findings -join '; ')). " +
         'SpecialPool and IRQL checks severely distort benchmark timing. ' +
         "Run 'verifier /reset' in an elevated prompt and reboot before benchmarking, " +
         'or pass -AllowDriverVerifier to override.'
@@ -110,6 +93,100 @@ function Test-DriverVerifierHygiene {
         throw $msg
     }
     Write-Warning $msg
+}
+
+function Test-DriverVerifierBinaryHygiene {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$BenchExePath,
+        [switch]$AllowVerifier
+    )
+
+    $global:LASTEXITCODE = 0
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& $BenchExePath --check-verifier 2>&1 | ForEach-Object { "$_" })
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+
+    $text = ($output -join [Environment]::NewLine).Trim()
+    if ($rc -eq 0) {
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            Write-Output $text | Out-Host
+        }
+        return
+    }
+    if ($rc -eq 1) {
+        $msg = if (-not [string]::IsNullOrWhiteSpace($text)) { $text } else { 'Driver Verifier is configured or active.' }
+        $msg += ' Pass -AllowDriverVerifier to override.'
+        if (-not $AllowVerifier) {
+            throw $msg
+        }
+        Write-Warning $msg
+        return
+    }
+    throw "dokan_bench.exe --check-verifier failed unexpectedly with exit code ${rc}: $text"
+}
+
+function Resolve-BenchRoundCount {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [int]$RequestedRounds,
+        [Parameter(Mandatory = $true)][string[]]$TargetList,
+        [bool]$HasMemfsExtra = $false,
+        [bool]$HasMirrorExtra = $false
+    )
+
+    if ($RequestedRounds -lt 0) {
+        throw "Invalid -Rounds value '$RequestedRounds' (expected 0 for auto, or a positive integer)."
+    }
+    if ($RequestedRounds -gt 0) {
+        return $RequestedRounds
+    }
+    $uniqueTargets = @($TargetList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $effectiveCount = $uniqueTargets.Count
+    if ($HasMemfsExtra -and ($uniqueTargets -contains 'dokan3_memfs')) {
+        $effectiveCount++
+    }
+    if ($HasMirrorExtra -and ($uniqueTargets -contains 'dokan3_mirror')) {
+        $effectiveCount++
+    }
+    if ($effectiveCount -ge 2) {
+        return 6
+    }
+    return 1
+}
+
+function Get-BenchRoundTargetOrder {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string[]]$TargetList,
+        [Parameter(Mandatory = $true)][int]$RoundIndex
+    )
+
+    # Group v2/v3 siblings adjacently and reverse on even rounds (A/B then B/A).
+    $canonical = @('ntfs', 'dokan2_memfs', 'dokan3_memfs', 'dokan2_mirror', 'dokan3_mirror')
+    $ordered = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $canonical) {
+        if ($TargetList -contains $name) {
+            $ordered.Add($name)
+        }
+    }
+    foreach ($name in $TargetList) {
+        if (-not [string]::IsNullOrWhiteSpace($name) -and ($ordered -notcontains $name)) {
+            $ordered.Add($name)
+        }
+    }
+    $arr = [string[]]$ordered.ToArray()
+    if (($RoundIndex % 2) -eq 0) {
+        [Array]::Reverse($arr)
+    }
+    return $arr
 }
 
 function Resolve-BenchExecutable {
@@ -591,7 +668,8 @@ function Get-BenchArgumentList {
         [Parameter(Mandatory = $true)][string]$JsonOutPath,
         [AllowEmptyString()][string]$DokanVersion = '',
         [string[]]$MountOptions = @(),
-        [int]$TargetPid = 0
+        [int]$TargetPid = 0,
+        [int]$EffectiveReps = 0
     )
 
     $benchArgs = New-Object System.Collections.Generic.List[string]
@@ -609,7 +687,7 @@ function Get-BenchArgumentList {
         @{ Flag = '--dokan-version'; Value = $DokanVersion; Include = (-not [string]::IsNullOrWhiteSpace($DokanVersion)) },
         @{ Flag = '--target-pid';    Value = $TargetPid;    Include = ($TargetPid -gt 0) },
         @{ Flag = '--filter';        Value = $Filter;       Include = (-not [string]::IsNullOrWhiteSpace($Filter)) },
-        @{ Flag = '--reps';          Value = $Reps;         Include = ($Reps -gt 0) },
+        @{ Flag = '--reps';          Value = $EffectiveReps; Include = ($EffectiveReps -gt 0) },
         @{ Flag = '--warmup-reps';   Value = $WarmupReps;   Include = ($WarmupReps -ge 0) },
         @{ Flag = '--target-rep-ms'; Value = $TargetRepMs;  Include = ($TargetRepMs -gt 0) },
         @{ Flag = '--io-file-mb';    Value = $IoFileMb;     Include = ($IoFileMb -gt 0) },
@@ -650,7 +728,8 @@ function Invoke-BenchRun {
         -JsonOutPath $JsonOutPath `
         -DokanVersion $DokanVersion `
         -MountOptions $MountOptions `
-        -TargetPid $TargetPid
+        -TargetPid $TargetPid `
+        -EffectiveReps $script:EffectiveReps
 
     Write-Output "=== Running benchmark target: $Label (root=$RootPath) ===" | Out-Host
     $global:LASTEXITCODE = 0
@@ -786,8 +865,202 @@ function Test-HasComparableBenchPair {
     return $false
 }
 
+function Invoke-TargetQuiesce {
+    [CmdletBinding()]
+    param()
+
+    if ($script:CompletedTargetRuns -gt 0 -and $QuiesceSeconds -gt 0) {
+        Start-Sleep -Seconds $QuiesceSeconds
+    }
+    $script:CompletedTargetRuns++
+}
+
+function Invoke-Dokan3VariantPair {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$BaseSpec,
+        [AllowNull()][hashtable]$ExtraSpec,
+        [bool]$ExtraFirst
+    )
+
+    $specs = if ($null -eq $ExtraSpec) {
+        @($BaseSpec)
+    } elseif ($ExtraFirst) {
+        @($ExtraSpec, $BaseSpec)
+    } else {
+        @($BaseSpec, $ExtraSpec)
+    }
+    $labels = New-Object System.Collections.Generic.List[string]
+    foreach ($spec in $specs) {
+        Invoke-TargetQuiesce
+        Invoke-MountedTarget @spec
+        $labels.Add($spec.Label)
+    }
+    return [string[]]$labels.ToArray()
+}
+
+function Get-MirrorMountArgList {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$BackingDir,
+        [Parameter(Mandatory = $true)][string]$DriveLetterNorm
+    )
+
+    $argsList = @('/r', $BackingDir, '/l', $DriveLetterNorm, '/a', '4096', '/k', '512')
+    if ($MirrorImpersonate) {
+        $argsList += '/p'
+    }
+    return [string[]]$argsList
+}
+
+function Invoke-NtfsTarget {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$BenchExePath,
+        [Parameter(Mandatory = $true)][string]$SafeScratch,
+        [Parameter(Mandatory = $true)][string]$RoundOutDir
+    )
+
+    Invoke-TargetQuiesce
+    $ntfsDir = Join-Path $SafeScratch 'ntfs'
+    if (Test-Path -LiteralPath $ntfsDir) {
+        Remove-DokanTreeNoFollow -Path $ntfsDir
+    }
+    New-Item -ItemType Directory -Force -Path $ntfsDir | Out-Null
+    try {
+        Invoke-BenchRun `
+            -BenchExePath $BenchExePath `
+            -RootPath $ntfsDir `
+            -Label 'ntfs' `
+            -FsImpl 'ntfs' `
+            -JsonOutPath (Join-Path $RoundOutDir 'ntfs.json')
+    } finally {
+        if (Test-Path -LiteralPath $ntfsDir) {
+            Remove-DokanTreeNoFollow -Path $ntfsDir
+        }
+    }
+    return [string[]]@('ntfs')
+}
+
+function Invoke-SingleSuiteTarget {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Target,
+        [Parameter(Mandatory = $true)][string]$RoundOutDir,
+        [bool]$ExtraFirst,
+        [Parameter(Mandatory = $true)][string]$BenchExePath,
+        [Parameter(Mandatory = $true)][string]$SafeScratch,
+        [Parameter(Mandatory = $true)][string]$DriveLetterNorm,
+        [AllowNull()][hashtable]$V2Info,
+        [AllowNull()][hashtable]$V3Info
+    )
+
+    switch ($Target) {
+        'ntfs' {
+            return (Invoke-NtfsTarget -BenchExePath $BenchExePath -SafeScratch $SafeScratch -RoundOutDir $RoundOutDir)
+        }
+        'dokan2_memfs' {
+            Invoke-TargetQuiesce
+            Invoke-MountedTarget `
+                -BenchExePath $BenchExePath `
+                -SampleExe $V2Info.MemfsExe `
+                -DokanCtlPath $V2Info.DokanCtl `
+                -MountArgs @('/l', $DriveLetterNorm) `
+                -DriveLetter $DriveLetterNorm `
+                -Label 'dokan2_memfs' `
+                -FsImpl 'memfs' `
+                -DokanVersion $V2Info.Version `
+                -JsonOutPath (Join-Path $RoundOutDir 'dokan2_memfs.json')
+            return [string[]]@('dokan2_memfs')
+        }
+        'dokan2_mirror' {
+            Invoke-TargetQuiesce
+            $backing = Join-Path $SafeScratch 'mirror_v2'
+            $mArgs = Get-MirrorMountArgList -BackingDir $backing -DriveLetterNorm $DriveLetterNorm
+            Invoke-MountedTarget `
+                -BenchExePath $BenchExePath `
+                -SampleExe $V2Info.MirrorExe `
+                -DokanCtlPath $V2Info.DokanCtl `
+                -MountArgs $mArgs `
+                -DriveLetter $DriveLetterNorm `
+                -Label 'dokan2_mirror' `
+                -FsImpl 'mirror' `
+                -DokanVersion $V2Info.Version `
+                -JsonOutPath (Join-Path $RoundOutDir 'dokan2_mirror.json') `
+                -BackingDir $backing
+            return [string[]]@('dokan2_mirror')
+        }
+        'dokan3_memfs' {
+            # Pass /b by default for apples-to-apples parity with Dokan 2.3.1's
+            # hardcoded DOKAN_OPTION_CASE_SENSITIVE in memfs.
+            $mArgs = @('/l', $DriveLetterNorm)
+            if (-not $MemfsCaseInsensitive) { $mArgs += '/b' }
+            $baseSpec = @{
+                BenchExePath = $BenchExePath; SampleExe = $V3Info.MemfsExe
+                DokanCtlPath = $V3Info.DokanCtl; MountArgs = $mArgs
+                DriveLetter = $DriveLetterNorm; Label = 'dokan3_memfs'
+                FsImpl = 'memfs'; DokanVersion = $V3Info.Version
+                JsonOutPath = (Join-Path $RoundOutDir 'dokan3_memfs.json')
+            }
+            $extraSpec = $null
+            if ($Dokan3MemfsExtraArgs -and $Dokan3MemfsExtraArgs.Count -gt 0) {
+                $extraLabel = "dokan3_memfs_$ExtraTargetLabel"
+                $extraSpec = @{
+                    BenchExePath = $BenchExePath; SampleExe = $V3Info.MemfsExe
+                    DokanCtlPath = $V3Info.DokanCtl; MountArgs = ($mArgs + $Dokan3MemfsExtraArgs)
+                    DriveLetter = $DriveLetterNorm; Label = $extraLabel
+                    FsImpl = 'memfs'; DokanVersion = $V3Info.Version
+                    JsonOutPath = (Join-Path $RoundOutDir "$extraLabel.json")
+                }
+            }
+            return (Invoke-Dokan3VariantPair -BaseSpec $baseSpec -ExtraSpec $extraSpec -ExtraFirst $ExtraFirst)
+        }
+        'dokan3_mirror' {
+            $backing = Join-Path $SafeScratch 'mirror_v3'
+            $mArgs = Get-MirrorMountArgList -BackingDir $backing -DriveLetterNorm $DriveLetterNorm
+            $baseSpec = @{
+                BenchExePath = $BenchExePath; SampleExe = $V3Info.MirrorExe
+                DokanCtlPath = $V3Info.DokanCtl; MountArgs = $mArgs
+                DriveLetter = $DriveLetterNorm; Label = 'dokan3_mirror'
+                FsImpl = 'mirror'; DokanVersion = $V3Info.Version
+                JsonOutPath = (Join-Path $RoundOutDir 'dokan3_mirror.json')
+                BackingDir = $backing
+            }
+            $extraSpec = $null
+            if ($Dokan3MirrorExtraArgs -and $Dokan3MirrorExtraArgs.Count -gt 0) {
+                $extraLabel = "dokan3_mirror_$ExtraTargetLabel"
+                $extraBack = Join-Path $SafeScratch "mirror_v3_$ExtraTargetLabel"
+                $extraArgs = Get-MirrorMountArgList -BackingDir $extraBack -DriveLetterNorm $DriveLetterNorm
+                $extraSpec = @{
+                    BenchExePath = $BenchExePath; SampleExe = $V3Info.MirrorExe
+                    DokanCtlPath = $V3Info.DokanCtl; MountArgs = ($extraArgs + $Dokan3MirrorExtraArgs)
+                    DriveLetter = $DriveLetterNorm; Label = $extraLabel
+                    FsImpl = 'mirror'; DokanVersion = $V3Info.Version
+                    JsonOutPath = (Join-Path $RoundOutDir "$extraLabel.json")
+                    BackingDir = $extraBack
+                }
+            }
+            return (Invoke-Dokan3VariantPair -BaseSpec $baseSpec -ExtraSpec $extraSpec -ExtraFirst $ExtraFirst)
+        }
+    }
+    return [string[]]@()
+}
+
 # --- Main Execution ---
-Test-DriverVerifierHygiene -AllowVerifier:$AllowDriverVerifier
+$hasMemfsExtra = ($null -ne $Dokan3MemfsExtraArgs -and $Dokan3MemfsExtraArgs.Count -gt 0)
+$hasMirrorExtra = ($null -ne $Dokan3MirrorExtraArgs -and $Dokan3MirrorExtraArgs.Count -gt 0)
+$effectiveRounds = Resolve-BenchRoundCount `
+    -RequestedRounds $Rounds `
+    -TargetList $Targets `
+    -HasMemfsExtra $hasMemfsExtra `
+    -HasMirrorExtra $hasMirrorExtra
+$script:EffectiveReps = if ($Reps -gt 0) { $Reps } elseif ($effectiveRounds -gt 1) { 1 } else { 0 }
+
+Test-DriverVerifierRegistryHygiene -AllowVerifier:$AllowDriverVerifier
 
 $driveLetterNorm = Resolve-DokanDriveLetter -DriveLetter $DriveLetter
 $safeScratch = Resolve-DokanNonRootDirectoryPath -Path $ScratchDir -ParameterName 'ScratchDir'
@@ -818,12 +1091,14 @@ if ($AddDefenderExclusions) {
 
 $benchExePath = Resolve-BenchExecutable -RepoRoot $repoRoot -ExplicitPath $BenchExe -CacheDirectory $resolvedCacheDir -NoBuildFlag:$NoBuild
 Write-Output "Using dokan_bench.exe: $benchExePath"
+Test-DriverVerifierBinaryHygiene -BenchExePath $benchExePath -AllowVerifier:$AllowDriverVerifier
 
 $needV2 = @($Targets | Where-Object { $_ -like 'dokan2_*' }).Count -gt 0
 $needV3 = @($Targets | Where-Object { $_ -like 'dokan3_*' }).Count -gt 0
 $v2Info = $null
 $v3Info = $null
 $script:TargetsWithWorkloadErrors = New-Object System.Collections.Generic.List[string]
+$script:CompletedTargetRuns = 0
 
 if ($needV2) {
     $v2Info = Resolve-Dokan2Binaries -RepoRoot $repoRoot -ExplicitDir $Dokan2Dir -CacheDirectory $resolvedCacheDir -AllowInstall:$EnsureDokan2
@@ -836,141 +1111,67 @@ if ($needV3) {
     Write-Output "Using Dokan 3.x ($($v3Info.Version)): $($v3Info.RootDir)"
 }
 
-$completedCount = 0
-foreach ($target in $Targets) {
-    if ($completedCount -gt 0 -and $QuiesceSeconds -gt 0) {
-        Start-Sleep -Seconds $QuiesceSeconds
-    }
-
-    switch ($target) {
-        'ntfs' {
-            $ntfsDir = Join-Path $safeScratch 'ntfs'
-            if (Test-Path -LiteralPath $ntfsDir) {
-                Remove-DokanTreeNoFollow -Path $ntfsDir
-            }
-            New-Item -ItemType Directory -Force -Path $ntfsDir | Out-Null
-            try {
-                Invoke-BenchRun `
-                    -BenchExePath $benchExePath `
-                    -RootPath $ntfsDir `
-                    -Label 'ntfs' `
-                    -FsImpl 'ntfs' `
-                    -JsonOutPath (Join-Path $safeOutput 'ntfs.json')
-            } finally {
-                if (Test-Path -LiteralPath $ntfsDir) {
-                    Remove-DokanTreeNoFollow -Path $ntfsDir
-                }
-            }
-        }
-        'dokan2_memfs' {
-            Invoke-MountedTarget `
+if ($effectiveRounds -gt 1) {
+    Write-Output "Running $effectiveRounds interleaved A/B/B/A outer mount rounds (reps per round: $($script:EffectiveReps))."
+    $manifestRounds = @()
+    $roundsRoot = Join-Path $safeOutput 'rounds'
+    New-Item -ItemType Directory -Force -Path $roundsRoot | Out-Null
+    for ($roundIdx = 1; $roundIdx -le $effectiveRounds; $roundIdx++) {
+        $roundName = 'round_{0:D2}' -f $roundIdx
+        $roundDir = Join-Path $roundsRoot $roundName
+        New-Item -ItemType Directory -Force -Path $roundDir | Out-Null
+        $roundTargets = @(Get-BenchRoundTargetOrder -TargetList $Targets -RoundIndex $roundIdx)
+        $extraFirst = (($roundIdx % 2) -eq 0)
+        Write-Output "=== Round $roundIdx/$effectiveRounds ($roundName): $($roundTargets -join ', ') ==="
+        $executed = @()
+        foreach ($target in $roundTargets) {
+            $executed += @(Invoke-SingleSuiteTarget `
+                -Target $target `
+                -RoundOutDir $roundDir `
+                -ExtraFirst $extraFirst `
                 -BenchExePath $benchExePath `
-                -SampleExe $v2Info.MemfsExe `
-                -DokanCtlPath $v2Info.DokanCtl `
-                -MountArgs @('/l', $driveLetterNorm) `
-                -DriveLetter $driveLetterNorm `
-                -Label 'dokan2_memfs' `
-                -FsImpl 'memfs' `
-                -DokanVersion $v2Info.Version `
-                -JsonOutPath (Join-Path $safeOutput 'dokan2_memfs.json')
+                -SafeScratch $safeScratch `
+                -DriveLetterNorm $driveLetterNorm `
+                -V2Info $v2Info `
+                -V3Info $v3Info)
         }
-        'dokan2_mirror' {
-            $backing = Join-Path $safeScratch 'mirror_v2'
-            $mArgs = @('/r', $backing, '/l', $driveLetterNorm, '/a', '4096', '/k', '512')
-            if ($MirrorImpersonate) {
-                $mArgs += '/p'
-            }
-            Invoke-MountedTarget `
-                -BenchExePath $benchExePath `
-                -SampleExe $v2Info.MirrorExe `
-                -DokanCtlPath $v2Info.DokanCtl `
-                -MountArgs $mArgs `
-                -DriveLetter $driveLetterNorm `
-                -Label 'dokan2_mirror' `
-                -FsImpl 'mirror' `
-                -DokanVersion $v2Info.Version `
-                -JsonOutPath (Join-Path $safeOutput 'dokan2_mirror.json') `
-                -BackingDir $backing
-        }
-        'dokan3_memfs' {
-            # Pass /b by default for apples-to-apples parity with Dokan 2.3.1's
-            # hardcoded DOKAN_OPTION_CASE_SENSITIVE in memfs.
-            $mArgs = @('/l', $driveLetterNorm)
-            if (-not $MemfsCaseInsensitive) {
-                $mArgs += '/b'
-            }
-            Invoke-MountedTarget `
-                -BenchExePath $benchExePath `
-                -SampleExe $v3Info.MemfsExe `
-                -DokanCtlPath $v3Info.DokanCtl `
-                -MountArgs $mArgs `
-                -DriveLetter $driveLetterNorm `
-                -Label 'dokan3_memfs' `
-                -FsImpl 'memfs' `
-                -DokanVersion $v3Info.Version `
-                -JsonOutPath (Join-Path $safeOutput 'dokan3_memfs.json')
-
-            if ($Dokan3MemfsExtraArgs -and $Dokan3MemfsExtraArgs.Count -gt 0) {
-                if ($QuiesceSeconds -gt 0) { Start-Sleep -Seconds $QuiesceSeconds }
-                $extraLabel = "dokan3_memfs_$ExtraTargetLabel"
-                Invoke-MountedTarget `
-                    -BenchExePath $benchExePath `
-                    -SampleExe $v3Info.MemfsExe `
-                    -DokanCtlPath $v3Info.DokanCtl `
-                    -MountArgs ($mArgs + $Dokan3MemfsExtraArgs) `
-                    -DriveLetter $driveLetterNorm `
-                    -Label $extraLabel `
-                    -FsImpl 'memfs' `
-                    -DokanVersion $v3Info.Version `
-                    -JsonOutPath (Join-Path $safeOutput "$extraLabel.json")
-            }
-        }
-        'dokan3_mirror' {
-            $backing = Join-Path $safeScratch 'mirror_v3'
-            $mArgs = @('/r', $backing, '/l', $driveLetterNorm, '/a', '4096', '/k', '512')
-            if ($MirrorImpersonate) {
-                $mArgs += '/p'
-            }
-            Invoke-MountedTarget `
-                -BenchExePath $benchExePath `
-                -SampleExe $v3Info.MirrorExe `
-                -DokanCtlPath $v3Info.DokanCtl `
-                -MountArgs $mArgs `
-                -DriveLetter $driveLetterNorm `
-                -Label 'dokan3_mirror' `
-                -FsImpl 'mirror' `
-                -DokanVersion $v3Info.Version `
-                -JsonOutPath (Join-Path $safeOutput 'dokan3_mirror.json') `
-                -BackingDir $backing
-
-            if ($Dokan3MirrorExtraArgs -and $Dokan3MirrorExtraArgs.Count -gt 0) {
-                if ($QuiesceSeconds -gt 0) { Start-Sleep -Seconds $QuiesceSeconds }
-                $extraLabel = "dokan3_mirror_$ExtraTargetLabel"
-                $extraBack = Join-Path $safeScratch "mirror_v3_$ExtraTargetLabel"
-                $extraArgs = @('/r', $extraBack, '/l', $driveLetterNorm, '/a', '4096', '/k', '512')
-                if ($MirrorImpersonate) {
-                    $extraArgs += '/p'
-                }
-                Invoke-MountedTarget `
-                    -BenchExePath $benchExePath `
-                    -SampleExe $v3Info.MirrorExe `
-                    -DokanCtlPath $v3Info.DokanCtl `
-                    -MountArgs ($extraArgs + $Dokan3MirrorExtraArgs) `
-                    -DriveLetter $driveLetterNorm `
-                    -Label $extraLabel `
-                    -FsImpl 'mirror' `
-                    -DokanVersion $v3Info.Version `
-                    -JsonOutPath (Join-Path $safeOutput "$extraLabel.json") `
-                    -BackingDir $extraBack
-            }
+        $manifestRounds += @{
+            round   = $roundIdx
+            dir     = $roundName
+            targets = $executed
         }
     }
-    $completedCount++
+    $manifestJson = (@{
+        schema_version = 1
+        rounds         = $effectiveRounds
+        reps_per_round = $script:EffectiveReps
+        order          = $manifestRounds
+    } | ConvertTo-Json -Depth 6) + "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $roundsRoot 'manifest.json'), $manifestJson, $utf8NoBom)
+} else {
+    foreach ($target in $Targets) {
+        Invoke-SingleSuiteTarget `
+            -Target $target `
+            -RoundOutDir $safeOutput `
+            -ExtraFirst $false `
+            -BenchExePath $benchExePath `
+            -SafeScratch $safeScratch `
+            -DriveLetterNorm $driveLetterNorm `
+            -V2Info $v2Info `
+            -V3Info $v3Info | Out-Null
+    }
 }
 
 if (-not $SkipReport) {
-    $reportFiles = @(Get-ChildItem -LiteralPath $safeOutput -Filter '*.json' -File |
-        Where-Object { $_.Name -ne 'comparison.json' -and -not $_.Name.StartsWith('.') })
+    $reportFiles = if ($effectiveRounds -gt 1) {
+        @(Get-ChildItem -LiteralPath (Join-Path $safeOutput 'rounds') -Directory -Filter 'round_*' |
+            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter '*.json' -File } |
+            Where-Object { $_.Name -ne 'comparison.json' -and -not $_.Name.StartsWith('.') })
+    } else {
+        @(Get-ChildItem -LiteralPath $safeOutput -Filter '*.json' -File |
+            Where-Object { $_.Name -ne 'comparison.json' -and -not $_.Name.StartsWith('.') })
+    }
     $reportStems = @($reportFiles | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) })
     if (-not (Test-HasComparableBenchPair -Stems $reportStems)) {
         $pairMsg = "No comparable benchmark pair found in '$safeOutput' (reports: $($reportStems -join ', '))."
@@ -1014,7 +1215,7 @@ if (-not $SkipReport) {
                 throw "compare_bench.py detected regression(s) or workload error(s) (exit 1; inspect $mdPath)."
             }
             if ($cmpExit -eq 2) {
-                throw "compare_bench.py exited 2 (underpowered run or invalid schema/CLI arguments; inspect $mdPath)."
+                throw "compare_bench.py exited 2 (underpowered run, gated parameter mismatch, empty overlapping workloads, or invalid schema/CLI arguments; inspect $mdPath)."
             }
             if ($cmpExit -ne 0) {
                 throw "compare_bench.py failed with exit code $cmpExit (inspect $mdPath)."
@@ -1024,7 +1225,8 @@ if (-not $SkipReport) {
 }
 
 if ($script:TargetsWithWorkloadErrors.Count -gt 0) {
-    throw "Benchmark suite completed with workload errors in target(s): $($script:TargetsWithWorkloadErrors -join ', '). Artifacts saved under: $safeOutput"
+    $errTargets = @($script:TargetsWithWorkloadErrors | Select-Object -Unique) -join ', '
+    throw "Benchmark suite completed with workload errors in target(s): $errTargets. Artifacts saved under: $safeOutput"
 }
 
 Write-Output "Benchmark suite completed. Artifacts saved under: $safeOutput"

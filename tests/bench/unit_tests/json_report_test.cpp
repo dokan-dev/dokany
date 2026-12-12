@@ -26,6 +26,7 @@ BenchReport MakeSampleReport(bool with_process_metrics) {
   report.config.profile = BenchProfile::kQuick;
   report.config.measured_reps = 5;
   report.config.warmup_reps = 1;
+  report.config.io_file_mb = 5;  // Must serialize rounded up to 8 MiB.
   report.config.seed = kDefaultBenchSeed;
   if (with_process_metrics) {
     report.config.dokan_version = "3.0.0.1000";
@@ -46,6 +47,9 @@ BenchReport MakeSampleReport(bool with_process_metrics) {
   report.environment.driver_verifier.configured = true;
   report.environment.driver_verifier.verify_drivers = {"dokan3.sys"};
   report.environment.driver_verifier.verify_level_hex = "0x020209bb";
+  report.environment.driver_verifier.runtime_active = false;
+  report.environment.driver_verifier.runtime_driver_count = 0U;
+  report.environment.driver_verifier.runtime_level_hex = "0x00000000";
   report.environment.driver_verifier.warnings = {"Verifier active"};
 
   WorkloadResult w{};
@@ -71,11 +75,23 @@ BenchReport MakeSampleReport(bool with_process_metrics) {
   rep.mb_per_sec = 500.0;
   rep.latency_ns = {1500000.0, 1900000.0, 2200000.0,
                     2400000.0, 2500000.0, 1910000.0};
+  rep.client_process.cpu_total_ms = 5.0;
+  rep.client_process.cpu_cycles_delta = 500000U;
+  rep.client_process.cpu_cycles_per_op = 10000.0;
+  const std::array<ClientCpuSample, 1> client_arr = {rep.client_process};
+  w.client_process = AggregateClientCpuSamples(client_arr);
   if (with_process_metrics) {
     ProcessMetricsSample ps{};
     ps.cpu_total_ms = 25.0;
+    ps.cpu_cycles_delta = 1000000U;
+    ps.cpu_cycles_per_op = 20000.0;
     ps.rss_peak_bytes = 64ULL * 1024ULL * 1024ULL;
+    ps.io_read_ops_delta = 50;
+    ps.io_read_ops_per_op = 1.0;
+    ps.io_read_bytes_delta = 52428800;
+    ps.io_read_bytes_per_op = 1048576.0;
     ps.io_other_ops_delta = 50;
+    ps.io_other_ops_per_op = 1.0;
     rep.fs_process = ps;
     const std::array<ProcessMetricsSample, 1> proc_arr = {ps};
     w.fs_process = AggregateProcessSamples(proc_arr);
@@ -100,6 +116,18 @@ TEST(JsonReportTest, SchemaVersionOneFieldsAndNullHandling) {
                   .is_null());
   EXPECT_EQ(ntfs_j.at("config").at("seed").get<std::string>(),
             "0x444f4b414e330001");
+  EXPECT_EQ(ntfs_j.at("config").at("io_file_bytes").get<uint64_t>(),
+            8ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(ntfs_j.at("benchmarks")[0]
+                .at("summary")
+                .at("client_process")
+                .at("cpu_cycles_per_op_median")
+                .get<double>(),
+            10000.0);
+  EXPECT_FALSE(ntfs_j.at("environment")
+                   .at("driver_verifier")
+                   .at("runtime_active")
+                   .get<bool>());
   EXPECT_TRUE(ntfs_j.at("environment")
                   .at("driver_verifier")
                   .at("configured")
@@ -110,17 +138,16 @@ TEST(JsonReportTest, SchemaVersionOneFieldsAndNullHandling) {
   EXPECT_EQ(dokan_j.at("target").at("target_pid").get<uint32_t>(), 4120U);
   EXPECT_EQ(dokan_j.at("target").at("target_process_name").get<std::string>(),
             "memfs.exe");
-  EXPECT_EQ(dokan_j.at("benchmarks")[0]
-                .at("summary")
-                .at("fs_process")
-                .at("io_other_ops_delta_median")
-                .get<uint64_t>(),
-            50U);
-  EXPECT_TRUE(dokan_j.at("benchmarks")[0]
-                  .at("summary")
-                  .at("fs_process")
-                  .at("context_switches_delta_median")
-                  .is_null());
+  const auto &fs_sum =
+      dokan_j.at("benchmarks")[0].at("summary").at("fs_process");
+  EXPECT_EQ(fs_sum.at("io_other_ops_delta_median").get<uint64_t>(), 50U);
+  EXPECT_DOUBLE_EQ(fs_sum.at("io_other_ops_per_op_median").get<double>(), 1.0);
+  EXPECT_EQ(fs_sum.at("io_read_ops_delta_median").get<uint64_t>(), 50U);
+  EXPECT_DOUBLE_EQ(fs_sum.at("io_read_bytes_per_op_median").get<double>(),
+                   1048576.0);
+  EXPECT_DOUBLE_EQ(fs_sum.at("cpu_cycles_per_op_median").get<double>(),
+                   20000.0);
+  EXPECT_TRUE(fs_sum.at("context_switches_delta_median").is_null());
 }
 
 TEST(JsonReportTest, WriteAndRoundTripFile) {

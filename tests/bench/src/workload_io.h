@@ -24,6 +24,10 @@ struct AlignedDeleter {
 
 using AlignedBuffer = std::unique_ptr<uint8_t, AlignedDeleter>;
 
+// Rounds requested_mb (in MiB) up to a 4 MiB multiple so all data I/O block
+// sizes up to 4 MiB divide the file size evenly.
+uint64_t AlignIoFileSizeBytes(uint32_t requested_mb) noexcept;
+
 // Allocates a buffer aligned to max(alignment, 4096) bytes for
 // FILE_FLAG_NO_BUFFERING I/O.
 AlignedBuffer AllocateAlignedBuffer(size_t size, size_t alignment) noexcept;
@@ -32,6 +36,11 @@ AlignedBuffer AllocateAlignedBuffer(size_t size, size_t alignment) noexcept;
 // and flushes buffers before closing.
 bool PopulateIncompressibleFile(const std::wstring &path, uint64_t total_bytes,
                                 uint64_t seed, std::string *error_out);
+
+// Reads total_bytes sequentially from path without FILE_FLAG_SEQUENTIAL_SCAN or
+// FILE_FLAG_NO_BUFFERING so buffered read workloads begin fully cache-resident.
+bool WarmFileIntoCache(const std::wstring &path, uint64_t total_bytes,
+                       std::string *error_out);
 
 // Counts FileBothDirectoryInformation entries in buf excluding "." and "..".
 uint32_t CountNonDotDirEntries(const uint8_t *buf, size_t valid_bytes) noexcept;

@@ -6,6 +6,7 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/status.h"
+#include "workload_io.h"
 
 namespace dokan_bench {
 namespace {
@@ -36,12 +37,41 @@ nlohmann::json SerializeAggregateLatency(const AggregateLatencyStats &a) {
   };
 }
 
+template <typename T>
+nlohmann::json OptionalToJson(const std::optional<T> &opt) {
+  return opt.has_value() ? nlohmann::json(*opt) : nlohmann::json(nullptr);
+}
+
+nlohmann::json SerializeClientCpuSample(const ClientCpuSample &c) {
+  return nlohmann::json{
+      {"cpu_user_ms", c.cpu_user_ms},
+      {"cpu_kernel_ms", c.cpu_kernel_ms},
+      {"cpu_total_ms", c.cpu_total_ms},
+      {"cpu_us_per_op", c.cpu_us_per_op},
+      {"cpu_cycles_delta", OptionalToJson(c.cpu_cycles_delta)},
+      {"cpu_cycles_per_op", OptionalToJson(c.cpu_cycles_per_op)},
+  };
+}
+
+nlohmann::json SerializeAggregateClientCpu(const AggregateClientCpuMetrics &c) {
+  return nlohmann::json{
+      {"cpu_total_ms_median", c.cpu_total_ms_median},
+      {"cpu_user_ms_median", c.cpu_user_ms_median},
+      {"cpu_kernel_ms_median", c.cpu_kernel_ms_median},
+      {"cpu_us_per_op_median", c.cpu_us_per_op_median},
+      {"cpu_cycles_delta_median", OptionalToJson(c.cpu_cycles_delta_median)},
+      {"cpu_cycles_per_op_median", OptionalToJson(c.cpu_cycles_per_op_median)},
+  };
+}
+
 nlohmann::json SerializeProcessSample(const ProcessMetricsSample &p) {
-  nlohmann::json j = {
+  return nlohmann::json{
       {"cpu_user_ms", p.cpu_user_ms},
       {"cpu_kernel_ms", p.cpu_kernel_ms},
       {"cpu_total_ms", p.cpu_total_ms},
       {"cpu_us_per_op", p.cpu_us_per_op},
+      {"cpu_cycles_delta", OptionalToJson(p.cpu_cycles_delta)},
+      {"cpu_cycles_per_op", OptionalToJson(p.cpu_cycles_per_op)},
       {"rss_start_bytes", p.rss_start_bytes},
       {"rss_steady_bytes", p.rss_steady_bytes},
       {"rss_peak_bytes", p.rss_peak_bytes},
@@ -51,34 +81,47 @@ nlohmann::json SerializeProcessSample(const ProcessMetricsSample &p) {
       {"io_read_ops_delta", p.io_read_ops_delta},
       {"io_write_ops_delta", p.io_write_ops_delta},
       {"io_other_ops_delta", p.io_other_ops_delta},
+      {"io_read_ops_per_op", p.io_read_ops_per_op},
+      {"io_write_ops_per_op", p.io_write_ops_per_op},
+      {"io_other_ops_per_op", p.io_other_ops_per_op},
+      {"io_read_bytes_delta", p.io_read_bytes_delta},
+      {"io_write_bytes_delta", p.io_write_bytes_delta},
+      {"io_other_bytes_delta", p.io_other_bytes_delta},
+      {"io_read_bytes_per_op", p.io_read_bytes_per_op},
+      {"io_write_bytes_per_op", p.io_write_bytes_per_op},
+      {"io_other_bytes_per_op", p.io_other_bytes_per_op},
+      {"context_switches_delta", OptionalToJson(p.context_switches_delta)},
   };
-  if (p.context_switches_delta.has_value()) {
-    j["context_switches_delta"] = *p.context_switches_delta;
-  } else {
-    j["context_switches_delta"] = nullptr;
-  }
-  return j;
 }
 
 nlohmann::json SerializeAggregateProcess(const AggregateProcessMetrics &p) {
-  nlohmann::json j = {
+  return nlohmann::json{
       {"cpu_total_ms_median", p.cpu_total_ms_median},
       {"cpu_user_ms_median", p.cpu_user_ms_median},
       {"cpu_kernel_ms_median", p.cpu_kernel_ms_median},
       {"cpu_us_per_op_median", p.cpu_us_per_op_median},
+      {"cpu_cycles_delta_median", OptionalToJson(p.cpu_cycles_delta_median)},
+      {"cpu_cycles_per_op_median", OptionalToJson(p.cpu_cycles_per_op_median)},
       {"rss_steady_bytes_median", p.rss_steady_bytes_median},
       {"rss_peak_bytes_max", p.rss_peak_bytes_max},
       {"private_peak_bytes_max", p.private_peak_bytes_max},
       {"rss_delta_bytes_median", p.rss_delta_bytes_median},
       {"page_faults_delta_median", p.page_faults_delta_median},
+      {"io_read_ops_delta_median", p.io_read_ops_delta_median},
+      {"io_write_ops_delta_median", p.io_write_ops_delta_median},
       {"io_other_ops_delta_median", p.io_other_ops_delta_median},
+      {"io_read_ops_per_op_median", p.io_read_ops_per_op_median},
+      {"io_write_ops_per_op_median", p.io_write_ops_per_op_median},
+      {"io_other_ops_per_op_median", p.io_other_ops_per_op_median},
+      {"io_read_bytes_delta_median", p.io_read_bytes_delta_median},
+      {"io_write_bytes_delta_median", p.io_write_bytes_delta_median},
+      {"io_other_bytes_delta_median", p.io_other_bytes_delta_median},
+      {"io_read_bytes_per_op_median", p.io_read_bytes_per_op_median},
+      {"io_write_bytes_per_op_median", p.io_write_bytes_per_op_median},
+      {"io_other_bytes_per_op_median", p.io_other_bytes_per_op_median},
+      {"context_switches_delta_median",
+       OptionalToJson(p.context_switches_delta_median)},
   };
-  if (p.context_switches_delta_median.has_value()) {
-    j["context_switches_delta_median"] = *p.context_switches_delta_median;
-  } else {
-    j["context_switches_delta_median"] = nullptr;
-  }
-  return j;
 }
 
 nlohmann::json SerializeRepetition(const RepetitionRecord &rec) {
@@ -100,6 +143,7 @@ nlohmann::json SerializeRepetition(const RepetitionRecord &rec) {
   } else {
     j["fs_process"] = nullptr;
   }
+  j["client_process"] = SerializeClientCpuSample(rec.client_process);
   return j;
 }
 
@@ -122,6 +166,11 @@ nlohmann::json SerializeWorkloadResult(const WorkloadResult &w) {
     summary["fs_process"] = SerializeAggregateProcess(*w.fs_process);
   } else {
     summary["fs_process"] = nullptr;
+  }
+  if (w.client_process.has_value()) {
+    summary["client_process"] = SerializeAggregateClientCpu(*w.client_process);
+  } else {
+    summary["client_process"] = nullptr;
   }
 
   nlohmann::json j = {
@@ -194,8 +243,17 @@ nlohmann::json SerializeEnvironment(const EnvironmentInfo &env) {
       {"driver_verifier",
        {
            {"configured", env.driver_verifier.configured},
+           {"setting_state_nonzero", env.driver_verifier.setting_state_nonzero},
            {"verify_drivers", env.driver_verifier.verify_drivers},
            {"verify_level_hex", env.driver_verifier.verify_level_hex},
+           {"runtime_active",
+            OptionalToJson(env.driver_verifier.runtime_active)},
+           {"runtime_level_hex",
+            OptionalToJson(env.driver_verifier.runtime_level_hex)},
+           {"runtime_driver_count",
+            OptionalToJson(env.driver_verifier.runtime_driver_count)},
+           {"runtime_probe_ntstatus",
+            OptionalToJson(env.driver_verifier.runtime_probe_ntstatus)},
            {"warnings", env.driver_verifier.warnings},
        }},
   };
@@ -227,8 +285,7 @@ nlohmann::json SerializeBenchReport(const BenchReport &report) {
            {"warmup_reps", report.config.warmup_reps},
            {"measured_reps", report.config.measured_reps},
            {"target_rep_ms", report.config.target_rep_ms},
-           {"io_file_bytes", static_cast<uint64_t>(report.config.io_file_mb) *
-                                 1024ULL * 1024ULL},
+           {"io_file_bytes", AlignIoFileSizeBytes(report.config.io_file_mb)},
            {"cold_wait_ms", report.config.cold_wait_ms},
            {"micro_batch_size", report.config.micro_batch_size},
            {"meta_corpus_size", report.config.meta_corpus_size},
