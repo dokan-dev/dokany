@@ -1479,5 +1479,98 @@ TEST(PagingAndFcbLockSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+// Exercises FCB allocation, inline MainResource, kernel FILE_LOCK init and
+// teardown, and STATUS_FILE_LOCK_CONFLICT read cleanup across distinct files so
+// pool leaks surface under Driver Verifier and pool-delta checks.
+TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int file_count = std::max(GetTestConfig().iterations, 1);
+  auto fs = ControllableFs::Create(L"LockChurnVol");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  VolumeMetricsSnapshot before_metrics{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(device_name, &before_metrics, timeout_ms, &error))
+      << error;
+
+  constexpr DWORD kLockLength = 64u;
+  std::array<uint8_t, kLockLength> write_buf{};
+  write_buf.fill(0x3Cu);
+  std::array<uint8_t, kLockLength> read_buf{};
+
+  for (int i = 0; i < file_count; ++i) {
+    const std::wstring path =
+        mount.Path(L"lock_churn_" + std::to_wstring(i) + L".bin");
+    fstest::core::UniqueHandle h1(
+        ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h1.valid()) << "i=" << i << ": "
+                            << fstest::core::FormatWin32Error(::GetLastError());
+
+    DWORD written = 0;
+    ASSERT_NE(
+        ::WriteFile(h1.get(), write_buf.data(), kLockLength, &written, nullptr),
+        FALSE)
+        << "i=" << i << ": "
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_EQ(written, kLockLength) << "i=" << i;
+
+    OVERLAPPED lock_ov{};
+    ASSERT_NE(::LockFileEx(h1.get(),
+                           LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                           /*dwReserved=*/0, kLockLength,
+                           /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+              FALSE)
+        << "i=" << i << ": "
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    fstest::core::UniqueHandle h2(
+        ::CreateFileW(path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h2.valid()) << "i=" << i << ": "
+                            << fstest::core::FormatWin32Error(::GetLastError());
+
+    DWORD bytes_read = 0;
+    EXPECT_EQ(::ReadFile(h2.get(), read_buf.data(), kLockLength, &bytes_read,
+                         nullptr),
+              FALSE)
+        << "i=" << i;
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_LOCK_VIOLATION))
+        << "i=" << i;
+    h2.reset();
+
+    ASSERT_NE(::UnlockFileEx(h1.get(), /*dwReserved=*/0, kLockLength,
+                             /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+              FALSE)
+        << "i=" << i << ": "
+        << fstest::core::FormatWin32Error(::GetLastError());
+    h1.reset();
+  }
+
+  const uint64_t expected_count = static_cast<uint64_t>(file_count);
+  const uint64_t live_before = LiveFcbCount(before_metrics);
+  constexpr uint64_t kAllowedLiveSlack = 8;
+  VolumeMetricsSnapshot after_metrics{};
+  ASSERT_TRUE(PollForFcbReclamation(
+      device_name, before_metrics.fcb_deletions + expected_count - 1,
+      live_before + kAllowedLiveSlack, timeout_ms, &after_metrics, &error))
+      << error;
+  EXPECT_GE(after_metrics.fcb_allocations,
+            before_metrics.fcb_allocations + expected_count);
+  EXPECT_GE(after_metrics.fcb_deletions,
+            before_metrics.fcb_deletions + expected_count);
+  EXPECT_GE(after_metrics.fcb_allocations, after_metrics.fcb_deletions);
+  EXPECT_LE(LiveFcbCount(after_metrics), live_before + kAllowedLiveSlack);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

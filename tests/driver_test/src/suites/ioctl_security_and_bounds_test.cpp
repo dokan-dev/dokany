@@ -68,7 +68,11 @@ constexpr DWORD kIoctlMountDevQueryDeviceName =
 constexpr UCHAR kIrpMjCreate = 0x00;
 constexpr UCHAR kIrpMjClose = 0x02;
 constexpr UCHAR kIrpMjRead = 0x03;
+constexpr UCHAR kIrpMjWrite = 0x04;
 constexpr ULONG kFileOpened = 1;
+constexpr DWORD kLargeWriteSize = 64u * 1024u;
+static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
+constexpr uint8_t kLargeWriteFill = 0x5Au;
 constexpr size_t kMaxVolumeLabelBytes = 64;
 
 struct FsLabelInfo {
@@ -1447,6 +1451,363 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
                         << ")";
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+enum class EventWriteProbeMode {
+  kDuplicateWrite,
+  kNonWriteCreate,
+};
+
+struct DuplicateEventWriteState {
+  EventWriteProbeMode mode = EventWriteProbeMode::kDuplicateWrite;
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  std::wstring target;
+  std::wstring target_suffix;
+  DWORD timeout_ms = 0;
+  std::atomic<bool> tested{false};
+  std::atomic<bool> client_done{false};
+  std::atomic<bool> stop{false};
+  std::atomic<ULONG> request_length{0};
+  std::atomic<bool> first_timed_out{false};
+  std::atomic<NTSTATUS> first_nt{STATUS_UNSUCCESSFUL};
+  std::atomic<ULONG_PTR> first_info{0};
+  std::atomic<bool> payload_valid{false};
+  std::atomic<bool> dup_timed_out{false};
+  std::atomic<NTSTATUS> dup_nt{STATUS_UNSUCCESSFUL};
+  std::atomic<ULONG_PTR> dup_info{0};
+  std::atomic<bool> write_ok{false};
+  std::atomic<DWORD> write_err{ERROR_SUCCESS};
+  std::atomic<DWORD> write_bytes{0};
+};
+
+bool ValidateLargeWritePayload(const std::vector<uint8_t> &buf,
+                               ULONG expected_serial,
+                               ULONG expected_length) noexcept {
+  if (buf.size() < expected_length || expected_length < sizeof(EVENT_CONTEXT)) {
+    return false;
+  }
+  const auto *full_ev = reinterpret_cast<const EVENT_CONTEXT *>(buf.data());
+  const ULONG offset = full_ev->Operation.Write.BufferOffset;
+  if (full_ev->SerialNumber != expected_serial ||
+      full_ev->Length != expected_length ||
+      full_ev->Operation.Write.BufferLength != kLargeWriteSize ||
+      offset > full_ev->Length || full_ev->Length - offset < kLargeWriteSize) {
+    return false;
+  }
+  const auto *begin = buf.data() + offset;
+  return std::all_of(begin, begin + kLargeWriteSize,
+                     [](uint8_t b) { return b == kLargeWriteFill; });
+}
+
+void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
+                           const EVENT_CONTEXT *ev) {
+  constexpr ULONG kMaxExpectedRequestLength = 1024u * 1024u;
+  const ULONG req_len = ev->Operation.Write.RequestLength;
+  st->request_length.store(req_len, std::memory_order_release);
+  if (req_len >= sizeof(EVENT_CONTEXT) &&
+      req_len <= kMaxExpectedRequestLength) {
+    EVENT_INFORMATION req{};
+    req.SerialNumber = ev->SerialNumber;
+    std::vector<uint8_t> first_buf(req_len, 0);
+    const FsctlOutcome first =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_WRITE, &req,
+                         static_cast<ULONG>(sizeof(req)), first_buf.data(),
+                         req_len, st->timeout_ms);
+    st->first_timed_out.store(first.timed_out, std::memory_order_release);
+    st->first_nt.store(first.status, std::memory_order_release);
+    st->first_info.store(first.information, std::memory_order_release);
+    if (first.ok() && first.information == req_len) {
+      st->payload_valid.store(
+          ValidateLargeWritePayload(first_buf, ev->SerialNumber, req_len),
+          std::memory_order_release);
+    }
+
+    std::vector<uint8_t> dup_buf(req_len, 0);
+    const FsctlOutcome dup =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_WRITE, &req,
+                         static_cast<ULONG>(sizeof(req)), dup_buf.data(),
+                         req_len, st->timeout_ms);
+    st->dup_timed_out.store(dup.timed_out, std::memory_order_release);
+    st->dup_nt.store(dup.status, std::memory_order_release);
+    st->dup_info.store(dup.information, std::memory_order_release);
+  }
+  st->tested.store(true, std::memory_order_release);
+}
+
+bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG_PTR info_bytes,
+                              std::wstring_view suffix) {
+  const ULONG name_len = ev->Operation.Create.FileNameLength;
+  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
+  if ((name_len % sizeof(WCHAR)) != 0 || info_bytes < create_offset ||
+      rel_offset > info_bytes - create_offset ||
+      name_len > info_bytes - create_offset - rel_offset) {
+    return false;
+  }
+  const size_t wchar_count = name_len / sizeof(WCHAR);
+  if (wchar_count < suffix.size()) {
+    return false;
+  }
+  std::wstring name(wchar_count, L'\0');
+  const auto *src =
+      reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  std::memcpy(name.data(), src, name_len);
+  return std::wstring_view(name).substr(wchar_count - suffix.size()) == suffix;
+}
+
+void HandleNonWriteEventWriteProbe(
+    const std::shared_ptr<DuplicateEventWriteState> &st, ULONG serial_number) {
+  EVENT_INFORMATION req{};
+  req.SerialNumber = serial_number;
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  const FsctlOutcome res = SendFsctlBounded(
+      st->disk.get(), FSCTL_EVENT_WRITE, &req, static_cast<ULONG>(sizeof(req)),
+      out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+  st->dup_timed_out.store(res.timed_out, std::memory_order_release);
+  st->dup_nt.store(res.status, std::memory_order_release);
+  st->dup_info.store(res.information, std::memory_order_release);
+  st->tested.store(true, std::memory_order_release);
+}
+
+void RunDuplicateEventWritePump(
+    const std::shared_ptr<DuplicateEventWriteState> &st) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  EVENT_INFORMATION reply{};
+  const void *in_ptr = nullptr;
+  ULONG in_size = 0;
+  ::SetEvent(st->pump_ready.get());
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    in_ptr = nullptr;
+    in_size = 0;
+    if (!res.ok()) {
+      return;
+    }
+    if (res.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
+    if (ev->MajorFunction == kIrpMjClose) {
+      continue;
+    }
+    reply = EVENT_INFORMATION{};
+    reply.SerialNumber = ev->SerialNumber;
+    reply.Context = 1;
+    reply.Status = STATUS_SUCCESS;
+    if (ev->MajorFunction == kIrpMjCreate) {
+      if (st->mode == EventWriteProbeMode::kNonWriteCreate &&
+          !st->tested.load(std::memory_order_relaxed) &&
+          CreateEventMatchesSuffix(ev, res.information, st->target_suffix)) {
+        HandleNonWriteEventWriteProbe(st, ev->SerialNumber);
+      }
+      reply.Operation.Create.Information = kFileOpened;
+    } else if (st->mode == EventWriteProbeMode::kDuplicateWrite &&
+               ev->MajorFunction == kIrpMjWrite &&
+               ev->Operation.Write.RequestLength > 0 &&
+               !st->tested.load(std::memory_order_relaxed)) {
+      HandleLargeWriteEvent(st, ev);
+      reply.BufferLength = kLargeWriteSize;
+      reply.Operation.Write.CurrentByteOffset.QuadPart = kLargeWriteSize;
+    }
+    in_ptr = &reply;
+    in_size = sizeof(reply);
+  }
+}
+
+void RunDuplicateEventWriteClient(
+    const std::shared_ptr<DuplicateEventWriteState> &st) {
+  VirtualBuffer buf(kLargeWriteSize);
+  if (buf.ptr == nullptr) {
+    st->client_done.store(true, std::memory_order_release);
+    return;
+  }
+  std::memset(buf.ptr, kLargeWriteFill, kLargeWriteSize);
+  const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
+  while (!st->tested.load(std::memory_order_acquire) &&
+         !st->stop.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    auto h = OpenNtObject(
+        st->target, FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NO_INTERMEDIATE_BUFFERING);
+    if (h.ok()) {
+      if (st->mode == EventWriteProbeMode::kNonWriteCreate) {
+        if (st->tested.load(std::memory_order_acquire)) {
+          st->write_ok.store(true, std::memory_order_release);
+          st->write_err.store(ERROR_SUCCESS, std::memory_order_release);
+          h.value->reset();
+          st->client_done.store(true, std::memory_order_release);
+          return;
+        }
+      } else {
+        DWORD written = 0;
+        const BOOL ok = ::WriteFile(h.value->get(), buf.ptr, kLargeWriteSize,
+                                    &written, nullptr);
+        const DWORD err = (ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+        if (st->tested.load(std::memory_order_acquire)) {
+          st->write_ok.store(ok != FALSE, std::memory_order_release);
+          st->write_err.store(err, std::memory_order_release);
+          st->write_bytes.store(written, std::memory_order_release);
+          h.value->reset();
+          st->client_done.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    }
+    WaitBoundedMs(10);
+  }
+  st->client_done.store(true, std::memory_order_release);
+}
+
+// Verifies a second FSCTL_EVENT_WRITE for the same pending large write serial
+// number is rejected with STATUS_INVALID_PARAMETER without crashing, leaking,
+// or aborting the pending write IRP.
+TEST(IoctlSecurityAndBoundsSuite,
+     DuplicateEventWriteRejectedAndWriteCompletes) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+
+  auto st = std::make_shared<DuplicateEventWriteState>();
+  st->disk = std::move(*opened_disk.value);
+  st->pump_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  st->target = L"\\??\\" + std::wstring(1, slot.drive_letter()) +
+               L":\\dup_event_write.bin";
+  st->timeout_ms = timeout_ms;
+  ASSERT_TRUE(st->pump_ready.valid());
+
+  ScopedWorker pump(timeout_ms);
+  ScopedWorker client(timeout_ms);
+  RawSessionStopGuard stop_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+
+  ASSERT_TRUE(pump.Start([st] { RunDuplicateEventWritePump(st); }));
+  ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(client.Start([st] { RunDuplicateEventWriteClient(st); }));
+
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!st->client_done.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    WaitBoundedMs(10);
+  }
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ASSERT_TRUE(client.Join(timeout_ms));
+
+  ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
+      << "large IRP_MJ_WRITE never observed";
+  ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
+      << "client WriteFile thread did not finish";
+  const ULONG req_len = st->request_length.load(std::memory_order_acquire);
+  EXPECT_GT(req_len, static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE));
+  EXPECT_FALSE(st->first_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS first_nt = st->first_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(first_nt, STATUS_SUCCESS) << fstest::core::FormatNtStatus(first_nt);
+  EXPECT_EQ(st->first_info.load(std::memory_order_acquire), req_len);
+  EXPECT_TRUE(st->payload_valid.load(std::memory_order_acquire));
+
+  EXPECT_FALSE(st->dup_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS dup_nt = st->dup_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(dup_nt, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(dup_nt);
+  EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+
+  EXPECT_TRUE(st->write_ok.load(std::memory_order_acquire))
+      << fstest::core::FormatWin32Error(
+             st->write_err.load(std::memory_order_acquire));
+  EXPECT_EQ(st->write_bytes.load(std::memory_order_acquire), kLargeWriteSize);
+
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+// Verifies FSCTL_EVENT_WRITE targeting a pending non-write (IRP_MJ_CREATE)
+// serial number returns STATUS_INVALID_PARAMETER without disturbing the
+// pending create IRP or its cancel routine.
+TEST(IoctlSecurityAndBoundsSuite,
+     NonWriteSerialEventWriteRejectedAndCreateCompletes) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+
+  auto st = std::make_shared<DuplicateEventWriteState>();
+  st->mode = EventWriteProbeMode::kNonWriteCreate;
+  st->disk = std::move(*opened_disk.value);
+  st->pump_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  st->target_suffix = L"\\nonwrite_event_write.bin";
+  st->target = L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":" +
+               st->target_suffix;
+  st->timeout_ms = timeout_ms;
+  ASSERT_TRUE(st->pump_ready.valid());
+
+  ScopedWorker pump(timeout_ms);
+  ScopedWorker client(timeout_ms);
+  RawSessionStopGuard stop_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+
+  ASSERT_TRUE(pump.Start([st] { RunDuplicateEventWritePump(st); }));
+  ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(client.Start([st] { RunDuplicateEventWriteClient(st); }));
+
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!st->client_done.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    WaitBoundedMs(10);
+  }
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ASSERT_TRUE(client.Join(timeout_ms));
+
+  ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
+      << "target IRP_MJ_CREATE never observed";
+  ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
+      << "client open thread did not finish";
+  EXPECT_FALSE(st->dup_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS probe_nt = st->dup_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(probe_nt, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(probe_nt);
+  EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(st->write_ok.load(std::memory_order_acquire))
+      << "probed IRP_MJ_CREATE did not complete cleanly";
+
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
 }
 
 }  // namespace

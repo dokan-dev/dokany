@@ -286,6 +286,9 @@ None.
 
   if (Irp == NULL) {
     DOKAN_LOG("NULL Irp received");
+    if (Context != NULL) {
+      DokanFreeEventContext((PEVENT_CONTEXT)Context);
+    }
     return;
   }
   PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -296,6 +299,14 @@ None.
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
                DokanGetNTSTATUSStr(status));
+    if (Context != NULL) {
+      DokanFreeEventContext((PEVENT_CONTEXT)Context);
+    }
+    if (irpSp->MajorFunction == IRP_MJ_WRITE) {
+      DokanFreePendingWriteEventContext(Irp);
+    }
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, status);
     return;
   }
 
@@ -387,14 +398,12 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
     irpEntry->CancelRundownAcquired = TRUE;
   }
 
-  // Update the irp timeout for the entry
+  // Dcb->IrpTimeout is immutable after DokanEventStart, so no lock is needed.
+  ULONG irpTimeout = DOKAN_IRP_PENDING_TIMEOUT;
   if (RequestContext->Vcb) {
-    ExAcquireResourceExclusiveLite(&RequestContext->Dcb->Resource, TRUE);
-    DokanUpdateTimeout(&irpEntry->TickCount, RequestContext->Dcb->IrpTimeout);
-    ExReleaseResourceLite(&RequestContext->Dcb->Resource);
-  } else {
-    DokanUpdateTimeout(&irpEntry->TickCount, DOKAN_IRP_PENDING_TIMEOUT);
+    irpTimeout = RequestContext->Dcb->IrpTimeout;
   }
+  DokanUpdateTimeout(&irpEntry->TickCount, irpTimeout);
 
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   KeAcquireSpinLock(&IrpList->ListLock, &oldIrql);
@@ -469,6 +478,10 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
 
   if (!RequestContext->Vcb) {
     DOKAN_LOG_FINE_IRP(RequestContext, "IdentifierType is not VCB");
+    DokanFreeEventContext(EventContext);
+    if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
+      DokanFreePendingWriteEventContext(RequestContext->Irp);
+    }
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -1474,6 +1487,65 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   return RequestContext->Irp->IoStatus.Status;
 }
 
+// Re-arms DokanIrpCancelRoutine on a pending IRP_MJ_WRITE while the caller
+// holds PendingIrp.ListLock. Returns TRUE if the IRP was canceled while its
+// cancel routine was cleared and this caller reclaimed ownership (unlinked
+// IrpEntry and cleared DRIVER_CONTEXT_IRP_ENTRY); the caller must then free
+// IrpEntry and complete WriteIrp with STATUS_CANCELLED after releasing the
+// spinlock.
+static BOOLEAN ReclaimWriteIrpIfCanceledLocked(__in PIRP_ENTRY IrpEntry,
+                                               __in PIRP WriteIrp) {
+  IoSetCancelRoutine(WriteIrp, DokanIrpCancelRoutine);
+  if (WriteIrp->Cancel && IoSetCancelRoutine(WriteIrp, NULL) != NULL) {
+    RemoveEntryList(&IrpEntry->ListEntry);
+    InitializeListHead(&IrpEntry->ListEntry);
+    if (IsListEmpty(&IrpEntry->IrpList->ListHead)) {
+      KeClearEvent(&IrpEntry->IrpList->NotEmpty);
+    }
+    WriteIrp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static NTSTATUS CopyPendingWriteEvent(__in PREQUEST_CONTEXT RequestContext,
+                                      __in PEVENT_CONTEXT EventContext,
+                                      __in ULONG SerialNumber,
+                                      __out PULONG BytesWritten) {
+  PIO_STACK_LOCATION eventIrpSp =
+      IoGetCurrentIrpStackLocation(RequestContext->Irp);
+  ASSERT(eventIrpSp != NULL);
+  *BytesWritten = 0;
+
+  if (eventIrpSp->Parameters.DeviceIoControl.OutputBufferLength <
+      EventContext->Length) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Buffer too small");
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  // FSCTL_EVENT_WRITE uses METHOD_OUT_DIRECT; reject a missing output MDL
+  // instead of falling back to SystemBuffer (which holds the input struct).
+  if (RequestContext->Irp->MdlAddress == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Missing output MDL");
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID buffer =
+      MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
+  if (buffer == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Failed to map buffer");
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  // The large event context that was not added to the list will not have a
+  // serial number specified. It should use the same serial number as the
+  // initial context that was sent to user mode for the IRP.
+  EventContext->SerialNumber = SerialNumber;
+  RtlCopyMemory(buffer, EventContext, EventContext->Length);
+  *BytesWritten = EventContext->Length;
+  return STATUS_SUCCESS;
+}
+
 // user assinged bigger buffer that is enough to return WriteEventContext
 NTSTATUS
 DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
@@ -1495,8 +1567,7 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
 
   for (thisEntry = listHead->Flink; thisEntry != listHead;
        thisEntry = nextEntry) {
-
-    PIO_STACK_LOCATION writeIrpSp, eventIrpSp;
+    PIO_STACK_LOCATION writeIrpSp;
     PEVENT_CONTEXT eventContext;
     ULONG info = 0;
     NTSTATUS status;
@@ -1518,53 +1589,48 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
       continue;
     }
 
-    if (IoSetCancelRoutine(writeIrp, DokanIrpCancelRoutine) == NULL) {
-      // Cancel routine will run as soon as we release the lock
+    writeIrpSp = irpEntry->RequestContext.IrpSp;
+    ASSERT(writeIrpSp != NULL);
+    if (writeIrpSp->MajorFunction != IRP_MJ_WRITE) {
+      KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+      RequestContext->Irp->IoStatus.Information = 0;
+      return STATUS_INVALID_PARAMETER;
+    }
+
+    if (IoSetCancelRoutine(writeIrp, NULL) == NULL) {
+      // Cancel routine has already claimed writeIrp and will run as soon as we
+      // release PendingIrp.ListLock; leave writeIrp untouched.
       RemoveEntryList(&irpEntry->ListEntry);
       InitializeListHead(&irpEntry->ListEntry);
       irpEntry->CancelRoutineFreeMemory = TRUE;
-      continue;
+      break;
     }
-
-    writeIrpSp = irpEntry->RequestContext.IrpSp;
-    eventIrpSp = IoGetCurrentIrpStackLocation(RequestContext->Irp);
-
-    ASSERT(writeIrpSp != NULL);
-    ASSERT(eventIrpSp != NULL);
 
     eventContext =
         (PEVENT_CONTEXT)
             writeIrp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
-    ASSERT(eventContext != NULL);
-
-    // short of buffer length
-    if (eventIrpSp->Parameters.DeviceIoControl.OutputBufferLength <
-        eventContext->Length) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Buffer too small");
-      status = STATUS_INSUFFICIENT_RESOURCES;
+    if (eventContext == NULL) {
+      // Duplicate FSCTL_EVENT_WRITE after the payload was already transferred
+      // (or a write IRP with no stashed large-write context).
+      DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Missing event context");
+      status = STATUS_INVALID_PARAMETER;
     } else {
-      PVOID buffer;
-      if (RequestContext->Irp->MdlAddress)
-        buffer =
-            MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-      else
-        buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
-
-      ASSERT(buffer != NULL);
-      // The large event context that was not added to the list will not have a
-      // serial number specified. It should use the same serial number as the
-      // initial context that was sent to user mode for the IRP.
-      eventContext->SerialNumber = irpEntry->SerialNumber;
-      RtlCopyMemory(buffer, eventContext, eventContext->Length);
-
-      info = eventContext->Length;
-      status = STATUS_SUCCESS;
+      status = CopyPendingWriteEvent(RequestContext, eventContext,
+                                     irpEntry->SerialNumber, &info);
+      DokanFreePendingWriteEventContext(writeIrp);
     }
 
-    DokanFreeEventContext(eventContext);
-    writeIrp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = 0;
-
+    BOOLEAN writeCanceled = ReclaimWriteIrpIfCanceledLocked(irpEntry, writeIrp);
     KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
+
+    if (writeCanceled) {
+      DokanFreeIrpEntry(irpEntry);
+      writeIrp->IoStatus.Information = 0;
+      DokanCompleteIrpRequest(writeIrp, STATUS_CANCELLED);
+      status = STATUS_CANCELLED;
+      info = 0;
+    }
 
     RequestContext->Irp->IoStatus.Status = status;
     RequestContext->Irp->IoStatus.Information = info;

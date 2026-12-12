@@ -30,11 +30,19 @@ const UNICODE_STRING g_NotificationFileName =
 // We must NOT call without VCB lock
 BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in PDokanFCB Fcb) {
-  Fcb->AdvancedFCBHeader.Resource =
-      ExAllocateFromLookasideListEx(&g_DokanEResourceLookasideList);
-  if (Fcb->AdvancedFCBHeader.Resource == NULL) {
+  NTSTATUS status = ExInitializeResourceLite(&Fcb->PagingIoResource);
+  if (!NT_SUCCESS(status)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Failed to allocate FCB ERESOURCE for %p", Fcb);
+                       "Failed to initialize FCB PagingIoResource for %p: %s",
+                       Fcb, DokanGetNTSTATUSStr(status));
+    return FALSE;
+  }
+  status = ExInitializeResourceLite(&Fcb->MainResource);
+  if (!NT_SUCCESS(status)) {
+    ExDeleteResourceLite(&Fcb->PagingIoResource);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Failed to initialize FCB MainResource for %p: %s", Fcb,
+                       DokanGetNTSTATUSStr(status));
     return FALSE;
   }
 
@@ -42,9 +50,6 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   Fcb->Identifier.Size = sizeof(DokanFCB);
 
   Fcb->Vcb = RequestContext->Vcb;
-
-  ExInitializeResourceLite(&Fcb->PagingIoResource);
-  ExInitializeResourceLite(Fcb->AdvancedFCBHeader.Resource);
 
   ExInitializeFastMutex(&Fcb->AdvancedFCBHeaderMutex);
 
@@ -56,12 +61,14 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   // us a SetFilelnformation IRP to update this value
   Fcb->AdvancedFCBHeader.ValidDataLength.QuadPart = MAXLONGLONG;
 
+  Fcb->AdvancedFCBHeader.Resource = &Fcb->MainResource;
   Fcb->AdvancedFCBHeader.PagingIoResource = &Fcb->PagingIoResource;
 
   Fcb->AdvancedFCBHeader.AllocationSize.QuadPart = 4096;
   Fcb->AdvancedFCBHeader.FileSize.QuadPart = 4096;
 
   Fcb->AdvancedFCBHeader.IsFastIoPossible = FastIoIsNotPossible;
+  FsRtlInitializeFileLock(&Fcb->FileLock, NULL, NULL);
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
 
   InitializeListHead(&Fcb->NextCCB);
@@ -302,15 +309,14 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   Fcb->FileName.Length = 0;
   Fcb->FileName.MaximumLength = 0;
 
+  FsRtlUninitializeFileLock(&Fcb->FileLock);
   FsRtlUninitializeOplock(DokanGetFcbOplock(Fcb));
 
   FsRtlTeardownPerStreamContexts(&Fcb->AdvancedFCBHeader);
 
   Fcb->Identifier.Type = FREED_FCB;
   DokanFCBUnlock(Fcb);
-  ExDeleteResourceLite(Fcb->AdvancedFCBHeader.Resource);
-  ExFreeToLookasideListEx(&g_DokanEResourceLookasideList,
-                          Fcb->AdvancedFCBHeader.Resource);
+  ExDeleteResourceLite(&Fcb->MainResource);
   ExDeleteResourceLite(&Fcb->PagingIoResource);
 
   InterlockedIncrement(&Vcb->FcbFreed);
