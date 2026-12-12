@@ -602,7 +602,8 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   REQUEST_CONTEXT requestContext = *RequestContext;
   // TODO: Fake the request target the Vcb until we migrate the
   // following function to expected being called to a Dcb.
-  requestContext.Vcb = requestContext.Dcb->Vcb;
+  requestContext.Vcb = (PDokanVCB)ReadPointerAcquire(
+      (PVOID const volatile *)&requestContext.Dcb->Vcb);
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
     case FSCTL_EVENT_PROCESS_N_PULL:
       return DokanProcessAndPullEvents(&requestContext);
@@ -920,7 +921,34 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   vcb->Dcb = dcb;
   vcb->ResourceLogger.DriverObject = driverObject;
   vcb->ValidFcbMask = 0xffffffffffffffff;
-  dcb->Vcb = vcb;
+
+  status = ExInitializeResourceLite(&vcb->Resource);
+  if (!NT_SUCCESS(status)) {
+    IoDeleteDevice(volDeviceObject);
+    return DokanLogError(&logger, status,
+                         L"Failed to initialize VCB resource.");
+  }
+
+  RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
+                               DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
+
+  InitializeListHead(&vcb->DirNotifyList);
+  __try {
+    FsRtlNotifyInitializeSync(&vcb->NotifySync);
+  } __except (GetExceptionCode() == STATUS_INSUFFICIENT_RESOURCES
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    status = GetExceptionCode();
+    ExDeleteResourceLite(&vcb->Resource);
+    IoDeleteDevice(volDeviceObject);
+    return DokanLogError(&logger, status,
+                         L"Failed to initialize VCB notify sync.");
+  }
+
+  ExInitializeFastMutex(&vcb->AdvancedFCBHeaderMutex);
+
+  FsRtlSetupAdvancedHeader(&vcb->VolumeFileHeader,
+                           &vcb->AdvancedFCBHeaderMutex);
 
   if (vcb->Dcb->FcbGarbageCollectionIntervalMs != 0) {
     InitializeListHead(&vcb->FcbGarbageList);
@@ -929,16 +957,10 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     DokanStartFcbGarbageCollector(vcb);
   }
 
-  RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
-                               DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
-
-  InitializeListHead(&vcb->DirNotifyList);
-  FsRtlNotifyInitializeSync(&vcb->NotifySync);
-
-  ExInitializeFastMutex(&vcb->AdvancedFCBHeaderMutex);
-
-  FsRtlSetupAdvancedHeader(&vcb->VolumeFileHeader,
-                           &vcb->AdvancedFCBHeaderMutex);
+  // Publish dcb->Vcb only after VCB locks, NotifySync, and the optional GC
+  // thread are initialized so a concurrent FSCTL_EVENT_RELEASE cannot miss
+  // stopping the GC thread or observe torn initialization on ARM64.
+  InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, vcb);
 
   vpb = RequestContext->IrpSp->Parameters.MountVolume.Vpb;
   DokanInitVpb(vpb, vcb->DeviceObject);

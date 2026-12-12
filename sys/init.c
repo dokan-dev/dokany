@@ -242,6 +242,10 @@ VOID DeleteDeviceDelayed(PDOKAN_GLOBAL dokanGlobal) {
 
               FreeDcbNames(dcb);
 
+              PDokanVCB vcb = deviceEntry->VolumeDeviceObject->DeviceExtension;
+              FsRtlNotifyUninitializeSync(&vcb->NotifySync);
+              ExDeleteResourceLite(&vcb->Resource);
+
               DOKAN_LOG_("Delete the volume device. ReferenceCount %lu",
                         deviceEntry->VolumeDeviceObject->ReferenceCount);
               IoDeleteDevice(deviceEntry->VolumeDeviceObject);
@@ -1173,9 +1177,9 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     status = IoCreateSymbolicLink(dcb->SymbolicLinkName, dcb->DiskDeviceName);
 
     if (!NT_SUCCESS(status)) {
+      FreeDcbNames(dcb);
       ExDeleteResourceLite(&dcb->Resource);
       IoDeleteDevice(diskDeviceObject);
-      FreeDcbNames(dcb);
       DokanLogError(&logger, status, L"IoCreateSymbolicLink failed.");
       __leave;
     }

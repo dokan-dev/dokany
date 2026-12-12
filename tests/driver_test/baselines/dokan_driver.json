@@ -16,11 +16,6 @@
           "gap": "GAP-03",
           "os_max_build": 26100
         },
-        "CancelSuite.LargeNonBufferedWriteCancelRacesEventWrite": {
-          "reason": "CancelIoEx racing FSCTL_EVENT_WRITE triggers Driver Verifier 0xC9 (0x7) BugCheck: DokanEventWrite re-installs DokanIrpCancelRoutine via IoSetCancelRoutine after IoCancelIrp cleared it to NULL (#1403).",
-          "gap": "GAP-12",
-          "skip_crash": true
-        },
         "CancelSuite.PendingRetryIrpOplockCancelRaces": {
           "reason": "Build 26100 (Windows Server 2025): canceling an oplock-break-wait IRP_MJ_CREATE hangs the guest past the 300 s idle timeout (#1496).",
           "gap": "GAP-01",

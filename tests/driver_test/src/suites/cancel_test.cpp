@@ -1551,13 +1551,10 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
   }
 }
 
-// Known dokan3.sys Driver Verifier 0xC9 (0x7) BugCheck tracked as GAP-12
-// (#1403) in baselines/dokan_driver.json (skip_crash): when CancelIoEx races
-// FSCTL_EVENT_WRITE, DokanEventWrite (sys/event.c) calls
-// IoSetCancelRoutine(writeIrp, DokanIrpCancelRoutine) while IoCancelIrp has
-// already cleared CancelRoutine to NULL, re-installing DokanIrpCancelRoutine
-// without clearing it back to NULL before DokanIrpCancelRoutine completes the
-// IRP.
+// Regression guard (#1403): verifies CancelIoEx racing FSCTL_EVENT_WRITE on
+// > 32 KiB non-buffered writes never re-installs DokanIrpCancelRoutine after
+// IoCancelIrp clears it (Driver Verifier 0xC9/0x7) and leaves subsequent large
+// writes functional.
 TEST(CancelSuite, LargeNonBufferedWriteCancelRacesEventWrite) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();

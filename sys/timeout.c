@@ -139,7 +139,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
       PFILE_OBJECT fileObject = irpSp->FileObject;
       if (fileObject != NULL) {
         PDokanCCB ccb = fileObject->FsContext2;
-        if (ccb != NULL) {
+        if (ccb != NULL && GetIdentifierType(ccb) == CCB) {
           OplockDebugRecordFlag(ccb->Fcb,
                                 canceled ? DOKAN_OPLOCK_DEBUG_CANCELED_CREATE
                                          : DOKAN_OPLOCK_DEBUG_TIMED_OUT_CREATE);
