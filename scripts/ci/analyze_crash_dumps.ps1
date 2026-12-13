@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Analyzes MEMORY.DMP.7z crash dumps collected from the CI test VMs with kd.exe.
+    Analyzes MEMORY.DMP.7z and fallback MINIDUMP.DMP.7z crash dumps collected from CI test VMs with kd.exe.
 
 .DESCRIPTION
-    For every <DumpsRoot>\<artifact>\MEMORY.DMP.7z, runs kd.exe with dokan3.sys/dokan3.pdb from
-    <SymbolsDir> plus the Microsoft symbol server, writes the full report to <OutputDir>, and adds
-    a summary (bugcheck code, faulting module, excerpted report in a collapsed section) to the job summary.
+    For every <DumpsRoot>\<artifact>\MEMORY.DMP.7z (or MINIDUMP.DMP.7z fallback), runs kd.exe with
+    dokan3.sys/dokan3.pdb from <SymbolsDir> plus the Microsoft symbol server, writes the full report
+    to <OutputDir>, and adds a summary (bugcheck code, faulting module, excerpted report in a
+    collapsed section) to the job summary.
     The command set is a superset of the former AppVeyor one (!analyze -v; kp; dv /t /i /V), extended
     with !running, !locks and !stacks for hangs that the CI turns into dumps with an NMI.
 #>
@@ -152,12 +153,12 @@ if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
     throw "7z.exe not found at $sevenZip"
 }
 
-$archives = @(Get-ChildItem -Path $DumpsRoot -Recurse -Filter 'MEMORY.DMP.7z' -File -ErrorAction SilentlyContinue)
+$archives = @(Get-ChildItem -Path $DumpsRoot -Recurse -Include 'MEMORY.DMP.7z', 'MINIDUMP.DMP.7z' -File -ErrorAction SilentlyContinue | Sort-Object FullName)
 if ($archives.Count -eq 0) {
     if ($RequireDump) {
-        throw "No MEMORY.DMP.7z found under $DumpsRoot."
+        throw "No MEMORY.DMP.7z or MINIDUMP.DMP.7z found under $DumpsRoot."
     }
-    Write-Host "No MEMORY.DMP.7z found under $DumpsRoot."
+    Write-Host "No MEMORY.DMP.7z or MINIDUMP.DMP.7z found under $DumpsRoot."
     exit 0
 }
 
@@ -193,9 +194,18 @@ $commandFile = Join-Path $tempRoot 'kd_commands.txt'
 
 $failed = $false
 foreach ($archive in $archives) {
-    $label = Split-Path -Leaf (Split-Path -Parent $archive.FullName)
-    Write-Host "=== Analyzing $label ($([Math]::Round($archive.Length / 1MB, 1)) MB) ===" -ForegroundColor Yellow
-    $extractDir = Join-Path $tempRoot "dump-$label"
+    $archiveDir = Split-Path -Parent $archive.FullName
+    $label = Split-Path -Leaf $archiveDir
+    $isMinidump = $archive.Name -ieq 'MINIDUMP.DMP.7z'
+    $expectedMember = if ($isMinidump) { 'MINIDUMP.DMP' } else { 'MEMORY.DMP' }
+    $kindTag = if ($isMinidump) { ' (minidump fallback)' } else { '' }
+    $reportStem = if ($isMinidump -and (Test-Path -LiteralPath (Join-Path $archiveDir 'MEMORY.DMP.7z') -PathType Leaf)) {
+        "$label-minidump"
+    } else {
+        $label
+    }
+    Write-Host "=== Analyzing $label$kindTag ($([Math]::Round($archive.Length / 1MB, 1)) MB) ===" -ForegroundColor Yellow
+    $extractDir = Join-Path $tempRoot "dump-$reportStem"
     Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
@@ -203,7 +213,7 @@ foreach ($archive in $archives) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $extractOutput = @(& $sevenZip e -y "-o$extractDir" -- $archive.FullName MEMORY.DMP 2>&1 |
+            $extractOutput = @(& $sevenZip e -y "-o$extractDir" -- $archive.FullName $expectedMember 2>&1 |
                 ForEach-Object { "$_" })
             $extractExitCode = $LASTEXITCODE
         } finally {
@@ -211,14 +221,14 @@ foreach ($archive in $archives) {
         }
         if ($extractExitCode -ne 0) {
             Write-Host ($extractOutput | Select-Object -Last 20 | Out-String)
-            Write-Host "::error::7z failed to extract MEMORY.DMP from $($archive.FullName) (exit code $extractExitCode)"
+            Write-Host "::error::7z failed to extract $expectedMember from $($archive.FullName) (exit code $extractExitCode)"
             $failed = $true
             continue
         }
 
-        $dump = Join-Path $extractDir 'MEMORY.DMP'
+        $dump = Join-Path $extractDir $expectedMember
         if (-not (Test-Path -LiteralPath $dump -PathType Leaf)) {
-            Write-Host "::error::MEMORY.DMP not found after extracting $($archive.FullName)"
+            Write-Host "::error::$expectedMember not found after extracting $($archive.FullName)"
             $failed = $true
             continue
         }
@@ -243,18 +253,18 @@ foreach ($archive in $archives) {
     }
 
     $reportText = $report -join "`n"
-    $reportFile = Join-Path $OutputDir "$label.txt"
+    $reportFile = Join-Path $OutputDir "$reportStem.txt"
     [System.IO.File]::WriteAllText($reportFile, $reportText)
 
     if ($reportText -notmatch 'BUGCHECK_CODE') {
         Write-Host ($report | Select-Object -Last 40 | Out-String)
-        Write-Host "::error::kd.exe did not produce a bugcheck analysis for $label"
+        Write-Host "::error::kd.exe did not produce a bugcheck analysis for $label$kindTag"
         $failed = $true
         continue
     }
 
     $safeLabel = $label -replace '`', "'"
-    $summary = @("## Crash dump: ``$safeLabel``", '')
+    $summary = @("## Crash dump: ``$safeLabel``$kindTag", '')
     foreach ($key in @('BUGCHECK_CODE', 'BUGCHECK_P1', 'BUGCHECK_P2', 'BUGCHECK_P3', 'BUGCHECK_P4', 'PROCESS_NAME', 'MODULE_NAME', 'IMAGE_NAME', 'FAILURE_BUCKET_ID')) {
         $match = [regex]::Match($reportText, "(?m)^${key}:\s*(.+)$")
         if ($match.Success) {

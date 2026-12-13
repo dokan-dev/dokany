@@ -405,6 +405,8 @@ try {
 
     # The image clears the pagefile at shutdown only so the bake compacts well; skip that for test VMs.
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0
+    # Keep MEMORY.DMP when free space on the 20 GiB VM disk is below Windows' default auto-delete threshold.
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name 'AlwaysKeepMemoryDump' -Type DWord -Value 1
 
     if ((& bcdedit.exe /enum '{current}' | Out-String) -notmatch 'testsigning\s+Yes') {
         throw 'Test signing is not enabled in this image.'

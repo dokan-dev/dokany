@@ -520,6 +520,7 @@ PY
 }
 
 DUMP_COLLECTED=false
+MINIDUMP_COLLECTED=false
 # Failure-only guest diagnostics (System/Application/TaskScheduler/WMI events, live test processes,
 # and trampoline files/task state). Runs collect_guest_diagnostics.ps1 staged into C:\ci\ so it
 # never slows passing runs or interferes with MEMORY.DMP collection.
@@ -528,14 +529,83 @@ collect_failure_diagnostics() {
   local diag_file="$RESULTS_DIR/guest_diagnostics${scenario_tag:+-$scenario_tag}.txt"
   log "Collecting failure diagnostics -> $diag_file"
   {
-    printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED"
+    printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\nMinidump collected: %s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED" "$MINIDUMP_COLLECTED"
     timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 '& C:\ci\collect_guest_diagnostics.ps1'
   } > "$diag_file" 2>&1 || true
 }
 
 has_hv_crash_log() {
   [[ -s "$QEMU_CRASH_LOG" ]] && grep -Fq 'HV crash parameters:' "$QEMU_CRASH_LOG"
+}
+
+# Prints concise C: free space, pagefile, CrashControl, and dump-related System events directly to
+# the job log when MEMORY.DMP is not collected after a crash, NMI, reset, or self-test. Queries each
+# provider separately so an unregistered provider never suppresses the rest and boot-time event
+# volume cannot push early crash-dump entries out of a fixed window.
+log_missing_dump_diagnostics() {
+  local ps_cmd
+  read -r -d '' ps_cmd <<'PS' || true
+$drive = Get-PSDrive -Name C -ErrorAction SilentlyContinue
+if ($null -ne $drive) {
+  Write-Output ('C: FreeBytes={0} UsedBytes={1}' -f $drive.Free, $drive.Used)
+}
+$pf = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
+if ($pf.Count -eq 0) {
+  Write-Output 'PageFileUsage: (none)'
+} else {
+  foreach ($p in $pf) {
+    Write-Output ('PageFile: {0} AllocatedMB={1} PeakMB={2}' -f $p.Name, $p.AllocatedBaseSize, $p.PeakUsage)
+  }
+}
+$cc = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction SilentlyContinue
+if ($null -ne $cc) {
+  Write-Output ('CrashControl: CrashDumpEnabled={0} AutoReboot={1} AlwaysKeepMemoryDump={2} DumpFile={3}' -f $cc.CrashDumpEnabled, $cc.AutoReboot, $cc.AlwaysKeepMemoryDump, $cc.DumpFile)
+}
+$providers = @('volmgr', 'SaveDump', 'Microsoft-Windows-WER-SystemErrorReporting', 'Microsoft-Windows-Kernel-Power')
+$rawEvents = foreach ($prov in $providers) {
+  Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $prov } -MaxEvents 25 -ErrorAction SilentlyContinue
+}
+$events = @($rawEvents | Sort-Object TimeCreated -Descending | Select-Object -First 25)
+if ($events.Count -eq 0) {
+  Write-Output 'Crash-dump System events: (none)'
+} else {
+  foreach ($ev in $events) {
+    $ts = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('o') } else { '<n/a>' }
+    $msg = if ($null -ne $ev.Message) { ($ev.Message -replace '\r?\n', ' ').Trim() } else { '' }
+    if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) + '...' }
+    Write-Output ('[{0}] Id={1} Level={2} Provider={3} :: {4}' -f $ts, $ev.Id, $ev.LevelDisplayName, $ev.ProviderName, $msg)
+  }
+}
+PS
+  log "Collecting crash-dump System events and C:/CrashControl state (MEMORY.DMP not collected)"
+  # shellcheck disable=SC2029 # PowerShell executed verbatim on the guest.
+  timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$ps_cmd" || true
+}
+
+# Copies and compresses the newest non-empty minidump as MINIDUMP.DMP.7z when MEMORY.DMP is not
+# collected. Pass "false" when probing opportunistically after a MEMORY.DMP copy/compression failure
+# so an absent minidump prints a note instead of an ERROR.
+collect_minidump_fallback() {
+  local expect_present="${1:-true}" minidump_name=""
+  minidump_name="$(timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 \
+    "Get-ChildItem -LiteralPath 'C:\Windows\Minidump' -Filter '*.dmp' -File -ErrorAction SilentlyContinue | Where-Object { \$_.Length -gt 0 } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 -ExpandProperty Name" \
+    2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -z "$minidump_name" && "$expect_present" != true ]]; then
+    echo "No fallback minidump found in C:\\Windows\\Minidump."
+    return 0
+  fi
+  rm -f "$WORK_DIR/MINIDUMP.DMP" "$RESULTS_DIR/MINIDUMP.DMP.7z"
+  if [[ "$minidump_name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*\.[dD][mM][pP]$ ]] \
+      && scp "${SCP_OPTS[@]}" "Administrator@127.0.0.1:C:/Windows/Minidump/${minidump_name}" "$WORK_DIR/MINIDUMP.DMP" \
+      && 7z a -t7z -mx=3 "$RESULTS_DIR/MINIDUMP.DMP.7z" "$WORK_DIR/MINIDUMP.DMP" >/dev/null; then
+    rm -f "$WORK_DIR/MINIDUMP.DMP"
+    echo "MINIDUMP.DMP.7z: $(du -h "$RESULTS_DIR/MINIDUMP.DMP.7z" | cut -f1) (source: C:\\Windows\\Minidump\\${minidump_name}, NMI injected: $NMI_INJECTED)"
+    MINIDUMP_COLLECTED=true
+  else
+    rm -f "$WORK_DIR/MINIDUMP.DMP" "$RESULTS_DIR/MINIDUMP.DMP.7z"
+    echo "ERROR: failed to collect or compress fallback minidump '${minidump_name:-<none>}' from C:\\Windows\\Minidump." >&2
+  fi
 }
 
 # Brings the guest back after a crash or hang if needed, then copies logs, scorecards and MEMORY.DMP.
@@ -654,6 +724,7 @@ collect_results() {
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -MaxEvents 3 -ErrorAction SilentlyContinue |
       Format-List TimeCreated, Message
     if (Test-Path -LiteralPath \$dump) { exit 42 }
+    if (Get-ChildItem -LiteralPath 'C:\Windows\Minidump' -Filter '*.dmp' -File -ErrorAction SilentlyContinue | Where-Object { \$_.Length -gt 0 } | Select-Object -First 1) { exit 43 }
     exit 0
   " > "$BUGCHECK_LOG" || dump_rc=$?
   cat "$BUGCHECK_LOG"
@@ -680,14 +751,27 @@ collect_results() {
     else
       rm -f "$WORK_DIR/MEMORY.DMP" "$RESULTS_DIR/MEMORY.DMP.7z"
       echo "ERROR: failed to collect or compress C:\\Windows\\MEMORY.DMP." >&2
+      collect_minidump_fallback false
     fi
-  elif [[ "$NMI_INJECTED" == true ]]; then
-    echo "ERROR: an NMI was injected but Windows wrote no MEMORY.DMP." >&2
-  elif [[ "$SYSTEM_RESET_USED" == true ]]; then
-    echo "ERROR: guest required system_reset recovery but Windows wrote no MEMORY.DMP." >&2
+  elif [[ $dump_rc -eq 43 ]]; then
+    echo "WARNING: C:\\Windows\\MEMORY.DMP is missing; attempting fallback minidump collection from C:\\Windows\\Minidump." >&2
+    collect_minidump_fallback true
+  fi
+  if [[ "$DUMP_COLLECTED" != true ]]; then
+    if [[ $dump_rc -ne 42 ]]; then
+      if [[ "$NMI_INJECTED" == true ]]; then
+        echo "ERROR: an NMI was injected but Windows wrote no MEMORY.DMP." >&2
+      elif [[ "$SYSTEM_RESET_USED" == true ]]; then
+        echo "ERROR: guest required system_reset recovery but Windows wrote no MEMORY.DMP." >&2
+      fi
+    fi
+    if [[ $dump_rc -eq 42 || $dump_rc -eq 43 || $expect_crash -ne 0 || "$SIMULATE" != "none" ]] \
+        || grep -q '[^[:space:]]' "$BUGCHECK_LOG"; then
+      log_missing_dump_diagnostics
+    fi
   fi
 
-  if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 || "$SYSTEM_RESET_USED" == true ) ]]; then
+  if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 || $dump_rc -eq 43 || "$SYSTEM_RESET_USED" == true ) ]]; then
     collect_failure_diagnostics "$test_rc" "$dump_rc" "$scenario_tag"
   fi
 
@@ -699,7 +783,7 @@ collect_results() {
   done
   stop_qemu
 
-  [[ $dump_rc -eq 0 && "$DUMP_COLLECTED" != true && "$NMI_INJECTED" != true && "$SYSTEM_RESET_USED" != true ]]
+  [[ $dump_rc -eq 0 && "$DUMP_COLLECTED" != true && "$MINIDUMP_COLLECTED" != true && "$NMI_INJECTED" != true && "$SYSTEM_RESET_USED" != true ]]
 }
 
 validate_payload
@@ -707,6 +791,7 @@ validate_payload
 NMI_INJECTED=false
 SYSTEM_RESET_USED=false
 DUMP_COLLECTED=false
+MINIDUMP_COLLECTED=false
 boot_secs=0
 boot_retries=0
 test_secs=0
@@ -756,6 +841,7 @@ run_installer_scenario() {
   NMI_INJECTED=false
   SYSTEM_RESET_USED=false
   DUMP_COLLECTED=false
+  MINIDUMP_COLLECTED=false
   TEST_TIMEOUT_REASON=""
 
   if ! boot_guest "shard=installer, scenario=${scenario}" "${scenario}-"; then
@@ -768,8 +854,9 @@ run_installer_scenario() {
     echo "ERROR: failed to stage installer files for ${scenario}." >&2
     scen_rc=1
   else
-    # The baked image clears the pagefile at shutdown only so baking compacts well; skip that on test overlays.
-    guest_ssh "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0" || echo "WARNING: failed to disable ClearPageFileAtShutdown." >&2
+    # The baked image clears the pagefile at shutdown only so baking compacts well, and its 20 GiB disk
+    # leaves free space below Windows' default auto-delete threshold for MEMORY.DMP.
+    guest_ssh "\$ErrorActionPreference = 'Stop'; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl' -Name 'AlwaysKeepMemoryDump' -Type DWord -Value 1" || echo "WARNING: failed to configure crash-dump preservation registry values." >&2
     base_cmd="& C:\\ci\\verify_installer_coexistence.ps1 -Dokan3Installer C:\\ci\\DokanSetup.exe -Dokan2Installer C:\\ci\\DokanSetup_v2.exe -Scenario ${scenario} -StateFile C:\\ci\\state.json -LogDir C:\\ci\\installer-logs\\${scenario} -InstallDevFiles \$true -CleanupSurvivor"
     pre_cmd="${base_cmd} -Phase PreReboot -ResultsJson C:\\ci\\installer-results\\${scenario}_pre.json"
     log "Running installer scenario ${scenario} (PreReboot, timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
@@ -823,6 +910,7 @@ run_installer_scenario() {
 
 rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/installer-logs" \
   "$RESULTS_DIR/installer-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
+  "$RESULTS_DIR/MINIDUMP.DMP.7z" \
   "$RESULTS_DIR"/no-ssh-*.ppm "$RESULTS_DIR/hang-screen.ppm" \
   "$RESULTS_DIR/boot-stall-diag.txt" \
   "$RESULTS_DIR"/qemu-guest-errors*.log \
@@ -870,6 +958,7 @@ Tests:                 ${test_secs}s (exit code $test_rc)
 NMI injected:          $NMI_INJECTED
 System reset used:     $SYSTEM_RESET_USED
 Crash dump collected:  $DUMP_COLLECTED
+Minidump collected:    $MINIDUMP_COLLECTED
 EOF
 
 if [[ "$SIMULATE" != "none" ]]; then

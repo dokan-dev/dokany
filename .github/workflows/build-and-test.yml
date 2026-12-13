@@ -807,6 +807,7 @@ jobs:
           path: |
             ${{ runner.temp }}/vm-results/
             !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+            !${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z
           if-no-files-found: ignore
           retention-days: 14
 
@@ -817,11 +818,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf "$RUNNER_TEMP/crash-upload"
-          if [[ -f "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" ]]; then
-            dir="$RUNNER_TEMP/crash-upload/crash-dump-${OS_ID}-${SHARD}-a${GITHUB_RUN_ATTEMPT}"
-            mkdir -p "$dir"
-            mv "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" "$dir/MEMORY.DMP.7z"
-          fi
+          for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do
+            if [[ -f "$RUNNER_TEMP/vm-results/$dump_archive" ]]; then
+              dir="$RUNNER_TEMP/crash-upload/crash-dump-${OS_ID}-${SHARD}-a${GITHUB_RUN_ATTEMPT}"
+              mkdir -p "$dir"
+              mv "$RUNNER_TEMP/vm-results/$dump_archive" "$dir/$dump_archive"
+            fi
+          done
 
       - name: Upload crash dump
         if: always()
@@ -937,6 +940,7 @@ jobs:
           path: |
             ${{ runner.temp }}/vm-results/
             !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+            !${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z
           if-no-files-found: ignore
           retention-days: 14
 
@@ -944,11 +948,13 @@ jobs:
         if: always()
         run: |
           rm -rf "$RUNNER_TEMP/crash-upload"
-          if [[ -f "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" ]]; then
-            dir="$RUNNER_TEMP/crash-upload/crash-dump-server2022-installer-a${GITHUB_RUN_ATTEMPT}"
-            mkdir -p "$dir"
-            mv "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" "$dir/MEMORY.DMP.7z"
-          fi
+          for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do
+            if [[ -f "$RUNNER_TEMP/vm-results/$dump_archive" ]]; then
+              dir="$RUNNER_TEMP/crash-upload/crash-dump-server2022-installer-a${GITHUB_RUN_ATTEMPT}"
+              mkdir -p "$dir"
+              mv "$RUNNER_TEMP/vm-results/$dump_archive" "$dir/$dump_archive"
+            fi
+          done
 
       - name: Upload crash dump
         if: always()
@@ -1018,6 +1024,7 @@ jobs:
           path: |
             ${{ runner.temp }}/vm-results/
             !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+            !${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z
           if-no-files-found: ignore
           retention-days: 7
 
@@ -1027,11 +1034,13 @@ jobs:
           SIMULATE: ${{ inputs.crash_selftest }}
         run: |
           rm -rf "$RUNNER_TEMP/crash-upload"
-          if [[ -f "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" ]]; then
-            dir="$RUNNER_TEMP/crash-upload/crash-dump-selftest-${SELFTEST_OS}-${SIMULATE}-a${GITHUB_RUN_ATTEMPT}"
-            mkdir -p "$dir"
-            mv "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" "$dir/MEMORY.DMP.7z"
-          fi
+          for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do
+            if [[ -f "$RUNNER_TEMP/vm-results/$dump_archive" ]]; then
+              dir="$RUNNER_TEMP/crash-upload/crash-dump-selftest-${SELFTEST_OS}-${SIMULATE}-a${GITHUB_RUN_ATTEMPT}"
+              mkdir -p "$dir"
+              mv "$RUNNER_TEMP/vm-results/$dump_archive" "$dir/$dump_archive"
+            fi
+          done
 
       - name: Upload crash dump
         if: always()
