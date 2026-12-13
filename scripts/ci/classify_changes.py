@@ -111,9 +111,12 @@ CODEQL_FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
 })
 
 # Exact files outside tests/driver_test/ that affect the tests/driver_test
-# CodeQL run (public headers, shared fstest CMake/sources, build scripts).
+# CodeQL run (public headers, shared dokan/fstest sources, build scripts).
 CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'dokan/dokan.h',
+    'dokan/dokan_filename.h',
+    'dokan/dokan_filename.c',
+    'dokan/list.h',
     'sys/public.h',
     'tests/fstest/CMakeLists.txt',
     'tests/fstest/deps.json',

@@ -23,7 +23,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokani.h"
 
 VOID DispatchCleanup(PDOKAN_IO_EVENT IoEvent) {
-  CheckFileName(IoEvent->EventContext->Operation.Cleanup.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
@@ -42,10 +45,10 @@ VOID DispatchCleanup(PDOKAN_IO_EVENT IoEvent) {
 
   if (IoEvent->DokanInstance->DokanOperations->Cleanup) {
     // ignore return value
-    IoEvent->DokanInstance->DokanOperations->Cleanup(
-        IoEvent->EventContext->Operation.Cleanup.FileName,
-        &IoEvent->DokanFileInfo);
+    IoEvent->DokanInstance->DokanOperations->Cleanup(fileName->Buffer,
+                                                     &IoEvent->DokanFileInfo);
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

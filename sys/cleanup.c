@@ -199,13 +199,10 @@ Return Value:
                         /*Length=*/0, /*Purge=*/TRUE,
                         /*FlushImageSection=*/TRUE);
 
-  DokanFCBLockRW(fcb);
-
-  eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+  eventLength = sizeof(EVENT_CONTEXT);
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
-    DokanFCBUnlock(fcb);
     fileObject->Flags |= FO_CLEANUP_COMPLETE;
     DokanExecuteCleanup(RequestContext);
     return STATUS_SUCCESS;
@@ -216,13 +213,6 @@ Return Value:
   eventContext->Context = ccb->UserContext;
   eventContext->FileFlags |=
       DokanCCBFlagsGet(ccb) | (deletePending ? DOKAN_DELETE_ON_CLOSE : 0);
-
-  // copy the filename to EventContext from ccb
-  eventContext->Operation.Cleanup.FileNameLength = fcb->FileName.Length;
-  RtlCopyMemory(eventContext->Operation.Cleanup.FileName,
-                fcb->FileName.Buffer, fcb->FileName.Length);
-
-  DokanFCBUnlock(fcb);
 
   // Register this IRP to the pending IRP list. If synchronous registration
   // fails (e.g. unmount, cancellation, or OOM), tear down local handle state

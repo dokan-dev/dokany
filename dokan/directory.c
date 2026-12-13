@@ -333,6 +333,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_DIR_LIST DirList,
 }
 
 static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
+                                             LPCWSTR DirectoryName,
                                              PDOKAN_DIR_LIST DirList,
                                              BOOL FilterPattern) {
   BOOLEAN currentFolder = FALSE;
@@ -342,8 +343,7 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
 
   assert(DirList);
 
-  if (DokanIsVolumeRootPath(
-          IoEvent->EventContext->Operation.Directory.DirectoryName)) {
+  if (DokanIsVolumeRootPath(DirectoryName)) {
     return TRUE;
   }
 
@@ -465,6 +465,7 @@ static NTSTATUS WriteDirectoryResults(PDOKAN_IO_EVENT EventInfo,
 
 static NTSTATUS InvokeFindFilesChunk(PDOKAN_IO_EVENT IoEvent,
                                      PDOKAN_OPEN_INFO OpenInfo,
+                                     LPCWSTR DirectoryName,
                                      LPCWSTR SearchPattern, ULONG FindFlags,
                                      PBOOLEAN UnimplementedFindFilesWithPattern,
                                      PBOOL PatternFilterNeeded) {
@@ -476,9 +477,8 @@ static NTSTATUS InvokeFindFilesChunk(PDOKAN_IO_EVENT IoEvent,
   if (!*UnimplementedFindFilesWithPattern &&
       IoEvent->DokanInstance->DokanOperations->FindFilesWithPattern) {
     status = IoEvent->DokanInstance->DokanOperations->FindFilesWithPattern(
-        IoEvent->EventContext->Operation.Directory.DirectoryName,
-        SearchPattern ? SearchPattern : L"*", DokanFillFileData, FindFlags,
-        &IoEvent->DokanFileInfo);
+        DirectoryName, SearchPattern ? SearchPattern : L"*", DokanFillFileData,
+        FindFlags, &IoEvent->DokanFileInfo);
     if (status == STATUS_NOT_IMPLEMENTED) {
       *UnimplementedFindFilesWithPattern = TRUE;
       EnterCriticalSection(&OpenInfo->CriticalSection);
@@ -496,8 +496,8 @@ static NTSTATUS InvokeFindFilesChunk(PDOKAN_IO_EVENT IoEvent,
       findFilesFlags &= ~(ULONG)DOKAN_FIND_SINGLE_ENTRY;
     }
     status = IoEvent->DokanInstance->DokanOperations->FindFiles(
-        IoEvent->EventContext->Operation.Directory.DirectoryName,
-        DokanFillFileData, findFilesFlags, &IoEvent->DokanFileInfo);
+        DirectoryName, DokanFillFileData, findFilesFlags,
+        &IoEvent->DokanFileInfo);
   }
 
   return status;
@@ -507,6 +507,7 @@ static NTSTATUS InvokeFindFilesChunk(PDOKAN_IO_EVENT IoEvent,
 // CriticalSection). Never holds CriticalSection across filesystem callbacks.
 static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
                                                    PDOKAN_OPEN_INFO openInfo,
+                                                   LPCWSTR DirectoryName,
                                                    PWCHAR searchPattern) {
   ULONG startIndex = IoEvent->EventContext->Operation.Directory.FileIndex;
   NTSTATUS status = STATUS_SUCCESS;
@@ -609,9 +610,9 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
 
   for (;;) {
     BOOL patternFilterNeeded = FALSE;
-    fsStatus = InvokeFindFilesChunk(IoEvent, openInfo, searchPattern, findFlags,
-                                    &unimplementedFindFilesWithPattern,
-                                    &patternFilterNeeded);
+    fsStatus = InvokeFindFilesChunk(
+        IoEvent, openInfo, DirectoryName, searchPattern, findFlags,
+        &unimplementedFindFilesWithPattern, &patternFilterNeeded);
 
     if (fsStatus == STATUS_PENDING) {
       DbgPrint("Dokan Error: DispatchDirectoryInformation() failed because "
@@ -645,7 +646,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
     if (isInitialChunk) {
       // When FilterDirectoryList runs next, defer wildcard matching of '.'/'..'
       // to it so they are evaluated once rather than twice.
-      if (!AddMissingCurrentAndParentFolder(IoEvent, dirList,
+      if (!AddMissingCurrentAndParentFolder(IoEvent, DirectoryName, dirList,
                                             !patternFilterNeeded)) {
         fsStatus = STATUS_NO_MEMORY;
         break;
@@ -724,7 +725,6 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
       IoEvent->EventContext->Operation.Directory.FileInformationClass;
   ULONG startIndex = IoEvent->EventContext->Operation.Directory.FileIndex;
   PDOKAN_OPEN_INFO openInfo = IoEvent->DokanOpenInfo;
-  BOOLEAN allocatedOpenInfo = FALSE;
 
   DbgPrint(
       "###FindFiles file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",
@@ -732,15 +732,19 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
       IoEvent->DokanOpenInfo != NULL ? IoEvent->DokanOpenInfo->EventId : -1,
       IoEvent);
 
-  CheckFileName(IoEvent->EventContext->Operation.Directory.DirectoryName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent,
                        IoEvent->EventContext->Operation.Directory.BufferLength,
                        /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
 
-  if (IoEvent->DokanOpenInfo != NULL && !IoEvent->DokanFileInfo.IsDirectory) {
+  if (!IoEvent->DokanFileInfo.IsDirectory) {
     DbgPrint("Dokan Information: Directory enumeration on non-directory\n");
+    DokanFilenameStringRelease(fileName);
     IoEvent->EventResult->BufferLength = 0;
     IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
     EventCompletion(IoEvent);
@@ -752,6 +756,7 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
     DbgPrint("Dokan Information: Unsupported file information class %d\n",
              fileInfoClass);
     // send directory info to driver
+    DokanFilenameStringRelease(fileName);
     IoEvent->EventResult->BufferLength = 0;
     IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
     EventCompletion(IoEvent);
@@ -762,31 +767,15 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
 
   PWCHAR searchPattern = GetDirectorySearchPattern(IoEvent);
 
-  if (!openInfo) {
-    openInfo = PopFileOpenInfo();
-    if (!openInfo) {
-      IoEvent->EventResult->BufferLength = 0;
-      IoEvent->EventResult->Status = STATUS_NO_MEMORY;
-      EventCompletion(IoEvent);
-      return;
-    }
-    allocatedOpenInfo = TRUE;
-  }
-
   EnterCriticalSection(&openInfo->DirScanLock);
-  NTSTATUS status =
-      DispatchDirectoryInformationLocked(IoEvent, openInfo, searchPattern);
+  NTSTATUS status = DispatchDirectoryInformationLocked(
+      IoEvent, openInfo, fileName->Buffer, searchPattern);
   LeaveCriticalSection(&openInfo->DirScanLock);
 
+  DokanFilenameStringRelease(fileName);
   IoEvent->EventResult->Status = status;
   EventCompletion(IoEvent);
-
-  if (allocatedOpenInfo) {
-    PushFileOpenInfo(openInfo);
-  }
 }
-
-typedef WCHAR(NTAPI *PFN_RTL_UPCASE_UNICODE_CHAR)(WCHAR SourceCharacter);
 
 static WCHAR NTAPI DokanFallbackUpcaseUnicodeChar(WCHAR SourceCharacter) {
   WCHAR out = SourceCharacter;
@@ -801,9 +790,9 @@ static WCHAR NTAPI DokanFallbackUpcaseUnicodeChar(WCHAR SourceCharacter) {
 // does not link ntdll.lib) so case-insensitive matching uses the OS Unicode
 // case-folding table per [MS-FSA 2.1.4.4], with an invariant-locale
 // LCMapStringEx fallback if ntdll export lookup fails.
-static PFN_RTL_UPCASE_UNICODE_CHAR DokanGetUpcaseUnicodeCharFn(VOID) {
+DOKAN_UPCASE_WCHAR_FN DokanGetUpcaseUnicodeCharFn(VOID) {
   static INIT_ONCE initOnce = INIT_ONCE_STATIC_INIT;
-  static PFN_RTL_UPCASE_UNICODE_CHAR upcaseFn = DokanFallbackUpcaseUnicodeChar;
+  static DOKAN_UPCASE_WCHAR_FN upcaseFn = DokanFallbackUpcaseUnicodeChar;
 
   BOOL pending = FALSE;
   if (InitOnceBeginInitialize(&initOnce, 0, &pending, NULL) && pending) {
@@ -869,7 +858,7 @@ DokanIsNameInExpression(_In_opt_ LPCWSTR Expression, // matching pattern
     }
   }
 
-  PFN_RTL_UPCASE_UNICODE_CHAR upcaseFn =
+  DOKAN_UPCASE_WCHAR_FN upcaseFn =
       IgnoreCase ? DokanGetUpcaseUnicodeCharFn() : NULL;
 
   if (!hasWildcard) {

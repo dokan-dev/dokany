@@ -573,7 +573,8 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
     fileInfo->EventId = 0;
     fileInfo->IsDirectory = FALSE;
     fileInfo->OpenCount = 0;
-    fileInfo->CloseFileName = NULL;
+    fileInfo->NameSlot = NULL;
+    fileInfo->ClosePending = FALSE;
     fileInfo->CloseUserContext = 0;
     fileInfo->EventContext = NULL;
   }
@@ -582,6 +583,7 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
 
 VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
   assert(FileInfo);
+  assert(FileInfo->NameSlot == NULL);
   PDOKAN_DIR_LIST dirList = NULL;
   EnterCriticalSection(&FileInfo->CriticalSection);
   {
@@ -594,6 +596,7 @@ VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
       dirList = FileInfo->DirList;
       FileInfo->DirList = NULL;
     }
+    FileInfo->ClosePending = FALSE;
     FileInfo->MoreItems = FALSE;
     FileInfo->BaseIndex = 0;
   }

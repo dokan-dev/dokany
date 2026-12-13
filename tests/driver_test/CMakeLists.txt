@@ -1,11 +1,15 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(dokan_driver_test LANGUAGES CXX)
+project(dokan_driver_test LANGUAGES C CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR
       "dokan_driver_test targets Windows kernel driver APIs and requires WIN32.")
 endif()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,10 +66,12 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/teardown_and_mount_test.cpp
     src/suites/ioctl_security_and_bounds_test.cpp
     src/suites/notifications_test.cpp
-    src/suites/paging_and_fcb_lock_test.cpp)
+    src/suites/paging_and_fcb_lock_test.cpp
+    src/suites/dokan_filename_test.cpp)
 
 add_executable(dokan_driver_test
     src/main.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})
 
@@ -90,7 +96,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
   endif()
 elseif(MSVC)
   target_compile_options(dokan_driver_test PRIVATE
-      /W4 /permissive- /utf-8 /Zc:__cplusplus /MP)
+      /W4 /utf-8 /MP
+      $<$<COMPILE_LANGUAGE:CXX>:/permissive-;/Zc:__cplusplus>)
   if(DRIVER_TEST_WERROR)
     target_compile_options(dokan_driver_test PRIVATE /WX)
   endif()

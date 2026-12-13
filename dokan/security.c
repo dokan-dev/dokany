@@ -140,7 +140,10 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
   ULONG lengthNeeded = 0;
 
-  CheckFileName(IoEvent->EventContext->Operation.Security.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent,
                        IoEvent->EventContext->Operation.Security.BufferLength,
@@ -156,7 +159,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
 
   if (IoEvent->DokanInstance->DokanOperations->GetFileSecurity) {
     status = IoEvent->DokanInstance->DokanOperations->GetFileSecurity(
-        IoEvent->EventContext->Operation.Security.FileName,
+        fileName->Buffer,
         &IoEvent->EventContext->Operation.Security.SecurityInformation,
         &IoEvent->EventResult->Buffer,
         IoEvent->EventContext->Operation.Security.BufferLength, &lengthNeeded,
@@ -165,7 +168,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
 
   if (status == STATUS_NOT_IMPLEMENTED) {
     status = DefaultGetFileSecurity(
-        IoEvent->EventContext->Operation.Security.FileName,
+        fileName->Buffer,
         &IoEvent->EventContext->Operation.Security.SecurityInformation,
         &IoEvent->EventResult->Buffer,
         IoEvent->EventContext->Operation.Security.BufferLength, &lengthNeeded,
@@ -186,6 +189,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
     }
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }
 
@@ -193,7 +197,10 @@ VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
   PSECURITY_DESCRIPTOR securityDescriptor;
 
-  CheckFileName(IoEvent->EventContext->Operation.SetSecurity.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
@@ -210,14 +217,16 @@ VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
 
   if (IoEvent->DokanInstance->DokanOperations->SetFileSecurity) {
     status = IoEvent->DokanInstance->DokanOperations->SetFileSecurity(
-        IoEvent->EventContext->Operation.SetSecurity.FileName,
+        fileName->Buffer,
         &IoEvent->EventContext->Operation.SetSecurity.SecurityInformation,
         securityDescriptor,
-        IoEvent->EventContext->Operation.SetSecurity.BufferLength, &IoEvent->DokanFileInfo);
+        IoEvent->EventContext->Operation.SetSecurity.BufferLength,
+        &IoEvent->DokanFileInfo);
   }
 
   IoEvent->EventResult->Status = status;
   IoEvent->EventResult->BufferLength = 0;
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

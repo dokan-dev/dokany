@@ -155,13 +155,8 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    if (!fcbLocked) {
-      DokanFCBLockRO(fcb);
-      fcbLocked = TRUE;
-    }
-
     // If the request is not handled by the switch case we send it to userland.
-    eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+    eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
     if (eventContext == NULL) {
@@ -175,11 +170,6 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
     // bytes length which is able to be returned
     eventContext->Operation.File.BufferLength =
         RequestContext->IrpSp->Parameters.QueryFile.Length;
-
-    // copy file name to EventContext from FCB
-    eventContext->Operation.File.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.File.FileName, fcb->FileName.Buffer,
-                  fcb->FileName.Length);
 
     // register this IRP to pending IRP list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
@@ -295,11 +285,9 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
 // Centralizes cache flush, paging-I/O drain fence, and optional cache purge /
 // cache-map teardown for an FCB. Callers must not hold Vcb->Resource,
 // PagingIoResource, or Fcb->AdvancedFCBHeader.Resource (MainResource) across
-// this call: paging I/O paths still acquire MainResource to copy Fcb->FileName
-// (so holding MainResource across CcFlushCache would deadlock with Cc/Mm, and
-// this helper deliberately defers acquiring MainResource until paging paths
-// stop taking it). PagingIoResource is acquired only briefly as a
-// serialization fence between CcFlushCache and CcPurgeCacheSection.
+// this call; acquiring MainResource inside this helper alongside CcFlush
+// callbacks is handled separately. PagingIoResource is acquired only briefly as
+// a serialization fence between CcFlushCache and CcPurgeCacheSection.
 VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
                            __in_opt PLARGE_INTEGER FileOffset,
@@ -698,7 +686,11 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     } break;
     case FileRenameInformation:
     case FileRenameInformationEx:
-        isRename = TRUE;
+      if (isPagingIo) {
+        status = STATUS_INVALID_PARAMETER;
+        __leave;
+      }
+      isRename = TRUE;
       /* Flush any opened files before doing a rename
        * of the parent directory or the specific file
        */
@@ -720,12 +712,14 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
           RequestContext->IrpSp->Parameters.SetFile.FileInformationClass);
     }
 
-    DokanFCBLockRW(fcb);
-    fcbLocked = TRUE;
+    if (!isPagingIo) {
+      DokanFCBLockRO(fcb);
+      fcbLocked = TRUE;
+    }
 
     // When this IRP is not handled in switch case, calculate the size of
-    // EVENT_CONTEXT: FileName length + FileInformation buffer size
-    eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+    // EVENT_CONTEXT: fixed header plus FileInformation buffer size.
+    eventLength = sizeof(EVENT_CONTEXT);
     if (RequestContext->IrpSp->Parameters.SetFile.Length >
         MAXULONG - eventLength) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Invalid SetFile Length received");
@@ -798,10 +792,8 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.SetFile.BufferLength =
         RequestContext->IrpSp->Parameters.SetFile.Length;
 
-    // the offset from begining of structure to fill FileInfo
-    eventContext->Operation.SetFile.BufferOffset =
-        FIELD_OFFSET(EVENT_CONTEXT, Operation.SetFile.FileName[0]) +
-        fcb->FileName.Length + sizeof(WCHAR); // the last null char
+    // the offset from beginning of structure to fill FileInfo
+    eventContext->Operation.SetFile.BufferOffset = sizeof(EVENT_CONTEXT);
 
     if (isRename) {
       PopulateRenameEventInformations(RequestContext, fcb, eventContext,
@@ -813,11 +805,6 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
           RequestContext->Irp->AssociatedIrp.SystemBuffer,
           RequestContext->IrpSp->Parameters.SetFile.Length);
     }
-
-    // copy the file name
-    eventContext->Operation.SetFile.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.SetFile.FileName,
-                  fcb->FileName.Buffer, fcb->FileName.Length);
 
     if (!isPagingIo) {
       // FsRtlCheckOpLock is called with non-NULL completion routine - not

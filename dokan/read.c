@@ -26,7 +26,10 @@ VOID DispatchRead(PDOKAN_IO_EVENT IoEvent) {
   ULONG readLength = 0;
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
 
-  CheckFileName(IoEvent->EventContext->Operation.Read.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent,
                        IoEvent->EventContext->Operation.Read.BufferLength,
@@ -41,8 +44,7 @@ VOID DispatchRead(PDOKAN_IO_EVENT IoEvent) {
 
   if (IoEvent->DokanInstance->DokanOperations->ReadFile) {
     status = IoEvent->DokanInstance->DokanOperations->ReadFile(
-        IoEvent->EventContext->Operation.Read.FileName,
-        IoEvent->EventResult->Buffer,
+        fileName->Buffer, IoEvent->EventResult->Buffer,
         IoEvent->EventContext->Operation.Read.BufferLength, &readLength,
         IoEvent->EventContext->Operation.Read.ByteOffset.QuadPart,
         &IoEvent->DokanFileInfo);
@@ -62,5 +64,6 @@ VOID DispatchRead(PDOKAN_IO_EVENT IoEvent) {
     }
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

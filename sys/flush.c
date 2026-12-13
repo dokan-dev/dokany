@@ -30,6 +30,7 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
   PDokanCCB ccb;
   PEVENT_CONTEXT eventContext;
   ULONG eventLength;
+  BOOLEAN fcbLocked = FALSE;
 
   __try {
     fileObject = RequestContext->IrpSp->FileObject;
@@ -47,9 +48,8 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_FLUSH_BUFFERS);
-    DokanFCBLockRO(fcb);
 
-    eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+    eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
     if (eventContext == NULL) {
@@ -60,11 +60,8 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Context = ccb->UserContext;
     DOKAN_LOG_FINE_IRP(RequestContext, "Get Context %X", (ULONG)ccb->UserContext);
 
-    // copy file name to be flushed
-    eventContext->Operation.Flush.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.Flush.FileName, fcb->FileName.Buffer,
-                  fcb->FileName.Length);
-
+    DokanFCBLockRO(fcb);
+    fcbLocked = TRUE;
     CcUninitializeCacheMap(fileObject, NULL, NULL);
 
     // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
@@ -89,8 +86,7 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
   } __finally {
-    if (fcb)
-      DokanFCBUnlock(fcb);
+    if (fcbLocked) DokanFCBUnlock(fcb);
   }
 
   return status;

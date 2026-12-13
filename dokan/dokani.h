@@ -34,6 +34,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokanc.h"
 #include "list.h"
 #include "dokan_dir_list.h"
+#include "dokan_filename.h"
 #include "dokan_vector.h"
 
 #ifdef __cplusplus
@@ -102,6 +103,8 @@ typedef struct _DOKAN_INSTANCE {
   volatile LONG VolumeSerialCached;
   /** Cached volume serial number populated from GetVolumeInformation. */
   volatile LONG CachedVolumeSerialNumber;
+  /** Shared per-mount table tracking current cached paths for open handles. */
+  DOKAN_FILENAME_TABLE FileNameTable;
 } DOKAN_INSTANCE, *PDOKAN_INSTANCE;
 
 /**
@@ -135,8 +138,11 @@ typedef struct _DOKAN_OPEN_INFO {
   BOOL IsDirectory;
   /** Open count on the file */
   ULONG OpenCount;
-  /** Used when dispatching the close once the OpenCount drops to 0 **/
-  LPWSTR CloseFileName;
+  /** Shared filename slot tracking this handle's current cached path. */
+  PDOKAN_FILENAME_SLOT NameSlot;
+  /** Whether IRP_MJ_CLOSE arrived and should invoke CloseFile once OpenCount
+   * hits 0. */
+  BOOLEAN ClosePending;
   LONG64 CloseUserContext;
   /** Event context */
   PEVENT_CONTEXT EventContext;
@@ -292,6 +298,10 @@ BOOL SendReleaseIRP(LPCWSTR DeviceName);
 BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint);
 
 VOID CheckFileName(LPWSTR FileName);
+
+DOKAN_UPCASE_WCHAR_FN DokanGetUpcaseUnicodeCharFn(VOID);
+
+PDOKAN_SHARED_FILENAME DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent);
 
 BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName);
 

@@ -164,10 +164,7 @@ Return Value:
                             /*Purge=*/FALSE, /*FlushImageSection=*/FALSE);
     }
 
-    DokanFCBLockRO(fcb);
-    fcbLocked = TRUE;
-    // length of EventContext is sum of file name length and itself
-    eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+    eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
     if (eventContext == NULL) {
       status = STATUS_INSUFFICIENT_RESOURCES;
@@ -198,16 +195,13 @@ Return Value:
     eventContext->Operation.Read.BufferLength =
         RequestContext->IrpSp->Parameters.Read.Length;
 
-    // copy the accessed file name
-    eventContext->Operation.Read.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.Read.FileName, fcb->FileName.Buffer,
-                  fcb->FileName.Length);
-
     //
     //  We now check whether we can proceed based on the state of
     //  the file oplocks.
     //
-    if (!FlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
+    if (!isPagingIo) {
+      DokanFCBLockRO(fcb);
+      fcbLocked = TRUE;
       // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
       status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
                                 DokanOplockComplete, DokanPrePostIrp);

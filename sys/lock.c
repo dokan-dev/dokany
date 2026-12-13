@@ -112,6 +112,7 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
   PDokanFCB fcb = NULL;
   PEVENT_CONTEXT eventContext = NULL;
   ULONG eventLength;
+  BOOLEAN fcbLocked = FALSE;
 
   __try {
     fileObject = RequestContext->IrpSp->FileObject;
@@ -128,15 +129,16 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
 
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
-    DokanFCBLockRW(fcb);
 
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_LOCK_CONTROL);
     if (!RequestContext->Dcb->FileLockInUserMode) {
+      DokanFCBLockRW(fcb);
+      fcbLocked = TRUE;
       status = DokanCommonLockControl(RequestContext);
       __leave;
     }
 
-    eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+    eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
     if (eventContext == NULL) {
@@ -146,11 +148,6 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
 
     eventContext->Context = ccb->UserContext;
     DOKAN_LOG_FINE_IRP(RequestContext, "Get Context %X", (ULONG)ccb->UserContext);
-
-    // copy file name to be locked
-    eventContext->Operation.Lock.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.Lock.FileName, fcb->FileName.Buffer,
-                  fcb->FileName.Length);
 
     // parameters of Lock
     eventContext->Operation.Lock.ByteOffset =
@@ -167,7 +164,7 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
     // register this IRP to waiting IRP list and make it pending status
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
   } __finally {
-    if (fcb) {
+    if (fcbLocked) {
       DokanFCBUnlock(fcb);
     }
   }
