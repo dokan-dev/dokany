@@ -43,6 +43,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   PIRP_ENTRY irpEntry;
   LARGE_INTEGER tickCount;
   LIST_ENTRY completeList;
+  LIST_ENTRY deferredList;
   PIRP irp;
   BOOLEAN shouldUnmount = FALSE;
   PDokanVCB vcb = Dcb->Vcb;
@@ -124,8 +125,29 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
 
   shouldUnmount = !vcb->IsKeepaliveActive && !IsListEmpty(&completeList);
+  InitializeListHead(&deferredList);
+  // Drain lock-free paging I/O synchronously first, then defer CREATE/CLEANUP
+  // via CancelWorkItem so the sole timeout thread never wedges on
+  // Fcb->MainResource while a flusher waits for a paging write to time out.
   while (!IsListEmpty(&completeList)) {
     listHead = RemoveHeadList(&completeList);
+    irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
+    if (!DokanIsPagingIoIrp(irpEntry)) {
+      InsertTailList(&deferredList, &irpEntry->ListEntry);
+      continue;
+    }
+    PIO_STACK_LOCATION irpSp = irpEntry->RequestContext.IrpSp;
+    DOKAN_LOG_(
+        "Cancel [%s][%s] FileObject=%p",
+        DokanGetMajorFunctionStr(irpSp->MajorFunction),
+        DokanGetMinorFunctionStr(irpSp->MajorFunction, irpSp->MinorFunction),
+        irpSp->FileObject);
+    DokanCancelPendingIrp(&irpEntry->RequestContext,
+                          STATUS_INSUFFICIENT_RESOURCES);
+    DokanFreeIrpEntry(irpEntry);
+  }
+  while (!IsListEmpty(&deferredList)) {
+    listHead = RemoveHeadList(&deferredList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     PIO_STACK_LOCATION irpSp = irpEntry->RequestContext.IrpSp;
     DOKAN_LOG_(
@@ -149,8 +171,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
         cancelStatus = STATUS_CANCELLED;
       }
     }
-    DokanCancelPendingIrp(&irpEntry->RequestContext, cancelStatus);
-    DokanFreeIrpEntry(irpEntry);
+    DokanQueueAsyncCancelPendingIrp(irpEntry, cancelStatus);
   }
 
   if (shouldUnmount) {

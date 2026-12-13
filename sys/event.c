@@ -76,6 +76,47 @@ static VOID DokanCancelCleanupIrpWorkItem(_In_ PVOID IoObject,
   DokanFreeIrpEntry(irpEntry);
 }
 
+BOOLEAN DokanIsPagingIoIrp(__in const IRP_ENTRY *IrpEntry) {
+  ASSERT(IrpEntry != NULL);
+  const PIRP irp = IrpEntry->RequestContext.Irp;
+  if (irp == NULL || (irp->Flags & IRP_PAGING_IO) == 0) {
+    return FALSE;
+  }
+  const UCHAR major = IrpEntry->RequestContext.IrpSp->MajorFunction;
+  return major == IRP_MJ_READ || major == IRP_MJ_WRITE ||
+         major == IRP_MJ_SET_INFORMATION;
+}
+
+VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
+                                     __in NTSTATUS Status) {
+  ASSERT(IrpEntry != NULL);
+  const PREQUEST_CONTEXT requestContext = &IrpEntry->RequestContext;
+  const UCHAR major = requestContext->IrpSp->MajorFunction;
+  if (IrpEntry->CancelWorkItem != NULL) {
+    if (major == IRP_MJ_CREATE && requestContext->IrpSp->FileObject != NULL &&
+        requestContext->IrpSp->FileObject->FsContext2 != NULL &&
+        GetIdentifierType(requestContext->IrpSp->FileObject->FsContext2) ==
+            CCB) {
+      PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
+      IrpEntry->CancelWorkItem = NULL;
+      IrpEntry->AsyncStatus = Status;
+      IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem,
+                        DelayedWorkQueue, IrpEntry);
+      return;
+    }
+    if (major == IRP_MJ_CLEANUP) {
+      PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
+      IrpEntry->CancelWorkItem = NULL;
+      IrpEntry->AsyncStatus = Status;
+      IoQueueWorkItemEx(workItem, DokanCancelCleanupIrpWorkItem,
+                        DelayedWorkQueue, IrpEntry);
+      return;
+    }
+  }
+  DokanCancelPendingIrp(requestContext, Status);
+  DokanFreeIrpEntry(IrpEntry);
+}
+
 PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject) {
   PIRP_ENTRY irpEntry = DokanAllocateIrpEntry();
   if (irpEntry == NULL) {
@@ -650,6 +691,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS result = STATUS_SUCCESS;
   PLIST_ENTRY thisEntry, nextEntry, listHead;
   PIRP_ENTRY irpEntry;
+  LIST_ENTRY pagingList;
   LIST_ENTRY completeList;
   LIST_ENTRY forceCancelList;
   ULONG offset = 0;
@@ -675,6 +717,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   buffer = (PCHAR)RequestContext->Irp->AssociatedIrp.SystemBuffer;
   ASSERT(buffer != NULL);
 
+  InitializeListHead(&pagingList);
   InitializeListHead(&completeList);
   InitializeListHead(&forceCancelList);
 
@@ -735,7 +778,11 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
       irpEntry->RequestContext.Irp->Tail.Overlay
           .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
       irpEntry->EventInfo = eventInfo;
-      InsertTailList(&completeList, thisEntry);
+      if (DokanIsPagingIoIrp(irpEntry)) {
+        InsertTailList(&pagingList, thisEntry);
+      } else {
+        InsertTailList(&completeList, thisEntry);
+      }
     }
     offset += eventInfoSize;
     // Batching is currently not allowed for buffer overflow replies, and the
@@ -772,20 +819,39 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   }
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
 
+  const BOOLEAN hadMatched = !IsListEmpty(&pagingList) ||
+                             !IsListEmpty(&completeList) ||
+                             !IsListEmpty(&forceCancelList);
+  // Drain lock-free paging I/O completions before forceCancelList and
+  // completeList so a batched paging write cannot stall behind an earlier
+  // MainResource-acquiring completion or cancellation on the same FCB.
+  while (!IsListEmpty(&pagingList)) {
+    listHead = RemoveHeadList(&pagingList);
+    irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
+    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
+      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
+      result = STATUS_NO_SUCH_DEVICE;
+    } else {
+      DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                              irpEntry->EventInfo);
+    }
+    DokanFreeIrpEntry(irpEntry);
+    irpEntry = NULL;
+  }
+
   // Complete any Create IRPs that were ForcedCanceled before user-mode replied.
   // The cancel routine set ForcedCanceled and expected the timeout thread to
   // call DokanCancelCreateIrp, but we removed these entries from the list so
-  // the timeout thread cannot find them. Discard the user-mode reply and
-  // cancel each such IRP with STATUS_CANCELLED.
-  BOOLEAN hadForceCanceled = !IsListEmpty(&forceCancelList);
+  // the timeout thread cannot find them. Discard the user-mode reply and defer
+  // cancellation off the pull thread with STATUS_CANCELLED.
   while (!IsListEmpty(&forceCancelList)) {
     listHead = RemoveHeadList(&forceCancelList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    DokanCancelCreateIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
-    DokanFreeIrpEntry(irpEntry);
+    DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_CANCELLED);
   }
 
-  if (IsListEmpty(&completeList) && !hadForceCanceled) {
+  if (!hadMatched) {
     DokanLogInfo(&logger, L"Warning: no matching IRPs found for reply.");
   }
   while (!IsListEmpty(&completeList)) {
@@ -795,14 +861,15 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
       // These IRPs were already removed from PendingIrp with their cancel
       // routines cleared; ReleasePendingIrp cannot see them, so unwind and
-      // complete every entry in completeList before returning.
-      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
+      // cancel every entry (deferring CREATE/CLEANUP off-thread) before
+      // returning.
+      DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_NO_SUCH_DEVICE);
       result = STATUS_NO_SUCH_DEVICE;
     } else {
       DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
                               irpEntry->EventInfo);
+      DokanFreeIrpEntry(irpEntry);
     }
-    DokanFreeIrpEntry(irpEntry);
     irpEntry = NULL;
   }
   if (badUsageByCaller && result != STATUS_NO_SUCH_DEVICE) {

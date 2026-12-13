@@ -1031,6 +1031,18 @@ VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
 // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT].
 VOID DokanFreePendingWriteEventContext(__in PIRP Irp);
 
+// Returns TRUE when IrpEntry represents an IRP_PAGING_IO read, write, or
+// set-information request (whose completion/cancellation takes no FCB lock).
+BOOLEAN DokanIsPagingIoIrp(__in const IRP_ENTRY *IrpEntry);
+
+// Cancels IrpEntry and takes ownership of it (always freeing it either inline
+// or on a worker thread). Defers IRP_MJ_CREATE and IRP_MJ_CLEANUP using the
+// pre-allocated CancelWorkItem (holding CancelWorkRundown from
+// RegisterPendingIrpMain) so drain loops never block on Fcb->MainResource
+// behind an in-flight paging flush.
+VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
+                                     __in NTSTATUS Status);
+
 // Frees an IRP_ENTRY to DokanIrpEntryLookasideList, releasing any unused
 // CancelWorkItem and CancelWorkRundown reference. Safe at <= DISPATCH_LEVEL.
 VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry);
