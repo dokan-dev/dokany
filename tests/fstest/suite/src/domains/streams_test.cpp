@@ -558,6 +558,9 @@ TEST_F(StreamsTest, DirectoryStreamCreateAndDelete) {
 
   ASSERT_TRUE(CreateNewEmpty(dir_foo));
   EXPECT_TRUE(CheckCreateNewExists(dir_foo));
+  const std::string dir_payload = "dir-ads-payload";
+  ASSERT_WIN32_OK(core::WriteFileContents(dir_foo, dir_payload));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_foo, dir_payload));
   EXPECT_TRUE(CheckSameFileIndex(dir, dir_foo, /*a_is_dir=*/true));
 
   EXPECT_WIN32_ERROR(::RemoveDirectoryW(dir_foo.c_str()), ERROR_DIRECTORY);
@@ -568,10 +571,41 @@ TEST_F(StreamsTest, DirectoryStreamCreateAndDelete) {
 
   // Removing a directory succeeds even while a named data stream is attached.
   const std::wstring dir2 = TestPath(L"dir_ads_remove");
+  const std::wstring dir2_foo = dir2 + L":foo";
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir2.c_str(), nullptr));
-  ASSERT_TRUE(CreateNewEmpty(dir2 + L":foo:$DATA"));
-  EXPECT_TRUE(CheckSameFileIndex(dir2, dir2 + L":foo", /*a_is_dir=*/true));
+  ASSERT_WIN32_OK(core::WriteFileContents(dir2 + L":foo:$DATA", dir_payload));
+  EXPECT_TRUE(helpers::CheckFileContents(dir2_foo, dir_payload));
+  EXPECT_TRUE(CheckSameFileIndex(dir2, dir2_foo, /*a_is_dir=*/true));
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(dir2.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(dir2));
+  EXPECT_TRUE(streams_internal::CheckStreamAbsent(dir2_foo));
+}
+
+// Spec: [MS-FSCC] 2.4.7 & 2.4.47 -- a directory's named $DATA stream is a data
+// stream rather than a directory, so NTFS clears FILE_ATTRIBUTE_DIRECTORY in
+// FileBasicInformation and reports FileStandardInformation.Directory as FALSE.
+TEST_F(StreamsTest, DirectoryStreamStandardInfoReportsNotDirectory) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring dir = TestPath(L"dir_ads_stdinfo");
+  const std::wstring dir_foo = dir + L":foo";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(dir_foo, "dir-ads"));
+
+  auto h = core::CreateWin32File(dir_foo, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 core::kShareAll, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h);
+
+  auto basic = core::QueryBasicInfo(h.value->get());
+  ASSERT_NT_STATUS(basic.status, STATUS_SUCCESS);
+  ASSERT_TRUE(basic.value.has_value());
+  EXPECT_EQ(basic.value->file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+
+  auto std_info = core::QueryStandardInfo(h.value->get());
+  ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
+  ASSERT_TRUE(std_info.value.has_value());
+  EXPECT_EQ(std_info.value->directory, FALSE);
 }
 
 // Spec: [MS-FSA] 2.1.5.1 & Win32 File Streams — directory paths alias
@@ -840,11 +874,13 @@ TEST_F(StreamsTest, InvalidStreamSyntaxAndDirectoryDataStreamRejected) {
   ASSERT_WIN32_OK(core::WriteFileContents(base, "valid"));
 
   for (const std::wstring &bad :
-       {base + L"::", base + L":a:b", base + L":a:$BOGUS"}) {
+       {base + L":", base + L"::", base + L":a:", base + L":a:b",
+        base + L":a:$BOGUS", base + L"::$BOGUS"}) {
     auto res = core::CreateWin32File(bad, GENERIC_WRITE, core::kShareAll,
                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
     EXPECT_FALSE(res) << "Unexpectedly succeeded on " << core::WideToUtf8(bad);
-    EXPECT_WIN32_ERROR_CODE(res.error, ERROR_INVALID_NAME);
+    EXPECT_WIN32_ERROR_CODE(res.error, ERROR_INVALID_NAME)
+        << "Path: " << core::WideToUtf8(bad);
   }
 
   // Opening/creating default unnamed ::$DATA stream on a directory fails.
@@ -921,6 +957,64 @@ TEST_F(StreamsTest, HandleRelativeAlternateStreamOpen) {
   }
 
   // Verify accessible via full Win32 path and visible in stream enumeration.
+  EXPECT_TRUE(helpers::CheckFileContents(base, base_payload));
+  EXPECT_TRUE(helpers::CheckFileContents(base + L":rel_ads", rel_payload));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      base, {L"::$DATA", L":rel_ads:$DATA"}));
+}
+
+// Spec: [MS-FSA] 2.1.5.1 / WDK NtCreateFile -- opening or creating ":rel_ads"
+// relative to a handle opened via the explicit "base::$DATA" default-stream
+// alias attaches the alternate stream identically to opening bare "base".
+TEST_F(StreamsTest, HandleRelativeAlternateStreamOpenFromDefaultDataAlias) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"rel_ads_default_alias.dat");
+  const std::string base_payload = "base-stream-content";
+  const std::string rel_payload = "handle-relative-alias-ads-payload";
+  ASSERT_WIN32_OK(core::WriteFileContents(base, base_payload));
+
+  {
+    auto h_base = core::CreateWin32File(
+        base + L"::$DATA", FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_base);
+
+    {
+      auto h_rel = core::NtCreateFilePath(
+          L":rel_ads",
+          FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/h_base.value->get());
+      ASSERT_NT_STATUS(h_rel.status, STATUS_SUCCESS);
+      ASSERT_TRUE(h_rel.value.has_value());
+      EXPECT_EQ(h_rel.information, nt::kFileCreated);
+
+      ASSERT_WIN32_OK(core::WriteAllBytes(
+          h_rel.value->get(), rel_payload.data(), rel_payload.size()));
+
+      auto base_idx = core::GetFileIndex(h_base.value->get());
+      auto rel_idx = core::GetFileIndex(h_rel.value->get());
+      ASSERT_WIN32_OK(base_idx);
+      ASSERT_WIN32_OK(rel_idx);
+      EXPECT_EQ(*base_idx.value, *rel_idx.value);
+    }
+
+    {
+      auto h_rel_rd = core::NtCreateFilePath(
+          L":rel_ads", FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          core::kShareAll, nt::kFileOpen,
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/h_base.value->get());
+      ASSERT_NT_STATUS(h_rel_rd.status, STATUS_SUCCESS);
+      ASSERT_TRUE(h_rel_rd.value.has_value());
+      auto rd = core::ReadAllBytes(h_rel_rd.value->get());
+      ASSERT_WIN32_OK(rd);
+      EXPECT_EQ(*rd.value, rel_payload);
+    }
+  }
+
   EXPECT_TRUE(helpers::CheckFileContents(base, base_payload));
   EXPECT_TRUE(helpers::CheckFileContents(base + L":rel_ads", rel_payload));
   EXPECT_TRUE(streams_internal::CheckStreamNames(
@@ -1357,10 +1451,8 @@ TEST_F(StreamsTest, MountRootIndexAllocationAliases) {
 // Spec: [MS-FSA] 2.1.5.1 & 2.1.5.15.12.1 / NtCreateFile &
 // FileRenameInformation -- a mount-root named alternate data stream opened
 // handle-relative to a root handle (RootDirectory = root_h, ObjectName =
-// ":<stream>") supports same-base stream rename and shares one FCB /
-// share-access reservation with absolute "\:<stream>" opens on direct volume
-// roots.
-TEST_F(StreamsTest, MountRootHandleRelativeStreamRenameAndFcbIdentity) {
+// ":<stream>") supports same-base stream rename and updates stream enumeration.
+TEST_F(StreamsTest, MountRootHandleRelativeStreamRename) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
   REQUIRE_VOLUME_ROOT();
   // Standard users lack FILE_WRITE_DATA on an NTFS volume root.
@@ -1379,7 +1471,6 @@ TEST_F(StreamsTest, MountRootHandleRelativeStreamRenameAndFcbIdentity) {
   cleanup.Track(spec_src);
   cleanup.Track(spec_dst);
 
-  // Create :rel_src_<tag> handle-relative to root_h, write payload, and close.
   {
     auto h_create = core::NtCreateFilePath(
         spec_src,
@@ -1387,68 +1478,123 @@ TEST_F(StreamsTest, MountRootHandleRelativeStreamRenameAndFcbIdentity) {
         FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
-    ASSERT_NT_SUCCESS(h_create.status);
+    ASSERT_NT_STATUS(h_create.status, STATUS_SUCCESS);
     ASSERT_TRUE(h_create.value.has_value());
     EXPECT_EQ(h_create.information, nt::kFileCreated);
     ASSERT_WIN32_OK(core::WriteAllBytes(h_create.value->get(), payload.data(),
                                         payload.size()));
   }
 
-  // Re-open :rel_src_<tag> handle-relative with DELETE | SYNCHRONIZE and issue
-  // a same-base FileRenameInformation to :rel_dst_<tag> (RootDirectory = null).
-  NTSTATUS rename_status = STATUS_UNSUCCESSFUL;
   {
     auto h_ren = core::NtCreateFilePath(
         spec_src, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
         nt::kFileOpen,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
-    ASSERT_NT_SUCCESS(h_ren.status);
+    ASSERT_NT_STATUS(h_ren.status, STATUS_SUCCESS);
     ASSERT_TRUE(h_ren.value.has_value());
     auto ren_res = core::SetRenameInfo(h_ren.value->get(), spec_dst,
                                        /*root_dir=*/nullptr,
                                        /*replace_if_exists=*/false);
-    rename_status = ren_res.status;
-    EXPECT_NT_STATUS(rename_status, STATUS_SUCCESS);
+    ASSERT_NT_STATUS(ren_res.status, STATUS_SUCCESS);
   }
 
-  // Verify :rel_src_<tag> is absent and :rel_dst_<tag> holds the original
-  // payload via handle-relative opens (works on both direct roots and junction
-  // mount points).
-  bool dst_present = false;
-  if (nt::NtSuccess(rename_status)) {
-    auto missing_src = core::NtCreateFilePath(
-        spec_src, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+  auto missing_src = core::NtCreateFilePath(
+      spec_src, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/root_h.value->get());
+  EXPECT_FALSE(missing_src);
+  EXPECT_NT_STATUS(missing_src.status, STATUS_OBJECT_NAME_NOT_FOUND);
+
+  auto h_dst = core::NtCreateFilePath(
+      spec_dst, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/root_h.value->get());
+  ASSERT_NT_STATUS(h_dst.status, STATUS_SUCCESS);
+  ASSERT_TRUE(h_dst.value.has_value());
+  auto rd = core::ReadAllBytes(h_dst.value->get());
+  ASSERT_WIN32_OK(rd);
+  EXPECT_EQ(*rd.value, payload);
+
+  auto streams = core::ListStreamsNt(root_h.value->get());
+  ASSERT_NT_STATUS(streams.status, STATUS_SUCCESS);
+  ASSERT_TRUE(streams.value.has_value());
+  EXPECT_FALSE(
+      ContainsStreamNameIgnoreCase(*streams.value, spec_src + L":$DATA"));
+  EXPECT_TRUE(ContainsStreamName(*streams.value, spec_dst + L":$DATA"));
+}
+
+// Spec: [MS-FSA] 2.1.5.1, 2.1.5.8 & 2.1.5.15.3 -- a mount-root named ADS
+// opened handle-relative to a root handle reports a leading '\' with no
+// embedded NUL in FileNameInformation (including on junction mounts), and on
+// direct volume roots shares share-access, byte-range locks, and DeletePending
+// state with an absolute "\:<stream>" open.
+TEST_F(StreamsTest, MountRootHandleRelativeStreamFcbIdentity) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  REQUIRE_VOLUME_ROOT();
+  // Standard users lack FILE_WRITE_DATA on an NTFS volume root.
+  REQUIRE_ADMIN();
+
+  auto root_h = OpenMountRootHandle(Root(), FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_WIN32_OK(root_h);
+
+  const std::wstring tag = TempDir().Basename();
+  const std::wstring spec = L":rel_id_" + tag;
+  const std::string payload = "mount-root-fcb-identity-payload!";
+
+  // Declared after root_h so destructor cleans up before root_h closes.
+  ScopedRootStreamCleanup cleanup(root_h.value->get());
+  cleanup.Track(spec);
+
+  {
+    auto h_create = core::NtCreateFilePath(
+        spec,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_STATUS(h_create.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_create.value.has_value());
+    ASSERT_WIN32_OK(core::WriteAllBytes(h_create.value->get(), payload.data(),
+                                        payload.size()));
+  }
+
+  // FileNameInformation must begin with '\' and contain no embedded NUL.
+  {
+    auto h_rel = core::NtCreateFilePath(
+        spec, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
         core::kShareAll, nt::kFileOpen,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
-    EXPECT_FALSE(missing_src);
-    EXPECT_NT_STATUS(missing_src.status, STATUS_OBJECT_NAME_NOT_FOUND);
-
-    auto h_dst = core::NtCreateFilePath(
-        spec_dst, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
-        core::kShareAll, nt::kFileOpen,
-        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
-        /*root_directory=*/root_h.value->get());
-    EXPECT_NT_STATUS(h_dst.status, STATUS_SUCCESS);
-    if (h_dst) {
-      dst_present = true;
-      auto rd = core::ReadAllBytes(h_dst.value->get());
-      ASSERT_WIN32_OK(rd);
-      EXPECT_EQ(*rd.value, payload);
-    }
+    ASSERT_NT_STATUS(h_rel.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_rel.value.has_value());
+    auto name =
+        core::QueryFileNameInfo(h_rel.value->get(), /*normalized=*/false);
+    ASSERT_NT_STATUS(name.status, STATUS_SUCCESS);
+    ASSERT_TRUE(name.value.has_value());
+    ASSERT_FALSE(name.value->empty());
+    EXPECT_EQ((*name.value)[0], L'\\')
+        << "FileNameInformation: '" << core::WideToUtf8(*name.value) << "'";
+    EXPECT_EQ(name.value->find(L'\0'), std::wstring::npos)
+        << "FileNameInformation contains an embedded NUL (length="
+        << name.value->size() << ")";
+    EXPECT_TRUE(core::EndsWithExact(*name.value, L"\\" + spec))
+        << "FileNameInformation '" << core::WideToUtf8(*name.value)
+        << "' expected suffix '" << core::WideToUtf8(L"\\" + spec) << "'";
   }
 
-  // On direct volume roots, a handle-relative exclusive open (ShareMode = 0)
-  // must block an absolute "<root>\:<stream>" open with
-  // STATUS_SHARING_VIOLATION, catching split FCB table keys between
-  // handle-relative and absolute mount-root stream opens.
-  if (IsDirectVolumeRoot(Root())) {
-    const std::wstring &live_spec = dst_present ? spec_dst : spec_src;
-    const std::wstring abs_nt_path = RootNtPrefixWithSlash(Root()) + live_spec;
+  if (!IsDirectVolumeRoot(Root())) {
+    return;
+  }
 
+  const std::wstring abs_nt_path = RootNtPrefixWithSlash(Root()) + spec;
+
+  // Share-access reservation across handle-relative and absolute opens.
+  {
     auto h_rel_excl = core::NtCreateFilePath(
-        live_spec, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        spec, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
         /*share_access=*/0, nt::kFileOpen,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
@@ -1462,6 +1608,70 @@ TEST_F(StreamsTest, MountRootHandleRelativeStreamRenameAndFcbIdentity) {
     EXPECT_FALSE(h_abs);
     EXPECT_NT_STATUS(h_abs.status, STATUS_SHARING_VIOLATION);
   }
+
+  // Kernel byte-range lock and DeletePending identity across both open forms.
+  {
+    constexpr ACCESS_MASK kAccess = FILE_READ_DATA | FILE_WRITE_DATA |
+                                    FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE;
+    auto h_rel = core::NtCreateFilePath(
+        spec, kAccess, FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/root_h.value->get());
+    ASSERT_NT_STATUS(h_rel.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_rel.value.has_value());
+
+    auto h_abs = core::NtCreateFilePath(
+        abs_nt_path, kAccess, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_STATUS(h_abs.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_abs.value.has_value());
+
+    OVERLAPPED ov{};
+    ASSERT_WIN32_TRUE(::LockFileEx(
+        h_rel.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+        0, 16, 0, &ov));
+
+    OVERLAPPED ov_try{};
+    EXPECT_WIN32_ERROR(
+        ::LockFileEx(h_abs.value->get(),
+                     LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 16,
+                     0, &ov_try),
+        ERROR_LOCK_VIOLATION);
+    char buf[16]{};
+    DWORD xfer = 0;
+    EXPECT_WIN32_ERROR(
+        ::ReadFile(h_abs.value->get(), buf, sizeof(buf), &xfer, nullptr),
+        ERROR_LOCK_VIOLATION);
+    ASSERT_WIN32_TRUE(::UnlockFileEx(h_rel.value->get(), 0, 16, 0, &ov));
+
+    auto set_del =
+        core::SetDisposition(h_rel.value->get(), /*delete_file=*/true);
+    ASSERT_NT_STATUS(set_del.status, STATUS_SUCCESS);
+    auto std_del = core::QueryStandardInfo(h_abs.value->get());
+    ASSERT_NT_STATUS(std_del.status, STATUS_SUCCESS);
+    ASSERT_TRUE(std_del.value.has_value());
+    EXPECT_NE(std_del.value->delete_pending, FALSE);
+
+    auto clr_del =
+        core::SetDisposition(h_abs.value->get(), /*delete_file=*/false);
+    ASSERT_NT_STATUS(clr_del.status, STATUS_SUCCESS);
+    auto std_clr = core::QueryStandardInfo(h_abs.value->get());
+    ASSERT_NT_STATUS(std_clr.status, STATUS_SUCCESS);
+    ASSERT_TRUE(std_clr.value.has_value());
+    EXPECT_EQ(std_clr.value->delete_pending, FALSE);
+  }
+
+  auto h_survive = core::NtCreateFilePath(
+      spec, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/root_h.value->get());
+  ASSERT_NT_STATUS(h_survive.status, STATUS_SUCCESS);
+  ASSERT_TRUE(h_survive.value.has_value());
+  auto rd = core::ReadAllBytes(h_survive.value->get());
+  ASSERT_WIN32_OK(rd);
+  EXPECT_EQ(*rd.value, payload);
 }
 
 void ForceLink_Streams() {}
