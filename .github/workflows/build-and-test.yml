@@ -674,7 +674,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || (inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || '["server2016","server2019","server2022","server2025"]') }}
+        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || '["server2016","server2019","server2022","server2025"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -960,13 +960,15 @@ jobs:
           retention-days: 14
 
   crash-selftest:
-    name: Crash-capture self-test (server2022)
+    name: Crash-capture self-test (${{ (inputs.os != '' && inputs.os != 'all') && inputs.os || 'server2022' }})
     needs: [changes, vm-image, build]
     if: needs.changes.outputs.code == 'true' && (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang')
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      SELFTEST_OS: ${{ (inputs.os != '' && inputs.os != 'all') && inputs.os || 'server2022' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -976,7 +978,7 @@ jobs:
       - name: Compute VM image cache key
         id: image-key
         run: |
-          key="$(./scripts/ci/vm/image_cache_key.sh server2022)"
+          key="$(./scripts/ci/vm/image_cache_key.sh "$SELFTEST_OS")"
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU/KVM
@@ -1008,6 +1010,17 @@ jobs:
             shard1 \
             "$SIMULATE"
 
+      - name: Upload self-test VM logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vm-logs-selftest-${{ env.SELFTEST_OS }}-${{ inputs.crash_selftest }}
+          path: |
+            ${{ runner.temp }}/vm-results/
+            !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Stage crash dump for upload
         if: always()
         env:
@@ -1015,7 +1028,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/crash-upload"
           if [[ -f "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" ]]; then
-            dir="$RUNNER_TEMP/crash-upload/crash-dump-selftest-${SIMULATE}-a${GITHUB_RUN_ATTEMPT}"
+            dir="$RUNNER_TEMP/crash-upload/crash-dump-selftest-${SELFTEST_OS}-${SIMULATE}-a${GITHUB_RUN_ATTEMPT}"
             mkdir -p "$dir"
             mv "$RUNNER_TEMP/vm-results/MEMORY.DMP.7z" "$dir/MEMORY.DMP.7z"
           fi
@@ -1024,7 +1037,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: crash-dump-selftest-${{ inputs.crash_selftest }}-a${{ github.run_attempt }}
+          name: crash-dump-selftest-${{ env.SELFTEST_OS }}-${{ inputs.crash_selftest }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/crash-upload/
           if-no-files-found: error
           retention-days: 7

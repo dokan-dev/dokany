@@ -19,9 +19,17 @@
 #   BOOT_MAX_ATTEMPTS     Number of fresh-overlay boot attempts before failing (default: 4).
 #   BOOT_ATTEMPT_TIMEOUT  Seconds per boot attempt to wait for SSH (default: 60).
 #   BOOT_STALL_DIAG_DELAY Seconds between the two QEMU monitor snapshots captured on timeout (default: 5).
+#   POST_CRASH_SSH_TIMEOUT Seconds to wait for SSH after a non-zero guest exit before injecting an NMI (default: 180).
+#   POST_NMI_SSH_TIMEOUT  Seconds to wait for reboot/SSH after injecting an NMI (default: 480).
+#   DISK_QUIESCE_TIMEOUT  Max seconds to wait for hd0 writes (info blockstats) to stop before system_reset (default: 120; 0 skips).
+#   DISK_QUIESCE_INTERVAL Seconds between info blockstats polls while waiting for hd0 writes to quiesce (default: 5).
+#   CRASH_RESET_ATTEMPTS  Number of QEMU system_reset retries on the persisted overlay if SSH stays down (default: 3).
+#   CRASH_RESET_TIMEOUT   Seconds per system_reset attempt to wait for reboot/SSH (default: 120).
 #
 # Guest network: user-mode NAT with restrict=on (no outbound access); only SSH is forwarded to localhost.
 # A hung guest gets an NMI (the image sets CrashControl\NMICrashDump=1), turning the hang into MEMORY.DMP.
+# If SSH remains down (e.g. a BSOD wedged after finishing the dump), the host waits for hd0 writes to quiesce
+# and issues QEMU system_reset on the persisted overlay so SaveDump can flush C:\Windows\MEMORY.DMP.
 set -euo pipefail
 
 usage='usage: run_vm_tests.sh <image_dir> <payload_dir> <results_dir> [shard] [none|bugcheck|hang]'
@@ -55,13 +63,25 @@ BOOT_MAX_ATTEMPTS="${BOOT_MAX_ATTEMPTS:-4}"
 BOOT_ATTEMPT_TIMEOUT="${BOOT_ATTEMPT_TIMEOUT:-60}"
 BOOT_STALL_DIAG_DELAY="${BOOT_STALL_DIAG_DELAY:-5}"
 INSTALLER_REBOOT_TIMEOUT="${INSTALLER_REBOOT_TIMEOUT:-240}"
+POST_CRASH_SSH_TIMEOUT="${POST_CRASH_SSH_TIMEOUT:-180}"
+POST_NMI_SSH_TIMEOUT="${POST_NMI_SSH_TIMEOUT:-480}"
+DISK_QUIESCE_TIMEOUT="${DISK_QUIESCE_TIMEOUT:-120}"
+DISK_QUIESCE_INTERVAL="${DISK_QUIESCE_INTERVAL:-5}"
+CRASH_RESET_ATTEMPTS="${CRASH_RESET_ATTEMPTS:-3}"
+CRASH_RESET_TIMEOUT="${CRASH_RESET_TIMEOUT:-120}"
 if [[ ! "$GUEST_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$GUEST_IDLE_TIMEOUT" =~ ^[0-9]+$ ]] \
     || [[ ! "$BOOT_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BOOT_ATTEMPT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BOOT_STALL_DIAG_DELAY" =~ ^[0-9]+$ ]] \
-    || [[ ! "$INSTALLER_REBOOT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: GUEST_TEST_TIMEOUT, BOOT_MAX_ATTEMPTS, BOOT_ATTEMPT_TIMEOUT, and INSTALLER_REBOOT_TIMEOUT must be positive integers; GUEST_IDLE_TIMEOUT and BOOT_STALL_DIAG_DELAY must be non-negative integers." >&2
+    || [[ ! "$INSTALLER_REBOOT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$POST_CRASH_SSH_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$POST_NMI_SSH_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$DISK_QUIESCE_TIMEOUT" =~ ^[0-9]+$ ]] \
+    || [[ ! "$DISK_QUIESCE_INTERVAL" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$CRASH_RESET_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
+    || [[ ! "$CRASH_RESET_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: timeout/attempt/interval env vars must be positive integers; GUEST_IDLE_TIMEOUT, BOOT_STALL_DIAG_DELAY, and DISK_QUIESCE_TIMEOUT must be non-negative integers." >&2
   exit 2
 fi
 
@@ -79,13 +99,21 @@ SSH_KEY="$IMAGE_DIR/id_ed25519"
 OVERLAY_IMG="$WORK_DIR/overlay.qcow2"
 MON_SOCK="$WORK_DIR/monitor.sock"
 SERIAL_LOG="$RESULTS_DIR/serial.log"
+QEMU_CRASH_LOG="$RESULTS_DIR/qemu-guest-errors.log"
 BUGCHECK_LOG="$WORK_DIR/bugcheck_events.txt"
 chmod 600 "$SSH_KEY"
 if [[ "$SHARD" != "installer" ]]; then
   : > "$SERIAL_LOG"
 fi
 
-log "Host CPU: $(host_cpu_model); QEMU CPU model: $QEMU_CPU"
+# Scope hv_crash strictly to run_vm_tests.sh (paired with -action panic=none and -d guest_errors
+# in start_qemu) so bake_image.sh and run_vm_bench.sh cannot inherit QEMU's default panic=shutdown.
+QEMU_RUN_CPU="$QEMU_CPU"
+if [[ ! "$QEMU_RUN_CPU" =~ (^|,)[+-]?hv[_-]crash(=|,|$) ]]; then
+  QEMU_RUN_CPU="${QEMU_RUN_CPU},hv_crash"
+fi
+
+log "Host CPU: $(host_cpu_model); QEMU CPU model: $QEMU_RUN_CPU"
 
 validate_payload() {
   if [[ ! -f "$PAYLOAD_DIR/DokanSetup.exe" ]]; then
@@ -146,9 +174,12 @@ start_qemu() {
   qemu-system-x86_64 \
     -enable-kvm \
     -machine q35,accel=kvm \
-    -cpu "$QEMU_CPU" \
+    -cpu "$QEMU_RUN_CPU" \
     -smp 4 \
     -m 6G \
+    -action panic=none \
+    -d guest_errors \
+    -D "$QEMU_CRASH_LOG" \
     -display none \
     -vga std \
     -monitor "unix:$MON_SOCK,server,nowait" \
@@ -189,13 +220,14 @@ collect_boot_stall_diagnostics() {
     "info lapic 3"
     "info irq"
     "info pic"
+    "info blockstats"
   )
   {
     printf '=== Boot/SSH Stall Diagnostics (%s) ===\n' "$context"
     printf 'Host UTC: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'Shard: %s\n' "$SHARD"
     printf 'Host CPU: %s\n' "$(host_cpu_model 2>/dev/null || echo '<unknown>')"
-    printf 'QEMU CPU: %s\n' "$QEMU_CPU"
+    printf 'QEMU CPU: %s\n' "$QEMU_RUN_CPU"
     printf 'Kernel: %s\n' "$(uname -r 2>/dev/null || echo '<unknown>')"
     printf 'QEMU version:\n'
     qemu-system-x86_64 --version 2>&1 || true
@@ -248,8 +280,68 @@ get_guest_boot_time() {
   guest_ssh '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")' 2>/dev/null | tr -d '\r\n'
 }
 
+get_hd0_write_stats() {
+  local out line wr_bytes wr_ops
+  out="$(qemu_monitor_query "info blockstats")"
+  while IFS= read -r line; do
+    line="${line##*"(qemu) "}"
+    if [[ "$line" == hd0:* ]] && [[ "$line" =~ wr_bytes=([0-9]+) ]]; then
+      wr_bytes="${BASH_REMATCH[1]}"
+      wr_ops="0"
+      if [[ "$line" =~ wr_operations=([0-9]+) ]]; then
+        wr_ops="${BASH_REMATCH[1]}"
+      fi
+      printf '%s:%s\n' "$wr_bytes" "$wr_ops"
+      return 0
+    fi
+  done <<< "$out"
+  return 1
+}
+
+wait_for_hd0_quiesce() {
+  if (( DISK_QUIESCE_TIMEOUT == 0 )); then
+    return 0
+  fi
+  local start prev="" cur="" stable=0 required_stable=2 poll_sleep elapsed
+  start=$(date +%s)
+  log "Waiting up to ${DISK_QUIESCE_TIMEOUT}s for hd0 writes to quiesce before system_reset"
+  while true; do
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+      echo "WARNING: QEMU exited while waiting for hd0 writes to quiesce." >&2
+      return 1
+    fi
+    cur="$(get_hd0_write_stats || true)"
+    if [[ -n "$cur" ]]; then
+      if [[ "$cur" == "$prev" ]]; then
+        stable=$((stable + 1))
+        if (( stable >= required_stable )); then
+          log "hd0 writes quiesced at wr_bytes:wr_operations=${cur} after $(( $(date +%s) - start ))s"
+          return 0
+        fi
+      else
+        if [[ -n "$prev" ]]; then
+          log "hd0 still writing (wr_bytes:wr_operations ${prev} -> ${cur}); waiting"
+        fi
+        prev="$cur"
+        stable=0
+      fi
+    fi
+    elapsed=$(( $(date +%s) - start ))
+    if (( elapsed >= DISK_QUIESCE_TIMEOUT )); then
+      echo "WARNING: hd0 writes did not quiesce within ${DISK_QUIESCE_TIMEOUT}s (last wr_bytes:wr_operations=${cur:-${prev:-unavailable}}); proceeding with system_reset." >&2
+      return 0
+    fi
+    poll_sleep="$DISK_QUIESCE_INTERVAL"
+    if (( DISK_QUIESCE_TIMEOUT - elapsed < poll_sleep )); then
+      poll_sleep=$((DISK_QUIESCE_TIMEOUT - elapsed))
+    fi
+    sleep "$poll_sleep"
+  done
+}
+
 wait_for_ssh() {
-  local max_wait="$1" prev_boot="${2:-}" diag_label="${3:-}" start attempt=0 err="" cur_boot="" poll_sleep=3
+  local max_wait="$1" prev_boot="${2:-}" diag_label="${3:-}" screen_name="${4:-no-ssh-screen.ppm}"
+  local start attempt=0 err="" cur_boot="" poll_sleep=3
   if (( max_wait < poll_sleep )); then
     poll_sleep="$max_wait"
   fi
@@ -274,8 +366,8 @@ wait_for_ssh() {
       echo "[wait_for_ssh +$(( $(date +%s) - start ))s] $(echo "$err" | tr '\n' ' ' | cut -c1-200)"
     fi
     if (( $(date +%s) - start >= max_wait )); then
-      echo "ERROR: no SSH after ${max_wait}s; saving screenshot and monitor diagnostics." >&2
-      qemu_monitor "screendump $RESULTS_DIR/no-ssh-screen.ppm"
+      echo "ERROR: no SSH after ${max_wait}s; saving ${screen_name} and monitor diagnostics." >&2
+      qemu_monitor "screendump $RESULTS_DIR/${screen_name}"
       local stall_label="$diag_label"
       if [[ -z "$stall_label" ]]; then
         local prev_boot_desc="${prev_boot:-none}"
@@ -320,6 +412,7 @@ stage_guest_files() {
 }
 
 NMI_INJECTED=false
+SYSTEM_RESET_USED=false
 TEST_TIMEOUT_REASON=""
 inject_nmi() {
   local reason="${1:-unresponsive guest}"
@@ -435,46 +528,103 @@ collect_failure_diagnostics() {
   local diag_file="$RESULTS_DIR/guest_diagnostics${scenario_tag:+-$scenario_tag}.txt"
   log "Collecting failure diagnostics -> $diag_file"
   {
-    printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nDump collected: %s\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$DUMP_COLLECTED"
+    printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED"
     timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 '& C:\ci\collect_guest_diagnostics.ps1'
   } > "$diag_file" 2>&1 || true
+}
+
+has_hv_crash_log() {
+  [[ -s "$QEMU_CRASH_LOG" ]] && grep -Fq 'HV crash parameters:' "$QEMU_CRASH_LOG"
 }
 
 # Brings the guest back after a crash or hang if needed, then copies logs, scorecards and MEMORY.DMP.
 collect_results() {
   local test_rc="$1" prev_boot="$2" scenario_tag="${3:-}" guest_up=false expect_crash=0 test_rc_zero=0
+  local tag_prefix="${scenario_tag:+${scenario_tag}-}"
+  local post_crash_settle=8 post_nmi_settle=10 reset_settle=5 reset_attempt
+  local nmi_reason="" nmi_diag_tag=""
+  if (( POST_CRASH_SSH_TIMEOUT < post_crash_settle )); then post_crash_settle="$POST_CRASH_SSH_TIMEOUT"; fi
+  if (( POST_NMI_SSH_TIMEOUT < post_nmi_settle )); then post_nmi_settle="$POST_NMI_SSH_TIMEOUT"; fi
+  if (( CRASH_RESET_TIMEOUT < reset_settle )); then reset_settle="$CRASH_RESET_TIMEOUT"; fi
   if [[ $test_rc -eq 0 ]]; then
     test_rc_zero=1
   fi
   if [[ $test_rc -eq 124 ]]; then
     local timeout_msg="$TEST_TIMEOUT_REASON"
-    local nmi_reason="$TEST_TIMEOUT_REASON"
+    nmi_reason="$TEST_TIMEOUT_REASON"
     if [[ -z "$timeout_msg" ]]; then
       timeout_msg="exceeded ${GUEST_TEST_TIMEOUT}s"
       nmi_reason="timeout ${GUEST_TEST_TIMEOUT}s"
     fi
     echo "Test shard timed out (${timeout_msg})."
-    inject_nmi "$nmi_reason"
-    expect_crash=1
-    sleep 10
-    if wait_for_ssh 480 "$prev_boot"; then guest_up=true; fi
+    nmi_diag_tag="timeout"
   elif [[ $test_rc -ne 0 ]]; then
     # SSH can drop because of a real BugCheck: give Windows time to write the dump and reboot.
-    sleep 8
+    sleep "$post_crash_settle"
     if [[ $test_rc -eq 255 ]]; then
       expect_crash=1
     fi
-    if wait_for_ssh 180; then
+    if wait_for_ssh "$POST_CRASH_SSH_TIMEOUT" "" \
+        "post-failure wait_for_ssh (rc=${test_rc}, max_wait=${POST_CRASH_SSH_TIMEOUT}s)" \
+        "no-ssh-${tag_prefix}pre-nmi.ppm"; then
       guest_up=true
     elif kill -0 "$QEMU_PID" 2>/dev/null; then
-      inject_nmi "SSH unreachable after exit code ${test_rc}"
-      expect_crash=1
-      sleep 10
-      if wait_for_ssh 480 "$prev_boot"; then guest_up=true; fi
+      if has_hv_crash_log; then
+        log "Hyper-V crash MSR entry already logged in $QEMU_CRASH_LOG; skipping NMI and proceeding to disk quiesce and system_reset"
+        expect_crash=1
+      else
+        nmi_reason="SSH unreachable after exit code ${test_rc}"
+        nmi_diag_tag="rc=${test_rc}"
+      fi
     fi
   else
-    if wait_for_ssh 60; then guest_up=true; fi
+    if wait_for_ssh 60 "" "post-test wait_for_ssh (rc=0, max_wait=60s)" "no-ssh-${tag_prefix}post-test.ppm"; then
+      guest_up=true
+    fi
+  fi
+
+  if [[ -n "$nmi_reason" ]]; then
+    inject_nmi "$nmi_reason"
+    expect_crash=1
+    sleep "$post_nmi_settle"
+    if wait_for_ssh "$POST_NMI_SSH_TIMEOUT" "$prev_boot" \
+        "post-NMI wait_for_ssh (${nmi_diag_tag}, max_wait=${POST_NMI_SSH_TIMEOUT}s)" \
+        "no-ssh-${tag_prefix}post-nmi.ppm"; then
+      guest_up=true
+    fi
+  fi
+
+  # If the guest stays wedged (e.g. a BSOD stuck after finishing the pagefile dump), wait for hd0
+  # writes to quiesce and reset the same VM in place so SaveDump can flush C:\Windows\MEMORY.DMP.
+  # Within one live QEMU process, system_reset drains/cancels in-flight AHCI AIO and keeps completed
+  # writes visible in the open BlockBackend even with cache=unsafe.
+  if [[ "$guest_up" != true ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    for (( reset_attempt = 1; reset_attempt <= CRASH_RESET_ATTEMPTS; reset_attempt++ )); do
+      if ! wait_for_hd0_quiesce; then
+        break
+      fi
+      if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        echo "ERROR: QEMU exited before system_reset attempt ${reset_attempt}/${CRASH_RESET_ATTEMPTS}." >&2
+        break
+      fi
+      log "Guest still unreachable; issuing QEMU system_reset on persisted overlay (attempt ${reset_attempt}/${CRASH_RESET_ATTEMPTS})"
+      SYSTEM_RESET_USED=true
+      expect_crash=1
+      qemu_monitor "system_reset"
+      sleep "$reset_settle"
+      if wait_for_ssh "$CRASH_RESET_TIMEOUT" "$prev_boot" \
+          "post-reset attempt ${reset_attempt}/${CRASH_RESET_ATTEMPTS} (max_wait=${CRASH_RESET_TIMEOUT}s)" \
+          "no-ssh-${tag_prefix}reset-attempt-${reset_attempt}.ppm"; then
+        guest_up=true
+        break
+      fi
+    done
+  fi
+
+  if has_hv_crash_log; then
+    log "Hyper-V crash MSR entries ($QEMU_CRASH_LOG):"
+    grep -F 'HV crash parameters:' "$QEMU_CRASH_LOG" | tail -n 10 || true
   fi
 
   if [[ "$guest_up" != true ]]; then
@@ -533,9 +683,11 @@ collect_results() {
     fi
   elif [[ "$NMI_INJECTED" == true ]]; then
     echo "ERROR: an NMI was injected but Windows wrote no MEMORY.DMP." >&2
+  elif [[ "$SYSTEM_RESET_USED" == true ]]; then
+    echo "ERROR: guest required system_reset recovery but Windows wrote no MEMORY.DMP." >&2
   fi
 
-  if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 ) ]]; then
+  if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 || "$SYSTEM_RESET_USED" == true ) ]]; then
     collect_failure_diagnostics "$test_rc" "$dump_rc" "$scenario_tag"
   fi
 
@@ -547,12 +699,13 @@ collect_results() {
   done
   stop_qemu
 
-  [[ $dump_rc -eq 0 && "$DUMP_COLLECTED" != true && "$NMI_INJECTED" != true ]]
+  [[ $dump_rc -eq 0 && "$DUMP_COLLECTED" != true && "$NMI_INJECTED" != true && "$SYSTEM_RESET_USED" != true ]]
 }
 
 validate_payload
 
 NMI_INJECTED=false
+SYSTEM_RESET_USED=false
 DUMP_COLLECTED=false
 boot_secs=0
 boot_retries=0
@@ -561,19 +714,21 @@ test_rc=0
 collect_rc=0
 
 boot_guest() {
-  local label="$1" t_boot boot_ok=false boot_attempt elapsed retries_this=0
+  local label="$1" screen_prefix="${2:-}" t_boot boot_ok=false boot_attempt elapsed retries_this=0
   log "Booting guest ($label)"
   t_boot=$(date +%s)
   # Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
   # overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
-  # Retain boot-stall-diag.txt and no-ssh-screen.ppm even when a retry succeeds so transient
+  # Retain boot-stall-diag.txt and no-ssh-boot-*.ppm even when a retry succeeds so transient
   # stalls still upload monitor dumps in vm-logs.
   for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
     if ! start_qemu; then
       echo "ERROR: failed to launch QEMU for ${label}." >&2
       return 1
     fi
-    if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (${label}, max_wait=${BOOT_ATTEMPT_TIMEOUT}s)"; then
+    if wait_for_ssh "$BOOT_ATTEMPT_TIMEOUT" "" \
+        "boot attempt ${boot_attempt}/${BOOT_MAX_ATTEMPTS} (${label}, max_wait=${BOOT_ATTEMPT_TIMEOUT}s)" \
+        "no-ssh-boot-${screen_prefix}attempt-${boot_attempt}.ppm"; then
       boot_ok=true
       break
     fi
@@ -596,12 +751,14 @@ run_installer_scenario() {
   local scenario="$1" pre_boot_time="" reboot_before="" base_cmd="" pre_cmd="" post_cmd=""
   local t_phase scen_rc=0 scen_collect_rc=0 shutdown_rc=0 phase_secs=0
   SERIAL_LOG="$RESULTS_DIR/serial-${scenario}.log"
+  QEMU_CRASH_LOG="$RESULTS_DIR/qemu-guest-errors-${scenario}.log"
   : > "$SERIAL_LOG"
   NMI_INJECTED=false
+  SYSTEM_RESET_USED=false
   DUMP_COLLECTED=false
   TEST_TIMEOUT_REASON=""
 
-  if ! boot_guest "shard=installer, scenario=${scenario}"; then
+  if ! boot_guest "shard=installer, scenario=${scenario}" "${scenario}-"; then
     test_rc=1
     return 0
   fi
@@ -639,7 +796,9 @@ run_installer_scenario() {
       if [[ $shutdown_rc -ne 0 && $shutdown_rc -ne 255 ]]; then
         echo "WARNING: shutdown.exe returned exit code ${shutdown_rc}; still waiting for reboot." >&2
       fi
-      if wait_for_ssh "$INSTALLER_REBOOT_TIMEOUT" "$reboot_before" "installer ${scenario} reboot (max_wait=${INSTALLER_REBOOT_TIMEOUT}s)"; then
+      if wait_for_ssh "$INSTALLER_REBOOT_TIMEOUT" "$reboot_before" \
+          "installer ${scenario} reboot (max_wait=${INSTALLER_REBOOT_TIMEOUT}s)" \
+          "no-ssh-installer-${scenario}-reboot.ppm"; then
         pre_boot_time="$(get_guest_boot_time || true)"
         post_cmd="${base_cmd} -Phase PostReboot -ResultsJson C:\\ci\\installer-results\\${scenario}_post.json"
         log "Running installer scenario ${scenario} (PostReboot, timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
@@ -664,8 +823,9 @@ run_installer_scenario() {
 
 rm -rf "$RESULTS_DIR/fstest-results" "$RESULTS_DIR/installer-logs" \
   "$RESULTS_DIR/installer-results" "$RESULTS_DIR/MEMORY.DMP.7z" \
-  "$RESULTS_DIR/no-ssh-screen.ppm" "$RESULTS_DIR/hang-screen.ppm" \
+  "$RESULTS_DIR"/no-ssh-*.ppm "$RESULTS_DIR/hang-screen.ppm" \
   "$RESULTS_DIR/boot-stall-diag.txt" \
+  "$RESULTS_DIR"/qemu-guest-errors*.log \
   "$RESULTS_DIR/guest_tests.log" "$RESULTS_DIR/guest_diagnostics.txt" \
   "$RESULTS_DIR"/guest_diagnostics-*.txt "$RESULTS_DIR"/serial-*.log \
   "$RESULTS_DIR"/dokan_install*.log
@@ -708,6 +868,7 @@ cat <<EOF
 Boot to SSH:           ${boot_secs}s (retries: ${boot_retries})
 Tests:                 ${test_secs}s (exit code $test_rc)
 NMI injected:          $NMI_INJECTED
+System reset used:     $SYSTEM_RESET_USED
 Crash dump collected:  $DUMP_COLLECTED
 EOF
 

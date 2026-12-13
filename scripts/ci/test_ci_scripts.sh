@@ -1070,6 +1070,13 @@ if [[ "${1:-}" == "--version" ]]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$MOCK_STATE/qemu_args"
+prev_arg=""
+for arg in "$@"; do
+  if [[ "$prev_arg" == "-D" && -n "${MOCK_HV_CRASH_LINE:-}" ]]; then
+    printf '%s\n' "$MOCK_HV_CRASH_LINE" > "$arg"
+  fi
+  prev_arg="$arg"
+done
 count=0
 if [[ -f "$MOCK_STATE/qemu_starts" ]]; then
   count="$(cat "$MOCK_STATE/qemu_starts")"
@@ -1083,14 +1090,58 @@ cat <<'STUB' > "$MOCK_BIN/socat"
 #!/usr/bin/env bash
 printf 'QEMU 10.2.1 monitor - type '\''help'\'' for more information\r\n'
 while IFS= read -r line; do
+  if [[ -n "$line" && -n "${MOCK_STATE:-}" ]]; then
+    printf '%s\n' "$line" >> "$MOCK_STATE/monitor_cmds"
+  fi
   if [[ "$line" == screendump\ * ]]; then
     out_path="${line#screendump }"
-    printf 'P6\n1 1\n255\n000' > "$out_path"
+    seq_num=0
+    if [[ -n "${MOCK_STATE:-}" && -f "$MOCK_STATE/screen_seq" ]]; then
+      seq_num="$(cat "$MOCK_STATE/screen_seq")"
+    fi
+    seq_num=$((seq_num + 1))
+    if [[ -n "${MOCK_STATE:-}" ]]; then
+      echo "$seq_num" > "$MOCK_STATE/screen_seq"
+    fi
+    printf 'P6\n# seq=%d\n1 1\n255\n000' "$seq_num" > "$out_path"
   elif [[ "$line" == "nmi" ]]; then
     if [[ -n "${MOCK_STATE:-}" ]]; then
       : > "$MOCK_STATE/nmi_sent"
     fi
     printf '\x1b[K(qemu) nmi\r\n'
+  elif [[ "$line" == "system_reset" ]]; then
+    rcount=0
+    if [[ -n "${MOCK_STATE:-}" && -f "$MOCK_STATE/reset_count" ]]; then
+      rcount="$(cat "$MOCK_STATE/reset_count")"
+    fi
+    if [[ -n "${MOCK_STATE:-}" ]]; then
+      echo $((rcount + 1)) > "$MOCK_STATE/reset_count"
+    fi
+    printf '\x1b[K(qemu) system_reset\r\n'
+  elif [[ "$line" == "info blockstats" ]]; then
+    bidx=0
+    if [[ -n "${MOCK_STATE:-}" && -f "$MOCK_STATE/blockstats_seq" ]]; then
+      bidx="$(cat "$MOCK_STATE/blockstats_seq")"
+    fi
+    if [[ -n "${MOCK_STATE:-}" ]]; then
+      echo $((bidx + 1)) > "$MOCK_STATE/blockstats_seq"
+    fi
+    wr_bytes=0
+    wr_ops=0
+    if [[ "${MOCK_BLOCKSTATS_INC:-0}" == "1" ]]; then
+      wr_bytes=$(( (bidx + 1) * 512 ))
+      wr_ops=$((bidx + 1))
+    elif [[ -n "${MOCK_BLOCKSTATS_SEQ:-}" ]]; then
+      IFS=',' read -r -a bseq <<< "$MOCK_BLOCKSTATS_SEQ"
+      if (( bidx >= ${#bseq[@]} )); then
+        entry="${bseq[$((${#bseq[@]} - 1))]}"
+      else
+        entry="${bseq[$bidx]}"
+      fi
+      wr_bytes="${entry%%:*}"
+      wr_ops="${entry#*:}"
+    fi
+    printf '\x1b[K(qemu) info blockstats\r\nhd0: rd_bytes=1024 wr_bytes=%s rd_operations=4 wr_operations=%s flush_operations=0\r\n' "$wr_bytes" "$wr_ops"
   else
     printf '\x1b[K(qemu) %s\r\nstub-out: %s\r\n' "$line" "$line"
   fi
@@ -1108,12 +1159,24 @@ if (( boot_num < MOCK_SUCCEED_ON_BOOT )); then
   echo "ssh: connect to host 127.0.0.1 port 2222: Connection refused" >&2
   exit 255
 fi
+if [[ -n "${MOCK_SSH_FAIL_UNTIL_RESET:-}" && -f "$MOCK_STATE/test_started" ]]; then
+  rcount=0
+  if [[ -f "$MOCK_STATE/reset_count" ]]; then
+    rcount="$(cat "$MOCK_STATE/reset_count")"
+  fi
+  if (( rcount < MOCK_SSH_FAIL_UNTIL_RESET )); then
+    echo "ssh: connect to host 127.0.0.1 port 2222: Connection timed out" >&2
+    exit 255
+  fi
+fi
 case "$cmd" in
   *"Write-Output ready"*)
     echo "ready"
     ;;
   *"LastBootUpTime"*)
-    if [[ -f "$MOCK_STATE/nmi_sent" ]]; then
+    if [[ -f "$MOCK_STATE/reset_count" ]]; then
+      echo "2026-11-27T19:1$(cat "$MOCK_STATE/reset_count"):00.0000000Z"
+    elif [[ -f "$MOCK_STATE/nmi_sent" ]]; then
       echo "2026-11-27T19:05:00.0000000Z"
     elif [[ -f "$MOCK_STATE/reboot_count" ]]; then
       echo "2026-11-27T19:0$(cat "$MOCK_STATE/reboot_count"):00.0000000Z"
@@ -1139,9 +1202,18 @@ case "$cmd" in
     echo $((rcount + 1)) > "$MOCK_STATE/reboot_count"
     ;;
   *"run_guest_tests.ps1"*)
+    if [[ -n "${MOCK_STATE:-}" ]]; then
+      : > "$MOCK_STATE/test_started"
+    fi
     if [[ "${MOCK_HANG_GUEST:-0}" == "1" ]]; then
       echo "starting guest tests..."
       sleep 30
+    fi
+    exit "${MOCK_GUEST_EXIT_CODE:-0}"
+    ;;
+  *'C:\Windows\MEMORY.DMP'*)
+    if [[ "${MOCK_HAS_DUMP:-0}" == "1" ]]; then
+      exit 42
     fi
     ;;
   *"Stop-Computer"*)
@@ -1158,6 +1230,7 @@ STUB
 cat <<'STUB' > "$MOCK_BIN/scp"
 #!/usr/bin/env bash
 if [[ -n "${MOCK_STATE:-}" ]]; then
+  last_arg="${@: -1}"
   for arg in "$@"; do
     if [[ -d "$arg" && "${arg##*/}" == "repo" ]]; then
       (cd "$arg" && find . -type f | sort) > "$MOCK_STATE/staged_repo_files"
@@ -1166,6 +1239,10 @@ if [[ -n "${MOCK_STATE:-}" ]]; then
     elif [[ "$arg" == *":C:/ci/"* && "${MOCK_FAIL_SCP:-0}" == "1" ]]; then
       echo "scp: simulated failure" >&2
       exit 1
+    elif [[ "$arg" == *":C:/Windows/MEMORY.DMP" && "${MOCK_HAS_DUMP:-0}" == "1" ]]; then
+      printf 'PAGEDU64-stub-dump\n' > "$last_arg"
+    elif [[ "$arg" == *":C:/ci/guest_tests.log" && "${MOCK_WRITE_GUEST_LOG:-0}" == "1" ]]; then
+      printf 'stub guest log\n' > "${last_arg%/}/guest_tests.log"
     elif [[ -f "$arg" ]]; then
       printf '%s\n' "${arg##*/}" >> "$MOCK_STATE/staged_top_files"
     fi
@@ -1177,6 +1254,27 @@ STUB
 cat <<'STUB' > "$MOCK_BIN/lsmod"
 #!/usr/bin/env bash
 printf 'Module                  Size  Used by\nkvm_amd               204800  0\nkvm                  1413120  1 kvm_amd\n'
+STUB
+
+cat <<'STUB' > "$MOCK_BIN/7z"
+#!/usr/bin/env bash
+if [[ "${1:-}" != "a" ]]; then
+  echo "7z stub: unsupported command '${1:-}'" >&2
+  exit 1
+fi
+shift
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *) args+=("$arg") ;;
+  esac
+done
+if [[ ${#args[@]} -ne 2 || ! -f "${args[1]}" ]]; then
+  echo "7z stub: expected <archive> <existing-file>, got ${args[*]}" >&2
+  exit 1
+fi
+cp "${args[1]}" "${args[0]}"
 STUB
 
 chmod +x "$MOCK_BIN"/*
@@ -1220,14 +1318,26 @@ grep -Fxq './dokan_driver_test.exe' "$STATE_3A/staged_driver_test_files" || {
   echo "FAIL (3a): stage_guest_files did not stage driver_test/dokan_driver_test.exe" >&2
   exit 1
 }
-grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic' "$STATE_3A/qemu_args" || {
-  echo "FAIL (3a): expected non-AMD default QEMU_CPU without hv_time in qemu args" >&2
+grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_crash' "$STATE_3A/qemu_args" || {
+  echo "FAIL (3a): expected non-AMD default QEMU_CPU with scoped hv_crash (without hv_time) in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 }
+for qarg in "-action" "panic=none" "-d" "guest_errors" "-D" "$RES_3A/qemu-guest-errors.log"; do
+  grep -Fxq -- "$qarg" "$STATE_3A/qemu_args" || {
+    echo "FAIL (3a): expected '$qarg' in qemu args" >&2
+    cat "$STATE_3A/qemu_args" >&2
+    exit 1
+  }
+done
 if grep -Fq 'hv_time' "$STATE_3A/qemu_args"; then
   echo "FAIL (3a): default QEMU_CPU unexpectedly included hv_time" >&2
   cat "$STATE_3A/qemu_args" >&2
+  exit 1
+fi
+# Ensure common.sh itself stays free of hv_crash so bake_image.sh and run_vm_bench.sh cannot hit panic=shutdown.
+if grep -Fq 'hv_crash' scripts/ci/vm/common.sh; then
+  echo "FAIL (3a): common.sh must not enable hv_crash globally" >&2
   exit 1
 fi
 
@@ -1246,8 +1356,8 @@ PATH="$MOCK_BIN:$PATH" \
   BOOT_ATTEMPT_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
-grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic' "$STATE_3A_AMD/qemu_args" || {
-  echo "FAIL (3a-amd): expected AMD kvm_amd default QEMU_CPU (Broadwell-noTSX,vendor=GenuineIntel,-vmx) in qemu args" >&2
+grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_crash' "$STATE_3A_AMD/qemu_args" || {
+  echo "FAIL (3a-amd): expected AMD kvm_amd default QEMU_CPU with scoped hv_crash in qemu args" >&2
   cat "$STATE_3A_AMD/qemu_args" >&2
   exit 1
 }
@@ -1267,7 +1377,7 @@ grep -Fq 'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1' "$STATE_3A/qemu_args" || 
   exit 1
 }
 grep -q 'Boot to SSH:.*(retries: 1)' "$OUT_3A" || { echo "FAIL (3a): missing retries: 1 in summary" >&2; cat "$OUT_3A" >&2; exit 1; }
-[[ -s "$RES_3A/no-ssh-screen.ppm" ]] || { echo "FAIL (3a): no-ssh-screen.ppm was not retained on retry recovery" >&2; exit 1; }
+[[ -s "$RES_3A/no-ssh-boot-attempt-1.ppm" ]] || { echo "FAIL (3a): no-ssh-boot-attempt-1.ppm was not retained on retry recovery" >&2; exit 1; }
 [[ -s "$RES_3A/boot-stall-diag.txt" ]] || { echo "FAIL (3a): boot-stall-diag.txt missing after transient stall" >&2; exit 1; }
 for expected in \
     "boot attempt 1/4" \
@@ -1281,7 +1391,8 @@ for expected in \
     "stub-out: info lapic 0" \
     "stub-out: info lapic 3" \
     "stub-out: info irq" \
-    "stub-out: info pic"; do
+    "stub-out: info pic" \
+    "hd0: rd_bytes=1024 wr_bytes=0"; do
   grep -Fq "$expected" "$RES_3A/boot-stall-diag.txt" || {
     echo "FAIL (3a): boot-stall-diag.txt missing '$expected'" >&2
     cat "$RES_3A/boot-stall-diag.txt" >&2
@@ -1321,17 +1432,22 @@ if [[ "$(cat "$STATE_3B/qemu_starts")" != "4" ]]; then
   echo "FAIL (3b): expected 4 QEMU starts, got $(cat "$STATE_3B/qemu_starts")" >&2
   exit 1
 fi
-grep -Fxq 'host,hv_relaxed' "$STATE_3B/qemu_args" || {
-  echo "FAIL (3b): explicit QEMU_CPU override was not passed to QEMU" >&2
+grep -Fxq 'host,hv_relaxed,hv_crash' "$STATE_3B/qemu_args" || {
+  echo "FAIL (3b): explicit QEMU_CPU override with scoped hv_crash was not passed to QEMU" >&2
   cat "$STATE_3B/qemu_args" >&2
   exit 1
 }
-grep -Fq 'QEMU CPU: host,hv_relaxed' "$RES_3B/boot-stall-diag.txt" || {
+grep -Fq 'QEMU CPU: host,hv_relaxed,hv_crash' "$RES_3B/boot-stall-diag.txt" || {
   echo "FAIL (3b): boot-stall-diag.txt did not record overridden QEMU_CPU" >&2
   cat "$RES_3B/boot-stall-diag.txt" >&2
   exit 1
 }
-[[ -s "$RES_3B/no-ssh-screen.ppm" ]] || { echo "FAIL (3b): no-ssh-screen.ppm missing" >&2; exit 1; }
+for n in 1 2 3 4; do
+  [[ -s "$RES_3B/no-ssh-boot-attempt-${n}.ppm" ]] || {
+    echo "FAIL (3b): no-ssh-boot-attempt-${n}.ppm missing" >&2
+    exit 1
+  }
+done
 snap_count="$(grep -c -- '--- QEMU Monitor Snapshot ' "$RES_3B/boot-stall-diag.txt")"
 if [[ "$snap_count" != "8" ]]; then
   echo "FAIL (3b): expected 8 monitor snapshots across 4 failed boots, got $snap_count" >&2
@@ -1345,18 +1461,22 @@ for n in 1 2 3 4; do
 done
 
 # 3c. Invalid retry/timeout env vars are rejected immediately with exit code 2.
-rc_3c=0
-BOOT_MAX_ATTEMPTS=0 ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3B" shard1 >/dev/null 2>&1 || rc_3c=$?
-if [[ $rc_3c -ne 2 ]]; then
-  echo "FAIL (3c): expected exit code 2 for BOOT_MAX_ATTEMPTS=0, got $rc_3c" >&2
-  exit 1
-fi
-rc_3c_idle=0
-GUEST_IDLE_TIMEOUT=-1 ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3B" shard1 >/dev/null 2>&1 || rc_3c_idle=$?
-if [[ $rc_3c_idle -ne 2 ]]; then
-  echo "FAIL (3c): expected exit code 2 for GUEST_IDLE_TIMEOUT=-1, got $rc_3c_idle" >&2
-  exit 1
-fi
+for bad_vm_env in \
+    "BOOT_MAX_ATTEMPTS=0" \
+    "GUEST_IDLE_TIMEOUT=-1" \
+    "POST_CRASH_SSH_TIMEOUT=0" \
+    "POST_NMI_SSH_TIMEOUT=0" \
+    "DISK_QUIESCE_TIMEOUT=-1" \
+    "DISK_QUIESCE_INTERVAL=0" \
+    "CRASH_RESET_ATTEMPTS=0" \
+    "CRASH_RESET_TIMEOUT=0"; do
+  rc_3c=0
+  env "$bad_vm_env" ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3B" shard1 >/dev/null 2>&1 || rc_3c=$?
+  if [[ $rc_3c -ne 2 ]]; then
+    echo "FAIL (3c): expected exit code 2 for ${bad_vm_env}, got $rc_3c" >&2
+    exit 1
+  fi
+done
 
 # 3d. Idle SSH watchdog fires before GUEST_TEST_TIMEOUT, captures pre-NMI QEMU monitor diagnostics,
 # saves hang-screen.ppm, and injects NMI.
@@ -1371,6 +1491,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_HANG_GUEST=1 \
   GUEST_TEST_TIMEOUT=60 \
   GUEST_IDLE_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3D" shard1 > "$OUT_3D" 2>&1 || rc_3d=$?
 if [[ $rc_3d -eq 0 ]]; then
@@ -1474,6 +1595,7 @@ PATH="$MOCK_BIN:$PATH" \
   BOOT_MAX_ATTEMPTS=2 \
   BOOT_ATTEMPT_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
   INSTALLER_REBOOT_TIMEOUT=5 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3F" installer > "$OUT_3F" 2>&1 || rc_3f=$?
 if [[ $rc_3f -eq 0 ]]; then
@@ -1499,6 +1621,7 @@ PATH="$MOCK_BIN:$PATH" \
   BOOT_MAX_ATTEMPTS=2 \
   BOOT_ATTEMPT_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3G" installer > "$OUT_3G" 2>&1 || rc_3g=$?
 if [[ $rc_3g -eq 0 ]]; then
   echo "FAIL (3g): expected non-zero exit when installer file staging fails" >&2
@@ -1509,7 +1632,231 @@ if [[ -f "$STATE_3G/installer_cmds" ]]; then
   cat "$STATE_3G/installer_cmds" >&2
   exit 1
 fi
-echo "run_vm_tests.sh boot retry, idle watchdog, installer shard, & monitor stall diagnostics unit tests passed."
+# 3h. Wedged post-crash guest without HV crash MSR entry: preserves distinct pre-NMI, hang, post-NMI,
+# and reset-attempt screenshots, waits for hd0 info blockstats writes to quiesce before each system_reset,
+# retries system_reset on the same persisted overlay (without restarting QEMU), and recovers MEMORY.DMP.7z
+# and guest_tests.log.
+# Launch 3h, 3i, and 3j concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
+STATE_3H="$VM_TEST_DIR/state-3h"
+RES_3H="$VM_TEST_DIR/results-3h"
+mkdir -p "$STATE_3H" "$RES_3H"
+OUT_3H="$VM_TEST_DIR/out-3h.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2231 \
+  MOCK_STATE="$STATE_3H" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_SSH_FAIL_UNTIL_RESET=2 \
+  MOCK_HAS_DUMP=1 \
+  MOCK_WRITE_GUEST_LOG=1 \
+  MOCK_BLOCKSTATS_SEQ="0:0,0:0,0:0,0:0,0:0,0:0,100:1,200:2,200:2,200:2" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  DISK_QUIESCE_TIMEOUT=15 \
+  DISK_QUIESCE_INTERVAL=1 \
+  CRASH_RESET_ATTEMPTS=3 \
+  CRASH_RESET_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3H" shard2 > "$OUT_3H" 2>&1 &
+pid_3h=$!
+
+STATE_3I="$VM_TEST_DIR/state-3i"
+RES_3I="$VM_TEST_DIR/results-3i"
+mkdir -p "$STATE_3I" "$RES_3I"
+OUT_3I="$VM_TEST_DIR/out-3i.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2232 \
+  MOCK_STATE="$STATE_3I" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_SSH_FAIL_UNTIL_RESET=99 \
+  MOCK_BLOCKSTATS_INC=1 \
+  MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  DISK_QUIESCE_TIMEOUT=2 \
+  DISK_QUIESCE_INTERVAL=1 \
+  CRASH_RESET_ATTEMPTS=2 \
+  CRASH_RESET_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3I" shard1 > "$OUT_3I" 2>&1 &
+pid_3i=$!
+
+STATE_3J="$VM_TEST_DIR/state-3j"
+RES_3J="$VM_TEST_DIR/results-3j"
+mkdir -p "$STATE_3J" "$RES_3J"
+OUT_3J="$VM_TEST_DIR/out-3j.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2233 \
+  QEMU_CPU="host,-hv_crash" \
+  MOCK_STATE="$STATE_3J" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_SSH_FAIL_UNTIL_RESET=1 \
+  MOCK_HAS_DUMP=1 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  DISK_QUIESCE_TIMEOUT=0 \
+  CRASH_RESET_ATTEMPTS=2 \
+  CRASH_RESET_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3J" shard1 bugcheck > "$OUT_3J" 2>&1 &
+pid_3j=$!
+
+rc_3h=0
+wait "$pid_3h" || rc_3h=$?
+rc_3i=0
+wait "$pid_3i" || rc_3i=$?
+rc_3j=0
+wait "$pid_3j" || rc_3j=$?
+if [[ $rc_3h -eq 0 ]]; then
+  echo "FAIL (3h): expected non-zero exit for shard2 after crash recovery" >&2
+  cat "$OUT_3H" >&2
+  exit 1
+fi
+if [[ "$(cat "$STATE_3H/qemu_starts")" != "1" ]]; then
+  echo "FAIL (3h): expected persisted overlay (1 QEMU start), got $(cat "$STATE_3H/qemu_starts")" >&2
+  exit 1
+fi
+if [[ "$(cat "$STATE_3H/reset_count")" != "2" ]]; then
+  echo "FAIL (3h): expected 2 system_reset attempts, got $(cat "$STATE_3H/reset_count" 2>/dev/null || echo 0)" >&2
+  cat "$OUT_3H" >&2
+  exit 1
+fi
+for expected in \
+    "hd0 still writing (wr_bytes:wr_operations 100:1 -> 200:2)" \
+    "hd0 writes quiesced at wr_bytes:wr_operations=200:2" \
+    "NMI injected:          true" \
+    "System reset used:     true" \
+    "Crash dump collected:  true"; do
+  grep -Fq "$expected" "$OUT_3H" || {
+    echo "FAIL (3h): output missing '$expected'" >&2
+    cat "$OUT_3H" >&2
+    exit 1
+  }
+done
+[[ -s "$RES_3H/MEMORY.DMP.7z" ]] || { echo "FAIL (3h): MEMORY.DMP.7z was not recovered" >&2; exit 1; }
+[[ -s "$RES_3H/guest_tests.log" ]] || { echo "FAIL (3h): guest_tests.log was not recovered" >&2; exit 1; }
+[[ ! -e "$RES_3H/no-ssh-reset-attempt-2.ppm" ]] || { echo "FAIL (3h): unexpected screenshot for successful reset attempt 2" >&2; exit 1; }
+python3 -B - "$RES_3H" "$STATE_3H/monitor_cmds" <<'PY'
+import os, sys
+res_dir, mon_log = sys.argv[1], sys.argv[2]
+screens = [
+    'no-ssh-pre-nmi.ppm',
+    'hang-screen.ppm',
+    'no-ssh-post-nmi.ppm',
+    'no-ssh-reset-attempt-1.ppm',
+]
+contents = {}
+for name in screens:
+    path = os.path.join(res_dir, name)
+    assert os.path.isfile(path) and os.path.getsize(path) > 0, f'missing {name}'
+    with open(path, 'rb') as f:
+        contents[name] = f.read()
+assert len(set(contents.values())) == len(screens), f'screenshots overwrote each other: {contents}'
+with open(mon_log, encoding='utf-8') as f:
+    cmds = [line.strip() for line in f if line.strip()]
+nmi_idx = cmds.index('nmi')
+reset_indices = [i for i, c in enumerate(cmds) if c == 'system_reset']
+assert len(reset_indices) == 2, f'expected 2 system_reset cmds, got {reset_indices}'
+between = [c for c in cmds[nmi_idx + 1:reset_indices[0]] if c == 'info blockstats']
+# 2 snapshots from post-NMI wait_for_ssh diagnostics + 4 quiesce polls (100, 200, 200, 200).
+assert len(between) == 6, f'expected 6 info blockstats calls between nmi and system_reset, got {len(between)}'
+between_resets = [c for c in cmds[reset_indices[0] + 1:reset_indices[1]] if c == 'info blockstats']
+# 2 snapshots from reset-attempt-1 wait_for_ssh diagnostics + 3 quiesce polls (200, 200, 200).
+assert len(between_resets) == 5, f'expected 5 info blockstats calls between reset 1 and reset 2, got {len(between_resets)}'
+PY
+
+# 3i. When HV crash MSR parameters are already logged after a non-zero exit, skips the redundant NMI
+# and post-NMI wait, still proceeds past quiesce timeouts across all CRASH_RESET_ATTEMPTS, and echoes
+# HV crash MSR parameters.
+if [[ $rc_3i -eq 0 ]]; then
+  echo "FAIL (3i): expected non-zero exit when all system_reset attempts fail" >&2
+  exit 1
+fi
+if [[ -f "$STATE_3I/nmi_sent" ]] || grep -Fxq 'nmi' "$STATE_3I/monitor_cmds"; then
+  echo "FAIL (3i): expected NMI to be skipped when HV crash parameters are already logged" >&2
+  cat "$OUT_3I" >&2
+  exit 1
+fi
+grep -Fq 'NMI injected:          false' "$OUT_3I" || {
+  echo "FAIL (3i): expected NMI injected: false when HV crash MSR entry skipped NMI" >&2
+  cat "$OUT_3I" >&2
+  exit 1
+}
+if [[ "$(cat "$STATE_3I/reset_count")" != "2" ]]; then
+  echo "FAIL (3i): expected 2 system_reset attempts, got $(cat "$STATE_3I/reset_count" 2>/dev/null || echo 0)" >&2
+  exit 1
+fi
+[[ -s "$RES_3I/no-ssh-pre-nmi.ppm" && ! -e "$RES_3I/no-ssh-post-nmi.ppm" ]] || {
+  echo "FAIL (3i): expected no-ssh-pre-nmi.ppm without no-ssh-post-nmi.ppm when NMI is skipped" >&2
+  exit 1
+}
+[[ -s "$RES_3I/no-ssh-reset-attempt-1.ppm" && -s "$RES_3I/no-ssh-reset-attempt-2.ppm" ]] || {
+  echo "FAIL (3i): missing per-attempt reset screenshots" >&2
+  exit 1
+}
+quiesce_warns="$(grep -Fc 'hd0 writes did not quiesce within 2s' "$OUT_3I" || true)"
+if [[ "$quiesce_warns" != "2" ]]; then
+  echo "FAIL (3i): expected 2 quiesce timeout warnings (one per reset attempt), got $quiesce_warns" >&2
+  cat "$OUT_3I" >&2
+  exit 1
+fi
+grep -Fq 'HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)' "$OUT_3I" || {
+  echo "FAIL (3i): missing HV crash parameters output on unrecovered guest" >&2
+  cat "$OUT_3I" >&2
+  exit 1
+}
+
+# 3i-off. Explicit hv_crash=off override is preserved without appending a duplicate flag.
+STATE_3I_OFF="$VM_TEST_DIR/state-3i-off"
+RES_3I_OFF="$VM_TEST_DIR/results-3i-off"
+mkdir -p "$STATE_3I_OFF" "$RES_3I_OFF"
+PATH="$MOCK_BIN:$PATH" \
+  QEMU_CPU="host,hv_crash=off" \
+  MOCK_STATE="$STATE_3I_OFF" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3I_OFF" shard1 >/dev/null 2>&1
+grep -Fxq 'host,hv_crash=off' "$STATE_3I_OFF/qemu_args" || {
+  echo "FAIL (3i-off): explicit hv_crash=off override was altered" >&2
+  cat "$STATE_3I_OFF/qemu_args" >&2
+  exit 1
+}
+
+# 3j. simulate=bugcheck exits 0 when MEMORY.DMP.7z is recovered via system_reset, and
+# build-and-test.yml parameterizes both vm-image and crash-selftest on inputs.os (defaulting to server2022).
+if [[ $rc_3j -ne 0 ]]; then
+  echo "FAIL (3j): expected exit code 0 for simulate=bugcheck after dump recovery, got $rc_3j" >&2
+  cat "$OUT_3J" >&2
+  exit 1
+fi
+[[ -s "$RES_3J/MEMORY.DMP.7z" ]] || { echo "FAIL (3j): simulate=bugcheck did not collect MEMORY.DMP.7z" >&2; exit 1; }
+grep -Fxq 'host,-hv_crash' "$STATE_3J/qemu_args" || {
+  echo "FAIL (3j): explicit -hv_crash override was altered" >&2
+  cat "$STATE_3J/qemu_args" >&2
+  exit 1
+}
+python3 -B - <<'PY'
+with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
+    wf = f.read()
+vm_img_expr = (
+    "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
+    "|| (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '[\"server2022\"]' "
+    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
+)
+assert vm_img_expr in wf, 'vm-image matrix must prioritize explicit inputs.os ahead of crash_selftest default'
+assert "SELFTEST_OS: ${{ (inputs.os != '' && inputs.os != 'all') && inputs.os || 'server2022' }}" in wf
+assert 'image_cache_key.sh "$SELFTEST_OS"' in wf
+assert 'image_cache_key.sh server2022' in wf  # vm-installer-test only
+assert wf.count('image_cache_key.sh server2022') == 1, 'crash-selftest must not hardcode server2022'
+PY
+
+echo "run_vm_tests.sh boot retry, idle watchdog, crash reset recovery, installer shard, & monitor stall diagnostics unit tests passed."
 
 echo "=== 4. image_cache_key.sh determinism & independence from common.sh ==="
 KEY_COPY="$WORK_DIR/repo-copy"
