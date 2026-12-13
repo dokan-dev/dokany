@@ -107,8 +107,85 @@ FnNtQuerySystemInformation ResolveNtQuerySystemInformation() noexcept {
   return fn;
 }
 
+constexpr int32_t kStatusInvalidParameter = static_cast<int32_t>(0xC000000DU);
+constexpr int32_t kStatusProcedureNotFound = static_cast<int32_t>(0xC000007AU);
+
 uint64_t SafeDiffU64(uint64_t end_val, uint64_t start_val) noexcept {
   return end_val >= start_val ? (end_val - start_val) : 0U;
+}
+
+double SafePerOp(uint64_t delta, uint64_t ops) noexcept {
+  return ops > 0U ? (static_cast<double>(delta) / static_cast<double>(ops))
+                  : 0.0;
+}
+
+void CaptureProcessCpu(HANDLE process, uint64_t *user_100ns,
+                       uint64_t *kernel_100ns,
+                       std::optional<uint64_t> *cycles) noexcept {
+  FILETIME creation{};
+  FILETIME exit_time{};
+  FILETIME kernel{};
+  FILETIME user{};
+  if (::GetProcessTimes(process, &creation, &exit_time, &kernel, &user) !=
+      FALSE) {
+    *kernel_100ns = fstest::core::FileTimeToU64(kernel);
+    *user_100ns = fstest::core::FileTimeToU64(user);
+  }
+  ULONG64 raw_cycles = 0;
+  if (::QueryProcessCycleTime(process, &raw_cycles) != FALSE) {
+    *cycles = static_cast<uint64_t>(raw_cycles);
+  }
+}
+
+void FillCpuMetrics(uint64_t start_user, uint64_t start_kernel,
+                    const std::optional<uint64_t> &start_cycles,
+                    uint64_t end_user, uint64_t end_kernel,
+                    const std::optional<uint64_t> &end_cycles,
+                    uint64_t ops_completed, double *user_ms, double *kernel_ms,
+                    double *total_ms, double *us_per_op,
+                    std::optional<uint64_t> *cycles_delta,
+                    std::optional<double> *cycles_per_op) noexcept {
+  const uint64_t user_100ns = SafeDiffU64(end_user, start_user);
+  const uint64_t kernel_100ns = SafeDiffU64(end_kernel, start_kernel);
+  *user_ms = static_cast<double>(user_100ns) / 10000.0;
+  *kernel_ms = static_cast<double>(kernel_100ns) / 10000.0;
+  *total_ms = *user_ms + *kernel_ms;
+  if (ops_completed > 0U) {
+    *us_per_op = (*total_ms * 1000.0) / static_cast<double>(ops_completed);
+  }
+  if (start_cycles.has_value() && end_cycles.has_value() &&
+      *end_cycles >= *start_cycles) {
+    const uint64_t delta = *end_cycles - *start_cycles;
+    *cycles_delta = delta;
+    *cycles_per_op = SafePerOp(delta, ops_completed);
+  }
+}
+
+template <typename SampleT, typename Fn>
+double MedianOf(std::span<const SampleT> samples, Fn getter) {
+  std::vector<double> vals;
+  vals.reserve(samples.size());
+  for (const SampleT &s : samples) {
+    vals.push_back(static_cast<double>(getter(s)));
+  }
+  return ComputeScalarStats(vals).median;
+}
+
+template <typename SampleT, typename Fn>
+std::optional<double> OptionalMedianOf(std::span<const SampleT> samples,
+                                       Fn getter) {
+  std::vector<double> vals;
+  vals.reserve(samples.size());
+  for (const SampleT &s : samples) {
+    const auto opt = getter(s);
+    if (opt.has_value()) {
+      vals.push_back(static_cast<double>(*opt));
+    }
+  }
+  if (vals.empty()) {
+    return std::nullopt;
+  }
+  return ComputeScalarStats(vals).median;
 }
 
 bool QueryMemoryCounters(HANDLE process, uint64_t *rss_bytes,
@@ -150,6 +227,38 @@ std::string QueryProcessLeafNameFromHandle(HANDLE proc) {
 
 }  // namespace
 
+int32_t QueryNtSystemInformation(uint32_t info_class,
+                                 std::vector<uint8_t> *buffer,
+                                 uint32_t *returned_len, size_t initial_bytes) {
+  if (buffer == nullptr || returned_len == nullptr) {
+    return kStatusInvalidParameter;
+  }
+  *returned_len = 0;
+  const auto query_fn = ResolveNtQuerySystemInformation();
+  if (query_fn == nullptr) {
+    return kStatusProcedureNotFound;
+  }
+
+  buffer->assign(std::max<size_t>(initial_bytes, 4096U), 0U);
+  ULONG out_len = 0;
+  NTSTATUS status = STATUS_INFO_LENGTH_MISMATCH;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    status = query_fn(static_cast<ULONG>(info_class), buffer->data(),
+                      static_cast<ULONG>(buffer->size()), &out_len);
+    if (status != STATUS_INFO_LENGTH_MISMATCH) {
+      break;
+    }
+    const size_t next_size = std::max<size_t>(
+        buffer->size() * 2U, static_cast<size_t>(out_len) + 65536U);
+    if (next_size > 64U * 1024U * 1024U) {
+      break;
+    }
+    buffer->resize(next_size);
+  }
+  *returned_len = static_cast<uint32_t>(out_len);
+  return static_cast<int32_t>(status);
+}
+
 std::string QueryProcessLeafName(uint32_t pid) {
   fstest::core::UniqueHandle proc(
       ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
@@ -160,27 +269,10 @@ std::string QueryProcessLeafName(uint32_t pid) {
 }
 
 std::optional<ContextSwitchSnapshot> QueryProcessContextSwitches(uint32_t pid) {
-  const auto query_fn = ResolveNtQuerySystemInformation();
-  if (query_fn == nullptr) {
-    return std::nullopt;
-  }
-
-  std::vector<uint8_t> buffer(256U * 1024U);
-  ULONG returned_len = 0;
-  NTSTATUS status = STATUS_INFO_LENGTH_MISMATCH;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    status = query_fn(kSystemProcessInformation, buffer.data(),
-                      static_cast<ULONG>(buffer.size()), &returned_len);
-    if (status != STATUS_INFO_LENGTH_MISMATCH) {
-      break;
-    }
-    const size_t next_size = std::max<size_t>(
-        buffer.size() * 2U, static_cast<size_t>(returned_len) + 65536U);
-    if (next_size > 64U * 1024U * 1024U) {
-      return std::nullopt;
-    }
-    buffer.resize(next_size);
-  }
+  std::vector<uint8_t> buffer;
+  uint32_t returned_len = 0;
+  const NTSTATUS status = static_cast<NTSTATUS>(QueryNtSystemInformation(
+      kSystemProcessInformation, &buffer, &returned_len, 256U * 1024U));
   if (!fstest::nt::NtSuccess(status)) {
     return std::nullopt;
   }
@@ -203,14 +295,23 @@ std::optional<ContextSwitchSnapshot> QueryProcessContextSwitches(uint32_t pid) {
       }
       const auto *threads = reinterpret_cast<const SystemThreadInfo *>(
           buffer.data() + threads_offset);
-      uint64_t total_switches = 0;
+      ContextSwitchSnapshot snap{};
+      snap.thread_count = proc->number_of_threads;
+      snap.threads.reserve(proc->number_of_threads);
       for (ULONG i = 0; i < proc->number_of_threads; ++i) {
         if (threads[i].unique_process != target_handle) {
           return std::nullopt;
         }
-        total_switches += static_cast<uint64_t>(threads[i].context_switches);
+        snap.total_switches +=
+            static_cast<uint64_t>(threads[i].context_switches);
+        snap.threads.push_back(ThreadIdentity{
+            static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(threads[i].unique_thread)),
+            static_cast<int64_t>(threads[i].create_time.QuadPart),
+        });
       }
-      return ContextSwitchSnapshot{total_switches, proc->number_of_threads};
+      std::sort(snap.threads.begin(), snap.threads.end());
+      return snap;
     }
     if (proc->next_entry_offset == 0U ||
         proc->next_entry_offset > valid_bytes - offset) {
@@ -221,66 +322,152 @@ std::optional<ContextSwitchSnapshot> QueryProcessContextSwitches(uint32_t pid) {
   return std::nullopt;
 }
 
+std::optional<uint64_t> ComputeContextSwitchDelta(
+    const std::optional<ContextSwitchSnapshot> &start,
+    const std::optional<ContextSwitchSnapshot> &end) noexcept {
+  if (!start.has_value() || !end.has_value() ||
+      end->thread_count < start->thread_count ||
+      end->total_switches < start->total_switches) {
+    return std::nullopt;
+  }
+  if (!std::is_sorted(start->threads.begin(), start->threads.end()) ||
+      !std::is_sorted(end->threads.begin(), end->threads.end()) ||
+      !std::includes(end->threads.begin(), end->threads.end(),
+                     start->threads.begin(), start->threads.end())) {
+    return std::nullopt;
+  }
+  return end->total_switches - start->total_switches;
+}
+
+AggregateClientCpuMetrics AggregateClientCpuSamples(
+    std::span<const ClientCpuSample> samples) {
+  AggregateClientCpuMetrics agg{};
+  if (samples.empty()) {
+    return agg;
+  }
+  agg.cpu_total_ms_median = MedianOf(
+      samples, [](const ClientCpuSample &s) { return s.cpu_total_ms; });
+  agg.cpu_user_ms_median =
+      MedianOf(samples, [](const ClientCpuSample &s) { return s.cpu_user_ms; });
+  agg.cpu_kernel_ms_median = MedianOf(
+      samples, [](const ClientCpuSample &s) { return s.cpu_kernel_ms; });
+  agg.cpu_us_per_op_median = MedianOf(
+      samples, [](const ClientCpuSample &s) { return s.cpu_us_per_op; });
+  if (const auto cyc = OptionalMedianOf(
+          samples, [](const ClientCpuSample &s) { return s.cpu_cycles_delta; });
+      cyc.has_value()) {
+    agg.cpu_cycles_delta_median = static_cast<uint64_t>(*cyc);
+  }
+  agg.cpu_cycles_per_op_median = OptionalMedianOf(
+      samples, [](const ClientCpuSample &s) { return s.cpu_cycles_per_op; });
+  return agg;
+}
+
 AggregateProcessMetrics AggregateProcessSamples(
     std::span<const ProcessMetricsSample> samples) {
   AggregateProcessMetrics agg{};
   if (samples.empty()) {
     return agg;
   }
-
-  std::vector<double> cpu_total;
-  std::vector<double> cpu_user;
-  std::vector<double> cpu_kernel;
-  std::vector<double> cpu_us_per_op;
-  std::vector<double> rss_steady;
-  std::vector<double> rss_delta;
-  std::vector<double> page_faults;
-  std::vector<double> io_other;
-  std::vector<double> ctx_switches;
-
-  cpu_total.reserve(samples.size());
-  cpu_user.reserve(samples.size());
-  cpu_kernel.reserve(samples.size());
-  cpu_us_per_op.reserve(samples.size());
-  rss_steady.reserve(samples.size());
-  rss_delta.reserve(samples.size());
-  page_faults.reserve(samples.size());
-  io_other.reserve(samples.size());
-
   for (const ProcessMetricsSample &s : samples) {
-    cpu_total.push_back(s.cpu_total_ms);
-    cpu_user.push_back(s.cpu_user_ms);
-    cpu_kernel.push_back(s.cpu_kernel_ms);
-    cpu_us_per_op.push_back(s.cpu_us_per_op);
-    rss_steady.push_back(static_cast<double>(s.rss_steady_bytes));
-    rss_delta.push_back(static_cast<double>(s.rss_delta_bytes));
-    page_faults.push_back(static_cast<double>(s.page_faults_delta));
-    io_other.push_back(static_cast<double>(s.io_other_ops_delta));
     agg.rss_peak_bytes_max = std::max(agg.rss_peak_bytes_max, s.rss_peak_bytes);
     agg.private_peak_bytes_max =
         std::max(agg.private_peak_bytes_max, s.private_peak_bytes);
-    if (s.context_switches_delta.has_value()) {
-      ctx_switches.push_back(static_cast<double>(*s.context_switches_delta));
-    }
   }
-
-  agg.cpu_total_ms_median = ComputeScalarStats(cpu_total).median;
-  agg.cpu_user_ms_median = ComputeScalarStats(cpu_user).median;
-  agg.cpu_kernel_ms_median = ComputeScalarStats(cpu_kernel).median;
-  agg.cpu_us_per_op_median = ComputeScalarStats(cpu_us_per_op).median;
-  agg.rss_steady_bytes_median =
-      static_cast<uint64_t>(ComputeScalarStats(rss_steady).median);
+  agg.cpu_total_ms_median = MedianOf(
+      samples, [](const ProcessMetricsSample &s) { return s.cpu_total_ms; });
+  agg.cpu_user_ms_median = MedianOf(
+      samples, [](const ProcessMetricsSample &s) { return s.cpu_user_ms; });
+  agg.cpu_kernel_ms_median = MedianOf(
+      samples, [](const ProcessMetricsSample &s) { return s.cpu_kernel_ms; });
+  agg.cpu_us_per_op_median = MedianOf(
+      samples, [](const ProcessMetricsSample &s) { return s.cpu_us_per_op; });
+  if (const auto cyc = OptionalMedianOf(
+          samples,
+          [](const ProcessMetricsSample &s) { return s.cpu_cycles_delta; });
+      cyc.has_value()) {
+    agg.cpu_cycles_delta_median = static_cast<uint64_t>(*cyc);
+  }
+  agg.cpu_cycles_per_op_median = OptionalMedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.cpu_cycles_per_op; });
+  agg.rss_steady_bytes_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.rss_steady_bytes; }));
   agg.rss_delta_bytes_median =
-      static_cast<int64_t>(ComputeScalarStats(rss_delta).median);
-  agg.page_faults_delta_median =
-      static_cast<uint64_t>(ComputeScalarStats(page_faults).median);
-  agg.io_other_ops_delta_median =
-      static_cast<uint64_t>(ComputeScalarStats(io_other).median);
-  if (!ctx_switches.empty()) {
-    agg.context_switches_delta_median =
-        static_cast<uint64_t>(ComputeScalarStats(ctx_switches).median);
+      static_cast<int64_t>(MedianOf(samples, [](const ProcessMetricsSample &s) {
+        return s.rss_delta_bytes;
+      }));
+  agg.page_faults_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.page_faults_delta; }));
+  agg.io_read_ops_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_read_ops_delta; }));
+  agg.io_write_ops_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_write_ops_delta; }));
+  agg.io_other_ops_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_other_ops_delta; }));
+  agg.io_read_ops_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_read_ops_per_op; });
+  agg.io_write_ops_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_write_ops_per_op; });
+  agg.io_other_ops_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_other_ops_per_op; });
+  agg.io_read_bytes_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_read_bytes_delta; }));
+  agg.io_write_bytes_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_write_bytes_delta; }));
+  agg.io_other_bytes_delta_median = static_cast<uint64_t>(MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_other_bytes_delta; }));
+  agg.io_read_bytes_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_read_bytes_per_op; });
+  agg.io_write_bytes_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_write_bytes_per_op; });
+  agg.io_other_bytes_per_op_median = MedianOf(
+      samples,
+      [](const ProcessMetricsSample &s) { return s.io_other_bytes_per_op; });
+  if (const auto csw = OptionalMedianOf(samples,
+                                        [](const ProcessMetricsSample &s) {
+                                          return s.context_switches_delta;
+                                        });
+      csw.has_value()) {
+    agg.context_switches_delta_median = static_cast<uint64_t>(*csw);
   }
   return agg;
+}
+
+void ClientCpuSampler::StartRepetition() noexcept {
+  start_user_100ns_ = 0;
+  start_kernel_100ns_ = 0;
+  start_cycles_.reset();
+  CaptureProcessCpu(::GetCurrentProcess(), &start_user_100ns_,
+                    &start_kernel_100ns_, &start_cycles_);
+}
+
+ClientCpuSample ClientCpuSampler::StopRepetition(
+    uint64_t ops_completed) const noexcept {
+  uint64_t end_user = 0;
+  uint64_t end_kernel = 0;
+  std::optional<uint64_t> end_cycles;
+  CaptureProcessCpu(::GetCurrentProcess(), &end_user, &end_kernel, &end_cycles);
+  ClientCpuSample out{};
+  FillCpuMetrics(start_user_100ns_, start_kernel_100ns_, start_cycles_,
+                 end_user, end_kernel, end_cycles, ops_completed,
+                 &out.cpu_user_ms, &out.cpu_kernel_ms, &out.cpu_total_ms,
+                 &out.cpu_us_per_op, &out.cpu_cycles_delta,
+                 &out.cpu_cycles_per_op);
+  return out;
 }
 
 TargetProcessSampler::~TargetProcessSampler() { StopSamplingThread(); }
@@ -319,15 +506,8 @@ TargetProcessSampler::EndpointSnapshot TargetProcessSampler::CaptureEndpoint()
   if (!process_.valid()) {
     return snap;
   }
-  FILETIME creation{};
-  FILETIME exit_time{};
-  FILETIME kernel{};
-  FILETIME user{};
-  if (::GetProcessTimes(process_.get(), &creation, &exit_time, &kernel,
-                        &user) != FALSE) {
-    snap.kernel_100ns = fstest::core::FileTimeToU64(kernel);
-    snap.user_100ns = fstest::core::FileTimeToU64(user);
-  }
+  CaptureProcessCpu(process_.get(), &snap.user_100ns, &snap.kernel_100ns,
+                    &snap.cycles);
 
   QueryMemoryCounters(process_.get(), &snap.rss_bytes, &snap.private_bytes,
                       &snap.page_faults);
@@ -337,6 +517,9 @@ TargetProcessSampler::EndpointSnapshot TargetProcessSampler::CaptureEndpoint()
     snap.io_read_ops = static_cast<uint64_t>(io.ReadOperationCount);
     snap.io_write_ops = static_cast<uint64_t>(io.WriteOperationCount);
     snap.io_other_ops = static_cast<uint64_t>(io.OtherOperationCount);
+    snap.io_read_bytes = static_cast<uint64_t>(io.ReadTransferCount);
+    snap.io_write_bytes = static_cast<uint64_t>(io.WriteTransferCount);
+    snap.io_other_bytes = static_cast<uint64_t>(io.OtherTransferCount);
   }
 
   snap.ctx_switches = QueryProcessContextSwitches(pid_);
@@ -393,16 +576,11 @@ ProcessMetricsSample TargetProcessSampler::StopRepetition(
   rss_peak_ = std::max(rss_peak_, end.rss_bytes);
   private_peak_ = std::max(private_peak_, end.private_bytes);
 
-  const uint64_t user_100ns = SafeDiffU64(end.user_100ns, start_.user_100ns);
-  const uint64_t kernel_100ns =
-      SafeDiffU64(end.kernel_100ns, start_.kernel_100ns);
-  out.cpu_user_ms = static_cast<double>(user_100ns) / 10000.0;
-  out.cpu_kernel_ms = static_cast<double>(kernel_100ns) / 10000.0;
-  out.cpu_total_ms = out.cpu_user_ms + out.cpu_kernel_ms;
-  if (ops_completed > 0U) {
-    out.cpu_us_per_op =
-        (out.cpu_total_ms * 1000.0) / static_cast<double>(ops_completed);
-  }
+  FillCpuMetrics(start_.user_100ns, start_.kernel_100ns, start_.cycles,
+                 end.user_100ns, end.kernel_100ns, end.cycles, ops_completed,
+                 &out.cpu_user_ms, &out.cpu_kernel_ms, &out.cpu_total_ms,
+                 &out.cpu_us_per_op, &out.cpu_cycles_delta,
+                 &out.cpu_cycles_per_op);
 
   out.rss_start_bytes = start_.rss_bytes;
   out.rss_peak_bytes = rss_peak_;
@@ -418,16 +596,25 @@ ProcessMetricsSample TargetProcessSampler::StopRepetition(
   out.io_read_ops_delta = SafeDiffU64(end.io_read_ops, start_.io_read_ops);
   out.io_write_ops_delta = SafeDiffU64(end.io_write_ops, start_.io_write_ops);
   out.io_other_ops_delta = SafeDiffU64(end.io_other_ops, start_.io_other_ops);
+  out.io_read_ops_per_op = SafePerOp(out.io_read_ops_delta, ops_completed);
+  out.io_write_ops_per_op = SafePerOp(out.io_write_ops_delta, ops_completed);
+  out.io_other_ops_per_op = SafePerOp(out.io_other_ops_delta, ops_completed);
+  out.io_read_bytes_delta =
+      SafeDiffU64(end.io_read_bytes, start_.io_read_bytes);
+  out.io_write_bytes_delta =
+      SafeDiffU64(end.io_write_bytes, start_.io_write_bytes);
+  out.io_other_bytes_delta =
+      SafeDiffU64(end.io_other_bytes, start_.io_other_bytes);
+  out.io_read_bytes_per_op = SafePerOp(out.io_read_bytes_delta, ops_completed);
+  out.io_write_bytes_per_op =
+      SafePerOp(out.io_write_bytes_delta, ops_completed);
+  out.io_other_bytes_per_op =
+      SafePerOp(out.io_other_bytes_delta, ops_completed);
 
-  // Only emit context_switches_delta when thread count did not shrink and the
-  // cumulative counter stayed monotonic (worker-pool contraction can lose
-  // exited thread switch counts).
-  if (start_.ctx_switches.has_value() && end.ctx_switches.has_value() &&
-      end.ctx_switches->thread_count >= start_.ctx_switches->thread_count &&
-      end.ctx_switches->total_switches >= start_.ctx_switches->total_switches) {
-    out.context_switches_delta =
-        end.ctx_switches->total_switches - start_.ctx_switches->total_switches;
-  }
+  // Only emit context_switches_delta when every thread present at start is
+  // still alive (matching TID and create time) and totals stay monotonic.
+  out.context_switches_delta =
+      ComputeContextSwitchDelta(start_.ctx_switches, end.ctx_switches);
 
   return out;
 }

@@ -45,7 +45,6 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
 | [GAP-10](#gap-10-volume-root-file_delete_on_close-poisons-root-fcb-state) | Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State | [#1459](https://github.com/dokan-dev/dokany/issues/1459) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
-| [GAP-12](#gap-12-dokaneventwrite-cancel-routine-race-bugchecks-under-verifier) | DokanEventWrite Cancel-Routine Race BugChecks Under Verifier | [#1403](https://github.com/dokan-dev/dokany/issues/1403) | Crash / BugCheck |
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-14](#gap-14-dokannotify-returns-true-after-unmount-completes) | DokanNotify* Returns TRUE After Unmount Completes | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
@@ -285,32 +284,6 @@ once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-12: DokanEventWrite Cancel-Routine Race BugChecks Under Verifier
-
-**Tracking Issue:** [#1403](https://github.com/dokan-dev/dokany/issues/1403)
-
-In `sys/event.c` (`DokanEventWrite`), when `CancelIoEx` races a `> 32 KiB`
-`FSCTL_EVENT_WRITE` request, `IoCancelIrp` clears `writeIrp->CancelRoutine` to
-`NULL` and enters `DokanIrpCancelRoutine` (blocked on `PendingIrp.ListLock`).
-`DokanEventWrite` calls `IoSetCancelRoutine(writeIrp, DokanIrpCancelRoutine)`,
-which returns `NULL` while unconditionally writing `DokanIrpCancelRoutine` back
-into `writeIrp->CancelRoutine`, then releases `PendingIrp.ListLock` without
-restoring `NULL`. `DokanIrpCancelRoutine` then calls `IoCompleteRequest` with a
-non-NULL cancel routine, triggering Driver Verifier BugCheck `0xC9` (`Arg1 =
-0x7`: `DRIVER_VERIFIER_IOMANAGER_VIOLATION`). Skipped via `skip_crash: true`
-until `DokanEventWrite` fixes the cancel-routine swap or Direct-MDL (`#1403`)
-removes `FSCTL_EVENT_WRITE`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.LargeNonBufferedWriteCancelRacesEventWrite` (`dokan_driver`) (`skip_crash`)
 
 <!-- markdownlint-enable MD013 -->
 

@@ -122,11 +122,11 @@ class MetadataCorpusWorkload : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
     out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep,
                                               cold_ ? paths_.size() : 8192U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 900ULL + seed_salt_,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
     const uint64_t target_ns =
         static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
@@ -149,7 +149,7 @@ class MetadataCorpusWorkload : public Workload {
       }
       const uint64_t op_ns =
           ctx.clock.TicksToNs(ctx.clock.NowTicks() - op_start);
-      RecordLatencySample(&out.latencies_ns, op_ns, ops);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
       ++ops;
     }
 
@@ -279,10 +279,10 @@ class OpenHandleQueryInfoWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
     out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep, 8192U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 920ULL,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
     const uint64_t target_ns =
         static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
@@ -320,7 +320,7 @@ class OpenHandleQueryInfoWorkload final : public Workload {
                             fstest::core::FormatNtStatus(status);
         return out;
       }
-      RecordLatencySample(&out.latencies_ns, op_ns, ops);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
       ++ops;
     }
 
@@ -375,10 +375,10 @@ class NegativeLookupWorkload final : public Workload {
 
   RepetitionOutcome RunRepetition(const WorkloadRunContext &ctx,
                                   uint32_t rep_index, bool is_warmup) override {
-    (void)rep_index;
-    (void)is_warmup;
     RepetitionOutcome out{};
     out.latencies_ns.reserve(std::min<size_t>(kMaxLatencySamplesPerRep, 8192U));
+    SplitMix64 lat_rng(DeriveSeed(ctx.config.seed, 930ULL,
+                                  (is_warmup ? 0ULL : 100000ULL) + rep_index));
 
     const uint64_t target_ns =
         static_cast<uint64_t>(ctx.config.target_rep_ms) * 1000000ULL;
@@ -403,7 +403,7 @@ class NegativeLookupWorkload final : public Workload {
             " err=" + fstest::core::FormatWin32Error(err);
         return out;
       }
-      RecordLatencySample(&out.latencies_ns, op_ns, ops);
+      RecordLatencySample(&out.latencies_ns, op_ns, ops, &lat_rng);
       ++ops;
     }
 

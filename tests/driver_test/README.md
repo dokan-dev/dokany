@@ -52,8 +52,9 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--dokan-dll=<path>`: explicit path to `dokan3.dll` (defaults to
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
-  is capped at `25`, large-write cancel race at `50`) and `NotificationSuite`'s
-  watcher-close race (capped at `100`; default `200`).
+  is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
+  watcher-close race (capped at `100`), and file count for
+  `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
 - `--churn-rounds=<N>`: rounds per mount-churn worker and `NotificationSuite`
   unmount/close races (`NotificationSuite` caps at `6`; default `5`).

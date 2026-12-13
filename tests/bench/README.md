@@ -14,17 +14,19 @@ Dokan 3.x mounts.
   `SplitMix64` PRNG seed (`0x444f4b414e330001`), NIST R-7 linear-interpolated
   percentiles, explicit warmup and measured repetitions, and isolated per-run
   scratch directories cleaned up via `fstest::core::ScopedTempDir`.
-- **Target FS process telemetry:** When `--target-pid=<pid>` is supplied, a
-  25 ms sampler thread records per-workload Working Set peak/steady RSS,
-  Private Usage peak, CPU user/kernel time (`GetProcessTimes`), I/O operation
-  counters (`GetProcessIoCounters`, where `OtherOperationCount` includes Dokan
-  FSCTL round-trips and, for `mirror`, backing-volume non-read/write I/O), and
-  thread context switches via dynamic
-  `NtQuerySystemInformation(SystemProcessInformation)`.
-- **Driver Verifier hygiene:** Probes `VerifyDrivers` and `VerifyDriverLevel`
-  in the Windows registry, records the configuration in JSON, prints a warning
-  to stderr, and supports `--fail-on-verifier` to prevent publishing distorted
-  timing runs.
+- **Target & client process telemetry:** Always records client-process
+  (`dokan_bench.exe`) CPU time and `QueryProcessCycleTime` deltas. When
+  `--target-pid=<pid>` is supplied, a 25 ms sampler thread also records target
+  FS process Working Set peak/steady RSS, Private Usage peak, CPU user/kernel
+  time (`GetProcessTimes`), `QueryProcessCycleTime` deltas, read/write/other I/O
+  op and transfer-byte counters (`GetProcessIoCounters`), and thread context
+  switches via dynamic `NtQuerySystemInformation(SystemProcessInformation)`
+  (suppressed if any thread alive at repetition start exits).
+- **Driver Verifier hygiene:** Probes both registry (`VerifyDrivers`,
+  `VerifierSettingState`) and live kernel state via
+  `NtQuerySystemInformation(SystemVerifierInformation)`, records both in JSON,
+  supports `--check-verifier` (exits `0` when clean, `1` when configured or
+  active), and supports `--fail-on-verifier` to abort distorted runs.
 
 ## Building & Running Unit Tests
 
@@ -101,6 +103,19 @@ write a schema v1 JSON report (see [`schema.md`](schema.md)):
   expire), and probes each path once. On raw NTFS, freshly created files remain
   warm in the OS cache, so `.cold` measures first-touch lookup after creation
   rather than a purged OS standby list.
+- **Buffered reads (`io.*_read.buffered.*`):** Buffered and unbuffered reads use
+  separate backing files, and each buffered read workload reads the entire file
+  once in `Setup` without `FILE_FLAG_SEQUENTIAL_SCAN` (`cache_prewarmed: true`)
+  so random buffered reads start cache-resident instead of warming across
+  measured repetitions.
+- **Latency sampling:** Latency vectors cap at 65,536 samples per repetition via
+  deterministic Algorithm R reservoir sampling so every operation in fast loops
+  has equal inclusion probability.
+- **Duration floors:** Directory enumeration and `micro.*` workloads honor
+  `--target-rep-ms` (`micro.create_close` caps at 16,384 files,
+  `micro.create_write4k_close` at 8,192 files, and `micro.delete` calibrates
+  its file count during warmup up to 8,192 files and holds it fixed across
+  measured reps).
 - **Buffered writes (`io.*_write.buffered.*`):** `FlushFileBuffers` executes in
   `CleanupRepetition` outside the timed window and after FS process sampling
   stops, so buffered write throughput reflects OS cache absorption plus any
@@ -114,9 +129,11 @@ write a schema v1 JSON report (see [`schema.md`](schema.md)):
 
 ## Exit Codes
 
-- `0`: All selected workloads succeeded (or `--help` / `--list` completed).
+- `0`: All selected workloads succeeded (or `--help`, `--list`, or a clean
+  `--check-verifier` probe completed).
 - `1`: Run completed and JSON report was written, but one or more workloads
-  reported `status == "error"`.
+  reported `status == "error"` (or `--check-verifier` detected Driver Verifier
+  configured or active).
 - `2`: Usage error, `--filter` matched zero workloads, `--fail-on-verifier`
   triggered, `--root` / `--target-pid` / scratch setup failed, or JSON output
   write failed.
@@ -147,9 +164,15 @@ table and JSON summary:
 
 Key defaults and safeguards:
 
-- **Driver Verifier guard:** Checks `verifier.exe /query` and registry
-  `VerifyDrivers` before running and aborts with `verifier /reset` + reboot
-  guidance if any driver is verified (override with `-AllowDriverVerifier`).
+- **Interleaved rounds (`-Rounds`):** Multi-target runs default to `-Rounds 6`
+  (`A/B` on odd rounds, reversed `B/A` on even rounds, grouping v2/v3 siblings
+  adjacently) with `1` measured rep per round unless `-Reps` is passed, saving
+  each round under `rounds/round_XX/` plus `rounds/manifest.json`. Single-target
+  runs default to `-Rounds 1` (flat JSON in `-OutputDir`). Pass `-Rounds 1` for
+  a single-mount smoke run.
+- **Driver Verifier guard:** Checks registry settings up front and invokes
+  `dokan_bench.exe --check-verifier` (locale-independent live kernel plus
+  registry probe) before mounting (override with `-AllowDriverVerifier`).
 - **Pinned Dokan 2.x opt-in (`-EnsureDokan2`):** Downloads and verifies
   `Dokan_x64.msi` (`v2.3.1.1000`) against `tests/bench/v2_baseline.json` and
   installs side-by-side (`INSTALLDEVFILES=1 /qn /norestart`) only when
@@ -171,11 +194,29 @@ Key defaults and safeguards:
 ## Comparison Report & Python Unit Tests (`compare_bench.py`)
 
 `tests/bench/scripts/compare_bench.py` uses pure Python 3 stdlib (zero external
-packages) to compare reports with an exact two-sided Mann-Whitney U test
-(`p < 0.05`), IQR noise-floor check (`> 1.5x` max relative IQR), practical
-threshold (`>= 5%`), informational peak FS RSS alerts (`>= 15%` and `>= 4 MiB`,
-non-gating), and small-`n` power guard (`UNDERPOWERED` whenever
-`2 / C(n1 + n2, n1) >= alpha`):
+packages) to compare reports in two modes:
+
+- **Paired rounds** (auto-detected when `--suite-dir` contains `rounds/round_*`,
+  or explicitly via `--runs-dir` / `--round-dirs` to aggregate multiple CI or
+  local runs): compares per-round `candidate / baseline` log-ratios using an
+  exact two-sided Wilcoxon signed-rank test (`-Rounds >= 6` required for
+  `p < 0.05`, since `2 / 2^6 = 0.03125`).
+- **Unpaired repetitions** (flat `--suite-dir` or `--baseline` / `--candidate`):
+  uses an exact two-sided Mann-Whitney U test (`--reps >= 5` required for
+  `p < 0.05`).
+
+Both modes apply the practical threshold (`>= 5%`; in paired mode a symmetric
+`1.05x` ratio, i.e., `+5.0%` or `-4.8%`), IQR noise-floor check (`> 1.5x`, in
+log space for paired mode), report Benjamini-Hochberg FDR `q`-values alongside
+raw `p`-values (pass `--gate-fdr` to gate verdicts on `q < alpha`; at the
+default 6 rounds `p_min = 0.03125`, so `q < 0.05` requires over 62.5% of a
+pair's workloads at `p_min`, and an isolated regression among `m` workloads
+needs `2^(n-1) > m / alpha` rounds: 11 for ~50 workloads, 12 for ~100), flag
+informational p99 latency alerts (`[p99!]`) and peak FS RSS alerts (`>= 15%`
+and `>= 4 MiB`), show baseline-to-candidate per-op telemetry (plus a
+collapsible detail table with client cycles, read/write/other I/O ops and
+bytes/op, and context switches/op), and flag `UNDERPOWERED` when
+`p_min >= alpha`:
 
 ```bash
 python3 tests/bench/scripts/compare_bench.py \
@@ -196,10 +237,10 @@ python3 tests/bench/scripts/compare_bench.py \
 
 With `--fail-on-regression`, `compare_bench.py` exits `0` when no gated
 regressions occur, `1` if any gated pair has `REGRESSED` or any pair has
-`ERROR`, and `2` if any pair is `UNDERPOWERED` or has zero overlapping
-workloads (preventing low-`n` or mismatched runs from silently passing green).
-Synthesized `<target> overhead vs ntfs (informational)` fallback pairs in
-`--suite-dir` are non-gating for regression verdicts.
+`ERROR`, and `2` if any pair is `UNDERPOWERED`, has zero overlapping workloads,
+or (for gated pairs) has a workload parameter mismatch. Synthesized
+`<target> overhead vs ntfs (informational)` fallback pairs in `--suite-dir`
+are non-gating for regression verdicts.
 
 Run the hermetic Python unit tests (Linux or Windows):
 

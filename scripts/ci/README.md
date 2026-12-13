@@ -263,15 +263,18 @@ extra Dokan 3.x A/B flag targets) on any cached Windows Server Core VM image
   active Verifier drivers, activate High Performance power mode, stop noisy
   background services (`WSearch`, `SysMain`, `wuauserv`, `UsoSvc`,
   `TrustedInstaller`, `DiagTrack`), log `fltmc filters`, install Dokan 3.x via
-  `dokanctl.exe /i d`, and run [`scripts/run_bench.ps1`](../run_bench.ps1).
+  `dokanctl.exe /i d`, and run [`scripts/run_bench.ps1`](../run_bench.ps1)
+  (multi-target runs default to 6 interleaved `A/B`/`B/A` outer mount rounds
+  with 1 measured rep per round under `rounds/round_XX/`).
 - Back on the Linux runner,
   [compare_bench.py](../../tests/bench/scripts/compare_bench.py)
   generates `report.md` (posted directly to `$GITHUB_STEP_SUMMARY`) and
   `comparison.json`, uploaded alongside the raw JSONs and VM logs as
   `bench-results-<os>-<profile>`. Because GitHub-hosted runners share host
   hypervisors, use CI runs for smoke validation, deterministic counters
-  (`FS IO Other`, `FS Peak RSS`), and gross regressions (`> 15-20%`), and use a
-  dedicated quiet VM or bare-metal host for fine `3-10%` performance tuning.
+  (`FS IO Other/op (b->c)`, `FS Peak RSS`), and gross regressions
+  (`> 15-20%`), and use a dedicated quiet VM or bare-metal host for fine
+  `3-10%` performance tuning.
 
 ## Running locally
 

@@ -8,6 +8,9 @@
 #include "fstest/core/win_headers.h"
 
 #include <algorithm>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
 
 namespace dokan_bench {
 namespace {
@@ -31,9 +34,11 @@ void FinalizeSummary(const std::vector<RepetitionRecord> &reps,
   std::vector<double> mb_rates;
   std::vector<LatencyStats> rep_latencies;
   std::vector<ProcessMetricsSample> proc_samples;
+  std::vector<ClientCpuSample> client_samples;
 
   ops_rates.reserve(reps.size());
   rep_latencies.reserve(reps.size());
+  client_samples.reserve(reps.size());
   for (const RepetitionRecord &rec : reps) {
     ops_rates.push_back(rec.ops_per_sec);
     if (rec.mb_per_sec.has_value()) {
@@ -43,6 +48,7 @@ void FinalizeSummary(const std::vector<RepetitionRecord> &reps,
     if (rec.fs_process.has_value()) {
       proc_samples.push_back(*rec.fs_process);
     }
+    client_samples.push_back(rec.client_process);
   }
 
   result->ops_per_sec = ComputeScalarStats(ops_rates);
@@ -53,6 +59,9 @@ void FinalizeSummary(const std::vector<RepetitionRecord> &reps,
       ComputeAggregateLatencyStats(rep_latencies, std::move(pooled_latencies));
   if (!proc_samples.empty()) {
     result->fs_process = AggregateProcessSamples(proc_samples);
+  }
+  if (!client_samples.empty()) {
+    result->client_process = AggregateClientCpuSamples(client_samples);
   }
 }
 
@@ -103,11 +112,15 @@ bool RunMeasuredPhase(Workload &workload, const WorkloadRunContext &ctx,
       return false;
     }
 
+    ClientCpuSampler client_sampler;
     if (sample_proc) {
       sampler->StartRepetition();
     }
+    client_sampler.StartRepetition();
     RepetitionOutcome outcome =
         workload.RunRepetition(ctx, r, /*is_warmup=*/false);
+    const ClientCpuSample client_sample =
+        client_sampler.StopRepetition(outcome.ops);
     std::optional<ProcessMetricsSample> proc_sample;
     if (sample_proc) {
       proc_sample = sampler->StopRepetition(outcome.ops);
@@ -135,6 +148,7 @@ bool RunMeasuredPhase(Workload &workload, const WorkloadRunContext &ctx,
                         pooled_latencies);
     rec.latency_ns = ComputeLatencyStats(std::move(outcome.latencies_ns));
     rec.fs_process = proc_sample;
+    rec.client_process = client_sample;
     result->repetitions.push_back(std::move(rec));
   }
   return true;
@@ -181,14 +195,35 @@ void AppendStridedLatencySamples(std::span<const uint64_t> src, size_t budget,
 }
 
 void RecordLatencySample(std::vector<uint64_t> *samples, uint64_t sample_ns,
-                         uint64_t op_index) {
+                         uint64_t op_index, SplitMix64 *rng) {
   if (samples->size() < kMaxLatencySamplesPerRep) {
     samples->push_back(sample_ns);
     return;
   }
-  // Deterministic periodic replacement keeps memory bounded for fast loops.
-  const size_t slot = static_cast<size_t>(op_index % kMaxLatencySamplesPerRep);
-  (*samples)[slot] = sample_ns;
+  // Algorithm R reservoir sampling preserves uniform inclusion across the
+  // entire repetition instead of keeping only the trailing window.
+  // Division-free multiply-high mapping into [0, op_index + 1) avoids 64-bit
+  // division inside fast timed loops (bias < bound / 2^64).
+  const uint64_t r = rng->Next();
+  const uint64_t bound = op_index + 1ULL;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+  const uint64_t slot = __umulh(r, bound);
+#else
+  const uint64_t a_lo = r & 0xFFFFFFFFULL;
+  const uint64_t a_hi = r >> 32U;
+  const uint64_t b_lo = bound & 0xFFFFFFFFULL;
+  const uint64_t b_hi = bound >> 32U;
+  const uint64_t p0 = a_lo * b_lo;
+  const uint64_t p1 = a_lo * b_hi;
+  const uint64_t p2 = a_hi * b_lo;
+  const uint64_t p3 = a_hi * b_hi;
+  const uint64_t carry =
+      ((p0 >> 32U) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL)) >> 32U;
+  const uint64_t slot = p3 + (p1 >> 32U) + (p2 >> 32U) + carry;
+#endif
+  if (slot < kMaxLatencySamplesPerRep) {
+    (*samples)[static_cast<size_t>(slot)] = sample_ns;
+  }
 }
 
 std::vector<std::unique_ptr<Workload>> BuildWorkloadCatalog(

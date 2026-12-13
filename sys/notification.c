@@ -185,7 +185,8 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                            __in NTSTATUS Status) {
   if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE &&
       RequestContext->IrpSp->FileObject != NULL &&
-      RequestContext->IrpSp->FileObject->FsContext2 != NULL) {
+      RequestContext->IrpSp->FileObject->FsContext2 != NULL &&
+      GetIdentifierType(RequestContext->IrpSp->FileObject->FsContext2) == CCB) {
     DokanCancelCreateIrp(RequestContext, Status);
   } else {
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP) {

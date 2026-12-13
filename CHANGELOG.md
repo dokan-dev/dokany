@@ -105,6 +105,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Fix the `DokanEventWrite` cancel-routine race (`0xC9`/`0x7` under
+  Driver Verifier) and reject non-write, duplicate, or MDL-less
+  `FSCTL_EVENT_WRITE` requests with `STATUS_INVALID_PARAMETER` (#1403); inline
+  `MainResource` inside `DokanFCB` (dropping `g_DokanEResourceLookasideList`);
+  pair `FsRtlInitializeFileLock`/`FsRtlUninitializeFileLock` per FCB; initialize
+  `Vcb->Resource` and `Vcb->NotifySync` (before publishing `Dcb->Vcb` with
+  release semantics after starting the FCB garbage collector) and delete both in
+  `DeleteDeviceDelayed`; drop the redundant `Dcb->Resource` lock around
+  immutable `Dcb->IrpTimeout`; guard `CCB` identifier checks during timeout
+  cancellation; fix pool, security-descriptor, object-reference, and
+  `FreeDcbNames` teardown bugs across create, read, device, event, init, and
+  mountmgr paths.
 - Installer / Control - Harden `WiXCA` custom actions (replace raw
   allocations/handles with RAII, add deferred install rollback, and request
   reboot on uninstall only when the driver remains loaded or marked for

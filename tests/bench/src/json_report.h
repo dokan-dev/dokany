@@ -16,7 +16,7 @@ namespace dokan_bench {
 
 inline constexpr int kBenchSchemaVersion = 1;
 inline constexpr std::string_view kBenchToolName = "dokan_bench";
-inline constexpr std::string_view kBenchToolVersion = "1.0.0";
+inline constexpr std::string_view kBenchToolVersion = "1.1.0";
 
 struct BenchReport {
   std::string run_id;

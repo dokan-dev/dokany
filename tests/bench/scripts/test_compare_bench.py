@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -727,6 +728,393 @@ class CompareBenchEndToEndTest(unittest.TestCase):
       self.assertIn("sharing violation", md_text)
       self.assertIn("| 1,010.0 ops/s | - | ERROR |", md_text)
       self.assertNotIn("| 0.0 ops/s |", md_text)
+
+
+class CompareBenchPairedAndHygieneTest(unittest.TestCase):
+  def test_wilcoxon_exact_symmetry_zeros_and_large_n(self) -> None:
+    _, p5, p5_min = compare_bench.wilcoxon_signed_rank_two_sided([1, 2, 3, 4, 5])
+    self.assertAlmostEqual(p5_min, 2.0 / 32.0, places=9)
+    self.assertAlmostEqual(p5, 2.0 / 32.0, places=9)
+
+    _, p6, p6_min = compare_bench.wilcoxon_signed_rank_two_sided(
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    )
+    self.assertAlmostEqual(p6_min, 2.0 / 64.0, places=9)
+    self.assertAlmostEqual(p6, 2.0 / 64.0, places=9)
+
+    _, p6_neg, _ = compare_bench.wilcoxon_signed_rank_two_sided(
+        [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6]
+    )
+    self.assertAlmostEqual(p6, p6_neg, places=9)
+
+    # All-zero diffs stay powered (p_min from n_pairs=6) with p=1.0.
+    _, p_zero, p_zero_min = compare_bench.wilcoxon_signed_rank_two_sided([0.0] * 6)
+    self.assertAlmostEqual(p_zero, 1.0, places=9)
+    self.assertAlmostEqual(p_zero_min, 2.0 / 64.0, places=9)
+
+    # Normal approximation path (n > 20).
+    _, p_big, _ = compare_bench.wilcoxon_signed_rank_two_sided([1.0] * 25)
+    self.assertLess(p_big, 1e-5)
+
+  def test_benjamini_hochberg_monotonic_and_preserves_none(self) -> None:
+    qs = compare_bench.benjamini_hochberg([0.04, None, 0.01, 0.03, 0.50])
+    self.assertIsNone(qs[1])
+    self.assertAlmostEqual(qs[2], 0.04, places=9)
+    self.assertAlmostEqual(qs[3], 0.05333333333333334, places=9)
+    self.assertAlmostEqual(qs[0], 0.05333333333333334, places=9)
+    self.assertAlmostEqual(qs[4], 0.50, places=9)
+
+  def test_paired_rounds_suite_cancels_host_drift_and_supports_fdr(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      suite = Path(tmp)
+      rounds_dir = suite / "rounds"
+      # Host speed drifts 3x across 6 rounds, while candidate is steadily +20%.
+      drifts = [1.0, 1.5, 2.2, 0.8, 3.0, 1.2]
+      for idx, scale in enumerate(drifts, start=1):
+        rdir = rounds_dir / f"round_{idx:02d}"
+        rdir.mkdir(parents=True)
+        b_val = 1000.0 * scale
+        c_val = b_val * 1.20
+        ntfs_val = b_val * 4.0
+        bw = _make_workload("m.fast", "metadata", "ops_per_sec", True, [b_val])
+        cw = _make_workload("m.fast", "metadata", "ops_per_sec", True, [c_val])
+        bw["summary"]["fs_process"]["cpu_cycles_per_op_median"] = 50000.0
+        cw["summary"]["fs_process"]["cpu_cycles_per_op_median"] = 40000.0
+        bw["summary"]["fs_process"]["io_other_ops_per_op_median"] = 54.0
+        cw["summary"]["fs_process"]["io_other_ops_per_op_median"] = 16.0
+        bw["summary"]["client_process"] = {"cpu_us_per_op_median": 5.0, "cpu_cycles_per_op_median": 12000.0}
+        cw["summary"]["client_process"] = {"cpu_us_per_op_median": 4.0, "cpu_cycles_per_op_median": 10000.0}
+        b_same = _make_workload("m.same", "metadata", "ops_per_sec", True, [b_val])
+        c_same = _make_workload("m.same", "metadata", "ops_per_sec", True, [b_val])
+        nw = [
+            _make_workload("m.fast", "metadata", "ops_per_sec", True, [ntfs_val], rss_peak_bytes=None),
+            _make_workload("m.same", "metadata", "ops_per_sec", True, [ntfs_val], rss_peak_bytes=None),
+        ]
+        (rdir / "ntfs.json").write_text(json.dumps(_make_report("ntfs", nw, dokan_version=None)), encoding="utf-8")
+        (rdir / "dokan2_mirror.json").write_text(
+            json.dumps(_make_report("dokan2_mirror", [bw, b_same], mount_options=["/r", "C:\\v2", "/l", "M"])),
+            encoding="utf-8",
+        )
+        (rdir / "dokan3_mirror.json").write_text(
+            json.dumps(_make_report("dokan3_mirror", [cw, c_same], mount_options=["/r", "C:\\v3", "/l", "N"])),
+            encoding="utf-8",
+        )
+      # manifest.json in rounds/ must be ignored.
+      (rounds_dir / "manifest.json").write_text('{"schema_version":1,"rounds":6}\n', encoding="utf-8")
+
+      self.assertTrue(compare_bench.has_comparable_suite(suite))
+      md_out = suite / "report.md"
+      json_out = suite / "comparison.json"
+      rc = compare_bench.main([
+          "--suite-dir", str(suite),
+          "--markdown-out", str(md_out),
+          "--json-out", str(json_out),
+          "--fail-on-regression",
+      ])
+      self.assertEqual(rc, 0)
+      comp = json.loads(json_out.read_text(encoding="utf-8"))
+      pair = comp["pairs"][0]
+      self.assertEqual(pair["mode"], "paired_rounds")
+      self.assertEqual(pair["round_count"], 6)
+      by_id = {w["id"]: w for w in pair["workloads"]}
+      self.assertEqual(by_id["m.fast"]["verdict"], "IMPROVED")
+      self.assertAlmostEqual(by_id["m.fast"]["raw_delta_pct"], 20.0, places=5)
+      self.assertAlmostEqual(by_id["m.fast"]["p_value"], 2.0 / 64.0, places=9)
+      self.assertAlmostEqual(by_id["m.fast"]["q_value"], 4.0 / 64.0, places=9)
+      self.assertEqual(by_id["m.same"]["verdict"], "NEUTRAL")
+      # Normalized /r and /l must not trigger false mount-option warnings.
+      self.assertFalse(any("Mount options differ" in w for w in pair["warnings"]))
+      md = md_out.read_text(encoding="utf-8")
+      self.assertIn("54.00 -> 16.00", md)
+      self.assertIn("50.0 -> 40.0", md)
+      self.assertIn("q=0.0625", md)
+
+      # With --gate-fdr, q=0.0625 >= 0.05 demotes m.fast to NOISE.
+      fdr_json = suite / "fdr.json"
+      rc_fdr = compare_bench.main([
+          "--suite-dir", str(suite),
+          "--json-out", str(fdr_json),
+          "--markdown-out", str(suite / "fdr.md"),
+          "--gate-fdr",
+      ])
+      self.assertEqual(rc_fdr, 0)
+      fdr_pair = json.loads(fdr_json.read_text(encoding="utf-8"))["pairs"][0]
+      self.assertEqual(fdr_pair["workloads"][0]["verdict"], "NOISE")
+
+      # --runs-dir descends into json/ even alongside top-level comparison.json.
+      runs_root = Path(tmp) / "runs"
+      for r_idx in range(1, 7):
+        dst = runs_root / f"run_{r_idx:02d}" / "json"
+        dst.mkdir(parents=True)
+        # Top-level comparison.json alongside json/ (as in CI artifacts) must
+        # not prevent descending into json/.
+        (runs_root / f"run_{r_idx:02d}" / "comparison.json").write_text("{}", encoding="utf-8")
+        src_r = rounds_dir / f"round_{r_idx:02d}"
+        for f in src_r.glob("*.json"):
+          (dst / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+      runs_json = Path(tmp) / "runs_cmp.json"
+      self.assertEqual(
+          compare_bench.main([
+              "--runs-dir", str(runs_root),
+              "--json-out", str(runs_json),
+              "--markdown-out", str(Path(tmp) / "runs_cmp.md"),
+          ]),
+          0,
+      )
+      self.assertEqual(
+          json.loads(runs_json.read_text(encoding="utf-8"))["pairs"][0]["round_count"],
+          6,
+      )
+
+  def test_zero_baseline_p99_alert_hygiene_and_param_mismatch_gate(self) -> None:
+    b_zero = _make_workload("m.zero", "metadata", "ops_per_sec", True, [0.0] * 5)
+    c_pos = _make_workload("m.zero", "metadata", "ops_per_sec", True, [100.0] * 5)
+    self.assertEqual(compare_bench.compare_workload(b_zero, c_pos)["verdict"], "ERROR")
+
+    # Median throughput flat, p99 jumps 2x -> p99_regressed flagged.
+    b_lat = _make_workload("m.tail", "metadata", "ops_per_sec", True, [100.0, 101.0, 102.0, 103.0, 104.0])
+    c_lat = _make_workload("m.tail", "metadata", "ops_per_sec", True, [100.0, 101.0, 102.0, 103.0, 104.0])
+    for i, rep in enumerate(b_lat["repetitions"]):
+      rep["latency_ns"]["p99"] = (100.0 + i) * 1000.0
+    for i, rep in enumerate(c_lat["repetitions"]):
+      rep["latency_ns"]["p99"] = (250.0 + i) * 1000.0
+    row = compare_bench.compare_workload(b_lat, c_lat)
+    self.assertEqual(row["verdict"], "NEUTRAL")
+    self.assertTrue(row["p99_regressed"])
+    self.assertGreater(row["p99_delta_pct"], 100.0)
+
+    # Hygiene catches target_rep_ms, cluster size, mount options, tool.version,
+    # setting_state_nonzero, and runtime_active; v2 memfs implies /b parity.
+    r1 = _make_report("dokan2_memfs", [b_lat], dokan_version="2.3.1.1000", mount_options=["/l", "M"])
+    r2_ok = _make_report("dokan3_memfs", [c_lat], dokan_version="3.0.0", mount_options=["/l", "M", "/b"])
+    r1["target"]["fs_impl"] = "memfs"
+    r2_ok["target"]["fs_impl"] = "memfs"
+    self.assertFalse(
+        any("Mount options differ" in w for w in compare_bench.compare_pair(r1, r2_ok)["warnings"])
+    )
+    r2 = _make_report("dokan3_memfs", [c_lat], dokan_version="3.0.0", mount_options=["/l", "M"])
+    r2["target"]["fs_impl"] = "memfs"
+    r2["tool"]["version"] = "1.1.0"
+    r1["config"]["target_rep_ms"] = 200
+    r2["config"]["target_rep_ms"] = 500
+    r2["target"]["volume_allocation_unit_bytes"] = 8192
+    r1["environment"]["driver_verifier"]["configured"] = True
+    r1["environment"]["driver_verifier"]["setting_state_nonzero"] = True
+    r2["environment"]["driver_verifier"]["runtime_active"] = True
+    r2["environment"]["driver_verifier"]["runtime_driver_count"] = 2
+    pair = compare_bench.compare_pair(r1, r2)
+    joined = "\n".join(pair["warnings"])
+    self.assertIn("Tool version mismatch", joined)
+    self.assertIn("setting_state_nonzero=True", joined)
+    self.assertIn("Target rep duration (ms) mismatch", joined)
+    self.assertIn("Volume cluster size mismatch", joined)
+    self.assertIn("Mount options differ", joined)
+    self.assertIn("implicit /b", joined)
+    self.assertIn("actively running", joined)
+
+    # Additive dokan3_*_<extra> A/B flags do not warn and render as a note.
+    r_extra = _make_report("dokan3_memfs_exp", [c_lat], dokan_version="3.0.0", mount_options=["/l", "M", "/b", "/c"])
+    r_extra["target"]["fs_impl"] = "memfs"
+    ab_pair = compare_bench.compare_pair(r2_ok, r_extra)
+    self.assertFalse(any("Mount options differ" in w for w in ab_pair["warnings"]))
+    ab_md = compare_bench.render_markdown_report({"pairs": [ab_pair], "warnings": []})
+    self.assertIn("A/B mount option delta", ab_md)
+    self.assertIn("`/c`", ab_md)
+
+    # param_mismatch_count exits 2 under --fail-on-regression.
+    b_mm = _make_workload("m.mm", "metadata", "ops_per_sec", True, [100, 101, 102, 103, 104], params={"x": 1})
+    c_mm = _make_workload("m.mm", "metadata", "ops_per_sec", True, [100, 101, 102, 103, 104], params={"x": 2})
+    res = {"pairs": [compare_bench.compare_pair(_make_report("a", [b_mm]), _make_report("b", [c_mm]))]}
+    self.assertEqual(compare_bench.evaluate_exit_code(res, True), 2)
+
+  def test_legacy_rep_io_per_op_fallback_and_incomplete_round_warning(self) -> None:
+    b = _make_workload("m.io", "metadata", "ops_per_sec", True, [100.0] * 5, io_other_ops=5400)
+    c = _make_workload("m.io", "metadata", "ops_per_sec", True, [100.0] * 5, io_other_ops=1600)
+    for rep in b["repetitions"]:
+      rep["ops"] = 100
+      rep["fs_process"] = {"io_other_ops_delta": 5400}
+    for rep in c["repetitions"]:
+      rep["ops"] = 100
+      rep["fs_process"] = {"io_other_ops_delta": 1600}
+    row = compare_bench.compare_workload(b, c)
+    self.assertAlmostEqual(row["baseline_telemetry"]["io_other_ops_per_op"], 54.0)
+    self.assertAlmostEqual(row["candidate_telemetry"]["io_other_ops_per_op"], 16.0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      r1 = Path(tmp) / "round_01"
+      r2 = Path(tmp) / "round_02"
+      r1.mkdir()
+      r2.mkdir()
+      (r1 / "dokan2_memfs.json").write_text(json.dumps(_make_report("dokan2_memfs", [b])), encoding="utf-8")
+      (r1 / "dokan3_memfs.json").write_text(json.dumps(_make_report("dokan3_memfs", [c])), encoding="utf-8")
+      (r2 / "dokan2_memfs.json").write_text(json.dumps(_make_report("dokan2_memfs", [b])), encoding="utf-8")
+      disc, _, _ = compare_bench.discover_paired_suite([r1, r2])
+      self.assertEqual(len(disc), 1)
+      self.assertEqual(len(disc[0][1]), 1)
+      self.assertTrue(any("round_02" in w for w in disc[0][3]))
+
+  def test_paired_rounds_missing_first_ref_and_collapse_preserves_ops_units(self) -> None:
+    b = _make_workload("io.r", "data_io", "mb_per_sec", True, [200.0])
+    c = _make_workload("io.r", "data_io", "mb_per_sec", True, [240.0])
+    r = _make_workload("io.r", "data_io", "mb_per_sec", True, [500.0])
+    b["summary"]["ops_per_sec"] = {"median": 51200.0, "iqr": 100.0}
+    b2 = _make_workload("io.r", "data_io", "mb_per_sec", True, [220.0])
+    b2["summary"]["ops_per_sec"] = {"median": 56320.0, "iqr": 120.0}
+    rb1 = _make_report("dokan2_memfs", [b])
+    rb2 = _make_report("dokan2_memfs", [b2])
+    rc = _make_report("dokan3_memfs", [c])
+    rr = _make_report("ntfs", [r], dokan_version=None)
+    pair = compare_bench.compare_paired_rounds(
+        [("round_01", rb1, rc, None), ("round_02", rb2, rc, rr)]
+    )
+    self.assertEqual(pair["reference_label"], "ntfs")
+    self.assertEqual(pair["reference_target"]["label"], "ntfs")
+    collapsed = compare_bench._collapse_target_reports([rb1, rb2])
+    bw = collapsed["benchmarks"][0]
+    self.assertAlmostEqual(bw["summary"]["mb_per_sec"]["median"], 210.0)
+    self.assertAlmostEqual(bw["summary"]["ops_per_sec"]["median"], 53760.0)
+
+  def test_nested_runs_hygiene_empty_round_stems_and_log_symmetry(self) -> None:
+    # Nested rounds inside --runs-dir retain round_02 hygiene and drop unpaired sub-rounds.
+    with tempfile.TemporaryDirectory() as tmp:
+      runs_root = Path(tmp) / "runs"
+      for run_idx in (1, 2):
+        r1 = runs_root / f"run_{run_idx:02d}" / "rounds" / "round_01"
+        r2 = runs_root / f"run_{run_idx:02d}" / "rounds" / "round_02"
+        r1.mkdir(parents=True)
+        r2.mkdir(parents=True)
+        b1 = _make_report("dokan2_memfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [100.0])])
+        c1 = _make_report("dokan3_memfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [120.0])])
+        b2 = _make_report("dokan2_memfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [100.0])])
+        c2 = _make_report("dokan3_memfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [120.0])])
+        if run_idx == 2:
+          c2["environment"]["driver_verifier"]["runtime_active"] = True
+          c2["environment"]["driver_verifier"]["runtime_driver_count"] = 1
+        (r1 / "dokan2_memfs.json").write_text(json.dumps(b1), encoding="utf-8")
+        (r1 / "dokan3_memfs.json").write_text(json.dumps(c1), encoding="utf-8")
+        (r2 / "dokan2_memfs.json").write_text(json.dumps(b2), encoding="utf-8")
+        (r2 / "dokan3_memfs.json").write_text(json.dumps(c2), encoding="utf-8")
+      # Incomplete nested sub-round must be skipped instead of skewing baseline.
+      r3 = runs_root / "run_01" / "rounds" / "round_03"
+      r3.mkdir(parents=True)
+      b3 = _make_report("dokan2_memfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [9999.0])])
+      (r3 / "dokan2_memfs.json").write_text(json.dumps(b3), encoding="utf-8")
+
+      out_json = Path(tmp) / "out.json"
+      rc = compare_bench.main([
+          "--runs-dir", str(runs_root),
+          "--json-out", str(out_json),
+          "--markdown-out", str(Path(tmp) / "out.md"),
+      ])
+      self.assertEqual(rc, 0)
+      comp = json.loads(out_json.read_text(encoding="utf-8"))
+      self.assertTrue(any("actively running" in w for w in comp["warnings"]))
+      pair = comp["pairs"][0]
+      self.assertTrue(any("run_01/round_03" in w for w in pair["warnings"]))
+      self.assertAlmostEqual(pair["workloads"][0]["baseline_median"], 100.0)
+
+      # Empty trailing round dir is skipped under --suite-dir, rejected under --round-dirs.
+      suite = Path(tmp) / "suite"
+      sr1 = suite / "rounds" / "round_01"
+      sr2 = suite / "rounds" / "round_02"
+      sr1.mkdir(parents=True)
+      sr2.mkdir(parents=True)
+      (sr1 / "dokan2_memfs.json").write_text(json.dumps(b1), encoding="utf-8")
+      (sr1 / "dokan3_memfs.json").write_text(json.dumps(c1), encoding="utf-8")
+      self.assertTrue(compare_bench.has_comparable_suite(suite))
+      s_json = Path(tmp) / "s.json"
+      self.assertEqual(
+          compare_bench.main(["--suite-dir", str(suite), "--json-out", str(s_json), "--markdown-out", str(Path(tmp) / "s.md")]),
+          0,
+      )
+      self.assertTrue(any("round_02" in w for w in json.loads(s_json.read_text(encoding="utf-8"))["pairs"][0]["warnings"]))
+      self.assertEqual(
+          compare_bench.main(["--round-dirs", str(sr1), str(sr2), "--markdown-out", str(Path(tmp) / "e.md")]),
+          2,
+      )
+
+      # Custom stems matching canonical labels must neither duplicate nor self-pair.
+      custom = Path(tmp) / "custom"
+      custom.mkdir()
+      (custom / "v2.json").write_text(json.dumps(b1), encoding="utf-8")
+      (custom / "v3.json").write_text(json.dumps(c1), encoding="utf-8")
+      (custom / "ntfs.json").write_text(json.dumps(_make_report("ntfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [500.0])])), encoding="utf-8")
+      pairs, _ = compare_bench.discover_suite_pairs(custom)
+      self.assertEqual(len(pairs), 1)
+
+      self_dir = Path(tmp) / "selfpair"
+      self_dir.mkdir()
+      (self_dir / "dokan3_memfs_alt.json").write_text(json.dumps(c1), encoding="utf-8")
+      (self_dir / "ntfs.json").write_text(json.dumps(_make_report("ntfs", [_make_workload("m.x", "metadata", "ops_per_sec", True, [500.0])])), encoding="utf-8")
+      spairs, _ = compare_bench.discover_suite_pairs(self_dir)
+      self.assertEqual(len(spairs), 1)
+      self.assertFalse(spairs[0][4])
+
+    # Collapsed absent latency stays None; partial fs_process is preserved.
+    w_min = _make_workload("m.min", "metadata", "ops_per_sec", True, [100.0], rss_peak_bytes=None)
+    w_min["summary"]["latency_ns"] = {}
+    w_min["summary"]["fs_process"] = {"cpu_us_per_op_median": 12.5}
+    for rep in w_min["repetitions"]:
+      rep["latency_ns"] = {}
+      rep["fs_process"] = {"cpu_us_per_op_median": 12.5}
+    col = compare_bench._collapse_target_reports([_make_report("a", [w_min]), _make_report("a", [w_min])])
+    cs = col["benchmarks"][0]["summary"]
+    self.assertIsNone(cs["latency_ns"]["p50_median"])
+    self.assertIsNone(cs["latency_ns"]["p99_median"])
+    self.assertAlmostEqual(cs["fs_process"]["cpu_us_per_op_median"], 12.5)
+
+    # Swap-symmetric geometric median ratio on even round counts.
+    ratios = [0.5, 0.5, 0.5, 2.0, 2.0, 2.0]
+    rounds_fwd = [
+        (f"r{i}", _make_workload("m.s", "metadata", "ops_per_sec", True, [100.0]),
+         _make_workload("m.s", "metadata", "ops_per_sec", True, [100.0 * r]), None)
+        for i, r in enumerate(ratios)
+    ]
+    self.assertAlmostEqual(compare_bench.compare_paired_workload("m.s", rounds_fwd)["raw_delta_pct"], 0.0, places=9)
+
+    # Paired classification (and --gate-fdr) is swap-symmetric in log space.
+    logs_slow = [-0.34, -0.28, -0.22, -0.18, -0.12, -0.06]
+    slow = [
+        (f"r{i}", _make_workload("m.sym", "metadata", "ops_per_sec", True, [100.0]),
+         _make_workload("m.sym", "metadata", "ops_per_sec", True, [100.0 * math.exp(x)]), None)
+        for i, x in enumerate(logs_slow)
+    ]
+    fast = [(rn, c, b, r) for rn, b, c, r in slow]
+    row_slow = compare_bench.compare_paired_workload("m.sym", slow)
+    row_fast = compare_bench.compare_paired_workload("m.sym", fast)
+    self.assertEqual(row_slow["verdict"], "REGRESSED")
+    self.assertEqual(row_fast["verdict"], "IMPROVED")
+    compare_bench._apply_fdr_to_rows([row_slow], gate_fdr=True, threshold_pct=5.0, alpha=0.05, iqr_mult=1.5)
+    compare_bench._apply_fdr_to_rows([row_fast], gate_fdr=True, threshold_pct=5.0, alpha=0.05, iqr_mult=1.5)
+    self.assertEqual(row_slow["verdict"], "REGRESSED")
+    self.assertEqual(row_fast["verdict"], "IMPROVED")
+
+    logs_neutral = [-0.048, -0.048, -0.048, -0.048, -0.048, -0.048]
+    neu_a = [
+        (f"r{i}", _make_workload("m.n", "metadata", "ops_per_sec", True, [100.0]),
+         _make_workload("m.n", "metadata", "ops_per_sec", True, [100.0 * math.exp(x)]), None)
+        for i, x in enumerate(logs_neutral)
+    ]
+    neu_b = [(rn, c, b, r) for rn, b, c, r in neu_a]
+    self.assertEqual(compare_bench.compare_paired_workload("m.n", neu_a)["verdict"], "NEUTRAL")
+    self.assertEqual(compare_bench.compare_paired_workload("m.n", neu_b)["verdict"], "NEUTRAL")
+
+    logs_noise = [-0.36, -0.34, -0.32, -0.08, -0.06, -0.04]
+    noi_a = [
+        (f"r{i}", _make_workload("m.no", "metadata", "ops_per_sec", True, [100.0]),
+         _make_workload("m.no", "metadata", "ops_per_sec", True, [100.0 * math.exp(x)]), None)
+        for i, x in enumerate(logs_noise)
+    ]
+    noi_b = [(rn, c, b, r) for rn, b, c, r in noi_a]
+    self.assertEqual(compare_bench.compare_paired_workload("m.no", noi_a)["verdict"], "NOISE")
+    self.assertEqual(compare_bench.compare_paired_workload("m.no", noi_b)["verdict"], "NOISE")
+
+    # dokan2_ label with 'unknown' DLL version still gets implicit /b parity.
+    r_unk = _make_report("dokan2_memfs", [w_min], dokan_version="unknown", mount_options=["/l", "M"])
+    r_v3 = _make_report("dokan3_memfs", [w_min], dokan_version="3.0.0", mount_options=["/l", "M", "/b"])
+    r_unk["target"]["fs_impl"] = "memfs"
+    r_v3["target"]["fs_impl"] = "memfs"
+    self.assertFalse(any("Mount options differ" in w for w in compare_bench.compare_pair(r_unk, r_v3)["warnings"]))
 
 
 if __name__ == "__main__":

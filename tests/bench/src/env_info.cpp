@@ -3,11 +3,15 @@
 
 #include "env_info.h"
 
+#include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
 #include "fstest/core/win_headers.h"
+#include "process_metrics.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -121,6 +125,57 @@ std::string FormatHexU32(uint32_t value) {
   return std::string(buf);
 }
 
+bool HasNonZeroRegistryBinary(HKEY root, const wchar_t *subkey,
+                              const wchar_t *value_name) {
+  DWORD bytes = 0;
+  LSTATUS status = ::RegGetValueW(root, subkey, value_name, RRF_RT_REG_BINARY,
+                                  nullptr, nullptr, &bytes);
+  if (status != ERROR_SUCCESS || bytes == 0U) {
+    return false;
+  }
+  std::vector<uint8_t> buf(bytes, 0U);
+  DWORD out_bytes = bytes;
+  status = ::RegGetValueW(root, subkey, value_name, RRF_RT_REG_BINARY, nullptr,
+                          buf.data(), &out_bytes);
+  if (status != ERROR_SUCCESS) {
+    return false;
+  }
+  const size_t valid = std::min<size_t>(buf.size(), out_bytes);
+  return std::any_of(buf.begin(),
+                     buf.begin() + static_cast<std::ptrdiff_t>(valid),
+                     [](uint8_t b) { return b != 0U; });
+}
+
+void ProbeRuntimeDriverVerifier(DriverVerifierInfo *info) {
+  constexpr uint32_t kSystemVerifierInformation = 51U;
+  std::vector<uint8_t> buffer;
+  uint32_t returned_len = 0;
+  const int32_t raw_status = QueryNtSystemInformation(
+      kSystemVerifierInformation, &buffer, &returned_len, 16U * 1024U);
+  if (!fstest::nt::NtSuccess(static_cast<NTSTATUS>(raw_status))) {
+    info->runtime_probe_ntstatus = raw_status;
+    info->warnings.push_back(
+        "Unable to query live Driver Verifier state "
+        "(SystemVerifierInformation returned " +
+        fstest::core::FormatNtStatus(static_cast<NTSTATUS>(raw_status)) + ").");
+    return;
+  }
+  const size_t valid_bytes =
+      std::min<size_t>(buffer.size(), static_cast<size_t>(returned_len));
+  const RuntimeVerifierSummary summary =
+      ParseRuntimeVerifierBuffer(buffer.data(), valid_bytes);
+  info->runtime_driver_count = summary.driver_count;
+  info->runtime_level_hex = FormatHexU32(summary.level);
+  info->runtime_active = (summary.driver_count > 0U);
+  if (*info->runtime_active) {
+    info->warnings.push_back(
+        "Driver Verifier is actively running for " +
+        std::to_string(summary.driver_count) +
+        " driver(s) (level=" + *info->runtime_level_hex +
+        "). Run 'verifier /reset' and reboot before benchmarking.");
+  }
+}
+
 DriverVerifierInfo ProbeDriverVerifierInfo() {
   DriverVerifierInfo info{};
   static constexpr const wchar_t *kMemMgmtKey =
@@ -129,6 +184,8 @@ DriverVerifierInfo ProbeDriverVerifierInfo() {
   const std::string drivers_raw =
       QueryRegistryString(HKEY_LOCAL_MACHINE, kMemMgmtKey, L"VerifyDrivers");
   info.verify_drivers = SplitWhitespaceTokens(drivers_raw);
+  info.setting_state_nonzero = HasNonZeroRegistryBinary(
+      HKEY_LOCAL_MACHINE, kMemMgmtKey, L"VerifierSettingState");
 
   const auto level =
       QueryRegistryDword(HKEY_LOCAL_MACHINE, kMemMgmtKey, L"VerifyDriverLevel");
@@ -137,8 +194,8 @@ DriverVerifierInfo ProbeDriverVerifierInfo() {
   }
   info.verify_level_hex = FormatHexU32(info.verify_level);
 
-  info.configured = !info.verify_drivers.empty();
-  if (info.configured) {
+  info.configured = !info.verify_drivers.empty() || info.setting_state_nonzero;
+  if (!info.verify_drivers.empty()) {
     std::string msg = "Driver Verifier is configured for: ";
     for (size_t i = 0; i < info.verify_drivers.size(); ++i) {
       if (i > 0U) {
@@ -149,7 +206,14 @@ DriverVerifierInfo ProbeDriverVerifierInfo() {
     msg += " (VerifyDriverLevel=" + info.verify_level_hex +
            "). SpecialPool and IRQL checks distort timing results.";
     info.warnings.push_back(std::move(msg));
+  } else if (info.setting_state_nonzero) {
+    info.warnings.push_back(
+        "Driver Verifier registry VerifierSettingState contains non-zero bits "
+        "(VerifyDriverLevel=" +
+        info.verify_level_hex + "). Run 'verifier /reset' and reboot.");
   }
+
+  ProbeRuntimeDriverVerifier(&info);
   return info;
 }
 
@@ -169,6 +233,32 @@ std::wstring EnsureTrailingSlashForVolumeQuery(std::wstring_view path) {
 }
 
 }  // namespace
+
+RuntimeVerifierSummary ParseRuntimeVerifierBuffer(const uint8_t *data,
+                                                  size_t size) noexcept {
+  RuntimeVerifierSummary summary{};
+  constexpr size_t kMinHeaderBytes = sizeof(uint32_t) * 2U;
+  constexpr uint32_t kMaxEntries = 4096U;
+  if (data == nullptr || size < kMinHeaderBytes) {
+    return summary;
+  }
+  size_t offset = 0;
+  while (offset <= size && size - offset >= kMinHeaderBytes &&
+         summary.driver_count < kMaxEntries) {
+    uint32_t next_offset = 0;
+    uint32_t entry_level = 0;
+    std::memcpy(&next_offset, data + offset, sizeof(next_offset));
+    std::memcpy(&entry_level, data + offset + sizeof(uint32_t),
+                sizeof(entry_level));
+    ++summary.driver_count;
+    summary.level |= entry_level;
+    if (next_offset < kMinHeaderBytes || next_offset > size - offset) {
+      break;
+    }
+    offset += next_offset;
+  }
+  return summary;
+}
 
 uint32_t QueryLogicalProcessorCount() noexcept {
   const DWORD count = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);

@@ -19,7 +19,7 @@ on:
           - server2025
         default: server2022
       profile:
-        description: 'Benchmark profile (quick=5 reps, standard=7 reps, full=9 reps)'
+        description: 'Benchmark profile (sizes and rep duration; multi-target runs default to 6 rounds x 1 rep)'
         type: choice
         options:
           - quick
@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       reps:
-        description: 'Optional override for measured repetitions (leave empty for profile default)'
+        description: 'Optional measured reps per round (empty = 1 per round for multi-target, or profile default for single target)'
         type: string
         default: ''
       memfs_case_insensitive:
@@ -299,7 +299,7 @@ jobs:
           cmp_out="$RUNNER_TEMP/bench-results/comparison.json"
 
           shopt -s nullglob
-          json_files=("$json_dir"/*.json)
+          json_files=("$json_dir"/*.json "$json_dir"/rounds/round_*/*.json)
           shopt -u nullglob
           if [[ "${#json_files[@]}" -eq 0 ]]; then
             if [[ "$RUN_VM_OUTCOME" == "success" ]]; then
@@ -321,11 +321,11 @@ jobs:
           import compare_bench
 
           try:
-            pairs, _ = compare_bench.discover_suite_pairs(Path(sys.argv[1]))
+            ok_suite = compare_bench.has_comparable_suite(Path(sys.argv[1]))
           except (OSError, ValueError, json.JSONDecodeError):
             # Let compare_bench.py report parse/schema errors cleanly.
-            pairs = [True]
-          print('true' if pairs else 'false')
+            ok_suite = True
+          print('true' if ok_suite else 'false')
           BENCH_HAS_PAIR_PY
           )"
           if [[ "$has_pair" != "true" && "$FAIL_ON_REGRESSION" != "true" ]]; then

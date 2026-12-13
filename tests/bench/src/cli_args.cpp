@@ -265,7 +265,8 @@ bool ApplyNumericOption(std::string_view key, std::string_view val,
 
 bool IsBooleanFlagKey(std::string_view key) noexcept {
   return key == "--help" || key == "-h" || key == "/?" || key == "--list" ||
-         key == "--fail-on-verifier" || key == "--quiet";
+         key == "--fail-on-verifier" || key == "--check-verifier" ||
+         key == "--quiet";
 }
 
 bool ApplyKeyValueOption(std::string_view key, const std::wstring &wide_val,
@@ -394,6 +395,10 @@ CliParseResult ParseCliArgs(int argc, const wchar_t *const *argv,
       result.config.fail_on_verifier = true;
       continue;
     }
+    if (raw_arg == L"--check-verifier") {
+      result.config.check_verifier = true;
+      continue;
+    }
     if (raw_arg == L"--quiet") {
       result.config.quiet = true;
       continue;
@@ -443,7 +448,8 @@ CliParseResult ParseCliArgs(int argc, const wchar_t *const *argv,
     result.config.seed = *overrides.seed;
   }
 
-  if (!result.config.list_only && result.config.root_path.empty()) {
+  if (!result.config.list_only && !result.config.check_verifier &&
+      result.config.root_path.empty()) {
     result.error = "Missing required argument: --root=<path>";
     return result;
   }
@@ -517,8 +523,9 @@ std::string FormatCliUsage() {
       << "  --threads=<csv>               Thread counts (e.g. 1,4,auto)\n"
       << "  --seed=<hex|u64>              Deterministic PRNG seed\n"
       << "  --fail-on-verifier            Fail if Driver Verifier is "
-         "configured "
-         "in registry\n"
+         "configured or active\n"
+      << "  --check-verifier              Check Driver Verifier state and exit "
+         "(0=clean, 1=configured or active)\n"
       << "  --quiet                       Suppress progress output\n"
       << "  --list                        List selected workload IDs\n"
       << "  --help                        Show this help text\n";
