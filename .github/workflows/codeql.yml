@@ -132,7 +132,7 @@ jobs:
           Move-Item -LiteralPath .\packages -Destination $dst
 
       - name: Initialize CodeQL (C/C++)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: c-cpp
           build-mode: manual
@@ -150,7 +150,7 @@ jobs:
           }
 
       - name: Perform CodeQL Analysis (dokan.sln)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:cpp-dokan
           output: ${{ runner.temp }}/codeql-sarif
@@ -174,7 +174,7 @@ jobs:
 
       - name: Upload filtered SARIF to GitHub Code Scanning
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: ${{ runner.temp }}/codeql-sarif-filtered
           category: /language:cpp-dokan
@@ -209,7 +209,7 @@ jobs:
         uses: ./.github/actions/restore-wixca-nuget
 
       - name: Initialize CodeQL (dokan_wix/WiXCA)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: c-cpp
           build-mode: manual
@@ -226,7 +226,7 @@ jobs:
           }
 
       - name: Perform CodeQL Analysis (dokan_wix/WiXCA)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:cpp-wixca
           output: ${{ runner.temp }}/codeql-sarif
@@ -250,7 +250,7 @@ jobs:
 
       - name: Upload filtered SARIF to GitHub Code Scanning
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: ${{ runner.temp }}/codeql-sarif-filtered
           category: /language:cpp-wixca
@@ -288,7 +288,7 @@ jobs:
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
 
       - name: Initialize CodeQL (tests/fstest)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: c-cpp
           build-mode: manual
@@ -308,7 +308,7 @@ jobs:
             -SkipSelfTest
 
       - name: Perform CodeQL Analysis (tests/fstest)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:cpp-fstest
           output: ${{ runner.temp }}/codeql-sarif
@@ -348,7 +348,7 @@ jobs:
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
 
       - name: Initialize CodeQL (tests/driver_test)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: c-cpp
           build-mode: manual
@@ -370,7 +370,7 @@ jobs:
           & .\scripts\build_driver_test.ps1 @buildParams
 
       - name: Perform CodeQL Analysis (tests/driver_test)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:cpp-driver-test
           output: ${{ runner.temp }}/codeql-sarif
@@ -404,14 +404,14 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL (Python)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: python
           build-mode: none
           queries: security-extended
 
       - name: Perform CodeQL Analysis (Python)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:python
           output: ${{ runner.temp }}/codeql-sarif
@@ -444,14 +444,14 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL (Actions)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: actions
           build-mode: none
           queries: security-extended
 
       - name: Perform CodeQL Analysis (Actions)
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           category: /language:actions
           output: ${{ runner.temp }}/codeql-sarif
