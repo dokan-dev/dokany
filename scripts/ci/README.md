@@ -76,7 +76,7 @@ On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
 | `Test (<os>, <shard>)` | `ubuntu-latest` | Depends on `Build, sign and package`, `Build test tools`, and `Prepare VM image`. Restores the cached image, downloads `dokan-test-payload` and `dokan-test-tools` via `actions/download-artifact`, and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (QEMU/KVM) and [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) inside the guest. |
 | `Test installer & coexistence (server2022)` | `ubuntu-latest` | Depends on `Build, sign and package` and `Prepare VM image`. Restores the cached Server 2022 image, downloads `dokan-test-payload`, fetches/caches SHA-256-verified Dokan `2.3.1.1000` (staged as `DokanSetup_v2.exe`), and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (`installer` shard, `GUEST_TEST_TIMEOUT=900` per phase inside a 60-minute job timeout) executing [`tests/installer/verify_installer_coexistence.ps1`](../../tests/installer/verify_installer_coexistence.ps1) `All` and `CoexistenceUninstall2First` on separate fresh overlays with a clean reboot between `PreReboot` and `PostReboot`. |
 | `Find crash dumps` / `Analyze crash dumps` | `ubuntu-latest` / `windows-2022` | When any `crash-dump-*-a<attempt>` artifact exists for the current run attempt, [`analyze_crash_dumps.ps1`](analyze_crash_dumps.ps1) runs `kd.exe` with `dokan3.sys`/`dokan3.pdb`, uploads the full reports in the `crash-analysis` artifact, and writes a summary to the job summary. |
-| `Crash-capture self-test (server2022)` | `ubuntu-latest` | Manual only (`workflow_dispatch` `crash_selftest` input: `bugcheck` or `hang`). Depends only on `Prepare VM image (server2022)` and `Build, sign and package` (skips `Build test tools`), and crashes or hangs a Server 2022 VM with Dokan loaded to verify the dump and `kd.exe` pipeline end to end. |
+| `Crash-capture self-test (<os>)` | `ubuntu-latest` | Manual only (`workflow_dispatch` `crash_selftest` input: `bugcheck` or `hang`; `os` = `all` selects `server2022`). Depends only on `Prepare VM image (<os>)` and `Build, sign and package` (skips `Build test tools`), crashes or hangs the selected Windows Server VM with Dokan loaded to verify the dump and `kd.exe` pipeline end to end, and uploads logs as `vm-logs-selftest-<os>-<simulate>`. |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -120,9 +120,18 @@ groups, truncated groups, or unmaskable `C0000095` regressions on
 `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>`) and emit `ifstest_*.json` scorecards
 alongside `dokan_fstest` scorecards.
 Scorecards (`fstest-results/*.json`, summarized into the GitHub Actions job summary by
-[`summarize_vm_results.py`](summarize_vm_results.py)), install logs, `guest_tests.log`, the serial console log,
-(on boot/SSH stalls, even if a retry recovers) `no-ssh-screen.ppm` and `boot-stall-diag.txt`
-(host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s apart; [`vm/common.sh`](vm/common.sh) omits `hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot `AP #2 TPR=0xf0` deadlock, and selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx` on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in Windows PatchGuard `0x109`/`0x115`), and
+[`summarize_vm_results.py`](summarize_vm_results.py)), install logs,
+`guest_tests.log`, the serial console log, `qemu-guest-errors.log`
+(`qemu-guest-errors-<scenario>.log` for `installer`, recording Hyper-V crash
+MSR parameters via `hv_crash` with `-action panic=none`), (on boot/SSH stalls,
+even if a retry recovers) per-event `no-ssh-*.ppm` screenshots and
+`boot-stall-diag.txt`
+(host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s
+apart, including `info blockstats`; [`vm/common.sh`](vm/common.sh) omits
+`hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot
+`AP #2 TPR=0xf0` deadlock, and selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx`
+on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in
+Windows PatchGuard `0x109`/`0x115`), and
 (on test failures) `guest_diagnostics.txt` (recent `System`/`Application`/`TaskScheduler`/`WMI-Activity`
 events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
 
@@ -134,6 +143,17 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
   still runs, the host captures pre-NMI QEMU monitor diagnostics and injects an NMI through the QEMU
   monitor. The image sets `CrashControl\NMICrashDump=1`, so Windows bugchecks with `0x80` and the hang
   becomes a regular dump.
+- **Post-crash reset recovery:** if SSH stays unreachable after the post-crash,
+  post-NMI, or post-test SSH wait while QEMU is still running (for example, a
+  BSOD stuck after finishing the pagefile dump), `run_vm_tests.sh` waits for
+  `hd0` writes (`info blockstats`) to quiesce before each QEMU `system_reset`
+  retry on the persisted overlay (`CRASH_RESET_ATTEMPTS`, default 3) so Windows
+  SaveDump can flush `C:\Windows\MEMORY.DMP` and `scp` can recover guest logs.
+  `run_vm_tests.sh` also enables `hv_crash` paired with `-action panic=none`
+  and `-d guest_errors` (scoped away from `common.sh` so other VM launchers
+  cannot hit QEMU's default `panic=shutdown`); when `HV crash parameters:` is
+  already logged after a non-zero guest exit, recovery skips the redundant NMI
+  and post-NMI wait and goes straight to disk quiesce and `system_reset`.
 
 Dumps are uploaded as `crash-dump-<os>-<shard>-a<run_attempt>` and analyzed by `kd.exe` with
 `.reload /f dokan3.sys`, `!analyze -v`, `kP 30`, `dv /t /i /V`, `lmvm dokan3`, `!running -it`, `!locks`,
