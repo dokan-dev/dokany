@@ -788,7 +788,10 @@ DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
 
 VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
                                __inout PDOKAN_AUTH_CONTEXT Source) {
-  ASSERT(Dcb != NULL && Source != NULL);
+  if (Dcb == NULL || Source == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
   ASSERT(Dcb->AuthContext.Process == NULL &&
          Dcb->AuthContext.PrimaryToken == NULL &&
          Dcb->AuthContext.PrimaryTokenHandle == NULL &&
@@ -858,26 +861,26 @@ static BOOLEAN MatchesCachedMountAuth(__in PDokanDCB Dcb) {
   if (currentToken == NULL) {
     return FALSE;
   }
+  if (currentToken != mountPrimaryToken) {
+    PsDereferencePrimaryToken(currentToken);
+    return FALSE;
+  }
   BOOLEAN match = FALSE;
-  if (currentToken == mountPrimaryToken) {
-    TOKEN_STATISTICS stats;
-    ULONG returnLength = 0;
-    NTSTATUS status = ZwQueryInformationToken(
-        tokenHandle, TokenStatistics, &stats, sizeof(stats), &returnLength);
-    if (NT_SUCCESS(status) && returnLength >= sizeof(stats)) {
-      LONG64 currentId = LuidToInt64(stats.ModifiedId);
-      if (currentId ==
-          ReadModifiedId(&Dcb->AuthContext.PrimaryTokenModifiedId)) {
-        match = TRUE;
-      } else {
-        LONG64 refreshedId = 0;
-        if (ValidateAndReadPrimaryTokenModifiedId(
-                currentToken, tokenHandle, &Dcb->AuthContext, &refreshedId)) {
-          InterlockedExchange64(&Dcb->AuthContext.PrimaryTokenModifiedId,
-                                refreshedId);
-          match = TRUE;
-        }
-      }
+  TOKEN_STATISTICS stats;
+  ULONG returnLength = 0;
+  NTSTATUS status = ZwQueryInformationToken(
+      tokenHandle, TokenStatistics, &stats, sizeof(stats), &returnLength);
+  if (NT_SUCCESS(status) && returnLength >= sizeof(stats)) {
+    LONG64 currentId = LuidToInt64(stats.ModifiedId);
+    LONG64 refreshedId = 0;
+    if (currentId == ReadModifiedId(&Dcb->AuthContext.PrimaryTokenModifiedId)) {
+      match = TRUE;
+    } else if (ValidateAndReadPrimaryTokenModifiedId(currentToken, tokenHandle,
+                                                     &Dcb->AuthContext,
+                                                     &refreshedId)) {
+      InterlockedExchange64(&Dcb->AuthContext.PrimaryTokenModifiedId,
+                            refreshedId);
+      match = TRUE;
     }
   }
   PsDereferencePrimaryToken(currentToken);
