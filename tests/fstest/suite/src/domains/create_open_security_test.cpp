@@ -191,6 +191,7 @@ TEST_F(CreateOpenTest, MetadataOnlyAccessBypassesZeroShareMode) {
       {"FILE_READ_DATA", FILE_READ_DATA},
       {"FILE_WRITE_DATA", FILE_WRITE_DATA},
       {"FILE_APPEND_DATA", FILE_APPEND_DATA},
+      {"FILE_EXECUTE", FILE_EXECUTE},
       {"DELETE", DELETE},
       {"FILE_WRITE_ATTRIBUTES|FILE_READ_DATA",
        FILE_WRITE_ATTRIBUTES | FILE_READ_DATA},
@@ -208,6 +209,69 @@ TEST_F(CreateOpenTest, MetadataOnlyAccessBypassesZeroShareMode) {
         nt_path, c.access | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
         nt::kFileOpen, nt::kFileNonDirectoryFile);
     EXPECT_NT_STATUS(nt_blocked.status, STATUS_SHARING_VIOLATION);
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2.2 & WDK IoCheckShareAccess -- MAXIMUM_ALLOWED is
+// resolved against effective access before share-mode checking, so it both
+// conflicts with an existing share_access=0 handle and blocks subsequent data
+// opens when acquired with share_access=0.
+TEST_F(CreateOpenTest, MaximumAllowedEnforcesShareMode) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  const std::wstring path = TestPath(L"max_allowed_share.dat");
+  const std::wstring nt_path = TestNtPath(L"max_allowed_share.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "share_payload"));
+
+  // Existing exclusive handle blocks MAXIMUM_ALLOWED open.
+  {
+    auto h_excl = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, 0,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_excl);
+
+    auto nt_max = core::NtCreateFilePath(nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE,
+                                         FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                         nt::kFileOpen, kSyncFile);
+    EXPECT_FALSE(nt_max);
+    EXPECT_NT_STATUS(nt_max.status, STATUS_SHARING_VIOLATION);
+  }
+
+  // Existing MAXIMUM_ALLOWED handle with share_access=0 blocks data opens.
+  {
+    auto h_max = core::NtCreateFilePath(
+        nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        /*share_access=*/0, nt::kFileOpen, kSyncFile);
+    ASSERT_NT_STATUS(h_max.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_max.value.has_value());
+
+    auto win_rd = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(win_rd);
+    EXPECT_WIN32_ERROR_CODE(win_rd.error, ERROR_SHARING_VIOLATION);
+
+    auto nt_rd = core::NtCreateFilePath(nt_path, FILE_READ_DATA | SYNCHRONIZE,
+                                        FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                        nt::kFileOpen, kSyncFile);
+    EXPECT_FALSE(nt_rd);
+    EXPECT_NT_STATUS(nt_rd.status, STATUS_SHARING_VIOLATION);
+  }
+
+  // Creating a new file with MAXIMUM_ALLOWED and share_access=0 also blocks
+  // conflicting peer data opens.
+  const std::wstring new_nt = TestNtPath(L"max_allowed_share_new.dat");
+  {
+    auto h_create = core::NtCreateFilePath(
+        new_nt, MAXIMUM_ALLOWED | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        /*share_access=*/0, nt::kFileCreate, kSyncFile);
+    ASSERT_NT_STATUS(h_create.status, STATUS_SUCCESS);
+    ASSERT_TRUE(h_create.value.has_value());
+
+    auto nt_rd = core::NtCreateFilePath(new_nt, FILE_READ_DATA | SYNCHRONIZE,
+                                        FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                        nt::kFileOpen, kSyncFile);
+    EXPECT_FALSE(nt_rd);
+    EXPECT_NT_STATUS(nt_rd.status, STATUS_SHARING_VIOLATION);
   }
 }
 

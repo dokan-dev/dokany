@@ -11,8 +11,10 @@
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <set>
@@ -1782,6 +1784,61 @@ TEST_F(RenameMoveTest, FileRenameInfoExNonPosixBasicAndReplace) {
   EXPECT_TRUE(helpers::CheckFileContents(open_tgt, "renex_open_payload"));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.43 (Win10 1709+) --
+// FileRenameInformationEx rejects reserved/undefined flag bits with
+// STATUS_NOT_SUPPORTED without moving the source file.
+TEST_F(RenameMoveTest, FileRenameInfoExInvalidFlagsRejected) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+
+  struct FlagCase {
+    const char *label;
+    const wchar_t *src_name;
+    const wchar_t *dst_name;
+    ULONG flags;
+  };
+  constexpr std::array<FlagCase, 2> kCases = {{
+      {"bit_0x400", L"renex_inv_400_src.dat", L"renex_inv_400_dst.dat",
+       0x00000400UL},
+      {"bit_0x80000000", L"renex_inv_hi_src.dat", L"renex_inv_hi_dst.dat",
+       0x80000000UL},
+  }};
+  for (const FlagCase &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring src = TestPath(tc.src_name);
+    const std::wstring dst = TestPath(tc.dst_name);
+    ASSERT_WIN32_OK(core::WriteFileContents(src, "renex_inv_payload"));
+
+    auto res = OpenAndRenameEx(src, TestNtPath(tc.dst_name), tc.flags);
+    ASSERT_WIN32_OK(res);
+    EXPECT_NT_STATUS(*res.value, STATUS_NOT_SUPPORTED);
+    EXPECT_TRUE(helpers::CheckFileContents(src, "renex_inv_payload"));
+    EXPECT_TRUE(helpers::CheckFileNotFound(dst));
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 & WDK FILE_RENAME_INFORMATION -- a simple
+// same-directory rename (RootDirectory == NULL) of a regular file whose target
+// ends with a trailing backslash fails with STATUS_OBJECT_NAME_INVALID and
+// leaves the source intact (unlike MoveFileExW and RootDirectory-relative
+// targets, where NTFS accepts a stripped trailing backslash).
+TEST_F(RenameMoveTest, RenameRegularFileBareTrailingBackslashFails) {
+  const std::wstring src = TestPath(L"trail_bare_src.dat");
+  const std::wstring dst = TestPath(L"trail_bare_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "trail-payload"));
+  {
+    auto h_src =
+        core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_src);
+    auto res = core::SetRenameInfo(h_src.value->get(), L"trail_bare_dst.dat\\",
+                                   /*root_dir=*/nullptr,
+                                   /*replace_if_exists=*/false);
+    EXPECT_NT_STATUS(res.status, STATUS_OBJECT_NAME_INVALID);
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(src, "trail-payload"));
+  EXPECT_TRUE(helpers::CheckFileNotFound(dst));
+}
+
 // Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.43 -- concurrent
 // FileRenameInformationEx (class 65) renames racing against concurrent opens
 // on the same paths serialize cleanly without kernel corruption, spurious
@@ -1984,12 +2041,12 @@ TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
     core::UniqueViewOfFile view(::MapViewOfFile(
         mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kMappedSize));
     ASSERT_TRUE(view.valid()) << core::FormatWin32Error(::GetLastError());
+    // Close the file handle before dirtying and unmapping so cleanup cannot
+    // flush and purge the section prior to the directory rename.
+    fh.value->reset();
     std::memcpy(view.get(), mapped_data.data(), mapped_data.size());
-    // Intentionally unmap and close without FlushViewOfFile so modified pages
-    // remain dirty in the cache/section across the directory rename.
     view.reset();
     mapping.reset();
-    fh.value->reset();
     expected.emplace_back(mapped_rel, mapped_data);
   }
 
@@ -2040,6 +2097,7 @@ TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
     ASSERT_WIN32_TRUE(::MoveFileExW(sub_b.c_str(), sub_a.c_str(), 0))
         << "iter=" << i;
   }
+  ASSERT_WIN32_TRUE(::MoveFileExW(sub_a.c_str(), sub_b.c_str(), 0));
 
   shared->stop.store(true, std::memory_order_release);
   const DWORD timeout_ms = Config().timing.async_timeout_ms * 4;
@@ -2049,8 +2107,69 @@ TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
   EXPECT_EQ(shared->error_count.load(std::memory_order_relaxed), 0)
       << shared->FormatErrors("; ");
 
+  EXPECT_TRUE(helpers::CheckFileNotFound(sub_a));
   for (const auto &[rel, data] : expected) {
-    EXPECT_TRUE(helpers::CheckFileContents(sub_a + L"\\" + rel, data))
+    EXPECT_TRUE(helpers::CheckFileContents(sub_b + L"\\" + rel, data))
+        << core::WideToUtf8(rel);
+  }
+}
+
+// Spec: Win32 MoveFileExW / [MS-FSA] 2.1.5.15.12 -- on a case-insensitive
+// mount, moving a directory by its original casing to a different parent
+// preserves dirty unmapped data-section writes on descendants opened through
+// a different casing.
+TEST_F(RenameMoveTest, RenameSubtreeWithMixedCaseDirtyUnmappedSection) {
+  const std::wstring src_parent = TestPath(L"mixed_src");
+  const std::wstring dst_parent = TestPath(L"mixed_dst");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(src_parent.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dst_parent.c_str(), nullptr));
+  const std::wstring sub_upper = src_parent + L"\\DIRTY_TREE_A";
+  const std::wstring sub_lower = src_parent + L"\\dirty_tree_a";
+  const std::wstring sub_dst = dst_parent + L"\\dirty_tree_b";
+  // Create the directory under lowercase casing so its cached directory FCB
+  // carries lowercase while descendants are opened and dirtied via uppercase,
+  // and move across distinct parent directories so flushing the destination
+  // parent does not mask flushing the renamed source subtree.
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_lower.c_str(), nullptr));
+  const auto upper_attrs = core::QueryWin32Attributes(sub_upper);
+  if (!upper_attrs && upper_attrs.error == ERROR_FILE_NOT_FOUND) {
+    RecordSkipCategory("volume_policy");
+    GTEST_SKIP() << "Requires a case-insensitive test directory.";
+  }
+  ASSERT_WIN32_OK(upper_attrs);
+  ASSERT_WIN32_TRUE(
+      ::CreateDirectoryW((sub_upper + L"\\nested").c_str(), nullptr));
+
+  constexpr int kFileCount = 3;
+  constexpr size_t kMappedSize = 8192;
+  std::vector<std::pair<std::wstring, std::string>> expected;
+  for (int i = 0; i < kFileCount; ++i) {
+    const std::wstring rel = L"nested\\mapped_" + std::to_wstring(i) + L".dat";
+    const std::wstring path = sub_upper + L"\\" + rel;
+    const std::string data(kMappedSize, static_cast<char>('M' + i));
+    ASSERT_WIN32_OK(
+        core::WriteFileContents(path, std::string(kMappedSize, '0')));
+    auto fh = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    core::UniqueHandle mapping(::CreateFileMappingW(
+        fh.value->get(), nullptr, PAGE_READWRITE, 0, kMappedSize, nullptr));
+    ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(::GetLastError());
+    core::UniqueViewOfFile view(::MapViewOfFile(
+        mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kMappedSize));
+    ASSERT_TRUE(view.valid()) << core::FormatWin32Error(::GetLastError());
+    fh.value->reset();
+    std::memcpy(view.get(), data.data(), data.size());
+    view.reset();
+    mapping.reset();
+    expected.emplace_back(rel, data);
+  }
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(sub_lower.c_str(), sub_dst.c_str(), 0));
+  EXPECT_TRUE(helpers::CheckFileNotFound(sub_upper));
+  for (const auto &[rel, data] : expected) {
+    EXPECT_TRUE(helpers::CheckFileContents(sub_dst + L"\\" + rel, data))
         << core::WideToUtf8(rel);
   }
 }
