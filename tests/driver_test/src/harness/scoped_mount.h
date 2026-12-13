@@ -97,6 +97,9 @@ class ScopedMount {
 // Probes user-mode CreateFile dispatch until at least one pull thread has
 // entered FSCTL_EVENT_PROCESS_N_PULL and set Vcb->HasEventWait.
 bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
+                          std::wstring_view mount_point, DWORD timeout_ms,
+                          std::string *error_out);
+bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
                           const ScopedMount &mount, DWORD timeout_ms,
                           std::string *error_out);
 

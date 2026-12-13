@@ -93,4 +93,8 @@ bool FindActiveMountPoint(const std::wstring &mount_point,
                           std::wstring *device_name_out,
                           std::string *error_out);
 
+// Polls FindActiveMountPoint until mount_point is no longer registered or
+// timeout_ms elapses.
+bool WaitUntilMountAbsent(const std::wstring &mount_point, DWORD timeout_ms);
+
 }  // namespace dokan_driver_test

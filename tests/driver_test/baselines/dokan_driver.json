@@ -39,6 +39,10 @@
           "reason": "DokanDiskUserFsRequest (FSCTL_EVENT_PROCESS_N_PULL, FSCTL_EVENT_WRITE, FSCTL_RESET_TIMEOUT, FSCTL_GET_ACCESS_TOKEN) and FSCTL_NOTIFY_PATH do not enforce caller authorization (#1401).",
           "gap": "GAP-07"
         },
+        "NotificationSuite.AncestorDirectoryRenameUpdatesDescendantWatchers": {
+          "reason": "DokanRenameFcb (sys/util/fcb.c) updates only the renamed directory FCB FileName and leaves open descendant FCB names unchanged, so descendant watchers miss post-rename notifications after an ancestor rename.",
+          "gap": "GAP-17"
+        },
         "NotificationSuite.NotifyPathAfterUnmountReturnsFalse": {
           "reason": "OnDeviceIoCtlFailed leaves DokanInstance->NotifyHandle open until DokanCloseHandle, and FSCTL_NOTIFY_PATH in DokanVolumeUserFsRequest does not check IsUnmountPendingVcb, so all DokanNotify* calls still return TRUE after unmount completes.",
           "gap": "GAP-14"

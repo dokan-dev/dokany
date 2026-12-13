@@ -52,11 +52,12 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--dokan-dll=<path>`: explicit path to `dokan3.dll` (defaults to
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
-  is capped at `25`, large-write cancel race at `50`; default `200`) and file
-  count for `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default
-  `200`).
+  is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
+  watcher-close race (capped at `100`), and file count for
+  `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
-- `--churn-rounds=<N>`: rounds per mount-churn worker (default `5`).
+- `--churn-rounds=<N>`: rounds per mount-churn worker and `NotificationSuite`
+  unmount/close races (`NotificationSuite` caps at `6`; default `5`).
 - `--timeout-ms=<N>`: bounded hang-detection timeout in ms (default `15000`).
 - `--negative-wait-ms=<N>`: wait window for negative checks in ms (default
   `250`).
@@ -66,7 +67,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--unprivileged-password-env=<var>`: environment variable holding the
   password for `--unprivileged-user` (never passed directly on argv).
 - `--rename-iters=<N>`: iterations for `PagingAndFcbLockSuite`'s rename-replace
-  FCB lifetime stress loop (default `50`).
+  FCB lifetime loop and `NotificationSuite`'s rename-notify races (rounded up
+  to odd in `NotificationSuite`; default `50`).
 - `--baseline=<path>`: path to a `schema_version: 1` JSON baseline manifest
   (such as `tests/driver_test/baselines/dokan_driver.json`).
 - `--target=<name>`: target profile inside `--baseline` (auto-selects the sole

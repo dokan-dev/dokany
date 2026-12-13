@@ -36,6 +36,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 namespace dokan_driver_test {
 
 inline constexpr wchar_t kDokanGlobalDevicePath[] = L"\\\\.\\Dokan_3";
+inline constexpr DWORD kCancelDrainTimeoutMs = 5000;
 
 struct FsctlOutcome {
   NTSTATUS status = STATUS_UNSUCCESSFUL;

@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
+#include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
@@ -30,6 +31,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/test_config.h"
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
+#include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "fstest/core/temp_dir.h"
 #include "sys/public.h"
@@ -39,9 +43,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -83,6 +89,12 @@ constexpr LONG kShcneDriveRemoved = 0x00000080L;
 constexpr LONG kShcneDriveAdd = 0x00000100L;
 constexpr DWORD kCoinitApartmentThreaded = 0x2UL;
 constexpr wchar_t kBroadcastHelperMode[] = L"broadcast-listener";
+constexpr wchar_t kNotifyCloseHelperMode[] = L"notify-close-race";
+constexpr DWORD kRaceWallCapMs = 8000;
+constexpr DWORD kRaceFilterAll =
+    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+    FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+    FILE_NOTIFY_CHANGE_LAST_WRITE;
 
 #include <pshpack1.h>
 struct ShellChangeNotifyEntry {
@@ -774,8 +786,9 @@ struct NotifyRecord {
   std::wstring name;
 };
 
-void ParseNotifyRecords(const uint8_t *buf, DWORD bytes,
-                        std::vector<NotifyRecord> *out) {
+bool TryParseNotifyRecords(const uint8_t *buf, DWORD bytes,
+                           std::vector<NotifyRecord> *out,
+                           std::string *error_out) {
   constexpr DWORD kHeaderBytes =
       static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
   DWORD offset = 0;
@@ -783,35 +796,54 @@ void ParseNotifyRecords(const uint8_t *buf, DWORD bytes,
     const auto *info =
         reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
     const DWORD remaining_name = bytes - (offset + kHeaderBytes);
-    EXPECT_EQ(info->FileNameLength % sizeof(wchar_t), size_t{0})
-        << "offset=" << offset;
-    EXPECT_LE(info->FileNameLength, remaining_name) << "offset=" << offset;
-    if (info->FileNameLength > remaining_name ||
-        (info->FileNameLength % sizeof(wchar_t)) != 0) {
-      return;
+    if ((info->FileNameLength % sizeof(wchar_t)) != 0 ||
+        info->FileNameLength > remaining_name) {
+      if (error_out != nullptr) {
+        *error_out = "FILE_NOTIFY_INFORMATION.FileNameLength " +
+                     std::to_string(info->FileNameLength) +
+                     " invalid at offset " + std::to_string(offset) +
+                     " (remaining=" + std::to_string(remaining_name) + ")";
+      }
+      return false;
     }
     NotifyRecord rec;
     rec.action = info->Action;
     rec.name.assign(info->FileName, info->FileNameLength / sizeof(wchar_t));
     out->push_back(std::move(rec));
     if (info->NextEntryOffset == 0) {
-      return;
+      return true;
     }
     const DWORD min_entry = kHeaderBytes + info->FileNameLength;
     if ((info->NextEntryOffset % 4u) != 0u ||
         info->NextEntryOffset < min_entry ||
         info->NextEntryOffset > bytes - offset) {
-      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.NextEntryOffset "
-                    << info->NextEntryOffset << " invalid at offset " << offset
-                    << " (min=" << min_entry
-                    << ", remaining=" << (bytes - offset) << ")";
-      return;
+      if (error_out != nullptr) {
+        *error_out = "FILE_NOTIFY_INFORMATION.NextEntryOffset " +
+                     std::to_string(info->NextEntryOffset) +
+                     " invalid at offset " + std::to_string(offset) +
+                     " (min=" + std::to_string(min_entry) +
+                     ", remaining=" + std::to_string(bytes - offset) + ")";
+      }
+      return false;
     }
     offset += info->NextEntryOffset;
   }
   if (bytes > 0) {
-    ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
-                  << offset << " of " << bytes << " bytes";
+    if (error_out != nullptr) {
+      *error_out = "Truncated FILE_NOTIFY_INFORMATION header at offset " +
+                   std::to_string(offset) + " of " + std::to_string(bytes) +
+                   " bytes";
+    }
+    return false;
+  }
+  return true;
+}
+
+void ParseNotifyRecords(const uint8_t *buf, DWORD bytes,
+                        std::vector<NotifyRecord> *out) {
+  std::string err;
+  if (!TryParseNotifyRecords(buf, bytes, out, &err)) {
+    ADD_FAILURE() << err;
   }
 }
 
@@ -1823,6 +1855,1646 @@ TEST(NotificationSuite, JunctionMountDoesNotBroadcastDriveEvents) {
       << baseline_lines << "). Log:\n"
       << listener.ReadLog();
   listener.Stop();
+}
+
+struct StopSignal {
+  std::atomic<bool> flag{false};
+  UniqueHandle event;
+
+  static std::shared_ptr<StopSignal> Create() {
+    auto s = std::make_shared<StopSignal>();
+    s->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                  /*bInitialState=*/FALSE, nullptr));
+    return s;
+  }
+
+  bool valid() const noexcept { return event.valid(); }
+  bool is_set() const noexcept { return flag.load(std::memory_order_acquire); }
+
+  void Trigger() noexcept {
+    flag.store(true, std::memory_order_release);
+    if (event.valid()) {
+      ::SetEvent(event.get());
+    }
+  }
+};
+
+// Signals a StopSignal on scope exit. Declare after ScopedWorker instances so
+// early ASSERT unwinds unblock workers before joining.
+struct StopSignalGuard {
+  std::shared_ptr<StopSignal> signal;
+
+  explicit StopSignalGuard(std::shared_ptr<StopSignal> target) noexcept
+      : signal(std::move(target)) {}
+  ~StopSignalGuard() {
+    if (signal != nullptr) {
+      signal->Trigger();
+    }
+  }
+
+  StopSignalGuard(const StopSignalGuard &) = delete;
+  StopSignalGuard &operator=(const StopSignalGuard &) = delete;
+};
+
+class ThreadSafeErrorLog {
+ public:
+  void Add(std::string msg) {
+    ::AcquireSRWLockExclusive(&lock_);
+    if (errors_.size() < kMaxErrors) {
+      errors_.push_back(std::move(msg));
+    }
+    ++total_;
+    ::ReleaseSRWLockExclusive(&lock_);
+  }
+
+  bool empty() {
+    ::AcquireSRWLockShared(&lock_);
+    const bool result = errors_.empty();
+    ::ReleaseSRWLockShared(&lock_);
+    return result;
+  }
+
+  std::string Format() {
+    ::AcquireSRWLockShared(&lock_);
+    std::string out;
+    for (const auto &err : errors_) {
+      if (!out.empty()) {
+        out += "\n  ";
+      }
+      out += err;
+    }
+    if (total_ > errors_.size()) {
+      out += "\n  ... (" + std::to_string(total_ - errors_.size()) + " more)";
+    }
+    ::ReleaseSRWLockShared(&lock_);
+    return out;
+  }
+
+ private:
+  static constexpr size_t kMaxErrors = 16;
+  SRWLOCK lock_ = SRWLOCK_INIT;
+  std::vector<std::string> errors_;
+  size_t total_ = 0;
+};
+
+std::vector<uint8_t> BuildRawNotifyPayload(ULONG filter, ULONG action,
+                                           std::wstring_view path) {
+  const USHORT byte_len = static_cast<USHORT>(path.size() * sizeof(wchar_t));
+  const size_t total =
+      std::max<size_t>(sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE),
+                       static_cast<size_t>(FIELD_OFFSET(
+                           DOKAN_NOTIFY_PATH_INTERMEDIATE, Buffer)) +
+                           byte_len);
+  std::vector<uint8_t> buf(total, 0);
+  auto *req = reinterpret_cast<PDOKAN_NOTIFY_PATH_INTERMEDIATE>(buf.data());
+  req->CompletionFilter = filter;
+  req->Action = action;
+  req->Length = byte_len;
+  if (byte_len > 0) {
+    std::memcpy(req->Buffer, path.data(), byte_len);
+  }
+  return buf;
+}
+
+bool OpenRawNotifyHandle(const std::wstring &mount_point, UniqueHandle *out,
+                         std::string *error_out) {
+  std::wstring device_name;
+  if (!FindActiveMountPoint(mount_point, &device_name, error_out)) {
+    return false;
+  }
+  const std::wstring notify_nt =
+      KernelDeviceToNtPath(device_name) + DOKAN_NOTIFICATION_FILE_NAME;
+  auto opened = OpenNtObject(notify_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
+  if (!opened.ok()) {
+    *error_out = "OpenNtObject(" + WideToUtf8(notify_nt) +
+                 ") failed: " + FormatNtStatus(opened.status);
+    return false;
+  }
+  *out = std::move(*opened.value);
+  return true;
+}
+
+// Reuses a single heap-allocated event and IO_STATUS_BLOCK across tight raw
+// METHOD_BUFFERED FSCTL_NOTIFY_PATH race loops to avoid per-call event creation
+// and input buffer copies. Abandons the state allocation if cancellation
+// exceeds kCancelDrainTimeoutMs.
+class ReusableFsctlSender {
+ public:
+  FsctlOutcome Send(HANDLE handle, ULONG fsctl_code, const void *in_buffer,
+                    ULONG in_size, DWORD timeout_ms) {
+    FsctlOutcome outcome;
+    const auto &ntdll = fstest::core::Ntdll();
+    if (ntdll.NtFsControlFile == nullptr) {
+      outcome.status = STATUS_PROCEDURE_NOT_FOUND;
+      return outcome;
+    }
+    if (state_ == nullptr) {
+      auto next = std::make_unique<State>();
+      next->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+      if (!next->event.valid()) {
+        outcome.status = STATUS_INSUFFICIENT_RESOURCES;
+        return outcome;
+      }
+      state_ = std::move(next);
+    } else {
+      ::ResetEvent(state_->event.get());
+      state_->iosb = {};
+    }
+    const NTSTATUS st = ntdll.NtFsControlFile(
+        handle, state_->event.get(), nullptr, &state_->iosb, &state_->iosb,
+        fsctl_code, const_cast<void *>(in_buffer), in_size, nullptr, 0);
+    if (st == STATUS_PENDING) {
+      if (::WaitForSingleObject(state_->event.get(), timeout_ms) !=
+          WAIT_OBJECT_0) {
+        ::CancelIoEx(handle, reinterpret_cast<LPOVERLAPPED>(&state_->iosb));
+        if (::WaitForSingleObject(state_->event.get(), kCancelDrainTimeoutMs) !=
+            WAIT_OBJECT_0) {
+          static_cast<void>(state_.release());
+        }
+        outcome.timed_out = true;
+        outcome.status = STATUS_IO_TIMEOUT;
+        return outcome;
+      }
+      outcome.status = state_->iosb.status;
+      outcome.information = state_->iosb.information;
+      return outcome;
+    }
+    outcome.status = st;
+    outcome.information = state_->iosb.information;
+    return outcome;
+  }
+
+ private:
+  struct State {
+    UniqueHandle event;
+    fstest::nt::IoStatusBlock iosb{};
+  };
+
+  std::unique_ptr<State> state_;
+};
+
+bool IsExpectedUnmountNotifyStatus(NTSTATUS st) noexcept {
+  return st == STATUS_SUCCESS || st == STATUS_NO_SUCH_DEVICE ||
+         st == STATUS_DEVICE_REMOVED || st == STATUS_VOLUME_DISMOUNTED ||
+         st == STATUS_CANCELLED || st == STATUS_FILE_CLOSED ||
+         st == STATUS_INVALID_DEVICE_REQUEST;
+}
+
+bool IsExpectedNotifyTeardownStatus(NTSTATUS st) noexcept {
+  return st == STATUS_NOTIFY_CLEANUP || st == STATUS_CANCELLED ||
+         st == STATUS_NO_SUCH_DEVICE || st == STATUS_DEVICE_REMOVED ||
+         st == STATUS_VOLUME_DISMOUNTED || st == STATUS_FILE_CLOSED ||
+         st == STATUS_INVALID_DEVICE_REQUEST;
+}
+
+bool ArmWatcherRetryOverflow(AsyncRequest *req, HANDLE watch_h, bool subtree,
+                             DWORD filter, bool *saw_overflow_out) {
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (ArmWatcher(req, watch_h, subtree, filter)) {
+      return true;
+    }
+    if (::GetLastError() != ERROR_NOTIFY_ENUM_DIR) {
+      return false;
+    }
+    if (saw_overflow_out != nullptr) {
+      *saw_overflow_out = true;
+    }
+  }
+  ::SetLastError(ERROR_NOTIFY_ENUM_DIR);
+  return false;
+}
+
+bool SendDokanNotifyStep(const DokanApi &api, DOKAN_HANDLE inst,
+                         const std::wstring &path_a, const std::wstring &path_b,
+                         const std::wstring &path_a_alt, int seq) {
+  switch (seq % 5) {
+    case 0:
+      return api.NotifyCreate(inst, path_a.c_str(), /*IsDirectory=*/FALSE) !=
+             FALSE;
+    case 1:
+      return api.NotifyUpdate(inst, path_b.c_str()) != FALSE;
+    case 2:
+      return api.NotifyDelete(inst, path_a.c_str(), /*IsDirectory=*/FALSE) !=
+             FALSE;
+    case 3:
+      return api.NotifyRename(inst, path_a.c_str(), path_a_alt.c_str(),
+                              /*IsDirectory=*/FALSE,
+                              /*IsInSameDirectory=*/TRUE) != FALSE;
+    default:
+      return api.NotifyRename(inst, path_a.c_str(), path_b.c_str(),
+                              /*IsDirectory=*/TRUE,
+                              /*IsInSameDirectory=*/FALSE) != FALSE;
+  }
+}
+
+// Closes a watched directory handle while an overlapped ReadDirectoryChangesW
+// may still be pending and waits for completion so the AsyncRequest buffer is
+// never freed ahead of a late kernel write.
+bool CloseWatchAndDrain(UniqueHandle *watch_h,
+                        std::unique_ptr<AsyncRequest> *req, DWORD timeout_ms,
+                        bool allow_cancelled, bool allow_unmount_errors,
+                        std::string *error_out) {
+  watch_h->reset();
+  if (*req == nullptr || !(*req)->pending) {
+    return true;
+  }
+  const DWORD rc = ::WaitForSingleObject((*req)->event.get(), timeout_ms);
+  if (rc != WAIT_OBJECT_0) {
+    *error_out =
+        "ReadDirectoryChangesW did not complete after CloseHandle "
+        "(wait_rc=" +
+        std::to_string(rc) + ")";
+    // Intentionally leak AsyncRequest to avoid UAF on late kernel completion.
+    static_cast<void>(req->release());
+    return false;
+  }
+  (*req)->pending = false;
+  const auto status = static_cast<NTSTATUS>((*req)->ov.Internal);
+  const ULONG_PTR raw_bytes = (*req)->ov.InternalHigh;
+  if (raw_bytes > (*req)->size()) {
+    *error_out =
+        "ReadDirectoryChangesW close completion exceeded buffer size "
+        "(bytes=" +
+        std::to_string(raw_bytes) + ")";
+    return false;
+  }
+  if (status == STATUS_SUCCESS) {
+    if (raw_bytes == 0) {
+      *error_out =
+          "ReadDirectoryChangesW close returned STATUS_SUCCESS with 0 bytes";
+      return false;
+    }
+    std::vector<NotifyRecord> parsed;
+    return TryParseNotifyRecords((*req)->bytes(), static_cast<DWORD>(raw_bytes),
+                                 &parsed, error_out);
+  }
+  if (status == STATUS_NOTIFY_ENUM_DIR || status == STATUS_NOTIFY_CLEANUP ||
+      (allow_cancelled && status == STATUS_CANCELLED) ||
+      (allow_unmount_errors && IsExpectedNotifyTeardownStatus(status))) {
+    return true;
+  }
+  *error_out = "Unexpected ReadDirectoryChangesW close completion status: " +
+               FormatNtStatus(status);
+  return false;
+}
+
+bool ValidateCompletedWatch(HANDLE watch_h, AsyncRequest *req,
+                            std::string *error_out) {
+  req->pending = false;
+  DWORD bytes = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  if (::GetOverlappedResult(watch_h, &req->ov, &bytes, /*bWait=*/FALSE) ==
+      FALSE) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_NOTIFY_ENUM_DIR) {
+      return true;
+    }
+    *error_out = "GetOverlappedResult failed: " + FormatWin32Error(err);
+    return false;
+  }
+  const auto status = static_cast<NTSTATUS>(req->ov.Internal);
+  if (status == STATUS_NOTIFY_ENUM_DIR && bytes == 0) {
+    return true;
+  }
+  if (status != STATUS_SUCCESS) {
+    *error_out =
+        "Unexpected watch completion status: " + FormatNtStatus(status) +
+        " (bytes=" + std::to_string(bytes) + ")";
+    return false;
+  }
+  if (bytes == 0) {
+    *error_out = "Watch completed with STATUS_SUCCESS and 0 bytes";
+    return false;
+  }
+  std::vector<NotifyRecord> parsed;
+  return TryParseNotifyRecords(req->bytes(), bytes, &parsed, error_out);
+}
+
+bool ValidateQuietTeardownWatch(AsyncRequest *req, std::string *error_out) {
+  req->pending = false;
+  const auto status = static_cast<NTSTATUS>(req->ov.Internal);
+  const ULONG_PTR bytes = req->ov.InternalHigh;
+  if (status != STATUS_NOTIFY_CLEANUP || bytes != 0) {
+    *error_out = "Unexpected quiet-watcher teardown completion: status=" +
+                 FormatNtStatus(status) + ", bytes=" + std::to_string(bytes);
+    return false;
+  }
+  return true;
+}
+
+void WaitForSentinelNotify(HANDLE watch_h, bool subtree, DWORD filter,
+                           DOKAN_HANDLE inst, const std::wstring &trigger_path,
+                           const std::wstring &expected_leaf,
+                           DWORD timeout_ms) {
+  AsyncRequestGuard guard{watch_h,
+                          std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(guard.req->valid());
+  ASSERT_TRUE(ArmWatcherRetryOverflow(guard.req.get(), watch_h, subtree, filter,
+                                      nullptr))
+      << FormatWin32Error(::GetLastError());
+
+  // Flush events already buffered during the preceding storm before firing the
+  // sentinel notification.
+  for (int drain = 0; drain < 64; ++drain) {
+    if (::WaitForSingleObject(guard.req->event.get(), 0) != WAIT_OBJECT_0) {
+      break;
+    }
+    guard.req->pending = false;
+    DWORD ignored = 0;
+    static_cast<void>(::GetOverlappedResult(watch_h, &guard.req->ov, &ignored,
+                                            /*bWait=*/FALSE));
+    ASSERT_TRUE(ArmWatcherRetryOverflow(guard.req.get(), watch_h, subtree,
+                                        filter, nullptr))
+        << FormatWin32Error(::GetLastError());
+  }
+
+  ASSERT_NE(GetDokanApi().NotifyCreate(inst, trigger_path.c_str(),
+                                       /*IsDirectory=*/FALSE),
+            FALSE);
+
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  bool found = false;
+  bool retried_after_overflow = false;
+  while (!found) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      break;
+    }
+    const DWORD step =
+        static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, timeout_ms));
+    if (::WaitForSingleObject(guard.req->event.get(), step) != WAIT_OBJECT_0) {
+      break;
+    }
+    guard.req->pending = false;
+    DWORD bytes = 0;
+    bool overflow = false;
+    ::SetLastError(ERROR_SUCCESS);
+    if (::GetOverlappedResult(watch_h, &guard.req->ov, &bytes,
+                              /*bWait=*/FALSE) == FALSE) {
+      const DWORD err = ::GetLastError();
+      ASSERT_EQ(err, static_cast<DWORD>(ERROR_NOTIFY_ENUM_DIR))
+          << FormatWin32Error(err);
+      overflow = true;
+    } else {
+      const auto status = static_cast<NTSTATUS>(guard.req->ov.Internal);
+      if (status == STATUS_NOTIFY_ENUM_DIR && bytes == 0) {
+        overflow = true;
+      } else {
+        ASSERT_EQ(status, STATUS_SUCCESS)
+            << "Unexpected sentinel watch status: " << FormatNtStatus(status);
+      }
+    }
+    if (overflow) {
+      ASSERT_TRUE(ArmWatcherRetryOverflow(guard.req.get(), watch_h, subtree,
+                                          filter, nullptr))
+          << FormatWin32Error(::GetLastError());
+      if (!retried_after_overflow) {
+        retried_after_overflow = true;
+        ASSERT_NE(GetDokanApi().NotifyCreate(inst, trigger_path.c_str(),
+                                             /*IsDirectory=*/FALSE),
+                  FALSE);
+      }
+      continue;
+    }
+    std::vector<NotifyRecord> records;
+    ParseNotifyRecords(guard.req->bytes(), bytes, &records);
+    for (const auto &rec : records) {
+      if (rec.action == FILE_ACTION_ADDED && rec.name == expected_leaf) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      bool sync_overflow = false;
+      ASSERT_TRUE(ArmWatcherRetryOverflow(guard.req.get(), watch_h, subtree,
+                                          filter, &sync_overflow))
+          << FormatWin32Error(::GetLastError());
+      if (sync_overflow && !retried_after_overflow) {
+        retried_after_overflow = true;
+        ASSERT_NE(GetDokanApi().NotifyCreate(inst, trigger_path.c_str(),
+                                             /*IsDirectory=*/FALSE),
+                  FALSE);
+      }
+    }
+  }
+  guard.CancelAndDrain();
+  EXPECT_TRUE(found) << "Missing sentinel notification for "
+                     << WideToUtf8(expected_leaf);
+}
+
+struct WatchEntrySpec {
+  std::wstring rel_dir;
+  bool subtree = false;
+  std::wstring sentinel_prefix;
+  bool check_sentinel = true;
+};
+
+struct RenameRaceSpec {
+  const char *label = "";
+  std::wstring name_a;
+  std::wstring name_b;
+  std::vector<std::wstring> extra_dirs;
+  std::wstring notify_subpath;
+  std::wstring extra_mut_file;
+  std::vector<WatchEntrySpec> watches;
+  std::wstring sentinel_subpath;
+  std::wstring sentinel_stem;
+};
+
+struct RenameRaceState {
+  explicit RenameRaceState(int parties)
+      : barrier(std::make_shared<SyncBarrier>(parties)),
+        stop(StopSignal::Create()) {}
+
+  std::shared_ptr<SyncBarrier> barrier;
+  std::shared_ptr<StopSignal> stop;
+  ThreadSafeErrorLog errors;
+  std::atomic<int> renames{0};
+  std::atomic<int> dokan_notifies{0};
+  std::atomic<int> raw_notifies{0};
+  std::atomic<int> raw_obj_name_invalid{0};
+  std::atomic<int> raw_invalid_param{0};
+  std::atomic<int> fs_ops{0};
+  std::atomic<int> watch_completions{0};
+};
+
+void RunWatcherPumpLoop(
+    const std::shared_ptr<RenameRaceState> &st,
+    const std::vector<std::shared_ptr<UniqueHandle>> &handles,
+    const std::vector<bool> &subtrees) {
+  std::vector<std::unique_ptr<AsyncRequestGuard>> guards;
+  guards.reserve(handles.size());
+  for (size_t i = 0; i < handles.size(); ++i) {
+    auto g = std::make_unique<AsyncRequestGuard>();
+    g->handle = handles[i]->get();
+    g->req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+    if (!g->req->valid()) {
+      st->errors.Add("watcher AsyncRequest allocation failed");
+    } else if (!ArmWatcher(g->req.get(), handles[i]->get(), subtrees[i],
+                           kRaceFilterAll)) {
+      st->errors.Add("initial ReadDirectoryChangesW failed: " +
+                     FormatWin32Error(::GetLastError()));
+    }
+    guards.push_back(std::move(g));
+  }
+  if (!st->barrier->ArriveAndWait()) {
+    return;
+  }
+
+  std::vector<HANDLE> waits;
+  waits.reserve(guards.size() + 1);
+  waits.push_back(st->stop->event.get());
+  for (const auto &g : guards) {
+    if (g->req != nullptr && g->req->valid()) {
+      waits.push_back(g->req->event.get());
+    }
+  }
+  while (!st->stop->is_set()) {
+    const DWORD rc = ::WaitForMultipleObjects(
+        static_cast<DWORD>(waits.size()), waits.data(), /*bWaitAll=*/FALSE, 25);
+    if (rc == WAIT_OBJECT_0 || rc == WAIT_FAILED) {
+      break;
+    }
+    for (size_t i = 0; i < guards.size(); ++i) {
+      if (guards[i]->req == nullptr || !guards[i]->req->pending) {
+        continue;
+      }
+      if (::WaitForSingleObject(guards[i]->req->event.get(), 0) !=
+          WAIT_OBJECT_0) {
+        continue;
+      }
+      st->watch_completions.fetch_add(1, std::memory_order_relaxed);
+      std::string err;
+      if (!ValidateCompletedWatch(handles[i]->get(), guards[i]->req.get(),
+                                  &err)) {
+        st->errors.Add("watcher " + std::to_string(i) + ": " + err);
+        return;
+      }
+      if (!st->stop->is_set() &&
+          !ArmWatcherRetryOverflow(guards[i]->req.get(), handles[i]->get(),
+                                   subtrees[i], kRaceFilterAll, nullptr)) {
+        st->errors.Add("watcher " + std::to_string(i) +
+                       " re-arm failed: " + FormatWin32Error(::GetLastError()));
+        return;
+      }
+    }
+  }
+}
+
+void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
+  SCOPED_TRACE(spec.label);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  // Round up to an odd count so the directory finishes on spec.name_b (not its
+  // initial name) for the post-race sentinel checks.
+  const int raw_target = GetTestConfig().rename_iters;
+  const int target_renames =
+      ((raw_target % 2) == 0) ? (raw_target + 1) : raw_target;
+  const std::wstring sib_file = L"sib_" + std::wstring(180, L's') + L".txt";
+  const std::wstring sib_dir = L"sib_dir";
+  const std::wstring long_leaf = L"n_" + std::wstring(36, L'n') + L".txt";
+  const std::wstring long_leaf_alt = L"m_" + std::wstring(36, L'm') + L".txt";
+
+  auto fs = ControllableFs::Create(L"NotifyRenRace");
+  fs->SeedDirectory(L"\\" + spec.name_a);
+  for (const auto &d : spec.extra_dirs) {
+    fs->SeedDirectory(L"\\" + d);
+  }
+  fs->SeedDirectory(L"\\" + sib_dir);
+  fs->SeedFile(L"\\" + sib_file, {'s'});
+  if (!spec.extra_mut_file.empty()) {
+    fs->SeedFile(L"\\" + spec.extra_mut_file, {'l'});
+  }
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::vector<std::shared_ptr<UniqueHandle>> watch_handles;
+  std::vector<bool> watch_subtrees;
+  for (const auto &w : spec.watches) {
+    auto h =
+        std::make_shared<UniqueHandle>(OpenWatchDir(mount.Path(w.rel_dir)));
+    ASSERT_TRUE(h->valid())
+        << WideToUtf8(w.rel_dir) << ": " << FormatWin32Error(::GetLastError());
+    watch_handles.push_back(std::move(h));
+    watch_subtrees.push_back(w.subtree);
+  }
+
+  auto rename_h = std::make_shared<UniqueHandle>(::CreateFileW(
+      mount.Path(spec.name_a).c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(rename_h->valid()) << FormatWin32Error(::GetLastError());
+
+  auto sib_h = std::make_shared<UniqueHandle>(::CreateFileW(
+      mount.Path(sib_file).c_str(), FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(sib_h->valid()) << FormatWin32Error(::GetLastError());
+
+  std::shared_ptr<UniqueHandle> extra_mut_h;
+  if (!spec.extra_mut_file.empty()) {
+    extra_mut_h = std::make_shared<UniqueHandle>(
+        ::CreateFileW(mount.Path(spec.extra_mut_file).c_str(),
+                      FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(extra_mut_h->valid()) << FormatWin32Error(::GetLastError());
+  }
+
+  auto raw_notify_h1 = std::make_shared<UniqueHandle>();
+  auto raw_notify_h2 = std::make_shared<UniqueHandle>();
+  ASSERT_TRUE(
+      OpenRawNotifyHandle(mount.mount_point(), raw_notify_h1.get(), &error))
+      << error;
+  ASSERT_TRUE(
+      OpenRawNotifyHandle(mount.mount_point(), raw_notify_h2.get(), &error))
+      << error;
+
+  const std::wstring rel_a =
+      spec.name_a + spec.notify_subpath + L"\\" + long_leaf;
+  const std::wstring rel_b =
+      spec.name_b + spec.notify_subpath + L"\\" + long_leaf;
+  const std::wstring rel_a_alt =
+      spec.name_a + spec.notify_subpath + L"\\" + long_leaf_alt;
+  const std::wstring full_a = mount.Path(rel_a);
+  const std::wstring full_b = mount.Path(rel_b);
+  const std::wstring full_a_alt = mount.Path(rel_a_alt);
+  const auto raw_a = BuildRawNotifyPayload(FILE_NOTIFY_CHANGE_FILE_NAME,
+                                           FILE_ACTION_ADDED, L"\\" + rel_a);
+  const auto raw_b = BuildRawNotifyPayload(FILE_NOTIFY_CHANGE_FILE_NAME,
+                                           FILE_ACTION_ADDED, L"\\" + rel_b);
+  const auto raw_b_direct =
+      BuildRawNotifyPayload(FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED,
+                            L"\\" + spec.name_b + L"\\f.txt");
+  const std::wstring nt_a =
+      fstest::core::VerbatimToNtPath(mount.Path(spec.name_a));
+  const std::wstring nt_b =
+      fstest::core::VerbatimToNtPath(mount.Path(spec.name_b));
+  const std::wstring sib_mut_prefix =
+      mount.Path(sib_dir + L"\\mut_" + std::wstring(120, L'm') + L"_");
+  const DOKAN_HANDLE inst = mount.dokan_handle();
+  const DWORD wall_cap_ms = std::min<DWORD>(timeout_ms / 2, kRaceWallCapMs);
+
+  // 1 watcher + 1 renamer + 2 DokanNotify + 2 raw FSCTL + 1 FS mutator.
+  auto st = std::make_shared<RenameRaceState>(7);
+  ASSERT_TRUE(st->stop->valid());
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(7);
+  StopSignalGuard stop_guard{st->stop};
+  BarrierAbortGuard barrier_guard{st->barrier};
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([st, watch_handles, watch_subtrees] {
+    RunWatcherPumpLoop(st, watch_handles, watch_subtrees);
+  }));
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([st, rename_h, nt_a, nt_b, target_renames,
+                                    wall_cap_ms] {
+    auto done = MakeScopeExit([&] { st->stop->Trigger(); });
+    if (!st->barrier->ArriveAndWait()) {
+      return;
+    }
+    const ULONGLONG deadline = ::GetTickCount64() + wall_cap_ms;
+    for (int i = 0; i < target_renames && ::GetTickCount64() < deadline; ++i) {
+      const std::wstring &dst = ((i % 2) == 0) ? nt_b : nt_a;
+      const auto res =
+          fstest::core::SetRenameInfo(rename_h->get(), dst, nullptr, false);
+      if (!res.ok()) {
+        st->errors.Add("SetRenameInfo iter=" + std::to_string(i) +
+                       " failed: " + FormatNtStatus(res.status));
+        return;
+      }
+      st->renames.fetch_add(1, std::memory_order_release);
+    }
+  }));
+
+  for (int w = 0; w < 2; ++w) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([st, inst, full_a, full_b, full_a_alt, w] {
+      if (!st->barrier->ArriveAndWait()) {
+        return;
+      }
+      const auto &api = GetDokanApi();
+      int seq = w;
+      while (!st->stop->is_set()) {
+        if (!SendDokanNotifyStep(api, inst, full_a, full_b, full_a_alt, seq)) {
+          st->errors.Add("DokanNotify* failed at seq=" + std::to_string(seq) +
+                         ": " + FormatWin32Error(::GetLastError()));
+          return;
+        }
+        st->dokan_notifies.fetch_add(1, std::memory_order_relaxed);
+        ++seq;
+      }
+    }));
+  }
+
+  for (const auto &raw_h : {raw_notify_h1, raw_notify_h2}) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start(
+        [st, raw_h, raw_a, raw_b, raw_b_direct, timeout_ms] {
+          if (!st->barrier->ArriveAndWait()) {
+            return;
+          }
+          ReusableFsctlSender sender;
+          int seq = 0;
+          while (!st->stop->is_set()) {
+            const auto &payload = ((seq % 3) == 0)
+                                      ? raw_b_direct
+                                      : (((seq % 3) == 1) ? raw_b : raw_a);
+            const FsctlOutcome out =
+                sender.Send(raw_h->get(), FSCTL_NOTIFY_PATH, payload.data(),
+                            static_cast<ULONG>(payload.size()), timeout_ms);
+            if (out.timed_out) {
+              st->errors.Add("raw FSCTL_NOTIFY_PATH timed out at seq=" +
+                             std::to_string(seq));
+              return;
+            }
+            if (out.status == STATUS_OBJECT_NAME_INVALID) {
+              st->raw_obj_name_invalid.fetch_add(1, std::memory_order_relaxed);
+            } else if (out.status == STATUS_INVALID_PARAMETER) {
+              st->raw_invalid_param.fetch_add(1, std::memory_order_relaxed);
+            } else if (out.status != STATUS_SUCCESS) {
+              st->errors.Add("raw FSCTL_NOTIFY_PATH returned " +
+                             FormatNtStatus(out.status));
+              return;
+            }
+            st->raw_notifies.fetch_add(1, std::memory_order_relaxed);
+            ++seq;
+          }
+        }));
+  }
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([st, sib_h, extra_mut_h, sib_mut_prefix] {
+    if (!st->barrier->ArriveAndWait()) {
+      return;
+    }
+    int seq = 0;
+    while (!st->stop->is_set()) {
+      FILE_BASIC_INFO basic{};
+      basic.FileAttributes =
+          ((seq % 2) == 0) ? FILE_ATTRIBUTE_ARCHIVE : FILE_ATTRIBUTE_NORMAL;
+      HANDLE target = (extra_mut_h != nullptr && (seq % 2) == 1)
+                          ? extra_mut_h->get()
+                          : sib_h->get();
+      if (::SetFileInformationByHandle(target, FileBasicInfo, &basic,
+                                       sizeof(basic)) == FALSE) {
+        st->errors.Add("SetFileInformationByHandle(FileBasicInfo) failed: " +
+                       FormatWin32Error(::GetLastError()));
+        return;
+      }
+      if ((seq % 4) == 0) {
+        const std::wstring tmp = sib_mut_prefix + std::to_wstring(seq % 16);
+        UniqueHandle f(::CreateFileW(
+            tmp.c_str(), GENERIC_WRITE | DELETE, kShareAll, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+            nullptr));
+        if (!f.valid()) {
+          st->errors.Add("sibling CreateFileW failed: " +
+                         FormatWin32Error(::GetLastError()));
+          return;
+        }
+      }
+      st->fs_ops.fetch_add(1, std::memory_order_relaxed);
+      ++seq;
+    }
+  }));
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    ASSERT_TRUE(workers[i].Join(timeout_ms))
+        << "worker " << i << " did not exit promptly";
+  }
+
+  int completed_renames = st->renames.load(std::memory_order_acquire);
+  if (st->errors.empty() && completed_renames > 0 &&
+      (completed_renames % 2) == 0) {
+    const auto res =
+        fstest::core::SetRenameInfo(rename_h->get(), nt_b, nullptr, false);
+    if (res.ok()) {
+      ++completed_renames;
+    } else {
+      st->errors.Add("final odd-parity SetRenameInfo failed: " +
+                     FormatNtStatus(res.status));
+    }
+  }
+  const int obj_invalid =
+      st->raw_obj_name_invalid.load(std::memory_order_relaxed);
+  const int inv_param = st->raw_invalid_param.load(std::memory_order_relaxed);
+  std::printf(
+      "[%s] renames=%d/%d dokan_notify=%d raw_notify=%d fs_ops=%d "
+      "watch_done=%d obj_name_invalid=%d invalid_param=%d\n",
+      spec.label, completed_renames, target_renames,
+      st->dokan_notifies.load(std::memory_order_relaxed),
+      st->raw_notifies.load(std::memory_order_relaxed),
+      st->fs_ops.load(std::memory_order_relaxed),
+      st->watch_completions.load(std::memory_order_relaxed), obj_invalid,
+      inv_param);
+
+  EXPECT_TRUE(st->errors.empty())
+      << "Race failures:\n  " << st->errors.Format();
+  EXPECT_GE(completed_renames, 1);
+  EXPECT_EQ(completed_renames % 2, 1)
+      << "Expected race to finish on renamed directory "
+      << WideToUtf8(spec.name_b);
+  EXPECT_EQ(obj_invalid, 0)
+      << "DokanNotifyReportChange0 returned STATUS_OBJECT_NAME_INVALID";
+  EXPECT_EQ(inv_param, 0)
+      << "DokanNotifyReportChange0 returned STATUS_INVALID_PARAMETER";
+
+  if ((completed_renames % 2) == 1) {
+    for (size_t i = 0; i < watch_handles.size(); ++i) {
+      if (!spec.watches[i].check_sentinel) {
+        continue;
+      }
+      SCOPED_TRACE("watcher=" + std::to_string(i) + " (" +
+                   WideToUtf8(spec.watches[i].rel_dir) +
+                   ", subtree=" + (watch_subtrees[i] ? "true" : "false") + ")");
+      const std::wstring leaf =
+          spec.sentinel_stem + L"_" + std::to_wstring(i) + L".txt";
+      const std::wstring sentinel_full =
+          mount.Path(spec.name_b + spec.sentinel_subpath + L"\\" + leaf);
+      const std::wstring expected_name = spec.watches[i].sentinel_prefix + leaf;
+      EXPECT_NO_FATAL_FAILURE(
+          WaitForSentinelNotify(watch_handles[i]->get(), watch_subtrees[i],
+                                FILE_NOTIFY_CHANGE_FILE_NAME, inst,
+                                sentinel_full, expected_name, timeout_ms));
+    }
+  }
+
+  raw_notify_h2->reset();
+  raw_notify_h1->reset();
+  if (extra_mut_h != nullptr) {
+    extra_mut_h->reset();
+  }
+  sib_h->reset();
+  rename_h->reset();
+  watch_handles.clear();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Targets the uncopied fcb->FileName pointer stored by
+// FsRtlNotifyFullChangeDirectory in DokanNotifyChangeDirectory
+// (sys/directory.c) while DokanRenameFcb and DokanFree(oldFileName.Buffer) in
+// DokanCompleteSetInformation (sys/fileinfo.c) execute without NotifySync
+// alongside concurrent DokanNotify*, raw FSCTL_NOTIFY_PATH, and filesystem
+// metadata notifications.
+TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
+  RenameRaceSpec spec;
+  spec.label = "WatchedDirectoryRenameRacesConcurrentNotify";
+  // Share the short name as a prefix of the long name so a torn longer Length
+  // paired with the shorter buffer passes the initial prefix comparison.
+  spec.name_a = L"watch_a";
+  spec.name_b = L"watch_a_" + std::wstring(180, L'b');
+  spec.watches = {
+      {L"watch_a", /*subtree=*/false, L""},
+      {L"watch_a", /*subtree=*/true, L""},
+  };
+  spec.sentinel_stem = L"after_watch_rename";
+  RunDirectoryRenameNotifyRace(spec);
+}
+
+// Exercises ancestor-directory rename between short and long paths while both
+// ancestor and descendant watchers stay registered and concurrent notifications
+// and descendant attribute mutations run.
+TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
+  RenameRaceSpec spec;
+  spec.label = "AncestorDirectoryRenameRacesConcurrentNotify";
+  spec.name_a = L"anc_a";
+  spec.name_b = L"anc_a_" + std::wstring(180, L'b');
+  spec.extra_dirs = {L"anc_a\\sub"};
+  spec.notify_subpath = L"\\sub";
+  spec.extra_mut_file = L"anc_a\\sub\\leaf_" + std::wstring(36, L'l') + L".txt";
+  spec.watches = {
+      {L"anc_a", /*subtree=*/true, L"sub\\", /*check_sentinel=*/true},
+      // Descendant post-rename delivery is checked separately in
+      // AncestorDirectoryRenameUpdatesDescendantWatchers (GAP-17) so its xfail
+      // does not mask the concurrent race assertions above.
+      {L"anc_a\\sub", /*subtree=*/false, L"", /*check_sentinel=*/false},
+      {L"anc_a\\sub", /*subtree=*/true, L"", /*check_sentinel=*/false},
+  };
+  spec.sentinel_subpath = L"\\sub";
+  spec.sentinel_stem = L"after_anc_rename";
+  RunDirectoryRenameNotifyRace(spec);
+}
+
+// Verifies that open flat and subtree watchers on a descendant directory still
+// receive notifications under the new path after a single rename of an ancestor
+// directory. Kept separate from AncestorDirectoryRenameRacesConcurrentNotify so
+// GAP-17 does not mask the race assertions.
+TEST(NotificationSuite, AncestorDirectoryRenameUpdatesDescendantWatchers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD xfail_wait_ms = std::min<DWORD>(timeout_ms, kXfailNotifyWaitMs);
+  auto fs = ControllableFs::Create(L"NotifyAncDesc");
+  fs->SeedDirectory(L"\\anc_a");
+  fs->SeedDirectory(L"\\anc_a\\sub");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle anc_watch = OpenWatchDir(mount.Path(L"anc_a"));
+  UniqueHandle sub_flat = OpenWatchDir(mount.Path(L"anc_a\\sub"));
+  UniqueHandle sub_tree = OpenWatchDir(mount.Path(L"anc_a\\sub"));
+  ASSERT_TRUE(anc_watch.valid() && sub_flat.valid() && sub_tree.valid())
+      << FormatWin32Error(::GetLastError());
+
+  // Arm all three watchers before the rename so their DirNotifyList entries
+  // register under the original paths.
+  AsyncRequestGuard anc_guard{anc_watch.get(),
+                              std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard flat_guard{sub_flat.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard tree_guard{sub_tree.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(anc_guard.req->valid() && flat_guard.req->valid() &&
+              tree_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(anc_guard.req.get(), anc_watch.get(), /*subtree=*/true,
+                         FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(ArmWatcher(flat_guard.req.get(), sub_flat.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(ArmWatcher(tree_guard.req.get(), sub_tree.get(), /*subtree=*/true,
+                         FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+
+  UniqueHandle rename_h(::CreateFileW(
+      mount.Path(L"anc_a").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(rename_h.valid()) << FormatWin32Error(::GetLastError());
+  const std::wstring renamed = L"anc_renamed";
+  const std::wstring nt_dst =
+      fstest::core::VerbatimToNtPath(mount.Path(renamed));
+  const auto res =
+      fstest::core::SetRenameInfo(rename_h.get(), nt_dst, nullptr, false);
+  ASSERT_TRUE(res.ok()) << "SetRenameInfo failed: "
+                        << FormatNtStatus(res.status);
+  rename_h.reset();
+
+  const std::wstring trigger = mount.Path(renamed + L"\\sub\\after_rename.txt");
+  ASSERT_NE(GetDokanApi().NotifyCreate(mount.dokan_handle(), trigger.c_str(),
+                                       /*IsDirectory=*/FALSE),
+            FALSE);
+
+  auto expect_added = [](HANDLE h, AsyncRequest *req, DWORD wait_ms,
+                         const std::wstring &expected_name, const char *label) {
+    SCOPED_TRACE(label);
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(h, req, wait_ms, &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS)) << FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    ParseNotifyRecords(req->bytes(), bytes, &records);
+    bool matched = false;
+    for (const auto &rec : records) {
+      if (rec.action == FILE_ACTION_ADDED && rec.name == expected_name) {
+        matched = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(matched) << "Missing FILE_ACTION_ADDED for "
+                         << WideToUtf8(expected_name)
+                         << "; got: " << FormatNotifyRecords(records);
+  };
+  expect_added(anc_watch.get(), anc_guard.req.get(), timeout_ms,
+               L"sub\\after_rename.txt", "ancestor subtree watcher");
+  expect_added(sub_flat.get(), flat_guard.req.get(), xfail_wait_ms,
+               L"after_rename.txt", "descendant flat watcher");
+  expect_added(sub_tree.get(), tree_guard.req.get(), xfail_wait_ms,
+               L"after_rename.txt", "descendant subtree watcher");
+
+  tree_guard.CancelAndDrain();
+  flat_guard.CancelAndDrain();
+  anc_guard.CancelAndDrain();
+  sub_tree.reset();
+  sub_flat.reset();
+  anc_watch.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Races tight watcher open/arm/close churn (FsRtlNotifyCleanup in
+// DokanDispatchCleanup, sys/cleanup.c) against concurrent DokanNotify*, raw
+// FSCTL_NOTIFY_PATH, and attribute mutations while verifying a sibling watcher
+// remains functional.
+TEST(NotificationSuite, NotifyReportingRacesWatcherHandleClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int close_iters = std::min(GetTestConfig().iterations, 100);
+  const DWORD wall_cap_ms = std::min<DWORD>(timeout_ms / 2, kRaceWallCapMs);
+
+  auto fs = ControllableFs::Create(L"NotifyCloseWatch");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedDirectory(L"\\sibling");
+  fs->SeedFile(L"\\watch\\attr.txt", {'a'});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle sibling_watch = OpenWatchDir(mount.Path(L"sibling"));
+  ASSERT_TRUE(sibling_watch.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard sibling_guard{
+      sibling_watch.get(), std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(sibling_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(sibling_guard.req.get(), sibling_watch.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+
+  auto attr_h = std::make_shared<UniqueHandle>(
+      ::CreateFileW(mount.Path(L"watch\\attr.txt").c_str(),
+                    FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(attr_h->valid()) << FormatWin32Error(::GetLastError());
+
+  auto raw_notify_h = std::make_shared<UniqueHandle>();
+  ASSERT_TRUE(
+      OpenRawNotifyHandle(mount.mount_point(), raw_notify_h.get(), &error))
+      << error;
+
+  const std::wstring watch_path = mount.Path(L"watch");
+  const std::wstring p_a = mount.Path(L"watch\\close_a.txt");
+  const std::wstring p_b = mount.Path(L"watch\\close_b.txt");
+  const std::wstring p_alt = mount.Path(L"watch\\close_alt.txt");
+  const auto raw_payload = BuildRawNotifyPayload(
+      FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, L"\\watch\\raw_c.txt");
+  const DOKAN_HANDLE inst = mount.dokan_handle();
+
+  constexpr int kChurnWorkers = 2;
+  auto barrier = std::make_shared<SyncBarrier>(kChurnWorkers + 3);
+  auto stop = StopSignal::Create();
+  ASSERT_TRUE(stop->valid());
+  auto remaining_churners = std::make_shared<std::atomic<int>>(kChurnWorkers);
+  auto closed_count = std::make_shared<std::atomic<int>>(0);
+  auto errors = std::make_shared<ThreadSafeErrorLog>();
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(kChurnWorkers + 3);
+  StopSignalGuard stop_guard{stop};
+  BarrierAbortGuard barrier_guard{barrier};
+
+  for (int w = 0; w < kChurnWorkers; ++w) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([barrier, stop, remaining_churners,
+                                      closed_count, errors, watch_path,
+                                      close_iters, wall_cap_ms, timeout_ms, w] {
+      auto finish = MakeScopeExit([&] {
+        if (remaining_churners->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          stop->Trigger();
+        }
+      });
+      if (!barrier->ArriveAndWait()) {
+        return;
+      }
+      const ULONGLONG deadline = ::GetTickCount64() + wall_cap_ms;
+      for (int i = 0; i < close_iters && ::GetTickCount64() < deadline; ++i) {
+        UniqueHandle h = OpenWatchDir(watch_path);
+        if (!h.valid()) {
+          errors->Add("OpenWatchDir failed: " +
+                      FormatWin32Error(::GetLastError()));
+          return;
+        }
+        auto req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+        if (!req->valid()) {
+          errors->Add("AsyncRequest allocation failed");
+          return;
+        }
+        const bool subtree = ((i + w) % 2) != 0;
+        if (!ArmWatcher(req.get(), h.get(), subtree, kRaceFilterAll)) {
+          errors->Add("ArmWatcher failed: " +
+                      FormatWin32Error(::GetLastError()));
+          return;
+        }
+        const bool canceled = (i % 2) == 0;
+        if (canceled) {
+          static_cast<void>(::CancelIoEx(h.get(), &req->ov));
+        }
+        std::string drain_err;
+        if (!CloseWatchAndDrain(&h, &req, timeout_ms,
+                                /*allow_cancelled=*/canceled,
+                                /*allow_unmount_errors=*/false, &drain_err)) {
+          errors->Add(drain_err);
+          return;
+        }
+        closed_count->fetch_add(1, std::memory_order_relaxed);
+      }
+    }));
+  }
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(
+      workers.back().Start([barrier, stop, errors, inst, p_a, p_b, p_alt] {
+        if (!barrier->ArriveAndWait()) {
+          return;
+        }
+        const auto &api = GetDokanApi();
+        int seq = 0;
+        while (!stop->is_set()) {
+          if (!SendDokanNotifyStep(api, inst, p_a, p_b, p_alt, seq)) {
+            errors->Add("DokanNotify* failed: " +
+                        FormatWin32Error(::GetLastError()));
+            return;
+          }
+          ++seq;
+        }
+      }));
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start(
+      [barrier, stop, errors, raw_notify_h, raw_payload, timeout_ms] {
+        if (!barrier->ArriveAndWait()) {
+          return;
+        }
+        ReusableFsctlSender sender;
+        while (!stop->is_set()) {
+          const FsctlOutcome out = sender.Send(
+              raw_notify_h->get(), FSCTL_NOTIFY_PATH, raw_payload.data(),
+              static_cast<ULONG>(raw_payload.size()), timeout_ms);
+          if (out.timed_out || out.status != STATUS_SUCCESS) {
+            errors->Add("raw FSCTL_NOTIFY_PATH failed (timed_out=" +
+                        std::to_string(out.timed_out) +
+                        ", status=" + FormatNtStatus(out.status) + ")");
+            return;
+          }
+        }
+      }));
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([barrier, stop, errors, attr_h] {
+    if (!barrier->ArriveAndWait()) {
+      return;
+    }
+    int seq = 0;
+    while (!stop->is_set()) {
+      FILE_BASIC_INFO basic{};
+      basic.FileAttributes =
+          ((seq % 2) == 0) ? FILE_ATTRIBUTE_ARCHIVE : FILE_ATTRIBUTE_NORMAL;
+      if (::SetFileInformationByHandle(attr_h->get(), FileBasicInfo, &basic,
+                                       sizeof(basic)) == FALSE) {
+        errors->Add("SetFileInformationByHandle failed: " +
+                    FormatWin32Error(::GetLastError()));
+        return;
+      }
+      ++seq;
+    }
+  }));
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    ASSERT_TRUE(workers[i].Join(timeout_ms))
+        << "worker " << i << " did not exit promptly";
+  }
+  EXPECT_TRUE(errors->empty())
+      << "Close-race failures:\n  " << errors->Format();
+  EXPECT_GE(closed_count->load(std::memory_order_relaxed), kChurnWorkers);
+
+  const std::wstring sentinel = mount.Path(L"sibling\\after_close_race.txt");
+  EXPECT_NE(
+      GetDokanApi().NotifyCreate(inst, sentinel.c_str(), /*IsDirectory=*/FALSE),
+      FALSE);
+  DWORD wait_err = ERROR_SUCCESS;
+  DWORD bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(sibling_watch.get(), sibling_guard.req.get(),
+                                  timeout_ms, &wait_err, &bytes));
+  EXPECT_EQ(wait_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << FormatWin32Error(wait_err);
+  std::vector<NotifyRecord> records;
+  ParseNotifyRecords(sibling_guard.req->bytes(), bytes, &records);
+  ASSERT_EQ(records.size(), 1u) << FormatNotifyRecords(records);
+  EXPECT_EQ(records[0].action, static_cast<DWORD>(FILE_ACTION_ADDED));
+  EXPECT_EQ(records[0].name, L"after_close_race.txt");
+
+  sibling_guard.CancelAndDrain();
+  sibling_watch.reset();
+  raw_notify_h->reset();
+  attr_h->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void RunRawNotifyTeardownLoop(const std::shared_ptr<SyncBarrier> &barrier,
+                              const std::shared_ptr<StopSignal> &stop,
+                              const std::shared_ptr<ThreadSafeErrorLog> &errors,
+                              const std::shared_ptr<UniqueHandle> &raw_h,
+                              const std::vector<uint8_t> &raw_payload,
+                              DWORD timeout_ms) {
+  if (!barrier->ArriveAndWait()) {
+    return;
+  }
+  ReusableFsctlSender sender;
+  while (!stop->is_set()) {
+    const FsctlOutcome out =
+        sender.Send(raw_h->get(), FSCTL_NOTIFY_PATH, raw_payload.data(),
+                    static_cast<ULONG>(raw_payload.size()), timeout_ms);
+    if (out.timed_out) {
+      errors->Add("raw FSCTL_NOTIFY_PATH timed out during teardown");
+      return;
+    }
+    if (!IsExpectedUnmountNotifyStatus(out.status)) {
+      errors->Add("raw FSCTL_NOTIFY_PATH unexpected status: " +
+                  FormatNtStatus(out.status));
+      return;
+    }
+  }
+}
+
+void RunWatchChurnTeardownLoop(
+    const std::shared_ptr<SyncBarrier> &barrier,
+    const std::shared_ptr<StopSignal> &stop,
+    const std::shared_ptr<ThreadSafeErrorLog> &errors,
+    const std::wstring &watch_path, DWORD timeout_ms, int seed) {
+  if (!barrier->ArriveAndWait()) {
+    return;
+  }
+  int seq = seed;
+  while (!stop->is_set()) {
+    UniqueHandle h = OpenWatchDir(watch_path);
+    if (!h.valid()) {
+      continue;
+    }
+    auto req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+    if (!req->valid()) {
+      errors->Add("churn AsyncRequest allocation failed");
+      return;
+    }
+    if (!ArmWatcher(req.get(), h.get(), (seq % 2) != 0, kRaceFilterAll)) {
+      continue;
+    }
+    std::string drain_err;
+    if (!CloseWatchAndDrain(&h, &req, timeout_ms, /*allow_cancelled=*/true,
+                            /*allow_unmount_errors=*/true, &drain_err)) {
+      errors->Add(drain_err);
+      return;
+    }
+    ++seq;
+  }
+}
+
+void RunNotifyUnmountRaceRound(int round, DWORD timeout_ms) {
+  SCOPED_TRACE("round=" + std::to_string(round));
+  auto fs = ControllableFs::Create(L"NotifyUnmRace");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedDirectory(L"\\quiet");
+
+  auto raw_h1 = std::make_shared<UniqueHandle>();
+  auto raw_h2 = std::make_shared<UniqueHandle>();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  ASSERT_TRUE(OpenRawNotifyHandle(mount.mount_point(), raw_h1.get(), &error))
+      << error;
+  ASSERT_TRUE(OpenRawNotifyHandle(mount.mount_point(), raw_h2.get(), &error))
+      << error;
+
+  const std::wstring mount_point = mount.mount_point();
+  const std::wstring watch_path = mount.Path(L"watch");
+  const std::wstring quiet_path = mount.Path(L"quiet");
+  // Arm persistent watchers on an untouched sibling directory so their IRPs
+  // remain pending in DirNotifyList until DokanRemoveMountPoint runs
+  // FsRtlNotifyCleanupAll.
+  UniqueHandle quiet_flat = OpenWatchDir(quiet_path);
+  UniqueHandle quiet_tree = OpenWatchDir(quiet_path);
+  ASSERT_TRUE(quiet_flat.valid() && quiet_tree.valid())
+      << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard flat_guard{quiet_flat.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard tree_guard{quiet_tree.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(flat_guard.req->valid() && tree_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(flat_guard.req.get(), quiet_flat.get(),
+                         /*subtree=*/false, kRaceFilterAll))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(ArmWatcher(tree_guard.req.get(), quiet_tree.get(),
+                         /*subtree=*/true, kRaceFilterAll))
+      << FormatWin32Error(::GetLastError());
+
+  const std::wstring p_a = mount.Path(L"watch\\u_a.txt");
+  const std::wstring p_b = mount.Path(L"watch\\u_b.txt");
+  const std::wstring p_alt = mount.Path(L"watch\\u_alt.txt");
+  const auto raw_payload = BuildRawNotifyPayload(
+      FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, L"\\watch\\u_raw.txt");
+  const DOKAN_HANDLE inst = mount.dokan_handle();
+
+  auto barrier = std::make_shared<SyncBarrier>(7);
+  auto unmount_stop = StopSignal::Create();
+  auto close_stop = StopSignal::Create();
+  ASSERT_TRUE(unmount_stop->valid() && close_stop->valid());
+  auto errors = std::make_shared<ThreadSafeErrorLog>();
+
+  // Declare worker pools after mount/raw handles and guards after pools so
+  // early ASSERT unwinds stop and join all callers before releasing handles.
+  std::vector<ScopedWorker> raw_workers;
+  std::vector<ScopedWorker> unmount_workers;
+  StopSignalGuard close_guard{close_stop};
+  StopSignalGuard unmount_guard{unmount_stop};
+  BarrierAbortGuard barrier_guard{barrier};
+
+  for (const auto &raw_h : {raw_h1, raw_h2}) {
+    raw_workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(raw_workers.back().Start(
+        [barrier, close_stop, errors, raw_h, raw_payload, timeout_ms] {
+          RunRawNotifyTeardownLoop(barrier, close_stop, errors, raw_h,
+                                   raw_payload, timeout_ms);
+        }));
+  }
+
+  for (int w = 0; w < 2; ++w) {
+    unmount_workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(unmount_workers.back().Start(
+        [barrier, unmount_stop, inst, p_a, p_b, p_alt, w] {
+          if (!barrier->ArriveAndWait()) {
+            return;
+          }
+          const auto &api = GetDokanApi();
+          int seq = w;
+          while (!unmount_stop->is_set()) {
+            static_cast<void>(
+                SendDokanNotifyStep(api, inst, p_a, p_b, p_alt, seq++));
+          }
+        }));
+  }
+
+  for (int w = 0; w < 2; ++w) {
+    unmount_workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(unmount_workers.back().Start(
+        [barrier, unmount_stop, errors, watch_path, timeout_ms, w] {
+          RunWatchChurnTeardownLoop(barrier, unmount_stop, errors, watch_path,
+                                    timeout_ms, w);
+        }));
+  }
+
+  ASSERT_TRUE(barrier->ArriveAndWait());
+  const DWORD stagger_ms = static_cast<DWORD>((round % 5) * 3);
+  if (stagger_ms > 0) {
+    WaitBoundedMs(stagger_ms);
+  }
+  ASSERT_EQ(::WaitForSingleObject(flat_guard.req->event.get(), 0), WAIT_TIMEOUT)
+      << "quiet flat watcher completed before DokanRemoveMountPoint";
+  ASSERT_EQ(::WaitForSingleObject(tree_guard.req->event.get(), 0), WAIT_TIMEOUT)
+      << "quiet tree watcher completed before DokanRemoveMountPoint";
+  EXPECT_NE(GetDokanApi().RemoveMountPoint(mount_point.c_str()), FALSE);
+  ASSERT_TRUE(mount.UnmountKeepHandle(timeout_ms, &error)) << error;
+
+  const DWORD flat_rc =
+      ::WaitForSingleObject(flat_guard.req->event.get(), timeout_ms);
+  const DWORD tree_rc =
+      ::WaitForSingleObject(tree_guard.req->event.get(), timeout_ms);
+  EXPECT_EQ(flat_rc, WAIT_OBJECT_0)
+      << "quiet flat watcher stayed pending after DokanRemoveMountPoint";
+  EXPECT_EQ(tree_rc, WAIT_OBJECT_0)
+      << "quiet tree watcher stayed pending after DokanRemoveMountPoint";
+  std::string teardown_err;
+  if (flat_rc == WAIT_OBJECT_0) {
+    EXPECT_TRUE(ValidateQuietTeardownWatch(flat_guard.req.get(), &teardown_err))
+        << teardown_err;
+  }
+  if (tree_rc == WAIT_OBJECT_0) {
+    teardown_err.clear();
+    EXPECT_TRUE(ValidateQuietTeardownWatch(tree_guard.req.get(), &teardown_err))
+        << teardown_err;
+  }
+
+  // Stop DokanNotify* callers before Unmount() invokes DokanCloseHandle, while
+  // keeping raw FSCTL_NOTIFY_PATH callers active across DokanCloseHandle.
+  unmount_stop->Trigger();
+  for (size_t i = 0; i < unmount_workers.size(); ++i) {
+    ASSERT_TRUE(unmount_workers[i].Join(timeout_ms))
+        << "unmount_worker " << i << " did not exit promptly";
+  }
+  flat_guard.CancelAndDrain();
+  tree_guard.CancelAndDrain();
+  quiet_tree.reset();
+  quiet_flat.reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  close_stop->Trigger();
+  for (size_t i = 0; i < raw_workers.size(); ++i) {
+    ASSERT_TRUE(raw_workers[i].Join(timeout_ms))
+        << "raw_worker " << i << " did not exit promptly";
+  }
+  raw_h2->reset();
+  raw_h1->reset();
+
+  EXPECT_TRUE(errors->empty())
+      << "Unmount-race failures:\n  " << errors->Format();
+  EXPECT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+}
+
+// Races concurrent DokanNotify*, raw FSCTL_NOTIFY_PATH, and watcher handle
+// close churn against DokanRemoveMountPoint (FsRtlNotifyCleanupAll in
+// DokanCleanupAllChangeNotificationWaiters via DokanEventRelease,
+// sys/notification.c), keeping raw FSCTL_NOTIFY_PATH active across
+// DokanCloseHandle.
+TEST(NotificationSuite, NotifyReportingAndWatcherCloseRaceUnmount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int rounds = std::min(GetTestConfig().churn_rounds, 6);
+  for (int round = 0; round < rounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(RunNotifyUnmountRaceRound(round, timeout_ms));
+  }
+}
+
+int RunNotifyCloseRaceHelper(const std::vector<std::wstring> &args) {
+  ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+                 SEM_NOOPENFILEERRORBOX);
+  std::wstring dll_path;
+  std::wstring mount_point;
+  std::wstring rounds_str;
+  if (!GetHelperArgValue(args, L"mount-point", &mount_point)) {
+    return 10;
+  }
+  GetHelperArgValue(args, L"dokan-dll", &dll_path);
+  int rounds = 5;
+  if (GetHelperArgValue(args, L"rounds", &rounds_str)) {
+    unsigned long parsed = 0;
+    if (::swscanf_s(rounds_str.c_str(), L"%lu", &parsed) == 1 && parsed >= 1 &&
+        parsed <= 50) {
+      rounds = static_cast<int>(parsed);
+    }
+  }
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, 15000);
+
+  DokanRuntime runtime;
+  std::string error;
+  if (!runtime.Initialize(dll_path, &error)) {
+    std::fprintf(stderr, "[notify-close-race] %s\n", error.c_str());
+    return 11;
+  }
+  SetDokanApi(&runtime.api());
+  auto clear_api = MakeScopeExit([] { SetDokanApi(nullptr); });
+  const DokanApi api = runtime.api();
+
+  struct RawInstanceCtx {
+    std::shared_ptr<ControllableFs> fs;
+    std::wstring mount_point;
+    DOKAN_OPTIONS options{};
+    DOKAN_OPERATIONS operations{};
+  };
+
+  const std::wstring watch_path = fstest::core::JoinPath(mount_point, L"watch");
+  const std::wstring quiet_path = fstest::core::JoinPath(mount_point, L"quiet");
+  const auto raw_payload = BuildRawNotifyPayload(
+      FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, L"\\watch\\c_raw.txt");
+
+  for (int r = 0; r < rounds; ++r) {
+    auto ctx = std::make_unique<RawInstanceCtx>();
+    ctx->fs = ControllableFs::Create(L"NotifyCloseHlp");
+    ctx->fs->SeedDirectory(L"\\watch");
+    ctx->fs->SeedDirectory(L"\\quiet");
+    ctx->mount_point = mount_point;
+    ctx->operations = ctx->fs->BuildOperations();
+    ctx->options.Version = DOKAN_VERSION;
+    ctx->options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&ctx->fs));
+    ctx->options.MountPoint = ctx->mount_point.c_str();
+    ctx->options.AllocationUnitSize = 4096;
+    ctx->options.SectorSize = 512;
+
+    DOKAN_HANDLE inst = nullptr;
+    const int rc = api.CreateFileSystem(&ctx->options, &ctx->operations, &inst);
+    if (rc != DOKAN_SUCCESS || inst == nullptr) {
+      std::fprintf(stderr, "[notify-close-race] round %d mount failed: %d\n", r,
+                   rc);
+      return 12;
+    }
+
+    auto raw_h1 = std::make_shared<UniqueHandle>();
+    auto raw_h2 = std::make_shared<UniqueHandle>();
+    auto flat_req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+    auto tree_req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+    UniqueHandle quiet_flat;
+    UniqueHandle quiet_tree;
+    auto watch_cleanup = MakeScopeExit([&] {
+      std::string ignored;
+      static_cast<void>(CloseWatchAndDrain(&quiet_tree, &tree_req, timeout_ms,
+                                           /*allow_cancelled=*/true,
+                                           /*allow_unmount_errors=*/true,
+                                           &ignored));
+      static_cast<void>(CloseWatchAndDrain(&quiet_flat, &flat_req, timeout_ms,
+                                           /*allow_cancelled=*/true,
+                                           /*allow_unmount_errors=*/true,
+                                           &ignored));
+    });
+    bool inst_closed = false;
+    auto inst_cleanup = MakeScopeExit([&] {
+      if (!inst_closed && inst != nullptr) {
+        api.CloseHandle(inst);
+      }
+    });
+
+    std::string ready_err;
+    if (!ctx->fs->WaitForMounted(timeout_ms) ||
+        !WaitForDispatchReady(ctx->fs, mount_point, timeout_ms, &ready_err)) {
+      if (!ready_err.empty()) {
+        std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
+                     ready_err.c_str());
+      }
+      return 13;
+    }
+    std::string open_err;
+    if (!OpenRawNotifyHandle(mount_point, raw_h1.get(), &open_err) ||
+        !OpenRawNotifyHandle(mount_point, raw_h2.get(), &open_err)) {
+      std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
+                   open_err.c_str());
+      return 14;
+    }
+
+    quiet_flat = OpenWatchDir(quiet_path);
+    quiet_tree = OpenWatchDir(quiet_path);
+    if (!quiet_flat.valid() || !quiet_tree.valid() || !flat_req->valid() ||
+        !tree_req->valid() ||
+        !ArmWatcher(flat_req.get(), quiet_flat.get(), /*subtree=*/false,
+                    kRaceFilterAll) ||
+        !ArmWatcher(tree_req.get(), quiet_tree.get(), /*subtree=*/true,
+                    kRaceFilterAll)) {
+      return 14;
+    }
+
+    auto barrier = std::make_shared<SyncBarrier>(5);
+    auto stop = StopSignal::Create();
+    if (!stop->valid()) {
+      return 14;
+    }
+    auto errors = std::make_shared<ThreadSafeErrorLog>();
+
+    std::vector<ScopedWorker> workers;
+    workers.reserve(4);
+    StopSignalGuard stop_guard{stop};
+    BarrierAbortGuard barrier_guard{barrier};
+
+    for (const auto &raw_h : {raw_h1, raw_h2}) {
+      workers.emplace_back(timeout_ms);
+      if (!workers.back().Start(
+              [barrier, stop, errors, raw_h, raw_payload, timeout_ms] {
+                RunRawNotifyTeardownLoop(barrier, stop, errors, raw_h,
+                                         raw_payload, timeout_ms);
+              })) {
+        return 15;
+      }
+    }
+    for (int w = 0; w < 2; ++w) {
+      workers.emplace_back(timeout_ms);
+      if (!workers.back().Start(
+              [barrier, stop, errors, watch_path, timeout_ms, w] {
+                RunWatchChurnTeardownLoop(barrier, stop, errors, watch_path,
+                                          timeout_ms, w);
+              })) {
+        return 15;
+      }
+    }
+
+    if (!barrier->ArriveAndWait()) {
+      return 15;
+    }
+    const DWORD stagger_ms = static_cast<DWORD>((r % 4) * 2);
+    if (stagger_ms > 0) {
+      WaitBoundedMs(stagger_ms);
+    }
+    if (::WaitForSingleObject(flat_req->event.get(), 0) != WAIT_TIMEOUT ||
+        ::WaitForSingleObject(tree_req->event.get(), 0) != WAIT_TIMEOUT) {
+      std::fprintf(stderr,
+                   "[notify-close-race] round %d: quiet watcher completed "
+                   "before DokanCloseHandle\n",
+                   r);
+      return 19;
+    }
+    inst_closed = true;
+    api.CloseHandle(inst);
+
+    if (::WaitForSingleObject(flat_req->event.get(), timeout_ms) !=
+            WAIT_OBJECT_0 ||
+        ::WaitForSingleObject(tree_req->event.get(), timeout_ms) !=
+            WAIT_OBJECT_0) {
+      std::fprintf(stderr,
+                   "[notify-close-race] round %d: quiet watcher stayed pending "
+                   "after DokanCloseHandle\n",
+                   r);
+      return 20;
+    }
+    std::string teardown_err;
+    if (!ValidateQuietTeardownWatch(flat_req.get(), &teardown_err) ||
+        !ValidateQuietTeardownWatch(tree_req.get(), &teardown_err)) {
+      std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
+                   teardown_err.c_str());
+      return 21;
+    }
+
+    stop->Trigger();
+    for (auto &w : workers) {
+      if (!w.Join(timeout_ms)) {
+        std::_Exit(16);
+      }
+    }
+    watch_cleanup.dismiss();
+    std::string drain_err;
+    if (!CloseWatchAndDrain(&quiet_tree, &tree_req, timeout_ms,
+                            /*allow_cancelled=*/true,
+                            /*allow_unmount_errors=*/true, &drain_err) ||
+        !CloseWatchAndDrain(&quiet_flat, &flat_req, timeout_ms,
+                            /*allow_cancelled=*/true,
+                            /*allow_unmount_errors=*/true, &drain_err)) {
+      std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
+                   drain_err.c_str());
+      return 17;
+    }
+    raw_h2->reset();
+    raw_h1->reset();
+    if (!errors->empty()) {
+      std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
+                   errors->Format().c_str());
+      return 22;
+    }
+    if (!WaitUntilMountAbsent(mount_point, timeout_ms)) {
+      return 18;
+    }
+  }
+
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterNotifyCloseRace(
+    kNotifyCloseHelperMode, &RunNotifyCloseRaceHelper);
+
+// Races independently opened raw FSCTL_NOTIFY_PATH handles and watcher
+// open/arm/close churn directly against DokanCloseHandle on a live mount
+// (without a prior DokanRemoveMountPoint), verifying quiet persistent watchers
+// wake with teardown status. Isolated in a child helper so child_wait_ms bounds
+// DokanCloseHandle's wait. DokanNotify* is not invoked concurrently with
+// DokanCloseHandle because DokanCloseHandle closes NotifyHandle and frees
+// DOKAN_INSTANCE in dokan/dokan.c without synchronizing with DokanNotify*.
+TEST(NotificationSuite, NotifyPathRacesDokanCloseHandle) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int rounds = std::min(GetTestConfig().churn_rounds, 6);
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  ChildHelperProcess child;
+  const std::vector<std::wstring> args = {
+      L"--dokan-dll=" + GetDokanApi().loaded_path,
+      L"--mount-point=" + slot.mount_point(),
+      L"--rounds=" + std::to_wstring(rounds),
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  ASSERT_TRUE(child.Launch(kNotifyCloseHelperMode, args, &error)) << error;
+
+  const DWORD child_wait_ms = std::max<DWORD>(timeout_ms * 4, 60000);
+  DWORD exit_code = 0;
+  const bool exited = child.Wait(child_wait_ms, &exit_code);
+  if (!exited) {
+    child.Terminate(0xBADu, 5000);
+  }
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  if (absent) {
+    slot_guard.Disarm();
+  }
+  ASSERT_TRUE(exited) << "notify-close-race helper timed out after "
+                      << child_wait_ms << " ms";
+  EXPECT_EQ(exit_code, 0u) << "notify-close-race helper exited with "
+                           << FormatNtStatus(static_cast<NTSTATUS>(exit_code));
+  EXPECT_TRUE(absent) << "Mount remained active after notify-close-race exit";
 }
 
 }  // namespace

@@ -49,6 +49,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-14](#gap-14-dokannotify-returns-true-after-unmount-completes) | DokanNotify* Returns TRUE After Unmount Completes | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-16](#gap-16-fsctl_notify_path-accepts-empty-odd-length-and-relative-paths) | FSCTL_NOTIFY_PATH Accepts Empty, Odd-Length, and Relative Paths | Unfiled | Medium |
+| [GAP-17](#gap-17-ancestor-directory-rename-leaves-descendant-watcher-paths-stale) | Ancestor Directory Rename Leaves Descendant Watcher Paths Stale | Unfiled | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -382,5 +383,33 @@ fails with exit `3` (`XPASS`) if behavior changes.
 **Covered Tests:**
 
 - `NotificationSuite.RawFsctlNotifyPathRejectsInvalidPathEncoding` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-17: Ancestor Directory Rename Leaves Descendant Watcher Paths Stale
+
+**Tracking Issue:** Unfiled
+
+`DokanCompleteSetInformation` (`sys/fileinfo.c:969-986`) calls `DokanRenameFcb`
+(`sys/util/fcb.c:546-605`), which replaces `FileName` only on the renamed
+directory FCB and does not update open descendant FCBs. After renaming an
+ancestor directory (`anc_a` to `anc_renamed`), the ancestor subtree watcher
+(`anc_a`) still receives post-rename notifications while both open descendant
+watchers (`anc_a\sub`, flat and subtree) time out waiting for notifications
+under the new path. (On NTFS, renaming a directory with open descendant handles
+fails with `ERROR_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
+`RenameMoveTest.RenameDirectoryWithOpenDescendantFails` in `tests/fstest/`. If
+ancestor rename starts returning `STATUS_ACCESS_DENIED`, both this test and
+`AncestorDirectoryRenameRacesConcurrentNotify` stop at `SetRenameInfo` rather
+than reaching the sentinel wait.) Executes live and fails with exit `3`
+(`XPASS`) if descendant watchers start receiving post-rename notifications.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.AncestorDirectoryRenameUpdatesDescendantWatchers` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

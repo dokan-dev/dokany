@@ -22,9 +22,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/mount_allocator.h"
 
 #include "harness/dokan_loader.h"
+#include "fstest/core/handle.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 
+#include <algorithm>
 #include <cwctype>
 #include <utility>
 
@@ -235,6 +237,30 @@ bool FindActiveMountPoint(const std::wstring &mount_point,
   }
   api.ReleaseMountPointList(list);
   return found;
+}
+
+bool WaitUntilMountAbsent(const std::wstring &mount_point, DWORD timeout_ms) {
+  fstest::core::UniqueHandle wait_ev(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    std::string enum_err;
+    if (!FindActiveMountPoint(mount_point, nullptr, &enum_err) &&
+        enum_err.empty()) {
+      return true;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      return false;
+    }
+    const DWORD step =
+        static_cast<DWORD>(std::min<ULONGLONG>(25, deadline - now));
+    if (wait_ev.valid()) {
+      ::WaitForSingleObject(wait_ev.get(), step);
+    } else {
+      ::Sleep(step);
+    }
+  }
 }
 
 }  // namespace dokan_driver_test
