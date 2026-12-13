@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-44`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-47`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -94,6 +94,9 @@ under `baselines/`.
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
 | [GAP-43](#gap-43-undefined-dispositionex-and-renameex-flag-bits-not-rejected) | Undefined DispositionEx and RenameEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
 | [GAP-44](#gap-44-mixed-case-subtree-rename-skips-dirty-unmapped-descendant-flush) | Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush | `memfs`, `mirror` | Semantic Bug |
+| [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
+| [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
+| [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -167,6 +170,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeName` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
+  (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
   (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesSubtreeRenameInChildDir` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryMovedAcrossParents`
@@ -528,9 +533,14 @@ Per [MS-FSA 2.1.5.6 (Directory Query)][ms-fsa-events],
 regular-file handles with `STATUS_INVALID_PARAMETER`, populate real 64-bit and
 128-bit `FileId` values across directory ID info classes, match `?`, `DOS_QM`
 (`'>'`), and `DOS_DOT` (`'"'`) wildcards per NTFS rules without reading past
-the string terminator, honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) without
-advancing the scan cursor when `SL_NO_CURSOR_UPDATE` (`0x10`) is set, and
-evaluate a new `FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`).
+the string terminator, honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) with
+`SL_NO_CURSOR_UPDATE` (`0x10`) by reading from the start (or matching a
+transient `FileName`) without updating the scan cursor, evaluate a new
+`FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`), return
+`STATUS_NO_MORE_FILES` (not `STATUS_NO_SUCH_FILE`) on subsequent or restarted
+empty queries, fill every remaining byte (including an odd trailing byte) on
+`STATUS_BUFFER_OVERFLOW`, and reject literal `.` and `..` search patterns with
+`STATUS_OBJECT_NAME_INVALID`.
 
 **Observed Dokan Behavior:**
 `dokan/directory.c` (`DokanWriteDirectoryEntry`) and
@@ -539,17 +549,40 @@ evaluate a new `FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`).
 `FileIdBothDirectoryInformation`) populate 64-bit `FileId` and 128-bit
 `FILE_ID_128` values across both `memfs` and `mirror`. However,
 `DokanQueryDirectory` and `DokanCompleteDirectoryControl`
-(`sys/directory.c:118-149, 299`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
+(`sys/directory.c:118-149, 172-179, 299`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
 alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`) (unconditionally advancing
-`ccb->Context`) and ignore a new `QueryDirectory.FileName` pattern whenever
-`initial == FALSE`, including when `SL_RESTART_SCAN` is set (replaying the
-prior scan instead of evaluating the new pattern, tracked in #1158).
+`ccb->Context`), ignore a new `QueryDirectory.FileName` pattern whenever
+`initial == FALSE` including with `SL_RESTART_SCAN` (replaying the prior scan
+instead of evaluating the new pattern, tracked in #1158), and copy literal `.`
+and `..` patterns into `ccb->SearchPattern` without rejecting them (matched by
+`AddMissingCurrentAndParentFolder` at `dokan/directory.c:356-359` and
+`FilterDirectoryList` at `dokan/directory.c:443` via `DokanIsNameInExpression`
+at `dokan/directory.c:832`). In `dokan/directory.c`, `MatchFiles` returns
+`STATUS_NO_SUCH_FILE` whenever `entryCount == 0` and `startIndex == 0`
+(`dokan/directory.c:328-330`) instead of `STATUS_NO_MORE_FILES` on non-initial
+or restarted empty queries, and masks `avail` down to an even `sizeof(WCHAR)`
+multiple on `STATUS_BUFFER_OVERFLOW` (`dokan/directory.c:280-289`) instead of
+filling the final odd byte.
 
 **Covered Tests:**
 
-- `DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate`
+<!-- markdownlint-disable MD013 -->
+
+- `DirEnumTest.NtQueryDirectoryBufferOverflowOddLengthFillsAllBytes`
+  (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryFileExNoCursorUpdateKeepsCursor`
+  (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryFileExNoCursorUpdateWithTransientPattern`
+  (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryLiteralDotAndDotDotFailInvalid`
   (`memfs`, `mirror`)
 - `DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern` (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryRestartScanWithUnmatchedPatternReturnsNoMoreFiles`
+  (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectorySubsequentEmptyQueryReturnsNoMoreFiles`
+  (`memfs`, `mirror`)
+
+<!-- markdownlint-enable MD013 -->
 
 ### GAP-13: File Info Queries, Change Notify, and Mount Manager
 
@@ -568,7 +601,11 @@ canonical on-disk casing, `FileStandardLinkInformation.DeletePending` reflects
 active delete disposition across handles, file-size growth emits
 `FILE_NOTIFY_CHANGE_SIZE`, `ReadDirectoryChangesExW` delivers extended records,
 and volume-registered mounts resolve DOS and volume-GUID paths (including on
-alternate data stream handles).
+alternate data stream handles). In addition, no-op size sets emit no
+`FILE_NOTIFY_CHANGE_SIZE`, `FileEndOfFileInformation` changes also emit
+`FILE_NOTIFY_CHANGE_LAST_WRITE`, same-directory renames on case-insensitive
+volumes emit `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` regardless of parent-path
+casing, and alternate-stream growth emits `FILE_NOTIFY_CHANGE_STREAM_SIZE`.
 
 **Observed Dokan Behavior:**
 `DokanCompleteQueryInformation` (`sys/fileinfo.c:221-257`) runs `RtlZeroMemory`
@@ -585,11 +622,21 @@ its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 `DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:314`) hardcodes
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
-delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
+delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:68`) initializes
 `AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
-(`sys/write.c:330-341`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
-growth unless a host minifilter first updates `FileSize` via
-`FileStandardInformation` (`sys/fileinfo.c:311`),
+(`sys/write.c:330-347`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
+`FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChange0` at
+`sys/dokan.c:536-537`) on sub-4 KiB file and alternate-stream growth unless a
+host minifilter first updates `FileSize` via `FileStandardInformation`
+(`sys/fileinfo.c:258-276`), `DokanCompleteSetInformation`
+(`sys/fileinfo.c:982-985, 993-996`) unconditionally emits
+`FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
+`FileEndOfFileInformation` even when the size is unchanged and omits
+`FILE_NOTIFY_CHANGE_LAST_WRITE` when `FileEndOfFileInformation` changes EOF,
+`IsInSameDirectory` (`sys/fileinfo.c:875-890`) compares parent directory
+prefixes case-sensitively so same-directory renames whose destination path
+differs only in parent casing emit `FILE_ACTION_REMOVED` / `FILE_ACTION_ADDED`
+instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`,
 `DokanCompleteSetInformation` (`sys/fileinfo.c:986-992`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
@@ -636,17 +683,24 @@ alternate data streams (passing on `mirror_mntmgr` and
   (`memfs`, `mirror` without `mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesExFullInfo` (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
   (`memfs`, `mirror` without `mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
+  (`memfs`, `mirror` without `mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesSetEndOfFileEmitsLastWrite`
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSizeFilter`
   (`memfs`, `mirror`, `allow_xpass`)
 - `InfoQueriesTest.ReadDirectoryChangesStreamRename` (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster`
+  (`memfs`, `mirror`, `allow_xpass`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch`
   (`memfs`, `mirror`)
 - `StreamsTest.StreamGetFinalPathNameDos` (`mirror` without `/o`)
@@ -1007,17 +1061,21 @@ Per [`FILE_ID_DESCRIPTOR`][win32-fileid-desc],
 [MS-FSA 2.1.5.10 (`FSCTL_CREATE_OR_GET_OBJECT_ID` /
 `FSCTL_GET_OBJECT_ID`)][ms-fsa-events], NTFS supports opening files by 64-bit
 File ID or 128-bit GUID Object ID via `FILE_OPEN_BY_FILE_ID` / `OpenFileById`
-and managing per-file GUID Object IDs via Object ID FSCTLs.
+and managing per-file GUID Object IDs via Object ID FSCTLs (reporting
+`SupportsObjects = TRUE` in `FileFsVolumeInformation` when supported).
 
 **Observed Dokan Behavior:**
 `DokanDispatchCreate` (`sys/create.c`) treats `fileObject->FileName` strictly
 as a Unicode path string and never checks `FILE_OPEN_BY_FILE_ID`, while
 `DokanVolumeUserFsRequest` (`sys/fscontrol.c`) returns
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) for all Object ID
-FSCTLs.
+FSCTLs, and both `DokanFsVolumeInformation` (`dokan/volume.c:174`) and
+`DokanDispatchQueryVolumeInformation` (`sys/volume.c:76`) hardcode
+`FileFsVolumeInformation.SupportsObjects` to `FALSE`.
 
 **Covered Tests:**
 
+- `InfoQueriesTest.FileFsVolumeInfoSupportsObjects` (`memfs`, `mirror`)
 - `InfoQueriesTest.ObjectIdCreateGetAndOpenByObjectId` (`memfs`, `mirror`)
 - `InfoQueriesTest.OpenFileByIdAndNtOpenByFileId` (`memfs`, `mirror`)
 
@@ -1082,10 +1140,11 @@ Per [MS-FSCC 2.5.5 (`FileFsLabelInformation`)][ms-fscc-fsinfo] and
 [MS-FSCC 2.5.9 (`FileFsVolumeInformation`)][ms-fscc-fsinfo] (verified against
 NTFS on Windows 11 build 26200):
 
-- `NtSetVolumeInformationFile(FileFsLabelInformation)` returns
-  `STATUS_INVALID_VOLUME_LABEL` (`0xC0000086`) for odd (non-`WCHAR`-aligned)
-  `VolumeLabelLength` values and accepts embedded NUL code units within the
-  counted UTF-16LE label.
+- `NtSetVolumeInformationFile(FileFsLabelInformation)` rejects non-volume
+  (regular-file and directory) handles with `STATUS_ACCESS_DENIED`
+  (`0xC0000022`), returns `STATUS_INVALID_VOLUME_LABEL` (`0xC0000086`) for odd
+  (non-`WCHAR`-aligned) `VolumeLabelLength` values, and accepts embedded NUL
+  code units within the counted UTF-16LE label.
 - When `NtQueryVolumeInformationFile(FileFsVolumeInformation)` receives a
   buffer of at least `sizeof(FILE_FS_VOLUME_INFORMATION)` (24 bytes) that is
   smaller than the full label, it returns `STATUS_BUFFER_OVERFLOW`, reports the
@@ -1094,11 +1153,13 @@ NTFS on Windows 11 build 26200):
   `IoStatus.Information` to the supplied buffer length.
 
 **Observed Dokan Behavior:**
-- `DokanDispatchSetVolumeInformation` (`sys/volume.c:352-365`) returns
-  `STATUS_INVALID_PARAMETER` instead of `STATUS_INVALID_VOLUME_LABEL` for odd
-  `VolumeLabelLength`, and rejects embedded NUL code units with
-  `STATUS_INVALID_VOLUME_LABEL` (storing `Dcb->VolumeLabel` as a
-  NUL-terminated string).
+- `DokanDispatchSetVolumeInformation` (`sys/volume.c:325-391`) never checks
+  that the target `FILE_OBJECT` represents an open volume handle (accepting
+  regular-file and directory handles), returns `STATUS_INVALID_PARAMETER`
+  instead of `STATUS_INVALID_VOLUME_LABEL` for odd `VolumeLabelLength`
+  (`sys/volume.c:352-355`), and rejects embedded NUL code units with
+  `STATUS_INVALID_VOLUME_LABEL` (`sys/volume.c:360-365`, storing
+  `Dcb->VolumeLabel` as a NUL-terminated string).
 - On truncated `FileFsVolumeInformation` queries, before `Dcb->VolumeLabel` is
   set, `DokanFsVolumeInformation` (`dokan/volume.c:178-190`) silently truncates
   the volume label, sets `VolumeLabelLength` to the truncated byte count, and
@@ -1111,6 +1172,7 @@ NTFS on Windows 11 build 26200):
 
 **Covered Tests:**
 
+- `InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
 
@@ -1497,6 +1559,81 @@ under `GAP-03`).
 
 - `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection`
   (`memfs`, `mirror` without `mirror_unc`)
+
+### GAP-45: Synchronous Append Writes Corrupt `CurrentByteOffset`
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.4 (Write)][ms-fsa-events] (verified against NTFS on Windows
+10 build 19045 and Windows 11 build 26200), a synchronous non-paging write
+targeting `FILE_WRITE_TO_END_OF_FILE` (`-1`)—including on a
+`FILE_APPEND_DATA`-only handle, a synchronous Win32 `WriteFile` with
+`OVERLAPPED` offset `-1`, or `NtWriteFile` with `ByteOffset = -1`—advances
+`FileObject->CurrentByteOffset` to `old_eof + bytes_written` so subsequent
+pointer-relative writes append at the new EOF.
+
+**Observed Dokan Behavior:**
+`DokanDispatchWrite` (`sys/write.c:91-95, 168-174`) copies the raw sentinel
+`ByteOffset = -1` into `eventContext->Operation.Write.ByteOffset` alongside
+`DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile`
+(`dokan/dokan.h:852-858`) passes `Offset` by value with no out-parameter for
+the resolved end offset, so `dokan/write.c:131-133` sets
+`Operation.Write.CurrentByteOffset` to `ByteOffset + writtenLength`
+(`-1 + writtenLength`), and `DokanCompleteWrite` (`sys/write.c:355-360`) stores
+that value directly in `fileObject->CurrentByteOffset` (also leaving
+`AdvancedFCBHeader.FileSize` stale in `sys/write.c:330-347`).
+
+**Covered Tests:**
+
+- `DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof` (`memfs`, `mirror`)
+
+### GAP-46: `memfs` Does Not Trim Excess Preallocation on Close
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.15.1 (`FileAllocationInformation`) and 2.1.5.5
+(Cleanup)][ms-fsa-events] (verified against NTFS on Windows 10 build 19045 and
+Windows 11 build 26200), closing the final open handle to a file with excess
+preallocation trims `AllocationSize` back to the cluster-aligned `EndOfFile`.
+
+**Observed Dokan Behavior:**
+`file_stream::set_allocation_size` (`samples/dokan_memfs/filenode.cpp:392-403`)
+stores the aligned preallocation size in `allocation_size`, and neither
+`fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp:551`) nor
+`release_and_update_delete_state_locked`
+(`samples/dokan_memfs/filenodes.cpp:205`) truncates unused preallocation back
+to aligned data length when the last handle closes. `mirror` passes by closing
+the backing NTFS handle during cleanup.
+
+**Covered Tests:**
+
+- `DataIoTest.FileAllocationInfoExcessPreallocationTrimmedOnClose` (`memfs`)
+
+### GAP-47: `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime`
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSCC 2.5.9 (`FileFsVolumeInformation`)][ms-fscc-fsinfo] (verified
+against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
+`FileFsVolumeInformation.VolumeCreationTime` reports a non-zero creation
+timestamp for the mounted volume.
+
+**Observed Dokan Behavior:**
+Both `DokanFsVolumeInformation` (`dokan/volume.c:172`) and
+`DokanDispatchQueryVolumeInformation` (`sys/volume.c:70`) unconditionally
+assign `VolumeCreationTime.QuadPart = 0`, and `DOKAN_OPERATIONS` provides no
+field to report a volume creation time.
+
+**Covered Tests:**
+
+- `InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime`
+  (`memfs`, `mirror`)
 
 <!-- markdownlint-disable MD013 -->
 

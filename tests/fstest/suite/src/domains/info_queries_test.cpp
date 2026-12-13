@@ -1192,10 +1192,12 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
   auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
   ASSERT_WIN32_OK(dir_h);
 
+  wchar_t win32_label[MAX_PATH + 1]{};
   DWORD win32_serial = 0;
-  ASSERT_WIN32_TRUE(::GetVolumeInformationByHandleW(dir_h.value->get(), nullptr,
-                                                    0, &win32_serial, nullptr,
-                                                    nullptr, nullptr, 0));
+  ASSERT_WIN32_TRUE(::GetVolumeInformationByHandleW(
+      dir_h.value->get(), win32_label,
+      static_cast<DWORD>(std::size(win32_label)), &win32_serial, nullptr,
+      nullptr, nullptr, 0));
 
   // 1. FileFsVolumeInformation (class 1)
   {
@@ -1204,12 +1206,19 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
     ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
         dir_h.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
         nt::FsInfoClass::FileFsVolumeInformation));
-    ASSERT_GE(iosb.information, offsetof(nt::FileFsVolumeInfo, volume_label));
+    constexpr size_t kLabelOffset =
+        offsetof(nt::FileFsVolumeInfo, volume_label);
+    ASSERT_GE(iosb.information, kLabelOffset);
     const auto *vol =
         reinterpret_cast<const nt::FileFsVolumeInfo *>(buf.data());
     EXPECT_EQ(vol->volume_serial_number, win32_serial);
-    EXPECT_LE(static_cast<size_t>(vol->volume_label_length),
-              buf.size() - offsetof(nt::FileFsVolumeInfo, volume_label));
+    ASSERT_LE(static_cast<size_t>(vol->volume_label_length),
+              buf.size() - kLabelOffset);
+    EXPECT_EQ(vol->volume_label_length % sizeof(wchar_t), 0u);
+    EXPECT_EQ(iosb.information, kLabelOffset + vol->volume_label_length);
+    const std::wstring nt_label(vol->volume_label,
+                                vol->volume_label_length / sizeof(wchar_t));
+    EXPECT_EQ(nt_label, std::wstring(win32_label));
   }
 
   // 2. FileFsDeviceInformation (class 4)
@@ -1217,16 +1226,18 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
     auto dev_res = core::QueryFixedVolumeInfo<nt::FileFsDeviceInfo>(
         dir_h.value->get(), nt::FsInfoClass::FileFsDeviceInformation);
     ASSERT_NT_SUCCESS(dev_res.status);
+    EXPECT_EQ(dev_res.information, sizeof(nt::FileFsDeviceInfo));
     const nt::FileFsDeviceInfo &dev = *dev_res.value;
-    const bool valid_device_type =
-        dev.device_type == FILE_DEVICE_DISK ||
-        dev.device_type == FILE_DEVICE_NETWORK_FILE_SYSTEM ||
-        dev.device_type == FILE_DEVICE_VIRTUAL_DISK ||
-        dev.device_type == FILE_DEVICE_CD_ROM ||
-        dev.device_type == FILE_DEVICE_FILE_SYSTEM;
-    EXPECT_TRUE(valid_device_type)
-        << "Unexpected FileFsDeviceInformation.DeviceType: 0x" << std::hex
-        << dev.device_type;
+    if (IsLocalVolume()) {
+      EXPECT_EQ(dev.device_type, static_cast<ULONG>(FILE_DEVICE_DISK));
+    } else {
+      const bool valid_remote_type =
+          dev.device_type == FILE_DEVICE_DISK ||
+          dev.device_type == FILE_DEVICE_NETWORK_FILE_SYSTEM;
+      EXPECT_TRUE(valid_remote_type)
+          << "Unexpected remote FileFsDeviceInformation.DeviceType: 0x"
+          << std::hex << dev.device_type;
+    }
   }
 
   // 3. FileFsFullSizeInformation (class 7)
@@ -1728,12 +1739,125 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
   EXPECT_EQ(*embedded_q.value, expected_embedded);
 }
 
+// Spec: [MS-FSCC] 2.5.9 FileFsVolumeInformation -- a mounted NTFS volume
+// reports a non-zero VolumeCreationTime timestamp.
+TEST_F(InfoQueriesTest, FileFsVolumeInfoReportsNonZeroCreationTime) {
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+  std::vector<uint8_t> buf(1024, 0);
+  nt::IoStatusBlock iosb{};
+  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
+      dir_h.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
+      nt::FsInfoClass::FileFsVolumeInformation));
+  ASSERT_GE(iosb.information, offsetof(nt::FileFsVolumeInfo, volume_label));
+  const auto *vol = reinterpret_cast<const nt::FileFsVolumeInfo *>(buf.data());
+  EXPECT_GT(vol->volume_creation_time.QuadPart, 0LL);
+}
+
+// Spec: [MS-FSCC] 2.5.9 FileFsVolumeInformation -- NTFS reports
+// SupportsObjects = TRUE (object identifiers supported).
+TEST_F(InfoQueriesTest, FileFsVolumeInfoSupportsObjects) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kObjectIds);
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+  std::vector<uint8_t> buf(1024, 0);
+  nt::IoStatusBlock iosb{};
+  ASSERT_NT_SUCCESS(ntdll.NtQueryVolumeInformationFile(
+      dir_h.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
+      nt::FsInfoClass::FileFsVolumeInformation));
+  ASSERT_GE(iosb.information, offsetof(nt::FileFsVolumeInfo, volume_label));
+  const auto *vol = reinterpret_cast<const nt::FileFsVolumeInfo *>(buf.data());
+  EXPECT_NE(vol->supports_objects, FALSE);
+}
+
+// Spec: [MS-FSCC] 2.5.10 FileFsDeviceInformation -- mounted local volumes set
+// FILE_DEVICE_IS_MOUNTED (and omit FILE_REMOTE_DEVICE, while removable drives
+// set FILE_REMOVABLE_MEDIA); remote volumes set FILE_REMOTE_DEVICE.
+TEST_F(InfoQueriesTest, FileFsDeviceInfoCharacteristics) {
+  constexpr ULONG kFileRemovableMedia = 0x00000001UL;
+  constexpr ULONG kFileRemoteDevice = 0x00000010UL;
+  constexpr ULONG kFileDeviceIsMounted = 0x00000020UL;
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+  auto dev_res = core::QueryFixedVolumeInfo<nt::FileFsDeviceInfo>(
+      dir_h.value->get(), nt::FsInfoClass::FileFsDeviceInformation);
+  ASSERT_NT_SUCCESS(dev_res.status);
+  const ULONG chars = dev_res.value->characteristics;
+  if (IsLocalVolume()) {
+    EXPECT_NE(chars & kFileDeviceIsMounted, 0u)
+        << "characteristics=0x" << std::hex << chars;
+    EXPECT_EQ(chars & kFileRemoteDevice, 0u)
+        << "characteristics=0x" << std::hex << chars;
+    std::wstring root_dir = Root().win32_root;
+    if (!root_dir.empty() && root_dir.back() != L'\\') {
+      root_dir.push_back(L'\\');
+    }
+    if (::GetDriveTypeW(root_dir.c_str()) == DRIVE_REMOVABLE) {
+      EXPECT_NE(chars & kFileRemovableMedia, 0u)
+          << "characteristics=0x" << std::hex << chars;
+    }
+  } else {
+    EXPECT_NE(chars & kFileRemoteDevice, 0u)
+        << "characteristics=0x" << std::hex << chars;
+  }
+}
+
+// Spec: WDK NtSetVolumeInformationFile (FileFsLabelInformation) -- changing
+// the volume label requires a volume (DASD) handle; writable regular-file and
+// directory handles are rejected without altering the label.
+TEST_F(InfoQueriesTest, FileFsLabelInfoRejectsNonVolumeHandles) {
+  REQUIRE_VOLUME_ROOT();
+  REQUIRE_LOCAL_VOLUME();
+  REQUIRE_ADMIN();
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto root_h = OpenVolumeForLabelWrite(Root());
+  ASSERT_WIN32_OK(root_h);
+  auto original = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(original.status);
+  ScopedVolumeLabelRestore restore(root_h.value->get(), *original.value);
+
+  const std::wstring file_path = TestPath(L"label_nonvol.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "data"));
+  auto file_h = core::CreateWin32File(
+      file_path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(file_h);
+  EXPECT_NT_STATUS(SetVolumeLabelString(file_h.value->get(), L"BOGUS_LBL"),
+                   STATUS_ACCESS_DENIED);
+
+  const std::wstring dir_path = TestPath(L"label_nonvol_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_path.c_str(), nullptr));
+  auto dir_h = core::CreateWin32File(
+      dir_path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(dir_h);
+  EXPECT_NT_STATUS(SetVolumeLabelString(dir_h.value->get(), L"BOGUS_LBL"),
+                   STATUS_ACCESS_DENIED);
+
+  auto after = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(after.status);
+  EXPECT_EQ(*after.value, *original.value);
+}
+
 // Spec: [MS-FSCC] 2.5.9 / [MS-FSA] 2.1.5.13 / NtQueryVolumeInformationFile
 // (FileFsVolumeInformation) returns STATUS_BUFFER_OVERFLOW, reports the full
 // VolumeLabelLength, and fills the caller's remaining buffer bytes (preserving
 // all complete leading UTF-16 code units) when the buffer is at least
 // sizeof(FILE_FS_VOLUME_INFORMATION) bytes and holds only a proper prefix of
 // VolumeLabel.
+// Note: run on a fresh mount (before any FileFsLabelInformation write) as well
+// as after a label write when exercising filesystems that separate default and
+// overridden volume-label query paths.
 TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
   const auto &ntdll = core::Ntdll();
   ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
@@ -1772,7 +1896,8 @@ TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
     const size_t small_size =
         kHeaderSize + kTruncChars * sizeof(wchar_t) + odd_pad;
     std::vector<uint64_t> words(
-        (small_size + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0ULL);
+        (small_size + sizeof(uint64_t) - 1) / sizeof(uint64_t),
+        0xCCCCCCCCCCCCCCCCULL);
     nt::IoStatusBlock iosb{};
     const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
         dir_h.value->get(), &iosb, words.data(), static_cast<ULONG>(small_size),
@@ -1787,6 +1912,11 @@ TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
     EXPECT_EQ(std::wstring(small_info->volume_label, kTruncChars),
               expected_prefix)
         << "odd_pad=" << odd_pad;
+    if (odd_pad == 1) {
+      const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+      EXPECT_EQ(raw[kHeaderSize + kTruncChars * sizeof(wchar_t)],
+                static_cast<uint8_t>(full_label[kTruncChars] & 0xFF));
+    }
   }
 }
 

@@ -744,9 +744,117 @@ TEST_F(DataIoTest, AppendOnlyHandleWritesAtCurrentEof) {
                                 Config().timing.async_timeout_ms);
     ASSERT_WIN32_OK(wr);
     EXPECT_EQ(*wr.value, static_cast<DWORD>(chunk.size()));
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 0);
   }
 
   EXPECT_TRUE(helpers::CheckFileContents(path, "AAAABBBBCCCC"));
+}
+
+// Spec: [MS-FSA] 2.1.5.4 Write / WDK ZwWriteFile -- synchronous non-paging
+// appends (FILE_APPEND_DATA-only handle, OVERLAPPED offset -1, and NtWriteFile
+// with FILE_WRITE_TO_END_OF_FILE = -1) advance CurrentByteOffset to the new
+// EOF so subsequent pointer-relative writes continue at EOF.
+TEST_F(DataIoTest, SyncAppendWriteAdvancesFilePositionToNewEof) {
+  // 1. Synchronous FILE_APPEND_DATA-only handle.
+  {
+    const std::wstring path = TestPath(L"sync_append_pos_only.dat");
+    ASSERT_WIN32_OK(core::WriteFileContents(path, "AAAA"));
+    auto h = core::CreateWin32File(path, FILE_APPEND_DATA | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
+    const std::string chunk = "BBBB";
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.value->get(), chunk.data(), chunk.size()));
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 8);
+    EXPECT_TRUE(helpers::CheckFileContents(path, "AAAABBBB"));
+  }
+
+  // 2. Synchronous read/write handle with OVERLAPPED(-1), then sequential
+  // write.
+  {
+    const std::wstring path = TestPath(L"sync_append_pos_ov.dat");
+    ASSERT_WIN32_OK(core::WriteFileContents(path, "HEAD_"));
+    auto h = OpenRwFile(path, OPEN_EXISTING);
+    ASSERT_WIN32_OK(h);
+    ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
+
+    OVERLAPPED ov = MakeOffsetOverlapped(0xFFFFFFFFFFFFFFFFULL);
+    const std::string tail1 = "TAIL1_";
+    DWORD written = 0;
+    ASSERT_WIN32_TRUE(::WriteFile(h.value->get(), tail1.data(),
+                                  static_cast<DWORD>(tail1.size()), &written,
+                                  &ov));
+    EXPECT_EQ(written, static_cast<DWORD>(tail1.size()));
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 11);
+
+    const std::string next = "NEXT";
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.value->get(), next.data(), next.size()));
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 15);
+    h.value->reset();
+    EXPECT_TRUE(helpers::CheckFileContents(path, "HEAD_TAIL1_NEXT"));
+  }
+
+  // 3. Synchronous NtWriteFile with FILE_WRITE_TO_END_OF_FILE (-1), then
+  // FILE_USE_FILE_POINTER_POSITION (-2).
+  {
+    const std::wstring nt_path = TestNtPath(L"sync_append_pos_nt.dat");
+    auto h = core::NtCreateFilePath(
+        nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_SUCCESS(h.status);
+
+    const std::string header = "HEADER__";
+    const std::string mid = "MID_DATA";
+    const std::string eof_part = "_EOF_END";
+    const std::string seq_part = "!SEQ";
+    ULONG_PTR info = 0;
+    ASSERT_NT_STATUS(
+        NtTransferAt(h.value->get(), 0, const_cast<char *>(header.data()),
+                     static_cast<ULONG>(header.size()),
+                     /*is_write=*/true, &info),
+        STATUS_SUCCESS);
+    ASSERT_NT_STATUS(
+        NtTransferAt(h.value->get(), 1024, const_cast<char *>(mid.data()),
+                     static_cast<ULONG>(mid.size()),
+                     /*is_write=*/true, &info),
+        STATUS_SUCCESS);
+    ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
+    ASSERT_NT_STATUS(
+        NtTransferAt(h.value->get(), -1, const_cast<char *>(eof_part.data()),
+                     static_cast<ULONG>(eof_part.size()),
+                     /*is_write=*/true, &info),
+        STATUS_SUCCESS);
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 1040);
+
+    ASSERT_NT_STATUS(
+        NtTransferAt(h.value->get(), -2, const_cast<char *>(seq_part.data()),
+                     static_cast<ULONG>(seq_part.size()),
+                     /*is_write=*/true, &info),
+        STATUS_SUCCESS);
+    EXPECT_EQ(info, static_cast<ULONG_PTR>(seq_part.size()));
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 1044);
+
+    char buf[20]{};
+    ASSERT_NT_STATUS(
+        NtTransferAt(h.value->get(), 1024, buf, 20, /*is_write=*/false, &info),
+        STATUS_SUCCESS);
+    EXPECT_EQ(info, ULONG_PTR{20});
+    EXPECT_EQ(std::string(buf, 20), mid + eof_part + seq_part);
+  }
 }
 
 // Spec: Win32 FILE_FLAG_OVERLAPPED / [MS-FSA] 2.1.5.3-4 -- overlapped writes
@@ -1081,19 +1189,90 @@ TEST_F(DataIoTest, FileAllocationInfoPreallocateAndTruncate) {
   auto h = OpenRwFile(path, CREATE_ALWAYS);
   ASSERT_WIN32_OK(h);
 
-  // Preallocate 64 KiB (guaranteed non-resident) and query on the SAME open
-  // handle before closing (NTFS truncates excess preallocation on cleanup).
-  ASSERT_NT_SUCCESS(core::SetAllocationSizeNt(h.value->get(), 65536).status);
-  EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 0, 65536));
+  auto info = core::GetByHandleInfo(h.value->get());
+  ASSERT_WIN32_OK(info);
+  if ((info.value->dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED) != 0) {
+    ASSERT_WIN32_OK(
+        core::SetCompressionState(h.value->get(), COMPRESSION_FORMAT_NONE));
+  }
 
-  // Write 32 KiB, then shrink allocation to 4 KiB -> must truncate EOF to 4096.
-  std::vector<uint8_t> payload(32768, 0x5C);
+  const int64_t expected_alloc =
+      std::max<int64_t>(4096, Caps().bytes_per_cluster);
+  const int64_t prealloc = std::max<int64_t>(65536, expected_alloc * 4);
+  const int64_t write_len = prealloc / 2;
+
+  // Preallocate at least 64 KiB (guaranteed non-resident) and query on the SAME
+  // open handle before closing (NTFS truncates excess preallocation on
+  // cleanup).
+  ASSERT_NT_SUCCESS(core::SetAllocationSizeNt(h.value->get(), prealloc).status);
+  EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 0, prealloc));
+
+  // Write half of prealloc: AllocationSize must remain at least prealloc.
+  std::vector<uint8_t> payload(static_cast<size_t>(write_len), 0x5C);
   ASSERT_WIN32_OK(
       core::WriteAllBytes(h.value->get(), payload.data(), payload.size()));
-  EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 32768, 32768));
+  EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), write_len, prealloc));
 
-  ASSERT_NT_SUCCESS(core::SetAllocationSizeNt(h.value->get(), 4096).status);
-  EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 4096));
+  // Shrink allocation to expected_alloc: must shrink both AllocationSize and
+  // EOF, preserve leading bytes, and discard tail bytes upon re-extension.
+  ASSERT_NT_SUCCESS(
+      core::SetAllocationSizeNt(h.value->get(), expected_alloc).status);
+  auto shrunk = core::QueryStandardInfo(h.value->get());
+  ASSERT_NT_SUCCESS(shrunk.status);
+  EXPECT_EQ(shrunk.value->end_of_file.QuadPart, expected_alloc);
+  EXPECT_EQ(shrunk.value->allocation_size.QuadPart, expected_alloc);
+
+  ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
+  auto kept = core::ReadAllBytes(h.value->get());
+  ASSERT_WIN32_OK(kept);
+  ASSERT_EQ(kept.value->size(), static_cast<size_t>(expected_alloc));
+  EXPECT_TRUE(helpers::AllBytesEqual(
+      reinterpret_cast<const uint8_t *>(kept.value->data()),
+      static_cast<size_t>(expected_alloc), 0x5C));
+
+  ASSERT_NT_SUCCESS(core::SetEndOfFileNt(h.value->get(), write_len).status);
+  ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
+  auto extended = core::ReadAllBytes(h.value->get());
+  ASSERT_WIN32_OK(extended);
+  ASSERT_EQ(extended.value->size(), static_cast<size_t>(write_len));
+  const auto *ext_bytes =
+      reinterpret_cast<const uint8_t *>(extended.value->data());
+  EXPECT_TRUE(helpers::AllBytesEqual(
+      ext_bytes, static_cast<size_t>(expected_alloc), 0x5C));
+  EXPECT_TRUE(helpers::AllBytesEqual(
+      ext_bytes + expected_alloc,
+      static_cast<size_t>(write_len - expected_alloc), 0x00));
+}
+
+// Spec: [MS-FSA] 2.1.5.5 Cleanup / Win32 FileAllocationInfo -- closing the
+// last open handle to a 0-byte file trims unused preallocation back to 0.
+TEST_F(DataIoTest, FileAllocationInfoExcessPreallocationTrimmedOnClose) {
+  const std::wstring path = TestPath(L"alloc_trim_on_close.dat");
+  const int64_t prealloc =
+      std::max<int64_t>(65536, static_cast<int64_t>(Caps().bytes_per_cluster));
+
+  {
+    auto h = OpenRwFile(path, CREATE_ALWAYS);
+    ASSERT_WIN32_OK(h);
+    auto info = core::GetByHandleInfo(h.value->get());
+    ASSERT_WIN32_OK(info);
+    if ((info.value->dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED) != 0) {
+      ASSERT_WIN32_OK(
+          core::SetCompressionState(h.value->get(), COMPRESSION_FORMAT_NONE));
+    }
+    ASSERT_NT_SUCCESS(
+        core::SetAllocationSizeNt(h.value->get(), prealloc).status);
+    EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 0, prealloc));
+  }
+
+  auto reopened =
+      core::CreateWin32File(path, FILE_READ_ATTRIBUTES, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(reopened);
+  auto std_info = core::QueryStandardInfo(reopened.value->get());
+  ASSERT_NT_SUCCESS(std_info.status);
+  EXPECT_EQ(std_info.value->end_of_file.QuadPart, 0);
+  EXPECT_EQ(std_info.value->allocation_size.QuadPart, 0);
 }
 
 // Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 -- writes and overwrites on one open handle
@@ -1578,6 +1757,9 @@ TEST_F(DataIoTest, OverlappedWriteToEndOfFileAtomicAppend) {
                           static_cast<DWORD>(tail2.size()), timeout_ms);
     ASSERT_WIN32_OK(wr);
     EXPECT_EQ(*wr.value, static_cast<DWORD>(tail2.size()));
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(h.value->get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 0);
   }
 
   EXPECT_TRUE(helpers::CheckFileContents(path, "HEAD_TAIL1_TAIL2"));
