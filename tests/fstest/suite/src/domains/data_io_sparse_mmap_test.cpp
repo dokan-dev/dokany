@@ -418,6 +418,8 @@ TEST_F(DataIoTest, TruncateMappedFileFailsUserMappedFile) {
   auto nt_shrink = core::SetEndOfFileNt(mv.file.get(), kShrinkSize);
   EXPECT_NT_STATUS(nt_shrink.status, STATUS_USER_MAPPED_FILE);
   EXPECT_TRUE(CheckFileSize(mv.file.get(), static_cast<int64_t>(kInitialSize)));
+  EXPECT_TRUE(
+      helpers::AllBytesEqual(std::string_view(mv.bytes(), kInitialSize), 'M'));
 
   // Unmap and close the section handle, then shrink must succeed.
   mv.UnmapAndCloseMapping();
@@ -425,6 +427,10 @@ TEST_F(DataIoTest, TruncateMappedFileFailsUserMappedFile) {
   ASSERT_WIN32_TRUE(SeekBegin(mv.file.get(), kShrinkSize));
   ASSERT_WIN32_TRUE(::SetEndOfFile(mv.file.get()));
   EXPECT_TRUE(CheckFileSize(mv.file.get(), kShrinkSize));
+
+  mv.Reset();
+  EXPECT_TRUE(helpers::CheckFileContents(
+      path, std::string(static_cast<size_t>(kShrinkSize), 'M')));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.1 FileAllocationInformation -- shrinking allocation
@@ -483,6 +489,7 @@ TEST_F(DataIoTest, MemoryMappedCreateFileMappingExtendsEof) {
         h.value->get(), nullptr, PAGE_READWRITE, 0, kExtendedSize, nullptr));
     const DWORD mapping_err = ::GetLastError();
     ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(mapping_err);
+    EXPECT_TRUE(CheckFileSize(h.value->get(), kExtendedSize));
   }
 
   auto h_verify = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
@@ -496,6 +503,47 @@ TEST_F(DataIoTest, MemoryMappedCreateFileMappingExtendsEof) {
   EXPECT_EQ(contents.value->substr(0, initial.size()), initial);
   EXPECT_TRUE(helpers::AllBytesEqual(
       std::string_view(*contents.value).substr(initial.size()), '\0'));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.5 FileEndOfFileInformation -- shrinking EndOfFile
+// below a section size extended by CreateFileMappingW fails with
+// STATUS_USER_MAPPED_FILE even with no intervening file-size query.
+TEST_F(DataIoTest, TruncateEofBelowMappingExtendedSizeFailsUserMappedFile) {
+  const std::wstring path = TestPath(L"trunc_eof_map_ext.dat");
+  constexpr DWORD kExtendedSize = 16384;
+  constexpr int64_t kShrinkSize = 8192;
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "0123456789"));
+
+  MappedFileView mv;
+  ASSERT_WIN32_OK(OpenMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                                 PAGE_READWRITE, FILE_MAP_ALL_ACCESS,
+                                 kExtendedSize, &mv));
+
+  // Deliberately issue no size query before truncation.
+  EXPECT_NT_STATUS(core::SetEndOfFileNt(mv.file.get(), kShrinkSize).status,
+                   STATUS_USER_MAPPED_FILE);
+  EXPECT_TRUE(CheckFileSize(mv.file.get(), kExtendedSize));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.1 FileAllocationInformation -- shrinking
+// AllocationSize below a section size extended by CreateFileMappingW fails
+// with STATUS_USER_MAPPED_FILE even with no intervening file-size query.
+TEST_F(DataIoTest,
+       TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile) {
+  const std::wstring path = TestPath(L"trunc_alloc_map_ext.dat");
+  constexpr DWORD kExtendedSize = 16384;
+  constexpr int64_t kShrinkSize = 8192;
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "0123456789"));
+
+  MappedFileView mv;
+  ASSERT_WIN32_OK(OpenMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                                 PAGE_READWRITE, FILE_MAP_ALL_ACCESS,
+                                 kExtendedSize, &mv));
+
+  // Deliberately issue no size query before truncation.
+  EXPECT_NT_STATUS(core::SetAllocationSizeNt(mv.file.get(), kShrinkSize).status,
+                   STATUS_USER_MAPPED_FILE);
+  EXPECT_TRUE(CheckFileSize(mv.file.get(), kExtendedSize));
 }
 
 // Spec: Win32 CreateFileMappingW / MapViewOfFile -- PAGE_WRITECOPY with

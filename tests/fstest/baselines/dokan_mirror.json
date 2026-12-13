@@ -102,6 +102,10 @@
           "reason": "Dokan does not support sparse files (FSCTL_SET_SPARSE returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
         },
+        "DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof": {
+          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c), writing -1 + writtenLength instead of the new EOF on synchronous append writes",
+          "gap": "GAP-45"
+        },
         "DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2": {
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
           "gap": "GAP-05"
@@ -182,12 +186,32 @@
           "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-22"
         },
-        "DirEnumTest.NtQueryDirectoryFileExQuerySingleEntryNoCursorUpdate": {
-          "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) alongside SL_RETURN_SINGLE_ENTRY (0x02) in NtQueryDirectoryFileEx (always advancing ccb->Context at sys/directory.c:316) and ignores non-initial QueryDirectory.FileName patterns when initial == FALSE (sys/directory.c:121-153)",
+        "DirEnumTest.NtQueryDirectoryBufferOverflowOddLengthFillsAllBytes": {
+          "reason": "dokan3.dll MatchFiles (dokan/directory.c) masks remaining buffer length down to an even WCHAR multiple on STATUS_BUFFER_OVERFLOW instead of filling all output bytes including a trailing odd byte",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryFileExNoCursorUpdateKeepsCursor": {
+          "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) in NtQueryDirectoryFileEx (sys/directory.c), advancing ccb->Context sequentially instead of reading from the start without modifying the handle cursor",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryFileExNoCursorUpdateWithTransientPattern": {
+          "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) and non-initial QueryDirectory.FileName patterns (sys/directory.c), advancing ccb->Context with the cached scan instead of evaluating the transient pattern",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryLiteralDotAndDotDotFailInvalid": {
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) accepts literal '.' and '..' search patterns and dokan3.dll matches them via DokanIsNameInExpression (dokan/directory.c) instead of returning STATUS_OBJECT_NAME_INVALID",
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern": {
           "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c:121-153) binds the search pattern only on the initial query and ignores a new QueryDirectory.FileName passed with SL_RESTART_SCAN, replaying the prior scan instead of evaluating the new pattern (#1158)",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryRestartScanWithUnmatchedPatternReturnsNoMoreFiles": {
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) ignores a new unmatched QueryDirectory.FileName passed with SL_RESTART_SCAN, and dokan3.dll MatchFiles (dokan/directory.c) returns STATUS_NO_SUCH_FILE whenever startIndex is 0 with zero matches",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectorySubsequentEmptyQueryReturnsNoMoreFiles": {
+          "reason": "dokan3.dll MatchFiles (dokan/directory.c) returns STATUS_NO_SUCH_FILE whenever startIndex is 0 and no entries match, instead of STATUS_NO_MORE_FILES on non-initial or restarted empty queries",
           "gap": "GAP-12"
         },
         "InfoQueriesTest.ExtendedAttributesCreateWithEaBuffer": {
@@ -230,13 +254,25 @@
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
         },
+        "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
+          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
+          "gap": "GAP-31"
+        },
         "InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip": {
           "reason": "DokanDispatchSetVolumeInformation (sys/volume.c:352-365) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
           "gap": "GAP-31"
         },
+        "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
+          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.VolumeCreationTime to 0",
+          "gap": "GAP-47"
+        },
         "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
           "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c:178-190) returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, sys/volume.c:299-313 rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
           "gap": "GAP-31"
+        },
+        "InfoQueriesTest.FileFsVolumeInfoSupportsObjects": {
+          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.SupportsObjects to FALSE because Dokan does not support Object IDs",
+          "gap": "GAP-27"
         },
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats": {
           "reason": "GetFinalPathNameByHandleW requires Mount Manager registration (/o)",
@@ -298,6 +334,10 @@
           "reason": "dokan3.sys DokanDispatchDirectoryControl (sys/directory.c:43-51) does not handle IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, failing ReadDirectoryChangesExW(ReadDirectoryNotifyFullInformation) with ERROR_INVALID_PARAMETER",
           "gap": "GAP-13"
         },
+        "InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally emits FILE_NOTIFY_CHANGE_SIZE on FileEndOfFileInformation and FileAllocationInformation even when the size is unchanged",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede": {
           "reason": "dokan3.sys DokanCompleteCreate (sys/create.c:1377-1386) emits change notifications only for FILE_CREATED, omitting FILE_ACTION_MODIFIED for FILE_OVERWRITTEN (CREATE_ALWAYS) and FILE_SUPERSEDED (FILE_SUPERSEDE)",
           "gap": "GAP-13"
@@ -308,6 +348,14 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
+          "reason": "dokan3.sys IsInSameDirectory (sys/fileinfo.c) compares parent directory prefixes case-sensitively, emitting REMOVED/ADDED instead of RENAMED_OLD_NAME/RENAMED_NEW_NAME when the destination parent differs only in case",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesSetEndOfFileEmitsLastWrite": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only FILE_NOTIFY_CHANGE_SIZE on FileEndOfFileInformation and omits FILE_NOTIFY_CHANGE_LAST_WRITE when file size changes",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify": {
@@ -321,6 +369,11 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamRename": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) and DokanNotifyReportChange0 (sys/dokan.c:507-537) map alternate-stream renames to FILE_NOTIFY_CHANGE_STREAM_NAME with unconverted RENAMED_OLD_NAME/NEW_NAME actions instead of NTFS's FILE_ACTION_MODIFIED (LAST_WRITE) on the host file and FILE_ACTION_MODIFIED_STREAM (STREAM_WRITE) on the renamed stream",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first",
+          "allow_xpass": true,
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch": {
@@ -737,6 +790,10 @@
           "gap": "GAP-03"
         },
         "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
