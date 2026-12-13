@@ -14,6 +14,7 @@
 #include "streams_helpers.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -125,15 +126,6 @@ private:
   bool is_write_ = false;
   LPVOID ctx_ = nullptr;
 };
-
-bool HasStreamSuffix(std::wstring_view path,
-                     std::wstring_view base_and_stream) {
-  if (core::EndsWithIgnoreCase(path, base_and_stream)) {
-    return true;
-  }
-  const std::wstring with_type = std::wstring(base_and_stream) + L":$DATA";
-  return core::EndsWithIgnoreCase(path, with_type);
-}
 
 } // namespace
 
@@ -294,12 +286,85 @@ TEST_F(StreamsTest, StreamRenameToNonStreamTargetFailsInvalidParameter) {
         h.value->get(), TestPath(L"missing_colon"),
         /*replace_if_exists=*/false, &err));
     EXPECT_WIN32_ERROR_CODE(err, ERROR_INVALID_PARAMETER);
+
+    auto nt_bare = core::SetRenameInfo(h.value->get(), L"missing_colon",
+                                       /*root_dir=*/nullptr,
+                                       /*replace_if_exists=*/false);
+    EXPECT_NT_STATUS(nt_bare.status, STATUS_INVALID_PARAMETER);
+
+    auto nt_other =
+        core::SetRenameInfo(h.value->get(), TestNtPath(L"other_file.dat:dst"),
+                            /*root_dir=*/nullptr,
+                            /*replace_if_exists=*/false);
+    EXPECT_NT_STATUS(nt_other.status, STATUS_INVALID_PARAMETER);
   }
 
   EXPECT_TRUE(helpers::CheckFileContents(src_stream, "payload-src"));
   EXPECT_TRUE(helpers::CheckPathAbsent(TestPath(L"missing_colon")));
+  EXPECT_TRUE(helpers::CheckPathAbsent(TestPath(L"other_file.dat")));
   EXPECT_TRUE(
       streams_internal::CheckStreamNames(base, {L"::$DATA", L":src:$DATA"}));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 & WDK FILE_RENAME_INFORMATION -- stream renames
+// must pass a bare ":<stream>" target with RootDirectory == NULL; fully
+// qualified and directory-relative same-file stream targets fail with
+// STATUS_INVALID_PARAMETER on named-stream handles and
+// STATUS_OBJECT_NAME_INVALID on default-stream handles.
+TEST_F(StreamsTest, StreamRenameQualifiedSameFileTargetRejected) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  auto h_dir = core::CreateWin32File(
+      TempDir().Path(), FILE_LIST_DIRECTORY | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(h_dir);
+
+  struct Case {
+    const char *label;
+    const wchar_t *rel_file;
+    bool open_named;
+    bool use_root_dir;
+    NTSTATUS expected_status;
+  };
+  constexpr std::array<Case, 4> kCases = {{
+      {"named_stream_full", L"rename_qual_named_full.dat", true, false,
+       STATUS_INVALID_PARAMETER},
+      {"named_stream_rel", L"rename_qual_named_rel.dat", true, true,
+       STATUS_INVALID_PARAMETER},
+      {"default_stream_full", L"rename_qual_default_full.dat", false, false,
+       STATUS_OBJECT_NAME_INVALID},
+      {"default_stream_rel", L"rename_qual_default_rel.dat", false, true,
+       STATUS_OBJECT_NAME_INVALID},
+  }};
+
+  for (const Case &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring rel_file(tc.rel_file);
+    const std::wstring base = TestPath(rel_file);
+    const std::wstring src_stream = base + L":src";
+    ASSERT_WIN32_OK(core::WriteFileContents(base, "primary"));
+    ASSERT_WIN32_OK(core::WriteFileContents(src_stream, "payload-src"));
+
+    const std::wstring &open_path = tc.open_named ? src_stream : base;
+    const std::wstring target =
+        tc.use_root_dir ? (rel_file + L":dst") : TestNtPath(rel_file + L":dst");
+    HANDLE root_dir = tc.use_root_dir ? h_dir.value->get() : nullptr;
+    {
+      auto h = core::CreateWin32File(open_path, DELETE | SYNCHRONIZE,
+                                     core::kShareAll, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h);
+
+      auto res = core::SetRenameInfo(h.value->get(), target, root_dir,
+                                     /*replace_if_exists=*/false);
+      EXPECT_NT_STATUS(res.status, tc.expected_status);
+    }
+
+    EXPECT_TRUE(helpers::CheckFileContents(base, "primary"));
+    EXPECT_TRUE(helpers::CheckFileContents(src_stream, "payload-src"));
+    EXPECT_TRUE(
+        streams_internal::CheckStreamNames(base, {L"::$DATA", L":src:$DATA"}));
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- replacing
@@ -403,11 +468,17 @@ TEST_F(StreamsTest, StreamSharingModeIndependentPerStream) {
                                     FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h_a1);
 
-  // Second open of :a fails sharing violation.
+  // Second open of :a (and its explicit :$DATA alias) fails sharing violation.
   auto h_a2 = core::CreateWin32File(stream_a, GENERIC_READ, core::kShareAll,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   EXPECT_FALSE(h_a2);
   EXPECT_WIN32_ERROR_CODE(h_a2.error, ERROR_SHARING_VIOLATION);
+
+  auto h_a_alias =
+      core::CreateWin32File(stream_a + L":$DATA", GENERIC_READ, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(h_a_alias);
+  EXPECT_WIN32_ERROR_CODE(h_a_alias.error, ERROR_SHARING_VIOLATION);
 
   // Exclusive opens on :b and ::$DATA succeed independently.
   auto h_b = core::CreateWin32File(stream_b, GENERIC_READ | GENERIC_WRITE, 0,
@@ -418,6 +489,13 @@ TEST_F(StreamsTest, StreamSharingModeIndependentPerStream) {
       core::CreateWin32File(stream_default, GENERIC_READ | GENERIC_WRITE, 0,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   EXPECT_WIN32_OK(h_def);
+
+  // Bare base path aliases ::$DATA and must fail sharing violation.
+  auto h_base_alias =
+      core::CreateWin32File(base, GENERIC_READ, core::kShareAll, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(h_base_alias);
+  EXPECT_WIN32_ERROR_CODE(h_base_alias.error, ERROR_SHARING_VIOLATION);
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.15.3 -- FILE_ATTRIBUTE_READONLY blocks
@@ -611,6 +689,96 @@ TEST_F(StreamsTest, StreamDeleteWhileOpenLegacyDeletePending) {
   // Once H1 closes, :s is completely removed while base survives.
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(s));
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 FileDispositionInformation -- "f:s" and "f:s:$DATA"
+// (and "f" and "f::$DATA") name the same stream, so DeletePending is visible
+// across the alias and clearing disposition through the alias preserves it.
+TEST_F(StreamsTest, StreamDeletePendingSharedAcrossDataTypeAlias) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  auto check_pair = [](const char *label, std::wstring_view primary_path,
+                       std::wstring_view alias_path,
+                       std::string_view expected_payload) {
+    SCOPED_TRACE(label);
+    {
+      auto h_alias = core::CreateWin32File(
+          alias_path,
+          FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+          core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h_alias);
+
+      {
+        auto h_del = core::CreateWin32File(primary_path, DELETE | SYNCHRONIZE,
+                                           core::kShareAll, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL);
+        ASSERT_WIN32_OK(h_del);
+        auto set_res =
+            core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+        ASSERT_NT_STATUS(set_res.status, STATUS_SUCCESS);
+      }
+
+      auto pending = core::QueryStandardInfo(h_alias.value->get());
+      ASSERT_NT_STATUS(pending.status, STATUS_SUCCESS);
+      ASSERT_TRUE(pending.value.has_value());
+      EXPECT_NE(pending.value->delete_pending, FALSE);
+
+      auto clear_res =
+          core::SetDisposition(h_alias.value->get(), /*delete_file=*/false);
+      ASSERT_NT_STATUS(clear_res.status, STATUS_SUCCESS);
+
+      auto cleared = core::QueryStandardInfo(h_alias.value->get());
+      ASSERT_NT_STATUS(cleared.status, STATUS_SUCCESS);
+      ASSERT_TRUE(cleared.value.has_value());
+      EXPECT_EQ(cleared.value->delete_pending, FALSE);
+    }
+
+    EXPECT_TRUE(helpers::CheckFileContents(primary_path, expected_payload));
+  };
+
+  const std::wstring base = TestPath(L"del_pending_alias.dat");
+  const std::wstring s = base + L":s";
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "default-payload"));
+  ASSERT_WIN32_OK(core::WriteFileContents(s, "stream-payload"));
+
+  check_pair("named_stream", s, s + L":$DATA", "stream-payload");
+  EXPECT_TRUE(
+      streams_internal::CheckStreamNames(base, {L"::$DATA", L":s:$DATA"}));
+
+  check_pair("default_stream", base, base + L"::$DATA", "default-payload");
+  EXPECT_TRUE(
+      streams_internal::CheckStreamNames(base, {L"::$DATA", L":s:$DATA"}));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 & [MS-FSCC] 2.4.47 -- marking the base file for
+// deletion propagates DeletePending to FileStandardInformation queried on an
+// already-open named $DATA stream handle (tracked separately from :$DATA alias
+// canonicalization because the base file and named stream are distinct FCBs).
+TEST_F(StreamsTest, BaseFileDeletePendingVisibleOnOpenNamedStream) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"del_pending_base_visible.dat");
+  const std::wstring stream = base + L":s";
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "default-payload"));
+  ASSERT_WIN32_OK(core::WriteFileContents(stream, "stream-payload"));
+  {
+    auto h_stream = core::CreateWin32File(
+        stream, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_stream);
+    auto h_base =
+        core::CreateWin32File(base, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_base);
+    ASSERT_NT_STATUS(
+        core::SetDisposition(h_base.value->get(), /*delete_file=*/true).status,
+        STATUS_SUCCESS);
+    auto stream_info = core::QueryStandardInfo(h_stream.value->get());
+    ASSERT_NT_STATUS(stream_info.status, STATUS_SUCCESS);
+    ASSERT_TRUE(stream_info.value.has_value());
+    EXPECT_NE(stream_info.value->delete_pending, FALSE);
+  }
+  EXPECT_TRUE(helpers::CheckFileNotFound(base));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 / 2.1.5.1.2 FileDispositionInformation -- marking a
@@ -846,16 +1014,61 @@ TEST_F(StreamsTest, NamedStreamRenameOntoEmptyDefaultStream) {
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
 }
 
-// Spec: [MS-FSA] 2.1.5.4 / 2.1.5.12.11 / Win32 GetFinalPathNameByHandleW --
-// writing to an ADS advances base file LastWriteTime/ChangeTime and sets
-// ARCHIVE, and open ADS handles report the :stream suffix in
-// FileNameInformation and GetFinalPathNameByHandleW.
-TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadataAndQueriesStreamName) {
+// Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- opening the source stream
+// with an explicit ":$DATA" or "::$DATA" type suffix renames identically to the
+// shorthand form.
+TEST_F(StreamsTest, StreamRenameFromExplicitDataTypeAlias) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
 
-  const std::wstring base = TestPath(L"ads_meta_name.dat");
+  // Named stream opened via :old:$DATA -> :new.
+  {
+    const std::wstring f1 = TestPath(L"rename_alias_named.dat");
+    ASSERT_WIN32_OK(core::WriteFileContents(f1, "primary"));
+    ASSERT_WIN32_OK(core::WriteFileContents(f1 + L":old", "payload-old"));
+    const auto res = RenameStreamByPath(f1 + L":old:$DATA", L":new",
+                                        /*replace_if_exists=*/false);
+    ASSERT_TRUE(res.ok()) << res.Describe();
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(f1 + L":old"));
+    EXPECT_TRUE(helpers::CheckFileContents(f1, "primary"));
+    EXPECT_TRUE(helpers::CheckFileContents(f1 + L":new", "payload-old"));
+    EXPECT_TRUE(
+        streams_internal::CheckStreamNames(f1, {L"::$DATA", L":new:$DATA"}));
+  }
+
+  // Default stream opened via ::$DATA -> :moved.
+  {
+    const std::wstring f2 = TestPath(L"rename_alias_default.dat");
+    ASSERT_WIN32_OK(core::WriteFileContents(f2, "default-payload"));
+    const auto res = RenameStreamByPath(f2 + L"::$DATA", L":moved",
+                                        /*replace_if_exists=*/false);
+    ASSERT_TRUE(res.ok()) << res.Describe();
+    EXPECT_TRUE(helpers::CheckFileContents(f2, ""));
+    EXPECT_TRUE(helpers::CheckFileContents(f2 + L":moved", "default-payload"));
+    EXPECT_TRUE(
+        streams_internal::CheckStreamNames(f2, {L"::$DATA", L":moved:$DATA"}));
+  }
+
+  // Named stream opened via :named:$DATA -> ::$DATA (replacing empty default).
+  {
+    const std::wstring f3 = TestPath(L"rename_alias_to_default.dat");
+    ASSERT_WIN32_OK(core::WriteFileContents(f3, ""));
+    ASSERT_WIN32_OK(core::WriteFileContents(f3 + L":named", "named-payload"));
+    const auto res = RenameStreamByPath(f3 + L":named:$DATA", L"::$DATA",
+                                        /*replace_if_exists=*/true);
+    ASSERT_TRUE(res.ok()) << res.Describe();
+    EXPECT_TRUE(helpers::CheckFileContents(f3, "named-payload"));
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(f3 + L":named"));
+    EXPECT_TRUE(streams_internal::CheckStreamNames(f3, {L"::$DATA"}));
+  }
+}
+
+// Spec: [MS-FSA] 2.1.5.4 -- writing to an ADS advances base file LastWriteTime
+// and ChangeTime and sets ARCHIVE without altering CreationTime or ::$DATA.
+TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadata) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"ads_meta_update.dat");
   const std::wstring ads = base + L":meta_stream";
-  const std::wstring expected_suffix = L"\\ads_meta_name.dat:meta_stream";
   const std::string base_payload = "base-unchanged-bytes";
   const std::string ads_updated = "ads-updated-payload-bytes";
 
@@ -873,49 +1086,21 @@ TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadataAndQueriesStreamName) {
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h_check);
     auto before = core::QueryBasicInfo(h_check.value->get());
-    ASSERT_NT_SUCCESS(before.status);
+    ASSERT_NT_STATUS(before.status, STATUS_SUCCESS);
     ASSERT_TRUE(before.value.has_value());
     ASSERT_EQ(before.value->last_write_time.QuadPart, kPast);
     ASSERT_EQ(before.value->change_time.QuadPart, kPast);
     ASSERT_EQ(before.value->file_attributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
   }
 
-  // Open :meta_stream, write new bytes, and query stream name via
-  // FileNameInformation and GetFinalPathNameByHandleW while open.
   {
     auto h_ads = core::CreateWin32File(ads, GENERIC_READ | GENERIC_WRITE,
                                        core::kShareAll, OPEN_EXISTING,
                                        FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h_ads);
-
     ASSERT_WIN32_OK(core::WriteAllBytes(h_ads.value->get(), ads_updated.data(),
                                         ads_updated.size()));
     ASSERT_WIN32_TRUE(::FlushFileBuffers(h_ads.value->get()));
-
-    auto nt_name =
-        core::QueryFileNameInfo(h_ads.value->get(), /*normalized=*/false);
-    ASSERT_NT_SUCCESS(nt_name.status);
-    ASSERT_TRUE(nt_name.value.has_value());
-    EXPECT_TRUE(HasStreamSuffix(*nt_name.value, expected_suffix))
-        << "FileNameInformation '" << core::WideToUtf8(*nt_name.value)
-        << "' missing stream suffix '" << core::WideToUtf8(expected_suffix)
-        << "'";
-
-    auto final_none = core::QueryFinalPath(
-        h_ads.value->get(), VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
-    ASSERT_WIN32_OK(final_none);
-    EXPECT_TRUE(HasStreamSuffix(*final_none.value, expected_suffix))
-        << "GetFinalPathNameByHandleW(VOLUME_NAME_NONE) '"
-        << core::WideToUtf8(*final_none.value) << "' missing stream suffix '"
-        << core::WideToUtf8(expected_suffix) << "'";
-
-    auto final_dos = core::QueryFinalPath(
-        h_ads.value->get(), VOLUME_NAME_DOS | FILE_NAME_NORMALIZED);
-    ASSERT_WIN32_OK(final_dos);
-    EXPECT_TRUE(HasStreamSuffix(*final_dos.value, expected_suffix))
-        << "GetFinalPathNameByHandleW(VOLUME_NAME_DOS) '"
-        << core::WideToUtf8(*final_dos.value) << "' missing stream suffix '"
-        << core::WideToUtf8(expected_suffix) << "'";
   }
 
   // Base file LastWriteTime and ChangeTime must advance and ARCHIVE must be
@@ -926,7 +1111,7 @@ TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadataAndQueriesStreamName) {
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h_base);
     auto after = core::QueryBasicInfo(h_base.value->get());
-    ASSERT_NT_SUCCESS(after.status);
+    ASSERT_NT_STATUS(after.status, STATUS_SUCCESS);
     ASSERT_TRUE(after.value.has_value());
     EXPECT_GT(after.value->last_write_time.QuadPart, kPast);
     EXPECT_GT(after.value->change_time.QuadPart, kPast);
@@ -936,6 +1121,123 @@ TEST_F(StreamsTest, StreamWriteUpdatesBaseMetadataAndQueriesStreamName) {
 
   EXPECT_TRUE(helpers::CheckFileContents(base, base_payload));
   EXPECT_TRUE(helpers::CheckFileContents(ads, ads_updated));
+}
+
+// Spec: [MS-FSA] 2.1.5.12.11 & Win32 GetFinalPathNameByHandleW -- open named
+// $DATA stream handles omit the ":$DATA" type suffix in FileNameInformation
+// and GetFinalPathNameByHandleW(VOLUME_NAME_NONE | FILE_NAME_NORMALIZED).
+// Opens canonical casing so suffix and prefix checks stay gated separately
+// from wrong-case normalization (StreamNormalizedNameReturnsStoredCasing).
+TEST_F(StreamsTest, StreamQueryNameInfoAndVolumeNameNone) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"ads_name_query.dat");
+  const std::wstring canonical_ads = base + L":Meta_Stream";
+  const std::wstring expected_suffix =
+      L"\\" + TempDir().Basename() + L"\\ads_name_query.dat:Meta_Stream";
+
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base"));
+  ASSERT_WIN32_OK(core::WriteFileContents(canonical_ads, "stream"));
+
+  auto h_ads = core::CreateWin32File(
+      canonical_ads, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_ads);
+
+  auto nt_name =
+      core::QueryFileNameInfo(h_ads.value->get(), /*normalized=*/false);
+  ASSERT_NT_STATUS(nt_name.status, STATUS_SUCCESS);
+  ASSERT_TRUE(nt_name.value.has_value());
+  EXPECT_TRUE(core::EndsWithExact(*nt_name.value, expected_suffix))
+      << "FileNameInformation '" << core::WideToUtf8(*nt_name.value)
+      << "' expected exact suffix '" << core::WideToUtf8(expected_suffix)
+      << "'";
+
+  auto final_none = core::QueryFinalPath(
+      h_ads.value->get(), VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+  ASSERT_WIN32_OK(final_none);
+  ASSERT_FALSE(final_none.value->empty());
+  EXPECT_EQ((*final_none.value)[0], L'\\');
+  EXPECT_NE(final_none.value->rfind(L"\\\\?\\", 0), size_t{0});
+  EXPECT_TRUE(core::EndsWithExact(*final_none.value, expected_suffix))
+      << "GetFinalPathNameByHandleW(VOLUME_NAME_NONE) '"
+      << core::WideToUtf8(*final_none.value) << "' expected exact suffix '"
+      << core::WideToUtf8(expected_suffix) << "'";
+}
+
+// Spec: [MS-FSA] 2.1.5.12.30 & Win32 GetFinalPathNameByHandleW -- normalized
+// name queries on a wrong-case named $DATA stream handle return the stream's
+// stored casing without a ":$DATA" suffix.
+TEST_F(StreamsTest, StreamNormalizedNameReturnsStoredCasing) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  // FileNormalizedNameInformation (class 48) is supported on local volumes on
+  // all builds and over SMB/UNC starting in Windows 10 1809 / Server 2019.
+  if (!IsLocalVolume()) {
+    REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  }
+
+  const std::wstring base = TestPath(L"ads_norm_name.dat");
+  const std::wstring canonical_ads = base + L":Meta_Stream";
+  const std::wstring lower_ads = base + L":meta_stream";
+  const std::wstring expected_suffix =
+      L"\\" + TempDir().Basename() + L"\\ads_norm_name.dat:Meta_Stream";
+
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base"));
+  ASSERT_WIN32_OK(core::WriteFileContents(canonical_ads, "stream"));
+
+  auto h_ads = core::CreateWin32File(
+      lower_ads, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_ads);
+
+  auto norm_name =
+      core::QueryFileNameInfo(h_ads.value->get(), /*normalized=*/true);
+  ASSERT_NT_STATUS(norm_name.status, STATUS_SUCCESS);
+  ASSERT_TRUE(norm_name.value.has_value());
+  EXPECT_TRUE(core::EndsWithExact(*norm_name.value, expected_suffix))
+      << "FileNormalizedNameInformation '" << core::WideToUtf8(*norm_name.value)
+      << "' expected exact suffix '" << core::WideToUtf8(expected_suffix)
+      << "'";
+
+  auto final_none = core::QueryFinalPath(
+      h_ads.value->get(), VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+  ASSERT_WIN32_OK(final_none);
+  EXPECT_TRUE(core::EndsWithExact(*final_none.value, expected_suffix))
+      << "GetFinalPathNameByHandleW(VOLUME_NAME_NONE) '"
+      << core::WideToUtf8(*final_none.value) << "' expected exact suffix '"
+      << core::WideToUtf8(expected_suffix) << "'";
+}
+
+// Spec: Win32 GetFinalPathNameByHandleW -- VOLUME_NAME_DOS |
+// FILE_NAME_NORMALIZED on an open named $DATA stream returns a "\\?\"-prefixed
+// path ending in ":<stream>" without a ":$DATA" suffix. Opens canonical casing
+// so Mount-Manager-registered targets stay gated separately from wrong-case
+// normalization (covered by StreamNormalizedNameReturnsStoredCasing).
+TEST_F(StreamsTest, StreamGetFinalPathNameDos) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"ads_final_dos.dat");
+  const std::wstring canonical_ads = base + L":Meta_Stream";
+  const std::wstring expected_suffix =
+      L"\\" + TempDir().Basename() + L"\\ads_final_dos.dat:Meta_Stream";
+
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base"));
+  ASSERT_WIN32_OK(core::WriteFileContents(canonical_ads, "stream"));
+
+  auto h_ads = core::CreateWin32File(
+      canonical_ads, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_ads);
+
+  auto final_dos = core::QueryFinalPath(h_ads.value->get(),
+                                        VOLUME_NAME_DOS | FILE_NAME_NORMALIZED);
+  ASSERT_WIN32_OK(final_dos);
+  EXPECT_EQ(final_dos.value->rfind(L"\\\\?\\", 0), size_t{0})
+      << "VOLUME_NAME_DOS path: " << core::WideToUtf8(*final_dos.value);
+  EXPECT_TRUE(core::EndsWithExact(*final_dos.value, expected_suffix))
+      << "GetFinalPathNameByHandleW(VOLUME_NAME_DOS) '"
+      << core::WideToUtf8(*final_dos.value) << "' expected exact suffix '"
+      << core::WideToUtf8(expected_suffix) << "'";
 }
 
 // Spec: [MS-FSA] 2.1.5.8 Byte-Range Lock -- exclusive byte-range locks on
@@ -975,7 +1277,10 @@ TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
       h_a1.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
       32, 0, &ov));
 
-  // Second handle on f:a is blocked for lock, read, and write in [0, 32).
+  // Second handle on f:a is blocked for lock and read in [0, 32) (conflicting
+  // WriteFile is covered separately by
+  // StreamByteRangeLockBlocksConflictingWrite so GAP-07 does not mask lock,
+  // read, sibling-isolation, or unlock checks).
   OVERLAPPED ov_try{};
   EXPECT_WIN32_ERROR(
       ::LockFileEx(h_a2.value->get(),
@@ -987,9 +1292,6 @@ TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
   DWORD xfer = 0;
   EXPECT_WIN32_ERROR(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr),
                      ERROR_LOCK_VIOLATION);
-  EXPECT_WIN32_ERROR(
-      ::WriteFile(h_a2.value->get(), "0123456789abcdef", 16, &xfer, nullptr),
-      ERROR_LOCK_VIOLATION);
 
   // Default stream f::$DATA and sibling stream f:b are completely unaffected.
   for (HANDLE sibling : {h_def.value->get(), h_b.value->get()}) {
@@ -1015,6 +1317,104 @@ TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
   ASSERT_WIN32_TRUE(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr));
   EXPECT_EQ(xfer, DWORD{16});
   ASSERT_WIN32_TRUE(::UnlockFileEx(h_a2.value->get(), 0, 32, 0, &ov_try));
+}
+
+// Spec: [MS-FSA] 2.1.5.4 & 2.1.5.8 -- an exclusive byte-range lock on a named
+// ADS blocks overlapping WriteFile from a peer handle without modifying bytes.
+TEST_F(StreamsTest, StreamByteRangeLockBlocksConflictingWrite) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring base = TestPath(L"lock_stream_write.dat");
+  const std::wstring stream_a = base + L":a";
+  const std::string initial(64, 'A');
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base"));
+  ASSERT_WIN32_OK(core::WriteFileContents(stream_a, initial));
+
+  auto h_a1 = core::CreateWin32File(stream_a, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+  auto h_a2 = core::CreateWin32File(stream_a, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_a1);
+  ASSERT_WIN32_OK(h_a2);
+
+  OVERLAPPED ov{};
+  ASSERT_WIN32_TRUE(::LockFileEx(
+      h_a1.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+      32, 0, &ov));
+
+  DWORD xfer = 99;
+  EXPECT_WIN32_ERROR(
+      ::WriteFile(h_a2.value->get(), "0123456789abcdef", 16, &xfer, nullptr),
+      ERROR_LOCK_VIOLATION);
+  EXPECT_EQ(xfer, DWORD{0});
+
+  ASSERT_WIN32_TRUE(::UnlockFileEx(h_a1.value->get(), 0, 32, 0, &ov));
+  EXPECT_TRUE(helpers::CheckFileContents(stream_a, initial));
+  ASSERT_WIN32_TRUE(SeekBegin(h_a2.value->get(), 0));
+  ASSERT_WIN32_TRUE(
+      ::WriteFile(h_a2.value->get(), "0123456789abcdef", 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+}
+
+// Spec: [MS-FSA] 2.1.5.8 Byte-Range Lock -- "f:a" and "f:a:$DATA" (and "f" and
+// "f::$DATA") share byte-range lock enforcement across handles.
+TEST_F(StreamsTest, StreamByteRangeLockSharedAcrossDataTypeAlias) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  auto check_pair = [](const char *label, std::wstring_view primary_path,
+                       std::wstring_view alias_path, char fill) {
+    SCOPED_TRACE(label);
+    auto h1 = core::CreateWin32File(primary_path, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    auto h2 = core::CreateWin32File(alias_path, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h1);
+    ASSERT_WIN32_OK(h2);
+
+    OVERLAPPED ov{};
+    ASSERT_WIN32_TRUE(::LockFileEx(
+        h1.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+        32, 0, &ov));
+
+    OVERLAPPED ov_try{};
+    const BOOL lock_ok = ::LockFileEx(
+        h2.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+        32, 0, &ov_try);
+    const DWORD lock_err = ::GetLastError();
+    EXPECT_FALSE(lock_ok);
+    if (lock_ok) {
+      ASSERT_WIN32_TRUE(::UnlockFileEx(h2.value->get(), 0, 32, 0, &ov_try));
+    } else {
+      EXPECT_WIN32_ERROR_CODE(lock_err, ERROR_LOCK_VIOLATION);
+    }
+    char buf[16]{};
+    DWORD xfer = 0;
+    EXPECT_WIN32_ERROR(
+        ::ReadFile(h2.value->get(), buf, sizeof(buf), &xfer, nullptr),
+        ERROR_LOCK_VIOLATION);
+
+    ASSERT_WIN32_TRUE(::UnlockFileEx(h1.value->get(), 0, 32, 0, &ov));
+    ASSERT_WIN32_TRUE(::LockFileEx(
+        h2.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+        32, 0, &ov_try));
+    ASSERT_WIN32_TRUE(
+        ::ReadFile(h2.value->get(), buf, sizeof(buf), &xfer, nullptr));
+    EXPECT_EQ(xfer, DWORD{16});
+    EXPECT_EQ(std::string(buf, xfer), std::string(16, fill));
+    ASSERT_WIN32_TRUE(::UnlockFileEx(h2.value->get(), 0, 32, 0, &ov_try));
+  };
+
+  const std::wstring base = TestPath(L"lock_stream_alias.dat");
+  const std::wstring stream_a = base + L":a";
+  ASSERT_WIN32_OK(core::WriteFileContents(base, std::string(64, '0')));
+  ASSERT_WIN32_OK(core::WriteFileContents(stream_a, std::string(64, 'A')));
+
+  check_pair("named_stream", stream_a, stream_a + L":$DATA", 'A');
+  check_pair("default_stream", base, base + L"::$DATA", '0');
 }
 
 // Spec: [MS-FSA] 2.1.5.10 & [MS-FSCC] 2.3 -- sparse FSCTLs deallocate holes

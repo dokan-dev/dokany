@@ -532,8 +532,20 @@
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
           "gap": "GAP-06"
         },
-        "StreamsTest.MountRootHandleRelativeStreamRenameAndFcbIdentity": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:580-645) drops the leading '\\' while keeping relatedFileName->Length on handle-relative mount-root ADS opens (storing L\":stream\\0\" in Vcb->FcbTable, splitting FCB identity from L\"\\:stream\") and PopulateRenameEventInformations (sys/fileinfo.c:524-530) treats L':' at index 0 as absent, breaking same-base stream rename (#1472)",
+        "StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) sets DOKAN_FCB_STATE_DELETE_PENDING only on the target file's FCB, so DokanCompleteQueryInformation overwrites FileStandardInformation.DeletePending with FALSE on open sibling named-stream handles",
+          "gap": "GAP-37"
+        },
+        "StreamsTest.HandleRelativeAlternateStreamOpenFromDefaultDataAlias": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) retains trailing '::$DATA' in Fcb->FileName and concatenates handle-relative ':rel_ads' verbatim as 'base::$DATA:rel_ads', failing with STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-34"
+        },
+        "StreamsTest.MountRootHandleRelativeStreamFcbIdentity": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) drops the leading '\\' while keeping relatedFileName->Length on handle-relative mount-root ADS opens, storing L\":stream\\0\" in Vcb->FcbTable and splitting FCB identity from L\"\\:stream\" (#1472)",
+          "gap": "GAP-33"
+        },
+        "StreamsTest.MountRootHandleRelativeStreamRename": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) drops the leading '\\' on handle-relative mount-root ADS opens and PopulateRenameEventInformations (sys/fileinfo.c) treats L':' at index 0 as absent, breaking same-base stream rename (#1472)",
           "gap": "GAP-33"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
@@ -544,13 +556,33 @@
           "reason": "Dokan does not support sparse files or sparse alternate data streams",
           "gap": "GAP-24"
         },
-        "StreamsTest.StreamIndependentByteRangeLocks": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess across handles",
+        "StreamsTest.StreamByteRangeLockBlocksConflictingWrite": {
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess across handles",
           "gap": "GAP-07"
         },
-        "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName": {
+        "StreamsTest.StreamByteRangeLockSharedAcrossDataTypeAlias": {
+          "reason": "dokan3.sys does not strip trailing ':$DATA' / '::$DATA' when building Fcb->FileName (sys/create.c), splitting Vcb->FcbTable entries and kernel byte-range locks across stream-type aliases",
+          "gap": "GAP-34"
+        },
+        "StreamsTest.StreamDeletePendingSharedAcrossDataTypeAlias": {
+          "reason": "dokan3.sys does not strip trailing ':$DATA' / '::$DATA' when building Fcb->FileName (sys/create.c), splitting Vcb->FcbTable entries and DeletePending state across stream-type aliases",
+          "gap": "GAP-34"
+        },
+        "StreamsTest.StreamGetFinalPathNameDos": {
           "reason": "GetFinalPathNameByHandleW(VOLUME_NAME_DOS) on alternate stream handle requires Mount Manager registration (/o)",
           "gap": "GAP-13"
+        },
+        "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
+          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
+          "gap": "GAP-13"
+        },
+        "StreamsTest.StreamRenameFromExplicitDataTypeAlias": {
+          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) scans backward for the last ':' in uncanonicalized Fcb->FileName, rewriting ':$DATA' / '::$DATA' instead of replacing the source stream component",
+          "gap": "GAP-34"
+        },
+        "StreamsTest.StreamRenameQualifiedSameFileTargetRejected": {
+          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) accepts fully qualified and directory-relative same-file stream rename targets instead of rejecting them",
+          "gap": "GAP-35"
         },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
@@ -583,7 +615,7 @@
       "xfails": {},
       "remove_xfails": [
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats",
-        "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName"
+        "StreamsTest.StreamGetFinalPathNameDos"
       ]
     },
     "mirror_mntmgr": {
@@ -592,7 +624,7 @@
       "xfails": {},
       "remove_xfails": [
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats",
-        "StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName"
+        "StreamsTest.StreamGetFinalPathNameDos"
       ]
     },
     "mirror_unc": {
@@ -799,6 +831,11 @@
         "SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
+        },
+        "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
+          "reason": "dokan3.sys FileNormalizedNameInformation returns caller-supplied stream casing instead of canonical stored casing (normalized casing asserted on UNC starting build 17763)",
+          "gap": "GAP-13",
+          "os_min_build": 17763
         },
         "StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails stream rename with STATUS_OBJECT_PATH_NOT_FOUND instead of STATUS_INVALID_PARAMETER on UNC mounts because the UNC prefix is not stripped",

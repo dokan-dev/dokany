@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-33`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-37`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -83,6 +83,10 @@ under `baselines/`.
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
 | [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
 | [GAP-33](#gap-33-handle-relative-mount-root-ads-fcb-key-and-stream-rename) | Handle-Relative Mount-Root ADS FCB Key and Stream Rename | `memfs`, `mirror` | Semantic Bug |
+| [GAP-34](#gap-34-data-stream-type-suffix-not-canonicalized-in-fcb-keys) | `:$DATA` Stream-Type Suffix Not Canonicalized in FCB Keys | `memfs`, `mirror` | Semantic Bug |
+| [GAP-35](#gap-35-qualified-and-relative-same-file-stream-rename-targets-accepted) | Qualified and Relative Same-File Stream Rename Targets Accepted | `memfs`, `mirror` | Semantic Bug |
+| [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
+| [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -359,7 +363,7 @@ both `memfs` and `mirror`.
 - `LocksOplocksTest.ExclusiveLockBlocksOverlappingWriteFromOtherHandle`
   (`memfs`, `mirror`)
 - `LocksOplocksTest.SharedLocksBlockWritesOnAllHandles` (`memfs`, `mirror`)
-- `StreamsTest.StreamIndependentByteRangeLocks` (`memfs`, `mirror`)
+- `StreamsTest.StreamByteRangeLockBlocksConflictingWrite` (`memfs`, `mirror`)
 
 ### GAP-08: Mapped-View Coherence and No-Buffering Alignment
 
@@ -551,7 +555,8 @@ I/O-manager-prefilled `AccessInformation` and `ModeInformation` fields (unlike
 FastFAT/NTFS, which skip those sub-structs). `DokanDispatchQueryInformation`
 (`sys/fileinfo.c`) routes `FileNormalizedNameInformation` to
 `FillNameInformation`, returning `Fcb->FileName` in caller casing rather than
-canonical on-disk casing, and `DokanCompleteQueryInformation`
+canonical on-disk casing (including for alternate data streams), and
+`DokanCompleteQueryInformation`
 (`sys/fileinfo.c:229-281`) omits `FileStandardLinkInformation` (class 54) from
 its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 `DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:314`) hardcodes
@@ -621,8 +626,9 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.ReadDirectoryChangesStreamRename` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch`
   (`memfs`, `mirror`)
-- `StreamsTest.StreamWriteUpdatesBaseMetadataAndQueriesStreamName`
-  (`mirror` without `/o`)
+- `StreamsTest.StreamGetFinalPathNameDos` (`mirror` without `/o`)
+- `StreamsTest.StreamNormalizedNameReturnsStoredCasing`
+  (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1108,9 +1114,10 @@ Per [MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] and
 [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], opening a named
 alternate data stream on the volume root handle-relative to a root handle
 (`RootDirectory = root_h`, `ObjectName = L":<stream>"`) must resolve to the
-same stream identity and share-access reservation as an absolute
-`"\:<stream>"` open and support same-base stream rename (`":<new>"` with
-`RootDirectory == NULL`).
+same stream identity (including `FileNameInformation` starting with `\` without
+an embedded NUL, share-access reservation, byte-range locks, and `DeletePending`
+state) as an absolute `"\:<stream>"` open and support same-base stream rename
+(`":<new>"` with `RootDirectory == NULL`).
 
 **Observed Dokan Behavior:**
 In `DokanDispatchCreate` (`sys/create.c:580-645`), when `relatedFileName` is
@@ -1120,14 +1127,131 @@ includes `relatedFileName->Length` (`sizeof(WCHAR)`) even though
 `Fcb->FileName = L":stream\0"` (with a trailing embedded NUL) in
 `Vcb->FcbTable` instead of `L"\\:stream"`. As a result, handle-relative and
 absolute opens of the same mount-root stream map to distinct FCBs (breaking
-cross-path share-access enforcement), and `PopulateRenameEventInformations`
-(`sys/fileinfo.c:517-523`) mistakes `L':'` at index `0` for "not found",
-appending the target stream name after the embedded NUL instead of replacing
-the stream suffix (tracked in #1472).
+cross-path kernel identity, byte-range locks, and `DeletePending` sharing), and
+`PopulateRenameEventInformations` (`sys/fileinfo.c:517-523`) mistakes `L':'` at
+index `0` for "not found", appending the target stream name after the embedded
+NUL instead of replacing the stream suffix (tracked in #1472).
 
 **Covered Tests:**
 
-- `StreamsTest.MountRootHandleRelativeStreamRenameAndFcbIdentity`
+- `StreamsTest.MountRootHandleRelativeStreamFcbIdentity` (`memfs`, `mirror`)
+- `StreamsTest.MountRootHandleRelativeStreamRename` (`memfs`, `mirror`)
+
+### GAP-34: `:$DATA` Stream-Type Suffix Not Canonicalized in FCB Keys
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.1 (Open of a File) and
+2.1.5.8 (Byte-Range Lock)][ms-fsa-events],
+[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp],
+[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], and
+[`ZwCreateFile`][wdk-zwcreatefile] (verified against NTFS on Windows 10 build
+19045 and Windows 11 build 26200), `"file:stream"` aliases `"file:stream:$DATA"`
+and `"file"` aliases `"file::$DATA"`. Both forms refer to the same open stream
+for byte-range locks and `DeletePending` propagation/clearing, support same-base
+stream renames from the explicit-type handle, and allow opening `":rel_ads"`
+relative to a `"file::$DATA"` handle.
+
+**Observed Dokan Behavior:**
+`DokanDispatchCreate` (`sys/create.c:578-644`) keeps any trailing `:$DATA` or
+`::$DATA` stream-type suffix verbatim in `Fcb->FileName` instead of stripping it
+to the canonical form used in `Vcb->FcbTable`. Opening shorthand and explicit
+forms therefore creates separate FCBs with independent `FileLock` and
+`DeletePending` state, concatenates handle-relative `":rel_ads"` onto
+`"base::$DATA"` as `"base::$DATA:rel_ads"` (failing with
+`STATUS_OBJECT_NAME_INVALID`), and causes `PopulateRenameEventInformations`
+(`sys/fileinfo.c:512-530`)—which scans backward for the final `L':'`—to replace
+`:$DATA` instead of the source stream name.
+
+**Covered Tests:**
+
+- `StreamsTest.HandleRelativeAlternateStreamOpenFromDefaultDataAlias`
+  (`memfs`, `mirror`)
+- `StreamsTest.StreamByteRangeLockSharedAcrossDataTypeAlias` (`memfs`, `mirror`)
+- `StreamsTest.StreamDeletePendingSharedAcrossDataTypeAlias` (`memfs`, `mirror`)
+- `StreamsTest.StreamRenameFromExplicitDataTypeAlias` (`memfs`, `mirror`)
+
+### GAP-35: Qualified and Relative Same-File Stream Rename Targets Accepted
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
+[`FILE_RENAME_INFORMATION`][wdk-rename-info] (verified against NTFS on Windows
+10 build 19045 and Windows 11 build 26200), a stream rename must supply a bare
+`":<stream>"` target with `RootDirectory == NULL`. Passing a fully qualified NT
+path (`\??\...\file:dst`) or a directory-relative path (`file:dst` with
+`RootDirectory` set to the parent directory) targeting the same file fails with
+`STATUS_INVALID_PARAMETER` on a named-stream handle and
+`STATUS_OBJECT_NAME_INVALID` on a default-stream handle.
+
+**Observed Dokan Behavior:**
+`PopulateRenameEventInformations` (`sys/fileinfo.c:509-559`) expands bare
+`":dst"` to `"\dir\file:dst"` and passes fully qualified
+(`targetFileObject->FileName`) and `RootDirectory`-relative (`file:dst`) targets
+through in the same serialized full-path format without rejecting colon-bearing
+non-stream-syntax targets, so both `memfs` and `mirror` treat them as valid
+same-file stream renames (on `mirror_unc`, the fully qualified target fails
+earlier under `GAP-03` because `Dcb->UNCName` remains prefixed, while the
+directory-relative target hits `GAP-35`).
+
+**Covered Tests:**
+
+- `StreamsTest.StreamRenameQualifiedSameFileTargetRejected` (`memfs`, `mirror`)
+
+### GAP-36: `memfs` Reports Directory Flag on Directory Named `$DATA` Streams
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSCC 2.4.7 (`FileBasicInformation`) and 2.4.47
+(`FileStandardInformation`)][ms-fscc-fileinfo] (verified against NTFS on Windows
+10 build 19045 and Windows 11 build 26200), a named `$DATA` stream attached to a
+directory is a data stream rather than a directory: `FILE_ATTRIBUTE_DIRECTORY`
+is clear in `FileBasicInformation.FileAttributes` and
+`FileStandardInformation.Directory` is `FALSE`.
+
+**Observed Dokan Behavior:**
+`filenode::fill_file_information` (`samples/dokan_memfs/filenode.cpp:569`)
+copies the owning directory's `attributes` (including
+`FILE_ATTRIBUTE_DIRECTORY`) verbatim onto named `$DATA` stream queries, and
+`DokanFillFileStandardInfo` (`dokan/fileinfo.c:133-134`) derives
+`StandardInfo->Directory` directly from `FILE_ATTRIBUTE_DIRECTORY`. `mirror`
+passes because the backing NTFS volume clears `FILE_ATTRIBUTE_DIRECTORY` on the
+directory's named stream handle.
+
+**Covered Tests:**
+
+- `StreamsTest.DirectoryStreamStandardInfoReportsNotDirectory` (`memfs`)
+
+### GAP-37: Base-File DeletePending Not Visible on Open Named `$DATA` Streams
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp] and
+[MS-FSCC 2.4.47 (`FileStandardInformation`)][ms-fscc-fileinfo] (verified against
+NTFS on Windows 10 build 19045 and Windows 11 build 26200), marking a file's
+base stream for deletion causes `FileStandardInformation.DeletePending` queried
+on an already-open named `$DATA` stream handle of that file to report `TRUE`.
+
+**Observed Dokan Behavior:**
+`DokanCompleteSetInformation` (`sys/fileinfo.c:949`) sets
+`DOKAN_FCB_STATE_DELETE_PENDING` only on the base file's `DokanFCB`, leaving
+open sibling named-stream FCBs unchanged. Because `DokanFillFileStandardInfo`
+(`dokan/fileinfo.c:132`) initializes `StandardInfo->DeletePending` to `FALSE`
+and `DokanCompleteQueryInformation` (`sys/fileinfo.c:244, 264`) overwrites it
+from the queried handle's own `DokanFCB`, querying `FileStandardInformation` on
+an open named `$DATA` stream continues to report `FALSE`.
+
+**Covered Tests:**
+
+- `StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream`
   (`memfs`, `mirror`)
 
 <!-- markdownlint-disable MD013 -->
