@@ -138,6 +138,14 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
 ## Crashes and hangs
 
 - **BugCheck:** the guest writes a kernel memory dump and reboots; the host copies `C:\Windows\MEMORY.DMP`.
+  Test VMs set `CrashControl\AlwaysKeepMemoryDump=1` at runtime (alongside
+  `ClearPageFileAtShutdown=0`) so Windows keeps `MEMORY.DMP` on the 20 GiB disk.
+  If `MEMORY.DMP` is missing or cannot be collected after a crash,
+  `run_vm_tests.sh` collects the newest non-empty `C:\Windows\Minidump\*.dmp`
+  as `MINIDUMP.DMP.7z` (analyzed by `analyze_crash_dumps.ps1` as a fallback,
+  though `crash-selftest` still requires `MEMORY.DMP`) and logs `C:` free space,
+  pagefile usage, `CrashControl` values, and recent dump-related `System`
+  events.
 - **Hang:** if a shard exceeds its wall-clock timeout (`GUEST_TEST_TIMEOUT`, default 1800s) or
   produces no SSH output for `GUEST_IDLE_TIMEOUT` (default 300s), or SSH stops answering while the VM
   still runs, the host captures pre-NMI QEMU monitor diagnostics and injects an NMI through the QEMU

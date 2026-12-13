@@ -300,6 +300,7 @@ foreach ($psFile in @(
     'scripts/ci/vm/run_guest_tests.ps1',
     'scripts/ci/vm/run_guest_bench.ps1',
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
+    'scripts/ci/analyze_crash_dumps.ps1',
     'scripts/ci/build_and_package.ps1',
     'scripts/ci/build_bench_payload.ps1',
     'scripts/ci/build_test_tools.ps1',
@@ -1214,7 +1215,19 @@ case "$cmd" in
   *'C:\Windows\MEMORY.DMP'*)
     if [[ "${MOCK_HAS_DUMP:-0}" == "1" ]]; then
       exit 42
+    elif [[ -n "${MOCK_MINIDUMP_NAME:-}" ]]; then
+      exit 43
     fi
+    ;;
+  *'C:\Windows\Minidump'*)
+    if [[ -n "${MOCK_MINIDUMP_NAME:-}" ]]; then
+      printf '%s\n' "$MOCK_MINIDUMP_NAME"
+    fi
+    ;;
+  *"Crash-dump System events"*)
+    : > "$MOCK_STATE/missing_dump_diag_ran"
+    printf 'C: FreeBytes=10000000000 UsedBytes=10000000000\n'
+    printf '[2026-12-13T00:00:00Z] Id=162 Level=Information Provider=volmgr :: stub\n'
     ;;
   *"Stop-Computer"*)
     if [[ -f "$MOCK_STATE/qemu.pid" ]]; then
@@ -1240,7 +1253,14 @@ if [[ -n "${MOCK_STATE:-}" ]]; then
       echo "scp: simulated failure" >&2
       exit 1
     elif [[ "$arg" == *":C:/Windows/MEMORY.DMP" && "${MOCK_HAS_DUMP:-0}" == "1" ]]; then
+      if [[ "${MOCK_FAIL_DUMP_SCP:-0}" == "1" ]]; then
+        echo "scp: simulated MEMORY.DMP copy failure" >&2
+        exit 1
+      fi
       printf 'PAGEDU64-stub-dump\n' > "$last_arg"
+    elif [[ "$arg" == *":C:/Windows/Minidump/"* ]]; then
+      printf '%s\n' "$arg" >> "$MOCK_STATE/scp_minidump_srcs"
+      printf 'MDMP-stub-minidump\n' > "$last_arg"
     elif [[ "$arg" == *":C:/ci/guest_tests.log" && "${MOCK_WRITE_GUEST_LOG:-0}" == "1" ]]; then
       printf 'stub guest log\n' > "${last_arg%/}/guest_tests.log"
     elif [[ -f "$arg" ]]; then
@@ -1581,6 +1601,11 @@ if [[ "$clear_pf_count" != "2" ]]; then
   echo "FAIL (3e): expected ClearPageFileAtShutdown reset once per scenario (2), got $clear_pf_count" >&2
   exit 1
 fi
+always_keep_count="$(grep -Fc 'AlwaysKeepMemoryDump' "$STATE_3E/clear_pagefile_cmds" 2>/dev/null || true)"
+if [[ "${always_keep_count:-0}" != "2" ]]; then
+  echo "FAIL (3e): expected AlwaysKeepMemoryDump set once per scenario (2), got ${always_keep_count:-0}" >&2
+  exit 1
+fi
 
 # 3f. Unexpected reboot during PreReboot fails the installer shard before PostReboot.
 STATE_3F="$VM_TEST_DIR/state-3f"
@@ -1636,7 +1661,7 @@ fi
 # and reset-attempt screenshots, waits for hd0 info blockstats writes to quiesce before each system_reset,
 # retries system_reset on the same persisted overlay (without restarting QEMU), and recovers MEMORY.DMP.7z
 # and guest_tests.log.
-# Launch 3h, 3i, and 3j concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
+# Launch 3h-3n concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
 STATE_3H="$VM_TEST_DIR/state-3h"
 RES_3H="$VM_TEST_DIR/results-3h"
 mkdir -p "$STATE_3H" "$RES_3H"
@@ -1706,12 +1731,100 @@ PATH="$MOCK_BIN:$PATH" \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3J" shard1 bugcheck > "$OUT_3J" 2>&1 &
 pid_3j=$!
 
+STATE_3K="$VM_TEST_DIR/state-3k"
+RES_3K="$VM_TEST_DIR/results-3k"
+mkdir -p "$STATE_3K" "$RES_3K"
+OUT_3K="$VM_TEST_DIR/out-3k.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2234 \
+  MOCK_STATE="$STATE_3K" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_SSH_FAIL_UNTIL_RESET=1 \
+  MOCK_MINIDUMP_NAME="121326-5703-01.dmp" \
+  MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  DISK_QUIESCE_TIMEOUT=0 \
+  CRASH_RESET_ATTEMPTS=2 \
+  CRASH_RESET_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3K" shard2 > "$OUT_3K" 2>&1 &
+pid_3k=$!
+
+STATE_3L="$VM_TEST_DIR/state-3l"
+RES_3L="$VM_TEST_DIR/results-3l"
+mkdir -p "$STATE_3L" "$RES_3L"
+OUT_3L="$VM_TEST_DIR/out-3l.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2235 \
+  MOCK_STATE="$STATE_3L" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_MINIDUMP_NAME="121326-9999-01.DMP" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3L" shard1 bugcheck > "$OUT_3L" 2>&1 &
+pid_3l=$!
+
+STATE_3M="$VM_TEST_DIR/state-3m"
+RES_3M="$VM_TEST_DIR/results-3m"
+mkdir -p "$STATE_3M" "$RES_3M"
+OUT_3M="$VM_TEST_DIR/out-3m.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2236 \
+  MOCK_STATE="$STATE_3M" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_MINIDUMP_NAME="../evil.dmp" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3M" shard1 > "$OUT_3M" 2>&1 &
+pid_3m=$!
+
+STATE_3N="$VM_TEST_DIR/state-3n"
+RES_3N="$VM_TEST_DIR/results-3n"
+mkdir -p "$STATE_3N" "$RES_3N"
+OUT_3N="$VM_TEST_DIR/out-3n.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2237 \
+  MOCK_STATE="$STATE_3N" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_SSH_FAIL_UNTIL_RESET=1 \
+  MOCK_HAS_DUMP=1 \
+  MOCK_FAIL_DUMP_SCP=1 \
+  MOCK_MINIDUMP_NAME="121326-7777-01.dmp" \
+  MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
+  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  DISK_QUIESCE_TIMEOUT=0 \
+  CRASH_RESET_ATTEMPTS=2 \
+  CRASH_RESET_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3N" shard1 > "$OUT_3N" 2>&1 &
+pid_3n=$!
+
 rc_3h=0
 wait "$pid_3h" || rc_3h=$?
 rc_3i=0
 wait "$pid_3i" || rc_3i=$?
 rc_3j=0
 wait "$pid_3j" || rc_3j=$?
+rc_3k=0
+wait "$pid_3k" || rc_3k=$?
+rc_3l=0
+wait "$pid_3l" || rc_3l=$?
+rc_3m=0
+wait "$pid_3m" || rc_3m=$?
+rc_3n=0
+wait "$pid_3n" || rc_3n=$?
 if [[ $rc_3h -eq 0 ]]; then
   echo "FAIL (3h): expected non-zero exit for shard2 after crash recovery" >&2
   cat "$OUT_3H" >&2
@@ -1739,6 +1852,7 @@ for expected in \
   }
 done
 [[ -s "$RES_3H/MEMORY.DMP.7z" ]] || { echo "FAIL (3h): MEMORY.DMP.7z was not recovered" >&2; exit 1; }
+[[ ! -e "$RES_3H/MINIDUMP.DMP.7z" && ! -e "$STATE_3H/missing_dump_diag_ran" ]] || { echo "FAIL (3h): unexpected minidump fallback or missing-dump diagnostics when MEMORY.DMP succeeded" >&2; exit 1; }
 [[ -s "$RES_3H/guest_tests.log" ]] || { echo "FAIL (3h): guest_tests.log was not recovered" >&2; exit 1; }
 [[ ! -e "$RES_3H/no-ssh-reset-attempt-2.ppm" ]] || { echo "FAIL (3h): unexpected screenshot for successful reset attempt 2" >&2; exit 1; }
 python3 -B - "$RES_3H" "$STATE_3H/monitor_cmds" <<'PY'
@@ -1854,7 +1968,90 @@ assert "SELFTEST_OS: ${{ (inputs.os != '' && inputs.os != 'all') && inputs.os ||
 assert 'image_cache_key.sh "$SELFTEST_OS"' in wf
 assert 'image_cache_key.sh server2022' in wf  # vm-installer-test only
 assert wf.count('image_cache_key.sh server2022') == 1, 'crash-selftest must not hardcode server2022'
+assert wf.count('!${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z') == 3, 'vm-logs uploads must exclude MINIDUMP.DMP.7z'
+assert wf.count('for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do') == 3, 'all 3 VM jobs must stage MINIDUMP.DMP.7z'
+with open('scripts/ci/vm/run_guest_tests.ps1', encoding='utf-8') as f:
+    guest_ps = f.read()
+assert "'AlwaysKeepMemoryDump' -Type DWord -Value 1" in guest_ps, 'run_guest_tests.ps1 must set AlwaysKeepMemoryDump=1'
 PY
+
+# 3k. Missing MEMORY.DMP with a fallback minidump after system_reset collects MINIDUMP.DMP.7z,
+# logs missing-dump diagnostics, preserves the missing-MEMORY.DMP error, and fails the shard.
+if [[ $rc_3k -eq 0 ]]; then
+  echo "FAIL (3k): expected non-zero exit when only a fallback minidump is collected" >&2
+  cat "$OUT_3K" >&2
+  exit 1
+fi
+[[ ! -e "$RES_3K/MEMORY.DMP.7z" && -s "$RES_3K/MINIDUMP.DMP.7z" ]] || {
+  echo "FAIL (3k): expected MINIDUMP.DMP.7z without MEMORY.DMP.7z" >&2
+  cat "$OUT_3K" >&2
+  exit 1
+}
+[[ -f "$STATE_3K/missing_dump_diag_ran" ]] || {
+  echo "FAIL (3k): expected missing-dump diagnostics when MEMORY.DMP is absent" >&2
+  cat "$OUT_3K" >&2
+  exit 1
+}
+for expected in \
+    "MINIDUMP.DMP.7z:" \
+    "121326-5703-01.dmp" \
+    "guest required system_reset recovery but Windows wrote no MEMORY.DMP." \
+    "Provider=volmgr :: stub" \
+    "Crash dump collected:  false" \
+    "Minidump collected:    true"; do
+  grep -Fq "$expected" "$OUT_3K" || {
+    echo "FAIL (3k): output missing '$expected'" >&2
+    cat "$OUT_3K" >&2
+    exit 1
+  }
+done
+
+# 3l. simulate=bugcheck still fails when only a fallback minidump is present (never masks missing
+# MEMORY.DMP), while still collecting MINIDUMP.DMP.7z and logging missing-dump diagnostics.
+if [[ $rc_3l -eq 0 ]]; then
+  echo "FAIL (3l): expected simulate=bugcheck to fail when only a minidump was collected" >&2
+  cat "$OUT_3L" >&2
+  exit 1
+fi
+[[ ! -e "$RES_3L/MEMORY.DMP.7z" && -s "$RES_3L/MINIDUMP.DMP.7z" && -f "$STATE_3L/missing_dump_diag_ran" ]] || {
+  echo "FAIL (3l): expected MINIDUMP.DMP.7z and missing-dump diagnostics on self-test" >&2
+  cat "$OUT_3L" >&2
+  exit 1
+}
+grep -Fq 'Minidump collected:    true' "$OUT_3L" || {
+  echo "FAIL (3l): output missing Minidump collected: true" >&2
+  cat "$OUT_3L" >&2
+  exit 1
+}
+
+# 3m. Unsafe minidump filename from the guest is rejected before calling scp.
+if [[ $rc_3m -eq 0 ]]; then
+  echo "FAIL (3m): expected non-zero exit when minidump filename is rejected" >&2
+  exit 1
+fi
+[[ ! -e "$RES_3M/MINIDUMP.DMP.7z" && ! -e "$STATE_3M/scp_minidump_srcs" && -f "$STATE_3M/missing_dump_diag_ran" ]] || {
+  echo "FAIL (3m): expected unsafe minidump name to be skipped without invoking scp" >&2
+  cat "$OUT_3M" >&2
+  exit 1
+}
+
+# 3n. When MEMORY.DMP exists (dump_rc=42) but scp fails, falls back to MINIDUMP.DMP.7z and logs
+# missing-dump diagnostics without falsely claiming Windows wrote no MEMORY.DMP.
+if [[ $rc_3n -eq 0 ]]; then
+  echo "FAIL (3n): expected non-zero exit when MEMORY.DMP scp fails" >&2
+  cat "$OUT_3N" >&2
+  exit 1
+fi
+[[ ! -e "$RES_3N/MEMORY.DMP.7z" && -s "$RES_3N/MINIDUMP.DMP.7z" && -f "$STATE_3N/missing_dump_diag_ran" ]] || {
+  echo "FAIL (3n): expected fallback MINIDUMP.DMP.7z and diagnostics after MEMORY.DMP scp failure" >&2
+  cat "$OUT_3N" >&2
+  exit 1
+}
+if grep -Fq 'Windows wrote no MEMORY.DMP.' "$OUT_3N"; then
+  echo "FAIL (3n): must not claim Windows wrote no MEMORY.DMP when dump_rc=42" >&2
+  cat "$OUT_3N" >&2
+  exit 1
+fi
 
 echo "run_vm_tests.sh boot retry, idle watchdog, crash reset recovery, installer shard, & monitor stall diagnostics unit tests passed."
 
