@@ -31,6 +31,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Kernel - Acquire FCB `MainResource` (shared when already held, exclusive
+  otherwise) before `PagingIoResource` in `DokanAcquireForCcFlush` (reversed in
+  `DokanReleaseForCcFlush`, preserving critical-region nesting), hold
+  `MainResource` exclusive across `DataSectionObject` flush, purge, and
+  cache-map teardown in `DokanFlushAndPurgeFcb`, and drain lock-free paging I/O
+  first (deferring `IRP_MJ_CREATE`/`IRP_MJ_CLEANUP` cancellation to the
+  pre-allocated cancel work item) in unmount, timeout, and batched-completion
+  loops so flushes cannot deadlock behind FCB-locking cancellations (#1060).
 - Breaking / Kernel & Library - Remove redundant `FileName` / `DirectoryName`
   payloads from the 11 handle-scoped `EVENT_CONTEXT.Operation.*` wire structs in
   `sys/public.h` (keeping `CREATE_CONTEXT`, `VOLUME_CONTEXT`, and

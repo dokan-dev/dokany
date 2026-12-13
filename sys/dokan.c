@@ -116,11 +116,20 @@ NTSTATUS DokanAcquireForCcFlush(__in PFILE_OBJECT FileObject,
   // within CcFlushCache would be doing, if we did not bother implementing
   // this function. The only point of implementing it is because our specific
   // incantation for acquiring the same locks will get this instrumented when
-  // enable lock debugging is on.
+  // enable lock debugging is on. In places where we need the FCB lock more
+  // broadly, we acquire it at the CcFlushCache call site.
   UNREFERENCED_PARAMETER(DeviceObject);
   PDokanCCB ccb = (PDokanCCB)FileObject->FsContext2;
   if (ccb != NULL) {
+    if (ExIsResourceAcquiredSharedLite(ccb->Fcb->AdvancedFCBHeader.Resource)) {
+      DokanFCBLockRO(ccb->Fcb);
+    } else {
+      DokanFCBLockRW(ccb->Fcb);
+    }
     DokanPagingIoLockRO(ccb->Fcb);
+    // Both of the lock acquisition calls above enter a critical region. We want
+    // to leave the critical region index at the value we had on entry.
+    KeLeaveCriticalRegion();
     KeLeaveCriticalRegion();
   }
   return STATUS_SUCCESS;
@@ -133,9 +142,12 @@ NTSTATUS DokanReleaseForCcFlush(__in PFILE_OBJECT FileObject,
   UNREFERENCED_PARAMETER(DeviceObject);
   PDokanCCB ccb = (PDokanCCB)FileObject->FsContext2;
   if (ccb != NULL) {
-    // The unlock calls below expect to be in their own critical region index.
+    // Both of the unlock calls below expect to be in their own critical region
+    // index.
+    KeEnterCriticalRegion();
     KeEnterCriticalRegion();
     DokanPagingIoUnlock(ccb->Fcb);
+    DokanFCBUnlock(ccb->Fcb);
   }
   return STATUS_SUCCESS;
 }

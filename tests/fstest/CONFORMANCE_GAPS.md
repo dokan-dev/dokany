@@ -316,7 +316,7 @@ must strip `FILE_WRITE_DATA` and `FILE_APPEND_DATA` when
 `FileAccessInformation`.
 
 **Observed Dokan Behavior:**
-`EVENT_INFORMATION.Operation.Create` (`sys/public.h:352-355`) carries no
+`EVENT_INFORMATION.Operation.Create` (`sys/public.h:329-332`) carries no
 `GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c:1298-1382`)
 never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
 `mirror` can narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted rights
@@ -348,7 +348,7 @@ writes even from the locking handle) with `STATUS_FILE_LOCK_CONFLICT`
 **Observed Dokan Behavior:**
 `DokanCommonLockControl` (`sys/lock.c`) stores kernel-mode locks in
 `fcb->FileLock` via `FsRtlProcessFileLock`, and `DokanDispatchRead`
-(`sys/read.c:233`) calls `FsRtlCheckLockForReadAccess`, but
+(`sys/read.c:227`) calls `FsRtlCheckLockForReadAccess`, but
 `DokanDispatchWrite` (`sys/write.c`) never calls
 `FsRtlCheckLockForWriteAccess`. As a result, `WriteFile` succeeds across
 conflicting exclusive and shared locks on both main and alternate streams on
@@ -512,7 +512,7 @@ evaluate a new `FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`).
 `FileIdBothDirectoryInformation`) populate 64-bit `FileId` and 128-bit
 `FILE_ID_128` values across both `memfs` and `mirror`. However,
 `DokanQueryDirectory` and `DokanCompleteDirectoryControl`
-(`sys/directory.c:121-153, 316`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
+(`sys/directory.c:118-149, 299`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
 alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`) (unconditionally advancing
 `ccb->Context`) and ignore a new `QueryDirectory.FileName` pattern whenever
 `initial == FALSE`, including when `SL_RESTART_SCAN` is set (replaying the
@@ -544,7 +544,7 @@ and volume-registered mounts resolve DOS and volume-GUID paths (including on
 alternate data stream handles).
 
 **Observed Dokan Behavior:**
-`DokanCompleteQueryInformation` (`sys/fileinfo.c:256-288`) runs `RtlZeroMemory`
+`DokanCompleteQueryInformation` (`sys/fileinfo.c:221-257`) runs `RtlZeroMemory`
 and overwrites the entire `FILE_ALL_INFORMATION` buffer from user mode,
 refilling only `Position`, `DeletePending`, and `Name`—wiping the
 I/O-manager-prefilled `AccessInformation` and `ModeInformation` fields (unlike
@@ -552,20 +552,20 @@ FastFAT/NTFS, which skip those sub-structs). `DokanDispatchQueryInformation`
 (`sys/fileinfo.c`) routes `FileNormalizedNameInformation` to
 `FillNameInformation`, returning `Fcb->FileName` in caller casing rather than
 canonical on-disk casing, and `DokanCompleteQueryInformation`
-(`sys/fileinfo.c:239-291`) omits `FileStandardLinkInformation` (class 54) from
+(`sys/fileinfo.c:229-281`) omits `FileStandardLinkInformation` (class 54) from
 its `DokanFCBIsPendingDeletion(fcb)` overwrite while
-`DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:312`) hardcodes
+`DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:314`) hardcodes
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
-(`sys/write.c:352`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
+(`sys/write.c:330-341`) suppresses `FILE_NOTIFY_CHANGE_SIZE` on sub-4 KiB file
 growth unless a host minifilter first updates `FileSize` via
 `FileStandardInformation` (`sys/fileinfo.c:311`),
-`DokanCompleteSetInformation` (`sys/fileinfo.c:919-925`) unconditionally fires
+`DokanCompleteSetInformation` (`sys/fileinfo.c:986-992`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
-`FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:372`) sets
+`FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:349`) sets
 `DOKAN_FILE_CHANGE_LAST_WRITE` without `DokanDispatchCleanup`
 (`sys/cleanup.c:119-122`) ever clearing it (emitting spurious
 `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes while the
@@ -577,12 +577,12 @@ addition, `DokanCompleteCreate` (`sys/create.c:1377-1386`) emits notifications
 only when `IoStatus.Information == FILE_CREATED` (omitting
 `FILE_ACTION_MODIFIED` on `FILE_OVERWRITTEN` via `CREATE_ALWAYS` and
 `FILE_SUPERSEDED` via `FILE_SUPERSEDE`), `DokanCompleteSetInformation`
-(`sys/fileinfo.c:1007-1029`) omits `FILE_ACTION_REMOVED` for a displaced target
+(`sys/fileinfo.c:999-1021`) omits `FILE_ACTION_REMOVED` for a displaced target
 on both same-directory and cross-directory replace renames,
-`DokanCompleteSetInformation` (`sys/fileinfo.c:1033-1035`) emits
+`DokanCompleteSetInformation` (`sys/fileinfo.c:1025-1027`) emits
 `FILE_NOTIFY_CHANGE_SIZE` on `FileValidDataLengthInformation` even when
 `EndOfFile` is unchanged (whereas NTFS stays silent), and alternate-stream
-renames route through `DokanNotifyReportChange0` (`sys/dokan.c:507-537`), which
+renames route through `DokanNotifyReportChange0` (`sys/dokan.c:515-545`), which
 maps them to `FILE_NOTIFY_CHANGE_STREAM_NAME` with unconverted
 `FILE_ACTION_RENAMED_OLD_NAME`/`FILE_ACTION_RENAMED_NEW_NAME` actions and clears
 non-stream filter bits instead of NTFS's `FILE_ACTION_MODIFIED` (`LAST_WRITE`)
@@ -920,7 +920,7 @@ key-value Extended Attributes supplied at create time (`NtCreateFile`
 `EaSize` in `FileEaInformation` and `FileFullDirectoryInformation`.
 
 **Observed Dokan Behavior:**
-`DriverEntry` (`sys/dokan.c:267-292`) never registers
+`DriverEntry` (`sys/dokan.c:305-330`) never registers
 `DriverObject->MajorFunction[IRP_MJ_QUERY_EA]` or
 `DriverObject->MajorFunction[IRP_MJ_SET_EA]`, so the Windows I/O Manager's
 default `IopInvalidDeviceRequest` fails `NtQueryEaFile` and `NtSetEaFile` with
@@ -1121,7 +1121,7 @@ includes `relatedFileName->Length` (`sizeof(WCHAR)`) even though
 `Vcb->FcbTable` instead of `L"\\:stream"`. As a result, handle-relative and
 absolute opens of the same mount-root stream map to distinct FCBs (breaking
 cross-path share-access enforcement), and `PopulateRenameEventInformations`
-(`sys/fileinfo.c:524-530`) mistakes `L':'` at index `0` for "not found",
+(`sys/fileinfo.c:517-523`) mistakes `L':'` at index `0` for "not found",
 appending the target stream name after the embedded NUL instead of replacing
 the stream suffix (tracked in #1472).
 

@@ -207,13 +207,23 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
 VOID ReleasePendingIrp(__in PIRP_LIST PendingIrp) {
   PLIST_ENTRY listHead;
   LIST_ENTRY completeList;
+  LIST_ENTRY deferredList;
   PIRP_ENTRY irpEntry;
   REQUEST_CONTEXT requestContext;
 
   MoveIrpList(PendingIrp, &completeList);
+  InitializeListHead(&deferredList);
+  // Complete lock-free paging I/O first, then cancel remaining entries (with
+  // CREATE/CLEANUP deferred to their pre-allocated CancelWorkItem) so unmount
+  // never deadlocks on Fcb->MainResource behind a flush waiting on a paging
+  // write that sits later in completeList.
   while (!IsListEmpty(&completeList)) {
     listHead = RemoveHeadList(&completeList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
+    if (!DokanIsPagingIoIrp(irpEntry)) {
+      InsertTailList(&deferredList, &irpEntry->ListEntry);
+      continue;
+    }
     requestContext = irpEntry->RequestContext;
     DOKAN_LOG_("[%s][%s] FileObject=%p",
                DokanGetMajorFunctionStr(requestContext.IrpSp->MajorFunction),
@@ -221,9 +231,18 @@ VOID ReleasePendingIrp(__in PIRP_LIST PendingIrp) {
                                         requestContext.IrpSp->MinorFunction),
                requestContext.IrpSp->FileObject);
     DokanCancelPendingIrp(&requestContext, STATUS_CANCELLED);
-    // Free after completion so CancelWorkRundown remains held until cleanup
-    // finishes.
     DokanFreeIrpEntry(irpEntry);
+  }
+  while (!IsListEmpty(&deferredList)) {
+    listHead = RemoveHeadList(&deferredList);
+    irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
+    requestContext = irpEntry->RequestContext;
+    DOKAN_LOG_("[%s][%s] FileObject=%p",
+               DokanGetMajorFunctionStr(requestContext.IrpSp->MajorFunction),
+               DokanGetMinorFunctionStr(requestContext.IrpSp->MajorFunction,
+                                        requestContext.IrpSp->MinorFunction),
+               requestContext.IrpSp->FileObject);
+    DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_CANCELLED);
   }
 }
 

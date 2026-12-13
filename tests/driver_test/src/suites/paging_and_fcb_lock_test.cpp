@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
+#include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/raw_ioctl.h"
@@ -1909,6 +1910,383 @@ TEST(PagingAndFcbLockSuite, ConcurrentRenameWithHandleAndPagingIo) {
   EXPECT_GT(audit->observed.load(std::memory_order_acquire), 0);
   std::lock_guard<std::mutex> lock(audit->mu);
   EXPECT_TRUE(audit->bad_paths.empty());
+}
+
+bool ReadSystemVersionDll(std::vector<uint8_t> *out, std::string *error) {
+  std::array<wchar_t, MAX_PATH> sys_dir{};
+  const UINT dir_len =
+      ::GetSystemDirectoryW(sys_dir.data(), static_cast<UINT>(sys_dir.size()));
+  if (dir_len == 0 || dir_len >= sys_dir.size()) {
+    *error = "GetSystemDirectoryW failed: " +
+             fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const std::wstring dll_path =
+      std::wstring(sys_dir.data(), dir_len) + L"\\version.dll";
+  fstest::core::UniqueHandle file(::CreateFileW(
+      dll_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!file.valid()) {
+    *error = "CreateFileW(version.dll) failed: " +
+             fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  LARGE_INTEGER size{};
+  constexpr LONGLONG kMaxDllBytes = 4LL * 1024LL * 1024LL;
+  if (::GetFileSizeEx(file.get(), &size) == FALSE || size.QuadPart <= 0 ||
+      size.QuadPart > kMaxDllBytes) {
+    *error = "Unexpected version.dll size";
+    return false;
+  }
+  out->resize(static_cast<size_t>(size.QuadPart));
+  size_t offset = 0;
+  while (offset < out->size()) {
+    DWORD read_now = 0;
+    const DWORD chunk = static_cast<DWORD>(out->size() - offset);
+    if (::ReadFile(file.get(), out->data() + offset, chunk, &read_now,
+                   nullptr) == FALSE ||
+        read_now == 0) {
+      *error = "ReadFile(version.dll) failed: " +
+               fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    offset += read_now;
+  }
+  return true;
+}
+
+TEST(PagingAndFcbLockSuite, MappedAndExecutableFlushConcurrentRename) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int iters = GetTestConfig().rename_iters;
+  std::vector<uint8_t> pe_bytes;
+  std::string error;
+  ASSERT_TRUE(ReadSystemVersionDll(&pe_bytes, &error)) << error;
+
+  auto fs = ControllableFs::Create(L"CcFlushLockVol");
+  fs->SeedFile(L"\\data_flush_a.bin", std::vector<uint8_t>(kFileSize, 0x33u));
+  fs->SeedFile(L"\\exec_flush_a.dll", pe_bytes);
+
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring data_a = mount.Path(L"data_flush_a.bin");
+  const std::wstring data_b = mount.Path(L"data_flush_b.bin");
+  const std::wstring nt_data_a = fstest::core::VerbatimToNtPath(data_a);
+  const std::wstring nt_data_b = fstest::core::VerbatimToNtPath(data_b);
+  const std::wstring exec_a = mount.Path(L"exec_flush_a.dll");
+  const std::wstring exec_b = mount.Path(L"exec_flush_b.dll");
+  const std::wstring nt_exec_a = fstest::core::VerbatimToNtPath(exec_a);
+  const std::wstring nt_exec_b = fstest::core::VerbatimToNtPath(exec_b);
+
+  fstest::core::UniqueHandle h_data_rename(
+      ::CreateFileW(data_a.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle h_data(
+      ::CreateFileW(data_a.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_data_rename.valid() && h_data.valid());
+
+  fstest::core::UniqueHandle data_sec(::CreateFileMappingW(
+      h_data.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(data_sec.valid());
+  fstest::core::UniqueViewOfFile data_view(::MapViewOfFile(
+      data_sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(data_view.valid());
+
+  fstest::core::UniqueHandle h_exec_rename(
+      ::CreateFileW(exec_a.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle h_exec(
+      ::CreateFileW(exec_a.c_str(), GENERIC_READ | GENERIC_EXECUTE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_exec_rename.valid() && h_exec.valid());
+
+  // Populate both DataSectionObject (via a read-only data mapping, since Dokan
+  // does not call CcInitializeCacheMap on ReadFile) and ImageSectionObject
+  // (SEC_IMAGE mapping) so rename flushes hit MmFlushImageSection and the
+  // MainResource-locked CcFlushCache/CcPurgeCacheSection path together.
+  const size_t exec_map_len = std::min<size_t>(pe_bytes.size(), kBlockSize);
+  fstest::core::UniqueHandle exec_data_sec(::CreateFileMappingW(
+      h_exec.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+  ASSERT_TRUE(exec_data_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile exec_data_view(
+      ::MapViewOfFile(exec_data_sec.get(), FILE_MAP_READ, 0, 0, exec_map_len));
+  ASSERT_TRUE(exec_data_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const uint8_t exec_data_mz =
+      *static_cast<const volatile uint8_t *>(exec_data_view.get());
+  EXPECT_EQ(exec_data_mz, static_cast<uint8_t>('M'));
+
+  fstest::core::UniqueHandle exec_sec(::CreateFileMappingW(
+      h_exec.get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+  ASSERT_TRUE(exec_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile exec_view(
+      ::MapViewOfFile(exec_sec.get(), FILE_MAP_READ, 0, 0, 0));
+  ASSERT_TRUE(exec_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const uint8_t mz_byte =
+      *static_cast<const volatile uint8_t *>(exec_view.get());
+  EXPECT_EQ(mz_byte, static_cast<uint8_t>('M'));
+
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto worker_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto flush_ops = std::make_shared<std::atomic<int>>(0);
+  auto cleanup_ops = std::make_shared<std::atomic<int>>(0);
+  HANDLE h_data_raw = h_data.get();
+  void *data_view_ptr = data_view.get();
+
+  ScopedWorker data_worker(timeout_ms);
+  ScopedWorker reopen_worker(timeout_ms);
+  RaceStopGuard stop_guard{nullptr, stop};
+  ASSERT_TRUE(data_worker.Start(
+      [h_data_raw, data_view_ptr, stop, worker_err, flush_ops]() {
+        std::vector<uint8_t> wr_buf(kBlockSize, 0x5Au);
+        auto *mapped = static_cast<volatile uint8_t *>(data_view_ptr);
+        uint8_t tick = 1;
+        while (!stop->load(std::memory_order_acquire)) {
+          mapped[0] = tick;
+          if (::FlushViewOfFile(data_view_ptr, kBlockSize) == FALSE) {
+            worker_err->store(::GetLastError(), std::memory_order_release);
+            return;
+          }
+          LARGE_INTEGER offset{};
+          offset.QuadPart = kBlockSize;
+          wr_buf[0] = tick;
+          DWORD written = 0;
+          if (::SetFilePointerEx(h_data_raw, offset, nullptr, FILE_BEGIN) ==
+                  FALSE ||
+              ::WriteFile(h_data_raw, wr_buf.data(), kBlockSize, &written,
+                          nullptr) == FALSE ||
+              ::FlushFileBuffers(h_data_raw) == FALSE) {
+            worker_err->store(::GetLastError(), std::memory_order_release);
+            return;
+          }
+          if (written != kBlockSize) {
+            worker_err->store(ERROR_WRITE_FAULT, std::memory_order_release);
+            return;
+          }
+          flush_ops->fetch_add(1, std::memory_order_relaxed);
+          ++tick;
+        }
+      }));
+
+  // On 2-vCPU hosts, a rename completion holds Vcb->Resource RW while waiting
+  // on data_flush's MainResource RW, so a second worker hitting a missing-file
+  // create teardown (DokanFreeFCB -> Vcb->Resource RW) could occupy the last
+  // pull thread and starve paging writes until IrpTimeout.
+  const bool run_reopen = ComputePullThreadCount() >= 3;
+  if (run_reopen) {
+    ASSERT_TRUE(reopen_worker.Start(
+        [data_a, data_b, exec_a, exec_b, stop, worker_err, cleanup_ops]() {
+          std::vector<uint8_t> rd_buf(kBlockSize, 0);
+          int step = 0;
+          while (!stop->load(std::memory_order_acquire)) {
+            const std::wstring &dp = (step % 2 == 0) ? data_a : data_b;
+            fstest::core::UniqueHandle hd(
+                ::CreateFileW(dp.c_str(), GENERIC_READ, kShareAll, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (hd.valid()) {
+              DWORD bytes_read = 0;
+              if (::ReadFile(hd.get(), rd_buf.data(), kBlockSize, &bytes_read,
+                             nullptr) == FALSE) {
+                worker_err->store(::GetLastError(), std::memory_order_release);
+                return;
+              }
+              cleanup_ops->fetch_add(1, std::memory_order_relaxed);
+            } else {
+              const DWORD err = ::GetLastError();
+              if (err != ERROR_FILE_NOT_FOUND) {
+                worker_err->store(err, std::memory_order_release);
+                return;
+              }
+            }
+
+            const std::wstring &ep = (step % 2 == 0) ? exec_a : exec_b;
+            fstest::core::UniqueHandle he(::CreateFileW(
+                ep.c_str(), GENERIC_READ | GENERIC_EXECUTE, kShareAll, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (he.valid()) {
+              fstest::core::UniqueHandle sec(::CreateFileMappingW(
+                  he.get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+              if (!sec.valid()) {
+                worker_err->store(::GetLastError(), std::memory_order_release);
+                return;
+              }
+              cleanup_ops->fetch_add(1, std::memory_order_relaxed);
+            } else {
+              const DWORD err = ::GetLastError();
+              if (err != ERROR_FILE_NOT_FOUND) {
+                worker_err->store(err, std::memory_order_release);
+                return;
+              }
+            }
+            ++step;
+          }
+        }));
+  }
+
+  const ULONGLONG warmup_deadline = ::GetTickCount64() + timeout_ms;
+  while ((flush_ops->load(std::memory_order_relaxed) == 0 ||
+          (run_reopen && cleanup_ops->load(std::memory_order_relaxed) == 0)) &&
+         worker_err->load(std::memory_order_acquire) == ERROR_SUCCESS &&
+         ::GetTickCount64() < warmup_deadline) {
+    WaitBoundedMs(5);
+  }
+  const DWORD warmup_err = worker_err->load(std::memory_order_acquire);
+  ASSERT_EQ(warmup_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(warmup_err);
+  ASSERT_GT(flush_ops->load(std::memory_order_relaxed), 0);
+  if (run_reopen) {
+    ASSERT_GT(cleanup_ops->load(std::memory_order_relaxed), 0);
+  }
+
+  for (int i = 0; i < iters; ++i) {
+    const std::wstring &data_target = (i % 2 == 0) ? nt_data_b : nt_data_a;
+    const auto rn_data = fstest::core::SetRenameInfo(
+        h_data_rename.get(), data_target, nullptr, false);
+    ASSERT_EQ(rn_data.status, STATUS_SUCCESS)
+        << "data iter=" << i << ": "
+        << fstest::core::FormatNtStatus(rn_data.status);
+
+    const std::wstring &exec_target = (i % 2 == 0) ? nt_exec_b : nt_exec_a;
+    const auto rn_exec = fstest::core::SetRenameInfo(
+        h_exec_rename.get(), exec_target, nullptr, false);
+    ASSERT_EQ(rn_exec.status, STATUS_SUCCESS)
+        << "exec iter=" << i << ": "
+        << fstest::core::FormatNtStatus(rn_exec.status);
+  }
+
+  stop->store(true, std::memory_order_release);
+  ASSERT_TRUE(data_worker.Join(timeout_ms));
+  if (run_reopen) {
+    ASSERT_TRUE(reopen_worker.Join(timeout_ms));
+  }
+  const DWORD err = worker_err->load(std::memory_order_acquire);
+  EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(err);
+  EXPECT_GT(flush_ops->load(std::memory_order_relaxed), 0);
+  if (run_reopen) {
+    EXPECT_GT(cleanup_ops->load(std::memory_order_relaxed), 0);
+  }
+
+  exec_view.reset();
+  exec_sec.reset();
+  exec_data_view.reset();
+  exec_data_sec.reset();
+  h_exec.reset();
+  h_exec_rename.reset();
+  data_view.reset();
+  data_sec.reset();
+  h_data.reset();
+  h_data_rename.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"UnmountFlushVol");
+  fs->SeedFile(L"\\unmount_flush.bin", std::vector<uint8_t>(kFileSize, 0x22u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  ScopedClearHooks clear_hooks(fs);
+
+  const std::wstring path = mount.Path(L"unmount_flush.bin");
+  const std::wstring mount_path = mount.mount_point();
+  fstest::core::UniqueHandle h_map(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_map.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle sec(::CreateFileMappingW(
+      h_map.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(sec.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+      sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(view.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  static_cast<volatile uint8_t *>(view.get())[0] = 0x77u;
+
+  auto create_gate = CallbackGate::Create(timeout_ms);
+  auto write_gate = CallbackGate::Create(timeout_ms);
+  ASSERT_TRUE(create_gate->valid() && write_gate->valid());
+  fs->TrackGate(create_gate);
+  fs->TrackGate(write_gate);
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto parked_create = std::make_shared<std::atomic<bool>>(false);
+  auto parked_write = std::make_shared<std::atomic<bool>>(false);
+  fs->SetHook(FsOp::kCreate, [create_gate, parked_create, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\UNMOUNT_FLUSH.BIN" &&
+        !parked_create->exchange(true, std::memory_order_acq_rel)) {
+      create_gate->Enter();
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kWrite,
+              [write_gate, parked_write](const OpContext &ctx, NTSTATUS *) {
+                if (ctx.file_info != nullptr && ctx.file_info->PagingIo != 0 &&
+                    ctx.normalized_path == L"\\UNMOUNT_FLUSH.BIN" &&
+                    !parked_write->exchange(true, std::memory_order_acq_rel)) {
+                  write_gate->Enter();
+                }
+                return false;
+              });
+
+  auto create_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto flush_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(create_done->valid() && flush_done->valid());
+
+  ScopedWorker create_worker(timeout_ms);
+  ScopedWorker flush_worker(timeout_ms);
+  RaceStopGuard release_create{create_gate, nullptr};
+  RaceStopGuard release_write{write_gate, nullptr};
+
+  ASSERT_TRUE(create_worker.Start([path, create_done]() {
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ::SetEvent(create_done->get());
+  }));
+  // Wait so IRP_MJ_CREATE sits ahead of the paging write in Dcb->PendingIrp.
+  ASSERT_TRUE(create_gate->WaitForEntries(1, timeout_ms));
+
+  void *view_ptr = view.get();
+  ASSERT_TRUE(flush_worker.Start([view_ptr, flush_done]() {
+    (void)::FlushViewOfFile(view_ptr, kBlockSize);
+    ::SetEvent(flush_done->get());
+  }));
+  ASSERT_TRUE(write_gate->WaitForEntries(1, timeout_ms));
+
+  // Unmount must drain the paging write ahead of the earlier CREATE (and defer
+  // CREATE cancel off-thread) while both user-mode callbacks stay parked.
+  EXPECT_NE(GetDokanApi().RemoveMountPoint(mount_path.c_str()), FALSE);
+  const DWORD flush_rc = ::WaitForSingleObject(flush_done->get(), timeout_ms);
+  const DWORD create_rc = ::WaitForSingleObject(create_done->get(), timeout_ms);
+
+  write_gate->ReleaseAll();
+  create_gate->ReleaseAll();
+  EXPECT_TRUE(write_gate->WaitForDrain(timeout_ms));
+  EXPECT_TRUE(create_gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(flush_rc, WAIT_OBJECT_0)
+      << "FlushViewOfFile stayed blocked after DokanRemoveMountPoint";
+  EXPECT_EQ(create_rc, WAIT_OBJECT_0)
+      << "CreateFileW stayed blocked after DokanRemoveMountPoint";
+  EXPECT_TRUE(flush_worker.Join(timeout_ms));
+  EXPECT_TRUE(create_worker.Join(timeout_ms));
+
+  view.reset();
+  sec.reset();
+  h_map.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

@@ -293,7 +293,7 @@ once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
 
 **Tracking Issue:** Unfiled
 
-`DokanNotifyXAttrUpdate` (`dokan/dokan.c:1810-1814`) forwards
+`DokanNotifyXAttrUpdate` (`dokan/dokan.c:1844-1848`) forwards
 `FILE_NOTIFY_CHANGE_ATTRIBUTES` with `FILE_ACTION_MODIFIED` rather than
 `FILE_NOTIFY_CHANGE_EA` (`0x00000080`), even though `dokan/dokan.h:1641`
 documents it as reporting extended attribute changes. On Windows 11 (`26200`),
@@ -316,9 +316,9 @@ if behavior changes.
 
 **Tracking Issue:** Unfiled
 
-`OnDeviceIoCtlFailed` (`dokan/dokan.c:438-451`) signals
+`OnDeviceIoCtlFailed` (`dokan/dokan.c:441-454`) signals
 `DeviceClosedWaitHandle` without closing `DokanInstance->NotifyHandle` (it stays
-open until `DeleteDokanInstance` at `dokan/dokan.c:168-171`), and the
+open until `DeleteDokanInstance` at `dokan/dokan.c:171-174`), and the
 `FSCTL_NOTIFY_PATH` branch of `DokanVolumeUserFsRequest`
 (`sys/fscontrol.c:337-375`) does not check `IsUnmountPendingVcb`. Calling
 `DokanNotifyCreate`, `DokanNotifyDelete`, `DokanNotifyUpdate`,
@@ -341,10 +341,10 @@ if behavior changes.
 
 **Tracking Issue:** Unfiled
 
-`DokanNotifyRename` (`dokan/dokan.c:1816-1842`) sends
+`DokanNotifyRename` (`dokan/dokan.c:1850-1876`) sends
 `FILE_NOTIFY_CHANGE_FILE_NAME` with `FILE_ACTION_RENAMED_OLD_NAME` and
 `FILE_ACTION_RENAMED_NEW_NAME`. For paths containing `:`,
-`DokanNotifyReportChange0` (`sys/dokan.c:507-537`) maps the filter to
+`DokanNotifyReportChange0` (`sys/dokan.c:515-545`) maps the filter to
 `FILE_NOTIFY_CHANGE_STREAM_NAME`, leaves `FILE_ACTION_RENAMED_OLD_NAME` and
 `FILE_ACTION_RENAMED_NEW_NAME` unconverted (only remapping `ADDED`, `REMOVED`,
 and `MODIFIED`), and clears all non-stream filter bits. Watchers waiting on real
@@ -392,7 +392,7 @@ fails with exit `3` (`XPASS`) if behavior changes.
 
 **Tracking Issue:** Unfiled
 
-`DokanCompleteSetInformation` (`sys/fileinfo.c:969-986`) calls `DokanRenameFcb`
+`DokanCompleteSetInformation` (`sys/fileinfo.c:961-978`) calls `DokanRenameFcb`
 (`sys/util/fcb.c:546-605`), which replaces `FileName` only on the renamed
 directory FCB and does not update open descendant FCBs. After renaming an
 ancestor directory (`anc_a` to `anc_renamed`), the ancestor subtree watcher

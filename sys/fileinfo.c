@@ -284,10 +284,12 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
 
 // Centralizes cache flush, paging-I/O drain fence, and optional cache purge /
 // cache-map teardown for an FCB. Callers must not hold Vcb->Resource,
-// PagingIoResource, or Fcb->AdvancedFCBHeader.Resource (MainResource) across
-// this call; acquiring MainResource inside this helper alongside CcFlush
-// callbacks is handled separately. PagingIoResource is acquired only briefly as
-// a serialization fence between CcFlushCache and CcPurgeCacheSection.
+// PagingIoResource, or MainResource shared (recursive exclusive is allowed).
+// Holds MainResource RW across DataSectionObject flush/purge/uninit (paging
+// I/O paths take no MainResource; cancel and batch-completion loops drain
+// paging I/O first and defer CREATE/CLEANUP cancel off-thread). Saturating all
+// pull threads waiting on MainResource (or Vcb->Resource RW held by a blocked
+// rename completion, e.g. SingleThread) stalls a flush until IrpTimeout.
 VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
                            __in_opt PLARGE_INTEGER FileOffset,
@@ -299,7 +301,8 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
     return;
   }
 
-  ASSERT(!ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
+  ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource) ||
+         !ExIsResourceAcquiredSharedLite(Fcb->AdvancedFCBHeader.Resource));
 
   if (FlushImageSection &&
       Fcb->SectionObjectPointers.ImageSectionObject != NULL) {
@@ -315,6 +318,7 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
   }
 
   if (Fcb->SectionObjectPointers.DataSectionObject != NULL) {
+    DokanFCBLockRW(Fcb);
     if (!IsUnmountPendingVcb(RequestContext->Vcb)) {
       DOKAN_LOG_FINE_IRP(
           RequestContext,
@@ -335,6 +339,7 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
         CcUninitializeCacheMap(FileObject, NULL, NULL);
       }
     }
+    DokanFCBUnlock(Fcb);
     DOKAN_LOG_FINE_IRP(
         RequestContext,
         "CcFlushCache done FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
