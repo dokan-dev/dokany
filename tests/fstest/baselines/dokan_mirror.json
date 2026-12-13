@@ -106,6 +106,16 @@
           "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c), writing -1 + writtenLength instead of the new EOF on synchronous append writes",
           "gap": "GAP-45"
         },
+        "DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless AllocationSize is below cached AdvancedFCBHeader.AllocationSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first",
+          "gap": "GAP-05",
+          "allow_xpass": true
+        },
+        "DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first",
+          "gap": "GAP-05",
+          "allow_xpass": true
+        },
         "DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2": {
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
           "gap": "GAP-05"
