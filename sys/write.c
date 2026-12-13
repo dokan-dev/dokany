@@ -120,18 +120,13 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    // the length of EventContext is sum of length to write and length of file
-    // name
-    DokanFCBLockRO(fcb);
-    fcbLocked = TRUE;
-
+    // the length of EventContext is the header plus the bytes to write
     LARGE_INTEGER safeEventLength;
     safeEventLength.QuadPart =
-        sizeof(EVENT_CONTEXT) + RequestContext->IrpSp->Parameters.Write.Length +
-                  fcb->FileName.Length;
+        sizeof(EVENT_CONTEXT) +
+        (ULONGLONG)RequestContext->IrpSp->Parameters.Write.Length;
     if (safeEventLength.HighPart != 0 ||
-        (ULONGLONG)safeEventLength.QuadPart <
-            sizeof(EVENT_CONTEXT) + fcb->FileName.Length) {
+        (ULONGLONG)safeEventLength.QuadPart < sizeof(EVENT_CONTEXT)) {
       DokanLogError(&logger,
                     STATUS_INVALID_PARAMETER,
                     L"Write with unsupported total size: %I64u",
@@ -194,21 +189,14 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.Write.BufferLength =
         RequestContext->IrpSp->Parameters.Write.Length;
 
-    // the offset from the beginning of structure
-    // the contents to write will be copyed to this offset
-    eventContext->Operation.Write.BufferOffset =
-        FIELD_OFFSET(EVENT_CONTEXT, Operation.Write.FileName[0]) +
-        fcb->FileName.Length + sizeof(WCHAR); // adds last null char
+    // the offset from the beginning of structure where write contents are
+    // copied
+    eventContext->Operation.Write.BufferOffset = sizeof(EVENT_CONTEXT);
 
     // copies the content to write to EventContext
     RtlCopyMemory((PCHAR)eventContext +
                       eventContext->Operation.Write.BufferOffset,
         buffer, RequestContext->IrpSp->Parameters.Write.Length);
-
-    // copies file name
-    eventContext->Operation.Write.FileNameLength = fcb->FileName.Length;
-    RtlCopyMemory(eventContext->Operation.Write.FileName, fcb->FileName.Buffer,
-                  fcb->FileName.Length);
 
     // When eventlength is less than event notification buffer,
     // returns it to user-mode using pending event.
@@ -222,7 +210,9 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       //  the file oplocks.
       //
       // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
-      if (!FlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
+      if (!isPagingIo) {
+        DokanFCBLockRO(fcb);
+        fcbLocked = TRUE;
         status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
                                   DokanOplockComplete,
                                   DokanPrePostIrp);
@@ -248,9 +238,7 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       // eventContext will be freed later using
       // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT]
     } else {
-      // the length at lest file name can be stored
-      ULONG eventWriteContextLength = max(
-          sizeof(EVENT_CONTEXT), eventContext->Operation.Write.BufferOffset);
+      ULONG eventWriteContextLength = sizeof(EVENT_CONTEXT);
       PEVENT_CONTEXT eventWriteContext =
           AllocateEventContext(RequestContext, eventWriteContextLength, ccb);
 
@@ -262,9 +250,8 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
         __leave;
       }
 
-      // copies from beginning of EventContext to the end of file name
-      RtlCopyMemory(eventWriteContext, eventContext,
-                    eventContext->Operation.Write.BufferOffset);
+      // copies the fixed EventContext header without the write payload
+      RtlCopyMemory(eventWriteContext, eventContext, sizeof(EVENT_CONTEXT));
       // puts actual size of RequestContext
       eventWriteContext->Length = eventWriteContextLength;
       // requsts enough size to copy EventContext
@@ -276,7 +263,9 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       //
       // FsRtlCheckOpLock is called with non-NULL completion routine - not
       // blocking.
-      if (!FlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
+      if (!isPagingIo) {
+        DokanFCBLockRO(fcb);
+        fcbLocked = TRUE;
         status = FsRtlCheckOplock(DokanGetFcbOplock(fcb), RequestContext->Irp,
                                   eventWriteContext,
                                   DokanOplockComplete, DokanPrePostIrp);

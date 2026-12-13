@@ -76,48 +76,28 @@ DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 56,
                     "CREATE_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FileNameOffset) == 52,
                     "CREATE_CONTEXT.FileNameOffset offset changed");
-DOKAN_STATIC_ASSERT(sizeof(CLEANUP_CONTEXT) == 8,
+DOKAN_STATIC_ASSERT(sizeof(CLEANUP_CONTEXT) == 4,
                     "CLEANUP_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(CLEANUP_CONTEXT, FileName) == 4,
-                    "CLEANUP_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(CLOSE_CONTEXT) == 8, "CLOSE_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(CLOSE_CONTEXT, FileName) == 4,
-                    "CLOSE_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(DIRECTORY_CONTEXT) == 28,
+DOKAN_STATIC_ASSERT(sizeof(CLOSE_CONTEXT) == 4, "CLOSE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(sizeof(DIRECTORY_CONTEXT) == 24,
                     "DIRECTORY_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, DirectoryName) == 24,
-                    "DIRECTORY_CONTEXT.DirectoryName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(READ_CONTEXT) == 24, "READ_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(READ_CONTEXT, FileName) == 16,
-                    "READ_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(WRITE_CONTEXT) == 32, "WRITE_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, FileName) == 24,
-                    "WRITE_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(FILEINFO_CONTEXT) == 16,
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, SearchPatternBase) == 20,
+                    "DIRECTORY_CONTEXT.SearchPatternBase offset changed");
+DOKAN_STATIC_ASSERT(sizeof(READ_CONTEXT) == 16, "READ_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(sizeof(WRITE_CONTEXT) == 24, "WRITE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(sizeof(FILEINFO_CONTEXT) == 8,
                     "FILEINFO_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(FILEINFO_CONTEXT, FileName) == 12,
-                    "FILEINFO_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 20,
+DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 12,
                     "SETFILE_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, FileName) == 16,
-                    "SETFILE_CONTEXT.FileName offset changed");
 DOKAN_STATIC_ASSERT(sizeof(VOLUME_CONTEXT) == 8, "VOLUME_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(LOCK_CONTEXT) == 32, "LOCK_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(LOCK_CONTEXT, FileName) == 24,
-                    "LOCK_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(FLUSH_CONTEXT) == 8, "FLUSH_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(FLUSH_CONTEXT, FileName) == 4,
-                    "FLUSH_CONTEXT.FileName offset changed");
+DOKAN_STATIC_ASSERT(sizeof(LOCK_CONTEXT) == 24, "LOCK_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(sizeof(FLUSH_CONTEXT) == 4, "FLUSH_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(UNMOUNT_CONTEXT) == 132,
                     "UNMOUNT_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 16,
+DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
                     "SECURITY_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(SECURITY_CONTEXT, FileName) == 12,
-                    "SECURITY_CONTEXT.FileName offset changed");
-DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 20,
+DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 12,
                     "SET_SECURITY_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(SET_SECURITY_CONTEXT, FileName) == 16,
-                    "SET_SECURITY_CONTEXT.FileName offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(EVENT_START) == 17056, "EVENT_START size changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_START, MountPoint) == 12,

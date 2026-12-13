@@ -91,7 +91,7 @@ VOID DispatchDriverLogs(PDOKAN_IO_EVENT IoEvent) {
 }
 
 PDOKAN_INSTANCE
-NewDokanInstance() {
+NewDokanInstance(BOOL CaseSensitive) {
   PDOKAN_INSTANCE dokanInstance =
       (PDOKAN_INSTANCE)malloc(sizeof(DOKAN_INSTANCE));
   if (dokanInstance == NULL)
@@ -108,6 +108,8 @@ NewDokanInstance() {
                                               0x80000400);
 
   InitializeListHead(&dokanInstance->ListEntry);
+  DokanFilenameTableInit(&dokanInstance->FileNameTable, CaseSensitive,
+                         DokanGetUpcaseUnicodeCharFn());
 
   dokanInstance->DeviceClosedWaitHandle = CreateEvent(NULL, TRUE, FALSE, NULL);
   if (!dokanInstance->DeviceClosedWaitHandle) {
@@ -165,6 +167,7 @@ VOID DeleteDokanInstance(PDOKAN_INSTANCE DokanInstance) {
     DestroyThreadpoolEnvironment(
         &DokanInstance->ThreadInfo.CallbackEnvironment);
   }
+  DokanFilenameTableDestroy(&DokanInstance->FileNameTable);
   if (DokanInstance->NotifyHandle &&
       DokanInstance->NotifyHandle != INVALID_HANDLE_VALUE) {
     CloseHandle(DokanInstance->NotifyHandle);
@@ -815,7 +818,8 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
   }
 
   CheckAllocationUnitSectorSize(DokanOptions);
-  dokanInstance = NewDokanInstance();
+  dokanInstance = NewDokanInstance(
+      (DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0);
   if (!dokanInstance) {
     return DOKAN_DRIVER_INSTALL_ERROR;
   }
@@ -1089,6 +1093,34 @@ VOID CreateDispatchCommon(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo, BOOL U
   IoEvent->EventResult->Context = IoEvent->EventContext->Context;
 }
 
+static PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
+    PDOKAN_OPEN_INFO OpenInfo) {
+  if (OpenInfo == NULL || OpenInfo->DokanInstance == NULL ||
+      OpenInfo->NameSlot == NULL) {
+    return NULL;
+  }
+  return DokanFilenameTableAcquire(&OpenInfo->DokanInstance->FileNameTable,
+                                   OpenInfo->NameSlot);
+}
+
+PDOKAN_SHARED_FILENAME
+DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent) {
+  PDOKAN_SHARED_FILENAME fileName =
+      DokanOpenInfoAcquireFileName(IoEvent->DokanOpenInfo);
+  if (fileName == NULL) {
+    CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                         /*ClearNonPoolBuffer=*/TRUE);
+    if (IoEvent->EventResult != NULL) {
+      IoEvent->EventResult->BufferLength = 0;
+      IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
+      EventCompletion(IoEvent);
+    } else {
+      ReleaseDokanOpenInfo(IoEvent);
+    }
+  }
+  return fileName;
+}
+
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   if (!IoEvent->DokanOpenInfo) {
     return;
@@ -1097,8 +1129,7 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   IoEvent->DokanOpenInfo->UserContext = IoEvent->DokanFileInfo.Context;
   IoEvent->DokanOpenInfo->OpenCount--;
   if (IoEvent->EventContext->MajorFunction == IRP_MJ_CLOSE) {
-    IoEvent->DokanOpenInfo->CloseFileName =
-        _wcsdup(IoEvent->EventContext->Operation.Close.FileName);
+    IoEvent->DokanOpenInfo->ClosePending = TRUE;
     IoEvent->DokanOpenInfo->CloseUserContext = IoEvent->DokanFileInfo.Context;
     IoEvent->DokanOpenInfo->OpenCount--;
   }
@@ -1109,13 +1140,16 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   }
 
   // Process close event as OpenCount is now 0
-  LPWSTR fileNameForClose = NULL;
-  if (IoEvent->DokanOpenInfo->CloseFileName) {
-    fileNameForClose = IoEvent->DokanOpenInfo->CloseFileName;
-    IoEvent->DokanOpenInfo->CloseFileName = NULL;
-  }
+  BOOLEAN closePending = IoEvent->DokanOpenInfo->ClosePending;
+  IoEvent->DokanOpenInfo->ClosePending = FALSE;
   IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->CloseUserContext;
   LeaveCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
+  PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
+  if (closePending) {
+    fileNameForClose = DokanOpenInfoAcquireFileName(IoEvent->DokanOpenInfo);
+  }
+  DokanFilenameTableDetach(&IoEvent->DokanInstance->FileNameTable,
+                           &IoEvent->DokanOpenInfo->NameSlot);
   PushFileOpenInfo(IoEvent->DokanOpenInfo);
   IoEvent->DokanOpenInfo = NULL;
   if (IoEvent->EventResult) {
@@ -1125,9 +1159,9 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   if (fileNameForClose) {
     if (IoEvent->DokanInstance->DokanOperations->CloseFile) {
       IoEvent->DokanInstance->DokanOperations->CloseFile(
-          fileNameForClose, &IoEvent->DokanFileInfo);
+          fileNameForClose->Buffer, &IoEvent->DokanFileInfo);
     }
-    free(fileNameForClose);
+    DokanFilenameStringRelease(fileNameForClose);
   }
 }
 

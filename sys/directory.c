@@ -113,10 +113,7 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
     RequestContext->Flags = DOKAN_MDL_ALLOCATED;
   }
 
-  DokanFCBLockRO(fcb);
-
-  // size of EVENT_CONTEXT is sum of its length and file name length
-  eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+  eventLength = sizeof(EVENT_CONTEXT);
 
   initial = (BOOLEAN)(ccb->SearchPattern == NULL &&
                       !(DokanCCBFlagsIsSet(ccb, DOKAN_DIR_MATCH_ALL)));
@@ -137,7 +134,6 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
           DokanAllocZero(ccb->SearchPatternLength + sizeof(WCHAR));
 
       if (ccb->SearchPattern == NULL) {
-        DokanFCBUnlock(fcb);
         return STATUS_INSUFFICIENT_RESOURCES;
       }
 
@@ -160,7 +156,6 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
-    DokanFCBUnlock(fcb);
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
@@ -191,26 +186,14 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
   eventContext->Operation.Directory.FileIndex =
       index;  // directory index which should be returned this time
 
-  // copying file name(directory name)
-  eventContext->Operation.Directory.DirectoryNameLength = fcb->FileName.Length;
-  RtlCopyMemory(eventContext->Operation.Directory.DirectoryName,
-                fcb->FileName.Buffer, fcb->FileName.Length);
-  DokanFCBUnlock(fcb);
-
   // if search pattern is specified, copy it to EventContext
   if (ccb->SearchPatternLength && ccb->SearchPattern) {
-    PVOID searchBuffer;
-
     eventContext->Operation.Directory.SearchPatternLength =
         ccb->SearchPatternLength;
-    eventContext->Operation.Directory.SearchPatternOffset =
-        eventContext->Operation.Directory.DirectoryNameLength;
+    eventContext->Operation.Directory.SearchPatternOffset = 0;
 
-    searchBuffer = (PVOID)(
-        (SIZE_T)&eventContext->Operation.Directory.SearchPatternBase[0] +
-        (SIZE_T)eventContext->Operation.Directory.SearchPatternOffset);
-
-    RtlCopyMemory(searchBuffer, ccb->SearchPattern, ccb->SearchPatternLength);
+    RtlCopyMemory(&eventContext->Operation.Directory.SearchPatternBase[0],
+                  ccb->SearchPattern, ccb->SearchPatternLength);
 
     DOKAN_LOG_FINE_IRP(RequestContext, "ccb->SearchPattern %ws",
                        ccb->SearchPattern);

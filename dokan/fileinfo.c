@@ -213,18 +213,20 @@ DokanFillFileAllInfo(PFILE_ALL_INFORMATION AllInfo,
 NTSTATUS
 DokanFillFileNameInfo(PFILE_NAME_INFORMATION NameInfo,
                       const DOKAN_FILE_INFORMATION *FileInfo,
-                      PULONG RemainingLength, PEVENT_CONTEXT EventContext) {
-
+                      PULONG RemainingLength, PDOKAN_SHARED_FILENAME FileName) {
   UNREFERENCED_PARAMETER(FileInfo);
 
-  if (*RemainingLength < sizeof(FILE_NAME_INFORMATION) +
-                             EventContext->Operation.File.FileNameLength) {
+  if (FileName == NULL || FileName->Length > ULONG_MAX / sizeof(WCHAR)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ULONG fileNameLength = (ULONG)(FileName->Length * sizeof(WCHAR));
+  if (fileNameLength > ULONG_MAX - sizeof(FILE_NAME_INFORMATION) ||
+      *RemainingLength < sizeof(FILE_NAME_INFORMATION) + fileNameLength) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  NameInfo->FileNameLength = EventContext->Operation.File.FileNameLength;
-  RtlCopyMemory(&(NameInfo->FileName[0]), EventContext->Operation.File.FileName,
-                EventContext->Operation.File.FileNameLength);
+  NameInfo->FileNameLength = fileNameLength;
+  RtlCopyMemory(&(NameInfo->FileName[0]), FileName->Buffer, fileNameLength);
 
   *RemainingLength -= FIELD_OFFSET(FILE_NAME_INFORMATION, FileName[0]);
   *RemainingLength -= NameInfo->FileNameLength;
@@ -474,10 +476,9 @@ DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
   return TRUE;
 }
 
-static VOID
-DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
-                                   const DOKAN_FILE_INFORMATION *DokanFileInfo,
-                                   NTSTATUS Status) {
+static VOID DokanEndDispatchGetFileInformation(
+    PDOKAN_IO_EVENT IoEvent, const DOKAN_FILE_INFORMATION *DokanFileInfo,
+    PDOKAN_SHARED_FILENAME FileName, NTSTATUS Status) {
   ULONG initialLength = GetQueryResultBufferSize(IoEvent);
   ULONG remainingLength = initialLength;
 
@@ -571,7 +572,7 @@ DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
       }
       Status = DokanFillFileNameInfo(
           (PFILE_NAME_INFORMATION)IoEvent->EventResult->Buffer, DokanFileInfo,
-          &remainingLength, IoEvent->EventContext);
+          &remainingLength, FileName);
       break;
 
     case FileNetworkOpenInformation:
@@ -619,6 +620,7 @@ DokanEndDispatchGetFileInformation(PDOKAN_IO_EVENT IoEvent,
   }
 
   DbgPrint("\tDispatchQueryInformation result =  %lx\n", Status);
+  DokanFilenameStringRelease(FileName);
   EventCompletion(IoEvent);
 }
 
@@ -668,7 +670,10 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
       IoEvent->DokanOpenInfo != NULL ? IoEvent->DokanOpenInfo->EventId : -1,
       IoEvent);
 
-  CheckFileName(IoEvent->EventContext->Operation.File.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent,
                        IoEvent->EventContext->Operation.File.BufferLength,
@@ -694,8 +699,9 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
       findStreamContext.EntryError = STATUS_SUCCESS;
 
       status = IoEvent->DokanInstance->DokanOperations->FindStreams(
-          IoEvent->EventContext->Operation.File.FileName,
-          DokanFillFindStreamData, &findStreamContext, &IoEvent->DokanFileInfo);
+          fileName->Buffer, DokanFillFindStreamData, &findStreamContext,
+          &IoEvent->DokanFileInfo);
+      DokanFilenameStringRelease(fileName);
       DokanEndDispatchFindStreams(&findStreamContext, status);
       return;
     } else {
@@ -704,14 +710,15 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
   } else if (IoEvent->DokanInstance->DokanOperations->GetFileInformation) {
     ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
     status = IoEvent->DokanInstance->DokanOperations->GetFileInformation(
-        IoEvent->EventContext->Operation.File.FileName, &dokanFileInfo,
-        &IoEvent->DokanFileInfo);
-    DokanEndDispatchGetFileInformation(IoEvent, &dokanFileInfo, status);
+        fileName->Buffer, &dokanFileInfo, &IoEvent->DokanFileInfo);
+    DokanEndDispatchGetFileInformation(IoEvent, &dokanFileInfo, fileName,
+                                       status);
     return;
   } else {
     status = STATUS_NOT_IMPLEMENTED;
   }
 
+  DokanFilenameStringRelease(fileName);
   IoEvent->EventResult->BufferLength = 0;
   IoEvent->EventResult->Status = status;
   EventCompletion(IoEvent);

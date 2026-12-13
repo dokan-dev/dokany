@@ -70,12 +70,10 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
     DOKAN_LOG_FINE_IRP(RequestContext, "LABEL_SECURITY_INFORMATION");
   }
 
-  DokanFCBLockRO(fcb);
-  eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+  eventLength = sizeof(EVENT_CONTEXT);
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
-  	DokanFCBUnlock(fcb);
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
@@ -86,7 +84,6 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
       status = DokanAllocateMdl(RequestContext, bufferLength);
       if (!NT_SUCCESS(status)) {
         DokanFreeEventContext(eventContext);
-        DokanFCBUnlock(fcb);
         return status;
       }
       RequestContext->Flags = DOKAN_MDL_ALLOCATED;
@@ -97,10 +94,6 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
   eventContext->Operation.Security.SecurityInformation = *securityInfo;
   eventContext->Operation.Security.BufferLength = bufferLength;
 
-  eventContext->Operation.Security.FileNameLength = fcb->FileName.Length;
-  RtlCopyMemory(eventContext->Operation.Security.FileName,
-                fcb->FileName.Buffer, fcb->FileName.Length);
-  DokanFCBUnlock(fcb);
   return DokanRegisterPendingIrp(RequestContext, eventContext);
 }
 
@@ -213,19 +206,18 @@ DokanDispatchSetSecurity(__in PREQUEST_CONTEXT RequestContext) {
   // Assumes the parameter is self relative SD.
   securityDescLength = RtlLengthSecurityDescriptor(securityDescriptor);
 
-  // PSECURITY_DESCRIPTOR has to be aligned to a 4-byte boundary for use with
-  // win32 functions. So we add 3 bytes here, to make sure we have extra room to
-  // align BufferOffset.
-  eventLength =
-      sizeof(EVENT_CONTEXT) + securityDescLength + fcb->FileName.Length + 3;
-
-  if (EVENT_CONTEXT_MAX_SIZE < eventLength) {
+  // sizeof(EVENT_CONTEXT) is 8-byte aligned (pinned in abi_static_asserts.c),
+  // satisfying the 4-byte alignment required for PSECURITY_DESCRIPTOR.
+  if (securityDescLength > EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT)) {
     // TODO: Handle this case like DispatchWrite.
-    DOKAN_LOG_FINE_IRP(RequestContext, "SecurityDescriptor is too big: %d (limit %d)",
-                       eventLength, EVENT_CONTEXT_MAX_SIZE);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "SecurityDescriptor is too big: %lu (limit %lu)",
+                       securityDescLength,
+                       (ULONG)(EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT)));
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
+  eventLength = sizeof(EVENT_CONTEXT) + securityDescLength;
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
@@ -234,18 +226,10 @@ DokanDispatchSetSecurity(__in PREQUEST_CONTEXT RequestContext) {
   eventContext->Context = ccb->UserContext;
   eventContext->Operation.SetSecurity.SecurityInformation = *securityInfo;
   eventContext->Operation.SetSecurity.BufferLength = securityDescLength;
-
-  // Align BufferOffset by adding 3, then zeroing the last 2 bits.
-  eventContext->Operation.SetSecurity.BufferOffset =
-      (FIELD_OFFSET(EVENT_CONTEXT, Operation.SetSecurity.FileName[0]) +
-       fcb->FileName.Length + sizeof(WCHAR) + 3) &
-      ~0x03;
+  eventContext->Operation.SetSecurity.BufferOffset = sizeof(EVENT_CONTEXT);
   RtlCopyMemory(
       (PCHAR)eventContext + eventContext->Operation.SetSecurity.BufferOffset,
       securityDescriptor, securityDescLength);
-  eventContext->Operation.SetSecurity.FileNameLength = fcb->FileName.Length;
-  RtlCopyMemory(eventContext->Operation.SetSecurity.FileName,
-                fcb->FileName.Buffer, fcb->FileName.Length);
 
   return DokanRegisterPendingIrp(RequestContext, eventContext);
 }

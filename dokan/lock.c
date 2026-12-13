@@ -26,7 +26,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status;
 
-  CheckFileName(IoEvent->EventContext->Operation.Lock.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
@@ -42,9 +45,8 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
   switch (IoEvent->EventContext->MinorFunction) {
   case IRP_MN_LOCK:
     if (IoEvent->DokanInstance->DokanOperations->LockFile) {
-
       status = IoEvent->DokanInstance->DokanOperations->LockFile(
-          IoEvent->EventContext->Operation.Lock.FileName,
+          fileName->Buffer,
           IoEvent->EventContext->Operation.Lock.ByteOffset.QuadPart,
           IoEvent->EventContext->Operation.Lock.Length.QuadPart,
           // EventContext->Operation.Lock.Key,
@@ -61,9 +63,8 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
     break;
   case IRP_MN_UNLOCK_SINGLE:
     if (IoEvent->DokanInstance->DokanOperations->UnlockFile) {
-
       status = IoEvent->DokanInstance->DokanOperations->UnlockFile(
-          IoEvent->EventContext->Operation.Lock.FileName,
+          fileName->Buffer,
           IoEvent->EventContext->Operation.Lock.ByteOffset.QuadPart,
           IoEvent->EventContext->Operation.Lock.Length.QuadPart,
           // EventContext->Operation.Lock.Key,
@@ -79,5 +80,6 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
              IoEvent->EventContext->MinorFunction);
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

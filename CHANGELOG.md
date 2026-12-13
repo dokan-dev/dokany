@@ -31,6 +31,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Breaking / Kernel & Library - Remove redundant `FileName` / `DirectoryName`
+  payloads from the 11 handle-scoped `EVENT_CONTEXT.Operation.*` wire structs in
+  `sys/public.h` (keeping `CREATE_CONTEXT`, `VOLUME_CONTEXT`, and
+  `UNMOUNT_CONTEXT` unchanged), drop the corresponding `MainResource` FCB lock
+  acquisitions in kernel handle dispatchers (so paging reads, paging writes, and
+  paging set-information IRPs take no `MainResource`), and maintain a per-mount
+  shared reference-counted filename table in `dokan/dokan_filename.{h,c}`
+  updated atomically on successful renames for sibling handles, open
+  descendants, and alternate data streams on file moves (#1060).
 - Installer / WiXCA - Build native `x64` and `ARM64` `WiXCA.dll` binaries
   (replacing the shared 32-bit `Win32` custom action DLL), move fresh-install,
   rollback, and uninstall SCM/EventLog (`REG_EXPAND_SZ`)/token-safe

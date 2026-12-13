@@ -199,34 +199,25 @@ typedef struct _CREATE_CONTEXT {
 } CREATE_CONTEXT, *PCREATE_CONTEXT;
 
 typedef struct _CLEANUP_CONTEXT {
-  ULONG FileNameLength;
-  WCHAR FileName[1];
-
+  ULONG Reserved;
 } CLEANUP_CONTEXT, *PCLEANUP_CONTEXT;
 
 typedef struct _CLOSE_CONTEXT {
-  ULONG FileNameLength;
-  WCHAR FileName[1];
-
+  ULONG Reserved;
 } CLOSE_CONTEXT, *PCLOSE_CONTEXT;
 
 typedef struct _DIRECTORY_CONTEXT {
   ULONG FileInformationClass;
   ULONG FileIndex;
   ULONG BufferLength;
-  ULONG DirectoryNameLength;
   ULONG SearchPatternLength;
   ULONG SearchPatternOffset;
-  WCHAR DirectoryName[1];
   WCHAR SearchPatternBase[1];
-
 } DIRECTORY_CONTEXT, *PDIRECTORY_CONTEXT;
 
 typedef struct _READ_CONTEXT {
   LARGE_INTEGER ByteOffset;
   ULONG BufferLength;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } READ_CONTEXT, *PREAD_CONTEXT;
 
 typedef struct _WRITE_CONTEXT {
@@ -234,24 +225,17 @@ typedef struct _WRITE_CONTEXT {
   ULONG BufferLength;
   ULONG BufferOffset;
   ULONG RequestLength;
-  ULONG FileNameLength;
-  WCHAR FileName[2];
-  // "2" means to keep last null of contents to write
 } WRITE_CONTEXT, *PWRITE_CONTEXT;
 
 typedef struct _FILEINFO_CONTEXT {
   ULONG FileInformationClass;
   ULONG BufferLength;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } FILEINFO_CONTEXT, *PFILEINFO_CONTEXT;
 
 typedef struct _SETFILE_CONTEXT {
   ULONG FileInformationClass;
   ULONG BufferLength;
   ULONG BufferOffset;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } SETFILE_CONTEXT, *PSETFILE_CONTEXT;
 
 typedef struct _VOLUME_CONTEXT {
@@ -263,13 +247,10 @@ typedef struct _LOCK_CONTEXT {
   LARGE_INTEGER ByteOffset;
   LARGE_INTEGER Length;
   ULONG Key;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } LOCK_CONTEXT, *PLOCK_CONTEXT;
 
 typedef struct _FLUSH_CONTEXT {
-  ULONG FileNameLength;
-  WCHAR FileName[1];
+  ULONG Reserved;
 } FLUSH_CONTEXT, *PFLUSH_CONTEXT;
 
 typedef struct _UNMOUNT_CONTEXT {
@@ -280,16 +261,12 @@ typedef struct _UNMOUNT_CONTEXT {
 typedef struct _SECURITY_CONTEXT {
   SECURITY_INFORMATION SecurityInformation;
   ULONG BufferLength;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } SECURITY_CONTEXT, *PSECURITY_CONTEXT;
 
 typedef struct _SET_SECURITY_CONTEXT {
   SECURITY_INFORMATION SecurityInformation;
   ULONG BufferLength;
   ULONG BufferOffset;
-  ULONG FileNameLength;
-  WCHAR FileName[1];
 } SET_SECURITY_CONTEXT, *PSET_SECURITY_CONTEXT;
 
 typedef struct _EVENT_CONTEXT {

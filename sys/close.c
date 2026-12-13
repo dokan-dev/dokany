@@ -94,7 +94,7 @@ Return Value:
     return STATUS_SUCCESS;
   }
 
-  eventLength = sizeof(EVENT_CONTEXT) + fcb->FileName.Length;
+  eventLength = sizeof(EVENT_CONTEXT);
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
@@ -108,11 +108,6 @@ Return Value:
 
   eventContext->Context = ccb->UserContext;
   DOKAN_LOG_FINE_IRP(RequestContext, "UserContext:%X", (ULONG)ccb->UserContext);
-
-  // copy the file name to be closed
-  eventContext->Operation.Close.FileNameLength = fcb->FileName.Length;
-  RtlCopyMemory(eventContext->Operation.Close.FileName, fcb->FileName.Buffer,
-                fcb->FileName.Length);
 
   DokanFreeCCB(RequestContext, ccb);
   DokanFCBUnlock(fcb);

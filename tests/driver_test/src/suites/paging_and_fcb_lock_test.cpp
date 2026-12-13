@@ -44,6 +44,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1112,24 +1113,29 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
   }
 }
 
-bool CleanupEventMatchesKey(const EVENT_CONTEXT *ev, ULONG_PTR bytes_received,
-                            std::wstring_view want_key) {
-  const size_t name_offset =
-      FIELD_OFFSET(EVENT_CONTEXT, Operation.Cleanup.FileName[0]);
-  if (bytes_received < name_offset) {
+bool CreateEventMatchesKey(const EVENT_CONTEXT *ev, ULONG_PTR bytes_received,
+                           std::wstring_view want_key) {
+  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const ULONG name_bytes = ev->Operation.Create.FileNameLength;
+  if (bytes_received < create_offset ||
+      rel_offset > static_cast<size_t>(bytes_received) - create_offset ||
+      name_bytes >
+          static_cast<size_t>(bytes_received) - create_offset - rel_offset ||
+      (name_bytes % sizeof(wchar_t)) != 0) {
     return false;
   }
-  const size_t avail = static_cast<size_t>(bytes_received) - name_offset;
-  const size_t name_bytes = ev->Operation.Cleanup.FileNameLength;
-  if (name_bytes > avail || (name_bytes % sizeof(wchar_t)) != 0) {
-    return false;
+  const size_t wchar_count = name_bytes / sizeof(wchar_t);
+  std::wstring name(wchar_count, L'\0');
+  if (name_bytes > 0) {
+    const auto *src =
+        reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+    std::memcpy(name.data(), src, name_bytes);
   }
-  std::wstring_view raw_name(ev->Operation.Cleanup.FileName,
-                             name_bytes / sizeof(wchar_t));
-  while (!raw_name.empty() && raw_name.back() == L'\0') {
-    raw_name.remove_suffix(1);
+  while (!name.empty() && name.back() == L'\0') {
+    name.pop_back();
   }
-  return ControllableFs::NormalizeKey(raw_name) == want_key;
+  return ControllableFs::NormalizeKey(name) == want_key;
 }
 
 struct RawCleanupPumpState {
@@ -1162,20 +1168,27 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     if (res.information < sizeof(EVENT_CONTEXT)) {
       continue;
     }
+    constexpr ULONG64 kDefaultContext = 1;
+    constexpr ULONG64 kTargetCleanupContext = 2;
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
     reply = EVENT_INFORMATION{};
     reply.SerialNumber = ev->SerialNumber;
-    reply.Context = 1;
+    reply.Context = ev->Context;
     if (ev->MajorFunction == kIrpMjClose) {
       // IRP_MJ_CLOSE does not register a pending IRP entry to complete.
       continue;
     }
     if (ev->MajorFunction == kIrpMjCreate) {
+      if (CreateEventMatchesKey(ev, res.information, L"\\CLEANUP.BIN")) {
+        reply.Context = kTargetCleanupContext;
+      } else {
+        reply.Context = kDefaultContext;
+      }
       reply.Status = STATUS_SUCCESS;
       reply.Operation.Create.Information =
           static_cast<ULONG>(fstest::nt::kFileOpened);
     } else if (ev->MajorFunction == kIrpMjCleanup &&
-               CleanupEventMatchesKey(ev, res.information, L"\\CLEANUP.BIN") &&
+               ev->Context == kTargetCleanupContext &&
                !st->cleanup_injected.load(std::memory_order_acquire)) {
       reply.Status = STATUS_IO_DEVICE_ERROR;
       const FsctlOutcome ack =
@@ -1570,6 +1583,332 @@ TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
   EXPECT_LE(LiveFcbCount(after_metrics), live_before + kAllowedLiveSlack);
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+ULONG64 CaptureHandleNodeContext(const std::shared_ptr<ControllableFs> &fs,
+                                 HANDLE handle,
+                                 std::wstring_view expected_key) {
+  auto captured = std::make_shared<std::atomic<ULONG64>>(0);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring key(expected_key);
+  fs->SetHook(FsOp::kGetFileInfo, [captured, self_pid, key](
+                                      const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context != 0 &&
+        ctx.file_info->ProcessId == self_pid && ctx.normalized_path == key) {
+      ULONG64 expected = 0;
+      captured->compare_exchange_strong(expected, ctx.file_info->Context,
+                                        std::memory_order_acq_rel);
+    }
+    return false;
+  });
+  BY_HANDLE_FILE_INFORMATION info{};
+  EXPECT_NE(::GetFileInformationByHandle(handle, &info), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fs->ClearHooks();
+  return captured->load(std::memory_order_acquire);
+}
+
+void ExpectAllPathsEqual(const std::vector<std::wstring> &paths,
+                         std::wstring_view expected, const char *label) {
+  ASSERT_FALSE(paths.empty()) << label << " callback was not observed";
+  for (const std::wstring &p : paths) {
+    EXPECT_EQ(p, expected) << label;
+  }
+}
+
+TEST(PagingAndFcbLockSuite, SiblingHandleSeesRenamedFileName) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenameSibVol");
+  fs->SeedFile(L"\\rename_sib.txt", std::vector<uint8_t>(64, 0x5Au));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  ScopedClearHooks clear_hooks(fs);
+
+  const std::wstring old_path = mount.Path(L"rename_sib.txt");
+  const std::wstring nt_new =
+      fstest::core::VerbatimToNtPath(mount.Path(L"rename_sib_new.txt"));
+  fstest::core::UniqueHandle ha(
+      ::CreateFileW(old_path.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle hb(::CreateFileW(old_path.c_str(), GENERIC_READ,
+                                              kShareAll, nullptr, OPEN_EXISTING,
+                                              FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(ha.valid() && hb.valid());
+
+  const ULONG64 target_ctx =
+      CaptureHandleNodeContext(fs, hb.get(), L"\\RENAME_SIB.TXT");
+  ASSERT_NE(target_ctx, 0u);
+
+  const auto rn = fstest::core::SetRenameInfo(ha.get(), nt_new, nullptr, false);
+  ASSERT_EQ(rn.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rn.status);
+
+  struct RecordedPaths {
+    std::mutex mu;
+    std::vector<std::wstring> read;
+    std::vector<std::wstring> info;
+    std::vector<std::wstring> cleanup;
+    std::vector<std::wstring> close;
+    fstest::core::UniqueHandle close_ev;
+  };
+  auto rec = std::make_shared<RecordedPaths>();
+  rec->close_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(rec->close_ev.valid());
+
+  auto install = [&fs, rec, target_ctx](
+                     FsOp op, std::vector<std::wstring> RecordedPaths::*field,
+                     bool signal_close) {
+    fs->SetHook(op, [rec, target_ctx, field, signal_close](const OpContext &ctx,
+                                                           NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->Context == target_ctx) {
+        {
+          std::lock_guard<std::mutex> lock(rec->mu);
+          (rec.get()->*field).push_back(ctx.normalized_path);
+        }
+        if (signal_close) {
+          ::SetEvent(rec->close_ev.get());
+        }
+      }
+      return false;
+    });
+  };
+  install(FsOp::kRead, &RecordedPaths::read, false);
+  install(FsOp::kGetFileInfo, &RecordedPaths::info, false);
+  install(FsOp::kCleanup, &RecordedPaths::cleanup, false);
+  install(FsOp::kClose, &RecordedPaths::close, true);
+
+  std::array<uint8_t, 64> buf{};
+  DWORD bytes_read = 0;
+  ASSERT_NE(::ReadFile(hb.get(), buf.data(), static_cast<DWORD>(buf.size()),
+                       &bytes_read, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(bytes_read, buf.size());
+
+  BY_HANDLE_FILE_INFORMATION file_info{};
+  ASSERT_NE(::GetFileInformationByHandle(hb.get(), &file_info), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  hb.reset();
+  EXPECT_EQ(::WaitForSingleObject(rec->close_ev.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  fs->ClearHooks();
+  ha.reset();
+
+  const std::wstring want = L"\\RENAME_SIB_NEW.TXT";
+  std::lock_guard<std::mutex> lock(rec->mu);
+  ExpectAllPathsEqual(rec->read, want, "ReadFile");
+  ExpectAllPathsEqual(rec->info, want, "GetFileInformation");
+  ExpectAllPathsEqual(rec->cleanup, want, "Cleanup");
+  ExpectAllPathsEqual(rec->close, want, "CloseFile");
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite, OpenChildHandleSeesRenamedParentDirectory) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenameDirVol");
+  fs->SeedDirectory(L"\\rename_dir");
+  fs->SeedFile(L"\\rename_dir\\child.txt", std::vector<uint8_t>(64, 0x6Bu));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  ScopedClearHooks clear_hooks(fs);
+
+  const std::wstring dir_path = mount.Path(L"rename_dir");
+  const std::wstring child_path = mount.Path(L"rename_dir\\child.txt");
+  const std::wstring nt_new_dir =
+      fstest::core::VerbatimToNtPath(mount.Path(L"rename_dir_new"));
+  fstest::core::UniqueHandle hdir(
+      ::CreateFileW(dir_path.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  fstest::core::UniqueHandle hchild(
+      ::CreateFileW(child_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(hdir.valid() && hchild.valid());
+
+  const ULONG64 child_ctx =
+      CaptureHandleNodeContext(fs, hchild.get(), L"\\RENAME_DIR\\CHILD.TXT");
+  ASSERT_NE(child_ctx, 0u);
+
+  const auto rn =
+      fstest::core::SetRenameInfo(hdir.get(), nt_new_dir, nullptr, false);
+  ASSERT_EQ(rn.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rn.status);
+
+  struct RecordedPaths {
+    std::mutex mu;
+    std::vector<std::wstring> read;
+    std::vector<std::wstring> cleanup;
+    std::vector<std::wstring> close;
+    fstest::core::UniqueHandle close_ev;
+  };
+  auto rec = std::make_shared<RecordedPaths>();
+  rec->close_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(rec->close_ev.valid());
+
+  auto install = [&fs, rec, child_ctx](
+                     FsOp op, std::vector<std::wstring> RecordedPaths::*field,
+                     bool signal_close) {
+    fs->SetHook(op, [rec, child_ctx, field, signal_close](const OpContext &ctx,
+                                                          NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->Context == child_ctx) {
+        {
+          std::lock_guard<std::mutex> lock(rec->mu);
+          (rec.get()->*field).push_back(ctx.normalized_path);
+        }
+        if (signal_close) {
+          ::SetEvent(rec->close_ev.get());
+        }
+      }
+      return false;
+    });
+  };
+  install(FsOp::kRead, &RecordedPaths::read, false);
+  install(FsOp::kCleanup, &RecordedPaths::cleanup, false);
+  install(FsOp::kClose, &RecordedPaths::close, true);
+
+  std::array<uint8_t, 64> buf{};
+  DWORD bytes_read = 0;
+  ASSERT_NE(::ReadFile(hchild.get(), buf.data(), static_cast<DWORD>(buf.size()),
+                       &bytes_read, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(bytes_read, buf.size());
+
+  hchild.reset();
+  EXPECT_EQ(::WaitForSingleObject(rec->close_ev.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  fs->ClearHooks();
+  hdir.reset();
+
+  const std::wstring want = L"\\RENAME_DIR_NEW\\CHILD.TXT";
+  std::lock_guard<std::mutex> lock(rec->mu);
+  ExpectAllPathsEqual(rec->read, want, "ReadFile");
+  ExpectAllPathsEqual(rec->cleanup, want, "Cleanup");
+  ExpectAllPathsEqual(rec->close, want, "CloseFile");
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite, ConcurrentRenameWithHandleAndPagingIo) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int iters = GetTestConfig().rename_iters;
+  auto fs = ControllableFs::Create(L"ConcRenameIoVol");
+  fs->SeedFile(L"\\conc_rn_a.bin", std::vector<uint8_t>(kFileSize, 0x41u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  ScopedClearHooks clear_hooks(fs);
+
+  const std::wstring path_a = mount.Path(L"conc_rn_a.bin");
+  const std::wstring nt_a = fstest::core::VerbatimToNtPath(path_a);
+  const std::wstring nt_b =
+      fstest::core::VerbatimToNtPath(mount.Path(L"conc_rn_b.bin"));
+  fstest::core::UniqueHandle ha(
+      ::CreateFileW(path_a.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle hb(
+      ::CreateFileW(path_a.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(ha.valid() && hb.valid());
+
+  const ULONG64 target_ctx =
+      CaptureHandleNodeContext(fs, hb.get(), L"\\CONC_RN_A.BIN");
+  ASSERT_NE(target_ctx, 0u);
+
+  struct AuditState {
+    std::mutex mu;
+    std::vector<std::wstring> bad_paths;
+    std::atomic<int> observed{0};
+  };
+  auto audit = std::make_shared<AuditState>();
+  const OpHook audit_hook = [audit, target_ctx](const OpContext &ctx,
+                                                NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == target_ctx) {
+      audit->observed.fetch_add(1, std::memory_order_relaxed);
+      if (ctx.normalized_path != L"\\CONC_RN_A.BIN" &&
+          ctx.normalized_path != L"\\CONC_RN_B.BIN") {
+        std::lock_guard<std::mutex> lock(audit->mu);
+        if (audit->bad_paths.size() < 16) {
+          audit->bad_paths.push_back(ctx.normalized_path);
+        }
+      }
+    }
+    return false;
+  };
+  for (FsOp op : {FsOp::kRead, FsOp::kWrite, FsOp::kFlush, FsOp::kGetFileInfo,
+                  FsOp::kCleanup, FsOp::kClose}) {
+    fs->SetHook(op, audit_hook);
+  }
+
+  fstest::core::UniqueHandle sec(::CreateFileMappingW(
+      hb.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(sec.valid());
+  fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+      sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(view.valid());
+
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto io_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  HANDLE hb_raw = hb.get();
+  void *view_ptr = view.get();
+  ScopedWorker io_worker(timeout_ms);
+  RaceStopGuard stop_guard{nullptr, stop};
+  ASSERT_TRUE(io_worker.Start([hb_raw, view_ptr, stop, io_err]() {
+    std::vector<uint8_t> rd_buf(kBlockSize, 0);
+    auto *mapped = static_cast<volatile uint8_t *>(view_ptr);
+    uint8_t tick = 1;
+    while (!stop->load(std::memory_order_acquire)) {
+      const uint8_t sample = mapped[0];
+      mapped[0] = static_cast<uint8_t>(sample ^ tick);
+      if (::FlushViewOfFile(view_ptr, kBlockSize) == FALSE) {
+        io_err->store(::GetLastError(), std::memory_order_release);
+        return;
+      }
+      LARGE_INTEGER zero{};
+      DWORD bytes_read = 0;
+      if (::SetFilePointerEx(hb_raw, zero, nullptr, FILE_BEGIN) == FALSE ||
+          ::ReadFile(hb_raw, rd_buf.data(), kBlockSize, &bytes_read, nullptr) ==
+              FALSE) {
+        io_err->store(::GetLastError(), std::memory_order_release);
+        return;
+      }
+      ++tick;
+    }
+  }));
+
+  for (int i = 0; i < iters; ++i) {
+    const std::wstring &target = (i % 2 == 0) ? nt_b : nt_a;
+    const auto rn =
+        fstest::core::SetRenameInfo(ha.get(), target, nullptr, false);
+    ASSERT_EQ(rn.status, STATUS_SUCCESS)
+        << "iter=" << i << ": " << fstest::core::FormatNtStatus(rn.status);
+  }
+  stop->store(true, std::memory_order_release);
+  ASSERT_TRUE(io_worker.Join(timeout_ms));
+  EXPECT_EQ(io_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS));
+
+  view.reset();
+  sec.reset();
+  hb.reset();
+  ha.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  fs->ClearHooks();
+
+  EXPECT_GT(audit->observed.load(std::memory_order_acquire), 0);
+  std::lock_guard<std::mutex> lock(audit->mu);
+  EXPECT_TRUE(audit->bad_paths.empty());
 }
 
 }  // namespace

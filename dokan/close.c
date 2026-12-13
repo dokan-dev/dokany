@@ -24,8 +24,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokan_pool.h"
 
 VOID DispatchClose(PDOKAN_IO_EVENT IoEvent) {
-  CheckFileName(IoEvent->EventContext->Operation.Close.FileName);
-
   DbgPrint("###Close file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",
            IoEvent->DokanOpenInfo,
            IoEvent->DokanOpenInfo != NULL ? IoEvent->DokanOpenInfo->EventId

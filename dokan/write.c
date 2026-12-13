@@ -63,10 +63,14 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   ULONG writtenLength = 0;
   NTSTATUS status;
 
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
+
   CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
 
-  CheckFileName(IoEvent->EventContext->Operation.Write.FileName);
   DbgPrint(
       "###WriteFile file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",
       IoEvent->DokanOpenInfo,
@@ -99,6 +103,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
           free(writeIoBatch);
         }
       }
+      DokanFilenameStringRelease(fileName);
       EventCompletion(IoEvent);
       return;
     }
@@ -107,7 +112,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   // for the case SendWriteRequest success
   if (IoEvent->DokanInstance->DokanOperations->WriteFile) {
     status = IoEvent->DokanInstance->DokanOperations->WriteFile(
-        writeIoBatch->EventContext->Operation.Write.FileName,
+        fileName->Buffer,
         (PCHAR)writeIoBatch->EventContext +
             writeIoBatch->EventContext->Operation.Write.BufferOffset,
         writeIoBatch->EventContext->Operation.Write.BufferLength,
@@ -136,5 +141,6 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
     }
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

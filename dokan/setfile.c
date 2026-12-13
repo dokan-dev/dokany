@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "dokani.h"
@@ -31,7 +32,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
    FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
 
 NTSTATUS
-DokanSetAllocationInformation(PEVENT_CONTEXT EventContext,
+DokanSetAllocationInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
                               PDOKAN_FILE_INFO FileInfo,
                               PDOKAN_OPERATIONS DokanOperations) {
   PFILE_ALLOCATION_INFORMATION allocInfo = (PFILE_ALLOCATION_INFORMATION)(
@@ -54,15 +55,15 @@ DokanSetAllocationInformation(PEVENT_CONTEXT EventContext,
 
   if (DokanOperations->SetAllocationSize) {
     status = DokanOperations->SetAllocationSize(
-        EventContext->Operation.SetFile.FileName,
-        allocInfo->AllocationSize.QuadPart, FileInfo);
+        FileName, allocInfo->AllocationSize.QuadPart, FileInfo);
   }
 
   return status;
 }
 
 NTSTATUS
-DokanSetBasicInformation(PEVENT_CONTEXT EventContext, PDOKAN_FILE_INFO FileInfo,
+DokanSetBasicInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
+                         PDOKAN_FILE_INFO FileInfo,
                          PDOKAN_OPERATIONS DokanOperations) {
   PFILE_BASIC_INFORMATION basicInfo = (PFILE_BASIC_INFORMATION)(
       (PCHAR)EventContext + EventContext->Operation.SetFile.BufferOffset);
@@ -91,12 +92,12 @@ DokanSetBasicInformation(PEVENT_CONTEXT EventContext, PDOKAN_FILE_INFO FileInfo,
   dokanBasicInfo.ChangeTime = basicInfo->ChangeTime;
   dokanBasicInfo.FileAttributes = basicInfo->FileAttributes;
 
-  return DokanOperations->SetFileBasicInformation(
-      EventContext->Operation.SetFile.FileName, &dokanBasicInfo, FileInfo);
+  return DokanOperations->SetFileBasicInformation(FileName, &dokanBasicInfo,
+                                                  FileInfo);
 }
 
 NTSTATUS
-DokanSetDispositionInformation(PEVENT_CONTEXT EventContext,
+DokanSetDispositionInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
                                PDOKAN_FILE_INFO FileInfo,
                                PDOKAN_OPERATIONS DokanOperations) {
   ULONG dispositionFlags = 0;
@@ -136,8 +137,8 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext,
       (dispositionFlags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) == 0) {
     DOKAN_FILE_INFORMATION dokanFileInfo;
     ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
-    result = DokanOperations->GetFileInformation(
-        EventContext->Operation.SetFile.FileName, &dokanFileInfo, FileInfo);
+    result =
+        DokanOperations->GetFileInformation(FileName, &dokanFileInfo, FileInfo);
 
     if (result == STATUS_SUCCESS &&
         (dokanFileInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
@@ -146,15 +147,15 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext,
   }
 
   FileInfo->DeletePending = DeleteFileFlag;
-  result = DokanOperations->SetFileDisposition(
-      EventContext->Operation.SetFile.FileName, dispositionFlags, FileInfo);
+  result =
+      DokanOperations->SetFileDisposition(FileName, dispositionFlags, FileInfo);
   // Double set to ensure FS callback did not mutate DeletePending.
   FileInfo->DeletePending = DeleteFileFlag;
   return result;
 }
 
 NTSTATUS
-DokanSetEndOfFileInformation(PEVENT_CONTEXT EventContext,
+DokanSetEndOfFileInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
                              PDOKAN_FILE_INFO FileInfo,
                              PDOKAN_OPERATIONS DokanOperations) {
   PFILE_END_OF_FILE_INFORMATION endInfo = (PFILE_END_OF_FILE_INFORMATION)(
@@ -168,20 +169,23 @@ DokanSetEndOfFileInformation(PEVENT_CONTEXT EventContext,
     return STATUS_NOT_IMPLEMENTED;
   }
 
-  return DokanOperations->SetEndOfFile(EventContext->Operation.SetFile.FileName,
-                                       endInfo->EndOfFile.QuadPart, FileInfo);
+  return DokanOperations->SetEndOfFile(FileName, endInfo->EndOfFile.QuadPart,
+                                       FileInfo);
 }
 
 NTSTATUS
-DokanSetRenameInformation(PEVENT_CONTEXT EventContext,
+DokanSetRenameInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
                           PDOKAN_FILE_INFO FileInfo,
-                          PDOKAN_OPERATIONS DokanOperations) {
+                          PDOKAN_OPERATIONS DokanOperations,
+                          PWCHAR *OutNewFileName) {
   PDOKAN_RENAME_INFORMATION renameInfo = (PDOKAN_RENAME_INFORMATION)(
       (PCHAR)EventContext + EventContext->Operation.SetFile.BufferOffset);
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
   PWCHAR newFileName = NULL;
 
-  if (DokanIsVolumeRootPath(EventContext->Operation.SetFile.FileName)) {
+  *OutNewFileName = NULL;
+
+  if (DokanIsVolumeRootPath(FileName)) {
     return STATUS_ACCESS_DENIED;
   }
 
@@ -189,7 +193,11 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext,
     return STATUS_NOT_IMPLEMENTED;
   }
 
-  newFileName = (PWCHAR)malloc(renameInfo->FileNameLength + sizeof(WCHAR));
+  if ((size_t)renameInfo->FileNameLength > SIZE_MAX - sizeof(WCHAR)) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  newFileName =
+      (PWCHAR)malloc((size_t)renameInfo->FileNameLength + sizeof(WCHAR));
   if (newFileName == NULL)
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlCopyMemory(newFileName, renameInfo->FileName, renameInfo->FileNameLength);
@@ -208,14 +216,18 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext,
         renameInfo->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
   }
 
-  status = DokanOperations->MoveFile(EventContext->Operation.SetFile.FileName,
-                                     newFileName, renameFlags, FileInfo);
-  free(newFileName);
+  status =
+      DokanOperations->MoveFile(FileName, newFileName, renameFlags, FileInfo);
+  if (status == STATUS_SUCCESS) {
+    *OutNewFileName = newFileName;
+  } else {
+    free(newFileName);
+  }
   return status;
 }
 
 NTSTATUS
-DokanSetValidDataLengthInformation(PDOKAN_IO_EVENT IoEvent) {
+DokanSetValidDataLengthInformation(PDOKAN_IO_EVENT IoEvent, LPCWSTR FileName) {
   PEVENT_CONTEXT eventContext = IoEvent->EventContext;
   PDOKAN_FILE_INFO fileInfo = &IoEvent->DokanFileInfo;
   PDOKAN_OPERATIONS dokanOperations = IoEvent->DokanInstance->DokanOperations;
@@ -238,14 +250,18 @@ DokanSetValidDataLengthInformation(PDOKAN_IO_EVENT IoEvent) {
   }
 
   return dokanOperations->SetValidDataLength(
-      eventContext->Operation.SetFile.FileName,
-      validInfo->ValidDataLength.QuadPart, fileInfo);
+      FileName, validInfo->ValidDataLength.QuadPart, fileInfo);
 }
 
 VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   ULONG fileInformationClass =
       IoEvent->EventContext->Operation.SetFile.FileInformationClass;
+
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   if (fileInformationClass == FileRenameInformation ||
       fileInformationClass == FileRenameInformationEx) {
@@ -261,7 +277,7 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
                          /*ClearNonPoolBuffer=*/TRUE);
   }
 
-  CheckFileName(IoEvent->EventContext->Operation.SetFile.FileName);
+  PWCHAR renamedFileName = NULL;
 
   DbgPrint(
       "###SetFileInfo file handle = 0x%p, eventID = %04d, FileInformationClass "
@@ -272,28 +288,28 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
 
   switch (fileInformationClass) {
   case FileAllocationInformation:
-    status =
-        DokanSetAllocationInformation(IoEvent->EventContext, &IoEvent->DokanFileInfo,
-                                      IoEvent->DokanInstance->DokanOperations);
+    status = DokanSetAllocationInformation(
+        IoEvent->EventContext, fileName->Buffer, &IoEvent->DokanFileInfo,
+        IoEvent->DokanInstance->DokanOperations);
     break;
 
   case FileBasicInformation:
-    status =
-        DokanSetBasicInformation(IoEvent->EventContext, &IoEvent->DokanFileInfo,
+    status = DokanSetBasicInformation(IoEvent->EventContext, fileName->Buffer,
+                                      &IoEvent->DokanFileInfo,
                                       IoEvent->DokanInstance->DokanOperations);
     break;
 
   case FileDispositionInformation:
   case FileDispositionInformationEx:
     status = DokanSetDispositionInformation(
-        IoEvent->EventContext, &IoEvent->DokanFileInfo,
-                                       IoEvent->DokanInstance->DokanOperations);
+        IoEvent->EventContext, fileName->Buffer, &IoEvent->DokanFileInfo,
+        IoEvent->DokanInstance->DokanOperations);
     break;
 
   case FileEndOfFileInformation:
     status = DokanSetEndOfFileInformation(
-        IoEvent->EventContext, &IoEvent->DokanFileInfo,
-                                     IoEvent->DokanInstance->DokanOperations);
+        IoEvent->EventContext, fileName->Buffer, &IoEvent->DokanFileInfo,
+        IoEvent->DokanInstance->DokanOperations);
     break;
 
   case FilePositionInformation:
@@ -303,13 +319,13 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
 
   case FileRenameInformation:
   case FileRenameInformationEx:
-    status = DokanSetRenameInformation(IoEvent->EventContext,
-                                       &IoEvent->DokanFileInfo,
-                                       IoEvent->DokanInstance->DokanOperations);
+    status = DokanSetRenameInformation(
+        IoEvent->EventContext, fileName->Buffer, &IoEvent->DokanFileInfo,
+        IoEvent->DokanInstance->DokanOperations, &renamedFileName);
     break;
 
   case FileValidDataLengthInformation:
-    status = DokanSetValidDataLengthInformation(IoEvent);
+    status = DokanSetValidDataLengthInformation(IoEvent, fileName->Buffer);
     break;
   default:
     DbgPrint("  unknown FileInformationClass %d\n", fileInformationClass);
@@ -328,6 +344,14 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
                IoEvent->DokanFileInfo.DeletePending);
     } else if (fileInformationClass == FileRenameInformation ||
                fileInformationClass == FileRenameInformationEx) {
+      if (renamedFileName != NULL &&
+          !DokanFilenameTableRename(&IoEvent->DokanInstance->FileNameTable,
+                                    IoEvent->DokanOpenInfo->NameSlot,
+                                    renamedFileName)) {
+        DbgPrint(
+            "Dokan Warning: Failed to update cached filename after "
+            "rename.\n");
+      }
       PDOKAN_RENAME_INFORMATION renameInfo =
           (PDOKAN_RENAME_INFORMATION)((PCHAR)IoEvent->EventContext +
                                       IoEvent->EventContext->Operation.SetFile
@@ -340,5 +364,7 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
 
   DbgPrint("\tDispatchSetInformation result =  %lx\n", status);
 
+  free(renamedFileName);
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

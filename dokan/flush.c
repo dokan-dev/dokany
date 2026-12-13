@@ -25,7 +25,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 VOID DispatchFlush(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status;
 
-  CheckFileName(IoEvent->EventContext->Operation.Flush.FileName);
+  PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
+  if (fileName == NULL) {
+    return;
+  }
 
   CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                        /*ClearNonPoolBuffer=*/TRUE);
@@ -38,7 +41,7 @@ VOID DispatchFlush(PDOKAN_IO_EVENT IoEvent) {
 
   if (IoEvent->DokanInstance->DokanOperations->FlushFileBuffers) {
     status = IoEvent->DokanInstance->DokanOperations->FlushFileBuffers(
-        IoEvent->EventContext->Operation.Flush.FileName, &IoEvent->DokanFileInfo);
+        fileName->Buffer, &IoEvent->DokanFileInfo);
   } else {
     status = STATUS_NOT_IMPLEMENTED;
   }
@@ -49,5 +52,6 @@ VOID DispatchFlush(PDOKAN_IO_EVENT IoEvent) {
     IoEvent->EventResult->Status = status;
   }
 
+  DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

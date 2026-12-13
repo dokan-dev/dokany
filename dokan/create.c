@@ -378,6 +378,22 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
         IoEvent->DokanFileInfo.IsDirectory = TRUE;
       }
 
+      PDOKAN_FILENAME_SLOT preparedName = DokanFilenameTablePrepare(
+          &IoEvent->DokanInstance->FileNameTable, fileName);
+      if (preparedName == NULL) {
+        if (fileName[0] == L'\0') {
+          status = STATUS_OBJECT_NAME_INVALID;
+        } else {
+          status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        goto fail;
+      }
+      // Publish before ZwCreateFile (matching kernel DokanGetFCB lifetime) so a
+      // concurrent rename of the file or an ancestor updates this slot while
+      // ZwCreateFile runs; failed creates detach on fail:.
+      IoEvent->DokanOpenInfo->NameSlot = DokanFilenameTableCommit(
+          &IoEvent->DokanInstance->FileNameTable, preparedName);
+
       status = IoEvent->DokanInstance->DokanOperations->ZwCreateFile(
           fileName, &ioSecurityContext, ioSecurityContext.DesiredAccess,
           openTargetDirectory
@@ -458,6 +474,8 @@ fail:
                                                : FILE_DOES_NOT_EXIST;
   IoEvent->EventResult->Status = status;
   if (IoEvent->DokanOpenInfo) {
+    DokanFilenameTableDetach(&IoEvent->DokanInstance->FileNameTable,
+                             &IoEvent->DokanOpenInfo->NameSlot);
     PushFileOpenInfo(IoEvent->DokanOpenInfo);
     IoEvent->DokanOpenInfo = NULL;
   }
