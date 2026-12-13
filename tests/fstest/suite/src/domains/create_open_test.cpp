@@ -1217,6 +1217,78 @@ TEST_F(CreateOpenTest, CreateNewAndCreateAlwaysOnExistingDirectoryFail) {
   EXPECT_TRUE(helpers::CheckFileContents(child, "keep"));
 }
 
+// Spec: [MS-FSA] 2.1.5.1.2 -- FILE_CREATE with FILE_NON_DIRECTORY_FILE (and
+// Win32 CreateFileW CREATE_NEW without FILE_FLAG_BACKUP_SEMANTICS) on an
+// existing directory fails with STATUS_FILE_IS_A_DIRECTORY /
+// ERROR_ACCESS_DENIED even while another handle to the directory stays open;
+// without FILE_NON_DIRECTORY_FILE it fails with STATUS_OBJECT_NAME_COLLISION.
+TEST_F(CreateOpenTest, CreateNewOnOpenDirectoryReturnsIsADirectory) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  const std::wstring dir = TestPath(L"dir_open_collision");
+  const std::wstring nt_dir = TestNtPath(L"dir_open_collision");
+  const std::wstring child = TestPath(L"dir_open_collision\\keep.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(child, "keep"));
+
+  {
+    auto h_dir = core::CreateWin32File(dir, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                                       core::kShareAll, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir);
+
+    auto create_new = core::CreateWin32FileEx(
+        dir, GENERIC_WRITE, core::kShareAll, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(create_new.handle.valid());
+    EXPECT_WIN32_ERROR_CODE(create_new.last_error, ERROR_ACCESS_DENIED);
+    create_new.handle.reset();
+
+    auto nt_create_nondir = core::NtCreateFilePath(
+        nt_dir, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileCreate, kSyncFile);
+    EXPECT_FALSE(nt_create_nondir);
+    EXPECT_NT_STATUS(nt_create_nondir.status, STATUS_FILE_IS_A_DIRECTORY);
+
+    auto nt_create_any = core::NtCreateFilePath(
+        nt_dir, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileCreate, nt::kFileSynchronousIoNonalert);
+    EXPECT_FALSE(nt_create_any);
+    EXPECT_NT_STATUS(nt_create_any.status, STATUS_OBJECT_NAME_COLLISION);
+  }
+
+  EXPECT_TRUE(CheckPolicyAttributes(dir, DWORD{FILE_ATTRIBUTE_DIRECTORY}));
+  EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L"..", L"keep.dat"}));
+  EXPECT_TRUE(helpers::CheckFileContents(child, "keep"));
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 -- FILE_CREATE targeting an existing open file that
+// is already marked delete-pending reports STATUS_DELETE_PENDING rather than
+// STATUS_OBJECT_NAME_COLLISION.
+TEST_F(CreateOpenTest, CreateNewOnDeletePendingFileReturnsDeletePending) {
+  const std::wstring path = TestPath(L"create_new_del_pending.dat");
+  const std::wstring nt_path = TestNtPath(L"create_new_del_pending.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "keep"));
+
+  {
+    auto h_del =
+        core::CreateWin32File(path, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_del);
+    auto disp = core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+    ASSERT_NT_STATUS(disp.status, STATUS_SUCCESS);
+
+    auto create_res = core::NtCreateFilePath(
+        nt_path, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    EXPECT_FALSE(create_res);
+    EXPECT_NT_STATUS(create_res.status, STATUS_DELETE_PENDING);
+  }
+
+  EXPECT_TRUE(helpers::CheckFileNotFound(path));
+}
+
 // Spec: [MS-FSA] 2.1.5.1 -- a path with a trailing backslash can only name a
 // directory: opening an existing file, or creating a new non-directory file,
 // through such a name fails and creates nothing, while an existing directory

@@ -554,10 +554,11 @@ TEST_F(NamingPathsTest, UpcaseTableNonFoldingCharactersStayDistinct) {
   EXPECT_MULTISET_EQ(*listed.value, expected);
 }
 
-// Spec: [MS-FSA] 2.1.5.1 — illegal Win32 characters (<>"|?*) and ASCII control
-// chars (0x01-0x1F) fail ERROR_INVALID_NAME / STATUS_OBJECT_NAME_INVALID.
+// Spec: [MS-FSA] 2.1.5.1 -- illegal Win32 characters (<>"/|?*) and ASCII
+// control chars (0x01-0x1F) fail ERROR_INVALID_NAME /
+// STATUS_OBJECT_NAME_INVALID.
 TEST_F(NamingPathsTest, InvalidFilenameCharactersRejected) {
-  const std::wstring forbidden_chars = L"<>\"|?*";
+  const std::wstring forbidden_chars = L"<>\"/|?*";
   for (wchar_t ch : forbidden_chars) {
     std::wstring name = L"bad_";
     name.push_back(ch);
@@ -586,7 +587,7 @@ TEST_F(NamingPathsTest, InvalidFilenameCharactersRejected) {
 
   // Verify NT native status directly for representative invalid characters.
   const std::vector<std::wstring> nt_bad_names = {
-      L"nt_bad<.txt",
+      L"nt_bad<.txt", L"nt_bad/slash.txt",
       std::wstring(L"nt_ctrl_") + static_cast<wchar_t>(1) + L".txt"};
   for (const auto &bad : nt_bad_names) {
     auto nt_res = core::NtCreateFilePath(
@@ -596,6 +597,35 @@ TEST_F(NamingPathsTest, InvalidFilenameCharactersRejected) {
     EXPECT_FALSE(nt_res);
     EXPECT_NT_STATUS(nt_res.status, STATUS_OBJECT_NAME_INVALID);
   }
+}
+
+// Spec: [MS-FSCC] 2.1.5 & [MS-FSA] 2.1.5.1 -- embedded U+0000 in a counted NT
+// OBJECT_ATTRIBUTES.ObjectName is rejected with STATUS_OBJECT_NAME_INVALID
+// without creating or opening the NUL-truncated prefix name.
+TEST_F(NamingPathsTest, EmbeddedNulInNtFilenameRejected) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  std::wstring nul_name = L"nt_nul";
+  nul_name.push_back(L'\0');
+  nul_name.append(L"tail.txt");
+
+  const std::wstring prefix_path = TestPath(L"nt_nul");
+  const std::wstring verbatim_nt = TestVerbatimNtPath(nul_name);
+
+  auto create_res = core::NtCreateFilePath(
+      verbatim_nt, FILE_GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileCreate, kSyncFile);
+  EXPECT_FALSE(create_res);
+  EXPECT_NT_STATUS(create_res.status, STATUS_OBJECT_NAME_INVALID);
+  EXPECT_TRUE(helpers::CheckFileNotFound(prefix_path));
+
+  ASSERT_WIN32_OK(core::WriteFileContents(prefix_path, "keep"));
+  auto open_res = core::NtCreateFilePath(
+      verbatim_nt, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen, kSyncFile);
+  EXPECT_FALSE(open_res);
+  EXPECT_NT_STATUS(open_res.status, STATUS_OBJECT_NAME_INVALID);
+  EXPECT_TRUE(helpers::CheckFileContents(prefix_path, "keep"));
 }
 
 // Spec: Win32 CreateFileW & GetFullPathNameW / [MS-FSA] 2.1.5.1 -- standard
@@ -1424,6 +1454,67 @@ TEST_F(NamingPathsTest, MultipleConsecutiveSlashesAndForwardSlashesNormalized) {
 
     EXPECT_TRUE(helpers::CheckFileContents(variant, "slash-payload"));
   }
+}
+
+// Spec: [MS-FSA] 2.1.5.1 & WDK FsRtlDissectName -- verbatim "\\?\" and native
+// "\??\" paths bypass Win32 separator collapsing, so an interior repeated
+// backslash creates an empty component and fails ERROR_INVALID_NAME /
+// STATUS_OBJECT_NAME_INVALID.
+TEST_F(NamingPathsTest, VerbatimInteriorDoubleBackslashRejected) {
+  const std::wstring sub = TestPath(L"verb_dbl_sub");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(sub, L"file.txt"), "payload"));
+
+  const std::wstring rel_dbl = L"verb_dbl_sub\\\\file.txt";
+  auto win_res = core::CreateWin32File(TestExtendedPath(rel_dbl), GENERIC_READ,
+                                       core::kShareAll, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(win_res);
+  EXPECT_WIN32_ERROR_CODE(win_res.error, ERROR_INVALID_NAME);
+
+  auto nt_res = core::NtCreateFilePath(
+      TestVerbatimNtPath(rel_dbl), FILE_READ_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  EXPECT_FALSE(nt_res);
+  EXPECT_NT_STATUS(nt_res.status, STATUS_OBJECT_NAME_INVALID);
+}
+
+// Spec: [MS-FSA] 2.1.5.1 & WDK FsRtlDissectName -- verbatim paths carrying
+// three leading backslashes after a drive-letter or volume-GUID device prefix
+// are rejected with ERROR_INVALID_NAME / STATUS_OBJECT_NAME_INVALID.
+TEST_F(NamingPathsTest, VerbatimTripleLeadingBackslashRejected) {
+  if (Root().kind != core::RootKind::kDriveLetter &&
+      Root().kind != core::RootKind::kVolumeGuid) {
+    RecordSkipCategory("volume_root");
+    GTEST_SKIP() << "Requires a drive-letter or volume-GUID root so extra "
+                    "leading backslashes stay inside the target device.";
+  }
+
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(TestPath(L"triple_lead.txt"), "payload"));
+
+  std::wstring ext_base = Root().extended_root;
+  while (!ext_base.empty() && ext_base.back() == L'\\') {
+    ext_base.pop_back();
+  }
+  const std::wstring rel = TempDir().Basename() + L"\\triple_lead.txt";
+  const std::wstring ext_triple = ext_base + L"\\\\\\" + rel;
+  const std::wstring nt_triple = core::VerbatimToNtPath(ext_triple);
+
+  auto win_res =
+      core::CreateWin32File(ext_triple, GENERIC_READ, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(win_res);
+  EXPECT_WIN32_ERROR_CODE(win_res.error, ERROR_INVALID_NAME);
+
+  auto nt_res = core::NtCreateFilePath(
+      nt_triple, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  EXPECT_FALSE(nt_res);
+  EXPECT_NT_STATUS(nt_res.status, STATUS_OBJECT_NAME_INVALID);
 }
 
 // Spec: Win32 SetFileShortNameW / [MS-FSA] 2.1.5.15.13 -- with

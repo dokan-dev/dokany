@@ -12,6 +12,7 @@
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -832,6 +833,38 @@ TEST_F(DeleteTest, DeleteOnCloseNonEmptyDirectorySurvivesClose) {
   EXPECT_TRUE(helpers::CheckFileContents(child, "stay_put"));
 }
 
+// Spec: [MS-FSA] 2.1.5.5 -- closing a FILE_DELETE_ON_CLOSE handle on a
+// non-empty directory while a sibling handle stays open must not leave the
+// directory delete-pending, must allow new opens while the sibling stays open,
+// and must leave the directory intact if emptied before the sibling closes.
+TEST_F(DeleteTest, DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending) {
+  const std::wstring dir = TestPath(L"doc_nonempty_sibling");
+  const std::wstring nt_dir = TestNtPath(L"doc_nonempty_sibling");
+  const std::wstring child = TestPath(L"doc_nonempty_sibling\\stay.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(child, "stay_put"));
+
+  {
+    auto h1 = core::CreateWin32File(
+        dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h1);
+
+    {
+      auto h2 = OpenForDelete(
+          dir, DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE);
+      ASSERT_WIN32_OK(h2);
+    }
+
+    EXPECT_TRUE(CheckDeletePending(h1.value->get(), false));
+    EXPECT_NT_STATUS(TryNtOpenExisting(nt_dir, nt::kFileDirectoryFile),
+                     STATUS_SUCCESS);
+    ASSERT_WIN32_TRUE(::DeleteFileW(child.c_str()));
+  }
+
+  EXPECT_TRUE(CheckIsDirectory(dir));
+}
+
 // Spec: [MS-FSA] 2.1.5.1.2.2 -- an open handle without FILE_SHARE_DELETE
 // blocks DeleteFileW and DELETE opens with ERROR_SHARING_VIOLATION.
 TEST_F(DeleteTest, DeleteWithoutShareDeleteFailsSharingViolation) {
@@ -1009,6 +1042,44 @@ TEST_F(DeleteTest, DeleteMappedFileFailsCannotDelete) {
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.3 -- when FileDispositionInformation fails with
+// STATUS_CANNOT_DELETE on a writable data-mapped file, the file must remain
+// openable by peer handles while the rejected deleting handle is still open.
+TEST_F(DeleteTest,
+       DeleteMappedFileRejectedDispositionAllowsOpenWhileHandleHeld) {
+  constexpr const char kMappedPayload[] = "mapped_file_content_bytes";
+  const std::wstring path = TestPath(L"mapped_del_reopen.dat");
+  const std::wstring nt_path = TestNtPath(L"mapped_del_reopen.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, kMappedPayload));
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                               PAGE_READWRITE, FILE_MAP_READ | FILE_MAP_WRITE,
+                               &mapped));
+
+  {
+    auto h_del = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES);
+    ASSERT_WIN32_OK(h_del);
+    auto disp = core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+    ASSERT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
+    EXPECT_TRUE(CheckDeletePending(h_del.value->get(), false));
+
+    auto reopen = core::NtOpenFilePath(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, core::kShareAll,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_STATUS(reopen.status, STATUS_SUCCESS);
+    ASSERT_TRUE(reopen.value.has_value());
+    auto rd = core::ReadAllBytes(reopen.value->get());
+    ASSERT_WIN32_OK(rd);
+    EXPECT_EQ(*rd.value, kMappedPayload);
+  }
+
+  mapped.view.reset();
+  mapped.mapping.reset();
+  EXPECT_WIN32_TRUE(::DeleteFileW(path.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(path));
+}
+
 // OS-build threshold for the two DeleteFileW-on-data-mapped-file tests below:
 // up to Windows 11 23H2 / Server 2022 NTFS fails every delete flavor (including
 // the POSIX unlink DeleteFileW attempts first) with STATUS_CANNOT_DELETE while
@@ -1082,16 +1153,52 @@ TEST_F(DeleteTest, DeleteImageMappedFileFailsCannotDelete) {
   EXPECT_WIN32_ERROR(::DeleteFileW(img_path.c_str()), ERROR_ACCESS_DENIED);
 
   {
-    auto h_img_del = OpenForDelete(img_path);
+    auto h_img_del = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
     ASSERT_WIN32_OK(h_img_del);
     auto img_disp =
         core::SetDisposition(h_img_del.value->get(), /*delete_file=*/true);
     EXPECT_NT_STATUS(img_disp.status, STATUS_CANNOT_DELETE);
+    EXPECT_TRUE(CheckDeletePending(h_img_del.value->get(), false));
   }
 
   mapped.view.reset();
   mapped.mapping.reset();
 
+  EXPECT_WIN32_TRUE(::DeleteFileW(img_path.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 -- when FileDispositionInformation fails with
+// STATUS_CANNOT_DELETE on a SEC_IMAGE-mapped file, the file must remain
+// openable by peer handles while the rejected deleting handle is still open.
+TEST_F(DeleteTest,
+       DeleteImageMappedFileRejectedDispositionAllowsOpenWhileHandleHeld) {
+  const std::wstring img_path = TestPath(L"mapped_image_reopen.exe");
+  const std::wstring nt_img_path = TestNtPath(L"mapped_image_reopen.exe");
+  auto copy_res = fstest::CopyCurrentExecutableTo(img_path);
+  ASSERT_WIN32_OK(copy_res);
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
+                               PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
+                               &mapped));
+
+  {
+    auto h_img_del = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
+    ASSERT_WIN32_OK(h_img_del);
+    auto img_disp =
+        core::SetDisposition(h_img_del.value->get(), /*delete_file=*/true);
+    ASSERT_NT_STATUS(img_disp.status, STATUS_CANNOT_DELETE);
+    EXPECT_TRUE(CheckDeletePending(h_img_del.value->get(), false));
+
+    auto reopen = core::NtOpenFilePath(
+        nt_img_path, FILE_READ_DATA | SYNCHRONIZE, core::kShareAll,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    EXPECT_NT_STATUS(reopen.status, STATUS_SUCCESS);
+  }
+
+  mapped.view.reset();
+  mapped.mapping.reset();
   EXPECT_WIN32_TRUE(::DeleteFileW(img_path.c_str()));
   EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
 }
@@ -1214,16 +1321,16 @@ TEST_F(DeleteTest, NtDeleteFileLeavesNonEmptyDirectoryIntact) {
   EXPECT_TRUE(helpers::CheckFileContents(child, "child"));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1809+) -- ON_CLOSE fails
-// NOT_SUPPORTED unless opened DELETE_ON_CLOSE, and cancels it when cleared.
-TEST_F(DeleteTest, DispositionInfoExDeleteOnCloseFlag) {
+// Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1809+) --
+// FILE_DISPOSITION_ON_CLOSE cannot be set on a handle that was not originally
+// opened with FILE_DELETE_ON_CLOSE (returns STATUS_NOT_SUPPORTED and preserves
+// the file).
+TEST_F(DeleteTest, DispositionInfoExOnCloseRejectedWithoutDeleteOnClose) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
-  const std::wstring path = TestPath(L"disp_ex_on_close.dat");
+  const std::wstring path = TestPath(L"disp_ex_on_close_reject.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "on_close_payload"));
 
-  // Per [MS-FSCC] 2.4.12 / [MS-FSA], FILE_DISPOSITION_ON_CLOSE cannot be set on
-  // a handle that was not originally opened with FILE_DELETE_ON_CLOSE.
   {
     auto h = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                            FILE_ATTRIBUTE_NORMAL);
@@ -1233,11 +1340,21 @@ TEST_F(DeleteTest, DispositionInfoExDeleteOnCloseFlag) {
         core::SetDispositionEx(h.value->get(), nt::kFileDispositionDelete |
                                                    nt::kFileDispositionOnClose);
     EXPECT_NT_STATUS(disp.status, STATUS_NOT_SUPPORTED);
+    EXPECT_TRUE(CheckDeletePending(h.value->get(), false));
   }
 
-  // Opening with FILE_FLAG_DELETE_ON_CLOSE and clearing via
-  // FILE_DISPOSITION_ON_CLOSE | FILE_DISPOSITION_DO_NOT_DELETE cancels the
-  // handle's delete-on-close state so the file survives handle closure.
+  EXPECT_TRUE(helpers::CheckFileContents(path, "on_close_payload"));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1809+) -- clearing
+// FILE_DISPOSITION_ON_CLOSE via FILE_DISPOSITION_DO_NOT_DELETE on a handle
+// opened with FILE_FLAG_DELETE_ON_CLOSE cancels deletion on close.
+TEST_F(DeleteTest, DispositionInfoExOnCloseClearsDeleteOnClose) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  const std::wstring path = TestPath(L"disp_ex_on_close_clear.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "on_close_payload"));
+
   {
     auto h = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE);
@@ -1247,9 +1364,65 @@ TEST_F(DeleteTest, DispositionInfoExDeleteOnCloseFlag) {
         core::SetDispositionEx(h.value->get(), nt::kFileDispositionDoNotDelete |
                                                    nt::kFileDispositionOnClose);
     ASSERT_NT_STATUS(clear_doc.status, STATUS_SUCCESS);
+    EXPECT_TRUE(CheckDeletePending(h.value->get(), false));
   }
 
   EXPECT_TRUE(helpers::CheckFileContents(path, "on_close_payload"));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1709+) --
+// FileDispositionInformationEx rejects undefined flag bits with
+// STATUS_NOT_SUPPORTED on both clean and already delete-pending files.
+TEST_F(DeleteTest, DispositionInfoExInvalidFlagsRejected) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+
+  struct FlagCase {
+    const char *label;
+    const wchar_t *name;
+    ULONG flags;
+  };
+  constexpr std::array<FlagCase, 3> kCleanCases = {{
+      {"bit_0x20", L"disp_ex_inv_0x20.dat", 0x00000020UL},
+      {"bit_0x80000000", L"disp_ex_inv_hi.dat", 0x80000000UL},
+      {"delete_plus_0x20", L"disp_ex_inv_del_0x20.dat",
+       nt::kFileDispositionDelete | 0x00000020UL},
+  }};
+  for (const FlagCase &tc : kCleanCases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring path = TestPath(tc.name);
+    ASSERT_WIN32_OK(core::WriteFileContents(path, "payload"));
+    {
+      auto h = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+      ASSERT_WIN32_OK(h);
+      auto res = core::SetDispositionEx(h.value->get(), tc.flags);
+      EXPECT_NT_STATUS(res.status, STATUS_NOT_SUPPORTED);
+      EXPECT_TRUE(CheckDeletePending(h.value->get(), false));
+    }
+    EXPECT_TRUE(helpers::CheckFileContents(path, "payload"));
+  }
+
+  // Already delete-pending file: undefined bit must still be rejected rather
+  // than short-circuited when FILE_DISPOSITION_DELETE matches current state.
+  const std::wstring pend_path = TestPath(L"disp_ex_inv_pending.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(pend_path, "payload"));
+  {
+    auto h =
+        OpenForDelete(pend_path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_WIN32_OK(h);
+    ASSERT_NT_STATUS(
+        core::SetDispositionEx(h.value->get(), nt::kFileDispositionDelete)
+            .status,
+        STATUS_SUCCESS);
+    auto res = core::SetDispositionEx(
+        h.value->get(), nt::kFileDispositionDelete | 0x00000020UL);
+    EXPECT_NT_STATUS(res.status, STATUS_NOT_SUPPORTED);
+    EXPECT_TRUE(CheckDeletePending(h.value->get(), true));
+    ASSERT_NT_STATUS(
+        core::SetDispositionEx(h.value->get(), nt::kFileDispositionDoNotDelete)
+            .status,
+        STATUS_SUCCESS);
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(pend_path, "payload"));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 -- legacy delete-pending on one hard link leaves

@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-37`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-44`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -87,6 +87,13 @@ under `baselines/`.
 | [GAP-35](#gap-35-qualified-and-relative-same-file-stream-rename-targets-accepted) | Qualified and Relative Same-File Stream Rename Targets Accepted | `memfs`, `mirror` | Semantic Bug |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
+| [GAP-38](#gap-38-file_create-short-circuit-on-open-dirs-and-delete-pending-files) | `FILE_CREATE` Short-Circuit on Open Dirs and Delete-Pending Files | `memfs`, `mirror` | Semantic Bug |
+| [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
+| [GAP-40](#gap-40-embedded-nul-truncated-in-counted-nt-filenames) | Embedded NUL Truncated in Counted NT Filenames | `memfs`, `mirror` | Semantic Bug |
+| [GAP-41](#gap-41-verbatim-repeated-backslashes-accepted-on-create) | Verbatim Repeated Backslashes Accepted on Create | `memfs`, `mirror` | Semantic Bug |
+| [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
+| [GAP-43](#gap-43-undefined-dispositionex-and-renameex-flag-bits-not-rejected) | Undefined DispositionEx and RenameEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
+| [GAP-44](#gap-44-mixed-case-subtree-rename-skips-dirty-unmapped-descendant-flush) | Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -172,6 +179,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.CaseOnlyRenameFileAndDirectory` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentRenameAndEnumerateStress` (`mirror_unc`)
+- `RenameMoveTest.FileRenameInfoExInvalidFlagsRejected` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`mirror_unc`)
 - `RenameMoveTest.MoveDirectoryReplaceFailsAndAfterRemoveSucceeds`
@@ -194,6 +202,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.RenameSameNameNoOp` (`mirror_unc`)
 - `RenameMoveTest.RenameSubtreeWithDirtyCachedAndUnmappedSections`
   (`mirror_unc`)
+- `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection` (`mirror_unc`)
 - `RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes` (`mirror_unc`)
 - `RenameMoveTest.RenameUpdatesFileChangeTime` (`mirror_unc`)
 - `RenameMoveTest.RenameWhileOpenWithShareDelete` (`mirror_unc`)
@@ -257,28 +266,38 @@ data-mapped file with `DELETE` access is allowed while legacy
 `FileDispositionInformation` rejects deletion while mapped.
 
 **Observed Dokan Behavior:**
-In `sys/fileinfo.c:876-881`, `DokanCompleteSetInformation` invokes
+In `sys/fileinfo.c:943-953`, `DokanCompleteSetInformation` invokes
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)` only
 *after* `DokanSetDispositionInformation` (`dokan/setfile.c`) has already
 invoked user-mode `MirrorSetFileDisposition`
-(`samples/dokan_mirror/mirror_operations.c`) or `memfs_setfiledisposition`
+(`samples/dokan_mirror/mirror_operations.c:1097`) or `memfs_setfiledisposition`
 (`samples/dokan_memfs/memfs_operations.cpp`). On `mirror`,
-`MirrorSetFileDisposition` has already called `NtSetInformationFile`
-(`FileDispositionInformationEx` / `FileDispositionInformation`) on the backing
-NTFS handle (including for data-mapped files, where `MirrorCreateFile` succeeds
+`MirrorSetFileDisposition` (via `MirrorSetDispositionOnHandle` at
+`samples/dokan_mirror/mirror_io.c:190`) has already called
+`NtSetInformationFile` (`FileDispositionInformationEx` /
+`FileDispositionInformation`) on the backing NTFS handle (including for
+data-mapped files, where `MirrorCreateFile` succeeds
 on `DELETE` opens with `kShareAll`), and `dokan3.sys` never sends a rollback
-request when returning `STATUS_CANNOT_DELETE`, so the backing file is deleted
-as soon as the mapped section unmaps. Separately, `memfs` rolls back
-unconfirmed user-mode `delete_pending` state on `Cleanup` when the kernel
+request when returning `STATUS_CANNOT_DELETE`, so the backing file rejects new
+opens with `STATUS_DELETE_PENDING` while the deleting handle stays open and is
+deleted as soon as the mapped section unmaps. Separately, `memfs` records
+speculative `delete_pending` state (`apply_base_disposition_flag` at
+`samples/dokan_memfs/filenodes.cpp:134, 642`) and rolls back unconfirmed state
+on `Cleanup` (`samples/dokan_memfs/filenodes.cpp:234`) when the kernel
 completion path rejects deletion, so `DispositionInfoExForceImageSectionCheck`
-passes, but on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once an
-unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`, `sys/cleanup.c:146-154`
-removes the node while
-Windows Memory Manager (builds `>= 17763`, passing on Server 2016 build 14393)
-retains a cached `ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted
-FCB remains in `Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set
-(only cleared on GC reuse at `sys/util/fcb.c:294`), so subsequent opens hit
-`DokanCheckShareAccess` (`sys/create.c:294-295`) and fail with
+passes; however, while the rejected deleting handle remains open,
+`reconcile_unconfirmed_delete_pending_locked`
+(`samples/dokan_memfs/filenodes_create.cpp:151-169, 492-493`) skips clearing
+`delete_pending` because `delete_setter_handles > 0`, so concurrent shared opens
+fail with `STATUS_DELETE_PENDING` for both data-mapped and `SEC_IMAGE`-mapped
+files. In addition, on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once
+an unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`,
+`sys/cleanup.c:146-154` removes the node while Windows Memory Manager
+(builds `>= 17763`, passing on Server 2016 build 14393) retains a cached
+`ImageSectionObject` that delays `IRP_MJ_CLOSE`; the deleted FCB remains in
+`Vcb->FcbTable` with `DOKAN_FCB_STATE_DELETE_PENDING` still set (only cleared
+on GC reuse at `sys/util/fcb.c:120, 360`), so subsequent opens hit
+`DokanCheckShareAccess` (`sys/create.c:298-299`) and fail with
 `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND`. In
 `sys/create.c`, `DokanDispatchCreate` never calls
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite)` on
@@ -301,7 +320,11 @@ instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338).
 - `DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2` (`mirror`)
 - `DeleteTest.DeleteImageMappedFileFailsCannotDelete`
   (`memfs`, `os_min_build: 17763`, `allow_xpass`; `mirror`)
+- `DeleteTest.DeleteImageMappedFileRejectedDispositionAllowsOpenWhileHandleHeld`
+  (`memfs`, `mirror`)
 - `DeleteTest.DeleteMappedFileFailsCannotDelete` (`mirror`)
+- `DeleteTest.DeleteMappedFileRejectedDispositionAllowsOpenWhileHandleHeld`
+  (`memfs`, `mirror`)
 - `DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete`
   (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExForceImageSectionCheck` (`mirror`)
@@ -644,10 +667,17 @@ a trailing backslash fails (`STATUS_OBJECT_NAME_INVALID` /
 `STATUS_NOT_A_DIRECTORY`).
 
 **Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c:552-557`) unconditionally strips a
+`DokanDispatchCreate` (`sys/create.c:571-576`) unconditionally strips a
 trailing `\` from `fileObject->FileName` before forwarding to userland or
 checking whether the target is a directory, allowing regular files to be opened
-or created with a trailing backslash on both `memfs` and `mirror`. (Verbatim
+or created with a trailing backslash on both `memfs` and `mirror`. Similarly,
+`PopulateRenameEventInformations` (`sys/fileinfo.c:503-507`) strips trailing
+`\` characters unconditionally from `FileRenameInformation.FileName`, accepting
+simple same-directory (`RootDirectory == NULL`) regular-file renames ending in
+`\` instead of returning `STATUS_OBJECT_NAME_INVALID` (verified against NTFS on
+Windows 10 build 19045 and Windows 11 build 26200, where `MoveFileExW` and
+`RootDirectory`-relative targets accept a trailing `\` while bare
+same-directory targets fail `STATUS_OBJECT_NAME_INVALID`). (Verbatim
 long paths, 255-character components and stream names, trailing dots/spaces,
 and literal DOS device names now pass on `mirror` via verbatim NT `\??\...`
 paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
@@ -657,6 +687,8 @@ paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
 
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
+- `RenameMoveTest.RenameRegularFileBareTrailingBackslashFails`
+  (`memfs`, `mirror`)
 
 ### GAP-21: POSIX Delete, Rename, and Extended Disposition Flags
 
@@ -676,9 +708,18 @@ or, on Windows 11 24H2+, data-mapped views remain open),
 Windows 10 1809+) and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 
 **Observed Dokan Behavior:**
-`DokanDispatchSetInformation` (`sys/fileinfo.c`) and
-`DokanSetDispositionInformation` (`dokan/setfile.c`) ignore
-`POSIX_SEMANTICS` and `ON_CLOSE` on `FileDispositionInformationEx`. Both
+`DokanDispatchSetInformation` (`sys/fileinfo.c:641-651`) extracts only
+`FILE_DISPOSITION_DELETE` and short-circuits matching states to
+`STATUS_SUCCESS` (so
+`FILE_DISPOSITION_DO_NOT_DELETE | FILE_DISPOSITION_ON_CLOSE` returns
+`STATUS_SUCCESS` without clearing `DOKAN_DELETE_ON_CLOSE` from the CCB), and
+neither it nor `DokanSetDispositionInformation` (`dokan/setfile.c:29-32,
+116-124`) rejects `FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE` on
+handles opened without `FILE_DELETE_ON_CLOSE` (on `mirror`,
+`MirrorSetDispositionOnHandle` at `samples/dokan_mirror/mirror_io.c:190-207`
+also catches `STATUS_NOT_SUPPORTED` via `MirrorIsUnsupportedInfoClassStatus` at
+lines 97-108 and retries with legacy `FileDispositionInformation`; both kernel
+and DLL also ignore `POSIX_SEMANTICS`). Both
 `DokanSetDispositionInformation` and `MirrorSetFileDisposition`
 (`samples/dokan_mirror/mirror_operations.c`, via
 `FileDispositionInformationEx`) now honor
@@ -703,7 +744,9 @@ implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 - `DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2`
   (`memfs`, `mirror`)
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
-- `DeleteTest.DispositionInfoExDeleteOnCloseFlag` (`memfs`, `mirror`)
+- `DeleteTest.DispositionInfoExOnCloseClearsDeleteOnClose` (`memfs`, `mirror`)
+- `DeleteTest.DispositionInfoExOnCloseRejectedWithoutDeleteOnClose`
+  (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
 - `RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget` (`memfs`, `mirror`)
@@ -1253,6 +1296,207 @@ an open named `$DATA` stream continues to report `FALSE`.
 
 - `StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream`
   (`memfs`, `mirror`)
+
+### GAP-38: `FILE_CREATE` Short-Circuit on Open Dirs and Delete-Pending Files
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing]
+(verified against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
+`FILE_CREATE` with `FILE_NON_DIRECTORY_FILE` on an existing directory returns
+`STATUS_FILE_IS_A_DIRECTORY` (Win32 `ERROR_ACCESS_DENIED`), and `FILE_CREATE`
+on an open delete-pending regular file returns `STATUS_DELETE_PENDING`, even
+while another handle to the target remains open.
+
+**Observed Dokan Behavior:**
+When any handle holds the target FCB open (`UncleanCount != 0`, incremented in
+`sys/create.c:1382`), `DokanDispatchCreate` (`sys/create.c:702-705`)
+unconditionally returns `STATUS_OBJECT_NAME_COLLISION` for `FILE_CREATE` before
+checking `FILE_NON_DIRECTORY_FILE` against directory FCBs or delegating to
+`DokanCheckShareAccess` (`sys/create.c:273, 1026`) for delete-pending state.
+Both `memfs` and `mirror` therefore report `STATUS_OBJECT_NAME_COLLISION`
+instead of `STATUS_FILE_IS_A_DIRECTORY` or `STATUS_DELETE_PENDING`.
+
+**Covered Tests:**
+
+- `CreateOpenTest.CreateNewOnDeletePendingFileReturnsDeletePending`
+  (`memfs`, `mirror`)
+- `CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory`
+  (`memfs`, `mirror`)
+
+### GAP-39: `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing] and
+[`ZwCreateFile`][wdk-zwcreatefile] (verified against NTFS on Windows 10 build
+19045 and Windows 11 build 26200), `MAXIMUM_ALLOWED` resolves to the caller's
+effective rights prior to share-mode validation, so it conflicts with an open
+`share_access = 0` data handle and records a matching share reservation on both
+open and `FILE_CREATE`.
+
+**Observed Dokan Behavior:**
+In `memfs`, `acquire_open_handle_locked`
+(`samples/dokan_memfs/filenodes_create.cpp:105-107`) passes raw
+`ctx->req.desired_access` (carrying unexpanded `MAXIMUM_ALLOWED`) instead of
+`granted_access` into `share_access_table::check_and_acquire`
+(`samples/dokan_memfs/filenode.cpp:39-42, 164-199`). Because `MAXIMUM_ALLOWED`
+is absent from the read, write, and delete share masks, `memfs` bypasses both
+conflict checks and reservations. `dokan3.sys` also forwards unexpanded
+`DesiredAccess` to `DokanCheckShareAccess` (`sys/create.c:273, 1026`) and
+`IoSetShareAccess` / `IoUpdateShareAccess` (`sys/create.c:1152-1154`); `mirror`
+passes today by delegating share checks on backing NTFS handles.
+
+**Covered Tests:**
+
+- `CreateOpenTest.MaximumAllowedEnforcesShareMode` (`memfs`)
+
+### GAP-40: Embedded NUL Truncated in Counted NT Filenames
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [Naming Files, Paths, and Namespaces][win32-naming] and
+[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] (verified against NTFS on
+Windows 10 build 19045 and Windows 11 build 26200), an embedded `U+0000` inside
+a counted `UNICODE_STRING` object name passed to `NtCreateFile` fails with
+`STATUS_OBJECT_NAME_INVALID` on both `FILE_CREATE` and `FILE_OPEN` without
+creating or opening the prefix preceding the NUL.
+
+**Observed Dokan Behavior:**
+`DokanDispatchCreate` forwards the counted `FileNameLength` without rejecting
+embedded NUL characters, while `DOKAN_OPERATIONS::ZwCreateFile`
+(`dokan/dokan.h:741`) accepts only a NUL-terminated `LPCWSTR`. `CheckFileName`
+(`dokan/dokan.c:1002-1012`) and `HasLiteralDotOrDotDotSegment`
+(`dokan/create.c:117, 261`) inspect strings only up to the first `L'\0'`, so
+both `memfs` and `mirror` truncate the path at the embedded NUL instead of
+returning `STATUS_OBJECT_NAME_INVALID`.
+
+**Covered Tests:**
+
+- `NamingPathsTest.EmbeddedNulInNtFilenameRejected` (`memfs`, `mirror`)
+
+### GAP-41: Verbatim Repeated Backslashes Accepted on Create
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [Naming Files, Paths, and Namespaces][win32-naming] and
+[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] (verified against NTFS on
+Windows 10 build 19045 and Windows 11 build 26200), verbatim `\\?\` and native
+`\??\` paths containing empty components from interior double backslashes
+(`sub\\file`) or triple leading backslashes (`\\?\X:\\\...`) fail with
+`STATUS_OBJECT_NAME_INVALID` (Win32 `ERROR_INVALID_NAME`).
+
+**Observed Dokan Behavior:**
+For interior double backslashes, `split_path_segments`
+(`samples/dokan_memfs/memfs_helper.cpp:146-164`) skips arbitrary runs of path
+separators so `memfs` accepts `sub\\file` (while `mirror` rejects it via
+backing NTFS). For triple leading backslashes, `DokanDispatchCreate`
+(`sys/create.c:510-519`) strips one leading `\` and `CheckFileName`
+(`dokan/dokan.c:1002-1012`, invoked at `dokan/create.c:251`) strips a second
+leading `\`, normalizing `\\\...` into `\...` on both `memfs` and `mirror`.
+
+**Covered Tests:**
+
+- `NamingPathsTest.VerbatimInteriorDoubleBackslashRejected` (`memfs`)
+- `NamingPathsTest.VerbatimTripleLeadingBackslashRejected` (`memfs`, `mirror`)
+
+### GAP-42: Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA] 2.1.5.5 (closing an open) and
+[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp] (verified
+against NTFS on Windows 10 build 19045 and Windows 11 build 26200), closing a
+`FILE_DELETE_ON_CLOSE` handle on a non-empty directory while a sibling handle
+remains open leaves `FileStandardInformation.DeletePending` as `FALSE`, allows
+new opens of the directory, and leaves the directory intact even if its child
+is later removed before the sibling handle closes.
+
+**Observed Dokan Behavior:**
+`DokanDispatchCleanup` (`sys/cleanup.c:127-137`) unconditionally sets
+`DOKAN_FCB_STATE_DELETE_PENDING` on the FCB when any `DOKAN_DELETE_ON_CLOSE`
+handle closes without checking whether the directory is empty. While a sibling
+handle holds the FCB open, `DokanCompleteQueryInformation`
+(`sys/fileinfo.c:244, 253, 264`) reports `DeletePending == TRUE`, new opens
+fail with `STATUS_DELETE_PENDING`, and on final cleanup
+(`sys/cleanup.c:146-147`) `memfs` removes the directory if it was emptied in
+the meantime (`samples/dokan_memfs/filenodes.cpp:531, 569`).
+
+**Covered Tests:**
+
+- `DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending`
+  (`memfs`, `mirror`)
+
+### GAP-43: Undefined DispositionEx and RenameEx Flag Bits Not Rejected
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex],
+[`FILE_DISPOSITION_INFORMATION_EX`][wdk-disp-ex], and
+[`FILE_RENAME_INFORMATION`][wdk-rename-info] (verified against NTFS on Windows
+10 build 19045 and Windows 11 build 26200), passing undefined flag bits to
+`FileDispositionInformationEx` (class 64) or `FileRenameInformationEx`
+(class 65) fails with `STATUS_NOT_SUPPORTED` regardless of whether
+`FILE_DISPOSITION_DELETE` matches the object's current delete-pending state.
+
+**Observed Dokan Behavior:**
+`DokanDispatchSetInformation` (`sys/fileinfo.c:641-651`) inspects only
+`FILE_DISPOSITION_DELETE` and returns `STATUS_SUCCESS` whenever it matches
+`DokanFCBIsPendingDeletion(fcb)`; when an undefined bit does reach user mode,
+`DokanSetDispositionInformation` (`dokan/setfile.c:29-32, 116-124`) returns
+`STATUS_INVALID_PARAMETER` instead of `STATUS_NOT_SUPPORTED`. For renames,
+`PopulateRenameEventInformations` (`sys/fileinfo.c:499`) copies only the
+1-byte `ReplaceIfExists` field, discarding upper `Flags` bits so reserved
+`FileRenameInformationEx` flags succeed on local mounts (on `mirror_unc`,
+absolute-path `FileRenameInformationEx` fails earlier under `GAP-03`).
+
+**Covered Tests:**
+
+- `DeleteTest.DispositionInfoExInvalidFlagsRejected` (`memfs`, `mirror`)
+- `RenameMoveTest.FileRenameInfoExInvalidFlagsRejected`
+  (`memfs`, `mirror` without `mirror_unc`)
+
+### GAP-44: Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] (verified
+against NTFS on Windows 10 build 19045 and Windows 11 build 26200), moving a
+directory across parents using differing case on a case-insensitive mount
+preserves dirty bytes written through a writable file mapping whose handle was
+closed prior to writing and unmapping.
+
+**Observed Dokan Behavior:**
+`FlushAllCachedFcb` (`sys/fileinfo.c:403-468`, called at `sys/fileinfo.c:712`)
+filters `Vcb->FcbTable` via `IsCachedDescendantFcb` (`sys/fileinfo.c:352-369`),
+which calls `StartsWith` (`sys/util/str.c:105-107`) and performs a
+case-sensitive UTF-16 comparison (`DokanCoreStartsWithUtf16`,
+`sys/core/path_rules.c:31`). Moving a lowercase source directory into a
+distinct destination parent skips flushing dirty unmapped descendant FCBs
+opened under uppercase casing (same-parent moves mask this via the destination
+parent flush at `sys/fileinfo.c:710`), and because `DokanRenameFcb`
+(`sys/util/fcb.c:552-584`) does not rewrite descendant FCB paths, reading the
+moved files returns stale bytes (on `mirror_unc`, `MoveFileExW` fails earlier
+under `GAP-03`).
+
+**Covered Tests:**
+
+- `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection`
+  (`memfs`, `mirror` without `mirror_unc`)
 
 <!-- markdownlint-disable MD013 -->
 

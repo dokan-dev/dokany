@@ -5,6 +5,18 @@
     "memfs_drive": {
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
+        "CreateOpenTest.CreateNewOnDeletePendingFileReturnsDeletePending": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) short-circuits FILE_CREATE on any FCB with UncleanCount != 0 to STATUS_OBJECT_NAME_COLLISION before checking delete-pending state, instead of returning STATUS_DELETE_PENDING",
+          "gap": "GAP-38"
+        },
+        "CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) short-circuits FILE_CREATE on any FCB with UncleanCount != 0 to STATUS_OBJECT_NAME_COLLISION before checking FILE_NON_DIRECTORY_FILE against directory FCBs, instead of returning STATUS_FILE_IS_A_DIRECTORY",
+          "gap": "GAP-38"
+        },
+        "CreateOpenTest.MaximumAllowedEnforcesShareMode": {
+          "reason": "acquire_open_handle_locked (samples/dokan_memfs/filenodes_create.cpp) passes raw desired_access (containing unexpanded MAXIMUM_ALLOWED) instead of granted_access to share_access_table::check_and_acquire (samples/dokan_memfs/filenode.cpp), bypassing share-mode conflict checks and reservations",
+          "gap": "GAP-39"
+        },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
@@ -107,6 +119,18 @@
           "os_min_build": 17763,
           "allow_xpass": true
         },
+        "DeleteTest.DeleteImageMappedFileRejectedDispositionAllowsOpenWhileHandleHeld": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) rejects deletion via MmFlushImageSection after memfs already set delete_pending, and reconcile_unconfirmed_delete_pending_locked (samples/dokan_memfs/filenodes_create.cpp) skips reset while delete_setter_handles > 0, so opens fail STATUS_DELETE_PENDING while the handle remains open",
+          "gap": "GAP-05"
+        },
+        "DeleteTest.DeleteMappedFileRejectedDispositionAllowsOpenWhileHandleHeld": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) rejects deletion via MmFlushImageSection after memfs already set delete_pending, and reconcile_unconfirmed_delete_pending_locked (samples/dokan_memfs/filenodes_create.cpp) skips reset while delete_setter_handles > 0, so opens fail STATUS_DELETE_PENDING while the handle remains open",
+          "gap": "GAP-05"
+        },
+        "DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending": {
+          "reason": "dokan3.sys DokanDispatchCleanup (sys/cleanup.c) unconditionally transfers DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING without checking directory emptiness, marking sibling handles delete-pending and blocking new opens",
+          "gap": "GAP-42"
+        },
         "DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete": {
           "reason": "dokan3.sys DokanDispatchCreate and DokanCompleteCreate (sys/create.c) accept FILE_DELETE_ON_CLOSE on an active SEC_IMAGE-mapped file without calling MmFlushImageSection(..., MmFlushForDelete), deleting the backing file on close instead of failing STATUS_CANNOT_DELETE (#1338)",
           "gap": "GAP-05"
@@ -115,8 +139,16 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "DeleteTest.DispositionInfoExDeleteOnCloseFlag": {
-          "reason": "dokan3.sys accepts FILE_DISPOSITION_ON_CLOSE on non-delete-on-close handles instead of returning STATUS_NOT_SUPPORTED",
+        "DeleteTest.DispositionInfoExInvalidFlagsRejected": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) short-circuits FileDispositionInformationEx to STATUS_SUCCESS when FILE_DISPOSITION_DELETE matches current FCB state, and DokanSetDispositionInformation (dokan/setfile.c) returns STATUS_INVALID_PARAMETER rather than STATUS_NOT_SUPPORTED for undefined bits",
+          "gap": "GAP-43"
+        },
+        "DeleteTest.DispositionInfoExOnCloseClearsDeleteOnClose": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) ignores FILE_DISPOSITION_ON_CLOSE and short-circuits DO_NOT_DELETE on a non-pending FCB to STATUS_SUCCESS without clearing DOKAN_DELETE_ON_CLOSE from the CCB",
+          "gap": "GAP-21"
+        },
+        "DeleteTest.DispositionInfoExOnCloseRejectedWithoutDeleteOnClose": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) and DokanSetDispositionInformation (dokan/setfile.c) accept FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE on handles opened without FILE_DELETE_ON_CLOSE instead of returning STATUS_NOT_SUPPORTED",
           "gap": "GAP-21"
         },
         "DeleteTest.DispositionInfoExPosixOnEmptyDirectory": {
@@ -468,6 +500,10 @@
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
           "gap": "GAP-07"
         },
+        "NamingPathsTest.EmbeddedNulInNtFilenameRejected": {
+          "reason": "dokan3.sys preserves counted FileNameLength without rejecting embedded NUL, and dokan3.dll CheckFileName (dokan/dokan.c) plus DOKAN_OPERATIONS::ZwCreateFile (LPCWSTR) truncate the name at the first NUL instead of returning STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-40"
+        },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
           "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
@@ -484,9 +520,21 @@
           "reason": "dokan3.sys/memfs allows opening a regular file path with a trailing backslash",
           "gap": "GAP-14"
         },
+        "NamingPathsTest.VerbatimInteriorDoubleBackslashRejected": {
+          "reason": "split_path_segments (samples/dokan_memfs/memfs_helper.cpp) skips consecutive backslash separators instead of rejecting empty interior components in verbatim paths with STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-41"
+        },
+        "NamingPathsTest.VerbatimTripleLeadingBackslashRejected": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) and dokan3.dll CheckFileName (dokan/dokan.c) each strip one leading backslash, normalizing triple leading backslashes instead of returning STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-41"
+        },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
           "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) honors only FILE_RENAME_REPLACE_IF_EXISTS and does not yet implement FILE_RENAME_IGNORE_READONLY_ATTRIBUTE",
           "gap": "GAP-21"
+        },
+        "RenameMoveTest.FileRenameInfoExInvalidFlagsRejected": {
+          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) copies only the low-byte ReplaceIfExists field and drops upper FileRenameInformationEx flag bits instead of returning STATUS_NOT_SUPPORTED",
+          "gap": "GAP-43"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
           "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
@@ -507,6 +555,14 @@
         "RenameMoveTest.RenameHardLinkOntoSiblingHardLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
+        },
+        "RenameMoveTest.RenameRegularFileBareTrailingBackslashFails": {
+          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) unconditionally strips trailing backslashes from FileRenameInformation.FileName, accepting simple same-directory regular-file renames ending in '\\' instead of returning STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-14"
+        },
+        "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
+          "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
+          "gap": "GAP-44"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
