@@ -24,6 +24,65 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/irp_buffer_helper.h"
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Re-inserts IrpEntry in ascending SerialNumber order (matching
+// RegisterPendingIrpMain) so DokanCompleteIrp's single-pass sorted-batch scan
+// never skips newer IRPs. Signed difference handles 32-bit wraparound while
+// fewer than 2^31 IRPs are pending concurrently. Caller holds
+// Dcb->PendingIrp.ListLock.
+static VOID InsertPendingIrpSorted(__in PDokanDCB Dcb,
+                                   __in PIRP_ENTRY IrpEntry) {
+  PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
+  PLIST_ENTRY insertAfter = listHead->Blink;
+  while (insertAfter != listHead) {
+    PIRP_ENTRY existing = CONTAINING_RECORD(insertAfter, IRP_ENTRY, ListEntry);
+    if ((LONG)(existing->SerialNumber - IrpEntry->SerialNumber) <= 0) {
+      break;
+    }
+    insertAfter = insertAfter->Blink;
+  }
+  InsertHeadList(insertAfter, &IrpEntry->ListEntry);
+  if (Dcb->PendingIrp.EventEnabled) {
+    KeSetEvent(&Dcb->PendingIrp.NotEmpty, 0, FALSE);
+  }
+}
+
+// Finds the matching pending IRP_MJ_CREATE and detaches it briefly with its
+// cancel routine cleared so the caller can inspect paged-pool ACCESS_STATE and
+// token objects at PASSIVE_LEVEL. Caller holds Dcb->PendingIrp.ListLock.
+static PIRP_ENTRY ClaimPendingCreateIrpLocked(
+    __in PDokanDCB Dcb, __in ULONG SerialNumber, __out PIRP *PendingIrp,
+    __out PIO_STACK_LOCATION *PendingIrpSp) {
+  *PendingIrp = NULL;
+  *PendingIrpSp = NULL;
+  PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
+  for (PLIST_ENTRY thisEntry = listHead->Flink; thisEntry != listHead;
+       thisEntry = thisEntry->Flink) {
+    PIRP_ENTRY irpEntry = CONTAINING_RECORD(thisEntry, IRP_ENTRY, ListEntry);
+    if (irpEntry->SerialNumber != SerialNumber) {
+      continue;
+    }
+    PIRP candidateIrp = irpEntry->RequestContext.Irp;
+    if (candidateIrp == NULL) {
+      break;
+    }
+    PIO_STACK_LOCATION candidateIrpSp =
+        IoGetCurrentIrpStackLocation(candidateIrp);
+    if (candidateIrpSp->MajorFunction == IRP_MJ_CREATE &&
+        IoSetCancelRoutine(candidateIrp, NULL) != NULL) {
+      RemoveEntryList(&irpEntry->ListEntry);
+      InitializeListHead(&irpEntry->ListEntry);
+      if (IsListEmpty(listHead)) {
+        KeClearEvent(&Dcb->PendingIrp.NotEmpty);
+      }
+      *PendingIrp = candidateIrp;
+      *PendingIrpSp = candidateIrpSp;
+      return irpEntry;
+    }
+    break;
+  }
+  return NULL;
+}
+
 // Returns a temporarily detached pending IRP_MJ_CREATE entry back to
 // PendingIrp with DokanCreateIrpCancelRoutine re-armed, or hands it off to
 // DokanQueueAsyncCancelPendingIrp if unmount or cancellation raced while it was
@@ -45,24 +104,7 @@ static VOID ReleaseClaimedCreateIrpEntry(__in PDokanDCB Dcb, __in PDokanVCB Vcb,
     } else {
       // Either the IRP is still live, or DokanCreateIrpCancelRoutine already
       // fired and is waiting on ListLock with DRIVER_CONTEXT_IRP_ENTRY intact.
-      // Re-insert in ascending SerialNumber order (matching
-      // RegisterPendingIrpMain) so DokanCompleteIrp's single-pass sorted-batch
-      // scan never skips newer IRPs. Signed difference handles 32-bit
-      // wraparound while fewer than 2^31 IRPs are pending concurrently.
-      PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
-      PLIST_ENTRY insertAfter = listHead->Blink;
-      while (insertAfter != listHead) {
-        PIRP_ENTRY existing =
-            CONTAINING_RECORD(insertAfter, IRP_ENTRY, ListEntry);
-        if ((LONG)(existing->SerialNumber - IrpEntry->SerialNumber) <= 0) {
-          break;
-        }
-        insertAfter = insertAfter->Blink;
-      }
-      InsertHeadList(insertAfter, &IrpEntry->ListEntry);
-      if (Dcb->PendingIrp.EventEnabled) {
-        KeSetEvent(&Dcb->PendingIrp.NotEmpty, 0, FALSE);
-      }
+      InsertPendingIrpSorted(Dcb, IrpEntry);
     }
   }
   KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
@@ -74,8 +116,6 @@ static VOID ReleaseClaimedCreateIrpEntry(__in PDokanDCB Dcb, __in PDokanVCB Vcb,
 NTSTATUS
 DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
   KIRQL oldIrql = 0;
-  PLIST_ENTRY thisEntry, nextEntry, listHead;
-  PIRP_ENTRY irpEntry;
   PIRP_ENTRY claimedEntry = NULL;
   PIRP pendingIrp = NULL;
   PIO_STACK_LOCATION pendingIrpSp = NULL;
@@ -117,42 +157,12 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
     hasLock = TRUE;
 
     if (!IsUnmountPendingVcb(vcb)) {
-      // Search for the matching pending IRP_MJ_CREATE and detach it briefly
-      // with its cancel routine cleared. ACCESS_STATE and token objects live in
-      // paged pool, so we must not touch or reference them at DISPATCH_LEVEL.
-      // While detached (strictly across the PASSIVE_LEVEL token reference),
-      // concurrent lookups, timeout resets, or out-of-order replies for the
-      // same SerialNumber will not match this entry.
-      listHead = &RequestContext->Dcb->PendingIrp.ListHead;
-
-      for (thisEntry = listHead->Flink; thisEntry != listHead;
-           thisEntry = nextEntry) {
-        nextEntry = thisEntry->Flink;
-
-        irpEntry = CONTAINING_RECORD(thisEntry, IRP_ENTRY, ListEntry);
-
-        if (irpEntry->SerialNumber != eventInfo->SerialNumber) {
-          continue;
-        }
-
-        PIRP candidateIrp = irpEntry->RequestContext.Irp;
-        if (candidateIrp != NULL) {
-          PIO_STACK_LOCATION candidateIrpSp =
-              IoGetCurrentIrpStackLocation(candidateIrp);
-          if (candidateIrpSp->MajorFunction == IRP_MJ_CREATE &&
-              IoSetCancelRoutine(candidateIrp, NULL) != NULL) {
-            RemoveEntryList(&irpEntry->ListEntry);
-            InitializeListHead(&irpEntry->ListEntry);
-            if (IsListEmpty(listHead)) {
-              KeClearEvent(&RequestContext->Dcb->PendingIrp.NotEmpty);
-            }
-            claimedEntry = irpEntry;
-            pendingIrp = candidateIrp;
-            pendingIrpSp = candidateIrpSp;
-          }
-        }
-        break;
-      }
+      // Detach while holding ListLock (strictly across the PASSIVE_LEVEL token
+      // reference); concurrent lookups, timeout resets, or out-of-order replies
+      // for the same SerialNumber will not match this entry while detached.
+      claimedEntry = ClaimPendingCreateIrpLocked(RequestContext->Dcb,
+                                                 eventInfo->SerialNumber,
+                                                 &pendingIrp, &pendingIrpSp);
     }
     KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
     hasLock = FALSE;
