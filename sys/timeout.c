@@ -46,7 +46,6 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   LIST_ENTRY deferredList;
   PIRP irp;
   BOOLEAN shouldUnmount = FALSE;
-  PDokanVCB vcb = Dcb->Vcb;
   DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
 
   DOKAN_LOG("Start");
@@ -124,7 +123,10 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   }
   KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
 
-  shouldUnmount = !vcb->IsKeepaliveActive && !IsListEmpty(&completeList);
+  BOOLEAN isKeepaliveActive =
+      ReadPointerAcquire((PVOID const volatile *)&Dcb->KeepAliveFileObject) !=
+      NULL;
+  shouldUnmount = !isKeepaliveActive && !IsListEmpty(&completeList);
   InitializeListHead(&deferredList);
   // Drain lock-free paging I/O synchronously first, then defer CREATE/CLEANUP
   // via CancelWorkItem so the sole timeout thread never wedges on

@@ -34,6 +34,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 #include <memory>
 #include <utility>
@@ -100,6 +101,18 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   pinned->options.Timeout = config.timeout_ms;
   pinned->options.AllocationUnitSize = config.allocation_unit_size;
   pinned->options.SectorSize = config.sector_size;
+  if (!config.volume_security_descriptor.empty()) {
+    if (config.volume_security_descriptor.size() >
+        VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
+      *error_out = "VolumeSecurityDescriptor exceeds maximum wire size.";
+      return false;
+    }
+    pinned->options.VolumeSecurityDescriptorLength =
+        static_cast<ULONG>(config.volume_security_descriptor.size());
+    std::memcpy(pinned->options.VolumeSecurityDescriptor,
+                config.volume_security_descriptor.data(),
+                config.volume_security_descriptor.size());
+  }
 
   DOKAN_HANDLE handle = nullptr;
   const int rc =

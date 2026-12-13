@@ -99,6 +99,34 @@ Return Value:
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
+  if (fileObject != NULL && RequestContext->Dcb != NULL &&
+      fileObject->FsContext2 == NULL) {
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&RequestContext->Dcb->KeepAliveLock, &oldIrql);
+    InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
+    BOOLEAN isKeepalive =
+        (RequestContext->Dcb->KeepAliveFileObject == fileObject);
+    if (isKeepalive) {
+      WritePointerRelease(
+          (PVOID volatile *)&RequestContext->Dcb->KeepAliveFileObject,
+          DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED);
+    }
+    KeReleaseSpinLock(&RequestContext->Dcb->KeepAliveLock, oldIrql);
+    if (isKeepalive) {
+      PDokanVCB vcb = (PDokanVCB)ReadPointerAcquire(
+          (PVOID const volatile *)&RequestContext->Dcb->Vcb);
+      if (vcb != NULL && !IsUnmountPendingVcb(vcb)) {
+        DokanLogInfo(&logger, L"Unmounting due to keepalive close.");
+        DokanUnmount(RequestContext, RequestContext->Dcb);
+      } else {
+        DokanLogInfo(&logger,
+                     L"Ignoring keepalive close because unmount is already in"
+                     L" progress.");
+      }
+    }
+    return STATUS_SUCCESS;
+  }
+
   // Cleanup must be success in any case
   if (!fileObject || !RequestContext->Vcb || !RequestContext->Dcb ||
       !fileObject->FsContext2) {
@@ -161,35 +189,12 @@ Return Value:
   BOOLEAN isUnmountPending = IsUnmountPendingVcb(RequestContext->Vcb);
 
   OplockDebugRecordMajorFunction(fcb, IRP_MJ_CLEANUP);
-  if (fcb->IsKeepalive) {
-    DokanFCBLockRW(fcb);
-    BOOLEAN shouldUnmount = ccb->IsKeepaliveActive;
-    if (shouldUnmount) {
-      // Here we intentionally let the VCB-level flag stay set, because
-      // there's no sense in having an opportunity for an "operation timeout
-      // unmount" in this case.
-      ccb->IsKeepaliveActive = FALSE;
-    }
-    DokanFCBUnlock(fcb);
-    if (shouldUnmount) {
-      if (isUnmountPending) {
-        DokanLogInfo(&logger,
-                     L"Ignoring keepalive close because unmount is already in"
-                     L" progress.");
-      } else {
-        DokanLogInfo(&logger, L"Unmounting due to keepalive close.");
-        DokanUnmount(RequestContext, RequestContext->Dcb);
-      }
-    }
-  }
-  if (isUnmountPending || fcb->BlockUserModeDispatch) {
+  if (isUnmountPending) {
     // Request will not reach Userland and therefore `DokanCompleteCleanup`
     // will not run, releasing the resources now.
-    if (!fcb->BlockUserModeDispatch) {
-      DokanFlushAndPurgeFcb(RequestContext, fcb, fileObject,
-                            /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
-                            /*FlushImageSection=*/TRUE);
-    }
+    DokanFlushAndPurgeFcb(RequestContext, fcb, fileObject,
+                          /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
+                          /*FlushImageSection=*/TRUE);
     fileObject->Flags |= FO_CLEANUP_COMPLETE;
     DokanExecuteCleanup(RequestContext);
     return STATUS_SUCCESS;

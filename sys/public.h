@@ -64,13 +64,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define FSCTL_MOUNTPOINT_CLEANUP                                               \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-// DeviceIoControl code to send to a keepalive handle to activate it (see the
-// documentation for the keepalive flags in the DokanFCB struct).
+// DeviceIoControl code sent on a direct disk control handle (or network
+// redirector volume control handle) to activate keepalive unmount-on-close.
 #define FSCTL_ACTIVATE_KEEPALIVE                                               \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-// DeviceIoControl code to send path notification request.
-#define FSCTL_NOTIFY_PATH                                                      \
+// DeviceIoControl code to retrieve VOLUME_LABEL as a NUL-terminated UTF-16
+// string.
+#define FSCTL_VOLUME_LABEL \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 // DeviceIoControl code to retrieve the VOLUME_METRICS struct for the targeted
@@ -80,6 +81,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #define FSCTL_EVENT_PROCESS_N_PULL                                                     \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+// DeviceIoControl code sent on a direct disk control handle (or network
+// redirector volume control handle) to emit a path change notification.
+#define FSCTL_NOTIFY_PATH \
+  CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define DRIVER_FUNC_INSTALL 0x01
 #define DRIVER_FUNC_REMOVE 0x02
@@ -112,11 +118,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 // used in DOKAN_START->DeviceType
 #define DOKAN_DISK_FILE_SYSTEM 0
 #define DOKAN_NETWORK_FILE_SYSTEM 1
-
-// Special files that are tagged for specfic FS purpose when their FCB is init.
-// Note: This file names can no longer be used by userland FS correctly.
-#define DOKAN_KEEPALIVE_FILE_NAME L"\\__drive_fs_keepalive"
-#define DOKAN_NOTIFICATION_FILE_NAME L"\\drive_fs_notification"
 
 // The minimum FCB garbage collection interval, below which the parameter is
 // ignored (instantaneous deletion with an interval of 0 is more efficient than
@@ -310,6 +311,8 @@ typedef struct _VOLUME_METRICS {
   // Number of IRPs with a too large buffer that could not be registered for
   // being forward to userland.
   ULONG64 LargeIRPRegistrationCanceled;
+  // Number of successful FSCTL_VOLUME_LABEL requests.
+  ULONG64 FsctlVolumeLabelCount;
 } VOLUME_METRICS, *PVOLUME_METRICS;
 
 #define WRITE_MAX_SIZE                                                         \

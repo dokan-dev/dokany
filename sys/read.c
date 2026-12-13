@@ -136,10 +136,6 @@ Return Value:
     ASSERT(fcb != NULL);
 
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_READ);
-    if (fcb->BlockUserModeDispatch) {
-      status = STATUS_SUCCESS;
-      __leave;
-    }
 
     if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
       DOKAN_LOG_FINE_IRP(RequestContext, "DOKAN_FILE_DIRECTORY FCB=%p", fcb);

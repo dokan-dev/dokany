@@ -35,6 +35,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -54,6 +55,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -312,10 +314,8 @@ std::vector<uint8_t> BuildNotifyPathPayload(std::wstring_view relative_path) {
 
 void AppendFsctlMismatch(std::string *failures, const char *name,
                          const FsctlOutcome &out,
-                         bool allow_invalid_parameter = false) {
-  if (!out.timed_out &&
-      (out.status == STATUS_ACCESS_DENIED ||
-       (allow_invalid_parameter && out.status == STATUS_INVALID_PARAMETER))) {
+                         NTSTATUS expected_status = STATUS_ACCESS_DENIED) {
+  if (!out.timed_out && out.status == expected_status) {
     return;
   }
   if (!failures->empty()) {
@@ -323,16 +323,23 @@ void AppendFsctlMismatch(std::string *failures, const char *name,
   }
   *failures += std::string(name) +
                " returned timed_out=" + std::to_string(out.timed_out ? 1 : 0) +
-               " status=" + fstest::core::FormatNtStatus(out.status);
+               " status=" + fstest::core::FormatNtStatus(out.status) +
+               " (expected " + fstest::core::FormatNtStatus(expected_status) +
+               ")";
 }
 
 bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
-                                              HANDLE notify_file,
                                               DWORD timeout_ms,
                                               std::string *detail_out) {
   std::string failures;
+  const std::vector<uint8_t> notify_buf =
+      BuildNotifyPathPayload(L"\\notify_probe.txt");
 
   if (disk != nullptr && disk != INVALID_HANDLE_VALUE) {
+    const FsctlOutcome release_out = SendFsctlBounded(
+        disk, FSCTL_EVENT_RELEASE, nullptr, 0, nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_EVENT_RELEASE", release_out);
+
     // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before KQUEUE wait.
     const FsctlOutcome pull_out = SendFsctlBounded(
         disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
@@ -361,29 +368,36 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
       ::CloseHandle(token_out.Operation.AccessToken.Handle);
     }
     AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res);
+
+    const FsctlOutcome keepalive_out = SendFsctlBounded(
+        disk, FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0, nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_ACTIVATE_KEEPALIVE", keepalive_out);
+
+    VOLUME_METRICS metrics_out{};
+    const FsctlOutcome metrics_res = SendFsctlBounded(
+        disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics_out,
+        static_cast<ULONG>(sizeof(metrics_out)), timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_GET_VOLUME_METRICS", metrics_res);
+
+    const FsctlOutcome disk_notify_out = SendFsctlBounded(
+        disk, FSCTL_NOTIFY_PATH, notify_buf.data(),
+        static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
+    AppendFsctlMismatch(&failures, "FSCTL_NOTIFY_PATH", disk_notify_out);
   }
 
-  // Regular volume file: accept STATUS_ACCESS_DENIED or
-  // STATUS_INVALID_PARAMETER (if the driver validates FCB type before caller
-  // authorization, mirroring FSCTL_ACTIVATE_KEEPALIVE).
-  const std::vector<uint8_t> notify_buf =
-      BuildNotifyPathPayload(L"\\notify_probe.txt");
+  // Keepalive and path notification are disk-control FSCTLs only and must not
+  // route through volume file handles.
+  const FsctlOutcome file_keepalive_out =
+      SendFsctlBounded(volume_file, FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  AppendFsctlMismatch(&failures, "FSCTL_ACTIVATE_KEEPALIVE(file)",
+                      file_keepalive_out, STATUS_INVALID_DEVICE_REQUEST);
+
   const FsctlOutcome notify_out = SendFsctlBounded(
       volume_file, FSCTL_NOTIFY_PATH, notify_buf.data(),
       static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
   AppendFsctlMismatch(&failures, "FSCTL_NOTIFY_PATH(file)", notify_out,
-                      /*allow_invalid_parameter=*/true);
-
-  // Special notification file handle (when create succeeded): dispatch-time
-  // FSCTL_NOTIFY_PATH must reject unauthorized callers with
-  // STATUS_ACCESS_DENIED.
-  if (notify_file != nullptr && notify_file != INVALID_HANDLE_VALUE) {
-    const FsctlOutcome special_notify_out = SendFsctlBounded(
-        notify_file, FSCTL_NOTIFY_PATH, notify_buf.data(),
-        static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_NOTIFY_PATH(notify_file)",
-                        special_notify_out);
-  }
+                      STATUS_INVALID_DEVICE_REQUEST);
 
   if (!failures.empty()) {
     *detail_out = std::move(failures);
@@ -416,25 +430,49 @@ bool VerifyVolumeControlFsctlsDeniedInCurrentContext(
                   fstest::core::FormatNtStatus(file.status);
     return false;
   }
-  // Probe the special notification file handle used by dokan3.dll.
-  // Dispatch-time FSCTL_NOTIFY_PATH denial is required (enforced by the
-  // pre-opened identification_impersonation subcase); create-time
-  // STATUS_ACCESS_DENIED on open is also tolerated in self-open contexts.
-  const std::wstring notify_nt_path =
-      std::wstring(disk_nt_path) + DOKAN_NOTIFICATION_FILE_NAME;
-  auto notify_file =
-      OpenNtObject(notify_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                   kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
-  HANDLE notify_handle = nullptr;
-  if (notify_file.ok()) {
-    notify_handle = notify_file.value->get();
-  } else if (notify_file.status != STATUS_ACCESS_DENIED) {
-    *detail_out = "OpenNtObject(notification_file) failed: " +
-                  fstest::core::FormatNtStatus(notify_file.status);
-    return false;
-  }
   return VerifyVolumeControlFsctlsDeniedOnHandles(
-      disk_handle, file.value->get(), notify_handle, timeout_ms, detail_out);
+      disk_handle, file.value->get(), timeout_ms, detail_out);
+}
+
+void AttemptDiskOwnerTakeover(std::wstring_view disk_nt_path) {
+  auto owner_disk =
+      OpenNtObject(disk_nt_path, WRITE_OWNER | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  if (!owner_disk.ok()) {
+    std::fprintf(stderr,
+                 "[restricted-volume-fsctls] WRITE_OWNER open status=%s\n",
+                 fstest::core::FormatNtStatus(owner_disk.status).c_str());
+    return;
+  }
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtSetSecurityObject == nullptr) {
+    return;
+  }
+  DWORD needed = 0;
+  ::GetTokenInformation(::GetCurrentProcessToken(), TokenUser, nullptr, 0,
+                        &needed);
+  if (needed == 0) {
+    return;
+  }
+  std::vector<BYTE> user_buf(needed, 0);
+  if (::GetTokenInformation(::GetCurrentProcessToken(), TokenUser,
+                            user_buf.data(), needed, &needed) == FALSE) {
+    return;
+  }
+  const auto *token_user =
+      reinterpret_cast<const TOKEN_USER *>(user_buf.data());
+  SECURITY_DESCRIPTOR sd{};
+  if (::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ==
+          FALSE ||
+      ::SetSecurityDescriptorOwner(&sd, token_user->User.Sid, FALSE) == FALSE) {
+    return;
+  }
+  const NTSTATUS set_status = ntdll.NtSetSecurityObject(
+      owner_disk.value->get(), OWNER_SECURITY_INFORMATION, &sd);
+  std::fprintf(
+      stderr,
+      "[restricted-volume-fsctls] OWNER_SECURITY_INFORMATION set status=%s\n",
+      fstest::core::FormatNtStatus(set_status).c_str());
 }
 
 int RunRestrictedVolumeFsctlsHelper(const std::vector<std::wstring> &args) {
@@ -445,6 +483,102 @@ int RunRestrictedVolumeFsctlsHelper(const std::vector<std::wstring> &args) {
     return 10;
   }
   const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  const bool attempt_owner_takeover =
+      std::find(args.begin(), args.end(), L"--attempt-owner-takeover") !=
+      args.end();
+  if (attempt_owner_takeover) {
+    AttemptDiskOwnerTakeover(disk_nt_path);
+    std::wstring mount_point;
+    if (GetHelperArgValue(args, L"mount-point", &mount_point) &&
+        !mount_point.empty()) {
+      // DokanCreateDiskDevice stores drive mounts as "\DosDevices\<X>:", while
+      // DokanEventStart normalizes only single-character MountPoint inputs
+      // before FindMountEntry.
+      if (mount_point.size() >= 2 && mount_point.size() < 4 &&
+          mount_point[1] == L':') {
+        mount_point.resize(1);
+      }
+      constexpr size_t kMaxMountPointChars =
+          sizeof(EVENT_START::MountPoint) / sizeof(WCHAR);
+      if (mount_point.size() >= kMaxMountPointChars) {
+        std::fprintf(stderr,
+                     "[restricted-volume-fsctls] mount-point too long\n");
+        return 21;
+      }
+      auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+      if (!global.ok()) {
+        std::fprintf(stderr,
+                     "[restricted-volume-fsctls] OpenGlobalControlDevice "
+                     "failed: %s\n",
+                     fstest::core::FormatWin32Error(global.error).c_str());
+        return 21;
+      }
+      auto start = std::make_unique<EVENT_START>();
+      start->UserVersion = DOKAN_DRIVER_VERSION;
+      start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+      start->Flags = DOKAN_EVENT_MOUNT_MANAGER;
+      std::memcpy(start->MountPoint, mount_point.c_str(),
+                  mount_point.size() * sizeof(WCHAR));
+      EVENT_DRIVER_INFO info{};
+      const FsctlOutcome start_out = SendFsctlBounded(
+          global.value->get(), FSCTL_EVENT_START, start.get(),
+          sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+      bool release_ok = true;
+      info.DeviceName[(sizeof(info.DeviceName) / sizeof(WCHAR)) - 1] = L'\0';
+      if (info.DeviceName[0] != L'\0') {
+        auto new_disk = OpenNtObject(KernelDeviceToNtPath(info.DeviceName),
+                                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+        if (new_disk.ok()) {
+          const FsctlOutcome rel_out =
+              SendFsctlBounded(new_disk.value->get(), FSCTL_EVENT_RELEASE,
+                               nullptr, 0, nullptr, 0, timeout_ms);
+          std::fprintf(stderr,
+                       "[restricted-volume-fsctls] replace-mount cleanup "
+                       "release timed_out=%d status=%s\n",
+                       rel_out.timed_out ? 1 : 0,
+                       fstest::core::FormatNtStatus(rel_out.status).c_str());
+          if (rel_out.timed_out ||
+              (!rel_out.ok() && info.Status == DOKAN_MOUNTED)) {
+            release_ok = false;
+          }
+        } else if (info.Status == DOKAN_MOUNTED ||
+                   (new_disk.status != STATUS_OBJECT_NAME_NOT_FOUND &&
+                    new_disk.status != STATUS_NO_SUCH_DEVICE &&
+                    new_disk.status != STATUS_DEVICE_REMOVED)) {
+          std::fprintf(stderr,
+                       "[restricted-volume-fsctls] replace-mount cleanup open "
+                       "failed: %s\n",
+                       fstest::core::FormatNtStatus(new_disk.status).c_str());
+          release_ok = false;
+        }
+      }
+      std::fprintf(stderr,
+                   "[restricted-volume-fsctls] replace-mount timed_out=%d "
+                   "status=%s driver_status=%lu flags=0x%lx\n",
+                   start_out.timed_out ? 1 : 0,
+                   fstest::core::FormatNtStatus(start_out.status).c_str(),
+                   info.Status, info.Flags);
+      if (!release_ok) {
+        return 22;
+      }
+      if (start_out.timed_out || start_out.status != STATUS_SUCCESS) {
+        return 23;
+      }
+      if ((info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED) != 0) {
+        std::fprintf(stderr,
+                     "[restricted-volume-fsctls] replace-mount unexpectedly "
+                     "unmounted victim volume\n");
+        return 24;
+      }
+      if ((info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED) == 0) {
+        std::fprintf(stderr,
+                     "[restricted-volume-fsctls] replace-mount did not hit "
+                     "existing mount entry (OLD_DRIVE_LEFT_MOUNTED unset)\n");
+        return 25;
+      }
+    }
+  }
   std::string detail;
   if (!VerifyVolumeControlFsctlsDeniedInCurrentContext(
           disk_nt_path, file_nt_path, timeout_ms, &detail)) {
@@ -472,12 +606,23 @@ void RunHelperExpectSuccess(const char *label, std::wstring_view mode,
 
 void RunVolumeFsctlsHelperWithTokenExpectDenied(
     const char *label, HANDLE token, const std::wstring &disk_nt_path,
-    const std::wstring &file_nt_path, DWORD timeout_ms) {
-  RunHelperExpectSuccess(
-      label, L"restricted-volume-fsctls",
-      {L"--disk-device=" + disk_nt_path, L"--file-path=" + file_nt_path,
-       L"--timeout-ms=" + std::to_wstring(timeout_ms)},
-      token, timeout_ms, "volume control FSCTLs were not denied cleanly");
+    const std::wstring &file_nt_path, DWORD timeout_ms,
+    bool attempt_owner_takeover = false,
+    const std::wstring &mount_point = L"") {
+  std::vector<std::wstring> args = {
+      L"--disk-device=" + disk_nt_path,
+      L"--file-path=" + file_nt_path,
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  if (attempt_owner_takeover) {
+    args.push_back(L"--attempt-owner-takeover");
+    if (!mount_point.empty()) {
+      args.push_back(L"--mount-point=" + mount_point);
+    }
+  }
+  RunHelperExpectSuccess(label, L"restricted-volume-fsctls", args, token,
+                         timeout_ms,
+                         "volume control FSCTLs were not denied cleanly");
 }
 
 void RunSetDebugModeHelperWithTokenExpectDenied(const char *label, HANDLE token,
@@ -636,23 +781,15 @@ void RunVolumeFsctlsImpersonatedExpectDenied(
   auto f = OpenNtObject(file_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                         kShareAll, FILE_NON_DIRECTORY_FILE);
   ASSERT_TRUE(f.ok()) << fstest::core::FormatNtStatus(f.status);
-  const std::wstring notify_nt_path =
-      disk_nt_path + DOKAN_NOTIFICATION_FILE_NAME;
-  auto n = OpenNtObject(notify_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                        kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
-  ASSERT_TRUE(n.ok()) << fstest::core::FormatNtStatus(n.status);
   auto preopen_disk =
       std::make_shared<fstest::core::UniqueHandle>(std::move(*d.value));
   auto preopen_file =
       std::make_shared<fstest::core::UniqueHandle>(std::move(*f.value));
-  auto preopen_notify =
-      std::make_shared<fstest::core::UniqueHandle>(std::move(*n.value));
 
   RunImpersonatedCheck(
       label, primary_or_imp_token, is_primary, timeout_ms,
-      [preopen_disk, preopen_file, preopen_notify, is_primary,
-       self_open_allowed, disk_nt_path, file_nt_path,
-       timeout_ms](std::string *detail_out) {
+      [preopen_disk, preopen_file, is_primary, self_open_allowed, disk_nt_path,
+       file_nt_path, timeout_ms](std::string *detail_out) {
         std::string combined;
         bool ok = true;
         if (is_primary && self_open_allowed) {
@@ -665,8 +802,8 @@ void RunVolumeFsctlsImpersonatedExpectDenied(
         }
         std::string pre_detail;
         if (!VerifyVolumeControlFsctlsDeniedOnHandles(
-                preopen_disk->get(), preopen_file->get(), preopen_notify->get(),
-                timeout_ms, &pre_detail)) {
+                preopen_disk->get(), preopen_file->get(), timeout_ms,
+                &pre_detail)) {
           if (!combined.empty()) {
             combined += " | ";
           }
@@ -1805,19 +1942,16 @@ TEST(IoctlSecurityAndBoundsSuite,
       kWrapLen, STATUS_SUCCESS, timeout_ms));
 }
 
-// Known dokan3.sys authorization gap tracked as GAP-07 (#1401) in
-// baselines/dokan_driver.json: DokanDiskUserFsRequest (process-and-pull,
-// event-write, reset-timeout, get-access-token) and FSCTL_NOTIFY_PATH do not
-// validate caller authorization.
-TEST(IoctlSecurityAndBoundsSuite,
-     VolumeControlFsctlsRejectUnauthorizedCallers) {
+void RunVolumeControlFsctlAuthCheck(const MountConfig &config,
+                                    const wchar_t *volume_name,
+                                    bool attempt_owner_takeover = false) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
-  auto fs = ControllableFs::Create(L"FsctlAuthVol");
+  auto fs = ControllableFs::Create(volume_name);
   fs->SeedFile(L"\\notify_probe.txt", {'n'});
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, config, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   std::wstring kernel_device;
@@ -1829,8 +1963,9 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
       [&](const char *label, HANDLE token) {
-        RunVolumeFsctlsHelperWithTokenExpectDenied(label, token, disk_nt,
-                                                   file_nt, timeout_ms);
+        RunVolumeFsctlsHelperWithTokenExpectDenied(
+            label, token, disk_nt, file_nt, timeout_ms, attempt_owner_takeover,
+            mount.mount_point());
         RunVolumeFsctlsImpersonatedExpectDenied(
             "filtered_admin_preopened", token, /*is_primary=*/true,
             /*self_open_allowed=*/false, disk_nt, file_nt, timeout_ms);
@@ -1846,6 +1981,33 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
       << error;
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies DokanDiskUserFsRequest rejects unauthorized callers with
+// STATUS_ACCESS_DENIED across all disk control FSCTLs (#1401) and rejects
+// keepalive/notify codes on volume file handles with
+// STATUS_INVALID_DEVICE_REQUEST.
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeControlFsctlsRejectUnauthorizedCallers) {
+  RunVolumeControlFsctlAuthCheck(MountConfig{}, L"FsctlAuthVol");
+}
+
+// Verifies a permissive VolumeSecurityDescriptor DACL (granting Everyone
+// GENERIC_ALL, including WRITE_OWNER) does not bypass
+// DokanAuthorizeDiskControlCaller, even after an unauthorized caller attempts
+// to overwrite the disk device object's owner SID with its own user SID.
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeControlFsctlsRejectUnauthorizedCallersWithPermissiveVolumeDacl) {
+  auto sd = fstest::core::SddlToSecurityDescriptor(L"D:(A;;GA;;;WD)");
+  ASSERT_TRUE(sd.ok()) << fstest::core::FormatWin32Error(sd.error);
+  const DWORD sd_len = ::GetSecurityDescriptorLength(sd.value->get());
+  ASSERT_GT(sd_len, 0u);
+  MountConfig config;
+  config.volume_security_descriptor.resize(sd_len);
+  std::memcpy(config.volume_security_descriptor.data(), sd.value->get(),
+              sd_len);
+  RunVolumeControlFsctlAuthCheck(config, L"FsctlAuthPermVol",
+                                 /*attempt_owner_takeover=*/true);
 }
 
 // Known dokan3.sys privilege-escalation gap tracked as GAP-08 (#1350) in
@@ -3099,49 +3261,12 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+// Verifies unauthorized callers cannot activate FSCTL_ACTIVATE_KEEPALIVE on an
+// unactivated raw disk control handle (DOKAN_KEEPALIVE_FILE_NAME was removed;
+// see FormerControlFileNamesDispatchNormally).
 TEST(IoctlSecurityAndBoundsSuite,
      KeepaliveOpenAndActivateRejectUnauthorizedCallers) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
-  auto fs = ControllableFs::Create(L"KeepAuthVol");
-  ScopedMount mount;
-  std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
-  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
-  std::wstring kernel_device;
-  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
-      << error;
-  const std::wstring live_keepalive_nt =
-      KernelDeviceToNtPath(kernel_device) + DOKAN_KEEPALIVE_FILE_NAME;
-
-  auto check_live_open = [&](const char *label, HANDLE token, bool is_primary,
-                             bool self_open_allowed) {
-    if (!is_primary || !self_open_allowed) {
-      return;
-    }
-    RunImpersonatedCheck(label, token, is_primary, timeout_ms,
-                         [live_keepalive_nt](std::string *detail_out) {
-                           auto h = OpenNtObject(
-                               live_keepalive_nt,
-                               FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, 0);
-                           // Attribute-only opens (FILE_READ_ATTRIBUTES, or
-                           // dwDesiredAccess = 0 in dokan3.dll) bypass
-                           // IoCheckShareAccess, so require explicit
-                           // STATUS_ACCESS_DENIED.
-                           if (h.status == STATUS_ACCESS_DENIED) {
-                             return true;
-                           }
-                           *detail_out = "live keepalive open returned " +
-                                         fstest::core::FormatNtStatus(h.status);
-                           return false;
-                         });
-  };
-  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
-      [&](const char *label, HANDLE token) {
-        check_live_open(label, token, /*is_primary=*/true,
-                        /*self_open_allowed=*/true);
-      },
-      check_live_open));
-  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 
   // Unactivated RawDriverSession: unauthorized callers must not activate a
   // keepalive handle (either via self-open or a pre-opened handle).
@@ -3156,11 +3281,10 @@ TEST(IoctlSecurityAndBoundsSuite,
     ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
                               /*gc_interval_ms=*/2000, timeout_ms, &err))
         << err;
-    const std::wstring ka_nt =
-        KernelDeviceToNtPath(session.info().device_name) +
-        DOKAN_KEEPALIVE_FILE_NAME;
+    const std::wstring ka_nt = KernelDeviceToNtPath(session.info().device_name);
     auto preopen =
-        OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, 0);
+        OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
     ASSERT_TRUE(preopen.ok()) << fstest::core::FormatNtStatus(preopen.status);
     auto pre_ptr =
         std::make_shared<fstest::core::UniqueHandle>(std::move(*preopen.value));
@@ -3172,7 +3296,9 @@ TEST(IoctlSecurityAndBoundsSuite,
           std::string failures;
           if (is_primary && self_open_allowed) {
             auto self_h =
-                OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, 0);
+                OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             /*create_options=*/0);
             if (self_h.ok()) {
               const FsctlOutcome act = SendFsctlBounded(
                   self_h.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0,
@@ -3180,7 +3306,7 @@ TEST(IoctlSecurityAndBoundsSuite,
               AppendFsctlMismatch(&failures, "self FSCTL_ACTIVATE_KEEPALIVE",
                                   act);
             } else if (self_h.status != STATUS_ACCESS_DENIED) {
-              failures += "self keepalive open returned " +
+              failures += "self disk open returned " +
                           fstest::core::FormatNtStatus(self_h.status);
             }
           }
@@ -3406,7 +3532,7 @@ TEST(IoctlSecurityAndBoundsSuite, NotifyPathRejectedOnRegularFileHandle) {
       file.value->get(), FSCTL_NOTIFY_PATH, payload.data(),
       static_cast<ULONG>(payload.size()), nullptr, 0, timeout_ms);
   EXPECT_FALSE(out.timed_out);
-  EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+  EXPECT_EQ(out.status, STATUS_INVALID_DEVICE_REQUEST)
       << fstest::core::FormatNtStatus(out.status);
   file.value->reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
@@ -3483,6 +3609,353 @@ TEST(IoctlSecurityAndBoundsSuite, StandardLocalUserCanReleaseOwnSessionMount) {
     }
   }
   EXPECT_FALSE(slot_guard.is_armed());
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     KeepaliveTracksExactDiskHandleAndRejectsDuplicates) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+
+  auto open_disk = [&] {
+    return OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  };
+  auto disk_other = open_disk();
+  auto disk_keepalive = open_disk();
+  auto disk_third = open_disk();
+  ASSERT_TRUE(disk_other.ok())
+      << fstest::core::FormatNtStatus(disk_other.status);
+  ASSERT_TRUE(disk_keepalive.ok())
+      << fstest::core::FormatNtStatus(disk_keepalive.status);
+  ASSERT_TRUE(disk_third.ok())
+      << fstest::core::FormatNtStatus(disk_third.status);
+
+  const FsctlOutcome activate =
+      SendFsctlBounded(disk_keepalive.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  ASSERT_FALSE(activate.timed_out);
+  ASSERT_EQ(activate.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(activate.status);
+
+  // Re-activating on the same handle is idempotent.
+  const FsctlOutcome reactivate =
+      SendFsctlBounded(disk_keepalive.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(reactivate.timed_out);
+  EXPECT_EQ(reactivate.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(reactivate.status);
+
+  // Activating on a different disk handle is rejected.
+  const FsctlOutcome duplicate =
+      SendFsctlBounded(disk_other.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(duplicate.timed_out);
+  EXPECT_EQ(duplicate.status, STATUS_INVALID_DEVICE_STATE)
+      << fstest::core::FormatNtStatus(duplicate.status);
+
+  // Closing an unactivated access-0 disk handle does not unmount the volume.
+  disk_other.value->reset();
+  WaitBoundedMs(200);
+  EXPECT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
+      << error;
+
+  // Closing the activated handle triggers unmount.
+  disk_keepalive.value->reset();
+  const bool unmounted = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(unmounted) << "Closing activated disk handle did not unmount";
+
+  // Re-arming on a held disk handle after keepalive retirement/unmount fails.
+  const FsctlOutcome rearm =
+      SendFsctlBounded(disk_third.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(rearm.timed_out);
+  EXPECT_TRUE(rearm.status == STATUS_NO_SUCH_DEVICE ||
+              rearm.status == STATUS_INVALID_DEVICE_STATE)
+      << fstest::core::FormatNtStatus(rearm.status);
+  disk_third.value->reset();
+
+  if (unmounted) {
+    session.MarkReleased();
+    slot_guard.Disarm();
+  } else {
+    EXPECT_TRUE(session.Release(timeout_ms));
+    if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+      slot_guard.Disarm();
+    }
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite, DiskControlFsctlsRouteOnlyToDiskHandle) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RouteVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           /*create_options=*/0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  const std::wstring vol_path = mount.VolumeDevicePath();
+  fstest::core::UniqueHandle vol(
+      ::CreateFileW(vol_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(vol.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  const std::vector<uint8_t> notify_buf =
+      BuildNotifyPathPayload(L"\\disk_route_probe.txt");
+
+  // Direct disk handle reaches DokanDiskUserFsRequest (0x812 with empty buffers
+  // returns STATUS_BUFFER_TOO_SMALL without blocking; 0x80F sees the instance's
+  // already-active keepalive and returns STATUS_INVALID_DEVICE_STATE).
+  const FsctlOutcome disk_pull =
+      SendFsctlBounded(disk.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(disk_pull.timed_out);
+  EXPECT_EQ(disk_pull.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(disk_pull.status);
+
+  const FsctlOutcome disk_notify = SendFsctlBounded(
+      disk.value->get(), FSCTL_NOTIFY_PATH, notify_buf.data(),
+      static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(disk_notify.timed_out);
+  EXPECT_EQ(disk_notify.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disk_notify.status);
+
+  const FsctlOutcome disk_keepalive =
+      SendFsctlBounded(disk.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(disk_keepalive.timed_out);
+  EXPECT_EQ(disk_keepalive.status, STATUS_INVALID_DEVICE_STATE)
+      << fstest::core::FormatNtStatus(disk_keepalive.status);
+
+  // Mounted volume handle routes to DokanVolumeUserFsRequest and rejects all
+  // three disk-control codes.
+  const FsctlOutcome vol_keepalive = SendFsctlBounded(
+      vol.get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(vol_keepalive.timed_out);
+  EXPECT_EQ(vol_keepalive.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(vol_keepalive.status);
+
+  const FsctlOutcome vol_pull =
+      SendFsctlBounded(vol.get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(vol_pull.timed_out);
+  EXPECT_EQ(vol_pull.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(vol_pull.status);
+
+  const FsctlOutcome vol_notify = SendFsctlBounded(
+      vol.get(), FSCTL_NOTIFY_PATH, notify_buf.data(),
+      static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(vol_notify.timed_out);
+  EXPECT_EQ(vol_notify.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(vol_notify.status);
+
+  vol.reset();
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, RawFsctlNotifyPathRejectsZeroAndOddLengths) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"NotifyLenVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           /*create_options=*/0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  const wchar_t sample[] = L"\\a";
+  for (USHORT bad_len : {static_cast<USHORT>(0), static_cast<USHORT>(1),
+                         static_cast<USHORT>(3)}) {
+    const size_t total =
+        std::max<size_t>(sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE),
+                         static_cast<size_t>(FIELD_OFFSET(
+                             DOKAN_NOTIFY_PATH_INTERMEDIATE, Buffer)) +
+                             bad_len);
+    std::vector<uint8_t> buf(total, 0u);
+    auto *req = reinterpret_cast<PDOKAN_NOTIFY_PATH_INTERMEDIATE>(buf.data());
+    req->CompletionFilter = FILE_NOTIFY_CHANGE_FILE_NAME;
+    req->Action = FILE_ACTION_ADDED;
+    req->Length = bad_len;
+    if (bad_len > 0) {
+      std::memcpy(req->Buffer, sample, bad_len);
+    }
+    const FsctlOutcome out = SendFsctlBounded(
+        disk.value->get(), FSCTL_NOTIFY_PATH, buf.data(),
+        static_cast<ULONG>(buf.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out) << "bad_len=" << bad_len;
+    EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+        << "bad_len=" << bad_len
+        << " status=" << fstest::core::FormatNtStatus(out.status);
+  }
+
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     FsctlVolumeLabelReturnsDefaultLabelAndCountsSuccesses) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"VolLabelFsctl");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring vol_path = mount.VolumeDevicePath();
+  fstest::core::UniqueHandle vol(
+      ::CreateFileW(vol_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(vol.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  VolumeMetricsSnapshot before{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(kernel_device, &before, timeout_ms, &error))
+      << error;
+
+  constexpr wchar_t kExpectedLabel[] = L"DOKAN";
+  constexpr ULONG kExpectedBytes = static_cast<ULONG>(sizeof(kExpectedLabel));
+  static_assert(kExpectedBytes == 12u);
+
+  const FsctlOutcome zero_out = SendFsctlBounded(
+      vol.get(), FSCTL_VOLUME_LABEL, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(zero_out.timed_out);
+  EXPECT_EQ(zero_out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(zero_out.status);
+  EXPECT_EQ(zero_out.information, 0u);
+
+  std::array<uint8_t, kExpectedBytes - 1u> short_buf{};
+  const FsctlOutcome short_out = SendFsctlBounded(
+      vol.get(), FSCTL_VOLUME_LABEL, nullptr, 0, short_buf.data(),
+      static_cast<ULONG>(short_buf.size()), timeout_ms);
+  EXPECT_FALSE(short_out.timed_out);
+  EXPECT_EQ(short_out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(short_out.status);
+  EXPECT_EQ(short_out.information, 0u);
+
+  VolumeMetricsSnapshot after_short{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(kernel_device, &after_short, timeout_ms, &error))
+      << error;
+  EXPECT_EQ(after_short.fsctl_volume_label_count,
+            before.fsctl_volume_label_count);
+
+  std::array<wchar_t, 6> exact_buf{};
+  const FsctlOutcome exact_out = SendFsctlBounded(
+      vol.get(), FSCTL_VOLUME_LABEL, nullptr, 0, exact_buf.data(),
+      static_cast<ULONG>(exact_buf.size() * sizeof(wchar_t)), timeout_ms);
+  EXPECT_FALSE(exact_out.timed_out);
+  EXPECT_EQ(exact_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(exact_out.status);
+  EXPECT_EQ(exact_out.information, kExpectedBytes);
+  EXPECT_EQ(std::memcmp(exact_buf.data(), kExpectedLabel, kExpectedBytes), 0);
+
+  std::array<wchar_t, 16> large_buf{};
+  const FsctlOutcome large_out = SendFsctlBounded(
+      vol.get(), FSCTL_VOLUME_LABEL, nullptr, 0, large_buf.data(),
+      static_cast<ULONG>(large_buf.size() * sizeof(wchar_t)), timeout_ms);
+  EXPECT_FALSE(large_out.timed_out);
+  EXPECT_EQ(large_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(large_out.status);
+  EXPECT_EQ(large_out.information, kExpectedBytes);
+  EXPECT_EQ(std::memcmp(large_buf.data(), kExpectedLabel, kExpectedBytes), 0);
+
+  VolumeMetricsSnapshot after_ok{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(kernel_device, &after_ok, timeout_ms, &error))
+      << error;
+  EXPECT_EQ(after_ok.fsctl_volume_label_count,
+            before.fsctl_volume_label_count + 2u);
+
+  vol.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, FormerControlFileNamesDispatchNormally) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PlainNamesVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto mu = std::make_shared<std::mutex>();
+  auto seen_paths = std::make_shared<std::vector<std::wstring>>();
+  {
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kCreate,
+                [mu, seen_paths](const OpContext &ctx, NTSTATUS *) {
+                  std::lock_guard<std::mutex> lock(*mu);
+                  seen_paths->push_back(ctx.normalized_path);
+                  return false;
+                });
+
+    // Names formerly reserved by DOKAN_KEEPALIVE_FILE_NAME and
+    // DOKAN_NOTIFICATION_FILE_NAME in sys/public.h.
+    const std::array<std::pair<const wchar_t *, const wchar_t *>, 2> cases = {{
+        {L"__drive_fs_keepalive", L"\\__DRIVE_FS_KEEPALIVE"},
+        {L"drive_fs_notification", L"\\DRIVE_FS_NOTIFICATION"},
+    }};
+    for (const auto &[leaf, expected_norm] : cases) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(leaf));
+      const std::wstring full = mount.Path(leaf);
+      fstest::core::UniqueHandle h(
+          ::CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                        nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+      ASSERT_TRUE(h.valid())
+          << fstest::core::FormatWin32Error(::GetLastError());
+      constexpr char kPayload[] = "ok";
+      DWORD written = 0;
+      ASSERT_NE(::WriteFile(h.get(), kPayload, 2u, &written, nullptr), FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+      EXPECT_EQ(written, 2u);
+      LARGE_INTEGER zero{};
+      ASSERT_NE(::SetFilePointerEx(h.get(), zero, nullptr, FILE_BEGIN), FALSE);
+      std::array<char, 2> read_buf{};
+      DWORD read_bytes = 0;
+      ASSERT_NE(::ReadFile(h.get(), read_buf.data(), 2u, &read_bytes, nullptr),
+                FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+      EXPECT_EQ(read_bytes, 2u);
+      EXPECT_EQ(std::memcmp(read_buf.data(), kPayload, 2u), 0);
+
+      std::lock_guard<std::mutex> lock(*mu);
+      EXPECT_NE(
+          std::find(seen_paths->begin(), seen_paths->end(), expected_norm),
+          seen_paths->end());
+    }
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

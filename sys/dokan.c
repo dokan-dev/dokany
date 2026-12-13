@@ -501,14 +501,18 @@ VOID DokanCompleteIrpRequest(__in PIRP Irp, __in NTSTATUS Status) {
   }
 }
 
-NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
-                                  __in PDokanFCB Fcb,
-                                  __in PUNICODE_STRING FileName,
-                                  __in ULONG FilterMatch, __in ULONG Action) {
+NTSTATUS DokanNotifyReportChangeForVcb(__in PREQUEST_CONTEXT RequestContext,
+                                       __in PDokanVCB Vcb,
+                                       __in PUNICODE_STRING FileName,
+                                       __in ULONG FilterMatch,
+                                       __in ULONG Action) {
   USHORT nameOffset;
 
-  ASSERT(Fcb != NULL);
-  ASSERT(FileName != NULL);
+  if (Vcb == NULL || FileName == NULL || FileName->Buffer == NULL ||
+      FileName->Length < sizeof(WCHAR) ||
+      (FileName->Length % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   // Alternate streams are supposed to use a different set of action
   // and filter values, but we do not expect the caller to be aware of this.
@@ -552,7 +556,7 @@ NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
   nameOffset *= sizeof(WCHAR);  // Offset is in bytes
 
   __try {
-    FsRtlNotifyFullReportChange(Fcb->Vcb->NotifySync, &Fcb->Vcb->DirNotifyList,
+    FsRtlNotifyFullReportChange(Vcb->NotifySync, &Vcb->DirNotifyList,
                                 (PSTRING)FileName, nameOffset,
                                 NULL,  // StreamName
                                 NULL,  // NormalizedParentName
@@ -561,7 +565,7 @@ NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
   } __except (GetExceptionCode() == STATUS_ACCESS_VIOLATION
                   ? EXCEPTION_EXECUTE_HANDLER
                   : EXCEPTION_CONTINUE_SEARCH) {
-    DOKAN_INIT_LOGGER(logger, Fcb->Vcb->Dcb->DriverObject, 0);
+    DOKAN_INIT_LOGGER(logger, Vcb->Dcb->DriverObject, 0);
     try {
       // This case is attested in the wild but very rare. We don't know why it
       // happens.
@@ -580,9 +584,18 @@ NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
     }
   }
   DOKAN_LOG_FINE_IRP(RequestContext,
-                     "FCB=%p NameOffset=%x FilterMatch=%x Action=%x Success",
-                     Fcb, nameOffset, FilterMatch, Action);
+                     "VCB=%p NameOffset=%x FilterMatch=%x Action=%x Success",
+                     Vcb, nameOffset, FilterMatch, Action);
   return STATUS_SUCCESS;
+}
+
+NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
+                                  __in PDokanFCB Fcb,
+                                  __in PUNICODE_STRING FileName,
+                                  __in ULONG FilterMatch, __in ULONG Action) {
+  ASSERT(Fcb != NULL);
+  return DokanNotifyReportChangeForVcb(RequestContext, Fcb->Vcb, FileName,
+                                       FilterMatch, Action);
 }
 
 // DokanNotifyReportChange should be called with the Fcb at least share-locked.

@@ -48,8 +48,6 @@ Return Value:
   PEVENT_CONTEXT eventContext;
   ULONG eventLength;
   PDokanFCB fcb;
-  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
-                    IRP_MJ_CLOSE);
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
@@ -84,15 +82,6 @@ Return Value:
 
   OplockDebugRecordMajorFunction(fcb, IRP_MJ_CLOSE);
   DokanFCBLockRW(fcb);
-  if (fcb->BlockUserModeDispatch) {
-    DokanLogInfo(&logger,
-                 L"Closed file with user mode dispatch blocked: \"%wZ\"",
-                 &fcb->FileName);
-    DokanFreeCCB(RequestContext, ccb);
-    DokanFCBUnlock(fcb);
-    DokanFreeFCB(RequestContext->Vcb, fcb);
-    return STATUS_SUCCESS;
-  }
 
   eventLength = sizeof(EVENT_CONTEXT);
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);

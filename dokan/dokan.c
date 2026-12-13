@@ -940,31 +940,41 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     return DOKAN_MOUNT_ERROR;
   }
 
-  wchar_t keepalive_path[128];
-  StringCbPrintfW(keepalive_path, sizeof(keepalive_path), L"\\\\?%s%s",
-                  dokanInstance->DeviceName, DOKAN_KEEPALIVE_FILE_NAME);
   dokanInstance->KeepaliveHandle =
-      CreateFile(keepalive_path, 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+      CreateFile(rawDeviceName,                       // lpFileName
+                 0,                                   // dwDesiredAccess
+                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
+                 NULL,                                // lpSecurityAttributes
+                 OPEN_EXISTING,                       // dwCreationDistribution
+                 0,                                   // dwFlagsAndAttributes
+                 NULL                                 // hTemplateFile
+      );
   if (dokanInstance->KeepaliveHandle == INVALID_HANDLE_VALUE) {
     // We don't consider this a fatal error because the keepalive handle is only
     // needed for abnormal termination cases anyway.
-    DbgPrintW(L"Failed to open keepalive file: %s error %d\n", keepalive_path,
+    DbgPrintW(L"Failed to open keepalive handle: %s error %d\n", rawDeviceName,
               GetLastError());
   } else {
     DWORD keepalive_bytes_returned = 0;
-    if (!DeviceIoControl(dokanInstance->KeepaliveHandle, FSCTL_ACTIVATE_KEEPALIVE,
-                         NULL, 0, NULL, 0, &keepalive_bytes_returned, NULL))
+    if (!DeviceIoControl(dokanInstance->KeepaliveHandle,
+                         FSCTL_ACTIVATE_KEEPALIVE, NULL, 0, NULL, 0,
+                         &keepalive_bytes_returned, NULL)) {
       DbgPrintW(L"Failed to activate keepalive handle.\n");
+    }
   }
 
-  wchar_t notify_path[128];
-  StringCbPrintfW(notify_path, sizeof(notify_path), L"\\\\?%s%s",
-                  dokanInstance->DeviceName, DOKAN_NOTIFICATION_FILE_NAME);
-  dokanInstance->NotifyHandle = CreateFile(
-      notify_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  dokanInstance->NotifyHandle =
+      CreateFile(rawDeviceName,                       // lpFileName
+                 0,                                   // dwDesiredAccess
+                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
+                 NULL,                                // lpSecurityAttributes
+                 OPEN_EXISTING,                       // dwCreationDistribution
+                 0,                                   // dwFlagsAndAttributes
+                 NULL                                 // hTemplateFile
+      );
   if (dokanInstance->NotifyHandle == INVALID_HANDLE_VALUE) {
-    DbgPrintW(L"Failed to open notify handle: %s\n", notify_path);
+    DbgPrintW(L"Failed to open notify handle: %s error %d\n", rawDeviceName,
+              GetLastError());
   }
 
   // Here we should have been mounter by mountmanager thanks to

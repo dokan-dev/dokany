@@ -86,9 +86,9 @@ typedef struct _DOKAN_INSTANCE {
   HANDLE DeviceClosedWaitHandle;
   /** Thread pool context of the mount instance */
   DOKAN_INSTANCE_THREADINFO ThreadInfo;
-  /** Handle with the notify file opened at mount */
+  /** Control handle on the raw device used for FSCTL_NOTIFY_PATH */
   HANDLE NotifyHandle;
-  /** Handle of the Keepalive file opened at mount */
+  /** Control handle on the raw device used for FSCTL_ACTIVATE_KEEPALIVE */
   HANDLE KeepaliveHandle;
   /** Whether the filesystem was intentionally stopped */
   BOOL FileSystemStopped;

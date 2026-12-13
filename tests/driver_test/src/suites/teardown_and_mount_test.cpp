@@ -1653,11 +1653,11 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
       << error;
 
   const std::wstring keepalive_nt =
-      KernelDeviceToNtPath(session.info().device_name) +
-      DOKAN_KEEPALIVE_FILE_NAME;
+      KernelDeviceToNtPath(session.info().device_name);
   auto keepalive =
       OpenNtObject(keepalive_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                   /*share_access=*/0, /*create_options=*/0);
+                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                   /*create_options=*/0);
   ASSERT_TRUE(keepalive.ok()) << fstest::core::FormatNtStatus(keepalive.status);
 
   const FsctlOutcome activate =

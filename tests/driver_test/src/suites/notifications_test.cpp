@@ -1690,10 +1690,10 @@ TEST(NotificationSuite, RawFsctlNotifyPathRejectsTruncatedBuffers) {
   std::wstring device_name;
   ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
       << error;
-  const std::wstring notify_nt =
-      KernelDeviceToNtPath(device_name) + DOKAN_NOTIFICATION_FILE_NAME;
+  const std::wstring notify_nt = KernelDeviceToNtPath(device_name);
   auto notify_h = OpenNtObject(notify_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                               kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               /*create_options=*/0);
   ASSERT_TRUE(notify_h.ok()) << FormatNtStatus(notify_h.status);
 
   const FsctlOutcome empty_out =
@@ -1846,7 +1846,7 @@ TEST(NotificationSuite,
 
 // Verifies FSCTL_NOTIFY_PATH rejects zero-length, odd-byte-length, and
 // non-rooted paths with STATUS_INVALID_PARAMETER (0 information bytes) without
-// waking or tearing down an already-armed watcher (tracked as GAP-16).
+// waking or tearing down an already-armed watcher.
 TEST(NotificationSuite, RawFsctlNotifyPathRejectsInvalidPathEncoding) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD neg_ms = GetTestConfig().negative_wait_ms;
@@ -2057,10 +2057,10 @@ bool OpenRawNotifyHandle(const std::wstring &mount_point, UniqueHandle *out,
   if (!FindActiveMountPoint(mount_point, &device_name, error_out)) {
     return false;
   }
-  const std::wstring notify_nt =
-      KernelDeviceToNtPath(device_name) + DOKAN_NOTIFICATION_FILE_NAME;
+  const std::wstring notify_nt = KernelDeviceToNtPath(device_name);
   auto opened = OpenNtObject(notify_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                             kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
+                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             /*create_options=*/0);
   if (!opened.ok()) {
     *error_out = "OpenNtObject(" + WideToUtf8(notify_nt) +
                  ") failed: " + FormatNtStatus(opened.status);

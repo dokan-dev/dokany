@@ -263,12 +263,6 @@ VOID SetFileObjectForVCB(__in PFILE_OBJECT FileObject, __in PDokanVCB Vcb) {
   FileObject->FsContext = &Vcb->VolumeFileHeader;
 }
 
-BOOL IsDokanProcessFiles(UNICODE_STRING FileName) {
-  return (FileName.Length > 0 &&
-          (RtlEqualUnicodeString(&FileName, &g_KeepAliveFileName, FALSE) ||
-           RtlEqualUnicodeString(&FileName, &g_NotificationFileName, FALSE)));
-}
-
 NTSTATUS
 DokanCheckShareAccess(_In_ PREQUEST_CONTEXT RequestContext,
                       _In_ PFILE_OBJECT FileObject, _In_ PDokanFCB FcbOrDcb,
@@ -452,46 +446,41 @@ Return Value:
     }
 
     if (!RequestContext->Vcb->HasEventWait) {
-      if (IsDokanProcessFiles(fileObject->FileName)) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "Dokan Process file called before startup finished");
-      } else {
-        // We want to always dispatch non-root opens so we don't have to
-        // special-case anything here, but it needs a lot of testing.
+      // We want to always dispatch non-root opens so we don't have to
+      // special-case anything here, but it needs a lot of testing.
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Here we only go in if some antivirus software tries to "
+          "create files before startup is finished.");
+      if (fileObject->FileName.Length > 0) {
         DOKAN_LOG_FINE_IRP(
             RequestContext,
-            "Here we only go in if some antivirus software tries to "
-            "create files before startup is finished.");
-        if (fileObject->FileName.Length > 0) {
-          DOKAN_LOG_FINE_IRP(
-              RequestContext,
-              "Verify if the system tries to access System Volume");
-          if (StartsWith(&fileObject->FileName,
-                         &systemVolumeInformationFileName)) {
-            DOKAN_LOG_FINE_IRP(
-                RequestContext,
-                "It's an access to System Volume, so don't return "
-                "SUCCESS. We don't have one.");
-            status = STATUS_NO_SUCH_FILE;
-            __leave;
-          }
-          // VMware App Volumes Agent would immediately issue an unmount request
-          // if a dummy handle were returned for this file before startup
-          // finishes, which can deadlock in that mount context.
-          if (RtlEqualUnicodeString(&fileObject->FileName, &snapvolCfgFileName,
-                                    /*CaseInsensitive=*/TRUE)) {
-            DokanLogInfo(&logger,
-                         L"Failing open request for snapvol.cfg before "
-                         L"IOCTL_EVENT_WAIT");
-            status = STATUS_NO_SUCH_FILE;
-            __leave;
-          }
+            "Verify if the system tries to access System Volume");
+        if (StartsWith(&fileObject->FileName,
+                       &systemVolumeInformationFileName)) {
+          DOKAN_LOG_FINE_IRP(RequestContext,
+                             "It's an access to System Volume, so don't return "
+                             "SUCCESS. We don't have one.");
+          status = STATUS_NO_SUCH_FILE;
+          __leave;
         }
-        DokanLogInfo(&logger,
-                     L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
-                     &fileObject->FileName);
-        status = STATUS_SUCCESS;
-        __leave;
+        // VMware App Volumes Agent would immediately issue an unmount request
+        // if a dummy handle were returned for this file before startup
+        // finishes, which can deadlock in that mount context.
+        if (RtlEqualUnicodeString(&fileObject->FileName, &snapvolCfgFileName,
+                                  /*CaseInsensitive=*/TRUE)) {
+          DokanLogInfo(&logger,
+                       L"Failing open request for snapvol.cfg before "
+                       L"IOCTL_EVENT_WAIT");
+          status = STATUS_NO_SUCH_FILE;
+          __leave;
+        }
       }
+      DokanLogInfo(&logger,
+                   L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
+                   &fileObject->FileName);
+      status = STATUS_SUCCESS;
+      __leave;
     }
 
     if (RequestContext->IrpSp->Flags & SL_CASE_SENSITIVE) {
@@ -691,11 +680,6 @@ Return Value:
         status = STATUS_INSUFFICIENT_RESOURCES;
         __leave;
       }
-      if (fcb->BlockUserModeDispatch) {
-        DokanLogInfo(&logger,
-                     L"Opened file with user mode dispatch blocked: \"%wZ\"",
-                     &fileObject->FileName);
-      }
       DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
 
       // Cannot create a file already open
@@ -746,16 +730,6 @@ Return Value:
     fileObject->FsContext2 = ccb;
     fileObject->PrivateCacheMap = NULL;
     fileObject->SectionObjectPointer = &fcb->SectionObjectPointers;
-    if (fcb->IsKeepalive) {
-      DokanLogInfo(&logger, L"Opened keepalive file from process %d.",
-                   RequestContext->ProcessId);
-    }
-    if (fcb->BlockUserModeDispatch) {
-      InterlockedIncrement(&fcb->UncleanCount);
-      RequestContext->Irp->IoStatus.Information = FILE_OPENED;
-      status = STATUS_SUCCESS;
-      __leave;
-    }
     // fileObject->Flags |= FILE_NO_INTERMEDIATE_BUFFERING;
 
     alignedEventContextSize = PointerAlignSize(sizeof(EVENT_CONTEXT));

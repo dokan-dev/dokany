@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/volume_label.h"
 #include "dokan.h"
 #include "network.h"
 #include "util/fcb.h"
@@ -285,93 +286,30 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
 
 NTSTATUS
 DokanVolumeUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
-  PFILE_OBJECT fileObject = NULL;
-  PDokanCCB ccb = NULL;
-  PDokanFCB fcb = NULL;
-  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
-                    IRP_MJ_FILE_SYSTEM_CONTROL);
-
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
-    case FSCTL_ACTIVATE_KEEPALIVE: {
-      fileObject = RequestContext->IrpSp->FileObject;
-      if (fileObject == NULL) {
-        return DokanLogError(
-            &logger, STATUS_INVALID_PARAMETER,
-            L"Received FSCTL_ACTIVATE_KEEPALIVE with no FileObject.");
+    case FSCTL_VOLUME_LABEL: {
+      if (RequestContext->Vcb == NULL) {
+        return STATUS_INVALID_DEVICE_REQUEST;
       }
-      ccb = fileObject->FsContext2;
-      if (ccb == NULL || ccb->Identifier.Type != CCB) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_ACTIVATE_KEEPALIVE with no CCB.");
+      _Static_assert(sizeof(WCHAR) == sizeof(uint16_t),
+                     "VOLUME_LABEL requires 16-bit WCHAR");
+      _Static_assert(sizeof(VOLUME_LABEL) >= sizeof(WCHAR) &&
+                         sizeof(VOLUME_LABEL) <= MAXULONG,
+                     "VOLUME_LABEL size out of range");
+      ULONG outputBufferLength = RequestContext->IrpSp->Parameters
+                                     .FileSystemControl.OutputBufferLength;
+      size_t bytesWritten = 0;
+      if (!DokanCoreCopyVolumeLabel(
+              (const uint16_t *)VOLUME_LABEL, sizeof(VOLUME_LABEL),
+              (uint16_t *)RequestContext->Irp->AssociatedIrp.SystemBuffer,
+              outputBufferLength, &bytesWritten)) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        return STATUS_BUFFER_OVERFLOW;
       }
-
-      fcb = ccb->Fcb;
-      if (fcb == NULL || fcb->Identifier.Type != FCB) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_ACTIVATE_KEEPALIVE with no FCB.");
-      }
-
-      if (!fcb->IsKeepalive) {
-        return DokanLogError(
-            &logger, STATUS_INVALID_PARAMETER,
-            L"Received FSCTL_ACTIVATE_KEEPALIVE for wrong file: \"%wZ\"",
-            &fcb->FileName);
-      }
-
-      if (fcb->Vcb->IsKeepaliveActive && !ccb->IsKeepaliveActive) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_ACTIVATE_KEEPALIVE when a "
-                             L"different keepalive handle"
-                             L" was already active.");
-      }
-
-      DokanLogInfo(&logger, L"Activating keepalive handle from process %lu.",
-                   RequestContext->ProcessId);
-      DokanFCBLockRW(fcb);
-      ccb->IsKeepaliveActive = TRUE;
-      fcb->Vcb->IsKeepaliveActive = TRUE;
-      DokanFCBUnlock(fcb);
+      RequestContext->Irp->IoStatus.Information = (ULONG)bytesWritten;
+      InterlockedIncrement64(
+          (LONG64 *)&RequestContext->Vcb->VolumeMetrics.FsctlVolumeLabelCount);
       return STATUS_SUCCESS;
-    }
-
-    case FSCTL_NOTIFY_PATH: {
-      PDOKAN_NOTIFY_PATH_INTERMEDIATE pNotifyPath = NULL;
-      GET_IRP_NOTIFY_PATH_INTERMEDIATE_OR_RETURN(RequestContext->Irp,
-                                                 pNotifyPath);
-
-      fileObject = RequestContext->IrpSp->FileObject;
-      if (fileObject == NULL) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_NOTIFY_PATH with no FileObject.");
-      }
-      ccb = fileObject->FsContext2;
-      if (ccb == NULL || ccb->Identifier.Type != CCB) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_NOTIFY_PATH with no CCB.");
-      }
-      fcb = ccb->Fcb;
-      if (fcb == NULL || fcb->Identifier.Type != FCB) {
-        return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                             L"Received FSCTL_NOTIFY_PATH with no FCB.");
-      }
-      UNICODE_STRING receivedBuffer;
-      receivedBuffer.Length = pNotifyPath->Length;
-      receivedBuffer.MaximumLength = pNotifyPath->Length;
-      receivedBuffer.Buffer = pNotifyPath->Buffer;
-      DOKAN_LOG_FINE_IRP(RequestContext,
-                         "CompletionFilter: %lu, Action: %lu, "
-                         "Length: %i, Path: \"%wZ\"",
-                         pNotifyPath->CompletionFilter, pNotifyPath->Action,
-                         receivedBuffer.Length, &receivedBuffer);
-      DokanFCBLockRO(fcb);
-      NTSTATUS status = DokanNotifyReportChange0(
-          RequestContext, fcb, &receivedBuffer, pNotifyPath->CompletionFilter,
-          pNotifyPath->Action);
-      DokanFCBUnlock(fcb);
-      if (status == STATUS_OBJECT_NAME_INVALID) {
-        DokanCleanupAllChangeNotificationWaiters(fcb->Vcb);
-      }
-      return status;
     }
 
     case FSCTL_REQUEST_OPLOCK_LEVEL_1:
@@ -597,50 +535,162 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
   return pullStatus;
 }
 
+static NTSTATUS DokanActivateKeepalive(__in PREQUEST_CONTEXT RequestContext) {
+  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
+                    IRP_MJ_FILE_SYSTEM_CONTROL);
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  PDokanDCB dcb = RequestContext->Dcb;
+  PDokanVCB vcb = RequestContext->Vcb;
+  if (fileObject == NULL || fileObject->FsContext2 != NULL) {
+    return DokanLogError(
+        &logger, STATUS_INVALID_DEVICE_REQUEST,
+        L"Received FSCTL_ACTIVATE_KEEPALIVE on an invalid FileObject.");
+  }
+  if (vcb == NULL || !IsMounted(vcb->DeviceObject) ||
+      IsUnmountPendingVcb(vcb)) {
+    return DokanLogError(
+        &logger, STATUS_NO_SUCH_DEVICE,
+        L"Received FSCTL_ACTIVATE_KEEPALIVE on an unmounted volume.");
+  }
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&dcb->KeepAliveLock, &oldIrql);
+  if ((ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+       FO_CLEANUP_COMPLETE) != 0) {
+    KeReleaseSpinLock(&dcb->KeepAliveLock, oldIrql);
+    return DokanLogError(
+        &logger, STATUS_FILE_CLOSED,
+        L"Received FSCTL_ACTIVATE_KEEPALIVE on a closing handle.");
+  }
+  PVOID prev = dcb->KeepAliveFileObject;
+  if (prev == NULL) {
+    WritePointerRelease((PVOID volatile *)&dcb->KeepAliveFileObject,
+                        fileObject);
+  }
+  KeReleaseSpinLock(&dcb->KeepAliveLock, oldIrql);
+  if (prev == NULL) {
+    DokanLogInfo(&logger, L"Activating keepalive handle from process %lu.",
+                 RequestContext->ProcessId);
+    return STATUS_SUCCESS;
+  }
+  if (prev == fileObject) {
+    return STATUS_SUCCESS;
+  }
+  return DokanLogError(&logger, STATUS_INVALID_DEVICE_STATE,
+                       L"Received FSCTL_ACTIVATE_KEEPALIVE when keepalive was "
+                       L"already activated or retired.");
+}
+
+static NTSTATUS DokanHandleNotifyPath(__in PREQUEST_CONTEXT RequestContext) {
+  PDokanVCB vcb = RequestContext->Vcb;
+  if (vcb == NULL || !IsMounted(vcb->DeviceObject) ||
+      IsUnmountPendingVcb(vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  ULONG inputBufferLength =
+      RequestContext->IrpSp->Parameters.FileSystemControl.InputBufferLength;
+  PDOKAN_NOTIFY_PATH_INTERMEDIATE notifyInfo =
+      (PDOKAN_NOTIFY_PATH_INTERMEDIATE)
+          RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  ULONG headerOffset =
+      (ULONG)FIELD_OFFSET(DOKAN_NOTIFY_PATH_INTERMEDIATE, Buffer);
+  if (notifyInfo == NULL ||
+      inputBufferLength < sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE) ||
+      notifyInfo->Length > inputBufferLength - headerOffset) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  if (notifyInfo->Length < sizeof(WCHAR) ||
+      (notifyInfo->Length % sizeof(WCHAR)) != 0 ||
+      notifyInfo->Buffer[0] != L'\\') {
+    return STATUS_INVALID_PARAMETER;
+  }
+  UNICODE_STRING receivedBuffer;
+  receivedBuffer.Length = notifyInfo->Length;
+  receivedBuffer.MaximumLength = notifyInfo->Length;
+  receivedBuffer.Buffer = notifyInfo->Buffer;
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "CompletionFilter: %lu, Action: %lu, "
+                     "Length: %hu, Path: \"%wZ\"",
+                     notifyInfo->CompletionFilter, notifyInfo->Action,
+                     receivedBuffer.Length, &receivedBuffer);
+  NTSTATUS status = DokanNotifyReportChangeForVcb(
+      RequestContext, vcb, &receivedBuffer, notifyInfo->CompletionFilter,
+      notifyInfo->Action);
+  if (status == STATUS_OBJECT_NAME_INVALID) {
+    DokanCleanupAllChangeNotificationWaiters(vcb);
+  }
+  return status;
+}
+
+static BOOLEAN IsSupportedDiskControlFsctl(__in ULONG FsControlCode) {
+  switch (FsControlCode) {
+    case FSCTL_EVENT_PROCESS_N_PULL:
+    case FSCTL_EVENT_RELEASE:
+    case FSCTL_EVENT_WRITE:
+    case FSCTL_ACTIVATE_KEEPALIVE:
+    case FSCTL_GET_VOLUME_METRICS:
+    case FSCTL_NOTIFY_PATH:
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    case FSCTL_RESET_TIMEOUT:
+    case FSCTL_GET_ACCESS_TOKEN:
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
 NTSTATUS
 DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   REQUEST_CONTEXT requestContext = *RequestContext;
+  if (requestContext.Dcb == NULL) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  ULONG fsControlCode =
+      RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode;
+  if (!IsSupportedDiskControlFsctl(fsControlCode)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Unsupported FsControlCode %x",
+                       fsControlCode);
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (DokanIsNetworkFileSystem(requestContext.Dcb->VolumeDeviceType) &&
+      (RequestContext->IrpSp->FileObject == NULL ||
+       RequestContext->IrpSp->FileObject->FsContext2 != NULL)) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
   // TODO: Fake the request target the Vcb until we migrate the
   // following function to expected being called to a Dcb.
   requestContext.Vcb = (PDokanVCB)ReadPointerAcquire(
       (PVOID const volatile *)&requestContext.Dcb->Vcb);
-  switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
+  NTSTATUS authStatus = DokanAuthorizeDiskControlCaller(&requestContext);
+  if (!NT_SUCCESS(authStatus)) {
+    return authStatus;
+  }
+  switch (fsControlCode) {
     case FSCTL_EVENT_PROCESS_N_PULL:
       return DokanProcessAndPullEvents(&requestContext);
-    case FSCTL_EVENT_RELEASE: {
+    case FSCTL_EVENT_RELEASE:
       if (requestContext.Vcb == NULL) {
         return STATUS_INVALID_PARAMETER;
       }
-      // Network mounts stamp the mounter's owner SD on VolumeDeviceObject;
-      // disk mounts stamp it on DiskDeviceObject.
-      PDEVICE_OBJECT ownerDeviceObject =
-          DokanIsNetworkFileSystem(requestContext.Dcb->VolumeDeviceType)
-              ? requestContext.Vcb->DeviceObject
-              : requestContext.Dcb->DeviceObject;
-      if (!DokanIsCallerAuthorizedForRelease(&requestContext,
-                                             ownerDeviceObject)) {
-        DOKAN_LOG_FINE_IRP(RequestContext,
-                           "Caller is not authorized to release volume");
-        return STATUS_ACCESS_DENIED;
-      }
       return DokanEventRelease(&requestContext,
                                requestContext.Vcb->DeviceObject);
-    }
     case FSCTL_EVENT_WRITE:
       return DokanEventWrite(&requestContext);
+    case FSCTL_ACTIVATE_KEEPALIVE:
+      return DokanActivateKeepalive(&requestContext);
     case FSCTL_GET_VOLUME_METRICS:
       return DokanGetVolumeMetrics(&requestContext);
+    case FSCTL_NOTIFY_PATH:
+      return DokanHandleNotifyPath(&requestContext);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
     case FSCTL_RESET_TIMEOUT:
       return DokanResetPendingIrpTimeout(&requestContext);
     case FSCTL_GET_ACCESS_TOKEN:
       return DokanGetAccessToken(&requestContext);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+    default:
+      return STATUS_INVALID_DEVICE_REQUEST;
   }
-  DOKAN_LOG_FINE_IRP(
-      RequestContext, "Unsupported FsControlCode %x",
-      RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode);
-  return STATUS_INVALID_DEVICE_REQUEST;
 }
 
 NTSTATUS

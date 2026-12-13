@@ -882,89 +882,26 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   return result;
 }
 
-// Gets the binary owner information from the security descriptor of the device.
-// Returns either the information or NULL if it cannot be read. Logs the reason
-// for any failure. If the result is not NULL then the caller must free it via
-// DokanFree.
-char* GetDeviceOwner(__in PDOKAN_LOGGER Logger,
-                     __in const WCHAR* DeviceNameForLog,
-                     __in PDEVICE_OBJECT DeviceObject,
-                     _Inout_ PULONG OwnerSize) {
-  NTSTATUS status = STATUS_SUCCESS;
-  HANDLE handle = 0;
-  char* result = NULL;
-  __try {
-    status = ObOpenObjectByPointer(DeviceObject, OBJ_KERNEL_HANDLE, NULL,
-                                   READ_CONTROL, 0, KernelMode, &handle);
-    if (!NT_SUCCESS(status)) {
-      DokanLogInfo(Logger, L"Failed to open device: %s, status: 0x%x",
-                   DeviceNameForLog, status);
-      __leave;
-    }
-    status = ZwQuerySecurityObject(handle, OWNER_SECURITY_INFORMATION, NULL, 0,
-                                   OwnerSize);
-    if (status != STATUS_BUFFER_TOO_SMALL) {
-      DokanLogInfo(Logger,
-                   L"Failed to query for owner length of device: %s,"
-                   L" status: 0x%x",
-                   DeviceNameForLog, status);
-      __leave;
-    }
-    result = DokanAlloc(*OwnerSize);
-    status = ZwQuerySecurityObject(handle, OWNER_SECURITY_INFORMATION, result,
-                                   *OwnerSize, OwnerSize);
-    if (!NT_SUCCESS(status)) {
-      DokanLogInfo(Logger, L"Failed to query for owner of device: %s,"
-                   L" status: 0x%x",
-                   DeviceNameForLog, status);
-      DokanFree(result);
-      result = NULL;
-      __leave;
-    }
-  } __finally {
-    if (handle != 0) {
-      ZwClose(handle);
-    }
+// Compares the immutable TokenOwner SIDs captured at UserMode FSCTL_EVENT_START
+// so a permissive VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC
+// cannot let a non-owner replace an existing mount via
+// DOKAN_EVENT_MOUNT_MANAGER on an occupied mount point. Fails closed when
+// either mount lacks a captured owner SID (for example KernelMode mounts).
+static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
+                                 __in_opt PDokanDCB NewDcb,
+                                 __in_opt PDokanDCB OldDcb) {
+  if (NewDcb == NULL || OldDcb == NULL ||
+      ReadAcquire(&NewDcb->AuthContext.HasOwnerSid) == 0 ||
+      ReadAcquire(&OldDcb->AuthContext.HasOwnerSid) == 0) {
+    DokanLogInfo(Logger, L"Missing captured owner SID for drive replacement.");
+    return FALSE;
   }
-  return result;
-}
-
-// Determines whether the given two devices have the same owner specified by
-// their security descriptors. Calling the devices "new" and "existing" is
-// useful for the logging done within this function, but otherwise irrelevant.
-// Any failure or negative result is logged.
-BOOLEAN HasSameOwner(__in PDOKAN_LOGGER Logger,
-                     __in PDEVICE_OBJECT NewDevice,
-                     __in PDEVICE_OBJECT OldDevice) {
-  BOOLEAN result = FALSE;
-  char* newOwner = NULL;
-  char* oldOwner = NULL;
-  ULONG oldOwnerSize = 0;
-  ULONG newOwnerSize = 0;
-  __try {
-    newOwner = GetDeviceOwner(Logger, L"new device", NewDevice, &newOwnerSize);
-    if (newOwner == NULL) {
-      __leave;
-    }
-    oldOwner = GetDeviceOwner(Logger, L"old device", OldDevice, &oldOwnerSize);
-    if (oldOwner == NULL) {
-      __leave;
-    }
-    if (oldOwnerSize != newOwnerSize ||
-        RtlCompareMemory(newOwner, oldOwner, oldOwnerSize) != oldOwnerSize) {
-      DokanLogInfo(Logger, L"Retrieved device owners and they do not match.");
-      __leave;
-    }
-    result = TRUE;
-  } __finally {
-    if (newOwner != NULL) {
-      DokanFree(newOwner);
-    }
-    if (oldOwner != NULL) {
-      DokanFree(oldOwner);
-    }
+  if (!RtlEqualSid((PSID)NewDcb->AuthContext.OwnerSid,
+                   (PSID)OldDcb->AuthContext.OwnerSid)) {
+    DokanLogInfo(Logger, L"Captured mount owners do not match.");
+    return FALSE;
   }
-  return result;
+  return TRUE;
 }
 
 // Unmounts the drive indicated by OldControl in order for the caller to replace
@@ -974,14 +911,13 @@ BOOLEAN HasSameOwner(__in PDOKAN_LOGGER Logger,
 BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
                              __in PDOKAN_LOGGER Logger,
                              __in PDOKAN_GLOBAL DokanGlobal,
-                             __in PDEVICE_OBJECT OldDevice,
                              __in PDokanDCB OldDcb,
                              __in PDOKAN_CONTROL NewControl) {
   DokanLogInfo(Logger,
       L"Mount point exists and"
       L" DOKAN_EVENT_REPLACE_DOKAN_DRIVE_IF_EXISTS is set: %s",
       NewControl->MountPoint);
-  if (!HasSameOwner(Logger, NewControl->DiskDeviceObject, OldDevice)) {
+  if (!HasSameMountOwner(Logger, NewControl->Dcb, OldDcb)) {
     DokanLogInfo(Logger,
                  L"Not replacing existing drive with different owner.");
     return FALSE;
@@ -1113,6 +1049,15 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_SUCCESS;
   }
 
+  DOKAN_AUTH_CONTEXT authContext;
+  status = DokanCaptureStartAuthContext(RequestContext, &authContext);
+  if (!NT_SUCCESS(status)) {
+    DokanFree(eventStart);
+    DokanFree(baseGuidString);
+    return DokanLogError(&logger, status,
+                         L"Caller is not authorized to start a mount.");
+  }
+
   switch (eventStart->DeviceType) {
     case DOKAN_DISK_FILE_SYSTEM:
       deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
@@ -1159,6 +1104,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
         driverInfo->Status = DOKAN_START_FAILED;
         RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
         RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
+        DokanReleaseAuthContext(&authContext);
         DokanFree(eventStart);
         DokanFree(baseGuidString);
         return STATUS_SUCCESS;
@@ -1218,6 +1164,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     ExReleaseResourceLite(&foundPrevEntry->Resource);
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DokanReleaseAuthContext(&authContext);
     DokanFree(eventStart);
     DokanFree(baseGuidString);
     return STATUS_SUCCESS;
@@ -1248,6 +1195,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DokanReleaseAuthContext(&authContext);
     DokanFree(eventStart);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, status, L"Failed to convert GUID to string.");
@@ -1279,12 +1227,14 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DokanReleaseAuthContext(&authContext);
     DokanFree(eventStart);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, status, L"Disk device creation failed.");
   }
 
   dcb = dokanControl.Dcb;
+  DokanCommitDcbAuthContext(dcb, &authContext);
   dcb->MountOptions = eventStart->Flags;
   dcb->DispatchDriverLogs =
       (eventStart->Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
@@ -1306,7 +1256,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // clobbering real ones.
   if (oldDevice != NULL) {
     if (MaybeUnmountOldDrive(RequestContext, &logger,
-                             RequestContext->DokanGlobal, oldDevice, oldDcb,
+                             RequestContext->DokanGlobal, oldDcb,
                              &dokanControl)) {
       driverInfo->Flags |= DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED;
     } else {
