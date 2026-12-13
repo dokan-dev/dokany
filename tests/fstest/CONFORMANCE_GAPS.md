@@ -268,7 +268,9 @@ with `STATUS_CANNOT_DELETE` and leave the file intact after unmap, opening a
 `SEC_IMAGE`-mapped file for write access (`GENERIC_WRITE`) must fail with
 `STATUS_SHARING_VIOLATION` (`ERROR_SHARING_VIOLATION`), and opening a
 data-mapped file with `DELETE` access is allowed while legacy
-`FileDispositionInformation` rejects deletion while mapped.
+`FileDispositionInformation` rejects deletion while mapped, and shrinking
+`EndOfFile` or `AllocationSize` below a section size extended by
+`CreateFileMappingW` fails with `STATUS_USER_MAPPED_FILE`.
 
 **Observed Dokan Behavior:**
 In `sys/fileinfo.c:943-953`, `DokanCompleteSetInformation` invokes
@@ -316,12 +318,26 @@ instead of failing `STATUS_SHARING_VIOLATION`, and never calls
 `FILE_DELETE_ON_CLOSE` opens against an active `ImageSectionObject` without
 calling `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)`
 (allowing a running or `SEC_IMAGE`-mapped executable to be deleted on close
-instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338).
+instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338). Similarly,
+`DokanDispatchSetInformation` (`sys/fileinfo.c:619-625, 659-665`) skips
+`MmCanFileBeTruncated` unless the target size is strictly below cached
+`fcb->AdvancedFCBHeader.AllocationSize` or `FileSize` (initialized to `4096` at
+`sys/util/fcb.c:67-68`), while `DokanCompleteSetInformation`
+(`sys/fileinfo.c:924-926, 940-996`) exits early on `IRP_PAGING_IO` and never
+updates those fields on `FileAllocationInformation` or
+`FileEndOfFileInformation`; shrinking a file extended by `CreateFileMappingW`
+therefore succeeds unless a host minifilter refreshes them via
+`FileAllInformation`, `FileStandardInformation`, or
+`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`).
 
 **Covered Tests:**
 
 - `CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail` (`memfs`, `mirror`)
 - `DataIoTest.ImageMappedFileRejectsWriteOpen` (`memfs`, `mirror`)
+- `DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile`
+  (`memfs`, `mirror`, `allow_xpass`)
+- `DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile`
+  (`memfs`, `mirror`, `allow_xpass`)
 - `DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2` (`mirror`)
 - `DeleteTest.DeleteImageMappedFileFailsCannotDelete`
   (`memfs`, `os_min_build: 17763`, `allow_xpass`; `mirror`)
