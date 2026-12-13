@@ -206,6 +206,23 @@ typedef struct _DOKAN_GLOBAL {
 
 } DOKAN_GLOBAL, *PDOKAN_GLOBAL;
 
+#define DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED ((PVOID)(ULONG_PTR)1)
+
+// Immutable caller-ownership snapshot and cached fast-path credentials
+// captured during UserMode FSCTL_EVENT_START. OwnerSid stays valid inline for
+// the lifetime of the disk DEVICE_OBJECT (read by DokanGlobalEventRelease while
+// holding a pointer reference). Process, PrimaryToken, and PrimaryTokenHandle
+// are released idempotently by DokanReleaseAuthContext once ReferenceCount hits
+// zero in DeleteDeviceDelayed.
+typedef struct _DOKAN_AUTH_CONTEXT {
+  DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
+  LONG HasOwnerSid;
+  PEPROCESS Process;
+  PACCESS_TOKEN PrimaryToken;
+  HANDLE PrimaryTokenHandle;
+  LONG64 PrimaryTokenModifiedId;
+} DOKAN_AUTH_CONTEXT, *PDOKAN_AUTH_CONTEXT;
+
 // make sure Identifier is the top of struct
 typedef struct _DokanDiskControlBlock {
 
@@ -310,6 +327,21 @@ typedef struct _DokanDiskControlBlock {
   // for possible values.
   ULONG MountOptions;
 
+  // Serializes KeepAliveFileObject transitions against IRP_MJ_CLEANUP on
+  // control handles (FsContext2 == NULL) via FO_CLEANUP_COMPLETE.
+  KSPIN_LOCK KeepAliveLock;
+
+  // Exact FILE_OBJECT on which FSCTL_ACTIVATE_KEEPALIVE succeeded, NULL before
+  // activation, or DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED once retired during
+  // cleanup. Explicit activation is required so a filter turning one open into
+  // open+close+open does not spuriously unmount the volume. Never dereferenced;
+  // compared strictly by pointer identity.
+  PFILE_OBJECT KeepAliveFileObject;
+
+  // Ownership snapshot and optional cached primary-token fast-path credentials
+  // populated from FSCTL_EVENT_START.
+  DOKAN_AUTH_CONTEXT AuthContext;
+
 } DokanDCB, *PDokanDCB;
 
 // Sentinel SessionId marking a mount visible across all sessions (global), and
@@ -403,9 +435,6 @@ typedef struct _DokanVolumeControlBlock {
   // deal each one out. In practice, they all tend to have the same first 40
   // bits on x64.
   LONG64 ValidFcbMask;
-
-  // Whether keep-alive has been activated on this volume.
-  BOOLEAN IsKeepaliveActive;
 
   PKTHREAD FcbGarbageCollectorThread;
   LIST_ENTRY FcbGarbageList;
@@ -524,29 +553,6 @@ typedef struct _DokanFileControlBlock {
   // uint32 OpenHandleCount;
   DokanResourceDebugInfo ResourceDebugInfo;
   DokanResourceDebugInfo PagingIoResourceDebugInfo;
-
-  // A keep-alive FCB is a special FCB whose last cleanup triggers automatic
-  // unmounting. This is meant to unmount the file system when the owning
-  // process abruptly terminates, replacing dokan's original ping/timeout-based
-  // mechanism. The owning process must open the special keepalive file name,
-  // then issue a FSCTL_ACTIVATE_KEEPALIVE DeviceIoControl to that file handle
-  // (which sets the IsKeepaliveActive flag), and hold the handle open until
-  // after normal unmounting. The DeviceIoControl step ensures that if a filter
-  // turns the CreateFile into a CreateFile + CloseHandle + CreateFile sequence,
-  // the hidden CloseHandle call doesn't trigger unmounting.
-
-  // TRUE if this FCB points to the keep-alive file name. This allows keepalive
-  // activation to happen on a particular CCB, which sets IsKeepaliveActive on
-  // that CCB and triggers unmount-on-cleanup behavior.
-  BOOLEAN IsKeepalive;
-
-  // If true, never dispatch requests to user mode for this handle. This is set
-  // for keepalive and notification handles that are typically held by the
-  // user mode process to which the file system sends requests. That process
-  // must avoid having automatic IRP_MJ_CLEANUPs from its termination handle
-  // sweep get dispatched back to itself, since its normal threads will all be
-  // gone at that point.
-  BOOLEAN BlockUserModeDispatch;
 
   // Info that is useful for troubleshooting oplock problems in a debugger.
   DokanOplockDebugInfo OplockDebugInfo;
@@ -752,9 +758,6 @@ typedef struct _DokanContextControlBlock {
 
   // Locking: Read only field. No locking needed.
   ULONG MountId;
-
-  // Whether keep-alive has been activated on this FCB.
-  BOOLEAN IsKeepaliveActive;
 
   // Whether this CCB has a pending IRP_MJ_CREATE with
   // FILE_OPEN_REQUIRING_OPLOCK, which has gotten past the request for the
@@ -1001,7 +1004,30 @@ DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext);
 
 BOOLEAN
 DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
-                                  __in_opt PDEVICE_OBJECT OwnerDeviceObject);
+                                  __in_opt PDokanDCB Dcb);
+
+// Validates a caller starting a mount in DokanEventStart (rejecting sandboxed
+// tokens and sub-SecurityImpersonation impersonation tokens with
+// STATUS_ACCESS_DENIED), snapshots the immutable TokenOwner SID, and caches
+// unsandboxed primary-token fast-path credentials into AuthContext.
+NTSTATUS
+DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
+                             __out PDOKAN_AUTH_CONTEXT AuthContext);
+
+// Moves ownership of a captured DOKAN_AUTH_CONTEXT onto a freshly created DCB
+// and clears Source.
+VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
+                               __inout PDOKAN_AUTH_CONTEXT Source);
+
+// Idempotently releases the process reference, primary token reference, and
+// kernel token handle stored in AuthContext (leaving inline OwnerSid intact).
+VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext);
+
+// Authorizes a caller invoking a control FSCTL routed to
+// DokanDiskUserFsRequest. Expects RequestContext->Vcb to be populated from
+// Dcb->Vcb beforehand.
+NTSTATUS
+DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanExceptionFilter(__in PIRP Irp, __in PEXCEPTION_POINTERS ExceptionPointer);
@@ -1181,9 +1207,15 @@ VOID DokanCompleteIrpRequest(__in PIRP Irp, __in NTSTATUS Status);
 // DokanNotifyReportChange* returns
 // - STATUS_OBJECT_NAME_INVALID if there appears to be an invalid name stored
 //   in the NotifyList.
-// - STATUS_INVALID_PARAMETER if the string passed in triggers an access
-//   violation.
+// - STATUS_INVALID_PARAMETER if Vcb is NULL, FileName is NULL/empty/odd-length,
+//   or the string passed in triggers an access violation.
 // - STATUS_SUCCESS otherwise.
+NTSTATUS DokanNotifyReportChangeForVcb(__in PREQUEST_CONTEXT RequestContext,
+                                       __in PDokanVCB Vcb,
+                                       __in PUNICODE_STRING FileName,
+                                       __in ULONG FilterMatch,
+                                       __in ULONG Action);
+
 NTSTATUS DokanNotifyReportChange0(__in PREQUEST_CONTEXT RequestContext,
                                   __in PDokanFCB Fcb,
                                   __in PUNICODE_STRING FileName,

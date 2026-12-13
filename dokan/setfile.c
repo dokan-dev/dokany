@@ -348,7 +348,7 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
           !DokanFilenameTableRename(&IoEvent->DokanInstance->FileNameTable,
                                     IoEvent->DokanOpenInfo->NameSlot,
                                     renamedFileName)) {
-        DbgPrint(
+        DokanDbgPrint(
             "Dokan Warning: Failed to update cached filename after "
             "rename.\n");
       }

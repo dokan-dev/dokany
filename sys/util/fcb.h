@@ -23,10 +23,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "../dokan.h"
 
-// Dokan specific behavior filename.
-extern const UNICODE_STRING g_KeepAliveFileName;
-extern const UNICODE_STRING g_NotificationFileName;
-
 // Decrements the OpenCount and RefCount on the given Fcb, which either deletes
 // it or schedules it for garbage collection if RefCount becomes 0.
 NTSTATUS

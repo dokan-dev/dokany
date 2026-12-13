@@ -150,11 +150,6 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Unsupported FileInfoClass %x", infoClass);
     }
 
-    if (fcb != NULL && fcb->BlockUserModeDispatch) {
-      status = STATUS_SUCCESS;
-      __leave;
-    }
-
     // If the request is not handled by the switch case we send it to userland.
     eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);

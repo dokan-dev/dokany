@@ -21,12 +21,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fcb.h"
 #include "str.h"
 
-const UNICODE_STRING g_KeepAliveFileName =
-    RTL_CONSTANT_STRING(DOKAN_KEEPALIVE_FILE_NAME);
-
-const UNICODE_STRING g_NotificationFileName =
-    RTL_CONSTANT_STRING(DOKAN_NOTIFICATION_FILE_NAME);
-
 // We must NOT call without VCB lock
 BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in PDokanFCB Fcb) {
@@ -76,14 +70,6 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   InterlockedIncrement(&RequestContext->Vcb->FcbAllocated);
   InterlockedAnd64(&RequestContext->Vcb->ValidFcbMask, (LONG64)Fcb);
   ++RequestContext->Vcb->VolumeMetrics.FcbAllocations;
-
-  if (RtlEqualUnicodeString(&Fcb->FileName, &g_KeepAliveFileName, FALSE)) {
-    Fcb->IsKeepalive = TRUE;
-    Fcb->BlockUserModeDispatch = TRUE;
-  }
-  if (RtlEqualUnicodeString(&Fcb->FileName, &g_NotificationFileName, FALSE)) {
-    Fcb->BlockUserModeDispatch = TRUE;
-  }
   return TRUE;
 }
 

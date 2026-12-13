@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ## [Unreleased] - 3.0.0.1000
 
 ### Added
+- Kernel / Testing - Add `FSCTL_VOLUME_LABEL` (`0x810`, `0x00092040`) returning
+  the NUL-terminated `VOLUME_LABEL` string via the pure-C11 helper
+  `DokanCoreCopyVolumeLabel` (`sys/core/volume_label.{h,c}` with
+  `tests/sys_core/volume_label_test.cpp`) and track successful queries in
+  `VOLUME_METRICS.FsctlVolumeLabelCount` (#1397).
 - Packaging / CMake - Add relocatable `DokanConfig.cmake` and
   `DokanConfigVersion.cmake` (`SameMajorVersion`, `Dokan::dokan` and optional
   `Dokan::fuse` imported targets, x64/Win32/ARM64 dispatch), package them in
@@ -31,6 +36,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Breaking / Kernel & Library - Move `FSCTL_ACTIVATE_KEEPALIVE` (`0x80F`) and
+  relocated `FSCTL_NOTIFY_PATH` (`0x813`, `0x0009204C`, moved from `0x810`) to
+  `DokanDiskUserFsRequest` on direct access-0 disk control handles (and network
+  redirector control handles), track exact `KeepAliveFileObject` pointer
+  identity with a retired sentinel on cleanup, open `KeepaliveHandle` and
+  `NotifyHandle` directly on the raw device in `DokanCreateFileSystem`, and
+  enforce unified `DokanAuthorizeDiskControlCaller` authorization against an
+  immutable `TokenOwner` snapshot captured at `FSCTL_EVENT_START` across all
+  disk control FSCTLs (with a cached unsandboxed mount-process/primary-token
+  fast path validated by `TOKEN_STATISTICS.ModifiedId`), and reject
+  `FSCTL_EVENT_START` from sandboxed or sub-`SecurityImpersonation` callers
+  with `STATUS_ACCESS_DENIED` (note: an unsandboxed non-admin process that
+  starts a mount while impersonating a different user now fails authorization
+  on subsequent non-impersonating control calls because the cached fast path
+  strictly requires the primary token to be admin or match the captured
+  `TokenOwner`) (#1397, #1401).
 - Kernel - Acquire FCB `MainResource` (shared when already held, exclusive
   otherwise) before `PagingIoResource` in `DokanAcquireForCcFlush` (reversed in
   `DokanReleaseForCcFlush`, preserving critical-region nesting), hold
@@ -112,6 +133,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Build - Decouple Cygwin and MSYS2 builds and installer components (`BuildCygwin` / `BuildMsys2`), migrate 64-bit MSYS2 (`x64/Msys2/libdokanfuse3.dll`) from deprecated `MINGW64` (`msvcrt.dll`) to `UCRT64` (`ucrtbase.dll`) while keeping `Win32/Msys2` on `MINGW32` (#1362), and make `fuse.pc` relocatable via `${pcfiledir}`.
 
 ### Removed
+- Breaking / Kernel - Remove the special magic filenames
+  `DOKAN_KEEPALIVE_FILE_NAME` and `DOKAN_NOTIFICATION_FILE_NAME`, along with
+  `g_KeepAliveFileName`, `g_NotificationFileName`, `IsDokanProcessFiles`,
+  `DokanFCB.IsKeepalive`, `DokanCCB.IsKeepaliveActive`, and
+  `DokanFCB.BlockUserModeDispatch`, so those names dispatch as regular files
+  (#1397).
 - Kernel - Remove Windows 7 dynamic `FsRtlCheckLockForOplockRequest` /
   `FsRtlAreThereWaitingFileLocks` lookups (`InitMultiVersionResources`) and
   pre-Win8 `< NTDDI_WIN8` oplock/timestamp guards now that Windows 10+ is the
@@ -122,6 +149,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Reject `FSCTL_NOTIFY_PATH` when unmounted or given empty, odd-byte,
+  or non-rooted paths, guard `DokanNotifyReportChangeForVcb` against empty/odd
+  `FileName` `USHORT` underflow, guard `DokanGetVolumeMetrics` against a NULL
+  `VCB`, and validate and `ObReferenceObject`-pin the `IRP_MJ_CREATE` access
+  token at `PASSIVE_LEVEL` (briefly detaching the entry with its cancel routine
+  cleared and re-inserting it in ascending `SerialNumber` order) in
+  `DokanGetAccessToken` (#1397, #1401).
+- Library - Route the failed post-rename cached-filename warning in
+  `dokan/setfile.c` through `DokanDbgPrint` instead of `DbgPrint`.
 - Kernel - Fix the `DokanEventWrite` cancel-routine race (`0xC9`/`0x7` under
   Driver Verifier) and reject non-write, duplicate, or MDL-less
   `FSCTL_EVENT_WRITE` requests with `STATUS_INVALID_PARAMETER` (#1403); inline

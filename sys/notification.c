@@ -473,62 +473,57 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
 // FILE_READ_ATTRIBUTES and issue privileged control FSCTLs. Rejecting
 // sandboxed tokens before both privilege and owner checks prevents sandboxed
 // processes from unmounting volumes or changing the global debug mode.
+static BOOLEAN IsSandboxedTokenHandle(__in HANDLE TokenHandle) {
+  ULONG isAppContainer = 0;
+  ULONG returnLength = 0;
+  NTSTATUS status =
+      ZwQueryInformationToken(TokenHandle, TokenIsAppContainer, &isAppContainer,
+                              sizeof(isAppContainer), &returnLength);
+  if (!NT_SUCCESS(status) || returnLength < sizeof(isAppContainer) ||
+      isAppContainer != 0) {
+    return TRUE;
+  }
+
+  union {
+    TOKEN_MANDATORY_LABEL Label;
+    UCHAR Buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+  } labelStorage;
+  RtlZeroMemory(&labelStorage, sizeof(labelStorage));
+  status =
+      ZwQueryInformationToken(TokenHandle, TokenIntegrityLevel, &labelStorage,
+                              sizeof(labelStorage), &returnLength);
+  if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL) ||
+      labelStorage.Label.Label.Sid == NULL ||
+      !RtlValidSid(labelStorage.Label.Label.Sid)) {
+    return TRUE;
+  }
+
+  PUCHAR subAuthorityCount =
+      RtlSubAuthorityCountSid(labelStorage.Label.Label.Sid);
+  if (*subAuthorityCount == 0) {
+    return TRUE;
+  }
+
+  ULONG integrityRid = *RtlSubAuthoritySid(labelStorage.Label.Label.Sid,
+                                           (ULONG)(*subAuthorityCount - 1));
+  return integrityRid < SECURITY_MANDATORY_MEDIUM_RID;
+}
+
 static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
   if (SeTokenIsRestricted(Token)) {
     return TRUE;
   }
 
-  BOOLEAN sandboxed = TRUE;
   HANDLE tokenHandle = NULL;
-  __try {
-    NTSTATUS status =
-        ObOpenObjectByPointer(Token, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
-                              *SeTokenObjectType, KernelMode, &tokenHandle);
-    if (!NT_SUCCESS(status)) {
-      __leave;
-    }
-
-    ULONG isAppContainer = 0;
-    ULONG returnLength = 0;
-    status = ZwQueryInformationToken(tokenHandle, TokenIsAppContainer,
-                                     &isAppContainer, sizeof(isAppContainer),
-                                     &returnLength);
-    if (!NT_SUCCESS(status) || returnLength < sizeof(isAppContainer) ||
-        isAppContainer != 0) {
-      __leave;
-    }
-
-    union {
-      TOKEN_MANDATORY_LABEL Label;
-      UCHAR Buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
-    } labelStorage;
-    RtlZeroMemory(&labelStorage, sizeof(labelStorage));
-    status =
-        ZwQueryInformationToken(tokenHandle, TokenIntegrityLevel, &labelStorage,
-                                sizeof(labelStorage), &returnLength);
-    if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL) ||
-        labelStorage.Label.Label.Sid == NULL ||
-        !RtlValidSid(labelStorage.Label.Label.Sid)) {
-      __leave;
-    }
-
-    PUCHAR subAuthorityCount =
-        RtlSubAuthorityCountSid(labelStorage.Label.Label.Sid);
-    if (*subAuthorityCount == 0) {
-      __leave;
-    }
-
-    ULONG integrityRid = *RtlSubAuthoritySid(labelStorage.Label.Label.Sid,
-                                             (ULONG)(*subAuthorityCount - 1));
-    if (integrityRid >= SECURITY_MANDATORY_MEDIUM_RID) {
-      sandboxed = FALSE;
-    }
-  } __finally {
-    if (tokenHandle != NULL) {
-      ZwClose(tokenHandle);
-    }
+  NTSTATUS status =
+      ObOpenObjectByPointer(Token, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
+                            *SeTokenObjectType, KernelMode, &tokenHandle);
+  if (!NT_SUCCESS(status) || tokenHandle == NULL) {
+    return TRUE;
   }
 
+  BOOLEAN sandboxed = IsSandboxedTokenHandle(tokenHandle);
+  ZwClose(tokenHandle);
   return sandboxed;
 }
 
@@ -595,8 +590,7 @@ BOOLEAN DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext) {
 }
 
 BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
-                                          __in_opt PDEVICE_OBJECT
-                                              OwnerDeviceObject) {
+                                          __in_opt PDokanDCB Dcb) {
   if (RequestContext->Irp->RequestorMode == KernelMode) {
     return TRUE;
   }
@@ -604,8 +598,6 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
   BOOLEAN authorized = FALSE;
   SECURITY_SUBJECT_CONTEXT subjectContext;
   PACCESS_TOKEN token = NULL;
-  PSECURITY_DESCRIPTOR deviceSd = NULL;
-  BOOLEAN memoryAllocated = FALSE;
   PTOKEN_USER callerUser = NULL;
 
   SeCaptureSubjectContext(&subjectContext);
@@ -616,50 +608,303 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
       __leave;
     }
 
-    if (token == NULL || OwnerDeviceObject == NULL) {
+    if (token == NULL || Dcb == NULL ||
+        ReadAcquire(&Dcb->AuthContext.HasOwnerSid) == 0) {
       __leave;
     }
 
-    // The device owner SID identifies the mount creator because:
-    // (a) disk mounts call IoCreateDeviceSecure in the mounter's thread
-    //     (init.c) and network mounts do so synchronously via IoVerifyVolume
-    //     (fscontrol.c), so Ob stamps the mounter's default owner SID (user
-    //     SID for standard users; BUILTIN\Administrators for elevated admins,
-    //     which already passed SeTokenIsAdmin above);
-    // (b) DokanSetVolumeSecurity applies DACL_SECURITY_INFORMATION only, so
-    //     caller-supplied volume SDs cannot alter the owner; and
-    // (c) sddl grants no WRITE_OWNER access to Everyone (WD).
+    // Compare against the immutable TokenOwner SID captured at UserMode
+    // FSCTL_EVENT_START rather than querying the live device SD: a permissive
+    // VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC on a disk
+    // device would otherwise allow a non-owner to replace the device owner SID.
+    // TokenOwner matches ObAssignSecurity (user SID for standard users;
+    // BUILTIN\Administrators for elevated admins, keeping filtered admin tokens
+    // rejected because they fail SeTokenIsAdmin above).
     NTSTATUS status =
-        ObGetObjectSecurity(OwnerDeviceObject, &deviceSd, &memoryAllocated);
-    if (!NT_SUCCESS(status) || deviceSd == NULL) {
-      __leave;
-    }
-
-    PSID deviceOwnerSid = NULL;
-    BOOLEAN ownerDefaulted = FALSE;
-    status = RtlGetOwnerSecurityDescriptor(deviceSd, &deviceOwnerSid,
-                                           &ownerDefaulted);
-    if (!NT_SUCCESS(status) || deviceOwnerSid == NULL) {
-      __leave;
-    }
-
-    status = SeQueryInformationToken(token, TokenUser, (PVOID *)&callerUser);
+        SeQueryInformationToken(token, TokenUser, (PVOID *)&callerUser);
     if (NT_SUCCESS(status) && callerUser != NULL &&
         callerUser->User.Sid != NULL &&
-        RtlEqualSid(callerUser->User.Sid, deviceOwnerSid)) {
+        RtlEqualSid(callerUser->User.Sid, (PSID)Dcb->AuthContext.OwnerSid)) {
       authorized = TRUE;
     }
   } __finally {
     if (callerUser != NULL) {
       ExFreePoolWithTag(callerUser, 0);
     }
-    if (deviceSd != NULL) {
-      ObReleaseObjectSecurity(deviceSd, memoryAllocated);
-    }
     SeReleaseSubjectContext(&subjectContext);
   }
 
   return authorized;
+}
+
+static __inline LONG64 LuidToInt64(__in LUID Value) {
+  return (LONG64)(((ULONG64)(ULONG)Value.HighPart << 32) |
+                  (ULONG64)Value.LowPart);
+}
+
+static __inline LONG64 ReadModifiedId(__in LONG64 const volatile *Target) {
+#if defined(_WIN64)
+  return ReadNoFence64(Target);
+#else
+  return InterlockedCompareExchange64((LONG64 volatile *)Target, 0, 0);
+#endif
+}
+
+// Ensures the cached process primary token itself satisfies the same policy as
+// DokanIsCallerAuthorizedForRelease against AuthContext->OwnerSid (ignoring
+// SeLoadDriverPrivilege, which safely falls back to the slow path).
+static BOOLEAN IsPrimaryTokenAuthorizedForOwner(
+    __in PACCESS_TOKEN PrimaryToken, __in HANDLE TokenHandle,
+    __in PDOKAN_AUTH_CONTEXT AuthContext) {
+  if (SeTokenIsAdmin(PrimaryToken)) {
+    return TRUE;
+  }
+  if (ReadAcquire(&AuthContext->HasOwnerSid) == 0) {
+    return FALSE;
+  }
+  union {
+    TOKEN_USER User;
+    UCHAR Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  } userStorage;
+  ULONG returnLength = 0;
+  NTSTATUS status = ZwQueryInformationToken(
+      TokenHandle, TokenUser, &userStorage, sizeof(userStorage), &returnLength);
+  return NT_SUCCESS(status) && returnLength >= sizeof(TOKEN_USER) &&
+         userStorage.User.User.Sid != NULL &&
+         RtlValidSid(userStorage.User.User.Sid) &&
+         RtlEqualSid(userStorage.User.User.Sid, (PSID)AuthContext->OwnerSid);
+}
+
+// Reads TokenStatistics.ModifiedId BEFORE validating sandbox and owner/admin
+// status so any concurrent in-place downgrade advances the live ModifiedId past
+// *ModifiedIdOut and forces a subsequent cache miss. Caller must have already
+// confirmed !SeTokenIsRestricted(PrimaryToken) (immutable per token object).
+static BOOLEAN ValidateAndReadPrimaryTokenModifiedId(
+    __in PACCESS_TOKEN PrimaryToken, __in HANDLE TokenHandle,
+    __in PDOKAN_AUTH_CONTEXT AuthContext, __out PLONG64 ModifiedIdOut) {
+  TOKEN_STATISTICS stats;
+  ULONG returnLength = 0;
+  NTSTATUS statStatus = ZwQueryInformationToken(
+      TokenHandle, TokenStatistics, &stats, sizeof(stats), &returnLength);
+  if (!NT_SUCCESS(statStatus) || returnLength < sizeof(stats)) {
+    return FALSE;
+  }
+  if (IsSandboxedTokenHandle(TokenHandle) ||
+      !IsPrimaryTokenAuthorizedForOwner(PrimaryToken, TokenHandle,
+                                        AuthContext)) {
+    return FALSE;
+  }
+  *ModifiedIdOut = LuidToInt64(stats.ModifiedId);
+  return TRUE;
+}
+
+NTSTATUS
+DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
+                             __out PDOKAN_AUTH_CONTEXT AuthContext) {
+  RtlZeroMemory(AuthContext, sizeof(*AuthContext));
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return STATUS_SUCCESS;
+  }
+
+  NTSTATUS status = STATUS_ACCESS_DENIED;
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  PTOKEN_OWNER tokenOwner = NULL;
+  PACCESS_TOKEN primaryToken = NULL;
+  HANDLE tokenHandle = NULL;
+
+  SeCaptureSubjectContext(&subjectContext);
+  __try {
+    if (subjectContext.ClientToken != NULL &&
+        subjectContext.ImpersonationLevel < SecurityImpersonation) {
+      status = STATUS_ACCESS_DENIED;
+      __leave;
+    }
+
+    PACCESS_TOKEN effectiveToken = SeQuerySubjectContextToken(&subjectContext);
+    if (effectiveToken == NULL || IsSandboxedCallerToken(effectiveToken)) {
+      status = STATUS_ACCESS_DENIED;
+      __leave;
+    }
+
+    NTSTATUS ownerStatus = SeQueryInformationToken(effectiveToken, TokenOwner,
+                                                   (PVOID *)&tokenOwner);
+    if (!NT_SUCCESS(ownerStatus) || tokenOwner == NULL ||
+        tokenOwner->Owner == NULL || !RtlValidSid(tokenOwner->Owner)) {
+      status =
+          NT_SUCCESS(ownerStatus) ? STATUS_INVALID_SECURITY_DESCR : ownerStatus;
+      __leave;
+    }
+
+    ULONG sidLength = RtlLengthSid(tokenOwner->Owner);
+    if (sidLength > sizeof(AuthContext->OwnerSid)) {
+      status = STATUS_INVALID_SECURITY_DESCR;
+      __leave;
+    }
+
+    RtlCopyMemory(AuthContext->OwnerSid, tokenOwner->Owner, sidLength);
+    AuthContext->HasOwnerSid = 1;
+    status = STATUS_SUCCESS;
+
+    // Cache the calling process and its primary token only when the primary
+    // token itself is unsandboxed and authorized for AuthContext->OwnerSid
+    // (preserving the fast path for elevated/SYSTEM services impersonating a
+    // user and for same-user mounts without ever widening access beyond
+    // DokanIsCallerAuthorizedForRelease).
+    PEPROCESS process = PsGetCurrentProcess();
+    primaryToken = PsReferencePrimaryToken(process);
+    if (primaryToken != NULL && !SeTokenIsRestricted(primaryToken)) {
+      NTSTATUS openStatus = ObOpenObjectByPointer(
+          primaryToken, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
+          *SeTokenObjectType, KernelMode, &tokenHandle);
+      if (NT_SUCCESS(openStatus) && tokenHandle != NULL) {
+        LONG64 modifiedId = 0;
+        if (ValidateAndReadPrimaryTokenModifiedId(primaryToken, tokenHandle,
+                                                  AuthContext, &modifiedId)) {
+          ObReferenceObject(process);
+          AuthContext->Process = process;
+          AuthContext->PrimaryToken = primaryToken;
+          AuthContext->PrimaryTokenHandle = tokenHandle;
+          AuthContext->PrimaryTokenModifiedId = modifiedId;
+          primaryToken = NULL;
+          tokenHandle = NULL;
+        }
+      }
+    }
+  } __finally {
+    if (tokenOwner != NULL) {
+      ExFreePoolWithTag(tokenOwner, 0);
+    }
+    if (tokenHandle != NULL) {
+      ZwClose(tokenHandle);
+    }
+    if (primaryToken != NULL) {
+      PsDereferencePrimaryToken(primaryToken);
+    }
+    SeReleaseSubjectContext(&subjectContext);
+  }
+
+  return status;
+}
+
+VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
+                               __inout PDOKAN_AUTH_CONTEXT Source) {
+  ASSERT(Dcb != NULL && Source != NULL);
+  ASSERT(Dcb->AuthContext.Process == NULL &&
+         Dcb->AuthContext.PrimaryToken == NULL &&
+         Dcb->AuthContext.PrimaryTokenHandle == NULL &&
+         Dcb->AuthContext.HasOwnerSid == 0);
+  if (Source->HasOwnerSid != 0) {
+    RtlCopyMemory(Dcb->AuthContext.OwnerSid, Source->OwnerSid,
+                  sizeof(Dcb->AuthContext.OwnerSid));
+    WriteRelease(&Dcb->AuthContext.HasOwnerSid, 1);
+  }
+  WritePointerNoFence((PVOID volatile *)&Dcb->AuthContext.PrimaryToken,
+                      Source->PrimaryToken);
+  WritePointerNoFence((PVOID volatile *)&Dcb->AuthContext.PrimaryTokenHandle,
+                      Source->PrimaryTokenHandle);
+  Dcb->AuthContext.PrimaryTokenModifiedId = Source->PrimaryTokenModifiedId;
+  WritePointerRelease((PVOID volatile *)&Dcb->AuthContext.Process,
+                      Source->Process);
+  RtlZeroMemory(Source, sizeof(*Source));
+}
+
+VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext) {
+  if (AuthContext == NULL) {
+    return;
+  }
+  // Keep OwnerSid and HasOwnerSid intact so DokanGlobalEventRelease callers
+  // holding only an Ob pointer reference to DiskDeviceObject never race reads.
+  PEPROCESS process = (PEPROCESS)InterlockedExchangePointer(
+      (PVOID volatile *)&AuthContext->Process, NULL);
+  HANDLE tokenHandle = (HANDLE)InterlockedExchangePointer(
+      (PVOID volatile *)&AuthContext->PrimaryTokenHandle, NULL);
+  PACCESS_TOKEN primaryToken = (PACCESS_TOKEN)InterlockedExchangePointer(
+      (PVOID volatile *)&AuthContext->PrimaryToken, NULL);
+  if (tokenHandle != NULL) {
+    ZwClose(tokenHandle);
+  }
+  if (primaryToken != NULL) {
+    PsDereferencePrimaryToken(primaryToken);
+  }
+  if (process != NULL) {
+    ObDereferenceObject(process);
+  }
+}
+
+static BOOLEAN MatchesCachedMountAuth(__in PDokanDCB Dcb) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  PEPROCESS mountProcess = (PEPROCESS)ReadPointerAcquire(
+      (PVOID const volatile *)&Dcb->AuthContext.Process);
+  if (mountProcess == NULL || PsGetCurrentProcess() != mountProcess) {
+    return FALSE;
+  }
+  BOOLEAN copyOnOpen = FALSE;
+  BOOLEAN effectiveOnly = FALSE;
+  SECURITY_IMPERSONATION_LEVEL impersonationLevel = SecurityAnonymous;
+  PACCESS_TOKEN impersonationToken = PsReferenceImpersonationToken(
+      PsGetCurrentThread(), &copyOnOpen, &effectiveOnly, &impersonationLevel);
+  if (impersonationToken != NULL) {
+    PsDereferenceImpersonationToken(impersonationToken);
+    return FALSE;
+  }
+  PACCESS_TOKEN mountPrimaryToken = (PACCESS_TOKEN)ReadPointerNoFence(
+      (PVOID const volatile *)&Dcb->AuthContext.PrimaryToken);
+  HANDLE tokenHandle = (HANDLE)ReadPointerNoFence(
+      (PVOID const volatile *)&Dcb->AuthContext.PrimaryTokenHandle);
+  if (mountPrimaryToken == NULL || tokenHandle == NULL) {
+    return FALSE;
+  }
+  PACCESS_TOKEN currentToken = PsReferencePrimaryToken(mountProcess);
+  if (currentToken == NULL) {
+    return FALSE;
+  }
+  BOOLEAN match = FALSE;
+  if (currentToken == mountPrimaryToken) {
+    TOKEN_STATISTICS stats;
+    ULONG returnLength = 0;
+    NTSTATUS status = ZwQueryInformationToken(
+        tokenHandle, TokenStatistics, &stats, sizeof(stats), &returnLength);
+    if (NT_SUCCESS(status) && returnLength >= sizeof(stats)) {
+      LONG64 currentId = LuidToInt64(stats.ModifiedId);
+      if (currentId ==
+          ReadModifiedId(&Dcb->AuthContext.PrimaryTokenModifiedId)) {
+        match = TRUE;
+      } else {
+        LONG64 refreshedId = 0;
+        if (ValidateAndReadPrimaryTokenModifiedId(
+                currentToken, tokenHandle, &Dcb->AuthContext, &refreshedId)) {
+          InterlockedExchange64(&Dcb->AuthContext.PrimaryTokenModifiedId,
+                                refreshedId);
+          match = TRUE;
+        }
+      }
+    }
+  }
+  PsDereferencePrimaryToken(currentToken);
+  return match;
+}
+
+NTSTATUS
+DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext) {
+  PDokanDCB dcb = RequestContext->Dcb;
+  if (dcb == NULL) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (DokanIsNetworkFileSystem(dcb->VolumeDeviceType) &&
+      RequestContext->Vcb == NULL) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (RequestContext->Irp->RequestorMode == KernelMode ||
+      MatchesCachedMountAuth(dcb)) {
+    return STATUS_SUCCESS;
+  }
+  if (!DokanIsCallerAuthorizedForRelease(RequestContext, dcb)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext, "Caller is not authorized for disk control FSCTL 0x%lx",
+        RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode);
+    return STATUS_ACCESS_DENIED;
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
@@ -707,25 +952,26 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_BUFFER_TOO_SMALL;
   }
 
-  // Network mounts create DiskDeviceObject unnamed (IoCreateDevice) and stamp
-  // the mounter's owner SD on VolumeDeviceObject (IoCreateDeviceSecure); disk
-  // mounts do the opposite.
+  // Pin DiskDeviceObject (holding inline immutable AuthContext.OwnerSid) and
+  // VolumeDeviceObject before releasing mountEntry->Resource.
   PDEVICE_OBJECT volumeDeviceObject =
       mountEntry->MountControl.VolumeDeviceObject;
-  PDEVICE_OBJECT ownerDeviceObject =
-      DokanIsNetworkFileSystem(mountEntry->MountControl.Type)
-          ? volumeDeviceObject
-          : mountEntry->MountControl.DiskDeviceObject;
+  PDEVICE_OBJECT diskDeviceObject = mountEntry->MountControl.DiskDeviceObject;
   if (volumeDeviceObject != NULL) {
     ObReferenceObject(volumeDeviceObject);
   }
-  if (ownerDeviceObject != NULL && ownerDeviceObject != volumeDeviceObject) {
-    ObReferenceObject(ownerDeviceObject);
+  if (diskDeviceObject != NULL && diskDeviceObject != volumeDeviceObject) {
+    ObReferenceObject(diskDeviceObject);
   }
   ExReleaseResourceLite(&mountEntry->Resource);
 
+  PDokanDCB dcb =
+      (diskDeviceObject != NULL && diskDeviceObject->DeviceExtension != NULL &&
+       GetIdentifierType(diskDeviceObject->DeviceExtension) == DCB)
+          ? (PDokanDCB)diskDeviceObject->DeviceExtension
+          : NULL;
   NTSTATUS status;
-  if (!DokanIsCallerAuthorizedForRelease(RequestContext, ownerDeviceObject)) {
+  if (!DokanIsCallerAuthorizedForRelease(RequestContext, dcb)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Caller is not authorized to release mount point %ws",
                        dokanControl.MountPoint);
@@ -744,8 +990,8 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
     status = DokanEventRelease(RequestContext, volumeDeviceObject);
   }
 
-  if (ownerDeviceObject != NULL && ownerDeviceObject != volumeDeviceObject) {
-    ObDereferenceObject(ownerDeviceObject);
+  if (diskDeviceObject != NULL && diskDeviceObject != volumeDeviceObject) {
+    ObDereferenceObject(diskDeviceObject);
   }
   if (volumeDeviceObject != NULL) {
     ObDereferenceObject(volumeDeviceObject);

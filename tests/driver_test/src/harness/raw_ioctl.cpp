@@ -338,6 +338,7 @@ bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
   metrics_out->fcb_deletions = raw.FcbDeletions;
   metrics_out->fcb_gc_cancellations = raw.FcbGarbageCollectionCancellations;
   metrics_out->large_irp_canceled = raw.LargeIRPRegistrationCanceled;
+  metrics_out->fsctl_volume_label_count = raw.FsctlVolumeLabelCount;
   return true;
 }
 

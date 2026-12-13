@@ -208,6 +208,7 @@
     <ClCompile Include="close.c" />
     <ClCompile Include="core\irp_math.c" />
     <ClCompile Include="core\path_rules.c" />
+    <ClCompile Include="core\volume_label.c" />
     <ClCompile Include="core\wire_validate.c" />
     <ClCompile Include="create.c" />
     <ClCompile Include="device.c" />
@@ -238,6 +239,7 @@
     <ClInclude Include="core\core_types.h" />
     <ClInclude Include="core\irp_math.h" />
     <ClInclude Include="core\path_rules.h" />
+    <ClInclude Include="core\volume_label.h" />
     <ClInclude Include="core\wire_validate.h" />
     <ClInclude Include="dokan.h" />
     <ClInclude Include="network.h" />

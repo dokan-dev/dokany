@@ -268,6 +268,7 @@ VOID DeleteDeviceDelayed(PDOKAN_GLOBAL dokanGlobal) {
         if (deviceEntry->DiskDeviceObject && canDeleteDiskDevice) {
           DOKAN_LOG_("Delete the disk device. ReferenceCount %lu",
                     deviceEntry->DiskDeviceObject->ReferenceCount);
+          DokanReleaseAuthContext(&dcb->AuthContext);
           IoDeleteDevice(deviceEntry->DiskDeviceObject);
           if (deviceEntry->DiskDeviceObject->Vpb) {
             DOKAN_LOG("Volume->DeviceObject set to NULL");
@@ -1118,6 +1119,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     DokanInitIrpList(&dcb->PendingIrp, /*EventEnabled=*/FALSE);
     DokanInitIrpList(&dcb->NotifyEvent, /*EventEnabled=*/TRUE);
     DokanInitIrpList(&dcb->PendingRetryIrp, /*EventEnabled=*/TRUE);
+    KeInitializeSpinLock(&dcb->KeepAliveLock);
     RtlZeroMemory(&dcb->NotifyIrpEventQueueList, sizeof(LIST_ENTRY));
     InitializeListHead(&dcb->NotifyIrpEventQueueList);
     KeInitializeQueue(&dcb->NotifyIrpEventQueue, 0);

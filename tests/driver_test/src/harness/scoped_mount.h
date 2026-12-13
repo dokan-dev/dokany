@@ -24,9 +24,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/controllable_fs.h"
 #include "harness/mount_allocator.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dokan_driver_test {
 
@@ -45,6 +47,7 @@ struct MountConfig {
   ULONG allocation_unit_size = 4096;
   ULONG sector_size = 512;
   bool single_thread = false;
+  std::vector<uint8_t> volume_security_descriptor;
 };
 
 // RAII owner for an in-process DokanCreateFileSystem mount backed by a

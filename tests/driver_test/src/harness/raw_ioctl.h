@@ -64,6 +64,7 @@ struct VolumeMetricsSnapshot {
   uint64_t fcb_deletions = 0;
   uint64_t fcb_gc_cancellations = 0;
   uint64_t large_irp_canceled = 0;
+  uint64_t fsctl_volume_label_count = 0;
 };
 
 struct RawMountInfo {

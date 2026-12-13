@@ -64,12 +64,6 @@ PVOID GetInputBuffer(_In_ PIRP Irp);
    (ULONG)(FIELD_OFFSET(MOUNTDEV_NAME, Name[0]) +           \
            (MountDevName)->NameLength) > (BufferLen))
 
-#define DOKAN_NOTIFY_PATH_INTERMEDIATE_SIZE_COMPARE(DokanNotifyPath, \
-                                                    BufferLen)       \
-  (GENERIC_SIZE_COMPARE(DokanNotifyPath, BufferLen) ||               \
-   (ULONG)(FIELD_OFFSET(DOKAN_NOTIFY_PATH_INTERMEDIATE, Buffer[0]) + \
-           (DokanNotifyPath)->Length) > (BufferLen))
-
 #define DOKAN_UNICODE_STRING_INTERMEDIATE_SIZE_COMPARE(DokanUnicodeString, \
                                                        BufferLen)          \
   (GENERIC_SIZE_COMPARE(DokanUnicodeString, BufferLen) ||                  \
@@ -111,12 +105,6 @@ PVOID GetInputBuffer(_In_ PIRP Irp);
                             DOKAN_EXIT_RETURN, STATUS_BUFFER_TOO_SMALL, 0)
 
 // Variations of Get DeviceIOControl for input buffer with a size check.
-// DOKAN_NOTIFY_PATH_INTERMEDIATE
-#define GET_IRP_NOTIFY_PATH_INTERMEDIATE_OR_RETURN(Irp, Buffer)          \
-  GET_IRP_GENERIC_BUFFER_EX(Irp, Buffer,                                 \
-                            DOKAN_NOTIFY_PATH_INTERMEDIATE_SIZE_COMPARE, \
-                            DOKAN_EXIT_RETURN, STATUS_BUFFER_TOO_SMALL, 0)
-
 // DOKAN_UNICODE_STRING_INTERMEDIATE
 #define GET_IRP_UNICODE_STRING_INTERMEDIATE_OR_RETURN(Irp, Buffer)          \
   GET_IRP_GENERIC_BUFFER_EX(Irp, Buffer,                                    \

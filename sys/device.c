@@ -607,6 +607,9 @@ IsVolumeOpen(__in PDokanVCB Vcb, __in PFILE_OBJECT FileObject) {
 }
 
 NTSTATUS DokanGetVolumeMetrics(__in PREQUEST_CONTEXT RequestContext) {
+  if (RequestContext->Vcb == NULL) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
   VOLUME_METRICS* outputBuffer;
   if (!PREPARE_OUTPUT(RequestContext->Irp, outputBuffer,
                       /*SetInformationOnFailure=*/TRUE)) {
@@ -614,6 +617,10 @@ NTSTATUS DokanGetVolumeMetrics(__in PREQUEST_CONTEXT RequestContext) {
   }
   DokanVCBLockRO(RequestContext->Vcb);
   *outputBuffer = RequestContext->Vcb->VolumeMetrics;
+  outputBuffer->FsctlVolumeLabelCount = (ULONG64)InterlockedCompareExchange64(
+      (LONG64 volatile *)&RequestContext->Vcb->VolumeMetrics
+          .FsctlVolumeLabelCount,
+      0, 0);
   DokanVCBUnlock(RequestContext->Vcb);
   return STATUS_SUCCESS;
 }
