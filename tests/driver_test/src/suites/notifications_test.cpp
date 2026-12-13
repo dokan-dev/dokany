@@ -2094,7 +2094,8 @@ bool SendDokanNotifyStep(const DokanApi &api, DOKAN_HANDLE inst,
 // never freed ahead of a late kernel write.
 bool CloseWatchAndDrain(UniqueHandle *watch_h,
                         std::unique_ptr<AsyncRequest> *req, DWORD timeout_ms,
-                        bool allow_unmount_errors, std::string *error_out) {
+                        bool allow_cancelled, bool allow_unmount_errors,
+                        std::string *error_out) {
   watch_h->reset();
   if (*req == nullptr || !(*req)->pending) {
     return true;
@@ -2120,15 +2121,17 @@ bool CloseWatchAndDrain(UniqueHandle *watch_h,
     return false;
   }
   if (status == STATUS_SUCCESS) {
-    if (raw_bytes > 0) {
-      std::vector<NotifyRecord> parsed;
-      return TryParseNotifyRecords(
-          (*req)->bytes(), static_cast<DWORD>(raw_bytes), &parsed, error_out);
+    if (raw_bytes == 0) {
+      *error_out =
+          "ReadDirectoryChangesW close returned STATUS_SUCCESS with 0 bytes";
+      return false;
     }
-    return true;
+    std::vector<NotifyRecord> parsed;
+    return TryParseNotifyRecords((*req)->bytes(), static_cast<DWORD>(raw_bytes),
+                                 &parsed, error_out);
   }
   if (status == STATUS_NOTIFY_ENUM_DIR || status == STATUS_NOTIFY_CLEANUP ||
-      status == STATUS_CANCELLED ||
+      (allow_cancelled && status == STATUS_CANCELLED) ||
       (allow_unmount_errors && IsExpectedNotifyTeardownStatus(status))) {
     return true;
   }
@@ -2161,18 +2164,19 @@ bool ValidateCompletedWatch(HANDLE watch_h, AsyncRequest *req,
         " (bytes=" + std::to_string(bytes) + ")";
     return false;
   }
-  if (bytes > 0) {
-    std::vector<NotifyRecord> parsed;
-    return TryParseNotifyRecords(req->bytes(), bytes, &parsed, error_out);
+  if (bytes == 0) {
+    *error_out = "Watch completed with STATUS_SUCCESS and 0 bytes";
+    return false;
   }
-  return true;
+  std::vector<NotifyRecord> parsed;
+  return TryParseNotifyRecords(req->bytes(), bytes, &parsed, error_out);
 }
 
 bool ValidateQuietTeardownWatch(AsyncRequest *req, std::string *error_out) {
   req->pending = false;
   const auto status = static_cast<NTSTATUS>(req->ov.Internal);
   const ULONG_PTR bytes = req->ov.InternalHigh;
-  if (!IsExpectedNotifyTeardownStatus(status) || bytes != 0) {
+  if (status != STATUS_NOTIFY_CLEANUP || bytes != 0) {
     *error_out = "Unexpected quiet-watcher teardown completion: status=" +
                  FormatNtStatus(status) + ", bytes=" + std::to_string(bytes);
     return false;
@@ -2283,6 +2287,8 @@ void WaitForSentinelNotify(HANDLE watch_h, bool subtree, DWORD filter,
 struct WatchEntrySpec {
   std::wstring rel_dir;
   bool subtree = false;
+  std::wstring sentinel_prefix;
+  bool check_sentinel = true;
 };
 
 struct RenameRaceSpec {
@@ -2294,7 +2300,7 @@ struct RenameRaceSpec {
   std::wstring extra_mut_file;
   std::vector<WatchEntrySpec> watches;
   std::wstring sentinel_subpath;
-  std::wstring sentinel_leaf;
+  std::wstring sentinel_stem;
 };
 
 struct RenameRaceState {
@@ -2380,7 +2386,11 @@ void RunWatcherPumpLoop(
 void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
   SCOPED_TRACE(spec.label);
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
-  const int target_renames = GetTestConfig().rename_iters;
+  // Round up to an odd count so the directory finishes on spec.name_b (not its
+  // initial name) for the post-race sentinel checks.
+  const int raw_target = GetTestConfig().rename_iters;
+  const int target_renames =
+      ((raw_target % 2) == 0) ? (raw_target + 1) : raw_target;
   const std::wstring sib_file = L"sib_" + std::wstring(180, L's') + L".txt";
   const std::wstring sib_dir = L"sib_dir";
   const std::wstring long_leaf = L"n_" + std::wstring(36, L'n') + L".txt";
@@ -2598,7 +2608,18 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
         << "worker " << i << " did not exit promptly";
   }
 
-  const int completed_renames = st->renames.load(std::memory_order_acquire);
+  int completed_renames = st->renames.load(std::memory_order_acquire);
+  if (st->errors.empty() && completed_renames > 0 &&
+      (completed_renames % 2) == 0) {
+    const auto res =
+        fstest::core::SetRenameInfo(rename_h->get(), nt_b, nullptr, false);
+    if (res.ok()) {
+      ++completed_renames;
+    } else {
+      st->errors.Add("final odd-parity SetRenameInfo failed: " +
+                     FormatNtStatus(res.status));
+    }
+  }
   const int obj_invalid =
       st->raw_obj_name_invalid.load(std::memory_order_relaxed);
   const int inv_param = st->raw_invalid_param.load(std::memory_order_relaxed);
@@ -2615,22 +2636,33 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
   EXPECT_TRUE(st->errors.empty())
       << "Race failures:\n  " << st->errors.Format();
   EXPECT_GE(completed_renames, 1);
+  EXPECT_EQ(completed_renames % 2, 1)
+      << "Expected race to finish on renamed directory "
+      << WideToUtf8(spec.name_b);
   EXPECT_EQ(obj_invalid, 0)
       << "DokanNotifyReportChange0 returned STATUS_OBJECT_NAME_INVALID";
   EXPECT_EQ(inv_param, 0)
       << "DokanNotifyReportChange0 returned STATUS_INVALID_PARAMETER";
 
-  const std::wstring &final_dir =
-      ((completed_renames % 2) != 0) ? spec.name_b : spec.name_a;
-  const std::wstring sentinel_full = mount.Path(
-      final_dir + spec.sentinel_subpath + L"\\" + spec.sentinel_leaf);
-  const std::wstring expected_name =
-      spec.sentinel_subpath.empty()
-          ? spec.sentinel_leaf
-          : spec.sentinel_subpath.substr(1) + L"\\" + spec.sentinel_leaf;
-  ASSERT_NO_FATAL_FAILURE(WaitForSentinelNotify(
-      watch_handles[0]->get(), watch_subtrees[0], FILE_NOTIFY_CHANGE_FILE_NAME,
-      inst, sentinel_full, expected_name, timeout_ms));
+  if ((completed_renames % 2) == 1) {
+    for (size_t i = 0; i < watch_handles.size(); ++i) {
+      if (!spec.watches[i].check_sentinel) {
+        continue;
+      }
+      SCOPED_TRACE("watcher=" + std::to_string(i) + " (" +
+                   WideToUtf8(spec.watches[i].rel_dir) +
+                   ", subtree=" + (watch_subtrees[i] ? "true" : "false") + ")");
+      const std::wstring leaf =
+          spec.sentinel_stem + L"_" + std::to_wstring(i) + L".txt";
+      const std::wstring sentinel_full =
+          mount.Path(spec.name_b + spec.sentinel_subpath + L"\\" + leaf);
+      const std::wstring expected_name = spec.watches[i].sentinel_prefix + leaf;
+      EXPECT_NO_FATAL_FAILURE(
+          WaitForSentinelNotify(watch_handles[i]->get(), watch_subtrees[i],
+                                FILE_NOTIFY_CHANGE_FILE_NAME, inst,
+                                sentinel_full, expected_name, timeout_ms));
+    }
+  }
 
   raw_notify_h2->reset();
   raw_notify_h1->reset();
@@ -2657,10 +2689,10 @@ TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
   spec.name_a = L"watch_a";
   spec.name_b = L"watch_a_" + std::wstring(180, L'b');
   spec.watches = {
-      {L"watch_a", /*subtree=*/false},
-      {L"watch_a", /*subtree=*/true},
+      {L"watch_a", /*subtree=*/false, L""},
+      {L"watch_a", /*subtree=*/true, L""},
   };
-  spec.sentinel_leaf = L"after_watch_rename.txt";
+  spec.sentinel_stem = L"after_watch_rename";
   RunDirectoryRenameNotifyRace(spec);
 }
 
@@ -2676,13 +2708,112 @@ TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
   spec.notify_subpath = L"\\sub";
   spec.extra_mut_file = L"anc_a\\sub\\leaf_" + std::wstring(36, L'l') + L".txt";
   spec.watches = {
-      {L"anc_a", /*subtree=*/true},
-      {L"anc_a\\sub", /*subtree=*/false},
-      {L"anc_a\\sub", /*subtree=*/true},
+      {L"anc_a", /*subtree=*/true, L"sub\\", /*check_sentinel=*/true},
+      // Descendant post-rename delivery is checked separately in
+      // AncestorDirectoryRenameUpdatesDescendantWatchers (GAP-17) so its xfail
+      // does not mask the concurrent race assertions above.
+      {L"anc_a\\sub", /*subtree=*/false, L"", /*check_sentinel=*/false},
+      {L"anc_a\\sub", /*subtree=*/true, L"", /*check_sentinel=*/false},
   };
   spec.sentinel_subpath = L"\\sub";
-  spec.sentinel_leaf = L"after_anc_rename.txt";
+  spec.sentinel_stem = L"after_anc_rename";
   RunDirectoryRenameNotifyRace(spec);
+}
+
+// Verifies that open flat and subtree watchers on a descendant directory still
+// receive notifications under the new path after a single rename of an ancestor
+// directory. Kept separate from AncestorDirectoryRenameRacesConcurrentNotify so
+// GAP-17 does not mask the race assertions.
+TEST(NotificationSuite, AncestorDirectoryRenameUpdatesDescendantWatchers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD xfail_wait_ms = std::min<DWORD>(timeout_ms, kXfailNotifyWaitMs);
+  auto fs = ControllableFs::Create(L"NotifyAncDesc");
+  fs->SeedDirectory(L"\\anc_a");
+  fs->SeedDirectory(L"\\anc_a\\sub");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle anc_watch = OpenWatchDir(mount.Path(L"anc_a"));
+  UniqueHandle sub_flat = OpenWatchDir(mount.Path(L"anc_a\\sub"));
+  UniqueHandle sub_tree = OpenWatchDir(mount.Path(L"anc_a\\sub"));
+  ASSERT_TRUE(anc_watch.valid() && sub_flat.valid() && sub_tree.valid())
+      << FormatWin32Error(::GetLastError());
+
+  // Arm all three watchers before the rename so their DirNotifyList entries
+  // register under the original paths.
+  AsyncRequestGuard anc_guard{anc_watch.get(),
+                              std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard flat_guard{sub_flat.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard tree_guard{sub_tree.get(),
+                               std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(anc_guard.req->valid() && flat_guard.req->valid() &&
+              tree_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(anc_guard.req.get(), anc_watch.get(), /*subtree=*/true,
+                         FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(ArmWatcher(flat_guard.req.get(), sub_flat.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(ArmWatcher(tree_guard.req.get(), sub_tree.get(), /*subtree=*/true,
+                         FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+
+  UniqueHandle rename_h(::CreateFileW(
+      mount.Path(L"anc_a").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(rename_h.valid()) << FormatWin32Error(::GetLastError());
+  const std::wstring renamed = L"anc_renamed";
+  const std::wstring nt_dst =
+      fstest::core::VerbatimToNtPath(mount.Path(renamed));
+  const auto res =
+      fstest::core::SetRenameInfo(rename_h.get(), nt_dst, nullptr, false);
+  ASSERT_TRUE(res.ok()) << "SetRenameInfo failed: "
+                        << FormatNtStatus(res.status);
+  rename_h.reset();
+
+  const std::wstring trigger = mount.Path(renamed + L"\\sub\\after_rename.txt");
+  ASSERT_NE(GetDokanApi().NotifyCreate(mount.dokan_handle(), trigger.c_str(),
+                                       /*IsDirectory=*/FALSE),
+            FALSE);
+
+  auto expect_added = [](HANDLE h, AsyncRequest *req, DWORD wait_ms,
+                         const std::wstring &expected_name, const char *label) {
+    SCOPED_TRACE(label);
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(h, req, wait_ms, &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS)) << FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    ParseNotifyRecords(req->bytes(), bytes, &records);
+    bool matched = false;
+    for (const auto &rec : records) {
+      if (rec.action == FILE_ACTION_ADDED && rec.name == expected_name) {
+        matched = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(matched) << "Missing FILE_ACTION_ADDED for "
+                         << WideToUtf8(expected_name)
+                         << "; got: " << FormatNotifyRecords(records);
+  };
+  expect_added(anc_watch.get(), anc_guard.req.get(), timeout_ms,
+               L"sub\\after_rename.txt", "ancestor subtree watcher");
+  expect_added(sub_flat.get(), flat_guard.req.get(), xfail_wait_ms,
+               L"after_rename.txt", "descendant flat watcher");
+  expect_added(sub_tree.get(), tree_guard.req.get(), xfail_wait_ms,
+               L"after_rename.txt", "descendant subtree watcher");
+
+  tree_guard.CancelAndDrain();
+  flat_guard.CancelAndDrain();
+  anc_guard.CancelAndDrain();
+  sub_tree.reset();
+  sub_flat.reset();
+  anc_watch.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 // Races tight watcher open/arm/close churn (FsRtlNotifyCleanup in
@@ -2777,11 +2908,13 @@ TEST(NotificationSuite, NotifyReportingRacesWatcherHandleClose) {
                       FormatWin32Error(::GetLastError()));
           return;
         }
-        if ((i % 2) == 0) {
+        const bool canceled = (i % 2) == 0;
+        if (canceled) {
           static_cast<void>(::CancelIoEx(h.get(), &req->ov));
         }
         std::string drain_err;
         if (!CloseWatchAndDrain(&h, &req, timeout_ms,
+                                /*allow_cancelled=*/canceled,
                                 /*allow_unmount_errors=*/false, &drain_err)) {
           errors->Add(drain_err);
           return;
@@ -2929,7 +3062,7 @@ void RunWatchChurnTeardownLoop(
       continue;
     }
     std::string drain_err;
-    if (!CloseWatchAndDrain(&h, &req, timeout_ms,
+    if (!CloseWatchAndDrain(&h, &req, timeout_ms, /*allow_cancelled=*/true,
                             /*allow_unmount_errors=*/true, &drain_err)) {
       errors->Add(drain_err);
       return;
@@ -3175,9 +3308,11 @@ int RunNotifyCloseRaceHelper(const std::vector<std::wstring> &args) {
     auto watch_cleanup = MakeScopeExit([&] {
       std::string ignored;
       static_cast<void>(CloseWatchAndDrain(&quiet_tree, &tree_req, timeout_ms,
+                                           /*allow_cancelled=*/true,
                                            /*allow_unmount_errors=*/true,
                                            &ignored));
       static_cast<void>(CloseWatchAndDrain(&quiet_flat, &flat_req, timeout_ms,
+                                           /*allow_cancelled=*/true,
                                            /*allow_unmount_errors=*/true,
                                            &ignored));
     });
@@ -3294,8 +3429,10 @@ int RunNotifyCloseRaceHelper(const std::vector<std::wstring> &args) {
     watch_cleanup.dismiss();
     std::string drain_err;
     if (!CloseWatchAndDrain(&quiet_tree, &tree_req, timeout_ms,
+                            /*allow_cancelled=*/true,
                             /*allow_unmount_errors=*/true, &drain_err) ||
         !CloseWatchAndDrain(&quiet_flat, &flat_req, timeout_ms,
+                            /*allow_cancelled=*/true,
                             /*allow_unmount_errors=*/true, &drain_err)) {
       std::fprintf(stderr, "[notify-close-race] round %d: %s\n", r,
                    drain_err.c_str());
