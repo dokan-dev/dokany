@@ -379,7 +379,7 @@ VOID DokanFilenameTableInit(PDOKAN_FILENAME_TABLE Table, BOOL CaseSensitive,
   }
   InitializeListHead(&Table->AllSlots);
   Table->CaseSensitive = CaseSensitive != FALSE;
-  Table->UpcaseFn = UpcaseFn != NULL ? UpcaseFn : DefaultUpcaseWchar;
+  Table->UpcaseFn = UpcaseFn != NULL ? UpcaseFn : &DefaultUpcaseWchar;
 }
 
 VOID DokanFilenameTableDestroy(PDOKAN_FILENAME_TABLE Table) {

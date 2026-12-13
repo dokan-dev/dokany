@@ -381,11 +381,7 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
       PDOKAN_FILENAME_SLOT preparedName = DokanFilenameTablePrepare(
           &IoEvent->DokanInstance->FileNameTable, fileName);
       if (preparedName == NULL) {
-        if (fileName[0] == L'\0') {
-          status = STATUS_OBJECT_NAME_INVALID;
-        } else {
-          status = STATUS_INSUFFICIENT_RESOURCES;
-        }
+        status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
       }
       // Publish before ZwCreateFile (matching kernel DokanGetFCB lifetime) so a
