@@ -4422,8 +4422,11 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NE(
       ::InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION),
       FALSE);
-  ASSERT_NE(::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE, nullptr,
-                                        /*bDaclDefaulted=*/FALSE),
+  ACL empty_dacl{};
+  ASSERT_NE(::InitializeAcl(&empty_dacl, sizeof(empty_dacl), ACL_REVISION),
+            FALSE);
+  ASSERT_NE(::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE,
+                                        &empty_dacl, /*bDaclDefaulted=*/FALSE),
             FALSE);
   std::vector<uint8_t> abs_bytes(sizeof(abs_sd), 0);
   std::memcpy(abs_bytes.data(), &abs_sd, sizeof(abs_sd));
