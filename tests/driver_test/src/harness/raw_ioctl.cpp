@@ -78,6 +78,85 @@ struct AsyncIoctlState {
   std::vector<uint8_t> out_copy;
 };
 
+using FnNtControlFile = fstest::core::NtdllApi::FnNtFsControlFile;
+
+FnNtControlFile ResolveNtDeviceIoControlFile() noexcept {
+  static const FnNtControlFile cached = []() noexcept -> FnNtControlFile {
+    HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+      return nullptr;
+    }
+    const FARPROC proc = ::GetProcAddress(ntdll, "NtDeviceIoControlFile");
+    if (proc == nullptr) {
+      return nullptr;
+    }
+    FnNtControlFile fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(FARPROC));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    return fn;
+  }();
+  return cached;
+}
+
+FsctlOutcome SendNtControlBounded(FnNtControlFile fn, const char *kind,
+                                  HANDLE handle, ULONG control_code,
+                                  const void *in_buffer, ULONG in_size,
+                                  void *out_buffer, ULONG out_size,
+                                  DWORD timeout_ms) {
+  FsctlOutcome outcome;
+  if (fn == nullptr) {
+    outcome.status = STATUS_PROCEDURE_NOT_FOUND;
+    return outcome;
+  }
+  auto state = std::make_unique<AsyncFsctlState>();
+  state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  if (!state->event.valid()) {
+    outcome.status = STATUS_INSUFFICIENT_RESOURCES;
+    return outcome;
+  }
+  void *in_ptr = nullptr;
+  if (in_buffer != nullptr && in_size > 0) {
+    state->in_copy.resize(in_size);
+    std::memcpy(state->in_copy.data(), in_buffer, in_size);
+    in_ptr = state->in_copy.data();
+  }
+  void *out_ptr = nullptr;
+  if (out_buffer != nullptr && out_size > 0) {
+    state->out_copy.resize(out_size, 0);
+    out_ptr = state->out_copy.data();
+  }
+  const NTSTATUS st =
+      fn(handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
+         control_code, in_ptr, in_size, out_ptr, out_size);
+  if (st == STATUS_PENDING) {
+    const DWORD wait_rc = ::WaitForSingleObject(state->event.get(), timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+      if (!CancelSingleAndDrain(handle,
+                                reinterpret_cast<LPOVERLAPPED>(&state->iosb),
+                                state->event.get())) {
+        std::fprintf(stderr,
+                     "[raw_ioctl] %s 0x%08lX did not drain within %lu ms; "
+                     "abandoning async state to avoid late-completion UAF.\n",
+                     kind, control_code, kCancelDrainTimeoutMs);
+        static_cast<void>(state.release());
+      }
+      outcome.timed_out = true;
+      outcome.status = STATUS_IO_TIMEOUT;
+      return outcome;
+    }
+    outcome.status = state->iosb.status;
+    outcome.information = state->iosb.information;
+  } else {
+    outcome.status = st;
+    outcome.information = state->iosb.information;
+  }
+  if (out_ptr != nullptr) {
+    std::memcpy(out_buffer, out_ptr, out_size);
+  }
+  return outcome;
+}
+
 }  // namespace
 
 fstest::core::Win32Result<fstest::core::UniqueHandle> OpenGlobalControlDevice(
@@ -128,59 +207,18 @@ FsctlOutcome SendFsctlBounded(HANDLE handle, ULONG fsctl_code,
                               const void *in_buffer, ULONG in_size,
                               void *out_buffer, ULONG out_size,
                               DWORD timeout_ms) {
-  FsctlOutcome outcome;
-  const auto &ntdll = fstest::core::Ntdll();
-  if (ntdll.NtFsControlFile == nullptr) {
-    outcome.status = STATUS_PROCEDURE_NOT_FOUND;
-    return outcome;
-  }
-  auto state = std::make_unique<AsyncFsctlState>();
-  state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                                    /*bInitialState=*/FALSE, nullptr));
-  if (!state->event.valid()) {
-    outcome.status = STATUS_INSUFFICIENT_RESOURCES;
-    return outcome;
-  }
-  void *in_ptr = nullptr;
-  if (in_buffer != nullptr && in_size > 0) {
-    state->in_copy.resize(in_size);
-    std::memcpy(state->in_copy.data(), in_buffer, in_size);
-    in_ptr = state->in_copy.data();
-  }
-  void *out_ptr = nullptr;
-  if (out_buffer != nullptr && out_size > 0) {
-    state->out_copy.resize(out_size, 0);
-    out_ptr = state->out_copy.data();
-  }
-  const NTSTATUS st = ntdll.NtFsControlFile(
-      handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
-      fsctl_code, in_ptr, in_size, out_ptr, out_size);
-  if (st == STATUS_PENDING) {
-    const DWORD wait_rc = ::WaitForSingleObject(state->event.get(), timeout_ms);
-    if (wait_rc != WAIT_OBJECT_0) {
-      if (!CancelSingleAndDrain(handle,
-                                reinterpret_cast<LPOVERLAPPED>(&state->iosb),
-                                state->event.get())) {
-        std::fprintf(stderr,
-                     "[raw_ioctl] FSCTL 0x%08lX did not drain within %lu ms; "
-                     "abandoning async state to avoid late-completion UAF.\n",
-                     fsctl_code, kCancelDrainTimeoutMs);
-        static_cast<void>(state.release());
-      }
-      outcome.timed_out = true;
-      outcome.status = STATUS_IO_TIMEOUT;
-      return outcome;
-    }
-    outcome.status = state->iosb.status;
-    outcome.information = state->iosb.information;
-  } else {
-    outcome.status = st;
-    outcome.information = state->iosb.information;
-  }
-  if (out_ptr != nullptr) {
-    std::memcpy(out_buffer, out_ptr, out_size);
-  }
-  return outcome;
+  return SendNtControlBounded(fstest::core::Ntdll().NtFsControlFile, "FSCTL",
+                              handle, fsctl_code, in_buffer, in_size,
+                              out_buffer, out_size, timeout_ms);
+}
+
+FsctlOutcome SendNtDeviceIoctlBounded(HANDLE handle, ULONG ioctl_code,
+                                      const void *in_buffer, ULONG in_size,
+                                      void *out_buffer, ULONG out_size,
+                                      DWORD timeout_ms) {
+  return SendNtControlBounded(ResolveNtDeviceIoControlFile(), "IOCTL", handle,
+                              ioctl_code, in_buffer, in_size, out_buffer,
+                              out_size, timeout_ms);
 }
 
 IoctlOutcome SendIoctlBounded(HANDLE handle, ULONG ioctl_code,

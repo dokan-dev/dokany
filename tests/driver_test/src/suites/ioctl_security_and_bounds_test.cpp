@@ -38,6 +38,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
+#include <sddl.h>
 #include <winioctl.h>
 
 #include <gtest/gtest.h>
@@ -49,6 +50,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -62,18 +64,122 @@ namespace {
 using fstest::core::kShareAll;
 constexpr DWORD kBlockSize = 4096u;
 constexpr DWORD kMountDevControlType = 0x0000004Du;
+constexpr DWORD kIoctlMountDevQueryUniqueId =
+    CTL_CODE(kMountDevControlType, 0, METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlMountDevQueryDeviceName =
     CTL_CODE(kMountDevControlType, 2, METHOD_BUFFERED, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlMountDevQuerySuggestedLinkName =
+    CTL_CODE(kMountDevControlType, 3, METHOD_BUFFERED, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlMountDevLinkCreated =
+    CTL_CODE(kMountDevControlType, 4, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlMountDevLinkDeleted =
+    CTL_CODE(kMountDevControlType, 5, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlRedirQueryPath = CTL_CODE(
+    FILE_DEVICE_NETWORK_FILE_SYSTEM, 99, METHOD_NEITHER, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlRedirQueryPathEx = CTL_CODE(
+    FILE_DEVICE_NETWORK_FILE_SYSTEM, 100, METHOD_NEITHER, FILE_ANY_ACCESS);
 
 constexpr UCHAR kIrpMjCreate = 0x00;
 constexpr UCHAR kIrpMjClose = 0x02;
 constexpr UCHAR kIrpMjRead = 0x03;
 constexpr UCHAR kIrpMjWrite = 0x04;
+constexpr UCHAR kIrpMjQueryInformation = 0x05;
+constexpr UCHAR kIrpMjQueryVolumeInformation = 0x0A;
+constexpr UCHAR kIrpMjDirectoryControl = 0x0C;
+constexpr UCHAR kIrpMjQuerySecurity = 0x14;
 constexpr ULONG kFileOpened = 1;
 constexpr DWORD kLargeWriteSize = 64u * 1024u;
 static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
 constexpr uint8_t kLargeWriteFill = 0x5Au;
 constexpr size_t kMaxVolumeLabelBytes = 64;
+constexpr uint8_t kPoisonByte = 0xCCu;
+constexpr uint64_t kPoisonWord = 0xCCCCCCCCCCCCCCCCULL;
+
+struct MountDevUniqueId {
+  USHORT unique_id_length;
+  UCHAR unique_id[1];
+};
+static_assert(offsetof(MountDevUniqueId, unique_id) == 2);
+
+struct MountDevName {
+  USHORT name_length;
+  WCHAR name[1];
+};
+static_assert(offsetof(MountDevName, name) == 2);
+
+struct MountDevSuggestedLinkName {
+  BOOLEAN use_only_if_no_other_links;
+  USHORT name_length;
+  WCHAR name[1];
+};
+static_assert(offsetof(MountDevSuggestedLinkName, name_length) == 2);
+static_assert(offsetof(MountDevSuggestedLinkName, name) == 4);
+
+std::vector<uint8_t> BuildMountDevNamePayload(std::wstring_view name) {
+  const size_t byte_len = name.size() * sizeof(wchar_t);
+  const size_t total =
+      (std::max)(sizeof(MountDevName), offsetof(MountDevName, name) + byte_len);
+  std::vector<uint8_t> buf(total, 0u);
+  auto *hdr = reinterpret_cast<MountDevName *>(buf.data());
+  hdr->name_length = static_cast<USHORT>(byte_len);
+  if (byte_len > 0) {
+    std::memcpy(hdr->name, name.data(), byte_len);
+  }
+  return buf;
+}
+
+std::wstring DriveVolumeNtPath(const ScopedMount &mount) {
+  return L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
+}
+
+std::wstring MakeUniqueUncName(const wchar_t *tag) {
+  static std::atomic<uint64_t> counter{0};
+  const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  return std::wstring(L"\\dokan_dt_") + tag + L"_" +
+         std::to_wstring(::GetCurrentProcessId()) + L"_" +
+         std::to_wstring(seq) + L"\\share";
+}
+
+bool AllBytesEqual(const uint8_t *buf, size_t start, size_t end,
+                   uint8_t expected) noexcept {
+  for (size_t i = start; i < end; ++i) {
+    if (buf[i] != expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::wstring ExtractFixedWideStr(const wchar_t *buf, size_t max_chars) {
+  size_t len = 0;
+  while (len < max_chars && buf[len] != L'\0') {
+    ++len;
+  }
+  return std::wstring(buf, len);
+}
+
+void CleanupUnexpectedStartMount(const std::wstring &mount_point,
+                                 const EVENT_DRIVER_INFO &driver_info,
+                                 DWORD timeout_ms) {
+  const std::wstring dev_name = ExtractFixedWideStr(
+      driver_info.DeviceName, std::size(driver_info.DeviceName));
+  if (!dev_name.empty()) {
+    auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (disk.ok()) {
+      static_cast<void>(SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
+                                         nullptr, 0, nullptr, 0, timeout_ms));
+    }
+  }
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  if (global.ok() && !mount_point.empty()) {
+    static_cast<void>(
+        ReleaseMountByNameRaw(global.value->get(), mount_point, timeout_ms));
+  }
+}
 
 struct FsLabelInfo {
   ULONG volume_label_length;
@@ -448,9 +554,10 @@ void RunImpersonatedCheck(
 void RunSetDebugModeImpersonatedExpectDenied(const char *label,
                                              HANDLE primary_or_imp_token,
                                              bool is_primary,
+                                             bool self_open_allowed,
                                              DWORD timeout_ms) {
   std::shared_ptr<fstest::core::UniqueHandle> preopen_global;
-  if (!is_primary) {
+  if (!is_primary || !self_open_allowed) {
     auto g = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
     ASSERT_TRUE(g.ok()) << fstest::core::FormatWin32Error(g.error);
     preopen_global =
@@ -479,18 +586,19 @@ void RunHelperWithTokenExpectDenied(const char *label, HANDLE token,
 }
 
 void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
-                                 bool is_primary,
+                                 bool is_primary, bool self_open_allowed,
                                  const std::wstring &mount_point,
                                  const std::wstring &disk_nt_path,
                                  DWORD timeout_ms) {
   std::shared_ptr<fstest::core::UniqueHandle> preopen_global;
   std::shared_ptr<fstest::core::UniqueHandle> preopen_disk;
-  if (!is_primary) {
-    // Object Manager rejects CreateFileW/NtCreateFile while impersonating at
-    // SecurityIdentification before an IRP reaches the driver. Pre-open both
-    // device handles with attribute-only access so FSCTL_EVENT_RELEASE executes
-    // inside DokanGlobalEventRelease and DokanDiskUserFsRequest under the
-    // identification-level thread token.
+  if (!is_primary || !self_open_allowed) {
+    // Object Manager rejects CreateFileW/NtCreateFile for token classes whose
+    // self-open fails before an IRP reaches the driver (identification-level,
+    // Untrusted-IL, and AppContainer). Pre-open both device handles with
+    // attribute-only access so FSCTL_EVENT_RELEASE executes inside
+    // DokanGlobalEventRelease and DokanDiskUserFsRequest under the caller
+    // thread token.
     auto g = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
     ASSERT_TRUE(g.ok()) << fstest::core::FormatWin32Error(g.error);
     auto d = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -515,53 +623,102 @@ void RunImpersonatedExpectDenied(const char *label, HANDLE primary_or_imp_token,
       });
 }
 
-void RunVolumeFsctlsImpersonatedExpectDenied(const char *label,
-                                             HANDLE primary_or_imp_token,
-                                             bool is_primary,
-                                             const std::wstring &disk_nt_path,
-                                             const std::wstring &file_nt_path,
-                                             DWORD timeout_ms) {
-  std::shared_ptr<fstest::core::UniqueHandle> preopen_disk;
-  std::shared_ptr<fstest::core::UniqueHandle> preopen_file;
-  std::shared_ptr<fstest::core::UniqueHandle> preopen_notify;
-  if (!is_primary) {
-    auto d = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE,
-                          /*create_options=*/0);
-    ASSERT_TRUE(d.ok()) << fstest::core::FormatNtStatus(d.status);
-    auto f = OpenNtObject(file_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          kShareAll, FILE_NON_DIRECTORY_FILE);
-    ASSERT_TRUE(f.ok()) << fstest::core::FormatNtStatus(f.status);
-    const std::wstring notify_nt_path =
-        disk_nt_path + DOKAN_NOTIFICATION_FILE_NAME;
-    auto n = OpenNtObject(notify_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
-    ASSERT_TRUE(n.ok()) << fstest::core::FormatNtStatus(n.status);
-    preopen_disk =
-        std::make_shared<fstest::core::UniqueHandle>(std::move(*d.value));
-    preopen_file =
-        std::make_shared<fstest::core::UniqueHandle>(std::move(*f.value));
-    preopen_notify =
-        std::make_shared<fstest::core::UniqueHandle>(std::move(*n.value));
-  }
+void RunVolumeFsctlsImpersonatedExpectDenied(
+    const char *label, HANDLE primary_or_imp_token, bool is_primary,
+    bool self_open_allowed, const std::wstring &disk_nt_path,
+    const std::wstring &file_nt_path, DWORD timeout_ms) {
+  // Always pre-open handles so dispatch-time rejection remains exercised even
+  // when self-open returns STATUS_ACCESS_DENIED for primary-token classes.
+  auto d = OpenNtObject(disk_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  ASSERT_TRUE(d.ok()) << fstest::core::FormatNtStatus(d.status);
+  auto f = OpenNtObject(file_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(f.ok()) << fstest::core::FormatNtStatus(f.status);
+  const std::wstring notify_nt_path =
+      disk_nt_path + DOKAN_NOTIFICATION_FILE_NAME;
+  auto n = OpenNtObject(notify_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        kShareAll, FILE_OPEN_FOR_BACKUP_INTENT);
+  ASSERT_TRUE(n.ok()) << fstest::core::FormatNtStatus(n.status);
+  auto preopen_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*d.value));
+  auto preopen_file =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*f.value));
+  auto preopen_notify =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*n.value));
+
   RunImpersonatedCheck(
       label, primary_or_imp_token, is_primary, timeout_ms,
-      [preopen_disk, preopen_file, preopen_notify, disk_nt_path, file_nt_path,
+      [preopen_disk, preopen_file, preopen_notify, is_primary,
+       self_open_allowed, disk_nt_path, file_nt_path,
        timeout_ms](std::string *detail_out) {
-        return (preopen_disk != nullptr && preopen_file != nullptr &&
-                preopen_notify != nullptr)
-                   ? VerifyVolumeControlFsctlsDeniedOnHandles(
-                         preopen_disk->get(), preopen_file->get(),
-                         preopen_notify->get(), timeout_ms, detail_out)
-                   : VerifyVolumeControlFsctlsDeniedInCurrentContext(
-                         disk_nt_path, file_nt_path, timeout_ms, detail_out);
+        std::string combined;
+        bool ok = true;
+        if (is_primary && self_open_allowed) {
+          std::string self_detail;
+          if (!VerifyVolumeControlFsctlsDeniedInCurrentContext(
+                  disk_nt_path, file_nt_path, timeout_ms, &self_detail)) {
+            combined = "self-open: " + self_detail;
+            ok = false;
+          }
+        }
+        std::string pre_detail;
+        if (!VerifyVolumeControlFsctlsDeniedOnHandles(
+                preopen_disk->get(), preopen_file->get(), preopen_notify->get(),
+                timeout_ms, &pre_detail)) {
+          if (!combined.empty()) {
+            combined += " | ";
+          }
+          combined += "pre-opened: " + pre_detail;
+          ok = false;
+        }
+        *detail_out = std::move(combined);
+        return ok;
       });
+}
+
+void RunSandboxedTokenMatrix(
+    const std::function<void(const char *label, HANDLE token, bool is_primary,
+                             bool self_open_allowed)> &run_impersonated) {
+  std::string error;
+
+  fstest::core::UniqueHandle true_restricted;
+  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "restricted_token", true_restricted.get(), /*is_primary=*/true,
+      /*self_open_allowed=*/true));
+
+  fstest::core::UniqueHandle low_il;
+  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated("low_il_token", low_il.get(),
+                                           /*is_primary=*/true,
+                                           /*self_open_allowed=*/true));
+
+  fstest::core::UniqueHandle untrusted_il;
+  ASSERT_TRUE(CreateUntrustedIntegrityToken(&untrusted_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "untrusted_il_token", untrusted_il.get(), /*is_primary=*/true,
+      /*self_open_allowed=*/false));
+
+  fstest::core::UniqueHandle appcontainer;
+  ASSERT_TRUE(CreateAppContainerToken(&appcontainer, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "appcontainer_token", appcontainer.get(), /*is_primary=*/true,
+      /*self_open_allowed=*/false));
+
+  fstest::core::UniqueHandle ident_token;
+  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "identification_impersonation", ident_token.get(), /*is_primary=*/false,
+      /*self_open_allowed=*/false));
 }
 
 void RunUnauthorizedTokenMatrix(
     const std::function<void(const char *label, HANDLE token)> &run_helper,
-    const std::function<void(const char *label, HANDLE token, bool is_primary)>
-        &run_impersonated) {
+    const std::function<void(const char *label, HANDLE token, bool is_primary,
+                             bool self_open_allowed)> &run_impersonated) {
   std::string error;
 
   fstest::core::UniqueHandle filtered_admin;
@@ -569,25 +726,11 @@ void RunUnauthorizedTokenMatrix(
   ASSERT_NO_FATAL_FAILURE(
       run_helper("filtered_admin_token", filtered_admin.get()));
 
-  fstest::core::UniqueHandle true_restricted;
-  ASSERT_TRUE(CreateTrueRestrictedToken(&true_restricted, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(run_impersonated(
-      "restricted_token", true_restricted.get(), /*is_primary=*/true));
-
-  fstest::core::UniqueHandle low_il;
-  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
-  ASSERT_NO_FATAL_FAILURE(
-      run_impersonated("low_il_token", low_il.get(), /*is_primary=*/true));
-
-  fstest::core::UniqueHandle ident_token;
-  ASSERT_TRUE(CreateIdentificationImpersonationToken(&ident_token, &error))
-      << error;
-  ASSERT_NO_FATAL_FAILURE(run_impersonated("identification_impersonation",
-                                           ident_token.get(),
-                                           /*is_primary=*/false));
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix(run_impersonated));
 
   const TestConfig &cfg = GetTestConfig();
   if (!cfg.unprivileged_user.empty()) {
+    ::testing::Test::RecordProperty("unprivileged_user_tested", "1");
     std::wstring password;
     ScopedWstringScrub wipe{&password};
     ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
@@ -598,7 +741,13 @@ void RunUnauthorizedTokenMatrix(
                                            &user_token, &error))
         << error;
     ASSERT_NO_FATAL_FAILURE(run_impersonated(
-        "standard_local_user", user_token.get(), /*is_primary=*/true));
+        "standard_local_user", user_token.get(), /*is_primary=*/true,
+        /*self_open_allowed=*/true));
+  } else {
+    ::testing::Test::RecordProperty("unprivileged_user_tested", "0");
+    std::fprintf(stderr,
+                 "[driver_test] NOTE: --unprivileged-user not configured; "
+                 "standard_local_user token class was skipped.\n");
   }
 }
 
@@ -631,13 +780,41 @@ NTSTATUS SetVolumeLabelString(HANDLE handle, std::wstring_view label) {
                            byte_len, total_len);
 }
 
+enum class MalformedReplyTarget {
+  kCreate,
+  kRead,
+  kQueryInformation,
+  kQueryVolumeInformation,
+  kDirectoryControl,
+  kQuerySecurity,
+};
+
+UCHAR TargetToMajorFunction(MalformedReplyTarget target) noexcept {
+  switch (target) {
+    case MalformedReplyTarget::kCreate:
+      return kIrpMjCreate;
+    case MalformedReplyTarget::kRead:
+      return kIrpMjRead;
+    case MalformedReplyTarget::kQueryInformation:
+      return kIrpMjQueryInformation;
+    case MalformedReplyTarget::kQueryVolumeInformation:
+      return kIrpMjQueryVolumeInformation;
+    case MalformedReplyTarget::kDirectoryControl:
+      return kIrpMjDirectoryControl;
+    case MalformedReplyTarget::kQuerySecurity:
+      return kIrpMjQuerySecurity;
+  }
+  return kIrpMjCreate;
+}
+
 struct MalformedReplyState {
   fstest::core::UniqueHandle disk;
   fstest::core::UniqueHandle pump_ready;
   std::wstring target;
-  bool trigger_read = false;
+  MalformedReplyTarget target_kind = MalformedReplyTarget::kCreate;
   ULONG bad_buffer_length = 0;
   NTSTATUS reply_status = STATUS_SUCCESS;
+  size_t extra_trailing_bytes = 0;
   DWORD timeout_ms = 0;
   std::atomic<bool> tested{false};
   std::atomic<bool> reply_timed_out{false};
@@ -650,7 +827,7 @@ void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
   EVENT_INFORMATION reply{};
   const void *in_ptr = nullptr;
   ULONG in_size = 0;
-  const UCHAR want_mj = st->trigger_read ? kIrpMjRead : kIrpMjCreate;
+  const UCHAR want_mj = TargetToMajorFunction(st->target_kind);
   ::SetEvent(st->pump_ready.get());
   while (!st->stop.load(std::memory_order_acquire)) {
     const FsctlOutcome res = SendFsctlBounded(
@@ -671,9 +848,15 @@ void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
     if (ev->MajorFunction == want_mj) {
       reply.Status = st->reply_status;
       reply.BufferLength = st->bad_buffer_length;
+      if (want_mj == kIrpMjCreate && st->extra_trailing_bytes > 0) {
+        reply.Operation.Create.Information = kFileOpened;
+      }
+      std::vector<uint8_t> payload(
+          sizeof(EVENT_INFORMATION) + st->extra_trailing_bytes, 0u);
+      std::memcpy(payload.data(), &reply, sizeof(reply));
       const FsctlOutcome bad_res = SendFsctlBounded(
-          st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
-          static_cast<ULONG>(sizeof(reply)), nullptr, 0, st->timeout_ms);
+          st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, payload.data(),
+          static_cast<ULONG>(payload.size()), nullptr, 0, st->timeout_ms);
       st->reply_timed_out.store(bad_res.timed_out, std::memory_order_release);
       st->reply_nt.store(bad_res.status, std::memory_order_release);
       st->tested.store(true, std::memory_order_release);
@@ -685,29 +868,69 @@ void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
     reply.Status = STATUS_SUCCESS;
     if (ev->MajorFunction == kIrpMjCreate) {
       reply.Operation.Create.Information = kFileOpened;
+      if (st->target_kind == MalformedReplyTarget::kDirectoryControl) {
+        reply.Flags = DOKAN_FILE_DIRECTORY;
+      }
     }
     in_ptr = &reply;
     in_size = sizeof(reply);
   }
 }
 
+void IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
+  const auto &ntdll = fstest::core::Ntdll();
+  fstest::nt::IoStatusBlock iosb{};
+  if (kind == MalformedReplyTarget::kRead) {
+    VirtualBuffer buf(kBlockSize);
+    if (buf.ptr != nullptr) {
+      DWORD read_bytes = 0;
+      ::ReadFile(h, buf.ptr, kBlockSize, &read_bytes, nullptr);
+    }
+  } else if (kind == MalformedReplyTarget::kQueryInformation) {
+    fstest::nt::FileBasicInfo info{};
+    static_cast<void>(ntdll.NtQueryInformationFile(
+        h, &iosb, &info, static_cast<ULONG>(sizeof(info)),
+        fstest::nt::FileInfoClass::FileBasicInformation));
+  } else if (kind == MalformedReplyTarget::kQueryVolumeInformation) {
+    alignas(uint64_t) uint8_t buf[128] = {};
+    static_cast<void>(ntdll.NtQueryVolumeInformationFile(
+        h, &iosb, buf, static_cast<ULONG>(sizeof(buf)),
+        fstest::nt::FsInfoClass::FileFsVolumeInformation));
+  } else if (kind == MalformedReplyTarget::kDirectoryControl) {
+    alignas(uint64_t) uint8_t buf[512] = {};
+    static_cast<void>(ntdll.NtQueryDirectoryFile(
+        h, nullptr, nullptr, nullptr, &iosb, buf,
+        static_cast<ULONG>(sizeof(buf)),
+        fstest::nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr,
+        TRUE));
+  } else if (kind == MalformedReplyTarget::kQuerySecurity) {
+    alignas(uint64_t) uint8_t buf[512] = {};
+    ULONG needed = 0;
+    static_cast<void>(
+        ntdll.NtQuerySecurityObject(h, OWNER_SECURITY_INFORMATION, buf,
+                                    static_cast<ULONG>(sizeof(buf)), &needed));
+  }
+}
+
 void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
   const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
-  const ACCESS_MASK access =
-      (st->trigger_read ? FILE_READ_DATA : FILE_READ_ATTRIBUTES) | SYNCHRONIZE;
-  const ULONG options =
-      FILE_SYNCHRONOUS_IO_NONALERT |
-      (st->trigger_read ? FILE_NO_INTERMEDIATE_BUFFERING : 0u);
+  ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  ULONG options = FILE_SYNCHRONOUS_IO_NONALERT;
+  if (st->target_kind == MalformedReplyTarget::kRead) {
+    access = FILE_READ_DATA | SYNCHRONIZE;
+    options |= FILE_NO_INTERMEDIATE_BUFFERING;
+  } else if (st->target_kind == MalformedReplyTarget::kDirectoryControl) {
+    access = FILE_LIST_DIRECTORY | SYNCHRONIZE;
+    options |= FILE_DIRECTORY_FILE;
+  } else if (st->target_kind == MalformedReplyTarget::kQuerySecurity) {
+    access = READ_CONTROL | SYNCHRONIZE;
+  }
   while (!st->tested.load(std::memory_order_acquire) &&
          !st->stop.load(std::memory_order_acquire) &&
          ::GetTickCount64() < deadline) {
     auto h = OpenNtObject(st->target, access, kShareAll, options);
-    if (h.ok() && st->trigger_read) {
-      VirtualBuffer buf(kBlockSize);
-      if (buf.ptr != nullptr) {
-        DWORD read_bytes = 0;
-        ::ReadFile(h.value->get(), buf.ptr, kBlockSize, &read_bytes, nullptr);
-      }
+    if (h.ok() && st->target_kind != MalformedReplyTarget::kCreate) {
+      IssueMalformedReplyFollowUp(h.value->get(), st->target_kind);
     }
     if (!st->tested.load(std::memory_order_acquire)) {
       WaitBoundedMs(10);
@@ -715,9 +938,10 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
   }
 }
 
-void RunMalformedReplyCase(const char *label, bool trigger_read,
+void RunMalformedReplyCase(const char *label, MalformedReplyTarget target_kind,
                            ULONG bad_buffer_length, NTSTATUS reply_status,
-                           DWORD timeout_ms) {
+                           DWORD timeout_ms, ULONG event_flags = 0,
+                           size_t extra_trailing_bytes = 0) {
   SCOPED_TRACE(label);
   MountSlot slot;
   std::string error;
@@ -725,7 +949,7 @@ void RunMalformedReplyCase(const char *label, bool trigger_read,
   SlotAbandonGuard slot_guard(&slot);
 
   RawDriverSession session;
-  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+  ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
       << error;
   // Open with attribute-only access (matching Win32 CreateFileW(..., 0, ...) in
@@ -742,11 +966,14 @@ void RunMalformedReplyCase(const char *label, bool trigger_read,
   st->disk = std::move(*opened_disk.value);
   st->pump_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                       /*bInitialState=*/FALSE, nullptr));
-  st->target =
-      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\probe.bin";
-  st->trigger_read = trigger_read;
+  st->target = L"\\??\\" + std::wstring(1, slot.drive_letter()) +
+               ((target_kind == MalformedReplyTarget::kDirectoryControl)
+                    ? L":\\probe_dir"
+                    : L":\\probe.bin");
+  st->target_kind = target_kind;
   st->bad_buffer_length = bad_buffer_length;
   st->reply_status = reply_status;
+  st->extra_trailing_bytes = extra_trailing_bytes;
   st->timeout_ms = timeout_ms;
   ASSERT_TRUE(st->pump_ready.valid());
 
@@ -804,8 +1031,9 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
         RunHelperWithTokenExpectDenied(label, token, mount.mount_point(),
                                        disk_nt, timeout_ms);
       },
-      [&](const char *label, HANDLE token, bool is_primary) {
-        RunImpersonatedExpectDenied(label, token, is_primary,
+      [&](const char *label, HANDLE token, bool is_primary,
+          bool self_open_allowed) {
+        RunImpersonatedExpectDenied(label, token, is_primary, self_open_allowed,
                                     mount.mount_point(), disk_nt, timeout_ms);
       }));
 
@@ -857,9 +1085,10 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
       [timeout_ms](const char *label, HANDLE token) {
         RunSetDebugModeHelperWithTokenExpectDenied(label, token, timeout_ms);
       },
-      [timeout_ms](const char *label, HANDLE token, bool is_primary) {
+      [timeout_ms](const char *label, HANDLE token, bool is_primary,
+                   bool self_open_allowed) {
         RunSetDebugModeImpersonatedExpectDenied(label, token, is_primary,
-                                                timeout_ms);
+                                                self_open_allowed, timeout_ms);
       }));
 
   // Elevated administrator succeeds and restores DOKAN_DEBUG_DEFAULT (1).
@@ -1043,6 +1272,234 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+bool ValidateVolumeLabelRaceSample(
+    size_t sz, NTSTATUS st, const fstest::nt::IoStatusBlock &iosb,
+    const std::array<uint64_t, 32> &words,
+    const std::array<std::wstring, 5> &allowed_labels, std::string *err_out) {
+  constexpr size_t kHeader =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  static_assert(kHeader == 18);
+  if (sz == 256u && st != STATUS_SUCCESS) {
+    *err_out = "sz=256 expected STATUS_SUCCESS, got " +
+               fstest::core::FormatNtStatus(st);
+    return false;
+  }
+  if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
+    *err_out = "unexpected query status: " + fstest::core::FormatNtStatus(st);
+    return false;
+  }
+  if (iosb.information < kHeader || iosb.information > sz) {
+    *err_out = "iosb.information out of bounds (" +
+               std::to_string(iosb.information) +
+               " for sz=" + std::to_string(sz) + ")";
+    return false;
+  }
+  const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+  if (!AllBytesEqual(raw, iosb.information, words.size() * sizeof(uint64_t),
+                     kPoisonByte)) {
+    *err_out = "poison bytes overwritten past iosb.information";
+    return false;
+  }
+  const size_t label_bytes = iosb.information - kHeader;
+  const auto *info =
+      reinterpret_cast<const fstest::nt::FileFsVolumeInfo *>(words.data());
+  if ((info->volume_label_length % sizeof(wchar_t)) != 0) {
+    *err_out = "odd VolumeLabelLength returned: " +
+               std::to_string(info->volume_label_length);
+    return false;
+  }
+  const std::wstring_view complete_prefix(info->volume_label,
+                                          label_bytes / sizeof(wchar_t));
+  if (st == STATUS_SUCCESS) {
+    if (info->volume_label_length != label_bytes) {
+      *err_out = "STATUS_SUCCESS VolumeLabelLength mismatch";
+      return false;
+    }
+    const bool matched = std::any_of(
+        allowed_labels.begin(), allowed_labels.end(),
+        [&](const std::wstring &lbl) { return lbl == complete_prefix; });
+    if (!matched) {
+      *err_out = "STATUS_SUCCESS returned unexpected label contents";
+    }
+    return matched;
+  }
+  if (info->volume_label_length < label_bytes) {
+    *err_out = "STATUS_BUFFER_OVERFLOW VolumeLabelLength smaller than copied";
+    return false;
+  }
+  const bool prefix_matched = std::any_of(
+      allowed_labels.begin(), allowed_labels.end(),
+      [&](const std::wstring &lbl) {
+        const size_t lbl_bytes = lbl.size() * sizeof(wchar_t);
+        if (lbl_bytes <= sz - kHeader || !lbl.starts_with(complete_prefix)) {
+          return false;
+        }
+        // Accept both truncated label_bytes (current driver behavior) and full
+        // lbl_bytes (NTFS contract tracked in GAP-18) so this race test stays
+        // active before and after GAP-18 is fixed.
+        return info->volume_label_length == label_bytes ||
+               info->volume_label_length == lbl_bytes;
+      });
+  if (!prefix_matched) {
+    *err_out = "STATUS_BUFFER_OVERFLOW prefix did not match any written label";
+  }
+  return prefix_matched;
+}
+
+bool CheckSetLabelStatus(const char *case_name, NTSTATUS got, NTSTATUS expected,
+                         std::string *err_out) {
+  if (got == expected) {
+    return true;
+  }
+  *err_out = std::string(case_name) + ": expected " +
+             fstest::core::FormatNtStatus(expected) + ", got " +
+             fstest::core::FormatNtStatus(got);
+  return false;
+}
+
+void AssertVolumeLabelEquals(HANDLE dir_h, std::wstring_view expected) {
+  constexpr size_t kHeader =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  std::array<uint64_t, 32> words{};
+  words.fill(kPoisonWord);
+  fstest::nt::IoStatusBlock iosb{};
+  const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+      dir_h, &iosb, words.data(), static_cast<ULONG>(words.size() * 8u),
+      fstest::nt::FsInfoClass::FileFsVolumeInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  const size_t expected_bytes = expected.size() * sizeof(wchar_t);
+  EXPECT_EQ(iosb.information, kHeader + expected_bytes);
+  const auto *info =
+      reinterpret_cast<const fstest::nt::FileFsVolumeInfo *>(words.data());
+  EXPECT_EQ(info->volume_label_length, expected_bytes);
+  if (iosb.information >= kHeader + expected_bytes) {
+    EXPECT_EQ(std::wstring_view(info->volume_label, expected.size()), expected);
+  }
+  const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+  EXPECT_TRUE(
+      AllBytesEqual(raw, iosb.information, words.size() * 8u, kPoisonByte));
+}
+
+void AssertVolumeLabelOverflowNtfs(HANDLE dir_h, size_t buf_size,
+                                   std::wstring_view full_label,
+                                   std::wstring_view expected_prefix) {
+  SCOPED_TRACE("buf_size=" + std::to_string(buf_size));
+  constexpr size_t kHeader =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  std::array<uint64_t, 32> words{};
+  ASSERT_LE(buf_size, sizeof(words));
+  words.fill(kPoisonWord);
+  fstest::nt::IoStatusBlock iosb{};
+  const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+      dir_h, &iosb, words.data(), static_cast<ULONG>(buf_size),
+      fstest::nt::FsInfoClass::FileFsVolumeInformation);
+  EXPECT_EQ(st, STATUS_BUFFER_OVERFLOW) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(iosb.information, buf_size);
+  const auto *info =
+      reinterpret_cast<const fstest::nt::FileFsVolumeInfo *>(words.data());
+  EXPECT_EQ(info->volume_label_length, full_label.size() * sizeof(wchar_t));
+  if (iosb.information >= kHeader + expected_prefix.size() * sizeof(wchar_t)) {
+    EXPECT_EQ(std::wstring_view(info->volume_label, expected_prefix.size()),
+              expected_prefix);
+  }
+  const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+  if (iosb.information <= sizeof(words)) {
+    EXPECT_TRUE(
+        AllBytesEqual(raw, iosb.information, sizeof(words), kPoisonByte));
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite, VolumeLabelSetAndQueryRoundTrip) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LabelVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring vol_p = mount.VolumeDevicePath();
+  fstest::core::UniqueHandle vol_h(::CreateFileW(
+      vol_p.c_str(), FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  const std::wstring root_p = mount.Path(L"");
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      root_p.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(vol_h.valid() && dir_h.valid());
+
+  // Initial query exercises the Dcb->VolumeLabel == NULL userland path.
+  AssertVolumeLabelEquals(dir_h.get(), L"LabelVol");
+
+  const std::wstring max_label(kMaxVolumeLabelBytes / sizeof(wchar_t), L'M');
+  for (const std::wstring &label :
+       {std::wstring(L""), std::wstring(L"A"),
+        std::wstring(L"DOKAN_LABEL_TEST"), max_label}) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(label));
+    ASSERT_EQ(SetVolumeLabelString(vol_h.get(), label), STATUS_SUCCESS);
+    AssertVolumeLabelEquals(dir_h.get(), label);
+  }
+
+  vol_h.reset();
+  dir_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeLabelAndQueryOverflowMatchNtfsContract) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LabelVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring vol_p = mount.VolumeDevicePath();
+  fstest::core::UniqueHandle vol_h(::CreateFileW(
+      vol_p.c_str(), FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  const std::wstring root_p = mount.Path(L"");
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      root_p.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(vol_h.valid() && dir_h.valid());
+
+  // Dcb->VolumeLabel == NULL path (dokan/volume.c).
+  AssertVolumeLabelOverflowNtfs(dir_h.get(), 24u, L"LabelVol", L"Lab");
+  AssertVolumeLabelOverflowNtfs(dir_h.get(), 25u, L"LabelVol", L"Lab");
+
+  // Dcb->VolumeLabel != NULL kernel path (sys/volume.c).
+  ASSERT_EQ(SetVolumeLabelString(vol_h.get(), L"DOKAN_LABEL_TEST"),
+            STATUS_SUCCESS);
+  AssertVolumeLabelOverflowNtfs(dir_h.get(), 24u, L"DOKAN_LABEL_TEST", L"DOK");
+  AssertVolumeLabelOverflowNtfs(dir_h.get(), 25u, L"DOKAN_LABEL_TEST", L"DOK");
+
+  // Odd byte length returns STATUS_INVALID_VOLUME_LABEL per [MS-FSCC] 2.5.5.
+  const wchar_t sample[] = L"ABCD";
+  EXPECT_EQ(SetVolumeLabelRaw(vol_h.get(), 3, sample, sizeof(sample), 16),
+            STATUS_INVALID_VOLUME_LABEL);
+
+  // Embedded NUL code units are accepted in counted UTF-16LE labels on NTFS.
+  const wchar_t embedded[] = {L'A', L'\0', L'B'};
+  const std::wstring embedded_str(embedded, std::size(embedded));
+  const NTSTATUS emb_st = SetVolumeLabelString(vol_h.get(), embedded_str);
+  EXPECT_EQ(emb_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(emb_st);
+  if (emb_st == STATUS_SUCCESS) {
+    AssertVolumeLabelEquals(dir_h.get(), embedded_str);
+  }
+
+  vol_h.reset();
+  dir_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
   const auto &ntdll = fstest::core::Ntdll();
   ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
@@ -1064,6 +1521,10 @@ TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
       root_p.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   ASSERT_TRUE(vol_h->valid() && dir_h->valid());
+
+  // Verify the fresh query path while Dcb->VolumeLabel == NULL before setting
+  // the initial kernel-cached label.
+  AssertVolumeLabelEquals(dir_h->get(), L"LabelVol");
 
   // Populate Dcb->VolumeLabel once so every concurrent query exercises the
   // kernel-side Dcb->Resource guarded truncation path (sys/volume.c).
@@ -1092,39 +1553,25 @@ TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
           nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
   ASSERT_TRUE(reader_ready->valid());
   auto reader_iters = std::make_shared<std::atomic<int>>(0);
+  const std::wstring max_label(kMaxVolumeLabelBytes / sizeof(wchar_t), L'M');
+  const std::array<std::wstring, 5> allowed_labels = {
+      L"INITIAL_LABEL", L"", L"A", L"DOKAN_LABEL_TEST", max_label,
+  };
 
   ASSERT_TRUE(reader.Start([dir_h, stop, reader_ok, reader_err, reader_ready,
-                            reader_iters, &ntdll] {
-    constexpr size_t kHeader =
-        offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+                            reader_iters, allowed_labels, &ntdll] {
     constexpr size_t kSizes[] = {24u, 25u, 30u, 31u, 256u};
     std::array<uint64_t, 32> words{};
     ::SetEvent(reader_ready->get());
     while (!stop->load(std::memory_order_acquire)) {
       for (const size_t sz : kSizes) {
-        words.fill(0xCCCCCCCCCCCCCCCCULL);
+        words.fill(kPoisonWord);
         fstest::nt::IoStatusBlock iosb{};
         const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
             dir_h->get(), &iosb, words.data(), static_cast<ULONG>(sz),
             fstest::nt::FsInfoClass::FileFsVolumeInformation);
-        if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
-          *reader_err =
-              "unexpected query status: " + fstest::core::FormatNtStatus(st);
-          reader_ok->store(false, std::memory_order_release);
-          return;
-        }
-        if (iosb.information < kHeader || iosb.information > sz) {
-          *reader_err = "iosb.information out of bounds";
-          reader_ok->store(false, std::memory_order_release);
-          return;
-        }
-        const size_t label_bytes = iosb.information - kHeader;
-        const auto *info =
-            reinterpret_cast<const fstest::nt::FileFsVolumeInfo *>(
-                words.data());
-        if ((label_bytes % sizeof(wchar_t)) != 0 ||
-            info->volume_label_length != label_bytes) {
-          *reader_err = "unaligned or inconsistent Dokan VolumeLabelLength";
+        if (!ValidateVolumeLabelRaceSample(sz, st, iosb, words, allowed_labels,
+                                           reader_err.get())) {
           reader_ok->store(false, std::memory_order_release);
           return;
         }
@@ -1135,13 +1582,10 @@ TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
   ASSERT_EQ(::WaitForSingleObject(reader_ready->get(), timeout_ms),
             WAIT_OBJECT_0);
 
-  ASSERT_TRUE(writer.Start([vol_h, stop, writer_ok, writer_err] {
-    const std::wstring max_label(kMaxVolumeLabelBytes / sizeof(wchar_t), L'M');
+  ASSERT_TRUE(writer.Start([vol_h, stop, writer_ok, writer_err, max_label] {
     const std::wstring overlong(kMaxVolumeLabelBytes / sizeof(wchar_t) + 1,
                                 L'X');
     const wchar_t sample[] = L"ABCD";
-    const wchar_t embedded[] = {L'A', L'\0', L'B'};
-    const std::wstring embedded_str(embedded, std::size(embedded));
     const std::array<std::wstring, 4> valid_labels = {
         L"",
         L"A",
@@ -1151,25 +1595,21 @@ TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
     for (int i = 0; i < 200; ++i) {
       const NTSTATUS st_ok =
           SetVolumeLabelString(vol_h->get(), valid_labels[i % 4]);
-      if (st_ok != STATUS_SUCCESS) {
-        *writer_err =
-            "valid label rejected: " + fstest::core::FormatNtStatus(st_ok);
-        writer_ok->store(false, std::memory_order_release);
-        break;
-      }
-      if (SetVolumeLabelRaw(vol_h->get(), 0, nullptr, 0, 2) !=
-              STATUS_INFO_LENGTH_MISMATCH ||
-          SetVolumeLabelRaw(vol_h->get(), 0, nullptr, 0, 6) !=
-              STATUS_INFO_LENGTH_MISMATCH ||
-          SetVolumeLabelRaw(vol_h->get(), 16, sample, 4, 8) !=
-              STATUS_INVALID_PARAMETER ||
-          SetVolumeLabelRaw(vol_h->get(), 3, sample, sizeof(sample), 16) !=
-              STATUS_INVALID_PARAMETER ||
-          SetVolumeLabelString(vol_h->get(), overlong) !=
-              STATUS_INVALID_VOLUME_LABEL ||
-          SetVolumeLabelString(vol_h->get(), embedded_str) !=
-              STATUS_INVALID_VOLUME_LABEL) {
-        *writer_err = "malformed label validation returned unexpected status";
+      if (!CheckSetLabelStatus("valid_label", st_ok, STATUS_SUCCESS,
+                               writer_err.get()) ||
+          !CheckSetLabelStatus(
+              "short_len_2", SetVolumeLabelRaw(vol_h->get(), 0, nullptr, 0, 2),
+              STATUS_INFO_LENGTH_MISMATCH, writer_err.get()) ||
+          !CheckSetLabelStatus(
+              "short_len_6", SetVolumeLabelRaw(vol_h->get(), 0, nullptr, 0, 6),
+              STATUS_INFO_LENGTH_MISMATCH, writer_err.get()) ||
+          !CheckSetLabelStatus(
+              "declared_exceeds_total",
+              SetVolumeLabelRaw(vol_h->get(), 16, sample, 4, 8),
+              STATUS_INVALID_PARAMETER, writer_err.get()) ||
+          !CheckSetLabelStatus("overlong_label",
+                               SetVolumeLabelString(vol_h->get(), overlong),
+                               STATUS_INVALID_VOLUME_LABEL, writer_err.get())) {
         writer_ok->store(false, std::memory_order_release);
         break;
       }
@@ -1210,17 +1650,26 @@ TEST(IoctlSecurityAndBoundsSuite,
     ULONG in_len;
     ULONG out_len;
   };
-  const std::array<GlobalCase, 7> global_cases = {{
+  const std::array<GlobalCase, 12> global_cases = {{
       {"EVENT_START_0", FSCTL_EVENT_START, 0, 0},
       {"EVENT_START_short", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START) - 1),
        static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO))},
+      {"EVENT_START_short_out", FSCTL_EVENT_START,
+       static_cast<ULONG>(sizeof(EVENT_START)),
+       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) - 1)},
+      {"EVENT_START_long_out", FSCTL_EVENT_START,
+       static_cast<ULONG>(sizeof(EVENT_START)),
+       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) + 1)},
       {"EVENT_RELEASE_0", FSCTL_EVENT_RELEASE, 0, 0},
       {"EVENT_RELEASE_short", FSCTL_EVENT_RELEASE,
        static_cast<ULONG>(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) - 1), 0},
+      {"GET_VERSION_0", FSCTL_GET_VERSION, 0, 0},
       {"GET_VERSION_short_out", FSCTL_GET_VERSION, 0, 2},
+      {"GET_VERSION_3", FSCTL_GET_VERSION, 0, 3},
       {"SET_DEBUG_MODE_0", FSCTL_SET_DEBUG_MODE, 0, 0},
       {"SET_DEBUG_MODE_2", FSCTL_SET_DEBUG_MODE, 2, 0},
+      {"SET_DEBUG_MODE_3", FSCTL_SET_DEBUG_MODE, 3, 0},
   }};
   for (const auto &tc : global_cases) {
     SCOPED_TRACE(tc.name);
@@ -1244,12 +1693,14 @@ TEST(IoctlSecurityAndBoundsSuite,
     ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
                               /*gc_interval_ms=*/2000, timeout_ms, &error))
         << error;
-    const FsctlOutcome mp_short =
-        SendFsctlBounded(global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST,
-                         nullptr, 0, out_buf.data(), 2, timeout_ms);
-    EXPECT_FALSE(mp_short.timed_out);
-    EXPECT_EQ(mp_short.status, STATUS_BUFFER_OVERFLOW)
-        << fstest::core::FormatNtStatus(mp_short.status);
+    for (const ULONG mp_len : {ULONG{0}, ULONG{2}}) {
+      const FsctlOutcome mp_short = SendFsctlBounded(
+          global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+          mp_len > 0 ? out_buf.data() : nullptr, mp_len, timeout_ms);
+      EXPECT_FALSE(mp_short.timed_out);
+      EXPECT_EQ(mp_short.status, STATUS_BUFFER_OVERFLOW)
+          << fstest::core::FormatNtStatus(mp_short.status);
+    }
 
     auto opened_disk =
         OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
@@ -1275,20 +1726,45 @@ TEST(IoctlSecurityAndBoundsSuite,
         FSCTL_GET_ACCESS_TOKEN,
     };
     for (const ULONG code : short_in_codes) {
-      for (const ULONG len : {ULONG{0}, ULONG{1}, ULONG{4}}) {
+      for (const ULONG len :
+           {ULONG{0}, ULONG{1}, ULONG{4},
+            static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1)}) {
         const FsctlOutcome out =
             SendFsctlBounded(disk, code, len > 0 ? in_zeros.data() : nullptr,
                              len, nullptr, 0, timeout_ms);
         EXPECT_FALSE(out.timed_out);
-        EXPECT_FALSE(out.ok());
+        EXPECT_EQ(out.status, STATUS_BUFFER_TOO_SMALL)
+            << fstest::core::FormatNtStatus(out.status);
+        EXPECT_EQ(out.information, 0u);
       }
     }
 
-    const FsctlOutcome metrics_short =
-        SendFsctlBounded(disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0,
-                         out_buf.data(), 4, timeout_ms);
-    EXPECT_FALSE(metrics_short.timed_out);
-    EXPECT_FALSE(metrics_short.ok());
+    EVENT_INFORMATION token_req{};
+    token_req.SerialNumber = 0xFFFFFFFFu;
+    for (const ULONG tok_out_len :
+         {ULONG{0}, static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1),
+          static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
+          static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 1)}) {
+      SCOPED_TRACE("get_access_token_out_len=" + std::to_string(tok_out_len));
+      const FsctlOutcome tok_out = SendFsctlBounded(
+          disk, FSCTL_GET_ACCESS_TOKEN, &token_req,
+          static_cast<ULONG>(sizeof(token_req)),
+          tok_out_len > 0 ? out_buf.data() : nullptr, tok_out_len, timeout_ms);
+      EXPECT_FALSE(tok_out.timed_out);
+      EXPECT_EQ(tok_out.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(tok_out.status);
+      EXPECT_EQ(tok_out.information, 0u);
+    }
+
+    for (const ULONG metrics_len :
+         {ULONG{0}, ULONG{4}, static_cast<ULONG>(sizeof(VOLUME_METRICS) - 1)}) {
+      const FsctlOutcome metrics_short = SendFsctlBounded(
+          disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0,
+          metrics_len > 0 ? out_buf.data() : nullptr, metrics_len, timeout_ms);
+      EXPECT_FALSE(metrics_short.timed_out);
+      EXPECT_EQ(metrics_short.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(metrics_short.status);
+    }
 
     ASSERT_TRUE(session.Release(timeout_ms));
     slot_guard.Disarm();
@@ -1301,19 +1777,32 @@ TEST(IoctlSecurityAndBoundsSuite,
       static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer));
   constexpr ULONG kTail =
       static_cast<ULONG>(sizeof(EVENT_INFORMATION)) - kHeader;
+  const ULONG kWrapLen = (std::numeric_limits<ULONG>::max)() - kHeader + 1u;
   ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
-      "create_buffer_length_max", /*trigger_read=*/false,
+      "create_buffer_length_max", MalformedReplyTarget::kCreate,
       (std::numeric_limits<ULONG>::max)(), STATUS_SUCCESS, timeout_ms));
-  ASSERT_NO_FATAL_FAILURE(
-      RunMalformedReplyCase("create_buffer_length_wrap", /*trigger_read=*/false,
-                            (std::numeric_limits<ULONG>::max)() - kHeader + 1u,
-                            STATUS_SUCCESS, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
-      "create_buffer_length_past_input", /*trigger_read=*/false, kTail + 4u,
+      "create_buffer_length_wrap", MalformedReplyTarget::kCreate, kWrapLen,
       STATUS_SUCCESS, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
-      "read_buffer_overflow_fixed_reply", /*trigger_read=*/true, kBlockSize,
-      STATUS_BUFFER_OVERFLOW, timeout_ms));
+      "create_buffer_length_past_input", MalformedReplyTarget::kCreate,
+      kTail + 4u, STATUS_SUCCESS, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "read_buffer_overflow_fixed_reply", MalformedReplyTarget::kRead,
+      kBlockSize, STATUS_BUFFER_OVERFLOW, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "query_info_buffer_length_wrap", MalformedReplyTarget::kQueryInformation,
+      kWrapLen, STATUS_SUCCESS, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      RunMalformedReplyCase("query_volume_info_buffer_length_wrap",
+                            MalformedReplyTarget::kQueryVolumeInformation,
+                            kWrapLen, STATUS_SUCCESS, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "dir_control_buffer_length_wrap", MalformedReplyTarget::kDirectoryControl,
+      kWrapLen, STATUS_SUCCESS, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "query_security_buffer_length_wrap", MalformedReplyTarget::kQuerySecurity,
+      kWrapLen, STATUS_SUCCESS, timeout_ms));
 }
 
 // Known dokan3.sys authorization gap tracked as GAP-07 (#1401) in
@@ -1342,10 +1831,15 @@ TEST(IoctlSecurityAndBoundsSuite,
       [&](const char *label, HANDLE token) {
         RunVolumeFsctlsHelperWithTokenExpectDenied(label, token, disk_nt,
                                                    file_nt, timeout_ms);
+        RunVolumeFsctlsImpersonatedExpectDenied(
+            "filtered_admin_preopened", token, /*is_primary=*/true,
+            /*self_open_allowed=*/false, disk_nt, file_nt, timeout_ms);
       },
-      [&](const char *label, HANDLE token, bool is_primary) {
+      [&](const char *label, HANDLE token, bool is_primary,
+          bool self_open_allowed) {
         RunVolumeFsctlsImpersonatedExpectDenied(label, token, is_primary,
-                                                disk_nt, file_nt, timeout_ms);
+                                                self_open_allowed, disk_nt,
+                                                file_nt, timeout_ms);
       }));
 
   error.clear();
@@ -1456,6 +1950,8 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
 enum class EventWriteProbeMode {
   kDuplicateWrite,
   kNonWriteCreate,
+  kShortWriteOutput,
+  kNullWriteOutput,
 };
 
 struct DuplicateEventWriteState {
@@ -1571,12 +2067,12 @@ void HandleNonWriteEventWriteProbe(
 }
 
 void RunDuplicateEventWritePump(
-    const std::shared_ptr<DuplicateEventWriteState> &st) {
+    const std::shared_ptr<DuplicateEventWriteState> &st, HANDLE ready) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION reply{};
   const void *in_ptr = nullptr;
   ULONG in_size = 0;
-  ::SetEvent(st->pump_ready.get());
+  ::SetEvent(ready);
   while (!st->stop.load(std::memory_order_acquire)) {
     const FsctlOutcome res = SendFsctlBounded(
         st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
@@ -1611,6 +2107,31 @@ void RunDuplicateEventWritePump(
       HandleLargeWriteEvent(st, ev);
       reply.BufferLength = kLargeWriteSize;
       reply.Operation.Write.CurrentByteOffset.QuadPart = kLargeWriteSize;
+    } else if ((st->mode == EventWriteProbeMode::kShortWriteOutput ||
+                st->mode == EventWriteProbeMode::kNullWriteOutput) &&
+               ev->MajorFunction == kIrpMjWrite &&
+               ev->Operation.Write.RequestLength > 0 &&
+               !st->tested.load(std::memory_order_relaxed)) {
+      const ULONG req_len = ev->Operation.Write.RequestLength;
+      st->request_length.store(req_len, std::memory_order_release);
+      EVENT_INFORMATION req{};
+      req.SerialNumber = ev->SerialNumber;
+      std::vector<uint8_t> short_buf;
+      void *out_ptr = nullptr;
+      ULONG out_len = 0;
+      if (st->mode == EventWriteProbeMode::kShortWriteOutput && req_len > 1) {
+        out_len = req_len - 1u;
+        short_buf.resize(out_len, 0u);
+        out_ptr = short_buf.data();
+      }
+      const FsctlOutcome ew = SendFsctlBounded(
+          st->disk.get(), FSCTL_EVENT_WRITE, &req,
+          static_cast<ULONG>(sizeof(req)), out_ptr, out_len, st->timeout_ms);
+      st->dup_timed_out.store(ew.timed_out, std::memory_order_release);
+      st->dup_nt.store(ew.status, std::memory_order_release);
+      st->dup_info.store(ew.information, std::memory_order_release);
+      st->tested.store(true, std::memory_order_release);
+      reply.Status = STATUS_INSUFFICIENT_RESOURCES;
     }
     in_ptr = &reply;
     in_size = sizeof(reply);
@@ -1697,7 +2218,8 @@ TEST(IoctlSecurityAndBoundsSuite,
   RawSessionStopGuard stop_guard{
       &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
 
-  ASSERT_TRUE(pump.Start([st] { RunDuplicateEventWritePump(st); }));
+  ASSERT_TRUE(pump.Start(
+      [st] { RunDuplicateEventWritePump(st, st->pump_ready.get()); }));
   ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
             WAIT_OBJECT_0);
   ASSERT_TRUE(client.Start([st] { RunDuplicateEventWriteClient(st); }));
@@ -1778,7 +2300,8 @@ TEST(IoctlSecurityAndBoundsSuite,
   RawSessionStopGuard stop_guard{
       &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
 
-  ASSERT_TRUE(pump.Start([st] { RunDuplicateEventWritePump(st); }));
+  ASSERT_TRUE(pump.Start(
+      [st] { RunDuplicateEventWritePump(st, st->pump_ready.get()); }));
   ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
             WAIT_OBJECT_0);
   ASSERT_TRUE(client.Start([st] { RunDuplicateEventWriteClient(st); }));
@@ -1806,6 +2329,1158 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   if (stop_guard.released) {
     slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+void RunRawSessionProbe(
+    const char *label, const wchar_t *file_name, DWORD timeout_ms,
+    std::shared_ptr<std::atomic<bool>> stop,
+    std::shared_ptr<std::atomic<bool>> client_done,
+    const std::function<void(fstest::core::UniqueHandle disk, HANDLE ready)>
+        &run_pump,
+    const std::function<void(const std::wstring &target)> &run_client) {
+  SCOPED_TRACE(label);
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+
+  auto pump_ready = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(pump_ready->valid());
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\" + file_name;
+
+  auto disk_holder = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*opened_disk.value));
+  ScopedWorker pump(timeout_ms);
+  ScopedWorker client(timeout_ms);
+  RawSessionStopGuard stop_guard{&session, std::move(stop), timeout_ms};
+  ASSERT_TRUE(pump.Start([run_pump, disk_holder, pump_ready] {
+    run_pump(std::move(*disk_holder), pump_ready->get());
+  }));
+  ASSERT_EQ(::WaitForSingleObject(pump_ready->get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(client.Start([run_client, target] { run_client(target); }));
+
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!client_done->load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    WaitBoundedMs(10);
+  }
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ASSERT_TRUE(client.Join(timeout_ms));
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+void RunEventWriteProbeExpectStatus(const char *label, EventWriteProbeMode mode,
+                                    const wchar_t *file_name,
+                                    NTSTATUS expected_status,
+                                    DWORD timeout_ms) {
+  auto st = std::make_shared<DuplicateEventWriteState>();
+  st->mode = mode;
+  st->timeout_ms = timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunRawSessionProbe(
+      label, file_name, timeout_ms,
+      std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+      std::shared_ptr<std::atomic<bool>>(st, &st->client_done),
+      [st](fstest::core::UniqueHandle disk, HANDLE ready) {
+        st->disk = std::move(disk);
+        RunDuplicateEventWritePump(st, ready);
+      },
+      [st](const std::wstring &target) {
+        st->target = target;
+        RunDuplicateEventWriteClient(st);
+      }));
+  ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
+      << label << ": target IRP never observed";
+  EXPECT_FALSE(st->dup_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS got = st->dup_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(got, expected_status) << fstest::core::FormatNtStatus(got);
+  EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+}
+
+TEST(IoctlSecurityAndBoundsSuite, EventWriteRejectsShortAndNullOutputBuffers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunEventWriteProbeExpectStatus(
+      "short_output_buffer", EventWriteProbeMode::kShortWriteOutput,
+      L"short_ew.bin", STATUS_INSUFFICIENT_RESOURCES, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunEventWriteProbeExpectStatus(
+      "null_output_buffer", EventWriteProbeMode::kNullWriteOutput,
+      L"null_ew.bin", STATUS_INSUFFICIENT_RESOURCES, timeout_ms));
+}
+
+struct GetAccessTokenOnReadState {
+  std::atomic<bool> observed{false};
+  std::atomic<bool> timed_out{false};
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  std::atomic<ULONG_PTR> information{0};
+  std::atomic<bool> stop{false};
+  std::atomic<bool> client_done{false};
+};
+
+void RunGetAccessTokenOnReadPump(
+    const std::shared_ptr<GetAccessTokenOnReadState> &probe,
+    fstest::core::UniqueHandle disk, HANDLE ready, DWORD timeout_ms) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0u);
+  EVENT_INFORMATION reply{};
+  const void *in_ptr = nullptr;
+  ULONG in_size = 0;
+  ::SetEvent(ready);
+  while (!probe->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size, out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms);
+    in_ptr = nullptr;
+    in_size = 0;
+    if (!res.ok()) {
+      return;
+    }
+    if (res.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
+    if (ev->MajorFunction == kIrpMjClose) {
+      continue;
+    }
+    reply = EVENT_INFORMATION{};
+    reply.SerialNumber = ev->SerialNumber;
+    reply.Context = 1;
+    reply.Status = STATUS_SUCCESS;
+    if (ev->MajorFunction == kIrpMjCreate) {
+      reply.Operation.Create.Information = kFileOpened;
+    } else if (ev->MajorFunction == kIrpMjRead &&
+               !probe->observed.load(std::memory_order_relaxed)) {
+      EVENT_INFORMATION req{};
+      req.SerialNumber = ev->SerialNumber;
+      EVENT_INFORMATION tok_out{};
+      const FsctlOutcome tok =
+          SendFsctlBounded(disk.get(), FSCTL_GET_ACCESS_TOKEN, &req,
+                           static_cast<ULONG>(sizeof(req)), &tok_out,
+                           static_cast<ULONG>(sizeof(tok_out)), timeout_ms);
+      if (tok.ok() && tok_out.Operation.AccessToken.Handle != nullptr &&
+          tok_out.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(tok_out.Operation.AccessToken.Handle);
+      }
+      probe->timed_out.store(tok.timed_out, std::memory_order_release);
+      probe->status.store(tok.status, std::memory_order_release);
+      probe->information.store(tok.information, std::memory_order_release);
+      probe->observed.store(true, std::memory_order_release);
+      reply.Status = STATUS_END_OF_FILE;
+    }
+    in_ptr = &reply;
+    in_size = sizeof(reply);
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite, NonCreateSerialGetAccessTokenRejected) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto probe = std::make_shared<GetAccessTokenOnReadState>();
+  ASSERT_NO_FATAL_FAILURE(RunRawSessionProbe(
+      "read_serial_get_access_token", L"read_tok.bin", timeout_ms,
+      std::shared_ptr<std::atomic<bool>>(probe, &probe->stop),
+      std::shared_ptr<std::atomic<bool>>(probe, &probe->client_done),
+      [probe, timeout_ms](fstest::core::UniqueHandle disk, HANDLE ready) {
+        RunGetAccessTokenOnReadPump(probe, std::move(disk), ready, timeout_ms);
+      },
+      [probe, timeout_ms](const std::wstring &target) {
+        VirtualBuffer buf(kBlockSize);
+        const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+        while (buf.ptr != nullptr &&
+               !probe->observed.load(std::memory_order_acquire) &&
+               !probe->stop.load(std::memory_order_acquire) &&
+               ::GetTickCount64() < deadline) {
+          auto h = OpenNtObject(
+              target, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NO_INTERMEDIATE_BUFFERING);
+          if (h.ok()) {
+            DWORD read_bytes = 0;
+            static_cast<void>(::ReadFile(h.value->get(), buf.ptr, kBlockSize,
+                                         &read_bytes, nullptr));
+          }
+          if (!probe->observed.load(std::memory_order_acquire)) {
+            WaitBoundedMs(10);
+          }
+        }
+        probe->client_done.store(true, std::memory_order_release);
+      }));
+  ASSERT_TRUE(probe->observed.load(std::memory_order_acquire))
+      << "target IRP_MJ_READ never observed";
+  EXPECT_FALSE(probe->timed_out.load(std::memory_order_acquire));
+  const NTSTATUS got = probe->status.load(std::memory_order_acquire);
+  EXPECT_EQ(got, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(got);
+  EXPECT_EQ(probe->information.load(std::memory_order_acquire), 0u);
+}
+
+TEST(IoctlSecurityAndBoundsSuite, EventProcessNPullRejectsTrailingBytes) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "trailing_bytes_batching_off", MalformedReplyTarget::kCreate,
+      /*bad_buffer_length=*/0, STATUS_SUCCESS, timeout_ms, /*event_flags=*/0,
+      /*extra_trailing_bytes=*/4));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventProcessNPullRejectsTrailingBatchFragment) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
+      "trailing_fragment_batching_on", MalformedReplyTarget::kCreate,
+      /*bad_buffer_length=*/0, STATUS_SUCCESS, timeout_ms,
+      DOKAN_EVENT_ALLOW_IPC_BATCHING, /*extra_trailing_bytes=*/4));
+}
+
+TEST(IoctlSecurityAndBoundsSuite, EventStartRejectsInvalidMetadata) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  auto run_case = [&](const char *label,
+                      const std::function<void(EVENT_START *)> &mutate) {
+    SCOPED_TRACE(label);
+    auto start = std::make_unique<EVENT_START>();
+    start->UserVersion = DOKAN_DRIVER_VERSION;
+    start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+    mutate(start.get());
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome out =
+        SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start.get(),
+                         sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, sizeof(EVENT_DRIVER_INFO));
+    EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+    EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    if (info.Status == DOKAN_MOUNTED) {
+      CleanupUnexpectedStartMount(L"", info, timeout_ms);
+    }
+  };
+
+  run_case("mismatched_user_version",
+           [](EVENT_START *s) { s->UserVersion = DOKAN_DRIVER_VERSION + 1u; });
+  run_case("unterminated_mount_point", [](EVENT_START *s) {
+    std::fill_n(s->MountPoint, std::size(s->MountPoint), L'A');
+  });
+  run_case("unterminated_unc_name", [](EVENT_START *s) {
+    std::fill_n(s->UNCName, std::size(s->UNCName), L'B');
+  });
+}
+
+void RunEventStartBadSecurityDescriptorCase(
+    const char *label, const std::function<void(EVENT_START *)> &populate_sd,
+    DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  auto start = std::make_unique<EVENT_START>();
+  start->UserVersion = DOKAN_DRIVER_VERSION;
+  start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+  start->Flags = DOKAN_EVENT_CURRENT_SESSION;
+  std::wmemcpy(start->MountPoint, slot.mount_point().data(),
+               slot.mount_point().size());
+  populate_sd(start.get());
+
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out =
+      SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start.get(),
+                       sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+  ASSERT_FALSE(out.timed_out);
+  const bool mounted = out.ok() && info.Status == DOKAN_MOUNTED;
+  EXPECT_FALSE(mounted) << label << " unexpectedly mounted volume";
+  if (mounted) {
+    CleanupUnexpectedStartMount(slot.mount_point(), info, timeout_ms);
+  }
+  if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartRejectsOversizedVolumeSecurityDescriptorLength) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  PSECURITY_DESCRIPTOR sd_raw = nullptr;
+  ULONG sd_len = 0;
+  ASSERT_NE(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;BA)", SDDL_REVISION_1, &sd_raw, &sd_len),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueLocalMem<void> sd_guard(sd_raw);
+  ASSERT_LE(sd_len, static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE));
+
+  ASSERT_NO_FATAL_FAILURE(RunEventStartBadSecurityDescriptorCase(
+      "oversized_sd_length",
+      [sd_raw, sd_len](EVENT_START *s) {
+        std::memcpy(s->VolumeSecurityDescriptor, sd_raw, sd_len);
+        s->VolumeSecurityDescriptorLength =
+            VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 1u;
+      },
+      timeout_ms));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartRejectsMalformedVolumeSecurityDescriptor) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  PSECURITY_DESCRIPTOR sd_raw = nullptr;
+  ULONG sd_len = 0;
+  ASSERT_NE(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;BA)", SDDL_REVISION_1, &sd_raw, &sd_len),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueLocalMem<void> sd_guard(sd_raw);
+  ASSERT_GT(sd_len, static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE)));
+  ASSERT_LE(sd_len, static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE));
+
+  // Keep the full valid self-relative SD inside the 16 KiB kernel buffer so
+  // current sys/ never faults reading unmapped pool memory, while truncating
+  // VolumeSecurityDescriptorLength right after the header (before its DACL) so
+  // RtlValidRelativeSecurityDescriptor must reject it.
+  ASSERT_NO_FATAL_FAILURE(RunEventStartBadSecurityDescriptorCase(
+      "truncated_sd_length",
+      [sd_raw, sd_len](EVENT_START *s) {
+        std::memcpy(s->VolumeSecurityDescriptor, sd_raw, sd_len);
+        s->VolumeSecurityDescriptorLength =
+            static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+      },
+      timeout_ms));
+}
+
+void AssertShortFixedIoctl(HANDLE disk, ULONG code, ULONG full_size,
+                           DWORD timeout_ms) {
+  std::vector<uint8_t> buf(full_size > 1 ? full_size - 1u : 1u, 0u);
+  const ULONG short_len = full_size > 0 ? full_size - 1u : 0u;
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      disk, code, nullptr, 0, short_len > 0 ? buf.data() : nullptr, short_len,
+      timeout_ms);
+  EXPECT_FALSE(out.timed_out);
+  EXPECT_EQ(out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(out.status);
+}
+
+void AssertMountDevVarQuery(HANDLE disk, ULONG code, size_t header_size,
+                            size_t len_offset, std::wstring_view expected_wide,
+                            DWORD timeout_ms) {
+  const size_t expected_bytes = expected_wide.size() * sizeof(wchar_t);
+  std::vector<uint8_t> buf(header_size + expected_bytes + 64u, 0u);
+  AssertShortFixedIoctl(disk, code, static_cast<ULONG>(header_size),
+                        timeout_ms);
+  const FsctlOutcome hdr_only =
+      SendNtDeviceIoctlBounded(disk, code, nullptr, 0, buf.data(),
+                               static_cast<ULONG>(header_size), timeout_ms);
+  EXPECT_FALSE(hdr_only.timed_out);
+  EXPECT_EQ(hdr_only.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(hdr_only.status);
+  EXPECT_EQ(hdr_only.information, header_size);
+  USHORT reported_len = 0;
+  std::memcpy(&reported_len, buf.data() + len_offset, sizeof(reported_len));
+  EXPECT_EQ(reported_len, static_cast<USHORT>(expected_bytes));
+
+  std::fill(buf.begin(), buf.end(), 0u);
+  const FsctlOutcome full =
+      SendNtDeviceIoctlBounded(disk, code, nullptr, 0, buf.data(),
+                               static_cast<ULONG>(buf.size()), timeout_ms);
+  EXPECT_FALSE(full.timed_out);
+  EXPECT_EQ(full.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(full.status);
+  EXPECT_EQ(full.information, header_size + expected_bytes);
+  std::memcpy(&reported_len, buf.data() + len_offset, sizeof(reported_len));
+  EXPECT_EQ(reported_len, static_cast<USHORT>(expected_bytes));
+  if (full.information == header_size + expected_bytes) {
+    EXPECT_EQ(std::memcmp(buf.data() + header_size, expected_wide.data(),
+                          expected_bytes),
+              0);
+  }
+}
+
+void VerifyPartitionInfo(const PARTITION_INFORMATION &pi) {
+  EXPECT_EQ(pi.RewritePartition, FALSE);
+  EXPECT_EQ(pi.RecognizedPartition, FALSE);
+  EXPECT_EQ(pi.PartitionType, PARTITION_ENTRY_UNUSED);
+  EXPECT_EQ(pi.StartingOffset.QuadPart, 0);
+  EXPECT_EQ(pi.PartitionLength.QuadPart,
+            static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE));
+  EXPECT_EQ(pi.PartitionNumber, 0u);
+}
+
+void VerifyPartitionInfoEx(const PARTITION_INFORMATION_EX &pi) {
+  EXPECT_EQ(pi.PartitionStyle, PARTITION_STYLE_MBR);
+  EXPECT_EQ(pi.RewritePartition, FALSE);
+  EXPECT_EQ(pi.Mbr.PartitionType, PARTITION_ENTRY_UNUSED);
+  EXPECT_EQ(pi.StartingOffset.QuadPart, 0);
+  EXPECT_EQ(pi.PartitionLength.QuadPart,
+            static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE));
+  EXPECT_EQ(pi.PartitionNumber, 0u);
+}
+
+void VerifyFixedDiskIoctls(HANDLE disk, HANDLE vol_read, DWORD timeout_ms) {
+  constexpr LONGLONG kExpectedCylinders =
+      DOKAN_DEFAULT_DISK_SIZE / DOKAN_DEFAULT_SECTOR_SIZE / 32 / 2;
+
+  AssertShortFixedIoctl(disk, IOCTL_DISK_GET_DRIVE_GEOMETRY,
+                        sizeof(DISK_GEOMETRY), timeout_ms);
+  DISK_GEOMETRY geom{};
+  auto out =
+      SendNtDeviceIoctlBounded(disk, IOCTL_DISK_GET_DRIVE_GEOMETRY, nullptr, 0,
+                               &geom, sizeof(geom), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(geom));
+  EXPECT_EQ(geom.Cylinders.QuadPart, kExpectedCylinders);
+  EXPECT_EQ(geom.MediaType, FixedMedia);
+  EXPECT_EQ(geom.TracksPerCylinder, 2u);
+  EXPECT_EQ(geom.SectorsPerTrack, 32u);
+  EXPECT_EQ(geom.BytesPerSector, static_cast<DWORD>(DOKAN_DEFAULT_SECTOR_SIZE));
+
+  // IOCTL_DISK_GET_DRIVE_LAYOUT requires FILE_READ_ACCESS in its CTL_CODE.
+  AssertShortFixedIoctl(vol_read, IOCTL_DISK_GET_DRIVE_LAYOUT,
+                        sizeof(DRIVE_LAYOUT_INFORMATION), timeout_ms);
+  DRIVE_LAYOUT_INFORMATION layout{};
+  out = SendNtDeviceIoctlBounded(vol_read, IOCTL_DISK_GET_DRIVE_LAYOUT, nullptr,
+                                 0, &layout, sizeof(layout), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(layout));
+  EXPECT_EQ(layout.PartitionCount, 1u);
+  EXPECT_EQ(layout.Signature, 1u);
+  VerifyPartitionInfo(layout.PartitionEntry[0]);
+
+  AssertShortFixedIoctl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                        sizeof(DRIVE_LAYOUT_INFORMATION_EX), timeout_ms);
+  DRIVE_LAYOUT_INFORMATION_EX layout_ex{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr,
+                                 0, &layout_ex, sizeof(layout_ex), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(layout_ex));
+  EXPECT_EQ(layout_ex.PartitionStyle, static_cast<DWORD>(PARTITION_STYLE_MBR));
+  EXPECT_EQ(layout_ex.PartitionCount, 1u);
+  EXPECT_EQ(layout_ex.Mbr.Signature, 1u);
+  VerifyPartitionInfoEx(layout_ex.PartitionEntry[0]);
+
+  // IOCTL_DISK_GET_PARTITION_INFO requires FILE_READ_ACCESS in its CTL_CODE.
+  AssertShortFixedIoctl(vol_read, IOCTL_DISK_GET_PARTITION_INFO,
+                        sizeof(PARTITION_INFORMATION), timeout_ms);
+  PARTITION_INFORMATION pi{};
+  out = SendNtDeviceIoctlBounded(vol_read, IOCTL_DISK_GET_PARTITION_INFO,
+                                 nullptr, 0, &pi, sizeof(pi), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(pi));
+  VerifyPartitionInfo(pi);
+
+  AssertShortFixedIoctl(disk, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                        sizeof(PARTITION_INFORMATION_EX), timeout_ms);
+  PARTITION_INFORMATION_EX pi_ex{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                 nullptr, 0, &pi_ex, sizeof(pi_ex), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(pi_ex));
+  VerifyPartitionInfoEx(pi_ex);
+
+  AssertShortFixedIoctl(disk, IOCTL_STORAGE_GET_HOTPLUG_INFO,
+                        sizeof(STORAGE_HOTPLUG_INFO), timeout_ms);
+  STORAGE_HOTPLUG_INFO hp{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_STORAGE_GET_HOTPLUG_INFO, nullptr,
+                                 0, &hp, sizeof(hp), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(hp));
+  EXPECT_EQ(hp.Size, sizeof(hp));
+  EXPECT_EQ(hp.MediaRemovable, 1u);
+  EXPECT_EQ(hp.MediaHotplug, 1u);
+  EXPECT_EQ(hp.DeviceHotplug, 1u);
+  EXPECT_EQ(hp.WriteCacheEnableOverride, 0u);
+
+  AssertShortFixedIoctl(disk, IOCTL_VOLUME_GET_GPT_ATTRIBUTES,
+                        sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION),
+                        timeout_ms);
+  VOLUME_GET_GPT_ATTRIBUTES_INFORMATION gpt{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_VOLUME_GET_GPT_ATTRIBUTES, nullptr,
+                                 0, &gpt, sizeof(gpt), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(gpt));
+  EXPECT_EQ(gpt.GptAttributes, 0u);
+
+  AssertShortFixedIoctl(disk, IOCTL_STORAGE_GET_MEDIA_TYPES_EX,
+                        sizeof(GET_MEDIA_TYPES), timeout_ms);
+  GET_MEDIA_TYPES mt{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_STORAGE_GET_MEDIA_TYPES_EX,
+                                 nullptr, 0, &mt, sizeof(mt), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(mt));
+  EXPECT_EQ(mt.DeviceType, static_cast<DWORD>(FILE_DEVICE_VIRTUAL_DISK));
+  EXPECT_EQ(mt.MediaInfoCount, 1u);
+  EXPECT_EQ(mt.MediaInfo[0].DeviceSpecific.DiskInfo.BytesPerSector,
+            static_cast<DWORD>(DOKAN_DEFAULT_SECTOR_SIZE));
+  EXPECT_EQ(mt.MediaInfo[0].DeviceSpecific.DiskInfo.Cylinders.QuadPart,
+            kExpectedCylinders);
+
+  AssertShortFixedIoctl(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                        sizeof(STORAGE_DEVICE_NUMBER), timeout_ms);
+  STORAGE_DEVICE_NUMBER sdn{};
+  out = SendNtDeviceIoctlBounded(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr,
+                                 0, &sdn, sizeof(sdn), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(sdn));
+  EXPECT_EQ(sdn.DeviceNumber, 0u);
+  EXPECT_EQ(sdn.PartitionNumber, static_cast<DWORD>(-1));
+}
+
+TEST(IoctlSecurityAndBoundsSuite, DiskDeviceControlBoundsAndOutput) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DiskIoctlVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.kind = MountKind::kMountManagerDrive;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  auto vol_rw = OpenNtObject(DriveVolumeNtPath(mount),
+                             FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                             kShareAll, 0);
+  ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
+
+  VerifyFixedDiskIoctls(disk.value->get(), vol_rw.value->get(), timeout_ms);
+
+  const std::wstring dos_mp =
+      std::wstring(L"\\DosDevices\\") +
+      static_cast<wchar_t>(std::towupper(mount.mount_point()[0])) + L":";
+  AssertMountDevVarQuery(disk.value->get(), kIoctlMountDevQueryDeviceName,
+                         offsetof(MountDevName, name),
+                         offsetof(MountDevName, name_length), disk_nt,
+                         timeout_ms);
+  AssertMountDevVarQuery(disk.value->get(), kIoctlMountDevQueryUniqueId,
+                         offsetof(MountDevUniqueId, unique_id),
+                         offsetof(MountDevUniqueId, unique_id_length), disk_nt,
+                         timeout_ms);
+  AssertMountDevVarQuery(
+      disk.value->get(), kIoctlMountDevQuerySuggestedLinkName,
+      offsetof(MountDevSuggestedLinkName, name),
+      offsetof(MountDevSuggestedLinkName, name_length), dos_mp, timeout_ms);
+
+  // Truncated MOUNTDEV_NAME input on LINK_CREATED / LINK_DELETED. Once GAP-20
+  // rejects user-mode callers before input validation, STATUS_ACCESS_DENIED is
+  // also returned (keep aligned with MountDevLinkIoctlsRejectUserModeCallers).
+  MountDevName trunc{};
+  trunc.name_length = 64;
+  for (const DWORD code :
+       {kIoctlMountDevLinkCreated, kIoctlMountDevLinkDeleted}) {
+    const FsctlOutcome out =
+        SendNtDeviceIoctlBounded(vol_rw.value->get(), code, &trunc,
+                                 sizeof(trunc), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_TRUE(out.status == STATUS_BUFFER_TOO_SMALL ||
+                out.status == STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(out.status);
+  }
+  vol_rw.value->reset();
+
+  // Unsupported IOCTL_STORAGE_QUERY_PROPERTY combinations.
+  STORAGE_PROPERTY_QUERY q{};
+  q.PropertyId = StorageDeviceWriteCacheProperty;
+  q.QueryType = PropertyExistsQuery;
+  auto q_out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), nullptr, 0, timeout_ms);
+  EXPECT_EQ(q_out.status, STATUS_NOT_SUPPORTED);
+  q.PropertyId = StorageAdapterProperty;
+  q.QueryType = PropertyStandardQuery;
+  q_out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), nullptr, 0, timeout_ms);
+  EXPECT_EQ(q_out.status, STATUS_NOT_SUPPORTED);
+
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // User-mode IOCTL_REDIR_QUERY_PATH(_EX) rejection on a network mount where
+  // UNCName is populated (reaches the RequestorMode != KernelMode guard).
+  auto net_fs = ControllableFs::Create(L"NetRedirVol");
+  ScopedMount net_mount;
+  MountConfig net_cfg;
+  net_cfg.extra_options = DOKAN_OPTION_NETWORK;
+  net_cfg.unc_name = MakeUniqueUncName(L"redir");
+  ASSERT_TRUE(net_mount.Mount(net_fs, net_cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(net_fs, net_mount, timeout_ms, &error))
+      << error;
+  const std::wstring net_vol_nt = DriveVolumeNtPath(net_mount);
+  auto net_vol = OpenNtObject(net_vol_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, 0);
+  ASSERT_TRUE(net_vol.ok()) << fstest::core::FormatNtStatus(net_vol.status);
+  for (const DWORD code : {kIoctlRedirQueryPath, kIoctlRedirQueryPathEx}) {
+    const FsctlOutcome r = SendNtDeviceIoctlBounded(
+        net_vol.value->get(), code, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_EQ(r.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(r.status);
+  }
+  net_vol.value->reset();
+  ASSERT_TRUE(net_mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, DiskLengthInfoMatchesDefaultDiskSize) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LenVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  // IOCTL_DISK_GET_LENGTH_INFO requires FILE_READ_ACCESS in its CTL_CODE.
+  auto vol_read = OpenNtObject(
+      DriveVolumeNtPath(mount),
+      FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, 0);
+  ASSERT_TRUE(vol_read.ok()) << fstest::core::FormatNtStatus(vol_read.status);
+  AssertShortFixedIoctl(vol_read.value->get(), IOCTL_DISK_GET_LENGTH_INFO,
+                        sizeof(GET_LENGTH_INFORMATION), timeout_ms);
+  GET_LENGTH_INFORMATION gli{};
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      vol_read.value->get(), IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &gli,
+      sizeof(gli), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(gli));
+  EXPECT_EQ(gli.Length.QuadPart,
+            static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE));
+  vol_read.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeDiskExtentsChecksBoundsAndPopulatesExtent) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"ExtVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  AssertShortFixedIoctl(disk.value->get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                        sizeof(VOLUME_DISK_EXTENTS), timeout_ms);
+  VOLUME_DISK_EXTENTS ext{};
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      disk.value->get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &ext,
+      sizeof(ext), timeout_ms);
+  EXPECT_EQ(out.status, STATUS_SUCCESS);
+  EXPECT_EQ(out.information, sizeof(ext));
+  EXPECT_EQ(ext.NumberOfDiskExtents, 1u);
+  EXPECT_EQ(ext.Extents[0].ExtentLength.QuadPart,
+            static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE));
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     StorageQueryPropertyValidatesOutputBufferAndPopulatesDescriptor) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PropVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  // Oversized input paired with undersized output must still check output size.
+  std::vector<uint8_t> padded_in(64u, 0u);
+  auto *pq = reinterpret_cast<STORAGE_PROPERTY_QUERY *>(padded_in.data());
+  pq->PropertyId = StorageDeviceProperty;
+  pq->QueryType = PropertyStandardQuery;
+  uint8_t tiny_out[4] = {};
+  const FsctlOutcome short_out = SendNtDeviceIoctlBounded(
+      disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY, padded_in.data(),
+      static_cast<ULONG>(padded_in.size()), tiny_out, sizeof(tiny_out),
+      timeout_ms);
+  EXPECT_EQ(short_out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(short_out.status);
+
+  // Standard input size with full descriptor output must populate descriptor.
+  STORAGE_PROPERTY_QUERY q{};
+  q.PropertyId = StorageDeviceProperty;
+  q.QueryType = PropertyStandardQuery;
+  STORAGE_DEVICE_DESCRIPTOR desc{};
+  const FsctlOutcome full_out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), &desc, sizeof(desc), timeout_ms);
+  EXPECT_EQ(full_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(full_out.status);
+  EXPECT_GE(full_out.information, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(desc.Version, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_GE(desc.Size, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+
+  // PropertyExistsQuery only requires STORAGE_PROPERTY_QUERY input size.
+  q.PropertyId = StorageDeviceUniqueIdProperty;
+  q.QueryType = PropertyExistsQuery;
+  const FsctlOutcome exists_out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), nullptr, 0, timeout_ms);
+  EXPECT_EQ(exists_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(exists_out.status);
+
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LinkIoctlVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.kind = MountKind::kMountManagerDrive;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto vol_rw = OpenNtObject(DriveVolumeNtPath(mount),
+                             FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                             kShareAll, 0);
+  ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
+
+  // Use a non-DosDevices path so LINK_CREATED does not rewrite dcb->MountPoint
+  // if the driver lacks a RequestorMode == KernelMode check.
+  const std::vector<uint8_t> non_dos =
+      BuildMountDevNamePayload(L"\\Device\\DokanTestNonDosLink");
+  const FsctlOutcome created = SendNtDeviceIoctlBounded(
+      vol_rw.value->get(), kIoctlMountDevLinkCreated, non_dos.data(),
+      static_cast<ULONG>(non_dos.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(created.timed_out);
+  EXPECT_EQ(created.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(created.status);
+
+  // Also pass non_dos to LINK_DELETED: sending the matching \DosDevices\<X>:
+  // mount point hits DokanEventRelease synchronously while
+  // DiskDeviceControlWithLock still holds dcb->RemoveLock (sys/device.c ->
+  // sys/notification.c IoReleaseRemoveLockAndWait), permanently deadlocking
+  // the calling thread under GAP-20.
+  const FsctlOutcome deleted = SendNtDeviceIoctlBounded(
+      vol_rw.value->get(), kIoctlMountDevLinkDeleted, non_dos.data(),
+      static_cast<ULONG>(non_dos.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(deleted.timed_out);
+  EXPECT_EQ(deleted.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(deleted.status);
+  vol_rw.value->reset();
+
+  error.clear();
+  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     KeepaliveOpenAndActivateRejectUnauthorizedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"KeepAuthVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring live_keepalive_nt =
+      KernelDeviceToNtPath(kernel_device) + DOKAN_KEEPALIVE_FILE_NAME;
+
+  auto check_live_open = [&](const char *label, HANDLE token, bool is_primary,
+                             bool self_open_allowed) {
+    if (!is_primary || !self_open_allowed) {
+      return;
+    }
+    RunImpersonatedCheck(label, token, is_primary, timeout_ms,
+                         [live_keepalive_nt](std::string *detail_out) {
+                           auto h = OpenNtObject(
+                               live_keepalive_nt,
+                               FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, 0);
+                           // Attribute-only opens (FILE_READ_ATTRIBUTES, or
+                           // dwDesiredAccess = 0 in dokan3.dll) bypass
+                           // IoCheckShareAccess, so require explicit
+                           // STATUS_ACCESS_DENIED.
+                           if (h.status == STATUS_ACCESS_DENIED) {
+                             return true;
+                           }
+                           *detail_out = "live keepalive open returned " +
+                                         fstest::core::FormatNtStatus(h.status);
+                           return false;
+                         });
+  };
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        check_live_open(label, token, /*is_primary=*/true,
+                        /*self_open_allowed=*/true);
+      },
+      check_live_open));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // Unactivated RawDriverSession: unauthorized callers must not activate a
+  // keepalive handle (either via self-open or a pre-opened handle).
+  auto check_raw_activate = [&](const char *label, HANDLE token,
+                                bool is_primary, bool self_open_allowed) {
+    SCOPED_TRACE(label);
+    MountSlot slot;
+    std::string err;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &err)) << err;
+    SlotAbandonGuard slot_guard(&slot);
+    RawDriverSession session;
+    ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                              /*gc_interval_ms=*/2000, timeout_ms, &err))
+        << err;
+    const std::wstring ka_nt =
+        KernelDeviceToNtPath(session.info().device_name) +
+        DOKAN_KEEPALIVE_FILE_NAME;
+    auto preopen =
+        OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, 0);
+    ASSERT_TRUE(preopen.ok()) << fstest::core::FormatNtStatus(preopen.status);
+    auto pre_ptr =
+        std::make_shared<fstest::core::UniqueHandle>(std::move(*preopen.value));
+
+    RunImpersonatedCheck(
+        label, token, is_primary, timeout_ms,
+        [ka_nt, pre_ptr, is_primary, self_open_allowed,
+         timeout_ms](std::string *detail_out) {
+          std::string failures;
+          if (is_primary && self_open_allowed) {
+            auto self_h =
+                OpenNtObject(ka_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, 0);
+            if (self_h.ok()) {
+              const FsctlOutcome act = SendFsctlBounded(
+                  self_h.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0,
+                  nullptr, 0, timeout_ms);
+              AppendFsctlMismatch(&failures, "self FSCTL_ACTIVATE_KEEPALIVE",
+                                  act);
+            } else if (self_h.status != STATUS_ACCESS_DENIED) {
+              failures += "self keepalive open returned " +
+                          fstest::core::FormatNtStatus(self_h.status);
+            }
+          }
+          const FsctlOutcome act_pre =
+              SendFsctlBounded(pre_ptr->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                               nullptr, 0, nullptr, 0, timeout_ms);
+          AppendFsctlMismatch(&failures, "pre-opened FSCTL_ACTIVATE_KEEPALIVE",
+                              act_pre);
+          *detail_out = std::move(failures);
+          return detail_out->empty();
+        });
+    pre_ptr->reset();
+    if (WaitUntilMountAbsent(slot.mount_point(),
+                             GetTestConfig().negative_wait_ms)) {
+      session.MarkReleased();
+      slot_guard.Disarm();
+    } else {
+      static_cast<void>(session.Release(timeout_ms));
+      if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+        slot_guard.Disarm();
+      }
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        check_raw_activate(label, token, /*is_primary=*/true,
+                           /*self_open_allowed=*/true);
+      },
+      check_raw_activate));
+}
+
+TEST(IoctlSecurityAndBoundsSuite, MountpointCleanupRejectsUnauthorizedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  auto check_cleanup = [&](const char *label, HANDLE token, bool is_primary,
+                           bool) {
+    RunImpersonatedCheck(
+        label, token, is_primary, timeout_ms,
+        [pre_global, timeout_ms](std::string *detail_out) {
+          const FsctlOutcome out =
+              SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP,
+                               nullptr, 0, nullptr, 0, timeout_ms);
+          if (!out.timed_out && out.status == STATUS_ACCESS_DENIED &&
+              out.information == 0u) {
+            return true;
+          }
+          *detail_out = "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
+                        fstest::core::FormatNtStatus(out.status) +
+                        " info=" + std::to_string(out.information);
+          return false;
+        });
+  };
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        check_cleanup(label, token, /*is_primary=*/true,
+                      /*self_open_allowed=*/true);
+      },
+      check_cleanup));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeMetricsFsctlRejectsUnauthorizedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"MetricsAuthVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+
+  auto check_metrics = [&](const char *label, HANDLE token, bool is_primary,
+                           bool self_open_allowed) {
+    RunImpersonatedCheck(
+        label, token, is_primary, timeout_ms,
+        [disk_nt, pre_disk, is_primary, self_open_allowed,
+         timeout_ms](std::string *detail_out) {
+          std::string failures;
+          VOLUME_METRICS metrics{};
+          if (is_primary && self_open_allowed) {
+            auto sh = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+            if (sh.ok()) {
+              AppendFsctlMismatch(
+                  &failures, "self FSCTL_GET_VOLUME_METRICS",
+                  SendFsctlBounded(sh.value->get(), FSCTL_GET_VOLUME_METRICS,
+                                   nullptr, 0, &metrics, sizeof(metrics),
+                                   timeout_ms));
+            } else if (sh.status != STATUS_ACCESS_DENIED) {
+              failures += "self disk open returned " +
+                          fstest::core::FormatNtStatus(sh.status);
+            }
+          }
+          AppendFsctlMismatch(
+              &failures, "pre-opened FSCTL_GET_VOLUME_METRICS",
+              SendFsctlBounded(pre_disk->get(), FSCTL_GET_VOLUME_METRICS,
+                               nullptr, 0, &metrics, sizeof(metrics),
+                               timeout_ms));
+          *detail_out = std::move(failures);
+          return detail_out->empty();
+        });
+  };
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        check_metrics(label, token, /*is_primary=*/true,
+                      /*self_open_allowed=*/true);
+      },
+      check_metrics));
+  pre_disk->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     NetworkMountReleaseRejectsUnauthorizedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"NetAuthVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_NETWORK;
+  cfg.unc_name = MakeUniqueUncName(L"auth");
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring vol_nt = DriveVolumeNtPath(mount);
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        RunHelperWithTokenExpectDenied(label, token, mount.mount_point(),
+                                       vol_nt, timeout_ms);
+      },
+      [&](const char *label, HANDLE token, bool is_primary,
+          bool self_open_allowed) {
+        RunImpersonatedExpectDenied(label, token, is_primary, self_open_allowed,
+                                    mount.mount_point(), vol_nt, timeout_ms);
+      }));
+
+  error.clear();
+  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartRejectsSandboxedAndIdentificationCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix(
+      [&](const char *label, HANDLE token, bool is_primary, bool) {
+        MountSlot slot;
+        std::string err;
+        ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &err)) << err;
+        SlotAbandonGuard slot_guard(&slot);
+        auto started_info = std::make_shared<EVENT_DRIVER_INFO>();
+        auto mounted_flag = std::make_shared<std::atomic<bool>>(false);
+        const std::wstring mp = slot.mount_point();
+
+        RunImpersonatedCheck(
+            label, token, is_primary, timeout_ms,
+            [pre_global, mp, started_info, mounted_flag,
+             timeout_ms](std::string *detail_out) {
+              auto s = std::make_unique<EVENT_START>();
+              s->UserVersion = DOKAN_DRIVER_VERSION;
+              s->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+              s->Flags = DOKAN_EVENT_CURRENT_SESSION;
+              std::wmemcpy(s->MountPoint, mp.data(), mp.size());
+              EVENT_DRIVER_INFO info{};
+              const FsctlOutcome out = SendFsctlBounded(
+                  pre_global->get(), FSCTL_EVENT_START, s.get(),
+                  sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+              if (out.ok() && info.Status == DOKAN_MOUNTED) {
+                *started_info = info;
+                mounted_flag->store(true, std::memory_order_release);
+              }
+              if (!out.timed_out && out.status == STATUS_ACCESS_DENIED) {
+                return true;
+              }
+              *detail_out = "FSCTL_EVENT_START returned status=" +
+                            fstest::core::FormatNtStatus(out.status) +
+                            " driver_status=" + std::to_string(info.Status);
+              return false;
+            });
+        if (mounted_flag->load(std::memory_order_acquire)) {
+          CleanupUnexpectedStartMount(mp, *started_info, timeout_ms);
+        }
+        if (WaitUntilMountAbsent(mp, timeout_ms)) {
+          slot_guard.Disarm();
+        }
+      }));
+}
+
+TEST(IoctlSecurityAndBoundsSuite, NotifyPathRejectedOnRegularFileHandle) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"NotifyRegVol");
+  fs->SeedFile(L"\\regular.txt", {'a'});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_nt =
+      fstest::core::VerbatimToNtPath(mount.Path(L"regular.txt"));
+  auto file = OpenNtObject(file_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file.ok()) << fstest::core::FormatNtStatus(file.status);
+
+  const std::vector<uint8_t> payload = BuildNotifyPathPayload(L"\\regular.txt");
+  const FsctlOutcome out = SendFsctlBounded(
+      file.value->get(), FSCTL_NOTIFY_PATH, payload.data(),
+      static_cast<ULONG>(payload.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(out.timed_out);
+  EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(out.status);
+  file.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, StandardLocalUserCanReleaseOwnSessionMount) {
+  const TestConfig &cfg = GetTestConfig();
+  if (cfg.unprivileged_user.empty()) {
+    GTEST_SKIP() << "--unprivileged-user not configured";
+  }
+  const DWORD timeout_ms = cfg.timeout_ms;
+  std::wstring password;
+  ScopedWstringScrub wipe{&password};
+  ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+      << "--unprivileged-user was set without a populated "
+         "--unprivileged-password-env variable";
+  fstest::core::UniqueHandle user_token;
+  std::string error;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &user_token, &error))
+      << error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+  auto started_info = std::make_shared<EVENT_DRIVER_INFO>();
+  auto mounted_flag = std::make_shared<std::atomic<bool>>(false);
+
+  RunImpersonatedCheck(
+      "standard_local_user_own_mount", user_token.get(), /*is_primary=*/true,
+      timeout_ms,
+      [mp, started_info, mounted_flag, timeout_ms](std::string *detail_out) {
+        auto global =
+            OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (!global.ok()) {
+          *detail_out = "OpenGlobalControlDevice failed: " +
+                        fstest::core::FormatWin32Error(global.error);
+          return false;
+        }
+        auto s = std::make_unique<EVENT_START>();
+        s->UserVersion = DOKAN_DRIVER_VERSION;
+        s->DeviceType = DOKAN_DISK_FILE_SYSTEM;
+        s->Flags = DOKAN_EVENT_CURRENT_SESSION;
+        std::wmemcpy(s->MountPoint, mp.data(), mp.size());
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome start_out = SendFsctlBounded(
+            global.value->get(), FSCTL_EVENT_START, s.get(),
+            sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+        if (!start_out.ok() || info.Status != DOKAN_MOUNTED) {
+          *detail_out = "FSCTL_EVENT_START failed: status=" +
+                        fstest::core::FormatNtStatus(start_out.status) +
+                        " driver_status=" + std::to_string(info.Status);
+          return false;
+        }
+        *started_info = info;
+        mounted_flag->store(true, std::memory_order_release);
+        const FsctlOutcome rel_out =
+            ReleaseMountByNameRaw(global.value->get(), mp, timeout_ms);
+        if (rel_out.timed_out || !rel_out.ok()) {
+          *detail_out = "own-mount FSCTL_EVENT_RELEASE failed: " +
+                        fstest::core::FormatNtStatus(rel_out.status);
+          return false;
+        }
+        return true;
+      });
+
+  if (WaitUntilMountAbsent(mp, timeout_ms)) {
+    slot_guard.Disarm();
+  } else if (mounted_flag->load(std::memory_order_acquire)) {
+    CleanupUnexpectedStartMount(mp, *started_info, timeout_ms);
+    if (WaitUntilMountAbsent(mp, timeout_ms)) {
+      slot_guard.Disarm();
+    }
   }
   EXPECT_FALSE(slot_guard.is_armed());
 }

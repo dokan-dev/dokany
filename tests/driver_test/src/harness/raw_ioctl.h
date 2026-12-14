@@ -99,6 +99,13 @@ FsctlOutcome SendFsctlBounded(HANDLE handle, ULONG fsctl_code,
                               void *out_buffer, ULONG out_size,
                               DWORD timeout_ms);
 
+// Sends a device IOCTL via dynamically resolved NtDeviceIoControlFile with a
+// bounded wait, returning raw NTSTATUS and IoStatus.Information.
+FsctlOutcome SendNtDeviceIoctlBounded(HANDLE handle, ULONG ioctl_code,
+                                      const void *in_buffer, ULONG in_size,
+                                      void *out_buffer, ULONG out_size,
+                                      DWORD timeout_ms);
+
 // Sends a DeviceIoControl request on an overlapped handle with a bounded wait.
 IoctlOutcome SendIoctlBounded(HANDLE handle, ULONG ioctl_code,
                               const void *in_buffer, DWORD in_size,

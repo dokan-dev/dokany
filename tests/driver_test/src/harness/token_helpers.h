@@ -63,6 +63,19 @@ bool CreateTrueRestrictedToken(fstest::core::UniqueHandle *token_out,
 bool CreateLowIntegrityToken(fstest::core::UniqueHandle *token_out,
                              std::string *error_out);
 
+// Creates a primary Untrusted-integrity (S-1-16-0) token directly duplicated
+// from the unfiltered current process token.
+bool CreateUntrustedIntegrityToken(fstest::core::UniqueHandle *token_out,
+                                   std::string *error_out);
+
+// Creates a primary AppContainer (low-box) token via dynamically resolved
+// NtCreateLowBoxToken (avoiding a static userenv.dll import) with zero
+// capabilities. Low-box tokens also carry Low integrity, so this exercises the
+// AppContainer sandbox class without isolating TokenIsAppContainer from the
+// driver's integrity-level check.
+bool CreateAppContainerToken(fstest::core::UniqueHandle *token_out,
+                             std::string *error_out);
+
 // Duplicates the current process token as a SecurityIdentification-level
 // impersonation token suitable for SetThreadToken.
 bool CreateIdentificationImpersonationToken(
