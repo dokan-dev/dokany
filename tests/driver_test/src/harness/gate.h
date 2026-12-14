@@ -70,6 +70,7 @@ class CallbackGate {
 
   int EnteredCount() const noexcept;
   int ActiveCount() const noexcept;
+  int SafetyTimeoutCount() const noexcept;
 
  private:
   mutable SRWLOCK lock_ = SRWLOCK_INIT;
@@ -79,6 +80,7 @@ class CallbackGate {
   DWORD safety_timeout_ms_ = 30000;
   int entered_count_ = 0;
   int active_count_ = 0;
+  int safety_timeout_count_ = 0;
   bool released_ = false;
   bool disarmed_ = false;
 };

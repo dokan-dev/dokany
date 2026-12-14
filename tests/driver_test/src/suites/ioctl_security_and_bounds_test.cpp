@@ -99,6 +99,7 @@ static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
 constexpr uint8_t kLargeWriteFill = 0x5Au;
 constexpr size_t kMaxVolumeLabelBytes = 64;
 constexpr uint8_t kPoisonByte = 0xCCu;
+constexpr uint8_t kRejectPoisonByte = 0xA5u;
 constexpr uint64_t kPoisonWord = 0xCCCCCCCCCCCCCCCCULL;
 
 struct MountDevUniqueId {
@@ -955,6 +956,7 @@ struct MalformedReplyState {
   std::atomic<bool> tested{false};
   std::atomic<bool> reply_timed_out{false};
   std::atomic<NTSTATUS> reply_nt{STATUS_SUCCESS};
+  std::atomic<bool> client_alloc_failed{false};
   std::atomic<bool> stop{false};
 };
 
@@ -1014,15 +1016,16 @@ void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
   }
 }
 
-void IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
+bool IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
   const auto &ntdll = fstest::core::Ntdll();
   fstest::nt::IoStatusBlock iosb{};
   if (kind == MalformedReplyTarget::kRead) {
     VirtualBuffer buf(kBlockSize);
-    if (buf.ptr != nullptr) {
-      DWORD read_bytes = 0;
-      ::ReadFile(h, buf.ptr, kBlockSize, &read_bytes, nullptr);
+    if (buf.ptr == nullptr) {
+      return false;
     }
+    DWORD read_bytes = 0;
+    ::ReadFile(h, buf.ptr, kBlockSize, &read_bytes, nullptr);
   } else if (kind == MalformedReplyTarget::kQueryInformation) {
     fstest::nt::FileBasicInfo info{};
     static_cast<void>(ntdll.NtQueryInformationFile(
@@ -1047,6 +1050,7 @@ void IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
         ntdll.NtQuerySecurityObject(h, OWNER_SECURITY_INFORMATION, buf,
                                     static_cast<ULONG>(sizeof(buf)), &needed));
   }
+  return true;
 }
 
 void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
@@ -1067,7 +1071,10 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
          ::GetTickCount64() < deadline) {
     auto h = OpenNtObject(st->target, access, kShareAll, options);
     if (h.ok() && st->target_kind != MalformedReplyTarget::kCreate) {
-      IssueMalformedReplyFollowUp(h.value->get(), st->target_kind);
+      if (!IssueMalformedReplyFollowUp(h.value->get(), st->target_kind)) {
+        st->client_alloc_failed.store(true, std::memory_order_release);
+        return;
+      }
     }
     if (!st->tested.load(std::memory_order_acquire)) {
       WaitBoundedMs(10);
@@ -1134,6 +1141,7 @@ void RunMalformedReplyCase(const char *label, MalformedReplyTarget target_kind,
   stop_guard.ReleaseNow();
   ASSERT_TRUE(pump.Join(timeout_ms));
   ASSERT_TRUE(client.Join(timeout_ms));
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
   ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
       << label << ": target IRP never observed";
   EXPECT_FALSE(st->reply_timed_out.load(std::memory_order_acquire));
@@ -1195,6 +1203,7 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
       static_cast<ULONG>(odd_buf.size()), nullptr, 0, timeout_ms);
   EXPECT_FALSE(odd_out.timed_out);
   EXPECT_EQ(odd_out.status, STATUS_BUFFER_OVERFLOW);
+  EXPECT_EQ(odd_out.information, 0u);
 
   std::vector<uint8_t> overlong_buf(
       FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) + 8, 0);
@@ -1206,7 +1215,42 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
       global.value->get(), FSCTL_EVENT_RELEASE, overlong_buf.data(),
       static_cast<ULONG>(overlong_buf.size()), nullptr, 0, timeout_ms);
   EXPECT_FALSE(overlong_out.timed_out);
-  EXPECT_FALSE(overlong_out.ok());
+  EXPECT_EQ(overlong_out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(overlong_out.status);
+  EXPECT_EQ(overlong_out.information, 0u);
+
+  // Length > MaximumLength within the supplied buffer must be rejected.
+  overlong_str->Length = 8;
+  overlong_str->MaximumLength = 4;
+  const FsctlOutcome inverted_out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, overlong_buf.data(),
+      static_cast<ULONG>(overlong_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(inverted_out.timed_out);
+  EXPECT_EQ(inverted_out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(inverted_out.status);
+  EXPECT_EQ(inverted_out.information, 0u);
+
+  // Even byte length >= sizeof(DOKAN_CONTROL::MountPoint) - 12 * sizeof(WCHAR)
+  // (where MountPoint holds MAX_PATH WCHARs prefixed by "\DosDevices\") must be
+  // rejected with STATUS_BUFFER_OVERFLOW.
+  constexpr USHORT kOverflowMountLen =
+      static_cast<USHORT>((MAX_PATH - 12) * sizeof(WCHAR));
+  std::vector<uint8_t> max_buf(
+      FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) +
+          kOverflowMountLen,
+      0);
+  auto *max_str =
+      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(max_buf.data());
+  max_str->Length = kOverflowMountLen;
+  max_str->MaximumLength = kOverflowMountLen;
+  std::fill_n(max_str->Buffer, kOverflowMountLen / sizeof(WCHAR), L'X');
+  const FsctlOutcome max_out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, max_buf.data(),
+      static_cast<ULONG>(max_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(max_out.timed_out);
+  EXPECT_EQ(max_out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(max_out.status);
+  EXPECT_EQ(max_out.information, 0u);
 
   // Mount must remain registered until authorized teardown runs.
   error.clear();
@@ -1243,12 +1287,14 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
 // Known dokan3.sys validation bug tracked as GAP-05 (#1401) in
 // baselines/dokan_driver.json: DokanGlobalEventRelease's short drive branch
 // checks (szMountPoint->Length / sizeof(WCHAR)) < 4 before checking
-// (szMountPoint->Length % sizeof(WCHAR)) != 0, so odd byte lengths in
-// {1, 3, 5, 7} bypass alignment validation and release the drive named by
-// Buffer[0].
-TEST(IoctlSecurityAndBoundsSuite,
-     GlobalEventReleaseRejectsShortOddMountPointLength) {
-  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+// Length == 0 or (szMountPoint->Length % sizeof(WCHAR)) != 0, so Length == 0
+// and odd byte lengths in {1, 3, 5, 7} bypass validation and release the drive
+// named by Buffer[0]. Pins STATUS_BUFFER_OVERFLOW to match the existing
+// Length >= 8 odd-length check in EventReleaseRejectsUnauthorizedCallers (if a
+// fix returns STATUS_INVALID_PARAMETER instead, update both together).
+void AssertGlobalEventReleaseRejectsShortLength(USHORT declared_len,
+                                                DWORD timeout_ms) {
+  SCOPED_TRACE("declared_len=" + std::to_string(declared_len));
   auto fs = ControllableFs::Create(L"OddLenVol");
   ScopedMount mount;
   std::string error;
@@ -1257,22 +1303,39 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
-  std::vector<uint8_t> odd_buf(
+  std::vector<uint8_t> short_buf(
       FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) + 8, 0);
-  auto *odd_str =
-      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(odd_buf.data());
-  odd_str->Length = 3;
-  odd_str->MaximumLength = 6;
-  const wchar_t short_mp[] = {mount.mount_point()[0], L':'};
-  std::memcpy(odd_str->Buffer, short_mp, sizeof(short_mp));
-  const FsctlOutcome odd_out = SendFsctlBounded(
-      global.value->get(), FSCTL_EVENT_RELEASE, odd_buf.data(),
-      static_cast<ULONG>(odd_buf.size()), nullptr, 0, timeout_ms);
-  EXPECT_FALSE(odd_out.timed_out);
-  EXPECT_FALSE(odd_out.ok());
+  auto *short_str =
+      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(short_buf.data());
+  short_str->Length = declared_len;
+  short_str->MaximumLength = 8;
+  const wchar_t short_mp[] = {mount.mount_point()[0], L':', L'\\', L'x'};
+  std::memcpy(short_str->Buffer, short_mp, sizeof(short_mp));
+  const FsctlOutcome out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, short_buf.data(),
+      static_cast<ULONG>(short_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(out.timed_out);
+  EXPECT_EQ(out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(out.status);
+  EXPECT_EQ(out.information, 0u);
   EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
       << error;
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     GlobalEventReleaseRejectsShortOddMountPointLength) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  for (const USHORT odd_len : {USHORT{1}, USHORT{3}, USHORT{5}, USHORT{7}}) {
+    ASSERT_NO_FATAL_FAILURE(
+        AssertGlobalEventReleaseRejectsShortLength(odd_len, timeout_ms));
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     GlobalEventReleaseRejectsZeroMountPointLength) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  AssertGlobalEventReleaseRejectsShortLength(0u, timeout_ms);
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
@@ -1344,16 +1407,24 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
+
   const std::wstring file_p = mount.Path(L"regular.bin");
   const std::wstring dir_p = mount.Path(L"subdir");
   fstest::core::UniqueHandle file_h(::CreateFileW(
       file_p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(file_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
   fstest::core::UniqueHandle dir_h(::CreateFileW(
       dir_p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
       nullptr));
-  ASSERT_TRUE(file_h.valid() && dir_h.valid());
+  ASSERT_TRUE(dir_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
 
   struct Target {
     const char *name;
@@ -1369,18 +1440,25 @@ TEST(IoctlSecurityAndBoundsSuite,
     EXPECT_FALSE(sdn.timed_out);
     EXPECT_TRUE(sdn.succeeded)
         << fstest::core::FormatWin32Error(sdn.win32_error);
+    EXPECT_EQ(sdn.bytes_returned, sizeof(STORAGE_DEVICE_NUMBER));
+    EXPECT_EQ(dev_num.DeviceType,
+              static_cast<DWORD>(FILE_DEVICE_DISK_FILE_SYSTEM));
+    EXPECT_EQ(dev_num.DeviceNumber, 0u);
+    EXPECT_EQ(dev_num.PartitionNumber, static_cast<DWORD>(-1));
 
     const IoctlOutcome wr = SendIoctlBounded(
         t.handle, IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, timeout_ms);
     EXPECT_FALSE(wr.timed_out);
     EXPECT_TRUE(wr.succeeded) << fstest::core::FormatWin32Error(wr.win32_error);
+    EXPECT_EQ(wr.bytes_returned, 0u);
 
     const FsctlOutcome mounted = SendFsctlBounded(
         t.handle, FSCTL_IS_VOLUME_MOUNTED, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(mounted.timed_out);
-    EXPECT_TRUE(mounted.ok()) << fstest::core::FormatNtStatus(mounted.status);
+    EXPECT_TRUE(mounted.succeeded_strict())
+        << fstest::core::FormatNtStatus(mounted.status);
+    EXPECT_EQ(mounted.information, 0u);
 
-    std::vector<uint8_t> name_buf(512, 0);
+    std::vector<uint8_t> name_buf(512, kRejectPoisonByte);
     const IoctlOutcome md = SendIoctlBounded(
         t.handle, kIoctlMountDevQueryDeviceName, nullptr, 0, name_buf.data(),
         static_cast<DWORD>(name_buf.size()), timeout_ms);
@@ -1388,6 +1466,9 @@ TEST(IoctlSecurityAndBoundsSuite,
     EXPECT_FALSE(md.succeeded);
     EXPECT_EQ(md.win32_error, static_cast<DWORD>(ERROR_INVALID_PARAMETER))
         << fstest::core::FormatWin32Error(md.win32_error);
+    EXPECT_EQ(md.bytes_returned, 0u);
+    EXPECT_TRUE(
+        AllBytesEqual(name_buf.data(), 0, name_buf.size(), kRejectPoisonByte));
   }
   file_h.reset();
   dir_h.reset();
@@ -1396,16 +1477,78 @@ TEST(IoctlSecurityAndBoundsSuite,
   fstest::core::UniqueHandle vol_h(::CreateFileW(
       vol_p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-  ASSERT_TRUE(vol_h.valid());
-  std::vector<uint8_t> vol_name_buf(512, 0);
+  ASSERT_TRUE(vol_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  std::vector<uint8_t> vol_name_buf(512, kRejectPoisonByte);
   const IoctlOutcome vol_md = SendIoctlBounded(
       vol_h.get(), kIoctlMountDevQueryDeviceName, nullptr, 0,
       vol_name_buf.data(), static_cast<DWORD>(vol_name_buf.size()), timeout_ms);
   EXPECT_FALSE(vol_md.timed_out);
   EXPECT_TRUE(vol_md.succeeded)
       << fstest::core::FormatWin32Error(vol_md.win32_error);
+  constexpr size_t kNameHeader = offsetof(MountDevName, name);
+  ASSERT_GE(vol_md.bytes_returned, kNameHeader);
+  const auto *md_name =
+      reinterpret_cast<const MountDevName *>(vol_name_buf.data());
+  EXPECT_EQ(vol_md.bytes_returned, kNameHeader + md_name->name_length);
+  EXPECT_EQ(md_name->name_length, disk_nt.size() * sizeof(wchar_t));
+  if (vol_md.bytes_returned == kNameHeader + md_name->name_length &&
+      md_name->name_length <= vol_name_buf.size() - kNameHeader) {
+    EXPECT_EQ(std::wstring_view(md_name->name,
+                                md_name->name_length / sizeof(wchar_t)),
+              disk_nt);
+  }
+  if (vol_md.bytes_returned <= vol_name_buf.size()) {
+    EXPECT_TRUE(AllBytesEqual(vol_name_buf.data(), vol_md.bytes_returned,
+                              vol_name_buf.size(), kRejectPoisonByte));
+  }
   vol_h.reset();
 
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, DiskIsWritableRejectsWriteProtectedVolume) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RoVol");
+  fs->SeedFile(L"\\regular.bin", {'r'});
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_WRITE_PROTECT;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_p = mount.Path(L"regular.bin");
+  fstest::core::UniqueHandle file_h(::CreateFileW(
+      file_p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(file_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const std::wstring vol_p = mount.VolumeDevicePath();
+  fstest::core::UniqueHandle vol_h(::CreateFileW(
+      vol_p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(vol_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  for (const HANDLE h : {file_h.get(), vol_h.get()}) {
+    const FsctlOutcome nt_res = SendNtDeviceIoctlBounded(
+        h, IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(nt_res.timed_out);
+    EXPECT_EQ(nt_res.status, STATUS_MEDIA_WRITE_PROTECTED)
+        << fstest::core::FormatNtStatus(nt_res.status);
+    EXPECT_EQ(nt_res.information, 0u);
+  }
+  const IoctlOutcome win32_res = SendIoctlBounded(
+      vol_h.get(), IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(win32_res.timed_out);
+  EXPECT_FALSE(win32_res.succeeded);
+  EXPECT_EQ(win32_res.win32_error, static_cast<DWORD>(ERROR_WRITE_PROTECT))
+      << fstest::core::FormatWin32Error(win32_res.win32_error);
+  EXPECT_EQ(win32_res.bytes_returned, 0u);
+
+  file_h.reset();
+  vol_h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
@@ -1786,35 +1929,56 @@ TEST(IoctlSecurityAndBoundsSuite,
     ULONG code;
     ULONG in_len;
     ULONG out_len;
+    NTSTATUS expected_status;
+    ULONG_PTR expected_info;
   };
   // FSCTL_EVENT_START accepts output buffers >= sizeof(EVENT_DRIVER_INFO) for
-  // forward-compatible struct growth, so only undersized outputs fail on size.
+  // forward-compatible struct growth, so only undersized inputs/outputs fail
+  // (with STATUS_INSUFFICIENT_RESOURCES in DokanEventStart).
   const std::array<GlobalCase, 11> global_cases = {{
-      {"EVENT_START_0", FSCTL_EVENT_START, 0, 0},
+      {"EVENT_START_0", FSCTL_EVENT_START, 0, 0, STATUS_INSUFFICIENT_RESOURCES,
+       0u},
       {"EVENT_START_short", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START) - 1),
-       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO))},
+       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO)),
+       STATUS_INSUFFICIENT_RESOURCES, 0u},
       {"EVENT_START_short_out", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START)),
-       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) - 1)},
-      {"EVENT_RELEASE_0", FSCTL_EVENT_RELEASE, 0, 0},
+       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) - 1),
+       STATUS_INSUFFICIENT_RESOURCES, 0u},
+      {"EVENT_RELEASE_0", FSCTL_EVENT_RELEASE, 0, 0, STATUS_BUFFER_TOO_SMALL,
+       0u},
       {"EVENT_RELEASE_short", FSCTL_EVENT_RELEASE,
-       static_cast<ULONG>(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) - 1), 0},
-      {"GET_VERSION_0", FSCTL_GET_VERSION, 0, 0},
-      {"GET_VERSION_short_out", FSCTL_GET_VERSION, 0, 2},
-      {"GET_VERSION_3", FSCTL_GET_VERSION, 0, 3},
-      {"SET_DEBUG_MODE_0", FSCTL_SET_DEBUG_MODE, 0, 0},
-      {"SET_DEBUG_MODE_2", FSCTL_SET_DEBUG_MODE, 2, 0},
-      {"SET_DEBUG_MODE_3", FSCTL_SET_DEBUG_MODE, 3, 0},
+       static_cast<ULONG>(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) - 1), 0,
+       STATUS_BUFFER_TOO_SMALL, 0u},
+      {"GET_VERSION_0", FSCTL_GET_VERSION, 0, 0, STATUS_BUFFER_TOO_SMALL, 0u},
+      {"GET_VERSION_short_out", FSCTL_GET_VERSION, 0, 2,
+       STATUS_BUFFER_TOO_SMALL, 0u},
+      {"GET_VERSION_3", FSCTL_GET_VERSION, 0, 3, STATUS_BUFFER_TOO_SMALL, 0u},
+      {"SET_DEBUG_MODE_0", FSCTL_SET_DEBUG_MODE, 0, 0, STATUS_BUFFER_TOO_SMALL,
+       0u},
+      {"SET_DEBUG_MODE_2", FSCTL_SET_DEBUG_MODE, 2, 0, STATUS_BUFFER_TOO_SMALL,
+       0u},
+      {"SET_DEBUG_MODE_3", FSCTL_SET_DEBUG_MODE, 3, 0, STATUS_BUFFER_TOO_SMALL,
+       0u},
   }};
   for (const auto &tc : global_cases) {
     SCOPED_TRACE(tc.name);
+    if (tc.out_len > 0) {
+      std::memset(out_buf.data(), kRejectPoisonByte, tc.out_len);
+    }
     const FsctlOutcome out = SendFsctlBounded(
         global.value->get(), tc.code, tc.in_len > 0 ? in_zeros.data() : nullptr,
         tc.in_len, tc.out_len > 0 ? out_buf.data() : nullptr, tc.out_len,
         timeout_ms);
     EXPECT_FALSE(out.timed_out);
-    EXPECT_FALSE(out.ok());
+    EXPECT_EQ(out.status, tc.expected_status)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, tc.expected_info);
+    if (tc.out_len > 0) {
+      EXPECT_TRUE(
+          AllBytesEqual(out_buf.data(), 0, tc.out_len, kRejectPoisonByte));
+    }
   }
 
   // Part 2: Undersized disk-device FSCTLs (and short mount-point list query
@@ -1850,12 +2014,14 @@ TEST(IoctlSecurityAndBoundsSuite,
          {ULONG{1}, ULONG{8},
           static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer) - 1),
           static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1)}) {
+      SCOPED_TRACE("process_n_pull_in_len=" + std::to_string(len));
       const FsctlOutcome out =
           SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, in_zeros.data(),
                            len, nullptr, 0, timeout_ms);
       EXPECT_FALSE(out.timed_out);
       EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
           << "len=" << len << " " << fstest::core::FormatNtStatus(out.status);
+      EXPECT_EQ(out.information, 0u);
     }
 
     const std::array<ULONG, 3> short_in_codes = {
@@ -1867,6 +2033,10 @@ TEST(IoctlSecurityAndBoundsSuite,
       for (const ULONG len :
            {ULONG{0}, ULONG{1}, ULONG{4},
             static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1)}) {
+        char trace_buf[64] = {};
+        std::snprintf(trace_buf, sizeof(trace_buf), "code=0x%08lX len=%lu",
+                      code, len);
+        SCOPED_TRACE(trace_buf);
         const FsctlOutcome out =
             SendFsctlBounded(disk, code, len > 0 ? in_zeros.data() : nullptr,
                              len, nullptr, 0, timeout_ms);
@@ -1885,6 +2055,9 @@ TEST(IoctlSecurityAndBoundsSuite,
           static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
           static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 1)}) {
       SCOPED_TRACE("get_access_token_out_len=" + std::to_string(tok_out_len));
+      if (tok_out_len > 0) {
+        std::memset(out_buf.data(), kRejectPoisonByte, tok_out_len);
+      }
       const FsctlOutcome tok_out = SendFsctlBounded(
           disk, FSCTL_GET_ACCESS_TOKEN, &token_req,
           static_cast<ULONG>(sizeof(token_req)),
@@ -1893,16 +2066,32 @@ TEST(IoctlSecurityAndBoundsSuite,
       EXPECT_EQ(tok_out.status, STATUS_INVALID_PARAMETER)
           << fstest::core::FormatNtStatus(tok_out.status);
       EXPECT_EQ(tok_out.information, 0u);
+      if (tok_out_len > 0) {
+        EXPECT_TRUE(
+            AllBytesEqual(out_buf.data(), 0, tok_out_len, kRejectPoisonByte));
+      }
     }
 
     for (const ULONG metrics_len :
          {ULONG{0}, ULONG{4}, static_cast<ULONG>(sizeof(VOLUME_METRICS) - 1)}) {
+      SCOPED_TRACE("volume_metrics_out_len=" + std::to_string(metrics_len));
+      if (metrics_len > 0) {
+        std::memset(out_buf.data(), kRejectPoisonByte, metrics_len);
+      }
       const FsctlOutcome metrics_short = SendFsctlBounded(
           disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0,
           metrics_len > 0 ? out_buf.data() : nullptr, metrics_len, timeout_ms);
       EXPECT_FALSE(metrics_short.timed_out);
       EXPECT_EQ(metrics_short.status, STATUS_BUFFER_TOO_SMALL)
           << fstest::core::FormatNtStatus(metrics_short.status);
+      // PrepareOutputWithSize returns before setting IoStatus.Information when
+      // metrics_len == 0 (NULL SystemBuffer), and for async handles completing
+      // synchronously with NT_ERROR the I/O manager leaves UserIosb untouched.
+      EXPECT_EQ(metrics_short.information, 0u);
+      if (metrics_len > 0) {
+        EXPECT_TRUE(
+            AllBytesEqual(out_buf.data(), 0, metrics_len, kRejectPoisonByte));
+      }
     }
 
     ASSERT_TRUE(session.Release(timeout_ms));
@@ -2013,10 +2202,254 @@ TEST(IoctlSecurityAndBoundsSuite,
                                  /*attempt_owner_takeover=*/true);
 }
 
+bool QueryTokenIntegrityRid(HANDLE token, DWORD *rid_out) {
+  DWORD needed = 0;
+  ::GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &needed);
+  if (needed < sizeof(TOKEN_MANDATORY_LABEL)) {
+    return false;
+  }
+  std::vector<uint8_t> buf(needed, 0u);
+  if (::GetTokenInformation(token, TokenIntegrityLevel, buf.data(), needed,
+                            &needed) == FALSE) {
+    return false;
+  }
+  const auto *tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL *>(buf.data());
+  if (tml->Label.Sid == nullptr || ::IsValidSid(tml->Label.Sid) == FALSE) {
+    return false;
+  }
+  const PUCHAR count = ::GetSidSubAuthorityCount(tml->Label.Sid);
+  if (count == nullptr || *count == 0u) {
+    return false;
+  }
+  *rid_out =
+      *::GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*count - 1u));
+  return true;
+}
+
+bool QueryTokenUserSidBytes(HANDLE token, std::vector<uint8_t> *sid_out) {
+  DWORD needed = 0;
+  ::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+  if (needed < sizeof(TOKEN_USER)) {
+    return false;
+  }
+  std::vector<uint8_t> buf(needed, 0u);
+  if (::GetTokenInformation(token, TokenUser, buf.data(), needed, &needed) ==
+      FALSE) {
+    return false;
+  }
+  const auto *tu = reinterpret_cast<const TOKEN_USER *>(buf.data());
+  if (tu->User.Sid == nullptr || ::IsValidSid(tu->User.Sid) == FALSE) {
+    return false;
+  }
+  const DWORD sid_len = ::GetLengthSid(tu->User.Sid);
+  sid_out->resize(sid_len);
+  std::memcpy(sid_out->data(), tu->User.Sid, sid_len);
+  return true;
+}
+
+bool SidBytesEqual(const std::vector<uint8_t> &lhs,
+                   const std::vector<uint8_t> &rhs) {
+  if (lhs.empty() || rhs.empty()) {
+    return false;
+  }
+  return ::EqualSid(const_cast<uint8_t *>(lhs.data()),
+                    const_cast<uint8_t *>(rhs.data())) != FALSE;
+}
+
+struct TokenProbeResult {
+  std::atomic<bool> invoked{false};
+  std::atomic<bool> token_valid{false};
+  std::atomic<DWORD> open_err{ERROR_SUCCESS};
+  std::atomic<NTSTATUS> query_status{STATUS_UNSUCCESSFUL};
+  std::atomic<ACCESS_MASK> granted_access{0};
+  std::atomic<bool> impersonate_ok{false};
+  std::atomic<DWORD> impersonate_err{ERROR_SUCCESS};
+  std::atomic<bool> revert_ok{false};
+  std::atomic<bool> integrity_ok{false};
+  std::atomic<DWORD> integrity_rid{0};
+  // Written once by the single winner of invoked.exchange(true) before
+  // user_sid_ok is stored with memory_order_release.
+  std::vector<uint8_t> user_sid;
+  std::atomic<bool> user_sid_ok{false};
+};
+
+void CaptureRequestorTokenOnCreate(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &expected_key,
+    const std::function<void()> &trigger_open,
+    const std::shared_ptr<TokenProbeResult> &probe) {
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        ctx.normalized_path != expected_key ||
+        probe->invoked.exchange(true, std::memory_order_acq_rel)) {
+      return false;
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    HANDLE raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
+    if (raw_tok == nullptr || raw_tok == INVALID_HANDLE_VALUE) {
+      probe->open_err.store(::GetLastError(), std::memory_order_release);
+      return false;
+    }
+    fstest::core::UniqueHandle token(raw_tok);
+    probe->token_valid.store(true, std::memory_order_release);
+
+    const auto access_res = QueryObjectGrantedAccess(token.get());
+    probe->query_status.store(access_res.status, std::memory_order_release);
+    if (access_res.ok()) {
+      probe->granted_access.store(*access_res.value, std::memory_order_release);
+    }
+
+    DWORD rid = 0;
+    if (QueryTokenIntegrityRid(token.get(), &rid)) {
+      probe->integrity_rid.store(rid, std::memory_order_release);
+      probe->integrity_ok.store(true, std::memory_order_release);
+    }
+    if (QueryTokenUserSidBytes(token.get(), &probe->user_sid)) {
+      probe->user_sid_ok.store(true, std::memory_order_release);
+    }
+
+    ::SetLastError(ERROR_SUCCESS);
+    if (::ImpersonateLoggedOnUser(token.get()) != FALSE) {
+      probe->impersonate_ok.store(true, std::memory_order_release);
+      probe->revert_ok.store(::RevertToSelf() != FALSE,
+                             std::memory_order_release);
+    } else {
+      probe->impersonate_err.store(::GetLastError(), std::memory_order_release);
+    }
+    return false;
+  });
+  trigger_open();
+}
+
+void AssertRequestorTokenBasicValid(const TokenProbeResult &probe) {
+  ASSERT_TRUE(probe.invoked.load(std::memory_order_acquire))
+      << "kCreate hook never observed probe file";
+  ASSERT_TRUE(probe.token_valid.load(std::memory_order_acquire))
+      << "DokanOpenRequestorToken failed: "
+      << fstest::core::FormatWin32Error(
+             probe.open_err.load(std::memory_order_acquire));
+  const NTSTATUS q_st = probe.query_status.load(std::memory_order_acquire);
+  ASSERT_EQ(q_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(q_st);
+  EXPECT_TRUE(probe.impersonate_ok.load(std::memory_order_acquire))
+      << "ImpersonateLoggedOnUser failed: "
+      << fstest::core::FormatWin32Error(
+             probe.impersonate_err.load(std::memory_order_acquire));
+  EXPECT_TRUE(probe.revert_ok.load(std::memory_order_acquire));
+}
+
+bool OpenProbeReadOnly(const std::wstring &target, std::string *detail_out) {
+  fstest::core::UniqueHandle h(::CreateFileW(target.c_str(), GENERIC_READ,
+                                             kShareAll, nullptr, OPEN_EXISTING,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!h.valid()) {
+    *detail_out = "CreateFileW failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, RequestorTokenOpenAndImpersonateSucceeds) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"TokenBasicVol");
+  fs->SeedFile(L"\\token_probe_self.bin", {'s'});
+  fs->SeedFile(L"\\token_probe_low_il.bin", {'l'});
+  fs->SeedFile(L"\\token_probe_std_user.bin", {'u'});
+
+  HANDLE self_tok_raw = nullptr;
+  ASSERT_NE(
+      ::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &self_tok_raw),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle self_tok(self_tok_raw);
+  std::vector<uint8_t> self_sid;
+  ASSERT_TRUE(QueryTokenUserSidBytes(self_tok.get(), &self_sid));
+  DWORD self_rid = 0;
+  ASSERT_TRUE(QueryTokenIntegrityRid(self_tok.get(), &self_rid));
+  ASSERT_NE(self_rid, static_cast<DWORD>(SECURITY_MANDATORY_LOW_RID));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"token_probe_self.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\TOKEN_PROBE_SELF.BIN",
+        [&] {
+          std::string open_err;
+          ASSERT_TRUE(OpenProbeReadOnly(target, &open_err)) << open_err;
+        },
+        probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+    ASSERT_TRUE(probe->user_sid_ok.load(std::memory_order_acquire));
+    EXPECT_TRUE(SidBytesEqual(probe->user_sid, self_sid));
+  }
+
+  // Low-IL impersonated open confirms the returned token belongs to the caller
+  // rather than the host server process.
+  {
+    fstest::core::UniqueHandle low_il;
+    ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"token_probe_low_il.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\TOKEN_PROBE_LOW_IL.BIN",
+        [&] {
+          RunImpersonatedCheck("low_il_requestor_token", low_il.get(),
+                               /*is_primary=*/true, timeout_ms,
+                               [target](std::string *detail_out) {
+                                 return OpenProbeReadOnly(target, detail_out);
+                               });
+        },
+        probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+    ASSERT_TRUE(probe->integrity_ok.load(std::memory_order_acquire));
+    EXPECT_EQ(probe->integrity_rid.load(std::memory_order_acquire),
+              static_cast<DWORD>(SECURITY_MANDATORY_LOW_RID));
+  }
+
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+    fstest::core::UniqueHandle user_tok;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_tok, &error))
+        << error;
+    std::vector<uint8_t> user_sid;
+    ASSERT_TRUE(QueryTokenUserSidBytes(user_tok.get(), &user_sid));
+    ASSERT_FALSE(SidBytesEqual(user_sid, self_sid));
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"token_probe_std_user.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\TOKEN_PROBE_STD_USER.BIN",
+        [&] {
+          RunImpersonatedCheck("standard_local_user_requestor_token",
+                               user_tok.get(),
+                               /*is_primary=*/true, timeout_ms,
+                               [target](std::string *detail_out) {
+                                 return OpenProbeReadOnly(target, detail_out);
+                               });
+        },
+        probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+    ASSERT_TRUE(probe->user_sid_ok.load(std::memory_order_acquire));
+    EXPECT_TRUE(SidBytesEqual(probe->user_sid, user_sid));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 // Known dokan3.sys privilege-escalation gap tracked as GAP-08 (#1350) in
 // baselines/dokan_driver.json: DokanGetAccessToken calls ObOpenObjectByPointer
-// with GENERIC_ALL from KernelMode, granting mutation rights on the requestor's
-// token handle.
+// with GENERIC_ALL from KernelMode, granting excessive rights on the
+// requestor's token handle.
 TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"TokenRightsVol");
@@ -2027,87 +2460,30 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  struct TokenProbeResult {
-    std::atomic<bool> invoked{false};
-    std::atomic<bool> token_valid{false};
-    std::atomic<DWORD> open_err{ERROR_SUCCESS};
-    std::atomic<NTSTATUS> query_status{STATUS_UNSUCCESSFUL};
-    std::atomic<ACCESS_MASK> granted_access{0};
-    std::atomic<bool> impersonate_ok{false};
-    std::atomic<DWORD> impersonate_err{ERROR_SUCCESS};
-    std::atomic<bool> revert_ok{false};
-  };
   auto probe = std::make_shared<TokenProbeResult>();
-  const DWORD self_pid = ::GetCurrentProcessId();
-  {
-    ScopedClearHooks clear_hooks{fs};
-    fs->SetHook(FsOp::kCreate, [probe, self_pid](const OpContext &ctx,
-                                                 NTSTATUS *) {
-      if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
-          ctx.normalized_path != L"\\TOKEN_PROBE.BIN" ||
-          probe->invoked.exchange(true, std::memory_order_acq_rel)) {
-        return false;
-      }
-      ::SetLastError(ERROR_SUCCESS);
-      HANDLE raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
-      if (raw_tok == nullptr || raw_tok == INVALID_HANDLE_VALUE) {
-        probe->open_err.store(::GetLastError(), std::memory_order_release);
-        return false;
-      }
-      fstest::core::UniqueHandle token(raw_tok);
-      probe->token_valid.store(true, std::memory_order_release);
+  const std::wstring target = mount.Path(L"token_probe.bin");
+  CaptureRequestorTokenOnCreate(
+      fs, L"\\TOKEN_PROBE.BIN",
+      [&] {
+        std::string open_err;
+        ASSERT_TRUE(OpenProbeReadOnly(target, &open_err)) << open_err;
+      },
+      probe);
+  ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
 
-      const auto access_res = QueryObjectGrantedAccess(token.get());
-      probe->query_status.store(access_res.status, std::memory_order_release);
-      if (access_res.ok()) {
-        probe->granted_access.store(*access_res.value,
-                                    std::memory_order_release);
-      }
-
-      ::SetLastError(ERROR_SUCCESS);
-      if (::ImpersonateLoggedOnUser(token.get()) != FALSE) {
-        probe->impersonate_ok.store(true, std::memory_order_release);
-        probe->revert_ok.store(::RevertToSelf() != FALSE,
-                               std::memory_order_release);
-      } else {
-        probe->impersonate_err.store(::GetLastError(),
-                                     std::memory_order_release);
-      }
-      return false;
-    });
-
-    const std::wstring target = mount.Path(L"token_probe.bin");
-    fstest::core::UniqueHandle h(
-        ::CreateFileW(target.c_str(), GENERIC_READ, kShareAll, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
-  }
-
-  ASSERT_TRUE(probe->invoked.load(std::memory_order_acquire))
-      << "kCreate hook never observed \\token_probe.bin";
-  ASSERT_TRUE(probe->token_valid.load(std::memory_order_acquire))
-      << "DokanOpenRequestorToken failed: "
-      << fstest::core::FormatWin32Error(
-             probe->open_err.load(std::memory_order_acquire));
-  const NTSTATUS q_st = probe->query_status.load(std::memory_order_acquire);
-  ASSERT_EQ(q_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(q_st);
-  EXPECT_TRUE(probe->impersonate_ok.load(std::memory_order_acquire))
-      << "ImpersonateLoggedOnUser failed: "
-      << fstest::core::FormatWin32Error(
-             probe->impersonate_err.load(std::memory_order_acquire));
-  EXPECT_TRUE(probe->revert_ok.load(std::memory_order_acquire));
-
-  constexpr ACCESS_MASK kForbiddenMutationRights =
-      WRITE_DAC | WRITE_OWNER | DELETE | TOKEN_ADJUST_PRIVILEGES |
-      TOKEN_ADJUST_GROUPS | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID |
-      TOKEN_ASSIGN_PRIMARY;
+  // Allowlist only read/impersonation rights (TOKEN_DUPLICATE is permitted
+  // because ImpersonateLoggedOnUser requires TOKEN_QUERY | TOKEN_DUPLICATE on a
+  // primary token), rejecting mutation, ACCESS_SYSTEM_SECURITY, and generic
+  // bits.
+  constexpr ACCESS_MASK kMaxAllowedRequestorTokenRights =
+      TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
+      READ_CONTROL | SYNCHRONIZE;
   const ACCESS_MASK granted =
       probe->granted_access.load(std::memory_order_acquire);
-  const ACCESS_MASK leaked = granted & kForbiddenMutationRights;
+  const ACCESS_MASK leaked = granted & ~kMaxAllowedRequestorTokenRights;
   EXPECT_EQ(leaked, 0u) << "Requestor token granted excessive rights "
                         << "(granted=0x" << std::hex << granted
-                        << ", forbidden_overlap=0x" << leaked << std::dec
-                        << ")";
+                        << ", disallowed_bits=0x" << leaked << std::dec << ")";
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
@@ -2137,6 +2513,8 @@ struct DuplicateEventWriteState {
   std::atomic<bool> dup_timed_out{false};
   std::atomic<NTSTATUS> dup_nt{STATUS_UNSUCCESSFUL};
   std::atomic<ULONG_PTR> dup_info{0};
+  std::atomic<bool> dup_buf_untouched{true};
+  std::atomic<bool> client_alloc_failed{false};
   std::atomic<bool> write_ok{false};
   std::atomic<DWORD> write_err{ERROR_SUCCESS};
   std::atomic<DWORD> write_bytes{0};
@@ -2185,7 +2563,7 @@ void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
           std::memory_order_release);
     }
 
-    std::vector<uint8_t> dup_buf(req_len, 0);
+    std::vector<uint8_t> dup_buf(req_len, kRejectPoisonByte);
     const FsctlOutcome dup =
         SendFsctlBounded(st->disk.get(), FSCTL_EVENT_WRITE, &req,
                          static_cast<ULONG>(sizeof(req)), dup_buf.data(),
@@ -2193,6 +2571,10 @@ void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
     st->dup_timed_out.store(dup.timed_out, std::memory_order_release);
     st->dup_nt.store(dup.status, std::memory_order_release);
     st->dup_info.store(dup.information, std::memory_order_release);
+    const size_t tail_start = std::min<size_t>(dup.information, req_len);
+    st->dup_buf_untouched.store(
+        AllBytesEqual(dup_buf.data(), tail_start, req_len, kRejectPoisonByte),
+        std::memory_order_release);
   }
   st->tested.store(true, std::memory_order_release);
 }
@@ -2223,13 +2605,17 @@ void HandleNonWriteEventWriteProbe(
   EVENT_INFORMATION req{};
   req.StructSize = sizeof(req);
   req.SerialNumber = serial_number;
-  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, kRejectPoisonByte);
   const FsctlOutcome res = SendFsctlBounded(
       st->disk.get(), FSCTL_EVENT_WRITE, &req, static_cast<ULONG>(sizeof(req)),
       out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
   st->dup_timed_out.store(res.timed_out, std::memory_order_release);
   st->dup_nt.store(res.status, std::memory_order_release);
   st->dup_info.store(res.information, std::memory_order_release);
+  const size_t tail_start = std::min<size_t>(res.information, out_buf.size());
+  st->dup_buf_untouched.store(AllBytesEqual(out_buf.data(), tail_start,
+                                            out_buf.size(), kRejectPoisonByte),
+                              std::memory_order_release);
   st->tested.store(true, std::memory_order_release);
 }
 
@@ -2290,7 +2676,7 @@ void RunDuplicateEventWritePump(
       ULONG out_len = 0;
       if (st->mode == EventWriteProbeMode::kShortWriteOutput && req_len > 1) {
         out_len = req_len - 1u;
-        short_buf.resize(out_len, 0u);
+        short_buf.resize(out_len, kRejectPoisonByte);
         out_ptr = short_buf.data();
       }
       const FsctlOutcome ew = SendFsctlBounded(
@@ -2299,6 +2685,12 @@ void RunDuplicateEventWritePump(
       st->dup_timed_out.store(ew.timed_out, std::memory_order_release);
       st->dup_nt.store(ew.status, std::memory_order_release);
       st->dup_info.store(ew.information, std::memory_order_release);
+      if (out_len > 0) {
+        const size_t tail_start = std::min<size_t>(ew.information, out_len);
+        st->dup_buf_untouched.store(AllBytesEqual(short_buf.data(), tail_start,
+                                                  out_len, kRejectPoisonByte),
+                                    std::memory_order_release);
+      }
       st->tested.store(true, std::memory_order_release);
       reply.Status = STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -2311,6 +2703,7 @@ void RunDuplicateEventWriteClient(
     const std::shared_ptr<DuplicateEventWriteState> &st) {
   VirtualBuffer buf(kLargeWriteSize);
   if (buf.ptr == nullptr) {
+    st->client_alloc_failed.store(true, std::memory_order_release);
     st->client_done.store(true, std::memory_order_release);
     return;
   }
@@ -2402,6 +2795,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(pump.Join(timeout_ms));
   ASSERT_TRUE(client.Join(timeout_ms));
 
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
   ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
       << "large IRP_MJ_WRITE never observed";
   ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
@@ -2419,6 +2813,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_EQ(dup_nt, STATUS_INVALID_PARAMETER)
       << fstest::core::FormatNtStatus(dup_nt);
   EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(st->dup_buf_untouched.load(std::memory_order_acquire));
 
   EXPECT_TRUE(st->write_ok.load(std::memory_order_acquire))
       << fstest::core::FormatWin32Error(
@@ -2484,6 +2879,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(pump.Join(timeout_ms));
   ASSERT_TRUE(client.Join(timeout_ms));
 
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
   ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
       << "target IRP_MJ_CREATE never observed";
   ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
@@ -2493,6 +2889,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_EQ(probe_nt, STATUS_INVALID_PARAMETER)
       << fstest::core::FormatNtStatus(probe_nt);
   EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(st->dup_buf_untouched.load(std::memory_order_acquire));
   EXPECT_TRUE(st->write_ok.load(std::memory_order_acquire))
       << "probed IRP_MJ_CREATE did not complete cleanly";
 
@@ -2577,12 +2974,14 @@ void RunEventWriteProbeExpectStatus(const char *label, EventWriteProbeMode mode,
         st->target = target;
         RunDuplicateEventWriteClient(st);
       }));
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
   ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
       << label << ": target IRP never observed";
   EXPECT_FALSE(st->dup_timed_out.load(std::memory_order_acquire));
   const NTSTATUS got = st->dup_nt.load(std::memory_order_acquire);
   EXPECT_EQ(got, expected_status) << fstest::core::FormatNtStatus(got);
   EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(st->dup_buf_untouched.load(std::memory_order_acquire));
 }
 
 TEST(IoctlSecurityAndBoundsSuite, EventWriteRejectsShortAndNullOutputBuffers) {
@@ -2600,6 +2999,7 @@ struct GetAccessTokenOnReadState {
   std::atomic<bool> timed_out{false};
   std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
   std::atomic<ULONG_PTR> information{0};
+  std::atomic<bool> client_alloc_failed{false};
   std::atomic<bool> stop{false};
   std::atomic<bool> client_done{false};
 };
@@ -2676,9 +3076,13 @@ TEST(IoctlSecurityAndBoundsSuite, NonCreateSerialGetAccessTokenRejected) {
       },
       [probe, timeout_ms](const std::wstring &target) {
         VirtualBuffer buf(kBlockSize);
+        if (buf.ptr == nullptr) {
+          probe->client_alloc_failed.store(true, std::memory_order_release);
+          probe->client_done.store(true, std::memory_order_release);
+          return;
+        }
         const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
-        while (buf.ptr != nullptr &&
-               !probe->observed.load(std::memory_order_acquire) &&
+        while (!probe->observed.load(std::memory_order_acquire) &&
                !probe->stop.load(std::memory_order_acquire) &&
                ::GetTickCount64() < deadline) {
           auto h = OpenNtObject(
@@ -2695,6 +3099,7 @@ TEST(IoctlSecurityAndBoundsSuite, NonCreateSerialGetAccessTokenRejected) {
         }
         probe->client_done.store(true, std::memory_order_release);
       }));
+  EXPECT_FALSE(probe->client_alloc_failed.load(std::memory_order_acquire));
   ASSERT_TRUE(probe->observed.load(std::memory_order_acquire))
       << "target IRP_MJ_READ never observed";
   EXPECT_FALSE(probe->timed_out.load(std::memory_order_acquire));

@@ -64,16 +64,14 @@ class MountSlot {
   bool abandoned_ = false;
 };
 
-// RAII guard that abandons a MountSlot on scope exit unless Disarm() is called.
+// RAII guard that, on scope exit while armed, abandons a MountSlot (and marks a
+// fatal harness leak) only if its mount point is still registered or cannot be
+// queried; otherwise releases the slot normally.
 class SlotAbandonGuard {
  public:
   explicit SlotAbandonGuard(MountSlot *slot, bool armed = true) noexcept
       : slot_(slot), armed_(armed) {}
-  ~SlotAbandonGuard() {
-    if (armed_ && slot_ != nullptr) {
-      slot_->Abandon();
-    }
-  }
+  ~SlotAbandonGuard();
 
   SlotAbandonGuard(const SlotAbandonGuard &) = delete;
   SlotAbandonGuard &operator=(const SlotAbandonGuard &) = delete;

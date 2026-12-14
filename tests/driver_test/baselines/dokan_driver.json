@@ -39,6 +39,10 @@
           "reason": "DokanGlobalEventRelease checks (Length / sizeof(WCHAR)) < 4 before checking WCHAR alignment, so odd byte lengths in {1, 3, 5, 7} release the mount (#1401).",
           "gap": "GAP-05"
         },
+        "IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsZeroMountPointLength": {
+          "reason": "DokanGlobalEventRelease enters the short drive branch for Length == 0 and reads Buffer[0], releasing the matching drive mount (#1401).",
+          "gap": "GAP-05"
+        },
         "IoctlSecurityAndBoundsSuite.MountDevLinkIoctlsRejectUserModeCallers": {
           "reason": "IOCTL_MOUNTDEV_LINK_CREATED and IOCTL_MOUNTDEV_LINK_DELETED do not check RequestorMode == KernelMode or caller authorization (#1401).",
           "gap": "GAP-20"
@@ -48,7 +52,7 @@
           "gap": "GAP-21"
         },
         "IoctlSecurityAndBoundsSuite.RequestorTokenDoesNotGrantMutationRights": {
-          "reason": "DokanGetAccessToken calls ObOpenObjectByPointer with GENERIC_ALL in KernelMode, granting token mutation rights (WRITE_DAC, WRITE_OWNER, DELETE, TOKEN_ADJUST_*) to user mode (#1350).",
+          "reason": "DokanGetAccessToken calls ObOpenObjectByPointer with GENERIC_ALL in KernelMode, granting rights outside the read/impersonation allowlist to user mode (#1350).",
           "gap": "GAP-08"
         },
         "IoctlSecurityAndBoundsSuite.StorageQueryPropertyValidatesOutputBufferAndPopulatesDescriptor": {
@@ -60,11 +64,11 @@
           "gap": "GAP-27"
         },
         "IoctlSecurityAndBoundsSuite.VolumeLabelAndQueryOverflowMatchNtfsContract": {
-          "reason": "FileFsVolumeInformation overflow reports truncated VolumeLabelLength (and STATUS_SUCCESS when Dcb->VolumeLabel is NULL), while FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs.",
+          "reason": "FileFsVolumeInformation overflow reports truncated VolumeLabelLength (and STATUS_SUCCESS when Dcb->VolumeLabel is NULL), while FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs (#1495).",
           "gap": "GAP-18"
         },
         "NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames": {
-          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report.",
+          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report (#1544).",
           "gap": "GAP-33",
           "allow_xpass": true
         },
@@ -81,7 +85,7 @@
           "gap": "GAP-13"
         },
         "NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames": {
-          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report.",
+          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report (#1544).",
           "gap": "GAP-33",
           "allow_xpass": true
         },
@@ -129,8 +133,16 @@
           "reason": "Pre-mount System Volume Information rejection in DokanDispatchCreate uses case-sensitive StartsWith, returning STATUS_SUCCESS dummy handles for case variants.",
           "gap": "GAP-29"
         },
-        "TeardownAndMountSuite.VolumeLockUnlockAndDismountContract": {
-          "reason": "FSCTL_LOCK_VOLUME and FSCTL_UNLOCK_VOLUME return STATUS_SUCCESS unconditionally without tracking Vcb lock ownership, and FSCTL_DISMOUNT_VOLUME is unhandled (#1412).",
+        "TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles": {
+          "reason": "FSCTL_DISMOUNT_VOLUME is unhandled in DokanVolumeUserFsRequest and does not invalidate open handles with STATUS_VOLUME_DISMOUNTED (#1412).",
+          "gap": "GAP-09"
+        },
+        "TeardownAndMountSuite.VolumeLockRejectsBusyAndConcurrentOpens": {
+          "reason": "FSCTL_LOCK_VOLUME returns STATUS_SUCCESS unconditionally without rejecting busy volumes or blocking concurrent opens (#1412).",
+          "gap": "GAP-09"
+        },
+        "TeardownAndMountSuite.VolumeUnlockOwnershipAndCloseAutoUnlock": {
+          "reason": "FSCTL_UNLOCK_VOLUME returns STATUS_SUCCESS unconditionally instead of STATUS_NOT_LOCKED for non-owners or unlocked volumes, and lock state is not tracked across handle close (#1412).",
           "gap": "GAP-09"
         }
       }

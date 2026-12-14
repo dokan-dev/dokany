@@ -21,8 +21,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/dokan_loader.h"
 
+#include "harness/test_config.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
+#include "fstest/suite/test_metadata.h"
+
+#include <gtest/gtest.h>
 
 #include <atomic>
 #include <cstdio>
@@ -34,6 +38,17 @@ namespace {
 
 const DokanApi *g_dokan_api = nullptr;
 std::atomic<bool> g_has_abandoned_mounts{false};
+std::atomic<bool> g_has_harness_leaks{false};
+
+void RecordFatalProperty(const char *key) noexcept {
+  if (!IsRunningGtestCase()) {
+    return;
+  }
+  try {
+    ::testing::Test::RecordProperty(key, "1");
+  } catch (...) {
+  }
+}
 
 template <typename Fn>
 bool LoadExport(HMODULE module, const char *name, Fn *out,
@@ -197,10 +212,10 @@ bool DokanRuntime::Initialize(const std::wstring &override_path,
 }
 
 void DokanRuntime::Shutdown() noexcept {
-  if (HasAbandonedMounts()) {
+  if (HasAbandonedMounts() || HasHarnessLeaks()) {
     std::fprintf(stderr,
                  "[DokanRuntime] Skipping DokanShutdown() and FreeLibrary() "
-                 "because a timed-out mount was abandoned.\n");
+                 "because a mount, worker, or async request was abandoned.\n");
     initialized_ = false;
     api_ = DokanApi{};
     return;
@@ -228,6 +243,34 @@ void MarkMountAbandoned() noexcept {
 
 bool HasAbandonedMounts() noexcept {
   return g_has_abandoned_mounts.load(std::memory_order_acquire);
+}
+
+void MarkHarnessLeaked() noexcept {
+  g_has_harness_leaks.store(true, std::memory_order_release);
+}
+
+bool HasHarnessLeaks() noexcept {
+  return g_has_harness_leaks.load(std::memory_order_acquire);
+}
+
+bool IsRunningGtestCase() noexcept {
+  if (!GetTestConfig().helper_mode.empty()) {
+    return false;
+  }
+  try {
+    const ::testing::UnitTest *ut = ::testing::UnitTest::GetInstance();
+    return ut != nullptr && ut->current_test_info() != nullptr;
+  } catch (...) {
+    return false;
+  }
+}
+
+void RecordFatalSetupFailure() noexcept {
+  RecordFatalProperty(fstest::kFatalSetupProperty);
+}
+
+void RecordFatalTeardownFailure() noexcept {
+  RecordFatalProperty(fstest::kFatalTeardownProperty);
 }
 
 }  // namespace dokan_driver_test

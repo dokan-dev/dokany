@@ -105,4 +105,19 @@ void SetDokanApi(const DokanApi *api) noexcept;
 void MarkMountAbandoned() noexcept;
 bool HasAbandonedMounts() noexcept;
 
+// Records that a worker thread, mount slot, or overlapped kernel request failed
+// to drain and was intentionally abandoned so teardown skips FreeLibrary() and
+// the runner exits with code 1 even on baselined XFAIL tests.
+void MarkHarnessLeaked() noexcept;
+bool HasHarnessLeaks() noexcept;
+
+// Returns true only in the test-runner process while a GoogleTest test is
+// executing (false in --helper subprocesses before InitGoogleTest).
+bool IsRunningGtestCase() noexcept;
+
+// Marks the active GoogleTest case with fstest_fatal_setup/teardown so
+// infrastructure failures cannot be masked by an XFAIL baseline entry.
+void RecordFatalSetupFailure() noexcept;
+void RecordFatalTeardownFailure() noexcept;
+
 }  // namespace dokan_driver_test

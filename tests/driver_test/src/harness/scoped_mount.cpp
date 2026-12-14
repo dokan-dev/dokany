@@ -50,10 +50,18 @@ struct ScopedMount::PinnedMountContext {
 };
 
 ScopedMount::~ScopedMount() {
-  std::string err;
-  if (!Unmount(GetTestConfig().timeout_ms, &err)) {
-    std::fprintf(stderr, "[ScopedMount] teardown failure: %s\n", err.c_str());
-    ADD_FAILURE() << "[ScopedMount] teardown failure: " << err;
+  try {
+    std::string err;
+    if (!Unmount(GetTestConfig().timeout_ms, &err)) {
+      std::fprintf(stderr, "[ScopedMount] teardown failure: %s\n", err.c_str());
+      if (IsRunningGtestCase()) {
+        ADD_FAILURE() << "[ScopedMount] teardown failure: " << err;
+      }
+    }
+  } catch (...) {
+    slot_.Abandon();
+    MarkMountAbandoned();
+    RecordFatalTeardownFailure();
   }
 }
 
@@ -61,11 +69,13 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
                         const MountConfig &config, std::string *error_out) {
   if (instance_ != nullptr) {
     *error_out = "ScopedMount already holds an active mount.";
+    RecordFatalSetupFailure();
     return false;
   }
   const auto &api = GetDokanApi();
   if (!api.loaded()) {
     *error_out = "dokan3.dll is not loaded.";
+    RecordFatalSetupFailure();
     return false;
   }
 
@@ -76,6 +86,7 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
                         ? MountSlot::ReserveJunctionDir(&reserved, error_out)
                         : MountSlot::ReserveDriveLetter(&reserved, error_out);
     if (!ok) {
+      RecordFatalSetupFailure();
       return false;
     }
     target = reserved.mount_point();
@@ -121,6 +132,7 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
     *error_out = "DokanCreateFileSystem failed for '" +
                  fstest::core::WideToUtf8(target) + "' with status " +
                  std::to_string(rc);
+    RecordFatalSetupFailure();
     return false;
   }
 
@@ -140,6 +152,7 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
     if (!unmount_err.empty()) {
       *error_out += " (unmount: " + unmount_err + ")";
     }
+    RecordFatalSetupFailure();
     return false;
   }
   const std::wstring assigned = fs_->MountedPoint();
@@ -161,8 +174,14 @@ bool ScopedMount::UnmountKeepHandle(DWORD timeout_ms, std::string *error_out) {
     fs_->DisarmAndReleaseAllHooks();
   }
   const auto &api = GetDokanApi();
+  bool remove_failed = false;
+  DWORD remove_err = ERROR_SUCCESS;
   if (api.IsFileSystemRunning(instance_) != FALSE) {
-    api.RemoveMountPoint(mount_point_.c_str());
+    ::SetLastError(ERROR_SUCCESS);
+    if (api.RemoveMountPoint(mount_point_.c_str()) == FALSE) {
+      remove_failed = true;
+      remove_err = ::GetLastError();
+    }
   }
   const DWORD wait_rc = api.WaitForFileSystemClosed(instance_, timeout_ms);
   if (wait_rc != WAIT_OBJECT_0) {
@@ -172,11 +191,17 @@ bool ScopedMount::UnmountKeepHandle(DWORD timeout_ms, std::string *error_out) {
       *error_out = "Timed out waiting for unmount of '" +
                    fstest::core::WideToUtf8(mount_point_) +
                    "' (wait_rc=" + std::to_string(wait_rc) +
-                   ", active_callbacks=" + active + ")";
+                   ", active_callbacks=" + active;
+      if (remove_failed) {
+        *error_out += ", RemoveMountPoint=FALSE [" +
+                      fstest::core::FormatWin32Error(remove_err) + "]";
+      }
+      *error_out += ")";
     }
     // Intentionally keep instance_ and pinned_context_ alive so late kernel
     // completions cannot dereference torn-down options, operations, or fs state
     // while subsequent tests proceed on a fresh mount slot.
+    RecordFatalTeardownFailure();
     MarkMountAbandoned();
     instance_ = nullptr;
     closed_wait_complete_ = false;
@@ -272,6 +297,7 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
     const ULONGLONG now = ::GetTickCount64();
     if (now >= deadline) {
       *error_out = "timed out waiting for user-mode Create dispatch readiness";
+      RecordFatalSetupFailure();
       return false;
     }
     const DWORD step =

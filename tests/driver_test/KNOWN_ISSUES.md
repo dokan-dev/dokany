@@ -21,10 +21,15 @@ All entries follow the `schema_version: 1` baseline schema documented in
   `--xpass-policy=fail` so stale entries are pruned promptly.
 - `skip_crash: true` excludes a test from execution (either across all builds or
   on the pinned `os_min_build` / `os_max_build` range) where it triggers a
-  kernel hang or BugCheck.
+  kernel hang or BugCheck; entries using it must cite a `GAP-XX` section and a
+  filed `#NNN` tracking issue.
 - `allow_xpass: true` is reserved for genuine race conditions whose reproduction
   rate is nondeterministic; entries using it must still cite a `GAP-XX` section
   and a tracking issue.
+
+Retired identifiers are not reused: `GAP-12` (the `DokanEventWrite`
+cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
+`f89cc0d9`.
 
 ---
 
@@ -46,7 +51,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-17](#gap-17-open-descendant-directory-rename-succeeds) | Open-Descendant Directory Rename Succeeds | Unfiled | Medium |
-| [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | Unfiled | Medium |
+| [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-20](#gap-20-ioctl_mountdev_link_created-and-link_deleted-accept-user-mode-callers) | IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-lacks-caller-authorization-checks) | FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
@@ -55,7 +60,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | Unfiled | Medium |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | Unfiled | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
-| [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | Unfiled | High |
+| [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -127,18 +132,19 @@ gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
 
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
-In `sys/event.c` (`DokanGlobalEventRelease`), the short drive-letter branch
-checks `(szMountPoint->Length / sizeof(WCHAR)) < 4` before checking
-`(szMountPoint->Length % sizeof(WCHAR)) != 0`. An odd `Length` in `{1, 3, 5, 7}`
-therefore bypasses WCHAR alignment validation and releases the drive named by
-`Buffer[0]`. Executes live and fails with exit `3` (`XPASS`) once alignment is
-enforced for all lengths.
+In `sys/notification.c` (`DokanGlobalEventRelease`), the short drive-letter
+branch checks `(szMountPoint->Length / sizeof(WCHAR)) < 4` before checking
+`Length == 0` or `(szMountPoint->Length % sizeof(WCHAR)) != 0`. `Length == 0`
+and odd byte lengths in `{1, 3, 5, 7}` therefore bypass validation and release
+the drive named by `Buffer[0]`. Executes live and fails with exit `3` (`XPASS`)
+once alignment and non-zero length are enforced for all inputs.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength` (`dokan_driver`)
+- `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsZeroMountPointLength` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -207,7 +213,9 @@ and dismount semantics are wired into `VcbCondition`.
 
 **Covered Tests:**
 
-- `TeardownAndMountSuite.VolumeLockUnlockAndDismountContract` (`dokan_driver`)
+- `TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles` (`dokan_driver`)
+- `TeardownAndMountSuite.VolumeLockRejectsBusyAndConcurrentOpens` (`dokan_driver`)
+- `TeardownAndMountSuite.VolumeUnlockOwnershipAndCloseAutoUnlock` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -355,7 +363,7 @@ concurrency race tests
 
 ### GAP-18: Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS
 
-**Tracking Issue:** Unfiled
+**Tracking Issue:** [#1495](https://github.com/dokan-dev/dokany/issues/1495)
 
 Per `[MS-FSCC]` 2.5.5 and 2.5.9 (see also `GAP-31` in
 `tests/fstest/CONFORMANCE_GAPS.md:1181-1219`), overflowing
@@ -563,7 +571,7 @@ open-descendant renames with `STATUS_ACCESS_DENIED`.
 
 ### GAP-33: Unsynchronized Directory Rename Tears Notify Relative Names
 
-**Tracking Issue:** Unfiled
+**Tracking Issue:** [#1544](https://github.com/dokan-dev/dokany/issues/1544)
 
 `DokanNotifyChangeDirectory` (`sys/directory.c:238-246`) registers the uncopied
 `&fcb->FileName` `UNICODE_STRING` pointer in `FsRtlNotifyFullChangeDirectory`,

@@ -11,17 +11,23 @@ Verifies five invariants across tests/driver_test/:
      `gap` matching `^GAP-[0-9]{2,}$`, valid `os_min_build`/`os_max_build`,
      `arch`, `allow_xpass`, `skip_crash`, and never both `skip_crash` and
      `allow_xpass`).
-  3. Every baselined test ID exists as a `TEST(...)` or `TEST_F(...)` inside
-     tests/driver_test/src/suites/*.cpp (zero orphan IDs), and zero suites use
-     GTest's `DISABLED_` prefix (known issues belong in baselines/dokan_driver.json
-     so XPASS detection stays active).
+  3. Every baselined test ID exists as an uncommented `TEST(...)` or
+     `TEST_F(...)` inside tests/driver_test/src/suites/*.cpp (zero orphan IDs),
+     no unsupported parameterized/typed test macros (`TEST_P`, `TYPED_TEST`,
+     `TYPED_TEST_P`) appear, and zero suites use GTest's `DISABLED_` prefix
+     (known issues belong in baselines/dokan_driver.json so XPASS detection
+     stays active).
   4. KNOWN_ISSUES.md Executive Summary rows match all `### GAP-XX:` sections
-     1-to-1, every JSON `"gap"` references an existing section, and every
-     section's `**Covered Tests:**` block matches the manifest (regenerable via
-     `--sync`).
+     1-to-1 with valid GitHub heading anchors and matching tracking-issue links,
+     every JSON `"gap"` references an existing section, filed gaps' `#NNN`
+     issue numbers appear in their JSON `"reason"` strings, `allow_xpass` and
+     `skip_crash` entries cite a filed `#NNN` tracking issue (never `Unfiled`),
+     and every section's `**Covered Tests:**` block matches the manifest
+     (regenerable via `--sync`).
   5. `--self-test` verifies rejection of malformed JSON, invalid schema fields,
-     orphan IDs, DISABLED_ tests, missing/extra GAP sections, and Covered Tests
-     drift.
+     orphan IDs, commented-out tests, unsupported macros, DISABLED_ tests,
+     broken anchors, tracking-issue mismatches, unfiled `allow_xpass` /
+     `skip_crash` entries, missing/extra GAP sections, and Covered Tests drift.
 """
 
 from __future__ import annotations
@@ -35,17 +41,35 @@ import sys
 import tempfile
 from typing import Any
 
+CPP_NON_CODE_RE = re.compile(
+    r'(?<![0-9A-Za-z_])(?:u8|[uUL])?R"([^\s()\\]*)\(.*?\)\1"'
+    r'|"(?:\\\r?\n|\\[^\r\n]|[^"\\\r\n])*"'
+    r"|(?<![0-9A-Za-z_])(?:u8|[uUL])?'(?:\\\r?\n|\\[^\r\n]|[^'\\\r\n])+'"
+    r"|//(?:\\\r?\n|[^\n])*"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
 TEST_DECL_RE = re.compile(
     r"^[ \t]*TEST(?:_F)?\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
     re.MULTILINE,
 )
+UNSUPPORTED_TEST_RE = re.compile(
+    r"^[ \t]*(TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\("
+    r"\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+    re.MULTILINE,
+)
 GAP_ID_RE = re.compile(r"^GAP-[0-9]{2,}$")
 SUMMARY_ROW_RE = re.compile(
-    r"^\|\s*\[(GAP-[0-9]{2,})\]\(#[^)]+\)\s*\|", re.MULTILINE
+    r"^\|\s*\[(GAP-[0-9]{2,})\]\(#([^)\n]+)\)\s*\|[^|\n]*\|([^|\n]*)\|",
+    re.MULTILINE,
 )
 SECTION_HEADING_RE = re.compile(
     r"^###\s+(GAP-[0-9]{2,}):\s+(.+)$", re.MULTILINE
 )
+TRACKING_ISSUE_LINE_RE = re.compile(
+    r"^\*\*Tracking Issue:\*\*\s*(.+)$", re.MULTILINE
+)
+ISSUE_REF_RE = re.compile(r"(?<![0-9A-Za-z_])#([0-9]+)\b")
 COVERED_BLOCK_RE = re.compile(
     r"(\*\*Covered Tests:\*\*\n\n)(?:- [^\n]+(?:\n|$)(?:[ \t]+[^\n]+(?:\n|$))*)*",
     re.MULTILINE,
@@ -113,20 +137,48 @@ def _is_valid_test_id(tid: str) -> bool:
   return 0 < dot < len(tid) - 1
 
 
-def _collect_suite_tests(suites_dir: Path) -> tuple[set[str], list[str]]:
+def _mask_cpp_comments_and_literals(text: str) -> str:
+  """Replace C++ comments and literals with spaces, preserving newlines."""
+  return CPP_NON_CODE_RE.sub(
+      lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+      text,
+  )
+
+
+def _github_heading_slug(heading_text: str) -> str:
+  """Compute the GitHub Flavored Markdown anchor slug for an ASCII heading."""
+  lowered = heading_text.strip().lower()
+  stripped = re.sub(r"[^a-z0-9 _-]", "", lowered)
+  return stripped.replace(" ", "-")
+
+
+def _extract_issue_refs(text: str) -> frozenset[str]:
+  return frozenset(f"#{m.group(1)}" for m in ISSUE_REF_RE.finditer(text))
+
+
+def _collect_suite_tests(
+    suites_dir: Path,
+) -> tuple[set[str], list[str], list[str]]:
   test_ids: set[str] = set()
   disabled: list[str] = []
+  unsupported: list[str] = []
   if not suites_dir.is_dir():
-    return test_ids, disabled
+    return test_ids, disabled, unsupported
   for cpp in sorted(suites_dir.glob("*.cpp")):
-    text = cpp.read_text(encoding="utf-8")
-    for match in TEST_DECL_RE.finditer(text):
+    scan_text = _mask_cpp_comments_and_literals(cpp.read_text(encoding="utf-8"))
+    for match in UNSUPPORTED_TEST_RE.finditer(scan_text):
+      macro, suite, name = match.group(1), match.group(2), match.group(3)
+      tid = f"{suite}.{name}"
+      unsupported.append(f"{cpp.name}: {macro}({suite}, {name})")
+      if suite.startswith("DISABLED_") or name.startswith("DISABLED_"):
+        disabled.append(f"{cpp.name}: {tid}")
+    for match in TEST_DECL_RE.finditer(scan_text):
       suite, name = match.group(1), match.group(2)
       tid = f"{suite}.{name}"
       test_ids.add(tid)
       if suite.startswith("DISABLED_") or name.startswith("DISABLED_"):
         disabled.append(f"{cpp.name}: {tid}")
-  return test_ids, disabled
+  return test_ids, disabled, unsupported
 
 
 def _format_build_modifier(lo: Any, hi: Any) -> str | None:
@@ -365,8 +417,9 @@ def _validate_markdown_structure(
     text: str,
     gap_to_entries: dict[str, list[tuple[str, str, dict[str, Any]]]],
     errors: list[str],
-) -> list[re.Match[str]]:
-  summary_gaps = SUMMARY_ROW_RE.findall(text)
+) -> tuple[list[re.Match[str]], dict[str, frozenset[str] | None]]:
+  summary_matches = list(SUMMARY_ROW_RE.finditer(text))
+  summary_gaps = [m.group(1) for m in summary_matches]
   section_matches = list(SECTION_HEADING_RE.finditer(text))
   section_gaps = [m.group(1) for m in section_matches]
 
@@ -378,6 +431,30 @@ def _validate_markdown_structure(
     errors.append(
         f"{md_path}: Executive Summary GAPs {summary_gaps} != section GAPs {section_gaps}"
     )
+
+  expected_slugs = {
+      m.group(1): _github_heading_slug(f"{m.group(1)}: {m.group(2)}")
+      for m in section_matches
+  }
+  summary_issues: dict[str, frozenset[str] | None] = {}
+  for m in summary_matches:
+    gap_id, anchor, tracking_cell = m.group(1), m.group(2), m.group(3).strip()
+    expected_slug = expected_slugs.get(gap_id)
+    if expected_slug is not None and anchor != expected_slug:
+      errors.append(
+          f"{md_path}: Executive Summary anchor '#{anchor}' for {gap_id} "
+          f"does not match heading slug '#{expected_slug}'"
+      )
+    if tracking_cell == "Unfiled":
+      summary_issues[gap_id] = None
+    else:
+      refs = _extract_issue_refs(tracking_cell)
+      if not refs:
+        errors.append(
+            f"{md_path}: Executive Summary Tracking Issue for {gap_id} must "
+            f"be 'Unfiled' or cite '#<digits>', got {tracking_cell!r}"
+        )
+      summary_issues[gap_id] = refs
 
   json_gaps = set(gap_to_entries)
   doc_gaps = set(section_gaps)
@@ -391,7 +468,62 @@ def _validate_markdown_structure(
     errors.append(
         f"{md_path}: unused section(s) absent from JSON: {unused_in_doc}"
     )
-  return section_matches
+  return section_matches, summary_issues
+
+
+def _validate_section_tracking_issue(
+    md_path: Path,
+    gap_id: str,
+    section_body: str,
+    summary_issues: dict[str, frozenset[str] | None],
+    entries: list[tuple[str, str, dict[str, Any]]],
+    errors: list[str],
+) -> None:
+  ti_match = TRACKING_ISSUE_LINE_RE.search(section_body)
+  if ti_match is None:
+    errors.append(f"{md_path}: section {gap_id} missing '**Tracking Issue:**'")
+    return
+  ti_value = ti_match.group(1).strip()
+  if ti_value == "Unfiled":
+    sec_refs: frozenset[str] | None = None
+  else:
+    sec_refs = _extract_issue_refs(ti_value)
+    if not sec_refs:
+      errors.append(
+          f"{md_path}: section {gap_id} '**Tracking Issue:**' must be "
+          f"'Unfiled' or cite '#<digits>', got {ti_value!r}"
+      )
+      return
+
+  summary_val = summary_issues.get(gap_id, False)
+  if summary_val is not False and summary_val != frozenset() and (
+      summary_val != sec_refs
+  ):
+    summary_fmt = sorted(summary_val) if summary_val else "Unfiled"
+    sec_fmt = sorted(sec_refs) if sec_refs else "Unfiled"
+    errors.append(
+        f"{md_path}: {gap_id} Executive Summary Tracking Issue "
+        f"({summary_fmt}) != section Tracking Issue ({sec_fmt})"
+    )
+
+  for target, tid, entry in entries:
+    ctx = f"target '{target}' entry '{tid}' ({gap_id})"
+    reason = entry.get("reason", "")
+    reason_refs = _extract_issue_refs(reason) if isinstance(reason, str) else frozenset()
+    needs_issue = (
+        entry.get("allow_xpass") is True or entry.get("skip_crash") is True
+    )
+    if needs_issue and not sec_refs:
+      errors.append(
+          f"{ctx}: entries with 'allow_xpass' or 'skip_crash' must link a "
+          "filed '#<digits>' tracking issue in KNOWN_ISSUES.md (not Unfiled)"
+      )
+    if sec_refs and not sec_refs.issubset(reason_refs):
+      missing = sorted(sec_refs - reason_refs)
+      errors.append(
+          f"{ctx}: 'reason' must cite KNOWN_ISSUES.md tracking issue(s) "
+          f"{missing}"
+      )
 
 
 def _sync_single_section(
@@ -431,7 +563,7 @@ def _check_or_sync_markdown(
   text = _read_markdown_text(md_path, errors)
   if text is None:
     return
-  section_matches = _validate_markdown_structure(
+  section_matches, summary_issues = _validate_markdown_structure(
       md_path, text, gap_to_entries, errors
   )
   if not section_matches:
@@ -448,11 +580,16 @@ def _check_or_sync_markdown(
     )
     new_chunks.append(text[cursor:start])
     gap_id = match.group(1)
+    section_body = text[start:end]
+    gap_entries = gap_to_entries.get(gap_id, [])
+    _validate_section_tracking_issue(
+        md_path, gap_id, section_body, summary_issues, gap_entries, errors
+    )
     updated_body = _sync_single_section(
         md_path,
         gap_id,
-        text[start:end],
-        gap_to_entries.get(gap_id, []),
+        section_body,
+        gap_entries,
         sync,
         errors,
     )
@@ -470,9 +607,13 @@ def validate_driver_test_dir(
     driver_test_dir: Path, sync: bool = False
 ) -> list[str]:
   errors: list[str] = []
-  known_tests, disabled_tests = _collect_suite_tests(
+  known_tests, disabled_tests, unsupported_tests = _collect_suite_tests(
       driver_test_dir / "src" / "suites"
   )
+  for u in unsupported_tests:
+    errors.append(
+        f"Unsupported parameterized/typed test macro ({u}); use TEST or TEST_F"
+    )
   for d in disabled_tests:
     errors.append(
         f"DISABLED_ test found ({d}); track known issues in "
@@ -564,7 +705,7 @@ def _run_self_tests() -> None:
                 "description": "test",
                 "xfails": {
                     "SampleSuite.CaseA": {
-                        "reason": "Known race",
+                        "reason": "Known race (#1)",
                         "gap": "GAP-01",
                         "os_min_build": 26100,
                         "os_max_build": 26100,
@@ -584,6 +725,7 @@ def _run_self_tests() -> None:
         "| :--- | :--- | :--- | :--- |\n"
         "| [GAP-01](#gap-01-sample) | Sample | #1 | Crash |\n\n"
         "### GAP-01: Sample\n\n"
+        "**Tracking Issue:** #1\n\n"
         "**Covered Tests:**\n\n"
         "- `SampleSuite.CaseA` (`dokan_driver`) (`skip_crash`, build `== 26100`)\n"
     )
@@ -608,12 +750,64 @@ def _run_self_tests() -> None:
     _assert_rejected(root, "unused section(s)")
     (root / "KNOWN_ISSUES.md").write_text(valid_md, encoding="utf-8")
 
-    # Reject DISABLED_ test
+    # Reject broken Executive Summary anchor and tracking-issue mismatches
+    (root / "KNOWN_ISSUES.md").write_text(
+        valid_md.replace("#gap-01-sample", "#gap-01-wrong"), encoding="utf-8"
+    )
+    _assert_rejected(root, "does not match heading slug")
+    (root / "KNOWN_ISSUES.md").write_text(
+        valid_md.replace("**Tracking Issue:** #1", "**Tracking Issue:** #99"),
+        encoding="utf-8",
+    )
+    _assert_rejected(root, "!= section Tracking Issue")
+    (root / "KNOWN_ISSUES.md").write_text(
+        valid_md.replace("| #1 |", "| Unfiled |").replace(
+            "**Tracking Issue:** #1", "**Tracking Issue:** Unfiled"
+        ),
+        encoding="utf-8",
+    )
+    _assert_rejected(root, "must link a filed")
+    (root / "KNOWN_ISSUES.md").write_text(valid_md, encoding="utf-8")
+
+    missing_ref = json.loads(json.dumps(valid_json))
+    missing_ref["targets"]["dokan_driver"]["xfails"]["SampleSuite.CaseA"][
+        "reason"
+    ] = "Known race without issue ref"
+    (root / "baselines" / "dokan_driver.json").write_text(
+        json.dumps(missing_ref, indent=2) + "\n", encoding="utf-8"
+    )
+    _assert_rejected(root, "must cite KNOWN_ISSUES.md tracking issue")
+    (root / "baselines" / "dokan_driver.json").write_text(
+        json.dumps(valid_json, indent=2) + "\n", encoding="utf-8"
+    )
+
+    # Ignore commented-out and string-literal TEST() declarations
+    (root / "src" / "suites" / "sample_test.cpp").write_text(
+        "// TEST(SampleSuite, CaseA) {}\n"
+        "/* TEST(SampleSuite, DISABLED_Ghost) {} */\n"
+        'const char* kDoc = "TEST(SampleSuite, CaseA) {}";\n'
+        "TEST(SampleSuite, CaseB) {}\n",
+        encoding="utf-8",
+    )
+    errs = validate_driver_test_dir(root)
+    assert any("not found" in e for e in errs), f"Expected orphan, got: {errs}"
+    assert not any("DISABLED_" in e for e in errs), (
+        f"Commented DISABLED_ should be ignored, got: {errs}"
+    )
+
+    # Reject DISABLED_ test and unsupported TEST_P / TYPED_TEST macros
     (root / "src" / "suites" / "sample_test.cpp").write_text(
         "TEST(SampleSuite, CaseA) {}\nTEST(SampleSuite, DISABLED_CaseB) {}\n",
         encoding="utf-8",
     )
     _assert_rejected(root, "DISABLED_")
+    (root / "src" / "suites" / "sample_test.cpp").write_text(
+        "TEST(SampleSuite, CaseA) {}\nTEST_P(ParamSuite, DISABLED_CaseP) {}\n",
+        encoding="utf-8",
+    )
+    errs = validate_driver_test_dir(root)
+    assert any("Unsupported parameterized/typed" in e for e in errs), errs
+    assert any("DISABLED_" in e for e in errs), errs
 
     # Multi-bullet --sync preserves markdownlint comments and '---' separators
     (root / "src" / "suites" / "sample_test.cpp").write_text(
@@ -623,11 +817,11 @@ def _run_self_tests() -> None:
         encoding="utf-8",
     )
     valid_json["targets"]["dokan_driver"]["xfails"]["SampleSuite.CaseB"] = {
-        "reason": "Second test on GAP-01",
+        "reason": "Second test on GAP-01 (#1)",
         "gap": "GAP-01",
     }
     valid_json["targets"]["dokan_driver"]["xfails"]["SampleSuite.CaseC"] = {
-        "reason": "Second gap",
+        "reason": "Second gap (unfiled allowed without allow_xpass/skip_crash)",
         "gap": "GAP-02",
     }
     (root / "baselines" / "dokan_driver.json").write_text(
@@ -639,9 +833,10 @@ def _run_self_tests() -> None:
         "| Cluster | Title | Tracking Issue | Severity |\n"
         "| :--- | :--- | :--- | :--- |\n"
         "| [GAP-01](#gap-01-sample) | Sample | #1 | Crash |\n"
-        "| [GAP-02](#gap-02-other) | Other | #2 | Medium |\n\n"
+        "| [GAP-02](#gap-02-other) | Other | Unfiled | Medium |\n\n"
         "---\n\n"
         "### GAP-01: Sample\n\n"
+        "**Tracking Issue:** #1\n\n"
         "<!-- markdownlint-disable MD013 -->\n\n"
         "**Covered Tests:**\n\n"
         "- `SampleSuite.CaseA` (`dokan_driver`) (`skip_crash`, build `== 20348`)\n"
@@ -649,6 +844,7 @@ def _run_self_tests() -> None:
         "<!-- markdownlint-enable MD013 -->\n\n"
         "---\n\n"
         "### GAP-02: Other\n\n"
+        "**Tracking Issue:** Unfiled\n\n"
         "**Covered Tests:**\n\n"
         "- `SampleSuite.CaseC` (`dokan_driver`)\n"
     )
