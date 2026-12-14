@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ios>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -243,6 +244,50 @@ bool HasAceForSid(PSECURITY_DESCRIPTOR sd, PSID target_sid) {
   return false;
 }
 
+constexpr BYTE kAllInheritFlags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
+                                  INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE;
+
+::testing::AssertionResult CheckDaclAceCount(PSECURITY_DESCRIPTOR sd,
+                                             DWORD expected_ace_count) {
+  PACL dacl = nullptr;
+  ACL_SIZE_INFORMATION acl_info{};
+  if (!GetDaclAndInfo(sd, &dacl, &acl_info)) {
+    return ::testing::AssertionFailure() << "DACL missing or unreadable";
+  }
+  if (acl_info.AceCount != expected_ace_count) {
+    return ::testing::AssertionFailure()
+           << "DACL AceCount=" << acl_info.AceCount << ", expected "
+           << expected_ace_count;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CheckAutoInheritedDacl(PSECURITY_DESCRIPTOR sd,
+                                                  DWORD expected_ace_count) {
+  auto count_res = CheckDaclAceCount(sd, expected_ace_count);
+  if (!count_res) {
+    return count_res;
+  }
+  SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+  DWORD rev = 0;
+  if (::GetSecurityDescriptorControl(sd, &ctrl, &rev) == FALSE) {
+    return ::testing::AssertionFailure()
+           << "GetSecurityDescriptorControl failed: "
+           << core::FormatWin32Error(::GetLastError());
+  }
+  if ((ctrl & SE_DACL_AUTO_INHERITED) == 0) {
+    return ::testing::AssertionFailure()
+           << "Expected SE_DACL_AUTO_INHERITED set in control=0x" << std::hex
+           << ctrl;
+  }
+  if ((ctrl & SE_DACL_PROTECTED) != 0) {
+    return ::testing::AssertionFailure()
+           << "Expected SE_DACL_PROTECTED clear in control=0x" << std::hex
+           << ctrl;
+  }
+  return ::testing::AssertionSuccess();
+}
+
 bool HasAnyUnmappedGenericRightsAce(PSECURITY_DESCRIPTOR sd) {
   PACL dacl = nullptr;
   ACL_SIZE_INFORMATION acl_info{};
@@ -368,9 +413,13 @@ QueryCurrentTokenPrimaryGroupSid() {
 }
 
 // Duplicates the current process token into an impersonation token lowered to
-// the Low mandatory integrity level (S-1-16-4096). Lowering the integrity
-// level of a duplicated token requires no privilege.
-core::Win32Result<core::UniqueHandle> CreateLowIntegrityImpersonationToken() {
+// `integrity_sid_str` (e.g. Low S-1-16-4096 or Medium S-1-16-8192), optionally
+// removing `strip_privilege` (tolerating ERROR_NOT_ALL_ASSIGNED) on the
+// duplicated token without mutating the process token. Lowering (or keeping
+// equal) a duplicated token's integrity level needs no privilege.
+core::Win32Result<core::UniqueHandle> CreateIntegrityImpersonationToken(
+    std::wstring_view integrity_sid_str,
+    const wchar_t *strip_privilege = nullptr) {
   core::Win32Result<core::UniqueHandle> result{};
   core::UniqueHandle proc_token;
   if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
@@ -378,33 +427,76 @@ core::Win32Result<core::UniqueHandle> CreateLowIntegrityImpersonationToken() {
     result.error = ::GetLastError();
     return result;
   }
+  DWORD desired_access =
+      TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT;
+  if (strip_privilege != nullptr) {
+    desired_access |= TOKEN_ADJUST_PRIVILEGES;
+  }
   core::UniqueHandle low_token;
-  if (::DuplicateTokenEx(proc_token.get(),
-                         TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
-                             TOKEN_ADJUST_DEFAULT,
-                         nullptr, SecurityImpersonation, TokenImpersonation,
+  if (::DuplicateTokenEx(proc_token.get(), desired_access, nullptr,
+                         SecurityImpersonation, TokenImpersonation,
                          low_token.put()) == FALSE) {
     result.error = ::GetLastError();
     return result;
   }
-  auto low_sid = StringToSid(L"S-1-16-4096"); // Low Mandatory Level
-  if (!low_sid) {
-    result.error = low_sid.error;
+  auto il_sid = StringToSid(integrity_sid_str);
+  if (!il_sid) {
+    result.error = il_sid.error;
+    return result;
+  }
+  const DWORD sid_len = ::GetLengthSid(il_sid.value->get());
+  if (sid_len > SECURITY_MAX_SID_SIZE) {
+    result.error = ERROR_INVALID_SID;
+    return result;
+  }
+  static_assert(alignof(TOKEN_MANDATORY_LABEL) >= alignof(SID));
+  static_assert(sizeof(TOKEN_MANDATORY_LABEL) % alignof(SID) == 0);
+  alignas(TOKEN_MANDATORY_LABEL) uint8_t
+      label_buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+  uint8_t *sid_dst = label_buf + sizeof(TOKEN_MANDATORY_LABEL);
+  if (::CopySid(sid_len, sid_dst, il_sid.value->get()) == FALSE) {
+    result.error = ::GetLastError();
     return result;
   }
   TOKEN_MANDATORY_LABEL label{};
-  label.Label.Sid = low_sid.value->get();
+  label.Label.Sid = sid_dst;
   label.Label.Attributes = SE_GROUP_INTEGRITY;
-  const DWORD label_size =
-      static_cast<DWORD>(sizeof(label)) + ::GetLengthSid(low_sid.value->get());
-  if (::SetTokenInformation(low_token.get(), TokenIntegrityLevel, &label,
+  std::memcpy(label_buf, &label, sizeof(label));
+  const DWORD label_size = static_cast<DWORD>(sizeof(label)) + sid_len;
+  if (::SetTokenInformation(low_token.get(), TokenIntegrityLevel, label_buf,
                             label_size) == FALSE) {
     result.error = ::GetLastError();
     return result;
   }
+  if (strip_privilege != nullptr) {
+    LUID luid{};
+    if (::LookupPrivilegeValueW(nullptr, strip_privilege, &luid) == FALSE) {
+      result.error = ::GetLastError();
+      return result;
+    }
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+    ::SetLastError(ERROR_SUCCESS);
+    if (::AdjustTokenPrivileges(low_token.get(), FALSE, &tp, 0, nullptr,
+                                nullptr) == FALSE) {
+      result.error = ::GetLastError();
+      return result;
+    }
+    const DWORD adj_err = ::GetLastError();
+    if (adj_err != ERROR_SUCCESS && adj_err != ERROR_NOT_ALL_ASSIGNED) {
+      result.error = adj_err;
+      return result;
+    }
+  }
   result.error = ERROR_SUCCESS;
   result.value = std::move(low_token);
   return result;
+}
+
+core::Win32Result<core::UniqueHandle> CreateLowIntegrityImpersonationToken() {
+  return CreateIntegrityImpersonationToken(L"S-1-16-4096");
 }
 
 // Picks a well-known service SID (NT AUTHORITY\LOCAL SERVICE, S-1-5-19; fall
@@ -778,14 +870,13 @@ TEST_F(SecurityAclTest, DaclInheritanceFromParentDirectory) {
   {
     auto buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
     ASSERT_WIN32_OK(buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2)) << "child_file";
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                   INHERITED_ACE, kAllInheritFlags,
                                    FILE_GENERIC_READ, wd_sid.value->get()),
               0);
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                   INHERITED_ACE, kAllInheritFlags,
                                    FILE_ALL_ACCESS, user_sid.value->get()),
               0);
   }
@@ -796,15 +887,17 @@ TEST_F(SecurityAclTest, DaclInheritanceFromParentDirectory) {
   {
     auto buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
     ASSERT_WIN32_OK(buf);
-    EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
-                                       INHERITED_ACE,
-                                   0, FILE_GENERIC_READ, wd_sid.value->get()),
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2)) << "child_dir";
+    constexpr BYTE kDirForbidden = INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE;
+    EXPECT_GE(FindMatchingAceIndex(
+                  buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                  kDirForbidden, FILE_GENERIC_READ, wd_sid.value->get()),
               0);
-    EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
-                                       INHERITED_ACE,
-                                   0, FILE_ALL_ACCESS, user_sid.value->get()),
+    EXPECT_GE(FindMatchingAceIndex(
+                  buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                  kDirForbidden, FILE_ALL_ACCESS, user_sid.value->get()),
               0);
   }
 
@@ -940,14 +1033,46 @@ TEST_F(SecurityAclTest, WriteDataAndAppendDataAccessEnforcement) {
     auto ad = core::CreateWin32File(path, FILE_APPEND_DATA, core::kShareAll,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(ad);
+    char rd_buf[4]{};
+    DWORD rd_bytes = 0;
+    EXPECT_WIN32_ERROR(
+        ::ReadFile(ad.value->get(), rd_buf, sizeof(rd_buf), &rd_bytes, nullptr),
+        ERROR_ACCESS_DENIED);
     auto wr = core::WriteAllBytes(ad.value->get(), "+tail", 5);
     ASSERT_WIN32_OK(wr);
+    // An explicit OVERLAPPED offset of 0 on a FILE_APPEND_DATA-only handle
+    // still appends at EOF rather than overwriting offset 0.
+    OVERLAPPED ov = MakeOffsetOverlapped(0);
+    DWORD app_bytes = 0;
+    ASSERT_WIN32_TRUE(::WriteFile(ad.value->get(), "!end", 4, &app_bytes, &ov));
+    EXPECT_EQ(app_bytes, DWORD{4});
+  }
+
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
+  EXPECT_TRUE(helpers::CheckFileContents(path, "seed+tail!end"));
+
+  // Symmetric DACL granting FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+  // READ_CONTROL | SYNCHRONIZE (0x00120082) allows FILE_WRITE_DATA overwrite
+  // while blocking FILE_APPEND_DATA.
+  constexpr DWORD kWriteOnlyMask =
+      FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+  static_assert(kWriteOnlyMask == 0x00120082UL);
+  ASSERT_WIN32_OK(core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
+                                    L"D:P(A;;0x00120082;;;WD)"));
+  {
+    ExpectAccessDeniedOpen(path, FILE_APPEND_DATA);
+
+    auto wd_h = core::CreateWin32File(path, FILE_WRITE_DATA, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(wd_h);
+    ASSERT_WIN32_OK(core::WriteAllBytes(wd_h.value->get(), "SEED", 4));
   }
 
   ASSERT_WIN32_OK(
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
   dacl_guard.DisarmAndClose();
-  EXPECT_TRUE(helpers::CheckFileContents(path, "seed+tail"));
+  EXPECT_TRUE(helpers::CheckFileContents(path, "SEED+tail!end"));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 & Win32 File Security — deleting a file succeeds
@@ -1217,6 +1342,25 @@ TEST_F(SecurityAclTest, SaclGetAndSet) {
   ASSERT_WIN32_OK(sddl);
   // Generic GA maps to file-specific FA in NTFS audit ACEs.
   EXPECT_EQ(*sddl.value, L"S:P(AU;FA;FA;;;WD)");
+
+  // Even while SeSecurityPrivilege is enabled on the token, a handle lacking
+  // ACCESS_SYSTEM_SECURITY cannot query or set SACL_SECURITY_INFORMATION.
+  {
+    auto h_no_sacl = core::NtOpenFilePath(
+        TestNtPath(L"sacl_test.dat"), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+        core::kShareAll, 0);
+    ASSERT_NT_STATUS(h_no_sacl.status, STATUS_SUCCESS);
+    std::vector<uint8_t> buf(256, 0);
+    ULONG needed = 0;
+    EXPECT_NT_STATUS(core::Ntdll().NtQuerySecurityObject(
+                         h_no_sacl.value->get(), SACL_SECURITY_INFORMATION,
+                         buf.data(), static_cast<ULONG>(buf.size()), &needed),
+                     STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(core::Ntdll().NtSetSecurityObject(
+                         h_no_sacl.value->get(), SACL_SECURITY_INFORMATION,
+                         sacl_sd.value->get()),
+                     STATUS_ACCESS_DENIED);
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 & Win32 File Security — a NULL DACL grants all
@@ -1387,6 +1531,24 @@ TEST_F(SecurityAclTest, InheritanceFlagsInheritOnlyAndNoPropagate) {
   ASSERT_WIN32_OK(
       core::SetFileSddl(io_dir, DACL_SECURITY_INFORMATION,
                         L"D:P(D;OIIO;0x00000001;;;WD)(A;OICI;FA;;;WD)"));
+  {
+    auto dir_buf = QueryRawFileSecurity(io_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(dir_buf);
+    EXPECT_TRUE(CheckDaclAceCount(dir_buf.value->data(), 2)) << "io_dir";
+    EXPECT_GE(
+        FindMatchingAceIndex(
+            dir_buf.value->data(), ACCESS_DENIED_ACE_TYPE,
+            OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE,
+            CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERITED_ACE,
+            FILE_READ_DATA, wd_sid.value->get()),
+        0);
+    EXPECT_GE(FindMatchingAceIndex(
+                  dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                  INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE | INHERITED_ACE,
+                  FILE_ALL_ACCESS, wd_sid.value->get()),
+              0);
+  }
 
   // Listing io_dir succeeds because the Deny 0x1 ACE has INHERIT_ONLY_ACE.
   {
@@ -1401,6 +1563,19 @@ TEST_F(SecurityAclTest, InheritanceFlagsInheritOnlyAndNoPropagate) {
   auto io_leaf_guard =
       core::ScopedDaclRestore::Arm(TestNtPath(L"io_parent\\leaf.dat"));
   ASSERT_TRUE(io_leaf_guard.armed());
+  {
+    auto leaf_buf = QueryRawFileSecurity(io_leaf, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(leaf_buf);
+    EXPECT_TRUE(CheckDaclAceCount(leaf_buf.value->data(), 2)) << "io_leaf";
+    EXPECT_GE(FindMatchingAceIndex(leaf_buf.value->data(),
+                                   ACCESS_DENIED_ACE_TYPE, 0, kAllInheritFlags,
+                                   FILE_READ_DATA, wd_sid.value->get()),
+              0);
+    EXPECT_GE(FindMatchingAceIndex(leaf_buf.value->data(),
+                                   ACCESS_ALLOWED_ACE_TYPE, 0, kAllInheritFlags,
+                                   FILE_ALL_ACCESS, wd_sid.value->get()),
+              0);
+  }
   ExpectAccessDeniedOpen(io_leaf, GENERIC_READ);
 
   ASSERT_WIN32_OK(core::SetFileSddl(io_leaf, DACL_SECURITY_INFORMATION,
@@ -1410,9 +1585,60 @@ TEST_F(SecurityAclTest, InheritanceFlagsInheritOnlyAndNoPropagate) {
                                     L"D:P(A;OICI;FA;;;WD)"));
   io_dir_guard.DisarmAndClose();
 
-  // Part B: NP (NO_PROPAGATE_INHERIT_ACE) propagates 1 level to child_dir
-  // (stripping OI/CI), and does NOT propagate to grandchild_dir or
-  // grandchild.dat.
+  // Part A2: CIIO does not apply to parent or child files, and becomes
+  // effective (CI|ID, without IO) on a child directory.
+  {
+    const std::wstring ciio_dir = TestPath(L"ciio_parent");
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(ciio_dir.c_str(), nullptr));
+    auto ciio_guard = core::ScopedDaclRestore::Arm(TestNtPath(L"ciio_parent"));
+    ASSERT_TRUE(ciio_guard.armed());
+    ASSERT_WIN32_OK(SetProtectedInheritableDacl(
+        ciio_dir, L"D:P(D;CIIO;0x00000001;;;WD)(A;OICI;FA;;;WD)"));
+    ASSERT_WIN32_OK(core::ListDirectoryWin32(ciio_dir));
+
+    const std::wstring ciio_child_dir = ciio_dir + L"\\child_dir";
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(ciio_child_dir.c_str(), nullptr));
+    auto ciio_child_guard =
+        core::ScopedDaclRestore::Arm(TestNtPath(L"ciio_parent\\child_dir"));
+    ASSERT_TRUE(ciio_child_guard.armed());
+    {
+      auto buf =
+          QueryRawFileSecurity(ciio_child_dir, DACL_SECURITY_INFORMATION);
+      ASSERT_WIN32_OK(buf);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "ciio_child_dir";
+      EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_DENIED_ACE_TYPE,
+                                     CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                                     OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE |
+                                         NO_PROPAGATE_INHERIT_ACE,
+                                     FILE_LIST_DIRECTORY, wd_sid.value->get()),
+                0);
+      auto denied_list = core::ListDirectoryWin32(ciio_child_dir);
+      EXPECT_FALSE(denied_list);
+      EXPECT_WIN32_ERROR_CODE(denied_list.error, ERROR_ACCESS_DENIED);
+    }
+
+    const std::wstring ciio_child_file = ciio_dir + L"\\child.dat";
+    ASSERT_WIN32_OK(core::WriteFileContents(ciio_child_file, "ciio-file"));
+    {
+      auto buf =
+          QueryRawFileSecurity(ciio_child_file, DACL_SECURITY_INFORMATION);
+      ASSERT_WIN32_OK(buf);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 1))
+          << "ciio_child_file";
+      EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                                     INHERITED_ACE, kAllInheritFlags,
+                                     FILE_ALL_ACCESS, wd_sid.value->get()),
+                0);
+    }
+
+    ciio_child_guard.RestoreNow();
+    ciio_guard.RestoreNow();
+  }
+
+  // Part B: NP (NO_PROPAGATE_INHERIT_ACE) propagates 1 level to child_dir and
+  // child_file (stripping OI|CI|NP), and does NOT propagate to grandchild_dir
+  // or grandchild.dat.
   const std::wstring np_root = TestPath(L"np_root");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(np_root.c_str(), nullptr));
   auto np_root_guard = core::ScopedDaclRestore::Arm(TestNtPath(L"np_root"));
@@ -1425,17 +1651,37 @@ TEST_F(SecurityAclTest, InheritanceFlagsInheritOnlyAndNoPropagate) {
   {
     auto buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
     ASSERT_WIN32_OK(buf);
-    // Child dir inherits AU 0x8 with INHERITED_ACE and OI|CI cleared by NP.
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2)) << "np child_dir";
+    // Child dir inherits AU 0x8 with INHERITED_ACE and OI|CI|IO|NP cleared.
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                   INHERITED_ACE, kAllInheritFlags,
                                    FILE_READ_EA, au_sid.value->get()),
               0);
-    // Non-NP WD FA ACE still carries OI|CI|ID.
+    // Non-NP WD FA ACE still carries OI|CI|ID (without IO|NP).
+    EXPECT_GE(FindMatchingAceIndex(
+                  buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                  INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE, FILE_ALL_ACCESS,
+                  wd_sid.value->get()),
+              0);
+  }
+
+  const std::wstring child_file = np_root + L"\\child.dat";
+  ASSERT_WIN32_OK(core::CreateWin32File(child_file, GENERIC_WRITE,
+                                        core::kShareAll, CREATE_NEW,
+                                        FILE_ATTRIBUTE_NORMAL));
+  {
+    auto buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+        << "np child_file";
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
-                                       INHERITED_ACE,
-                                   0, FILE_ALL_ACCESS, wd_sid.value->get()),
+                                   INHERITED_ACE, kAllInheritFlags,
+                                   FILE_READ_EA, au_sid.value->get()),
+              0);
+    EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                                   INHERITED_ACE, kAllInheritFlags,
+                                   FILE_ALL_ACCESS, wd_sid.value->get()),
               0);
   }
 
@@ -1446,17 +1692,32 @@ TEST_F(SecurityAclTest, InheritanceFlagsInheritOnlyAndNoPropagate) {
                                         core::kShareAll, CREATE_NEW,
                                         FILE_ATTRIBUTE_NORMAL));
 
-  // Neither grandchild receives the NP AU 0x8 ACE, while both receive WD FA.
-  for (const std::wstring &gc : {grandchild_dir, grandchild_file}) {
-    auto buf = QueryRawFileSecurity(gc, DACL_SECURITY_INFORMATION);
-    ASSERT_WIN32_OK(buf);
-    EXPECT_EQ(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   0, 0, FILE_READ_EA, au_sid.value->get()),
-              -1);
-    EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE, 0, FILE_ALL_ACCESS,
-                                   wd_sid.value->get()),
+  // Neither grandchild receives any AU ACE, while both receive only WD FA.
+  {
+    auto dir_buf =
+        QueryRawFileSecurity(grandchild_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(dir_buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(dir_buf.value->data(), 1))
+        << "np grandchild_dir";
+    EXPECT_FALSE(HasAceForSid(dir_buf.value->data(), au_sid.value->get()));
+    EXPECT_GE(FindMatchingAceIndex(
+                  dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                  INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE, FILE_ALL_ACCESS,
+                  wd_sid.value->get()),
               0);
+
+    auto file_buf =
+        QueryRawFileSecurity(grandchild_file, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(file_buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(file_buf.value->data(), 1))
+        << "np grandchild_file";
+    EXPECT_FALSE(HasAceForSid(file_buf.value->data(), au_sid.value->get()));
+    EXPECT_GE(
+        FindMatchingAceIndex(file_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                             INHERITED_ACE, kAllInheritFlags, FILE_ALL_ACCESS,
+                             wd_sid.value->get()),
+        0);
   }
 
   np_root_guard.RestoreNow();
@@ -1469,6 +1730,7 @@ TEST_F(SecurityAclTest, GranularAttributeAndEaAccessRightsEnforcement) {
 
   const std::wstring path = TestPath(L"granular_attr_ea.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "attr-ea-data"));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
   auto dacl_guard =
       core::ScopedDaclRestore::Arm(TestNtPath(L"granular_attr_ea.dat"));
   ASSERT_TRUE(dacl_guard.armed());
@@ -1480,9 +1742,15 @@ TEST_F(SecurityAclTest, GranularAttributeAndEaAccessRightsEnforcement) {
   // Reading data succeeds.
   EXPECT_TRUE(helpers::CheckFileContents(path, "attr-ea-data"));
 
-  // SetFileAttributesW and FILE_WRITE_ATTRIBUTES / FILE_WRITE_EA opens fail.
+  // SetFileAttributesW and FILE_WRITE_ATTRIBUTES / FILE_WRITE_EA opens fail,
+  // leaving FILE_ATTRIBUTE_HIDDEN unset.
   EXPECT_WIN32_ERROR(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN),
                      ERROR_ACCESS_DENIED);
+  {
+    auto attrs = core::QueryWin32Attributes(path);
+    ASSERT_WIN32_OK(attrs);
+    EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_HIDDEN, DWORD{0});
+  }
   ExpectAccessDeniedOpen(path, FILE_WRITE_ATTRIBUTES);
   ExpectAccessDeniedOpen(path, FILE_WRITE_EA);
 
@@ -1492,15 +1760,43 @@ TEST_F(SecurityAclTest, GranularAttributeAndEaAccessRightsEnforcement) {
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
                         L"D:P(D;;0x00000010;;;WD)(A;;0x00120189;;;WD)"));
 
+  const FILETIME ft = core::MakeUtcFileTime(2025, 6, 15);
   ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_ARCHIVE));
   {
     auto h = core::CreateWin32File(path, FILE_WRITE_ATTRIBUTES, core::kShareAll,
                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h);
-    const FILETIME ft = core::MakeUtcFileTime(2025, 6, 15);
     EXPECT_WIN32_TRUE(::SetFileTime(h.value->get(), nullptr, nullptr, &ft));
   }
+  {
+    auto info = core::QueryInfoByPath(path);
+    ASSERT_WIN32_OK(info);
+    EXPECT_NE(info.value->dwFileAttributes & FILE_ATTRIBUTE_ARCHIVE, DWORD{0});
+    EXPECT_EQ(core::FileTimeToU64(info.value->ftLastWriteTime),
+              core::FileTimeToU64(ft));
+  }
   ExpectAccessDeniedOpen(path, FILE_WRITE_EA);
+
+  // Symmetric: grant FILE_WRITE_EA (FR | 0x10 = 0x00120099) while denying
+  // FILE_WRITE_ATTRIBUTES (0x100).
+  constexpr DWORD kWriteEaMask = FILE_GENERIC_READ | FILE_WRITE_EA;
+  static_assert(kWriteEaMask == 0x00120099UL);
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
+                        L"D:P(D;;0x00000100;;;WD)(A;;0x00120099;;;WD)"));
+  ExpectAccessDeniedOpen(path, FILE_WRITE_ATTRIBUTES);
+  EXPECT_WIN32_ERROR(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN),
+                     ERROR_ACCESS_DENIED);
+  {
+    auto attrs = core::QueryWin32Attributes(path);
+    ASSERT_WIN32_OK(attrs);
+    EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_HIDDEN, DWORD{0});
+  }
+  {
+    auto h_ea = core::CreateWin32File(path, FILE_WRITE_EA, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_WIN32_OK(h_ea);
+  }
 
   ASSERT_WIN32_OK(
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
@@ -1708,21 +2004,46 @@ TEST_F(SecurityAclTest, TakeOwnershipWithPrivilegeAndWriteOwner) {
 
   const std::wstring path = TestPath(L"take_ownership.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "owner-change"));
-  auto dacl_guard =
-      core::ScopedDaclRestore::Arm(TestNtPath(L"take_ownership.dat"));
+  const std::wstring nt_path = TestNtPath(L"take_ownership.dat");
+  auto dacl_guard = core::ScopedDaclRestore::Arm(nt_path);
   ASSERT_TRUE(dacl_guard.armed());
   // Restrict DACL to read-only (no WRITE_OWNER) so opening WRITE_OWNER relies
   // on SeTakeOwnershipPrivilege.
   ASSERT_WIN32_OK(
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(A;;FR;;;WD)"));
 
+  // Without SeTakeOwnershipPrivilege, even the file owner lacks WRITE_OWNER
+  // under D:P(A;;FR;;;WD). Strip on a duplicated thread token rather than
+  // mutating the shared process token.
+  {
+    auto no_take_own_token =
+        core::CreateTokenWithoutPrivilege(SE_TAKE_OWNERSHIP_NAME);
+    ASSERT_WIN32_OK(no_take_own_token);
+    core::ScopedImpersonation imp(no_take_own_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    auto denied =
+        core::NtOpenFilePath(nt_path, WRITE_OWNER, core::kShareAll, 0);
+    EXPECT_FALSE(denied);
+    EXPECT_NT_STATUS(denied.status, STATUS_ACCESS_DENIED);
+  }
+
   core::ScopedPrivilege take_own_priv(SE_TAKE_OWNERSHIP_NAME, /*enable=*/true);
   ASSERT_TRUE(take_own_priv.active())
       << core::FormatWin32Error(take_own_priv.error());
 
-  auto h = core::NtOpenFilePath(TestNtPath(L"take_ownership.dat"),
-                                WRITE_OWNER | READ_CONTROL, core::kShareAll, 0);
+  auto h = core::NtOpenFilePath(nt_path, WRITE_OWNER | READ_CONTROL,
+                                core::kShareAll, 0);
   ASSERT_NT_SUCCESS(h.status);
+
+  auto check_owner_sd = [](PSECURITY_DESCRIPTOR raw_sd, PSID expected_sid) {
+    PSID actual_owner = nullptr;
+    BOOL defaulted = TRUE;
+    ASSERT_WIN32_TRUE(
+        ::GetSecurityDescriptorOwner(raw_sd, &actual_owner, &defaulted));
+    ASSERT_NE(actual_owner, nullptr);
+    EXPECT_TRUE(::EqualSid(actual_owner, expected_sid) != FALSE);
+    EXPECT_EQ(defaulted, FALSE);
+  };
 
   auto set_and_verify_owner = [&](PSID target_sid) {
     SECURITY_DESCRIPTOR sd{};
@@ -1736,21 +2057,28 @@ TEST_F(SecurityAclTest, TakeOwnershipWithPrivilegeAndWriteOwner) {
     auto queried =
         QueryHandleSecurityNt(h.value->get(), OWNER_SECURITY_INFORMATION);
     ASSERT_NT_SUCCESS(queried.status);
-    PSID actual_owner = nullptr;
-    BOOL defaulted = FALSE;
-    ASSERT_WIN32_TRUE(::GetSecurityDescriptorOwner(queried.value->data(),
-                                                   &actual_owner, &defaulted));
-    ASSERT_NE(actual_owner, nullptr);
-    EXPECT_TRUE(::EqualSid(actual_owner, target_sid) != FALSE);
+    ASSERT_NO_FATAL_FAILURE(check_owner_sd(queried.value->data(), target_sid));
   };
 
   // Start from current user SID, arm RAII owner restore before switching to BA,
-  // then explicitly restore current user SID.
+  // verify persistence via a fresh path reopen, then restore current user SID.
   ASSERT_NO_FATAL_FAILURE(set_and_verify_owner(user_sid.value->get()));
   ScopedOwnerRestore owner_guard(h.value->get(), user_sid.value->get());
   ASSERT_NO_FATAL_FAILURE(set_and_verify_owner(ba_sid.value->get()));
+  {
+    auto reopened = QueryRawFileSecurity(path, OWNER_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(reopened);
+    ASSERT_NO_FATAL_FAILURE(
+        check_owner_sd(reopened.value->data(), ba_sid.value->get()));
+  }
   ASSERT_NO_FATAL_FAILURE(set_and_verify_owner(user_sid.value->get()));
   owner_guard.Disarm();
+
+  {
+    auto dacl_after = core::GetFileSddl(path, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(dacl_after);
+    EXPECT_EQ(*dacl_after.value, L"D:P(A;;FR;;;WD)");
+  }
 
   h.value->reset();
   ASSERT_WIN32_OK(
@@ -1872,15 +2200,16 @@ TEST_F(SecurityAclTest, CopyFileInheritsDestinationDaclUnlikeMove) {
 
     auto buf = QueryRawFileSecurity(copied_path, DACL_SECURITY_INFORMATION);
     ASSERT_WIN32_OK(buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2)) << "copied file";
     EXPECT_FALSE(HasAceForSid(buf.value->data(), wd_sid.value->get()));
     EXPECT_FALSE(HasAceForSid(buf.value->data(), au_sid.value->get()));
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE, 0, FILE_GENERIC_READ,
-                                   bu_sid.value->get()),
+                                   INHERITED_ACE, kAllInheritFlags,
+                                   FILE_GENERIC_READ, bu_sid.value->get()),
               0);
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE, 0, FILE_ALL_ACCESS,
-                                   user_sid.value->get()),
+                                   INHERITED_ACE, kAllInheritFlags,
+                                   FILE_ALL_ACCESS, user_sid.value->get()),
               0);
   };
 
@@ -1890,9 +2219,11 @@ TEST_F(SecurityAclTest, CopyFileInheritsDestinationDaclUnlikeMove) {
   {
     auto buf = QueryRawFileSecurity(src_inherited, DACL_SECURITY_INFORMATION);
     ASSERT_WIN32_OK(buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+        << "src_inherited";
     EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                   INHERITED_ACE, 0, FILE_GENERIC_READ,
-                                   wd_sid.value->get()),
+                                   INHERITED_ACE, kAllInheritFlags,
+                                   FILE_GENERIC_READ, wd_sid.value->get()),
               0);
     EXPECT_FALSE(HasAceForSid(buf.value->data(), bu_sid.value->get()));
   }
@@ -2076,19 +2407,47 @@ TEST_F(SecurityAclTest, CreatorOwnerSidExpandsOnInheritedAce) {
 
   auto child_buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
   ASSERT_WIN32_OK(child_buf);
+  EXPECT_TRUE(CheckAutoInheritedDacl(child_buf.value->data(), 1))
+      << "co_child.dat";
   EXPECT_FALSE(HasAceForSid(child_buf.value->data(), co_sid.value->get()));
   EXPECT_FALSE(HasAceForSid(child_buf.value->data(), wd_sid.value->get()));
-  EXPECT_GE(FindMatchingAceIndex(
-                child_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE,
-                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
-                FILE_ALL_ACCESS, expected_owner_sid.value->get()),
-            0)
+  EXPECT_GE(
+      FindMatchingAceIndex(child_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                           INHERITED_ACE, kAllInheritFlags, FILE_ALL_ACCESS,
+                           expected_owner_sid.value->get()),
+      0)
       << "Expected expanded inherited FILE_ALL_ACCESS ACE for creator owner in "
       << core::WideToUtf8(*child_sddl.value);
 
   // Expanded ACE grants effective read access to the creating user.
   EXPECT_TRUE(helpers::CheckFileContents(child_file, "creator-owner-ok"));
 
+  // Child subdirectory gets both the expanded effective ACE for the creator
+  // owner and a preserved OI|CI|IO|ID template ACE for literal CREATOR OWNER.
+  const std::wstring child_dir = parent + L"\\co_child_dir";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(child_dir.c_str(), nullptr));
+  auto child_dir_guard =
+      core::ScopedDaclRestore::Arm(TestNtPath(L"co_parent\\co_child_dir"));
+  ASSERT_TRUE(child_dir_guard.armed());
+  {
+    auto dir_buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(dir_buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(dir_buf.value->data(), 2))
+        << "co_child_dir";
+    EXPECT_GE(
+        FindMatchingAceIndex(dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                             INHERITED_ACE, kAllInheritFlags, FILE_ALL_ACCESS,
+                             expected_owner_sid.value->get()),
+        0);
+    EXPECT_GE(FindMatchingAceIndex(
+                  dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
+                      INHERIT_ONLY_ACE | INHERITED_ACE,
+                  NO_PROPAGATE_INHERIT_ACE, GENERIC_ALL, co_sid.value->get()),
+              0);
+  }
+
+  child_dir_guard.RestoreNow();
   child_guard.RestoreNow();
   parent_guard.RestoreNow();
 }
@@ -2185,12 +2544,12 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(buf);
-      EXPECT_GE(
-          FindMatchingAceIndex(
-              buf.value->data(), ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE,
-              OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
-              FILE_READ_EA, au_sid.value->get()),
-          0);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "oi child.dat";
+      EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                                     INHERITED_ACE, kAllInheritFlags,
+                                     FILE_READ_EA, au_sid.value->get()),
+                0);
     }
 
     const std::wstring child_dir = oi_parent + L"\\child_dir";
@@ -2198,12 +2557,30 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(buf);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "oi child_dir";
       // Subdirectory receives (OI)-only ACE as OI|IO|ID (inherit-only, not
       // effective on the directory itself).
       EXPECT_GE(FindMatchingAceIndex(
                     buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
                     OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE | INHERITED_ACE,
-                    CONTAINER_INHERIT_ACE, FILE_READ_EA, au_sid.value->get()),
+                    CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    FILE_READ_EA, au_sid.value->get()),
+                0);
+    }
+
+    const std::wstring gc_dir = child_dir + L"\\grandchild_dir";
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(gc_dir.c_str(), nullptr));
+    {
+      auto buf = QueryRawFileSecurity(gc_dir, DACL_SECURITY_INFORMATION);
+      ASSERT_WIN32_OK(buf);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "oi grandchild_dir";
+      EXPECT_GE(FindMatchingAceIndex(
+                    buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                    OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE | INHERITED_ACE,
+                    CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    FILE_READ_EA, au_sid.value->get()),
                 0);
     }
 
@@ -2212,12 +2589,12 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto buf = QueryRawFileSecurity(gc_file, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(buf);
-      EXPECT_GE(
-          FindMatchingAceIndex(
-              buf.value->data(), ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE,
-              OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
-              FILE_READ_EA, au_sid.value->get()),
-          0);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "oi grandchild.dat";
+      EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                                     INHERITED_ACE, kAllInheritFlags,
+                                     FILE_READ_EA, au_sid.value->get()),
+                0);
     }
 
     oi_guard.RestoreNow();
@@ -2237,9 +2614,9 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(buf);
-      EXPECT_EQ(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
-                                     0, 0, FILE_WRITE_EA, au_sid.value->get()),
-                -1);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 1))
+          << "ci child.dat";
+      EXPECT_FALSE(HasAceForSid(buf.value->data(), au_sid.value->get()));
     }
 
     const std::wstring child_dir = ci_parent + L"\\child_dir";
@@ -2247,9 +2624,12 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(buf);
+      EXPECT_TRUE(CheckAutoInheritedDacl(buf.value->data(), 2))
+          << "ci child_dir";
       EXPECT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
                                      CONTAINER_INHERIT_ACE | INHERITED_ACE,
-                                     OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE,
+                                     OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE |
+                                         NO_PROPAGATE_INHERIT_ACE,
                                      FILE_WRITE_EA, au_sid.value->get()),
                 0);
     }
@@ -2261,19 +2641,21 @@ TEST_F(SecurityAclTest, ObjectInheritOnlyVsContainerInheritOnly) {
     {
       auto dir_buf = QueryRawFileSecurity(gc_dir, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(dir_buf);
-      EXPECT_GE(FindMatchingAceIndex(dir_buf.value->data(),
-                                     ACCESS_ALLOWED_ACE_TYPE,
-                                     CONTAINER_INHERIT_ACE | INHERITED_ACE,
-                                     OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE,
-                                     FILE_WRITE_EA, au_sid.value->get()),
-                0);
+      EXPECT_TRUE(CheckAutoInheritedDacl(dir_buf.value->data(), 2))
+          << "ci grandchild_dir";
+      EXPECT_GE(
+          FindMatchingAceIndex(
+              dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+              CONTAINER_INHERIT_ACE | INHERITED_ACE,
+              OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE,
+              FILE_WRITE_EA, au_sid.value->get()),
+          0);
 
       auto file_buf = QueryRawFileSecurity(gc_file, DACL_SECURITY_INFORMATION);
       ASSERT_WIN32_OK(file_buf);
-      EXPECT_EQ(FindMatchingAceIndex(file_buf.value->data(),
-                                     ACCESS_ALLOWED_ACE_TYPE, 0, 0,
-                                     FILE_WRITE_EA, au_sid.value->get()),
-                -1);
+      EXPECT_TRUE(CheckAutoInheritedDacl(file_buf.value->data(), 1))
+          << "ci grandchild.dat";
+      EXPECT_FALSE(HasAceForSid(file_buf.value->data(), au_sid.value->get()));
     }
 
     ci_guard.RestoreNow();
@@ -2298,6 +2680,10 @@ TEST_F(SecurityAclTest, SecurityObjectApisEnforceHandleAccessMasks) {
 
   auto dacl_sd = core::SddlToSecurityDescriptor(L"D:P(A;;FA;;;WD)");
   ASSERT_WIN32_OK(dacl_sd);
+  auto label_sd = core::SddlToSecurityDescriptor(L"S:(ML;;NW;;;LW)");
+  ASSERT_WIN32_OK(label_sd);
+  auto sacl_sd = core::SddlToSecurityDescriptor(L"S:(AU;FA;FA;;;WD)");
+  ASSERT_WIN32_OK(sacl_sd);
   auto owner_sid = QueryCurrentTokenOwnerSid();
   ASSERT_WIN32_OK(owner_sid);
   SECURITY_DESCRIPTOR owner_sd{};
@@ -2305,6 +2691,13 @@ TEST_F(SecurityAclTest, SecurityObjectApisEnforceHandleAccessMasks) {
       ::InitializeSecurityDescriptor(&owner_sd, SECURITY_DESCRIPTOR_REVISION));
   ASSERT_WIN32_TRUE(
       ::SetSecurityDescriptorOwner(&owner_sd, owner_sid.value->get(), FALSE));
+  auto group_sid = QueryCurrentTokenPrimaryGroupSid();
+  ASSERT_WIN32_OK(group_sid);
+  SECURITY_DESCRIPTOR group_sd{};
+  ASSERT_WIN32_TRUE(
+      ::InitializeSecurityDescriptor(&group_sd, SECURITY_DESCRIPTOR_REVISION));
+  ASSERT_WIN32_TRUE(
+      ::SetSecurityDescriptorGroup(&group_sd, group_sid.value->get(), FALSE));
 
   // 1. Handle without READ_CONTROL fails NtQuerySecurityObject with
   // STATUS_ACCESS_DENIED.
@@ -2313,26 +2706,42 @@ TEST_F(SecurityAclTest, SecurityObjectApisEnforceHandleAccessMasks) {
                                   core::kShareAll, 0);
     ASSERT_NT_SUCCESS(h.status);
     std::vector<uint8_t> buf(256, 0);
-    ULONG needed = 0;
-    EXPECT_NT_STATUS(ntdll.NtQuerySecurityObject(
-                         h.value->get(), DACL_SECURITY_INFORMATION, buf.data(),
-                         static_cast<ULONG>(buf.size()), &needed),
-                     STATUS_ACCESS_DENIED);
-    EXPECT_NT_STATUS(ntdll.NtQuerySecurityObject(
-                         h.value->get(), OWNER_SECURITY_INFORMATION, buf.data(),
-                         static_cast<ULONG>(buf.size()), &needed),
-                     STATUS_ACCESS_DENIED);
+    for (SECURITY_INFORMATION info :
+         {SECURITY_INFORMATION{DACL_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{OWNER_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{GROUP_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{LABEL_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{SACL_SECURITY_INFORMATION}}) {
+      ULONG needed = 0;
+      EXPECT_NT_STATUS(
+          ntdll.NtQuerySecurityObject(h.value->get(), info, buf.data(),
+                                      static_cast<ULONG>(buf.size()), &needed),
+          STATUS_ACCESS_DENIED)
+          << "info=0x" << std::hex << info;
+    }
   }
 
-  // 2. Handle with READ_CONTROL only can query, but fails NtSetSecurityObject
-  // for DACL (missing WRITE_DAC) and OWNER (missing WRITE_OWNER).
+  // 2. Handle with READ_CONTROL only can query DACL/OWNER/GROUP/LABEL (not
+  // SACL), and fails NtSetSecurityObject for all five classes.
   {
     auto h = core::NtOpenFilePath(nt_path, READ_CONTROL | SYNCHRONIZE,
                                   core::kShareAll, 0);
     ASSERT_NT_SUCCESS(h.status);
-    auto queried =
-        QueryHandleSecurityNt(h.value->get(), DACL_SECURITY_INFORMATION);
-    ASSERT_NT_SUCCESS(queried.status);
+    for (SECURITY_INFORMATION info :
+         {SECURITY_INFORMATION{DACL_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{OWNER_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{GROUP_SECURITY_INFORMATION},
+          SECURITY_INFORMATION{LABEL_SECURITY_INFORMATION}}) {
+      EXPECT_NT_STATUS(QueryHandleSecurityNt(h.value->get(), info).status,
+                       STATUS_SUCCESS)
+          << "info=0x" << std::hex << info;
+    }
+    std::vector<uint8_t> buf(256, 0);
+    ULONG needed = 0;
+    EXPECT_NT_STATUS(ntdll.NtQuerySecurityObject(
+                         h.value->get(), SACL_SECURITY_INFORMATION, buf.data(),
+                         static_cast<ULONG>(buf.size()), &needed),
+                     STATUS_ACCESS_DENIED);
 
     EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(h.value->get(),
                                                DACL_SECURITY_INFORMATION,
@@ -2341,10 +2750,21 @@ TEST_F(SecurityAclTest, SecurityObjectApisEnforceHandleAccessMasks) {
     EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
                          h.value->get(), OWNER_SECURITY_INFORMATION, &owner_sd),
                      STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
+                         h.value->get(), GROUP_SECURITY_INFORMATION, &group_sd),
+                     STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), LABEL_SECURITY_INFORMATION,
+                                  label_sd.value->get()),
+        STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), SACL_SECURITY_INFORMATION,
+                                  sacl_sd.value->get()),
+        STATUS_ACCESS_DENIED);
   }
 
   // 3. Handle with READ_CONTROL | WRITE_DAC (no WRITE_OWNER) succeeds on DACL
-  // updates and fails OWNER updates with STATUS_ACCESS_DENIED.
+  // updates and fails OWNER/GROUP/LABEL/SACL updates with STATUS_ACCESS_DENIED.
   {
     auto h = core::NtOpenFilePath(
         nt_path, READ_CONTROL | WRITE_DAC | SYNCHRONIZE, core::kShareAll, 0);
@@ -2354,6 +2774,70 @@ TEST_F(SecurityAclTest, SecurityObjectApisEnforceHandleAccessMasks) {
     EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
                          h.value->get(), OWNER_SECURITY_INFORMATION, &owner_sd),
                      STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
+                         h.value->get(), GROUP_SECURITY_INFORMATION, &group_sd),
+                     STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), LABEL_SECURITY_INFORMATION,
+                                  label_sd.value->get()),
+        STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), SACL_SECURITY_INFORMATION,
+                                  sacl_sd.value->get()),
+        STATUS_ACCESS_DENIED);
+  }
+
+  // 4. Handle with READ_CONTROL | WRITE_OWNER (no WRITE_DAC) allows OWNER,
+  // GROUP (verified across reopen), and LABEL sets, and rejects DACL/SACL.
+  {
+    auto h = core::NtOpenFilePath(
+        nt_path, READ_CONTROL | WRITE_OWNER | SYNCHRONIZE, core::kShareAll, 0);
+    ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
+    EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
+                         h.value->get(), OWNER_SECURITY_INFORMATION, &owner_sd),
+                     STATUS_SUCCESS);
+    EXPECT_NT_STATUS(ntdll.NtSetSecurityObject(
+                         h.value->get(), GROUP_SECURITY_INFORMATION, &group_sd),
+                     STATUS_SUCCESS);
+    auto group_buf =
+        QueryHandleSecurityNt(h.value->get(), GROUP_SECURITY_INFORMATION);
+    ASSERT_NT_STATUS(group_buf.status, STATUS_SUCCESS);
+    PSID actual_group = nullptr;
+    BOOL group_defaulted = TRUE;
+    ASSERT_WIN32_TRUE(::GetSecurityDescriptorGroup(
+        group_buf.value->data(), &actual_group, &group_defaulted));
+    ASSERT_NE(actual_group, nullptr);
+    EXPECT_TRUE(::EqualSid(actual_group, group_sid.value->get()) != FALSE);
+    EXPECT_EQ(group_defaulted, FALSE);
+
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), LABEL_SECURITY_INFORMATION,
+                                  label_sd.value->get()),
+        STATUS_SUCCESS);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), DACL_SECURITY_INFORMATION,
+                                  dacl_sd.value->get()),
+        STATUS_ACCESS_DENIED);
+    EXPECT_NT_STATUS(
+        ntdll.NtSetSecurityObject(h.value->get(), SACL_SECURITY_INFORMATION,
+                                  sacl_sd.value->get()),
+        STATUS_ACCESS_DENIED);
+  }
+  {
+    auto reopened_group =
+        QueryRawFileSecurity(path, GROUP_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(reopened_group);
+    PSID actual_group = nullptr;
+    BOOL group_defaulted = TRUE;
+    ASSERT_WIN32_TRUE(::GetSecurityDescriptorGroup(
+        reopened_group.value->data(), &actual_group, &group_defaulted));
+    ASSERT_NE(actual_group, nullptr);
+    EXPECT_TRUE(::EqualSid(actual_group, group_sid.value->get()) != FALSE);
+    EXPECT_EQ(group_defaulted, FALSE);
+
+    auto label_after = core::GetFileSddl(path, LABEL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(label_after);
+    EXPECT_EQ(*label_after.value, L"S:(ML;;NW;;;LW)");
   }
 
   dacl_guard.DisarmAndClose();
@@ -2791,9 +3275,118 @@ TEST_F(SecurityAclTest, MandatoryLabelRoundTripsViaLabelSecurityInformation) {
 
   auto label = core::GetFileSddl(path, LABEL_SECURITY_INFORMATION);
   ASSERT_WIN32_OK(label);
-  EXPECT_NE(label.value->find(L"(ML;;NW;;;LW)"), std::wstring::npos)
-      << "Expected Low mandatory label ACE, got: "
-      << core::WideToUtf8(*label.value);
+  EXPECT_EQ(*label.value, L"S:(ML;;NW;;;LW)");
+
+  // Strip SeSecurityPrivilege on a duplicated thread token and confirm
+  // READ_CONTROL alone reads the label verbatim without mutating the process
+  // token.
+  {
+    auto no_sec_token = core::CreateTokenWithoutPrivilege(SE_SECURITY_NAME);
+    ASSERT_WIN32_OK(no_sec_token);
+    core::ScopedImpersonation imp(no_sec_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    auto h_rc = core::NtOpenFilePath(TestNtPath(L"integrity_label.dat"),
+                                     READ_CONTROL, core::kShareAll, 0);
+    ASSERT_NT_STATUS(h_rc.status, STATUS_SUCCESS);
+    auto raw_label =
+        QueryHandleSecurityNt(h_rc.value->get(), LABEL_SECURITY_INFORMATION);
+    ASSERT_NT_STATUS(raw_label.status, STATUS_SUCCESS);
+    auto nt_label = core::SecurityDescriptorToSddl(raw_label.value->data(),
+                                                   LABEL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(nt_label);
+    EXPECT_EQ(*nt_label.value, L"S:(ML;;NW;;;LW)");
+  }
+
+  // Lowering the label to Low allows a Low-integrity caller to open for write.
+  auto low_token = CreateLowIntegrityImpersonationToken();
+  ASSERT_WIN32_OK(low_token);
+  {
+    core::ScopedImpersonation imp(low_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    auto write_ok =
+        core::CreateWin32File(path, FILE_WRITE_DATA, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_WIN32_OK(write_ok);
+  }
+
+  EXPECT_WIN32_TRUE(::DeleteFileW(path.c_str()));
+}
+
+// Spec: Win32 Mandatory Integrity Control -- NO_READ_UP (NR) denies read opens
+// by a lower-integrity caller, and raising a mandatory label above the caller's
+// integrity level without SeRelabelPrivilege fails STATUS_INVALID_LABEL.
+TEST_F(SecurityAclTest, MandatoryLabelEnforcementAndRaiseWithoutRelabel) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+  ASSERT_NE(core::Ntdll().NtSetSecurityObject, nullptr);
+
+  const std::wstring path = TestPath(L"integrity_enforce_relabel.dat");
+  const std::wstring nt_path = TestNtPath(L"integrity_enforce_relabel.dat");
+  {
+    auto created = CreateFileWithSddl(path, L"D:P(A;;FA;;;WD)");
+    ASSERT_WIN32_OK(created);
+  }
+
+  // Medium (S-1-16-8192) with NO_READ_UP blocks Low-integrity GENERIC_READ.
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(path, LABEL_SECURITY_INFORMATION, L"S:(ML;;NR;;;ME)"));
+  auto label = core::GetFileSddl(path, LABEL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(label);
+  EXPECT_EQ(*label.value, L"S:(ML;;NR;;;ME)");
+
+  auto low_token = CreateLowIntegrityImpersonationToken();
+  ASSERT_WIN32_OK(low_token);
+  {
+    core::ScopedImpersonation imp(low_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    ExpectAccessDeniedOpen(path, GENERIC_READ);
+  }
+
+  // Impersonate a Medium-integrity token with SeRelabelPrivilege stripped
+  // (without mutating the process token); attempting to raise to High
+  // S:(ML;;NW;;;HI) must fail STATUS_INVALID_LABEL without altering the label.
+  // Targeting HI instead of SI catches non-impersonating High-IL filesystems
+  // and keeps the file removable if a buggy filesystem accepts the raise.
+  struct ScopedLabelRestore {
+    const std::wstring *file_path = nullptr;
+    bool armed = false;
+    void RestoreNow() noexcept {
+      if (armed && file_path != nullptr) {
+        static_cast<void>(core::SetFileSddl(
+            *file_path, LABEL_SECURITY_INFORMATION, L"S:(ML;;NR;;;ME)"));
+        armed = false;
+      }
+    }
+    ~ScopedLabelRestore() { RestoreNow(); }
+  } label_restore{&path};
+
+  NTSTATUS raise_status = STATUS_UNSUCCESSFUL;
+  {
+    auto med_token =
+        CreateIntegrityImpersonationToken(L"S-1-16-8192", SE_RELABEL_NAME);
+    ASSERT_WIN32_OK(med_token);
+    auto hi_sd = core::SddlToSecurityDescriptor(L"S:(ML;;NW;;;HI)");
+    ASSERT_WIN32_OK(hi_sd);
+
+    core::ScopedImpersonation imp(med_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    auto h = core::NtOpenFilePath(nt_path, WRITE_OWNER | READ_CONTROL,
+                                  core::kShareAll, 0);
+    ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
+    label_restore.armed = true;
+    raise_status = core::Ntdll().NtSetSecurityObject(
+        h.value->get(), LABEL_SECURITY_INFORMATION, hi_sd.value->get());
+    EXPECT_NT_STATUS(raise_status, STATUS_INVALID_LABEL);
+  }
+
+  auto label_after = core::GetFileSddl(path, LABEL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(label_after);
+  EXPECT_EQ(*label_after.value, L"S:(ML;;NR;;;ME)");
+  if (!nt::NtSuccess(raise_status) &&
+      *label_after.value == L"S:(ML;;NR;;;ME)") {
+    label_restore.armed = false;
+  } else {
+    label_restore.RestoreNow();
+  }
 
   EXPECT_WIN32_TRUE(::DeleteFileW(path.c_str()));
 }
@@ -2835,8 +3428,10 @@ TEST_F(SecurityAclTest, CreatorGroupSidExpandsOnInheritedAce) {
 
   auto expected_group_sid = QueryCurrentTokenPrimaryGroupSid();
   auto cg_sid = StringToSid(L"S-1-3-1"); // CREATOR GROUP
+  auto wd_sid = StringToSid(L"S-1-1-0");  // Everyone
   ASSERT_WIN32_OK(expected_group_sid);
   ASSERT_WIN32_OK(cg_sid);
+  ASSERT_WIN32_OK(wd_sid);
 
   const std::wstring parent = TestPath(L"cg_parent");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(parent.c_str(), nullptr));
@@ -2849,6 +3444,11 @@ TEST_F(SecurityAclTest, CreatorGroupSidExpandsOnInheritedAce) {
   auto set_parent = SetProtectedInheritableDacl(
       parent, L"D:P(A;OICIIO;GA;;;CG)(A;OICI;FA;;;WD)");
   ASSERT_WIN32_OK(set_parent);
+  {
+    auto parent_buf = QueryRawFileSecurity(parent, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(parent_buf);
+    EXPECT_TRUE(HasAceForSid(parent_buf.value->data(), cg_sid.value->get()));
+  }
 
   const std::wstring child_file = parent + L"\\cg_child.dat";
   ASSERT_WIN32_OK(core::WriteFileContents(child_file, "creator-group"));
@@ -2871,12 +3471,46 @@ TEST_F(SecurityAclTest, CreatorGroupSidExpandsOnInheritedAce) {
   // (no inherit flags on a file), and map GENERIC_ALL to FILE_ALL_ACCESS.
   auto child_buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
   ASSERT_WIN32_OK(child_buf);
+  EXPECT_TRUE(CheckAutoInheritedDacl(child_buf.value->data(), 2))
+      << "cg_child.dat";
   EXPECT_FALSE(HasAceForSid(child_buf.value->data(), cg_sid.value->get()));
+  EXPECT_GE(
+      FindMatchingAceIndex(child_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                           INHERITED_ACE, kAllInheritFlags, FILE_ALL_ACCESS,
+                           expected_group_sid.value->get()),
+      0);
   EXPECT_GE(FindMatchingAceIndex(
                 child_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE,
-                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
-                FILE_ALL_ACCESS, expected_group_sid.value->get()),
+                kAllInheritFlags, FILE_ALL_ACCESS, wd_sid.value->get()),
             0);
+
+  // Child subdirectory gets expanded effective primary-group ACE, preserved
+  // OI|CI|IO|ID template ACE for literal CREATOR GROUP, and inherited WD FA.
+  const std::wstring child_dir = parent + L"\\cg_child_dir";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(child_dir.c_str(), nullptr));
+  {
+    auto dir_buf = QueryRawFileSecurity(child_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(dir_buf);
+    EXPECT_TRUE(CheckAutoInheritedDacl(dir_buf.value->data(), 3))
+        << "cg_child_dir";
+    EXPECT_GE(
+        FindMatchingAceIndex(dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                             INHERITED_ACE, kAllInheritFlags, FILE_ALL_ACCESS,
+                             expected_group_sid.value->get()),
+        0);
+    EXPECT_GE(FindMatchingAceIndex(
+                  dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE |
+                      INHERIT_ONLY_ACE | INHERITED_ACE,
+                  NO_PROPAGATE_INHERIT_ACE, GENERIC_ALL, cg_sid.value->get()),
+              0);
+    EXPECT_GE(FindMatchingAceIndex(
+                  dir_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                  OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE,
+                  INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE, FILE_ALL_ACCESS,
+                  wd_sid.value->get()),
+              0);
+  }
 
   parent_guard.RestoreNow();
 }
@@ -2921,12 +3555,37 @@ TEST_F(SecurityAclTest, DaclChangeDoesNotRevokeOpenHandleAccess) {
               0);
   }
 
+  ExpectAccessDeniedOpen(path, GENERIC_READ);
+
   auto data = core::ReadAllBytes(reader.value->get());
   ASSERT_WIN32_OK(data);
   EXPECT_EQ(*data.value, "still-readable");
-
   reader.value->reset();
+
+  // Symmetric: an open GENERIC_WRITE handle survives Deny FILE_WRITE_DATA (0x2)
+  // while a new GENERIC_WRITE open is denied.
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
+  auto writer = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(writer);
+  ASSERT_WIN32_OK(core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
+                                    L"D:P(D;;0x00000002;;;WD)(A;;FA;;;WD)"));
+  {
+    auto buf = QueryRawFileSecurity(path, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(buf);
+    ASSERT_GE(FindMatchingAceIndex(buf.value->data(), ACCESS_DENIED_ACE_TYPE, 0,
+                                   INHERITED_ACE, FILE_WRITE_DATA,
+                                   wd_sid.value->get()),
+              0);
+  }
+  ExpectAccessDeniedOpen(path, GENERIC_WRITE);
+  ASSERT_WIN32_OK(
+      core::WriteAllBytes(writer.value->get(), "still-writable", 14));
+  writer.value->reset();
+
   dacl_guard.RestoreNow();
+  EXPECT_TRUE(helpers::CheckFileContents(path, "still-writable"));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 & Win32 File Security — renaming needs DELETE on

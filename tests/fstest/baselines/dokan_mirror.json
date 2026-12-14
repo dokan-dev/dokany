@@ -119,12 +119,12 @@
           "gap": "GAP-45"
         },
         "DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless AllocationSize is below cached AdvancedFCBHeader.AllocationSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first",
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless AllocationSize is below cached AdvancedFCBHeader.AllocationSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
           "gap": "GAP-05",
           "allow_xpass": true
         },
         "DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first",
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
           "gap": "GAP-05",
           "allow_xpass": true
         },
@@ -405,7 +405,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -414,7 +414,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -614,7 +614,7 @@
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
-          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite never updates AllocationSize, and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation",
+          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite never updates AllocationSize, and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
