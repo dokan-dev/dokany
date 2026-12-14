@@ -48,6 +48,9 @@ struct FsctlOutcome {
     return !timed_out && status != STATUS_TIMEOUT &&
            fstest::nt::NtSuccess(status);
   }
+  bool succeeded_strict() const noexcept {
+    return !timed_out && status == STATUS_SUCCESS;
+  }
 };
 
 struct IoctlOutcome {
@@ -201,14 +204,7 @@ struct RawSessionStopGuard {
   RawSessionStopGuard(const RawSessionStopGuard &) = delete;
   RawSessionStopGuard &operator=(const RawSessionStopGuard &) = delete;
 
-  void ReleaseNow() noexcept {
-    if (stop != nullptr) {
-      stop->store(true, std::memory_order_release);
-    }
-    if (session != nullptr && !released) {
-      released = session->Release(timeout_ms);
-    }
-  }
+  void ReleaseNow() noexcept;
 };
 
 }  // namespace dokan_driver_test

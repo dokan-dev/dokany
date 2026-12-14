@@ -201,6 +201,28 @@ void MountSlot::Release() noexcept {
   mount_point_.clear();
 }
 
+SlotAbandonGuard::~SlotAbandonGuard() {
+  if (!armed_ || slot_ == nullptr || !slot_->valid()) {
+    return;
+  }
+  bool still_active = true;
+  try {
+    std::string enum_err;
+    still_active =
+        FindActiveMountPoint(slot_->mount_point(), nullptr, &enum_err) ||
+        !enum_err.empty();
+  } catch (...) {
+    still_active = true;
+  }
+  if (still_active) {
+    slot_->Abandon();
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
+  } else {
+    slot_->Release();
+  }
+}
+
 bool FindActiveMountPoint(const std::wstring &mount_point,
                           std::wstring *device_name_out,
                           std::string *error_out) {

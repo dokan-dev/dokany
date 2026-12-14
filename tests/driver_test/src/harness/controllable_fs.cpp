@@ -1115,6 +1115,7 @@ NTSTATUS ControllableFs::HandleMounted(LPCWSTR mount_point,
     ScopedSrwExclusive guard(&data_lock_);
     mounted_point_ = (mount_point != nullptr) ? mount_point : L"";
   }
+  mounted_count_.fetch_add(1, std::memory_order_release);
   if (mounted_event_.valid()) {
     ::SetEvent(mounted_event_.get());
   }
@@ -1123,6 +1124,7 @@ NTSTATUS ControllableFs::HandleMounted(LPCWSTR mount_point,
 
 NTSTATUS ControllableFs::HandleUnmounted(PDOKAN_FILE_INFO info) {
   UNREFERENCED_PARAMETER(info);
+  unmounted_count_.fetch_add(1, std::memory_order_release);
   return STATUS_SUCCESS;
 }
 

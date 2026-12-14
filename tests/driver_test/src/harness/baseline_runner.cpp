@@ -387,6 +387,12 @@ int RunWithBaselineAndScorecard(const TestConfig &config,
                  "unmount timeout.\n");
     exit_code = 1;
   }
+  if (HasHarnessLeaks()) {
+    std::fprintf(stderr,
+                 "Failing run because one or more workers, mount slots, or "
+                 "async requests failed to drain and were abandoned.\n");
+    exit_code = 1;
+  }
   if (exit_code == 0 && gtest_rc != 0 && summary.xfail == 0) {
     exit_code = 1;
   }

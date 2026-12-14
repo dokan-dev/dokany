@@ -29,6 +29,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/test_config.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/status.h"
+#include "sys/public.h"
 
 #include <gtest/gtest.h>
 
@@ -60,6 +61,7 @@ TEST(HarnessSmokeTest, MountGateRoundTripAndMetrics) {
   ULONG raw_version = 0;
   std::string error;
   ASSERT_TRUE(QueryDriverVersionRaw(&raw_version, timeout_ms, &error)) << error;
+  EXPECT_EQ(raw_version, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
   EXPECT_EQ(raw_version, GetDokanApi().DriverVersion());
 
   auto fs = ControllableFs::Create();
@@ -126,8 +128,12 @@ TEST(HarnessSmokeTest, MountGateRoundTripAndMetrics) {
   ASSERT_TRUE(QueryVolumeMetricsRaw(device_name, &metrics, timeout_ms, &error))
       << error;
   EXPECT_GT(metrics.fcb_allocations, 0u);
+  EXPECT_LE(metrics.fcb_deletions, metrics.fcb_allocations);
+  EXPECT_EQ(metrics.large_irp_canceled, 0u);
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_EQ(fs->MountedCount(), 1);
+  EXPECT_EQ(fs->UnmountedCount(), 1);
 }
 
 TEST(HarnessSmokeTest, SubprocessHelperSignalsEvent) {
@@ -177,6 +183,7 @@ TEST(HarnessSmokeTest, JunctionVolumePathAndRawSession) {
                        0, nullptr, 0, timeout_ms);
   EXPECT_TRUE(writable.succeeded)
       << fstest::core::FormatWin32Error(writable.win32_error);
+  EXPECT_EQ(writable.bytes_returned, 0u);
   EXPECT_TRUE(session.Release(timeout_ms));
 }
 

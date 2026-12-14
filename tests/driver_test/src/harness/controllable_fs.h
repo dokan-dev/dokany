@@ -117,6 +117,12 @@ class ControllableFs {
 
   bool WaitForMounted(DWORD timeout_ms) const;
   std::wstring MountedPoint() const;
+  int MountedCount() const noexcept {
+    return mounted_count_.load(std::memory_order_acquire);
+  }
+  int UnmountedCount() const noexcept {
+    return unmounted_count_.load(std::memory_order_acquire);
+  }
 
  private:
   struct Node {
@@ -265,6 +271,8 @@ class ControllableFs {
   std::vector<std::weak_ptr<CallbackGate>> tracked_gates_;
 
   std::atomic<int> active_ops_[static_cast<size_t>(FsOp::kCount)]{};
+  std::atomic<int> mounted_count_{0};
+  std::atomic<int> unmounted_count_{0};
   fstest::core::UniqueHandle mounted_event_;
 };
 
