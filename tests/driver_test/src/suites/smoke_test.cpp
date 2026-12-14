@@ -70,6 +70,7 @@ TEST(HarnessSmokeTest, MountGateRoundTripAndMetrics) {
 
   ScopedMount mount;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   std::wstring device_name;
   ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
@@ -166,13 +167,26 @@ TEST(HarnessSmokeTest, JunctionVolumePathAndRawSession) {
   MountConfig cfg;
   cfg.kind = MountKind::kJunction;
   ASSERT_TRUE(junction_mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, junction_mount, timeout_ms, &error))
+      << error;
   const std::wstring vol_path = junction_mount.VolumeDevicePath();
   EXPECT_TRUE(vol_path.starts_with(L"\\\\?\\GLOBALROOT\\"))
       << fstest::core::WideToUtf8(vol_path);
+  {
+    fstest::core::UniqueHandle vol(
+        ::CreateFileW(vol_path.c_str(), FILE_READ_ATTRIBUTES,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(vol.valid())
+        << "Failed to open resolved junction volume path '"
+        << fstest::core::WideToUtf8(vol_path)
+        << "': " << fstest::core::FormatWin32Error(::GetLastError());
+  }
   ASSERT_TRUE(junction_mount.Unmount(timeout_ms, &error)) << error;
 
   MountSlot raw_slot;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&raw_slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&raw_slot);
   RawDriverSession session;
   ASSERT_TRUE(session.Start(raw_slot.mount_point(), /*event_flags=*/0,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
@@ -184,7 +198,11 @@ TEST(HarnessSmokeTest, JunctionVolumePathAndRawSession) {
   EXPECT_TRUE(writable.succeeded)
       << fstest::core::FormatWin32Error(writable.win32_error);
   EXPECT_EQ(writable.bytes_returned, 0u);
-  EXPECT_TRUE(session.Release(timeout_ms));
+  bool primary_release = false;
+  EXPECT_TRUE(session.Release(timeout_ms, &primary_release));
+  EXPECT_TRUE(primary_release);
+  ASSERT_TRUE(WaitUntilMountAbsent(raw_slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace

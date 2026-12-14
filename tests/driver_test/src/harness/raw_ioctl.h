@@ -167,7 +167,13 @@ class RawDriverSession {
   bool Start(std::wstring_view mount_point, ULONG64 event_flags,
              ULONG gc_interval_ms, DWORD timeout_ms, std::string *error_out);
   bool OpenDiskDevice(std::string *error_out);
-  bool Release(DWORD timeout_ms);
+  // Releases the active mount via FSCTL_EVENT_RELEASE on disk_handle_ (or a
+  // fresh device-name open if disk_handle_ was not opened), falling back to
+  // FSCTL_GLOBAL_EVENT_RELEASE on failure. When primary_succeeded_out is
+  // non-null, sets it to true only if the primary disk-handle release returned
+  // STATUS_SUCCESS with IoStatus.Information == 0 (false if already inactive
+  // or if only the global mount-point fallback succeeded).
+  bool Release(DWORD timeout_ms, bool *primary_succeeded_out = nullptr);
   // Clears session state without issuing FSCTL_EVENT_RELEASE when the caller
   // has already verified teardown via another path (for example, keepalive
   // handle closure).

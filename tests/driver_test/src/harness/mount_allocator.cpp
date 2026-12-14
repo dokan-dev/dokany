@@ -27,6 +27,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/status.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cwctype>
 #include <utility>
 
@@ -72,6 +73,10 @@ DWORD ActiveDokanDriveMask() {
   PDOKAN_MOUNT_POINT_INFO list =
       api.GetMountPointList(/*uncOnly=*/FALSE, &count);
   if (list == nullptr) {
+    std::fprintf(stderr,
+                 "[mount_allocator] DokanGetMountPointList returned nullptr: "
+                 "%s\n",
+                 fstest::core::FormatWin32Error(::GetLastError()).c_str());
     return 0;
   }
   DWORD mask = 0;
@@ -193,7 +198,13 @@ void MountSlot::Release() noexcept {
       static_cast<void>(junction_parent_.release());
     } else {
       if (junction_parent_->IsActive()) {
-        junction_parent_->Cleanup(nullptr);
+        std::string cleanup_err;
+        if (!junction_parent_->Cleanup(&cleanup_err)) {
+          std::fprintf(stderr,
+                       "[mount_allocator] junction temp dir cleanup failed: "
+                       "%s\n",
+                       cleanup_err.c_str());
+        }
       }
       junction_parent_.reset();
     }
@@ -228,6 +239,9 @@ bool FindActiveMountPoint(const std::wstring &mount_point,
                           std::string *error_out) {
   if (device_name_out != nullptr) {
     device_name_out->clear();
+  }
+  if (error_out != nullptr) {
+    error_out->clear();
   }
   const auto &api = GetDokanApi();
   if (!api.loaded()) {

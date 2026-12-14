@@ -599,7 +599,9 @@ void RunHelperExpectSuccess(const char *label, std::wstring_view mode,
   std::string error;
   ASSERT_TRUE(child.Launch(mode, args, &error, token)) << error;
   DWORD exit_code = 1;
-  ASSERT_TRUE(child.Wait(timeout_ms, &exit_code))
+  // Pad parent wait past the child's --timeout-ms so a timed-out helper can
+  // flush diagnostics to stderr before exit.
+  ASSERT_TRUE(child.Wait(timeout_ms + 5000u, &exit_code))
       << label << " helper timed out";
   EXPECT_EQ(exit_code, 0u) << label << " " << failure_detail;
 }
@@ -956,67 +958,135 @@ struct MalformedReplyState {
   std::atomic<bool> tested{false};
   std::atomic<bool> reply_timed_out{false};
   std::atomic<NTSTATUS> reply_nt{STATUS_SUCCESS};
+  std::atomic<ULONG_PTR> reply_info{0};
+  std::atomic<NTSTATUS> pull_err{STATUS_SUCCESS};
+  std::atomic<bool> client_target_succeeded{false};
   std::atomic<bool> client_alloc_failed{false};
   std::atomic<bool> stop{false};
 };
 
+void SendMalformedEventReply(const std::shared_ptr<MalformedReplyState> &st,
+                             const EVENT_CONTEXT *ev, UCHAR want_mj) {
+  EVENT_INFORMATION reply{};
+  reply.StructSize = sizeof(reply);
+  reply.SerialNumber = ev->SerialNumber;
+  reply.Context = 1;
+  reply.Status = st->reply_status;
+  reply.BufferLength = st->bad_buffer_length;
+  if (want_mj == kIrpMjCreate && st->extra_trailing_bytes > 0) {
+    reply.Operation.Create.Information = kFileOpened;
+  }
+  std::vector<uint8_t> payload(
+      sizeof(EVENT_INFORMATION) + st->extra_trailing_bytes, 0u);
+  std::memcpy(payload.data(), &reply, sizeof(reply));
+  const FsctlOutcome bad_res = SendFsctlBounded(
+      st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, payload.data(),
+      static_cast<ULONG>(payload.size()), nullptr, 0, st->timeout_ms);
+  st->reply_timed_out.store(bad_res.timed_out, std::memory_order_release);
+  st->reply_nt.store(bad_res.status, std::memory_order_release);
+  st->reply_info.store(bad_res.information, std::memory_order_release);
+  st->tested.store(true, std::memory_order_release);
+}
+
+EVENT_INFORMATION BuildPassThroughReply(const EVENT_CONTEXT *ev,
+                                        MalformedReplyTarget target_kind) {
+  EVENT_INFORMATION reply{};
+  reply.StructSize = sizeof(reply);
+  reply.SerialNumber = ev->SerialNumber;
+  reply.Context = 1;
+  reply.Status = STATUS_SUCCESS;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    reply.Operation.Create.Information = kFileOpened;
+    if (target_kind == MalformedReplyTarget::kDirectoryControl) {
+      reply.Flags = DOKAN_FILE_DIRECTORY;
+    }
+  }
+  return reply;
+}
+
+bool ProcessPulledEventBatch(const std::shared_ptr<MalformedReplyState> &st,
+                             const std::vector<uint8_t> &out_buf,
+                             ULONG_PTR bytes_received, UCHAR want_mj,
+                             DWORD self_pid, EVENT_INFORMATION *next_reply,
+                             bool *has_next_reply) {
+  *has_next_reply = false;
+  std::vector<EVENT_INFORMATION> passthrough_replies;
+  size_t off = 0;
+  while (off + sizeof(EVENT_CONTEXT) <= bytes_received) {
+    const auto *ev =
+        reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data() + off);
+    if (ev->Length < sizeof(EVENT_CONTEXT) ||
+        ev->Length > bytes_received - off) {
+      break;
+    }
+    if (ev->MajorFunction == want_mj && ev->ProcessId == self_pid) {
+      SendMalformedEventReply(st, ev, want_mj);
+      return true;
+    }
+    if (ev->MajorFunction != kIrpMjClose) {
+      passthrough_replies.push_back(BuildPassThroughReply(ev, st->target_kind));
+    }
+    off += ev->Length;
+  }
+  // When IPC batching packs multiple non-target IRPs into one pull, flush
+  // earlier replies with no output buffer and piggyback the last on the next
+  // pull.
+  for (size_t i = 0; i + 1 < passthrough_replies.size(); ++i) {
+    static_cast<void>(SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &passthrough_replies[i],
+        static_cast<ULONG>(sizeof(EVENT_INFORMATION)), nullptr, 0,
+        st->timeout_ms));
+  }
+  if (!passthrough_replies.empty()) {
+    *next_reply = passthrough_replies.back();
+    *has_next_reply = true;
+  }
+  return false;
+}
+
 void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION reply{};
-  const void *in_ptr = nullptr;
-  ULONG in_size = 0;
+  reply.StructSize = sizeof(reply);
+  reply.PullEventTimeoutMs = 1;
+  bool has_reply = true;
   const UCHAR want_mj = TargetToMajorFunction(st->target_kind);
-  ::SetEvent(st->pump_ready.get());
+  const DWORD self_pid = ::GetCurrentProcessId();
+  bool signaled_ready = false;
   while (!st->stop.load(std::memory_order_acquire)) {
+    const void *in_ptr = has_reply ? &reply : nullptr;
+    const ULONG in_size =
+        has_reply ? static_cast<ULONG>(sizeof(reply)) : ULONG{0};
     const FsctlOutcome res = SendFsctlBounded(
         st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
         out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
-    in_ptr = nullptr;
-    in_size = 0;
+    has_reply = false;
     if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->pull_err.store(res.status, std::memory_order_release);
+      }
+      if (!signaled_ready) {
+        ::SetEvent(st->pump_ready.get());
+      }
       return;
     }
-    if (res.information < sizeof(EVENT_CONTEXT)) {
-      continue;
+    if (!signaled_ready) {
+      // Returning from the initial finite-timeout pull guarantees
+      // Vcb->HasEventWait == TRUE before RunMalformedReplyClient issues I/O.
+      ::SetEvent(st->pump_ready.get());
+      signaled_ready = true;
     }
-    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
-    reply = EVENT_INFORMATION{};
-    reply.StructSize = sizeof(reply);
-    reply.SerialNumber = ev->SerialNumber;
-    reply.Context = 1;
-    if (ev->MajorFunction == want_mj) {
-      reply.Status = st->reply_status;
-      reply.BufferLength = st->bad_buffer_length;
-      if (want_mj == kIrpMjCreate && st->extra_trailing_bytes > 0) {
-        reply.Operation.Create.Information = kFileOpened;
-      }
-      std::vector<uint8_t> payload(
-          sizeof(EVENT_INFORMATION) + st->extra_trailing_bytes, 0u);
-      std::memcpy(payload.data(), &reply, sizeof(reply));
-      const FsctlOutcome bad_res = SendFsctlBounded(
-          st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, payload.data(),
-          static_cast<ULONG>(payload.size()), nullptr, 0, st->timeout_ms);
-      st->reply_timed_out.store(bad_res.timed_out, std::memory_order_release);
-      st->reply_nt.store(bad_res.status, std::memory_order_release);
-      st->tested.store(true, std::memory_order_release);
+    if (res.information >= sizeof(EVENT_CONTEXT) &&
+        ProcessPulledEventBatch(st, out_buf, res.information, want_mj, self_pid,
+                                &reply, &has_reply)) {
       return;
     }
-    if (ev->MajorFunction == kIrpMjClose) {
-      continue;
-    }
-    reply.Status = STATUS_SUCCESS;
-    if (ev->MajorFunction == kIrpMjCreate) {
-      reply.Operation.Create.Information = kFileOpened;
-      if (st->target_kind == MalformedReplyTarget::kDirectoryControl) {
-        reply.Flags = DOKAN_FILE_DIRECTORY;
-      }
-    }
-    in_ptr = &reply;
-    in_size = sizeof(reply);
   }
 }
 
-bool IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
+bool IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind,
+                                 bool *target_succeeded_out) {
+  *target_succeeded_out = false;
   const auto &ntdll = fstest::core::Ntdll();
   fstest::nt::IoStatusBlock iosb{};
   if (kind == MalformedReplyTarget::kRead) {
@@ -1025,30 +1095,35 @@ bool IssueMalformedReplyFollowUp(HANDLE h, MalformedReplyTarget kind) {
       return false;
     }
     DWORD read_bytes = 0;
-    ::ReadFile(h, buf.ptr, kBlockSize, &read_bytes, nullptr);
+    *target_succeeded_out =
+        (::ReadFile(h, buf.ptr, kBlockSize, &read_bytes, nullptr) != FALSE);
   } else if (kind == MalformedReplyTarget::kQueryInformation) {
     fstest::nt::FileBasicInfo info{};
-    static_cast<void>(ntdll.NtQueryInformationFile(
+    const NTSTATUS st = ntdll.NtQueryInformationFile(
         h, &iosb, &info, static_cast<ULONG>(sizeof(info)),
-        fstest::nt::FileInfoClass::FileBasicInformation));
+        fstest::nt::FileInfoClass::FileBasicInformation);
+    *target_succeeded_out = fstest::nt::NtSuccess(st);
   } else if (kind == MalformedReplyTarget::kQueryVolumeInformation) {
     alignas(uint64_t) uint8_t buf[128] = {};
-    static_cast<void>(ntdll.NtQueryVolumeInformationFile(
+    const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
         h, &iosb, buf, static_cast<ULONG>(sizeof(buf)),
-        fstest::nt::FsInfoClass::FileFsVolumeInformation));
+        fstest::nt::FsInfoClass::FileFsVolumeInformation);
+    *target_succeeded_out = fstest::nt::NtSuccess(st);
   } else if (kind == MalformedReplyTarget::kDirectoryControl) {
     alignas(uint64_t) uint8_t buf[512] = {};
-    static_cast<void>(ntdll.NtQueryDirectoryFile(
+    const NTSTATUS st = ntdll.NtQueryDirectoryFile(
         h, nullptr, nullptr, nullptr, &iosb, buf,
         static_cast<ULONG>(sizeof(buf)),
         fstest::nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr,
-        TRUE));
+        TRUE);
+    *target_succeeded_out = fstest::nt::NtSuccess(st);
   } else if (kind == MalformedReplyTarget::kQuerySecurity) {
     alignas(uint64_t) uint8_t buf[512] = {};
     ULONG needed = 0;
-    static_cast<void>(
+    const NTSTATUS st =
         ntdll.NtQuerySecurityObject(h, OWNER_SECURITY_INFORMATION, buf,
-                                    static_cast<ULONG>(sizeof(buf)), &needed));
+                                    static_cast<ULONG>(sizeof(buf)), &needed);
+    *target_succeeded_out = fstest::nt::NtSuccess(st);
   }
   return true;
 }
@@ -1070,10 +1145,19 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
          !st->stop.load(std::memory_order_acquire) &&
          ::GetTickCount64() < deadline) {
     auto h = OpenNtObject(st->target, access, kShareAll, options);
-    if (h.ok() && st->target_kind != MalformedReplyTarget::kCreate) {
-      if (!IssueMalformedReplyFollowUp(h.value->get(), st->target_kind)) {
+    if (st->target_kind == MalformedReplyTarget::kCreate) {
+      if (h.ok()) {
+        st->client_target_succeeded.store(true, std::memory_order_release);
+      }
+    } else if (h.ok()) {
+      bool follow_ok = false;
+      if (!IssueMalformedReplyFollowUp(h.value->get(), st->target_kind,
+                                       &follow_ok)) {
         st->client_alloc_failed.store(true, std::memory_order_release);
         return;
+      }
+      if (follow_ok) {
+        st->client_target_succeeded.store(true, std::memory_order_release);
       }
     }
     if (!st->tested.load(std::memory_order_acquire)) {
@@ -1131,6 +1215,10 @@ void RunMalformedReplyCase(const char *label, MalformedReplyTarget target_kind,
   ASSERT_TRUE(pump.Start([st] { RunMalformedReplyPump(st); }));
   ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
             WAIT_OBJECT_0);
+  const NTSTATUS warmup_err = st->pull_err.load(std::memory_order_acquire);
+  ASSERT_EQ(warmup_err, STATUS_SUCCESS)
+      << label << ": warmup pull failed with "
+      << fstest::core::FormatNtStatus(warmup_err);
   ASSERT_TRUE(client.Start([st] { RunMalformedReplyClient(st); }));
 
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
@@ -1142,11 +1230,19 @@ void RunMalformedReplyCase(const char *label, MalformedReplyTarget target_kind,
   ASSERT_TRUE(pump.Join(timeout_ms));
   ASSERT_TRUE(client.Join(timeout_ms));
   EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
+  const NTSTATUS pull_err = st->pull_err.load(std::memory_order_acquire);
+  EXPECT_EQ(pull_err, STATUS_SUCCESS) << label << ": pull failed with "
+                                      << fstest::core::FormatNtStatus(pull_err);
   ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
       << label << ": target IRP never observed";
   EXPECT_FALSE(st->reply_timed_out.load(std::memory_order_acquire));
   const NTSTATUS got = st->reply_nt.load(std::memory_order_acquire);
   EXPECT_EQ(got, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(got);
+  EXPECT_EQ(st->reply_info.load(std::memory_order_acquire), 0u);
+  if (extra_trailing_bytes == 0) {
+    EXPECT_FALSE(st->client_target_succeeded.load(std::memory_order_acquire))
+        << label << ": client IRP succeeded despite malformed reply";
+  }
   // DokanCompleteIrp may already have initiated unmount when badUsageByCaller
   // was flagged, so Release returning false only requires the slot to vanish.
   error.clear();
@@ -1282,6 +1378,7 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
   EXPECT_FALSE(admin_out.timed_out);
   EXPECT_EQ(admin_out.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(admin_out.status);
+  EXPECT_EQ(admin_out.information, 0u);
 }
 
 // Known dokan3.sys validation bug tracked as GAP-05 (#1401) in
@@ -1370,23 +1467,40 @@ TEST(IoctlSecurityAndBoundsSuite,
     ASSERT_TRUE(vol.valid())
         << fstest::core::FormatWin32Error(::GetLastError());
 
-    const IoctlOutcome out =
-        SendIoctlBounded(vol.get(), IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0,
-                         nullptr, 0, timeout_ms);
-    EXPECT_FALSE(out.timed_out);
-    EXPECT_FALSE(out.succeeded);
-    EXPECT_EQ(out.win32_error, static_cast<DWORD>(ERROR_INVALID_FUNCTION))
-        << fstest::core::FormatWin32Error(out.win32_error);
+    const FsctlOutcome storage_eject =
+        SendNtDeviceIoctlBounded(vol.get(), IOCTL_STORAGE_EJECT_MEDIA, nullptr,
+                                 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(storage_eject.timed_out);
+    EXPECT_EQ(storage_eject.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(storage_eject.status);
+    EXPECT_EQ(storage_eject.information, 0u);
+
+    const FsctlOutcome disk_eject = SendNtDeviceIoctlBounded(
+        vol.get(), IOCTL_DISK_EJECT_MEDIA, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(disk_eject.timed_out);
+    EXPECT_EQ(disk_eject.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(disk_eject.status);
+    EXPECT_EQ(disk_eject.information, 0u);
     vol.reset();
 
-    // Volume must remain healthy after eject rejection.
+    // Volume must remain registered and healthy after eject rejection.
+    EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+        << error;
     const std::wstring probe = mount.Path(L"after_eject.txt");
     fstest::core::UniqueHandle f(
-        ::CreateFileW(probe.c_str(), GENERIC_WRITE, kShareAll, nullptr,
-                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        ::CreateFileW(probe.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     ASSERT_TRUE(f.valid()) << fstest::core::FormatWin32Error(::GetLastError());
     DWORD written = 0;
     EXPECT_NE(::WriteFile(f.get(), "ok", 2, &written, nullptr), FALSE);
+    EXPECT_EQ(written, 2u);
+    LARGE_INTEGER zero{};
+    ASSERT_NE(::SetFilePointerEx(f.get(), zero, nullptr, FILE_BEGIN), FALSE);
+    char read_buf[2] = {};
+    DWORD read_bytes = 0;
+    EXPECT_NE(::ReadFile(f.get(), read_buf, 2, &read_bytes, nullptr), FALSE);
+    EXPECT_EQ(read_bytes, 2u);
+    EXPECT_EQ(std::memcmp(read_buf, "ok", 2), 0);
     f.reset();
 
     ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
@@ -2094,7 +2208,9 @@ TEST(IoctlSecurityAndBoundsSuite,
       }
     }
 
-    ASSERT_TRUE(session.Release(timeout_ms));
+    bool primary_release = false;
+    ASSERT_TRUE(session.Release(timeout_ms, &primary_release));
+    EXPECT_TRUE(primary_release);
     slot_guard.Disarm();
   }
   global.value->reset();

@@ -71,16 +71,20 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 
 **Tracking Issue:** [#1496](https://github.com/dokan-dev/dokany/issues/1496)
 
-On Windows Server 2025 (build `26100`), canceling a synchronous `IRP_MJ_CREATE`
-parked waiting for an oplock break (`PendingRetryIrp` /
-`DokanRetryCreateAfterOplockBreak` / `DokanQueueAsyncCancelCreateIrp`) hangs the
-guest past the 300 s CI idle timeout and triggers host NMI crash capture. The
-non-canceling slices (`OpenRequiringOplockReturnsCannotBreakOplock` and
+On Windows Server 2025 (build `26100`; the `os_min_build` / `os_max_build`
+predicate also matches Windows 11 24H2 client build `26100`), canceling a
+synchronous `IRP_MJ_CREATE` parked waiting for an oplock break
+(`PendingRetryIrp` / `DokanRetryCreateAfterOplockBreak` /
+`DokanQueueAsyncCancelCreateIrp`) hangs the guest past the 300 s CI idle
+timeout and triggers host NMI crash capture. The non-canceling slices
+(`OpenRequiringOplockReturnsCannotBreakOplock` and
 `RetriedCreateAfterOplockBreakTimesOut`) remain unbaselined and run live on
-build `26100`; only the two cancellation subtests are skipped until `#1496`
-narrows and fixes the hang. The former combined test passed on Windows Server
-2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2 (`26200`)
-under Driver Verifier.
+build `26100`; only the two cancellation subtests below are skipped in the
+baseline (and `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess`
+under `GAP-34` also calls runtime `GTEST_SKIP()` on build `26100`) until
+`#1496` narrows and fixes the hang. The former combined test passed on Windows
+Server 2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2
+(`26200`) under Driver Verifier.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -120,7 +124,8 @@ executes live on build `26100` and remains strict on builds `14393`, `17763`,
 **Tracking Issue:** [#1498](https://github.com/dokan-dev/dokany/issues/1498)
 
 On Windows Server 2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and 2025
-(`26100`), `CancelSynchronousIo` returns `TRUE` while a synchronous
+(`26100`; the `os_max_build` predicate also matches Windows 10/11 client builds
+`<= 26100`), `CancelSynchronousIo` returns `TRUE` while a synchronous
 `SetEndOfFile` (`FileEndOfFileInformation`) remains blocked until the 15 s
 gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
 
