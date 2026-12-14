@@ -190,6 +190,20 @@ core::Win32Result<void> WriteFilledBytes(HANDLE h, size_t total_size,
   return ::testing::AssertionSuccess();
 }
 
+core::Win32Result<void> ClearCompressionIfSet(HANDLE h) {
+  core::Win32Result<void> res{};
+  auto info = core::GetByHandleInfo(h);
+  if (!info) {
+    res.error = info.error;
+    return res;
+  }
+  if ((info.value->dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED) != 0u) {
+    return core::SetCompressionState(h, COMPRESSION_FORMAT_NONE);
+  }
+  res.error = ERROR_SUCCESS;
+  return res;
+}
+
 bool RangeCoveredBy(const std::vector<FILE_ALLOCATED_RANGE_BUFFER> &ranges,
                     int64_t start, int64_t length) noexcept {
   int64_t covered_until = start;
@@ -357,14 +371,57 @@ TEST_F(DataIoTest, MemoryMappedViewWriteVisibleToReadFile) {
   std::memcpy(mapped, from_map.data(), from_map.size());
   ASSERT_WIN32_TRUE(::FlushViewOfFile(mv.view.get(), kMapSize));
 
-  ASSERT_WIN32_TRUE(SeekBegin(mv.file.get(), 0));
-  char read_buf[16]{};
-  DWORD bytes_read = 0;
-  ASSERT_WIN32_TRUE(
-      ::ReadFile(mv.file.get(), read_buf, 16, &bytes_read, nullptr));
-  EXPECT_EQ(bytes_read, 16u);
-  EXPECT_EQ(std::string(read_buf, 16), from_map);
+  std::string expected(kMapSize, 'A');
+  expected.replace(0, from_map.size(), from_map);
 
+  ASSERT_WIN32_TRUE(SeekBegin(mv.file.get(), 0));
+  auto read_back = core::ReadAllBytes(mv.file.get());
+  ASSERT_WIN32_OK(read_back);
+  EXPECT_EQ(*read_back.value, expected);
+
+  mv.Reset();
+}
+
+// Spec: NTFS unified data-section coherence -- cached ReadFile shares section
+// pages with active PAGE_READWRITE mapped views, so unflushed view stores are
+// visible to ReadFile on both the mapped handle and a concurrent handle without
+// calling FlushViewOfFile, while untouched bytes remain unchanged.
+TEST_F(DataIoTest, MemoryMappedUnflushedViewWriteVisibleToReadFile) {
+  const std::wstring path = TestPath(L"mmap_unflushed_view_to_read.dat");
+  constexpr size_t kMapSize = 8192;
+  std::string expected(kMapSize, 'A');
+  ASSERT_WIN32_OK(core::WriteFileContents(path, expected));
+
+  MappedFileView mv;
+  auto open_res =
+      OpenMappedView(path, GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
+                     FILE_MAP_ALL_ACCESS, kMapSize, &mv);
+  ASSERT_WIN32_OK(open_res);
+
+  auto peer = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(peer);
+
+  char *mapped = mv.bytes();
+  EXPECT_TRUE(helpers::AllBytesEqual(std::string_view(mapped, kMapSize), 'A'));
+
+  const std::string page0_mark = "UNFLUSHED_PAGE_0";
+  const std::string page1_mark = "UNFLUSHED_PAGE_1";
+  std::memcpy(mapped, page0_mark.data(), page0_mark.size());
+  std::memcpy(mapped + 4096, page1_mark.data(), page1_mark.size());
+  expected.replace(0, page0_mark.size(), page0_mark);
+  expected.replace(4096, page1_mark.size(), page1_mark);
+
+  ASSERT_WIN32_TRUE(SeekBegin(mv.file.get(), 0));
+  auto self_read = core::ReadAllBytes(mv.file.get());
+  ASSERT_WIN32_OK(self_read);
+  EXPECT_EQ(*self_read.value, expected);
+
+  auto peer_read = core::ReadAllBytes(peer.value->get());
+  ASSERT_WIN32_OK(peer_read);
+  EXPECT_EQ(*peer_read.value, expected);
+
+  peer.value->reset();
   mv.Reset();
 }
 
@@ -438,34 +495,128 @@ TEST_F(DataIoTest, TruncateMappedFileFailsUserMappedFile) {
 // leaves EndOfFile and data intact until unmapped.
 TEST_F(DataIoTest, FileAllocationInfoTruncateMappedFileFailsUserMappedFile) {
   const std::wstring path = TestPath(L"trunc_alloc_mapped.dat");
-  constexpr size_t kInitialSize = 16384u;
-  constexpr int64_t kShrinkSize = 4096;
-  const std::string original(kInitialSize, 'A');
+  const int64_t shrink_size =
+      std::max<int64_t>(4096, static_cast<int64_t>(Caps().bytes_per_cluster));
+  const size_t initial_size = static_cast<size_t>(shrink_size * 4);
+  const std::string original(initial_size, 'A');
 
-  ASSERT_WIN32_OK(core::WriteFileContents(path, original));
+  {
+    auto init_h = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
+                                        core::kShareAll, CREATE_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(init_h);
+    ASSERT_WIN32_OK(ClearCompressionIfSet(init_h.value->get()));
+    ASSERT_WIN32_OK(core::WriteAllBytes(init_h.value->get(), original.data(),
+                                        initial_size));
+  }
 
   MappedFileView mv;
   auto open_res =
       OpenMappedView(path, GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
-                     FILE_MAP_ALL_ACCESS, kInitialSize, &mv);
+                     FILE_MAP_ALL_ACCESS, initial_size, &mv);
   ASSERT_WIN32_OK(open_res);
 
-  auto nt_shrink = core::SetAllocationSizeNt(mv.file.get(), kShrinkSize);
+  auto nt_shrink = core::SetAllocationSizeNt(mv.file.get(), shrink_size);
   EXPECT_NT_STATUS(nt_shrink.status, STATUS_USER_MAPPED_FILE);
-  EXPECT_TRUE(CheckFileSize(mv.file.get(), static_cast<int64_t>(kInitialSize)));
+  EXPECT_TRUE(CheckFileSize(mv.file.get(), static_cast<int64_t>(initial_size)));
   EXPECT_TRUE(
-      helpers::AllBytesEqual(std::string_view(mv.bytes(), kInitialSize), 'A'));
+      helpers::AllBytesEqual(std::string_view(mv.bytes(), initial_size), 'A'));
 
-  // Unmap and close the section handle, then allocation shrink must succeed.
+  // Unmap and close the section handle, then allocation shrink must succeed
+  // and immediately reduce AllocationSize as well as EndOfFile.
   mv.UnmapAndCloseMapping();
 
-  ASSERT_NT_SUCCESS(
-      core::SetAllocationSizeNt(mv.file.get(), kShrinkSize).status);
-  EXPECT_TRUE(CheckFileSize(mv.file.get(), kShrinkSize));
+  ASSERT_NT_STATUS(core::SetAllocationSizeNt(mv.file.get(), shrink_size).status,
+                   STATUS_SUCCESS);
+  auto shrunk = core::QueryStandardInfo(mv.file.get());
+  ASSERT_NT_STATUS(shrunk.status, STATUS_SUCCESS);
+  EXPECT_EQ(shrunk.value->end_of_file.QuadPart, shrink_size);
+  EXPECT_EQ(shrunk.value->allocation_size.QuadPart, shrink_size);
 
   mv.Reset();
   EXPECT_TRUE(helpers::CheckFileContents(
-      path, std::string(static_cast<size_t>(kShrinkSize), 'A')));
+      path, std::string(static_cast<size_t>(shrink_size), 'A')));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.1 FileAllocationInformation -- shrinking allocation
+// after unmapping and closing the section handle discards tail bytes from both
+// backing storage and any standby DataSectionObject without waiting for
+// IRP_MJ_CLEANUP. Re-extending via a 1-byte write at the final byte (rather
+// than FileEndOfFileInformation, which may independently flush/purge the whole
+// section) leaves the intervening gap zeroed in both ReadFile and a fresh
+// mapping while the file handle stays open.
+TEST_F(DataIoTest, FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose) {
+  const int64_t shrink_size =
+      std::max<int64_t>(4096, static_cast<int64_t>(Caps().bytes_per_cluster));
+  const size_t shrink_bytes = static_cast<size_t>(shrink_size);
+  const size_t initial_size = shrink_bytes * 4u;
+  const size_t tail_bytes = initial_size - shrink_bytes;
+  const size_t gap_bytes = tail_bytes - 1u;
+
+  for (const bool dirty_tail : {false, true}) {
+    SCOPED_TRACE(dirty_tail ? "dirty_tail" : "clean_faulted_tail");
+    const std::wstring path =
+        TestPath(dirty_tail ? L"trunc_alloc_purge_dirty.dat"
+                            : L"trunc_alloc_purge_clean.dat");
+    {
+      auto init_h = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
+                                          core::kShareAll, CREATE_ALWAYS,
+                                          FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(init_h);
+      ASSERT_WIN32_OK(ClearCompressionIfSet(init_h.value->get()));
+      ASSERT_WIN32_OK(WriteFilledBytes(init_h.value->get(), initial_size, 'A',
+                                       shrink_bytes));
+    }
+
+    MappedFileView mv;
+    ASSERT_WIN32_OK(OpenMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                                   PAGE_READWRITE, FILE_MAP_ALL_ACCESS,
+                                   initial_size, &mv));
+    ASSERT_TRUE(helpers::AllBytesEqual(
+        std::string_view(mv.bytes(), initial_size), 'A'));
+    if (dirty_tail) {
+      std::memset(mv.bytes() + shrink_bytes, 'D', tail_bytes);
+    }
+
+    mv.UnmapAndCloseMapping();
+
+    ASSERT_NT_STATUS(
+        core::SetAllocationSizeNt(mv.file.get(), shrink_size).status,
+        STATUS_SUCCESS);
+    auto shrunk = core::QueryStandardInfo(mv.file.get());
+    ASSERT_NT_STATUS(shrunk.status, STATUS_SUCCESS);
+    EXPECT_EQ(shrunk.value->end_of_file.QuadPart, shrink_size);
+    EXPECT_EQ(shrunk.value->allocation_size.QuadPart, shrink_size);
+
+    constexpr char kEndSentinel = 'Z';
+    ASSERT_WIN32_TRUE(
+        SeekBegin(mv.file.get(), static_cast<int64_t>(initial_size - 1u)));
+    ASSERT_WIN32_OK(core::WriteAllBytes(mv.file.get(), &kEndSentinel, 1u));
+
+    EXPECT_TRUE(VerifyFilledChunkAt(mv.file.get(), 0, shrink_bytes, 'A'));
+    EXPECT_TRUE(
+        VerifyFilledChunkAt(mv.file.get(), shrink_size, gap_bytes, 0x00));
+    EXPECT_TRUE(VerifyFilledChunkAt(mv.file.get(),
+                                    static_cast<int64_t>(initial_size - 1u), 1u,
+                                    static_cast<uint8_t>(kEndSentinel)));
+
+    ::SetLastError(ERROR_SUCCESS);
+    core::UniqueHandle remap(::CreateFileMappingW(
+        mv.file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    const DWORD remap_err = ::GetLastError();
+    ASSERT_TRUE(remap.valid()) << core::FormatWin32Error(remap_err);
+    ::SetLastError(ERROR_SUCCESS);
+    core::UniqueViewOfFile review(
+        ::MapViewOfFile(remap.get(), FILE_MAP_READ, 0, 0, initial_size));
+    const DWORD review_err = ::GetLastError();
+    ASSERT_TRUE(review) << core::FormatWin32Error(review_err);
+    const auto *remapped = static_cast<const char *>(review.get());
+    EXPECT_TRUE(
+        helpers::AllBytesEqual(std::string_view(remapped, shrink_bytes), 'A'));
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(remapped + shrink_bytes, gap_bytes), '\0'));
+    EXPECT_EQ(remapped[initial_size - 1u], kEndSentinel);
+  }
 }
 
 // Spec: Win32 CreateFileMappingW -- PAGE_READWRITE with MaximumSize > EOF
@@ -1015,47 +1166,59 @@ TEST_F(DataIoTest, SparseZeroDataDeallocatesAndReadsZeroes) {
   REQUIRE_FS_CAPABILITY(FsCapability::kSparseFiles);
 
   const std::wstring path = TestPath(L"sparse_zero.dat");
-  constexpr size_t kChunk = 65536u;
-  constexpr size_t kFileSize = 1024u * 1024u;
+  const size_t chunk =
+      std::max<size_t>(65536u, static_cast<size_t>(Caps().bytes_per_cluster));
+  const size_t file_size = 16u * chunk;
 
   {
     auto h = CreateSparseFile(path);
     ASSERT_WIN32_OK(h);
+    ASSERT_WIN32_OK(ClearCompressionIfSet(h.value->get()));
 
-    // Fully write 1 MiB of non-zero bytes first and flush so cached pages are
-    // committed before punching holes.
-    auto wr = WriteFilledBytes(h.value->get(), kFileSize, 0x5A, kChunk);
+    // Fully write 16 chunks of non-zero bytes first and flush so cached pages
+    // are committed before punching holes.
+    auto wr = WriteFilledBytes(h.value->get(), file_size, 0x5A, chunk);
     ASSERT_WIN32_OK(wr);
     ASSERT_WIN32_TRUE(::FlushFileBuffers(h.value->get()));
 
-    // Zero [64 KiB, 512 KiB) (448 KiB hole, 64 KiB aligned).
-    auto z1 = core::SetZeroData(h.value->get(), static_cast<int64_t>(kChunk),
-                                static_cast<int64_t>(8u * kChunk));
+    // Zero [1*chunk, 8*chunk) (7-chunk hole, chunk-aligned).
+    auto z1 = core::SetZeroData(h.value->get(), static_cast<int64_t>(chunk),
+                                static_cast<int64_t>(8u * chunk));
     ASSERT_WIN32_OK(z1);
+    EXPECT_TRUE(CheckFileSize(h.value->get(), static_cast<int64_t>(file_size)));
 
-    // Verify [0, 64 KiB) intact, [64 KiB, 512 KiB) zeroed, [512 KiB, 576 KiB)
-    // intact.
-    ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), 0, kChunk, 0x5A));
-    for (size_t off = kChunk; off < 8u * kChunk; off += kChunk) {
+    // Verify [0, 1*chunk) intact, [1*chunk, 8*chunk) zeroed, and the entire
+    // [8*chunk, 16*chunk) tail intact.
+    ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), 0, chunk, 0x5A));
+    for (size_t off = chunk; off < 8u * chunk; off += chunk) {
       ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), static_cast<int64_t>(off),
-                                      kChunk, 0x00));
+                                      chunk, 0x00));
     }
-    ASSERT_TRUE(VerifyFilledChunkAt(
-        h.value->get(), static_cast<int64_t>(8u * kChunk), kChunk, 0x5A));
+    for (size_t off = 8u * chunk; off < file_size; off += chunk) {
+      ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), static_cast<int64_t>(off),
+                                      chunk, 0x5A));
+    }
 
-    // Zero [0, 256 KiB) across allocated and already-sparse regions.
+    // Zero [0, 4*chunk) across allocated and already-sparse regions.
     auto z2 =
-        core::SetZeroData(h.value->get(), 0, static_cast<int64_t>(4u * kChunk));
+        core::SetZeroData(h.value->get(), 0, static_cast<int64_t>(4u * chunk));
     ASSERT_WIN32_OK(z2);
-    ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), 0, kChunk, 0x00));
+    EXPECT_TRUE(CheckFileSize(h.value->get(), static_cast<int64_t>(file_size)));
+    for (size_t off = 0; off < 8u * chunk; off += chunk) {
+      ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), static_cast<int64_t>(off),
+                                      chunk, 0x00));
+    }
+    for (size_t off = 8u * chunk; off < file_size; off += chunk) {
+      ASSERT_TRUE(VerifyFilledChunkAt(h.value->get(), static_cast<int64_t>(off),
+                                      chunk, 0x5A));
+    }
   }
 
-  // [64 KiB, 512 KiB) was punched out by the first FSCTL_SET_ZERO_DATA (seven
-  // 64 KiB chunks) and [0, 64 KiB) by the second, so at least seven chunks of
-  // the 1 MiB file must no longer be allocated.
+  // The union of z1 and z2 covers [0, 8*chunk), leaving exactly [8*chunk,
+  // 16*chunk) allocated.
   auto comp = QueryCompressedSize(path);
   ASSERT_WIN32_OK(comp);
-  EXPECT_LE(*comp.value, static_cast<uint64_t>(kFileSize - 7u * kChunk));
+  EXPECT_EQ(*comp.value, static_cast<uint64_t>(file_size - 8u * chunk));
 }
 
 // Spec: [MS-FSA] 2.1.5.10 / [MS-FSCC] 2.3 -- FSCTL_QUERY_ALLOCATED_RANGES

@@ -23,17 +23,18 @@
 #include <utility>
 #include <vector>
 
-// Skips unless Win32 path parsing rewrites legacy DOS device names for the
-// target root: a "\\?\Volume{GUID}\" root is already a verbatim path, so
-// kernel32 never rewrites "NUL"/"CON" components beneath it.
-#define REQUIRE_WIN32_DOS_DEVICE_PARSING()                                     \
-  do {                                                                         \
-    if (this->Root().kind == ::fstest::core::RootKind::kVolumeGuid) {          \
-      this->RecordSkipCategory("volume_root");                                 \
-      GTEST_SKIP() << "Requires a non-verbatim Win32 root: paths under a "     \
-                      "\\\\?\\Volume{GUID}\\ root bypass DOS device name "     \
-                      "parsing.";                                              \
-    }                                                                          \
+// Skips unless the target root uses standard Win32 path normalization: any
+// "\\?\"-prefixed root (volume GUID, verbatim drive/subdir, or "\\?\UNC\")
+// passes components verbatim and bypasses trailing dot/space stripping,
+// separator/dot normalization, and legacy DOS device name rewriting.
+#define REQUIRE_NON_VERBATIM_WIN32_ROOT()                                     \
+  do {                                                                        \
+    if (this->TempDir().Path().rfind(L"\\\\?\\", 0) == 0) {                   \
+      this->RecordSkipCategory("volume_root");                                \
+      GTEST_SKIP() << "Requires a non-verbatim Win32 root: paths under a "    \
+                      "\\\\?\\ root bypass Win32 path normalization and DOS " \
+                      "device name parsing.";                                 \
+    }                                                                         \
   } while (false)
 
 // Skips when the volume is mounted on a directory junction. Win32
@@ -143,6 +144,60 @@ core::NtResult<ULONG> QueryCaseSensitiveFlagByPath(std::wstring_view dir_path) {
     return result;
   }
   return QueryCaseSensitiveFlag(h.value->get());
+}
+
+::testing::AssertionResult CheckCaseSensitiveFlagEq(
+    const core::NtResult<ULONG> &queried, ULONG expected, const char *label) {
+  if (queried.status != STATUS_SUCCESS) {
+    auto failure = ::testing::AssertionFailure()
+                   << label << ": expected STATUS_SUCCESS, got "
+                   << core::FormatNtStatus(queried.status);
+    if (queried.status == STATUS_INFO_LENGTH_MISMATCH) {
+      failure << " (IoStatus.Information=" << queried.information
+              << ", expected=" << sizeof(nt::FileCaseSensitiveInfo) << ")";
+    }
+    return failure;
+  }
+  if (!queried.value.has_value()) {
+    return ::testing::AssertionFailure()
+           << label << ": missing FileCaseSensitiveInfo payload";
+  }
+  if (*queried.value != expected) {
+    return ::testing::AssertionFailure()
+           << label << ": expected flags=0x" << std::hex << expected
+           << ", got 0x" << *queried.value;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+// Verifies that verbatim "\\?\" paths preserve literal trailing dot and space
+// entries as distinct files alongside an existing "foo" entry in `sub_ext`.
+void VerifyVerbatimTrailingDotsAndSpaces(const std::wstring &sub_ext) {
+  const std::wstring plain = core::JoinPath(sub_ext, L"foo");
+  const std::wstring bar_dot = core::JoinPath(sub_ext, L"bar.");
+  const std::wstring baz_space = core::JoinPath(sub_ext, L"baz ");
+  ASSERT_WIN32_OK(core::WriteFileContents(bar_dot, "verbatim-dot"));
+  ASSERT_WIN32_OK(core::WriteFileContents(baz_space, "verbatim-space"));
+
+  EXPECT_TRUE(helpers::CheckFileContents(bar_dot, "verbatim-dot"));
+  EXPECT_TRUE(helpers::CheckFileContents(baz_space, "verbatim-space"));
+
+  auto id_plain = core::QueryPathFileIndex(plain);
+  auto id_bar = core::QueryPathFileIndex(bar_dot);
+  auto id_baz = core::QueryPathFileIndex(baz_space);
+  ASSERT_WIN32_OK(id_plain);
+  ASSERT_WIN32_OK(id_bar);
+  ASSERT_WIN32_OK(id_baz);
+  EXPECT_NE(*id_plain.value, *id_bar.value);
+  EXPECT_NE(*id_plain.value, *id_baz.value);
+  EXPECT_NE(*id_bar.value, *id_baz.value);
+
+  EXPECT_TRUE(helpers::CheckDirEntries(
+      sub_ext, {L".", L"..", L"foo", L"bar.", L"baz "}));
+
+  ASSERT_WIN32_TRUE(::DeleteFileW(bar_dot.c_str()));
+  ASSERT_WIN32_TRUE(::DeleteFileW(baz_space.c_str()));
+  EXPECT_TRUE(helpers::CheckDirEntries(sub_ext, {L".", L"..", L"foo"}));
 }
 
 core::NtResult<core::UniqueHandle>
@@ -632,6 +687,7 @@ TEST_F(NamingPathsTest, EmbeddedNulInNtFilenameRejected) {
 // Win32 paths strip trailing dots/spaces, whereas verbatim "\\?\" paths
 // preserve literal trailing dots and spaces as distinct files.
 TEST_F(NamingPathsTest, TrailingDotsAndSpacesWin32VsVerbatim) {
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
   const std::wstring sub = TestPath(L"trailing_sub");
   const std::wstring sub_ext = TestExtendedPath(L"trailing_sub");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_ext.c_str(), nullptr));
@@ -644,40 +700,18 @@ TEST_F(NamingPathsTest, TrailingDotsAndSpacesWin32VsVerbatim) {
   EXPECT_EQ(*rd_foo.value, "win32-foo");
 
   // Extended verbatim \\?\ paths preserve literal trailing dot and space.
-  const std::wstring bar_dot = core::JoinPath(sub_ext, L"bar.");
-  const std::wstring baz_space = core::JoinPath(sub_ext, L"baz ");
-  ASSERT_WIN32_OK(core::WriteFileContents(bar_dot, "verbatim-dot"));
-  ASSERT_WIN32_OK(core::WriteFileContents(baz_space, "verbatim-space"));
+  ASSERT_NO_FATAL_FAILURE(VerifyVerbatimTrailingDotsAndSpaces(sub_ext));
+}
 
-  auto rd_bar = core::ReadFileContents(bar_dot);
-  auto rd_baz = core::ReadFileContents(baz_space);
-  ASSERT_WIN32_OK(rd_bar);
-  ASSERT_WIN32_OK(rd_baz);
-  EXPECT_EQ(*rd_bar.value, "verbatim-dot");
-  EXPECT_EQ(*rd_baz.value, "verbatim-space");
-
-  auto id_foo = core::QueryPathFileIndex(core::JoinPath(sub_ext, L"foo"));
-  auto id_bar = core::QueryPathFileIndex(bar_dot);
-  auto id_baz = core::QueryPathFileIndex(baz_space);
-  ASSERT_WIN32_OK(id_foo);
-  ASSERT_WIN32_OK(id_bar);
-  ASSERT_WIN32_OK(id_baz);
-  EXPECT_NE(*id_foo.value, *id_bar.value);
-  EXPECT_NE(*id_foo.value, *id_baz.value);
-  EXPECT_NE(*id_bar.value, *id_baz.value);
-
-  auto listed = core::ListDirectoryWin32(sub_ext, L"*");
-  ASSERT_WIN32_OK(listed);
-  const std::vector<std::wstring> expected = {L".", L"..", L"foo", L"bar.",
-                                              L"baz "};
-  EXPECT_MULTISET_EQ(*listed.value, expected);
-
-  ASSERT_WIN32_TRUE(::DeleteFileW(bar_dot.c_str()));
-  ASSERT_WIN32_TRUE(::DeleteFileW(baz_space.c_str()));
-  auto after = core::ListDirectoryWin32(sub_ext, L"*");
-  ASSERT_WIN32_OK(after);
-  const std::vector<std::wstring> remaining = {L".", L"..", L"foo"};
-  EXPECT_MULTISET_EQ(*after.value, remaining);
+// Spec: [MS-FSA] 2.1.5.1 / Win32 "\\?\" verbatim paths -- verbatim paths
+// preserve literal trailing dots and spaces as distinct files, including when
+// the suite runs against a "\\?\"-prefixed root such as "\\?\Volume{GUID}\".
+TEST_F(NamingPathsTest, TrailingDotsAndSpacesVerbatimPreserved) {
+  const std::wstring sub_ext = TestExtendedPath(L"trailing_verbatim_sub");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_ext.c_str(), nullptr));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(sub_ext, L"foo"), "plain-foo"));
+  ASSERT_NO_FATAL_FAILURE(VerifyVerbatimTrailingDotsAndSpaces(sub_ext));
 }
 
 // Spec: Win32 CreateDirectoryW path parsing -- before Windows 11 21H2 (build
@@ -687,7 +721,7 @@ TEST_F(NamingPathsTest, TrailingDotsAndSpacesWin32VsVerbatim) {
 // hence the upper OS bound.
 TEST_F(NamingPathsTest, Win32CreateDirectoryConRejectedBefore24H2) {
   REQUIRE_LOCAL_VOLUME();
-  REQUIRE_WIN32_DOS_DEVICE_PARSING();
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
   REQUIRE_MAX_OS_BUILD(core::kBuildWin11_21H2 - 1);
 
   const std::wstring sub = TestPath(L"dos_con");
@@ -705,7 +739,7 @@ TEST_F(NamingPathsTest, Win32CreateDirectoryConRejectedBefore24H2) {
 // is created on the filesystem.
 TEST_F(NamingPathsTest, Win32NulDeviceNameNeverReachesFilesystem) {
   REQUIRE_LOCAL_VOLUME();
-  REQUIRE_WIN32_DOS_DEVICE_PARSING();
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
 
   const std::wstring sub = TestPath(L"dos_nul");
   const std::wstring sub_ext = TestExtendedPath(L"dos_nul");
@@ -877,6 +911,7 @@ TEST_F(NamingPathsTest, MaxComponentLength255And256Rejected) {
 // normalizes '.', '..', and redundant separators within a directory tree to the
 // expected target FileIndex.
 TEST_F(NamingPathsTest, DotAndDotDotPathTraversal) {
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
   const std::wstring sub = TestPath(L"trav_sub");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
 
@@ -1239,11 +1274,12 @@ TEST_F(NamingPathsTest, PerDirectoryCaseSensitivityFlag) {
                                                 SYNCHRONIZE);
   ASSERT_WIN32_OK(dh);
 
-  ASSERT_NT_SUCCESS(
-      SetCaseSensitiveFlag(dh.value->get(), nt::kFileCsFlagCaseSensitiveDir));
-  auto queried = QueryCaseSensitiveFlag(dh.value->get());
-  ASSERT_NT_SUCCESS(queried.status);
-  EXPECT_NE(*queried.value & nt::kFileCsFlagCaseSensitiveDir, 0u);
+  ASSERT_NT_STATUS(
+      SetCaseSensitiveFlag(dh.value->get(), nt::kFileCsFlagCaseSensitiveDir),
+      STATUS_SUCCESS);
+  ASSERT_TRUE(CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlag(dh.value->get()),
+                                       nt::kFileCsFlagCaseSensitiveDir,
+                                       "after enable"));
 
   const std::wstring lower_path = core::JoinPath(cs_dir, L"foo.txt");
   const std::wstring upper_path = core::JoinPath(cs_dir, L"FOO.txt");
@@ -1273,9 +1309,8 @@ TEST_F(NamingPathsTest, PerDirectoryCaseSensitivityFlag) {
   // Once colliding names are removed, clearing the flag succeeds and persists.
   ASSERT_NT_STATUS(SetCaseSensitiveFlag(dh.value->get(), /*flags=*/0UL),
                    STATUS_SUCCESS);
-  auto cleared = QueryCaseSensitiveFlag(dh.value->get());
-  ASSERT_NT_STATUS(cleared.status, STATUS_SUCCESS);
-  EXPECT_EQ(*cleared.value, 0UL);
+  EXPECT_TRUE(CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlag(dh.value->get()),
+                                       0UL, "after clear"));
 }
 
 // Spec: [MS-FSA] 2.1.5.1 / Win32 CreateFileW & FindFirstFileW -- NTFS compares
@@ -1332,7 +1367,7 @@ TEST_F(NamingPathsTest, UnicodeNfcAndNfdAreDistinctFiles) {
 // this rewrite, hence the upper OS bound.
 TEST_F(NamingPathsTest, Win32DosDeviceNameWithExtensionRedirectedBefore24H2) {
   REQUIRE_LOCAL_VOLUME();
-  REQUIRE_WIN32_DOS_DEVICE_PARSING();
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
   REQUIRE_MAX_OS_BUILD(core::kBuildWin11_21H2 - 1);
 
   const std::wstring sub = TestPath(L"dos_ext_w32");
@@ -1467,6 +1502,7 @@ TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
 // normalizes forward slashes and repeated separators to the same target
 // FileIndex and file contents.
 TEST_F(NamingPathsTest, MultipleConsecutiveSlashesAndForwardSlashesNormalized) {
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
   const std::wstring sub = TestPath(L"slash_sub");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
   const std::wstring canonical = core::JoinPath(sub, L"file.txt");
@@ -1619,9 +1655,8 @@ TEST_F(NamingPathsTest,
       SetCaseSensitiveFlagByPath(non_empty, nt::kFileCsFlagCaseSensitiveDir),
       STATUS_DIRECTORY_NOT_EMPTY);
 
-  auto after = QueryCaseSensitiveFlagByPath(non_empty);
-  ASSERT_NT_SUCCESS(after.status);
-  EXPECT_EQ(*after.value & nt::kFileCsFlagCaseSensitiveDir, 0u);
+  EXPECT_TRUE(CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlagByPath(non_empty),
+                                       0UL, "non-empty unchanged"));
 }
 
 // Spec: WDK FileCaseSensitiveInformation / [MS-FSA] 2.1.5.1 -- case-sensitive
@@ -1639,19 +1674,19 @@ TEST_F(NamingPathsTest,
   // and earlier, holding DELETE on the target parent conflicts with MoveFileW).
   const std::wstring parent_dir = TestPath(L"cs_inherit_parent");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(parent_dir.c_str(), nullptr));
-  ASSERT_NT_SUCCESS(
-      SetCaseSensitiveFlagByPath(parent_dir, nt::kFileCsFlagCaseSensitiveDir));
-  auto parent_cs = QueryCaseSensitiveFlagByPath(parent_dir);
-  ASSERT_NT_SUCCESS(parent_cs.status);
-  EXPECT_NE(*parent_cs.value & nt::kFileCsFlagCaseSensitiveDir, 0u);
+  ASSERT_NT_STATUS(
+      SetCaseSensitiveFlagByPath(parent_dir, nt::kFileCsFlagCaseSensitiveDir),
+      STATUS_SUCCESS);
+  ASSERT_TRUE(CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlagByPath(parent_dir),
+                                       nt::kFileCsFlagCaseSensitiveDir,
+                                       "parent enabled"));
 
   // Newly created subdirectory inherits FILE_CS_FLAG_CASE_SENSITIVE_DIR.
   const std::wstring new_child = core::JoinPath(parent_dir, L"new_child");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(new_child.c_str(), nullptr));
-  auto child_cs = QueryCaseSensitiveFlagByPath(new_child);
-  ASSERT_NT_SUCCESS(child_cs.status);
-  EXPECT_NE(*child_cs.value & nt::kFileCsFlagCaseSensitiveDir, 0u)
-      << "Expected newly created child directory to inherit case sensitivity";
+  ASSERT_TRUE(CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlagByPath(new_child),
+                                       nt::kFileCsFlagCaseSensitiveDir,
+                                       "newly created child inherits"));
 
   const std::wstring child_mixed = core::JoinPath(new_child, L"Sample.txt");
   const std::wstring child_upper = core::JoinPath(new_child, L"SAMPLE.TXT");
@@ -1675,10 +1710,9 @@ TEST_F(NamingPathsTest,
   const std::wstring moved_child = core::JoinPath(parent_dir, L"moved_child");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(outside_dir.c_str(), nullptr));
   ASSERT_WIN32_TRUE(::MoveFileW(outside_dir.c_str(), moved_child.c_str()));
-  auto moved_cs = QueryCaseSensitiveFlagByPath(moved_child);
-  ASSERT_NT_SUCCESS(moved_cs.status);
-  EXPECT_EQ(*moved_cs.value, 0UL)
-      << "Expected moved case-insensitive directory to retain flags == 0";
+  ASSERT_TRUE(
+      CheckCaseSensitiveFlagEq(QueryCaseSensitiveFlagByPath(moved_child), 0UL,
+                               "moved case-insensitive child retains 0"));
 
   const std::wstring moved_mixed = core::JoinPath(moved_child, L"Item.txt");
   const std::wstring moved_upper = core::JoinPath(moved_child, L"ITEM.TXT");

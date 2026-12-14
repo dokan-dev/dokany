@@ -335,11 +335,21 @@ updates those fields on `FileAllocationInformation` or
 `FileEndOfFileInformation`; shrinking a file extended by `CreateFileMappingW`
 therefore succeeds unless a host minifilter refreshes them via
 `FileAllInformation`, `FileStandardInformation`, or
-`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`).
+`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`). Furthermore, unlike
+`FileEndOfFileInformation`, `DokanDispatchSetInformation` does not call
+`DokanFlushAndPurgeFcb(..., Purge=TRUE)` (nor does `DokanCompleteSetInformation`
+purge) when shrinking `FileAllocationInformation` after unmapping, so standby
+tail pages in `DataSectionObject` remain visible when remapped (and dirty tail
+pages remain visible to `ReadFile` and remaps) if the file is re-extended via a
+trailing write without closing the handle.
 
 **Covered Tests:**
 
+- `CreateOpenTest.OverwriteAndSupersedeOfReadOnlyUserMappedFileFail`
+  (`memfs`, `mirror`)
 - `CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail` (`memfs`, `mirror`)
+- `DataIoTest.FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose`
+  (`memfs`, `mirror`)
 - `DataIoTest.ImageMappedFileRejectsWriteOpen` (`memfs`, `mirror`)
 - `DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile`
   (`memfs`, `mirror`, `allow_xpass`)
@@ -438,7 +448,13 @@ mask.
 `DokanDispatchWrite` (`sys/write.c`) invokes `CcFlushCache` and
 `CcPurgeCacheSection`—which cannot purge pages actively mapped into a user
 address space—and forwards writes directly to user mode rather than updating
-the Cache Manager via `CcCopyWrite`, leaving active mapped views stale. For
+the Cache Manager via `CcCopyWrite`, leaving active mapped views stale. In the
+reverse direction, `DokanDispatchRead` (`sys/read.c`) calls
+`DokanFlushAndPurgeFcb(..., Purge=FALSE)` (`sys/fileinfo.c`, invoking
+`CcFlushCache` with a null `IoStatus` block) and then reads from user mode
+instead of reading through the Cache Manager; unflushed dirty writes made
+through a `PAGE_READWRITE` mapped view are not pushed down and remain invisible
+to `ReadFile` on both the mapped handle and concurrent handles. For
 `FILE_FLAG_NO_BUFFERING`, Dokan reports `FILE_BYTE_ALIGNMENT` (`0`), which is
 valid for a software virtual device (the suite's
 `NoBufferingBufferAddressHonorsAlignmentRequirement` test gates buffer-address
@@ -450,6 +466,8 @@ handle; however, on `mirror_unc`, MUP/`dokan3.sys` still accepts unaligned
 
 **Covered Tests:**
 
+- `DataIoTest.MemoryMappedUnflushedViewWriteVisibleToReadFile`
+  (`memfs`, `mirror`)
 - `DataIoTest.MemoryMappedWriteFileVisibleInView` (`memfs`, `mirror`)
 - `DataIoTest.NoBufferingUnalignedSeekOffsetRejected` (`mirror_unc`)
 
