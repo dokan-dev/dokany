@@ -117,15 +117,16 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
   8.3 short-name field even when backing NTFS volumes have 8.3 names enabled),
   and `DispatchSetInformation` (`dokan/setfile.c`) does not handle
   `FileShortNameInformation`. As a result, `ProbeShortNamesEnabled` observes
-  `short_name_length == 0` and the five 8.3 tests
+  `short_name_length == 0` and the six 8.3 tests
   (`DirEnumTest.FindFirstFileMatches8dot3ShortNameWildcard`,
   `InfoQueriesTest.NtQueryFileAlternateNameInformation`,
+  `InfoQueriesTest.NtQueryFileNormalizedNameExpandsShortName`,
   `NamingPathsTest.SetFileShortNameExplicit`,
   `NamingPathsTest.ShortName8dot3CollisionSequence`, and
   `NamingPathsTest.ShortName8dot3GenerationAndLookup`) skip on both `memfs` and
   `mirror`. 8.3 short-name generation and lookup are a permanent non-goal for
   Dokan, so `REQUIRE_SHORT_NAMES_ENABLED()` remains the intentional gate and
-  these five tests stay skipped rather than baselined as gaps.
+  these six tests stay skipped rather than baselined as gaps.
 
 ---
 
@@ -165,6 +166,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `InfoQueriesTest.FileIndexStableAcrossRename` (`mirror_unc`)
 - `InfoQueriesTest.GetFinalPathNameByHandleWVolumeNameNone` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase`
+  (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
   (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryDirMove` (`mirror_unc`)
@@ -685,7 +688,11 @@ alternate data stream handles). In addition, no-op size sets emit no
 `FILE_NOTIFY_CHANGE_SIZE`, `FileEndOfFileInformation` changes also emit
 `FILE_NOTIFY_CHANGE_LAST_WRITE`, same-directory renames on case-insensitive
 volumes emit `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` regardless of parent-path
-casing, and alternate-stream growth emits `FILE_NOTIFY_CHANGE_STREAM_SIZE`.
+casing (with canonical on-disk casing in `RENAMED_OLD_NAME` even when renamed
+via a non-canonical source path), alternate-stream growth emits
+`FILE_NOTIFY_CHANGE_STREAM_SIZE`, and `FileStatInformation` /
+`FileStatLxInformation` report `EffectiveAccess` from the current security
+descriptor (including `0` when a non-owner has all access denied).
 
 **Observed Dokan Behavior:**
 `DokanCompleteQueryInformation` (`sys/fileinfo.c:216-252`) runs `RtlZeroMemory`
@@ -743,7 +750,15 @@ maps them to `FILE_NOTIFY_CHANGE_STREAM_NAME` with unconverted
 `FILE_ACTION_RENAMED_OLD_NAME`/`FILE_ACTION_RENAMED_NEW_NAME` actions and clears
 non-stream filter bits instead of NTFS's `FILE_ACTION_MODIFIED` (`LAST_WRITE`)
 on the host file and `FILE_ACTION_MODIFIED_STREAM` (`STREAM_WRITE`) on the
-renamed stream. Finally,
+renamed stream. For case-only renames opened with a differently cased
+source path, `DokanCompleteSetInformation` (`sys/fileinfo.c`) passes
+caller-cased `fcb->FileName` into `FILE_ACTION_RENAMED_OLD_NAME` instead of the
+canonical on-disk name. For `FileStatInformation` / `FileStatLxInformation`,
+`DokanResolveEffectiveAccess` (`dokan/fileinfo.c`) treats `EffectiveAccess == 0`
+as an unpopulated sentinel and substitutes `FILE_ALL_ACCESS`, while `memfs`
+(`samples/dokan_memfs/filenode.cpp`) ORs the handle's open-time `granted_access`
+into `EffectiveAccess`, keeping stale rights after a DACL downgrade and
+preventing a `0` mask on a non-owner deny-all file. Finally,
 non-Mount-Manager mounts (`/o` omitted) do not register with Mount Manager,
 failing `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` on both base files and
 alternate data streams (passing on `mirror_mntmgr` and
@@ -758,8 +773,14 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.NtQueryFileNormalizedNameInfo`
   (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
 - `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
+- `InfoQueriesTest.NtQueryFileStatEffectiveAccessOpenHandleAfterDaclDowngrade`
+  (`memfs`)
+- `InfoQueriesTest.NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl`
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
   (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase`
+  (`memfs`, `mirror` without `mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
   (`memfs`, `mirror` without `mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)

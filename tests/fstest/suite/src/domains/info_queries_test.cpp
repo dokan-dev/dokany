@@ -9,6 +9,7 @@
 #include "fstest/core/ntdll.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ios>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -146,13 +148,36 @@ core::Win32Result<core::UniqueHandle> OpenVolumeForLabelWrite(
       core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
 }
 
+constexpr bool IsPowerOfTwo(ULONG value) noexcept {
+  return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+void ExpectReadOnlyEffectiveAccess(HANDLE handle) {
+  auto stat_res = core::QueryFixedFileInfo<nt::FileStatInfo>(
+      handle, nt::FileInfoClass::FileStatInformation);
+  ASSERT_NT_SUCCESS(stat_res.status);
+  const ACCESS_MASK ea = stat_res.value->effective_access;
+  EXPECT_NE(ea & FILE_READ_DATA, 0u) << "ea=0x" << std::hex << ea;
+  EXPECT_EQ(ea & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE), 0u)
+      << "ea=0x" << std::hex << ea;
+
+  auto stat_lx_res = core::QueryFixedFileInfo<nt::FileStatLxInfo>(
+      handle, nt::FileInfoClass::FileStatLxInformation);
+  ASSERT_NT_SUCCESS(stat_lx_res.status);
+  const ACCESS_MASK ea_lx = stat_lx_res.value->effective_access;
+  EXPECT_NE(ea_lx & FILE_READ_DATA, 0u) << "ea_lx=0x" << std::hex << ea_lx;
+  EXPECT_EQ(ea_lx & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE), 0u)
+      << "ea_lx=0x" << std::hex << ea_lx;
+}
+
 class ScopedVolumeLabelRestore {
  public:
   ScopedVolumeLabelRestore(HANDLE handle, std::wstring original)
       : handle_(handle), original_(std::move(original)) {}
   ~ScopedVolumeLabelRestore() {
     if (handle_ != nullptr) {
-      static_cast<void>(SetVolumeLabelString(handle_, original_));
+      EXPECT_NT_STATUS(SetVolumeLabelString(handle_, original_), STATUS_SUCCESS)
+          << "Failed to restore original volume label";
     }
   }
   ScopedVolumeLabelRestore(const ScopedVolumeLabelRestore &) = delete;
@@ -285,10 +310,33 @@ TEST_F(InfoQueriesTest, GetDiskFreeSpaceExValidGeometry) {
   const nt::FileFsSizeInfo &fs_size = *fs_size_res.value;
 
   EXPECT_GT(fs_size.total_allocation_units.QuadPart, 0LL);
+  EXPECT_GE(fs_size.available_allocation_units.QuadPart, 0LL);
+  EXPECT_LE(fs_size.available_allocation_units.QuadPart,
+            fs_size.total_allocation_units.QuadPart);
   EXPECT_GE(fs_size.bytes_per_sector, 512u);
-  EXPECT_EQ(fs_size.bytes_per_sector & (fs_size.bytes_per_sector - 1u), 0u)
+  EXPECT_TRUE(IsPowerOfTwo(fs_size.bytes_per_sector))
       << "BytesPerSector is not a power of two: " << fs_size.bytes_per_sector;
   EXPECT_GE(fs_size.sectors_per_allocation_unit, 1u);
+  EXPECT_TRUE(IsPowerOfTwo(fs_size.sectors_per_allocation_unit))
+      << "SectorsPerAllocationUnit is not a power of two: "
+      << fs_size.sectors_per_allocation_unit;
+
+  if (fs_size.total_allocation_units.QuadPart > 0LL &&
+      fs_size.bytes_per_sector > 0u &&
+      fs_size.sectors_per_allocation_unit > 0u) {
+    const uint64_t units =
+        static_cast<uint64_t>(fs_size.total_allocation_units.QuadPart);
+    const uint64_t cluster_bytes =
+        static_cast<uint64_t>(fs_size.bytes_per_sector) *
+        static_cast<uint64_t>(fs_size.sectors_per_allocation_unit);
+    ASSERT_LE(units, (std::numeric_limits<uint64_t>::max)() / cluster_bytes);
+    const uint64_t computed_total = units * cluster_bytes;
+    if (free_avail.QuadPart == total_free.QuadPart) {
+      EXPECT_EQ(total_bytes.QuadPart, computed_total);
+    } else {
+      EXPECT_LE(total_bytes.QuadPart, computed_total);
+    }
+  }
 }
 
 // Spec: [MS-FSCC] 2.5.8/4 (FileFsSizeInformation / FileFsFullSizeInformation)
@@ -454,11 +502,12 @@ TEST_F(InfoQueriesTest, NtQueryFileBasicAndStandardInfo) {
     auto basic = core::QueryBasicInfo(fh.value->get());
     ASSERT_NT_SUCCESS(basic.status);
     EXPECT_GT(basic.value->creation_time.QuadPart, 0LL);
+    EXPECT_GT(basic.value->last_access_time.QuadPart, 0LL);
     EXPECT_GT(basic.value->last_write_time.QuadPart, 0LL);
     EXPECT_GT(basic.value->change_time.QuadPart, 0LL);
-    EXPECT_NE(MaskPolicyAttributes(basic.value->file_attributes) &
-                  FILE_ATTRIBUTE_HIDDEN,
-              0u);
+    EXPECT_EQ(
+        MaskPolicyAttributes(basic.value->file_attributes),
+        static_cast<DWORD>(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE));
 
     auto std_info = core::QueryStandardInfo(fh.value->get());
     ASSERT_NT_SUCCESS(std_info.status);
@@ -477,10 +526,17 @@ TEST_F(InfoQueriesTest, NtQueryFileBasicAndStandardInfo) {
 
     auto basic = core::QueryBasicInfo(dh.value->get());
     ASSERT_NT_SUCCESS(basic.status);
-    EXPECT_NE(basic.value->file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+    EXPECT_GT(basic.value->creation_time.QuadPart, 0LL);
+    EXPECT_GT(basic.value->last_access_time.QuadPart, 0LL);
+    EXPECT_GT(basic.value->last_write_time.QuadPart, 0LL);
+    EXPECT_GT(basic.value->change_time.QuadPart, 0LL);
+    EXPECT_EQ(MaskPolicyAttributes(basic.value->file_attributes),
+              static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY));
 
     auto std_info = core::QueryStandardInfo(dh.value->get());
     ASSERT_NT_SUCCESS(std_info.status);
+    EXPECT_EQ(std_info.value->end_of_file.QuadPart, 0LL);
+    EXPECT_EQ(std_info.value->allocation_size.QuadPart, 0LL);
     EXPECT_EQ(std_info.value->number_of_links, 1u);
     EXPECT_EQ(std_info.value->delete_pending, FALSE);
     EXPECT_EQ(std_info.value->directory, TRUE);
@@ -653,7 +709,8 @@ TEST_F(InfoQueriesTest, NtQueryFileNameInfo) {
 }
 
 // Spec: [MS-FSCC] 2.4.35 -- FileNormalizedNameInformation returns canonical
-// casing and long names.
+// casing for mixed-case paths (8.3 short-name expansion is tested separately in
+// NtQueryFileNormalizedNameExpandsShortName).
 TEST_F(InfoQueriesTest, NtQueryFileNormalizedNameInfo) {
   if (!IsLocalVolume() && Os().build < core::kBuildWin10_1809) {
     RecordSkipCategory("os_build");
@@ -677,32 +734,42 @@ TEST_F(InfoQueriesTest, NtQueryFileNormalizedNameInfo) {
   EXPECT_TRUE(core::EndsWithExact(*norm_res.value, L"\\SubDir\\MixedFile.txt"))
       << "FileNormalizedNameInformation '" << core::WideToUtf8(*norm_res.value)
       << "' does not end with canonical '\\SubDir\\MixedFile.txt'";
+}
 
-  if (ShortNamesEnabled()) {
-    const std::wstring long_name = L"Normalized Long Filename Test.txt";
-    const std::wstring long_path = core::JoinPath(sub, long_name);
-    ASSERT_WIN32_OK(core::WriteFileContents(long_path, "short-norm"));
-
-    WIN32_FIND_DATAW fd{};
-    core::UniqueFindHandle find(::FindFirstFileW(long_path.c_str(), &fd));
-    ASSERT_TRUE(find);
-    ASSERT_NE(fd.cAlternateFileName[0], L'\0')
-        << "ShortNamesEnabled() is true, expected non-empty 8.3 short name "
-           "for '"
-        << core::WideToUtf8(long_name) << "'";
-    auto sh = core::CreateWin32File(core::JoinPath(sub, fd.cAlternateFileName),
-                                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                    core::kShareAll, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(sh);
-    auto long_norm =
-        core::QueryFileNameInfo(sh.value->get(), /*normalized=*/true);
-    ASSERT_NT_SUCCESS(long_norm.status);
-    EXPECT_TRUE(
-        core::EndsWithExact(*long_norm.value, L"\\SubDir\\" + long_name))
-        << "Normalized name via 8.3 handle was '"
-        << core::WideToUtf8(*long_norm.value) << "'";
+// Spec: [MS-FSCC] 2.4.35 -- FileNormalizedNameInformation expands an 8.3 short
+// name to the canonical long filename when 8.3 short names are enabled.
+TEST_F(InfoQueriesTest, NtQueryFileNormalizedNameExpandsShortName) {
+  REQUIRE_SHORT_NAMES_ENABLED();
+  if (!IsLocalVolume() && Os().build < core::kBuildWin10_1809) {
+    RecordSkipCategory("os_build");
+    GTEST_SKIP() << "FileNormalizedNameInformation over SMB/UNC requires build "
+                    "17763+";
   }
+
+  const std::wstring sub = TestPath(L"SubDirShortNorm");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  const std::wstring long_name = L"Normalized Long Filename Test.txt";
+  const std::wstring long_path = core::JoinPath(sub, long_name);
+  ASSERT_WIN32_OK(core::WriteFileContents(long_path, "short-norm"));
+
+  WIN32_FIND_DATAW fd{};
+  core::UniqueFindHandle find(::FindFirstFileW(long_path.c_str(), &fd));
+  ASSERT_TRUE(find);
+  ASSERT_NE(fd.cAlternateFileName[0], L'\0')
+      << "ShortNamesEnabled() is true, expected non-empty 8.3 short name for '"
+      << core::WideToUtf8(long_name) << "'";
+  auto sh =
+      core::CreateWin32File(core::JoinPath(sub, fd.cAlternateFileName),
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(sh);
+  auto long_norm =
+      core::QueryFileNameInfo(sh.value->get(), /*normalized=*/true);
+  ASSERT_NT_SUCCESS(long_norm.status);
+  EXPECT_TRUE(
+      core::EndsWithExact(*long_norm.value, L"\\SubDirShortNorm\\" + long_name))
+      << "Normalized name via 8.3 handle was '"
+      << core::WideToUtf8(*long_norm.value) << "'";
 }
 
 // Spec: [MS-FSCC] 2.4.48 — FileStandardLinkInformation reports accessible and
@@ -1133,6 +1200,8 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
   ASSERT_WIN32_OK(bhfi);
   auto basic = core::QueryBasicInfo(fh.value->get());
   ASSERT_NT_SUCCESS(basic.status);
+  auto std_info = core::QueryStandardInfo(fh.value->get());
+  ASSERT_NT_SUCCESS(std_info.status);
 
   auto net_open_res = core::QueryFixedFileInfo<nt::FileNetworkOpenInfo>(
       fh.value->get(), nt::FileInfoClass::FileNetworkOpenInformation);
@@ -1142,12 +1211,16 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
 
   EXPECT_EQ(net_open.end_of_file.QuadPart,
             static_cast<LONGLONG>(payload.size()));
-  EXPECT_GE(net_open.allocation_size.QuadPart,
+  EXPECT_GE(std_info.value->allocation_size.QuadPart,
             static_cast<LONGLONG>(payload.size()));
+  EXPECT_EQ(net_open.allocation_size.QuadPart,
+            std_info.value->allocation_size.QuadPart);
   EXPECT_EQ(MaskPolicyAttributes(net_open.file_attributes),
             MaskPolicyAttributes(bhfi.value->dwFileAttributes));
   EXPECT_EQ(net_open.creation_time.QuadPart,
             basic.value->creation_time.QuadPart);
+  EXPECT_EQ(net_open.last_access_time.QuadPart,
+            basic.value->last_access_time.QuadPart);
   EXPECT_EQ(net_open.last_write_time.QuadPart,
             basic.value->last_write_time.QuadPart);
   EXPECT_EQ(net_open.change_time.QuadPart, basic.value->change_time.QuadPart);
@@ -1163,20 +1236,30 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
             MaskPolicyAttributes(bhfi.value->dwFileAttributes));
   // OS-build threshold provenance: On Server 2016 (build 14393) and Server 2019
   // (build 17763), NTFS's NtQueryAttributesFile fast path populates
-  // FileAttributes accurately while leaving CreationTime/LastWriteTime zeroed
-  // (whereas NtQueryFullAttributesFile below always returns full timestamps).
-  // Starting on Server 2022 (build 20348) and Server 2025 / Windows 11 24H2
-  // (build 26100+), NTFS populates timestamps on NtQueryAttributesFile too, so
-  // zeroed timestamps are a hard conformance failure on build >= 20348.
+  // FileAttributes accurately while leaving timestamps zeroed (whereas
+  // NtQueryFullAttributesFile below always returns full timestamps). Starting
+  // on Server 2022 (build 20348) and Server 2025 / Windows 11 24H2 (build
+  // 26100+), NTFS populates all four timestamps on NtQueryAttributesFile too,
+  // so zeroed timestamps are a hard conformance failure on build >= 20348.
   if (Os().build >= core::kBuildServer2022 ||
       attr_basic.creation_time.QuadPart != 0) {
     EXPECT_EQ(attr_basic.creation_time.QuadPart,
               basic.value->creation_time.QuadPart);
   }
   if (Os().build >= core::kBuildServer2022 ||
+      attr_basic.last_access_time.QuadPart != 0) {
+    EXPECT_EQ(attr_basic.last_access_time.QuadPart,
+              basic.value->last_access_time.QuadPart);
+  }
+  if (Os().build >= core::kBuildServer2022 ||
       attr_basic.last_write_time.QuadPart != 0) {
     EXPECT_EQ(attr_basic.last_write_time.QuadPart,
               basic.value->last_write_time.QuadPart);
+  }
+  if (Os().build >= core::kBuildServer2022 ||
+      attr_basic.change_time.QuadPart != 0) {
+    EXPECT_EQ(attr_basic.change_time.QuadPart,
+              basic.value->change_time.QuadPart);
   }
 
   nt::FileNetworkOpenInfo full_net{};
@@ -1188,8 +1271,11 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
   EXPECT_EQ(MaskPolicyAttributes(full_net.file_attributes),
             MaskPolicyAttributes(bhfi.value->dwFileAttributes));
   EXPECT_EQ(full_net.creation_time.QuadPart, net_open.creation_time.QuadPart);
+  EXPECT_EQ(full_net.last_access_time.QuadPart,
+            net_open.last_access_time.QuadPart);
   EXPECT_EQ(full_net.last_write_time.QuadPart,
             net_open.last_write_time.QuadPart);
+  EXPECT_EQ(full_net.change_time.QuadPart, net_open.change_time.QuadPart);
 
   // Non-existent path fails STATUS_OBJECT_NAME_NOT_FOUND.
   std::wstring missing_nt = TestNtPath(L"definitely_missing.dat");
@@ -1198,6 +1284,9 @@ TEST_F(InfoQueriesTest, NtQueryNetworkOpenAndPathAttributesFastQueries) {
   nt::ObjectAttributes missing_oa = nt::MakeObjectAttributes(&missing_us);
   nt::FileBasicInfo unused_basic{};
   EXPECT_NT_STATUS(ntdll.NtQueryAttributesFile(&missing_oa, &unused_basic),
+                   STATUS_OBJECT_NAME_NOT_FOUND);
+  nt::FileNetworkOpenInfo unused_full{};
+  EXPECT_NT_STATUS(ntdll.NtQueryFullAttributesFile(&missing_oa, &unused_full),
                    STATUS_OBJECT_NAME_NOT_FOUND);
 }
 
@@ -1286,6 +1375,8 @@ TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
   auto verify_stat_fields = [&](const auto &s) {
     EXPECT_EQ(s.file_id.QuadPart, internal.value->index_number.QuadPart);
     EXPECT_EQ(s.creation_time.QuadPart, basic.value->creation_time.QuadPart);
+    EXPECT_EQ(s.last_access_time.QuadPart,
+              basic.value->last_access_time.QuadPart);
     EXPECT_EQ(s.last_write_time.QuadPart,
               basic.value->last_write_time.QuadPart);
     EXPECT_EQ(s.change_time.QuadPart, basic.value->change_time.QuadPart);
@@ -1299,7 +1390,8 @@ TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
     EXPECT_NE(s.effective_access & FILE_READ_DATA, 0u);
   };
 
-  // FileStatInformation (class 68)
+  // FileStatInformation (class 68); the two-argument QueryFixedFileInfo
+  // overload poisons the full struct with 0xCC and checks exact sizeof(T).
   {
     auto stat_res = core::QueryFixedFileInfo<nt::FileStatInfo>(
         fh.value->get(), nt::FileInfoClass::FileStatInformation);
@@ -1307,17 +1399,11 @@ TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
     verify_stat_fields(*stat_res.value);
   }
 
-  // FileStatLxInformation (class 70)
+  // FileStatLxInformation (class 70); same 0xCC full-struct poisoning and
+  // exact sizeof(T) enforcement via the two-argument overload.
   {
-    nt::FileStatLxInfo sentinel{};
-    sentinel.lx_flags = 0xFFFFFFFFu;
-    sentinel.lx_uid = 0xFFFFFFFFu;
-    sentinel.lx_gid = 0xFFFFFFFFu;
-    sentinel.lx_mode = 0xFFFFFFFFu;
-    sentinel.lx_device_id_major = 0xFFFFFFFFu;
-    sentinel.lx_device_id_minor = 0xFFFFFFFFu;
     auto stat_lx_res = core::QueryFixedFileInfo<nt::FileStatLxInfo>(
-        fh.value->get(), nt::FileInfoClass::FileStatLxInformation, sentinel);
+        fh.value->get(), nt::FileInfoClass::FileStatLxInformation);
     ASSERT_NT_SUCCESS(stat_lx_res.status);
     const nt::FileStatLxInfo &stat_lx = *stat_lx_res.value;
     verify_stat_fields(stat_lx);
@@ -1328,6 +1414,92 @@ TEST_F(InfoQueriesTest, NtQueryFileStatAndStatLxInformation) {
     EXPECT_EQ(stat_lx.lx_device_id_major, 0u);
     EXPECT_EQ(stat_lx.lx_device_id_minor, 0u);
   }
+}
+
+// Spec: FileStatInformation (68) and FileStatLxInformation (70) report
+// EffectiveAccess bounded by the file's DACL on a freshly opened handle
+// (omitting FILE_WRITE_DATA, FILE_APPEND_DATA, and DELETE under read-only ACL).
+TEST_F(InfoQueriesTest, NtQueryFileStatEffectiveAccessReflectsRestrictiveDacl) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  const std::wstring file_path = TestPath(L"stat_eff_dacl.dat");
+  const std::wstring nt_path = TestNtPath(L"stat_eff_dacl.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "acl-stat"));
+  core::ScopedDaclRestore restore = core::ScopedDaclRestore::Arm(nt_path);
+  ASSERT_TRUE(restore.armed());
+  ASSERT_WIN32_OK(core::SetFileSddl(file_path, DACL_SECURITY_INFORMATION,
+                                    L"D:P(A;;FR;;;WD)"));
+
+  auto fh = core::CreateWin32File(
+      file_path, FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(fh);
+  ExpectReadOnlyEffectiveAccess(fh.value->get());
+}
+
+// Spec: FileStatInformation (68) and FileStatLxInformation (70) reflect a
+// downgraded DACL immediately even when queried through a handle opened before
+// the DACL change with GENERIC_ALL.
+TEST_F(InfoQueriesTest,
+       NtQueryFileStatEffectiveAccessOpenHandleAfterDaclDowngrade) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  const std::wstring file_path = TestPath(L"stat_eff_downgrade.dat");
+  const std::wstring nt_path = TestNtPath(L"stat_eff_downgrade.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "acl-downgrade"));
+  core::ScopedDaclRestore restore = core::ScopedDaclRestore::Arm(nt_path);
+  ASSERT_TRUE(restore.armed());
+
+  auto h_open = core::CreateWin32File(file_path, GENERIC_ALL, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_open);
+  ASSERT_WIN32_OK(core::SetFileSddl(file_path, DACL_SECURITY_INFORMATION,
+                                    L"D:P(A;;FR;;;WD)"));
+  ExpectReadOnlyEffectiveAccess(h_open.value->get());
+}
+
+// Spec: FileStatInformation (68) and FileStatLxInformation (70) report
+// EffectiveAccess == 0 (not FILE_ALL_ACCESS) when a file owned by another
+// principal denies all access to the caller.
+TEST_F(InfoQueriesTest, NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+  REQUIRE_PRIVILEGE(SE_RESTORE_NAME);
+
+  const std::wstring file_path = TestPath(L"stat_eff_zero.dat");
+  const std::wstring nt_path = TestNtPath(L"stat_eff_zero.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "acl-zero"));
+  core::ScopedDaclRestore restore = core::ScopedDaclRestore::Arm(nt_path);
+  ASSERT_TRUE(restore.armed());
+
+  auto h_query = core::CreateWin32File(
+      file_path, FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_query);
+
+  {
+    core::ScopedPrivilege restore_priv(SE_RESTORE_NAME, /*enable=*/true);
+    ASSERT_TRUE(restore_priv.active())
+        << "Failed to enable SeRestorePrivilege: "
+        << core::FormatWin32Error(restore_priv.error());
+    ASSERT_WIN32_OK(core::SetFileSddl(
+        file_path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        L"O:AND:P(D;;FA;;;WD)"));
+  }
+
+  auto stat_res = core::QueryFixedFileInfo<nt::FileStatInfo>(
+      h_query.value->get(), nt::FileInfoClass::FileStatInformation);
+  ASSERT_NT_SUCCESS(stat_res.status);
+  EXPECT_EQ(stat_res.value->effective_access, ACCESS_MASK{0})
+      << "ea=0x" << std::hex << stat_res.value->effective_access;
+
+  auto stat_lx_res = core::QueryFixedFileInfo<nt::FileStatLxInfo>(
+      h_query.value->get(), nt::FileInfoClass::FileStatLxInformation);
+  ASSERT_NT_SUCCESS(stat_lx_res.status);
+  EXPECT_EQ(stat_lx_res.value->effective_access, ACCESS_MASK{0})
+      << "ea_lx=0x" << std::hex << stat_lx_res.value->effective_access;
 }
 
 // Spec: [MS-FSCC] 2.5.4/9/10 — FileFsVolumeInformation,
@@ -1394,14 +1566,16 @@ TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
     ASSERT_NT_SUCCESS(full_size_res.status);
     const nt::FileFsFullSizeInfo &full_size = *full_size_res.value;
     EXPECT_GT(full_size.total_allocation_units.QuadPart, 0LL);
+    EXPECT_GE(full_size.caller_available_allocation_units.QuadPart, 0LL);
+    EXPECT_GE(full_size.actual_available_allocation_units.QuadPart, 0LL);
     EXPECT_LE(full_size.caller_available_allocation_units.QuadPart,
               full_size.actual_available_allocation_units.QuadPart);
     EXPECT_LE(full_size.actual_available_allocation_units.QuadPart,
               full_size.total_allocation_units.QuadPart);
     EXPECT_GE(full_size.bytes_per_sector, 512u);
-    EXPECT_EQ(full_size.bytes_per_sector & (full_size.bytes_per_sector - 1u),
-              0u);
+    EXPECT_TRUE(IsPowerOfTwo(full_size.bytes_per_sector));
     EXPECT_GE(full_size.sectors_per_allocation_unit, 1u);
+    EXPECT_TRUE(IsPowerOfTwo(full_size.sectors_per_allocation_unit));
   }
 }
 
@@ -1846,11 +2020,18 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
   ASSERT_NT_SUCCESS(max_q.status);
   EXPECT_EQ(*max_q.value, max_label);
 
+  auto expect_max_label_intact = [&](const char *stage) {
+    auto cur = QueryVolumeLabelString(root_h.value->get());
+    ASSERT_NT_SUCCESS(cur.status) << stage;
+    EXPECT_EQ(*cur.value, max_label) << stage;
+  };
+
   // Overlong label (33 WCHARs / 66 bytes).
   const std::wstring overlong_label(
       nt::kMaximumVolumeLabelLength / sizeof(wchar_t) + 1, L'X');
   EXPECT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), overlong_label),
                    STATUS_INVALID_VOLUME_LABEL);
+  expect_max_label_intact("after overlong label");
 
   // Declared VolumeLabelLength extending past the end of the input buffer.
   const wchar_t sample[] = L"ABCD";
@@ -1858,6 +2039,7 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
       SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/16, sample, 4,
                         /*total_input_length=*/8),
       STATUS_INVALID_PARAMETER);
+  expect_max_label_intact("after declared length past buffer");
 
   // Input buffers smaller than sizeof(FILE_FS_LABEL_INFORMATION) (both below
   // offsetof(..., volume_label) = 4 and between offsetof and sizeof = 8).
@@ -1868,6 +2050,16 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
         STATUS_INFO_LENGTH_MISMATCH)
         << "truncated_len=" << truncated_len;
   }
+  expect_max_label_intact("after truncated buffers");
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+  wchar_t win32_label[MAX_PATH + 1]{};
+  ASSERT_WIN32_TRUE(::GetVolumeInformationByHandleW(
+      dir_h.value->get(), win32_label,
+      static_cast<DWORD>(std::size(win32_label)), nullptr, nullptr, nullptr,
+      nullptr, 0));
+  EXPECT_EQ(std::wstring(win32_label), max_label);
 }
 
 // Spec: [MS-FSCC] 2.5.5 / NtSetVolumeInformationFile (FileFsLabelInformation)
