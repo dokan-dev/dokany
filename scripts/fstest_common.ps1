@@ -735,6 +735,42 @@ function Resolve-DokanIfsTestPaths {
     }
 }
 
+function Write-DokanSkippedIfsTestScorecard {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$BaselineFile,
+        [Parameter(Mandatory = $true)][string]$TargetName,
+        [Parameter(Mandatory = $true)][string]$ArchTag,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$XpassPolicy,
+        [Parameter(Mandatory = $true)][string]$FailurePolicy,
+        [Parameter(Mandatory = $true)][string]$SkipReason
+    )
+
+    if (-not (Get-Command -Name 'Write-IfsTestSkippedScorecardJson' -ErrorAction SilentlyContinue)) {
+        $baselineLib = Join-Path -Path $PSScriptRoot -ChildPath 'ifstest_baseline.ps1'
+        if (-not [System.IO.File]::Exists($baselineLib)) {
+            throw "Required IFSTest baseline module not found at: $baselineLib"
+        }
+        . $baselineLib
+    }
+    $osVerObj = [System.Environment]::OSVersion.Version
+    $skipArgs = @{
+        Path          = $Path
+        BaselinePath  = $BaselineFile
+        Target        = $TargetName
+        Arch          = $ArchTag
+        RootPath      = $Destination
+        SkipReason    = $SkipReason
+        XpassPolicy   = $XpassPolicy
+        FailurePolicy = $FailurePolicy
+        OsVersion     = "$($osVerObj.Major).$($osVerObj.Minor).$($osVerObj.Build)"
+        OsBuild       = [uint32]$osVerObj.Build
+    }
+    Write-IfsTestSkippedScorecardJson @skipArgs
+}
+
 function Invoke-DokanIfsTest {
     [CmdletBinding()]
     param(
@@ -763,7 +799,21 @@ function Invoke-DokanIfsTest {
     )
 
     if ($Destination -notmatch '[a-zA-Z]:') {
+        $skipReason = 'HLK IFSTest does not support UNC paths'
         Write-Output 'Skipping IFSTest, because it cannot be run against UNC-Paths'
+        if (-not [string]::IsNullOrWhiteSpace($ResultsDir)) {
+            $skipParams = @{
+                Path          = (Join-Path -Path $ResultsDir -ChildPath "ifstest_${SamplePrefix}_${ArchTag}_${ConfigName}.json")
+                BaselineFile  = $BaselineFile
+                TargetName    = $TargetName
+                ArchTag       = $ArchTag
+                Destination   = $Destination
+                XpassPolicy   = $XpassPolicy
+                FailurePolicy = $FailurePolicy
+                SkipReason    = $skipReason
+            }
+            Write-DokanSkippedIfsTestScorecard @skipParams
+        }
         return
     }
 

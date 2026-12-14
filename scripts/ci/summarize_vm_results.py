@@ -198,6 +198,12 @@ def _collect_card_diagnostics(
         tags.append(f"status mismatch; expected {', '.join(str(x) for x in exp)}")
       else:
         tags.append('status mismatch')
+    if t.get('variant_mismatch'):
+      exp_v = t.get('expected_variants')
+      if isinstance(exp_v, list) and exp_v:
+        tags.append(f"variant mismatch; expected {', '.join(str(x) for x in exp_v)}")
+      else:
+        tags.append('variant mismatch')
     for flag, label in (
         ('fatal_setup', 'fatal setup'),
         ('fatal_teardown', 'fatal teardown'),
@@ -395,13 +401,16 @@ def render_summary_markdown(results_dir: Path, title: str) -> str:
       xpass = _as_int(summary.get('xpass'))
       fail = _as_int(summary.get('fail'))
       score = _format_score(summary.get('score_pct'))
-      result = _format_result(
-          data.get('exit_code'),
-          summary,
-          failure_policy=failure_policy,
-          xpass_policy=xpass_policy,
-          filtered_run=bool(data.get('filtered_run')),
-      )
+      if data.get('mode') == 'skipped':
+        result = 'SKIPPED'
+      else:
+        result = _format_result(
+            data.get('exit_code'),
+            summary,
+            failure_policy=failure_policy,
+            xpass_policy=xpass_policy,
+            filtered_run=bool(data.get('filtered_run')),
+        )
       any_ifs_xpass_allowed = any_ifs_xpass_allowed or (xpass_allowed > 0)
       lines.append(
           f'| `{_escape_md_cell(target)}` | {_escape_md_cell(arch)} | {_escape_md_cell(policy)} '
