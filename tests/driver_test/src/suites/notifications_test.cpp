@@ -3699,19 +3699,33 @@ bool WaitForTeardownWorkersActive(const TeardownRaceCounts &counts,
   });
 }
 
+DWORD NoSuchDeviceWin32Error() noexcept {
+  static const DWORD kMapped = []() noexcept -> DWORD {
+    const auto &ntdll = fstest::core::Ntdll();
+    return (ntdll.RtlNtStatusToDosError != nullptr)
+               ? static_cast<DWORD>(
+                     ntdll.RtlNtStatusToDosError(STATUS_NO_SUCH_DEVICE))
+               : static_cast<DWORD>(ERROR_NO_SUCH_DEVICE);
+  }();
+  return kMapped;
+}
+
 bool IsAllowedTeardownOpenError(DWORD err) noexcept {
-  // STATUS_NO_SUCH_DEVICE (sys/dispatch.c, sys/create.c), removed mount point
-  // symlink, or STATUS_CANCELLED for a create queued right before teardown.
-  return err == static_cast<DWORD>(ERROR_NO_SUCH_DEVICE) ||
+  // STATUS_NO_SUCH_DEVICE (sys/dispatch.c, sys/create.c; mapped via
+  // RtlNtStatusToDosError because older Windows releases such as Server
+  // 2016/2019 translate it to ERROR_FILE_NOT_FOUND rather than
+  // ERROR_NO_SUCH_DEVICE), removed mount point symlink, or STATUS_CANCELLED for
+  // a create queued right before teardown.
+  return err == NoSuchDeviceWin32Error() ||
          err == static_cast<DWORD>(ERROR_PATH_NOT_FOUND) ||
          err == static_cast<DWORD>(ERROR_OPERATION_ABORTED);
 }
 
 bool IsAllowedTeardownArmError(DWORD err) noexcept {
-  // STATUS_NO_SUCH_DEVICE (sys/dispatch.c) or STATUS_INVALID_PARAMETER when
-  // IsUnmountPendingVcb flips between dispatch and DokanCheckCCB
-  // (sys/directory.c, sys/dokan.c).
-  return err == static_cast<DWORD>(ERROR_NO_SUCH_DEVICE) ||
+  // STATUS_NO_SUCH_DEVICE (sys/dispatch.c, mapped via RtlNtStatusToDosError) or
+  // STATUS_INVALID_PARAMETER when IsUnmountPendingVcb flips between dispatch
+  // and DokanCheckCCB (sys/directory.c, sys/dokan.c).
+  return err == NoSuchDeviceWin32Error() ||
          err == static_cast<DWORD>(ERROR_INVALID_PARAMETER);
 }
 
