@@ -37,7 +37,6 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-01](#gap-01-oplock-break-wait-create-cancellation-hang-on-build-26100) | Oplock-Break-Wait Create Cancellation Hang on Build 26100 | [#1496](https://github.com/dokan-dev/dokany/issues/1496) | Crash / Hang |
 | [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
-| [GAP-04](#gap-04-mounted-callback-fires-before-pull-threads-set-haseventwait) | Mounted Callback Fires Before Pull Threads Set HasEventWait | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 | [GAP-05](#gap-05-dokanglobaleventrelease-short-branch-odd-length-alignment-bypass) | DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-08](#gap-08-dokangetaccesstoken-grants-generic_all-token-mutation-rights) | DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights | [#1350](https://github.com/dokan-dev/dokany/issues/1350) | High |
@@ -50,8 +49,6 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | Unfiled | Medium |
 | [GAP-20](#gap-20-ioctl_mountdev_link_created-and-link_deleted-accept-user-mode-callers) | IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-lacks-caller-authorization-checks) | FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
-| [GAP-24](#gap-24-fsctl_event_process_n_pull-returns-success-on-trailing-fragment) | FSCTL_EVENT_PROCESS_N_PULL Returns Success on Trailing Fragment | Unfiled | Medium |
-| [GAP-25](#gap-25-fsctl_event_start-skips-volumesecuritydescriptorlength-and-sd-validation) | FSCTL_EVENT_START Skips VolumeSecurityDescriptorLength and SD Validation | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-27](#gap-27-ioctl_volume_get_volume_disk_extents-misreports-bounds-and-extent-length) | IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length | Unfiled | Medium |
 | [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
@@ -121,28 +118,6 @@ gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousSetEndOfFileAtGate` (`dokan_driver`) (build `<= 26100`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-04: Mounted Callback Fires Before Pull Threads Set HasEventWait
-
-**Tracking Issue:** [#1488](https://github.com/dokan-dev/dokany/issues/1488)
-
-`DokanCreateFileSystem` queues pull threads via `QueueIoEvent` and invokes
-`DOKAN_OPERATIONS::Mounted` before the first `FSCTL_EVENT_PROCESS_N_PULL` sets
-`Vcb->HasEventWait`. Opens issued immediately after `Mounted` fires can enter
-`DokanDispatchCreate`'s pre-`IOCTL_EVENT_WAIT` dummy-handle branch (leaving
-`FsContext2 == NULL`), causing subsequent `WriteFile` calls to fail
-`DokanCheckCCB` with `ERROR_INVALID_PARAMETER`. Marked `allow_xpass: true`
-because hitting the startup window across parallel mounts is a genuine race.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -450,50 +425,6 @@ unauthorized, sandboxed, and identification-level callers.
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.MountpointCleanupRejectsUnauthorizedCallers` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-24: FSCTL_EVENT_PROCESS_N_PULL Returns Success on Trailing Fragment
-
-**Tracking Issue:** Unfiled
-
-In `DokanCompleteIrp` (`sys/event.c:814-818`), when `AllowIpcBatching` is
-enabled and trailing bytes smaller than `sizeof(EVENT_INFORMATION)` follow a
-matched reply, the loop sets `badUsageByCaller = TRUE` and breaks without
-updating `result` from `STATUS_SUCCESS`, even though `DokanUnmount` runs at
-`sys/event.c:875-881`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.EventProcessNPullRejectsTrailingBatchFragment` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-25: FSCTL_EVENT_START Skips VolumeSecurityDescriptorLength and SD Validation
-
-**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
-
-`DokanEventStart` (`sys/event.c:1261-1267`) checks only
-`VolumeSecurityDescriptorLength != 0` without enforcing
-`VolumeSecurityDescriptorLength <= VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE` or
-calling `RtlValidRelativeSecurityDescriptor` before `DokanSetVolumeSecurity`
-(`sys/init.c:951-981`) passes the embedded buffer to `ZwSetSecurityObject` in
-`KernelMode`. Both an oversized length (`VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE +
-1`) and a length truncated before the DACL mount successfully with
-`DOKAN_MOUNTED`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.EventStartRejectsMalformedVolumeSecurityDescriptor` (`dokan_driver`)
-- `IoctlSecurityAndBoundsSuite.EventStartRejectsOversizedVolumeSecurityDescriptorLength` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

@@ -25,17 +25,30 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #ifndef DOKAN_MAJOR_API_VERSION
 #define DOKAN_MAJOR_API_VERSION L"3"
-#include <minwindef.h>
+#endif
+
+#ifndef MAX_PATH
+#define MAX_PATH 260
 #endif
 
 #define DOKAN_DRIVER_VERSION 0x0000300
+#define DOKAN_DRIVER_MINOR_VERSION 0u
+#define DOKAN_SUPPORTED_FEATURES 0ULL
 
 #define EVENT_CONTEXT_MAX_SIZE (1024 * 32)
-// This is arbitrary. There isn't really an absolute max, but we marshal it in
-// a fixed-size buffer.
+// Arbitrary upper bound on the variable-length trailing security descriptor
+// slice carried in EVENT_START.
 #ifndef VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE
 #define VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE (1024 * 16)
 #endif
+
+// Custom FSCTL function-code ranges for CTL_CODE(FILE_DEVICE_FILE_SYSTEM, ...).
+// Codes 0x900..0x9FF are reserved for implementation-private extensions and are
+// never assigned by the standard driver contract.
+#define DOKAN_FSCTL_UPSTREAM_MIN 0x800u
+#define DOKAN_FSCTL_UPSTREAM_MAX 0x8FFu
+#define DOKAN_FSCTL_PRIVATE_MIN 0x900u
+#define DOKAN_FSCTL_PRIVATE_MAX 0x9FFu
 
 #define FSCTL_GET_VERSION \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -197,6 +210,9 @@ typedef struct _CREATE_CONTEXT {
 
   // Offset from the beginning of this structure to the string
   ULONG FileNameOffset;
+
+  // Monotonic per-mount FCB identifier (starts at 1).
+  ULONG64 FcbId;
 } CREATE_CONTEXT, *PCREATE_CONTEXT;
 
 typedef struct _CLEANUP_CONTEXT {
@@ -298,8 +314,10 @@ typedef struct _EVENT_CONTEXT {
   } Operation;
 } EVENT_CONTEXT, *PEVENT_CONTEXT;
 
-// The output from IOCTL_GET_VOLUME_METRICS.
+// The output from FSCTL_GET_VOLUME_METRICS.
 typedef struct _VOLUME_METRICS {
+  ULONG StructSize;
+  ULONG Reserved;
   ULONG64 NormalFcbGarbageCollectionCycles;
   // A "cycle" can consist of multiple "passes".
   ULONG64 NormalFcbGarbageCollectionPasses;
@@ -321,10 +339,31 @@ typedef struct _VOLUME_METRICS {
 #define DOKAN_EVENT_INFO_MIN_BUFFER_SIZE 8
 #define DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE (1024 * 4)
 
+// Flags for EVENT_INFORMATION.Flags.
+// Performs a non-blocking pull (or arm-only probe when OutputBufferLength == 0)
+// in FSCTL_EVENT_PROCESS_N_PULL without waiting on the kernel event queue.
+// Non-zero OutputBufferLength below sizeof(EVENT_CONTEXT) fails with
+// STATUS_BUFFER_TOO_SMALL before completing any reply; without this flag,
+// OutputBufferLength below sizeof(EVENT_CONTEXT) skips waiting and returns
+// STATUS_SUCCESS with 0 bytes after completing any reply.
+#define DOKAN_EVENT_INFO_NONBLOCKING 1u
+
+// Reply frame sent to the driver (and returned by FSCTL_GET_ACCESS_TOKEN).
+// StructSize covers the fixed header plus any inline payload (minimum
+// FIELD_OFFSET(EVENT_INFORMATION, Buffer)). In batched replies, non-final
+// frames advance to the next 8-byte boundary, entries must have non-decreasing
+// non-zero SerialNumber, and SerialNumber == 0 denotes a header-only control
+// message with no reply. BufferLength must fit in StructSize - Buffer offset
+// except for IRP_MJ_WRITE (bytes written) and IRP_MJ_QUERY_SECURITY with
+// STATUS_BUFFER_OVERFLOW (required descriptor size).
 typedef struct _EVENT_INFORMATION {
+  ULONG StructSize;
   ULONG SerialNumber;
   NTSTATUS Status;
   ULONG Flags;
+  ULONG64 Context;
+  ULONG BufferLength;
+  ULONG PullEventTimeoutMs;
   union {
     struct {
       ULONG Index;
@@ -346,12 +385,13 @@ typedef struct _EVENT_INFORMATION {
       ULONG Timeout;
     } ResetTimeout;
     struct {
-      HANDLE Handle;
+      ULONG64 Handle;
     } AccessToken;
+    ULONG64 Reserved[4];
   } Operation;
-  ULONG64 Context;
-  ULONG BufferLength;
-  ULONG PullEventTimeoutMs;
+  // Reserved for future 3.x reply fields; ignored by 3.0.0, callers should
+  // zero-initialize.
+  ULONG64 Reserved[8];
   UCHAR Buffer[DOKAN_EVENT_INFO_MIN_BUFFER_SIZE];
 } EVENT_INFORMATION, *PEVENT_INFORMATION;
 
@@ -361,13 +401,14 @@ typedef struct _EVENT_INFORMATION {
   (FIELD_OFFSET(EVENT_INFORMATION, Buffer) +                                   \
    DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE)
 
-// Dokan mount options
-#define DOKAN_EVENT_ALTERNATIVE_STREAM_ON                           1
-#define DOKAN_EVENT_WRITE_PROTECT                                   (1 << 1)
-#define DOKAN_EVENT_REMOVABLE                                       (1 << 2)
-#define DOKAN_EVENT_MOUNT_MANAGER                                   (1 << 3)
-#define DOKAN_EVENT_CURRENT_SESSION                                 (1 << 4)
-#define DOKAN_EVENT_FILELOCK_USER_MODE                              (1 << 5)
+// Dokan mount options (64-bit wire bitmask in EVENT_START.Flags and
+// EVENT_MOUNT_POINT_INFO.MountOptions).
+#define DOKAN_EVENT_ALTERNATIVE_STREAM_ON 1ULL
+#define DOKAN_EVENT_WRITE_PROTECT (1ULL << 1)
+#define DOKAN_EVENT_REMOVABLE (1ULL << 2)
+#define DOKAN_EVENT_MOUNT_MANAGER (1ULL << 3)
+#define DOKAN_EVENT_CURRENT_SESSION (1ULL << 4)
+#define DOKAN_EVENT_FILELOCK_USER_MODE (1ULL << 5)
 // CaseSenitive FileName: NTFS can look to be case-insensitive
 // but in some situation it can also be case-sensitive :
 // * NTFS keep the filename casing used during Create internally.
@@ -378,12 +419,18 @@ typedef struct _EVENT_INFORMATION {
 //   case-sensitive / insensitive, even if the device tags says otherwise.
 // Dokan choose to support case-sensitive or case-insensitive filesystem
 // but not those NTFS specific scenarios.
-#define DOKAN_EVENT_CASE_SENSITIVE                                  (1 << 6)
+#define DOKAN_EVENT_CASE_SENSITIVE (1ULL << 6)
 // Enables unmounting of network drives via file explorer
-#define DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT                          (1 << 7)
-#define DOKAN_EVENT_DISPATCH_DRIVER_LOGS                            (1 << 8)
-#define DOKAN_EVENT_ALLOW_IPC_BATCHING                              (1 << 9)
-#define DOKAN_EVENT_DRIVE_LETTER_IN_USE                             (1 << 10)
+#define DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT (1ULL << 7)
+#define DOKAN_EVENT_DISPATCH_DRIVER_LOGS (1ULL << 8)
+#define DOKAN_EVENT_ALLOW_IPC_BATCHING (1ULL << 9)
+#define DOKAN_EVENT_DRIVE_LETTER_IN_USE (1ULL << 10)
+// Per-mount debug flags; require an elevated caller (DokanIsCallerPrivileged).
+#define DOKAN_EVENT_DEBUG_LOCK (1ULL << 11)
+#define DOKAN_EVENT_DEBUG_OPLOCKS (1ULL << 12)
+// Upper byte reserved for implementation-private flags and feature bits.
+#define DOKAN_EVENT_PRIVATE_MASK 0xFF00000000000000ULL
+#define DOKAN_FEATURE_PRIVATE_MASK 0xFF00000000000000ULL
 
 // Non-exclusive bits that can be set in EVENT_DRIVER_INFO.Flags for the driver
 // to send back extra info about what happened during a mount attempt, whether
@@ -416,25 +463,40 @@ typedef struct _EVENT_INFORMATION {
 #define DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED 32
 
 typedef struct _EVENT_DRIVER_INFO {
+  ULONG StructSize;
   ULONG DriverVersion;
+  ULONG MinorVersion;
   ULONG Status;
   ULONG Flags;
   ULONG DeviceNumber;
   ULONG MountId;
-  WCHAR DeviceName[64];
   WCHAR ActualDriveLetter;
+  USHORT Reserved0;
+  ULONG64 SupportedFeatures;
+  WCHAR DeviceName[64];
 } EVENT_DRIVER_INFO, *PEVENT_DRIVER_INFO;
 
+// Fixed header for FSCTL_EVENT_START. StructSize is the byte size of the fixed
+// header (>= sizeof(EVENT_START)); trailing variable-length slices must start
+// at or after StructSize. MountPoint and UNCName lengths are UTF-16 byte counts
+// excluding any trailing NUL (even byte length, no embedded NULs). When a slice
+// length is 0, its offset must also be 0.
 typedef struct _EVENT_START {
+  ULONG StructSize;
   ULONG UserVersion;
+  ULONG MinorVersion;
   ULONG DeviceType;
-  ULONG Flags;
-  WCHAR MountPoint[260];
-  WCHAR UNCName[64];
+  ULONG64 Flags;
+  ULONG64 RequestedFeatures;
   ULONG IrpTimeout;
   ULONG FcbGarbageCollectionIntervalMs;
+  GUID BaseVolumeGuid;
+  ULONG MountPointOffset;
+  ULONG MountPointLength;
+  ULONG UNCNameOffset;
+  ULONG UNCNameLength;
+  ULONG VolumeSecurityDescriptorOffset;
   ULONG VolumeSecurityDescriptorLength;
-  CHAR VolumeSecurityDescriptor[VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE];
 } EVENT_START, *PEVENT_START;
 
 #ifdef _MSC_VER
@@ -442,14 +504,10 @@ typedef struct _EVENT_START {
 #pragma warning(disable : 4201)
 #endif
 typedef struct _DOKAN_RENAME_INFORMATION {
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN10_RS1)
-	union {
-		BOOLEAN ReplaceIfExists;  // FileRenameInformation
-		ULONG Flags;              // FileRenameInformationEx
-	} DUMMYUNIONNAME;
-#else
-	BOOLEAN ReplaceIfExists;
-#endif
+  union {
+    BOOLEAN ReplaceIfExists;  // FileRenameInformation
+    ULONG Flags;              // FileRenameInformationEx
+  } DUMMYUNIONNAME;
   ULONG FileNameLength;
   WCHAR FileName[1];
 } DOKAN_RENAME_INFORMATION, *PDOKAN_RENAME_INFORMATION;
@@ -459,21 +517,36 @@ typedef struct _DOKAN_RENAME_INFORMATION {
 
 /**
  * \struct EVENT_MOUNT_POINT_INFO
- * \brief Kernel-userland wire format for Dokan mount point information
+ * \brief Variable-length 8-byte-aligned kernel-userland wire entry for
+ *        FSCTL_EVENT_MOUNTPOINT_LIST.
+ *
+ * String offsets are relative to the start of the enclosing entry, and lengths
+ * are UTF-16 byte counts excluding the trailing NUL terminator written into the
+ * zeroed output buffer. NextEntryOffset is 0 on the final entry.
  */
 typedef struct _EVENT_MOUNT_POINT_INFO {
+  /** Byte size of the fixed header (>= sizeof(EVENT_MOUNT_POINT_INFO)). */
+  ULONG StructSize;
+  /** 8-byte-aligned byte offset to the next entry, or 0 on the last entry. */
+  ULONG NextEntryOffset;
   /** File System Type */
   ULONG Type;
-  /** Mount point. Can be "M:\" (drive letter) or "C:\mount\dokan" (path in NTFS) */
-  WCHAR MountPoint[MAX_PATH];
-  /** UNC name used for network volume */
-  WCHAR UNCName[64];
-  /** Disk Device Name */
-  WCHAR DeviceName[64];
   /** Session ID of calling process */
   ULONG SessionId;
   /** Contains information about the flags on the mount */
-  ULONG MountOptions;
+  ULONG64 MountOptions;
+  /** Relative offset to MountPoint UTF-16 string, or 0 when empty. */
+  ULONG MountPointOffset;
+  /** UTF-16 byte length of MountPoint excluding trailing NUL. */
+  ULONG MountPointLength;
+  /** Relative offset to UNCName UTF-16 string, or 0 when empty. */
+  ULONG UNCNameOffset;
+  /** UTF-16 byte length of UNCName excluding trailing NUL. */
+  ULONG UNCNameLength;
+  /** Relative offset to DeviceName UTF-16 string, or 0 when empty. */
+  ULONG DeviceNameOffset;
+  /** UTF-16 byte length of DeviceName excluding trailing NUL. */
+  ULONG DeviceNameLength;
 } EVENT_MOUNT_POINT_INFO, *PEVENT_MOUNT_POINT_INFO;
 
 // Dokan Major IRP values dispatched to userland for custom request with

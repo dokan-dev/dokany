@@ -1318,6 +1318,7 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     constexpr ULONG64 kLockCleanupContext = 3;
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
     reply = EVENT_INFORMATION{};
+    reply.StructSize = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = ev->Context;
     if (ev->MajorFunction == kIrpMjClose) {

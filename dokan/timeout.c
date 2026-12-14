@@ -49,6 +49,7 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO FileInfo) {
   }
   RtlZeroMemory(eventInfo, eventInfoSize);
 
+  eventInfo->StructSize = sizeof(EVENT_INFORMATION);
   eventInfo->SerialNumber = ioEvent->EventContext->SerialNumber;
   eventInfo->Operation.ResetTimeout.Timeout = Timeout;
   GetRawDeviceName(ioEvent->DokanInstance->DeviceName, rawDeviceName, MAX_PATH);

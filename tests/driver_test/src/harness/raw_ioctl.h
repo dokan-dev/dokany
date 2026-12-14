@@ -32,6 +32,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace dokan_driver_test {
 
@@ -69,13 +70,36 @@ struct VolumeMetricsSnapshot {
 
 struct RawMountInfo {
   ULONG driver_version = 0;
+  ULONG minor_version = 0;
   ULONG status = 0;
   ULONG flags = 0;
   ULONG device_number = 0;
   ULONG mount_id = 0;
+  ULONG64 supported_features = 0;
   std::wstring device_name;
   wchar_t actual_drive_letter = L'\0';
 };
+
+inline constexpr ULONG kDefaultDriverVersion = 0x0000300u;
+
+struct RawEventStartParams {
+  ULONG user_version = kDefaultDriverVersion;
+  ULONG minor_version = 0;
+  ULONG device_type = 0;
+  ULONG64 flags = 0;
+  ULONG64 requested_features = 0;
+  ULONG irp_timeout = 0;
+  ULONG gc_interval_ms = 0;
+  GUID base_volume_guid{};
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::vector<uint8_t> volume_security_descriptor;
+};
+
+// Serializes an EVENT_START fixed header followed by its UTF-16 MountPoint and
+// UNCName payloads (excluding trailing NUL) and optional 8-byte-aligned
+// VolumeSecurityDescriptor bytes.
+std::vector<uint8_t> PackEventStart(const RawEventStartParams &params);
 
 // Normalizes a Dokan kernel device name (for example "\Volume{...}") into a
 // full NT object path ("\Device\Volume{...}"), preserving existing "\Device\"
@@ -137,7 +161,7 @@ class RawDriverSession {
   RawDriverSession(const RawDriverSession &) = delete;
   RawDriverSession &operator=(const RawDriverSession &) = delete;
 
-  bool Start(std::wstring_view mount_point, ULONG event_flags,
+  bool Start(std::wstring_view mount_point, ULONG64 event_flags,
              ULONG gc_interval_ms, DWORD timeout_ms, std::string *error_out);
   bool OpenDiskDevice(std::string *error_out);
   bool Release(DWORD timeout_ms);

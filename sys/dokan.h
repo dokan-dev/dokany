@@ -107,6 +107,10 @@ extern BOOLEAN g_FixFileNameForReparseMountPoint;
   {0x9819c768, 0x44ba, 0x4be7, {0x90, 0xf4, 0xfd, 0xb8, 0x7a, 0xdd, 0x2f, 0xdd}}
 #endif
 
+#ifndef DOKAN_DIRECTORY_MOUNTING_BASE_GUID
+#define DOKAN_DIRECTORY_MOUNTING_BASE_GUID DOKAN_BASE_GUID
+#endif
+
 #define TAG (ULONG)'AKOD'
 
 #define DOKAN_MDL_ALLOCATED 0x1
@@ -311,6 +315,11 @@ typedef struct _DokanDiskControlBlock {
   // strictly one for each DeviceIoControl that the DLL issues to fetch a
   // request.
   BOOLEAN AllowIpcBatching;
+  // Per-mount debug toggles snapshotted once in DokanEventStart from
+  // EVENT_START.Flags and g_Debug so lock/oplock tracing stays consistent for
+  // the lifetime of the mount.
+  BOOLEAN LockDebugEnabled;
+  BOOLEAN LogOplocks;
 
   // How often to garbage-collect FCBs. If this is 0, we use the historical
   // default behavior of freeing them on the spot and in the current context
@@ -325,7 +334,7 @@ typedef struct _DokanDiskControlBlock {
 
   // Contains mount options from user space. See DOKAN_EVENT_* in public.h
   // for possible values.
-  ULONG MountOptions;
+  ULONG64 MountOptions;
 
   // Serializes KeepAliveFileObject transitions against IRP_MJ_CLEANUP on
   // control handles (FsContext2 == NULL) via FO_CLEANUP_COMPLETE.
@@ -348,7 +357,9 @@ typedef struct _DokanDiskControlBlock {
 // returned by GetCurrentSessionId when IoGetRequestorSessionId fails.
 #define DOKAN_GLOBAL_SESSION_ID ((ULONG) - 1)
 
+#ifndef MAX_PATH
 #define MAX_PATH 260
+#endif
 
 typedef struct _DOKAN_CONTROL {
   // File System Type
@@ -368,7 +379,7 @@ typedef struct _DOKAN_CONTROL {
   // Session ID of calling process
   ULONG SessionId;
   // Contains information about the flags on the mount
-  ULONG MountOptions;
+  ULONG64 MountOptions;
 } DOKAN_CONTROL, *PDOKAN_CONTROL;
 
 typedef struct _MOUNT_ENTRY {
@@ -431,6 +442,8 @@ typedef struct _DokanVolumeControlBlock {
   DokanResourceDebugInfo ResourceDebugInfo;
   DOKAN_LOGGER ResourceLogger;
 
+  // Monotonic per-volume FCB identifier generator (first assigned value is 1).
+  volatile LONG64 NextFcbId;
   // A mask that all Fcbs created for this volume match. We update this when we
   // deal each one out. In practice, they all tend to have the same first 40
   // bits on x64.
@@ -442,6 +455,10 @@ typedef struct _DokanVolumeControlBlock {
 
   VOLUME_METRICS VolumeMetrics;
 } DokanVCB, *PDokanVCB;
+
+static __inline BOOLEAN DokanHasEventWait(__in const DokanVCB *Vcb) {
+  return ReadAcquire8((CHAR const volatile *)&Vcb->HasEventWait) != FALSE;
+}
 
 // Flags for volume
 #define VCB_MOUNTED 0x00000004
@@ -536,6 +553,8 @@ typedef struct _DokanFileControlBlock {
   // has not run yet (still counted in `UncleanCount`).
   LONG PendingCleanupCount;
 
+  // Locking: Read-only after assignment in GetOrCreateUninitializedFcb.
+  ULONG64 FcbId;
   // Locking: Use atomic flag operations - DokanFCBFlags*
   ULONG Flags;
   // Locking: Functions are ok to call concurrently.
@@ -604,140 +623,111 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
 #define DokanStringize(x) DokanStringizeInternal(x)
 #define DokanCallSiteID __FUNCTION__ ":" DokanStringize(__LINE__)
 
-#define DokanOpLockDebugEnabled()                                              \
-  (g_Debug & DOKAN_DEBUG_OPLOCKS)
+#define DokanOpLockDebugEnabled(dcb) ((dcb)->LogOplocks)
 
-#define DokanLockDebugEnabled()                                                \
-  (g_Debug & DOKAN_DEBUG_LOCK)
+#define DokanLockDebugEnabled(dcb) ((dcb)->LockDebugEnabled)
 
-#define DokanFCBLockRW(fcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceLockWithDebugInfo(                          \
-            TRUE,                                                \
-            (fcb)->AdvancedFCBHeader.Resource,                   \
-            &(fcb)->ResourceDebugInfo,                           \
-            &(fcb)->Vcb->ResourceLogger,                         \
-            DokanCallSiteID,                                     \
-            &(fcb)->FileName,                                    \
-            (fcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRW((fcb)->AdvancedFCBHeader.Resource);  \
-      }                                                          \
-    } while (0)
+#define DokanFCBLockRW(fcb)                                                   \
+  do {                                                                        \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                             \
+      DokanResourceLockWithDebugInfo(                                         \
+          TRUE, (fcb)->AdvancedFCBHeader.Resource, &(fcb)->ResourceDebugInfo, \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,     \
+          (fcb));                                                             \
+    } else {                                                                  \
+      DokanResourceLockRW((fcb)->AdvancedFCBHeader.Resource);                 \
+    }                                                                         \
+  } while (0)
 
-#define DokanFCBLockRO(fcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceLockWithDebugInfo(                          \
-            FALSE,                                               \
-            (fcb)->AdvancedFCBHeader.Resource,                   \
-            &(fcb)->ResourceDebugInfo,                           \
-            &(fcb)->Vcb->ResourceLogger,                         \
-            DokanCallSiteID,                                     \
-            &(fcb)->FileName,                                    \
-            (fcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRO((fcb)->AdvancedFCBHeader.Resource);  \
-      }                                                          \
-    } while (0)
+#define DokanFCBLockRO(fcb)                                                    \
+  do {                                                                         \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                              \
+      DokanResourceLockWithDebugInfo(                                          \
+          FALSE, (fcb)->AdvancedFCBHeader.Resource, &(fcb)->ResourceDebugInfo, \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,      \
+          (fcb));                                                              \
+    } else {                                                                   \
+      DokanResourceLockRO((fcb)->AdvancedFCBHeader.Resource);                  \
+    }                                                                          \
+  } while (0)
 
-#define DokanFCBUnlock(fcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceUnlockWithDebugInfo(                        \
-            (fcb)->AdvancedFCBHeader.Resource,                   \
-            &(fcb)->ResourceDebugInfo);                          \
-      } else {                                                   \
-        DokanResourceUnlock((fcb)->AdvancedFCBHeader.Resource);  \
-      }                                                          \
-    } while (0)
+#define DokanFCBUnlock(fcb)                                               \
+  do {                                                                    \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                         \
+      DokanResourceUnlockWithDebugInfo((fcb)->AdvancedFCBHeader.Resource, \
+                                       &(fcb)->ResourceDebugInfo);        \
+    } else {                                                              \
+      DokanResourceUnlock((fcb)->AdvancedFCBHeader.Resource);             \
+    }                                                                     \
+  } while (0)
 
-#define DokanPagingIoLockRW(fcb)                                 \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceLockWithDebugInfo(                          \
-            TRUE,                                                \
-            &(fcb)->PagingIoResource,                            \
-            &(fcb)->PagingIoResourceDebugInfo,                   \
-            &(fcb)->Vcb->ResourceLogger,                         \
-            DokanCallSiteID,                                     \
-            &(fcb)->FileName,                                    \
-            (fcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRW(&(fcb)->PagingIoResource);           \
-      }                                                          \
-    } while (0)
+#define DokanPagingIoLockRW(fcb)                                             \
+  do {                                                                       \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                            \
+      DokanResourceLockWithDebugInfo(                                        \
+          TRUE, &(fcb)->PagingIoResource, &(fcb)->PagingIoResourceDebugInfo, \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,    \
+          (fcb));                                                            \
+    } else {                                                                 \
+      DokanResourceLockRW(&(fcb)->PagingIoResource);                         \
+    }                                                                        \
+  } while (0)
 
-#define DokanPagingIoLockRO(fcb)                                 \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceLockWithDebugInfo(                          \
-            FALSE,                                               \
-            &(fcb)->PagingIoResource,                            \
-            &(fcb)->PagingIoResourceDebugInfo,                   \
-            &(fcb)->Vcb->ResourceLogger,                         \
-            DokanCallSiteID,                                     \
-            &(fcb)->FileName,                                    \
-            (fcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRO(&(fcb)->PagingIoResource);           \
-      }                                                          \
-    } while (0)
+#define DokanPagingIoLockRO(fcb)                                              \
+  do {                                                                        \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                             \
+      DokanResourceLockWithDebugInfo(                                         \
+          FALSE, &(fcb)->PagingIoResource, &(fcb)->PagingIoResourceDebugInfo, \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,     \
+          (fcb));                                                             \
+    } else {                                                                  \
+      DokanResourceLockRO(&(fcb)->PagingIoResource);                          \
+    }                                                                         \
+  } while (0)
 
-#define DokanPagingIoUnlock(fcb)                                 \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                       \
-        DokanResourceUnlockWithDebugInfo(                        \
-            &(fcb)->PagingIoResource,                            \
-            &(fcb)->PagingIoResourceDebugInfo);                  \
-      } else {                                                   \
-        DokanResourceUnlock(&(fcb)->PagingIoResource);           \
-      }                                                          \
-    } while (0)
+#define DokanPagingIoUnlock(fcb)                                           \
+  do {                                                                     \
+    if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                          \
+      DokanResourceUnlockWithDebugInfo(&(fcb)->PagingIoResource,           \
+                                       &(fcb)->PagingIoResourceDebugInfo); \
+    } else {                                                               \
+      DokanResourceUnlock(&(fcb)->PagingIoResource);                       \
+    }                                                                      \
+  } while (0)
 
-#define DokanVCBLockRW(vcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                        \
-        DokanResourceLockWithDebugInfo(                          \
-            TRUE,                                                \
-            &(vcb)->Resource,                                    \
-            &(vcb)->ResourceDebugInfo,                           \
-            &(vcb)->ResourceLogger,                              \
-            DokanCallSiteID,                                     \
-            (vcb)->Dcb->MountPoint,                              \
-            (vcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRW(&(vcb)->Resource);                   \
-      }                                                          \
-    } while (0)
+#define DokanVCBLockRW(vcb)                                                   \
+  do {                                                                        \
+    if (DokanLockDebugEnabled((vcb)->Dcb)) {                                  \
+      DokanResourceLockWithDebugInfo(TRUE, &(vcb)->Resource,                  \
+                                     &(vcb)->ResourceDebugInfo,               \
+                                     &(vcb)->ResourceLogger, DokanCallSiteID, \
+                                     (vcb)->Dcb->MountPoint, (vcb));          \
+    } else {                                                                  \
+      DokanResourceLockRW(&(vcb)->Resource);                                  \
+    }                                                                         \
+  } while (0)
 
-#define DokanVCBLockRO(vcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                        \
-        DokanResourceLockWithDebugInfo(                          \
-            FALSE,                                               \
-            &(vcb)->Resource,                                    \
-            &(vcb)->ResourceDebugInfo,                           \
-            &(vcb)->ResourceLogger,                              \
-            DokanCallSiteID,                                     \
-            (vcb)->Dcb->MountPoint,                              \
-            (vcb));                                              \
-      } else {                                                   \
-        DokanResourceLockRO(&(vcb)->Resource);                   \
-      }                                                          \
-    } while (0)
+#define DokanVCBLockRO(vcb)                                                   \
+  do {                                                                        \
+    if (DokanLockDebugEnabled((vcb)->Dcb)) {                                  \
+      DokanResourceLockWithDebugInfo(FALSE, &(vcb)->Resource,                 \
+                                     &(vcb)->ResourceDebugInfo,               \
+                                     &(vcb)->ResourceLogger, DokanCallSiteID, \
+                                     (vcb)->Dcb->MountPoint, (vcb));          \
+    } else {                                                                  \
+      DokanResourceLockRO(&(vcb)->Resource);                                  \
+    }                                                                         \
+  } while (0)
 
-#define DokanVCBUnlock(vcb)                                      \
-    do {                                                         \
-      if (DokanLockDebugEnabled()) {                        \
-        DokanResourceUnlockWithDebugInfo(                        \
-            &(vcb)->Resource,                                    \
-            &(vcb)->ResourceDebugInfo);                          \
-      } else {                                                   \
-        DokanResourceUnlock(&(vcb)->Resource);                   \
-      }                                                          \
-    } while (0)
+#define DokanVCBUnlock(vcb)                                        \
+  do {                                                             \
+    if (DokanLockDebugEnabled((vcb)->Dcb)) {                       \
+      DokanResourceUnlockWithDebugInfo(&(vcb)->Resource,           \
+                                       &(vcb)->ResourceDebugInfo); \
+    } else {                                                       \
+      DokanResourceUnlock(&(vcb)->Resource);                       \
+    }                                                              \
+  } while (0)
 
 typedef struct _DokanContextControlBlock {
   // Locking: Read only field. No locking needed.

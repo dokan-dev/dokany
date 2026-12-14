@@ -27,12 +27,30 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 extern "C" {
 #endif
 
-// Computes the total EVENT_INFORMATION byte size for an inline-payload reply
-// without uint32_t overflow: max(min_struct_size, buffer_offset +
-// buffer_length). Returns false on NULL `out_size` or uint32_t addition
-// overflow (setting `*out_size = 0` when non-NULL).
-bool DokanCoreCalcReplySize(uint32_t min_struct_size, uint32_t buffer_offset,
-                            uint32_t buffer_length, uint32_t *out_size);
+// Validates a reply frame's declared `struct_size` against `min_header_size`
+// and `remaining_bytes`, writing the byte advance to `*out_advance` (0 on
+// failure when non-NULL). Exact trailing frames (`struct_size ==
+// remaining_bytes`) advance by `struct_size`; otherwise `struct_size` is
+// rounded up to an 8-byte boundary and must fit within `remaining_bytes`.
+bool DokanCoreValidateReplyFrame(uint32_t struct_size, uint32_t min_header_size,
+                                 uint32_t remaining_bytes,
+                                 uint32_t *out_advance);
+
+// Validates that an inline reply payload of `buffer_length` bytes fits within
+// `[buffer_offset, struct_size)` when `reads_inline_buffer` is true, and always
+// verifies `struct_size >= buffer_offset`.
+bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,
+                                   uint32_t buffer_length,
+                                   bool reads_inline_buffer);
+
+// Validates a variable-length trailing slice `[offset, offset + length)` inside
+// a `total_bytes` message whose fixed header spans `header_size` bytes.
+// Requires `header_size <= total_bytes`; empty slices (`length == 0`) require
+// `offset == 0`; non-empty slices must satisfy `length <= max_length`,
+// `offset >= header_size`, and fit within `total_bytes` without overflow.
+bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
+                                    uint32_t offset, uint32_t length,
+                                    uint32_t max_length);
 
 #ifdef __cplusplus
 }

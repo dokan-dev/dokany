@@ -956,6 +956,13 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     }
     case FileRenameInformation:
     case FileRenameInformationEx: {
+      if (EventInfo->BufferLength == 0 ||
+          EventInfo->BufferLength > MAXUSHORT - sizeof(WCHAR) ||
+          (EventInfo->BufferLength % sizeof(WCHAR)) != 0) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+        __leave;
+      }
       // Process rename
       oldFileName =
           DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);

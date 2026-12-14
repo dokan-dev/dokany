@@ -819,7 +819,7 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
 
   if (ExIsResourceAcquiredExclusiveLite(Resource)) {
     // ExIsResourceAcquiredSharedLite returns the current thread's exclusive
-    // acquisition count, self-healing across dynamic DOKAN_DEBUG_LOCK toggles.
+    // acquisition count (LockDebugEnabled is snapshotted per mount).
     // Set Site before OwnerThread so a concurrent DokanLockWarn does not
     // observe a non-NULL owner with a NULL site.
     ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);

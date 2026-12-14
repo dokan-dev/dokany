@@ -28,26 +28,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <conio.h>
 #include <limits.h>
 #include <process.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <tchar.h>
 #include <strsafe.h>
 #include <assert.h>
-
-// Verify exact ABI parity between the public DOKAN_MOUNT_POINT_INFO struct
-// and the kernel wire EVENT_MOUNT_POINT_INFO struct from sys/public.h.
-C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == sizeof(EVENT_MOUNT_POINT_INFO));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, Type) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, Type));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, MountPoint) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, MountPoint));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, UNCName) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, UNCName));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, DeviceName));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, SessionId) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, SessionId));
-C_ASSERT(FIELD_OFFSET(DOKAN_MOUNT_POINT_INFO, MountOptions) ==
-         FIELD_OFFSET(EVENT_MOUNT_POINT_INFO, MountOptions));
 
 #define DokanMapKernelBit(dest, src, userBit, kernelBit)                       \
   if (((src) & (kernelBit)) == (kernelBit))                                    \
@@ -501,13 +486,16 @@ VOID QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
 
 DWORD
 GetEventInfoSize(__in ULONG MajorFunction, __in PEVENT_INFORMATION EventInfo) {
-  if (MajorFunction == IRP_MJ_WRITE) {
-    // For writes only, the reply is a fixed size and the BufferLength inside it
-    // is the "bytes written" value as opposed to the reply size.
+  if (MajorFunction == IRP_MJ_WRITE ||
+      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
+       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
+    // For writes, BufferLength carries bytes written rather than inline Buffer
+    // bytes; for QuerySecurity buffer-overflow replies, it carries the required
+    // security descriptor byte size.
     return sizeof(EVENT_INFORMATION);
   }
   return (DWORD)max((ULONG)sizeof(EVENT_INFORMATION),
-                    FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]) +
+                    (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]) +
                         EventInfo->BufferLength);
 }
 
@@ -528,6 +516,7 @@ DWORD SendAndPullEventInformation(PDOKAN_IO_EVENT IoEvent,
     inputBuffer = (PCHAR)eventInfo;
     eventInfoSize =
         GetEventInfoSize(IoEvent->EventContext->MajorFunction, eventInfo);
+    eventInfo->StructSize = eventInfoSize;
     eventInfo->PullEventTimeoutMs =
         IoBatch->MainPullThread ? /*infinite*/ 0 : DOKAN_PULL_EVENT_TIMEOUT_MS;
     if (ReleaseBatchBuffers) {
@@ -756,6 +745,46 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
   return returnCode;
 }
 
+static BOOL ArmEventDispatch(_In_ PDOKAN_INSTANCE DokanInstance) {
+  OVERLAPPED ov;
+  ZeroMemory(&ov, sizeof(ov));
+  ov.hEvent = CreateEventW(NULL, /*bManualReset=*/TRUE,
+                           /*bInitialState=*/FALSE, NULL);
+  if (ov.hEvent == NULL) {
+    return FALSE;
+  }
+
+  EVENT_INFORMATION probe;
+  ZeroMemory(&probe, sizeof(probe));
+  probe.StructSize = sizeof(EVENT_INFORMATION);
+  probe.SerialNumber = 0;
+  probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+
+  DWORD returnedLength = 0;
+  DWORD lastError = ERROR_SUCCESS;
+  BOOL ok =
+      DeviceIoControl(DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                      sizeof(probe), NULL, 0, &returnedLength, &ov);
+  if (!ok) {
+    lastError = GetLastError();
+    if (lastError == ERROR_IO_PENDING) {
+      if (GetOverlappedResult(DokanInstance->Device, &ov, &returnedLength,
+                              /*bWait=*/TRUE)) {
+        ok = TRUE;
+        lastError = ERROR_SUCCESS;
+      } else {
+        lastError = GetLastError();
+      }
+    }
+  }
+
+  CloseHandle(ov.hEvent);
+  if (!ok) {
+    SetLastError(lastError);
+  }
+  return ok;
+}
+
 int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
                                    _In_ PDOKAN_OPERATIONS DokanOperations,
                                    _Out_ DOKAN_HANDLE *DokanInstance) {
@@ -770,8 +799,8 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     RaiseException(DOKAN_EXCEPTION_NOT_INITIALIZED, 0, 0, NULL);
   }
 
-  g_DebugMode = DokanOptions->Options & DOKAN_OPTION_DEBUG;
-  g_UseStdErr = DokanOptions->Options & DOKAN_OPTION_STDERR;
+  g_DebugMode = (DokanOptions->Options & DOKAN_OPTION_DEBUG) != 0;
+  g_UseStdErr = (DokanOptions->Options & DOKAN_OPTION_STDERR) != 0;
 
   if (g_DebugMode) {
     DbgPrintW(L"Dokan: debug mode on\n");
@@ -982,6 +1011,17 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
   DbgPrintW(L"Dokan Information: mounted: %s -> %s\n", dokanInstance->MountPoint,
             dokanInstance->DeviceName);
 
+  // Arm Vcb->HasEventWait synchronously before invoking Mounted so immediate
+  // file opens enter normal event dispatch instead of racing pull-thread start.
+  if (!ArmEventDispatch(dokanInstance)) {
+    DokanDbgPrintW(
+        L"Dokan Error: Failed to arm event dispatch for \"%s\" (error %lu).\n",
+        dokanInstance->MountPoint, GetLastError());
+    SendReleaseIRP(dokanInstance->DeviceName);
+    DeleteDokanInstance(dokanInstance);
+    return DOKAN_MOUNT_ERROR;
+  }
+
   if (DokanOperations->Mounted) {
     DOKAN_FILE_INFO fileInfo;
     RtlZeroMemory(&fileInfo, sizeof(DOKAN_FILE_INFO));
@@ -1084,8 +1124,7 @@ VOID CreateDispatchCommon(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo, BOOL U
     if (IoEvent->EventResult == NULL) {
       IoEvent->EventResultSize =
           DispatchGetEventInformationLength(SizeOfEventInfo);
-      IoEvent->EventResult =
-          (PEVENT_INFORMATION)malloc(IoEvent->EventResultSize);
+      IoEvent->EventResult = AllocAlignedEventResult(IoEvent->EventResultSize);
       if (!IoEvent->EventResult) {
         return;
       }
@@ -1098,7 +1137,9 @@ VOID CreateDispatchCommon(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo, BOOL U
   assert(IoEvent->EventResult &&
          IoEvent->EventResultSize >=
              DispatchGetEventInformationLength(SizeOfEventInfo));
+  assert(((uintptr_t)&IoEvent->EventResult->Buffer[0] % 64) == 0);
 
+  IoEvent->EventResult->StructSize = sizeof(EVENT_INFORMATION);
   IoEvent->EventResult->SerialNumber = IoEvent->EventContext->SerialNumber;
   IoEvent->EventResult->Context = IoEvent->EventContext->Context;
 }
@@ -1242,17 +1283,53 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
     return DOKAN_ERROR;
   }
 
-  eventStart = malloc(sizeof(EVENT_START));
+  ULONG sdBytes = DokanInstance->DokanOptions->VolumeSecurityDescriptorLength;
+  if (sdBytes > VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
+    DokanDbgPrint(
+        "Dokan Error: Invalid volume security descriptor length "
+        "provided %lu\n",
+        sdBytes);
+    free(driverInfo);
+    return DOKAN_START_ERROR;
+  }
+
+  size_t mpBytes = wcsnlen(DokanInstance->MountPoint,
+                           sizeof(DokanInstance->MountPoint) / sizeof(WCHAR)) *
+                   sizeof(WCHAR);
+  size_t uncBytes = wcsnlen(DokanInstance->UNCName,
+                            sizeof(DokanInstance->UNCName) / sizeof(WCHAR)) *
+                    sizeof(WCHAR);
+  size_t totalSize = sizeof(EVENT_START);
+  size_t mpOffset = 0;
+  size_t uncOffset = 0;
+  size_t sdOffset = 0;
+  if (mpBytes > 0) {
+    mpOffset = totalSize;
+    totalSize += mpBytes;
+  }
+  if (uncBytes > 0) {
+    uncOffset = totalSize;
+    totalSize += uncBytes;
+  }
+  if (sdBytes > 0) {
+    totalSize = (totalSize + 7u) & ~(size_t)7u;
+    sdOffset = totalSize;
+    totalSize += sdBytes;
+  }
+
+  eventStart = (PEVENT_START)malloc(totalSize);
   if (!eventStart) {
     DbgPrint("Failed to allocate event start info\n");
     free(driverInfo);
     return DOKAN_ERROR;
   }
 
-  ZeroMemory(eventStart, sizeof(EVENT_START));
+  ZeroMemory(eventStart, totalSize);
   ZeroMemory(driverInfo, sizeof(EVENT_DRIVER_INFO));
 
+  eventStart->StructSize = sizeof(EVENT_START);
   eventStart->UserVersion = DOKAN_DRIVER_VERSION;
+  eventStart->MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
   if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_ALT_STREAM) {
     eventStart->Flags |= DOKAN_EVENT_ALTERNATIVE_STREAM_ON;
   }
@@ -1294,34 +1371,29 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
     eventStart->Flags |= DOKAN_EVENT_DRIVE_LETTER_IN_USE;
   }
 
-  if (DokanInstance->DokanOptions->VolumeSecurityDescriptorLength != 0) {
-    if (DokanInstance->DokanOptions->VolumeSecurityDescriptorLength >
-        VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
-      DokanDbgPrint(
-          "Dokan Error: Invalid volume security descriptor length "
-          "provided %ld\n",
-          DokanInstance->DokanOptions->VolumeSecurityDescriptorLength);
-      status = DOKAN_START_ERROR;
-      goto Cleanup;
-    }
-    eventStart->VolumeSecurityDescriptorLength =
-        DokanInstance->DokanOptions->VolumeSecurityDescriptorLength;
-    memcpy_s(eventStart->VolumeSecurityDescriptor,
-             sizeof(eventStart->VolumeSecurityDescriptor),
-             DokanInstance->DokanOptions->VolumeSecurityDescriptor,
-             sizeof(DokanInstance->DokanOptions->VolumeSecurityDescriptor));
+  PUCHAR rawStart = (PUCHAR)eventStart;
+  if (mpBytes > 0) {
+    eventStart->MountPointOffset = (ULONG)mpOffset;
+    eventStart->MountPointLength = (ULONG)mpBytes;
+    memcpy(rawStart + mpOffset, DokanInstance->MountPoint, mpBytes);
   }
-
-  memcpy_s(eventStart->MountPoint, sizeof(eventStart->MountPoint),
-           DokanInstance->MountPoint, sizeof(DokanInstance->MountPoint));
-  memcpy_s(eventStart->UNCName, sizeof(eventStart->UNCName),
-           DokanInstance->UNCName, sizeof(DokanInstance->UNCName));
+  if (uncBytes > 0) {
+    eventStart->UNCNameOffset = (ULONG)uncOffset;
+    eventStart->UNCNameLength = (ULONG)uncBytes;
+    memcpy(rawStart + uncOffset, DokanInstance->UNCName, uncBytes);
+  }
+  if (sdBytes > 0) {
+    eventStart->VolumeSecurityDescriptorOffset = (ULONG)sdOffset;
+    eventStart->VolumeSecurityDescriptorLength = sdBytes;
+    memcpy(rawStart + sdOffset,
+           DokanInstance->DokanOptions->VolumeSecurityDescriptor, sdBytes);
+  }
 
   eventStart->IrpTimeout = DokanInstance->DokanOptions->Timeout;
   eventStart->FcbGarbageCollectionIntervalMs = 2000;
 
   SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_START, eventStart,
-               sizeof(EVENT_START), driverInfo, sizeof(EVENT_DRIVER_INFO),
+               (ULONG)totalSize, driverInfo, sizeof(EVENT_DRIVER_INFO),
                &returnedLength);
 
   if (driverInfo->Status == DOKAN_START_FAILED) {
@@ -1335,11 +1407,11 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
             L"Dokan Error: Driver failed to set reparse point on mount point "
             L"\"%s\" (ensure it is an existing empty directory on an NTFS "
             L"volume).\n",
-            eventStart->MountPoint);
+            DokanInstance->MountPoint);
       } else {
         DokanDbgPrintW(
             L"Dokan Error: Driver failed to assign mount point \"%s\".\n",
-            eventStart->MountPoint);
+            DokanInstance->MountPoint);
       }
       status = DOKAN_MOUNT_ERROR;
     } else {
@@ -1428,11 +1500,124 @@ BOOL SendToDevice(LPCWSTR DeviceName, DWORD IoControlCode, PVOID InputBuffer,
   return TRUE;
 }
 
+static BOOL ValidateMountPointSlice(_In_ const UCHAR *EntryBytes,
+                                    ULONG HeaderSize, ULONG EntryLimit,
+                                    ULONG Offset, ULONG Length,
+                                    _Out_writes_opt_(DestChars) PWCHAR Dest,
+                                    size_t DestChars) {
+  if (Length == 0) {
+    return Offset == 0;
+  }
+  if ((Length % sizeof(WCHAR)) != 0 || Offset < HeaderSize ||
+      Offset > EntryLimit || Length > EntryLimit - Offset) {
+    return FALSE;
+  }
+  if ((size_t)(Length / sizeof(WCHAR)) >= DestChars) {
+    return FALSE;
+  }
+  if (Dest != NULL) {
+    memcpy(Dest, EntryBytes + Offset, Length);
+    Dest[Length / sizeof(WCHAR)] = L'\0';
+  }
+  return TRUE;
+}
+
+static BOOL DecodeSingleMountPointEntry(_In_reads_bytes_(Remaining)
+                                            const UCHAR *EntryBytes,
+                                        ULONG Remaining, BOOL UncOnly,
+                                        _Out_opt_ PDOKAN_MOUNT_POINT_INFO Dest,
+                                        _Out_ PBOOL Kept,
+                                        _Out_ PULONG NextEntryOffset) {
+  const size_t kMountPointChars =
+      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->MountPoint) / sizeof(WCHAR);
+  const size_t kUncNameChars =
+      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->UNCName) / sizeof(WCHAR);
+  const size_t kDeviceNameChars =
+      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->DeviceName) / sizeof(WCHAR);
+  *Kept = FALSE;
+  *NextEntryOffset = 0;
+  if (Remaining < sizeof(EVENT_MOUNT_POINT_INFO)) {
+    return FALSE;
+  }
+  EVENT_MOUNT_POINT_INFO hdr;
+  memcpy(&hdr, EntryBytes, sizeof(hdr));
+  ULONG entryLimit = Remaining;
+  if (hdr.NextEntryOffset != 0) {
+    if ((hdr.NextEntryOffset & 7u) != 0 || hdr.NextEntryOffset > Remaining ||
+        hdr.NextEntryOffset < sizeof(EVENT_MOUNT_POINT_INFO)) {
+      return FALSE;
+    }
+    entryLimit = hdr.NextEntryOffset;
+  }
+  if (hdr.StructSize < sizeof(EVENT_MOUNT_POINT_INFO) ||
+      hdr.StructSize > entryLimit) {
+    return FALSE;
+  }
+  BOOL keep = !UncOnly || hdr.UNCNameLength > 0;
+  PDOKAN_MOUNT_POINT_INFO dst = keep ? Dest : NULL;
+  if (dst != NULL) {
+    dst->Type = hdr.Type;
+    dst->SessionId = hdr.SessionId;
+    dst->MountOptions = hdr.MountOptions;
+  }
+  if (!ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
+                               hdr.MountPointOffset, hdr.MountPointLength,
+                               dst ? dst->MountPoint : NULL,
+                               kMountPointChars) ||
+      !ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
+                               hdr.UNCNameOffset, hdr.UNCNameLength,
+                               dst ? dst->UNCName : NULL, kUncNameChars) ||
+      !ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
+                               hdr.DeviceNameOffset, hdr.DeviceNameLength,
+                               dst ? dst->DeviceName : NULL,
+                               kDeviceNameChars)) {
+    return FALSE;
+  }
+  *Kept = keep;
+  *NextEntryOffset = hdr.NextEntryOffset;
+  return TRUE;
+}
+
+static BOOL DecodeMountPointEntries(_In_reads_bytes_(ReturnedLength)
+                                        const UCHAR *Raw,
+                                    ULONG ReturnedLength, BOOL UncOnly,
+                                    _Out_writes_opt_(OutCapacity)
+                                        PDOKAN_MOUNT_POINT_INFO OutArray,
+                                    ULONG OutCapacity, _Out_ PULONG OutCount) {
+  *OutCount = 0;
+  if (ReturnedLength == 0) {
+    return TRUE;
+  }
+  ULONG pos = 0;
+  for (;;) {
+    PDOKAN_MOUNT_POINT_INFO slot = (OutArray != NULL && *OutCount < OutCapacity)
+                                       ? &OutArray[*OutCount]
+                                       : NULL;
+    BOOL kept = FALSE;
+    ULONG nextOffset = 0;
+    if (!DecodeSingleMountPointEntry(Raw + pos, ReturnedLength - pos, UncOnly,
+                                     slot, &kept, &nextOffset)) {
+      return FALSE;
+    }
+    if (kept) {
+      if (OutArray != NULL && *OutCount >= OutCapacity) {
+        return FALSE;
+      }
+      ++(*OutCount);
+    }
+    if (nextOffset == 0) {
+      break;
+    }
+    pos += nextOffset;
+  }
+  return TRUE;
+}
+
 PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly,
                                                         PULONG nbRead) {
   ULONG returnedLength = 0;
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo = NULL;
-  ULONG bufferLength = 32 * sizeof(*dokanMountPointInfo);
+  PUCHAR raw = NULL;
+  ULONG bufferLength = 32 * (ULONG)sizeof(DOKAN_MOUNT_POINT_INFO);
   BOOL success;
 
   if (nbRead == NULL) {
@@ -1441,55 +1626,63 @@ PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly,
   *nbRead = 0;
 
   do {
-    if (dokanMountPointInfo != NULL) {
-      free(dokanMountPointInfo);
-    }
-    dokanMountPointInfo = (PDOKAN_MOUNT_POINT_INFO)malloc(bufferLength);
-    if (dokanMountPointInfo == NULL) {
+    free(raw);
+    raw = (PUCHAR)malloc(bufferLength);
+    if (raw == NULL) {
       return NULL;
     }
-    ZeroMemory(dokanMountPointInfo, bufferLength);
+    ZeroMemory(raw, bufferLength);
 
-    success = SendToDevice(DOKAN_GLOBAL_DEVICE_NAME,
-                           FSCTL_EVENT_MOUNTPOINT_LIST, NULL, 0,
-                           dokanMountPointInfo, bufferLength, &returnedLength);
+    success =
+        SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_MOUNTPOINT_LIST,
+                     NULL, 0, raw, bufferLength, &returnedLength);
 
     if (!success) {
       if (GetLastError() != ERROR_MORE_DATA || bufferLength > ULONG_MAX / 2) {
-        free(dokanMountPointInfo);
+        free(raw);
         return NULL;
       }
       bufferLength *= 2;
     }
   } while (!success);
 
-  ULONG totalCount = returnedLength / sizeof(DOKAN_MOUNT_POINT_INFO);
-  ULONG capacity = bufferLength / sizeof(DOKAN_MOUNT_POINT_INFO);
-  if (totalCount > capacity) {
-    totalCount = capacity;
-  }
-  if (!uncOnly) {
-    *nbRead = totalCount;
-    return dokanMountPointInfo;
+  ULONG matchCount = 0;
+  if (returnedLength > bufferLength ||
+      !DecodeMountPointEntries(raw, returnedLength, uncOnly, NULL, 0,
+                               &matchCount)) {
+    free(raw);
+    SetLastError(ERROR_INVALID_DATA);
+    return NULL;
   }
 
-  ULONG matchCount = 0;
-  for (ULONG i = 0; i < totalCount; ++i) {
-    if (dokanMountPointInfo[i].UNCName[0] != L'\0') {
-      if (matchCount != i) {
-        dokanMountPointInfo[matchCount] = dokanMountPointInfo[i];
-      }
-      ++matchCount;
+  ULONG allocCount = matchCount > 0 ? matchCount : 1;
+  if ((size_t)allocCount > SIZE_MAX / sizeof(DOKAN_MOUNT_POINT_INFO)) {
+    free(raw);
+    SetLastError(ERROR_OUTOFMEMORY);
+    return NULL;
+  }
+  PDOKAN_MOUNT_POINT_INFO result = (PDOKAN_MOUNT_POINT_INFO)calloc(
+      allocCount, sizeof(DOKAN_MOUNT_POINT_INFO));
+  if (result == NULL) {
+    free(raw);
+    return NULL;
+  }
+
+  if (matchCount > 0) {
+    ULONG writtenCount = 0;
+    if (!DecodeMountPointEntries(raw, returnedLength, uncOnly, result,
+                                 allocCount, &writtenCount) ||
+        writtenCount != matchCount) {
+      free(result);
+      free(raw);
+      SetLastError(ERROR_INVALID_DATA);
+      return NULL;
     }
   }
-  if (matchCount < totalCount) {
-    ZeroMemory(&dokanMountPointInfo[matchCount],
-               (size_t)(totalCount - matchCount) *
-                   sizeof(DOKAN_MOUNT_POINT_INFO));
-  }
 
+  free(raw);
   *nbRead = matchCount;
-  return dokanMountPointInfo;
+  return result;
 }
 
 VOID DOKANAPI DokanReleaseMountPointList(PDOKAN_MOUNT_POINT_INFO list) {
@@ -1606,8 +1799,8 @@ VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
 }
 
 VOID DOKANAPI DokanInit() {
-  // ensure 64-bit alignment
-  assert(FIELD_OFFSET(EVENT_INFORMATION, Buffer) % 8 == 0);
+  // Ensure 64-byte Buffer alignment matches AllocAlignedEventResult.
+  assert(FIELD_OFFSET(EVENT_INFORMATION, Buffer) == 128);
 
   // this is not as safe as a critical section so to some degree we rely on
   // the user to do the right thing

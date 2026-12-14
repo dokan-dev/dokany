@@ -98,6 +98,9 @@ PDokanFCB GetOrCreateUninitializedFcb(__in PREQUEST_CONTEXT RequestContext,
   }
   if (!(*NewElement)) {
     ExFreeToLookasideListEx(&g_DokanFCBLookasideList, fcb);
+  } else {
+    fcb->FcbId =
+        (ULONG64)InterlockedIncrement64(&RequestContext->Vcb->NextFcbId);
   }
   return *fcbInTable;
 }

@@ -39,21 +39,39 @@ typedef LONG NTSTATUS;
 #define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
 #define DOKAN_CTL_FUNCTION(code) (((ULONG)(code) >> 2) & 0xFFFu)
 
-// Wire struct sizes and key field offsets across Win32, x64, and ARM64.
-// EVENT_INFORMATION.Operation.AccessToken.Handle is pointer-sized HANDLE, but
-// the surrounding union stays 8 bytes on Win32 because LARGE_INTEGER forces
-// 8-byte size and alignment.
-DOKAN_STATIC_ASSERT(sizeof(EVENT_INFORMATION) == 48,
+// Wire struct sizes, alignments, and field offsets across Win32, x64, and
+// ARM64 (zero implicit padding on frozen v3 wire structures).
+DOKAN_STATIC_ASSERT(sizeof(EVENT_INFORMATION) == 136,
                     "EVENT_INFORMATION size changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation) == 16,
-                    "EVENT_INFORMATION.Operation offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Context) == 24,
+DOKAN_STATIC_ASSERT(_Alignof(EVENT_INFORMATION) == 8,
+                    "EVENT_INFORMATION alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, StructSize) == 0,
+                    "EVENT_INFORMATION.StructSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, SerialNumber) == 4,
+                    "EVENT_INFORMATION.SerialNumber offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Status) == 8,
+                    "EVENT_INFORMATION.Status offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Flags) == 12,
+                    "EVENT_INFORMATION.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Context) == 16,
                     "EVENT_INFORMATION.Context offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, BufferLength) == 32,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, BufferLength) == 24,
                     "EVENT_INFORMATION.BufferLength offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, PullEventTimeoutMs) == 36,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, PullEventTimeoutMs) == 28,
                     "EVENT_INFORMATION.PullEventTimeoutMs offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) == 40,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation) == 32,
+                    "EVENT_INFORMATION.Operation offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.AccessToken.Handle) ==
+                        32,
+                    "EVENT_INFORMATION.Operation.AccessToken.Handle drift");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation) == 32,
+                    "EVENT_INFORMATION.Operation size changed");
+DOKAN_STATIC_ASSERT(
+    sizeof(((EVENT_INFORMATION *)0)->Operation.AccessToken.Handle) == 8,
+    "EVENT_INFORMATION.Operation.AccessToken.Handle must be 64-bit");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Reserved) == 64,
+                    "EVENT_INFORMATION.Reserved offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) == 128,
                     "EVENT_INFORMATION.Buffer offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(EVENT_CONTEXT) == 176, "EVENT_CONTEXT size changed");
@@ -72,10 +90,14 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 36,
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_LOG_MESSAGE) == 8,
                     "DOKAN_LOG_MESSAGE size changed");
 
-DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 56,
+DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 64,
                     "CREATE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(CREATE_CONTEXT) == 8,
+                    "CREATE_CONTEXT alignment changed");
 DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FileNameOffset) == 52,
                     "CREATE_CONTEXT.FileNameOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FcbId) == 56,
+                    "CREATE_CONTEXT.FcbId offset changed");
 DOKAN_STATIC_ASSERT(sizeof(CLEANUP_CONTEXT) == 4,
                     "CLEANUP_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(CLOSE_CONTEXT) == 4, "CLOSE_CONTEXT size changed");
@@ -99,35 +121,119 @@ DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
 DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 12,
                     "SET_SECURITY_CONTEXT size changed");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_START) == 17056, "EVENT_START size changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_START, MountPoint) == 12,
-                    "EVENT_START.MountPoint offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_START, UNCName) == 532,
-                    "EVENT_START.UNCName offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_START, VolumeSecurityDescriptor) == 672,
-                    "EVENT_START.VolumeSecurityDescriptor offset changed");
+DOKAN_STATIC_ASSERT(sizeof(EVENT_START) == 80, "EVENT_START size changed");
+DOKAN_STATIC_ASSERT(_Alignof(EVENT_START) == 8,
+                    "EVENT_START alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, StructSize) == 0,
+                    "EVENT_START.StructSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, UserVersion) == 4,
+                    "EVENT_START.UserVersion offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, MinorVersion) == 8,
+                    "EVENT_START.MinorVersion offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, DeviceType) == 12,
+                    "EVENT_START.DeviceType offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, Flags) == 16,
+                    "EVENT_START.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, RequestedFeatures) == 24,
+                    "EVENT_START.RequestedFeatures offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, IrpTimeout) == 32,
+                    "EVENT_START.IrpTimeout offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, FcbGarbageCollectionIntervalMs) == 36,
+                    "EVENT_START.FcbGarbageCollectionIntervalMs offset drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, BaseVolumeGuid) == 40,
+                    "EVENT_START.BaseVolumeGuid offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, MountPointOffset) == 56,
+                    "EVENT_START.MountPointOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, MountPointLength) == 60,
+                    "EVENT_START.MountPointLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, UNCNameOffset) == 64,
+                    "EVENT_START.UNCNameOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, UNCNameLength) == 68,
+                    "EVENT_START.UNCNameLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, VolumeSecurityDescriptorOffset) == 72,
+                    "EVENT_START.VolumeSecurityDescriptorOffset offset drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, VolumeSecurityDescriptorLength) == 76,
+                    "EVENT_START.VolumeSecurityDescriptorLength offset drift");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_DRIVER_INFO) == 152,
+DOKAN_STATIC_ASSERT(sizeof(EVENT_DRIVER_INFO) == 168,
                     "EVENT_DRIVER_INFO size changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DeviceName) == 20,
-                    "EVENT_DRIVER_INFO.DeviceName offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, ActualDriveLetter) == 148,
+DOKAN_STATIC_ASSERT(_Alignof(EVENT_DRIVER_INFO) == 8,
+                    "EVENT_DRIVER_INFO alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, StructSize) == 0,
+                    "EVENT_DRIVER_INFO.StructSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DriverVersion) == 4,
+                    "EVENT_DRIVER_INFO.DriverVersion offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, MinorVersion) == 8,
+                    "EVENT_DRIVER_INFO.MinorVersion offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, Status) == 12,
+                    "EVENT_DRIVER_INFO.Status offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, Flags) == 16,
+                    "EVENT_DRIVER_INFO.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DeviceNumber) == 20,
+                    "EVENT_DRIVER_INFO.DeviceNumber offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, MountId) == 24,
+                    "EVENT_DRIVER_INFO.MountId offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, ActualDriveLetter) == 28,
                     "EVENT_DRIVER_INFO.ActualDriveLetter offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, Reserved0) == 30,
+                    "EVENT_DRIVER_INFO.Reserved0 offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, SupportedFeatures) == 32,
+                    "EVENT_DRIVER_INFO.SupportedFeatures offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DeviceName) == 40,
+                    "EVENT_DRIVER_INFO.DeviceName offset changed");
 
-DOKAN_STATIC_ASSERT(sizeof(VOLUME_METRICS) == 64,
+DOKAN_STATIC_ASSERT(sizeof(VOLUME_METRICS) == 72,
                     "VOLUME_METRICS size changed");
+DOKAN_STATIC_ASSERT(_Alignof(VOLUME_METRICS) == 8,
+                    "VOLUME_METRICS alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, StructSize) == 0,
+                    "VOLUME_METRICS.StructSize offset drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, Reserved) == 4,
+                    "VOLUME_METRICS.Reserved offset drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS,
+                             NormalFcbGarbageCollectionCycles) == 8,
+                    "VOLUME_METRICS.NormalFcbGarbageCollectionCycles drift");
 DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, LargeIRPRegistrationCanceled) ==
-                        48,
+                        56,
                     "VOLUME_METRICS.LargeIRPRegistrationCanceled offset drift");
-DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, FsctlVolumeLabelCount) == 56,
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, FsctlVolumeLabelCount) == 64,
                     "VOLUME_METRICS.FsctlVolumeLabelCount offset drift");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) == 788,
+DOKAN_STATIC_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) == 48,
                     "EVENT_MOUNT_POINT_INFO size changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, SessionId) == 780,
+DOKAN_STATIC_ASSERT(_Alignof(EVENT_MOUNT_POINT_INFO) == 8,
+                    "EVENT_MOUNT_POINT_INFO alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, StructSize) == 0,
+                    "EVENT_MOUNT_POINT_INFO.StructSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset) == 4,
+                    "EVENT_MOUNT_POINT_INFO.NextEntryOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, Type) == 8,
+                    "EVENT_MOUNT_POINT_INFO.Type offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, SessionId) == 12,
                     "EVENT_MOUNT_POINT_INFO.SessionId offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, MountOptions) == 784,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, MountOptions) == 16,
                     "EVENT_MOUNT_POINT_INFO.MountOptions offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, MountPointOffset) == 24,
+                    "EVENT_MOUNT_POINT_INFO.MountPointOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, MountPointLength) == 28,
+                    "EVENT_MOUNT_POINT_INFO.MountPointLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, UNCNameOffset) == 32,
+                    "EVENT_MOUNT_POINT_INFO.UNCNameOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, UNCNameLength) == 36,
+                    "EVENT_MOUNT_POINT_INFO.UNCNameLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, DeviceNameOffset) == 40,
+                    "EVENT_MOUNT_POINT_INFO.DeviceNameOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, DeviceNameLength) == 44,
+                    "EVENT_MOUNT_POINT_INFO.DeviceNameLength offset changed");
+
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, ReplaceIfExists) == 0,
+                    "DOKAN_RENAME_INFORMATION.ReplaceIfExists offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, Flags) == 0,
+                    "DOKAN_RENAME_INFORMATION.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, FileNameLength) == 4,
+                    "DOKAN_RENAME_INFORMATION.FileNameLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, FileName) == 8,
+                    "DOKAN_RENAME_INFORMATION.FileName offset changed");
 
 // FSCTL function-code pinning.
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_GET_VERSION) == 0x800u,
@@ -164,9 +270,15 @@ DOKAN_STATIC_ASSERT(FSCTL_NOTIFY_PATH == 0x0009204Cu,
                     "FSCTL_NOTIFY_PATH wire value drift");
 
 // Strictly ascending custom FSCTL function codes ensure uniqueness and stay
-// below 0x900.
+// within [DOKAN_FSCTL_UPSTREAM_MIN, DOKAN_FSCTL_UPSTREAM_MAX] and strictly
+// below DOKAN_FSCTL_PRIVATE_MIN.
+DOKAN_STATIC_ASSERT(DOKAN_FSCTL_UPSTREAM_MIN <= DOKAN_FSCTL_UPSTREAM_MAX &&
+                        DOKAN_FSCTL_UPSTREAM_MAX < DOKAN_FSCTL_PRIVATE_MIN &&
+                        DOKAN_FSCTL_PRIVATE_MIN <= DOKAN_FSCTL_PRIVATE_MAX,
+                    "Dokan FSCTL range macros overlap or are inverted");
 DOKAN_STATIC_ASSERT(
-    DOKAN_CTL_FUNCTION(FSCTL_GET_VERSION) <
+    DOKAN_CTL_FUNCTION(FSCTL_GET_VERSION) >= DOKAN_FSCTL_UPSTREAM_MIN &&
+        DOKAN_CTL_FUNCTION(FSCTL_GET_VERSION) <
             DOKAN_CTL_FUNCTION(FSCTL_SET_DEBUG_MODE) &&
         DOKAN_CTL_FUNCTION(FSCTL_SET_DEBUG_MODE) <
             DOKAN_CTL_FUNCTION(FSCTL_EVENT_RELEASE) &&
@@ -192,21 +304,36 @@ DOKAN_STATIC_ASSERT(
             DOKAN_CTL_FUNCTION(FSCTL_EVENT_PROCESS_N_PULL) &&
         DOKAN_CTL_FUNCTION(FSCTL_EVENT_PROCESS_N_PULL) <
             DOKAN_CTL_FUNCTION(FSCTL_NOTIFY_PATH) &&
-        DOKAN_CTL_FUNCTION(FSCTL_NOTIFY_PATH) < 0x900u,
-    "Dokan custom FSCTL function codes must be unique and below 0x900");
+        DOKAN_CTL_FUNCTION(FSCTL_NOTIFY_PATH) <= DOKAN_FSCTL_UPSTREAM_MAX &&
+        DOKAN_CTL_FUNCTION(FSCTL_NOTIFY_PATH) < DOKAN_FSCTL_PRIVATE_MIN,
+    "Dokan custom FSCTL function codes must be unique and within range");
 
-// All DOKAN_EVENT_* mount option bits must be mutually disjoint (sum == OR).
+// All DOKAN_EVENT_* mount option bits must be mutually disjoint in ULONG64
+// (sum == OR) and disjoint from DOKAN_EVENT_PRIVATE_MASK.
+#define DOKAN_ALL_STANDARD_EVENT_FLAGS_OR                              \
+  (DOKAN_EVENT_ALTERNATIVE_STREAM_ON | DOKAN_EVENT_WRITE_PROTECT |     \
+   DOKAN_EVENT_REMOVABLE | DOKAN_EVENT_MOUNT_MANAGER |                 \
+   DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_FILELOCK_USER_MODE |      \
+   DOKAN_EVENT_CASE_SENSITIVE | DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT |   \
+   DOKAN_EVENT_DISPATCH_DRIVER_LOGS | DOKAN_EVENT_ALLOW_IPC_BATCHING | \
+   DOKAN_EVENT_DRIVE_LETTER_IN_USE | DOKAN_EVENT_DEBUG_LOCK |          \
+   DOKAN_EVENT_DEBUG_OPLOCKS)
 DOKAN_STATIC_ASSERT(
-    ((ULONG)DOKAN_EVENT_ALTERNATIVE_STREAM_ON + DOKAN_EVENT_WRITE_PROTECT +
+    (DOKAN_EVENT_ALTERNATIVE_STREAM_ON + DOKAN_EVENT_WRITE_PROTECT +
      DOKAN_EVENT_REMOVABLE + DOKAN_EVENT_MOUNT_MANAGER +
      DOKAN_EVENT_CURRENT_SESSION + DOKAN_EVENT_FILELOCK_USER_MODE +
      DOKAN_EVENT_CASE_SENSITIVE + DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT +
      DOKAN_EVENT_DISPATCH_DRIVER_LOGS + DOKAN_EVENT_ALLOW_IPC_BATCHING +
-     DOKAN_EVENT_DRIVE_LETTER_IN_USE) ==
-        ((ULONG)DOKAN_EVENT_ALTERNATIVE_STREAM_ON | DOKAN_EVENT_WRITE_PROTECT |
-         DOKAN_EVENT_REMOVABLE | DOKAN_EVENT_MOUNT_MANAGER |
-         DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_FILELOCK_USER_MODE |
-         DOKAN_EVENT_CASE_SENSITIVE | DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT |
-         DOKAN_EVENT_DISPATCH_DRIVER_LOGS | DOKAN_EVENT_ALLOW_IPC_BATCHING |
-         DOKAN_EVENT_DRIVE_LETTER_IN_USE),
+     DOKAN_EVENT_DRIVE_LETTER_IN_USE + DOKAN_EVENT_DEBUG_LOCK +
+     DOKAN_EVENT_DEBUG_OPLOCKS) == DOKAN_ALL_STANDARD_EVENT_FLAGS_OR,
     "DOKAN_EVENT_* mount flag bits overlap");
+DOKAN_STATIC_ASSERT(
+    (DOKAN_ALL_STANDARD_EVENT_FLAGS_OR & DOKAN_EVENT_PRIVATE_MASK) == 0ULL,
+    "DOKAN_EVENT_* standard bits overlap DOKAN_EVENT_PRIVATE_MASK");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_ALTERNATIVE_STREAM_ON) ==
+                            sizeof(ULONG64) &&
+                        sizeof(DOKAN_EVENT_DEBUG_OPLOCKS) == sizeof(ULONG64),
+                    "DOKAN_EVENT_* constants must be 64-bit unsigned");
+DOKAN_STATIC_ASSERT((DOKAN_SUPPORTED_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) ==
+                        0ULL,
+                    "DOKAN_SUPPORTED_FEATURES overlaps private mask");
