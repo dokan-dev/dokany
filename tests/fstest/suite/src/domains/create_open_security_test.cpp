@@ -519,7 +519,8 @@ TEST_F(CreateOpenTest, CreateNewReadOnlyAllowsWriteOnCreationHandle) {
 }
 
 // Spec: [MS-FSA] 2.1.5.1 -- FILE_ATTRIBUTE_READONLY on a directory does not
-// prevent creating, modifying, renaming, or deleting child files inside it.
+// prevent creating, modifying, or deleting child files inside it (child rename
+// is tested separately in ReadOnlyDirectoryAllowsChildRename).
 TEST_F(CreateOpenTest, ReadOnlyDirectoryAllowsChildCreateModifyDelete) {
   const std::wstring dir = TestPath(L"ro_dir");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
@@ -532,7 +533,6 @@ TEST_F(CreateOpenTest, ReadOnlyDirectoryAllowsChildCreateModifyDelete) {
             DWORD{FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY});
 
   const std::wstring child = TestPath(L"ro_dir\\child.dat");
-  const std::wstring renamed = TestPath(L"ro_dir\\renamed.dat");
 
   auto h_create = core::CreateWin32File(child, GENERIC_WRITE, core::kShareAll,
                                         CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
@@ -546,11 +546,30 @@ TEST_F(CreateOpenTest, ReadOnlyDirectoryAllowsChildCreateModifyDelete) {
   ASSERT_WIN32_OK(core::WriteAllBytes(h_mod.value->get(), "v2_mod", 6));
   h_mod.value->reset();
 
-  ASSERT_WIN32_TRUE(::MoveFileExW(child.c_str(), renamed.c_str(), 0));
-
-  auto read_back = core::ReadFileContents(renamed);
+  auto read_back = core::ReadFileContents(child);
   ASSERT_WIN32_OK(read_back);
   EXPECT_EQ(*read_back.value, "v2_mod");
+
+  ASSERT_WIN32_TRUE(::DeleteFileW(child.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(child));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL));
+  EXPECT_WIN32_TRUE(::RemoveDirectoryW(dir.c_str()));
+}
+
+// Spec: [MS-FSA] 2.1.5.1 -- FILE_ATTRIBUTE_READONLY on a directory does not
+// prevent renaming child files inside it.
+TEST_F(CreateOpenTest, ReadOnlyDirectoryAllowsChildRename) {
+  const std::wstring dir = TestPath(L"ro_dir_ren");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  const std::wstring child = TestPath(L"ro_dir_ren\\child.dat");
+  const std::wstring renamed = TestPath(L"ro_dir_ren\\renamed.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(child, "v2_mod"));
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(child.c_str(), renamed.c_str(), 0));
+  EXPECT_TRUE(helpers::CheckFileNotFound(child));
+  EXPECT_TRUE(helpers::CheckFileContents(renamed, "v2_mod"));
 
   ASSERT_WIN32_TRUE(::DeleteFileW(renamed.c_str()));
   ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL));
@@ -626,41 +645,52 @@ TEST_F(CreateOpenTest,
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2.1 & 2.1.5.12.1 / [MS-FSCC] 2.4.1 -- MAXIMUM_ALLOWED
-// grants effective rights (stripping write on READONLY) in FileAccessInfo.
-TEST_F(CreateOpenTest,
-       MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo) {
-  const std::wstring path = TestPath(L"max_allowed.dat");
-  const std::wstring nt_path = TestNtPath(L"max_allowed.dat");
+// on a writable file resolves generic/MAXIMUM_ALLOWED bits, grants read, write,
+// append, and attribute rights in FileAccessInformation, and permits writes.
+TEST_F(CreateOpenTest, MaximumAllowedWritableFileGrantsReadWrite) {
+  const std::wstring path = TestPath(L"max_allowed_rw.dat");
+  const std::wstring nt_path = TestNtPath(L"max_allowed_rw.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "max_data"));
 
   constexpr ULONG kSyncFile =
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  // FILE_SYNCHRONOUS_IO_NONALERT requires explicit SYNCHRONIZE.
+  auto h_norm = core::NtCreateFilePath(nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE,
+                                       FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                       nt::kFileOpen, kSyncFile);
+  ASSERT_NT_STATUS(h_norm.status, STATUS_SUCCESS);
+  EXPECT_EQ(h_norm.information, nt::kFileOpened);
 
-  // Normal file: MAXIMUM_ALLOWED | SYNCHRONIZE grants read, write, append, and
-  // attribute rights (FILE_SYNCHRONOUS_IO_NONALERT requires explicit
-  // SYNCHRONIZE).
-  {
-    auto h_norm = core::NtCreateFilePath(nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE,
-                                         FILE_ATTRIBUTE_NORMAL, core::kShareAll,
-                                         nt::kFileOpen, kSyncFile);
-    ASSERT_NT_STATUS(h_norm.status, STATUS_SUCCESS);
+  auto access = helpers::QueryFileAccessMask(h_norm.value->get());
+  ASSERT_NT_STATUS(access.status, STATUS_SUCCESS);
+  constexpr ACCESS_MASK kUnresolvedMask = MAXIMUM_ALLOWED | GENERIC_READ |
+                                          GENERIC_WRITE | GENERIC_EXECUTE |
+                                          GENERIC_ALL;
+  EXPECT_EQ(*access.value & kUnresolvedMask, 0UL);
+  EXPECT_NE(*access.value & FILE_READ_DATA, 0UL);
+  EXPECT_NE(*access.value & FILE_WRITE_DATA, 0UL);
+  EXPECT_NE(*access.value & FILE_APPEND_DATA, 0UL);
+  EXPECT_NE(*access.value & FILE_READ_ATTRIBUTES, 0UL);
+  EXPECT_NE(*access.value & FILE_WRITE_ATTRIBUTES, 0UL);
 
-    auto access = helpers::QueryFileAccessMask(h_norm.value->get());
-    ASSERT_NT_STATUS(access.status, STATUS_SUCCESS);
-    EXPECT_NE(*access.value & FILE_READ_DATA, 0UL);
-    EXPECT_NE(*access.value & FILE_WRITE_DATA, 0UL);
-    EXPECT_NE(*access.value & FILE_APPEND_DATA, 0UL);
-    EXPECT_NE(*access.value & FILE_READ_ATTRIBUTES, 0UL);
-    EXPECT_NE(*access.value & FILE_WRITE_ATTRIBUTES, 0UL);
+  ASSERT_WIN32_OK(core::WriteAllBytes(h_norm.value->get(), "updated!", 8));
+  h_norm.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(path, "updated!"));
+}
 
-    ASSERT_WIN32_OK(core::WriteAllBytes(h_norm.value->get(), "updated!", 8));
-    h_norm.value->reset();
-  }
-
-  // Read-only file: MAXIMUM_ALLOWED | SYNCHRONIZE succeeds, grants read +
-  // write-attributes, and strips FILE_WRITE_DATA / FILE_APPEND_DATA.
+// Spec: [MS-FSA] 2.1.5.1.2.1 & 2.1.5.12.1 / [MS-FSCC] 2.4.1 -- MAXIMUM_ALLOWED
+// on a READONLY file grants read and attribute rights while stripping
+// FILE_WRITE_DATA and FILE_APPEND_DATA in FileAccessInformation.
+TEST_F(CreateOpenTest,
+       MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo) {
+  const std::wstring path = TestPath(L"max_allowed.dat");
+  const std::wstring nt_path = TestNtPath(L"max_allowed.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "updated!"));
   ASSERT_WIN32_TRUE(
       ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
   {
     auto h_ro = core::NtCreateFilePath(nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE,
                                        FILE_ATTRIBUTE_NORMAL, core::kShareAll,
@@ -686,6 +716,7 @@ TEST_F(CreateOpenTest,
     h_ro.value->reset();
   }
 
+  EXPECT_TRUE(helpers::CheckFileContents(path, "updated!"));
   EXPECT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
 }
 
@@ -825,6 +856,29 @@ TEST_F(CreateOpenTest, DuplicateHandlePreservesShareLock) {
   auto unblocked = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(unblocked);
+}
+
+// Spec: Win32 ReOpenFile / [MS-FSA] 2.1.5.1 -- ReOpenFile opens the file
+// behind an existing read-only handle with upgraded read/write access.
+TEST_F(CreateOpenTest, ReOpenFileUpgradesAccess) {
+  const std::wstring path = TestPath(L"reopen_plain.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "before_reopen"));
+
+  auto h_orig = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_orig);
+
+  ::SetLastError(ERROR_SUCCESS);
+  core::UniqueHandle h_reopened(::ReOpenFile(
+      h_orig.value->get(), GENERIC_READ | GENERIC_WRITE, core::kShareAll, 0));
+  const DWORD reopen_err = ::GetLastError();
+  ASSERT_TRUE(h_reopened.valid()) << core::FormatWin32Error(reopen_err);
+
+  ASSERT_WIN32_OK(core::WriteAllBytes(h_reopened.get(), "after_reopen!", 13));
+  h_reopened.reset();
+  h_orig.value->reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(path, "after_reopen!"));
 }
 
 // Spec: Win32 ReOpenFile / [MS-FSA] 2.1.5.1 -- ReOpenFile opens the file

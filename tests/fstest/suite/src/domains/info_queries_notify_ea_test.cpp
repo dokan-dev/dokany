@@ -915,13 +915,13 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesAttributesFilter) {
 }
 
 // Spec: ReadDirectoryChangesW with FILE_NOTIFY_CHANGE_SIZE alone reports
-// FILE_ACTION_MODIFIED when a direct child grows by less than one cluster, and
-// stays silent for an attribute-only change on the same child.
+// FILE_ACTION_MODIFIED when a direct child grows by less than one cluster
+// (the attribute-only negative control is covered by
+// ReadDirectoryChangesFilterExclusionAndSubtreeFlag).
 TEST_F(InfoQueriesTest, ReadDirectoryChangesSizeFilter) {
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
 
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
-  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
   const std::wstring watch_dir = TestPath(L"watch_size");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
   const std::wstring target = core::JoinPath(watch_dir, L"target.dat");
@@ -940,17 +940,6 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesSizeFilter) {
   // latches the filter of the first request issued on a handle.
   AsyncDirWatcher watcher;
   ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
-
-  // Negative control: an attribute-only change must not complete the watch.
-  ASSERT_WIN32_ERROR_CODE(
-      watcher.Arm(FILE_NOTIFY_CHANGE_SIZE, /*watch_subtree=*/false),
-      ERROR_SUCCESS);
-  ASSERT_WIN32_TRUE(::SetFileAttributesW(
-      target.c_str(), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN));
-  std::vector<NotifyRecord> unexpected;
-  EXPECT_WIN32_ERROR_CODE(watcher.Wait(quiet_ms, &unexpected), ERROR_TIMEOUT);
-  EXPECT_TRUE(unexpected.empty())
-      << "Attribute-only change completed a FILE_NOTIFY_CHANGE_SIZE watch";
 
   // Positive: grow the file from 3 to 512 bytes.
   ASSERT_WIN32_ERROR_CODE(
@@ -2557,17 +2546,15 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesQueuedEventsBetweenRearms) {
   EXPECT_WIN32_OK(res) << "Waiting for all 3 buffered FILE_ACTION_ADDED events";
 }
 
-// Spec: [MS-FSCC] 2.7.1 / Win32 ReadDirectoryChangesW -- create, rename, and
-// delete notifications preserve non-ASCII UTF-16 filenames verbatim.
-TEST_F(InfoQueriesTest, ReadDirectoryChangesNonAsciiUnicodeName) {
+// Spec: [MS-FSCC] 2.7.1 / Win32 ReadDirectoryChangesW -- create and delete
+// notifications preserve non-ASCII UTF-16 filenames verbatim.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesNonAsciiUnicodeCreateAndDelete) {
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
 
-  const std::wstring watch_dir = TestPath(L"watch_unicode");
+  const std::wstring watch_dir = TestPath(L"watch_unicode_cd");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
   const std::wstring name_a = L"caf\u00E9_\u043F\u0430\u043F\u043A\u0430.txt";
-  const std::wstring name_b = L"\u65E5\u672C\u8A9E_\u00FC.txt";
   const std::wstring path_a = core::JoinPath(watch_dir, name_a);
-  const std::wstring path_b = core::JoinPath(watch_dir, name_b);
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
 
   AsyncDirWatcher watcher;
@@ -2577,21 +2564,49 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesNonAsciiUnicodeName) {
       ERROR_SUCCESS);
 
   ASSERT_WIN32_OK(core::WriteFileContents(path_a, "uni"));
-  ASSERT_WIN32_TRUE(::MoveFileExW(path_a.c_str(), path_b.c_str(), 0));
-  ASSERT_WIN32_TRUE(::DeleteFileW(path_b.c_str()));
+  ASSERT_WIN32_TRUE(::DeleteFileW(path_a.c_str()));
 
   std::vector<NotifyRecord> recs;
   auto res = CollectUntil(
       &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
       timeout_ms, &recs, [&](const std::vector<NotifyRecord> &r) {
         return HasExactCaseNotifyEvent(r, FILE_ACTION_ADDED, name_a) &&
-               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME,
-                                       name_a) &&
-               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME,
-                                       name_b) &&
-               HasExactCaseNotifyEvent(r, FILE_ACTION_REMOVED, name_b);
+               HasExactCaseNotifyEvent(r, FILE_ACTION_REMOVED, name_a);
       });
-  EXPECT_WIN32_OK(res) << "Waiting for Unicode ADDED/RENAMED/REMOVED records";
+  EXPECT_WIN32_OK(res) << "Waiting for Unicode ADDED/REMOVED records";
+}
+
+// Spec: [MS-FSCC] 2.7.1 / Win32 ReadDirectoryChangesW -- rename notifications
+// preserve non-ASCII UTF-16 filenames verbatim.
+TEST_F(InfoQueriesTest, ReadDirectoryChangesNonAsciiUnicodeRename) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_unicode");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring name_a = L"caf\u00E9_\u043F\u0430\u043F\u043A\u0430.txt";
+  const std::wstring name_b = L"\u65E5\u672C\u8A9E_\u00FC.txt";
+  const std::wstring path_a = core::JoinPath(watch_dir, name_a);
+  const std::wstring path_b = core::JoinPath(watch_dir, name_b);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  ASSERT_WIN32_OK(core::WriteFileContents(path_a, "uni"));
+
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+
+  ASSERT_WIN32_TRUE(::MoveFileExW(path_a.c_str(), path_b.c_str(), 0));
+
+  std::vector<NotifyRecord> recs;
+  auto res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &recs, [&](const std::vector<NotifyRecord> &r) {
+        return HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_OLD_NAME,
+                                       name_a) &&
+               HasExactCaseNotifyEvent(r, FILE_ACTION_RENAMED_NEW_NAME, name_b);
+      });
+  EXPECT_WIN32_OK(res) << "Waiting for Unicode RENAMED_OLD/RENAMED_NEW records";
 }
 
 // Spec: [MS-FSA] 2.1.5.11 / Win32 ReadDirectoryChangesW -- watching the volume

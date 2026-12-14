@@ -753,11 +753,11 @@ TEST_F(NamingPathsTest, VerbatimReservedDosDeviceNamesAreLiteralFiles) {
   ASSERT_WIN32_TRUE(::DeleteFileW(verb_aux.c_str()));
 }
 
-// Spec: Win32 CreateFileW, CreateDirectoryW, MoveFileExW & DeleteFileW --
-// extended-length "\\?\" paths exceeding MAX_PATH (260 chars) support create,
-// read, enumerate, rename, and delete cleanly.
-TEST_F(NamingPathsTest, ExtendedLengthLongPathsOverMaxPath) {
-  std::wstring cur = TempDir().ExtendedPath();
+namespace {
+
+void CreateDeepExtendedDir(const std::wstring &base_ext_path,
+                           std::wstring *out_dir) {
+  std::wstring cur = base_ext_path;
   // Build nested dirs with <= 60-char components so total file path lands
   // safely in ~350-480 chars (well above MAX_PATH, well below 32768).
   for (int depth = 0; depth < 8 && cur.size() < 340; ++depth) {
@@ -770,10 +770,21 @@ TEST_F(NamingPathsTest, ExtendedLengthLongPathsOverMaxPath) {
     ASSERT_WIN32_TRUE(::CreateDirectoryW(cur.c_str(), nullptr))
         << "Depth " << depth << " path len " << cur.size();
   }
+  *out_dir = std::move(cur);
+}
+
+}  // namespace
+
+// Spec: Win32 CreateFileW, CreateDirectoryW & DeleteFileW -- extended-length
+// "\\?\" paths exceeding MAX_PATH (260 chars) support create, read, enumerate,
+// and delete cleanly (rename is tested separately in
+// ExtendedLengthLongPathRenameOverMaxPath).
+TEST_F(NamingPathsTest, ExtendedLengthLongPathsOverMaxPath) {
+  std::wstring cur;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateDeepExtendedDir(TempDir().ExtendedPath(), &cur));
 
   const std::wstring file_path = core::JoinPath(cur, L"deep_payload_file.dat");
-  const std::wstring renamed_path =
-      core::JoinPath(cur, L"deep_renamed_file.dat");
   ASSERT_GT(file_path.size(), static_cast<size_t>(MAX_PATH));
   ASSERT_LE(file_path.size(), size_t{500});
 
@@ -785,10 +796,29 @@ TEST_F(NamingPathsTest, ExtendedLengthLongPathsOverMaxPath) {
 
   auto listed = core::ListDirectoryWin32(cur, L"*");
   ASSERT_WIN32_OK(listed);
-  const std::vector<std::wstring> expected1 = {L".", L"..",
-                                               L"deep_payload_file.dat"};
-  EXPECT_MULTISET_EQ(*listed.value, expected1);
+  const std::vector<std::wstring> expected = {L".", L"..",
+                                              L"deep_payload_file.dat"};
+  EXPECT_MULTISET_EQ(*listed.value, expected);
 
+  ASSERT_WIN32_TRUE(::DeleteFileW(file_path.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(file_path));
+}
+
+// Spec: Win32 MoveFileExW -- extended-length "\\?\" paths exceeding MAX_PATH
+// (260 chars) support renaming while preserving contents and directory listing.
+TEST_F(NamingPathsTest, ExtendedLengthLongPathRenameOverMaxPath) {
+  std::wstring cur;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateDeepExtendedDir(TempDir().ExtendedPath(), &cur));
+
+  const std::wstring file_path = core::JoinPath(cur, L"deep_payload_file.dat");
+  const std::wstring renamed_path =
+      core::JoinPath(cur, L"deep_renamed_file.dat");
+  ASSERT_GT(file_path.size(), static_cast<size_t>(MAX_PATH));
+  ASSERT_LE(renamed_path.size(), size_t{500});
+
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(file_path, "extended-long-path-content"));
   ASSERT_WIN32_TRUE(::MoveFileExW(file_path.c_str(), renamed_path.c_str(), 0));
   auto rd2 = core::ReadFileContents(renamed_path);
   ASSERT_WIN32_OK(rd2);

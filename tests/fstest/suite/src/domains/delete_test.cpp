@@ -409,6 +409,52 @@ struct ConcurrentCleanupOptions {
   return ::testing::AssertionSuccess();
 }
 
+void ExpectImageMappedDeleteRejected(const std::wstring &deletefilew_path,
+                                     const std::wstring &disposition_path) {
+  ASSERT_WIN32_OK(CopyCurrentExecutableTo(deletefilew_path));
+  {
+    MappedFileGuard mapped;
+    ASSERT_TRUE(
+        CreateMappedView(deletefilew_path, GENERIC_READ | GENERIC_EXECUTE,
+                         PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ, &mapped));
+    EXPECT_WIN32_ERROR(::DeleteFileW(deletefilew_path.c_str()),
+                       ERROR_ACCESS_DENIED);
+  }
+
+  ASSERT_WIN32_OK(CopyCurrentExecutableTo(disposition_path));
+  {
+    MappedFileGuard mapped;
+    ASSERT_TRUE(
+        CreateMappedView(disposition_path, GENERIC_READ | GENERIC_EXECUTE,
+                         PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ, &mapped));
+    auto h_img_del =
+        OpenForDelete(disposition_path, DELETE | FILE_READ_ATTRIBUTES);
+    ASSERT_WIN32_OK(h_img_del);
+    auto img_disp =
+        core::SetDisposition(h_img_del.value->get(), /*delete_file=*/true);
+    EXPECT_NT_STATUS(img_disp.status, STATUS_CANNOT_DELETE);
+    EXPECT_TRUE(CheckDeletePending(h_img_del.value->get(), false));
+  }
+}
+
+void ExpectForceImageSectionCheckRejected(const std::wstring &img_path) {
+  constexpr ULONG kForcedDelete =
+      nt::kFileDispositionDelete | nt::kFileDispositionForceImageSectionCheck;
+  ASSERT_WIN32_OK(CopyCurrentExecutableTo(img_path));
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
+                               PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
+                               &mapped));
+  auto h_img = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
+  ASSERT_WIN32_OK(h_img);
+  auto disp = core::SetDispositionEx(h_img.value->get(), kForcedDelete);
+  EXPECT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
+  auto posix_disp = core::SetDispositionEx(
+      h_img.value->get(), kForcedDelete | nt::kFileDispositionPosixSemantics);
+  EXPECT_NT_STATUS(posix_disp.status, STATUS_CANNOT_DELETE);
+  EXPECT_TRUE(CheckDeletePending(h_img.value->get(), false));
+}
+
 } // namespace
 
 void ForceLink_Delete() {}
@@ -1006,6 +1052,26 @@ TEST_F(DeleteTest, DispositionInfoExPosixOnEmptyDirectory) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 -- legacy FileDispositionInformation (class 13)
+// immediately returns STATUS_CANNOT_DELETE on a file with an active writable
+// data-mapped view and leaves DeletePending FALSE on the handle (post-close
+// survival is checked separately in DeleteMappedFileFailsCannotDelete).
+TEST_F(DeleteTest, DeleteMappedFileDispositionReturnsCannotDelete) {
+  const std::wstring path = TestPath(L"mapped_delete_status.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "mapped_file_content_bytes"));
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                               PAGE_READWRITE, FILE_MAP_READ | FILE_MAP_WRITE,
+                               &mapped));
+
+  auto h_del = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES);
+  ASSERT_WIN32_OK(h_del);
+  auto disp = core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+  EXPECT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
+  EXPECT_TRUE(CheckDeletePending(h_del.value->get(), false));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 -- legacy FileDispositionInformation (class 13)
 // rejects a file with an active writable data-mapped view with
 // STATUS_CANNOT_DELETE on all OS builds; the failed request leaves the file
 // fully intact, and it becomes deletable once the view is unmapped.
@@ -1080,7 +1146,7 @@ TEST_F(DeleteTest,
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
 }
 
-// OS-build threshold for the two DeleteFileW-on-data-mapped-file tests below:
+// OS-build threshold for the DeleteFileW-on-data-mapped-file tests below:
 // up to Windows 11 23H2 / Server 2022 NTFS fails every delete flavor (including
 // the POSIX unlink DeleteFileW attempts first) with STATUS_CANNOT_DELETE while
 // a writable data section is mapped; Windows 11 24H2 / Server 2025 (build
@@ -1088,6 +1154,24 @@ TEST_F(DeleteTest,
 // empirically on the GitHub-hosted windows-2022 (20348) and windows-2025
 // (26100) images; client builds between them (22000-22631) are classified with
 // the pre-24H2 behavior and were not individually verified.
+
+// Spec: Win32 DeleteFileW / [MS-FSA] 2.1.5.15.3 (before Windows 11 24H2) --
+// DeleteFileW immediately returns ERROR_ACCESS_DENIED while a writable data
+// section is mapped (post-rejection survival is checked separately in
+// DeleteFileWOnMappedFileFailsBeforeWin11_24H2).
+TEST_F(DeleteTest, DeleteFileWOnMappedFileReturnsAccessDeniedBeforeWin11_24H2) {
+  REQUIRE_MAX_OS_BUILD(core::kBuildWin11_24H2 - 1U);
+
+  const std::wstring path = TestPath(L"mapped_delete_w_status.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "mapped_file_content_bytes"));
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(path, GENERIC_READ | GENERIC_WRITE,
+                               PAGE_READWRITE, FILE_MAP_READ | FILE_MAP_WRITE,
+                               &mapped));
+
+  EXPECT_WIN32_ERROR(::DeleteFileW(path.c_str()), ERROR_ACCESS_DENIED);
+}
 
 // Spec: Win32 DeleteFileW / [MS-FSA] 2.1.5.15.3 (before Windows 11 24H2) --
 // DeleteFileW on a file with an active writable data-mapped view fails
@@ -1139,7 +1223,35 @@ TEST_F(DeleteTest, DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 / Win32 CreateFileMappingW(SEC_IMAGE) -- an active
-// SEC_IMAGE mapping blocks deletion with STATUS_CANNOT_DELETE on all OS builds.
+// SEC_IMAGE mapping immediately rejects both DeleteFileW (ERROR_ACCESS_DENIED)
+// and FileDispositionInformation (STATUS_CANNOT_DELETE, DeletePending FALSE)
+// on independent files across all OS builds.
+TEST_F(DeleteTest, DeleteImageMappedFileReturnsCannotDelete) {
+  const std::wstring deletefilew_path =
+      TestPath(L"mapped_image_win_status.exe");
+  const std::wstring disposition_path = TestPath(L"mapped_image_nt_status.exe");
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageMappedDeleteRejected(deletefilew_path, disposition_path));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 / Win32 CreateFileMappingW(SEC_IMAGE) -- after a
+// rejected DeleteFileW or FileDispositionInformation against an active
+// SEC_IMAGE mapping, each file survives closing the deleting handle and
+// unmapping the section.
+TEST_F(DeleteTest, DeleteImageMappedFileSurvivesRejectedDelete) {
+  const std::wstring deletefilew_path =
+      TestPath(L"mapped_image_win_survive.exe");
+  const std::wstring disposition_path =
+      TestPath(L"mapped_image_nt_survive.exe");
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageMappedDeleteRejected(deletefilew_path, disposition_path));
+  EXPECT_WIN32_OK(core::QueryWin32Attributes(deletefilew_path));
+  EXPECT_WIN32_OK(core::QueryWin32Attributes(disposition_path));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.3 / Win32 CreateFileMappingW(SEC_IMAGE) -- after a
+// rejected delete on an active SEC_IMAGE mapping, unmapping lets DeleteFileW
+// remove the file so subsequent lookup reports not found (not delete-pending).
 TEST_F(DeleteTest, DeleteImageMappedFileFailsCannotDelete) {
   const std::wstring img_path = TestPath(L"mapped_image.exe");
   auto copy_res = fstest::CopyCurrentExecutableTo(img_path);
@@ -1149,8 +1261,6 @@ TEST_F(DeleteTest, DeleteImageMappedFileFailsCannotDelete) {
   ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
                                PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
                                &mapped));
-
-  EXPECT_WIN32_ERROR(::DeleteFileW(img_path.c_str()), ERROR_ACCESS_DENIED);
 
   {
     auto h_img_del = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
@@ -1562,39 +1672,35 @@ TEST_F(DeleteTest, DispositionInfoExPosixOnReadOnlyFailsCannotDelete) {
 }
 
 // Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
-// FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK makes FileDispositionInformationEx
-// fail STATUS_CANNOT_DELETE while the file backs an active SEC_IMAGE section
-// (with or without FILE_DISPOSITION_POSIX_SEMANTICS), and is a no-op for a file
-// that backs no image section.
+// FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK immediately returns
+// STATUS_CANNOT_DELETE (with or without FILE_DISPOSITION_POSIX_SEMANTICS) while
+// the file backs an active SEC_IMAGE section and leaves DeletePending FALSE.
+TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheckReturnsCannotDelete) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(
+      TestPath(L"force_img_check_status.exe")));
+}
+
+// Spec: [MS-FSCC] 2.4.12 (Win10 1809+) -- a SEC_IMAGE file whose deletion was
+// rejected under FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK remains present
+// after the deleting handle closes and the mapping unmaps.
 TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheck) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  const std::wstring img_path = TestPath(L"force_img_check.exe");
+  ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(img_path));
+  EXPECT_WIN32_OK(core::QueryWin32Attributes(img_path));
+}
+
+// Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
+// FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK does not block deleting a plain
+// file that backs no image section.
+TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheckPlainFile) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
   constexpr ULONG kForcedDelete =
       nt::kFileDispositionDelete | nt::kFileDispositionForceImageSectionCheck;
-
-  // Image-mapped file: the forced image-section check rejects deletion.
-  const std::wstring img_path = TestPath(L"force_img_check.exe");
-  auto copy_res = fstest::CopyCurrentExecutableTo(img_path);
-  ASSERT_WIN32_OK(copy_res);
-  {
-    MappedFileGuard mapped;
-    ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
-                                 PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
-                                 &mapped));
-
-    auto h_img = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
-    ASSERT_WIN32_OK(h_img);
-    auto disp = core::SetDispositionEx(h_img.value->get(), kForcedDelete);
-    EXPECT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
-    auto posix_disp = core::SetDispositionEx(
-        h_img.value->get(), kForcedDelete | nt::kFileDispositionPosixSemantics);
-    EXPECT_NT_STATUS(posix_disp.status, STATUS_CANNOT_DELETE);
-    EXPECT_TRUE(CheckDeletePending(h_img.value->get(), false));
-  }
-  auto img_attrs = core::QueryWin32Attributes(img_path);
-  EXPECT_WIN32_OK(img_attrs);
-
-  // Plain data file (no image section): the flag does not block deletion.
   const std::wstring plain_path = TestPath(L"force_img_check_plain.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(plain_path, "no_image_section"));
   {

@@ -1044,12 +1044,15 @@ TEST_F(LocksOplocksTest, ExclusiveLockBlocksOverlappingReadFromOtherHandle) {
   ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 100));
 }
 
-// Spec: [MS-FSA] 2.1.4.10 / 2.1.5.3 -- an exclusive byte-range lock fails
-// overlapping WriteFile from another handle with ERROR_LOCK_VIOLATION and
-// leaves the locked bytes unmodified.
+// Spec: [MS-FSA] 2.1.4.10 / 2.1.5.4 -- an exclusive byte-range lock fails
+// overlapping, straddling, and >32 KiB WriteFile calls from another handle with
+// ERROR_LOCK_VIOLATION without modifying locked or unlocked tail bytes, while
+// non-overlapping writes succeed.
 TEST_F(LocksOplocksTest, ExclusiveLockBlocksOverlappingWriteFromOtherHandle) {
+  constexpr size_t kFileSize = 64u * 1024u;
   const std::wstring path = TestPath(L"lock_exclusive_write.dat");
-  ASSERT_WIN32_OK(core::WriteFileContents(path, std::string(256, 'A')));
+  const std::string initial(kFileSize, 'A');
+  ASSERT_WIN32_OK(core::WriteFileContents(path, initial));
 
   auto h1 = OpenRw(path);
   ASSERT_WIN32_OK(h1);
@@ -1062,13 +1065,26 @@ TEST_F(LocksOplocksTest, ExclusiveLockBlocksOverlappingWriteFromOtherHandle) {
 
   EXPECT_WIN32_ERROR_CODE(WriteAt(h2.value->get(), 0, "BLOCKED_WRITE").error,
                           ERROR_LOCK_VIOLATION);
+  EXPECT_WIN32_ERROR_CODE(
+      WriteAt(h2.value->get(), 90, std::string(20, 'X')).error,
+      ERROR_LOCK_VIOLATION);
+  // Exceed Dokan's 32 KiB EVENT_CONTEXT_MAX_SIZE threshold so both inline and
+  // large-write dispatch branches enforce byte-range locks.
+  EXPECT_WIN32_ERROR_CODE(
+      WriteAt(h2.value->get(), 0, std::string(kFileSize, 'L')).error,
+      ERROR_LOCK_VIOLATION);
+
+  auto nonoverlap = WriteAt(h2.value->get(), 100, std::string(16, 'N'));
+  ASSERT_WIN32_OK(nonoverlap);
+  EXPECT_EQ(*nonoverlap.value, 16u);
 
   ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 100));
   h1.value->reset();
   h2.value->reset();
 
-  // The rejected write must not have reached the file.
-  EXPECT_TRUE(helpers::CheckFileContents(path, std::string(256, 'A')));
+  std::string expected = initial;
+  expected.replace(100, 16, 16, 'N');
+  EXPECT_TRUE(helpers::CheckFileContents(path, expected));
 }
 
 // Spec: [MS-FSA] 2.1.4.10 / 2.1.5.8 -- the handle that owns an exclusive
@@ -1151,12 +1167,15 @@ TEST_F(LocksOplocksTest, SharedLocksBlockExclusiveLockFromOtherHandle) {
   ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 0, 100));
 }
 
-// Spec: [MS-FSA] 2.1.4.10 / 2.1.5.3 -- a shared byte-range lock fails WriteFile
-// into the locked range with ERROR_LOCK_VIOLATION on every handle, including
-// the handles that hold the shared lock.
+// Spec: [MS-FSA] 2.1.4.10 / 2.1.5.4 -- a shared byte-range lock fails
+// overlapping, straddling, and >32 KiB WriteFile calls with
+// ERROR_LOCK_VIOLATION on every handle until all shared locks are released,
+// leaving file contents unmodified.
 TEST_F(LocksOplocksTest, SharedLocksBlockWritesOnAllHandles) {
+  constexpr size_t kFileSize = 64u * 1024u;
   const std::wstring path = TestPath(L"lock_shared_write.dat");
-  ASSERT_WIN32_OK(core::WriteFileContents(path, std::string(256, 'B')));
+  const std::string initial(kFileSize, 'B');
+  ASSERT_WIN32_OK(core::WriteFileContents(path, initial));
 
   auto h1 = OpenRw(path);
   ASSERT_WIN32_OK(h1);
@@ -1173,10 +1192,33 @@ TEST_F(LocksOplocksTest, SharedLocksBlockWritesOnAllHandles) {
   for (HANDLE h : {h1.value->get(), h2.value->get(), h3.value->get()}) {
     EXPECT_WIN32_ERROR_CODE(WriteAt(h, 0, "NO_WRITE").error,
                             ERROR_LOCK_VIOLATION);
+    EXPECT_WIN32_ERROR_CODE(WriteAt(h, 90, std::string(20, 'X')).error,
+                            ERROR_LOCK_VIOLATION);
   }
+  EXPECT_WIN32_ERROR_CODE(
+      WriteAt(h3.value->get(), 0, std::string(kFileSize, 'L')).error,
+      ERROR_LOCK_VIOLATION);
+  EXPECT_TRUE(helpers::CheckFileContents(path, initial));
 
+  // Unlocking h1 alone leaves h2's shared lock active; writes stay blocked.
   ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 100));
+  EXPECT_WIN32_ERROR_CODE(WriteAt(h1.value->get(), 0, "STILL_NO").error,
+                          ERROR_LOCK_VIOLATION);
+  EXPECT_TRUE(helpers::CheckFileContents(path, initial));
+
+  // Once h2 also unlocks, writes succeed.
   ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 0, 100));
+  const std::string after = "ALLOWED!";
+  auto wr_ok = WriteAt(h1.value->get(), 0, after);
+  ASSERT_WIN32_OK(wr_ok);
+  EXPECT_EQ(*wr_ok.value, static_cast<DWORD>(after.size()));
+  h1.value->reset();
+  h2.value->reset();
+  h3.value->reset();
+
+  std::string expected = initial;
+  expected.replace(0, after.size(), after);
+  EXPECT_TRUE(helpers::CheckFileContents(path, expected));
 }
 
 // Spec: [MS-FSA] 2.1.5.8 / 2.1.5.9 -- shared byte-range locks stack per handle
@@ -1552,20 +1594,83 @@ TEST_F(LocksOplocksTest, ZeroLengthByteRangeLockSemantics) {
   // or starting at 100 succeed.
   auto rd_before = ReadAt(h2.value->get(), 0, 100);
   ASSERT_WIN32_OK(rd_before);
-  EXPECT_EQ(rd_before.value->size(), 100u);
+  EXPECT_EQ(*rd_before.value, std::string(100, 'Z'));
 
   auto rd_after = ReadAt(h2.value->get(), 100, 50);
   ASSERT_WIN32_OK(rd_after);
-  EXPECT_EQ(rd_after.value->size(), 50u);
+  EXPECT_EQ(*rd_after.value, std::string(50, 'Z'));
 
   EXPECT_WIN32_ERROR_CODE(ReadAt(h2.value->get(), 99, 2).error,
                           ERROR_LOCK_VIOLATION);
   EXPECT_WIN32_ERROR_CODE(ReadAt(h2.value->get(), 0, 200).error,
                           ERROR_LOCK_VIOLATION);
 
+  // Strictly straddling exclusive locks conflict, while boundary-adjacent locks
+  // and a co-located zero-length lock at (100, 0) are permitted.
+  AssertLockConflict(h2.value->get(), 99, 2);
+  AssertLockConflict(h2.value->get(), 0, 200);
+  ASSERT_WIN32_TRUE(
+      LockRange(h2.value->get(), 0, 100,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+  ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 0, 100));
+  ASSERT_WIN32_TRUE(
+      LockRange(h2.value->get(), 100, 50,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+  ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 100, 50));
+  ASSERT_WIN32_TRUE(
+      LockRange(h2.value->get(), 100, 0,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+  ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 100, 0));
+
   EXPECT_WIN32_ERROR(UnlockRange(h1.value->get(), 101, 0), ERROR_NOT_LOCKED);
   ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 100, 0));
   EXPECT_WIN32_ERROR(UnlockRange(h1.value->get(), 100, 0), ERROR_NOT_LOCKED);
+}
+
+// Spec: [MS-FSA] 2.1.4.10 / 2.1.5.4 / 2.1.5.8 -- a zero-length exclusive lock
+// at offset 100 blocks strictly straddling writes with ERROR_LOCK_VIOLATION
+// without altering file bytes, while allowing boundary-adjacent writes.
+TEST_F(LocksOplocksTest, ZeroLengthByteRangeLockBlocksStraddlingWrite) {
+  const std::wstring path = TestPath(L"lock_zero_len_write.dat");
+  std::string expected(256, 'Z');
+  ASSERT_WIN32_OK(core::WriteFileContents(path, expected));
+
+  auto h1 = OpenRw(path);
+  ASSERT_WIN32_OK(h1);
+  auto h2 = OpenRw(path);
+  ASSERT_WIN32_OK(h2);
+
+  ASSERT_WIN32_TRUE(
+      LockRange(h1.value->get(), 100, 0,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+
+  EXPECT_WIN32_ERROR_CODE(WriteAt(h2.value->get(), 99, "XY").error,
+                          ERROR_LOCK_VIOLATION);
+  // Read through the lock-owning handle h1 while the zero-length exclusive lock
+  // at offset 100 stays active (a fresh handle read across 100 returns
+  // ERROR_LOCK_VIOLATION).
+  auto rd_unchanged =
+      ReadAt(h1.value->get(), 0, static_cast<DWORD>(expected.size()));
+  ASSERT_WIN32_OK(rd_unchanged);
+  EXPECT_EQ(*rd_unchanged.value, expected);
+
+  auto wr_before = WriteAt(h2.value->get(), 96, "AAAA");
+  ASSERT_WIN32_OK(wr_before);
+  EXPECT_EQ(*wr_before.value, 4u);
+  auto wr_after = WriteAt(h2.value->get(), 100, "BBBB");
+  ASSERT_WIN32_OK(wr_after);
+  EXPECT_EQ(*wr_after.value, 4u);
+  expected.replace(96, 4, "AAAA");
+  expected.replace(100, 4, "BBBB");
+
+  EXPECT_WIN32_ERROR_CODE(
+      WriteAt(h2.value->get(), 0, std::string(200, 'W')).error,
+      ERROR_LOCK_VIOLATION);
+
+  ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 100, 0));
+  h1.value->reset();
+  h2.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(path, expected));
 }
 
 // Spec: [MS-FSA] 2.1.5.8 / Win32 DuplicateHandle -- re-locking exclusively on
@@ -2232,39 +2337,37 @@ TEST_F(LocksOplocksTest, OplockRhBrokenByDeleteFile) {
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 / 2.1.5.15.3 / 2.1.4.12 -- even when H1 holds an
-// RH oplock with FILE_SHARE_DELETE (so H2's DELETE open succeeds without
-// breaking the oplock on create), IRP_MJ_SET_INFORMATION(FileRenameInformation)
-// and IRP_MJ_SET_INFORMATION(FileDispositionInformation) must break H1's
+// Spec: [MS-FSA] 2.1.5.15.12 / 2.1.4.12 -- even when H1 holds an RH oplock with
+// FILE_SHARE_DELETE (so H2's DELETE open succeeds without breaking the oplock
+// on create), IRP_MJ_SET_INFORMATION(FileRenameInformation) must break H1's
 // handle-caching oplock and wait for acknowledgment before completing.
-TEST_F(LocksOplocksTest, OplockRhBrokenByRenameAndDeleteWithShareDelete) {
+TEST_F(LocksOplocksTest, OplockRhBrokenByRenameWithShareDelete) {
   REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const std::wstring src = TestPath(L"oplock_rh_share_del_ren_src.dat");
+  const std::wstring dst = TestPath(L"oplock_rh_share_del_ren_dst.dat");
+  const std::wstring nt_dst = TestNtPath(L"oplock_rh_share_del_ren_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "rh_share_del_rename"));
 
-  // Sub-case 1: FileRenameInformation breaks RH when H1 has FILE_SHARE_DELETE.
-  {
-    SCOPED_TRACE("FileRenameInformation");
-    const std::wstring src = TestPath(L"oplock_rh_share_del_ren_src.dat");
-    const std::wstring dst = TestPath(L"oplock_rh_share_del_ren_dst.dat");
-    const std::wstring nt_dst = TestNtPath(L"oplock_rh_share_del_ren_dst.dat");
-    ASSERT_WIN32_OK(core::WriteFileContents(src, "rh_share_del_rename"));
+  ASSERT_NO_FATAL_FAILURE(VerifyRhBreakOnSetInfo(src, timeout_ms, &nt_dst));
+  EXPECT_TRUE(helpers::CheckFileNotFound(src));
+  EXPECT_TRUE(helpers::CheckFileContents(dst, "rh_share_del_rename"));
+}
 
-    ASSERT_NO_FATAL_FAILURE(VerifyRhBreakOnSetInfo(src, timeout_ms, &nt_dst));
-    EXPECT_TRUE(helpers::CheckFileNotFound(src));
-    EXPECT_TRUE(helpers::CheckFileContents(dst, "rh_share_del_rename"));
-  }
+// Spec: [MS-FSA] 2.1.5.15.3 / 2.1.4.12 -- even when H1 holds an RH oplock with
+// FILE_SHARE_DELETE, IRP_MJ_SET_INFORMATION(FileDispositionInformation) must
+// break H1's handle-caching oplock and wait for acknowledgment before
+// completing.
+TEST_F(LocksOplocksTest, OplockRhBrokenByDeleteDispositionWithShareDelete) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
-  // Sub-case 2: FileDispositionInformation(TRUE) breaks RH when H1 has
-  // FILE_SHARE_DELETE.
-  {
-    SCOPED_TRACE("FileDispositionInformation");
-    const std::wstring path = TestPath(L"oplock_rh_share_del_disp.dat");
-    ASSERT_WIN32_OK(core::WriteFileContents(path, "rh_share_del_delete"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const std::wstring path = TestPath(L"oplock_rh_share_del_disp.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "rh_share_del_delete"));
 
-    ASSERT_NO_FATAL_FAILURE(VerifyRhBreakOnSetInfo(path, timeout_ms, nullptr));
-    EXPECT_TRUE(helpers::CheckFileNotFound(path));
-  }
+  ASSERT_NO_FATAL_FAILURE(VerifyRhBreakOnSetInfo(path, timeout_ms, nullptr));
+  EXPECT_TRUE(helpers::CheckFileNotFound(path));
 }
 
 // Spec: [MS-FSA] 2.1.5.8 / 2.1.4.12 -- a byte-range lock starting at offset
@@ -2684,80 +2787,135 @@ namespace {
 
 }  // namespace
 
-// Spec: Win32 CancelSynchronousIo; [MS-FSA] 2.1.5.1 (blocking oplock break wait
-// during Server Requests an Open of a File). Cancelling a synchronous open
-// blocked awaiting an oplock grant or break acknowledgment unblocks the caller
-// promptly with ERROR_OPERATION_ABORTED / STATUS_CANCELLED without releasing
-// the holder's handle.
-TEST_F(LocksOplocksTest, CancelSynchronousIoAbortsOplockBreakWaitCreate) {
+// Spec: Win32 CancelSynchronousIo; [MS-FSA] 2.1.5.1 / 2.1.5.18 -- cancelling a
+// conflicting synchronous CreateFileW waiting on an RWH oplock break unblocks
+// the caller promptly with ERROR_OPERATION_ABORTED while reporting the expected
+// break output buffer and keeping the holder's handle usable for I/O.
+TEST_F(LocksOplocksTest, CancelSynchronousIoAbortsRwhBreakWaitCreate) {
   REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
-  const std::wstring path = TestPath(L"oplock_cancel_sync_create.dat");
-  const std::wstring nt_path = TestNtPath(L"oplock_cancel_sync_create.dat");
+  const std::wstring path = TestPath(L"oplock_cancel_sync_rwh.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "cancel_sync_payload"));
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
 
-  // Subcase 1: Conflicting Win32 CreateFileW waiting on an RWH oplock break.
-  {
-    OplockHarness harness;
-    ASSERT_TRUE(harness.Init());
-    ASSERT_TRUE(harness.Open(path, GENERIC_READ | GENERIC_WRITE));
-    ASSERT_TRUE(harness.RequestModern(kOplockRwh));
-    ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ | GENERIC_WRITE));
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ | GENERIC_WRITE));
+  ASSERT_TRUE(harness.RequestModern(kOplockRwh));
+  ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ | GENERIC_WRITE));
 
-    ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-    EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-              0u);
-    EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 0),
-              kWaitTimeout);
+  DWORD bytes_ret = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
+  EXPECT_EQ(bytes_ret,
+            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
+  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRwh);
+  EXPECT_EQ(harness.out_buf.NewOplockLevel, kOplockRh);
+  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
+            0u);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 0), kWaitTimeout);
 
-    ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
-                                        harness.WorkerDoneEvent(), timeout_ms));
-    ASSERT_TRUE(harness.worker.Join(timeout_ms))
-        << core::FormatWin32Error(harness.worker.LastError());
-    EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
-    EXPECT_EQ(harness.worker_ctx->err.load(std::memory_order_acquire),
-              static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+  ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
+                                      harness.WorkerDoneEvent(), timeout_ms));
+  ASSERT_TRUE(harness.worker.Join(timeout_ms))
+      << core::FormatWin32Error(harness.worker.LastError());
+  EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
+  EXPECT_EQ(harness.worker_ctx->err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_OPERATION_ABORTED));
 
-    ASSERT_TRUE(harness.SendModernAck(0));
-    harness.CloseHandle();
-  }
+  ASSERT_TRUE(harness.SendModernAck(0));
 
-  // Subcase 2: Conflicting synchronous NtCreateFile waiting on an
-  // unacknowledged FILE_OPEN_REQUIRING_OPLOCK handle.
-  {
-    OplockHarness harness;
-    ASSERT_TRUE(harness.Init());
-    auto h1 = core::NtCreateFilePath(
-        nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
-        nt::kFileNonDirectoryFile | nt::kFileOpenRequiringOplock);
-    ASSERT_NT_SUCCESS(h1.status);
-    ASSERT_TRUE(h1.value.has_value());
-    harness.handle = std::move(*h1.value);
+  // Verify the holder's overlapped handle stays usable after cancellation.
+  ::SetLastError(ERROR_SUCCESS);
+  core::UniqueHandle io_ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  const DWORD ev_err = ::GetLastError();
+  ASSERT_TRUE(io_ev.valid()) << core::FormatWin32Error(ev_err);
+  const std::string updated = "holder_still_usable";
+  OVERLAPPED wov{};
+  wov.hEvent = io_ev.get();
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL wok =
+      ::WriteFile(harness.handle.get(), updated.data(),
+                  static_cast<DWORD>(updated.size()), nullptr, &wov);
+  auto wres = helpers::CompleteOverlappedIo(harness.handle.get(), &wov,
+                                            io_ev.get(), wok, timeout_ms);
+  ASSERT_WIN32_OK(wres);
+  EXPECT_EQ(*wres.value, static_cast<DWORD>(updated.size()));
 
-    ASSERT_TRUE(harness.NewWorkerContext());
-    harness.worker_ctx->action = OplockWorkerContext::Action::kNtCreate;
-    harness.worker_ctx->path = nt_path;
-    harness.worker_ctx->desired_access =
-        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
-    harness.worker_ctx->share_mode = 0;
-    harness.worker_ctx->creation_disposition = nt::kFileOpen;
-    harness.worker_ctx->nt_create_options =
-        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
-    ASSERT_TRUE(harness.StartWorker());
+  ASSERT_WIN32_TRUE(::ResetEvent(io_ev.get()));
+  std::string rd_buf(updated.size(), '\0');
+  OVERLAPPED rov{};
+  rov.hEvent = io_ev.get();
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL rok = ::ReadFile(harness.handle.get(), rd_buf.data(),
+                              static_cast<DWORD>(rd_buf.size()), nullptr, &rov);
+  auto rres = helpers::CompleteOverlappedIo(harness.handle.get(), &rov,
+                                            io_ev.get(), rok, timeout_ms);
+  ASSERT_WIN32_OK(rres);
+  EXPECT_EQ(*rres.value, static_cast<DWORD>(updated.size()));
+  EXPECT_EQ(rd_buf, updated);
 
-    ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
-                                        harness.WorkerDoneEvent(), timeout_ms));
-    ASSERT_TRUE(harness.worker.Join(timeout_ms))
-        << core::FormatWin32Error(harness.worker.LastError());
-    EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
-    EXPECT_NT_STATUS(
-        harness.worker_ctx->nt_status.load(std::memory_order_acquire),
-        STATUS_CANCELLED);
-    harness.CloseHandle();
-  }
+  harness.CloseHandle();
+  auto verify_open = OpenRw(path);
+  ASSERT_WIN32_OK(verify_open);
+}
 
+// Spec: Win32 CancelSynchronousIo; [MS-FSA] 2.1.5.1 / 2.1.5.18 -- cancelling a
+// conflicting synchronous NtCreateFile waiting on an unacknowledged
+// FILE_OPEN_REQUIRING_OPLOCK handle unblocks with STATUS_CANCELLED while
+// preserving the holder's atomic oplock reservation.
+TEST_F(LocksOplocksTest,
+       CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_cancel_sync_atomic.dat");
+  const std::wstring nt_path = TestNtPath(L"oplock_cancel_sync_atomic.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "cancel_sync_payload"));
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  auto h1 = core::NtCreateFilePath(
+      nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileOpenRequiringOplock);
+  ASSERT_NT_SUCCESS(h1.status);
+  ASSERT_TRUE(h1.value.has_value());
+  harness.handle = std::move(*h1.value);
+
+  ASSERT_TRUE(harness.NewWorkerContext());
+  harness.worker_ctx->action = OplockWorkerContext::Action::kNtCreate;
+  harness.worker_ctx->path = nt_path;
+  harness.worker_ctx->desired_access =
+      FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
+  harness.worker_ctx->share_mode = 0;
+  harness.worker_ctx->creation_disposition = nt::kFileOpen;
+  harness.worker_ctx->nt_create_options =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  ASSERT_TRUE(harness.StartWorker());
+
+  ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
+                                      harness.WorkerDoneEvent(), timeout_ms));
+  ASSERT_TRUE(harness.worker.Join(timeout_ms))
+      << core::FormatWin32Error(harness.worker.LastError());
+  EXPECT_FALSE(harness.worker_ctx->succeeded.load(std::memory_order_acquire));
+  EXPECT_NT_STATUS(
+      harness.worker_ctx->nt_status.load(std::memory_order_acquire),
+      STATUS_CANCELLED);
+
+  // Verify the holder still retains its atomic FILE_OPEN_REQUIRING_OPLOCK
+  // reservation and can still claim RH via FSCTL_REQUEST_OPLOCK.
+  NTSTATUS probe_status = STATUS_UNSUCCESSFUL;
+  bool probe_valid = false;
+  ASSERT_TRUE(harness.RunNtCreateWorker(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+      /*share=*/0, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileOpenRequiringOplock, timeout_ms,
+      &probe_status, &probe_valid));
+  EXPECT_FALSE(probe_valid);
+  EXPECT_NT_STATUS(probe_status, nt::kStatusCannotBreakOplock);
+  ASSERT_TRUE(harness.RequestModern(kOplockRh));
+
+  harness.CloseHandle();
   auto verify_open = OpenRw(path);
   ASSERT_WIN32_OK(verify_open);
 }

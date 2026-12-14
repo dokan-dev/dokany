@@ -1290,9 +1290,11 @@ TEST_F(CreateOpenTest, CreateNewOnDeletePendingFileReturnsDeletePending) {
 }
 
 // Spec: [MS-FSA] 2.1.5.1 -- a path with a trailing backslash can only name a
-// directory: opening an existing file, or creating a new non-directory file,
-// through such a name fails and creates nothing, while an existing directory
-// opens normally.
+// directory: opening an existing file (with or without FILE_NON_DIRECTORY_FILE,
+// including double trailing backslashes), or creating a new non-directory file,
+// through such a name fails and creates nothing (opening an existing directory
+// with a trailing backslash is tested separately in
+// TrailingBackslashOnDirectorySucceeds).
 //
 // Windows Server 2022 (build 20348) returns STATUS_OBJECT_NAME_INVALID (Win32
 // ERROR_INVALID_NAME), while Windows 11 24H2 / Server 2025 (build 26100+)
@@ -1329,6 +1331,24 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   }
   EXPECT_TRUE(helpers::CheckFileContents(file, "slash_payload"));
 
+  auto nt_open_any = core::NtCreateFilePath(
+      nt_file_slash, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen, nt::kFileSynchronousIoNonalert);
+  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_open_any.status))
+      << "NtCreateFile(FILE_OPEN, without FILE_NON_DIRECTORY_FILE)";
+  if (nt_open_any) {
+    nt_open_any.value->reset();
+  }
+
+  auto nt_open_double = core::NtCreateFilePath(
+      nt_file_slash + L"\\", FILE_READ_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen, kSyncFile);
+  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_open_double.status))
+      << "NtCreateFile(FILE_OPEN, double trailing backslash)";
+  if (nt_open_double) {
+    nt_open_double.value->reset();
+  }
+
   // New file: nothing may be created under either spelling.
   const std::wstring absent = TestPath(L"trailing_slash_new.dat");
   const std::wstring nt_absent_slash =
@@ -1342,18 +1362,39 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
     nt_create.value->reset();
   }
   EXPECT_TRUE(helpers::CheckFileNotFound(absent));
+}
 
-  // Positive control: a directory is reachable through a trailing backslash.
+// Spec: [MS-FSA] 2.1.5.1.2 -- an existing non-root directory opens cleanly with
+// a trailing backslash via NtCreateFile (with or without FILE_DIRECTORY_FILE)
+// and CreateFileW(FILE_FLAG_BACKUP_SEMANTICS).
+TEST_F(CreateOpenTest, TrailingBackslashOnDirectorySucceeds) {
   const std::wstring dir = TestPath(L"trailing_slash_dir");
+  const std::wstring nt_dir_slash = TestNtPath(L"trailing_slash_dir") + L"\\";
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
   auto nt_dir = core::NtCreateFilePath(
-      TestNtPath(L"trailing_slash_dir") + L"\\",
-      FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
-      nt::kFileOpen, nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+      nt_dir_slash, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen,
+      nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
   EXPECT_NT_STATUS(nt_dir.status, STATUS_SUCCESS);
+  EXPECT_EQ(nt_dir.information, nt::kFileOpened);
   if (nt_dir) {
     nt_dir.value->reset();
   }
+
+  auto nt_any = core::NtCreateFilePath(
+      nt_dir_slash, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileOpen, nt::kFileSynchronousIoNonalert);
+  EXPECT_NT_STATUS(nt_any.status, STATUS_SUCCESS);
+  EXPECT_EQ(nt_any.information, nt::kFileOpened);
+  if (nt_any) {
+    nt_any.value->reset();
+  }
+
+  auto win_dir =
+      core::CreateWin32File(dir + L"\\", FILE_LIST_DIRECTORY, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  EXPECT_WIN32_OK(win_dir);
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 -- truncating create dispositions (CREATE_ALWAYS,

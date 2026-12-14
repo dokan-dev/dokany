@@ -863,14 +863,12 @@ TEST_F(DataIoTest, ExtendMappedFileSucceedsWithActiveSection) {
   EXPECT_TRUE(helpers::CheckFileContents(path, expected));
 }
 
-// Spec: [MS-FSA] 2.1.5.1.2 / Win32 CreateFileMappingW(SEC_IMAGE) -- while an
-// executable is mapped as an image section, opening it with GENERIC_WRITE
-// fails ERROR_SHARING_VIOLATION and GENERIC_READ opens still succeed; write
-// opens succeed again once the image section is gone.
-// (Truncating under a data section is covered by
-// TruncateMappedFileFailsUserMappedFile.)
-TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
-  const std::wstring img_path = TestPath(L"sec_image_write_reject.exe");
+namespace {
+
+void MapExecutableImageView(const std::wstring &img_path,
+                            core::UniqueHandle *file_out,
+                            core::UniqueHandle *map_out,
+                            core::UniqueViewOfFile *view_out) {
   auto copy_res = CopyCurrentExecutableTo(img_path);
   ASSERT_WIN32_OK(copy_res);
 
@@ -879,7 +877,6 @@ TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
                                      FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h_img);
 
-  // Declare mapping before view so RAII unmaps view before closing section.
   ::SetLastError(ERROR_SUCCESS);
   core::UniqueHandle img_map(::CreateFileMappingW(
       h_img.value->get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
@@ -892,17 +889,36 @@ TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
   const DWORD view_err = ::GetLastError();
   ASSERT_TRUE(img_view) << core::FormatWin32Error(view_err);
 
-  // Close the file handle so only the active SEC_IMAGE mapping pins the file.
-  h_img.value->reset();
+  *map_out = std::move(img_map);
+  *view_out = std::move(img_view);
+  if (file_out != nullptr) {
+    *file_out = std::move(*h_img.value);
+  }
+}
 
-  auto h_write = core::CreateWin32File(img_path, GENERIC_WRITE, core::kShareAll,
+void ExpectImageWriteOpenDenied(const std::wstring &img_path, DWORD access,
+                                const char *label) {
+  auto h_write = core::CreateWin32File(img_path, access, core::kShareAll,
                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(h_write);
-  EXPECT_WIN32_ERROR_CODE(h_write.error, ERROR_SHARING_VIOLATION);
+  EXPECT_FALSE(h_write) << label;
+  EXPECT_WIN32_ERROR_CODE(h_write.error, ERROR_SHARING_VIOLATION) << label;
   if (h_write) {
-    // Do not keep an unexpected write handle open across the checks below.
     h_write.value->reset();
   }
+}
+
+}  // namespace
+
+// Spec: [MS-FSA] 2.1.5.1.2 / Win32 CreateFileMappingW(SEC_IMAGE) -- mapping an
+// executable with SEC_IMAGE permits concurrent GENERIC_READ opens while mapped
+// and permits GENERIC_WRITE once the view and section handle are closed.
+TEST_F(DataIoTest, ImageMappedFileAllowsReadOpenAndWriteAfterUnmap) {
+  const std::wstring img_path = TestPath(L"sec_image_read_allow.exe");
+  // Declare mapping before view so RAII unmaps view before closing section.
+  core::UniqueHandle img_map;
+  core::UniqueViewOfFile img_view;
+  ASSERT_NO_FATAL_FAILURE(MapExecutableImageView(img_path, /*file_out=*/nullptr,
+                                                 &img_map, &img_view));
 
   {
     auto h_read = core::CreateWin32File(img_path, GENERIC_READ, core::kShareAll,
@@ -910,7 +926,6 @@ TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
     ASSERT_WIN32_OK(h_read);
   }
 
-  // Unmap and close section -> write open succeeds once unmapped.
   img_view.reset();
   img_map.reset();
 
@@ -918,6 +933,36 @@ TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
       core::CreateWin32File(img_path, GENERIC_WRITE, core::kShareAll,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   EXPECT_WIN32_OK(h_write_after);
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 / WDK MmFlushImageSection(MmFlushForWrite) -- while
+// an executable is mapped as an image section, opening it with GENERIC_WRITE or
+// FILE_WRITE_DATA fails ERROR_SHARING_VIOLATION both while the backing file
+// handle remains open and after only the active SEC_IMAGE mapping pins it.
+// (Bare FILE_APPEND_DATA without FILE_WRITE_DATA is permitted on NTFS;
+// truncating under a data section is covered by
+// TruncateMappedFileFailsUserMappedFile.)
+TEST_F(DataIoTest, ImageMappedFileRejectsWriteOpen) {
+  const std::wstring img_path = TestPath(L"sec_image_write_reject.exe");
+  // Declare mapping before view so RAII unmaps view before closing section.
+  core::UniqueHandle h_img;
+  core::UniqueHandle img_map;
+  core::UniqueViewOfFile img_view;
+  ASSERT_NO_FATAL_FAILURE(
+      MapExecutableImageView(img_path, &h_img, &img_map, &img_view));
+
+  ExpectImageWriteOpenDenied(img_path, GENERIC_WRITE,
+                             "GENERIC_WRITE with h_img open");
+  ExpectImageWriteOpenDenied(img_path, FILE_WRITE_DATA,
+                             "FILE_WRITE_DATA with h_img open");
+
+  // Close the file handle so only the active SEC_IMAGE mapping pins the file.
+  h_img.reset();
+
+  ExpectImageWriteOpenDenied(img_path, GENERIC_WRITE,
+                             "GENERIC_WRITE with h_img closed");
+  ExpectImageWriteOpenDenied(img_path, FILE_WRITE_DATA,
+                             "FILE_WRITE_DATA with h_img closed");
 }
 
 // Spec: [MS-FSA] 2.1.5.10 / [MS-FSCC] 2.3 -- FSCTL_SET_SPARSE sets and clears
@@ -1198,10 +1243,51 @@ TEST_F(DataIoTest, SetZeroDataOnNonSparseFileZeroesWithoutSettingSparse) {
   EXPECT_TRUE(helpers::AllBytesEqual(sv.substr(kZeroEnd), 'Z'));
 }
 
-// Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 / 2.1.5.8 / 2.1.5.10 / [MS-FSCC] 2.3 --
-// 64-bit offsets >4 GiB work cleanly across SetFilePointerEx, explicit-offset
-// OVERLAPPED I/O, LockFileEx, FSCTL_QUERY_ALLOCATED_RANGES, and
-// FSCTL_SET_ZERO_DATA on sparse files.
+// Spec: [MS-FSA] 2.1.5.8 / Win32 LockFileEx -- byte-range locks work past EOF
+// on non-sparse files and honor full 64-bit offsets without aliasing the 32-bit
+// truncated offset (5 GiB vs. 1 GiB).
+TEST_F(DataIoTest, ByteRangeLock64BitOffsetOver4GiBNoAlias) {
+  const std::wstring path = TestPath(L"lock_over_4gib.dat");
+  constexpr uint64_t kFiveGiB = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+  constexpr DWORD kLockLen = 4096u;
+
+  auto h1 =
+      core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h1);
+  auto h2 =
+      core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h2);
+
+  OVERLAPPED lock_ov = MakeOffsetOverlapped(kFiveGiB);
+  EXPECT_EQ(lock_ov.OffsetHigh, 1u);
+  ASSERT_WIN32_TRUE(::LockFileEx(
+      h1.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+      /*dwReserved=*/0, kLockLen, 0, &lock_ov));
+
+  OVERLAPPED conflict_ov = MakeOffsetOverlapped(kFiveGiB);
+  EXPECT_WIN32_ERROR(
+      ::LockFileEx(h2.value->get(),
+                   LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                   /*dwReserved=*/0, kLockLen, 0, &conflict_ov),
+      ERROR_LOCK_VIOLATION);
+
+  OVERLAPPED low32_ov = MakeOffsetOverlapped(kFiveGiB & 0xFFFFFFFFULL);
+  ASSERT_WIN32_TRUE(::LockFileEx(
+      h2.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+      /*dwReserved=*/0, kLockLen, 0, &low32_ov));
+  ASSERT_WIN32_TRUE(::UnlockFileEx(h2.value->get(), /*dwReserved=*/0, kLockLen,
+                                   0, &low32_ov));
+
+  ASSERT_WIN32_TRUE(
+      ::UnlockFileEx(h1.value->get(), /*dwReserved=*/0, kLockLen, 0, &lock_ov));
+}
+
+// Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 / 2.1.5.10 / [MS-FSCC] 2.3 -- 64-bit offsets
+// >4 GiB work cleanly across SetFilePointerEx, explicit-offset OVERLAPPED read
+// and write I/O, FSCTL_QUERY_ALLOCATED_RANGES, and FSCTL_SET_ZERO_DATA on
+// sparse files.
 TEST_F(DataIoTest, SparseFile64BitOffsetsOver4GiB) {
   REQUIRE_FS_CAPABILITY(FsCapability::kSparseFiles);
 
@@ -1244,10 +1330,10 @@ TEST_F(DataIoTest, SparseFile64BitOffsetsOver4GiB) {
   EXPECT_EQ(bytes_read, kPatternLen);
   EXPECT_EQ(sync_buf, pattern);
 
-  // Read back via explicit 64-bit OVERLAPPED (OffsetHigh != 0).
+  // Read and write back via explicit 64-bit OVERLAPPED (OffsetHigh != 0).
   {
     auto h_ov = core::CreateWin32File(
-        path, GENERIC_READ, core::kShareAll, OPEN_EXISTING,
+        path, GENERIC_READ | GENERIC_WRITE, core::kShareAll, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED);
     ASSERT_WIN32_OK(h_ov);
 
@@ -1268,39 +1354,31 @@ TEST_F(DataIoTest, SparseFile64BitOffsetsOver4GiB) {
     ASSERT_WIN32_OK(ov_res);
     EXPECT_EQ(*ov_res.value, kPatternLen);
     EXPECT_EQ(ov_buf, pattern);
-  }
 
-  // Byte-range lock at 5 GiB must conflict at 5 GiB without colliding with
-  // the 32-bit truncated alias (1 GiB).
-  {
-    auto h2 = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
-                                    core::kShareAll, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(h2);
+    std::vector<uint8_t> pattern2(kPatternLen);
+    for (size_t i = 0; i < kPatternLen; ++i) {
+      pattern2[i] = static_cast<uint8_t>(pattern[i] ^ 0x5Au);
+    }
+    ASSERT_WIN32_TRUE(::ResetEvent(ev.get()));
+    OVERLAPPED wov =
+        MakeOffsetOverlapped(static_cast<uint64_t>(kFiveGiB), ev.get());
+    EXPECT_EQ(wov.OffsetHigh, 1u);
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL wok = ::WriteFile(h_ov.value->get(), pattern2.data(),
+                                 kPatternLen, nullptr, &wov);
+    auto wov_res =
+        helpers::CompleteOverlappedIo(h_ov.value->get(), &wov, ev.get(), wok,
+                                      Config().timing.async_timeout_ms);
+    ASSERT_WIN32_OK(wov_res);
+    EXPECT_EQ(*wov_res.value, kPatternLen);
 
-    OVERLAPPED lock_ov = MakeOffsetOverlapped(static_cast<uint64_t>(kFiveGiB));
-    ASSERT_WIN32_TRUE(::LockFileEx(
-        h.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-        /*dwReserved=*/0, kPatternLen, 0, &lock_ov));
-
-    OVERLAPPED conflict_ov =
-        MakeOffsetOverlapped(static_cast<uint64_t>(kFiveGiB));
-    EXPECT_WIN32_ERROR(
-        ::LockFileEx(h2.value->get(),
-                     LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                     /*dwReserved=*/0, kPatternLen, 0, &conflict_ov),
-        ERROR_LOCK_VIOLATION);
-
-    OVERLAPPED low32_ov =
-        MakeOffsetOverlapped(static_cast<uint64_t>(kFiveGiB) & 0xFFFFFFFFULL);
-    ASSERT_WIN32_TRUE(::LockFileEx(
-        h2.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-        /*dwReserved=*/0, kPatternLen, 0, &low32_ov));
-    ASSERT_WIN32_TRUE(::UnlockFileEx(h2.value->get(), /*dwReserved=*/0,
-                                     kPatternLen, 0, &low32_ov));
-
-    ASSERT_WIN32_TRUE(::UnlockFileEx(h.value->get(), /*dwReserved=*/0,
-                                     kPatternLen, 0, &lock_ov));
+    std::vector<uint8_t> verify_buf(kPatternLen, 0);
+    ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), kFiveGiB));
+    DWORD verify_read = 0;
+    ASSERT_WIN32_TRUE(::ReadFile(h.value->get(), verify_buf.data(), kPatternLen,
+                                 &verify_read, nullptr));
+    EXPECT_EQ(verify_read, kPatternLen);
+    EXPECT_EQ(verify_buf, pattern2);
   }
 
   // Allocated range query must cover [5 GiB, 5 GiB + 4096) and leave [0, 5 GiB)

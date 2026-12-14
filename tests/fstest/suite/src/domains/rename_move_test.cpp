@@ -955,7 +955,37 @@ TEST_F(RenameMoveTest, FileRenameInfoExPosixReplaceOpenTarget) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.43 (Win10 1809+) --
-// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE replaces a READONLY target directly.
+// FileRenameInformationEx with FILE_RENAME_REPLACE_IF_EXISTS alone rejects a
+// READONLY target with STATUS_ACCESS_DENIED and leaves both files intact.
+TEST_F(RenameMoveTest, FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  const std::wstring src = TestPath(L"no_ign_ro_src.dat");
+  const std::wstring dst = TestPath(L"no_ign_ro_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "keep_source_bytes"));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(dst, "readonly_old", FILE_ATTRIBUTE_READONLY));
+
+  auto h_src = core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_src);
+
+  auto fail_ren = core::SetRenameInfoEx(
+      h_src.value->get(), TestNtPath(L"no_ign_ro_dst.dat"), nullptr,
+      nt::kFileRenameReplaceIfExists);
+  EXPECT_NT_STATUS(fail_ren.status, STATUS_ACCESS_DENIED);
+  h_src.value->reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(src, "keep_source_bytes"));
+  EXPECT_TRUE(helpers::CheckFileContents(dst, "readonly_old"));
+  auto dst_attrs = core::QueryWin32Attributes(dst);
+  ASSERT_WIN32_OK(dst_attrs);
+  EXPECT_NE(*dst_attrs.value & FILE_ATTRIBUTE_READONLY, 0u);
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.43 (Win10 1809+) --
+// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE replaces a READONLY target directly,
+// transferring the source FileIndex and not inheriting FILE_ATTRIBUTE_READONLY.
 TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyTarget) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
@@ -964,18 +994,13 @@ TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyTarget) {
   ASSERT_WIN32_OK(core::WriteFileContents(src, "overwrite_ro_bytes"));
   ASSERT_WIN32_OK(
       core::WriteFileContents(dst, "readonly_old", FILE_ATTRIBUTE_READONLY));
+  auto src_idx = core::QueryPathFileIndex(src);
+  ASSERT_WIN32_OK(src_idx);
 
   auto h_src = core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h_src);
 
-  // Without IGNORE_READONLY_ATTRIBUTE, replacing READONLY target fails.
-  auto fail_ren =
-      core::SetRenameInfoEx(h_src.value->get(), TestNtPath(L"ign_ro_dst.dat"),
-                            nullptr, nt::kFileRenameReplaceIfExists);
-  EXPECT_NT_STATUS(fail_ren.status, STATUS_ACCESS_DENIED);
-
-  // With IGNORE_READONLY_ATTRIBUTE, replacing succeeds without stripping RO.
   auto ok_ren = core::SetRenameInfoEx(
       h_src.value->get(), TestNtPath(L"ign_ro_dst.dat"), nullptr,
       nt::kFileRenameReplaceIfExists | nt::kFileRenameIgnoreReadonlyAttribute);
@@ -984,6 +1009,12 @@ TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyTarget) {
 
   EXPECT_TRUE(helpers::CheckFileNotFound(src));
   EXPECT_TRUE(helpers::CheckFileContents(dst, "overwrite_ro_bytes"));
+  auto dst_idx = core::QueryPathFileIndex(dst);
+  ASSERT_WIN32_OK(dst_idx);
+  EXPECT_EQ(*dst_idx.value, *src_idx.value);
+  auto dst_attrs = core::QueryWin32Attributes(dst);
+  ASSERT_WIN32_OK(dst_attrs);
+  EXPECT_EQ(*dst_attrs.value & FILE_ATTRIBUTE_READONLY, 0u);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 -- moving a non-empty directory subtree across
@@ -1183,22 +1214,16 @@ TEST_F(RenameMoveTest, RenamePreservesFileCreationAndLastWriteTimes) {
   EXPECT_EQ(post_file.value->creation_time.QuadPart, layout.backdate);
 }
 
-// Spec: Win32 MoveFileExW / [MS-FSA] 2.1.5.15.12 -- replacing a data-mapped
-// target with no open file handles succeeds while the view keeps old bytes.
-TEST_F(RenameMoveTest, RenameOverDataMappedTargetPreservesMappedView) {
-  const std::wstring src = TestPath(L"map_ren_src.dat");
-  const std::wstring target = TestPath(L"map_ren_target.dat");
-  const std::string src_bytes = "replacement_content";
-  const std::string tgt_bytes = "mapped_target_content";
-  ASSERT_WIN32_OK(core::WriteFileContents(src, src_bytes));
-  ASSERT_WIN32_OK(core::WriteFileContents(target, tgt_bytes));
+namespace {
 
+void MapWritableAndCloseHandle(const std::wstring &target,
+                               core::UniqueHandle *map_out,
+                               core::UniqueViewOfFile *view_out) {
   auto h_target = core::CreateWin32File(target, GENERIC_READ | GENERIC_WRITE,
                                         core::kShareAll, OPEN_EXISTING,
                                         FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h_target);
 
-  // Declare h_map before view so RAII unmaps view before closing h_map.
   ::SetLastError(ERROR_SUCCESS);
   core::UniqueHandle h_map(::CreateFileMappingW(h_target.value->get(), nullptr,
                                                 PAGE_READWRITE, 0, 0, nullptr));
@@ -1213,22 +1238,62 @@ TEST_F(RenameMoveTest, RenameOverDataMappedTargetPreservesMappedView) {
 
   // Close file handle so only the active data-mapped view pins the old target.
   h_target.value->reset();
+  *map_out = std::move(h_map);
+  *view_out = std::move(view);
+}
 
-  // On NTFS, MoveFileExW(REPLACE_EXISTING) replaces a data-mapped target when
-  // no open file handles remain: target gets the replacement bytes while the
-  // existing mapped view continues to observe the original content.
+}  // namespace
+
+// Spec: Win32 MoveFileExW / [MS-FSA] 2.1.5.15.12 -- replacing a data-mapped
+// target with no open file handles succeeds and transfers the source FileIndex
+// and bytes to target (displaced-view read isolation is tested separately in
+// RenameOverDataMappedTargetPreservesMappedView).
+TEST_F(RenameMoveTest, RenameOverDataMappedTargetSucceeds) {
+  const std::wstring src = TestPath(L"map_ren_ok_src.dat");
+  const std::wstring target = TestPath(L"map_ren_ok_target.dat");
+  const std::string src_bytes = "replacement_content";
+  const std::string tgt_bytes = "mapped_target_content";
+  ASSERT_WIN32_OK(core::WriteFileContents(src, src_bytes));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, tgt_bytes));
+  auto src_idx = core::QueryPathFileIndex(src);
+  ASSERT_WIN32_OK(src_idx);
+
+  // Declare h_map before view so RAII unmaps view before closing h_map.
+  core::UniqueHandle h_map;
+  core::UniqueViewOfFile view;
+  ASSERT_NO_FATAL_FAILURE(MapWritableAndCloseHandle(target, &h_map, &view));
+
   ASSERT_WIN32_TRUE(
       ::MoveFileExW(src.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING));
 
   EXPECT_TRUE(helpers::CheckFileNotFound(src));
   EXPECT_TRUE(helpers::CheckFileContents(target, src_bytes));
+  auto dst_idx = core::QueryPathFileIndex(target);
+  ASSERT_WIN32_OK(dst_idx);
+  EXPECT_EQ(*dst_idx.value, *src_idx.value);
+}
+
+// Spec: Win32 MoveFileExW / [MS-FSA] 2.1.5.15.12 -- replacing a data-mapped
+// target with no open file handles keeps the displaced view reading old bytes.
+TEST_F(RenameMoveTest, RenameOverDataMappedTargetPreservesMappedView) {
+  const std::wstring src = TestPath(L"map_ren_src.dat");
+  const std::wstring target = TestPath(L"map_ren_target.dat");
+  const std::string src_bytes = "replacement_content";
+  const std::string tgt_bytes = "mapped_target_content";
+  ASSERT_WIN32_OK(core::WriteFileContents(src, src_bytes));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, tgt_bytes));
+
+  // Declare h_map before view so RAII unmaps view before closing h_map.
+  core::UniqueHandle h_map;
+  core::UniqueViewOfFile view;
+  ASSERT_NO_FATAL_FAILURE(MapWritableAndCloseHandle(target, &h_map, &view));
+
+  ASSERT_WIN32_TRUE(
+      ::MoveFileExW(src.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING));
 
   const std::string mapped_bytes(static_cast<const char *>(view.get()),
                                  tgt_bytes.size());
   EXPECT_EQ(mapped_bytes, tgt_bytes);
-
-  view.reset();
-  h_map.reset();
 }
 
 // Spec: Win32 ReplaceFileW -- atomically swaps replacement over target, writes

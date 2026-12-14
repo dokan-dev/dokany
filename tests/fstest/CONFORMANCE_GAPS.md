@@ -158,9 +158,10 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 <!-- markdownlint-disable MD013 -->
 
 - `CreateOpenTest.ReOpenFileUpgradesAccessAfterRename` (`mirror_unc`)
-- `CreateOpenTest.ReadOnlyDirectoryAllowsChildCreateModifyDelete` (`mirror_unc`)
-- `InfoQueriesTest.FileId128BitInformation` (`mirror_unc`)
-- `InfoQueriesTest.FileIndexStabilityAndUniqueness` (`mirror_unc`)
+- `CreateOpenTest.ReadOnlyDirectoryAllowsChildRename` (`mirror_unc`)
+- `InfoQueriesTest.FileId128BitStableAcrossRename` (`mirror_unc`)
+- `InfoQueriesTest.FileIndexStableAcrossRename` (`mirror_unc`)
+- `InfoQueriesTest.GetFinalPathNameByHandleWVolumeNameNone` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
   (`mirror_unc`)
@@ -169,7 +170,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers`
   (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesDirNameRenamed` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeName` (`mirror_unc`)
+- `InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeRename` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName` (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
   (`mirror_unc`)
@@ -180,14 +181,15 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
   (`mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryRenamed` (`mirror_unc`)
 - `LocksOplocksTest.OplockRhBrokenByMoveFileEx` (`mirror_unc`)
-- `LocksOplocksTest.OplockRhBrokenByRenameAndDeleteWithShareDelete`
-  (`mirror_unc`)
-- `NamingPathsTest.ExtendedLengthLongPathsOverMaxPath` (`mirror_unc`)
+- `LocksOplocksTest.OplockRhBrokenByRenameWithShareDelete` (`mirror_unc`)
+- `NamingPathsTest.ExtendedLengthLongPathRenameOverMaxPath` (`mirror_unc`)
 - `RenameMoveTest.CaseOnlyRenameFileAndDirectory` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress` (`mirror_unc`)
 - `RenameMoveTest.ConcurrentRenameAndEnumerateStress` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExInvalidFlagsRejected` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
+- `RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails`
+  (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`mirror_unc`)
 - `RenameMoveTest.MoveDirectoryReplaceFailsAndAfterRemoveSucceeds`
   (`mirror_unc`)
@@ -202,6 +204,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.RenameFileOverExistingDirectoryFails` (`mirror_unc`)
 - `RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied` (`mirror_unc`)
 - `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` (`mirror_unc`)
+- `RenameMoveTest.RenameOverDataMappedTargetSucceeds` (`mirror_unc`)
 - `RenameMoveTest.RenamePreservesAlternateDataStreams` (`mirror_unc`)
 - `RenameMoveTest.RenamePreservesFileCreationAndLastWriteTimes` (`mirror_unc`)
 - `RenameMoveTest.RenamePreservesFileIndexAndData` (`mirror_unc`)
@@ -345,6 +348,7 @@ therefore succeeds unless a host minifilter refreshes them via
   (`memfs`, `os_min_build: 17763`, `allow_xpass`; `mirror`)
 - `DeleteTest.DeleteImageMappedFileRejectedDispositionAllowsOpenWhileHandleHeld`
   (`memfs`, `mirror`)
+- `DeleteTest.DeleteImageMappedFileSurvivesRejectedDelete` (`mirror`)
 - `DeleteTest.DeleteMappedFileFailsCannotDelete` (`mirror`)
 - `DeleteTest.DeleteMappedFileRejectedDispositionAllowsOpenWhileHandleHeld`
   (`memfs`, `mirror`)
@@ -409,6 +413,8 @@ both `memfs` and `mirror`.
 - `LocksOplocksTest.ExclusiveLockBlocksOverlappingWriteFromOtherHandle`
   (`memfs`, `mirror`)
 - `LocksOplocksTest.SharedLocksBlockWritesOnAllHandles` (`memfs`, `mirror`)
+- `LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite`
+  (`memfs`, `mirror`)
 - `StreamsTest.StreamByteRangeLockBlocksConflictingWrite` (`memfs`, `mirror`)
 
 ### GAP-08: Mapped-View Coherence and No-Buffering Alignment
@@ -721,8 +727,8 @@ alternate data streams (passing on `mirror_mntmgr` and
 <!-- markdownlint-disable MD013 -->
 
 - `InfoQueriesTest.GetFinalPathNameByHandleWFormats` (`mirror` without `/o`)
-- `InfoQueriesTest.NtQueryFileInternalAndAllInfo` (`memfs`, `mirror`)
-- `InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo`
+- `InfoQueriesTest.NtQueryFileAllInfoAccessModeAlignment` (`memfs`, `mirror`)
+- `InfoQueriesTest.NtQueryFileNormalizedNameInfo`
   (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
 - `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
@@ -1220,8 +1226,8 @@ NTFS on Windows 11 build 26200):
 
 **Covered Tests:**
 
+- `InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles` (`memfs`, `mirror`)
-- `InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
 
 ### GAP-32: Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100
@@ -1249,11 +1255,19 @@ against a synchronous open waiting on an oplock break
 the same guest), while passing on Server 2016 (14393), Server 2019 (17763),
 Server 2022 (20348), and Windows 11 25H2 (26200). Both `dokan_memfs.json` and
 `dokan_mirror.json` (`mirror_base`) mark the test `skip_crash` strictly on build
-`26100` until the kernel hang is fixed (re-verify with `--strict` once fixed).
+`26100` until the kernel hang ([#1496](https://github.com/dokan-dev/dokany/issues/1496))
+is fixed. The test is split into
+`CancelSynchronousIoAbortsRwhBreakWaitCreate` (`FsRtlCheckOplock`) and
+`CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate` (`FsRtlOplockBreakH`);
+both halves keep `skip_crash` on build `26100` until each is individually probed
+on a build-`26100` host (re-verify with `--strict` once fixed).
 
 **Covered Tests:**
 
-- `LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate`
+- `LocksOplocksTest.CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate`
+  (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
+  `skip_crash`)
+- `LocksOplocksTest.CancelSynchronousIoAbortsRwhBreakWaitCreate`
   (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
   `skip_crash`)
 

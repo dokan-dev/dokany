@@ -129,11 +129,15 @@
           "gap": "GAP-21"
         },
         "DeleteTest.DeleteImageMappedFileFailsCannotDelete": {
-          "reason": "dokan3.sys/mirror deletes SEC_IMAGE-mapped file upon unmap despite earlier DeleteFileW/SetDisposition failing STATUS_CANNOT_DELETE",
+          "reason": "dokan3.sys/mirror deletes SEC_IMAGE-mapped file upon unmap despite earlier FileDispositionInformation failing STATUS_CANNOT_DELETE",
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteImageMappedFileRejectedDispositionAllowsOpenWhileHandleHeld": {
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) marks the backing NTFS handle delete-pending before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rollback, so opens fail STATUS_DELETE_PENDING while the handle remains open",
+          "gap": "GAP-05"
+        },
+        "DeleteTest.DeleteImageMappedFileSurvivesRejectedDelete": {
+          "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) marks the backing NTFS handle delete-pending before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rollback, deleting the SEC_IMAGE file on unmap",
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteMappedFileFailsCannotDelete": {
@@ -264,12 +268,12 @@
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
         },
-        "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
-          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
+        "InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul": {
+          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
           "gap": "GAP-31"
         },
-        "InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip": {
-          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c:352-365) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
+        "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
+          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
@@ -292,6 +296,10 @@
           "reason": "mirror.exe does not advertise sparse, reparse, hard link, or EA volume flags",
           "gap": "GAP-28"
         },
+        "InfoQueriesTest.NtQueryFileAllInfoAccessModeAlignment": {
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation, ModeInformation, and AlignmentInformation",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint": {
           "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-22"
@@ -304,11 +312,7 @@
           "reason": "dokan3.sys DokanDispatchQueryVolumeInformation does not handle FileFsSectorSizeInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
         },
-        "InfoQueriesTest.NtQueryFileInternalAndAllInfo": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:256-288) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
-          "gap": "GAP-13"
-        },
-        "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
+        "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller casing instead of canonical on-disk casing",
           "gap": "GAP-13"
         },
@@ -547,8 +551,15 @@
           "allow_xpass": true,
           "gap": "GAP-11"
         },
-        "LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate": {
-          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (skip_crash mirrored from dokan_memfs because memfs_drive hangs the CI guest before mirror targets execute, and the same driver-level hang reproduces without memfs in driver_test; passes on builds 14393, 17763, 20348, and 26200)",
+        "LocksOplocksTest.CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate": {
+          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (#1496; FILE_OPEN_REQUIRING_OPLOCK wait (FsRtlOplockBreakH); skip_crash mirrored from dokan_memfs pending individual build-26100 probing; passes on builds 14393, 17763, 20348, and 26200)",
+          "gap": "GAP-32",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
+        "LocksOplocksTest.CancelSynchronousIoAbortsRwhBreakWaitCreate": {
+          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (#1496; RWH oplock-break wait (FsRtlCheckOplock); skip_crash mirrored from dokan_memfs pending individual build-26100 probing; passes on builds 14393, 17763, 20348, and 26200)",
           "gap": "GAP-32",
           "os_min_build": 26100,
           "os_max_build": 26100,
@@ -585,6 +596,10 @@
         },
         "LocksOplocksTest.SharedLocksBlockWritesOnAllHandles": {
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
+          "gap": "GAP-07"
+        },
+        "LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite": {
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock",
           "gap": "GAP-07"
         },
         "NamingPathsTest.EmbeddedNulInNtFilenameRejected": {
@@ -771,7 +786,7 @@
           "reason": "dokan3.sys PopulateRenameEventInformations does not strip Dcb->UNCName from targetFileObject->FileName, failing MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "CreateOpenTest.ReadOnlyDirectoryAllowsChildCreateModifyDelete": {
+        "CreateOpenTest.ReadOnlyDirectoryAllowsChildRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
@@ -779,15 +794,19 @@
           "reason": "MUP/dokan3.sys network mount accepts unaligned SetFilePointerEx offsets on FILE_FLAG_NO_BUFFERING handles",
           "gap": "GAP-08"
         },
-        "InfoQueriesTest.FileId128BitInformation": {
+        "InfoQueriesTest.FileId128BitStableAcrossRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "InfoQueriesTest.FileIndexStabilityAndUniqueness": {
+        "InfoQueriesTest.FileIndexStableAcrossRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
+        "InfoQueriesTest.GetFinalPathNameByHandleWVolumeNameNone": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller casing instead of canonical on-disk casing (queried on UNC starting build 17763)",
           "gap": "GAP-13",
           "os_min_build": 17763
@@ -816,7 +835,7 @@
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeName": {
+        "InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeRename": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
@@ -848,11 +867,11 @@
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "LocksOplocksTest.OplockRhBrokenByRenameAndDeleteWithShareDelete": {
+        "LocksOplocksTest.OplockRhBrokenByRenameWithShareDelete": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformation with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
-        "NamingPathsTest.ExtendedLengthLongPathsOverMaxPath": {
+        "NamingPathsTest.ExtendedLengthLongPathRenameOverMaxPath": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
@@ -873,6 +892,10 @@
           "gap": "GAP-03"
         },
         "RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
@@ -925,6 +948,10 @@
           "gap": "GAP-03"
         },
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "RenameMoveTest.RenameOverDataMappedTargetSucceeds": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
