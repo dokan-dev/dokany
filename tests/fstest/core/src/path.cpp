@@ -408,17 +408,8 @@ DWORD ProbeRootDirectory(const NormalizedRoot &root) noexcept {
     probe_path.push_back(L'\\');
   }
   ::SetLastError(ERROR_SUCCESS);
-  DWORD attrs = ::GetFileAttributesW(probe_path.c_str());
-  DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? ::GetLastError() : 0;
-  if (attrs == INVALID_FILE_ATTRIBUTES && is_unc_share) {
-    std::wstring fallback = root.win32_root;
-    if (!fallback.empty() && fallback.back() != L'\\') {
-      fallback.push_back(L'\\');
-    }
-    ::SetLastError(ERROR_SUCCESS);
-    attrs = ::GetFileAttributesW(fallback.c_str());
-    err = attrs == INVALID_FILE_ATTRIBUTES ? ::GetLastError() : 0;
-  }
+  const DWORD attrs = ::GetFileAttributesW(probe_path.c_str());
+  const DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? ::GetLastError() : 0;
   if (attrs == INVALID_FILE_ATTRIBUTES) {
     return err != ERROR_SUCCESS ? err : ERROR_PATH_NOT_FOUND;
   }

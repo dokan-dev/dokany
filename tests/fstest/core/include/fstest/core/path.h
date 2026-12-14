@@ -112,8 +112,7 @@ NormalizeRootPath(std::wstring_view raw_path,
 /// \brief Probes that a normalized root is reachable and is a directory.
 ///
 /// Queries `GetFileAttributesW` on `extended_root` (with a trailing `\` for
-/// UNC share roots). For UNC share roots it falls back to `win32_root` with a
-/// trailing `\` when the extended probe fails.
+/// UNC share roots).
 /// \param root Normalized root returned by NormalizeRootPath.
 /// \return `ERROR_SUCCESS` when the root is a reachable directory,
 /// `ERROR_DIRECTORY` when it exists but is not a directory, otherwise the

@@ -154,15 +154,9 @@ std::wstring RootNtPrefixWithSlash(const core::NormalizedRoot &root) {
 
 core::Win32Result<core::UniqueHandle> OpenMountRootHandle(
     const core::NormalizedRoot &root, DWORD access) {
-  auto h = core::CreateWin32File(
-      RootPrefixWithSlash(root, /*use_extended=*/true), access, core::kShareAll,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-  if (!h && root.kind == core::RootKind::kUncShare) {
-    h = core::CreateWin32File(RootPrefixWithSlash(root, /*use_extended=*/false),
-                              access, core::kShareAll, OPEN_EXISTING,
-                              FILE_FLAG_BACKUP_SEMANTICS);
-  }
-  return h;
+  return core::CreateWin32File(RootPrefixWithSlash(root, /*use_extended=*/true),
+                               access, core::kShareAll, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS);
 }
 
 bool IsDirectVolumeRoot(const core::NormalizedRoot &root) noexcept {
