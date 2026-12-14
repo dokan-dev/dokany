@@ -66,6 +66,16 @@ Win32Result<bool> IsCurrentProcessElevated();
 Win32Result<bool> HasPrivilegeInToken(const wchar_t *privilege_name);
 
 /// \brief Duplicates the current process token into an impersonation token
+/// with \p privilege_name explicitly enabled (for `ScopedImpersonation` tests
+/// that need a distinct token holding the privilege without mutating the
+/// process token). Fails if the privilege is absent or cannot be enabled
+/// (including `ERROR_NOT_ALL_ASSIGNED`).
+/// \param privilege_name Win32 privilege name to enable on the duplicate.
+/// \return Impersonation token handle on success, or Win32 error.
+Win32Result<UniqueHandle> CreateTokenWithPrivilege(
+    const wchar_t *privilege_name);
+
+/// \brief Duplicates the current process token into an impersonation token
 /// with \p privilege_name permanently removed (e.g., `SE_CHANGE_NOTIFY_NAME`
 /// for `FILE_TRAVERSE` testing with ScopedImpersonation).
 /// \param privilege_name Win32 privilege name to strip from the duplicate.

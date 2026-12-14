@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-47`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`–`GAP-49`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -97,6 +97,8 @@ under `baselines/`.
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
+| [GAP-48](#gap-48-creator-security-descriptor-assignment-errors-silently-dropped) | Creator Security Descriptor Assignment Errors Silently Dropped | `memfs`, `mirror` | Semantic Bug |
+| [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -499,6 +501,15 @@ and [`LockFileEx`][win32-lockfileex], acquiring a byte-range lock starting
 within the file's allocation size must break a held shared Read (`R`) oplock to
 `None`.
 
+Similarly (verified against NTFS on Windows 10 build 19045 and Windows 11 build
+26200), opening a file with `FILE_READ_ATTRIBUTES`, full sharing, and
+`FILE_RESERVE_OPFILTER` while another handle is open must fail with
+`STATUS_OPLOCK_NOT_GRANTED`, a conflicting `ShareMode = 0` open must break a
+held legacy Filter oplock before returning `STATUS_SHARING_VIOLATION`, and
+requesting a shared oplock (`Level 2`, `R`, or `RH`) while a byte-range lock is
+held at an offset below the file's allocation size (including `>= 4096`) must
+fail with `STATUS_OPLOCK_NOT_GRANTED`.
+
 **Observed Dokan Behavior:**
 `DokanDispatchCreate` (`sys/create.c`) checks oplocks only on the target
 file's own FCB and never looks up or breaks an RH oplock held on the parent
@@ -527,13 +538,34 @@ oplock break unless a host minifilter first updates `AllocationSize` via
 `FileStandardInformation` / `FileNetworkOpenInformation` / `FileAllInformation`
 (`sys/fileinfo.c:310`) — deferred to the kernel metadata cache (#1390).
 
+Three additional paths share these defects: `DokanDispatchCreate`
+(`sys/create.c:1004-1006, 1213-1249`) handles only `FILE_OPEN_REQUIRING_OPLOCK`
+and never checks `FILE_RESERVE_OPFILTER` (and
+`samples/dokan_mirror/mirror_operations.c:221-224` strips
+`FILE_RESERVE_OPFILTER` on backing opens), so contended
+`FILE_RESERVE_OPFILTER` opens return `STATUS_SUCCESS`; the
+`STATUS_SHARING_VIOLATION` branch (`sys/create.c:1047-1067`) invoking
+`FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and the
+oplock-request path (`sys/fscontrol.c:206-207, 260-261`) calls
+`FsRtlCheckLockForOplockRequest` with the same stale
+`AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c:67`),
+never updated by `DokanCompleteWrite` (`sys/write.c:328-347`), and refreshed
+only by `DokanCompleteQueryInformation` (`sys/fileinfo.c:245-276`), allowing
+shared oplock requests to succeed over locks at offset `>= 4096` unless a host
+minifilter queries file size first.
+
 **Covered Tests:**
 
 - `LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock`
   (`memfs`, `mirror`, `allow_xpass`)
 - `LocksOplocksTest.DirectoryOplockBreaksOnChildCreate` (`memfs`, `mirror`)
+- `LocksOplocksTest.FilterOplockBrokenByShareConflictOpen` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockCompleteIfOplockedFlag` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener`
+  (`memfs`, `mirror`)
+- `LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld`
+  (`memfs`, `mirror`, `allow_xpass`)
+- `LocksOplocksTest.ReserveOpfilterRejectedWhenAnotherHandleOpen`
   (`memfs`, `mirror`)
 
 ### GAP-12: Directory Enumeration Classes, Wildcards, and Ex Flags
@@ -1649,6 +1681,72 @@ field to report a volume creation time.
 **Covered Tests:**
 
 - `InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime`
+  (`memfs`, `mirror`)
+
+### GAP-48: Creator Security Descriptor Assignment Errors Silently Dropped
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per MS-FSA 2.1.5.1.1 (Creation of a New File),
+[`ZwCreateFile`][wdk-zwcreatefile], and `SeAssignSecurity` (verified against
+NTFS on Windows 10 build 19045 and Windows 11 build 26200), creating a new file
+with a security descriptor whose owner SID is not assignable by the caller's
+token without `SeRestorePrivilege` must fail with `STATUS_INVALID_OWNER`
+without creating the file.
+
+**Observed Dokan Behavior:**
+`DokanDispatchCreate` (`sys/create.c:765-785`) calls `SeAssignSecurity` with
+`ParentDescriptor = NULL` and discards every non-`STATUS_SUCCESS` return in an
+`else` branch setting `newFileSecurityDescriptor = NULL`
+(`sys/create.c:782-784`). `SetIOSecurityContext` (`dokan/create.c:60-68`) then
+forwards `SecurityDescriptor = NULL`, so both `memfs`
+(`samples/dokan_memfs/filenodes_create.cpp:205-211`) and `mirror`
+(`samples/dokan_mirror/mirror_operations.c:207-213`) create the file with
+default/inherited security and return `STATUS_SUCCESS`, silently dropping the
+entire creator security descriptor.
+
+**Covered Tests:**
+
+<!-- markdownlint-disable MD013 -->
+
+- `SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner`
+  (`memfs`, `mirror`)
+
+<!-- markdownlint-enable MD013 -->
+
+### GAP-49: `SetSecurity` Reuses Handle-Open Token Instead of Caller Token
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`, `mirror`
+
+**NTFS Specification (Microsoft proof):**
+Per MS-FSA 2.1.5.17 (Server Requests Setting Security Information) and
+`NtSetSecurityObject` (verified against NTFS on Windows 10 build 19045 and
+Windows 11 build 26200), owner-assignability and `SeRestorePrivilege` checks
+evaluate the calling thread's effective token at `NtSetSecurityObject` call
+time rather than the token active when the handle was opened: switching to a
+token without `SeRestorePrivilege` must fail with `STATUS_INVALID_OWNER`, and
+switching to a token with `SeRestorePrivilege` enabled must succeed.
+
+**Observed Dokan Behavior:**
+`DokanGetAccessToken` (`sys/access.c:75-79, 90-99`) only resolves pending
+`IRP_MJ_CREATE` IRPs, and `DokanDispatchSetSecurity` (`sys/security.c:156-235`)
+transmits no per-call caller token. Both `memfs`
+(`samples/dokan_memfs/memfs_operations.cpp:105, 576-578`,
+`samples/dokan_memfs/filenode.cpp:660-672`,
+`samples/dokan_memfs/memfs_security.cpp:503-543`) and `mirror` under `/p`
+(`samples/dokan_mirror/mirror_operations.c:246-247, 1521-1536`) reuse the
+opener token captured during `IRP_MJ_CREATE`. Opening with `SeRestorePrivilege`
+enabled and calling `NtSetSecurityObject` under a stripped token succeeds on
+Dokan, while the reverse fails with `STATUS_INVALID_OWNER`.
+
+**Covered Tests:**
+
+- `SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege`
+  (`memfs`, `mirror`)
+- `SecurityAclTest.SetSecurityOwnerSucceedsWhenCallerAcquiresRestorePrivilege`
   (`memfs`, `mirror`)
 
 <!-- markdownlint-disable MD013 -->

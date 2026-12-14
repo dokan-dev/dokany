@@ -193,6 +193,42 @@ private:
   bool impersonating_ = false;
 };
 
+Win32Result<UniqueHandle> DuplicateTokenWithPrivilegeState(
+    const wchar_t *privilege_name, DWORD attributes, bool allow_not_assigned) {
+  Win32Result<UniqueHandle> result{};
+  UniqueHandle proc_token;
+  if (!OpenCurrentProcessToken(TOKEN_DUPLICATE | TOKEN_QUERY, &proc_token,
+                               &result.error)) {
+    return result;
+  }
+
+  UniqueHandle dup_token;
+  if (::DuplicateTokenEx(
+          proc_token.get(),
+          TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr,
+          SecurityImpersonation, TokenImpersonation,
+          dup_token.put()) == FALSE) {
+    result.error = ::GetLastError();
+    return result;
+  }
+
+  DWORD err = ERROR_SUCCESS;
+  if (!AdjustSinglePrivilege(dup_token.get(), privilege_name, attributes,
+                             nullptr, &err)) {
+    result.error = err;
+    return result;
+  }
+  if (err != ERROR_SUCCESS &&
+      (!allow_not_assigned || err != ERROR_NOT_ALL_ASSIGNED)) {
+    result.error = err;
+    return result;
+  }
+
+  result.error = ERROR_SUCCESS;
+  result.value = std::move(dup_token);
+  return result;
+}
+
 } // namespace
 
 ScopedPrivilege::ScopedPrivilege(const wchar_t *privilege_name,
@@ -392,39 +428,16 @@ Win32Result<bool> HasPrivilegeInToken(const wchar_t *privilege_name) {
   return result;
 }
 
-Win32Result<UniqueHandle>
-CreateTokenWithoutPrivilege(const wchar_t *privilege_name) {
-  Win32Result<UniqueHandle> result{};
-  UniqueHandle proc_token;
-  if (!OpenCurrentProcessToken(TOKEN_DUPLICATE | TOKEN_QUERY, &proc_token,
-                               &result.error)) {
-    return result;
-  }
+Win32Result<UniqueHandle> CreateTokenWithPrivilege(
+    const wchar_t *privilege_name) {
+  return DuplicateTokenWithPrivilegeState(privilege_name, SE_PRIVILEGE_ENABLED,
+                                          /*allow_not_assigned=*/false);
+}
 
-  UniqueHandle dup_token;
-  if (::DuplicateTokenEx(proc_token.get(),
-                         TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE |
-                             TOKEN_QUERY,
-                         nullptr, SecurityImpersonation, TokenImpersonation,
-                         dup_token.put()) == FALSE) {
-    result.error = ::GetLastError();
-    return result;
-  }
-
-  DWORD err = ERROR_SUCCESS;
-  if (!AdjustSinglePrivilege(dup_token.get(), privilege_name,
-                             SE_PRIVILEGE_REMOVED, nullptr, &err)) {
-    result.error = err;
-    return result;
-  }
-  if (err != ERROR_SUCCESS && err != ERROR_NOT_ALL_ASSIGNED) {
-    result.error = err;
-    return result;
-  }
-
-  result.error = ERROR_SUCCESS;
-  result.value = std::move(dup_token);
-  return result;
+Win32Result<UniqueHandle> CreateTokenWithoutPrivilege(
+    const wchar_t *privilege_name) {
+  return DuplicateTokenWithPrivilegeState(privilege_name, SE_PRIVILEGE_REMOVED,
+                                          /*allow_not_assigned=*/true);
 }
 
 Win32Result<void> ResetDaclToFullControl(std::wstring_view extended_path,
