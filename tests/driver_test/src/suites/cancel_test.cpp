@@ -31,6 +31,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
@@ -39,6 +40,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,9 +58,34 @@ using fstest::core::kShareAll;
 constexpr DWORD kBlockSize = 4096;
 constexpr DWORD kLargeWriteSize = 64u * 1024u;
 static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
-constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
-                             OPLOCK_LEVEL_CACHE_WRITE |
-                             OPLOCK_LEVEL_CACHE_HANDLE;
+constexpr DWORD kOplockRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
+constexpr DWORD kOplockRwh = kOplockRh | OPLOCK_LEVEL_CACHE_WRITE;
+// Mirrors DOKAN_IRP_PENDING_TIMEOUT and DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX in
+// sys/dokan.h (kernel-only header; dcb->IrpTimeout clamps into this range).
+constexpr DWORD kMinIrpTimeoutMs = 15000u;
+constexpr DWORD kMaxIrpTimeoutMs = 300000u;
+
+MountConfig MakeLongIrpTimeoutConfig(DWORD wait_ms) noexcept {
+  MountConfig cfg;
+  const uint64_t scaled = static_cast<uint64_t>(wait_ms) * 3u;
+  cfg.timeout_ms = static_cast<ULONG>(
+      std::min<uint64_t>(scaled, static_cast<uint64_t>(kMaxIrpTimeoutMs)));
+  return cfg;
+}
+
+bool AllBytesEqual(const void *buf, size_t len, uint8_t value) noexcept {
+  const auto *bytes = static_cast<const uint8_t *>(buf);
+  return std::all_of(bytes, bytes + len,
+                     [value](uint8_t b) { return b == value; });
+}
+
+bool HasExpectedDirectOverlappedFlags(const OpContext &ctx, int64_t offset,
+                                      uint32_t length) noexcept {
+  return ctx.file_info != nullptr && ctx.file_info->Nocache != FALSE &&
+         ctx.file_info->SynchronousIo == FALSE &&
+         ctx.file_info->PagingIo == FALSE && ctx.file_info->Context != 0 &&
+         ctx.offset == offset && ctx.length == length;
+}
 
 // Coordinates a background worker thread that fires CancelIoEx on a target
 // OVERLAPPED synchronized by start/done barriers, stopping cleanly on unwind.
@@ -82,7 +109,17 @@ class BarrierCancelDriver {
           return;
         }
         LPOVERLAPPED ov = st->target_ov.load(std::memory_order_acquire);
-        ::CancelIoEx(st->handle, ov);
+        ::SetLastError(ERROR_SUCCESS);
+        if (::CancelIoEx(st->handle, ov) == FALSE) {
+          const DWORD err = ::GetLastError();
+          if (err != ERROR_NOT_FOUND) {
+            DWORD expected = ERROR_SUCCESS;
+            const DWORD recorded =
+                (err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE;
+            st->unexpected_cancel_err.compare_exchange_strong(
+                expected, recorded, std::memory_order_acq_rel);
+          }
+        }
         if (!st->done_barrier.ArriveAndWait()) {
           return;
         }
@@ -116,11 +153,16 @@ class BarrierCancelDriver {
     return worker_.Join(timeout_ms);
   }
 
+  DWORD unexpected_cancel_error() const noexcept {
+    return shared_->unexpected_cancel_err.load(std::memory_order_acquire);
+  }
+
  private:
   struct Shared {
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::atomic<LPOVERLAPPED> target_ov{nullptr};
     std::atomic<bool> stop{false};
+    std::atomic<DWORD> unexpected_cancel_err{ERROR_SUCCESS};
     SyncBarrier start_barrier{2};
     SyncBarrier done_barrier{2};
   };
@@ -175,8 +217,16 @@ class BarrierCancelDriver {
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
   bool issued = false;
   while (::GetTickCount64() < deadline) {
+    ::SetLastError(ERROR_SUCCESS);
     if (::CancelSynchronousIo(thread) != FALSE) {
       issued = true;
+    } else {
+      const DWORD cancel_err = ::GetLastError();
+      if (cancel_err != ERROR_NOT_FOUND) {
+        return ::testing::AssertionFailure()
+               << "CancelSynchronousIo failed unexpectedly: "
+               << fstest::core::FormatWin32Error(cancel_err);
+      }
     }
     const DWORD wait_rc =
         ::WaitForSingleObject(done_event, /*dwMilliseconds=*/10);
@@ -242,15 +292,19 @@ void AssertHealthyDirectRead(HANDLE handle, uint8_t expected_fill,
   }
   ASSERT_EQ(err, ERROR_SUCCESS) << fstest::core::FormatWin32Error(err);
   ASSERT_EQ(transferred, kBlockSize);
-  const auto *bytes = static_cast<const uint8_t *>(guard.req->buf.ptr);
-  EXPECT_TRUE(
-      std::all_of(bytes, bytes + kBlockSize,
-                  [expected_fill](uint8_t b) { return b == expected_fill; }));
+  EXPECT_TRUE(AllBytesEqual(guard.req->buf.ptr, kBlockSize, expected_fill));
 }
 
+struct BlockingReadParams {
+  std::wstring path;
+  HANDLE open_event = nullptr;
+  HANDLE start_event = nullptr;
+  DWORD timeout_ms = 15000;
+};
+
 DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
-  const auto *path = static_cast<const std::wstring *>(param);
-  fstest::core::UniqueHandle h(::CreateFileW(path->c_str(), GENERIC_READ,
+  const auto *cfg = static_cast<const BlockingReadParams *>(param);
+  fstest::core::UniqueHandle h(::CreateFileW(cfg->path.c_str(), GENERIC_READ,
                                              kShareAll, nullptr, OPEN_EXISTING,
                                              FILE_FLAG_NO_BUFFERING, nullptr));
   if (!h.valid()) {
@@ -260,6 +314,14 @@ DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
   if (buf.ptr == nullptr) {
     return 21;
   }
+  if (cfg->open_event != nullptr && ::SetEvent(cfg->open_event) == FALSE) {
+    return 22;
+  }
+  if (cfg->start_event != nullptr &&
+      ::WaitForSingleObject(cfg->start_event, cfg->timeout_ms) !=
+          WAIT_OBJECT_0) {
+    return 23;
+  }
   DWORD read_bytes = 0;
   ::ReadFile(h.get(), buf.ptr, kBlockSize, &read_bytes, nullptr);
   return 0;
@@ -268,28 +330,50 @@ DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
 int RunTerminateThreadClient(const std::vector<std::wstring> &args) {
   std::wstring file_path;
   std::wstring kill_event_name;
+  std::wstring open_event_name;
+  std::wstring start_event_name;
   if (!GetHelperArgValue(args, L"file", &file_path) ||
-      !GetHelperArgValue(args, L"kill-event", &kill_event_name)) {
+      !GetHelperArgValue(args, L"kill-event", &kill_event_name) ||
+      !GetHelperArgValue(args, L"open-event", &open_event_name) ||
+      !GetHelperArgValue(args, L"start-event", &start_event_name)) {
     return 10;
   }
   const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{30000});
   fstest::core::UniqueHandle kill_event(::OpenEventW(
       SYNCHRONIZE, /*bInheritHandle=*/FALSE, kill_event_name.c_str()));
   if (!kill_event.valid()) {
     return 11;
   }
+  fstest::core::UniqueHandle open_event(::OpenEventW(
+      EVENT_MODIFY_STATE, /*bInheritHandle=*/FALSE, open_event_name.c_str()));
+  if (!open_event.valid()) {
+    return 16;
+  }
+  fstest::core::UniqueHandle start_event(::OpenEventW(
+      SYNCHRONIZE, /*bInheritHandle=*/FALSE, start_event_name.c_str()));
+  if (!start_event.valid()) {
+    return 17;
+  }
   // Intentionally leaked: the worker may be terminated via TerminateThread
-  // while still reading from the string.
-  auto *heap_path = new std::wstring(file_path);
-  fstest::core::UniqueHandle worker(::CreateThread(
-      nullptr, 0, &BlockingReadThreadProc, heap_path, 0, nullptr));
+  // while still reading from the parameter struct.
+  auto *params = new BlockingReadParams{file_path, open_event.get(),
+                                        start_event.get(), wait_ms};
+  fstest::core::UniqueHandle worker(
+      ::CreateThread(nullptr, 0, &BlockingReadThreadProc, params, 0, nullptr));
   if (!worker.valid()) {
-    delete heap_path;
+    delete params;
     return 12;
   }
-  if (::WaitForSingleObject(kill_event.get(),
-                            std::max(timeout_ms, DWORD{30000})) !=
-      WAIT_OBJECT_0) {
+  const HANDLE wait_handles[2] = {kill_event.get(), worker.get()};
+  const DWORD wait_event_rc =
+      ::WaitForMultipleObjects(2, wait_handles, /*bWaitAll=*/FALSE, wait_ms);
+  if (wait_event_rc == WAIT_OBJECT_0 + 1) {
+    DWORD worker_exit = 18u;
+    ::GetExitCodeThread(worker.get(), &worker_exit);
+    return static_cast<int>(worker_exit != 0u ? worker_exit : 18u);
+  }
+  if (wait_event_rc != WAIT_OBJECT_0) {
     return 13;
   }
   if (::TerminateThread(worker.get(), 0xDEADu) == FALSE) {
@@ -303,10 +387,27 @@ int RunTerminateThreadClient(const std::vector<std::wstring> &args) {
 
 int RunAbruptClient(const std::vector<std::wstring> &args) {
   std::wstring file_path;
-  if (!GetHelperArgValue(args, L"file", &file_path)) {
+  std::wstring open_event_name;
+  std::wstring start_event_name;
+  if (!GetHelperArgValue(args, L"file", &file_path) ||
+      !GetHelperArgValue(args, L"open-event", &open_event_name) ||
+      !GetHelperArgValue(args, L"start-event", &start_event_name)) {
     return 10;
   }
-  return static_cast<int>(BlockingReadThreadProc(&file_path));
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  fstest::core::UniqueHandle open_event(::OpenEventW(
+      EVENT_MODIFY_STATE, /*bInheritHandle=*/FALSE, open_event_name.c_str()));
+  if (!open_event.valid()) {
+    return 16;
+  }
+  fstest::core::UniqueHandle start_event(::OpenEventW(
+      SYNCHRONIZE, /*bInheritHandle=*/FALSE, start_event_name.c_str()));
+  if (!start_event.valid()) {
+    return 17;
+  }
+  BlockingReadParams params{file_path, open_event.get(), start_event.get(),
+                            std::max(timeout_ms, DWORD{30000})};
+  return static_cast<int>(BlockingReadThreadProc(&params));
 }
 
 const ScopedHelperRegistration kRegisterTerminateThread(
@@ -320,7 +421,7 @@ void RunGatedSyncCancelCase(const char *label, FsOp op,
                             DWORD timeout_ms,
                             std::function<DWORD()> invoke_op) {
   SCOPED_TRACE(label);
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
   fs->SetHook(op, [gate, target_key](const OpContext &ctx, NTSTATUS *) {
@@ -342,6 +443,7 @@ void RunGatedSyncCancelCase(const char *label, FsOp op,
   state->fn = std::move(invoke_op);
 
   ScopedWorker worker(timeout_ms);
+  GateReleaseGuard gate_guard{gate};
   ASSERT_TRUE(worker.Start([state] {
     state->err.store(state->fn(), std::memory_order_release);
     ::SetEvent(state->done.get());
@@ -364,6 +466,7 @@ void RunGatedSyncCancelCase(const char *label, FsOp op,
   // Release only after observing caller unblocking while parked in user mode.
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
   fs->SetHook(op, nullptr);
   const bool final_joined = joined || worker.Join(timeout_ms);
 
@@ -374,15 +477,49 @@ void RunGatedSyncCancelCase(const char *label, FsOp op,
             static_cast<DWORD>(ERROR_OPERATION_ABORTED));
 }
 
-IoctlOutcome AckOplockToNone(HANDLE handle, DWORD timeout_ms) {
+FsctlOutcome AckOplockToNone(HANDLE handle, DWORD timeout_ms,
+                             bool *out_untouched) {
   REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
   in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
   in_buf.StructureLength = sizeof(in_buf);
   in_buf.RequestedOplockLevel = 0;
   in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
-  REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
-  return SendIoctlBounded(handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
-                          &out_buf, sizeof(out_buf), timeout_ms);
+  uint8_t out_buf[sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)];
+  std::memset(out_buf, 0xA5, sizeof(out_buf));
+  const FsctlOutcome outcome = SendFsctlBounded(
+      handle, FSCTL_REQUEST_OPLOCK, &in_buf, static_cast<ULONG>(sizeof(in_buf)),
+      out_buf, static_cast<ULONG>(sizeof(out_buf)), timeout_ms);
+  if (out_untouched != nullptr) {
+    *out_untouched = AllBytesEqual(out_buf, sizeof(out_buf), 0xA5u);
+  }
+  return outcome;
+}
+
+void AssertOplockBreakOutput(const void *buf, DWORD bytes_out) {
+  ASSERT_GE(bytes_out, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER out{};
+  std::memcpy(&out, buf, sizeof(out));
+  EXPECT_EQ(out.StructureVersion,
+            static_cast<WORD>(REQUEST_OPLOCK_CURRENT_VERSION));
+  EXPECT_GE(out.StructureLength,
+            static_cast<WORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
+  EXPECT_EQ(out.OriginalOplockLevel, kOplockRwh);
+  EXPECT_EQ(out.NewOplockLevel, kOplockRh);
+  EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+}
+
+void AssertOplockAckToNoneOutput(const FsctlOutcome &ack, bool out_untouched) {
+  ASSERT_TRUE(ack.succeeded_strict())
+      << "ack failed (timed_out=" << ack.timed_out
+      << "): " << fstest::core::FormatNtStatus(ack.status);
+  // Acknowledging an oplock break down to level 0 (none) completes immediately
+  // in FsRtlOplockFsctrl with STATUS_SUCCESS and 0 output bytes (no
+  // REQUEST_OPLOCK_OUTPUT_BUFFER payload is returned).
+  EXPECT_EQ(ack.information, 0u);
+  EXPECT_TRUE(out_untouched)
+      << "FSCTL_REQUEST_OPLOCK level-0 ack modified output buffer bytes "
+         "(information="
+      << ack.information << ")";
 }
 
 // Known build-26100 (Windows Server 2025) failure tracked as GAP-02 (#1497)
@@ -393,6 +530,7 @@ TEST(CancelSuite, CancelSynchronousCreateAtGate) {
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring create_path = mount.Path(L"gated_create.bin");
   ASSERT_NO_FATAL_FAILURE(RunGatedSyncCancelCase(
@@ -421,6 +559,7 @@ TEST(CancelSuite, CancelSynchronousSetEndOfFileAtGate) {
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring target_path = mount.Path(L"sync_target.bin");
   fstest::core::UniqueHandle target(::CreateFileW(
@@ -459,6 +598,7 @@ TEST(CancelSuite, CancelSynchronousOperationsAtGate) {
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring target_path = mount.Path(L"sync_target.bin");
   fstest::core::UniqueHandle target(::CreateFileW(
@@ -513,12 +653,16 @@ TEST(CancelSuite, CancelSynchronousOperationsAtGate) {
 TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
   auto fs = ControllableFs::Create();
-  fs->SeedFile(L"\\ov.bin", std::vector<uint8_t>(kBlockSize * 2, 0x3Cu));
+  std::vector<uint8_t> seed(kBlockSize * 2, 0x3Cu);
+  std::fill(seed.begin() + kBlockSize, seed.end(), 0x5Au);
+  fs->SeedFile(L"\\ov.bin", seed);
 
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring path = mount.Path(L"ov.bin");
   fstest::core::UniqueHandle h(::CreateFileW(
@@ -526,65 +670,123 @@ TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
       OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
   ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
 
-  // 1. CancelIo on the issuing thread cancels both overlapped read and write.
-  {
-    auto gate = CallbackGate::Create(timeout_ms);
-    ASSERT_TRUE(gate->valid());
-    fs->TrackGate(gate);
-    auto hook = [gate](const OpContext &ctx, NTSTATUS *) {
-      if (ctx.normalized_path == L"\\OV.BIN") {
-        gate->Enter();
+  auto run_cancel_pair = [&](const char *label,
+                             const std::function<void()> &cancel_fn) {
+    SCOPED_TRACE(label);
+    auto read_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+    auto write_gate =
+        CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+    ASSERT_TRUE(read_gate->valid() && write_gate->valid());
+    fs->TrackGate(read_gate);
+    fs->TrackGate(write_gate);
+    auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [read_gate, flag_mismatch, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\OV.BIN") {
+        if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0, kBlockSize)) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
+        read_gate->Enter();
       }
       return false;
-    };
-    fs->SetHook(FsOp::kRead, hook);
-    fs->SetHook(FsOp::kWrite, hook);
+    });
+    fs->SetHook(FsOp::kWrite, [write_gate, flag_mismatch, self_pid](
+                                  const OpContext &ctx, NTSTATUS *status_out) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\OV.BIN") {
+        if (!HasExpectedDirectOverlappedFlags(ctx, kBlockSize, kBlockSize)) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
+        write_gate->Enter();
+        *status_out = STATUS_CANCELLED;
+        return true;
+      }
+      return false;
+    });
 
     AsyncRequestGuard rd{h.get(),
                          std::make_unique<AsyncRequest>(kBlockSize, 0)};
     AsyncRequestGuard wr{
         h.get(), std::make_unique<AsyncRequest>(kBlockSize, kBlockSize)};
-    ASSERT_TRUE(rd.req->valid());
-    ASSERT_TRUE(wr.req->valid());
-    std::memset(wr.req->buf.ptr, 0x3Cu, kBlockSize);
+    GateReleaseGuard rd_guard{read_gate};
+    GateReleaseGuard wr_guard{write_gate};
+    ASSERT_TRUE(rd.req->valid() && wr.req->valid());
+    std::memset(rd.req->buf.ptr, 0xA5u, kBlockSize);
+    std::memset(wr.req->buf.ptr, 0x5Au, kBlockSize);
 
     ASSERT_TRUE(StartPendingRead(h.get(), rd.req.get(), kBlockSize));
     ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kBlockSize));
-    ASSERT_TRUE(gate->WaitForEntries(2, timeout_ms));
+    ASSERT_TRUE(read_gate->WaitForEntries(1, timeout_ms));
+    ASSERT_TRUE(write_gate->WaitForEntries(1, timeout_ms));
 
-    ASSERT_NE(::CancelIo(h.get()), FALSE)
-        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(cancel_fn());
     DWORD rd_err = ERROR_SUCCESS;
     DWORD wr_err = ERROR_SUCCESS;
-    EXPECT_TRUE(
-        WaitOverlappedError(h.get(), rd.req.get(), timeout_ms, &rd_err));
-    EXPECT_TRUE(
-        WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err));
-    EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
-    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    DWORD rd_bytes = kBlockSize;
+    DWORD wr_bytes = kBlockSize;
+    const auto rd_wait = WaitOverlappedError(h.get(), rd.req.get(), timeout_ms,
+                                             &rd_err, &rd_bytes);
+    const auto wr_wait = WaitOverlappedError(h.get(), wr.req.get(), timeout_ms,
+                                             &wr_err, &wr_bytes);
+    EXPECT_TRUE(rd_wait);
+    EXPECT_TRUE(wr_wait);
+    if (rd_wait) {
+      EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+      EXPECT_EQ(rd_bytes, 0u);
+      EXPECT_EQ(rd.req->ov.InternalHigh, 0u);
+    }
+    if (wr_wait) {
+      EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+      EXPECT_EQ(wr_bytes, 0u);
+      EXPECT_EQ(wr.req->ov.InternalHigh, 0u);
+    }
 
-    gate->ReleaseAll();
-    EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+    read_gate->ReleaseAll();
+    write_gate->ReleaseAll();
+    EXPECT_TRUE(read_gate->WaitForDrain(timeout_ms));
+    EXPECT_TRUE(write_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(read_gate->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(write_gate->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
+    if (rd_wait) {
+      EXPECT_TRUE(AllBytesEqual(rd.req->buf.ptr, kBlockSize, 0xA5u));
+    }
     fs->ClearHooks();
-  }
+  };
+
+  // 1. CancelIo on the issuing thread cancels both overlapped read and write.
+  ASSERT_NO_FATAL_FAILURE(run_cancel_pair("CancelIo", [&] {
+    ASSERT_NE(::CancelIo(h.get()), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }));
 
   // 2. CancelIoEx targeting a single OVERLAPPED leaves the sibling intact.
   {
-    auto gate1 = CallbackGate::Create(timeout_ms);
-    auto gate2 = CallbackGate::Create(timeout_ms);
+    auto gate1 = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+    auto gate2 = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
     ASSERT_TRUE(gate1->valid() && gate2->valid());
     fs->TrackGate(gate1);
     fs->TrackGate(gate2);
     auto seq = std::make_shared<std::atomic<int>>(0);
-    const DWORD self_pid = ::GetCurrentProcessId();
-    fs->SetHook(FsOp::kRead, [gate1, gate2, seq, self_pid](const OpContext &ctx,
-                                                           NTSTATUS *) {
+    auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [gate1, gate2, seq, flag_mismatch, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
       if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
           ctx.normalized_path == L"\\OV.BIN") {
         const int idx = seq->fetch_add(1, std::memory_order_acq_rel);
         if (idx == 0) {
+          if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0,
+                                                kBlockSize)) {
+            flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+          }
           gate1->Enter();
         } else if (idx == 1) {
+          if (!HasExpectedDirectOverlappedFlags(ctx, kBlockSize, kBlockSize)) {
+            flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+          }
           gate2->Enter();
         }
       }
@@ -595,7 +797,10 @@ TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
                          std::make_unique<AsyncRequest>(kBlockSize, 0)};
     AsyncRequestGuard r2{
         h.get(), std::make_unique<AsyncRequest>(kBlockSize, kBlockSize)};
+    GateReleaseGuard guard1{gate1};
+    GateReleaseGuard guard2{gate2};
     ASSERT_TRUE(r1.req->valid() && r2.req->valid());
+    std::memset(r1.req->buf.ptr, 0xA5u, kBlockSize);
 
     // Wait for r1 to claim gate1 before issuing r2 so mapping is deterministic.
     ASSERT_TRUE(StartPendingRead(h.get(), r1.req.get(), kBlockSize));
@@ -606,50 +811,44 @@ TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
     ASSERT_NE(::CancelIoEx(h.get(), &r1.req->ov), FALSE)
         << fstest::core::FormatWin32Error(::GetLastError());
     DWORD r1_err = ERROR_SUCCESS;
-    EXPECT_TRUE(
-        WaitOverlappedError(h.get(), r1.req.get(), timeout_ms, &r1_err));
-    EXPECT_EQ(r1_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    DWORD r1_bytes = kBlockSize;
+    const auto r1_wait = WaitOverlappedError(h.get(), r1.req.get(), timeout_ms,
+                                             &r1_err, &r1_bytes);
+    EXPECT_TRUE(r1_wait);
+    if (r1_wait) {
+      EXPECT_EQ(r1_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+      EXPECT_EQ(r1_bytes, 0u);
+      EXPECT_EQ(r1.req->ov.InternalHigh, 0u);
+    }
     EXPECT_EQ(::WaitForSingleObject(r2.req->event.get(), neg_ms), WAIT_TIMEOUT);
 
     gate2->ReleaseAll();
     DWORD r2_err = ERROR_SUCCESS;
     DWORD r2_bytes = 0;
-    EXPECT_TRUE(WaitOverlappedError(h.get(), r2.req.get(), timeout_ms, &r2_err,
-                                    &r2_bytes));
-    EXPECT_EQ(r2_err, ERROR_SUCCESS) << fstest::core::FormatWin32Error(r2_err);
-    EXPECT_EQ(r2_bytes, kBlockSize);
+    const auto r2_wait = WaitOverlappedError(h.get(), r2.req.get(), timeout_ms,
+                                             &r2_err, &r2_bytes);
+    EXPECT_TRUE(r2_wait);
+    if (r2_wait) {
+      EXPECT_EQ(r2_err, ERROR_SUCCESS)
+          << fstest::core::FormatWin32Error(r2_err);
+      EXPECT_EQ(r2_bytes, kBlockSize);
+      EXPECT_TRUE(AllBytesEqual(r2.req->buf.ptr, kBlockSize, 0x5Au));
+    }
 
     gate1->ReleaseAll();
     EXPECT_TRUE(gate1->WaitForDrain(timeout_ms));
     EXPECT_TRUE(gate2->WaitForDrain(timeout_ms));
+    EXPECT_EQ(gate1->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(gate2->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
+    if (r1_wait) {
+      EXPECT_TRUE(AllBytesEqual(r1.req->buf.ptr, kBlockSize, 0xA5u));
+    }
     fs->ClearHooks();
   }
 
   // 3. Cross-thread CancelIoEx(handle, nullptr) aborts all pending requests.
-  {
-    auto gate = CallbackGate::Create(timeout_ms);
-    ASSERT_TRUE(gate->valid());
-    fs->TrackGate(gate);
-    auto hook = [gate](const OpContext &ctx, NTSTATUS *) {
-      if (ctx.normalized_path == L"\\OV.BIN") {
-        gate->Enter();
-      }
-      return false;
-    };
-    fs->SetHook(FsOp::kRead, hook);
-    fs->SetHook(FsOp::kWrite, hook);
-
-    AsyncRequestGuard rd{h.get(),
-                         std::make_unique<AsyncRequest>(kBlockSize, 0)};
-    AsyncRequestGuard wr{
-        h.get(), std::make_unique<AsyncRequest>(kBlockSize, kBlockSize)};
-    ASSERT_TRUE(rd.req->valid() && wr.req->valid());
-    std::memset(wr.req->buf.ptr, 0x3Cu, kBlockSize);
-
-    ASSERT_TRUE(StartPendingRead(h.get(), rd.req.get(), kBlockSize));
-    ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kBlockSize));
-    ASSERT_TRUE(gate->WaitForEntries(2, timeout_ms));
-
+  ASSERT_NO_FATAL_FAILURE(run_cancel_pair("CrossThreadCancelIoEx", [&] {
     const HANDLE raw_h = h.get();
     auto cancel_ok = std::make_shared<std::atomic<bool>>(false);
     ScopedWorker canceler(timeout_ms);
@@ -659,20 +858,7 @@ TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
     }));
     ASSERT_TRUE(canceler.Join(timeout_ms));
     EXPECT_TRUE(cancel_ok->load(std::memory_order_acquire));
-
-    DWORD rd_err = ERROR_SUCCESS;
-    DWORD wr_err = ERROR_SUCCESS;
-    EXPECT_TRUE(
-        WaitOverlappedError(h.get(), rd.req.get(), timeout_ms, &rd_err));
-    EXPECT_TRUE(
-        WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err));
-    EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
-    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
-
-    gate->ReleaseAll();
-    EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
-    fs->ClearHooks();
-  }
+  }));
 
   ASSERT_NO_FATAL_FAILURE(AssertHealthyDirectRead(h.get(), 0x3Cu, timeout_ms));
   h.reset();
@@ -683,12 +869,14 @@ TEST(CancelSuite, CancelIoAndCancelIoExOnOverlappedReadAndWrite) {
 TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const int iterations = GetTestConfig().iterations;
+  const DWORD self_pid = ::GetCurrentProcessId();
   auto fs = ControllableFs::Create();
   fs->SeedFile(L"\\race.bin", std::vector<uint8_t>(kBlockSize, 0x5Au));
 
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring path = mount.Path(L"race.bin");
   fstest::core::UniqueHandle h(::CreateFileW(
@@ -696,11 +884,18 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
       FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
   ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
 
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
-  fs->SetHook(FsOp::kRead, [gate](const OpContext &ctx, NTSTATUS *) {
-    if (ctx.normalized_path == L"\\RACE.BIN") {
+  auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kRead, [gate, flag_mismatch, self_pid](const OpContext &ctx,
+                                                           NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\RACE.BIN") {
+      if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0, kBlockSize)) {
+        flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+      }
       gate->Enter();
     }
     return false;
@@ -711,6 +906,7 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
 
   AsyncRequestGuard req_guard{h.get(),
                               std::make_unique<AsyncRequest>(kBlockSize)};
+  GateReleaseGuard gate_guard{gate};
   ASSERT_TRUE(req_guard.req->valid());
 
   int ok_count = 0;
@@ -726,7 +922,7 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
     canceler.RaceCancel(&req_guard.req->ov, [&gate] { gate->ReleaseAll(); });
 
     DWORD err = ERROR_SUCCESS;
-    DWORD bytes = 0;
+    DWORD bytes = kBlockSize;
     ASSERT_TRUE(WaitOverlappedError(h.get(), req_guard.req.get(), timeout_ms,
                                     &err, &bytes))
         << "iter=" << i;
@@ -734,19 +930,25 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
     if (err == ERROR_SUCCESS) {
       ++ok_count;
       ASSERT_EQ(bytes, kBlockSize) << "iter=" << i;
-      const auto *data = static_cast<const uint8_t *>(req_guard.req->buf.ptr);
-      EXPECT_EQ(data[0], 0x5Au) << "iter=" << i;
-      EXPECT_EQ(data[kBlockSize - 1], 0x5Au) << "iter=" << i;
+      EXPECT_TRUE(AllBytesEqual(req_guard.req->buf.ptr, kBlockSize, 0x5Au))
+          << "iter=" << i;
     } else {
       ++abort_count;
       EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
           << "iter=" << i << ": " << fstest::core::FormatWin32Error(err);
+      EXPECT_EQ(bytes, 0u) << "iter=" << i;
+      EXPECT_EQ(req_guard.req->ov.InternalHigh, 0u) << "iter=" << i;
     }
     ASSERT_TRUE(gate->WaitForDrain(timeout_ms)) << "iter=" << i;
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0) << "iter=" << i;
   }
 
   ASSERT_TRUE(canceler.Join(timeout_ms));
   fs->ClearHooks();
+  EXPECT_EQ(canceler.unexpected_cancel_error(),
+            static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(canceler.unexpected_cancel_error());
+  EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
   std::printf(
       "[CancelIoExVsCompletionBarrierRace] iterations=%d ok=%d "
       "aborted=%d\n",
@@ -757,92 +959,235 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+void RunParkedChildTerminationCase(const char *label,
+                                   const std::shared_ptr<ControllableFs> &fs,
+                                   const ScopedMount &mount,
+                                   const wchar_t *rel_name,
+                                   const wchar_t *post_probe_name,
+                                   bool terminate_process, DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  const std::wstring file_path = mount.Path(rel_name);
+  const std::wstring target_key =
+      ControllableFs::NormalizeKey(std::wstring(L"\\") + rel_name);
+
+  // Hold a metadata-only handle across child exit and reopen so fcb->OpenCount
+  // stays >= 1 and DokanCheckShareAccess validates share-access release.
+  fstest::core::UniqueHandle pin_h(::CreateFileW(
+      file_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(pin_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const std::wstring open_name = MakeUniqueKernelObjectName(L"child_open");
+  const std::wstring start_name = MakeUniqueKernelObjectName(L"child_start");
+  fstest::core::UniqueHandle open_event(
+      ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
+                     open_name.c_str()));
+  fstest::core::UniqueHandle start_event(
+      ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
+                     start_name.c_str()));
+  ASSERT_TRUE(open_event.valid() && start_event.valid());
+
+  std::vector<std::wstring> helper_args = {
+      L"--file=" + file_path,
+      L"--open-event=" + open_name,
+      L"--start-event=" + start_name,
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  fstest::core::UniqueHandle kill_event;
+  if (!terminate_process) {
+    const std::wstring kill_name = MakeUniqueKernelObjectName(L"term_thread");
+    kill_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE,
+                                    kill_name.c_str()));
+    ASSERT_TRUE(kill_event.valid());
+    helper_args.push_back(L"--kill-event=" + kill_name);
+  }
+
+  ChildHelperProcess child;
+  std::string error;
+  const wchar_t *mode =
+      terminate_process ? L"abrupt-client" : L"terminate-thread-client";
+  ASSERT_TRUE(child.Launch(mode, helper_args, &error)) << error;
+
+  const HANDLE open_wait_handles[2] = {open_event.get(),
+                                       child.process_handle()};
+  const DWORD open_rc = ::WaitForMultipleObjects(
+      2, open_wait_handles, /*bWaitAll=*/FALSE, timeout_ms);
+  if (open_rc != WAIT_OBJECT_0) {
+    DWORD early_code = 0;
+    const BOOL got_code =
+        ::GetExitCodeProcess(child.process_handle(), &early_code);
+    FAIL() << "Child did not finish CreateFileW (wait_rc=" << open_rc
+           << ", exit_code="
+           << (got_code != FALSE ? std::to_string(early_code) : "unknown")
+           << ")";
+  }
+
+  struct ChildTrackState {
+    std::atomic<ULONG64> child_ctx{0};
+    std::atomic<bool> closing{false};
+    std::atomic<int> flag_mismatch{0};
+    std::atomic<int> seq{0};
+    std::atomic<int> cleanup_seq{0};
+    std::atomic<int> close_seq{0};
+    std::atomic<int> cleanup_count{0};
+    std::atomic<int> close_count{0};
+    fstest::core::UniqueHandle cleanup_ev;
+    fstest::core::UniqueHandle close_ev;
+  };
+  auto st = std::make_shared<ChildTrackState>();
+  st->cleanup_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  st->close_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(st->cleanup_ev.valid() && st->close_ev.valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  ScopedClearHooks clear_hooks{fs};
+  GateReleaseGuard gate_guard{gate};
+  const DWORD child_pid = child.pid();
+  fs->SetHook(FsOp::kRead, [gate, st, child_pid, target_key](
+                               const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == child_pid &&
+        ctx.file_info->PagingIo == FALSE && ctx.file_info->Nocache != FALSE &&
+        ctx.normalized_path == target_key) {
+      if (ctx.file_info->SynchronousIo == FALSE ||
+          ctx.file_info->Context == 0 || ctx.offset != 0 ||
+          ctx.length != kBlockSize) {
+        st->flag_mismatch.fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (ctx.file_info->Context != 0) {
+        ULONG64 expected = 0;
+        st->child_ctx.compare_exchange_strong(expected, ctx.file_info->Context,
+                                              std::memory_order_acq_rel);
+      }
+      gate->Enter();
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kCleanup, [st, child_pid, target_key](const OpContext &ctx,
+                                                          NTSTATUS *) {
+    const ULONG64 tracked = st->child_ctx.load(std::memory_order_acquire);
+    if (tracked != 0 && ctx.file_info != nullptr &&
+        ctx.file_info->ProcessId == child_pid &&
+        ctx.file_info->Context == tracked &&
+        ctx.normalized_path == target_key) {
+      const int order = st->seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+      int expected = 0;
+      st->cleanup_seq.compare_exchange_strong(expected, order,
+                                              std::memory_order_acq_rel);
+      st->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(st->cleanup_ev.get());
+    }
+    return false;
+  });
+  // ControllableFs stores the per-node ID (not a per-handle ID) in Context,
+  // shared by all opens of this file. Omit ProcessId because IRP_MJ_CLOSE can
+  // arrive asynchronously off the child thread; exact close_count == 1 relies
+  // on pin_h and excl_h closing only after fs->ClearHooks() and no unrelated
+  // background handle closing target_key after closing becomes true.
+  fs->SetHook(FsOp::kClose, [st, target_key](const OpContext &ctx, NTSTATUS *) {
+    const ULONG64 tracked = st->child_ctx.load(std::memory_order_acquire);
+    if (tracked != 0 && st->closing.load(std::memory_order_acquire) &&
+        ctx.file_info != nullptr && ctx.file_info->Context == tracked &&
+        ctx.normalized_path == target_key) {
+      const int order = st->seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+      int expected = 0;
+      st->close_seq.compare_exchange_strong(expected, order,
+                                            std::memory_order_acq_rel);
+      st->close_count.fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(st->close_ev.get());
+    }
+    return false;
+  });
+
+  ASSERT_NE(::SetEvent(start_event.get()), FALSE);
+  if (!gate->WaitForEntries(1, timeout_ms)) {
+    DWORD early_code = 0;
+    const BOOL got_code =
+        ::GetExitCodeProcess(child.process_handle(), &early_code);
+    FAIL() << "Child read did not reach gate (exit_code="
+           << (got_code != FALSE ? std::to_string(early_code) : "unknown")
+           << ")";
+  }
+  st->closing.store(true, std::memory_order_release);
+
+  DWORD exit_code = terminate_process ? 0u : 1u;
+  BOOL got_exit_code = TRUE;
+  bool exited = false;
+  if (terminate_process) {
+    exited = child.Terminate(1u, timeout_ms);
+    got_exit_code = ::GetExitCodeProcess(child.process_handle(), &exit_code);
+  } else {
+    ASSERT_NE(::SetEvent(kill_event.get()), FALSE);
+    exited = child.Wait(timeout_ms, &exit_code);
+  }
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+
+  const HANDLE done_events[2] = {st->cleanup_ev.get(), st->close_ev.get()};
+  const DWORD teardown_wait =
+      ::WaitForMultipleObjects(2, done_events, /*bWaitAll=*/TRUE, timeout_ms);
+  fs->ClearHooks();
+
+  ASSERT_TRUE(exited)
+      << (terminate_process
+              ? "Child process did not exit after TerminateProcess"
+              : "Child blocked waiting for terminated thread while callback "
+                "parked");
+  EXPECT_NE(got_exit_code, FALSE);
+  EXPECT_EQ(exit_code, terminate_process ? 1u : 0u);
+  EXPECT_EQ(st->flag_mismatch.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(teardown_wait, WAIT_OBJECT_0)
+      << "Timed out waiting for Cleanup/CloseFile (cleanup="
+      << st->cleanup_count.load(std::memory_order_acquire)
+      << ", close=" << st->close_count.load(std::memory_order_acquire) << ")";
+  EXPECT_EQ(st->cleanup_count.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->close_count.load(std::memory_order_acquire), 1);
+  const int c_seq = st->cleanup_seq.load(std::memory_order_acquire);
+  const int x_seq = st->close_seq.load(std::memory_order_acquire);
+  EXPECT_GT(c_seq, 0);
+  EXPECT_GT(x_seq, 0);
+  EXPECT_LT(c_seq, x_seq);
+
+  fstest::core::UniqueHandle excl_h(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    /*dwShareMode=*/0, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  EXPECT_TRUE(excl_h.valid())
+      << "Share access was not released after child exit: "
+      << fstest::core::FormatWin32Error(::GetLastError());
+  excl_h.reset();
+  pin_h.reset();
+  ASSERT_NO_FATAL_FAILURE(AssertHealthyVolume(mount, post_probe_name));
+}
+
 TEST(CancelSuite, TerminateThreadAndAbruptProcessExitWithParkedCallbacks) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();
-  fs->SeedFile(L"\\proc_cancel.bin", std::vector<uint8_t>(kBlockSize, 0x77u));
+  fs->SeedFile(L"\\proc_cancel_1.bin", std::vector<uint8_t>(kBlockSize, 0x77u));
+  fs->SeedFile(L"\\proc_cancel_2.bin", std::vector<uint8_t>(kBlockSize, 0x77u));
 
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
-  const std::wstring file_path = mount.Path(L"proc_cancel.bin");
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  // Subcase 1: TerminateThread inside an isolated child while callback is
-  // parked in user mode.
-  {
-    auto gate = CallbackGate::Create(timeout_ms);
-    ASSERT_TRUE(gate->valid());
-    fs->TrackGate(gate);
-    fs->SetHook(FsOp::kRead, [gate](const OpContext &ctx, NTSTATUS *) {
-      if (ctx.normalized_path == L"\\PROC_CANCEL.BIN") {
-        gate->Enter();
-      }
-      return false;
-    });
-
-    const std::wstring kill_name = MakeUniqueKernelObjectName(L"term_thread");
-    fstest::core::UniqueHandle kill_event(
-        ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
-                       kill_name.c_str()));
-    ASSERT_TRUE(kill_event.valid());
-
-    ChildHelperProcess child;
-    ASSERT_TRUE(
-        child.Launch(L"terminate-thread-client",
-                     {L"--file=" + file_path, L"--kill-event=" + kill_name,
-                      L"--timeout-ms=" + std::to_wstring(timeout_ms)},
-                     &error))
-        << error;
-    ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
-    ASSERT_NE(::SetEvent(kill_event.get()), FALSE);
-
-    DWORD exit_code = 1;
-    const bool exited = child.Wait(timeout_ms, &exit_code);
-    gate->ReleaseAll();
-    EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
-    fs->ClearHooks();
-
-    ASSERT_TRUE(exited)
-        << "Child blocked waiting for terminated thread while callback parked";
-    EXPECT_EQ(exit_code, 0u);
-    ASSERT_NO_FATAL_FAILURE(
-        AssertHealthyVolume(mount, L"post_terminate_thread.txt"));
-  }
-
-  // Subcase 2: TerminateProcess while callback remains parked in user mode.
-  {
-    auto gate = CallbackGate::Create(timeout_ms);
-    ASSERT_TRUE(gate->valid());
-    fs->TrackGate(gate);
-    fs->SetHook(FsOp::kRead, [gate](const OpContext &ctx, NTSTATUS *) {
-      if (ctx.normalized_path == L"\\PROC_CANCEL.BIN") {
-        gate->Enter();
-      }
-      return false;
-    });
-
-    ChildHelperProcess child;
-    ASSERT_TRUE(
-        child.Launch(L"abrupt-client", {L"--file=" + file_path}, &error))
-        << error;
-    ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
-    const bool terminated = child.Terminate(1u, timeout_ms);
-    gate->ReleaseAll();
-    EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
-    fs->ClearHooks();
-
-    ASSERT_TRUE(terminated)
-        << "Child process did not exit after TerminateProcess";
-    ASSERT_NO_FATAL_FAILURE(
-        AssertHealthyVolume(mount, L"post_terminate_process.txt"));
-  }
+  ASSERT_NO_FATAL_FAILURE(RunParkedChildTerminationCase(
+      "TerminateThread", fs, mount, L"proc_cancel_1.bin",
+      L"post_terminate_thread.txt", /*terminate_process=*/false, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunParkedChildTerminationCase(
+      "TerminateProcess", fs, mount, L"proc_cancel_2.bin",
+      L"post_terminate_process.txt", /*terminate_process=*/true, timeout_ms));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known build-26100 (Windows Server 2025) guest hang tracked with
-// skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json.
-TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
+TEST(CancelSuite, OpenRequiringOplockReturnsCannotBreakOplock) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();
   fs->SeedFile(L"\\oplock.bin", std::vector<uint8_t>(kBlockSize, 0x11u));
@@ -850,76 +1195,200 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  const std::wstring path = mount.Path(L"oplock.bin");
-  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+  const std::wstring nt_path =
+      fstest::core::VerbatimToNtPath(mount.Path(L"oplock.bin"));
+  auto h1 = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
+  ASSERT_TRUE(h1.ok()) << fstest::core::FormatNtStatus(h1.status);
 
-  // Subcase 1: A not-yet-requested FILE_OPEN_REQUIRING_OPLOCK handle rejects a
-  // second FILE_OPEN_REQUIRING_OPLOCK immediately with
-  // STATUS_CANNOT_BREAK_OPLOCK and blocks a conflicting normal synchronous
-  // NtCreateFile until cancelled.
+  auto h2 = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+      /*share_access=*/0,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
+  EXPECT_EQ(h2.status, fstest::nt::kStatusCannotBreakOplock)
+      << fstest::core::FormatNtStatus(h2.status);
+  if (h2.ok()) {
+    h2.value->reset();
+  }
+  // Claim h1's atomic oplock before issuing ReadFile; the NtCreateFile
+  // FILE_OPEN_REQUIRING_OPLOCK contract only allows requesting the oplock or
+  // closing the handle until the reservation is fulfilled.
   {
-    auto h1 = OpenNtObject(
-        nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-        FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
-    ASSERT_TRUE(h1.ok()) << fstest::core::FormatNtStatus(h1.status);
+    AsyncRequestGuard oplock_guard;
+    ASSERT_TRUE(
+        StartPendingOplockRequest(h1.value->get(), kOplockRh, &oplock_guard));
+    ASSERT_NO_FATAL_FAILURE(
+        AssertHealthyDirectRead(h1.value->get(), 0x11u, timeout_ms));
+    oplock_guard.CancelAndDrain();
+  }
+  h1.value->reset();
 
-    auto h2 = OpenNtObject(
-        nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-        /*share_access=*/0,
-        FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
-    EXPECT_EQ(h2.status, fstest::nt::kStatusCannotBreakOplock);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_cannot_break.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
 
-    struct NtOpenState {
-      std::wstring target;
-      fstest::core::UniqueHandle done;
-      std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
-    };
-    auto st = std::make_shared<NtOpenState>();
-    st->target = nt_path;
-    st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                                  /*bInitialState=*/FALSE, nullptr));
-    ASSERT_TRUE(st->done.valid());
+void RunCancelCreateBlockedInOplockBreak(bool verify_share_access_unwind) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock.bin", std::vector<uint8_t>(kBlockSize, 0x11u));
 
-    ScopedWorker opener(timeout_ms);
-    ASSERT_TRUE(opener.Start([st] {
-      auto res = OpenNtObject(
-          st->target, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-          /*share_access=*/0,
-          FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-      st->status.store(res.status, std::memory_order_release);
-      ::SetEvent(st->done.get());
-    }));
-    const auto cancel_res =
-        CancelSyncUntilDone(opener.native_handle(), st->done.get(), timeout_ms);
-    const bool joined =
-        static_cast<bool>(cancel_res) ? opener.Join(timeout_ms) : false;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring nt_path =
+      fstest::core::VerbatimToNtPath(mount.Path(L"oplock.bin"));
+  auto h1 = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
+  ASSERT_TRUE(h1.ok()) << fstest::core::FormatNtStatus(h1.status);
+
+  struct NtOpenState {
+    std::wstring target;
+    fstest::core::UniqueHandle done;
+    std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  };
+  auto st = std::make_shared<NtOpenState>();
+  st->target = nt_path;
+  st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(st->done.valid());
+
+  ScopedWorker opener(timeout_ms);
+  ASSERT_TRUE(opener.Start([st] {
+    auto res =
+        OpenNtObject(st->target, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                     /*share_access=*/0,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    st->status.store(res.status, std::memory_order_release);
+    ::SetEvent(st->done.get());
+  }));
+  EXPECT_EQ(::WaitForSingleObject(st->done.get(), neg_ms), WAIT_TIMEOUT);
+  const auto cancel_res =
+      CancelSyncUntilDone(opener.native_handle(), st->done.get(), timeout_ms);
+  const bool joined =
+      static_cast<bool>(cancel_res) ? opener.Join(timeout_ms) : false;
+  if (!joined) {
     h1.value->reset();
-    const bool final_joined = joined || opener.Join(timeout_ms);
-    ASSERT_TRUE(cancel_res);
-    ASSERT_TRUE(final_joined);
-    EXPECT_EQ(st->status.load(std::memory_order_acquire), STATUS_CANCELLED);
+  }
+  const bool final_joined = joined || opener.Join(timeout_ms);
+  ASSERT_TRUE(cancel_res);
+  ASSERT_TRUE(final_joined);
+  ASSERT_TRUE(joined) << "opener only unblocked after closing h1";
+  EXPECT_EQ(st->status.load(std::memory_order_acquire), STATUS_CANCELLED);
+
+  // Claim h1's atomic oplock before reading through it or opening pin_h so we
+  // satisfy the NtCreateFile FILE_OPEN_REQUIRING_OPLOCK reservation contract.
+  {
+    AsyncRequestGuard oplock_guard;
+    ASSERT_TRUE(
+        StartPendingOplockRequest(h1.value->get(), kOplockRh, &oplock_guard));
+    if (!verify_share_access_unwind) {
+      ASSERT_NO_FATAL_FAILURE(
+          AssertHealthyDirectRead(h1.value->get(), 0x11u, timeout_ms));
+    }
+    oplock_guard.CancelAndDrain();
+  }
+  if (verify_share_access_unwind) {
+    // Open a metadata-only handle right before closing h1 so fcb->OpenCount
+    // stays >= 1 and DokanCheckShareAccess validates fcb->ShareAccess on h3.
+    auto pin_h =
+        OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!pin_h.ok()) {
+      RecordFatalSetupFailure();
+      FAIL() << "Failed to open metadata pin handle: "
+             << fstest::core::FormatNtStatus(pin_h.status);
+    }
+    h1.value->reset();
+
+    auto h3 =
+        OpenNtObject(nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                     /*share_access=*/0,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_EQ(h3.status, STATUS_SUCCESS)
+        << "Exclusive reopen after canceled oplock-blocked create failed: "
+        << fstest::core::FormatNtStatus(h3.status);
+    if (h3.ok()) {
+      h3.value->reset();
+    }
+    pin_h.value->reset();
+  } else {
+    h1.value->reset();
   }
 
-  // Subcase 2: Barrier race between CancelSynchronousIo and RWH oplock break
-  // acknowledgement on PendingRetryIrp.
+  ASSERT_NO_FATAL_FAILURE(AssertHealthyVolume(
+      mount, verify_share_access_unwind ? L"post_oplock_blocked_share.txt"
+                                        : L"post_oplock_blocked_cancel.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Known build-26100 (Windows Server 2025) guest hang tracked with
+// skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json. The
+// pinned-FCB share-access unwind check is isolated below under GAP-34.
+TEST(CancelSuite, CancelSynchronousCreateBlockedInOplockBreak) {
+  RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/false);
+}
+
+// Verifies canceling a synchronous create parked in FsRtlOplockBreakH (before
+// IoUpdateShareAccess runs) leaves fcb->ShareAccess intact while a
+// metadata-only handle keeps the FCB alive. Tracked as GAP-34 in
+// baselines/dokan_driver.json; skipped strictly on build 26100 to avoid the
+// GAP-01 (#1496) guest hang until that issue is resolved.
+TEST(CancelSuite,
+     CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess) {
+  const auto &os = fstest::core::GetOsInfo();
+  if (!os.version_probe_error.empty()) {
+    RecordFatalSetupFailure();
+    FAIL() << "Failed to query OS build: " << os.version_probe_error;
+  }
+  if (os.build == 26100u) {
+    GTEST_SKIP() << "Skipped on build 26100 due to GAP-01 (#1496) "
+                    "oplock-break-wait create cancellation hang";
+  }
+  RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/true);
+}
+
+// Known build-26100 (Windows Server 2025) guest hang tracked with
+// skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json.
+TEST(CancelSuite, CancelSynchronousCreateRacesOplockBreakAck) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock.bin", std::vector<uint8_t>(kBlockSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"oplock.bin");
   const int race_iters = std::min(GetTestConfig().iterations, 25);
   int opened_count = 0;
   int cancelled_count = 0;
   for (int i = 0; i < race_iters; ++i) {
+    SCOPED_TRACE("iter=" + std::to_string(i));
+    // Declare opener before holder/break_guard so early-ASSERT unwind releases
+    // the oplock before ~ScopedWorker() issues CancelSynchronousIo.
+    ScopedWorker opener(timeout_ms);
     fstest::core::UniqueHandle holder(::CreateFileW(
         path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(holder.valid()) << "iter=" << i;
+    ASSERT_TRUE(holder.valid());
 
     AsyncRequestGuard break_guard;
     ASSERT_TRUE(
-        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard))
-        << "iter=" << i;
+        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
 
     struct OpenerState {
       std::wstring target;
       fstest::core::UniqueHandle done;
+      fstest::core::UniqueHandle handle;
       std::atomic<DWORD> err{ERROR_SUCCESS};
     };
     auto opener_st = std::make_shared<OpenerState>();
@@ -928,152 +1397,209 @@ TEST(CancelSuite, PendingRetryIrpOplockCancelRaces) {
                                          /*bInitialState=*/FALSE, nullptr));
     ASSERT_TRUE(opener_st->done.valid());
 
-    ScopedWorker opener(timeout_ms);
     ASSERT_TRUE(opener.Start([opener_st] {
       ::SetLastError(ERROR_SUCCESS);
       fstest::core::UniqueHandle h(::CreateFileW(
           opener_st->target.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-      opener_st->err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
-                           std::memory_order_release);
+      if (!h.valid()) {
+        opener_st->err.store(::GetLastError(), std::memory_order_release);
+      } else {
+        opener_st->handle = std::move(h);
+        opener_st->err.store(ERROR_SUCCESS, std::memory_order_release);
+      }
       ::SetEvent(opener_st->done.get());
     }));
 
     DWORD break_err = ERROR_SUCCESS;
+    DWORD break_bytes = 0;
     ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
-                                    timeout_ms, &break_err))
-        << "iter=" << i;
+                                    timeout_ms, &break_err, &break_bytes));
     ASSERT_EQ(break_err, ERROR_SUCCESS)
-        << "iter=" << i << ": " << fstest::core::FormatWin32Error(break_err);
+        << fstest::core::FormatWin32Error(break_err);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
 
     auto gate_barrier = std::make_shared<SyncBarrier>(2);
+    auto cancel_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
     const HANDLE opener_thread = opener.native_handle();
     ScopedWorker canceler(timeout_ms);
     BarrierAbortGuard abort_guard{gate_barrier};
-    ASSERT_TRUE(canceler.Start([gate_barrier, opener_thread] {
+    ASSERT_TRUE(canceler.Start([gate_barrier, opener_thread, cancel_err] {
       if (gate_barrier->ArriveAndWait()) {
-        ::CancelSynchronousIo(opener_thread);
+        ::SetLastError(ERROR_SUCCESS);
+        if (::CancelSynchronousIo(opener_thread) == FALSE) {
+          const DWORD err = ::GetLastError();
+          if (err != ERROR_NOT_FOUND) {
+            cancel_err->store((err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE,
+                              std::memory_order_release);
+          }
+        }
       }
     }));
     ASSERT_TRUE(gate_barrier->ArriveAndWait());
-    const IoctlOutcome ack = AckOplockToNone(holder.get(), timeout_ms);
-    ASSERT_TRUE(canceler.Join(timeout_ms)) << "iter=" << i;
-    ASSERT_TRUE(ack.succeeded && !ack.timed_out)
-        << "iter=" << i << " ack failed (timed_out=" << ack.timed_out
-        << "): " << fstest::core::FormatWin32Error(ack.win32_error);
+    bool ack_out_untouched = false;
+    const FsctlOutcome ack =
+        AckOplockToNone(holder.get(), timeout_ms, &ack_out_untouched);
+    ASSERT_TRUE(canceler.Join(timeout_ms));
+    EXPECT_EQ(cancel_err->load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(
+               cancel_err->load(std::memory_order_acquire));
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockAckToNoneOutput(ack, ack_out_untouched));
 
     ASSERT_EQ(::WaitForSingleObject(opener_st->done.get(), timeout_ms),
-              WAIT_OBJECT_0)
-        << "iter=" << i;
-    ASSERT_TRUE(opener.Join(timeout_ms)) << "iter=" << i;
+              WAIT_OBJECT_0);
+    ASSERT_TRUE(opener.Join(timeout_ms));
     const DWORD err = opener_st->err.load(std::memory_order_acquire);
     if (err == ERROR_SUCCESS) {
       ++opened_count;
+      ASSERT_TRUE(opener_st->handle.valid());
+      std::vector<uint8_t> buf(kBlockSize, 0u);
+      DWORD read_bytes = 0;
+      ::SetLastError(ERROR_SUCCESS);
+      EXPECT_NE(::ReadFile(opener_st->handle.get(), buf.data(), kBlockSize,
+                           &read_bytes, nullptr),
+                FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+      EXPECT_EQ(read_bytes, kBlockSize);
+      EXPECT_TRUE(AllBytesEqual(buf.data(), kBlockSize, 0x11u));
+      opener_st->handle.reset();
     } else {
       ++cancelled_count;
       EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
-          << "iter=" << i << ": " << fstest::core::FormatWin32Error(err);
+          << fstest::core::FormatWin32Error(err);
     }
   }
+  EXPECT_EQ(opened_count + cancelled_count, race_iters);
   std::printf(
-      "[PendingRetryIrpOplockCancelRaces] iters=%d opened=%d "
+      "[CancelSynchronousCreateRacesOplockBreakAck] iters=%d opened=%d "
       "aborted=%d\n",
       race_iters, opened_count, cancelled_count);
 
-  // Subcase 3: After oplock break ack re-dispatches the retried create, gate
-  // ZwCreateFile, shrink its pending IRP timeout via DokanResetTimeout(1), and
-  // verify it completes cleanly when timed out.
-  {
-    fstest::core::UniqueHandle holder(::CreateFileW(
-        path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(holder.valid());
-    AsyncRequestGuard break_guard;
-    ASSERT_TRUE(
-        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_race_cancel.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
 
-    const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
-    auto retry_gate = CallbackGate::Create(wait_ms);
-    ASSERT_TRUE(retry_gate->valid());
-    fs->TrackGate(retry_gate);
-    auto reset_ok = std::make_shared<std::atomic<int>>(0);
-    const DWORD self_pid = ::GetCurrentProcessId();
-    fs->SetHook(FsOp::kCreate, [retry_gate, reset_ok, self_pid](
-                                   const OpContext &ctx, NTSTATUS *) {
-      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
-          ctx.normalized_path == L"\\OPLOCK.BIN") {
-        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
-          reset_ok->fetch_add(1, std::memory_order_acq_rel);
-        }
-        retry_gate->Enter();
+TEST(CancelSuite, RetriedCreateAfterOplockBreakTimesOut) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock.bin", std::vector<uint8_t>(kBlockSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"oplock.bin");
+  // Declare opener before holder/break_guard so early-ASSERT unwind releases
+  // the oplock before ~ScopedWorker() issues CancelSynchronousIo (avoids
+  // triggering GAP-01 during teardown on build 26100).
+  ScopedWorker opener(wait_ms);
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid());
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+  auto retry_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(retry_gate->valid());
+  fs->TrackGate(retry_gate);
+  auto reset_ok = std::make_shared<std::atomic<int>>(0);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kCreate, [retry_gate, reset_ok, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\OPLOCK.BIN") {
+      if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+        reset_ok->fetch_add(1, std::memory_order_acq_rel);
       }
-      return false;
-    });
+      retry_gate->Enter();
+    }
+    return false;
+  });
 
-    struct RetryState {
-      std::wstring target;
-      fstest::core::UniqueHandle done;
-      std::atomic<DWORD> err{ERROR_SUCCESS};
-    };
-    auto retry_st = std::make_shared<RetryState>();
-    retry_st->target = path;
-    retry_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
-                                        /*bInitialState=*/FALSE, nullptr));
-    ASSERT_TRUE(retry_st->done.valid());
-    ScopedWorker opener(wait_ms);
-    ASSERT_TRUE(opener.Start([retry_st] {
-      ::SetLastError(ERROR_SUCCESS);
-      fstest::core::UniqueHandle h(::CreateFileW(
-          retry_st->target.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
-          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-      retry_st->err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
-                          std::memory_order_release);
-      ::SetEvent(retry_st->done.get());
-    }));
+  struct RetryState {
+    std::wstring target;
+    fstest::core::UniqueHandle done;
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto retry_st = std::make_shared<RetryState>();
+  retry_st->target = path;
+  retry_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(retry_st->done.valid());
+  GateReleaseGuard gate_guard{retry_gate};
+  ASSERT_TRUE(opener.Start([retry_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(::CreateFileW(
+        retry_st->target.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    retry_st->err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
+                        std::memory_order_release);
+    ::SetEvent(retry_st->done.get());
+  }));
 
-    DWORD break_err = ERROR_SUCCESS;
-    ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
-                                    wait_ms, &break_err));
-    ASSERT_EQ(break_err, ERROR_SUCCESS)
-        << fstest::core::FormatWin32Error(break_err);
-    const IoctlOutcome ack = AckOplockToNone(holder.get(), wait_ms);
-    ASSERT_TRUE(ack.succeeded && !ack.timed_out)
-        << "ack failed (timed_out=" << ack.timed_out
-        << "): " << fstest::core::FormatWin32Error(ack.win32_error);
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(), wait_ms,
+                                  &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+  bool ack_out_untouched = false;
+  const FsctlOutcome ack =
+      AckOplockToNone(holder.get(), wait_ms, &ack_out_untouched);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockAckToNoneOutput(ack, ack_out_untouched));
 
-    const bool entered = retry_gate->WaitForEntries(1, wait_ms);
-    const DWORD done_wait =
-        entered ? ::WaitForSingleObject(retry_st->done.get(), wait_ms)
-                : WAIT_TIMEOUT;
-    retry_gate->ReleaseAll();
-    EXPECT_TRUE(retry_gate->WaitForDrain(wait_ms));
-    fs->ClearHooks();
-    holder.reset();
-    ASSERT_TRUE(opener.Join(wait_ms));
-    ASSERT_TRUE(entered)
-        << "Retried ZwCreateFile never entered the gated Create callback";
-    EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
-    ASSERT_EQ(done_wait, WAIT_OBJECT_0);
-    const DWORD err = retry_st->err.load(std::memory_order_acquire);
-    EXPECT_EQ(err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
-        << fstest::core::FormatWin32Error(err);
-  }
+  const bool entered = retry_gate->WaitForEntries(1, wait_ms);
+  const DWORD done_wait =
+      entered ? ::WaitForSingleObject(retry_st->done.get(), wait_ms)
+              : WAIT_TIMEOUT;
+  retry_gate->ReleaseAll();
+  EXPECT_TRUE(retry_gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(retry_gate->SafetyTimeoutCount(), 0);
+  fs->ClearHooks();
+  holder.reset();
+  ASSERT_TRUE(opener.Join(wait_ms));
+  ASSERT_TRUE(entered)
+      << "Retried ZwCreateFile never entered the gated Create callback";
+  EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+  ASSERT_EQ(done_wait, WAIT_OBJECT_0);
+  const DWORD err = retry_st->err.load(std::memory_order_acquire);
+  EXPECT_EQ(err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+      << fstest::core::FormatWin32Error(err);
 
   ASSERT_NO_FATAL_FAILURE(
-      AssertHealthyVolume(mount, L"post_oplock_cancel.txt"));
+      AssertHealthyVolume(mount, L"post_oplock_retry_timeout.txt"));
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 TEST(CancelSuite, IrpTimeoutRacesLateUserModeCompletion) {
   // Timeout sweep runs every DOKAN_CHECK_INTERVAL (5000 ms). Allow generous
-  // headroom even if the user passed a tighter --timeout-ms.
-  const DWORD wait_ms = std::max(GetTestConfig().timeout_ms, DWORD{20000});
+  // headroom even if the user passed a tighter --timeout-ms; when wait_ms is
+  // below the 300 s driver cap, MakeLongIrpTimeoutConfig keeps the mount's base
+  // IRP timeout strictly above wait_ms so expiration proves
+  // DokanResetTimeout(1) shortened the deadline.
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
   auto fs = ControllableFs::Create();
   fs->SeedFile(L"\\timeout.bin", std::vector<uint8_t>(kBlockSize * 2, 0x66u));
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring path = mount.Path(L"timeout.bin");
   fstest::core::UniqueHandle h(::CreateFileW(
@@ -1081,59 +1607,179 @@ TEST(CancelSuite, IrpTimeoutRacesLateUserModeCompletion) {
       OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
   ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
 
-  auto gate = CallbackGate::Create(wait_ms);
-  ASSERT_TRUE(gate->valid());
-  fs->TrackGate(gate);
-  auto reset_ok = std::make_shared<std::atomic<int>>(0);
-  auto hook = [gate, reset_ok](const OpContext &ctx, NTSTATUS *) {
-    if (ctx.normalized_path == L"\\TIMEOUT.BIN") {
-      if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
-        reset_ok->fetch_add(1, std::memory_order_acq_rel);
+  {
+    auto read_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+    auto write_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+    ASSERT_TRUE(read_gate->valid() && write_gate->valid());
+    fs->TrackGate(read_gate);
+    fs->TrackGate(write_gate);
+    auto reset_ok = std::make_shared<std::atomic<int>>(0);
+    auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [read_gate, reset_ok, flag_mismatch, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\TIMEOUT.BIN") {
+        if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0, kBlockSize)) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        read_gate->Enter();
       }
-      gate->Enter();
-    }
-    return false;
-  };
-  fs->SetHook(FsOp::kRead, hook);
-  fs->SetHook(FsOp::kWrite, hook);
+      return false;
+    });
+    fs->SetHook(FsOp::kWrite, [write_gate, reset_ok, flag_mismatch, self_pid](
+                                  const OpContext &ctx, NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\TIMEOUT.BIN") {
+        if (!HasExpectedDirectOverlappedFlags(ctx, kBlockSize, kBlockSize)) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        write_gate->Enter();
+      }
+      return false;
+    });
 
-  // Issue both read and write together so both expire on the same 5 s sweep
-  // (within DOKAN_MAIN_PULL_THREAD_COUNT_MIN == 2).
-  AsyncRequestGuard rd{h.get(), std::make_unique<AsyncRequest>(kBlockSize, 0)};
-  AsyncRequestGuard wr{h.get(),
-                       std::make_unique<AsyncRequest>(kBlockSize, kBlockSize)};
-  ASSERT_TRUE(rd.req->valid() && wr.req->valid());
-  std::memset(wr.req->buf.ptr, 0x66u, kBlockSize);
+    // Issue both read and write together so both expire on the same 5 s sweep
+    // (within DOKAN_MAIN_PULL_THREAD_COUNT_MIN == 2).
+    AsyncRequestGuard rd{h.get(),
+                         std::make_unique<AsyncRequest>(kBlockSize, 0)};
+    AsyncRequestGuard wr{
+        h.get(), std::make_unique<AsyncRequest>(kBlockSize, kBlockSize)};
+    GateReleaseGuard rd_guard{read_gate};
+    GateReleaseGuard wr_guard{write_gate};
+    ASSERT_TRUE(rd.req->valid() && wr.req->valid());
+    std::memset(rd.req->buf.ptr, 0xA5u, kBlockSize);
+    std::memset(wr.req->buf.ptr, 0x66u, kBlockSize);
 
-  ASSERT_TRUE(StartPendingRead(h.get(), rd.req.get(), kBlockSize));
-  ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kBlockSize));
-  ASSERT_TRUE(gate->WaitForEntries(2, wait_ms));
-  EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 2);
+    ASSERT_TRUE(StartPendingRead(h.get(), rd.req.get(), kBlockSize));
+    ASSERT_TRUE(StartPendingWrite(h.get(), wr.req.get(), kBlockSize));
+    ASSERT_TRUE(read_gate->WaitForEntries(1, wait_ms));
+    ASSERT_TRUE(write_gate->WaitForEntries(1, wait_ms));
+    EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 2);
 
-  DWORD rd_err = ERROR_SUCCESS;
-  DWORD wr_err = ERROR_SUCCESS;
-  const auto rd_wait =
-      WaitOverlappedError(h.get(), rd.req.get(), wait_ms, &rd_err);
-  const auto wr_wait =
-      WaitOverlappedError(h.get(), wr.req.get(), wait_ms, &wr_err);
+    DWORD rd_err = ERROR_SUCCESS;
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD rd_bytes = kBlockSize;
+    DWORD wr_bytes = kBlockSize;
+    const auto rd_wait =
+        WaitOverlappedError(h.get(), rd.req.get(), wait_ms, &rd_err, &rd_bytes);
+    const auto wr_wait =
+        WaitOverlappedError(h.get(), wr.req.get(), wait_ms, &wr_err, &wr_bytes);
 
-  // Deliver the late user-mode completions only after both timed out.
-  gate->ReleaseAll();
-  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
-  fs->ClearHooks();
+    // Deliver the late user-mode completions only after both timed out.
+    read_gate->ReleaseAll();
+    write_gate->ReleaseAll();
+    EXPECT_TRUE(read_gate->WaitForDrain(wait_ms));
+    EXPECT_TRUE(write_gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(read_gate->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(write_gate->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
+    fs->ClearHooks();
 
-  ASSERT_TRUE(rd_wait);
-  ASSERT_TRUE(wr_wait);
-  EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
-      << fstest::core::FormatWin32Error(rd_err);
-  EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
-      << fstest::core::FormatWin32Error(wr_err);
+    ASSERT_TRUE(rd_wait);
+    ASSERT_TRUE(wr_wait);
+    EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+        << fstest::core::FormatWin32Error(rd_err);
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(rd_bytes, 0u);
+    EXPECT_EQ(rd.req->ov.InternalHigh, 0u);
+    EXPECT_EQ(wr_bytes, 0u);
+    EXPECT_EQ(wr.req->ov.InternalHigh, 0u);
+    EXPECT_TRUE(AllBytesEqual(rd.req->buf.ptr, kBlockSize, 0xA5u));
+  }
 
   // Keepalive remains active across DokanCreateFileSystem, so subsequent I/O
   // must succeed on both the handle and the volume.
   ASSERT_NO_FATAL_FAILURE(AssertHealthyDirectRead(h.get(), 0x66u, wait_ms));
   h.reset();
   ASSERT_NO_FATAL_FAILURE(AssertHealthyVolume(mount, L"post_timeout.txt"));
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+TEST(CancelSuite, ResetTimeoutExtendsPendingIrpDeadline) {
+  constexpr DWORD kExtendTimeoutMs = 45000u;
+  // Exceeds the minimum 15 s base timeout plus two 5 s DOKAN_CHECK_INTERVAL
+  // sweeps (covering one wake-from-sleep skipped sweep on a stalled guest) plus
+  // 1 s margin so remaining pending proves DokanResetTimeout extended the
+  // deadline while staying well below kExtendTimeoutMs.
+  constexpr DWORD kHoldPastBaseMs = kMinIrpTimeoutMs + 11000u;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\extend.bin", std::vector<uint8_t>(kBlockSize, 0x66u));
+
+  MountConfig cfg;
+  cfg.timeout_ms = kMinIrpTimeoutMs;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"extend.bin");
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  {
+    auto gate = CallbackGate::Create(
+        ClampGateSafetyTimeoutMs(std::max(wait_ms, kHoldPastBaseMs)));
+    ASSERT_TRUE(gate->valid());
+    fs->TrackGate(gate);
+    auto reset_ok = std::make_shared<std::atomic<int>>(0);
+    auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [gate, reset_ok, flag_mismatch, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\EXTEND.BIN") {
+        if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0, kBlockSize)) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (GetDokanApi().ResetTimeout(kExtendTimeoutMs, ctx.file_info) !=
+            FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        gate->Enter();
+      }
+      return false;
+    });
+
+    AsyncRequestGuard rd{h.get(),
+                         std::make_unique<AsyncRequest>(kBlockSize, 0)};
+    GateReleaseGuard gate_guard{gate};
+    ASSERT_TRUE(rd.req->valid());
+    ASSERT_TRUE(StartPendingRead(h.get(), rd.req.get(), kBlockSize));
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+
+    EXPECT_EQ(::WaitForSingleObject(rd.req->event.get(), kHoldPastBaseMs),
+              WAIT_TIMEOUT);
+    gate->ReleaseAll();
+    EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+    EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
+    fs->ClearHooks();
+
+    DWORD rd_err = ERROR_SUCCESS;
+    DWORD rd_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(h.get(), rd.req.get(), wait_ms, &rd_err,
+                                    &rd_bytes));
+    EXPECT_EQ(rd_err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(rd_err);
+    EXPECT_EQ(rd_bytes, kBlockSize);
+    EXPECT_TRUE(AllBytesEqual(rd.req->buf.ptr, kBlockSize, 0x66u));
+  }
+
+  h.reset();
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }
 
@@ -1287,7 +1933,7 @@ void RunCreateOrphanSubcase(const CreateOrphanSpec &spec,
         << fstest::core::FormatWin32Error(::GetLastError());
   }
 
-  auto gate = CallbackGate::Create(sweep_wait_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(sweep_wait_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
 
@@ -1348,6 +1994,7 @@ void RunCreateOrphanSubcase(const CreateOrphanSpec &spec,
   // STATUS_SUCCESS + non-zero Context reply arrives after PendingIrp removal.
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(sweep_wait_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
   ASSERT_TRUE(opener.Join(sweep_wait_ms));
 
   ASSERT_TRUE(entered) << "Gated ZwCreateFile never entered callback";
@@ -1388,7 +2035,8 @@ TEST(CancelSuite, TimedOutCreateUnwindsShareAccessAndDeletePending) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(sweep_wait_ms), &error))
+      << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   // Keep a metadata-only handle open across the timed-out exclusive create and
@@ -1470,7 +2118,8 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(sweep_wait_ms), &error))
+      << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const DWORD orphan_wait_ms = std::min<DWORD>(timeout_ms, kXfailOrphanWaitMs);
@@ -1559,35 +2208,40 @@ void AssertLargeOverlappedWrite(HANDLE handle, uint64_t offset, uint8_t seed,
 
 void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
                                  DWORD timeout_ms) {
+  ASSERT_LE(iterations, 100);
   BarrierCancelDriver canceler(handle, timeout_ms);
   ASSERT_TRUE(canceler.Start());
 
   AsyncRequestGuard wr{handle, std::make_unique<AsyncRequest>(kLargeWriteSize)};
   ASSERT_TRUE(wr.req->valid());
-  FillLargePattern(wr.req->buf.ptr, kLargeWriteSize, 0x51u);
 
+  int sync_ok_count = 0;
+  int pending_count = 0;
   int ok_count = 0;
   int abort_count = 0;
   for (int i = 0; i < iterations; ++i) {
     wr.req->Reset(0);
+    FillLargePattern(wr.req->buf.ptr, kLargeWriteSize,
+                     static_cast<uint8_t>(0x51u + i));
     DWORD immediate = 0;
     ::SetLastError(ERROR_SUCCESS);
     const BOOL ok = ::WriteFile(handle, wr.req->buf.ptr, kLargeWriteSize,
                                 &immediate, &wr.req->ov);
     if (ok != FALSE) {
-      ++ok_count;
+      ++sync_ok_count;
       EXPECT_EQ(immediate, kLargeWriteSize) << "iter=" << i;
       continue;
     }
     const DWORD start_err = ::GetLastError();
     ASSERT_EQ(start_err, static_cast<DWORD>(ERROR_IO_PENDING))
         << "iter=" << i << ": " << fstest::core::FormatWin32Error(start_err);
+    ++pending_count;
     wr.req->pending = true;
 
     canceler.RaceCancel(&wr.req->ov);
 
     DWORD err = ERROR_SUCCESS;
-    DWORD bytes = 0;
+    DWORD bytes = kLargeWriteSize;
     ASSERT_TRUE(
         WaitOverlappedError(handle, wr.req.get(), timeout_ms, &err, &bytes))
         << "iter=" << i;
@@ -1598,13 +2252,23 @@ void RunLargeWriteCancelRaceLoop(HANDLE handle, int iterations,
       ++abort_count;
       EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
           << "iter=" << i << ": " << fstest::core::FormatWin32Error(err);
+      EXPECT_EQ(bytes, 0u) << "iter=" << i;
+      EXPECT_EQ(wr.req->ov.InternalHigh, 0u) << "iter=" << i;
     }
   }
   ASSERT_TRUE(canceler.Join(timeout_ms));
+  EXPECT_EQ(canceler.unexpected_cancel_error(),
+            static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(canceler.unexpected_cancel_error());
+  if (iterations > 0) {
+    EXPECT_GT(pending_count, 0);
+  }
+  EXPECT_EQ(sync_ok_count + ok_count + abort_count, iterations);
+  EXPECT_EQ(sync_ok_count + pending_count, iterations);
   std::printf(
-      "[LargeNonBufferedWriteCancelRacesEventWrite] iters=%d ok=%d "
-      "aborted=%d\n",
-      iterations, ok_count, abort_count);
+      "[LargeNonBufferedWriteCancelRacesEventWrite] iters=%d sync_ok=%d "
+      "pending=%d ok=%d aborted=%d\n",
+      iterations, sync_ok_count, pending_count, ok_count, abort_count);
 }
 
 // Regression guard (#1403): exercises the > EVENT_CONTEXT_MAX_SIZE (32 KiB)
@@ -1639,25 +2303,35 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
     ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
     EXPECT_EQ(
         std::memcmp(stored.data(), expected_first.data(), kLargeWriteSize), 0);
+    EXPECT_TRUE(
+        AllBytesEqual(stored.data() + kLargeWriteSize, kLargeWriteSize, 0u));
 
     // 2. Gated 64 KiB write cancelled via CancelIoEx while parked in WriteFile.
     {
-      auto gate = CallbackGate::Create(timeout_ms);
+      const DWORD self_pid = ::GetCurrentProcessId();
+      auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
       ASSERT_TRUE(gate->valid());
       fs->TrackGate(gate);
+      auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
       ScopedClearHooks clear_hooks{fs};
-      fs->SetHook(FsOp::kWrite,
-                  [gate](const OpContext &ctx, NTSTATUS *status_out) {
-                    if (ctx.normalized_path == L"\\LARGE_WRITE.BIN") {
-                      gate->Enter();
-                      // Return STATUS_CANCELLED so the late callback does not
-                      // race the follow-up write to the same offset in
-                      // ControllableFs after WaitForDrain returns.
-                      *status_out = STATUS_CANCELLED;
-                      return true;
-                    }
-                    return false;
-                  });
+      fs->SetHook(FsOp::kWrite, [gate, flag_mismatch, self_pid](
+                                    const OpContext &ctx,
+                                    NTSTATUS *status_out) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\LARGE_WRITE.BIN") {
+          if (!HasExpectedDirectOverlappedFlags(ctx, kLargeWriteSize,
+                                                kLargeWriteSize)) {
+            flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+          }
+          gate->Enter();
+          // Return STATUS_CANCELLED so the late callback does not
+          // race the follow-up write to the same offset in
+          // ControllableFs after WaitForDrain returns.
+          *status_out = STATUS_CANCELLED;
+          return true;
+        }
+        return false;
+      });
       // Declare wr before gate_guard so scope unwind releases the gate before
       // AsyncRequestGuard::CancelAndDrain waits for the overlapped write.
       AsyncRequestGuard wr{h.get(), std::make_unique<AsyncRequest>(
@@ -1672,15 +2346,31 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
           << fstest::core::FormatWin32Error(::GetLastError());
 
       DWORD wr_err = ERROR_SUCCESS;
-      EXPECT_TRUE(
-          WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err));
-      EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
-          << fstest::core::FormatWin32Error(wr_err);
+      DWORD wr_bytes = kLargeWriteSize;
+      const auto wr_wait = WaitOverlappedError(h.get(), wr.req.get(),
+                                               timeout_ms, &wr_err, &wr_bytes);
+      EXPECT_TRUE(wr_wait);
+      if (wr_wait) {
+        EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+            << fstest::core::FormatWin32Error(wr_err);
+        EXPECT_EQ(wr_bytes, 0u);
+        EXPECT_EQ(wr.req->ov.InternalHigh, 0u);
+      }
 
       gate->ReleaseAll();
       EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+      EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+      EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
       fs->ClearHooks();
     }
+
+    stored.clear();
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write.bin", &stored));
+    ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+    EXPECT_EQ(
+        std::memcmp(stored.data(), expected_first.data(), kLargeWriteSize), 0);
+    EXPECT_TRUE(
+        AllBytesEqual(stored.data() + kLargeWriteSize, kLargeWriteSize, 0u));
 
     // Verify follow-up 64 KiB write commits cleanly after gated cancellation.
     ASSERT_NO_FATAL_FAILURE(AssertLargeOverlappedWrite(h.get(), kLargeWriteSize,
@@ -1690,6 +2380,8 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
     stored.clear();
     ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write.bin", &stored));
     ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+    EXPECT_EQ(
+        std::memcmp(stored.data(), expected_first.data(), kLargeWriteSize), 0);
     EXPECT_EQ(std::memcmp(stored.data() + kLargeWriteSize,
                           expected_second.data(), kLargeWriteSize),
               0);
@@ -1717,14 +2409,24 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
     ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
 
     DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kLargeWriteSize;
+    ULONG_PTR wr_internal_high = kLargeWriteSize;
     ::testing::AssertionResult wait_res = ::testing::AssertionFailure();
     {
-      auto gate = CallbackGate::Create(timeout_ms);
+      const DWORD self_pid = ::GetCurrentProcessId();
+      auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
       ASSERT_TRUE(gate->valid());
       fs->TrackGate(gate);
+      auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
       ScopedClearHooks clear_hooks{fs};
-      fs->SetHook(FsOp::kWrite, [gate](const OpContext &ctx, NTSTATUS *) {
-        if (ctx.normalized_path == L"\\LARGE_UNMOUNT.BIN") {
+      fs->SetHook(FsOp::kWrite, [gate, flag_mismatch, self_pid](
+                                    const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\LARGE_UNMOUNT.BIN") {
+          if (!HasExpectedDirectOverlappedFlags(ctx, /*offset=*/0,
+                                                kLargeWriteSize)) {
+            flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+          }
           gate->Enter();
         }
         return false;
@@ -1743,15 +2445,23 @@ TEST(CancelSuite, LargeNonBufferedOverlappedWriteCancelAndUnmount) {
 
       EXPECT_NE(GetDokanApi().RemoveMountPoint(mount.mount_point().c_str()),
                 FALSE);
-      wait_res =
-          WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err);
+      wait_res = WaitOverlappedError(h.get(), wr.req.get(), timeout_ms, &wr_err,
+                                     &wr_bytes);
+      if (wait_res) {
+        wr_internal_high = wr.req->ov.InternalHigh;
+      }
       gate->ReleaseAll();
       EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+      EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+      EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
     }
     h.reset();
 
     ASSERT_TRUE(wait_res);
-    EXPECT_NE(wr_err, ERROR_SUCCESS);
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+    EXPECT_EQ(wr_internal_high, 0u);
     ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
   }
 }
@@ -1789,6 +2499,17 @@ TEST(CancelSuite, LargeNonBufferedWriteCancelRacesEventWrite) {
   std::vector<uint8_t> stored;
   ASSERT_TRUE(fs->ReadNodeBytes(L"\\large_write_race.bin", &stored));
   ASSERT_EQ(stored.size(), kLargeWriteSize * 2);
+  const uint8_t first_seed = stored[0];
+  if (first_seed == 0u) {
+    EXPECT_TRUE(AllBytesEqual(stored.data(), kLargeWriteSize, 0u));
+  } else {
+    EXPECT_GE(first_seed, static_cast<uint8_t>(0x51u));
+    EXPECT_LT(first_seed, static_cast<uint8_t>(0x51u + race_iters));
+    std::vector<uint8_t> expected_first(kLargeWriteSize, 0u);
+    FillLargePattern(expected_first.data(), kLargeWriteSize, first_seed);
+    EXPECT_EQ(
+        std::memcmp(stored.data(), expected_first.data(), kLargeWriteSize), 0);
+  }
   EXPECT_EQ(std::memcmp(stored.data() + kLargeWriteSize, expected_second.data(),
                         kLargeWriteSize),
             0);

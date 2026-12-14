@@ -61,6 +61,7 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | Unfiled | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
+| [GAP-34](#gap-34-canceled-oplock-break-wait-create-calls-ioremoveshareaccess-unconditionally) | Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally | Unfiled | High |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -74,14 +75,19 @@ On Windows Server 2025 (build `26100`), canceling a synchronous `IRP_MJ_CREATE`
 parked waiting for an oplock break (`PendingRetryIrp` /
 `DokanRetryCreateAfterOplockBreak` / `DokanQueueAsyncCancelCreateIrp`) hangs the
 guest past the 300 s CI idle timeout and triggers host NMI crash capture. The
-same test passes on Windows Server 2016 (`14393`), 2019 (`17763`), 2022
-(`20348`), and Windows 11 25H2 (`26200`) under Driver Verifier.
+non-canceling slices (`OpenRequiringOplockReturnsCannotBreakOplock` and
+`RetriedCreateAfterOplockBreakTimesOut`) remain unbaselined and run live on
+build `26100`; only the two cancellation subtests are skipped until `#1496`
+narrows and fixes the hang. The former combined test passed on Windows Server
+2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2 (`26200`)
+under Driver Verifier.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
-- `CancelSuite.PendingRetryIrpOplockCancelRaces` (`dokan_driver`) (`skip_crash`, build `== 26100`)
+- `CancelSuite.CancelSynchronousCreateBlockedInOplockBreak` (`dokan_driver`) (`skip_crash`, build `== 26100`)
+- `CancelSuite.CancelSynchronousCreateRacesOplockBreakAck` (`dokan_driver`) (`skip_crash`, build `== 26100`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -599,5 +605,35 @@ retire the ancestor pair alongside `GAP-17`).
 
 - `NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 - `NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-34: Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally
+
+**Tracking Issue:** Unfiled
+
+When `DokanCheckShareAccess` fails with `STATUS_SHARING_VIOLATION` and
+`FsRtlOplockBreakH` returns `STATUS_PENDING` (`sys/create.c:1026-1077`),
+`DokanDispatchCreate` leaves before calling `IoUpdateShareAccess` or setting the
+stack-local `unwindShareAccess` flag (`sys/create.c:1152-1160`). If the parked
+create IRP is then canceled, `DokanRetryCreateAfterOplockBreak` routes it
+through `DokanRegisterAsyncCreateFailure` (`sys/event.c:592-603`) and
+`DokanCancelCreateIrp` (`sys/dispatch.c:54-86`) into `DokanCompleteCreate`
+(`sys/create.c:1394-1402`), which unconditionally calls
+`IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess)` at
+`sys/create.c:1397` even though share access was never added to the FCB. While a
+metadata-only handle keeps `fcb->OpenCount >= 1`, closing the original holder
+and opening the file exclusively fails with `STATUS_SHARING_VIOLATION`
+(`0xC0000043`). The test skips strictly on Windows build `26100` to avoid the
+`GAP-01` (`#1496`) guest hang until that issue is resolved, while executing live
+as a plain `XFAIL` on all other builds under `--xpass-policy=fail`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

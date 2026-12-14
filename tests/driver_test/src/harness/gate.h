@@ -143,6 +143,16 @@ struct BarrierAbortGuard {
   BarrierAbortGuard &operator=(const BarrierAbortGuard &) = delete;
 };
 
+// Scales a wait timeout by 3x (clamped below INFINITE) for CallbackGate safety
+// timers so a gate does not auto-release on the exact same deadline the test
+// uses to verify cancellation or unmount unblocking.
+inline DWORD ClampGateSafetyTimeoutMs(DWORD timeout_ms) noexcept {
+  const uint64_t tripled = static_cast<uint64_t>(timeout_ms) * 3u;
+  return (tripled >= static_cast<uint64_t>(INFINITE))
+             ? (INFINITE - 1u)
+             : static_cast<DWORD>(tripled);
+}
+
 // Waits for `delay_ms` using a private waitable event rather than Sleep().
 void WaitBoundedMs(DWORD delay_ms) noexcept;
 
