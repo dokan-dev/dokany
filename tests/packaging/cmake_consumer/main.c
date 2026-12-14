@@ -7,16 +7,17 @@
 int main(void) {
   ULONG version = DokanVersion();
   printf("DokanVersion=%lu\n", (unsigned long)version);
-  if (version < 300) {
-    fprintf(stderr, "Expected DokanVersion() >= 300, got %lu\n",
-            (unsigned long)version);
+  if (version != DOKAN_VERSION) {
+    fprintf(stderr, "Expected DokanVersion() == %lu, got %lu\n",
+            (unsigned long)DOKAN_VERSION, (unsigned long)version);
     return 1;
   }
 #ifdef DOKAN_TEST_FUSE
   int fuse_ver = fuse_version();
   printf("FuseVersion=%d\n", fuse_ver);
-  if (fuse_ver <= 0) {
-    fprintf(stderr, "Expected fuse_version() > 0, got %d\n", fuse_ver);
+  if (fuse_ver != FUSE_VERSION) {
+    fprintf(stderr, "Expected fuse_version() == %d, got %d\n", FUSE_VERSION,
+            fuse_ver);
     return 1;
   }
 #endif

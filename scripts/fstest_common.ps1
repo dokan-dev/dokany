@@ -835,6 +835,93 @@ function Invoke-DokanIfsTest {
     Write-Output 'IFSTest finished'
 }
 
+function Resolve-DokanCtlExecutable {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot
+    )
+
+    $candidates = @()
+    if ($env:DokanLibrary3) {
+        $candidates += (Join-Path -Path $env:DokanLibrary3 -ChildPath 'dokanctl.exe')
+    }
+    $candidates += @(
+        (Join-Path -Path $RepoRoot -ChildPath 'x64\Release\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'x64\Debug\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Release\dokanctl.exe'),
+        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Debug\dokanctl.exe')
+    )
+    $found = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($null -eq $found) {
+        Write-Warning "dokanctl.exe not found (searched: $($candidates -join ', ')); falling back to direct termination."
+        return ''
+    }
+    return [string]$found
+}
+
+function Invoke-DokanGracefulUnmount {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+        [Parameter(Mandatory = $true)]
+        [string]$DokanDriveLetter,
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot
+    )
+
+    $dokanCtl = Resolve-DokanCtlExecutable -RepoRoot $RepoRoot
+    $unmounted = $false
+    if (-not [string]::IsNullOrEmpty($dokanCtl)) {
+        $unmountTarget = if ($Destination -like '\\*') { "$($DokanDriveLetter):" } else { $Destination.TrimEnd('\', '/') }
+        $ctlProc = Start-Process -FilePath $dokanCtl -ArgumentList "/u `"$unmountTarget`"" -WindowStyle Hidden -PassThru
+        if ($ctlProc) {
+            try {
+                $null = $ctlProc.Handle
+                if (-not $ctlProc.WaitForExit(10000)) {
+                    Stop-Process -Id $ctlProc.Id -Force -ErrorAction SilentlyContinue
+                }
+            } finally {
+                $ctlProc.Dispose()
+            }
+        }
+        $unmounted = $Process.WaitForExit(10000)
+    }
+
+    if (-not $unmounted -and -not $Process.HasExited -and $Process.CloseMainWindow()) {
+        $unmounted = $Process.WaitForExit(4000)
+    }
+    return ($unmounted -or $Process.HasExited)
+}
+
+function Get-DokanProcessExitError {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+        [Parameter(Mandatory = $true)]
+        [string]$PhaseDescription
+    )
+
+    $Process.WaitForExit()
+    $exitCode = $Process.ExitCode
+    if ($null -eq $exitCode) {
+        return "Mount process PID $($Process.Id) ($Destination) $PhaseDescription with unavailable exit code (process handle was not cached before exit)."
+    }
+    if ($exitCode -ne 0) {
+        return "Mount process PID $($Process.Id) ($Destination) $PhaseDescription with non-zero exit code $exitCode."
+    }
+    return ''
+}
+
 function Stop-DokanMountProcess {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -845,49 +932,45 @@ function Stop-DokanMountProcess {
         [Parameter(Mandatory = $true)]
         [string]$DokanDriveLetter,
         [Parameter(Mandatory = $true)]
-        [string]$RepoRoot
+        [string]$RepoRoot,
+        [switch]$SuppressFailure
     )
 
-    if (-not $Process -or $Process.HasExited) {
+    if (-not $Process) {
         return
     }
     if (-not $PSCmdlet.ShouldProcess("PID $($Process.Id) ($Destination)", 'Stop Dokan mount process')) {
         return
     }
 
-    $dokanCtlCandidates = @()
-    if ($env:DokanLibrary3) {
-        $dokanCtlCandidates += (Join-Path -Path $env:DokanLibrary3 -ChildPath 'dokanctl.exe')
-    }
-    $dokanCtlCandidates += @(
-        (Join-Path -Path $RepoRoot -ChildPath 'x64\Release\dokanctl.exe'),
-        (Join-Path -Path $RepoRoot -ChildPath 'x64\Debug\dokanctl.exe'),
-        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Release\dokanctl.exe'),
-        (Join-Path -Path $RepoRoot -ChildPath 'Win32\Debug\dokanctl.exe')
-    )
-    $dokanCtl = $dokanCtlCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    $unmounted = $false
-    if ($dokanCtl) {
-        $unmountTarget = if ($Destination -like '\\*') { "$($DokanDriveLetter):" } else { $Destination.TrimEnd('\', '/') }
-        $ctlProc = Start-Process -FilePath $dokanCtl -ArgumentList "/u `"$unmountTarget`"" -WindowStyle Hidden -PassThru
-        if ($ctlProc -and -not $ctlProc.WaitForExit(10000)) {
-            Stop-Process -Id $ctlProc.Id -Force -ErrorAction SilentlyContinue
-        }
-        $unmounted = $Process.WaitForExit(10000)
+    $teardownError = ''
+    if ($Process.HasExited) {
+        $teardownError = Get-DokanProcessExitError -Process $Process -Destination $Destination -PhaseDescription 'already exited before unmount'
     } else {
-        Write-Warning "dokanctl.exe not found (searched: $($dokanCtlCandidates -join ', ')); falling back to direct termination of mount process PID $($Process.Id)."
-    }
-
-    if (-not $unmounted -and -not $Process.HasExited) {
-        if ($Process.CloseMainWindow()) {
-            $unmounted = $Process.WaitForExit(4000)
+        $unmountArgs = @{
+            Process          = $Process
+            Destination      = $Destination
+            DokanDriveLetter = $DokanDriveLetter
+            RepoRoot         = $RepoRoot
+        }
+        $unmounted = Invoke-DokanGracefulUnmount @unmountArgs
+        if (-not $unmounted -and -not $Process.HasExited) {
+            Write-Warning "Force-stopping mount process $($Process.Id) after unmount timeout."
+            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+            $Process.WaitForExit(5000) | Out-Null
+            $teardownError = "Mount process PID $($Process.Id) ($Destination) timed out during unmount and required force-termination."
+        } else {
+            $teardownError = Get-DokanProcessExitError -Process $Process -Destination $Destination -PhaseDescription 'exited during unmount'
         }
     }
 
-    if (-not $unmounted -and -not $Process.HasExited) {
-        Write-Warning "Force-stopping mount process $($Process.Id) after unmount timeout."
-        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-        $Process.WaitForExit(5000) | Out-Null
+    if ([string]::IsNullOrEmpty($teardownError)) {
+        return
+    }
+    if ($SuppressFailure) {
+        Write-Warning $teardownError
+    } else {
+        throw $teardownError
     }
 }
 

@@ -1441,6 +1441,31 @@ if (`$n -eq 1) {
         Copy-Item -LiteralPath $uncJsonPath -Destination (Join-Path $emitDirFull 'ps_07_unc_skipped.json') -Force
     }
 
+    # Stop-DokanMountProcess fails closed on pre-exited non-zero processes unless -SuppressFailure is passed.
+    $shellExe = if ($env:OS -eq 'Windows_NT') { 'powershell.exe' } else { 'pwsh' }
+    $badProc = Start-Process -FilePath $shellExe -ArgumentList @('-NoProfile', '-Command', 'exit 7') -PassThru
+    $null = $badProc.Handle
+    $badProc.WaitForExit()
+    $stopThrew = $false
+    try {
+        Stop-DokanMountProcess -Process $badProc -Destination 'M:' -DokanDriveLetter 'M' -RepoRoot $ifsTmpDir
+    } catch {
+        if ($_.Exception.Message -match 'non-zero exit code 7') {
+            $stopThrew = $true
+        }
+    }
+    if (-not $stopThrew) {
+        throw 'Stop-DokanMountProcess did not fail on pre-exited non-zero mount process'
+    }
+    Stop-DokanMountProcess -Process $badProc -Destination 'M:' -DokanDriveLetter 'M' -RepoRoot $ifsTmpDir -SuppressFailure -WarningAction SilentlyContinue
+    $badProc.Dispose()
+
+    $okProc = Start-Process -FilePath $shellExe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -PassThru
+    $null = $okProc.Handle
+    $okProc.WaitForExit()
+    Stop-DokanMountProcess -Process $okProc -Destination 'M:' -DokanDriveLetter 'M' -RepoRoot $ifsTmpDir
+    $okProc.Dispose()
+
     Write-Output 'scripts/ci/test_ifstest_baseline.ps1 unit & AST contract tests passed.'
 } finally {
     Pop-Location

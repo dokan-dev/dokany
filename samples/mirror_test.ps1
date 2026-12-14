@@ -336,6 +336,8 @@ foreach ($mirror in $Mirrors) {
 		}
 
 		$app = Start-Process -PassThru -FilePath $mirror -ArgumentList "/r `"$MirrorDir`" $command"
+		$null = $app.Handle
+		$testBodySucceeded = $false
 		try {
 			# When mirror finished mounting, Test-Path will return success.
 			$count = 20;
@@ -393,12 +395,22 @@ foreach ($mirror in $Mirrors) {
 					-XpassPolicy $ifsTestPaths.EffectiveXpassPolicy `
 					-FailurePolicy $IfsTestFailurePolicy
 			}
+			$testBodySucceeded = $true
 		} finally {
-			Stop-DokanMountProcess `
-				-Process $app `
-				-Destination $destination `
-				-DokanDriveLetter $DokanDriverLetter `
-				-RepoRoot $repoRoot
+			try {
+				$stopArgs = @{
+					Process          = $app
+					Destination      = $destination
+					DokanDriveLetter = $DokanDriverLetter
+					RepoRoot         = $repoRoot
+					SuppressFailure  = (-not $testBodySucceeded)
+				}
+				Stop-DokanMountProcess @stopArgs
+			} finally {
+				if ($null -ne $app) {
+					$app.Dispose()
+				}
+			}
 		}
 		Write-Output "Test mirror $mirror ended."
 	}
