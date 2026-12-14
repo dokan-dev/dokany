@@ -679,8 +679,24 @@ core::NtResult<std::vector<core::EaEntry>> QueryAllEas(HANDLE handle,
                                       static_cast<ULONG>(out_buf.size()),
                                       /*return_single_entry=*/FALSE, nullptr, 0,
                                       nullptr, /*restart_scan=*/TRUE);
+  result.information = iosb.information;
   if (nt::NtSuccess(result.status)) {
-    result.value = core::ParseEaBuffer(out_buf.data(), iosb.information);
+    if (result.status != STATUS_SUCCESS) {
+      result.status = STATUS_DATA_ERROR;
+      return result;
+    }
+    if (static_cast<size_t>(iosb.information) > out_buf.size()) {
+      result.status = STATUS_INFO_LENGTH_MISMATCH;
+      return result;
+    }
+    std::string parse_err;
+    auto parsed = core::ParseEaBuffer(
+        out_buf.data(), static_cast<size_t>(iosb.information), &parse_err);
+    if (!parse_err.empty()) {
+      result.status = STATUS_DATA_ERROR;
+      return result;
+    }
+    result.value = std::move(parsed);
   }
   return result;
 }
@@ -3115,9 +3131,12 @@ TEST_F(InfoQueriesTest, ExtendedAttributesSetAndQuery) {
       if (st == nt::kStatusNoMoreEas) {
         break;
       }
-      ASSERT_NT_SUCCESS(st);
-      const std::vector<core::EaEntry> single =
-          core::ParseEaBuffer(out_buf.data(), iosb.information);
+      ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+      ASSERT_LE(static_cast<size_t>(iosb.information), out_buf.size());
+      std::string parse_err;
+      const std::vector<core::EaEntry> single = core::ParseEaBuffer(
+          out_buf.data(), static_cast<size_t>(iosb.information), &parse_err);
+      ASSERT_TRUE(parse_err.empty()) << parse_err;
       ASSERT_EQ(single.size(), size_t{1});
       walked_names.push_back(single[0].name);
     }
@@ -3131,9 +3150,12 @@ TEST_F(InfoQueriesTest, ExtendedAttributesSetAndQuery) {
         fh.value->get(), &iosb, out_buf.data(),
         static_cast<ULONG>(out_buf.size()), /*return_single_entry=*/TRUE,
         nullptr, 0, nullptr, /*restart_scan=*/TRUE);
-    ASSERT_NT_SUCCESS(st);
-    const std::vector<core::EaEntry> restarted =
-        core::ParseEaBuffer(out_buf.data(), iosb.information);
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(iosb.information), out_buf.size());
+    std::string parse_err;
+    const std::vector<core::EaEntry> restarted = core::ParseEaBuffer(
+        out_buf.data(), static_cast<size_t>(iosb.information), &parse_err);
+    ASSERT_TRUE(parse_err.empty()) << parse_err;
     ASSERT_EQ(restarted.size(), size_t{1});
     EXPECT_EQ(restarted[0].name, walked_names[0]);
   }
@@ -3250,10 +3272,13 @@ TEST_F(InfoQueriesTest, ExtendedAttributesEaListQueryReturnsRequestedSubset) {
       static_cast<ULONG>(out_buf.size()), /*return_single_entry=*/FALSE,
       get_ea_list.data(), static_cast<ULONG>(get_ea_list.size()), nullptr,
       /*restart_scan=*/TRUE);
-  ASSERT_NT_SUCCESS(st);
+  ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+  ASSERT_LE(static_cast<size_t>(iosb.information), out_buf.size());
 
-  const std::vector<core::EaEntry> subset =
-      core::ParseEaBuffer(out_buf.data(), iosb.information);
+  std::string parse_err;
+  const std::vector<core::EaEntry> subset = core::ParseEaBuffer(
+      out_buf.data(), static_cast<size_t>(iosb.information), &parse_err);
+  ASSERT_TRUE(parse_err.empty()) << parse_err;
   ASSERT_EQ(subset.size(), size_t{2});
   const core::EaEntry *e1 = FindEa(subset, "EA_ONE");
   const core::EaEntry *e3 = FindEa(subset, "EA_THREE");

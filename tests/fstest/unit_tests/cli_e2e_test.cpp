@@ -877,6 +877,71 @@ TEST_F(CliE2eTest, ValidateBaselineCommittedManifestsAndRejectsUnknownIds) {
   EXPECT_NE(bad.stderr_text.find("CreateOpenTest.DoesNotExistAtAll"),
             std::string::npos)
       << bad.stderr_text;
+
+  // Unreferenced abstract target with missing extends, cycle, bad
+  // remove_xfails, or multiple unknown test IDs must fail --validate-baseline
+  // with exit 2.
+  const std::wstring bad_abs_ext = WriteBaselineFile(L"bad_abs_ext.json", R"({
+    "schema_version": 1,
+    "targets": {
+      "unused_abs": { "abstract": true, "extends": "no_such_parent" },
+      "t": { "xfails": {} }
+    }
+  })");
+  EXPECT_EQ(RunCliSubprocess(exe_path_, {L"--validate-baseline=" + bad_abs_ext})
+                .exit_code,
+            2UL);
+
+  const std::wstring bad_abs_cyc = WriteBaselineFile(L"bad_abs_cyc.json", R"({
+    "schema_version": 1,
+    "targets": {
+      "a": { "abstract": true, "extends": "b" },
+      "b": { "abstract": true, "extends": "a" },
+      "t": { "xfails": {} }
+    }
+  })");
+  EXPECT_EQ(RunCliSubprocess(exe_path_, {L"--validate-baseline=" + bad_abs_cyc})
+                .exit_code,
+            2UL);
+
+  const std::wstring bad_abs_rem = WriteBaselineFile(L"bad_abs_rem.json", R"({
+    "schema_version": 1,
+    "targets": {
+      "base": { "abstract": true, "xfails": {} },
+      "child": {
+        "abstract": true,
+        "extends": "base",
+        "remove_xfails": ["CreateOpenTest.CreateNewSucceedsAndRejectsExisting"]
+      },
+      "t": { "xfails": {} }
+    }
+  })");
+  EXPECT_EQ(RunCliSubprocess(exe_path_, {L"--validate-baseline=" + bad_abs_rem})
+                .exit_code,
+            2UL);
+
+  const std::wstring bad_abs_ids = WriteBaselineFile(L"bad_abs_ids.json", R"({
+    "schema_version": 1,
+    "targets": {
+      "unused_abs": {
+        "abstract": true,
+        "xfails": {
+          "CreateOpenTest.MissingOne": { "reason": "typo 1" },
+          "CreateOpenTest.MissingTwo": { "reason": "typo 2" }
+        }
+      },
+      "t": { "xfails": {} }
+    }
+  })");
+  const SubprocessResult abs_ids_res =
+      RunCliSubprocess(exe_path_, {L"--validate-baseline=" + bad_abs_ids});
+  EXPECT_EQ(abs_ids_res.exit_code, 2UL);
+  EXPECT_NE(abs_ids_res.stderr_text.find("CreateOpenTest.MissingOne"),
+            std::string::npos)
+      << abs_ids_res.stderr_text;
+  EXPECT_NE(abs_ids_res.stderr_text.find("CreateOpenTest.MissingTwo"),
+            std::string::npos)
+      << abs_ids_res.stderr_text;
 }
 
 TEST_F(CliE2eTest, SkipCrashEntryRecordsCrashSkippedAndExitsZero) {

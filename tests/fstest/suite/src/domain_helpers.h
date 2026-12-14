@@ -6,7 +6,9 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/os_info.h"
 #include "fstest/core/status.h"
+#include "fstest/suite/test_metadata.h"
 
 #include "gtest/gtest.h"
 
@@ -91,12 +93,13 @@ inline bool SeekBegin(HANDLE h, int64_t offset) noexcept {
 // wrapper (std::shared_ptr): `start_routine` receives `context.get()`. Callers
 // must explicitly Join(timeout_ms) before inspecting results. If a worker is
 // still running when Join() times out and the wrapper is destroyed (or
-// restarted), ~ScopedThread() waits a bounded grace timeout, emits
-// ADD_FAILURE(), closes the thread handle, and intentionally leaks one strong
-// reference to the context so the hung worker can never read or write freed
-// memory (and never a dead stack frame). Everything a worker dereferences must
-// therefore live inside the shared context (or be otherwise immortal); kernel
-// handles referenced by value are safe (a closed handle fails cleanly).
+// restarted), ~ScopedThread() waits a bounded grace timeout, records
+// kFatalTeardownProperty, emits ADD_FAILURE(), closes the thread handle, and
+// intentionally leaks one strong reference to the context so the hung worker
+// can never read or write freed memory (and never a dead stack frame).
+// Everything a worker dereferences must therefore live inside the shared
+// context (or be otherwise immortal); kernel handles referenced by value are
+// safe (a closed handle fails cleanly).
 class ScopedThread {
 public:
   static constexpr DWORD kDestructorJoinTimeoutMs = 5000;
@@ -189,6 +192,7 @@ private:
       return;
     }
     if (!Join(kDestructorJoinTimeoutMs)) {
+      ::testing::Test::RecordProperty(kFatalTeardownProperty, "1");
       ADD_FAILURE() << "ScopedThread timed out after "
                     << kDestructorJoinTimeoutMs
                     << " ms waiting for worker thread during teardown ("
@@ -310,52 +314,27 @@ inline ::testing::AssertionResult CheckFileNotFound(std::wstring_view path) {
   return ::testing::AssertionSuccess();
 }
 
-// Verifies that `path` is absent (querying its Win32 attributes fails with
-// either ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND).
-inline ::testing::AssertionResult CheckPathAbsent(std::wstring_view path) {
-  auto attrs = core::QueryWin32Attributes(path);
-  if (attrs) {
-    std::ostringstream oss;
-    oss << "Expected '" << core::WideToUtf8(path)
-        << "' to be absent (ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND), "
-           "but it exists with attributes 0x"
-        << std::hex << std::uppercase << *attrs.value;
-    return ::testing::AssertionFailure() << oss.str();
-  }
-  if (attrs.error != static_cast<DWORD>(ERROR_FILE_NOT_FOUND) &&
-      attrs.error != static_cast<DWORD>(ERROR_PATH_NOT_FOUND)) {
-    return ::testing::AssertionFailure()
-           << "Expected ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND for '"
-           << core::WideToUtf8(path) << "', got "
-           << core::FormatWin32Error(attrs.error);
-  }
-  return ::testing::AssertionSuccess();
+// Returns the NTFS Win32 error for opening a regular file with a trailing
+// backslash on `os_build`.
+//
+// OS-build threshold provenance: ERROR_INVALID_NAME is returned through Windows
+// Server 2022 (build 20348) and ERROR_DIRECTORY starting on Windows 11 24H2 /
+// Server 2025 (build 26100). Client builds between them (22000-22631) have not
+// been measured; kBuildWin11_24H2 is the lowest confirmed build.
+inline constexpr DWORD ExpectedTrailingSlashWin32Error(
+    uint32_t os_build) noexcept {
+  return (os_build >= core::kBuildWin11_24H2)
+             ? static_cast<DWORD>(ERROR_DIRECTORY)
+             : static_cast<DWORD>(ERROR_INVALID_NAME);
 }
 
-// Verifies a Win32 open of a regular file with a trailing path separator
-// failed with ERROR_INVALID_NAME or ERROR_DIRECTORY (both observed across
-// Windows 10, Windows 11, and Windows Server builds).
-inline ::testing::AssertionResult CheckTrailingSlashWin32Error(DWORD err) {
-  if (err == static_cast<DWORD>(ERROR_INVALID_NAME) ||
-      err == static_cast<DWORD>(ERROR_DIRECTORY)) {
-    return ::testing::AssertionSuccess();
-  }
-  return ::testing::AssertionFailure()
-         << "Expected ERROR_INVALID_NAME or ERROR_DIRECTORY, got "
-         << core::FormatWin32Error(err);
-}
-
-// Verifies an NT open of a regular file with a trailing path separator failed
-// with STATUS_OBJECT_NAME_INVALID or STATUS_NOT_A_DIRECTORY (both observed
-// across Windows 10, Windows 11, and Windows Server builds).
-inline ::testing::AssertionResult CheckTrailingSlashNtStatus(NTSTATUS st) {
-  if (st == STATUS_OBJECT_NAME_INVALID || st == STATUS_NOT_A_DIRECTORY) {
-    return ::testing::AssertionSuccess();
-  }
-  return ::testing::AssertionFailure()
-         << "Expected STATUS_OBJECT_NAME_INVALID or STATUS_NOT_A_DIRECTORY, "
-            "got "
-         << core::FormatNtStatus(st);
+// Returns the NTFS NTSTATUS for opening or creating a regular file with a
+// trailing backslash on `os_build` (same kBuildWin11_24H2 threshold provenance
+// as ExpectedTrailingSlashWin32Error).
+inline constexpr NTSTATUS ExpectedTrailingSlashNtStatus(
+    uint32_t os_build) noexcept {
+  return (os_build >= core::kBuildWin11_24H2) ? STATUS_NOT_A_DIRECTORY
+                                              : STATUS_OBJECT_NAME_INVALID;
 }
 
 // Opens `path`, reads all bytes via core::ReadFileContents / ReadAllBytes,

@@ -462,7 +462,7 @@ std::string JoinWithComma(const std::vector<std::string> &items,
 }
 
 bool SelectTargetName(const BaselineManifest &manifest,
-                      std::string_view requested_target,
+                      std::string_view requested_target, bool allow_abstract,
                       std::string *selected_out, std::string *error_out) {
   if (!requested_target.empty()) {
     const std::string name(requested_target);
@@ -471,7 +471,7 @@ bool SelectTargetName(const BaselineManifest &manifest,
       *error_out = "Baseline target \"" + name + "\" not found in manifest";
       return false;
     }
-    if (it->second.is_abstract) {
+    if (it->second.is_abstract && !allow_abstract) {
       *error_out = "Baseline target \"" + name +
                    "\" is abstract and cannot be selected directly";
       return false;
@@ -663,7 +663,7 @@ struct ResolutionContext {
 
 bool ResolveTargetInheritance(const BaselineManifest &manifest,
                               const std::string &manifest_path,
-                              bool allow_file_loading,
+                              bool allow_file_loading, bool allow_abstract,
                               std::string_view requested_target,
                               uint32_t os_build, std::string_view target_arch,
                               ResolvedBaseline *out, std::string *error_out) {
@@ -671,7 +671,8 @@ bool ResolveTargetInheritance(const BaselineManifest &manifest,
   std::string *err = (error_out != nullptr) ? error_out : &local_err;
 
   std::string target_name;
-  if (!SelectTargetName(manifest, requested_target, &target_name, err)) {
+  if (!SelectTargetName(manifest, requested_target, allow_abstract,
+                        &target_name, err)) {
     return false;
   }
 
@@ -917,16 +918,15 @@ bool LoadBaselineManifestFile(const std::string &file_path,
   return true;
 }
 
-bool ResolveBaselineFromLoadedManifest(const BaselineManifest &manifest,
-                                       const std::string &manifest_path,
-                                       std::string_view requested_target,
-                                       uint32_t os_build,
-                                       std::string_view target_arch,
-                                       ResolvedBaseline *out,
-                                       std::string *error_out) {
+bool ResolveBaselineFromLoadedManifest(
+    const BaselineManifest &manifest, const std::string &manifest_path,
+    std::string_view requested_target, uint32_t os_build,
+    std::string_view target_arch, ResolvedBaseline *out, std::string *error_out,
+    bool allow_abstract) {
   return ResolveTargetInheritance(manifest, manifest_path,
-                                  /*allow_file_loading=*/true, requested_target,
-                                  os_build, target_arch, out, error_out);
+                                  /*allow_file_loading=*/true, allow_abstract,
+                                  requested_target, os_build, target_arch, out,
+                                  error_out);
 }
 
 bool ResolveBaselineFromFile(const std::string &file_path,
@@ -950,8 +950,8 @@ bool ResolveBaselineInMemory(const BaselineManifest &manifest,
                              ResolvedBaseline *out, std::string *error_out) {
   return ResolveTargetInheritance(manifest, "<memory>",
                                   /*allow_file_loading=*/false,
-                                  requested_target, os_build, target_arch, out,
-                                  error_out);
+                                  /*allow_abstract=*/false, requested_target,
+                                  os_build, target_arch, out, error_out);
 }
 
 bool RebaseExtendsFilePaths(BaselineManifest *manifest,

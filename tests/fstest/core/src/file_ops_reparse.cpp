@@ -24,11 +24,9 @@ Win32Result<void> CreateSymlink(std::wstring_view link_path,
   }
   std::wstring link_str(link_path);
   std::wstring target_str(target_path);
+  ::SetLastError(ERROR_SUCCESS);
   if (::CreateSymbolicLinkW(link_str.c_str(), target_str.c_str(), flags) == 0) {
-    result.error = ::GetLastError();
-    if (result.error == ERROR_SUCCESS) {
-      result.error = ERROR_GEN_FAILURE;
-    }
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -62,10 +60,11 @@ Win32Result<void> CreateDirectoryJunction(std::wstring_view junction_dir,
 
   std::wstring junc_str(junction_dir);
   bool created_dir = false;
+  ::SetLastError(ERROR_SUCCESS);
   if (::CreateDirectoryW(junc_str.c_str(), nullptr) != FALSE) {
     created_dir = true;
   } else {
-    const DWORD err = ::GetLastError();
+    const DWORD err = CaptureLastWin32Error();
     if (err != ERROR_ALREADY_EXISTS) {
       result.error = err;
       return result;
@@ -104,10 +103,11 @@ Win32Result<void> CreateDirectoryJunction(std::wstring_view junction_dir,
   }
 
   DWORD bytes_returned = 0;
+  ::SetLastError(ERROR_SUCCESS);
   if (::DeviceIoControl(opened.value->get(), FSCTL_SET_REPARSE_POINT,
                         buf.data(), static_cast<DWORD>(buf.size()), nullptr, 0,
                         &bytes_returned, nullptr) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     opened.value->reset();
     if (created_dir) {
       ::RemoveDirectoryW(junc_str.c_str());
@@ -122,10 +122,15 @@ Win32Result<std::vector<uint8_t>> GetReparsePointData(HANDLE h) {
   Win32Result<std::vector<uint8_t>> result{};
   std::vector<uint8_t> buf(MAXIMUM_REPARSE_DATA_BUFFER_SIZE, 0);
   DWORD bytes_returned = 0;
+  ::SetLastError(ERROR_SUCCESS);
   if (::DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, buf.data(),
                         static_cast<DWORD>(buf.size()), &bytes_returned,
                         nullptr) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
+    return result;
+  }
+  if (bytes_returned > buf.size()) {
+    result.error = ERROR_INVALID_DATA;
     return result;
   }
   buf.resize(bytes_returned);
@@ -144,11 +149,12 @@ Win32Result<void> DeleteReparsePoint(HANDLE h, ULONG reparse_tag,
     header.reparse_data_length = 0;
     header.reserved = 0;
     header.reparse_guid = *reparse_guid;
+    ::SetLastError(ERROR_SUCCESS);
     if (::DeviceIoControl(
             h, FSCTL_DELETE_REPARSE_POINT, &header,
             static_cast<DWORD>(nt::kReparseGuidDataBufferHeaderSize), nullptr,
             0, &bytes_returned, nullptr) == FALSE) {
-      result.error = ::GetLastError();
+      result.error = CaptureLastWin32Error();
       return result;
     }
   } else {
@@ -156,10 +162,11 @@ Win32Result<void> DeleteReparsePoint(HANDLE h, ULONG reparse_tag,
     header.reparse_tag = reparse_tag;
     header.reparse_data_length = 0;
     header.reserved = 0;
+    ::SetLastError(ERROR_SUCCESS);
     if (::DeviceIoControl(h, FSCTL_DELETE_REPARSE_POINT, &header,
                           static_cast<DWORD>(nt::kReparseDataBufferHeaderSize),
                           nullptr, 0, &bytes_returned, nullptr) == FALSE) {
-      result.error = ::GetLastError();
+      result.error = CaptureLastWin32Error();
       return result;
     }
   }

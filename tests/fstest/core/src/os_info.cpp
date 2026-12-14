@@ -5,8 +5,9 @@
 
 #include "fstest/core/file_ops.h"
 #include "fstest/core/ntdll.h"
-#include "fstest/core/path.h"
 #include "fstest/core/security.h"
+#include "fstest/core/status.h"
+#include "fstest/core/temp_dir.h"
 
 #include <cstring>
 #include <sstream>
@@ -83,48 +84,97 @@ uint32_t ReadWindowsUbr() noexcept {
   return (st == ERROR_SUCCESS) ? ubr : 0;
 }
 
+bool GetHostTempPath(std::wstring *path_out, std::string *error_out) {
+  constexpr size_t kMaxTempPathChars = 32768;
+  std::wstring buf(MAX_PATH + 1, L'\0');
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    ::SetLastError(ERROR_SUCCESS);
+    const DWORD len =
+        ::GetTempPathW(static_cast<DWORD>(buf.size()), buf.data());
+    if (len == 0) {
+      *error_out =
+          "GetTempPathW failed: " + FormatWin32Error(CaptureLastWin32Error());
+      return false;
+    }
+    if (len < buf.size()) {
+      buf.resize(len);
+      *path_out = std::move(buf);
+      return true;
+    }
+    if (len >= kMaxTempPathChars) {
+      *error_out = "GetTempPathW exceeded maximum supported length (" +
+                   std::to_string(len) + " WCHARs)";
+      return false;
+    }
+    buf.assign(static_cast<size_t>(len) + 1, L'\0');
+  }
+  *error_out = "GetTempPathW buffer did not stabilize";
+  return false;
+}
+
+std::optional<ScopedTempDir> CreateHostProbeDir(std::wstring_view prefix,
+                                                std::string *error_out) {
+  std::wstring temp_dir;
+  if (!GetHostTempPath(&temp_dir, error_out)) {
+    return std::nullopt;
+  }
+  auto created = ScopedTempDir::Create(
+      temp_dir, prefix,
+      CleanupOptions{/*retries=*/1, /*initial_backoff_ms=*/10});
+  if (!created) {
+    const DWORD err =
+        (created.error != ERROR_SUCCESS) ? created.error : ERROR_GEN_FAILURE;
+    *error_out =
+        "CreateDirectoryW failed in host %TEMP%: " + FormatWin32Error(err);
+    return std::nullopt;
+  }
+  return std::move(*created.value);
+}
+
 // Host-only symlink creation probe: checks SeCreateSymbolicLinkPrivilege on the
 // process token first, then (on Win10 1703+ / build >= 15063) probes Windows
 // Developer Mode strictly inside host %TEMP% (NEVER on any test root_path).
-bool ProbeHostCanCreateSymlinks(uint32_t os_build) {
+bool ProbeHostCanCreateSymlinks(uint32_t os_build, std::string *error_out) {
   auto has_priv = HasPrivilegeInToken(SE_CREATE_SYMBOLIC_LINK_NAME);
   if (has_priv && *has_priv.value) {
     return true;
   }
 
   if (os_build < kBuildWin10_1703) {
+    if (!has_priv) {
+      *error_out =
+          "HasPrivilegeInToken(SeCreateSymbolicLinkPrivilege) "
+          "failed: " +
+          FormatWin32Error(has_priv.error);
+    }
     return false;
   }
 
-  wchar_t temp_buf[MAX_PATH + 1]{};
-  const DWORD len = ::GetTempPathW(MAX_PATH, temp_buf);
-  if (len == 0 || len >= MAX_PATH) {
+  auto probe_dir = CreateHostProbeDir(L"fst_symprobe", error_out);
+  if (!probe_dir) {
     return false;
   }
 
-  const std::wstring probe_dir =
-      JoinPath(std::wstring_view(temp_buf, len),
-               L"fst_symprobe_" + std::to_wstring(::GetCurrentProcessId()) +
-                   L"_" + std::to_wstring(::GetTickCount64()));
-  if (::CreateDirectoryW(probe_dir.c_str(), nullptr) == FALSE) {
-    return false;
-  }
-
-  const std::wstring link_path = JoinPath(probe_dir, L"probe_link");
-  const std::wstring target_path = JoinPath(probe_dir, L"probe_target");
+  const std::wstring link_path = probe_dir->ChildExtendedPath(L"probe_link");
+  const std::wstring target_path =
+      probe_dir->ChildExtendedPath(L"probe_target");
   const DWORD flags = nt::kSymbolicLinkFlagAllowUnprivilegedCreate;
 
   ::SetLastError(ERROR_SUCCESS);
   const BOOLEAN ok =
       ::CreateSymbolicLinkW(link_path.c_str(), target_path.c_str(), flags);
-
   if (ok != 0) {
-    ::DeleteFileW(link_path.c_str());
-    ::RemoveDirectoryW(probe_dir.c_str());
     return true;
   }
 
-  ::RemoveDirectoryW(probe_dir.c_str());
+  const DWORD err = CaptureLastWin32Error();
+  if (err != static_cast<DWORD>(ERROR_PRIVILEGE_NOT_HELD)) {
+    *error_out = "CreateSymbolicLinkW failed unexpectedly in host %TEMP%: " +
+                 FormatWin32Error(err);
+  } else if (!has_priv) {
+    *error_out = "HasPrivilegeInToken(SeCreateSymbolicLinkPrivilege) failed: " +
+                 FormatWin32Error(has_priv.error);
+  }
   return false;
 }
 
@@ -132,42 +182,44 @@ bool ProbeHostCanCreateSymlinks(uint32_t os_build) {
 // without WSL / NtfsCaseSensitiveDirectoriesEnabled, ntfs.sys returns
 // STATUS_NOT_SUPPORTED even for elevated admins. Probe strictly inside host
 // %TEMP% (NEVER on any test root_path) so target-FS failures are never masked.
-bool ProbeHostCanSetCaseSensitiveDir(uint32_t os_build, bool is_elevated) {
+bool ProbeHostCanSetCaseSensitiveDir(uint32_t os_build, bool is_elevated,
+                                     std::string *error_out) {
   if (os_build < kBuildWin10_1809 || !is_elevated) {
     return false;
   }
   const auto &ntdll = Ntdll();
   if (ntdll.NtSetInformationFile == nullptr) {
+    *error_out = "ntdll!NtSetInformationFile unavailable";
     return false;
   }
 
-  wchar_t temp_buf[MAX_PATH + 1]{};
-  const DWORD len = ::GetTempPathW(MAX_PATH, temp_buf);
-  if (len == 0 || len >= MAX_PATH) {
-    return false;
-  }
-
-  const std::wstring probe_dir =
-      JoinPath(std::wstring_view(temp_buf, len),
-               L"fst_csprobe_" + std::to_wstring(::GetCurrentProcessId()) +
-                   L"_" + std::to_wstring(::GetTickCount64()));
-  if (::CreateDirectoryW(probe_dir.c_str(), nullptr) == FALSE) {
+  auto probe_dir = CreateHostProbeDir(L"fst_csprobe", error_out);
+  if (!probe_dir) {
     return false;
   }
 
   bool supported = false;
-  UniqueHandle dh(::CreateFileW(
-      probe_dir.c_str(), FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-  if (dh) {
+  auto dh = CreateWin32File(
+      probe_dir->ExtendedPath(), FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+      kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  if (!dh) {
+    *error_out = "CreateFileW failed on host %TEMP% probe directory: " +
+                 FormatWin32Error(dh.error);
+  } else {
     const NtResult<void> set_res = SetFixedFileInfo(
-        dh.get(), nt::FileInfoClass::FileCaseSensitiveInformation,
+        dh.value->get(), nt::FileInfoClass::FileCaseSensitiveInformation,
         nt::FileCaseSensitiveInfo{nt::kFileCsFlagCaseSensitiveDir});
-    supported = set_res.ok();
-    dh.reset();
+    if (set_res.status == STATUS_SUCCESS) {
+      supported = true;
+    } else if (set_res.status != STATUS_NOT_SUPPORTED &&
+               set_res.status != STATUS_INVALID_PARAMETER) {
+      *error_out =
+          "NtSetInformationFile(FileCaseSensitiveInformation) failed "
+          "unexpectedly in host %TEMP%: " +
+          FormatNtStatus(set_res.status);
+    }
+    dh.value->reset();
   }
-  ::RemoveDirectoryW(probe_dir.c_str());
   return supported;
 }
 
@@ -206,12 +258,21 @@ OsInfo ProbeOsInfo() {
   osvi.dwOSVersionInfoSize = sizeof(osvi);
 
   const auto &ntdll = Ntdll();
-  if (ntdll.RtlGetVersion != nullptr &&
-      nt::NtSuccess(ntdll.RtlGetVersion(&osvi))) {
-    info.major = osvi.dwMajorVersion;
-    info.minor = osvi.dwMinorVersion;
-    info.build = osvi.dwBuildNumber;
-    info.is_server = (osvi.wProductType != VER_NT_WORKSTATION);
+  if (ntdll.RtlGetVersion == nullptr) {
+    info.version_probe_error = "ntdll!RtlGetVersion unavailable";
+  } else {
+    const NTSTATUS ver_st = ntdll.RtlGetVersion(&osvi);
+    if (ver_st != STATUS_SUCCESS) {
+      info.version_probe_error =
+          "RtlGetVersion failed: " + FormatNtStatus(ver_st);
+    } else if (osvi.dwBuildNumber == 0) {
+      info.version_probe_error = "RtlGetVersion returned build 0";
+    } else {
+      info.major = osvi.dwMajorVersion;
+      info.minor = osvi.dwMinorVersion;
+      info.build = osvi.dwBuildNumber;
+      info.is_server = (osvi.wProductType != VER_NT_WORKSTATION);
+    }
   }
   info.ubr = ReadWindowsUbr();
   info.host_arch = DetectHostArch();
@@ -229,9 +290,12 @@ OsInfo ProbeOsInfo() {
   if (auto own = HasPrivilegeInToken(SE_TAKE_OWNERSHIP_NAME); own) {
     info.has_take_ownership_privilege = *own.value;
   }
-  info.can_create_symlinks = ProbeHostCanCreateSymlinks(info.build);
-  info.can_set_case_sensitive_dir =
-      ProbeHostCanSetCaseSensitiveDir(info.build, info.is_elevated);
+  if (info.build != 0) {
+    info.can_create_symlinks =
+        ProbeHostCanCreateSymlinks(info.build, &info.symlink_probe_error);
+    info.can_set_case_sensitive_dir = ProbeHostCanSetCaseSensitiveDir(
+        info.build, info.is_elevated, &info.case_sensitive_probe_error);
+  }
 
   std::ostringstream oss;
   oss << "Windows " << (info.is_server ? "Server " : "") << info.major << "."

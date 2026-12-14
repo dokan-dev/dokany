@@ -99,7 +99,19 @@ bool ProbeShortNamesEnabled(const NormalizedRoot &root, bool *enabled_out,
   }
   const bool ok =
       ProbeShortNamesInDir(*probe_dir.value, enabled_out, error_out);
-  probe_dir.value->Cleanup();
+  std::string cleanup_err;
+  if (!probe_dir.value->Cleanup(&cleanup_err)) {
+    const std::string msg =
+        "8.3 short-name probe: failed to clean up temp directory '" +
+        WideToUtf8(probe_dir.value->Path()) +
+        "': " + (cleanup_err.empty() ? "unknown error" : cleanup_err);
+    if (ok) {
+      *error_out = msg;
+    } else {
+      *error_out += "; " + msg;
+    }
+    return false;
+  }
   return ok;
 }
 
@@ -205,9 +217,14 @@ VolumeCapabilities ProbeVolumeCapabilities(const NormalizedRoot &root,
   }
 
   // 2. FileFsSizeInformation
-  if (auto size_res = QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
-          handle.value->get(), nt::FsInfoClass::FileFsSizeInformation);
-      size_res) {
+  {
+    auto size_res = QueryFixedVolumeInfo<nt::FileFsSizeInfo>(
+        handle.value->get(), nt::FsInfoClass::FileFsSizeInformation);
+    if (!size_res) {
+      caps.probe_error =
+          "FileFsSizeInformation failed: " + FormatNtStatus(size_res.status);
+      return caps;
+    }
     if (size_res.value->bytes_per_sector > 0) {
       caps.bytes_per_sector = size_res.value->bytes_per_sector;
     }

@@ -6,6 +6,7 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
+#include "fstest/core/status.h"
 
 #include <cstdint>
 #include <utility>
@@ -16,10 +17,11 @@ namespace {
 
 bool OpenCurrentProcessToken(DWORD desired_access, UniqueHandle *token_out,
                              DWORD *error_out) noexcept {
+  ::SetLastError(ERROR_SUCCESS);
   if (::OpenProcessToken(::GetCurrentProcess(), desired_access,
                          token_out->put()) == FALSE) {
     if (error_out != nullptr) {
-      *error_out = ::GetLastError();
+      *error_out = CaptureLastWin32Error();
     }
     return false;
   }
@@ -28,9 +30,10 @@ bool OpenCurrentProcessToken(DWORD desired_access, UniqueHandle *token_out,
 
 bool LookupPrivilegeLuid(const wchar_t *privilege_name, LUID *luid_out,
                          DWORD *error_out) noexcept {
+  ::SetLastError(ERROR_SUCCESS);
   if (::LookupPrivilegeValueW(nullptr, privilege_name, luid_out) == FALSE) {
     if (error_out != nullptr) {
-      *error_out = ::GetLastError();
+      *error_out = CaptureLastWin32Error();
     }
     return false;
   }
@@ -58,7 +61,7 @@ bool AdjustSinglePrivilege(HANDLE token, const wchar_t *privilege_name,
           token, FALSE, &new_state, prev_size, previous_state,
           (previous_state != nullptr) ? &prev_size : nullptr) == FALSE) {
     if (error_out != nullptr) {
-      *error_out = ::GetLastError();
+      *error_out = CaptureLastWin32Error();
     }
     return false;
   }
@@ -91,7 +94,7 @@ QueryTwoPassWin32Buffer(QueryFn &&query_fn, DWORD zero_size_error) {
   std::vector<uint8_t> buf(needed, 0);
   ::SetLastError(ERROR_SUCCESS);
   if (query_fn(buf.data(), needed, &needed) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -203,12 +206,13 @@ Win32Result<UniqueHandle> DuplicateTokenWithPrivilegeState(
   }
 
   UniqueHandle dup_token;
+  ::SetLastError(ERROR_SUCCESS);
   if (::DuplicateTokenEx(
           proc_token.get(),
           TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr,
           SecurityImpersonation, TokenImpersonation,
           dup_token.put()) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
 
@@ -282,9 +286,10 @@ SddlToSecurityDescriptor(std::wstring_view sddl) {
   Win32Result<UniqueLocalMem<void>> result{};
   std::wstring sddl_str(sddl);
   UniqueLocalMem<void> sd;
+  ::SetLastError(ERROR_SUCCESS);
   if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
           sddl_str.c_str(), SDDL_REVISION_1, sd.put(), nullptr) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -296,9 +301,10 @@ Win32Result<std::wstring> SecurityDescriptorToSddl(PSECURITY_DESCRIPTOR sd,
                                                    SECURITY_INFORMATION info) {
   Win32Result<std::wstring> result{};
   UniqueLocalMem<wchar_t> sddl_buf;
+  ::SetLastError(ERROR_SUCCESS);
   if (::ConvertSecurityDescriptorToStringSecurityDescriptorW(
           sd, SDDL_REVISION_1, info, sddl_buf.put(), nullptr) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -331,8 +337,9 @@ Win32Result<void> SetFileSddl(std::wstring_view path, SECURITY_INFORMATION info,
     return result;
   }
   std::wstring path_str(path);
+  ::SetLastError(ERROR_SUCCESS);
   if (::SetFileSecurityW(path_str.c_str(), info, sd.value->get()) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -349,13 +356,15 @@ Win32Result<UniqueLocalMem<void>> GetCurrentUserSid() {
 
   const auto *user = reinterpret_cast<const TOKEN_USER *>(buf.value->data());
   const DWORD sid_len = ::GetLengthSid(user->User.Sid);
+  ::SetLastError(ERROR_SUCCESS);
   UniqueLocalMem<void> sid_copy(::LocalAlloc(LMEM_FIXED, sid_len));
   if (!sid_copy) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
+  ::SetLastError(ERROR_SUCCESS);
   if (::CopySid(sid_len, sid_copy.get(), user->User.Sid) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
 
@@ -372,8 +381,9 @@ Win32Result<std::wstring> GetCurrentUserSidString() {
     return result;
   }
   UniqueLocalMem<wchar_t> sid_str;
+  ::SetLastError(ERROR_SUCCESS);
   if (::ConvertSidToStringSidW(sid.value->get(), sid_str.put()) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -389,9 +399,10 @@ Win32Result<bool> IsCurrentProcessElevated() {
   }
   TOKEN_ELEVATION elevation{};
   DWORD returned = 0;
+  ::SetLastError(ERROR_SUCCESS);
   if (::GetTokenInformation(token.get(), TokenElevation, &elevation,
                             sizeof(elevation), &returned) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;

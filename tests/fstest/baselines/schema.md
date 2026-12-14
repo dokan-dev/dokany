@@ -134,12 +134,10 @@ requiring `--root` or executing any tests:
 
 - Verifies strict JSON syntax, schema version, allowed keys, and entry
   constraints.
-- Validates every `xfails` test ID declared on `abstract` targets directly
-  against all compiled and registered tests.
 - Resolves inheritance (`extends`, `extends_file`, `remove_xfails`, cycle
-  detection) for every concrete target and validates all entries in
-  `all_entries` (including inactive `os_min_build`, `os_max_build`, and
-  `arch`-gated entries) with strict unknown-ID checking.
+  detection) for every target (both `abstract` and concrete) and validates all
+  entries in `all_entries` (including inactive `os_min_build`, `os_max_build`,
+  and `arch`-gated entries) with strict unknown-ID checking.
 - Requires at least one non-abstract target in the manifest. Exits `0` when
   valid or `2` on any schema, inheritance, or unknown-ID error.
 

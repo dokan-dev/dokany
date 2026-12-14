@@ -300,8 +300,8 @@ TEST_F(StreamsTest, StreamRenameToNonStreamTargetFailsInvalidParameter) {
   }
 
   EXPECT_TRUE(helpers::CheckFileContents(src_stream, "payload-src"));
-  EXPECT_TRUE(helpers::CheckPathAbsent(TestPath(L"missing_colon")));
-  EXPECT_TRUE(helpers::CheckPathAbsent(TestPath(L"other_file.dat")));
+  EXPECT_TRUE(helpers::CheckFileNotFound(TestPath(L"missing_colon")));
+  EXPECT_TRUE(helpers::CheckFileNotFound(TestPath(L"other_file.dat")));
   EXPECT_TRUE(
       streams_internal::CheckStreamNames(base, {L"::$DATA", L":src:$DATA"}));
 }

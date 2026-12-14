@@ -15,11 +15,11 @@
           "gap": "GAP-38"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
-          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h:190-199) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize",
+          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize",
           "gap": "GAP-09"
         },
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
@@ -27,7 +27,7 @@
           "gap": "GAP-05"
         },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:552-557) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens/creates with trailing '\\'",
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens/creates with trailing '\\'",
           "gap": "GAP-14"
         },
         "DataIoTest.CompressionSetGetAndCompressedFileSize": {
@@ -55,7 +55,7 @@
           "gap": "GAP-24"
         },
         "DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction": {
-          "reason": "dokan3.sys DokanDispatchRead (sys/read.c:146) and DokanDispatchWrite (sys/write.c:75) return STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
+          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) and DokanDispatchWrite (sys/write.c) return STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
           "gap": "GAP-09"
         },
         "DataIoTest.SetZeroDataInvalidRangeFailsInvalidParameter": {
@@ -217,7 +217,7 @@
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern": {
-          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c:121-153) binds the search pattern only on the initial query and ignores a new QueryDirectory.FileName passed with SL_RESTART_SCAN, replaying the prior scan instead of evaluating the new pattern (#1158)",
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) binds the search pattern only on the initial query and ignores a new QueryDirectory.FileName passed with SL_RESTART_SCAN, replaying the prior scan instead of evaluating the new pattern (#1158)",
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryRestartScanWithUnmatchedPatternReturnsNoMoreFiles": {
@@ -249,7 +249,7 @@
           "gap": "GAP-26"
         },
         "InfoQueriesTest.ExtendedAttributesNeedEaBlocksNoEaKnowledgeOpen": {
-          "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
+          "reason": "Dokan does not support Extended Attributes; DokanDispatchCreate (sys/create.c) ignores EaBuffer and FILE_NO_EA_KNOWLEDGE, so opening with FILE_NO_EA_KNOWLEDGE returns STATUS_SUCCESS instead of STATUS_ACCESS_DENIED",
           "gap": "GAP-26"
         },
         "InfoQueriesTest.ExtendedAttributesOnDirectory": {
@@ -281,7 +281,7 @@
           "gap": "GAP-47"
         },
         "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
-          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c:178-190) returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, sys/volume.c:299-313 rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
+          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c) writes truncated VolumeLabelLength and returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, DokanCompleteQueryVolumeInformation (sys/volume.c) writes truncated VolumeLabelLength and rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoSupportsObjects": {
@@ -305,7 +305,7 @@
           "gap": "GAP-22"
         },
         "InfoQueriesTest.NtQueryFileCompressionInformation": {
-          "reason": "dokan3.sys DokanVolumeUserFsRequest (sys/fscontrol.c:413) rejects FSCTL_SET_COMPRESSION with STATUS_INVALID_DEVICE_REQUEST and dokan/fileinfo.c DokanEndDispatchGetFileInformation returns STATUS_NOT_IMPLEMENTED for FileCompressionInformation",
+          "reason": "dokan3.sys DokanVolumeUserFsRequest (sys/fscontrol.c) rejects FSCTL_SET_COMPRESSION with STATUS_INVALID_DEVICE_REQUEST and dokan/fileinfo.c DokanEndDispatchGetFileInformation returns STATUS_NOT_IMPLEMENTED for FileCompressionInformation",
           "gap": "GAP-25"
         },
         "InfoQueriesTest.NtQueryFileFsSectorSizeInformation": {
@@ -317,7 +317,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:239-291) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c:312) hardcodes DeletePending = FALSE (#1411)",
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
@@ -333,11 +333,11 @@
           "gap": "GAP-27"
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:919-925) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1018-1029) emits only FILE_ACTION_REMOVED for the source and FILE_ACTION_ADDED for the destination on cross-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only FILE_ACTION_REMOVED for the source and FILE_ACTION_ADDED for the destination on cross-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesExExtendedInfo": {
@@ -345,7 +345,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesExFullInfo": {
-          "reason": "dokan3.sys DokanDispatchDirectoryControl (sys/directory.c:43-51) does not handle IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, failing ReadDirectoryChangesExW(ReadDirectoryNotifyFullInformation) with ERROR_INVALID_PARAMETER",
+          "reason": "dokan3.sys DokanDispatchDirectoryControl (sys/directory.c) does not handle IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, failing ReadDirectoryChangesExW(ReadDirectoryNotifyFullInformation) with ERROR_INVALID_PARAMETER",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent": {
@@ -353,15 +353,15 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede": {
-          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c:1377-1386) emits change notifications only for FILE_CREATED, omitting FILE_ACTION_MODIFIED for FILE_OVERWRITTEN (CREATE_ALWAYS) and FILE_SUPERSEDED (FILE_SUPERSEDE)",
+          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) emits change notifications only for FILE_CREATED, omitting FILE_ACTION_MODIFIED for FILE_OVERWRITTEN (CREATE_ALWAYS) and FILE_SUPERSEDED (FILE_SUPERSEDE)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
-          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c:372) and never clears it in DokanDispatchCleanup (sys/cleanup.c:119-122), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
+          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c) and never clears it in DokanDispatchCleanup (sys/cleanup.c), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
@@ -373,22 +373,22 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1033-1035) emits FILE_NOTIFY_CHANGE_SIZE on FileValidDataLengthInformation even when EndOfFile is unchanged, whereas NTFS emits no notification",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits FILE_NOTIFY_CHANGE_SIZE on FileValidDataLengthInformation even when EndOfFile is unchanged, whereas NTFS emits no notification",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:62) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c:352) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via FileStandardInformation (sys/fileinfo.c:311)",
-          "allow_xpass": true,
-          "gap": "GAP-13"
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c)",
+          "gap": "GAP-13",
+          "allow_xpass": true
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamRename": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c:1007-1017) and DokanNotifyReportChange0 (sys/dokan.c:507-537) map alternate-stream renames to FILE_NOTIFY_CHANGE_STREAM_NAME with unconverted RENAMED_OLD_NAME/NEW_NAME actions instead of NTFS's FILE_ACTION_MODIFIED (LAST_WRITE) on the host file and FILE_ACTION_MODIFIED_STREAM (STREAM_WRITE) on the renamed stream",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) and DokanNotifyReportChange0 (sys/dokan.c) map alternate-stream renames to FILE_NOTIFY_CHANGE_STREAM_NAME with unconverted RENAMED_OLD_NAME/NEW_NAME actions instead of NTFS's FILE_ACTION_MODIFIED (LAST_WRITE) on the host file and FILE_ACTION_MODIFIED_STREAM (STREAM_WRITE) on the renamed stream",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
           "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first",
-          "allow_xpass": true,
-          "gap": "GAP-13"
+          "gap": "GAP-13",
+          "allow_xpass": true
         },
         "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch": {
           "reason": "dokan3.sys does not complete pending ReadDirectoryChangesW watches when the watched directory becomes delete-pending",
@@ -547,9 +547,9 @@
           "gap": "GAP-22"
         },
         "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c:61) initializes AdvancedFCBHeader.AllocationSize to 4096 and DokanCommonLockControl (sys/lock.c:70-73) only invokes DokanCheckOplock when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 after FCB GC unless a host minifilter first updates AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (sys/fileinfo.c:310)",
-          "allow_xpass": true,
-          "gap": "GAP-11"
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite (sys/write.c) updates only FileSize and never AllocationSize, and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390)",
+          "gap": "GAP-11",
+          "allow_xpass": true
         },
         "LocksOplocksTest.CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate": {
           "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (#1496; FILE_OPEN_REQUIRING_OPLOCK wait (FsRtlOplockBreakH); skip_crash mirrored from dokan_memfs pending individual build-26100 probing; passes on builds 14393, 17763, 20348, and 26200)",
@@ -607,19 +607,19 @@
           "gap": "GAP-40"
         },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
-          "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
+          "reason": "dokan3.dll DokanEndDispatchGetFileInformation (dokan/fileinfo.c) and DispatchSetInformation (dokan/setfile.c) do not implement FileCaseSensitiveInformation (returning STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
         },
         "NamingPathsTest.PerDirectoryCaseSensitivityInheritanceAndMoveSemantics": {
-          "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
+          "reason": "dokan3.dll DokanEndDispatchGetFileInformation (dokan/fileinfo.c) and DispatchSetInformation (dokan/setfile.c) do not implement FileCaseSensitiveInformation (returning STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
         },
         "NamingPathsTest.PerDirectoryCaseSensitivityRejectedOnNonEmptyDirectory": {
-          "reason": "dokan3.sys does not implement FileCaseSensitiveInformation (returns STATUS_INVALID_PARAMETER)",
+          "reason": "dokan3.dll DokanEndDispatchGetFileInformation (dokan/fileinfo.c) and DispatchSetInformation (dokan/setfile.c) do not implement FileCaseSensitiveInformation (returning STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
         },
         "NamingPathsTest.TrailingBackslashOnRegularFileFails": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c:552-557) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
           "gap": "GAP-14"
         },
         "NamingPathsTest.VerbatimTripleLeadingBackslashRejected": {
@@ -656,8 +656,7 @@
         },
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
           "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident",
-          "gap": "GAP-04",
-          "allow_xpass": true
+          "gap": "GAP-04"
         },
         "RenameMoveTest.RenameRegularFileBareTrailingBackslashFails": {
           "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) unconditionally strips trailing backslashes from FileRenameInformation.FileName, accepting simple same-directory regular-file renames ending in '\\' instead of returning STATUS_OBJECT_NAME_INVALID",
@@ -672,7 +671,7 @@
           "gap": "GAP-48"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights",
           "gap": "GAP-06"
         },
         "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {
