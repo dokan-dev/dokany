@@ -545,12 +545,209 @@ function Get-Dokan3MountSpecs {
     return ,$specs
 }
 
+function Test-DirectoryRemovedOrPendingDelete {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $true
+    }
+    $trimmed = $Path.TrimEnd('\', '/')
+    $dirCandidates = if ($trimmed -match '^[A-Za-z]:$') { @("$trimmed\") } else { @($trimmed, "$trimmed\") }
+    foreach ($candidate in $dirCandidates) {
+        if (Test-FileRemovedOrPendingDelete -Path $candidate) {
+            return $true
+        }
+    }
+    $remaining = @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction Stop)
+    if ($remaining.Count -eq 0) {
+        return $false
+    }
+    foreach ($file in $remaining) {
+        if (-not (Test-FileRemovedOrPendingDelete -Path $file.FullName)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-Dokan3CmakeRegistryValue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$KeyPath,
+        [Parameter(Mandatory = $true)][bool]$ExpectPresent,
+        [string]$ExpectedDir = ''
+    )
+
+    $val = $null
+    if (Test-Path -LiteralPath $KeyPath) {
+        $prop = Get-ItemProperty -LiteralPath $KeyPath -Name 'DokanLibrary3' -ErrorAction SilentlyContinue
+        if ($null -ne $prop) {
+            $val = [string]$prop.DokanLibrary3
+        }
+    }
+    if (-not $ExpectPresent) {
+        Confirm-Condition ([string]::IsNullOrEmpty($val)) "Unexpected CMake package registry value at ${KeyPath}\DokanLibrary3='$val'."
+        return
+    }
+    Confirm-Condition (-not [string]::IsNullOrWhiteSpace($val)) "Missing CMake package registry value at ${KeyPath}\DokanLibrary3."
+    Confirm-Condition ($val.TrimEnd('\', '/') -ieq $ExpectedDir.TrimEnd('\', '/')) "CMake package registry ${KeyPath}\DokanLibrary3='$val' != '$ExpectedDir'."
+}
+
+function Test-StagedFileMatchesVersion {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][version]$ExpectedVersion
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    $stagedVer = [string](Get-Item -LiteralPath $Path -Force).VersionInfo.FileVersion
+    if ([string]::IsNullOrWhiteSpace($stagedVer)) {
+        return $false
+    }
+    $parsedVer = $null
+    if (-not [version]::TryParse($stagedVer, [ref]$parsedVer)) {
+        return $false
+    }
+    return ($parsedVer -eq $ExpectedVersion)
+}
+
+function Test-FilePendingReplacementVersion {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [Parameter(Mandatory = $true)][version]$ExpectedVersion
+    )
+
+    $pfro = Get-PendingFileRenameEntries
+    # smss.exe executes PendingFileRenameOperations pairs sequentially; track
+    # the last effective operation targeting $DestinationPath.
+    $pendingMatch = $false
+    for ($i = 0; $i + 1 -lt $pfro.Length; $i += 2) {
+        $src = [string]$pfro[$i]
+        $dst = [string]$pfro[$i + 1]
+        if ([string]::IsNullOrEmpty($src)) {
+            continue
+        }
+        $normalizedSrc = $src -replace '^\\\?\?\\', ''
+        if ([string]::IsNullOrEmpty($dst)) {
+            if ($normalizedSrc -ieq $DestinationPath) {
+                $pendingMatch = $false
+            }
+            continue
+        }
+        $normalizedDst = ($dst -replace '^!', '') -replace '^\\\?\?\\', ''
+        if ($normalizedDst -ieq $DestinationPath) {
+            $pendingMatch = Test-StagedFileMatchesVersion -Path $normalizedSrc -ExpectedVersion $ExpectedVersion
+        }
+    }
+    return $pendingMatch
+}
+
+function Test-Dokan3BinaryVersions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Files,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+        [bool]$AllowPendingBinaryReplacement = $false
+    )
+
+    $expectedParsed = [version]::Parse($ExpectedVersion)
+    foreach ($file in $Files) {
+        Confirm-Condition (Test-Path -LiteralPath $file -PathType Leaf) "Missing Dokan 3 binary: $file"
+        $actualVer = [string](Get-Item -LiteralPath $file).VersionInfo.FileVersion
+        Confirm-Condition (-not [string]::IsNullOrWhiteSpace($actualVer)) "Missing FileVersion on Dokan 3 binary: $file"
+        if ([version]::Parse($actualVer) -eq $expectedParsed) {
+            continue
+        }
+        $pendingOk = $AllowPendingBinaryReplacement -and (Test-FilePendingReplacementVersion -DestinationPath $file -ExpectedVersion $expectedParsed)
+        Confirm-Condition $pendingOk "FileVersion mismatch on ${file}: '$actualVer' != '$ExpectedVersion'."
+    }
+}
+
+function Test-Dokan3DevFeatureState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$EnvRoot,
+        [Parameter(Mandatory = $true)][string]$Arch,
+        [Parameter(Mandatory = $true)][bool]$ExpectDev
+    )
+
+    $cmakeDir = Join-Path $EnvRoot 'lib\cmake\Dokan'
+    $cmakeReg64 = 'HKLM:\SOFTWARE\Kitware\CMake\Packages\Dokan'
+    $cmakeReg32 = 'HKLM:\SOFTWARE\WOW6432Node\Kitware\CMake\Packages\Dokan'
+
+    if ($ExpectDev) {
+        foreach ($rel in @(
+            'include\dokan\dokan.h',
+            'lib\dokan3.lib',
+            'sample\memfs\memfs.exe',
+            'lib\cmake\Dokan\DokanConfig.cmake',
+            'lib\cmake\Dokan\DokanConfigVersion.cmake',
+            'lib\cmake\Dokan\DokanTargetsMeta.cmake'
+        )) {
+            Confirm-Condition (Test-Path -LiteralPath (Join-Path $EnvRoot $rel) -PathType Leaf) "Missing dev file $rel in $EnvRoot"
+        }
+        $libEnvNames = if ($Arch -eq 'x64') {
+            Confirm-Condition (Test-Path -LiteralPath (Join-Path $EnvRoot 'x86\sample\memfs\memfs.exe') -PathType Leaf) 'Missing x86\sample\memfs\memfs.exe'
+            @('DokanLibrary3_LibraryPath_x64', 'DokanLibrary3_LibraryPath_x86')
+        } else {
+            @('DokanLibrary3_LibraryPath_ARM64')
+        }
+        foreach ($envName in $libEnvNames) {
+            $libDir = Get-MachineEnvVar -Name $envName
+            Confirm-Condition (-not [string]::IsNullOrWhiteSpace($libDir)) "$envName env var is not set."
+            Confirm-Condition (Test-Path -LiteralPath $libDir -PathType Container) "$envName directory does not exist: $libDir"
+            Confirm-Condition (Test-Path -LiteralPath (Join-Path $libDir 'dokan3.lib') -PathType Leaf) "$envName directory missing dokan3.lib: $libDir"
+        }
+        Test-Dokan3CmakeRegistryValue -KeyPath $cmakeReg64 -ExpectPresent $true -ExpectedDir $cmakeDir
+        if ($Arch -eq 'x64') {
+            Test-Dokan3CmakeRegistryValue -KeyPath $cmakeReg32 -ExpectPresent $true -ExpectedDir $cmakeDir
+        }
+        return
+    }
+
+    $absentDevFiles = @(
+        (Join-Path $EnvRoot 'include\dokan\dokan.h'),
+        (Join-Path $EnvRoot 'lib\dokan3.lib'),
+        (Join-Path $EnvRoot 'lib\cmake\Dokan\DokanConfig.cmake'),
+        (Join-Path $EnvRoot 'sample\memfs\memfs.exe')
+    )
+    if ($Arch -eq 'x64') {
+        $absentDevFiles += (Join-Path $EnvRoot 'x86\sample\memfs\memfs.exe')
+    }
+    foreach ($devFile in $absentDevFiles) {
+        Confirm-Condition (-not (Test-Path -LiteralPath $devFile)) "Unexpected dev file installed in runtime-only mode: $devFile"
+    }
+    foreach ($devEnv in @(
+        'DokanLibrary3_LibraryPath_x64',
+        'DokanLibrary3_LibraryPath_x86',
+        'DokanLibrary3_LibraryPath_ARM64'
+    )) {
+        $devVal = Get-MachineEnvVar -Name $devEnv
+        Confirm-Condition ([string]::IsNullOrEmpty($devVal)) "Unexpected dev env var set in runtime-only mode: $devEnv=$devVal"
+    }
+    Test-Dokan3CmakeRegistryValue -KeyPath $cmakeReg64 -ExpectPresent $false
+    if ($Arch -eq 'x64') {
+        Test-Dokan3CmakeRegistryValue -KeyPath $cmakeReg32 -ExpectPresent $false
+    }
+}
+
 function Test-Dokan3InstalledLayout {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
         [bool]$ExpectDev = $true,
-        [string]$ExpectedVersion = ''
+        [string]$ExpectedVersion = '',
+        [bool]$AllowPendingBinaryReplacement = $false
     )
 
     $arch = Get-HostArchTag
@@ -570,10 +767,6 @@ function Test-Dokan3InstalledLayout {
         )
     }
 
-    foreach ($file in $requiredFiles) {
-        Confirm-Condition (Test-Path -LiteralPath $file -PathType Leaf) "Missing Dokan 3 binary: $file"
-    }
-
     $regPath = 'HKLM:\SOFTWARE\Dokan\DokanLibrary3'
     Confirm-Condition (Test-Path -LiteralPath $regPath) "Missing discovery registry key: $regPath"
     $reg = Get-ItemProperty -LiteralPath $regPath
@@ -584,6 +777,8 @@ function Test-Dokan3InstalledLayout {
         Confirm-Condition ([version]::Parse([string]$reg.Version) -eq [version]::Parse($ExpectedVersion)) "Expected Dokan 3 Version '$ExpectedVersion', got '$($reg.Version)'."
     }
 
+    Test-Dokan3BinaryVersions -Files $requiredFiles -ExpectedVersion ([string]$reg.Version) -AllowPendingBinaryReplacement $AllowPendingBinaryReplacement
+
     $depKey = "HKLM:\SOFTWARE\Classes\Installer\Dependencies\DokanLibrary_3_$arch"
     Confirm-Condition (Test-Path -LiteralPath $depKey) "Missing WiX dependency provider key: $depKey"
     $dep = Get-ItemProperty -LiteralPath $depKey
@@ -591,44 +786,11 @@ function Test-Dokan3InstalledLayout {
 
     $envRoot = Get-MachineEnvVar -Name 'DokanLibrary3'
     Confirm-Condition (-not [string]::IsNullOrWhiteSpace($envRoot)) 'Machine env var DokanLibrary3 is not set.'
+    Confirm-Condition (([string]$reg.InstallDir).TrimEnd('\', '/') -ieq $envRoot.TrimEnd('\', '/')) "DokanLibrary3\InstallDir '$($reg.InstallDir)' != machine env DokanLibrary3 '$envRoot'."
     Confirm-Condition (Test-Path -LiteralPath $envRoot -PathType Container) "DokanLibrary3 directory does not exist: $envRoot"
     Confirm-Condition (Test-Path -LiteralPath (Join-Path $envRoot 'dokanctl.exe') -PathType Leaf) "Missing dokanctl.exe in $envRoot"
 
-    if ($ExpectDev) {
-        Confirm-Condition (Test-Path -LiteralPath (Join-Path $envRoot 'include\dokan\dokan.h') -PathType Leaf) 'Missing include\dokan\dokan.h'
-        Confirm-Condition (Test-Path -LiteralPath (Join-Path $envRoot 'lib\dokan3.lib') -PathType Leaf) 'Missing lib\dokan3.lib'
-        Confirm-Condition (Test-Path -LiteralPath (Join-Path $envRoot 'sample\memfs\memfs.exe') -PathType Leaf) 'Missing sample\memfs\memfs.exe'
-        if ($arch -eq 'x64') {
-            $envLibX64 = Get-MachineEnvVar -Name 'DokanLibrary3_LibraryPath_x64'
-            $envLibX86 = Get-MachineEnvVar -Name 'DokanLibrary3_LibraryPath_x86'
-            Confirm-Condition (-not [string]::IsNullOrWhiteSpace($envLibX64)) 'DokanLibrary3_LibraryPath_x64 env var is not set.'
-            Confirm-Condition (-not [string]::IsNullOrWhiteSpace($envLibX86)) 'DokanLibrary3_LibraryPath_x86 env var is not set.'
-            Confirm-Condition (Test-Path -LiteralPath (Join-Path $envRoot 'x86\sample\memfs\memfs.exe') -PathType Leaf) 'Missing x86\sample\memfs\memfs.exe'
-        } else {
-            $envLibArm = Get-MachineEnvVar -Name 'DokanLibrary3_LibraryPath_ARM64'
-            Confirm-Condition (-not [string]::IsNullOrWhiteSpace($envLibArm)) 'DokanLibrary3_LibraryPath_ARM64 env var is not set.'
-        }
-    } else {
-        $absentDevFiles = @(
-            (Join-Path $envRoot 'include\dokan\dokan.h'),
-            (Join-Path $envRoot 'lib\dokan3.lib'),
-            (Join-Path $envRoot 'sample\memfs\memfs.exe')
-        )
-        if ($arch -eq 'x64') {
-            $absentDevFiles += (Join-Path $envRoot 'x86\sample\memfs\memfs.exe')
-        }
-        foreach ($devFile in $absentDevFiles) {
-            Confirm-Condition (-not (Test-Path -LiteralPath $devFile)) "Unexpected dev file installed in runtime-only mode: $devFile"
-        }
-        foreach ($devEnv in @(
-            'DokanLibrary3_LibraryPath_x64',
-            'DokanLibrary3_LibraryPath_x86',
-            'DokanLibrary3_LibraryPath_ARM64'
-        )) {
-            $devVal = Get-MachineEnvVar -Name $devEnv
-            Confirm-Condition ([string]::IsNullOrEmpty($devVal)) "Unexpected dev env var set in runtime-only mode: $devEnv=$devVal"
-        }
-    }
+    Test-Dokan3DevFeatureState -EnvRoot $envRoot -Arch $arch -ExpectDev $ExpectDev
 
     $svc = Get-Service -Name 'Dokan3' -ErrorAction SilentlyContinue
     Confirm-Condition ($null -ne $svc) 'Dokan3 service is missing.'
@@ -657,10 +819,11 @@ function Test-Dokan3InstalledLayout {
 
     $sysVer = (Get-Item -LiteralPath (Join-Path $sys32 'drivers\dokan3.sys')).VersionInfo.FileVersion
     return @{
-        InstallDir     = $envRoot
-        Version        = [string]$reg.Version
-        SysFileVersion = [string]$sysVer
-        Arch           = $arch
+        InstallDir           = $envRoot
+        Version              = [string]$reg.Version
+        SysFileVersion       = [string]$sysVer
+        Arch                 = $arch
+        UpgradePendingReboot = $false
     }
 }
 
@@ -709,12 +872,52 @@ function Test-Dokan2InstalledLayout {
     Confirm-Condition ($ctlRes.ExitCode -eq 0) "Dokan 2 dokanctl /v failed (exit $($ctlRes.ExitCode)): $($ctlRes.StdErr)"
     Confirm-Condition ($ctlRes.StdOut -match 'Dokan version\s*:\s*2\d{2}') "Dokan 2 dokanctl /v did not report 2.x library version: $($ctlRes.StdOut)"
     # Dokan 2.x reports DOKAN_DRIVER_VERSION 0x190 (historically unchanged from 1.5/2.0).
-    Confirm-Condition ($ctlRes.StdOut -match 'Dokan driver version\s*:\s*0x[1-9a-fA-F][0-9a-fA-F]*\b' -and $ctlRes.StdOut -notmatch '0x300\b') "Dokan 2 dokanctl /v reported unexpected driver version: $($ctlRes.StdOut)"
+    Confirm-Condition ($ctlRes.StdOut -match 'Dokan driver version\s*:\s*0x190\b') "Dokan 2 dokanctl /v did not report driver version 0x190: $($ctlRes.StdOut)"
 
     $sysVer = (Get-Item -LiteralPath (Join-Path $sys32 'drivers\dokan2.sys')).VersionInfo.FileVersion
     return @{
         InstallDir     = $envRoot
         SysFileVersion = [string]$sysVer
+    }
+}
+
+function Confirm-DokanFilesAndServiceClean {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet(2, 3)][int]$MajorVersion,
+        [Parameter(Mandatory = $true)][string]$ServiceName,
+        [Parameter(Mandatory = $true)][string]$DriverPath,
+        [Parameter(Mandatory = $true)][string[]]$DllPaths,
+        [Parameter(Mandatory = $true)][bool]$PostReboot,
+        [string]$PreviousInstallDir = ''
+    )
+
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $svcStatus = if ($null -ne $svc) { [string]$svc.Status } else { '<absent>' }
+
+    if ($PostReboot) {
+        Confirm-Condition ($null -eq $svc) "Post-reboot leak: $ServiceName service still exists (status=$svcStatus)."
+        Confirm-Condition (-not (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")) "Post-reboot leak: Services\$ServiceName key still exists."
+        Confirm-Condition (-not (Test-Path -LiteralPath $DriverPath)) "Post-reboot leak: $DriverPath still exists."
+        foreach ($p in $DllPaths) {
+            Confirm-Condition (-not (Test-Path -LiteralPath $p)) "Post-reboot leak: $p still exists."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($PreviousInstallDir)) {
+            Confirm-Condition (-not (Test-Path -LiteralPath $PreviousInstallDir)) "Post-reboot leak: $PreviousInstallDir still exists."
+        }
+        return
+    }
+
+    foreach ($p in $DllPaths) {
+        Confirm-Condition (Test-FileRemovedOrPendingDelete -Path $p) "Dokan $MajorVersion DLL not removed or scheduled for delete: $p"
+    }
+    Confirm-Condition (Test-FileRemovedOrPendingDelete -Path $DriverPath) "Dokan $MajorVersion driver not removed or scheduled for delete: $DriverPath"
+    if ($null -ne $svc) {
+        $df = Get-ServiceDeleteFlag -ServiceName $ServiceName
+        Confirm-Condition ($df -eq 1) "$ServiceName service still exists after uninstall without DeleteFlag=1 (status=$svcStatus, DeleteFlag=$df)."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PreviousInstallDir)) {
+        Confirm-Condition (Test-DirectoryRemovedOrPendingDelete -Path $PreviousInstallDir) "Dokan $MajorVersion install directory not removed or scheduled for delete: $PreviousInstallDir"
     }
 }
 
@@ -737,6 +940,10 @@ function Test-DokanMajorCleaned {
         Confirm-Condition (-not (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Dokan\DokanLibrary3')) 'Leaked HKLM:\SOFTWARE\Dokan\DokanLibrary3'
         Confirm-Condition (-not (Test-Path -LiteralPath "HKLM:\SOFTWARE\Classes\Installer\Dependencies\DokanLibrary_3_$arch")) "Leaked DokanLibrary_3_$arch dependency key"
         Confirm-Condition (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\System\dokan3')) 'Leaked EventLog\System\dokan3'
+        Test-Dokan3CmakeRegistryValue -KeyPath 'HKLM:\SOFTWARE\Kitware\CMake\Packages\Dokan' -ExpectPresent $false
+        if ($arch -eq 'x64') {
+            Test-Dokan3CmakeRegistryValue -KeyPath 'HKLM:\SOFTWARE\WOW6432Node\Kitware\CMake\Packages\Dokan' -ExpectPresent $false
+        }
     }
 
     foreach ($envName in @(
@@ -765,29 +972,7 @@ function Test-DokanMajorCleaned {
     }
 
     $driverPath = Join-Path $sys32 "drivers\dokan$MajorVersion.sys"
-    $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-    $svcStatus = if ($null -ne $svc) { [string]$svc.Status } else { '<absent>' }
-
-    if ($PostReboot) {
-        Confirm-Condition ($null -eq $svc) "Post-reboot leak: $svcName service still exists (status=$svcStatus)."
-        Confirm-Condition (-not (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$svcName")) "Post-reboot leak: Services\$svcName key still exists."
-        Confirm-Condition (-not (Test-Path -LiteralPath $driverPath)) "Post-reboot leak: $driverPath still exists."
-        foreach ($p in $dllPaths) {
-            Confirm-Condition (-not (Test-Path -LiteralPath $p)) "Post-reboot leak: $p still exists."
-        }
-        if (-not [string]::IsNullOrWhiteSpace($PreviousInstallDir)) {
-            Confirm-Condition (-not (Test-Path -LiteralPath $PreviousInstallDir)) "Post-reboot leak: $PreviousInstallDir still exists."
-        }
-    } else {
-        foreach ($p in $dllPaths) {
-            Confirm-Condition (Test-FileRemovedOrPendingDelete -Path $p) "Dokan $MajorVersion DLL not removed or scheduled for delete: $p"
-        }
-        Confirm-Condition (Test-FileRemovedOrPendingDelete -Path $driverPath) "Dokan $MajorVersion driver not removed or scheduled for delete: $driverPath"
-        if ($null -ne $svc) {
-            $df = Get-ServiceDeleteFlag -ServiceName $svcName
-            Confirm-Condition ($df -eq 1) "$svcName service still exists after uninstall without DeleteFlag=1 (status=$svcStatus, DeleteFlag=$df)."
-        }
-    }
+    Confirm-DokanFilesAndServiceClean -MajorVersion $MajorVersion -ServiceName $svcName -DriverPath $driverPath -DllPaths $dllPaths -PostReboot $PostReboot -PreviousInstallDir $PreviousInstallDir
 }
 
 function Assert-MountDriveLetters {
@@ -991,6 +1176,22 @@ function Invoke-MemFsMountIoCheck {
     }
 }
 
+function Test-IsUnexpectedCrashEvent {
+    param(
+        [Parameter(Mandatory = $true)][object]$EventRecord
+    )
+
+    $id = [int]$EventRecord.Id
+    $prov = [string]$EventRecord.ProviderName
+    if ($id -eq 1001 -and $prov -eq 'Microsoft-Windows-WER-SystemErrorReporting') {
+        return $true
+    }
+    if ($id -eq 6008 -and $prov -eq 'EventLog') {
+        return $true
+    }
+    return ($id -eq 41 -and $prov -eq 'Microsoft-Windows-Kernel-Power')
+}
+
 function Test-NoNewBugChecks {
     [CmdletBinding()]
     param(
@@ -1001,17 +1202,20 @@ function Test-NoNewBugChecks {
     try {
         $events = @(Get-WinEvent -FilterHashtable @{
             LogName   = 'System'
-            Id        = 1001
+            Id        = @(1001, 6008, 41)
             StartTime = $SinceUtc.ToLocalTime()
         } -ErrorAction Stop | Where-Object {
-            $_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting'
+            Test-IsUnexpectedCrashEvent -EventRecord $_
         })
     } catch {
         if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
             throw
         }
     }
-    Confirm-Condition ($events.Count -eq 0) "Detected $($events.Count) BugCheck (Event ID 1001) event(s) since $($SinceUtc.ToString('o'))."
+    if ($events.Count -gt 0) {
+        $summary = @($events | ForEach-Object { "ID $($_.Id) ($($_.ProviderName))" }) -join ', '
+        throw "Detected $($events.Count) unexpected crash/dirty-reboot event(s) since $($SinceUtc.ToString('o')): $summary."
+    }
 }
 
 function Save-RunState {
@@ -1074,6 +1278,36 @@ function Assert-RunState {
     return $state
 }
 
+function Test-DowngradeRejectionLog {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)][string]$LogFile
+    )
+
+    # Covers WiX MajorUpgrade/PreventFourthFieldDowngrade ("newer version"),
+    # CheckFourthFieldDowngrade CA, MSI WIX_DOWNGRADE_DETECTED property logs,
+    # and WiX v5 Burn bundle downgrade logs ("operation: Downgrade" / 0x80070666).
+    $pattern = 'newer version|CheckFourthFieldDowngrade:[^\r\n]*blocking install|DOKANFOURTHFIELDDOWNGRADE\s*=\s*1|Adding WIX_DOWNGRADE_DETECTED property|Property\([SC]\):\s*WIX_DOWNGRADE_DETECTED\s*=|(?:RelatedOperation|operation):\s*Downgrade|0x80070666'
+    $dir = Split-Path -Path $LogFile -Parent
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($LogFile)
+    $candidates = @()
+    if (Test-Path -LiteralPath $LogFile -PathType Leaf) {
+        $candidates += $LogFile
+    }
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path -LiteralPath $dir -PathType Container)) {
+        $siblings = @(Get-ChildItem -LiteralPath $dir -Filter "${stem}_*.log" -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+        $candidates += $siblings
+    }
+    foreach ($path in $candidates) {
+        $text = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
+        if (-not [string]::IsNullOrEmpty($text) -and $text -match $pattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Invoke-Dokan3UpgradeAndDowngradeCheck {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -1086,11 +1320,13 @@ function Invoke-Dokan3UpgradeAndDowngradeCheck {
         [Parameter(Mandatory = $true)][string]$LogPrefix
     )
 
-    $ctx = @{ UpgradedInfo = $null }
+    $ctx = @{ UpgradedInfo = $null; UpgradePendingReboot = $false }
     Invoke-Check -Name $UpgradeCheckName -Body {
         $up = Invoke-InstallerAction -InstallerPath $UpgradeInstallerPath -Action 'Install' -MajorVersion 3 -WithDevFiles $InstallDevFiles -LogTag "${LogPrefix}_upgrade"
         Confirm-Condition ($up.ExitCode -eq 0 -or $up.ExitCode -eq 3010) "Upgrade exited $($up.ExitCode) (log: $($up.LogFile))"
-        $ctx.UpgradedInfo = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles
+        $ctx.UpgradePendingReboot = ($up.ExitCode -eq 3010)
+        $ctx.UpgradedInfo = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -AllowPendingBinaryReplacement $ctx.UpgradePendingReboot
+        $ctx.UpgradedInfo.UpgradePendingReboot = $ctx.UpgradePendingReboot
         $vOld = [version]::Parse($BaseInfo.Version)
         $vNew = [version]::Parse($ctx.UpgradedInfo.Version)
         Confirm-Condition ($vNew -gt $vOld) "Upgrade version '$vNew' is not greater than base version '$vOld'."
@@ -1099,9 +1335,13 @@ function Invoke-Dokan3UpgradeAndDowngradeCheck {
 
     Invoke-Check -Name $DowngradeCheckName -Body {
         $down = Invoke-InstallerAction -InstallerPath $BaseInstallerPath -Action 'Install' -MajorVersion 3 -WithDevFiles $InstallDevFiles -LogTag "${LogPrefix}_downgrade"
-        Confirm-Condition ($down.ExitCode -ne 0 -and $down.ExitCode -ne 3010) "Downgrade unexpectedly succeeded with exit $($down.ExitCode)."
-        $after = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $ctx.UpgradedInfo.Version
-        "blocked with exit=$($down.ExitCode), version remained $($after.Version)"
+        # MSI returns 1603 (ERROR_INSTALL_FAILURE); WiX Burn returns 1638 /
+        # -2147023258 (0x80070666 ERROR_PRODUCT_VERSION) or -2147023293 (0x80070643).
+        $allowedDowngradeCodes = @(1603, 1638, -2147023293, -2147023258)
+        Confirm-Condition ($allowedDowngradeCodes -contains $down.ExitCode) "Downgrade exited with unexpected code $($down.ExitCode) (expected one of: $($allowedDowngradeCodes -join ', '); log: $($down.LogFile))."
+        Confirm-Condition (Test-DowngradeRejectionLog -LogFile $down.LogFile) "Downgrade log did not record expected downgrade-rejection diagnostic (log: $($down.LogFile))."
+        $after = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $ctx.UpgradedInfo.Version -AllowPendingBinaryReplacement $ctx.UpgradePendingReboot
+        "blocked with exit=$($down.ExitCode), downgrade diagnostic verified, version remained $($after.Version)"
     }
 
     return $ctx.UpgradedInfo
@@ -1118,15 +1358,19 @@ function Invoke-Dokan3RepairCheck {
 
     Invoke-Check -Name $CheckName -Body {
         $readme = Join-Path $Info3.InstallDir 'README.url'
+        $dokanCtl = Join-Path $Info3.InstallDir 'dokanctl.exe'
         Confirm-Condition (Test-Path -LiteralPath $readme -PathType Leaf) "Expected $readme before repair test."
-        Remove-Item -LiteralPath $readme -Force
+        Confirm-Condition (Test-Path -LiteralPath $dokanCtl -PathType Leaf) "Expected $dokanCtl before repair test."
+        Remove-Item -LiteralPath $readme, $dokanCtl -Force
         Confirm-Condition (-not (Test-Path -LiteralPath $readme)) 'Failed to delete README.url before repair.'
+        Confirm-Condition (-not (Test-Path -LiteralPath $dokanCtl)) 'Failed to delete dokanctl.exe before repair.'
 
         $rep = Invoke-InstallerAction -InstallerPath $InstallerPath -Action 'Repair' -MajorVersion 3 -WithDevFiles $InstallDevFiles -LogTag $LogTag
         Confirm-Condition ($rep.ExitCode -eq 0 -or $rep.ExitCode -eq 3010) "Repair exited $($rep.ExitCode) (log: $($rep.LogFile))"
         Confirm-Condition (Test-Path -LiteralPath $readme -PathType Leaf) 'Repair did not restore README.url.'
+        Confirm-Condition (Test-Path -LiteralPath $dokanCtl -PathType Leaf) 'Repair did not restore dokanctl.exe.'
         Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $Info3.Version | Out-Null
-        "repair exit=$($rep.ExitCode), README.url restored, layout intact"
+        "repair exit=$($rep.ExitCode), README.url and dokanctl.exe restored, layout intact"
     }
 }
 
@@ -1253,6 +1497,8 @@ function Invoke-LifecycleScenario {
             Invoke-MemFsMountIoCheck -Mounts $mounts
             "mounted and verified $($mounts.Count) volume(s)"
         }
+    } else {
+        Add-CheckResult -Name 'Lifecycle.LiveMemFsMounts' -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
     }
 
     Invoke-Dokan3RepairCheck -CheckName 'Lifecycle.RepairRestoresDeletedFile' -InstallerPath $resolved3 -Info3 $ctx.Info3 -LogTag 'lifecycle_repair'
@@ -1283,29 +1529,11 @@ function Invoke-UpgradeScenario {
     if ($PhaseMode -eq 'PostReboot') {
         $state = Assert-RunState -Path $StateFile -ExpectedScenario 'Upgrade' -RequiredProperties @('target_version')
         $expectedVer = [string]$state.target_version
-        $expectedParsed = [version]::Parse($expectedVer)
         $ctx = @{ UpPostInfo = $null }
 
         Invoke-Check -Name 'Upgrade.PostReboot.VerifyDriverAndLayout' -Body {
             $ctx.UpPostInfo = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $expectedVer
-            Confirm-Condition ([version]::Parse($ctx.UpPostInfo.SysFileVersion) -eq $expectedParsed) "Post-reboot dokan3.sys FileVersion '$($ctx.UpPostInfo.SysFileVersion)' != '$expectedVer'."
-            $sys32 = Join-Path $env:SystemRoot 'System32'
-            $verFiles = @(
-                (Join-Path $sys32 'dokan3.dll'),
-                (Join-Path $sys32 'dokannp3.dll')
-            )
-            if ($ctx.UpPostInfo.Arch -eq 'x64') {
-                $syswow = Join-Path $env:SystemRoot 'SysWOW64'
-                $verFiles += @(
-                    (Join-Path $syswow 'dokan3.dll'),
-                    (Join-Path $syswow 'dokannp3.dll')
-                )
-            }
-            foreach ($vf in $verFiles) {
-                $actualVer = [string](Get-Item -LiteralPath $vf).VersionInfo.FileVersion
-                Confirm-Condition ([version]::Parse($actualVer) -eq $expectedParsed) "Post-reboot FileVersion mismatch on $vf`: '$actualVer' != '$expectedVer'."
-            }
-            "version=$expectedVer sys=$($ctx.UpPostInfo.SysFileVersion) system_dlls=$($verFiles.Count)"
+            "version=$expectedVer sys=$($ctx.UpPostInfo.SysFileVersion) arch=$($ctx.UpPostInfo.Arch)"
         }
         if ($InstallDevFiles) {
             Invoke-Check -Name 'Upgrade.PostReboot.LiveMemFsMount' -Body {
@@ -1313,6 +1541,8 @@ function Invoke-UpgradeScenario {
                 Invoke-MemFsMountIoCheck -Mounts $mounts
                 'post-reboot mount/I/O passed on upgraded driver'
             }
+        } else {
+            Add-CheckResult -Name 'Upgrade.PostReboot.LiveMemFsMount' -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
         }
         return
     }
@@ -1350,6 +1580,105 @@ function Invoke-UpgradeScenario {
     }
 }
 
+function Invoke-CoexistencePostRebootPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Uninstall3First', 'Uninstall2First')][string]$Order,
+        [Parameter(Mandatory = $true)][string]$Prefix
+    )
+
+    $reqProps = if ($Order -eq 'Uninstall3First') { @('dokan3_install_dir') } else { @('dokan2_install_dir') }
+    $state = Assert-RunState -Path $StateFile -ExpectedScenario $Scenario -ExpectedOrder $Order -RequiredProperties $reqProps
+    $ctx = @{ Surv3 = $null }
+
+    if ($Order -eq 'Uninstall3First') {
+        $prev3 = [string]$state.dokan3_install_dir
+        Invoke-Check -Name "$Prefix.PostReboot.Dokan3ZeroLeaks" -Body {
+            Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $true -PreviousInstallDir $prev3
+            'Dokan 3 completely absent after reboot'
+        }
+        Invoke-Dokan2PostRebootSurvivalCheck -CheckPrefix $Prefix -MountLabel 'dokan2_postreboot' -State $state -CleanupLogTag 'coex_cleanup_v2'
+        return
+    }
+
+    $prev2 = [string]$state.dokan2_install_dir
+    Invoke-Check -Name "$Prefix.PostReboot.Dokan2ZeroLeaks" -Body {
+        Test-DokanMajorCleaned -MajorVersion 2 -PostReboot $true -PreviousInstallDir $prev2
+        'Dokan 2 completely absent after reboot'
+    }
+    Invoke-Check -Name "$Prefix.PostReboot.Dokan3SurvivesAndMounts" -Body {
+        $ctx.Surv3 = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles
+        if ($InstallDevFiles) {
+            $mounts = Get-Dokan3MountSpecs -InstallDir $ctx.Surv3.InstallDir -Arch $ctx.Surv3.Arch -LabelPrefix 'dokan3_postreboot' -IncludeWow64 $false
+            Invoke-MemFsMountIoCheck -Mounts $mounts
+            "Dokan 3 running (ver=$($ctx.Surv3.Version), sys=$($ctx.Surv3.SysFileVersion)) and mount/I/O passed after reboot"
+        } else {
+            "Dokan 3 running (ver=$($ctx.Surv3.Version), sys=$($ctx.Surv3.SysFileVersion))"
+        }
+    }
+    if (-not $InstallDevFiles) {
+        Add-CheckResult -Name "$Prefix.PostReboot.Dokan3Mount" -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
+    }
+    if ($CleanupSurvivor -and $state.PSObject.Properties['dokan3_installer'] -and -not [string]::IsNullOrWhiteSpace([string]$state.dokan3_installer)) {
+        Invoke-Check -Name "$Prefix.PostReboot.CleanupDokan3" -Body {
+            $un3 = Invoke-InstallerAction -InstallerPath ([string]$state.dokan3_installer) -Action 'Uninstall' -MajorVersion 3 -LogTag 'coex_cleanup_v3'
+            Confirm-Condition ($un3.ExitCode -eq 0 -or $un3.ExitCode -eq 3010) "Dokan 3 cleanup uninstall exited $($un3.ExitCode)."
+            Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $false -PreviousInstallDir $ctx.Surv3.InstallDir
+            "Dokan 3 cleanup exit=$($un3.ExitCode)"
+        }
+    }
+}
+
+function Invoke-CoexistenceUninstallOrderCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Uninstall3First', 'Uninstall2First')][string]$Order,
+        [Parameter(Mandatory = $true)][string]$Prefix,
+        [Parameter(Mandatory = $true)][string]$ResolvedDokan2,
+        [Parameter(Mandatory = $true)][string]$ResolvedDokan3,
+        [Parameter(Mandatory = $true)][hashtable]$Context
+    )
+
+    if ($Order -eq 'Uninstall3First') {
+        Invoke-Check -Name "$Prefix.UninstallDokan3LeavesDokan2Intact" -Body {
+            $un3 = Invoke-InstallerAction -InstallerPath $ResolvedDokan3 -Action 'Uninstall' -MajorVersion 3 -LogTag "${Prefix}_uninstall_v3"
+            Confirm-Condition ($un3.ExitCode -eq 0 -or $un3.ExitCode -eq 3010) "Dokan 3 uninstall exited $($un3.ExitCode) (log: $($un3.LogFile))"
+            Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $false -PreviousInstallDir $Context.Info3.InstallDir
+            Test-Dokan2InstalledLayout | Out-Null
+
+            $memfs2 = Join-Path $Context.Info2.InstallDir 'sample\memfs\memfs.exe'
+            Invoke-MemFsMountIoCheck -Mounts @(
+                @{
+                    Label    = 'dokan2_after_v3_uninstall'
+                    Drive    = $MountDrive2
+                    MemFsExe = $memfs2
+                    DokanCtl = (Join-Path $Context.Info2.InstallDir 'dokanctl.exe')
+                }
+            )
+            "Dokan 3 uninstalled (exit=$($un3.ExitCode)); Dokan 2 stayed Running and mounted cleanly"
+        }
+        return
+    }
+
+    Invoke-Check -Name "$Prefix.UninstallDokan2LeavesDokan3Intact" -Body {
+        $un2 = Invoke-InstallerAction -InstallerPath $ResolvedDokan2 -Action 'Uninstall' -MajorVersion 2 -LogTag "${Prefix}_uninstall_v2"
+        Confirm-Condition ($un2.ExitCode -eq 0 -or $un2.ExitCode -eq 3010) "Dokan 2 uninstall exited $($un2.ExitCode) (log: $($un2.LogFile))"
+        Test-DokanMajorCleaned -MajorVersion 2 -PostReboot $false -PreviousInstallDir $Context.Info2.InstallDir
+        Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles | Out-Null
+
+        if ($InstallDevFiles) {
+            $mounts = Get-Dokan3MountSpecs -InstallDir $Context.Info3.InstallDir -Arch $Context.Info3.Arch -LabelPrefix 'dokan3_after_v2_uninstall' -IncludeWow64 $false
+            Invoke-MemFsMountIoCheck -Mounts $mounts
+            "Dokan 2 uninstalled (exit=$($un2.ExitCode)); Dokan 3 stayed Running and mounted cleanly"
+        } else {
+            "Dokan 2 uninstalled (exit=$($un2.ExitCode)); Dokan 3 stayed Running"
+        }
+    }
+    if (-not $InstallDevFiles) {
+        Add-CheckResult -Name "$Prefix.Dokan3MountAfterDokan2Uninstall" -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
+    }
+}
+
 function Invoke-CoexistenceScenario {
     [CmdletBinding()]
     param(
@@ -1360,42 +1689,7 @@ function Invoke-CoexistenceScenario {
     $prefix = if ($Order -eq 'Uninstall3First') { 'Coex3First' } else { 'Coex2First' }
 
     if ($PhaseMode -eq 'PostReboot') {
-        $reqProps = if ($Order -eq 'Uninstall3First') { @('dokan3_install_dir') } else { @('dokan2_install_dir') }
-        $state = Assert-RunState -Path $StateFile -ExpectedScenario $Scenario -ExpectedOrder $Order -RequiredProperties $reqProps
-        $ctx = @{ Surv3 = $null }
-
-        if ($Order -eq 'Uninstall3First') {
-            $prev3 = [string]$state.dokan3_install_dir
-            Invoke-Check -Name "$prefix.PostReboot.Dokan3ZeroLeaks" -Body {
-                Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $true -PreviousInstallDir $prev3
-                'Dokan 3 completely absent after reboot'
-            }
-            Invoke-Dokan2PostRebootSurvivalCheck -CheckPrefix $prefix -MountLabel 'dokan2_postreboot' -State $state -CleanupLogTag 'coex_cleanup_v2'
-        } else {
-            $prev2 = [string]$state.dokan2_install_dir
-            Invoke-Check -Name "$prefix.PostReboot.Dokan2ZeroLeaks" -Body {
-                Test-DokanMajorCleaned -MajorVersion 2 -PostReboot $true -PreviousInstallDir $prev2
-                'Dokan 2 completely absent after reboot'
-            }
-            Invoke-Check -Name "$prefix.PostReboot.Dokan3SurvivesAndMounts" -Body {
-                $ctx.Surv3 = Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles
-                if ($InstallDevFiles) {
-                    $mounts = Get-Dokan3MountSpecs -InstallDir $ctx.Surv3.InstallDir -Arch $ctx.Surv3.Arch -LabelPrefix 'dokan3_postreboot' -IncludeWow64 $false
-                    Invoke-MemFsMountIoCheck -Mounts $mounts
-                    "Dokan 3 running (ver=$($ctx.Surv3.Version), sys=$($ctx.Surv3.SysFileVersion)) and mount/I/O passed after reboot"
-                } else {
-                    "Dokan 3 running (ver=$($ctx.Surv3.Version), sys=$($ctx.Surv3.SysFileVersion)); mount check skipped (-InstallDevFiles is false)"
-                }
-            }
-            if ($CleanupSurvivor -and $state.PSObject.Properties['dokan3_installer'] -and -not [string]::IsNullOrWhiteSpace([string]$state.dokan3_installer)) {
-                Invoke-Check -Name "$prefix.PostReboot.CleanupDokan3" -Body {
-                    $un3 = Invoke-InstallerAction -InstallerPath ([string]$state.dokan3_installer) -Action 'Uninstall' -MajorVersion 3 -LogTag 'coex_cleanup_v3'
-                    Confirm-Condition ($un3.ExitCode -eq 0 -or $un3.ExitCode -eq 3010) "Dokan 3 cleanup uninstall exited $($un3.ExitCode)."
-                    Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $false -PreviousInstallDir $ctx.Surv3.InstallDir
-                    "Dokan 3 cleanup exit=$($un3.ExitCode)"
-                }
-            }
-        }
+        Invoke-CoexistencePostRebootPhase -Order $Order -Prefix $prefix
         return
     }
 
@@ -1440,40 +1734,7 @@ function Invoke-CoexistenceScenario {
         }
     }
 
-    if ($Order -eq 'Uninstall3First') {
-        Invoke-Check -Name "$prefix.UninstallDokan3LeavesDokan2Intact" -Body {
-            $un3 = Invoke-InstallerAction -InstallerPath $resolved3 -Action 'Uninstall' -MajorVersion 3 -LogTag "${prefix}_uninstall_v3"
-            Confirm-Condition ($un3.ExitCode -eq 0 -or $un3.ExitCode -eq 3010) "Dokan 3 uninstall exited $($un3.ExitCode) (log: $($un3.LogFile))"
-            Test-DokanMajorCleaned -MajorVersion 3 -PostReboot $false -PreviousInstallDir $ctx.Info3.InstallDir
-            Test-Dokan2InstalledLayout | Out-Null
-
-            $memfs2 = Join-Path $ctx.Info2.InstallDir 'sample\memfs\memfs.exe'
-            Invoke-MemFsMountIoCheck -Mounts @(
-                @{
-                    Label    = 'dokan2_after_v3_uninstall'
-                    Drive    = $MountDrive2
-                    MemFsExe = $memfs2
-                    DokanCtl = (Join-Path $ctx.Info2.InstallDir 'dokanctl.exe')
-                }
-            )
-            "Dokan 3 uninstalled (exit=$($un3.ExitCode)); Dokan 2 stayed Running and mounted cleanly"
-        }
-    } else {
-        Invoke-Check -Name "$prefix.UninstallDokan2LeavesDokan3Intact" -Body {
-            $un2 = Invoke-InstallerAction -InstallerPath $resolved2 -Action 'Uninstall' -MajorVersion 2 -LogTag "${prefix}_uninstall_v2"
-            Confirm-Condition ($un2.ExitCode -eq 0 -or $un2.ExitCode -eq 3010) "Dokan 2 uninstall exited $($un2.ExitCode) (log: $($un2.LogFile))"
-            Test-DokanMajorCleaned -MajorVersion 2 -PostReboot $false -PreviousInstallDir $ctx.Info2.InstallDir
-            Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles | Out-Null
-
-            if ($InstallDevFiles) {
-                $mounts = Get-Dokan3MountSpecs -InstallDir $ctx.Info3.InstallDir -Arch $ctx.Info3.Arch -LabelPrefix 'dokan3_after_v2_uninstall' -IncludeWow64 $false
-                Invoke-MemFsMountIoCheck -Mounts $mounts
-                "Dokan 2 uninstalled (exit=$($un2.ExitCode)); Dokan 3 stayed Running and mounted cleanly"
-            } else {
-                "Dokan 2 uninstalled (exit=$($un2.ExitCode)); Dokan 3 stayed Running (mount check skipped because -InstallDevFiles is false)"
-            }
-        }
-    }
+    Invoke-CoexistenceUninstallOrderCheck -Order $Order -Prefix $prefix -ResolvedDokan2 $resolved2 -ResolvedDokan3 $resolved3 -Context $ctx
 
     if ($PhaseMode -eq 'PreReboot') {
         Save-RunState -Path $StateFile -State @{
@@ -1486,6 +1747,53 @@ function Invoke-CoexistenceScenario {
             dokan3_installer   = $resolved3
             started_utc        = $script:StartTimeUtc.ToString('o')
         }
+    }
+}
+
+function Invoke-AllCoexistenceOrMountChecks {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][bool]$Dokan2Tested,
+        [AllowEmptyString()][string]$ResolvedDokan2,
+        [Parameter(Mandatory = $true)][hashtable]$Context
+    )
+
+    if ($Dokan2Tested) {
+        Invoke-Check -Name 'All.InstallDokan2AndCoexist' -Body {
+            $r2 = Invoke-InstallerAction -InstallerPath $ResolvedDokan2 -Action 'Install' -MajorVersion 2 -WithDevFiles $true -LogTag 'all_install_v2'
+            Confirm-Condition ($r2.ExitCode -eq 0 -or $r2.ExitCode -eq 3010) "Dokan 2 install exited $($r2.ExitCode) (log: $($r2.LogFile))"
+            $Context.Info2 = Test-Dokan2InstalledLayout
+            Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $Context.Info3.Version -AllowPendingBinaryReplacement ([bool]$Context.Info3.UpgradePendingReboot) | Out-Null
+            if ($InstallDevFiles) {
+                $mounts = @(
+                    @{
+                        Label    = 'all_dokan2'
+                        Drive    = $MountDrive2
+                        MemFsExe = (Join-Path $Context.Info2.InstallDir 'sample\memfs\memfs.exe')
+                        DokanCtl = (Join-Path $Context.Info2.InstallDir 'dokanctl.exe')
+                    }
+                )
+                $mounts += Get-Dokan3MountSpecs -InstallDir $Context.Info3.InstallDir -Arch $Context.Info3.Arch -LabelPrefix 'all_dokan3'
+                Invoke-MemFsMountIoCheck -Mounts $mounts
+                "coexistence + $($mounts.Count) concurrent mounts passed"
+            } else {
+                'coexistence layout passed'
+            }
+        }
+        if (-not $InstallDevFiles) {
+            Add-CheckResult -Name 'All.ConcurrentMountsAndIsolation' -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
+        }
+        return
+    }
+
+    if ($InstallDevFiles) {
+        Invoke-Check -Name 'All.LiveMemFsMounts' -Body {
+            $mounts = Get-Dokan3MountSpecs -InstallDir $Context.Info3.InstallDir -Arch $Context.Info3.Arch -LabelPrefix 'all_dokan3'
+            Invoke-MemFsMountIoCheck -Mounts $mounts
+            "mounted and verified $($mounts.Count) volume(s)"
+        }
+    } else {
+        Add-CheckResult -Name 'All.LiveMemFsMounts' -Status 'SKIP' -Detail 'Dokan 3 sample memfs.exe is not installed when -InstallDevFiles is false'
     }
 }
 
@@ -1543,35 +1851,7 @@ function Invoke-AllScenario {
         $activeDokan3 = $resolvedUp
     }
 
-    if ($dokan2Tested) {
-        Invoke-Check -Name 'All.InstallDokan2AndCoexist' -Body {
-            $r2 = Invoke-InstallerAction -InstallerPath $resolved2 -Action 'Install' -MajorVersion 2 -WithDevFiles $true -LogTag 'all_install_v2'
-            Confirm-Condition ($r2.ExitCode -eq 0 -or $r2.ExitCode -eq 3010) "Dokan 2 install exited $($r2.ExitCode) (log: $($r2.LogFile))"
-            $ctx.Info2 = Test-Dokan2InstalledLayout
-            Test-Dokan3InstalledLayout -ExpectDev $InstallDevFiles -ExpectedVersion $ctx.Info3.Version | Out-Null
-            if ($InstallDevFiles) {
-                $mounts = @(
-                    @{
-                        Label    = 'all_dokan2'
-                        Drive    = $MountDrive2
-                        MemFsExe = (Join-Path $ctx.Info2.InstallDir 'sample\memfs\memfs.exe')
-                        DokanCtl = (Join-Path $ctx.Info2.InstallDir 'dokanctl.exe')
-                    }
-                )
-                $mounts += Get-Dokan3MountSpecs -InstallDir $ctx.Info3.InstallDir -Arch $ctx.Info3.Arch -LabelPrefix 'all_dokan3'
-                Invoke-MemFsMountIoCheck -Mounts $mounts
-                "coexistence + $($mounts.Count) concurrent mounts passed"
-            } else {
-                'coexistence layout passed (concurrent mounts skipped because -InstallDevFiles is false)'
-            }
-        }
-    } elseif ($InstallDevFiles) {
-        Invoke-Check -Name 'All.LiveMemFsMounts' -Body {
-            $mounts = Get-Dokan3MountSpecs -InstallDir $ctx.Info3.InstallDir -Arch $ctx.Info3.Arch -LabelPrefix 'all_dokan3'
-            Invoke-MemFsMountIoCheck -Mounts $mounts
-            "mounted and verified $($mounts.Count) volume(s)"
-        }
-    }
+    Invoke-AllCoexistenceOrMountChecks -Dokan2Tested $dokan2Tested -ResolvedDokan2 $resolved2 -Context $ctx
 
     Invoke-Check -Name 'All.UninstallDokan3' -Body {
         $un3 = Invoke-InstallerAction -InstallerPath $activeDokan3 -Action 'Uninstall' -MajorVersion 3 -LogTag 'all_uninstall_v3'
@@ -1692,7 +1972,7 @@ try {
                     }
                 }
                 Test-NoNewBugChecks -SinceUtc $auditSince
-                "zero WER Event ID 1001 events since $($auditSince.ToString('o'))"
+                "zero unexpected crash/dirty-reboot events (1001/6008/41) since $($auditSince.ToString('o'))"
             }
         } catch {
             $exitCode = 1

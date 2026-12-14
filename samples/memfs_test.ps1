@@ -198,6 +198,8 @@ foreach ($mfs in $Memfs) {
 		Write-Output "Test memfs $mfs with args $command with $destination as mount"
 
 		$app = Start-Process -PassThru -FilePath $mfs -ArgumentList "$command"
+		$null = $app.Handle
+		$testBodySucceeded = $false
 		try {
 			# When memfs finished mounting, Test-Path will return success.
 			$count = 20;
@@ -255,12 +257,22 @@ foreach ($mfs in $Memfs) {
 					-XpassPolicy $ifsTestPaths.EffectiveXpassPolicy `
 					-FailurePolicy $IfsTestFailurePolicy
 			}
+			$testBodySucceeded = $true
 		} finally {
-			Stop-DokanMountProcess `
-				-Process $app `
-				-Destination $destination `
-				-DokanDriveLetter $DokanDriverLetter `
-				-RepoRoot $repoRoot
+			try {
+				$stopArgs = @{
+					Process          = $app
+					Destination      = $destination
+					DokanDriveLetter = $DokanDriverLetter
+					RepoRoot         = $repoRoot
+					SuppressFailure  = (-not $testBodySucceeded)
+				}
+				Stop-DokanMountProcess @stopArgs
+			} finally {
+				if ($null -ne $app) {
+					$app.Dispose()
+				}
+			}
 		}
 		Write-Output "Test Memfs $mfs ended."
 	}
