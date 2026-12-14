@@ -224,8 +224,16 @@
           "reason": "dokan3.sys ignores SL_NO_CURSOR_UPDATE (0x10) and non-initial QueryDirectory.FileName patterns (sys/directory.c), advancing ccb->Context with the cached scan instead of evaluating the transient pattern",
           "gap": "GAP-12"
         },
+        "DirEnumTest.NtQueryDirectoryInfoClassesReportReparseTagInEaSize": {
+          "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION), and dokan3.dll DokanWriteDirectoryEntry (dokan/directory.c) leaves EaSize zero on FileFullDirectoryInformation, FileBothDirectoryInformation, FileIdFullDirectoryInformation, and FileIdBothDirectoryInformation",
+          "gap": "GAP-22"
+        },
         "DirEnumTest.NtQueryDirectoryLiteralDotAndDotDotFailInvalid": {
           "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) accepts literal '.' and '..' search patterns and dokan3.dll matches them via DokanIsNameInExpression (dokan/directory.c) instead of returning STATUS_OBJECT_NAME_INVALID",
+          "gap": "GAP-12"
+        },
+        "DirEnumTest.NtQueryDirectoryRestartScanReplacesWildcardAndMidScanPattern": {
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) binds the search pattern only on the initial query and ignores a new wildcard or match-all QueryDirectory.FileName passed with SL_RESTART_SCAN (both drained and mid-scan), replaying the prior scan (#1158)",
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern": {

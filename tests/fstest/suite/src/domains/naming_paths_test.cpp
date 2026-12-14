@@ -274,12 +274,7 @@ OpenMountRoot(const core::NormalizedRoot &root, DWORD access) {
   if (!ext.empty() && ext.back() != L'\\') {
     ext.push_back(L'\\');
   }
-  auto h = OpenWithBackupSemantics(ext, access);
-  if (!h && root.kind == core::RootKind::kUncShare) {
-    h = OpenWithBackupSemantics(RootOpenPath(root, /*use_extended=*/false),
-                                access);
-  }
-  return h;
+  return OpenWithBackupSemantics(ext, access);
 }
 
 // Returns the 8.3 alternate name FindFirstFileW reports for `path` (empty when
@@ -986,21 +981,13 @@ TEST_F(NamingPathsTest, MountRootOpensAsDirectory) {
   REQUIRE_VOLUME_ROOT();
 
   const std::wstring root_ext = RootOpenPath(Root(), /*use_extended=*/true);
-  const std::wstring root_win = RootOpenPath(Root(), /*use_extended=*/false);
 
   auto root_h =
       OpenWithBackupSemantics(root_ext, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-  if (!root_h && Root().kind == core::RootKind::kUncShare) {
-    root_h =
-        OpenWithBackupSemantics(root_win, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-  }
   ASSERT_WIN32_OK(root_h);
   root_h.value->reset();
 
   auto root_attrs = core::QueryWin32Attributes(root_ext);
-  if (!root_attrs && Root().kind == core::RootKind::kUncShare) {
-    root_attrs = core::QueryWin32Attributes(root_win);
-  }
   ASSERT_WIN32_OK(root_attrs);
   EXPECT_NE(*root_attrs.value & FILE_ATTRIBUTE_DIRECTORY, 0u);
 }

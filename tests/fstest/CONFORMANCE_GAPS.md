@@ -123,7 +123,9 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
   `NamingPathsTest.SetFileShortNameExplicit`,
   `NamingPathsTest.ShortName8dot3CollisionSequence`, and
   `NamingPathsTest.ShortName8dot3GenerationAndLookup`) skip on both `memfs` and
-  `mirror`.
+  `mirror`. 8.3 short-name generation and lookup are a permanent non-goal for
+  Dokan, so `REQUIRE_SHORT_NAMES_ENABLED()` remains the intentional gate and
+  these five tests stay skipped rather than baselined as gaps.
 
 ---
 
@@ -611,7 +613,8 @@ regular-file handles with `STATUS_INVALID_PARAMETER`, populate real 64-bit and
 the string terminator, honor `SL_RETURN_SINGLE_ENTRY` (`0x02`) with
 `SL_NO_CURSOR_UPDATE` (`0x10`) by reading from the start (or matching a
 transient `FileName`) without updating the scan cursor, evaluate a new
-`FileName` pattern supplied with `SL_RESTART_SCAN` (`0x01`), return
+`FileName` pattern (literal, wildcard, or match-all) supplied with
+`SL_RESTART_SCAN` (`0x01`) either after exhaustion or mid-scan, return
 `STATUS_NO_MORE_FILES` (not `STATUS_NO_SUCH_FILE`) on subsequent or restarted
 empty queries, fill every remaining byte (including an odd trailing byte) on
 `STATUS_BUFFER_OVERFLOW`, and reject literal `.` and `..` search patterns with
@@ -650,6 +653,8 @@ filling the final odd byte.
 - `DirEnumTest.NtQueryDirectoryFileExNoCursorUpdateWithTransientPattern`
   (`memfs`, `mirror`)
 - `DirEnumTest.NtQueryDirectoryLiteralDotAndDotDotFailInvalid`
+  (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryRestartScanReplacesWildcardAndMidScanPattern`
   (`memfs`, `mirror`)
 - `DirEnumTest.NtQueryDirectoryRestartScanWithNewPattern` (`memfs`, `mirror`)
 - `DirEnumTest.NtQueryDirectoryRestartScanWithUnmatchedPatternReturnsNoMoreFiles`
@@ -903,7 +908,10 @@ GUID tags, rejecting tag/GUID mismatches), returns `STATUS_REPARSE` during
 path resolution (including intermediate component traversal, chained symlinks,
 `FILE_FLAG_OPEN_REPARSE_POINT`, and loop detection), and reports reparse tags
 in Win32 `FindFirstFileW` (`WIN32_FIND_DATAW::dwReserved0`),
-`FileAttributeTagInformation`, and `FileIdExtdDirectoryInformation`.
+`FileAttributeTagInformation`, `EaSize` for `FileFullDirectoryInformation` /
+`FileBothDirectoryInformation` / `FileIdFullDirectoryInformation` /
+`FileIdBothDirectoryInformation`, and `ReparsePointTag` for
+`FileIdExtdDirectoryInformation` / `FileIdExtdBothDirectoryInformation`.
 
 **Observed Dokan Behavior:**
 `DokanVolumeUserFsRequest` (`sys/fscontrol.c`) hardcodes
@@ -916,12 +924,15 @@ in Win32 `FindFirstFileW` (`WIN32_FIND_DATAW::dwReserved0`),
 `DOKAN_FILE_INFORMATION::ReparseTag` and `DOKAN_FIND_DATA::ReparseTag` for
 `FileAttributeTagInformation` and `FileIdExtd*` directory queries, `memfs`
 still leaves `ReparseTag = 0`, `DokanWriteDirectoryEntry` leaves `EaSize`
-zero-initialized (used by Win32 `FindFirstFileW` to populate `dwReserved0`),
+zero-initialized across `FileFull*`, `FileBoth*`, `FileIdFull*`, and
+`FileIdBoth*` (used by Win32 `FindFirstFileW` to populate `dwReserved0`),
 and `sys/create.c` has no `STATUS_REPARSE` dispatch path.
 
 **Covered Tests:**
 
 - `DirEnumTest.FileIdExtdDirectoryInfoReportsReparseTag` (`memfs`, `mirror`)
+- `DirEnumTest.NtQueryDirectoryInfoClassesReportReparseTagInEaSize`
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint`
   (`memfs`, `mirror`)
 - `LinksReparseTest.BrokenSymlinkOpenFailsAndOpenReparsePointSucceeds`
