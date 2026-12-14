@@ -43,6 +43,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -58,7 +59,6 @@ namespace {
 using fstest::core::kShareAll;
 constexpr DWORD kFileSize = 64u * 1024u;
 constexpr DWORD kBlockSize = 4096u;
-constexpr DWORD kGcWaitMs = 2500u;
 
 constexpr UCHAR kIrpMjCreate = 0x00;
 constexpr UCHAR kIrpMjClose = 0x02;
@@ -71,6 +71,58 @@ bool AllBytesEqual(const std::vector<uint8_t> &buf, uint8_t value) noexcept {
     }
   }
   return !buf.empty();
+}
+
+bool BufferHasNotifyAction(const uint8_t *buf, DWORD bytes,
+                           DWORD expected_action,
+                           std::wstring_view expected_name_key) {
+  constexpr DWORD kHeaderBytes =
+      static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
+  DWORD offset = 0;
+  bool found = false;
+  while (bytes >= kHeaderBytes && offset <= bytes - kHeaderBytes) {
+    const auto *info =
+        reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
+    const DWORD remaining_name = bytes - (offset + kHeaderBytes);
+    if (info->FileNameLength == 0u ||
+        (info->FileNameLength % sizeof(wchar_t)) != 0u ||
+        info->FileNameLength > remaining_name) {
+      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.FileNameLength "
+                    << info->FileNameLength << " invalid at offset " << offset
+                    << " (remaining=" << remaining_name << ")";
+      return false;
+    }
+    const std::wstring_view rec_name(info->FileName,
+                                     info->FileNameLength / sizeof(wchar_t));
+    if (info->Action == expected_action &&
+        rec_name.find(L'\\') == std::wstring_view::npos &&
+        ControllableFs::NormalizeKey(rec_name) == expected_name_key) {
+      found = true;
+    }
+    const DWORD min_entry = kHeaderBytes + info->FileNameLength;
+    if (info->NextEntryOffset == 0u) {
+      const DWORD trailing = bytes - (offset + min_entry);
+      if (trailing >= 4u) {
+        ADD_FAILURE() << "FILE_NOTIFY_INFORMATION has " << trailing
+                      << " unparsed trailing bytes after final entry";
+        return false;
+      }
+      return found;
+    }
+    if ((info->NextEntryOffset % 4u) != 0u ||
+        info->NextEntryOffset < min_entry ||
+        info->NextEntryOffset > bytes - offset) {
+      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.NextEntryOffset "
+                    << info->NextEntryOffset << " invalid at offset " << offset
+                    << " (min=" << min_entry << ", remaining=" << bytes - offset
+                    << ")";
+      return false;
+    }
+    offset += info->NextEntryOffset;
+  }
+  ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
+                << offset << " of " << bytes << " bytes";
+  return false;
 }
 
 void AssertDirectWriteAndRead(HANDLE handle, uint8_t fill) {
@@ -194,6 +246,7 @@ void InstallRenameRaceHooks(
     const std::shared_ptr<ControllableFs> &fs,
     const std::shared_ptr<CallbackGate> &gate,
     const std::shared_ptr<std::atomic<int>> &paging_writes,
+    const std::shared_ptr<std::atomic<int>> &bad_nocache,
     const std::shared_ptr<fstest::core::UniqueHandle> &tree_opened,
     const std::shared_ptr<fstest::core::UniqueHandle> &dirty2_flushed) {
   auto tree_seen = std::make_shared<std::atomic<bool>>(false);
@@ -206,10 +259,13 @@ void InstallRenameRaceHooks(
                 return false;
               });
   auto parked_once = std::make_shared<std::atomic<bool>>(false);
-  fs->SetHook(FsOp::kWrite, [gate, parked_once, paging_writes, dirty2_flushed](
-                                const OpContext &ctx, NTSTATUS *) {
+  fs->SetHook(FsOp::kWrite, [gate, parked_once, paging_writes, bad_nocache,
+                             dirty2_flushed](const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info == nullptr || ctx.file_info->PagingIo == FALSE) {
       return false;
+    }
+    if (ctx.file_info->Nocache == FALSE) {
+      bad_nocache->fetch_add(1, std::memory_order_acq_rel);
     }
     if (ctx.normalized_path == L"\\TREE\\DIRTY2.BIN") {
       ::SetEvent(dirty2_flushed->get());
@@ -265,10 +321,11 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(mapped_view->valid());
   std::memset(mapped_view->get(), 0x44u, kFileSize);
 
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
   auto paging_writes = std::make_shared<std::atomic<int>>(0);
+  auto bad_nocache = std::make_shared<std::atomic<int>>(0);
   auto tree_opened =
       std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
           nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
@@ -276,7 +333,8 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
       std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
           nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
   ASSERT_TRUE(tree_opened->valid() && dirty2_flushed->valid());
-  InstallRenameRaceHooks(fs, gate, paging_writes, tree_opened, dirty2_flushed);
+  InstallRenameRaceHooks(fs, gate, paging_writes, bad_nocache, tree_opened,
+                         dirty2_flushed);
 
   auto flush_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
   auto rename_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
@@ -349,11 +407,13 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   sib_stop->store(true, std::memory_order_release);
 
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
   ASSERT_TRUE(flush_worker.Join(timeout_ms));
   ASSERT_TRUE(rename_worker.Join(timeout_ms));
   ASSERT_TRUE(size_worker.Join(timeout_ms));
   ASSERT_TRUE(sibling_worker.Join(timeout_ms));
   fs->ClearHooks();
+  EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
 
   EXPECT_EQ(size_rc, WAIT_OBJECT_0)
       << "Size-mutation worker did not start while paging WriteFile stalled";
@@ -429,19 +489,24 @@ void FaultReadMappedFile(
 
 void RunPagingReadFaultRace(const std::shared_ptr<ControllableFs> &fs,
                             const ScopedMount &mount, DWORD timeout_ms) {
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
   auto parked_once = std::make_shared<std::atomic<bool>>(false);
   auto total_reads = std::make_shared<std::atomic<int>>(0);
-  fs->SetHook(FsOp::kRead, [gate, parked_once, total_reads](
+  auto bad_nocache = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kRead, [gate, parked_once, total_reads, bad_nocache](
                                const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info != nullptr &&
         ctx.normalized_path == L"\\READ_FAULT.BIN") {
       total_reads->fetch_add(1, std::memory_order_acq_rel);
-      if (ctx.file_info->PagingIo != FALSE &&
-          !parked_once->exchange(true, std::memory_order_acq_rel)) {
-        gate->Enter();
+      if (ctx.file_info->PagingIo != FALSE) {
+        if (ctx.file_info->Nocache == FALSE) {
+          bad_nocache->fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (!parked_once->exchange(true, std::memory_order_acq_rel)) {
+          gate->Enter();
+        }
       }
     }
     return false;
@@ -474,8 +539,10 @@ void RunPagingReadFaultRace(const std::shared_ptr<ControllableFs> &fs,
 
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
   ASSERT_TRUE(fault_worker.Join(timeout_ms));
   fs->ClearHooks();
+  EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
   EXPECT_TRUE(read_ok->load(std::memory_order_acquire));
 }
 
@@ -675,28 +742,37 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
   // Install paging hooks only after the oplock is granted so a post-create
   // filter read during CreateFileW cannot stall on read_gate before the worker
   // starts.
-  auto read_gate = CallbackGate::Create(timeout_ms);
-  auto write_gate = CallbackGate::Create(timeout_ms);
+  auto read_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  auto write_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(read_gate->valid() && write_gate->valid());
   fs->TrackGate(read_gate);
   fs->TrackGate(write_gate);
   auto read_parked = std::make_shared<std::atomic<bool>>(false);
   auto write_parked = std::make_shared<std::atomic<bool>>(false);
-  fs->SetHook(FsOp::kRead, [read_gate, read_parked, key](const OpContext &ctx,
-                                                         NTSTATUS *) {
+  auto bad_nocache = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kRead, [read_gate, read_parked, bad_nocache, key](
+                               const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info != nullptr && ctx.file_info->PagingIo != FALSE &&
-        ctx.normalized_path == key &&
-        !read_parked->exchange(true, std::memory_order_acq_rel)) {
-      read_gate->Enter();
+        ctx.normalized_path == key) {
+      if (ctx.file_info->Nocache == FALSE) {
+        bad_nocache->fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (!read_parked->exchange(true, std::memory_order_acq_rel)) {
+        read_gate->Enter();
+      }
     }
     return false;
   });
-  fs->SetHook(FsOp::kWrite, [write_gate, write_parked, key](
+  fs->SetHook(FsOp::kWrite, [write_gate, write_parked, bad_nocache, key](
                                 const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info != nullptr && ctx.file_info->PagingIo != FALSE &&
-        ctx.normalized_path == key &&
-        !write_parked->exchange(true, std::memory_order_acq_rel)) {
-      write_gate->Enter();
+        ctx.normalized_path == key) {
+      if (ctx.file_info->Nocache == FALSE) {
+        bad_nocache->fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (!write_parked->exchange(true, std::memory_order_acq_rel)) {
+        write_gate->Enter();
+      }
     }
     return false;
   });
@@ -716,26 +792,47 @@ void RunOplockDirectoryWatcherCase(const std::shared_ptr<ControllableFs> &fs,
             WAIT_TIMEOUT);
   read_gate->ReleaseAll();
   EXPECT_TRUE(read_gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(read_gate->SafetyTimeoutCount(), 0);
 
   ASSERT_TRUE(write_gate->WaitForEntries(1, timeout_ms));
+  EXPECT_EQ(::WaitForSingleObject(worker.native_handle(), 0), WAIT_TIMEOUT);
   EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
   EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), 0),
             WAIT_TIMEOUT);
   write_gate->ReleaseAll();
   EXPECT_TRUE(write_gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(write_gate->SafetyTimeoutCount(), 0);
 
   ASSERT_TRUE(worker.Join(timeout_ms));
   fs->ClearHooks();
+  EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
   EXPECT_EQ(flush_err->load(std::memory_order_acquire), ERROR_SUCCESS);
   EXPECT_TRUE(io_ok->load(std::memory_order_acquire));
-  EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  EXPECT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), neg_ms),
             WAIT_TIMEOUT);
-  EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), 0),
+  EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
             WAIT_TIMEOUT);
 
   oplock_guard.CancelAndDrain();
   file_h->reset();
+
+  DWORD watch_err = ERROR_SUCCESS;
+  DWORD watch_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(watch_dir.get(), watch_guard.req.get(),
+                                  timeout_ms, &watch_err, &watch_bytes));
+  EXPECT_EQ(watch_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(watch_err);
+  EXPECT_EQ(static_cast<NTSTATUS>(watch_guard.req->ov.Internal),
+            STATUS_SUCCESS);
+  EXPECT_GT(watch_bytes, 0u);
+  if (watch_err == ERROR_SUCCESS && watch_bytes > 0u) {
+    const std::wstring want_name = ControllableFs::NormalizeKey(
+        std::wstring(L"op_") + tc.suffix + L".bin");
+    EXPECT_TRUE(BufferHasNotifyAction(watch_guard.req->bytes(), watch_bytes,
+                                      FILE_ACTION_MODIFIED, want_name));
+  }
   watch_guard.CancelAndDrain();
 
   std::vector<uint8_t> stored;
@@ -749,10 +846,14 @@ TEST(PagingAndFcbLockSuite, SlowPagingIoUnderOplocksAndDirectoryWatcher) {
   auto fs = ControllableFs::Create();
   fs->SeedDirectory(L"\\watch");
 
-  const std::array<OplockCase, 3> cases = {{
+  const std::array<OplockCase, 4> cases = {{
       {"R", L"R", OPLOCK_LEVEL_CACHE_READ, 0xA1u},
       {"RH", L"RH", OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE, 0xB2u},
       {"RW", L"RW", OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE, 0xC3u},
+      {"RWH", L"RWH",
+       OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE |
+           OPLOCK_LEVEL_CACHE_HANDLE,
+       0xD4u},
   }};
   for (const auto &tc : cases) {
     fs->SeedFile(std::wstring(L"\\watch\\op_") + tc.suffix + L".bin",
@@ -817,10 +918,15 @@ void RunConcurrentDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
   // Cap parked callbacks at the active pull-thread count so 2-vCPU runners do
   // not stall waiting for entries queued behind occupied pull threads.
   const int park_target = std::min(handle_count - 1, ComputePullThreadCount());
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
   auto entered_count = std::make_shared<std::atomic<int>>(0);
+  auto close_count = std::make_shared<std::atomic<int>>(0);
+  auto close_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(close_ev->valid());
+  ScopedClearHooks clear_hooks{fs};
   fs->ClearCleanupRecords();
   fs->SetHook(FsOp::kCleanup, [gate, entered_count, park_target, key](
                                   const OpContext &ctx, NTSTATUS *) {
@@ -829,6 +935,18 @@ void RunConcurrentDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
       if (idx < park_target) {
         gate->Enter();
       }
+    }
+    return false;
+  });
+  // Exact close_count == handle_count matches the existing normalized-path
+  // Cleanup matching assumption (no unrelated external handle opens/closes the
+  // freshly seeded test path during this window).
+  fs->SetHook(FsOp::kClose, [close_count, close_ev, handle_count, key](
+                                const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == key &&
+        close_count->fetch_add(1, std::memory_order_acq_rel) + 1 >=
+            handle_count) {
+      ::SetEvent(close_ev->get());
     }
     return false;
   });
@@ -855,10 +973,15 @@ void RunConcurrentDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
       << "park_target=" << park_target << " observed=" << gate->EnteredCount();
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
   for (auto &w : workers) {
     ASSERT_TRUE(w.Join(timeout_ms));
   }
+  EXPECT_EQ(::WaitForSingleObject(close_ev->get(), timeout_ms), WAIT_OBJECT_0)
+      << "observed closes=" << close_count->load(std::memory_order_acquire)
+      << " expected=" << handle_count;
   fs->ClearHooks();
+  EXPECT_EQ(close_count->load(std::memory_order_acquire), handle_count);
 
   const auto records = fs->SnapshotCleanupRecords();
   int matching = 0;
@@ -873,7 +996,13 @@ void RunConcurrentDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
   }
   EXPECT_EQ(matching, handle_count);
   EXPECT_EQ(delete_pending_count, 1);
+  ::SetLastError(ERROR_SUCCESS);
   EXPECT_EQ(::GetFileAttributesW(full.c_str()), INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  if (!is_dir) {
+    std::vector<uint8_t> leftover;
+    EXPECT_FALSE(fs->ReadNodeBytes(L"\\" + rel, &leftover));
+  }
 }
 
 TEST(PagingAndFcbLockSuite, ConcurrentCloseDeliversDeleteOnCloseOnce) {
@@ -898,12 +1027,17 @@ TEST(PagingAndFcbLockSuite, ConcurrentCloseDeliversDeleteOnCloseOnce) {
                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     ASSERT_TRUE(h0->valid() && h1->valid());
 
-    auto gate = CallbackGate::Create(timeout_ms);
+    auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
     ASSERT_TRUE(gate->valid());
     fs->TrackGate(gate);
     auto seq = std::make_shared<std::atomic<int>>(0);
     auto first_del = std::make_shared<std::atomic<int>>(-1);
     auto second_del = std::make_shared<std::atomic<int>>(-1);
+    auto close_count = std::make_shared<std::atomic<int>>(0);
+    auto close_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+        nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+    ASSERT_TRUE(close_ev->valid());
+    ScopedClearHooks clear_hooks{fs};
     fs->SetHook(FsOp::kCleanup, [gate, seq, first_del, second_del](
                                     const OpContext &ctx, NTSTATUS *) {
       if (ctx.normalized_path == L"\\STAGGERED_DEL.BIN") {
@@ -921,6 +1055,14 @@ TEST(PagingAndFcbLockSuite, ConcurrentCloseDeliversDeleteOnCloseOnce) {
       }
       return false;
     });
+    fs->SetHook(FsOp::kClose, [close_count, close_ev](const OpContext &ctx,
+                                                      NTSTATUS *) {
+      if (ctx.normalized_path == L"\\STAGGERED_DEL.BIN" &&
+          close_count->fetch_add(1, std::memory_order_acq_rel) + 1 >= 2) {
+        ::SetEvent(close_ev->get());
+      }
+      return false;
+    });
 
     ScopedWorker w0(timeout_ms);
     GateReleaseGuard release_guard{gate};
@@ -929,14 +1071,35 @@ TEST(PagingAndFcbLockSuite, ConcurrentCloseDeliversDeleteOnCloseOnce) {
     ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
     EXPECT_EQ(first_del->load(std::memory_order_acquire), 0);
 
+    // New opens must fail with STATUS_DELETE_PENDING while h0's cleanup is
+    // parked and h1 keeps the file alive.
+    auto blocked =
+        OpenNtObject(fstest::core::VerbatimToNtPath(full),
+                     FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_EQ(blocked.status, STATUS_DELETE_PENDING)
+        << fstest::core::FormatNtStatus(blocked.status);
+    if (blocked.ok()) {
+      blocked.value->reset();
+    }
+
     // Second close runs while the first cleanup remains parked in user mode.
     h1->reset();
     gate->ReleaseAll();
     EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
     ASSERT_TRUE(w0.Join(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(close_ev->get(), timeout_ms), WAIT_OBJECT_0)
+        << "observed closes=" << close_count->load(std::memory_order_acquire);
     fs->ClearHooks();
+    EXPECT_EQ(seq->load(std::memory_order_acquire), 2);
+    EXPECT_EQ(close_count->load(std::memory_order_acquire), 2);
     EXPECT_EQ(second_del->load(std::memory_order_acquire), 1);
+    ::SetLastError(ERROR_SUCCESS);
     EXPECT_EQ(::GetFileAttributesW(full.c_str()), INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+    std::vector<uint8_t> leftover;
+    EXPECT_FALSE(fs->ReadNodeBytes(L"\\staggered_del.bin", &leftover));
   }
 
   int case_id = 0;
@@ -977,7 +1140,16 @@ bool PollForFcbReclamation(std::wstring_view device_name, uint64_t min_del,
     }
     const ULONGLONG now = ::GetTickCount64();
     if (now >= deadline) {
-      return true;
+      if (error_out != nullptr) {
+        *error_out = "Timed out waiting for FCB reclamation (alloc=" +
+                     std::to_string(after_out->fcb_allocations) +
+                     ", del=" + std::to_string(after_out->fcb_deletions) +
+                     ", min_del=" + std::to_string(min_del) +
+                     ", live=" + std::to_string(LiveFcbCount(*after_out)) +
+                     ", max_live=" + std::to_string(max_live) + ", gc_passes=" +
+                     std::to_string(after_out->normal_gc_passes) + ")";
+      }
+      return false;
     }
     WaitBoundedMs(static_cast<DWORD>(std::min<ULONGLONG>(50, deadline - now)));
   }
@@ -1071,17 +1243,52 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
         << fstest::core::FormatNtStatus(r3.status);
 
     // Exercise query and write on every surviving displaced/re-inserted handle.
+    BY_HANDLE_FILE_INFORMATION info_b{};
+    BY_HANDLE_FILE_INFORMATION info_c{};
+    const BOOL got_b = ::GetFileInformationByHandle(hb.get(), &info_b);
+    EXPECT_NE(got_b, FALSE) << fstest::core::FormatWin32Error(::GetLastError());
+    const BOOL got_c = ::GetFileInformationByHandle(hc.get(), &info_c);
+    EXPECT_NE(got_c, FALSE) << fstest::core::FormatWin32Error(::GetLastError());
+    if (got_b != FALSE && got_c != FALSE) {
+      const uint64_t idx_b =
+          (static_cast<uint64_t>(info_b.nFileIndexHigh) << 32) |
+          info_b.nFileIndexLow;
+      const uint64_t idx_c =
+          (static_cast<uint64_t>(info_c.nFileIndexHigh) << 32) |
+          info_c.nFileIndexLow;
+      EXPECT_NE(idx_b, idx_c);
+      EXPECT_EQ(info_b.nFileSizeHigh, 0u);
+      EXPECT_EQ(info_b.nFileSizeLow, 64u);
+      EXPECT_EQ(info_c.nFileSizeHigh, 0u);
+      EXPECT_EQ(info_c.nFileSizeLow, 64u);
+      EXPECT_EQ(info_b.nNumberOfLinks, 1u);
+      EXPECT_EQ(info_c.nNumberOfLinks, 0u);
+    }
     for (HANDLE h : {hb.get(), hc.get()}) {
-      BY_HANDLE_FILE_INFORMATION info{};
-      EXPECT_NE(::GetFileInformationByHandle(h, &info), FALSE)
-          << fstest::core::FormatWin32Error(::GetLastError());
       DWORD written = 0;
       const uint8_t marker = 0xEEu;
       LARGE_INTEGER zero{};
       EXPECT_NE(::SetFilePointerEx(h, zero, nullptr, FILE_BEGIN), FALSE);
       EXPECT_NE(::WriteFile(h, &marker, 1, &written, nullptr), FALSE)
           << fstest::core::FormatWin32Error(::GetLastError());
+      EXPECT_EQ(written, 1u);
     }
+    for (const std::wstring &absent : {path_a, path_b}) {
+      ::SetLastError(ERROR_SUCCESS);
+      EXPECT_EQ(::GetFileAttributesW(absent.c_str()), INVALID_FILE_ATTRIBUTES);
+      EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+    }
+    std::vector<uint8_t> stored_c;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\rn_c.bin", &stored_c));
+    EXPECT_EQ(stored_c.size(), 64u);
+    EXPECT_TRUE(AllBytesEqual(stored_c, tag));
+    std::vector<uint8_t> stored_d;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\rn_d.bin", &stored_d));
+    ASSERT_EQ(stored_d.size(), 64u);
+    EXPECT_EQ(stored_d[0], static_cast<uint8_t>(0xEEu));
+    const auto b_tag = static_cast<uint8_t>(tag + 1);
+    EXPECT_TRUE(std::all_of(stored_d.begin() + 1, stored_d.end(),
+                            [b_tag](uint8_t b) { return b == b_tag; }));
 
     retained.push_back(std::move(hb));
     retained.push_back(std::move(hc));
@@ -1099,31 +1306,75 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
         << fstest::core::FormatWin32Error(::GetLastError());
   }
 
-  // Keep the final retained displaced handles alive across one full default
-  // 2000 ms FCB GC interval before querying and closing them.
-  WaitBoundedMs(kGcWaitMs);
-  for (const auto &h : retained) {
-    BY_HANDLE_FILE_INFORMATION info{};
-    EXPECT_NE(::GetFileInformationByHandle(h.get(), &info), FALSE);
-  }
-  VolumeMetricsSnapshot mid_metrics{};
-  ASSERT_TRUE(
-      QueryVolumeMetricsRaw(device_name, &mid_metrics, timeout_ms, &error))
+  // Snapshot metrics after the rename loop, then create/close/delete a fresh
+  // non-renamed probe file so DokanScheduleFcbForGarbageCollection marks it
+  // un-aged and signals FcbGarbageListNotEmpty (avoiding an indefinite wait if
+  // FcbGarbageList already drained) while keeping the final retained handles
+  // open across at least two post-loop GC passes.
+  ASSERT_GE(iters, 1);
+  VolumeMetricsSnapshot post_loop_metrics{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(device_name, &post_loop_metrics, timeout_ms,
+                                    &error))
       << error;
+  const std::wstring gc_probe = mount.Path(L"rn_gc_probe.bin");
+  ASSERT_TRUE(write_seed(gc_probe, 0xCCu));
+  ASSERT_NE(::DeleteFileW(gc_probe.c_str()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  VolumeMetricsSnapshot mid_metrics{};
+  const ULONGLONG gc_deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    ASSERT_TRUE(
+        QueryVolumeMetricsRaw(device_name, &mid_metrics, timeout_ms, &error))
+        << error;
+    if (mid_metrics.normal_gc_passes >=
+            post_loop_metrics.normal_gc_passes + 2 &&
+        mid_metrics.fcb_deletions > post_loop_metrics.fcb_deletions) {
+      break;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= gc_deadline) {
+      break;
+    }
+    WaitBoundedMs(
+        static_cast<DWORD>(std::min<ULONGLONG>(50, gc_deadline - now)));
+  }
+  EXPECT_GE(mid_metrics.normal_gc_passes,
+            post_loop_metrics.normal_gc_passes + 2);
+  EXPECT_GT(mid_metrics.fcb_deletions, post_loop_metrics.fcb_deletions);
+  if (iters > 4) {
+    EXPECT_GT(mid_metrics.fcb_deletions, before_metrics.fcb_deletions);
+  }
+  for (size_t idx = 0; idx < retained.size(); ++idx) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = ::GetFileInformationByHandle(retained[idx].get(), &info);
+    EXPECT_NE(ok, FALSE) << "idx=" << idx << ": "
+                         << fstest::core::FormatWin32Error(::GetLastError());
+    if (ok != FALSE) {
+      EXPECT_EQ(info.nFileSizeHigh, 0u) << "idx=" << idx;
+      EXPECT_EQ(info.nFileSizeLow, 64u) << "idx=" << idx;
+      const DWORD expected_links = (idx + 2u == retained.size()) ? 1u : 0u;
+      EXPECT_EQ(info.nNumberOfLinks, expected_links) << "idx=" << idx;
+    }
+  }
   retained.clear();
   EXPECT_NE(::DeleteFileW(path_d.c_str()), FALSE)
       << fstest::core::FormatWin32Error(::GetLastError());
 
   // Wait for final displaced/cached FCBs to reclaim back near baseline.
   const uint64_t live_before = LiveFcbCount(before_metrics);
-  constexpr uint64_t kAllowedLiveSlack = 8;
+  constexpr uint64_t kAllowedLiveSlack = 2;
+  const uint64_t expected_min_delta =
+      static_cast<uint64_t>(std::max(iters, 0)) * 2u;
   VolumeMetricsSnapshot after_metrics{};
-  ASSERT_TRUE(PollForFcbReclamation(device_name, mid_metrics.fcb_deletions,
+  EXPECT_TRUE(PollForFcbReclamation(device_name, mid_metrics.fcb_deletions,
                                     live_before + kAllowedLiveSlack, timeout_ms,
                                     &after_metrics, &error))
       << error;
-  EXPECT_GT(after_metrics.fcb_allocations, before_metrics.fcb_allocations);
-  EXPECT_GT(after_metrics.fcb_deletions, before_metrics.fcb_deletions);
+  EXPECT_GE(after_metrics.fcb_allocations,
+            before_metrics.fcb_allocations + expected_min_delta);
+  EXPECT_GE(after_metrics.fcb_deletions,
+            before_metrics.fcb_deletions + expected_min_delta);
   EXPECT_GT(after_metrics.fcb_deletions, mid_metrics.fcb_deletions);
   EXPECT_GE(after_metrics.fcb_allocations, after_metrics.fcb_deletions);
   EXPECT_LE(LiveFcbCount(after_metrics), live_before + kAllowedLiveSlack)
@@ -1159,12 +1410,23 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
   VirtualBuffer buf(kBlockSize);
   ASSERT_NE(buf.ptr, nullptr);
 
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
   for (const auto &tc : kWriteStatusCases) {
     SCOPED_TRACE(std::string("non_paging/") + tc.name);
     const NTSTATUS injected = tc.status;
-    fs->SetHook(FsOp::kWrite, [injected](const OpContext &ctx, NTSTATUS *st) {
-      if (ctx.file_info != nullptr && ctx.file_info->PagingIo == FALSE &&
+    fs->SetHook(FsOp::kWrite, [injected, self_pid, flag_mismatch](
+                                  const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.file_info->PagingIo == FALSE &&
           ctx.normalized_path == L"\\DIRECT_ERR.BIN") {
+        if (ctx.file_info->Nocache == FALSE ||
+            ctx.file_info->SynchronousIo == FALSE ||
+            ctx.file_info->Context == 0 || ctx.offset != 0 ||
+            ctx.length != kBlockSize) {
+          flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
+        }
         *st = injected;
         return true;
       }
@@ -1179,6 +1441,7 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     EXPECT_EQ(::GetLastError(), tc.win32_error);
   }
   fs->ClearHooks();
+  EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
   ASSERT_NO_FATAL_FAILURE(AssertDirectWriteAndRead(dh.get(), 0x7Au));
 }
 
@@ -1192,11 +1455,15 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     fs->SeedFile(L"\\" + rel, std::vector<uint8_t>(kFileSize, 0x20u));
 
     auto injected_hits = std::make_shared<std::atomic<int>>(0);
+    auto bad_nocache = std::make_shared<std::atomic<int>>(0);
     const NTSTATUS injected = tc.status;
-    fs->SetHook(FsOp::kWrite, [injected, key, injected_hits](
+    fs->SetHook(FsOp::kWrite, [injected, key, injected_hits, bad_nocache](
                                   const OpContext &ctx, NTSTATUS *st) {
       if (ctx.file_info != nullptr && ctx.file_info->PagingIo != FALSE &&
           ctx.normalized_path == key) {
+        if (ctx.file_info->Nocache == FALSE) {
+          bad_nocache->fetch_add(1, std::memory_order_acq_rel);
+        }
         injected_hits->fetch_add(1, std::memory_order_acq_rel);
         *st = injected;
         return true;
@@ -1224,6 +1491,7 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     fs->ClearHooks();
     mh.reset();
 
+    EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
     EXPECT_GE(injected_hits->load(std::memory_order_acquire), 1);
     EXPECT_EQ(flushed, FALSE);
     EXPECT_EQ(err, tc.win32_error) << fstest::core::FormatWin32Error(err);
@@ -2159,7 +2427,7 @@ TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
   const uint64_t live_before = LiveFcbCount(before_metrics);
   constexpr uint64_t kAllowedLiveSlack = 8;
   VolumeMetricsSnapshot after_metrics{};
-  ASSERT_TRUE(PollForFcbReclamation(
+  EXPECT_TRUE(PollForFcbReclamation(
       device_name, before_metrics.fcb_deletions + expected_count - 1,
       live_before + kAllowedLiveSlack, timeout_ms, &after_metrics, &error))
       << error;
@@ -2899,8 +3167,8 @@ TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
   ASSERT_TRUE(view.valid()) << fstest::core::FormatWin32Error(::GetLastError());
   static_cast<volatile uint8_t *>(view.get())[0] = 0x77u;
 
-  auto create_gate = CallbackGate::Create(timeout_ms);
-  auto write_gate = CallbackGate::Create(timeout_ms);
+  auto create_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  auto write_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(create_gate->valid() && write_gate->valid());
   fs->TrackGate(create_gate);
   fs->TrackGate(write_gate);
@@ -2908,6 +3176,7 @@ TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
   const DWORD self_pid = ::GetCurrentProcessId();
   auto parked_create = std::make_shared<std::atomic<bool>>(false);
   auto parked_write = std::make_shared<std::atomic<bool>>(false);
+  auto bad_nocache = std::make_shared<std::atomic<int>>(0);
   fs->SetHook(FsOp::kCreate, [create_gate, parked_create, self_pid](
                                  const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
@@ -2917,15 +3186,19 @@ TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
     }
     return false;
   });
-  fs->SetHook(FsOp::kWrite,
-              [write_gate, parked_write](const OpContext &ctx, NTSTATUS *) {
-                if (ctx.file_info != nullptr && ctx.file_info->PagingIo != 0 &&
-                    ctx.normalized_path == L"\\UNMOUNT_FLUSH.BIN" &&
-                    !parked_write->exchange(true, std::memory_order_acq_rel)) {
-                  write_gate->Enter();
-                }
-                return false;
-              });
+  fs->SetHook(FsOp::kWrite, [write_gate, parked_write, bad_nocache](
+                                const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->PagingIo != 0 &&
+        ctx.normalized_path == L"\\UNMOUNT_FLUSH.BIN") {
+      if (ctx.file_info->Nocache == FALSE) {
+        bad_nocache->fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (!parked_write->exchange(true, std::memory_order_acq_rel)) {
+        write_gate->Enter();
+      }
+    }
+    return false;
+  });
 
   auto create_done = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -2964,6 +3237,10 @@ TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
   create_gate->ReleaseAll();
   EXPECT_TRUE(write_gate->WaitForDrain(timeout_ms));
   EXPECT_TRUE(create_gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(write_gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(create_gate->SafetyTimeoutCount(), 0);
+  fs->ClearHooks();
+  EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
   EXPECT_EQ(flush_rc, WAIT_OBJECT_0)
       << "FlushViewOfFile stayed blocked after DokanRemoveMountPoint";
   EXPECT_EQ(create_rc, WAIT_OBJECT_0)
