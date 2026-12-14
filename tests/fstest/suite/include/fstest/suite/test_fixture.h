@@ -83,10 +83,12 @@ inline constexpr DWORD MaskPolicyAttributes(DWORD attrs) noexcept {
 /// `after_test`), and per-test isolated temporary directories with zero-debris
 /// verification on teardown.
 class NtfsTestBase : public ::testing::Test {
-public:
+ public:
   /// \brief Resolves the target root, runs `before_suite` if configured,
-  /// verifies root accessibility, and probes volume capabilities for the
-  /// suite (re-probed for every suite; never cached across suites).
+  /// verifies root accessibility on every suite, and populates volume
+  /// capabilities (reusing `TestConfig::preprobed_capabilities` when
+  /// `before_suite` does not override the root and `probe_succeeded` is true;
+  /// probing fresh otherwise).
   static void SetUpTestSuite();
 
   /// Invokes `after_suite` if configured and `before_suite` was unset or

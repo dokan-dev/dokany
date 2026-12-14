@@ -71,6 +71,13 @@ struct OsInfo {
   bool can_set_case_sensitive_dir =
       false;                  ///< Host NTFS supports per-dir case sensitivity.
   std::string version_string; ///< Formatted version summary string.
+  std::string version_probe_error;  ///< Non-empty if RtlGetVersion failed or
+                                    ///< reported build 0.
+  std::string symlink_probe_error;  ///< Non-empty if host symlink probing hit
+                                    ///< an unexpected error.
+  std::string case_sensitive_probe_error;  ///< Non-empty if host case-sensitive
+                                           ///< dir probing hit an unexpected
+                                           ///< error.
 };
 
 /// \brief Probes host OS version (via manifest-proof `RtlGetVersion`),

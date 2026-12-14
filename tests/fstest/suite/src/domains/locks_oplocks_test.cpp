@@ -2378,8 +2378,8 @@ TEST_F(LocksOplocksTest, ByteRangeLockAbove4KiBBreaksReadOplock) {
 
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
   const std::wstring path = TestPath(L"oplock_break_lock_above_4k.dat");
-  // Write 8 KiB and close all handles so the next open starts from a fresh
-  // FCB/stream state without a prior size query.
+  // Write 8 KiB, close all handles, and reopen immediately without a prior size
+  // query (this does not wait for deferred FCB reclamation).
   ASSERT_WIN32_OK(core::WriteFileContents(path, std::string(8192, 'O')));
 
   OplockHarness harness;

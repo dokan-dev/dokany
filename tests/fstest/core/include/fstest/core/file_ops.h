@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -162,34 +163,120 @@ Win32Result<std::string> ReadFileContents(std::wstring_view path);
 /// \name NT Metadata Query and Set Helpers
 /// \{
 
-/// \brief Queries a fixed-size file information structure via
-/// `NtQueryInformationFile` into a stack buffer aligned to at least
-/// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
-/// \tparam T Trivially copyable fixed-size NT file info struct.
-/// \param h Open file or directory handle.
-/// \param info_class Target `FILE_INFORMATION_CLASS`.
-/// \param initial Optional initial buffer contents (e.g., sentinel bytes).
-/// \return Populated `NtResult<T>` with status and `IoStatusBlock.information`.
-template <typename T>
-NtResult<T> QueryFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
-                               const T &initial = T{}) {
+namespace detail {
+
+template <typename T, typename InfoClass, typename QueryFn>
+NtResult<T> QueryFixedNtInfo(QueryFn query_fn, HANDLE h, InfoClass info_class,
+                             const T &initial) {
   static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>);
   NtResult<T> result{};
-  const auto &ntdll = Ntdll();
-  if (ntdll.NtQueryInformationFile == nullptr) {
+  if (query_fn == nullptr) {
     result.status = STATUS_NOT_IMPLEMENTED;
     return result;
   }
   nt::IoStatusBlock iosb{};
   alignas(std::max<size_t>(alignof(T), nt::kInfoBufferAlignment)) T info =
       initial;
-  result.status = ntdll.NtQueryInformationFile(
-      h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
+  result.status =
+      query_fn(h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
   result.information = iosb.information;
   if (nt::NtSuccess(result.status)) {
+    if (result.status != STATUS_SUCCESS) {
+      // Synchronous fixed-size queries must return STATUS_SUCCESS; map
+      // unexpected positive statuses (e.g. STATUS_PENDING) to an error so
+      // callers checking NtSuccess(status) fail instead of reading empty value.
+      result.status = STATUS_DATA_ERROR;
+      return result;
+    }
+    if (iosb.information != sizeof(T)) {
+      result.status = STATUS_INFO_LENGTH_MISMATCH;
+      return result;
+    }
     result.value = info;
   }
   return result;
+}
+
+template <typename T, typename InfoClass, typename QueryFn>
+NtResult<T> QueryFixedNtInfoPoisoned(QueryFn query_fn, HANDLE h,
+                                     InfoClass info_class) {
+  static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T> &&
+                std::is_trivially_default_constructible_v<T>);
+  T poisoned;
+  std::memset(&poisoned, 0xCC, sizeof(poisoned));
+  return QueryFixedNtInfo<T>(query_fn, h, info_class, poisoned);
+}
+
+inline void RecordParseError(std::string *out, const char *message) {
+  if (out != nullptr && out->empty()) {
+    *out = message;
+  }
+}
+
+inline bool TryExtractNtSuccessSpan(NTSTATUS *status,
+                                    std::span<const uint8_t> buf,
+                                    ULONG_PTR information,
+                                    std::span<const uint8_t> *out_span) {
+  if (!nt::NtSuccess(*status)) {
+    return false;
+  }
+  if (*status != STATUS_SUCCESS) {
+    *status = STATUS_DATA_ERROR;
+    return false;
+  }
+  if (static_cast<size_t>(information) > buf.size()) {
+    *status = STATUS_INFO_LENGTH_MISMATCH;
+    return false;
+  }
+  *out_span = buf.first(static_cast<size_t>(information));
+  return true;
+}
+
+template <typename T, typename Parser>
+void FinalizeParsedNtBuffer(NtResult<T> *result, std::span<const uint8_t> buf,
+                            ULONG_PTR information, Parser &&parse) {
+  std::span<const uint8_t> returned;
+  if (!TryExtractNtSuccessSpan(&result->status, buf, information, &returned)) {
+    return;
+  }
+  std::string parse_err;
+  T parsed = parse(returned, &parse_err);
+  if (!parse_err.empty()) {
+    result->status = STATUS_DATA_ERROR;
+    return;
+  }
+  result->value = std::move(parsed);
+}
+
+}  // namespace detail
+
+/// \brief Queries a fixed-size file information structure via
+/// `NtQueryInformationFile` into a stack buffer aligned to at least
+/// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
+///
+/// Requires `STATUS_SUCCESS` and `IoStatusBlock.information == sizeof(T)`
+/// before setting `result.value` (preserving `result.information`). Maps
+/// `STATUS_SUCCESS` with a mismatched byte count to
+/// `STATUS_INFO_LENGTH_MISMATCH`, and maps unexpected positive statuses to
+/// `STATUS_DATA_ERROR`.
+/// \tparam T Trivially copyable fixed-size NT struct.
+/// \param h Open file or directory handle.
+/// \param info_class Target `FILE_INFORMATION_CLASS`.
+/// \param initial Initial buffer contents (e.g., caller-chosen sentinel bytes).
+/// \return Populated `NtResult<T>` with status and `IoStatusBlock.information`.
+template <typename T>
+NtResult<T> QueryFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
+                               const T &initial) {
+  return detail::QueryFixedNtInfo<T>(Ntdll().NtQueryInformationFile, h,
+                                     info_class, initial);
+}
+
+/// \brief Overload of QueryFixedFileInfo that poisons the initial scratch
+/// buffer with `0xCC` bytes to surface unwritten fields.
+template <typename T>
+NtResult<T> QueryFixedFileInfo(HANDLE h, nt::FileInfoClass info_class) {
+  return detail::QueryFixedNtInfoPoisoned<T>(Ntdll().NtQueryInformationFile, h,
+                                             info_class);
 }
 
 /// \brief Sets a fixed-size file information structure via
@@ -223,31 +310,27 @@ NtResult<void> SetFixedFileInfo(HANDLE h, nt::FileInfoClass info_class,
 /// \brief Queries a fixed-size volume information structure via
 /// `NtQueryVolumeInformationFile` into a stack buffer aligned to at least
 /// `nt::kInfoBufferAlignment` bytes without altering `sizeof(T)`.
-/// \tparam T Trivially copyable fixed-size NT volume info struct.
+///
+/// Enforces `STATUS_SUCCESS` and `IoStatusBlock.information == sizeof(T)`
+/// identically to QueryFixedFileInfo.
+/// \tparam T Trivially copyable fixed-size NT struct.
 /// \param h Open file or directory handle on the target volume.
 /// \param info_class Target `FS_INFORMATION_CLASS`.
-/// \param initial Optional initial buffer contents (e.g., sentinel bytes).
+/// \param initial Initial buffer contents (e.g., caller-chosen sentinel bytes).
 /// \return Populated `NtResult<T>` with status and `IoStatusBlock.information`.
 template <typename T>
 NtResult<T> QueryFixedVolumeInfo(HANDLE h, nt::FsInfoClass info_class,
-                                 const T &initial = T{}) {
-  static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>);
-  NtResult<T> result{};
-  const auto &ntdll = Ntdll();
-  if (ntdll.NtQueryVolumeInformationFile == nullptr) {
-    result.status = STATUS_NOT_IMPLEMENTED;
-    return result;
-  }
-  nt::IoStatusBlock iosb{};
-  alignas(std::max<size_t>(alignof(T), nt::kInfoBufferAlignment)) T info =
-      initial;
-  result.status = ntdll.NtQueryVolumeInformationFile(
-      h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
-  result.information = iosb.information;
-  if (nt::NtSuccess(result.status)) {
-    result.value = info;
-  }
-  return result;
+                                 const T &initial) {
+  return detail::QueryFixedNtInfo<T>(Ntdll().NtQueryVolumeInformationFile, h,
+                                     info_class, initial);
+}
+
+/// \brief Overload of QueryFixedVolumeInfo that poisons the initial scratch
+/// buffer with `0xCC` bytes to surface unwritten fields.
+template <typename T>
+NtResult<T> QueryFixedVolumeInfo(HANDLE h, nt::FsInfoClass info_class) {
+  return detail::QueryFixedNtInfoPoisoned<T>(
+      Ntdll().NtQueryVolumeInformationFile, h, info_class);
 }
 
 /// \brief Queries `FileBasicInformation` via `NtQueryInformationFile`.
@@ -277,9 +360,13 @@ QueryHardLinkEntries(HANDLE h);
 /// truncated entry header; clamps each `FileNameLength` (in WCHARs) to the
 /// returned bytes.
 /// \param returned Returned payload (`buffer.first(iosb.information)`).
+/// \param corruption_error Optional output cleared on entry and populated with
+/// the first structural violation encountered (truncation, length overflow,
+/// `EntriesReturned` mismatch, misaligned/overlapping/out-of-range
+/// `NextEntryOffset`, or non-zero `NextEntryOffset` on the final entry).
 /// \return `(parent_file_id, file_name)` pairs decoded before any corruption.
-std::vector<std::pair<int64_t, std::wstring>>
-ParseHardLinkBuffer(std::span<const uint8_t> returned);
+std::vector<std::pair<int64_t, std::wstring>> ParseHardLinkBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error = nullptr);
 
 /// \brief Queries `FileNameInformation` (or `FileNormalizedNameInformation`
 /// when \p normalized is true) with bounded buffer growth.
@@ -291,10 +378,12 @@ NtResult<std::wstring> QueryFileNameInfo(HANDLE h, bool normalized = false);
 /// Clamps `FileNameLength` (in bytes) to the returned bytes and drops an odd
 /// trailing byte.
 /// \param returned Returned payload (`buffer.first(iosb.information)`).
+/// \param corruption_error Optional output cleared on entry and populated on
+/// truncation, odd `FileNameLength`, or `FileNameLength` exceeding \p returned.
 /// \return File name, or `std::nullopt` when \p returned is shorter than the
 /// 4-byte `FileNameLength` header.
-std::optional<std::wstring>
-ParseFileNameInfoBuffer(std::span<const uint8_t> returned);
+std::optional<std::wstring> ParseFileNameInfoBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error = nullptr);
 
 /// \brief Sets `FileDispositionInformation` (`DeleteFile` boolean).
 NtResult<void> SetDisposition(HANDLE h, bool delete_file);
@@ -338,6 +427,11 @@ Win32Result<void> SetZeroData(HANDLE h, int64_t file_offset,
 
 /// \brief Paginates `FSCTL_QUERY_ALLOCATED_RANGES` across
 /// `[offset, offset + length)` and returns all allocated extents.
+///
+/// Fails with `ERROR_INVALID_PARAMETER` for negative \p offset or \p length,
+/// `ERROR_INVALID_DATA` for oversized/unaligned output or a trailing
+/// `ERROR_MORE_DATA` page reaching or passing the query end, and
+/// `ERROR_MORE_DATA` if pagination fails to advance or exceeds the page cap.
 Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>>
 QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length);
 
@@ -372,9 +466,13 @@ NtResult<std::vector<StreamEntry>> ListStreamsNt(HANDLE h);
 /// Stops at a zero or out-of-range `NextEntryOffset` or a truncated entry
 /// header; clamps each `StreamNameLength` (in bytes) to the returned bytes.
 /// \param returned Returned payload (`buffer.first(iosb.information)`).
+/// \param corruption_error Optional output cleared on entry and populated with
+/// the first structural violation encountered (truncation, odd or oversized
+/// `StreamNameLength`, or misaligned/overlapping/out-of-range
+/// `NextEntryOffset`).
 /// \return Stream entries decoded before any corruption.
-std::vector<StreamEntry>
-ParseStreamInfoBuffer(std::span<const uint8_t> returned);
+std::vector<StreamEntry> ParseStreamInfoBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error = nullptr);
 /// \}
 
 /// \name Symlink and Reparse Point Helpers
@@ -423,7 +521,15 @@ std::vector<uint8_t> BuildEaBuffer(const std::vector<EaEntry> &entries,
                                    std::string *error_out = nullptr);
 
 /// \brief Bounds-checked parser for `FILE_FULL_EA_INFORMATION` buffers.
-std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size);
+/// \param data Pointer to serialized EA buffer.
+/// \param size Byte length of \p data.
+/// \param corruption_error Optional output cleared on entry and populated with
+/// the first structural violation encountered (null non-empty buffer,
+/// truncation, missing NUL after `EaName`, or misaligned/overlapping/
+/// out-of-range `NextEntryOffset`).
+/// \return EA entries decoded before any corruption.
+std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size,
+                                   std::string *corruption_error = nullptr);
 /// \}
 
 /// \name Handle and Path Info Helpers

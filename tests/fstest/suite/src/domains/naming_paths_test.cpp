@@ -1413,10 +1413,15 @@ TEST_F(NamingPathsTest, LeadingSpacesLeadingDotsAndTripleDotNames) {
 
 // Spec: [MS-FSA] 2.1.5.1 / Win32 CreateFileW, NtCreateFile &
 // GetFileAttributesW -- appending a trailing backslash to an existing regular
-// file path fails with ERROR_INVALID_NAME / STATUS_OBJECT_NAME_INVALID (pre-24H2
-// Windows) or ERROR_DIRECTORY / STATUS_NOT_A_DIRECTORY (Win11 24H2+ / Server
-// 2025+); either status is accepted across Windows builds.
+// file path fails with ERROR_INVALID_NAME / STATUS_OBJECT_NAME_INVALID on
+// pre-24H2 Windows and ERROR_DIRECTORY / STATUS_NOT_A_DIRECTORY on Win11 24H2+
+// / Server 2025+ (see ExpectedTrailingSlash* helpers).
 TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
+  const DWORD expected_win_err =
+      helpers::ExpectedTrailingSlashWin32Error(Os().build);
+  const NTSTATUS expected_nt_status =
+      helpers::ExpectedTrailingSlashNtStatus(Os().build);
+
   const std::wstring file_path = TestPath(L"plain.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(file_path, "regular-file"));
 
@@ -1425,7 +1430,7 @@ TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
       core::CreateWin32File(with_slash, GENERIC_READ, core::kShareAll,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   EXPECT_FALSE(open_res);
-  EXPECT_TRUE(helpers::CheckTrailingSlashWin32Error(open_res.error))
+  EXPECT_WIN32_ERROR_CODE(open_res.error, expected_win_err)
       << "CreateFileW(OPEN_EXISTING)";
   if (open_res) {
     open_res.value->reset();
@@ -1435,7 +1440,7 @@ TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
       core::CreateWin32File(with_slash, GENERIC_WRITE, core::kShareAll,
                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
   EXPECT_FALSE(create_res);
-  EXPECT_TRUE(helpers::CheckTrailingSlashWin32Error(create_res.error))
+  EXPECT_WIN32_ERROR_CODE(create_res.error, expected_win_err)
       << "CreateFileW(CREATE_NEW)";
   if (create_res) {
     create_res.value->reset();
@@ -1446,7 +1451,7 @@ TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
       FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
       nt::kFileNonDirectoryFile);
   EXPECT_FALSE(nt_res);
-  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_res.status))
+  EXPECT_NT_STATUS(nt_res.status, expected_nt_status)
       << "NtCreateFile(FILE_OPEN)";
   if (nt_res) {
     nt_res.value->reset();
@@ -1454,7 +1459,7 @@ TEST_F(NamingPathsTest, TrailingBackslashOnRegularFileFails) {
 
   auto attrs = core::QueryWin32Attributes(with_slash);
   EXPECT_FALSE(attrs);
-  EXPECT_TRUE(helpers::CheckTrailingSlashWin32Error(attrs.error))
+  EXPECT_WIN32_ERROR_CODE(attrs.error, expected_win_err)
       << "GetFileAttributesW";
 }
 

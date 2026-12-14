@@ -111,14 +111,14 @@ bool LoadBaselineManifestFile(const std::string &file_path,
 // Resolves a target from an already-loaded manifest while using manifest_path
 // to resolve any relative extends_file references (avoiding a redundant disk
 // read of the root manifest). If requested_target is empty, auto-selects the
-// sole non-abstract target.
-bool ResolveBaselineFromLoadedManifest(const BaselineManifest &manifest,
-                                       const std::string &manifest_path,
-                                       std::string_view requested_target,
-                                       uint32_t os_build,
-                                       std::string_view target_arch,
-                                       ResolvedBaseline *out,
-                                       std::string *error_out);
+// sole non-abstract target. When allow_abstract is true, a named abstract
+// target may also be resolved (used by --validate-baseline to verify
+// inheritance, cycles, and remove_xfails on unreferenced abstract targets).
+bool ResolveBaselineFromLoadedManifest(
+    const BaselineManifest &manifest, const std::string &manifest_path,
+    std::string_view requested_target, uint32_t os_build,
+    std::string_view target_arch, ResolvedBaseline *out, std::string *error_out,
+    bool allow_abstract = false);
 
 // Resolves a target (including multi-level extends / extends_file inheritance,
 // cycle detection, remove_xfails validation, and OS/arch predicate filtering).

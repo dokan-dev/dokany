@@ -3,20 +3,27 @@
 # Copyright (c) 2026 Dokan Project Contributors
 """Validate tests/fstest citations, baselines, CONFORMANCE_GAPS.md, and SPDX."""
 
-# Verifies four invariants across tests/fstest/:
-#   1. Every TEST_F in suite/src/domains/*_test.cpp is preceded by a `// Spec:`
-#      comment citing [MS-FSA], [MS-FSCC], or an explicit Win32/WDK/NT API name.
-#   2. Every baselines/dokan_*.json manifest is strict JSON (no duplicate keys),
-#      resolves inheritance cleanly for every concrete target, has zero orphan
-#      test IDs, and assigns a valid `"gap": "GAP-XX"` (`^GAP-[0-9]{2,}$`) to
-#      every xfail entry (including mandatory `"gap"` on `skip_crash` and
-#      `allow_xpass` entries).
+# Verifies five invariants across tests/fstest/:
+#   1. Every test in suite/src/domains/*_test.cpp uses TEST_F (no TEST/TEST_P/
+#      TYPED_TEST/TYPED_TEST_P), avoids DISABLED_ prefixes, and is preceded by
+#      a `// Spec:` comment citing [MS-FSA], [MS-FSCC], or an explicit
+#      Win32/WDK/NT API name.
+#   2. Every baselines/dokan_*.json manifest is strict JSON (no duplicate keys,
+#      canonical entry key order), resolves inheritance cleanly for every
+#      target, has zero orphan test IDs, and assigns a valid `"gap": "GAP-XX"`
+#      (`^GAP-[0-9]{2,}$`) to every xfail entry (including abstract targets and
+#      mandatory `"gap"` on `skip_crash` and `allow_xpass` entries).
 #   3. CONFORMANCE_GAPS.md Executive Summary rows match all `### GAP-XX:`
-#      sections 1-to-1, every JSON `"gap"` references an existing section, and
-#      every section's `**Covered Tests:**` list matches the deterministic
-#      output generated from baselines/dokan_*.json (regenerable via `--sync`).
+#      sections 1-to-1, every JSON `"gap"` (concrete and abstract) references
+#      an existing section, and every section's `**Covered Tests:**` list
+#      matches the deterministic output generated from baselines/dokan_*.json
+#      (regenerable via `--sync`).
 #   4. Every `.h` and `.cpp` source file under tests/fstest/ begins with
 #      `// SPDX-License-Identifier: MIT`.
+#   5. When running against the repository's tests/fstest (or when
+#      scripts/fstest_common.ps1 exists), every REQUIRE_VOLUME_ROOT() test
+#      matches Invoke-DokanFsTestVhdxVolumeRoot's $gtestFilter and its
+#      $minPassed equals the matched test count.
 
 from __future__ import annotations
 
@@ -32,13 +39,19 @@ import textwrap
 SPDX_FIRST_LINE = "// SPDX-License-Identifier: MIT"
 
 TEST_F_RE = re.compile(
-    r"^\s*TEST_F\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+    r"^[ \t]*TEST_F\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
     re.MULTILINE,
 )
+NON_TEST_F_RE = re.compile(
+    r"^[ \t]*(TEST|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\("
+    r"\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+    re.MULTILINE,
+)
+REQUIRE_VOLUME_ROOT_RE = re.compile(r"\bREQUIRE_VOLUME_ROOT\s*\(\s*\)")
 
 GAP_ID_RE = re.compile(r"^GAP-[0-9]{2,}$")
 ALLOWED_ARCHS = frozenset({"x64", "x86", "arm64"})
-ALLOWED_ENTRY_KEYS = frozenset({
+CANONICAL_ENTRY_KEYS: tuple[str, ...] = (
     "reason",
     "gap",
     "os_min_build",
@@ -46,7 +59,8 @@ ALLOWED_ENTRY_KEYS = frozenset({
     "arch",
     "allow_xpass",
     "skip_crash",
-})
+)
+ALLOWED_ENTRY_KEYS = frozenset(CANONICAL_ENTRY_KEYS)
 ALLOWED_TARGET_KEYS = frozenset({
     "abstract",
     "description",
@@ -157,15 +171,47 @@ def _extract_preceding_comment_block(
   return block
 
 
+CPP_NON_CODE_RE = re.compile(
+    r'(?<![0-9A-Za-z_])(?:u8|[uUL])?R"([^\s()\\]*)\(.*?\)\1"'
+    r'|"(?:\\\r?\n|\\[^\r\n]|[^"\\\r\n])*"'
+    r"|(?<![0-9A-Za-z_])(?:u8|[uUL])?'(?:\\\r?\n|\\[^\r\n]|[^'\\\r\n])+'"
+    r"|//(?:\\\r?\n|[^\n])*"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
+
+
+def _mask_cpp_comments_and_literals(text: str) -> str:
+  """Replace C++ comments and literals with spaces, preserving newlines."""
+  return CPP_NON_CODE_RE.sub(
+      lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+      text,
+  )
+
+
 def _check_single_domain_file(
     path: Path, rel: str, test_ids: set[str]
 ) -> list[str]:
   errors: list[str] = []
   text = path.read_text(encoding="utf-8")
   lines = text.splitlines()
-  for match in TEST_F_RE.finditer(text):
-    test_id = f"{match.group(1)}.{match.group(2)}"
+  scan_text = _mask_cpp_comments_and_literals(text)
+  for bad in NON_TEST_F_RE.finditer(scan_text):
+    line_no = _line_number_at(text, bad.start())
+    errors.append(
+        f"{rel}:{line_no}: forbidden '{bad.group(1)}' declaration "
+        f"'{bad.group(2)}.{bad.group(3)}' in suite/src/domains/; "
+        "use TEST_F with NtfsTestBase"
+    )
+  for match in TEST_F_RE.finditer(scan_text):
+    suite, name = match.group(1), match.group(2)
+    test_id = f"{suite}.{name}"
     line_no = _line_number_at(text, match.start())
+    if suite.startswith("DISABLED_") or name.startswith("DISABLED_"):
+      errors.append(
+          f"{rel}:{line_no}: {test_id} uses forbidden 'DISABLED_' prefix; "
+          "track failures in baselines/dokan_*.json instead"
+      )
     if test_id in test_ids:
       errors.append(f"{rel}:{line_no}: Duplicate TEST_F ID '{test_id}'")
     else:
@@ -325,6 +371,14 @@ def _validate_xfail_entry(
   unknown = sorted(set(entry.keys()) - ALLOWED_ENTRY_KEYS)
   if unknown:
     errors.append(f"{ctx}: unknown field(s): {', '.join(unknown)}")
+  else:
+    actual_order = list(entry.keys())
+    expected_order = [k for k in CANONICAL_ENTRY_KEYS if k in entry]
+    if actual_order != expected_order:
+      errors.append(
+          f"{ctx}: keys must be in canonical order "
+          f"({', '.join(expected_order)}); got ({', '.join(actual_order)})"
+      )
 
   reason = entry.get("reason")
   if not isinstance(reason, str) or not reason.strip():
@@ -440,6 +494,7 @@ def _check_single_target(
     tdef: object,
     compiled_test_ids: set[str],
     cache: dict[Path, dict],
+    declared_gaps: list[tuple[str, str, str, str]],
 ) -> tuple[dict[str, dict] | None, list[str]]:
   if not isinstance(tdef, dict):
     return None, [f"{rel}: target '{target_name}' must be a JSON object"]
@@ -453,6 +508,11 @@ def _check_single_target(
   errors.extend(
       _validate_target_xfails(rel, target_name, xfails, compiled_test_ids)
   )
+  for test_id, entry in sorted(xfails.items()):
+    if isinstance(entry, dict):
+      gap = entry.get("gap")
+      if isinstance(gap, str) and GAP_ID_RE.match(gap):
+        declared_gaps.append((rel, target_name, test_id, gap))
   errors.extend(
       _validate_target_remove_xfails(
           rel, target_name, remove_xfails, xfails, compiled_test_ids
@@ -501,6 +561,7 @@ def _check_manifest_file(
     cache: dict[Path, dict],
     concrete_resolved: dict[str, dict[str, dict]],
     family_targets: dict[str, set[str]],
+    declared_gaps: list[tuple[str, str, str, str]],
 ) -> list[str]:
   rel = manifest_path.relative_to(fstest_dir).as_posix()
   family = manifest_path.stem.removeprefix("dokan_")
@@ -524,7 +585,13 @@ def _check_manifest_file(
   concrete_in_file = 0
   for target_name, tdef in targets.items():
     effective, target_errs = _check_single_target(
-        manifest_path, rel, target_name, tdef, compiled_test_ids, cache
+        manifest_path,
+        rel,
+        target_name,
+        tdef,
+        compiled_test_ids,
+        cache,
+        declared_gaps,
     )
     errors.extend(target_errs)
     concrete_in_file += _record_concrete_target(
@@ -545,16 +612,23 @@ def _check_manifest_file(
 
 def check_baselines(
     fstest_dir: Path, compiled_test_ids: set[str]
-) -> tuple[dict[str, dict[str, dict]], dict[str, set[str]], list[str]]:
+) -> tuple[
+    dict[str, dict[str, dict]],
+    dict[str, set[str]],
+    list[tuple[str, str, str, str]],
+    list[str],
+]:
   """Check all baselines/dokan_*.json for schema, gaps, and orphan IDs."""
   concrete_resolved: dict[str, dict[str, dict]] = {}
   family_targets: dict[str, set[str]] = defaultdict(set)
+  declared_gaps: list[tuple[str, str, str, str]] = []
   baselines_dir = fstest_dir / "baselines"
   manifest_files = sorted(baselines_dir.glob("dokan_*.json"))
   if not manifest_files:
     return (
         concrete_resolved,
         family_targets,
+        declared_gaps,
         [f"No dokan_*.json baseline files found under {baselines_dir}"],
     )
 
@@ -569,9 +643,10 @@ def check_baselines(
             cache,
             concrete_resolved,
             family_targets,
+            declared_gaps,
         )
     )
-  return concrete_resolved, family_targets, errors
+  return concrete_resolved, family_targets, declared_gaps, errors
 
 
 def _parse_gap_table_ids(text: str) -> tuple[list[str], list[str]]:
@@ -790,6 +865,7 @@ def check_or_sync_conformance_gaps_doc(
     fstest_dir: Path,
     concrete_resolved: dict[str, dict[str, dict]],
     family_targets: dict[str, set[str]],
+    declared_gaps: list[tuple[str, str, str, str]],
     sync: bool,
 ) -> tuple[list[str], list[str]]:
   """Check (or regenerate when sync=True) CONFORMANCE_GAPS.md from JSON."""
@@ -814,6 +890,18 @@ def check_or_sync_conformance_gaps_doc(
   errors.extend(_check_table_section_parity(table_ids, section_ids))
   by_gap, group_errs = _group_entries_by_gap(concrete_resolved, section_ids)
   errors.extend(group_errs)
+  for rel, target_name, test_id, gap in declared_gaps:
+    if (
+        target_name in concrete_resolved
+        and test_id in concrete_resolved[target_name]
+        and concrete_resolved[target_name][test_id].get("gap") == gap
+    ):
+      continue
+    if gap not in section_ids:
+      errors.append(
+          f"CONFORMANCE_GAPS.md: {rel} target '{target_name}' entry "
+          f"'{test_id}' references unknown cluster '{gap}'"
+      )
 
   rebuilt_sections, drifted_gaps, rebuild_errs = _rebuild_gap_sections(
       parsed_sections, by_gap, family_targets
@@ -835,6 +923,97 @@ def check_or_sync_conformance_gaps_doc(
           "Run: python tests/fstest/scripts/check_conformance_docs.py --sync"
       )
   return errors, drifted_gaps
+
+
+def _gtest_glob_to_regex(pattern: str) -> re.Pattern[str]:
+  parts = []
+  for ch in pattern:
+    if ch == "*":
+      parts.append(".*")
+    elif ch == "?":
+      parts.append(".")
+    else:
+      parts.append(re.escape(ch))
+  return re.compile("^" + "".join(parts) + "$")
+
+
+def _matches_gtest_filter(test_id: str, gtest_filter: str) -> bool:
+  pos_raw, _, neg_raw = gtest_filter.partition("-")
+  pos = [_gtest_glob_to_regex(p) for p in pos_raw.split(":") if p]
+  neg = [_gtest_glob_to_regex(p) for p in neg_raw.split(":") if p]
+  if pos and not any(rx.match(test_id) for rx in pos):
+    return False
+  return not any(rx.match(test_id) for rx in neg)
+
+
+def check_volume_root_filter(
+    fstest_dir: Path, default_fstest_dir: Path, compiled_ids: set[str]
+) -> list[str]:
+  """Verify REQUIRE_VOLUME_ROOT() tests match scripts/fstest_common.ps1."""
+  ps1_path = fstest_dir.parent.parent / "scripts" / "fstest_common.ps1"
+  if not ps1_path.is_file():
+    if fstest_dir == default_fstest_dir:
+      return [f"Missing volume-root helper script: {ps1_path}"]
+    return []
+
+  ps1_text = ps1_path.read_text(encoding="utf-8")
+  fn_match = re.search(
+      r"function\s+Invoke-DokanFsTestVhdxVolumeRoot\b", ps1_text
+  )
+  if fn_match is None:
+    return [
+        "scripts/fstest_common.ps1: missing Invoke-DokanFsTestVhdxVolumeRoot"
+    ]
+  fn_tail = ps1_text[fn_match.start() :]
+  next_fn = re.search(r"(?m)^function\s+", fn_tail[1:])
+  fn_body = fn_tail[: next_fn.start() + 1] if next_fn else fn_tail
+
+  filter_match = re.search(r"\$gtestFilter\s*=\s*'([^']+)'", fn_body)
+  min_match = re.search(r"\$minPassed\s*=\s*([0-9]+)", fn_body)
+  errors: list[str] = []
+  if filter_match is None:
+    errors.append(
+        "scripts/fstest_common.ps1: Invoke-DokanFsTestVhdxVolumeRoot missing "
+        "$gtestFilter literal"
+    )
+  if min_match is None:
+    errors.append(
+        "scripts/fstest_common.ps1: Invoke-DokanFsTestVhdxVolumeRoot missing "
+        "$minPassed literal"
+    )
+  if errors:
+    return errors
+
+  gtest_filter = filter_match.group(1)
+  min_passed = int(min_match.group(1))
+  domains_dir = fstest_dir / "suite" / "src" / "domains"
+  for path in sorted(domains_dir.glob("*_test.cpp")):
+    scan_text = _mask_cpp_comments_and_literals(
+        path.read_text(encoding="utf-8")
+    )
+    matches = list(TEST_F_RE.finditer(scan_text))
+    for idx, match in enumerate(matches):
+      end = matches[idx + 1].start() if idx + 1 < len(matches) else len(scan_text)
+      body = scan_text[match.end() : end]
+      if REQUIRE_VOLUME_ROOT_RE.search(body):
+        test_id = f"{match.group(1)}.{match.group(2)}"
+        if not _matches_gtest_filter(test_id, gtest_filter):
+          errors.append(
+              f"{test_id} calls REQUIRE_VOLUME_ROOT() but is not matched by "
+              "Invoke-DokanFsTestVhdxVolumeRoot $gtestFilter in "
+              "scripts/fstest_common.ps1"
+          )
+
+  matched = sorted(
+      tid for tid in compiled_ids if _matches_gtest_filter(tid, gtest_filter)
+  )
+  if len(matched) != min_passed:
+    errors.append(
+        f"scripts/fstest_common.ps1: Invoke-DokanFsTestVhdxVolumeRoot "
+        f"$minPassed is {min_passed}, but $gtestFilter matches {len(matched)} "
+        "compiled test(s)"
+    )
+  return errors
 
 
 def check_spdx_headers(fstest_dir: Path) -> list[str]:
@@ -874,26 +1053,32 @@ def main(argv: list[str] | None = None) -> int:
       help="Regenerate every cluster's '**Covered Tests:**' block in "
       "CONFORMANCE_GAPS.md from baselines/dokan_*.json.",
   )
+  default_fstest_dir = Path(__file__).resolve().parent.parent
   args = parser.parse_args(argv)
   fstest_dir = args.fstest_dir.resolve()
 
   compiled_ids, spec_errors = check_domain_tests_and_specs(fstest_dir)
-  concrete_resolved, family_targets, baseline_errors = check_baselines(
-      fstest_dir, compiled_ids
+  concrete_resolved, family_targets, declared_gaps, baseline_errors = (
+      check_baselines(fstest_dir, compiled_ids)
   )
   doc_errors, synced_gaps = check_or_sync_conformance_gaps_doc(
       fstest_dir,
       concrete_resolved,
       family_targets,
+      declared_gaps,
       sync=args.sync and not baseline_errors,
   )
   spdx_errors = check_spdx_headers(fstest_dir)
+  volroot_errors = check_volume_root_filter(
+      fstest_dir, default_fstest_dir, compiled_ids
+  )
 
   all_sections = [
       ("Spec citation checks", spec_errors),
       ("Baseline manifest checks", baseline_errors),
       ("CONFORMANCE_GAPS.md sync checks", doc_errors),
       ("SPDX license header checks", spdx_errors),
+      ("Volume-root filter checks", volroot_errors),
   ]
 
   total_errors = sum(len(errs) for _, errs in all_sections)

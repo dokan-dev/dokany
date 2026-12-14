@@ -241,8 +241,9 @@ void NtfsTestBase::SetUpTestSuite() {
     return;
   }
 
-  // Probe reachability and capabilities for every suite (never cached) so an
-  // unmount or remount between suites can never be masked by a stale probe.
+  // Always probe root reachability per suite so an unmount between suites is
+  // never masked; reuse cfg.preprobed_capabilities when the root was not
+  // overridden and the pre-probe succeeded, otherwise probe fresh below.
   const DWORD probe_err = core::ProbeRootDirectory(*norm_res.value);
   if (probe_err == ERROR_DIRECTORY) {
     state.setup_failed = true;

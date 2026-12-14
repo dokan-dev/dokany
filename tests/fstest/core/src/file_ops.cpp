@@ -201,12 +201,17 @@ Win32Result<void> WriteAllBytes(HANDLE h, const void *data, size_t size) {
     const DWORD chunk =
         static_cast<DWORD>(std::min<size_t>(remaining, 16u * 1024u * 1024u));
     DWORD written = 0;
+    ::SetLastError(ERROR_SUCCESS);
     if (::WriteFile(h, ptr, chunk, &written, nullptr) == FALSE) {
-      result.error = ::GetLastError();
+      result.error = CaptureLastWin32Error();
       return result;
     }
     if (written == 0) {
       result.error = ERROR_WRITE_FAULT;
+      return result;
+    }
+    if (written > chunk) {
+      result.error = ERROR_INVALID_DATA;
       return result;
     }
     ptr += written;
@@ -233,8 +238,13 @@ Win32Result<std::string> ReadAllBytes(HANDLE h) {
   char chunk[16384];
   for (;;) {
     DWORD bytes_read = 0;
+    ::SetLastError(ERROR_SUCCESS);
     if (::ReadFile(h, chunk, sizeof(chunk), &bytes_read, nullptr) == FALSE) {
-      result.error = ::GetLastError();
+      result.error = CaptureLastWin32Error();
+      return result;
+    }
+    if (bytes_read > sizeof(chunk)) {
+      result.error = ERROR_INVALID_DATA;
       return result;
     }
     if (bytes_read == 0) {
@@ -316,25 +326,26 @@ QueryHardLinkEntries(HANDLE h) {
     if (!nt::NtSuccess(result.status)) {
       return result;
     }
-
-    const size_t valid_bytes =
-        std::min<size_t>(static_cast<size_t>(iosb.information), buf.size());
-    std::vector<std::pair<int64_t, std::wstring>> entries =
-        ParseHardLinkBuffer(std::span<const uint8_t>(buf.data(), valid_bytes));
-    result.value = std::move(entries);
+    detail::FinalizeParsedNtBuffer(&result, buf, iosb.information,
+                                   ParseHardLinkBuffer);
     return result;
   }
   return result;
 }
 
-std::vector<std::pair<int64_t, std::wstring>>
-ParseHardLinkBuffer(std::span<const uint8_t> returned) {
+std::vector<std::pair<int64_t, std::wstring>> ParseHardLinkBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error) {
+  if (corruption_error != nullptr) {
+    corruption_error->clear();
+  }
   std::vector<std::pair<int64_t, std::wstring>> entries;
   constexpr size_t kLinksHeaderSize = offsetof(nt::FileLinksInfo, entry);
   constexpr size_t kEntryHeaderSize =
       offsetof(nt::FileLinkEntryInfo, file_name);
   const size_t valid_bytes = returned.size();
   if (valid_bytes < kLinksHeaderSize) {
+    detail::RecordParseError(corruption_error,
+                             "truncated FILE_LINKS_INFORMATION header");
     return entries;
   }
   ULONG entries_returned = 0;
@@ -344,6 +355,8 @@ ParseHardLinkBuffer(std::span<const uint8_t> returned) {
   size_t offset = kLinksHeaderSize;
   for (ULONG i = 0; i < entries_returned; ++i) {
     if (offset > valid_bytes || valid_bytes - offset < kEntryHeaderSize) {
+      detail::RecordParseError(corruption_error,
+                               "truncated FILE_LINK_ENTRY_INFORMATION header");
       break;
     }
     // memcpy field loads: corrupt NextEntryOffset values may misalign entries.
@@ -363,6 +376,12 @@ ParseHardLinkBuffer(std::span<const uint8_t> returned) {
     // FILE_LINK_ENTRY_INFORMATION.FileNameLength is in WCHARs, not bytes.
     const size_t max_chars =
         (valid_bytes - offset - kEntryHeaderSize) / sizeof(wchar_t);
+    if (name_chars_field > max_chars) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_LINK_ENTRY_INFORMATION FileNameLength exceeds "
+          "returned buffer");
+    }
     const size_t name_chars = std::min<size_t>(name_chars_field, max_chars);
     std::wstring name(name_chars, L'\0');
     if (name_chars > 0) {
@@ -370,7 +389,41 @@ ParseHardLinkBuffer(std::span<const uint8_t> returned) {
                   name_chars * sizeof(wchar_t));
     }
     entries.emplace_back(static_cast<int64_t>(parent_file_id), std::move(name));
-    if (next_entry_offset == 0 || next_entry_offset > valid_bytes - offset) {
+    if (i + 1 == entries_returned) {
+      if (next_entry_offset != 0) {
+        detail::RecordParseError(corruption_error,
+                                 "non-zero NextEntryOffset on final "
+                                 "FILE_LINK_ENTRY_INFORMATION entry");
+      }
+      break;
+    }
+    if (next_entry_offset == 0) {
+      detail::RecordParseError(corruption_error,
+                               "FILE_LINKS_INFORMATION chain ended before "
+                               "EntriesReturned");
+      break;
+    }
+    if ((next_entry_offset % 8u) != 0) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_LINK_ENTRY_INFORMATION NextEntryOffset is not "
+          "8-byte aligned");
+      break;
+    }
+    if (next_entry_offset < kEntryHeaderSize ||
+        (next_entry_offset - kEntryHeaderSize) / sizeof(wchar_t) <
+            name_chars_field) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_LINK_ENTRY_INFORMATION NextEntryOffset overlaps "
+          "FileName");
+      break;
+    }
+    if (next_entry_offset >= valid_bytes - offset) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_LINK_ENTRY_INFORMATION NextEntryOffset points at "
+          "or past end of buffer");
       break;
     }
     offset += next_entry_offset;
@@ -378,19 +431,34 @@ ParseHardLinkBuffer(std::span<const uint8_t> returned) {
   return entries;
 }
 
-std::optional<std::wstring>
-ParseFileNameInfoBuffer(std::span<const uint8_t> returned) {
+std::optional<std::wstring> ParseFileNameInfoBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error) {
+  if (corruption_error != nullptr) {
+    corruption_error->clear();
+  }
   constexpr size_t kHeaderSize = offsetof(nt::FileNameInfo, file_name);
   if (returned.size() < kHeaderSize) {
+    detail::RecordParseError(corruption_error,
+                             "truncated FILE_NAME_INFORMATION header");
     return std::nullopt;
   }
   ULONG name_bytes_field = 0;
   std::memcpy(&name_bytes_field,
               returned.data() + offsetof(nt::FileNameInfo, file_name_length),
               sizeof(name_bytes_field));
+  const size_t avail = returned.size() - kHeaderSize;
+  if ((name_bytes_field & 1u) != 0) {
+    detail::RecordParseError(corruption_error,
+                             "FILE_NAME_INFORMATION FileNameLength is odd");
+  }
+  if (name_bytes_field > avail) {
+    detail::RecordParseError(
+        corruption_error,
+        "FILE_NAME_INFORMATION FileNameLength exceeds returned "
+        "buffer");
+  }
   const size_t byte_len =
-      std::min<size_t>(name_bytes_field, returned.size() - kHeaderSize) &
-      ~static_cast<size_t>(1);
+      std::min<size_t>(name_bytes_field, avail) & ~static_cast<size_t>(1);
   std::wstring name(byte_len / sizeof(wchar_t), L'\0');
   if (byte_len > 0) {
     std::memcpy(name.data(), returned.data() + kHeaderSize, byte_len);
@@ -440,12 +508,20 @@ NtResult<std::wstring> QueryFileNameInfo(HANDLE h, bool normalized) {
       continue;
     }
     if (nt::NtSuccess(result.status)) {
-      const size_t valid_bytes =
-          std::min<size_t>(static_cast<size_t>(iosb.information), buf.size());
-      std::optional<std::wstring> name = ParseFileNameInfoBuffer(
-          std::span<const uint8_t>(buf.data(), valid_bytes));
+      std::span<const uint8_t> returned;
+      if (!detail::TryExtractNtSuccessSpan(&result.status, buf,
+                                           iosb.information, &returned)) {
+        return result;
+      }
+      std::string parse_err;
+      std::optional<std::wstring> name =
+          ParseFileNameInfoBuffer(returned, &parse_err);
       if (!name.has_value()) {
         result.status = STATUS_INFO_LENGTH_MISMATCH;
+        return result;
+      }
+      if (!parse_err.empty()) {
+        result.status = STATUS_DATA_ERROR;
         return result;
       }
       result.value = std::move(name);
@@ -530,6 +606,10 @@ Win32Result<void> SetZeroData(HANDLE h, int64_t file_offset,
 Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>>
 QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
   Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>> result{};
+  if (offset < 0 || length < 0) {
+    result.error = ERROR_INVALID_PARAMETER;
+    return result;
+  }
   std::vector<FILE_ALLOCATED_RANGE_BUFFER> ranges;
   int64_t cursor = offset;
   int64_t remaining = length;
@@ -551,7 +631,8 @@ QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
       result.error = (err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE;
       return result;
     }
-    if (bytes_returned % sizeof(FILE_ALLOCATED_RANGE_BUFFER) != 0) {
+    if (bytes_returned > sizeof(page) ||
+        bytes_returned % sizeof(FILE_ALLOCATED_RANGE_BUFFER) != 0) {
       result.error = ERROR_INVALID_DATA;
       return result;
     }
@@ -583,8 +664,7 @@ QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
     }
     const int64_t advanced = next_cursor - cursor;
     if (advanced >= remaining) {
-      result.error = ERROR_SUCCESS;
-      result.value = std::move(ranges);
+      result.error = ERROR_INVALID_DATA;
       return result;
     }
     cursor = next_cursor;
@@ -627,8 +707,9 @@ Win32Result<USHORT> GetCompressionState(HANDLE h) {
 Win32Result<BY_HANDLE_FILE_INFORMATION> GetByHandleInfo(HANDLE h) {
   Win32Result<BY_HANDLE_FILE_INFORMATION> result{};
   BY_HANDLE_FILE_INFORMATION info{};
+  ::SetLastError(ERROR_SUCCESS);
   if (::GetFileInformationByHandle(h, &info) == FALSE) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   result.error = ERROR_SUCCESS;

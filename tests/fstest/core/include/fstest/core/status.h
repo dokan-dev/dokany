@@ -70,6 +70,13 @@ template <> struct Win32Result<void> {
   explicit operator bool() const noexcept { return ok(); }
 };
 
+/// \brief Returns `::GetLastError()`, normalizing `ERROR_SUCCESS` (0) to
+/// `ERROR_GEN_FAILURE` so a failed Win32 call never masquerades as success.
+inline DWORD CaptureLastWin32Error() noexcept {
+  const DWORD err = ::GetLastError();
+  return (err != ERROR_SUCCESS) ? err : static_cast<DWORD>(ERROR_GEN_FAILURE);
+}
+
 /// \brief Returns the symbolic name for an NTSTATUS code (or an 8-digit hex
 /// fallback such as `"NTSTATUS_0xC0DE1234"`).
 /// \param status NTSTATUS value to look up.

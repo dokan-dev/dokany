@@ -185,6 +185,11 @@ CheckMultisetEq(const char *actual_expr, const char *expected_expr,
 
 } // namespace fstest::detail
 
+// Mirror WDK NT_SUCCESS(status) (status >= 0), accepting non-zero success and
+// informational codes such as STATUS_PENDING, STATUS_REPARSE,
+// STATUS_MORE_ENTRIES, STATUS_NOT_ALL_ASSIGNED, STATUS_OPLOCK_BREAK_IN_PROGRESS
+// and STATUS_OBJECT_NAME_EXISTS. Synchronous calls specified to return strictly
+// STATUS_SUCCESS should use EXPECT_NT_STATUS / ASSERT_NT_STATUS instead.
 #define EXPECT_NT_SUCCESS(expr)                                                \
   EXPECT_PRED_FORMAT1(::fstest::detail::CheckNtSuccess, (expr))
 

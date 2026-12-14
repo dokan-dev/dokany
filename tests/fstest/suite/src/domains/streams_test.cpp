@@ -773,9 +773,12 @@ TEST_F(StreamsTest, NtQueryFileStreamInformationSmallBufferAndDir) {
                   offsetof(nt::FileStreamInfo, next_entry_offset),
               sizeof(next_entry_offset));
   EXPECT_EQ(next_entry_offset, ULONG{0});
-  const auto partial_entries =
-      core::ParseStreamInfoBuffer(std::span<const uint8_t>(
-          small_buf.data(), static_cast<size_t>(iosb.information)));
+  std::string parse_err;
+  const auto partial_entries = core::ParseStreamInfoBuffer(
+      std::span<const uint8_t>(small_buf.data(),
+                               static_cast<size_t>(iosb.information)),
+      &parse_err);
+  EXPECT_TRUE(parse_err.empty()) << parse_err;
   ASSERT_EQ(partial_entries.size(), size_t{1});
   EXPECT_TRUE(partial_entries[0].name == L"::$DATA" ||
               partial_entries[0].name == L":alpha:$DATA")

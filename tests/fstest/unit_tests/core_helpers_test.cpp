@@ -1254,5 +1254,304 @@ TEST(CoreHelpersTest, QueryStandardLinkInfoAndDispositionHelpers) {
   EXPECT_NE(dev_res.value->device_type, 0u);
 }
 
+TEST(CoreHelpersTest, ParseBuffersReportStructuralCorruption) {
+  std::string err = "stale";
+
+  // FileStreamInformation: valid buffers (including empty) clear err.
+  std::vector<uint8_t> stream_buf;
+  const size_t stream_second = BuildStreamInfo(&stream_buf);
+  constexpr size_t kStreamHeader = offsetof(nt::FileStreamInfo, stream_name);
+  EXPECT_TRUE(ParseStreamInfoBuffer({}, &err).empty());
+  EXPECT_TRUE(err.empty()) << err;
+  err = "stale";
+  EXPECT_EQ(ParseStreamInfoBuffer(stream_buf, &err).size(), 2u);
+  EXPECT_TRUE(err.empty()) << err;
+
+  // Truncated header, odd length, oversized length, misaligned/overlapping/
+  // exact-end NextEntryOffset.
+  ParseStreamInfoBuffer(
+      std::span<const uint8_t>(stream_buf.data(), kStreamHeader - 1), &err);
+  EXPECT_FALSE(err.empty());
+  ParseStreamInfoBuffer(
+      std::span<const uint8_t>(stream_buf.data(),
+                               stream_second + kStreamHeader - 1),
+      &err);
+  EXPECT_FALSE(err.empty());
+  {
+    std::vector<uint8_t> bad = stream_buf;
+    StoreAt<ULONG>(
+        &bad, stream_second + offsetof(nt::FileStreamInfo, stream_name_length),
+        5);
+    ParseStreamInfoBuffer(bad, &err);
+    EXPECT_FALSE(err.empty());
+  }
+  {
+    std::vector<uint8_t> bad = stream_buf;
+    StoreAt<ULONG>(
+        &bad, stream_second + offsetof(nt::FileStreamInfo, stream_name_length),
+        0x100);
+    ParseStreamInfoBuffer(bad, &err);
+    EXPECT_FALSE(err.empty());
+  }
+  struct NextOffsetCase {
+    ULONG next;
+    bool pad_to_8;
+    const char *expected_substr;
+  };
+  const NextOffsetCase stream_cases[] = {
+      {4, false, "not 8-byte aligned"},
+      {static_cast<ULONG>(kStreamHeader), false, "overlaps"},
+      {static_cast<ULONG>((stream_buf.size() + 7u) & ~size_t{7}), true,
+       "at or past end of buffer"},
+      {static_cast<ULONG>(((stream_buf.size() + 7u) & ~size_t{7}) + 8u), true,
+       "at or past end of buffer"},
+  };
+  for (const auto &tc : stream_cases) {
+    std::vector<uint8_t> bad = stream_buf;
+    if (tc.pad_to_8) {
+      bad.resize((bad.size() + 7u) & ~size_t{7}, 0);
+    }
+    StoreAt<ULONG>(&bad, offsetof(nt::FileStreamInfo, next_entry_offset),
+                   tc.next);
+    ParseStreamInfoBuffer(bad, &err);
+    EXPECT_NE(err.find(tc.expected_substr), std::string::npos)
+        << "stream next=" << tc.next << " err=" << err;
+  }
+
+  // FileHardLinkInformation: valid clears err; truncation, EntriesReturned
+  // mismatch, non-zero final NextEntryOffset, misalignment, overlap report err.
+  std::vector<uint8_t> link_buf;
+  const size_t link_first =
+      BuildHardLinkInfo(&link_buf, /*entries_returned=*/2);
+  err = "stale";
+  EXPECT_EQ(ParseHardLinkBuffer(link_buf, &err).size(), 2u);
+  EXPECT_TRUE(err.empty()) << err;
+
+  ParseHardLinkBuffer({}, &err);
+  EXPECT_FALSE(err.empty());
+  {
+    std::vector<uint8_t> one;
+    BuildHardLinkInfo(&one, /*entries_returned=*/1);
+    ParseHardLinkBuffer(one, &err);
+    EXPECT_FALSE(err.empty());
+    std::vector<uint8_t> many;
+    BuildHardLinkInfo(&many, /*entries_returned=*/3);
+    ParseHardLinkBuffer(many, &err);
+    EXPECT_FALSE(err.empty());
+  }
+  const size_t link_padded_size = (link_buf.size() + 7u) & ~size_t{7};
+  const NextOffsetCase link_cases[] = {
+      {4, false, "not 8-byte aligned"},
+      {24, false, "overlaps"},
+      {static_cast<ULONG>(link_padded_size - link_first), true,
+       "at or past end of buffer"},
+      {static_cast<ULONG>(link_padded_size - link_first + 8u), true,
+       "at or past end of buffer"},
+  };
+  for (const auto &tc : link_cases) {
+    std::vector<uint8_t> bad = link_buf;
+    if (tc.pad_to_8) {
+      bad.resize(link_padded_size, 0);
+    }
+    StoreAt<ULONG>(
+        &bad, link_first + offsetof(nt::FileLinkEntryInfo, next_entry_offset),
+        tc.next);
+    ParseHardLinkBuffer(bad, &err);
+    EXPECT_NE(err.find(tc.expected_substr), std::string::npos)
+        << "link next=" << tc.next << " err=" << err;
+  }
+
+  // FileNameInformation: valid clears err; truncated, odd, oversized report
+  // err.
+  constexpr size_t kNameHeader = offsetof(nt::FileNameInfo, file_name);
+  std::vector<uint8_t> name_buf(kNameHeader + 4, 0);
+  StoreAt<ULONG>(&name_buf, offsetof(nt::FileNameInfo, file_name_length), 4);
+  StoreWide(&name_buf, kNameHeader, L"ab");
+  err = "stale";
+  ASSERT_TRUE(ParseFileNameInfoBuffer(name_buf, &err).has_value());
+  EXPECT_TRUE(err.empty()) << err;
+
+  EXPECT_FALSE(ParseFileNameInfoBuffer(
+                   std::span<const uint8_t>(name_buf.data(), 2), &err)
+                   .has_value());
+  EXPECT_FALSE(err.empty());
+  StoreAt<ULONG>(&name_buf, offsetof(nt::FileNameInfo, file_name_length), 3);
+  ParseFileNameInfoBuffer(name_buf, &err);
+  EXPECT_FALSE(err.empty());
+  StoreAt<ULONG>(&name_buf, offsetof(nt::FileNameInfo, file_name_length), 8);
+  ParseFileNameInfoBuffer(name_buf, &err);
+  EXPECT_FALSE(err.empty());
+
+  // FileFullEaInformation: empty clears err; null non-empty, missing NUL,
+  // misaligned, overlapping, exact-end NextEntryOffset report err.
+  const std::vector<uint8_t> ea_buf = BuildEaBuffer({
+      {0, "AA", {'1'}},
+      {0, "BB", {'2'}},
+  });
+  err = "stale";
+  EXPECT_TRUE(ParseEaBuffer(nullptr, 0, &err).empty());
+  EXPECT_TRUE(err.empty()) << err;
+  err = "stale";
+  EXPECT_EQ(ParseEaBuffer(ea_buf.data(), ea_buf.size(), &err).size(), 2u);
+  EXPECT_TRUE(err.empty()) << err;
+
+  ParseEaBuffer(nullptr, 8, &err);
+  EXPECT_FALSE(err.empty());
+  {
+    std::vector<uint8_t> bad = ea_buf;
+    bad[offsetof(nt::FileFullEaInfo, ea_name) + 2] = 'X';
+    EXPECT_TRUE(ParseEaBuffer(bad.data(), bad.size(), &err).empty());
+    EXPECT_FALSE(err.empty());
+  }
+  const NextOffsetCase ea_cases[] = {
+      {2, false, "not 4-byte aligned"},
+      {4, false, "overlaps"},
+      {static_cast<ULONG>(ea_buf.size()), false, "at or past end of buffer"},
+      {static_cast<ULONG>(ea_buf.size() + 4u), false,
+       "at or past end of buffer"},
+  };
+  for (const auto &tc : ea_cases) {
+    std::vector<uint8_t> bad = ea_buf;
+    StoreAt<ULONG>(&bad, offsetof(nt::FileFullEaInfo, next_entry_offset),
+                   tc.next);
+    ParseEaBuffer(bad.data(), bad.size(), &err);
+    EXPECT_NE(err.find(tc.expected_substr), std::string::npos)
+        << "ea next=" << tc.next << " err=" << err;
+  }
+}
+
+TEST(CoreHelpersTest, CaptureLastWin32ErrorAndOsInfoProbeErrors) {
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(CaptureLastWin32Error(), static_cast<DWORD>(ERROR_GEN_FAILURE));
+  ::SetLastError(ERROR_ACCESS_DENIED);
+  EXPECT_EQ(CaptureLastWin32Error(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+
+  const OsInfo &os = GetOsInfo();
+  EXPECT_GT(os.build, 0u);
+  EXPECT_TRUE(os.version_probe_error.empty()) << os.version_probe_error;
+  EXPECT_TRUE(os.symlink_probe_error.empty()) << os.symlink_probe_error;
+  EXPECT_TRUE(os.case_sensitive_probe_error.empty())
+      << os.case_sensitive_probe_error;
+}
+
+TEST(CoreHelpersTest, NtQueryDetailValidationMappings) {
+  auto null_res = detail::QueryFixedNtInfo<nt::FileModeInfo>(
+      NtdllApi::FnNtQueryInformationFile{nullptr}, nullptr,
+      nt::FileInfoClass::FileModeInformation, nt::FileModeInfo{});
+  EXPECT_EQ(null_res.status, STATUS_NOT_IMPLEMENTED);
+  EXPECT_FALSE(null_res.value.has_value());
+
+  struct FakeQueryState {
+    NTSTATUS ret = STATUS_SUCCESS;
+    ULONG_PTR info_len = 0;
+    bool write_mode = false;
+    ULONG mode_val = 0;
+  };
+  static FakeQueryState g_fake_state{};
+  struct FakeQuery {
+    static NTSTATUS NTAPI Call(HANDLE, nt::IoStatusBlock *iosb, PVOID buf,
+                               ULONG len, nt::FileInfoClass) {
+      iosb->information = g_fake_state.info_len;
+      if (g_fake_state.write_mode && len >= sizeof(nt::FileModeInfo)) {
+        std::memcpy(buf, &g_fake_state.mode_val, sizeof(g_fake_state.mode_val));
+      }
+      return g_fake_state.ret;
+    }
+  };
+  const auto run_fake = [](const FakeQueryState &state) {
+    g_fake_state = state;
+    return &FakeQuery::Call;
+  };
+
+  auto pending = detail::QueryFixedNtInfo<nt::FileModeInfo>(
+      run_fake({STATUS_PENDING, sizeof(nt::FileModeInfo)}), nullptr,
+      nt::FileInfoClass::FileModeInformation, nt::FileModeInfo{});
+  EXPECT_EQ(pending.status, STATUS_DATA_ERROR);
+  EXPECT_EQ(pending.information, sizeof(nt::FileModeInfo));
+  EXPECT_FALSE(pending.value.has_value());
+
+  auto short_res = detail::QueryFixedNtInfo<nt::FileModeInfo>(
+      run_fake({STATUS_SUCCESS, sizeof(nt::FileModeInfo) - 1}), nullptr,
+      nt::FileInfoClass::FileModeInformation, nt::FileModeInfo{});
+  EXPECT_EQ(short_res.status, STATUS_INFO_LENGTH_MISMATCH);
+  EXPECT_EQ(short_res.information, sizeof(nt::FileModeInfo) - 1);
+  EXPECT_FALSE(short_res.value.has_value());
+
+  auto long_res = detail::QueryFixedNtInfo<nt::FileModeInfo>(
+      run_fake({STATUS_SUCCESS, sizeof(nt::FileModeInfo) + 1}), nullptr,
+      nt::FileInfoClass::FileModeInformation, nt::FileModeInfo{});
+  EXPECT_EQ(long_res.status, STATUS_INFO_LENGTH_MISMATCH);
+  EXPECT_EQ(long_res.information, sizeof(nt::FileModeInfo) + 1);
+  EXPECT_FALSE(long_res.value.has_value());
+
+  auto err_res = detail::QueryFixedNtInfo<nt::FileModeInfo>(
+      run_fake({STATUS_ACCESS_DENIED, 0}), nullptr,
+      nt::FileInfoClass::FileModeInformation, nt::FileModeInfo{});
+  EXPECT_EQ(err_res.status, STATUS_ACCESS_DENIED);
+  EXPECT_FALSE(err_res.value.has_value());
+
+  // Poison overload initializes scratch bytes to 0xCC (surfaces unwritten
+  // output when a stub reports STATUS_SUCCESS with sizeof(T) without writing).
+  auto poisoned = detail::QueryFixedNtInfoPoisoned<nt::FileModeInfo>(
+      run_fake({STATUS_SUCCESS, sizeof(nt::FileModeInfo)}), nullptr,
+      nt::FileInfoClass::FileModeInformation);
+  ASSERT_EQ(poisoned.status, STATUS_SUCCESS);
+  ASSERT_TRUE(poisoned.value.has_value());
+  EXPECT_EQ(poisoned.value->mode, 0xCCCCCCCCu);
+
+  auto exact = detail::QueryFixedNtInfoPoisoned<nt::FileModeInfo>(
+      run_fake({STATUS_SUCCESS, sizeof(nt::FileModeInfo), true, 0x20u}),
+      nullptr, nt::FileInfoClass::FileModeInformation);
+  ASSERT_EQ(exact.status, STATUS_SUCCESS);
+  ASSERT_TRUE(exact.value.has_value());
+  EXPECT_EQ(exact.value->mode, 0x20u);
+
+  const uint8_t raw[4] = {1, 2, 3, 4};
+  std::span<const uint8_t> out;
+
+  NTSTATUS st = STATUS_ACCESS_DENIED;
+  EXPECT_FALSE(detail::TryExtractNtSuccessSpan(&st, raw, 2, &out));
+  EXPECT_EQ(st, STATUS_ACCESS_DENIED);
+
+  st = STATUS_PENDING;
+  EXPECT_FALSE(detail::TryExtractNtSuccessSpan(&st, raw, 2, &out));
+  EXPECT_EQ(st, STATUS_DATA_ERROR);
+
+  st = STATUS_SUCCESS;
+  EXPECT_FALSE(
+      detail::TryExtractNtSuccessSpan(&st, raw, sizeof(raw) + 1, &out));
+  EXPECT_EQ(st, STATUS_INFO_LENGTH_MISMATCH);
+
+  st = STATUS_SUCCESS;
+  ASSERT_TRUE(detail::TryExtractNtSuccessSpan(&st, raw, 3, &out));
+  EXPECT_EQ(st, STATUS_SUCCESS);
+  EXPECT_EQ(out.size(), 3u);
+
+  NtResult<int> parsed_bad{};
+  parsed_bad.status = STATUS_SUCCESS;
+  detail::FinalizeParsedNtBuffer(
+      &parsed_bad, raw, 2, [](std::span<const uint8_t>, std::string *err_out) {
+        *err_out = "corrupt";
+        return 7;
+      });
+  EXPECT_EQ(parsed_bad.status, STATUS_DATA_ERROR);
+  EXPECT_FALSE(parsed_bad.value.has_value());
+
+  NtResult<int> parsed_ok{};
+  parsed_ok.status = STATUS_SUCCESS;
+  detail::FinalizeParsedNtBuffer(&parsed_ok, raw, 2,
+                                 [](std::span<const uint8_t> s, std::string *) {
+                                   return static_cast<int>(s.size());
+                                 });
+  EXPECT_EQ(parsed_ok.status, STATUS_SUCCESS);
+  ASSERT_TRUE(parsed_ok.value.has_value());
+  EXPECT_EQ(*parsed_ok.value, 2);
+
+  EXPECT_EQ(QueryAllocatedRanges(nullptr, -1, 0).error,
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  EXPECT_EQ(QueryAllocatedRanges(nullptr, 0, -1).error,
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+}
+
 } // namespace
 } // namespace fstest::core

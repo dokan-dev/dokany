@@ -20,17 +20,22 @@ ListDirectoryWin32(std::wstring_view dir_path, std::wstring_view pattern) {
   Win32Result<std::vector<std::wstring>> result{};
   const std::wstring query = JoinPath(dir_path, pattern);
   WIN32_FIND_DATAW data{};
+  ::SetLastError(ERROR_SUCCESS);
   UniqueFindHandle find(::FindFirstFileW(query.c_str(), &data));
   if (!find) {
-    result.error = ::GetLastError();
+    result.error = CaptureLastWin32Error();
     return result;
   }
   std::vector<std::wstring> entries;
-  do {
+  for (;;) {
     entries.emplace_back(data.cFileName);
-  } while (::FindNextFileW(find.get(), &data) != FALSE);
+    ::SetLastError(ERROR_SUCCESS);
+    if (::FindNextFileW(find.get(), &data) == FALSE) {
+      break;
+    }
+  }
 
-  const DWORD err = ::GetLastError();
+  const DWORD err = CaptureLastWin32Error();
   if (err != ERROR_NO_MORE_FILES) {
     result.error = err;
     return result;
@@ -44,10 +49,11 @@ Win32Result<std::vector<StreamEntry>> ListStreamsWin32(std::wstring_view path) {
   Win32Result<std::vector<StreamEntry>> result{};
   std::wstring path_str(path);
   WIN32_FIND_STREAM_DATA data{};
+  ::SetLastError(ERROR_SUCCESS);
   UniqueFindHandle find(
       ::FindFirstStreamW(path_str.c_str(), FindStreamInfoStandard, &data, 0));
   if (!find) {
-    const DWORD err = ::GetLastError();
+    const DWORD err = CaptureLastWin32Error();
     if (err == ERROR_HANDLE_EOF) {
       result.error = ERROR_SUCCESS;
       result.value.emplace();
@@ -57,14 +63,18 @@ Win32Result<std::vector<StreamEntry>> ListStreamsWin32(std::wstring_view path) {
     return result;
   }
   std::vector<StreamEntry> entries;
-  do {
+  for (;;) {
     StreamEntry entry{};
     entry.name = data.cStreamName;
     entry.size = data.StreamSize.QuadPart;
     entries.push_back(std::move(entry));
-  } while (::FindNextStreamW(find.get(), &data) != FALSE);
+    ::SetLastError(ERROR_SUCCESS);
+    if (::FindNextStreamW(find.get(), &data) == FALSE) {
+      break;
+    }
+  }
 
-  const DWORD err = ::GetLastError();
+  const DWORD err = CaptureLastWin32Error();
   if (err != ERROR_HANDLE_EOF) {
     result.error = err;
     return result;
@@ -97,24 +107,28 @@ NtResult<std::vector<StreamEntry>> ListStreamsNt(HANDLE h) {
     if (!nt::NtSuccess(result.status)) {
       return result;
     }
-
-    const size_t valid_bytes =
-        std::min<size_t>(static_cast<size_t>(iosb.information), buf.size());
-    std::vector<StreamEntry> entries = ParseStreamInfoBuffer(
-        std::span<const uint8_t>(buf.data(), valid_bytes));
-    result.value = std::move(entries);
+    detail::FinalizeParsedNtBuffer(&result, buf, iosb.information,
+                                   ParseStreamInfoBuffer);
     return result;
   }
   return result;
 }
 
-std::vector<StreamEntry>
-ParseStreamInfoBuffer(std::span<const uint8_t> returned) {
+std::vector<StreamEntry> ParseStreamInfoBuffer(
+    std::span<const uint8_t> returned, std::string *corruption_error) {
+  if (corruption_error != nullptr) {
+    corruption_error->clear();
+  }
   std::vector<StreamEntry> entries;
   constexpr size_t kHeaderSize = offsetof(nt::FileStreamInfo, stream_name);
   const size_t valid_bytes = returned.size();
   size_t offset = 0;
-  while (offset < valid_bytes && valid_bytes - offset >= kHeaderSize) {
+  while (offset < valid_bytes) {
+    if (valid_bytes - offset < kHeaderSize) {
+      detail::RecordParseError(corruption_error,
+                               "truncated FILE_STREAM_INFORMATION header");
+      break;
+    }
     // memcpy field loads: corrupt NextEntryOffset values may misalign entries.
     const uint8_t *base = returned.data() + offset;
     ULONG next_entry_offset = 0;
@@ -133,6 +147,16 @@ ParseStreamInfoBuffer(std::span<const uint8_t> returned) {
                 base + offsetof(nt::FileStreamInfo, stream_allocation_size),
                 sizeof(allocation_size));
     const size_t max_name_bytes = valid_bytes - offset - kHeaderSize;
+    if ((name_length & 1u) != 0) {
+      detail::RecordParseError(
+          corruption_error, "FILE_STREAM_INFORMATION StreamNameLength is odd");
+    }
+    if (name_length > max_name_bytes) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_STREAM_INFORMATION StreamNameLength exceeds "
+          "returned buffer");
+    }
     const size_t name_bytes =
         std::min<size_t>(name_length, max_name_bytes) & ~static_cast<size_t>(1);
     StreamEntry entry{};
@@ -143,7 +167,29 @@ ParseStreamInfoBuffer(std::span<const uint8_t> returned) {
     entry.size = stream_size.QuadPart;
     entry.allocation_size = allocation_size.QuadPart;
     entries.push_back(std::move(entry));
-    if (next_entry_offset == 0 || next_entry_offset > valid_bytes - offset) {
+    if (next_entry_offset == 0) {
+      break;
+    }
+    if ((next_entry_offset % 8u) != 0) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_STREAM_INFORMATION NextEntryOffset is not 8-byte "
+          "aligned");
+      break;
+    }
+    if (next_entry_offset < kHeaderSize ||
+        next_entry_offset - kHeaderSize < name_length) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_STREAM_INFORMATION NextEntryOffset overlaps "
+          "StreamName");
+      break;
+    }
+    if (next_entry_offset >= valid_bytes - offset) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_STREAM_INFORMATION NextEntryOffset points at or "
+          "past end of buffer");
       break;
     }
     offset += next_entry_offset;
@@ -195,14 +241,29 @@ std::vector<uint8_t> BuildEaBuffer(const std::vector<EaEntry> &entries,
   return out;
 }
 
-std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size) {
+std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size,
+                                   std::string *corruption_error) {
+  if (corruption_error != nullptr) {
+    corruption_error->clear();
+  }
   std::vector<EaEntry> entries;
-  if (data == nullptr || size == 0) {
+  if (size == 0) {
+    return entries;
+  }
+  if (data == nullptr) {
+    detail::RecordParseError(
+        corruption_error,
+        "null FILE_FULL_EA_INFORMATION buffer with non-zero size");
     return entries;
   }
   constexpr size_t kHeaderSize = offsetof(nt::FileFullEaInfo, ea_name);
   size_t offset = 0;
-  while (offset < size && size - offset > kHeaderSize) {
+  while (offset < size) {
+    if (size - offset <= kHeaderSize) {
+      detail::RecordParseError(corruption_error,
+                               "truncated FILE_FULL_EA_INFORMATION header");
+      break;
+    }
     const uint8_t *base = data + offset;
     ULONG next_entry_offset = 0;
     UCHAR flags = 0;
@@ -223,9 +284,19 @@ std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size) {
     const size_t payload_needed = static_cast<size_t>(ea_name_length) + 1u +
                                   static_cast<size_t>(ea_value_length);
     if (payload_needed > size - offset - kHeaderSize) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_FULL_EA_INFORMATION payload exceeds returned "
+          "buffer");
       break;
     }
     const size_t name_offset = offset + kHeaderSize;
+    if (data[name_offset + ea_name_length] != '\0') {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_FULL_EA_INFORMATION EaName is not NUL-terminated");
+      break;
+    }
     const size_t val_offset = name_offset + ea_name_length + 1u;
     EaEntry entry{};
     entry.flags = flags;
@@ -236,9 +307,25 @@ std::vector<EaEntry> ParseEaBuffer(const uint8_t *data, size_t size) {
     if (next_entry_offset == 0) {
       break;
     }
-    if ((next_entry_offset % 4u) != 0 ||
-        next_entry_offset < kHeaderSize + payload_needed ||
-        next_entry_offset > size - offset) {
+    if ((next_entry_offset % 4u) != 0) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_FULL_EA_INFORMATION NextEntryOffset is not 4-byte "
+          "aligned");
+      break;
+    }
+    if (next_entry_offset < kHeaderSize + payload_needed) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_FULL_EA_INFORMATION NextEntryOffset overlaps "
+          "entry payload");
+      break;
+    }
+    if (next_entry_offset >= size - offset) {
+      detail::RecordParseError(
+          corruption_error,
+          "FILE_FULL_EA_INFORMATION NextEntryOffset points at or "
+          "past end of buffer");
       break;
     }
     offset += next_entry_offset;

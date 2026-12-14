@@ -115,28 +115,11 @@ int RunValidateBaselineMode(const std::string &manifest_path) {
       continue;
     }
     const fstest::cli::TargetDefinition &def = it->second;
-    if (def.is_abstract) {
-      std::vector<std::string> unknown_abstract;
-      for (const auto &[id, _] : def.xfails) {
-        if (!registered_ids.contains(id)) {
-          unknown_abstract.push_back(id);
-        }
-      }
-      if (!unknown_abstract.empty()) {
-        std::cerr << "Error: Abstract baseline target \"" << target_name
-                  << "\" references " << unknown_abstract.size()
-                  << " unknown test ID(s): " << unknown_abstract.front()
-                  << "\n";
-        return 2;
-      }
-      continue;
-    }
-
-    ++concrete_targets;
     fstest::cli::ResolvedBaseline resolved;
     if (!fstest::cli::ResolveBaselineFromLoadedManifest(
             manifest, manifest_path, target_name, /*os_build=*/0,
-            /*target_arch=*/"x64", &resolved, &err)) {
+            /*target_arch=*/"x64", &resolved, &err,
+            /*allow_abstract=*/def.is_abstract)) {
       std::cerr << "Error: " << err << "\n";
       return 2;
     }
@@ -147,6 +130,11 @@ int RunValidateBaselineMode(const std::string &manifest_path) {
       std::cerr << "Error: " << err << "\n";
       return 2;
     }
+    if (def.is_abstract) {
+      continue;
+    }
+
+    ++concrete_targets;
     total_entries += resolved.all_entries.size();
     for (const auto &[id, _] : resolved.all_entries) {
       unique_ids.insert(id);
@@ -569,13 +557,32 @@ int FinalizeAndReportRun(ConformanceRunContext *ctx,
 int ExecuteConformanceRun(const fstest::cli::CliOptions &opts,
                           fstest::cli::SelfTestFault selftest_fault) {
   ConformanceRunContext ctx(opts);
+  ctx.os_info = fstest::core::GetOsInfo();
+  if (ctx.os_info.build == 0) {
+    std::cerr << "Error: Failed to determine host Windows build: "
+              << (ctx.os_info.version_probe_error.empty()
+                      ? "unknown error"
+                      : ctx.os_info.version_probe_error)
+              << "\n";
+    return 2;
+  }
+  if (!ctx.os_info.symlink_probe_error.empty()) {
+    std::cerr << "Warning: Host symlink probe hit an unexpected error (symlink "
+                 "tests may skip): "
+              << ctx.os_info.symlink_probe_error << "\n";
+  }
+  if (!ctx.os_info.case_sensitive_probe_error.empty()) {
+    std::cerr << "Warning: Host case-sensitive directory probe hit an "
+                 "unexpected error (case-sensitivity tests may skip): "
+              << ctx.os_info.case_sensitive_probe_error << "\n";
+  }
+
   const std::optional<bool> vol_override =
       ToVolumeRootOverride(opts.is_volume_root);
   if (!ResolveAndProbeTarget(opts, vol_override, &ctx.norm_root, &ctx.caps)) {
     return 2;
   }
 
-  ctx.os_info = fstest::core::GetOsInfo();
   ctx.has_baseline = !opts.baseline_path.empty();
   if (ctx.has_baseline &&
       !LoadAndValidateBaseline(opts, ctx.os_info.build, &ctx.manifest,

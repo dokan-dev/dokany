@@ -1296,14 +1296,19 @@ TEST_F(CreateOpenTest, CreateNewOnDeletePendingFileReturnsDeletePending) {
 // with a trailing backslash is tested separately in
 // TrailingBackslashOnDirectorySucceeds).
 //
-// Windows Server 2022 (build 20348) returns STATUS_OBJECT_NAME_INVALID (Win32
-// ERROR_INVALID_NAME), while Windows 11 24H2 / Server 2025 (build 26100+)
-// returns STATUS_NOT_A_DIRECTORY (Win32 ERROR_DIRECTORY). Either status is
-// accepted across Windows builds so filesystem implementations do not need an
-// OS-version-dependent branch.
+// For a single trailing backslash, Windows Server 2022 (build 20348) and
+// earlier return STATUS_OBJECT_NAME_INVALID (Win32 ERROR_INVALID_NAME), while
+// Windows 11 24H2 / Server 2025 (build 26100+) returns STATUS_NOT_A_DIRECTORY
+// (Win32 ERROR_DIRECTORY); see ExpectedTrailingSlash*. A double trailing
+// backslash (`file\\`) keeps STATUS_OBJECT_NAME_INVALID across both
+// (verified on Win10 19045 and Win11 26200).
 TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   constexpr ULONG kSyncFile =
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  const DWORD expected_win_err =
+      helpers::ExpectedTrailingSlashWin32Error(Os().build);
+  const NTSTATUS expected_nt_status =
+      helpers::ExpectedTrailingSlashNtStatus(Os().build);
 
   const std::wstring file = TestPath(L"trailing_slash.dat");
   const std::wstring file_slash = file + L"\\";
@@ -1315,7 +1320,7 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
       core::CreateWin32File(file_slash, GENERIC_READ, core::kShareAll,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   EXPECT_FALSE(win_open);
-  EXPECT_TRUE(helpers::CheckTrailingSlashWin32Error(win_open.error))
+  EXPECT_WIN32_ERROR_CODE(win_open.error, expected_win_err)
       << "CreateFileW(OPEN_EXISTING)";
   if (win_open) {
     win_open.value->reset();
@@ -1324,7 +1329,7 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   auto nt_open = core::NtCreateFilePath(
       nt_file_slash, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
       core::kShareAll, nt::kFileOpen, kSyncFile);
-  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_open.status))
+  EXPECT_NT_STATUS(nt_open.status, expected_nt_status)
       << "NtCreateFile(FILE_OPEN)";
   if (nt_open) {
     nt_open.value->reset();
@@ -1334,7 +1339,7 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   auto nt_open_any = core::NtCreateFilePath(
       nt_file_slash, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
       core::kShareAll, nt::kFileOpen, nt::kFileSynchronousIoNonalert);
-  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_open_any.status))
+  EXPECT_NT_STATUS(nt_open_any.status, expected_nt_status)
       << "NtCreateFile(FILE_OPEN, without FILE_NON_DIRECTORY_FILE)";
   if (nt_open_any) {
     nt_open_any.value->reset();
@@ -1343,7 +1348,9 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   auto nt_open_double = core::NtCreateFilePath(
       nt_file_slash + L"\\", FILE_READ_DATA | SYNCHRONIZE,
       FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen, kSyncFile);
-  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_open_double.status))
+  // Double trailing backslash keeps STATUS_OBJECT_NAME_INVALID (verified on
+  // Win10 19045 and Win11 26200; does not flip to STATUS_NOT_A_DIRECTORY).
+  EXPECT_NT_STATUS(nt_open_double.status, STATUS_OBJECT_NAME_INVALID)
       << "NtCreateFile(FILE_OPEN, double trailing backslash)";
   if (nt_open_double) {
     nt_open_double.value->reset();
@@ -1356,7 +1363,7 @@ TEST_F(CreateOpenTest, TrailingBackslashOnFileFailsNotADirectory) {
   auto nt_create = core::NtCreateFilePath(
       nt_absent_slash, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
       core::kShareAll, nt::kFileCreate, kSyncFile);
-  EXPECT_TRUE(helpers::CheckTrailingSlashNtStatus(nt_create.status))
+  EXPECT_NT_STATUS(nt_create.status, expected_nt_status)
       << "NtCreateFile(FILE_CREATE)";
   if (nt_create) {
     nt_create.value->reset();
