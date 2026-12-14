@@ -45,10 +45,13 @@ Key principles:
   `FileInformation.FileInformation` with `C0000012`) are evaluated as normal
   test records and also surface a warning listing the affected groups whose
   remaining tests did not execute.
-- **Duplicate critical fields and empty completed groups fail closed.** A record
-  block with duplicate `Status:`, `Group:`, or `TestVariant:` fields, or a group
-  that emits `40000006` with zero executed test records, is recorded in
-  `malformed_blocks` and fails with exit code `2`.
+- **Duplicate critical fields fail closed.** A record block with duplicate
+  `Status:`, `Group:`, or `TestVariant:` fields is recorded in
+  `malformed_blocks` and fails with exit code `2`. An empty `40000006` group
+  trailer with zero executed test records (such as `FileSystemControlVolume`
+  when all of its tests are excluded via `-t`) is not treated as malformed, but
+  does not satisfy `expected_groups`, so an expected group with zero executed
+  tests still fails with exit code `2` via `missing_groups`.
 - **Cleanup warnings are tracked separately.** Empty-name `IfsTestRtl` records
   with status `4000000C` (`IFSTEST_INFO_PROBLEM_IN_CLEANUP`) are captured in
   `cleanup_warnings` rather than failing or masking individual test outcomes.

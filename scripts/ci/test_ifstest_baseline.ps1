@@ -1280,7 +1280,8 @@ if (`$n -eq 1) {
     }
 
     # Duplicate Status field cannot mask an earlier failure and fails closed (exit 2);
-    # empty completed groups (40000006 with zero executed tests) also fail closed (exit 2);
+    # an empty 40000006 trailer (e.g. FileSystemControlVolume when all of its tests
+    # are excluded via -t) is not malformed, but does not satisfy expected_groups;
     # null field collections do not dereference or inject bogus entries.
     $nullFields = ConvertFrom-IfsTestBlockFields -Fields $null
     if ($nullFields.FieldMap.Count -ne 0 -or @($nullFields.DuplicateErrors).Count -ne 0) {
@@ -1291,13 +1292,36 @@ if (`$n -eq 1) {
         'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
         'Status       :00000000 (IFSTEST_SUCCESS)', '',
         'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
-        'Test         :EmptyGroup', 'Group        :EmptyGroup', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+        'Test         :FileSystemControlVolume', 'Group        :FileSystemControlVolume', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
     )
     $parsedDup = ConvertFrom-IfsTestOutput -OutputLines $dupStatusLines
     $evDup = Invoke-IfsTestEvaluation -ParsedOutput $parsedDup -ResolvedBaseline $childX64 -FailurePolicy 'warn' -IsFilteredRun
     if ($parsedDup.TestsById['FileInformation.DupStatusTest'].Passed -or
-        $evDup.ExitCode -ne 2 -or @($evDup.MalformedBlocks).Count -ne 2) {
-        throw "Duplicate Status / empty completed group guard failed: passed=$($parsedDup.TestsById['FileInformation.DupStatusTest'].Passed) exit=$($evDup.ExitCode) mal=$(@($evDup.MalformedBlocks).Count)"
+        $evDup.ExitCode -ne 2 -or @($evDup.MalformedBlocks).Count -ne 1) {
+        throw "Duplicate Status guard failed: passed=$($parsedDup.TestsById['FileInformation.DupStatusTest'].Passed) exit=$($evDup.ExitCode) mal=$(@($evDup.MalformedBlocks).Count)"
+    }
+    $emptyExpectedLines = @(
+        'Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :DetFailTest', 'Group        :FileInformation', 'Status       :C0000014 (IFSTEST_TEST_ALLOCATION_SIZE_ERROR)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :FileSystemControlVolume', 'Group        :FileSystemControlVolume', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evEmptyExpected = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $emptyExpectedLines) -ResolvedBaseline $childX64 -FailurePolicy 'warn'
+    if ($evEmptyExpected.ExitCode -ne 2 -or (@($evEmptyExpected.MissingGroups) -join ',') -ne 'FileLocking' -or @($evEmptyExpected.MalformedBlocks).Count -ne 0) {
+        throw "Empty expected_group 40000006 guard failed: exit=$($evEmptyExpected.ExitCode) missing=$(@($evEmptyExpected.MissingGroups) -join ',') mal=$(@($evEmptyExpected.MalformedBlocks).Count)"
+    }
+    $emptyNonExpectedLines = @(
+        'Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :DetFailTest', 'Group        :FileInformation', 'Status       :C0000014 (IFSTEST_TEST_ALLOCATION_SIZE_ERROR)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :LockKeyTest', 'Group        :FileLocking', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileLocking', 'Group        :FileLocking', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :FileSystemControlVolume', 'Group        :FileSystemControlVolume', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evEmptyNonExpected = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $emptyNonExpectedLines) -ResolvedBaseline $childX64
+    if ($evEmptyNonExpected.ExitCode -ne 0 -or @($evEmptyNonExpected.MalformedBlocks).Count -ne 0 -or @($evEmptyNonExpected.MissingGroups).Count -ne 0) {
+        throw "Empty non-expected 40000006 trailer failed: exit=$($evEmptyNonExpected.ExitCode) mal=$(@($evEmptyNonExpected.MalformedBlocks).Count)"
     }
 
     # Variant pinning (expected_variants): matching variant -> XFAIL, wrong or missing variant -> FAIL.
