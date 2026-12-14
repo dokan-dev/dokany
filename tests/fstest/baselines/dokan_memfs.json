@@ -261,12 +261,12 @@
           "reason": "Dokan does not support Extended Attributes (STATUS_INVALID_DEVICE_REQUEST)",
           "gap": "GAP-26"
         },
-        "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
-          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
+        "InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul": {
+          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
           "gap": "GAP-31"
         },
-        "InfoQueriesTest.FileFsLabelInfoValidationAndRoundTrip": {
-          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c:352-365) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
+        "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
+          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
@@ -285,6 +285,10 @@
           "reason": "memfs does not advertise full NTFS volume capability flags (sparse, reparse, hard links, EAs)",
           "gap": "GAP-28"
         },
+        "InfoQueriesTest.NtQueryFileAllInfoAccessModeAlignment": {
+          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation, ModeInformation, and AlignmentInformation",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint": {
           "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION and memfs leaves DOKAN_FILE_INFORMATION::ReparseTag = 0)",
           "gap": "GAP-22"
@@ -297,12 +301,8 @@
           "reason": "dokan3.sys DokanDispatchQueryVolumeInformation does not handle FileFsSectorSizeInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
         },
-        "InfoQueriesTest.NtQueryFileInternalAndAllInfo": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c:256-288) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation/ModeInformation",
-          "gap": "GAP-13"
-        },
-        "InfoQueriesTest.NtQueryFileNameAndNormalizedNameInfo": {
-          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c:104-120) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName (sys/util/fcb.c:288-290) rather than canonical on-disk casing",
+        "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {
+          "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-cased Fcb->FileName rather than canonical on-disk casing",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending": {
@@ -540,8 +540,15 @@
           "allow_xpass": true,
           "gap": "GAP-11"
         },
-        "LocksOplocksTest.CancelSynchronousIoAbortsOplockBreakWaitCreate": {
-          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (reproduced on memfs_drive x86 and x64 while Real NTFS --strict passes in 14 ms on the same build; passes on builds 14393, 17763, 20348, and 26200)",
+        "LocksOplocksTest.CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate": {
+          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (#1496; FILE_OPEN_REQUIRING_OPLOCK wait (FsRtlOplockBreakH); both split halves stay skip_crash pending individual build-26100 probing; passes on builds 14393, 17763, 20348, and 26200)",
+          "gap": "GAP-32",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
+        "LocksOplocksTest.CancelSynchronousIoAbortsRwhBreakWaitCreate": {
+          "reason": "dokan3.sys hangs the guest (300 s idle timeout) on Windows Server 2025 build 26100.1742 when CancelSynchronousIo aborts an oplock-break-wait Create IRP (#1496; RWH oplock-break wait (FsRtlCheckOplock); both split halves stay skip_crash pending individual build-26100 probing; passes on builds 14393, 17763, 20348, and 26200)",
           "gap": "GAP-32",
           "os_min_build": 26100,
           "os_max_build": 26100,
@@ -578,6 +585,10 @@
         },
         "LocksOplocksTest.SharedLocksBlockWritesOnAllHandles": {
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
+          "gap": "GAP-07"
+        },
+        "LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite": {
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock",
           "gap": "GAP-07"
         },
         "NamingPathsTest.EmbeddedNulInNtFilenameRejected": {

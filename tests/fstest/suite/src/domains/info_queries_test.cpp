@@ -210,11 +210,19 @@ TEST_F(InfoQueriesTest, GetVolumeInformationBasicFields) {
   EXPECT_EQ(attr->file_system_attributes, flags);
 }
 
-// Spec: [MS-FSCC] 2.5.1 / Win32 GetVolumeInformationByHandleW — full-NTFS
-// volumes advertise named streams, persistent ACLs, sparse, reparse points,
-// hard links, EAs, case preservation, and Unicode on disk.
-TEST_F(InfoQueriesTest, GetVolumeInformationNtfsFeatureFlags) {
-  REQUIRE_FULL_NTFS_FLAGS();
+// Spec: [MS-FSCC] 2.5.1 / Win32 GetVolumeInformationByHandleW -- core volume
+// flags advertise named streams, persistent ACLs, case preservation, and
+// Unicode on disk.
+TEST_F(InfoQueriesTest, GetVolumeInformationCoreFlags) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+  REQUIRE_FS_CAPABILITY(FsCapability::kCasePreservedNames);
+  if (Config().respect_fs_capabilities &&
+      (Caps().fs_flags & nt::kFileUnicodeOnDisk) == 0) {
+    RecordSkipCategory("fs_capability");
+    GTEST_SKIP() << "Target filesystem does not advertise capability: "
+                    "FILE_UNICODE_ON_DISK";
+  }
 
   auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
   ASSERT_WIN32_OK(dir_h);
@@ -227,6 +235,25 @@ TEST_F(InfoQueriesTest, GetVolumeInformationNtfsFeatureFlags) {
   EXPECT_NE(flags & nt::kFileNamedStreams, 0u) << "Missing FILE_NAMED_STREAMS";
   EXPECT_NE(flags & nt::kFilePersistentAcls, 0u)
       << "Missing FILE_PERSISTENT_ACLS";
+  EXPECT_NE(flags & nt::kFileCasePreservedNames, 0u)
+      << "Missing FILE_CASE_PRESERVED_NAMES";
+  EXPECT_NE(flags & nt::kFileUnicodeOnDisk, 0u)
+      << "Missing FILE_UNICODE_ON_DISK";
+}
+
+// Spec: [MS-FSCC] 2.5.1 / Win32 GetVolumeInformationByHandleW -- full-NTFS
+// volumes also advertise sparse files, reparse points, hard links, and EAs.
+TEST_F(InfoQueriesTest, GetVolumeInformationNtfsFeatureFlags) {
+  REQUIRE_FULL_NTFS_FLAGS();
+
+  auto dir_h = OpenDirectoryForQuery(TempDir().ExtendedPath());
+  ASSERT_WIN32_OK(dir_h);
+
+  DWORD max_comp = 0;
+  DWORD flags = 0;
+  ASSERT_WIN32_TRUE(::GetVolumeInformationByHandleW(
+      dir_h.value->get(), nullptr, 0, nullptr, &max_comp, &flags, nullptr, 0));
+
   EXPECT_NE(flags & nt::kFileSupportsSparseFiles, 0u)
       << "Missing FILE_SUPPORTS_SPARSE_FILES";
   EXPECT_NE(flags & nt::kFileSupportsReparsePoints, 0u)
@@ -235,10 +262,6 @@ TEST_F(InfoQueriesTest, GetVolumeInformationNtfsFeatureFlags) {
       << "Missing FILE_SUPPORTS_HARD_LINKS";
   EXPECT_NE(flags & nt::kFileSupportsExtendedAttributes, 0u)
       << "Missing FILE_SUPPORTS_EXTENDED_ATTRIBUTES";
-  EXPECT_NE(flags & nt::kFileCasePreservedNames, 0u)
-      << "Missing FILE_CASE_PRESERVED_NAMES";
-  EXPECT_NE(flags & nt::kFileUnicodeOnDisk, 0u)
-      << "Missing FILE_UNICODE_ON_DISK";
 }
 
 // Spec: GetDiskFreeSpaceExW and FileFsSizeInformation report consistent
@@ -368,47 +391,48 @@ TEST_F(InfoQueriesTest, FileAllocationSizeMatchesVolumeAllocationUnit) {
 }
 
 // Spec: GetFileInformationByHandle returns a non-zero FileIndex that is
-// distinct across files, identical across handles, and stable across rename.
+// distinct across files and identical across handles (rename stability is
+// tested separately in FileIndexStableAcrossRename).
 TEST_F(InfoQueriesTest, FileIndexStabilityAndUniqueness) {
   const std::wstring path_a = TestPath(L"idx_a.dat");
   const std::wstring path_b = TestPath(L"idx_b.dat");
-  const std::wstring path_a_renamed = TestPath(L"idx_a_renamed.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path_a, "alpha"));
   ASSERT_WIN32_OK(core::WriteFileContents(path_b, "beta"));
 
-  uint64_t id_a1 = 0;
-  {
-    auto ha1 = core::CreateWin32File(path_a, GENERIC_READ, core::kShareAll,
-                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    auto ha2 = core::CreateWin32File(path_a, GENERIC_READ, core::kShareAll,
-                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    auto hb = core::CreateWin32File(path_b, GENERIC_READ, core::kShareAll,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(ha1);
-    ASSERT_WIN32_OK(ha2);
-    ASSERT_WIN32_OK(hb);
+  auto ha1 = core::CreateWin32File(path_a, GENERIC_READ, core::kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  auto ha2 = core::CreateWin32File(path_a, GENERIC_READ, core::kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  auto hb = core::CreateWin32File(path_b, GENERIC_READ, core::kShareAll,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(ha1);
+  ASSERT_WIN32_OK(ha2);
+  ASSERT_WIN32_OK(hb);
 
-    auto r_a1 = core::GetFileIndex(ha1.value->get());
-    auto r_a2 = core::GetFileIndex(ha2.value->get());
-    auto r_b = core::GetFileIndex(hb.value->get());
-    ASSERT_WIN32_OK(r_a1);
-    ASSERT_WIN32_OK(r_a2);
-    ASSERT_WIN32_OK(r_b);
+  auto r_a1 = core::GetFileIndex(ha1.value->get());
+  auto r_a2 = core::GetFileIndex(ha2.value->get());
+  auto r_b = core::GetFileIndex(hb.value->get());
+  ASSERT_WIN32_OK(r_a1);
+  ASSERT_WIN32_OK(r_a2);
+  ASSERT_WIN32_OK(r_b);
 
-    id_a1 = *r_a1.value;
-    EXPECT_NE(id_a1, 0ULL);
-    EXPECT_EQ(*r_a2.value, id_a1);
-    EXPECT_NE(*r_b.value, id_a1);
-  }
+  EXPECT_NE(*r_a1.value, 0ULL);
+  EXPECT_EQ(*r_a2.value, *r_a1.value);
+  EXPECT_NE(*r_b.value, *r_a1.value);
+}
 
+// Spec: GetFileInformationByHandle returns the same FileIndex after rename.
+TEST_F(InfoQueriesTest, FileIndexStableAcrossRename) {
+  const std::wstring path_a = TestPath(L"idx_ren_a.dat");
+  const std::wstring path_a_renamed = TestPath(L"idx_ren_a_renamed.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path_a, "alpha"));
+
+  auto r_before = core::QueryPathFileIndex(path_a);
+  ASSERT_WIN32_OK(r_before);
   ASSERT_WIN32_TRUE(::MoveFileExW(path_a.c_str(), path_a_renamed.c_str(), 0));
-  auto ha_after =
-      core::CreateWin32File(path_a_renamed, GENERIC_READ, core::kShareAll,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  ASSERT_WIN32_OK(ha_after);
-  auto r_after = core::GetFileIndex(ha_after.value->get());
+  auto r_after = core::QueryPathFileIndex(path_a_renamed);
   ASSERT_WIN32_OK(r_after);
-  EXPECT_EQ(*r_after.value, id_a1);
+  EXPECT_EQ(*r_after.value, *r_before.value);
 }
 
 // Spec: [MS-FSCC] 2.4.7/47 — FileBasicInformation and FileStandardInformation
@@ -463,8 +487,11 @@ TEST_F(InfoQueriesTest, NtQueryFileBasicAndStandardInfo) {
   }
 }
 
-// Spec: [MS-FSCC] 2.4.2/27 — FileInternalInformation matches Win32 FileIndex,
-// and FileAllInformation overflows tiny buffers and fills all sub-structures.
+// Spec: [MS-FSCC] 2.4.2/27 -- FileInternalInformation matches Win32 FileIndex,
+// and FileAllInformation overflows tiny buffers and fills Basic, Standard,
+// Internal, EA, Position, and Name sub-structures (I/O-manager-prefilled
+// Access, Mode, and Alignment are verified separately in
+// NtQueryFileAllInfoAccessModeAlignment).
 TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
   const std::wstring file_path = TestPath(L"all_info.dat");
   const std::string payload(77, 'Q');
@@ -473,6 +500,13 @@ TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
   auto fh = core::CreateWin32File(file_path, GENERIC_READ, core::kShareAll,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(fh);
+
+  // Advance file position to a non-zero offset before querying.
+  char prefix_buf[5]{};
+  DWORD prefix_read = 0;
+  ASSERT_WIN32_TRUE(
+      ::ReadFile(fh.value->get(), prefix_buf, 5, &prefix_read, nullptr));
+  ASSERT_EQ(prefix_read, 5u);
 
   auto win32_idx = core::GetFileIndex(fh.value->get());
   ASSERT_WIN32_OK(win32_idx);
@@ -484,21 +518,19 @@ TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
 
   auto basic = core::QueryBasicInfo(fh.value->get());
   ASSERT_NT_SUCCESS(basic.status);
+  auto std_info = core::QueryStandardInfo(fh.value->get());
+  ASSERT_NT_SUCCESS(std_info.status);
 
   const auto &ntdll = core::Ntdll();
   ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
 
-  // Undersized buffer triggers STATUS_BUFFER_OVERFLOW when name does not fit
-  // and populates FileNameLength > 0.
-  {
-    nt::FileAllInfo tiny{};
-    nt::IoStatusBlock iosb{};
-    const NTSTATUS st = ntdll.NtQueryInformationFile(
-        fh.value->get(), &iosb, &tiny, sizeof(tiny),
-        nt::FileInfoClass::FileAllInformation);
-    EXPECT_NT_STATUS(st, STATUS_BUFFER_OVERFLOW);
-    EXPECT_GT(tiny.name_information.file_name_length, 0u);
-  }
+  // Undersized buffer triggers STATUS_BUFFER_OVERFLOW when name does not fit.
+  nt::FileAllInfo tiny{};
+  nt::IoStatusBlock tiny_iosb{};
+  const NTSTATUS tiny_st = ntdll.NtQueryInformationFile(
+      fh.value->get(), &tiny_iosb, &tiny, sizeof(tiny),
+      nt::FileInfoClass::FileAllInformation);
+  EXPECT_NT_STATUS(tiny_st, STATUS_BUFFER_OVERFLOW);
 
   // Full query with adequate buffer.
   std::vector<uint8_t> buf(4096, 0);
@@ -509,28 +541,46 @@ TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
   ASSERT_NT_SUCCESS(st);
 
   const auto *all = reinterpret_cast<const nt::FileAllInfo *>(buf.data());
+  EXPECT_EQ(all->basic_information.creation_time.QuadPart,
+            basic.value->creation_time.QuadPart);
+  EXPECT_EQ(all->basic_information.last_access_time.QuadPart,
+            basic.value->last_access_time.QuadPart);
+  EXPECT_EQ(all->basic_information.last_write_time.QuadPart,
+            basic.value->last_write_time.QuadPart);
+  EXPECT_EQ(all->basic_information.change_time.QuadPart,
+            basic.value->change_time.QuadPart);
   EXPECT_EQ(MaskPolicyAttributes(all->basic_information.file_attributes),
             MaskPolicyAttributes(basic.value->file_attributes));
   EXPECT_EQ(all->standard_information.end_of_file.QuadPart,
             static_cast<LONGLONG>(payload.size()));
-  EXPECT_GE(all->standard_information.allocation_size.QuadPart,
-            static_cast<LONGLONG>(payload.size()));
+  EXPECT_EQ(all->standard_information.allocation_size.QuadPart,
+            std_info.value->allocation_size.QuadPart);
   EXPECT_EQ(all->standard_information.number_of_links, 1u);
   EXPECT_EQ(all->standard_information.delete_pending, FALSE);
   EXPECT_EQ(all->standard_information.directory, FALSE);
   EXPECT_EQ(all->internal_information.index_number.QuadPart,
             internal.value->index_number.QuadPart);
   EXPECT_EQ(all->ea_information.ea_size, 0u);
-  EXPECT_NE(all->access_information.access_flags & FILE_READ_DATA, 0u);
-  EXPECT_EQ(all->position_information.current_byte_offset.QuadPart, 0LL);
-  EXPECT_NE(all->mode_information.mode & nt::kFileSynchronousIoNonalert, 0u);
-  const ULONG align = all->alignment_information.alignment_requirement;
-  EXPECT_EQ(align & (align + 1u), 0u);
+  EXPECT_EQ(all->position_information.current_byte_offset.QuadPart, 5LL);
 
   const size_t name_offset = offsetof(nt::FileAllInfo, name_information) +
                              offsetof(nt::FileNameInfo, file_name);
   ASSERT_GT(all->name_information.file_name_length, 0u);
+  EXPECT_EQ(all->name_information.file_name_length % sizeof(wchar_t), 0u);
   ASSERT_LE(name_offset + all->name_information.file_name_length, buf.size());
+  EXPECT_EQ(iosb.information,
+            name_offset + all->name_information.file_name_length);
+
+  EXPECT_EQ(tiny_iosb.information, sizeof(tiny));
+  EXPECT_EQ(tiny.name_information.file_name_length,
+            all->name_information.file_name_length);
+  EXPECT_EQ(tiny.standard_information.end_of_file.QuadPart,
+            static_cast<LONGLONG>(payload.size()));
+  EXPECT_EQ(tiny.internal_information.index_number.QuadPart,
+            internal.value->index_number.QuadPart);
+  EXPECT_EQ(tiny.name_information.file_name[0],
+            all->name_information.file_name[0]);
+
   const std::wstring name(all->name_information.file_name,
                           all->name_information.file_name_length /
                               sizeof(wchar_t));
@@ -541,9 +591,76 @@ TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
       << "' does not end with '" << core::WideToUtf8(expected_suffix) << "'";
 }
 
-// Spec: [MS-FSCC] 2.4.32/35 — FileNameInformation reflects the opened path and
-// FileNormalizedNameInformation returns canonical casing and long names.
-TEST_F(InfoQueriesTest, NtQueryFileNameAndNormalizedNameInfo) {
+// Spec: [MS-FSCC] 2.4.1/2/3/31 -- FileAllInformation preserves the
+// I/O-manager-prefilled AccessInformation, ModeInformation, and
+// AlignmentInformation sub-structures matching standalone queries.
+TEST_F(InfoQueriesTest, NtQueryFileAllInfoAccessModeAlignment) {
+  const std::wstring file_path = TestPath(L"all_info_iomgr.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(file_path, "iomgr-fields"));
+
+  auto fh = core::CreateWin32File(file_path, GENERIC_READ, core::kShareAll,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(fh);
+
+  auto access = core::QueryFixedFileInfo<nt::FileAccessInfo>(
+      fh.value->get(), nt::FileInfoClass::FileAccessInformation);
+  auto mode = core::QueryFixedFileInfo<nt::FileModeInfo>(
+      fh.value->get(), nt::FileInfoClass::FileModeInformation);
+  auto align = core::QueryFixedFileInfo<nt::FileAlignmentInfo>(
+      fh.value->get(), nt::FileInfoClass::FileAlignmentInformation);
+  ASSERT_NT_SUCCESS(access.status);
+  ASSERT_NT_SUCCESS(mode.status);
+  ASSERT_NT_SUCCESS(align.status);
+
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+  std::vector<uint8_t> buf(4096, 0);
+  nt::IoStatusBlock iosb{};
+  ASSERT_NT_SUCCESS(ntdll.NtQueryInformationFile(
+      fh.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
+      nt::FileInfoClass::FileAllInformation));
+
+  const auto *all = reinterpret_cast<const nt::FileAllInfo *>(buf.data());
+  EXPECT_EQ(all->access_information.access_flags, access.value->access_flags);
+  EXPECT_NE(all->access_information.access_flags & FILE_READ_DATA, 0u);
+  EXPECT_EQ(all->mode_information.mode, mode.value->mode);
+  EXPECT_NE(all->mode_information.mode & nt::kFileSynchronousIoNonalert, 0u);
+  EXPECT_EQ(all->alignment_information.alignment_requirement,
+            align.value->alignment_requirement);
+}
+
+// Spec: [MS-FSCC] 2.4.32 -- FileNameInformation reflects the opened path.
+TEST_F(InfoQueriesTest, NtQueryFileNameInfo) {
+  const std::wstring sub = TestPath(L"SubDirName");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  const std::wstring canonical_file = core::JoinPath(sub, L"MixedFile.txt");
+  ASSERT_WIN32_OK(core::WriteFileContents(canonical_file, "name-query"));
+
+  const std::wstring open_lower = TestPath(L"subdirname\\mixedfile.txt");
+  auto fh = core::CreateWin32File(
+      open_lower, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(fh);
+
+  const std::wstring expected_suffix =
+      L"\\" + TempDir().Basename() + L"\\SubDirName\\MixedFile.txt";
+  auto name_res =
+      core::QueryFileNameInfo(fh.value->get(), /*normalized=*/false);
+  ASSERT_NT_SUCCESS(name_res.status);
+  EXPECT_TRUE(core::EndsWithIgnoreCase(*name_res.value, expected_suffix))
+      << "FileNameInformation '" << core::WideToUtf8(*name_res.value)
+      << "' does not end with '" << core::WideToUtf8(expected_suffix) << "'";
+}
+
+// Spec: [MS-FSCC] 2.4.35 -- FileNormalizedNameInformation returns canonical
+// casing and long names.
+TEST_F(InfoQueriesTest, NtQueryFileNormalizedNameInfo) {
+  if (!IsLocalVolume() && Os().build < core::kBuildWin10_1809) {
+    RecordSkipCategory("os_build");
+    GTEST_SKIP() << "FileNormalizedNameInformation over SMB/UNC requires build "
+                    "17763+";
+  }
+
   const std::wstring sub = TestPath(L"SubDir");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
   const std::wstring canonical_file = core::JoinPath(sub, L"MixedFile.txt");
@@ -555,53 +672,36 @@ TEST_F(InfoQueriesTest, NtQueryFileNameAndNormalizedNameInfo) {
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(fh);
 
-  const std::wstring expected_suffix =
-      L"\\" + TempDir().Basename() + L"\\SubDir\\MixedFile.txt";
+  auto norm_res = core::QueryFileNameInfo(fh.value->get(), /*normalized=*/true);
+  ASSERT_NT_SUCCESS(norm_res.status);
+  EXPECT_TRUE(core::EndsWithExact(*norm_res.value, L"\\SubDir\\MixedFile.txt"))
+      << "FileNormalizedNameInformation '" << core::WideToUtf8(*norm_res.value)
+      << "' does not end with canonical '\\SubDir\\MixedFile.txt'";
 
-  auto name_res =
-      core::QueryFileNameInfo(fh.value->get(), /*normalized=*/false);
-  ASSERT_NT_SUCCESS(name_res.status);
-  EXPECT_TRUE(core::EndsWithIgnoreCase(*name_res.value, expected_suffix))
-      << "FileNameInformation '" << core::WideToUtf8(*name_res.value)
-      << "' does not end with '" << core::WideToUtf8(expected_suffix) << "'";
+  if (ShortNamesEnabled()) {
+    const std::wstring long_name = L"Normalized Long Filename Test.txt";
+    const std::wstring long_path = core::JoinPath(sub, long_name);
+    ASSERT_WIN32_OK(core::WriteFileContents(long_path, "short-norm"));
 
-  // FileNormalizedNameInformation (class 48) is supported on local NTFS on all
-  // builds and over SMB/UNC starting in Windows 10 1809 / Server 2019 (17763).
-  if (IsLocalVolume() || Os().build >= core::kBuildWin10_1809) {
-    auto norm_res =
-        core::QueryFileNameInfo(fh.value->get(), /*normalized=*/true);
-    ASSERT_NT_SUCCESS(norm_res.status);
+    WIN32_FIND_DATAW fd{};
+    core::UniqueFindHandle find(::FindFirstFileW(long_path.c_str(), &fd));
+    ASSERT_TRUE(find);
+    ASSERT_NE(fd.cAlternateFileName[0], L'\0')
+        << "ShortNamesEnabled() is true, expected non-empty 8.3 short name "
+           "for '"
+        << core::WideToUtf8(long_name) << "'";
+    auto sh = core::CreateWin32File(core::JoinPath(sub, fd.cAlternateFileName),
+                                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(sh);
+    auto long_norm =
+        core::QueryFileNameInfo(sh.value->get(), /*normalized=*/true);
+    ASSERT_NT_SUCCESS(long_norm.status);
     EXPECT_TRUE(
-        core::EndsWithExact(*norm_res.value, L"\\SubDir\\MixedFile.txt"))
-        << "FileNormalizedNameInformation '"
-        << core::WideToUtf8(*norm_res.value)
-        << "' does not end with canonical '\\SubDir\\MixedFile.txt'";
-
-    if (ShortNamesEnabled()) {
-      const std::wstring long_name = L"Normalized Long Filename Test.txt";
-      const std::wstring long_path = core::JoinPath(sub, long_name);
-      ASSERT_WIN32_OK(core::WriteFileContents(long_path, "short-norm"));
-
-      WIN32_FIND_DATAW fd{};
-      core::UniqueFindHandle find(::FindFirstFileW(long_path.c_str(), &fd));
-      ASSERT_TRUE(find);
-      ASSERT_NE(fd.cAlternateFileName[0], L'\0')
-          << "ShortNamesEnabled() is true, expected non-empty 8.3 short name "
-             "for '"
-          << core::WideToUtf8(long_name) << "'";
-      auto sh = core::CreateWin32File(
-          core::JoinPath(sub, fd.cAlternateFileName),
-          FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll, OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL);
-      ASSERT_WIN32_OK(sh);
-      auto long_norm =
-          core::QueryFileNameInfo(sh.value->get(), /*normalized=*/true);
-      ASSERT_NT_SUCCESS(long_norm.status);
-      EXPECT_TRUE(
-          core::EndsWithExact(*long_norm.value, L"\\SubDir\\" + long_name))
-          << "Normalized name via 8.3 handle was '"
-          << core::WideToUtf8(*long_norm.value) << "'";
-    }
+        core::EndsWithExact(*long_norm.value, L"\\SubDir\\" + long_name))
+        << "Normalized name via 8.3 handle was '"
+        << core::WideToUtf8(*long_norm.value) << "'";
   }
 }
 
@@ -676,11 +776,13 @@ TEST_F(InfoQueriesTest, NtQueryFileStandardLinkInfoDeletePending) {
   EXPECT_EQ(cleared.value->delete_pending, FALSE);
 }
 
-// Spec: GetFinalPathNameByHandleW (VOLUME_NAME_DOS and VOLUME_NAME_NONE)
-// returns normalized paths tracking case renames and cross-directory moves.
+// Spec: GetFinalPathNameByHandleW (VOLUME_NAME_DOS) returns normalized DOS
+// paths tracking case renames and cross-directory moves (VOLUME_NAME_NONE is
+// tested separately in GetFinalPathNameByHandleWVolumeNameNone).
 TEST_F(InfoQueriesTest, GetFinalPathNameByHandleWFormats) {
   const std::wstring dir_a = TestPath(L"dir_a");
   const std::wstring dir_b = TestPath(L"dir_b");
+  const std::wstring base = TempDir().Basename();
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
 
@@ -689,44 +791,69 @@ TEST_F(InfoQueriesTest, GetFinalPathNameByHandleWFormats) {
   const std::wstring moved = core::JoinPath(dir_b, L"Moved.TXT");
   ASSERT_WIN32_OK(core::WriteFileContents(orig, "final-path-data"));
 
-  auto check_final = [&](std::wstring_view path,
-                         std::wstring_view expected_rel_suffix) {
+  auto check_dos = [&](std::wstring_view path,
+                       std::wstring_view expected_suffix) {
     auto fh = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(fh);
-
-    auto dos = core::QueryFinalPath(fh.value->get(),
+    auto res = core::QueryFinalPath(fh.value->get(),
                                     VOLUME_NAME_DOS | FILE_NAME_NORMALIZED);
-    ASSERT_WIN32_OK(dos);
-    EXPECT_EQ(dos.value->rfind(L"\\\\?\\", 0), size_t{0})
-        << "VOLUME_NAME_DOS path: " << core::WideToUtf8(*dos.value);
-    EXPECT_TRUE(core::EndsWithExact(*dos.value, expected_rel_suffix))
-        << "VOLUME_NAME_DOS '" << core::WideToUtf8(*dos.value)
-        << "' expected suffix '" << core::WideToUtf8(expected_rel_suffix)
-        << "'";
-
-    auto none = core::QueryFinalPath(fh.value->get(),
-                                     VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
-    ASSERT_WIN32_OK(none);
-    ASSERT_FALSE(none.value->empty());
-    EXPECT_EQ((*none.value)[0], L'\\');
-    EXPECT_NE(none.value->rfind(L"\\\\?\\", 0), size_t{0});
-    EXPECT_TRUE(core::EndsWithExact(*none.value, expected_rel_suffix))
-        << "VOLUME_NAME_NONE '" << core::WideToUtf8(*none.value)
-        << "' expected suffix '" << core::WideToUtf8(expected_rel_suffix)
-        << "'";
+    ASSERT_WIN32_OK(res);
+    EXPECT_EQ(res.value->rfind(L"\\\\?\\", 0), size_t{0})
+        << "VOLUME_NAME_DOS path: " << core::WideToUtf8(*res.value);
+    EXPECT_TRUE(core::EndsWithExact(*res.value, expected_suffix))
+        << "VOLUME_NAME_DOS '" << core::WideToUtf8(*res.value)
+        << "' expected suffix '" << core::WideToUtf8(expected_suffix) << "'";
   };
 
-  check_final(orig, L"\\" + TempDir().Basename() + L"\\dir_a\\orig.txt");
-  ASSERT_FALSE(HasFatalFailure());
-
+  ASSERT_NO_FATAL_FAILURE(check_dos(orig, L"\\" + base + L"\\dir_a\\orig.txt"));
   ASSERT_WIN32_TRUE(::MoveFileExW(orig.c_str(), case_renamed.c_str(), 0));
-  check_final(case_renamed,
-              L"\\" + TempDir().Basename() + L"\\dir_a\\Orig.TXT");
-  ASSERT_FALSE(HasFatalFailure());
-
+  ASSERT_NO_FATAL_FAILURE(
+      check_dos(case_renamed, L"\\" + base + L"\\dir_a\\Orig.TXT"));
   ASSERT_WIN32_TRUE(::MoveFileExW(case_renamed.c_str(), moved.c_str(), 0));
-  check_final(moved, L"\\" + TempDir().Basename() + L"\\dir_b\\Moved.TXT");
+  ASSERT_NO_FATAL_FAILURE(
+      check_dos(moved, L"\\" + base + L"\\dir_b\\Moved.TXT"));
+}
+
+// Spec: GetFinalPathNameByHandleW (VOLUME_NAME_NONE) returns volume-relative
+// normalized paths tracking case renames and cross-directory moves without
+// requiring Mount Manager registration.
+TEST_F(InfoQueriesTest, GetFinalPathNameByHandleWVolumeNameNone) {
+  const std::wstring dir_a = TestPath(L"dir_none_a");
+  const std::wstring dir_b = TestPath(L"dir_none_b");
+  const std::wstring base = TempDir().Basename();
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
+
+  const std::wstring orig = core::JoinPath(dir_a, L"orig.txt");
+  const std::wstring case_renamed = core::JoinPath(dir_a, L"Orig.TXT");
+  const std::wstring moved = core::JoinPath(dir_b, L"Moved.TXT");
+  ASSERT_WIN32_OK(core::WriteFileContents(orig, "final-path-data"));
+
+  auto check_none = [&](std::wstring_view path,
+                        std::wstring_view expected_suffix) {
+    auto fh = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(fh);
+    auto res = core::QueryFinalPath(fh.value->get(),
+                                    VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+    ASSERT_WIN32_OK(res);
+    ASSERT_FALSE(res.value->empty());
+    EXPECT_EQ((*res.value)[0], L'\\');
+    EXPECT_NE(res.value->rfind(L"\\\\?\\", 0), size_t{0});
+    EXPECT_TRUE(core::EndsWithExact(*res.value, expected_suffix))
+        << "VOLUME_NAME_NONE '" << core::WideToUtf8(*res.value)
+        << "' expected suffix '" << core::WideToUtf8(expected_suffix) << "'";
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+      check_none(orig, L"\\" + base + L"\\dir_none_a\\orig.txt"));
+  ASSERT_WIN32_TRUE(::MoveFileExW(orig.c_str(), case_renamed.c_str(), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      check_none(case_renamed, L"\\" + base + L"\\dir_none_a\\Orig.TXT"));
+  ASSERT_WIN32_TRUE(::MoveFileExW(case_renamed.c_str(), moved.c_str(), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      check_none(moved, L"\\" + base + L"\\dir_none_b\\Moved.TXT"));
 }
 
 // Spec: OpenFileById (64-bit FileIdType) and NtCreateFile(FILE_OPEN_BY_FILE_ID)
@@ -806,12 +933,12 @@ TEST_F(InfoQueriesTest, OpenFileByIdAndNtOpenByFileId) {
   }
 }
 
-// Spec: [MS-FSCC] 2.4.26 — FileIdInformation returns a non-zero 128-bit FileId
-// and volume serial that are unique per file and stable across rename.
+// Spec: [MS-FSCC] 2.4.26 -- FileIdInformation returns a non-zero 128-bit FileId
+// and volume serial that are unique per file and consistent across handles
+// (rename stability is tested separately in FileId128BitStableAcrossRename).
 TEST_F(InfoQueriesTest, FileId128BitInformation) {
   const std::wstring path_a = TestPath(L"id128_a.dat");
   const std::wstring path_b = TestPath(L"id128_b.dat");
-  const std::wstring path_a_renamed = TestPath(L"id128_a_renamed.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path_a, "128a"));
   ASSERT_WIN32_OK(core::WriteFileContents(path_b, "128b"));
 
@@ -822,36 +949,53 @@ TEST_F(InfoQueriesTest, FileId128BitInformation) {
     return info ? *info.value : nt::FileIdInfo{};
   };
 
-  nt::FileIdInfo id_a1{};
+  auto ha1 = core::CreateWin32File(path_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL);
+  auto ha2 = core::CreateWin32File(path_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL);
+  auto hb = core::CreateWin32File(path_b, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  core::kShareAll, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(ha1);
+  ASSERT_WIN32_OK(ha2);
+  ASSERT_WIN32_OK(hb);
+
+  const nt::FileIdInfo id_a1 = query_id128(ha1.value->get());
+  const nt::FileIdInfo id_a2 = query_id128(ha2.value->get());
+  const nt::FileIdInfo id_b = query_id128(hb.value->get());
+
+  EXPECT_NE(id_a1.volume_serial_number, 0ULL);
+  EXPECT_EQ(id_a2.volume_serial_number, id_a1.volume_serial_number);
+  EXPECT_EQ(id_b.volume_serial_number, id_a1.volume_serial_number);
+  EXPECT_FALSE(helpers::AllBytesEqual(id_a1.file_id.identifier,
+                                      sizeof(id_a1.file_id.identifier), 0));
+  EXPECT_EQ(std::memcmp(id_a1.file_id.identifier, id_a2.file_id.identifier,
+                        sizeof(nt::FileId128)),
+            0);
+  EXPECT_NE(std::memcmp(id_a1.file_id.identifier, id_b.file_id.identifier,
+                        sizeof(nt::FileId128)),
+            0);
+}
+
+// Spec: [MS-FSCC] 2.4.26 -- FileIdInformation volume serial and 128-bit FileId
+// stay unchanged across rename.
+TEST_F(InfoQueriesTest, FileId128BitStableAcrossRename) {
+  const std::wstring path_a = TestPath(L"id128_ren_a.dat");
+  const std::wstring path_a_renamed = TestPath(L"id128_ren_a_renamed.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path_a, "128a"));
+
+  nt::FileIdInfo id_before{};
   {
-    auto ha1 = core::CreateWin32File(path_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                     core::kShareAll, OPEN_EXISTING,
-                                     FILE_ATTRIBUTE_NORMAL);
-    auto ha2 = core::CreateWin32File(path_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                     core::kShareAll, OPEN_EXISTING,
-                                     FILE_ATTRIBUTE_NORMAL);
-    auto hb = core::CreateWin32File(path_b, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    auto ha = core::CreateWin32File(path_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                     core::kShareAll, OPEN_EXISTING,
                                     FILE_ATTRIBUTE_NORMAL);
-    ASSERT_TRUE(ha1);
-    ASSERT_WIN32_OK(ha2);
-    ASSERT_WIN32_OK(hb);
-
-    id_a1 = query_id128(ha1.value->get());
-    const nt::FileIdInfo id_a2 = query_id128(ha2.value->get());
-    const nt::FileIdInfo id_b = query_id128(hb.value->get());
-
-    EXPECT_NE(id_a1.volume_serial_number, 0ULL);
-    EXPECT_EQ(id_a2.volume_serial_number, id_a1.volume_serial_number);
-    EXPECT_EQ(id_b.volume_serial_number, id_a1.volume_serial_number);
-    EXPECT_FALSE(helpers::AllBytesEqual(id_a1.file_id.identifier,
-                                        sizeof(id_a1.file_id.identifier), 0));
-    EXPECT_EQ(std::memcmp(id_a1.file_id.identifier, id_a2.file_id.identifier,
-                          sizeof(nt::FileId128)),
-              0);
-    EXPECT_NE(std::memcmp(id_a1.file_id.identifier, id_b.file_id.identifier,
-                          sizeof(nt::FileId128)),
-              0);
+    ASSERT_WIN32_OK(ha);
+    auto info = core::QueryFixedFileInfo<nt::FileIdInfo>(
+        ha.value->get(), nt::FileInfoClass::FileIdInformation);
+    ASSERT_NT_SUCCESS(info.status);
+    id_before = *info.value;
   }
 
   ASSERT_WIN32_TRUE(::MoveFileExW(path_a.c_str(), path_a_renamed.c_str(), 0));
@@ -859,10 +1003,13 @@ TEST_F(InfoQueriesTest, FileId128BitInformation) {
       path_a_renamed, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(ha_after);
-  const nt::FileIdInfo id_after = query_id128(ha_after.value->get());
-  EXPECT_EQ(id_after.volume_serial_number, id_a1.volume_serial_number);
-  EXPECT_EQ(std::memcmp(id_after.file_id.identifier, id_a1.file_id.identifier,
-                        sizeof(nt::FileId128)),
+  auto info_after = core::QueryFixedFileInfo<nt::FileIdInfo>(
+      ha_after.value->get(), nt::FileInfoClass::FileIdInformation);
+  ASSERT_NT_SUCCESS(info_after.status);
+  EXPECT_EQ(info_after.value->volume_serial_number,
+            id_before.volume_serial_number);
+  EXPECT_EQ(std::memcmp(info_after.value->file_id.identifier,
+                        id_before.file_id.identifier, sizeof(nt::FileId128)),
             0);
 }
 
@@ -1663,11 +1810,11 @@ TEST_F(InfoQueriesTest, ReadFileUsnDataMatchesFileIdParentAndName) {
 }
 
 // Spec: [MS-FSCC] 2.5.5 / NtSetVolumeInformationFile (FileFsLabelInformation)
-// accepts empty, MAXIMUM_VOLUME_LABEL_LENGTH (32 WCHAR), and embedded-NUL
-// counted UTF-16LE labels, while rejecting truncated headers
-// (STATUS_INFO_LENGTH_MISMATCH), lengths exceeding the input buffer
-// (STATUS_INVALID_PARAMETER), and odd byte lengths or overlong labels
-// (STATUS_INVALID_VOLUME_LABEL).
+// accepts empty and MAXIMUM_VOLUME_LABEL_LENGTH (32 WCHAR) labels, while
+// rejecting truncated headers (STATUS_INFO_LENGTH_MISMATCH), lengths exceeding
+// the input buffer (STATUS_INVALID_PARAMETER), and overlong labels
+// (STATUS_INVALID_VOLUME_LABEL). Odd byte lengths and embedded NULs are tested
+// separately in FileFsLabelInfoOddLengthAndEmbeddedNul.
 TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
   REQUIRE_VOLUME_ROOT();
   REQUIRE_LOCAL_VOLUME();
@@ -1705,14 +1852,8 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
   EXPECT_NT_STATUS(SetVolumeLabelString(root_h.value->get(), overlong_label),
                    STATUS_INVALID_VOLUME_LABEL);
 
-  // Non-WCHAR-aligned (odd) byte length inside a sufficiently sized buffer.
-  const wchar_t sample[] = L"ABCD";
-  EXPECT_NT_STATUS(SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/3,
-                                     sample, sizeof(sample),
-                                     /*total_input_length=*/16),
-                   STATUS_INVALID_VOLUME_LABEL);
-
   // Declared VolumeLabelLength extending past the end of the input buffer.
+  const wchar_t sample[] = L"ABCD";
   EXPECT_NT_STATUS(
       SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/16, sample, 4,
                         /*total_input_length=*/8),
@@ -1727,6 +1868,32 @@ TEST_F(InfoQueriesTest, FileFsLabelInfoValidationAndRoundTrip) {
         STATUS_INFO_LENGTH_MISMATCH)
         << "truncated_len=" << truncated_len;
   }
+}
+
+// Spec: [MS-FSCC] 2.5.5 / NtSetVolumeInformationFile (FileFsLabelInformation)
+// rejects odd byte lengths with STATUS_INVALID_VOLUME_LABEL and accepts
+// embedded NUL code units as counted UTF-16LE labels.
+TEST_F(InfoQueriesTest, FileFsLabelInfoOddLengthAndEmbeddedNul) {
+  REQUIRE_VOLUME_ROOT();
+  REQUIRE_LOCAL_VOLUME();
+  REQUIRE_ADMIN();
+  const auto &ntdll = core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  auto root_h = OpenVolumeForLabelWrite(Root());
+  ASSERT_WIN32_OK(root_h);
+
+  auto original = QueryVolumeLabelString(root_h.value->get());
+  ASSERT_NT_SUCCESS(original.status);
+  ScopedVolumeLabelRestore restore(root_h.value->get(), *original.value);
+
+  // Non-WCHAR-aligned (odd) byte length inside a sufficiently sized buffer.
+  const wchar_t sample[] = L"ABCD";
+  EXPECT_NT_STATUS(SetVolumeLabelRaw(root_h.value->get(), /*declared_length=*/3,
+                                     sample, sizeof(sample),
+                                     /*total_input_length=*/16),
+                   STATUS_INVALID_VOLUME_LABEL);
 
   // Embedded NUL code unit within the counted VolumeLabelLength: NTFS stores
   // the volume label as a counted UTF-16LE attribute and round-trips it intact.

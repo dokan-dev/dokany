@@ -1507,8 +1507,40 @@ TEST_F(SecurityAclTest, GranularAttributeAndEaAccessRightsEnforcement) {
   dacl_guard.DisarmAndClose();
 }
 
-// Spec: [MS-FSA] 2.1.5.15.12 & Win32 MoveFileExW / FileRenameInformation —
-// intra-volume rename preserves both inherited and explicit DACLs without
+namespace {
+
+constexpr SECURITY_INFORMATION kOwnerGroupDaclInfo =
+    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+    DACL_SECURITY_INFORMATION;
+
+void CaptureInheritedDirASd(std::wstring_view path, PSID au_sid, PSID bu_sid,
+                            std::wstring *sddl_out) {
+  auto sd_buf = QueryRawFileSecurity(path, DACL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(sd_buf);
+  EXPECT_GE(FindMatchingAceIndex(sd_buf.value->data(), ACCESS_ALLOWED_ACE_TYPE,
+                                 INHERITED_ACE, 0, FILE_READ_EA, au_sid),
+            0);
+  EXPECT_FALSE(HasAceForSid(sd_buf.value->data(), bu_sid));
+  auto sddl = core::GetFileSddl(path, kOwnerGroupDaclInfo);
+  ASSERT_WIN32_OK(sddl);
+  *sddl_out = std::move(*sddl.value);
+}
+
+void ExpectPreservedSd(std::wstring_view path, const std::wstring &before_sddl,
+                       PSID bu_sid) {
+  auto after_sddl = core::GetFileSddl(path, kOwnerGroupDaclInfo);
+  ASSERT_WIN32_OK(after_sddl);
+  EXPECT_EQ(*after_sddl.value, before_sddl);
+  auto sd_buf = QueryRawFileSecurity(path, DACL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(sd_buf);
+  EXPECT_FALSE(HasAceForSid(sd_buf.value->data(), bu_sid));
+}
+
+}  // namespace
+
+// Spec: [MS-FSA] 2.1.5.15.12 & Win32 MoveFileExW -- intra-volume rename via
+// MoveFileExW preserves the full OWNER/GROUP/DACL security descriptor for files
+// (inherited and explicit protected DACLs) and directories without
 // re-inheriting the destination directory's DACL.
 TEST_F(SecurityAclTest, SecurityDescriptorPreservedAcrossIntraVolumeRename) {
   REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
@@ -1536,46 +1568,27 @@ TEST_F(SecurityAclTest, SecurityDescriptorPreservedAcrossIntraVolumeRename) {
   ASSERT_WIN32_OK(SetProtectedInheritableDacl(
       dir_b, L"D:P(A;OICI;0x00000010;;;BU)(A;OICI;FA;;;WD)"));
 
-  auto check_preserved_dir_a_dacl = [&](std::wstring_view target_path) {
-    auto sd_buf = QueryRawFileSecurity(target_path, DACL_SECURITY_INFORMATION);
-    ASSERT_WIN32_OK(sd_buf);
-    EXPECT_GE(FindMatchingAceIndex(sd_buf.value->data(),
-                                   ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE, 0,
-                                   FILE_READ_EA, au_sid.value->get()),
-              0);
-    EXPECT_EQ(FindMatchingAceIndex(sd_buf.value->data(),
-                                   ACCESS_ALLOWED_ACE_TYPE, 0, 0, FILE_WRITE_EA,
-                                   bu_sid.value->get()),
-              -1);
-  };
-
-  // 1. Win32 MoveFileExW across directories preserves original dir_a DACL.
+  // 1. Win32 MoveFileExW of a file preserves full OWNER/GROUP/DACL SDDL.
   const std::wstring win32_src = dir_a + L"\\moved_win32.dat";
   const std::wstring win32_dst = dir_b + L"\\moved_win32.dat";
   ASSERT_WIN32_OK(core::WriteFileContents(win32_src, "move-win32-sd"));
-  ASSERT_NO_FATAL_FAILURE(check_preserved_dir_a_dacl(win32_src));
+  std::wstring win32_before;
+  ASSERT_NO_FATAL_FAILURE(CaptureInheritedDirASd(
+      win32_src, au_sid.value->get(), bu_sid.value->get(), &win32_before));
   ASSERT_WIN32_TRUE(::MoveFileExW(win32_src.c_str(), win32_dst.c_str(), 0));
-  ASSERT_NO_FATAL_FAILURE(check_preserved_dir_a_dacl(win32_dst));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectPreservedSd(win32_dst, win32_before, bu_sid.value->get()));
 
-  // 2. NT FileRenameInformation relative to dir_b preserves original dir_a DACL.
-  const std::wstring nt_src = dir_a + L"\\moved_nt.dat";
-  const std::wstring nt_dst = dir_b + L"\\moved_nt.dat";
-  ASSERT_WIN32_OK(core::WriteFileContents(nt_src, "move-nt-sd"));
-  {
-    auto dir_b_h = core::CreateWin32File(
-        dir_b, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-    ASSERT_WIN32_OK(dir_b_h);
-    auto file_h =
-        core::CreateWin32File(nt_src, DELETE | SYNCHRONIZE, core::kShareAll,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(file_h);
-    auto ren = core::SetRenameInfo(file_h.value->get(), L"moved_nt.dat",
-                                   dir_b_h.value->get(),
-                                   /*replace_if_exists=*/false);
-    ASSERT_NT_SUCCESS(ren.status);
-  }
-  ASSERT_NO_FATAL_FAILURE(check_preserved_dir_a_dacl(nt_dst));
+  // 2. Win32 MoveFileExW of a directory preserves full OWNER/GROUP/DACL SDDL.
+  const std::wstring sub_src = dir_a + L"\\moved_win32_sub";
+  const std::wstring sub_dst = dir_b + L"\\moved_win32_sub";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_src.c_str(), nullptr));
+  std::wstring sub_before;
+  ASSERT_NO_FATAL_FAILURE(CaptureInheritedDirASd(
+      sub_src, au_sid.value->get(), bu_sid.value->get(), &sub_before));
+  ASSERT_WIN32_TRUE(::MoveFileExW(sub_src.c_str(), sub_dst.c_str(), 0));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectPreservedSd(sub_dst, sub_before, bu_sid.value->get()));
 
   // 3. Explicit protected DACL is also preserved across intra-volume rename.
   const std::wstring explicit_src = dir_a + L"\\moved_explicit.dat";
@@ -1585,14 +1598,94 @@ TEST_F(SecurityAclTest, SecurityDescriptorPreservedAcrossIntraVolumeRename) {
                                 GENERIC_WRITE, core::kShareAll);
     ASSERT_WIN32_OK(h);
   }
+  auto explicit_before = core::GetFileSddl(explicit_src, kOwnerGroupDaclInfo);
+  ASSERT_WIN32_OK(explicit_before);
   ASSERT_WIN32_TRUE(
       ::MoveFileExW(explicit_src.c_str(), explicit_dst.c_str(), 0));
   {
-    auto after_sddl =
+    auto after_full = core::GetFileSddl(explicit_dst, kOwnerGroupDaclInfo);
+    ASSERT_WIN32_OK(after_full);
+    EXPECT_EQ(*after_full.value, *explicit_before.value);
+    auto after_dacl =
         core::GetFileSddl(explicit_dst, DACL_SECURITY_INFORMATION);
-    ASSERT_WIN32_OK(after_sddl);
-    EXPECT_EQ(*after_sddl.value, L"D:P(A;;FR;;;AU)(A;;FA;;;WD)");
+    ASSERT_WIN32_OK(after_dacl);
+    EXPECT_EQ(*after_dacl.value, L"D:P(A;;FR;;;AU)(A;;FA;;;WD)");
   }
+
+  dir_b_guard.RestoreNow();
+  dir_a_guard.RestoreNow();
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 & FileRenameInformation -- directory-handle-
+// relative NT rename preserves the full OWNER/GROUP/DACL security descriptor
+// for both files and directories without re-inheriting destination ACEs.
+TEST_F(SecurityAclTest, SecurityDescriptorPreservedAcrossRelativeNtRename) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  auto au_sid = StringToSid(L"S-1-5-11");      // Authenticated Users
+  auto bu_sid = StringToSid(L"S-1-5-32-545");  // BUILTIN\Users
+  ASSERT_WIN32_OK(au_sid);
+  ASSERT_WIN32_OK(bu_sid);
+
+  const std::wstring dir_a = TestPath(L"sd_nt_move_src_dir");
+  const std::wstring dir_b = TestPath(L"sd_nt_move_dst_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_b.c_str(), nullptr));
+
+  auto dir_a_guard =
+      core::ScopedDaclRestore::Arm(TestNtPath(L"sd_nt_move_src_dir"));
+  ASSERT_TRUE(dir_a_guard.armed());
+  auto dir_b_guard =
+      core::ScopedDaclRestore::Arm(TestNtPath(L"sd_nt_move_dst_dir"));
+  ASSERT_TRUE(dir_b_guard.armed());
+
+  ASSERT_WIN32_OK(SetProtectedInheritableDacl(
+      dir_a, L"D:P(A;OICI;0x00000008;;;AU)(A;OICI;FA;;;WD)"));
+  ASSERT_WIN32_OK(SetProtectedInheritableDacl(
+      dir_b, L"D:P(A;OICI;0x00000010;;;BU)(A;OICI;FA;;;WD)"));
+
+  const std::wstring nt_src = dir_a + L"\\moved_nt.dat";
+  const std::wstring nt_dst = dir_b + L"\\moved_nt.dat";
+  ASSERT_WIN32_OK(core::WriteFileContents(nt_src, "move-nt-sd"));
+  std::wstring file_before;
+  ASSERT_NO_FATAL_FAILURE(CaptureInheritedDirASd(
+      nt_src, au_sid.value->get(), bu_sid.value->get(), &file_before));
+
+  const std::wstring sub_src = dir_a + L"\\moved_nt_sub";
+  const std::wstring sub_dst = dir_b + L"\\moved_nt_sub";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_src.c_str(), nullptr));
+  std::wstring sub_before;
+  ASSERT_NO_FATAL_FAILURE(CaptureInheritedDirASd(
+      sub_src, au_sid.value->get(), bu_sid.value->get(), &sub_before));
+
+  {
+    auto dir_b_h = core::CreateWin32File(
+        dir_b, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(dir_b_h);
+
+    auto file_h =
+        core::CreateWin32File(nt_src, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(file_h);
+    auto ren_file = core::SetRenameInfo(file_h.value->get(), L"moved_nt.dat",
+                                        dir_b_h.value->get(),
+                                        /*replace_if_exists=*/false);
+    ASSERT_NT_SUCCESS(ren_file.status);
+
+    auto sub_h =
+        core::CreateWin32File(sub_src, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(sub_h);
+    auto ren_sub = core::SetRenameInfo(sub_h.value->get(), L"moved_nt_sub",
+                                       dir_b_h.value->get(),
+                                       /*replace_if_exists=*/false);
+    ASSERT_NT_SUCCESS(ren_sub.status);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectPreservedSd(nt_dst, file_before, bu_sid.value->get()));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectPreservedSd(sub_dst, sub_before, bu_sid.value->get()));
 
   dir_b_guard.RestoreNow();
   dir_a_guard.RestoreNow();
