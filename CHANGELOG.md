@@ -204,6 +204,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `DokanUnpinFcb`, dropping the final FCB reference only while holding
   `Vcb->Resource` exclusively), and acquire `Vcb->Resource` RW for
   `FileRenameInformationEx` in `DokanCompleteSetInformation` (#1381).
+- Kernel - Use signed index arithmetic in `GetParentDirectoryEndingIndex` and
+  return `-1` when `fileName` or `fileName->Buffer` is `NULL` or
+  `fileName->Length < sizeof(WCHAR)` so single-character backslash paths skip
+  the reverse scan cleanly.
 - Library / Mirror - Validate `DOKAN_OPTIONS::SectorSize` and
   `AllocationUnitSize` independently, accept power-of-two allocation units up
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so
