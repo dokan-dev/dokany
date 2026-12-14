@@ -198,6 +198,43 @@ class ScopedRootStreamCleanup {
   std::vector<std::wstring> stream_specs_;
 };
 
+::testing::AssertionResult CheckUniqueStreamEntry(
+    const std::vector<core::StreamEntry> &entries,
+    std::wstring_view expected_name, int64_t expected_size,
+    int64_t expected_alloc_size) {
+  size_t count = 0;
+  const core::StreamEntry *matched = nullptr;
+  for (const auto &entry : entries) {
+    if (entry.name == expected_name) {
+      ++count;
+      matched = &entry;
+    }
+  }
+  if (count != 1u || matched == nullptr) {
+    return ::testing::AssertionFailure()
+           << "Expected exactly 1 entry for '"
+           << core::WideToUtf8(expected_name) << "', found " << count;
+  }
+  if (matched->size != expected_size) {
+    return ::testing::AssertionFailure()
+           << "StreamSize mismatch for '" << core::WideToUtf8(expected_name)
+           << "': got " << matched->size << ", expected " << expected_size;
+  }
+  if (matched->allocation_size < matched->size) {
+    return ::testing::AssertionFailure()
+           << "StreamAllocationSize (" << matched->allocation_size
+           << ") < StreamSize (" << matched->size << ") for '"
+           << core::WideToUtf8(expected_name) << "'";
+  }
+  if (matched->allocation_size != expected_alloc_size) {
+    return ::testing::AssertionFailure()
+           << "StreamAllocationSize mismatch for '"
+           << core::WideToUtf8(expected_name) << "': got "
+           << matched->allocation_size << ", expected " << expected_alloc_size;
+  }
+  return ::testing::AssertionSuccess();
+}
+
 bool ContainsStreamName(const std::vector<core::StreamEntry> &entries,
                         std::wstring_view expected_name) {
   for (const auto &entry : entries) {
@@ -444,52 +481,81 @@ TEST_F(StreamsTest, StreamCreateAttributesApplyToBaseFile) {
   EXPECT_WIN32_TRUE(::DeleteFileW(base.c_str()));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.2 & Win32 File Streams — file attributes are stored
-// once per file, so SetFileAttributesW on the base file is observed through
-// an alternate data stream.
+// Spec: [MS-FSA] 2.1.5.15.2 & Win32 File Streams -- file attributes are stored
+// once per file, so SetFileAttributesW on either the base file or a named ADS
+// is observed symmetrically through the base file and sibling streams.
 TEST_F(StreamsTest, BaseAttributeChangeVisibleThroughStream) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
 
   const std::wstring base = TestPath(L"meta_attr_sync.dat");
   const std::wstring foo = base + L":foo";
+  const std::wstring bar = base + L":bar";
 
   ASSERT_TRUE(CreateNewEmpty(base));
   ASSERT_TRUE(CreateNewEmpty(foo));
+  ASSERT_TRUE(CreateNewEmpty(bar));
+
+  auto expect_hidden_everywhere = [&](bool expected_hidden,
+                                      std::string_view label) {
+    SCOPED_TRACE(std::string(label));
+    for (const std::wstring &target : {base, foo, bar}) {
+      auto info = core::QueryInfoByPath(target);
+      ASSERT_WIN32_OK(info) << core::WideToUtf8(target);
+      const bool is_hidden =
+          (info.value->dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != DWORD{0};
+      EXPECT_EQ(is_hidden, expected_hidden) << core::WideToUtf8(target);
+    }
+    EXPECT_TRUE(CheckSharedFileIdentity(base, foo));
+    EXPECT_TRUE(CheckSharedFileIdentity(base, bar));
+  };
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(base.c_str(), FILE_ATTRIBUTE_HIDDEN));
-  {
-    auto stream_info = core::QueryInfoByPath(foo);
-    ASSERT_WIN32_OK(stream_info);
-    EXPECT_NE(stream_info.value->dwFileAttributes & FILE_ATTRIBUTE_HIDDEN,
-              DWORD{0});
-  }
-  EXPECT_TRUE(CheckSharedFileIdentity(base, foo));
+  ASSERT_NO_FATAL_FAILURE(expect_hidden_everywhere(true, "set on base"));
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(base.c_str(), FILE_ATTRIBUTE_NORMAL));
-  {
-    auto stream_info = core::QueryInfoByPath(foo);
-    ASSERT_WIN32_OK(stream_info);
-    EXPECT_EQ(stream_info.value->dwFileAttributes & FILE_ATTRIBUTE_HIDDEN,
-              DWORD{0});
-  }
-  EXPECT_TRUE(CheckSharedFileIdentity(base, foo));
+  ASSERT_NO_FATAL_FAILURE(expect_hidden_everywhere(false, "clear on base"));
+
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(foo.c_str(), FILE_ATTRIBUTE_HIDDEN));
+  ASSERT_NO_FATAL_FAILURE(expect_hidden_everywhere(true, "set on :foo"));
+
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(foo.c_str(), FILE_ATTRIBUTE_NORMAL));
+  ASSERT_NO_FATAL_FAILURE(expect_hidden_everywhere(false, "clear on :foo"));
 
   EXPECT_WIN32_TRUE(::DeleteFileW(base.c_str()));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.2 & Win32 File Streams — timestamps are stored once
-// per file, so SetFileTime on the base file is observed through an alternate
-// data stream. CreationTime and LastWriteTime are pinned to distinct future
-// values so the comparison cannot pass by clock coincidence; LastAccessTime
-// is not compared (host antivirus/indexer activity may update it).
+// Spec: [MS-FSA] 2.1.5.15.2 & Win32 File Streams -- timestamps are stored once
+// per file, so updates via SetFileTime or FileBasicInformation on either the
+// base file or a named ADS propagate symmetrically across base and sibling
+// streams (including ChangeTime). Distinct future values avoid clock
+// coincidence; LastAccessTime is not compared (host scanners may bump it).
 TEST_F(StreamsTest, BaseTimestampChangeVisibleThroughStream) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
 
   const std::wstring base = TestPath(L"meta_time_sync.dat");
   const std::wstring foo = base + L":foo";
+  const std::wstring bar = base + L":bar";
 
   ASSERT_TRUE(CreateNewEmpty(base));
   ASSERT_TRUE(CreateNewEmpty(foo));
+  ASSERT_TRUE(CreateNewEmpty(bar));
+
+  auto expect_times_everywhere =
+      [&](int64_t expected_create, int64_t expected_write,
+          int64_t expected_change, std::string_view label) {
+        SCOPED_TRACE(std::string(label));
+        for (const std::wstring &target : {base, foo, bar}) {
+          auto basic = helpers::QueryPathBasicInfo(target);
+          ASSERT_TRUE(basic)
+              << core::WideToUtf8(target) << ": " << basic.Describe();
+          EXPECT_EQ(basic.value->creation_time.QuadPart, expected_create)
+              << core::WideToUtf8(target);
+          EXPECT_EQ(basic.value->last_write_time.QuadPart, expected_write)
+              << core::WideToUtf8(target);
+          EXPECT_EQ(basic.value->change_time.QuadPart, expected_change)
+              << core::WideToUtf8(target);
+        }
+      };
 
   const FILETIME ft_create = core::MakeUtcFileTime(2134, 1, 1, 0, 0, 0);
   const FILETIME ft_write = core::MakeUtcFileTime(2135, 10, 11, 12, 34, 56);
@@ -500,20 +566,29 @@ TEST_F(StreamsTest, BaseTimestampChangeVisibleThroughStream) {
     ASSERT_WIN32_TRUE(
         ::SetFileTime(h.value->get(), &ft_create, nullptr, &ft_write));
   }
+  auto base_basic = helpers::QueryPathBasicInfo(base);
+  ASSERT_TRUE(base_basic) << base_basic.Describe();
+  ASSERT_NO_FATAL_FAILURE(expect_times_everywhere(
+      core::FileTimeToInt64(ft_create), core::FileTimeToInt64(ft_write),
+      base_basic.value->change_time.QuadPart, "set on base"));
 
-  auto base_info = core::QueryInfoByPath(base);
-  ASSERT_WIN32_OK(base_info);
-  EXPECT_EQ(core::FileTimeToU64(base_info.value->ftCreationTime),
-            core::FileTimeToU64(ft_create));
-  EXPECT_EQ(core::FileTimeToU64(base_info.value->ftLastWriteTime),
-            core::FileTimeToU64(ft_write));
-
-  auto stream_info = core::QueryInfoByPath(foo);
-  ASSERT_WIN32_OK(stream_info);
-  EXPECT_EQ(core::FileTimeToU64(stream_info.value->ftCreationTime),
-            core::FileTimeToU64(ft_create));
-  EXPECT_EQ(core::FileTimeToU64(stream_info.value->ftLastWriteTime),
-            core::FileTimeToU64(ft_write));
+  const int64_t rev_create = core::MakeUtcFileTimeInt64(2136, 2, 3, 4, 5, 6);
+  const int64_t rev_write = core::MakeUtcFileTimeInt64(2137, 7, 8, 9, 10, 11);
+  const int64_t rev_change =
+      core::MakeUtcFileTimeInt64(2138, 12, 13, 14, 15, 0);
+  {
+    auto h = core::CreateWin32File(foo, FILE_WRITE_ATTRIBUTES, core::kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    nt::FileBasicInfo info{};
+    info.creation_time.QuadPart = rev_create;
+    info.last_write_time.QuadPart = rev_write;
+    info.change_time.QuadPart = rev_change;
+    ASSERT_NT_STATUS(core::SetBasicInfo(h.value->get(), info).status,
+                     STATUS_SUCCESS);
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_times_everywhere(rev_create, rev_write,
+                                                  rev_change, "set on :foo"));
 
   EXPECT_WIN32_TRUE(::DeleteFileW(base.c_str()));
 }
@@ -747,9 +822,35 @@ TEST_F(StreamsTest, NtQueryFileStreamInformationSmallBufferAndDir) {
                                       core::kShareAll, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(file_h);
+  auto alpha_h = core::CreateWin32File(
+      base + L":alpha", FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(alpha_h);
 
-  // Buffer large enough for one entry (::$DATA = 40 bytes aligned) but too
-  // small for both streams (::$DATA + :alpha:$DATA = 88 bytes) deterministically
+  auto main_std = core::QueryStandardInfo(file_h.value->get());
+  auto alpha_std = core::QueryStandardInfo(alpha_h.value->get());
+  ASSERT_NT_STATUS(main_std.status, STATUS_SUCCESS);
+  ASSERT_NT_STATUS(alpha_std.status, STATUS_SUCCESS);
+  const int64_t main_alloc = main_std.value->allocation_size.QuadPart;
+  const int64_t alpha_alloc = alpha_std.value->allocation_size.QuadPart;
+
+  // Buffer large enough for the fixed 24-byte header but smaller than the
+  // shortest entry (::$DATA requires 24 + 14 = 38 bytes) returns
+  // STATUS_BUFFER_OVERFLOW with 0 bytes written.
+  {
+    std::vector<uint8_t> tiny_buf(32, 0);
+    nt::IoStatusBlock tiny_iosb{};
+    tiny_iosb.information = 0xDEADBEEFu;
+    const NTSTATUS tiny_st = ntdll.NtQueryInformationFile(
+        file_h.value->get(), &tiny_iosb, tiny_buf.data(),
+        static_cast<ULONG>(tiny_buf.size()),
+        nt::FileInfoClass::FileStreamInformation);
+    EXPECT_NT_STATUS(tiny_st, STATUS_BUFFER_OVERFLOW);
+    EXPECT_EQ(tiny_iosb.information, ULONG_PTR{0});
+  }
+
+  // Buffer large enough for one entry (::$DATA = 40 bytes aligned,
+  // :alpha:$DATA = 48 bytes) but too small for both streams deterministically
   // returns STATUS_BUFFER_OVERFLOW with the first complete entry populated.
   std::vector<uint8_t> small_buf(48, 0);
   nt::IoStatusBlock iosb{};
@@ -774,23 +875,45 @@ TEST_F(StreamsTest, NtQueryFileStreamInformationSmallBufferAndDir) {
       &parse_err);
   EXPECT_TRUE(parse_err.empty()) << parse_err;
   ASSERT_EQ(partial_entries.size(), size_t{1});
-  EXPECT_TRUE(partial_entries[0].name == L"::$DATA" ||
-              partial_entries[0].name == L":alpha:$DATA")
-      << "Unexpected partial stream name: '"
-      << core::WideToUtf8(partial_entries[0].name) << "'";
+  if (partial_entries[0].name == L"::$DATA") {
+    EXPECT_TRUE(
+        CheckUniqueStreamEntry(partial_entries, L"::$DATA", 17, main_alloc));
+  } else if (partial_entries[0].name == L":alpha:$DATA") {
+    EXPECT_TRUE(CheckUniqueStreamEntry(partial_entries, L":alpha:$DATA", 43,
+                                       alpha_alloc));
+  } else {
+    ADD_FAILURE() << "Unexpected partial stream name: '"
+                  << core::WideToUtf8(partial_entries[0].name) << "'";
+  }
 
-  // Properly sized query returns full multiset with exact StreamSize.
+  // Properly sized query returns full multiset with exact StreamSize and
+  // StreamAllocationSize matching FileStandardInformation.
   auto nt_streams = core::ListStreamsNt(file_h.value->get());
   ASSERT_NT_SUCCESS(nt_streams.status);
   ASSERT_TRUE(nt_streams.value.has_value());
   EXPECT_MULTISET_EQ(streams_internal::ExtractStreamNames(*nt_streams.value),
                      (std::vector<std::wstring>{L"::$DATA", L":alpha:$DATA"}));
-  for (const auto &entry : *nt_streams.value) {
-    if (entry.name == L"::$DATA") {
-      EXPECT_EQ(entry.size, int64_t{17});
-    } else if (entry.name == L":alpha:$DATA") {
-      EXPECT_EQ(entry.size, int64_t{43});
-    }
+  EXPECT_TRUE(
+      CheckUniqueStreamEntry(*nt_streams.value, L"::$DATA", 17, main_alloc));
+  EXPECT_TRUE(CheckUniqueStreamEntry(*nt_streams.value, L":alpha:$DATA", 43,
+                                     alpha_alloc));
+
+  // Newly created empty streams report both StreamSize and
+  // StreamAllocationSize == 0.
+  {
+    const std::wstring empty_base = TestPath(L"nt_stream_empty.dat");
+    ASSERT_TRUE(CreateNewEmpty(empty_base));
+    ASSERT_TRUE(CreateNewEmpty(empty_base + L":empty"));
+    auto empty_h = core::CreateWin32File(
+        empty_base, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(empty_h);
+    auto empty_streams = core::ListStreamsNt(empty_h.value->get());
+    ASSERT_NT_STATUS(empty_streams.status, STATUS_SUCCESS);
+    ASSERT_TRUE(empty_streams.value.has_value());
+    EXPECT_TRUE(CheckUniqueStreamEntry(*empty_streams.value, L"::$DATA", 0, 0));
+    EXPECT_TRUE(
+        CheckUniqueStreamEntry(*empty_streams.value, L":empty:$DATA", 0, 0));
   }
 
   // Plain directory with no ADS returns STATUS_SUCCESS and Information == 0.
@@ -1163,10 +1286,11 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
   // Handle-relative NT open on the mount root handle reads spec_a (and checks
   // its explicit :$DATA alias) and creates spec_b (exercising ":<stream>"
   // without a leading '\').
+  int64_t alloc_a = -1;
   {
     auto rel_a = core::NtCreateFilePath(
-        spec_a, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
-        core::kShareAll, nt::kFileOpen,
+        spec_a, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
     ASSERT_NT_SUCCESS(rel_a.status);
@@ -1174,6 +1298,9 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
     auto bytes = core::ReadAllBytes(rel_a.value->get());
     ASSERT_WIN32_OK(bytes);
     EXPECT_EQ(*bytes.value, payload_a);
+    auto std_a = core::QueryStandardInfo(rel_a.value->get());
+    ASSERT_NT_STATUS(std_a.status, STATUS_SUCCESS);
+    alloc_a = std_a.value->allocation_size.QuadPart;
 
     auto rel_a_dup = core::NtCreateFilePath(
         spec_a + L":$DATA", FILE_WRITE_DATA | SYNCHRONIZE,
@@ -1185,6 +1312,7 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
   }
 
   const std::string payload_b = "mount-root-relative-stream-payload";
+  int64_t alloc_b = -1;
   {
     auto rel_b = core::NtCreateFilePath(
         spec_b,
@@ -1197,6 +1325,9 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
     EXPECT_EQ(rel_b.information, nt::kFileCreated);
     ASSERT_WIN32_OK(core::WriteAllBytes(rel_b.value->get(), payload_b.data(),
                                         payload_b.size()));
+    auto std_b = core::QueryStandardInfo(rel_b.value->get());
+    ASSERT_NT_STATUS(std_b.status, STATUS_SUCCESS);
+    alloc_b = std_b.value->allocation_size.QuadPart;
     auto idx_b = core::GetFileIndex(rel_b.value->get());
     ASSERT_WIN32_OK(idx_b);
     EXPECT_EQ(*idx_b.value, *root_idx.value);
@@ -1205,14 +1336,19 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
     EXPECT_TRUE(helpers::CheckFileContents(path_b, payload_b));
   }
 
-  // FileStreamInformation on the mount root lists both named streams and never
-  // includes an unnamed ::$DATA stream (directories have no default $DATA).
+  // FileStreamInformation on the mount root lists each named stream exactly
+  // once with matching StreamSize and StreamAllocationSize, and never includes
+  // an unnamed ::$DATA stream (directories have no default $DATA).
   {
     auto streams = core::ListStreamsNt(root_h.value->get());
     ASSERT_NT_SUCCESS(streams.status);
     ASSERT_TRUE(streams.value.has_value());
-    EXPECT_TRUE(ContainsStreamName(*streams.value, spec_a + L":$DATA"));
-    EXPECT_TRUE(ContainsStreamName(*streams.value, spec_b + L":$DATA"));
+    EXPECT_TRUE(CheckUniqueStreamEntry(*streams.value, spec_a + L":$DATA",
+                                       static_cast<int64_t>(payload_a.size()),
+                                       alloc_a));
+    EXPECT_TRUE(CheckUniqueStreamEntry(*streams.value, spec_b + L":$DATA",
+                                       static_cast<int64_t>(payload_b.size()),
+                                       alloc_b));
     EXPECT_FALSE(ContainsStreamNameIgnoreCase(*streams.value, L"::$DATA"));
   }
 
