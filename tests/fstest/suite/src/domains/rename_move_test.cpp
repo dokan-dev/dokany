@@ -59,6 +59,7 @@ CheckStreamsWithSizes(std::wstring_view path,
 struct RenameEnumStressShared {
   fstest::ScopedCriticalSection cs;
   core::UniqueHandle start_event;
+  std::atomic<int> parked{0};
   std::atomic<bool> stop{false};
   std::atomic<int> error_count{0};
   std::vector<std::string> errors;
@@ -98,6 +99,33 @@ struct StressStopGuard {
   }
 };
 
+bool WaitForStressStart(RenameEnumStressShared &shared) {
+  shared.parked.fetch_add(1, std::memory_order_release);
+  if (shared.start_event.valid()) {
+    const DWORD wait = ::WaitForSingleObject(shared.start_event.get(), 10000);
+    if (wait != WAIT_OBJECT_0) {
+      if (!shared.stop.load(std::memory_order_acquire)) {
+        shared.RecordError("worker failed waiting for start_event: wait=" +
+                           std::to_string(wait));
+      }
+      return false;
+    }
+  }
+  return !shared.stop.load(std::memory_order_acquire);
+}
+
+bool WaitForWorkersParked(const RenameEnumStressShared &shared, int expected,
+                          DWORD timeout_ms) noexcept {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (shared.parked.load(std::memory_order_acquire) < expected) {
+    if (::GetTickCount64() >= deadline) {
+      return false;
+    }
+    ::Sleep(1);
+  }
+  return true;
+}
+
 ::testing::AssertionResult PosixDeleteFile(const std::wstring &path,
                                            bool ignore_missing) {
   auto h = core::CreateWin32File(path, DELETE | SYNCHRONIZE, core::kShareAll,
@@ -135,38 +163,46 @@ struct EnumReaderContext {
   std::shared_ptr<RenameEnumStressShared> shared;
   std::wstring dir_path;
   int iterations = 0;
+  std::atomic<bool> saw_any_w0{false};
+  std::atomic<bool> saw_any_w1{false};
 };
 
 DWORD WINAPI RenameStressWorkerProc(LPVOID param) {
   auto *ctx = static_cast<RenameWorkerContext *>(param);
-  if (ctx->shared->start_event.valid()) {
-    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+  if (!WaitForStressStart(*ctx->shared)) {
+    return 0;
   }
+  auto move_step = [ctx](const std::wstring &src, const std::wstring &dst,
+                         const std::string &step_label) -> bool {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::MoveFileExW(src.c_str(), dst.c_str(), 0) == FALSE) {
+      const DWORD err = ::GetLastError();
+      ctx->shared->RecordError("worker " + std::to_string(ctx->worker_id) +
+                               " " + step_label +
+                               " failed: " + core::FormatWin32Error(err));
+      return false;
+    }
+    return true;
+  };
   for (int i = 0; i < ctx->iterations; ++i) {
-    ::SetLastError(ERROR_SUCCESS);
-    if (::MoveFileExW(ctx->path_a.c_str(), ctx->path_b.c_str(), 0) == FALSE) {
-      const DWORD err = ::GetLastError();
-      ctx->shared->RecordError("worker " + std::to_string(ctx->worker_id) +
-                               " iter " + std::to_string(i) +
-                               " a->b failed: " + core::FormatWin32Error(err));
+    if (!move_step(ctx->path_a, ctx->path_b,
+                   "iter " + std::to_string(i) + " a->b") ||
+        !move_step(ctx->path_b, ctx->path_a,
+                   "iter " + std::to_string(i) + " b->a")) {
       return 1;
     }
-    ::SetLastError(ERROR_SUCCESS);
-    if (::MoveFileExW(ctx->path_b.c_str(), ctx->path_a.c_str(), 0) == FALSE) {
-      const DWORD err = ::GetLastError();
-      ctx->shared->RecordError("worker " + std::to_string(ctx->worker_id) +
-                               " iter " + std::to_string(i) +
-                               " b->a failed: " + core::FormatWin32Error(err));
-      return 1;
-    }
+  }
+  // Leave the file at path_b so post-loop checks cannot pass on a no-op.
+  if (!move_step(ctx->path_a, ctx->path_b, "final a->b")) {
+    return 1;
   }
   return 0;
 }
 
 DWORD WINAPI EnumStressReaderProc(LPVOID param) {
   auto *ctx = static_cast<EnumReaderContext *>(param);
-  if (ctx->shared->start_event.valid()) {
-    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+  if (!WaitForStressStart(*ctx->shared)) {
+    return 0;
   }
   for (int i = 0; i < ctx->iterations; ++i) {
     auto listing = core::ListDirectoryWin32(ctx->dir_path, L"*");
@@ -178,14 +214,19 @@ DWORD WINAPI EnumStressReaderProc(LPVOID param) {
     }
     bool has_dot = false;
     bool has_dotdot = false;
+    bool has_w0 = false;
+    bool has_w1 = false;
     std::set<std::wstring> seen;
     for (const auto &entry : *listing.value) {
       if (entry == L".") {
         has_dot = true;
       } else if (entry == L"..") {
         has_dotdot = true;
-      } else if (entry != L"ren_w0_a.dat" && entry != L"ren_w0_b.dat" &&
-                 entry != L"ren_w1_a.dat" && entry != L"ren_w1_b.dat") {
+      } else if (entry == L"ren_w0_a.dat" || entry == L"ren_w0_b.dat") {
+        has_w0 = true;
+      } else if (entry == L"ren_w1_a.dat" || entry == L"ren_w1_b.dat") {
+        has_w1 = true;
+      } else {
         ctx->shared->RecordError(
             "reader iter " + std::to_string(i) +
             " unexpected entry: " + core::WideToUtf8(entry));
@@ -196,10 +237,19 @@ DWORD WINAPI EnumStressReaderProc(LPVOID param) {
             " duplicate entry: " + core::WideToUtf8(entry));
       }
     }
+    if (has_w0) {
+      ctx->saw_any_w0.store(true, std::memory_order_release);
+    }
+    if (has_w1) {
+      ctx->saw_any_w1.store(true, std::memory_order_release);
+    }
     if (!has_dot || !has_dotdot) {
       ctx->shared->RecordError("reader iter " + std::to_string(i) +
                                " missing '.' or '..' entry");
     }
+    // FindFirstFileW/FindNextFileW is not atomic with concurrent MoveFileExW
+    // (real NTFS can omit a renamed entry on an individual scan), so presence
+    // of w0/w1 is asserted across the full loop via saw_any_w0/saw_any_w1.
   }
   return 0;
 }
@@ -216,10 +266,12 @@ struct RenameExWorkerContext {
 
 struct ConcurrentOpenWorkerContext {
   std::shared_ptr<RenameEnumStressShared> shared;
-  std::vector<std::wstring> paths;
+  std::vector<std::wstring> nt_paths;
   int worker_id = 0;
   int max_iterations = 0;
-  bool allow_access_denied = false;
+  bool allow_delete_pending = false;
+  std::atomic<int> success_count{0};
+  std::atomic<bool> done{false};
 };
 
 core::Win32Result<NTSTATUS> OpenAndRenameEx(std::wstring_view src_path,
@@ -242,65 +294,95 @@ core::Win32Result<NTSTATUS> OpenAndRenameEx(std::wstring_view src_path,
 
 DWORD WINAPI RenameExStressWorkerProc(LPVOID param) {
   auto *ctx = static_cast<RenameExWorkerContext *>(param);
-  if (ctx->shared->start_event.valid()) {
-    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+  if (!WaitForStressStart(*ctx->shared)) {
+    return 0;
   }
-  const std::pair<const std::wstring *, const std::wstring *> steps[2] = {
-      {&ctx->path_a, &ctx->nt_path_b},
-      {&ctx->path_b, &ctx->nt_path_a},
+  auto run_step = [ctx](const std::wstring &src, const std::wstring &nt_dst,
+                        const std::string &step_label) -> bool {
+    auto ren = OpenAndRenameEx(src, nt_dst, /*flags=*/0);
+    if (!ren) {
+      ctx->shared->RecordError(
+          "renex worker " + std::to_string(ctx->worker_id) + " " + step_label +
+          " open failed: " + core::FormatWin32Error(ren.error));
+      return false;
+    }
+    if (*ren.value != STATUS_SUCCESS) {
+      ctx->shared->RecordError(
+          "renex worker " + std::to_string(ctx->worker_id) + " " + step_label +
+          " failed: " + core::FormatNtStatus(*ren.value));
+      return false;
+    }
+    return true;
   };
-  const char *labels[2] = {"a->b", "b->a"};
   for (int i = 0; i < ctx->iterations; ++i) {
     if (ctx->shared->stop.load(std::memory_order_acquire)) {
       return 0;
     }
-    for (int step = 0; step < 2; ++step) {
-      auto ren = OpenAndRenameEx(*steps[step].first, *steps[step].second,
-                                 /*flags=*/0);
-      if (!ren) {
-        ctx->shared->RecordError(
-            "renex worker " + std::to_string(ctx->worker_id) + " iter " +
-            std::to_string(i) + " " + labels[step] +
-            " open failed: " + core::FormatWin32Error(ren.error));
-        return 1;
-      }
-      if (*ren.value != STATUS_SUCCESS) {
-        ctx->shared->RecordError(
-            "renex worker " + std::to_string(ctx->worker_id) + " iter " +
-            std::to_string(i) + " " + labels[step] +
-            " failed: " + core::FormatNtStatus(*ren.value));
-        return 1;
-      }
+    if (!run_step(ctx->path_a, ctx->nt_path_b,
+                  "iter " + std::to_string(i) + " a->b") ||
+        !run_step(ctx->path_b, ctx->nt_path_a,
+                  "iter " + std::to_string(i) + " b->a")) {
+      return 1;
     }
+  }
+  if (!ctx->shared->stop.load(std::memory_order_acquire) &&
+      !run_step(ctx->path_a, ctx->nt_path_b, "final a->b")) {
+    return 1;
   }
   return 0;
 }
 
 DWORD WINAPI ConcurrentOpenWorkerProc(LPVOID param) {
   auto *ctx = static_cast<ConcurrentOpenWorkerContext *>(param);
-  if (ctx->shared->start_event.valid()) {
-    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+  if (!WaitForStressStart(*ctx->shared)) {
+    ctx->done.store(true, std::memory_order_release);
+    return 0;
   }
   for (int i = 0; i < ctx->max_iterations &&
                   !ctx->shared->stop.load(std::memory_order_acquire);
        ++i) {
-    for (const auto &path : ctx->paths) {
-      auto h =
-          core::CreateWin32File(path, FILE_READ_ATTRIBUTES, core::kShareAll,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    for (const auto &nt_path : ctx->nt_paths) {
+      auto h = core::NtOpenFilePath(nt_path, FILE_READ_ATTRIBUTES,
+                                    core::kShareAll, nt::kFileNonDirectoryFile);
+      if (h) {
+        ctx->success_count.fetch_add(1, std::memory_order_release);
+        continue;
+      }
       const bool tolerated =
-          h.error == static_cast<DWORD>(ERROR_FILE_NOT_FOUND) ||
-          (ctx->allow_access_denied &&
-           h.error == static_cast<DWORD>(ERROR_ACCESS_DENIED));
-      if (!h && !tolerated) {
+          h.status == STATUS_OBJECT_NAME_NOT_FOUND ||
+          (ctx->allow_delete_pending && h.status == STATUS_DELETE_PENDING);
+      if (!tolerated) {
         ctx->shared->RecordError(
             "opener " + std::to_string(ctx->worker_id) + " iter " +
-            std::to_string(i) + " '" + core::WideToUtf8(path) +
-            "' unexpected error: " + core::FormatWin32Error(h.error));
+            std::to_string(i) + " '" + core::WideToUtf8(nt_path) +
+            "' unexpected status: " + core::FormatNtStatus(h.status));
       }
     }
   }
+  ctx->done.store(true, std::memory_order_release);
   return 0;
+}
+
+void WaitForOpenerParticipation(
+    const RenameEnumStressShared &shared,
+    const std::vector<std::shared_ptr<ConcurrentOpenWorkerContext>> &openers,
+    DWORD timeout_ms) noexcept {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline &&
+         shared.error_count.load(std::memory_order_acquire) == 0) {
+    bool all_ready = true;
+    for (const auto &ctx : openers) {
+      if (ctx->success_count.load(std::memory_order_acquire) < 1 &&
+          !ctx->done.load(std::memory_order_acquire)) {
+        all_ready = false;
+        break;
+      }
+    }
+    if (all_ready) {
+      return;
+    }
+    ::Sleep(1);
+  }
 }
 
 // Layout shared by the cross-directory rename timestamp tests:
@@ -1335,6 +1417,10 @@ TEST_F(RenameMoveTest, ConcurrentRenameAndEnumerateStress) {
   const std::wstring w1_b = TestPath(L"concurrent_ren_enum\\ren_w1_b.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(w0_a, "w0_payload"));
   ASSERT_WIN32_OK(core::WriteFileContents(w1_a, "w1_payload"));
+  auto init_id0 = core::QueryPathFileIndex(w0_a);
+  auto init_id1 = core::QueryPathFileIndex(w1_a);
+  ASSERT_WIN32_OK(init_id0);
+  ASSERT_WIN32_OK(init_id1);
 
   // All worker state is heap-allocated and co-owned by each ScopedThread, so a
   // worker that is still running after a Join() timeout keeps its context (and
@@ -1364,19 +1450,21 @@ TEST_F(RenameMoveTest, ConcurrentRenameAndEnumerateStress) {
   ScopedThread worker0;
   ScopedThread worker1;
   ScopedThread reader;
+  StressStopGuard stop_guard{shared};
 
   const bool ok0 =
       worker0.Start(&RenameStressWorkerProc, make_worker_ctx(w0_a, w0_b, 0));
   const bool ok1 =
       worker1.Start(&RenameStressWorkerProc, make_worker_ctx(w1_a, w1_b, 1));
   const bool okr = reader.Start(&EnumStressReaderProc, reader_ctx);
-
-  // Release any started threads before asserting Start() success so no worker
-  // stalls waiting on start_event during early return.
-  ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
+  // On early ASSERT unwind, stop_guard sets stop and start_event before
+  // ScopedThread destructors join started workers.
   ASSERT_TRUE(ok0) << core::FormatWin32Error(worker0.LastError());
   ASSERT_TRUE(ok1) << core::FormatWin32Error(worker1.LastError());
   ASSERT_TRUE(okr) << core::FormatWin32Error(reader.LastError());
+  EXPECT_TRUE(WaitForWorkersParked(*shared, /*expected=*/3, 5000))
+      << "Not all rename/enum workers parked before start";
+  ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
 
   // Explicitly join every worker, and only inspect results once all three
   // have exited: a worker that is still running may still be recording errors
@@ -1396,11 +1484,23 @@ TEST_F(RenameMoveTest, ConcurrentRenameAndEnumerateStress) {
 
   EXPECT_EQ(shared->error_count.load(std::memory_order_acquire), 0)
       << shared->FormatErrors("\n");
+  EXPECT_TRUE(reader_ctx->saw_any_w0.load(std::memory_order_acquire))
+      << "reader never observed ren_w0_a.dat or ren_w0_b.dat across all scans";
+  EXPECT_TRUE(reader_ctx->saw_any_w1.load(std::memory_order_acquire))
+      << "reader never observed ren_w1_a.dat or ren_w1_b.dat across all scans";
 
   EXPECT_TRUE(helpers::CheckDirEntries(
-      sub, {L".", L"..", L"ren_w0_a.dat", L"ren_w1_a.dat"}));
-  EXPECT_TRUE(helpers::CheckFileContents(w0_a, "w0_payload"));
-  EXPECT_TRUE(helpers::CheckFileContents(w1_a, "w1_payload"));
+      sub, {L".", L"..", L"ren_w0_b.dat", L"ren_w1_b.dat"}));
+  EXPECT_TRUE(helpers::CheckFileNotFound(w0_a));
+  EXPECT_TRUE(helpers::CheckFileNotFound(w1_a));
+  EXPECT_TRUE(helpers::CheckFileContents(w0_b, "w0_payload"));
+  EXPECT_TRUE(helpers::CheckFileContents(w1_b, "w1_payload"));
+  auto final_id0 = core::QueryPathFileIndex(w0_b);
+  auto final_id1 = core::QueryPathFileIndex(w1_b);
+  ASSERT_WIN32_OK(final_id0);
+  ASSERT_WIN32_OK(final_id1);
+  EXPECT_EQ(*final_id0.value, *init_id0.value);
+  EXPECT_EQ(*final_id1.value, *init_id1.value);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 / Win32 MoveFileExW & CreateHardLinkW -- renaming
@@ -1921,8 +2021,12 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
   const std::wstring paths_a[2] = {TestPath(rel_a[0]), TestPath(rel_a[1])};
   const std::wstring paths_b[2] = {TestPath(rel_b[0]), TestPath(rel_b[1])};
   const char *payloads[2] = {"renex_stress_0", "renex_stress_1"};
+  uint64_t init_ids[2] = {0, 0};
   for (int i = 0; i < 2; ++i) {
     ASSERT_WIN32_OK(core::WriteFileContents(paths_a[i], payloads[i]));
+    auto id = core::QueryPathFileIndex(paths_a[i]);
+    ASSERT_WIN32_OK(id);
+    init_ids[i] = *id.value;
   }
 
   auto shared = std::make_shared<RenameEnumStressShared>();
@@ -1933,11 +2037,15 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
   constexpr int kMaxOpenIterations = 4000;
   const DWORD timeout_ms = Config().timing.async_timeout_ms * 4;
 
+  const std::wstring nt_a[2] = {TestNtPath(rel_a[0]), TestNtPath(rel_a[1])};
+  const std::wstring nt_b[2] = {TestNtPath(rel_b[0]), TestNtPath(rel_b[1])};
   const std::vector<std::wstring> open_orders[2] = {
-      {paths_a[0], paths_b[0], paths_a[1], paths_b[1]},
-      {paths_b[1], paths_a[1], paths_b[0], paths_a[0]},
+      {nt_a[0], nt_b[0], nt_a[1], nt_b[1]},
+      {nt_b[1], nt_a[1], nt_b[0], nt_a[0]},
   };
 
+  std::vector<std::shared_ptr<ConcurrentOpenWorkerContext>> opener_ctxs;
+  opener_ctxs.reserve(2);
   ScopedThread ren[2];
   ScopedThread openers[2];
 
@@ -1950,8 +2058,8 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
     r_ctx->shared = shared;
     r_ctx->path_a = paths_a[i];
     r_ctx->path_b = paths_b[i];
-    r_ctx->nt_path_a = TestNtPath(rel_a[i]);
-    r_ctx->nt_path_b = TestNtPath(rel_b[i]);
+    r_ctx->nt_path_a = nt_a[i];
+    r_ctx->nt_path_b = nt_b[i];
     r_ctx->worker_id = i;
     r_ctx->iterations = kRenameIterations;
     ASSERT_TRUE(ren[i].Start(&RenameExStressWorkerProc, std::move(r_ctx)))
@@ -1959,31 +2067,40 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
 
     auto o_ctx = std::make_shared<ConcurrentOpenWorkerContext>();
     o_ctx->shared = shared;
-    o_ctx->paths = open_orders[i];
+    o_ctx->nt_paths = open_orders[i];
     o_ctx->worker_id = i;
     o_ctx->max_iterations = kMaxOpenIterations;
+    opener_ctxs.push_back(o_ctx);
     ASSERT_TRUE(openers[i].Start(&ConcurrentOpenWorkerProc, std::move(o_ctx)))
         << core::FormatWin32Error(openers[i].LastError());
   }
 
+  EXPECT_TRUE(WaitForWorkersParked(*shared, /*expected=*/4, 5000))
+      << "Not all renex/opener workers parked before start";
   ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
 
   for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(ren[i].Join(timeout_ms))
         << core::FormatWin32Error(ren[i].LastError());
   }
+  WaitForOpenerParticipation(*shared, opener_ctxs, timeout_ms);
   shared->stop.store(true, std::memory_order_release);
   for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(openers[i].Join(timeout_ms))
         << core::FormatWin32Error(openers[i].LastError());
   }
 
-  EXPECT_EQ(shared->error_count.load(std::memory_order_relaxed), 0)
+  EXPECT_EQ(shared->error_count.load(std::memory_order_acquire), 0)
       << shared->FormatErrors("; ");
 
   for (int i = 0; i < 2; ++i) {
-    EXPECT_TRUE(helpers::CheckFileContents(paths_a[i], payloads[i]));
-    EXPECT_TRUE(helpers::CheckFileNotFound(paths_b[i]));
+    EXPECT_GT(opener_ctxs[i]->success_count.load(std::memory_order_acquire), 0)
+        << "opener " << i << " completed zero successful opens";
+    EXPECT_TRUE(helpers::CheckFileNotFound(paths_a[i]));
+    EXPECT_TRUE(helpers::CheckFileContents(paths_b[i], payloads[i]));
+    auto final_id = core::QueryPathFileIndex(paths_b[i]);
+    ASSERT_WIN32_OK(final_id);
+    EXPECT_EQ(*final_id.value, init_ids[i]);
   }
 }
 
@@ -2252,6 +2369,7 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
   const std::wstring path_b = dir + L"\\b.dat";
   const std::wstring path_c = dir + L"\\c.dat";
   const std::wstring path_d = dir + L"\\d.dat";
+  const std::wstring nt_a = TestNtPath(L"replace_chain_dir\\a.dat");
   const std::wstring nt_b = TestNtPath(L"replace_chain_dir\\b.dat");
   const std::wstring nt_c = TestNtPath(L"replace_chain_dir\\c.dat");
   const std::wstring nt_d = TestNtPath(L"replace_chain_dir\\d.dat");
@@ -2264,17 +2382,20 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
 
   auto opener_ctx = std::make_shared<ConcurrentOpenWorkerContext>();
   opener_ctx->shared = shared;
-  opener_ctx->paths = {path_a, path_b, path_c, path_d};
+  opener_ctx->nt_paths = {nt_a, nt_b, nt_c, nt_d};
   opener_ctx->worker_id = 0;
   opener_ctx->max_iterations = 4000;
-  // Unlinking/deleting files with open handles transiently maps
-  // STATUS_DELETE_PENDING to ERROR_ACCESS_DENIED on concurrent opens.
-  opener_ctx->allow_access_denied = true;
+  // Unlinking/deleting files with open handles can transiently return
+  // STATUS_DELETE_PENDING on concurrent opens; keep STATUS_ACCESS_DENIED and
+  // STATUS_CANNOT_DELETE rejected.
+  opener_ctx->allow_delete_pending = true;
 
   ScopedThread opener;
   StressStopGuard stop_guard{shared};
 
-  ASSERT_TRUE(opener.Start(&ConcurrentOpenWorkerProc, std::move(opener_ctx)));
+  ASSERT_TRUE(opener.Start(&ConcurrentOpenWorkerProc, opener_ctx));
+  EXPECT_TRUE(WaitForWorkersParked(*shared, /*expected=*/1, 5000))
+      << "Opener worker did not park before start";
   ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
 
   for (int i = 0; i < 15; ++i) {
@@ -2310,19 +2431,22 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
     // Re-create at the vacated source path while replaced handles remain open.
     ASSERT_WIN32_OK(core::WriteFileContents(path_a, "fresh_a"));
 
-    // Attempt re-renaming the displaced handle; NTFS rejects unlinked 0-link
-    // handles with STATUS_ACCESS_DENIED or STATUS_OBJECT_NAME_NOT_FOUND.
+    // Attempt re-renaming the displaced 0-link handle; NTFS rejects with
+    // STATUS_ACCESS_DENIED.
     const auto re_ren =
         core::SetRenameInfoEx(h_b.value->get(), nt_d, nullptr, kPosixReplace);
-    EXPECT_TRUE(re_ren.status == STATUS_ACCESS_DENIED ||
-                re_ren.status == STATUS_OBJECT_NAME_NOT_FOUND)
-        << "unexpected status re-renaming unlinked handle: "
-        << core::FormatNtStatus(re_ren.status);
+    EXPECT_NT_STATUS(re_ren.status, STATUS_ACCESS_DENIED);
 
     h_b.value->reset();
     h_c.value->reset();
     EXPECT_TRUE(helpers::CheckFileContents(path_c, "payload_a"));
     EXPECT_TRUE(helpers::CheckFileContents(path_a, "fresh_a"));
+    if (i == 14) {
+      // Wait before unlinking path_a and path_c so the opener still has live
+      // targets if the loop outran it.
+      WaitForOpenerParticipation(*shared, {opener_ctx},
+                                 Config().timing.async_timeout_ms * 4);
+    }
     ASSERT_TRUE(PosixDeleteFile(path_a, /*ignore_missing=*/false));
     ASSERT_TRUE(PosixDeleteFile(path_c, /*ignore_missing=*/false));
     static_cast<void>(PosixDeleteFile(path_d, /*ignore_missing=*/true));
@@ -2330,8 +2454,10 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
 
   shared->stop.store(true, std::memory_order_release);
   ASSERT_TRUE(opener.Join(Config().timing.async_timeout_ms * 4));
-  EXPECT_EQ(shared->error_count.load(std::memory_order_relaxed), 0)
+  EXPECT_EQ(shared->error_count.load(std::memory_order_acquire), 0)
       << shared->FormatErrors("; ");
+  EXPECT_GT(opener_ctx->success_count.load(std::memory_order_acquire), 0)
+      << "opener completed zero successful opens";
 }
 
 } // namespace fstest

@@ -56,6 +56,77 @@ namespace {
   return ::testing::AssertionSuccess();
 }
 
+void VerifyOverwriteAndSupersedeOfMappedFileFail(const std::wstring &path,
+                                                 const std::wstring &nt_path,
+                                                 DWORD open_access,
+                                                 DWORD fl_protect,
+                                                 DWORD map_access) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  const std::string payload(8192, 'M');
+
+  ASSERT_WIN32_OK(core::WriteFileContents(path, payload));
+
+  // Declaration order: the view unmaps before the section handle closes.
+  core::UniqueHandle mapping;
+  core::UniqueViewOfFile view;
+  {
+    auto h_map = core::CreateWin32File(path, open_access, core::kShareAll,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_map);
+    ::SetLastError(ERROR_SUCCESS);
+    mapping.reset(::CreateFileMappingW(h_map.value->get(), nullptr, fl_protect,
+                                       0, 0, nullptr));
+    const DWORD map_err = ::GetLastError();
+    ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(map_err);
+    ::SetLastError(ERROR_SUCCESS);
+    view.reset(::MapViewOfFile(mapping.get(), map_access, 0, 0, 0));
+    const DWORD view_err = ::GetLastError();
+    ASSERT_TRUE(view) << core::FormatWin32Error(view_err);
+  }
+
+  // The view is intentionally never dereferenced after this point: if a
+  // filesystem wrongly truncates the file, touching it would fault.
+  auto create_always =
+      core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(create_always);
+  EXPECT_WIN32_ERROR_CODE(create_always.error, ERROR_USER_MAPPED_FILE);
+  if (create_always) {
+    create_always.value->reset();
+  }
+
+  auto truncate =
+      core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                            TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(truncate);
+  EXPECT_WIN32_ERROR_CODE(truncate.error, ERROR_USER_MAPPED_FILE);
+  if (truncate) {
+    truncate.value->reset();
+  }
+
+  auto supersede = core::NtCreateFilePath(
+      nt_path, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      core::kShareAll, nt::kFileSupersede, kSyncFile);
+  EXPECT_NT_STATUS(supersede.status, STATUS_USER_MAPPED_FILE);
+  if (supersede) {
+    supersede.value->reset();
+  }
+
+  view.reset();
+  mapping.reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(path, payload));
+
+  auto after_unmap =
+      core::CreateWin32FileEx(path, GENERIC_WRITE, core::kShareAll,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(after_unmap);
+  EXPECT_WIN32_ERROR_CODE(after_unmap.last_error, ERROR_ALREADY_EXISTS);
+  after_unmap.handle.reset();
+  EXPECT_TRUE(CheckFileSize(path, 0));
+}
+
 } // namespace
 
 void ForceLink_CreateOpen() {}
@@ -1409,73 +1480,21 @@ TEST_F(CreateOpenTest, TrailingBackslashOnDirectorySucceeds) {
 // (ERROR_USER_MAPPED_FILE) while the file backs an active user-mapped section,
 // leave its contents intact, and succeed once the view is unmapped.
 TEST_F(CreateOpenTest, OverwriteAndSupersedeOfUserMappedFileFail) {
-  constexpr ULONG kSyncFile =
-      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
-  const std::string payload(8192, 'M');
+  VerifyOverwriteAndSupersedeOfMappedFileFail(
+      TestPath(L"mapped_overwrite.dat"), TestNtPath(L"mapped_overwrite.dat"),
+      GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
+      FILE_MAP_READ | FILE_MAP_WRITE);
+}
 
-  const std::wstring path = TestPath(L"mapped_overwrite.dat");
-  const std::wstring nt_path = TestNtPath(L"mapped_overwrite.dat");
-  ASSERT_WIN32_OK(core::WriteFileContents(path, payload));
-
-  // Declaration order: the view unmaps before the section handle closes.
-  core::UniqueHandle mapping;
-  core::UniqueViewOfFile view;
-  {
-    auto h_map = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
-                                       core::kShareAll, OPEN_EXISTING,
-                                       FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(h_map);
-    ::SetLastError(ERROR_SUCCESS);
-    mapping.reset(::CreateFileMappingW(h_map.value->get(), nullptr,
-                                       PAGE_READWRITE, 0, 0, nullptr));
-    const DWORD map_err = ::GetLastError();
-    ASSERT_TRUE(mapping.valid()) << core::FormatWin32Error(map_err);
-    ::SetLastError(ERROR_SUCCESS);
-    view.reset(::MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0,
-                               0, 0));
-    const DWORD view_err = ::GetLastError();
-    ASSERT_TRUE(view) << core::FormatWin32Error(view_err);
-  }
-
-  // The view is intentionally never dereferenced after this point: if a
-  // filesystem wrongly truncates the file, touching it would fault.
-  auto create_always =
-      core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(create_always);
-  EXPECT_WIN32_ERROR_CODE(create_always.error, ERROR_USER_MAPPED_FILE);
-  if (create_always) {
-    create_always.value->reset();
-  }
-
-  auto truncate =
-      core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
-                            TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(truncate);
-  EXPECT_WIN32_ERROR_CODE(truncate.error, ERROR_USER_MAPPED_FILE);
-  if (truncate) {
-    truncate.value->reset();
-  }
-
-  auto supersede = core::NtCreateFilePath(
-      nt_path, DELETE | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
-      core::kShareAll, nt::kFileSupersede, kSyncFile);
-  EXPECT_NT_STATUS(supersede.status, STATUS_USER_MAPPED_FILE);
-  if (supersede) {
-    supersede.value->reset();
-  }
-
-  view.reset();
-  mapping.reset();
-
-  EXPECT_TRUE(helpers::CheckFileContents(path, payload));
-
-  auto after_unmap =
-      core::CreateWin32FileEx(path, GENERIC_WRITE, core::kShareAll,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
-  ASSERT_WIN32_OK(after_unmap);
-  after_unmap.handle.reset();
-  EXPECT_TRUE(CheckFileSize(path, 0));
+// Spec: [MS-FSA] 2.1.5.1.2 / WDK MmCanFileBeTruncated -- a read-only
+// user-mapped data view (PAGE_READONLY / FILE_MAP_READ) also blocks
+// CREATE_ALWAYS, TRUNCATE_EXISTING, and FILE_SUPERSEDE with
+// STATUS_USER_MAPPED_FILE until unmapped.
+TEST_F(CreateOpenTest, OverwriteAndSupersedeOfReadOnlyUserMappedFileFail) {
+  VerifyOverwriteAndSupersedeOfMappedFileFail(
+      TestPath(L"mapped_overwrite_ro.dat"),
+      TestNtPath(L"mapped_overwrite_ro.dat"), GENERIC_READ, PAGE_READONLY,
+      FILE_MAP_READ);
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 / NtCreateFile & Win32 CreateFileW --
