@@ -31,6 +31,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
@@ -111,7 +112,10 @@ struct RaceStopGuard {
 
 void RunSizeMutationWorker(
     const std::shared_ptr<fstest::core::UniqueHandle> &dirty1_h,
-    const std::shared_ptr<std::atomic<DWORD>> &size_err) {
+    const std::shared_ptr<fstest::core::UniqueHandle> &worker_entered,
+    const std::shared_ptr<std::atomic<DWORD>> &size_err,
+    const std::shared_ptr<std::atomic<LONGLONG>> &observed_alloc) {
+  ::SetEvent(worker_entered->get());
   if (::FlushFileBuffers(dirty1_h->get()) == FALSE) {
     size_err->store(::GetLastError(), std::memory_order_release);
     return;
@@ -122,6 +126,11 @@ void RunSizeMutationWorker(
                                    sizeof(alloc)) == FALSE) {
     size_err->store(::GetLastError(), std::memory_order_release);
     return;
+  }
+  const auto mid_info = fstest::core::QueryStandardInfo(dirty1_h->get());
+  if (mid_info.ok()) {
+    observed_alloc->store(mid_info.value->allocation_size.QuadPart,
+                          std::memory_order_release);
   }
   LARGE_INTEGER eof{};
   eof.QuadPart = kFileSize;
@@ -272,12 +281,16 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   auto flush_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
   auto rename_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
   auto size_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto observed_alloc = std::make_shared<std::atomic<LONGLONG>>(-1);
+  auto size_entered =
+      std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
+          nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
   auto sib_stop = std::make_shared<std::atomic<bool>>(false);
   auto sib_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
   auto sib_iters = std::make_shared<std::atomic<int>>(0);
   auto sib_ready = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
       nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
-  ASSERT_TRUE(sib_ready->valid());
+  ASSERT_TRUE(size_entered->valid() && sib_ready->valid());
 
   ScopedWorker flush_worker(timeout_ms);
   ScopedWorker rename_worker(timeout_ms);
@@ -308,13 +321,17 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   // flushed it), and confirm rename_worker stays parked behind mapped.bin.
   ASSERT_EQ(::WaitForSingleObject(tree_opened->get(), timeout_ms),
             WAIT_OBJECT_0);
-  ::WaitForSingleObject(dirty2_flushed->get(), 100);
+  const DWORD dirty2_wait = ::WaitForSingleObject(dirty2_flushed->get(), 100);
+  EXPECT_TRUE(dirty2_wait == WAIT_OBJECT_0 || dirty2_wait == WAIT_TIMEOUT)
+      << "WaitForSingleObject(dirty2_flushed) failed: " << dirty2_wait;
   EXPECT_EQ(::WaitForSingleObject(rename_worker.native_handle(), 100),
             WAIT_TIMEOUT)
       << "MoveFileExW completed before releasing the stalled paging WriteFile";
 
-  ASSERT_TRUE(size_worker.Start(
-      [dirty1_h, size_err] { RunSizeMutationWorker(dirty1_h, size_err); }));
+  ASSERT_TRUE(
+      size_worker.Start([dirty1_h, size_entered, size_err, observed_alloc] {
+        RunSizeMutationWorker(dirty1_h, size_entered, size_err, observed_alloc);
+      }));
   const std::wstring sib_dir = mount.Path(L"sibling");
   ASSERT_TRUE(
       sibling_worker.Start([sib_dir, sib_stop, sib_err, sib_iters, sib_ready] {
@@ -324,6 +341,7 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
 
   // Proves Vcb->Resource stays unblocked for sibling creates/enumerations
   // while FlushAllCachedFcb remains stalled behind the gated paging WriteFile.
+  const DWORD size_rc = ::WaitForSingleObject(size_entered->get(), timeout_ms);
   const DWORD sib_rc = ::WaitForSingleObject(sib_ready->get(), timeout_ms);
   const DWORD rename_during_sib =
       ::WaitForSingleObject(rename_worker.native_handle(), 0);
@@ -337,6 +355,8 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(sibling_worker.Join(timeout_ms));
   fs->ClearHooks();
 
+  EXPECT_EQ(size_rc, WAIT_OBJECT_0)
+      << "Size-mutation worker did not start while paging WriteFile stalled";
   EXPECT_EQ(sib_rc, WAIT_OBJECT_0)
       << "Sibling ops starved while paging WriteFile was stalled";
   EXPECT_EQ(rename_during_sib, WAIT_TIMEOUT)
@@ -344,15 +364,16 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   EXPECT_EQ(sib_err->load(std::memory_order_acquire), ERROR_SUCCESS);
   EXPECT_EQ(flush_err->load(std::memory_order_acquire), ERROR_SUCCESS);
   EXPECT_EQ(size_err->load(std::memory_order_acquire), ERROR_SUCCESS);
+  EXPECT_EQ(observed_alloc->load(std::memory_order_acquire),
+            static_cast<LONGLONG>(kFileSize) * 2);
+  // Exercises the current pre-GAP-17 path where MoveFileExW permits renaming a
+  // directory with open descendants (the NTFS STATUS_ACCESS_DENIED contract is
+  // enforced separately in RenameDirectoryWithOpenCachedDescendantRejected).
   EXPECT_EQ(rename_err->load(std::memory_order_acquire), ERROR_SUCCESS);
   EXPECT_GE(paging_writes->load(std::memory_order_acquire), 1);
 
-  mapped_view->reset();
-  mapped_sec->reset();
-  mapped_h->reset();
-  dirty2_h.reset();
-  dirty1_h->reset();
-
+  // Verify mapped.bin and dirty2.bin backing bytes while their handles remain
+  // open so FlushAllCachedFcb is verified directly rather than cleanup flush.
   std::vector<uint8_t> stored;
   ASSERT_TRUE(fs->ReadNodeBytes(L"\\tree_renamed\\mapped.bin", &stored));
   EXPECT_EQ(stored.size(), kFileSize);
@@ -362,6 +383,17 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(fs->ReadNodeBytes(L"\\tree_renamed\\dirty2.bin", &stored));
   EXPECT_EQ(stored.size(), kFileSize);
   EXPECT_TRUE(AllBytesEqual(stored, 0x33u));
+
+  mapped_view->reset();
+  mapped_sec->reset();
+  mapped_h->reset();
+  dirty2_h.reset();
+  dirty1_h->reset();
+
+  stored.clear();
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\tree_renamed\\dirty1.bin", &stored));
+  EXPECT_EQ(stored.size(), kFileSize);
+  EXPECT_TRUE(AllBytesEqual(stored, 0x22u));
 }
 
 void FaultReadMappedFile(
@@ -465,6 +497,90 @@ TEST(PagingAndFcbLockSuite, SlowPagingIoRacesSubtreeRenameSiblingOpsAndSizes) {
   ASSERT_NO_FATAL_FAILURE(RunPagingWriteRenameRace(fs, mount, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunPagingReadFaultRace(fs, mount, timeout_ms));
 
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Tracked as GAP-17 in baselines/dokan_driver.json: per [MS-FSA] 2.1.5.15.12,
+// renaming a directory while descendant file handles stay open must fail with
+// STATUS_ACCESS_DENIED and leave the directory unchanged.
+TEST(PagingAndFcbLockSuite, RenameDirectoryWithOpenCachedDescendantRejected) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedDirectory(L"\\tree");
+  fs->SeedFile(L"\\tree\\dirty2.bin", std::vector<uint8_t>(kFileSize, 0x12u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle dirty2_h;
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(L"tree\\dirty2.bin"), 0x33u, &dirty2_h));
+  auto rename_h = OpenNtObject(
+      fstest::core::VerbatimToNtPath(mount.Path(L"tree")), DELETE | SYNCHRONIZE,
+      kShareAll, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(rename_h.ok()) << fstest::core::FormatNtStatus(rename_h.status);
+
+  const std::wstring nt_dst =
+      fstest::core::VerbatimToNtPath(mount.Path(L"tree_renamed"));
+  const auto res = fstest::core::SetRenameInfo(rename_h.value->get(), nt_dst,
+                                               nullptr, false);
+  EXPECT_EQ(res.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(res.status);
+  if (res.status == STATUS_ACCESS_DENIED) {
+    EXPECT_NE(::GetFileAttributesW(mount.Path(L"tree").c_str()),
+              INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(::GetFileAttributesW(mount.Path(L"tree_renamed").c_str()),
+              INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  }
+  rename_h.value->reset();
+  dirty2_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Tracked as GAP-32 in baselines/dokan_driver.json: IsCachedDescendantFcb uses
+// case-sensitive StartsWith, so opening \PARENT\TREE\dirty2.bin and renaming
+// \parent\tree on a default case-insensitive mount (nested beneath \parent so
+// neither the renamed directory FCB nor the SL_OPEN_TARGET_DIRECTORY parent FCB
+// shares a case-sensitive prefix; a root-level rename flushes everything via
+// targetFcb "\") skips flushing dirty2.bin before rename completes. Superseded
+// if GAP-17 starts rejecting open-descendant renames.
+TEST(PagingAndFcbLockSuite,
+     SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedDirectory(L"\\parent");
+  fs->SeedDirectory(L"\\parent\\tree");
+  fs->SeedFile(L"\\parent\\tree\\dirty2.bin",
+               std::vector<uint8_t>(kFileSize, 0x12u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle dirty2_h;
+  ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(
+      mount.Path(L"PARENT\\TREE\\dirty2.bin"), 0x33u, &dirty2_h));
+  std::vector<uint8_t> before;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\parent\\tree\\dirty2.bin", &before));
+  if (AllBytesEqual(before, 0x33u)) {
+    dirty2_h.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+    GTEST_SKIP() << "Modified page writer flushed dirty2.bin before rename";
+  }
+
+  ASSERT_NE(::MoveFileExW(mount.Path(L"parent\\tree").c_str(),
+                          mount.Path(L"parent\\tree_renamed").c_str(), 0),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(
+      fs->ReadNodeBytes(L"\\parent\\tree_renamed\\dirty2.bin", &stored));
+  EXPECT_EQ(stored.size(), kFileSize);
+  EXPECT_TRUE(AllBytesEqual(stored, 0x33u));
+
+  dirty2_h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
@@ -1139,15 +1255,43 @@ bool CreateEventMatchesKey(const EVENT_CONTEXT *ev, ULONG_PTR bytes_received,
   return ControllableFs::NormalizeKey(name) == want_key;
 }
 
+struct CleanupAckChannel {
+  fstest::core::UniqueHandle done;
+  std::atomic<bool> injected{false};
+  std::atomic<NTSTATUS> ack_status{STATUS_UNSUCCESSFUL};
+  std::atomic<bool> ack_timed_out{false};
+};
+
 struct RawCleanupPumpState {
   fstest::core::UniqueHandle disk;
   fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle dispatch_ready;
+  CleanupAckChannel share_cleanup;
+  CleanupAckChannel lock_cleanup;
   std::atomic<bool> stop{false};
-  std::atomic<bool> cleanup_injected{false};
+  std::atomic<bool> share_holder_assigned{false};
+  std::atomic<bool> lock_holder_assigned{false};
   std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
   std::atomic<bool> last_timed_out{false};
+  std::atomic<NTSTATUS> trailing_status{STATUS_SUCCESS};
+  std::atomic<bool> trailing_timed_out{false};
+  DWORD self_pid = 0;
   DWORD timeout_ms = 0;
 };
+
+void InjectFailingCleanupReply(HANDLE disk, EVENT_INFORMATION *reply,
+                               DWORD timeout_ms, CleanupAckChannel *channel) {
+  reply->Status = STATUS_IO_DEVICE_ERROR;
+  const FsctlOutcome ack =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply, sizeof(*reply),
+                       nullptr, 0, timeout_ms);
+  channel->ack_status.store(ack.status, std::memory_order_release);
+  channel->ack_timed_out.store(ack.timed_out, std::memory_order_release);
+  if (ack.ok()) {
+    channel->injected.store(true, std::memory_order_release);
+  }
+  ::SetEvent(channel->done.get());
+}
 
 void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
@@ -1170,7 +1314,8 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
       continue;
     }
     constexpr ULONG64 kDefaultContext = 1;
-    constexpr ULONG64 kTargetCleanupContext = 2;
+    constexpr ULONG64 kShareCleanupContext = 2;
+    constexpr ULONG64 kLockCleanupContext = 3;
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
     reply = EVENT_INFORMATION{};
     reply.SerialNumber = ev->SerialNumber;
@@ -1180,8 +1325,23 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
       continue;
     }
     if (ev->MajorFunction == kIrpMjCreate) {
-      if (CreateEventMatchesKey(ev, res.information, L"\\CLEANUP.BIN")) {
-        reply.Context = kTargetCleanupContext;
+      ::SetEvent(st->dispatch_ready.get());
+      constexpr ACCESS_MASK kRwAccess = FILE_READ_DATA | FILE_WRITE_DATA;
+      const bool is_self_rw =
+          ev->ProcessId == st->self_pid &&
+          (ev->Operation.Create.SecurityContext.DesiredAccess & kRwAccess) ==
+              kRwAccess;
+      if (is_self_rw && ev->Operation.Create.ShareAccess == 0 &&
+          CreateEventMatchesKey(ev, res.information, L"\\CLEANUP.BIN") &&
+          !st->share_holder_assigned.exchange(true,
+                                              std::memory_order_acq_rel)) {
+        reply.Context = kShareCleanupContext;
+      } else if (is_self_rw &&
+                 CreateEventMatchesKey(ev, res.information,
+                                       L"\\CLEANUP_LOCK.BIN") &&
+                 !st->lock_holder_assigned.exchange(
+                     true, std::memory_order_acq_rel)) {
+        reply.Context = kLockCleanupContext;
       } else {
         reply.Context = kDefaultContext;
       }
@@ -1189,15 +1349,16 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
       reply.Operation.Create.Information =
           static_cast<ULONG>(fstest::nt::kFileOpened);
     } else if (ev->MajorFunction == kIrpMjCleanup &&
-               ev->Context == kTargetCleanupContext &&
-               !st->cleanup_injected.load(std::memory_order_acquire)) {
-      reply.Status = STATUS_IO_DEVICE_ERROR;
-      const FsctlOutcome ack =
-          SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
-                           sizeof(reply), nullptr, 0, st->timeout_ms);
-      if (ack.ok()) {
-        st->cleanup_injected.store(true, std::memory_order_release);
-      }
+               ev->Context == kShareCleanupContext &&
+               !st->share_cleanup.injected.load(std::memory_order_acquire)) {
+      InjectFailingCleanupReply(st->disk.get(), &reply, st->timeout_ms,
+                                &st->share_cleanup);
+      continue;
+    } else if (ev->MajorFunction == kIrpMjCleanup &&
+               ev->Context == kLockCleanupContext &&
+               !st->lock_cleanup.injected.load(std::memory_order_acquire)) {
+      InjectFailingCleanupReply(st->disk.get(), &reply, st->timeout_ms,
+                                &st->lock_cleanup);
       continue;
     } else if (ev->MajorFunction == kIrpMjCleanup) {
       reply.Status = STATUS_SUCCESS;
@@ -1208,16 +1369,31 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     in_size = sizeof(reply);
   }
   if (in_ptr != nullptr) {
-    static_cast<void>(SendFsctlBounded(st->disk.get(),
-                                       FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
-                                       in_size, nullptr, 0, st->timeout_ms));
+    const FsctlOutcome trailing =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
+                         in_size, nullptr, 0, st->timeout_ms);
+    st->trailing_status.store(trailing.status, std::memory_order_release);
+    st->trailing_timed_out.store(trailing.timed_out, std::memory_order_release);
   }
+}
+
+void CloseHandleExpectSuccess(fstest::core::UniqueHandle *handle,
+                              const char *label) {
+  SCOPED_TRACE(label);
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtClose, nullptr);
+  const NTSTATUS st = ntdll.NtClose(handle->release());
+  EXPECT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
 }
 
 // Injects a failing NTSTATUS directly into DokanCompleteCleanup (in
 // sys/cleanup.c) via RawDriverSession, because DOKAN_OPERATIONS::Cleanup has a
-// void return type.
+// void return type, and verifies share-access and byte-range-lock teardown
+// still execute. Note: DokanCompleteCleanup currently copies EventInfo->Status
+// to Irp->IoStatus.Status, which user-mode NtClose cannot observe because
+// IopCloseFile discards IRP_MJ_CLEANUP's status.
 void RunRawCleanupStatusSubcase(DWORD timeout_ms) {
+  ASSERT_NE(fstest::core::Ntdll().NtClose, nullptr);
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
@@ -1242,8 +1418,16 @@ void RunRawCleanupStatusSubcase(DWORD timeout_ms) {
   st->disk = std::move(*opened_disk.value);
   st->pump_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                       /*bInitialState=*/FALSE, nullptr));
+  st->dispatch_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                          /*bInitialState=*/FALSE, nullptr));
+  st->share_cleanup.done.reset(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  st->lock_cleanup.done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                             /*bInitialState=*/FALSE, nullptr));
+  st->self_pid = ::GetCurrentProcessId();
   st->timeout_ms = timeout_ms;
-  ASSERT_TRUE(st->pump_ready.valid());
+  ASSERT_TRUE(st->pump_ready.valid() && st->dispatch_ready.valid() &&
+              st->share_cleanup.done.valid() && st->lock_cleanup.done.valid());
 
   ScopedWorker pump(timeout_ms);
   // Stop and release the session before ~ScopedWorker() joins so an early
@@ -1254,28 +1438,129 @@ void RunRawCleanupStatusSubcase(DWORD timeout_ms) {
 
   ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
             WAIT_OBJECT_0);
-  const std::wstring nt_file =
-      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\cleanup.bin";
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
-  while (!st->cleanup_injected.load(std::memory_order_acquire) &&
+  while (::WaitForSingleObject(st->dispatch_ready.get(), 0) != WAIT_OBJECT_0 &&
          ::GetTickCount64() < deadline) {
-    auto h = OpenNtObject(nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                          kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
-    if (h.ok()) {
-      h.value->reset();
-    }
-    if (!st->cleanup_injected.load(std::memory_order_acquire)) {
+    auto probe = OpenNtObject(nt_prefix + L"cleanup_probe.bin",
+                              FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                              FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(probe.ok()) << fstest::core::FormatNtStatus(probe.status);
+    ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*probe.value, "probe"));
+    if (::WaitForSingleObject(st->dispatch_ready.get(), 0) != WAIT_OBJECT_0) {
       WaitBoundedMs(10);
     }
   }
+  ASSERT_EQ(::WaitForSingleObject(st->dispatch_ready.get(), timeout_ms),
+            WAIT_OBJECT_0)
+      << "Raw pump did not observe IRP_MJ_CREATE before timeout";
+
+  // 1. Exclusive-share handle: failing cleanup reply must still remove share
+  // access so a subsequent exclusive open succeeds. Hold a metadata-only
+  // sibling handle open across h1 -> h_after so fcb->OpenCount stays >= 1 and
+  // DokanDispatchCreate invokes DokanCheckShareAccess rather than overwriting
+  // fcb->ShareAccess via IoSetShareAccess on a zero-count FCB.
+  const std::wstring nt_file = nt_prefix + L"cleanup.bin";
+  auto share_pin =
+      OpenNtObject(nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(share_pin.ok()) << fstest::core::FormatNtStatus(share_pin.status);
+  auto h1 =
+      OpenNtObject(nt_file, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                   /*share_access=*/0,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h1.ok()) << fstest::core::FormatNtStatus(h1.status);
+  auto h_conflict =
+      OpenNtObject(nt_file, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_EQ(h_conflict.status, STATUS_SHARING_VIOLATION)
+      << fstest::core::FormatNtStatus(h_conflict.status);
+  if (h_conflict.ok()) {
+    h_conflict.value->reset();
+  }
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*h1.value, "cleanup h1"));
+  ASSERT_EQ(::WaitForSingleObject(st->share_cleanup.done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  EXPECT_FALSE(st->share_cleanup.ack_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st->share_cleanup.ack_status.load(std::memory_order_acquire),
+            STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->share_cleanup.ack_status.load(std::memory_order_acquire));
+  EXPECT_TRUE(st->share_cleanup.injected.load(std::memory_order_acquire));
+
+  auto h_after =
+      OpenNtObject(nt_file, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                   /*share_access=*/0,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_EQ(h_after.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(h_after.status);
+  ASSERT_NO_FATAL_FAILURE(
+      CloseHandleExpectSuccess(&*h_after.value, "cleanup h_after"));
+  ASSERT_NO_FATAL_FAILURE(
+      CloseHandleExpectSuccess(&*share_pin.value, "cleanup share_pin"));
+
+  // 2. Exclusive byte-range lock: failing cleanup reply must still invoke
+  // FsRtlFastUnlockAll so another handle can acquire the range immediately.
+  const std::wstring nt_lock_file = nt_prefix + L"cleanup_lock.bin";
+  auto l1 = OpenNtObject(
+      nt_lock_file, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(l1.ok()) << fstest::core::FormatNtStatus(l1.status);
+  OVERLAPPED lock_ov{};
+  constexpr DWORD kLockLen = 64u;
+  ASSERT_NE(::LockFileEx(l1.value->get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLockLen,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  auto l2 = OpenNtObject(
+      nt_lock_file, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(l2.ok()) << fstest::core::FormatNtStatus(l2.status);
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(::LockFileEx(l2.value->get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLockLen,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_LOCK_VIOLATION));
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*l1.value, "lock l1"));
+  ASSERT_EQ(::WaitForSingleObject(st->lock_cleanup.done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  EXPECT_FALSE(st->lock_cleanup.ack_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st->lock_cleanup.ack_status.load(std::memory_order_acquire),
+            STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->lock_cleanup.ack_status.load(std::memory_order_acquire));
+  EXPECT_TRUE(st->lock_cleanup.injected.load(std::memory_order_acquire));
+  EXPECT_NE(::LockFileEx(l2.value->get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLockLen,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_NE(::UnlockFileEx(l2.value->get(), /*dwReserved=*/0, kLockLen,
+                           /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*l2.value, "lock l2"));
+
+  EXPECT_FALSE(st->last_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st->last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->last_status.load(std::memory_order_acquire));
   release_guard.ReleaseNow();
   ASSERT_TRUE(pump.Join(timeout_ms));
-  EXPECT_TRUE(st->cleanup_injected.load(std::memory_order_acquire))
-      << "Raw pump never injected failing reply for \\cleanup.bin (last_status="
-      << fstest::core::FormatNtStatus(
-             st->last_status.load(std::memory_order_acquire))
-      << ", timed_out=" << st->last_timed_out.load(std::memory_order_acquire)
-      << ")";
+  EXPECT_FALSE(st->last_timed_out.load(std::memory_order_acquire));
+  EXPECT_FALSE(st->trailing_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS trailing_st =
+      st->trailing_status.load(std::memory_order_acquire);
+  EXPECT_TRUE(trailing_st == STATUS_SUCCESS ||
+              trailing_st == STATUS_NO_SUCH_DEVICE ||
+              trailing_st == STATUS_DEVICE_REMOVED)
+      << fstest::core::FormatNtStatus(trailing_st);
   ASSERT_TRUE(release_guard.released);
   slot_guard.Disarm();
 }
@@ -1297,11 +1582,25 @@ TEST(PagingAndFcbLockSuite, CallbackFailureStatusPathsRemainClean) {
   ASSERT_NO_FATAL_FAILURE(RunRawCleanupStatusSubcase(timeout_ms));
 }
 
-// Known dokan3.sys root-FCB poisoning bug tracked as GAP-10 (#1459) in
-// baselines/dokan_driver.json: DokanDispatchCleanup transfers
-// DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root
-// FCB, poisoning subsequent opens with STATUS_DELETE_PENDING.
-TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
+struct RootAliasCase {
+  const char *name;
+  const wchar_t *child_suffix;
+  const wchar_t *suffix;
+  bool relative_to_root;
+};
+
+fstest::core::NtResult<fstest::core::UniqueHandle> OpenRootAlias(
+    const std::wstring &root_nt, HANDLE root_pin, const RootAliasCase &tc,
+    ACCESS_MASK access, ULONG create_options) {
+  if (tc.relative_to_root) {
+    return fstest::core::NtCreateFilePath(tc.suffix, access,
+                                          FILE_ATTRIBUTE_NORMAL, kShareAll,
+                                          FILE_OPEN, create_options, root_pin);
+  }
+  return OpenNtObject(root_nt + tc.suffix, access, kShareAll, create_options);
+}
+
+void RunRootDeleteOnCloseCases(const std::vector<RootAliasCase> &cases) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"RootDocVol");
 
@@ -1318,21 +1617,10 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
       fstest::core::VerbatimToNtPath(mount.mount_point());
   ASSERT_TRUE(root_nt.ends_with(L'\\')) << fstest::core::WideToUtf8(root_nt);
 
-  struct RootAliasCase {
-    const char *name;
-    const wchar_t *suffix;
-  };
-  const std::array<RootAliasCase, 3> cases = {{
-      {"root", L""},
-      {"root_index_allocation", L"::$INDEX_ALLOCATION"},
-      {"root_i30_index_allocation", L":$I30:$INDEX_ALLOCATION"},
-  }};
-
   for (const auto &tc : cases) {
     SCOPED_TRACE(tc.name);
     fs->ClearCleanupRecords();
-
-    const std::wstring alias_nt = root_nt + tc.suffix;
+    const bool is_distinct_alias = (tc.suffix[0] != L'\0');
 
     // Hold a sibling FILE_READ_ATTRIBUTES handle on the root (and on the
     // specific alias when distinct) so the kernel FCB stays pinned across close
@@ -1342,33 +1630,45 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
                      FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
     ASSERT_TRUE(root_pin.ok()) << fstest::core::FormatNtStatus(root_pin.status);
     fstest::core::UniqueHandle alias_pin;
-    if (alias_nt != root_nt) {
+    if (is_distinct_alias) {
       auto pin =
-          OpenNtObject(alias_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-                       FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+          OpenRootAlias(root_nt, root_pin.value->get(), tc,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
       ASSERT_TRUE(pin.ok()) << fstest::core::FormatNtStatus(pin.status);
       alias_pin = std::move(*pin.value);
     }
 
-    auto doc_open = OpenNtObject(
-        alias_nt, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-        FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE |
-            FILE_SYNCHRONOUS_IO_NONALERT);
-    // Accept either STATUS_SUCCESS (suppressing DOKAN_DELETE_ON_CLOSE on the
-    // root FCB) or STATUS_CANNOT_DELETE (WDK FastFAT / [MS-FSA] create-time
-    // rejection of root FILE_DELETE_ON_CLOSE).
-    ASSERT_TRUE(doc_open.status == STATUS_SUCCESS ||
-                doc_open.status == STATUS_CANNOT_DELETE)
+    auto doc_open = OpenRootAlias(root_nt, root_pin.value->get(), tc,
+                                  DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE |
+                                      FILE_SYNCHRONOUS_IO_NONALERT);
+    // Match NTFS (verified on Windows 10 19045 and Windows 11 26200): root
+    // FILE_DELETE_ON_CLOSE returns STATUS_SUCCESS without setting
+    // DeletePending on the root FCB.
+    ASSERT_EQ(doc_open.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(doc_open.status);
-    if (doc_open.ok()) {
-      doc_open.value->reset();
+    doc_open.value->reset();
+
+    const auto root_std =
+        fstest::core::QueryStandardInfo(root_pin.value->get());
+    EXPECT_EQ(root_std.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(root_std.status);
+    if (root_std.ok()) {
+      EXPECT_EQ(root_std.value->delete_pending, FALSE);
+    }
+    if (alias_pin.valid()) {
+      const auto alias_std = fstest::core::QueryStandardInfo(alias_pin.get());
+      EXPECT_EQ(alias_std.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(alias_std.status);
+      if (alias_std.ok()) {
+        EXPECT_EQ(alias_std.value->delete_pending, FALSE);
+      }
     }
 
-    // Immediately re-open the tested root path, re-open "\", and create a child
-    // file while the sibling pin holds the FCB alive.
-    auto reopen_alias =
-        OpenNtObject(alias_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-                     FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    auto reopen_alias = OpenRootAlias(
+        root_nt, root_pin.value->get(), tc, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
     EXPECT_EQ(reopen_alias.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(reopen_alias.status);
     if (reopen_alias.ok()) {
@@ -1384,64 +1684,170 @@ TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
       reopen_root.value->reset();
     }
 
-    const std::wstring child_path = mount.Path(L"after_root_doc.txt");
+    const std::wstring child_path = mount.Path(
+        std::wstring(L"after_root_doc_") + tc.child_suffix + L".txt");
     fstest::core::UniqueHandle child(
         ::CreateFileW(child_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
-                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     EXPECT_TRUE(child.valid())
         << fstest::core::FormatWin32Error(::GetLastError());
     child.reset();
 
-    // Release sibling pins so last-handle Cleanup also runs and is audited for
-    // spurious DeletePending == TRUE on the volume root.
     alias_pin.reset();
     root_pin.value->reset();
 
+    size_t root_cleanups = 0;
     for (const auto &rec : fs->SnapshotCleanupRecords()) {
       if (rec.node_id == ControllableFs::kRootNodeId ||
           ControllableFs::IsVolumeRootPath(rec.path)) {
+        ++root_cleanups;
         EXPECT_FALSE(rec.delete_pending)
             << "Cleanup reported DeletePending == TRUE for root path '"
             << fstest::core::WideToUtf8(rec.path) << "'";
       }
     }
+    const size_t expected_cleanups = is_distinct_alias ? 3u : 2u;
+    EXPECT_GE(root_cleanups, expected_cleanups);
   }
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known dokan3.sys FCB AllocationSize clamp gap tracked as GAP-11 (#1411) in
-// baselines/dokan_driver.json: DokanCompleteQueryInformation copies
-// AllocationSize = 0 verbatim into AdvancedFCBHeader.AllocationSize, causing
-// DokanCommonLockControl to skip oplock breaks for byte-range locks past offset
-// 0 on zero-allocated placeholder files.
 TEST(PagingAndFcbLockSuite,
-     PlaceholderZeroAllocationSizeStillBreaksReadOplock) {
+     VolumeRootIndexAllocationAliasesOpenAndCreateChild) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RootAliasVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring root_nt =
+      fstest::core::VerbatimToNtPath(mount.mount_point());
+  auto root_pin =
+      OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(root_pin.ok()) << fstest::core::FormatNtStatus(root_pin.status);
+
+  const std::array<RootAliasCase, 5> cases = {{
+      {"root", L"root", L"", false},
+      {"abs_idx", L"abs_idx", L"::$INDEX_ALLOCATION", false},
+      {"abs_i30", L"abs_i30", L":$I30:$INDEX_ALLOCATION", false},
+      {"rel_idx", L"rel_idx", L"::$INDEX_ALLOCATION", true},
+      {"rel_i30", L"rel_i30", L":$I30:$INDEX_ALLOCATION", true},
+  }};
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    auto h = OpenRootAlias(root_nt, root_pin.value->get(), tc,
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_EQ(h.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(h.status);
+    if (h.ok()) {
+      h.value->reset();
+    }
+    const std::wstring child_path =
+        mount.Path(std::wstring(L"alias_smoke_") + tc.child_suffix + L".txt");
+    fstest::core::UniqueHandle child(
+        ::CreateFileW(child_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(child.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+  root_pin.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Known dokan3.sys root-FCB poisoning bug tracked as GAP-10 (#1459) in
+// baselines/dokan_driver.json: DokanDispatchCleanup transfers
+// DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root
+// FCB, poisoning subsequent opens with STATUS_DELETE_PENDING.
+TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
+  RunRootDeleteOnCloseCases({{"root", L"root", L"", false}});
+}
+
+TEST(PagingAndFcbLockSuite,
+     VolumeRootIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb) {
+  RunRootDeleteOnCloseCases({
+      {"root_index_allocation", L"abs_idx", L"::$INDEX_ALLOCATION", false},
+      {"root_i30_index_allocation", L"abs_i30", L":$I30:$INDEX_ALLOCATION",
+       false},
+  });
+}
+
+TEST(PagingAndFcbLockSuite,
+     VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb) {
+  RunRootDeleteOnCloseCases({
+      {"rel_index_allocation", L"rel_idx", L"::$INDEX_ALLOCATION", true},
+      {"rel_i30_index_allocation", L"rel_i30", L":$I30:$INDEX_ALLOCATION",
+       true},
+  });
+}
+
+constexpr DWORD kXfailOplockWaitMs = 5000u;
+
+void AssertPlaceholderSizesForClass(HANDLE h,
+                                    fstest::nt::FileInfoClass info_class) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+  if (info_class == fstest::nt::FileInfoClass::FileStandardInformation) {
+    const auto info = fstest::core::QueryStandardInfo(h);
+    ASSERT_EQ(info.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(info.status);
+    ASSERT_EQ(info.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(kFileSize));
+    ASSERT_EQ(info.value->allocation_size.QuadPart, 0);
+  } else if (info_class == fstest::nt::FileInfoClass::FileAllInformation) {
+    std::array<uint64_t, 128> buf{};
+    fstest::nt::IoStatusBlock iosb{};
+    const NTSTATUS st = ntdll.NtQueryInformationFile(
+        h, &iosb, buf.data(), static_cast<ULONG>(sizeof(buf)), info_class);
+    ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+    ASSERT_GE(iosb.information, sizeof(fstest::nt::FileAllInfo));
+    const auto *info =
+        reinterpret_cast<const fstest::nt::FileAllInfo *>(buf.data());
+    ASSERT_EQ(info->standard_information.end_of_file.QuadPart,
+              static_cast<LONGLONG>(kFileSize));
+    ASSERT_EQ(info->standard_information.allocation_size.QuadPart, 0);
+  } else if (info_class ==
+             fstest::nt::FileInfoClass::FileNetworkOpenInformation) {
+    const auto info =
+        fstest::core::QueryFixedFileInfo<fstest::nt::FileNetworkOpenInfo>(
+            h, info_class);
+    ASSERT_EQ(info.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(info.status);
+    ASSERT_EQ(info.value->end_of_file.QuadPart,
+              static_cast<LONGLONG>(kFileSize));
+    ASSERT_EQ(info.value->allocation_size.QuadPart, 0);
+  } else {
+    FAIL() << "Unsupported FileInfoClass: " << static_cast<int>(info_class);
+  }
+}
+
+void RunPlaceholderOplockBreakCase(const char *label, const wchar_t *rel_name,
+                                   fstest::nt::FileInfoClass prime_class,
+                                   DWORD break_wait_ms, DWORD timeout_ms) {
+  SCOPED_TRACE(label);
   auto fs = ControllableFs::Create(L"PlaceholderVol");
-  fs->SeedFile(L"\\placeholder.bin", std::vector<uint8_t>(kFileSize, 0x7Eu));
-  ASSERT_TRUE(fs->SetNodeAllocationSize(L"\\placeholder.bin",
-                                        DOKAN_ALLOCATION_SIZE_ZERO));
+  const std::wstring key = std::wstring(L"\\") + rel_name;
+  fs->SeedFile(key, std::vector<uint8_t>(kFileSize, 0x7Eu));
+  ASSERT_TRUE(fs->SetNodeAllocationSize(key, DOKAN_ALLOCATION_SIZE_ZERO));
 
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  const std::wstring path = mount.Path(L"placeholder.bin");
+  const std::wstring path = mount.Path(rel_name);
   fstest::core::UniqueHandle h1(::CreateFileW(
       path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
   ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
 
-  // Populate AdvancedFCBHeader.AllocationSize via FileStandardInformation and
-  // confirm userland reported AllocationSize == 0 for the 64 KiB placeholder.
-  const auto std_info = fstest::core::QueryStandardInfo(h1.get());
-  ASSERT_EQ(std_info.status, STATUS_SUCCESS)
-      << fstest::core::FormatNtStatus(std_info.status);
-  ASSERT_EQ(std_info.value->end_of_file.QuadPart,
-            static_cast<LONGLONG>(kFileSize));
-  ASSERT_EQ(std_info.value->allocation_size.QuadPart, 0);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertPlaceholderSizesForClass(h1.get(), prime_class));
 
   AsyncRequestGuard oplock_guard;
   ASSERT_TRUE(StartPendingOplockRequest(h1.get(), OPLOCK_LEVEL_CACHE_READ,
@@ -1451,7 +1857,8 @@ TEST(PagingAndFcbLockSuite,
       ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   ASSERT_TRUE(h2.valid()) << fstest::core::FormatWin32Error(::GetLastError());
-  ASSERT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(), 0),
+  ASSERT_EQ(::WaitForSingleObject(oplock_guard.req->event.get(),
+                                  GetTestConfig().negative_wait_ms),
             WAIT_TIMEOUT);
 
   // Acquiring a byte-range lock at offset 4096 (within logical EndOfFile) must
@@ -1470,26 +1877,182 @@ TEST(PagingAndFcbLockSuite,
   DWORD break_err = ERROR_SUCCESS;
   DWORD out_bytes = 0;
   const auto break_wait = WaitOverlappedError(
-      h1.get(), oplock_guard.req.get(), timeout_ms, &break_err, &out_bytes);
+      h1.get(), oplock_guard.req.get(), break_wait_ms, &break_err, &out_bytes);
   if (break_wait) {
     EXPECT_EQ(break_err, ERROR_SUCCESS)
         << fstest::core::FormatWin32Error(break_err);
-    if (break_err == ERROR_SUCCESS &&
-        out_bytes >= sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)) {
-      const auto *out = reinterpret_cast<const REQUEST_OPLOCK_OUTPUT_BUFFER *>(
-          oplock_guard.req->buf.ptr);
-      EXPECT_EQ(out->NewOplockLevel, 0u);
+    if (break_err == ERROR_SUCCESS) {
+      EXPECT_GE(out_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+      if (out_bytes >= sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)) {
+        const auto *out =
+            reinterpret_cast<const REQUEST_OPLOCK_OUTPUT_BUFFER *>(
+                oplock_guard.req->buf.ptr);
+        EXPECT_EQ(out->OriginalOplockLevel,
+                  static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
+        EXPECT_EQ(out->NewOplockLevel, 0u);
+        EXPECT_EQ(out->Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+      }
     }
   }
   EXPECT_TRUE(break_wait)
       << "Read oplock did not break on byte-range lock when AllocationSize == "
          "0";
 
-  static_cast<void>(::UnlockFileEx(h2.get(), /*dwReserved=*/0, kLockLength,
-                                   /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov));
+  EXPECT_NE(::UnlockFileEx(h2.get(), /*dwReserved=*/0, kLockLength,
+                           /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
   h2.reset();
   oplock_guard.CancelAndDrain();
   h1.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite,
+     PlaceholderZeroAllocationSizeReportsZeroAcrossInfoClasses) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PlaceholderInfoVol");
+  fs->SeedFile(L"\\placeholder.bin", std::vector<uint8_t>(kFileSize, 0x7Eu));
+  ASSERT_TRUE(fs->SetNodeAllocationSize(L"\\placeholder.bin",
+                                        DOKAN_ALLOCATION_SIZE_ZERO));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"placeholder.bin");
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(AssertPlaceholderSizesForClass(
+      h.get(), fstest::nt::FileInfoClass::FileStandardInformation));
+  ASSERT_NO_FATAL_FAILURE(AssertPlaceholderSizesForClass(
+      h.get(), fstest::nt::FileInfoClass::FileAllInformation));
+  ASSERT_NO_FATAL_FAILURE(AssertPlaceholderSizesForClass(
+      h.get(), fstest::nt::FileInfoClass::FileNetworkOpenInformation));
+  h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Known dokan3.sys FCB AllocationSize clamp gap tracked as GAP-11 (#1411) in
+// baselines/dokan_driver.json: DokanCompleteQueryInformation copies
+// AllocationSize = 0 verbatim into AdvancedFCBHeader.AllocationSize, causing
+// DokanCommonLockControl to skip oplock breaks for byte-range locks past offset
+// 0 on zero-allocated placeholder files.
+TEST(PagingAndFcbLockSuite,
+     PlaceholderZeroAllocationSizeStillBreaksReadOplock) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::min<DWORD>(timeout_ms, kXfailOplockWaitMs);
+  RunPlaceholderOplockBreakCase(
+      "FileStandardInformation", L"placeholder.bin",
+      fstest::nt::FileInfoClass::FileStandardInformation, wait_ms, timeout_ms);
+}
+
+TEST(PagingAndFcbLockSuite,
+     PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::min<DWORD>(timeout_ms, kXfailOplockWaitMs);
+  RunPlaceholderOplockBreakCase("FileAllInformation", L"placeholder_all.bin",
+                                fstest::nt::FileInfoClass::FileAllInformation,
+                                wait_ms, timeout_ms);
+  RunPlaceholderOplockBreakCase(
+      "FileNetworkOpenInformation", L"placeholder_net.bin",
+      fstest::nt::FileInfoClass::FileNetworkOpenInformation, wait_ms,
+      timeout_ms);
+}
+
+TEST(PagingAndFcbLockSuite,
+     PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PlaceholderRevVol");
+  fs->SeedFile(L"\\placeholder.bin", std::vector<uint8_t>(kFileSize, 0x7Eu));
+  ASSERT_TRUE(fs->SetNodeAllocationSize(L"\\placeholder.bin",
+                                        DOKAN_ALLOCATION_SIZE_ZERO));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"placeholder.bin");
+  fstest::core::UniqueHandle h1(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  fstest::core::UniqueHandle h2(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h1.valid() && h2.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_NO_FATAL_FAILURE(AssertPlaceholderSizesForClass(
+      h1.get(), fstest::nt::FileInfoClass::FileStandardInformation));
+  constexpr DWORD kLockLength = 64u;
+  OVERLAPPED lock_ov{};
+  lock_ov.Offset = kBlockSize;
+  ASSERT_NE(::LockFileEx(h2.get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLockLength,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+  const IoctlOutcome res = SendIoctlBounded(
+      h1.get(), FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf), &out_buf,
+      sizeof(out_buf), std::min<DWORD>(timeout_ms, kXfailOplockWaitMs));
+  EXPECT_FALSE(res.timed_out);
+  EXPECT_FALSE(res.succeeded);
+  EXPECT_EQ(res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+      << fstest::core::FormatWin32Error(res.win32_error);
+
+  EXPECT_NE(::UnlockFileEx(h2.get(), /*dwReserved=*/0, kLockLength,
+                           /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  h2.reset();
+  h1.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite,
+     PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PlaceholderMapVol");
+  fs->SeedFile(L"\\placeholder.bin", std::vector<uint8_t>(kFileSize, 0x7Eu));
+  ASSERT_TRUE(fs->SetNodeAllocationSize(L"\\placeholder.bin",
+                                        DOKAN_ALLOCATION_SIZE_ZERO));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"placeholder.bin");
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle sec(::CreateFileMappingW(
+      h.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(sec.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+      sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(view.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Re-prime AdvancedFCBHeader.AllocationSize to 0 after section creation.
+  ASSERT_NO_FATAL_FAILURE(AssertPlaceholderSizesForClass(
+      h.get(), fstest::nt::FileInfoClass::FileStandardInformation));
+  const auto trunc = fstest::core::SetAllocationSizeNt(h.get(), 0);
+  EXPECT_EQ(trunc.status, STATUS_USER_MAPPED_FILE)
+      << fstest::core::FormatNtStatus(trunc.status);
+
+  view.reset();
+  sec.reset();
+  h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
@@ -1498,7 +2061,7 @@ TEST(PagingAndFcbLockSuite,
 // pool leaks surface under Driver Verifier and pool-delta checks.
 TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
-  const int file_count = std::max(GetTestConfig().iterations, 1);
+  const int file_count = std::max(GetTestConfig().iterations, 2);
   auto fs = ControllableFs::Create(L"LockChurnVol");
 
   ScopedMount mount;
@@ -1551,20 +2114,43 @@ TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
     ASSERT_TRUE(h2.valid()) << "i=" << i << ": "
                             << fstest::core::FormatWin32Error(::GetLastError());
 
-    DWORD bytes_read = 0;
+    constexpr uint8_t kSentinel = 0xA5u;
+    read_buf.fill(kSentinel);
+    DWORD bytes_read = 0xDEADBEEFu;
+    ::SetLastError(ERROR_SUCCESS);
     EXPECT_EQ(::ReadFile(h2.get(), read_buf.data(), kLockLength, &bytes_read,
                          nullptr),
               FALSE)
         << "i=" << i;
     EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_LOCK_VIOLATION))
         << "i=" << i;
-    h2.reset();
+    EXPECT_EQ(bytes_read, 0u) << "i=" << i;
+    EXPECT_TRUE(std::all_of(read_buf.begin(), read_buf.end(),
+                            [](uint8_t b) { return b == kSentinel; }))
+        << "i=" << i;
 
-    ASSERT_NE(::UnlockFileEx(h1.get(), /*dwReserved=*/0, kLockLength,
-                             /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+    if ((i % 2) == 0) {
+      ASSERT_NE(::UnlockFileEx(h1.get(), /*dwReserved=*/0, kLockLength,
+                               /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+                FALSE)
+          << "i=" << i << ": "
+          << fstest::core::FormatWin32Error(::GetLastError());
+    } else {
+      // Close without explicit unlock to verify FsRtlFastUnlockAll on cleanup.
+      h1.reset();
+    }
+
+    LARGE_INTEGER zero{};
+    ASSERT_NE(::SetFilePointerEx(h2.get(), zero, nullptr, FILE_BEGIN), FALSE);
+    bytes_read = 0;
+    EXPECT_NE(::ReadFile(h2.get(), read_buf.data(), kLockLength, &bytes_read,
+                         nullptr),
               FALSE)
         << "i=" << i << ": "
         << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(bytes_read, kLockLength) << "i=" << i;
+    EXPECT_EQ(read_buf, write_buf) << "i=" << i;
+    h2.reset();
     h1.reset();
   }
 
@@ -1583,6 +2169,107 @@ TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
   EXPECT_GE(after_metrics.fcb_allocations, after_metrics.fcb_deletions);
   EXPECT_LE(LiveFcbCount(after_metrics), live_before + kAllowedLiveSlack);
 
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Tracked as GAP-31 in baselines/dokan_driver.json: DokanDispatchWrite omits
+// FsRtlCheckLockForWriteAccess, letting non-paging writes succeed across
+// another handle's exclusive or shared byte-range lock.
+TEST(PagingAndFcbLockSuite,
+     ExclusiveAndSharedByteRangeLockRejectsConflictingWrite) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr DWORD kLockLength = 64u;
+  auto fs = ControllableFs::Create(L"WriteLockVol");
+  fs->SeedFile(L"\\locked.bin", std::vector<uint8_t>(kLockLength, 0x3Cu));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"locked.bin");
+  fstest::core::UniqueHandle h1(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle h2(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h1.valid() && h2.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto write_at_zero = [](HANDLE h, uint8_t fill, DWORD len,
+                          DWORD *written_out) {
+    std::vector<uint8_t> buf(len, fill);
+    LARGE_INTEGER zero{};
+    if (::SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) == FALSE) {
+      return FALSE;
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    return ::WriteFile(h, buf.data(), len, written_out, nullptr);
+  };
+  auto expect_rejected_write = [&](uint8_t fill, DWORD len,
+                                   uint8_t expected_byte) {
+    DWORD rejected_written = 0xDEADBEEFu;
+    EXPECT_EQ(write_at_zero(h2.get(), fill, len, &rejected_written), FALSE);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_LOCK_VIOLATION));
+    EXPECT_EQ(rejected_written, 0u);
+    std::vector<uint8_t> current;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\locked.bin", &current));
+    EXPECT_EQ(current.size(), kLockLength);
+    EXPECT_TRUE(AllBytesEqual(current, expected_byte));
+  };
+  // Exceed EVENT_CONTEXT_MAX_SIZE so DokanDispatchWrite's large-write branch
+  // is exercised alongside the inline branch.
+  constexpr DWORD kLargeWriteLength = DWORD{EVENT_CONTEXT_MAX_SIZE};
+
+  OVERLAPPED lock_ov{};
+  ASSERT_NE(::LockFileEx(h1.get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLockLength,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  expect_rejected_write(0x5Au, kLockLength, 0x3Cu);
+  expect_rejected_write(0x5Bu, kLargeWriteLength, 0x3Cu);
+
+  ASSERT_NE(::UnlockFileEx(h1.get(), /*dwReserved=*/0, kLockLength,
+                           /*nNumberOfBytesToUnlockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  DWORD written = 0;
+  ASSERT_NE(write_at_zero(h2.get(), 0x5Au, kLockLength, &written), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(written, kLockLength);
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\locked.bin", &stored));
+  EXPECT_TRUE(AllBytesEqual(stored, 0x5Au));
+
+  // Shared lock allows concurrent reads while still rejecting writes.
+  ASSERT_NE(::LockFileEx(h1.get(), LOCKFILE_FAIL_IMMEDIATELY, /*dwReserved=*/0,
+                         kLockLength, /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  LARGE_INTEGER zero{};
+  ASSERT_NE(::SetFilePointerEx(h2.get(), zero, nullptr, FILE_BEGIN), FALSE);
+  std::array<uint8_t, kLockLength> read_buf{};
+  DWORD read_bytes = 0;
+  EXPECT_NE(
+      ::ReadFile(h2.get(), read_buf.data(), kLockLength, &read_bytes, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(read_bytes, kLockLength);
+  EXPECT_TRUE(std::all_of(read_buf.begin(), read_buf.end(),
+                          [](uint8_t b) { return b == 0x5Au; }));
+
+  expect_rejected_write(0x7Bu, kLockLength, 0x5Au);
+  expect_rejected_write(0x7Cu, kLargeWriteLength, 0x5Au);
+
+  h1.reset();
+  written = 0;
+  EXPECT_NE(write_at_zero(h2.get(), 0x7Bu, kLockLength, &written), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(written, kLockLength);
+  h2.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 

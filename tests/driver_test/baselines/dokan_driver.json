@@ -16,6 +16,10 @@
           "gap": "GAP-03",
           "os_max_build": 26100
         },
+        "CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose": {
+          "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after cancellation without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461; on build 26100, #1497 can also delay completion until timeout).",
+          "gap": "GAP-06"
+        },
         "CancelSuite.PendingRetryIrpOplockCancelRaces": {
           "reason": "Build 26100 (Windows Server 2025): canceling an oplock-break-wait IRP_MJ_CREATE hangs the guest past the 300 s idle timeout (#1496).",
           "gap": "GAP-01",
@@ -96,8 +100,8 @@
           "reason": "DokanDiskUserFsRequest dispatches FSCTL_GET_VOLUME_METRICS without enforcing caller authorization (#1401).",
           "gap": "GAP-07"
         },
-        "NotificationSuite.AncestorDirectoryRenameUpdatesDescendantWatchers": {
-          "reason": "DokanRenameFcb (sys/util/fcb.c) updates only the renamed directory FCB FileName and leaves open descendant FCB names unchanged, so descendant watchers miss post-rename notifications after an ancestor rename.",
+        "NotificationSuite.AncestorDirectoryRenameWithOpenDescendantRejected": {
+          "reason": "DokanDispatchSetInformation does not reject renaming a directory while descendant watcher or file handles remain open with STATUS_ACCESS_DENIED ([MS-FSA] 2.1.5.15.12), leaving open descendant FCB names stale.",
           "gap": "GAP-17"
         },
         "NotificationSuite.NotifyPathAfterUnmountReturnsFalse": {
@@ -116,12 +120,44 @@
           "reason": "FSCTL_NOTIFY_PATH (sys/fscontrol.c) validates only outer buffer bounds and returns STATUS_SUCCESS for zero-length, odd-byte-length, and non-rooted paths.",
           "gap": "GAP-16"
         },
+        "PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite": {
+          "reason": "DokanDispatchWrite does not call FsRtlCheckLockForWriteAccess, so non-paging writes overlapping another handle's exclusive or shared byte-range lock succeed instead of failing with ERROR_LOCK_VIOLATION.",
+          "gap": "GAP-31"
+        },
+        "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery": {
+          "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize for FileAllInformation and FileNetworkOpenInformation, skipping oplock breaks for byte-range locks (#1411).",
+          "gap": "GAP-11"
+        },
+        "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation": {
+          "reason": "DokanCompleteQueryInformation leaves AdvancedFCBHeader.AllocationSize at 0, so FileAllocationInformation truncation to 0 skips MmCanFileBeTruncated instead of returning STATUS_USER_MAPPED_FILE (#1411).",
+          "gap": "GAP-11"
+        },
+        "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked": {
+          "reason": "DokanCompleteQueryInformation leaves AdvancedFCBHeader.AllocationSize at 0, so FsRtlCheckLockForOplockRequest ignores an existing byte-range lock past offset 0 instead of returning ERROR_OPLOCK_NOT_GRANTED (#1411).",
+          "gap": "GAP-11"
+        },
         "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock": {
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize, causing DokanCommonLockControl to skip oplock breaks for byte-range locks (#1411).",
           "gap": "GAP-11"
         },
+        "PagingAndFcbLockSuite.RenameDirectoryWithOpenCachedDescendantRejected": {
+          "reason": "DokanDispatchSetInformation permits renaming a directory while a descendant file handle stays open instead of returning STATUS_ACCESS_DENIED ([MS-FSA] 2.1.5.15.12).",
+          "gap": "GAP-17"
+        },
+        "PagingAndFcbLockSuite.SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose": {
+          "reason": "IsCachedDescendantFcb matches FCB paths with case-sensitive StartsWith, skipping cached descendant flush when parent and descendant paths differ in letter casing on a case-insensitive mount.",
+          "gap": "GAP-32"
+        },
         "PagingAndFcbLockSuite.VolumeRootDeleteOnCloseDoesNotPoisonRootFcb": {
-          "reason": "DokanDispatchCleanup transfers DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root FCB, poisoning subsequent opens with STATUS_DELETE_PENDING (#1459).",
+          "reason": "DokanDispatchCleanup transfers DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root FCB instead of leaving DeletePending clear after STATUS_SUCCESS (#1459).",
+          "gap": "GAP-10"
+        },
+        "PagingAndFcbLockSuite.VolumeRootIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb": {
+          "reason": "DokanDispatchCleanup sets DOKAN_FCB_STATE_DELETE_PENDING on absolute root $INDEX_ALLOCATION alias FCBs opened with FILE_DELETE_ON_CLOSE (#1459).",
+          "gap": "GAP-10"
+        },
+        "PagingAndFcbLockSuite.VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb": {
+          "reason": "DokanDispatchCleanup sets DOKAN_FCB_STATE_DELETE_PENDING on root-handle-relative $INDEX_ALLOCATION alias FCBs (and root-relative opens omit the leading backslash in Fcb->FileName) (#1459).",
           "gap": "GAP-10"
         },
         "TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady": {
