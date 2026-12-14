@@ -168,6 +168,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+- Kernel - Match complete UNC share names so that one share cannot claim another with a longer name.
 - Kernel - Reject `FSCTL_NOTIFY_PATH` when unmounted or given empty, odd-byte,
   or non-rooted paths, guard `DokanNotifyReportChangeForVcb` against empty/odd
   `FileName` `USHORT` underflow, guard `DokanGetVolumeMetrics` against a NULL

@@ -120,6 +120,16 @@ static NTSTATUS ExtractQueryPathInput(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
+// A registration may already include the separator after the share.
+static BOOLEAN HasUncBoundary(_In_reads_(PathChars) const WCHAR *Path,
+                              __in ULONG PathChars,
+                              _In_reads_(PrefixChars) const WCHAR *Prefix,
+                              __in ULONG PrefixChars) {
+  return PrefixChars > 0 && PathChars >= PrefixChars &&
+         (PathChars == PrefixChars || Prefix[PrefixChars - 1] == L'\\' ||
+          Path[PrefixChars] == L'\\');
+}
+
 static NTSTATUS MatchUncQueryPath(_In_reads_bytes_opt_(PathLengthBytes)
                                       const WCHAR *Path,
                                   __in ULONG PathLengthBytes,
@@ -127,40 +137,30 @@ static NTSTATUS MatchUncQueryPath(_In_reads_bytes_opt_(PathLengthBytes)
   if (Path == NULL || UncName->Buffer == NULL) {
     return STATUS_BAD_NETWORK_PATH;
   }
+  if (PathLengthBytes > MAXUSHORT || PathLengthBytes % sizeof(WCHAR) ||
+      UncName->Length % sizeof(WCHAR)) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   ULONG pathChars = PathLengthBytes / sizeof(WCHAR);
   ULONG uncChars = UncName->Length / sizeof(WCHAR);
-  BOOLEAN prefixOk = FALSE;
-
-  if (PathLengthBytes >= UncName->Length) {
-    prefixOk = (_wcsnicmp(Path, UncName->Buffer, uncChars) == 0);
+  if (HasUncBoundary(Path, pathChars, UncName->Buffer, uncChars) &&
+      _wcsnicmp(Path, UncName->Buffer, uncChars) == 0) {
+    return STATUS_SUCCESS;
   }
 
-  ULONG i = 1;
-  for (; i < pathChars && i < uncChars && !prefixOk; ++i) {
-    if (_wcsnicmp(&Path[i], &UncName->Buffer[i], 1) != 0) {
+  // Only a nonempty server component can distinguish a missing share
+  // from an unknown server. Skip any leading separators.
+  for (ULONG i = 1; i < uncChars; ++i) {
+    if (UncName->Buffer[i] == L'\\' && UncName->Buffer[i - 1] != L'\\') {
+      if (HasUncBoundary(Path, pathChars, UncName->Buffer, i) &&
+          _wcsnicmp(Path, UncName->Buffer, i) == 0) {
+        return STATUS_BAD_NETWORK_NAME;
+      }
       break;
     }
-    if (i + 1 < uncChars) {
-      prefixOk = (UncName->Buffer[i + 1] == L'\\');
-    }
   }
-
-  if (!prefixOk) {
-    return STATUS_BAD_NETWORK_PATH;
-  }
-
-  for (; i < pathChars && i < uncChars && prefixOk; ++i) {
-    if (_wcsnicmp(&Path[i], &UncName->Buffer[i], 1) != 0) {
-      prefixOk = FALSE;
-    }
-  }
-
-  if (!prefixOk) {
-    return STATUS_BAD_NETWORK_NAME;
-  }
-
-  return STATUS_SUCCESS;
+  return STATUS_BAD_NETWORK_PATH;
 }
 
 NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
@@ -210,7 +210,11 @@ VOID DokanStripUncPrefix(__in PDokanDCB Dcb,
   ULONG origLength = *FileNameLength;
   UNICODE_STRING fileNameUS =
       DokanWrapUnicodeString(FileName, (USHORT)origLength);
-  if (!RtlPrefixUnicodeString(Dcb->UNCName, &fileNameUS,
+  if (origLength % sizeof(WCHAR) || Dcb->UNCName->Length % sizeof(WCHAR) ||
+      !HasUncBoundary(FileName, origLength / sizeof(WCHAR),
+                      Dcb->UNCName->Buffer,
+                      Dcb->UNCName->Length / sizeof(WCHAR)) ||
+      !RtlPrefixUnicodeString(Dcb->UNCName, &fileNameUS,
                               /*CaseInSensitive=*/TRUE)) {
     return;
   }
