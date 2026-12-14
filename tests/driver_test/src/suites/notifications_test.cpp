@@ -2454,6 +2454,7 @@ struct RenameRaceSpec {
   std::vector<WatchEntrySpec> watches;
   std::wstring sentinel_subpath;
   std::wstring sentinel_stem;
+  bool allow_torn_shrink_prefix = false;
 };
 
 struct RenameRaceState {
@@ -2652,6 +2653,23 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
     allowed.names.push_back(w.sentinel_prefix + long_leaf_alt);
     if (w.rel_dir == spec.name_a) {
       allowed.names.push_back(L"f.txt");
+      if (spec.allow_torn_shrink_prefix) {
+        // GAP-33: DokanNotifyChangeDirectory registers uncopied &fcb->FileName
+        // while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync.
+        // If Length shrinks from name_b to name_a after the prefix match,
+        // FsRtlNotifyFullReportChange slices past name_a + "_" and leaves
+        // name_b's tail on spec.name_b notifications. Allow only that exact
+        // suffix here so obj_name_invalid/invalid_param, framing errors, bad
+        // actions, sibling leaks, and sentinel misses stay unmasked; the
+        // *NotifyRejectsTornNames tests enforce exact names under GAP-33.
+        ASSERT_GT(spec.name_b.size(), spec.name_a.size() + 1u);
+        ASSERT_EQ(spec.name_b.compare(0, spec.name_a.size(), spec.name_a), 0);
+        ASSERT_EQ(spec.name_b[spec.name_a.size()], L'_');
+        const std::wstring torn_prefix =
+            spec.name_b.substr(spec.name_a.size() + 1u) + L"\\";
+        allowed.names.push_back(torn_prefix + w.sentinel_prefix + long_leaf);
+        allowed.names.push_back(torn_prefix + L"f.txt");
+      }
     }
     if (!mut_leaf.empty()) {
       allowed.names.push_back(w.sentinel_prefix + mut_leaf);
@@ -2850,15 +2868,10 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Targets the uncopied fcb->FileName pointer stored by
-// FsRtlNotifyFullChangeDirectory in DokanNotifyChangeDirectory
-// (sys/directory.c) while DokanRenameFcb and DokanFree(oldFileName.Buffer) in
-// DokanCompleteSetInformation (sys/fileinfo.c) execute without NotifySync
-// alongside concurrent DokanNotify*, raw FSCTL_NOTIFY_PATH, and filesystem
-// metadata notifications.
-TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
+RenameRaceSpec MakeWatchedDirRenameRaceSpec(const char *label,
+                                            bool allow_torn_shrink_prefix) {
   RenameRaceSpec spec;
-  spec.label = "WatchedDirectoryRenameRacesConcurrentNotify";
+  spec.label = label;
   // Share the short name as a prefix of the long name so a torn longer Length
   // paired with the shorter buffer passes the initial prefix comparison.
   spec.name_a = L"watch_a";
@@ -2868,18 +2881,14 @@ TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
       {L"watch_a", /*subtree=*/true, L""},
   };
   spec.sentinel_stem = L"after_watch_rename";
-  RunDirectoryRenameNotifyRace(spec);
+  spec.allow_torn_shrink_prefix = allow_torn_shrink_prefix;
+  return spec;
 }
 
-// Exercises the pre-GAP-17 ancestor-directory rename path between short and
-// long paths while both ancestor and descendant watchers stay registered and
-// concurrent notifications and descendant attribute mutations run. Update or
-// retire alongside GAP-17 once open-descendant renames return
-// STATUS_ACCESS_DENIED (enforced in
-// AncestorDirectoryRenameWithOpenDescendantRejected).
-TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
+RenameRaceSpec MakeAncestorDirRenameRaceSpec(const char *label,
+                                             bool allow_torn_shrink_prefix) {
   RenameRaceSpec spec;
-  spec.label = "AncestorDirectoryRenameRacesConcurrentNotify";
+  spec.label = label;
   spec.name_a = L"anc_a";
   spec.name_b = L"anc_a_" + std::wstring(180, L'b');
   spec.extra_dirs = {L"anc_a\\sub"};
@@ -2897,7 +2906,56 @@ TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
   };
   spec.sentinel_subpath = L"\\sub";
   spec.sentinel_stem = L"after_anc_rename";
-  RunDirectoryRenameNotifyRace(spec);
+  spec.allow_torn_shrink_prefix = allow_torn_shrink_prefix;
+  return spec;
+}
+
+// Targets the uncopied fcb->FileName pointer stored by
+// FsRtlNotifyFullChangeDirectory in DokanNotifyChangeDirectory
+// (sys/directory.c) while DokanRenameFcb and DokanFree(oldFileName.Buffer) in
+// DokanCompleteSetInformation (sys/fileinfo.c) execute without NotifySync
+// alongside concurrent DokanNotify*, raw FSCTL_NOTIFY_PATH, and filesystem
+// metadata notifications. Tolerates only the exact shrink-torn prefix here so
+// AV/framing/sentinel checks stay unmasked (strict name check is baselined in
+// WatchedDirectoryRenameNotifyRejectsTornNames under GAP-33).
+TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
+  RunDirectoryRenameNotifyRace(MakeWatchedDirRenameRaceSpec(
+      "WatchedDirectoryRenameRacesConcurrentNotify",
+      /*allow_torn_shrink_prefix=*/true));
+}
+
+// Strict companion to WatchedDirectoryRenameRacesConcurrentNotify rejecting
+// torn relative names when DokanRenameFcb shrinks fcb->FileName concurrently
+// with FsRtlNotifyFullReportChange (GAP-33). Fold back when GAP-33 is fixed.
+TEST(NotificationSuite, WatchedDirectoryRenameNotifyRejectsTornNames) {
+  RunDirectoryRenameNotifyRace(MakeWatchedDirRenameRaceSpec(
+      "WatchedDirectoryRenameNotifyRejectsTornNames",
+      /*allow_torn_shrink_prefix=*/false));
+}
+
+// Exercises the pre-GAP-17 ancestor-directory rename path between short and
+// long paths while both ancestor and descendant watchers stay registered and
+// concurrent notifications and descendant attribute mutations run. Tolerates
+// only the exact shrink-torn prefix here so AV/framing/sentinel checks stay
+// unmasked (strict name check is baselined in
+// AncestorDirectoryRenameNotifyRejectsTornNames under GAP-33). Update or
+// retire alongside GAP-17 once open-descendant renames return
+// STATUS_ACCESS_DENIED (enforced in
+// AncestorDirectoryRenameWithOpenDescendantRejected).
+TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
+  RunDirectoryRenameNotifyRace(MakeAncestorDirRenameRaceSpec(
+      "AncestorDirectoryRenameRacesConcurrentNotify",
+      /*allow_torn_shrink_prefix=*/true));
+}
+
+// Strict companion to AncestorDirectoryRenameRacesConcurrentNotify rejecting
+// torn relative names when DokanRenameFcb shrinks fcb->FileName concurrently
+// with FsRtlNotifyFullReportChange (GAP-33). Fold back or retire alongside
+// GAP-33 and GAP-17.
+TEST(NotificationSuite, AncestorDirectoryRenameNotifyRejectsTornNames) {
+  RunDirectoryRenameNotifyRace(MakeAncestorDirRenameRaceSpec(
+      "AncestorDirectoryRenameNotifyRejectsTornNames",
+      /*allow_torn_shrink_prefix=*/false));
 }
 
 // Verifies NTFS [MS-FSA] 2.1.5.15.12 parity: renaming an ancestor directory

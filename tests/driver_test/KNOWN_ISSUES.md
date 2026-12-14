@@ -65,6 +65,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-30](#gap-30-fsctl_notify_path-accepts-regular-file-handles) | FSCTL_NOTIFY_PATH Accepts Regular File Handles | Unfiled | Medium |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | Unfiled | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
+| [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | Unfiled | High |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -445,7 +446,9 @@ renamed directory FCB and leaving open descendant FCB paths stale. The contract
 tests below enforce `STATUS_ACCESS_DENIED` (with the directory preserved and
 armed watchers kept active). Three active tests stay on the pre-fix allow path
 until this gap is fixed and must be updated or retired alongside pruning this
-entry (as must `GAP-32`): the two concurrency race tests
+entry (as must `GAP-32` and the ancestor half of `GAP-33`,
+`NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames`): the two
+concurrency race tests
 `NotificationSuite.AncestorDirectoryRenameRacesConcurrentNotify` and
 `PagingAndFcbLockSuite.SlowPagingIoRacesSubtreeRenameSiblingOpsAndSizes`, plus
 `PagingAndFcbLockSuite.OpenChildHandleSeesRenamedParentDirectory`.
@@ -795,5 +798,40 @@ open-descendant renames with `STATUS_ACCESS_DENIED`.
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-33: Unsynchronized Directory Rename Tears Notify Relative Names
+
+**Tracking Issue:** Unfiled
+
+`DokanNotifyChangeDirectory` (`sys/directory.c:238-246`) registers the uncopied
+`&fcb->FileName` `UNICODE_STRING` pointer in `FsRtlNotifyFullChangeDirectory`,
+while `DokanCompleteSetInformation` (`sys/fileinfo.c:961-978, 1022-1023`) calls
+`DokanRenameFcb` (`sys/util/fcb.c:552-566`) to overwrite `Fcb->FileName` without
+holding `Vcb->NotifySync`. When `Fcb->FileName.Length` shrinks from the long
+name (`name_a` + `"_"` + 180 `'b'`s) back to `name_a` while
+`FsRtlNotifyFullReportChange` (`sys/dokan.c:554-560`) is formatting a matching
+notification under `name_b`, the kernel slices past `name_a` + `"_"` and emits
+the 180-`'b'` tail prepended to the relative filename (observed on Windows
+Server 2016 build `14393` for watcher 0 in
+`AncestorDirectoryRenameRacesConcurrentNotify`, emitting `FILE_ACTION_ADDED`
+with the 180-`'b'` prefix followed by `\sub\n_...txt`). Marked
+`allow_xpass: true` across all builds because the race is timing-sensitive and
+lives in `dokan3.sys` on every Windows version. The primary
+`*RacesConcurrentNotify` tests stay unbaselined and admit only that exact
+shrink-torn suffix so access-violation counters, buffer framing, action masks,
+sibling isolation, and post-race sentinel delivery remain unmasked; remove the
+allowance and fold these companion tests back in once `GAP-33` is fixed (or
+retire the ancestor pair alongside `GAP-17`).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
+- `NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->
