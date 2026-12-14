@@ -321,6 +321,17 @@ bool SeekTo(HANDLE h, int64_t offset, DWORD method,
   return true;
 }
 
+std::vector<DWORD> UnalignedSectorSizes(uint32_t bytes_per_sector) {
+  std::vector<DWORD> sizes = {1u, 13u};
+  if (bytes_per_sector >= 2u) {
+    const DWORD half = static_cast<DWORD>(bytes_per_sector / 2u);
+    if (std::find(sizes.begin(), sizes.end(), half) == sizes.end()) {
+      sizes.push_back(half);
+    }
+  }
+  return sizes;
+}
+
 ::testing::AssertionResult CheckStandardInfoEof(HANDLE h, int64_t expected_eof,
                                                 int64_t min_alloc = -1) {
   auto std_info = core::QueryStandardInfo(h);
@@ -1368,7 +1379,8 @@ TEST_F(DataIoTest, NoBufferingUnalignedLengthRejected) {
   ASSERT_TRUE(OpenPatternedNoBufferingFile(path, EffectiveSectorSize(), &nb));
 
   DWORD transferred = 0;
-  for (const DWORD bad_len : {DWORD{1}, DWORD{13}}) {
+  for (const DWORD bad_len : UnalignedSectorSizes(
+           std::min<uint32_t>(Caps().bytes_per_sector, nb.sector))) {
     SCOPED_TRACE("length=" + std::to_string(bad_len));
     EXPECT_WIN32_ERROR(::WriteFile(nb.handle.get(), nb.write_buf.data(),
                                    bad_len, &transferred, nullptr),
@@ -1385,17 +1397,25 @@ TEST_F(DataIoTest, NoBufferingUnalignedLengthRejected) {
 
 // Spec: Win32 File Buffering / [MS-FSCC] 2.4.40 FilePositionInformation -- on
 // a FILE_FLAG_NO_BUFFERING handle, moving the file pointer to an offset that
-// is not a multiple of the sector size fails ERROR_INVALID_PARAMETER.
+// is not a multiple of the sector size fails ERROR_INVALID_PARAMETER and leaves
+// CurrentByteOffset unchanged.
 TEST_F(DataIoTest, NoBufferingUnalignedSeekOffsetRejected) {
   const std::wstring path = TestPath(L"no_buffering_bad_seek.dat");
   NoBufferingFile nb;
   ASSERT_TRUE(OpenPatternedNoBufferingFile(path, EffectiveSectorSize(), &nb));
 
-  LARGE_INTEGER li{};
-  li.QuadPart = 13;
-  EXPECT_WIN32_ERROR(
-      ::SetFilePointerEx(nb.handle.get(), li, nullptr, FILE_BEGIN),
-      ERROR_INVALID_PARAMETER);
+  for (const DWORD bad_off : UnalignedSectorSizes(
+           std::min<uint32_t>(Caps().bytes_per_sector, nb.sector))) {
+    SCOPED_TRACE("offset=" + std::to_string(bad_off));
+    LARGE_INTEGER li{};
+    li.QuadPart = bad_off;
+    EXPECT_WIN32_ERROR(
+        ::SetFilePointerEx(nb.handle.get(), li, nullptr, FILE_BEGIN),
+        ERROR_INVALID_PARAMETER);
+    int64_t pos = -1;
+    ASSERT_WIN32_TRUE(SeekTo(nb.handle.get(), 0, FILE_CURRENT, &pos));
+    EXPECT_EQ(pos, 0);
+  }
 }
 
 // Spec: Win32 File Buffering -- on a FILE_FLAG_NO_BUFFERING handle, WriteFile
@@ -1407,13 +1427,17 @@ TEST_F(DataIoTest, NoBufferingUnalignedExplicitOffsetRejected) {
   ASSERT_TRUE(OpenPatternedNoBufferingFile(path, EffectiveSectorSize(), &nb));
 
   DWORD transferred = 0;
-  OVERLAPPED ov = MakeOffsetOverlapped(13);
-  EXPECT_WIN32_ERROR(::WriteFile(nb.handle.get(), nb.write_buf.data(),
-                                 nb.sector, &transferred, &ov),
-                     ERROR_INVALID_PARAMETER);
-  EXPECT_WIN32_ERROR(::ReadFile(nb.handle.get(), nb.read_buf.data(), nb.sector,
-                                &transferred, &ov),
-                     ERROR_INVALID_PARAMETER);
+  for (const DWORD bad_off : UnalignedSectorSizes(
+           std::min<uint32_t>(Caps().bytes_per_sector, nb.sector))) {
+    SCOPED_TRACE("offset=" + std::to_string(bad_off));
+    OVERLAPPED ov = MakeOffsetOverlapped(bad_off);
+    EXPECT_WIN32_ERROR(::WriteFile(nb.handle.get(), nb.write_buf.data(),
+                                   nb.sector, &transferred, &ov),
+                       ERROR_INVALID_PARAMETER);
+    EXPECT_WIN32_ERROR(::ReadFile(nb.handle.get(), nb.read_buf.data(),
+                                  nb.sector, &transferred, &ov),
+                       ERROR_INVALID_PARAMETER);
+  }
 
   // The rejected write must not have modified the file.
   nb.handle.reset();

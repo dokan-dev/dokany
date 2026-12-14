@@ -455,6 +455,37 @@ void ExpectForceImageSectionCheckRejected(const std::wstring &img_path) {
   EXPECT_TRUE(CheckDeletePending(h_img.value->get(), false));
 }
 
+::testing::AssertionResult CheckReadOnlyNtDeleteRejected(
+    std::wstring_view nt_path, ULONG type_flag) {
+  auto doc_open = core::NtOpenFilePath(nt_path, DELETE, core::kShareAll,
+                                       type_flag | nt::kFileDeleteOnClose);
+  if (doc_open.status != STATUS_CANNOT_DELETE) {
+    return ::testing::AssertionFailure()
+           << "NtOpenFile(FILE_DELETE_ON_CLOSE) on '"
+           << core::WideToUtf8(nt_path) << "' returned "
+           << core::FormatNtStatus(doc_open.status)
+           << ", expected STATUS_CANNOT_DELETE";
+  }
+
+  auto h =
+      core::NtOpenFilePath(nt_path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           core::kShareAll, type_flag);
+  if (h.status != STATUS_SUCCESS) {
+    return ::testing::AssertionFailure()
+           << "NtOpenFile(DELETE) on '" << core::WideToUtf8(nt_path)
+           << "' failed: " << core::FormatNtStatus(h.status);
+  }
+  const auto disp =
+      core::SetDisposition(h.value->get(), /*delete_file=*/true).status;
+  if (disp != STATUS_CANNOT_DELETE) {
+    return ::testing::AssertionFailure()
+           << "SetDisposition(true) on '" << core::WideToUtf8(nt_path)
+           << "' returned " << core::FormatNtStatus(disp)
+           << ", expected STATUS_CANNOT_DELETE";
+  }
+  return CheckDeletePending(h.value->get(), false);
+}
+
 } // namespace
 
 void ForceLink_Delete() {}
@@ -477,6 +508,8 @@ TEST_F(DeleteTest, ReadOnlyFileCannotBeDeleted) {
   EXPECT_WIN32_ERROR_CODE(doc_delete.error, ERROR_ACCESS_DENIED);
 
   EXPECT_WIN32_ERROR(::DeleteFileW(path.c_str()), ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(CheckReadOnlyNtDeleteRejected(TestNtPath(L"readonly_del.dat"),
+                                            nt::kFileNonDirectoryFile));
 
   auto still_there = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(still_there);
@@ -530,6 +563,8 @@ TEST_F(DeleteTest, ReadOnlyDirectoryCannotBeRemoved) {
   ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_READONLY));
 
   EXPECT_WIN32_ERROR(::RemoveDirectoryW(dir.c_str()), ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(CheckReadOnlyNtDeleteRejected(TestNtPath(L"readonly_dir"),
+                                            nt::kFileDirectoryFile));
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL));
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(dir.c_str()));

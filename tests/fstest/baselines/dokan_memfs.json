@@ -25,6 +25,10 @@
           "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DokanDispatchCreate (sys/create.c) do not forward Irp->Overlay.AllocationSize to DOKAN_OPERATIONS::ZwCreateFile",
           "gap": "GAP-09"
         },
+        "CreateOpenTest.OverwriteAndSupersedeOfReadOnlyUserMappedFileFail": {
+          "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a read-only user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
+          "gap": "GAP-05"
+        },
         "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
           "gap": "GAP-05"
@@ -45,9 +49,17 @@
           "reason": "memfs sets stream allocation_size in file_stream::set_allocation_size (samples/dokan_memfs/filenode.cpp) and never trims unused preallocation back to cluster-aligned EndOfFile on final handle cleanup",
           "gap": "GAP-46"
         },
+        "DataIoTest.FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose": {
+          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) does not call DokanFlushAndPurgeFcb(..., Purge=TRUE) on FileAllocationInformation (unlike FileEndOfFileInformation), leaving unpurged tail pages in DataSectionObject exposed on remap (and ReadFile for dirty tail pages) when re-extended before close",
+          "gap": "GAP-05"
+        },
         "DataIoTest.ImageMappedFileRejectsWriteOpen": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmFlushImageSection(..., MmFlushForWrite) on write opens against an active SEC_IMAGE section, allowing GENERIC_WRITE instead of STATUS_SHARING_VIOLATION",
           "gap": "GAP-05"
+        },
+        "DataIoTest.MemoryMappedUnflushedViewWriteVisibleToReadFile": {
+          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) reads from user mode after DokanFlushAndPurgeFcb calls CcFlushCache (sys/fileinfo.c) instead of reading through the Cache Manager, leaving unflushed dirty user-mapped view bytes invisible to ReadFile",
+          "gap": "GAP-08"
         },
         "DataIoTest.MemoryMappedWriteFileVisibleInView": {
           "reason": "dokan3.sys/memfs does not synchronize WriteFile with active memory-mapped views",

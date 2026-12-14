@@ -644,6 +644,43 @@ TEST_F(CreateOpenTest,
   }
 }
 
+// Spec: [MS-FSA] 2.1.5.1 / Win32 CreateFileW / native NtOpenFile -- native
+// NtOpenFile with DesiredAccess == 0 is rejected with STATUS_ACCESS_DENIED on
+// both the default DACL and a full-deny DACL (D:P(D;;FA;;;WD)), whereas Win32
+// CreateFileW(..., 0, ...) (which ORs FILE_READ_ATTRIBUTES | SYNCHRONIZE, see
+// ZeroDesiredAccessOpensMetadataThroughExclusiveAndDenyDacl) is denied with
+// ERROR_ACCESS_DENIED under the full-deny DACL.
+TEST_F(CreateOpenTest, NtZeroDesiredAccessRejectedOnDefaultAndDenyDacl) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  const std::wstring path = TestPath(L"nt_zero_access.dat");
+  const std::wstring nt_path = TestNtPath(L"nt_zero_access.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "meta_payload"));
+
+  auto h_nt_default =
+      core::NtOpenFilePath(nt_path, /*desired_access=*/0, core::kShareAll,
+                           nt::kFileNonDirectoryFile);
+  EXPECT_FALSE(h_nt_default);
+  EXPECT_NT_STATUS(h_nt_default.status, STATUS_ACCESS_DENIED);
+
+  auto dacl_guard = core::ScopedDaclRestore::Arm(nt_path);
+  ASSERT_TRUE(dacl_guard.armed());
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(D;;FA;;;WD)"));
+
+  auto win32_zero = core::CreateWin32File(path, 0, core::kShareAll,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(win32_zero);
+  EXPECT_WIN32_ERROR_CODE(win32_zero.error, ERROR_ACCESS_DENIED);
+
+  auto h_nt_deny =
+      core::NtOpenFilePath(nt_path, /*desired_access=*/0, core::kShareAll,
+                           nt::kFileNonDirectoryFile);
+  EXPECT_FALSE(h_nt_deny);
+  EXPECT_NT_STATUS(h_nt_deny.status, STATUS_ACCESS_DENIED);
+  dacl_guard.RestoreNow();
+}
+
 // Spec: [MS-FSA] 2.1.5.1.2.1 & 2.1.5.12.1 / [MS-FSCC] 2.4.1 -- MAXIMUM_ALLOWED
 // on a writable file resolves generic/MAXIMUM_ALLOWED bits, grants read, write,
 // append, and attribute rights in FileAccessInformation, and permits writes.
@@ -735,16 +772,36 @@ TEST_F(CreateOpenTest, BackupPrivilegeBypassesDenyDacl) {
   ASSERT_WIN32_OK(
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION, L"D:P(D;;GR;;;WD)"));
 
-  // Without FILE_FLAG_BACKUP_SEMANTICS, GENERIC_READ must be denied.
-  auto denied = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(denied);
-  EXPECT_WIN32_ERROR_CODE(denied.error, ERROR_ACCESS_DENIED);
+  // Without SeBackupPrivilege enabled, GENERIC_READ must be denied both without
+  // and with FILE_FLAG_BACKUP_SEMANTICS.
+  {
+    core::ScopedPrivilege no_backup_priv(SE_BACKUP_NAME, /*enable=*/false);
+    ASSERT_TRUE(no_backup_priv.active())
+        << core::FormatWin32Error(no_backup_priv.error());
 
-  // With SeBackupPrivilege enabled + FILE_FLAG_BACKUP_SEMANTICS, open succeeds.
+    auto denied = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(denied);
+    EXPECT_WIN32_ERROR_CODE(denied.error, ERROR_ACCESS_DENIED);
+
+    auto denied_flag_only =
+        core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    EXPECT_FALSE(denied_flag_only);
+    EXPECT_WIN32_ERROR_CODE(denied_flag_only.error, ERROR_ACCESS_DENIED);
+  }
+
+  // With SeBackupPrivilege enabled, omitting FILE_FLAG_BACKUP_SEMANTICS still
+  // fails, while passing FILE_FLAG_BACKUP_SEMANTICS bypasses the deny DACL.
   core::ScopedPrivilege backup_priv(SE_BACKUP_NAME, /*enable=*/true);
   ASSERT_TRUE(backup_priv.active())
       << core::FormatWin32Error(backup_priv.error());
+
+  auto denied_priv_only =
+      core::CreateWin32File(path, GENERIC_READ, core::kShareAll, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(denied_priv_only);
+  EXPECT_WIN32_ERROR_CODE(denied_priv_only.error, ERROR_ACCESS_DENIED);
 
   auto h_backup =
       core::CreateWin32File(path, GENERIC_READ, core::kShareAll, OPEN_EXISTING,
@@ -785,21 +842,43 @@ TEST_F(CreateOpenTest, RestorePrivilegeBypassesWriteDenyDacl) {
       core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
                         L"D:P(D;;0x00000116;;;WD)(A;;0x00160089;;;WD)"));
 
-  // Without FILE_FLAG_BACKUP_SEMANTICS, GENERIC_WRITE must be denied.
-  auto denied = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(denied);
-  EXPECT_WIN32_ERROR_CODE(denied.error, ERROR_ACCESS_DENIED);
+  constexpr DWORD kRestoreWriteAccess =
+      FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
 
-  // With SeRestorePrivilege enabled + FILE_FLAG_BACKUP_SEMANTICS, write open
-  // bypasses the write-deny DACL.
+  // Without SeRestorePrivilege enabled, write opens must be denied both without
+  // and with FILE_FLAG_BACKUP_SEMANTICS.
+  {
+    core::ScopedPrivilege no_restore_priv(SE_RESTORE_NAME, /*enable=*/false);
+    ASSERT_TRUE(no_restore_priv.active())
+        << core::FormatWin32Error(no_restore_priv.error());
+
+    auto denied = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(denied);
+    EXPECT_WIN32_ERROR_CODE(denied.error, ERROR_ACCESS_DENIED);
+
+    auto denied_flag_only =
+        core::CreateWin32File(path, kRestoreWriteAccess, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    EXPECT_FALSE(denied_flag_only);
+    EXPECT_WIN32_ERROR_CODE(denied_flag_only.error, ERROR_ACCESS_DENIED);
+  }
+
+  // With SeRestorePrivilege enabled, omitting FILE_FLAG_BACKUP_SEMANTICS still
+  // fails, while passing FILE_FLAG_BACKUP_SEMANTICS bypasses the deny DACL.
   core::ScopedPrivilege restore_priv(SE_RESTORE_NAME, /*enable=*/true);
   ASSERT_TRUE(restore_priv.active())
       << core::FormatWin32Error(restore_priv.error());
 
-  auto h_restore = core::CreateWin32File(
-      path, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  auto denied_priv_only =
+      core::CreateWin32File(path, kRestoreWriteAccess, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(denied_priv_only);
+  EXPECT_WIN32_ERROR_CODE(denied_priv_only.error, ERROR_ACCESS_DENIED);
+
+  auto h_restore =
+      core::CreateWin32File(path, kRestoreWriteAccess, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
   ASSERT_WIN32_OK(h_restore);
 
   constexpr const char kUpdatedPayload[] = "after_restore_write!";
