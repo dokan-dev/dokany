@@ -50,6 +50,19 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-16](#gap-16-fsctl_notify_path-accepts-empty-odd-length-and-relative-paths) | FSCTL_NOTIFY_PATH Accepts Empty, Odd-Length, and Relative Paths | Unfiled | Medium |
 | [GAP-17](#gap-17-ancestor-directory-rename-leaves-descendant-watcher-paths-stale) | Ancestor Directory Rename Leaves Descendant Watcher Paths Stale | Unfiled | Medium |
+| [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | Unfiled | Medium |
+| [GAP-19](#gap-19-keepalive-open-and-activation-lack-authorization-checks) | Keepalive Open and Activation Lack Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
+| [GAP-20](#gap-20-ioctl_mountdev_link_created-and-link_deleted-accept-user-mode-callers) | IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
+| [GAP-21](#gap-21-fsctl_mountpoint_cleanup-lacks-caller-authorization-checks) | FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
+| [GAP-22](#gap-22-fsctl_event_start-accepts-sandboxed-and-identification-callers) | FSCTL_EVENT_START Accepts Sandboxed and Identification Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
+| [GAP-23](#gap-23-fsctl_get_access_token-dereferences-non-create-irp-stack-parameters) | FSCTL_GET_ACCESS_TOKEN Dereferences Non-Create IRP Stack Parameters | Unfiled | Crash / Hang |
+| [GAP-24](#gap-24-fsctl_event_process_n_pull-returns-success-on-trailing-fragment) | FSCTL_EVENT_PROCESS_N_PULL Returns Success on Trailing Fragment | Unfiled | Medium |
+| [GAP-25](#gap-25-fsctl_event_start-skips-volumesecuritydescriptorlength-and-sd-validation) | FSCTL_EVENT_START Skips VolumeSecurityDescriptorLength and SD Validation | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
+| [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
+| [GAP-27](#gap-27-ioctl_volume_get_volume_disk_extents-misreports-bounds-and-extent-length) | IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length | Unfiled | Medium |
+| [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
+| [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | Unfiled | Medium |
+| [GAP-30](#gap-30-fsctl_notify_path-accepts-regular-file-handles) | FSCTL_NOTIFY_PATH Accepts Regular File Handles | Unfiled | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -186,17 +199,19 @@ with exit `3` (`XPASS`) once orphaned create replies trigger clean teardown.
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
 In `sys/fscontrol.c`, `DokanDiskUserFsRequest` dispatches
-`FSCTL_EVENT_PROCESS_N_PULL`, `FSCTL_EVENT_WRITE`, `FSCTL_RESET_TIMEOUT`, and
-`FSCTL_GET_ACCESS_TOKEN`, and `DokanVolumeUserFsRequest` dispatches
-`FSCTL_NOTIFY_PATH` without enforcing caller authorization against the mount
-owner or administrator privileges. Executes live and fails with exit `3`
-(`XPASS`) once unauthorized callers receive `STATUS_ACCESS_DENIED`.
+`FSCTL_EVENT_PROCESS_N_PULL`, `FSCTL_EVENT_WRITE`, `FSCTL_RESET_TIMEOUT`,
+`FSCTL_GET_ACCESS_TOKEN`, and `FSCTL_GET_VOLUME_METRICS`, and
+`DokanVolumeUserFsRequest` dispatches `FSCTL_NOTIFY_PATH` without enforcing
+caller authorization against the mount owner or administrator privileges.
+Executes live and fails with exit `3` (`XPASS`) once unauthorized callers
+receive `STATUS_ACCESS_DENIED`.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.VolumeControlFsctlsRejectUnauthorizedCallers` (`dokan_driver`)
+- `IoctlSecurityAndBoundsSuite.VolumeMetricsFsctlRejectsUnauthorizedCallers` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -411,5 +426,296 @@ than reaching the sentinel wait.) Executes live and fails with exit `3`
 **Covered Tests:**
 
 - `NotificationSuite.AncestorDirectoryRenameUpdatesDescendantWatchers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-18: Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS
+
+**Tracking Issue:** Unfiled
+
+Per `[MS-FSCC]` 2.5.5 and 2.5.9 (see also `GAP-31` in
+`tests/fstest/CONFORMANCE_GAPS.md:1181-1219`), overflowing
+`FileFsVolumeInformation` queries return `STATUS_BUFFER_OVERFLOW` with the full
+untruncated `VolumeLabelLength` and `IoStatus.Information` equal to the buffer
+length, odd `VolumeLabelLength` in `FileFsLabelInformation` returns
+`STATUS_INVALID_VOLUME_LABEL`, and embedded NUL code units are accepted.
+`DokanFsVolumeInformation` (`dokan/volume.c:178-190`, when `Dcb->VolumeLabel`
+is `NULL`) returns `STATUS_SUCCESS` with truncated `VolumeLabelLength`;
+`DokanCompleteQueryVolumeInformation` (`sys/volume.c:296-313`) rounds
+`bytesToCopy` down to an even `WCHAR` count and reports truncated
+`VolumeLabelLength`; and `DokanDispatchSetVolumeInformation`
+(`sys/volume.c:352-365`) returns `STATUS_INVALID_PARAMETER` for odd lengths and
+rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.VolumeLabelAndQueryOverflowMatchNtfsContract` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-19: Keepalive Open and Activation Lack Authorization Checks
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+`DokanDispatchCreate` (`sys/create.c:753-758`) returns `STATUS_SUCCESS` for
+`BlockUserModeDispatch` handles (including `DOKAN_KEEPALIVE_FILE_NAME`) without
+checking caller authorization (and share-access enforcement alone would not
+block attribute-only opens such as `dwDesiredAccess = 0` in `dokan/dokan.c:947`
+or `FILE_READ_ATTRIBUTES`), and `FSCTL_ACTIVATE_KEEPALIVE` in
+`DokanVolumeUserFsRequest` (`sys/fscontrol.c:295-335`) performs no caller
+authorization check. Unauthorized callers can open `DOKAN_KEEPALIVE_FILE_NAME`
+on a live mount and activate keepalive on an unactivated volume (unmounting it
+on close).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.KeepaliveOpenAndActivateRejectUnauthorizedCallers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-20: IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+`DiskDeviceControl` (`sys/device.c:381-482`), reachable on any volume handle
+via `VolumeDeviceControl` (`sys/device.c:626-648`), handles
+`IOCTL_MOUNTDEV_LINK_CREATED` and `IOCTL_MOUNTDEV_LINK_DELETED` without
+checking `RequestorMode == KernelMode` or caller authorization. A user-mode
+caller can send `IOCTL_MOUNTDEV_LINK_CREATED` or `IOCTL_MOUNTDEV_LINK_DELETED`;
+sending the live `\DosDevices\<X>:` mount point on `IOCTL_MOUNTDEV_LINK_DELETED`
+also enters `DokanEventRelease` (`sys/device.c:481`) synchronously while
+`DiskDeviceControlWithLock` (`sys/device.c:583, 595-597`) still holds
+`dcb->RemoveLock`, self-deadlocking in `IoReleaseRemoveLockAndWait`
+(`sys/notification.c:395, 444`), so the test passes a non-matching path for
+`LINK_DELETED` to stay live without hanging the runner. The xfail test expects
+`STATUS_ACCESS_DENIED` (if a fix instead returns `STATUS_INVALID_DEVICE_REQUEST`
+matching `sys/network.c:172-174`, update both this test and the coupled
+truncated-input check in `DiskDeviceControlBoundsAndOutput` when pruning this
+entry).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.MountDevLinkIoctlsRejectUserModeCallers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-21: FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+`DokanGlobalUserFsRequest` (`sys/fscontrol.c:442-444`) invokes
+`RemoveSessionDevices` (`sys/event.c:1005-1032`) on `FSCTL_MOUNTPOINT_CLEANUP`
+without verifying caller authorization and returns `STATUS_SUCCESS` to
+unauthorized, sandboxed, and identification-level callers.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.MountpointCleanupRejectsUnauthorizedCallers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-22: FSCTL_EVENT_START Accepts Sandboxed and Identification Callers
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+`DokanEventStart` (`sys/event.c:1037-1275`) lacks `IsSandboxedCallerToken` and
+`SecurityImpersonation` checks (unlike `IsCallerPrivilegedSubjectContext` in
+`sys/notification.c:539-556`, called by `DokanIsCallerPrivileged` at
+`sys/notification.c:583-595`). Restricted, Low-IL, Untrusted-IL, AppContainer,
+and `SecurityIdentification` callers with a handle to the global control device
+all succeed with `DOKAN_MOUNTED`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.EventStartRejectsSandboxedAndIdentificationCallers` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-23: FSCTL_GET_ACCESS_TOKEN Dereferences Non-Create IRP Stack Parameters
+
+**Tracking Issue:** Unfiled
+
+`DokanGetAccessToken` (`sys/access.c:75-79`) reads
+`irpEntry->RequestContext.IrpSp->Parameters.Create.SecurityContext->AccessState`
+under `PendingIrp.ListLock` (`DISPATCH_LEVEL`) without checking
+`MajorFunction == IRP_MJ_CREATE`. Passing the serial number of a pending
+`IRP_MJ_READ` (aliasing `Parameters.Read.Length` as a pointer) triggers a
+kernel crash on Windows 11 (`26200`) under Driver Verifier; marked
+`skip_crash: true` until `MajorFunction == IRP_MJ_CREATE` is validated.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.NonCreateSerialGetAccessTokenRejected` (`dokan_driver`) (`skip_crash`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-24: FSCTL_EVENT_PROCESS_N_PULL Returns Success on Trailing Fragment
+
+**Tracking Issue:** Unfiled
+
+In `DokanCompleteIrp` (`sys/event.c:814-818`), when `AllowIpcBatching` is
+enabled and trailing bytes smaller than `sizeof(EVENT_INFORMATION)` follow a
+matched reply, the loop sets `badUsageByCaller = TRUE` and breaks without
+updating `result` from `STATUS_SUCCESS`, even though `DokanUnmount` runs at
+`sys/event.c:875-881`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.EventProcessNPullRejectsTrailingBatchFragment` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-25: FSCTL_EVENT_START Skips VolumeSecurityDescriptorLength and SD Validation
+
+**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
+
+`DokanEventStart` (`sys/event.c:1261-1267`) checks only
+`VolumeSecurityDescriptorLength != 0` without enforcing
+`VolumeSecurityDescriptorLength <= VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE` or
+calling `RtlValidRelativeSecurityDescriptor` before `DokanSetVolumeSecurity`
+(`sys/init.c:951-981`) passes the embedded buffer to `ZwSetSecurityObject` in
+`KernelMode`. Both an oversized length (`VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE +
+1`) and a length truncated before the DACL mount successfully with
+`DOKAN_MOUNTED`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.EventStartRejectsMalformedVolumeSecurityDescriptor` (`dokan_driver`)
+- `IoctlSecurityAndBoundsSuite.EventStartRejectsOversizedVolumeSecurityDescriptorLength` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-26: IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE
+
+**Tracking Issue:** Unfiled
+
+`DiskDeviceControl` (`sys/device.c:120-130`) returns a hardcoded
+`1024 * 1024 * 500` (500 MiB) for `IOCTL_DISK_GET_LENGTH_INFO`, disagreeing
+with `DOKAN_DEFAULT_DISK_SIZE` (1 GiB, `sys/public.h:95`) returned by the
+geometry and partition IOCTLs (`sys/device.c:42-74`).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-27: IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length
+
+**Tracking Issue:** Unfiled
+
+`DiskDeviceControl` (`sys/device.c:484-493`) returns `STATUS_INVALID_PARAMETER`
+instead of `STATUS_BUFFER_TOO_SMALL` when the output buffer is smaller than
+`sizeof(VOLUME_DISK_EXTENTS)`, and sets `NumberOfDiskExtents = 1` without
+populating `Extents[0]` (`ExtentLength` stays `0`).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.VolumeDiskExtentsChecksBoundsAndPopulatesExtent` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-28: IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size
+
+**Tracking Issue:** Unfiled
+
+`DiskDeviceControl` (`sys/device.c:232-280`) calls `GET_IRP_BUFFER_OR_BREAK`
+(lines 243 and 262), which validates `InputBufferLength` instead of
+`OutputBufferLength` (`sys/util/irp_buffer_helper.h:105-107`). As a result, a
+padded `StorageDeviceProperty` query with a 4-byte output returns
+`STATUS_SUCCESS` with `0` bytes, a standard-sized `STORAGE_PROPERTY_QUERY` with
+a full `STORAGE_DEVICE_DESCRIPTOR` output returns `STATUS_BUFFER_TOO_SMALL`,
+and `PropertyExistsQuery` for `StorageDeviceUniqueIdProperty` returns
+`STATUS_BUFFER_TOO_SMALL` with a standard-sized input.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.StorageQueryPropertyValidatesOutputBufferAndPopulatesDescriptor` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-29: Pre-Mount System Volume Information Rejection Is Case-Sensitive
+
+**Tracking Issue:** Unfiled
+
+In the pre-mount (`!Vcb->HasEventWait`) branch of `DokanDispatchCreate`
+(`sys/create.c:468-476`), `\System Volume Information` is matched via
+case-sensitive `StartsWith` (unlike `snapvol.cfg`, which uses
+`RtlEqualUnicodeString` with `CaseInsensitive = TRUE` at
+`sys/create.c:480-481`). Case variants such as `\system volume information`
+and `\SYSTEM VOLUME INFORMATION` fall through and receive `STATUS_SUCCESS`
+dummy handles instead of `STATUS_NO_SUCH_FILE`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `TeardownAndMountSuite.PreMountWindowRejectsSystemVolumeInformationCaseInsensitively` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-30: FSCTL_NOTIFY_PATH Accepts Regular File Handles
+
+**Tracking Issue:** Unfiled
+
+`DokanVolumeUserFsRequest` (`sys/fscontrol.c:337-375`) verifies only that
+`FileObject`, `CCB`, and `FCB` are non-null and valid before invoking
+`DokanNotifyReportChange0`; it never checks `fcb->BlockUserModeDispatch` or
+notification-file identity, so sending `FSCTL_NOTIFY_PATH` on a regular file
+handle returns `STATUS_SUCCESS` instead of `STATUS_INVALID_PARAMETER`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IoctlSecurityAndBoundsSuite.NotifyPathRejectedOnRegularFileHandle` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

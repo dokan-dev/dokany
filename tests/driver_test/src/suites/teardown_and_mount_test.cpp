@@ -43,6 +43,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -765,11 +766,132 @@ TEST(TeardownAndMountSuite, MountCallbackGuaranteesDispatchReady) {
   RunParallelMountChurn(/*wait_dispatch_ready=*/false);
 }
 
+void AssertPreMountPathsRejected(const wchar_t *const *paths, size_t count,
+                                 const std::wstring &base_nt,
+                                 DWORD timeout_ms) {
+  for (size_t i = 0; i < count; ++i) {
+    const std::wstring target = base_nt + paths[i];
+    SCOPED_TRACE(fstest::core::WideToUtf8(target));
+    auto status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
+    ScopedWorker opener(timeout_ms);
+    ASSERT_TRUE(opener.Start([target, status] {
+      auto res = OpenNtObject(target, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+      status->store(res.status, std::memory_order_release);
+    }));
+    ASSERT_TRUE(opener.Join(timeout_ms))
+        << "Pre-mount open deadlocked on " << fstest::core::WideToUtf8(target);
+    const NTSTATUS got = status->load(std::memory_order_acquire);
+    EXPECT_EQ(got, STATUS_NO_SUCH_FILE) << fstest::core::FormatNtStatus(got);
+  }
+}
+
+struct PreMountVolumeQueryResult {
+  NTSTATUS open_status = STATUS_UNSUCCESSFUL;
+  NTSTATUS dev_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR dev_info = 0;
+  fstest::nt::FileFsDeviceInfo dev{};
+  NTSTATUS vol_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR vol_info = 0;
+  ULONG vol_serial = 0;
+  BOOLEAN vol_supports_objects = TRUE;
+  ULONG vol_label_len = 0;
+  std::wstring vol_label;
+  NTSTATUS size_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR size_info = 0;
+  fstest::nt::FileFsSizeInfo size{};
+  NTSTATUS attr_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR attr_info = 0;
+  ULONG attr_flags = 0;
+  LONG attr_max_comp = 0;
+  ULONG attr_name_len = 0;
+  std::wstring attr_name;
+  NTSTATUS full_size_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR full_size_info = 0;
+  fstest::nt::FileFsFullSizeInfo full_size{};
+};
+
+void RunPreMountVolumeQueries(const std::wstring &root_nt,
+                              PreMountVolumeQueryResult *out) {
+  auto root = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  out->open_status = root.status;
+  if (!root.ok()) {
+    return;
+  }
+  const auto &ntdll = fstest::core::Ntdll();
+  fstest::nt::IoStatusBlock iosb{};
+
+  out->dev_status = ntdll.NtQueryVolumeInformationFile(
+      root.value->get(), &iosb, &out->dev, static_cast<ULONG>(sizeof(out->dev)),
+      fstest::nt::FsInfoClass::FileFsDeviceInformation);
+  out->dev_info = iosb.information;
+
+  alignas(uint64_t) uint8_t vol_buf[128] = {};
+  iosb = {};
+  out->vol_status = ntdll.NtQueryVolumeInformationFile(
+      root.value->get(), &iosb, vol_buf, static_cast<ULONG>(sizeof(vol_buf)),
+      fstest::nt::FsInfoClass::FileFsVolumeInformation);
+  out->vol_info = iosb.information;
+  constexpr size_t kVolHdr =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  if (out->vol_status == STATUS_SUCCESS && iosb.information >= kVolHdr) {
+    const auto *vi =
+        reinterpret_cast<const fstest::nt::FileFsVolumeInfo *>(vol_buf);
+    out->vol_serial = vi->volume_serial_number;
+    out->vol_supports_objects = vi->supports_objects;
+    out->vol_label_len = vi->volume_label_length;
+    if (vi->volume_label_length <= sizeof(vol_buf) - kVolHdr &&
+        (vi->volume_label_length % sizeof(wchar_t)) == 0) {
+      out->vol_label.resize(vi->volume_label_length / sizeof(wchar_t));
+      std::memcpy(out->vol_label.data(), vi->volume_label,
+                  vi->volume_label_length);
+    }
+  }
+
+  iosb = {};
+  out->size_status = ntdll.NtQueryVolumeInformationFile(
+      root.value->get(), &iosb, &out->size,
+      static_cast<ULONG>(sizeof(out->size)),
+      fstest::nt::FsInfoClass::FileFsSizeInformation);
+  out->size_info = iosb.information;
+
+  alignas(uint64_t) uint8_t attr_buf[128] = {};
+  iosb = {};
+  out->attr_status = ntdll.NtQueryVolumeInformationFile(
+      root.value->get(), &iosb, attr_buf, static_cast<ULONG>(sizeof(attr_buf)),
+      fstest::nt::FsInfoClass::FileFsAttributeInformation);
+  out->attr_info = iosb.information;
+  constexpr size_t kAttrHdr =
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
+  if (out->attr_status == STATUS_SUCCESS && iosb.information >= kAttrHdr) {
+    const auto *ai =
+        reinterpret_cast<const fstest::nt::FileFsAttributeInfo *>(attr_buf);
+    out->attr_flags = ai->file_system_attributes;
+    out->attr_max_comp = ai->maximum_component_name_length;
+    out->attr_name_len = ai->file_system_name_length;
+    if (ai->file_system_name_length <= sizeof(attr_buf) - kAttrHdr &&
+        (ai->file_system_name_length % sizeof(wchar_t)) == 0) {
+      out->attr_name.resize(ai->file_system_name_length / sizeof(wchar_t));
+      std::memcpy(out->attr_name.data(), ai->file_system_name,
+                  ai->file_system_name_length);
+    }
+  }
+
+  iosb = {};
+  out->full_size_status = ntdll.NtQueryVolumeInformationFile(
+      root.value->get(), &iosb, &out->full_size,
+      static_cast<ULONG>(sizeof(out->full_size)),
+      fstest::nt::FsInfoClass::FileFsFullSizeInformation);
+  out->full_size_info = iosb.information;
+}
+
 TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
 
   RawDriverSession session;
   ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
@@ -783,56 +905,125 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
       L"\\SNAPVOL.CFG",
       L"\\System Volume Information",
   };
-  for (const wchar_t *rel : kRejectedPaths) {
-    const std::wstring target = base_nt + rel;
-    SCOPED_TRACE(fstest::core::WideToUtf8(target));
-    auto status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
-    ScopedWorker opener(timeout_ms);
-    ASSERT_TRUE(opener.Start([target, status] {
-      auto res = OpenNtObject(target, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                              kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
-      status->store(res.status, std::memory_order_release);
-    }));
-    ASSERT_TRUE(opener.Join(timeout_ms))
-        << "Pre-mount open deadlocked on " << fstest::core::WideToUtf8(target);
-    EXPECT_EQ(status->load(std::memory_order_acquire), STATUS_NO_SUCH_FILE)
-        << fstest::core::FormatNtStatus(
-               status->load(std::memory_order_acquire));
-  }
+  ASSERT_NO_FATAL_FAILURE(AssertPreMountPathsRejected(
+      kRejectedPaths, std::size(kRejectedPaths), base_nt, timeout_ms));
 
-  // Opening the root and querying FileFsDeviceInformation must also complete
-  // immediately without event-pull threads attached.
-  auto dev_status =
-      std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
-  auto dev_type = std::make_shared<std::atomic<ULONG>>(0);
+  // Opening the root and querying all five pre-mount FileFs* classes must also
+  // complete immediately without event-pull threads attached.
+  auto qres = std::make_shared<PreMountVolumeQueryResult>();
   const std::wstring root_nt = base_nt + L"\\";
   ScopedWorker query_worker(timeout_ms);
-  ASSERT_TRUE(query_worker.Start([root_nt, dev_status, dev_type] {
-    auto root = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                             kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
-    if (!root.ok()) {
-      dev_status->store(root.status, std::memory_order_release);
-      return;
-    }
-    fstest::nt::FileFsDeviceInfo info{};
-    fstest::nt::IoStatusBlock iosb{};
-    const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
-        root.value->get(), &iosb, &info, sizeof(info),
-        fstest::nt::FsInfoClass::FileFsDeviceInformation);
-    dev_status->store(st, std::memory_order_release);
-    dev_type->store(info.device_type, std::memory_order_release);
-  }));
+  ASSERT_TRUE(query_worker.Start(
+      [root_nt, qres] { RunPreMountVolumeQueries(root_nt, qres.get()); }));
   ASSERT_TRUE(query_worker.Join(timeout_ms))
-      << "Pre-mount FileFsDeviceInformation deadlocked";
-  EXPECT_TRUE(
-      fstest::nt::NtSuccess(dev_status->load(std::memory_order_acquire)))
-      << fstest::core::FormatNtStatus(
-             dev_status->load(std::memory_order_acquire));
-  EXPECT_EQ(dev_type->load(std::memory_order_acquire),
-            static_cast<ULONG>(FILE_DEVICE_DISK));
+      << "Pre-mount FileFs* queries deadlocked";
+  ASSERT_EQ(qres->open_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->open_status);
 
-  EXPECT_TRUE(session.Release(timeout_ms));
-  EXPECT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  constexpr ULONG kFileDeviceIsMounted = 0x00000020u;
+  EXPECT_EQ(qres->dev_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->dev_status);
+  EXPECT_EQ(qres->dev_info, sizeof(fstest::nt::FileFsDeviceInfo));
+  EXPECT_EQ(qres->dev.device_type, static_cast<ULONG>(FILE_DEVICE_DISK));
+  EXPECT_EQ(qres->dev.characteristics, kFileDeviceIsMounted);
+
+  // Pre-mount FileFsVolumeInformation computes requiredLength with sizeof()
+  // rather than FIELD_OFFSET(), so trailing struct alignment padding is counted
+  // in IoStatus.Information (32 instead of 28 for "DOKAN").
+  constexpr ULONG kExpectedVolLabelBytes = 5u * sizeof(wchar_t);
+  EXPECT_EQ(qres->vol_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->vol_status);
+  EXPECT_EQ(qres->vol_info, sizeof(fstest::nt::FileFsVolumeInfo) +
+                                kExpectedVolLabelBytes - sizeof(wchar_t));
+  EXPECT_EQ(qres->vol_serial, 0x19831116u);
+  EXPECT_EQ(qres->vol_supports_objects, FALSE);
+  EXPECT_EQ(qres->vol_label_len, kExpectedVolLabelBytes);
+  EXPECT_EQ(qres->vol_label, L"DOKAN");
+
+  constexpr LONGLONG kExpectedTotalUnits =
+      (1024LL * 1024LL * 1024LL) / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  constexpr LONGLONG kExpectedFreeUnits =
+      (512LL * 1024LL * 1024LL) / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  EXPECT_EQ(qres->size_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->size_status);
+  EXPECT_EQ(qres->size_info, sizeof(fstest::nt::FileFsSizeInfo));
+  EXPECT_EQ(qres->size.total_allocation_units.QuadPart, kExpectedTotalUnits);
+  EXPECT_EQ(qres->size.available_allocation_units.QuadPart, kExpectedFreeUnits);
+  EXPECT_EQ(qres->size.sectors_per_allocation_unit,
+            static_cast<ULONG>(DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE /
+                               DOKAN_DEFAULT_SECTOR_SIZE));
+  EXPECT_EQ(qres->size.bytes_per_sector,
+            static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
+
+  // Pre-mount FileFsAttributeInformation likewise uses sizeof() rather than
+  // FIELD_OFFSET() in requiredLength (22 instead of 20 for "NTFS").
+  constexpr ULONG kExpectedFsNameBytes = 4u * sizeof(wchar_t);
+  constexpr ULONG kExpectedAttrs = FILE_SUPPORTS_HARD_LINKS |
+                                   FILE_CASE_SENSITIVE_SEARCH |
+                                   FILE_CASE_PRESERVED_NAMES;
+  EXPECT_EQ(qres->attr_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->attr_status);
+  EXPECT_EQ(qres->attr_info, sizeof(fstest::nt::FileFsAttributeInfo) +
+                                 kExpectedFsNameBytes - sizeof(wchar_t));
+  EXPECT_EQ(qres->attr_flags, kExpectedAttrs);
+  EXPECT_EQ(qres->attr_max_comp, 256);
+  EXPECT_EQ(qres->attr_name_len, kExpectedFsNameBytes);
+  EXPECT_EQ(qres->attr_name, L"NTFS");
+
+  EXPECT_EQ(qres->full_size_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(qres->full_size_status);
+  EXPECT_EQ(qres->full_size_info, sizeof(fstest::nt::FileFsFullSizeInfo));
+  EXPECT_EQ(qres->full_size.total_allocation_units.QuadPart,
+            kExpectedTotalUnits);
+  EXPECT_EQ(qres->full_size.caller_available_allocation_units.QuadPart,
+            kExpectedFreeUnits);
+  EXPECT_EQ(qres->full_size.actual_available_allocation_units.QuadPart,
+            kExpectedFreeUnits);
+  EXPECT_EQ(qres->full_size.sectors_per_allocation_unit,
+            static_cast<ULONG>(DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE /
+                               DOKAN_DEFAULT_SECTOR_SIZE));
+  EXPECT_EQ(qres->full_size.bytes_per_sector,
+            static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
+
+  const bool released = session.Release(timeout_ms);
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(absent);
+  if (released && absent) {
+    slot_guard.Disarm();
+  }
+}
+
+TEST(TeardownAndMountSuite,
+     PreMountWindowRejectsSystemVolumeInformationCaseInsensitively) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+
+  const std::wstring base_nt =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+  const wchar_t *kCaseVariantPaths[] = {
+      L"\\system volume information",
+      L"\\SYSTEM VOLUME INFORMATION",
+      L"\\system volume information\\WPSettings.dat",
+  };
+  ASSERT_NO_FATAL_FAILURE(AssertPreMountPathsRejected(
+      kCaseVariantPaths, std::size(kCaseVariantPaths), base_nt, timeout_ms));
+
+  const bool released = session.Release(timeout_ms);
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(absent);
+  if (released && absent) {
+    slot_guard.Disarm();
+  }
 }
 
 struct RawPullStormState {

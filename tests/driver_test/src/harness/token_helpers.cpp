@@ -65,19 +65,26 @@ using FnNtQueryObject = NTSTATUS(NTAPI *)(HANDLE handle,
                                           ULONG object_information_length,
                                           PULONG return_length);
 
-FnNtQueryObject ResolveNtQueryObject() noexcept {
+template <typename Fn>
+Fn ResolveNtdllProc(const char *name) noexcept {
   HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
   if (ntdll == nullptr) {
     return nullptr;
   }
-  const FARPROC proc = ::GetProcAddress(ntdll, "NtQueryObject");
+  const FARPROC proc = ::GetProcAddress(ntdll, name);
   if (proc == nullptr) {
     return nullptr;
   }
-  FnNtQueryObject fn = nullptr;
+  Fn fn = nullptr;
   static_assert(sizeof(fn) == sizeof(FARPROC));
   std::memcpy(&fn, &proc, sizeof(fn));
   return fn;
+}
+
+FnNtQueryObject ResolveNtQueryObject() noexcept {
+  static const FnNtQueryObject cached =
+      ResolveNtdllProc<FnNtQueryObject>("NtQueryObject");
+  return cached;
 }
 
 bool OpenCurrentProcessToken(DWORD access,
@@ -91,6 +98,66 @@ bool OpenCurrentProcessToken(DWORD access,
   }
   token_out->reset(raw);
   return true;
+}
+
+bool CreateIntegrityLevelToken(const wchar_t *sid_string, const char *label,
+                               fstest::core::UniqueHandle *token_out,
+                               std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (!OpenCurrentProcessToken(TOKEN_DUPLICATE | TOKEN_QUERY, &base,
+                               error_out)) {
+    return false;
+  }
+  PSID il_sid_raw = nullptr;
+  if (::ConvertStringSidToSidW(sid_string, &il_sid_raw) == FALSE) {
+    *error_out = std::string("ConvertStringSidToSidW(") + label + ") failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  UniqueLocalPtr il_sid(il_sid_raw);
+
+  HANDLE dup_raw = nullptr;
+  if (::DuplicateTokenEx(base.get(),
+                         TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                             TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                         nullptr, SecurityImpersonation, TokenPrimary,
+                         &dup_raw) == FALSE) {
+    *error_out = std::string("DuplicateTokenEx(") + label + ") failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle dup(dup_raw);
+
+  const DWORD sid_len = ::GetLengthSid(il_sid.get());
+  static_assert(sizeof(TOKEN_MANDATORY_LABEL) % alignof(DWORD) == 0);
+  const DWORD total_len =
+      static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL)) + sid_len;
+  std::vector<uint8_t> label_buf(total_len, 0);
+  auto *tml = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(label_buf.data());
+  uint8_t *sid_dst = label_buf.data() + sizeof(TOKEN_MANDATORY_LABEL);
+  std::memcpy(sid_dst, il_sid.get(), sid_len);
+  tml->Label.Sid = sid_dst;
+  tml->Label.Attributes = SE_GROUP_INTEGRITY;
+  if (::SetTokenInformation(dup.get(), TokenIntegrityLevel, label_buf.data(),
+                            total_len) == FALSE) {
+    *error_out = "SetTokenInformation(TokenIntegrityLevel) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *token_out = std::move(dup);
+  return true;
+}
+
+using FnNtCreateLowBoxToken = NTSTATUS(NTAPI *)(
+    PHANDLE token_handle, HANDLE existing_token_handle,
+    ACCESS_MASK desired_access, PVOID object_attributes, PSID package_sid,
+    ULONG capability_count, PSID_AND_ATTRIBUTES capabilities,
+    ULONG handle_count, HANDLE *handles);
+
+FnNtCreateLowBoxToken ResolveNtCreateLowBoxToken() noexcept {
+  static const FnNtCreateLowBoxToken cached =
+      ResolveNtdllProc<FnNtCreateLowBoxToken>("NtCreateLowBoxToken");
+  return cached;
 }
 
 }  // namespace
@@ -172,48 +239,47 @@ bool CreateTrueRestrictedToken(fstest::core::UniqueHandle *token_out,
 
 bool CreateLowIntegrityToken(fstest::core::UniqueHandle *token_out,
                              std::string *error_out) {
+  return CreateIntegrityLevelToken(L"S-1-16-4096", "Low IL", token_out,
+                                   error_out);
+}
+
+bool CreateUntrustedIntegrityToken(fstest::core::UniqueHandle *token_out,
+                                   std::string *error_out) {
+  return CreateIntegrityLevelToken(L"S-1-16-0", "Untrusted IL", token_out,
+                                   error_out);
+}
+
+bool CreateAppContainerToken(fstest::core::UniqueHandle *token_out,
+                             std::string *error_out) {
+  const FnNtCreateLowBoxToken nt_create_low_box = ResolveNtCreateLowBoxToken();
+  if (nt_create_low_box == nullptr) {
+    *error_out = "NtCreateLowBoxToken is unavailable in ntdll.dll";
+    return false;
+  }
   fstest::core::UniqueHandle base;
   if (!OpenCurrentProcessToken(TOKEN_DUPLICATE | TOKEN_QUERY, &base,
                                error_out)) {
     return false;
   }
-  PSID low_sid_raw = nullptr;
-  if (::ConvertStringSidToSidW(L"S-1-16-4096", &low_sid_raw) == FALSE) {
-    *error_out = "ConvertStringSidToSidW(Low IL) failed: " +
+  PSID pkg_sid_raw = nullptr;
+  if (::ConvertStringSidToSidW(L"S-1-15-2-1-2-3-4-5-6-7", &pkg_sid_raw) ==
+      FALSE) {
+    *error_out = "ConvertStringSidToSidW(AppContainer) failed: " +
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
-  UniqueLocalPtr low_sid(low_sid_raw);
+  UniqueLocalPtr pkg_sid(pkg_sid_raw);
 
-  HANDLE dup_raw = nullptr;
-  if (::DuplicateTokenEx(base.get(),
-                         TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
-                             TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-                         nullptr, SecurityImpersonation, TokenPrimary,
-                         &dup_raw) == FALSE) {
-    *error_out = "DuplicateTokenEx(Low IL) failed: " +
-                 fstest::core::FormatWin32Error(::GetLastError());
+  HANDLE low_box_raw = nullptr;
+  const NTSTATUS st = nt_create_low_box(
+      &low_box_raw, base.get(), TOKEN_ALL_ACCESS, nullptr, pkg_sid.get(),
+      /*capability_count=*/0, nullptr, /*handle_count=*/0, nullptr);
+  if (!fstest::nt::NtSuccess(st)) {
+    *error_out =
+        "NtCreateLowBoxToken failed: " + fstest::core::FormatNtStatus(st);
     return false;
   }
-  fstest::core::UniqueHandle dup(dup_raw);
-
-  const DWORD sid_len = ::GetLengthSid(low_sid.get());
-  static_assert(sizeof(TOKEN_MANDATORY_LABEL) % alignof(DWORD) == 0);
-  const DWORD total_len =
-      static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL)) + sid_len;
-  std::vector<uint8_t> label_buf(total_len, 0);
-  auto *tml = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(label_buf.data());
-  uint8_t *sid_dst = label_buf.data() + sizeof(TOKEN_MANDATORY_LABEL);
-  std::memcpy(sid_dst, low_sid.get(), sid_len);
-  tml->Label.Sid = sid_dst;
-  tml->Label.Attributes = SE_GROUP_INTEGRITY;
-  if (::SetTokenInformation(dup.get(), TokenIntegrityLevel, label_buf.data(),
-                            total_len) == FALSE) {
-    *error_out = "SetTokenInformation(TokenIntegrityLevel) failed: " +
-                 fstest::core::FormatWin32Error(::GetLastError());
-    return false;
-  }
-  *token_out = std::move(dup);
+  token_out->reset(low_box_raw);
   return true;
 }
 
