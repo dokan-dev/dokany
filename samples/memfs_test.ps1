@@ -109,31 +109,19 @@ $Configs = @(
 )
 
 $ifstestParameters = @(
-	"-t", "EndOfFileInformationTest",      # reason: IFSTest crashes 😲. Issue #546
-	"-t", "SimpleRenameInformationTest",   # reason: Issue #566
 	"-t", "AVChangeLogTest",               # reason: Part of ChangeJournal
 	"-t", "MountedDirtyTest",              # reason: Need a reboot to see the result
 	"-t", "SetCompressionTest",            # reason: Compression is not enable
 	"-t", "FileOpenByIDTest",              # reason: FILE_OPEN_BY_FILE_ID not supported
-	"-t", "OpenVolumeTest",                # reason: We do not have FCB for \ to count open
 	"-t", "CaseSensitiveTest",             # reason: NTFS and CreateFile is not case sensitive by default
 	"-t", "ShortFileNameTest",             # reason: shortname not supported
 	"-t", "TunnelingTest",                 # reason: shortname not supported
 	"-t", "CompressionInformationTest",    # reason: compression not supported
 	"-t", "LinkInformationTest",           # reason: file link not supported
-	"-t", "StreamStandardInformationTest", # reason: file link not supported
 	"-t", "AlternateNameInformationTest",  # reason: alternate name not supported
 	"-t", "HardLinkInformationTest",       # reason: hard link not supported
 	"-t", "EaInformationTest",             # reason: extended file attributes not supported
-	"-t", "FullDirectoryInformationTest",  # reason: Fail because extended attributes is incorrect
 	"-t", "CreatePagingFileTest",          # reason: Paging files are not supported
-	# UpdateOnCloseTest variant 2 (CloseDel!uponc!24) expects an explicitly set
-	# LastWriteTime to persist while the modifying handles stay open. memfs applies
-	# [MS-FSA] 2.1.4.17 eagerly, advancing unfrozen LastWriteTime on each non-paging
-	# write (filenode::apply_data_modification_locked in
-	# samples/dokan_memfs/filenode.cpp), whereas NTFS defers write-driven
-	# LastWriteTime updates until the writing handle is cleaned up.
-	"-t", "UpdateOnCloseTest",
 	# Disable not supported features
 	"-g", "ChangeJournal",
 	"-g", "Virus",

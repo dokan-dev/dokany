@@ -56,15 +56,22 @@ TEST(IrpMathTest, CalcPartialUtf16CopyFullPartialAndBounds) {
   size_t copy_bytes = 99;
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(32, 0, 10, nullptr));
 
-  // Full fit: exact - 2, exact.
+  // Full fit: zero-length, exact - 2, odd str_bytes (copied verbatim per
+  // header contract), exact.
+  ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(32, 16, 0, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
   ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(32, 16, 14, &copy_bytes));
   EXPECT_EQ(copy_bytes, 14u);
+  ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(32, 16, 15, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 15u);
   ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(32, 16, 16, &copy_bytes));
   EXPECT_EQ(copy_bytes, 16u);
 
   // Overflow truncates down to the largest even UTF-16 byte count.
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(32, 16, 18, &copy_bytes));
   EXPECT_EQ(copy_bytes, 16u);
+  EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(31, 16, 17, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 14u);
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(33, 16, 20, &copy_bytes));
   EXPECT_EQ(copy_bytes, 16u);
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(17, 16, 4, &copy_bytes));
@@ -72,7 +79,21 @@ TEST(IrpMathTest, CalcPartialUtf16CopyFullPartialAndBounds) {
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(18, 16, 4, &copy_bytes));
   EXPECT_EQ(copy_bytes, 2u);
 
-  // dest_offset past provided_size never underflows.
+  // Exact dest_offset == provided_size and zero-size buffer boundaries.
+  ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(16, 16, 0, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(16, 16, 2, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
+  ASSERT_TRUE(DokanCoreCalcPartialUtf16Copy(0, 0, 0, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(0, 0, 2, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
+
+  // dest_offset past provided_size never underflows (even for str_bytes == 0).
+  copy_bytes = 99;
+  EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(16, 17, 0, &copy_bytes));
+  EXPECT_EQ(copy_bytes, 0u);
+  copy_bytes = 99;
   EXPECT_FALSE(DokanCoreCalcPartialUtf16Copy(16, 17, 4, &copy_bytes));
   EXPECT_EQ(copy_bytes, 0u);
 }

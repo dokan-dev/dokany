@@ -6,7 +6,7 @@ Semantic schema and inheritance validation lives once in
 ``scripts/ci/test_ifstest_baseline.ps1``). This tool enforces strict RFC 8259
 JSON syntax (no UTF-8 BOM, LF-only, trailing newline, no duplicate object keys,
 no comments/trailing commas), canonical key ordering, sorted lists/maps, and
-committed ``allow_xpass`` status pinning — and can canonically reformat
+committed xfail ``expected_statuses`` pinning -- and can canonically reformat
 manifests in place via ``--write``.
 """
 
@@ -35,6 +35,7 @@ TARGET_KEY_ORDER = (
 ENTRY_KEY_ORDER = (
     'reason',
     'expected_statuses',
+    'expected_variants',
     'os_min_build',
     'os_max_build',
     'arch',
@@ -158,8 +159,8 @@ def lint_manifest_bytes(raw: bytes, label: str) -> tuple[dict[str, Any], list[st
         e_expected = [k for k in ENTRY_KEY_ORDER if k in entry]
         if list(entry.keys()) != e_expected:
           errors.append(f'{label}:{tname}:{tid}: entry key order {list(entry.keys())} != {e_expected}')
-        if entry.get('allow_xpass') is True and 'expected_statuses' not in entry:
-          errors.append(f'{label}:{tname}:{tid}: committed allow_xpass entry must pin expected_statuses')
+        if 'expected_statuses' not in entry:
+          errors.append(f'{label}:{tname}:{tid}: committed xfail entry must pin expected_statuses')
 
   expected_bytes = serialize_manifest(doc)
   if raw != expected_bytes and not errors:
@@ -192,7 +193,8 @@ def run_self_tests() -> None:
     sample = Path(tmp) / 'sample.json'
     unformatted = (
         '\ufeff{"targets": {"t": {"xfails": {"B.One": {"allow_xpass": true, "reason": "r", '
-        '"expected_statuses": ["C000001E"]}, "A.Two": {"reason": "r2"}}, '
+        '"expected_variants": ["00000002"], "expected_statuses": ["C000001E"]}, '
+        '"A.Two": {"reason": "r2", "expected_statuses": ["C0000014"]}}, '
         '"expected_groups": ["Security", "FileInformation"]}}, "schema_version": 1}'
     ).replace('\n', '\r\n').encode('utf-8')
     # --check must reject BOM/missing-newline/key-order, while --write normalizes it cleanly.
@@ -222,6 +224,15 @@ def run_self_tests() -> None:
     with contextlib.redirect_stderr(err_buf):
       assert main(['--write', str(dup_file)]) == 1, '--write should reject duplicate keys'
     assert 'Duplicate JSON key' in err_buf.getvalue()
+
+    missing_status_file = Path(tmp) / 'missing_status.json'
+    missing_status_file.write_bytes(
+        b'{"schema_version": 1, "targets": {"t": {"xfails": {"A.B": {"reason": "r"}}}}}\n'
+    )
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+      assert main(['--check', str(missing_status_file)]) == 1, '--check should reject missing expected_statuses'
+    assert 'must pin expected_statuses' in err_buf.getvalue()
 
 
 def main(argv: list[str] | None = None) -> int:

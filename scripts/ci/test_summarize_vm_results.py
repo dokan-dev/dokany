@@ -109,6 +109,8 @@ def verify_ps_emitted_scorecards(ps_dir: Path) -> None:
   assert '| `child_concrete` | x64 | warn/fail | 0 | 0 | 0 | 0 | 0 | N/A | ERROR (exit 2) |' in md
   assert '**Missing expected groups**: `Security`' in md
   assert '**FAIL** `Security.SetOwnerSecurityTest` [`C0000095`] (unmaskable)' in md
+  assert '**FAIL** `FileInformation.TimeStampTest` [`C000001C`] (variant mismatch; expected 00000002)' in md
+  assert '| `mirror_unc` | x64 | enforce/fail | 0 | 0 | 0 | 0 | 0 | N/A | SKIPPED |' in md
   assert 'Exited with code `2` (zero parsed test results).' in md
 
 
@@ -217,6 +219,15 @@ def run_synthetic_tests() -> None:
           '"unobserved_xfails":1,"missing_groups":1,"score_pct":NaN},'
           '"missing_groups":["FileInformation"],"unobserved_xfails":["FileInformation.TimeStampTest"],"tests":[]}'
       )
+    with open(os.path.join(res_dir, 'ifstest_mirror_x64_netUnc.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'schema_version': 1, 'suite': 'hlk_ifstest', 'mode': 'skipped',
+          'skip_reason': 'HLK IFSTest does not support UNC paths',
+          'target': 'mirror_unc', 'target_arch': 'x64',
+          'xpass_policy': 'fail', 'failure_policy': 'enforce', 'exit_code': 0,
+          'summary': {'total': 0, 'pass': 0, 'xfail': 0, 'xpass': 0, 'xpass_allowed': 0, 'fail': 0, 'score_pct': None},
+          'tests': [],
+      }, f)
     with open(os.path.join(res_dir, 'zz_corrupt.json'), 'w', encoding='utf-8') as f:
       f.write('{not valid json')
     with open(os.path.join(res_dir, 'zz_bad_utf8.json'), 'wb') as f:
@@ -259,6 +270,7 @@ def run_synthetic_tests() -> None:
     assert '**Unobserved active baseline entries**: `FileInformation.StaleTest`' in md
     assert '**Unobserved active baseline entries**: `FileInformation.FileInformation`' in md
     assert '| `zero_target` | x64 | enforce/fail | 0 | 0 | 0 | 0 | 0 | N/A | ERROR (exit 2) |' in md
+    assert '| `mirror_unc` | x64 | enforce/fail | 0 | 0 | 0 | 0 | 0 | N/A | SKIPPED |' in md
     assert 'Exited with code `2` (zero parsed test results).' in md
     assert '#### Unreadable Scorecards' in md and 'zz_corrupt.json' in md and 'zz_bad_utf8.json' in md
 

@@ -81,12 +81,31 @@ TEST(PathRulesTest, IsMountPointDriveLetterExactAndNullTerminated) {
   EXPECT_TRUE(DokanCoreIsMountPointDriveLetter(
       with_nul.data(), with_nul.size() * sizeof(uint16_t)));
 
-  // Trailing non-NUL character (e.g. `\DosDevices\M:\`) is rejected.
+  // Lowercase ASCII drive letter is accepted both non-terminated and
+  // NUL-terminated.
+  const auto lower_no_nul = ToUtf16(u"\\DosDevices\\m:");
+  EXPECT_TRUE(DokanCoreIsMountPointDriveLetter(
+      lower_no_nul.data(), lower_no_nul.size() * sizeof(uint16_t)));
+  auto lower_with_nul = ToUtf16(u"\\DosDevices\\m:");
+  lower_with_nul.push_back(0);
+  EXPECT_TRUE(DokanCoreIsMountPointDriveLetter(
+      lower_with_nul.data(), lower_with_nul.size() * sizeof(uint16_t)));
+
+  // Trailing non-NUL character (e.g. `\DosDevices\M:\`) or extra NUL
+  // (32 bytes) is rejected.
   const auto with_slash = ToUtf16(u"\\DosDevices\\M:\\");
   EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(
       with_slash.data(), with_slash.size() * sizeof(uint16_t)));
+  auto with_two_nuls = with_nul;
+  with_two_nuls.push_back(0);
+  EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(
+      with_two_nuls.data(), with_two_nuls.size() * sizeof(uint16_t)));
 
-  // Directory mount, missing colon, odd byte length, wrong prefix, NULL.
+  // Empty, too-short, directory mount, missing colon, odd byte length, wrong
+  // prefix, and NULL are rejected.
+  EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(no_nul.data(), 0u));
+  EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(no_nul.data(), 2u));
+  EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(no_nul.data(), 26u));
   const auto dir_mount = ToUtf16(u"\\DosDevices\\C:\\mnt");
   EXPECT_FALSE(DokanCoreIsMountPointDriveLetter(
       dir_mount.data(), dir_mount.size() * sizeof(uint16_t)));
@@ -110,6 +129,25 @@ TEST(PathRulesTest, SearchUtf16CharFindsFirstOrMinusOne) {
   EXPECT_EQ(DokanCoreSearchUtf16Char(path.data(), 19u, u':'), -1);
   EXPECT_EQ(DokanCoreSearchUtf16Char(path.data(), 20u, u':'), 9);
   EXPECT_EQ(DokanCoreSearchUtf16Char(nullptr, 20u, u':'), -1);
+
+  // Zero-length, single odd byte, and last-code-unit boundaries.
+  EXPECT_EQ(DokanCoreSearchUtf16Char(path.data(), 0u, u'\\'), -1);
+  EXPECT_EQ(DokanCoreSearchUtf16Char(nullptr, 0u, u'\\'), -1);
+  EXPECT_EQ(DokanCoreSearchUtf16Char(path.data(), 1u, u'\\'), -1);
+  const auto tail = ToUtf16(u"\\dir\\file:xyz");
+  const size_t tail_bytes = tail.size() * sizeof(uint16_t);
+  EXPECT_EQ(DokanCoreSearchUtf16Char(tail.data(), tail_bytes, u'z'),
+            static_cast<int32_t>(tail.size() - 1u));
+  EXPECT_EQ(DokanCoreSearchUtf16Char(tail.data(), tail_bytes - 1u, u'z'), -1);
+
+  // Embedded NUL does not terminate the length-bounded search and can itself
+  // be matched.
+  auto embedded_nul = ToUtf16(u"ab");
+  embedded_nul.push_back(0u);
+  embedded_nul.push_back(static_cast<uint16_t>(u'z'));
+  const size_t emb_bytes = embedded_nul.size() * sizeof(uint16_t);
+  EXPECT_EQ(DokanCoreSearchUtf16Char(embedded_nul.data(), emb_bytes, 0u), 2);
+  EXPECT_EQ(DokanCoreSearchUtf16Char(embedded_nul.data(), emb_bytes, u'z'), 3);
 }
 
 }  // namespace

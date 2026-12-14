@@ -9,10 +9,11 @@
       "description": "Shared HLK IFSTest gaps across all Dokan mirror mount modes",
       "xfails": {
         "StreamEnhancements.StreamNotifySizeTest": {
-          "reason": "Intermittent FILE_NOTIFY_CHANGE_STREAM_SIZE timeout (primarily on Server 2016/2019) due to dokan3.sys's 4 KiB initial FCB FileSize threshold for size notifications",
+          "reason": "Intermittent FILE_NOTIFY_CHANGE_STREAM_SIZE timeout on Windows Server 2016/2019 (builds <= 17763) due to dokan3.sys's 4 KiB initial FCB FileSize threshold for size notifications (#1555)",
           "expected_statuses": [
             "C0000046"
           ],
+          "os_max_build": 17763,
           "allow_xpass": true
         }
       }
@@ -23,19 +24,19 @@
       "description": "Shared HLK IFSTest gaps across drive-letter Dokan mirror mount modes",
       "xfails": {
         "FileInformation.FileNetworkOpenInformationTest": {
-          "reason": "IFSTest treats 1000-byte \\netopen.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
+          "reason": "IFSTest treats 1000-byte \\netopen.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.StandardInformationTest": {
-          "reason": "IFSTest treats 1000-byte \\stand.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
+          "reason": "IFSTest treats 1000-byte \\stand.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.ZeroAllocationInformationTest": {
-          "reason": "IFSTest treats 1000-byte \\zalloc.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim",
+          "reason": "IFSTest treats 1000-byte \\zalloc.dat as resident (expecting AllocationSize 0x3E8) whereas backing NTFS allocates one 4 KiB cluster (0x1000) and mirror.exe forwards NTFS AllocationSize verbatim (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
@@ -51,7 +52,9 @@
       "extends": "mirror_base",
       "description": "mirror.exe mounted on a directory junction (/l C:\\DokanMount /p)",
       "remove_xfails": [
+        "FileInformation.SimpleRenameInformationTest",
         "FileInformation.StatInformationTest",
+        "FileInformation.StreamStandardInformationTest",
         "FileInformation.TimeStampTest"
       ],
       "xfails": {

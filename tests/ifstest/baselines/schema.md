@@ -26,9 +26,11 @@ Key principles:
   such as a resolved group-level setup failure or a skipped group),
   `run_ifstest.ps1` exits with code `3` (under the default `-XpassPolicy fail`)
   so stale entries and silent group skips are caught promptly.
-- **Failure-mode drift is caught via `expected_statuses`.** When an entry pins
-  `expected_statuses`, any observed non-`00000000` status code outside that list
-  classifies as an unexpected `FAIL` (exit `1`) rather than `XFAIL`.
+- **Failure-mode drift is caught via `expected_statuses` and `expected_variants`.**
+  Every xfail entry must pin `expected_statuses`; any observed non-`00000000`
+  status code outside that list classifies as an unexpected `FAIL` (exit `1`)
+  rather than `XFAIL`. Multi-variant tests may also pin `expected_variants` so a
+  failing variant outside the pinned set classifies as `FAIL` (exit `1`).
 - **Session / process setup regressions, missing groups, and truncation are
   never masked.** `C0000095` (`IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`) on
   `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>` always
@@ -41,7 +43,12 @@ Key principles:
   status `40000006` (`IFSTEST_INFO_END_OF_GROUP`) are treated as group trailers.
   Group-level failures where `Test == Group` (such as
   `FileInformation.FileInformation` with `C0000012`) are evaluated as normal
-  test records.
+  test records and also surface a warning listing the affected groups whose
+  remaining tests did not execute.
+- **Duplicate critical fields and empty completed groups fail closed.** A record
+  block with duplicate `Status:`, `Group:`, or `TestVariant:` fields, or a group
+  that emits `40000006` with zero executed test records, is recorded in
+  `malformed_blocks` and fails with exit code `2`.
 - **Cleanup warnings are tracked separately.** Empty-name `IfsTestRtl` records
   with status `4000000C` (`IFSTEST_INFO_PROBLEM_IN_CLEANUP`) are captured in
   `cleanup_warnings` rather than failing or masking individual test outcomes.
@@ -119,6 +126,7 @@ concrete targets exist).
 {
   "reason": "Root cause explanation grounded in WDK/NTFS/HLK behavior",
   "expected_statuses": ["C0000014"],
+  "expected_variants": ["00000002"],
   "os_min_build": 17763,
   "os_max_build": 20348,
   "arch": ["x64", "x86"],
@@ -131,7 +139,8 @@ concrete targets exist).
 | Field | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `reason` | string | Yes | Non-empty explanation of why the test fails on this target. |
-| `expected_statuses` | array of strings | No | Optional non-empty list of unique 8-digit uppercase hex HLK IFSTest `Status` field codes (`^[0-9A-F]{8}$`, excluding `00000000` and `40000006`). These are IFSTest `Status` codes—**not** `LastNtStatus` or `ExpectedNtStatus` NTSTATUS values, even though both use `C000xxxx` hex codes. When present, every observed non-`00000000` status across all blocks of the test must be in this list; otherwise the test classifies as `FAIL` (`status_mismatch: true`). |
+| `expected_statuses` | array of strings | Yes | Required non-empty list of unique 8-digit uppercase hex HLK IFSTest `Status` field codes (`^[0-9A-F]{8}$`, excluding `00000000` and `40000006`). These are IFSTest `Status` codes -- **not** `LastNtStatus` or `ExpectedNtStatus` NTSTATUS values, even though both use `C000xxxx` hex codes. Every observed non-`00000000` status across all blocks of the test must be in this list; otherwise the test classifies as `FAIL` (`status_mismatch: true`). |
+| `expected_variants` | array of strings | No | Optional non-empty list of unique 8-digit uppercase hex HLK IFSTest `TestVariant` IDs (`^[0-9A-F]{8}$`, parsed from the leading hex token of `TestVariant`). When present, every failing block must report a `TestVariant` in this list; otherwise the test classifies as `FAIL` (`variant_mismatch: true`). |
 | `os_min_build` | uint32 | No | Entry applies only when the host Windows build is `>= os_min_build`. |
 | `os_max_build` | uint32 | No | Entry applies only when the host Windows build is `<= os_max_build`. Must satisfy `os_min_build <= os_max_build` when both are set. |
 | `arch` | array of strings | No | Non-empty list of unique values in `{"x64", "x86", "arm64"}`. Entry applies only when the tested sample architecture (`-Arch`) is in this list (omitted = matches all architectures). |
@@ -146,15 +155,17 @@ For each parsed test (`Group.TestName`, aggregating multiple blocks/variants):
 - `PASS`: all blocks returned `00000000` (`IFSTEST_SUCCESS`) and no active xfail
   entry applies.
 - `XFAIL`: one or more blocks returned a non-`00000000` status, an active xfail
-  entry applies, the failure is not unmaskable, and every observed failure
-  status matches `expected_statuses` (if specified).
+  entry applies, the failure is not unmaskable, every observed failure status
+  matches `expected_statuses`, and (when `expected_variants` is specified) every
+  failing block's `TestVariant` matches `expected_variants`.
 - `XPASS`: all blocks returned `00000000` while an active xfail entry with
   `allow_xpass: false` applies.
 - `XPASS_ALLOWED`: all blocks returned `00000000` while an active xfail entry
   with `allow_xpass: true` applies.
 - `FAIL`: any unbaselined failure, any status-code mismatch against
-  `expected_statuses`, or any unmaskable `C0000095` failure on
-  `SetOwnerSecurityTest`, `DirectoryTraverseTest`, or `<unknown>`.
+  `expected_statuses`, any variant mismatch against `expected_variants`, or any
+  unmaskable `C0000095` failure on `SetOwnerSecurityTest`,
+  `DirectoryTraverseTest`, or `<unknown>`.
 
 Exit code summary:
 
@@ -163,7 +174,7 @@ Exit code summary:
 | Exit Code | Meaning | Downgraded by `-FailurePolicy warn`? |
 | :---: | :--- | :---: |
 | `0` | All tests passed or matched expected xfails (or only `XPASS_ALLOWED` / `-XpassPolicy warn` / filtered-run unobserved entries). | N/A |
-| `1` | Unmaskable `C0000095` failure, or unexpected `FAIL` / status mismatch. | Unmaskable `C0000095`: **No**. Normal `FAIL`: Yes (warns, exits `0`). |
+| `1` | Unmaskable `C0000095` failure, or unexpected `FAIL` / status mismatch / variant mismatch. | Unmaskable `C0000095`: **No**. Normal `FAIL`: Yes (warns, exits `0`). |
 | `2` | Invalid manifest/arguments, zero parsed tests, truncated group, missing expected group, or malformed record. | **No**. |
 | `3` | Disallowed `XPASS` or unobserved active baseline entry (on unfiltered runs) under `-XpassPolicy fail`. | Yes (warns, exits `0`). |
 
@@ -177,12 +188,18 @@ Evaluation precedence order (highest to lowest):
 2. Zero parsed tests, truncated group missing `40000006`, missing group listed
    in `expected_groups` (on unfiltered runs), or malformed record -> exit `2`
    (never downgraded).
-3. Unexpected `FAIL` or `expected_statuses` mismatch -> exit `1` (or exit `0`
-   with warning under `-FailurePolicy warn`).
+3. Unexpected `FAIL`, `expected_statuses` mismatch, or `expected_variants`
+   mismatch -> exit `1` (or exit `0` with warning under `-FailurePolicy warn`).
 4. Disallowed `XPASS`, or unobserved active baseline entry on an unfiltered run
-   (no `+t`/`+g` inclusion switch) -> exit `3` under `-XpassPolicy fail` (or
-   exit `0` with warning under `-XpassPolicy warn` or `-FailurePolicy warn`).
+   (no `+t`/`+g`/`/t`/`/g` inclusion switch) -> exit `3` under
+   `-XpassPolicy fail` (or exit `0` with warning under `-XpassPolicy warn` or
+   `-FailurePolicy warn`).
 5. Otherwise -> exit `0`.
+
+When `run_ifstest.ps1` runs without `-Baseline`, it still parses the output and
+exits `1` on any recorded test failure or guarded `C0000095` setup failure (or
+`2` on zero parsed tests, truncated groups, or malformed records); pass
+`-FailurePolicy warn` to downgrade non-unmaskable test failures to warnings.
 
 Non-zero `ifstest.exe` exit codes and stderr output always fail immediately
 before baseline evaluation, regardless of `-FailurePolicy`.
@@ -194,8 +211,11 @@ On unfiltered runs (such as CI), unobserved active entries fail with exit code
 `FileInformation.FileInformation`), silently skipped groups, or renamed HLK
 tests are caught immediately. Groups or tests explicitly excluded on the
 invocation command line via `-g` or `-t` are omitted from `missing_groups` and
-`unobserved_xfails`. On ad-hoc inclusion-filtered runs (`+t` or `+g`),
-`expected_groups` is skipped and unobserved entries warn without failing.
+`unobserved_xfails`. On ad-hoc inclusion-filtered runs (`+t`, `+g`, `/t`, or
+`/g`), `expected_groups` is skipped and unobserved entries warn without
+failing. Single-test inclusion runs (`+t` or `/t`) also suppress the missing
+`40000006` end-of-group check because `ifstest.exe` omits group trailers when
+running individual tests.
 
 ## Governance for `allow_xpass`
 

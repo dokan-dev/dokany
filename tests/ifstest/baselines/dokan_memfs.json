@@ -7,26 +7,42 @@
       "extends": "dokan_base",
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
+        "CloseCleanupDelete.UpdateOnCloseTest": {
+          "reason": "UpdateOnCloseTest variant 00000002 (CloseDel!uponc!24) expects an explicitly set LastWriteTime to remain unchanged while modifying handles stay open; memfs eagerly advances unfrozen LastWriteTime on each non-paging write instead of deferring until handle cleanup",
+          "expected_statuses": [
+            "C000001C"
+          ],
+          "expected_variants": [
+            "00000002"
+          ]
+        },
+        "FileInformation.EndOfFileInformationTest": {
+          "reason": "memfs reports rounded AllocationSize mismatching IFSTest's expected allocation size after EndOfFile updates (expected 0x11200, observed 0x200) (#546)",
+          "expected_statuses": [
+            "C0000014",
+            "C0000025"
+          ]
+        },
         "FileInformation.FileNetworkOpenInformationTest": {
-          "reason": "memfs rounds resident file AllocationSize up to the cluster/block granularity rather than matching IFSTest's resident allocation expectation",
+          "reason": "memfs rounds resident file AllocationSize up to the cluster/block granularity rather than matching IFSTest's resident allocation expectation (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.StandardInformationTest": {
-          "reason": "memfs rounds resident file AllocationSize in FileStandardInformation up to block granularity rather than matching IFSTest's resident size",
+          "reason": "memfs rounds resident file AllocationSize in FileStandardInformation up to block granularity rather than matching IFSTest's resident size (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "FileInformation.ZeroAllocationInformationTest": {
-          "reason": "memfs reports non-resident rounded AllocationSize instead of IFSTest's expected resident allocation size",
+          "reason": "memfs reports non-resident rounded AllocationSize instead of IFSTest's expected resident allocation size (#1466)",
           "expected_statuses": [
             "C0000014"
           ]
         },
         "StreamEnhancements.StreamNotifySizeTest": {
-          "reason": "dokan3.sys does not emit FILE_NOTIFY_CHANGE_STREAM_SIZE notifications for sub-4 KiB alternate stream writes on memfs",
+          "reason": "dokan3.sys does not emit FILE_NOTIFY_CHANGE_STREAM_SIZE notifications for sub-4 KiB alternate stream writes on memfs (#1555)",
           "expected_statuses": [
             "C0000046"
           ]

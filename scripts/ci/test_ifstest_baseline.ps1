@@ -282,6 +282,15 @@ try {
     if ($metaPlusTest.RootPath -ne 'C:\DokanMount' -or -not $metaPlusTest.IsFilteredRun) {
         throw "Get-IfsTestInvocationMeta '+t' run failed: root='$($metaPlusTest.RootPath)' filtered=$($metaPlusTest.IsFilteredRun)"
     }
+    $metaSlashTest = Get-IfsTestInvocationMeta -IfsTestArgs @('/t', 'TimeStampTest', '/v', 'M:\')
+    $metaSlashGroup = Get-IfsTestInvocationMeta -IfsTestArgs @('/g', 'FileInformation', '/v', 'M:\')
+    $metaEmptyElem = Get-IfsTestInvocationMeta -IfsTestArgs @('-t', 'Foo', '', 'M:\')
+    if ($metaSlashTest.RootPath -ne 'M:\' -or -not $metaSlashTest.IsFilteredRun -or -not $metaSlashTest.HasTestFilter -or
+        $metaSlashGroup.RootPath -ne 'M:\' -or -not $metaSlashGroup.IsFilteredRun -or $metaSlashGroup.HasTestFilter -or
+        $metaStd.HasTestFilter -or -not $metaPlusTest.HasTestFilter -or $metaPlusAfter.HasTestFilter -or
+        $metaEmptyElem.RootPath -ne 'M:\' -or (@($metaEmptyElem.ExcludedTests) -join ',') -ne 'Foo') {
+        throw 'Get-IfsTestInvocationMeta /t, /g, HasTestFilter, or empty-string arg handling failed'
+    }
 
     $s0 = Sort-IfsTestStringsOrdinal -Values @()
     $s1 = Sort-IfsTestStringsOrdinal -Values @('only')
@@ -331,6 +340,31 @@ Set-StrictMode -Version 2
         -IfsTestParameters @('-t', 'Foo', '/v')
     if (($uncOut -join ' ') -notmatch 'Skipping IFSTest' -or [System.IO.File]::Exists($capturePath)) {
         throw 'Invoke-DokanIfsTest did not skip UNC destination cleanly'
+    }
+
+    $uncResultsDir = Join-Path -Path $ifsTmpDir -ChildPath 'unc_skip_results'
+    $uncSkipArgs = @{
+        RunIfsTestScript  = $stubRunner
+        BaselineFile      = $resolvedOverride.BaselineFile
+        TargetName        = 'mirror_unc'
+        ArchTag           = 'x64'
+        Destination       = '\\myfs\dokan'
+        ConfigName        = 'netUnc'
+        SamplePrefix      = 'mirror'
+        IfsTestParameters = @('-t', 'Foo', '/v')
+        ResultsDir        = $uncResultsDir
+    }
+    [void](Invoke-DokanIfsTest @uncSkipArgs)
+    $uncJsonPath = Join-Path -Path $uncResultsDir -ChildPath 'ifstest_mirror_x64_netUnc.json'
+    if (-not [System.IO.File]::Exists($uncJsonPath) -or [System.IO.File]::Exists($capturePath)) {
+        throw 'Invoke-DokanIfsTest did not emit skipped JSON scorecard for UNC destination'
+    }
+    $uncCard = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($uncJsonPath))
+    if ($uncCard['suite'] -ne 'hlk_ifstest' -or $uncCard['mode'] -ne 'skipped' -or
+        $uncCard.Contains('skipped') -or [string]::IsNullOrWhiteSpace($uncCard['skip_reason']) -or
+        -not $uncCard.Contains('os') -or $uncCard['target'] -ne 'mirror_unc' -or
+        $uncCard['exit_code'] -ne 0 -or $uncCard['summary']['total'] -ne 0) {
+        throw 'Invoke-DokanIfsTest skipped UNC JSON scorecard shape mismatch'
     }
 
     $stubResultsDir = Join-Path -Path $ifsTmpDir -ChildPath 'stub_results'
@@ -815,8 +849,11 @@ if (`$n -eq 1) {
     $memfsAuto = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target '' -OsBuild 20348 -Arch 'x64'
     if ($memfsAuto.Target -ne 'memfs_drive' -or
         @($memfsAuto.ExpectedGroups).Count -ne 14 -or
-        @($memfsAuto.ActiveEntries.Keys).Count -ne 25 -or
+        @($memfsAuto.ActiveEntries.Keys).Count -ne 31 -or
         -not $memfsAuto.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        -not $memfsAuto.ActiveEntries.Contains('FileInformation.EndOfFileInformationTest') -or
+        -not $memfsAuto.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseTest') -or
+        -not $memfsAuto.ActiveEntries.Contains('OpenCreateGeneral.OpenVolumeTest') -or
         -not $memfsAuto.ActiveEntries.Contains('SectionsCaching.MaintainSectionMappingTest')) {
         throw "memfs_drive 20348 resolution mismatch: target=$($memfsAuto.Target) groups=$(@($memfsAuto.ExpectedGroups).Count) entries=$(@($memfsAuto.ActiveEntries.Keys).Count)"
     }
@@ -824,14 +861,22 @@ if (`$n -eq 1) {
     $memfs2025 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 26100 -Arch 'x64'
     if ($memfs2016.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         $memfs2025.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
-        @($memfs2016.ActiveEntries.Keys).Count -ne 24 -or
-        @($memfs2025.ActiveEntries.Keys).Count -ne 24) {
+        @($memfs2016.ActiveEntries.Keys).Count -ne 30 -or
+        @($memfs2025.ActiveEntries.Keys).Count -ne 30) {
         throw 'StatInformationTest os_min_build/os_max_build predicate failed'
+    }
+    $mirror2019 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 17763 -Arch 'x64'
+    $mirror2022 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 20348 -Arch 'x64'
+    if (-not $mirror2019.ActiveEntries.Contains('StreamEnhancements.StreamNotifySizeTest') -or
+        $mirror2022.ActiveEntries.Contains('StreamEnhancements.StreamNotifySizeTest')) {
+        throw 'mirror StreamNotifySizeTest os_max_build=17763 predicate failed'
     }
     $juncRes = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_junction' -OsBuild 20348 -Arch 'x64'
     if (@($juncRes.ExpectedGroups).Count -ne 14 -or
         -not $juncRes.ActiveEntries.Contains('FileInformation.FileInformation') -or
+        $juncRes.ActiveEntries.Contains('FileInformation.SimpleRenameInformationTest') -or
         $juncRes.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        $juncRes.ActiveEntries.Contains('FileInformation.StreamStandardInformationTest') -or
         $juncRes.ActiveEntries.Contains('FileInformation.TimeStampTest') -or
         -not $juncRes.ActiveEntries.Contains('SectionsCaching.MaintainSectionMappingTest')) {
         throw 'mirror_junction inheritance / remove_xfails mismatch'
@@ -902,10 +947,12 @@ if (`$n -eq 1) {
           "expected_statuses": ["C0000014"]
         },
         "FileInformation.RemovedInChildTest": {
-          "reason": "Inherited then removed"
+          "reason": "Inherited then removed",
+          "expected_statuses": ["C000001E"]
         },
         "FileInformation.ArchOnlyTest": {
           "reason": "x86 only",
+          "expected_statuses": ["C000001E"],
           "arch": ["x86"]
         }
       }
@@ -992,22 +1039,26 @@ if (`$n -eq 1) {
         '{"schema_version":1,"targets":{"t":{"extends_file":"base.json"}}}',
         '{"schema_version":1,"targets":{"t":{"remove_xfails":["A.B"]}}}',
         '{"schema_version":1,"targets":{"p":{"abstract":true},"t":{"extends":"p","remove_xfails":["A.B"]}}}',
-        '{"schema_version":1,"targets":{"p":{"abstract":true,"xfails":{"A.B":{"reason":"r"}}},"t":{"extends":"p","remove_xfails":["A.B"],"xfails":{"A.B":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"p":{"abstract":true,"xfails":{"A.B":{"reason":"r","expected_statuses":["C000001E"]}}},"t":{"extends":"p","remove_xfails":["A.B"],"xfails":{"A.B":{"reason":"r","expected_statuses":["C000001E"]}}}}}',
         '{"schema_version":1,"targets":{"t":{"expected_groups":[]}}}',
         '{"schema_version":1,"targets":{"t":{"expected_groups":["Security","Security"]}}}',
         '{"schema_version":1,"targets":{"t":{"expected_groups":["IfsTestRtl"]}}}',
         '{"schema_version":1,"targets":{"t":{"expected_groups":["Bad.Group"]}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.*":{"reason":"r"}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"NoDot":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.*":{"reason":"r","expected_statuses":["C000001E"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"NoDot":{"reason":"r","expected_statuses":["C000001E"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r"}}}}}',
         '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":[]}}}}}',
         '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["00000000"]}}}}}',
         '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["40000006"]}}}}}',
         '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["c0000014"]}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","os_min_build":20348,"os_max_build":17763}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","arch":["mips"]}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","arch":["x64","x64"]}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","gap":"GAP-01"}}}}}',
-        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B\n":{"reason":"r"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"expected_variants":[]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"expected_variants":["0000000a"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"expected_variants":["00000002","00000002"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"os_min_build":20348,"os_max_build":17763}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"arch":["mips"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"arch":["x64","x64"]}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014"],"gap":"GAP-01"}}}}}',
+        '{"schema_version":1,"targets":{"t":{"xfails":{"A.B\n":{"reason":"r","expected_statuses":["C0000014"]}}}}}',
         '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000014\n"]}}}}}'
     )
     $idxBad = 0
@@ -1228,6 +1279,120 @@ if (`$n -eq 1) {
         throw "Malformed block exit 2 / IncompleteGroups isolation failed: exit=$($evMal.ExitCode) incomp=$(@($evMal.IncompleteGroups).Count) mal=$($malParsed['summary']['malformed_blocks'])"
     }
 
+    # Duplicate Status field cannot mask an earlier failure and fails closed (exit 2);
+    # empty completed groups (40000006 with zero executed tests) also fail closed (exit 2);
+    # null field collections do not dereference or inject bogus entries.
+    $nullFields = ConvertFrom-IfsTestBlockFields -Fields $null
+    if ($nullFields.FieldMap.Count -ne 0 -or @($nullFields.DuplicateErrors).Count -ne 0) {
+        throw 'ConvertFrom-IfsTestBlockFields -Fields $null did not return empty results'
+    }
+    $dupStatusLines = @(
+        'Test         :DupStatusTest', 'Group        :FileInformation',
+        'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)',
+        'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)', '',
+        'Test         :EmptyGroup', 'Group        :EmptyGroup', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $parsedDup = ConvertFrom-IfsTestOutput -OutputLines $dupStatusLines
+    $evDup = Invoke-IfsTestEvaluation -ParsedOutput $parsedDup -ResolvedBaseline $childX64 -FailurePolicy 'warn' -IsFilteredRun
+    if ($parsedDup.TestsById['FileInformation.DupStatusTest'].Passed -or
+        $evDup.ExitCode -ne 2 -or @($evDup.MalformedBlocks).Count -ne 2) {
+        throw "Duplicate Status / empty completed group guard failed: passed=$($parsedDup.TestsById['FileInformation.DupStatusTest'].Passed) exit=$($evDup.ExitCode) mal=$(@($evDup.MalformedBlocks).Count)"
+    }
+
+    # Variant pinning (expected_variants): matching variant -> XFAIL, wrong or missing variant -> FAIL.
+    $varManifest = Join-Path $ifsTmpDir 'variant.json'
+    Write-Utf8File -Path $varManifest -Content @'
+{
+  "schema_version": 1,
+  "targets": {
+    "var_target": {
+      "expected_groups": ["FileInformation"],
+      "xfails": {
+        "FileInformation.TimeStampTest": {
+          "reason": "Variant 00000002 only",
+          "expected_statuses": ["C000001C"],
+          "expected_variants": ["00000002"]
+        },
+        "FileInformation.FileInformation": {
+          "reason": "Group setup failure",
+          "expected_statuses": ["C0000012"]
+        }
+      }
+    }
+  }
+}
+'@
+    $varBase = Resolve-IfsTestBaselineTarget -Path $varManifest -Target 'var_target' -OsBuild 20348 -Arch 'x64'
+    $varOkLines = @(
+        'Test         :TimeStampTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :TimeStampTest', 'Group        :FileInformation', 'Status       :C000001C (IFSTEST_TEST_FILE_TIME_ERROR)', 'TestVariant  :00000002 ', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evVarOk = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $varOkLines) -ResolvedBaseline $varBase -IsFilteredRun
+    if ($evVarOk.ExitCode -ne 0 -or $evVarOk.Summary.xfail -ne 1 -or $evVarOk.Tests[0].VariantMismatch) {
+        throw "expected_variants matching case failed: exit=$($evVarOk.ExitCode) xfail=$($evVarOk.Summary.xfail)"
+    }
+    $varBadLines = @(
+        'Test         :TimeStampTest', 'Group        :FileInformation', 'Status       :C000001C (IFSTEST_TEST_FILE_TIME_ERROR)', 'TestVariant  :00000003 TEST_VARIANT_OTHER', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evVarBad = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $varBadLines) -ResolvedBaseline $varBase -IsFilteredRun
+    if ($evVarBad.ExitCode -ne 1 -or $evVarBad.Summary.fail -ne 1 -or -not $evVarBad.Tests[0].VariantMismatch) {
+        throw "expected_variants mismatch case failed: exit=$($evVarBad.ExitCode) fail=$($evVarBad.Summary.fail)"
+    }
+    $varMissingLines = @(
+        'Test         :TimeStampTest', 'Group        :FileInformation', 'Status       :C000001C (IFSTEST_TEST_FILE_TIME_ERROR)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evVarMissing = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $varMissingLines) -ResolvedBaseline $varBase -IsFilteredRun
+    if ($evVarMissing.ExitCode -ne 1 -or -not $evVarMissing.Tests[0].VariantMismatch) {
+        throw 'expected_variants missing-TestVariant case failed'
+    }
+    $varBadTable = Format-IfsTestScorecardTable -Evaluation $evVarBad
+    if ($varBadTable -notmatch 'variant mismatch; expected: 00000002') {
+        throw 'variant mismatch console scorecard tag missing'
+    }
+
+    # GroupLevelFailedGroups warning emission (e.g. mirror_junction FileInformation.FileInformation C0000012).
+    $grpFailLines = @(
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :C0000012 (IFSTEST_TEST_SETUP_NTAPI_FAILURE)'
+    )
+    $evGrpFail = Invoke-IfsTestEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $grpFailLines) -ResolvedBaseline $varBase -IsFilteredRun
+    if ($evGrpFail.ExitCode -ne 0 -or (@($evGrpFail.GroupLevelFailedGroups) -join ',') -ne 'FileInformation' -or
+        ($evGrpFail.Warnings -join ' ') -notmatch 'group setup failed.*FileInformation') {
+        throw 'GroupLevelFailedGroups warning emission failed'
+    }
+
+    # Ad-hoc (non-baseline) evaluation fails closed on test failures unless FailurePolicy=warn.
+    $adhocPassLines = @(
+        'Test         :PassTest', 'Group        :FileInformation', 'Status       :00000000 (IFSTEST_SUCCESS)', '',
+        'Test         :FileInformation', 'Group        :FileInformation', 'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $adPass = Invoke-IfsTestAdHocEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $adhocPassLines)
+    $adFail = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedOk -FailurePolicy 'enforce'
+    $adWarn = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedOk -FailurePolicy 'warn'
+    $adUnmask = Invoke-IfsTestAdHocEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines $unmaskLines) -FailurePolicy 'warn'
+    $adZero = Invoke-IfsTestAdHocEvaluation -ParsedOutput (ConvertFrom-IfsTestOutput -OutputLines @()) -FailurePolicy 'warn'
+    # Single-test /t runs omit 40000006 end-of-group trailers; -AllowMissingGroupEnd
+    # prevents a false exit 2 while preserving exit 2 for full/group runs.
+    $singleTestFailLines = @(
+        'Test         :OpenVolumeTest', 'Group        :OpenCreateGeneral', 'Status       :C000001E (IFSTEST_TEST_NTAPI_FAILURE_CODE)'
+    )
+    $parsedSingle = ConvertFrom-IfsTestOutput -OutputLines $singleTestFailLines
+    $adSingleNoAllow = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedSingle -FailurePolicy 'enforce'
+    $adSingleEnforce = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedSingle -FailurePolicy 'enforce' -AllowMissingGroupEnd
+    $adSingleWarn = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedSingle -FailurePolicy 'warn' -AllowMissingGroupEnd
+    $evSingleAllow = Invoke-IfsTestEvaluation -ParsedOutput $parsedSingle -ResolvedBaseline $childX64 -IsFilteredRun -AllowMissingGroupEnd
+    if ($adPass.ExitCode -ne 0 -or $adFail.ExitCode -ne 1 -or $adFail.FailedCount -ne 1 -or
+        $adWarn.ExitCode -ne 0 -or $adWarn.Warnings.Count -lt 1 -or
+        $adUnmask.ExitCode -ne 1 -or $adZero.ExitCode -ne 2 -or
+        $adSingleNoAllow.ExitCode -ne 2 -or $adSingleEnforce.ExitCode -ne 1 -or
+        $adSingleWarn.ExitCode -ne 0 -or $evSingleAllow.ExitCode -ne 1 -or
+        @($evSingleAllow.IncompleteGroups).Count -ne 0) {
+        throw "Invoke-IfsTestAdHocEvaluation failed: pass=$($adPass.ExitCode) fail=$($adFail.ExitCode) warn=$($adWarn.ExitCode) unmask=$($adUnmask.ExitCode) zero=$($adZero.ExitCode) singleNoAllow=$($adSingleNoAllow.ExitCode) singleEnf=$($adSingleEnforce.ExitCode) singleWarn=$($adSingleWarn.ExitCode) evSingle=$($evSingleAllow.ExitCode)"
+    }
+
     Push-Location -LiteralPath $ifsTmpDir
     try {
         $relVal = Test-IfsTestBaselineManifest -Path 'child.json'
@@ -1248,6 +1413,8 @@ if (`$n -eq 1) {
         Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_03_missing_group.json') -Evaluation $evMissingGroup
         Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_04_unmaskable.json') -Evaluation $evUnmask
         Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_05_zero.json') -Evaluation $evZero
+        Write-IfsTestScorecardJson -Path (Join-Path $emitDirFull 'ps_06_variant_mismatch.json') -Evaluation $evVarBad
+        Copy-Item -LiteralPath $uncJsonPath -Destination (Join-Path $emitDirFull 'ps_07_unc_skipped.json') -Force
     }
 
     Write-Output 'scripts/ci/test_ifstest_baseline.ps1 unit & AST contract tests passed.'

@@ -58,6 +58,7 @@ if (!(Test-Path $ifstest_exe)) {
 $invocationMeta = Get-IfsTestInvocationMeta -IfsTestArgs $effectiveIfsArgs
 $rootPath = $invocationMeta.RootPath
 $isFilteredRun = $invocationMeta.IsFilteredRun
+$hasTestFilter = $invocationMeta.HasTestFilter
 $excludedGroups = @($invocationMeta.ExcludedGroups)
 $excludedTests = @($invocationMeta.ExcludedTests)
 
@@ -112,37 +113,39 @@ if ($ifstestExitCode -ne 0) {
 }
 
 if (-not $useBaseline) {
-    # Regression guard for ad-hoc runs without -Baseline: ifstest.exe exits 0 even
-    # when multi-process security tests (CreateProcessWithLogonW) fail setup with
-    # C0000095 (e.g., Session 0 or broken logon/account setup). Scoped to
-    # SetOwnerSecurityTest and DirectoryTraverseTest (plus <unknown> to fail closed
-    # on output-format drift) so transient LockKeyTest C0000095 flakes warn without
-    # failing the run.
-    $createProcFailures = Find-IfsTestCreateProcFailure -OutputLines $allOutput
-    if ($createProcFailures.Other.Count -gt 0) {
-        Write-Warning "Non-guarded IFSTest C0000095 occurrence(s) (not failing run): $($createProcFailures.Other -join '; ')"
+    # Ad-hoc runs without -Baseline still fail closed on recorded test failures,
+    # guarded C0000095 setup regressions, zero parsed tests, truncated groups,
+    # and malformed records; pass -FailurePolicy warn to downgrade non-unmaskable
+    # test failures to warnings.
+    $parsedAdHoc = ConvertFrom-IfsTestOutput -OutputLines $allOutput
+    $adHocEval = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedAdHoc -FailurePolicy $FailurePolicy -AllowMissingGroupEnd:$hasTestFilter
+    foreach ($warning in @($adHocEval.Warnings)) {
+        Write-Warning $warning
     }
-    if ($createProcFailures.Guarded.Count -gt 0) {
-        Write-Error "IFSTest CreateProcessWithLogonW regression detected ($($createProcFailures.Guarded -join '; '))." -ErrorAction Continue
-        Exit 1
+    if ($adHocEval.ExitCode -ne 0) {
+        Write-Error $adHocEval.ErrorSummary -ErrorAction Continue
+        Exit $adHocEval.ExitCode
     }
     Exit 0
 }
 
 $parsed = ConvertFrom-IfsTestOutput -OutputLines $allOutput
-$evaluation = Invoke-IfsTestEvaluation `
-    -ParsedOutput $parsed `
-    -ResolvedBaseline $resolvedBaseline `
-    -XpassPolicy $XpassPolicy `
-    -FailurePolicy $FailurePolicy `
-    -RootPath $rootPath `
-    -OsVersion $os_version.ToString() `
-    -OsBuild ([uint32]$os_version.Build) `
-    -Arch $effectiveArch `
-    -DurationMs $stopwatch.ElapsedMilliseconds `
-    -IsFilteredRun:$isFilteredRun `
-    -ExcludedGroups $excludedGroups `
-    -ExcludedTests $excludedTests
+$evalArgs = @{
+    ParsedOutput         = $parsed
+    ResolvedBaseline     = $resolvedBaseline
+    XpassPolicy          = $XpassPolicy
+    FailurePolicy        = $FailurePolicy
+    RootPath             = $rootPath
+    OsVersion            = $os_version.ToString()
+    OsBuild              = [uint32]$os_version.Build
+    Arch                 = $effectiveArch
+    DurationMs           = $stopwatch.ElapsedMilliseconds
+    IsFilteredRun        = $isFilteredRun
+    AllowMissingGroupEnd = $hasTestFilter
+    ExcludedGroups       = $excludedGroups
+    ExcludedTests        = $excludedTests
+}
+$evaluation = Invoke-IfsTestEvaluation @evalArgs
 
 Write-Output (Format-IfsTestScorecardTable -Evaluation $evaluation)
 
