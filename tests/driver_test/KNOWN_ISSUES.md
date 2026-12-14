@@ -39,7 +39,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-04](#gap-04-mounted-callback-fires-before-pull-threads-set-haseventwait) | Mounted Callback Fires Before Pull Threads Set HasEventWait | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 | [GAP-05](#gap-05-dokanglobaleventrelease-short-branch-odd-length-alignment-bypass) | DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
-| [GAP-06](#gap-06-timed-out-irp_mj_create-skips-orphan-cleanup-and-closefile) | Timed-Out IRP_MJ_CREATE Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
+| [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-07](#gap-07-volume-control-fsctls-lack-caller-authorization-checks) | Volume Control FSCTLs Lack Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
 | [GAP-08](#gap-08-dokangetaccesstoken-grants-generic_all-token-mutation-rights) | DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights | [#1350](https://github.com/dokan-dev/dokany/issues/1350) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
@@ -49,7 +49,7 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-14](#gap-14-dokannotify-returns-true-after-unmount-completes) | DokanNotify* Returns TRUE After Unmount Completes | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-16](#gap-16-fsctl_notify_path-accepts-empty-odd-length-and-relative-paths) | FSCTL_NOTIFY_PATH Accepts Empty, Odd-Length, and Relative Paths | Unfiled | Medium |
-| [GAP-17](#gap-17-ancestor-directory-rename-leaves-descendant-watcher-paths-stale) | Ancestor Directory Rename Leaves Descendant Watcher Paths Stale | Unfiled | Medium |
+| [GAP-17](#gap-17-open-descendant-directory-rename-succeeds) | Open-Descendant Directory Rename Succeeds | Unfiled | Medium |
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | Unfiled | Medium |
 | [GAP-19](#gap-19-keepalive-open-and-activation-lack-authorization-checks) | Keepalive Open and Activation Lack Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
 | [GAP-20](#gap-20-ioctl_mountdev_link_created-and-link_deleted-accept-user-mode-callers) | IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
@@ -63,6 +63,8 @@ All entries follow the `schema_version: 1` baseline schema documented in
 | [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
 | [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | Unfiled | Medium |
 | [GAP-30](#gap-30-fsctl_notify_path-accepts-regular-file-handles) | FSCTL_NOTIFY_PATH Accepts Regular File Handles | Unfiled | Medium |
+| [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | Unfiled | High |
+| [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -173,21 +175,28 @@ enforced for all lengths.
 
 ---
 
-### GAP-06: Timed-Out IRP_MJ_CREATE Skips Orphan Cleanup and CloseFile
+### GAP-06: Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile
 
 **Tracking Issue:** [#1461](https://github.com/dokan-dev/dokany/issues/1461)
 
-When a pending `IRP_MJ_CREATE` times out in `dokan3.sys` after user mode has
-already entered `ZwCreateFile`, `DokanCompleteIrp` (`sys/event.c`) discards the
-late `STATUS_SUCCESS` reply carrying a non-zero `Context` because the entry was
-already removed from `PendingIrp`, without delivering synthetic `Cleanup`
-(`DeletePending == FALSE`) and `CloseFile` callbacks. Executes live and fails
-with exit `3` (`XPASS`) once orphaned create replies trigger clean teardown.
+When a pending `IRP_MJ_CREATE` times out or is canceled via
+`CancelSynchronousIo` in `dokan3.sys` after user mode has already entered
+`ZwCreateFile`, `DokanCompleteIrp` (`sys/event.c:729-745, 756-774, 848-855`)
+discards the late `STATUS_SUCCESS` reply carrying a non-zero `Context` without
+delivering synthetic `Cleanup` (`DeletePending == FALSE`) followed by
+`CloseFile` callbacks. On build `26100`, `GAP-02` (`#1497`) can also delay
+canceled-create completion until the 15 s IRP timeout
+(`ERROR_NO_SYSTEM_RESOURCES`); if `GAP-06` is pruned before `GAP-02` is fixed,
+add a build-`26100`-gated `GAP-02` entry for
+`CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose`. Executes live and
+fails with exit `3` (`XPASS`) once orphaned create replies trigger clean
+teardown.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
+- `CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
 - `CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
@@ -262,21 +271,27 @@ and dismount semantics are wired into `VcbCondition`.
 
 **Tracking Issue:** [#1459](https://github.com/dokan-dev/dokany/issues/1459)
 
-In `sys/create.c` and `sys/cleanup.c`, opening the volume root (`\` or its
-default directory index aliases `\::$INDEX_ALLOCATION` /
-`\:$I30:$INDEX_ALLOCATION`) with `FILE_DELETE_ON_CLOSE` causes
-`DokanDispatchCleanup` to set `DOKAN_FCB_STATE_DELETE_PENDING` on the root FCB
-and deliver `DeletePending == TRUE` on last-handle cleanup, poisoning
-subsequent root opens with `STATUS_DELETE_PENDING` while any sibling handle
-pins the FCB. Executes live and fails with exit `3` (`XPASS`) once root opens
-suppress `DOKAN_DELETE_ON_CLOSE` / `DOKAN_FCB_STATE_DELETE_PENDING` or reject
-root `FILE_DELETE_ON_CLOSE` with `STATUS_CANNOT_DELETE` (FastFAT parity).
+In `sys/create.c:1375-1380` and `sys/cleanup.c:127-137`, opening the volume
+root (`\` or its default directory index aliases `\::$INDEX_ALLOCATION` /
+`\:$I30:$INDEX_ALLOCATION`, absolute or root-handle-relative; where
+`sys/create.c:600-644` also omits the leading `\` for root-relative opens) with
+`FILE_DELETE_ON_CLOSE` causes `DokanDispatchCleanup` to set
+`DOKAN_FCB_STATE_DELETE_PENDING` on the FCB and deliver `DeletePending == TRUE`
+on last-handle cleanup, poisoning subsequent root opens with
+`STATUS_DELETE_PENDING` while any sibling handle pins the FCB. On live NTFS
+(verified on Windows 10 `19045` and Windows 11 `26200`), these opens return
+`STATUS_SUCCESS` without setting `DeletePending` (the tests pin `STATUS_SUCCESS`
+with `DeletePending == FALSE`). Executes live and fails with exit `3` (`XPASS`)
+once root opens suppress `DOKAN_DELETE_ON_CLOSE` /
+`DOKAN_FCB_STATE_DELETE_PENDING` without poisoning.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.VolumeRootDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
+- `PagingAndFcbLockSuite.VolumeRootIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
+- `PagingAndFcbLockSuite.VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -286,18 +301,25 @@ root `FILE_DELETE_ON_CLOSE` with `STATUS_CANNOT_DELETE` (FastFAT parity).
 
 **Tracking Issue:** [#1411](https://github.com/dokan-dev/dokany/issues/1411)
 
-In `sys/fileinfo.c` (`DokanCompleteQueryInformation`), userland-reported
+In `sys/fileinfo.c:245-276` (`DokanCompleteQueryInformation`), userland-reported
 `AllocationSize == 0` (`DOKAN_ALLOCATION_SIZE_ZERO`) is copied verbatim into
-`AdvancedFCBHeader.AllocationSize`. `DokanCommonLockControl` (`sys/lock.c`)
-only checks oplocks when `ByteOffset < AdvancedFCBHeader.AllocationSize`, so a
-byte-range lock inside a non-empty zero-allocated placeholder file fails to
-break an active `R` oplock. Executes live and fails with exit `3` (`XPASS`)
-once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
+`AdvancedFCBHeader.AllocationSize` across `FileStandardInformation`,
+`FileAllInformation`, and `FileNetworkOpenInformation`. As a result,
+`DokanCommonLockControl` (`sys/lock.c:67-70`) skips oplock breaks for
+byte-range locks past offset 0, `FsRtlCheckLockForOplockRequest`
+(`sys/fscontrol.c:206-207`) ignores existing byte-range locks past offset 0 when
+granting shared Read oplocks, and `FileAllocationInformation` truncation to 0
+(`sys/fileinfo.c:619-624`) skips `MmCanFileBeTruncated` instead of returning
+`STATUS_USER_MAPPED_FILE`. Executes live and fails with exit `3` (`XPASS`) once
+`AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
+- `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery` (`dokan_driver`)
+- `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation` (`dokan_driver`)
+- `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked` (`dokan_driver`)
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
@@ -390,8 +412,14 @@ fails with exit `3` (`XPASS`) if behavior changes.
 `Length == 0`, an odd byte length (`3`), or a path without a leading `\`
 (`no_slash.txt`) returns `STATUS_SUCCESS` instead of rejecting the request; in
 addition, `DokanSearchWcharinUnicodeStringWithUlong` (`sys/util/str.c:170-175`)
-compares a `WCHAR` offset against `MaximumLength` (in bytes). Executes live and
-fails with exit `3` (`XPASS`) if behavior changes.
+compares a `WCHAR` offset against `MaximumLength` (in bytes). The test expects
+exact `STATUS_INVALID_PARAMETER` with `IoStatus.Information == 0` without
+disturbing an armed watcher. A fix that returns `STATUS_OBJECT_NAME_INVALID` for
+non-rooted paths must not route through the watcher teardown at
+`sys/fscontrol.c:371-373` (meant for the access-violation exception handler in
+`DokanNotifyReportChange0` at `sys/dokan.c:561-571`); update the single expected
+status for the non-rooted case when pruning this entry. Executes live and fails
+with exit `3` (`XPASS`) if behavior changes.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -403,29 +431,31 @@ fails with exit `3` (`XPASS`) if behavior changes.
 
 ---
 
-### GAP-17: Ancestor Directory Rename Leaves Descendant Watcher Paths Stale
+### GAP-17: Open-Descendant Directory Rename Succeeds
 
 **Tracking Issue:** Unfiled
 
-`DokanCompleteSetInformation` (`sys/fileinfo.c:961-978`) calls `DokanRenameFcb`
-(`sys/util/fcb.c:546-605`), which replaces `FileName` only on the renamed
-directory FCB and does not update open descendant FCBs. After renaming an
-ancestor directory (`anc_a` to `anc_renamed`), the ancestor subtree watcher
-(`anc_a`) still receives post-rename notifications while both open descendant
-watchers (`anc_a\sub`, flat and subtree) time out waiting for notifications
-under the new path. (On NTFS, renaming a directory with open descendant handles
-fails with `ERROR_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
-`RenameMoveTest.RenameDirectoryWithOpenDescendantFails` in `tests/fstest/`. If
-ancestor rename starts returning `STATUS_ACCESS_DENIED`, both this test and
-`AncestorDirectoryRenameRacesConcurrentNotify` stop at `SetRenameInfo` rather
-than reaching the sentinel wait.) Executes live and fails with exit `3`
-(`XPASS`) if descendant watchers start receiving post-rename notifications.
+`DokanDispatchSetInformation` (`sys/fileinfo.c:698-835`) does not reject
+renaming a directory while descendant handles (directory watchers or files)
+remain open, unlike NTFS (`STATUS_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
+`RenameMoveTest.RenameDirectoryWithOpenDescendantFails` in `tests/fstest/`).
+In addition, `DokanCompleteSetInformation` (`sys/fileinfo.c:961-978`) invokes
+`DokanRenameFcb` (`sys/util/fcb.c:552-612`), replacing `FileName` only on the
+renamed directory FCB and leaving open descendant FCB paths stale. The contract
+tests below enforce `STATUS_ACCESS_DENIED` (with the directory preserved and
+armed watchers kept active). Three active tests stay on the pre-fix allow path
+until this gap is fixed and must be updated or retired alongside pruning this
+entry (as must `GAP-32`): the two concurrency race tests
+`NotificationSuite.AncestorDirectoryRenameRacesConcurrentNotify` and
+`PagingAndFcbLockSuite.SlowPagingIoRacesSubtreeRenameSiblingOpsAndSizes`, plus
+`PagingAndFcbLockSuite.OpenChildHandleSeesRenamedParentDirectory`.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
-- `NotificationSuite.AncestorDirectoryRenameUpdatesDescendantWatchers` (`dokan_driver`)
+- `NotificationSuite.AncestorDirectoryRenameWithOpenDescendantRejected` (`dokan_driver`)
+- `PagingAndFcbLockSuite.RenameDirectoryWithOpenCachedDescendantRejected` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -717,5 +747,53 @@ handle returns `STATUS_SUCCESS` instead of `STATUS_INVALID_PARAMETER`.
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.NotifyPathRejectedOnRegularFileHandle` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-31: DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess
+
+**Tracking Issue:** Unfiled
+
+`DokanDispatchRead` (`sys/read.c:226-227`) enforces kernel byte-range locks via
+`FsRtlCheckLockForReadAccess`, whereas `DokanDispatchWrite` never calls
+`FsRtlCheckLockForWriteAccess` in either its inline (`sys/write.c:213-232`) or
+large-write (`sys/write.c:266-289`, `> EVENT_CONTEXT_MAX_SIZE`) non-paging
+branch. Non-paging writes overlapping another handle's exclusive or shared
+byte-range lock succeed instead of failing with `ERROR_LOCK_VIOLATION`
+(`STATUS_FILE_LOCK_CONFLICT`).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-32: IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching
+
+**Tracking Issue:** Unfiled
+
+`IsCachedDescendantFcb` (`sys/fileinfo.c:352-369`), called by
+`FlushAllCachedFcb` (`sys/fileinfo.c:403-443`) on directory rename, calls
+case-sensitive `StartsWith` (`sys/util/str.c:95-108` ->
+`DokanCoreStartsWithUtf16` at `sys/core/path_rules.c:31-50`). Opening
+`\PARENT\TREE\dirty2.bin` and renaming `\parent\tree` on a default
+case-insensitive mount skips flushing the cached descendant prior to rename
+completion because neither the renamed directory FCB nor the
+`SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c:679-686`, flushed at
+`sys/fileinfo.c:702-712`) shares a case-sensitive prefix (root-level renames
+mask this because `targetFcb` is `\`). Superseded if `GAP-17` rejects
+open-descendant renames with `STATUS_ACCESS_DENIED`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->

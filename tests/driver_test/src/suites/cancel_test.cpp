@@ -44,6 +44,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1136,90 +1137,184 @@ TEST(CancelSuite, IrpTimeoutRacesLateUserModeCompletion) {
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }
 
-void RunTimedOutCreateOrphanSubcase(
-    const char *label, const std::shared_ptr<ControllableFs> &fs,
-    const ScopedMount &mount, ULONG64 tracked_ctx, DWORD desired_access,
-    DWORD flags_and_attrs, ACCESS_MASK required_access_mask,
-    ULONG required_create_options, DWORD timeout_ms, DWORD sweep_wait_ms) {
-  SCOPED_TRACE(label);
+constexpr DWORD kXfailOrphanWaitMs = 5000u;
+
+struct CreateOrphanSpec {
+  const char *label = "";
+  ULONG64 tracked_ctx = 0;
+  DWORD desired_access = 0;
+  DWORD share_access = kShareAll;
+  DWORD flags_and_attrs = 0;
+  ACCESS_MASK required_access_mask = 0;
+  ULONG required_create_options = 0;
+  bool use_cancel = false;
+  bool check_orphan = true;
+  bool pin_fcb = false;
+};
+
+struct OrphanHookState {
+  std::atomic<bool> parked_once{false};
+  std::atomic<int> reset_ok{0};
+  std::atomic<int> seq{0};
+  std::atomic<int> cleanup_seq{0};
+  std::atomic<int> close_seq{0};
+  std::atomic<int> cleanup_count{0};
+  std::atomic<bool> cleanup_delete_pending{false};
+  std::atomic<bool> cleanup_is_dir{true};
+  std::atomic<bool> close_is_dir{true};
+  std::atomic<int> close_count{0};
+  std::mutex meta_mu;
+  std::wstring cleanup_path;
+  std::wstring close_path;
+  fstest::core::UniqueHandle cleanup_ev;
+  fstest::core::UniqueHandle close_ev;
+};
+
+void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
+                              const std::shared_ptr<ControllableFs> &fs,
+                              const std::shared_ptr<CallbackGate> &gate,
+                              const std::shared_ptr<OrphanHookState> &hs) {
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const ULONG64 tracked_ctx = spec.tracked_ctx;
+  const ACCESS_MASK required_access_mask = spec.required_access_mask;
+  const ULONG required_create_options = spec.required_create_options;
+  const bool use_cancel = spec.use_cancel;
+  // Filter by desired_access and create_options so PreCreate minifilter probes
+  // do not steal the gate. If a minifilter reissues the matching create after
+  // the timed-out/canceled IRP completes (observed with
+  // FILE_FLAG_DELETE_ON_CLOSE under WdFilter on Windows 11), fail the reissue
+  // instead of falling through to ControllableFs and opening/deleting the file.
+  fs->SetHook(FsOp::kCreate, [gate, hs, self_pid, tracked_ctx,
+                              required_access_mask, required_create_options,
+                              use_cancel](const OpContext &ctx,
+                                          NTSTATUS *status_out) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        ctx.normalized_path != L"\\ORPHAN_CREATE.BIN" ||
+        (ctx.desired_access & required_access_mask) != required_access_mask ||
+        (ctx.create_options & required_create_options) !=
+            required_create_options) {
+      return false;
+    }
+    if (!hs->parked_once.exchange(true, std::memory_order_acq_rel)) {
+      ctx.file_info->Context = tracked_ctx;
+      if (!use_cancel &&
+          GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+        hs->reset_ok.fetch_add(1, std::memory_order_acq_rel);
+      }
+      gate->Enter();
+      *status_out = STATUS_SUCCESS;
+      return true;
+    }
+    *status_out = STATUS_INSUFFICIENT_RESOURCES;
+    return true;
+  });
+  fs->SetHook(FsOp::kCleanup, [tracked_ctx, hs](const OpContext &ctx,
+                                                NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+      hs->cleanup_seq.store(hs->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
+                            std::memory_order_release);
+      if (ctx.file_info->DeletePending != FALSE) {
+        hs->cleanup_delete_pending.store(true, std::memory_order_release);
+      }
+      hs->cleanup_is_dir.store(ctx.file_info->IsDirectory != FALSE,
+                               std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lock(hs->meta_mu);
+        hs->cleanup_path = ctx.normalized_path;
+      }
+      hs->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(hs->cleanup_ev.get());
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kClose, [tracked_ctx, hs](const OpContext &ctx,
+                                              NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+      hs->close_seq.store(hs->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
+                          std::memory_order_release);
+      hs->close_is_dir.store(ctx.file_info->IsDirectory != FALSE,
+                             std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lock(hs->meta_mu);
+        hs->close_path = ctx.normalized_path;
+      }
+      hs->close_count.fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(hs->close_ev.get());
+    }
+    return false;
+  });
+}
+
+void AssertOrphanCleanupAndClose(const std::shared_ptr<ControllableFs> &fs,
+                                 const std::shared_ptr<OrphanHookState> &hs,
+                                 DWORD orphan_wait_ms) {
+  const HANDLE orphan_events[2] = {hs->cleanup_ev.get(), hs->close_ev.get()};
+  const DWORD orphan_wait = ::WaitForMultipleObjects(
+      2, orphan_events, /*bWaitAll=*/TRUE, orphan_wait_ms);
+  fs->ClearHooks();
+
+  EXPECT_EQ(orphan_wait, WAIT_OBJECT_0)
+      << "Timed out waiting for synthetic orphan Cleanup/CloseFile (cleanup="
+      << hs->cleanup_count.load(std::memory_order_acquire)
+      << ", close=" << hs->close_count.load(std::memory_order_acquire) << ")";
+  EXPECT_EQ(hs->cleanup_count.load(std::memory_order_acquire), 1);
+  EXPECT_FALSE(hs->cleanup_delete_pending.load(std::memory_order_acquire));
+  EXPECT_EQ(hs->close_count.load(std::memory_order_acquire), 1);
+  const int c_seq = hs->cleanup_seq.load(std::memory_order_acquire);
+  const int x_seq = hs->close_seq.load(std::memory_order_acquire);
+  EXPECT_GT(c_seq, 0);
+  EXPECT_GT(x_seq, 0);
+  EXPECT_LT(c_seq, x_seq);
+  EXPECT_FALSE(hs->cleanup_is_dir.load(std::memory_order_acquire));
+  EXPECT_FALSE(hs->close_is_dir.load(std::memory_order_acquire));
+  std::lock_guard<std::mutex> lock(hs->meta_mu);
+  EXPECT_EQ(hs->cleanup_path, L"\\ORPHAN_CREATE.BIN");
+  EXPECT_EQ(hs->close_path, L"\\ORPHAN_CREATE.BIN");
+}
+
+void RunCreateOrphanSubcase(const CreateOrphanSpec &spec,
+                            const std::shared_ptr<ControllableFs> &fs,
+                            const ScopedMount &mount, DWORD orphan_wait_ms,
+                            DWORD sweep_wait_ms) {
+  SCOPED_TRACE(spec.label);
+  const std::wstring target_path = mount.Path(L"orphan_create.bin");
+  fstest::core::UniqueHandle pin_h;
+  if (spec.pin_fcb) {
+    pin_h.reset(::CreateFileW(
+        target_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(pin_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
   auto gate = CallbackGate::Create(sweep_wait_ms);
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
 
-  auto parked_once = std::make_shared<std::atomic<bool>>(false);
-  auto reset_ok = std::make_shared<std::atomic<int>>(0);
-  auto cleanup_count = std::make_shared<std::atomic<int>>(0);
-  auto cleanup_delete_pending = std::make_shared<std::atomic<bool>>(false);
-  auto close_count = std::make_shared<std::atomic<int>>(0);
-  auto cleanup_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
-      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
-  auto close_ev = std::make_shared<fstest::core::UniqueHandle>(::CreateEventW(
-      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
-  ASSERT_TRUE(cleanup_ev->valid() && close_ev->valid());
+  auto hs = std::make_shared<OrphanHookState>();
+  hs->cleanup_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  hs->close_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(hs->cleanup_ev.valid() && hs->close_ev.valid());
 
-  const DWORD self_pid = ::GetCurrentProcessId();
+  const bool use_cancel = spec.use_cancel;
   ScopedClearHooks clear_hooks{fs};
-  // Filter by desired_access and create_options so PreCreate minifilter probes
-  // do not steal the gate. If a minifilter reissues the matching create after
-  // the timed-out IRP completes with STATUS_INSUFFICIENT_RESOURCES (observed
-  // with FILE_FLAG_DELETE_ON_CLOSE under WdFilter on Windows 11), fail the
-  // reissue with STATUS_INSUFFICIENT_RESOURCES instead of falling through to
-  // ControllableFs and opening/deleting the file.
-  fs->SetHook(FsOp::kCreate, [gate, parked_once, reset_ok, self_pid,
-                              tracked_ctx, required_access_mask,
-                              required_create_options](const OpContext &ctx,
-                                                       NTSTATUS *status_out) {
-    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
-        ctx.normalized_path == L"\\ORPHAN_CREATE.BIN" &&
-        (ctx.desired_access & required_access_mask) == required_access_mask &&
-        (ctx.create_options & required_create_options) ==
-            required_create_options) {
-      if (!parked_once->exchange(true, std::memory_order_acq_rel)) {
-        ctx.file_info->Context = tracked_ctx;
-        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
-          reset_ok->fetch_add(1, std::memory_order_acq_rel);
-        }
-        gate->Enter();
-        *status_out = STATUS_SUCCESS;
-        return true;
-      }
-      *status_out = STATUS_INSUFFICIENT_RESOURCES;
-      return true;
-    }
-    return false;
-  });
-  fs->SetHook(
-      FsOp::kCleanup, [tracked_ctx, cleanup_count, cleanup_delete_pending,
-                       cleanup_ev](const OpContext &ctx, NTSTATUS *) {
-        if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
-          if (ctx.file_info->DeletePending != FALSE) {
-            cleanup_delete_pending->store(true, std::memory_order_release);
-          }
-          cleanup_count->fetch_add(1, std::memory_order_acq_rel);
-          ::SetEvent(cleanup_ev->get());
-        }
-        return false;
-      });
-  fs->SetHook(FsOp::kClose, [tracked_ctx, close_count, close_ev](
-                                const OpContext &ctx, NTSTATUS *) {
-    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
-      close_count->fetch_add(1, std::memory_order_acq_rel);
-      ::SetEvent(close_ev->get());
-    }
-    return false;
-  });
+  InstallCreateOrphanHooks(spec, fs, gate, hs);
 
   struct OpenerState {
     std::wstring path;
     DWORD access = 0;
+    DWORD share = kShareAll;
     DWORD flags = 0;
     fstest::core::UniqueHandle done;
     std::atomic<DWORD> err{ERROR_SUCCESS};
   };
   auto opener_st = std::make_shared<OpenerState>();
-  opener_st->path = mount.Path(L"orphan_create.bin");
-  opener_st->access = desired_access;
-  opener_st->flags = flags_and_attrs;
+  opener_st->path = target_path;
+  opener_st->access = spec.desired_access;
+  opener_st->share = spec.share_access;
+  opener_st->flags = spec.flags_and_attrs;
   opener_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                        /*bInitialState=*/FALSE, nullptr));
   ASSERT_TRUE(opener_st->done.valid());
@@ -1228,51 +1323,63 @@ void RunTimedOutCreateOrphanSubcase(
   GateReleaseGuard gate_guard{gate};
   ASSERT_TRUE(opener.Start([opener_st] {
     ::SetLastError(ERROR_SUCCESS);
-    fstest::core::UniqueHandle h(
-        ::CreateFileW(opener_st->path.c_str(), opener_st->access, kShareAll,
-                      nullptr, OPEN_EXISTING, opener_st->flags, nullptr));
+    fstest::core::UniqueHandle h(::CreateFileW(
+        opener_st->path.c_str(), opener_st->access, opener_st->share, nullptr,
+        OPEN_EXISTING, opener_st->flags, nullptr));
     opener_st->err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
                          std::memory_order_release);
     ::SetEvent(opener_st->done.get());
   }));
 
   const bool entered = gate->WaitForEntries(1, sweep_wait_ms);
-  const DWORD done_wait =
-      entered ? ::WaitForSingleObject(opener_st->done.get(), sweep_wait_ms)
-              : WAIT_TIMEOUT;
-  // Release user mode only after the caller's CreateFileW fails with timeout so
-  // the STATUS_SUCCESS + non-zero Context reply arrives after PendingIrp
-  // removal.
+  ::testing::AssertionResult cancel_res = ::testing::AssertionSuccess();
+  DWORD done_wait = WAIT_TIMEOUT;
+  if (entered) {
+    if (use_cancel) {
+      EXPECT_EQ(::WaitForSingleObject(opener_st->done.get(), 0), WAIT_TIMEOUT);
+      cancel_res = CancelSyncUntilDone(opener.native_handle(),
+                                       opener_st->done.get(), sweep_wait_ms);
+      done_wait = static_cast<bool>(cancel_res) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+    } else {
+      done_wait = ::WaitForSingleObject(opener_st->done.get(), sweep_wait_ms);
+    }
+  }
+  // Release user mode only after the caller's CreateFileW unblocks so the
+  // STATUS_SUCCESS + non-zero Context reply arrives after PendingIrp removal.
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(sweep_wait_ms));
   ASSERT_TRUE(opener.Join(sweep_wait_ms));
 
   ASSERT_TRUE(entered) << "Gated ZwCreateFile never entered callback";
-  EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+  if (use_cancel) {
+    ASSERT_TRUE(cancel_res);
+  } else {
+    EXPECT_EQ(hs->reset_ok.load(std::memory_order_acquire), 1);
+  }
   ASSERT_EQ(done_wait, WAIT_OBJECT_0);
   const DWORD err = opener_st->err.load(std::memory_order_acquire);
-  EXPECT_EQ(err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
-      << fstest::core::FormatWin32Error(err);
+  const DWORD expected_err =
+      use_cancel ? static_cast<DWORD>(ERROR_OPERATION_ABORTED)
+                 : static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES);
+  EXPECT_EQ(err, expected_err) << fstest::core::FormatWin32Error(err);
 
-  const HANDLE orphan_events[2] = {cleanup_ev->get(), close_ev->get()};
-  const DWORD orphan_wait =
-      ::WaitForMultipleObjects(2, orphan_events, /*bWaitAll=*/TRUE, timeout_ms);
-  fs->ClearHooks();
+  if (spec.check_orphan) {
+    AssertOrphanCleanupAndClose(fs, hs, orphan_wait_ms);
+  } else {
+    fs->ClearHooks();
+  }
 
-  EXPECT_EQ(orphan_wait, WAIT_OBJECT_0)
-      << "Timed out waiting for synthetic orphan Cleanup/CloseFile (cleanup="
-      << cleanup_count->load(std::memory_order_acquire)
-      << ", close=" << close_count->load(std::memory_order_acquire) << ")";
-  EXPECT_EQ(cleanup_count->load(std::memory_order_acquire), 1);
-  EXPECT_FALSE(cleanup_delete_pending->load(std::memory_order_acquire));
-  EXPECT_EQ(close_count->load(std::memory_order_acquire), 1);
+  if (pin_h.valid()) {
+    const auto std_info = fstest::core::QueryStandardInfo(pin_h.get());
+    EXPECT_EQ(std_info.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(std_info.status);
+    if (std_info.ok()) {
+      EXPECT_EQ(std_info.value->delete_pending, FALSE);
+    }
+  }
 }
 
-// Known dokan3.sys context leak tracked as GAP-06 (#1461) in
-// baselines/dokan_driver.json: when a pending IRP_MJ_CREATE times out before
-// user mode returns STATUS_SUCCESS + non-zero Context, DokanCompleteIrp
-// discards the late reply without delivering synthetic Cleanup/CloseFile.
-TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
+TEST(CancelSuite, TimedOutCreateUnwindsShareAccessAndDeletePending) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
   auto fs = ControllableFs::Create();
@@ -1284,20 +1391,50 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  ASSERT_NO_FATAL_FAILURE(RunTimedOutCreateOrphanSubcase(
-      "normal_open", fs, mount, 0x0000D0CA14610001ULL,
-      GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL,
-      FILE_READ_DATA | FILE_WRITE_ATTRIBUTES, /*required_create_options=*/0,
-      timeout_ms, sweep_wait_ms));
-
-  ASSERT_NO_FATAL_FAILURE(RunTimedOutCreateOrphanSubcase(
-      "delete_on_close", fs, mount, 0x0000D0CA14610002ULL,
-      DELETE | FILE_READ_ATTRIBUTES, FILE_FLAG_DELETE_ON_CLOSE, DELETE,
-      FILE_DELETE_ON_CLOSE, timeout_ms, sweep_wait_ms));
-
-  // Verify \orphan_create.bin survived the discarded FILE_FLAG_DELETE_ON_CLOSE
-  // open and was neither unlinked nor left delete-pending.
+  // Keep a metadata-only handle open across the timed-out exclusive create and
+  // reopen so fcb->OpenCount stays >= 1 and DokanDispatchCreate runs
+  // DokanCheckShareAccess instead of overwriting fcb->ShareAccess via
+  // IoSetShareAccess on a zero-count FCB.
   const std::wstring target = mount.Path(L"orphan_create.bin");
+  fstest::core::UniqueHandle excl_pin(::CreateFileW(
+      target.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(excl_pin.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  CreateOrphanSpec excl;
+  excl.label = "exclusive_share";
+  excl.tracked_ctx = 0x0000D0CA14610011ULL;
+  excl.desired_access = GENERIC_READ | GENERIC_WRITE;
+  excl.share_access = 0;
+  excl.flags_and_attrs = FILE_ATTRIBUTE_NORMAL;
+  excl.required_access_mask = FILE_READ_DATA | FILE_WRITE_DATA;
+  excl.check_orphan = false;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCreateOrphanSubcase(excl, fs, mount, timeout_ms, sweep_wait_ms));
+
+  fstest::core::UniqueHandle excl_reopen(
+      ::CreateFileW(target.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    /*dwShareMode=*/0, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  EXPECT_TRUE(excl_reopen.valid())
+      << "Share access was not released after timed-out create: "
+      << fstest::core::FormatWin32Error(::GetLastError());
+  excl_reopen.reset();
+  excl_pin.reset();
+
+  CreateOrphanSpec doc;
+  doc.label = "delete_on_close_pinned";
+  doc.tracked_ctx = 0x0000D0CA14610012ULL;
+  doc.desired_access = DELETE | FILE_READ_ATTRIBUTES;
+  doc.flags_and_attrs = FILE_FLAG_DELETE_ON_CLOSE;
+  doc.required_access_mask = DELETE;
+  doc.required_create_options = FILE_DELETE_ON_CLOSE;
+  doc.check_orphan = false;
+  doc.pin_fcb = true;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCreateOrphanSubcase(doc, fs, mount, timeout_ms, sweep_wait_ms));
+
   fstest::core::UniqueHandle verify_h(
       ::CreateFileW(target.c_str(), GENERIC_READ, kShareAll, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -1317,7 +1454,75 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
   std::vector<uint8_t> stored;
   ASSERT_TRUE(fs->ReadNodeBytes(L"\\orphan_create.bin", &stored));
   EXPECT_EQ(stored, seeded);
+  ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
+}
 
+// Known dokan3.sys context leak tracked as GAP-06 (#1461) in
+// baselines/dokan_driver.json: when a pending IRP_MJ_CREATE times out before
+// user mode returns STATUS_SUCCESS + non-zero Context, DokanCompleteIrp
+// discards the late reply without delivering synthetic Cleanup/CloseFile.
+TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  const std::vector<uint8_t> seeded(kBlockSize, 0x4Du);
+  fs->SeedFile(L"\\orphan_create.bin", seeded);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const DWORD orphan_wait_ms = std::min<DWORD>(timeout_ms, kXfailOrphanWaitMs);
+  CreateOrphanSpec normal;
+  normal.label = "normal_open";
+  normal.tracked_ctx = 0x0000D0CA14610001ULL;
+  normal.desired_access = GENERIC_READ | FILE_WRITE_ATTRIBUTES;
+  normal.flags_and_attrs = FILE_ATTRIBUTE_NORMAL;
+  normal.required_access_mask = FILE_READ_DATA | FILE_WRITE_ATTRIBUTES;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCreateOrphanSubcase(normal, fs, mount, orphan_wait_ms, sweep_wait_ms));
+
+  CreateOrphanSpec doc;
+  doc.label = "delete_on_close";
+  doc.tracked_ctx = 0x0000D0CA14610002ULL;
+  doc.desired_access = DELETE | FILE_READ_ATTRIBUTES;
+  doc.flags_and_attrs = FILE_FLAG_DELETE_ON_CLOSE;
+  doc.required_access_mask = DELETE;
+  doc.required_create_options = FILE_DELETE_ON_CLOSE;
+  doc.pin_fcb = true;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCreateOrphanSubcase(doc, fs, mount, orphan_wait_ms, sweep_wait_ms));
+
+  ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
+}
+
+// Companion to TimedOutCreateDeliversOrphanCleanupAndClose (GAP-06, #1461):
+// canceling a gated IRP_MJ_CREATE via CancelSynchronousIo before user mode
+// replies STATUS_SUCCESS + non-zero Context must also emit Cleanup then
+// CloseFile. On build 26100, GAP-02 (#1497) can also delay completion until the
+// 15 s IRP timeout.
+TEST(CancelSuite, CanceledCreateDeliversOrphanCleanupAndClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD orphan_wait_ms = std::min<DWORD>(timeout_ms, kXfailOrphanWaitMs);
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\orphan_create.bin", std::vector<uint8_t>(kBlockSize, 0x4Du));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  CreateOrphanSpec canceled;
+  canceled.label = "canceled_open";
+  canceled.tracked_ctx = 0x0000D0CA14610003ULL;
+  canceled.desired_access = GENERIC_READ | FILE_WRITE_ATTRIBUTES;
+  canceled.flags_and_attrs = FILE_ATTRIBUTE_NORMAL;
+  canceled.required_access_mask = FILE_READ_DATA | FILE_WRITE_ATTRIBUTES;
+  canceled.use_cancel = true;
+  ASSERT_NO_FATAL_FAILURE(RunCreateOrphanSubcase(
+      canceled, fs, mount, orphan_wait_ms, sweep_wait_ms));
   ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
 }
 
