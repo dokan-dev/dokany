@@ -170,15 +170,6 @@ VolumeCapabilities ProbeVolumeCapabilities(const NormalizedRoot &root,
   auto handle =
       CreateWin32File(open_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-  if (!handle && root.kind == RootKind::kUncShare) {
-    std::wstring fallback = root.win32_root;
-    if (!fallback.empty() && fallback.back() != L'\\') {
-      fallback.push_back(L'\\');
-    }
-    handle =
-        CreateWin32File(fallback, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-  }
   if (!handle) {
     caps.probe_error = "Failed to open root '" + WideToUtf8(root.win32_root) +
                        "': " + FormatWin32Error(handle.error);

@@ -43,15 +43,7 @@ OpenRootForEnum(const core::NormalizedRoot &root) {
       open_path.back() != L'\\') {
     open_path.push_back(L'\\');
   }
-  auto h = OpenDirForEnum(open_path);
-  if (!h && root.kind == core::RootKind::kUncShare) {
-    std::wstring fallback = root.win32_root;
-    if (!fallback.empty() && fallback.back() != L'\\') {
-      fallback.push_back(L'\\');
-    }
-    h = OpenDirForEnum(fallback);
-  }
-  return h;
+  return OpenDirForEnum(open_path);
 }
 
 ::testing::AssertionResult CreateEmptyFile(std::wstring_view path) {
@@ -196,9 +188,21 @@ template <> struct DirInfoTraits<nt::FileIdExtdDirInfo> {
   static constexpr size_t kAlignment = 8;
 };
 
+template <>
+struct DirInfoTraits<nt::FileIdExtdBothDirInfo> {
+  static constexpr nt::FileInfoClass kInfoClass =
+      nt::FileInfoClass::FileIdExtdBothDirectoryInformation;
+  static constexpr size_t kAlignment = 8;
+};
+
 struct NtDirEntry {
   std::wstring name;
+  int64_t creation_time = 0;
+  int64_t last_access_time = 0;
+  int64_t last_write_time = 0;
+  int64_t change_time = 0;
   int64_t end_of_file = 0;
+  int64_t allocation_size = 0;
   ULONG attributes = 0;
   ULONG ea_size = 0;
   int64_t file_id = 0;
@@ -270,7 +274,12 @@ void ParseDirBuffer(const std::vector<uint8_t> &buf, ULONG_PTR bytes_returned,
     NtDirEntry parsed{};
     parsed.name.assign(entry->file_name, name_bytes / sizeof(wchar_t));
     if constexpr (!std::is_same_v<EntryStruct, nt::FileNamesInfo>) {
+      parsed.creation_time = entry->creation_time.QuadPart;
+      parsed.last_access_time = entry->last_access_time.QuadPart;
+      parsed.last_write_time = entry->last_write_time.QuadPart;
+      parsed.change_time = entry->change_time.QuadPart;
       parsed.end_of_file = entry->end_of_file.QuadPart;
+      parsed.allocation_size = entry->allocation_size.QuadPart;
       parsed.attributes = entry->file_attributes;
       parsed.has_metadata = true;
     }
@@ -278,7 +287,8 @@ void ParseDirBuffer(const std::vector<uint8_t> &buf, ULONG_PTR bytes_returned,
                   std::is_same_v<EntryStruct, nt::FileBothDirInfo> ||
                   std::is_same_v<EntryStruct, nt::FileIdBothDirInfo> ||
                   std::is_same_v<EntryStruct, nt::FileIdFullDirInfo> ||
-                  std::is_same_v<EntryStruct, nt::FileIdExtdDirInfo>) {
+                  std::is_same_v<EntryStruct, nt::FileIdExtdDirInfo> ||
+                  std::is_same_v<EntryStruct, nt::FileIdExtdBothDirInfo>) {
       parsed.ea_size = entry->ea_size;
       parsed.has_ea_size = true;
     }
@@ -287,7 +297,8 @@ void ParseDirBuffer(const std::vector<uint8_t> &buf, ULONG_PTR bytes_returned,
       parsed.file_id = entry->file_id.QuadPart;
       parsed.has_file_id_64 = true;
     }
-    if constexpr (std::is_same_v<EntryStruct, nt::FileIdExtdDirInfo>) {
+    if constexpr (std::is_same_v<EntryStruct, nt::FileIdExtdDirInfo> ||
+                  std::is_same_v<EntryStruct, nt::FileIdExtdBothDirInfo>) {
       parsed.reparse_tag = entry->reparse_point_tag;
       parsed.file_id_128 = entry->file_id;
       parsed.has_file_id_128 = true;
@@ -619,10 +630,93 @@ constexpr size_t kInfoClassBetaSize = 123;
   return ::testing::AssertionSuccess();
 }
 
+void ExpectFileIdsValid(const ExpectedFileIds &ids, bool check_id128,
+                        const char *label) {
+  SCOPED_TRACE(label);
+  ASSERT_NE(ids.id64, 0LL);
+  if (check_id128) {
+    ASSERT_FALSE(helpers::AllBytesEqual(ids.id128.identifier,
+                                        sizeof(ids.id128.identifier), 0));
+  }
+}
+
+void ExpectEntryFileIdMatches(const std::vector<NtDirEntry> &entries,
+                              std::wstring_view name,
+                              const ExpectedFileIds &expected,
+                              bool check_id128) {
+  SCOPED_TRACE(core::WideToUtf8(name));
+  const NtDirEntry *entry = FindEntry(entries, name);
+  ASSERT_NE(entry, nullptr);
+  if (check_id128) {
+    ASSERT_TRUE(entry->has_file_id_128);
+    EXPECT_EQ(std::memcmp(entry->file_id_128.identifier,
+                          expected.id128.identifier, sizeof(nt::FileId128)),
+              0);
+  } else {
+    ASSERT_TRUE(entry->has_file_id_64);
+    EXPECT_EQ(entry->file_id, expected.id64);
+  }
+}
+
+// Verifies the FileId / FileId128 of the '..' entry against `parent_ids`.
+// OS-build threshold provenance: Windows 10 (build 19045.6456) real NTFS
+// returns 0 (all-zero 128-bit ID) for '..' in FileId* directory enumeration,
+// whereas Windows 11 (build 26200.10248) populates the parent's real ID.
+// Intermediate builds 20348-22631 have not been measured locally, so below
+// kBuildWin11_24H2 an all-zero '..' ID is accepted while any non-zero ID must
+// still match `parent_ids` exactly; on build >= kBuildWin11_24H2 exact match is
+// always required.
+void ExpectParentDotDotFileId(const std::vector<NtDirEntry> &entries,
+                              const ExpectedFileIds &parent_ids,
+                              bool check_id128, uint32_t os_build) {
+  SCOPED_TRACE("..");
+  const NtDirEntry *entry = FindEntry(entries, L"..");
+  ASSERT_NE(entry, nullptr);
+  if (check_id128) {
+    ASSERT_TRUE(entry->has_file_id_128);
+    if (os_build >= core::kBuildWin11_24H2 ||
+        !helpers::AllBytesEqual(entry->file_id_128.identifier,
+                                sizeof(nt::FileId128), 0)) {
+      EXPECT_EQ(std::memcmp(entry->file_id_128.identifier,
+                            parent_ids.id128.identifier, sizeof(nt::FileId128)),
+                0);
+    }
+  } else {
+    ASSERT_TRUE(entry->has_file_id_64);
+    if (os_build >= core::kBuildWin11_24H2 || entry->file_id != 0LL) {
+      EXPECT_EQ(entry->file_id, parent_ids.id64);
+    }
+  }
+}
+
+void ExpectInfoClassEntriesMetadata(const std::vector<NtDirEntry> &entries) {
+  const NtDirEntry *a = FindEntry(entries, L"alpha.txt");
+  const NtDirEntry *b = FindEntry(entries, L"beta.dat");
+  const NtDirEntry *c = FindEntry(entries, L"child_dir");
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  ASSERT_NE(c, nullptr);
+  EXPECT_EQ(a->end_of_file, static_cast<int64_t>(kInfoClassAlphaSize));
+  EXPECT_EQ(b->end_of_file, static_cast<int64_t>(kInfoClassBetaSize));
+  EXPECT_EQ(c->end_of_file, 0LL);
+  EXPECT_EQ(MaskPolicyAttributes(a->attributes),
+            static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE));
+  EXPECT_EQ(MaskPolicyAttributes(b->attributes),
+            static_cast<ULONG>(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE));
+  EXPECT_EQ(MaskPolicyAttributes(c->attributes),
+            static_cast<ULONG>(FILE_ATTRIBUTE_DIRECTORY));
+  if (a->has_ea_size) {
+    EXPECT_EQ(a->ea_size, 0u);
+    EXPECT_EQ(b->ea_size, 0u);
+    EXPECT_EQ(c->ea_size, 0u);
+  }
+}
+
 // Enumerates `d.dir` with EntryStruct's information class and verifies the
 // exact name multiset, record chaining/alignment (ParseDirBuffer), and - for
-// classes that carry metadata - EndOfFile and FileAttributes. FileId fields
-// are deliberately not checked here (see the dedicated FileId test).
+// classes that carry metadata - EndOfFile, masked FileAttributes, and EaSize.
+// FileId fields are deliberately not checked here (see the dedicated FileId
+// tests).
 template <typename EntryStruct>
 void ExpectInfoClassListing(const InfoClassDir &d,
                             std::vector<NtDirEntry> *entries_out = nullptr) {
@@ -632,17 +726,7 @@ void ExpectInfoClassListing(const InfoClassDir &d,
   ASSERT_TRUE(EnumerateDirPathExpectMultiset<EntryStruct>(d.dir, L"", expected,
                                                           &entries));
   if constexpr (!std::is_same_v<EntryStruct, nt::FileNamesInfo>) {
-    const NtDirEntry *a = FindEntry(entries, L"alpha.txt");
-    const NtDirEntry *b = FindEntry(entries, L"beta.dat");
-    const NtDirEntry *c = FindEntry(entries, L"child_dir");
-    ASSERT_NE(a, nullptr);
-    ASSERT_NE(b, nullptr);
-    ASSERT_NE(c, nullptr);
-    EXPECT_EQ(a->end_of_file, static_cast<int64_t>(kInfoClassAlphaSize));
-    EXPECT_EQ(b->end_of_file, static_cast<int64_t>(kInfoClassBetaSize));
-    EXPECT_EQ(a->attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
-    EXPECT_NE(MaskPolicyAttributes(b->attributes) & FILE_ATTRIBUTE_HIDDEN, 0u);
-    EXPECT_NE(c->attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+    ASSERT_NO_FATAL_FAILURE(ExpectInfoClassEntriesMetadata(entries));
   }
   if (entries_out != nullptr) {
     *entries_out = std::move(entries);
@@ -823,6 +907,8 @@ EnumerateByHandleEx(HANDLE dir_handle, FILE_INFO_BY_HANDLE_CLASS restart_class,
 // that the restart class rewinds an exhausted handle.
 template <typename EntryStruct>
 void ExpectByHandleExEnumeration(std::wstring_view dir,
+                                 [[maybe_unused]] std::wstring_view parent_dir,
+                                 [[maybe_unused]] uint32_t os_build,
                                  FILE_INFO_BY_HANDLE_CLASS restart_class,
                                  FILE_INFO_BY_HANDLE_CLASS continue_class) {
   InfoClassDir d;
@@ -847,15 +933,38 @@ void ExpectByHandleExEnumeration(std::wstring_view dir,
   EXPECT_GE(calls, 2u);
   EXPECT_MULTISET_EQ(ExtractNames(entries), expected);
 
-  const NtDirEntry *a = FindEntry(entries, L"alpha.txt");
-  const NtDirEntry *b = FindEntry(entries, L"beta.dat");
-  const NtDirEntry *c = FindEntry(entries, L"child_dir");
-  ASSERT_NE(a, nullptr);
-  ASSERT_NE(b, nullptr);
-  ASSERT_NE(c, nullptr);
-  EXPECT_EQ(a->end_of_file, static_cast<int64_t>(kInfoClassAlphaSize));
-  EXPECT_EQ(b->end_of_file, static_cast<int64_t>(kInfoClassBetaSize));
-  EXPECT_NE(c->attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+  ASSERT_NO_FATAL_FAILURE(ExpectInfoClassEntriesMetadata(entries));
+  if constexpr (std::is_same_v<EntryStruct, nt::FileIdBothDirInfo>) {
+    const ExpectedFileIds dot_ids =
+        QueryFileIds(d.dir, /*is_dir=*/true, /*include_id128=*/false);
+    const ExpectedFileIds parent_ids =
+        QueryFileIds(parent_dir, /*is_dir=*/true, /*include_id128=*/false);
+    const ExpectedFileIds alpha_ids =
+        QueryFileIds(d.alpha_path, /*is_dir=*/false, /*include_id128=*/false);
+    const ExpectedFileIds beta_ids =
+        QueryFileIds(d.beta_path, /*is_dir=*/false, /*include_id128=*/false);
+    const ExpectedFileIds child_ids =
+        QueryFileIds(d.child_dir, /*is_dir=*/true, /*include_id128=*/false);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileIdsValid(dot_ids, /*check_id128=*/false, "."));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileIdsValid(parent_ids, /*check_id128=*/false, ".."));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileIdsValid(alpha_ids, /*check_id128=*/false, "alpha.txt"));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileIdsValid(beta_ids, /*check_id128=*/false, "beta.dat"));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileIdsValid(child_ids, /*check_id128=*/false, "child_dir"));
+    ExpectEntryFileIdMatches(entries, L".", dot_ids, /*check_id128=*/false);
+    ExpectParentDotDotFileId(entries, parent_ids, /*check_id128=*/false,
+                             os_build);
+    ExpectEntryFileIdMatches(entries, L"alpha.txt", alpha_ids,
+                             /*check_id128=*/false);
+    ExpectEntryFileIdMatches(entries, L"beta.dat", beta_ids,
+                             /*check_id128=*/false);
+    ExpectEntryFileIdMatches(entries, L"child_dir", child_ids,
+                             /*check_id128=*/false);
+  }
 
   // The exhausted handle keeps failing ERROR_NO_MORE_FILES on the continue
   // class, and the restart class rewinds it to a complete second pass.
@@ -983,37 +1092,43 @@ TEST_F(DirEnumTest, NtQueryDirectoryFileIdBothDirectoryInfoClass) {
   ExpectInfoClassListing<nt::FileIdBothDirInfo>(d);
 }
 
-// Spec: [MS-FSCC] 2.4.22 FileIdBothDirectoryInformation — the 64-bit FileId of
-// every entry equals the file's FileInternalInformation IndexNumber.
+// Spec: [MS-FSCC] 2.4.22 FileIdBothDirectoryInformation -- the 64-bit FileId of
+// every entry (including '.' and '..') equals FileInternalInformation
+// IndexNumber.
 TEST_F(DirEnumTest, NtQueryDirectoryFileIdBothDirectoryInfoReportsFileIds) {
   InfoClassDir d;
   ASSERT_TRUE(CreateInfoClassDir(TestPath(L"class_id_both_ids"), &d));
 
-  const int64_t alpha_id =
-      QueryFileIds(d.alpha_path, /*is_dir=*/false, /*include_id128=*/false)
-          .id64;
-  const int64_t beta_id =
-      QueryFileIds(d.beta_path, /*is_dir=*/false, /*include_id128=*/false).id64;
-  const int64_t child_dir_id =
-      QueryFileIds(d.child_dir, /*is_dir=*/true, /*include_id128=*/false).id64;
-  ASSERT_NE(alpha_id, 0LL);
-  ASSERT_NE(beta_id, 0LL);
-  ASSERT_NE(child_dir_id, 0LL);
+  const ExpectedFileIds dot_ids =
+      QueryFileIds(d.dir, /*is_dir=*/true, /*include_id128=*/false);
+  const ExpectedFileIds parent_ids =
+      QueryFileIds(TempDir().Path(), /*is_dir=*/true, /*include_id128=*/false);
+  const ExpectedFileIds alpha_ids =
+      QueryFileIds(d.alpha_path, /*is_dir=*/false, /*include_id128=*/false);
+  const ExpectedFileIds beta_ids =
+      QueryFileIds(d.beta_path, /*is_dir=*/false, /*include_id128=*/false);
+  const ExpectedFileIds child_ids =
+      QueryFileIds(d.child_dir, /*is_dir=*/true, /*include_id128=*/false);
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(dot_ids, false, "."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(parent_ids, false, ".."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(alpha_ids, false, "alpha.txt"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(beta_ids, false, "beta.dat"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(child_ids, false, "child_dir"));
 
   std::vector<NtDirEntry> entries;
   const std::vector<std::wstring> expected = {L".", L"..", L"alpha.txt",
                                               L"beta.dat", L"child_dir"};
   ASSERT_TRUE(EnumerateDirPathExpectMultiset<nt::FileIdBothDirInfo>(
       d.dir, L"", expected, &entries));
-  const NtDirEntry *a = FindEntry(entries, L"alpha.txt");
-  const NtDirEntry *b = FindEntry(entries, L"beta.dat");
-  const NtDirEntry *c = FindEntry(entries, L"child_dir");
-  ASSERT_NE(a, nullptr);
-  ASSERT_NE(b, nullptr);
-  ASSERT_NE(c, nullptr);
-  EXPECT_EQ(a->file_id, alpha_id);
-  EXPECT_EQ(b->file_id, beta_id);
-  EXPECT_EQ(c->file_id, child_dir_id);
+  ExpectEntryFileIdMatches(entries, L".", dot_ids, /*check_id128=*/false);
+  ExpectParentDotDotFileId(entries, parent_ids, /*check_id128=*/false,
+                           Os().build);
+  ExpectEntryFileIdMatches(entries, L"alpha.txt", alpha_ids,
+                           /*check_id128=*/false);
+  ExpectEntryFileIdMatches(entries, L"beta.dat", beta_ids,
+                           /*check_id128=*/false);
+  ExpectEntryFileIdMatches(entries, L"child_dir", child_ids,
+                           /*check_id128=*/false);
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 — ReturnSingleEntry=TRUE returns exactly one entry
@@ -1065,8 +1180,16 @@ TEST_F(DirEnumTest, NtQueryDirectoryRestartScan) {
         &unused_entry));
   }
 
+  // Mutate the directory before restarting: delete one existing entry and add a
+  // new one so RestartScan = TRUE cannot pass by serving a stale snapshot.
+  ASSERT_WIN32_TRUE(::DeleteFileW(core::JoinPath(sub, L"r3.txt").c_str()));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"r_added.txt")));
+  expected.erase(std::remove(expected.begin(), expected.end(), L"r3.txt"),
+                 expected.end());
+  expected.emplace_back(L"r_added.txt");
+
   // RestartScan = TRUE must reset cursor to the beginning and return the
-  // complete multiset with zero duplicates.
+  // updated multiset with zero duplicates.
   std::vector<NtDirEntry> restarted;
   const NTSTATUS st = EnumerateDirClass<nt::FileBothDirInfo>(
       dh.value->get(), /*buffer_size=*/4096, /*return_single_entry=*/false, L"",
@@ -1367,23 +1490,47 @@ TEST_F(DirEnumTest, FindFilesMetadataMatchesGetFileInformation) {
       file_path, payload, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(nested_dir.c_str(), nullptr));
 
-  // Set explicit 100ns timestamps on sample.dat (2020-01-01 + 100ns ticks).
+  // Set explicit distinct 100ns timestamps (including ChangeTime distinct from
+  // LastWriteTime) via FileBasicInformation on sample.dat.
+  constexpr uint64_t kCreateTicks = 132223104001234567ULL;
+  constexpr uint64_t kAccessTicks = 132223140002345678ULL;
+  constexpr uint64_t kWriteTicks = 132223176003456789ULL;
+  constexpr int64_t kChangeTicks = 132223212004567890LL;
   {
     auto fh =
         core::CreateWin32File(file_path, FILE_WRITE_ATTRIBUTES, core::kShareAll,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(fh);
-    const FILETIME ft_create = helpers::U64ToFileTime(132223104001234567ULL);
-    const FILETIME ft_access = helpers::U64ToFileTime(132223140002345678ULL);
-    const FILETIME ft_write = helpers::U64ToFileTime(132223176003456789ULL);
-    ASSERT_WIN32_TRUE(
-        ::SetFileTime(fh.value->get(), &ft_create, &ft_access, &ft_write));
+    nt::FileBasicInfo basic{};
+    basic.creation_time.QuadPart = static_cast<int64_t>(kCreateTicks);
+    basic.last_access_time.QuadPart = static_cast<int64_t>(kAccessTicks);
+    basic.last_write_time.QuadPart = static_cast<int64_t>(kWriteTicks);
+    basic.change_time.QuadPart = kChangeTicks;
+    basic.file_attributes = 0;
+    ASSERT_NT_STATUS(core::SetBasicInfo(fh.value->get(), basic).status,
+                     STATUS_SUCCESS);
   }
 
   auto file_bhfi = core::QueryInfoByPath(file_path, /*backup_semantics=*/false);
   ASSERT_WIN32_OK(file_bhfi);
   auto dir_bhfi = core::QueryInfoByPath(nested_dir, /*backup_semantics=*/true);
   ASSERT_WIN32_OK(dir_bhfi);
+
+  auto fh_meta =
+      core::CreateWin32File(file_path, FILE_READ_ATTRIBUTES, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(fh_meta);
+  auto file_std = core::QueryStandardInfo(fh_meta.value->get());
+  ASSERT_NT_STATUS(file_std.status, STATUS_SUCCESS);
+  ASSERT_TRUE(file_std.value.has_value());
+
+  auto dh_meta =
+      core::CreateWin32File(nested_dir, FILE_READ_ATTRIBUTES, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(dh_meta);
+  auto dir_std = core::QueryStandardInfo(dh_meta.value->get());
+  ASSERT_NT_STATUS(dir_std.status, STATUS_SUCCESS);
+  ASSERT_TRUE(dir_std.value.has_value());
 
   bool saw_file = false;
   bool saw_dir = false;
@@ -1393,22 +1540,32 @@ TEST_F(DirEnumTest, FindFilesMetadataMatchesGetFileInformation) {
         const std::wstring_view name(data.cFileName);
         if (name == L"sample.dat") {
           saw_file = true;
+          EXPECT_EQ(data.nFileSizeHigh, 0u);
           EXPECT_EQ(data.nFileSizeHigh, file_bhfi.value->nFileSizeHigh);
           EXPECT_EQ(data.nFileSizeLow, file_bhfi.value->nFileSizeLow);
           EXPECT_EQ(data.nFileSizeLow, static_cast<DWORD>(payload.size()));
           EXPECT_EQ(MaskPolicyAttributes(data.dwFileAttributes),
+                    static_cast<DWORD>(FILE_ATTRIBUTE_HIDDEN |
+                                       FILE_ATTRIBUTE_ARCHIVE));
+          EXPECT_EQ(MaskPolicyAttributes(data.dwFileAttributes),
                     MaskPolicyAttributes(file_bhfi.value->dwFileAttributes));
+          EXPECT_EQ(core::FileTimeToU64(data.ftCreationTime), kCreateTicks);
           EXPECT_EQ(core::FileTimeToU64(data.ftCreationTime),
                     core::FileTimeToU64(file_bhfi.value->ftCreationTime));
+          EXPECT_EQ(core::FileTimeToU64(data.ftLastAccessTime), kAccessTicks);
           EXPECT_EQ(core::FileTimeToU64(data.ftLastAccessTime),
                     core::FileTimeToU64(file_bhfi.value->ftLastAccessTime));
+          EXPECT_EQ(core::FileTimeToU64(data.ftLastWriteTime), kWriteTicks);
           EXPECT_EQ(core::FileTimeToU64(data.ftLastWriteTime),
                     core::FileTimeToU64(file_bhfi.value->ftLastWriteTime));
         } else if (name == L"nested_dir") {
           saw_dir = true;
+          EXPECT_EQ(data.nFileSizeHigh, 0u);
+          EXPECT_EQ(data.nFileSizeLow, 0u);
+          EXPECT_EQ(MaskPolicyAttributes(data.dwFileAttributes),
+                    static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY));
           EXPECT_EQ(MaskPolicyAttributes(data.dwFileAttributes),
                     MaskPolicyAttributes(dir_bhfi.value->dwFileAttributes));
-          EXPECT_NE(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
           EXPECT_EQ(core::FileTimeToU64(data.ftCreationTime),
                     core::FileTimeToU64(dir_bhfi.value->ftCreationTime));
           EXPECT_EQ(core::FileTimeToU64(data.ftLastWriteTime),
@@ -1417,6 +1574,41 @@ TEST_F(DirEnumTest, FindFilesMetadataMatchesGetFileInformation) {
       }));
   EXPECT_TRUE(saw_file);
   EXPECT_TRUE(saw_dir);
+
+  // Verify NT directory queries also preserve all four timestamps (including
+  // distinct ChangeTime) and AllocationSize across metadata-bearing classes.
+  const std::vector<std::wstring> expected = {L".", L"..", L"nested_dir",
+                                              L"sample.dat"};
+  auto check_nt_meta = [&](auto tag, const char *label) {
+    using EntryType = decltype(tag);
+    SCOPED_TRACE(label);
+    std::vector<NtDirEntry> entries;
+    ASSERT_TRUE(EnumerateDirPathExpectMultiset<EntryType>(sub, L"", expected,
+                                                          &entries));
+    const NtDirEntry *fe = FindEntry(entries, L"sample.dat");
+    const NtDirEntry *de = FindEntry(entries, L"nested_dir");
+    ASSERT_NE(fe, nullptr);
+    ASSERT_NE(de, nullptr);
+    EXPECT_EQ(fe->creation_time, static_cast<int64_t>(kCreateTicks));
+    EXPECT_EQ(fe->last_access_time, static_cast<int64_t>(kAccessTicks));
+    EXPECT_EQ(fe->last_write_time, static_cast<int64_t>(kWriteTicks));
+    EXPECT_EQ(fe->change_time, kChangeTicks);
+    EXPECT_EQ(fe->end_of_file, static_cast<int64_t>(payload.size()));
+    EXPECT_EQ(fe->allocation_size, file_std.value->allocation_size.QuadPart);
+    EXPECT_GE(fe->allocation_size, static_cast<int64_t>(payload.size()));
+    EXPECT_EQ(de->end_of_file, 0LL);
+    EXPECT_EQ(de->allocation_size, dir_std.value->allocation_size.QuadPart);
+  };
+  check_nt_meta(nt::FileDirectoryInfo{}, "FileDirectoryInformation");
+  check_nt_meta(nt::FileFullDirInfo{}, "FileFullDirectoryInformation");
+  check_nt_meta(nt::FileBothDirInfo{}, "FileBothDirectoryInformation");
+  check_nt_meta(nt::FileIdBothDirInfo{}, "FileIdBothDirectoryInformation");
+  check_nt_meta(nt::FileIdFullDirInfo{}, "FileIdFullDirectoryInformation");
+  check_nt_meta(nt::FileIdExtdDirInfo{}, "FileIdExtdDirectoryInformation");
+  if (Os().build >= core::kBuildWin10_1607) {
+    check_nt_meta(nt::FileIdExtdBothDirInfo{},
+                  "FileIdExtdBothDirectoryInformation");
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 — enumerating a non-directory file fails with
@@ -1520,21 +1712,21 @@ TEST_F(DirEnumTest, NtQueryDirectoryIdFullAndIdExtdInfoClasses) {
   ASSERT_WIN32_OK(core::WriteFileContents(path_b, data_b));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(path_d.c_str(), nullptr));
 
+  const ExpectedFileIds ids_dot =
+      QueryFileIds(sub, /*is_dir=*/true, /*include_id128=*/true);
+  const ExpectedFileIds ids_parent =
+      QueryFileIds(TempDir().Path(), /*is_dir=*/true, /*include_id128=*/true);
   const ExpectedFileIds ids_a =
       QueryFileIds(path_a, /*is_dir=*/false, /*include_id128=*/true);
   const ExpectedFileIds ids_b =
       QueryFileIds(path_b, /*is_dir=*/false, /*include_id128=*/true);
   const ExpectedFileIds ids_d =
       QueryFileIds(path_d, /*is_dir=*/true, /*include_id128=*/true);
-  ASSERT_NE(ids_a.id64, 0LL);
-  ASSERT_NE(ids_b.id64, 0LL);
-  ASSERT_NE(ids_d.id64, 0LL);
-  ASSERT_FALSE(helpers::AllBytesEqual(ids_a.id128.identifier,
-                                      sizeof(ids_a.id128.identifier), 0));
-  ASSERT_FALSE(helpers::AllBytesEqual(ids_b.id128.identifier,
-                                      sizeof(ids_b.id128.identifier), 0));
-  ASSERT_FALSE(helpers::AllBytesEqual(ids_d.id128.identifier,
-                                      sizeof(ids_d.id128.identifier), 0));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(ids_dot, true, "."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(ids_parent, true, ".."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(ids_a, true, "file_a.dat"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(ids_b, true, "file_b.dat"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(ids_d, true, "nested"));
   const std::vector<std::wstring> expected = {L".", L"..", L"file_a.dat",
                                               L"file_b.dat", L"nested"};
 
@@ -1552,31 +1744,78 @@ TEST_F(DirEnumTest, NtQueryDirectoryIdFullAndIdExtdInfoClasses) {
     ASSERT_NE(ed, nullptr);
     EXPECT_EQ(ea->end_of_file, static_cast<int64_t>(data_a.size()));
     EXPECT_EQ(eb->end_of_file, static_cast<int64_t>(data_b.size()));
+    EXPECT_EQ(ed->end_of_file, 0LL);
+    EXPECT_EQ(MaskPolicyAttributes(ea->attributes),
+              static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE));
+    EXPECT_EQ(MaskPolicyAttributes(eb->attributes),
+              static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE));
+    EXPECT_EQ(MaskPolicyAttributes(ed->attributes),
+              static_cast<ULONG>(FILE_ATTRIBUTE_DIRECTORY));
+    EXPECT_EQ(ea->ea_size, 0u);
+    EXPECT_EQ(eb->ea_size, 0u);
+    EXPECT_EQ(ed->ea_size, 0u);
 
-    if constexpr (std::is_same_v<EntryType, nt::FileIdFullDirInfo>) {
-      EXPECT_EQ(ea->file_id, ids_a.id64);
-      EXPECT_EQ(eb->file_id, ids_b.id64);
-      EXPECT_EQ(ed->file_id, ids_d.id64);
-    } else {
+    constexpr bool kIsExtd = !std::is_same_v<EntryType, nt::FileIdFullDirInfo>;
+    if constexpr (kIsExtd) {
       EXPECT_EQ(ea->reparse_tag, 0u);
       EXPECT_EQ(eb->reparse_tag, 0u);
       EXPECT_EQ(ed->reparse_tag, 0u);
-      EXPECT_EQ(std::memcmp(ea->file_id_128.identifier, ids_a.id128.identifier,
-                            sizeof(nt::FileId128)),
-                0);
-      EXPECT_EQ(std::memcmp(eb->file_id_128.identifier, ids_b.id128.identifier,
-                            sizeof(nt::FileId128)),
-                0);
-      EXPECT_EQ(std::memcmp(ed->file_id_128.identifier, ids_d.id128.identifier,
-                            sizeof(nt::FileId128)),
-                0);
     }
+    ExpectEntryFileIdMatches(entries, L".", ids_dot, kIsExtd);
+    ExpectParentDotDotFileId(entries, ids_parent, kIsExtd, Os().build);
+    ExpectEntryFileIdMatches(entries, L"file_a.dat", ids_a, kIsExtd);
+    ExpectEntryFileIdMatches(entries, L"file_b.dat", ids_b, kIsExtd);
+    ExpectEntryFileIdMatches(entries, L"nested", ids_d, kIsExtd);
   };
 
   // FileIdFullDirectoryInformation (class 38) and
   // FileIdExtdDirectoryInformation (class 60).
   ASSERT_NO_FATAL_FAILURE(verify_id_class(nt::FileIdFullDirInfo{}));
   ASSERT_NO_FATAL_FAILURE(verify_id_class(nt::FileIdExtdDirInfo{}));
+}
+
+// Spec: WDK FILE_ID_EXTD_BOTH_DIR_INFORMATION (class 63, Windows 10+) --
+// NtQueryDirectoryFile returns 8-byte aligned records with exact metadata,
+// zero ReparsePointTag on regular entries, and matching 128-bit FileId values
+// (including '.' and '..').
+TEST_F(DirEnumTest, NtQueryDirectoryFileIdExtdBothInfoClass) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1607);
+
+  InfoClassDir d;
+  ASSERT_TRUE(CreateInfoClassDir(TestPath(L"class_id_extd_both"), &d));
+
+  const ExpectedFileIds dot_ids =
+      QueryFileIds(d.dir, /*is_dir=*/true, /*include_id128=*/true);
+  const ExpectedFileIds parent_ids =
+      QueryFileIds(TempDir().Path(), /*is_dir=*/true, /*include_id128=*/true);
+  const ExpectedFileIds alpha_ids =
+      QueryFileIds(d.alpha_path, /*is_dir=*/false, /*include_id128=*/true);
+  const ExpectedFileIds beta_ids =
+      QueryFileIds(d.beta_path, /*is_dir=*/false, /*include_id128=*/true);
+  const ExpectedFileIds child_ids =
+      QueryFileIds(d.child_dir, /*is_dir=*/true, /*include_id128=*/true);
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(dot_ids, true, "."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(parent_ids, true, ".."));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(alpha_ids, true, "alpha.txt"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(beta_ids, true, "beta.dat"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFileIdsValid(child_ids, true, "child_dir"));
+
+  std::vector<NtDirEntry> entries;
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectInfoClassListing<nt::FileIdExtdBothDirInfo>(d, &entries));
+
+  for (const wchar_t *name : {L"alpha.txt", L"beta.dat", L"child_dir"}) {
+    const NtDirEntry *entry = FindEntry(entries, name);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->reparse_tag, 0u);
+  }
+  ExpectEntryFileIdMatches(entries, L".", dot_ids, /*check_id128=*/true);
+  ExpectParentDotDotFileId(entries, parent_ids, /*check_id128=*/true,
+                           Os().build);
+  ExpectEntryFileIdMatches(entries, L"alpha.txt", alpha_ids,
+                           /*check_id128=*/true);
+  ExpectEntryFileIdMatches(entries, L"beta.dat", beta_ids, true);
+  ExpectEntryFileIdMatches(entries, L"child_dir", child_ids, true);
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 -- the search pattern bound on the first query is
@@ -1666,6 +1905,80 @@ TEST_F(DirEnumTest, NtQueryDirectoryRestartScanWithNewPattern) {
   const NTSTATUS end_st = QuerySingleDirEntry<nt::FileDirectoryInfo>(
       dh.value->get(), &buf, /*restart_scan=*/false, L"", &trailing);
   EXPECT_NT_STATUS(end_st, STATUS_NO_MORE_FILES);
+}
+
+// Spec: [MS-FSA] 2.1.5.6.3 / NtQueryDirectoryFile -- RestartScan=TRUE with a
+// new wildcard or match-all pattern replaces the bound pattern both after
+// draining the prior scan and mid-scan before STATUS_NO_MORE_FILES.
+TEST_F(DirEnumTest,
+       NtQueryDirectoryRestartScanReplacesWildcardAndMidScanPattern) {
+  const std::wstring sub = TestPath(L"restart_wildcard_replace");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"a1.txt")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"a2.txt")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"b1.dat")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"b2.dat")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"c1.log")));
+  const std::vector<std::wstring> expected_txt = {L"a1.txt", L"a2.txt"};
+  const std::vector<std::wstring> expected_dat = {L"b1.dat", L"b2.dat"};
+  const std::vector<std::wstring> expected_all = {
+      L".", L"..", L"a1.txt", L"a2.txt", L"b1.dat", L"b2.dat", L"c1.log"};
+
+  // Drained "*.txt" -> "*.dat" -> "*".
+  {
+    auto dh = OpenDirForEnum(sub);
+    ASSERT_WIN32_OK(dh);
+
+    std::vector<NtDirEntry> txt_entries;
+    ASSERT_NT_STATUS(EnumerateDirClass<nt::FileDirectoryInfo>(
+                         dh.value->get(), /*buffer_size=*/4096,
+                         /*return_single_entry=*/false, L"*.txt", &txt_entries),
+                     STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(txt_entries), expected_txt);
+
+    std::vector<NtDirEntry> dat_entries;
+    ASSERT_NT_STATUS(EnumerateDirClass<nt::FileDirectoryInfo>(
+                         dh.value->get(), /*buffer_size=*/4096,
+                         /*return_single_entry=*/false, L"*.dat", &dat_entries),
+                     STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(dat_entries), expected_dat);
+
+    std::vector<NtDirEntry> all_entries;
+    ASSERT_NT_STATUS(EnumerateDirClass<nt::FileDirectoryInfo>(
+                         dh.value->get(), /*buffer_size=*/4096,
+                         /*return_single_entry=*/false, L"*", &all_entries),
+                     STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(all_entries), expected_all);
+  }
+
+  // Mid-scan "*.txt" -> "*.dat" before reaching STATUS_NO_MORE_FILES, followed
+  // by RestartScan=TRUE with nullptr keeping the replacement "*.dat" pattern.
+  {
+    auto dh = OpenDirForEnum(sub);
+    ASSERT_WIN32_OK(dh);
+    std::vector<uint8_t> buf(4096, 0);
+    NtDirEntry first{};
+    ASSERT_NT_STATUS(
+        QuerySingleDirEntry<nt::FileDirectoryInfo>(
+            dh.value->get(), &buf, /*restart_scan=*/true, L"*.txt", &first),
+        STATUS_SUCCESS);
+    EXPECT_TRUE(first.name == L"a1.txt" || first.name == L"a2.txt")
+        << "Unexpected initial match: " << core::WideToUtf8(first.name);
+
+    std::vector<NtDirEntry> dat_entries;
+    ASSERT_NT_STATUS(EnumerateDirClass<nt::FileDirectoryInfo>(
+                         dh.value->get(), /*buffer_size=*/4096,
+                         /*return_single_entry=*/false, L"*.dat", &dat_entries),
+                     STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(dat_entries), expected_dat);
+
+    std::vector<NtDirEntry> replay_dat;
+    ASSERT_NT_STATUS(EnumerateDirClass<nt::FileDirectoryInfo>(
+                         dh.value->get(), /*buffer_size=*/4096,
+                         /*return_single_entry=*/false, L"", &replay_dat),
+                     STATUS_NO_MORE_FILES);
+    EXPECT_MULTISET_EQ(ExtractNames(replay_dat), expected_dat);
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 / NtQueryDirectoryFile -- after draining a
@@ -1957,6 +2270,70 @@ TEST_F(DirEnumTest, FileIdExtdDirectoryInfoReportsReparseTag) {
 
   EXPECT_EQ(ep->attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
   EXPECT_EQ(ep->reparse_tag, 0u);
+
+  if (Os().build >= core::kBuildWin10_1607) {
+    std::vector<NtDirEntry> extd_both;
+    ASSERT_TRUE(EnumerateDirPathExpectMultiset<nt::FileIdExtdBothDirInfo>(
+        sub, L"", expected, &extd_both));
+    const NtDirEntry *ej_both = FindEntry(extd_both, L"junc_entry");
+    const NtDirEntry *ep_both = FindEntry(extd_both, L"plain.dat");
+    ASSERT_NE(ej_both, nullptr);
+    ASSERT_NE(ep_both, nullptr);
+    EXPECT_NE(ej_both->attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    EXPECT_NE(ej_both->attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+    EXPECT_EQ(ej_both->reparse_tag,
+              static_cast<ULONG>(IO_REPARSE_TAG_MOUNT_POINT));
+    EXPECT_EQ(ej_both->ea_size, 0u);
+    EXPECT_EQ(std::memcmp(ej_both->file_id_128.identifier,
+                          junc_ids.id128.identifier, sizeof(nt::FileId128)),
+              0);
+    EXPECT_EQ(ep_both->attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    EXPECT_EQ(ep_both->reparse_tag, 0u);
+    EXPECT_EQ(ep_both->ea_size, 0u);
+  }
+
+  EXPECT_WIN32_TRUE(::RemoveDirectoryW(junc_path.c_str()));
+}
+
+// Spec: [MS-FSCC] 2.4.8 / 2.4.15 / 2.4.22 / 2.4.24 -- for directory entries
+// with FILE_ATTRIBUTE_REPARSE_POINT set, FileFull*, FileBoth*, FileIdFull*,
+// and FileIdBoth* report the reparse tag in EaSize (and 0 for regular files).
+TEST_F(DirEnumTest, NtQueryDirectoryInfoClassesReportReparseTagInEaSize) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kReparsePoints);
+  REQUIRE_LOCAL_VOLUME();
+
+  const std::wstring sub = TestPath(L"easize_reparse_enum");
+  const std::wstring target_dir = TestPath(L"easize_reparse_target");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(target_dir.c_str(), nullptr));
+
+  const std::wstring junc_path = core::JoinPath(sub, L"junc_entry");
+  const std::wstring plain_path = core::JoinPath(sub, L"plain.dat");
+  ASSERT_WIN32_OK(core::CreateDirectoryJunction(junc_path, target_dir));
+  ASSERT_WIN32_OK(core::WriteFileContents(plain_path, "plain-file"));
+
+  const std::vector<std::wstring> expected = {L".", L"..", L"junc_entry",
+                                              L"plain.dat"};
+  auto check_class = [&](auto tag, const char *label) {
+    using EntryType = decltype(tag);
+    SCOPED_TRACE(label);
+    std::vector<NtDirEntry> entries;
+    ASSERT_TRUE(EnumerateDirPathExpectMultiset<EntryType>(sub, L"", expected,
+                                                          &entries));
+    const NtDirEntry *ej = FindEntry(entries, L"junc_entry");
+    const NtDirEntry *ep = FindEntry(entries, L"plain.dat");
+    ASSERT_NE(ej, nullptr);
+    ASSERT_NE(ep, nullptr);
+    EXPECT_NE(ej->attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    EXPECT_NE(ej->attributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+    EXPECT_EQ(ej->ea_size, static_cast<ULONG>(IO_REPARSE_TAG_MOUNT_POINT));
+    EXPECT_EQ(ep->attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    EXPECT_EQ(ep->ea_size, 0u);
+  };
+  check_class(nt::FileFullDirInfo{}, "FileFullDirectoryInformation");
+  check_class(nt::FileBothDirInfo{}, "FileBothDirectoryInformation");
+  check_class(nt::FileIdFullDirInfo{}, "FileIdFullDirectoryInformation");
+  check_class(nt::FileIdBothDirInfo{}, "FileIdBothDirectoryInformation");
 
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(junc_path.c_str()));
 }
@@ -2268,8 +2645,8 @@ TEST_F(DirEnumTest, NtQueryDirectoryOverlappedHandleCompletesViaEvent) {
 // correct names and sizes, and the restart class rewinds the handle.
 TEST_F(DirEnumTest, GetFileInformationByHandleExIdBothDirectoryInfo) {
   ExpectByHandleExEnumeration<nt::FileIdBothDirInfo>(
-      TestPath(L"by_handle_id_both"), FileIdBothDirectoryRestartInfo,
-      FileIdBothDirectoryInfo);
+      TestPath(L"by_handle_id_both"), TempDir().Path(), Os().build,
+      FileIdBothDirectoryRestartInfo, FileIdBothDirectoryInfo);
 }
 
 // Spec: Win32 GetFileInformationByHandleEx(FileFullDirectoryRestartInfo /
@@ -2278,8 +2655,8 @@ TEST_F(DirEnumTest, GetFileInformationByHandleExIdBothDirectoryInfo) {
 // rewinds the handle.
 TEST_F(DirEnumTest, GetFileInformationByHandleExFullDirectoryInfo) {
   ExpectByHandleExEnumeration<nt::FileFullDirInfo>(
-      TestPath(L"by_handle_full"), kByHandleFullDirectoryRestartInfo,
-      kByHandleFullDirectoryInfo);
+      TestPath(L"by_handle_full"), TempDir().Path(), Os().build,
+      kByHandleFullDirectoryRestartInfo, kByHandleFullDirectoryInfo);
 }
 
 // Spec: [MS-FSA] 2.1.5.6.3 — the enumeration cursor belongs to the open, not

@@ -516,24 +516,38 @@ TEST_F(TimestampsAttrsTest, MetadataChangeUpdatesChangeTimeNotLastWriteTime) {
 }
 
 // Spec: [MS-FSA] 2.1.5.1.1 / 2.1.5.4 / 2.1.5.15.3 -- parent directory
-// LastWriteTime advances on child creation and deletion, but remains unchanged
-// when data is written to an existing child file.
+// LastWriteTime and ChangeTime advance on child file or subdirectory creation
+// and deletion, remain unchanged when data is written to an existing child
+// file, and CreationTime stays unchanged throughout.
 TEST_F(TimestampsAttrsTest, ParentDirLastWriteTimeOnChildCreateDeleteNotWrite) {
   const std::wstring dir = TestPath(L"parent_ts_dir");
   const std::wstring child = core::JoinPath(dir, L"child.dat");
+  const std::wstring child_dir = core::JoinPath(dir, L"child_sub");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
 
   const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
 
-  // Creating a child file advances parent directory LastWriteTime.
+  auto check_parent_times = [&](bool expect_modified, const char *phase) {
+    SCOPED_TRACE(phase);
+    auto got = helpers::QueryPathBasicInfo(dir);
+    ASSERT_TRUE(got) << got.Describe();
+    EXPECT_EQ(got.value->creation_time.QuadPart, kPast);
+    if (expect_modified) {
+      EXPECT_GT(got.value->last_write_time.QuadPart, kPast);
+      EXPECT_GT(got.value->change_time.QuadPart, kPast);
+    } else {
+      EXPECT_EQ(got.value->last_write_time.QuadPart, kPast);
+      EXPECT_EQ(got.value->change_time.QuadPart, kPast);
+    }
+  };
+
+  // Creating a child file advances parent LastWriteTime and ChangeTime.
   ASSERT_TRUE(BackdateAndVerifyAllTimes(dir, kPast, /*is_directory=*/true));
   ASSERT_WIN32_OK(core::WriteFileContents(child, "initial_child"));
+  ASSERT_NO_FATAL_FAILURE(
+      check_parent_times(/*expect_modified=*/true, "child file create"));
 
-  auto after_create = helpers::QueryPathBasicInfo(dir);
-  ASSERT_TRUE(after_create) << after_create.Describe();
-  EXPECT_GT(after_create.value->last_write_time.QuadPart, kPast);
-
-  // Writing data to the existing child must NOT advance parent LastWriteTime.
+  // Writing data to the existing child leaves parent timestamps untouched.
   ASSERT_TRUE(BackdateAndVerifyAllTimes(dir, kPast, /*is_directory=*/true));
   {
     auto h = core::CreateWin32File(child, GENERIC_WRITE, core::kShareAll,
@@ -544,17 +558,26 @@ TEST_F(TimestampsAttrsTest, ParentDirLastWriteTimeOnChildCreateDeleteNotWrite) {
         core::WriteAllBytes(h.value->get(), more.data(), more.size()));
     ASSERT_WIN32_TRUE(::FlushFileBuffers(h.value->get()));
   }
+  ASSERT_NO_FATAL_FAILURE(
+      check_parent_times(/*expect_modified=*/false, "child file write"));
 
-  auto after_write = helpers::QueryPathBasicInfo(dir);
-  ASSERT_TRUE(after_write) << after_write.Describe();
-  EXPECT_EQ(after_write.value->last_write_time.QuadPart, kPast);
-
-  // Deleting the child file advances parent directory LastWriteTime.
+  // Deleting the child file advances parent LastWriteTime and ChangeTime.
   ASSERT_WIN32_TRUE(::DeleteFileW(child.c_str()));
+  ASSERT_NO_FATAL_FAILURE(
+      check_parent_times(/*expect_modified=*/true, "child file delete"));
 
-  auto after_delete = helpers::QueryPathBasicInfo(dir);
-  ASSERT_TRUE(after_delete) << after_delete.Describe();
-  EXPECT_GT(after_delete.value->last_write_time.QuadPart, kPast);
+  // Creating a child subdirectory advances parent LastWriteTime and ChangeTime.
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(dir, kPast, /*is_directory=*/true));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(child_dir.c_str(), nullptr));
+  ASSERT_NO_FATAL_FAILURE(
+      check_parent_times(/*expect_modified=*/true, "child dir create"));
+
+  // Removing the child subdirectory advances parent LastWriteTime and
+  // ChangeTime.
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(dir, kPast, /*is_directory=*/true));
+  ASSERT_WIN32_TRUE(::RemoveDirectoryW(child_dir.c_str()));
+  ASSERT_NO_FATAL_FAILURE(
+      check_parent_times(/*expect_modified=*/true, "child dir remove"));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.5 / 2.1.5.1.2 -- SetEndOfFile and TRUNCATE_EXISTING
@@ -604,15 +627,21 @@ TEST_F(TimestampsAttrsTest, SetEndOfFileAndTruncateUpdateLastWriteAndArchive) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 FileBasicInformation -- sentinel -1 suppresses
-// automatic LastWriteTime updates for that handle until a new handle writes.
+// automatic updates only for the requested field and only on that open handle;
+// unfrozen timestamps and FILE_ATTRIBUTE_ARCHIVE still update, a concurrently
+// open handle still advances the frozen field, and the sibling write does not
+// clear the freeze on the original handle.
 TEST_F(TimestampsAttrsTest, SentinelMinusOneFreezesTimestampUpdates) {
   const std::wstring path = TestPath(L"sentinel_minus_one.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "init"));
 
   const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
+  ASSERT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_NORMAL, 0u,
+                                      FILE_ATTRIBUTE_ARCHIVE));
   ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
 
-  // Freeze LastWriteTime on H2 via -1, then write and close H2.
+  // Part 1: freeze LastWriteTime on H2 via -1 while keeping H2 open across the
+  // concurrent sibling write on H3.
   {
     auto h2 = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
                                     core::kShareAll, OPEN_EXISTING,
@@ -621,31 +650,89 @@ TEST_F(TimestampsAttrsTest, SentinelMinusOneFreezesTimestampUpdates) {
 
     nt::FileBasicInfo freeze{};
     freeze.last_write_time.QuadPart = -1;
-    ASSERT_NT_SUCCESS(core::SetBasicInfo(h2.value->get(), freeze).status);
+    ASSERT_NT_STATUS(core::SetBasicInfo(h2.value->get(), freeze).status,
+                     STATUS_SUCCESS);
 
     const std::string data = "frozen_write_on_h2";
     ASSERT_WIN32_OK(
         core::WriteAllBytes(h2.value->get(), data.data(), data.size()));
     ASSERT_WIN32_TRUE(::FlushFileBuffers(h2.value->get()));
+
+    auto after_h2 = helpers::QueryPathBasicInfo(path);
+    ASSERT_TRUE(after_h2) << after_h2.Describe();
+    EXPECT_EQ(after_h2.value->last_write_time.QuadPart, kPast);
+    EXPECT_GT(after_h2.value->change_time.QuadPart, kPast);
+    EXPECT_NE(after_h2.value->file_attributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
+
+    // Writing on a concurrently open handle H3 must advance LastWriteTime.
+    {
+      auto h3 = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h3);
+      const std::string h3_data = "resumed_write_on_h3";
+      ASSERT_WIN32_OK(
+          core::WriteAllBytes(h3.value->get(), h3_data.data(), h3_data.size()));
+    }
+
+    auto after_h3 = helpers::QueryPathBasicInfo(path);
+    ASSERT_TRUE(after_h3) << after_h3.Describe();
+    EXPECT_GT(after_h3.value->last_write_time.QuadPart, kPast);
+
+    // Reset via a separate handle and write again on H2 to prove H3's write
+    // did not clear H2's per-handle freeze.
+    ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
+    const std::string data_again = "still_frozen_on_h2";
+    ASSERT_WIN32_OK(core::WriteAllBytes(h2.value->get(), data_again.data(),
+                                        data_again.size()));
+    ASSERT_WIN32_TRUE(::FlushFileBuffers(h2.value->get()));
   }
 
-  auto after_h2 = helpers::QueryPathBasicInfo(path);
-  ASSERT_TRUE(after_h2) << after_h2.Describe();
-  EXPECT_EQ(after_h2.value->last_write_time.QuadPart, kPast);
+  auto after_h2_close = helpers::QueryPathBasicInfo(path);
+  ASSERT_TRUE(after_h2_close) << after_h2_close.Describe();
+  EXPECT_EQ(after_h2_close.value->last_write_time.QuadPart, kPast);
 
-  // Writing on a new handle H3 must resume normal LastWriteTime advancement.
+  // Part 2: freeze ChangeTime via -1; LastWriteTime and ARCHIVE still update,
+  // while a concurrently open sibling handle still advances ChangeTime.
+  const std::wstring ct_path = TestPath(L"sentinel_minus_one_ctime.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(ct_path, "init"));
+  ASSERT_TRUE(SetAndVerifyAttrBitMask(ct_path, FILE_ATTRIBUTE_NORMAL, 0u,
+                                      FILE_ATTRIBUTE_ARCHIVE));
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(ct_path, kPast));
+
+  auto h_ct = core::CreateWin32File(ct_path, GENERIC_READ | GENERIC_WRITE,
+                                    core::kShareAll, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_ct);
+
+  nt::FileBasicInfo freeze_ct{};
+  freeze_ct.change_time.QuadPart = -1;
+  ASSERT_NT_STATUS(core::SetBasicInfo(h_ct.value->get(), freeze_ct).status,
+                   STATUS_SUCCESS);
+
+  const std::string ct_data = "frozen_ctime_write";
+  ASSERT_WIN32_OK(
+      core::WriteAllBytes(h_ct.value->get(), ct_data.data(), ct_data.size()));
+  ASSERT_WIN32_TRUE(::FlushFileBuffers(h_ct.value->get()));
+
+  auto after_ct = helpers::QueryPathBasicInfo(ct_path);
+  ASSERT_TRUE(after_ct) << after_ct.Describe();
+  EXPECT_EQ(after_ct.value->change_time.QuadPart, kPast);
+  EXPECT_GT(after_ct.value->last_write_time.QuadPart, kPast);
+  EXPECT_NE(after_ct.value->file_attributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
+
   {
-    auto h3 = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(h3);
-    const std::string data = "resumed_write_on_h3";
-    ASSERT_WIN32_OK(
-        core::WriteAllBytes(h3.value->get(), data.data(), data.size()));
+    auto h_ct_sib =
+        core::CreateWin32File(ct_path, GENERIC_WRITE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_ct_sib);
+    const std::string sib_data = "unfrozen_sibling_write";
+    ASSERT_WIN32_OK(core::WriteAllBytes(h_ct_sib.value->get(), sib_data.data(),
+                                        sib_data.size()));
   }
 
-  auto after_h3 = helpers::QueryPathBasicInfo(path);
-  ASSERT_TRUE(after_h3) << after_h3.Describe();
-  EXPECT_GT(after_h3.value->last_write_time.QuadPart, kPast);
+  auto after_ct_sib = helpers::QueryPathBasicInfo(ct_path);
+  ASSERT_TRUE(after_ct_sib) << after_ct_sib.Describe();
+  EXPECT_GT(after_ct_sib.value->change_time.QuadPart, kPast);
 }
 
 // Spec: WDK FILE_BASIC_INFORMATION / [MS-FSA] 2.1.5.15.2 -- sentinel -2
@@ -687,10 +774,17 @@ TEST_F(TimestampsAttrsTest, SentinelMinusTwoRestoresTimestampUpdates) {
     ASSERT_TRUE(mid.value.has_value());
     EXPECT_EQ(mid.value->last_write_time.QuadPart, kPast);
 
-    // Unfreeze via -2 on the SAME handle H2 and write -> must advance.
+    // Unfreeze via -2 on the SAME handle H2; -2 alone must not stamp
+    // LastWriteTime before the subsequent write.
     nt::FileBasicInfo unfreeze{};
     unfreeze.last_write_time.QuadPart = -2;
-    ASSERT_NT_SUCCESS(core::SetBasicInfo(h2.value->get(), unfreeze).status);
+    ASSERT_NT_STATUS(core::SetBasicInfo(h2.value->get(), unfreeze).status,
+                     STATUS_SUCCESS);
+
+    auto after_unfreeze = core::QueryBasicInfo(h2.value->get());
+    ASSERT_NT_STATUS(after_unfreeze.status, STATUS_SUCCESS);
+    ASSERT_TRUE(after_unfreeze.value.has_value());
+    EXPECT_EQ(after_unfreeze.value->last_write_time.QuadPart, kPast);
 
     const std::string data2 = "step2_unfrozen";
     ASSERT_WIN32_OK(
@@ -871,27 +965,36 @@ TEST_F(TimestampsAttrsTest,
     ASSERT_WIN32_OK(info);
     EXPECT_EQ(core::FileTimeToU64(info.value->ftLastWriteTime),
               static_cast<uint64_t>(kPast));
+
+    // Keep H1 open while opening fresh handle H2 and writing -> LastWriteTime
+    // must advance because the freeze is scoped to H1.
+    {
+      auto h2 = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h2);
+      const std::string data2 = "written_on_h2_advances";
+      ASSERT_WIN32_OK(
+          core::WriteAllBytes(h2.value->get(), data2.data(), data2.size()));
+    }
+
+    auto after_h2 = helpers::QueryPathBasicInfo(path);
+    ASSERT_TRUE(after_h2) << after_h2.Describe();
+    EXPECT_GT(after_h2.value->last_write_time.QuadPart, kPast);
+    EXPECT_EQ(after_h2.value->creation_time.QuadPart, kPast);
+
+    // Reset via a separate handle and write again on H1 to confirm H2's write
+    // did not clear H1's freeze, including after H1 closes.
+    ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
+    const std::string data3 = "still_frozen_on_h1";
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h1.value->get(), data3.data(), data3.size()));
+    ASSERT_WIN32_TRUE(::FlushFileBuffers(h1.value->get()));
   }
 
-  // Must remain at kPast even after H1 closes.
   auto after_h1 = helpers::QueryPathBasicInfo(path);
   ASSERT_TRUE(after_h1) << after_h1.Describe();
   EXPECT_EQ(after_h1.value->last_write_time.QuadPart, kPast);
-
-  // Open fresh handle H2 and write -> LastWriteTime must advance.
-  {
-    auto h2 = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-    ASSERT_WIN32_OK(h2);
-    const std::string data2 = "written_on_h2_advances";
-    ASSERT_WIN32_OK(
-        core::WriteAllBytes(h2.value->get(), data2.data(), data2.size()));
-  }
-
-  auto after_h2 = helpers::QueryPathBasicInfo(path);
-  ASSERT_TRUE(after_h2) << after_h2.Describe();
-  EXPECT_GT(after_h2.value->last_write_time.QuadPart, kPast);
-  EXPECT_EQ(after_h2.value->creation_time.QuadPart, kPast);
+  EXPECT_EQ(after_h1.value->creation_time.QuadPart, kPast);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 / Win32 GetFileAttributesExW -- setting
@@ -1158,12 +1261,18 @@ TEST_F(TimestampsAttrsTest, ReadAdvancesLastAccessTimeWhenUpdatesEnabled) {
   const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
   ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
 
+  auto before = helpers::QueryPathBasicInfo(path);
+  ASSERT_TRUE(before) << before.Describe();
+  ASSERT_EQ(before.value->last_access_time.QuadPart, kPast);
+
   ASSERT_TRUE(helpers::CheckFileContents(path, "atime_policy"));
 
   auto after = helpers::QueryPathBasicInfo(path);
   ASSERT_TRUE(after) << after.Describe();
   EXPECT_GT(after.value->last_access_time.QuadPart, kPast);
+  EXPECT_EQ(after.value->creation_time.QuadPart, kPast);
   EXPECT_EQ(after.value->last_write_time.QuadPart, kPast);
+  EXPECT_EQ(after.value->change_time.QuadPart, kPast);
 }
 
 void ForceLink_TimestampsAttrs() {}

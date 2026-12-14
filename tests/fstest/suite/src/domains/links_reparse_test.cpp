@@ -13,10 +13,12 @@
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <ios>
 #include <map>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -170,7 +172,10 @@ OpenReparsePointHandle(std::wstring_view path, DWORD desired_access,
            << "GetReparsePointData('" << core::WideToUtf8(path)
            << "') failed: " << core::FormatWin32Error(rp_data.error);
   }
-  if (rp_data.value->size() < nt::kReparseDataBufferHeaderSize) {
+  const size_t header_size = (IsReparseTagMicrosoft(expected_tag) != 0)
+                                 ? nt::kReparseDataBufferHeaderSize
+                                 : nt::kReparseGuidDataBufferHeaderSize;
+  if (rp_data.value->size() < header_size) {
     return ::testing::AssertionFailure()
            << "Reparse data too short for '" << core::WideToUtf8(path)
            << "': " << rp_data.value->size() << " bytes";
@@ -183,7 +188,185 @@ OpenReparsePointHandle(std::wstring_view path, DWORD desired_access,
            << "': actual=0x" << std::hex << rdb->reparse_tag << ", expected=0x"
            << expected_tag;
   }
+  const size_t expected_data_len = rp_data.value->size() - header_size;
+  if (static_cast<size_t>(rdb->reparse_data_length) != expected_data_len) {
+    return ::testing::AssertionFailure()
+           << "ReparseDataLength mismatch for '" << core::WideToUtf8(path)
+           << "': actual=" << rdb->reparse_data_length
+           << ", expected=" << expected_data_len;
+  }
   return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult ExtractReparsePathField(
+    const std::vector<uint8_t> &data, size_t path_buf_off, USHORT byte_offset,
+    USHORT byte_length, const char *field_name, std::wstring *out) {
+  if (byte_offset % sizeof(wchar_t) != 0 ||
+      byte_length % sizeof(wchar_t) != 0) {
+    return ::testing::AssertionFailure()
+           << field_name
+           << " offset/length not WCHAR-aligned (offset=" << byte_offset
+           << ", length=" << byte_length << ")";
+  }
+  const size_t avail =
+      (data.size() >= path_buf_off) ? (data.size() - path_buf_off) : size_t{0};
+  const size_t start = static_cast<size_t>(byte_offset);
+  const size_t len = static_cast<size_t>(byte_length);
+  if (start > avail || len > avail - start) {
+    return ::testing::AssertionFailure()
+           << field_name << " overruns reparse buffer (offset=" << start
+           << ", length=" << len << ", available=" << avail << ")";
+  }
+  out->assign(len / sizeof(wchar_t), L'\0');
+  if (len > 0) {
+    std::memcpy(out->data(), data.data() + path_buf_off + start, len);
+  }
+  return ::testing::AssertionSuccess();
+}
+
+void ExpectedAbsoluteReparseNames(std::wstring_view target,
+                                  std::wstring *expected_sub,
+                                  std::wstring *expected_print) {
+  *expected_print = core::NormalizeWin32Path(target);
+  *expected_sub =
+      core::VerbatimToNtPath(core::ToExtendedWin32Path(*expected_print));
+}
+
+struct ReparsePathLayout {
+  size_t path_buf_off;
+  USHORT sub_off;
+  USHORT sub_len;
+  USHORT print_off;
+  USHORT print_len;
+};
+
+::testing::AssertionResult CheckReparseHeader(
+    const std::vector<uint8_t> &data, size_t min_size, ULONG expected_tag,
+    const char *label, const nt::ReparseDataBuffer **out_rdb) {
+  if (data.size() < min_size) {
+    return ::testing::AssertionFailure()
+           << label << " reparse buffer too short: " << data.size();
+  }
+  const auto *rdb =
+      reinterpret_cast<const nt::ReparseDataBuffer *>(data.data());
+  if (rdb->reparse_tag != expected_tag) {
+    return ::testing::AssertionFailure()
+           << label << " reparse tag mismatch: expected 0x" << std::hex
+           << expected_tag << ", got 0x" << rdb->reparse_tag;
+  }
+  const size_t expected_len = data.size() - nt::kReparseDataBufferHeaderSize;
+  if (static_cast<size_t>(rdb->reparse_data_length) != expected_len) {
+    return ::testing::AssertionFailure()
+           << label
+           << " ReparseDataLength mismatch: actual=" << rdb->reparse_data_length
+           << ", expected=" << expected_len;
+  }
+  *out_rdb = rdb;
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CheckReparsePathNames(
+    const std::vector<uint8_t> &data, const ReparsePathLayout &layout,
+    std::wstring_view expected_sub, std::wstring_view expected_print,
+    const char *label) {
+  std::wstring sub_name;
+  if (auto r =
+          ExtractReparsePathField(data, layout.path_buf_off, layout.sub_off,
+                                  layout.sub_len, "SubstituteName", &sub_name);
+      !r) {
+    return r;
+  }
+  std::wstring print_name;
+  if (auto r =
+          ExtractReparsePathField(data, layout.path_buf_off, layout.print_off,
+                                  layout.print_len, "PrintName", &print_name);
+      !r) {
+    return r;
+  }
+  if (sub_name != expected_sub) {
+    return ::testing::AssertionFailure()
+           << label << " SubstituteName mismatch: actual='"
+           << core::WideToUtf8(sub_name) << "', expected='"
+           << core::WideToUtf8(expected_sub) << "'";
+  }
+  if (print_name != expected_print) {
+    return ::testing::AssertionFailure()
+           << label << " PrintName mismatch: actual='"
+           << core::WideToUtf8(print_name) << "', expected='"
+           << core::WideToUtf8(expected_print) << "'";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CheckSymlinkReparseData(
+    std::wstring_view path, bool is_directory, ULONG expected_flags,
+    std::wstring_view expected_sub, std::wstring_view expected_print) {
+  auto h = OpenReparsePointHandle(path, FILE_READ_ATTRIBUTES, is_directory);
+  if (!h) {
+    return ::testing::AssertionFailure()
+           << "OpenReparsePointHandle('" << core::WideToUtf8(path)
+           << "') failed: " << core::FormatWin32Error(h.error);
+  }
+  auto rp_data = core::GetReparsePointData(h.value->get());
+  if (!rp_data) {
+    return ::testing::AssertionFailure()
+           << "GetReparsePointData('" << core::WideToUtf8(path)
+           << "') failed: " << core::FormatWin32Error(rp_data.error);
+  }
+  using SymlinkReparse = decltype(nt::ReparseDataBuffer::symbolic_link);
+  const size_t path_buf_off =
+      nt::kReparseDataBufferHeaderSize + offsetof(SymlinkReparse, path_buffer);
+  const nt::ReparseDataBuffer *rdb = nullptr;
+  if (auto r =
+          CheckReparseHeader(*rp_data.value, path_buf_off,
+                             ULONG{IO_REPARSE_TAG_SYMLINK}, "Symlink", &rdb);
+      !r) {
+    return r;
+  }
+  if (rdb->symbolic_link.flags != expected_flags) {
+    return ::testing::AssertionFailure()
+           << "Symlink flags mismatch: actual=0x" << std::hex
+           << rdb->symbolic_link.flags << ", expected=0x" << expected_flags;
+  }
+  const ReparsePathLayout layout{
+      path_buf_off,
+      rdb->symbolic_link.substitute_name_offset,
+      rdb->symbolic_link.substitute_name_length,
+      rdb->symbolic_link.print_name_offset,
+      rdb->symbolic_link.print_name_length,
+  };
+  return CheckReparsePathNames(*rp_data.value, layout, expected_sub,
+                               expected_print, "Symlink");
+}
+
+::testing::AssertionResult CheckMountPointReparseData(
+    HANDLE h, std::wstring_view expected_sub,
+    std::wstring_view expected_print) {
+  auto rp_data = core::GetReparsePointData(h);
+  if (!rp_data) {
+    return ::testing::AssertionFailure()
+           << "GetReparsePointData failed: "
+           << core::FormatWin32Error(rp_data.error);
+  }
+  using MountPointReparse = decltype(nt::ReparseDataBuffer::mount_point);
+  const size_t path_buf_off = nt::kReparseDataBufferHeaderSize +
+                              offsetof(MountPointReparse, path_buffer);
+  const nt::ReparseDataBuffer *rdb = nullptr;
+  if (auto r = CheckReparseHeader(*rp_data.value, path_buf_off,
+                                  ULONG{IO_REPARSE_TAG_MOUNT_POINT},
+                                  "Mount-point", &rdb);
+      !r) {
+    return r;
+  }
+  const ReparsePathLayout layout{
+      path_buf_off,
+      rdb->mount_point.substitute_name_offset,
+      rdb->mount_point.substitute_name_length,
+      rdb->mount_point.print_name_offset,
+      rdb->mount_point.print_name_length,
+  };
+  return CheckReparsePathNames(*rp_data.value, layout, expected_sub,
+                               expected_print, "Mount-point");
 }
 
 ::testing::AssertionResult CheckFinalPathEndsWith(HANDLE h,
@@ -323,33 +506,35 @@ CollectFindEntryInfos(std::wstring_view dir_path) {
            << "QueryHardLinkEntries failed: "
            << core::FormatNtStatus(entries.status);
   }
-  if (entries.value->size() != expected_entries.size()) {
-    return ::testing::AssertionFailure()
-           << "HardLinkEntries count mismatch: actual=" << entries.value->size()
-           << ", expected=" << expected_entries.size();
-  }
-  std::map<std::wstring, uint64_t> expected_parents;
-  std::vector<std::wstring> expected_names;
-  expected_names.reserve(expected_entries.size());
-  for (const auto &[parent_id, name] : expected_entries) {
-    expected_parents.emplace(name, parent_id);
-    expected_names.push_back(name);
-  }
-  std::vector<std::wstring> actual_names;
-  actual_names.reserve(entries.value->size());
+  std::vector<std::pair<uint64_t, std::wstring>> actual_sorted;
+  actual_sorted.reserve(entries.value->size());
   for (const auto &[parent_id, name] : *entries.value) {
-    actual_names.push_back(name);
-    const auto it = expected_parents.find(name);
-    if (it != expected_parents.end() &&
-        static_cast<uint64_t>(parent_id) != it->second) {
-      return ::testing::AssertionFailure()
-             << "Parent FileIndex mismatch for link '" << core::WideToUtf8(name)
-             << "': actual=" << static_cast<uint64_t>(parent_id)
-             << ", expected=" << it->second;
-    }
+    actual_sorted.emplace_back(static_cast<uint64_t>(parent_id), name);
   }
-  return ::fstest::detail::CheckMultisetEq("actual_names", "expected_names",
-                                           actual_names, expected_names);
+  std::vector<std::pair<uint64_t, std::wstring>> expected_sorted =
+      expected_entries;
+  std::sort(actual_sorted.begin(), actual_sorted.end());
+  std::sort(expected_sorted.begin(), expected_sorted.end());
+  if (actual_sorted == expected_sorted) {
+    return ::testing::AssertionSuccess();
+  }
+  auto format_pairs =
+      [](const std::vector<std::pair<uint64_t, std::wstring>> &pairs) {
+        std::ostringstream oss;
+        oss << '[';
+        for (size_t i = 0; i < pairs.size(); ++i) {
+          if (i > 0) {
+            oss << ", ";
+          }
+          oss << '(' << pairs[i].first << ", '"
+              << core::WideToUtf8(pairs[i].second) << "')";
+        }
+        oss << ']';
+        return oss.str();
+      };
+  return ::testing::AssertionFailure()
+         << "HardLinkEntries mismatch: actual=" << format_pairs(actual_sorted)
+         << ", expected=" << format_pairs(expected_sorted);
 }
 
 // NTFS allows at most 1024 names (the original plus 1023 additional hard
@@ -473,8 +658,17 @@ TEST_F(LinksReparseTest, HardLinkCreateSharedDataAndFileIndex) {
   EXPECT_TRUE(CheckLinkFileIndexAndCount(link_b, expected_index, DWORD{3}));
   EXPECT_TRUE(CheckLinkFileIndexAndCount(link_c, expected_index, DWORD{3}));
 
-  // Writing via link B is immediately visible through links A and C.
+  // Writing and truncating via link B are immediately visible through a
+  // concurrently open, already-primed handle on link A before closing link B,
+  // as well as through fresh opens afterward.
   {
+    auto h_a = core::CreateWin32File(link_a, GENERIC_READ, core::kShareAll,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_a);
+    auto initial = core::ReadAllBytes(h_a.value->get());
+    ASSERT_WIN32_OK(initial);
+    ASSERT_EQ(*initial.value, "initial-hl-data");
+
     auto h_b = core::CreateWin32File(link_b, GENERIC_WRITE, core::kShareAll,
                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h_b);
@@ -482,10 +676,23 @@ TEST_F(LinksReparseTest, HardLinkCreateSharedDataAndFileIndex) {
     ASSERT_WIN32_OK(
         core::WriteAllBytes(h_b.value->get(), updated.data(), updated.size()));
     ASSERT_WIN32_TRUE(::SetEndOfFile(h_b.value->get()));
+
+    ASSERT_WIN32_TRUE(SeekBegin(h_a.value->get(), 0));
+    auto seen_extended = core::ReadAllBytes(h_a.value->get());
+    ASSERT_WIN32_OK(seen_extended);
+    EXPECT_EQ(*seen_extended.value, updated);
+
+    ASSERT_WIN32_TRUE(SeekBegin(h_b.value->get(), 5));
+    ASSERT_WIN32_TRUE(::SetEndOfFile(h_b.value->get()));
+
+    ASSERT_WIN32_TRUE(SeekBegin(h_a.value->get(), 0));
+    auto seen_truncated = core::ReadAllBytes(h_a.value->get());
+    ASSERT_WIN32_OK(seen_truncated);
+    EXPECT_EQ(*seen_truncated.value, "writt");
   }
 
-  EXPECT_TRUE(helpers::CheckFileContents(link_a, "written-through-link-b"));
-  EXPECT_TRUE(helpers::CheckFileContents(link_c, "written-through-link-b"));
+  EXPECT_TRUE(helpers::CheckFileContents(link_a, "writt"));
+  EXPECT_TRUE(helpers::CheckFileContents(link_c, "writt"));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.7 & 2.1.5.15.3 — hard links share attributes and
@@ -540,8 +747,9 @@ TEST_F(LinksReparseTest, HardLinkSharedMetadataAndUnlink) {
   EXPECT_TRUE(helpers::CheckFileContents(link_b, "shared-meta-payload"));
 }
 
-// Spec: [MS-FSA] 2.1.5.15.7 FileLinkInformation — creating a hard link to
-// a directory fails with ERROR_ACCESS_DENIED without creating an entry.
+// Spec: [MS-FSA] 2.1.5.15.7 FileLinkInformation -- creating a hard link to
+// a directory fails with STATUS_FILE_IS_A_DIRECTORY (ERROR_ACCESS_DENIED in
+// Win32) without creating an entry.
 TEST_F(LinksReparseTest, HardLinkOnDirectoryFailsAccessDenied) {
   REQUIRE_FS_CAPABILITY(FsCapability::kHardLinks);
 
@@ -551,6 +759,20 @@ TEST_F(LinksReparseTest, HardLinkOnDirectoryFailsAccessDenied) {
 
   EXPECT_WIN32_ERROR(::CreateHardLinkW(link.c_str(), dir.c_str(), nullptr),
                      ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(helpers::CheckFileNotFound(link));
+
+  auto dir_h = core::CreateWin32File(dir, FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                                     core::kShareAll, OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(dir_h);
+  auto parent_h = core::CreateWin32File(
+      TempDir().Path(), FILE_ADD_FILE | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(parent_h);
+  auto nt_link = core::SetLinkInfo(dir_h.value->get(), L"hl_dir_link",
+                                   parent_h.value->get(),
+                                   /*replace_if_exists=*/false);
+  EXPECT_NT_STATUS(nt_link.status, STATUS_FILE_IS_A_DIRECTORY);
   EXPECT_TRUE(helpers::CheckFileNotFound(link));
 }
 
@@ -627,6 +849,12 @@ TEST_F(LinksReparseTest, FileSymlinkFollowAndOpenReparsePoint) {
   EXPECT_TRUE(CheckReparsePointTag(link, /*is_directory=*/false,
                                    IO_REPARSE_TAG_SYMLINK, &rp_index));
   EXPECT_NE(rp_index, target_index);
+  std::wstring expected_sub;
+  std::wstring expected_print;
+  ExpectedAbsoluteReparseNames(target, &expected_sub, &expected_print);
+  EXPECT_TRUE(CheckSymlinkReparseData(link, /*is_directory=*/false,
+                                      /*expected_flags=*/0UL, expected_sub,
+                                      expected_print));
 
   // Deleting symlink leaves target intact.
   ASSERT_WIN32_TRUE(::DeleteFileW(link.c_str()));
@@ -646,6 +874,10 @@ TEST_F(LinksReparseTest, DirectorySymlinkFollowAndRemove) {
 
   ASSERT_WIN32_TRUE(::CreateDirectoryW(target_dir.c_str(), nullptr));
   ASSERT_WIN32_OK(core::WriteFileContents(child, "inside-dir-symlink"));
+  auto target_info =
+      core::QueryInfoByPath(target_dir, /*backup_semantics=*/true);
+  ASSERT_WIN32_OK(target_info);
+  const uint64_t target_index = core::FileIndexOf(*target_info.value);
 
   auto created = core::CreateSymlink(link_dir, target_dir,
                                      /*is_directory=*/true, Os().build);
@@ -655,6 +887,17 @@ TEST_F(LinksReparseTest, DirectorySymlinkFollowAndRemove) {
   ASSERT_NE(link_attrs, INVALID_FILE_ATTRIBUTES);
   EXPECT_NE(link_attrs & FILE_ATTRIBUTE_DIRECTORY, DWORD{0});
   EXPECT_NE(link_attrs & FILE_ATTRIBUTE_REPARSE_POINT, DWORD{0});
+
+  uint64_t rp_index = 0;
+  EXPECT_TRUE(CheckReparsePointTag(link_dir, /*is_directory=*/true,
+                                   IO_REPARSE_TAG_SYMLINK, &rp_index));
+  EXPECT_NE(rp_index, target_index);
+  std::wstring expected_sub;
+  std::wstring expected_print;
+  ExpectedAbsoluteReparseNames(target_dir, &expected_sub, &expected_print);
+  EXPECT_TRUE(CheckSymlinkReparseData(link_dir, /*is_directory=*/true,
+                                      /*expected_flags=*/0UL, expected_sub,
+                                      expected_print));
 
   EXPECT_TRUE(helpers::CheckFileContents(link_dir + L"\\child.dat",
                                          "inside-dir-symlink"));
@@ -682,23 +925,34 @@ TEST_F(LinksReparseTest, RelativeSymlinkResolution) {
                                      /*is_directory=*/false, Os().build);
   ASSERT_WIN32_OK(created);
 
-  // Verify the reparse buffer records kSymlinkFlagRelative.
-  {
-    auto rp_h = OpenReparsePointHandle(link, FILE_READ_ATTRIBUTES,
-                                       /*is_directory=*/false);
-    ASSERT_WIN32_OK(rp_h);
-    auto rp_data = core::GetReparsePointData(rp_h.value->get());
-    ASSERT_WIN32_OK(rp_data);
-    using SymlinkReparse = decltype(nt::ReparseDataBuffer::symbolic_link);
-    ASSERT_GE(rp_data.value->size(), nt::kReparseDataBufferHeaderSize +
-                                         offsetof(SymlinkReparse, path_buffer));
-    const auto *rdb =
-        reinterpret_cast<const nt::ReparseDataBuffer *>(rp_data.value->data());
-    EXPECT_EQ(rdb->reparse_tag, ULONG{IO_REPARSE_TAG_SYMLINK});
-    EXPECT_NE(rdb->symbolic_link.flags & nt::kSymlinkFlagRelative, ULONG{0});
-  }
-
+  // Verify the reparse buffer records kSymlinkFlagRelative and target strings.
+  EXPECT_TRUE(CheckSymlinkReparseData(
+      link, /*is_directory=*/false, nt::kSymlinkFlagRelative,
+      L"..\\rel_target.dat", L"..\\rel_target.dat"));
+  EXPECT_TRUE(CheckPathFinalPathEndsWith(
+      link, L"\\" + TempDir().Basename() + L"\\rel_target.dat"));
   EXPECT_TRUE(helpers::CheckFileContents(link, "relative-symlink-payload"));
+
+  // Relative directory symlink resolution.
+  const std::wstring target_dir = TestPath(L"rel_target_dir");
+  const std::wstring dir_child = target_dir + L"\\child.dat";
+  const std::wstring dir_link = sub + L"\\rel_dir_link";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(target_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(dir_child, "relative-dir-payload"));
+  ASSERT_WIN32_OK(core::CreateSymlink(dir_link, L"..\\rel_target_dir",
+                                      /*is_directory=*/true, Os().build));
+  EXPECT_TRUE(CheckSymlinkReparseData(
+      dir_link, /*is_directory=*/true, nt::kSymlinkFlagRelative,
+      L"..\\rel_target_dir", L"..\\rel_target_dir"));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_link + L"\\child.dat",
+                                         "relative-dir-payload"));
+  auto dir_followed =
+      core::CreateWin32File(dir_link, FILE_READ_ATTRIBUTES, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(dir_followed);
+  EXPECT_TRUE(CheckFinalPathEndsWith(
+      dir_followed.value->get(),
+      L"\\" + TempDir().Basename() + L"\\rel_target_dir"));
 }
 
 // Spec: [MS-FSCC] 2.1.2.4 & Win32 Reparse Points — broken symlinks fail
@@ -779,48 +1033,35 @@ TEST_F(LinksReparseTest, GetAndDeleteReparsePointFsctl) {
                                   /*is_directory=*/true);
   ASSERT_WIN32_OK(h);
 
-  // FSCTL_GET_REPARSE_POINT returns matching tag and substitute name.
-  auto rp_data = core::GetReparsePointData(h.value->get());
-  ASSERT_WIN32_OK(rp_data);
-  using MountPointReparse = decltype(nt::ReparseDataBuffer::mount_point);
-  const size_t path_buf_off = nt::kReparseDataBufferHeaderSize +
-                              offsetof(MountPointReparse, path_buffer);
-  ASSERT_GE(rp_data.value->size(), path_buf_off);
-  const auto *rdb =
-      reinterpret_cast<const nt::ReparseDataBuffer *>(rp_data.value->data());
-  ASSERT_EQ(rdb->reparse_tag, ULONG{IO_REPARSE_TAG_MOUNT_POINT});
-  const size_t sub_start =
-      path_buf_off + rdb->mount_point.substitute_name_offset;
-  const size_t sub_len = rdb->mount_point.substitute_name_length;
-  ASSERT_EQ(sub_start % sizeof(wchar_t), size_t{0});
-  ASSERT_EQ(sub_len % sizeof(wchar_t), size_t{0});
-  ASSERT_LE(sub_start + sub_len, rp_data.value->size());
-  std::wstring sub_name(sub_len / sizeof(wchar_t), L'\0');
-  if (!sub_name.empty()) {
-    std::memcpy(sub_name.data(), rp_data.value->data() + sub_start, sub_len);
-  }
-  const std::wstring expected_sub = core::VerbatimToNtPath(
-      core::ToExtendedWin32Path(core::NormalizeWin32Path(target_dir)));
-  EXPECT_EQ(sub_name, expected_sub);
+  // FSCTL_GET_REPARSE_POINT returns matching tag, length, substitute name, and
+  // print name.
+  std::wstring expected_sub;
+  std::wstring expected_print;
+  ExpectedAbsoluteReparseNames(target_dir, &expected_sub, &expected_print);
+  EXPECT_TRUE(
+      CheckMountPointReparseData(h.value->get(), expected_sub, expected_print));
 
   // FSCTL_DELETE_REPARSE_POINT clears FILE_ATTRIBUTE_REPARSE_POINT, leaving a
-  // normal empty directory.
+  // normal empty directory, and persists across close and reopen.
   auto del_res =
       core::DeleteReparsePoint(h.value->get(), IO_REPARSE_TAG_MOUNT_POINT);
   ASSERT_WIN32_OK(del_res);
-
+  EXPECT_TRUE(CheckNoReparsePoint(h.value->get()));
   auto info_after = core::GetByHandleInfo(h.value->get());
   ASSERT_WIN32_OK(info_after);
-  EXPECT_EQ(info_after.value->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT,
-            DWORD{0});
   EXPECT_NE(info_after.value->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY,
             DWORD{0});
 
-  auto after_get = core::GetReparsePointData(h.value->get());
-  EXPECT_FALSE(after_get);
-  EXPECT_WIN32_ERROR_CODE(after_get.error, ERROR_NOT_A_REPARSE_POINT);
-
   h.value->reset();
+  auto reopened = OpenReparsePointHandle(junc_dir, FILE_READ_ATTRIBUTES,
+                                         /*is_directory=*/true);
+  ASSERT_WIN32_OK(reopened);
+  EXPECT_TRUE(CheckNoReparsePoint(reopened.value->get()));
+  auto reopened_info = core::GetByHandleInfo(reopened.value->get());
+  ASSERT_WIN32_OK(reopened_info);
+  EXPECT_NE(reopened_info.value->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY,
+            DWORD{0});
+  reopened.value->reset();
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(junc_dir.c_str()));
 }
 
@@ -930,7 +1171,13 @@ TEST_F(LinksReparseTest, CustomApplicationReparseTagRoundTrip) {
   EXPECT_NE(info.value->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT,
             DWORD{0});
 
-  // Read back and verify tag, GUID, and payload byte-for-byte.
+  // Read back on the same handle and after close/reopen to verify persistence.
+  EXPECT_TRUE(CheckCustomReparsePoint(h.value->get(), kCustomTag, kCustomGuid,
+                                      kPayload, sizeof(kPayload)));
+  h.value->reset();
+  h = OpenReparsePointHandle(path, GENERIC_READ | GENERIC_WRITE,
+                             /*is_directory=*/false);
+  ASSERT_WIN32_OK(h);
   EXPECT_TRUE(CheckCustomReparsePoint(h.value->get(), kCustomTag, kCustomGuid,
                                       kPayload, sizeof(kPayload)));
 
@@ -941,19 +1188,16 @@ TEST_F(LinksReparseTest, CustomApplicationReparseTagRoundTrip) {
   EXPECT_FALSE(unhandled);
   EXPECT_WIN32_ERROR_CODE(unhandled.error, ERROR_CANT_ACCESS_FILE);
 
-  // Delete the custom reparse point and verify normal open works again.
+  // Delete the custom reparse point and verify removal persists across reopen.
   auto del = core::DeleteReparsePoint(h.value->get(), kCustomTag, &kCustomGuid);
   ASSERT_WIN32_OK(del);
-
-  auto info_after = core::GetByHandleInfo(h.value->get());
-  ASSERT_WIN32_OK(info_after);
-  EXPECT_EQ(info_after.value->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT,
-            DWORD{0});
+  EXPECT_TRUE(CheckNoReparsePoint(h.value->get()));
   h.value->reset();
 
   auto normal = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_WIN32_OK(normal);
+  ASSERT_WIN32_OK(normal);
+  EXPECT_TRUE(CheckNoReparsePoint(normal.value->get()));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.7 & Win32 CreateHardLinkW — creating a hard link to
@@ -1067,14 +1311,27 @@ TEST_F(LinksReparseTest, LinkInfoExPosixReplacesOpenTarget) {
       nt::kFileLinkReplaceIfExists | nt::kFileLinkPosixSemantics);
   ASSERT_NT_SUCCESS(link_ex.status);
 
-  // While h_old_dst stays open, dst now resolves to src (same FileIndex).
+  // While h_old_dst stays open, dst now resolves to src (same FileIndex) and
+  // both dst and src report 2 links, while h_old_dst is unlinked (0 links,
+  // delete-pending) and continues reading the replaced file.
   EXPECT_TRUE(CheckLinkFileIndexAndCount(dst, src_index, DWORD{2}));
+  EXPECT_TRUE(CheckLinkFileIndexAndCount(src, src_index, DWORD{2}));
   EXPECT_TRUE(helpers::CheckFileContents(dst, "source-bytes"));
 
-  // Pre-existing handle h_old_dst continues reading the replaced file.
+  auto old_std = core::QueryStandardInfo(h_old_dst.value->get());
+  ASSERT_NT_STATUS(old_std.status, STATUS_SUCCESS);
+  ASSERT_TRUE(old_std.value.has_value());
+  EXPECT_EQ(old_std.value->number_of_links, ULONG{0});
+  EXPECT_NE(old_std.value->delete_pending, BOOLEAN{FALSE});
+
   auto old_data = core::ReadAllBytes(h_old_dst.value->get());
   ASSERT_WIN32_OK(old_data);
   EXPECT_EQ(*old_data.value, "existing-dst-bytes");
+
+  // Closing h_old_dst leaves dst intact and still linked to src.
+  h_old_dst.value->reset();
+  EXPECT_TRUE(CheckLinkFileIndexAndCount(dst, src_index, DWORD{2}));
+  EXPECT_TRUE(helpers::CheckFileContents(dst, "source-bytes"));
 }
 
 // Spec: Win32 CreateHardLinkW — NTFS allows at most 1023 additional hard links
@@ -1337,18 +1594,24 @@ TEST_F(LinksReparseTest, GetReparsePointSmallBufferFailsMoreData) {
                           &bytes_returned, nullptr),
         ERROR_MORE_DATA);
     ASSERT_GE(bytes_returned, DWORD{nt::kReparseDataBufferHeaderSize});
+    ASSERT_LE(bytes_returned, static_cast<DWORD>(sizeof(header_buf)));
     const auto *partial_rdb =
         reinterpret_cast<const nt::ReparseDataBuffer *>(header_buf);
     EXPECT_EQ(partial_rdb->reparse_tag, ULONG{IO_REPARSE_TAG_MOUNT_POINT});
-    EXPECT_GT(partial_rdb->reparse_data_length, USHORT{0});
 
-    // Confirm the full query succeeds and exceeds the 32-byte probe buffer.
+    // Confirm the full query succeeds, exceeds the 32-byte probe buffer, and
+    // matches the truncated header length and returned prefix byte-for-byte.
     auto full_data = core::GetReparsePointData(h.value->get());
     ASSERT_WIN32_OK(full_data);
     ASSERT_GT(full_data.value->size(), sizeof(header_buf));
     const auto *rdb = reinterpret_cast<const nt::ReparseDataBuffer *>(
         full_data.value->data());
     EXPECT_EQ(rdb->reparse_tag, ULONG{IO_REPARSE_TAG_MOUNT_POINT});
+    EXPECT_EQ(static_cast<size_t>(rdb->reparse_data_length),
+              full_data.value->size() - nt::kReparseDataBufferHeaderSize);
+    EXPECT_EQ(partial_rdb->reparse_data_length, rdb->reparse_data_length);
+    EXPECT_EQ(std::memcmp(header_buf, full_data.value->data(), bytes_returned),
+              0);
   }
 
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(small_buf_junc.c_str()));
@@ -1406,10 +1669,12 @@ TEST_F(LinksReparseTest, FileHardLinkInformationListsAllLinks) {
   const std::wstring link_a = TestPath(L"hl_info_a.dat");
   const std::wstring link_b = TestPath(L"hl_info_b.dat");
   const std::wstring link_c = sub + L"\\hl_info_c.dat";
+  const std::wstring link_d = sub + L"\\hl_info_a.dat";
 
   ASSERT_WIN32_OK(core::WriteFileContents(link_a, "hardlink-info-payload"));
   ASSERT_WIN32_TRUE(::CreateHardLinkW(link_b.c_str(), link_a.c_str(), nullptr));
   ASSERT_WIN32_TRUE(::CreateHardLinkW(link_c.c_str(), link_a.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateHardLinkW(link_d.c_str(), link_a.c_str(), nullptr));
 
   auto h = core::CreateWin32File(link_a, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                  core::kShareAll, OPEN_EXISTING,
@@ -1419,14 +1684,16 @@ TEST_F(LinksReparseTest, FileHardLinkInformationListsAllLinks) {
   EXPECT_TRUE(CheckHardLinkEntries(h.value->get(),
                                    {{*root_dir_id.value, L"hl_info_a.dat"},
                                     {*root_dir_id.value, L"hl_info_b.dat"},
-                                    {*sub_dir_id.value, L"hl_info_c.dat"}}));
+                                    {*sub_dir_id.value, L"hl_info_c.dat"},
+                                    {*sub_dir_id.value, L"hl_info_a.dat"}}));
 
-  // Deleting one hard link immediately reduces FileHardLinkInformation to 2.
+  // Deleting one hard link immediately reduces FileHardLinkInformation to 3.
   ASSERT_WIN32_TRUE(::DeleteFileW(link_b.c_str()));
 
   EXPECT_TRUE(CheckHardLinkEntries(h.value->get(),
                                    {{*root_dir_id.value, L"hl_info_a.dat"},
-                                    {*sub_dir_id.value, L"hl_info_c.dat"}}));
+                                    {*sub_dir_id.value, L"hl_info_c.dat"},
+                                    {*sub_dir_id.value, L"hl_info_a.dat"}}));
 }
 
 // Spec: [MS-FSCC] 2.1.2.5 Mount Point & Win32 GetFinalPathNameByHandleW —
@@ -1739,6 +2006,12 @@ TEST_F(LinksReparseTest, FileSymlinkToDirectoryFailsDataOpen) {
   EXPECT_FALSE(opened);
   EXPECT_WIN32_ERROR_CODE(opened.error, ERROR_ACCESS_DENIED);
 
+  auto nt_opened = core::NtCreateFilePath(
+      TestNtPath(L"mismatch_file_link"), FILE_READ_DATA | SYNCHRONIZE, 0,
+      core::kShareAll, nt::kFileOpen, nt::kFileNonDirectoryFile);
+  EXPECT_NT_STATUS(nt_opened.status, STATUS_FILE_IS_A_DIRECTORY);
+  nt_opened.value.reset();
+
   // The link is a file: DeleteFileW removes it and leaves the target directory.
   ASSERT_WIN32_TRUE(::DeleteFileW(link.c_str()));
   EXPECT_TRUE(helpers::CheckFileNotFound(link));
@@ -1795,14 +2068,34 @@ TEST_F(LinksReparseTest, ReparseDataAtMaximumSizeRoundTrips) {
     payload[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
   }
 
+  const std::wstring path = TestPath(L"max_reparse.dat");
   core::UniqueHandle h;
-  ASSERT_TRUE(CreateFileForReparse(TestPath(L"max_reparse.dat"), &h));
+  ASSERT_TRUE(CreateFileForReparse(path, &h));
 
   auto set = SetCustomReparsePoint(h.get(), kAppTag1, kAppGuid1, payload.data(),
                                    payload.size());
   ASSERT_WIN32_OK(set);
   EXPECT_TRUE(CheckCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
                                       payload.data(), payload.size()));
+
+  // Confirm the 16 KiB payload persists across close and reopen, and that
+  // deleting it also persists across close and reopen.
+  h.reset();
+  auto reopened = OpenReparsePointHandle(path, GENERIC_READ | GENERIC_WRITE,
+                                         /*is_directory=*/false);
+  ASSERT_WIN32_OK(reopened);
+  EXPECT_TRUE(CheckCustomReparsePoint(reopened.value->get(), kAppTag1,
+                                      kAppGuid1, payload.data(),
+                                      payload.size()));
+  ASSERT_WIN32_OK(
+      core::DeleteReparsePoint(reopened.value->get(), kAppTag1, &kAppGuid1));
+  EXPECT_TRUE(CheckNoReparsePoint(reopened.value->get()));
+  reopened.value->reset();
+
+  auto after_del = OpenReparsePointHandle(path, FILE_READ_ATTRIBUTES,
+                                          /*is_directory=*/false);
+  ASSERT_WIN32_OK(after_del);
+  EXPECT_TRUE(CheckNoReparsePoint(after_del.value->get()));
 }
 
 // Spec: [MS-FSCC] & FSCTL_SET_REPARSE_POINT — a reparse buffer one byte

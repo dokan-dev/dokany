@@ -292,6 +292,7 @@ enum class FileInfoClass : ULONG {
   FileStandardLinkInformation = 54,
   FileIdInformation = 59,
   FileIdExtdDirectoryInformation = 60,
+  FileIdExtdBothDirectoryInformation = 63,
   FileDispositionInformationEx = 64,
   FileRenameInformationEx = 65,
   FileStatInformation = 68,
@@ -605,6 +606,27 @@ struct FileIdExtdDirInfo {
   ULONG ea_size;
   ULONG reparse_point_tag;
   FileId128 file_id;
+  WCHAR file_name[1];
+};
+
+/// \brief WDK `<ntifs.h>` `FILE_ID_EXTD_BOTH_DIR_INFORMATION`
+/// (`FileIdExtdBothDirectoryInformation` = 63, Windows 10+).
+struct FileIdExtdBothDirInfo {
+  ULONG next_entry_offset;
+  ULONG file_index;
+  LARGE_INTEGER creation_time;
+  LARGE_INTEGER last_access_time;
+  LARGE_INTEGER last_write_time;
+  LARGE_INTEGER change_time;
+  LARGE_INTEGER end_of_file;
+  LARGE_INTEGER allocation_size;
+  ULONG file_attributes;
+  ULONG file_name_length;
+  ULONG ea_size;
+  ULONG reparse_point_tag;
+  FileId128 file_id;
+  CCHAR short_name_length;
+  WCHAR short_name[12];
   WCHAR file_name[1];
 };
 
@@ -925,6 +947,11 @@ static_assert(offsetof(FileIdFullDirInfo, file_id) == 72);
 static_assert(offsetof(FileIdFullDirInfo, file_name) == 80);
 static_assert(offsetof(FileIdExtdDirInfo, file_id) == 72);
 static_assert(offsetof(FileIdExtdDirInfo, file_name) == 88);
+static_assert(offsetof(FileIdExtdBothDirInfo, reparse_point_tag) == 68);
+static_assert(offsetof(FileIdExtdBothDirInfo, file_id) == 72);
+static_assert(offsetof(FileIdExtdBothDirInfo, short_name) == 90);
+static_assert(offsetof(FileIdExtdBothDirInfo, file_name) == 114);
+static_assert(sizeof(FileIdExtdBothDirInfo) == 120);
 
 static_assert(offsetof(FileStreamInfo, stream_size) == 8);
 static_assert(offsetof(FileStreamInfo, stream_name) == 24);
