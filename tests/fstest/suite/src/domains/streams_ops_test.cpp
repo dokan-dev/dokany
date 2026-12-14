@@ -186,6 +186,8 @@ TEST_F(StreamsTest, PerStreamDataAndSizeIndependentOfDefaultStream) {
             core::FileTimeToU64(info_a.value->ftCreationTime));
   EXPECT_EQ(core::FileTimeToU64(info_main.value->ftCreationTime),
             core::FileTimeToU64(info_b.value->ftCreationTime));
+  EXPECT_GT(core::FileTimeToU64(info_main.value->ftLastWriteTime),
+            static_cast<uint64_t>(backdated_time));
   EXPECT_EQ(core::FileTimeToU64(info_main.value->ftLastWriteTime),
             core::FileTimeToU64(info_a.value->ftLastWriteTime));
   EXPECT_EQ(core::FileTimeToU64(info_main.value->ftLastWriteTime),
@@ -236,15 +238,22 @@ TEST_F(StreamsTest, StreamRenameReplaceAndNoReplace) {
     ASSERT_TRUE(renamed.ok()) << renamed.Describe();
   }
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(old_stream));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "primary"));
   EXPECT_TRUE(helpers::CheckFileContents(new_stream, "payload-old"));
 
-  // Collision with :dst when ReplaceIfExists=FALSE fails ERROR_ALREADY_EXISTS.
+  // Collision with :dst when ReplaceIfExists=FALSE fails ERROR_ALREADY_EXISTS
+  // and leaves base, :new, and :dst untouched.
   {
     const auto collided = RenameStreamByPath(new_stream, L":dst",
                                              /*replace_if_exists=*/false);
     ASSERT_WIN32_ERROR_CODE(collided.open_error, ERROR_SUCCESS);
     EXPECT_WIN32_ERROR_CODE(collided.rename_error, ERROR_ALREADY_EXISTS);
   }
+  EXPECT_TRUE(helpers::CheckFileContents(base, "primary"));
+  EXPECT_TRUE(helpers::CheckFileContents(new_stream, "payload-old"));
+  EXPECT_TRUE(helpers::CheckFileContents(dst_stream, ""));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      base, {L"::$DATA", L":new:$DATA", L":dst:$DATA"}));
 
   // Collision with :dst when ReplaceIfExists=TRUE succeeds and moves payload.
   {
@@ -253,7 +262,10 @@ TEST_F(StreamsTest, StreamRenameReplaceAndNoReplace) {
     ASSERT_TRUE(replaced.ok()) << replaced.Describe();
   }
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(new_stream));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "primary"));
   EXPECT_TRUE(helpers::CheckFileContents(dst_stream, "payload-old"));
+  EXPECT_TRUE(
+      streams_internal::CheckStreamNames(base, {L"::$DATA", L":dst:$DATA"}));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- a stream handle can only
@@ -534,8 +546,41 @@ TEST_F(StreamsTest, ReadOnlyFileBlocksStreamCreateModifyAndDelete) {
 
   // Clearing READONLY restores stream create/delete operations.
   ASSERT_WIN32_TRUE(::SetFileAttributesW(base.c_str(), FILE_ATTRIBUTE_NORMAL));
+  const std::wstring sib_ads = base + L":sib";
   ASSERT_WIN32_OK(core::WriteFileContents(new_ads, "now-writable"));
+  ASSERT_WIN32_OK(core::WriteFileContents(sib_ads, "sib-ads"));
   EXPECT_WIN32_TRUE(::DeleteFileW(existing_ads.c_str()));
+
+  // Setting READONLY through a named ADS applies symmetrically to the base file
+  // and sibling streams.
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(new_ads.c_str(), FILE_ATTRIBUTE_READONLY));
+  auto base_write_ro =
+      core::CreateWin32File(base, GENERIC_WRITE, core::kShareAll, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(base_write_ro);
+  EXPECT_WIN32_ERROR_CODE(base_write_ro.error, ERROR_ACCESS_DENIED);
+  EXPECT_WIN32_ERROR(::DeleteFileW(base.c_str()), ERROR_ACCESS_DENIED);
+  auto sib_write_ro =
+      core::CreateWin32File(sib_ads, GENERIC_WRITE, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(sib_write_ro);
+  EXPECT_WIN32_ERROR_CODE(sib_write_ro.error, ERROR_ACCESS_DENIED);
+  EXPECT_WIN32_ERROR(::DeleteFileW(sib_ads.c_str()), ERROR_ACCESS_DENIED);
+  auto new2_ro =
+      core::CreateWin32File(base + L":newads2", GENERIC_WRITE, core::kShareAll,
+                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(new2_ro);
+  EXPECT_WIN32_ERROR_CODE(new2_ro.error, ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(helpers::CheckFileContents(base, "base-ro"));
+
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(new_ads.c_str(), FILE_ATTRIBUTE_NORMAL));
+  // Delete :sib before WriteFileContents(base, ...), because WriteFileContents
+  // opens with CREATE_ALWAYS (FILE_OVERWRITE_IF), which removes existing named
+  // data streams on NTFS ([MS-FSA] 2.1.5.1.2.1).
+  EXPECT_WIN32_TRUE(::DeleteFileW(sib_ads.c_str()));
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base-writable"));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 & 2.1.5.1.2.1 -- FILE_SUPERSEDE and
@@ -825,6 +870,15 @@ TEST_F(StreamsTest, BaseFileLegacyDeletePendingWhileNamedStreamOpen) {
       EXPECT_FALSE(reopen);
       EXPECT_NT_STATUS(reopen.status, STATUS_DELETE_PENDING);
     }
+
+    // Creating a new stream (FILE_CREATE) also fails STATUS_DELETE_PENDING.
+    auto create_extra = core::NtCreateFilePath(
+        TestNtPath(L"del_base_open_ads.dat:extra"),
+        FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+        nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    EXPECT_FALSE(create_extra);
+    EXPECT_NT_STATUS(create_extra.status, STATUS_DELETE_PENDING);
   }
 
   // Once the last stream handle closes, the entire file is removed.
@@ -836,7 +890,11 @@ TEST_F(StreamsTest, BaseFileLegacyDeletePendingWhileNamedStreamOpen) {
 // FILE_DISPOSITION_POSIX_SEMANTICS applied to a named ADS that another handle
 // holds open does NOT unlink the stream name immediately: the stream stays
 // delete-pending (new opens fail STATUS_DELETE_PENDING) until the last stream
-// handle closes, then it is removed.
+// handle closes, then it is removed. Note: a filesystem that silently ignores
+// FILE_DISPOSITION_POSIX_SEMANTICS and falls back to legacy delete-pending also
+// passes this test, so pair it with
+// PosixDeleteFileWhileStreamHandleOpenUnlinksName rather than treating it as
+// standalone proof of POSIX-delete support.
 TEST_F(StreamsTest, StreamPosixDeleteWhileOpenStaysDeletePending) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
   REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
@@ -869,6 +927,9 @@ TEST_F(StreamsTest, StreamPosixDeleteWhileOpenStaysDeletePending) {
     EXPECT_FALSE(reopen_p);
     EXPECT_NT_STATUS(reopen_p.status, STATUS_DELETE_PENDING);
 
+    EXPECT_TRUE(
+        helpers::CheckFileContents(base + L"::$DATA", "default-payload"));
+
     auto read_h1 = core::ReadAllBytes(h1.value->get());
     ASSERT_WIN32_OK(read_h1);
     EXPECT_EQ(*read_h1.value, "posix-stream");
@@ -876,6 +937,7 @@ TEST_F(StreamsTest, StreamPosixDeleteWhileOpenStaysDeletePending) {
 
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(p));
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
+  EXPECT_TRUE(helpers::CheckFileContents(base + L"::$DATA", "default-payload"));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.4 FileDispositionInformationEx -- POSIX-semantics
@@ -905,14 +967,23 @@ TEST_F(StreamsTest, PosixDeleteFileWhileStreamHandleOpenUnlinksName) {
       ASSERT_NT_SUCCESS(disp.status);
     }
 
-    // Namespace entry is immediately gone while h_ads remains readable.
+    // Namespace entry and its ADS are immediately gone while h_ads stays
+    // readable, allowing a fresh file to be created at f2 without disturbing
+    // h_ads.
     EXPECT_TRUE(helpers::CheckFileNotFound(f2));
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(f2_ads));
+
+    ASSERT_WIN32_OK(core::WriteFileContents(f2, "recreated-main"));
+    EXPECT_TRUE(helpers::CheckFileContents(f2, "recreated-main"));
+    EXPECT_TRUE(streams_internal::CheckStreamAbsent(f2_ads));
 
     auto read_ads = core::ReadAllBytes(h_ads.value->get());
     ASSERT_WIN32_OK(read_ads);
     EXPECT_EQ(*read_ads.value, "file-ads-alive");
   }
-  EXPECT_TRUE(helpers::CheckFileNotFound(f2));
+  EXPECT_TRUE(helpers::CheckFileContents(f2, "recreated-main"));
+  EXPECT_TRUE(streams_internal::CheckStreamAbsent(f2_ads));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(f2, {L"::$DATA"}));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- direct case-only and
@@ -1012,6 +1083,28 @@ TEST_F(StreamsTest, NamedStreamRenameOntoEmptyDefaultStream) {
   EXPECT_TRUE(helpers::CheckFileContents(base, payload));
   EXPECT_TRUE(streams_internal::CheckStreamAbsent(named));
   EXPECT_TRUE(streams_internal::CheckStreamNames(base, {L"::$DATA"}));
+
+  // Negative counterpart: renaming onto a non-empty ::$DATA with
+  // ReplaceIfExists=TRUE fails STATUS_INVALID_PARAMETER, leaving both intact.
+  const std::wstring nonempty_base =
+      TestPath(L"rename_named_to_nonempty_default.dat");
+  const std::wstring nonempty_named = nonempty_base + L":named";
+  ASSERT_WIN32_OK(core::WriteFileContents(nonempty_base, "existing-default"));
+  ASSERT_WIN32_OK(core::WriteFileContents(nonempty_named, payload));
+  {
+    auto h = core::CreateWin32File(nonempty_named, DELETE | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    auto res = core::SetRenameInfo(h.value->get(), L"::$DATA",
+                                   /*root_dir=*/nullptr,
+                                   /*replace_if_exists=*/true);
+    EXPECT_NT_STATUS(res.status, STATUS_INVALID_PARAMETER);
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(nonempty_base, "existing-default"));
+  EXPECT_TRUE(helpers::CheckFileContents(nonempty_named, payload));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      nonempty_base, {L"::$DATA", L":named:$DATA"}));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 FileRenameInformation -- opening the source stream
@@ -1292,30 +1385,81 @@ TEST_F(StreamsTest, StreamIndependentByteRangeLocks) {
   DWORD xfer = 0;
   EXPECT_WIN32_ERROR(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr),
                      ERROR_LOCK_VIOLATION);
+  auto pos_after_fail = core::QueryFixedFileInfo<nt::FilePositionInfo>(
+      h_a2.value->get(), nt::FileInfoClass::FilePositionInformation);
+  ASSERT_NT_STATUS(pos_after_fail.status, STATUS_SUCCESS);
+  EXPECT_EQ(pos_after_fail.value->current_byte_offset.QuadPart, int64_t{0});
+
+  // Lock owner h_a1 can still read and write inside locked [0, 32).
+  const std::string owner_data = "OWNER_WRITE_0123";
+  ASSERT_WIN32_TRUE(SeekBegin(h_a1.value->get(), 0));
+  ASSERT_WIN32_TRUE(::ReadFile(h_a1.value->get(), buf, 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  EXPECT_EQ(std::string(buf, xfer), std::string(16, 'A'));
+  ASSERT_WIN32_TRUE(SeekBegin(h_a1.value->get(), 0));
+  ASSERT_WIN32_TRUE(
+      ::WriteFile(h_a1.value->get(), owner_data.data(), 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  ASSERT_WIN32_TRUE(SeekBegin(h_a1.value->get(), 0));
+  ASSERT_WIN32_TRUE(::ReadFile(h_a1.value->get(), buf, 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  EXPECT_EQ(std::string(buf, xfer), owner_data);
+
+  // Non-owner h_a2 can read and write the unlocked tail [32, 64).
+  const std::string peer_data = "PEER_UNLOCKED_32";
+  ASSERT_WIN32_TRUE(SeekBegin(h_a2.value->get(), 32));
+  ASSERT_WIN32_TRUE(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  EXPECT_EQ(std::string(buf, xfer), std::string(16, 'A'));
+  ASSERT_WIN32_TRUE(SeekBegin(h_a2.value->get(), 32));
+  ASSERT_WIN32_TRUE(
+      ::WriteFile(h_a2.value->get(), peer_data.data(), 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  ASSERT_WIN32_TRUE(SeekBegin(h_a2.value->get(), 32));
+  ASSERT_WIN32_TRUE(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr));
+  EXPECT_EQ(xfer, DWORD{16});
+  EXPECT_EQ(std::string(buf, xfer), peer_data);
 
   // Default stream f::$DATA and sibling stream f:b are completely unaffected.
-  for (HANDLE sibling : {h_def.value->get(), h_b.value->get()}) {
+  struct SiblingCase {
+    const char *label;
+    HANDLE handle;
+    char initial_fill;
+  };
+  const std::array<SiblingCase, 2> siblings = {{
+      {"default", h_def.value->get(), '0'},
+      {"stream_b", h_b.value->get(), 'B'},
+  }};
+  for (const auto &sib : siblings) {
+    SCOPED_TRACE(sib.label);
     OVERLAPPED ov_sib{};
     ASSERT_WIN32_TRUE(::LockFileEx(
-        sibling, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 32, 0,
-        &ov_sib));
-    ASSERT_WIN32_TRUE(SeekBegin(sibling, 0));
-    ASSERT_WIN32_TRUE(::ReadFile(sibling, buf, 16, &xfer, nullptr));
+        sib.handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 32,
+        0, &ov_sib));
+    ASSERT_WIN32_TRUE(SeekBegin(sib.handle, 0));
+    ASSERT_WIN32_TRUE(::ReadFile(sib.handle, buf, 16, &xfer, nullptr));
     EXPECT_EQ(xfer, DWORD{16});
-    ASSERT_WIN32_TRUE(SeekBegin(sibling, 0));
+    EXPECT_EQ(std::string(buf, xfer), std::string(16, sib.initial_fill));
+    ASSERT_WIN32_TRUE(SeekBegin(sib.handle, 0));
     ASSERT_WIN32_TRUE(
-        ::WriteFile(sibling, "fedcba9876543210", 16, &xfer, nullptr));
+        ::WriteFile(sib.handle, "fedcba9876543210", 16, &xfer, nullptr));
     EXPECT_EQ(xfer, DWORD{16});
-    ASSERT_WIN32_TRUE(::UnlockFileEx(sibling, 0, 32, 0, &ov_sib));
+    ASSERT_WIN32_TRUE(SeekBegin(sib.handle, 0));
+    ASSERT_WIN32_TRUE(::ReadFile(sib.handle, buf, 16, &xfer, nullptr));
+    EXPECT_EQ(xfer, DWORD{16});
+    EXPECT_EQ(std::string(buf, xfer), "fedcba9876543210");
+    ASSERT_WIN32_TRUE(::UnlockFileEx(sib.handle, 0, 32, 0, &ov_sib));
   }
 
-  // Unlocking h_a1 unblocks h_a2 immediately.
+  // Unlocking h_a1 unblocks h_a2 immediately and exposes owner_data.
   ASSERT_WIN32_TRUE(::UnlockFileEx(h_a1.value->get(), 0, 32, 0, &ov));
   ASSERT_WIN32_TRUE(::LockFileEx(
       h_a2.value->get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
       32, 0, &ov_try));
+  ASSERT_WIN32_TRUE(SeekBegin(h_a2.value->get(), 0));
   ASSERT_WIN32_TRUE(::ReadFile(h_a2.value->get(), buf, 16, &xfer, nullptr));
   EXPECT_EQ(xfer, DWORD{16});
+  EXPECT_EQ(std::string(buf, xfer), owner_data);
   ASSERT_WIN32_TRUE(::UnlockFileEx(h_a2.value->get(), 0, 32, 0, &ov_try));
 }
 
@@ -1349,6 +1493,10 @@ TEST_F(StreamsTest, StreamByteRangeLockBlocksConflictingWrite) {
       ::WriteFile(h_a2.value->get(), "0123456789abcdef", 16, &xfer, nullptr),
       ERROR_LOCK_VIOLATION);
   EXPECT_EQ(xfer, DWORD{0});
+  auto pos_after_fail = core::QueryFixedFileInfo<nt::FilePositionInfo>(
+      h_a2.value->get(), nt::FileInfoClass::FilePositionInformation);
+  ASSERT_NT_STATUS(pos_after_fail.status, STATUS_SUCCESS);
+  EXPECT_EQ(pos_after_fail.value->current_byte_offset.QuadPart, int64_t{0});
 
   ASSERT_WIN32_TRUE(::UnlockFileEx(h_a1.value->get(), 0, 32, 0, &ov));
   EXPECT_TRUE(helpers::CheckFileContents(stream_a, initial));
@@ -1356,6 +1504,9 @@ TEST_F(StreamsTest, StreamByteRangeLockBlocksConflictingWrite) {
   ASSERT_WIN32_TRUE(
       ::WriteFile(h_a2.value->get(), "0123456789abcdef", 16, &xfer, nullptr));
   EXPECT_EQ(xfer, DWORD{16});
+  std::string expected = initial;
+  expected.replace(0, 16, "0123456789abcdef");
+  EXPECT_TRUE(helpers::CheckFileContents(stream_a, expected));
 }
 
 // Spec: [MS-FSA] 2.1.5.8 Byte-Range Lock -- "f:a" and "f:a:$DATA" (and "f" and
@@ -1423,10 +1574,19 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
   REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
   REQUIRE_FS_CAPABILITY(FsCapability::kSparseFiles);
 
-  constexpr int64_t kChunk = 64 * 1024;       // 64 KiB NTFS compression unit
-  constexpr int64_t kTotalSize = 16 * kChunk; // 1 MiB
-  constexpr int64_t kHoleStart = 4 * kChunk;  // 256 KiB
-  constexpr int64_t kHoleEnd = 12 * kChunk;   // 768 KiB (512 KiB hole)
+  // Align chunks to at least a 16-cluster NTFS compression unit (64 KiB on
+  // 4 KiB clusters); skip extremely large cluster sizes to avoid huge writes.
+  if (Caps().bytes_per_cluster > 65536u) {
+    RecordSkipCategory("volume_policy");
+    GTEST_SKIP() << "Cluster size " << Caps().bytes_per_cluster
+                 << " exceeds 64 KiB.";
+  }
+  const int64_t chunk =
+      (std::max)(int64_t{64 * 1024},
+                 static_cast<int64_t>(Caps().bytes_per_cluster) * 16);
+  const int64_t total_size = 16 * chunk;
+  const int64_t hole_start = 4 * chunk;
+  const int64_t hole_end = 12 * chunk;
 
   const std::wstring base = TestPath(L"sparse_ads.dat");
   const std::wstring sparse_ads = base + L":sparse";
@@ -1445,46 +1605,57 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
   EXPECT_NE(info.value->dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE,
             DWORD{0});
 
-  // Allocate full 1 MiB in 64 KiB chunks.
-  const std::vector<uint8_t> fill_chunk(static_cast<size_t>(kChunk), 0x5A);
+  // Allocate all 16 chunks.
+  const std::vector<uint8_t> fill_chunk(static_cast<size_t>(chunk), 0x5A);
   for (int i = 0; i < 16; ++i) {
     ASSERT_WIN32_OK(core::WriteAllBytes(h.value->get(), fill_chunk.data(),
                                         fill_chunk.size()));
   }
 
-  // Punch a 512 KiB sparse hole aligned to 64 KiB boundaries.
-  auto zero_res = core::SetZeroData(h.value->get(), kHoleStart, kHoleEnd);
+  // Punch an 8-chunk sparse hole aligned to compression-unit boundaries.
+  auto zero_res = core::SetZeroData(h.value->get(), hole_start, hole_end);
   ASSERT_WIN32_OK(zero_res);
 
-  // Query allocated ranges across the full 1 MiB stream.
-  auto ranges = core::QueryAllocatedRanges(h.value->get(), 0, kTotalSize);
+  auto std_info = core::QueryStandardInfo(h.value->get());
+  ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
+  EXPECT_EQ(std_info.value->end_of_file.QuadPart, total_size);
+  EXPECT_LT(std_info.value->allocation_size.QuadPart, total_size);
+
+  // Query allocated ranges across the full stream.
+  auto ranges = core::QueryAllocatedRanges(h.value->get(), 0, total_size);
   ASSERT_WIN32_OK(ranges);
   ASSERT_GE(ranges.value->size(), size_t{2});
 
   int64_t total_allocated = 0;
+  int64_t prev_end = 0;
   bool covers_head = false;
   bool covers_tail = false;
   for (const auto &range : *ranges.value) {
     const int64_t start = range.FileOffset.QuadPart;
     const int64_t len = range.Length.QuadPart;
+    ASSERT_GE(start, int64_t{0});
+    ASSERT_GT(len, int64_t{0});
+    ASSERT_LE(len, total_size - start);
+    ASSERT_GE(start, prev_end);
     const int64_t end = start + len;
+    prev_end = end;
     total_allocated += len;
-    // No allocated range may overlap the zeroed [256 KiB, 768 KiB) hole.
-    EXPECT_TRUE(end <= kHoleStart || start >= kHoleEnd)
+    // No allocated range may overlap the zeroed [hole_start, hole_end) hole.
+    EXPECT_TRUE(end <= hole_start || start >= hole_end)
         << "Range [" << start << ", " << end << ") overlaps zeroed hole ["
-        << kHoleStart << ", " << kHoleEnd << ")";
-    if (start <= 0 && end >= kHoleStart) {
+        << hole_start << ", " << hole_end << ")";
+    if (start <= 0 && end >= hole_start) {
       covers_head = true;
     }
-    if (start <= kHoleEnd && end >= kTotalSize) {
+    if (start <= hole_end && end >= total_size) {
       covers_tail = true;
     }
   }
   EXPECT_TRUE(covers_head);
   EXPECT_TRUE(covers_tail);
-  EXPECT_LT(total_allocated, kTotalSize);
+  EXPECT_LT(total_allocated, total_size);
 
-  // Verify reads: head == 0x5A, hole == 0x00, tail == 0x5A.
+  // Verify all 16 chunks: head == 0x5A, hole == 0x00, tail == 0x5A.
   auto read_chunk_at =
       [&](int64_t offset, uint8_t expected_byte) -> ::testing::AssertionResult {
     if (!SeekBegin(h.value->get(), offset)) {
@@ -1493,7 +1664,7 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
              << "SetFilePointerEx(" << offset
              << ") failed: " << core::FormatWin32Error(seek_err);
     }
-    std::vector<uint8_t> buf(static_cast<size_t>(kChunk), 0xFF);
+    std::vector<uint8_t> buf(static_cast<size_t>(chunk), 0xFF);
     DWORD read = 0;
     if (::ReadFile(h.value->get(), buf.data(), static_cast<DWORD>(buf.size()),
                    &read, nullptr) == FALSE) {
@@ -1502,10 +1673,10 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
              << "ReadFile at offset " << offset
              << " failed: " << core::FormatWin32Error(read_err);
     }
-    if (read != static_cast<DWORD>(kChunk)) {
+    if (read != static_cast<DWORD>(chunk)) {
       return ::testing::AssertionFailure()
              << "Short read at offset " << offset << ": got " << read
-             << " bytes, expected " << kChunk;
+             << " bytes, expected " << chunk;
     }
     if (!helpers::AllBytesEqual(buf, expected_byte)) {
       return ::testing::AssertionFailure()
@@ -1515,10 +1686,10 @@ TEST_F(StreamsTest, SparseNamedStreamZeroDataAndAllocatedRanges) {
     }
     return ::testing::AssertionSuccess();
   };
-  EXPECT_TRUE(read_chunk_at(0, 0x5A));
-  EXPECT_TRUE(read_chunk_at(kHoleStart, 0x00));
-  EXPECT_TRUE(read_chunk_at(kHoleStart + 4 * kChunk, 0x00));
-  EXPECT_TRUE(read_chunk_at(kHoleEnd, 0x5A));
+  for (int64_t i = 0; i < 16; ++i) {
+    const uint8_t expected_byte = (i >= 4 && i < 12) ? 0x00u : 0x5Au;
+    EXPECT_TRUE(read_chunk_at(i * chunk, expected_byte));
+  }
 
   // Primary stream remains completely unaffected.
   EXPECT_TRUE(helpers::CheckFileContents(base, "primary-untouched"));

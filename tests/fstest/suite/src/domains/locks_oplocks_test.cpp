@@ -31,6 +31,9 @@ constexpr DWORD kOplockRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
 constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
                              OPLOCK_LEVEL_CACHE_WRITE |
                              OPLOCK_LEVEL_CACHE_HANDLE;
+// WDK <ntifs.h> IoStatus.Information values for legacy oplock completions.
+constexpr DWORD kFileOplockBrokenToLevel2 = 0x00000007u;
+constexpr DWORD kFileOplockBrokenToNone = 0x00000008u;
 
 core::Win32Result<core::UniqueHandle>
 OpenRw(const std::wstring &path, DWORD flags = FILE_ATTRIBUTE_NORMAL) {
@@ -378,7 +381,7 @@ struct OplockHarness {
     if (auto idle = CheckNoPendingRequest("RequestModern"); !idle) {
       return idle;
     }
-    out_buf = REQUEST_OPLOCK_OUTPUT_BUFFER{};
+    std::memset(&out_buf, 0xCC, sizeof(out_buf));
     ::ResetEvent(break_event.get());
     ov = MakeOffsetOverlapped(0, break_event.get());
     REQUEST_OPLOCK_INPUT_BUFFER in_buf =
@@ -572,28 +575,115 @@ struct OplockHarness {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult SendModernAck(DWORD new_level) {
-    if (auto idle = CheckNoPendingAck("SendModernAck"); !idle) {
+  static ::testing::AssertionResult VerifyModernBreakBuffer(
+      const REQUEST_OPLOCK_OUTPUT_BUFFER &buf, DWORD bytes_ret,
+      DWORD expected_orig, DWORD expected_new, bool expect_ack_required) {
+    constexpr DWORD kExpectedBytes =
+        static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+    if (bytes_ret != kExpectedBytes) {
+      return ::testing::AssertionFailure()
+             << "Expected " << kExpectedBytes
+             << " bytes in REQUEST_OPLOCK_OUTPUT_BUFFER, got " << bytes_ret;
+    }
+    if (buf.StructureVersion != REQUEST_OPLOCK_CURRENT_VERSION) {
+      return ::testing::AssertionFailure()
+             << "Expected StructureVersion=" << REQUEST_OPLOCK_CURRENT_VERSION
+             << ", got " << buf.StructureVersion;
+    }
+    if (buf.StructureLength != kExpectedBytes) {
+      return ::testing::AssertionFailure()
+             << "Expected StructureLength=" << kExpectedBytes << ", got "
+             << buf.StructureLength;
+    }
+    if (buf.OriginalOplockLevel != expected_orig) {
+      return ::testing::AssertionFailure()
+             << "Expected OriginalOplockLevel=0x" << std::hex << expected_orig
+             << ", got 0x" << buf.OriginalOplockLevel;
+    }
+    if (buf.NewOplockLevel != expected_new) {
+      return ::testing::AssertionFailure()
+             << "Expected NewOplockLevel=0x" << std::hex << expected_new
+             << ", got 0x" << buf.NewOplockLevel;
+    }
+    const bool actual_ack =
+        (buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED) != 0u;
+    if (actual_ack != expect_ack_required) {
+      return ::testing::AssertionFailure()
+             << "Expected ACK_REQUIRED=" << (expect_ack_required ? 1 : 0)
+             << ", got Flags=0x" << std::hex << buf.Flags;
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult WaitModernBreak(DWORD timeout_ms,
+                                             DWORD expected_orig,
+                                             DWORD expected_new,
+                                             bool expect_ack_required) {
+    DWORD bytes_ret = 0;
+    if (auto res = WaitBreak(timeout_ms, &bytes_ret); !res) {
+      return res;
+    }
+    return VerifyModernBreakBuffer(out_buf, bytes_ret, expected_orig,
+                                   expected_new, expect_ack_required);
+  }
+
+  ::testing::AssertionResult WaitModernPendingAckBreak(
+      DWORD timeout_ms, DWORD expected_orig, DWORD expected_new,
+      bool expect_ack_required) {
+    DWORD bytes_ret = 0;
+    if (auto res = WaitPendingAckBreak(timeout_ms, &bytes_ret); !res) {
+      return res;
+    }
+    return VerifyModernBreakBuffer(ack_out_buf, bytes_ret, expected_orig,
+                                   expected_new, expect_ack_required);
+  }
+
+  ::testing::AssertionResult SendModernPendingAck(DWORD new_level) {
+    if (new_level == 0u) {
+      return ::testing::AssertionFailure()
+             << "SendModernPendingAck requires non-zero new_level";
+    }
+    if (auto idle = CheckNoPendingAck("SendModernPendingAck"); !idle) {
       return idle;
     }
-    ack_out_buf = REQUEST_OPLOCK_OUTPUT_BUFFER{};
+    std::memset(&ack_out_buf, 0xCC, sizeof(ack_out_buf));
     ::ResetEvent(ack_event.get());
     ack_ov = MakeOffsetOverlapped(0, ack_event.get());
     REQUEST_OPLOCK_INPUT_BUFFER ack_in =
         MakeOplockRequest(new_level, REQUEST_OPLOCK_INPUT_FLAG_ACK);
-    DWORD ack_bytes = 0;
+    auto res = StartPendingFsctl(handle.get(), nt::kFsctlRequestOplock, &ack_in,
+                                 sizeof(ack_in), &ack_out_buf,
+                                 sizeof(ack_out_buf), &ack_ov);
+    if (!res) {
+      return res;
+    }
+    ack_guard.Arm(handle.get(), &ack_ov);
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult SendModernImmediateAck(
+      DWORD new_level, DWORD timeout_ms, DWORD *bytes_out = nullptr) {
+    if (auto idle = CheckNoPendingAck("SendModernImmediateAck"); !idle) {
+      return idle;
+    }
+    std::memset(&ack_out_buf, 0xCC, sizeof(ack_out_buf));
+    ::ResetEvent(ack_event.get());
+    ack_ov = MakeOffsetOverlapped(0, ack_event.get());
+    REQUEST_OPLOCK_INPUT_BUFFER ack_in =
+        MakeOplockRequest(new_level, REQUEST_OPLOCK_INPUT_FLAG_ACK);
     ::SetLastError(ERROR_SUCCESS);
     const BOOL ok = ::DeviceIoControl(handle.get(), nt::kFsctlRequestOplock,
                                       &ack_in, sizeof(ack_in), &ack_out_buf,
-                                      sizeof(ack_out_buf), &ack_bytes, &ack_ov);
-    const DWORD err = (ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
-    if (ok == FALSE) {
-      if (err != static_cast<DWORD>(ERROR_IO_PENDING)) {
-        return ::testing::AssertionFailure()
-               << "FSCTL_REQUEST_OPLOCK(ACK) failed: "
-               << core::FormatWin32Error(err);
-      }
-      ack_guard.Arm(handle.get(), &ack_ov);
+                                      sizeof(ack_out_buf), nullptr, &ack_ov);
+    auto io_res = helpers::CompleteOverlappedIo(
+        handle.get(), &ack_ov, ack_event.get(), ok, timeout_ms);
+    if (!io_res) {
+      return ::testing::AssertionFailure()
+             << "Immediate FSCTL_REQUEST_OPLOCK(ACK) failed: "
+             << core::FormatWin32Error(io_res.error);
+    }
+    if (bytes_out != nullptr) {
+      *bytes_out = *io_res.value;
     }
     return ::testing::AssertionSuccess();
   }
@@ -613,7 +703,8 @@ struct OplockHarness {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult WaitPendingAckBreak(DWORD timeout_ms) {
+  ::testing::AssertionResult WaitPendingAckBreak(DWORD timeout_ms,
+                                                 DWORD *bytes_out = nullptr) {
     const DWORD wait_rc = ::WaitForSingleObject(ack_event.get(), timeout_ms);
     if (wait_rc != kWaitObject0) {
       return ::testing::AssertionFailure()
@@ -630,11 +721,14 @@ struct OplockHarness {
              << core::FormatWin32Error(err);
     }
     ack_guard.Disarm();
+    if (bytes_out != nullptr) {
+      *bytes_out = bytes_ret;
+    }
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult SendLegacyImmediateAck(DWORD ioctl_code,
-                                                    DWORD timeout_ms) {
+  ::testing::AssertionResult SendLegacyImmediateAck(
+      DWORD ioctl_code, DWORD timeout_ms, DWORD *bytes_out = nullptr) {
     if (auto idle = CheckNoPendingAck("SendLegacyImmediateAck"); !idle) {
       return idle;
     }
@@ -649,6 +743,9 @@ struct OplockHarness {
       return ::testing::AssertionFailure()
              << "Immediate ack FSCTL 0x" << std::hex << ioctl_code
              << " failed: " << core::FormatWin32Error(io_res.error);
+    }
+    if (bytes_out != nullptr) {
+      *bytes_out = *io_res.value;
     }
     return ::testing::AssertionSuccess();
   }
@@ -710,18 +807,15 @@ void VerifyRhBreakOnSetInfo(const std::wstring &path, DWORD timeout_ms,
                                                   /*delete_file=*/true));
   }
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_HANDLE, 0u);
-  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-            0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh,
+                                      OPLOCK_LEVEL_CACHE_READ,
+                                      /*expect_ack_required=*/true));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   // Acknowledge without closing H1: with FILE_SHARE_DELETE granted, SetInfo
   // must complete cleanly once H1 drops handle caching.
-  ASSERT_TRUE(harness.SendModernAck(harness.out_buf.NewOplockLevel));
+  ASSERT_TRUE(harness.SendModernPendingAck(OPLOCK_LEVEL_CACHE_READ));
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
   EXPECT_NT_STATUS(
       harness.worker_ctx->nt_status.load(std::memory_order_acquire),
@@ -1517,7 +1611,8 @@ TEST_F(LocksOplocksTest, CancelIoExAbortsPendingBlockingLock) {
 }
 
 // Spec: [MS-FSA] 2.1.5.18 / 2.1.5.19 -- FSCTL_REQUEST_OPLOCK (RH) breaks to
-// None on a conflicting write open and unblocks the opener on handle close.
+// None with ACK_REQUIRED on a non-share-conflicting write open (CREATE_ALWAYS)
+// without blocking the opener.
 TEST_F(LocksOplocksTest, OplockRequestReadAndBreakOnConflictingWriteOpen) {
   REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
@@ -1533,16 +1628,11 @@ TEST_F(LocksOplocksTest, OplockRequestReadAndBreakOnConflictingWriteOpen) {
   // Conflicting write open (CREATE_ALWAYS / FILE_OVERWRITE_IF breaks RH -> 0).
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, CREATE_ALWAYS));
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
-  // Breaking handle caching requires an acknowledgment ([MS-FSA] 2.1.4.12):
-  // the overwriting opener stays blocked until H1 acknowledges or closes.
-  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-            0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh, 0u,
+                                      /*expect_ack_required=*/true));
+  // ACK_REQUIRED is set, while the non-share-conflicting CREATE_ALWAYS opener
+  // completes without blocking because RH holds no WRITE cache and has no
+  // sharing conflict ([MS-FSA] 2.1.4.12).
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -1770,33 +1860,35 @@ TEST_F(LocksOplocksTest, OplockRwhDowngradeToReadOnConflictingReadOpen) {
 
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ, OPEN_EXISTING));
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRwh);
-  // On NTFS, RWH with no sharing conflict breaks to RH (R|H), stripping WRITE
-  // and retaining READ caching.
-  EXPECT_NE(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_READ, 0u);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_WRITE, 0u);
-  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-            0u);
+  // On NTFS, RWH with no sharing conflict breaks strictly to RH (R|H),
+  // stripping WRITE while retaining READ and HANDLE caching.
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRwh, kOplockRh,
+                                      /*expect_ack_required=*/true));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
-  // Acknowledge the break while keeping H1 open; this must unblock H2.
-  ASSERT_TRUE(harness.SendModernAck(harness.out_buf.NewOplockLevel));
+  // Acknowledge the downgrade while keeping H1 open; the ACK stays pending for
+  // the retained RH oplock and unblocks H2.
+  ASSERT_TRUE(harness.SendModernPendingAck(kOplockRh));
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
+
+  // Confirm the downgraded RH oplock remains armed by breaking it to None on a
+  // truncating write open.
+  ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, CREATE_ALWAYS));
+  ASSERT_TRUE(harness.WaitModernPendingAckBreak(timeout_ms, kOplockRh, 0u,
+                                                /*expect_ack_required=*/true));
+  // Non-share-conflicting CREATE_ALWAYS breaks RH -> 0 without blocking H2.
   harness.CloseHandle();
+  ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
 }
 
-// Spec: [MS-FSA] 2.1.5.1.2 -- NtCreateFile with FILE_COMPLETE_IF_OPLOCKED
-// returns STATUS_OPLOCK_BREAK_IN_PROGRESS immediately without waiting for ACK.
-TEST_F(LocksOplocksTest, OplockCompleteIfOplockedFlag) {
-  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+namespace {
 
-  const std::wstring path = TestPath(L"oplock_cio.dat");
-  ASSERT_WIN32_OK(core::WriteFileContents(path, "complete_if_oplocked_data"));
-  const std::wstring nt_path = TestNtPath(L"oplock_cio.dat");
-  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+void RunCompleteIfOplocked(const std::wstring &path,
+                           const std::wstring &nt_path, DWORD timeout_ms,
+                           NTSTATUS *status_out) {
+  ASSERT_NE(status_out, nullptr);
+  *status_out = STATUS_UNSUCCESSFUL;
 
   OplockHarness harness;
   ASSERT_TRUE(harness.Init());
@@ -1811,23 +1903,78 @@ TEST_F(LocksOplocksTest, OplockCompleteIfOplockedFlag) {
       nt::kFileNonDirectoryFile | nt::kFileCompleteIfOplocked, timeout_ms,
       &cio_status, &cio_valid));
 
-  EXPECT_NT_STATUS(cio_status, nt::kStatusOplockBreakInProgress);
+  *status_out = cio_status;
   EXPECT_TRUE(cio_valid);
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRwh);
-  // A non-conflicting read open strips WRITE caching, keeps READ caching, and
+  // A non-conflicting read open strips WRITE caching, keeps R|H caching, and
   // requires H1 to acknowledge the break (the FILE_COMPLETE_IF_OPLOCKED opener
   // merely does not wait for that acknowledgment).
-  EXPECT_NE(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_READ, 0u);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_WRITE, 0u);
-  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-            0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRwh, kOplockRh,
+                                      /*expect_ack_required=*/true));
 
   harness.CloseHandle();
+}
+
+void RunOpbatchAckClosePending(const std::wstring &path, DWORD timeout_ms,
+                               DWORD opener_access, DWORD opener_share) {
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ | GENERIC_WRITE));
+  ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestBatchOplock));
+
+  ASSERT_TRUE(harness.StartOpenWorker(path, opener_access, OPEN_EXISTING,
+                                      opener_share));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  EXPECT_EQ(break_info, kFileOplockBrokenToLevel2);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
+
+  DWORD ack_info = 0xFFFFFFFFu;
+  ASSERT_TRUE(harness.SendLegacyImmediateAck(nt::kFsctlOpbatchAckClosePending,
+                                             timeout_ms, &ack_info));
+  EXPECT_EQ(ack_info, 0u);
+
+  // Opener is already inside CreateFileW (proven by the break received above)
+  // and must stay blocked until H1 actually closes.
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
+
+  // Closing H1 releases the close-pending wait and lets H2 succeed cleanly.
+  harness.CloseHandle();
+  ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
+}
+
+}  // namespace
+
+// Spec: [MS-FSA] 2.1.5.1.2 -- NtCreateFile with FILE_COMPLETE_IF_OPLOCKED
+// returns STATUS_OPLOCK_BREAK_IN_PROGRESS immediately without waiting for ACK.
+TEST_F(LocksOplocksTest, OplockCompleteIfOplockedFlag) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_cio.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "complete_if_oplocked_data"));
+  NTSTATUS cio_status = STATUS_UNSUCCESSFUL;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCompleteIfOplocked(path, TestNtPath(L"oplock_cio.dat"),
+                            Config().timing.async_timeout_ms, &cio_status));
+  EXPECT_NT_STATUS(cio_status, nt::kStatusOplockBreakInProgress);
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 -- NtCreateFile with FILE_COMPLETE_IF_OPLOCKED
+// returns a valid handle without blocking on H1's ACK and still initiates the
+// RWH -> RH oplock break (tracked separately from the exact
+// STATUS_OPLOCK_BREAK_IN_PROGRESS return code in OplockCompleteIfOplockedFlag).
+TEST_F(LocksOplocksTest, OplockCompleteIfOplockedDoesNotBlockAndBreaksOplock) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_cio_noblock.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "complete_if_oplocked_data"));
+  NTSTATUS cio_status = STATUS_UNSUCCESSFUL;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCompleteIfOplocked(path, TestNtPath(L"oplock_cio_noblock.dat"),
+                            Config().timing.async_timeout_ms, &cio_status));
+  EXPECT_NT_SUCCESS(cio_status);
 }
 
 // Spec: [MS-FSA] 2.1.5.18 / 2.1.5.19 -- a directory RH oplock breaks to None
@@ -1849,12 +1996,10 @@ TEST_F(LocksOplocksTest, DirectoryOplockBreaksOnChildCreate) {
 
   ASSERT_TRUE(harness.StartOpenWorker(child_path, GENERIC_WRITE, CREATE_NEW));
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh, 0u,
+                                      /*expect_ack_required=*/true));
+  // Non-share-conflicting child creation breaks directory RH -> 0 with
+  // ACK_REQUIRED set, without blocking the opener.
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -1923,12 +2068,9 @@ TEST_F(LocksOplocksTest, OpenRequiringOplockAtomicGrant) {
   // H1 cleanly.
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, CREATE_ALWAYS));
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh, 0u,
+                                      /*expect_ack_required=*/true));
+  // Non-share-conflicting CREATE_ALWAYS breaks RH -> 0 without blocking H2.
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -1986,16 +2128,22 @@ TEST_F(LocksOplocksTest, OplockBreakAckNo2TransitionsToNone) {
   ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestOplockLevel1));
 
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ, OPEN_EXISTING));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  EXPECT_EQ(break_info, kFileOplockBrokenToLevel2);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   // FSCTL_OPLOCK_BREAK_ACK_NO_2 transitions directly to None and completes
-  // immediately without pending a Level 2 oplock.
-  ASSERT_TRUE(
-      harness.SendLegacyImmediateAck(nt::kFsctlOplockBreakAckNo2, timeout_ms));
+  // immediately with STATUS_SUCCESS and 0 bytes returned (IoStatus.Information)
+  // without pending a Level 2 oplock.
+  DWORD ack_info = 0xFFFFFFFFu;
+  ASSERT_TRUE(harness.SendLegacyImmediateAck(nt::kFsctlOplockBreakAckNo2,
+                                             timeout_ms, &ack_info));
+  EXPECT_EQ(ack_info, 0u);
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
 
-  // Verify H1 holds no oplock (not Level 2): a concurrent write on H3 succeeds
-  // cleanly while H1 remains open.
+  // Verify the file remains writable through a peer handle while H1 stays open.
   {
     auto h3 = OpenRw(path);
     ASSERT_WIN32_OK(h3);
@@ -2019,29 +2167,23 @@ TEST_F(LocksOplocksTest, OplockOpbatchAckClosePendingReleasesOpener) {
 
   const std::wstring path = TestPath(L"oplock_batch_close_pending.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "batch_close_pending_payload"));
-  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunOpbatchAckClosePending(
+      path, Config().timing.async_timeout_ms, DELETE | GENERIC_WRITE,
+      /*opener_share=*/0));
+}
 
-  OplockHarness harness;
-  ASSERT_TRUE(harness.Init());
-  ASSERT_TRUE(harness.Open(path, GENERIC_READ | GENERIC_WRITE));
-  ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestBatchOplock));
+// Spec: [MS-FSA] 2.1.5.18 / 2.1.5.19 -- acknowledging a Batch oplock break with
+// FSCTL_OPBATCH_ACK_CLOSE_PENDING holds a share-compatible conflicting opener
+// until H1 closes (exercising FSCTL_OPBATCH_ACK_CLOSE_PENDING independently of
+// the ShareMode=0 break-ordering check in
+// OplockOpbatchAckClosePendingReleasesOpener).
+TEST_F(LocksOplocksTest, OplockOpbatchAckClosePendingWithSharedOpen) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
-  ASSERT_TRUE(harness.StartOpenWorker(path, DELETE | GENERIC_WRITE,
-                                      OPEN_EXISTING, /*share=*/0));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-
-  ASSERT_TRUE(harness.SendLegacyImmediateAck(nt::kFsctlOpbatchAckClosePending,
-                                             timeout_ms));
-
-  // Opener is already inside CreateFileW (proven by the break received above)
-  // and must stay blocked until H1 actually closes.
-  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
-            kWaitTimeout);
-
-  // Closing H1 releases the close-pending wait and lets H2 succeed without
-  // hitting ERROR_SHARING_VIOLATION.
-  harness.CloseHandle();
-  ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
+  const std::wstring path = TestPath(L"oplock_batch_close_pending_shared.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "batch_close_pending_payload"));
+  ASSERT_NO_FATAL_FAILURE(RunOpbatchAckClosePending(
+      path, Config().timing.async_timeout_ms, GENERIC_WRITE, core::kShareAll));
 }
 
 // Spec: [MS-FSA] 2.1.5.18 / [MS-FSCC] 2.3 -- requesting an exclusive Level 1 or
@@ -2092,7 +2234,11 @@ TEST_F(LocksOplocksTest, Level1DowngradeToLevel2BrokenByWrite) {
 
   // Read open breaks Level 1 -> Level 2.
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ, OPEN_EXISTING));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  EXPECT_EQ(break_info, kFileOplockBrokenToLevel2);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   // Acknowledging with FSCTL_OPLOCK_BREAK_ACKNOWLEDGE returns ERROR_IO_PENDING
   // representing the newly granted Level 2 oplock and unblocks the reader.
@@ -2107,7 +2253,9 @@ TEST_F(LocksOplocksTest, Level1DowngradeToLevel2BrokenByWrite) {
   auto wr = WriteAt(h3.value->get(), 0, "BREAK_LEVEL2!");
   ASSERT_WIN32_OK(wr);
 
-  ASSERT_TRUE(harness.WaitPendingAckBreak(timeout_ms));
+  DWORD l2_break_info = 0;
+  ASSERT_TRUE(harness.WaitPendingAckBreak(timeout_ms, &l2_break_info));
+  EXPECT_EQ(l2_break_info, kFileOplockBrokenToNone);
   h3.value->reset();
   harness.CloseHandle();
 }
@@ -2141,10 +2289,17 @@ TEST_F(LocksOplocksTest, FilterOplockGrantedAndBrokenByWriteOpen) {
   ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestFilterOplock));
 
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, OPEN_EXISTING));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  // A filter oplock cannot downgrade to Level 2; it breaks directly to None.
+  EXPECT_EQ(break_info, kFileOplockBrokenToNone);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
-  ASSERT_TRUE(
-      harness.SendLegacyImmediateAck(nt::kFsctlOplockBreakAckNo2, timeout_ms));
+  DWORD ack_info = 0xFFFFFFFFu;
+  ASSERT_TRUE(harness.SendLegacyImmediateAck(nt::kFsctlOplockBreakAckNo2,
+                                             timeout_ms, &ack_info));
+  EXPECT_EQ(ack_info, 0u);
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
   harness.CloseHandle();
 }
@@ -2226,7 +2381,12 @@ TEST_F(LocksOplocksTest, FilterOplockBrokenByShareConflictOpen) {
 
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, OPEN_EXISTING,
                                       /*share=*/0));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  // A filter oplock cannot downgrade to Level 2; it breaks directly to None.
+  EXPECT_EQ(break_info, kFileOplockBrokenToNone);
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -2250,10 +2410,8 @@ TEST_F(LocksOplocksTest, OplockReadBrokenByPeerWrite) {
   ASSERT_WIN32_OK(h2);
   ASSERT_WIN32_OK(WriteAt(h2.value->get(), 0, "PEER_WRITE"));
 
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel,
-            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                      /*expect_ack_required=*/false));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.5 / 2.1.4.12 -- a peer SetEndOfFile breaks a shared
@@ -2275,10 +2433,8 @@ TEST_F(LocksOplocksTest, OplockReadBrokenByPeerSetEndOfFile) {
   ASSERT_WIN32_TRUE(SeekBegin(h2.value->get(), 4));
   ASSERT_WIN32_TRUE(::SetEndOfFile(h2.value->get()));
 
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel,
-            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                      /*expect_ack_required=*/false));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.11 / 2.1.4.12 -- MoveFileExW breaks an RH oplock's
@@ -2300,9 +2456,11 @@ TEST_F(LocksOplocksTest, OplockRhBrokenByMoveFileEx) {
 
   ASSERT_TRUE(harness.StartPathActionWorker(OplockWorkerContext::Action::kMove,
                                             src, &dst));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_HANDLE, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh,
+                                      OPLOCK_LEVEL_CACHE_READ,
+                                      /*expect_ack_required=*/true));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -2328,9 +2486,11 @@ TEST_F(LocksOplocksTest, OplockRhBrokenByDeleteFile) {
 
   ASSERT_TRUE(harness.StartPathActionWorker(
       OplockWorkerContext::Action::kDelete, path));
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel & OPLOCK_LEVEL_CACHE_HANDLE, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRh,
+                                      OPLOCK_LEVEL_CACHE_READ,
+                                      /*expect_ack_required=*/true));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   harness.CloseHandle();
   ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
@@ -2395,10 +2555,8 @@ TEST_F(LocksOplocksTest, ByteRangeLockAbove4KiBBreaksReadOplock) {
       LockRange(h2.value->get(), 4096, 4096,
                 LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
 
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel,
-            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                      /*expect_ack_required=*/false));
 
   ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 4096, 4096));
 }
@@ -2498,10 +2656,8 @@ TEST_F(LocksOplocksTest, ByteRangeLockBreaksReadOplock) {
       LockRange(h2.value->get(), 0, 4096,
                 LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
 
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel,
-            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, 0u);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                      /*expect_ack_required=*/false));
 
   ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 0, 4096));
 }
@@ -2532,7 +2688,9 @@ TEST_F(LocksOplocksTest, ByteRangeLockBreaksLevel2Oplock) {
                 LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
 
   // The pending Level 2 request completes: the oplock is broken to None.
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+  DWORD break_info = 0;
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &break_info));
+  EXPECT_EQ(break_info, kFileOplockBrokenToNone);
 
   ASSERT_WIN32_TRUE(UnlockRange(h2.value->get(), 0, 4096));
 }
@@ -2804,15 +2962,10 @@ TEST_F(LocksOplocksTest, CancelSynchronousIoAbortsRwhBreakWaitCreate) {
   ASSERT_TRUE(harness.RequestModern(kOplockRwh));
   ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_READ | GENERIC_WRITE));
 
-  DWORD bytes_ret = 0;
-  ASSERT_TRUE(harness.WaitBreak(timeout_ms, &bytes_ret));
-  EXPECT_EQ(bytes_ret,
-            static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(harness.out_buf.OriginalOplockLevel, kOplockRwh);
-  EXPECT_EQ(harness.out_buf.NewOplockLevel, kOplockRh);
-  EXPECT_NE(harness.out_buf.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
-            0u);
-  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 0), kWaitTimeout);
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, kOplockRwh, kOplockRh,
+                                      /*expect_ack_required=*/true));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 100),
+            kWaitTimeout);
 
   ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
                                       harness.WorkerDoneEvent(), timeout_ms));
@@ -2822,7 +2975,9 @@ TEST_F(LocksOplocksTest, CancelSynchronousIoAbortsRwhBreakWaitCreate) {
   EXPECT_EQ(harness.worker_ctx->err.load(std::memory_order_acquire),
             static_cast<DWORD>(ERROR_OPERATION_ABORTED));
 
-  ASSERT_TRUE(harness.SendModernAck(0));
+  DWORD ack_bytes = 0xFFFFFFFFu;
+  ASSERT_TRUE(harness.SendModernImmediateAck(0, timeout_ms, &ack_bytes));
+  EXPECT_EQ(ack_bytes, DWORD{0});
 
   // Verify the holder's overlapped handle stays usable after cancellation.
   ::SetLastError(ERROR_SUCCESS);
@@ -2923,8 +3078,8 @@ TEST_F(LocksOplocksTest,
 // Spec: [MS-FSA] 2.1.5.18 (FSCTL_REQUEST_OPLOCK); [MS-FSA] 2.1.5.11 (directory
 // change notifications). Page-fault reads and FlushViewOfFile paging writes on
 // the oplock-holding open complete cleanly without deadlocking or breaking the
-// holder's R, RH, or RW oplock while ReadDirectoryChangesW monitors the parent
-// directory.
+// holder's R, RH, RW, or RWH oplock while a live pending ReadDirectoryChangesW
+// IRP monitors the parent directory.
 TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
   REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
   REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
@@ -2937,43 +3092,20 @@ TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
     DWORD level;
     char fill;
   };
-  const std::array<LevelCase, 3> cases = {{
+  const std::array<LevelCase, 4> cases = {{
       {"R", OPLOCK_LEVEL_CACHE_READ, 'R'},
       {"RH", kOplockRh, 'H'},
       {"RW", kOplockRw, 'W'},
+      {"RWH", kOplockRwh, 'X'},
   }};
 
   const std::wstring watch_dir = TestPath(L"oplock_paging_watch");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
-  auto dir_handle = core::CreateWin32File(
-      watch_dir, FILE_LIST_DIRECTORY, core::kShareAll, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
-  ASSERT_WIN32_OK(dir_handle);
 
   core::UniqueHandle watch_event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   ASSERT_TRUE(watch_event.valid()) << core::FormatWin32Error(::GetLastError());
   std::vector<BYTE> notify_buf(4096, 0);
   OVERLAPPED watch_ov = MakeOffsetOverlapped(0, watch_event.get());
-  PendingIoGuard watch_guard;
-
-  auto arm_watch = [&]() -> ::testing::AssertionResult {
-    ::ResetEvent(watch_event.get());
-    watch_ov = MakeOffsetOverlapped(0, watch_event.get());
-    ::SetLastError(ERROR_SUCCESS);
-    const BOOL ok = ::ReadDirectoryChangesW(
-        dir_handle.value->get(), notify_buf.data(),
-        static_cast<DWORD>(notify_buf.size()), FALSE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
-            FILE_NOTIFY_CHANGE_LAST_WRITE,
-        nullptr, &watch_ov, nullptr);
-    if (ok == FALSE) {
-      return ::testing::AssertionFailure()
-             << "ReadDirectoryChangesW failed: "
-             << core::FormatWin32Error(::GetLastError());
-    }
-    watch_guard.Arm(dir_handle.value->get(), &watch_ov);
-    return ::testing::AssertionSuccess();
-  };
 
   for (const auto &tc : cases) {
     SCOPED_TRACE(tc.name);
@@ -2983,8 +3115,40 @@ TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
     const std::string initial(kFileSize, 'A');
     ASSERT_WIN32_OK(core::WriteFileContents(file_path, initial));
 
-    watch_guard.CancelAndDrain();
-    ASSERT_TRUE(arm_watch());
+    // Open a fresh watcher handle after WriteFileContents closes so prior
+    // queued notifications cannot complete ReadDirectoryChangesW immediately.
+    auto dir_handle = core::CreateWin32File(
+        watch_dir, FILE_LIST_DIRECTORY, core::kShareAll, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+    ASSERT_WIN32_OK(dir_handle);
+    // Declared after dir_handle so CancelAndDrain runs before CloseHandle.
+    PendingIoGuard watch_guard;
+    ASSERT_WIN32_TRUE(::ResetEvent(watch_event.get()));
+    watch_ov = MakeOffsetOverlapped(0, watch_event.get());
+    ::SetLastError(ERROR_SUCCESS);
+    ASSERT_WIN32_TRUE(::ReadDirectoryChangesW(
+        dir_handle.value->get(), notify_buf.data(),
+        static_cast<DWORD>(notify_buf.size()), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+            FILE_NOTIFY_CHANGE_LAST_WRITE,
+        nullptr, &watch_ov, nullptr));
+    watch_guard.Arm(dir_handle.value->get(), &watch_ov);
+
+    const DWORD pre_wait = ::WaitForSingleObject(watch_event.get(), 0);
+    if (pre_wait != kWaitTimeout) {
+      DWORD premature_bytes = 0;
+      ::SetLastError(ERROR_SUCCESS);
+      const BOOL got = ::GetOverlappedResult(dir_handle.value->get(), &watch_ov,
+                                             &premature_bytes, FALSE);
+      const DWORD err = (got != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+      if (pre_wait == kWaitObject0) {
+        watch_guard.Disarm();
+      }
+      FAIL() << "Watcher IRP did not remain pending before mapped I/O "
+                "(wait_rc="
+             << pre_wait << ", bytes=" << premature_bytes
+             << ", status=" << core::FormatWin32Error(err) << ")";
+    }
 
     OplockHarness harness;
     ASSERT_TRUE(harness.Init());
@@ -3001,12 +3165,14 @@ TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
     const bool initial_ok = helpers::AllBytesEqual(
         std::string_view(static_cast<const char *>(view.get()), kFileSize),
         'A');
+    BOOL flushed = FALSE;
+    DWORD flush_err = ERROR_SUCCESS;
     if (initial_ok) {
       std::memset(view.get(), tc.fill, kFileSize);
+      ::SetLastError(ERROR_SUCCESS);
+      flushed = ::FlushViewOfFile(view.get(), kFileSize);
+      flush_err = (flushed != FALSE) ? ERROR_SUCCESS : ::GetLastError();
     }
-    const BOOL flushed =
-        initial_ok ? ::FlushViewOfFile(view.get(), kFileSize) : FALSE;
-    const DWORD flush_err = ::GetLastError();
     EXPECT_NE(::UnmapViewOfFile(view.release()), FALSE);
     mapping.reset();
 
