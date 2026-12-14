@@ -263,7 +263,10 @@ bool ChildHelperProcess::Terminate(UINT exit_code, DWORD wait_timeout_ms) {
   if (!process_.valid()) {
     return true;
   }
-  ::TerminateProcess(process_.get(), exit_code);
+  ::SetLastError(ERROR_SUCCESS);
+  if (::TerminateProcess(process_.get(), exit_code) == FALSE) {
+    return false;
+  }
   return ::WaitForSingleObject(process_.get(), wait_timeout_ms) ==
          WAIT_OBJECT_0;
 }

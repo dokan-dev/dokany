@@ -11,6 +11,24 @@
           "os_min_build": 26100,
           "os_max_build": 26100
         },
+        "CancelSuite.CancelSynchronousCreateBlockedInOplockBreak": {
+          "reason": "Build 26100 (Windows Server 2025): the former combined oplock-cancel test hung the guest past the 300 s idle timeout when canceling an oplock-break-wait IRP_MJ_CREATE (#1496; both split cancellation subtests stay skip_crash pending individual build-26100 probing).",
+          "gap": "GAP-01",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
+        "CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess": {
+          "reason": "DokanDispatchCreate returns STATUS_PENDING from FsRtlOplockBreakH before IoUpdateShareAccess runs, and DokanCompleteCreate unconditionally calls IoRemoveShareAccess on async cancellation without checking whether share access was added, causing a subsequent exclusive open while a metadata handle pins the FCB to fail with STATUS_SHARING_VIOLATION.",
+          "gap": "GAP-34"
+        },
+        "CancelSuite.CancelSynchronousCreateRacesOplockBreakAck": {
+          "reason": "Build 26100 (Windows Server 2025): the former combined oplock-cancel test hung the guest past the 300 s idle timeout when canceling an oplock-break-wait IRP_MJ_CREATE (#1496; both split cancellation subtests stay skip_crash pending individual build-26100 probing).",
+          "gap": "GAP-01",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
         "CancelSuite.CancelSynchronousSetEndOfFileAtGate": {
           "reason": "Windows Server 2016-2025 (builds <= 26100): CancelSynchronousIo on a gated synchronous SetEndOfFile stalls until timeout (#1498).",
           "gap": "GAP-03",
@@ -19,13 +37,6 @@
         "CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose": {
           "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after cancellation without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461; on build 26100, #1497 can also delay completion until timeout).",
           "gap": "GAP-06"
-        },
-        "CancelSuite.PendingRetryIrpOplockCancelRaces": {
-          "reason": "Build 26100 (Windows Server 2025): canceling an oplock-break-wait IRP_MJ_CREATE hangs the guest past the 300 s idle timeout (#1496).",
-          "gap": "GAP-01",
-          "os_min_build": 26100,
-          "os_max_build": 26100,
-          "skip_crash": true
         },
         "CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose": {
           "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after timeout without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",

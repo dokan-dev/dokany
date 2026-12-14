@@ -280,12 +280,6 @@ struct GatedOpResult {
   std::atomic<DWORD> xfer{kBlockSize};
 };
 
-DWORD ClampGateSafetyTimeoutMs(DWORD timeout_ms) noexcept {
-  return static_cast<DWORD>(
-      std::min<uint64_t>(static_cast<uint64_t>(timeout_ms) * 3u,
-                         static_cast<uint64_t>(INFINITE - 1)));
-}
-
 void ExecuteGatedUnmountOp(FsOp op, const std::wstring &create_p,
                            const std::wstring &find_p,
                            const std::shared_ptr<fstest::core::UniqueHandle> &h,

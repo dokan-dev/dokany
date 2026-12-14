@@ -462,7 +462,8 @@ std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
 
 bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
                              NTSTATUS *status_out, ACCESS_MASK desired_access,
-                             ULONG create_options) {
+                             ULONG create_options, int64_t offset,
+                             uint32_t length) {
   OpHook hook;
   {
     ScopedSrwShared guard(&hook_lock_);
@@ -480,6 +481,8 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
   ctx.file_info = info;
   ctx.desired_access = desired_access;
   ctx.create_options = create_options;
+  ctx.offset = offset;
+  ctx.length = length;
   return hook(ctx, status_out);
 }
 
@@ -711,7 +714,8 @@ NTSTATUS ControllableFs::HandleRead(LPCWSTR file_name, LPVOID buffer,
   *read_length = 0;
 
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kRead, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kRead, file_name, info, &hook_status, /*desired_access=*/0,
+              /*create_options=*/0, offset, buffer_length)) {
     return hook_status;
   }
   if (offset < 0) {
@@ -751,7 +755,8 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
   *bytes_written = 0;
 
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kWrite, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kWrite, file_name, info, &hook_status, /*desired_access=*/0,
+              /*create_options=*/0, offset, bytes_to_write)) {
     return hook_status;
   }
 
