@@ -852,12 +852,13 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
 //
 // Returns -1 if no '\\' is found,
 LONG GetParentDirectoryEndingIndex(PUNICODE_STRING fileName) {
-  if (fileName->Length == 0) {
+  if (fileName == NULL || fileName->Buffer == NULL ||
+      fileName->Length < sizeof(WCHAR)) {
     return -1;
   }
   // If the path ends with L'\\' (in which case, this is a directory, that last
   // '\\' character can be ignored.)
-  USHORT lastIndex = fileName->Length / sizeof(WCHAR) - 1;
+  LONG lastIndex = (LONG)(fileName->Length / sizeof(WCHAR)) - 1;
   if (fileName->Buffer[lastIndex] == L'\\') {
     lastIndex--;
   }
