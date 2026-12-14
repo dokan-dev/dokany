@@ -240,12 +240,9 @@ std::wstring ScopedMount::VolumeDevicePath() const {
 bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
                           std::wstring_view mount_point, DWORD timeout_ms,
                           std::string *error_out) {
-  // DokanCreateFileSystem queues pull threads via QueueIoEvent and calls
-  // DokanMount() without waiting for the first FSCTL_EVENT_PROCESS_N_PULL to
-  // set Vcb->HasEventWait. Opens arriving during that window hit
-  // DokanDispatchCreate's pre-IOCTL_EVENT_WAIT dummy-handle branch (leaving
-  // FsContext2 == NULL), so subsequent operations fail DokanCheckCCB with
-  // ERROR_INVALID_PARAMETER.
+  // DokanCreateFileSystem now arms Vcb->HasEventWait synchronously via
+  // DOKAN_EVENT_INFO_NONBLOCKING before invoking Mounted; keep this probe as
+  // defense-in-depth to confirm a live create reaches the user-mode callback.
   auto observed = std::make_shared<std::atomic<bool>>(false);
   fs->SetHook(FsOp::kCreate, [observed](const OpContext &ctx, NTSTATUS *st) {
     if (ctx.normalized_path == L"\\__DISPATCH_READY__") {

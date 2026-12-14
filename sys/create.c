@@ -445,7 +445,7 @@ Return Value:
       }
     }
 
-    if (!RequestContext->Vcb->HasEventWait) {
+    if (!DokanHasEventWait(RequestContext->Vcb)) {
       // We want to always dispatch non-root opens so we don't have to
       // special-case anything here, but it needs a lot of testing.
       DOKAN_LOG_FINE_IRP(
@@ -891,6 +891,7 @@ Return Value:
                  securityDescriptorSize + alignedObjectNameSize +
                  alignedObjectTypeNameSize) -
                 (char *)&eventContext->Operation.Create);
+    eventContext->Operation.Create.FcbId = fcb->FcbId;
 
     if (newFileSecurityDescriptor != NULL) {
       // Copy security descriptor

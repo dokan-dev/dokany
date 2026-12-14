@@ -36,6 +36,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+- Breaking / Kernel & Library - Freeze the 3.0.0 architecture-invariant wire ABI
+  across `sys/public.h`, `sys/`, and `dokan/`: add `StructSize` and explicit
+  fields to `EVENT_START` (variable-length `MountPoint`, `UNCName`, and
+  validated self-relative `VolumeSecurityDescriptor`, plus `BaseVolumeGuid` and
+  `MinorVersion`/`RequestedFeatures`), `EVENT_DRIVER_INFO`,
+  `EVENT_MOUNT_POINT_INFO` (8-byte-aligned packed entries), `EVENT_INFORMATION`
+  (128-byte header with 64-byte `ULONG64 Reserved[8]`, `ULONG64`
+  `AccessToken.Handle`, `Flags`, and 64-byte-aligned user-mode allocations
+  crediting PR #1141), `VOLUME_METRICS`, and `CREATE_CONTEXT.FcbId`; widen
+  `DOKAN_EVENT_*` / `DOKAN_OPTION_*` / `MountOptions` to 64-bit with per-mount
+  lock/oplock debug flags (privileged callers only) and private
+  flag/feature/FSCTL ranges; remove the `minwindef.h` include and RS1 rename
+  union guard from `sys/public.h`; normalize mount points via
+  `DokanNormalizeMountPoint` and add `DOKAN_DIRECTORY_MOUNTING_BASE_GUID`;
+  validate reply frames and trailing slices via `sys/core/wire_validate.{h,c}`
+  without stopping batches on missing entries or `STATUS_BUFFER_OVERFLOW`;
+  reserve `SerialNumber == 0` and add `DOKAN_EVENT_INFO_NONBLOCKING` so
+  `DokanCreateFileSystem` synchronously arms `Vcb->HasEventWait` before invoking
+  `Mounted` (#1388, #1394, #1488, #661).
 - Breaking / Kernel & Library - Move `FSCTL_ACTIVATE_KEEPALIVE` (`0x80F`) and
   relocated `FSCTL_NOTIFY_PATH` (`0x813`, `0x0009204C`, moved from `0x810`) to
   `DokanDiskUserFsRequest` on direct access-0 disk control handles (and network

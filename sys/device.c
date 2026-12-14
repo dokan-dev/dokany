@@ -617,6 +617,8 @@ NTSTATUS DokanGetVolumeMetrics(__in PREQUEST_CONTEXT RequestContext) {
   }
   DokanVCBLockRO(RequestContext->Vcb);
   *outputBuffer = RequestContext->Vcb->VolumeMetrics;
+  outputBuffer->StructSize = sizeof(VOLUME_METRICS);
+  outputBuffer->Reserved = 0;
   outputBuffer->FsctlVolumeLabelCount = (ULONG64)InterlockedCompareExchange64(
       (LONG64 volatile *)&RequestContext->Vcb->VolumeMetrics
           .FsctlVolumeLabelCount,

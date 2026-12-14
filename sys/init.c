@@ -634,13 +634,83 @@ PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
 }
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
+static ULONG BoundedWideByteLength(__in PCWSTR Str, __in SIZE_T MaxChars) {
+  SIZE_T chars = 0;
+  if (!NT_SUCCESS(RtlStringCchLengthW(Str, MaxChars, &chars))) {
+    chars = MaxChars;
+  }
+  return (ULONG)(chars * sizeof(WCHAR));
+}
+
+static ULONG AppendMountPointSlice(__inout PULONG Cursor, __in ULONG Bytes) {
+  if (Bytes == 0) {
+    return 0;
+  }
+  ULONG offset = *Cursor;
+  *Cursor += Bytes + (ULONG)sizeof(WCHAR);
+  return offset;
+}
+
+static BOOLEAN AppendMountPointEntry(__in PIRP Irp,
+                                     __in const DOKAN_CONTROL *Control,
+                                     __inout PEVENT_MOUNT_POINT_INFO *PrevEntry,
+                                     __inout PULONG PrevStride) {
+  ULONG mpBytes = BoundedWideByteLength(Control->MountPoint,
+                                        RTL_NUMBER_OF(Control->MountPoint));
+  ULONG uncBytes =
+      BoundedWideByteLength(Control->UNCName, RTL_NUMBER_OF(Control->UNCName));
+  ULONG devBytes = BoundedWideByteLength(Control->DeviceName,
+                                         RTL_NUMBER_OF(Control->DeviceName));
+
+  ULONG cursor = sizeof(EVENT_MOUNT_POINT_INFO);
+  ULONG mpOffset = AppendMountPointSlice(&cursor, mpBytes);
+  ULONG uncOffset = AppendMountPointSlice(&cursor, uncBytes);
+  ULONG devOffset = AppendMountPointSlice(&cursor, devBytes);
+  ULONG stride = (cursor + 7u) & ~7u;
+
+  ULONG_PTR entryOffset = Irp->IoStatus.Information;
+  if (!ExtendOutputBufferBySize(Irp, stride,
+                                /*UpdateInformationOnFailure=*/FALSE)) {
+    return FALSE;
+  }
+
+  if (*PrevEntry != NULL) {
+    (*PrevEntry)->NextEntryOffset = *PrevStride;
+  }
+  PUCHAR entryBase = (PUCHAR)Irp->AssociatedIrp.SystemBuffer + entryOffset;
+  PEVENT_MOUNT_POINT_INFO entry = (PEVENT_MOUNT_POINT_INFO)entryBase;
+  entry->StructSize = sizeof(EVENT_MOUNT_POINT_INFO);
+  entry->NextEntryOffset = 0;
+  entry->Type = Control->Type;
+  entry->SessionId = Control->SessionId;
+  entry->MountOptions = Control->MountOptions;
+  entry->MountPointOffset = mpOffset;
+  entry->MountPointLength = mpBytes;
+  entry->UNCNameOffset = uncOffset;
+  entry->UNCNameLength = uncBytes;
+  entry->DeviceNameOffset = devOffset;
+  entry->DeviceNameLength = devBytes;
+  if (mpBytes > 0) {
+    RtlCopyMemory(entryBase + mpOffset, Control->MountPoint, mpBytes);
+  }
+  if (uncBytes > 0) {
+    RtlCopyMemory(entryBase + uncOffset, Control->UNCName, uncBytes);
+  }
+  if (devBytes > 0) {
+    RtlCopyMemory(entryBase + devOffset, Control->DeviceName, devBytes);
+  }
+  *PrevEntry = entry;
+  *PrevStride = stride;
+  return TRUE;
+}
+
 NTSTATUS
 DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_SUCCESS;
   PLIST_ENTRY listEntry;
   PMOUNT_ENTRY mountEntry;
-  PEVENT_MOUNT_POINT_INFO dokanMountPointInfo;
-  USHORT i = 0;
+  PEVENT_MOUNT_POINT_INFO prevEntry = NULL;
+  ULONG prevStride = 0;
 
   BOOLEAN isAdmin =
       SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_IMPERSONATE_PRIVILEGE),
@@ -651,9 +721,6 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(
       &RequestContext->DokanGlobal->MountPointListLock, TRUE);
-
-  dokanMountPointInfo =
-      (PEVENT_MOUNT_POINT_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
 
   for (listEntry = RequestContext->DokanGlobal->MountPointList.Flink;
        listEntry != &RequestContext->DokanGlobal->MountPointList;
@@ -671,28 +738,14 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
       continue;
     }
 
-    if (!ExtendOutputBufferBySize(RequestContext->Irp,
-                                  sizeof(EVENT_MOUNT_POINT_INFO),
-                                  /*UpdateInformationOnFailure=*/FALSE)) {
-      ExReleaseResourceLite(&mountEntry->Resource);
+    BOOLEAN appended =
+        AppendMountPointEntry(RequestContext->Irp, &mountEntry->MountControl,
+                              &prevEntry, &prevStride);
+    ExReleaseResourceLite(&mountEntry->Resource);
+    if (!appended) {
       status = STATUS_BUFFER_OVERFLOW;
       break;
     }
-
-    dokanMountPointInfo[i].Type = mountEntry->MountControl.Type;
-    dokanMountPointInfo[i].SessionId = mountEntry->MountControl.SessionId;
-    dokanMountPointInfo[i].MountOptions = mountEntry->MountControl.MountOptions;
-    RtlCopyMemory(&dokanMountPointInfo[i].MountPoint,
-                  &mountEntry->MountControl.MountPoint,
-                  sizeof(mountEntry->MountControl.MountPoint));
-    RtlCopyMemory(&dokanMountPointInfo[i].UNCName,
-                  &mountEntry->MountControl.UNCName,
-                  sizeof(mountEntry->MountControl.UNCName));
-    RtlCopyMemory(&dokanMountPointInfo[i].DeviceName,
-                  &mountEntry->MountControl.DeviceName,
-                  sizeof(mountEntry->MountControl.DeviceName));
-    ExReleaseResourceLite(&mountEntry->Resource);
-    ++i;
   }
 
   ExReleaseResourceLite(&RequestContext->DokanGlobal->MountPointListLock);
@@ -1016,6 +1069,13 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
           L"Could not allocate buffers while creating disk device.");
       __leave;
     }
+    if (!DokanNormalizeMountPoint(MountPoint, mountPointBuf,
+                                  MAXIMUM_FILENAME_LENGTH)) {
+      status =
+          DokanLogError(&logger, STATUS_INVALID_PARAMETER,
+                        L"Invalid mount point while creating disk device.");
+      __leave;
+    }
 
     // make DeviceName and SymboliLink
     if (isNetworkFileSystem) {
@@ -1134,21 +1194,8 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
 
     dcb->MountGlobally = MountGlobally;
     dcb->UseMountManager = UseMountManager;
-    if (wcscmp(MountPoint, L"") != 0) {
-      RtlStringCchCopyW(mountPointBuf, MAXIMUM_FILENAME_LENGTH,
-                        L"\\DosDevices\\");
-      if (wcslen(MountPoint) < 4) {
-        mountPointBuf[12] = towupper(MountPoint[0]);
-        mountPointBuf[13] = L':';
-        mountPointBuf[14] = L'\0';
-      } else {
-        RtlStringCchCatW(mountPointBuf, MAXIMUM_FILENAME_LENGTH, MountPoint);
-      }
-      if (isNetworkFileSystem) {
-        dcb->UseMountManager = FALSE;
-      }
-    } else {
-      RtlStringCchCopyW(mountPointBuf, MAXIMUM_FILENAME_LENGTH, L"");
+    if (mountPointBuf[0] != L'\0' && isNetworkFileSystem) {
+      dcb->UseMountManager = FALSE;
     }
 
     dcb->DiskDeviceName = DokanAllocateUnicodeString(diskDeviceNameBuf);

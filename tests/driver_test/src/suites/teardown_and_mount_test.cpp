@@ -754,14 +754,9 @@ TEST(TeardownAndMountSuite,
   RunParallelMountChurn(/*wait_dispatch_ready=*/true);
 }
 
-// Known dokan3.dll / dokan3.sys startup race tracked as GAP-04 (#1488) with
-// allow_xpass: true in baselines/dokan_driver.json: DokanCreateFileSystem
-// queues pull threads via QueueIoEvent and calls DokanMount() immediately
-// without waiting for the first FSCTL_EVENT_PROCESS_N_PULL to set
-// Vcb->HasEventWait. Opens arriving right after Mounted fires take
-// DokanDispatchCreate's pre-IOCTL_EVENT_WAIT dummy-handle branch (leaving
-// FsContext2 == NULL), so WriteFile fails DokanCheckCCB with
-// ERROR_INVALID_PARAMETER.
+// Verifies DokanCreateFileSystem synchronously arms Vcb->HasEventWait via a
+// DOKAN_EVENT_INFO_NONBLOCKING FSCTL_EVENT_PROCESS_N_PULL probe before invoking
+// Mounted so immediate opens enter normal event dispatch (#1488).
 TEST(TeardownAndMountSuite, MountCallbackGuaranteesDispatchReady) {
   RunParallelMountChurn(/*wait_dispatch_ready=*/false);
 }
@@ -1117,6 +1112,7 @@ void RunRawPullFiniteTimeoutPhase(const MountSlot &slot, DWORD timeout_ms,
   ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
 
   EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 100;
   std::vector<uint8_t> pull_out(EVENT_CONTEXT_MAX_SIZE, 0);
   bool observed_idle_timeout = false;

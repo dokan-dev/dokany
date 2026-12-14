@@ -28,6 +28,21 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 ULONG GetProvidedInputSize(_In_ PIRP Irp);
 PVOID GetInputBuffer(_In_ PIRP Irp);
 
+// Returns the input EVENT_INFORMATION header when the IRP provides at least the
+// fixed header (up to Buffer) and StructSize lies within
+// [FIELD_OFFSET(EVENT_INFORMATION, Buffer), inputSize]; otherwise returns NULL.
+static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
+  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  ULONG inputSize = GetProvidedInputSize(Irp);
+  PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)GetInputBuffer(Irp);
+  if (eventInfo == NULL || inputSize < minHeaderSize ||
+      eventInfo->StructSize < minHeaderSize ||
+      eventInfo->StructSize > inputSize) {
+    return NULL;
+  }
+  return eventInfo;
+}
+
 // The goal of these defines are to simplify IRP DeviceIOControl Buffer usage
 // and safety size check
 

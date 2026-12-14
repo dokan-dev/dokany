@@ -23,6 +23,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokan_vector.h"
 
 #include <assert.h>
+#include <malloc.h>
+#include <stdint.h>
 #include <threadpoolapiset.h>
 
 #define DOKAN_IO_BATCH_POOL_SIZE 1024
@@ -351,6 +353,18 @@ VOID PushIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
 }
 
 /////////////////// EVENT_INFORMATION ///////////////////
+PEVENT_INFORMATION AllocAlignedEventResult(size_t Size) {
+  if (Size == 0) {
+    return NULL;
+  }
+  PEVENT_INFORMATION eventResult =
+      (PEVENT_INFORMATION)_aligned_malloc(Size, 64);
+  if (eventResult != NULL) {
+    assert(((uintptr_t)&eventResult->Buffer[0] % 64) == 0);
+  }
+  return eventResult;
+}
+
 PEVENT_INFORMATION PopEventResult() {
   PEVENT_INFORMATION eventResult = NULL;
   EnterCriticalSection(&g_EventResultCriticalSection);
@@ -363,7 +377,7 @@ PEVENT_INFORMATION PopEventResult() {
   }
   LeaveCriticalSection(&g_EventResultCriticalSection);
   if (!eventResult) {
-    eventResult = (PEVENT_INFORMATION)malloc(DOKAN_EVENT_INFO_DEFAULT_SIZE);
+    eventResult = AllocAlignedEventResult(DOKAN_EVENT_INFO_DEFAULT_SIZE);
   }
   if (eventResult) {
     RtlZeroMemory(eventResult, DOKAN_EVENT_INFO_DEFAULT_SIZE);
@@ -373,7 +387,7 @@ PEVENT_INFORMATION PopEventResult() {
 
 VOID FreeEventResult(PEVENT_INFORMATION EventResult) {
   if (EventResult) {
-    free(EventResult);
+    _aligned_free(EventResult);
   }
 }
 
@@ -405,7 +419,7 @@ PEVENT_INFORMATION Pop16KEventResult() {
   }
   LeaveCriticalSection(&g_16KEventResultCriticalSection);
   if (!eventResult) {
-    eventResult = (PEVENT_INFORMATION)malloc(DOKAN_EVENT_INFO_16K_SIZE);
+    eventResult = AllocAlignedEventResult(DOKAN_EVENT_INFO_16K_SIZE);
   }
   if (eventResult) {
     RtlZeroMemory(eventResult, FIELD_OFFSET(EVENT_INFORMATION, Buffer));
@@ -442,7 +456,7 @@ PEVENT_INFORMATION Pop32KEventResult() {
   }
   LeaveCriticalSection(&g_32KEventResultCriticalSection);
   if (!eventResult) {
-    eventResult = (PEVENT_INFORMATION)malloc(DOKAN_EVENT_INFO_32K_SIZE);
+    eventResult = AllocAlignedEventResult(DOKAN_EVENT_INFO_32K_SIZE);
   }
   if (eventResult) {
     RtlZeroMemory(eventResult, FIELD_OFFSET(EVENT_INFORMATION, Buffer));
@@ -479,7 +493,7 @@ PEVENT_INFORMATION Pop64KEventResult() {
   }
   LeaveCriticalSection(&g_64KEventResultCriticalSection);
   if (!eventResult) {
-    eventResult = (PEVENT_INFORMATION)malloc(DOKAN_EVENT_INFO_64K_SIZE);
+    eventResult = AllocAlignedEventResult(DOKAN_EVENT_INFO_64K_SIZE);
   }
   if (eventResult) {
     RtlZeroMemory(eventResult, FIELD_OFFSET(EVENT_INFORMATION, Buffer));
@@ -516,7 +530,7 @@ PEVENT_INFORMATION Pop128KEventResult() {
   }
   LeaveCriticalSection(&g_128KEventResultCriticalSection);
   if (!eventResult) {
-    eventResult = (PEVENT_INFORMATION)malloc(DOKAN_EVENT_INFO_128K_SIZE);
+    eventResult = AllocAlignedEventResult(DOKAN_EVENT_INFO_128K_SIZE);
   }
   if (eventResult) {
     RtlZeroMemory(eventResult, FIELD_OFFSET(EVENT_INFORMATION, Buffer));

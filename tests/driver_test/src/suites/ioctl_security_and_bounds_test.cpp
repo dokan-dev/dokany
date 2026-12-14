@@ -51,6 +51,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <functional>
 #include <limits>
@@ -90,6 +91,7 @@ constexpr UCHAR kIrpMjWrite = 0x04;
 constexpr UCHAR kIrpMjQueryInformation = 0x05;
 constexpr UCHAR kIrpMjQueryVolumeInformation = 0x0A;
 constexpr UCHAR kIrpMjDirectoryControl = 0x0C;
+constexpr UCHAR kIrpMjCleanup = 0x12;
 constexpr UCHAR kIrpMjQuerySecurity = 0x14;
 constexpr ULONG kFileOpened = 1;
 constexpr DWORD kLargeWriteSize = 64u * 1024u;
@@ -347,6 +349,7 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
 
     // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
     EVENT_INFORMATION probe_in{};
+    probe_in.StructSize = sizeof(probe_in);
     probe_in.SerialNumber = 0xFFFFFFFFu;
     const FsctlOutcome write_out = SendFsctlBounded(
         disk, FSCTL_EVENT_WRITE, &probe_in,
@@ -363,9 +366,13 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
         SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &probe_in,
                          static_cast<ULONG>(sizeof(probe_in)), &token_out,
                          static_cast<ULONG>(sizeof(token_out)), timeout_ms);
-    if (tok_res.ok() && token_out.Operation.AccessToken.Handle != nullptr &&
-        token_out.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
-      ::CloseHandle(token_out.Operation.AccessToken.Handle);
+    const ULONG64 raw_token = token_out.Operation.AccessToken.Handle;
+    if (tok_res.ok() && raw_token != 0 && raw_token != ~ULONG64{0}) {
+      const HANDLE token_handle =
+          reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw_token));
+      if (token_handle != nullptr && token_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(token_handle);
+      }
     }
     AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res);
 
@@ -498,13 +505,6 @@ int RunRestrictedVolumeFsctlsHelper(const std::vector<std::wstring> &args) {
           mount_point[1] == L':') {
         mount_point.resize(1);
       }
-      constexpr size_t kMaxMountPointChars =
-          sizeof(EVENT_START::MountPoint) / sizeof(WCHAR);
-      if (mount_point.size() >= kMaxMountPointChars) {
-        std::fprintf(stderr,
-                     "[restricted-volume-fsctls] mount-point too long\n");
-        return 21;
-      }
       auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
       if (!global.ok()) {
         std::fprintf(stderr,
@@ -513,16 +513,15 @@ int RunRestrictedVolumeFsctlsHelper(const std::vector<std::wstring> &args) {
                      fstest::core::FormatWin32Error(global.error).c_str());
         return 21;
       }
-      auto start = std::make_unique<EVENT_START>();
-      start->UserVersion = DOKAN_DRIVER_VERSION;
-      start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-      start->Flags = DOKAN_EVENT_MOUNT_MANAGER;
-      std::memcpy(start->MountPoint, mount_point.c_str(),
-                  mount_point.size() * sizeof(WCHAR));
+      RawEventStartParams start_params;
+      start_params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+      start_params.mount_point = mount_point;
+      const std::vector<uint8_t> start_buf = PackEventStart(start_params);
       EVENT_DRIVER_INFO info{};
       const FsctlOutcome start_out = SendFsctlBounded(
-          global.value->get(), FSCTL_EVENT_START, start.get(),
-          sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+          global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+          static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+          timeout_ms);
       bool release_ok = true;
       info.DeviceName[(sizeof(info.DeviceName) / sizeof(WCHAR)) - 1] = L'\0';
       if (info.DeviceName[0] != L'\0') {
@@ -980,6 +979,7 @@ void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
     reply = EVENT_INFORMATION{};
+    reply.StructSize = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = 1;
     if (ev->MajorFunction == want_mj) {
@@ -1077,7 +1077,7 @@ void RunMalformedReplyClient(const std::shared_ptr<MalformedReplyState> &st) {
 
 void RunMalformedReplyCase(const char *label, MalformedReplyTarget target_kind,
                            ULONG bad_buffer_length, NTSTATUS reply_status,
-                           DWORD timeout_ms, ULONG event_flags = 0,
+                           DWORD timeout_ms, ULONG64 event_flags = 0,
                            size_t extra_trailing_bytes = 0) {
   SCOPED_TRACE(label);
   MountSlot slot;
@@ -1281,7 +1281,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   struct Case {
     const char *name;
     MountKind kind;
-    ULONG extra_options;
+    ULONG64 extra_options;
   };
   const std::array<Case, 2> cases = {{
       {"fixed_drive", MountKind::kDriveLetter, 0u},
@@ -1787,7 +1787,9 @@ TEST(IoctlSecurityAndBoundsSuite,
     ULONG in_len;
     ULONG out_len;
   };
-  const std::array<GlobalCase, 12> global_cases = {{
+  // FSCTL_EVENT_START accepts output buffers >= sizeof(EVENT_DRIVER_INFO) for
+  // forward-compatible struct growth, so only undersized outputs fail on size.
+  const std::array<GlobalCase, 11> global_cases = {{
       {"EVENT_START_0", FSCTL_EVENT_START, 0, 0},
       {"EVENT_START_short", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START) - 1),
@@ -1795,9 +1797,6 @@ TEST(IoctlSecurityAndBoundsSuite,
       {"EVENT_START_short_out", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START)),
        static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) - 1)},
-      {"EVENT_START_long_out", FSCTL_EVENT_START,
-       static_cast<ULONG>(sizeof(EVENT_START)),
-       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) + 1)},
       {"EVENT_RELEASE_0", FSCTL_EVENT_RELEASE, 0, 0},
       {"EVENT_RELEASE_short", FSCTL_EVENT_RELEASE,
        static_cast<ULONG>(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) - 1), 0},
@@ -1849,12 +1848,14 @@ TEST(IoctlSecurityAndBoundsSuite,
 
     for (const ULONG len :
          {ULONG{1}, ULONG{8},
+          static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer) - 1),
           static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1)}) {
       const FsctlOutcome out =
           SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, in_zeros.data(),
                            len, nullptr, 0, timeout_ms);
       EXPECT_FALSE(out.timed_out);
-      EXPECT_EQ(out.status, STATUS_BUFFER_TOO_SMALL);
+      EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+          << "len=" << len << " " << fstest::core::FormatNtStatus(out.status);
     }
 
     const std::array<ULONG, 3> short_in_codes = {
@@ -1870,13 +1871,14 @@ TEST(IoctlSecurityAndBoundsSuite,
             SendFsctlBounded(disk, code, len > 0 ? in_zeros.data() : nullptr,
                              len, nullptr, 0, timeout_ms);
         EXPECT_FALSE(out.timed_out);
-        EXPECT_EQ(out.status, STATUS_BUFFER_TOO_SMALL)
+        EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
             << fstest::core::FormatNtStatus(out.status);
         EXPECT_EQ(out.information, 0u);
       }
     }
 
     EVENT_INFORMATION token_req{};
+    token_req.StructSize = sizeof(token_req);
     token_req.SerialNumber = 0xFFFFFFFFu;
     for (const ULONG tok_out_len :
          {ULONG{0}, static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1),
@@ -1909,7 +1911,8 @@ TEST(IoctlSecurityAndBoundsSuite,
   global.value->reset();
 
   // Part 3: Out-of-bounds and overflow BufferLength values inside matching
-  // EVENT_INFORMATION completion replies (TryGetEventInfoSize in sys/event.c).
+  // EVENT_INFORMATION completion replies (DokanCoreValidateReplyPayload in
+  // sys/event.c).
   constexpr ULONG kHeader =
       static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer));
   constexpr ULONG kTail =
@@ -2166,6 +2169,7 @@ void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
   if (req_len >= sizeof(EVENT_CONTEXT) &&
       req_len <= kMaxExpectedRequestLength) {
     EVENT_INFORMATION req{};
+    req.StructSize = sizeof(req);
     req.SerialNumber = ev->SerialNumber;
     std::vector<uint8_t> first_buf(req_len, 0);
     const FsctlOutcome first =
@@ -2217,6 +2221,7 @@ bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG_PTR info_bytes,
 void HandleNonWriteEventWriteProbe(
     const std::shared_ptr<DuplicateEventWriteState> &st, ULONG serial_number) {
   EVENT_INFORMATION req{};
+  req.StructSize = sizeof(req);
   req.SerialNumber = serial_number;
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   const FsctlOutcome res = SendFsctlBounded(
@@ -2252,6 +2257,7 @@ void RunDuplicateEventWritePump(
       continue;
     }
     reply = EVENT_INFORMATION{};
+    reply.StructSize = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
@@ -2277,6 +2283,7 @@ void RunDuplicateEventWritePump(
       const ULONG req_len = ev->Operation.Write.RequestLength;
       st->request_length.store(req_len, std::memory_order_release);
       EVENT_INFORMATION req{};
+      req.StructSize = sizeof(req);
       req.SerialNumber = ev->SerialNumber;
       std::vector<uint8_t> short_buf;
       void *out_ptr = nullptr;
@@ -2622,6 +2629,7 @@ void RunGetAccessTokenOnReadPump(
       continue;
     }
     reply = EVENT_INFORMATION{};
+    reply.StructSize = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
@@ -2630,15 +2638,20 @@ void RunGetAccessTokenOnReadPump(
     } else if (ev->MajorFunction == kIrpMjRead &&
                !probe->observed.load(std::memory_order_relaxed)) {
       EVENT_INFORMATION req{};
+      req.StructSize = sizeof(req);
       req.SerialNumber = ev->SerialNumber;
       EVENT_INFORMATION tok_out{};
       const FsctlOutcome tok =
           SendFsctlBounded(disk.get(), FSCTL_GET_ACCESS_TOKEN, &req,
                            static_cast<ULONG>(sizeof(req)), &tok_out,
                            static_cast<ULONG>(sizeof(tok_out)), timeout_ms);
-      if (tok.ok() && tok_out.Operation.AccessToken.Handle != nullptr &&
-          tok_out.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
-        ::CloseHandle(tok_out.Operation.AccessToken.Handle);
+      const ULONG64 raw_token = tok_out.Operation.AccessToken.Handle;
+      if (tok.ok() && raw_token != 0 && raw_token != ~ULONG64{0}) {
+        const HANDLE token_handle =
+            reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw_token));
+        if (token_handle != nullptr && token_handle != INVALID_HANDLE_VALUE) {
+          ::CloseHandle(token_handle);
+        }
       }
       probe->timed_out.store(tok.timed_out, std::memory_order_release);
       probe->status.store(tok.status, std::memory_order_release);
@@ -2712,40 +2725,39 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartRejectsInvalidMetadata) {
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
-  auto run_case = [&](const char *label,
-                      const std::function<void(EVENT_START *)> &mutate) {
-    SCOPED_TRACE(label);
-    auto start = std::make_unique<EVENT_START>();
-    start->UserVersion = DOKAN_DRIVER_VERSION;
-    start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-    mutate(start.get());
-    EVENT_DRIVER_INFO info{};
-    const FsctlOutcome out =
-        SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start.get(),
-                         sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
-    ASSERT_FALSE(out.timed_out);
-    EXPECT_EQ(out.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(out.status);
-    EXPECT_EQ(out.information, sizeof(EVENT_DRIVER_INFO));
-    EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
-    EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
-    if (info.Status == DOKAN_MOUNTED) {
-      CleanupUnexpectedStartMount(L"", info, timeout_ms);
-    }
-  };
+  auto run_case =
+      [&](const char *label,
+          const std::function<void(RawEventStartParams *)> &mutate) {
+        SCOPED_TRACE(label);
+        RawEventStartParams params;
+        mutate(&params);
+        const std::vector<uint8_t> start_buf = PackEventStart(params);
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome out = SendFsctlBounded(
+            global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+            static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+            timeout_ms);
+        ASSERT_FALSE(out.timed_out);
+        EXPECT_EQ(out.status, STATUS_SUCCESS)
+            << fstest::core::FormatNtStatus(out.status);
+        EXPECT_EQ(out.information, sizeof(EVENT_DRIVER_INFO));
+        EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+        EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+        if (info.Status == DOKAN_MOUNTED) {
+          CleanupUnexpectedStartMount(L"", info, timeout_ms);
+        }
+      };
 
-  run_case("mismatched_user_version",
-           [](EVENT_START *s) { s->UserVersion = DOKAN_DRIVER_VERSION + 1u; });
-  run_case("unterminated_mount_point", [](EVENT_START *s) {
-    std::fill_n(s->MountPoint, std::size(s->MountPoint), L'A');
-  });
-  run_case("unterminated_unc_name", [](EVENT_START *s) {
-    std::fill_n(s->UNCName, std::size(s->UNCName), L'B');
+  // MountPoint and UNCName are length-delimited slices (embedded NUL and slice
+  // bounds are checked in EventStartValidatesFramingAndMasksPrivateBits).
+  run_case("mismatched_user_version", [](RawEventStartParams *s) {
+    s->user_version = DOKAN_DRIVER_VERSION + 1u;
   });
 }
 
 void RunEventStartBadSecurityDescriptorCase(
-    const char *label, const std::function<void(EVENT_START *)> &populate_sd,
+    const char *label,
+    const std::function<void(RawEventStartParams *)> &populate_sd,
     DWORD timeout_ms) {
   SCOPED_TRACE(label);
   MountSlot slot;
@@ -2756,18 +2768,16 @@ void RunEventStartBadSecurityDescriptorCase(
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
-  auto start = std::make_unique<EVENT_START>();
-  start->UserVersion = DOKAN_DRIVER_VERSION;
-  start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-  start->Flags = DOKAN_EVENT_CURRENT_SESSION;
-  std::wmemcpy(start->MountPoint, slot.mount_point().data(),
-               slot.mount_point().size());
-  populate_sd(start.get());
+  RawEventStartParams params;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  params.mount_point = slot.mount_point();
+  populate_sd(&params);
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
 
   EVENT_DRIVER_INFO info{};
-  const FsctlOutcome out =
-      SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start.get(),
-                       sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+  const FsctlOutcome out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+      static_cast<ULONG>(start_buf.size()), &info, sizeof(info), timeout_ms);
   ASSERT_FALSE(out.timed_out);
   const bool mounted = out.ok() && info.Status == DOKAN_MOUNTED;
   EXPECT_FALSE(mounted) << label << " unexpectedly mounted volume";
@@ -2793,10 +2803,10 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   ASSERT_NO_FATAL_FAILURE(RunEventStartBadSecurityDescriptorCase(
       "oversized_sd_length",
-      [sd_raw, sd_len](EVENT_START *s) {
-        std::memcpy(s->VolumeSecurityDescriptor, sd_raw, sd_len);
-        s->VolumeSecurityDescriptorLength =
-            VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 1u;
+      [sd_raw, sd_len](RawEventStartParams *s) {
+        s->volume_security_descriptor.assign(
+            VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 1u, 0u);
+        std::memcpy(s->volume_security_descriptor.data(), sd_raw, sd_len);
       },
       timeout_ms));
 }
@@ -2814,16 +2824,15 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_GT(sd_len, static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE)));
   ASSERT_LE(sd_len, static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE));
 
-  // Keep the full valid self-relative SD inside the 16 KiB kernel buffer so
-  // current sys/ never faults reading unmapped pool memory, while truncating
-  // VolumeSecurityDescriptorLength right after the header (before its DACL) so
+  // Truncate the self-relative SD right after the header (before its DACL) so
   // RtlValidRelativeSecurityDescriptor must reject it.
   ASSERT_NO_FATAL_FAILURE(RunEventStartBadSecurityDescriptorCase(
       "truncated_sd_length",
-      [sd_raw, sd_len](EVENT_START *s) {
-        std::memcpy(s->VolumeSecurityDescriptor, sd_raw, sd_len);
-        s->VolumeSecurityDescriptorLength =
-            static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+      [sd_raw](RawEventStartParams *s) {
+        s->volume_security_descriptor.resize(
+            sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+        std::memcpy(s->volume_security_descriptor.data(), sd_raw,
+                    sizeof(SECURITY_DESCRIPTOR_RELATIVE));
       },
       timeout_ms));
 }
@@ -3482,15 +3491,15 @@ TEST(IoctlSecurityAndBoundsSuite,
             label, token, is_primary, timeout_ms,
             [pre_global, mp, started_info, mounted_flag,
              timeout_ms](std::string *detail_out) {
-              auto s = std::make_unique<EVENT_START>();
-              s->UserVersion = DOKAN_DRIVER_VERSION;
-              s->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-              s->Flags = DOKAN_EVENT_CURRENT_SESSION;
-              std::wmemcpy(s->MountPoint, mp.data(), mp.size());
+              RawEventStartParams params;
+              params.flags = DOKAN_EVENT_CURRENT_SESSION;
+              params.mount_point = mp;
+              const std::vector<uint8_t> start_buf = PackEventStart(params);
               EVENT_DRIVER_INFO info{};
               const FsctlOutcome out = SendFsctlBounded(
-                  pre_global->get(), FSCTL_EVENT_START, s.get(),
-                  sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+                  pre_global->get(), FSCTL_EVENT_START, start_buf.data(),
+                  static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+                  timeout_ms);
               if (out.ok() && info.Status == DOKAN_MOUNTED) {
                 *started_info = info;
                 mounted_flag->store(true, std::memory_order_release);
@@ -3573,15 +3582,15 @@ TEST(IoctlSecurityAndBoundsSuite, StandardLocalUserCanReleaseOwnSessionMount) {
                         fstest::core::FormatWin32Error(global.error);
           return false;
         }
-        auto s = std::make_unique<EVENT_START>();
-        s->UserVersion = DOKAN_DRIVER_VERSION;
-        s->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-        s->Flags = DOKAN_EVENT_CURRENT_SESSION;
-        std::wmemcpy(s->MountPoint, mp.data(), mp.size());
+        RawEventStartParams params;
+        params.flags = DOKAN_EVENT_CURRENT_SESSION;
+        params.mount_point = mp;
+        const std::vector<uint8_t> start_buf = PackEventStart(params);
         EVENT_DRIVER_INFO info{};
         const FsctlOutcome start_out = SendFsctlBounded(
-            global.value->get(), FSCTL_EVENT_START, s.get(),
-            sizeof(EVENT_START), &info, sizeof(info), timeout_ms);
+            global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+            static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+            timeout_ms);
         if (!start_out.ok() || info.Status != DOKAN_MOUNTED) {
           *detail_out = "FSCTL_EVENT_START failed: status=" +
                         fstest::core::FormatNtStatus(start_out.status) +
@@ -3723,13 +3732,14 @@ TEST(IoctlSecurityAndBoundsSuite, DiskControlFsctlsRouteOnlyToDiskHandle) {
       BuildNotifyPathPayload(L"\\disk_route_probe.txt");
 
   // Direct disk handle reaches DokanDiskUserFsRequest (0x812 with empty buffers
-  // returns STATUS_BUFFER_TOO_SMALL without blocking; 0x80F sees the instance's
-  // already-active keepalive and returns STATUS_INVALID_DEVICE_STATE).
+  // skips DokanCompleteIrp and returns STATUS_SUCCESS without blocking; 0x80F
+  // sees the instance's already-active keepalive and returns
+  // STATUS_INVALID_DEVICE_STATE).
   const FsctlOutcome disk_pull =
       SendFsctlBounded(disk.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
                        0, nullptr, 0, timeout_ms);
   EXPECT_FALSE(disk_pull.timed_out);
-  EXPECT_EQ(disk_pull.status, STATUS_BUFFER_TOO_SMALL)
+  EXPECT_EQ(disk_pull.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(disk_pull.status);
 
   const FsctlOutcome disk_notify = SendFsctlBounded(
@@ -3956,6 +3966,1192 @@ TEST(IoctlSecurityAndBoundsSuite, FormerControlFileNamesDispatchNormally) {
   }
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+std::wstring ExtractDriverDeviceName(const EVENT_DRIVER_INFO &info) {
+  size_t len = 0;
+  const size_t max_chars = std::size(info.DeviceName);
+  while (len < max_chars && info.DeviceName[len] != L'\0') {
+    ++len;
+  }
+  return std::wstring(info.DeviceName, len);
+}
+
+void ReleaseDeviceByDriverInfo(const EVENT_DRIVER_INFO &info,
+                               DWORD timeout_ms) {
+  const std::wstring dev = ExtractDriverDeviceName(info);
+  if (dev.empty()) {
+    return;
+  }
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (disk.ok()) {
+    static_cast<void>(SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
+                                       nullptr, 0, nullptr, 0, timeout_ms));
+  }
+}
+
+void ExpectEventDriverInfoHeader(const EVENT_DRIVER_INFO &info,
+                                 ULONG expected_status) {
+  EXPECT_EQ(info.StructSize, sizeof(EVENT_DRIVER_INFO));
+  EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+  EXPECT_EQ(info.MinorVersion, DOKAN_DRIVER_MINOR_VERSION);
+  EXPECT_EQ(info.Status, expected_status);
+  EXPECT_EQ(info.SupportedFeatures, DOKAN_SUPPORTED_FEATURES);
+}
+
+FsctlOutcome SendPackedEventStart(HANDLE global,
+                                  const std::vector<uint8_t> &buf,
+                                  EVENT_DRIVER_INFO *info_out,
+                                  DWORD timeout_ms) {
+  *info_out = EVENT_DRIVER_INFO{};
+  return SendFsctlBounded(global, FSCTL_EVENT_START, buf.data(),
+                          static_cast<ULONG>(buf.size()), info_out,
+                          sizeof(*info_out), timeout_ms);
+}
+
+void ExpectEventStartStatus(const char *label, HANDLE global,
+                            const std::vector<uint8_t> &buf,
+                            NTSTATUS expected_status, DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(global, buf, &info, timeout_ms);
+  if (out.ok() && info.Status == DOKAN_MOUNTED) {
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+  }
+  EXPECT_FALSE(out.timed_out);
+  EXPECT_EQ(out.status, expected_status)
+      << fstest::core::FormatNtStatus(out.status);
+}
+
+void ExpectEventStartFailedInfo(const char *label, HANDLE global,
+                                const std::vector<uint8_t> &buf,
+                                DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(global, buf, &info, timeout_ms);
+  if (out.ok() && info.Status == DOKAN_MOUNTED) {
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+  }
+  EXPECT_FALSE(out.timed_out);
+  ASSERT_EQ(out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out.status);
+  ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_START_FAILED));
+}
+
+EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
+                                  ULONG64 context = 1, ULONG create_info = 0) {
+  EVENT_INFORMATION reply{};
+  reply.StructSize = sizeof(reply);
+  reply.SerialNumber = serial;
+  reply.Status = status;
+  reply.Context = context;
+  reply.Operation.Create.Information = create_info;
+  return reply;
+}
+
+EVENT_INFORMATION MakeNonBlockingProbe() {
+  EVENT_INFORMATION probe{};
+  probe.StructSize = sizeof(probe);
+  probe.SerialNumber = 0;
+  probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  return probe;
+}
+
+FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                          sizeof(probe), nullptr, 0, timeout_ms);
+}
+
+void ReplyToIncidentalEvent(HANDLE disk, const EVENT_CONTEXT *ev,
+                            DWORD timeout_ms) {
+  if (ev->MajorFunction == kIrpMjClose) {
+    return;
+  }
+  NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+  ULONG create_info = 0;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    status = STATUS_SUCCESS;
+    create_info = kFileOpened;
+  } else if (ev->MajorFunction == kIrpMjCleanup) {
+    status = STATUS_SUCCESS;
+  }
+  const EVENT_INFORMATION reply =
+      MakeSimpleReply(ev->SerialNumber, status, ev->Context, create_info);
+  static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                                     sizeof(reply), nullptr, 0, timeout_ms));
+}
+
+void AppendEventTrace(std::string *trace_out, size_t *logged_count,
+                      const EVENT_CONTEXT *ev, ULONG ev_len) {
+  if (trace_out == nullptr || *logged_count >= 32u) {
+    return;
+  }
+  ++(*logged_count);
+  char hdr[96]{};
+  std::snprintf(hdr, sizeof(hdr), "[mj=0x%02x ser=%lu len=%lu",
+                static_cast<unsigned int>(ev->MajorFunction),
+                static_cast<unsigned long>(ev->SerialNumber),
+                static_cast<unsigned long>(ev_len));
+  *trace_out += hdr;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    const ULONG name_len = ev->Operation.Create.FileNameLength;
+    const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+    const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
+    if ((name_len % sizeof(WCHAR)) == 0 && ev_len >= create_offset &&
+        rel_offset <= ev_len - create_offset &&
+        name_len <= ev_len - create_offset - rel_offset) {
+      std::wstring name(name_len / sizeof(WCHAR), L'\0');
+      const auto *src =
+          reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+      std::memcpy(name.data(), src, name_len);
+      *trace_out += " name='" + fstest::core::WideToUtf8(name) + "'";
+    }
+  }
+  *trace_out += "]";
+}
+
+void ForEachPulledEvent(
+    const std::vector<uint8_t> &buf, ULONG_PTR bytes,
+    const std::function<void(const EVENT_CONTEXT *, ULONG)> &fn,
+    size_t *broken_offset_out = nullptr) {
+  size_t off = 0;
+  std::vector<uint8_t> aligned;
+  while (off < bytes && bytes - off >= sizeof(EVENT_CONTEXT)) {
+    ULONG ev_len = 0;
+    std::memcpy(&ev_len, buf.data() + off + offsetof(EVENT_CONTEXT, Length),
+                sizeof(ev_len));
+    if (ev_len < sizeof(EVENT_CONTEXT) || ev_len > bytes - off) {
+      if (broken_offset_out != nullptr) {
+        *broken_offset_out = off;
+      }
+      break;
+    }
+    aligned.resize(ev_len);
+    std::memcpy(aligned.data(), buf.data() + off, ev_len);
+    fn(reinterpret_cast<const EVENT_CONTEXT *>(aligned.data()), ev_len);
+    off += ev_len;
+  }
+}
+
+struct CapturedEvent {
+  ULONG serial = 0;
+};
+
+bool PullUntilMatchingEvent(
+    HANDLE disk, DWORD timeout_ms,
+    const std::function<bool(const EVENT_CONTEXT *, ULONG)> &predicate,
+    CapturedEvent *captured_out, std::string *trace_out = nullptr) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 4, 0);
+  bool found = false;
+  size_t polls = 0;
+  size_t nonempty = 0;
+  size_t logged = 0;
+  size_t broken_off = std::string::npos;
+  std::string events_log;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!found && ::GetTickCount64() < deadline) {
+    ++polls;
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms);
+    if (!res.ok()) {
+      if (trace_out != nullptr) {
+        *trace_out = "polls=" + std::to_string(polls) +
+                     " pull_err=" + fstest::core::FormatNtStatus(res.status) +
+                     " timed_out=" + std::to_string(res.timed_out ? 1 : 0) +
+                     " events=" + events_log;
+      }
+      return false;
+    }
+    if (res.information == 0) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    ++nonempty;
+    ForEachPulledEvent(
+        out_buf, res.information,
+        [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+          AppendEventTrace(trace_out != nullptr ? &events_log : nullptr,
+                           &logged, ev, ev_len);
+          if (!found && predicate(ev, ev_len)) {
+            captured_out->serial = ev->SerialNumber;
+            found = true;
+            return;
+          }
+          ReplyToIncidentalEvent(disk, ev, timeout_ms);
+        },
+        &broken_off);
+  }
+  if (!found && trace_out != nullptr) {
+    *trace_out = "polls=" + std::to_string(polls) +
+                 " nonempty=" + std::to_string(nonempty) +
+                 (broken_off != std::string::npos
+                      ? " broken_off=" + std::to_string(broken_off)
+                      : "") +
+                 " events=" + events_log;
+  }
+  return found;
+}
+
+// Pumps incidental IRPs via non-blocking pull while waiting for a worker thread
+// so synchronous post-create filter queries cannot stall NtCreateFile until the
+// join timeout expires. Only call after every held IRP the worker waits on has
+// already been replied to.
+bool JoinWhilePumping(HANDLE disk, ScopedWorker *worker, DWORD timeout_ms,
+                      std::string *trace_out = nullptr) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 4, 0);
+  size_t logged = 0;
+  std::string events_log;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline) {
+    if (worker->Join(0)) {
+      return true;
+    }
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms);
+    if (res.ok() && res.information > 0) {
+      ForEachPulledEvent(
+          out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+            AppendEventTrace(trace_out != nullptr ? &events_log : nullptr,
+                             &logged, ev, ev_len);
+            ReplyToIncidentalEvent(disk, ev, timeout_ms);
+          });
+      continue;
+    }
+    if (worker->Join(5)) {
+      return true;
+    }
+  }
+  if (worker->Join(0)) {
+    return true;
+  }
+  if (trace_out != nullptr) {
+    *trace_out = "pumped=" + events_log;
+  }
+  return false;
+}
+
+void RunInvalidReplyHeaderChecks(HANDLE disk, DWORD timeout_ms) {
+  constexpr ULONG kMinHdr =
+      static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer));
+  struct FrameCase {
+    const char *name;
+    size_t buf_size;
+    ULONG struct_size;
+    ULONG serial;
+  };
+  const std::array<FrameCase, 6> cases = {{
+      {"struct_size_zero", sizeof(EVENT_INFORMATION), 0u, 1u},
+      {"struct_size_below_min", sizeof(EVENT_INFORMATION), kMinHdr - 1u, 1u},
+      {"struct_size_past_remaining", sizeof(EVENT_INFORMATION),
+       static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 8u), 1u},
+      {"unaligned_batch_overflow", 135u, 131u, 1u},
+      {"serial_zero_trailing_min", sizeof(EVENT_INFORMATION), kMinHdr, 0u},
+      {"serial_zero_trailing_two_frames", sizeof(EVENT_INFORMATION) * 2u,
+       static_cast<ULONG>(sizeof(EVENT_INFORMATION)), 0u},
+  }};
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    std::vector<uint8_t> buf(tc.buf_size, 0);
+    auto *hdr = reinterpret_cast<PEVENT_INFORMATION>(buf.data());
+    hdr->StructSize = tc.struct_size;
+    hdr->SerialNumber = tc.serial;
+    const FsctlOutcome out = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, buf.data(),
+        static_cast<ULONG>(buf.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(out.status);
+  }
+
+  for (const ULONG bad_size :
+       {ULONG{0}, kMinHdr - 1u,
+        static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 8u)}) {
+    EVENT_INFORMATION req{};
+    req.StructSize = bad_size;
+    req.SerialNumber = 0xFFFFFFFFu;
+    EVENT_INFORMATION tok_out{};
+    const std::array<std::pair<const char *, ULONG>, 3> codes = {{
+        {"FSCTL_EVENT_WRITE", FSCTL_EVENT_WRITE},
+        {"FSCTL_RESET_TIMEOUT", FSCTL_RESET_TIMEOUT},
+        {"FSCTL_GET_ACCESS_TOKEN", FSCTL_GET_ACCESS_TOKEN},
+    }};
+    for (const auto &[name, code] : codes) {
+      SCOPED_TRACE(name);
+      const bool needs_out = (code == FSCTL_GET_ACCESS_TOKEN);
+      const FsctlOutcome out = SendFsctlBounded(
+          disk, code, &req, static_cast<ULONG>(sizeof(req)),
+          needs_out ? &tok_out : nullptr,
+          needs_out ? static_cast<ULONG>(sizeof(tok_out)) : 0u, timeout_ms);
+      EXPECT_FALSE(out.timed_out);
+      EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(out.status);
+    }
+  }
+}
+
+void RunNonBatchingRejectionCheck(DWORD timeout_ms) {
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  std::array<EVENT_INFORMATION, 2> batch = {{
+      MakeSimpleReply(100u, STATUS_SUCCESS),
+      MakeSimpleReply(101u, STATUS_SUCCESS),
+  }};
+  const FsctlOutcome out = SendFsctlBounded(
+      session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, batch.data(),
+      static_cast<ULONG>(sizeof(batch)), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(out.timed_out);
+  EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(out.status);
+
+  const bool released = session.Release(timeout_ms);
+  if (released || WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+std::wstring FormatGuidWithMountId(GUID base, ULONG mount_id) {
+  const ULONG used_id = mount_id - 1u;
+  base.Data2 = static_cast<unsigned short>((used_id & 0xFFFFu) ^ base.Data2);
+  base.Data3 = static_cast<unsigned short>((used_id >> 16) ^ base.Data3);
+  wchar_t buf[64]{};
+  swprintf_s(buf, std::size(buf),
+             L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             static_cast<unsigned long>(base.Data1),
+             static_cast<unsigned int>(base.Data2),
+             static_cast<unsigned int>(base.Data3),
+             static_cast<unsigned int>(base.Data4[0]),
+             static_cast<unsigned int>(base.Data4[1]),
+             static_cast<unsigned int>(base.Data4[2]),
+             static_cast<unsigned int>(base.Data4[3]),
+             static_cast<unsigned int>(base.Data4[4]),
+             static_cast<unsigned int>(base.Data4[5]),
+             static_cast<unsigned int>(base.Data4[6]),
+             static_cast<unsigned int>(base.Data4[7]));
+  return std::wstring(buf);
+}
+
+void VerifyDriveNormalizationVariant(HANDLE global, const MountSlot &slot,
+                                     std::wstring_view primary,
+                                     std::wstring_view duplicate_a,
+                                     std::wstring_view duplicate_b,
+                                     DWORD timeout_ms) {
+  std::string error;
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(primary, /*event_flags=*/0, /*gc_interval_ms=*/2000,
+                            timeout_ms, &error))
+      << error;
+  for (const std::wstring_view dup : {duplicate_a, duplicate_b}) {
+    RawEventStartParams params;
+    params.mount_point = std::wstring(dup);
+    ExpectEventStartFailedInfo("duplicate_drive_spelling", global,
+                               PackEventStart(params), timeout_ms);
+  }
+  ASSERT_TRUE(session.Release(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+}
+
+struct FcbIdPumpState {
+  fstest::core::UniqueHandle disk;
+  DWORD timeout_ms = 0;
+  std::atomic<bool> stop{false};
+  std::mutex mu;
+  std::vector<ULONG64> ids_a;
+  std::vector<ULONG64> ids_b;
+  std::vector<ULONG64> ids_c;
+};
+
+void RunFcbIdPump(const std::shared_ptr<FcbIdPumpState> &st) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 100;
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in, sizeof(pull_in),
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      return;
+    }
+    ForEachPulledEvent(
+        out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+          if (ev->MajorFunction == kIrpMjCreate) {
+            std::lock_guard<std::mutex> lock(st->mu);
+            if (CreateEventMatchesSuffix(ev, ev_len, L"\\fcb_id_a.txt")) {
+              st->ids_a.push_back(ev->Operation.Create.FcbId);
+            } else if (CreateEventMatchesSuffix(ev, ev_len,
+                                                L"\\fcb_id_b.txt")) {
+              st->ids_b.push_back(ev->Operation.Create.FcbId);
+            } else if (CreateEventMatchesSuffix(ev, ev_len,
+                                                L"\\fcb_id_c.txt")) {
+              st->ids_c.push_back(ev->Operation.Create.FcbId);
+            }
+          }
+          ReplyToIncidentalEvent(st->disk.get(), ev, st->timeout_ms);
+        });
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartRejectsInvalidVolumeSecurityDescriptors) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+
+  SECURITY_DESCRIPTOR abs_sd{};
+  ASSERT_NE(
+      ::InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION),
+      FALSE);
+  ASSERT_NE(::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE, nullptr,
+                                        /*bDaclDefaulted=*/FALSE),
+            FALSE);
+  std::vector<uint8_t> abs_bytes(sizeof(abs_sd), 0);
+  std::memcpy(abs_bytes.data(), &abs_sd, sizeof(abs_sd));
+
+  const std::array<std::pair<const char *, std::vector<uint8_t>>, 5> cases = {{
+      {"too_short_1", std::vector<uint8_t>(1u, 0)},
+      {"too_short_rel_minus_1",
+       std::vector<uint8_t>(sizeof(SECURITY_DESCRIPTOR_RELATIVE) - 1u, 0)},
+      {"malformed_ff",
+       std::vector<uint8_t>(sizeof(SECURITY_DESCRIPTOR_RELATIVE), 0xFFu)},
+      {"absolute_sd", abs_bytes},
+      {"oversized_sd",
+       std::vector<uint8_t>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 8u, 0)},
+  }};
+  for (const auto &[name, sd_bytes] : cases) {
+    RawEventStartParams params;
+    params.mount_point = slot.mount_point();
+    params.volume_security_descriptor = sd_bytes;
+    ExpectEventStartStatus(name, global.value->get(), PackEventStart(params),
+                           STATUS_INVALID_SECURITY_DESCR, timeout_ms);
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartValidatesFramingAndMasksPrivateBits) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  auto make_raw = [](size_t extra_bytes,
+                     const std::function<void(PEVENT_START)> &mutate) {
+    RawEventStartParams base;
+    std::vector<uint8_t> buf = PackEventStart(base);
+    buf.resize(sizeof(EVENT_START) + extra_bytes, 0);
+    mutate(reinterpret_cast<PEVENT_START>(buf.data()));
+    return buf;
+  };
+  constexpr ULONG kHdr = static_cast<ULONG>(sizeof(EVENT_START));
+  const std::array<std::pair<const char *, std::vector<uint8_t>>, 12> bad = {{
+      {"struct_size_zero",
+       make_raw(0, [](PEVENT_START h) { h->StructSize = 0; })},
+      {"struct_size_short",
+       make_raw(0, [](PEVENT_START h) { h->StructSize = kHdr - 1u; })},
+      {"struct_size_large",
+       make_raw(0, [](PEVENT_START h) { h->StructSize = kHdr + 8u; })},
+      {"mp_empty_nonzero_offset",
+       make_raw(8, [](PEVENT_START h) { h->MountPointOffset = kHdr; })},
+      {"unc_empty_nonzero_offset",
+       make_raw(8, [](PEVENT_START h) { h->UNCNameOffset = kHdr; })},
+      {"sd_empty_nonzero_offset", make_raw(8,
+                                           [](PEVENT_START h) {
+                                             h->VolumeSecurityDescriptorOffset =
+                                                 kHdr;
+                                           })},
+      {"mp_overlaps_header", make_raw(8,
+                                      [](PEVENT_START h) {
+                                        h->MountPointOffset = kHdr - 2u;
+                                        h->MountPointLength = 2u;
+                                      })},
+      {"mp_past_end", make_raw(8,
+                               [](PEVENT_START h) {
+                                 h->MountPointOffset = kHdr;
+                                 h->MountPointLength = 16u;
+                               })},
+      {"mp_wraparound", make_raw(8,
+                                 [](PEVENT_START h) {
+                                   h->MountPointOffset = 0xFFFFFFFCu;
+                                   h->MountPointLength = 8u;
+                                 })},
+      {"sd_past_end_max", make_raw(8,
+                                   [](PEVENT_START h) {
+                                     h->VolumeSecurityDescriptorOffset = kHdr;
+                                     h->VolumeSecurityDescriptorLength =
+                                         0xFFFFFFFFu;
+                                   })},
+      {"mp_odd_bytes", make_raw(4,
+                                [](PEVENT_START h) {
+                                  h->MountPointOffset = kHdr;
+                                  h->MountPointLength = 3u;
+                                })},
+      {"unc_odd_bytes", make_raw(2,
+                                 [](PEVENT_START h) {
+                                   h->UNCNameOffset = kHdr;
+                                   h->UNCNameLength = 1u;
+                                 })},
+  }};
+  for (const auto &[name, buf] : bad) {
+    ExpectEventStartStatus(name, global.value->get(), buf,
+                           STATUS_INVALID_PARAMETER, timeout_ms);
+  }
+
+  RawEventStartParams nul_mp;
+  nul_mp.mount_point.assign(L"ab\0cd", 5);
+  ExpectEventStartStatus("mp_embedded_nul", global.value->get(),
+                         PackEventStart(nul_mp), STATUS_INVALID_PARAMETER,
+                         timeout_ms);
+  RawEventStartParams nul_unc;
+  nul_unc.mount_point = slot.mount_point();
+  nul_unc.unc_name.assign(L"\\s\0h", 4);
+  ExpectEventStartStatus("unc_embedded_nul", global.value->get(),
+                         PackEventStart(nul_unc), STATUS_INVALID_PARAMETER,
+                         timeout_ms);
+
+  RawEventStartParams long_mp;
+  long_mp.mount_point.assign(300, L'a');
+  ExpectEventStartFailedInfo("mp_over_capacity", global.value->get(),
+                             PackEventStart(long_mp), timeout_ms);
+  RawEventStartParams long_unc;
+  long_unc.mount_point = slot.mount_point();
+  long_unc.unc_name = L"\\" + std::wstring(80, L'u');
+  ExpectEventStartFailedInfo("unc_over_capacity", global.value->get(),
+                             PackEventStart(long_unc), timeout_ms);
+  for (const wchar_t *malformed : {L"1:", L"ab", L"Z/", L"Z:a"}) {
+    RawEventStartParams short_bad;
+    short_bad.mount_point = malformed;
+    ExpectEventStartFailedInfo("malformed_short_mp", global.value->get(),
+                               PackEventStart(short_bad), timeout_ms);
+  }
+
+  RawEventStartParams priv;
+  priv.mount_point = slot.mount_point();
+  priv.flags = DOKAN_EVENT_PRIVATE_MASK;
+  priv.requested_features = DOKAN_FEATURE_PRIVATE_MASK;
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome ok = SendPackedEventStart(
+      global.value->get(), PackEventStart(priv), &info, timeout_ms);
+  ASSERT_FALSE(ok.timed_out);
+  ASSERT_EQ(ok.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ok.status);
+  ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_MOUNTED));
+  EXPECT_EQ(info.SupportedFeatures & DOKAN_FEATURE_PRIVATE_MASK, 0ULL);
+  const auto &api = GetDokanApi();
+  if (api.loaded() && api.GetMountPointList != nullptr &&
+      api.ReleaseMountPointList != nullptr) {
+    ULONG mp_count = 0;
+    PDOKAN_MOUNT_POINT_INFO mp_list =
+        api.GetMountPointList(/*uncOnly=*/FALSE, &mp_count);
+    EXPECT_NE(mp_list, nullptr);
+    if (mp_list != nullptr) {
+      const std::wstring expected_mp =
+          std::wstring(L"\\DosDevices\\") +
+          static_cast<wchar_t>(::towupper(slot.mount_point()[0])) + L":";
+      bool found_mount = false;
+      for (ULONG i = 0; i < mp_count; ++i) {
+        if (::_wcsicmp(mp_list[i].MountPoint, expected_mp.c_str()) == 0) {
+          found_mount = true;
+          EXPECT_EQ(mp_list[i].MountOptions & DOKAN_EVENT_PRIVATE_MASK, 0ULL);
+          break;
+        }
+      }
+      EXPECT_TRUE(found_mount);
+      api.ReleaseMountPointList(mp_list);
+    }
+  }
+  ReleaseDeviceByDriverInfo(info, timeout_ms);
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQuerySecurityObject, nullptr);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const FsctlOutcome armed = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_EQ(armed.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(armed.status);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  fstest::core::UniqueHandle h1;
+  fstest::core::UniqueHandle h2;
+  fstest::core::UniqueHandle h3;
+  NTSTATUS sec_status = STATUS_UNSUCCESSFUL;
+  ULONG sec_needed = 0;
+  {
+    ScopedWorker w1(timeout_ms);
+    ScopedWorker w2(timeout_ms);
+    ScopedWorker w_sec(timeout_ms);
+    ScopedWorker w3(timeout_ms);
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+
+    ASSERT_TRUE(w1.Start([&] {
+      auto r = OpenNtObject(prefix + L"batch_1.txt",
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                            FILE_SYNCHRONOUS_IO_NONALERT);
+      if (r.ok()) {
+        h1 = std::move(*r.value);
+      }
+    }));
+    CapturedEvent ev1{};
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        session.disk_handle(), timeout_ms,
+        [](const EVENT_CONTEXT *ev, ULONG len) {
+          return ev->MajorFunction == kIrpMjCreate &&
+                 CreateEventMatchesSuffix(ev, len, L"\\batch_1.txt");
+        },
+        &ev1));
+    // Header-only (128-byte) FSCTL_GET_ACCESS_TOKEN input must return a
+    // fully initialized 136-byte EVENT_INFORMATION with zeroed Buffer[0..7].
+    {
+      constexpr ULONG kHeaderOnlySize =
+          static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer));
+      EVENT_INFORMATION tok_req{};
+      tok_req.StructSize = kHeaderOnlySize;
+      tok_req.SerialNumber = ev1.serial;
+      EVENT_INFORMATION tok_out{};
+      std::memset(&tok_out, 0xCC, sizeof(tok_out));
+      const FsctlOutcome tok_res =
+          SendFsctlBounded(session.disk_handle(), FSCTL_GET_ACCESS_TOKEN,
+                           &tok_req, kHeaderOnlySize, &tok_out,
+                           static_cast<ULONG>(sizeof(tok_out)), timeout_ms);
+      EXPECT_FALSE(tok_res.timed_out);
+      EXPECT_EQ(tok_res.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(tok_res.status);
+      if (tok_res.ok()) {
+        EXPECT_EQ(tok_res.information, sizeof(EVENT_INFORMATION));
+        EXPECT_EQ(tok_out.StructSize, sizeof(EVENT_INFORMATION));
+        EXPECT_EQ(tok_out.SerialNumber, ev1.serial);
+        EXPECT_NE(tok_out.Operation.AccessToken.Handle, 0ULL);
+        for (size_t i = 0; i < sizeof(tok_out.Buffer); ++i) {
+          EXPECT_EQ(tok_out.Buffer[i], 0u) << "byte index=" << i;
+        }
+        if (tok_out.Operation.AccessToken.Handle != 0ULL) {
+          ::CloseHandle(reinterpret_cast<HANDLE>(
+              static_cast<ULONG_PTR>(tok_out.Operation.AccessToken.Handle)));
+        }
+      }
+    }
+    const EVENT_INFORMATION r1 =
+        MakeSimpleReply(ev1.serial, STATUS_SUCCESS, 1, kFileOpened);
+    ASSERT_EQ(
+        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &r1,
+                         sizeof(r1), nullptr, 0, timeout_ms)
+            .status,
+        STATUS_SUCCESS);
+    ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w1, timeout_ms));
+    ASSERT_TRUE(h1.valid());
+
+    // Missing (already-completed) first entry with unaligned StructSize padded
+    // to 8 bytes must not stop the trailing live entry from completing.
+    auto w2_done = std::make_shared<std::atomic<bool>>(false);
+    auto w2_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+    ASSERT_TRUE(w2.Start([&, w2_done, w2_status] {
+      auto r = OpenNtObject(prefix + L"batch_2.txt",
+                            READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+      w2_status->store(r.status, std::memory_order_release);
+      if (r.ok()) {
+        h2 = std::move(*r.value);
+      }
+      w2_done->store(true, std::memory_order_release);
+    }));
+    CapturedEvent ev2{};
+    std::string ev2_trace;
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        session.disk_handle(), timeout_ms,
+        [](const EVENT_CONTEXT *ev, ULONG len) {
+          return ev->MajorFunction == kIrpMjCreate &&
+                 CreateEventMatchesSuffix(ev, len, L"\\batch_2.txt");
+        },
+        &ev2, &ev2_trace))
+        << ev2_trace << " w2_done=" << w2_done->load(std::memory_order_acquire)
+        << " w2_status="
+        << fstest::core::FormatNtStatus(
+               w2_status->load(std::memory_order_acquire));
+    ASSERT_GT(ev2.serial, ev1.serial);
+    constexpr size_t kUnalignedSize = sizeof(EVENT_INFORMATION) + 3u;
+    constexpr size_t kAlignedStride = (kUnalignedSize + 7u) & ~size_t{7u};
+    std::vector<uint8_t> batch_a(kAlignedStride + sizeof(EVENT_INFORMATION), 0);
+    auto *stale = reinterpret_cast<PEVENT_INFORMATION>(batch_a.data());
+    stale->StructSize = static_cast<ULONG>(kUnalignedSize);
+    stale->SerialNumber = ev1.serial;
+    stale->Status = STATUS_SUCCESS;
+    const EVENT_INFORMATION r2 =
+        MakeSimpleReply(ev2.serial, STATUS_SUCCESS, 2, kFileOpened);
+    std::memcpy(batch_a.data() + kAlignedStride, &r2, sizeof(r2));
+    ASSERT_EQ(
+        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                         batch_a.data(), static_cast<ULONG>(batch_a.size()),
+                         nullptr, 0, timeout_ms)
+            .status,
+        STATUS_SUCCESS);
+    ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w2, timeout_ms));
+    ASSERT_TRUE(h2.valid());
+
+    // STATUS_BUFFER_OVERFLOW on IRP_MJ_QUERY_SECURITY followed by a live create
+    // must complete both entries in one batch.
+    ASSERT_TRUE(w_sec.Start([&] {
+      sec_status = ntdll.NtQuerySecurityObject(
+          h2.get(), OWNER_SECURITY_INFORMATION, nullptr, 0, &sec_needed);
+    }));
+    CapturedEvent ev_sec{};
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        session.disk_handle(), timeout_ms,
+        [](const EVENT_CONTEXT *ev, ULONG) {
+          return ev->MajorFunction == kIrpMjQuerySecurity && ev->Context == 2;
+        },
+        &ev_sec));
+    ASSERT_TRUE(w3.Start([&] {
+      auto r = OpenNtObject(prefix + L"batch_3.txt",
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                            FILE_SYNCHRONOUS_IO_NONALERT);
+      if (r.ok()) {
+        h3 = std::move(*r.value);
+      }
+    }));
+    CapturedEvent ev3{};
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        session.disk_handle(), timeout_ms,
+        [](const EVENT_CONTEXT *ev, ULONG len) {
+          return ev->MajorFunction == kIrpMjCreate &&
+                 CreateEventMatchesSuffix(ev, len, L"\\batch_3.txt");
+        },
+        &ev3));
+    ASSERT_GT(ev3.serial, ev_sec.serial);
+    // Trailing non-matching serials (including duplicates) against a non-empty
+    // pending list must hit single-pass exhaustion without stalling or
+    // disturbing the two live pending IRPs.
+    {
+      std::vector<EVENT_INFORMATION> misses(64);
+      for (size_t i = 0; i < misses.size(); ++i) {
+        misses[i] = MakeSimpleReply(0x7FFFFF00u + static_cast<ULONG>(i / 2u),
+                                    STATUS_SUCCESS);
+      }
+      const FsctlOutcome miss_res = SendFsctlBounded(
+          session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, misses.data(),
+          static_cast<ULONG>(misses.size() * sizeof(EVENT_INFORMATION)),
+          nullptr, 0, timeout_ms);
+      EXPECT_FALSE(miss_res.timed_out);
+      EXPECT_EQ(miss_res.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(miss_res.status);
+    }
+    std::array<EVENT_INFORMATION, 2> batch_b = {{
+        MakeSimpleReply(ev_sec.serial, STATUS_BUFFER_OVERFLOW, 2),
+        MakeSimpleReply(ev3.serial, STATUS_SUCCESS, 3, kFileOpened),
+    }};
+    batch_b[0].BufferLength = 256u;
+    ASSERT_EQ(
+        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                         batch_b.data(), static_cast<ULONG>(sizeof(batch_b)),
+                         nullptr, 0, timeout_ms)
+            .status,
+        STATUS_SUCCESS);
+    ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w_sec, timeout_ms));
+    ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w3, timeout_ms));
+    EXPECT_EQ(sec_status, STATUS_BUFFER_TOO_SMALL)
+        << fstest::core::FormatNtStatus(sec_status);
+    EXPECT_EQ(sec_needed, 256u);
+    EXPECT_TRUE(h3.valid());
+
+    ASSERT_NO_FATAL_FAILURE(
+        RunInvalidReplyHeaderChecks(session.disk_handle(), timeout_ms));
+    stop_guard.ReleaseNow();
+  }
+  h3.reset();
+  h2.reset();
+  h1.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+
+  ASSERT_NO_FATAL_FAILURE(RunNonBatchingRejectionCheck(timeout_ms));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     ProcessAndPullNonBlockingAndInputLengthContract) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const HANDLE disk = session.disk_handle();
+
+  const FsctlOutcome arm = ArmRawSession(disk, timeout_ms);
+  ASSERT_FALSE(arm.timed_out);
+  ASSERT_EQ(arm.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(arm.status);
+  EXPECT_EQ(arm.information, 0u);
+
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> small_out(sizeof(EVENT_CONTEXT), 0);
+  for (const ULONG out_len :
+       {ULONG{1}, static_cast<ULONG>(sizeof(EVENT_CONTEXT) - 1u)}) {
+    const FsctlOutcome res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                         sizeof(probe), small_out.data(), out_len, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_BUFFER_TOO_SMALL)
+        << fstest::core::FormatNtStatus(res.status);
+  }
+
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  bool saw_empty = false;
+  for (int i = 0; i < 32 && !saw_empty; ++i) {
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms);
+    ASSERT_FALSE(res.timed_out);
+    ASSERT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    if (res.information == 0) {
+      saw_empty = true;
+    } else {
+      ForEachPulledEvent(out_buf, res.information,
+                         [&](const EVENT_CONTEXT *ev, ULONG) {
+                           ReplyToIncidentalEvent(disk, ev, timeout_ms);
+                         });
+    }
+  }
+  EXPECT_TRUE(saw_empty);
+
+  const std::vector<uint8_t> zeros(offsetof(EVENT_INFORMATION, Buffer), 0);
+  for (const ULONG in_len :
+       {ULONG{1}, ULONG{64},
+        static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer) - 1u)}) {
+    const FsctlOutcome res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, zeros.data(), in_len,
+                         nullptr, 0, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+  }
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  fstest::core::UniqueHandle h_drain;
+  fstest::core::UniqueHandle h_zero;
+  {
+    ScopedWorker w_drain(timeout_ms);
+    ScopedWorker w_zero(timeout_ms);
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+
+    ASSERT_TRUE(w_drain.Start([&] {
+      auto r = OpenNtObject(prefix + L"nb_drain.txt",
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                            FILE_SYNCHRONOUS_IO_NONALERT);
+      if (r.ok()) {
+        h_drain = std::move(*r.value);
+      }
+    }));
+    CapturedEvent drained{};
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        disk, timeout_ms,
+        [](const EVENT_CONTEXT *ev, ULONG len) {
+          return ev->MajorFunction == kIrpMjCreate &&
+                 CreateEventMatchesSuffix(ev, len, L"\\nb_drain.txt");
+        },
+        &drained));
+    // Non-blocking pull with a non-zero undersized output buffer must fail
+    // with STATUS_BUFFER_TOO_SMALL before completing the attached reply (if
+    // completed with STATUS_ACCESS_DENIED here, h_drain below would be
+    // invalid).
+    {
+      EVENT_INFORMATION bad_nb_reply =
+          MakeSimpleReply(drained.serial, STATUS_ACCESS_DENIED, 1);
+      bad_nb_reply.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+      uint8_t tiny_out = 0;
+      const FsctlOutcome bad_nb =
+          SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &bad_nb_reply,
+                           static_cast<ULONG>(sizeof(bad_nb_reply)), &tiny_out,
+                           static_cast<ULONG>(sizeof(tiny_out)), timeout_ms);
+      EXPECT_FALSE(bad_nb.timed_out);
+      EXPECT_EQ(bad_nb.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(bad_nb.status);
+    }
+    const EVENT_INFORMATION reply =
+        MakeSimpleReply(drained.serial, STATUS_SUCCESS, 1, kFileOpened);
+    ASSERT_EQ(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                               sizeof(reply), nullptr, 0, timeout_ms)
+                  .status,
+              STATUS_SUCCESS);
+    std::string drain_trace;
+    ASSERT_TRUE(JoinWhilePumping(disk, &w_drain, timeout_ms, &drain_trace))
+        << drain_trace << " serial=" << drained.serial;
+    ASSERT_TRUE(h_drain.valid());
+
+    // Zero-length input remains accepted on the blocking pull path.
+    ASSERT_TRUE(w_zero.Start([&] {
+      auto r = OpenNtObject(prefix + L"nb_zero_in.txt",
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                            FILE_SYNCHRONOUS_IO_NONALERT);
+      if (r.ok()) {
+        h_zero = std::move(*r.value);
+      }
+    }));
+    bool saw_zero_in = false;
+    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+    while (!saw_zero_in && ::GetTickCount64() < deadline) {
+      const FsctlOutcome res = SendFsctlBounded(
+          disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, out_buf.data(),
+          static_cast<ULONG>(out_buf.size()), timeout_ms);
+      ASSERT_FALSE(res.timed_out);
+      ASSERT_EQ(res.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(res.status);
+      ForEachPulledEvent(
+          out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG len) {
+            if (ev->MajorFunction == kIrpMjCreate &&
+                CreateEventMatchesSuffix(ev, len, L"\\nb_zero_in.txt")) {
+              saw_zero_in = true;
+            }
+            ReplyToIncidentalEvent(disk, ev, timeout_ms);
+          });
+    }
+    EXPECT_TRUE(saw_zero_in);
+    ASSERT_TRUE(JoinWhilePumping(disk, &w_zero, timeout_ms));
+    EXPECT_TRUE(h_zero.valid());
+    stop_guard.ReleaseNow();
+  }
+  h_zero.reset();
+  h_drain.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartNormalizesMountPointsAndEnforcesBaseVolumeGuid) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const wchar_t upper =
+      static_cast<wchar_t>(std::towupper(slot.drive_letter()));
+  const wchar_t lower =
+      static_cast<wchar_t>(std::towlower(slot.drive_letter()));
+  const std::wstring bare_lower(1, lower);
+  const std::wstring bare_upper(1, upper);
+  const std::wstring colon_lower = bare_lower + L":";
+  const std::wstring colon_upper = bare_upper + L":";
+  const std::wstring slash_lower = bare_lower + L":\\";
+
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyDriveNormalizationVariant(global.value->get(), slot, bare_lower,
+                                      colon_upper, slash_lower, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyDriveNormalizationVariant(global.value->get(), slot, colon_lower,
+                                      bare_upper, slash_lower, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyDriveNormalizationVariant(global.value->get(), slot, slash_lower,
+                                      bare_upper, colon_upper, timeout_ms));
+
+  {
+    MountSlot dir_slot;
+    ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+    SlotAbandonGuard dir_guard(&dir_slot);
+    RawEventStartParams dir_params;
+    dir_params.mount_point = dir_slot.mount_point();
+    EVENT_DRIVER_INFO dir_info{};
+    const FsctlOutcome dir_out = SendPackedEventStart(
+        global.value->get(), PackEventStart(dir_params), &dir_info, timeout_ms);
+    ASSERT_FALSE(dir_out.timed_out);
+    ASSERT_EQ(dir_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(dir_out.status);
+    ExpectEventDriverInfoHeader(dir_info, static_cast<ULONG>(DOKAN_MOUNTED));
+    EXPECT_EQ(dir_info.ActualDriveLetter, L'\0');
+    ExpectEventStartFailedInfo("duplicate_dir_mount", global.value->get(),
+                               PackEventStart(dir_params), timeout_ms);
+    ReleaseDeviceByDriverInfo(dir_info, timeout_ms);
+    ASSERT_TRUE(WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms));
+    dir_guard.Disarm();
+  }
+
+  static constexpr GUID kCustomGuid = {
+      0x11223344u,
+      0x5566u,
+      0x7788u,
+      {0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x01u}};
+  {
+    RawEventStartParams custom_params;
+    custom_params.mount_point = slot.mount_point();
+    custom_params.base_volume_guid = kCustomGuid;
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome out = SendPackedEventStart(
+        global.value->get(), PackEventStart(custom_params), &info, timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_MOUNTED));
+    const std::wstring expected_guid =
+        FormatGuidWithMountId(kCustomGuid, info.MountId);
+    const std::wstring dev_name = ExtractDriverDeviceName(info);
+    EXPECT_NE(dev_name.find(expected_guid), std::wstring::npos)
+        << "device=" << fstest::core::WideToUtf8(dev_name)
+        << " expected_guid=" << fstest::core::WideToUtf8(expected_guid);
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  }
+
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered, &error)) << error;
+  auto attr_global =
+      OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(attr_global.ok())
+      << fstest::core::FormatWin32Error(attr_global.error);
+  auto preopen = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*attr_global.value));
+  const std::wstring mp = slot.mount_point();
+  struct PrivilegedStartCase {
+    const char *label;
+    GUID base_guid;
+    ULONG64 flags;
+  };
+  const std::array<PrivilegedStartCase, 3> privileged_cases = {{
+      {"filtered_admin_custom_guid", kCustomGuid, 0ULL},
+      {"filtered_admin_debug_lock", GUID{}, DOKAN_EVENT_DEBUG_LOCK},
+      {"filtered_admin_debug_oplocks", GUID{}, DOKAN_EVENT_DEBUG_OPLOCKS},
+  }};
+  for (const auto &tc : privileged_cases) {
+    RunImpersonatedCheck(
+        tc.label, filtered.get(), /*is_primary=*/true, timeout_ms,
+        [preopen, mp, tc, timeout_ms](std::string *detail_out) {
+          RawEventStartParams params;
+          params.mount_point = mp;
+          params.base_volume_guid = tc.base_guid;
+          params.flags = tc.flags;
+          EVENT_DRIVER_INFO info{};
+          const FsctlOutcome out = SendPackedEventStart(
+              preopen->get(), PackEventStart(params), &info, timeout_ms);
+          if (out.ok() && info.Status == DOKAN_MOUNTED) {
+            ReleaseDeviceByDriverInfo(info, timeout_ms);
+            WaitUntilMountAbsent(mp, timeout_ms);
+          }
+          if (out.timed_out || out.status != STATUS_ACCESS_DENIED) {
+            *detail_out = "FSCTL_EVENT_START returned timed_out=" +
+                          std::to_string(out.timed_out ? 1 : 0) +
+                          " status=" + fstest::core::FormatNtStatus(out.status);
+            return false;
+          }
+          return true;
+        });
+  }
+  slot_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateContextFcbIdIsNonZeroMonotonicAndSharedAcrossOpens) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_EQ(ArmRawSession(session.disk_handle(), timeout_ms).status,
+            STATUS_SUCCESS);
+
+  auto pump_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+  auto st = std::make_shared<FcbIdPumpState>();
+  st->disk = std::move(*pump_disk.value);
+  st->timeout_ms = timeout_ms;
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  fstest::core::UniqueHandle h_a1;
+  fstest::core::UniqueHandle h_a2;
+  fstest::core::UniqueHandle h_b;
+  fstest::core::UniqueHandle h_c;
+  {
+    ScopedWorker pump(timeout_ms);
+    RawSessionStopGuard stop_guard(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump.Start([st] { RunFcbIdPump(st); }));
+
+    auto open_one = [&](const wchar_t *name, fstest::core::UniqueHandle *out) {
+      auto r = OpenNtObject(prefix + name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+      ASSERT_TRUE(r.ok()) << fstest::core::WideToUtf8(name) << ": "
+                          << fstest::core::FormatNtStatus(r.status);
+      *out = std::move(*r.value);
+    };
+    ASSERT_NO_FATAL_FAILURE(open_one(L"fcb_id_a.txt", &h_a1));
+    ASSERT_NO_FATAL_FAILURE(open_one(L"fcb_id_a.txt", &h_a2));
+    ASSERT_NO_FATAL_FAILURE(open_one(L"fcb_id_b.txt", &h_b));
+    ASSERT_NO_FATAL_FAILURE(open_one(L"fcb_id_c.txt", &h_c));
+
+    stop_guard.ReleaseNow();
+    ASSERT_TRUE(pump.Join(timeout_ms));
+  }
+  h_c.reset();
+  h_b.reset();
+  h_a2.reset();
+  h_a1.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+
+  std::lock_guard<std::mutex> lock(st->mu);
+  ASSERT_GE(st->ids_a.size(), 2u);
+  ASSERT_GE(st->ids_b.size(), 1u);
+  ASSERT_GE(st->ids_c.size(), 1u);
+  EXPECT_GT(st->ids_a[0], 0ULL);
+  for (const ULONG64 id : st->ids_a) {
+    EXPECT_EQ(id, st->ids_a[0]);
+  }
+  EXPECT_GT(st->ids_b[0], st->ids_a[0]);
+  EXPECT_GT(st->ids_c[0], st->ids_b[0]);
 }
 
 }  // namespace

@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/wire_validate.h"
 #include "core/volume_label.h"
 #include "dokan.h"
 #include "network.h"
@@ -51,7 +52,7 @@ void DokanMaybeLogOplockRequest(__in PDOKAN_LOGGER Logger,
   }
   // Don't log via the Event Log unless flagged on (which should never be the
   // case by default).
-  if (!DokanOpLockDebugEnabled()) {
+  if (!DokanOpLockDebugEnabled(Fcb->Vcb->Dcb)) {
     return;
   }
   if (FsControlCode == FSCTL_REQUEST_OPLOCK) {
@@ -75,7 +76,7 @@ void DokanMaybeLogOplockResult(__in PDOKAN_LOGGER Logger,
                                __in ULONG RequestedLevel,
                                __in ULONG Flags,
                                __in NTSTATUS Status) {
-  if (!DokanOpLockDebugEnabled()) {
+  if (!DokanOpLockDebugEnabled(Fcb->Vcb->Dcb)) {
     return;
   }
   if (FsControlCode == FSCTL_REQUEST_OPLOCK) {
@@ -472,7 +473,8 @@ static NTSTATUS DokanWaitAndPullEvents(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_NO_SUCH_DEVICE;
   }
   // 3 - Flag the device as having workers starting to pull events.
-  RequestContext->Vcb->HasEventWait = TRUE;
+  WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
+                (CHAR)TRUE);
 
   LARGE_INTEGER timeout;
   PLARGE_INTEGER timeoutPtr = NULL;
@@ -500,37 +502,115 @@ static NTSTATUS DokanWaitAndPullEvents(__in PREQUEST_CONTEXT RequestContext,
   return PullEvents(RequestContext, &Dcb->NotifyEvent);
 }
 
+typedef struct _DOKAN_PULL_INPUT {
+  ULONG WaitTimeoutMs;
+  ULONG Flags;
+  ULONG SerialNumber;
+  BOOLEAN HasReply;
+} DOKAN_PULL_INPUT, *PDOKAN_PULL_INPUT;
+
+static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
+                                    __out PDOKAN_PULL_INPUT Parsed) {
+  RtlZeroMemory(Parsed, sizeof(*Parsed));
+  ULONG inputBufferLength =
+      RequestContext->IrpSp->Parameters.DeviceIoControl.InputBufferLength;
+  if (inputBufferLength == 0) {
+    return STATUS_SUCCESS;
+  }
+  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  if (inputBufferLength < minHeaderSize) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PEVENT_INFORMATION eventInfo =
+      (PEVENT_INFORMATION)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (eventInfo == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  uint32_t advance = 0;
+  ULONG firstStructSize = eventInfo->StructSize;
+  if (!DokanCoreValidateReplyFrame(firstStructSize, minHeaderSize,
+                                   inputBufferLength, &advance)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  Parsed->WaitTimeoutMs = eventInfo->PullEventTimeoutMs;
+  Parsed->Flags = eventInfo->Flags;
+  Parsed->SerialNumber = eventInfo->SerialNumber;
+  if (Parsed->SerialNumber == 0) {
+    if (firstStructSize < inputBufferLength) {
+      return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+  }
+  Parsed->HasReply = TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanPullEventsNonBlocking(__in PREQUEST_CONTEXT RequestContext,
+                                           __in PDokanDCB Dcb,
+                                           __in ULONG OutputBufferLength) {
+  if (!ExAcquireRundownProtection(&Dcb->PullEventRundown)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  NTSTATUS pullStatus = STATUS_NO_SUCH_DEVICE;
+  if (RequestContext->Vcb != NULL &&
+      !IsUnmountPendingVcb(RequestContext->Vcb)) {
+    WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
+                  (CHAR)TRUE);
+    if (OutputBufferLength >= sizeof(EVENT_CONTEXT)) {
+      pullStatus = PullEvents(RequestContext, &Dcb->NotifyEvent);
+    } else {
+      RequestContext->Irp->IoStatus.Information = 0;
+      pullStatus = STATUS_SUCCESS;
+    }
+  }
+  ExReleaseRundownProtection(&Dcb->PullEventRundown);
+  return pullStatus;
+}
+
 NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
-  // 1 - Complete the optional event.
-  // Main pull thread will not have events to complete when:
-  // * The file system just started and it is the first pull.
-  // * The event completed had no answer to send like Close().
-  // Other threads from the pool will have an EVENT_INFORMATION
-  // to complete that include the wait timeout for new events.
-  NTSTATUS status = DokanCompleteIrp(RequestContext);
-  if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_SUCCESS) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to process IRP");
+  // 1 - Validate and snapshot the optional reply header before completing IRPs.
+  // A 0-byte input buffer or SerialNumber == 0 with exact frame size skips
+  // DokanCompleteIrp (used on the initial pull, non-blocking probes, or after
+  // requests with no kernel reply such as Close()).
+  DOKAN_PULL_INPUT input;
+  NTSTATUS status = DokanParsePullInput(RequestContext, &input);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Invalid pull input buffer");
     return status;
   }
 
+  const BOOLEAN nonBlocking = (input.Flags & DOKAN_EVENT_INFO_NONBLOCKING) != 0;
+  ULONG outputBufferLength =
+      RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+  if (nonBlocking && outputBufferLength != 0 &&
+      outputBufferLength < sizeof(EVENT_CONTEXT)) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (input.HasReply) {
+    status = DokanCompleteIrp(RequestContext);
+    if (!NT_SUCCESS(status)) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Failed to process IRP");
+      return status;
+    }
+  }
+
+  PDokanDCB dcb = RequestContext->Dcb;
+  if (nonBlocking) {
+    return DokanPullEventsNonBlocking(RequestContext, dcb, outputBufferLength);
+  }
+
   // 2 - Ensure we have enough space to at least store an event before waiting.
-  if (RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength <
-      sizeof(EVENT_CONTEXT)) {
+  if (outputBufferLength < sizeof(EVENT_CONTEXT)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "No output buffer provided");
     return status;
   }
 
-  PEVENT_INFORMATION eventInfo =
-      (PEVENT_INFORMATION)(RequestContext->Irp->AssociatedIrp.SystemBuffer);
-  ULONG waitTimeoutMs =
-      status == STATUS_BUFFER_TOO_SMALL ? 0 : eventInfo->PullEventTimeoutMs;
-
-  PDokanDCB dcb = RequestContext->Dcb;
   if (!ExAcquireRundownProtection(&dcb->PullEventRundown)) {
     return STATUS_NO_SUCH_DEVICE;
   }
   NTSTATUS pullStatus =
-      DokanWaitAndPullEvents(RequestContext, dcb, waitTimeoutMs);
+      DokanWaitAndPullEvents(RequestContext, dcb, input.WaitTimeoutMs);
   ExReleaseRundownProtection(&dcb->PullEventRundown);
   return pullStatus;
 }

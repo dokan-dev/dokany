@@ -94,6 +94,15 @@ BOOLEAN StartsWithVolumeGuidPrefix(__in const UNICODE_STRING* Str);
 // drive letter.
 BOOLEAN IsMountPointDriveLetter(__in const UNICODE_STRING* MountPoint);
 
+// Normalizes a raw user-mode mount point into Dest (without truncation):
+// - "" -> ""
+// - "X", "X:", or "X:\" (ASCII letter) -> "\DosDevices\X:" (uppercased)
+// - strings of length >= 4 -> "\DosDevices\<RawMountPoint>"
+// Returns FALSE for malformed short strings (< 4 chars) or insufficient Dest.
+BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
+                                 _Out_writes_opt_z_(DestChars) PWCHAR Dest,
+                                 __in SIZE_T DestChars);
+
 // Replace the Prefix if present by the NewPrefix in the UNICODE_STRING Str.
 // With HasPrefix enabled, the function will fail if Prefix is not present.
 PUNICODE_STRING ChangePrefix(const UNICODE_STRING* Str,

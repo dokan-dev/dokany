@@ -46,6 +46,7 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
 
   EVENT_INFORMATION tokenEvent;
   ZeroMemory(&tokenEvent, sizeof(tokenEvent));
+  tokenEvent.StructSize = sizeof(EVENT_INFORMATION);
   tokenEvent.SerialNumber = IoEvent->EventContext->SerialNumber;
 
   DWORD returnedLength = 0;
@@ -68,9 +69,18 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
   }
 
   if (ioctlOk) {
-    if (tokenEvent.Operation.AccessToken.Handle != NULL &&
-        tokenEvent.Operation.AccessToken.Handle != INVALID_HANDLE_VALUE) {
-      token = tokenEvent.Operation.AccessToken.Handle;
+    ULONG64 rawHandle = tokenEvent.Operation.AccessToken.Handle;
+    BOOL handleInRange = rawHandle != 0 && rawHandle != ~(ULONG64)0;
+#ifndef _WIN64
+    handleInRange = handleInRange && rawHandle <= (ULONG64)MAXULONG_PTR;
+#endif
+    if (handleInRange) {
+      HANDLE candidate = (HANDLE)(ULONG_PTR)rawHandle;
+      if (candidate != NULL && candidate != INVALID_HANDLE_VALUE) {
+        token = candidate;
+      } else {
+        lastError = ERROR_INVALID_HANDLE;
+      }
     } else {
       lastError = ERROR_INVALID_HANDLE;
     }

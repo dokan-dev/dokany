@@ -22,16 +22,50 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <stddef.h>
 
-bool DokanCoreCalcReplySize(uint32_t min_struct_size, uint32_t buffer_offset,
-                            uint32_t buffer_length, uint32_t *out_size) {
-  if (out_size == NULL) {
+bool DokanCoreValidateReplyFrame(uint32_t struct_size, uint32_t min_header_size,
+                                 uint32_t remaining_bytes,
+                                 uint32_t *out_advance) {
+  if (out_advance == NULL) {
     return false;
   }
-  *out_size = 0;
-  if (buffer_length > UINT32_MAX - buffer_offset) {
+  *out_advance = 0;
+  if (struct_size < min_header_size || struct_size > UINT32_MAX - 7u ||
+      struct_size > remaining_bytes) {
     return false;
   }
-  uint32_t total = buffer_offset + buffer_length;
-  *out_size = (total > min_struct_size) ? total : min_struct_size;
+  if (struct_size == remaining_bytes) {
+    *out_advance = struct_size;
+    return true;
+  }
+  uint32_t aligned = (struct_size + 7u) & ~7u;
+  if (aligned > remaining_bytes) {
+    return false;
+  }
+  *out_advance = aligned;
   return true;
+}
+
+bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,
+                                   uint32_t buffer_length,
+                                   bool reads_inline_buffer) {
+  if (struct_size < buffer_offset) {
+    return false;
+  }
+  if (!reads_inline_buffer) {
+    return true;
+  }
+  return buffer_length <= struct_size - buffer_offset;
+}
+
+bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
+                                    uint32_t offset, uint32_t length,
+                                    uint32_t max_length) {
+  if (header_size > total_bytes) {
+    return false;
+  }
+  if (length == 0) {
+    return offset == 0;
+  }
+  return length <= max_length && offset >= header_size &&
+         offset <= total_bytes && length <= total_bytes - offset;
 }

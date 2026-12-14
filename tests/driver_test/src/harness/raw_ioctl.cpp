@@ -331,6 +331,14 @@ bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
                  fstest::core::FormatNtStatus(res.status);
     return false;
   }
+  if (raw.StructSize != sizeof(VOLUME_METRICS) || raw.Reserved != 0) {
+    *error_out =
+        "FSCTL_GET_VOLUME_METRICS returned unexpected header "
+        "(StructSize=" +
+        std::to_string(raw.StructSize) +
+        ", Reserved=" + std::to_string(raw.Reserved) + ")";
+    return false;
+  }
   metrics_out->normal_gc_cycles = raw.NormalFcbGarbageCollectionCycles;
   metrics_out->normal_gc_passes = raw.NormalFcbGarbageCollectionPasses;
   metrics_out->forced_gc_passes = raw.ForcedFcbGarbageCollectionPasses;
@@ -369,36 +377,83 @@ FsctlOutcome ReleaseMountByNameRaw(HANDLE global_handle,
                           timeout_ms);
 }
 
+std::vector<uint8_t> PackEventStart(const RawEventStartParams &params) {
+  static_assert(kDefaultDriverVersion == DOKAN_DRIVER_VERSION);
+  static_assert(DOKAN_DRIVER_MINOR_VERSION == 0u);
+  static_assert(DOKAN_DISK_FILE_SYSTEM == 0);
+  const size_t mp_bytes = params.mount_point.size() * sizeof(WCHAR);
+  const size_t unc_bytes = params.unc_name.size() * sizeof(WCHAR);
+  const size_t sd_bytes = params.volume_security_descriptor.size();
+  size_t total = sizeof(EVENT_START);
+  size_t mp_offset = 0;
+  size_t unc_offset = 0;
+  size_t sd_offset = 0;
+  if (mp_bytes > 0) {
+    mp_offset = total;
+    total += mp_bytes;
+  }
+  if (unc_bytes > 0) {
+    unc_offset = total;
+    total += unc_bytes;
+  }
+  if (sd_bytes > 0) {
+    total = (total + 7u) & ~size_t{7u};
+    sd_offset = total;
+    total += sd_bytes;
+  }
+  std::vector<uint8_t> buf(total, 0);
+  auto *hdr = reinterpret_cast<PEVENT_START>(buf.data());
+  hdr->StructSize = sizeof(EVENT_START);
+  hdr->UserVersion = params.user_version;
+  hdr->MinorVersion = params.minor_version;
+  hdr->DeviceType = params.device_type;
+  hdr->Flags = params.flags;
+  hdr->RequestedFeatures = params.requested_features;
+  hdr->IrpTimeout = params.irp_timeout;
+  hdr->FcbGarbageCollectionIntervalMs = params.gc_interval_ms;
+  hdr->BaseVolumeGuid = params.base_volume_guid;
+  if (mp_bytes > 0) {
+    hdr->MountPointOffset = static_cast<ULONG>(mp_offset);
+    hdr->MountPointLength = static_cast<ULONG>(mp_bytes);
+    std::memcpy(buf.data() + mp_offset, params.mount_point.data(), mp_bytes);
+  }
+  if (unc_bytes > 0) {
+    hdr->UNCNameOffset = static_cast<ULONG>(unc_offset);
+    hdr->UNCNameLength = static_cast<ULONG>(unc_bytes);
+    std::memcpy(buf.data() + unc_offset, params.unc_name.data(), unc_bytes);
+  }
+  if (sd_bytes > 0) {
+    hdr->VolumeSecurityDescriptorOffset = static_cast<ULONG>(sd_offset);
+    hdr->VolumeSecurityDescriptorLength = static_cast<ULONG>(sd_bytes);
+    std::memcpy(buf.data() + sd_offset,
+                params.volume_security_descriptor.data(), sd_bytes);
+  }
+  return buf;
+}
+
 RawDriverSession::~RawDriverSession() { Release(15000); }
 
-bool RawDriverSession::Start(std::wstring_view mount_point, ULONG event_flags,
+bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
                              ULONG gc_interval_ms, DWORD timeout_ms,
                              std::string *error_out) {
   Release(timeout_ms);
-  if (mount_point.size() >= std::extent_v<decltype(EVENT_START::MountPoint)>) {
-    *error_out = "Mount point exceeds EVENT_START::MountPoint capacity.";
-    return false;
-  }
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   if (!global.ok()) {
     *error_out = "Failed to open Dokan global device: " +
                  fstest::core::FormatWin32Error(global.error);
     return false;
   }
-  std::vector<uint8_t> start_storage(sizeof(EVENT_START), 0);
-  auto *start = reinterpret_cast<PEVENT_START>(start_storage.data());
-  start->UserVersion = DOKAN_DRIVER_VERSION;
-  start->DeviceType = DOKAN_DISK_FILE_SYSTEM;
-  start->Flags = event_flags;
-  start->FcbGarbageCollectionIntervalMs = gc_interval_ms;
-  if (!mount_point.empty()) {
-    std::wmemcpy(start->MountPoint, mount_point.data(), mount_point.size());
-  }
+  RawEventStartParams params;
+  params.flags = event_flags;
+  params.gc_interval_ms = gc_interval_ms;
+  params.mount_point = std::wstring(mount_point);
+  const std::vector<uint8_t> start_storage = PackEventStart(params);
 
   EVENT_DRIVER_INFO driver_info{};
   const FsctlOutcome res = SendFsctlBounded(
-      global.value->get(), FSCTL_EVENT_START, start, sizeof(EVENT_START),
-      &driver_info, sizeof(driver_info), timeout_ms);
+      global.value->get(), FSCTL_EVENT_START, start_storage.data(),
+      static_cast<ULONG>(start_storage.size()), &driver_info,
+      sizeof(driver_info), timeout_ms);
   if (!res.ok()) {
     *error_out =
         "FSCTL_EVENT_START failed: " + fstest::core::FormatNtStatus(res.status);
@@ -412,10 +467,12 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG event_flags,
   }
   mount_point_ = std::wstring(mount_point);
   info_.driver_version = driver_info.DriverVersion;
+  info_.minor_version = driver_info.MinorVersion;
   info_.status = driver_info.Status;
   info_.flags = driver_info.Flags;
   info_.device_number = driver_info.DeviceNumber;
   info_.mount_id = driver_info.MountId;
+  info_.supported_features = driver_info.SupportedFeatures;
   info_.device_name = ExtractFixedWide(driver_info.DeviceName,
                                        std::size(driver_info.DeviceName));
   info_.actual_drive_letter = driver_info.ActualDriveLetter;

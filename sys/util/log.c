@@ -569,7 +569,7 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
     InsertTailList(&g_DokanLogEntryList.Log, &logEntry->ListEntry);
 
     if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
-        requestContext->Vcb->HasEventWait &&
+        DokanHasEventWait(requestContext->Vcb) &&
         !IsVcbUnmountingQuiet(requestContext->Vcb)) {
       PopDokanLogEntry(requestContext, requestContext->Vcb);
     }

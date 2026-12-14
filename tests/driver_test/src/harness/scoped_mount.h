@@ -42,7 +42,7 @@ struct MountConfig {
   MountKind kind = MountKind::kDriveLetter;
   std::wstring explicit_mount_point;
   std::wstring unc_name;
-  ULONG extra_options = 0;
+  ULONG64 extra_options = 0;
   ULONG timeout_ms = 0;
   ULONG allocation_unit_size = 4096;
   ULONG sector_size = 512;

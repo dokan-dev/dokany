@@ -35,18 +35,6 @@
           "reason": "IOCTL_DISK_GET_LENGTH_INFO returns hardcoded 500 MiB instead of DOKAN_DEFAULT_DISK_SIZE (1 GiB).",
           "gap": "GAP-26"
         },
-        "IoctlSecurityAndBoundsSuite.EventProcessNPullRejectsTrailingBatchFragment": {
-          "reason": "DokanCompleteIrp breaks on trailing batch fragments smaller than EVENT_INFORMATION with badUsageByCaller = TRUE while leaving the return status as STATUS_SUCCESS.",
-          "gap": "GAP-24"
-        },
-        "IoctlSecurityAndBoundsSuite.EventStartRejectsMalformedVolumeSecurityDescriptor": {
-          "reason": "DokanEventStart skips RtlValidRelativeSecurityDescriptor validation before ZwSetSecurityObject, mounting a volume whose VolumeSecurityDescriptorLength truncates the DACL (#1401).",
-          "gap": "GAP-25"
-        },
-        "IoctlSecurityAndBoundsSuite.EventStartRejectsOversizedVolumeSecurityDescriptorLength": {
-          "reason": "DokanEventStart does not check VolumeSecurityDescriptorLength against VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE before passing the descriptor to ZwSetSecurityObject (#1401).",
-          "gap": "GAP-25"
-        },
         "IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength": {
           "reason": "DokanGlobalEventRelease checks (Length / sizeof(WCHAR)) < 4 before checking WCHAR alignment, so odd byte lengths in {1, 3, 5, 7} release the mount (#1401).",
           "gap": "GAP-05"
@@ -136,11 +124,6 @@
         "PagingAndFcbLockSuite.VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb": {
           "reason": "DokanDispatchCleanup sets DOKAN_FCB_STATE_DELETE_PENDING on root-handle-relative $INDEX_ALLOCATION alias FCBs (and root-relative opens omit the leading backslash in Fcb->FileName) (#1459).",
           "gap": "GAP-10"
-        },
-        "TeardownAndMountSuite.MountCallbackGuaranteesDispatchReady": {
-          "reason": "Startup race: DokanCreateFileSystem invokes Mounted before pull threads set Vcb->HasEventWait, leaving early opens with FsContext2 == NULL (#1488).",
-          "gap": "GAP-04",
-          "allow_xpass": true
         },
         "TeardownAndMountSuite.PreMountWindowRejectsSystemVolumeInformationCaseInsensitively": {
           "reason": "Pre-mount System Volume Information rejection in DokanDispatchCreate uses case-sensitive StartsWith, returning STATUS_SUCCESS dummy handles for case variants.",

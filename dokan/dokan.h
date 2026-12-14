@@ -246,26 +246,26 @@ extern "C" {
 /** @{ */
 
 /** Enable ouput debug message */
-#define DOKAN_OPTION_DEBUG 1
+#define DOKAN_OPTION_DEBUG 1ULL
 /** Enable ouput debug message to stderr */
-#define DOKAN_OPTION_STDERR (1 << 1)
+#define DOKAN_OPTION_STDERR (1ULL << 1)
 /**
  * Enable the use of alternate stream paths in the form
  * <file-name>:<stream-name>. If this is not specified then the driver will
  * fail any attempt to access a path with a colon.
  */
-#define DOKAN_OPTION_ALT_STREAM (1 << 2)
+#define DOKAN_OPTION_ALT_STREAM (1ULL << 2)
 /** Enable mount drive as write-protected */
-#define DOKAN_OPTION_WRITE_PROTECT (1 << 3)
+#define DOKAN_OPTION_WRITE_PROTECT (1ULL << 3)
 /** Use network drive - Dokan network provider needs to be installed and a \ref DOKAN_OPTIONS.UNCName provided */
-#define DOKAN_OPTION_NETWORK (1 << 4)
+#define DOKAN_OPTION_NETWORK (1ULL << 4)
 /**
  * Use removable drive
  * Be aware that on some environments, the userland application will be denied
  * to communicate with the drive which will result in a unwanted unmount.
  * \see <a href="https://github.com/dokan-dev/dokany/issues/843">Issue #843</a>
  */
-#define DOKAN_OPTION_REMOVABLE (1 << 5)
+#define DOKAN_OPTION_REMOVABLE (1ULL << 5)
 /**
  * Use Windows Mount Manager.
  * This option is highly recommended to use for better system integration
@@ -273,7 +273,7 @@ extern "C" {
  * If a drive letter is used but is busy, Mount manager will assign one for us and 
  * \ref DOKAN_OPERATIONS.Mounted parameters will contain the new mount point.
  */
-#define DOKAN_OPTION_MOUNT_MANAGER (1 << 6)
+#define DOKAN_OPTION_MOUNT_MANAGER (1ULL << 6)
 /**
  * Mount the drive on current session only
  * Note: As Windows process only have on sessionID which is here used to define
@@ -282,31 +282,31 @@ extern "C" {
  * non-network \ref DOKAN_OPTION_MOUNT_MANAGER mounts, which are always globally
  * visible. See issue #1196
  */
-#define DOKAN_OPTION_CURRENT_SESSION (1 << 7)
+#define DOKAN_OPTION_CURRENT_SESSION (1ULL << 7)
 /** Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it
  */
-#define DOKAN_OPTION_FILELOCK_USER_MODE (1 << 8)
+#define DOKAN_OPTION_FILELOCK_USER_MODE (1ULL << 8)
 /**
  * Enable Case sensitive path.
  * By default all path are case insensitive.
  * For case sensitive: \c \\dir\\File and \c \\diR\\file are different files
  * but for case insensitive they are the same.
  */
-#define DOKAN_OPTION_CASE_SENSITIVE (1 << 9)
+#define DOKAN_OPTION_CASE_SENSITIVE (1ULL << 9)
 /** Allows unmounting of network drive via explorer */
-#define DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE (1 << 10)
+#define DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE (1ULL << 10)
 /**
  * Forward the kernel driver global and volume logs to the userland.
  * Can be very slow if single thread is enabled.
  */
-#define DOKAN_OPTION_DISPATCH_DRIVER_LOGS (1 << 11)
+#define DOKAN_OPTION_DISPATCH_DRIVER_LOGS (1ULL << 11)
 /**
  * Pull batches of events from the driver instead of a single one and execute
  * them parallelly. This option should only be used on computers with low cpu
  * count and userland filesystem taking time to process requests (like remote
  * storage).
  */
-#define DOKAN_OPTION_ALLOW_IPC_BATCHING (1 << 12)
+#define DOKAN_OPTION_ALLOW_IPC_BATCHING (1ULL << 12)
 
 /** @} */
 
@@ -382,7 +382,7 @@ typedef struct _DOKAN_MOUNT_POINT_INFO {
   /** Session ID of the mounting process, or \c (ULONG)-1 for all sessions. */
   ULONG SessionId;
   /** Bitmask of mount options active on this mount point. */
-  ULONG MountOptions;
+  ULONG64 MountOptions;
 } DOKAN_MOUNT_POINT_INFO, *PDOKAN_MOUNT_POINT_INFO;
 
 /**
@@ -423,7 +423,7 @@ typedef struct _DOKAN_OPTIONS {
   /** Only use a single thread to process events. This is highly not recommended as can easily create a bottleneck. */
   BOOLEAN SingleThread;
   /** Features enabled for the mount. See \ref DOKAN_OPTION. */
-  ULONG Options;
+  ULONG64 Options;
   /** FileSystem can store anything here. */
   ULONG64 GlobalContext;
   /**

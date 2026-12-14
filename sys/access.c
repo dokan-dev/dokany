@@ -143,7 +143,13 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    GET_IRP_BUFFER_OR_LEAVE(RequestContext->Irp, eventInfo);
+    eventInfo = GetValidatedEventInfoInput(RequestContext->Irp);
+    if (eventInfo == NULL) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Invalid EVENT_INFORMATION input header");
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
     outBufferLen =
         RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
     if (outBufferLen != sizeof(EVENT_INFORMATION)) {
@@ -200,7 +206,11 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    eventInfo->Operation.AccessToken.Handle = handle;
+    ULONG serialNumber = eventInfo->SerialNumber;
+    RtlZeroMemory(eventInfo, sizeof(*eventInfo));
+    eventInfo->StructSize = sizeof(EVENT_INFORMATION);
+    eventInfo->SerialNumber = serialNumber;
+    eventInfo->Operation.AccessToken.Handle = (ULONG64)(ULONG_PTR)handle;
     RequestContext->Irp->IoStatus.Information = sizeof(EVENT_INFORMATION);
     status = STATUS_SUCCESS;
 

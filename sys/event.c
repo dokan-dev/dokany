@@ -461,9 +461,14 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
   }
 
   if (EventContext) {
-    EventContext->SerialNumber =
-        InterlockedIncrement((LONG*)&RequestContext->Dcb->SerialNumber);
-    irpEntry->SerialNumber = EventContext->SerialNumber;
+    ULONG serialNumber =
+        (ULONG)InterlockedIncrement((LONG *)&RequestContext->Dcb->SerialNumber);
+    if (serialNumber == 0) {
+      serialNumber = (ULONG)InterlockedIncrement(
+          (LONG *)&RequestContext->Dcb->SerialNumber);
+    }
+    EventContext->SerialNumber = serialNumber;
+    irpEntry->SerialNumber = serialNumber;
   }
 
   // WDM Best Practice: Initialize IRP state and link structures BEFORE setting
@@ -660,26 +665,206 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
                    irpEntry->RequestContext.Irp->IoStatus.Status);
 }
 
-static BOOLEAN TryGetEventInfoSize(__in ULONG MajorFunction,
-                                   __in PEVENT_INFORMATION EventInfo,
-                                   __out PULONG EventInfoSize) {
+static BOOLEAN ValidateMatchedReplyPayloadLocked(
+    __in PIRP_ENTRY IrpEntry, __in PEVENT_INFORMATION EventInfo,
+    __in ULONG MinHeaderSize) {
+  // Canceled entries with Irp == NULL may reference freed stack locations; skip
+  // IrpSp inspection and let DetachMatchedIrpLocked discard the entry.
+  if (IrpEntry->RequestContext.Irp == NULL ||
+      IrpEntry->RequestContext.IrpSp == NULL) {
+    return TRUE;
+  }
+  ULONG majorFunction = IrpEntry->RequestContext.IrpSp->MajorFunction;
   // For writes, BufferLength carries bytes written rather than inline Buffer
   // bytes. For QuerySecurity buffer-overflow replies, BufferLength reports the
   // required security descriptor size rather than inline payload bytes.
-  if (MajorFunction == IRP_MJ_WRITE ||
-      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
-       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
-    *EventInfoSize = sizeof(EVENT_INFORMATION);
-    return TRUE;
+  BOOLEAN readsInlineBuffer = majorFunction != IRP_MJ_WRITE &&
+                              !(majorFunction == IRP_MJ_QUERY_SECURITY &&
+                                EventInfo->Status == STATUS_BUFFER_OVERFLOW);
+  return (BOOLEAN)DokanCoreValidateReplyPayload(
+      EventInfo->StructSize, MinHeaderSize, EventInfo->BufferLength,
+      readsInlineBuffer != FALSE);
+}
+
+typedef struct _PENDING_IRP_SCAN {
+  PLIST_ENTRY Cursor;
+  PLIST_ENTRY Stop;
+  BOOLEAN WrappedOnce;
+  BOOLEAN Exhausted;
+} PENDING_IRP_SCAN, *PPENDING_IRP_SCAN;
+
+// PendingIrp.ListHead is ordered cyclically ascending by unsigned SerialNumber
+// (with 0 skipped), so start at the minimum serial once per batch to walk in
+// strictly O(frames + pending) time under PendingIrp.ListLock.
+static VOID InitPendingIrpScanLocked(__in PLIST_ENTRY ListHead,
+                                     __out PPENDING_IRP_SCAN Scan) {
+  RtlZeroMemory(Scan, sizeof(*Scan));
+  if (IsListEmpty(ListHead)) {
+    Scan->Exhausted = TRUE;
+    return;
   }
-  uint32_t computedSize = 0;
-  if (!DokanCoreCalcReplySize(sizeof(EVENT_INFORMATION),
-                              FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]),
-                              EventInfo->BufferLength, &computedSize)) {
-    return FALSE;
+  ULONG headSerial =
+      CONTAINING_RECORD(ListHead->Flink, IRP_ENTRY, ListEntry)->SerialNumber;
+  ULONG tailSerial =
+      CONTAINING_RECORD(ListHead->Blink, IRP_ENTRY, ListEntry)->SerialNumber;
+  if (headSerial <= tailSerial) {
+    Scan->Cursor = ListHead->Flink;
+    Scan->Stop = ListHead;
+    Scan->WrappedOnce = TRUE;
+    return;
   }
-  *EventInfoSize = computedSize;
-  return TRUE;
+  ULONG prevSerial = headSerial;
+  PLIST_ENTRY entry = ListHead->Flink->Flink;
+  while (entry != ListHead) {
+    ULONG currentSerial =
+        CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry)->SerialNumber;
+    if (currentSerial < prevSerial) {
+      break;
+    }
+    prevSerial = currentSerial;
+    entry = entry->Flink;
+  }
+  if (entry == ListHead) {
+    Scan->Exhausted = TRUE;
+    return;
+  }
+  Scan->Cursor = entry;
+  Scan->Stop = entry;
+}
+
+static VOID AdvancePendingIrpScanLocked(__in PLIST_ENTRY ListHead,
+                                        __inout PPENDING_IRP_SCAN Scan,
+                                        __in PLIST_ENTRY Next) {
+  Scan->Cursor = Next;
+  if (Scan->Cursor == ListHead) {
+    if (Scan->WrappedOnce) {
+      Scan->Exhausted = TRUE;
+      return;
+    }
+    Scan->WrappedOnce = TRUE;
+    Scan->Cursor = ListHead->Flink;
+  }
+  if (Scan->WrappedOnce && Scan->Cursor == Scan->Stop) {
+    Scan->Exhausted = TRUE;
+  }
+}
+
+static PIRP_ENTRY FindPendingIrpBySerialLocked(__in PLIST_ENTRY ListHead,
+                                               __inout PPENDING_IRP_SCAN Scan,
+                                               __in ULONG SerialNumber) {
+  while (!Scan->Exhausted) {
+    PIRP_ENTRY candidate =
+        CONTAINING_RECORD(Scan->Cursor, IRP_ENTRY, ListEntry);
+    if (candidate->SerialNumber == SerialNumber) {
+      return candidate;
+    }
+    if (candidate->SerialNumber > SerialNumber) {
+      return NULL;
+    }
+    AdvancePendingIrpScanLocked(ListHead, Scan, Scan->Cursor->Flink);
+  }
+  return NULL;
+}
+
+static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
+                                   __in PEVENT_INFORMATION EventInfo,
+                                   __inout PLIST_ENTRY PagingList,
+                                   __inout PLIST_ENTRY CompleteList,
+                                   __inout PLIST_ENTRY ForceCancelList) {
+  RemoveEntryList(&IrpEntry->ListEntry);
+  if (IrpEntry->RequestContext.Irp == NULL) {
+    // This IRP is already canceled; just discard it.
+    ASSERT(IrpEntry->CancelRoutineFreeMemory == FALSE);
+    DokanFreeIrpEntry(IrpEntry);
+  } else if (IrpEntry->RequestContext.ForcedCanceled) {
+    // DokanCreateIrpCancelRoutine already ran and set ForcedCanceled, expecting
+    // the timeout thread to call DokanCancelCreateIrp. After unlinking from
+    // PendingIrp.ListHead, defer cancellation off the pull thread here.
+    IrpEntry->RequestContext.Irp->Tail.Overlay
+        .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+    InsertTailList(ForceCancelList, &IrpEntry->ListEntry);
+  } else if (IoSetCancelRoutine(IrpEntry->RequestContext.Irp, NULL) == NULL) {
+    // Cancellation is already in progress, and the cancel routine will run as
+    // soon as we release the lock.
+    InitializeListHead(&IrpEntry->ListEntry);
+    IrpEntry->CancelRoutineFreeMemory = TRUE;
+  } else {
+    // Clear DRIVER_CONTEXT_IRP_ENTRY so CancelRoutine cannot double-complete.
+    IrpEntry->RequestContext.Irp->Tail.Overlay
+        .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+    IrpEntry->EventInfo = EventInfo;
+    if (DokanIsPagingIoIrp(IrpEntry)) {
+      InsertTailList(PagingList, &IrpEntry->ListEntry);
+    } else {
+      InsertTailList(CompleteList, &IrpEntry->ListEntry);
+    }
+  }
+}
+
+static NTSTATUS CollectReplyBatchLocked(
+    __in PDOKAN_LOGGER Logger, __in PDokanDCB Dcb, __in PCHAR Buffer,
+    __in ULONG BufferLength, __in ULONG MinHeaderSize,
+    __inout PLIST_ENTRY PagingList, __inout PLIST_ENTRY CompleteList,
+    __inout PLIST_ENTRY ForceCancelList, __out PBOOLEAN BadUsageByCaller) {
+  PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
+  PENDING_IRP_SCAN scan;
+  InitPendingIrpScanLocked(listHead, &scan);
+  ULONG offset = 0;
+  ULONG lastSerialNumber = 0;
+  *BadUsageByCaller = FALSE;
+
+  while (offset < BufferLength) {
+    ULONG remaining = BufferLength - offset;
+    if (remaining < MinHeaderSize) {
+      *BadUsageByCaller = TRUE;
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Truncated EVENT_INFORMATION entry in batch.");
+    }
+    PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)(Buffer + offset);
+    uint32_t advance = 0;
+    if (!DokanCoreValidateReplyFrame(eventInfo->StructSize, MinHeaderSize,
+                                     remaining, &advance)) {
+      *BadUsageByCaller = TRUE;
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Invalid EVENT_INFORMATION StructSize in batch.");
+    }
+    if (!Dcb->AllowIpcBatching && advance < remaining) {
+      *BadUsageByCaller = TRUE;
+      return DokanLogError(
+          Logger, STATUS_INVALID_PARAMETER,
+          L"Unexpected batch reply with batching flagged off.");
+    }
+    if (eventInfo->SerialNumber == 0 ||
+        eventInfo->SerialNumber < lastSerialNumber) {
+      *BadUsageByCaller = TRUE;
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Reply batch has zero or unsorted serial number.");
+    }
+    lastSerialNumber = eventInfo->SerialNumber;
+
+    PIRP_ENTRY irpEntry =
+        FindPendingIrpBySerialLocked(listHead, &scan, eventInfo->SerialNumber);
+    if (irpEntry != NULL) {
+      if (!ValidateMatchedReplyPayloadLocked(irpEntry, eventInfo,
+                                             MinHeaderSize)) {
+        *BadUsageByCaller = TRUE;
+        return DokanLogError(
+            Logger, STATUS_INVALID_PARAMETER,
+            L"Full EVENT_INFORMATION size too large for passed-in buffer.");
+      }
+      PLIST_ENTRY next = irpEntry->ListEntry.Flink;
+      if (scan.Stop == &irpEntry->ListEntry) {
+        scan.Stop = next;
+      }
+      if (scan.Cursor == &irpEntry->ListEntry) {
+        AdvancePendingIrpScanLocked(listHead, &scan, next);
+      }
+      DetachMatchedIrpLocked(irpEntry, eventInfo, PagingList, CompleteList,
+                             ForceCancelList);
+    }
+    offset += advance;
+  }
+  return STATUS_SUCCESS;
 }
 
 // When user-mode file system application returns EventInformation,
@@ -689,33 +874,28 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject, 0);
   KIRQL oldIrql;
   NTSTATUS result = STATUS_SUCCESS;
-  PLIST_ENTRY thisEntry, nextEntry, listHead;
+  PLIST_ENTRY listHead;
   PIRP_ENTRY irpEntry;
   LIST_ENTRY pagingList;
   LIST_ENTRY completeList;
   LIST_ENTRY forceCancelList;
-  ULONG offset = 0;
-  ULONG eventInfoSize = 0;
-  ULONG lastSerialNumber = 0;
-  PEVENT_INFORMATION eventInfo = NULL;
   BOOLEAN badUsageByCaller = FALSE;
   ULONG bufferLength = 0;
   PCHAR buffer = NULL;
 
-  if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+  if (RequestContext->Vcb == NULL || IsUnmountPendingVcb(RequestContext->Vcb)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted");
     return STATUS_NO_SUCH_DEVICE;
   }
 
+  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
   bufferLength =
       RequestContext->IrpSp->Parameters.DeviceIoControl.InputBufferLength;
-  if (bufferLength < sizeof(EVENT_INFORMATION)) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Wrong input buffer length");
-    return STATUS_BUFFER_TOO_SMALL;
-  }
-
   buffer = (PCHAR)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  ASSERT(buffer != NULL);
+  if (bufferLength < minHeaderSize || buffer == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Wrong input buffer length");
+    return STATUS_INVALID_PARAMETER;
+  }
 
   InitializeListHead(&pagingList);
   InitializeListHead(&completeList);
@@ -723,100 +903,9 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
 
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);
-
-  // search corresponding IRP through pending IRP list
-  listHead = &RequestContext->Dcb->PendingIrp.ListHead;
-  for (thisEntry = listHead->Flink; thisEntry != listHead;
-       thisEntry = nextEntry) {
-    nextEntry = thisEntry->Flink;
-    irpEntry = CONTAINING_RECORD(thisEntry, IRP_ENTRY, ListEntry);
-    eventInfo = (PEVENT_INFORMATION)(buffer + offset);
-    if (eventInfo->SerialNumber < lastSerialNumber) {
-      // This would be a coding error in the DLL.
-      result = DokanLogError(&logger,
-                             STATUS_INVALID_PARAMETER,
-                             L"Reply batch not sorted by serial number.");
-      badUsageByCaller = TRUE;
-      break;
-    }
-    lastSerialNumber = eventInfo->SerialNumber;
-    if (irpEntry->SerialNumber != eventInfo->SerialNumber) {
-      continue;
-    }
-    if (!TryGetEventInfoSize(irpEntry->RequestContext.IrpSp->MajorFunction,
-                             eventInfo, &eventInfoSize) ||
-        eventInfoSize > bufferLength - offset) {
-      result = DokanLogError(
-          &logger, STATUS_INVALID_PARAMETER,
-          L"Full EVENT_INFORMATION size too large for passed-in buffer.");
-      badUsageByCaller = TRUE;
-      break;
-    }
-    RemoveEntryList(thisEntry);
-    if (irpEntry->RequestContext.Irp == NULL) {
-      // This IRP is already canceled; just discard it.
-      ASSERT(irpEntry->CancelRoutineFreeMemory == FALSE);
-      DokanFreeIrpEntry(irpEntry);
-    } else if (irpEntry->RequestContext.ForcedCanceled) {
-      // DokanCreateIrpCancelRoutine already ran and set ForcedCanceled,
-      // expecting the timeout thread to call DokanCancelCreateIrp. We have
-      // removed the entry from PendingIrp.ListHead above, so the timeout
-      // thread can no longer find it. We must call DokanCancelCreateIrp here
-      // instead. The cancel routine already cleared IoSetCancelRoutine, so we
-      // only need to clear DRIVER_CONTEXT_IRP_ENTRY and queue the entry.
-      irpEntry->RequestContext.Irp->Tail.Overlay
-          .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
-      InsertTailList(&forceCancelList, thisEntry);
-    } else if (IoSetCancelRoutine(irpEntry->RequestContext.Irp, NULL) == NULL) {
-      // Cancellation is already in progress, and the cancel routine will run as
-      // soon as we release the lock.
-      InitializeListHead(&irpEntry->ListEntry);
-      irpEntry->CancelRoutineFreeMemory = TRUE;
-    } else {
-      // IrpEntry is saved here for CancelRoutine
-      // Clear it to prevent to be completed by CancelRoutine twice
-      irpEntry->RequestContext.Irp->Tail.Overlay
-          .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
-      irpEntry->EventInfo = eventInfo;
-      if (DokanIsPagingIoIrp(irpEntry)) {
-        InsertTailList(&pagingList, thisEntry);
-      } else {
-        InsertTailList(&completeList, thisEntry);
-      }
-    }
-    offset += eventInfoSize;
-    // Batching is currently not allowed for buffer overflow replies, and the
-    // checks below don't work for them. Essentially, if user mode populated a
-    // partial object, it has no way of indicating the real size of that
-    // EVENT_INFORMATION object, other than the size passed to DeviceIoControl
-    // externally to the buffer.
-    if (eventInfo->Status == STATUS_BUFFER_OVERFLOW) {
-      break;
-    }
-    // Don't loop if batching is not enabled; there should only be one reply at
-    // a time in that case.
-    if (!RequestContext->Dcb->AllowIpcBatching) {
-      if (offset < bufferLength) {
-        result = DokanLogError(
-            &logger,
-            STATUS_INVALID_PARAMETER,
-            L"Unexpected batch reply with batching flagged off.");
-        badUsageByCaller = TRUE;
-      }
-      break;
-    }
-    // Don't loop if this is the last reply in the batch.
-    if (offset == bufferLength) {
-      break;
-    }
-    // Don't loop if the next thing in the batch is a fragment of an
-    // EVENT_INFORMATION object.
-    if (bufferLength - offset < sizeof(EVENT_INFORMATION)) {
-      DokanLogInfo(&logger, L"Wrong input buffer length.");
-      badUsageByCaller = TRUE;
-      break;
-    }
-  }
+  result = CollectReplyBatchLocked(
+      &logger, RequestContext->Dcb, buffer, bufferLength, minHeaderSize,
+      &pagingList, &completeList, &forceCancelList, &badUsageByCaller);
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
 
   const BOOLEAN hadMatched = !IsListEmpty(&pagingList) ||
@@ -968,17 +1057,199 @@ VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
 }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
+typedef struct _PARSED_EVENT_START {
+  EVENT_START Header;
+  PWCHAR MountPoint;
+  PWCHAR UNCName;
+  PWCHAR NormalizedMountPoint;
+  PSECURITY_DESCRIPTOR VolumeSecurityDescriptor;
+  BOOLEAN CapacityExceeded;
+} PARSED_EVENT_START, *PPARSED_EVENT_START;
+
+static VOID FreeParsedEventStart(__inout PPARSED_EVENT_START Parsed) {
+  if (Parsed->MountPoint != NULL) {
+    DokanFree(Parsed->MountPoint);
+    Parsed->MountPoint = NULL;
+  }
+  if (Parsed->UNCName != NULL) {
+    DokanFree(Parsed->UNCName);
+    Parsed->UNCName = NULL;
+  }
+  if (Parsed->NormalizedMountPoint != NULL) {
+    DokanFree(Parsed->NormalizedMountPoint);
+    Parsed->NormalizedMountPoint = NULL;
+  }
+  if (Parsed->VolumeSecurityDescriptor != NULL) {
+    DokanFree(Parsed->VolumeSecurityDescriptor);
+    Parsed->VolumeSecurityDescriptor = NULL;
+  }
+}
+
+static BOOLEAN IsZeroGuid(__in const GUID *Guid) {
+  static const GUID kZeroGuid = {0};
+  return RtlCompareMemory(Guid, &kZeroGuid, sizeof(GUID)) == sizeof(GUID);
+}
+
+static VOID FillEventDriverInfoHeader(__out PEVENT_DRIVER_INFO DriverInfo,
+                                      __in ULONG Status) {
+  RtlZeroMemory(DriverInfo, sizeof(*DriverInfo));
+  DriverInfo->StructSize = sizeof(EVENT_DRIVER_INFO);
+  DriverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
+  DriverInfo->MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
+  DriverInfo->Status = Status;
+  DriverInfo->SupportedFeatures = DOKAN_SUPPORTED_FEATURES;
+}
+
+static NTSTATUS CompleteEventStartFailed(__in PREQUEST_CONTEXT RequestContext) {
+  PEVENT_DRIVER_INFO driverInfo =
+      (PEVENT_DRIVER_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
+  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
+  RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS CopyValidatedStartWideSlice(
+    __in_bcount(TotalBytes) const UCHAR *Raw, __in ULONG HeaderSize,
+    __in ULONG TotalBytes, __in ULONG Offset, __in ULONG Length,
+    __in ULONG MaxCapacityBytes, __deref_out_opt PWCHAR *OutString,
+    __inout PBOOLEAN CapacityExceeded) {
+  *OutString = NULL;
+  if (!DokanCoreValidateTrailingSlice(HeaderSize, TotalBytes, Offset, Length,
+                                      TotalBytes)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((Length % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (Length > MaxCapacityBytes) {
+    *CapacityExceeded = TRUE;
+    return STATUS_SUCCESS;
+  }
+  PWCHAR buf = DokanAllocZero((SIZE_T)Length + sizeof(WCHAR));
+  if (buf == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (Length > 0) {
+    RtlCopyMemory(buf, Raw + Offset, Length);
+    if (DokanSearchStringChar(buf, Length, L'\0') != -1) {
+      DokanFree(buf);
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+  *OutString = buf;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS CopyValidatedStartSecurityDescriptor(
+    __in_bcount(TotalBytes) const UCHAR *Raw, __in ULONG HeaderSize,
+    __in ULONG TotalBytes, __in ULONG Offset, __in ULONG Length,
+    __deref_out_opt PSECURITY_DESCRIPTOR *OutSd) {
+  *OutSd = NULL;
+  if (!DokanCoreValidateTrailingSlice(HeaderSize, TotalBytes, Offset, Length,
+                                      TotalBytes)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (Length == 0) {
+    return STATUS_SUCCESS;
+  }
+  if (Length < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+      Length > VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+  PVOID sd = DokanAllocZero(Length);
+  if (sd == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  RtlCopyMemory(sd, Raw + Offset, Length);
+  if (!RtlValidRelativeSecurityDescriptor(sd, Length,
+                                          /*RequiredInformation=*/0)) {
+    DokanFree(sd);
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+  *OutSd = sd;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
+                                       __out PPARSED_EVENT_START Parsed) {
+  // The EVENT_START wire format is variable-length; internal DOKAN_CONTROL and
+  // mount-point storage currently caps the accepted string length without
+  // silent truncation.
+  const ULONG maxMountPointBytes =
+      (MAXIMUM_FILENAME_LENGTH - 1) * sizeof(WCHAR);
+  const ULONG maxUncNameBytes =
+      (RTL_FIELD_SIZE(DOKAN_CONTROL, UNCName) / sizeof(WCHAR) - 1) *
+      sizeof(WCHAR);
+  RtlZeroMemory(Parsed, sizeof(*Parsed));
+  ULONG inBufferLen = GetProvidedInputSize(RequestContext->Irp);
+  const UCHAR *raw =
+      (const UCHAR *)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  RtlCopyMemory(&Parsed->Header, raw, sizeof(EVENT_START));
+  if (Parsed->Header.StructSize < sizeof(EVENT_START) ||
+      Parsed->Header.StructSize > inBufferLen) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  NTSTATUS status = CopyValidatedStartWideSlice(
+      raw, Parsed->Header.StructSize, inBufferLen,
+      Parsed->Header.MountPointOffset, Parsed->Header.MountPointLength,
+      maxMountPointBytes, &Parsed->MountPoint, &Parsed->CapacityExceeded);
+  if (NT_SUCCESS(status)) {
+    status = CopyValidatedStartWideSlice(
+        raw, Parsed->Header.StructSize, inBufferLen,
+        Parsed->Header.UNCNameOffset, Parsed->Header.UNCNameLength,
+        maxUncNameBytes, &Parsed->UNCName, &Parsed->CapacityExceeded);
+  }
+  if (NT_SUCCESS(status)) {
+    status = CopyValidatedStartSecurityDescriptor(
+        raw, Parsed->Header.StructSize, inBufferLen,
+        Parsed->Header.VolumeSecurityDescriptorOffset,
+        Parsed->Header.VolumeSecurityDescriptorLength,
+        &Parsed->VolumeSecurityDescriptor);
+  }
+  if (NT_SUCCESS(status)) {
+    Parsed->NormalizedMountPoint =
+        DokanAllocZero(MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR));
+    if (Parsed->NormalizedMountPoint == NULL) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+  }
+  if (!NT_SUCCESS(status)) {
+    FreeParsedEventStart(Parsed);
+  }
+  return status;
+}
+
+static NTSTATUS ResolveBaseVolumeGuid(__in PREQUEST_CONTEXT RequestContext,
+                                      __in const GUID *RequestedGuid,
+                                      __in BOOLEAN IsDriveLetter,
+                                      __out GUID *OutGuid) {
+  if (IsZeroGuid(RequestedGuid)) {
+    static const GUID kDriveBaseGuid = DOKAN_BASE_GUID;
+    static const GUID kDirBaseGuid = DOKAN_DIRECTORY_MOUNTING_BASE_GUID;
+    *OutGuid = IsDriveLetter ? kDriveBaseGuid : kDirBaseGuid;
+    return STATUS_SUCCESS;
+  }
+  if (!DokanIsCallerPrivileged(RequestContext)) {
+    return STATUS_ACCESS_DENIED;
+  }
+  *OutGuid = *RequestedGuid;
+  return STATUS_SUCCESS;
+}
+
 // start event dispatching
 NTSTATUS
 DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
+  ULONG inBufferLen;
   ULONG outBufferLen;
-  PEVENT_START eventStart = NULL;
+  PARSED_EVENT_START parsed;
   PEVENT_DRIVER_INFO driverInfo = NULL;
   PDokanDCB dcb = NULL;
   NTSTATUS status;
   DEVICE_TYPE deviceType;
   ULONG deviceCharacteristics = 0;
-  WCHAR *baseGuidString;
+  WCHAR *baseGuidString = NULL;
   GUID baseGuid = DOKAN_BASE_GUID;
   UNICODE_STRING unicodeGuid;
   ULONG deviceNamePos;
@@ -995,70 +1266,95 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   DokanLogInfo(&logger, L"Entered event start.");
   DOKAN_LOG_FINE_IRP(RequestContext, "Event start");
 
-  // We just use eventStart variable for his type size calculation here
-  GET_IRP_BUFFER(RequestContext->Irp, eventStart);
-
+  inBufferLen = GetProvidedInputSize(RequestContext->Irp);
   outBufferLen =
       RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-  if (outBufferLen != sizeof(EVENT_DRIVER_INFO) || !eventStart) {
+  if (inBufferLen < sizeof(EVENT_START) ||
+      outBufferLen < sizeof(EVENT_DRIVER_INFO) ||
+      RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
     return DokanLogError(
         &logger, STATUS_INSUFFICIENT_RESOURCES,
         L"Buffer IN/OUT received do not match the expected size.");
   }
 
-  eventStart = DokanAlloc(sizeof(EVENT_START));
+  status = ParseEventStartRequest(RequestContext, &parsed);
+  if (!NT_SUCCESS(status)) {
+    return DokanLogError(&logger, status,
+                         L"Invalid EVENT_START payload in event start.");
+  }
   baseGuidString = DokanAllocZero(64 * sizeof(WCHAR));
-  if (eventStart == NULL || baseGuidString == NULL) {
-    if (eventStart)
-      DokanFree(eventStart);
-    if (baseGuidString)
-      DokanFree(baseGuidString);
+  if (baseGuidString == NULL) {
+    FreeParsedEventStart(&parsed);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate buffers in event start.");
   }
 
-  RtlCopyMemory(eventStart, RequestContext->Irp->AssociatedIrp.SystemBuffer,
-                sizeof(EVENT_START));
-  if (eventStart->UserVersion != DOKAN_DRIVER_VERSION) {
+  if (parsed.Header.UserVersion != DOKAN_DRIVER_VERSION) {
     DokanLogInfo(&logger, L"Driver version check in event start failed.");
     startFailure = TRUE;
   }
-
-  if (DokanSearchStringChar(eventStart->MountPoint,
-                        sizeof(eventStart->MountPoint), '\0') == -1 ||
-      DokanSearchStringChar(eventStart->UNCName,
-                        sizeof(eventStart->UNCName), '\0') == -1) {
-    DokanLogInfo(&logger, L"MountPoint / UNCName provided are not null "
-                          L"terminated in event start.");
+  if (parsed.CapacityExceeded) {
+    DokanLogInfo(&logger,
+                 L"MountPoint or UNCName exceeded internal storage capacity.");
+    startFailure = TRUE;
+  }
+  if (!DokanValidateNetworkMountRequest(&parsed.Header, &logger)) {
+    startFailure = TRUE;
+  }
+  if (!parsed.CapacityExceeded &&
+      !DokanNormalizeMountPoint(parsed.MountPoint, parsed.NormalizedMountPoint,
+                                MAXIMUM_FILENAME_LENGTH)) {
+    DokanLogInfo(&logger, L"MountPoint normalization failed in event start.");
     startFailure = TRUE;
   }
 
-  if (!DokanValidateNetworkMountRequest(eventStart, &logger)) {
-    startFailure = TRUE;
-  }
-
-  driverInfo = RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  driverInfo->Flags = 0;
   if (startFailure) {
-    driverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
-    driverInfo->Status = DOKAN_START_FAILED;
-    RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-    RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
-    return STATUS_SUCCESS;
+    return CompleteEventStartFailed(RequestContext);
   }
+
+  UNICODE_STRING normalizedMountUnicode;
+  RtlInitUnicodeString(&normalizedMountUnicode, parsed.NormalizedMountPoint);
+  isMountPointDriveLetter = IsMountPointDriveLetter(&normalizedMountUnicode);
 
   DOKAN_AUTH_CONTEXT authContext;
   status = DokanCaptureStartAuthContext(RequestContext, &authContext);
   if (!NT_SUCCESS(status)) {
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, status,
                          L"Caller is not authorized to start a mount.");
   }
 
-  switch (eventStart->DeviceType) {
+  status = ResolveBaseVolumeGuid(RequestContext, &parsed.Header.BaseVolumeGuid,
+                                 isMountPointDriveLetter, &baseGuid);
+  if (!NT_SUCCESS(status)) {
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return DokanLogError(
+        &logger, status,
+        L"Caller is not authorized to supply a custom BaseVolumeGuid.");
+  }
+
+  if ((parsed.Header.Flags &
+       (DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_DEBUG_OPLOCKS)) != 0 &&
+      !DokanIsCallerPrivileged(RequestContext)) {
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return DokanLogError(
+        &logger, STATUS_ACCESS_DENIED,
+        L"Caller is not authorized to enable mount debug flags.");
+  }
+
+  parsed.Header.Flags &= ~DOKAN_EVENT_PRIVATE_MASK;
+  // Standard 3.0.0 advertises DOKAN_SUPPORTED_FEATURES == 0ULL and ignores
+  // RequestedFeatures; DOKAN_FEATURE_PRIVATE_MASK stays reserved for
+  // extensions.
+
+  switch (parsed.Header.DeviceType) {
     case DOKAN_DISK_FILE_SYSTEM:
       deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
       break;
@@ -1070,26 +1366,26 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 #endif  // DOKAN_ENABLE_NETWORK_FS
     default:
       DOKAN_LOG_FINE_IRP(RequestContext, "Unknown device type: %d",
-                         eventStart->DeviceType);
+                         parsed.Header.DeviceType);
       deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_REMOVABLE) {
+  if (parsed.Header.Flags & DOKAN_EVENT_REMOVABLE) {
     DOKAN_LOG_FINE_IRP(RequestContext, "DeviceCharacteristics |= FILE_REMOVABLE_MEDIA");
     deviceCharacteristics |= FILE_REMOVABLE_MEDIA;
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_WRITE_PROTECT) {
+  if (parsed.Header.Flags & DOKAN_EVENT_WRITE_PROTECT) {
     DOKAN_LOG_FINE_IRP(RequestContext, "DeviceCharacteristics |= FILE_READ_ONLY_DEVICE");
     deviceCharacteristics |= FILE_READ_ONLY_DEVICE;
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_MOUNT_MANAGER) {
+  if (parsed.Header.Flags & DOKAN_EVENT_MOUNT_MANAGER) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Using Mount Manager");
     useMountManager = TRUE;
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_CURRENT_SESSION) {
+  if (parsed.Header.Flags & DOKAN_EVENT_CURRENT_SESSION) {
     if (useMountManager && !DokanIsNetworkFileSystem(deviceType)) {
       // Mount Manager drive letters and directory reparse points are always
       // globally visible, so keep SessionId as DOKAN_GLOBAL_SESSION_ID to
@@ -1100,14 +1396,10 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     } else {
       ULONG callerSessionId = GetCurrentSessionId(RequestContext);
       if (callerSessionId == DOKAN_GLOBAL_SESSION_ID) {
-        driverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
-        driverInfo->Status = DOKAN_START_FAILED;
-        RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-        RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
         DokanReleaseAuthContext(&authContext);
-        DokanFree(eventStart);
+        FreeParsedEventStart(&parsed);
         DokanFree(baseGuidString);
-        return STATUS_SUCCESS;
+        return CompleteEventStartFailed(RequestContext);
       }
       DOKAN_LOG_FINE_IRP(RequestContext, "Mounting on current session only");
       mountGlobally = FALSE;
@@ -1115,16 +1407,16 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
+  if (parsed.Header.Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
     DOKAN_LOG_FINE_IRP(RequestContext, "FileLock in User Mode");
     fileLockUserMode = TRUE;
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_CASE_SENSITIVE) {
+  if (parsed.Header.Flags & DOKAN_EVENT_CASE_SENSITIVE) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Case sensitive enabled");
   }
 
-  if (eventStart->Flags & DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT) {
+  if (parsed.Header.Flags & DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Network unmount enabled");
   }
 
@@ -1134,40 +1426,30 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   DOKAN_CONTROL dokanControl;
   RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
   RtlStringCchCopyW(dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH,
-                    L"\\DosDevices\\");
-  if (wcslen(eventStart->MountPoint) == 1) {
-    dokanControl.MountPoint[12] = towupper(eventStart->MountPoint[0]);
-    dokanControl.MountPoint[13] = L':';
-    dokanControl.MountPoint[14] = L'\0';
-  } else {
-    RtlStringCchCatW(dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH,
-                     eventStart->MountPoint);
-  }
+                    parsed.NormalizedMountPoint);
   dokanControl.SessionId = sessionId;
-  dokanControl.MountOptions = eventStart->Flags;
+  dokanControl.MountOptions = parsed.Header.Flags;
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Checking for MountPoint %ls",
                      dokanControl.MountPoint);
-  PMOUNT_ENTRY foundPrevEntry =
-      FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
-                     /*ExclusiveLock=*/FALSE);
+  PMOUNT_ENTRY foundPrevEntry = NULL;
+  if (parsed.NormalizedMountPoint[0] != L'\0') {
+    foundPrevEntry = FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
+                                    /*ExclusiveLock=*/FALSE);
+  }
   if (foundPrevEntry != NULL && !useMountManager) {
     // Legacy behavior: fail on existing mount entry with the same mount point.
     // Note: there are edge cases where this entry (which is internal to dokan)
     // may be left around despite the drive being technically unmounted. In such
     // a case, the code outside this driver can't know that. Therefore, it's
     // advisable to set the flag and avoid this branch.
-    driverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
-    driverInfo->Status = DOKAN_START_FAILED;
-    RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-    RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
     ExReleaseResourceLite(&foundPrevEntry->Resource);
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
     DokanReleaseAuthContext(&authContext);
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
-    return STATUS_SUCCESS;
+    return CompleteEventStartFailed(RequestContext);
   }
 
   // Snapshot and pin oldDevice now, then release foundPrevEntry->Resource
@@ -1196,7 +1478,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
     DokanReleaseAuthContext(&authContext);
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, status, L"Failed to convert GUID to string.");
   }
@@ -1206,18 +1488,18 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   InterlockedIncrement((LONG *)&RequestContext->DokanGlobal->MountId);
 
-  if (eventStart->VolumeSecurityDescriptorLength != 0) {
+  if (parsed.Header.VolumeSecurityDescriptorLength != 0) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Using volume security descriptor of length %d",
-                       eventStart->VolumeSecurityDescriptorLength);
+                       "Using volume security descriptor of length %lu",
+                       parsed.Header.VolumeSecurityDescriptorLength);
     deviceCharacteristics |= FILE_DEVICE_SECURE_OPEN;
-    volumeSecurityDescriptor = eventStart->VolumeSecurityDescriptor;
+    volumeSecurityDescriptor = parsed.VolumeSecurityDescriptor;
   }
 
   status = DokanCreateDiskDevice(
       RequestContext->DeviceObject->DriverObject,
-      RequestContext->DokanGlobal->MountId, eventStart->MountPoint,
-      eventStart->UNCName, volumeSecurityDescriptor, sessionId, baseGuidString,
+      RequestContext->DokanGlobal->MountId, parsed.MountPoint, parsed.UNCName,
+      volumeSecurityDescriptor, sessionId, baseGuidString,
       RequestContext->DokanGlobal, deviceType, deviceCharacteristics,
       mountGlobally, useMountManager, &dokanControl);
 
@@ -1228,19 +1510,29 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
     DokanReleaseAuthContext(&authContext);
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, status, L"Disk device creation failed.");
   }
 
+  driverInfo =
+      (PEVENT_DRIVER_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
+
   dcb = dokanControl.Dcb;
   DokanCommitDcbAuthContext(dcb, &authContext);
-  dcb->MountOptions = eventStart->Flags;
+  dokanControl.MountOptions = parsed.Header.Flags;
+  dcb->MountOptions = parsed.Header.Flags;
   dcb->DispatchDriverLogs =
-      (eventStart->Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
+      (parsed.Header.Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
   dcb->AllowIpcBatching =
-      (eventStart->Flags & DOKAN_EVENT_ALLOW_IPC_BATCHING) != 0;
-  isMountPointDriveLetter = IsMountPointDriveLetter(dcb->MountPoint);
+      (parsed.Header.Flags & DOKAN_EVENT_ALLOW_IPC_BATCHING) != 0;
+  ULONG debugSnapshot =
+      (ULONG)InterlockedCompareExchange((volatile LONG *)&g_Debug, 0, 0);
+  dcb->LockDebugEnabled = (parsed.Header.Flags & DOKAN_EVENT_DEBUG_LOCK) != 0 ||
+                          (debugSnapshot & DOKAN_DEBUG_LOCK) != 0;
+  dcb->LogOplocks = (parsed.Header.Flags & DOKAN_EVENT_DEBUG_OPLOCKS) != 0 ||
+                    (debugSnapshot & DOKAN_DEBUG_OPLOCKS) != 0;
 
   if (dcb->DispatchDriverLogs) {
     IncrementVcbLogCacheCount();
@@ -1264,7 +1556,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       dcb->ForceDriveLetterAutoAssignment = TRUE;
     }
     ObDereferenceObject(oldDevice);
-  } else if (eventStart->Flags & DOKAN_EVENT_DRIVE_LETTER_IN_USE) {
+  } else if (parsed.Header.Flags & DOKAN_EVENT_DRIVE_LETTER_IN_USE) {
     // The drive letter is perceived as being in use in user mode, and this
     // driver doesn't own it. In this case we explicitly ask not to use it.
     // Although we ask the mount manager to avoid clobbering existing links
@@ -1285,7 +1577,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (!InsertMountEntry(RequestContext->DokanGlobal, &dokanControl)) {
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     DokanDeleteDeviceObject(RequestContext, dcb);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
@@ -1314,18 +1606,18 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // Set the irp timeout in milliseconds
   // If the IrpTimeout is 0, we assume that the value was not changed
   dcb->IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT;
-  if (eventStart->IrpTimeout > 0) {
-    if (eventStart->IrpTimeout > DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX) {
-      eventStart->IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX;
+  if (parsed.Header.IrpTimeout > 0) {
+    if (parsed.Header.IrpTimeout > DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX) {
+      parsed.Header.IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX;
     }
 
-    if (eventStart->IrpTimeout < DOKAN_IRP_PENDING_TIMEOUT) {
-      eventStart->IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT;
+    if (parsed.Header.IrpTimeout < DOKAN_IRP_PENDING_TIMEOUT) {
+      parsed.Header.IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT;
     }
-    dcb->IrpTimeout = eventStart->IrpTimeout;
+    dcb->IrpTimeout = parsed.Header.IrpTimeout;
   }
   dcb->FcbGarbageCollectionIntervalMs =
-      eventStart->FcbGarbageCollectionIntervalMs;
+      parsed.Header.FcbGarbageCollectionIntervalMs;
   // Sanitize the garbage collection parameter.
   if (dcb->FcbGarbageCollectionIntervalMs > 0) {
     if (dcb->FcbGarbageCollectionIntervalMs
@@ -1341,7 +1633,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
                dcb->MountId, driverInfo->DeviceName);
 
   dcb->UseAltStream = 0;
-  if (eventStart->Flags & DOKAN_EVENT_ALTERNATIVE_STREAM_ON) {
+  if (parsed.Header.Flags & DOKAN_EVENT_ALTERNATIVE_STREAM_ON) {
     DOKAN_LOG_FINE_IRP(RequestContext, "ALT_STREAM_ON");
     dcb->UseAltStream = 1;
   }
@@ -1429,7 +1721,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   ObDereferenceObject(diskDeviceObject);
 
   if (unmountPending) {
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"The device is unmounting before DokanEventStart "
@@ -1446,7 +1738,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       RequestContext->DokanGlobal, &dokanControl, /*ExclusiveLock=*/FALSE);
   if (!mountEntry) {
     // The device was removed right after being mounted and before we finish.
-    DokanFree(eventStart);
+    FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Unable to find mount entry after insert and "
@@ -1483,7 +1775,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
   RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
 
-  DokanFree(eventStart);
+  FreeParsedEventStart(&parsed);
   DokanFree(baseGuidString);
 
   if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
@@ -1572,7 +1864,10 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
   PEVENT_INFORMATION eventInfo = NULL;
   PIRP writeIrp;
 
-  GET_IRP_BUFFER_OR_RETURN(RequestContext->Irp, eventInfo);
+  eventInfo = GetValidatedEventInfoInput(RequestContext->Irp);
+  if (eventInfo == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "EventInfo #%X", eventInfo->SerialNumber);
 

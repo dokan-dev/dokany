@@ -963,7 +963,7 @@ void AssertNoNotify(HANDLE watch_h, bool subtree, DWORD filter,
 }
 
 void RunDriveBroadcastCheck(const char *label, MountKind kind,
-                            ULONG extra_options, const std::wstring &unc_name,
+                            ULONG64 extra_options, const std::wstring &unc_name,
                             bool expect_net) {
   SCOPED_TRACE(label);
   const DWORD timeout_ms = GetTestConfig().timeout_ms;

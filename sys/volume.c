@@ -54,7 +54,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   // eliminate the need for this or pass real defaults in the mount options.
   switch (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass) {
     case FileFsVolumeInformation: {
-      if (RequestContext->Vcb->HasEventWait) {
+      if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
 
@@ -92,7 +92,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
     }
 
     case FileFsSizeInformation: {
-      if (RequestContext->Vcb->HasEventWait) {
+      if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
 
@@ -132,7 +132,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
     }
 
     case FileFsAttributeInformation: {
-      if (RequestContext->Vcb->HasEventWait) {
+      if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
 
@@ -169,7 +169,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
     }
 
     case FileFsFullSizeInformation: {
-      if (RequestContext->Vcb->HasEventWait) {
+      if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
 

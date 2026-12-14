@@ -206,11 +206,7 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
   ULONG renameFlags = 0;
   if (EventContext->Operation.SetFile.FileInformationClass ==
       FileRenameInformationEx) {
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN10_RS1)
     renameFlags = renameInfo->Flags;
-#else
-    renameFlags = (ULONG)renameInfo->ReplaceIfExists;
-#endif
   } else {
     renameFlags =
         renameInfo->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;

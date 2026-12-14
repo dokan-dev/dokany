@@ -162,6 +162,54 @@ BOOLEAN IsMountPointDriveLetter(__in const UNICODE_STRING* MountPoint) {
       (const uint16_t *)MountPoint->Buffer, MountPoint->Length);
 }
 
+BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
+                                 _Out_writes_opt_z_(DestChars) PWCHAR Dest,
+                                 __in SIZE_T DestChars) {
+  static const WCHAR kDosDevicesPrefix[] = L"\\DosDevices\\";
+  const SIZE_T prefixChars = RTL_NUMBER_OF(kDosDevicesPrefix) - 1;
+
+  if (Dest == NULL || DestChars == 0) {
+    return FALSE;
+  }
+  Dest[0] = L'\0';
+  if (RawMountPoint == NULL) {
+    return FALSE;
+  }
+
+  SIZE_T len = 0;
+  if (!NT_SUCCESS(RtlStringCchLengthW(RawMountPoint, DestChars, &len))) {
+    return FALSE;
+  }
+  if (len == 0) {
+    return TRUE;
+  }
+
+  if (len < 4) {
+    WCHAR ch = RawMountPoint[0];
+    BOOLEAN isUpper = (ch >= L'A' && ch <= L'Z');
+    BOOLEAN isLower = (ch >= L'a' && ch <= L'z');
+    if ((!isUpper && !isLower) || (len >= 2 && RawMountPoint[1] != L':') ||
+        (len == 3 && RawMountPoint[2] != L'\\')) {
+      return FALSE;
+    }
+    if (DestChars <= prefixChars + 2) {
+      return FALSE;
+    }
+    RtlCopyMemory(Dest, kDosDevicesPrefix, prefixChars * sizeof(WCHAR));
+    Dest[prefixChars] = isLower ? (WCHAR)(ch - L'a' + L'A') : ch;
+    Dest[prefixChars + 1] = L':';
+    Dest[prefixChars + 2] = L'\0';
+    return TRUE;
+  }
+
+  if (!NT_SUCCESS(RtlStringCchCopyW(Dest, DestChars, kDosDevicesPrefix)) ||
+      !NT_SUCCESS(RtlStringCchCatW(Dest, DestChars, RawMountPoint))) {
+    Dest[0] = L'\0';
+    return FALSE;
+  }
+  return TRUE;
+}
+
 ULONG DokanSearchWcharinUnicodeStringWithUlong(
     __in PUNICODE_STRING inputPUnicodeString, __in WCHAR targetWchar,
     __in ULONG offsetPosition, __in int isIgnoreTargetWchar) {

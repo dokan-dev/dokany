@@ -27,31 +27,124 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 namespace {
 
-TEST(WireValidateTest, CalcReplySizeBoundariesAndOverflow) {
-  uint32_t size = 99;
-  EXPECT_FALSE(DokanCoreCalcReplySize(48, 40, 8, nullptr));
+TEST(WireValidateTest, ValidateReplyFrameBoundariesAlignmentAndOverflow) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kMinHdr = 128u;
+  uint32_t advance = 77u;
 
-  // Clamped at min_struct_size when buffer_offset + len <= min_struct_size.
-  ASSERT_TRUE(DokanCoreCalcReplySize(48, 40, 0, &size));
-  EXPECT_EQ(size, 48u);
-  ASSERT_TRUE(DokanCoreCalcReplySize(48, 40, 7, &size));
-  EXPECT_EQ(size, 48u);
-  ASSERT_TRUE(DokanCoreCalcReplySize(48, 40, 8, &size));
-  EXPECT_EQ(size, 48u);
-  ASSERT_TRUE(DokanCoreCalcReplySize(48, 40, 9, &size));
-  EXPECT_EQ(size, 49u);
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(136u, kMinHdr, 136u, nullptr));
 
-  // Overflow boundary at UINT32_MAX - buffer_offset.
-  const uint32_t max_len = std::numeric_limits<uint32_t>::max() - 40u;
-  ASSERT_TRUE(DokanCoreCalcReplySize(48, 40, max_len, &size));
-  EXPECT_EQ(size, std::numeric_limits<uint32_t>::max());
+  // Below min_header_size zeroes out_advance and fails.
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(0u, kMinHdr, 256u, &advance));
+  EXPECT_EQ(advance, 0u);
+  advance = 5u;
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(127u, kMinHdr, 256u, &advance));
+  EXPECT_EQ(advance, 0u);
 
-  size = 123;
-  EXPECT_FALSE(DokanCoreCalcReplySize(48, 40, max_len + 1u, &size));
-  EXPECT_EQ(size, 0u);
-  EXPECT_FALSE(DokanCoreCalcReplySize(
-      48, 40, std::numeric_limits<uint32_t>::max(), &size));
-  EXPECT_EQ(size, 0u);
+  // Exceeds remaining bytes.
+  advance = 5u;
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(136u, kMinHdr, 135u, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  // Exact trailing frame (aligned and unaligned) advances by struct_size.
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(128u, kMinHdr, 128u, &advance));
+  EXPECT_EQ(advance, 128u);
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(131u, kMinHdr, 131u, &advance));
+  EXPECT_EQ(advance, 131u);
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(136u, kMinHdr, 136u, &advance));
+  EXPECT_EQ(advance, 136u);
+
+  // Non-trailing frames round up to 8 bytes and must still fit in remaining.
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(129u, kMinHdr, 136u, &advance));
+  EXPECT_EQ(advance, 136u);
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(136u, kMinHdr, 272u, &advance));
+  EXPECT_EQ(advance, 136u);
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(137u, kMinHdr, 280u, &advance));
+  EXPECT_EQ(advance, 144u);
+
+  // Unaligned frame whose 8-byte rounding overflows remaining fails.
+  advance = 9u;
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(131u, kMinHdr, 135u, &advance));
+  EXPECT_EQ(advance, 0u);
+  advance = 9u;
+  EXPECT_FALSE(DokanCoreValidateReplyFrame(129u, kMinHdr, 130u, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  // UINT32_MAX - 7u boundary (guard against +7 wraparound).
+  ASSERT_TRUE(DokanCoreValidateReplyFrame(kMaxU32 - 7u, kMinHdr, kMaxU32 - 7u,
+                                          &advance));
+  EXPECT_EQ(advance, kMaxU32 - 7u);
+  ASSERT_TRUE(
+      DokanCoreValidateReplyFrame(kMaxU32 - 7u, kMinHdr, kMaxU32, &advance));
+  EXPECT_EQ(advance, kMaxU32 - 7u);
+
+  advance = 9u;
+  EXPECT_FALSE(
+      DokanCoreValidateReplyFrame(kMaxU32 - 6u, kMinHdr, kMaxU32, &advance));
+  EXPECT_EQ(advance, 0u);
+  advance = 9u;
+  EXPECT_FALSE(
+      DokanCoreValidateReplyFrame(kMaxU32, kMinHdr, kMaxU32, &advance));
+  EXPECT_EQ(advance, 0u);
+}
+
+TEST(WireValidateTest, ValidateReplyPayloadBoundsAndExemptions) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kBufOff = 128u;
+
+  // struct_size < buffer_offset always fails, even when not reading inline.
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(127u, kBufOff, 0u, true));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(127u, kBufOff, 0u, false));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(0u, kBufOff, 0u, false));
+
+  // Header-only frame (struct_size == 128).
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(128u, kBufOff, 0u, true));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(128u, kBufOff, 1u, true));
+
+  // Default 136-byte frame holds up to 8 inline bytes.
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 8u, true));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, 9u, true));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, kMaxU32, true));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff,
+                                             kMaxU32 - kBufOff + 1u, true));
+
+  // Exempt replies (e.g. write bytes written, QuerySecurity required size).
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(128u, kBufOff, kMaxU32, false));
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 65536u, false));
+}
+
+TEST(WireValidateTest, ValidateTrailingSliceBoundariesAndWraparound) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kHdr = 80u;
+
+  // header_size > total_bytes fails even when slice is empty.
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 79u, 0u, 0u, 1024u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 0u, 0u, 0u, 0u));
+
+  // Empty slice requires offset == 0.
+  EXPECT_TRUE(DokanCoreValidateTrailingSlice(kHdr, kHdr, 0u, 0u, 0u));
+  EXPECT_TRUE(DokanCoreValidateTrailingSlice(kHdr, 200u, 0u, 0u, 16u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 200u, kHdr, 0u, 16u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 200u, 1u, 0u, 16u));
+
+  // Valid non-empty slices.
+  EXPECT_TRUE(DokanCoreValidateTrailingSlice(kHdr, 88u, kHdr, 8u, 8u));
+  EXPECT_TRUE(DokanCoreValidateTrailingSlice(kHdr, 200u, 100u, 100u, 100u));
+
+  // Overlaps header, exceeds max_length, or extends past total_bytes.
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 200u, kHdr - 1u, 4u, 64u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 200u, kHdr, 17u, 16u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 88u, kHdr, 9u, 64u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 88u, 89u, 1u, 64u));
+  EXPECT_FALSE(DokanCoreValidateTrailingSlice(kHdr, 88u, 88u, 1u, 64u));
+
+  // Overflow / wraparound at UINT32_MAX.
+  EXPECT_TRUE(
+      DokanCoreValidateTrailingSlice(kHdr, kMaxU32, kMaxU32 - 8u, 8u, kMaxU32));
+  EXPECT_FALSE(
+      DokanCoreValidateTrailingSlice(kHdr, kMaxU32, kMaxU32 - 8u, 9u, kMaxU32));
+  EXPECT_FALSE(
+      DokanCoreValidateTrailingSlice(kHdr, 200u, kMaxU32 - 4u, 16u, kMaxU32));
 }
 
 }  // namespace

@@ -52,7 +52,10 @@ VOID FreeIoBatchBuffer(PDOKAN_IO_BATCH IoBatch);
 PDOKAN_IO_EVENT PopIoEventBuffer();
 VOID PushIoEventBuffer(PDOKAN_IO_EVENT IoEvent);
 
-// Default Event size.
+// Default Event size. AllocAlignedEventResult allocates 64-byte-aligned
+// EVENT_INFORMATION buffers (keeping Buffer at offset 128 64-byte aligned) and
+// must be paired with FreeEventResult.
+PEVENT_INFORMATION AllocAlignedEventResult(size_t Size);
 PEVENT_INFORMATION PopEventResult();
 VOID PushEventResult(PEVENT_INFORMATION EventResult);
 VOID FreeEventResult(PEVENT_INFORMATION EventResult);
