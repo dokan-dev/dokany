@@ -587,17 +587,23 @@ bool RawDriverSession::OpenDiskDevice(std::string *error_out) {
   return true;
 }
 
-bool RawDriverSession::Release(DWORD timeout_ms) {
+bool RawDriverSession::Release(DWORD timeout_ms, bool *primary_succeeded_out) {
+  if (primary_succeeded_out != nullptr) {
+    *primary_succeeded_out = false;
+  }
   if (!active_) {
     disk_handle_.reset();
     return true;
   }
   bool released = false;
-  if (disk_handle_.valid()) {
+  bool primary_ok = false;
+  const bool had_disk_handle = disk_handle_.valid();
+  if (had_disk_handle) {
     const FsctlOutcome res =
         SendFsctlBounded(disk_handle_.get(), FSCTL_EVENT_RELEASE, nullptr, 0,
                          nullptr, 0, timeout_ms);
     released = res.succeeded_strict();
+    primary_ok = released && res.information == 0u;
     disk_handle_.reset();
   }
   if (!released && !info_.device_name.empty()) {
@@ -609,6 +615,9 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
           SendFsctlBounded(opened.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
                            nullptr, 0, timeout_ms);
       released = res.succeeded_strict();
+      if (!had_disk_handle) {
+        primary_ok = released && res.information == 0u;
+      }
     }
   }
   if (!released && !mount_point_.empty()) {
@@ -618,6 +627,9 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
           ReleaseMountByNameRaw(global.value->get(), mount_point_, timeout_ms);
       released = res.succeeded_strict();
     }
+  }
+  if (primary_succeeded_out != nullptr) {
+    *primary_succeeded_out = primary_ok;
   }
   if (!released) {
     const bool still_active =

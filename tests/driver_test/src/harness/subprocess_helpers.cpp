@@ -253,8 +253,9 @@ bool ChildHelperProcess::Wait(DWORD timeout_ms, DWORD *exit_code_out) const {
   if (::WaitForSingleObject(process_.get(), timeout_ms) != WAIT_OBJECT_0) {
     return false;
   }
-  if (exit_code_out != nullptr) {
-    ::GetExitCodeProcess(process_.get(), exit_code_out);
+  if (exit_code_out != nullptr &&
+      ::GetExitCodeProcess(process_.get(), exit_code_out) == FALSE) {
+    return false;
   }
   return true;
 }

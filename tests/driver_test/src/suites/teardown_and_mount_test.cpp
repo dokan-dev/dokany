@@ -1229,9 +1229,11 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
   EXPECT_EQ(qres->full_size.bytes_per_sector,
             static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
 
-  const bool released = session.Release(timeout_ms);
+  bool primary_release = false;
+  const bool released = session.Release(timeout_ms, &primary_release);
   const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
   EXPECT_TRUE(released);
+  EXPECT_TRUE(primary_release);
   EXPECT_TRUE(absent);
   if (released && absent) {
     slot_guard.Disarm();
@@ -1261,9 +1263,11 @@ TEST(TeardownAndMountSuite,
   ASSERT_NO_FATAL_FAILURE(AssertPreMountPathsRejected(
       kCaseVariantPaths, std::size(kCaseVariantPaths), base_nt, timeout_ms));
 
-  const bool released = session.Release(timeout_ms);
+  bool primary_release = false;
+  const bool released = session.Release(timeout_ms, &primary_release);
   const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
   EXPECT_TRUE(released);
+  EXPECT_TRUE(primary_release);
   EXPECT_TRUE(absent);
   if (released && absent) {
     slot_guard.Disarm();
@@ -1367,14 +1371,25 @@ void RunRawPullFiniteTimeoutPhase(const MountSlot &slot, DWORD timeout_ms,
   bool observed_idle_timeout = false;
   constexpr int kMaxIdleAttempts = 10;
   for (int attempt = 0; attempt < kMaxIdleAttempts; ++attempt) {
+    const ULONGLONG t0 = ::GetTickCount64();
     const FsctlOutcome res =
         SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
                          &pull_in, sizeof(pull_in), pull_out.data(),
                          static_cast<ULONG>(pull_out.size()), timeout_ms);
+    const ULONGLONG elapsed_ms = ::GetTickCount64() - t0;
     EXPECT_FALSE(res.timed_out);
     EXPECT_EQ(res.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(res.status);
-    if (res.status == STATUS_SUCCESS && res.information == 0) {
+    if (res.timed_out || res.status != STATUS_SUCCESS) {
+      break;
+    }
+    if (res.information == 0) {
+      // Allow Windows 15.6 ms clock-tick granularity below 100 ms and generous
+      // VM scheduling headroom above while still catching ignored timeouts.
+      EXPECT_GE(elapsed_ms, 75u)
+          << "Finite PullEventTimeoutMs=100 returned too quickly";
+      EXPECT_LE(elapsed_ms, 2000u)
+          << "Finite PullEventTimeoutMs=100 stalled unexpectedly";
       observed_idle_timeout = true;
       break;
     }
@@ -1385,7 +1400,9 @@ void RunRawPullFiniteTimeoutPhase(const MountSlot &slot, DWORD timeout_ms,
   EXPECT_TRUE(observed_idle_timeout)
       << "Never observed idle 0-byte STATUS_SUCCESS on finite timeout pull";
 
-  ASSERT_TRUE(session.Release(timeout_ms));
+  bool primary_release = false;
+  ASSERT_TRUE(session.Release(timeout_ms, &primary_release));
+  EXPECT_TRUE(primary_release);
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   *slot_clean = true;
 }
@@ -1399,6 +1416,22 @@ void RunRawPullUnmountRound(const MountSlot &slot, DWORD timeout_ms,
   ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
       << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  if (num_io_probes > 0) {
+    // Flip Vcb->HasEventWait = TRUE deterministically before launching probes
+    // so io_probes enter DokanEventNotification rather than the pre-wait dummy
+    // handle branch (sys/create.c).
+    EVENT_INFORMATION warmup_in{};
+    warmup_in.StructSize = sizeof(warmup_in);
+    warmup_in.PullEventTimeoutMs = 1;
+    std::vector<uint8_t> warmup_out(EVENT_CONTEXT_MAX_SIZE, 0);
+    const FsctlOutcome warmup =
+        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                         &warmup_in, sizeof(warmup_in), warmup_out.data(),
+                         static_cast<ULONG>(warmup_out.size()), timeout_ms);
+    ASSERT_TRUE(warmup.succeeded_strict())
+        << fstest::core::FormatNtStatus(warmup.status);
+  }
   const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
   const std::wstring probe_nt =
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\storm_probe.txt";
@@ -1418,31 +1451,46 @@ void RunRawPullUnmountRound(const MountSlot &slot, DWORD timeout_ms,
   }
   for (int i = 0; i < num_io_probes; ++i) {
     workers.emplace_back(timeout_ms);
-    ASSERT_TRUE(workers.back().Start([state, probe_nt] {
+    ASSERT_TRUE(workers.back().Start([state, probe_nt, i] {
       if (!state->barrier.ArriveAndWait()) {
         return;
       }
       // Trigger DokanEventNotification concurrently with pullers and unmount;
-      // expected to fail once unmount cancels PendingIrp.
-      static_cast<void>(OpenNtObject(probe_nt,
-                                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                     kShareAll, FILE_SYNCHRONOUS_IO_NONALERT));
+      // with HasEventWait already set and no responder, this must not succeed.
+      auto probe_res =
+          OpenNtObject(probe_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                       FILE_SYNCHRONOUS_IO_NONALERT);
+      if (probe_res.ok()) {
+        state->AddError("io_probe " + std::to_string(i) +
+                        " unexpectedly succeeded with " +
+                        fstest::core::FormatNtStatus(probe_res.status));
+      }
     }));
   }
 
   ASSERT_TRUE(state->barrier.ArriveAndWait());
   ::Sleep(release_delay_ms);
-  ASSERT_TRUE(session.Release(timeout_ms));
+  EXPECT_EQ(state->exited_pullers.load(std::memory_order_acquire), 0)
+      << "Puller(s) exited prematurely before FSCTL_EVENT_RELEASE";
+  bool primary_release = false;
+  ASSERT_TRUE(session.Release(timeout_ms, &primary_release));
+  EXPECT_TRUE(primary_release);
 
   for (size_t i = 0; i < workers.size(); ++i) {
     EXPECT_TRUE(workers[i].Join(timeout_ms))
         << "worker " << i << " stayed blocked after FSCTL_EVENT_RELEASE";
   }
   EXPECT_EQ(state->exited_pullers.load(std::memory_order_acquire), num_pullers);
-  if (num_io_probes == 0 &&
-      state->non_empty_events.load(std::memory_order_relaxed) == 0) {
-    EXPECT_EQ(state->empty_wakes.load(std::memory_order_relaxed), 0)
-        << "Quiet-volume unmount woke puller with 0-byte STATUS_SUCCESS";
+  if (num_io_probes == 0) {
+    const int incidental =
+        state->non_empty_events.load(std::memory_order_relaxed);
+    if (incidental == 0) {
+      EXPECT_EQ(state->empty_wakes.load(std::memory_order_relaxed), 0)
+          << "Quiet-volume unmount woke puller with 0-byte STATUS_SUCCESS";
+    } else {
+      ::testing::Test::RecordProperty("quiet_round_os_probes",
+                                      std::to_string(incidental));
+    }
   }
   const std::vector<std::string> round_errors = state->TakeErrors();
   std::string combined;

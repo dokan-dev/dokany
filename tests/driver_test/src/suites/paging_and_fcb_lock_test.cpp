@@ -456,35 +456,44 @@ void RunPagingWriteRenameRace(const std::shared_ptr<ControllableFs> &fs,
   EXPECT_TRUE(AllBytesEqual(stored, 0x22u));
 }
 
-void FaultReadMappedFile(
-    const std::wstring &rf_p, const std::shared_ptr<std::atomic<bool>> &read_ok,
-    const std::shared_ptr<std::atomic<DWORD>> &worker_err) {
+struct FaultReadState {
+  std::atomic<bool> read_ok{false};
+  std::atomic<DWORD> worker_err{ERROR_SUCCESS};
+  std::atomic<DWORD> mismatch_offset{kFileSize};
+  std::atomic<uint8_t> mismatch_byte{0};
+};
+
+void FaultReadMappedFile(const std::wstring &rf_p,
+                         const std::shared_ptr<FaultReadState> &st) {
   fstest::core::UniqueHandle rf_h(
       ::CreateFileW(rf_p.c_str(), GENERIC_READ, kShareAll, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!rf_h.valid()) {
-    worker_err->store(::GetLastError(), std::memory_order_release);
+    st->worker_err.store(::GetLastError(), std::memory_order_release);
     return;
   }
   fstest::core::UniqueHandle rf_sec(::CreateFileMappingW(
       rf_h.get(), nullptr, PAGE_READONLY, 0, kFileSize, nullptr));
   if (!rf_sec.valid()) {
-    worker_err->store(::GetLastError(), std::memory_order_release);
+    st->worker_err.store(::GetLastError(), std::memory_order_release);
     return;
   }
   fstest::core::UniqueViewOfFile rf_view(
       ::MapViewOfFile(rf_sec.get(), FILE_MAP_READ, 0, 0, kFileSize));
   if (!rf_view.valid()) {
-    worker_err->store(::GetLastError(), std::memory_order_release);
+    st->worker_err.store(::GetLastError(), std::memory_order_release);
     return;
   }
   const auto *bytes = static_cast<const volatile uint8_t *>(rf_view.get());
-  for (DWORD off = 0; off < kFileSize; off += kBlockSize) {
-    if (bytes[off] != 0x55u) {
+  for (DWORD off = 0; off < kFileSize; ++off) {
+    const uint8_t got = bytes[off];
+    if (got != 0x55u) {
+      st->mismatch_offset.store(off, std::memory_order_release);
+      st->mismatch_byte.store(got, std::memory_order_release);
       return;
     }
   }
-  read_ok->store(true, std::memory_order_release);
+  st->read_ok.store(true, std::memory_order_release);
 }
 
 void RunPagingReadFaultRace(const std::shared_ptr<ControllableFs> &fs,
@@ -513,29 +522,30 @@ void RunPagingReadFaultRace(const std::shared_ptr<ControllableFs> &fs,
   });
 
   const std::wstring rf_p = mount.Path(L"read_fault.bin");
-  auto read_ok = std::make_shared<std::atomic<bool>>(false);
-  auto worker_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto st = std::make_shared<FaultReadState>();
   ScopedWorker fault_worker(timeout_ms);
   GateReleaseGuard release_guard{gate};
   // Open, map, and fault inside the worker so any read-ahead issued during
   // MapViewOfFile blocks the worker instead of the test thread.
-  ASSERT_TRUE(fault_worker.Start([rf_p, read_ok, worker_err] {
-    FaultReadMappedFile(rf_p, read_ok, worker_err);
-  }));
+  ASSERT_TRUE(
+      fault_worker.Start([rf_p, st] { FaultReadMappedFile(rf_p, st); }));
 
   ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms))
       << "Paging ReadFile gate was never entered on mapped page fault "
          "(total_reads="
       << total_reads->load(std::memory_order_acquire) << ", worker_err="
       << fstest::core::FormatWin32Error(
-             worker_err->load(std::memory_order_acquire))
+             st->worker_err.load(std::memory_order_acquire))
       << ")";
   const std::wstring sib_p = mount.Path(L"sibling\\during_read_fault.txt");
   fstest::core::UniqueHandle sib(
       ::CreateFileW(sib_p.c_str(), GENERIC_WRITE, kShareAll, nullptr,
                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-  EXPECT_TRUE(sib.valid());
+  EXPECT_TRUE(sib.valid()) << fstest::core::FormatWin32Error(::GetLastError());
   sib.reset();
+  EXPECT_EQ(::WaitForSingleObject(fault_worker.native_handle(), 0),
+            WAIT_TIMEOUT)
+      << "Mapped page-fault worker finished before sibling create completed";
 
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
@@ -543,7 +553,16 @@ void RunPagingReadFaultRace(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(fault_worker.Join(timeout_ms));
   fs->ClearHooks();
   EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
-  EXPECT_TRUE(read_ok->load(std::memory_order_acquire));
+  const DWORD werr = st->worker_err.load(std::memory_order_acquire);
+  EXPECT_EQ(werr, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(werr);
+  EXPECT_TRUE(st->read_ok.load(std::memory_order_acquire))
+      << "mismatch at offset="
+      << st->mismatch_offset.load(std::memory_order_acquire) << " got=0x"
+      << std::hex
+      << static_cast<unsigned>(
+             st->mismatch_byte.load(std::memory_order_acquire))
+      << std::dec;
 }
 
 TEST(PagingAndFcbLockSuite, SlowPagingIoRacesSubtreeRenameSiblingOpsAndSizes) {
@@ -1409,6 +1428,7 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(dh.valid());
   VirtualBuffer buf(kBlockSize);
   ASSERT_NE(buf.ptr, nullptr);
+  std::memset(buf.ptr, 0xA5u, kBlockSize);
 
   const DWORD self_pid = ::GetCurrentProcessId();
   auto flag_mismatch = std::make_shared<std::atomic<int>>(0);
@@ -1416,7 +1436,8 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
   for (const auto &tc : kWriteStatusCases) {
     SCOPED_TRACE(std::string("non_paging/") + tc.name);
     const NTSTATUS injected = tc.status;
-    fs->SetHook(FsOp::kWrite, [injected, self_pid, flag_mismatch](
+    auto write_hits = std::make_shared<std::atomic<int>>(0);
+    fs->SetHook(FsOp::kWrite, [injected, self_pid, flag_mismatch, write_hits](
                                   const OpContext &ctx, NTSTATUS *st) {
       if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
           ctx.file_info->PagingIo == FALSE &&
@@ -1427,6 +1448,7 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
             ctx.length != kBlockSize) {
           flag_mismatch->fetch_add(1, std::memory_order_acq_rel);
         }
+        write_hits->fetch_add(1, std::memory_order_acq_rel);
         *st = injected;
         return true;
       }
@@ -1434,11 +1456,16 @@ void RunNonPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     });
     LARGE_INTEGER zero{};
     ASSERT_NE(::SetFilePointerEx(dh.get(), zero, nullptr, FILE_BEGIN), FALSE);
-    DWORD written = 0;
+    DWORD written = kBlockSize;
     ::SetLastError(ERROR_SUCCESS);
     EXPECT_EQ(::WriteFile(dh.get(), buf.ptr, kBlockSize, &written, nullptr),
               FALSE);
     EXPECT_EQ(::GetLastError(), tc.win32_error);
+    EXPECT_EQ(written, 0u);
+    EXPECT_EQ(write_hits->load(std::memory_order_acquire), 1);
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\direct_err.bin", &stored));
+    EXPECT_TRUE(AllBytesEqual(stored, 0x10u));
   }
   fs->ClearHooks();
   EXPECT_EQ(flag_mismatch->load(std::memory_order_acquire), 0);
@@ -1457,6 +1484,7 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     auto injected_hits = std::make_shared<std::atomic<int>>(0);
     auto bad_nocache = std::make_shared<std::atomic<int>>(0);
     const NTSTATUS injected = tc.status;
+    ScopedClearHooks clear_hooks{fs};
     fs->SetHook(FsOp::kWrite, [injected, key, injected_hits, bad_nocache](
                                   const OpContext &ctx, NTSTATUS *st) {
       if (ctx.file_info != nullptr && ctx.file_info->PagingIo != FALSE &&
@@ -1486,15 +1514,32 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
     ::SetLastError(ERROR_SUCCESS);
     const BOOL flushed = ::FlushViewOfFile(view.get(), kFileSize);
     const DWORD err = ::GetLastError();
-    view.reset();
-    sec.reset();
-    fs->ClearHooks();
-    mh.reset();
 
     EXPECT_EQ(bad_nocache->load(std::memory_order_acquire), 0);
     EXPECT_GE(injected_hits->load(std::memory_order_acquire), 1);
     EXPECT_EQ(flushed, FALSE);
     EXPECT_EQ(err, tc.win32_error) << fstest::core::FormatWin32Error(err);
+
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\" + rel, &stored));
+    EXPECT_EQ(stored.size(), kFileSize);
+    EXPECT_TRUE(AllBytesEqual(stored, 0x20u));
+
+    // Clear fault injection, re-dirty the view in case Mm cleared dirty PTEs on
+    // the failed write, and verify recovery FlushViewOfFile persists 0x99u.
+    fs->ClearHooks();
+    std::memset(view.get(), 0x99u, kFileSize);
+    ::SetLastError(ERROR_SUCCESS);
+    EXPECT_NE(::FlushViewOfFile(view.get(), kFileSize), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    stored.clear();
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\" + rel, &stored));
+    EXPECT_EQ(stored.size(), kFileSize);
+    EXPECT_TRUE(AllBytesEqual(stored, 0x99u));
+
+    view.reset();
+    sec.reset();
+    mh.reset();
   }
 }
 

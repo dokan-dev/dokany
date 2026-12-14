@@ -491,7 +491,9 @@ int RunBroadcastListenerHelper(const std::vector<std::wstring> &args) {
   });
 
   DWORD session_id = 0;
-  ::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id);
+  if (::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id) == FALSE) {
+    return 18;
+  }
   const bool has_shell_tray =
       (ui.FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr);
   char init_line[96];
@@ -1100,9 +1102,14 @@ void StopListenerAndExpectClean(BroadcastListenerSession *listener) {
   }
 }
 
+enum class BroadcastCheckMode {
+  kDeviceChange,
+  kShellNotify,
+};
+
 void RunDriveBroadcastCheck(const char *label, MountKind kind,
                             ULONG64 extra_options, const std::wstring &unc_name,
-                            bool expect_net) {
+                            bool expect_net, BroadcastCheckMode mode) {
   SCOPED_TRACE(label);
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD quiet_ms =
@@ -1111,6 +1118,23 @@ void RunDriveBroadcastCheck(const char *label, MountKind kind,
   BroadcastListenerSession listener;
   std::string error;
   ASSERT_TRUE(listener.Start(timeout_ms, &error)) << error;
+  if (mode == BroadcastCheckMode::kShellNotify) {
+    // Cross-process SHChangeNotify delivery requires an interactive desktop
+    // shell (explorer.exe / Shell_TrayWnd). In Session 0 and on headless
+    // Server Core, SHChangeNotifyRegister can succeed without dispatching
+    // events, so skip explicitly instead of passing silently.
+    if (listener.session_id() == 0 || !listener.has_shell_tray()) {
+      const char *reason = (listener.session_id() == 0)
+                               ? "Session 0 (no interactive desktop shell)"
+                               : "Shell_TrayWnd absent (headless session)";
+      StopListenerAndExpectClean(&listener);
+      GTEST_SKIP() << "SHChangeNotify delivery requires an interactive "
+                      "desktop shell: "
+                   << reason;
+    }
+    ASSERT_TRUE(listener.shell_registered())
+        << "SHChangeNotifyRegister failed in session " << listener.session_id();
+  }
   size_t start_idx = 0;
   ASSERT_TRUE(listener.WaitForQuiet(quiet_ms, timeout_ms, &start_idx))
       << "Broadcast listener never went quiet before mount. Log:\n"
@@ -1133,48 +1157,35 @@ void RunDriveBroadcastCheck(const char *label, MountKind kind,
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  const bool got_arrival = listener.WaitForCondition(
-      [&](const std::vector<std::string> &lines) {
-        return HasDevBroadcast(lines, "arrival", unit_mask, expect_net,
-                               start_idx);
-      },
-      timeout_ms);
-  EXPECT_TRUE(got_arrival) << "Missing WM_DEVICECHANGE DBT_DEVICEARRIVAL "
-                              "(expect_net="
-                           << expect_net << "). Log:\n"
-                           << listener.ReadLog();
-
-  // Cross-process SHChangeNotify delivery requires an interactive desktop shell
-  // (explorer.exe / Shell_TrayWnd). In Session 0 and on headless Server Core,
-  // SHChangeNotifyRegister can succeed without dispatching events.
-  const bool check_shell =
-      listener.session_id() != 0 && listener.has_shell_tray();
-  if (!check_shell) {
-    ::testing::Test::RecordProperty(
-        "shell_notify_skipped",
-        (listener.session_id() == 0) ? "session_0" : "no_shell_tray");
-  }
-  if (check_shell) {
-    EXPECT_TRUE(listener.shell_registered())
-        << "SHChangeNotifyRegister failed in session " << listener.session_id();
-    if (listener.shell_registered()) {
-      const bool got_sh_add = listener.WaitForCondition(
-          [&](const std::vector<std::string> &lines) {
-            return HasShellDriveEvent(lines, "add", upper_letter, start_idx);
-          },
-          timeout_ms);
-      EXPECT_TRUE(got_sh_add) << "Missing SHCNE_DRIVEADD. Log:\n"
-                              << listener.ReadLog();
-    }
+  if (mode == BroadcastCheckMode::kDeviceChange) {
+    const bool got_arrival = listener.WaitForCondition(
+        [&](const std::vector<std::string> &lines) {
+          return HasDevBroadcast(lines, "arrival", unit_mask, expect_net,
+                                 start_idx);
+        },
+        timeout_ms);
+    EXPECT_TRUE(got_arrival) << "Missing WM_DEVICECHANGE DBT_DEVICEARRIVAL "
+                                "(expect_net="
+                             << expect_net << "). Log:\n"
+                             << listener.ReadLog();
+  } else {
+    const bool got_sh_add = listener.WaitForCondition(
+        [&](const std::vector<std::string> &lines) {
+          return HasShellDriveEvent(lines, "add", upper_letter, start_idx);
+        },
+        timeout_ms);
+    EXPECT_TRUE(got_sh_add) << "Missing SHCNE_DRIVEADD. Log:\n"
+                            << listener.ReadLog();
   }
 
   const std::vector<std::string> pre_lines = listener.ReadLines();
   const size_t pre_unmount_idx = pre_lines.size();
-  EXPECT_FALSE(HasAnyDevBroadcastForMask(pre_lines, "remove", unit_mask,
-                                         start_idx, pre_unmount_idx))
-      << "Premature WM_DEVICECHANGE remove before unmount. Log:\n"
-      << listener.ReadLog();
-  if (check_shell && listener.shell_registered()) {
+  if (mode == BroadcastCheckMode::kDeviceChange) {
+    EXPECT_FALSE(HasAnyDevBroadcastForMask(pre_lines, "remove", unit_mask,
+                                           start_idx, pre_unmount_idx))
+        << "Premature WM_DEVICECHANGE remove before unmount. Log:\n"
+        << listener.ReadLog();
+  } else {
     EXPECT_FALSE(HasShellDriveEvent(pre_lines, "remove", upper_letter,
                                     start_idx, pre_unmount_idx))
         << "Premature SHCNE_DRIVEREMOVED before unmount. Log:\n"
@@ -1185,18 +1196,25 @@ void RunDriveBroadcastCheck(const char *label, MountKind kind,
   ASSERT_TRUE(unmounted) << error;
   slot_guard.Disarm();
 
-  const bool got_remove = listener.WaitForCondition(
-      [&](const std::vector<std::string> &lines) {
-        return HasDevBroadcast(lines, "remove", unit_mask, expect_net,
-                               pre_unmount_idx);
-      },
-      timeout_ms);
-  EXPECT_TRUE(got_remove) << "Missing WM_DEVICECHANGE DBT_DEVICEREMOVECOMPLETE "
-                             "(expect_net="
-                          << expect_net << "). Log:\n"
-                          << listener.ReadLog();
-
-  if (check_shell && listener.shell_registered()) {
+  if (mode == BroadcastCheckMode::kDeviceChange) {
+    const bool got_remove = listener.WaitForCondition(
+        [&](const std::vector<std::string> &lines) {
+          return HasDevBroadcast(lines, "remove", unit_mask, expect_net,
+                                 pre_unmount_idx);
+        },
+        timeout_ms);
+    EXPECT_TRUE(got_remove) << "Missing WM_DEVICECHANGE "
+                               "DBT_DEVICEREMOVECOMPLETE (expect_net="
+                            << expect_net << "). Log:\n"
+                            << listener.ReadLog();
+    const std::vector<std::string> final_lines = listener.ReadLines();
+    EXPECT_FALSE(HasUnexpectedDevBroadcastForMask(final_lines, unit_mask,
+                                                  expect_net, start_idx))
+        << "Unexpected DEV_BROADCAST_VOLUME mask or flags for drive "
+        << static_cast<char>(upper_letter) << " (expect_net=" << expect_net
+        << "). Log:\n"
+        << listener.ReadLog();
+  } else {
     const bool got_sh_remove = listener.WaitForCondition(
         [&](const std::vector<std::string> &lines) {
           return HasShellDriveEvent(lines, "remove", upper_letter,
@@ -1206,13 +1224,6 @@ void RunDriveBroadcastCheck(const char *label, MountKind kind,
     EXPECT_TRUE(got_sh_remove) << "Missing SHCNE_DRIVEREMOVED. Log:\n"
                                << listener.ReadLog();
   }
-  const std::vector<std::string> final_lines = listener.ReadLines();
-  EXPECT_FALSE(HasUnexpectedDevBroadcastForMask(final_lines, unit_mask,
-                                                expect_net, start_idx))
-      << "Unexpected DEV_BROADCAST_VOLUME mask or flags for drive "
-      << static_cast<char>(upper_letter) << " (expect_net=" << expect_net
-      << "). Log:\n"
-      << listener.ReadLog();
   StopListenerAndExpectClean(&listener);
 }
 
@@ -1262,7 +1273,8 @@ TEST(NotificationSuite, NotifyUpdateDeliversAttributeChange) {
   const DWORD unrelated =
       FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
       FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
-      FILE_NOTIFY_CHANGE_SECURITY;
+      FILE_NOTIFY_CHANGE_LAST_ACCESS | FILE_NOTIFY_CHANGE_CREATION |
+      FILE_NOTIFY_CHANGE_SECURITY | kNotifyChangeEa;
   ASSERT_NO_FATAL_FAILURE(AssertNoNotify(
       unrelated_watch.get(), /*subtree=*/false, unrelated, neg_ms,
       [&] { EXPECT_NE(api.NotifyUpdate(inst, file_p.c_str()), FALSE); }));
@@ -1346,6 +1358,29 @@ TEST(NotificationSuite, NotifyXAttrUpdateDeliversEaChange) {
     EXPECT_EQ(attr_rc, static_cast<DWORD>(WAIT_TIMEOUT))
         << "DokanNotifyXAttrUpdate also triggered "
            "FILE_NOTIFY_CHANGE_ATTRIBUTES";
+    const std::wstring dir_p = mount.Path(L"watch\\ea_dir");
+    ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
+        ea_watch.get(), /*subtree=*/false, kNotifyChangeEa, timeout_ms,
+        [&] {
+          EXPECT_NE(GetDokanApi().NotifyXAttrUpdate(mount.dokan_handle(),
+                                                    dir_p.c_str()),
+                    FALSE);
+        },
+        {{FILE_ACTION_MODIFIED, L"ea_dir"}}));
+    const DWORD non_ea =
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+        FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_LAST_ACCESS |
+        FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SECURITY;
+    UniqueHandle other_watch = OpenWatchDir(mount.Path(L"watch"));
+    ASSERT_TRUE(other_watch.valid()) << FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(
+        AssertNoNotify(other_watch.get(), /*subtree=*/false, non_ea,
+                       GetTestConfig().negative_wait_ms, [&] {
+                         EXPECT_NE(GetDokanApi().NotifyXAttrUpdate(
+                                       mount.dokan_handle(), file_p.c_str()),
+                                   FALSE);
+                       }));
   } else {
     ADD_FAILURE() << "DokanNotifyXAttrUpdate did not trigger "
                      "FILE_NOTIFY_CHANGE_EA (wait_rc="
@@ -1442,6 +1477,17 @@ TEST(NotificationSuite, NotifyCreateDeleteAndRenameFilterAndCrossDir) {
                   FALSE);
       }));
 
+  const std::wstring d_old = mount.Path(L"watch\\d_old");
+  const std::wstring d_new = mount.Path(L"watch\\d_new");
+  ASSERT_NO_FATAL_FAILURE(assert_quiet(
+      "file_watch_ignores_dir_rename", /*subtree=*/false,
+      FILE_NOTIFY_CHANGE_FILE_NAME, [&] {
+        EXPECT_NE(api.NotifyRename(inst, d_old.c_str(), d_new.c_str(),
+                                   /*IsDirectory=*/TRUE,
+                                   /*IsInSameDirectory=*/TRUE),
+                  FALSE);
+      }));
+
   // Cross-directory file move emits REMOVED then ADDED across subtree and
   // separate parent watchers.
   const std::wstring src_f = mount.Path(L"watch\\a\\mv.txt");
@@ -1471,19 +1517,47 @@ TEST(NotificationSuite, NotifyCreateDeleteAndRenameFilterAndCrossDir) {
   ExpectSingleNotifyRecord(dir_b.get(), b_guard.req.get(), timeout_ms,
                            FILE_ACTION_ADDED, L"mv2.txt", "dir_b watch");
 
-  // Cross-directory directory move emits REMOVED then ADDED under DIR_NAME.
+  // Cross-directory directory move emits REMOVED then ADDED under DIR_NAME on
+  // both subtree and separate parent watchers, and stays silent under
+  // FILE_NAME.
   const std::wstring src_d = mount.Path(L"watch\\a\\sub_old");
   const std::wstring dst_d = mount.Path(L"watch\\b\\sub_new");
-  ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
-      tree_dir.get(), /*subtree=*/true, FILE_NOTIFY_CHANGE_DIR_NAME, timeout_ms,
-      [&] {
-        EXPECT_NE(api.NotifyRename(inst, src_d.c_str(), dst_d.c_str(),
-                                   /*IsDirectory=*/TRUE,
-                                   /*IsInSameDirectory=*/FALSE),
-                  FALSE);
-      },
-      {{FILE_ACTION_REMOVED, L"a\\sub_old"},
-       {FILE_ACTION_ADDED, L"b\\sub_new"}}));
+  UniqueHandle dir_a_dir = OpenWatchDir(mount.Path(L"watch\\a"));
+  UniqueHandle dir_b_dir = OpenWatchDir(mount.Path(L"watch\\b"));
+  ASSERT_TRUE(dir_a_dir.valid() && dir_b_dir.valid())
+      << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard a_dir_guard{dir_a_dir.get(),
+                                std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  AsyncRequestGuard b_dir_guard{dir_b_dir.get(),
+                                std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(a_dir_guard.req->valid() && b_dir_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(a_dir_guard.req.get(), dir_a_dir.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_DIR_NAME));
+  ASSERT_TRUE(ArmWatcher(b_dir_guard.req.get(), dir_b_dir.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_DIR_NAME));
+  ASSERT_NO_FATAL_FAILURE(assert_quiet(
+      "file_tree_ignores_cross_dir_dir_move", /*subtree=*/true,
+      FILE_NOTIFY_CHANGE_FILE_NAME, [&] {
+        ASSERT_NO_FATAL_FAILURE(AssertNotifySequence(
+            tree_dir.get(), /*subtree=*/true, FILE_NOTIFY_CHANGE_DIR_NAME,
+            timeout_ms,
+            [&] {
+              EXPECT_NE(api.NotifyRename(inst, src_d.c_str(), dst_d.c_str(),
+                                         /*IsDirectory=*/TRUE,
+                                         /*IsInSameDirectory=*/FALSE),
+                        FALSE);
+            },
+            {{FILE_ACTION_REMOVED, L"a\\sub_old"},
+             {FILE_ACTION_ADDED, L"b\\sub_new"}}));
+      }));
+  ExpectSingleNotifyRecord(dir_a_dir.get(), a_dir_guard.req.get(), timeout_ms,
+                           FILE_ACTION_REMOVED, L"sub_old", "dir_a dir watch");
+  ExpectSingleNotifyRecord(dir_b_dir.get(), b_dir_guard.req.get(), timeout_ms,
+                           FILE_ACTION_ADDED, L"sub_new", "dir_b dir watch");
+  a_dir_guard.CancelAndDrain();
+  b_dir_guard.CancelAndDrain();
+  dir_b_dir.reset();
+  dir_a_dir.reset();
 
   // Nested file create notifies recursive watcher but stays silent on flat one.
   const std::wstring nested = mount.Path(L"watch\\a\\deep.txt");
@@ -1738,6 +1812,15 @@ TEST(NotificationSuite, NotifyPathNetworkUncAndExtendedUnc) {
       {{FILE_ACTION_RENAMED_OLD_NAME, L"u1.txt"},
        {FILE_ACTION_RENAMED_NEW_NAME, L"u3.txt"}}));
 
+  const size_t share_sep = unc_opt.rfind(L'\\');
+  ASSERT_NE(share_sep, std::wstring::npos);
+  const std::wstring unc_host_prefix = unc_opt.substr(0, share_sep);
+  const std::wstring sibling_unc = unc_root + L"_other\\watch\\x.txt";
+  const std::wstring sibling_ext = unc_ext_root + L"_other\\watch\\x.txt";
+  const std::wstring diff_share_unc =
+      L"\\" + unc_host_prefix + L"\\other_share\\watch\\x.txt";
+  const std::wstring diff_share_ext =
+      L"\\\\?\\UNC" + unc_host_prefix + L"\\other_share\\watch\\x.txt";
   ASSERT_NO_FATAL_FAILURE(
       AssertNoNotify(watch_h.get(), /*subtree=*/false, filter, neg_ms, [&] {
         EXPECT_EQ(api.NotifyCreate(inst, L"\\\\other_host\\share\\watch\\x.txt",
@@ -1747,6 +1830,10 @@ TEST(NotificationSuite, NotifyPathNetworkUncAndExtendedUnc) {
             api.NotifyCreate(
                 inst, L"\\\\?\\UNC\\other_host\\share\\watch\\x.txt", FALSE),
             FALSE);
+        EXPECT_EQ(api.NotifyCreate(inst, sibling_unc.c_str(), FALSE), FALSE);
+        EXPECT_EQ(api.NotifyCreate(inst, sibling_ext.c_str(), FALSE), FALSE);
+        EXPECT_EQ(api.NotifyCreate(inst, diff_share_unc.c_str(), FALSE), FALSE);
+        EXPECT_EQ(api.NotifyCreate(inst, diff_share_ext.c_str(), FALSE), FALSE);
       }));
 
   watch_h.reset();
@@ -1923,6 +2010,9 @@ struct InvalidNotifyOutcomes {
   FsctlOutcome zero;
   FsctlOutcome odd;
   FsctlOutcome relative;
+  FsctlOutcome relative_with_slash;
+  FsctlOutcome one_byte;
+  FsctlOutcome odd_rooted;
 };
 
 InvalidNotifyOutcomes SendInvalidNotifyPathEncodings(HANDLE notify_h,
@@ -1953,6 +2043,17 @@ InvalidNotifyOutcomes SendInvalidNotifyPathEncodings(HANDLE notify_h,
   const USHORT rel_bytes =
       static_cast<USHORT>(std::wcslen(rel_src) * sizeof(wchar_t));
   out.relative = send_raw(rel_bytes, rel_src, rel_bytes);
+  const wchar_t rel_slash_src[] = L"watch\\rel.txt";
+  const USHORT rel_slash_bytes =
+      static_cast<USHORT>(std::wcslen(rel_slash_src) * sizeof(wchar_t));
+  out.relative_with_slash =
+      send_raw(rel_slash_bytes, rel_slash_src, rel_slash_bytes);
+  const wchar_t one_src[] = L"\\";
+  out.one_byte = send_raw(/*byte_len=*/1, one_src, 1);
+  const wchar_t odd_rooted_src[] = L"\\watch\\ab";
+  const USHORT odd_rooted_bytes =
+      static_cast<USHORT>(std::wcslen(odd_rooted_src) * sizeof(wchar_t) - 1u);
+  out.odd_rooted = send_raw(odd_rooted_bytes, odd_rooted_src, odd_rooted_bytes);
   return out;
 }
 
@@ -1998,6 +2099,9 @@ TEST(NotificationSuite,
   EXPECT_FALSE(out.zero.timed_out);
   EXPECT_FALSE(out.odd.timed_out);
   EXPECT_FALSE(out.relative.timed_out);
+  EXPECT_FALSE(out.relative_with_slash.timed_out);
+  EXPECT_FALSE(out.one_byte.timed_out);
+  EXPECT_FALSE(out.odd_rooted.timed_out);
 
   // Neither watcher may spuriously wake or receive STATUS_NOTIFY_CLEANUP.
   EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
@@ -2022,9 +2126,10 @@ TEST(NotificationSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Verifies FSCTL_NOTIFY_PATH rejects zero-length, odd-byte-length, and
-// non-rooted paths with STATUS_INVALID_PARAMETER (0 information bytes) without
-// waking or tearing down an already-armed watcher.
+// Verifies FSCTL_NOTIFY_PATH rejects zero-length, 1-byte, odd-byte-length
+// (including an odd-length path under \watch), and non-rooted paths (with and
+// without backslashes) with STATUS_INVALID_PARAMETER (0 information bytes)
+// without waking or tearing down an already-armed watcher.
 TEST(NotificationSuite, RawFsctlNotifyPathRejectsInvalidPathEncoding) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD neg_ms = GetTestConfig().negative_wait_ms;
@@ -2049,20 +2154,19 @@ TEST(NotificationSuite, RawFsctlNotifyPathRejectsInvalidPathEncoding) {
       << error;
   const InvalidNotifyOutcomes out =
       SendInvalidNotifyPathEncodings(notify_h.get(), timeout_ms);
-  EXPECT_FALSE(out.zero.timed_out);
-  EXPECT_EQ(out.zero.status, STATUS_INVALID_PARAMETER)
-      << "zero-length path returned " << FormatNtStatus(out.zero.status);
-  EXPECT_EQ(out.zero.information, 0u);
-
-  EXPECT_FALSE(out.odd.timed_out);
-  EXPECT_EQ(out.odd.status, STATUS_INVALID_PARAMETER)
-      << "odd-length path returned " << FormatNtStatus(out.odd.status);
-  EXPECT_EQ(out.odd.information, 0u);
-
-  EXPECT_FALSE(out.relative.timed_out);
-  EXPECT_EQ(out.relative.status, STATUS_INVALID_PARAMETER)
-      << "non-rooted path returned " << FormatNtStatus(out.relative.status);
-  EXPECT_EQ(out.relative.information, 0u);
+  auto expect_invalid_param = [](const FsctlOutcome &res, const char *label) {
+    EXPECT_FALSE(res.timed_out) << label;
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << label << " returned " << FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u) << label;
+  };
+  expect_invalid_param(out.zero, "zero-length path");
+  expect_invalid_param(out.odd, "odd-length path");
+  expect_invalid_param(out.relative, "non-rooted path");
+  expect_invalid_param(out.relative_with_slash,
+                       "non-rooted path containing backslash");
+  expect_invalid_param(out.one_byte, "1-byte path");
+  expect_invalid_param(out.odd_rooted, "odd-length watched-dir path");
 
   EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
             WAIT_TIMEOUT);
@@ -2076,19 +2180,42 @@ TEST(NotificationSuite, RawFsctlNotifyPathRejectsInvalidPathEncoding) {
 TEST(NotificationSuite, DriveLetterMountAndUnmountBroadcasts) {
   RunDriveBroadcastCheck("fixed_drive", MountKind::kDriveLetter,
                          /*extra_options=*/0, /*unc_name=*/{},
-                         /*expect_net=*/false);
+                         /*expect_net=*/false,
+                         BroadcastCheckMode::kDeviceChange);
 }
 
 TEST(NotificationSuite, MountManagerDriveMountAndUnmountBroadcasts) {
   RunDriveBroadcastCheck("mount_manager_drive", MountKind::kMountManagerDrive,
                          /*extra_options=*/0, /*unc_name=*/{},
-                         /*expect_net=*/false);
+                         /*expect_net=*/false,
+                         BroadcastCheckMode::kDeviceChange);
 }
 
 TEST(NotificationSuite, NetworkDriveMountAndUnmountBroadcastsDbTfNet) {
   RunDriveBroadcastCheck("network_drive", MountKind::kDriveLetter,
                          DOKAN_OPTION_NETWORK, MakeUniqueUncName(L"bcast"),
-                         /*expect_net=*/true);
+                         /*expect_net=*/true,
+                         BroadcastCheckMode::kDeviceChange);
+}
+
+TEST(NotificationSuite, DriveLetterMountAndUnmountShellBroadcasts) {
+  RunDriveBroadcastCheck("fixed_drive_shell", MountKind::kDriveLetter,
+                         /*extra_options=*/0, /*unc_name=*/{},
+                         /*expect_net=*/false,
+                         BroadcastCheckMode::kShellNotify);
+}
+
+TEST(NotificationSuite, MountManagerDriveMountAndUnmountShellBroadcasts) {
+  RunDriveBroadcastCheck(
+      "mount_manager_drive_shell", MountKind::kMountManagerDrive,
+      /*extra_options=*/0, /*unc_name=*/{},
+      /*expect_net=*/false, BroadcastCheckMode::kShellNotify);
+}
+
+TEST(NotificationSuite, NetworkDriveMountAndUnmountShellBroadcasts) {
+  RunDriveBroadcastCheck("network_drive_shell", MountKind::kDriveLetter,
+                         DOKAN_OPTION_NETWORK, MakeUniqueUncName(L"bcast_sh"),
+                         /*expect_net=*/true, BroadcastCheckMode::kShellNotify);
 }
 
 TEST(NotificationSuite, JunctionMountDoesNotBroadcastDriveEvents) {
@@ -2793,6 +2920,7 @@ void VerifyPostRaceSentinels(
     return;
   }
   std::vector<std::wstring> prior_leaves;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
   for (size_t i = 0; i < watch_handles.size(); ++i) {
     if (!spec.watches[i].check_sentinel) {
       continue;
@@ -2814,6 +2942,19 @@ void VerifyPostRaceSentinels(
         WaitForSentinelNotify(watch_handles[i]->get(), watch_subtrees[i],
                               FILE_NOTIFY_CHANGE_FILE_NAME, inst, sentinel_full,
                               expected_name, drain_allowed, timeout_ms));
+    // Verify silence on the pre-rename directory name immediately after
+    // draining watcher i (before iteration i + 1 emits another sentinel under
+    // spec.name_b that FsRtl would buffer into disarmed sibling handles).
+    const std::wstring stale_full =
+        mount.Path(spec.name_a + spec.sentinel_subpath + L"\\stale_old_" +
+                   std::to_wstring(i) + L".txt");
+    EXPECT_NO_FATAL_FAILURE(AssertNoNotify(
+        watch_handles[i]->get(), watch_subtrees[i],
+        FILE_NOTIFY_CHANGE_FILE_NAME, neg_ms, [&] {
+          EXPECT_NE(GetDokanApi().NotifyCreate(inst, stale_full.c_str(),
+                                               /*IsDirectory=*/FALSE),
+                    FALSE);
+        }));
     prior_leaves.push_back(leaf);
   }
 }
@@ -3327,6 +3468,27 @@ TEST(NotificationSuite,
                   FALSE);
       },
       {{FILE_ACTION_ADDED, L"sub\\nested_after_rename.txt"}}));
+
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const std::wstring stale_flat = mount.Path(L"watch_old\\stale_flat.txt");
+  ASSERT_NO_FATAL_FAILURE(AssertNoNotify(
+      flat_watch.get(), /*subtree=*/false, FILE_NOTIFY_CHANGE_FILE_NAME, neg_ms,
+      [&] {
+        EXPECT_NE(
+            GetDokanApi().NotifyCreate(mount.dokan_handle(), stale_flat.c_str(),
+                                       /*IsDirectory=*/FALSE),
+            FALSE);
+      }));
+  const std::wstring stale_tree =
+      mount.Path(L"watch_old\\sub\\stale_nested.txt");
+  ASSERT_NO_FATAL_FAILURE(AssertNoNotify(
+      tree_watch.get(), /*subtree=*/true, FILE_NOTIFY_CHANGE_FILE_NAME, neg_ms,
+      [&] {
+        EXPECT_NE(
+            GetDokanApi().NotifyCreate(mount.dokan_handle(), stale_tree.c_str(),
+                                       /*IsDirectory=*/FALSE),
+            FALSE);
+      }));
 
   tree_watch.reset();
   flat_watch.reset();
