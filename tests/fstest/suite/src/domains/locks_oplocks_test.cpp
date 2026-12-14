@@ -967,6 +967,27 @@ private:
   core::UniqueHandle thread_;
 };
 
+// Verifies that requesting legacy Level 2 or modern shared (R / RH) oplocks
+// fails synchronously with ERROR_OPLOCK_NOT_GRANTED.
+void ExpectSharedOplocksRejected(OplockHarness &harness) {
+  const auto expected = static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED);
+  {
+    SCOPED_TRACE("FSCTL_REQUEST_OPLOCK_LEVEL_2");
+    EXPECT_TRUE(
+        harness.ExpectRequestRejected(nt::kFsctlRequestOplockLevel2, expected));
+  }
+  {
+    SCOPED_TRACE("OPLOCK_LEVEL_CACHE_READ");
+    EXPECT_TRUE(harness.ExpectRequestRejected(nt::kFsctlRequestOplock, expected,
+                                              OPLOCK_LEVEL_CACHE_READ));
+  }
+  {
+    SCOPED_TRACE("OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE");
+    EXPECT_TRUE(harness.ExpectRequestRejected(nt::kFsctlRequestOplock, expected,
+                                              kOplockRh));
+  }
+}
+
 } // namespace
 
 // Spec: [MS-FSA] 2.1.5.8 -- an exclusive byte-range lock makes overlapping
@@ -2023,6 +2044,89 @@ TEST_F(LocksOplocksTest, FilterOplockGrantedAndBrokenByWriteOpen) {
   harness.CloseHandle();
 }
 
+// Spec: [MS-FSA] 2.1.5.1.2 / 2.1.5.18 -- opening an existing file with
+// FILE_RESERVE_OPFILTER while another handle is already open fails with
+// STATUS_OPLOCK_NOT_GRANTED.
+TEST_F(LocksOplocksTest, ReserveOpfilterRejectedWhenAnotherHandleOpen) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_reserve_opfilter_conflict.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "reserve_opfilter_conflict"));
+  const std::wstring nt_path =
+      TestNtPath(L"oplock_reserve_opfilter_conflict.dat");
+
+  auto h1 = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h1);
+
+  // Use strictly FILE_READ_ATTRIBUTES with kShareAll (without FILE_READ_DATA or
+  // SYNCHRONIZE): NTFS requires attribute-only access and full sharing for
+  // FILE_RESERVE_OPFILTER (otherwise even an uncontended open fails with
+  // STATUS_OPLOCK_NOT_GRANTED), ensuring this rejection is caused by h1.
+  auto h2 = core::NtCreateFilePath(
+      nt_path, FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileOpen, nt::kFileNonDirectoryFile | nt::kFileReserveOpfilter);
+  EXPECT_NT_STATUS(h2.status, nt::kStatusOplockNotGranted);
+  EXPECT_FALSE(h2.value.has_value() && h2.value->valid());
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 / 2.1.5.18 -- opening an uncontended file with
+// FILE_READ_ATTRIBUTES, full sharing, and FILE_RESERVE_OPFILTER succeeds and
+// accepts FSCTL_REQUEST_FILTER_OPLOCK.
+TEST_F(LocksOplocksTest, ReserveOpfilterSoleHandleGrantsFilterOplock) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_reserve_opfilter_sole.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "reserve_opfilter_sole"));
+  const std::wstring nt_path = TestNtPath(L"oplock_reserve_opfilter_sole.dat");
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+
+  auto h1 = core::NtCreateFilePath(
+      nt_path, FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+      nt::kFileOpen, nt::kFileNonDirectoryFile | nt::kFileReserveOpfilter);
+  ASSERT_NT_SUCCESS(h1.status);
+  ASSERT_TRUE(h1.value.has_value());
+  harness.handle = std::move(*h1.value);
+
+  ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestFilterOplock));
+  harness.CloseHandle();
+}
+
+// Spec: [MS-FSA] 2.1.5.1.2 / 2.1.5.18 -- a conflicting open whose share mode
+// (share = 0) collides with a held filter oplock breaks the filter oplock
+// before failing with STATUS_SHARING_VIOLATION, so closing H1 allows H2 to
+// succeed.
+TEST_F(LocksOplocksTest, FilterOplockBrokenByShareConflictOpen) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_filter_share_conflict.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "filter_share_conflict"));
+  const std::wstring nt_path = TestNtPath(L"oplock_filter_share_conflict.dat");
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+
+  auto h1 = core::NtCreateFilePath(
+      nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile);
+  ASSERT_NT_SUCCESS(h1.status);
+  ASSERT_TRUE(h1.value.has_value());
+  harness.handle = std::move(*h1.value);
+
+  ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestFilterOplock));
+
+  ASSERT_TRUE(harness.StartOpenWorker(path, GENERIC_WRITE, OPEN_EXISTING,
+                                      /*share=*/0));
+  ASSERT_TRUE(harness.WaitBreak(timeout_ms));
+
+  harness.CloseHandle();
+  ASSERT_TRUE(harness.WaitWorkerClean(timeout_ms));
+}
+
 // Spec: [MS-FSA] 2.1.5.3 / 2.1.4.12 -- a peer WriteFile breaks a shared Read
 // (R) oplock to None.
 TEST_F(LocksOplocksTest, OplockReadBrokenByPeerWrite) {
@@ -2197,8 +2301,9 @@ TEST_F(LocksOplocksTest, ByteRangeLockAbove4KiBBreaksReadOplock) {
 }
 
 // Spec: [MS-FSA] 2.1.5.18 / [MS-FSCC] 2.3 -- requesting a legacy Level 2 or
-// modern Read (R) oplock while another handle holds a byte-range lock on the
-// file fails ERROR_OPLOCK_NOT_GRANTED; once unlocked, acquiring Read succeeds.
+// modern shared (R / RH) oplock while another handle holds an exclusive or
+// shared byte-range lock on the file fails ERROR_OPLOCK_NOT_GRANTED; once
+// unlocked, acquiring Read and Level 2 succeeds.
 TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockHeld) {
   REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
 
@@ -2207,22 +2312,60 @@ TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockHeld) {
 
   auto h1 = OpenRw(path);
   ASSERT_WIN32_OK(h1);
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ));
+
+  {
+    SCOPED_TRACE("exclusive lock [0, 4096)");
+    ASSERT_WIN32_TRUE(
+        LockRange(h1.value->get(), 0, 4096,
+                  LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+    ExpectSharedOplocksRejected(harness);
+    ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 4096));
+  }
+
+  {
+    SCOPED_TRACE("shared lock [0, 4096)");
+    ASSERT_WIN32_TRUE(
+        LockRange(h1.value->get(), 0, 4096, LOCKFILE_FAIL_IMMEDIATELY));
+    ExpectSharedOplocksRejected(harness);
+    ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 4096));
+  }
+
+  ASSERT_TRUE(harness.RequestModern(OPLOCK_LEVEL_CACHE_READ));
+  harness.CloseHandle();
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ));
+  ASSERT_TRUE(harness.RequestLegacy(nt::kFsctlRequestOplockLevel2));
+  harness.CloseHandle();
+}
+
+// Spec: [MS-FSA] 2.1.5.18 / [MS-FSCC] 2.3 -- requesting a legacy Level 2 or
+// modern shared (R / RH) oplock while another handle holds a byte-range lock
+// starting at offset 4096 inside an 8 KiB file fails ERROR_OPLOCK_NOT_GRANTED
+// even when no handle has queried file size since reopen.
+TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_rejected_lock_above_4k.dat");
+  // Write 8 KiB and close all handles so the next open starts without a prior
+  // size query refreshing cached allocation size.
+  ASSERT_WIN32_OK(core::WriteFileContents(path, std::string(8192, 'L')));
+
+  auto h1 = OpenRw(path);
+  ASSERT_WIN32_OK(h1);
   ASSERT_WIN32_TRUE(
-      LockRange(h1.value->get(), 0, 4096,
+      LockRange(h1.value->get(), 4096, 4096,
                 LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
 
   OplockHarness harness;
   ASSERT_TRUE(harness.Init());
   ASSERT_TRUE(harness.Open(path, GENERIC_READ));
 
-  EXPECT_TRUE(harness.ExpectRequestRejected(
-      nt::kFsctlRequestOplockLevel2,
-      static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED)));
-  EXPECT_TRUE(harness.ExpectRequestRejected(
-      nt::kFsctlRequestOplock, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED),
-      OPLOCK_LEVEL_CACHE_READ));
+  ExpectSharedOplocksRejected(harness);
 
-  ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 0, 4096));
+  ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 4096, 4096));
   ASSERT_TRUE(harness.RequestModern(OPLOCK_LEVEL_CACHE_READ));
   harness.CloseHandle();
 }

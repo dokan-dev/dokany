@@ -407,6 +407,58 @@ core::Win32Result<core::UniqueHandle> CreateLowIntegrityImpersonationToken() {
   return result;
 }
 
+// Picks a well-known service SID (NT AUTHORITY\LOCAL SERVICE, S-1-5-19; fall
+// back to NETWORK SERVICE, S-1-5-20, if running as LOCAL SERVICE) that is never
+// assignable as file owner without SeRestorePrivilege.
+core::Win32Result<const wchar_t *> PickUnassignableOwnerSidString() {
+  core::Win32Result<const wchar_t *> result{};
+  auto current_user_sid = core::GetCurrentUserSid();
+  if (!current_user_sid) {
+    result.error = current_user_sid.error;
+    return result;
+  }
+  auto local_service_sid = StringToSid(L"S-1-5-19");
+  if (!local_service_sid) {
+    result.error = local_service_sid.error;
+    return result;
+  }
+  result.error = ERROR_SUCCESS;
+  result.value = (::EqualSid(current_user_sid.value->get(),
+                             local_service_sid.value->get()) != FALSE)
+                     ? L"S-1-5-20"
+                     : L"S-1-5-19";
+  return result;
+}
+
+// Queries a handle's OWNER_SECURITY_INFORMATION formatted as an SDDL string.
+// Callers must wrap the call in ASSERT_NO_FATAL_FAILURE.
+void QueryHandleOwnerSddl(HANDLE h, std::wstring *sddl_out) {
+  auto queried = QueryHandleSecurityNt(h, OWNER_SECURITY_INFORMATION);
+  ASSERT_NT_SUCCESS(queried.status);
+  auto sddl = core::SecurityDescriptorToSddl(queried.value->data(),
+                                             OWNER_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(sddl);
+  *sddl_out = std::move(*sddl.value);
+}
+
+// Creates a directory protected with an auto-inherited OI|CI DACL granting
+// Everyone generic read and `user_sid_str` full control, armed for teardown
+// restoration. Callers must wrap the call in ASSERT_NO_FATAL_FAILURE.
+void SetupAutoInheritedParent(const std::wstring &parent,
+                              const std::wstring &parent_nt,
+                              std::wstring_view user_sid_str,
+                              core::ScopedDaclRestore *guard_out) {
+  // Use concrete current user SID (never SDDL OW / S-1-3-4) and
+  // SetNamedSecurityInfoW so SE_DACL_AUTO_INHERITED is set and Windows stamps
+  // INHERITED_ACE (ID) on inherited child ACEs.
+  const std::wstring parent_sddl =
+      L"D:P(A;OICI;FR;;;WD)(A;OICI;FA;;;" + std::wstring(user_sid_str) + L")";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(parent.c_str(), nullptr));
+  *guard_out = core::ScopedDaclRestore::Arm(parent_nt);
+  ASSERT_TRUE(guard_out->armed());
+  ASSERT_WIN32_OK(SetProtectedInheritableDacl(parent, parent_sddl));
+}
+
 struct DaclInspection {
   bool present = false;
   bool is_null = false;
@@ -712,17 +764,11 @@ TEST_F(SecurityAclTest, DaclInheritanceFromParentDirectory) {
   ASSERT_WIN32_OK(user_sid_str);
   ASSERT_WIN32_OK(wd_sid);
 
-  // Use concrete current user SID (never SDDL OW / S-1-3-4) and
-  // SetNamedSecurityInfoW so SE_DACL_AUTO_INHERITED is set and Windows stamps
-  // INHERITED_ACE (ID) on inherited child ACEs.
-  const std::wstring parent_sddl =
-      L"D:P(A;OICI;FR;;;WD)(A;OICI;FA;;;" + *user_sid_str.value + L")";
   const std::wstring parent = TestPath(L"inherit_parent");
-  ASSERT_WIN32_TRUE(::CreateDirectoryW(parent.c_str(), nullptr));
-  auto parent_guard =
-      core::ScopedDaclRestore::Arm(TestNtPath(L"inherit_parent"));
-  ASSERT_TRUE(parent_guard.armed());
-  ASSERT_WIN32_OK(SetProtectedInheritableDacl(parent, parent_sddl));
+  core::ScopedDaclRestore parent_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupAutoInheritedParent(parent, TestNtPath(L"inherit_parent"),
+                               *user_sid_str.value, &parent_guard));
 
   // Child file created with nullptr security descriptor inherits ACEs with ID.
   const std::wstring child_file = parent + L"\\child_file.dat";
@@ -777,6 +823,88 @@ TEST_F(SecurityAclTest, DaclInheritanceFromParentDirectory) {
     EXPECT_EQ(*sddl.value, L"D:P(A;;FA;;;WD)");
   }
 
+  // Protected child subdirectory created with D:P(...) blocks inheritance too.
+  const std::wstring prot_dir = parent + L"\\protected_child_dir";
+  {
+    auto prot_sd = core::SddlToSecurityDescriptor(L"D:P(A;;FA;;;WD)");
+    ASSERT_WIN32_OK(prot_sd);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = prot_sd.value->get();
+    sa.bInheritHandle = FALSE;
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(prot_dir.c_str(), &sa));
+
+    auto buf = QueryRawFileSecurity(prot_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(buf);
+    EXPECT_FALSE(HasAnyInheritedAce(buf.value->data()));
+    auto sddl = core::GetFileSddl(prot_dir, DACL_SECURITY_INFORMATION);
+    ASSERT_WIN32_OK(sddl);
+    EXPECT_EQ(*sddl.value, L"D:P(A;;FA;;;WD)");
+  }
+
+  parent_guard.RestoreNow();
+}
+
+// Spec: [MS-FSA] 2.1.5.1.1 / NTFS create semantics -- creating a child file
+// inside an auto-inherited parent with an explicit unprotected D:AR(...)
+// descriptor (SE_DACL_AUTO_INHERIT_REQ) keeps only the explicit DACL without
+// merging inheritable parent ACEs or setting SE_DACL_AUTO_INHERITED,
+// SE_DACL_AUTO_INHERIT_REQ, or SE_DACL_PROTECTED.
+TEST_F(SecurityAclTest, CreateFileWithAutoInheritReqDoesNotInheritParentDacl) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  auto user_sid_str = core::GetCurrentUserSidString();
+  ASSERT_WIN32_OK(user_sid_str);
+
+  const std::wstring parent = TestPath(L"inherit_parent_ar");
+  core::ScopedDaclRestore parent_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupAutoInheritedParent(parent, TestNtPath(L"inherit_parent_ar"),
+                               *user_sid_str.value, &parent_guard));
+
+  constexpr std::wstring_view kCreatorSddl = L"D:AR(A;;FR;;;AU)";
+  auto creator_sd = core::SddlToSecurityDescriptor(kCreatorSddl);
+  ASSERT_WIN32_OK(creator_sd);
+  SECURITY_DESCRIPTOR_CONTROL creator_ctrl = 0;
+  DWORD creator_rev = 0;
+  ASSERT_WIN32_TRUE(::GetSecurityDescriptorControl(
+      creator_sd.value->get(), &creator_ctrl, &creator_rev));
+  ASSERT_NE(creator_ctrl & SE_DACL_AUTO_INHERIT_REQ, 0);
+
+  const std::wstring child_file = parent + L"\\auto_inherit_child.dat";
+  const std::wstring child_nt =
+      TestNtPath(L"inherit_parent_ar\\auto_inherit_child.dat");
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = creator_sd.value->get();
+  sa.bInheritHandle = FALSE;
+  auto created =
+      core::CreateWin32File(child_file, GENERIC_WRITE, core::kShareAll,
+                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, &sa);
+  ASSERT_WIN32_OK(created);
+  created.value->reset();
+
+  // Arm pure WRITE_DAC restore (implicit owner right) so teardown does not
+  // rely on inherited full control under the read-only explicit DACL.
+  auto child_guard = core::ScopedDaclRestore::Arm(child_nt);
+
+  auto buf = QueryRawFileSecurity(child_file, DACL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(buf);
+
+  SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+  DWORD rev = 0;
+  ASSERT_WIN32_TRUE(
+      ::GetSecurityDescriptorControl(buf.value->data(), &ctrl, &rev));
+  EXPECT_EQ(ctrl & SE_DACL_AUTO_INHERITED, 0);
+  EXPECT_EQ(ctrl & SE_DACL_AUTO_INHERIT_REQ, 0);
+  EXPECT_EQ(ctrl & SE_DACL_PROTECTED, 0);
+  EXPECT_FALSE(HasAnyInheritedAce(buf.value->data()));
+
+  auto sddl = core::GetFileSddl(child_file, DACL_SECURITY_INFORMATION);
+  ASSERT_WIN32_OK(sddl);
+  EXPECT_EQ(*sddl.value, L"D:(A;;FR;;;AU)");
+
+  child_guard.RestoreNow();
   parent_guard.RestoreNow();
 }
 
@@ -2292,32 +2420,27 @@ TEST_F(SecurityAclTest,
        SetSecurityUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner) {
   REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
 
-  const std::wstring path = TestPath(L"invalid_owner_no_restore.dat");
-  const std::wstring nt_path = TestNtPath(L"invalid_owner_no_restore.dat");
-  core::UniqueHandle h;
-  ASSERT_NO_FATAL_FAILURE(CreateSetSecurityTarget(path, nt_path, &h));
-
-  // Explicitly disable SeRestorePrivilege on the current process token so an
-  // elevated token cannot bypass owner-assignability validation. If the token
-  // does not hold SeRestorePrivilege (non-elevated runs), ScopedPrivilege fails
-  // harmlessly with ERROR_NOT_ALL_ASSIGNED.
+  // Explicitly disable SeRestorePrivilege on the current process token before
+  // opening the target so an elevated token cannot bypass owner-assignability
+  // validation. If the token does not hold SeRestorePrivilege (non-elevated
+  // runs), ScopedPrivilege fails harmlessly with ERROR_NOT_ALL_ASSIGNED.
   core::ScopedPrivilege disable_restore(SE_RESTORE_NAME, /*enable=*/false);
   ASSERT_TRUE(disable_restore.active() ||
               disable_restore.error() == ERROR_NOT_ALL_ASSIGNED)
       << core::FormatWin32Error(disable_restore.error());
 
-  // Pick a well-known service SID (NT AUTHORITY\LOCAL SERVICE, S-1-5-19; fall
-  // back to NETWORK SERVICE, S-1-5-20, if somehow running as LOCAL SERVICE)
-  // that is never assignable as file owner without SeRestorePrivilege.
-  auto current_user_sid = core::GetCurrentUserSid();
-  ASSERT_WIN32_OK(current_user_sid);
-  auto local_service_sid = StringToSid(L"S-1-5-19");
-  ASSERT_WIN32_OK(local_service_sid);
-  const wchar_t *unassignable_owner_sddl =
-      (::EqualSid(current_user_sid.value->get(),
-                  local_service_sid.value->get()) != FALSE)
-          ? L"O:S-1-5-20"
-          : L"O:S-1-5-19";
+  const std::wstring path = TestPath(L"invalid_owner_no_restore.dat");
+  const std::wstring nt_path = TestNtPath(L"invalid_owner_no_restore.dat");
+  core::UniqueHandle h;
+  ASSERT_NO_FATAL_FAILURE(CreateSetSecurityTarget(path, nt_path, &h));
+
+  std::wstring before_owner_sddl;
+  ASSERT_NO_FATAL_FAILURE(QueryHandleOwnerSddl(h.get(), &before_owner_sddl));
+
+  auto unassignable_sid = PickUnassignableOwnerSidString();
+  ASSERT_WIN32_OK(unassignable_sid);
+  const std::wstring unassignable_owner_sddl =
+      std::wstring(L"O:") + *unassignable_sid.value;
 
   // ConvertStringSecurityDescriptorToSecurityDescriptorW produces a valid
   // self-relative SECURITY_DESCRIPTOR that passes SeCaptureSecurityDescriptor
@@ -2330,6 +2453,168 @@ TEST_F(SecurityAclTest,
   const NTSTATUS st = core::Ntdll().NtSetSecurityObject(
       h.get(), OWNER_SECURITY_INFORMATION, unassignable_sd.value->get());
   EXPECT_NT_STATUS(st, STATUS_INVALID_OWNER);
+
+  std::wstring after_owner_sddl;
+  ASSERT_NO_FATAL_FAILURE(QueryHandleOwnerSddl(h.get(), &after_owner_sddl));
+  EXPECT_EQ(after_owner_sddl, before_owner_sddl);
+}
+
+// Spec: [MS-FSA] 2.1.5.1.1 / WDK SeAssignSecurity -- creating a new file with
+// an owner SID not assignable by the caller's token without SeRestorePrivilege
+// fails STATUS_INVALID_OWNER without creating the file.
+TEST_F(SecurityAclTest,
+       CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  auto unassignable_sid = PickUnassignableOwnerSidString();
+  ASSERT_WIN32_OK(unassignable_sid);
+  const std::wstring creator_sddl =
+      std::wstring(L"O:") + *unassignable_sid.value + L"D:P(A;;FA;;;WD)";
+  auto creator_sd = core::SddlToSecurityDescriptor(creator_sddl);
+  ASSERT_WIN32_OK(creator_sd);
+  ASSERT_WIN32_TRUE(::IsValidSecurityDescriptor(creator_sd.value->get()));
+
+  auto no_restore_token = core::CreateTokenWithoutPrivilege(SE_RESTORE_NAME);
+  ASSERT_WIN32_OK(no_restore_token);
+
+  const std::wstring path = TestPath(L"create_invalid_owner_no_restore.dat");
+  const std::wstring nt_path =
+      TestNtPath(L"create_invalid_owner_no_restore.dat");
+  {
+    core::ScopedImpersonation imp(no_restore_token.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+
+    auto created = core::NtCreateFilePath(
+        nt_path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile, /*root_directory=*/nullptr,
+        /*ea_buffer=*/nullptr, /*ea_length=*/0, /*allocation_size=*/nullptr,
+        nt::kObjCaseInsensitive, creator_sd.value->get());
+    EXPECT_NT_STATUS(created.status, STATUS_INVALID_OWNER);
+    if (created.value.has_value()) {
+      created.value->reset();
+    }
+  }
+  EXPECT_TRUE(helpers::CheckFileNotFound(path));
+}
+
+// Spec: [MS-FSA] 2.1.5.17 / WDK NtSetSecurityObject -- owner-assignability
+// checks evaluate the calling thread's token at NtSetSecurityObject time, not
+// the token that opened the handle. Dropping SeRestorePrivilege after opening
+// must reject assigning a non-assignable owner SID with STATUS_INVALID_OWNER.
+TEST_F(SecurityAclTest,
+       SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+  REQUIRE_PRIVILEGE(SE_RESTORE_NAME);
+  ASSERT_NE(core::Ntdll().NtSetSecurityObject, nullptr);
+
+  auto with_restore = core::CreateTokenWithPrivilege(SE_RESTORE_NAME);
+  auto without_restore = core::CreateTokenWithoutPrivilege(SE_RESTORE_NAME);
+  ASSERT_WIN32_OK(with_restore);
+  ASSERT_WIN32_OK(without_restore);
+
+  auto unassignable_sid_str = PickUnassignableOwnerSidString();
+  ASSERT_WIN32_OK(unassignable_sid_str);
+  auto unassignable_sd = core::SddlToSecurityDescriptor(
+      std::wstring(L"O:") + *unassignable_sid_str.value);
+  ASSERT_WIN32_OK(unassignable_sd);
+
+  const std::wstring path = TestPath(L"owner_drop_restore.dat");
+  const std::wstring nt_path = TestNtPath(L"owner_drop_restore.dat");
+  core::UniqueHandle h;
+  {
+    core::ScopedImpersonation imp(with_restore.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    ASSERT_NO_FATAL_FAILURE(CreateSetSecurityTarget(path, nt_path, &h));
+  }
+
+  auto orig_owner_buf =
+      QueryHandleSecurityNt(h.get(), OWNER_SECURITY_INFORMATION);
+  ASSERT_NT_SUCCESS(orig_owner_buf.status);
+  PSID orig_owner_sid = nullptr;
+  BOOL defaulted = FALSE;
+  ASSERT_WIN32_TRUE(::GetSecurityDescriptorOwner(orig_owner_buf.value->data(),
+                                                 &orig_owner_sid, &defaulted));
+  ASSERT_NE(orig_owner_sid, nullptr);
+  ScopedOwnerRestore owner_guard(h.get(), orig_owner_sid);
+
+  std::wstring before_owner_sddl;
+  ASSERT_NO_FATAL_FAILURE(QueryHandleOwnerSddl(h.get(), &before_owner_sddl));
+
+  {
+    core::ScopedImpersonation imp(without_restore.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    const NTSTATUS st = core::Ntdll().NtSetSecurityObject(
+        h.get(), OWNER_SECURITY_INFORMATION, unassignable_sd.value->get());
+    EXPECT_NT_STATUS(st, STATUS_INVALID_OWNER);
+  }
+
+  std::wstring after_owner_sddl;
+  ASSERT_NO_FATAL_FAILURE(QueryHandleOwnerSddl(h.get(), &after_owner_sddl));
+  EXPECT_EQ(after_owner_sddl, before_owner_sddl);
+}
+
+// Spec: [MS-FSA] 2.1.5.17 / WDK NtSetSecurityObject -- acquiring
+// SeRestorePrivilege via a different impersonation token after opening the
+// handle allows assigning a non-assignable owner SID at NtSetSecurityObject
+// call time.
+TEST_F(SecurityAclTest,
+       SetSecurityOwnerSucceedsWhenCallerAcquiresRestorePrivilege) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+  REQUIRE_PRIVILEGE(SE_RESTORE_NAME);
+  ASSERT_NE(core::Ntdll().NtSetSecurityObject, nullptr);
+
+  auto with_restore = core::CreateTokenWithPrivilege(SE_RESTORE_NAME);
+  auto without_restore = core::CreateTokenWithoutPrivilege(SE_RESTORE_NAME);
+  ASSERT_WIN32_OK(with_restore);
+  ASSERT_WIN32_OK(without_restore);
+
+  auto unassignable_sid_str = PickUnassignableOwnerSidString();
+  ASSERT_WIN32_OK(unassignable_sid_str);
+  auto unassignable_sid = StringToSid(*unassignable_sid_str.value);
+  ASSERT_WIN32_OK(unassignable_sid);
+  auto unassignable_sd = core::SddlToSecurityDescriptor(
+      std::wstring(L"O:") + *unassignable_sid_str.value);
+  ASSERT_WIN32_OK(unassignable_sd);
+
+  const std::wstring path = TestPath(L"owner_acquire_restore.dat");
+  const std::wstring nt_path = TestNtPath(L"owner_acquire_restore.dat");
+  core::UniqueHandle h;
+  {
+    core::ScopedImpersonation imp(without_restore.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    ASSERT_NO_FATAL_FAILURE(CreateSetSecurityTarget(path, nt_path, &h));
+  }
+
+  auto orig_owner_buf =
+      QueryHandleSecurityNt(h.get(), OWNER_SECURITY_INFORMATION);
+  ASSERT_NT_SUCCESS(orig_owner_buf.status);
+  PSID orig_owner_sid = nullptr;
+  BOOL defaulted = FALSE;
+  ASSERT_WIN32_TRUE(::GetSecurityDescriptorOwner(orig_owner_buf.value->data(),
+                                                 &orig_owner_sid, &defaulted));
+  ASSERT_NE(orig_owner_sid, nullptr);
+
+  {
+    core::ScopedImpersonation imp(with_restore.value->get());
+    ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+    ScopedOwnerRestore owner_guard(h.get(), orig_owner_sid);
+
+    const NTSTATUS st = core::Ntdll().NtSetSecurityObject(
+        h.get(), OWNER_SECURITY_INFORMATION, unassignable_sd.value->get());
+    EXPECT_NT_STATUS(st, STATUS_SUCCESS);
+    if (nt::NtSuccess(st)) {
+      auto queried = QueryHandleSecurityNt(h.get(), OWNER_SECURITY_INFORMATION);
+      ASSERT_NT_SUCCESS(queried.status);
+      PSID actual_owner = nullptr;
+      BOOL actual_defaulted = FALSE;
+      ASSERT_WIN32_TRUE(::GetSecurityDescriptorOwner(
+          queried.value->data(), &actual_owner, &actual_defaulted));
+      ASSERT_NE(actual_owner, nullptr);
+      EXPECT_TRUE(::EqualSid(actual_owner, unassignable_sid.value->get()) !=
+                  FALSE);
+    }
+  }
 }
 
 // Spec: [MS-FSCC] 2.4.1 FileAccessInformation — generic rights requested at

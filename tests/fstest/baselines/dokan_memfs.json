@@ -555,12 +555,25 @@
           "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess (unlike DokanDispatchRead, which checks FsRtlCheckLockForReadAccess), allowing conflicting WriteFile across exclusive byte-range locks",
           "gap": "GAP-07"
         },
+        "LocksOplocksTest.FilterOplockBrokenByShareConflictOpen": {
+          "reason": "dokan3.sys evaluates share access before FsRtlCheckOplock and calls only FsRtlOplockBreakH on STATUS_SHARING_VIOLATION, leaving legacy Filter oplocks unbroken on conflicting ShareMode=0 opens",
+          "gap": "GAP-11"
+        },
         "LocksOplocksTest.OplockCompleteIfOplockedFlag": {
           "reason": "dokan3.sys DokanDispatchCreate overwrites FsRtlCheckOplock's STATUS_OPLOCK_BREAK_IN_PROGRESS via FsRtlCheckOplockEx(OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY) and DokanCompleteCreate returns user-mode STATUS_SUCCESS",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener": {
           "reason": "dokan3.sys evaluates share access before breaking Batch oplock on conflicting ShareMode=0 open, never signaling oplock break",
+          "gap": "GAP-11"
+        },
+        "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
+          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite never updates AllocationSize, and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation",
+          "gap": "GAP-11",
+          "allow_xpass": true
+        },
+        "LocksOplocksTest.ReserveOpfilterRejectedWhenAnotherHandleOpen": {
+          "reason": "dokan3.sys DokanDispatchCreate handles only FILE_OPEN_REQUIRING_OPLOCK and ignores FILE_RESERVE_OPFILTER, returning STATUS_SUCCESS instead of STATUS_OPLOCK_NOT_GRANTED when another handle is already open",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.SharedLocksBlockWritesOnAllHandles": {
@@ -631,9 +644,21 @@
           "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
           "gap": "GAP-44"
         },
+        "SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner": {
+          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) swallows non-STATUS_SUCCESS returns from SeAssignSecurity and resets newFileSecurityDescriptor to NULL, so dokan3.dll forwards NULL and memfs creates the file with inherited security instead of failing STATUS_INVALID_OWNER",
+          "gap": "GAP-48"
+        },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h:352-355) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c:1298-1382) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
           "gap": "GAP-06"
+        },
+        "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {
+          "reason": "dokan3.sys DokanGetAccessToken (sys/access.c) supports only IRP_MJ_CREATE and DokanDispatchSetSecurity (sys/security.c) carries no per-call caller token, so memfs validates owner assignability against the opener token captured at create time instead of the calling thread's current token",
+          "gap": "GAP-49"
+        },
+        "SecurityAclTest.SetSecurityOwnerSucceedsWhenCallerAcquiresRestorePrivilege": {
+          "reason": "dokan3.sys DokanGetAccessToken (sys/access.c) supports only IRP_MJ_CREATE and DokanDispatchSetSecurity (sys/security.c) carries no per-call caller token, so memfs validates owner assignability against the opener token captured at create time instead of the calling thread's current token",
+          "gap": "GAP-49"
         },
         "StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) sets DOKAN_FCB_STATE_DELETE_PENDING only on the target file's FCB, so DokanCompleteQueryInformation overwrites FileStandardInformation.DeletePending with FALSE on open sibling named-stream handles",
