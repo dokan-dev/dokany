@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/async_io.h"
 
+#include "harness/dokan_loader.h"
 #include "fstest/core/status.h"
 
 #include <winioctl.h>
@@ -70,12 +71,54 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
     return;
   }
   req->pending = false;
-  ::CancelIoEx(handle, &req->ov);
-  if (::WaitForSingleObject(req->event.get(), kCancelDrainTimeoutMs) !=
-      WAIT_OBJECT_0) {
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL cancel_ok = ::CancelIoEx(handle, &req->ov);
+  const DWORD cancel_err = ::GetLastError();
+  if (cancel_ok == FALSE && cancel_err != ERROR_NOT_FOUND) {
+    std::fprintf(stderr, "[async_io] CancelIoEx failed: error %lu.\n",
+                 cancel_err);
+    if (IsRunningGtestCase()) {
+      try {
+        ADD_FAILURE() << "[async_io] CancelIoEx failed during CancelAndDrain: "
+                      << fstest::core::FormatWin32Error(cancel_err);
+      } catch (...) {
+      }
+    }
+  }
+  if (!req->event.valid() ||
+      ::WaitForSingleObject(req->event.get(), kCancelDrainTimeoutMs) !=
+          WAIT_OBJECT_0) {
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
     std::fprintf(stderr,
-                 "[async_io] Overlapped request failed to drain; "
-                 "abandoning AsyncRequest state.\n");
+                 "[async_io] Overlapped request failed to drain within %lu ms; "
+                 "abandoning AsyncRequest state.\n",
+                 kCancelDrainTimeoutMs);
+    if (IsRunningGtestCase()) {
+      try {
+        ADD_FAILURE() << "[async_io] Overlapped request failed to drain within "
+                      << kCancelDrainTimeoutMs
+                      << " ms; abandoning AsyncRequest state.";
+      } catch (...) {
+      }
+    }
+    static_cast<void>(req.release());
+    return;
+  }
+  const NTSTATUS final_status = static_cast<NTSTATUS>(req->ov.Internal);
+  if (final_status == STATUS_PENDING) {
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
+    std::fprintf(stderr,
+                 "[async_io] Overlapped event signaled while ov.Internal is "
+                 "still STATUS_PENDING; abandoning AsyncRequest state.\n");
+    if (IsRunningGtestCase()) {
+      try {
+        ADD_FAILURE() << "[async_io] Overlapped event signaled while "
+                         "ov.Internal remained STATUS_PENDING.";
+      } catch (...) {
+      }
+    }
     static_cast<void>(req.release());
   }
 }

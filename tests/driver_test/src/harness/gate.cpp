@@ -21,8 +21,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/gate.h"
 
+#include "harness/dokan_loader.h"
+
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <utility>
 
 namespace dokan_driver_test {
@@ -61,6 +64,9 @@ bool CallbackGate::Enter() {
 
   ::AcquireSRWLockExclusive(&lock_);
   --active_count_;
+  if (wait_rc != WAIT_OBJECT_0) {
+    ++safety_timeout_count_;
+  }
   const bool drained = (active_count_ == 0);
   if (drained) {
     ::WakeAllConditionVariable(&drained_cv_);
@@ -139,6 +145,7 @@ bool CallbackGate::Reset() noexcept {
     return false;
   }
   entered_count_ = 0;
+  safety_timeout_count_ = 0;
   released_ = false;
   if (release_event_.valid()) {
     ::ResetEvent(release_event_.get());
@@ -157,6 +164,13 @@ int CallbackGate::EnteredCount() const noexcept {
 int CallbackGate::ActiveCount() const noexcept {
   ::AcquireSRWLockShared(&lock_);
   const int count = active_count_;
+  ::ReleaseSRWLockShared(&lock_);
+  return count;
+}
+
+int CallbackGate::SafetyTimeoutCount() const noexcept {
+  ::AcquireSRWLockShared(&lock_);
+  const int count = safety_timeout_count_;
   ::ReleaseSRWLockShared(&lock_);
   return count;
 }
@@ -296,9 +310,22 @@ void ScopedWorker::Teardown() noexcept {
   }
   CancelSyncIo();
   if (!Join(teardown_timeout_ms_)) {
-    ADD_FAILURE() << "ScopedWorker timed out after " << teardown_timeout_ms_
-                  << " ms during teardown (error " << last_error_
-                  << "); detaching worker handle without freeing its closure.";
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
+    std::fprintf(stderr,
+                 "[ScopedWorker] timed out after %lu ms during teardown "
+                 "(error %lu); detaching worker handle without freeing its "
+                 "closure.\n",
+                 teardown_timeout_ms_, last_error_);
+    if (IsRunningGtestCase()) {
+      try {
+        ADD_FAILURE() << "ScopedWorker timed out after " << teardown_timeout_ms_
+                      << " ms during teardown (error " << last_error_
+                      << "); detaching worker handle without freeing its "
+                         "closure.";
+      } catch (...) {
+      }
+    }
     handle_.reset();
     task_.reset();
   }

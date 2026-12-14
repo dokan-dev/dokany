@@ -122,10 +122,11 @@ int wmain(int argc, wchar_t **argv) {
                                                         prepared_baseline);
   } else {
     rc = RUN_ALL_TESTS();
-    if (rc == 0 && dokan_driver_test::HasAbandonedMounts()) {
+    if (rc == 0 && (dokan_driver_test::HasAbandonedMounts() ||
+                    dokan_driver_test::HasHarnessLeaks())) {
       std::fprintf(stderr,
-                   "Failing run because one or more mounts were abandoned "
-                   "after unmount timeout.\n");
+                   "Failing run because one or more mounts, workers, mount "
+                   "slots, or async requests were abandoned.\n");
       rc = 1;
     }
   }

@@ -50,6 +50,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -94,7 +95,7 @@ bool VerifyVolumeCrudRoundTrip(const ScopedMount &mount, const wchar_t *name,
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
-  std::string actual(payload.size(), '\0');
+  std::string actual(payload.size() + 1, '\0');
   DWORD read_bytes = 0;
   if (::ReadFile(r.get(), actual.data(), static_cast<DWORD>(actual.size()),
                  &read_bytes, nullptr) == FALSE) {
@@ -102,7 +103,8 @@ bool VerifyVolumeCrudRoundTrip(const ScopedMount &mount, const wchar_t *name,
         "ReadFile failed: " + fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
-  if (read_bytes != payload.size() || actual != payload) {
+  if (read_bytes != payload.size() ||
+      std::string_view(actual.data(), read_bytes) != payload) {
     *error_out = "ReadFile payload mismatch (read " +
                  std::to_string(read_bytes) + " of " +
                  std::to_string(payload.size()) + " bytes)";
@@ -115,6 +117,37 @@ bool VerifyVolumeCrudRoundTrip(const ScopedMount &mount, const wchar_t *name,
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
+  ::SetLastError(ERROR_SUCCESS);
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  const DWORD attr_err = ::GetLastError();
+  if (attrs != INVALID_FILE_ATTRIBUTES ||
+      attr_err != static_cast<DWORD>(ERROR_FILE_NOT_FOUND)) {
+    *error_out = "Post-delete GetFileAttributesW returned attrs=" +
+                 std::to_string(attrs) + " (" +
+                 fstest::core::FormatWin32Error(attr_err) + ")";
+    return false;
+  }
+  return true;
+}
+
+bool ParsePositiveDword(std::wstring_view raw, DWORD *out) noexcept {
+  if (raw.empty() || out == nullptr) {
+    return false;
+  }
+  uint64_t val = 0;
+  for (const wchar_t ch : raw) {
+    if (ch < L'0' || ch > L'9') {
+      return false;
+    }
+    val = val * 10u + static_cast<uint64_t>(ch - L'0');
+    if (val > 0xFFFFFFFFull) {
+      return false;
+    }
+  }
+  if (val == 0u) {
+    return false;
+  }
+  *out = static_cast<DWORD>(val);
   return true;
 }
 
@@ -122,10 +155,16 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
   std::wstring dll_path;
   std::wstring mount_point;
   std::wstring ready_name;
+  std::wstring arm_name;
   std::wstring entered_name;
+  std::wstring caller_pid_raw;
+  DWORD caller_pid = 0;
   if (!GetHelperArgValue(args, L"mount-point", &mount_point) ||
       !GetHelperArgValue(args, L"ready-event", &ready_name) ||
-      !GetHelperArgValue(args, L"entered-event", &entered_name)) {
+      !GetHelperArgValue(args, L"arm-event", &arm_name) ||
+      !GetHelperArgValue(args, L"entered-event", &entered_name) ||
+      !GetHelperArgValue(args, L"caller-pid", &caller_pid_raw) ||
+      !ParsePositiveDword(caller_pid_raw, &caller_pid)) {
     return 10;
   }
   GetHelperArgValue(args, L"dokan-dll", &dll_path);
@@ -134,9 +173,11 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
   constexpr DWORD kHelperParkMs = 60000;
   fstest::core::UniqueHandle ready(::OpenEventW(
       EVENT_MODIFY_STATE, /*bInheritHandle=*/FALSE, ready_name.c_str()));
+  auto arm = std::make_shared<fstest::core::UniqueHandle>(
+      ::OpenEventW(SYNCHRONIZE, /*bInheritHandle=*/FALSE, arm_name.c_str()));
   auto entered = std::make_shared<fstest::core::UniqueHandle>(::OpenEventW(
       EVENT_MODIFY_STATE, /*bInheritHandle=*/FALSE, entered_name.c_str()));
-  if (!ready.valid() || !entered->valid()) {
+  if (!ready.valid() || !arm->valid() || !entered->valid()) {
     return 11;
   }
 
@@ -179,12 +220,20 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
   }
   fs->TrackGate(gate);
 
+  auto is_armed_caller_direct_io = [arm, caller_pid](const OpContext &ctx) {
+    return ctx.file_info != nullptr && ctx.file_info->ProcessId == caller_pid &&
+           ctx.file_info->PagingIo == FALSE &&
+           ctx.file_info->Nocache != FALSE &&
+           ::WaitForSingleObject(arm->get(), 0) == WAIT_OBJECT_0;
+  };
   auto read_seen = std::make_shared<std::atomic<bool>>(false);
   auto write_seen = std::make_shared<std::atomic<bool>>(false);
   auto distinct_seen = std::make_shared<std::atomic<int>>(0);
-  fs->SetHook(FsOp::kRead, [gate, read_seen, distinct_seen, entered](
-                               const OpContext &ctx, NTSTATUS *) {
-    if (ctx.normalized_path == L"\\BLOCKED_READ.BIN") {
+  fs->SetHook(FsOp::kRead, [gate, read_seen, distinct_seen, entered,
+                            is_armed_caller_direct_io](const OpContext &ctx,
+                                                       NTSTATUS *) {
+    if (ctx.normalized_path == L"\\BLOCKED_READ.BIN" &&
+        is_armed_caller_direct_io(ctx)) {
       if (!read_seen->exchange(true, std::memory_order_acq_rel) &&
           distinct_seen->fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
         ::SetEvent(entered->get());
@@ -193,9 +242,11 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
     }
     return false;
   });
-  fs->SetHook(FsOp::kWrite, [gate, write_seen, distinct_seen, entered](
-                                const OpContext &ctx, NTSTATUS *) {
-    if (ctx.normalized_path == L"\\BLOCKED_WRITE.BIN") {
+  fs->SetHook(FsOp::kWrite, [gate, write_seen, distinct_seen, entered,
+                             is_armed_caller_direct_io](const OpContext &ctx,
+                                                        NTSTATUS *) {
+    if (ctx.normalized_path == L"\\BLOCKED_WRITE.BIN" &&
+        is_armed_caller_direct_io(ctx)) {
       if (!write_seen->exchange(true, std::memory_order_acq_rel) &&
           distinct_seen->fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
         ::SetEvent(entered->get());
@@ -221,13 +272,122 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
 const ScopedHelperRegistration kRegisterCrashMount(L"crash-mount",
                                                    &RunCrashMountHelper);
 
+struct GatedOpResult {
+  std::atomic<bool> parked{false};
+  std::atomic<bool> alloc_failed{false};
+  std::atomic<bool> succeeded{false};
+  std::atomic<DWORD> err{ERROR_SUCCESS};
+  std::atomic<DWORD> xfer{kBlockSize};
+};
+
+DWORD ClampGateSafetyTimeoutMs(DWORD timeout_ms) noexcept {
+  return static_cast<DWORD>(
+      std::min<uint64_t>(static_cast<uint64_t>(timeout_ms) * 3u,
+                         static_cast<uint64_t>(INFINITE - 1)));
+}
+
+void ExecuteGatedUnmountOp(FsOp op, const std::wstring &create_p,
+                           const std::wstring &find_p,
+                           const std::shared_ptr<fstest::core::UniqueHandle> &h,
+                           const std::shared_ptr<GatedOpResult> &res) {
+  ::SetLastError(ERROR_SUCCESS);
+  if (op == FsOp::kCreate) {
+    fstest::core::UniqueHandle opened(
+        ::CreateFileW(create_p.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    res->xfer.store(0u, std::memory_order_release);
+    res->succeeded.store(opened.valid(), std::memory_order_release);
+    res->err.store(opened.valid() ? ERROR_SUCCESS : ::GetLastError(),
+                   std::memory_order_release);
+  } else if (op == FsOp::kRead || op == FsOp::kWrite) {
+    VirtualBuffer buf(kBlockSize);
+    if (buf.ptr == nullptr) {
+      res->alloc_failed.store(true, std::memory_order_release);
+      res->err.store(::GetLastError(), std::memory_order_release);
+      return;
+    }
+    DWORD xfer = kBlockSize;
+    BOOL ok = FALSE;
+    if (op == FsOp::kRead) {
+      ok = ::ReadFile(h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
+    } else {
+      std::memset(buf.ptr, 0x44u, kBlockSize);
+      ok = ::WriteFile(h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
+    }
+    res->xfer.store(xfer, std::memory_order_release);
+    res->succeeded.store(ok != FALSE, std::memory_order_release);
+    res->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                   std::memory_order_release);
+  } else if (op == FsOp::kCleanup) {
+    const HANDLE raw = h->release();
+    const BOOL ok = ::CloseHandle(raw);
+    res->xfer.store(0u, std::memory_order_release);
+    res->succeeded.store(ok != FALSE, std::memory_order_release);
+    res->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                   std::memory_order_release);
+  } else if (op == FsOp::kFindFiles) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = ::FindFirstFileW(find_p.c_str(), &fd);
+    const bool ok = (fh != INVALID_HANDLE_VALUE);
+    const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
+    if (ok) {
+      ::FindClose(fh);
+    }
+    res->xfer.store(0u, std::memory_order_release);
+    res->succeeded.store(ok, std::memory_order_release);
+    res->err.store(err, std::memory_order_release);
+  }
+}
+
+void AssertGatedUnmountOutcome(const char *label, FsOp op,
+                               const GatedOpResult &res) {
+  SCOPED_TRACE(label);
+  EXPECT_FALSE(res.alloc_failed.load(std::memory_order_acquire));
+  const bool ok = res.succeeded.load(std::memory_order_acquire);
+  const DWORD err = res.err.load(std::memory_order_acquire);
+  if (op == FsOp::kCleanup) {
+    EXPECT_TRUE(ok) << fstest::core::FormatWin32Error(err);
+    return;
+  }
+  EXPECT_FALSE(ok) << label << " unexpectedly succeeded during unmount";
+  EXPECT_EQ(res.xfer.load(std::memory_order_acquire), 0u);
+  if (res.parked.load(std::memory_order_acquire)) {
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(err);
+    return;
+  }
+  // Unparked requests may race unmount at three points:
+  // - queued before teardown: STATUS_CANCELLED (ERROR_OPERATION_ABORTED).
+  // - rejected after IsUnmountPending flips (sys/dispatch.c, sys/create.c):
+  //   STATUS_NO_SUCH_DEVICE (ERROR_NO_SUCH_DEVICE), or ERROR_PATH_NOT_FOUND for
+  //   path-based opens once the mount symlink is removed.
+  // - between DokanDispatchRequest's IsUnmountPending check and DokanCheckCCB
+  //   (sys/dokan.c): STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) for
+  //   Read (sys/read.c) and STATUS_INVALID_PARAMETER (ERROR_INVALID_PARAMETER)
+  //   for Write (sys/write.c) and QueryDirectory (sys/directory.c).
+  const bool is_path_op = (op == FsOp::kCreate || op == FsOp::kFindFiles);
+  const bool allowed =
+      err == static_cast<DWORD>(ERROR_OPERATION_ABORTED) ||
+      err == static_cast<DWORD>(ERROR_NO_SUCH_DEVICE) ||
+      (is_path_op && err == static_cast<DWORD>(ERROR_PATH_NOT_FOUND)) ||
+      (op == FsOp::kRead &&
+       err == static_cast<DWORD>(ERROR_INVALID_FUNCTION)) ||
+      ((op == FsOp::kWrite || op == FsOp::kFindFiles) &&
+       err == static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  EXPECT_TRUE(allowed) << fstest::core::FormatWin32Error(err);
+}
+
 struct OpWorkerBundle {
   const char *name = "";
+  FsOp op = FsOp::kCreate;
+  std::shared_ptr<GatedOpResult> result;
   std::shared_ptr<fstest::core::UniqueHandle> done;
   ScopedWorker worker;
 
-  OpWorkerBundle(const char *label, DWORD timeout_ms)
+  OpWorkerBundle(const char *label, FsOp target_op, DWORD timeout_ms)
       : name(label),
+        op(target_op),
+        result(std::make_shared<GatedOpResult>()),
         done(std::make_shared<fstest::core::UniqueHandle>(
             ::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                            /*bInitialState=*/FALSE, nullptr))),
@@ -253,18 +413,22 @@ void RunSingleOpGatedUnmount(const char *label, FsOp op, DWORD timeout_ms) {
     file_h->reset(::CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE,
                                 kShareAll, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_NO_BUFFERING, nullptr));
-    ASSERT_TRUE(file_h->valid());
+    ASSERT_TRUE(file_h->valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
   } else if (op == FsOp::kCleanup) {
     const std::wstring p = mount.Path(L"close_me.bin");
     file_h->reset(::CreateFileW(p.c_str(), GENERIC_READ, kShareAll, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    ASSERT_TRUE(file_h->valid());
+    ASSERT_TRUE(file_h->valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
   }
 
-  auto gate = CallbackGate::Create(timeout_ms);
+  OpWorkerBundle bundle(label, op, timeout_ms);
+  const auto op_result = bundle.result;
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
-  fs->SetHook(op, [gate, op](const OpContext &ctx, NTSTATUS *) {
+  fs->SetHook(op, [gate, op, op_result](const OpContext &ctx, NTSTATUS *) {
     const bool match =
         (op == FsOp::kCreate && ctx.normalized_path == L"\\GATED_OPEN.BIN") ||
         ((op == FsOp::kRead || op == FsOp::kWrite) &&
@@ -272,6 +436,7 @@ void RunSingleOpGatedUnmount(const char *label, FsOp op, DWORD timeout_ms) {
         (op == FsOp::kCleanup && ctx.normalized_path == L"\\CLOSE_ME.BIN") ||
         (op == FsOp::kFindFiles && ctx.normalized_path == L"\\DIR");
     if (match) {
+      op_result->parked.store(true, std::memory_order_release);
       gate->Enter();
     }
     return false;
@@ -281,37 +446,14 @@ void RunSingleOpGatedUnmount(const char *label, FsOp op, DWORD timeout_ms) {
   const std::wstring create_p = mount.Path(L"gated_open.bin");
   const std::wstring find_p = mount.Path(L"dir\\*");
 
-  OpWorkerBundle bundle(label, timeout_ms);
   GateReleaseGuard gate_guard{gate};
   ASSERT_TRUE(bundle.done->valid());
   const auto done_ev = bundle.done;
-  ASSERT_TRUE(bundle.worker.Start([op, create_p, find_p, file_h, done_ev] {
-    if (op == FsOp::kCreate) {
-      fstest::core::UniqueHandle h(
-          ::CreateFileW(create_p.c_str(), GENERIC_READ, kShareAll, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    } else if (op == FsOp::kRead || op == FsOp::kWrite) {
-      VirtualBuffer buf(kBlockSize);
-      if (buf.ptr != nullptr) {
-        DWORD xfer = 0;
-        if (op == FsOp::kRead) {
-          ::ReadFile(file_h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
-        } else {
-          std::memset(buf.ptr, 0x44u, kBlockSize);
-          ::WriteFile(file_h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
-        }
-      }
-    } else if (op == FsOp::kCleanup) {
-      file_h->reset();
-    } else if (op == FsOp::kFindFiles) {
-      WIN32_FIND_DATAW fd{};
-      HANDLE fh = ::FindFirstFileW(find_p.c_str(), &fd);
-      if (fh != INVALID_HANDLE_VALUE) {
-        ::FindClose(fh);
-      }
-    }
-    ::SetEvent(done_ev->get());
-  }));
+  ASSERT_TRUE(
+      bundle.worker.Start([op, create_p, find_p, file_h, op_result, done_ev] {
+        ExecuteGatedUnmountOp(op, create_p, find_p, file_h, op_result);
+        ::SetEvent(done_ev->get());
+      }));
   // Drop main thread's reference once Start succeeds so Cleanup runs on the
   // worker thread (and Read/Write handles remain alive if a worker detaches).
   file_h.reset();
@@ -319,13 +461,21 @@ void RunSingleOpGatedUnmount(const char *label, FsOp op, DWORD timeout_ms) {
   ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
   EXPECT_NE(GetDokanApi().RemoveMountPoint(mount_path.c_str()), FALSE);
   const DWORD wait_rc = ::WaitForSingleObject(bundle.done->get(), timeout_ms);
+  const int active_before_release = gate->ActiveCount();
 
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(active_before_release, 1);
   EXPECT_EQ(wait_rc, WAIT_OBJECT_0)
       << label << " caller stayed blocked after DokanRemoveMountPoint";
   EXPECT_TRUE(bundle.worker.Join(timeout_ms));
+  if (wait_rc == WAIT_OBJECT_0) {
+    AssertGatedUnmountOutcome(label, op, *bundle.result);
+  }
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_EQ(fs->MountedCount(), 1);
+  EXPECT_EQ(fs->UnmountedCount(), 1);
 }
 
 TEST(TeardownAndMountSuite,
@@ -352,19 +502,25 @@ TEST(TeardownAndMountSuite,
   auto read_h = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateFileW(read_p.c_str(), GENERIC_READ, kShareAll, nullptr,
                     OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(read_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
   auto write_h = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateFileW(write_p.c_str(), GENERIC_WRITE, kShareAll, nullptr,
                     OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(write_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
   const std::wstring close_p = mount.Path(L"close_me.bin");
   auto close_h = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateFileW(close_p.c_str(), GENERIC_READ, kShareAll, nullptr,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(close_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
   const std::wstring watch_p = mount.Path(L"watch_dir");
   fstest::core::UniqueHandle watch_h(::CreateFileW(
       watch_p.c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
-  ASSERT_TRUE(read_h->valid() && write_h->valid() && close_h->valid() &&
-              watch_h.valid());
+  ASSERT_TRUE(watch_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
 
   AsyncRequestGuard watch_guard{watch_h.get(),
                                 std::make_unique<AsyncRequest>(kBlockSize)};
@@ -379,74 +535,41 @@ TEST(TeardownAndMountSuite,
       << fstest::core::FormatWin32Error(::GetLastError());
   watch_guard.req->pending = true;
 
-  auto gate = CallbackGate::Create(timeout_ms);
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
   ASSERT_TRUE(gate->valid());
   fs->TrackGate(gate);
-  auto install = [&](FsOp op, std::wstring key) {
-    fs->SetHook(op,
-                [gate, key = std::move(key)](const OpContext &ctx, NTSTATUS *) {
-                  if (ctx.normalized_path == key) {
-                    gate->Enter();
-                  }
-                  return false;
-                });
-  };
-  install(FsOp::kCreate, L"\\GATED_OPEN.BIN");
-  install(FsOp::kRead, L"\\READ_FILE.BIN");
-  install(FsOp::kWrite, L"\\WRITE_FILE.BIN");
-  install(FsOp::kCleanup, L"\\CLOSE_ME.BIN");
-  install(FsOp::kFindFiles, L"\\DIR");
 
   std::vector<std::unique_ptr<OpWorkerBundle>> workers;
   GateReleaseGuard gate_guard{gate};
-  auto launch = [&](const char *label, std::function<void()> body) {
-    auto b = std::make_unique<OpWorkerBundle>(label, timeout_ms);
+  const std::wstring create_p = mount.Path(L"gated_open.bin");
+  const std::wstring find_p = mount.Path(L"dir\\*");
+  auto launch = [&](const char *label, FsOp op, std::wstring key,
+                    std::shared_ptr<fstest::core::UniqueHandle> handle) {
+    auto b = std::make_unique<OpWorkerBundle>(label, op, timeout_ms);
     ASSERT_TRUE(b->done->valid());
-    auto fn = std::make_shared<std::function<void()>>(std::move(body));
+    const auto op_result = b->result;
+    fs->SetHook(op, [gate, key = std::move(key), op_result](
+                        const OpContext &ctx, NTSTATUS *) {
+      if (ctx.normalized_path == key) {
+        op_result->parked.store(true, std::memory_order_release);
+        gate->Enter();
+      }
+      return false;
+    });
     const auto done_ev = b->done;
-    ASSERT_TRUE(b->worker.Start([fn, done_ev] {
-      (*fn)();
-      ::SetEvent(done_ev->get());
-    }));
+    ASSERT_TRUE(b->worker.Start(
+        [op, create_p, find_p, handle = std::move(handle), op_result, done_ev] {
+          ExecuteGatedUnmountOp(op, create_p, find_p, handle, op_result);
+          ::SetEvent(done_ev->get());
+        }));
     workers.push_back(std::move(b));
   };
 
-  const std::wstring create_p = mount.Path(L"gated_open.bin");
-  const std::wstring find_p = mount.Path(L"dir\\*");
-
-  launch("Create", [create_p] {
-    fstest::core::UniqueHandle h(
-        ::CreateFileW(create_p.c_str(), GENERIC_READ, kShareAll, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-  });
-  launch("Read", [read_h] {
-    VirtualBuffer buf(kBlockSize);
-    DWORD xfer = 0;
-    if (buf.ptr != nullptr) {
-      ::ReadFile(read_h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
-    }
-  });
-  launch("Write", [write_h] {
-    VirtualBuffer buf(kBlockSize);
-    DWORD xfer = 0;
-    if (buf.ptr != nullptr) {
-      std::memset(buf.ptr, 0x2Bu, kBlockSize);
-      ::WriteFile(write_h->get(), buf.ptr, kBlockSize, &xfer, nullptr);
-    }
-  });
-  launch("Cleanup", [close_h] { close_h->reset(); });
-  launch("FindFiles", [find_p] {
-    WIN32_FIND_DATAW fd{};
-    HANDLE fh = ::FindFirstFileW(find_p.c_str(), &fd);
-    if (fh != INVALID_HANDLE_VALUE) {
-      ::FindClose(fh);
-    }
-  });
-  // Drop main thread's ownership references after launch so Cleanup runs on
-  // the worker and Read/Write handles stay valid if a worker detaches.
-  read_h.reset();
-  write_h.reset();
-  close_h.reset();
+  launch("Create", FsOp::kCreate, L"\\GATED_OPEN.BIN", nullptr);
+  launch("Read", FsOp::kRead, L"\\READ_FILE.BIN", std::move(read_h));
+  launch("Write", FsOp::kWrite, L"\\WRITE_FILE.BIN", std::move(write_h));
+  launch("Cleanup", FsOp::kCleanup, L"\\CLOSE_ME.BIN", std::move(close_h));
+  launch("FindFiles", FsOp::kFindFiles, L"\\DIR", nullptr);
   ASSERT_EQ(workers.size(), 5u);
 
   const int pull_threads = ComputePullThreadCount();
@@ -458,35 +581,68 @@ TEST(TeardownAndMountSuite,
   const std::wstring mount_point = mount.mount_point();
   EXPECT_NE(GetDokanApi().RemoveMountPoint(mount_point.c_str()), FALSE);
 
-  // Verify every caller and ReadDirectoryChangesW unblock while callbacks are
-  // still held inside the gate.
+  // Verify every caller and ReadDirectoryChangesW unblock under one shared
+  // deadline while callbacks remain parked inside the gate.
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  auto remaining_ms = [deadline]() -> DWORD {
+    const ULONGLONG now = ::GetTickCount64();
+    return (now >= deadline) ? 0u : static_cast<DWORD>(deadline - now);
+  };
   std::vector<std::string> stuck;
-  for (const auto &b : workers) {
-    if (::WaitForSingleObject(b->done->get(), timeout_ms) != WAIT_OBJECT_0) {
-      stuck.emplace_back(b->name);
+  std::vector<bool> worker_done(workers.size(), false);
+  for (size_t i = 0; i < workers.size(); ++i) {
+    if (::WaitForSingleObject(workers[i]->done->get(), remaining_ms()) ==
+        WAIT_OBJECT_0) {
+      worker_done[i] = true;
+    } else {
+      stuck.emplace_back(workers[i]->name);
     }
   }
   const DWORD watch_rc =
-      ::WaitForSingleObject(watch_guard.req->event.get(), timeout_ms);
+      ::WaitForSingleObject(watch_guard.req->event.get(), remaining_ms());
+  BOOL watch_ok = FALSE;
+  DWORD watch_bytes = kBlockSize;
+  DWORD watch_err = ERROR_SUCCESS;
+  NTSTATUS watch_internal = STATUS_UNSUCCESSFUL;
   if (watch_rc == WAIT_OBJECT_0) {
     watch_guard.req->pending = false;
+    ::SetLastError(ERROR_SUCCESS);
+    watch_ok = ::GetOverlappedResult(watch_h.get(), &watch_guard.req->ov,
+                                     &watch_bytes, /*bWait=*/FALSE);
+    watch_err = (watch_ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+    watch_internal = static_cast<NTSTATUS>(watch_guard.req->ov.Internal);
   }
+  const int active_before_release = gate->ActiveCount();
 
   gate->ReleaseAll();
   EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
-  for (const auto &b : workers) {
-    EXPECT_TRUE(b->worker.Join(timeout_ms)) << b->name;
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  EXPECT_GE(active_before_release, expected_parked);
+  for (size_t i = 0; i < workers.size(); ++i) {
+    EXPECT_TRUE(workers[i]->worker.Join(timeout_ms)) << workers[i]->name;
+    if (worker_done[i]) {
+      AssertGatedUnmountOutcome(workers[i]->name, workers[i]->op,
+                                *workers[i]->result);
+    }
   }
   watch_guard.CancelAndDrain();
   watch_h.reset();
 
   EXPECT_TRUE(stuck.empty())
       << "Callers remained blocked during unmount (count=" << stuck.size()
-      << ", first=" << stuck.front() << ")";
+      << ", first=" << (stuck.empty() ? "" : stuck.front().c_str()) << ")";
   EXPECT_EQ(watch_rc, WAIT_OBJECT_0)
       << "ReadDirectoryChangesW did not complete during unmount";
+  if (watch_rc == WAIT_OBJECT_0) {
+    EXPECT_NE(watch_ok, FALSE) << fstest::core::FormatWin32Error(watch_err);
+    EXPECT_EQ(watch_bytes, 0u);
+    EXPECT_EQ(watch_internal, STATUS_NOTIFY_CLEANUP)
+        << fstest::core::FormatNtStatus(watch_internal);
+  }
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_EQ(fs->MountedCount(), 1);
+  EXPECT_EQ(fs->UnmountedCount(), 1);
   EXPECT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
 
   // On hosts with fewer than 5 pull threads, also guarantee each individual
@@ -517,14 +673,18 @@ void RunCrashMountCase(const char *label, bool use_junction) {
   SlotAbandonGuard slot_guard(&slot);
 
   const std::wstring ready_name = MakeUniqueKernelObjectName(L"crash_ready");
+  const std::wstring arm_name = MakeUniqueKernelObjectName(L"crash_arm");
   const std::wstring entered_name = MakeUniqueKernelObjectName(L"crash_enter");
   fstest::core::UniqueHandle ready(
       ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
                      ready_name.c_str()));
+  fstest::core::UniqueHandle arm(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                                /*bInitialState=*/FALSE,
+                                                arm_name.c_str()));
   fstest::core::UniqueHandle entered(
       ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
                      entered_name.c_str()));
-  ASSERT_TRUE(ready.valid() && entered.valid());
+  ASSERT_TRUE(ready.valid() && arm.valid() && entered.valid());
 
   // Declared before child so early ASSERT unwinds terminate the helper
   // process before ~ScopedWorker waits for reader and writer to exit.
@@ -535,7 +695,8 @@ void RunCrashMountCase(const char *label, bool use_junction) {
       L"crash-mount",
       {L"--dokan-dll=" + GetDokanApi().loaded_path,
        L"--mount-point=" + slot.mount_point(), L"--ready-event=" + ready_name,
-       L"--entered-event=" + entered_name},
+       L"--arm-event=" + arm_name, L"--entered-event=" + entered_name,
+       L"--caller-pid=" + std::to_wstring(::GetCurrentProcessId())},
       &error))
       << error;
   ASSERT_EQ(::WaitForSingleObject(ready.get(), timeout_ms), WAIT_OBJECT_0)
@@ -547,53 +708,80 @@ void RunCrashMountCase(const char *label, bool use_junction) {
   }
 
   struct IoState {
-    std::wstring path;
+    fstest::core::UniqueHandle handle;
+    DWORD open_err = ERROR_SUCCESS;
     bool write = false;
+    std::atomic<bool> alloc_failed{false};
+    std::atomic<bool> seek_failed{false};
     std::atomic<bool> succeeded{true};
     std::atomic<DWORD> err{ERROR_SUCCESS};
+    std::atomic<DWORD> xfer{kBlockSize};
     fstest::core::UniqueHandle done;
   };
   auto make_state = [&](bool write) {
     auto s = std::make_shared<IoState>();
-    s->path =
+    const std::wstring path =
         mount_prefix + (write ? L"blocked_write.bin" : L"blocked_read.bin");
     s->write = write;
+    // Open both handles before arming the helper's read/write gates so any
+    // post-create minifilter scan cannot trip the gate ahead of ReadFile.
+    ::SetLastError(ERROR_SUCCESS);
+    s->handle.reset(::CreateFileW(
+        path.c_str(), write ? GENERIC_WRITE : GENERIC_READ, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr));
+    if (!s->handle.valid()) {
+      s->open_err = ::GetLastError();
+    }
     s->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                  /*bInitialState=*/FALSE, nullptr));
     return s;
   };
   auto rd_st = make_state(/*write=*/false);
   auto wr_st = make_state(/*write=*/true);
+  ASSERT_TRUE(rd_st->handle.valid())
+      << fstest::core::FormatWin32Error(rd_st->open_err);
+  ASSERT_TRUE(wr_st->handle.valid())
+      << fstest::core::FormatWin32Error(wr_st->open_err);
   ASSERT_TRUE(rd_st->done.valid() && wr_st->done.valid());
+  ASSERT_NE(::SetEvent(arm.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
 
   auto io_proc = [](std::shared_ptr<IoState> st) {
     ::SetLastError(ERROR_SUCCESS);
-    fstest::core::UniqueHandle h(::CreateFileW(
-        st->path.c_str(), st->write ? GENERIC_WRITE : GENERIC_READ, kShareAll,
-        nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr));
-    if (!h.valid()) {
+    VirtualBuffer buf(kBlockSize);
+    if (buf.ptr == nullptr) {
+      st->alloc_failed.store(true, std::memory_order_release);
       st->succeeded.store(false, std::memory_order_release);
       st->err.store(::GetLastError(), std::memory_order_release);
       ::SetEvent(st->done.get());
       return;
     }
-    VirtualBuffer buf(kBlockSize);
-    DWORD xfer = 0;
+    DWORD xfer = kBlockSize;
     BOOL ok = FALSE;
-    if (buf.ptr != nullptr) {
-      if (st->write) {
-        LARGE_INTEGER pos{};
-        pos.QuadPart = kBlockSize;
-        ::SetFilePointerEx(h.get(), pos, nullptr, FILE_BEGIN);
-        std::memset(buf.ptr, 0x55u, kBlockSize);
-        ok = ::WriteFile(h.get(), buf.ptr, kBlockSize, &xfer, nullptr);
-      } else {
-        ok = ::ReadFile(h.get(), buf.ptr, kBlockSize, &xfer, nullptr);
+    if (st->write) {
+      LARGE_INTEGER pos{};
+      pos.QuadPart = kBlockSize;
+      ::SetLastError(ERROR_SUCCESS);
+      if (::SetFilePointerEx(st->handle.get(), pos, nullptr, FILE_BEGIN) ==
+          FALSE) {
+        st->seek_failed.store(true, std::memory_order_release);
+        st->succeeded.store(false, std::memory_order_release);
+        st->err.store(::GetLastError(), std::memory_order_release);
+        ::SetEvent(st->done.get());
+        return;
       }
+      std::memset(buf.ptr, 0x55u, kBlockSize);
+      ::SetLastError(ERROR_SUCCESS);
+      ok = ::WriteFile(st->handle.get(), buf.ptr, kBlockSize, &xfer, nullptr);
+    } else {
+      ::SetLastError(ERROR_SUCCESS);
+      ok = ::ReadFile(st->handle.get(), buf.ptr, kBlockSize, &xfer, nullptr);
     }
+    st->xfer.store(xfer, std::memory_order_release);
     st->succeeded.store(ok != FALSE, std::memory_order_release);
     st->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
                   std::memory_order_release);
+    st->handle.reset();
     ::SetEvent(st->done.get());
   };
 
@@ -621,8 +809,18 @@ void RunCrashMountCase(const char *label, bool use_junction) {
       << "Writer remained blocked after TerminateProcess";
   ASSERT_TRUE(reader.Join(timeout_ms));
   ASSERT_TRUE(writer.Join(timeout_ms));
-  EXPECT_FALSE(rd_st->succeeded.load(std::memory_order_acquire));
-  EXPECT_FALSE(wr_st->succeeded.load(std::memory_order_acquire));
+  auto check_aborted = [](const char *op_name, const IoState &st) {
+    SCOPED_TRACE(op_name);
+    EXPECT_FALSE(st.alloc_failed.load(std::memory_order_acquire));
+    EXPECT_FALSE(st.seek_failed.load(std::memory_order_acquire));
+    EXPECT_FALSE(st.succeeded.load(std::memory_order_acquire));
+    EXPECT_EQ(st.xfer.load(std::memory_order_acquire), 0u);
+    const DWORD err = st.err.load(std::memory_order_acquire);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(err);
+  };
+  check_aborted("reader", *rd_st);
+  check_aborted("writer", *wr_st);
 
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms))
       << "Mount remained registered after helper TerminateProcess";
@@ -650,7 +848,7 @@ TEST(TeardownAndMountSuite, ChildProcessCrashReleasesCallersAndAllowsRemount) {
   ASSERT_NO_FATAL_FAILURE(RunCrashMountCase("junction", /*use_junction=*/true));
 }
 
-void RunParallelMountChurn(bool wait_dispatch_ready) {
+void RunParallelMountChurn() {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const int num_workers = GetTestConfig().churn_mounts;
   const int num_rounds = GetTestConfig().churn_rounds;
@@ -681,8 +879,7 @@ void RunParallelMountChurn(bool wait_dispatch_ready) {
   workers.reserve(static_cast<size_t>(num_workers));
   for (int w = 0; w < num_workers; ++w) {
     workers.emplace_back(churn_budget_ms);
-    ASSERT_TRUE(workers.back().Start([shared, w, num_rounds, timeout_ms,
-                                      wait_dispatch_ready] {
+    ASSERT_TRUE(workers.back().Start([shared, w, num_rounds, timeout_ms] {
       constexpr MountKind kKinds[3] = {
           MountKind::kDriveLetter,
           MountKind::kJunction,
@@ -702,8 +899,7 @@ void RunParallelMountChurn(bool wait_dispatch_ready) {
                            " r=" + std::to_string(r) + " mount: " + err);
           continue;
         }
-        if (wait_dispatch_ready &&
-            !WaitForDispatchReady(fs, mount, timeout_ms, &err)) {
+        if (!WaitForDispatchReady(fs, mount, timeout_ms, &err)) {
           shared->AddError("w=" + std::to_string(w) +
                            " r=" + std::to_string(r) + " ready: " + err);
         } else {
@@ -723,6 +919,13 @@ void RunParallelMountChurn(bool wait_dispatch_ready) {
                                        &err)) {
               shared->AddError("w=" + std::to_string(w) +
                                " r=" + std::to_string(r) + " metrics: " + err);
+            } else if (metrics.fcb_allocations == 0u ||
+                       metrics.fcb_deletions > metrics.fcb_allocations) {
+              shared->AddError("w=" + std::to_string(w) +
+                               " r=" + std::to_string(r) +
+                               " unexpected metrics: alloc=" +
+                               std::to_string(metrics.fcb_allocations) +
+                               " del=" + std::to_string(metrics.fcb_deletions));
             }
           }
         }
@@ -751,14 +954,57 @@ void RunParallelMountChurn(bool wait_dispatch_ready) {
 
 TEST(TeardownAndMountSuite,
      ParallelMultiMountChurnDriveJunctionAndMountManager) {
-  RunParallelMountChurn(/*wait_dispatch_ready=*/true);
+  RunParallelMountChurn();
 }
 
 // Verifies DokanCreateFileSystem synchronously arms Vcb->HasEventWait via a
 // DOKAN_EVENT_INFO_NONBLOCKING FSCTL_EVENT_PROCESS_N_PULL probe before invoking
 // Mounted so immediate opens enter normal event dispatch (#1488).
 TEST(TeardownAndMountSuite, MountCallbackGuaranteesDispatchReady) {
-  RunParallelMountChurn(/*wait_dispatch_ready=*/false);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int total_rounds =
+      GetTestConfig().churn_mounts * GetTestConfig().churn_rounds;
+  for (int round = 0; round < total_rounds; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    auto fs = ControllableFs::Create(L"ReadyProbeVol");
+    auto observed = std::make_shared<std::atomic<bool>>(false);
+    fs->SetHook(FsOp::kCreate, [observed](const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path == L"\\__DISPATCH_PROBE__") {
+        observed->store(true, std::memory_order_release);
+        *st = STATUS_OBJECT_NAME_NOT_FOUND;
+        return true;
+      }
+      return false;
+    });
+
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+
+    const std::wstring probe = mount.Path(L"__dispatch_probe__");
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(probe.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const DWORD open_err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+    const bool hit_create = observed->load(std::memory_order_acquire);
+    const bool got_dummy_handle = h.valid();
+    h.reset();
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+    EXPECT_TRUE(hit_create)
+        << "Immediate post-Mounted open bypassed user-mode FsOp::kCreate";
+    EXPECT_FALSE(got_dummy_handle)
+        << "Immediate post-Mounted open returned a dummy handle for a missing "
+           "file";
+    EXPECT_EQ(open_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND))
+        << fstest::core::FormatWin32Error(open_err);
+    if (!hit_create || got_dummy_handle ||
+        open_err != static_cast<DWORD>(ERROR_FILE_NOT_FOUND)) {
+      break;
+    }
+  }
 }
 
 void AssertPreMountPathsRejected(const wchar_t *const *paths, size_t count,
@@ -1250,212 +1496,254 @@ TEST(TeardownAndMountSuite, RawPullTimeoutAndMultiThreadUnmountStorm) {
   }
 }
 
+fstest::core::UniqueHandle OpenVolumeReadWrite(const ScopedMount &mount) {
+  const std::wstring vol_p = mount.VolumeDevicePath();
+  ::SetLastError(ERROR_SUCCESS);
+  return fstest::core::UniqueHandle(
+      ::CreateFileW(vol_p.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED, nullptr));
+}
+
+fstest::core::NtResult<fstest::core::UniqueHandle> OpenProbeFileForLockCheck(
+    const std::wstring &nt_path) {
+  return OpenNtObject(nt_path, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+}
+
+TEST(TeardownAndMountSuite, VolumeIsMountedReportsSuccessOnActiveMount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"MountedVol");
+  fs->SeedFile(L"\\probe.txt", {'p'});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring probe_path = mount.Path(L"probe.txt");
+  fstest::core::UniqueHandle file_h(
+      ::CreateFileW(probe_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    kShareAll, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(file_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle vol_h = OpenVolumeReadWrite(mount);
+  ASSERT_TRUE(vol_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  for (const HANDLE h : {file_h.get(), vol_h.get()}) {
+    const FsctlOutcome mounted = SendFsctlBounded(
+        h, FSCTL_IS_VOLUME_MOUNTED, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_TRUE(mounted.succeeded_strict())
+        << fstest::core::FormatNtStatus(mounted.status);
+    EXPECT_EQ(mounted.information, 0u);
+  }
+  file_h.reset();
+  vol_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 // Known dokan3.sys volume-lock / dismount gap tracked as GAP-09 (#1412) in
 // baselines/dokan_driver.json: FSCTL_LOCK_VOLUME and FSCTL_UNLOCK_VOLUME return
 // STATUS_SUCCESS unconditionally without tracking exclusive ownership, and
 // FSCTL_DISMOUNT_VOLUME is unhandled.
-TEST(TeardownAndMountSuite, VolumeLockUnlockAndDismountContract) {
+TEST(TeardownAndMountSuite, VolumeLockRejectsBusyAndConcurrentOpens) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LockVol");
+  fs->SeedFile(L"\\held.txt", {'h'});
+  fs->SeedFile(L"\\blocked.txt", {'b'});
 
-  // Part 1: Lock/unlock exclusivity, concurrent open rejection, non-owner
-  // unlock rejection, owner unlock, and auto-unlock on handle close.
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring held_p = mount.Path(L"held.txt");
+  fstest::core::UniqueHandle held(
+      ::CreateFileW(held_p.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(held.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle vol1 = OpenVolumeReadWrite(mount);
+  ASSERT_TRUE(vol1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Lock must fail while another file handle is open on the volume.
+  const FsctlOutcome lock_busy = SendFsctlBounded(
+      vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(lock_busy.timed_out);
+  EXPECT_EQ(lock_busy.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(lock_busy.status);
+  EXPECT_EQ(lock_busy.information, 0u);
+
+  // Close the open file handle; locking must now succeed.
+  held.reset();
+  const FsctlOutcome lock_ok = SendFsctlBounded(
+      vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_TRUE(lock_ok.succeeded_strict())
+      << fstest::core::FormatNtStatus(lock_ok.status);
+  EXPECT_EQ(lock_ok.information, 0u);
+
+  // Concurrent file opens must be rejected while the volume is locked.
+  const std::wstring blocked_nt =
+      fstest::core::VerbatimToNtPath(mount.Path(L"blocked.txt"));
+  auto blocked = OpenProbeFileForLockCheck(blocked_nt);
+  EXPECT_EQ(blocked.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(blocked.status);
+  if (blocked.ok()) {
+    blocked.value->reset();
+  }
+  vol1.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(TeardownAndMountSuite, VolumeUnlockOwnershipAndCloseAutoUnlock) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"UnlockVol");
+  fs->SeedFile(L"\\blocked.txt", {'b'});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle vol1 = OpenVolumeReadWrite(mount);
+  ASSERT_TRUE(vol1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  const FsctlOutcome lock_ok = SendFsctlBounded(
+      vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  ASSERT_TRUE(lock_ok.succeeded_strict())
+      << fstest::core::FormatNtStatus(lock_ok.status);
+  EXPECT_EQ(lock_ok.information, 0u);
+
+  // Non-owner handle must not unlock the volume (either opening a second volume
+  // handle is denied while locked, or FSCTL_UNLOCK_VOLUME returns
+  // STATUS_NOT_LOCKED per WDK FastFAT FatUnlockVolume).
   {
-    auto fs = ControllableFs::Create(L"LockVol");
-    fs->SeedFile(L"\\held.txt", {'h'});
-    fs->SeedFile(L"\\blocked.txt", {'b'});
-
-    ScopedMount mount;
-    std::string error;
-    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
-    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
-
-    const std::wstring held_p = mount.Path(L"held.txt");
-    fstest::core::UniqueHandle held(
-        ::CreateFileW(held_p.c_str(), GENERIC_READ, kShareAll, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    ASSERT_TRUE(held.valid())
-        << fstest::core::FormatWin32Error(::GetLastError());
-
-    const std::wstring vol_p = mount.VolumeDevicePath();
-    fstest::core::UniqueHandle vol1(
-        ::CreateFileW(vol_p.c_str(), GENERIC_READ | GENERIC_WRITE,
-                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(vol1.valid())
-        << fstest::core::FormatWin32Error(::GetLastError());
-
-    // Lock must fail while another file handle is open on the volume.
-    const FsctlOutcome lock_busy = SendFsctlBounded(
-        vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(lock_busy.timed_out);
-    EXPECT_EQ(lock_busy.status, STATUS_ACCESS_DENIED)
-        << fstest::core::FormatNtStatus(lock_busy.status);
-
-    // Close the open file handle; locking must now succeed.
-    held.reset();
-    const FsctlOutcome lock_ok = SendFsctlBounded(
-        vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(lock_ok.timed_out);
-    EXPECT_EQ(lock_ok.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(lock_ok.status);
-
-    // Concurrent file opens must be rejected while the volume is locked.
-    const std::wstring blocked_nt =
-        fstest::core::VerbatimToNtPath(mount.Path(L"blocked.txt"));
-    auto blocked =
-        OpenNtObject(blocked_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
-                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-    EXPECT_EQ(blocked.status, STATUS_ACCESS_DENIED)
-        << fstest::core::FormatNtStatus(blocked.status);
-    if (blocked.ok()) {
-      blocked.value->reset();
-    }
-
-    // Non-owner handle must not unlock the volume (either opening a second
-    // volume handle is denied while locked, or FSCTL_UNLOCK_VOLUME fails).
-    {
-      ::SetLastError(ERROR_SUCCESS);
-      fstest::core::UniqueHandle vol2(
-          ::CreateFileW(vol_p.c_str(), GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                        OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-      if (vol2.valid()) {
-        const FsctlOutcome unlock_other =
-            SendFsctlBounded(vol2.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0,
-                             nullptr, 0, timeout_ms);
-        EXPECT_FALSE(unlock_other.timed_out);
-        EXPECT_FALSE(unlock_other.ok())
-            << "Non-owner FSCTL_UNLOCK_VOLUME unexpectedly succeeded";
-      } else {
-        EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED))
-            << fstest::core::FormatWin32Error(::GetLastError());
-      }
-    }
-
-    // Owner unlock succeeds and restores normal file opens.
-    const FsctlOutcome unlock_owner = SendFsctlBounded(
-        vol1.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(unlock_owner.timed_out);
-    EXPECT_EQ(unlock_owner.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(unlock_owner.status);
-
-    auto unblocked =
-        OpenNtObject(blocked_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
-                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-    EXPECT_EQ(unblocked.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(unblocked.status);
-    if (unblocked.ok()) {
-      unblocked.value->reset();
-    }
-
-    // FSCTL_UNLOCK_VOLUME on a non-locking handle while unlocked must fail.
-    {
-      fstest::core::UniqueHandle vol2(
-          ::CreateFileW(vol_p.c_str(), GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                        OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-      ASSERT_TRUE(vol2.valid())
-          << fstest::core::FormatWin32Error(::GetLastError());
-      const FsctlOutcome unlock_unowned = SendFsctlBounded(
+    fstest::core::UniqueHandle vol2 = OpenVolumeReadWrite(mount);
+    if (vol2.valid()) {
+      const FsctlOutcome unlock_other = SendFsctlBounded(
           vol2.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-      EXPECT_FALSE(unlock_unowned.timed_out);
-      EXPECT_FALSE(unlock_unowned.ok())
-          << "FSCTL_UNLOCK_VOLUME on non-owner handle unexpectedly succeeded";
+      EXPECT_FALSE(unlock_other.timed_out);
+      EXPECT_EQ(unlock_other.status, STATUS_NOT_LOCKED)
+          << fstest::core::FormatNtStatus(unlock_other.status);
+      EXPECT_EQ(unlock_other.information, 0u);
+    } else {
+      EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED))
+          << fstest::core::FormatWin32Error(::GetLastError());
     }
-
-    // Re-lock and close the locking handle without unlocking: closing must
-    // release the lock automatically so subsequent opens succeed.
-    const FsctlOutcome relock = SendFsctlBounded(
-        vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(relock.timed_out);
-    EXPECT_EQ(relock.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(relock.status);
-
-    auto blocked2 =
-        OpenNtObject(blocked_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
-                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-    EXPECT_EQ(blocked2.status, STATUS_ACCESS_DENIED)
-        << fstest::core::FormatNtStatus(blocked2.status);
-    if (blocked2.ok()) {
-      blocked2.value->reset();
-    }
-
-    vol1.reset();
-    auto after_close =
-        OpenNtObject(blocked_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
-                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-    EXPECT_EQ(after_close.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(after_close.status);
-    if (after_close.ok()) {
-      after_close.value->reset();
-    }
-
-    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
   }
 
-  // Part 2: FSCTL_DISMOUNT_VOLUME on a fresh mount succeeds even with an open
-  // regular file handle, invalidates that handle (preventing a no-op stub from
-  // passing), and tears down cleanly.
+  // Owner unlock succeeds and restores normal file opens.
+  const FsctlOutcome unlock_owner = SendFsctlBounded(
+      vol1.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_TRUE(unlock_owner.succeeded_strict())
+      << fstest::core::FormatNtStatus(unlock_owner.status);
+  EXPECT_EQ(unlock_owner.information, 0u);
+
+  const std::wstring blocked_nt =
+      fstest::core::VerbatimToNtPath(mount.Path(L"blocked.txt"));
+  auto unblocked = OpenProbeFileForLockCheck(blocked_nt);
+  EXPECT_EQ(unblocked.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(unblocked.status);
+  if (unblocked.ok()) {
+    unblocked.value->reset();
+  }
+
+  // FSCTL_UNLOCK_VOLUME while unlocked must return STATUS_NOT_LOCKED.
   {
-    auto fs = ControllableFs::Create(L"DismountVol");
-    fs->SeedFile(L"\\dismount_probe.bin",
-                 std::vector<uint8_t>(kBlockSize, 0x5Au));
-    ScopedMount mount;
-    std::string error;
-    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
-    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
-
-    const std::wstring probe_path = mount.Path(L"dismount_probe.bin");
-    fstest::core::UniqueHandle open_file(::CreateFileW(
-        probe_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr));
-    ASSERT_TRUE(open_file.valid())
+    fstest::core::UniqueHandle vol2 = OpenVolumeReadWrite(mount);
+    ASSERT_TRUE(vol2.valid())
         << fstest::core::FormatWin32Error(::GetLastError());
+    const FsctlOutcome unlock_unowned = SendFsctlBounded(
+        vol2.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(unlock_unowned.timed_out);
+    EXPECT_EQ(unlock_unowned.status, STATUS_NOT_LOCKED)
+        << fstest::core::FormatNtStatus(unlock_unowned.status);
+    EXPECT_EQ(unlock_unowned.information, 0u);
+  }
 
-    const FsctlOutcome mounted_before =
+  // Re-lock and close the locking handle without unlocking: closing must
+  // release the lock automatically so subsequent opens succeed.
+  const FsctlOutcome relock = SendFsctlBounded(
+      vol1.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_TRUE(relock.succeeded_strict())
+      << fstest::core::FormatNtStatus(relock.status);
+  EXPECT_EQ(relock.information, 0u);
+
+  auto blocked2 = OpenProbeFileForLockCheck(blocked_nt);
+  EXPECT_EQ(blocked2.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(blocked2.status);
+  if (blocked2.ok()) {
+    blocked2.value->reset();
+  }
+
+  vol1.reset();
+  auto after_close = OpenProbeFileForLockCheck(blocked_nt);
+  EXPECT_EQ(after_close.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(after_close.status);
+  if (after_close.ok()) {
+    after_close.value->reset();
+  }
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(TeardownAndMountSuite, VolumeDismountInvalidatesOpenHandles) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtReadFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DismountVol");
+  fs->SeedFile(L"\\dismount_probe.bin",
+               std::vector<uint8_t>(kBlockSize, 0x5Au));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring probe_path = mount.Path(L"dismount_probe.bin");
+  fstest::core::UniqueHandle open_file(::CreateFileW(
+      probe_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(open_file.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle vol = OpenVolumeReadWrite(mount);
+  ASSERT_TRUE(vol.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  const FsctlOutcome dismount = SendFsctlBounded(
+      vol.get(), FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_TRUE(dismount.succeeded_strict())
+      << fstest::core::FormatNtStatus(dismount.status);
+  EXPECT_EQ(dismount.information, 0u);
+
+  if (dismount.succeeded_strict()) {
+    const FsctlOutcome mounted_after =
         SendFsctlBounded(open_file.get(), FSCTL_IS_VOLUME_MOUNTED, nullptr, 0,
                          nullptr, 0, timeout_ms);
-    ASSERT_FALSE(mounted_before.timed_out);
-    ASSERT_EQ(mounted_before.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(mounted_before.status);
+    EXPECT_FALSE(mounted_after.timed_out);
+    EXPECT_EQ(mounted_after.status, STATUS_VOLUME_DISMOUNTED)
+        << fstest::core::FormatNtStatus(mounted_after.status);
+    EXPECT_EQ(mounted_after.information, 0u);
 
-    const std::wstring vol_p = mount.VolumeDevicePath();
-    fstest::core::UniqueHandle vol(
-        ::CreateFileW(vol_p.c_str(), GENERIC_READ | GENERIC_WRITE,
-                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(vol.valid())
-        << fstest::core::FormatWin32Error(::GetLastError());
-
-    const FsctlOutcome dismount = SendFsctlBounded(
-        vol.get(), FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
-    EXPECT_FALSE(dismount.timed_out);
-    EXPECT_EQ(dismount.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(dismount.status);
-
-    if (dismount.ok()) {
-      const FsctlOutcome mounted_after =
-          SendFsctlBounded(open_file.get(), FSCTL_IS_VOLUME_MOUNTED, nullptr, 0,
-                           nullptr, 0, timeout_ms);
-      EXPECT_FALSE(mounted_after.timed_out);
-      EXPECT_FALSE(mounted_after.ok())
-          << "FSCTL_IS_VOLUME_MOUNTED unexpectedly succeeded after dismount";
-
-      VirtualBuffer read_buf(kBlockSize);
-      ASSERT_NE(read_buf.ptr, nullptr);
-      DWORD bytes_read = 0;
-      EXPECT_EQ(::ReadFile(open_file.get(), read_buf.ptr, kBlockSize,
-                           &bytes_read, nullptr),
-                FALSE)
-          << "Non-buffered ReadFile on pre-dismount handle unexpectedly "
-             "succeeded after FSCTL_DISMOUNT_VOLUME";
-    }
-
-    open_file.reset();
-    vol.reset();
-
-    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+    VirtualBuffer read_buf(kBlockSize);
+    ASSERT_NE(read_buf.ptr, nullptr);
+    constexpr uint8_t kSentinel = 0xA5u;
+    std::memset(read_buf.ptr, kSentinel, kBlockSize);
+    fstest::nt::IoStatusBlock iosb{};
+    LARGE_INTEGER offset{};
+    const NTSTATUS read_st =
+        ntdll.NtReadFile(open_file.get(), nullptr, nullptr, nullptr, &iosb,
+                         read_buf.ptr, kBlockSize, &offset, nullptr);
+    EXPECT_EQ(read_st, STATUS_VOLUME_DISMOUNTED)
+        << fstest::core::FormatNtStatus(read_st);
+    EXPECT_EQ(iosb.information, 0u);
+    const auto *raw = static_cast<const uint8_t *>(read_buf.ptr);
+    EXPECT_TRUE(std::all_of(raw, raw + kBlockSize,
+                            [](uint8_t b) { return b == kSentinel; }));
   }
+
+  open_file.reset();
+  vol.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 struct NotifyEventRecord {
@@ -1463,27 +1751,51 @@ struct NotifyEventRecord {
   std::wstring name;
 };
 
-void AppendNotifyRecords(const uint8_t *buf, DWORD bytes,
+bool AppendNotifyRecords(const uint8_t *buf, DWORD bytes,
                          std::vector<NotifyEventRecord> *out) {
+  constexpr DWORD kHeaderBytes =
+      static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
   DWORD offset = 0;
-  while (offset + FIELD_OFFSET(FILE_NOTIFY_INFORMATION, FileName) <= bytes) {
+  while (offset + kHeaderBytes <= bytes) {
     const auto *info =
         reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
-    const DWORD name_off =
-        offset + FIELD_OFFSET(FILE_NOTIFY_INFORMATION, FileName);
-    if (info->FileNameLength > bytes - name_off ||
-        (info->FileNameLength % sizeof(wchar_t)) != 0) {
-      break;
+    const DWORD remaining_name = bytes - (offset + kHeaderBytes);
+    if (info->FileNameLength == 0u ||
+        (info->FileNameLength % sizeof(wchar_t)) != 0u ||
+        info->FileNameLength > remaining_name) {
+      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.FileNameLength "
+                    << info->FileNameLength << " invalid at offset " << offset
+                    << " (remaining=" << remaining_name << ")";
+      return false;
     }
     NotifyEventRecord rec;
     rec.action = info->Action;
     rec.name.assign(info->FileName, info->FileNameLength / sizeof(wchar_t));
     out->push_back(std::move(rec));
-    if (info->NextEntryOffset == 0 || info->NextEntryOffset > bytes - offset) {
-      break;
+    const DWORD min_entry = kHeaderBytes + info->FileNameLength;
+    if (info->NextEntryOffset == 0u) {
+      const DWORD trailing = bytes - (offset + min_entry);
+      if (trailing >= 4u) {
+        ADD_FAILURE() << "FILE_NOTIFY_INFORMATION has " << trailing
+                      << " unparsed trailing bytes after final entry";
+        return false;
+      }
+      return true;
+    }
+    if ((info->NextEntryOffset % 4u) != 0u ||
+        info->NextEntryOffset < min_entry ||
+        info->NextEntryOffset > bytes - offset) {
+      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.NextEntryOffset "
+                    << info->NextEntryOffset << " invalid at offset " << offset
+                    << " (min=" << min_entry << ", remaining=" << bytes - offset
+                    << ")";
+      return false;
     }
     offset += info->NextEntryOffset;
   }
+  ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
+                << offset << " of " << bytes << " bytes";
+  return false;
 }
 
 void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
@@ -1526,7 +1838,11 @@ void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
                                     /*bWait=*/FALSE),
               FALSE)
         << fstest::core::FormatWin32Error(::GetLastError());
-    AppendNotifyRecords(guard.req->bytes(), bytes, &observed);
+    const NTSTATUS internal_st = static_cast<NTSTATUS>(guard.req->ov.Internal);
+    ASSERT_EQ(internal_st, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(internal_st);
+    ASSERT_GT(bytes, 0u) << "ReadDirectoryChangesW returned 0 bytes";
+    ASSERT_TRUE(AppendNotifyRecords(guard.req->bytes(), bytes, &observed));
     if (observed.size() < expected.size()) {
       ASSERT_TRUE(arm_watch())
           << fstest::core::FormatWin32Error(::GetLastError());
@@ -1626,8 +1942,8 @@ void RunNotifyPathGuardForMount(const char *label, MountKind kind,
 
 // Regression guard (#1359 / #1397): verifies DokanNotifyCreate/Delete/Rename
 // end-to-end delivery through ReadDirectoryChangesW across drive-letter,
-// junction, and \\?\ extended prefix forms, and verifies closing an activated
-// raw keepalive handle unmounts the volume cleanly.
+// junction, Mount Manager drive, and \\?\ extended prefix forms, and verifies
+// closing an activated raw keepalive handle unmounts the volume cleanly.
 TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
 
@@ -1635,9 +1951,42 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
       "drive_letter", MountKind::kDriveLetter, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(
       RunNotifyPathGuardForMount("junction", MountKind::kJunction, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunNotifyPathGuardForMount(
+      "mount_manager_drive", MountKind::kMountManagerDrive, timeout_ms));
 
-  // Verify activating and closing a raw keepalive handle triggers clean
-  // unmount without explicit FSCTL_EVENT_RELEASE.
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  // FSCTL_ACTIVATE_KEEPALIVE on a regular volume file handle (not a raw disk
+  // control handle) must be rejected without disturbing the mount.
+  {
+    auto fs = ControllableFs::Create(L"KeepRegVol");
+    fs->SeedFile(L"\\regular.txt", {'r'});
+    ScopedMount mount;
+    std::string reg_err;
+    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &reg_err)) << reg_err;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &reg_err))
+        << reg_err;
+    const std::wstring reg_nt =
+        fstest::core::VerbatimToNtPath(mount.Path(L"regular.txt"));
+    auto reg_h = OpenNtObject(reg_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, FILE_NON_DIRECTORY_FILE);
+    ASSERT_TRUE(reg_h.ok()) << fstest::core::FormatNtStatus(reg_h.status);
+    const FsctlOutcome reg_act =
+        SendFsctlBounded(reg_h.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                         0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(reg_act.timed_out);
+    EXPECT_EQ(reg_act.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(reg_act.status);
+    EXPECT_EQ(reg_act.information, 0u);
+    reg_h.value->reset();
+    EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &reg_err))
+        << reg_err;
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &reg_err)) << reg_err;
+  }
+
+  // Verify unactivated keepalive closure does not unmount, a second activation
+  // while one handle is active is rejected, and closing the activated handle
+  // triggers clean unmount without explicit FSCTL_EVENT_RELEASE.
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
@@ -1650,6 +1999,19 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
 
   const std::wstring keepalive_nt =
       KernelDeviceToNtPath(session.info().device_name);
+  {
+    auto unactivated =
+        OpenNtObject(keepalive_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+    ASSERT_TRUE(unactivated.ok())
+        << fstest::core::FormatNtStatus(unactivated.status);
+    unactivated.value->reset();
+    EXPECT_FALSE(WaitUntilMountAbsent(slot.mount_point(), neg_ms))
+        << "Closing unactivated keepalive handle unexpectedly unmounted volume";
+    EXPECT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
+        << error;
+  }
+
   auto keepalive =
       OpenNtObject(keepalive_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                    FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1659,9 +2021,26 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
   const FsctlOutcome activate =
       SendFsctlBounded(keepalive.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
                        nullptr, 0, nullptr, 0, timeout_ms);
-  ASSERT_FALSE(activate.timed_out);
-  ASSERT_EQ(activate.status, STATUS_SUCCESS)
+  ASSERT_TRUE(activate.succeeded_strict())
       << fstest::core::FormatNtStatus(activate.status);
+  EXPECT_EQ(activate.information, 0u);
+
+  {
+    auto second = OpenNtObject(keepalive_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               /*create_options=*/0);
+    ASSERT_TRUE(second.ok()) << fstest::core::FormatNtStatus(second.status);
+    const FsctlOutcome dup_act =
+        SendFsctlBounded(second.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                         0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(dup_act.timed_out);
+    EXPECT_EQ(dup_act.status, STATUS_INVALID_DEVICE_STATE)
+        << fstest::core::FormatNtStatus(dup_act.status);
+    EXPECT_EQ(dup_act.information, 0u);
+    second.value->reset();
+    EXPECT_FALSE(WaitUntilMountAbsent(slot.mount_point(), neg_ms))
+        << "Closing rejected second keepalive handle unexpectedly unmounted";
+  }
 
   EXPECT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
       << error;

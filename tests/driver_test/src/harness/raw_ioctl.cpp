@@ -21,14 +21,20 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/raw_ioctl.h"
 
+#include "harness/dokan_loader.h"
+#include "harness/mount_allocator.h"
+#include "harness/test_config.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
+#include <gtest/gtest.h>
+
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <ios>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -98,6 +104,24 @@ FnNtControlFile ResolveNtDeviceIoControlFile() noexcept {
   return cached;
 }
 
+void RecordAbandonedControlRequest(const char *kind,
+                                   ULONG control_code) noexcept {
+  MarkHarnessLeaked();
+  RecordFatalTeardownFailure();
+  std::fprintf(stderr,
+               "[raw_ioctl] %s 0x%08lX did not drain within %lu ms; "
+               "abandoning async state to avoid late-completion UAF.\n",
+               kind, control_code, kCancelDrainTimeoutMs);
+  if (IsRunningGtestCase()) {
+    try {
+      ADD_FAILURE() << "[raw_ioctl] " << kind << " 0x" << std::hex
+                    << control_code << std::dec << " did not drain within "
+                    << kCancelDrainTimeoutMs << " ms; abandoning async state.";
+    } catch (...) {
+    }
+  }
+}
+
 FsctlOutcome SendNtControlBounded(FnNtControlFile fn, const char *kind,
                                   HANDLE handle, ULONG control_code,
                                   const void *in_buffer, ULONG in_size,
@@ -123,7 +147,8 @@ FsctlOutcome SendNtControlBounded(FnNtControlFile fn, const char *kind,
   }
   void *out_ptr = nullptr;
   if (out_buffer != nullptr && out_size > 0) {
-    state->out_copy.resize(out_size, 0);
+    state->out_copy.resize(out_size);
+    std::memcpy(state->out_copy.data(), out_buffer, out_size);
     out_ptr = state->out_copy.data();
   }
   const NTSTATUS st =
@@ -135,10 +160,7 @@ FsctlOutcome SendNtControlBounded(FnNtControlFile fn, const char *kind,
       if (!CancelSingleAndDrain(handle,
                                 reinterpret_cast<LPOVERLAPPED>(&state->iosb),
                                 state->event.get())) {
-        std::fprintf(stderr,
-                     "[raw_ioctl] %s 0x%08lX did not drain within %lu ms; "
-                     "abandoning async state to avoid late-completion UAF.\n",
-                     kind, control_code, kCancelDrainTimeoutMs);
+        RecordAbandonedControlRequest(kind, control_code);
         static_cast<void>(state.release());
       }
       outcome.timed_out = true;
@@ -241,7 +263,8 @@ IoctlOutcome SendIoctlBounded(HANDLE handle, ULONG ioctl_code,
   }
   void *out_ptr = nullptr;
   if (out_buffer != nullptr && out_size > 0) {
-    state->out_copy.resize(out_size, 0);
+    state->out_copy.resize(out_size);
+    std::memcpy(state->out_copy.data(), out_buffer, out_size);
     out_ptr = state->out_copy.data();
   }
   state->ov.hEvent = state->event.get();
@@ -266,10 +289,7 @@ IoctlOutcome SendIoctlBounded(HANDLE handle, ULONG ioctl_code,
   }
   if (::WaitForSingleObject(state->event.get(), timeout_ms) != WAIT_OBJECT_0) {
     if (!CancelSingleAndDrain(handle, &state->ov, state->event.get())) {
-      std::fprintf(stderr,
-                   "[raw_ioctl] IOCTL 0x%08lX did not drain within %lu ms; "
-                   "abandoning async state to avoid late-completion UAF.\n",
-                   ioctl_code, kCancelDrainTimeoutMs);
+      RecordAbandonedControlRequest("IOCTL", ioctl_code);
       static_cast<void>(state.release());
     }
     outcome.timed_out = true;
@@ -301,9 +321,15 @@ bool QueryDriverVersionRaw(ULONG *version_out, DWORD timeout_ms,
   const FsctlOutcome res =
       SendFsctlBounded(global.value->get(), FSCTL_GET_VERSION, nullptr, 0,
                        &version, sizeof(version), timeout_ms);
-  if (!res.ok()) {
+  if (!res.succeeded_strict()) {
     *error_out =
         "FSCTL_GET_VERSION failed: " + fstest::core::FormatNtStatus(res.status);
+    return false;
+  }
+  if (res.information != sizeof(version)) {
+    *error_out = "FSCTL_GET_VERSION returned unexpected byte count " +
+                 std::to_string(res.information) + " (expected " +
+                 std::to_string(sizeof(version)) + ")";
     return false;
   }
   *version_out = version;
@@ -326,9 +352,15 @@ bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
   const FsctlOutcome res =
       SendFsctlBounded(handle.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr,
                        0, &raw, sizeof(raw), timeout_ms);
-  if (!res.ok()) {
+  if (!res.succeeded_strict()) {
     *error_out = "FSCTL_GET_VOLUME_METRICS failed: " +
                  fstest::core::FormatNtStatus(res.status);
+    return false;
+  }
+  if (res.information != sizeof(raw)) {
+    *error_out = "FSCTL_GET_VOLUME_METRICS returned unexpected byte count " +
+                 std::to_string(res.information) + " (expected " +
+                 std::to_string(sizeof(raw)) + ")";
     return false;
   }
   if (raw.StructSize != sizeof(VOLUME_METRICS) || raw.Reserved != 0) {
@@ -431,7 +463,26 @@ std::vector<uint8_t> PackEventStart(const RawEventStartParams &params) {
   return buf;
 }
 
-RawDriverSession::~RawDriverSession() { Release(15000); }
+RawDriverSession::~RawDriverSession() {
+  if (!active_) {
+    disk_handle_.reset();
+    return;
+  }
+  try {
+    const std::wstring mp = mount_point_;
+    const DWORD timeout_ms = GetTestConfig().timeout_ms;
+    std::string enum_err;
+    if (!Release(timeout_ms) && IsRunningGtestCase() &&
+        (mp.empty() || FindActiveMountPoint(mp, nullptr, &enum_err) ||
+         !enum_err.empty())) {
+      ADD_FAILURE() << "[RawDriverSession] teardown failed to release mount '"
+                    << fstest::core::WideToUtf8(mp) << "'";
+    }
+  } catch (...) {
+    MarkMountAbandoned();
+    RecordFatalTeardownFailure();
+  }
+}
 
 bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
                              ULONG gc_interval_ms, DWORD timeout_ms,
@@ -441,6 +492,7 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
   if (!global.ok()) {
     *error_out = "Failed to open Dokan global device: " +
                  fstest::core::FormatWin32Error(global.error);
+    RecordFatalSetupFailure();
     return false;
   }
   RawEventStartParams params;
@@ -454,15 +506,50 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
       global.value->get(), FSCTL_EVENT_START, start_storage.data(),
       static_cast<ULONG>(start_storage.size()), &driver_info,
       sizeof(driver_info), timeout_ms);
-  if (!res.ok()) {
+  const std::wstring extracted_name = ExtractFixedWide(
+      driver_info.DeviceName, std::size(driver_info.DeviceName));
+  auto cleanup_if_mounted = [&]() {
+    if (res.ok() && driver_info.Status == DOKAN_MOUNTED) {
+      mount_point_ = std::wstring(mount_point);
+      info_.device_name = extracted_name;
+      active_ = true;
+      static_cast<void>(Release(timeout_ms));
+    }
+  };
+  if (!res.succeeded_strict()) {
+    cleanup_if_mounted();
     *error_out =
         "FSCTL_EVENT_START failed: " + fstest::core::FormatNtStatus(res.status);
+    RecordFatalSetupFailure();
+    return false;
+  }
+  if (res.information != sizeof(driver_info)) {
+    cleanup_if_mounted();
+    *error_out = "FSCTL_EVENT_START returned unexpected byte count " +
+                 std::to_string(res.information) + " (expected " +
+                 std::to_string(sizeof(driver_info)) + ")";
+    RecordFatalSetupFailure();
+    return false;
+  }
+  if (driver_info.DriverVersion != static_cast<ULONG>(DOKAN_DRIVER_VERSION)) {
+    cleanup_if_mounted();
+    *error_out = "FSCTL_EVENT_START returned unexpected DriverVersion " +
+                 std::to_string(driver_info.DriverVersion) + " (expected " +
+                 std::to_string(DOKAN_DRIVER_VERSION) + ")";
+    RecordFatalSetupFailure();
     return false;
   }
   if (driver_info.Status != DOKAN_MOUNTED) {
     *error_out = "FSCTL_EVENT_START returned driver status " +
                  std::to_string(driver_info.Status) +
                  " (flags=" + std::to_string(driver_info.Flags) + ")";
+    RecordFatalSetupFailure();
+    return false;
+  }
+  if (extracted_name.empty()) {
+    cleanup_if_mounted();
+    *error_out = "FSCTL_EVENT_START returned empty DeviceName.";
+    RecordFatalSetupFailure();
     return false;
   }
   mount_point_ = std::wstring(mount_point);
@@ -473,8 +560,7 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
   info_.device_number = driver_info.DeviceNumber;
   info_.mount_id = driver_info.MountId;
   info_.supported_features = driver_info.SupportedFeatures;
-  info_.device_name = ExtractFixedWide(driver_info.DeviceName,
-                                       std::size(driver_info.DeviceName));
+  info_.device_name = extracted_name;
   info_.actual_drive_letter = driver_info.ActualDriveLetter;
   active_ = true;
   return true;
@@ -511,7 +597,7 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
     const FsctlOutcome res =
         SendFsctlBounded(disk_handle_.get(), FSCTL_EVENT_RELEASE, nullptr, 0,
                          nullptr, 0, timeout_ms);
-    released = res.ok();
+    released = res.succeeded_strict();
     disk_handle_.reset();
   }
   if (!released && !info_.device_name.empty()) {
@@ -522,7 +608,7 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
       const FsctlOutcome res =
           SendFsctlBounded(opened.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
                            nullptr, 0, timeout_ms);
-      released = res.ok();
+      released = res.succeeded_strict();
     }
   }
   if (!released && !mount_point_.empty()) {
@@ -530,7 +616,18 @@ bool RawDriverSession::Release(DWORD timeout_ms) {
     if (global.ok()) {
       const FsctlOutcome res =
           ReleaseMountByNameRaw(global.value->get(), mount_point_, timeout_ms);
-      released = res.ok();
+      released = res.succeeded_strict();
+    }
+  }
+  if (!released) {
+    const bool still_active =
+        mount_point_.empty() || !WaitUntilMountAbsent(mount_point_, timeout_ms);
+    if (still_active) {
+      RecordFatalTeardownFailure();
+      MarkMountAbandoned();
+      std::fprintf(stderr,
+                   "[RawDriverSession] failed to release active mount '%s'.\n",
+                   fstest::core::WideToUtf8(mount_point_).c_str());
     }
   }
   MarkReleased();
@@ -542,6 +639,21 @@ void RawDriverSession::MarkReleased() noexcept {
   active_ = false;
   info_ = RawMountInfo{};
   mount_point_.clear();
+}
+
+void RawSessionStopGuard::ReleaseNow() noexcept {
+  if (stop != nullptr) {
+    stop->store(true, std::memory_order_release);
+  }
+  if (session != nullptr && !released) {
+    try {
+      released = session->Release(timeout_ms);
+    } catch (...) {
+      session->MarkReleased();
+      MarkMountAbandoned();
+      RecordFatalTeardownFailure();
+    }
+  }
 }
 
 }  // namespace dokan_driver_test
