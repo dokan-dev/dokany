@@ -340,6 +340,10 @@
           "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
+        "InfoQueriesTest.NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl": {
+          "reason": "dokan3.dll DokanResolveEffectiveAccess (dokan/fileinfo.c) treats EffectiveAccess == 0 as an unpopulated sentinel and replaces it with FILE_ALL_ACCESS instead of reporting 0 on a non-owner deny-all file",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
           "reason": "dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) does not handle FileFsControlInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
@@ -354,6 +358,10 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) reports caller-cased Fcb->FileName in FILE_ACTION_RENAMED_OLD_NAME rather than the canonical on-disk name when renamed via a non-canonical source path",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
@@ -831,6 +839,10 @@
           "os_min_build": 17763
         },
         "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },

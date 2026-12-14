@@ -329,6 +329,14 @@
           "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
+        "InfoQueriesTest.NtQueryFileStatEffectiveAccessOpenHandleAfterDaclDowngrade": {
+          "reason": "memfs (samples/dokan_memfs/filenode.cpp) ORs the handle's open-time granted_access into EffectiveAccess, leaving stale write/delete bits set after a DACL downgrade on an already-open handle",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl": {
+          "reason": "memfs (samples/dokan_memfs/filenode.cpp) ORs the handle's open-time granted_access into EffectiveAccess, and dokan3.dll DokanResolveEffectiveAccess (dokan/fileinfo.c) treats EffectiveAccess == 0 as an unpopulated sentinel and maps it to FILE_ALL_ACCESS",
+          "gap": "GAP-13"
+        },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
           "reason": "dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) does not handle FileFsControlInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
@@ -343,6 +351,10 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) reports caller-cased Fcb->FileName in FILE_ACTION_RENAMED_OLD_NAME rather than the canonical on-disk name when renamed via a non-canonical source path",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
