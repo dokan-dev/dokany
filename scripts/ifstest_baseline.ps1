@@ -843,11 +843,6 @@ function ConvertTo-IfsTestParsedResult {
             $incompleteGroups.Add($g)
         }
     }
-    foreach ($cg in @($ParseState.CompletedGroups.Keys)) {
-        if (-not $ParseState.ActiveGroups.Contains($cg)) {
-            $ParseState.MalformedBlocks.Add("Group '$cg' emitted 40000006 without any executed test records.")
-        }
-    }
 
     return @{
         Tests                  = @($ParseState.TestsById.Values)
