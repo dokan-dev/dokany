@@ -30,7 +30,7 @@ namespace fstest {
 namespace {
 
 class AlignedBuffer {
-public:
+ public:
   AlignedBuffer() noexcept = default;
   AlignedBuffer(size_t size, size_t alignment) noexcept
       : ptr_(static_cast<uint8_t *>(::_aligned_malloc(size, alignment))),
@@ -67,7 +67,7 @@ public:
     }
   }
 
-private:
+ private:
   uint8_t *ptr_ = nullptr;
   size_t size_ = 0;
 };
@@ -78,9 +78,9 @@ uint8_t PatternByte(size_t offset) noexcept {
       ((offset * 37u) + ((offset >> 11) * 17u) + 0x23u) & 0xFFu);
 }
 
-core::Win32Result<core::UniqueHandle>
-OpenRwFile(std::wstring_view path, DWORD disposition = OPEN_EXISTING,
-           DWORD flags = FILE_ATTRIBUTE_NORMAL) {
+core::Win32Result<core::UniqueHandle> OpenRwFile(
+    std::wstring_view path, DWORD disposition = OPEN_EXISTING,
+    DWORD flags = FILE_ATTRIBUTE_NORMAL) {
   return core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
                                core::kShareAll, disposition, flags);
 }
@@ -194,7 +194,7 @@ void CancelAndDrainOverlapped(HANDLE file, OVERLAPPED *ov) noexcept {
 // kernel complete I/O into freed memory. Declare it after the file handle it
 // uses so it is destroyed first.
 class OverlappedBatch {
-public:
+ public:
   explicit OverlappedBatch(HANDLE file) noexcept : file_(file) {}
 
   ~OverlappedBatch() {
@@ -295,7 +295,7 @@ public:
     return slots_[index]->buffer;
   }
 
-private:
+ private:
   struct Slot {
     OVERLAPPED ov{};
     core::UniqueHandle event;
@@ -529,10 +529,11 @@ struct StressWorkerContext {
 // declared so the handle closes before the buffers are freed.
 struct NoBufferingFile {
   uint32_t sector = 0;
-  uint32_t total_size = 0; // Two sectors.
-  AlignedBuffer write_buf; // `total_size` bytes of PatternByte, sector-aligned.
+  uint32_t total_size = 0;  // Two sectors.
+  AlignedBuffer
+      write_buf;           // `total_size` bytes of PatternByte, sector-aligned.
   AlignedBuffer read_buf;  // `total_size` zero bytes, sector-aligned.
-  core::UniqueHandle handle; // Opened with FILE_FLAG_NO_BUFFERING.
+  core::UniqueHandle handle;  // Opened with FILE_FLAG_NO_BUFFERING.
 
   std::string_view Pattern() const noexcept {
     return std::string_view(reinterpret_cast<const char *>(write_buf.data()),
@@ -590,10 +591,11 @@ struct NoBufferingFile {
   return ::testing::AssertionSuccess();
 }
 
-} // namespace
+}  // namespace
 
-// Spec: [MS-FSA] 2.1.5.15.5 FileEndOfFileInformation -- extending EOF zero-fills
-// newly exposed bytes and shrinking truncates file size persistently across close.
+// Spec: [MS-FSA] 2.1.5.15.5 FileEndOfFileInformation -- extending EOF
+// zero-fills newly exposed bytes and shrinking truncates file size persistently
+// across close.
 TEST_F(DataIoTest, SetEndOfFileExtendAndShrink) {
   const std::wstring path = TestPath(L"eof_extend_shrink.dat");
 
@@ -823,7 +825,7 @@ TEST_F(DataIoTest, SyncAppendWriteAdvancesFilePositionToNewEof) {
         nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
         FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
-    ASSERT_NT_SUCCESS(h.status);
+    ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
 
     const std::string header = "HEADER__";
     const std::string mid = "MID_DATA";
@@ -927,12 +929,19 @@ TEST_F(DataIoTest, OverlappedAsyncReadWriteExplicitOffsets) {
     EXPECT_EQ(std::string_view(buf, *rd.value), expected.data);
   }
 
-  std::vector<uint8_t> gap(4096, 0xFF);
-  auto rd_gap = OverlappedReadAt(h1.value->get(), 16, gap.data(),
-                                 static_cast<DWORD>(gap.size()), timeout_ms);
-  ASSERT_WIN32_OK(rd_gap);
-  EXPECT_EQ(*rd_gap.value, static_cast<DWORD>(gap.size()));
-  EXPECT_TRUE(helpers::AllBytesEqual(gap, 0x00));
+  EXPECT_TRUE(CheckStandardInfoEof(h1.value->get(), 24592));
+
+  constexpr std::array<uint64_t, 3> kGapOffsets = {16u, 8208u, 16400u};
+  constexpr size_t kGapLen = 8192u - 16u;
+  for (const uint64_t gap_off : kGapOffsets) {
+    SCOPED_TRACE("gap_offset=" + std::to_string(gap_off));
+    std::vector<uint8_t> gap(kGapLen, 0xFF);
+    auto rd_gap = OverlappedReadAt(h1.value->get(), gap_off, gap.data(),
+                                   static_cast<DWORD>(gap.size()), timeout_ms);
+    ASSERT_WIN32_OK(rd_gap);
+    EXPECT_EQ(*rd_gap.value, static_cast<DWORD>(gap.size()));
+    EXPECT_TRUE(helpers::AllBytesEqual(gap, 0x00));
+  }
 }
 
 // Spec: Win32 FILE_FLAG_OVERLAPPED / [MS-FSA] 2.1.5.3-4 -- several overlapped
@@ -1064,7 +1073,8 @@ TEST_F(DataIoTest, OverlappedAsyncReadWriteIocpAndCancelIoEx) {
                              /*is_write=*/false, timeout_ms));
   EXPECT_TRUE(helpers::AllBytesEqual(gap_buf.data(), gap_buf.size(), 0x00));
 
-  // CancelIoEx on an idle handle with zero pending IRPs returns ERROR_NOT_FOUND.
+  // CancelIoEx on an idle handle with zero pending IRPs returns
+  // ERROR_NOT_FOUND.
   EXPECT_WIN32_ERROR(::CancelIoEx(h.value->get(), nullptr), ERROR_NOT_FOUND);
   OVERLAPPED idle_ov = MakeOffsetOverlapped(0);
   EXPECT_WIN32_ERROR(::CancelIoEx(h.value->get(), &idle_ov), ERROR_NOT_FOUND);
@@ -1215,7 +1225,8 @@ TEST_F(DataIoTest, FileAllocationInfoPreallocateAndTruncate) {
   // Preallocate at least 64 KiB (guaranteed non-resident) and query on the SAME
   // open handle before closing (NTFS truncates excess preallocation on
   // cleanup).
-  ASSERT_NT_SUCCESS(core::SetAllocationSizeNt(h.value->get(), prealloc).status);
+  ASSERT_NT_STATUS(core::SetAllocationSizeNt(h.value->get(), prealloc).status,
+                   STATUS_SUCCESS);
   EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 0, prealloc));
 
   // Write half of prealloc: AllocationSize must remain at least prealloc.
@@ -1226,10 +1237,11 @@ TEST_F(DataIoTest, FileAllocationInfoPreallocateAndTruncate) {
 
   // Shrink allocation to expected_alloc: must shrink both AllocationSize and
   // EOF, preserve leading bytes, and discard tail bytes upon re-extension.
-  ASSERT_NT_SUCCESS(
-      core::SetAllocationSizeNt(h.value->get(), expected_alloc).status);
+  ASSERT_NT_STATUS(
+      core::SetAllocationSizeNt(h.value->get(), expected_alloc).status,
+      STATUS_SUCCESS);
   auto shrunk = core::QueryStandardInfo(h.value->get());
-  ASSERT_NT_SUCCESS(shrunk.status);
+  ASSERT_NT_STATUS(shrunk.status, STATUS_SUCCESS);
   EXPECT_EQ(shrunk.value->end_of_file.QuadPart, expected_alloc);
   EXPECT_EQ(shrunk.value->allocation_size.QuadPart, expected_alloc);
 
@@ -1241,7 +1253,8 @@ TEST_F(DataIoTest, FileAllocationInfoPreallocateAndTruncate) {
       reinterpret_cast<const uint8_t *>(kept.value->data()),
       static_cast<size_t>(expected_alloc), 0x5C));
 
-  ASSERT_NT_SUCCESS(core::SetEndOfFileNt(h.value->get(), write_len).status);
+  ASSERT_NT_STATUS(core::SetEndOfFileNt(h.value->get(), write_len).status,
+                   STATUS_SUCCESS);
   ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
   auto extended = core::ReadAllBytes(h.value->get());
   ASSERT_WIN32_OK(extended);
@@ -1271,8 +1284,8 @@ TEST_F(DataIoTest, FileAllocationInfoExcessPreallocationTrimmedOnClose) {
       ASSERT_WIN32_OK(
           core::SetCompressionState(h.value->get(), COMPRESSION_FORMAT_NONE));
     }
-    ASSERT_NT_SUCCESS(
-        core::SetAllocationSizeNt(h.value->get(), prealloc).status);
+    ASSERT_NT_STATUS(core::SetAllocationSizeNt(h.value->get(), prealloc).status,
+                     STATUS_SUCCESS);
     EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 0, prealloc));
   }
 
@@ -1281,7 +1294,7 @@ TEST_F(DataIoTest, FileAllocationInfoExcessPreallocationTrimmedOnClose) {
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(reopened);
   auto std_info = core::QueryStandardInfo(reopened.value->get());
-  ASSERT_NT_SUCCESS(std_info.status);
+  ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
   EXPECT_EQ(std_info.value->end_of_file.QuadPart, 0);
   EXPECT_EQ(std_info.value->allocation_size.QuadPart, 0);
 }
@@ -1378,11 +1391,19 @@ TEST_F(DataIoTest, NoBufferingUnalignedLengthRejected) {
   NoBufferingFile nb;
   ASSERT_TRUE(OpenPatternedNoBufferingFile(path, EffectiveSectorSize(), &nb));
 
+  // Use a distinct inverted pattern so a buggy unaligned write that mutates
+  // the file before returning ERROR_INVALID_PARAMETER is caught below.
+  AlignedBuffer intruder_buf(nb.total_size, nb.sector);
+  ASSERT_TRUE(intruder_buf);
+  for (size_t i = 0; i < nb.total_size; ++i) {
+    intruder_buf.data()[i] = static_cast<uint8_t>(~PatternByte(i));
+  }
+
   DWORD transferred = 0;
   for (const DWORD bad_len : UnalignedSectorSizes(
            std::min<uint32_t>(Caps().bytes_per_sector, nb.sector))) {
     SCOPED_TRACE("length=" + std::to_string(bad_len));
-    EXPECT_WIN32_ERROR(::WriteFile(nb.handle.get(), nb.write_buf.data(),
+    EXPECT_WIN32_ERROR(::WriteFile(nb.handle.get(), intruder_buf.data(),
                                    bad_len, &transferred, nullptr),
                        ERROR_INVALID_PARAMETER);
     EXPECT_WIN32_ERROR(::ReadFile(nb.handle.get(), nb.read_buf.data(), bad_len,
@@ -1457,7 +1478,7 @@ TEST_F(DataIoTest, NoBufferingBufferAddressHonorsAlignmentRequirement) {
   ASSERT_TRUE(OpenPatternedNoBufferingFile(path, EffectiveSectorSize(), &nb));
 
   auto alignment = helpers::QueryAlignmentRequirement(nb.handle.get());
-  ASSERT_NT_SUCCESS(alignment.status);
+  ASSERT_NT_STATUS(alignment.status, STATUS_SUCCESS);
   ASSERT_TRUE(alignment.value.has_value());
   const ULONG mask = *alignment.value;
   SCOPED_TRACE("FileAlignmentInformation mask=" + std::to_string(mask));
@@ -1499,6 +1520,22 @@ TEST_F(DataIoTest, NoBufferingBufferAddressHonorsAlignmentRequirement) {
     const uint8_t *const expected =
         write_misaligned ? nb.write_buf.data() : odd_write;
     EXPECT_EQ(std::memcmp(odd_read, expected, nb.sector), 0);
+
+    // Sector 1 must remain unmodified in both cases.
+    std::memset(odd_read, 0, nb.sector);
+    transferred = 0;
+    ASSERT_WIN32_TRUE(
+        SeekBegin(nb.handle.get(), static_cast<int64_t>(nb.sector)));
+    ASSERT_WIN32_TRUE(::ReadFile(nb.handle.get(), odd_read, nb.sector,
+                                 &transferred, nullptr));
+    EXPECT_EQ(transferred, nb.sector);
+    EXPECT_EQ(std::memcmp(odd_read, nb.write_buf.data() + nb.sector, nb.sector),
+              0);
+  }
+
+  if (write_misaligned) {
+    nb.handle.reset();
+    EXPECT_TRUE(helpers::CheckFileContents(path, nb.Pattern()));
   }
 }
 
@@ -1571,9 +1608,11 @@ TEST_F(DataIoTest, WriteThroughAndFlushFileBuffers) {
                      ERROR_ACCESS_DENIED);
 }
 
-// Spec: [MS-FSA] 2.1.5.7 / WDK NtFlushBuffersFileEx -- data-only and
-// data-sync-only flush flags succeed on writable handles while unknown flags
-// fail STATUS_INVALID_PARAMETER and read-only handles fail STATUS_ACCESS_DENIED.
+// Spec: [MS-FSA] 2.1.5.7 / WDK NtFlushBuffersFileEx -- default, data-only,
+// no-sync, and data-sync-only flush flags succeed on writable handles with
+// IoStatus == {STATUS_SUCCESS, 0}, while unknown flags or reserved parameters
+// fail STATUS_INVALID_PARAMETER and read-only handles fail
+// STATUS_ACCESS_DENIED.
 TEST_F(DataIoTest, NtFlushBuffersFileExModes) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
 
@@ -1583,40 +1622,48 @@ TEST_F(DataIoTest, NtFlushBuffersFileExModes) {
   const std::wstring path = TestPath(L"flush_ex_modes.dat");
   const std::string part1 = "FLUSH_EX_PART_1_";
   const std::string part2 = "FLUSH_EX_PART_2_";
-  const std::string part3 = "FLUSH_EX_PART_3";
+  const std::string part3 = "FLUSH_EX_PART_3_";
+  const std::string part4 = "FLUSH_EX_PART_4";
 
   {
     auto h = OpenRwFile(path, CREATE_ALWAYS);
     ASSERT_WIN32_OK(h);
 
-    nt::IoStatusBlock iosb{};
+    auto expect_flush_ok = [&](ULONG flags) {
+      nt::IoStatusBlock iosb{};
+      iosb.status = STATUS_UNSUCCESSFUL;
+      iosb.information = 0xDEADBEEFu;
+      EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h.value->get(), flags,
+                                                  nullptr, 0UL, &iosb),
+                       STATUS_SUCCESS);
+      EXPECT_NT_STATUS(iosb.status, STATUS_SUCCESS);
+      EXPECT_EQ(iosb.information, ULONG_PTR{0});
+    };
+
     ASSERT_WIN32_OK(
         core::WriteAllBytes(h.value->get(), part1.data(), part1.size()));
-    EXPECT_NT_STATUS(
-        ntdll.NtFlushBuffersFileEx(h.value->get(), 0UL, nullptr, 0UL, &iosb),
-        STATUS_SUCCESS);
+    expect_flush_ok(0UL);
 
     ASSERT_WIN32_OK(
         core::WriteAllBytes(h.value->get(), part2.data(), part2.size()));
-    EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h.value->get(),
-                                                nt::kFlushFlagsFileDataOnly,
-                                                nullptr, 0UL, &iosb),
-                     STATUS_SUCCESS);
+    expect_flush_ok(nt::kFlushFlagsFileDataOnly);
 
     ASSERT_WIN32_OK(
         core::WriteAllBytes(h.value->get(), part3.data(), part3.size()));
-    EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h.value->get(),
-                                                nt::kFlushFlagsFileDataSyncOnly,
-                                                nullptr, 0UL, &iosb),
-                     STATUS_SUCCESS);
+    expect_flush_ok(nt::kFlushFlagsNoSync);
+
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.value->get(), part4.data(), part4.size()));
+    expect_flush_ok(nt::kFlushFlagsFileDataSyncOnly);
 
     // Non-null Parameters / non-zero ParametersSize must fail
     // STATUS_INVALID_PARAMETER per WDK NtFlushBuffersFileEx documentation.
+    nt::IoStatusBlock iosb{};
     ULONG reserved_param = 0;
-    EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h.value->get(), 0UL,
-                                                &reserved_param,
-                                                sizeof(reserved_param), &iosb),
-                     STATUS_INVALID_PARAMETER);
+    EXPECT_NT_STATUS(
+        ntdll.NtFlushBuffersFileEx(h.value->get(), 0UL, &reserved_param,
+                                   sizeof(reserved_param), &iosb),
+        STATUS_INVALID_PARAMETER);
   }
 
   auto h_ro = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
@@ -1624,10 +1671,14 @@ TEST_F(DataIoTest, NtFlushBuffersFileExModes) {
   ASSERT_WIN32_OK(h_ro);
 
   nt::IoStatusBlock ro_iosb{};
-  EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h_ro.value->get(),
-                                              nt::kFlushFlagsFileDataOnly,
-                                              nullptr, 0UL, &ro_iosb),
-                   STATUS_ACCESS_DENIED);
+  EXPECT_NT_STATUS(
+      ntdll.NtFlushBuffersFileEx(h_ro.value->get(), nt::kFlushFlagsFileDataOnly,
+                                 nullptr, 0UL, &ro_iosb),
+      STATUS_ACCESS_DENIED);
+  EXPECT_NT_STATUS(
+      ntdll.NtFlushBuffersFileEx(h_ro.value->get(), nt::kFlushFlagsNoSync,
+                                 nullptr, 0UL, &ro_iosb),
+      STATUS_ACCESS_DENIED);
   EXPECT_NT_STATUS(ntdll.NtFlushBuffersFileEx(h_ro.value->get(),
                                               nt::kFlushFlagsFileDataSyncOnly,
                                               nullptr, 0UL, &ro_iosb),
@@ -1635,7 +1686,7 @@ TEST_F(DataIoTest, NtFlushBuffersFileExModes) {
 
   auto data = core::ReadAllBytes(h_ro.value->get());
   ASSERT_WIN32_OK(data);
-  EXPECT_EQ(*data.value, part1 + part2 + part3);
+  EXPECT_EQ(*data.value, part1 + part2 + part3 + part4);
 }
 
 // Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 -- multi-megabyte writes across irregular
@@ -1807,9 +1858,10 @@ TEST_F(DataIoTest, CopyFileExRespectsFailIfExists) {
             static_cast<LONGLONG>(main_payload.size()));
   EXPECT_TRUE(helpers::CheckFileContents(dst, main_payload));
 
-  // Update source, then verify COPY_FILE_FAIL_IF_EXISTS fails with
-  // ERROR_FILE_EXISTS and preserves the existing destination content.
-  const std::string updated_payload = "UPDATED_COPY_CONTENT_XYZ";
+  // Update source with a shorter payload, then verify COPY_FILE_FAIL_IF_EXISTS
+  // fails with ERROR_FILE_EXISTS and preserves the existing destination
+  // content; a subsequent overwrite must truncate trailing bytes.
+  const std::string updated_payload = "UPDATED_SHORT";
   ASSERT_WIN32_OK(core::WriteFileContents(src, updated_payload));
   EXPECT_WIN32_ERROR(::CopyFileExW(src.c_str(), dst.c_str(), nullptr, nullptr,
                                    nullptr, COPY_FILE_FAIL_IF_EXISTS),
@@ -1878,7 +1930,7 @@ TEST_F(DataIoTest, NtReadWriteFileExplicitByteOffset) {
       nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
       FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
-  ASSERT_NT_SUCCESS(h.status);
+  ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
   ASSERT_TRUE(h.value.has_value());
 
   const std::string header = "HEADER__";
@@ -1886,26 +1938,26 @@ TEST_F(DataIoTest, NtReadWriteFileExplicitByteOffset) {
   const std::string eof_part = "_EOF_END";
   ULONG_PTR info = 0;
 
-  ASSERT_NT_STATUS(NtTransferAt(h.value->get(), 0,
-                                const_cast<char *>(header.data()),
-                                static_cast<ULONG>(header.size()),
-                                /*is_write=*/true, &info),
-                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(
+      NtTransferAt(h.value->get(), 0, const_cast<char *>(header.data()),
+                   static_cast<ULONG>(header.size()),
+                   /*is_write=*/true, &info),
+      STATUS_SUCCESS);
   EXPECT_EQ(info, static_cast<ULONG_PTR>(header.size()));
 
-  ASSERT_NT_STATUS(NtTransferAt(h.value->get(), 1024,
-                                const_cast<char *>(mid.data()),
-                                static_cast<ULONG>(mid.size()),
-                                /*is_write=*/true, &info),
-                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(
+      NtTransferAt(h.value->get(), 1024, const_cast<char *>(mid.data()),
+                   static_cast<ULONG>(mid.size()),
+                   /*is_write=*/true, &info),
+      STATUS_SUCCESS);
   EXPECT_EQ(info, static_cast<ULONG_PTR>(mid.size()));
 
   // FILE_WRITE_TO_END_OF_FILE (ByteOffset.QuadPart == -1).
-  ASSERT_NT_STATUS(NtTransferAt(h.value->get(), -1,
-                                const_cast<char *>(eof_part.data()),
-                                static_cast<ULONG>(eof_part.size()),
-                                /*is_write=*/true, &info),
-                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(
+      NtTransferAt(h.value->get(), -1, const_cast<char *>(eof_part.data()),
+                   static_cast<ULONG>(eof_part.size()),
+                   /*is_write=*/true, &info),
+      STATUS_SUCCESS);
   EXPECT_EQ(info, static_cast<ULONG_PTR>(eof_part.size()));
 
   EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), 1040));
@@ -1939,7 +1991,7 @@ TEST_F(DataIoTest, NtReadWriteFileExplicitByteOffset) {
 }
 
 // Spec: WDK NtReadFile / NtWriteFile -- a negative ByteOffset other than the
-// special values FILE_WRITE_TO_END_OF_FILE (-1) and
+// special values FILE_WRITE_TO_END_OF_FILE (-1, valid for writes only) and
 // FILE_USE_FILE_POINTER_POSITION (-2) fails STATUS_INVALID_PARAMETER and
 // leaves the file untouched. (The I/O manager validates this before the
 // request reaches the file system; the test guards that a mounted file system
@@ -1950,16 +2002,16 @@ TEST_F(DataIoTest, NtReadWriteFileNegativeByteOffsetFailsInvalidParameter) {
       nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
       FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
-  ASSERT_NT_SUCCESS(h.status);
+  ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
   ASSERT_TRUE(h.value.has_value());
 
   const std::string original = "NEGATIVE_OFFSET_GUARD";
   ULONG_PTR info = 0;
-  ASSERT_NT_STATUS(NtTransferAt(h.value->get(), 0,
-                                const_cast<char *>(original.data()),
-                                static_cast<ULONG>(original.size()),
-                                /*is_write=*/true, &info),
-                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(
+      NtTransferAt(h.value->get(), 0, const_cast<char *>(original.data()),
+                   static_cast<ULONG>(original.size()),
+                   /*is_write=*/true, &info),
+      STATUS_SUCCESS);
   ASSERT_EQ(info, static_cast<ULONG_PTR>(original.size()));
 
   const std::string intruder = "XXXXXXXX";
@@ -1977,6 +2029,12 @@ TEST_F(DataIoTest, NtReadWriteFileNegativeByteOffsetFailsInvalidParameter) {
                                   /*is_write=*/false),
                      STATUS_INVALID_PARAMETER);
   }
+
+  // FILE_WRITE_TO_END_OF_FILE (-1) is valid only for NtWriteFile, not reads.
+  EXPECT_NT_STATUS(
+      NtTransferAt(h.value->get(), -1, buf, static_cast<ULONG>(sizeof(buf)),
+                   /*is_write=*/false),
+      STATUS_INVALID_PARAMETER);
 
   EXPECT_TRUE(CheckStandardInfoEof(h.value->get(),
                                    static_cast<int64_t>(original.size())));
@@ -2000,18 +2058,18 @@ TEST_F(DataIoTest, NtReadWriteFileUseFilePointerPosition) {
       nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
       FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
-  ASSERT_NT_SUCCESS(h.status);
+  ASSERT_NT_STATUS(h.status, STATUS_SUCCESS);
   ASSERT_TRUE(h.value.has_value());
 
   const std::string part_a = "AAAA";
   const std::string part_b = "BBBB";
   const std::string part_c = "CCCC";
   ULONG_PTR info = 0;
-  ASSERT_NT_STATUS(NtTransferAt(h.value->get(), 0,
-                                const_cast<char *>(part_a.data()),
-                                static_cast<ULONG>(part_a.size()),
-                                /*is_write=*/true, &info),
-                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(
+      NtTransferAt(h.value->get(), 0, const_cast<char *>(part_a.data()),
+                   static_cast<ULONG>(part_a.size()),
+                   /*is_write=*/true, &info),
+      STATUS_SUCCESS);
   ASSERT_EQ(info, static_cast<ULONG_PTR>(part_a.size()));
 
   // Two consecutive pointer-relative writes starting at offset 4 must land
@@ -2122,9 +2180,12 @@ TEST_F(DataIoTest, FileValidDataLengthExtend) {
   const auto &ntdll = core::Ntdll();
   ASSERT_NE(ntdll.NtSetInformationFile, nullptr);
   constexpr LONGLONG kVdl2 = 131072;
-  ASSERT_NT_SUCCESS(core::SetEndOfFileNt(h.value->get(), kVdl2).status);
-  ASSERT_NT_SUCCESS(SetValidDataLengthNt(h.value->get(), kVdl2));
+  ASSERT_NT_STATUS(core::SetEndOfFileNt(h.value->get(), kVdl2).status,
+                   STATUS_SUCCESS);
+  ASSERT_NT_STATUS(SetValidDataLengthNt(h.value->get(), kVdl2), STATUS_SUCCESS);
   EXPECT_TRUE(CheckStandardInfoEof(h.value->get(), kVdl2));
+  EXPECT_NT_STATUS(SetValidDataLengthNt(h.value->get(), kVdl1 + 4096),
+                   STATUS_INVALID_PARAMETER);
 }
 
 // Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 / Win32 ReadFile / WriteFile -- parallel
@@ -2199,31 +2260,59 @@ TEST_F(DataIoTest, SetEndOfFileAndAllocationOnDirectoryFails) {
                    STATUS_INVALID_PARAMETER);
 }
 
-// Spec: [MS-FSA] 2.1.5.3 / 2.1.5.4 -- ReadFile and WriteFile on a directory
-// handle fail STATUS_INVALID_DEVICE_REQUEST (Win32 ERROR_INVALID_FUNCTION) and
-// leave the directory unchanged.
-TEST_F(DataIoTest, ReadWriteOnDirectoryHandleFailsInvalidFunction) {
-  const std::wstring dir = TestPath(L"rw_on_dir");
+// Spec: [MS-FSA] 2.1.5.3 -- ReadFile and NtReadFile on a directory handle fail
+// STATUS_INVALID_DEVICE_REQUEST (Win32 ERROR_INVALID_FUNCTION) and leave the
+// directory unchanged.
+TEST_F(DataIoTest, ReadOnDirectoryHandleFailsInvalidFunction) {
+  const std::wstring dir = TestPath(L"read_on_dir");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
 
-  // FILE_LIST_DIRECTORY and FILE_ADD_FILE are the directory aliases of
-  // FILE_READ_DATA and FILE_WRITE_DATA, so the I/O manager's access check
-  // passes and both requests reach the file system.
-  auto h = core::CreateWin32File(
-      dir, FILE_LIST_DIRECTORY | FILE_ADD_FILE | SYNCHRONIZE, core::kShareAll,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  // FILE_LIST_DIRECTORY is the directory alias of FILE_READ_DATA, so the I/O
+  // manager's access check passes and the read reaches the file system.
+  auto h = core::CreateWin32File(dir, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                                 core::kShareAll, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS);
   ASSERT_WIN32_OK(h);
 
   char buf[16] = "DIR_DATA_IO_REQ";
   DWORD transferred = 0;
-  EXPECT_WIN32_ERROR(::ReadFile(h.value->get(), buf,
-                                static_cast<DWORD>(sizeof(buf)), &transferred,
-                                nullptr),
-                     ERROR_INVALID_FUNCTION);
-  EXPECT_WIN32_ERROR(::WriteFile(h.value->get(), buf,
-                                 static_cast<DWORD>(sizeof(buf)), &transferred,
-                                 nullptr),
-                     ERROR_INVALID_FUNCTION);
+  EXPECT_WIN32_ERROR(
+      ::ReadFile(h.value->get(), buf, static_cast<DWORD>(sizeof(buf)),
+                 &transferred, nullptr),
+      ERROR_INVALID_FUNCTION);
+  EXPECT_NT_STATUS(
+      NtTransferAt(h.value->get(), 0, buf, static_cast<ULONG>(sizeof(buf)),
+                   /*is_write=*/false),
+      STATUS_INVALID_DEVICE_REQUEST);
+
+  h.value->reset();
+  EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
+}
+
+// Spec: [MS-FSA] 2.1.5.4 -- WriteFile and NtWriteFile on a directory handle
+// fail STATUS_INVALID_DEVICE_REQUEST (Win32 ERROR_INVALID_FUNCTION) and leave
+// the directory unchanged.
+TEST_F(DataIoTest, WriteOnDirectoryHandleFailsInvalidFunction) {
+  const std::wstring dir = TestPath(L"write_on_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+  // FILE_ADD_FILE is the directory alias of FILE_WRITE_DATA, so the I/O
+  // manager's access check passes and the write reaches the file system.
+  auto h =
+      core::CreateWin32File(dir, FILE_ADD_FILE | SYNCHRONIZE, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(h);
+
+  char buf[16] = "DIR_DATA_IO_REQ";
+  DWORD transferred = 0;
+  EXPECT_WIN32_ERROR(
+      ::WriteFile(h.value->get(), buf, static_cast<DWORD>(sizeof(buf)),
+                  &transferred, nullptr),
+      ERROR_INVALID_FUNCTION);
+  EXPECT_NT_STATUS(
+      NtTransferAt(h.value->get(), 0, buf, static_cast<ULONG>(sizeof(buf)),
+                   /*is_write=*/true),
+      STATUS_INVALID_DEVICE_REQUEST);
 
   h.value->reset();
   EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
@@ -2231,4 +2320,4 @@ TEST_F(DataIoTest, ReadWriteOnDirectoryHandleFailsInvalidFunction) {
 
 void ForceLink_DataIo() {}
 
-} // namespace fstest
+}  // namespace fstest

@@ -66,8 +66,8 @@
           "reason": "Dokan does not support FSCTL_QUERY_ALLOCATED_RANGES (returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
         },
-        "DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction": {
-          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) and DokanDispatchWrite (sys/write.c) return STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
+        "DataIoTest.ReadOnDirectoryHandleFailsInvalidFunction": {
+          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
           "gap": "GAP-09"
         },
         "DataIoTest.SetZeroDataInvalidRangeFailsInvalidParameter": {
@@ -127,6 +127,10 @@
           "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
           "gap": "GAP-05",
           "allow_xpass": true
+        },
+        "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
+          "gap": "GAP-09"
         },
         "DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2": {
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
@@ -428,6 +432,10 @@
         },
         "LinksReparseTest.BrokenSymlinkOpenFailsAndOpenReparsePointSucceeds": {
           "reason": "Dokan does not support reparse points / symbolic links",
+          "gap": "GAP-22"
+        },
+        "LinksReparseTest.ChainedSymlinkToJunctionIntermediateTraversal": {
+          "reason": "Dokan does not support symbolic links or directory junctions (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-22"
         },
         "LinksReparseTest.ChainedSymlinksAndIntermediateComponentTraversal": {
@@ -928,6 +936,10 @@
         },
         "RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
+          "gap": "GAP-03"
+        },
+        "RenameMoveTest.FileRenameInfoReplaceMappedTargetNonPosixFails": {
+          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformation with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         },
         "RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails": {

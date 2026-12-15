@@ -60,16 +60,18 @@ bool ProbeShortNamesInDir(const ScopedTempDir &probe_dir, bool *enabled_out,
       nt::FileInfoClass::FileBothDirectoryInformation,
       /*return_single_entry=*/TRUE, &pattern_us, /*restart_scan=*/TRUE);
   if (!nt::NtSuccess(st)) {
-    *error_out = "8.3 short-name probe: NtQueryDirectoryFile("
-                 "FileBothDirectoryInformation) failed: " +
-                 FormatNtStatus(st);
+    *error_out =
+        "8.3 short-name probe: NtQueryDirectoryFile("
+        "FileBothDirectoryInformation) failed: " +
+        FormatNtStatus(st);
     return false;
   }
   if (iosb.information < offsetof(nt::FileBothDirInfo, file_name)) {
-    *error_out = "8.3 short-name probe: NtQueryDirectoryFile("
-                 "FileBothDirectoryInformation) returned " +
-                 std::to_string(iosb.information) +
-                 " bytes (< fixed FILE_BOTH_DIR_INFORMATION header).";
+    *error_out =
+        "8.3 short-name probe: NtQueryDirectoryFile("
+        "FileBothDirectoryInformation) returned " +
+        std::to_string(iosb.information) +
+        " bytes (< fixed FILE_BOTH_DIR_INFORMATION header).";
     return false;
   }
   const auto *info = reinterpret_cast<const nt::FileBothDirInfo *>(buf.data());
@@ -115,7 +117,7 @@ bool ProbeShortNamesEnabled(const NormalizedRoot &root, bool *enabled_out,
   return ok;
 }
 
-} // namespace
+}  // namespace
 
 bool ParseFsAttributeInfo(std::span<const uint8_t> returned,
                           FsAttributeInfo *out) {
@@ -171,7 +173,7 @@ VolumeCapabilities ProbeVolumeCapabilities(const NormalizedRoot &root,
       CreateWin32File(open_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
   if (!handle) {
-    caps.probe_error = "Failed to open root '" + WideToUtf8(root.win32_root) +
+    caps.probe_error = "Failed to open root '" + WideToUtf8(open_path) +
                        "': " + FormatWin32Error(handle.error);
     return caps;
   }
@@ -289,4 +291,4 @@ VolumeCapabilities ProbeVolumeCapabilities(const NormalizedRoot &root,
   return caps;
 }
 
-} // namespace fstest::core
+}  // namespace fstest::core

@@ -75,8 +75,8 @@ bool AdjustSinglePrivilege(HANDLE token, const wchar_t *privilege_name,
 // GetTokenInformation, etc.) that probes required length, allocates, and
 // retrieves the payload.
 template <typename QueryFn>
-Win32Result<std::vector<uint8_t>>
-QueryTwoPassWin32Buffer(QueryFn &&query_fn, DWORD zero_size_error) {
+Win32Result<std::vector<uint8_t>> QueryTwoPassWin32Buffer(
+    QueryFn &&query_fn, DWORD zero_size_error) {
   Win32Result<std::vector<uint8_t>> result{};
   DWORD needed = 0;
   ::SetLastError(ERROR_SUCCESS);
@@ -86,6 +86,9 @@ QueryTwoPassWin32Buffer(QueryFn &&query_fn, DWORD zero_size_error) {
       result.error = (err != ERROR_SUCCESS) ? err : zero_size_error;
       return result;
     }
+  } else if (needed > 0) {
+    result.error = ERROR_INVALID_DATA;
+    return result;
   }
   if (needed == 0) {
     result.error = zero_size_error;
@@ -102,8 +105,8 @@ QueryTwoPassWin32Buffer(QueryFn &&query_fn, DWORD zero_size_error) {
   return result;
 }
 
-Win32Result<std::vector<uint8_t>>
-QueryCurrentProcessTokenInfo(TOKEN_INFORMATION_CLASS info_class) {
+Win32Result<std::vector<uint8_t>> QueryCurrentProcessTokenInfo(
+    TOKEN_INFORMATION_CLASS info_class) {
   Win32Result<std::vector<uint8_t>> result{};
   UniqueHandle token;
   if (!OpenCurrentProcessToken(TOKEN_QUERY, &token, &result.error)) {
@@ -138,7 +141,7 @@ UniqueHandle OpenNtSecurityHandle(std::wstring_view nt_path, ACCESS_MASK access,
 // a duplicate of the existing thread token and restores the original token on
 // destruction. Every exit path reverts (RevertToSelf / SetThreadToken).
 class ScopedThreadPrivileges {
-public:
+ public:
   ScopedThreadPrivileges() noexcept {
     HANDLE existing = nullptr;
     if (::OpenThreadToken(::GetCurrentThread(),
@@ -146,11 +149,11 @@ public:
                           /*OpenAsSelf=*/TRUE, &existing) != FALSE) {
       saved_token_.reset(existing);
       UniqueHandle dup;
-      if (::DuplicateTokenEx(existing,
-                             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY |
-                                 TOKEN_IMPERSONATE,
-                             nullptr, SecurityImpersonation, TokenImpersonation,
-                             dup.put()) == FALSE ||
+      if (::DuplicateTokenEx(
+              existing,
+              TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
+              nullptr, SecurityImpersonation, TokenImpersonation,
+              dup.put()) == FALSE ||
           ::SetThreadToken(nullptr, dup.get()) == FALSE) {
         return;
       }
@@ -190,9 +193,9 @@ public:
     }
   }
 
-private:
-  UniqueHandle saved_token_; ///< Pre-existing impersonation token, if any.
-  UniqueHandle token_;       ///< Private thread token being adjusted.
+ private:
+  UniqueHandle saved_token_;  ///< Pre-existing impersonation token, if any.
+  UniqueHandle token_;        ///< Private thread token being adjusted.
   bool impersonating_ = false;
 };
 
@@ -233,7 +236,7 @@ Win32Result<UniqueHandle> DuplicateTokenWithPrivilegeState(
   return result;
 }
 
-} // namespace
+}  // namespace
 
 ScopedPrivilege::ScopedPrivilege(const wchar_t *privilege_name,
                                  bool enable) noexcept {
@@ -257,7 +260,8 @@ ScopedPrivilege::ScopedPrivilege(const wchar_t *privilege_name,
 ScopedPrivilege::~ScopedPrivilege() { Restore(); }
 
 ScopedPrivilege::ScopedPrivilege(ScopedPrivilege &&other) noexcept
-    : token_(std::move(other.token_)), previous_state_(other.previous_state_),
+    : token_(std::move(other.token_)),
+      previous_state_(other.previous_state_),
       active_(std::exchange(other.active_, false)),
       error_(std::exchange(other.error_, ERROR_SUCCESS)) {}
 
@@ -281,8 +285,8 @@ void ScopedPrivilege::Restore() noexcept {
   token_.reset();
 }
 
-Win32Result<UniqueLocalMem<void>>
-SddlToSecurityDescriptor(std::wstring_view sddl) {
+Win32Result<UniqueLocalMem<void>> SddlToSecurityDescriptor(
+    std::wstring_view sddl) {
   Win32Result<UniqueLocalMem<void>> result{};
   std::wstring sddl_str(sddl);
   UniqueLocalMem<void> sd;
@@ -527,8 +531,8 @@ ScopedDaclRestore::ScopedDaclRestore(ScopedDaclRestore &&other) noexcept
       restore_sd_(std::move(other.restore_sd_)),
       armed_(std::exchange(other.armed_, false)) {}
 
-ScopedDaclRestore &
-ScopedDaclRestore::operator=(ScopedDaclRestore &&other) noexcept {
+ScopedDaclRestore &ScopedDaclRestore::operator=(
+    ScopedDaclRestore &&other) noexcept {
   if (this != &other) {
     RestoreNow();
     handle_ = std::move(other.handle_);
@@ -582,4 +586,4 @@ void ScopedDaclRestore::DisarmAndClose() noexcept {
   restore_sd_.reset();
 }
 
-} // namespace fstest::core
+}  // namespace fstest::core

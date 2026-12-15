@@ -42,15 +42,15 @@
 // FILE_OPEN_REPARSE_POINT, so on a junction path they act on (and are answered
 // by) the hosting volume's mount-point directory instead of the mounted
 // volume's root: they would not test the target and could unmount it.
-#define REQUIRE_DIRECT_VOLUME_ROOT()                                           \
-  do {                                                                         \
-    if (this->Root().kind == ::fstest::core::RootKind::kSubdirectory ||        \
-        this->Root().kind == ::fstest::core::RootKind::kUncSubdirectory) {     \
-      this->RecordSkipCategory("volume_root");                                 \
-      GTEST_SKIP() << "Requires a drive-letter, volume-GUID or UNC share "     \
-                      "root: Win32 path-based delete/rename of a junction "    \
-                      "mount point targets the hosting volume.";               \
-    }                                                                          \
+#define REQUIRE_DIRECT_VOLUME_ROOT()                                        \
+  do {                                                                      \
+    if (this->Root().kind == ::fstest::core::RootKind::kSubdirectory ||     \
+        this->Root().kind == ::fstest::core::RootKind::kUncSubdirectory) {  \
+      this->RecordSkipCategory("volume_root");                              \
+      GTEST_SKIP() << "Requires a drive-letter, volume-GUID or UNC share "  \
+                      "root: Win32 path-based delete/rename of a junction " \
+                      "mount point targets the hosting volume.";            \
+    }                                                                       \
   } while (false)
 
 namespace fstest {
@@ -68,8 +68,8 @@ std::wstring RootOpenPath(const core::NormalizedRoot &root, bool use_extended) {
 // Opens an existing file or directory with FILE_FLAG_BACKUP_SEMANTICS (for
 // directory metadata operations and SeRestorePrivilege backup intent such as
 // SetFileShortNameW).
-core::Win32Result<core::UniqueHandle>
-OpenWithBackupSemantics(std::wstring_view path, DWORD access) {
+core::Win32Result<core::UniqueHandle> OpenWithBackupSemantics(
+    std::wstring_view path, DWORD access) {
   return core::CreateWin32File(path, access, core::kShareAll, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS);
 }
@@ -84,8 +84,9 @@ bool IsMetadataTunnelingDisabledByRegistry(std::string *reason_out) {
                      &size) == ERROR_SUCCESS &&
       max_entries == 0) {
     if (reason_out != nullptr) {
-      *reason_out = "NTFS metadata tunneling is disabled by host policy "
-                    "(MaximumTunnelEntries == 0).";
+      *reason_out =
+          "NTFS metadata tunneling is disabled by host policy "
+          "(MaximumTunnelEntries == 0).";
     }
     return true;
   }
@@ -96,8 +97,9 @@ bool IsMetadataTunnelingDisabledByRegistry(std::string *reason_out) {
                      nullptr, &max_age_sec, &size) == ERROR_SUCCESS &&
       max_age_sec == 0) {
     if (reason_out != nullptr) {
-      *reason_out = "NTFS metadata tunneling is disabled by host policy "
-                    "(MaximumTunnelEntryAgeInSeconds == 0).";
+      *reason_out =
+          "NTFS metadata tunneling is disabled by host policy "
+          "(MaximumTunnelEntryAgeInSeconds == 0).";
     }
     return true;
   }
@@ -200,10 +202,9 @@ void VerifyVerbatimTrailingDotsAndSpaces(const std::wstring &sub_ext) {
   EXPECT_TRUE(helpers::CheckDirEntries(sub_ext, {L".", L"..", L"foo"}));
 }
 
-core::NtResult<core::UniqueHandle>
-OpenRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
-                     ACCESS_MASK access, ULONG create_disposition,
-                     ULONG obj_attrs) {
+core::NtResult<core::UniqueHandle> OpenRelativeCaseFile(
+    HANDLE parent_handle, std::wstring_view rel_name, ACCESS_MASK access,
+    ULONG create_disposition, ULONG obj_attrs) {
   return core::NtCreateFilePath(
       rel_name, access, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
       create_disposition,
@@ -212,9 +213,9 @@ OpenRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
       obj_attrs);
 }
 
-::testing::AssertionResult
-CheckCreateRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
-                            ULONG obj_attrs, std::string_view payload) {
+::testing::AssertionResult CheckCreateRelativeCaseFile(
+    HANDLE parent_handle, std::wstring_view rel_name, ULONG obj_attrs,
+    std::string_view payload) {
   auto h = OpenRelativeCaseFile(parent_handle, rel_name,
                                 FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                                 nt::kFileCreate, obj_attrs);
@@ -232,10 +233,9 @@ CheckCreateRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
   return ::testing::AssertionSuccess();
 }
 
-::testing::AssertionResult
-CheckVerifyRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
-                            ULONG obj_attrs, std::string_view expected_body,
-                            uint64_t *file_index_out) {
+::testing::AssertionResult CheckVerifyRelativeCaseFile(
+    HANDLE parent_handle, std::wstring_view rel_name, ULONG obj_attrs,
+    std::string_view expected_body, uint64_t *file_index_out) {
   auto h = OpenRelativeCaseFile(parent_handle, rel_name, FILE_GENERIC_READ,
                                 nt::kFileOpen, obj_attrs);
   if (!h) {
@@ -268,8 +268,8 @@ CheckVerifyRelativeCaseFile(HANDLE parent_handle, std::wstring_view rel_name,
 // Opens the target volume's root directory itself. The path always ends in
 // '\' and FILE_FLAG_OPEN_REPARSE_POINT is never passed, so a volume mounted on
 // a directory junction is traversed into the mounted volume's root.
-core::Win32Result<core::UniqueHandle>
-OpenMountRoot(const core::NormalizedRoot &root, DWORD access) {
+core::Win32Result<core::UniqueHandle> OpenMountRoot(
+    const core::NormalizedRoot &root, DWORD access) {
   std::wstring ext = RootOpenPath(root, /*use_extended=*/true);
   if (!ext.empty() && ext.back() != L'\\') {
     ext.push_back(L'\\');
@@ -344,7 +344,7 @@ std::string FormatCodeUnitList(const std::vector<std::wstring> &names) {
   return out;
 }
 
-} // namespace
+}  // namespace
 
 // Spec: [MS-FSA] 2.1.5.1 — standard NTFS lookup is case-insensitive while
 // preserving original creation casing in directory enumeration.
@@ -526,9 +526,9 @@ TEST_F(NamingPathsTest, UnicodeCaseFoldingInsensitive) {
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
 
   const std::vector<std::pair<std::wstring, std::wstring>> pairs = {
-      {L"\u00C4.txt", L"\u00E4.txt"}, // Latin A-diaeresis
-      {L"\u03A9.txt", L"\u03C9.txt"}, // Greek Omega
-      {L"\u0416.txt", L"\u0436.txt"}, // Cyrillic Zhe
+      {L"\u00C4.txt", L"\u00E4.txt"},  // Latin A-diaeresis
+      {L"\u03A9.txt", L"\u03C9.txt"},  // Greek Omega
+      {L"\u0416.txt", L"\u0436.txt"},  // Cyrillic Zhe
   };
 
   for (const auto &[upper_name, lower_name] : pairs) {
@@ -566,9 +566,9 @@ TEST_F(NamingPathsTest, UpcaseTableNonFoldingCharactersStayDistinct) {
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
 
   const std::vector<std::pair<std::wstring, std::wstring>> pairs = {
-      {L"stra\u00DFe.txt", L"STRASSE.TXT"},      // sharp s vs "SS"
-      {L"\u0131_dotless.txt", L"I_DOTLESS.TXT"}, // dotless i vs 'I'
-      {L"\u0130_dotted.txt", L"i_dotted.txt"},   // dotted capital I vs 'i'
+      {L"stra\u00DFe.txt", L"STRASSE.TXT"},       // sharp s vs "SS"
+      {L"\u0131_dotless.txt", L"I_DOTLESS.TXT"},  // dotless i vs 'I'
+      {L"\u0130_dotted.txt", L"i_dotted.txt"},    // dotted capital I vs 'i'
   };
 
   std::vector<std::wstring> expected = {L".", L".."};
@@ -729,6 +729,30 @@ TEST_F(NamingPathsTest, Win32CreateDirectoryConRejectedBefore24H2) {
   EXPECT_TRUE(helpers::CheckFileNotFound(core::JoinPath(sub_ext, L"CON")));
 }
 
+// Spec: Win32 CreateDirectoryW path parsing -- starting with Windows 11 21H2
+// (build 22000), a path-qualified legacy DOS device name ("CON") is no longer
+// rewritten to the device namespace, so CreateDirectoryW creates a literal
+// directory entry on the filesystem.
+TEST_F(NamingPathsTest, Win32CreateDirectoryConAllowedSince21H2) {
+  REQUIRE_LOCAL_VOLUME();
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin11_21H2);
+
+  const std::wstring sub = TestPath(L"dos_con_21h2");
+  const std::wstring sub_ext = TestExtendedPath(L"dos_con_21h2");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_ext.c_str(), nullptr));
+
+  const std::wstring win32_con = core::JoinPath(sub, L"CON");
+  const std::wstring ext_con = core::JoinPath(sub_ext, L"CON");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(win32_con.c_str(), nullptr));
+  auto attrs = core::QueryWin32Attributes(ext_con);
+  ASSERT_WIN32_OK(attrs);
+  EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_DIRECTORY, 0UL);
+  EXPECT_TRUE(helpers::CheckDirEntries(sub_ext, {L".", L"..", L"CON"}));
+  ASSERT_WIN32_TRUE(::RemoveDirectoryW(ext_con.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(ext_con));
+}
+
 // Spec: Win32 CreateFileW path parsing -- a path-qualified "NUL" resolves to
 // the NUL device on every OS build, so writes are discarded and no "NUL" entry
 // is created on the filesystem.
@@ -815,7 +839,7 @@ TEST_F(NamingPathsTest, ExtendedLengthLongPathsOverMaxPath) {
 
   const std::wstring file_path = core::JoinPath(cur, L"deep_payload_file.dat");
   ASSERT_GT(file_path.size(), static_cast<size_t>(MAX_PATH));
-  ASSERT_LE(file_path.size(), size_t{500});
+  ASSERT_LT(file_path.size(), nt::kMaxUnicodeStringChars);
 
   ASSERT_WIN32_OK(
       core::WriteFileContents(file_path, "extended-long-path-content"));
@@ -844,7 +868,7 @@ TEST_F(NamingPathsTest, ExtendedLengthLongPathRenameOverMaxPath) {
   const std::wstring renamed_path =
       core::JoinPath(cur, L"deep_renamed_file.dat");
   ASSERT_GT(file_path.size(), static_cast<size_t>(MAX_PATH));
-  ASSERT_LE(renamed_path.size(), size_t{500});
+  ASSERT_LT(renamed_path.size(), nt::kMaxUnicodeStringChars);
 
   ASSERT_WIN32_OK(
       core::WriteFileContents(file_path, "extended-long-path-content"));
@@ -875,7 +899,7 @@ TEST_F(NamingPathsTest, MaxComponentLength255And256Rejected) {
 
   const std::wstring path255 = TestExtendedPath(name255);
   const std::wstring path256 = TestExtendedPath(name256);
-  ASSERT_LE(path255.size(), size_t{500});
+  ASSERT_LT(path255.size(), nt::kMaxUnicodeStringChars);
 
   ASSERT_WIN32_OK(core::WriteFileContents(path255, "max-component-255"));
   auto rd = core::ReadFileContents(path255);
@@ -1200,26 +1224,32 @@ TEST_F(NamingPathsTest, ShortName8dot3CollisionSequence) {
   constexpr size_t kFileCount = 6;
   constexpr size_t kTildeNumbered = 4;
   std::vector<std::wstring> short_names;
+  std::vector<uint64_t> long_ids;
   for (size_t i = 1; i <= kFileCount; ++i) {
     const std::wstring long_path =
         core::JoinPath(sub, L"collision_seq_" + std::to_wstring(i) + L".txt");
-    ASSERT_WIN32_OK(core::WriteFileContents(long_path, "collision"));
+    const std::string payload = "collision_" + std::to_string(i);
+    ASSERT_WIN32_OK(core::WriteFileContents(long_path, payload));
 
     auto alt = QueryAlternateName(long_path);
     ASSERT_WIN32_OK(alt);
     ASSERT_FALSE(alt.value->empty())
         << "File #" << i << " has no 8.3 alternate name";
 
+    const std::wstring short_path = core::JoinPath(sub, *alt.value);
     auto long_id = core::QueryPathFileIndex(long_path);
-    auto short_id = core::QueryPathFileIndex(core::JoinPath(sub, *alt.value));
+    auto short_id = core::QueryPathFileIndex(short_path);
     ASSERT_WIN32_OK(long_id);
     ASSERT_WIN32_OK(short_id)
         << "Alias '" << core::WideToUtf8(*alt.value) << "'";
     EXPECT_EQ(*short_id.value, *long_id.value);
+    EXPECT_TRUE(helpers::CheckFileContents(short_path, payload));
 
     short_names.push_back(*alt.value);
+    long_ids.push_back(*long_id.value);
   }
   ASSERT_EQ(short_names.size(), kFileCount);
+  ASSERT_EQ(long_ids.size(), kFileCount);
 
   for (size_t i = 0; i < kTildeNumbered; ++i) {
     const std::wstring expected = L"COLLIS~" + std::to_wstring(i + 1) + L".TXT";
@@ -1239,6 +1269,8 @@ TEST_F(NamingPathsTest, ShortName8dot3CollisionSequence) {
       EXPECT_FALSE(core::EqualsIgnoreCase(short_names[i], short_names[j]))
           << "Files #" << (i + 1) << " and #" << (j + 1) << " share alias '"
           << core::WideToUtf8(short_names[i]) << "'";
+      EXPECT_NE(long_ids[i], long_ids[j])
+          << "Files #" << (i + 1) << " and #" << (j + 1) << " share FileIndex";
     }
   }
 }
@@ -1372,6 +1404,27 @@ TEST_F(NamingPathsTest, Win32DosDeviceNameWithExtensionRedirectedBefore24H2) {
 
   EXPECT_TRUE(helpers::CheckFileNotFound(core::JoinPath(sub_ext, L"NUL.txt")));
   EXPECT_TRUE(helpers::CheckDirEntries(sub_ext, {L".", L".."}));
+}
+
+// Spec: Win32 CreateFileW path parsing -- starting with Windows 11 21H2
+// (build 22000), a path-qualified "<device>.<ext>" name ("NUL.txt") is no
+// longer redirected to the DOS device, creating a literal file on disk.
+TEST_F(NamingPathsTest, Win32DosDeviceNameWithExtensionLiteralSince21H2) {
+  REQUIRE_LOCAL_VOLUME();
+  REQUIRE_NON_VERBATIM_WIN32_ROOT();
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin11_21H2);
+
+  const std::wstring sub = TestPath(L"dos_ext_w32_21h2");
+  const std::wstring sub_ext = TestExtendedPath(L"dos_ext_w32_21h2");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub_ext.c_str(), nullptr));
+
+  const std::wstring win32_nul_txt = core::JoinPath(sub, L"NUL.txt");
+  const std::wstring ext_nul_txt = core::JoinPath(sub_ext, L"NUL.txt");
+  ASSERT_WIN32_OK(core::WriteFileContents(win32_nul_txt, "literal-21h2"));
+  EXPECT_TRUE(helpers::CheckFileContents(ext_nul_txt, "literal-21h2"));
+  EXPECT_TRUE(helpers::CheckDirEntries(sub_ext, {L".", L"..", L"NUL.txt"}));
+  ASSERT_WIN32_TRUE(::DeleteFileW(ext_nul_txt.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(ext_nul_txt));
 }
 
 // Spec: [MS-FSA] 2.1.5.1 / Win32 "\\?\" verbatim paths -- "<device>.<ext>"
@@ -1597,12 +1650,18 @@ TEST_F(NamingPathsTest, SetFileShortNameExplicit) {
 
   auto orig_id = core::QueryPathFileIndex(long_path);
   ASSERT_WIN32_OK(orig_id);
+  auto old_alt = QueryAlternateName(long_path);
+  ASSERT_WIN32_OK(old_alt);
+  ASSERT_FALSE(old_alt.value->empty());
+  ASSERT_FALSE(core::EqualsIgnoreCase(*old_alt.value, L"CUST~1.TXT"));
 
   {
     auto fh = OpenWithBackupSemantics(long_path, GENERIC_WRITE | DELETE);
     ASSERT_WIN32_OK(fh);
     ASSERT_WIN32_TRUE(::SetFileShortNameW(fh.value->get(), L"CUST~1.TXT"));
   }
+
+  EXPECT_TRUE(helpers::CheckFileNotFound(core::JoinPath(sub, *old_alt.value)));
 
   const std::wstring custom_short_path = core::JoinPath(sub, L"CUST~1.TXT");
   auto short_id = core::QueryPathFileIndex(custom_short_path);
@@ -1917,4 +1976,4 @@ TEST_F(NamingPathsTest, VerbatimDotDotTraversalRejected) {
 
 void ForceLink_NamingPaths() {}
 
-} // namespace fstest
+}  // namespace fstest

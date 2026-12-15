@@ -72,15 +72,14 @@ Win32Result<void> DeviceIoControlNoOutput(HANDLE h, DWORD ioctl_code,
   return result;
 }
 
-} // namespace
+}  // namespace
 
-NtResult<UniqueHandle>
-NtCreateFilePath(std::wstring_view nt_path, ACCESS_MASK desired_access,
-                 ULONG file_attributes, ULONG share_access,
-                 ULONG create_disposition, ULONG create_options,
-                 HANDLE root_directory, void *ea_buffer, ULONG ea_length,
-                 PLARGE_INTEGER allocation_size, ULONG obj_attributes,
-                 void *security_descriptor) {
+NtResult<UniqueHandle> NtCreateFilePath(
+    std::wstring_view nt_path, ACCESS_MASK desired_access,
+    ULONG file_attributes, ULONG share_access, ULONG create_disposition,
+    ULONG create_options, HANDLE root_directory, void *ea_buffer,
+    ULONG ea_length, PLARGE_INTEGER allocation_size, ULONG obj_attributes,
+    void *security_descriptor) {
   NtResult<UniqueHandle> result{};
   const auto &ntdll = Ntdll();
   if (ntdll.NtCreateFile == nullptr) {
@@ -145,11 +144,10 @@ NtResult<UniqueHandle> NtOpenFilePath(std::wstring_view nt_path,
   return result;
 }
 
-NtResult<UniqueHandle>
-OpenRelative(HANDLE dir_handle, std::wstring_view rel_path,
-             ACCESS_MASK desired_access, ULONG share_access,
-             ULONG create_disposition, ULONG create_options,
-             ULONG file_attributes) {
+NtResult<UniqueHandle> OpenRelative(
+    HANDLE dir_handle, std::wstring_view rel_path, ACCESS_MASK desired_access,
+    ULONG share_access, ULONG create_disposition, ULONG create_options,
+    ULONG file_attributes) {
   return NtCreateFilePath(rel_path, desired_access, file_attributes,
                           share_access, create_disposition, create_options,
                           dir_handle);
@@ -176,10 +174,10 @@ Win32OpenResult CreateWin32FileEx(std::wstring_view path, DWORD desired_access,
   return result;
 }
 
-Win32Result<UniqueHandle>
-CreateWin32File(std::wstring_view path, DWORD desired_access, DWORD share_mode,
-                DWORD creation_disposition, DWORD flags_and_attributes,
-                LPSECURITY_ATTRIBUTES security_attributes) {
+Win32Result<UniqueHandle> CreateWin32File(
+    std::wstring_view path, DWORD desired_access, DWORD share_mode,
+    DWORD creation_disposition, DWORD flags_and_attributes,
+    LPSECURITY_ATTRIBUTES security_attributes) {
   Win32Result<UniqueHandle> result{};
   Win32OpenResult opened =
       CreateWin32FileEx(path, desired_access, share_mode, creation_disposition,
@@ -292,8 +290,8 @@ NtResult<nt::FileStandardLinkInfo> QueryStandardLinkInfo(HANDLE h) {
       h, nt::FileInfoClass::FileStandardLinkInformation);
 }
 
-NtResult<std::vector<std::pair<int64_t, std::wstring>>>
-QueryHardLinkEntries(HANDLE h) {
+NtResult<std::vector<std::pair<int64_t, std::wstring>>> QueryHardLinkEntries(
+    HANDLE h) {
   NtResult<std::vector<std::pair<int64_t, std::wstring>>> result{};
   const auto &ntdll = Ntdll();
   if (ntdll.NtQueryInformationFile == nullptr) {
@@ -603,8 +601,8 @@ Win32Result<void> SetZeroData(HANDLE h, int64_t file_offset,
                                  static_cast<DWORD>(sizeof(zdi)));
 }
 
-Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>>
-QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
+Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>> QueryAllocatedRanges(
+    HANDLE h, int64_t offset, int64_t length) {
   Win32Result<std::vector<FILE_ALLOCATED_RANGE_BUFFER>> result{};
   if (offset < 0 || length < 0) {
     result.error = ERROR_INVALID_PARAMETER;
@@ -637,8 +635,17 @@ QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
       return result;
     }
     const size_t count = bytes_returned / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+    int64_t prev_end = cursor;
     for (size_t i = 0; i < count; ++i) {
-      ranges.push_back(page[i]);
+      const FILE_ALLOCATED_RANGE_BUFFER &entry = page[i];
+      if (entry.FileOffset.QuadPart < prev_end || entry.Length.QuadPart <= 0 ||
+          entry.Length.QuadPart > (std::numeric_limits<int64_t>::max)() -
+                                      entry.FileOffset.QuadPart) {
+        result.error = ERROR_INVALID_DATA;
+        return result;
+      }
+      prev_end = entry.FileOffset.QuadPart + entry.Length.QuadPart;
+      ranges.push_back(entry);
     }
     if (ok != FALSE) {
       result.error = ERROR_SUCCESS;
@@ -650,18 +657,9 @@ QueryAllocatedRanges(HANDLE h, int64_t offset, int64_t length) {
       return result;
     }
 
-    const FILE_ALLOCATED_RANGE_BUFFER &last = page[count - 1];
-    if (last.FileOffset.QuadPart < 0 || last.Length.QuadPart <= 0 ||
-        last.Length.QuadPart >
-            (std::numeric_limits<int64_t>::max)() - last.FileOffset.QuadPart) {
-      result.error = ERROR_INVALID_DATA;
-      return result;
-    }
-    const int64_t next_cursor = last.FileOffset.QuadPart + last.Length.QuadPart;
-    if (next_cursor <= cursor) {
-      result.error = ERROR_MORE_DATA;
-      return result;
-    }
+    // Each validated entry has positive length without overflow and count > 0,
+    // so prev_end is strictly greater than cursor.
+    const int64_t next_cursor = prev_end;
     const int64_t advanced = next_cursor - cursor;
     if (advanced >= remaining) {
       result.error = ERROR_INVALID_DATA;
@@ -846,4 +844,4 @@ bool EndsWithExact(std::wstring_view text, std::wstring_view suffix) noexcept {
   return text.substr(text.size() - suffix.size()) == suffix;
 }
 
-} // namespace fstest::core
+}  // namespace fstest::core

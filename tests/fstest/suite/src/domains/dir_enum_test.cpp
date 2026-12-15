@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -29,15 +30,15 @@
 namespace fstest {
 namespace {
 
-core::Win32Result<core::UniqueHandle>
-OpenDirForEnum(std::wstring_view dir_path) {
+core::Win32Result<core::UniqueHandle> OpenDirForEnum(
+    std::wstring_view dir_path) {
   return core::CreateWin32File(dir_path, FILE_LIST_DIRECTORY | SYNCHRONIZE,
                                core::kShareAll, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS);
 }
 
-core::Win32Result<core::UniqueHandle>
-OpenRootForEnum(const core::NormalizedRoot &root) {
+core::Win32Result<core::UniqueHandle> OpenRootForEnum(
+    const core::NormalizedRoot &root) {
   std::wstring open_path = root.extended_root;
   if (root.kind == core::RootKind::kUncShare && !open_path.empty() &&
       open_path.back() != L'\\') {
@@ -144,45 +145,53 @@ ExpectedFileIds QueryFileIds(std::wstring_view path, bool is_dir,
   return res;
 }
 
-template <typename EntryStruct> struct DirInfoTraits;
+template <typename EntryStruct>
+struct DirInfoTraits;
 
-template <> struct DirInfoTraits<nt::FileDirectoryInfo> {
+template <>
+struct DirInfoTraits<nt::FileDirectoryInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileDirectoryInformation;
   static constexpr size_t kAlignment = 8;
 };
 
-template <> struct DirInfoTraits<nt::FileFullDirInfo> {
+template <>
+struct DirInfoTraits<nt::FileFullDirInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileFullDirectoryInformation;
   static constexpr size_t kAlignment = 8;
 };
 
-template <> struct DirInfoTraits<nt::FileBothDirInfo> {
+template <>
+struct DirInfoTraits<nt::FileBothDirInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileBothDirectoryInformation;
   static constexpr size_t kAlignment = 8;
 };
 
-template <> struct DirInfoTraits<nt::FileNamesInfo> {
+template <>
+struct DirInfoTraits<nt::FileNamesInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileNamesInformation;
   static constexpr size_t kAlignment = 4;
 };
 
-template <> struct DirInfoTraits<nt::FileIdBothDirInfo> {
+template <>
+struct DirInfoTraits<nt::FileIdBothDirInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileIdBothDirectoryInformation;
   static constexpr size_t kAlignment = 8;
 };
 
-template <> struct DirInfoTraits<nt::FileIdFullDirInfo> {
+template <>
+struct DirInfoTraits<nt::FileIdFullDirInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileIdFullDirectoryInformation;
   static constexpr size_t kAlignment = 8;
 };
 
-template <> struct DirInfoTraits<nt::FileIdExtdDirInfo> {
+template <>
+struct DirInfoTraits<nt::FileIdExtdDirInfo> {
   static constexpr nt::FileInfoClass kInfoClass =
       nt::FileInfoClass::FileIdExtdDirectoryInformation;
   static constexpr size_t kAlignment = 8;
@@ -335,7 +344,7 @@ NTSTATUS ForEachDirEntryWithQuery(size_t buffer_size, bool return_single_entry,
       }
       return STATUS_NO_MORE_FILES;
     }
-    if (!nt::NtSuccess(st)) {
+    if (st != STATUS_SUCCESS) {
       if (call_count_out != nullptr) {
         *call_count_out = calls;
       }
@@ -358,7 +367,7 @@ NTSTATUS ForEachDirEntryWithQuery(size_t buffer_size, bool return_single_entry,
       if (call_count_out != nullptr) {
         *call_count_out = calls;
       }
-      return st;
+      return STATUS_DATA_ERROR;
     }
     if (return_single_entry) {
       EXPECT_EQ(count_this_call, 1u);
@@ -444,7 +453,7 @@ NTSTATUS QuerySingleDirEntryWithCall(std::vector<uint8_t> *buf,
   nt::IoStatusBlock iosb{};
   const NTSTATUS st =
       call_fn(buf->data(), static_cast<ULONG>(buf->size()), pattern_ptr, &iosb);
-  if (!nt::NtSuccess(st)) {
+  if (st != STATUS_SUCCESS) {
     return st;
   }
   size_t count = 0;
@@ -457,7 +466,7 @@ NTSTATUS QuerySingleDirEntryWithCall(std::vector<uint8_t> *buf,
       },
       &count);
   if (::testing::Test::HasFatalFailure()) {
-    return st;
+    return STATUS_DATA_ERROR;
   }
   EXPECT_EQ(count, 1u);
   return st;
@@ -544,11 +553,10 @@ const NtDirEntry *FindEntry(const std::vector<NtDirEntry> &entries,
 }
 
 template <typename EntryStruct>
-::testing::AssertionResult
-EnumerateDirPathExpectMultiset(std::wstring_view dir_path,
-                               std::wstring_view pattern,
-                               const std::vector<std::wstring> &expected,
-                               std::vector<NtDirEntry> *entries_out = nullptr) {
+::testing::AssertionResult EnumerateDirPathExpectMultiset(
+    std::wstring_view dir_path, std::wstring_view pattern,
+    const std::vector<std::wstring> &expected,
+    std::vector<NtDirEntry> *entries_out = nullptr) {
   auto dh = OpenDirForEnum(dir_path);
   if (!dh) {
     return ::testing::AssertionFailure()
@@ -613,9 +621,9 @@ constexpr size_t kInfoClassBetaSize = 123;
            << "Failed to write alpha.txt: " << core::FormatWin32Error(wr.error);
   }
   const std::string beta_data(kInfoClassBetaSize, 'B');
-  if (auto wr = core::WriteFileContents(out->beta_path, beta_data,
-                                        FILE_ATTRIBUTE_HIDDEN |
-                                            FILE_ATTRIBUTE_ARCHIVE);
+  if (auto wr = core::WriteFileContents(
+          out->beta_path, beta_data,
+          FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
       !wr) {
     return ::testing::AssertionFailure()
            << "Failed to write beta.dat: " << core::FormatWin32Error(wr.error);
@@ -757,9 +765,9 @@ std::vector<std::wstring> WildcardFixtureFiles() {
 
 // Verifies FindFirstFileW/FindNextFileW(`dir`\`pattern`) yields exactly
 // `expected` as a strict multiset.
-::testing::AssertionResult
-CheckWin32Pattern(std::wstring_view dir, std::wstring_view pattern,
-                  const std::vector<std::wstring> &expected) {
+::testing::AssertionResult CheckWin32Pattern(
+    std::wstring_view dir, std::wstring_view pattern,
+    const std::vector<std::wstring> &expected) {
   auto res = core::ListDirectoryWin32(dir, pattern);
   if (!res) {
     return ::testing::AssertionFailure()
@@ -776,9 +784,9 @@ CheckWin32Pattern(std::wstring_view dir, std::wstring_view pattern,
 
 // Creates `dir` containing `count` empty files named `<prefix>NN.txt` and
 // returns the expected enumeration multiset including '.' and '..'.
-::testing::AssertionResult
-CreateNumberedFilesDir(std::wstring_view dir, std::wstring_view prefix,
-                       int count, std::vector<std::wstring> *expected_out) {
+::testing::AssertionResult CreateNumberedFilesDir(
+    std::wstring_view dir, std::wstring_view prefix, int count,
+    std::vector<std::wstring> *expected_out) {
   const std::wstring dir_str(dir);
   ::SetLastError(ERROR_SUCCESS);
   if (::CreateDirectoryW(dir_str.c_str(), nullptr) == FALSE) {
@@ -819,13 +827,15 @@ NTSTATUS QueryDirectoryOverlapped(HANDLE dir_handle, HANDLE event,
                                   std::vector<uint8_t> *buf,
                                   nt::FileInfoClass info_class,
                                   bool restart_scan, nt::IoStatusBlock *iosb,
-                                  bool *pended_out) {
+                                  bool *pended_out = nullptr) {
   constexpr DWORD kCompletionTimeoutMs = 30000;
   const auto &ntdll = core::Ntdll();
   if (ntdll.NtQueryDirectoryFile == nullptr) {
     return STATUS_NOT_IMPLEMENTED;
   }
-  *pended_out = false;
+  if (pended_out != nullptr) {
+    *pended_out = false;
+  }
   ::ResetEvent(event);
   NTSTATUS st = ntdll.NtQueryDirectoryFile(
       dir_handle, event, nullptr, nullptr, iosb, buf->data(),
@@ -834,7 +844,9 @@ NTSTATUS QueryDirectoryOverlapped(HANDLE dir_handle, HANDLE event,
   if (st != STATUS_PENDING) {
     return st;
   }
-  *pended_out = true;
+  if (pended_out != nullptr) {
+    *pended_out = true;
+  }
   const DWORD wait = ::WaitForSingleObject(event, kCompletionTimeoutMs);
   if (wait != static_cast<DWORD>(WAIT_OBJECT_0)) {
     ::CancelIoEx(dir_handle, nullptr);
@@ -862,11 +874,10 @@ constexpr FILE_INFO_BY_HANDLE_CLASS kByHandleFullDirectoryRestartInfo =
 // byte count, so each call starts from a zeroed buffer and records are walked
 // through their NextEntryOffset chain.
 template <typename EntryStruct>
-::testing::AssertionResult
-EnumerateByHandleEx(HANDLE dir_handle, FILE_INFO_BY_HANDLE_CLASS restart_class,
-                    FILE_INFO_BY_HANDLE_CLASS continue_class,
-                    size_t buffer_size, std::vector<NtDirEntry> *out,
-                    size_t *call_count_out = nullptr) {
+::testing::AssertionResult EnumerateByHandleEx(
+    HANDLE dir_handle, FILE_INFO_BY_HANDLE_CLASS restart_class,
+    FILE_INFO_BY_HANDLE_CLASS continue_class, size_t buffer_size,
+    std::vector<NtDirEntry> *out, size_t *call_count_out = nullptr) {
   std::vector<uint8_t> buf(buffer_size, 0);
   bool first = true;
   for (size_t calls = 0; calls < 100000; ++calls) {
@@ -981,7 +992,7 @@ void ExpectByHandleExEnumeration(std::wstring_view dir,
   EXPECT_MULTISET_EQ(ExtractNames(second_pass), expected);
 }
 
-} // namespace
+}  // namespace
 
 // Spec: Win32 FindFirstFileW/FindNextFileW enumerates '.', '..', and all
 // entries in a subdirectory as a strict multiset terminating in
@@ -1093,8 +1104,9 @@ TEST_F(DirEnumTest, NtQueryDirectoryFileIdBothDirectoryInfoClass) {
 }
 
 // Spec: [MS-FSCC] 2.4.22 FileIdBothDirectoryInformation -- the 64-bit FileId of
-// every entry (including '.' and '..') equals FileInternalInformation
-// IndexNumber.
+// every entry (including '.' and '..'; '..' may report 0 below
+// kBuildWin11_24H2, see ExpectParentDotDotFileId) equals
+// FileInternalInformation IndexNumber.
 TEST_F(DirEnumTest, NtQueryDirectoryFileIdBothDirectoryInfoReportsFileIds) {
   InfoClassDir d;
   ASSERT_TRUE(CreateInfoClassDir(TestPath(L"class_id_both_ids"), &d));
@@ -1175,9 +1187,10 @@ TEST_F(DirEnumTest, NtQueryDirectoryRestartScan) {
   std::vector<uint8_t> buf(4096, 0);
   for (int step = 0; step < 2; ++step) {
     NtDirEntry unused_entry{};
-    ASSERT_NT_SUCCESS(QuerySingleDirEntry<nt::FileBothDirInfo>(
-        dh.value->get(), &buf, /*restart_scan=*/(step == 0), L"",
-        &unused_entry));
+    ASSERT_NT_STATUS(QuerySingleDirEntry<nt::FileBothDirInfo>(
+                         dh.value->get(), &buf, /*restart_scan=*/(step == 0),
+                         L"", &unused_entry),
+                     STATUS_SUCCESS);
   }
 
   // Mutate the directory before restarting: delete one existing entry and add a
@@ -1234,10 +1247,13 @@ TEST_F(DirEnumTest, NtQueryDirectorySmallBufferPagination) {
 
   // 2. Buffer sized to sizeof(FileBothDirInfo) (96 B: 94-byte fixed header
   // plus one name character), too small for the full 116-byte entry for
-  // "item_00.txt" -> STATUS_BUFFER_OVERFLOW. Partial-name contents and cursor
-  // behavior are covered by
+  // "item_00.txt" -> STATUS_BUFFER_OVERFLOW for both ReturnSingleEntry=TRUE
+  // and ReturnSingleEntry=FALSE. Partial-name contents and cursor behavior are
+  // covered by
   // NtQueryDirectoryBufferOverflowReturnsPartialNameAndPreservesCursor.
-  {
+  for (const bool single : {true, false}) {
+    const BOOLEAN return_single = single ? TRUE : FALSE;
+    SCOPED_TRACE(single ? "ReturnSingleEntry=TRUE" : "ReturnSingleEntry=FALSE");
     auto dh = OpenDirForEnum(sub);
     ASSERT_WIN32_OK(dh);
     std::wstring pat = L"item_00.txt";
@@ -1247,8 +1263,8 @@ TEST_F(DirEnumTest, NtQueryDirectorySmallBufferPagination) {
     const NTSTATUS st = ntdll.NtQueryDirectoryFile(
         dh.value->get(), nullptr, nullptr, nullptr, &iosb, short_buf.data(),
         static_cast<ULONG>(short_buf.size()),
-        nt::FileInfoClass::FileBothDirectoryInformation,
-        /*return_single_entry=*/TRUE, &pat_us, /*restart_scan=*/TRUE);
+        nt::FileInfoClass::FileBothDirectoryInformation, return_single, &pat_us,
+        /*restart_scan=*/TRUE);
     EXPECT_NT_STATUS(st, STATUS_BUFFER_OVERFLOW);
   }
 
@@ -1265,7 +1281,7 @@ TEST_F(DirEnumTest, NtQueryDirectorySmallBufferPagination) {
         dh.value->get(), kTightBufferSize, /*return_single_entry=*/false, L"",
         &entries, &call_count);
     ASSERT_NT_STATUS(st, STATUS_NO_MORE_FILES);
-    EXPECT_GE(call_count, 10u);
+    EXPECT_GE(call_count, 20u);
     EXPECT_MULTISET_EQ(ExtractNames(entries), expected);
   }
 }
@@ -1646,16 +1662,20 @@ TEST_F(DirEnumTest, MutationDuringEnumerationNoCrashNoDuplicates) {
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
 
   std::vector<std::wstring> keep_files;
+  std::set<std::wstring> allowed_names = {L".", L".."};
   for (int i = 0; i < 20; ++i) {
     wchar_t name_buf[32];
     std::swprintf(name_buf, sizeof(name_buf) / sizeof(name_buf[0]),
                   L"keep_%02d.txt", i);
     ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, name_buf)));
     keep_files.emplace_back(name_buf);
+    allowed_names.emplace(name_buf);
   }
   for (int i = 0; i < 5; ++i) {
     const std::wstring name = L"del_" + std::to_wstring(i) + L".txt";
     ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, name)));
+    allowed_names.insert(name);
+    allowed_names.insert(L"added_" + std::to_wstring(i) + L".txt");
   }
 
   auto dh = OpenDirForEnum(sub);
@@ -1686,6 +1706,9 @@ TEST_F(DirEnumTest, MutationDuringEnumerationNoCrashNoDuplicates) {
   for (const auto &[name, count] : seen_counts) {
     EXPECT_EQ(count, 1u) << "Duplicate filename emitted during mutation: "
                          << core::WideToUtf8(name);
+    EXPECT_EQ(allowed_names.count(name), 1u)
+        << "Unexpected filename emitted during mutation: "
+        << core::WideToUtf8(name);
   }
   EXPECT_EQ(seen_counts[L"."], 1u);
   EXPECT_EQ(seen_counts[L".."], 1u);
@@ -1777,7 +1800,8 @@ TEST_F(DirEnumTest, NtQueryDirectoryIdFullAndIdExtdInfoClasses) {
 // Spec: WDK FILE_ID_EXTD_BOTH_DIR_INFORMATION (class 63, Windows 10+) --
 // NtQueryDirectoryFile returns 8-byte aligned records with exact metadata,
 // zero ReparsePointTag on regular entries, and matching 128-bit FileId values
-// (including '.' and '..').
+// (including '.' and '..'; '..' may report all-zero below kBuildWin11_24H2,
+// see ExpectParentDotDotFileId).
 TEST_F(DirEnumTest, NtQueryDirectoryFileIdExtdBothInfoClass) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1607);
 
@@ -1839,8 +1863,10 @@ TEST_F(DirEnumTest, NtQueryDirectoryPatternImmutabilityAndRestartScan) {
   // Call 1 binds "*.txt" onto the handle.
   {
     NtDirEntry entry{};
-    ASSERT_NT_SUCCESS(QuerySingleDirEntry<nt::FileBothDirInfo>(
-        dh.value->get(), &buf, /*restart_scan=*/true, L"*.txt", &entry));
+    ASSERT_NT_STATUS(
+        QuerySingleDirEntry<nt::FileBothDirInfo>(
+            dh.value->get(), &buf, /*restart_scan=*/true, L"*.txt", &entry),
+        STATUS_SUCCESS);
     pass1.push_back(std::move(entry.name));
   }
 
@@ -1855,7 +1881,7 @@ TEST_F(DirEnumTest, NtQueryDirectoryPatternImmutabilityAndRestartScan) {
       pass1_done = true;
       break;
     }
-    ASSERT_NT_SUCCESS(st);
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
     pass1.push_back(std::move(entry.name));
   }
   EXPECT_TRUE(pass1_done);
@@ -2046,7 +2072,7 @@ TEST_F(DirEnumTest, NtQueryDirectoryIndependentCursorsTwoHandles) {
       *done_flag = true;
       return;
     }
-    if (!nt::NtSuccess(st)) {
+    if (st != STATUS_SUCCESS) {
       *done_flag = true;
       ADD_FAILURE() << "NtQueryDirectoryFile failed: "
                     << core::FormatNtStatus(st);
@@ -2056,8 +2082,10 @@ TEST_F(DirEnumTest, NtQueryDirectoryIndependentCursorsTwoHandles) {
   };
 
   for (int iter = 0; (!done1 || !done2) && iter < 1000; ++iter) {
-    step_handle(h1.value->get(), &first1, &done1, &out1);
-    step_handle(h2.value->get(), &first2, &done2, &out2);
+    ASSERT_NO_FATAL_FAILURE(
+        step_handle(h1.value->get(), &first1, &done1, &out1));
+    ASSERT_NO_FATAL_FAILURE(
+        step_handle(h2.value->get(), &first2, &done2, &out2));
   }
   EXPECT_TRUE(done1);
   EXPECT_TRUE(done2);
@@ -2067,7 +2095,8 @@ TEST_F(DirEnumTest, NtQueryDirectoryIndependentCursorsTwoHandles) {
 }
 
 // Spec: [MS-FSA] 2.1.4.4 — standard directory wildcard matching is
-// case-insensitive while preserving on-disk filename casing.
+// case-insensitive (including Unicode $UpCase folding) while preserving
+// on-disk filename casing.
 TEST_F(DirEnumTest, NtQueryDirectoryCaseInsensitiveWildcards) {
   const std::wstring sub = TestPath(L"case_wildcards");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
@@ -2076,11 +2105,18 @@ TEST_F(DirEnumTest, NtQueryDirectoryCaseInsensitiveWildcards) {
   ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"foo_bar.dat")));
   ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"FOO_baz.bin")));
   ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"other.log")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"caf\u00E9_01.txt")));
+  ASSERT_TRUE(CreateEmptyFile(core::JoinPath(sub, L"CAF\u00C9_02.TXT")));
 
   EXPECT_TRUE(EnumerateDirPathExpectMultiset<nt::FileBothDirInfo>(
-      sub, L"*.TXT", {L"alpha.txt", L"BETA.TxT"}));
+      sub, L"*.TXT",
+      {L"alpha.txt", L"BETA.TxT", L"caf\u00E9_01.txt", L"CAF\u00C9_02.TXT"}));
   EXPECT_TRUE(EnumerateDirPathExpectMultiset<nt::FileBothDirInfo>(
       sub, L"FoO*", {L"foo_bar.dat", L"FOO_baz.bin"}));
+  EXPECT_TRUE(EnumerateDirPathExpectMultiset<nt::FileBothDirInfo>(
+      sub, L"CAF\u00C9*", {L"caf\u00E9_01.txt", L"CAF\u00C9_02.TXT"}));
+  EXPECT_TRUE(EnumerateDirPathExpectMultiset<nt::FileBothDirInfo>(
+      sub, L"caf\u00E9*", {L"caf\u00E9_01.txt", L"CAF\u00C9_02.TXT"}));
 }
 
 // Spec: WDK NtQueryDirectoryFileEx (Windows 10 1709+) -- honors
@@ -2144,15 +2180,19 @@ TEST_F(DirEnumTest, NtQueryDirectoryFileExNoCursorUpdateKeepsCursor) {
   std::vector<NtDirEntry> seq_entries;
 
   NtDirEntry first_entry{};
-  ASSERT_NT_SUCCESS(QuerySingleDirEntryEx<nt::FileBothDirInfo>(
-      dh.value->get(), &buf, nt::kSlRestartScan | nt::kSlReturnSingleEntry, L"",
-      &first_entry));
+  ASSERT_NT_STATUS(
+      QuerySingleDirEntryEx<nt::FileBothDirInfo>(
+          dh.value->get(), &buf, nt::kSlRestartScan | nt::kSlReturnSingleEntry,
+          L"", &first_entry),
+      STATUS_SUCCESS);
   const std::wstring first_name = first_entry.name;
   seq_entries.push_back(std::move(first_entry));
 
   NtDirEntry second_entry{};
-  ASSERT_NT_SUCCESS(QuerySingleDirEntryEx<nt::FileBothDirInfo>(
-      dh.value->get(), &buf, nt::kSlReturnSingleEntry, L"", &second_entry));
+  ASSERT_NT_STATUS(
+      QuerySingleDirEntryEx<nt::FileBothDirInfo>(
+          dh.value->get(), &buf, nt::kSlReturnSingleEntry, L"", &second_entry),
+      STATUS_SUCCESS);
   ASSERT_NE(second_entry.name, first_name);
   seq_entries.push_back(std::move(second_entry));
 
@@ -2204,9 +2244,11 @@ TEST_F(DirEnumTest, NtQueryDirectoryFileExNoCursorUpdateWithTransientPattern) {
   std::vector<NtDirEntry> seq_entries;
 
   NtDirEntry first_entry{};
-  ASSERT_NT_SUCCESS(QuerySingleDirEntryEx<nt::FileBothDirInfo>(
-      dh.value->get(), &buf, nt::kSlRestartScan | nt::kSlReturnSingleEntry, L"",
-      &first_entry));
+  ASSERT_NT_STATUS(
+      QuerySingleDirEntryEx<nt::FileBothDirInfo>(
+          dh.value->get(), &buf, nt::kSlRestartScan | nt::kSlReturnSingleEntry,
+          L"", &first_entry),
+      STATUS_SUCCESS);
   seq_entries.push_back(std::move(first_entry));
 
   NtDirEntry probe{};
@@ -2461,7 +2503,7 @@ TEST_F(DirEnumTest,
   ASSERT_WIN32_OK(dh);
 
   constexpr size_t kHeaderBytes = offsetof(nt::FileBothDirInfo, file_name);
-  constexpr size_t kPartialChars = 4; // "ovf_"
+  constexpr size_t kPartialChars = 4;  // "ovf_"
   constexpr size_t kShortBufferSize =
       kHeaderBytes + kPartialChars * sizeof(wchar_t);
   // Buffers smaller than the fixed structure fail STATUS_INFO_LENGTH_MISMATCH
@@ -2506,7 +2548,7 @@ TEST_F(DirEnumTest,
       continued_done = true;
       break;
     }
-    ASSERT_NT_SUCCESS(st);
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
     continued.push_back(std::move(entry.name));
   }
   EXPECT_TRUE(continued_done);
@@ -2615,19 +2657,15 @@ TEST_F(DirEnumTest, NtQueryDirectoryOverlappedHandleCompletesViaEvent) {
   size_t successful_calls = 0;
   for (int iter = 0; iter < 1000; ++iter) {
     nt::IoStatusBlock iosb{};
-    bool pended = false;
     const NTSTATUS st = QueryDirectoryOverlapped(
         dh.value->get(), event.get(), &buf,
         nt::FileInfoClass::FileBothDirectoryInformation,
-        /*restart_scan=*/(iter == 0), &iosb, &pended);
+        /*restart_scan=*/(iter == 0), &iosb);
     if (st == STATUS_NO_MORE_FILES) {
       done = true;
       break;
     }
     ASSERT_NT_STATUS(st, STATUS_SUCCESS);
-    if (pended) {
-      EXPECT_NT_STATUS(iosb.status, STATUS_SUCCESS);
-    }
     ASSERT_GT(static_cast<size_t>(iosb.information), size_t{0});
     ++successful_calls;
     ParseDirBuffer<nt::FileBothDirInfo>(
@@ -2813,4 +2851,4 @@ TEST_F(DirEnumTest, NtQueryDirectoryExactFitFinalEntryBuffer) {
 
 void ForceLink_DirEnum() {}
 
-} // namespace fstest
+}  // namespace fstest

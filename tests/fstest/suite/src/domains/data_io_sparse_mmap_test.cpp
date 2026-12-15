@@ -109,8 +109,8 @@ core::Win32Result<void> OpenMappedView(std::wstring_view path,
   return res;
 }
 
-core::Win32Result<core::UniqueHandle>
-CreateSparseFile(std::wstring_view path, int64_t initial_eof = 0) {
+core::Win32Result<core::UniqueHandle> CreateSparseFile(
+    std::wstring_view path, int64_t initial_eof = 0) {
   core::Win32Result<core::UniqueHandle> res{};
   auto h =
       core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
@@ -268,7 +268,7 @@ bool RangeOverlapsAny(const std::vector<FILE_ALLOCATED_RANGE_BUFFER> &ranges,
 // Page-aligned, zero-initialized block (VirtualAlloc) for
 // FILE_FLAG_NO_BUFFERING transfers.
 class PageAlignedBuffer {
-public:
+ public:
   explicit PageAlignedBuffer(size_t size) noexcept
       : ptr_(static_cast<uint8_t *>(::VirtualAlloc(
             nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {}
@@ -285,7 +285,7 @@ public:
   uint8_t *data() const noexcept { return ptr_; }
   explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
-private:
+ private:
   uint8_t *ptr_ = nullptr;
 };
 
@@ -326,8 +326,8 @@ private:
 // Issues one raw FSCTL_QUERY_ALLOCATED_RANGES for [offset, offset + length)
 // and returns its Win32 status (ERROR_SUCCESS when the call succeeded), with
 // no client-side validation of the arguments.
-DWORD RawQueryAllocatedRangesError(HANDLE h, int64_t offset,
-                                   int64_t length) noexcept {
+DWORD RawQueryAllocatedRangesError(HANDLE h, int64_t offset, int64_t length,
+                                   DWORD *bytes_ret_out = nullptr) noexcept {
   FILE_ALLOCATED_RANGE_BUFFER query{};
   query.FileOffset.QuadPart = offset;
   query.Length.QuadPart = length;
@@ -338,6 +338,9 @@ DWORD RawQueryAllocatedRangesError(HANDLE h, int64_t offset,
       ::DeviceIoControl(h, FSCTL_QUERY_ALLOCATED_RANGES, &query,
                         static_cast<DWORD>(sizeof(query)), out,
                         static_cast<DWORD>(sizeof(out)), &bytes_ret, nullptr);
+  if (bytes_ret_out != nullptr) {
+    *bytes_ret_out = bytes_ret;
+  }
   if (ok != FALSE) {
     return ERROR_SUCCESS;
   }
@@ -345,7 +348,7 @@ DWORD RawQueryAllocatedRangesError(HANDLE h, int64_t offset,
   return (err != ERROR_SUCCESS) ? err : static_cast<DWORD>(ERROR_GEN_FAILURE);
 }
 
-} // namespace
+}  // namespace
 
 // Spec: Win32 MapViewOfFile / FlushViewOfFile -- bytes stored through a
 // PAGE_READWRITE view are returned by ReadFile on the mapped file's handle
@@ -758,8 +761,8 @@ TEST_F(DataIoTest, MemoryMappedZeroByteFileFailsFileInvalid) {
 // On a cached file system this read-back comes from the same cached image the
 // view modified, so it cannot tell whether FlushViewOfFile wrote anything; it
 // verifies the flush call succeeds and no mapped write is lost.
-// MemoryMappedFlushViewOfFileReachesUnbufferedReader checks that the flushed
-// pages actually reached the file system.
+// MemoryMappedFlushViewOfFileReachesUnbufferedReader verifies coherent
+// unbuffered readback while the view remains mapped.
 TEST_F(DataIoTest, MemoryMappedFlushViewOfFilePersistsData) {
   const std::wstring path = TestPath(L"mmap_flush_view.dat");
   constexpr size_t kMapSize = 16384;
@@ -796,11 +799,12 @@ TEST_F(DataIoTest, MemoryMappedFlushViewOfFilePersistsData) {
       std::string_view(data.value->data() + 8192, 4096u), kInitByte));
 }
 
-// Spec: Win32 FlushViewOfFile -- after FlushViewOfFile returns, the modified
-// pages have been written to the file system: a FILE_FLAG_NO_BUFFERING reader
-// (which bypasses the cached image the view shares) sees them while the view
-// is still mapped. Without the flush, pages dirtied only through the view are
-// not yet known to the cache and the unbuffered read would return stale data.
+// Spec: Win32 FlushViewOfFile -- FlushViewOfFile succeeds on a mapped
+// PAGE_READWRITE view and a concurrent FILE_FLAG_NO_BUFFERING reader sees
+// every modified page while the view remains mapped. (On cached file systems,
+// non-cached reads also perform an implicit pre-read cache flush, so this test
+// validates flush success and coherent unbuffered readback while mapped rather
+// than isolating FlushViewOfFile from the pre-read flush.)
 TEST_F(DataIoTest, MemoryMappedFlushViewOfFileReachesUnbufferedReader) {
   const std::wstring path = TestPath(L"mmap_flush_unbuffered.dat");
   const size_t sector = EffectiveSectorSize();
@@ -843,10 +847,10 @@ TEST_F(DataIoTest, MemoryMappedFlushViewOfFileReachesUnbufferedReader) {
 }
 
 // Spec: Win32 MapViewOfFile / UnmapViewOfFile -- pages dirtied through a
-// PAGE_READWRITE view are not lost when the view is unmapped and the section
-// and file handles are closed WITHOUT FlushViewOfFile: the file system must
-// accept the resulting paging writes after handle cleanup, so a later open
-// reads the modified data.
+// PAGE_READWRITE view are not lost when the view is unmapped, the section is
+// closed, and the file handle is then closed WITHOUT calling FlushViewOfFile.
+// (Post-cleanup paging writes after the file handle is closed first are
+// covered by MemoryMappedDirtyPagesPersistAfterHandleCleanupBeforeWrite.)
 TEST_F(DataIoTest, MemoryMappedDirtyPagesPersistAfterCloseWithoutFlush) {
   const std::wstring path = TestPath(L"mmap_dirty_no_flush.dat");
   constexpr size_t kMapSize = 12288;
@@ -999,8 +1003,8 @@ TEST_F(DataIoTest, ExtendMappedFileSucceedsWithActiveSection) {
   ASSERT_WIN32_TRUE(::SetEndOfFile(mv.file.get()));
   EXPECT_TRUE(CheckFileSize(mv.file.get(), kWin32ExtendedSize));
 
-  ASSERT_NT_SUCCESS(
-      core::SetEndOfFileNt(mv.file.get(), kNtExtendedSize).status);
+  ASSERT_NT_STATUS(core::SetEndOfFileNt(mv.file.get(), kNtExtendedSize).status,
+                   STATUS_SUCCESS);
   EXPECT_TRUE(CheckFileSize(mv.file.get(), kNtExtendedSize));
 
   // The existing view still shows the original bytes.
@@ -1131,25 +1135,38 @@ TEST_F(DataIoTest, SparseSetAndQueryFlag) {
                                       FILE_ATTRIBUTE_SPARSE_FILE, false));
 
   // Explicitly test null input buffer on FSCTL_SET_SPARSE (defaults to TRUE).
-  DWORD bytes_ret = 0;
+  DWORD bytes_ret = 0xDEADBEEFu;
   ASSERT_WIN32_TRUE(::DeviceIoControl(h.value->get(), FSCTL_SET_SPARSE, nullptr,
                                       0, nullptr, 0, &bytes_ret, nullptr));
+  EXPECT_EQ(bytes_ret, 0u);
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
                                       FILE_ATTRIBUTE_SPARSE_FILE, true));
 
+  // Verify FILE_ATTRIBUTE_SPARSE_FILE persists across close and reopen.
+  h.value->reset();
   auto path_attrs = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(path_attrs);
   EXPECT_NE(*path_attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
+
+  h = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h);
+  EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
+                                      FILE_ATTRIBUTE_SPARSE_FILE, true));
 
   // Clear sparse flag via FILE_SET_SPARSE_BUFFER{FALSE} on a 0-byte file.
   auto cleared = core::SetSparseFile(h.value->get(), false);
   ASSERT_WIN32_OK(cleared);
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
                                       FILE_ATTRIBUTE_SPARSE_FILE, false));
+  path_attrs = core::QueryWin32Attributes(path);
+  ASSERT_WIN32_OK(path_attrs);
+  EXPECT_EQ(*path_attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
 
   // Also test SetSparse=TRUE then SetSparse=FALSE on a fully allocated 64 KiB
-  // file (zero sparse ranges).
-  ASSERT_WIN32_OK(WriteFilledBytes(h.value->get(), 65536u, 0x33));
+  // file (zero sparse ranges) and confirm the stream bytes remain intact.
+  constexpr size_t kPayloadSize = 65536u;
+  ASSERT_WIN32_OK(WriteFilledBytes(h.value->get(), kPayloadSize, 0x33));
 
   ASSERT_WIN32_OK(core::SetSparseFile(h.value->get(), true));
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
@@ -1158,6 +1175,12 @@ TEST_F(DataIoTest, SparseSetAndQueryFlag) {
   ASSERT_WIN32_OK(core::SetSparseFile(h.value->get(), false));
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
                                       FILE_ATTRIBUTE_SPARSE_FILE, false));
+  h.value->reset();
+  path_attrs = core::QueryWin32Attributes(path);
+  ASSERT_WIN32_OK(path_attrs);
+  EXPECT_EQ(*path_attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
+  EXPECT_TRUE(
+      helpers::CheckFileContents(path, std::string(kPayloadSize, 0x33)));
 }
 
 // Spec: [MS-FSA] 2.1.5.10 / [MS-FSCC] 2.3 -- FSCTL_SET_ZERO_DATA deallocates
@@ -1394,6 +1417,14 @@ TEST_F(DataIoTest, SetZeroDataOnNonSparseFileZeroesWithoutSettingSparse) {
   ASSERT_WIN32_OK(attrs);
   EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
 
+  // Non-sparse zeroing must keep the file allocated rather than punching a
+  // hole.
+  auto ranges = core::QueryAllocatedRanges(h.value->get(), 0,
+                                           static_cast<int64_t>(kFileSize));
+  ASSERT_WIN32_OK(ranges);
+  EXPECT_TRUE(
+      RangeCoveredBy(*ranges.value, 0, static_cast<int64_t>(kFileSize)));
+
   ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 0));
   auto contents = core::ReadAllBytes(h.value->get());
   ASSERT_WIN32_OK(contents);
@@ -1573,7 +1604,7 @@ TEST_F(DataIoTest, SparseClearFlagWithHoleSucceedsAndPreservesData) {
 
   const std::wstring path = TestPath(L"sparse_clear_with_hole.dat");
   constexpr size_t kChunk = 65536u;
-  constexpr size_t kFileSize = 2u * kChunk; // 128 KiB
+  constexpr size_t kFileSize = 2u * kChunk;  // 128 KiB
 
   auto h = CreateSparseFile(path);
   ASSERT_WIN32_OK(h);
@@ -1596,7 +1627,7 @@ TEST_F(DataIoTest, SparseClearFlagWithHoleSucceedsAndPreservesData) {
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
                                       FILE_ATTRIBUTE_SPARSE_FILE, false));
   auto std_info = core::QueryStandardInfo(h.value->get());
-  ASSERT_NT_SUCCESS(std_info.status);
+  ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
   ASSERT_TRUE(std_info.value.has_value());
   EXPECT_GE(std_info.value->allocation_size.QuadPart,
             static_cast<LONGLONG>(kFileSize));
@@ -1618,7 +1649,7 @@ TEST_F(DataIoTest, SparseSetZeroDataSubClusterRangeZeroesOnlyRequestedBytes) {
 
   const std::wstring path = TestPath(L"sparse_subcluster_zero.dat");
   constexpr size_t kChunk = 65536u;
-  constexpr size_t kFileSize = 2u * kChunk; // 128 KiB
+  constexpr size_t kFileSize = 2u * kChunk;  // 128 KiB
 
   auto h = CreateSparseFile(path);
   ASSERT_WIN32_OK(h);
@@ -1730,10 +1761,19 @@ TEST_F(DataIoTest, QueryAllocatedRangesOnNonSparseFileReportsWholeFile) {
   auto ranges = core::QueryAllocatedRanges(h.value->get(), 0,
                                            static_cast<int64_t>(kFileSize));
   ASSERT_WIN32_OK(ranges);
-  ASSERT_FALSE(ranges.value->empty());
-  EXPECT_EQ(ranges.value->front().FileOffset.QuadPart, 0);
-  EXPECT_TRUE(
-      RangeCoveredBy(*ranges.value, 0, static_cast<int64_t>(kFileSize)));
+  ASSERT_EQ(ranges.value->size(), 1u);
+  EXPECT_EQ((*ranges.value)[0].FileOffset.QuadPart, 0);
+  EXPECT_EQ((*ranges.value)[0].Length.QuadPart,
+            static_cast<LONGLONG>(kFileSize));
+
+  // A query extending past EndOfFile must clamp the reported range to EOF.
+  auto clamped = core::QueryAllocatedRanges(
+      h.value->get(), 0, static_cast<int64_t>(2u * kFileSize));
+  ASSERT_WIN32_OK(clamped);
+  ASSERT_EQ(clamped.value->size(), 1u);
+  EXPECT_EQ((*clamped.value)[0].FileOffset.QuadPart, 0);
+  EXPECT_EQ((*clamped.value)[0].Length.QuadPart,
+            static_cast<LONGLONG>(kFileSize));
 
   // Querying must not turn the file sparse.
   EXPECT_TRUE(CheckHandleAttributeBit(h.value->get(),
@@ -1746,17 +1786,25 @@ TEST_F(DataIoTest, QueryAllocatedRangesNegativeRangeFailsInvalidParameter) {
   REQUIRE_FS_CAPABILITY(FsCapability::kSparseFiles);
 
   const std::wstring path = TestPath(L"ranges_negative.dat");
-  constexpr int64_t kFileSize = 1024 * 1024;
-  auto h = CreateSparseFile(path, kFileSize);
+  constexpr size_t kFileSize = 4096u;
+  auto h =
+      core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h);
+  ASSERT_WIN32_OK(WriteFilledBytes(h.value->get(), kFileSize, 0x5A));
 
-  // Control: the same raw request with a valid range succeeds.
+  // Control: the same raw request with a valid range succeeds on a plain
+  // non-sparse file without depending on FSCTL_SET_SPARSE.
+  DWORD bytes_ret = 0;
   EXPECT_WIN32_ERROR_CODE(
-      RawQueryAllocatedRangesError(h.value->get(), 0, kFileSize),
+      RawQueryAllocatedRangesError(h.value->get(), 0,
+                                   static_cast<int64_t>(kFileSize), &bytes_ret),
       ERROR_SUCCESS);
+  EXPECT_EQ(bytes_ret, static_cast<DWORD>(sizeof(FILE_ALLOCATED_RANGE_BUFFER)));
 
   EXPECT_WIN32_ERROR_CODE(
-      RawQueryAllocatedRangesError(h.value->get(), -4096, kFileSize),
+      RawQueryAllocatedRangesError(h.value->get(), -4096,
+                                   static_cast<int64_t>(kFileSize)),
       ERROR_INVALID_PARAMETER);
   EXPECT_WIN32_ERROR_CODE(
       RawQueryAllocatedRangesError(h.value->get(), 0, -4096),
@@ -1795,6 +1843,7 @@ TEST_F(DataIoTest, CompressionSetGetAndCompressedFileSize) {
 
   auto comp = QueryCompressedSize(path);
   ASSERT_WIN32_OK(comp);
+  EXPECT_GT(*comp.value, 0u);
   EXPECT_LT(*comp.value, static_cast<uint64_t>(kFileSize));
 
   // Verify compressed content readback integrity.
@@ -1885,7 +1934,7 @@ TEST_F(DataIoTest, DirectoryCompressionInheritanceAndNoCompressionOption) {
         FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileCreate,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
             nt::kFileNoCompression);
-    ASSERT_NT_SUCCESS(h_no_comp.status);
+    ASSERT_NT_STATUS(h_no_comp.status, STATUS_SUCCESS);
     ASSERT_TRUE(h_no_comp.value.has_value());
 
     EXPECT_TRUE(CheckHandleAttributeBit(h_no_comp.value->get(),
@@ -1898,4 +1947,4 @@ TEST_F(DataIoTest, DirectoryCompressionInheritanceAndNoCompressionOption) {
 
 void ForceLink_DataIoSparseMmap() {}
 
-} // namespace fstest
+}  // namespace fstest

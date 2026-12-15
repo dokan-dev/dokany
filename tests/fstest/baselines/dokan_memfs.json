@@ -73,8 +73,8 @@
           "reason": "Dokan does not support FSCTL_QUERY_ALLOCATED_RANGES (returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
         },
-        "DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction": {
-          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) and DokanDispatchWrite (sys/write.c) return STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
+        "DataIoTest.ReadOnDirectoryHandleFailsInvalidFunction": {
+          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
           "gap": "GAP-09"
         },
         "DataIoTest.SetZeroDataInvalidRangeFailsInvalidParameter": {
@@ -134,6 +134,10 @@
           "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
           "gap": "GAP-05",
           "allow_xpass": true
+        },
+        "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
+          "gap": "GAP-09"
         },
         "DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2": {
           "reason": "Dokan does not implement POSIX immediate-unlink delete semantics expected by Windows 11 24H2+ DeleteFileW on data-mapped files",
@@ -423,6 +427,10 @@
           "reason": "Dokan does not support reparse points / symbolic links",
           "gap": "GAP-22"
         },
+        "LinksReparseTest.ChainedSymlinkToJunctionIntermediateTraversal": {
+          "reason": "Dokan does not support symbolic links or directory junctions (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
+          "gap": "GAP-22"
+        },
         "LinksReparseTest.ChainedSymlinksAndIntermediateComponentTraversal": {
           "reason": "Dokan does not support symbolic links (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-22"
@@ -706,6 +714,10 @@
         "StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) sets DOKAN_FCB_STATE_DELETE_PENDING only on the target file's FCB, so DokanCompleteQueryInformation overwrites FileStandardInformation.DeletePending with FALSE on open sibling named-stream handles",
           "gap": "GAP-37"
+        },
+        "StreamsTest.DirectoryNamedIndexAllocationFailsInvalidParameter": {
+          "reason": "parse_stream_spec (samples/dokan_memfs/memfs_helper.cpp) returns STATUS_OBJECT_NAME_INVALID (ERROR_INVALID_NAME) instead of STATUS_INVALID_PARAMETER (ERROR_INVALID_PARAMETER) for non-$I30 named $INDEX_ALLOCATION streams",
+          "gap": "GAP-50"
         },
         "StreamsTest.DirectoryStreamStandardInfoReportsNotDirectory": {
           "reason": "filenode::fill_file_information (samples/dokan_memfs/filenode.cpp) copies the host directory's FILE_ATTRIBUTE_DIRECTORY onto named $DATA streams, and DokanFillFileStandardInfo (dokan/fileinfo.c) derives StandardInfo.Directory from that flag",
