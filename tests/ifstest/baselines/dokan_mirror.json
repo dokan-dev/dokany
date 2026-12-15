@@ -64,6 +64,12 @@
             "C0000012"
           ]
         },
+        "OpenCreateGeneral.OpenVolumeTest": {
+          "reason": "IFSTest targets the hosting volume \\??\\C: on a directory junction mount and cannot lock it while system files remain open, returning IFSTEST_TEST_NOT_SUPPORTED (80000010, OpCreatG!openvol!14)",
+          "expected_statuses": [
+            "80000010"
+          ]
+        },
         "VolumeInformation.AttributeInformationTest": {
           "reason": "IFSTest compares Dokan mirror's FileFsAttributeInformation against the host NTFS volume C:\\ parameter block on a directory junction mount",
           "expected_statuses": [
