@@ -28,34 +28,29 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
                        PDOKAN_IO_BATCH *WriteIoBatch) {
-  DWORD WrittenLength = 0;
+  PDOKAN_IO_BATCH buffer = NULL;
   if (WriteEventContextLength <= BATCH_EVENT_CONTEXT_SIZE) {
-    *WriteIoBatch = PopIoBatchBuffer();
-  } else {
-    PDOKAN_IO_BATCH buffer =
-        malloc((SIZE_T)FIELD_OFFSET(DOKAN_IO_BATCH, EventContext) +
-               WriteEventContextLength);
+    buffer = PopIoBatchBuffer();
     if (!buffer) {
       DokanDbgPrintW(L"Dokan Error: Failed to allocate IO event buffer.\n");
       return ERROR_NO_SYSTEM_RESOURCES;
     }
-    *WriteIoBatch = buffer;
-    (*WriteIoBatch)->PoolAllocated = FALSE;
+  } else {
+    buffer = malloc((SIZE_T)FIELD_OFFSET(DOKAN_IO_BATCH, EventContext) +
+                    WriteEventContextLength);
+    if (!buffer) {
+      DokanDbgPrintW(L"Dokan Error: Failed to allocate IO event buffer.\n");
+      return ERROR_NO_SYSTEM_RESOURCES;
+    }
+    buffer->PoolAllocated = FALSE;
+    buffer->OverlappedEvent = NULL;
   }
+  *WriteIoBatch = buffer;
 
-  if (!DeviceIoControl(
-          IoEvent->DokanInstance->Device,    // Handle to device
-          FSCTL_EVENT_WRITE,                 // IO Control code
-          IoEvent->EventResult,              // Input Buffer to driver.
-          IoEvent->EventResultSize,          // Length of input buffer in bytes.
-          &(*WriteIoBatch)->EventContext[0], // Output Buffer from driver.
-          WriteEventContextLength, // Length of output buffer in bytes.
-          &WrittenLength,          // Bytes placed in buffer.
-          NULL                     // asynchronous call
-          )) {
-    return GetLastError();
-  }
-  return 0;
+  return SendOverlappedDeviceIoControl(
+      IoEvent->DokanInstance->Device, FSCTL_EVENT_WRITE, IoEvent->EventResult,
+      IoEvent->EventResultSize, &buffer->EventContext[0],
+      WriteEventContextLength, buffer, NULL);
 }
 
 VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
@@ -100,7 +95,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
         if (writeIoBatch->PoolAllocated) {
           PushIoBatchBuffer(writeIoBatch);
         } else {
-          free(writeIoBatch);
+          FreeIoBatchBuffer(writeIoBatch);
         }
       }
       DokanFilenameStringRelease(fileName);
@@ -137,7 +132,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
     if (writeIoBatch->PoolAllocated) {
       PushIoBatchBuffer(writeIoBatch);
     } else {
-      free(writeIoBatch);
+      FreeIoBatchBuffer(writeIoBatch);
     }
   }
 

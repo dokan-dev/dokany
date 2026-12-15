@@ -272,6 +272,83 @@ int RunCrashMountHelper(const std::vector<std::wstring> &args) {
 const ScopedHelperRegistration kRegisterCrashMount(L"crash-mount",
                                                    &RunCrashMountHelper);
 
+std::wstring ToGlobalRootPath(std::wstring_view kernel_device_name) {
+  return L"\\\\?\\GLOBALROOT" + KernelDeviceToNtPath(kernel_device_name);
+}
+
+int RunIdlePullMountHelper(const std::vector<std::wstring> &args) {
+  std::wstring mount_point;
+  std::wstring ready_name;
+  if (!GetHelperArgValue(args, L"mount-point", &mount_point) ||
+      !GetHelperArgValue(args, L"ready-event", &ready_name)) {
+    return 10;
+  }
+
+  constexpr DWORD kHelperTimeoutMs = 15000;
+  fstest::core::UniqueHandle ready(::OpenEventW(
+      EVENT_MODIFY_STATE, /*bInheritHandle=*/FALSE, ready_name.c_str()));
+  if (!ready.valid()) {
+    return 11;
+  }
+
+  RawDriverSession session;
+  std::string error;
+  if (!session.Start(mount_point, /*event_flags=*/0, /*gc_interval_ms=*/2000,
+                     kHelperTimeoutMs, &error)) {
+    std::fprintf(stderr, "[idle-pull-mount] start failed: %s\n", error.c_str());
+    return 12;
+  }
+
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  auto keepalive =
+      OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, 0);
+  if (!keepalive.ok()) {
+    return 13;
+  }
+  const FsctlOutcome activate =
+      SendFsctlBounded(keepalive.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, kHelperTimeoutMs);
+  if (!activate.ok()) {
+    return 14;
+  }
+
+  const std::wstring disk_win32 = ToGlobalRootPath(session.info().device_name);
+  fstest::core::UniqueHandle sync_pull(
+      ::CreateFileW(disk_win32.c_str(), /*dwDesiredAccess=*/0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    /*dwFlagsAndAttributes=*/0, nullptr));
+  if (!sync_pull.valid()) {
+    return 15;
+  }
+
+  EVENT_INFORMATION probe{};
+  probe.StructSize = sizeof(probe);
+  probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  DWORD bytes = 0;
+  if (!::DeviceIoControl(sync_pull.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                         sizeof(probe), nullptr, 0, &bytes, nullptr)) {
+    return 16;
+  }
+
+  ::SetEvent(ready.get());
+
+  // Block indefinitely on a synchronous handle with PullEventTimeoutMs = 0
+  // until the parent terminates this process; keepalive closure handles
+  // unmount.
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 0;
+  std::vector<uint8_t> out(EVENT_CONTEXT_MAX_SIZE, 0);
+  while (::DeviceIoControl(sync_pull.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                           &pull_in, sizeof(pull_in), out.data(),
+                           static_cast<DWORD>(out.size()), &bytes, nullptr)) {
+  }
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterIdlePullMount(L"idle-pull-mount",
+                                                      &RunIdlePullMountHelper);
+
 struct GatedOpResult {
   std::atomic<bool> parked{false};
   std::atomic<bool> alloc_failed{false};
@@ -2117,6 +2194,269 @@ TEST(TeardownAndMountSuite, NotifyPathEventsAndRawKeepaliveUnmount) {
     if (absent_after_fallback) {
       slot_guard.Disarm();
     }
+  }
+}
+
+void RunPullTimerUnmountRaceRound(const MountSlot &slot, int round,
+                                  DWORD timeout_ms, bool *slot_clean) {
+  std::string error;
+  RawDriverSession session;
+  *slot_clean = false;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+
+  constexpr DWORD kFiniteTimeoutsMs[] = {10, 25, 40, 80};
+  constexpr int kFiniteCount = 4;
+  auto state = std::make_shared<RawPullStormState>(kFiniteCount + 2);
+  std::vector<ScopedWorker> workers;
+  BarrierAbortGuard abort_guard{
+      std::shared_ptr<SyncBarrier>(state, &state->barrier)};
+  workers.reserve(kFiniteCount + 1);
+
+  for (int i = 0; i < kFiniteCount; ++i) {
+    const DWORD pull_ms = kFiniteTimeoutsMs[i];
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([state, disk_nt, pull_ms, timeout_ms, i] {
+      auto h = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+      if (!state->barrier.ArriveAndWait()) {
+        return;
+      }
+      if (!h.ok()) {
+        state->AddError("finite puller " + std::to_string(i) + " open failed");
+        return;
+      }
+      EVENT_INFORMATION in{};
+      in.StructSize = sizeof(in);
+      in.PullEventTimeoutMs = pull_ms;
+      std::vector<uint8_t> out(EVENT_CONTEXT_MAX_SIZE, 0);
+      const FsctlOutcome res = SendFsctlBounded(
+          h.value->get(), FSCTL_EVENT_PROCESS_N_PULL, &in, sizeof(in),
+          out.data(), static_cast<ULONG>(out.size()), timeout_ms);
+      if (res.timed_out || (res.status != STATUS_SUCCESS &&
+                            res.status != STATUS_NO_SUCH_DEVICE)) {
+        state->AddError("finite puller " + std::to_string(i) +
+                        " unexpected status " +
+                        fstest::core::FormatNtStatus(res.status));
+      }
+      state->exited_pullers.fetch_add(1, std::memory_order_release);
+    }));
+  }
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, disk_nt, timeout_ms] {
+    RunRawPullerWorker(state, disk_nt, timeout_ms, kFiniteCount);
+  }));
+
+  ASSERT_TRUE(state->barrier.ArriveAndWait());
+  WaitBoundedMs(static_cast<DWORD>((round % 5) * 10));
+  ASSERT_TRUE(session.Release(timeout_ms));
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    EXPECT_TRUE(workers[i].Join(timeout_ms))
+        << "worker " << i << " stalled during timer/unmount race";
+  }
+  EXPECT_EQ(state->exited_pullers.load(std::memory_order_acquire),
+            kFiniteCount + 1);
+  const std::vector<std::string> round_errors = state->TakeErrors();
+  std::string combined;
+  for (const auto &e : round_errors) {
+    if (!combined.empty()) {
+      combined += "\n  ";
+    }
+    combined += e;
+  }
+  EXPECT_TRUE(round_errors.empty()) << "Timer race failures:\n  " << combined;
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  *slot_clean = true;
+}
+
+TEST(TeardownAndMountSuite, IdlePullTerminateProcessExitsAndUnmounts) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  const std::wstring ready_name = MakeUniqueKernelObjectName(L"idle_pull_rdy");
+  fstest::core::UniqueHandle ready(
+      ::CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
+                     ready_name.c_str()));
+  ASSERT_TRUE(ready.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ChildHelperProcess child;
+  ASSERT_TRUE(child.Launch(
+      L"idle-pull-mount",
+      {L"--mount-point=" + slot.mount_point(), L"--ready-event=" + ready_name},
+      &error))
+      << error;
+  const HANDLE wait_handles[2] = {ready.get(), child.process_handle()};
+  const DWORD wait_rc =
+      ::WaitForMultipleObjects(2, wait_handles, /*bWaitAll=*/FALSE, timeout_ms);
+  ASSERT_EQ(wait_rc, WAIT_OBJECT_0)
+      << "idle-pull-mount helper did not become ready (rc=" << wait_rc << ")";
+  ASSERT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
+      << error;
+
+  // Give the helper thread a brief window to park in the synchronous pull IRP.
+  WaitBoundedMs(100);
+
+  constexpr DWORD kMaxKillAndUnmountMs = 2000;
+  const ULONGLONG start_ms = ::GetTickCount64();
+  const bool exited = child.Terminate(/*exit_code=*/1u, kMaxKillAndUnmountMs);
+  const ULONGLONG after_exit_ms = ::GetTickCount64() - start_ms;
+  const DWORD remaining_ms =
+      after_exit_ms < kMaxKillAndUnmountMs
+          ? static_cast<DWORD>(kMaxKillAndUnmountMs - after_exit_ms)
+          : 1u;
+  const bool unmounted =
+      exited && WaitUntilMountAbsent(slot.mount_point(), remaining_ms);
+  const ULONGLONG total_ms = ::GetTickCount64() - start_ms;
+
+  EXPECT_TRUE(exited) << "TerminateProcess did not exit within 2 s";
+  EXPECT_TRUE(unmounted) << "Idle volume did not unmount within 2 s without "
+                            "FSCTL_EVENT_RELEASE (elapsed="
+                         << total_ms << " ms)";
+  EXPECT_LT(total_ms, kMaxKillAndUnmountMs);
+  if (unmounted) {
+    slot_guard.Disarm();
+  } else {
+    auto global = OpenGlobalControlDevice(0);
+    if (global.ok()) {
+      static_cast<void>(ReleaseMountByNameRaw(global.value->get(),
+                                              slot.mount_point(), timeout_ms));
+    }
+    if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+      slot_guard.Disarm();
+    }
+  }
+}
+
+TEST(TeardownAndMountSuite, PullFiniteTimeoutContractsNear100Ms) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_win32 = ToGlobalRootPath(session.info().device_name);
+  fstest::core::UniqueHandle long_handle(
+      ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  fstest::core::UniqueHandle short_handle(
+      ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(long_handle.valid());
+  ASSERT_TRUE(short_handle.valid());
+
+  // Park a 4000 ms puller first so the subsequent 100 ms puller must re-arm the
+  // earliest-deadline timer rather than waiting for 4000 ms.
+  AsyncRequestGuard long_guard;
+  long_guard.handle = long_handle.get();
+  long_guard.req = std::make_unique<AsyncRequest>(EVENT_CONTEXT_MAX_SIZE);
+  ASSERT_TRUE(long_guard.req->valid());
+  EVENT_INFORMATION long_in{};
+  long_in.StructSize = sizeof(long_in);
+  long_in.PullEventTimeoutMs = 4000;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    long_guard.req->Reset();
+    if (!::DeviceIoControl(long_handle.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                           &long_in, sizeof(long_in), long_guard.req->bytes(),
+                           EVENT_CONTEXT_MAX_SIZE, nullptr,
+                           &long_guard.req->ov)) {
+      ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+      long_guard.req->pending = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(long_guard.req->pending);
+  const ULONGLONG long_park_ms = ::GetTickCount64();
+
+  EVENT_INFORMATION short_in{};
+  short_in.StructSize = sizeof(short_in);
+  short_in.PullEventTimeoutMs = 100;
+  AsyncRequestGuard short_guard;
+  short_guard.handle = short_handle.get();
+  short_guard.req = std::make_unique<AsyncRequest>(EVENT_CONTEXT_MAX_SIZE);
+  ASSERT_TRUE(short_guard.req->valid());
+  bool saw_empty_timeout = false;
+  ULONGLONG elapsed_ms = 0;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    short_guard.req->Reset();
+    const ULONGLONG t0 = ::GetTickCount64();
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    const BOOL ok = ::DeviceIoControl(
+        short_handle.get(), FSCTL_EVENT_PROCESS_N_PULL, &short_in,
+        sizeof(short_in), short_guard.req->bytes(), EVENT_CONTEXT_MAX_SIZE,
+        nullptr, &short_guard.req->ov);
+    if (!ok) {
+      ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+      short_guard.req->pending = true;
+      ASSERT_TRUE(WaitOverlappedError(short_handle.get(), short_guard.req.get(),
+                                      3000, &err, &bytes));
+    } else {
+      ASSERT_TRUE(::GetOverlappedResult(short_handle.get(),
+                                        &short_guard.req->ov, &bytes,
+                                        /*bWait=*/TRUE));
+    }
+    elapsed_ms = ::GetTickCount64() - t0;
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    if (bytes == 0) {
+      saw_empty_timeout = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_empty_timeout);
+  EXPECT_GE(elapsed_ms, 50u);
+  EXPECT_LT(elapsed_ms, 1500u) << "100 ms pull took " << elapsed_ms
+                               << " ms (expected near 100 ms, not 4000 ms)";
+
+  // Verify the 4000 ms puller was not prematurely expired alongside the 100 ms
+  // puller (an incidental event with payload bytes is still allowed).
+  if (::GetTickCount64() - long_park_ms < 3000u && long_guard.req != nullptr) {
+    const DWORD long_wait = ::WaitForSingleObject(long_guard.req->event.get(),
+                                                  /*dwMilliseconds=*/0);
+    if (long_wait == WAIT_OBJECT_0) {
+      DWORD long_bytes = 0;
+      const BOOL long_ok = ::GetOverlappedResult(
+          long_guard.handle, &long_guard.req->ov, &long_bytes, /*bWait=*/FALSE);
+      const DWORD long_err = long_ok ? ERROR_SUCCESS : ::GetLastError();
+      EXPECT_TRUE(long_ok && long_bytes >= sizeof(EVENT_CONTEXT))
+          << "4000 ms puller completed early without event payload (ok="
+          << long_ok << ", bytes=" << long_bytes << ", err=" << long_err << ")";
+    } else {
+      EXPECT_EQ(long_wait, WAIT_TIMEOUT);
+    }
+  }
+
+  long_guard.CancelAndDrain();
+  ASSERT_TRUE(session.Release(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(TeardownAndMountSuite, MountUnmountRacesArmedPullExpiryTimer) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot, /*armed=*/false);
+
+  const int rounds = std::min(GetTestConfig().iterations, 12);
+  for (int round = 0; round < rounds; ++round) {
+    SCOPED_TRACE("timer_race_round=" + std::to_string(round));
+    bool slot_clean = false;
+    slot_guard.Arm();
+    RunPullTimerUnmountRaceRound(slot, round, timeout_ms, &slot_clean);
+    ASSERT_TRUE(slot_clean);
+    slot_guard.Disarm();
   }
 }
 

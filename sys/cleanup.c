@@ -68,6 +68,37 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
                             IoGetRequestorProcess(RequestContext->Irp), NULL);
 }
 
+static VOID DokanCleanupDiskFileObject(__in PREQUEST_CONTEXT RequestContext,
+                                       __in PFILE_OBJECT FileObject) {
+  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
+                    IRP_MJ_CLEANUP);
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&RequestContext->Dcb->KeepAliveLock, &oldIrql);
+  InterlockedOr((LONG volatile *)&FileObject->Flags, FO_CLEANUP_COMPLETE);
+  BOOLEAN isKeepalive =
+      (RequestContext->Dcb->KeepAliveFileObject == FileObject);
+  if (isKeepalive) {
+    WritePointerRelease(
+        (PVOID volatile *)&RequestContext->Dcb->KeepAliveFileObject,
+        DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED);
+  }
+  KeReleaseSpinLock(&RequestContext->Dcb->KeepAliveLock, oldIrql);
+  DokanCancelPullIrpsForFileObject(RequestContext->Dcb, FileObject);
+  if (!isKeepalive) {
+    return;
+  }
+  PDokanVCB vcb = (PDokanVCB)ReadPointerAcquire(
+      (PVOID const volatile *)&RequestContext->Dcb->Vcb);
+  if (vcb != NULL && !IsUnmountPendingVcb(vcb)) {
+    DokanLogInfo(&logger, L"Unmounting due to keepalive close.");
+    DokanUnmount(RequestContext, RequestContext->Dcb);
+  } else {
+    DokanLogInfo(&logger,
+                 L"Ignoring keepalive close because unmount is already in"
+                 L" progress.");
+  }
+}
+
 NTSTATUS
 DokanDispatchCleanup(__in PREQUEST_CONTEXT RequestContext)
 
@@ -93,37 +124,13 @@ Return Value:
   PDokanFCB fcb = NULL;
   PEVENT_CONTEXT eventContext;
   ULONG eventLength;
-  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
-                    IRP_MJ_CLEANUP);
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
   if (fileObject != NULL && RequestContext->Dcb != NULL &&
       fileObject->FsContext2 == NULL) {
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&RequestContext->Dcb->KeepAliveLock, &oldIrql);
-    InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
-    BOOLEAN isKeepalive =
-        (RequestContext->Dcb->KeepAliveFileObject == fileObject);
-    if (isKeepalive) {
-      WritePointerRelease(
-          (PVOID volatile *)&RequestContext->Dcb->KeepAliveFileObject,
-          DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED);
-    }
-    KeReleaseSpinLock(&RequestContext->Dcb->KeepAliveLock, oldIrql);
-    if (isKeepalive) {
-      PDokanVCB vcb = (PDokanVCB)ReadPointerAcquire(
-          (PVOID const volatile *)&RequestContext->Dcb->Vcb);
-      if (vcb != NULL && !IsUnmountPendingVcb(vcb)) {
-        DokanLogInfo(&logger, L"Unmounting due to keepalive close.");
-        DokanUnmount(RequestContext, RequestContext->Dcb);
-      } else {
-        DokanLogInfo(&logger,
-                     L"Ignoring keepalive close because unmount is already in"
-                     L" progress.");
-      }
-    }
+    DokanCleanupDiskFileObject(RequestContext, fileObject);
     return STATUS_SUCCESS;
   }
 

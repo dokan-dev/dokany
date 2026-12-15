@@ -36,39 +36,16 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
     return INVALID_HANDLE_VALUE;
   }
 
-  OVERLAPPED ov;
-  ZeroMemory(&ov, sizeof(ov));
-  ov.hEvent = CreateEventW(NULL, /*bManualReset=*/TRUE,
-                           /*bInitialState=*/FALSE, NULL);
-  if (ov.hEvent == NULL) {
-    return INVALID_HANDLE_VALUE;
-  }
-
   EVENT_INFORMATION tokenEvent;
   ZeroMemory(&tokenEvent, sizeof(tokenEvent));
   tokenEvent.StructSize = sizeof(EVENT_INFORMATION);
   tokenEvent.SerialNumber = IoEvent->EventContext->SerialNumber;
 
-  DWORD returnedLength = 0;
   HANDLE token = INVALID_HANDLE_VALUE;
-  DWORD lastError = ERROR_SUCCESS;
-
-  BOOL ioctlOk = DeviceIoControl(device, FSCTL_GET_ACCESS_TOKEN, &tokenEvent,
-                                 sizeof(tokenEvent), &tokenEvent,
-                                 sizeof(tokenEvent), &returnedLength, &ov);
-  if (!ioctlOk) {
-    lastError = GetLastError();
-    if (lastError == ERROR_IO_PENDING) {
-      if (GetOverlappedResult(device, &ov, &returnedLength, /*bWait=*/TRUE)) {
-        ioctlOk = TRUE;
-        lastError = ERROR_SUCCESS;
-      } else {
-        lastError = GetLastError();
-      }
-    }
-  }
-
-  if (ioctlOk) {
+  DWORD lastError = SendOverlappedDeviceIoControl(
+      device, FSCTL_GET_ACCESS_TOKEN, &tokenEvent, sizeof(tokenEvent),
+      &tokenEvent, sizeof(tokenEvent), /*IoBatch=*/NULL, NULL);
+  if (lastError == ERROR_SUCCESS) {
     ULONG64 rawHandle = tokenEvent.Operation.AccessToken.Handle;
     BOOL handleInRange = rawHandle != 0 && rawHandle != ~(ULONG64)0;
 #ifndef _WIN64
@@ -86,7 +63,6 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
     }
   }
 
-  CloseHandle(ov.hEvent);
   if (token == INVALID_HANDLE_VALUE) {
     SetLastError(lastError);
   }

@@ -46,6 +46,8 @@ int InitializePool();
 VOID CleanupPool();
 
 PDOKAN_IO_BATCH PopIoBatchBuffer();
+DWORD EnsureIoBatchOverlappedEvent(_Inout_ PDOKAN_IO_BATCH IoBatch,
+                                   _Out_ PHANDLE Event);
 VOID PushIoBatchBuffer(PDOKAN_IO_BATCH IoBatch);
 VOID FreeIoBatchBuffer(PDOKAN_IO_BATCH IoBatch);
 

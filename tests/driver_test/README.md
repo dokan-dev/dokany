@@ -53,7 +53,9 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
   is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
-  watcher-close race (capped at `100`), and file count for
+  watcher-close race (capped at `100`),
+  `TeardownAndMountSuite.MountUnmountRacesArmedPullExpiryTimer` (capped at
+  `12`), and file count for
   `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
 - `--churn-rounds=<N>`: rounds per mount-churn worker and `NotificationSuite`
@@ -109,7 +111,6 @@ Drop a new `src/suites/<name>_test.cpp` file and append it to
 modes self-register via `ScopedHelperRegistration`. Planned follow-up areas
 that fit directly onto the existing harness seams include:
 
-- Pull-queue teardown and alertable worker cancellation (`RawDriverSession`).
 - Wire-ABI framing validation and Win32 (`-Platform Win32`) WoW64 helper checks
   (`RawDriverSession` + `ChildHelperProcess`).
 - Direct-MDL data-path reply validation (`RawDriverSession` custom

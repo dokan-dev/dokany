@@ -343,7 +343,8 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
         disk, FSCTL_EVENT_RELEASE, nullptr, 0, nullptr, 0, timeout_ms);
     AppendFsctlMismatch(&failures, "FSCTL_EVENT_RELEASE", release_out);
 
-    // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before KQUEUE wait.
+    // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before PullIrpCsq
+    // wait.
     const FsctlOutcome pull_out = SendFsctlBounded(
         disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
     AppendFsctlMismatch(&failures, "FSCTL_EVENT_PROCESS_N_PULL", pull_out);
@@ -5676,6 +5677,342 @@ TEST(IoctlSecurityAndBoundsSuite,
   }
   EXPECT_GT(st->ids_b[0], st->ids_a[0]);
   EXPECT_GT(st->ids_c[0], st->ids_b[0]);
+}
+
+using SharedHandle = std::shared_ptr<fstest::core::UniqueHandle>;
+
+void ReplyBatchRejectingCreate(HANDLE disk, const uint8_t *data, ULONG_PTR len,
+                               DWORD timeout_ms) {
+  std::vector<uint8_t> copy(data, data + len);
+  ForEachPulledEvent(copy, len, [&](const EVENT_CONTEXT *ev, ULONG) {
+    if (ev->MajorFunction == kIrpMjCreate) {
+      // Fail CREATE so the probe opens no handle and emits no trailing
+      // IRP_MJ_CLEANUP/IRP_MJ_CLOSE into subsequent subcases.
+      const EVENT_INFORMATION reply =
+          MakeSimpleReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
+                          ev->Context, /*create_info=*/0);
+      static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                         &reply, sizeof(reply), nullptr, 0,
+                                         timeout_ms));
+      return;
+    }
+    ReplyToIncidentalEvent(disk, ev, timeout_ms);
+  });
+}
+
+void DrainIncidentalRejectingCreate(HANDLE disk, DWORD timeout_ms) {
+  const EVENT_INFORMATION nb = MakeNonBlockingProbe();
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  for (int i = 0; i < 32; ++i) {
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb), buf.data(),
+        static_cast<ULONG>(buf.size()), timeout_ms);
+    if (!res.ok() || res.information == 0) {
+      break;
+    }
+    ReplyBatchRejectingCreate(disk, buf.data(), res.information, timeout_ms);
+  }
+}
+
+void CancelDrainAndReply(AsyncRequestGuard *guard, HANDLE disk,
+                         DWORD timeout_ms) {
+  const bool was_pending = guard->req != nullptr && guard->req->pending;
+  guard->CancelAndDrain();
+  if (!was_pending || guard->req == nullptr) {
+    return;
+  }
+  DWORD got = 0;
+  if (::GetOverlappedResult(guard->handle, &guard->req->ov, &got,
+                            /*bWait=*/FALSE) &&
+      got > 0) {
+    ReplyBatchRejectingCreate(disk, guard->req->bytes(), got, timeout_ms);
+  }
+}
+
+bool ParkInfiniteOverlappedPull(HANDLE handle, DWORD out_size,
+                                AsyncRequestGuard *guard, DWORD *err_out) {
+  guard->handle = handle;
+  guard->req = std::make_unique<AsyncRequest>(out_size);
+  if (!guard->req->valid()) {
+    *err_out = ERROR_OUTOFMEMORY;
+    return false;
+  }
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 0;
+  guard->req->Reset();
+  if (::DeviceIoControl(handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                        sizeof(pull_in), guard->req->bytes(), out_size, nullptr,
+                        &guard->req->ov)) {
+    *err_out = ERROR_SUCCESS;
+    return false;
+  }
+  const DWORD err = ::GetLastError();
+  *err_out = err;
+  if (err == ERROR_IO_PENDING) {
+    guard->req->pending = true;
+    return true;
+  }
+  return false;
+}
+
+bool ParkOrReplyOverlappedPull(HANDLE handle, DWORD out_size, HANDLE disk,
+                               DWORD timeout_ms, AsyncRequestGuard *guard,
+                               DWORD *err_out) {
+  if (ParkInfiniteOverlappedPull(handle, out_size, guard, err_out)) {
+    return true;
+  }
+  if (*err_out != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD got = 0;
+  if (::GetOverlappedResult(handle, &guard->req->ov, &got, /*bWait=*/TRUE) &&
+      got > 0) {
+    ReplyBatchRejectingCreate(disk, guard->req->bytes(), got, timeout_ms);
+  }
+  return false;
+}
+
+void StartProbeOpenWorker(const std::wstring &probe_nt,
+                          std::vector<SharedHandle> *opened_handles,
+                          ScopedWorker *worker, bool *started) {
+  SharedHandle slot = std::make_shared<fstest::core::UniqueHandle>();
+  opened_handles->push_back(slot);
+  *started = worker->Start([probe_nt, slot] {
+    auto r = OpenNtObject(probe_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (r.ok()) {
+      *slot = std::move(*r.value);
+    }
+  });
+}
+
+// Subcase A: Already-queued oversized CREATE returns STATUS_BUFFER_TOO_SMALL
+// directly on both non-blocking and blocking pulls without pending or returning
+// 0-byte STATUS_SUCCESS.
+void RunUndersizedQueuedPullSubcase(RawDriverSession *session,
+                                    const std::wstring &probe_nt,
+                                    ULONG tiny_size, DWORD timeout_ms,
+                                    std::vector<SharedHandle> *opened_handles) {
+  HANDLE disk = session->disk_handle();
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker probe_worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+  bool started = false;
+  StartProbeOpenWorker(probe_nt, opened_handles, &probe_worker, &started);
+  ASSERT_TRUE(started);
+
+  const EVENT_INFORMATION nb = MakeNonBlockingProbe();
+  std::vector<uint8_t> tiny_buf(tiny_size, 0);
+  bool saw_nb_too_small = false;
+  const ULONGLONG wait_deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < wait_deadline) {
+    const FsctlOutcome res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb),
+                         tiny_buf.data(), tiny_size, timeout_ms);
+    ASSERT_FALSE(res.timed_out);
+    if (res.status == STATUS_BUFFER_TOO_SMALL) {
+      EXPECT_EQ(res.information, 0u);
+      saw_nb_too_small = true;
+      break;
+    }
+    ASSERT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    if (res.information > 0) {
+      ReplyBatchRejectingCreate(disk, tiny_buf.data(), res.information,
+                                timeout_ms);
+    } else {
+      WaitBoundedMs(10);
+    }
+  }
+  ASSERT_TRUE(saw_nb_too_small);
+
+  EVENT_INFORMATION block_in{};
+  block_in.StructSize = sizeof(block_in);
+  block_in.PullEventTimeoutMs = 5000;
+  const ULONGLONG t0 = ::GetTickCount64();
+  const FsctlOutcome block_res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &block_in,
+                       sizeof(block_in), tiny_buf.data(), tiny_size, 2000);
+  EXPECT_FALSE(block_res.timed_out);
+  EXPECT_LT(::GetTickCount64() - t0, 1500u);
+  EXPECT_EQ(block_res.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(block_res.status);
+  EXPECT_EQ(block_res.information, 0u);
+
+  // A fitting pull must still receive the queued event and unblock the open.
+  std::vector<uint8_t> fit_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  const FsctlOutcome fit_res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, fit_buf.data(),
+      static_cast<ULONG>(fit_buf.size()), timeout_ms);
+  ASSERT_TRUE(fit_res.ok()) << fstest::core::FormatNtStatus(fit_res.status);
+  EXPECT_GT(fit_res.information, tiny_size);
+  ReplyBatchRejectingCreate(disk, fit_buf.data(), fit_res.information,
+                            timeout_ms);
+  ASSERT_TRUE(JoinWhilePumping(disk, &probe_worker, timeout_ms));
+  stop_guard.released = true;  // Keep session open for Subcase B.
+}
+
+enum class LifoSkipOutcome { kVerified, kRetry, kFailed };
+
+// Subcase B: Undersized IRP parked at LIFO head above a fitting parked IRP
+// receives ERROR_INSUFFICIENT_BUFFER while the fitting IRP claims the event.
+LifoSkipOutcome RunUndersizedLifoSkipAttempt(
+    RawDriverSession *session, HANDLE h_fit, HANDLE h_tiny,
+    const std::wstring &probe_nt, ULONG tiny_size, DWORD timeout_ms,
+    std::vector<SharedHandle> *opened_handles) {
+  HANDLE disk = session->disk_handle();
+  DrainIncidentalRejectingCreate(disk, timeout_ms);
+  AsyncRequestGuard fit_guard;
+  AsyncRequestGuard tiny_guard;
+  DWORD park_err = ERROR_SUCCESS;
+  if (!ParkOrReplyOverlappedPull(h_fit, EVENT_CONTEXT_MAX_SIZE, disk,
+                                 timeout_ms, &fit_guard, &park_err)) {
+    if (park_err == ERROR_SUCCESS) {
+      return LifoSkipOutcome::kRetry;
+    }
+    ADD_FAILURE() << "Failed to park fitting pull: "
+                  << fstest::core::FormatWin32Error(park_err);
+    return LifoSkipOutcome::kFailed;
+  }
+  if (!ParkOrReplyOverlappedPull(h_tiny, tiny_size, disk, timeout_ms,
+                                 &tiny_guard, &park_err)) {
+    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
+    if (park_err == ERROR_SUCCESS || park_err == ERROR_INSUFFICIENT_BUFFER) {
+      return LifoSkipOutcome::kRetry;
+    }
+    ADD_FAILURE() << "Failed to park tiny pull: "
+                  << fstest::core::FormatWin32Error(park_err);
+    return LifoSkipOutcome::kFailed;
+  }
+
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker probe_worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+  bool started = false;
+  StartProbeOpenWorker(probe_nt, opened_handles, &probe_worker, &started);
+  if (!started) {
+    ADD_FAILURE() << "Failed to start probe worker";
+    CancelDrainAndReply(&tiny_guard, disk, timeout_ms);
+    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
+    return LifoSkipOutcome::kFailed;
+  }
+
+  DWORD tiny_err = ERROR_SUCCESS;
+  DWORD tiny_bytes = 0;
+  const auto tiny_wait = WaitOverlappedError(h_tiny, tiny_guard.req.get(), 2000,
+                                             &tiny_err, &tiny_bytes);
+  if (!tiny_wait) {
+    ADD_FAILURE() << tiny_wait.message();
+    return LifoSkipOutcome::kFailed;
+  }
+  if (tiny_err == ERROR_SUCCESS) {
+    // A small incidental event (<= tiny_size, e.g. CLEANUP/CLOSE) arrived ahead
+    // of CREATE; reply to both guards (in case h_fit already claimed CREATE)
+    // before joining and retrying.
+    if (tiny_bytes > 0) {
+      ReplyBatchRejectingCreate(disk, tiny_guard.req->bytes(), tiny_bytes,
+                                timeout_ms);
+    }
+    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
+    if (!JoinWhilePumping(disk, &probe_worker, timeout_ms)) {
+      ADD_FAILURE() << "Probe worker did not exit during LIFO skip retry";
+      return LifoSkipOutcome::kFailed;
+    }
+    stop_guard.released = true;
+    return LifoSkipOutcome::kRetry;
+  }
+  EXPECT_EQ(tiny_err, static_cast<DWORD>(ERROR_INSUFFICIENT_BUFFER));
+  EXPECT_EQ(tiny_bytes, 0u);
+
+  DWORD fit_err = ERROR_SUCCESS;
+  DWORD fit_bytes = 0;
+  const auto fit_wait = WaitOverlappedError(h_fit, fit_guard.req.get(), 2000,
+                                            &fit_err, &fit_bytes);
+  if (!fit_wait) {
+    ADD_FAILURE() << fit_wait.message();
+    return LifoSkipOutcome::kFailed;
+  }
+  EXPECT_EQ(fit_err, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_GT(fit_bytes, tiny_size);
+  if (fit_bytes > 0) {
+    ReplyBatchRejectingCreate(disk, fit_guard.req->bytes(), fit_bytes,
+                              timeout_ms);
+  }
+  if (!JoinWhilePumping(disk, &probe_worker, timeout_ms)) {
+    ADD_FAILURE() << "Probe worker did not exit after fitting pull reply";
+    return LifoSkipOutcome::kFailed;
+  }
+  stop_guard.released = true;
+  return LifoSkipOutcome::kVerified;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     PullUndersizedBufferReturnsTooSmallWithoutStarving) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  // Declared before session so any handle opened if JoinWhilePumping answers an
+  // incidental CREATE closes only after session.Release() (avoiding synchronous
+  // IRP_MJ_CLEANUP blocking without a puller).
+  std::vector<SharedHandle> opened_handles;
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << fstest::core::FormatNtStatus(arm.status);
+
+  // sizeof(EVENT_CONTEXT) passes the minimum output check yet is strictly
+  // smaller than any IRP_MJ_CREATE carrying a filename suffix.
+  constexpr ULONG kTinySize = sizeof(EVENT_CONTEXT);
+  const std::wstring probe_nt = L"\\??\\" +
+                                std::wstring(1, slot.drive_letter()) +
+                                L":\\undersized_pull_probe_file.txt";
+
+  RunUndersizedQueuedPullSubcase(&session, probe_nt, kTinySize, timeout_ms,
+                                 &opened_handles);
+  if (HasFatalFailure()) {
+    return;
+  }
+
+  const std::wstring disk_win32 =
+      L"\\\\?\\GLOBALROOT" + KernelDeviceToNtPath(session.info().device_name);
+  fstest::core::UniqueHandle h_fit(
+      ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  fstest::core::UniqueHandle h_tiny(
+      ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h_fit.valid());
+  ASSERT_TRUE(h_tiny.valid());
+
+  bool verified_lifo_skip = false;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const LifoSkipOutcome outcome = RunUndersizedLifoSkipAttempt(
+        &session, h_fit.get(), h_tiny.get(), probe_nt, kTinySize, timeout_ms,
+        &opened_handles);
+    if (outcome == LifoSkipOutcome::kVerified) {
+      verified_lifo_skip = true;
+      break;
+    }
+    if (outcome == LifoSkipOutcome::kFailed) {
+      break;
+    }
+  }
+  EXPECT_TRUE(verified_lifo_skip);
+
+  h_tiny.reset();
+  h_fit.reset();
+  ASSERT_TRUE(session.Release(timeout_ms));
+  opened_handles.clear();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace

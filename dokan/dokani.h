@@ -178,6 +178,12 @@ typedef struct _DOKAN_IO_BATCH {
    */
   LONG EventContextBatchCount;
   /**
+   * Lazily allocated manual-reset event cached only for pooled batches
+   * (PoolAllocated == TRUE); closed by FreeIoBatchBuffer and NULL on
+   * non-pooled allocations.
+   */
+  HANDLE OverlappedEvent;
+  /**
    * The actual buffer used to pull events from kernel.
    * It may contain multiple EVENT_CONTEXT depending on what the kernel has to offer right now.
    * A high activity will generate multiple EVENT_CONTEXT to be batched in a single pull.
@@ -231,6 +237,13 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance);
 BOOL SendToDevice(LPCWSTR DeviceName, DWORD IoControlCode, PVOID InputBuffer,
                   ULONG InputLength, PVOID OutputBuffer, ULONG OutputLength,
                   PULONG ReturnedLength);
+
+DWORD SendOverlappedDeviceIoControl(
+    _In_ HANDLE Device, _In_ DWORD IoControlCode,
+    _In_reads_bytes_opt_(InputLength) PVOID InputBuffer, _In_ DWORD InputLength,
+    _Out_writes_bytes_opt_(OutputLength) PVOID OutputBuffer,
+    _In_ DWORD OutputLength, _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
+    _Out_opt_ PDWORD BytesReturned);
 
 VOID
 GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,

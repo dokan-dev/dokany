@@ -499,6 +499,59 @@ GetEventInfoSize(__in ULONG MajorFunction, __in PEVENT_INFORMATION EventInfo) {
                         EventInfo->BufferLength);
 }
 
+DWORD SendOverlappedDeviceIoControl(
+    _In_ HANDLE Device, _In_ DWORD IoControlCode,
+    _In_reads_bytes_opt_(InputLength) PVOID InputBuffer, _In_ DWORD InputLength,
+    _Out_writes_bytes_opt_(OutputLength) PVOID OutputBuffer,
+    _In_ DWORD OutputLength, _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
+    _Out_opt_ PDWORD BytesReturned) {
+  if (BytesReturned != NULL) {
+    *BytesReturned = 0;
+  }
+  HANDLE event = NULL;
+  if (IoBatch != NULL) {
+    DWORD eventError = EnsureIoBatchOverlappedEvent(IoBatch, &event);
+    if (eventError != ERROR_SUCCESS) {
+      return eventError;
+    }
+  }
+  BOOL ownsEvent = FALSE;
+  if (event == NULL) {
+    event = CreateEventW(NULL, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE,
+                         NULL);
+    if (event == NULL) {
+      return GetLastError();
+    }
+    ownsEvent = TRUE;
+  }
+
+  OVERLAPPED ov;
+  ZeroMemory(&ov, sizeof(ov));
+  ov.hEvent = event;
+
+  DWORD transferred = 0;
+  DWORD lastError = ERROR_SUCCESS;
+  BOOL ok = DeviceIoControl(Device, IoControlCode, InputBuffer, InputLength,
+                            OutputBuffer, OutputLength, NULL, &ov);
+  if (!ok) {
+    lastError = GetLastError();
+    if (lastError == ERROR_IO_PENDING) {
+      ok = GetOverlappedResult(Device, &ov, &transferred, /*bWait=*/TRUE);
+      lastError = ok ? ERROR_SUCCESS : GetLastError();
+    }
+  } else if (!GetOverlappedResult(Device, &ov, &transferred, /*bWait=*/TRUE)) {
+    lastError = GetLastError();
+  }
+
+  if (ownsEvent) {
+    CloseHandle(event);
+  }
+  if (lastError == ERROR_SUCCESS && BytesReturned != NULL) {
+    *BytesReturned = transferred;
+  }
+  return lastError;
+}
+
 DWORD SendAndPullEventInformation(PDOKAN_IO_EVENT IoEvent,
                                   PDOKAN_IO_BATCH IoBatch,
                                   BOOL ReleaseBatchBuffers) {
@@ -532,24 +585,18 @@ DWORD SendAndPullEventInformation(PDOKAN_IO_EVENT IoEvent,
     assert(IoBatch->MainPullThread);
   }
 
-  if (!DeviceIoControl(
-          IoBatch->DokanInstance->Device, // Handle to device
-          FSCTL_EVENT_PROCESS_N_PULL,     // IO Control code
-          inputBuffer,                    // Input Buffer to driver.
-          eventInfoSize,                  // Length of input buffer in bytes.
-          &IoBatch->EventContext[0],      // Output Buffer from driver.
-          BATCH_EVENT_CONTEXT_SIZE,       // Length of output buffer in bytes.
-          &IoBatch->NumberOfBytesTransferred, // Bytes placed in buffer.
-          NULL                                // asynchronous call
-          )) {
-    lastError = GetLastError();
+  lastError = SendOverlappedDeviceIoControl(
+      IoBatch->DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, inputBuffer,
+      eventInfoSize, &IoBatch->EventContext[0], BATCH_EVENT_CONTEXT_SIZE,
+      IoBatch, &IoBatch->NumberOfBytesTransferred);
+  if (lastError != ERROR_SUCCESS) {
     if (eventInfo) {
       FreeIoEventResult(eventInfo, eventResultSize, eventInfoPollAllocated);
     }
     if (!IoBatch->DokanInstance->FileSystemStopped) {
       DokanDbgPrintW(
           L"Dokan Error: Dokan device result ioctl failed for wait with "
-          L"code %d.\n",
+          L"code %lu.\n",
           lastError);
     }
     return lastError;
@@ -746,43 +793,20 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
 }
 
 static BOOL ArmEventDispatch(_In_ PDOKAN_INSTANCE DokanInstance) {
-  OVERLAPPED ov;
-  ZeroMemory(&ov, sizeof(ov));
-  ov.hEvent = CreateEventW(NULL, /*bManualReset=*/TRUE,
-                           /*bInitialState=*/FALSE, NULL);
-  if (ov.hEvent == NULL) {
-    return FALSE;
-  }
-
   EVENT_INFORMATION probe;
   ZeroMemory(&probe, sizeof(probe));
   probe.StructSize = sizeof(EVENT_INFORMATION);
   probe.SerialNumber = 0;
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
 
-  DWORD returnedLength = 0;
-  DWORD lastError = ERROR_SUCCESS;
-  BOOL ok =
-      DeviceIoControl(DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, &probe,
-                      sizeof(probe), NULL, 0, &returnedLength, &ov);
-  if (!ok) {
-    lastError = GetLastError();
-    if (lastError == ERROR_IO_PENDING) {
-      if (GetOverlappedResult(DokanInstance->Device, &ov, &returnedLength,
-                              /*bWait=*/TRUE)) {
-        ok = TRUE;
-        lastError = ERROR_SUCCESS;
-      } else {
-        lastError = GetLastError();
-      }
-    }
-  }
-
-  CloseHandle(ov.hEvent);
-  if (!ok) {
+  DWORD lastError = SendOverlappedDeviceIoControl(
+      DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe),
+      NULL, 0, /*IoBatch=*/NULL, NULL);
+  if (lastError != ERROR_SUCCESS) {
     SetLastError(lastError);
+    return FALSE;
   }
-  return ok;
+  return TRUE;
 }
 
 int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
