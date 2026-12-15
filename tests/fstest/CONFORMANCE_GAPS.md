@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`–`GAP-49`). The baseline JSON manifests are the
+root-cause clusters (`GAP-03`-`GAP-50`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -99,6 +99,7 @@ under `baselines/`.
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-48](#gap-48-creator-security-descriptor-assignment-errors-silently-dropped) | Creator Security Descriptor Assignment Errors Silently Dropped | `memfs`, `mirror` | Semantic Bug |
 | [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
+| [GAP-50](#gap-50-memfs-non-i30-index_allocation-status) | `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status | `memfs` | Semantic Bug |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -195,6 +196,7 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails`
   (`mirror_unc`)
+- `RenameMoveTest.FileRenameInfoReplaceMappedTargetNonPosixFails` (`mirror_unc`)
 - `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`mirror_unc`)
 - `RenameMoveTest.MoveDirectoryReplaceFailsAndAfterRemoveSucceeds`
   (`mirror_unc`)
@@ -317,7 +319,8 @@ an unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`,
 which cannot run while the cached `ImageSectionObject` keeps `OpenCount > 0`),
 so subsequent opens hit
 `DokanCheckShareAccess` (`sys/create.c:292-293`) and fail with
-`STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND`. In
+`STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND` (tracked in
+#1553). In
 `sys/create.c`, `DokanDispatchCreate` never calls
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite)` on
 write opens against an active `ImageSectionObject` (and skips
@@ -510,8 +513,8 @@ handles.
 **Covered Tests:**
 
 - `CreateOpenTest.NtCreateFileInitialAllocationSize` (`memfs`, `mirror`)
-- `DataIoTest.ReadWriteOnDirectoryHandleFailsInvalidFunction`
-  (`memfs`, `mirror`)
+- `DataIoTest.ReadOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
+- `DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
 
 ### GAP-11: Oplock Breaks, Batch Ordering, and Complete-If-Oplocked
 
@@ -568,7 +571,8 @@ when `ByteOffset < AllocationSize`, so a byte-range lock at offset `>= 4096` on
 a larger file skips the Read oplock break even while the FCB stays live (without
 requiring FCB GC) unless a host minifilter first updates `AllocationSize` via
 `FileStandardInformation` / `FileNetworkOpenInformation` / `FileAllInformation`
-(`sys/fileinfo.c:224-271`) -- deferred to the kernel metadata cache (#1390).
+(`sys/fileinfo.c:224-271`) -- deferred to the kernel metadata cache (#1390,
+tracked in #1554).
 
 Three additional paths share these defects: `DokanDispatchCreate`
 (`sys/create.c:978-980, 1187-1223`) handles only `FILE_OPEN_REQUIRING_OPLOCK`
@@ -715,7 +719,7 @@ delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
 `sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless a
 host minifilter first updates `FileSize` via `FileStandardInformation`
-(`sys/fileinfo.c:253-271`), `DokanCompleteSetInformation`
+(`sys/fileinfo.c:253-271`, tracked in #1555), `DokanCompleteSetInformation`
 (`sys/fileinfo.c:977-980, 988-991`) unconditionally emits
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
@@ -957,6 +961,8 @@ and `sys/create.c` has no `STATUS_REPARSE` dispatch path.
 - `InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint`
   (`memfs`, `mirror`)
 - `LinksReparseTest.BrokenSymlinkOpenFailsAndOpenReparsePointSucceeds`
+  (`memfs`, `mirror`)
+- `LinksReparseTest.ChainedSymlinkToJunctionIntermediateTraversal`
   (`memfs`, `mirror`)
 - `LinksReparseTest.ChainedSymlinksAndIntermediateComponentTraversal`
   (`memfs`, `mirror`)
@@ -1816,6 +1822,30 @@ Dokan, while the reverse fails with `STATUS_INVALID_OWNER`.
   (`memfs`, `mirror`)
 - `SecurityAclTest.SetSecurityOwnerSucceedsWhenCallerAcquiresRestorePrivilege`
   (`memfs`, `mirror`)
+
+### GAP-50: `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status
+
+- **Severity:** Semantic Bug
+- **Affected Targets:** `memfs`
+
+**NTFS Specification (Microsoft proof):**
+Per MS-FSA 2.1.5.1 (Server Requests an Open of a File) and Win32 File Streams
+(verified against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
+opening a directory using a `$INDEX_ALLOCATION` stream name other than the
+default unnamed stream (`::$INDEX_ALLOCATION`) or `:$I30:$INDEX_ALLOCATION`
+(for example, `dir:bogus:$INDEX_ALLOCATION`) fails with
+`STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`).
+
+**Observed Dokan Behavior:**
+`parse_stream_spec` in `samples/dokan_memfs/memfs_helper.cpp:220-227` accepts
+only an empty stream name or `$I30` for `$INDEX_ALLOCATION` and returns
+`STATUS_OBJECT_NAME_INVALID` (`ERROR_INVALID_NAME`) for any other stream name,
+whereas `mirror` forwards the open to backing NTFS and returns
+`STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`).
+
+**Covered Tests:**
+
+- `StreamsTest.DirectoryNamedIndexAllocationFailsInvalidParameter` (`memfs`)
 
 <!-- markdownlint-disable MD013 -->
 

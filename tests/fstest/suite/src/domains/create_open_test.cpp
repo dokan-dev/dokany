@@ -127,7 +127,7 @@ void VerifyOverwriteAndSupersedeOfMappedFileFail(const std::wstring &path,
   EXPECT_TRUE(CheckFileSize(path, 0));
 }
 
-} // namespace
+}  // namespace
 
 void ForceLink_CreateOpen() {}
 
@@ -757,6 +757,9 @@ TEST_F(CreateOpenTest, NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf) {
   if (sup_res) {
     sup_res.value->reset();
   }
+  auto rd = core::ReadAllBytes(h_reader.value->get());
+  ASSERT_WIN32_OK(rd);
+  EXPECT_EQ(*rd.value, "initial_payload");
 
   auto ovr_res = core::NtCreateFilePath(
       nt_path, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
@@ -765,6 +768,7 @@ TEST_F(CreateOpenTest, NtSupersedeRequiresDeleteSharingUnlikeOverwriteIf) {
   EXPECT_EQ(ovr_res.information, nt::kFileOverwritten);
   ovr_res.value->reset();
   h_reader.value->reset();
+  EXPECT_TRUE(CheckFileSize(path, 0));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 -- FILE_OVERWRITE_IF and FILE_SUPERSEDE of an
@@ -833,9 +837,9 @@ TEST_F(CreateOpenTest, NtSupersedeAndOverwriteIfMergeAttributes) {
   ovr_merge.value->reset();
 
   EXPECT_TRUE(CheckFileSize(path, 0));
-  EXPECT_TRUE(CheckPolicyAttributes(path, DWORD{FILE_ATTRIBUTE_ARCHIVE |
-                                                FILE_ATTRIBUTE_TEMPORARY |
-                                                FILE_ATTRIBUTE_OFFLINE}));
+  EXPECT_TRUE(CheckPolicyAttributes(
+      path, DWORD{FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY |
+                  FILE_ATTRIBUTE_OFFLINE}));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2 -- when DELETE is denied in the DACL and the parent
@@ -872,6 +876,7 @@ TEST_F(CreateOpenTest, NtSupersedeVsOverwriteDaclAccess) {
   if (sup_denied) {
     sup_denied.value->reset();
   }
+  EXPECT_TRUE(helpers::CheckFileContents(target, "acl_payload"));
 
   auto ovr_allowed = core::NtCreateFilePath(
       nt_target, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
@@ -879,6 +884,7 @@ TEST_F(CreateOpenTest, NtSupersedeVsOverwriteDaclAccess) {
   ASSERT_NT_STATUS(ovr_allowed.status, STATUS_SUCCESS);
   EXPECT_EQ(ovr_allowed.information, nt::kFileOverwritten);
   ovr_allowed.value->reset();
+  EXPECT_TRUE(CheckFileSize(target, 0));
 
   auto reset_target =
       core::SetFileSddl(target, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)");
@@ -933,6 +939,7 @@ TEST_F(CreateOpenTest, NtSupersedeAndOverwriteRejectHiddenOrSystemMismatch) {
                                          nt::kFileOverwriteIf, kSyncFile);
     ASSERT_NT_STATUS(ovr_ok.status, STATUS_SUCCESS);
     EXPECT_EQ(ovr_ok.information, nt::kFileOverwritten);
+    EXPECT_TRUE(CheckFileSize(path, 0));
     ASSERT_WIN32_OK(core::WriteAllBytes(ovr_ok.value->get(), "reseed", 6));
     ovr_ok.value->reset();
 
@@ -944,10 +951,8 @@ TEST_F(CreateOpenTest, NtSupersedeAndOverwriteRejectHiddenOrSystemMismatch) {
     sup_ok.value->reset();
 
     EXPECT_TRUE(CheckFileSize(path, 0));
-
-    auto attrs = core::QueryWin32Attributes(path);
-    ASSERT_WIN32_OK(attrs);
-    EXPECT_NE(*attrs.value & protected_attr, 0UL);
+    EXPECT_TRUE(CheckPolicyAttributes(
+        path, DWORD{FILE_ATTRIBUTE_ARCHIVE | protected_attr}));
   }
 }
 
@@ -1543,4 +1548,4 @@ TEST_F(CreateOpenTest, OverwriteWithReadOnlyAccessChecksWriteShare) {
   EXPECT_TRUE(helpers::CheckFileContents(path, "intact_payload"));
 }
 
-} // namespace fstest
+}  // namespace fstest

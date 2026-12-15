@@ -90,13 +90,16 @@ StreamRenameResult RenameStreamByPath(std::wstring_view source_path,
                          : static_cast<DWORD>(ERROR_GEN_FAILURE);
     return res;
   }
-  RenameStreamViaFileRenameInfo(h.value->get(), new_stream_name,
-                                replace_if_exists, &res.rename_error);
+  const bool ok = RenameStreamViaFileRenameInfo(
+      h.value->get(), new_stream_name, replace_if_exists, &res.rename_error);
+  if (!ok && res.rename_error == ERROR_SUCCESS) {
+    res.rename_error = ERROR_GEN_FAILURE;
+  }
   return res;
 }
 
 class ScopedBackupContext {
-public:
+ public:
   ScopedBackupContext(HANDLE h, bool is_write) noexcept
       : handle_(h), is_write_(is_write) {}
   ~ScopedBackupContext() { Abort(); }
@@ -121,13 +124,13 @@ public:
     }
   }
 
-private:
+ private:
   HANDLE handle_ = nullptr;
   bool is_write_ = false;
   LPVOID ctx_ = nullptr;
 };
 
-} // namespace
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Domain 8: Streams -- Operations, Locking, Sparse ADS, Backup & Security
@@ -998,16 +1001,17 @@ TEST_F(StreamsTest, StreamCaseOnlyRenameAndSelfRename) {
   ASSERT_WIN32_OK(core::WriteFileContents(lower, "preserve-bytes"));
 
   // On NTFS, a direct case-only stream rename (:mixed -> :MiXeD) succeeds as a
-  // same-stream no-op (preserving bytes and original :mixed:$DATA casing),
-  // whereas a two-step rename (:mixed -> :tmp -> :MiXeD) updates stream casing.
-  {
-    const auto renamed =
-        RenameStreamByPath(lower, L":MiXeD", /*replace_if_exists=*/false);
-    ASSERT_TRUE(renamed.ok()) << renamed.Describe();
+  // same-stream no-op (preserving bytes and original :mixed:$DATA casing) for
+  // both replace_if_exists=false and replace_if_exists=true, whereas a
+  // two-step rename (:mixed -> :tmp -> :MiXeD) updates stream casing.
+  for (bool replace : {false, true}) {
+    const auto renamed = RenameStreamByPath(lower, L":MiXeD", replace);
+    ASSERT_TRUE(renamed.ok()) << "Case-only rename failed (replace=" << replace
+                              << "): " << renamed.Describe();
+    EXPECT_TRUE(streams_internal::CheckStreamNames(
+        base, {L"::$DATA", L":mixed:$DATA"}));
+    EXPECT_TRUE(helpers::CheckFileContents(mixed, "preserve-bytes"));
   }
-  EXPECT_TRUE(
-      streams_internal::CheckStreamNames(base, {L"::$DATA", L":mixed:$DATA"}));
-  EXPECT_TRUE(helpers::CheckFileContents(mixed, "preserve-bytes"));
 
   // Two-step rename (:mixed -> :tmp_case -> :MiXeD) updates exact stream case.
   {
@@ -1709,8 +1713,9 @@ TEST_F(StreamsTest, BackupReadAndBackupWritePreservesStreams) {
   ASSERT_WIN32_OK(core::WriteFileContents(src, primary_payload));
   ASSERT_WIN32_OK(core::WriteFileContents(src + L":meta", meta_payload));
   ASSERT_WIN32_OK(core::WriteFileContents(src + L":extra", extra_payload));
+  ASSERT_WIN32_OK(core::WriteFileContents(src + L":empty", ""));
 
-  // Read primary + all named ADS into memory via BackupRead.
+  // Read primary + all named ADS (including zero-length :empty) via BackupRead.
   std::vector<uint8_t> backup_bytes;
   {
     auto h_src =
@@ -1759,10 +1764,69 @@ TEST_F(StreamsTest, BackupReadAndBackupWritePreservesStreams) {
 
   // Verify destination stream multiset and exact payloads match verbatim.
   EXPECT_TRUE(streams_internal::CheckStreamNames(
-      dst, {L"::$DATA", L":meta:$DATA", L":extra:$DATA"}));
+      dst, {L"::$DATA", L":meta:$DATA", L":extra:$DATA", L":empty:$DATA"}));
   EXPECT_TRUE(helpers::CheckFileContents(dst, primary_payload));
   EXPECT_TRUE(helpers::CheckFileContents(dst + L":meta", meta_payload));
   EXPECT_TRUE(helpers::CheckFileContents(dst + L":extra", extra_payload));
+  EXPECT_TRUE(helpers::CheckFileContents(dst + L":empty", ""));
+
+  // Directory ADS round-trip via BackupRead / BackupWrite.
+  const std::wstring dir_src = TestPath(L"backup_dir_src");
+  const std::wstring dir_dst = TestPath(L"backup_dir_dst");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_src.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(dir_src + L":dmeta", "dir-backup"));
+  ASSERT_WIN32_OK(core::WriteFileContents(dir_src + L":dempty", ""));
+
+  std::vector<uint8_t> dir_backup_bytes;
+  {
+    auto h_dir_src =
+        core::CreateWin32File(dir_src, GENERIC_READ, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir_src);
+    ScopedBackupContext read_ctx(h_dir_src.value->get(), /*is_write=*/false);
+
+    std::vector<uint8_t> chunk(8192, 0);
+    for (;;) {
+      DWORD bytes_read = 0;
+      ASSERT_WIN32_TRUE(::BackupRead(
+          h_dir_src.value->get(), reinterpret_cast<LPBYTE>(chunk.data()),
+          static_cast<DWORD>(chunk.size()), &bytes_read, /*bAbort=*/FALSE,
+          /*bProcessSecurity=*/FALSE, read_ctx.put()));
+      if (bytes_read == 0) {
+        break;
+      }
+      dir_backup_bytes.insert(dir_backup_bytes.end(), chunk.begin(),
+                              chunk.begin() + bytes_read);
+    }
+  }
+  ASSERT_FALSE(dir_backup_bytes.empty());
+
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir_dst.c_str(), nullptr));
+  {
+    auto h_dir_dst =
+        core::CreateWin32File(dir_dst, GENERIC_WRITE, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir_dst);
+    ScopedBackupContext write_ctx(h_dir_dst.value->get(), /*is_write=*/true);
+
+    size_t offset = 0;
+    while (offset < dir_backup_bytes.size()) {
+      const DWORD to_write = static_cast<DWORD>(
+          std::min<size_t>(dir_backup_bytes.size() - offset, 8192));
+      DWORD bytes_written = 0;
+      ASSERT_WIN32_TRUE(::BackupWrite(
+          h_dir_dst.value->get(),
+          reinterpret_cast<LPBYTE>(dir_backup_bytes.data() + offset), to_write,
+          &bytes_written, /*bAbort=*/FALSE, /*bProcessSecurity=*/FALSE,
+          write_ctx.put()));
+      ASSERT_GT(bytes_written, DWORD{0});
+      offset += bytes_written;
+    }
+  }
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      dir_dst, {L":dmeta:$DATA", L":dempty:$DATA"}));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_dst + L":dmeta", "dir-backup"));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_dst + L":dempty", ""));
 }
 
 // Spec: [MS-FSA] 2.1.5.14 / 2.1.5.17 -- base files and alternate data
@@ -1830,9 +1894,29 @@ TEST_F(StreamsTest, SecurityDescriptorSharedBetweenBaseFileAndAlternateStream) {
   EXPECT_EQ(*stream_sddl2.value, *base_sddl2.value);
   EXPECT_NE(*stream_sddl2.value, *stream_sddl1.value);
 
+  // OWNER and GROUP security information also match across base file and ADS.
+  const SECURITY_INFORMATION owner_group =
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+  auto base_og = core::GetFileSddl(base_path, owner_group);
+  auto stream_og = core::GetFileSddl(stream_path, owner_group);
+  ASSERT_WIN32_OK(base_og);
+  ASSERT_WIN32_OK(stream_og);
+  EXPECT_EQ(*stream_og.value, *base_og.value);
+
+  // Applying a read-only DACL (retaining WRITE_DAC for restore) to the base
+  // file denies write opens on the alternate stream as well.
+  const std::wstring sddl_ro = L"D:P(A;;FRWD;;;" + *user_sid.value + L")";
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(base_path, DACL_SECURITY_INFORMATION, sddl_ro));
+  auto denied_ads =
+      core::CreateWin32File(stream_path, FILE_WRITE_DATA, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  EXPECT_FALSE(denied_ads);
+  EXPECT_WIN32_ERROR_CODE(denied_ads.error, ERROR_ACCESS_DENIED);
+
   dacl_guard.RestoreNow();
 }
 
 void ForceLink_StreamsOps() {}
 
-} // namespace fstest
+}  // namespace fstest

@@ -38,8 +38,9 @@ NTSTATUS CallNtDeleteFile(const std::wstring &nt_path) {
   return ntdll.NtDeleteFile(&oa);
 }
 
-core::Win32Result<core::UniqueHandle>
-OpenForDelete(std::wstring_view path, DWORD access = DELETE, DWORD flags = 0) {
+core::Win32Result<core::UniqueHandle> OpenForDelete(std::wstring_view path,
+                                                    DWORD access = DELETE,
+                                                    DWORD flags = 0) {
   return core::CreateWin32File(path, access, core::kShareAll, OPEN_EXISTING,
                                flags);
 }
@@ -84,9 +85,8 @@ NTSTATUS TryNtOpenExisting(std::wstring_view nt_path,
   return ::testing::AssertionSuccess();
 }
 
-::testing::AssertionResult
-CheckDeletePendingRejectsOpens(std::wstring_view path,
-                               std::wstring_view nt_path) {
+::testing::AssertionResult CheckDeletePendingRejectsOpens(
+    std::wstring_view path, std::wstring_view nt_path) {
   const NTSTATUS nt_st = TryNtOpenExisting(nt_path);
   if (nt_st != STATUS_DELETE_PENDING) {
     return ::testing::AssertionFailure()
@@ -111,11 +111,10 @@ CheckDeletePendingRejectsOpens(std::wstring_view path,
   return ::testing::AssertionSuccess();
 }
 
-::testing::AssertionResult
-CheckPosixUnlinkedReuse(HANDLE orig_handle, uint64_t orig_index,
-                        std::wstring_view dir, std::wstring_view file,
-                        std::string_view orig_payload,
-                        std::string_view new_payload) {
+::testing::AssertionResult CheckPosixUnlinkedReuse(
+    HANDLE orig_handle, uint64_t orig_index, std::wstring_view dir,
+    std::wstring_view file, std::string_view orig_payload,
+    std::string_view new_payload) {
   auto missing = core::CreateWin32File(file, GENERIC_READ, core::kShareAll,
                                        OPEN_EXISTING, 0);
   if (missing || missing.error != static_cast<DWORD>(ERROR_FILE_NOT_FOUND)) {
@@ -227,13 +226,19 @@ struct ConcurrentCloseShared {
 struct ConcurrentCloseWorker {
   std::shared_ptr<ConcurrentCloseShared> shared;
   HANDLE handle = INVALID_HANDLE_VALUE;
+  DWORD wait_result = WAIT_OBJECT_0;
+  DWORD wait_error = ERROR_SUCCESS;
   DWORD close_error = ERROR_SUCCESS;
 
   static DWORD WINAPI Run(LPVOID param) {
     auto *self = static_cast<ConcurrentCloseWorker *>(param);
     self->shared->parked.fetch_add(1, std::memory_order_release);
-    ::WaitForSingleObject(self->shared->go_event.get(),
-                          self->shared->wait_timeout_ms);
+    ::SetLastError(ERROR_SUCCESS);
+    self->wait_result = ::WaitForSingleObject(self->shared->go_event.get(),
+                                              self->shared->wait_timeout_ms);
+    if (self->wait_result != WAIT_OBJECT_0) {
+      self->wait_error = ::GetLastError();
+    }
     ::SetLastError(ERROR_SUCCESS);
     if (::CloseHandle(self->handle) == FALSE) {
       self->close_error = ::GetLastError();
@@ -281,13 +286,24 @@ struct ConcurrentCloseWorker {
   while (shared->parked.load(std::memory_order_acquire) < started) {
     ::Sleep(0);
   }
-  ::SetEvent(shared->go_event.get());
+  ::SetLastError(ERROR_SUCCESS);
+  if (::SetEvent(shared->go_event.get()) == FALSE && result) {
+    const DWORD err = ::GetLastError();
+    result = ::testing::AssertionFailure()
+             << "SetEvent failed: " << core::FormatWin32Error(err);
+  }
 
   for (size_t i = 0; i < workers.size(); ++i) {
     if (!threads[i].Join(timeout_ms)) {
       return ::testing::AssertionFailure()
              << "Closer thread " << i << " did not exit: "
              << core::FormatWin32Error(threads[i].LastError());
+    }
+    if (result && workers[i]->wait_result != WAIT_OBJECT_0) {
+      result = ::testing::AssertionFailure()
+               << "WaitForSingleObject on closer thread " << i << " returned "
+               << workers[i]->wait_result << " ("
+               << core::FormatWin32Error(workers[i]->wait_error) << ")";
     }
     if (result && workers[i]->close_error != ERROR_SUCCESS) {
       result = ::testing::AssertionFailure()
@@ -486,7 +502,7 @@ void ExpectForceImageSectionCheckRejected(const std::wstring &img_path) {
   return CheckDeletePending(h.value->get(), false);
 }
 
-} // namespace
+}  // namespace
 
 void ForceLink_Delete() {}
 
@@ -757,6 +773,8 @@ TEST_F(DeleteTest, DispositionInfoCancelBeforeLastClose) {
   ASSERT_NT_STATUS(unmark.status, STATUS_SUCCESS);
 
   EXPECT_TRUE(CheckDeletePending(h1.value->get(), false));
+  // Verify peer opens succeed immediately while h1 is still open.
+  EXPECT_NT_STATUS(TryNtOpenExisting(nt_path), STATUS_SUCCESS);
 
   h1.value->reset();
   EXPECT_TRUE(helpers::CheckFileContents(path, "survive_cancel"));
@@ -785,6 +803,8 @@ TEST_F(DeleteTest, DeleteOnCloseWhileOtherHandleOpen) {
   EXPECT_NT_STATUS(
       core::SetDisposition(h1.value->get(), /*delete_file=*/false).status,
       STATUS_SUCCESS);
+  EXPECT_TRUE(CheckDeletePending(h1.value->get(), false));
+  EXPECT_NT_STATUS(TryNtOpenExisting(nt_path), STATUS_SUCCESS);
 
   // Closing h2 triggers delete-pending state while h1 remains open.
   h2.value->reset();
@@ -972,6 +992,7 @@ TEST_F(DeleteTest, DeleteWithoutShareDeleteFailsSharingViolation) {
 // disposition unlinks on deleting-handle close, allowing immediate name reuse.
 TEST_F(DeleteTest, DispositionInfoExPosixUnlinkAndReuseName) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring dir = TestPath(L"posix_ex_dir");
   const std::wstring file = TestPath(L"posix_ex_dir\\target.dat");
@@ -990,9 +1011,9 @@ TEST_F(DeleteTest, DispositionInfoExPosixUnlinkAndReuseName) {
   auto h2 = OpenForDelete(file);
   ASSERT_WIN32_OK(h2);
 
-  auto disp = core::SetDispositionEx(h2.value->get(),
-                                     nt::kFileDispositionDelete |
-                                         nt::kFileDispositionPosixSemantics);
+  auto disp = core::SetDispositionEx(
+      h2.value->get(),
+      nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
   ASSERT_NT_STATUS(disp.status, STATUS_SUCCESS);
 
   // While deleting handle h2 is still open, new opens observe DELETE_PENDING.
@@ -1009,7 +1030,8 @@ TEST_F(DeleteTest, DispositionInfoExPosixUnlinkAndReuseName) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1809+) --
-// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE deletes a READONLY file directly.
+// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE deletes a READONLY file or empty
+// directory directly using DELETE access alone (without FILE_WRITE_ATTRIBUTES).
 TEST_F(DeleteTest, DispositionInfoExIgnoreReadOnly) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
@@ -1021,7 +1043,7 @@ TEST_F(DeleteTest, DispositionInfoExIgnoreReadOnly) {
   // Without IGNORE_READONLY_ATTRIBUTE, FileDispositionInformationEx fails
   // STATUS_CANNOT_DELETE on a READONLY file.
   {
-    auto h_plain = OpenForDelete(path, DELETE | FILE_WRITE_ATTRIBUTES);
+    auto h_plain = OpenForDelete(path);
     ASSERT_WIN32_OK(h_plain);
     auto fail_res = core::SetDispositionEx(h_plain.value->get(),
                                            nt::kFileDispositionDelete);
@@ -1029,9 +1051,9 @@ TEST_F(DeleteTest, DispositionInfoExIgnoreReadOnly) {
   }
 
   // With IGNORE_READONLY_ATTRIBUTE, deleting a READONLY file succeeds
-  // without clearing FILE_ATTRIBUTE_READONLY first.
+  // with DELETE-only access without clearing FILE_ATTRIBUTE_READONLY first.
   {
-    auto h_ok = OpenForDelete(path, DELETE | FILE_WRITE_ATTRIBUTES);
+    auto h_ok = OpenForDelete(path);
     ASSERT_WIN32_OK(h_ok);
     auto ok_res = core::SetDispositionEx(
         h_ok.value->get(), nt::kFileDispositionDelete |
@@ -1040,12 +1062,36 @@ TEST_F(DeleteTest, DispositionInfoExIgnoreReadOnly) {
   }
 
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
+
+  // Same contract applies to a READONLY empty directory.
+  const std::wstring ro_dir = TestPath(L"ignore_ro_del_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(ro_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(ro_dir.c_str(), FILE_ATTRIBUTE_READONLY));
+  {
+    auto h_dir_plain =
+        OpenForDelete(ro_dir, DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir_plain);
+    auto fail_res = core::SetDispositionEx(h_dir_plain.value->get(),
+                                           nt::kFileDispositionDelete);
+    EXPECT_NT_STATUS(fail_res.status, STATUS_CANNOT_DELETE);
+  }
+  {
+    auto h_dir_ok = OpenForDelete(ro_dir, DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir_ok);
+    auto ok_res = core::SetDispositionEx(
+        h_dir_ok.value->get(), nt::kFileDispositionDelete |
+                                   nt::kFileDispositionIgnoreReadonlyAttribute);
+    ASSERT_NT_STATUS(ok_res.status, STATUS_SUCCESS);
+  }
+  EXPECT_TRUE(helpers::CheckFileNotFound(ro_dir));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.4 / [MS-FSCC] 2.4.12 (Win10 1709+) -- POSIX
 // disposition unlinks an open empty directory immediately for name reuse.
 TEST_F(DeleteTest, DispositionInfoExPosixOnEmptyDirectory) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring parent = TestPath(L"posix_dir_parent");
   const std::wstring sub = TestPath(L"posix_dir_parent\\empty_sub");
@@ -1062,9 +1108,9 @@ TEST_F(DeleteTest, DispositionInfoExPosixOnEmptyDirectory) {
   {
     auto h2 = OpenForDelete(sub, DELETE, FILE_FLAG_BACKUP_SEMANTICS);
     ASSERT_WIN32_OK(h2);
-    auto disp = core::SetDispositionEx(h2.value->get(),
-                                       nt::kFileDispositionDelete |
-                                           nt::kFileDispositionPosixSemantics);
+    auto disp = core::SetDispositionEx(
+        h2.value->get(),
+        nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
     ASSERT_NT_STATUS(disp.status, STATUS_SUCCESS);
   }
 
@@ -1238,9 +1284,13 @@ TEST_F(DeleteTest, DeleteFileWOnMappedFileFailsBeforeWin11_24H2) {
 // view stays valid and readable.
 TEST_F(DeleteTest, DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin11_24H2);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   constexpr const char kMappedPayload[] = "mapped_file_content_bytes";
-  const std::wstring path = TestPath(L"mapped_delete_w_posix.dat");
+  constexpr const char kReusedPayload[] = "recreated_different_bytes";
+  const std::wstring sub = TestPath(L"mapped_delete_w_posix_dir");
+  const std::wstring path = TestPath(L"mapped_delete_w_posix_dir\\target.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sub.c_str(), nullptr));
   ASSERT_WIN32_OK(core::WriteFileContents(path, kMappedPayload));
 
   MappedFileGuard mapped;
@@ -1253,8 +1303,26 @@ TEST_F(DeleteTest, DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2) {
                         sizeof(kMappedPayload) - 1),
             0);
   EXPECT_TRUE(helpers::CheckFileNotFound(path));
+  EXPECT_TRUE(helpers::CheckDirEntries(sub, {L".", L".."}));
+
+  // Recreating the same path while the displaced view remains mapped must not
+  // alias the old mapped bytes.
+  {
+    auto h_new = core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE,
+                                       core::kShareAll, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_new);
+    ASSERT_WIN32_OK(core::WriteAllBytes(h_new.value->get(), kReusedPayload,
+                                        sizeof(kReusedPayload) - 1));
+  }
+  EXPECT_EQ(std::memcmp(mapped.view.get(), kMappedPayload,
+                        sizeof(kMappedPayload) - 1),
+            0);
+  EXPECT_TRUE(helpers::CheckFileContents(path, kReusedPayload));
+
   mapped.view.reset();
   mapped.mapping.reset();
+  EXPECT_TRUE(helpers::CheckFileContents(path, kReusedPayload));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 / Win32 CreateFileMappingW(SEC_IMAGE) -- an active
@@ -1359,6 +1427,8 @@ TEST_F(DeleteTest, DeleteOnCloseOnImageMappedFileFailsCannotDelete) {
 
   auto orig_info = core::QueryInfoByPath(img_path);
   ASSERT_WIN32_OK(orig_info);
+  auto orig_bytes = core::ReadFileContents(img_path);
+  ASSERT_WIN32_OK(orig_bytes);
 
   MappedFileGuard mapped;
   ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
@@ -1381,9 +1451,13 @@ TEST_F(DeleteTest, DeleteOnCloseOnImageMappedFileFailsCannotDelete) {
   auto after_info = core::QueryInfoByPath(img_path);
   EXPECT_WIN32_OK(after_info);
   if (after_info) {
-    EXPECT_EQ(after_info.value->nFileSizeHigh, orig_info.value->nFileSizeHigh);
-    EXPECT_EQ(after_info.value->nFileSizeLow, orig_info.value->nFileSizeLow);
+    EXPECT_EQ(core::FileSizeOf(*after_info.value),
+              core::FileSizeOf(*orig_info.value));
+    auto after_bytes = core::ReadFileContents(img_path);
+    ASSERT_WIN32_OK(after_bytes);
+    EXPECT_EQ(*after_bytes.value, *orig_bytes.value);
     EXPECT_WIN32_TRUE(::DeleteFileW(img_path.c_str()));
+    EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
   }
 }
 
@@ -1611,6 +1685,7 @@ TEST_F(DeleteTest, HardLinkLegacyDeletePreservesOtherLink) {
 TEST_F(DeleteTest, HardLinkPosixUnlinkPreservesOtherLink) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
   REQUIRE_FS_CAPABILITY(FsCapability::kHardLinks);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring hl_b = TestPath(L"hl_posix_b.dat");
   const std::wstring hl_c = TestPath(L"hl_posix_c.dat");
@@ -1690,9 +1765,9 @@ TEST_F(DeleteTest, DispositionInfoExPosixOnReadOnlyFailsCannotDelete) {
   {
     auto h = OpenForDelete(path, DELETE | FILE_READ_ATTRIBUTES);
     ASSERT_WIN32_OK(h);
-    auto disp = core::SetDispositionEx(h.value->get(),
-                                       nt::kFileDispositionDelete |
-                                           nt::kFileDispositionPosixSemantics);
+    auto disp = core::SetDispositionEx(
+        h.value->get(),
+        nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
     EXPECT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
     EXPECT_TRUE(CheckDeletePending(h.value->get(), false));
   }
@@ -1725,7 +1800,18 @@ TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheck) {
 
   const std::wstring img_path = TestPath(L"force_img_check.exe");
   ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(img_path));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(img_path));
+  auto info = core::QueryInfoByPath(img_path);
+  ASSERT_WIN32_OK(info);
+  EXPECT_GT(core::FileSizeOf(*info.value), 0u);
+  auto h_read = core::CreateWin32File(img_path, GENERIC_READ, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_read);
+  char mz[2]{};
+  DWORD bytes_read = 0;
+  ASSERT_WIN32_TRUE(
+      ::ReadFile(h_read.value->get(), mz, sizeof(mz), &bytes_read, nullptr));
+  EXPECT_EQ(bytes_read, 2u);
+  EXPECT_EQ(std::string_view(mz, 2), "MZ");
 }
 
 // Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
@@ -1829,16 +1915,18 @@ TEST_F(DeleteTest, CreateChildInDeletePendingDirFailsDeletePending) {
   EXPECT_WIN32_ERROR(::CreateDirectoryW(child_sub.c_str(), nullptr),
                      ERROR_ACCESS_DENIED);
 
-  // Clearing delete-pending restores child creation cleanly.
+  // Clearing delete-pending restores child creation immediately while h_del
+  // and h_keep remain open (isolating live clearing from last-handle reset).
   auto unmark = core::SetDisposition(h_del.value->get(), /*delete_file=*/false);
   ASSERT_NT_STATUS(unmark.status, STATUS_SUCCESS);
   EXPECT_TRUE(CheckDeletePending(h_keep.value->get(), false));
 
+  ASSERT_WIN32_OK(core::WriteFileContents(child_file, "restored_child"));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(child_sub.c_str(), nullptr));
+
   h_del.value->reset();
   h_keep.value->reset();
 
-  ASSERT_WIN32_OK(core::WriteFileContents(child_file, "restored_child"));
-  ASSERT_WIN32_TRUE(::CreateDirectoryW(child_sub.c_str(), nullptr));
   EXPECT_TRUE(helpers::CheckFileContents(child_file, "restored_child"));
   EXPECT_TRUE(CheckIsDirectory(child_sub));
 }
@@ -1911,4 +1999,4 @@ TEST_F(DeleteTest, ConcurrentCleanupRemovesDeletePendingDirectory) {
   EXPECT_TRUE(helpers::CheckDirEntries(dir, {L".", L".."}));
 }
 
-} // namespace fstest
+}  // namespace fstest

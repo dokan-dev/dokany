@@ -27,8 +27,8 @@
 namespace fstest {
 namespace {
 
-core::Win32Result<std::vector<std::wstring>>
-EnumerateHardLinks(std::wstring_view file_path) {
+core::Win32Result<std::vector<std::wstring>> EnumerateHardLinks(
+    std::wstring_view file_path) {
   core::Win32Result<std::vector<std::wstring>> result{};
   std::wstring path_str(file_path);
   std::vector<wchar_t> buf(1024, L'\0');
@@ -90,23 +90,59 @@ std::wstring ToLowerAscii(std::wstring_view s) {
   return out;
 }
 
-std::vector<std::wstring>
-ExtractTempRelativePaths(const std::vector<std::wstring> &raw_links,
-                         std::wstring_view temp_basename) {
-  const std::wstring needle =
-      ToLowerAscii(L"\\" + std::wstring(temp_basename) + L"\\");
-  std::vector<std::wstring> out;
-  out.reserve(raw_links.size());
-  for (const auto &raw : raw_links) {
-    const std::wstring lower = ToLowerAscii(raw);
-    const size_t pos = lower.find(needle);
-    if (pos != std::wstring::npos) {
-      out.push_back(raw.substr(pos + needle.size()));
-    } else {
-      out.push_back(raw);
+::testing::AssertionResult ExtractTempRelativePaths(
+    const std::vector<std::wstring> &raw_links, std::wstring_view temp_dir_path,
+    std::wstring_view temp_basename, std::vector<std::wstring> *out) {
+  out->clear();
+  out->reserve(raw_links.size());
+
+  std::wstring expected_prefix;
+  auto h_temp = core::CreateWin32File(temp_dir_path, FILE_READ_ATTRIBUTES,
+                                      core::kShareAll, OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS);
+  if (h_temp) {
+    auto fp = core::QueryFinalPath(h_temp.value->get(),
+                                   VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+    if (fp && !fp.value->empty() && fp.value->front() == L'\\') {
+      expected_prefix = *fp.value;
+      while (expected_prefix.size() > 1 && expected_prefix.back() == L'\\') {
+        expected_prefix.pop_back();
+      }
+      expected_prefix.push_back(L'\\');
     }
   }
-  return out;
+  const std::wstring lower_prefix = ToLowerAscii(expected_prefix);
+  const std::wstring fallback_needle =
+      ToLowerAscii(L"\\" + std::wstring(temp_basename) + L"\\");
+
+  for (const auto &raw : raw_links) {
+    if (raw.empty() || raw.front() != L'\\' || raw.starts_with(L"\\\\") ||
+        raw.find(L':') != std::wstring::npos) {
+      return ::testing::AssertionFailure()
+             << "FindFirstFileNameW returned non-volume-relative path '"
+             << core::WideToUtf8(raw) << "'";
+    }
+    const std::wstring lower = ToLowerAscii(raw);
+    if (!lower_prefix.empty()) {
+      if (!lower.starts_with(lower_prefix)) {
+        return ::testing::AssertionFailure()
+               << "FindFirstFileNameW path '" << core::WideToUtf8(raw)
+               << "' does not start with expected volume-relative prefix '"
+               << core::WideToUtf8(expected_prefix) << "'";
+      }
+      out->push_back(raw.substr(expected_prefix.size()));
+    } else {
+      const size_t pos = lower.find(fallback_needle);
+      if (pos == std::wstring::npos) {
+        return ::testing::AssertionFailure()
+               << "FindFirstFileNameW path '" << core::WideToUtf8(raw)
+               << "' does not contain '" << core::WideToUtf8(fallback_needle)
+               << "'";
+      }
+      out->push_back(raw.substr(pos + fallback_needle.size()));
+    }
+  }
+  return ::testing::AssertionSuccess();
 }
 
 ::testing::AssertionResult CheckLinkFileIndexAndCount(std::wstring_view path,
@@ -133,9 +169,8 @@ ExtractTempRelativePaths(const std::vector<std::wstring> &raw_links,
   return ::testing::AssertionSuccess();
 }
 
-core::Win32Result<core::UniqueHandle>
-OpenReparsePointHandle(std::wstring_view path, DWORD desired_access,
-                       bool is_directory) {
+core::Win32Result<core::UniqueHandle> OpenReparsePointHandle(
+    std::wstring_view path, DWORD desired_access, bool is_directory) {
   const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
                       (is_directory ? FILE_FLAG_BACKUP_SEMANTICS : DWORD{0});
   return core::CreateWin32File(path, desired_access, core::kShareAll,
@@ -386,8 +421,8 @@ struct ReparsePathLayout {
   return ::testing::AssertionSuccess();
 }
 
-::testing::AssertionResult
-CheckPathFinalPathEndsWith(std::wstring_view path, std::wstring_view suffix) {
+::testing::AssertionResult CheckPathFinalPathEndsWith(
+    std::wstring_view path, std::wstring_view suffix) {
   auto h = core::CreateWin32File(path, GENERIC_READ, core::kShareAll,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   if (!h) {
@@ -476,20 +511,30 @@ CollectFindEntryInfos(std::wstring_view dir_path) {
   core::Win32Result<std::map<std::wstring, FindReparseEntryInfo>> result{};
   const std::wstring pattern = core::JoinPath(dir_path, L"*");
   WIN32_FIND_DATAW fd{};
+  ::SetLastError(ERROR_SUCCESS);
   core::UniqueFindHandle find(::FindFirstFileW(pattern.c_str(), &fd));
   if (!find.valid()) {
-    result.error = ::GetLastError();
+    const DWORD err = ::GetLastError();
+    result.error = (err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE;
     return result;
   }
   std::map<std::wstring, FindReparseEntryInfo> entries;
   do {
-    entries.emplace(std::wstring(fd.cFileName),
-                    FindReparseEntryInfo{fd.dwFileAttributes, fd.dwReserved0});
+    const bool inserted =
+        entries
+            .emplace(std::wstring(fd.cFileName),
+                     FindReparseEntryInfo{fd.dwFileAttributes, fd.dwReserved0})
+            .second;
+    if (!inserted) {
+      result.error = ERROR_INVALID_DATA;
+      return result;
+    }
+    ::SetLastError(ERROR_SUCCESS);
   } while (::FindNextFileW(find.get(), &fd) != FALSE);
 
   const DWORD err = ::GetLastError();
   if (err != ERROR_NO_MORE_FILES) {
-    result.error = err;
+    result.error = (err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE;
     return result;
   }
   result.error = ERROR_SUCCESS;
@@ -559,6 +604,9 @@ constexpr uint8_t kAppPayload1[12] = {0x01, 0x12, 0x23, 0x34, 0x45, 0x56,
                                       0x67, 0x78, 0x89, 0x9A, 0xAB, 0xBC};
 constexpr uint8_t kAppPayload2[8] = {0xDE, 0xAD, 0xBE, 0xEF,
                                      0xCA, 0xFE, 0xBA, 0xBE};
+constexpr uint8_t kAppPayload3[20] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                      0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+                                      0xFF, 0x10, 0x20, 0x30, 0x40, 0x50};
 
 // Creates a new empty file at `path`, opens it with
 // FILE_FLAG_OPEN_REPARSE_POINT for GENERIC_READ | GENERIC_WRITE, and stores
@@ -585,8 +633,8 @@ constexpr uint8_t kAppPayload2[8] = {0xDE, 0xAD, 0xBE, 0xEF,
 // Creates a new file at `path` carrying the custom (kAppTag1, kAppGuid1,
 // kAppPayload1) reparse point and stores its open-reparse-point handle in
 // `*out`.
-::testing::AssertionResult
-CreateFileWithAppReparsePoint(std::wstring_view path, core::UniqueHandle *out) {
+::testing::AssertionResult CreateFileWithAppReparsePoint(
+    std::wstring_view path, core::UniqueHandle *out) {
   auto created = CreateFileForReparse(path, out);
   if (!created) {
     return created;
@@ -628,7 +676,7 @@ CreateFileWithAppReparsePoint(std::wstring_view path, core::UniqueHandle *out) {
   return ::testing::AssertionSuccess();
 }
 
-} // namespace
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Domain 10: Links & Reparse Points
@@ -806,8 +854,9 @@ TEST_F(LinksReparseTest, HardLinkFileNameEnumeration) {
   EXPECT_EQ(links.value->size(),
             static_cast<size_t>(std_info.value->number_of_links));
 
-  const std::vector<std::wstring> rel_links =
-      ExtractTempRelativePaths(*links.value, TempDir().Basename());
+  std::vector<std::wstring> rel_links;
+  ASSERT_TRUE(ExtractTempRelativePaths(*links.value, TempDir().Path(),
+                                       TempDir().Basename(), &rel_links));
   EXPECT_MULTISET_EQ(rel_links,
                      (std::vector<std::wstring>{L"enum_a.dat", L"enum_b.dat",
                                                 L"sub\\enum_c.dat"}));
@@ -1386,9 +1435,11 @@ TEST_F(LinksReparseTest, HardLinkRenameOneLinkPreservesOtherLinks) {
 
   auto links = EnumerateHardLinks(link_b);
   ASSERT_WIN32_OK(links);
-  EXPECT_MULTISET_EQ(
-      ExtractTempRelativePaths(*links.value, TempDir().Basename()),
-      (std::vector<std::wstring>{L"hl_ren_a_moved.dat", L"hl_ren_b.dat"}));
+  std::vector<std::wstring> rel_links;
+  ASSERT_TRUE(ExtractTempRelativePaths(*links.value, TempDir().Path(),
+                                       TempDir().Basename(), &rel_links));
+  EXPECT_MULTISET_EQ(rel_links, (std::vector<std::wstring>{
+                                    L"hl_ren_a_moved.dat", L"hl_ren_b.dat"}));
 }
 
 // Spec: Win32 Symbolic Links — cyclic symbolic links fail normal opens with
@@ -1468,9 +1519,16 @@ TEST_F(LinksReparseTest,
     EXPECT_EQ(target_attrs & FILE_ATTRIBUTE_HIDDEN, DWORD{0});
 
     // Clear HIDDEN on link2 (FILE_ATTRIBUTE_NORMAL never passes 0, which
-    // FileBasicInformation treats as "no attribute change").
+    // FileBasicInformation treats as "no attribute change") while retaining
+    // FILE_ATTRIBUTE_REPARSE_POINT.
     basic.file_attributes = FILE_ATTRIBUTE_NORMAL;
-    ASSERT_NT_SUCCESS(core::SetBasicInfo(rp_h.value->get(), basic).status);
+    ASSERT_NT_STATUS(core::SetBasicInfo(rp_h.value->get(), basic).status,
+                     STATUS_SUCCESS);
+
+    const DWORD cleared_attrs = ::GetFileAttributesW(link2.c_str());
+    ASSERT_NE(cleared_attrs, INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(cleared_attrs & FILE_ATTRIBUTE_HIDDEN, DWORD{0});
+    EXPECT_NE(cleared_attrs & FILE_ATTRIBUTE_REPARSE_POINT, DWORD{0});
   }
 
   // Opening link2 normally follows to target and GetFinalPathNameByHandleW
@@ -1744,13 +1802,13 @@ TEST_F(LinksReparseTest, JunctionIntermediateComponentTraversal) {
       helpers::CheckFileContents(target_created, "created-through-junction"));
 }
 
-// Spec: [MS-FSCC] 2.1.2.4 & 2.1.2.5 / Win32 Symbolic Links — chained file and
-// directory symlinks and mixed symlink-to-junction intermediate path components
-// resolve transitively for reads, writes, creation, and final-path queries.
+// Spec: [MS-FSCC] 2.1.2.4 / Win32 Symbolic Links -- chained file and directory
+// symlinks resolve transitively for reads, writes, creation, and final-path
+// queries (mixed symlink-to-junction traversal is tested separately in
+// ChainedSymlinkToJunctionIntermediateTraversal).
 TEST_F(LinksReparseTest, ChainedSymlinksAndIntermediateComponentTraversal) {
   REQUIRE_FS_CAPABILITY(FsCapability::kReparsePoints);
   REQUIRE_SYMLINK_CREATION();
-  REQUIRE_LOCAL_VOLUME();
 
   // Part 1: Chained file symlinks sym_a -> sym_b -> chain_target.dat.
   const std::wstring target_file = TestPath(L"chain_target.dat");
@@ -1818,10 +1876,26 @@ TEST_F(LinksReparseTest, ChainedSymlinksAndIntermediateComponentTraversal) {
   const std::wstring expected_leaf_suffix =
       L"\\" + TempDir().Basename() + L"\\chain_real_dir\\sub\\leaf.dat";
   EXPECT_TRUE(CheckPathFinalPathEndsWith(via_chain_leaf, expected_leaf_suffix));
+}
 
-  // Part 3: Mixed symlink -> junction -> real_dir intermediate traversal.
+// Spec: [MS-FSCC] 2.1.2.4 & 2.1.2.5 / Win32 Symbolic Links -- mixed
+// symlink-to-junction intermediate path components resolve transitively on
+// local volumes for reads and final-path queries.
+TEST_F(LinksReparseTest, ChainedSymlinkToJunctionIntermediateTraversal) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kReparsePoints);
+  REQUIRE_SYMLINK_CREATION();
+  REQUIRE_LOCAL_VOLUME();
+
+  const std::wstring real_dir = TestPath(L"chain_junc_real_dir");
+  const std::wstring real_sub = real_dir + L"\\sub";
+  const std::wstring real_leaf = real_sub + L"\\leaf.dat";
   const std::wstring junc_dir = TestPath(L"chain_junc_dir");
   const std::wstring sym_to_junc = TestPath(L"chain_sym_to_junc");
+
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(real_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(real_sub.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(real_leaf, "mixed-chain-data"));
+
   auto junc_res = core::CreateDirectoryJunction(junc_dir, real_dir);
   ASSERT_WIN32_OK(junc_res);
   auto sym_junc_res = core::CreateSymlink(sym_to_junc, junc_dir,
@@ -1829,7 +1903,9 @@ TEST_F(LinksReparseTest, ChainedSymlinksAndIntermediateComponentTraversal) {
   ASSERT_WIN32_OK(sym_junc_res);
 
   const std::wstring via_mixed_leaf = sym_to_junc + L"\\sub\\leaf.dat";
-  EXPECT_TRUE(helpers::CheckFileContents(via_mixed_leaf, "chained-dir-v2"));
+  const std::wstring expected_leaf_suffix =
+      L"\\" + TempDir().Basename() + L"\\chain_junc_real_dir\\sub\\leaf.dat";
+  EXPECT_TRUE(helpers::CheckFileContents(via_mixed_leaf, "mixed-chain-data"));
   EXPECT_TRUE(CheckPathFinalPathEndsWith(via_mixed_leaf, expected_leaf_suffix));
 }
 
@@ -1935,11 +2011,25 @@ TEST_F(LinksReparseTest, ReparsePointMatchingTagAndGuidUpdatesAndDeletes) {
   ASSERT_TRUE(
       CreateFileWithAppReparsePoint(TestPath(L"match_reparse.dat"), &h));
 
-  auto set_match = SetCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
-                                         kAppPayload2, sizeof(kAppPayload2));
-  ASSERT_WIN32_OK(set_match);
+  // Shrink payload (12 -> 8 bytes), grow payload (8 -> 20 bytes), update to
+  // 0 bytes, and finally delete.
+  auto set_shrink = SetCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
+                                          kAppPayload2, sizeof(kAppPayload2));
+  ASSERT_WIN32_OK(set_shrink);
   EXPECT_TRUE(CheckCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
                                       kAppPayload2, sizeof(kAppPayload2)));
+
+  auto set_grow = SetCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
+                                        kAppPayload3, sizeof(kAppPayload3));
+  ASSERT_WIN32_OK(set_grow);
+  EXPECT_TRUE(CheckCustomReparsePoint(h.get(), kAppTag1, kAppGuid1,
+                                      kAppPayload3, sizeof(kAppPayload3)));
+
+  auto set_empty =
+      SetCustomReparsePoint(h.get(), kAppTag1, kAppGuid1, nullptr, 0);
+  ASSERT_WIN32_OK(set_empty);
+  EXPECT_TRUE(
+      CheckCustomReparsePoint(h.get(), kAppTag1, kAppGuid1, nullptr, 0));
 
   auto del_match = core::DeleteReparsePoint(h.get(), kAppTag1, &kAppGuid1);
   ASSERT_WIN32_OK(del_match);
@@ -2123,4 +2213,4 @@ TEST_F(LinksReparseTest, ReparseDataOverMaximumSizeFailsInvalidReparseData) {
 
 void ForceLink_LinksReparse() {}
 
-} // namespace fstest
+}  // namespace fstest

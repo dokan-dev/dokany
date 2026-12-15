@@ -81,7 +81,7 @@ struct NotifyRecord {
 // (one handle) per filter, and a fresh watcher whenever events queued by an
 // earlier phase must not be observable.
 class AsyncDirWatcher {
-public:
+ public:
   AsyncDirWatcher() = default;
   ~AsyncDirWatcher() { CancelIfPending(); }
 
@@ -179,16 +179,7 @@ public:
     const NTSTATUS raw_status = static_cast<NTSTATUS>(io_->ov.Internal);
     pending_ = false;
     if (bytes_out != nullptr) {
-      if (ok != FALSE) {
-        *bytes_out = transferred;
-      } else {
-        // GetOverlappedResult may leave `transferred` untouched on NT_ERROR
-        // completions; surface IoStatus.Information from OVERLAPPED directly.
-        constexpr ULONG_PTR kMaxDword =
-            static_cast<ULONG_PTR>((std::numeric_limits<DWORD>::max)());
-        *bytes_out =
-            static_cast<DWORD>((std::min)(io_->ov.InternalHigh, kMaxDword));
-      }
+      *bytes_out = ReadOverlappedBytes(io_->ov, ok, transferred);
     }
     if (nt_status_out != nullptr) {
       *nt_status_out = raw_status;
@@ -208,16 +199,8 @@ public:
       return ERROR_INVALID_DATA;
     }
     if (out != nullptr && transferred > 0) {
-      const auto *raw = reinterpret_cast<const uint8_t *>(io_->buf.data());
-      if (read_dir_changes_ex_ != nullptr) {
-        if (notify_info_class_ == nt::kReadDirectoryNotifyFullInformation) {
-          ParseFullNotifyBuffer(raw, transferred, buf_bytes_, out);
-        } else {
-          ParseExtendedNotifyBuffer(raw, transferred, buf_bytes_, out);
-        }
-      } else {
-        ParseStandardNotifyBuffer(raw, transferred, buf_bytes_, out);
-      }
+      DispatchNotifyBuffer(reinterpret_cast<const uint8_t *>(io_->buf.data()),
+                           transferred, out);
     }
     return ERROR_SUCCESS;
   }
@@ -297,7 +280,32 @@ public:
     }
   }
 
-private:
+ private:
+  static DWORD ReadOverlappedBytes(const OVERLAPPED &ov, BOOL ok,
+                                   DWORD transferred) noexcept {
+    if (ok != FALSE) {
+      return transferred;
+    }
+    // GetOverlappedResult may leave `transferred` untouched on NT_ERROR
+    // completions; surface IoStatus.Information from OVERLAPPED directly.
+    constexpr ULONG_PTR kMaxDword =
+        static_cast<ULONG_PTR>((std::numeric_limits<DWORD>::max)());
+    return static_cast<DWORD>((std::min)(ov.InternalHigh, kMaxDword));
+  }
+
+  void DispatchNotifyBuffer(const uint8_t *raw, DWORD transferred,
+                            std::vector<NotifyRecord> *out) const {
+    if (read_dir_changes_ex_ == nullptr) {
+      ParseStandardNotifyBuffer(raw, transferred, buf_bytes_, out);
+      return;
+    }
+    if (notify_info_class_ == nt::kReadDirectoryNotifyFullInformation) {
+      ParseFullNotifyBuffer(raw, transferred, buf_bytes_, out);
+    } else {
+      ParseExtendedNotifyBuffer(raw, transferred, buf_bytes_, out);
+    }
+  }
+
   static void ParseStandardNotifyBuffer(const uint8_t *data, DWORD bytes,
                                         size_t buf_len,
                                         std::vector<NotifyRecord> *out) {
@@ -757,10 +765,9 @@ void WriteAndFlushExistingFile(const std::wstring &path,
   ASSERT_WIN32_TRUE(::FlushFileBuffers(fh.value->get()));
 }
 
-core::Win32Result<bool>
-WaitForModifiedNotify(AsyncDirWatcher *watcher, DWORD filter, DWORD timeout_ms,
-                      std::wstring_view file_name,
-                      std::vector<NotifyRecord> *events_out) {
+core::Win32Result<bool> WaitForModifiedNotify(
+    AsyncDirWatcher *watcher, DWORD filter, DWORD timeout_ms,
+    std::wstring_view file_name, std::vector<NotifyRecord> *events_out) {
   return CollectUntil(
       watcher, filter, /*watch_subtree=*/false, timeout_ms, events_out,
       [file_name](const std::vector<NotifyRecord> &r) {
@@ -798,8 +805,8 @@ void AssertSetFileTimeNotifies(const std::wstring &watch_dir,
       << "Waiting for " << label;
 }
 
-std::vector<uint8_t>
-BuildGetEaListBuffer(const std::vector<std::string> &names) {
+std::vector<uint8_t> BuildGetEaListBuffer(
+    const std::vector<std::string> &names) {
   std::vector<uint8_t> out;
   for (size_t i = 0; i < names.size(); ++i) {
     const size_t name_len = std::min<size_t>(names[i].size(), 255u);
@@ -888,7 +895,7 @@ core::NtResult<std::vector<core::EaEntry>> QueryAllEas(HANDLE handle,
   return result;
 }
 
-} // namespace
+}  // namespace
 
 // Spec: ReadDirectoryChangesW delivers FILE_ACTION_ADDED, MODIFIED, and REMOVED
 // notifications matching filename, write, and size filters.
@@ -1213,7 +1220,8 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesSmallBufferOverflow) {
     const DWORD wait_err = watcher.Wait(timeout_ms, &ovf_events,
                                         &bytes_returned, &completion_status);
     if (wait_err == ERROR_NOTIFY_ENUM_DIR) {
-      SUCCEED();
+      EXPECT_EQ(bytes_returned, 0u);
+      EXPECT_TRUE(ovf_events.empty());
     } else {
       // STATUS_NOTIFY_ENUM_DIR has success severity, so GetOverlappedResult
       // reports ERROR_SUCCESS with 0 bytes transferred. Verify the raw
@@ -1221,9 +1229,25 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesSmallBufferOverflow) {
       // cannot pass falsely.
       EXPECT_WIN32_ERROR_CODE(wait_err, ERROR_SUCCESS);
       EXPECT_EQ(bytes_returned, 0u);
+      EXPECT_TRUE(ovf_events.empty());
       EXPECT_NT_STATUS(completion_status, STATUS_NOTIFY_ENUM_DIR);
     }
   }
+
+  // Re-arming the watcher after overflow must resume normal event delivery.
+  ASSERT_WIN32_ERROR_CODE(
+      watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+      ERROR_SUCCESS);
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(core::JoinPath(ovf_dir, L"post.txt"), "ok"));
+  std::vector<NotifyRecord> resumed_events;
+  auto resumed_res = CollectUntil(
+      &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+      timeout_ms, &resumed_events, [](const std::vector<NotifyRecord> &recs) {
+        return HasNotifyEvent(recs, FILE_ACTION_ADDED, L"post.txt");
+      });
+  EXPECT_WIN32_OK(resumed_res)
+      << "Watcher failed to deliver post.txt after overflow recovery";
 }
 
 // Spec: Windows 10 1709+ ReadDirectoryChangesExW with ExtendedInformation
@@ -1234,10 +1258,8 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesExExtendedInfo) {
 
   FnReadDirectoryChangesExW read_dir_changes_ex =
       ResolveReadDirectoryChangesExW();
-  if (read_dir_changes_ex == nullptr) {
-    RecordSkipCategory("os_build");
-    GTEST_SKIP() << "ReadDirectoryChangesExW is unavailable on this host OS.";
-  }
+  ASSERT_NE(read_dir_changes_ex, nullptr)
+      << "ReadDirectoryChangesExW must be exported on Windows 10 1709+";
 
   const std::wstring watch_dir = TestPath(L"watch_ext");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
@@ -2708,6 +2730,22 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesDeleteOnCloseAndDeferredLastClose) {
     }
     AssertNoNotifyEvent(&watcher, quiet_ms,
                         "Spurious REMOVED after clearing delete disposition");
+    EXPECT_TRUE(helpers::CheckFileContents(keep_path, "keep"));
+
+    // Positive sentinel: watcher remains active and delivers a subsequent add.
+    ASSERT_WIN32_ERROR_CODE(
+        watcher.Arm(FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false),
+        ERROR_SUCCESS);
+    ASSERT_WIN32_OK(core::WriteFileContents(
+        core::JoinPath(watch_dir, L"sentinel_kept.txt"), "sentinel"));
+    std::vector<NotifyRecord> sentinel_recs;
+    EXPECT_WIN32_OK(CollectUntil(
+        &watcher, FILE_NOTIFY_CHANGE_FILE_NAME, /*watch_subtree=*/false,
+        timeout_ms, &sentinel_recs,
+        [](const std::vector<NotifyRecord> &r) {
+          return HasNotifyEvent(r, FILE_ACTION_ADDED, L"sentinel_kept.txt");
+        }))
+        << "Watcher failed to deliver sentinel_kept.txt after cleared delete";
   }
 }
 
@@ -3068,10 +3106,8 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesExFullInfo) {
 
   FnReadDirectoryChangesExW read_dir_changes_ex =
       ResolveReadDirectoryChangesExW();
-  if (read_dir_changes_ex == nullptr) {
-    RecordSkipCategory("os_build");
-    GTEST_SKIP() << "ReadDirectoryChangesExW is unavailable on this host OS.";
-  }
+  ASSERT_NE(read_dir_changes_ex, nullptr)
+      << "ReadDirectoryChangesExW must be exported on Windows 11 22H2+";
 
   const std::wstring watch_dir = TestPath(L"watch_full");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
@@ -3149,17 +3185,23 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesStreamRename) {
   ASSERT_WIN32_OK(core::WriteFileContents(host, "host"));
   ASSERT_WIN32_OK(core::WriteFileContents(old_stream, "stream-body"));
   const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
 
   AsyncDirWatcher host_watcher;
   AsyncDirWatcher stream_watcher;
+  AsyncDirWatcher stream_name_watcher;
   ASSERT_WIN32_ERROR_CODE(host_watcher.Open(watch_dir), ERROR_SUCCESS);
   ASSERT_WIN32_ERROR_CODE(stream_watcher.Open(watch_dir), ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(stream_name_watcher.Open(watch_dir), ERROR_SUCCESS);
   ASSERT_WIN32_ERROR_CODE(
       host_watcher.Arm(FILE_NOTIFY_CHANGE_LAST_WRITE, /*watch_subtree=*/false),
       ERROR_SUCCESS);
   ASSERT_WIN32_ERROR_CODE(
       stream_watcher.Arm(kFileNotifyChangeStreamWrite, /*watch_subtree=*/false),
       ERROR_SUCCESS);
+  ASSERT_WIN32_ERROR_CODE(stream_name_watcher.Arm(kFileNotifyChangeStreamName,
+                                                  /*watch_subtree=*/false),
+                          ERROR_SUCCESS);
   {
     auto sh =
         core::CreateWin32File(old_stream, DELETE | SYNCHRONIZE, core::kShareAll,
@@ -3188,6 +3230,10 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesStreamRename) {
       << "Waiting for FILE_ACTION_MODIFIED_STREAM on host.txt:new after stream "
          "rename; observed: "
       << FormatNotifyRecords(stream_recs);
+
+  AssertNoNotifyEvent(
+      &stream_name_watcher, quiet_ms,
+      "NTFS stream rename should not emit FILE_NOTIFY_CHANGE_STREAM_NAME");
 }
 
 // Note: Real Windows 11 NTFS (build 26200) does not emit a
@@ -3468,12 +3514,31 @@ TEST_F(InfoQueriesTest, ExtendedAttributesSetAndQuery) {
   // Full batch query: NTFS uppercases EA names and preserves binary values.
   {
     auto all_eas = QueryAllEas(fh.value->get());
-    ASSERT_NT_SUCCESS(all_eas.status);
+    ASSERT_NT_STATUS(all_eas.status, STATUS_SUCCESS);
+    // On Server 2016 (14393), NTFS FileEaInformation returns the packed OS/2
+    // FEALIST size (4 + sum(5 + EaNameLength + EaValueLength) = 37 bytes); on
+    // Server 2019 (17763) and later it returns at least the
+    // FILE_FULL_EA_INFORMATION length (41 bytes). Intermediate builds
+    // 15063-17134 are untested, so require the exact packed size on
+    // <= kBuildWin10_1607, the full query length on >= kBuildWin10_1809, and
+    // at least the packed size between them.
+    const ULONG packed_fea_list_size = static_cast<ULONG>(
+        4u + (5u + (sizeof("author") - 1u) + text_val.size()) +
+        (5u + (sizeof("bin_val") - 1u) + bin_val.size()));
+    if (Os().build <= core::kBuildWin10_1607) {
+      EXPECT_EQ(*ea_size.value, packed_fea_list_size);
+    } else if (Os().build >= core::kBuildWin10_1809) {
+      EXPECT_GE(*ea_size.value, static_cast<ULONG>(all_eas.information));
+    } else {
+      EXPECT_GE(*ea_size.value, packed_fea_list_size);
+    }
     ASSERT_EQ(all_eas.value->size(), size_t{2});
     const core::EaEntry *ea_author = FindEa(*all_eas.value, "AUTHOR");
     const core::EaEntry *ea_bin = FindEa(*all_eas.value, "BIN_VAL");
     ASSERT_NE(ea_author, nullptr);
     ASSERT_NE(ea_bin, nullptr);
+    EXPECT_EQ(ea_author->flags, 0u);
+    EXPECT_EQ(ea_bin->flags, 0u);
     EXPECT_EQ(ea_author->value, text_val);
     EXPECT_EQ(ea_bin->value, bin_val);
   }
@@ -3500,6 +3565,12 @@ TEST_F(InfoQueriesTest, ExtendedAttributesSetAndQuery) {
           out_buf.data(), static_cast<size_t>(iosb.information), &parse_err);
       ASSERT_TRUE(parse_err.empty()) << parse_err;
       ASSERT_EQ(single.size(), size_t{1});
+      EXPECT_EQ(single[0].flags, 0u);
+      if (single[0].name == "AUTHOR") {
+        EXPECT_EQ(single[0].value, text_val);
+      } else if (single[0].name == "BIN_VAL") {
+        EXPECT_EQ(single[0].value, bin_val);
+      }
       walked_names.push_back(single[0].name);
     }
     const std::vector<std::string> expected_names = {"AUTHOR", "BIN_VAL"};
@@ -3520,6 +3591,12 @@ TEST_F(InfoQueriesTest, ExtendedAttributesSetAndQuery) {
     ASSERT_TRUE(parse_err.empty()) << parse_err;
     ASSERT_EQ(restarted.size(), size_t{1});
     EXPECT_EQ(restarted[0].name, walked_names[0]);
+    EXPECT_EQ(restarted[0].flags, 0u);
+    if (restarted[0].name == "AUTHOR") {
+      EXPECT_EQ(restarted[0].value, text_val);
+    } else if (restarted[0].name == "BIN_VAL") {
+      EXPECT_EQ(restarted[0].value, bin_val);
+    }
   }
 }
 
@@ -3649,6 +3726,36 @@ TEST_F(InfoQueriesTest, ExtendedAttributesEaListQueryReturnsRequestedSubset) {
   EXPECT_EQ(FindEa(subset, "EA_TWO"), nullptr);
   EXPECT_EQ(e1->value, val_one);
   EXPECT_EQ(e3->value, val_three);
+
+  // Querying a nonexistent EA name in EaList returns an entry with
+  // EaValueLength == 0 alongside any matching entries.
+  {
+    std::vector<uint8_t> missing_list =
+        BuildGetEaListBuffer({"ea_one", "missing_ea"});
+    std::vector<uint8_t> missing_out(4096, 0);
+    nt::IoStatusBlock missing_iosb{};
+    const NTSTATUS missing_st = ntdll.NtQueryEaFile(
+        fh.value->get(), &missing_iosb, missing_out.data(),
+        static_cast<ULONG>(missing_out.size()), /*return_single_entry=*/FALSE,
+        missing_list.data(), static_cast<ULONG>(missing_list.size()), nullptr,
+        /*restart_scan=*/TRUE);
+    ASSERT_NT_STATUS(missing_st, STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(missing_iosb.information),
+              missing_out.size());
+    std::string missing_err;
+    const std::vector<core::EaEntry> missing_res = core::ParseEaBuffer(
+        missing_out.data(), static_cast<size_t>(missing_iosb.information),
+        &missing_err);
+    ASSERT_TRUE(missing_err.empty()) << missing_err;
+    ASSERT_EQ(missing_res.size(), size_t{2});
+    const core::EaEntry *found_one = FindEa(missing_res, "EA_ONE");
+    const core::EaEntry *found_missing = FindEa(missing_res, "MISSING_EA");
+    ASSERT_NE(found_one, nullptr);
+    ASSERT_NE(found_missing, nullptr);
+    EXPECT_EQ(found_one->value, val_one);
+    EXPECT_EQ(found_missing->flags, 0u);
+    EXPECT_TRUE(found_missing->value.empty());
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.1 — a file whose EAs all lack FILE_NEED_EA can be
@@ -3815,11 +3922,29 @@ TEST_F(InfoQueriesTest, ExtendedAttributesOnDirectory) {
   EXPECT_GT(*ea_size.value, 0u);
 
   auto all_eas = QueryAllEas(dh.value->get());
-  ASSERT_NT_SUCCESS(all_eas.status);
+  ASSERT_NT_STATUS(all_eas.status, STATUS_SUCCESS);
   ASSERT_EQ(all_eas.value->size(), size_t{1});
   const core::EaEntry *ea = FindEa(*all_eas.value, "DIR_META");
   ASSERT_NE(ea, nullptr);
+  EXPECT_EQ(ea->flags, 0u);
   EXPECT_EQ(ea->value, dir_val);
+  dh.value->reset();
+
+  // Directory EA persists across close and reopen.
+  auto reopened = core::CreateWin32File(
+      dir_path, FILE_READ_EA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(reopened);
+  auto reopened_size = QueryEaSize(reopened.value->get());
+  ASSERT_NT_STATUS(reopened_size.status, STATUS_SUCCESS);
+  EXPECT_EQ(*reopened_size.value, *ea_size.value);
+  auto reopened_eas = QueryAllEas(reopened.value->get());
+  ASSERT_NT_STATUS(reopened_eas.status, STATUS_SUCCESS);
+  ASSERT_EQ(reopened_eas.value->size(), size_t{1});
+  const core::EaEntry *reopened_ea = FindEa(*reopened_eas.value, "DIR_META");
+  ASSERT_NE(reopened_ea, nullptr);
+  EXPECT_EQ(reopened_ea->flags, 0u);
+  EXPECT_EQ(reopened_ea->value, dir_val);
 }
 
 // Spec: FSCTL_CREATE_OR_GET/GET/DELETE_OBJECT_ID manage 16-byte Object IDs
@@ -3844,10 +3969,10 @@ TEST_F(InfoQueriesTest, ObjectIdCreateGetAndOpenByObjectId) {
   {
     FILE_OBJECTID_BUFFER probe{};
     DWORD returned = 0;
-    EXPECT_WIN32_ERROR(::DeviceIoControl(fh.value->get(), FSCTL_GET_OBJECT_ID,
-                                         nullptr, 0, &probe, sizeof(probe),
-                                         &returned, nullptr),
-                       ERROR_FILE_NOT_FOUND);
+    EXPECT_WIN32_ERROR(
+        ::DeviceIoControl(fh.value->get(), FSCTL_GET_OBJECT_ID, nullptr, 0,
+                          &probe, sizeof(probe), &returned, nullptr),
+        ERROR_FILE_NOT_FOUND);
   }
 
   // Create or get Object ID.
@@ -3869,24 +3994,38 @@ TEST_F(InfoQueriesTest, ObjectIdCreateGetAndOpenByObjectId) {
     ASSERT_WIN32_TRUE(::DeviceIoControl(
         fh.value->get(), FSCTL_GET_OBJECT_ID, nullptr, 0, &fetched_oid,
         sizeof(fetched_oid), &returned, nullptr));
+    EXPECT_EQ(returned, static_cast<DWORD>(sizeof(FILE_OBJECTID_BUFFER)));
     EXPECT_EQ(std::memcmp(created_oid.ObjectId, fetched_oid.ObjectId,
                           sizeof(created_oid.ObjectId)),
               0);
   }
 
+  // Second FSCTL_CREATE_OR_GET_OBJECT_ID is idempotent and returns the same ID.
+  {
+    FILE_OBJECTID_BUFFER second_oid{};
+    DWORD returned = 0;
+    ASSERT_WIN32_TRUE(::DeviceIoControl(
+        fh.value->get(), FSCTL_CREATE_OR_GET_OBJECT_ID, nullptr, 0, &second_oid,
+        sizeof(second_oid), &returned, nullptr));
+    EXPECT_EQ(returned, static_cast<DWORD>(sizeof(FILE_OBJECTID_BUFFER)));
+    EXPECT_EQ(std::memcmp(created_oid.ObjectId, second_oid.ObjectId,
+                          sizeof(created_oid.ObjectId)),
+              0);
+  }
+
+  auto dir_h = core::CreateWin32File(
+      TempDir().ExtendedPath(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(dir_h);
+
+  FILE_ID_DESCRIPTOR desc{};
+  desc.dwSize = sizeof(desc);
+  desc.Type = ObjectIdType;
+  static_assert(sizeof(desc.ObjectId) == sizeof(created_oid.ObjectId));
+  std::memcpy(&desc.ObjectId, created_oid.ObjectId, sizeof(desc.ObjectId));
+
   // OpenFileById with ObjectIdType opens the exact same file.
   {
-    auto dir_h = core::CreateWin32File(
-        TempDir().ExtendedPath(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-    ASSERT_WIN32_OK(dir_h);
-
-    FILE_ID_DESCRIPTOR desc{};
-    desc.dwSize = sizeof(desc);
-    desc.Type = ObjectIdType;
-    static_assert(sizeof(desc.ObjectId) == sizeof(created_oid.ObjectId));
-    std::memcpy(&desc.ObjectId, created_oid.ObjectId, sizeof(desc.ObjectId));
-
     ::SetLastError(ERROR_SUCCESS);
     core::UniqueHandle h_oid(::OpenFileById(
         dir_h.value->get(), &desc, GENERIC_READ, core::kShareAll, nullptr, 0));
@@ -3903,7 +4042,8 @@ TEST_F(InfoQueriesTest, ObjectIdCreateGetAndOpenByObjectId) {
     EXPECT_EQ(*idx.value, *orig_idx.value);
   }
 
-  // Delete Object ID metadata only; underlying file survives intact.
+  // Delete Object ID metadata only; underlying file survives intact and
+  // OpenFileById using the deleted Object ID fails.
   {
     DWORD returned = 0;
     ASSERT_WIN32_TRUE(::DeviceIoControl(fh.value->get(), FSCTL_DELETE_OBJECT_ID,
@@ -3913,10 +4053,18 @@ TEST_F(InfoQueriesTest, ObjectIdCreateGetAndOpenByObjectId) {
   {
     FILE_OBJECTID_BUFFER after_del{};
     DWORD returned = 0;
-    EXPECT_WIN32_ERROR(::DeviceIoControl(fh.value->get(), FSCTL_GET_OBJECT_ID,
-                                         nullptr, 0, &after_del,
-                                         sizeof(after_del), &returned, nullptr),
-                       ERROR_FILE_NOT_FOUND);
+    EXPECT_WIN32_ERROR(
+        ::DeviceIoControl(fh.value->get(), FSCTL_GET_OBJECT_ID, nullptr, 0,
+                          &after_del, sizeof(after_del), &returned, nullptr),
+        ERROR_FILE_NOT_FOUND);
+  }
+  {
+    ::SetLastError(ERROR_SUCCESS);
+    core::UniqueHandle stale_oid(::OpenFileById(
+        dir_h.value->get(), &desc, GENERIC_READ, core::kShareAll, nullptr, 0));
+    const DWORD stale_err = ::GetLastError();
+    EXPECT_FALSE(stale_oid);
+    EXPECT_WIN32_ERROR_CODE(stale_err, ERROR_FILE_NOT_FOUND);
   }
   fh.value->reset();
 
@@ -3925,4 +4073,4 @@ TEST_F(InfoQueriesTest, ObjectIdCreateGetAndOpenByObjectId) {
 
 void ForceLink_InfoQueriesNotifyEa() {}
 
-} // namespace fstest
+}  // namespace fstest

@@ -59,14 +59,15 @@ namespace {
 
 ::testing::AssertionResult CheckSameFileIndex(std::wstring_view path_a,
                                               std::wstring_view path_b,
-                                              bool a_is_dir = false) {
+                                              bool a_is_dir = false,
+                                              bool b_is_dir = false) {
   auto info_a = core::QueryInfoByPath(path_a, /*backup_semantics=*/a_is_dir);
   if (!info_a) {
     return ::testing::AssertionFailure()
            << "QueryInfoByPath('" << core::WideToUtf8(path_a)
            << "') failed: " << core::FormatWin32Error(info_a.error);
   }
-  auto info_b = core::QueryInfoByPath(path_b);
+  auto info_b = core::QueryInfoByPath(path_b, /*backup_semantics=*/b_is_dir);
   if (!info_b) {
     return ::testing::AssertionFailure()
            << "QueryInfoByPath('" << core::WideToUtf8(path_b)
@@ -74,6 +75,10 @@ namespace {
   }
   const uint64_t idx_a = core::FileIndexOf(*info_a.value);
   const uint64_t idx_b = core::FileIndexOf(*info_b.value);
+  if (idx_a == 0) {
+    return ::testing::AssertionFailure()
+           << "FileIndex is 0 for '" << core::WideToUtf8(path_a) << "'";
+  }
   if (idx_a != idx_b) {
     return ::testing::AssertionFailure()
            << "FileIndex mismatch between '" << core::WideToUtf8(path_a)
@@ -89,9 +94,9 @@ namespace {
 // first pin them to a known value so the comparison is deterministic, and
 // LastAccessTime is never compared because antivirus or indexer activity may
 // bump it between the two queries.
-::testing::AssertionResult
-CheckSharedFileIdentity(std::wstring_view base, std::wstring_view stream,
-                        BY_HANDLE_FILE_INFORMATION *base_out = nullptr) {
+::testing::AssertionResult CheckSharedFileIdentity(
+    std::wstring_view base, std::wstring_view stream,
+    BY_HANDLE_FILE_INFORMATION *base_out = nullptr) {
   auto base_info = core::QueryInfoByPath(base);
   if (!base_info) {
     return ::testing::AssertionFailure()
@@ -110,12 +115,12 @@ CheckSharedFileIdentity(std::wstring_view base, std::wstring_view stream,
     *base_out = a;
   }
   std::ostringstream mismatches;
-  if (MaskPolicyAttributes(a.dwFileAttributes) !=
-      MaskPolicyAttributes(b.dwFileAttributes)) {
+  if (a.dwFileAttributes != b.dwFileAttributes) {
     mismatches << "\n  attributes: base=0x" << std::hex << a.dwFileAttributes
                << " stream=0x" << b.dwFileAttributes << std::dec;
   }
-  if (core::FileIndexOf(a) != core::FileIndexOf(b)) {
+  if (core::FileIndexOf(a) == 0 ||
+      core::FileIndexOf(a) != core::FileIndexOf(b)) {
     mismatches << "\n  FileIndex: base=" << core::FileIndexOf(a)
                << " stream=" << core::FileIndexOf(b);
   }
@@ -182,7 +187,11 @@ class ScopedRootStreamCleanup {
           nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
               nt::kFileDeleteOnClose,
           /*root_directory=*/root_handle_);
-      static_cast<void>(h);
+      if (!h && h.status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        ADD_FAILURE() << "ScopedRootStreamCleanup failed to delete '"
+                      << core::WideToUtf8(stream_spec)
+                      << "': " << core::FormatNtStatus(h.status);
+      }
     }
   }
 
@@ -276,7 +285,7 @@ NTSTATUS EnumerateDirNamesNt(HANDLE dir_handle,
     if (st == STATUS_NO_MORE_FILES) {
       return STATUS_SUCCESS;
     }
-    if (!nt::NtSuccess(st)) {
+    if (st != STATUS_SUCCESS) {
       return st;
     }
     const size_t returned = static_cast<size_t>(iosb.information);
@@ -292,17 +301,21 @@ NTSTATUS EnumerateDirNamesNt(HANDLE dir_handle,
       const auto *entry =
           reinterpret_cast<const nt::FileNamesInfo *>(buf.data() + offset);
       const size_t name_bytes = static_cast<size_t>(entry->file_name_length);
-      if (name_bytes > returned - offset - kHeaderSize) {
+      if ((name_bytes % sizeof(wchar_t)) != 0 ||
+          name_bytes > returned - offset - kHeaderSize) {
         return STATUS_INTERNAL_ERROR;
       }
       names_out->emplace_back(entry->file_name, name_bytes / sizeof(wchar_t));
       if (entry->next_entry_offset == 0) {
         break;
       }
-      if (static_cast<size_t>(entry->next_entry_offset) > returned - offset) {
+      const size_t step = static_cast<size_t>(entry->next_entry_offset);
+      if (step < kHeaderSize + name_bytes || (step % 4) != 0 ||
+          step > returned - offset ||
+          returned - (offset + step) < kHeaderSize) {
         return STATUS_INTERNAL_ERROR;
       }
-      offset += static_cast<size_t>(entry->next_entry_offset);
+      offset += step;
     }
   }
 }
@@ -351,7 +364,7 @@ void VerifyRootAliasDeleteDispositionRejected(core::UniqueHandle *handle,
   handle->reset();
 }
 
-} // namespace
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Domain 8: Streams — Creation, Metadata Sync, Enumeration & Syntax
@@ -407,18 +420,25 @@ TEST_F(StreamsTest, NamedStreamCreateAlwaysReportsAlreadyExists) {
 
   const std::wstring base = TestPath(L"implicit_c.dat");
   const std::wstring foo_data = base + L":foo:$DATA";
+  ASSERT_WIN32_OK(core::WriteFileContents(base, "base-untouched"));
   {
     auto h = core::CreateWin32FileEx(foo_data, GENERIC_WRITE, 0, CREATE_ALWAYS,
                                      FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h);
     EXPECT_WIN32_ERROR_CODE(h.last_error, ERROR_SUCCESS);
+    const std::string initial = "old-stream-bytes";
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.handle.get(), initial.data(), initial.size()));
   }
+  EXPECT_TRUE(helpers::CheckFileContents(foo_data, "old-stream-bytes"));
   {
     auto h = core::CreateWin32FileEx(foo_data, GENERIC_WRITE, 0, CREATE_ALWAYS,
                                      FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h);
     EXPECT_WIN32_ERROR_CODE(h.last_error, ERROR_ALREADY_EXISTS);
   }
+  EXPECT_TRUE(helpers::CheckFileContents(foo_data, ""));
+  EXPECT_TRUE(helpers::CheckFileContents(base, "base-untouched"));
   EXPECT_TRUE(CheckSameFileIndex(base, base + L":foo"));
   EXPECT_WIN32_TRUE(::DeleteFileW(base.c_str()));
 }
@@ -601,11 +621,21 @@ TEST_F(StreamsTest, FileStreamInternalAttributeTypesRejected) {
   const std::wstring base = TestPath(L"internal_attr.dat");
   ASSERT_TRUE(CreateNewEmpty(base + L":foo"));
 
-  for (const std::wstring &bad : {base + L":foo:$EA", base + L":bar:$EA"}) {
-    auto res = core::CreateWin32File(bad, GENERIC_WRITE, 0, CREATE_NEW,
-                                     FILE_ATTRIBUTE_NORMAL);
-    EXPECT_FALSE(res);
-    EXPECT_WIN32_ERROR_CODE(res.error, ERROR_ACCESS_DENIED);
+  for (const std::wstring &bad :
+       {base + L":foo:$EA", base + L":bar:$EA",
+        base + L"::$STANDARD_INFORMATION", base + L"::$SECURITY_DESCRIPTOR",
+        base + L"::$INDEX_ROOT", base + L"::$ATTRIBUTE_LIST"}) {
+    auto res_create = core::CreateWin32File(bad, GENERIC_WRITE, 0, CREATE_NEW,
+                                            FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(res_create) << core::WideToUtf8(bad);
+    EXPECT_WIN32_ERROR_CODE(res_create.error, ERROR_ACCESS_DENIED)
+        << core::WideToUtf8(bad);
+
+    auto res_open = core::CreateWin32File(bad, GENERIC_READ, core::kShareAll,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(res_open) << core::WideToUtf8(bad);
+    EXPECT_WIN32_ERROR_CODE(res_open.error, ERROR_ACCESS_DENIED)
+        << core::WideToUtf8(bad);
   }
 
   EXPECT_WIN32_TRUE(::DeleteFileW(base.c_str()));
@@ -690,15 +720,44 @@ TEST_F(StreamsTest, DirectoryDefaultIndexAllocationAliases) {
     const std::wstring created = dir + std::wstring(kAliases[i]);
     ASSERT_WIN32_TRUE(::CreateDirectoryW(created.c_str(), nullptr));
     for (size_t j = 0; j < kAliases.size(); ++j) {
-      if (j == i) {
-        continue;
+      const std::wstring alias = dir + std::wstring(kAliases[j]);
+      if (j != i) {
+        EXPECT_WIN32_ERROR(::CreateDirectoryW(alias.c_str(), nullptr),
+                           ERROR_ALREADY_EXISTS);
+        EXPECT_TRUE(CheckSameFileIndex(dir, alias, /*a_is_dir=*/true,
+                                       /*b_is_dir=*/true));
       }
-      const std::wstring dup = dir + std::wstring(kAliases[j]);
-      EXPECT_WIN32_ERROR(::CreateDirectoryW(dup.c_str(), nullptr),
-                         ERROR_ALREADY_EXISTS);
     }
-    EXPECT_WIN32_TRUE(::RemoveDirectoryW(dir.c_str()));
+    const std::wstring remove_via =
+        dir + std::wstring(kAliases[(i + 1) % kAliases.size()]);
+    EXPECT_WIN32_TRUE(::RemoveDirectoryW(remove_via.c_str()));
+    EXPECT_TRUE(helpers::CheckFileNotFound(dir));
   }
+
+  // ::$INDEX_ALLOCATION is rejected on regular files with ERROR_DIRECTORY.
+  const std::wstring probe_file = TestPath(L"idx_alias_probe_file.dat");
+  ASSERT_TRUE(CreateNewEmpty(probe_file));
+  auto file_idx = core::CreateWin32File(
+      probe_file + L"::$INDEX_ALLOCATION", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      core::kShareAll, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  EXPECT_FALSE(file_idx);
+  EXPECT_WIN32_ERROR_CODE(file_idx.error, ERROR_DIRECTORY);
+}
+
+// Spec: [MS-FSA] 2.1.5.1 & Win32 File Streams -- opening a directory with a
+// non-$I30 named $INDEX_ALLOCATION stream fails ERROR_INVALID_PARAMETER
+// (STATUS_INVALID_PARAMETER) on NTFS.
+TEST_F(StreamsTest, DirectoryNamedIndexAllocationFailsInvalidParameter) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  const std::wstring probe_dir = TestPath(L"idx_named_probe_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(probe_dir.c_str(), nullptr));
+  auto bogus_idx =
+      core::CreateWin32File(probe_dir + L":bogus:$INDEX_ALLOCATION",
+                            FILE_LIST_DIRECTORY | SYNCHRONIZE, core::kShareAll,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  EXPECT_FALSE(bogus_idx);
+  EXPECT_WIN32_ERROR_CODE(bogus_idx.error, ERROR_INVALID_PARAMETER);
 }
 
 // Spec: Win32 FindFirstStreamW / FindNextStreamW — enumerating a base file
@@ -863,10 +922,10 @@ TEST_F(StreamsTest, NtQueryFileStreamInformationSmallBufferAndDir) {
             offsetof(nt::FileStreamInfo, stream_name));
   ASSERT_LE(static_cast<size_t>(iosb.information), small_buf.size());
   ULONG next_entry_offset = 0;
-  std::memcpy(&next_entry_offset,
-              small_buf.data() +
-                  offsetof(nt::FileStreamInfo, next_entry_offset),
-              sizeof(next_entry_offset));
+  std::memcpy(
+      &next_entry_offset,
+      small_buf.data() + offsetof(nt::FileStreamInfo, next_entry_offset),
+      sizeof(next_entry_offset));
   EXPECT_EQ(next_entry_offset, ULONG{0});
   std::string parse_err;
   const auto partial_entries = core::ParseStreamInfoBuffer(
@@ -949,8 +1008,34 @@ TEST_F(StreamsTest, StreamCaseInsensitiveLookupAndPreservation) {
 
   EXPECT_TRUE(helpers::CheckFileContents(base + L":mixedstream", "case-data"));
   EXPECT_TRUE(helpers::CheckFileContents(base + L":MIXEDSTREAM", "case-data"));
+  EXPECT_TRUE(CheckCreateNewExists(base + L":mixedstream"));
   EXPECT_TRUE(streams_internal::CheckStreamNames(
       base, {L"::$DATA", L":MixedStream:$DATA"}));
+
+  // Overwriting via a different-cased alias preserves original stored casing.
+  {
+    auto h = core::CreateWin32FileEx(base + L":MIXEDSTREAM", GENERIC_WRITE, 0,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    EXPECT_WIN32_ERROR_CODE(h.last_error, ERROR_ALREADY_EXISTS);
+    const std::string updated = "case-updated";
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.handle.get(), updated.data(), updated.size()));
+  }
+  EXPECT_TRUE(
+      helpers::CheckFileContents(base + L":MixedStream", "case-updated"));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      base, {L"::$DATA", L":MixedStream:$DATA"}));
+
+  // Non-ASCII Unicode stream names fold via $UpCase while preserving creation
+  // casing.
+  const std::wstring uni_lower = base + L":caf\u00E9";
+  const std::wstring uni_upper = base + L":CAF\u00C9";
+  ASSERT_WIN32_OK(core::WriteFileContents(uni_lower, "uni-data"));
+  EXPECT_TRUE(helpers::CheckFileContents(uni_upper, "uni-data"));
+  EXPECT_TRUE(CheckCreateNewExists(uni_upper));
+  EXPECT_TRUE(streams_internal::CheckStreamNames(
+      base, {L"::$DATA", L":MixedStream:$DATA", L":caf\u00E9:$DATA"}));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.3 & Win32 File Streams — deleting a named ADS
@@ -1155,14 +1240,20 @@ TEST_F(StreamsTest, StreamNameLengthLimit255) {
 
   ASSERT_WIN32_OK(core::WriteFileContents(base + max_name, "max-name"));
   EXPECT_TRUE(helpers::CheckFileContents(base + max_name, "max-name"));
+  EXPECT_TRUE(
+      helpers::CheckFileContents(base + max_name + L":$DATA", "max-name"));
+  EXPECT_TRUE(CheckCreateNewExists(base + max_name + L":$DATA"));
   EXPECT_TRUE(streams_internal::CheckStreamNames(
       base, {L"::$DATA", max_name + L":$DATA"}));
 
-  auto over =
-      core::CreateWin32File(base + over_name, GENERIC_WRITE, core::kShareAll,
-                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
-  EXPECT_FALSE(over);
-  EXPECT_WIN32_ERROR_CODE(over.error, ERROR_INVALID_NAME);
+  for (const std::wstring &bad_over :
+       {base + over_name, base + over_name + L":$DATA"}) {
+    auto over = core::CreateWin32File(bad_over, GENERIC_WRITE, core::kShareAll,
+                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_FALSE(over) << core::WideToUtf8(bad_over);
+    EXPECT_WIN32_ERROR_CODE(over.error, ERROR_INVALID_NAME)
+        << core::WideToUtf8(bad_over);
+  }
   EXPECT_TRUE(streams_internal::CheckStreamNames(
       base, {L"::$DATA", max_name + L":$DATA"}));
 }
@@ -1211,7 +1302,9 @@ TEST_F(StreamsTest, CopyFileWPreservesAlternateStreams) {
 
   EXPECT_TRUE(streams_internal::CheckStreamNames(
       src, {L"::$DATA", L":meta:$DATA", L":extra:$DATA"}));
+  EXPECT_TRUE(helpers::CheckFileContents(src, primary_payload));
   EXPECT_TRUE(helpers::CheckFileContents(src + L":meta", meta_payload));
+  EXPECT_TRUE(helpers::CheckFileContents(src + L":extra", extra_payload));
 }
 
 // Spec: [MS-FSA] 2.1.5.1 & [MS-FSCC] 2.1.5.3 / CreateFileW & NtCreateFile -- a
@@ -1371,15 +1464,25 @@ TEST_F(StreamsTest, MountRootNamedDataStreams) {
     ASSERT_WIN32_TRUE(::DeleteFileW(path_ren.c_str()));
     EXPECT_TRUE(streams_internal::CheckStreamAbsent(path_ren));
   } else {
-    auto h_del = core::NtCreateFilePath(
-        spec_a, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
-        nt::kFileOpen,
+    {
+      auto h_del = core::NtCreateFilePath(
+          spec_a, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+          nt::kFileOpen,
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+          /*root_directory=*/root_h.value->get());
+      ASSERT_NT_STATUS(h_del.status, STATUS_SUCCESS);
+      ASSERT_TRUE(h_del.value.has_value());
+      auto disp =
+          core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
+      ASSERT_NT_STATUS(disp.status, STATUS_SUCCESS);
+    }
+    auto missing_a = core::NtCreateFilePath(
+        spec_a, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
         nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
         /*root_directory=*/root_h.value->get());
-    ASSERT_NT_SUCCESS(h_del.status);
-    ASSERT_TRUE(h_del.value.has_value());
-    auto disp = core::SetDisposition(h_del.value->get(), /*delete_file=*/true);
-    ASSERT_NT_SUCCESS(disp.status);
+    EXPECT_FALSE(missing_a);
+    EXPECT_NT_STATUS(missing_a.status, STATUS_OBJECT_NAME_NOT_FOUND);
   }
 
   // Delete spec_b via handle-relative FILE_DELETE_ON_CLOSE; verify absent.
@@ -1809,4 +1912,4 @@ TEST_F(StreamsTest, MountRootHandleRelativeStreamFcbIdentity) {
 
 void ForceLink_Streams() {}
 
-} // namespace fstest
+}  // namespace fstest

@@ -30,8 +30,8 @@ namespace {
 
 // Opens the directory `dir_path` with FILE_READ_ATTRIBUTES | SYNCHRONIZE and
 // full sharing for handle-based metadata and volume-information queries.
-core::Win32Result<core::UniqueHandle>
-OpenDirectoryForQuery(std::wstring_view dir_path) {
+core::Win32Result<core::UniqueHandle> OpenDirectoryForQuery(
+    std::wstring_view dir_path) {
   return core::CreateWin32File(dir_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                core::kShareAll, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS);
@@ -62,21 +62,28 @@ core::NtResult<std::wstring> QueryVolumeLabelString(HANDLE handle) {
     return result;
   }
   std::vector<uint64_t> words(128, 0ULL);
+  const size_t buf_bytes = words.size() * sizeof(uint64_t);
   nt::IoStatusBlock iosb{};
   result.status = ntdll.NtQueryVolumeInformationFile(
-      handle, &iosb, words.data(),
-      static_cast<ULONG>(words.size() * sizeof(uint64_t)),
+      handle, &iosb, words.data(), static_cast<ULONG>(buf_bytes),
       nt::FsInfoClass::FileFsVolumeInformation);
   result.information = iosb.information;
-  if (!nt::NtSuccess(result.status)) {
+  if (result.status != STATUS_SUCCESS) {
+    return result;
+  }
+  constexpr size_t kLabelOffset = offsetof(nt::FileFsVolumeInfo, volume_label);
+  if (iosb.information < kLabelOffset || iosb.information > buf_bytes) {
+    result.status = STATUS_DATA_ERROR;
     return result;
   }
   const auto *info =
       reinterpret_cast<const nt::FileFsVolumeInfo *>(words.data());
-  const size_t max_bytes = words.size() * sizeof(uint64_t) -
-                           offsetof(nt::FileFsVolumeInfo, volume_label);
-  const size_t label_bytes =
-      std::min<size_t>(info->volume_label_length, max_bytes);
+  const size_t label_bytes = static_cast<size_t>(info->volume_label_length);
+  if (label_bytes % sizeof(wchar_t) != 0 ||
+      kLabelOffset + label_bytes != static_cast<size_t>(iosb.information)) {
+    result.status = STATUS_DATA_ERROR;
+    return result;
+  }
   result.value.emplace(info->volume_label, label_bytes / sizeof(wchar_t));
   return result;
 }
@@ -189,7 +196,7 @@ class ScopedVolumeLabelRestore {
   std::wstring original_;
 };
 
-} // namespace
+}  // namespace
 
 // Spec: GetVolumeInformationByHandleW agrees with FileFsAttributeInformation
 // on filesystem name, MaxComponentLength (255), and volume capability flags.
@@ -219,14 +226,17 @@ TEST_F(InfoQueriesTest, GetVolumeInformationBasicFields) {
   const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
       dir_h.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
       nt::FsInfoClass::FileFsAttributeInformation);
-  ASSERT_NT_SUCCESS(st);
+  ASSERT_NT_STATUS(st, STATUS_SUCCESS);
 
+  constexpr size_t kNameOffset =
+      offsetof(nt::FileFsAttributeInfo, file_system_name);
+  ASSERT_GE(static_cast<size_t>(iosb.information), kNameOffset);
+  ASSERT_LE(static_cast<size_t>(iosb.information), buf.size());
   const auto *attr =
       reinterpret_cast<const nt::FileFsAttributeInfo *>(buf.data());
-  const size_t max_bytes =
-      buf.size() - offsetof(nt::FileFsAttributeInfo, file_system_name);
-  const size_t name_bytes =
-      std::min<size_t>(attr->file_system_name_length, max_bytes);
+  const size_t name_bytes = static_cast<size_t>(attr->file_system_name_length);
+  ASSERT_EQ(name_bytes % sizeof(wchar_t), size_t{0});
+  ASSERT_EQ(static_cast<size_t>(iosb.information), kNameOffset + name_bytes);
   const std::wstring nt_fs(attr->file_system_name,
                            name_bytes / sizeof(wchar_t));
   EXPECT_FALSE(nt_fs.empty());
@@ -466,6 +476,7 @@ TEST_F(InfoQueriesTest, FileIndexStabilityAndUniqueness) {
 
   EXPECT_NE(*r_a1.value, 0ULL);
   EXPECT_EQ(*r_a2.value, *r_a1.value);
+  EXPECT_NE(*r_b.value, 0ULL);
   EXPECT_NE(*r_b.value, *r_a1.value);
 }
 
@@ -484,7 +495,8 @@ TEST_F(InfoQueriesTest, FileIndexStableAcrossRename) {
 }
 
 // Spec: [MS-FSCC] 2.4.7/47 — FileBasicInformation and FileStandardInformation
-// report accurate timestamps, attributes, sizes, link counts, and directory bit.
+// report accurate timestamps, attributes, sizes, link counts, and directory
+// bit.
 TEST_F(InfoQueriesTest, NtQueryFileBasicAndStandardInfo) {
   const std::wstring file_path = TestPath(L"basic_std.dat");
   const std::wstring dir_path = TestPath(L"basic_std_dir");
@@ -637,9 +649,9 @@ TEST_F(InfoQueriesTest, NtQueryFileInternalAndAllInfo) {
   EXPECT_EQ(tiny.name_information.file_name[0],
             all->name_information.file_name[0]);
 
-  const std::wstring name(all->name_information.file_name,
-                          all->name_information.file_name_length /
-                              sizeof(wchar_t));
+  const std::wstring name(
+      all->name_information.file_name,
+      all->name_information.file_name_length / sizeof(wchar_t));
   const std::wstring expected_suffix =
       L"\\" + TempDir().Basename() + L"\\all_info.dat";
   EXPECT_TRUE(core::EndsWithIgnoreCase(name, expected_suffix))
@@ -1033,11 +1045,20 @@ TEST_F(InfoQueriesTest, FileId128BitInformation) {
   const nt::FileIdInfo id_a2 = query_id128(ha2.value->get());
   const nt::FileIdInfo id_b = query_id128(hb.value->get());
 
+  DWORD win32_serial = 0;
+  ASSERT_WIN32_TRUE(::GetVolumeInformationByHandleW(ha1.value->get(), nullptr,
+                                                    0, &win32_serial, nullptr,
+                                                    nullptr, nullptr, 0));
+
   EXPECT_NE(id_a1.volume_serial_number, 0ULL);
+  EXPECT_EQ(id_a1.volume_serial_number & 0xFFFFFFFFULL,
+            static_cast<ULONGLONG>(win32_serial));
   EXPECT_EQ(id_a2.volume_serial_number, id_a1.volume_serial_number);
   EXPECT_EQ(id_b.volume_serial_number, id_a1.volume_serial_number);
   EXPECT_FALSE(helpers::AllBytesEqual(id_a1.file_id.identifier,
                                       sizeof(id_a1.file_id.identifier), 0));
+  EXPECT_FALSE(helpers::AllBytesEqual(id_b.file_id.identifier,
+                                      sizeof(id_b.file_id.identifier), 0));
   EXPECT_EQ(std::memcmp(id_a1.file_id.identifier, id_a2.file_id.identifier,
                         sizeof(nt::FileId128)),
             0);
@@ -1152,6 +1173,8 @@ TEST_F(InfoQueriesTest, NtQueryFileModeAndAlignmentInformation) {
         h.value->get(), nt::FileInfoClass::FileAlignmentInformation);
     ASSERT_NT_SUCCESS(align_res.status);
     const ULONG req = align_res.value->alignment_requirement;
+    EXPECT_NE(req, 0xFFFFFFFFUL)
+        << "Invalid AlignmentRequirement mask: 0x" << std::hex << req;
     EXPECT_EQ(req & (req + 1u), 0u)
         << "Invalid AlignmentRequirement mask: 0x" << std::hex << req;
   }
@@ -1306,9 +1329,14 @@ TEST_F(InfoQueriesTest, NtQueryFileAttributeTagRegularFile) {
   auto basic = core::QueryBasicInfo(fh.value->get());
   ASSERT_NT_SUCCESS(basic.status);
 
+  nt::FileAttributeTagInfo sentinel{};
+  sentinel.file_attributes = 0xFFFFFFFFUL;
+  sentinel.reparse_tag = 0xDEADBEEFUL;
   auto tag_res = core::QueryFixedFileInfo<nt::FileAttributeTagInfo>(
-      fh.value->get(), nt::FileInfoClass::FileAttributeTagInformation);
-  ASSERT_NT_SUCCESS(tag_res.status);
+      fh.value->get(), nt::FileInfoClass::FileAttributeTagInformation,
+      sentinel);
+  ASSERT_NT_STATUS(tag_res.status, STATUS_SUCCESS);
+  EXPECT_EQ(tag_res.information, sizeof(nt::FileAttributeTagInfo));
   EXPECT_EQ(MaskPolicyAttributes(tag_res.value->file_attributes),
             MaskPolicyAttributes(basic.value->file_attributes));
   EXPECT_EQ(tag_res.value->file_attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
@@ -1503,7 +1531,8 @@ TEST_F(InfoQueriesTest, NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl) {
 }
 
 // Spec: [MS-FSCC] 2.5.4/9/10 — FileFsVolumeInformation,
-// FileFsDeviceInformation, and FileFsFullSizeInformation report valid volume data.
+// FileFsDeviceInformation, and FileFsFullSizeInformation report valid volume
+// data.
 TEST_F(InfoQueriesTest, NtQueryVolumeFsVolumeDeviceAndFullSizeInfo) {
   const auto &ntdll = core::Ntdll();
   ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
@@ -1662,9 +1691,9 @@ TEST_F(InfoQueriesTest, FileFsAttributeInfoSmallBufferOverflow) {
   ASSERT_GT(full_attr->file_system_name_length, 0u);
   ASSERT_LE(static_cast<size_t>(full_attr->file_system_name_length),
             full_max_bytes);
-  const std::wstring full_name(full_attr->file_system_name,
-                               full_attr->file_system_name_length /
-                                   sizeof(wchar_t));
+  const std::wstring full_name(
+      full_attr->file_system_name,
+      full_attr->file_system_name_length / sizeof(wchar_t));
   ASSERT_GT(full_name.size(), size_t{1})
       << "FileSystemName must contain at least 2 characters to test truncation";
 
@@ -1729,13 +1758,15 @@ TEST_F(InfoQueriesTest, NtQueryFileAlternateNameInformation) {
     const NTSTATUS st = ntdll.NtQueryInformationFile(
         fh.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
         nt::FileInfoClass::FileAlternateNameInformation);
-    ASSERT_NT_SUCCESS(st);
-    ASSERT_GE(iosb.information, offsetof(nt::FileNameInfo, file_name));
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+    constexpr size_t kNameOffset = offsetof(nt::FileNameInfo, file_name);
+    ASSERT_GE(static_cast<size_t>(iosb.information), kNameOffset);
+    ASSERT_LE(static_cast<size_t>(iosb.information), buf.size());
     const auto *alt = reinterpret_cast<const nt::FileNameInfo *>(buf.data());
     ASSERT_GT(alt->file_name_length, 0u);
     ASSERT_EQ(alt->file_name_length % sizeof(wchar_t), size_t{0});
-    ASSERT_LE(offsetof(nt::FileNameInfo, file_name) + alt->file_name_length,
-              buf.size());
+    ASSERT_EQ(static_cast<size_t>(iosb.information),
+              kNameOffset + static_cast<size_t>(alt->file_name_length));
     const std::wstring alt_name(alt->file_name,
                                 alt->file_name_length / sizeof(wchar_t));
     EXPECT_TRUE(core::EqualsIgnoreCase(alt_name, fd.cAlternateFileName))
@@ -1759,12 +1790,14 @@ TEST_F(InfoQueriesTest, NtQueryFileAlternateNameInformation) {
         sh.value->get(), &iosb, buf.data(), static_cast<ULONG>(buf.size()),
         nt::FileInfoClass::FileAlternateNameInformation);
     ASSERT_NT_STATUS(st, STATUS_SUCCESS);
-    ASSERT_GE(iosb.information, offsetof(nt::FileNameInfo, file_name));
+    constexpr size_t kNameOffset = offsetof(nt::FileNameInfo, file_name);
+    ASSERT_GE(static_cast<size_t>(iosb.information), kNameOffset);
+    ASSERT_LE(static_cast<size_t>(iosb.information), buf.size());
     const auto *alt = reinterpret_cast<const nt::FileNameInfo *>(buf.data());
     ASSERT_GT(alt->file_name_length, 0u);
     ASSERT_EQ(alt->file_name_length % sizeof(wchar_t), size_t{0});
-    ASSERT_LE(offsetof(nt::FileNameInfo, file_name) + alt->file_name_length,
-              buf.size());
+    ASSERT_EQ(static_cast<size_t>(iosb.information),
+              kNameOffset + static_cast<size_t>(alt->file_name_length));
     const std::wstring alt_name(alt->file_name,
                                 alt->file_name_length / sizeof(wchar_t));
     EXPECT_TRUE(core::EqualsIgnoreCase(alt_name, L"abc123.txt"))
@@ -1826,10 +1859,15 @@ TEST_F(InfoQueriesTest, NtQueryFileCompressionInformation) {
   {
     auto restored_res = core::QueryFixedFileInfo<nt::FileCompressionInfo>(
         fh.value->get(), nt::FileInfoClass::FileCompressionInformation);
-    ASSERT_NT_SUCCESS(restored_res.status);
+    ASSERT_NT_STATUS(restored_res.status, STATUS_SUCCESS);
     EXPECT_EQ(restored_res.value->compression_format,
               static_cast<USHORT>(COMPRESSION_FORMAT_NONE));
+    EXPECT_EQ(restored_res.value->compressed_file_size.QuadPart,
+              static_cast<LONGLONG>(kLogicalSize));
+    EXPECT_EQ(restored_res.value->compression_unit_shift, 0u);
   }
+  fh.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(file_path, compressible));
 }
 
 // Spec: [MS-FSCC] 2.5.7 FileFsSectorSizeInformation —
@@ -1870,6 +1908,23 @@ TEST_F(InfoQueriesTest, NtQueryFileFsSectorSizeInformation) {
 
   EXPECT_GE(sec.file_system_effective_physical_bytes_per_sector_for_atomicity,
             sec.logical_bytes_per_sector);
+  EXPECT_TRUE(IsPowerOfTwo(
+      sec.file_system_effective_physical_bytes_per_sector_for_atomicity))
+      << "FileSystemEffectivePhysicalBytesPerSectorForAtomicity is not a "
+         "power of two: "
+      << sec.file_system_effective_physical_bytes_per_sector_for_atomicity;
+
+  constexpr ULONG kOffsetUnknown = 0xFFFFFFFFUL;
+  EXPECT_TRUE(sec.byte_offset_for_sector_alignment == kOffsetUnknown ||
+              sec.byte_offset_for_sector_alignment <
+                  sec.physical_bytes_per_sector_for_atomicity)
+      << "Invalid ByteOffsetForSectorAlignment: "
+      << sec.byte_offset_for_sector_alignment;
+  EXPECT_TRUE(sec.byte_offset_for_partition_alignment == kOffsetUnknown ||
+              sec.byte_offset_for_partition_alignment <
+                  sec.physical_bytes_per_sector_for_performance)
+      << "Invalid ByteOffsetForPartitionAlignment: "
+      << sec.byte_offset_for_partition_alignment;
 }
 
 // Spec: [MS-FSCC] FileStandardInformation — DeletePending is TRUE while a
@@ -1883,22 +1938,37 @@ TEST_F(InfoQueriesTest, NtQueryFileStandardInfoDeletePendingTracksDisposition) {
       file_path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(fh);
+  auto h2 = core::CreateWin32File(file_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  core::kShareAll, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h2);
 
   auto before = core::QueryStandardInfo(fh.value->get());
-  ASSERT_NT_SUCCESS(before.status);
+  ASSERT_NT_STATUS(before.status, STATUS_SUCCESS);
   EXPECT_EQ(before.value->delete_pending, FALSE);
+  auto before2 = core::QueryStandardInfo(h2.value->get());
+  ASSERT_NT_STATUS(before2.status, STATUS_SUCCESS);
+  EXPECT_EQ(before2.value->delete_pending, FALSE);
 
-  ASSERT_NT_SUCCESS(
-      core::SetDisposition(fh.value->get(), /*delete_file=*/true).status);
+  ASSERT_NT_STATUS(
+      core::SetDisposition(fh.value->get(), /*delete_file=*/true).status,
+      STATUS_SUCCESS);
   auto pending = core::QueryStandardInfo(fh.value->get());
-  ASSERT_NT_SUCCESS(pending.status);
+  ASSERT_NT_STATUS(pending.status, STATUS_SUCCESS);
   EXPECT_EQ(pending.value->delete_pending, TRUE);
+  auto pending2 = core::QueryStandardInfo(h2.value->get());
+  ASSERT_NT_STATUS(pending2.status, STATUS_SUCCESS);
+  EXPECT_EQ(pending2.value->delete_pending, TRUE);
 
-  ASSERT_NT_SUCCESS(
-      core::SetDisposition(fh.value->get(), /*delete_file=*/false).status);
+  ASSERT_NT_STATUS(
+      core::SetDisposition(fh.value->get(), /*delete_file=*/false).status,
+      STATUS_SUCCESS);
   auto cleared = core::QueryStandardInfo(fh.value->get());
-  ASSERT_NT_SUCCESS(cleared.status);
+  ASSERT_NT_STATUS(cleared.status, STATUS_SUCCESS);
   EXPECT_EQ(cleared.value->delete_pending, FALSE);
+  auto cleared2 = core::QueryStandardInfo(h2.value->get());
+  ASSERT_NT_STATUS(cleared2.status, STATUS_SUCCESS);
+  EXPECT_EQ(cleared2.value->delete_pending, FALSE);
 }
 
 // Spec: [MS-FSCC] FileFsControlInformation — NTFS returns a complete
@@ -1962,17 +2032,22 @@ TEST_F(InfoQueriesTest, ReadFileUsnDataMatchesFileIdParentAndName) {
   ASSERT_LE(returned, buf_bytes);
 
   const auto *rec = reinterpret_cast<const USN_RECORD *>(buf.data());
-  EXPECT_LE(rec->RecordLength, returned);
+  ASSERT_EQ(rec->RecordLength, returned);
+  EXPECT_EQ(rec->RecordLength % 8u, 0u);
   EXPECT_EQ(rec->MajorVersion, static_cast<WORD>(2));
+  EXPECT_EQ(rec->MinorVersion, static_cast<WORD>(0));
   EXPECT_EQ(static_cast<uint64_t>(rec->FileReferenceNumber),
             static_cast<uint64_t>(internal.value->index_number.QuadPart));
   EXPECT_EQ(static_cast<uint64_t>(rec->ParentFileReferenceNumber),
             *parent_idx.value);
+  EXPECT_EQ(rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY, 0u);
+  EXPECT_NE(rec->FileAttributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
 
   const size_t name_offset = static_cast<size_t>(rec->FileNameOffset);
   const size_t name_bytes = static_cast<size_t>(rec->FileNameLength);
   ASSERT_GE(name_offset, offsetof(USN_RECORD, FileName));
   ASSERT_EQ(name_bytes % sizeof(wchar_t), size_t{0});
+  ASSERT_LE(name_offset + name_bytes, static_cast<size_t>(rec->RecordLength));
   ASSERT_LE(name_offset + name_bytes, static_cast<size_t>(returned));
   const std::wstring rec_name(
       reinterpret_cast<const wchar_t *>(
@@ -2281,4 +2356,4 @@ TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
 
 void ForceLink_InfoQueries() {}
 
-} // namespace fstest
+}  // namespace fstest

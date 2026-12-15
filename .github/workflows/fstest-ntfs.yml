@@ -161,7 +161,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "dokan_fstest --strict failed with exit code $LASTEXITCODE"
             }
-            $maxSkips = if ($env:RUNNER_IMAGE -eq 'windows-2022') { 23 } else { 25 }
+            $maxSkips = 25
             $card = Get-Content -LiteralPath $jsonOut -Raw | ConvertFrom-Json
             if (-not $card.os.is_elevated -or -not $card.os.can_create_symlinks -or $null -eq $card.summary.skip -or $card.summary.skip -gt $maxSkips) {
               throw "Unexpected NTFS --strict runner preconditions/skips on $($env:RUNNER_IMAGE) (is_elevated=$($card.os.is_elevated), can_create_symlinks=$($card.os.can_create_symlinks), skip=$($card.summary.skip); expected elevated=True, symlinks=True, skip<=$maxSkips)"

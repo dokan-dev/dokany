@@ -15,26 +15,25 @@
 
 #include <cstdint>
 #include <ios>
+#include <limits>
 #include <string>
 
 namespace fstest {
 namespace {
 
-// Note on Dokan targets: dokan/fileinfo.c DokanFillFileBasicInfo (:48-49)
-// reports ChangeTime as a copy of LastWriteTime. On Dokan mirror/memfs an
-// assertion that ChangeTime equals LastWriteTime, or that ChangeTime advanced
-// after an operation that also advances LastWriteTime, is therefore vacuous.
-// Tests that pin ChangeTime semantics below also assert that LastWriteTime did
-// NOT move, so the two timestamps cannot stand in for each other.
+// Note on ChangeTime vs LastWriteTime: Dokan's DokanResolveChangeTime
+// (dokan/fileinfo.c) falls back to LastWriteTime when a backend reports
+// ChangeTime == 0. Tests that pin ChangeTime semantics below also assert that
+// LastWriteTime did NOT move, so a ChangeTime == 0 fallback cannot stand in
+// for an independent ChangeTime update.
 
 // Backdates all 4 timestamps via fstest::BackdateAllTimes and verifies that
 // CreationTime, LastWriteTime and ChangeTime persisted before the test
 // proceeds. LastAccessTime is deliberately not part of the precondition: an
 // antivirus scanner or indexer opening the file between the set and the query
 // may legitimately advance it, which would fail unrelated tests.
-::testing::AssertionResult
-BackdateAndVerifyAllTimes(const std::wstring &path, int64_t ticks,
-                          bool is_directory = false) {
+::testing::AssertionResult BackdateAndVerifyAllTimes(
+    const std::wstring &path, int64_t ticks, bool is_directory = false) {
   if (!BackdateAllTimes(path, ticks, is_directory)) {
     return ::testing::AssertionFailure()
            << "BackdateAllTimes failed on '" << core::WideToUtf8(path) << "'";
@@ -60,12 +59,12 @@ enum class LastAccessPolicy { kUnknown, kEnabled, kDisabled };
 
 const char *LastAccessPolicyName(LastAccessPolicy policy) noexcept {
   switch (policy) {
-  case LastAccessPolicy::kEnabled:
-    return "updates enabled";
-  case LastAccessPolicy::kDisabled:
-    return "updates disabled";
-  case LastAccessPolicy::kUnknown:
-    break;
+    case LastAccessPolicy::kEnabled:
+      return "updates enabled";
+    case LastAccessPolicy::kDisabled:
+      return "updates disabled";
+    case LastAccessPolicy::kUnknown:
+      break;
   }
   return "unknown";
 }
@@ -151,13 +150,15 @@ LastAccessPolicy QueryHostLastAccessPolicy() noexcept {
   return ::testing::AssertionSuccess();
 }
 
-// Verifies that Win32 SetFileTime and NtSetInformationFile(FileBasicInformation)
-// with FileAttributes == 0 update timestamps while preserving existing file
-// attributes. Callers must wrap the call in ASSERT_NO_FATAL_FAILURE.
+// Verifies that Win32 SetFileTime and
+// NtSetInformationFile(FileBasicInformation) with FileAttributes == 0 update
+// timestamps while preserving existing file attributes. Callers must wrap the
+// call in ASSERT_NO_FATAL_FAILURE.
 void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
                                          DWORD initial_attrs,
                                          DWORD expected_core_attrs,
-                                         bool expect_nci) {
+                                         bool expect_nci,
+                                         bool is_directory = false) {
   const int64_t t_create_1 =
       core::MakeUtcFileTimeInt64(2022, 3, 4, 5, 6, 7) + 1234567;
   const int64_t t_write_1 =
@@ -169,6 +170,8 @@ void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
   const FILETIME ft_create_1 = helpers::Int64ToFileTime(t_create_1);
   const FILETIME ft_write_1 = helpers::Int64ToFileTime(t_write_1);
   const bool has_readonly = (initial_attrs & FILE_ATTRIBUTE_READONLY) != 0u;
+  const DWORD open_flags =
+      is_directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
 
   struct ScopedClearReadOnly {
     const std::wstring *target = nullptr;
@@ -208,7 +211,7 @@ void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
   {
     auto h = core::CreateWin32File(
         path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-        core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+        core::kShareAll, OPEN_EXISTING, open_flags);
     ASSERT_WIN32_OK(h);
     ASSERT_WIN32_TRUE(::SetFileTime(h.value->get(), &ft_create_1,
                                     /*lpLastAccessTime=*/nullptr, &ft_write_1));
@@ -219,13 +222,14 @@ void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
   {
     auto h = core::CreateWin32File(
         path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-        core::kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+        core::kShareAll, OPEN_EXISTING, open_flags);
     ASSERT_WIN32_OK(h);
     nt::FileBasicInfo info{};
     info.creation_time.QuadPart = t_create_2;
     info.last_write_time.QuadPart = t_write_2;
     info.file_attributes = 0;
-    ASSERT_NT_SUCCESS(core::SetBasicInfo(h.value->get(), info).status);
+    ASSERT_NT_STATUS(core::SetBasicInfo(h.value->get(), info).status,
+                     STATUS_SUCCESS);
   }
   ASSERT_NO_FATAL_FAILURE(verify_state(t_create_2, t_write_2));
 
@@ -235,7 +239,7 @@ void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
   }
 }
 
-} // namespace
+}  // namespace
 
 // Skips unless the host-wide NTFS last-access policy equals `wanted`.
 #define REQUIRE_HOST_LAST_ACCESS_POLICY(wanted)                                \
@@ -253,16 +257,16 @@ void VerifyTimestampUpdatesPreserveAttrs(const std::wstring &path,
 // persist across close/reopen while nullptr parameters preserve timestamps.
 TEST_F(TimestampsAttrsTest, SetFileTimeExplicitAndNullPreservesUnchanged) {
   const std::wstring path = TestPath(L"set_file_time.dat");
+  ASSERT_WIN32_OK(helpers::CreateEmptyFileResult(path));
+
+  const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
+  const uint64_t orig_write = static_cast<uint64_t>(kPast);
 
   auto h =
       core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h);
-
-  auto initial_info = core::GetByHandleInfo(h.value->get());
-  ASSERT_WIN32_OK(initial_info);
-  const uint64_t orig_write =
-      core::FileTimeToU64(initial_info.value->ftLastWriteTime);
 
   const FILETIME ft_create = core::MakeUtcFileTime(2134, 1, 1, 0, 0, 0);
   const FILETIME ft_access = core::MakeUtcFileTime(2134, 10, 11, 12, 34, 56);
@@ -283,7 +287,8 @@ TEST_F(TimestampsAttrsTest, SetFileTimeExplicitAndNullPreservesUnchanged) {
             target_access);
   h.value->reset();
 
-  // Reopen to verify CreationTime and LastWriteTime persisted cleanly.
+  // Reopen to verify CreationTime and LastWriteTime persisted cleanly and that
+  // SetFileTime advanced ChangeTime.
   auto h_verify = core::CreateWin32File(
       path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll, OPEN_EXISTING,
       FILE_ATTRIBUTE_NORMAL);
@@ -294,6 +299,11 @@ TEST_F(TimestampsAttrsTest, SetFileTimeExplicitAndNullPreservesUnchanged) {
   EXPECT_EQ(core::FileTimeToU64(after_info.value->ftCreationTime),
             target_create);
   EXPECT_EQ(core::FileTimeToU64(after_info.value->ftLastWriteTime), orig_write);
+
+  auto after_basic = core::QueryBasicInfo(h_verify.value->get());
+  ASSERT_NT_STATUS(after_basic.status, STATUS_SUCCESS);
+  ASSERT_TRUE(after_basic.value.has_value());
+  EXPECT_GT(after_basic.value->change_time.QuadPart, kPast);
 
   h_verify.value->reset();
   ASSERT_WIN32_TRUE(::DeleteFileW(path.c_str()));
@@ -324,6 +334,18 @@ TEST_F(TimestampsAttrsTest, SetFileTimePreservesExistingFileAttributes) {
     constexpr DWORD kAttrsB = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN;
     ASSERT_NO_FATAL_FAILURE(VerifyTimestampUpdatesPreserveAttrs(
         path, kAttrsB, kAttrsB, /*expect_nci=*/false));
+  }
+
+  // (c) Directory with HIDDEN | SYSTEM | READONLY.
+  {
+    const std::wstring dir = TestPath(L"sft_preserve_dir");
+    ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+    constexpr DWORD kSetAttrsC =
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY;
+    constexpr DWORD kExpectedCoreC = FILE_ATTRIBUTE_DIRECTORY | kSetAttrsC;
+    ASSERT_NO_FATAL_FAILURE(VerifyTimestampUpdatesPreserveAttrs(
+        dir, kSetAttrsC, kExpectedCoreC, /*expect_nci=*/false,
+        /*is_directory=*/true));
   }
 }
 
@@ -367,8 +389,28 @@ TEST_F(TimestampsAttrsTest, DirectoryAttributesPreserveDirectoryBit) {
     const DWORD masked = MaskPolicyAttributes(*got.value);
     if (masked != expected) {
       return ::testing::AssertionFailure()
-             << "Directory attributes mismatch: expected 0x" << std::hex
+             << "Directory path attributes mismatch: expected 0x" << std::hex
              << expected << ", got 0x" << masked;
+    }
+    auto h = core::CreateWin32File(dir, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS);
+    if (!h) {
+      return ::testing::AssertionFailure() << "CreateWin32File(dir) failed: "
+                                           << core::FormatWin32Error(h.error);
+    }
+    auto bhfi = core::GetByHandleInfo(h.value->get());
+    if (!bhfi) {
+      return ::testing::AssertionFailure()
+             << "GetByHandleInfo(dir) failed: "
+             << core::FormatWin32Error(bhfi.error);
+    }
+    const DWORD handle_masked =
+        MaskPolicyAttributes(bhfi.value->dwFileAttributes);
+    if (handle_masked != expected) {
+      return ::testing::AssertionFailure()
+             << "Directory handle attributes mismatch: expected 0x" << std::hex
+             << expected << ", got 0x" << handle_masked;
     }
     return ::testing::AssertionSuccess();
   };
@@ -386,6 +428,15 @@ TEST_F(TimestampsAttrsTest, DirectoryAttributesPreserveDirectoryBit) {
   ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN));
   EXPECT_TRUE(
       expect_dir_attrs(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN));
+
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_ARCHIVE));
+  EXPECT_TRUE(
+      expect_dir_attrs(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE));
+
+  constexpr DWORD kCombined =
+      FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), kCombined));
+  EXPECT_TRUE(expect_dir_attrs(FILE_ATTRIBUTE_DIRECTORY | kCombined));
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL));
   EXPECT_TRUE(expect_dir_attrs(FILE_ATTRIBUTE_DIRECTORY));
@@ -438,12 +489,14 @@ TEST_F(TimestampsAttrsTest, HundredNanosecondFiletimePrecisionRoundTrip) {
 
 // Spec: [MS-FSCC] 2.4.7 / [MS-FSA] 2.1.5.15.2 -- an explicit ChangeTime set
 // through FileBasicInformation persists bit-exactly and independently of
-// LastWriteTime. (Dokan reports ChangeTime as a copy of LastWriteTime, see the
-// note above BackdateAndVerifyAllTimes, so this contract is kept separate from
-// the other three timestamps.)
+// LastWriteTime while leaving unspecified fields (CreationTime == 0) untouched.
 TEST_F(TimestampsAttrsTest, ExplicitChangeTimeRoundTripsIndependently) {
   const std::wstring path = TestPath(L"explicit_change_time.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "explicit_change_time"));
+
+  auto initial = helpers::QueryPathBasicInfo(path);
+  ASSERT_TRUE(initial) << initial.Describe();
+  const int64_t orig_create = initial.value->creation_time.QuadPart;
 
   const int64_t t_write =
       core::MakeUtcFileTimeInt64(2023, 9, 17, 8, 42, 19) + 3141593;
@@ -462,11 +515,12 @@ TEST_F(TimestampsAttrsTest, ExplicitChangeTimeRoundTripsIndependently) {
     set_info.file_attributes = 0;
 
     auto set_res = core::SetBasicInfo(h.value->get(), set_info);
-    ASSERT_NT_SUCCESS(set_res.status);
+    ASSERT_NT_STATUS(set_res.status, STATUS_SUCCESS);
   }
 
   auto got = helpers::QueryPathBasicInfo(path);
   ASSERT_TRUE(got) << got.Describe();
+  EXPECT_EQ(got.value->creation_time.QuadPart, orig_create);
   EXPECT_EQ(got.value->change_time.QuadPart, t_change);
   EXPECT_EQ(got.value->last_write_time.QuadPart, t_write);
 }
@@ -562,6 +616,7 @@ TEST_F(TimestampsAttrsTest, ParentDirLastWriteTimeOnChildCreateDeleteNotWrite) {
       check_parent_times(/*expect_modified=*/false, "child file write"));
 
   // Deleting the child file advances parent LastWriteTime and ChangeTime.
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(dir, kPast, /*is_directory=*/true));
   ASSERT_WIN32_TRUE(::DeleteFileW(child.c_str()));
   ASSERT_NO_FATAL_FAILURE(
       check_parent_times(/*expect_modified=*/true, "child file delete"));
@@ -588,7 +643,8 @@ TEST_F(TimestampsAttrsTest, SetEndOfFileAndTruncateUpdateLastWriteAndArchive) {
       core::WriteFileContents(path, "initial_data_for_eof_truncation"));
   const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
 
-  // Part 1: SetEndOfFile advances LastWriteTime and sets ARCHIVE.
+  // Part 1: SetEndOfFile (shrink) advances LastWriteTime and sets ARCHIVE
+  // (clearing FILE_ATTRIBUTE_NORMAL) while preserving CreationTime.
   ASSERT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_NORMAL, 0u,
                                       FILE_ATTRIBUTE_ARCHIVE));
   ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
@@ -603,9 +659,37 @@ TEST_F(TimestampsAttrsTest, SetEndOfFileAndTruncateUpdateLastWriteAndArchive) {
 
   auto after_eof = helpers::QueryPathBasicInfo(path);
   ASSERT_TRUE(after_eof) << after_eof.Describe();
+  EXPECT_EQ(after_eof.value->creation_time.QuadPart, kPast);
   EXPECT_GT(after_eof.value->last_write_time.QuadPart, kPast);
   EXPECT_GT(after_eof.value->change_time.QuadPart, kPast);
-  EXPECT_NE(after_eof.value->file_attributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
+  EXPECT_EQ(MaskPolicyAttributes(after_eof.value->file_attributes),
+            static_cast<DWORD>(FILE_ATTRIBUTE_ARCHIVE));
+  EXPECT_TRUE(helpers::CheckFileContents(path, "initial_da"));
+
+  // Part 1b: SetEndOfFile (extend) also advances LastWriteTime and sets ARCHIVE
+  // while zero-filling newly exposed bytes.
+  ASSERT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_NORMAL, 0u,
+                                      FILE_ATTRIBUTE_ARCHIVE));
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
+
+  {
+    auto h = core::CreateWin32File(path, GENERIC_WRITE, core::kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    ASSERT_WIN32_TRUE(SeekBegin(h.value->get(), 20));
+    ASSERT_WIN32_TRUE(::SetEndOfFile(h.value->get()));
+  }
+
+  auto after_extend = helpers::QueryPathBasicInfo(path);
+  ASSERT_TRUE(after_extend) << after_extend.Describe();
+  EXPECT_EQ(after_extend.value->creation_time.QuadPart, kPast);
+  EXPECT_GT(after_extend.value->last_write_time.QuadPart, kPast);
+  EXPECT_GT(after_extend.value->change_time.QuadPart, kPast);
+  EXPECT_EQ(MaskPolicyAttributes(after_extend.value->file_attributes),
+            static_cast<DWORD>(FILE_ATTRIBUTE_ARCHIVE));
+  std::string expected_ext = "initial_da";
+  expected_ext.append(10u, '\0');
+  EXPECT_TRUE(helpers::CheckFileContents(path, expected_ext));
 
   // Part 2: TRUNCATE_EXISTING advances LastWriteTime and sets ARCHIVE.
   ASSERT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_NORMAL, 0u,
@@ -620,9 +704,11 @@ TEST_F(TimestampsAttrsTest, SetEndOfFileAndTruncateUpdateLastWriteAndArchive) {
 
   auto after_trunc = helpers::QueryPathBasicInfo(path);
   ASSERT_TRUE(after_trunc) << after_trunc.Describe();
+  EXPECT_EQ(after_trunc.value->creation_time.QuadPart, kPast);
   EXPECT_GT(after_trunc.value->last_write_time.QuadPart, kPast);
   EXPECT_GT(after_trunc.value->change_time.QuadPart, kPast);
-  EXPECT_NE(after_trunc.value->file_attributes & FILE_ATTRIBUTE_ARCHIVE, 0u);
+  EXPECT_EQ(MaskPolicyAttributes(after_trunc.value->file_attributes),
+            static_cast<DWORD>(FILE_ATTRIBUTE_ARCHIVE));
   EXPECT_TRUE(helpers::CheckFileContents(path, ""));
 }
 
@@ -797,10 +883,15 @@ TEST_F(TimestampsAttrsTest, SentinelMinusTwoRestoresTimestampUpdates) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 FileBasicInformation -- negative timestamp values
-// strictly below -2 fail with STATUS_INVALID_PARAMETER.
+// strictly below -2 in any timestamp field fail atomically with
+// STATUS_INVALID_PARAMETER without modifying valid sibling fields.
 TEST_F(TimestampsAttrsTest, InvalidNegativeTimestampLessThanMinusTwoFails) {
   const std::wstring path = TestPath(L"sentinel_invalid.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "bad_sentinel"));
+
+  const int64_t kPast = core::MakeUtcFileTimeInt64(2020, 1, 1);
+  const int64_t kOtherValid = core::MakeUtcFileTimeInt64(2022, 6, 15);
+  ASSERT_TRUE(BackdateAndVerifyAllTimes(path, kPast));
 
   auto h = core::CreateWin32File(
       path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
@@ -808,19 +899,46 @@ TEST_F(TimestampsAttrsTest, InvalidNegativeTimestampLessThanMinusTwoFails) {
   ASSERT_WIN32_OK(h);
 
   nt::FileBasicInfo bad_write{};
+  bad_write.creation_time.QuadPart = kOtherValid;
   bad_write.last_write_time.QuadPart = -3;
   EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_write).status,
                    STATUS_INVALID_PARAMETER);
 
   nt::FileBasicInfo bad_create{};
   bad_create.creation_time.QuadPart = -3;
+  bad_create.last_write_time.QuadPart = kOtherValid;
   EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_create).status,
+                   STATUS_INVALID_PARAMETER);
+
+  nt::FileBasicInfo bad_access{};
+  bad_access.last_access_time.QuadPart = -3;
+  bad_access.last_write_time.QuadPart = kOtherValid;
+  EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_access).status,
+                   STATUS_INVALID_PARAMETER);
+
+  nt::FileBasicInfo bad_change{};
+  bad_change.change_time.QuadPart = -3;
+  bad_change.last_write_time.QuadPart = kOtherValid;
+  EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_change).status,
                    STATUS_INVALID_PARAMETER);
 
   nt::FileBasicInfo bad_deep{};
   bad_deep.last_write_time.QuadPart = -100;
   EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_deep).status,
                    STATUS_INVALID_PARAMETER);
+
+  nt::FileBasicInfo bad_min{};
+  bad_min.creation_time.QuadPart = kOtherValid;
+  bad_min.last_write_time.QuadPart = (std::numeric_limits<LONGLONG>::min)();
+  EXPECT_NT_STATUS(core::SetBasicInfo(h.value->get(), bad_min).status,
+                   STATUS_INVALID_PARAMETER);
+
+  auto after = core::QueryBasicInfo(h.value->get());
+  ASSERT_NT_STATUS(after.status, STATUS_SUCCESS);
+  ASSERT_TRUE(after.value.has_value());
+  EXPECT_EQ(after.value->creation_time.QuadPart, kPast);
+  EXPECT_EQ(after.value->last_write_time.QuadPart, kPast);
+  EXPECT_EQ(after.value->change_time.QuadPart, kPast);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 / Win32 SetFileTime -- directory timestamps set via
@@ -889,7 +1007,8 @@ TEST_F(TimestampsAttrsTest, ArchiveBitSetOnCreateAndWriteAfterClear) {
 
   auto attrs = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(attrs);
-  EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_ARCHIVE, 0u);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs.value),
+            static_cast<DWORD>(FILE_ATTRIBUTE_ARCHIVE));
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
   attrs = core::QueryWin32Attributes(path);
@@ -909,7 +1028,8 @@ TEST_F(TimestampsAttrsTest, ArchiveBitSetOnCreateAndWriteAfterClear) {
 
   attrs = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(attrs);
-  EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_ARCHIVE, 0u);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs.value),
+            static_cast<DWORD>(FILE_ATTRIBUTE_ARCHIVE));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 FileBasicInformation -- FILE_ATTRIBUTE_TEMPORARY
@@ -927,12 +1047,17 @@ TEST_F(TimestampsAttrsTest, TemporaryAndNotContentIndexedAttributes) {
   constexpr DWORD kNci = nt::kFileAttributeNotContentIndexed;
 
   EXPECT_TRUE(SetAndVerifyAttrBitMask(path, kTemp | FILE_ATTRIBUTE_ARCHIVE,
-                                      kTemp, kNci));
-  EXPECT_TRUE(SetAndVerifyAttrBitMask(path, kNci | FILE_ATTRIBUTE_ARCHIVE, kNci,
-                                      kTemp));
-  EXPECT_TRUE(SetAndVerifyAttrBitMask(path, kTemp | kNci, kTemp | kNci, 0u));
+                                      kTemp | FILE_ATTRIBUTE_ARCHIVE,
+                                      kNci | FILE_ATTRIBUTE_NORMAL));
+  EXPECT_TRUE(SetAndVerifyAttrBitMask(path, kNci | FILE_ATTRIBUTE_ARCHIVE,
+                                      kNci | FILE_ATTRIBUTE_ARCHIVE,
+                                      kTemp | FILE_ATTRIBUTE_NORMAL));
   EXPECT_TRUE(
-      SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_ARCHIVE, 0u, kTemp | kNci));
+      SetAndVerifyAttrBitMask(path, kTemp | kNci, kTemp | kNci,
+                              FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL));
+  EXPECT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_ARCHIVE,
+                                      FILE_ATTRIBUTE_ARCHIVE,
+                                      kTemp | kNci | FILE_ATTRIBUTE_NORMAL));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.2 FileBasicInformation -- explicitly calling
@@ -1089,10 +1214,11 @@ TEST_F(TimestampsAttrsTest, SetFileAttributesCannotClearSparseFlag) {
   ASSERT_WIN32_OK(attrs);
   EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
 
-  // SetFileAttributesW(FILE_ATTRIBUTE_NORMAL) must NOT clear SPARSE_FILE.
-  EXPECT_TRUE(SetAndVerifyAttrBitMask(path, FILE_ATTRIBUTE_NORMAL,
-                                      FILE_ATTRIBUTE_SPARSE_FILE,
-                                      FILE_ATTRIBUTE_ARCHIVE));
+  // SetFileAttributesW(FILE_ATTRIBUTE_NORMAL) must NOT clear SPARSE_FILE, and
+  // FILE_ATTRIBUTE_NORMAL must remain clear while SPARSE_FILE is set.
+  EXPECT_TRUE(SetAndVerifyAttrBitMask(
+      path, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE,
+      FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL));
 
   // NtSetInformationFile(FileBasicInformation, FILE_ATTRIBUTE_NORMAL) also
   // must NOT clear SPARSE_FILE.
@@ -1104,17 +1230,20 @@ TEST_F(TimestampsAttrsTest, SetFileAttributesCannotClearSparseFlag) {
 
     nt::FileBasicInfo info{};
     info.file_attributes = FILE_ATTRIBUTE_NORMAL;
-    ASSERT_NT_SUCCESS(core::SetBasicInfo(h.value->get(), info).status);
+    ASSERT_NT_STATUS(core::SetBasicInfo(h.value->get(), info).status,
+                     STATUS_SUCCESS);
 
     auto got = core::QueryBasicInfo(h.value->get());
-    ASSERT_NT_SUCCESS(got.status);
+    ASSERT_NT_STATUS(got.status, STATUS_SUCCESS);
     ASSERT_TRUE(got.value.has_value());
     EXPECT_NE(got.value->file_attributes & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
+    EXPECT_EQ(got.value->file_attributes & FILE_ATTRIBUTE_NORMAL, 0u);
   }
 
   attrs = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(attrs);
   EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
+  EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_NORMAL, 0u);
 
   // FSCTL_SET_SPARSE(FALSE) DOES clear FILE_ATTRIBUTE_SPARSE_FILE.
   {
@@ -1134,6 +1263,8 @@ TEST_F(TimestampsAttrsTest, SetFileAttributesCannotClearSparseFlag) {
   attrs = core::QueryWin32Attributes(path);
   ASSERT_WIN32_OK(attrs);
   EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_SPARSE_FILE, 0u);
+  EXPECT_EQ(MaskPolicyAttributes(*attrs.value),
+            static_cast<DWORD>(FILE_ATTRIBUTE_NORMAL));
 }
 
 // Spec: [MS-FSA] FileRenameInformation -- renaming a file advances its
@@ -1277,4 +1408,4 @@ TEST_F(TimestampsAttrsTest, ReadAdvancesLastAccessTimeWhenUpdatesEnabled) {
 
 void ForceLink_TimestampsAttrs() {}
 
-} // namespace fstest
+}  // namespace fstest

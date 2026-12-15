@@ -7,6 +7,7 @@
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/os_info.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
@@ -26,9 +27,8 @@
 namespace fstest {
 namespace {
 
-::testing::AssertionResult
-CheckStreamsWithSizes(std::wstring_view path,
-                      const std::map<std::wstring, int64_t> &expected) {
+::testing::AssertionResult CheckStreamsWithSizes(
+    std::wstring_view path, const std::map<std::wstring, int64_t> &expected) {
   auto streams = core::ListStreamsWin32(path);
   if (!streams) {
     return ::testing::AssertionFailure()
@@ -142,7 +142,7 @@ bool WaitForWorkersParked(const RenameEnumStressShared &shared, int expected,
   const auto res = core::SetDispositionEx(
       h.value->get(),
       nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
-  if (!nt::NtSuccess(res.status)) {
+  if (res.status != STATUS_SUCCESS) {
     return ::testing::AssertionFailure()
            << "SetDispositionEx(POSIX delete) failed on '"
            << core::WideToUtf8(path)
@@ -396,10 +396,9 @@ struct BackdatedRenameLayout {
   int64_t backdate = 0;
 };
 
-::testing::AssertionResult
-PrepareBackdatedCrossDirRename(std::wstring_view src_parent,
-                               std::wstring_view dst_parent,
-                               BackdatedRenameLayout *out) {
+::testing::AssertionResult PrepareBackdatedCrossDirRename(
+    std::wstring_view src_parent, std::wstring_view dst_parent,
+    BackdatedRenameLayout *out) {
   out->src_parent = std::wstring(src_parent);
   out->dst_parent = std::wstring(dst_parent);
   out->src_file = out->src_parent + L"\\item.dat";
@@ -435,17 +434,25 @@ PrepareBackdatedCrossDirRename(std::wstring_view src_parent,
   return ::testing::AssertionSuccess();
 }
 
+enum class OtherVolumeStatus {
+  kReady,
+  kSkip,
+  kError,
+};
+
 // Creates a scratch directory under the host temp directory when that
 // directory is provably on a different volume than `test_dir` (different
-// volume serial number). Returns false with `*reason` set when no second
-// volume can be determined; cross-volume tests then skip.
-bool AcquireOtherVolumeScratch(std::wstring_view test_dir,
-                               core::ScopedTempDir *out, std::string *reason) {
+// volume serial number). Returns kError when querying `test_dir` itself fails
+// (target volume defect), kSkip when no distinct second volume is available,
+// and kReady on success.
+OtherVolumeStatus AcquireOtherVolumeScratch(std::wstring_view test_dir,
+                                            core::ScopedTempDir *out,
+                                            std::string *reason) {
   auto test_info = core::QueryInfoByPath(test_dir, /*backup_semantics=*/true);
   if (!test_info) {
     *reason = "Cannot query the volume serial number of the test directory: " +
               core::FormatWin32Error(test_info.error);
-    return false;
+    return OtherVolumeStatus::kError;
   }
 
   wchar_t temp_buf[MAX_PATH + 2] = {};
@@ -455,7 +462,7 @@ bool AcquireOtherVolumeScratch(std::wstring_view test_dir,
   const DWORD temp_err = ::GetLastError();
   if (temp_len == 0 || temp_len >= sizeof(temp_buf) / sizeof(temp_buf[0])) {
     *reason = "GetTempPathW failed: " + core::FormatWin32Error(temp_err);
-    return false;
+    return OtherVolumeStatus::kSkip;
   }
   std::wstring temp_root(temp_buf, temp_len);
   while (temp_root.size() > 3 && temp_root.back() == L'\\') {
@@ -464,17 +471,18 @@ bool AcquireOtherVolumeScratch(std::wstring_view test_dir,
 
   auto temp_info = core::QueryInfoByPath(temp_root, /*backup_semantics=*/true);
   if (!temp_info) {
-    *reason = "Cannot query the volume serial number of the host temp "
-              "directory: " +
-              core::FormatWin32Error(temp_info.error);
-    return false;
+    *reason =
+        "Cannot query the volume serial number of the host temp "
+        "directory: " +
+        core::FormatWin32Error(temp_info.error);
+    return OtherVolumeStatus::kSkip;
   }
   if (temp_info.value->dwVolumeSerialNumber ==
       test_info.value->dwVolumeSerialNumber) {
     *reason = "Requires a second volume: the host temp directory '" +
               core::WideToUtf8(temp_root) +
               "' has the same volume serial number as the test directory.";
-    return false;
+    return OtherVolumeStatus::kSkip;
   }
 
   auto dir_res = core::ScopedTempDir::Create(temp_root, L"fstxvol");
@@ -482,13 +490,28 @@ bool AcquireOtherVolumeScratch(std::wstring_view test_dir,
     *reason = "Cannot create a scratch directory on the second volume under '" +
               core::WideToUtf8(temp_root) +
               "': " + core::FormatWin32Error(dir_res.error);
-    return false;
+    return OtherVolumeStatus::kSkip;
   }
   *out = std::move(*dir_res.value);
-  return true;
+  return OtherVolumeStatus::kReady;
 }
 
-} // namespace
+::testing::AssertionResult CheckIsDirectory(std::wstring_view path) {
+  auto attrs = core::QueryWin32Attributes(path);
+  if (!attrs) {
+    return ::testing::AssertionFailure()
+           << "Expected directory '" << core::WideToUtf8(path)
+           << "' to exist: " << core::FormatWin32Error(attrs.error);
+  }
+  if ((*attrs.value & FILE_ATTRIBUTE_DIRECTORY) == 0UL) {
+    return ::testing::AssertionFailure()
+           << "Expected FILE_ATTRIBUTE_DIRECTORY on '" << core::WideToUtf8(path)
+           << "'";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+}  // namespace
 
 void ForceLink_RenameMove() {}
 
@@ -511,13 +534,18 @@ TEST_F(RenameMoveTest, MoveFileBasicReplaceAndReadOnlyTarget) {
   // Colliding without MOVEFILE_REPLACE_EXISTING fails ERROR_ALREADY_EXISTS.
   EXPECT_WIN32_ERROR(::MoveFileExW(bar.c_str(), baz.c_str(), 0),
                      ERROR_ALREADY_EXISTS);
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(bar));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(baz));
+  EXPECT_TRUE(helpers::CheckFileContents(bar, "foo_payload"));
+  EXPECT_TRUE(helpers::CheckFileContents(baz, "baz_payload"));
 
   // Replacing a READONLY target fails ERROR_ACCESS_DENIED.
   EXPECT_WIN32_ERROR(
       ::MoveFileExW(bar.c_str(), baz.c_str(), MOVEFILE_REPLACE_EXISTING),
       ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(helpers::CheckFileContents(bar, "foo_payload"));
+  EXPECT_TRUE(helpers::CheckFileContents(baz, "baz_payload"));
+  auto baz_attrs = core::QueryWin32Attributes(baz);
+  ASSERT_WIN32_OK(baz_attrs);
+  EXPECT_NE(*baz_attrs.value & FILE_ATTRIBUTE_READONLY, 0UL);
 
   ASSERT_WIN32_TRUE(::SetFileAttributesW(baz.c_str(), FILE_ATTRIBUTE_NORMAL));
   ASSERT_WIN32_TRUE(
@@ -537,31 +565,55 @@ TEST_F(RenameMoveTest, MoveDirectoryReplaceFailsAndAfterRemoveSucceeds) {
   const std::wstring foo = TestPath(L"move_dir_basic\\foo");
   const std::wstring bar = TestPath(L"move_dir_basic\\bar");
   const std::wstring baz = TestPath(L"move_dir_basic\\baz");
+  const std::wstring foo_child =
+      TestPath(L"move_dir_basic\\foo\\src_child.dat");
+  const std::wstring bar_child =
+      TestPath(L"move_dir_basic\\bar\\src_child.dat");
+  const std::wstring baz_child =
+      TestPath(L"move_dir_basic\\baz\\src_child.dat");
+  const std::wstring baz_keep = TestPath(L"move_dir_basic\\baz\\keep.dat");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(foo.c_str(), nullptr));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(baz.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(foo_child, "src_dir_child"));
+  ASSERT_WIN32_OK(core::WriteFileContents(baz_keep, "target_dir_child"));
 
   ASSERT_WIN32_TRUE(::MoveFileExW(foo.c_str(), bar.c_str(), 0));
   EXPECT_TRUE(helpers::CheckFileNotFound(foo));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(bar));
+  EXPECT_TRUE(CheckIsDirectory(bar));
+  EXPECT_TRUE(helpers::CheckFileContents(bar_child, "src_dir_child"));
 
+  // Non-empty target directory rejects both plain and REPLACE_EXISTING moves.
   EXPECT_WIN32_ERROR(::MoveFileExW(bar.c_str(), baz.c_str(), 0),
                      ERROR_ALREADY_EXISTS);
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(bar));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(baz));
+  EXPECT_TRUE(CheckIsDirectory(bar));
+  EXPECT_TRUE(CheckIsDirectory(baz));
+  EXPECT_TRUE(helpers::CheckFileContents(baz_keep, "target_dir_child"));
 
   EXPECT_WIN32_ERROR(
       ::MoveFileExW(bar.c_str(), baz.c_str(), MOVEFILE_REPLACE_EXISTING),
       ERROR_ACCESS_DENIED);
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(bar));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(baz));
+  EXPECT_TRUE(CheckIsDirectory(bar));
+  EXPECT_TRUE(CheckIsDirectory(baz));
+  EXPECT_TRUE(helpers::CheckFileContents(bar_child, "src_dir_child"));
+  EXPECT_TRUE(helpers::CheckFileContents(baz_keep, "target_dir_child"));
+
+  // Empty target directory still rejects MOVEFILE_REPLACE_EXISTING.
+  ASSERT_WIN32_TRUE(::DeleteFileW(baz_keep.c_str()));
+  EXPECT_WIN32_ERROR(
+      ::MoveFileExW(bar.c_str(), baz.c_str(), MOVEFILE_REPLACE_EXISTING),
+      ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(CheckIsDirectory(bar));
+  EXPECT_TRUE(CheckIsDirectory(baz));
 
   ASSERT_WIN32_TRUE(::RemoveDirectoryW(baz.c_str()));
   ASSERT_WIN32_TRUE(
       ::MoveFileExW(bar.c_str(), baz.c_str(), MOVEFILE_REPLACE_EXISTING));
   EXPECT_TRUE(helpers::CheckFileNotFound(bar));
-  EXPECT_WIN32_OK(core::QueryWin32Attributes(baz));
+  EXPECT_TRUE(CheckIsDirectory(baz));
+  EXPECT_TRUE(helpers::CheckFileContents(baz_child, "src_dir_child"));
 
+  EXPECT_WIN32_TRUE(::DeleteFileW(baz_child.c_str()));
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(baz.c_str()));
   EXPECT_WIN32_TRUE(::RemoveDirectoryW(dir.c_str()));
 }
@@ -633,9 +685,24 @@ TEST_F(RenameMoveTest, CaseOnlyRenameFileAndDirectory) {
         ::MoveFileExW(p_mix.c_str(), p_alt.c_str(), MOVEFILE_REPLACE_EXISTING));
     EXPECT_TRUE(helpers::CheckDirEntries(sub, {L".", L"..", L"fOo.DaT"}));
 
-    auto idx2 = core::QueryPathFileIndex(p_alt);
-    ASSERT_WIN32_OK(idx2);
-    EXPECT_EQ(*idx2.value, *orig_idx.value);
+    {
+      auto h = core::CreateWin32File(p_alt, GENERIC_READ, core::kShareAll,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+      ASSERT_WIN32_OK(h);
+      auto idx2 = core::GetFileIndex(h.value->get());
+      ASSERT_WIN32_OK(idx2);
+      EXPECT_EQ(*idx2.value, *orig_idx.value);
+
+      auto fp2 = core::QueryFinalPath(h.value->get(),
+                                      VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+      ASSERT_WIN32_OK(fp2);
+      EXPECT_TRUE(fp2.value->ends_with(L"\\fOo.DaT"))
+          << "Final path: " << core::WideToUtf8(*fp2.value);
+
+      auto data = core::ReadAllBytes(h.value->get());
+      ASSERT_WIN32_OK(data);
+      EXPECT_EQ(*data.value, "case_data");
+    }
   }
 
   // Case-only directory rename with flags=0 and with MOVEFILE_REPLACE_EXISTING.
@@ -669,9 +736,21 @@ TEST_F(RenameMoveTest, CaseOnlyRenameFileAndDirectory) {
         ::MoveFileExW(d_up.c_str(), d_mix.c_str(), MOVEFILE_REPLACE_EXISTING));
     EXPECT_TRUE(helpers::CheckDirEntries(parent, {L".", L"..", L"Sub"}));
 
-    auto idx2 = core::QueryPathFileIndex(d_mix, /*backup_semantics=*/true);
-    ASSERT_WIN32_OK(idx2);
-    EXPECT_EQ(*idx2.value, *orig_idx.value);
+    {
+      auto h =
+          core::CreateWin32File(d_mix, FILE_READ_ATTRIBUTES, core::kShareAll,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+      ASSERT_WIN32_OK(h);
+      auto idx2 = core::GetFileIndex(h.value->get());
+      ASSERT_WIN32_OK(idx2);
+      EXPECT_EQ(*idx2.value, *orig_idx.value);
+
+      auto fp = core::QueryFinalPath(h.value->get(),
+                                     VOLUME_NAME_NONE | FILE_NAME_NORMALIZED);
+      ASSERT_WIN32_OK(fp);
+      EXPECT_TRUE(fp.value->ends_with(L"\\Sub"))
+          << "Final path: " << core::WideToUtf8(*fp.value);
+    }
   }
 }
 
@@ -695,6 +774,7 @@ TEST_F(RenameMoveTest, RenamePreservesFileIndexAndData) {
 
   // Same-directory rename.
   ASSERT_WIN32_TRUE(::MoveFileExW(p1.c_str(), p2.c_str(), 0));
+  EXPECT_TRUE(helpers::CheckFileNotFound(p1));
   auto idx2 = core::QueryPathFileIndex(p2);
   ASSERT_WIN32_OK(idx2);
   EXPECT_EQ(*idx2.value, *orig_idx.value);
@@ -706,6 +786,7 @@ TEST_F(RenameMoveTest, RenamePreservesFileIndexAndData) {
 
   // Cross-directory move.
   ASSERT_WIN32_TRUE(::MoveFileExW(p2.c_str(), p3.c_str(), 0));
+  EXPECT_TRUE(helpers::CheckFileNotFound(p2));
   auto idx3 = core::QueryPathFileIndex(p3);
   ASSERT_WIN32_OK(idx3);
   EXPECT_EQ(*idx3.value, *orig_idx.value);
@@ -850,6 +931,10 @@ TEST_F(RenameMoveTest, RenameFileOverExistingDirectoryFails) {
   ASSERT_WIN32_OK(core::WriteFileContents(inside, "dir_child"));
   ASSERT_WIN32_TRUE(::CreateDirectoryW(empty_dir.c_str(), nullptr));
 
+  EXPECT_WIN32_ERROR(::MoveFileExW(file.c_str(), existing_dir.c_str(), 0),
+                     ERROR_ALREADY_EXISTS);
+  EXPECT_WIN32_ERROR(::MoveFileExW(file.c_str(), empty_dir.c_str(), 0),
+                     ERROR_ALREADY_EXISTS);
   EXPECT_WIN32_ERROR(::MoveFileExW(file.c_str(), existing_dir.c_str(),
                                    MOVEFILE_REPLACE_EXISTING),
                      ERROR_ACCESS_DENIED);
@@ -858,7 +943,10 @@ TEST_F(RenameMoveTest, RenameFileOverExistingDirectoryFails) {
       ERROR_ACCESS_DENIED);
 
   EXPECT_TRUE(helpers::CheckFileContents(file, "file_bytes"));
+  EXPECT_TRUE(CheckIsDirectory(existing_dir));
   EXPECT_TRUE(helpers::CheckFileContents(inside, "dir_child"));
+  EXPECT_TRUE(CheckIsDirectory(empty_dir));
+  EXPECT_TRUE(helpers::CheckDirEntries(empty_dir, {L".", L".."}));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 -- replacing a file with a directory fails if
@@ -870,11 +958,15 @@ TEST_F(RenameMoveTest, RenameDirectoryOverExistingFileSemantics) {
   ASSERT_WIN32_TRUE(::CreateDirectoryW(src_dir.c_str(), nullptr));
   ASSERT_WIN32_OK(core::WriteFileContents(dir_item, "dir_item"));
   ASSERT_WIN32_OK(core::WriteFileContents(target_file, "file_stays"));
+  auto src_idx = core::QueryPathFileIndex(src_dir, /*backup_semantics=*/true);
+  ASSERT_WIN32_OK(src_idx);
 
   // Without MOVEFILE_REPLACE_EXISTING, colliding with an existing file fails
   // ERROR_ALREADY_EXISTS and leaves both intact.
   EXPECT_WIN32_ERROR(::MoveFileExW(src_dir.c_str(), target_file.c_str(), 0),
                      ERROR_ALREADY_EXISTS);
+  EXPECT_TRUE(helpers::CheckFileContents(target_file, "file_stays"));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_item, "dir_item"));
 
   // Over a READONLY target file, even MOVEFILE_REPLACE_EXISTING fails
   // ERROR_ACCESS_DENIED.
@@ -883,6 +975,8 @@ TEST_F(RenameMoveTest, RenameDirectoryOverExistingFileSemantics) {
   EXPECT_WIN32_ERROR(::MoveFileExW(src_dir.c_str(), target_file.c_str(),
                                    MOVEFILE_REPLACE_EXISTING),
                      ERROR_ACCESS_DENIED);
+  EXPECT_TRUE(helpers::CheckFileContents(target_file, "file_stays"));
+  EXPECT_TRUE(helpers::CheckFileContents(dir_item, "dir_item"));
   ASSERT_WIN32_TRUE(
       ::SetFileAttributesW(target_file.c_str(), FILE_ATTRIBUTE_NORMAL));
 
@@ -890,9 +984,12 @@ TEST_F(RenameMoveTest, RenameDirectoryOverExistingFileSemantics) {
   // with a directory when MOVEFILE_REPLACE_EXISTING is set.
   ASSERT_WIN32_TRUE(::MoveFileExW(src_dir.c_str(), target_file.c_str(),
                                   MOVEFILE_REPLACE_EXISTING));
-  auto attrs = core::QueryWin32Attributes(target_file);
-  ASSERT_WIN32_OK(attrs);
-  EXPECT_NE(*attrs.value & FILE_ATTRIBUTE_DIRECTORY, 0UL);
+  EXPECT_TRUE(helpers::CheckFileNotFound(src_dir));
+  EXPECT_TRUE(CheckIsDirectory(target_file));
+  auto moved_idx =
+      core::QueryPathFileIndex(target_file, /*backup_semantics=*/true);
+  ASSERT_WIN32_OK(moved_idx);
+  EXPECT_EQ(*moved_idx.value, *src_idx.value);
   EXPECT_TRUE(
       helpers::CheckFileContents(target_file + L"\\item.dat", "dir_item"));
 }
@@ -961,6 +1058,64 @@ TEST_F(RenameMoveTest, NtFileRenameInfoRootDirectoryRelative) {
   EXPECT_TRUE(helpers::CheckFileContents(dst_file, "relative_rename_bytes"));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.42 -- FileRenameInformation with
+// RootDirectory == NULL and a bare filename renames a file or directory within
+// its existing parent directory, preserving FileIndex and contents.
+TEST_F(RenameMoveTest, NtFileRenameInfoBareFilenameSameDir) {
+  const std::wstring parent = TestPath(L"bare_ren_parent");
+  const std::wstring src_file = TestPath(L"bare_ren_parent\\orig.dat");
+  const std::wstring dst_file = TestPath(L"bare_ren_parent\\renamed.dat");
+  const std::wstring src_dir = TestPath(L"bare_ren_parent\\orig_dir");
+  const std::wstring dst_dir = TestPath(L"bare_ren_parent\\renamed_dir");
+  const std::wstring src_child =
+      TestPath(L"bare_ren_parent\\orig_dir\\child.dat");
+  const std::wstring dst_child =
+      TestPath(L"bare_ren_parent\\renamed_dir\\child.dat");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(parent.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(src_file, "bare_file_payload"));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(src_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(src_child, "bare_dir_child"));
+
+  auto file_idx = core::QueryPathFileIndex(src_file);
+  auto dir_idx = core::QueryPathFileIndex(src_dir, /*backup_semantics=*/true);
+  ASSERT_WIN32_OK(file_idx);
+  ASSERT_WIN32_OK(dir_idx);
+
+  {
+    auto h_file =
+        core::CreateWin32File(src_file, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_file);
+    auto ren = core::SetRenameInfo(h_file.value->get(), L"renamed.dat",
+                                   /*root_dir=*/nullptr,
+                                   /*replace_if_exists=*/false);
+    ASSERT_NT_STATUS(ren.status, STATUS_SUCCESS);
+  }
+  EXPECT_TRUE(helpers::CheckFileNotFound(src_file));
+  EXPECT_TRUE(helpers::CheckFileContents(dst_file, "bare_file_payload"));
+  auto new_file_idx = core::QueryPathFileIndex(dst_file);
+  ASSERT_WIN32_OK(new_file_idx);
+  EXPECT_EQ(*new_file_idx.value, *file_idx.value);
+
+  {
+    auto h_dir =
+        core::CreateWin32File(src_dir, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(h_dir);
+    auto ren = core::SetRenameInfo(h_dir.value->get(), L"renamed_dir",
+                                   /*root_dir=*/nullptr,
+                                   /*replace_if_exists=*/false);
+    ASSERT_NT_STATUS(ren.status, STATUS_SUCCESS);
+  }
+  EXPECT_TRUE(helpers::CheckFileNotFound(src_dir));
+  EXPECT_TRUE(CheckIsDirectory(dst_dir));
+  EXPECT_TRUE(helpers::CheckFileContents(dst_child, "bare_dir_child"));
+  auto new_dir_idx =
+      core::QueryPathFileIndex(dst_dir, /*backup_semantics=*/true);
+  ASSERT_WIN32_OK(new_dir_idx);
+  EXPECT_EQ(*new_dir_idx.value, *dir_idx.value);
+}
+
 // Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.42 -- non-POSIX rename with
 // ReplaceIfExists=TRUE fails STATUS_ACCESS_DENIED when target is open.
 TEST_F(RenameMoveTest, FileRenameInfoReplaceOpenTargetNonPosixFails) {
@@ -993,6 +1148,7 @@ TEST_F(RenameMoveTest, FileRenameInfoReplaceOpenTargetNonPosixFails) {
 // replaces an open target while its existing handle retains original bytes.
 TEST_F(RenameMoveTest, FileRenameInfoExPosixReplaceOpenTarget) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring src = TestPath(L"posix_ren_src.dat");
   const std::wstring dst = TestPath(L"posix_ren_dst.dat");
@@ -1614,12 +1770,65 @@ TEST_F(RenameMoveTest, RenamePreservesAlternateDataStreams) {
   EXPECT_TRUE(CheckStreamsWithSizes(final_path, expected_streams));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.42 -- non-POSIX rename with
+// ReplaceIfExists=TRUE fails STATUS_ACCESS_DENIED when the target has both an
+// open handle and an active data-mapped view, leaving both files and the view
+// intact.
+TEST_F(RenameMoveTest, FileRenameInfoReplaceMappedTargetNonPosixFails) {
+  const std::wstring src = TestPath(L"nonposix_map_src.dat");
+  const std::wstring target = TestPath(L"nonposix_map_target.dat");
+  const std::wstring nt_target = TestNtPath(L"nonposix_map_target.dat");
+  const std::string src_bytes = "nonposix_replacement_bytes";
+  const std::string tgt_bytes = "nonposix_mapped_old_target";
+  ASSERT_WIN32_OK(core::WriteFileContents(src, src_bytes));
+  ASSERT_WIN32_OK(core::WriteFileContents(target, tgt_bytes));
+
+  auto h_target = core::CreateWin32File(target, GENERIC_READ | GENERIC_WRITE,
+                                        core::kShareAll, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_target);
+
+  // Declare h_map before view so RAII unmaps view before closing h_map.
+  ::SetLastError(ERROR_SUCCESS);
+  core::UniqueHandle h_map(::CreateFileMappingW(h_target.value->get(), nullptr,
+                                                PAGE_READWRITE, 0, 0, nullptr));
+  const DWORD map_err = ::GetLastError();
+  ASSERT_TRUE(h_map.valid()) << core::FormatWin32Error(map_err);
+
+  ::SetLastError(ERROR_SUCCESS);
+  core::UniqueViewOfFile view(
+      ::MapViewOfFile(h_map.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
+  const DWORD view_err = ::GetLastError();
+  ASSERT_TRUE(view) << core::FormatWin32Error(view_err);
+
+  auto h_src = core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_src);
+
+  auto non_posix = core::SetRenameInfo(h_src.value->get(), nt_target, nullptr,
+                                       /*replace_if_exists=*/true);
+  EXPECT_NT_STATUS(non_posix.status, STATUS_ACCESS_DENIED);
+
+  const std::string mapped_bytes(static_cast<const char *>(view.get()),
+                                 tgt_bytes.size());
+  EXPECT_EQ(mapped_bytes, tgt_bytes);
+
+  h_src.value->reset();
+  view.reset();
+  h_map.reset();
+  h_target.value->reset();
+
+  EXPECT_TRUE(helpers::CheckFileContents(src, src_bytes));
+  EXPECT_TRUE(helpers::CheckFileContents(target, tgt_bytes));
+}
+
 // Spec: [MS-FSA] 2.1.5.15.12 / [MS-FSCC] 2.4.43 (Win10 1809+) --
 // FileRenameInformationEx with POSIX_SEMANTICS | REPLACE_IF_EXISTS replaces a
 // target that has both an open handle and an active data-mapped view while
 // keeping the old mapped view and open handle intact.
 TEST_F(RenameMoveTest, PosixRenameReplacesDataMappedTarget) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring src = TestPath(L"posix_map_src.dat");
   const std::wstring target = TestPath(L"posix_map_target.dat");
@@ -1656,15 +1865,10 @@ TEST_F(RenameMoveTest, PosixRenameReplacesDataMappedTarget) {
   auto src_idx = core::GetFileIndex(h_src.value->get());
   ASSERT_WIN32_OK(src_idx);
 
-  // Non-POSIX replace fails while target handle is open.
-  auto non_posix = core::SetRenameInfo(h_src.value->get(), nt_target, nullptr,
-                                       /*replace_if_exists=*/true);
-  ASSERT_NT_STATUS(non_posix.status, STATUS_ACCESS_DENIED);
-
   // POSIX rename replaces the open + data-mapped target cleanly.
-  auto posix_ren = core::SetRenameInfoEx(h_src.value->get(), nt_target, nullptr,
-                                         nt::kFileRenameReplaceIfExists |
-                                             nt::kFileRenamePosixSemantics);
+  auto posix_ren = core::SetRenameInfoEx(
+      h_src.value->get(), nt_target, nullptr,
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics);
   ASSERT_NT_STATUS(posix_ren.status, STATUS_SUCCESS);
   h_src.value->reset();
 
@@ -2111,10 +2315,13 @@ TEST_F(RenameMoveTest, ConcurrentFileRenameInfoExAndCreateStress) {
 // the control for the MOVEFILE_COPY_ALLOWED tests below.)
 TEST_F(RenameMoveTest, CrossVolumeMoveWithoutCopyAllowedFailsNotSameDevice) {
   core::ScopedTempDir other;
-  std::string skip_reason;
-  if (!AcquireOtherVolumeScratch(TempDir().Path(), &other, &skip_reason)) {
+  std::string reason;
+  const OtherVolumeStatus other_st =
+      AcquireOtherVolumeScratch(TempDir().Path(), &other, &reason);
+  ASSERT_NE(other_st, OtherVolumeStatus::kError) << reason;
+  if (other_st == OtherVolumeStatus::kSkip) {
     RecordSkipCategory("volume_policy");
-    GTEST_SKIP() << skip_reason;
+    GTEST_SKIP() << reason;
   }
 
   const std::wstring src = TestPath(L"xvol_plain_src.dat");
@@ -2132,7 +2339,10 @@ TEST_F(RenameMoveTest, CrossVolumeMoveWithoutCopyAllowedFailsNotSameDevice) {
         core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     ASSERT_WIN32_OK(h_src);
-    auto nt_ren = core::SetRenameInfo(h_src.value->get(), L"\\??\\" + dst,
+    auto dst_nt = core::DosPathToNtPath(dst);
+    ASSERT_NT_STATUS(dst_nt.status, STATUS_SUCCESS);
+    ASSERT_TRUE(dst_nt.value.has_value());
+    auto nt_ren = core::SetRenameInfo(h_src.value->get(), *dst_nt.value,
                                       nullptr, /*replace_if_exists=*/false);
     EXPECT_NT_STATUS(nt_ren.status, STATUS_NOT_SAME_DEVICE);
   }
@@ -2145,10 +2355,13 @@ TEST_F(RenameMoveTest, CrossVolumeMoveWithoutCopyAllowedFailsNotSameDevice) {
 // volume under test copies it to the other volume and then deletes the source.
 TEST_F(RenameMoveTest, CrossVolumeMoveCopyAllowedOutOfVolumeDeletesSource) {
   core::ScopedTempDir other;
-  std::string skip_reason;
-  if (!AcquireOtherVolumeScratch(TempDir().Path(), &other, &skip_reason)) {
+  std::string reason;
+  const OtherVolumeStatus other_st =
+      AcquireOtherVolumeScratch(TempDir().Path(), &other, &reason);
+  ASSERT_NE(other_st, OtherVolumeStatus::kError) << reason;
+  if (other_st == OtherVolumeStatus::kSkip) {
     RecordSkipCategory("volume_policy");
-    GTEST_SKIP() << skip_reason;
+    GTEST_SKIP() << reason;
   }
 
   const std::wstring src = TestPath(L"xvol_out_src.dat");
@@ -2167,10 +2380,13 @@ TEST_F(RenameMoveTest, CrossVolumeMoveCopyAllowedOutOfVolumeDeletesSource) {
 // and removes the source.
 TEST_F(RenameMoveTest, CrossVolumeMoveCopyAllowedIntoVolumeCreatesTarget) {
   core::ScopedTempDir other;
-  std::string skip_reason;
-  if (!AcquireOtherVolumeScratch(TempDir().Path(), &other, &skip_reason)) {
+  std::string reason;
+  const OtherVolumeStatus other_st =
+      AcquireOtherVolumeScratch(TempDir().Path(), &other, &reason);
+  ASSERT_NE(other_st, OtherVolumeStatus::kError) << reason;
+  if (other_st == OtherVolumeStatus::kSkip) {
     RecordSkipCategory("volume_policy");
-    GTEST_SKIP() << skip_reason;
+    GTEST_SKIP() << reason;
   }
 
   const std::wstring src = other.ChildPath(L"xvol_in_src.dat");
@@ -2243,7 +2459,9 @@ TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
   };
   auto sib_proc = [](LPVOID param) -> DWORD {
     auto *ctx = static_cast<SiblingWorkerCtx *>(param);
-    ::WaitForSingleObject(ctx->shared->start_event.get(), 10000);
+    if (!WaitForStressStart(*ctx->shared)) {
+      return 0;
+    }
     for (int i = 0;
          i < 2000 && !ctx->shared->stop.load(std::memory_order_acquire); ++i) {
       const std::wstring p = ctx->dir + L"\\w" +
@@ -2272,6 +2490,8 @@ TEST_F(RenameMoveTest, RenameSubtreeWithDirtyCachedAndUnmappedSections) {
     ASSERT_TRUE(workers[i].Start(sib_proc, std::move(ctx)));
   }
 
+  EXPECT_TRUE(WaitForWorkersParked(*shared, /*expected=*/2, 5000))
+      << "Not all sibling create workers parked before start";
   ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
   for (int i = 0; i < 10; ++i) {
     ASSERT_WIN32_TRUE(::MoveFileExW(sub_a.c_str(), sub_b.c_str(), 0))
@@ -2362,7 +2582,9 @@ TEST_F(RenameMoveTest, RenameSubtreeWithMixedCaseDirtyUnmappedSection) {
 // complete cleanly across handle close.
 TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
+  constexpr int kIterations = 15;
   const std::wstring dir = TestPath(L"replace_chain_dir");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
   const std::wstring path_a = dir + L"\\a.dat";
@@ -2375,6 +2597,14 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
   const std::wstring nt_d = TestNtPath(L"replace_chain_dir\\d.dat");
   const ULONG kPosixReplace =
       nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+
+  auto create_new_file = [](const std::wstring &p, std::string_view data) {
+    auto h = core::CreateWin32File(p, GENERIC_WRITE, core::kShareAll,
+                                   CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h) << core::WideToUtf8(p);
+    ASSERT_WIN32_OK(
+        core::WriteAllBytes(h.value->get(), data.data(), data.size()));
+  };
 
   auto shared = std::make_shared<RenameEnumStressShared>();
   shared->start_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -2398,10 +2628,10 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
       << "Opener worker did not park before start";
   ASSERT_WIN32_TRUE(::SetEvent(shared->start_event.get()));
 
-  for (int i = 0; i < 15; ++i) {
-    ASSERT_WIN32_OK(core::WriteFileContents(path_a, "payload_a"));
-    ASSERT_WIN32_OK(core::WriteFileContents(path_b, "payload_b"));
-    ASSERT_WIN32_OK(core::WriteFileContents(path_c, "payload_c"));
+  for (int i = 0; i < kIterations; ++i) {
+    ASSERT_NO_FATAL_FAILURE(create_new_file(path_a, "payload_a"));
+    ASSERT_NO_FATAL_FAILURE(create_new_file(path_b, "payload_b"));
+    ASSERT_NO_FATAL_FAILURE(create_new_file(path_c, "payload_c"));
 
     auto h_b = core::CreateWin32File(
         path_b, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
@@ -2420,7 +2650,16 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
     ASSERT_WIN32_OK(r2);
     ASSERT_NT_STATUS(*r2.value, STATUS_SUCCESS) << "iter=" << i;
 
-    // Displaced single-link handles remain readable until closed.
+    // Displaced single-link handles remain readable and queryable until closed.
+    auto std_b = core::QueryStandardInfo(h_b.value->get());
+    ASSERT_NT_STATUS(std_b.status, STATUS_SUCCESS);
+    EXPECT_EQ(std_b.value->delete_pending, TRUE);
+    EXPECT_EQ(std_b.value->number_of_links, 0UL);
+    auto std_c = core::QueryStandardInfo(h_c.value->get());
+    ASSERT_NT_STATUS(std_c.status, STATUS_SUCCESS);
+    EXPECT_EQ(std_c.value->delete_pending, TRUE);
+    EXPECT_EQ(std_c.value->number_of_links, 0UL);
+
     auto rd_b = core::ReadAllBytes(h_b.value->get());
     ASSERT_WIN32_OK(rd_b);
     EXPECT_EQ(*rd_b.value, "payload_b");
@@ -2429,7 +2668,7 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
     EXPECT_EQ(*rd_c.value, "payload_c");
 
     // Re-create at the vacated source path while replaced handles remain open.
-    ASSERT_WIN32_OK(core::WriteFileContents(path_a, "fresh_a"));
+    ASSERT_NO_FATAL_FAILURE(create_new_file(path_a, "fresh_a"));
 
     // Attempt re-renaming the displaced 0-link handle; NTFS rejects with
     // STATUS_ACCESS_DENIED.
@@ -2439,9 +2678,13 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
 
     h_b.value->reset();
     h_c.value->reset();
+    EXPECT_TRUE(helpers::CheckFileNotFound(path_b));
+    EXPECT_TRUE(helpers::CheckFileNotFound(path_d));
+    EXPECT_TRUE(
+        helpers::CheckDirEntries(dir, {L".", L"..", L"a.dat", L"c.dat"}));
     EXPECT_TRUE(helpers::CheckFileContents(path_c, "payload_a"));
     EXPECT_TRUE(helpers::CheckFileContents(path_a, "fresh_a"));
-    if (i == 14) {
+    if (i == kIterations - 1) {
       // Wait before unlinking path_a and path_c so the opener still has live
       // targets if the loop outran it.
       WaitForOpenerParticipation(*shared, {opener_ctx},
@@ -2449,7 +2692,9 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
     }
     ASSERT_TRUE(PosixDeleteFile(path_a, /*ignore_missing=*/false));
     ASSERT_TRUE(PosixDeleteFile(path_c, /*ignore_missing=*/false));
-    static_cast<void>(PosixDeleteFile(path_d, /*ignore_missing=*/true));
+    ASSERT_TRUE(PosixDeleteFile(path_d, /*ignore_missing=*/true));
+    EXPECT_TRUE(helpers::CheckFileNotFound(path_a));
+    EXPECT_TRUE(helpers::CheckFileNotFound(path_c));
   }
 
   shared->stop.store(true, std::memory_order_release);
@@ -2460,4 +2705,4 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
       << "opener completed zero successful opens";
 }
 
-} // namespace fstest
+}  // namespace fstest

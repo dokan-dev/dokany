@@ -68,6 +68,7 @@ TEST_F(CreateOpenTest, AccessMaskEnforcementReadOnlyAndWriteOnly) {
     const char buf[] = "nope";
     EXPECT_WIN32_ERROR(::WriteFile(h.value->get(), buf, 4, &written, nullptr),
                        ERROR_ACCESS_DENIED);
+    EXPECT_TRUE(helpers::CheckFileContents(path, "hello world"));
   }
 
   // Write-only handle: WriteFile OK, ReadFile -> ERROR_ACCESS_DENIED.
@@ -88,6 +89,7 @@ TEST_F(CreateOpenTest, AccessMaskEnforcementReadOnlyAndWriteOnly) {
         ::WriteFile(h.value->get(), update, 5, &written, nullptr));
     EXPECT_EQ(written, 5UL);
   }
+  EXPECT_TRUE(helpers::CheckFileContents(path, "HELLO world"));
 
   // Metadata-only handle (FILE_READ_ATTRIBUTES): GetByHandleInfo OK,
   // ReadFile and WriteFile both fail ERROR_ACCESS_DENIED.
@@ -98,7 +100,7 @@ TEST_F(CreateOpenTest, AccessMaskEnforcementReadOnlyAndWriteOnly) {
 
     auto info = core::GetByHandleInfo(h.value->get());
     ASSERT_WIN32_OK(info);
-    EXPECT_EQ(info.value->nFileSizeLow, 11UL);
+    EXPECT_EQ(core::FileSizeOf(*info.value), 11ULL);
 
     char buf[16]{};
     DWORD transferred = 0;
@@ -109,6 +111,7 @@ TEST_F(CreateOpenTest, AccessMaskEnforcementReadOnlyAndWriteOnly) {
         ::WriteFile(h.value->get(), "x", 1, &transferred, nullptr),
         ERROR_ACCESS_DENIED);
   }
+  EXPECT_TRUE(helpers::CheckFileContents(path, "HELLO world"));
 }
 
 // Spec: [MS-FSA] 2.1.5.1.2.2 -- FILE_READ_ATTRIBUTES and zero-access metadata
@@ -132,7 +135,7 @@ TEST_F(CreateOpenTest, ShareModeAttributeOnlyHandleBypassesDataShare) {
   ASSERT_WIN32_OK(h_attr);
   auto info1 = core::GetByHandleInfo(h_attr.value->get());
   ASSERT_WIN32_OK(info1);
-  EXPECT_EQ(info1.value->nFileSizeLow, 4UL);
+  EXPECT_EQ(core::FileSizeOf(*info1.value), 4ULL);
   h_attr.value->reset();
 
   auto h_zero =
@@ -140,7 +143,7 @@ TEST_F(CreateOpenTest, ShareModeAttributeOnlyHandleBypassesDataShare) {
   ASSERT_WIN32_OK(h_zero);
   auto info2 = core::GetByHandleInfo(h_zero.value->get());
   ASSERT_WIN32_OK(info2);
-  EXPECT_EQ(info2.value->nFileSizeLow, 4UL);
+  EXPECT_EQ(core::FileSizeOf(*info2.value), 4ULL);
   char buf[8]{};
   DWORD bytes_read = 0;
   EXPECT_WIN32_ERROR(
@@ -347,6 +350,18 @@ TEST_F(CreateOpenTest, CreateFileDeleteOnCloseLifecycle) {
     EXPECT_FALSE(fail_del);
     EXPECT_WIN32_ERROR_CODE(fail_del.error, ERROR_ACCESS_DENIED);
 
+    // Also assert native STATUS_CANNOT_DELETE directly, since Win32 maps both
+    // STATUS_ACCESS_DENIED and STATUS_CANNOT_DELETE to ERROR_ACCESS_DENIED.
+    auto nt_fail_del = core::NtCreateFilePath(
+        TestNtPath(L"doc_ro.dat"), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileDeleteOnClose);
+    EXPECT_FALSE(nt_fail_del);
+    EXPECT_NT_STATUS(nt_fail_del.status, STATUS_CANNOT_DELETE);
+    if (nt_fail_del) {
+      nt_fail_del.value->reset();
+    }
+
     // The same open without FILE_FLAG_DELETE_ON_CLOSE succeeds, so the denial
     // above is attributable to delete-on-close alone.
     auto plain_del = core::CreateWin32File(path, DELETE | FILE_READ_ATTRIBUTES,
@@ -450,12 +465,14 @@ TEST_F(CreateOpenTest, NtCreateFileRelativeToDirectoryHandle) {
       nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
       FILE_ATTRIBUTE_DIRECTORY);
   ASSERT_NT_STATUS(nested_dir.status, STATUS_SUCCESS);
+  EXPECT_EQ(nested_dir.information, nt::kFileCreated);
   nested_dir.value->reset();
 
   auto deep_file = core::OpenRelative(
       dir_h.value->get(), L"nested\\deep.dat", GENERIC_WRITE | SYNCHRONIZE,
       core::kShareAll, nt::kFileCreate, kSyncFile);
   ASSERT_NT_STATUS(deep_file.status, STATUS_SUCCESS);
+  EXPECT_EQ(deep_file.information, nt::kFileCreated);
   ASSERT_WIN32_OK(core::WriteAllBytes(deep_file.value->get(), "deep", 4));
   deep_file.value->reset();
   dir_h.value->reset();
@@ -528,9 +545,9 @@ TEST_F(CreateOpenTest, ReadOnlyDirectoryAllowsChildCreateModifyDelete) {
 
   auto dir_attrs = core::QueryWin32Attributes(dir);
   ASSERT_WIN32_OK(dir_attrs);
-  EXPECT_EQ(*dir_attrs.value &
-                (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
-            DWORD{FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY});
+  EXPECT_EQ(
+      *dir_attrs.value & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
+      DWORD{FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY});
 
   const std::wstring child = TestPath(L"ro_dir\\child.dat");
 
@@ -597,7 +614,7 @@ TEST_F(CreateOpenTest,
 
     auto info = core::GetByHandleInfo(h_zero.value->get());
     ASSERT_WIN32_OK(info);
-    EXPECT_EQ(info.value->nFileSizeLow, 12UL);
+    EXPECT_EQ(core::FileSizeOf(*info.value), 12ULL);
 
     char buf[8]{};
     DWORD bytes_read = 0;
@@ -633,7 +650,7 @@ TEST_F(CreateOpenTest,
 
   auto info = core::GetByHandleInfo(h_zero.value->get());
   ASSERT_WIN32_OK(info);
-  EXPECT_EQ(info.value->nFileSizeLow, 12UL);
+  EXPECT_EQ(core::FileSizeOf(*info.value), 12ULL);
   h_zero.value->reset();
 
   auto reset_res =
@@ -885,6 +902,22 @@ TEST_F(CreateOpenTest, RestorePrivilegeBypassesWriteDenyDacl) {
   auto write_res = core::WriteAllBytes(h_restore.value->get(), kUpdatedPayload,
                                        sizeof(kUpdatedPayload) - 1);
   ASSERT_WIN32_OK(write_res);
+
+  // Also verify attribute writes succeed through the SeRestorePrivilege handle.
+  nt::FileBasicInfo set_hidden{};
+  set_hidden.file_attributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
+  ASSERT_NT_STATUS(
+      core::SetBasicInfo(h_restore.value->get(), set_hidden).status,
+      STATUS_SUCCESS);
+  auto attrs_hidden = core::QueryWin32Attributes(path);
+  ASSERT_WIN32_OK(attrs_hidden);
+  EXPECT_NE(*attrs_hidden.value & FILE_ATTRIBUTE_HIDDEN, 0UL);
+  nt::FileBasicInfo clear_hidden{};
+  clear_hidden.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+  ASSERT_NT_STATUS(
+      core::SetBasicInfo(h_restore.value->get(), clear_hidden).status,
+      STATUS_SUCCESS);
+
   h_restore.value->reset();
   restore_priv.Restore();
 
@@ -1000,4 +1033,4 @@ TEST_F(CreateOpenTest, DirectoryAndNonDirectoryOptionsAreMutuallyExclusive) {
   EXPECT_TRUE(helpers::CheckFileNotFound(TestPath(L"mut_excl.dat")));
 }
 
-} // namespace fstest
+}  // namespace fstest
