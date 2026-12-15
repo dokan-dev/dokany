@@ -2,10 +2,14 @@ name: Cleanup PR Caches
 
 # 1. On same-repo PR close/merge (pull_request: [closed]): cancels any in-flight
 #    pull_request workflow runs for that PR and deletes Actions caches scoped to
-#    refs/pull/<N>/merge so a mid-bake VM image job (or SonarCloud/docs job)
-#    cannot finish later and leave orphaned caches. Uses pull_request instead of
-#    pull_request_target (blocked by default on public repositories since
-#    December 2026) and skips fork PRs whose pull_request token is read-only.
+#    refs/pull/<N>/merge so a mid-bake VM image, SonarCloud, or docs job cannot
+#    finish later and leave orphaned caches. Re-checks that the PR is still
+#    closed before querying runs, before each cancel, and before deleting
+#    caches; on reopen or PR-state lookup failure it skips remaining cleanup
+#    safely and leaves any leftover closed-PR caches to prune-master-caches.
+#    Uses pull_request instead of pull_request_target (blocked by default on
+#    public repositories since December 2026) and skips fork PRs whose
+#    pull_request token is read-only.
 # 2. On master Build and Test completion / daily schedule / manual dispatch:
 #    prunes superseded Actions caches on refs/heads/master (keeping the newest
 #    entry per logical cache family, or 2 for fstest-tools-bin and msys2, and
@@ -40,6 +44,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -70,6 +75,34 @@ jobs:
             echo "ERROR: invalid PR head repository '$PR_HEAD_REPO'" >&2
             exit 1
           fi
+
+          # Re-check live PR state at each phase instead of filtering runs by
+          # created_at <= closed_at (1s granularity, async run creation can
+          # stamp a pre-close run after closed_at, and re-runs keep attempt 1's
+          # created_at). Fail safe on lookup errors or unexpected states;
+          # prune-master-caches sweeps any leftover closed-PR caches afterward.
+          ensure_pr_still_closed() {
+            local phase="$1"
+            local pr_state=""
+            if ! pr_state=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.state' 2>&1); then
+              echo "::warning::Failed to query state of PR #${PR_NUMBER} (${phase}); skipping remaining cleanup: ${pr_state}"
+              exit 0
+            fi
+            case "$pr_state" in
+              closed)
+                ;;
+              open)
+                echo "PR #${PR_NUMBER} is open (${phase}); skipping remaining cleanup."
+                exit 0
+                ;;
+              *)
+                echo "::warning::Unexpected state '${pr_state}' for PR #${PR_NUMBER} (${phase}); skipping remaining cleanup."
+                exit 0
+                ;;
+            esac
+          }
+
+          ensure_pr_still_closed "before querying runs"
 
           # GitHub's Actions API clears .pull_requests on closed/merged same-repo
           # PRs once the branch is deleted (and leaves it empty for fork PRs).
@@ -126,6 +159,7 @@ jobs:
 
           cancelled_ids=()
           for run_id in "${cancel_ids[@]}"; do
+            ensure_pr_still_closed "before cancelling run ${run_id}"
             echo "Cancelling in-flight run ${run_id} for PR #${PR_NUMBER}"
             cancel_state="failed"
             for attempt in 1 2 3; do
@@ -177,6 +211,7 @@ jobs:
             done
           fi
 
+          ensure_pr_still_closed "before deleting caches"
           ref="refs/pull/${PR_NUMBER}/merge"
           echo "Cleaning up Actions caches for ${ref}"
           gh cache delete --all --ref "$ref" --succeed-on-no-caches
