@@ -267,12 +267,14 @@ VOID CleanupPool() {
 /////////////////// DOKAN_IO_BATCH ///////////////////
 PDOKAN_IO_BATCH PopIoBatchBuffer() {
   PDOKAN_IO_BATCH ioBatch = NULL;
+  HANDLE overlappedEvent = NULL;
   EnterCriticalSection(&g_IoBatchBufferCriticalSection);
   {
     if (DokanVector_GetCount(g_IoBatchBufferPool) > 0) {
       ioBatch =
           *(PDOKAN_IO_BATCH *)DokanVector_GetLastItem(g_IoBatchBufferPool);
       DokanVector_PopBack(g_IoBatchBufferPool);
+      overlappedEvent = ioBatch->OverlappedEvent;
     }
   }
   LeaveCriticalSection(&g_IoBatchBufferCriticalSection);
@@ -282,12 +284,33 @@ PDOKAN_IO_BATCH PopIoBatchBuffer() {
   if (ioBatch) {
     RtlZeroMemory(ioBatch, FIELD_OFFSET(DOKAN_IO_BATCH, EventContext));
     ioBatch->PoolAllocated = TRUE;
+    ioBatch->OverlappedEvent = overlappedEvent;
   }
   return ioBatch;
 }
 
+DWORD EnsureIoBatchOverlappedEvent(_Inout_ PDOKAN_IO_BATCH IoBatch,
+                                   _Out_ PHANDLE Event) {
+  *Event = NULL;
+  if (!IoBatch->PoolAllocated) {
+    return ERROR_SUCCESS;
+  }
+  if (IoBatch->OverlappedEvent == NULL) {
+    IoBatch->OverlappedEvent = CreateEventW(NULL, /*bManualReset=*/TRUE,
+                                            /*bInitialState=*/FALSE, NULL);
+    if (IoBatch->OverlappedEvent == NULL) {
+      return GetLastError();
+    }
+  }
+  *Event = IoBatch->OverlappedEvent;
+  return ERROR_SUCCESS;
+}
+
 VOID FreeIoBatchBuffer(PDOKAN_IO_BATCH IoBatch) {
   if (IoBatch) {
+    if (IoBatch->OverlappedEvent != NULL) {
+      CloseHandle(IoBatch->OverlappedEvent);
+    }
     free(IoBatch);
   }
 }

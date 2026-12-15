@@ -345,7 +345,11 @@ typedef struct _VOLUME_METRICS {
 // Non-zero OutputBufferLength below sizeof(EVENT_CONTEXT) fails with
 // STATUS_BUFFER_TOO_SMALL before completing any reply; without this flag,
 // OutputBufferLength below sizeof(EVENT_CONTEXT) skips waiting and returns
-// STATUS_SUCCESS with 0 bytes after completing any reply.
+// STATUS_SUCCESS with 0 bytes after completing any reply. When
+// OutputBufferLength >= sizeof(EVENT_CONTEXT) is smaller than every queued
+// event (on either non-blocking or blocking pulls, including parked IRPs), the
+// IRP completes with STATUS_BUFFER_TOO_SMALL and 0 bytes after any reply frame
+// has already been applied, leaving the events queued for a larger pull.
 #define DOKAN_EVENT_INFO_NONBLOCKING 1u
 
 // Reply frame sent to the driver (and returned by FSCTL_GET_ACCESS_TOKEN).

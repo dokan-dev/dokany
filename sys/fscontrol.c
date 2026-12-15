@@ -389,32 +389,31 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   return STATUS_INVALID_DEVICE_REQUEST;
 }
 
-NTSTATUS PullEvents(__in PREQUEST_CONTEXT RequestContext,
-                    __in PIRP_LIST NotifyEvent) {
+VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
+                           __in ULONG OutputBufferLength) {
+  PIRP_LIST notifyEvent = &Dcb->NotifyEvent;
   PDRIVER_EVENT_CONTEXT workItem = NULL;
   PDRIVER_EVENT_CONTEXT alreadySeenWorkItem = NULL;
   PLIST_ENTRY workItemListEntry = NULL;
-  KIRQL workQueueIrql;
   ULONG workItemBytes = 0;
-  ULONG currentIoctlBufferBytesRemaining =
-      RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-  PCHAR currentIoctlBuffer =
-      (PCHAR)RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  ULONG currentIoctlBufferBytesRemaining = OutputBufferLength;
+  PCHAR currentIoctlBuffer = (PCHAR)Irp->AssociatedIrp.SystemBuffer;
 
-  ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
-  KeAcquireSpinLock(&NotifyEvent->ListLock, &workQueueIrql);
-  while (!IsListEmpty(&NotifyEvent->ListHead)) {
-    workItemListEntry = RemoveHeadList(&NotifyEvent->ListHead);
+  ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+  if (currentIoctlBuffer == NULL || currentIoctlBufferBytesRemaining == 0) {
+    return;
+  }
+  while (!IsListEmpty(&notifyEvent->ListHead)) {
+    workItemListEntry = RemoveHeadList(&notifyEvent->ListHead);
     workItem =
         CONTAINING_RECORD(workItemListEntry, DRIVER_EVENT_CONTEXT, ListEntry);
     workItemBytes = workItem->EventContext.Length;
-    // Buffer is not specified or short of length (this may mean we filled the
-    // space in one of the DLL's buffers in batch mode). Put the IRP back in
-    // the work queue; it will have to go in a different buffer.
+    // Buffer is too short for this item (for example, remaining tail space in
+    // batch mode). Re-queue it at the tail so a smaller item or larger buffer
+    // can claim it.
     if (currentIoctlBufferBytesRemaining < workItemBytes) {
-      InsertTailList(&NotifyEvent->ListHead, &workItem->ListEntry);
+      InsertTailList(&notifyEvent->ListHead, &workItem->ListEntry);
       if (alreadySeenWorkItem == workItem) {
-        // We have reached the end of the list
         break;
       }
       if (!alreadySeenWorkItem) {
@@ -422,84 +421,15 @@ NTSTATUS PullEvents(__in PREQUEST_CONTEXT RequestContext,
       }
       continue;
     }
-    // Send the work item back in the response to the current IOCTL.
     RtlCopyMemory(currentIoctlBuffer, &workItem->EventContext, workItemBytes);
     currentIoctlBufferBytesRemaining -= workItemBytes;
     currentIoctlBuffer += workItemBytes;
-    RequestContext->Irp->IoStatus.Information += workItemBytes;
+    Irp->IoStatus.Information += workItemBytes;
     DokanFree(workItem);
-    if (!RequestContext->Dcb->AllowIpcBatching) {
+    if (!Dcb->AllowIpcBatching) {
       break;
     }
   }
-  // If there are still pending items we need to reflag the queue for when we
-  // come back, unless unmount has started.
-  if (!IsListEmpty(&NotifyEvent->ListHead)) {
-    DokanSignalNotifyIrpEventQueue(RequestContext->Dcb);
-  }
-  KeReleaseSpinLock(&NotifyEvent->ListLock, workQueueIrql);
-  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-  return RequestContext->Irp->IoStatus.Status;
-}
-
-static NTSTATUS DokanMapInterruptedPullStatus(__in ULONG Removed,
-                                              __in_opt PLIST_ENTRY ListEntry,
-                                              __in BOOLEAN Unmounting) {
-  if (Unmounting) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  NTSTATUS queueStatus = STATUS_UNSUCCESSFUL;
-  if (Removed == 1) {
-    queueStatus = (NTSTATUS)(ULONG_PTR)ListEntry;
-  } else if (Removed != 0) {
-    queueStatus = (NTSTATUS)Removed;
-  }
-  if (queueStatus == STATUS_ABANDONED_WAIT_0) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  if (queueStatus == STATUS_TIMEOUT) {
-    return STATUS_SUCCESS;
-  }
-  if (queueStatus == STATUS_ALERTED || queueStatus == STATUS_USER_APC) {
-    return STATUS_CANCELLED;
-  }
-  return queueStatus;
-}
-
-static NTSTATUS DokanWaitAndPullEvents(__in PREQUEST_CONTEXT RequestContext,
-                                       __in PDokanDCB Dcb,
-                                       __in ULONG WaitTimeoutMs) {
-  if (RequestContext->Vcb == NULL || IsUnmountPendingVcb(RequestContext->Vcb)) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  // 3 - Flag the device as having workers starting to pull events.
-  WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
-                (CHAR)TRUE);
-
-  LARGE_INTEGER timeout;
-  PLARGE_INTEGER timeoutPtr = NULL;
-  if (WaitTimeoutMs) {
-    timeout.QuadPart = -((LONGLONG)WaitTimeoutMs * 10000);  // Ms to 100 nano
-    timeoutPtr = &timeout;
-  }
-
-  // 4 - Wait for a new event on KQUEUE (preserving LIFO locality and
-  // MaximumCount = KeNumberProcessors throttling), indefinitely on the main
-  // pull thread or for the requested timeout on pool workers.
-  PLIST_ENTRY listEntry = NULL;
-  ULONG removed = KeRemoveQueueEx(&Dcb->NotifyIrpEventQueue, KernelMode, TRUE,
-                                  timeoutPtr, &listEntry, 1);
-  if (removed != 1 || listEntry != &Dcb->NotifyIrpEventQueueList) {
-    return DokanMapInterruptedPullStatus(
-        removed, listEntry, IsUnmountPendingVcb(RequestContext->Vcb));
-  }
-
-  if (IsUnmountPendingVcb(RequestContext->Vcb)) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-
-  // 5 - Fill the provided buffer as much as we can with events.
-  return PullEvents(RequestContext, &Dcb->NotifyEvent);
 }
 
 typedef struct _DOKAN_PULL_INPUT {
@@ -548,22 +478,26 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
 static NTSTATUS DokanPullEventsNonBlocking(__in PREQUEST_CONTEXT RequestContext,
                                            __in PDokanDCB Dcb,
                                            __in ULONG OutputBufferLength) {
-  if (!ExAcquireRundownProtection(&Dcb->PullEventRundown)) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
   NTSTATUS pullStatus = STATUS_NO_SUCH_DEVICE;
-  if (RequestContext->Vcb != NULL &&
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Dcb->NotifyEvent.ListLock, &oldIrql);
+  if (!IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) &&
+      RequestContext->Vcb != NULL &&
       !IsUnmountPendingVcb(RequestContext->Vcb)) {
     WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
                   (CHAR)TRUE);
-    if (OutputBufferLength >= sizeof(EVENT_CONTEXT)) {
-      pullStatus = PullEvents(RequestContext, &Dcb->NotifyEvent);
+    RequestContext->Irp->IoStatus.Information = 0;
+    if (OutputBufferLength >= sizeof(EVENT_CONTEXT) &&
+        !IsListEmpty(&Dcb->NotifyEvent.ListHead)) {
+      DokanPullEventsLocked(Dcb, RequestContext->Irp, OutputBufferLength);
+      pullStatus = (RequestContext->Irp->IoStatus.Information > 0)
+                       ? STATUS_SUCCESS
+                       : STATUS_BUFFER_TOO_SMALL;
     } else {
-      RequestContext->Irp->IoStatus.Information = 0;
       pullStatus = STATUS_SUCCESS;
     }
   }
-  ExReleaseRundownProtection(&Dcb->PullEventRundown);
+  KeReleaseSpinLock(&Dcb->NotifyEvent.ListLock, oldIrql);
   return pullStatus;
 }
 
@@ -606,13 +540,11 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
     return status;
   }
 
-  if (!ExAcquireRundownProtection(&dcb->PullEventRundown)) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  NTSTATUS pullStatus =
-      DokanWaitAndPullEvents(RequestContext, dcb, input.WaitTimeoutMs);
-  ExReleaseRundownProtection(&dcb->PullEventRundown);
-  return pullStatus;
+  // 3 - Atomically drain queued events or pend this IRP in PullIrpCsq using the
+  // input parameters snapshotted before DokanPullEventsLocked overwrites
+  // SystemBuffer.
+  return DokanEnqueueOrPullEvents(dcb, RequestContext->Vcb, RequestContext->Irp,
+                                  outputBufferLength, input.WaitTimeoutMs);
 }
 
 static NTSTATUS DokanActivateKeepalive(__in PREQUEST_CONTEXT RequestContext) {

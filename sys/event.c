@@ -551,8 +551,7 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
   }
 
   if (status == STATUS_PENDING) {
-    DokanEventNotification(RequestContext, &RequestContext->Dcb->NotifyEvent,
-                           EventContext);
+    DokanEventNotification(RequestContext->Dcb, EventContext);
   } else {
     DokanFreeEventContext(EventContext);
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
@@ -1579,6 +1578,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     KeLeaveCriticalRegion();
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    DokanDrainPullIrpQueue(dcb);
     DokanDeleteDeviceObject(RequestContext, dcb);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate new mount entry.");

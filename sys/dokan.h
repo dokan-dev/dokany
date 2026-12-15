@@ -125,6 +125,10 @@ inline PVOID DokanAllocZero(SIZE_T size) {
 #define MmGetSystemAddressForMdlNormalSafe(mdl)                                \
   MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute)
 
+// Pended pull IRPs store their monotonic 64-bit unbiased interrupt-time
+// deadline (0 = infinite) across DriverContext[0..1]; WDM IoCsq owns slot 3
+// (DRIVER_CONTEXT_IRP_ENTRY), and pull IRPs never enter PendingIrp lists.
+#define DRIVER_CONTEXT_PULL_DEADLINE 0
 #define DRIVER_CONTEXT_EVENT 2
 #define DRIVER_CONTEXT_IRP_ENTRY 3
 
@@ -227,6 +231,8 @@ typedef struct _DOKAN_AUTH_CONTEXT {
   LONG64 PrimaryTokenModifiedId;
 } DOKAN_AUTH_CONTEXT, *PDOKAN_AUTH_CONTEXT;
 
+struct _DOKAN_PULL_PEEK_CONTEXT;
+
 // make sure Identifier is the top of struct
 typedef struct _DokanDiskControlBlock {
 
@@ -244,12 +250,18 @@ typedef struct _DokanDiskControlBlock {
   IRP_LIST PendingIrp;
   // Pending IRPs waiting to be dispatched to userland
   IRP_LIST NotifyEvent;
-  LIST_ENTRY NotifyIrpEventQueueList;
-  KQUEUE NotifyIrpEventQueue;
-  // Held by DokanProcessAndPullEvents pullers across KeRemoveQueueEx and
-  // PullEvents; run down by DokanEventRelease after KeRundownQueue so DCB
-  // memory stays alive until every waking or late puller exits.
-  EX_RUNDOWN_REF PullEventRundown;
+  // Cancel-safe LIFO queue for pended FSCTL_EVENT_PROCESS_N_PULL IRPs and its
+  // earliest-deadline expiry timer/DPC, sharing NotifyEvent.ListLock.
+  IO_CSQ PullIrpCsq;
+  LIST_ENTRY PullIrpList;
+  KTIMER PullTimeoutTimer;
+  KDPC PullTimeoutDpc;
+  // Earliest unbiased interrupt time deadline (100 ns units), or 0 when
+  // unarmed.
+  ULONGLONG PullTimerDeadline;
+  // Transient delivery context set only while NotifyEvent.ListLock is held
+  // inside IoCsqRemoveNextIrp; cleared before CsqReleaseLock drops the lock.
+  struct _DOKAN_PULL_PEEK_CONTEXT *ActivePullPeek;
   // IRPs that need to be retried in kernel mode, e.g. due to oplock breaks
   // asynchronously requested on an earlier try. These are IRPs that have never
   // yet been dispatched to user mode. The IRPs are supposed to be added here at
@@ -1087,12 +1099,38 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
                                      __in PIRP_ENTRY CancelEntry,
                                      __in NTSTATUS Status);
 
-// Signals NotifyIrpEventQueue if the volume is not tearing down and the queue
-// is empty. Caller must hold NotifyEvent->ListLock at DISPATCH_LEVEL.
-VOID DokanSignalNotifyIrpEventQueue(__in PDokanDCB Dcb);
+// Initializes PullIrpCsq, PullIrpList, and PullTimeoutTimer/PullTimeoutDpc.
+// Must be called after DokanInitIrpList(&Dcb->NotifyEvent, ...).
+NTSTATUS DokanInitPullIrpQueue(__inout PDokanDCB Dcb);
 
-VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
-                            __in PIRP_LIST NotifyEvent,
+// Publishes DCB_DELETE_PENDING under NotifyEvent.ListLock, drains all pended
+// pull IRPs with STATUS_NO_SUCH_DEVICE, cancels the expiry timer, and flushes
+// queued DPCs. Must be called at PASSIVE_LEVEL outside NotifyEvent.ListLock.
+VOID DokanDrainPullIrpQueue(__inout PDokanDCB Dcb);
+
+// Cancels all pended pull IRPs associated with FileObject using
+// STATUS_CANCELLED, completing them outside NotifyEvent.ListLock. Call after
+// publishing FO_CLEANUP_COMPLETE on FileObject during IRP_MJ_CLEANUP.
+VOID DokanCancelPullIrpsForFileObject(__inout PDokanDCB Dcb,
+                                      __in PFILE_OBJECT FileObject);
+
+// Copies queued DRIVER_EVENT_CONTEXT items from Dcb->NotifyEvent into Irp's
+// SystemBuffer (up to OutputBufferLength bytes, or one item when
+// !Dcb->AllowIpcBatching), updating Irp->IoStatus.Information. Caller must
+// hold Dcb->NotifyEvent.ListLock at DISPATCH_LEVEL.
+VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
+                           __in ULONG OutputBufferLength);
+
+// Atomically verifies unmount state, marks Vcb->HasEventWait, pulls immediately
+// if NotifyEvent is non-empty (STATUS_SUCCESS or STATUS_BUFFER_TOO_SMALL), or
+// pends Irp LIFO in PullIrpCsq (returning STATUS_PENDING) with an optional
+// monotonic WaitTimeoutMs (0 = infinite).
+NTSTATUS DokanEnqueueOrPullEvents(__inout PDokanDCB Dcb, __in_opt PDokanVCB Vcb,
+                                  __inout PIRP Irp,
+                                  __in ULONG OutputBufferLength,
+                                  __in ULONG WaitTimeoutMs);
+
+VOID DokanEventNotification(__inout PDokanDCB Dcb,
                             __in PEVENT_CONTEXT EventContext);
 
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,

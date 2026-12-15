@@ -26,20 +26,20 @@ DokanDispatchRead
   DokanRegisterPendingIrp
     # add IRP_MJ_READ to PendingIrp list
     RegisterPendingIrpMain(PendingIrp)
-    # put MJ_READ event into NotifyEvent
-    DokanEventNotification(NotifyEvent, EventContext)
+    # put MJ_READ event into Dcb->NotifyEvent
+    DokanEventNotification(Dcb, EventContext)
 
 FSCTL_EVENT_PROCESS_N_PULL:
   DokanProcessAndPullEvents
-    # Pull the previously registered event
-    PullEvents(NotifyEvent)
+    # Pull the previously registered event (or pend in PullIrpCsq)
+    DokanEnqueueOrPullEvents -> DokanPullEventsLocked
 
 FSCTL_EVENT_PROCESS_N_PULL:
   DokanProcessAndPullEvents
     # Complete the IRP process by userland
     DokanCompleteIrp
-    # Pull the new registered event
-    PullEvents(NotifyEvent)
+    # Pull the new registered event (or pend in PullIrpCsq)
+    DokanEnqueueOrPullEvents -> DokanPullEventsLocked
 */
 
 #include "dokan.h"
@@ -107,29 +107,420 @@ VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext) {
   DokanFree(driverEventContext);
 }
 
-VOID DokanSignalNotifyIrpEventQueue(__in PDokanDCB Dcb) {
+typedef enum _DOKAN_PULL_PEEK_MODE {
+  DokanPullPeekDeliver = 1,
+  DokanPullPeekExpire = 2,
+  DokanPullPeekCancelFileObject = 3,
+} DOKAN_PULL_PEEK_MODE;
+
+typedef struct _DOKAN_PULL_PEEK_CONTEXT {
+  DOKAN_PULL_PEEK_MODE Mode;
+  PDRIVER_EVENT_CONTEXT EventToEnqueue;
+  PFILE_OBJECT FileObject;
+  BOOLEAN EventEnqueued;
+  BOOLEAN EventDropped;
+  BOOLEAN Delivered;
+  BOOLEAN HasMoreEvents;
+  ULONGLONG Now;
+  ULONGLONG MinRemainingDeadline;
+} DOKAN_PULL_PEEK_CONTEXT, *PDOKAN_PULL_PEEK_CONTEXT;
+
+typedef struct _DOKAN_PULL_INSERT_CONTEXT {
+  PDokanVCB Vcb;
+  ULONG OutputBufferLength;
+  ULONG WaitTimeoutMs;
+  BOOLEAN Delivered;
+} DOKAN_PULL_INSERT_CONTEXT, *PDOKAN_PULL_INSERT_CONTEXT;
+
+_Static_assert(sizeof(PVOID) * 2 >= sizeof(ULONGLONG),
+               "Two DriverContext slots must fit a 64-bit pull deadline");
+_Static_assert(DRIVER_CONTEXT_PULL_DEADLINE + 1 < DRIVER_CONTEXT_EVENT &&
+                   DRIVER_CONTEXT_EVENT < DRIVER_CONTEXT_IRP_ENTRY,
+               "Pull deadline slots must not overlap event or IoCsq slots");
+
+static __inline VOID DokanSetPullIrpDeadline(__inout PIRP Irp,
+                                             __in ULONGLONG Deadline) {
+  RtlCopyMemory(&Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_PULL_DEADLINE],
+                &Deadline, sizeof(Deadline));
+}
+
+static __inline ULONGLONG DokanGetPullIrpDeadline(__in PIRP Irp) {
+  ULONGLONG deadline = 0;
+  RtlCopyMemory(&deadline,
+                &Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_PULL_DEADLINE],
+                sizeof(deadline));
+  return deadline;
+}
+
+static VOID DokanArmPullTimerLocked(__inout PDokanDCB Dcb, __in ULONGLONG Now,
+                                    __in ULONGLONG Deadline) {
   ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
-  if (!IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) &&
-      !KeReadStateQueue(&Dcb->NotifyIrpEventQueue)) {
-    KeInsertQueue(&Dcb->NotifyIrpEventQueue, &Dcb->NotifyIrpEventQueueList);
+  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) || Deadline == 0) {
+    return;
+  }
+  if (Dcb->PullTimerDeadline != 0 && Dcb->PullTimerDeadline <= Deadline) {
+    return;
+  }
+  ULONGLONG remaining = (Deadline > Now) ? (Deadline - Now) : 1ULL;
+  if (remaining > (ULONGLONG)MAXLONGLONG) {
+    remaining = (ULONGLONG)MAXLONGLONG;
+  }
+  LARGE_INTEGER dueTime;
+  dueTime.QuadPart = -((LONGLONG)remaining);
+  Dcb->PullTimerDeadline = Deadline;
+  KeSetTimer(&Dcb->PullTimeoutTimer, dueTime, &Dcb->PullTimeoutDpc);
+}
+
+static IO_CSQ_ACQUIRE_LOCK DokanPullCsqAcquireLock;
+#pragma warning(suppress : 28167)
+static VOID DokanPullCsqAcquireLock(_In_ PIO_CSQ Csq, _Out_ PKIRQL Irql) {
+  PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
+  KeAcquireSpinLock(&dcb->NotifyEvent.ListLock, Irql);
+}
+
+static IO_CSQ_RELEASE_LOCK DokanPullCsqReleaseLock;
+#pragma warning(suppress : 28167)
+static VOID DokanPullCsqReleaseLock(_In_ PIO_CSQ Csq, _In_ KIRQL Irql) {
+  PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
+  dcb->ActivePullPeek = NULL;
+  KeReleaseSpinLock(&dcb->NotifyEvent.ListLock, Irql);
+}
+
+static IO_CSQ_INSERT_IRP_EX DokanPullCsqInsertIrpEx;
+static NTSTATUS DokanPullCsqInsertIrpEx(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
+                                        _In_ PVOID InsertContext) {
+  PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
+  PDOKAN_PULL_INSERT_CONTEXT ctx = (PDOKAN_PULL_INSERT_CONTEXT)InsertContext;
+  if (ctx == NULL || ctx->Vcb == NULL ||
+      IsFlagOn(dcb->Flags, DCB_DELETE_PENDING) ||
+      IsUnmountPendingVcb(ctx->Vcb)) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  PFILE_OBJECT fileObject = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+  if (fileObject != NULL &&
+      (ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+       FO_CLEANUP_COMPLETE) != 0) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_FILE_CLOSED;
+  }
+  WriteRelease8((CHAR volatile *)&ctx->Vcb->HasEventWait, (CHAR)TRUE);
+  if (!IsListEmpty(&dcb->NotifyEvent.ListHead)) {
+    Irp->IoStatus.Information = 0;
+    DokanPullEventsLocked(dcb, Irp, ctx->OutputBufferLength);
+    if (Irp->IoStatus.Information > 0) {
+      ctx->Delivered = TRUE;
+      // Non-success tells IoCsqInsertIrpEx the IRP was not queued, skipping
+      // pending marking and cancel-routine installation.
+      return STATUS_MORE_PROCESSING_REQUIRED;
+    }
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  ULONGLONG deadline = 0;
+  if (ctx->WaitTimeoutMs != 0) {
+    ULONGLONG now = KeQueryUnbiasedInterruptTime();
+    ULONGLONG delta = (ULONGLONG)ctx->WaitTimeoutMs * 10000ULL;
+    deadline = (delta >= MAXULONGLONG - now) ? MAXULONGLONG : (now + delta);
+    DokanArmPullTimerLocked(dcb, now, deadline);
+  }
+  DokanSetPullIrpDeadline(Irp, deadline);
+  IoMarkIrpPending(Irp);
+  InsertHeadList(&dcb->PullIrpList, &Irp->Tail.Overlay.ListEntry);
+  return STATUS_SUCCESS;
+}
+
+static IO_CSQ_REMOVE_IRP DokanPullCsqRemoveIrp;
+static VOID DokanPullCsqRemoveIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp) {
+  PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
+  RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
+  if (dcb->ActivePullPeek != NULL &&
+      dcb->ActivePullPeek->Mode == DokanPullPeekDeliver) {
+    ULONG outLen = IoGetCurrentIrpStackLocation(Irp)
+                       ->Parameters.DeviceIoControl.OutputBufferLength;
+    Irp->IoStatus.Information = 0;
+    DokanPullEventsLocked(dcb, Irp, outLen);
+    dcb->ActivePullPeek->Delivered = Irp->IoStatus.Information > 0;
+    dcb->ActivePullPeek->HasMoreEvents =
+        !IsListEmpty(&dcb->NotifyEvent.ListHead);
+  }
+  if (IsListEmpty(&dcb->PullIrpList) && dcb->PullTimerDeadline != 0) {
+    KeCancelTimer(&dcb->PullTimeoutTimer);
+    dcb->PullTimerDeadline = 0;
   }
 }
 
-VOID DokanEventNotification(__in PREQUEST_CONTEXT RequestContext,
-                            __in PIRP_LIST NotifyEvent,
+static PIRP DokanPullCsqPeekDeliver(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
+                                    __inout PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
+  if (!PeekCtx->EventEnqueued && !PeekCtx->EventDropped) {
+    if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING)) {
+      PeekCtx->EventDropped = TRUE;
+      Dcb->ActivePullPeek = NULL;
+      return NULL;
+    }
+    InsertTailList(&Dcb->NotifyEvent.ListHead,
+                   &PeekCtx->EventToEnqueue->ListEntry);
+    PeekCtx->EventEnqueued = TRUE;
+  }
+  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) ||
+      IsListEmpty(&Dcb->NotifyEvent.ListHead)) {
+    Dcb->ActivePullPeek = NULL;
+    return NULL;
+  }
+  PLIST_ENTRY next = (Irp == NULL) ? Dcb->PullIrpList.Flink
+                                   : Irp->Tail.Overlay.ListEntry.Flink;
+  if (next == &Dcb->PullIrpList) {
+    Dcb->ActivePullPeek = NULL;
+    return NULL;
+  }
+  Dcb->ActivePullPeek = PeekCtx;
+  return CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+}
+
+static PIRP DokanPullCsqPeekExpire(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
+                                   __inout PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
+  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING)) {
+    Dcb->PullTimerDeadline = 0;
+    return NULL;
+  }
+  PLIST_ENTRY next = NULL;
+  if (Irp == NULL) {
+    PeekCtx->Now = KeQueryUnbiasedInterruptTime();
+    PeekCtx->MinRemainingDeadline = 0;
+    next = Dcb->PullIrpList.Flink;
+  } else {
+    next = Irp->Tail.Overlay.ListEntry.Flink;
+  }
+  while (next != &Dcb->PullIrpList) {
+    PIRP candidate = CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+    ULONGLONG deadline = DokanGetPullIrpDeadline(candidate);
+    if (deadline != 0) {
+      if (deadline <= PeekCtx->Now) {
+        return candidate;
+      }
+      if (PeekCtx->MinRemainingDeadline == 0 ||
+          deadline < PeekCtx->MinRemainingDeadline) {
+        PeekCtx->MinRemainingDeadline = deadline;
+      }
+    }
+    next = next->Flink;
+  }
+  Dcb->PullTimerDeadline = 0;
+  if (PeekCtx->MinRemainingDeadline != 0) {
+    DokanArmPullTimerLocked(Dcb, PeekCtx->Now, PeekCtx->MinRemainingDeadline);
+  } else {
+    KeCancelTimer(&Dcb->PullTimeoutTimer);
+  }
+  return NULL;
+}
+
+static PIRP DokanPullCsqPeekCancelFileObject(
+    __inout PDokanDCB Dcb, __in_opt PIRP Irp,
+    __in PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
+  PLIST_ENTRY next = (Irp == NULL) ? Dcb->PullIrpList.Flink
+                                   : Irp->Tail.Overlay.ListEntry.Flink;
+  while (next != &Dcb->PullIrpList) {
+    PIRP candidate = CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+    if (IoGetCurrentIrpStackLocation(candidate)->FileObject ==
+        PeekCtx->FileObject) {
+      return candidate;
+    }
+    next = next->Flink;
+  }
+  return NULL;
+}
+
+static IO_CSQ_PEEK_NEXT_IRP DokanPullCsqPeekNextIrp;
+static PIRP DokanPullCsqPeekNextIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
+                                    _In_ PVOID PeekContext) {
+  PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
+  if (PeekContext == NULL) {
+    PLIST_ENTRY next = (Irp == NULL) ? dcb->PullIrpList.Flink
+                                     : Irp->Tail.Overlay.ListEntry.Flink;
+    return (next == &dcb->PullIrpList)
+               ? NULL
+               : CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+  }
+  PDOKAN_PULL_PEEK_CONTEXT peekCtx = (PDOKAN_PULL_PEEK_CONTEXT)PeekContext;
+  switch (peekCtx->Mode) {
+    case DokanPullPeekDeliver:
+      return DokanPullCsqPeekDeliver(dcb, Irp, peekCtx);
+    case DokanPullPeekExpire:
+      return DokanPullCsqPeekExpire(dcb, Irp, peekCtx);
+    case DokanPullPeekCancelFileObject:
+      return DokanPullCsqPeekCancelFileObject(dcb, Irp, peekCtx);
+    default:
+      ASSERT(FALSE);
+      return NULL;
+  }
+}
+
+static IO_CSQ_COMPLETE_CANCELED_IRP DokanPullCsqCompleteCanceledIrp;
+static VOID DokanPullCsqCompleteCanceledIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp) {
+  UNREFERENCED_PARAMETER(Csq);
+  // Never touch the owning DCB after CsqReleaseLock has dropped ListLock.
+  Irp->IoStatus.Information = 0;
+  DokanCompleteIrpRequest(Irp, STATUS_CANCELLED);
+}
+
+static VOID DokanCompletePullIrpList(__inout PLIST_ENTRY IrpList,
+                                     __in NTSTATUS Status,
+                                     __in BOOLEAN ZeroInformation) {
+  while (!IsListEmpty(IrpList)) {
+    PLIST_ENTRY entry = RemoveHeadList(IrpList);
+    PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+    if (ZeroInformation) {
+      irp->IoStatus.Information = 0;
+    }
+    DokanCompleteIrpRequest(irp, Status);
+  }
+}
+
+static KDEFERRED_ROUTINE DokanPullTimeoutDpc;
+static VOID DokanPullTimeoutDpc(_In_ PKDPC Dpc, _In_opt_ PVOID DeferredContext,
+                                _In_opt_ PVOID SystemArgument1,
+                                _In_opt_ PVOID SystemArgument2) {
+  UNREFERENCED_PARAMETER(Dpc);
+  UNREFERENCED_PARAMETER(SystemArgument1);
+  UNREFERENCED_PARAMETER(SystemArgument2);
+  PDokanDCB dcb = (PDokanDCB)DeferredContext;
+  if (dcb == NULL) {
+    return;
+  }
+
+  LIST_ENTRY expiredList;
+  InitializeListHead(&expiredList);
+  DOKAN_PULL_PEEK_CONTEXT peekCtx;
+  RtlZeroMemory(&peekCtx, sizeof(peekCtx));
+  peekCtx.Mode = DokanPullPeekExpire;
+
+  for (;;) {
+    PIRP irp = IoCsqRemoveNextIrp(&dcb->PullIrpCsq, &peekCtx);
+    if (irp == NULL) {
+      break;
+    }
+    InsertTailList(&expiredList, &irp->Tail.Overlay.ListEntry);
+  }
+
+  DokanCompletePullIrpList(&expiredList, STATUS_SUCCESS,
+                           /*ZeroInformation=*/TRUE);
+}
+
+NTSTATUS DokanInitPullIrpQueue(__inout PDokanDCB Dcb) {
+  InitializeListHead(&Dcb->PullIrpList);
+  Dcb->PullTimerDeadline = 0;
+  Dcb->ActivePullPeek = NULL;
+  KeInitializeTimer(&Dcb->PullTimeoutTimer);
+  KeInitializeDpc(&Dcb->PullTimeoutDpc, DokanPullTimeoutDpc, Dcb);
+  return IoCsqInitializeEx(&Dcb->PullIrpCsq, DokanPullCsqInsertIrpEx,
+                           DokanPullCsqRemoveIrp, DokanPullCsqPeekNextIrp,
+                           DokanPullCsqAcquireLock, DokanPullCsqReleaseLock,
+                           DokanPullCsqCompleteCanceledIrp);
+}
+
+VOID DokanDrainPullIrpQueue(__inout PDokanDCB Dcb) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Dcb->NotifyEvent.ListLock, &oldIrql);
+  SetLongFlag(Dcb->Flags, DCB_DELETE_PENDING);
+  KeReleaseSpinLock(&Dcb->NotifyEvent.ListLock, oldIrql);
+
+  PIRP pullIrp = NULL;
+  while ((pullIrp = IoCsqRemoveNextIrp(&Dcb->PullIrpCsq, NULL)) != NULL) {
+    pullIrp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(pullIrp, STATUS_NO_SUCH_DEVICE);
+  }
+  KeCancelTimer(&Dcb->PullTimeoutTimer);
+  KeFlushQueuedDpcs();
+}
+
+VOID DokanCancelPullIrpsForFileObject(__inout PDokanDCB Dcb,
+                                      __in PFILE_OBJECT FileObject) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  LIST_ENTRY canceledList;
+  InitializeListHead(&canceledList);
+  DOKAN_PULL_PEEK_CONTEXT peekCtx;
+  RtlZeroMemory(&peekCtx, sizeof(peekCtx));
+  peekCtx.Mode = DokanPullPeekCancelFileObject;
+  peekCtx.FileObject = FileObject;
+
+  for (;;) {
+    PIRP irp = IoCsqRemoveNextIrp(&Dcb->PullIrpCsq, &peekCtx);
+    if (irp == NULL) {
+      break;
+    }
+    InsertTailList(&canceledList, &irp->Tail.Overlay.ListEntry);
+  }
+
+  DokanCompletePullIrpList(&canceledList, STATUS_CANCELLED,
+                           /*ZeroInformation=*/TRUE);
+}
+
+NTSTATUS DokanEnqueueOrPullEvents(__inout PDokanDCB Dcb, __in_opt PDokanVCB Vcb,
+                                  __inout PIRP Irp,
+                                  __in ULONG OutputBufferLength,
+                                  __in ULONG WaitTimeoutMs) {
+  DOKAN_PULL_INSERT_CONTEXT insertCtx;
+  RtlZeroMemory(&insertCtx, sizeof(insertCtx));
+  insertCtx.Vcb = Vcb;
+  insertCtx.OutputBufferLength = OutputBufferLength;
+  insertCtx.WaitTimeoutMs = WaitTimeoutMs;
+
+  NTSTATUS insertStatus =
+      IoCsqInsertIrpEx(&Dcb->PullIrpCsq, Irp, NULL, &insertCtx);
+  if (NT_SUCCESS(insertStatus)) {
+    return STATUS_PENDING;
+  }
+  if (insertCtx.Delivered) {
+    return STATUS_SUCCESS;
+  }
+  return insertStatus;
+}
+
+VOID DokanEventNotification(__inout PDokanDCB Dcb,
                             __in PEVENT_CONTEXT EventContext) {
   PDRIVER_EVENT_CONTEXT driverEventContext =
       CONTAINING_RECORD(EventContext, DRIVER_EVENT_CONTEXT, EventContext);
 
   InitializeListHead(&driverEventContext->ListEntry);
-
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
 
-  KIRQL oldIrql;
-  KeAcquireSpinLock(&NotifyEvent->ListLock, &oldIrql);
-  InsertTailList(&NotifyEvent->ListHead, &driverEventContext->ListEntry);
-  DokanSignalNotifyIrpEventQueue(RequestContext->Dcb);
-  KeReleaseSpinLock(&NotifyEvent->ListLock, oldIrql);
+  LIST_ENTRY deliveredList;
+  LIST_ENTRY undersizedList;
+  InitializeListHead(&deliveredList);
+  InitializeListHead(&undersizedList);
+
+  DOKAN_PULL_PEEK_CONTEXT peekCtx;
+  RtlZeroMemory(&peekCtx, sizeof(peekCtx));
+  peekCtx.Mode = DokanPullPeekDeliver;
+  peekCtx.EventToEnqueue = driverEventContext;
+
+  for (;;) {
+    peekCtx.Delivered = FALSE;
+    peekCtx.HasMoreEvents = FALSE;
+    PIRP irp = IoCsqRemoveNextIrp(&Dcb->PullIrpCsq, &peekCtx);
+    if (irp == NULL) {
+      break;
+    }
+    if (peekCtx.Delivered) {
+      InsertTailList(&deliveredList, &irp->Tail.Overlay.ListEntry);
+      if (!peekCtx.HasMoreEvents) {
+        break;
+      }
+    } else {
+      InsertTailList(&undersizedList, &irp->Tail.Overlay.ListEntry);
+    }
+  }
+  ASSERT(peekCtx.EventEnqueued || peekCtx.EventDropped);
+  if (peekCtx.EventDropped) {
+    ASSERT(IsListEmpty(&deliveredList) && IsListEmpty(&undersizedList));
+    DokanFree(driverEventContext);
+    return;
+  }
+
+  DokanCompletePullIrpList(&deliveredList, STATUS_SUCCESS,
+                           /*ZeroInformation=*/FALSE);
+  DokanCompletePullIrpList(&undersizedList, STATUS_BUFFER_TOO_SMALL,
+                           /*ZeroInformation=*/TRUE);
 }
 
 // Moves the contents of the given Source list to Dest, discarding IRPs that
@@ -403,27 +794,15 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   // must be handled properly
   DokanDeleteMountPoint(RequestContext, dcb);
 
-  // then mark the device for unmount pending
+  // Mark the VCB dismounting first; DokanDrainPullIrpQueue below publishes
+  // DCB_DELETE_PENDING under NotifyEvent.ListLock before draining PullIrpCsq,
+  // preventing concurrent inserts, deliveries, or timer re-arms.
   SetLongFlag(vcb->Flags, VCB_DISMOUNT_PENDING);
-  SetLongFlag(dcb->Flags, DCB_DELETE_PENDING);
 
   DokanLogInfo(&logger, L"Starting unmount for device \"%wZ\"",
-                        dcb->DiskDeviceName);
+               dcb->DiskDeviceName);
 
-  // Spinlock barrier: drain any in-flight NotifyEvent->ListLock holder
-  // (DokanEventNotification / PullEvents) and publish DCB_DELETE_PENDING so
-  // no KeInsertQueue call can race with or follow KeRundownQueue.
-  {
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&dcb->NotifyEvent.ListLock, &oldIrql);
-    KeReleaseSpinLock(&dcb->NotifyEvent.ListLock, oldIrql);
-  }
-
-  // Wake all blocked pull threads regardless of KQUEUE::MaximumCount and
-  // detach KQUEUE::ThreadListHead, then wait for all active/late pullers to
-  // release PullEventRundown before draining lists or deleting devices.
-  KeRundownQueue(&dcb->NotifyIrpEventQueue);
-  ExWaitForRundownProtectionRelease(&dcb->PullEventRundown);
+  DokanDrainPullIrpQueue(dcb);
 
   ReleasePendingIrp(&dcb->PendingIrp);
   ReleasePendingIrp(&dcb->PendingRetryIrp);

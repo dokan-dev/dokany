@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
+#include "harness/mount_allocator.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -2548,6 +2549,218 @@ TEST(CancelSuite, LargeNonBufferedWriteCancelRacesEventWrite) {
 
   h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+bool ParkInfiniteOverlappedPullUntilPending(HANDLE handle,
+                                            EVENT_INFORMATION *pull_in,
+                                            AsyncRequestGuard *guard) {
+  guard->handle = handle;
+  guard->req = std::make_unique<AsyncRequest>(EVENT_CONTEXT_MAX_SIZE);
+  if (!guard->req->valid()) {
+    ADD_FAILURE() << "Failed to allocate AsyncRequest";
+    return false;
+  }
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    guard->req->Reset();
+    if (::DeviceIoControl(handle, FSCTL_EVENT_PROCESS_N_PULL, pull_in,
+                          sizeof(*pull_in), guard->req->bytes(),
+                          EVENT_CONTEXT_MAX_SIZE, nullptr, &guard->req->ov)) {
+      DWORD sync_bytes = 0;
+      if (!::GetOverlappedResult(handle, &guard->req->ov, &sync_bytes,
+                                 /*bWait=*/TRUE) ||
+          sync_bytes < sizeof(EVENT_CONTEXT)) {
+        ADD_FAILURE() << "Infinite pull completed synchronously without an "
+                         "event (bytes="
+                      << sync_bytes << ")";
+        return false;
+      }
+      continue;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_IO_PENDING) {
+      guard->req->pending = true;
+      return true;
+    }
+    ADD_FAILURE() << "Unexpected error parking overlapped pull: "
+                  << fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  ADD_FAILURE() << "Overlapped pull did not pend within 16 attempts";
+  return false;
+}
+
+void VerifyCancelIoExOnPull(HANDLE overlapped_handle,
+                            EVENT_INFORMATION *pull_in,
+                            bool specific_overlapped) {
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    AsyncRequestGuard guard;
+    ASSERT_TRUE(ParkInfiniteOverlappedPullUntilPending(overlapped_handle,
+                                                       pull_in, &guard));
+    const BOOL canceled = ::CancelIoEx(
+        overlapped_handle, specific_overlapped ? &guard.req->ov : nullptr);
+    const DWORD cancel_err = canceled ? ERROR_SUCCESS : ::GetLastError();
+    ASSERT_TRUE(canceled || cancel_err == static_cast<DWORD>(ERROR_NOT_FOUND))
+        << fstest::core::FormatWin32Error(cancel_err);
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(overlapped_handle, guard.req.get(), 2000,
+                                    &err, &bytes));
+    if (canceled && err == static_cast<DWORD>(ERROR_OPERATION_ABORTED)) {
+      EXPECT_EQ(bytes, 0u);
+      return;
+    }
+    // Retry only when an incidental OS probe legitimately delivered an event
+    // ahead of cancellation; fail immediately on a spurious 0-byte wake.
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << "canceled=" << canceled
+        << " cancel_err=" << fstest::core::FormatWin32Error(cancel_err);
+    ASSERT_GE(bytes, sizeof(EVENT_CONTEXT))
+        << "Infinite pull woke with 0/truncated payload (bytes=" << bytes
+        << ")";
+  }
+  FAIL() << "Did not observe ERROR_OPERATION_ABORTED within 16 attempts";
+}
+
+void VerifyCloseHandleCancelsPull(const std::wstring &disk_win32,
+                                  EVENT_INFORMATION *pull_in) {
+  constexpr ULONG kStatusSuccess = 0u;
+  constexpr ULONG kStatusCancelled = 0xC0000120u;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    fstest::core::UniqueHandle close_handle(
+        ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(close_handle.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    AsyncRequestGuard guard;
+    ASSERT_TRUE(ParkInfiniteOverlappedPullUntilPending(close_handle.get(),
+                                                       pull_in, &guard));
+    std::unique_ptr<AsyncRequest> req = std::move(guard.req);
+    guard.handle = nullptr;
+    close_handle.reset();
+    const DWORD wait_rc = ::WaitForSingleObject(req->event.get(), 2000);
+    if (wait_rc != WAIT_OBJECT_0) {
+      // Abandon heap-owned OVERLAPPED rather than freeing while still pending.
+      static_cast<void>(req.release());
+      FAIL() << "CloseHandle did not cancel pended pull IRP (wait_rc="
+             << wait_rc << ")";
+    }
+    const ULONG status = static_cast<ULONG>(req->ov.Internal);
+    if (status == kStatusCancelled) {
+      EXPECT_EQ(req->ov.InternalHigh, 0u);
+      return;
+    }
+    ASSERT_EQ(status, kStatusSuccess)
+        << fstest::core::FormatNtStatus(static_cast<NTSTATUS>(status));
+    ASSERT_GE(req->ov.InternalHigh, sizeof(EVENT_CONTEXT));
+  }
+  FAIL() << "Did not observe STATUS_CANCELLED on CloseHandle within 8 attempts";
+}
+
+TEST(CancelSuite, CancelIoExAndCancelSynchronousIoOnBlockingPull) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_win32 =
+      L"\\\\?\\GLOBALROOT" + KernelDeviceToNtPath(session.info().device_name);
+
+  // Subcase A: CancelIoEx (specific OVERLAPPED and handle-wide nullptr) wakes a
+  // pended overlapped FSCTL_EVENT_PROCESS_N_PULL with ERROR_OPERATION_ABORTED.
+  fstest::core::UniqueHandle overlapped_handle(
+      ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(overlapped_handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 0;
+
+  for (int mode = 0; mode < 2; ++mode) {
+    SCOPED_TRACE(mode == 0 ? "CancelIoEx_overlapped" : "CancelIoEx_handle");
+    VerifyCancelIoExOnPull(overlapped_handle.get(), &pull_in,
+                           /*specific_overlapped=*/mode == 0);
+    if (HasFatalFailure()) {
+      return;
+    }
+  }
+  {
+    SCOPED_TRACE("CloseHandle_IRP_MJ_CLEANUP");
+    VerifyCloseHandleCancelsPull(disk_win32, &pull_in);
+    if (HasFatalFailure()) {
+      return;
+    }
+  }
+
+  // Subcase B: CancelSynchronousIo interrupts a synchronous blocking pull.
+  struct SyncPullState {
+    fstest::core::UniqueHandle handle;
+    fstest::core::UniqueHandle entering;
+    std::atomic<bool> stop{false};
+    std::atomic<DWORD> last_error{ERROR_SUCCESS};
+    std::vector<uint8_t> out{std::vector<uint8_t>(EVENT_CONTEXT_MAX_SIZE, 0)};
+  };
+  auto sync_state = std::make_shared<SyncPullState>();
+  sync_state->handle.reset(::CreateFileW(disk_win32.c_str(), 0,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         nullptr, OPEN_EXISTING, 0, nullptr));
+  ASSERT_TRUE(sync_state->handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  sync_state->entering.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                            /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(sync_state->entering.valid());
+
+  {
+    ScopedWorker worker(timeout_ms);
+    RawSessionStopGuard stop_guard(
+        &session,
+        std::shared_ptr<std::atomic<bool>>(sync_state, &sync_state->stop),
+        timeout_ms);
+    ASSERT_TRUE(worker.Start([sync_state, pull_in]() mutable {
+      ::SetEvent(sync_state->entering.get());
+      while (!sync_state->stop.load(std::memory_order_acquire)) {
+        DWORD bytes = 0;
+        if (!::DeviceIoControl(
+                sync_state->handle.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                sizeof(pull_in), sync_state->out.data(),
+                static_cast<DWORD>(sync_state->out.size()), &bytes, nullptr)) {
+          sync_state->last_error.store(::GetLastError(),
+                                       std::memory_order_release);
+          return;
+        }
+      }
+    }));
+
+    ASSERT_EQ(::WaitForSingleObject(sync_state->entering.get(), timeout_ms),
+              WAIT_OBJECT_0);
+    bool joined = false;
+    const ULONGLONG deadline = ::GetTickCount64() + 2000;
+    while (::GetTickCount64() < deadline) {
+      static_cast<void>(worker.CancelSyncIo());
+      if (worker.Join(/*timeout_ms=*/20)) {
+        joined = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(joined) << "CancelSynchronousIo did not unblock blocking pull";
+    if (joined) {
+      EXPECT_EQ(sync_state->last_error.load(std::memory_order_acquire),
+                static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    }
+    sync_state->stop.store(true, std::memory_order_release);
+    stop_guard.ReleaseNow();
+    if (!joined) {
+      ASSERT_TRUE(worker.Join(timeout_ms));
+    }
+  }
+  overlapped_handle.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace

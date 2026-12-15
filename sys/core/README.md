@@ -24,8 +24,8 @@
 - **Layer 3 (`sys/util/`, `sys/event.c`):** Thin WDK adapters delegating pure
   arithmetic, bounds checks, and UTF-16 parsing into `sys/core/`.
 - **Layer 4 (`sys/*.c` IRP dispatchers):** Kernel locking, IRQL transitions,
-  IRP cancellation, Cache Manager, and `KQUEUE` transport verified on real
-  Windows VMs.
+  IRP cancellation, Cache Manager, and `IO_CSQ` pull-IRP transport verified on
+  real Windows VMs.
 
 ## Building and Running Unit Tests
 

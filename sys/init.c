@@ -1169,7 +1169,6 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     KeInitializeEvent(&dcb->ForceTimeoutEvent, NotificationEvent, FALSE);
     IoInitializeRemoveLock(&dcb->RemoveLock, TAG, 1, 100);
     ExInitializeRundownProtection(&dcb->CancelWorkRundown);
-    ExInitializeRundownProtection(&dcb->PullEventRundown);
     //
     // Establish user-buffer access method.
     //
@@ -1180,9 +1179,12 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     DokanInitIrpList(&dcb->NotifyEvent, /*EventEnabled=*/TRUE);
     DokanInitIrpList(&dcb->PendingRetryIrp, /*EventEnabled=*/TRUE);
     KeInitializeSpinLock(&dcb->KeepAliveLock);
-    RtlZeroMemory(&dcb->NotifyIrpEventQueueList, sizeof(LIST_ENTRY));
-    InitializeListHead(&dcb->NotifyIrpEventQueueList);
-    KeInitializeQueue(&dcb->NotifyIrpEventQueue, 0);
+    status = DokanInitPullIrpQueue(dcb);
+    if (!NT_SUCCESS(status)) {
+      IoDeleteDevice(diskDeviceObject);
+      DokanLogError(&logger, status, L"DokanInitPullIrpQueue failed.");
+      __leave;
+    }
 
     KeInitializeEvent(&dcb->ReleaseEvent, NotificationEvent, FALSE);
     ExInitializeResourceLite(&dcb->Resource);

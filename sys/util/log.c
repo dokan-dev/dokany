@@ -613,8 +613,7 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
                                           sizeof(EVENT_CONTEXT));
     RtlCopyMemory(dokanLogString, &logEntry->Log, messageFullSize);
     if (RequestContext) {
-      DokanEventNotification(RequestContext, &Vcb->Dcb->NotifyEvent,
-                             eventContext);
+      DokanEventNotification(Vcb->Dcb, eventContext);
     }
 
     nextListEntry = listEntry->Flink;

@@ -198,17 +198,26 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `ControlSet001` to `CurrentControlSet`, and ensure `dokanctl /r a` always
   removes the network provider even if driver service deletion fails (#1385,
   #1400).
-- Kernel - Eliminate `KQUEUE` teardown races on `Dcb->NotifyIrpEventQueue` while
-  preserving `KQUEUE` LIFO locality and `MaximumCount = KeNumberProcessors`
-  throttling: guard `DokanProcessAndPullEvents` with
-  `EX_RUNDOWN_REF PullEventRundown`, synchronize `KeInsertQueue` producers in
-  `DokanEventRelease` via a `NotifyEvent.ListLock` spinlock barrier after
-  setting `DCB_DELETE_PENDING`, run `KeRundownQueue` before
-  `ExWaitForRundownProtectionRelease(&dcb->PullEventRundown)` so all blocked and
-  racing pull threads exit with `STATUS_NO_SUCH_DEVICE`, and map
-  `STATUS_ALERTED` / `STATUS_USER_APC` interruptions to `STATUS_CANCELLED`
-  instead of `STATUS_SUCCESS` (preserving `STATUS_TIMEOUT` -> `STATUS_SUCCESS`
-  with 0 bytes for idle worker-pool threads) (#1381).
+- Kernel / Library - Replace the `KQUEUE` (`KeRemoveQueueEx`) wait path and
+  `PullEventRundown` in `FSCTL_EVENT_PROCESS_N_PULL` with a cancel-safe LIFO
+  `IO_CSQ` queue (`Dcb->PullIrpCsq`, sharing `NotifyEvent.ListLock`) and an
+  earliest-deadline monotonic `KTIMER`/`KDPC` (`KeQueryUnbiasedInterruptTime()`,
+  unarmed when only infinite pullers are parked, completing expired finite
+  pullers with `STATUS_SUCCESS` and 0 bytes to preserve `100 ms` idle
+  worker-pool contraction). Pended pulls now support standard IRP cancellation
+  (`CancelIoEx`, `CancelSynchronousIo`, `TerminateProcess`, and `IRP_MJ_CLEANUP`
+  handle close with `STATUS_CANCELLED`), drain with
+  `STATUS_NO_SUCH_DEVICE` followed by `KeCancelTimer` and `KeFlushQueuedDpcs`
+  during `DokanEventRelease` and failed `InsertMountEntry` cleanup, and return
+  `STATUS_BUFFER_TOO_SMALL` with 0 bytes (leaving the events queued, after any
+  reply is applied) when `OutputBufferLength >= sizeof(EVENT_CONTEXT)` is too
+  small for every queued event. In `dokan3.dll`, route
+  `FSCTL_EVENT_PROCESS_N_PULL`, `FSCTL_EVENT_WRITE`, arm probes, and
+  access-token pulls through per-call stack `OVERLAPPED` with cached
+  `DOKAN_IO_BATCH` manual-reset events (or per-call events when no batch is
+  supplied, as in arm probes and access-token pulls) and
+  `GetOverlappedResult(..., TRUE)` (superseding `KQUEUE` `MaximumCount`
+  throttling) (#1381).
 - Kernel - Validate `FILE_FS_LABEL_INFORMATION::VolumeLabelLength` against the
   IRP input buffer bounds, `WCHAR` alignment, `MAXIMUM_VOLUME_LABEL_LENGTH`,
   and embedded NUL characters in `DokanDispatchSetVolumeInformation`, free
