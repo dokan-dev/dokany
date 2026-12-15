@@ -129,9 +129,11 @@ even if a retry recovers) per-event `no-ssh-*.ppm` screenshots and
 (host kernel/QEMU/`kvm_amd` parameters plus two QEMU monitor snapshots 5s
 apart, including `info blockstats`; [`vm/common.sh`](vm/common.sh) omits
 `hv_time` from `QEMU_CPU` to avoid an intermittent nested-AMD-KVM early-boot
-`AP #2 TPR=0xf0` deadlock, and selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx`
+`AP #2 TPR=0xf0` deadlock, selects `Broadwell-noTSX,vendor=GenuineIntel,-vmx`
 on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in
-Windows PatchGuard `0x109`/`0x115`), and
+Windows PatchGuard `0x109`/`0x115`, and enables `hv_vpindex,hv_tlbflush` on all
+hosts for paravirtualized TLB shootdowns to speed up Driver Verifier runs and
+reduce `0xE1` IPI exposure), and
 (on test failures) `guest_diagnostics.txt` (recent `System`/`Application`/`TaskScheduler`/`WMI-Activity`
 events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
 

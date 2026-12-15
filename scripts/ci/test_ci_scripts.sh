@@ -1338,7 +1338,7 @@ grep -Fxq './dokan_driver_test.exe' "$STATE_3A/staged_driver_test_files" || {
   echo "FAIL (3a): stage_guest_files did not stage driver_test/dokan_driver_test.exe" >&2
   exit 1
 }
-grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_crash' "$STATE_3A/qemu_args" || {
+grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A/qemu_args" || {
   echo "FAIL (3a): expected non-AMD default QEMU_CPU with scoped hv_crash (without hv_time) in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
   exit 1
@@ -1376,7 +1376,7 @@ PATH="$MOCK_BIN:$PATH" \
   BOOT_ATTEMPT_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
-grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_crash' "$STATE_3A_AMD/qemu_args" || {
+grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A_AMD/qemu_args" || {
   echo "FAIL (3a-amd): expected AMD kvm_amd default QEMU_CPU with scoped hv_crash in qemu args" >&2
   cat "$STATE_3A_AMD/qemu_args" >&2
   exit 1
