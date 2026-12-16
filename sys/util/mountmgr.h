@@ -25,9 +25,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <mountmgr.h>
 
-// Notify a MountPoint created outside the AutoMount workflow was
-// linked or the link removed to his persistante symlink.
-NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb, BOOLEAN Create);
+// Notify MountManager that a MountPoint created outside the AutoMount workflow
+// was linked to or unlinked from its persistent symlink. When MountPoint is
+// NULL, Dcb->MountPoint is read under Dcb->Resource.
+NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
+                                   __in_opt const UNICODE_STRING *MountPoint,
+                                   BOOLEAN Create);
 
 //  Query the AutoMount property state.
 NTSTATUS DokanQueryAutoMount(PBOOLEAN State);
@@ -47,9 +50,13 @@ DokanSendIoContlToMountManager(__in ULONG IoControlCode,
                                __out PVOID OutputBuffer,
                                __in ULONG OutputLength);
 
-// Inform MountManager of the new MountPoint linked to the persistante volum.
-VOID NotifyDirectoryMountPointCreated(__in PDokanDCB pDcb);
-VOID NotifyDirectoryMountPointDeleted(__in PDokanDCB pDcb);
+// Inform MountManager of the directory MountPoint linked to or unlinked from
+// the persistent volume. Pass a snapshotted MountPoint when matching a prior
+// reparse-point FSCTL, or NULL to read Dcb->MountPoint under Dcb->Resource.
+VOID NotifyDirectoryMountPointCreated(
+    __in PDokanDCB Dcb, __in_opt const UNICODE_STRING *MountPoint);
+VOID NotifyDirectoryMountPointDeleted(
+    __in PDokanDCB Dcb, __in_opt const UNICODE_STRING *MountPoint);
 
 // Explicitly request mount manager to create a specific mount point for the
 // DeviceName. It is outside the volume arrival notification workflow.

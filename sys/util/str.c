@@ -56,7 +56,7 @@ DokanAllocateUnicodeString(__in PCWSTR String) {
   return unicode;
 }
 
-VOID DokanFreeUnicodeString(PUNICODE_STRING UnicodeString) {
+VOID DokanFreeUnicodeString(__in_opt PUNICODE_STRING UnicodeString) {
   if (UnicodeString != NULL) {
     DokanFree(UnicodeString->Buffer);
     DokanFree(UnicodeString);

@@ -3792,6 +3792,663 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+bool ValidateSuggestedLinkName(const std::vector<uint8_t> &buf,
+                               const FsctlOutcome &out,
+                               std::wstring_view expected_a,
+                               std::wstring_view expected_b) noexcept {
+  if (!out.succeeded_strict()) {
+    return false;
+  }
+  constexpr size_t kHeaderSize = offsetof(MountDevSuggestedLinkName, name);
+  if (out.information < kHeaderSize || out.information > buf.size()) {
+    return false;
+  }
+  USHORT name_bytes = 0;
+  std::memcpy(&name_bytes,
+              buf.data() + offsetof(MountDevSuggestedLinkName, name_length),
+              sizeof(name_bytes));
+  if (out.information != kHeaderSize + name_bytes ||
+      (name_bytes % sizeof(wchar_t)) != 0) {
+    return false;
+  }
+  const std::wstring_view actual(
+      reinterpret_cast<const wchar_t *>(buf.data() + kHeaderSize),
+      name_bytes / sizeof(wchar_t));
+  return actual == expected_a || actual == expected_b;
+}
+
+// Restores the original DCB/MountEntry mount point on scope exit so unmount
+// deletes the real symbolic link even if an assertion aborts a race test.
+struct RestoreMountPointGuard {
+  std::wstring device_path;
+  std::vector<uint8_t> payload;
+  DWORD timeout = 0;
+  bool armed = true;
+
+  ~RestoreMountPointGuard() {
+    if (!armed) {
+      return;
+    }
+    auto h = OpenNtObject(device_path,
+                          FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                          kShareAll, 0);
+    if (h.ok()) {
+      (void)SendNtDeviceIoctlBounded(
+          h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
+          static_cast<ULONG>(payload.size()), nullptr, 0, timeout);
+    }
+  }
+};
+
+struct RaceChannel {
+  std::atomic<int> ops{0};
+  std::atomic<int> errors{0};
+  std::atomic<NTSTATUS> first_status{STATUS_SUCCESS};
+};
+
+void RecordRaceStatus(RaceChannel *channel, NTSTATUS status) noexcept {
+  NTSTATUS expected = STATUS_SUCCESS;
+  channel->first_status.compare_exchange_strong(expected, status,
+                                                std::memory_order_acq_rel);
+  channel->errors.fetch_add(1, std::memory_order_release);
+}
+
+NTSTATUS OutcomeFailureStatus(const FsctlOutcome &out) noexcept {
+  if (out.timed_out) {
+    return STATUS_TIMEOUT;
+  }
+  return (out.status != STATUS_SUCCESS) ? out.status : STATUS_UNSUCCESSFUL;
+}
+
+std::string FormatChannelStatus(const RaceChannel &channel) {
+  return fstest::core::FormatNtStatus(
+      channel.first_status.load(std::memory_order_acquire));
+}
+
+template <size_t N>
+void WaitForChannelsWarm(const std::array<const RaceChannel *, N> &channels,
+                         DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline) {
+    bool all_warm = true;
+    for (const RaceChannel *ch : channels) {
+      if (ch->errors.load(std::memory_order_acquire) > 0) {
+        return;
+      }
+      if (ch->ops.load(std::memory_order_acquire) == 0) {
+        all_warm = false;
+      }
+    }
+    if (all_warm) {
+      return;
+    }
+    WaitBoundedMs(5);
+  }
+}
+
+struct MountPointRaceState {
+  std::shared_ptr<SyncBarrier> writer_barrier =
+      std::make_shared<SyncBarrier>(2);
+  std::atomic<bool> stop{false};
+  RaceChannel writer;
+  RaceChannel query;
+  RaceChannel del;
+  RaceChannel list;
+  RaceChannel create;
+  std::atomic<DWORD> list_open_error{ERROR_SUCCESS};
+  std::wstring vol_nt;
+  std::wstring disk_nt;
+  std::wstring probe_nt;
+  std::wstring orig_dos;
+  std::wstring alt_dos;
+  std::vector<uint8_t> orig_payload;
+  std::vector<uint8_t> alt_payload;
+  std::vector<uint8_t> non_matching_delete;
+  DWORD timeout_ms = 0;
+  int iterations = 0;
+};
+
+std::string FormatListError(const MountPointRaceState &state) {
+  const DWORD open_err = state.list_open_error.load(std::memory_order_acquire);
+  if (open_err != ERROR_SUCCESS) {
+    return fstest::core::FormatWin32Error(open_err);
+  }
+  return FormatChannelStatus(state.list);
+}
+
+bool SyncWorkerReady(const std::shared_ptr<SyncBarrier> &barrier, bool ok,
+                     NTSTATUS open_status, RaceChannel *channel) noexcept {
+  if (!ok) {
+    RecordRaceStatus(channel, open_status);
+  }
+  return barrier->ArriveAndWait() && ok;
+}
+
+void RunMountPointWriter(const std::shared_ptr<MountPointRaceState> &state,
+                         int phase) {
+  auto h = OpenNtObject(state->vol_nt,
+                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                        kShareAll, 0);
+  if (!SyncWorkerReady(state->writer_barrier, h.ok(), h.status,
+                       &state->writer)) {
+    return;
+  }
+  for (int i = 0;
+       i < state->iterations && !state->stop.load(std::memory_order_acquire);
+       ++i) {
+    const auto &payload =
+        ((i + phase) % 2 == 0) ? state->alt_payload : state->orig_payload;
+    const FsctlOutcome out = SendNtDeviceIoctlBounded(
+        h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
+        static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
+    if (!out.succeeded_strict()) {
+      RecordRaceStatus(&state->writer, OutcomeFailureStatus(out));
+      return;
+    }
+    state->writer.ops.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void RunMountPointQueryReader(
+    const std::shared_ptr<MountPointRaceState> &state) {
+  std::vector<uint8_t> buf(256u, 0u);
+  auto h = OpenNtObject(state->disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!h.ok()) {
+    RecordRaceStatus(&state->query, h.status);
+    return;
+  }
+  while (!state->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome out = SendNtDeviceIoctlBounded(
+        h.value->get(), kIoctlMountDevQuerySuggestedLinkName, nullptr, 0,
+        buf.data(), static_cast<ULONG>(buf.size()), state->timeout_ms);
+    if (!ValidateSuggestedLinkName(buf, out, state->orig_dos, state->alt_dos)) {
+      RecordRaceStatus(&state->query, OutcomeFailureStatus(out));
+      return;
+    }
+    state->query.ops.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void RunMountPointDeleteReader(
+    const std::shared_ptr<MountPointRaceState> &state) {
+  auto h = OpenNtObject(state->vol_nt,
+                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                        kShareAll, 0);
+  if (!h.ok()) {
+    RecordRaceStatus(&state->del, h.status);
+    return;
+  }
+  while (!state->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome out = SendNtDeviceIoctlBounded(
+        h.value->get(), kIoctlMountDevLinkDeleted,
+        state->non_matching_delete.data(),
+        static_cast<ULONG>(state->non_matching_delete.size()), nullptr, 0,
+        state->timeout_ms);
+    if (!out.succeeded_strict()) {
+      RecordRaceStatus(&state->del, OutcomeFailureStatus(out));
+      return;
+    }
+    state->del.ops.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void RunMountPointCreateReader(
+    const std::shared_ptr<MountPointRaceState> &state) {
+  while (!state->stop.load(std::memory_order_acquire)) {
+    auto h = OpenNtObject(state->probe_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          kShareAll, 0);
+    if (!h.ok() && h.status != STATUS_OBJECT_NAME_NOT_FOUND) {
+      RecordRaceStatus(&state->create, h.status);
+      return;
+    }
+    state->create.ops.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void RunMountPointListReader(
+    const std::shared_ptr<MountPointRaceState> &state) {
+  std::vector<uint8_t> buf(64u * 1024u, 0u);
+  auto global = OpenGlobalControlDevice(GENERIC_READ);
+  if (!global.ok()) {
+    DWORD expected = ERROR_SUCCESS;
+    state->list_open_error.compare_exchange_strong(expected, global.error,
+                                                   std::memory_order_acq_rel);
+    state->list.errors.fetch_add(1, std::memory_order_release);
+    return;
+  }
+  while (!state->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome out = SendFsctlBounded(
+        global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+        buf.data(), static_cast<ULONG>(buf.size()), state->timeout_ms);
+    if (!out.succeeded_strict()) {
+      RecordRaceStatus(&state->list, OutcomeFailureStatus(out));
+      return;
+    }
+    state->list.ops.fetch_add(1, std::memory_order_release);
+  }
+}
+
+void AssertReadersCleanAndWarm(const MountPointRaceState &state) {
+  ASSERT_EQ(state.query.errors.load(std::memory_order_acquire), 0)
+      << FormatChannelStatus(state.query);
+  ASSERT_EQ(state.del.errors.load(std::memory_order_acquire), 0)
+      << FormatChannelStatus(state.del);
+  ASSERT_EQ(state.create.errors.load(std::memory_order_acquire), 0)
+      << FormatChannelStatus(state.create);
+  ASSERT_EQ(state.list.errors.load(std::memory_order_acquire), 0)
+      << FormatListError(state);
+  ASSERT_GT(state.query.ops.load(std::memory_order_acquire), 0);
+  ASSERT_GT(state.del.ops.load(std::memory_order_acquire), 0);
+  ASSERT_GT(state.create.ops.load(std::memory_order_acquire), 0);
+  ASSERT_GT(state.list.ops.load(std::memory_order_acquire), 0);
+}
+
+// Regression test for #1572: concurrent IOCTL_MOUNTDEV_LINK_CREATED
+// replacements of dcb->MountPoint racing IRP_MJ_CREATE,
+// IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME, non-matching
+// IOCTL_MOUNTDEV_LINK_DELETED, and FSCTL_EVENT_MOUNTPOINT_LIST.
+// Exercises user-mode IOCTL_MOUNTDEV_LINK_CREATED while GAP-20 (#1401) remains
+// open; if #1401 restricts it to KernelMode, drive reassignment through Mount
+// Manager instead.
+TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LinkRaceVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.kind = MountKind::kMountManagerDrive;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  MountSlot alt_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&alt_slot, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+
+  const wchar_t orig_letter =
+      static_cast<wchar_t>(std::towupper(mount.mount_point()[0]));
+  const wchar_t alt_letter =
+      static_cast<wchar_t>(std::towupper(alt_slot.drive_letter()));
+  const std::wstring vol_nt = DriveVolumeNtPath(mount);
+  const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
+  const std::wstring orig_dos =
+      std::wstring(L"\\DosDevices\\") + orig_letter + L":";
+  const std::wstring alt_dos =
+      std::wstring(L"\\DosDevices\\") + alt_letter + L":";
+  const std::vector<uint8_t> orig_payload = BuildMountDevNamePayload(orig_dos);
+
+  RestoreMountPointGuard restore_guard{vol_nt, orig_payload, timeout_ms};
+
+  auto state = std::make_shared<MountPointRaceState>();
+  state->vol_nt = vol_nt;
+  state->disk_nt = disk_nt;
+  state->probe_nt = vol_nt + L"\\dokan_link_race_probe.txt";
+  state->orig_dos = orig_dos;
+  state->alt_dos = alt_dos;
+  state->orig_payload = orig_payload;
+  state->alt_payload = BuildMountDevNamePayload(alt_dos);
+  // Keep LINK_DELETED non-matching to avoid the pre-existing RemoveLock
+  // self-deadlock on matching deletion (GAP-20).
+  state->non_matching_delete =
+      BuildMountDevNamePayload(L"\\Device\\DokanTestNonMatchingLink");
+  state->timeout_ms = timeout_ms;
+  state->iterations = std::min(GetTestConfig().iterations, 400);
+
+  {
+    ScopedWorker query_worker(timeout_ms);
+    ScopedWorker delete_worker(timeout_ms);
+    ScopedWorker create_worker(timeout_ms);
+    ScopedWorker list_worker(timeout_ms);
+    ScopedWorker writer_a(timeout_ms);
+    ScopedWorker writer_b(timeout_ms);
+    struct StopGuard {
+      std::shared_ptr<MountPointRaceState> state;
+      ~StopGuard() {
+        state->stop.store(true, std::memory_order_release);
+        state->writer_barrier->Abort();
+      }
+    } stop_guard{state};
+
+    ASSERT_TRUE(
+        query_worker.Start([state]() { RunMountPointQueryReader(state); }));
+    ASSERT_TRUE(
+        delete_worker.Start([state]() { RunMountPointDeleteReader(state); }));
+    ASSERT_TRUE(
+        create_worker.Start([state]() { RunMountPointCreateReader(state); }));
+    ASSERT_TRUE(
+        list_worker.Start([state]() { RunMountPointListReader(state); }));
+    WaitForChannelsWarm(
+        std::array<const RaceChannel *, 4>{&state->query, &state->del,
+                                           &state->create, &state->list},
+        timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(AssertReadersCleanAndWarm(*state));
+
+    ASSERT_TRUE(writer_a.Start([state]() { RunMountPointWriter(state, 0); }));
+    ASSERT_TRUE(writer_b.Start([state]() { RunMountPointWriter(state, 1); }));
+    ASSERT_TRUE(writer_a.Join(timeout_ms * 2u));
+    ASSERT_TRUE(writer_b.Join(timeout_ms * 2u));
+    state->stop.store(true, std::memory_order_release);
+    ASSERT_TRUE(query_worker.Join(timeout_ms));
+    ASSERT_TRUE(delete_worker.Join(timeout_ms));
+    ASSERT_TRUE(create_worker.Join(timeout_ms));
+    ASSERT_TRUE(list_worker.Join(timeout_ms));
+  }
+
+  EXPECT_EQ(state->writer.ops.load(), state->iterations * 2);
+  EXPECT_GT(state->query.ops.load(), 0);
+  EXPECT_GT(state->del.ops.load(), 0);
+  EXPECT_GT(state->create.ops.load(), 0);
+  EXPECT_GT(state->list.ops.load(), 0);
+  EXPECT_EQ(state->writer.errors.load(), 0)
+      << FormatChannelStatus(state->writer);
+  EXPECT_EQ(state->query.errors.load(), 0) << FormatChannelStatus(state->query);
+  EXPECT_EQ(state->del.errors.load(), 0) << FormatChannelStatus(state->del);
+  EXPECT_EQ(state->list.errors.load(), 0) << FormatListError(*state);
+  EXPECT_EQ(state->create.errors.load(), 0)
+      << FormatChannelStatus(state->create);
+
+  auto vol_rw = OpenNtObject(
+      vol_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll, 0);
+  ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
+  const FsctlOutcome restored = SendNtDeviceIoctlBounded(
+      vol_rw.value->get(), kIoctlMountDevLinkCreated, orig_payload.data(),
+      static_cast<ULONG>(orig_payload.size()), nullptr, 0, timeout_ms);
+  ASSERT_TRUE(restored.succeeded_strict())
+      << fstest::core::FormatNtStatus(restored.status);
+  vol_rw.value->reset();
+  restore_guard.armed = false;
+
+  error.clear();
+  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+struct DebugLockGuidRaceState {
+  std::shared_ptr<SyncBarrier> guid_barrier = std::make_shared<SyncBarrier>(2);
+  std::atomic<bool> stop{false};
+  RaceChannel guid;
+  RaceChannel swap;
+  RaceChannel metrics;
+  std::wstring disk_nt;
+  std::vector<uint8_t> guid_a;
+  std::vector<uint8_t> guid_b;
+  std::vector<uint8_t> orig_payload;
+  std::vector<uint8_t> alt_payload;
+  DWORD timeout_ms = 0;
+  int iterations = 0;
+};
+
+void RunVolumeGuidInitWorker(
+    const std::shared_ptr<DebugLockGuidRaceState> &state, bool first) {
+  auto h = OpenNtObject(state->disk_nt,
+                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!SyncWorkerReady(state->guid_barrier, h.ok(), h.status, &state->guid)) {
+    return;
+  }
+  const auto &payload = first ? state->guid_a : state->guid_b;
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
+      static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
+  if (!out.succeeded_strict()) {
+    RecordRaceStatus(&state->guid, OutcomeFailureStatus(out));
+  }
+}
+
+void RunDiskSwapWorker(const std::shared_ptr<DebugLockGuidRaceState> &state) {
+  auto h = OpenNtObject(state->disk_nt,
+                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!h.ok()) {
+    RecordRaceStatus(&state->swap, h.status);
+    return;
+  }
+  for (int i = 0; i < state->iterations; ++i) {
+    const auto &payload =
+        (i % 2 == 0) ? state->alt_payload : state->orig_payload;
+    const FsctlOutcome out = SendNtDeviceIoctlBounded(
+        h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
+        static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
+    if (!out.succeeded_strict()) {
+      RecordRaceStatus(&state->swap, OutcomeFailureStatus(out));
+      return;
+    }
+    state->swap.ops.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void RunVolumeMetricsReader(
+    const std::shared_ptr<DebugLockGuidRaceState> &state) {
+  VOLUME_METRICS metrics{};
+  auto h = OpenNtObject(state->disk_nt, FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!h.ok()) {
+    RecordRaceStatus(&state->metrics, h.status);
+    return;
+  }
+  while (!state->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome out =
+        SendFsctlBounded(h.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0,
+                         &metrics, sizeof(metrics), state->timeout_ms);
+    if (!out.succeeded_strict()) {
+      RecordRaceStatus(&state->metrics, OutcomeFailureStatus(out));
+      return;
+    }
+    state->metrics.ops.fetch_add(1, std::memory_order_release);
+  }
+}
+
+FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms);
+void ReplyToIncidentalEvent(HANDLE disk, const EVENT_CONTEXT *ev,
+                            DWORD timeout_ms);
+void ForEachPulledEvent(
+    const std::vector<uint8_t> &buf, ULONG_PTR bytes,
+    const std::function<void(const EVENT_CONTEXT *, ULONG)> &fn,
+    size_t *broken_offset_out);
+
+struct IncidentalPumpState {
+  fstest::core::UniqueHandle disk;
+  DWORD timeout_ms = 0;
+  std::atomic<bool> stop{false};
+};
+
+// Answers incidental IRPs on an armed RawDriverSession so synchronous
+// post-create filter queries (such as FltMgr volume queries) cannot stall
+// data-access NtCreateFile opens until DOKAN_IRP_PENDING_TIMEOUT expires.
+void RunIncidentalEventPump(const std::shared_ptr<IncidentalPumpState> &st) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 100;
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in, sizeof(pull_in),
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      return;
+    }
+    ForEachPulledEvent(
+        out_buf, res.information,
+        [&](const EVENT_CONTEXT *ev, ULONG) {
+          ReplyToIncidentalEvent(st->disk.get(), ev, st->timeout_ms);
+        },
+        nullptr);
+  }
+}
+
+// Stress test for #1572 covering concurrent PersistentSymbolicLinkName
+// initialization (a double allocation on unguarded builds manifests as a leaked
+// Driver Verifier pool allocation after unmount and on driver unload) and the
+// uncontended DOKAN_EVENT_DEBUG_LOCK path of DokanVCBLockRO / DokanVCBUnlock
+// while IOCTL_MOUNTDEV_LINK_CREATED swaps MountPoint (DokanLockWarn only
+// dereferences ObjectName after >= 1 s of continuous Vcb->Resource contention).
+// Exercises user-mode IOCTL_MOUNTDEV_LINK_CREATED while GAP-20 (#1401) remains
+// open; if #1401 restricts it to KernelMode, drive reassignment through Mount
+// Manager instead.
+TEST(IoctlSecurityAndBoundsSuite,
+     MountDevLinkCreatedRacesDebugLockAndVolumeGuid) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  MountSlot alt_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&alt_slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_DEBUG_LOCK, 0,
+                            timeout_ms, &error))
+      << error;
+  // Arm Vcb->HasEventWait so data-access opens on disk_nt pass through
+  // SetFileObjectForVCB and satisfy IsVolumeOpen for MOUNTDEV IOCTLs.
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const FsctlOutcome armed = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_TRUE(armed.succeeded_strict())
+      << fstest::core::FormatNtStatus(armed.status);
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  const std::wstring orig_dos =
+      std::wstring(L"\\DosDevices\\") +
+      static_cast<wchar_t>(std::towupper(slot.drive_letter())) + L":";
+  const std::wstring alt_dos =
+      std::wstring(L"\\DosDevices\\") +
+      static_cast<wchar_t>(std::towupper(alt_slot.drive_letter())) + L":";
+  const std::vector<uint8_t> orig_payload = BuildMountDevNamePayload(orig_dos);
+
+  auto pump_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+  auto pump_state = std::make_shared<IncidentalPumpState>();
+  pump_state->disk = std::move(*pump_disk.value);
+  pump_state->timeout_ms = timeout_ms;
+
+  auto state = std::make_shared<DebugLockGuidRaceState>();
+  state->disk_nt = disk_nt;
+  state->guid_a = BuildMountDevNamePayload(
+      L"\\??\\Volume{11111111-1111-1111-1111-111111111111}");
+  state->guid_b = BuildMountDevNamePayload(
+      L"\\??\\Volume{22222222-2222-2222-2222-222222222222}");
+  state->orig_payload = orig_payload;
+  state->alt_payload = BuildMountDevNamePayload(alt_dos);
+  state->timeout_ms = timeout_ms;
+  state->iterations = std::min(GetTestConfig().iterations, 200);
+
+  {
+    ScopedWorker pump(timeout_ms);
+    RawSessionStopGuard session_stop_guard(
+        &session,
+        std::shared_ptr<std::atomic<bool>>(pump_state, &pump_state->stop),
+        timeout_ms);
+    ASSERT_TRUE(
+        pump.Start([pump_state]() { RunIncidentalEventPump(pump_state); }));
+    // Declared after session_stop_guard so early ASSERTs restore orig_payload
+    // while the session and incidental-event pump are still running.
+    RestoreMountPointGuard restore_guard{disk_nt, orig_payload, timeout_ms};
+
+    {
+      ScopedWorker guid_a(timeout_ms);
+      ScopedWorker guid_b(timeout_ms);
+      BarrierAbortGuard abort_guid(state->guid_barrier);
+      ASSERT_TRUE(
+          guid_a.Start([state]() { RunVolumeGuidInitWorker(state, true); }));
+      ASSERT_TRUE(
+          guid_b.Start([state]() { RunVolumeGuidInitWorker(state, false); }));
+      ASSERT_TRUE(guid_a.Join(timeout_ms))
+          << "guid_errors=" << state->guid.errors.load()
+          << " status=" << FormatChannelStatus(state->guid);
+      ASSERT_TRUE(guid_b.Join(timeout_ms))
+          << "guid_errors=" << state->guid.errors.load()
+          << " status=" << FormatChannelStatus(state->guid);
+    }
+    EXPECT_EQ(state->guid.errors.load(), 0) << FormatChannelStatus(state->guid);
+
+    {
+      ScopedWorker metrics_reader(timeout_ms);
+      ScopedWorker swapper(timeout_ms);
+      struct StopGuard {
+        std::shared_ptr<DebugLockGuidRaceState> state;
+        ~StopGuard() { state->stop.store(true, std::memory_order_release); }
+      } stop_guard{state};
+      ASSERT_TRUE(
+          metrics_reader.Start([state]() { RunVolumeMetricsReader(state); }));
+      WaitForChannelsWarm(std::array<const RaceChannel *, 1>{&state->metrics},
+                          timeout_ms);
+      ASSERT_EQ(state->metrics.errors.load(std::memory_order_acquire), 0)
+          << FormatChannelStatus(state->metrics);
+      ASSERT_GT(state->metrics.ops.load(std::memory_order_acquire), 0);
+
+      ASSERT_TRUE(swapper.Start([state]() { RunDiskSwapWorker(state); }));
+      ASSERT_TRUE(swapper.Join(timeout_ms * 2u));
+      state->stop.store(true, std::memory_order_release);
+      ASSERT_TRUE(metrics_reader.Join(timeout_ms));
+    }
+
+    EXPECT_EQ(state->swap.ops.load(), state->iterations);
+    EXPECT_EQ(state->swap.errors.load(), 0) << FormatChannelStatus(state->swap);
+    EXPECT_EQ(state->metrics.errors.load(), 0)
+        << FormatChannelStatus(state->metrics);
+    EXPECT_GT(state->metrics.ops.load(), 0);
+
+    auto disk_rw =
+        OpenNtObject(disk_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    ASSERT_TRUE(disk_rw.ok()) << fstest::core::FormatNtStatus(disk_rw.status);
+    const FsctlOutcome restored = SendNtDeviceIoctlBounded(
+        disk_rw.value->get(), kIoctlMountDevLinkCreated, orig_payload.data(),
+        static_cast<ULONG>(orig_payload.size()), nullptr, 0, timeout_ms);
+    ASSERT_TRUE(restored.succeeded_strict())
+        << fstest::core::FormatNtStatus(restored.status);
+    disk_rw.value->reset();
+    restore_guard.armed = false;
+
+    session_stop_guard.ReleaseNow();
+    EXPECT_TRUE(session_stop_guard.released);
+    ASSERT_TRUE(pump.Join(timeout_ms));
+  }
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+// Verifies that creating a mixed-case file through a Mount Manager directory
+// reparse point preserves its casing (both on Windows 10 1803+ with
+// g_FixFileNameForReparseMountPoint disabled and on older builds where it stays
+// enabled), while also exercising the kernel directory reparse-point mount and
+// unmount paths with Mount Manager notifications.
+TEST(IoctlSecurityAndBoundsSuite,
+     MountManagerJunctionPreservesMixedCaseCreateName) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"MmJuncCaseVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.kind = MountKind::kJunction;
+  cfg.extra_options = DOKAN_OPTION_MOUNT_MANAGER;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  constexpr wchar_t kLeafName[] = L"MiXeDCaSe.txt";
+  const std::wstring file_path = mount.Path(kLeafName);
+  {
+    fstest::core::UniqueHandle file(
+        ::CreateFileW(file_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(file.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  WIN32_FIND_DATAW find_data{};
+  HANDLE find = ::FindFirstFileW(file_path.c_str(), &find_data);
+  ASSERT_NE(find, INVALID_HANDLE_VALUE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ::FindClose(find);
+  EXPECT_STREQ(find_data.cFileName, kLeafName);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 // Verifies unauthorized callers cannot activate FSCTL_ACTIVATE_KEEPALIVE on an
 // unactivated raw disk control handle (DOKAN_KEEPALIVE_FILE_NAME was removed;
 // see FormerControlFileNamesDispatchNormally).

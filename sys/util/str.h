@@ -32,7 +32,7 @@ extern const UNICODE_STRING g_ObjectManagerPrefix;
 PUNICODE_STRING DokanAllocateUnicodeString(__in PCWSTR String);
 
 // Free UNICODE_STRING allocated with DokanAllocateUnicodeString.
-VOID DokanFreeUnicodeString(__in PUNICODE_STRING UnicodeString);
+VOID DokanFreeUnicodeString(__in_opt PUNICODE_STRING UnicodeString);
 
 // Allocates a new UNICODE_STRING and then deep copies the given one into it.
 PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src);

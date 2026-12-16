@@ -238,6 +238,14 @@ typedef struct _DokanDiskControlBlock {
 
   FSD_IDENTIFIER Identifier;
 
+  // Guards VolumeLabel, PersistentSymbolicLinkName, MountPoint, and
+  // MountPointDetermined. Acquire inside a critical region at <= APC_LEVEL
+  // (PASSIVE_LEVEL when calling RtlEqualUnicodeString or logging). Lock order:
+  // DokanGlobal->Resource -> Dcb->Resource -> DokanGlobal->MountPointListLock
+  // -> MOUNT_ENTRY.Resource (and DokanGlobal->MountManagerLock ->
+  // Dcb->Resource). Never hold across Mount Manager IOCTLs, Zw*/Io*
+  // symbolic-link calls, RunAsSystem, InsertDeviceToDelete, or
+  // DokanEventRelease.
   ERESOURCE Resource;
 
   PDOKAN_GLOBAL Global;
@@ -271,8 +279,9 @@ typedef struct _DokanDiskControlBlock {
   PUNICODE_STRING DiskDeviceName;
   PUNICODE_STRING SymbolicLinkName;
   // MountManager assigned a persistent symbolic link name
-  // during IOCTL_MOUNTDEV_LINK_CREATED
+  // during IOCTL_MOUNTDEV_LINK_CREATED. Guarded by Dcb->Resource.
   PUNICODE_STRING PersistentSymbolicLinkName;
+  // Guarded by Dcb->Resource.
   PUNICODE_STRING MountPoint;
   PUNICODE_STRING UNCName;
   LPWSTR VolumeLabel;
@@ -318,7 +327,7 @@ typedef struct _DokanDiskControlBlock {
   // letter.
   BOOLEAN ForceDriveLetterAutoAssignment;
   // Whether the mount manager has notified us of the actual assigned mount
-  // point yet.
+  // point yet. Guarded by Dcb->Resource.
   BOOLEAN MountPointDetermined;
 
   // Whether to dispatch the driver logs to userland.
@@ -707,13 +716,15 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
     }                                                                      \
   } while (0)
 
+// Pass immutable DiskDeviceName rather than mutable MountPoint so lock-debug
+// contention waits never read a freed MountPoint or add a Vcb -> Dcb lock edge.
 #define DokanVCBLockRW(vcb)                                                   \
   do {                                                                        \
     if (DokanLockDebugEnabled((vcb)->Dcb)) {                                  \
       DokanResourceLockWithDebugInfo(TRUE, &(vcb)->Resource,                  \
                                      &(vcb)->ResourceDebugInfo,               \
                                      &(vcb)->ResourceLogger, DokanCallSiteID, \
-                                     (vcb)->Dcb->MountPoint, (vcb));          \
+                                     (vcb)->Dcb->DiskDeviceName, (vcb));      \
     } else {                                                                  \
       DokanResourceLockRW(&(vcb)->Resource);                                  \
     }                                                                         \
@@ -725,7 +736,7 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
       DokanResourceLockWithDebugInfo(FALSE, &(vcb)->Resource,                 \
                                      &(vcb)->ResourceDebugInfo,               \
                                      &(vcb)->ResourceLogger, DokanCallSiteID, \
-                                     (vcb)->Dcb->MountPoint, (vcb));          \
+                                     (vcb)->Dcb->DiskDeviceName, (vcb));      \
     } else {                                                                  \
       DokanResourceLockRO(&(vcb)->Resource);                                  \
     }                                                                         \
@@ -1339,6 +1350,10 @@ NTSTATUS DokanAllocateMdl(__in PREQUEST_CONTEXT RequestContext,
 VOID DokanFreeMdl(__in PIRP Irp);
 
 ULONG PointerAlignSize(ULONG sizeInBytes);
+
+// Returns TRUE if Dcb->MountPoint is a drive-letter path, reading it under
+// Dcb->Resource shared.
+BOOLEAN DokanIsDcbMountPointDriveLetter(__in PDokanDCB Dcb);
 
 VOID DokanCreateMountPoint(__in PDokanDCB Dcb);
 

@@ -946,9 +946,13 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
 
   BOOLEAN isNetworkFileSystem = DokanIsNetworkFileSystem(dcb->VolumeDeviceType);
 
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&dcb->Resource, TRUE);
   DokanLogInfo(&logger,
                L"Mounting volume using MountPoint \"%wZ\" device \"%wZ\"",
                dcb->MountPoint, dcb->DiskDeviceName);
+  ExReleaseResourceLite(&dcb->Resource);
+  KeLeaveCriticalRegion();
 
   if (!isNetworkFileSystem) {
     status = IoCreateDevice(driverObject,               // DriverObject
@@ -1066,7 +1070,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   // Start check thread
   DokanStartCheckThread(dcb);
 
-  BOOLEAN isDriveLetter = IsMountPointDriveLetter(dcb->MountPoint);
+  BOOLEAN isDriveLetter = DokanIsDcbMountPointDriveLetter(dcb);
   // Create mount point for the volume
   if (dcb->UseMountManager) {
     BOOLEAN autoMountStateBackup = TRUE;

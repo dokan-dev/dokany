@@ -395,10 +395,23 @@ Return Value:
     }
   }
 
-  // Detect if we are running on a older version than NTDDI_WIN10_RS4
-  // needing to fix FileName during Reparse MountPoint.
-  g_FixFileNameForReparseMountPoint =
-      !RtlIsNtDdiVersionAvailable(0x0A000005);
+  // Detect whether the running OS is older than Windows 10 1803 (RS4, build
+  // 17134), which still needs FileName casing repair on reparse mount points.
+  // RtlIsNtDdiVersionAvailable rejects any nonzero SPVERSION_MASK or
+  // SUBVERSION_MASK byte and therefore always returns FALSE for
+  // NTDDI_WIN10_RS4 (0x0A000005).
+  RTL_OSVERSIONINFOW osVersion;
+  RtlZeroMemory(&osVersion, sizeof(osVersion));
+  osVersion.dwOSVersionInfoSize = sizeof(osVersion);
+  if (NT_SUCCESS(RtlGetVersion(&osVersion))) {
+    g_FixFileNameForReparseMountPoint =
+        (BOOLEAN)(osVersion.dwMajorVersion < 10 ||
+                  (osVersion.dwMajorVersion == 10 &&
+                   osVersion.dwMinorVersion == 0 &&
+                   osVersion.dwBuildNumber < 17134));
+  } else {
+    g_FixFileNameForReparseMountPoint = TRUE;
+  }
 
   DOKAN_LOG_("%s FixFileNameForReparseMountPoint=%d",
              DokanGetNTSTATUSStr(status), g_FixFileNameForReparseMountPoint);

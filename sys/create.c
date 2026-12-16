@@ -189,22 +189,15 @@ NTSTATUS DokanGetParentDir(__in const WCHAR *fileName, __out WCHAR **parentDir,
 }
 
 /*
- * When the mount point is a reparse point (not a drive letter) on <= Win10
- * 1803, file names in FILE_OBJECTs initially have an 'unparsed' portion that is
- * all uppercase. This function changes them to the right case by getting it
- * from an undocumented extra create parameter. See:
+ * When the mount point is a reparse point (not a drive letter) on builds older
+ * than Win10 1803 (build 17134), file names in FILE_OBJECTs initially have an
+ * 'unparsed' portion that is all uppercase. This function changes them to the
+ * right case by getting it from an undocumented extra create parameter. See:
  * https://community.osr.com/discussion/287522
  */
-void FixFileNameForReparseMountPoint(__in const UNICODE_STRING *MountPoint,
-                                     __in PIRP Irp,
+void FixFileNameForReparseMountPoint(__in PDokanDCB Dcb, __in PIRP Irp,
                                      __in PIO_STACK_LOCATION IrpSp) {
-
   if (!g_FixFileNameForReparseMountPoint) {
-    return;
-  }
-
-  // Only Revert when reparse point is used
-  if (IsMountPointDriveLetter(MountPoint)) {
     return;
   }
 
@@ -226,6 +219,12 @@ void FixFileNameForReparseMountPoint(__in const UNICODE_STRING *MountPoint,
   }
   if (FsRtlIsEcpFromUserMode(ecpContext) ||
       !ecpContext->FlagsMountPoint.MountPoint.MountPoint) {
+    return;
+  }
+
+  // Only revert when a reparse point is used (check after the lock-free ECP
+  // checks so opens without a kernel mount-point ECP avoid Dcb->Resource).
+  if (DokanIsDcbMountPointDriveLetter(Dcb)) {
     return;
   }
   USHORT unparsedNameLength = ecpContext->UnparsedNameLength;
@@ -431,8 +430,8 @@ Return Value:
       __leave;
     }
 
-    FixFileNameForReparseMountPoint(RequestContext->Dcb->MountPoint,
-                                    RequestContext->Irp, RequestContext->IrpSp);
+    FixFileNameForReparseMountPoint(RequestContext->Dcb, RequestContext->Irp,
+                                    RequestContext->IrpSp);
 
     BOOLEAN isNetworkFileSystem =
         DokanIsNetworkFileSystem(RequestContext->Dcb->VolumeDeviceType);

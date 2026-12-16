@@ -1056,6 +1056,82 @@ VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
 }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
+static BOOLEAN IsDcbMountPointDetermined(__in PDokanDCB Dcb) {
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  BOOLEAN determined = Dcb->MountPointDetermined;
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+  return determined;
+}
+
+static VOID SetupDirectoryReparseMountPoint(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
+    __inout PEVENT_DRIVER_INFO DriverInfo, __in PDOKAN_LOGGER Logger) {
+  BOOLEAN hasPersistentLink = FALSE;
+  ULONG setReparseInputLength = 0;
+  PCHAR setReparseInput = NULL;
+  PUNICODE_STRING mountPointCopy = NULL;
+  NTSTATUS snapshotStatus = STATUS_SUCCESS;
+
+  // Snapshot the reparse request and mount point under Dcb->Resource so
+  // external directory and Mount Manager I/O run without holding the DCB lock.
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->PersistentSymbolicLinkName != NULL) {
+    hasPersistentLink = TRUE;
+    setReparseInput = CreateSetReparsePointRequest(
+        RequestContext, Dcb->PersistentSymbolicLinkName,
+        &setReparseInputLength);
+    if (setReparseInput == NULL) {
+      snapshotStatus = STATUS_INSUFFICIENT_RESOURCES;
+    } else if (Dcb->MountPoint == NULL || Dcb->MountPoint->Length == 0) {
+      snapshotStatus = STATUS_INVALID_PARAMETER;
+    } else {
+      mountPointCopy = DokanAllocDuplicateString(Dcb->MountPoint);
+      if (mountPointCopy == NULL) {
+        snapshotStatus = STATUS_INSUFFICIENT_RESOURCES;
+      }
+    }
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+
+  if (!hasPersistentLink) {
+    return;
+  }
+  if (!NT_SUCCESS(snapshotStatus)) {
+    DokanLogError(Logger, snapshotStatus,
+                  L"Failed to prepare directory reparse mount point request.");
+    DriverInfo->Status = DOKAN_START_FAILED;
+    DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
+                         DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+    if (setReparseInput != NULL) {
+      DokanFree(setReparseInput);
+    }
+    return;
+  }
+
+  // Set our existing directory path as reparse point outside
+  // IoVerifyVolume/DokanMountVolume because MountManager also calls
+  // IoVerifyVolume on the device, which would deadlock on the MountManager DB.
+  NTSTATUS status = SendDirectoryFsctl(RequestContext, mountPointCopy,
+                                       FSCTL_SET_REPARSE_POINT, setReparseInput,
+                                       setReparseInputLength);
+  DokanFree(setReparseInput);
+  if (NT_SUCCESS(status)) {
+    NotifyDirectoryMountPointCreated(Dcb, mountPointCopy);
+  } else {
+    DokanLogError(Logger, status,
+                  L"Failed to set reparse point on MountPoint \"%wZ\"",
+                  mountPointCopy);
+    DriverInfo->Status = DOKAN_START_FAILED;
+    DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
+                         DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+  }
+  DokanFreeUnicodeString(mountPointCopy);
+}
+
 typedef struct _PARSED_EVENT_START {
   EVENT_START Header;
   PWCHAR MountPoint;
@@ -1664,7 +1740,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
       // mountEntry->Resource exclusively.
       if (isMountPointDriveLetter) {
-        if (!dcb->MountPointDetermined) {
+        if (!IsDcbMountPointDetermined(dcb)) {
           // Getting into this block is considered very rare, and we are not
           // even sure how to achieve it naturally. It can be triggered
           // artificially by adding an applicable deleted volume record under
@@ -1673,7 +1749,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
                        L"Warning: mount point creation is being forced.");
           driverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
           DokanCreateMountPoint(dcb);
-          if (!dcb->MountPointDetermined) {
+          if (!IsDcbMountPointDetermined(dcb)) {
             // This is not believed to be possible. We have historical evidence
             // that DokanCreateMountPoint always works, but we don't have proof
             // that it always updates MountPointDetermined synchronously, so we
@@ -1684,33 +1760,9 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
             driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
           }
         }
-      } else if (dcb->PersistentSymbolicLinkName) {
-        // Set our existing directory path as reparse point.
-        // It needs to be done outside IoVerifyVolume/DokanMountVolume as the
-        // MountManager will also call IoVerifyVolume on the device which will
-        // lead on a deadlock while trying to acquire the MountManager
-        // database.
-        ULONG setReparseInputlength = 0;
-        PCHAR setReparseInput = CreateSetReparsePointRequest(
-            RequestContext, dcb->PersistentSymbolicLinkName,
-            &setReparseInputlength);
-        if (setReparseInput) {
-          status = SendDirectoryFsctl(RequestContext, dcb->MountPoint,
-                                      FSCTL_SET_REPARSE_POINT, setReparseInput,
-                                      setReparseInputlength);
-          DokanFree(setReparseInput);
-          if (NT_SUCCESS(status)) {
-            // Inform MountManager of the new mount point.
-            NotifyDirectoryMountPointCreated(dcb);
-          } else {
-            DokanLogError(&logger, status,
-                          L"Failed to set reparse point on MountPoint \"%wZ\"",
-                          dcb->MountPoint);
-            driverInfo->Status = DOKAN_START_FAILED;
-            driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
-                                 DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
-          }
-        }
+      } else {
+        SetupDirectoryReparseMountPoint(RequestContext, dcb, driverInfo,
+                                        &logger);
       }
     }
     unmountPending = unmountPending || IsUnmountPending(diskDeviceObject);

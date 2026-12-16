@@ -73,6 +73,203 @@ VOID DokanPopulatePartitionInfoEx(__out PPARTITION_INFORMATION_EX Info) {
   Info->PartitionNumber = 0;
 }
 
+static NTSTATUS HandleMountDevQuerySuggestedLinkName(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
+    __in PDOKAN_LOGGER Logger) {
+  // Invoked when the mount manager is considering assigning a drive letter
+  // to a newly mounted volume. This lets us make a non-binding request for
+  // a certain drive letter before assignment happens.
+  DokanLogInfo(Logger,
+               L"Mount manager is querying for desired drive letter."
+               L" ForceDriveLetterAutoAssignment = %d",
+               Dcb->ForceDriveLetterAutoAssignment);
+
+  PMOUNTDEV_SUGGESTED_LINK_NAME linkName;
+  if (!PrepareOutputHelper(RequestContext->Irp, &linkName,
+                           FIELD_OFFSET(MOUNTDEV_SUGGESTED_LINK_NAME, Name),
+                           /*SetInformationOnFailure=*/TRUE)) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  if (Dcb->ForceDriveLetterAutoAssignment) {
+    DokanLogInfo(Logger,
+                 L"Not suggesting a link name because auto-assignment was "
+                 L"requested.");
+    return STATUS_NOT_FOUND;
+  }
+
+  NTSTATUS status = STATUS_SUCCESS;
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->MountPoint == NULL || Dcb->MountPoint->Length == 0) {
+    DokanLogInfo(
+        Logger,
+        L"Not suggesting link name because DCB has no mount point set.");
+    status = STATUS_NOT_FOUND;
+  } else if (!IsMountPointDriveLetter(Dcb->MountPoint)) {
+    DokanLogInfo(Logger,
+                 L"Not suggesting link name due to non-drive-letter mount "
+                 L"point: \"%wZ\"",
+                 Dcb->MountPoint);
+    status = STATUS_NOT_FOUND;
+  } else {
+    // Return the drive letter. Generally this is the one specified in the
+    // mount request from user mode.
+    linkName->UseOnlyIfThereAreNoOtherLinks = TRUE;
+    linkName->NameLength = Dcb->MountPoint->Length;
+    if (!AppendVarSizeOutputString(RequestContext->Irp, &linkName->Name,
+                                   Dcb->MountPoint,
+                                   /*UpdateInformationOnFailure=*/FALSE,
+                                   /*FillSpaceWithPartialString=*/FALSE)) {
+      DokanLogInfo(Logger,
+                   L"Could not fit the suggested name in the output buffer.");
+      status = STATUS_BUFFER_OVERFLOW;
+    } else {
+      DokanLogInfo(Logger, L"Returning suggested name: \"%wZ\"",
+                   Dcb->MountPoint);
+    }
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+  return status;
+}
+
+static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
+                                          __in PDokanDCB Dcb,
+                                          __in PUNICODE_STRING MountDevName,
+                                          __in PDOKAN_LOGGER Logger) {
+  // Invoked when a mount point gets assigned by the mount manager. Usually
+  // it is the one we asked for, but not always; therefore we have to update
+  // the data structures that are thus far presuming it's the one we asked
+  // for.
+  DokanLogInfo(Logger, L"Link created: \"%wZ\"", MountDevName);
+  if (MountDevName->Length == 0) {
+    DokanLogInfo(Logger, L"Link created with empty name; ignoring.");
+    return STATUS_SUCCESS;
+  }
+  if (IsUnmountPending(DeviceObject)) {
+    DokanLogInfo(Logger, L"Link created when unmount is pending; ignoring.");
+    return STATUS_SUCCESS;
+  }
+  if (StartsWithVolumeGuidPrefix(MountDevName)) {
+    NTSTATUS status = STATUS_SUCCESS;
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+    if (Dcb->PersistentSymbolicLinkName == NULL) {
+      Dcb->PersistentSymbolicLinkName = DokanAllocDuplicateString(MountDevName);
+      if (Dcb->PersistentSymbolicLinkName == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+    }
+    ExReleaseResourceLite(&Dcb->Resource);
+    KeLeaveCriticalRegion();
+    return status;
+  }
+  if (!StartsWithDosDevicesPrefix(MountDevName)) {
+    DokanLogInfo(Logger, L"Link name is not under DosDevices; ignoring.");
+    return STATUS_SUCCESS;
+  }
+
+  NTSTATUS status = STATUS_SUCCESS;
+  BOOLEAN matched = FALSE;
+  BOOLEAN updatedMountEntry = FALSE;
+  PUNICODE_STRING oldMountPoint = NULL;
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+  if (Dcb->MountPoint != NULL &&
+      RtlEqualUnicodeString(Dcb->MountPoint, MountDevName,
+                            /*CaseInsensitive=*/FALSE)) {
+    Dcb->MountPointDetermined = TRUE;
+    matched = TRUE;
+  } else {
+    // Allocate before swapping so allocation failure preserves the current
+    // MountPoint instead of leaving it NULL.
+    PUNICODE_STRING newMountPoint = DokanAllocDuplicateString(MountDevName);
+    if (newMountPoint == NULL) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+      oldMountPoint = Dcb->MountPoint;
+      Dcb->MountPoint = newMountPoint;
+      Dcb->MountPointDetermined = TRUE;
+
+      // Update the mount point in dokan's global list while holding
+      // Dcb->Resource exclusively (matching DokanMountVolume's Dcb->Resource ->
+      // MountPointListLock -> MOUNT_ENTRY.Resource order) so concurrent
+      // updates cannot leave MountEntry out of sync with Dcb->MountPoint.
+      PMOUNT_ENTRY mountEntry =
+          FindMountEntryByName(Dcb->Global, Dcb->DiskDeviceName, Dcb->UNCName,
+                               /*ExclusiveLock=*/TRUE);
+      if (mountEntry != NULL) {
+        RtlStringCchCopyUnicodeString(mountEntry->MountControl.MountPoint,
+                                      MAXIMUM_FILENAME_LENGTH, Dcb->MountPoint);
+        ExReleaseResourceLite(&mountEntry->Resource);
+        updatedMountEntry = TRUE;
+      }
+    }
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+
+  DokanFreeUnicodeString(oldMountPoint);
+  if (matched) {
+    DokanLogInfo(Logger, L"Link name matches the current one.");
+  } else if (NT_SUCCESS(status) && !updatedMountEntry) {
+    DokanLogInfo(Logger, L"Cannot find associated MountEntry to update.");
+  }
+  return status;
+}
+
+static NTSTATUS HandleMountDevLinkDeleted(__in PREQUEST_CONTEXT RequestContext,
+                                          __in PDokanDCB Dcb,
+                                          __in_opt PDokanVCB Vcb,
+                                          __in PUNICODE_STRING MountDevName,
+                                          __in PDOKAN_LOGGER Logger) {
+  // This is normally triggered by dokan-initiated unmounting, in which case
+  // it is an uninteresting acknowledgement from the mount manager. That is
+  // the case even for most edge cases like termination of the mounting
+  // process. However, it can be triggered due to external deletion of the
+  // mount point, in which case we trigger the actual unmounting from here.
+  DokanLogInfo(Logger, L"Link deleted: \"%wZ\"", MountDevName);
+  if (!Dcb->UseMountManager) {
+    DokanLogInfo(Logger,
+                 L"Mount manager is disabled for this device or dokan initiated"
+                 L" deletion; ignoring.");
+    return STATUS_SUCCESS;
+  }
+
+  BOOLEAN shouldRelease = FALSE;
+  BOOLEAN wasEmpty = FALSE;
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->MountPoint == NULL || Dcb->MountPoint->Length == 0) {
+    shouldRelease = TRUE;
+    wasEmpty = TRUE;
+  } else if (RtlEqualUnicodeString(Dcb->MountPoint, MountDevName,
+                                   /*CaseInsensitive=*/FALSE)) {
+    shouldRelease = TRUE;
+  } else {
+    DokanLogInfo(Logger,
+                 L"Ignoring deletion because device has different mount "
+                 L"point: \"%wZ\"",
+                 Dcb->MountPoint);
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+
+  if (!shouldRelease) {
+    return STATUS_SUCCESS;
+  }
+  if (wasEmpty) {
+    DokanLogInfo(Logger,
+                 L"Deleting the device even though it never had the mount "
+                 L"point set.");
+  }
+  if (Vcb == NULL) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  return DokanEventRelease(RequestContext, Vcb->DeviceObject);
+}
+
 NTSTATUS
 DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
                   __in PDEVICE_OBJECT DeviceObject) {
@@ -321,164 +518,27 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
       }
     } break;
 
-    case IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME: {
-      // Invoked when the mount manager is considering assigning a drive letter
-      // to a newly mounted volume. This lets us make a non-binding request for
-      // a certain drive letter before assignment happens.
-      DokanLogInfo(&logger,
-                   L"Mount manager is querying for desired drive letter."
-                   L" ForceDriveLetterAutoAssignment = %d",
-                   dcb->ForceDriveLetterAutoAssignment);
-
-      PMOUNTDEV_SUGGESTED_LINK_NAME linkName;
-      if (!PrepareOutputHelper(RequestContext->Irp, &linkName,
-                               FIELD_OFFSET(MOUNTDEV_SUGGESTED_LINK_NAME, Name),
-                               /*SetInformationOnFailure=*/TRUE)) {
-        status = STATUS_BUFFER_TOO_SMALL;
-        break;
-      }
-      if (dcb->ForceDriveLetterAutoAssignment) {
-        DokanLogInfo(&logger,
-                     L"Not suggesting a link name because auto-assignment was "
-                     L"requested.");
-        status = STATUS_NOT_FOUND;
-        break;
-      }
-      if (dcb->MountPoint == NULL || dcb->MountPoint->Length == 0) {
-        DokanLogInfo(
-            &logger,
-            L"Not suggesting link name because DCB has no mount point set.");
-        status = STATUS_NOT_FOUND;
-        break;
-      }
-      if (!IsMountPointDriveLetter(dcb->MountPoint)) {
-        DokanLogInfo(&logger,
-                     L"Not suggesting link name due to non-drive-letter mount "
-                     L"point: \"%wZ\"",
-                     dcb->MountPoint);
-        status = STATUS_NOT_FOUND;
-        break;
-      }
-
-      // Return the drive letter. Generally this is the one specified in the
-      // mount request from user mode.
-      linkName->UseOnlyIfThereAreNoOtherLinks = TRUE;
-      linkName->NameLength = dcb->MountPoint->Length;
-      if (!AppendVarSizeOutputString(RequestContext->Irp, &linkName->Name,
-                                     dcb->MountPoint,
-                                     /*UpdateInformationOnFailure=*/FALSE,
-                                     /*FillSpaceWithPartialString=*/FALSE)) {
-        DokanLogInfo(&logger,
-                     L"Could not fit the suggested name in the output buffer.");
-        status = STATUS_BUFFER_OVERFLOW;
-        break;
-      }
-      DokanLogInfo(&logger, L"Returning suggested name: \"%wZ\"",
-                   dcb->MountPoint);
-      status = STATUS_SUCCESS;
-    } break;
+    case IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME:
+      status =
+          HandleMountDevQuerySuggestedLinkName(RequestContext, dcb, &logger);
+      break;
 
     case IOCTL_MOUNTDEV_LINK_CREATED: {
-      // Invoked when a mount point gets assigned by the mount manager. Usually
-      // it is the one we asked for, but not always; therefore we have to update
-      // the data structures that are thus far presuming it's the one we asked
-      // for.
-
       PMOUNTDEV_NAME mountdevName = NULL;
       GET_IRP_MOUNTDEV_NAME_OR_BREAK(RequestContext->Irp, mountdevName);
       UNICODE_STRING mountdevNameString =
           DokanWrapUnicodeString(mountdevName->Name, mountdevName->NameLength);
-      status = STATUS_SUCCESS;
-      DokanLogInfo(&logger, L"Link created: \"%wZ\"", &mountdevNameString);
-      if (mountdevName->NameLength == 0) {
-        DokanLogInfo(&logger, L"Link created with empty name; ignoring.");
-        break;
-      }
-      if (IsUnmountPending(DeviceObject)) {
-        DokanLogInfo(&logger,
-                     L"Link created when unmount is pending; ignoring.");
-        break;
-      }
-      if (!dcb->PersistentSymbolicLinkName &&
-          StartsWithVolumeGuidPrefix(&mountdevNameString)) {
-        dcb->PersistentSymbolicLinkName =
-            DokanAllocDuplicateString(&mountdevNameString);
-        break;
-      }
-      if (!StartsWithDosDevicesPrefix(&mountdevNameString)) {
-        DokanLogInfo(&logger, L"Link name is not under DosDevices; ignoring.");
-        break;
-      }
-      if (dcb->MountPoint &&
-          RtlEqualUnicodeString(dcb->MountPoint, &mountdevNameString,
-                                /*CaseInsensitive=*/FALSE)) {
-        dcb->MountPointDetermined = TRUE;
-        DokanLogInfo(&logger, L"Link name matches the current one.");
-        break;
-      }
-
-      // Update the mount point on the DCB for the volume.
-      if (dcb->MountPoint) {
-        DokanFreeUnicodeString(dcb->MountPoint);
-      }
-      dcb->MountPoint = DokanAllocDuplicateString(&mountdevNameString);
-      if (dcb->MountPoint == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        break;
-      }
-      dcb->MountPointDetermined = TRUE;
-
-      // Update the mount point in dokan's global list, so that other dokan
-      // functions (e.g. for unmounting) can look up the drive by mount point
-      // later.
-      PMOUNT_ENTRY mountEntry =
-          FindMountEntryByName(dcb->Global, dcb->DiskDeviceName, dcb->UNCName,
-                               /*ExclusiveLock=*/TRUE);
-      if (mountEntry != NULL) {
-        RtlStringCchCopyUnicodeString(mountEntry->MountControl.MountPoint,
-                                      MAXIMUM_FILENAME_LENGTH, dcb->MountPoint);
-        ExReleaseResourceLite(&mountEntry->Resource);
-      } else {
-        DokanLogInfo(&logger, L"Cannot find associated MountEntry to update.");
-      }
+      status = HandleMountDevLinkCreated(DeviceObject, dcb, &mountdevNameString,
+                                         &logger);
     } break;
 
     case IOCTL_MOUNTDEV_LINK_DELETED: {
-      // This is normally triggered by dokan-initiated unmounting, in which case
-      // it is an uninteresting acknowledgement from the mount manager. That is
-      // the case even for most edge cases like termination of the mounting
-      // process. However, it can be triggered due to external deletion of the
-      // mount point, in which case we trigger the actual unmounting from here.
-
       PMOUNTDEV_NAME mountdevName = NULL;
       GET_IRP_MOUNTDEV_NAME_OR_BREAK(RequestContext->Irp, mountdevName);
       UNICODE_STRING mountdevNameString =
           DokanWrapUnicodeString(mountdevName->Name, mountdevName->NameLength);
-      status = STATUS_SUCCESS;
-      DokanLogInfo(&logger, L"Link deleted: \"%wZ\"", &mountdevNameString);
-      if (!dcb->UseMountManager) {
-        DokanLogInfo(
-            &logger,
-            L"Mount manager is disabled for this device or dokan initiated"
-            L" deletion; ignoring.");
-        break;
-      }
-      if (!dcb->MountPoint || dcb->MountPoint->Length == 0) {
-        DokanLogInfo(&logger,
-                     L"Deleting the device even though it never had the mount "
-                     L"point set.");
-        status = DokanEventRelease(RequestContext, vcb->DeviceObject);
-        break;
-      }
-      if (!RtlEqualUnicodeString(dcb->MountPoint, &mountdevNameString,
-                                 /*CaseInsensitive=*/FALSE)) {
-        DokanLogInfo(&logger,
-                     L"Ignoring deletion because device has different mount "
-                     L"point: \"%wZ\"",
-                     dcb->MountPoint);
-        break;
-      }
-      status = DokanEventRelease(RequestContext, vcb->DeviceObject);
+      status = HandleMountDevLinkDeleted(RequestContext, dcb, vcb,
+                                         &mountdevNameString, &logger);
     } break;
 
     case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: {
