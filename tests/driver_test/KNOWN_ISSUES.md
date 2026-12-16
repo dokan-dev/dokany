@@ -412,21 +412,24 @@ rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
 
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
-`DiskDeviceControl` (`sys/device.c:381-482`), reachable on any volume handle
-via `VolumeDeviceControl` (`sys/device.c:626-648`), handles
-`IOCTL_MOUNTDEV_LINK_CREATED` and `IOCTL_MOUNTDEV_LINK_DELETED` without
-checking `RequestorMode == KernelMode` or caller authorization. A user-mode
-caller can send `IOCTL_MOUNTDEV_LINK_CREATED` or `IOCTL_MOUNTDEV_LINK_DELETED`;
-sending the live `\DosDevices\<X>:` mount point on `IOCTL_MOUNTDEV_LINK_DELETED`
-also enters `DokanEventRelease` (`sys/device.c:481`) synchronously while
-`DiskDeviceControlWithLock` (`sys/device.c:583, 595-597`) still holds
-`dcb->RemoveLock`, self-deadlocking in `IoReleaseRemoveLockAndWait`
+`DiskDeviceControl` (`HandleMountDevLinkCreated` and
+`HandleMountDevLinkDeleted` in `sys/device.c`), reachable on any volume handle
+via `VolumeDeviceControl`, handles `IOCTL_MOUNTDEV_LINK_CREATED` and
+`IOCTL_MOUNTDEV_LINK_DELETED` without checking `RequestorMode == KernelMode` or
+caller authorization. A user-mode caller can send `IOCTL_MOUNTDEV_LINK_CREATED`
+or `IOCTL_MOUNTDEV_LINK_DELETED`; sending the live `\DosDevices\<X>:` mount
+point on `IOCTL_MOUNTDEV_LINK_DELETED` also enters `DokanEventRelease` in
+`HandleMountDevLinkDeleted` synchronously while `DiskDeviceControlWithLock`
+still holds `dcb->RemoveLock`, self-deadlocking in `IoReleaseRemoveLockAndWait`
 (`sys/notification.c:395, 444`), so the test passes a non-matching path for
 `LINK_DELETED` to stay live without hanging the runner. The xfail test expects
 `STATUS_ACCESS_DENIED` (if a fix instead returns `STATUS_INVALID_DEVICE_REQUEST`
 matching `sys/network.c:172-174`, update both this test and the coupled
 truncated-input check in `DiskDeviceControlBoundsAndOutput` when pruning this
-entry).
+entry). When closing GAP-20, also update
+`MountDevLinkCreatedRacesCreateAndQueries` and
+`MountDevLinkCreatedRacesDebugLockAndVolumeGuid` to trigger reassignment through
+Mount Manager instead of sending `IOCTL_MOUNTDEV_LINK_CREATED` from user mode.
 
 <!-- markdownlint-disable MD013 -->
 

@@ -169,6 +169,17 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel - Guard `Dcb->MountPoint`, `Dcb->PersistentSymbolicLinkName`, and
+  `Dcb->MountPointDetermined` with `Dcb->Resource` (fixing the
+  `IOCTL_MOUNTDEV_LINK_CREATED` use-after-free in #1572), replace the broken
+  `RtlIsNtDdiVersionAvailable(0x0A000005)` check with `RtlGetVersion`
+  (`< 10.0.17134`) so `FixFileNameForReparseMountPoint` is actually disabled on
+  Windows 10 1803 and newer, keep the prior `MountPoint` and return
+  `STATUS_INSUFFICIENT_RESOURCES` when `IOCTL_MOUNTDEV_LINK_CREATED` allocation
+  fails, pass immutable `Dcb->DiskDeviceName` as the debug lock object name in
+  `DokanVCBLockRW` / `DokanVCBLockRO`, forward the snapshotted directory mount
+  point to Mount Manager created/deleted notifications, and add `driver_test`
+  coverage (#1572).
 - Library - Guard `EVENT_INFORMATION` length computation against 32-bit
   wraparound via `DokanCoreCalcEventInfoLength`
   (`sys/core/wire_validate.{h,c}`), replace `CreateDispatchCommon` with

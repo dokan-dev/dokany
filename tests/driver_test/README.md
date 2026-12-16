@@ -55,7 +55,11 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
   watcher-close race (capped at `100`),
   `TeardownAndMountSuite.MountUnmountRacesArmedPullExpiryTimer` (capped at
-  `12`), and file count for
+  `12`),
+  `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesCreateAndQueries`
+  (capped at `400`),
+  `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesDebugLockAndVolumeGuid`
+  (capped at `200`), and file count for
   `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
 - `--churn-rounds=<N>`: rounds per mount-churn worker and `NotificationSuite`

@@ -75,38 +75,56 @@ DokanSendIoContlToMountManager(__in ULONG IoControlCode,
   return status;
 }
 
-NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb, BOOLEAN Create) {
-  NTSTATUS status;
-  PMOUNTMGR_VOLUME_MOUNT_POINT volumMountPoint;
-  ULONG length;
+NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
+                                   __in_opt const UNICODE_STRING *MountPoint,
+                                   BOOLEAN Create) {
+  NTSTATUS status = STATUS_SUCCESS;
+  PMOUNTMGR_VOLUME_MOUNT_POINT volumMountPoint = NULL;
+  ULONG length = 0;
 
-  length = sizeof(MOUNTMGR_VOLUME_MOUNT_POINT) + Dcb->MountPoint->Length +
-           Dcb->PersistentSymbolicLinkName->Length;
-  volumMountPoint = DokanAllocZero(length);
-
-  if (volumMountPoint == NULL) {
-    DOKAN_LOG("Can't allocate MOUNTMGR_VOLUME_MOUNT_POINT");
-    return STATUS_INSUFFICIENT_RESOURCES;
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  const UNICODE_STRING *sourceMountPoint =
+      (MountPoint != NULL) ? MountPoint : Dcb->MountPoint;
+  if (sourceMountPoint == NULL || sourceMountPoint->Buffer == NULL ||
+      Dcb->PersistentSymbolicLinkName == NULL ||
+      Dcb->PersistentSymbolicLinkName->Buffer == NULL) {
+    status = STATUS_INVALID_PARAMETER;
+  } else {
+    length = sizeof(MOUNTMGR_VOLUME_MOUNT_POINT) + sourceMountPoint->Length +
+             Dcb->PersistentSymbolicLinkName->Length;
+    volumMountPoint = DokanAllocZero(length);
+    if (volumMountPoint == NULL) {
+      DOKAN_LOG("Can't allocate MOUNTMGR_VOLUME_MOUNT_POINT");
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+      // IOCTL_MOUNTMGR_VOLUME_MOUNT_POINT_*
+      // SourceVolumeName: \DosDevices\C:\foo
+      // TargetVolumeName (PersistentSymbolicLinkName):
+      // \??\Volume{71c74232-886a-11ea-870b-5cf37092b67e}
+      volumMountPoint->SourceVolumeNameOffset =
+          sizeof(MOUNTMGR_VOLUME_MOUNT_POINT);
+      volumMountPoint->SourceVolumeNameLength = sourceMountPoint->Length;
+      RtlCopyMemory(
+          (PCHAR)volumMountPoint + volumMountPoint->SourceVolumeNameOffset,
+          sourceMountPoint->Buffer, volumMountPoint->SourceVolumeNameLength);
+      volumMountPoint->TargetVolumeNameOffset =
+          volumMountPoint->SourceVolumeNameOffset +
+          volumMountPoint->SourceVolumeNameLength;
+      volumMountPoint->TargetVolumeNameLength =
+          Dcb->PersistentSymbolicLinkName->Length;
+      RtlCopyMemory(
+          (PCHAR)volumMountPoint + volumMountPoint->TargetVolumeNameOffset,
+          Dcb->PersistentSymbolicLinkName->Buffer,
+          volumMountPoint->TargetVolumeNameLength);
+    }
   }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
 
-  // IOCTL_MOUNTMGR_VOLUME_MOUNT_POINT_*
-  // SourceVolumeName: \DosDevices\C:\foo
-  // TargetVolumeName (PersistanteSymbolicLinkName):
-  // \??\Volume{71c74232-886a-11ea-870b-5cf37092b67e}
-  volumMountPoint->SourceVolumeNameOffset = sizeof(MOUNTMGR_VOLUME_MOUNT_POINT);
-  volumMountPoint->SourceVolumeNameLength = Dcb->MountPoint->Length;
-  RtlCopyMemory(
-      (PCHAR)volumMountPoint + volumMountPoint->SourceVolumeNameOffset,
-      Dcb->MountPoint->Buffer, volumMountPoint->SourceVolumeNameLength);
-  volumMountPoint->TargetVolumeNameOffset =
-      volumMountPoint->SourceVolumeNameOffset +
-      volumMountPoint->SourceVolumeNameLength;
-  volumMountPoint->TargetVolumeNameLength =
-      Dcb->PersistentSymbolicLinkName->Length;
-  RtlCopyMemory(
-      (PCHAR)volumMountPoint + volumMountPoint->TargetVolumeNameOffset,
-      Dcb->PersistentSymbolicLinkName->Buffer,
-      volumMountPoint->TargetVolumeNameLength);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
 
   status = DokanSendIoContlToMountManager(
       Create ? IOCTL_MOUNTMGR_VOLUME_MOUNT_POINT_CREATED
@@ -117,12 +135,14 @@ NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb, BOOLEAN Create) {
   return status;
 }
 
-VOID NotifyDirectoryMountPointCreated(__in PDokanDCB Dcb) {
-  DokanSendVolumeMountPoint(Dcb, /*Create*/ TRUE);
+VOID NotifyDirectoryMountPointCreated(
+    __in PDokanDCB Dcb, __in_opt const UNICODE_STRING *MountPoint) {
+  DokanSendVolumeMountPoint(Dcb, MountPoint, /*Create*/ TRUE);
 }
 
-VOID NotifyDirectoryMountPointDeleted(__in PDokanDCB Dcb) {
-  DokanSendVolumeMountPoint(Dcb, /*Create*/ FALSE);
+VOID NotifyDirectoryMountPointDeleted(
+    __in PDokanDCB Dcb, __in_opt const UNICODE_STRING *MountPoint) {
+  DokanSendVolumeMountPoint(Dcb, MountPoint, /*Create*/ FALSE);
 }
 
 NTSTATUS
