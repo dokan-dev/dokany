@@ -67,6 +67,7 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races-and-premature-file_action_removed) | Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
 | [GAP-38](#gap-38-concurrent-create-seteof-and-file-mapping-hang) | Concurrent Create, SetEOF, and File Mapping Hang | [#759](https://github.com/dokan-dev/dokany/issues/759) | High |
 | [GAP-39](#gap-39-unwaited-network-unmount-broadcast-races-process-exit) | Unwaited Network Unmount Broadcast Races Process Exit | [#1326](https://github.com/dokan-dev/dokany/issues/1326) | Medium |
+| [GAP-40](#gap-40-sec_image-section-creation-deadlocks-with-contended-create-completions) | SEC_IMAGE Section Creation Deadlocks With Contended Create Completions | [#1119](https://github.com/dokan-dev/dokany/issues/1119) | High |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -776,5 +777,32 @@ logical-drive-bit cleanup remains unbaselined in
 **Covered Tests:**
 
 - `NotificationSuite.NetworkDriveChildExitAfterUnmountBroadcastsRemove` (`dokan_driver`) (`allow_xpass`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-40: SEC_IMAGE Section Creation Deadlocks With Contended Create Completions
+
+**Tracking Issue:** [#1119](https://github.com/dokan-dev/dokany/issues/1119)
+
+`DokanFilterCallbackAcquireForCreateSection` (`sys/dokan.c:167`, and
+`DokanAcquireForCreateSection` at `sys/dokan.c:95`) acquires
+`DokanFCBLockRW(ccb->Fcb)` exclusively during `CreateFileMappingW(SEC_IMAGE)`,
+while `DokanCompleteCreate` (`sys/create.c:1309`) acquires `DokanFCBLockRW(fcb)`
+on the user-mode pull thread completing a concurrent `IRP_MJ_CREATE` for the
+same file. When the pull pool is exhausted by completing creates (observed under
+`single_thread` on Windows Server 2025 `round=1`, `20294 ms`), the section
+creation stalls waiting for the pull pool until the 15 s `IrpTimeout` cancels
+the pending IRPs with `ERROR_NO_SYSTEM_RESOURCES` (`1450`). Marked
+`allow_xpass: true` with no OS-build cap because the lock-ordering race is
+timing-dependent (reported on Server 2016; passed on Windows 11 26200 and Server
+2016/2019/2022, failed on Server 2025).
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.ImageSectionCreateWithContendedCreatesNoTimeout` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->
