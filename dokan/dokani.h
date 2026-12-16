@@ -224,6 +224,24 @@ typedef struct _DOKAN_IO_EVENT {
    * When it is free, the EventContext of this IoEvent is no longer safe to access.
    */
   PDOKAN_IO_BATCH IoBatch;
+  /**
+   * TRUE when allocating EventResult failed and SendAndPullEventInformation
+   * must send a stack-allocated fallback reply carrying FallbackStatus. Remains
+   * FALSE for events that expect no kernel reply (such as IRP_MJ_CLOSE and
+   * DOKAN_IRP_LOG_MESSAGE) and for staged IRP_MJ_WRITE events (RequestLength >
+   * 0; see DokanCompleteDispatchError).
+   */
+  BOOL HasFallbackStatus;
+  /**
+   * Status sent when HasFallbackStatus is TRUE and EventResult is NULL (see
+   * DokanCompleteDispatchError for IRP_MJ_CLEANUP mapping).
+   */
+  NTSTATUS FallbackStatus;
+  /**
+   * Context sent when HasFallbackStatus is TRUE (0 for IRP_MJ_CREATE or when
+   * ReleaseDokanOpenInfo released the last reference to DokanOpenInfo).
+   */
+  ULONG64 FallbackContext;
 } DOKAN_IO_EVENT, *PDOKAN_IO_EVENT;
 
 #define IOEVENT_RESULT_BUFFER_SIZE(ioEvent)                                    \
@@ -277,16 +295,43 @@ WCHAR ToUpperAsciiDriveLetter(WCHAR DriveLetter);
 
 VOID EventCompletion(PDOKAN_IO_EVENT EventInfo);
 
+VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
+                       BOOL PoolAllocated);
+
+// Sends IoEvent's allocated EventResult or recorded stack fallback error reply,
+// releases IoEvent and its IoBatch (when non-NULL) if ReleaseBatchBuffers is
+// TRUE (otherwise clears reply state on IoEvent), and pulls the next batch when
+// IoBatch is non-NULL. Returns ERROR_INVALID_PARAMETER when both IoEvent and
+// IoBatch are NULL. When IoBatch is NULL, sends any pending reply without
+// waiting or pulling, or skips the IOCTL and returns ERROR_SUCCESS when there
+// is no pending reply. Non-main threads with no pending reply also skip the
+// IOCTL, set IoBatch->NumberOfBytesTransferred to 0, and return ERROR_SUCCESS.
+DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
+                                  _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
+                                  _In_ BOOL ReleaseBatchBuffers);
+
+// Returns TRUE when IoEvent has an allocated EventResult or a recorded fallback
+// error status waiting to be sent to the kernel.
+BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent);
+
 BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
                                        PULONG EventInfoLength);
 
+// Replies with Status using a default result buffer and calls EventCompletion.
+// When default-pool allocation fails, calls ReleaseDokanOpenInfo and records a
+// fallback error status on IoEvent (mapping IRP_MJ_CLEANUP to STATUS_SUCCESS,
+// and leaving staged IRP_MJ_WRITE events with RequestLength > 0 without a
+// fallback reply so cancel/timeout cleanup frees DRIVER_CONTEXT_EVENT) so
+// SendAndPullEventInformation sends a stack-allocated error reply.
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status);
 
 // Allocates and initializes IoEvent->EventResult. On failure, releases FileName
 // (if non-NULL), replies with STATUS_INVALID_PARAMETER on uint32 overflow or
 // STATUS_INSUFFICIENT_RESOURCES on non-default allocation failure when a
-// default result buffer is available (otherwise calls ReleaseDokanOpenInfo),
-// and returns FALSE.
+// default result buffer is available (otherwise calls ReleaseDokanOpenInfo and
+// records the fallback error status on IoEvent for a stack-allocated reply,
+// with the same IRP_MJ_CLEANUP and staged IRP_MJ_WRITE rules as
+// DokanCompleteDispatchError), and returns FALSE.
 BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
                                 BOOL UseExtraMemoryPool,
                                 BOOL ClearNonPoolBuffer,
