@@ -53,6 +53,7 @@ set(DRIVER_TEST_HARNESS_SOURCES
     src/harness/dokan_loader.cpp
     src/harness/gate.cpp
     src/harness/mount_allocator.cpp
+    src/harness/notify_helpers.cpp
     src/harness/raw_ioctl.cpp
     src/harness/scoped_mount.cpp
     src/harness/subprocess_helpers.cpp
@@ -70,7 +71,9 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/dokan_filename_test.cpp
     src/suites/dokan_event_result_test.cpp
     src/suites/unc_routing_test.cpp
-    src/suites/issue_tracking_test.cpp)
+    src/suites/issue_tracking_test.cpp
+    src/suites/controllable_fs_test.cpp
+    src/suites/notify_helpers_test.cpp)
 
 # Compile shared dokan/ and sys/core/ C sources in an OBJECT library so they do
 # not inherit WIN32_LEAN_AND_MEAN (which hides NTSTATUS) from ntfs_helpers.

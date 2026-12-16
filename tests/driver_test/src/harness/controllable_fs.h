@@ -52,8 +52,11 @@ enum class FsOp : size_t {
   kSetAllocationSize,
   kLockFile,
   kUnlockFile,
-  // Runs after HandleCreate succeeds and releases data_lock_, before returning
-  // to the driver; return value and status are ignored to preserve refcounts.
+  // Runs after HandleCreate succeeds (including STATUS_OBJECT_NAME_COLLISION
+  // for FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE) and releases
+  // data_lock_, before returning to the driver. *status_out is initialized to
+  // the HandleCreate status; the hook's return value and any write to
+  // *status_out are ignored to preserve refcounts.
   kPostCreate,
   kCount,
 };

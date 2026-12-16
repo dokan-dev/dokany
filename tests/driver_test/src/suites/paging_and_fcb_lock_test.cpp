@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
@@ -76,52 +77,20 @@ bool AllBytesEqual(const std::vector<uint8_t> &buf, uint8_t value) noexcept {
 bool BufferHasNotifyAction(const uint8_t *buf, DWORD bytes,
                            DWORD expected_action,
                            std::wstring_view expected_name_key) {
-  constexpr DWORD kHeaderBytes =
-      static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
-  DWORD offset = 0;
-  bool found = false;
-  while (bytes >= kHeaderBytes && offset <= bytes - kHeaderBytes) {
-    const auto *info =
-        reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
-    const DWORD remaining_name = bytes - (offset + kHeaderBytes);
-    if (info->FileNameLength == 0u ||
-        (info->FileNameLength % sizeof(wchar_t)) != 0u ||
-        info->FileNameLength > remaining_name) {
-      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.FileNameLength "
-                    << info->FileNameLength << " invalid at offset " << offset
-                    << " (remaining=" << remaining_name << ")";
-      return false;
-    }
-    const std::wstring_view rec_name(info->FileName,
-                                     info->FileNameLength / sizeof(wchar_t));
-    if (info->Action == expected_action &&
-        rec_name.find(L'\\') == std::wstring_view::npos &&
-        ControllableFs::NormalizeKey(rec_name) == expected_name_key) {
-      found = true;
-    }
-    const DWORD min_entry = kHeaderBytes + info->FileNameLength;
-    if (info->NextEntryOffset == 0u) {
-      const DWORD trailing = bytes - (offset + min_entry);
-      if (trailing >= 4u) {
-        ADD_FAILURE() << "FILE_NOTIFY_INFORMATION has " << trailing
-                      << " unparsed trailing bytes after final entry";
-        return false;
-      }
-      return found;
-    }
-    if ((info->NextEntryOffset % 4u) != 0u ||
-        info->NextEntryOffset < min_entry ||
-        info->NextEntryOffset > bytes - offset) {
-      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.NextEntryOffset "
-                    << info->NextEntryOffset << " invalid at offset " << offset
-                    << " (min=" << min_entry << ", remaining=" << bytes - offset
-                    << ")";
-      return false;
-    }
-    offset += info->NextEntryOffset;
+  std::vector<NotifyRecord> records;
+  std::string error;
+  if (!TryParseNotifyRecords(buf, bytes, &records, &error,
+                             EmptyNotifyBehavior::kReject)) {
+    ADD_FAILURE() << error;
+    return false;
   }
-  ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
-                << offset << " of " << bytes << " bytes";
+  for (const auto &rec : records) {
+    if (rec.action == expected_action &&
+        rec.name.find(L'\\') == std::wstring::npos &&
+        ControllableFs::NormalizeKey(rec.name) == expected_name_key) {
+      return true;
+    }
+  }
   return false;
 }
 

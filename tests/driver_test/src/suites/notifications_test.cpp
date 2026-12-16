@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -98,12 +99,18 @@ constexpr DWORD kRaceFilterAll =
     FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
     FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-#include <pshpack1.h>
+// Matches SHChangeNotifyEntry in <shlobj_core.h>, which is 1-byte packed.
+#pragma pack(push, 1)
 struct ShellChangeNotifyEntry {
   const void *pidl;
   BOOL fRecursive;
 };
-#include <poppack.h>
+#pragma pack(pop)
+static_assert(alignof(ShellChangeNotifyEntry) == 1);
+static_assert(offsetof(ShellChangeNotifyEntry, fRecursive) ==
+              sizeof(const void *));
+static_assert(sizeof(ShellChangeNotifyEntry) ==
+              sizeof(const void *) + sizeof(BOOL));
 
 class ScopedModule {
  public:
@@ -847,68 +854,6 @@ bool HasAnyDriveBroadcastSince(const std::vector<std::string> &lines,
     }
   }
   return false;
-}
-
-struct NotifyRecord {
-  DWORD action = 0;
-  std::wstring name;
-};
-
-bool TryParseNotifyRecords(const uint8_t *buf, DWORD bytes,
-                           std::vector<NotifyRecord> *out,
-                           std::string *error_out) {
-  auto set_error = [error_out](std::string msg) {
-    if (error_out != nullptr) {
-      *error_out = std::move(msg);
-    }
-    return false;
-  };
-  constexpr DWORD kHeaderBytes =
-      static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
-  DWORD offset = 0;
-  while (offset + kHeaderBytes <= bytes) {
-    const auto *info =
-        reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
-    const DWORD remaining_name = bytes - (offset + kHeaderBytes);
-    if (info->FileNameLength == 0 ||
-        (info->FileNameLength % sizeof(wchar_t)) != 0 ||
-        info->FileNameLength > remaining_name) {
-      return set_error("FILE_NOTIFY_INFORMATION.FileNameLength " +
-                       std::to_string(info->FileNameLength) +
-                       " invalid at offset " + std::to_string(offset) +
-                       " (remaining=" + std::to_string(remaining_name) + ")");
-    }
-    NotifyRecord rec;
-    rec.action = info->Action;
-    rec.name.assign(info->FileName, info->FileNameLength / sizeof(wchar_t));
-    out->push_back(std::move(rec));
-    const DWORD min_entry = kHeaderBytes + info->FileNameLength;
-    if (info->NextEntryOffset == 0) {
-      const DWORD trailing = bytes - (offset + min_entry);
-      if (trailing >= 4u) {
-        return set_error("FILE_NOTIFY_INFORMATION has " +
-                         std::to_string(trailing) +
-                         " unparsed trailing bytes after final entry");
-      }
-      return true;
-    }
-    if ((info->NextEntryOffset % 4u) != 0u ||
-        info->NextEntryOffset < min_entry ||
-        info->NextEntryOffset > bytes - offset) {
-      return set_error("FILE_NOTIFY_INFORMATION.NextEntryOffset " +
-                       std::to_string(info->NextEntryOffset) +
-                       " invalid at offset " + std::to_string(offset) +
-                       " (min=" + std::to_string(min_entry) +
-                       ", remaining=" + std::to_string(bytes - offset) + ")");
-    }
-    offset += info->NextEntryOffset;
-  }
-  if (bytes > 0) {
-    return set_error("Truncated FILE_NOTIFY_INFORMATION header at offset " +
-                     std::to_string(offset) + " of " + std::to_string(bytes) +
-                     " bytes");
-  }
-  return true;
 }
 
 void ParseNotifyRecords(const uint8_t *buf, DWORD bytes,
