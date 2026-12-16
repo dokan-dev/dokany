@@ -264,8 +264,26 @@ WCHAR ToUpperAsciiDriveLetter(WCHAR DriveLetter);
 
 VOID EventCompletion(PDOKAN_IO_EVENT EventInfo);
 
-VOID CreateDispatchCommon(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
-                          BOOL UseExtraMemoryPool, BOOL ClearNonPoolBuffer);
+BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
+                                       PULONG EventInfoLength);
+
+VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status);
+
+// Allocates and initializes IoEvent->EventResult. On failure, releases FileName
+// (if non-NULL), replies with STATUS_INVALID_PARAMETER on uint32 overflow or
+// STATUS_INSUFFICIENT_RESOURCES on non-default allocation failure when a
+// default result buffer is available (otherwise calls ReleaseDokanOpenInfo),
+// and returns FALSE.
+BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
+                                BOOL UseExtraMemoryPool,
+                                BOOL ClearNonPoolBuffer,
+                                _In_opt_ PDOKAN_SHARED_FILENAME FileName);
+
+NTSTATUS DefaultGetFileSecurity(LPCWSTR FileName,
+                                PSECURITY_INFORMATION SecurityInformation,
+                                PSECURITY_DESCRIPTOR SecurityDescriptor,
+                                ULONG BufferLength, PULONG LengthNeeded,
+                                PDOKAN_FILE_INFO DokanFileInfo);
 
 VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent);
 

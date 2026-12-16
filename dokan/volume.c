@@ -358,10 +358,11 @@ DokanFsFullSizeInformation(PEVENT_INFORMATION EventInfo,
 }
 
 VOID DispatchQueryVolumeInformation(PDOKAN_IO_EVENT IoEvent) {
-  CreateDispatchCommon(IoEvent,
-                       IoEvent->EventContext->Operation.Volume.BufferLength,
-                       /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(
+          IoEvent, IoEvent->EventContext->Operation.Volume.BufferLength,
+          /*UseExtraMemoryPool=*/FALSE, /*ClearNonPoolBuffer=*/TRUE, NULL)) {
+    return;
+  }
 
   DbgPrint("###QueryVolumeInfo file handle = 0x%p, eventID = %04d, event Info "
            "= 0x%p\n",

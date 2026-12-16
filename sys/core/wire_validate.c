@@ -69,3 +69,19 @@ bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
   return length <= max_length && offset >= header_size &&
          offset <= total_bytes && length <= total_bytes - offset;
 }
+
+bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
+                                  uint32_t buffer_offset, uint32_t buffer_size,
+                                  uint32_t *out_length) {
+  if (out_length == NULL) {
+    return false;
+  }
+  *out_length = 0;
+  if (min_struct_size < buffer_offset ||
+      buffer_size > UINT32_MAX - buffer_offset) {
+    return false;
+  }
+  uint32_t total = buffer_offset + buffer_size;
+  *out_length = total > min_struct_size ? total : min_struct_size;
+  return true;
+}

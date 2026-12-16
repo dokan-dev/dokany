@@ -737,10 +737,12 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent,
-                       IoEvent->EventContext->Operation.Directory.BufferLength,
-                       /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(
+          IoEvent, IoEvent->EventContext->Operation.Directory.BufferLength,
+          /*UseExtraMemoryPool=*/FALSE, /*ClearNonPoolBuffer=*/TRUE,
+          fileName)) {
+    return;
+  }
 
   if (!IoEvent->DokanFileInfo.IsDirectory) {
     DbgPrint("Dokan Information: Directory enumeration on non-directory\n");

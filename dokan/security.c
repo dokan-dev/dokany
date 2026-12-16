@@ -145,10 +145,18 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent,
-                       IoEvent->EventContext->Operation.Security.BufferLength,
-                       /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  ULONG requestedLength =
+      IoEvent->EventContext->Operation.Security.BufferLength;
+  if (!DokanPrepareDispatchResult(IoEvent, requestedLength,
+                                  /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, fileName)) {
+    return;
+  }
+
+  size_t allocBufferSize = IOEVENT_RESULT_BUFFER_SIZE(IoEvent);
+  ULONG bufferLength = requestedLength < allocBufferSize
+                           ? requestedLength
+                           : (ULONG)allocBufferSize;
 
   DbgPrint("###GetFileSecurity file handle = 0x%p, eventID = %04d, event Info "
            "= 0x%p\n",
@@ -161,8 +169,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
     status = IoEvent->DokanInstance->DokanOperations->GetFileSecurity(
         fileName->Buffer,
         &IoEvent->EventContext->Operation.Security.SecurityInformation,
-        &IoEvent->EventResult->Buffer,
-        IoEvent->EventContext->Operation.Security.BufferLength, &lengthNeeded,
+        &IoEvent->EventResult->Buffer, bufferLength, &lengthNeeded,
         &IoEvent->DokanFileInfo);
   }
 
@@ -170,8 +177,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
     status = DefaultGetFileSecurity(
         fileName->Buffer,
         &IoEvent->EventContext->Operation.Security.SecurityInformation,
-        &IoEvent->EventResult->Buffer,
-        IoEvent->EventContext->Operation.Security.BufferLength, &lengthNeeded,
+        &IoEvent->EventResult->Buffer, bufferLength, &lengthNeeded,
         &IoEvent->DokanFileInfo);
   }
 
@@ -182,7 +188,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
   } else {
     IoEvent->EventResult->BufferLength = lengthNeeded;
 
-    if (IoEvent->EventContext->Operation.Security.BufferLength < lengthNeeded) {
+    if (bufferLength < lengthNeeded) {
       // Filesystem Application should return STATUS_BUFFER_OVERFLOW in this
       // case.
       IoEvent->EventResult->Status = STATUS_BUFFER_OVERFLOW;
@@ -202,8 +208,10 @@ VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, fileName)) {
+    return;
+  }
 
   DbgPrint(
       "###SetSecurity file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",

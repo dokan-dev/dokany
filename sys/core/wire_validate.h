@@ -52,6 +52,16 @@ bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
                                     uint32_t offset, uint32_t length,
                                     uint32_t max_length);
 
+// Computes the total EVENT_INFORMATION byte length for a payload of
+// `buffer_size` bytes starting at `buffer_offset`, clamped up to
+// `min_struct_size`. On failure (`out_length == NULL`,
+// `min_struct_size < buffer_offset`, or `buffer_offset + buffer_size`
+// overflowing `uint32_t`), writes 0 to `*out_length` when non-NULL and returns
+// false.
+bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
+                                  uint32_t buffer_offset, uint32_t buffer_size,
+                                  uint32_t *out_length);
+
 #ifdef __cplusplus
 }
 #endif
