@@ -259,18 +259,19 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
+  ULONG requestedLength = 0;
   if (fileInformationClass == FileRenameInformation ||
       fileInformationClass == FileRenameInformationEx) {
     PDOKAN_RENAME_INFORMATION renameInfo =
         (PDOKAN_RENAME_INFORMATION)((PCHAR)IoEvent->EventContext +
                                     IoEvent->EventContext->Operation.SetFile
                                         .BufferOffset);
-    CreateDispatchCommon(IoEvent, renameInfo->FileNameLength,
-                         /*UseExtraMemoryPool=*/FALSE,
-                         /*ClearNonPoolBuffer=*/TRUE);
-  } else {
-    CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                         /*ClearNonPoolBuffer=*/TRUE);
+    requestedLength = renameInfo->FileNameLength;
+  }
+  if (!DokanPrepareDispatchResult(IoEvent, requestedLength,
+                                  /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, fileName)) {
+    return;
   }
 
   PWCHAR renamedFileName = NULL;

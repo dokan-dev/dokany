@@ -366,8 +366,10 @@ VOID SetupIOEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
 VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
   DokanDbgPrintW(L"Dokan Warning: Unsupported IRP 0x%x, event Info = 0x%p.\n",
                  IoEvent->EventContext->MajorFunction, IoEvent->EventContext);
-  CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, NULL)) {
+    return;
+  }
   IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
   EventCompletion(IoEvent);
 }
@@ -494,9 +496,12 @@ GetEventInfoSize(__in ULONG MajorFunction, __in PEVENT_INFORMATION EventInfo) {
     // security descriptor byte size.
     return sizeof(EVENT_INFORMATION);
   }
-  return (DWORD)max((ULONG)sizeof(EVENT_INFORMATION),
-                    (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]) +
-                        EventInfo->BufferLength);
+  ULONG eventInfoSize = 0;
+  if (!DokanTryGetEventInformationLength(EventInfo->BufferLength,
+                                         &eventInfoSize)) {
+    return sizeof(EVENT_INFORMATION);
+  }
+  return (DWORD)eventInfoSize;
 }
 
 DWORD SendOverlappedDeviceIoControl(
@@ -1109,65 +1114,6 @@ BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName) {
                               /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
 }
 
-ULONG DispatchGetEventInformationLength(ULONG bufferSize) {
-  // EVENT_INFORMATION has a buffer of size 8 already
-  // we remote it to the struct size and add the requested buffer size
-  // but we need at least to have enough space to set EVENT_INFORMATION
-  return max((ULONG)sizeof(EVENT_INFORMATION),
-             FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]) + bufferSize);
-}
-
-VOID CreateDispatchCommon(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo, BOOL UseExtraMemoryPool, BOOL ClearNonPoolBuffer) {
-  assert(IoEvent != NULL);
-  assert(IoEvent->EventResult == NULL && IoEvent->EventResultSize == 0);
-
-  if (SizeOfEventInfo <= DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE) {
-    IoEvent->EventResult = PopEventResult();
-    IoEvent->EventResultSize = DOKAN_EVENT_INFO_DEFAULT_SIZE;
-    IoEvent->PoolAllocated = TRUE;
-  } else {
-    if (UseExtraMemoryPool) {
-      if (SizeOfEventInfo <= (16 * 1024)) {
-        IoEvent->EventResult = Pop16KEventResult();
-        IoEvent->EventResultSize = DOKAN_EVENT_INFO_16K_SIZE;
-        IoEvent->PoolAllocated = TRUE;
-      } else if (SizeOfEventInfo <= (32 * 1024)) {
-        IoEvent->EventResult = Pop32KEventResult();
-        IoEvent->EventResultSize = DOKAN_EVENT_INFO_32K_SIZE;
-        IoEvent->PoolAllocated = TRUE;
-      } else if (SizeOfEventInfo <= (64 * 1024)) {
-        IoEvent->EventResult = Pop64KEventResult();
-        IoEvent->EventResultSize = DOKAN_EVENT_INFO_64K_SIZE;
-        IoEvent->PoolAllocated = TRUE;
-      } else if (SizeOfEventInfo <= (128 * 1024)) {
-        IoEvent->EventResult = Pop128KEventResult();
-        IoEvent->EventResultSize = DOKAN_EVENT_INFO_128K_SIZE;
-        IoEvent->PoolAllocated = TRUE;
-      }
-    }
-    if (IoEvent->EventResult == NULL) {
-      IoEvent->EventResultSize =
-          DispatchGetEventInformationLength(SizeOfEventInfo);
-      IoEvent->EventResult = AllocAlignedEventResult(IoEvent->EventResultSize);
-      if (!IoEvent->EventResult) {
-        return;
-      }
-      ZeroMemory(IoEvent->EventResult,
-                 ClearNonPoolBuffer
-                     ? IoEvent->EventResultSize
-                     : FIELD_OFFSET(EVENT_INFORMATION, Buffer[0]));
-    }
-  }
-  assert(IoEvent->EventResult &&
-         IoEvent->EventResultSize >=
-             DispatchGetEventInformationLength(SizeOfEventInfo));
-  assert(((uintptr_t)&IoEvent->EventResult->Buffer[0] % 64) == 0);
-
-  IoEvent->EventResult->StructSize = sizeof(EVENT_INFORMATION);
-  IoEvent->EventResult->SerialNumber = IoEvent->EventContext->SerialNumber;
-  IoEvent->EventResult->Context = IoEvent->EventContext->Context;
-}
-
 static PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
     PDOKAN_OPEN_INFO OpenInfo) {
   if (OpenInfo == NULL || OpenInfo->DokanInstance == NULL ||
@@ -1183,15 +1129,7 @@ DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent) {
   PDOKAN_SHARED_FILENAME fileName =
       DokanOpenInfoAcquireFileName(IoEvent->DokanOpenInfo);
   if (fileName == NULL) {
-    CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                         /*ClearNonPoolBuffer=*/TRUE);
-    if (IoEvent->EventResult != NULL) {
-      IoEvent->EventResult->BufferLength = 0;
-      IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
-      EventCompletion(IoEvent);
-    } else {
-      ReleaseDokanOpenInfo(IoEvent);
-    }
+    DokanCompleteDispatchError(IoEvent, STATUS_INVALID_PARAMETER);
   }
   return fileName;
 }

@@ -675,10 +675,12 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent,
-                       IoEvent->EventContext->Operation.File.BufferLength,
-                       /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(
+          IoEvent, IoEvent->EventContext->Operation.File.BufferLength,
+          /*UseExtraMemoryPool=*/FALSE, /*ClearNonPoolBuffer=*/TRUE,
+          fileName)) {
+    return;
+  }
 
   if (IoEvent->EventContext->Operation.File.FileInformationClass ==
       FileStreamInformation) {

@@ -168,6 +168,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Installer - Remove the broken duplicate 64-bit `Win32/Cygwin` FUSE build and its x86 installer entries (32-bit Cygwin was discontinued upstream; 64-bit Cygwin remains supported in `x64/Cygwin`) (#1362).
 
 ### Fixed
+
+- Library - Guard `EVENT_INFORMATION` length computation against 32-bit
+  wraparound via `DokanCoreCalcEventInfoLength`
+  (`sys/core/wire_validate.{h,c}`), replace `CreateDispatchCommon` with
+  `DokanPrepareDispatchResult` and `DokanCompleteDispatchError` across all
+  `dokan/` dispatchers so wrapping lengths reply with
+  `STATUS_INVALID_PARAMETER` and non-default allocation failures reply with
+  `STATUS_INSUFFICIENT_RESOURCES` (leaving `IoEvent->EventResult` unset only
+  when no default-pool reply buffer is available, without dereferencing `NULL`
+  or retrying `PopEventResult()`), clamp the security buffer length passed to
+  `GetFileSecurity` / `DefaultGetFileSecurity` to the allocated result buffer,
+  reset `PoolAllocated = FALSE` on extra-pool fallback so exact-size aligned
+  buffers are not returned to a different-size pool bucket, and add regression
+  unit tests (#1470).
 - Kernel - Reject `FSCTL_NOTIFY_PATH` when unmounted or given empty, odd-byte,
   or non-rooted paths, guard `DokanNotifyReportChangeForVcb` against empty/odd
   `FileName` `USHORT` underflow, guard `DokanGetVolumeMetrics` against a NULL

@@ -28,8 +28,10 @@ VOID DispatchCleanup(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, fileName)) {
+    return;
+  }
 
   IoEvent->EventResult->Status = STATUS_SUCCESS; // return success at any case
 

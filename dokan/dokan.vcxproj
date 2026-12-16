@@ -263,6 +263,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\sys\abi_static_asserts.c" />
+    <ClCompile Include="..\sys\core\wire_validate.c" />
     <ClCompile Include="access.c" />
     <ClCompile Include="cleanup.c" />
     <ClCompile Include="close.c" />
@@ -270,6 +271,7 @@
     <ClCompile Include="directory.c" />
     <ClCompile Include="dokan.c" />
     <ClCompile Include="dokan_dir_list.c" />
+    <ClCompile Include="dokan_event_result.c" />
     <ClCompile Include="dokan_filename.c" />
     <ClCompile Include="dokan_pool.c" />
     <ClCompile Include="dokan_vector.c" />
@@ -287,6 +289,7 @@
     <ClCompile Include="write.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\sys\core\wire_validate.h" />
     <ClInclude Include="dokan.h" />
     <ClInclude Include="dokanc.h" />
     <ClInclude Include="dokani.h" />

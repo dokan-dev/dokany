@@ -147,4 +147,48 @@ TEST(WireValidateTest, ValidateTrailingSliceBoundariesAndWraparound) {
       DokanCoreValidateTrailingSlice(kHdr, 200u, kMaxU32 - 4u, 16u, kMaxU32));
 }
 
+TEST(WireValidateTest, CalcEventInfoLengthBoundariesAndWraparound) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kMinStruct = 136u;
+  constexpr uint32_t kBufOff = 128u;
+  uint32_t length = 99u;
+
+  EXPECT_FALSE(DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 0u, nullptr));
+
+  // Invalid layout (min_struct_size < buffer_offset) zeroes output and fails.
+  EXPECT_FALSE(DokanCoreCalcEventInfoLength(127u, kBufOff, 0u, &length));
+  EXPECT_EQ(length, 0u);
+
+  // Valid sizes at and above the inline 8-byte tail.
+  ASSERT_TRUE(DokanCoreCalcEventInfoLength(kBufOff, kBufOff, 0u, &length));
+  EXPECT_EQ(length, kBufOff);
+  ASSERT_TRUE(DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 0u, &length));
+  EXPECT_EQ(length, kMinStruct);
+  ASSERT_TRUE(DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 7u, &length));
+  EXPECT_EQ(length, kMinStruct);
+  ASSERT_TRUE(DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 8u, &length));
+  EXPECT_EQ(length, kMinStruct);
+  ASSERT_TRUE(DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 9u, &length));
+  EXPECT_EQ(length, 137u);
+  ASSERT_TRUE(
+      DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 4096u, &length));
+  EXPECT_EQ(length, kBufOff + 4096u);
+  ASSERT_TRUE(
+      DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 131072u, &length));
+  EXPECT_EQ(length, kBufOff + 131072u);
+
+  // Largest non-wrapping 32-bit payload size (0xFFFFFF7F).
+  ASSERT_TRUE(
+      DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, 0xFFFFFF7Fu, &length));
+  EXPECT_EQ(length, kMaxU32);
+
+  // Wrapping values fail closed instead of clamping to kMinStruct.
+  for (uint32_t wrapping : {0xFFFFFF80u, 0xFFFFFFD8u, kMaxU32}) {
+    length = 77u;
+    EXPECT_FALSE(
+        DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, wrapping, &length));
+    EXPECT_EQ(length, 0u);
+  }
+}
+
 }  // namespace

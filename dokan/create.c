@@ -250,8 +250,10 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
 
   CheckFileName(fileName);
 
-  CreateDispatchCommon(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                       /*ClearNonPoolBuffer=*/TRUE);
+  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, NULL)) {
+    return;
+  }
 
   IoEvent->DokanFileInfo.CaseSensitive =
       (IoEvent->EventContext->Flags & SL_CASE_SENSITIVE) != 0;

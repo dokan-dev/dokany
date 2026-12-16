@@ -67,13 +67,55 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/ioctl_security_and_bounds_test.cpp
     src/suites/notifications_test.cpp
     src/suites/paging_and_fcb_lock_test.cpp
-    src/suites/dokan_filename_test.cpp)
+    src/suites/dokan_filename_test.cpp
+    src/suites/dokan_event_result_test.cpp)
+
+# Compile shared dokan/ and sys/core/ C sources in an OBJECT library so they do
+# not inherit WIN32_LEAN_AND_MEAN (which hides NTSTATUS) from ntfs_helpers.
+add_library(dokan_event_result_obj OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_event_result.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
+target_compile_definitions(dokan_event_result_obj PRIVATE
+    _EXPORTING
+    UNICODE
+    _UNICODE)
+target_include_directories(dokan_event_result_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sys"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan")
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC)
+  target_compile_options(dokan_event_result_obj PRIVATE
+      /W4 /utf-8 /clang:-Wall /clang:-Wextra /clang:-Wno-unused-function)
+elseif(MSVC)
+  target_compile_options(dokan_event_result_obj PRIVATE
+      /W4 /utf-8 /MP /wd4505)
+endif()
+if(DRIVER_TEST_WERROR)
+  target_compile_options(dokan_event_result_obj PRIVATE /WX)
+endif()
 
 add_executable(dokan_driver_test
     src/main.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
+    $<TARGET_OBJECTS:dokan_event_result_obj>
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})
+
+set_source_files_properties(
+    src/suites/dokan_event_result_test.cpp
+    PROPERTIES
+      INCLUDE_DIRECTORIES
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../sys;${CMAKE_CURRENT_SOURCE_DIR}/../../dokan")
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
+  set_source_files_properties(
+      src/suites/dokan_event_result_test.cpp
+      PROPERTIES COMPILE_OPTIONS "/clang:-Wno-unused-function")
+elseif(MSVC)
+  set_source_files_properties(
+      src/suites/dokan_event_result_test.cpp
+      PROPERTIES COMPILE_OPTIONS "/wd4505")
+endif()
 
 target_include_directories(dokan_driver_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -82,7 +124,8 @@ target_include_directories(dokan_driver_test PRIVATE
 target_link_libraries(dokan_driver_test PRIVATE
     fstest_cli_lib
     ntfs_helpers
-    GTest::gtest)
+    GTest::gtest
+    advapi32)
 
 # Compiled with /utf-8 to match the linked ntfs_helpers and fstest_cli_lib
 # targets and protect third-party (<nlohmann/json.hpp>) and shared

@@ -31,10 +31,12 @@ VOID DispatchRead(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  CreateDispatchCommon(IoEvent,
-                       IoEvent->EventContext->Operation.Read.BufferLength,
-                       /*UseExtraMemoryPool=*/TRUE,
-                       /*ClearNonPoolBuffer=*/FALSE);
+  if (!DokanPrepareDispatchResult(
+          IoEvent, IoEvent->EventContext->Operation.Read.BufferLength,
+          /*UseExtraMemoryPool=*/TRUE, /*ClearNonPoolBuffer=*/FALSE,
+          fileName)) {
+    return;
+  }
 
   DbgPrint("###Read file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",
            IoEvent->DokanOpenInfo,
