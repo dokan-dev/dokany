@@ -18,11 +18,11 @@
           "gap": "GAP-39"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
-          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DokanDispatchCreate (sys/create.c) do not forward Irp->Overlay.AllocationSize to DOKAN_OPERATIONS::ZwCreateFile",
+          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DokanDispatchCreate (sys/create.c) do not forward Irp->Overlay.AllocationSize to DOKAN_OPERATIONS::ZwCreateFile (#898)",
           "gap": "GAP-09"
         },
         "CreateOpenTest.OverwriteAndSupersedeOfReadOnlyUserMappedFileFail": {
@@ -148,7 +148,7 @@
           "gap": "GAP-21"
         },
         "DeleteTest.DeleteImageMappedFileFailsCannotDelete": {
-          "reason": "dokan3.sys/memfs leaves unmapped SEC_IMAGE file in STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED) after DeleteFileW when MM retains a cached image section (passes on build 14393) (#1553)",
+          "reason": "dokan3.sys/memfs leaves unmapped SEC_IMAGE file in STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED) after DeleteFileW when MM retains a cached image section (passes on build 14393) (#1343)",
           "gap": "GAP-05",
           "os_min_build": 17763,
           "allow_xpass": true
@@ -222,7 +222,7 @@
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryInfoClassesReportReparseTagInEaSize": {
-          "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION), and dokan3.dll DokanWriteDirectoryEntry (dokan/directory.c) leaves EaSize zero on FileFullDirectoryInformation, FileBothDirectoryInformation, FileIdFullDirectoryInformation, and FileIdBothDirectoryInformation (memfs also leaves DOKAN_FIND_DATA::ReparseTag = 0)",
+          "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION), and dokan3.dll DokanWriteDirectoryEntry (dokan/directory.c) leaves EaSize zero on FileFullDirectoryInformation, FileBothDirectoryInformation, FileIdFullDirectoryInformation, and FileIdBothDirectoryInformation (memfs also leaves DOKAN_FIND_DATA::ReparseTag = 0) (#343, #716)",
           "gap": "GAP-22"
         },
         "DirEnumTest.NtQueryDirectoryLiteralDotAndDotDotFailInvalid": {
@@ -238,7 +238,7 @@
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectoryRestartScanWithUnmatchedPatternReturnsNoMoreFiles": {
-          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) ignores a new unmatched QueryDirectory.FileName passed with SL_RESTART_SCAN, and dokan3.dll MatchFiles (dokan/directory.c) returns STATUS_NO_SUCH_FILE whenever startIndex is 0 with zero matches",
+          "reason": "dokan3.sys DokanQueryDirectory (sys/directory.c) ignores a new unmatched QueryDirectory.FileName passed with SL_RESTART_SCAN, and dokan3.dll MatchFiles (dokan/directory.c) returns STATUS_NO_SUCH_FILE whenever startIndex is 0 with zero matches (#1158)",
           "gap": "GAP-12"
         },
         "DirEnumTest.NtQueryDirectorySubsequentEmptyQueryReturnsNoMoreFiles": {
@@ -286,11 +286,11 @@
           "gap": "GAP-26"
         },
         "InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul": {
-          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE",
+          "reason": "DokanDispatchSetVolumeInformation (sys/volume.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_VOLUME_LABEL for odd VolumeLabelLength and rejects embedded NUL code units that NTFS accepts as counted UTF-16LE (#1495)",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles": {
-          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED",
+          "reason": "dokan3.sys DokanDispatchSetVolumeInformation (sys/volume.c) accepts FileFsLabelInformation on regular-file and directory handles instead of rejecting non-volume handles with STATUS_ACCESS_DENIED (#1495)",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
@@ -298,7 +298,7 @@
           "gap": "GAP-47"
         },
         "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
-          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c) writes truncated VolumeLabelLength and returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, DokanCompleteQueryVolumeInformation (sys/volume.c) writes truncated VolumeLabelLength and rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS",
+          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c) writes truncated VolumeLabelLength and returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, DokanCompleteQueryVolumeInformation (sys/volume.c) writes truncated VolumeLabelLength and rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS (#1495)",
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoSupportsObjects": {
@@ -350,11 +350,11 @@
           "gap": "GAP-27"
         },
         "InfoQueriesTest.OpenFileByIdAndNtOpenByFileId": {
-          "reason": "Dokan does not support FILE_OPEN_BY_FILE_ID / OpenFileById",
+          "reason": "Dokan does not support FILE_OPEN_BY_FILE_ID / OpenFileById (#149)",
           "gap": "GAP-27"
         },
         "InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation": {
-          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters",
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications on every FileBasicInformation set instead of only changed-field filters (#1175)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase": {
@@ -382,7 +382,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {
-          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c) and never clears it in DokanDispatchCleanup (sys/cleanup.c), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live",
+          "reason": "dokan3.sys sets DOKAN_FILE_CHANGE_LAST_WRITE in DokanCompleteWrite (sys/write.c) and never clears it in DokanDispatchCleanup (sys/cleanup.c), emitting spurious FILE_ACTION_MODIFIED notifications when subsequent read-only handles close while the FCB stays live (#1333)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
@@ -476,11 +476,11 @@
           "gap": "GAP-22"
         },
         "LinksReparseTest.FindFilesReportsReparseTagInReserved0": {
-          "reason": "Dokan does not support reparse points",
+          "reason": "Dokan does not support reparse points (#343, #716)",
           "gap": "GAP-22"
         },
         "LinksReparseTest.FindFilesReportsSymlinkReparseTagInReserved0": {
-          "reason": "Dokan does not support reparse points / symbolic links (ERROR_INVALID_FUNCTION)",
+          "reason": "Dokan does not support reparse points / symbolic links (ERROR_INVALID_FUNCTION) (#343, #716)",
           "gap": "GAP-22"
         },
         "LinksReparseTest.GetAndDeleteReparsePointFsctl": {
@@ -576,7 +576,7 @@
           "gap": "GAP-22"
         },
         "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite (sys/write.c) updates only FileSize and never AllocationSize, and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite (sys/write.c) updates only FileSize and never AllocationSize, and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -595,23 +595,23 @@
           "skip_crash": true
         },
         "LocksOplocksTest.DirectoryOplockBreaksOnChildCreate": {
-          "reason": "dokan3.sys does not break directory RH oplocks on child file creation",
+          "reason": "dokan3.sys does not break directory RH oplocks on child file creation (#1456)",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.ExclusiveLockBlocksOverlappingWriteFromOtherHandle": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess (unlike DokanDispatchRead, which checks FsRtlCheckLockForReadAccess), allowing conflicting WriteFile across exclusive byte-range locks",
+          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess (unlike DokanDispatchRead, which checks FsRtlCheckLockForReadAccess), allowing conflicting WriteFile across exclusive byte-range locks (#894)",
           "gap": "GAP-07"
         },
         "LocksOplocksTest.FilterOplockBrokenByShareConflictOpen": {
-          "reason": "dokan3.sys evaluates share access before FsRtlCheckOplock and calls only FsRtlOplockBreakH on STATUS_SHARING_VIOLATION, leaving legacy Filter oplocks unbroken on conflicting ShareMode=0 opens",
+          "reason": "dokan3.sys evaluates share access before FsRtlCheckOplock and calls only FsRtlOplockBreakH on STATUS_SHARING_VIOLATION, leaving legacy Filter oplocks unbroken on conflicting ShareMode=0 opens (#1456)",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockCompleteIfOplockedFlag": {
-          "reason": "dokan3.sys DokanDispatchCreate overwrites FsRtlCheckOplock's STATUS_OPLOCK_BREAK_IN_PROGRESS via FsRtlCheckOplockEx(OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY) and DokanCompleteCreate returns user-mode STATUS_SUCCESS",
+          "reason": "dokan3.sys DokanDispatchCreate overwrites FsRtlCheckOplock's STATUS_OPLOCK_BREAK_IN_PROGRESS via FsRtlCheckOplockEx(OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY) and DokanCompleteCreate returns user-mode STATUS_SUCCESS (#1456)",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener": {
-          "reason": "dokan3.sys evaluates share access before breaking Batch oplock on conflicting ShareMode=0 open, never signaling oplock break",
+          "reason": "dokan3.sys evaluates share access before breaking Batch oplock on conflicting ShareMode=0 open, never signaling oplock break (#1456)",
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
@@ -624,11 +624,11 @@
           "gap": "GAP-11"
         },
         "LocksOplocksTest.SharedLocksBlockWritesOnAllHandles": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks",
+          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks (#894)",
           "gap": "GAP-07"
         },
         "LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite": {
-          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock",
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock (#894)",
           "gap": "GAP-07"
         },
         "NamingPathsTest.EmbeddedNulInNtFilenameRejected": {
@@ -700,7 +700,7 @@
           "gap": "GAP-48"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED",
+          "reason": "dokan3.sys EVENT_INFORMATION.Operation.Create (sys/public.h) carries no GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED (#1424)",
           "gap": "GAP-06"
         },
         "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {
@@ -744,7 +744,7 @@
           "gap": "GAP-24"
         },
         "StreamsTest.StreamByteRangeLockBlocksConflictingWrite": {
-          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams",
+          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams (#894)",
           "gap": "GAP-07"
         },
         "StreamsTest.StreamByteRangeLockSharedAcrossDataTypeAlias": {

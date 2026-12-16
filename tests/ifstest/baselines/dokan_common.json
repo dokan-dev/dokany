@@ -55,7 +55,7 @@
           ]
         },
         "FileInformation.TimeStampTest": {
-          "reason": "TimeStampTest variant 00000002 checks ChangeTime behavior across SetReparsePoint, which Dokan does not implement",
+          "reason": "TimeStampTest variant 00000002 checks ChangeTime behavior across SetReparsePoint, which Dokan does not implement (#343)",
           "expected_statuses": [
             "C000001C"
           ],

@@ -57,8 +57,8 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-27](#gap-27-ioctl_volume_get_volume_disk_extents-misreports-bounds-and-extent-length) | IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length | Unfiled | Medium |
 | [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
-| [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | Unfiled | Medium |
-| [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | Unfiled | High |
+| [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
+| [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 | [GAP-34](#gap-34-canceled-oplock-break-wait-create-calls-ioremoveshareaccess-unconditionally) | Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally | Unfiled | High |
@@ -84,7 +84,8 @@ baseline (and `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesS
 under `GAP-34` also calls runtime `GTEST_SKIP()` on build `26100`) until
 `#1496` narrows and fixes the hang. The former combined test passed on Windows
 Server 2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2
-(`26200`) under Driver Verifier.
+(`26200`) under Driver Verifier. See also `GAP-32` in
+`tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -328,7 +329,8 @@ and `MODIFIED`), and clears all non-stream filter bits. Watchers waiting on real
 NTFS stream-rename events (`FILE_ACTION_MODIFIED` on the host file under
 `FILE_NOTIFY_CHANGE_LAST_WRITE` and `FILE_ACTION_MODIFIED_STREAM` on the renamed
 stream under `FILE_NOTIFY_CHANGE_STREAM_WRITE`) time out. Executes live and
-fails with exit `3` (`XPASS`) if behavior changes.
+fails with exit `3` (`XPASS`) if behavior changes. See also `GAP-13` in
+`tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -377,7 +379,7 @@ concurrency race tests
 **Tracking Issue:** [#1495](https://github.com/dokan-dev/dokany/issues/1495)
 
 Per `[MS-FSCC]` 2.5.5 and 2.5.9 (see also `GAP-31` in
-`tests/fstest/CONFORMANCE_GAPS.md:1181-1219`), overflowing
+`tests/fstest/CONFORMANCE_GAPS.md`), overflowing
 `FileFsVolumeInformation` queries return `STATUS_BUFFER_OVERFLOW` with the full
 untruncated `VolumeLabelLength` and `IoStatus.Information` equal to the buffer
 length, odd `VolumeLabelLength` in `FileFsLabelInformation` returns
@@ -512,7 +514,7 @@ and `PropertyExistsQuery` for `StorageDeviceUniqueIdProperty` returns
 
 ### GAP-29: Pre-Mount System Volume Information Rejection Is Case-Sensitive
 
-**Tracking Issue:** Unfiled
+**Tracking Issue:** [#1488](https://github.com/dokan-dev/dokany/issues/1488)
 
 In the pre-mount (`!Vcb->HasEventWait`) branch of `DokanDispatchCreate`
 (`sys/create.c:468-476`), `\System Volume Information` is matched via
@@ -520,7 +522,8 @@ case-sensitive `StartsWith` (unlike `snapvol.cfg`, which uses
 `RtlEqualUnicodeString` with `CaseInsensitive = TRUE` at
 `sys/create.c:480-481`). Case variants such as `\system volume information`
 and `\SYSTEM VOLUME INFORMATION` fall through and receive `STATUS_SUCCESS`
-dummy handles instead of `STATUS_NO_SUCH_FILE`.
+dummy handles instead of `STATUS_NO_SUCH_FILE` (tracked under `#1488`, which
+covers revisiting the hardcoded pre-mount denylist).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -534,7 +537,7 @@ dummy handles instead of `STATUS_NO_SUCH_FILE`.
 
 ### GAP-31: DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess
 
-**Tracking Issue:** Unfiled
+**Tracking Issue:** [#894](https://github.com/dokan-dev/dokany/issues/894)
 
 `DokanDispatchRead` (`sys/read.c:226-227`) enforces kernel byte-range locks via
 `FsRtlCheckLockForReadAccess`, whereas `DokanDispatchWrite` never calls
@@ -542,7 +545,8 @@ dummy handles instead of `STATUS_NO_SUCH_FILE`.
 large-write (`sys/write.c:266-289`, `> EVENT_CONTEXT_MAX_SIZE`) non-paging
 branch. Non-paging writes overlapping another handle's exclusive or shared
 byte-range lock succeed instead of failing with `ERROR_LOCK_VIOLATION`
-(`STATUS_FILE_LOCK_CONFLICT`).
+(`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
+`tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -568,7 +572,8 @@ completion because neither the renamed directory FCB nor the
 `SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c:679-686`, flushed at
 `sys/fileinfo.c:702-712`) shares a case-sensitive prefix (root-level renames
 mask this because `targetFcb` is `\`). Superseded if `GAP-17` rejects
-open-descendant renames with `STATUS_ACCESS_DENIED`.
+open-descendant renames with `STATUS_ACCESS_DENIED`. See also `GAP-44` in
+`tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
