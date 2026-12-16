@@ -1039,7 +1039,7 @@ TEST(TeardownAndMountSuite,
 
 // Verifies DokanCreateFileSystem synchronously arms Vcb->HasEventWait via a
 // DOKAN_EVENT_INFO_NONBLOCKING FSCTL_EVENT_PROCESS_N_PULL probe before invoking
-// Mounted so immediate opens enter normal event dispatch (#1488).
+// Mounted so immediate opens enter normal event dispatch (#1210, #1488).
 TEST(TeardownAndMountSuite, MountCallbackGuaranteesDispatchReady) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const int total_rounds =

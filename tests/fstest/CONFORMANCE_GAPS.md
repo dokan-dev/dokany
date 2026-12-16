@@ -126,8 +126,9 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
   `NamingPathsTest.ShortName8dot3CollisionSequence`, and
   `NamingPathsTest.ShortName8dot3GenerationAndLookup`) skip on both `memfs` and
   `mirror`. 8.3 short-name generation and lookup are a permanent non-goal for
-  Dokan, so `REQUIRE_SHORT_NAMES_ENABLED()` remains the intentional gate and
-  these six tests stay skipped rather than baselined as gaps.
+  Dokan ([#301](https://github.com/dokan-dev/dokany/issues/301)), so
+  `REQUIRE_SHORT_NAMES_ENABLED()` remains the intentional gate and these six
+  tests stay skipped rather than baselined as gaps.
 
 ---
 
@@ -137,6 +138,8 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `mirror_unc`
+- **Tracking Issue:**
+  [#1099](https://github.com/dokan-dev/dokany/issues/1099)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
@@ -238,6 +241,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `mirror` without `mirror_unc`
+- **Tracking Issue:**
+  [#1425](https://github.com/dokan-dev/dokany/issues/1425)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
@@ -269,6 +274,10 @@ until `CloseFile`, preserving displaced mapped views cleanly.)
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issues:**
+  [#1338](https://github.com/dokan-dev/dokany/issues/1338),
+  [#1343](https://github.com/dokan-dev/dokany/issues/1343),
+  [#1554](https://github.com/dokan-dev/dokany/issues/1554)
 
 **NTFS Specification (Microsoft proof):**
 Per [`MmFlushImageSection`][wdk-mmflushimage],
@@ -320,7 +329,7 @@ which cannot run while the cached `ImageSectionObject` keeps `OpenCount > 0`),
 so subsequent opens hit
 `DokanCheckShareAccess` (`sys/create.c:292-293`) and fail with
 `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND` (tracked in
-#1553). In
+#1343). In
 `sys/create.c`, `DokanDispatchCreate` never calls
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite)` on
 write opens against an active `ImageSectionObject` (and skips
@@ -343,13 +352,13 @@ updates those fields on `FileAllocationInformation` or
 `FileEndOfFileInformation`; shrinking a file extended by `CreateFileMappingW`
 therefore succeeds unless a host minifilter refreshes them via
 `FileAllInformation`, `FileStandardInformation`, or
-`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`). Furthermore, unlike
-`FileEndOfFileInformation`, `DokanDispatchSetInformation` does not call
-`DokanFlushAndPurgeFcb(..., Purge=TRUE)` (nor does `DokanCompleteSetInformation`
-purge) when shrinking `FileAllocationInformation` after unmapping, so standby
-tail pages in `DataSectionObject` remain visible when remapped (and dirty tail
-pages remain visible to `ReadFile` and remaps) if the file is re-extended via a
-trailing write without closing the handle.
+`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`, tracked in #1554).
+Furthermore, unlike `FileEndOfFileInformation`, `DokanDispatchSetInformation`
+does not call `DokanFlushAndPurgeFcb(..., Purge=TRUE)` (nor does
+`DokanCompleteSetInformation` purge) when shrinking `FileAllocationInformation`
+after unmapping, so standby tail pages in `DataSectionObject` remain visible
+when remapped (and dirty tail pages remain visible to `ReadFile` and remaps) if
+the file is re-extended via a trailing write without closing the handle.
 
 **Covered Tests:**
 
@@ -380,6 +389,8 @@ trailing write without closing the handle.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#1424](https://github.com/dokan-dev/dokany/issues/1424)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing] and
@@ -410,6 +421,9 @@ rules previously tracked here are now enforced in user mode by both `memfs` and
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#894](https://github.com/dokan-dev/dokany/issues/894)
+  (see also `GAP-31` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.4 (Write) and 2.1.5.8 (Byte-Range Lock)][ms-fsa-events],
@@ -483,6 +497,9 @@ handle; however, on `mirror_unc`, MUP/`dokan3.sys` still accepts unaligned
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#898](https://github.com/dokan-dev/dokany/issues/898)
+  (initial `AllocationSize`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1.1–2.1.5.1.2 (`AllocationSize`)][ms-fsa-open-existing],
@@ -520,6 +537,11 @@ handles.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issues:**
+  [#1390](https://github.com/dokan-dev/dokany/issues/1390),
+  [#1411](https://github.com/dokan-dev/dokany/issues/1411),
+  [#1456](https://github.com/dokan-dev/dokany/issues/1456) (oplock break
+  ordering, `FILE_COMPLETE_IF_OPLOCKED`, and parent-directory RH oplock breaks)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
@@ -572,7 +594,7 @@ a larger file skips the Read oplock break even while the FCB stays live (without
 requiring FCB GC) unless a host minifilter first updates `AllocationSize` via
 `FileStandardInformation` / `FileNetworkOpenInformation` / `FileAllInformation`
 (`sys/fileinfo.c:224-271`) -- deferred to the kernel metadata cache (#1390,
-tracked in #1554).
+#1411).
 
 Three additional paths share these defects: `DokanDispatchCreate`
 (`sys/create.c:978-980, 1187-1223`) handles only `FILE_OPEN_REQUIRING_OPLOCK`
@@ -608,6 +630,9 @@ minifilter queries file size first.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#1158](https://github.com/dokan-dev/dokany/issues/1158)
+  (`SL_RESTART_SCAN` pattern rebinding)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.6 (Directory Query)][ms-fsa-events],
@@ -675,6 +700,13 @@ filling the final odd byte.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`, `mirror_unc`
+- **Tracking Issues:**
+  [#1175](https://github.com/dokan-dev/dokany/issues/1175),
+  [#1333](https://github.com/dokan-dev/dokany/issues/1333),
+  [#1411](https://github.com/dokan-dev/dokany/issues/1411),
+  [#1555](https://github.com/dokan-dev/dokany/issues/1555)
+  (related: [#899](https://github.com/dokan-dev/dokany/issues/899); see also
+  `GAP-15` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.12.3 (`FileAllInformation`)][ms-fsa-allinfo],
@@ -731,14 +763,14 @@ instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`,
 `DokanCompleteSetInformation` (`sys/fileinfo.c:981-987`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
-`FileBasicInformation` set, `DokanCompleteWrite` (`sys/write.c:349`) sets
-`DOKAN_FILE_CHANGE_LAST_WRITE` without `DokanDispatchCleanup`
-(`sys/cleanup.c:147-150`) ever clearing it (emitting spurious
-`FILE_ACTION_MODIFIED` notifications on subsequent read-only closes while the
-FCB stays live), and `DokanDispatchDirectoryControl` (`sys/directory.c:43-51`)
-does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`, failing
-`ReadDirectoryChangesExW` (both `ReadDirectoryNotifyExtendedInformation` and
-`ReadDirectoryNotifyFullInformation`) with `STATUS_INVALID_PARAMETER`. In
+`FileBasicInformation` set (tracked in #1175), `DokanCompleteWrite`
+(`sys/write.c:349`) sets `DOKAN_FILE_CHANGE_LAST_WRITE` without
+`DokanDispatchCleanup` (`sys/cleanup.c:147-150`) ever clearing it (emitting
+spurious `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes
+while the FCB stays live, tracked in #1333), and `DokanDispatchDirectoryControl`
+(`sys/directory.c:43-51`) does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`,
+failing `ReadDirectoryChangesExW` (both `ReadDirectoryNotifyExtendedInformation`
+and `ReadDirectoryNotifyFullInformation`) with `STATUS_INVALID_PARAMETER`. In
 addition, `DokanCompleteCreate` (`sys/create.c:1357-1366`) emits notifications
 only when `IoStatus.Information == FILE_CREATED` (omitting
 `FILE_ACTION_MODIFIED` on `FILE_OVERWRITTEN` via `CREATE_ALWAYS` and
@@ -762,7 +794,9 @@ canonical on-disk name. For `FileStatInformation` / `FileStatLxInformation`,
 as an unpopulated sentinel and substitutes `FILE_ALL_ACCESS`, while `memfs`
 (`samples/dokan_memfs/filenode.cpp`) ORs the handle's open-time `granted_access`
 into `EffectiveAccess`, keeping stale rights after a DACL downgrade and
-preventing a `0` mask on a non-owner deny-all file. Finally,
+preventing a `0` mask on a non-owner deny-all file (related to #899, which
+tracks remaining `FileStatInformation` query-by-name and
+`GUID_ECP_QUERY_ON_CREATE` support). Finally,
 non-Mount-Manager mounts (`/o` omitted) do not register with Mount Manager,
 failing `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` on both base files and
 alternate data streams (passing on `mirror_mntmgr` and
@@ -923,6 +957,10 @@ implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 
 - **Severity:** Unimplemented NTFS Feature
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issues:**
+  [#343](https://github.com/dokan-dev/dokany/issues/343),
+  [#716](https://github.com/dokan-dev/dokany/issues/716) (directory reparse-tag
+  reporting in `EaSize` / `dwReserved0`)
 
 **NTFS Specification (Microsoft proof):**
 Per [Reparse Points][win32-reparse],
@@ -1168,6 +1206,9 @@ In addition, `DokanDispatchCreate` (`sys/create.c`) ignores incoming
 
 - **Severity:** Unimplemented NTFS Feature
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#149](https://github.com/dokan-dev/dokany/issues/149)
+  (`FILE_OPEN_BY_FILE_ID`)
 
 **NTFS Specification (Microsoft proof):**
 Per [`FILE_ID_DESCRIPTOR`][win32-fileid-desc],
@@ -1248,6 +1289,9 @@ is passed); both omit sparse, reparse, hard-link, and EA flags.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#1495](https://github.com/dokan-dev/dokany/issues/1495)
+  (see also `GAP-18` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSCC 2.5.5 (`FileFsLabelInformation`)][ms-fscc-fsinfo] and
@@ -1294,6 +1338,9 @@ NTFS on Windows 11 build 26200):
 
 - **Severity:** Crash / Handle Leak
 - **Affected Targets:** `memfs`, `mirror` (Windows build `26100`)
+- **Tracking Issue:**
+  [#1496](https://github.com/dokan-dev/dokany/issues/1496)
+  (see also `GAP-01` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1][ms-fsa-open-existing] and
@@ -1335,6 +1382,8 @@ on a build-`26100` host (re-verify with `--strict` once fixed).
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Tracking Issue:**
+  [#1472](https://github.com/dokan-dev/dokany/issues/1472)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] and
@@ -1656,6 +1705,7 @@ absolute-path `FileRenameInformationEx` fails earlier under `GAP-03`).
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Related:** `GAP-32` in `tests/driver_test/KNOWN_ISSUES.md`
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] (verified
@@ -1761,6 +1811,8 @@ field to report a volume creation time.
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
+- **Related:** [#316](https://github.com/dokan-dev/dokany/issues/316) (parent
+  security descriptor forwarding in `SeAssignSecurity`)
 
 **NTFS Specification (Microsoft proof):**
 Per MS-FSA 2.1.5.1.1 (Creation of a New File),
@@ -1771,10 +1823,10 @@ token without `SeRestorePrivilege` must fail with `STATUS_INVALID_OWNER`
 without creating the file.
 
 **Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c:765-785`) calls `SeAssignSecurity` with
+`DokanDispatchCreate` (`sys/create.c:742-758`) calls `SeAssignSecurity` with
 `ParentDescriptor = NULL` and discards every non-`STATUS_SUCCESS` return in an
 `else` branch setting `newFileSecurityDescriptor = NULL`
-(`sys/create.c:782-784`). `SetIOSecurityContext` (`dokan/create.c:60-68`) then
+(`sys/create.c:756-758`). `SetIOSecurityContext` (`dokan/create.c:60-68`) then
 forwards `SecurityDescriptor = NULL`, so both `memfs`
 (`samples/dokan_memfs/filenodes_create.cpp:205-211`) and `mirror`
 (`samples/dokan_mirror/mirror_operations.c:207-213`) create the file with
