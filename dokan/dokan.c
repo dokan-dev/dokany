@@ -332,6 +332,7 @@ static DWORD ResolvePullThreadsAndIpcBatching(const DOKAN_OPTIONS *DokanOptions,
 VOID SetupIOEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
   // The event should not have a pending result from a previous request.
   assert(IoEvent->EventResult == NULL);
+  assert(!IoEvent->HasFallbackStatus);
 
   IoEvent->DokanOpenInfo =
       (PDOKAN_OPEN_INFO)(UINT_PTR)IoEvent->EventContext->Context;
@@ -486,24 +487,6 @@ VOID QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
   SubmitThreadpoolWork(work);
 }
 
-DWORD
-GetEventInfoSize(__in ULONG MajorFunction, __in PEVENT_INFORMATION EventInfo) {
-  if (MajorFunction == IRP_MJ_WRITE ||
-      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
-       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
-    // For writes, BufferLength carries bytes written rather than inline Buffer
-    // bytes; for QuerySecurity buffer-overflow replies, it carries the required
-    // security descriptor byte size.
-    return sizeof(EVENT_INFORMATION);
-  }
-  ULONG eventInfoSize = 0;
-  if (!DokanTryGetEventInformationLength(EventInfo->BufferLength,
-                                         &eventInfoSize)) {
-    return sizeof(EVENT_INFORMATION);
-  }
-  return (DWORD)eventInfoSize;
-}
-
 DWORD SendOverlappedDeviceIoControl(
     _In_ HANDLE Device, _In_ DWORD IoControlCode,
     _In_reads_bytes_opt_(InputLength) PVOID InputBuffer, _In_ DWORD InputLength,
@@ -557,59 +540,16 @@ DWORD SendOverlappedDeviceIoControl(
   return lastError;
 }
 
-DWORD SendAndPullEventInformation(PDOKAN_IO_EVENT IoEvent,
-                                  PDOKAN_IO_BATCH IoBatch,
-                                  BOOL ReleaseBatchBuffers) {
-  DWORD lastError = 0;
-  PCHAR inputBuffer = NULL;
-  DWORD eventInfoSize = 0;
-  ULONG eventResultSize = 0;
-  PEVENT_INFORMATION eventInfo = NULL;
-  BOOL eventInfoPollAllocated = FALSE;
-
-  if (IoEvent && IoEvent->EventResult) {
-    eventInfo = IoEvent->EventResult;
-    eventResultSize = IoEvent->EventResultSize;
-    eventInfoPollAllocated = IoEvent->PoolAllocated;
-    inputBuffer = (PCHAR)eventInfo;
-    eventInfoSize =
-        GetEventInfoSize(IoEvent->EventContext->MajorFunction, eventInfo);
-    eventInfo->StructSize = eventInfoSize;
-    eventInfo->PullEventTimeoutMs =
-        IoBatch->MainPullThread ? /*infinite*/ 0 : DOKAN_PULL_EVENT_TIMEOUT_MS;
-    if (ReleaseBatchBuffers) {
-      PushIoBatchBuffer(IoEvent->IoBatch);
-      PushIoEventBuffer(IoEvent);
-    }
-    DbgPrint(
-        "Dokan Information: SendAndPullEventInformation() with NTSTATUS 0x%x, "
-        "context 0x%lx, and result object 0x%p with size %d\n",
-        eventInfo->Status, eventInfo->Context, eventInfo, eventInfoSize);
-  } else {
-    // Main pull thread is allowed to pull events without having event results to send
-    assert(IoBatch->MainPullThread);
+static VOID HandleMissingIoBatch(PDOKAN_INSTANCE DokanInstance,
+                                 _Inout_opt_ PDOKAN_IO_EVENT IoEvent) {
+  DokanDbgPrintW(L"Dokan Error: IoBatch allocation failed.\n");
+  if (IoEvent != NULL) {
+    // Send any pending reply without pulling new events; this also releases
+    // IoEvent, its IoBatch (when non-NULL), and any allocated EventResult.
+    (void)SendAndPullEventInformation(IoEvent, /*IoBatch=*/NULL,
+                                      /*ReleaseBatchBuffers=*/TRUE);
   }
-
-  lastError = SendOverlappedDeviceIoControl(
-      IoBatch->DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, inputBuffer,
-      eventInfoSize, &IoBatch->EventContext[0], BATCH_EVENT_CONTEXT_SIZE,
-      IoBatch, &IoBatch->NumberOfBytesTransferred);
-  if (lastError != ERROR_SUCCESS) {
-    if (eventInfo) {
-      FreeIoEventResult(eventInfo, eventResultSize, eventInfoPollAllocated);
-    }
-    if (!IoBatch->DokanInstance->FileSystemStopped) {
-      DokanDbgPrintW(
-          L"Dokan Error: Dokan device result ioctl failed for wait with "
-          L"code %lu.\n",
-          lastError);
-    }
-    return lastError;
-  }
-  if (eventInfo) {
-    FreeIoEventResult(eventInfo, eventResultSize, eventInfoPollAllocated);
-  }
-  return 0;
+  OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
 }
 
 VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Parameter,
@@ -622,15 +562,23 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
   PDOKAN_INSTANCE dokanInstance = ioEvent->DokanInstance;
   PDOKAN_IO_BATCH ioBatch = NULL;
   BOOL mainPullThread = ioEvent->EventContext == NULL;
+  if (mainPullThread) {
+    // The startup IoEvent only carries DokanInstance to launch the main pull
+    // loop and has no associated IoBatch or EventContext.
+    PushIoEventBuffer(ioEvent);
+    ioEvent = NULL;
+  }
 
   while (TRUE) {
     // 6 - Process events coming from:
     // - Last event not dispatched to the pool (see bottom of this fct).
     // - New pool thread that just started with a dispatched event.
-    // Note: Main pull thread does not have an EventContext when started.
-    if (ioEvent && ioEvent->EventContext) {
+    // Note: Main pull thread starts with ioEvent == NULL (and resets it to NULL
+    // after no-reply or empty-pull cycles).
+    if (ioEvent) {
+      assert(ioEvent->EventContext != NULL);
       DispatchEvent(ioEvent);
-      if (!ioEvent->EventResult) {
+      if (!DokanHasPendingEventReply(ioEvent)) {
         // Some events like Close() do not have event results.
         // Release the resource and terminate here unless we are the main pulling thread.
         PushIoBatchBuffer(ioEvent->IoBatch);
@@ -644,6 +592,10 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
     }
 
     ioBatch = PopIoBatchBuffer();
+    if (!ioBatch) {
+      HandleMissingIoBatch(dokanInstance, ioEvent);
+      return;
+    }
     ioBatch->MainPullThread = mainPullThread;
     ioBatch->DokanInstance = dokanInstance;
 
@@ -705,6 +657,11 @@ VOID CALLBACK DispatchDedicatedIoCallback(PTP_CALLBACK_INSTANCE Instance,
   PDOKAN_IO_EVENT ioEvent = (PDOKAN_IO_EVENT)Parameter;
   assert(ioEvent);
   PDOKAN_IO_BATCH ioBatch = PopIoBatchBuffer();
+  if (!ioBatch) {
+    PDOKAN_INSTANCE dokanInstance = ioEvent->DokanInstance;
+    HandleMissingIoBatch(dokanInstance, ioEvent);
+    return;
+  }
   ioBatch->MainPullThread = TRUE;
   ioBatch->DokanInstance = ioEvent->DokanInstance;
   ioEvent->EventContext = ioBatch->EventContext;

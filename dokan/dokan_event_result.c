@@ -77,7 +77,8 @@ static NTSTATUS CreateDispatchCommonInternal(PDOKAN_IO_EVENT IoEvent,
                                              BOOL ClearNonPoolBuffer,
                                              BOOL *DefaultPoolFailed) {
   assert(IoEvent != NULL);
-  assert(IoEvent->EventResult == NULL && IoEvent->EventResultSize == 0);
+  assert(IoEvent->EventResult == NULL && IoEvent->EventResultSize == 0 &&
+         !IoEvent->HasFallbackStatus);
   *DefaultPoolFailed = FALSE;
 
   ULONG expectedLength = 0;
@@ -122,6 +123,39 @@ static NTSTATUS CreateDispatchCommonInternal(PDOKAN_IO_EVENT IoEvent,
   return STATUS_SUCCESS;
 }
 
+static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
+                                NTSTATUS Status) {
+  assert(IoEvent != NULL);
+  assert(IoEvent->EventContext != NULL);
+  assert(IoEvent->EventResult == NULL);
+
+  BOOL hadOpenInfo = IoEvent->DokanOpenInfo != NULL;
+  ReleaseDokanOpenInfo(IoEvent);
+
+  const ULONG major = IoEvent->EventContext->MajorFunction;
+  if (major == IRP_MJ_WRITE &&
+      IoEvent->EventContext->Operation.Write.RequestLength > 0) {
+    // DokanCompleteWrite does not release DRIVER_CONTEXT_EVENT for staged
+    // writes larger than EVENT_CONTEXT_MAX_SIZE (sys/write.c); skip the early
+    // fallback reply so cancel/timeout cleanup frees that NonPagedPoolNx
+    // buffer instead of leaking it.
+    return;
+  }
+  BOOL clearContext =
+      major == IRP_MJ_CREATE || (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
+
+  IoEvent->HasFallbackStatus = TRUE;
+  // Match DokanCancelPendingIrp and DispatchCleanup: never fail IRP_MJ_CLEANUP
+  // on fallback OOM after local teardown.
+  IoEvent->FallbackStatus = major == IRP_MJ_CLEANUP ? STATUS_SUCCESS : Status;
+  IoEvent->FallbackContext = clearContext ? 0 : IoEvent->EventContext->Context;
+}
+
+BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
+  return IoEvent != NULL &&
+         (IoEvent->EventResult != NULL || IoEvent->HasFallbackStatus);
+}
+
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
   BOOL ignoredDefaultPoolFailed = FALSE;
   if (CreateDispatchCommonInternal(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
@@ -132,7 +166,7 @@ VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
     IoEvent->EventResult->Status = Status;
     EventCompletion(IoEvent);
   } else {
-    ReleaseDokanOpenInfo(IoEvent);
+    RecordFallbackError(IoEvent, Status);
   }
 }
 
@@ -149,9 +183,167 @@ BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
   }
   DokanFilenameStringRelease(FileName);
   if (defaultPoolFailed) {
-    ReleaseDokanOpenInfo(IoEvent);
+    RecordFallbackError(IoEvent, status);
   } else {
     DokanCompleteDispatchError(IoEvent, status);
   }
   return FALSE;
+}
+
+static DWORD GetEventInfoSize(ULONG MajorFunction,
+                              const EVENT_INFORMATION *EventInfo) {
+  if (MajorFunction == IRP_MJ_WRITE ||
+      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
+       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
+    // For writes, BufferLength carries bytes written rather than inline Buffer
+    // bytes; for QuerySecurity buffer-overflow replies, it carries the required
+    // security descriptor byte size.
+    return sizeof(EVENT_INFORMATION);
+  }
+  ULONG eventInfoSize = 0;
+  if (!DokanTryGetEventInformationLength(EventInfo->BufferLength,
+                                         &eventInfoSize)) {
+    return sizeof(EVENT_INFORMATION);
+  }
+  return (DWORD)eventInfoSize;
+}
+
+typedef struct _DOKAN_PENDING_REPLY {
+  PEVENT_INFORMATION EventInfo;
+  DWORD InputLength;
+  ULONG EventResultSize;
+  BOOL PoolAllocated;
+  BOOL OwnsEventResult;
+} DOKAN_PENDING_REPLY;
+
+static VOID ClearIoEventReplyState(_Inout_ PDOKAN_IO_EVENT IoEvent) {
+  IoEvent->EventResult = NULL;
+  IoEvent->EventResultSize = 0;
+  IoEvent->PoolAllocated = FALSE;
+  IoEvent->HasFallbackStatus = FALSE;
+  IoEvent->FallbackStatus = STATUS_SUCCESS;
+  IoEvent->FallbackContext = 0;
+}
+
+static VOID ReleaseIoEventBuffers(_Inout_ PDOKAN_IO_EVENT IoEvent) {
+  if (IoEvent->IoBatch != NULL) {
+    PushIoBatchBuffer(IoEvent->IoBatch);
+  }
+  PushIoEventBuffer(IoEvent);
+}
+
+static VOID PrepareEventResultReply(_In_ const DOKAN_IO_EVENT *IoEvent,
+                                    ULONG PullTimeoutMs,
+                                    _Out_ DOKAN_PENDING_REPLY *Reply) {
+  assert(IoEvent->EventResult != NULL);
+  assert(IoEvent->EventContext != NULL);
+  PEVENT_INFORMATION eventInfo = IoEvent->EventResult;
+  DWORD inputLength =
+      GetEventInfoSize(IoEvent->EventContext->MajorFunction, eventInfo);
+  eventInfo->StructSize = inputLength;
+  eventInfo->PullEventTimeoutMs = PullTimeoutMs;
+
+  Reply->EventInfo = eventInfo;
+  Reply->InputLength = inputLength;
+  Reply->EventResultSize = IoEvent->EventResultSize;
+  Reply->PoolAllocated = IoEvent->PoolAllocated;
+  Reply->OwnsEventResult = TRUE;
+}
+
+static VOID PrepareFallbackReply(_In_ const DOKAN_IO_EVENT *IoEvent,
+                                 ULONG PullTimeoutMs,
+                                 _Out_ PEVENT_INFORMATION FallbackReply,
+                                 _Out_ DOKAN_PENDING_REPLY *Reply) {
+  assert(IoEvent->EventContext != NULL);
+  ZeroMemory(FallbackReply, sizeof(*FallbackReply));
+  FallbackReply->StructSize = sizeof(EVENT_INFORMATION);
+  FallbackReply->SerialNumber = IoEvent->EventContext->SerialNumber;
+  FallbackReply->Status = IoEvent->FallbackStatus;
+  FallbackReply->Context = IoEvent->FallbackContext;
+  FallbackReply->BufferLength = 0;
+  FallbackReply->PullEventTimeoutMs = PullTimeoutMs;
+
+  Reply->EventInfo = FallbackReply;
+  Reply->InputLength = sizeof(EVENT_INFORMATION);
+  Reply->EventResultSize = 0;
+  Reply->PoolAllocated = FALSE;
+  Reply->OwnsEventResult = FALSE;
+}
+
+DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
+                                  _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
+                                  _In_ BOOL ReleaseBatchBuffers) {
+  if (IoBatch == NULL && IoEvent == NULL) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  const BOOL mainPullThread = IoBatch != NULL && IoBatch->MainPullThread;
+  const ULONG pullTimeoutMs =
+      mainPullThread ? /*infinite*/ 0u : (ULONG)DOKAN_PULL_EVENT_TIMEOUT_MS;
+  PDOKAN_INSTANCE dokanInstance =
+      IoBatch != NULL ? IoBatch->DokanInstance : IoEvent->DokanInstance;
+  assert(dokanInstance != NULL);
+
+  // Plain stack storage (136 bytes) suffices here because BufferLength is 0 and
+  // FSCTL_EVENT_PROCESS_N_PULL uses METHOD_BUFFERED, which copies the input
+  // into an aligned kernel SystemBuffer (no 8-byte stack realignment needed on
+  // 32-bit x86). Left uninitialized on the normal path; PrepareFallbackReply
+  // zeroes it only when a fallback reply is actually queued.
+  EVENT_INFORMATION fallbackReply;
+  DOKAN_PENDING_REPLY reply = {0};
+
+  if (IoEvent != NULL) {
+    assert(!ReleaseBatchBuffers || IoBatch == NULL ||
+           IoEvent->IoBatch != IoBatch);
+    if (IoEvent->EventResult != NULL) {
+      PrepareEventResultReply(IoEvent, pullTimeoutMs, &reply);
+    } else if (IoEvent->HasFallbackStatus) {
+      PrepareFallbackReply(IoEvent, pullTimeoutMs, &fallbackReply, &reply);
+    }
+
+    if (ReleaseBatchBuffers) {
+      // Release only after copying needed EventContext fields above.
+      ReleaseIoEventBuffers(IoEvent);
+    } else {
+      ClearIoEventReplyState(IoEvent);
+    }
+  }
+
+  if (reply.EventInfo != NULL) {
+    DbgPrint(
+        "Dokan Information: SendAndPullEventInformation() with NTSTATUS 0x%lx, "
+        "context 0x%llx, and result object 0x%p with size %lu\n",
+        (unsigned long)reply.EventInfo->Status,
+        (unsigned long long)reply.EventInfo->Context,
+        (const void *)reply.EventInfo, reply.InputLength);
+  } else if (IoBatch == NULL || !mainPullThread) {
+    if (IoBatch != NULL) {
+      IoBatch->NumberOfBytesTransferred = 0;
+    }
+    return ERROR_SUCCESS;
+  }
+
+  PVOID outputBuffer = NULL;
+  DWORD outputLength = 0;
+  PDWORD bytesReturned = NULL;
+  if (IoBatch != NULL) {
+    outputBuffer = &IoBatch->EventContext[0];
+    outputLength = BATCH_EVENT_CONTEXT_SIZE;
+    bytesReturned = &IoBatch->NumberOfBytesTransferred;
+  }
+
+  DWORD lastError = SendOverlappedDeviceIoControl(
+      dokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, reply.EventInfo,
+      reply.InputLength, outputBuffer, outputLength, IoBatch, bytesReturned);
+  if (reply.OwnsEventResult) {
+    FreeIoEventResult(reply.EventInfo, reply.EventResultSize,
+                      reply.PoolAllocated);
+  }
+  if (lastError != (DWORD)ERROR_SUCCESS && !dokanInstance->FileSystemStopped) {
+    DokanDbgPrintW(
+        L"Dokan Error: Dokan device result ioctl failed for wait with "
+        L"code %lu.\n",
+        lastError);
+  }
+  return lastError;
 }
