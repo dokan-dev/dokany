@@ -2610,6 +2610,7 @@ enum class EventWriteProbeMode {
   kNonWriteCreate,
   kShortWriteOutput,
   kNullWriteOutput,
+  kSkipEventWrite,
 };
 
 struct DuplicateEventWriteState {
@@ -2619,6 +2620,8 @@ struct DuplicateEventWriteState {
   std::wstring target;
   std::wstring target_suffix;
   DWORD timeout_ms = 0;
+  NTSTATUS write_reply_status = STATUS_SUCCESS;
+  ULONG write_reply_bytes = 0;
   std::atomic<bool> tested{false};
   std::atomic<bool> client_done{false};
   std::atomic<bool> stop{false};
@@ -2736,6 +2739,66 @@ void HandleNonWriteEventWriteProbe(
   st->tested.store(true, std::memory_order_release);
 }
 
+void HandleShortOrNullWriteOutput(
+    const std::shared_ptr<DuplicateEventWriteState> &st,
+    const EVENT_CONTEXT *ev) {
+  const ULONG req_len = ev->Operation.Write.RequestLength;
+  st->request_length.store(req_len, std::memory_order_release);
+  EVENT_INFORMATION req{};
+  req.StructSize = sizeof(req);
+  req.SerialNumber = ev->SerialNumber;
+  std::vector<uint8_t> short_buf;
+  void *out_ptr = nullptr;
+  ULONG out_len = 0;
+  if (st->mode == EventWriteProbeMode::kShortWriteOutput && req_len > 1) {
+    out_len = req_len - 1u;
+    short_buf.resize(out_len, kRejectPoisonByte);
+    out_ptr = short_buf.data();
+  }
+  const FsctlOutcome ew = SendFsctlBounded(
+      st->disk.get(), FSCTL_EVENT_WRITE, &req, static_cast<ULONG>(sizeof(req)),
+      out_ptr, out_len, st->timeout_ms);
+  st->dup_timed_out.store(ew.timed_out, std::memory_order_release);
+  st->dup_nt.store(ew.status, std::memory_order_release);
+  st->dup_info.store(ew.information, std::memory_order_release);
+  if (out_len > 0) {
+    const size_t tail_start = std::min<size_t>(ew.information, out_len);
+    st->dup_buf_untouched.store(
+        AllBytesEqual(short_buf.data(), tail_start, out_len, kRejectPoisonByte),
+        std::memory_order_release);
+  }
+  st->tested.store(true, std::memory_order_release);
+}
+
+void HandleWriteEventProbe(const std::shared_ptr<DuplicateEventWriteState> &st,
+                           const EVENT_CONTEXT *ev, EVENT_INFORMATION *reply) {
+  switch (st->mode) {
+    case EventWriteProbeMode::kDuplicateWrite:
+      HandleLargeWriteEvent(st, ev);
+      reply->BufferLength = kLargeWriteSize;
+      reply->Operation.Write.CurrentByteOffset.QuadPart = kLargeWriteSize;
+      break;
+    case EventWriteProbeMode::kShortWriteOutput:
+    case EventWriteProbeMode::kNullWriteOutput:
+      HandleShortOrNullWriteOutput(st, ev);
+      reply->Status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    case EventWriteProbeMode::kSkipEventWrite:
+      // Reply without issuing FSCTL_EVENT_WRITE so DokanCompleteWrite must
+      // release the staged payload in DRIVER_CONTEXT_EVENT.
+      st->request_length.store(ev->Operation.Write.RequestLength,
+                               std::memory_order_release);
+      reply->Status = st->write_reply_status;
+      reply->BufferLength = st->write_reply_bytes;
+      reply->Operation.Write.CurrentByteOffset.QuadPart =
+          static_cast<LONGLONG>(st->write_reply_bytes);
+      st->tested.store(true, std::memory_order_release);
+      break;
+    case EventWriteProbeMode::kNonWriteCreate:
+      break;
+  }
+}
+
 void RunDuplicateEventWritePump(
     const std::shared_ptr<DuplicateEventWriteState> &st, HANDLE ready) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
@@ -2771,45 +2834,10 @@ void RunDuplicateEventWritePump(
         HandleNonWriteEventWriteProbe(st, ev->SerialNumber);
       }
       reply.Operation.Create.Information = kFileOpened;
-    } else if (st->mode == EventWriteProbeMode::kDuplicateWrite &&
-               ev->MajorFunction == kIrpMjWrite &&
+    } else if (ev->MajorFunction == kIrpMjWrite &&
                ev->Operation.Write.RequestLength > 0 &&
                !st->tested.load(std::memory_order_relaxed)) {
-      HandleLargeWriteEvent(st, ev);
-      reply.BufferLength = kLargeWriteSize;
-      reply.Operation.Write.CurrentByteOffset.QuadPart = kLargeWriteSize;
-    } else if ((st->mode == EventWriteProbeMode::kShortWriteOutput ||
-                st->mode == EventWriteProbeMode::kNullWriteOutput) &&
-               ev->MajorFunction == kIrpMjWrite &&
-               ev->Operation.Write.RequestLength > 0 &&
-               !st->tested.load(std::memory_order_relaxed)) {
-      const ULONG req_len = ev->Operation.Write.RequestLength;
-      st->request_length.store(req_len, std::memory_order_release);
-      EVENT_INFORMATION req{};
-      req.StructSize = sizeof(req);
-      req.SerialNumber = ev->SerialNumber;
-      std::vector<uint8_t> short_buf;
-      void *out_ptr = nullptr;
-      ULONG out_len = 0;
-      if (st->mode == EventWriteProbeMode::kShortWriteOutput && req_len > 1) {
-        out_len = req_len - 1u;
-        short_buf.resize(out_len, kRejectPoisonByte);
-        out_ptr = short_buf.data();
-      }
-      const FsctlOutcome ew = SendFsctlBounded(
-          st->disk.get(), FSCTL_EVENT_WRITE, &req,
-          static_cast<ULONG>(sizeof(req)), out_ptr, out_len, st->timeout_ms);
-      st->dup_timed_out.store(ew.timed_out, std::memory_order_release);
-      st->dup_nt.store(ew.status, std::memory_order_release);
-      st->dup_info.store(ew.information, std::memory_order_release);
-      if (out_len > 0) {
-        const size_t tail_start = std::min<size_t>(ew.information, out_len);
-        st->dup_buf_untouched.store(AllBytesEqual(short_buf.data(), tail_start,
-                                                  out_len, kRejectPoisonByte),
-                                    std::memory_order_release);
-      }
-      st->tested.store(true, std::memory_order_release);
-      reply.Status = STATUS_INSUFFICIENT_RESOURCES;
+      HandleWriteEventProbe(st, ev, &reply);
     }
     in_ptr = &reply;
     in_size = sizeof(reply);
@@ -3109,6 +3137,68 @@ TEST(IoctlSecurityAndBoundsSuite, EventWriteRejectsShortAndNullOutputBuffers) {
   ASSERT_NO_FATAL_FAILURE(RunEventWriteProbeExpectStatus(
       "null_output_buffer", EventWriteProbeMode::kNullWriteOutput,
       L"null_ew.bin", STATUS_INSUFFICIENT_RESOURCES, timeout_ms));
+}
+
+struct StagedWriteNoEventWriteCase {
+  const char *label;
+  const wchar_t *file_name;
+  NTSTATUS reply_status;
+  ULONG reply_bytes;
+  bool expect_write_ok;
+  DWORD expected_err;
+  DWORD expected_bytes;
+};
+
+void RunStagedWriteWithoutEventWriteCase(const StagedWriteNoEventWriteCase &tc,
+                                         DWORD timeout_ms) {
+  auto st = std::make_shared<DuplicateEventWriteState>();
+  st->mode = EventWriteProbeMode::kSkipEventWrite;
+  st->timeout_ms = timeout_ms;
+  st->write_reply_status = tc.reply_status;
+  st->write_reply_bytes = tc.reply_bytes;
+  ASSERT_NO_FATAL_FAILURE(RunRawSessionProbe(
+      tc.label, tc.file_name, timeout_ms,
+      std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+      std::shared_ptr<std::atomic<bool>>(st, &st->client_done),
+      [st](fstest::core::UniqueHandle disk, HANDLE ready) {
+        st->disk = std::move(disk);
+        RunDuplicateEventWritePump(st, ready);
+      },
+      [st](const std::wstring &target) {
+        st->target = target;
+        RunDuplicateEventWriteClient(st);
+      }));
+  SCOPED_TRACE(tc.label);
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
+  ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
+      << tc.label << ": large IRP_MJ_WRITE never observed";
+  ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
+      << tc.label << ": client WriteFile thread did not finish";
+  constexpr ULONG kExpectedRequestLength =
+      static_cast<ULONG>(sizeof(EVENT_CONTEXT)) + kLargeWriteSize;
+  EXPECT_EQ(st->request_length.load(std::memory_order_acquire),
+            kExpectedRequestLength);
+  EXPECT_EQ(st->write_ok.load(std::memory_order_acquire), tc.expect_write_ok);
+  EXPECT_EQ(st->write_err.load(std::memory_order_acquire), tc.expected_err);
+  EXPECT_EQ(st->write_bytes.load(std::memory_order_acquire), tc.expected_bytes);
+}
+
+// Exercises STATUS_INSUFFICIENT_RESOURCES and STATUS_SUCCESS completions for a
+// staged large write without FSCTL_EVENT_WRITE, verifying user-visible status
+// and byte counts so any leaked staged EVENT_CONTEXT surfaces under Driver
+// Verifier pool tracking.
+TEST(IoctlSecurityAndBoundsSuite,
+     StagedWriteCompletedWithoutEventWriteReturnsStatus) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunStagedWriteWithoutEventWriteCase(
+      {"insufficient_resources", L"skip_ew_fail.bin",
+       STATUS_INSUFFICIENT_RESOURCES, 0u, false,
+       static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES), 0u},
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunStagedWriteWithoutEventWriteCase(
+      {"success", L"skip_ew_ok.bin", STATUS_SUCCESS, kLargeWriteSize, true,
+       ERROR_SUCCESS, kLargeWriteSize},
+      timeout_ms));
 }
 
 struct GetAccessTokenOnReadState {
