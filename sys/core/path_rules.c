@@ -85,3 +85,50 @@ int32_t DokanCoreSearchUtf16Char(const uint16_t *str, size_t byte_len,
   }
   return -1;
 }
+
+size_t DokanCoreEffectiveUncChars(const uint16_t *unc, size_t unc_chars) {
+  if (unc == NULL || unc_chars == 0u) {
+    return 0u;
+  }
+  while (unc_chars > 0u && unc[unc_chars - 1u] == (uint16_t)'\\') {
+    --unc_chars;
+  }
+  return unc_chars;
+}
+
+bool DokanCoreHasUncBoundary(const uint16_t *path, size_t path_chars,
+                             const uint16_t *prefix, size_t prefix_chars) {
+  if (path == NULL || prefix == NULL || prefix_chars == 0u ||
+      path_chars < prefix_chars) {
+    return false;
+  }
+  if (path_chars == prefix_chars) {
+    return true;
+  }
+  return prefix[prefix_chars - 1u] == (uint16_t)'\\' ||
+         path[prefix_chars] == (uint16_t)'\\';
+}
+
+size_t DokanCoreFindUncServerPrefixChars(const uint16_t *unc,
+                                         size_t unc_chars) {
+  if (unc == NULL || unc_chars < 3u || unc[0] != (uint16_t)'\\') {
+    return 0u;
+  }
+  size_t i = 1u;
+  while (i < unc_chars && unc[i] != (uint16_t)'\\') {
+    ++i;
+  }
+  if (i == 1u || i == unc_chars) {
+    return 0u;
+  }
+  return i;
+}
+
+size_t DokanCoreUncStripLengthChars(const uint16_t *path, size_t path_chars,
+                                    const uint16_t *unc, size_t unc_chars) {
+  const size_t effective = DokanCoreEffectiveUncChars(unc, unc_chars);
+  if (!DokanCoreHasUncBoundary(path, path_chars, unc, effective)) {
+    return 0u;
+  }
+  return effective;
+}

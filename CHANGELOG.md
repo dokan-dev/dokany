@@ -182,6 +182,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   reset `PoolAllocated = FALSE` on extra-pool fallback so exact-size aligned
   buffers are not returned to a different-size pool bucket, and add regression
   unit tests (#1470).
+- Kernel - Require path component boundaries when matching and stripping UNC
+  prefixes in `MatchUncQueryPath` (using `RtlEqualUnicodeString`) and
+  `DokanStripUncPrefix` (`sys/network.c`, backed by `sys/core/path_rules.{h,c}`
+  helpers `DokanCoreEffectiveUncChars`, `DokanCoreHasUncBoundary`,
+  `DokanCoreFindUncServerPrefixChars`, and `DokanCoreUncStripLengthChars`),
+  reject odd/oversized query-path lengths, prevent shorter share names (such as
+  `\server\docs`) from claiming longer sibling shares (`\server\docs-2`) or
+  shorter prefixes (`\server\do`), return `STATUS_BAD_NETWORK_PATH` instead of
+  `STATUS_BAD_NETWORK_NAME` for sibling servers (`\server-2\docs`), reject
+  all-backslash `UNCName` prefixes from wildcard-matching MUP queries, trim
+  trailing backslashes consistently across `MatchUncQueryPath`
+  (`LengthAccepted`), `DokanStripUncPrefix` (preserving the leading backslash),
+  and `DokanAppendNetworkNamePrefix`, and add `sys_core` and `driver_test`
+  regression tests (related #1559, thanks @imakris).
 - Kernel - Reject `FSCTL_NOTIFY_PATH` when unmounted or given empty, odd-byte,
   or non-rooted paths, guard `DokanNotifyReportChangeForVcb` against empty/odd
   `FileName` `USHORT` underflow, guard `DokanGetVolumeMetrics` against a NULL

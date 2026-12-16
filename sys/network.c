@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "network.h"
 
+#include "core/path_rules.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
 
@@ -120,47 +121,55 @@ static NTSTATUS ExtractQueryPathInput(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN EqualsUncPrefixCaseInsensitive(
+    _In_reads_(PathChars) const WCHAR *Path, __in size_t PathChars,
+    _In_reads_(PrefixChars) const WCHAR *Prefix, __in size_t PrefixChars) {
+  if (PrefixChars == 0 || PrefixChars > MAXUSHORT / sizeof(WCHAR) ||
+      PathChars < PrefixChars ||
+      !DokanCoreHasUncBoundary((const uint16_t *)Path, PathChars,
+                               (const uint16_t *)Prefix, PrefixChars)) {
+    return FALSE;
+  }
+  USHORT prefixBytes = (USHORT)(PrefixChars * sizeof(WCHAR));
+  UNICODE_STRING pathUS = DokanWrapUnicodeString((PWCHAR)Path, prefixBytes);
+  UNICODE_STRING prefixUS = DokanWrapUnicodeString((PWCHAR)Prefix, prefixBytes);
+  return RtlEqualUnicodeString(&pathUS, &prefixUS, /*CaseInSensitive=*/TRUE);
+}
+
 static NTSTATUS MatchUncQueryPath(_In_reads_bytes_opt_(PathLengthBytes)
                                       const WCHAR *Path,
                                   __in ULONG PathLengthBytes,
-                                  __in const UNICODE_STRING *UncName) {
+                                  __in const UNICODE_STRING *UncName,
+                                  __out PUSHORT AcceptedLengthBytes) {
+  *AcceptedLengthBytes = 0;
   if (Path == NULL || UncName->Buffer == NULL) {
     return STATUS_BAD_NETWORK_PATH;
   }
-
-  ULONG pathChars = PathLengthBytes / sizeof(WCHAR);
-  ULONG uncChars = UncName->Length / sizeof(WCHAR);
-  BOOLEAN prefixOk = FALSE;
-
-  if (PathLengthBytes >= UncName->Length) {
-    prefixOk = (_wcsnicmp(Path, UncName->Buffer, uncChars) == 0);
+  if (PathLengthBytes > MAXUSHORT || (PathLengthBytes % sizeof(WCHAR)) != 0 ||
+      (UncName->Length % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
   }
 
-  ULONG i = 1;
-  for (; i < pathChars && i < uncChars && !prefixOk; ++i) {
-    if (_wcsnicmp(&Path[i], &UncName->Buffer[i], 1) != 0) {
-      break;
-    }
-    if (i + 1 < uncChars) {
-      prefixOk = (UncName->Buffer[i + 1] == L'\\');
-    }
+  size_t pathChars = PathLengthBytes / sizeof(WCHAR);
+  size_t uncChars = UncName->Length / sizeof(WCHAR);
+  size_t effectiveUncChars =
+      DokanCoreEffectiveUncChars((const uint16_t *)UncName->Buffer, uncChars);
+  if (effectiveUncChars <= uncChars &&
+      EqualsUncPrefixCaseInsensitive(Path, pathChars, UncName->Buffer,
+                                     effectiveUncChars)) {
+    *AcceptedLengthBytes = (USHORT)(effectiveUncChars * sizeof(WCHAR));
+    return STATUS_SUCCESS;
   }
 
-  if (!prefixOk) {
-    return STATUS_BAD_NETWORK_PATH;
-  }
-
-  for (; i < pathChars && i < uncChars && prefixOk; ++i) {
-    if (_wcsnicmp(&Path[i], &UncName->Buffer[i], 1) != 0) {
-      prefixOk = FALSE;
-    }
-  }
-
-  if (!prefixOk) {
+  size_t serverChars = DokanCoreFindUncServerPrefixChars(
+      (const uint16_t *)UncName->Buffer, uncChars);
+  if (serverChars <= uncChars &&
+      EqualsUncPrefixCaseInsensitive(Path, pathChars, UncName->Buffer,
+                                     serverChars)) {
     return STATUS_BAD_NETWORK_NAME;
   }
 
-  return STATUS_SUCCESS;
+  return STATUS_BAD_NETWORK_PATH;
 }
 
 NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
@@ -182,7 +191,9 @@ NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
     return status;
   }
 
-  status = MatchUncQueryPath(path, pathLengthBytes, Dcb->UNCName);
+  USHORT acceptedLengthBytes = 0;
+  status = MatchUncQueryPath(path, pathLengthBytes, Dcb->UNCName,
+                             &acceptedLengthBytes);
   if (!NT_SUCCESS(status)) {
     return status;
   }
@@ -193,7 +204,7 @@ NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_BUFFER_TOO_SMALL;
   }
 
-  pathResp->LengthAccepted = Dcb->UNCName->Length;
+  pathResp->LengthAccepted = acceptedLengthBytes;
   return STATUS_SUCCESS;
 }
 
@@ -203,27 +214,36 @@ VOID DokanStripUncPrefix(__in PDokanDCB Dcb,
                          __inout PULONG FileNameLength) {
   if (Dcb->UNCName == NULL || Dcb->UNCName->Buffer == NULL ||
       Dcb->UNCName->Length < sizeof(WCHAR) ||
-      *FileNameLength < Dcb->UNCName->Length || *FileNameLength > MAXUSHORT) {
+      (Dcb->UNCName->Length % sizeof(WCHAR)) != 0 ||
+      *FileNameLength > MAXUSHORT || (*FileNameLength % sizeof(WCHAR)) != 0) {
     return;
   }
 
   ULONG origLength = *FileNameLength;
-  UNICODE_STRING fileNameUS =
-      DokanWrapUnicodeString(FileName, (USHORT)origLength);
-  if (!RtlPrefixUnicodeString(Dcb->UNCName, &fileNameUS,
-                              /*CaseInSensitive=*/TRUE)) {
+  size_t origChars = origLength / sizeof(WCHAR);
+  size_t uncChars = Dcb->UNCName->Length / sizeof(WCHAR);
+  size_t effectiveUncChars = DokanCoreEffectiveUncChars(
+      (const uint16_t *)Dcb->UNCName->Buffer, uncChars);
+  size_t stripChars = DokanCoreUncStripLengthChars(
+      (const uint16_t *)FileName, origChars,
+      (const uint16_t *)Dcb->UNCName->Buffer, uncChars);
+  if (effectiveUncChars == 0 || effectiveUncChars > uncChars ||
+      stripChars == 0 || stripChars > origChars ||
+      !EqualsUncPrefixCaseInsensitive(FileName, origChars, Dcb->UNCName->Buffer,
+                                      effectiveUncChars)) {
     return;
   }
 
-  ULONG newLength = origLength - Dcb->UNCName->Length;
+  ULONG stripBytes = (ULONG)(stripChars * sizeof(WCHAR));
+  ULONG newLength = origLength - stripBytes;
   if (newLength == 0) {
-    // origLength >= Dcb->UNCName->Length >= sizeof(WCHAR), so FileName holds
-    // at least origLength + sizeof(WCHAR) >= 2 * sizeof(WCHAR) bytes.
+    // origChars >= stripChars >= 1, so FileName holds at least
+    // origLength + sizeof(WCHAR) >= 2 * sizeof(WCHAR) bytes.
     FileName[0] = L'\\';
     FileName[1] = L'\0';
     *FileNameLength = sizeof(WCHAR);
   } else {
-    RtlMoveMemory(FileName, (PCHAR)FileName + Dcb->UNCName->Length, newLength);
+    RtlMoveMemory(FileName, (PCHAR)FileName + stripBytes, newLength);
     FileName[newLength / sizeof(WCHAR)] = L'\0';
     *FileNameLength = newLength;
   }
@@ -236,10 +256,20 @@ NTSTATUS DokanAppendNetworkNamePrefix(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_SUCCESS;
   }
 
-  PUNICODE_STRING devicePath = (RequestContext->Dcb->UNCName != NULL &&
-                                RequestContext->Dcb->UNCName->Length > 0)
-                                   ? RequestContext->Dcb->UNCName
-                                   : RequestContext->Dcb->DiskDeviceName;
+  UNICODE_STRING trimmedUnc;
+  PUNICODE_STRING devicePath = RequestContext->Dcb->DiskDeviceName;
+  PUNICODE_STRING uncName = RequestContext->Dcb->UNCName;
+  if (uncName != NULL && uncName->Buffer != NULL &&
+      (uncName->Length % sizeof(WCHAR)) == 0) {
+    size_t uncChars = uncName->Length / sizeof(WCHAR);
+    size_t effectiveUncChars =
+        DokanCoreEffectiveUncChars((const uint16_t *)uncName->Buffer, uncChars);
+    if (effectiveUncChars > 0 && effectiveUncChars <= uncChars) {
+      trimmedUnc = DokanWrapUnicodeString(
+          uncName->Buffer, (USHORT)(effectiveUncChars * sizeof(WCHAR)));
+      devicePath = &trimmedUnc;
+    }
+  }
   NameInfo->FileNameLength += devicePath->Length;
 
   if (!AppendVarSizeOutputString(RequestContext->Irp, *Dest, devicePath,
