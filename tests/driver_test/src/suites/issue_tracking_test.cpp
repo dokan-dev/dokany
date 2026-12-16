@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/gate.h"
+#include "harness/notify_helpers.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
 #include "fstest/core/file_ops.h"
@@ -37,7 +38,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -228,58 +228,19 @@ bool QueryEntryField(HANDLE dir_handle, nt::FileInfoClass info_class,
 
 bool BufferContainsNotify(const uint8_t *buf, DWORD bytes, DWORD action,
                           std::wstring_view leaf) {
-  constexpr size_t kHeaderBytes = offsetof(FILE_NOTIFY_INFORMATION, FileName);
-  constexpr size_t kAlign = alignof(FILE_NOTIFY_INFORMATION);
-  size_t offset = 0;
-  bool found = false;
-  while (offset <= bytes && bytes - offset >= kHeaderBytes) {
-    DWORD next_offset = 0;
-    DWORD entry_action = 0;
-    DWORD name_len = 0;
-    std::memcpy(&next_offset, buf + offset, sizeof(next_offset));
-    std::memcpy(&entry_action,
-                buf + offset + offsetof(FILE_NOTIFY_INFORMATION, Action),
-                sizeof(entry_action));
-    std::memcpy(
-        &name_len,
-        buf + offset + offsetof(FILE_NOTIFY_INFORMATION, FileNameLength),
-        sizeof(name_len));
-    const size_t remaining_name = bytes - (offset + kHeaderBytes);
-    if (name_len == 0 || (name_len % sizeof(WCHAR)) != 0 ||
-        name_len > remaining_name) {
-      ADD_FAILURE() << "Malformed FILE_NOTIFY_INFORMATION.FileNameLength="
-                    << name_len << " at offset " << offset;
-      return false;
-    }
-    std::wstring name(name_len / sizeof(WCHAR), L'\0');
-    std::memcpy(name.data(), buf + offset + kHeaderBytes, name_len);
-    if (entry_action == action && EqualsIgnoreCase(name, leaf)) {
-      found = true;
-    }
-    const size_t min_entry = kHeaderBytes + name_len;
-    if (next_offset == 0) {
-      const size_t trailing = bytes - (offset + min_entry);
-      if (trailing >= kAlign) {
-        ADD_FAILURE() << "Unparsed trailing bytes (" << trailing
-                      << ") after final FILE_NOTIFY_INFORMATION entry";
-        return false;
-      }
-      return found;
-    }
-    if ((next_offset % kAlign) != 0 || next_offset < min_entry ||
-        next_offset > bytes - offset) {
-      ADD_FAILURE() << "Malformed FILE_NOTIFY_INFORMATION.NextEntryOffset="
-                    << next_offset << " at offset " << offset;
-      return false;
-    }
-    offset += next_offset;
-  }
-  if (bytes > 0) {
-    ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
-                  << offset << " of " << bytes << " bytes";
+  std::vector<NotifyRecord> records;
+  std::string error;
+  if (!TryParseNotifyRecords(buf, bytes, &records, &error,
+                             EmptyNotifyBehavior::kAllow)) {
+    ADD_FAILURE() << error;
     return false;
   }
-  return found;
+  for (const auto &rec : records) {
+    if (rec.action == action && EqualsIgnoreCase(rec.name, leaf)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Verifies overlapped LockFileEx signals OVERLAPPED.hEvent (fast and gated) and

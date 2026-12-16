@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -1874,61 +1875,20 @@ TEST(TeardownAndMountSuite, VolumeDismountInvalidatesOpenHandles) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-struct NotifyEventRecord {
-  DWORD action = 0;
-  std::wstring name;
-};
-
 bool AppendNotifyRecords(const uint8_t *buf, DWORD bytes,
-                         std::vector<NotifyEventRecord> *out) {
-  constexpr DWORD kHeaderBytes =
-      static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
-  DWORD offset = 0;
-  while (offset + kHeaderBytes <= bytes) {
-    const auto *info =
-        reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(buf + offset);
-    const DWORD remaining_name = bytes - (offset + kHeaderBytes);
-    if (info->FileNameLength == 0u ||
-        (info->FileNameLength % sizeof(wchar_t)) != 0u ||
-        info->FileNameLength > remaining_name) {
-      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.FileNameLength "
-                    << info->FileNameLength << " invalid at offset " << offset
-                    << " (remaining=" << remaining_name << ")";
-      return false;
-    }
-    NotifyEventRecord rec;
-    rec.action = info->Action;
-    rec.name.assign(info->FileName, info->FileNameLength / sizeof(wchar_t));
-    out->push_back(std::move(rec));
-    const DWORD min_entry = kHeaderBytes + info->FileNameLength;
-    if (info->NextEntryOffset == 0u) {
-      const DWORD trailing = bytes - (offset + min_entry);
-      if (trailing >= 4u) {
-        ADD_FAILURE() << "FILE_NOTIFY_INFORMATION has " << trailing
-                      << " unparsed trailing bytes after final entry";
-        return false;
-      }
-      return true;
-    }
-    if ((info->NextEntryOffset % 4u) != 0u ||
-        info->NextEntryOffset < min_entry ||
-        info->NextEntryOffset > bytes - offset) {
-      ADD_FAILURE() << "FILE_NOTIFY_INFORMATION.NextEntryOffset "
-                    << info->NextEntryOffset << " invalid at offset " << offset
-                    << " (min=" << min_entry << ", remaining=" << bytes - offset
-                    << ")";
-      return false;
-    }
-    offset += info->NextEntryOffset;
+                         std::vector<NotifyRecord> *out) {
+  std::string error;
+  if (!TryParseNotifyRecords(buf, bytes, out, &error,
+                             EmptyNotifyBehavior::kReject)) {
+    ADD_FAILURE() << error;
+    return false;
   }
-  ADD_FAILURE() << "Truncated FILE_NOTIFY_INFORMATION header at offset "
-                << offset << " of " << bytes << " bytes";
-  return false;
+  return true;
 }
 
 void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
                           const std::function<void()> &trigger,
-                          const std::vector<NotifyEventRecord> &expected) {
+                          const std::vector<NotifyRecord> &expected) {
   AsyncRequestGuard guard{watch_h, std::make_unique<AsyncRequest>(kBlockSize)};
   ASSERT_TRUE(guard.req->valid());
 
@@ -1947,7 +1907,7 @@ void AssertNotifySequence(HANDLE watch_h, DWORD filter, DWORD timeout_ms,
   ASSERT_TRUE(arm_watch()) << fstest::core::FormatWin32Error(::GetLastError());
   trigger();
 
-  std::vector<NotifyEventRecord> observed;
+  std::vector<NotifyRecord> observed;
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
   while (observed.size() < expected.size()) {
     const ULONGLONG now = ::GetTickCount64();

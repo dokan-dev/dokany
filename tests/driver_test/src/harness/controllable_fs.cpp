@@ -160,6 +160,15 @@ void CopyWideStringTrunc(LPWSTR dst, DWORD dst_chars, std::wstring_view src) {
   dst[copy_len] = L'\0';
 }
 
+// Dokan treats STATUS_OBJECT_NAME_COLLISION as a successful open of an existing
+// object for these dispositions (matching CreateSuccesStatusCheck in
+// dokan/create.c).
+bool ReportsCollisionOnExistingOpen(ULONG create_disposition) noexcept {
+  return create_disposition == FILE_OPEN_IF ||
+         create_disposition == FILE_OVERWRITE_IF ||
+         create_disposition == FILE_SUPERSEDE;
+}
+
 }  // namespace
 
 std::shared_ptr<ControllableFs> ControllableFs::Create(
@@ -613,10 +622,9 @@ NTSTATUS ControllableFs::OpenExistingNodeLocked(
   ++node->open_handles;
   ++node->context_refs;
   info->Context = node->id;
-  const bool report_collision = (create_disposition == FILE_OPEN_IF ||
-                                 create_disposition == FILE_OVERWRITE_IF ||
-                                 create_disposition == FILE_SUPERSEDE);
-  return report_collision ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
+  return ReportsCollisionOnExistingOpen(create_disposition)
+             ? STATUS_OBJECT_NAME_COLLISION
+             : STATUS_SUCCESS;
 }
 
 NTSTATUS ControllableFs::CreateNewNodeLocked(
@@ -691,7 +699,11 @@ NTSTATUS ControllableFs::HandleCreate(
                                    create_disposition, want_dir, info);
     }
   }
-  if (fstest::nt::NtSuccess(status)) {
+  const bool create_succeeded =
+      fstest::nt::NtSuccess(status) ||
+      (status == STATUS_OBJECT_NAME_COLLISION &&
+       ReportsCollisionOnExistingOpen(create_disposition));
+  if (create_succeeded) {
     NTSTATUS ignored_status = status;
     static_cast<void>(RunHook(FsOp::kPostCreate, file_name, info,
                               &ignored_status, desired_access, create_options));
