@@ -121,9 +121,11 @@ static NTSTATUS ExtractQueryPathInput(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
-static BOOLEAN EqualsUncPrefixCaseInsensitive(
-    _In_reads_(PathChars) const WCHAR *Path, __in size_t PathChars,
-    _In_reads_(PrefixChars) const WCHAR *Prefix, __in size_t PrefixChars) {
+static BOOLEAN EqualsUncPrefixCaseInsensitive(_In_reads_(PathChars) PWCHAR Path,
+                                              __in size_t PathChars,
+                                              _In_reads_(PrefixChars)
+                                                  PWCHAR Prefix,
+                                              __in size_t PrefixChars) {
   if (PrefixChars == 0 || PrefixChars > MAXUSHORT / sizeof(WCHAR) ||
       PathChars < PrefixChars ||
       !DokanCoreHasUncBoundary((const uint16_t *)Path, PathChars,
@@ -131,13 +133,13 @@ static BOOLEAN EqualsUncPrefixCaseInsensitive(
     return FALSE;
   }
   USHORT prefixBytes = (USHORT)(PrefixChars * sizeof(WCHAR));
-  UNICODE_STRING pathUS = DokanWrapUnicodeString((PWCHAR)Path, prefixBytes);
-  UNICODE_STRING prefixUS = DokanWrapUnicodeString((PWCHAR)Prefix, prefixBytes);
+  UNICODE_STRING pathUS = DokanWrapUnicodeString(Path, prefixBytes);
+  UNICODE_STRING prefixUS = DokanWrapUnicodeString(Prefix, prefixBytes);
   return RtlEqualUnicodeString(&pathUS, &prefixUS, /*CaseInSensitive=*/TRUE);
 }
 
 static NTSTATUS MatchUncQueryPath(_In_reads_bytes_opt_(PathLengthBytes)
-                                      const WCHAR *Path,
+                                      PWCHAR Path,
                                   __in ULONG PathLengthBytes,
                                   __in const UNICODE_STRING *UncName,
                                   __out PUSHORT AcceptedLengthBytes) {
