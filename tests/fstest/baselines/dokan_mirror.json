@@ -681,7 +681,7 @@
           "gap": "GAP-21"
         },
         "RenameMoveTest.FileRenameInfoExInvalidFlagsRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) copies only the low-byte ReplaceIfExists field and drops upper FileRenameInformationEx flag bits instead of returning STATUS_NOT_SUPPORTED",
+          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) forwards all 32 FileRenameInformationEx Flags bits to DokanSetRenameInformation (dokan/setfile.c), but neither the kernel, dokan3.dll, nor MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) rejects undefined flag bits with STATUS_NOT_SUPPORTED",
           "gap": "GAP-43"
         },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {

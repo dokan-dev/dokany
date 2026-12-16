@@ -503,7 +503,7 @@ std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
 bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
                              NTSTATUS *status_out, ACCESS_MASK desired_access,
                              ULONG create_options, int64_t offset,
-                             uint32_t length) {
+                             uint32_t length, ULONG rename_flags) {
   OpHook hook;
   {
     ScopedSrwShared guard(&hook_lock_);
@@ -523,6 +523,7 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
   ctx.create_options = create_options;
   ctx.offset = offset;
   ctx.length = length;
+  ctx.rename_flags = rename_flags;
   return hook(ctx, status_out);
 }
 
@@ -1012,7 +1013,9 @@ NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kMoveFile)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kMoveFile, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kMoveFile, file_name, info, &hook_status,
+              /*desired_access=*/0, /*create_options=*/0, /*offset=*/0,
+              /*length=*/0, rename_flags)) {
     return hook_status;
   }
   if (new_file_name == nullptr) {

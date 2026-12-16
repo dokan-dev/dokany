@@ -469,6 +469,28 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "Finished");
 }
 
+static VOID PopulateRenameFlags(__in FILE_INFORMATION_CLASS InfoClass,
+                                __in const FILE_RENAME_INFORMATION *RenameInfo,
+                                __inout PDOKAN_RENAME_INFORMATION
+                                    RenameContext) {
+  if (InfoClass == FileRenameInformationEx) {
+    // FILE_RENAME_INFORMATION exposes the Flags union member only when
+    // NTDDI_VERSION >= NTDDI_WIN10_RS1; it occupies bytes [0, sizeof(ULONG))
+    // ahead of RootDirectory across all target architectures.
+    _Static_assert(
+        FIELD_OFFSET(FILE_RENAME_INFORMATION, ReplaceIfExists) == 0,
+        "FILE_RENAME_INFORMATION.ReplaceIfExists must start at offset 0");
+    _Static_assert(
+        FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory) >=
+            (LONG)sizeof(ULONG),
+        "FILE_RENAME_INFORMATION.RootDirectory must follow ULONG Flags");
+    RtlCopyMemory(&RenameContext->Flags, RenameInfo,
+                  sizeof(RenameContext->Flags));
+  } else {
+    RenameContext->ReplaceIfExists = RenameInfo->ReplaceIfExists;
+  }
+}
+
 // Need to be called with RootDirectoryFcb locked RO.
 // If EventContext is NULL, the function will do a Dry run where it will only
 // calculate the renamed FileName size and return it.
@@ -491,7 +513,9 @@ ULONG PopulateRenameEventInformations(__in PREQUEST_CONTEXT RequestContext,
   if (EventContext) {
     renameContext = (PDOKAN_RENAME_INFORMATION)(
         (PCHAR)EventContext + EventContext->Operation.SetFile.BufferOffset);
-    renameContext->ReplaceIfExists = renameInfo->ReplaceIfExists;
+    PopulateRenameFlags(
+        RequestContext->IrpSp->Parameters.SetFile.FileInformationClass,
+        renameInfo, renameContext);
   }
 
   // It is valid to provide a FileName ending with '\'. Clean them up.
