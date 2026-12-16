@@ -21,6 +21,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/controllable_fs.h"
 
+#include "fstest/core/nt_types.h"
+
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
@@ -39,9 +41,10 @@ constexpr DWORD kDefaultFsFlags =
     FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
 
 constexpr const char *kOpNames[] = {
-    "Create",   "Cleanup",      "Close",        "Read",         "Write",
-    "Flush",    "GetFileInfo",  "FindFiles",    "SetBasicInfo", "SetDisp",
-    "MoveFile", "SetEndOfFile", "SetAllocSize",
+    "Create",       "Cleanup",  "Close",       "Read",
+    "Write",        "Flush",    "GetFileInfo", "FindFiles",
+    "SetBasicInfo", "SetDisp",  "MoveFile",    "SetEndOfFile",
+    "SetAllocSize", "LockFile", "UnlockFile",  "PostCreate",
 };
 static_assert(std::size(kOpNames) == static_cast<size_t>(FsOp::kCount));
 
@@ -201,6 +204,8 @@ DOKAN_OPERATIONS ControllableFs::BuildOperations() noexcept {
   ops.MoveFile = &ThunkMoveFile;
   ops.SetEndOfFile = &ThunkSetEndOfFile;
   ops.SetAllocationSize = &ThunkSetAllocationSize;
+  ops.LockFile = &ThunkLockFile;
+  ops.UnlockFile = &ThunkUnlockFile;
   ops.GetDiskFreeSpace = &ThunkGetDiskFreeSpace;
   ops.GetVolumeInformation = &ThunkGetVolumeInfo;
   ops.Mounted = &ThunkMounted;
@@ -301,6 +306,32 @@ bool ControllableFs::SetNodeAllocationSize(std::wstring_view path,
     return false;
   }
   node_it->second.allocation_size = allocation_size;
+  return true;
+}
+
+bool ControllableFs::SetNodeReparseTag(std::wstring_view path,
+                                       ULONG reparse_tag) {
+  const std::wstring key = NormalizeKey(path);
+  ScopedSrwExclusive guard(&data_lock_);
+  const auto it = path_index_.find(key);
+  if (it == path_index_.end()) {
+    return false;
+  }
+  const auto node_it = nodes_.find(it->second);
+  if (node_it == nodes_.end()) {
+    return false;
+  }
+  node_it->second.reparse_tag = reparse_tag;
+  if (reparse_tag != 0) {
+    node_it->second.attributes =
+        (node_it->second.attributes & ~FILE_ATTRIBUTE_NORMAL) |
+        FILE_ATTRIBUTE_REPARSE_POINT;
+  } else {
+    node_it->second.attributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+    if (!node_it->second.is_directory && node_it->second.attributes == 0) {
+      node_it->second.attributes = FILE_ATTRIBUTE_NORMAL;
+    }
+  }
   return true;
 }
 
@@ -645,17 +676,27 @@ NTSTATUS ControllableFs::HandleCreate(
   const bool want_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
   const bool want_non_dir = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
 
-  ScopedSrwExclusive guard(&data_lock_);
-  const std::wstring lookup_key =
-      IsVolumeRootAliasKey(key) ? std::wstring(L"\\") : key;
-  const auto existing = path_index_.find(lookup_key);
-  if (existing != path_index_.end()) {
-    return OpenExistingNodeLocked(&nodes_.at(existing->second), file_attributes,
-                                  create_disposition, want_dir, want_non_dir,
-                                  info);
+  NTSTATUS status = STATUS_SUCCESS;
+  {
+    ScopedSrwExclusive guard(&data_lock_);
+    const std::wstring lookup_key =
+        IsVolumeRootAliasKey(key) ? std::wstring(L"\\") : key;
+    const auto existing = path_index_.find(lookup_key);
+    if (existing != path_index_.end()) {
+      status = OpenExistingNodeLocked(&nodes_.at(existing->second),
+                                      file_attributes, create_disposition,
+                                      want_dir, want_non_dir, info);
+    } else {
+      status = CreateNewNodeLocked(display, key, file_attributes,
+                                   create_disposition, want_dir, info);
+    }
   }
-  return CreateNewNodeLocked(display, key, file_attributes, create_disposition,
-                             want_dir, info);
+  if (fstest::nt::NtSuccess(status)) {
+    NTSTATUS ignored_status = status;
+    static_cast<void>(RunHook(FsOp::kPostCreate, file_name, info,
+                              &ignored_status, desired_access, create_options));
+  }
+  return status;
 }
 
 void ControllableFs::HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
@@ -841,6 +882,7 @@ NTSTATUS ControllableFs::HandleGetFileInfo(LPCWSTR file_name,
   buffer->AllocationSize.QuadPart =
       node->is_directory ? 0 : node->allocation_size;
   buffer->FileIndex = node->file_index;
+  buffer->ReparseTag = node->reparse_tag;
   return STATUS_SUCCESS;
 }
 
@@ -887,6 +929,7 @@ NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
       item.data.AllocationSize.QuadPart =
           child.is_directory ? 0 : child.allocation_size;
       item.data.FileIndex = child.file_index;
+      item.data.ReparseTag = child.reparse_tag;
       entries.push_back(std::move(item));
     }
   }
@@ -1241,6 +1284,57 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleSetAllocationSize(file_name, alloc_size, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,
+                                      LONGLONG byte_offset, LONGLONG length,
+                                      PDOKAN_FILE_INFO info) {
+  ScopedActiveCounter active(&active_ops_[static_cast<size_t>(op)]);
+  const uint32_t clamped_len =
+      (length <= 0)
+          ? 0u
+          : static_cast<uint32_t>((
+                std::min<LONGLONG>)(length,
+                                    static_cast<LONGLONG>((std::numeric_limits<
+                                                           uint32_t>::max)())));
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(op, file_name, info, &hook_status, /*desired_access=*/0,
+              /*create_options=*/0, byte_offset, clamped_len)) {
+    return hook_status;
+  }
+  return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS ControllableFs::HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
+                                        LONGLONG length,
+                                        PDOKAN_FILE_INFO info) {
+  return HandleLockOp(FsOp::kLockFile, file_name, byte_offset, length, info);
+}
+
+NTSTATUS ControllableFs::HandleUnlockFile(LPCWSTR file_name,
+                                          LONGLONG byte_offset, LONGLONG length,
+                                          PDOKAN_FILE_INFO info) {
+  return HandleLockOp(FsOp::kUnlockFile, file_name, byte_offset, length, info);
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkLockFile(LPCWSTR file_name,
+                                                      LONGLONG byte_offset,
+                                                      LONGLONG length,
+                                                      PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleLockFile(file_name, byte_offset, length, info)
+             : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnlockFile(LPCWSTR file_name,
+                                                        LONGLONG byte_offset,
+                                                        LONGLONG length,
+                                                        PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  return (self != nullptr)
+             ? self->HandleUnlockFile(file_name, byte_offset, length, info)
              : STATUS_DEVICE_REMOVED;
 }
 

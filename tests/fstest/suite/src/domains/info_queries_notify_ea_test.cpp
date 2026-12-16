@@ -2207,6 +2207,63 @@ TEST_F(InfoQueriesTest, ReadDirectoryChangesNoOpSetSizeSilent) {
                                         timeout_ms, L"noop.dat", &recs));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.2 / Win32 ReadDirectoryChangesW -- setting
+// FileBasicInformation with all-zero (no-change) fields on a file or directory
+// emits no change notifications, while a subsequent real attribute change does
+// (note: NTFS does notify when unchanged non-zero fields are written, so only
+// the all-zero no-op sentinel is asserted here) (#1175).
+TEST_F(InfoQueriesTest, ReadDirectoryChangesNoOpBasicInfoSilent) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  const std::wstring watch_dir = TestPath(L"watch_noop_basic_info");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(watch_dir.c_str(), nullptr));
+  const std::wstring target_file = core::JoinPath(watch_dir, L"noop.dat");
+  const std::wstring target_dir = core::JoinPath(watch_dir, L"noop_dir");
+  ASSERT_WIN32_OK(core::WriteFileContents(target_file, "seed"));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(target_dir.c_str(), nullptr));
+
+  constexpr DWORD kBasicFilter =
+      FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_LAST_WRITE |
+      FILE_NOTIFY_CHANGE_LAST_ACCESS | FILE_NOTIFY_CHANGE_CREATION;
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const DWORD quiet_ms = std::min<DWORD>(timeout_ms, 250u);
+  AsyncDirWatcher watcher;
+  ASSERT_WIN32_ERROR_CODE(watcher.Open(watch_dir), ERROR_SUCCESS);
+
+  auto check_noop = [&](const std::wstring &path, const wchar_t *leaf,
+                        DWORD open_flags) {
+    auto fh = core::CreateWin32File(
+        path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        core::kShareAll, OPEN_EXISTING, open_flags);
+    ASSERT_WIN32_OK(fh);
+    auto cur = core::QueryBasicInfo(fh.value->get());
+    ASSERT_NT_STATUS(cur.status, STATUS_SUCCESS);
+
+    nt::FileBasicInfo zero{};
+    ASSERT_WIN32_ERROR_CODE(watcher.Arm(kBasicFilter, /*watch_subtree=*/false),
+                            ERROR_SUCCESS);
+    ASSERT_NT_SUCCESS(core::SetBasicInfo(fh.value->get(), zero).status);
+    AssertNoNotifyEvent(&watcher, quiet_ms,
+                        "All-zero FileBasicInformation should be silent");
+
+    nt::FileBasicInfo changed{};
+    changed.file_attributes =
+        (cur.value->file_attributes & ~FILE_ATTRIBUTE_NORMAL) |
+        FILE_ATTRIBUTE_HIDDEN;
+    ASSERT_WIN32_ERROR_CODE(watcher.Arm(kBasicFilter, /*watch_subtree=*/false),
+                            ERROR_SUCCESS);
+    ASSERT_NT_SUCCESS(core::SetBasicInfo(fh.value->get(), changed).status);
+    std::vector<NotifyRecord> recs;
+    EXPECT_WIN32_OK(
+        WaitForModifiedNotify(&watcher, kBasicFilter, timeout_ms, leaf, &recs));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+      check_noop(target_file, L"noop.dat", FILE_ATTRIBUTE_NORMAL));
+  ASSERT_NO_FATAL_FAILURE(
+      check_noop(target_dir, L"noop_dir", FILE_FLAG_BACKUP_SEMANTICS));
+}
+
 // Spec: Win32 ReadDirectoryChangesW -- changing EndOfFile via
 // FileEndOfFileInformation reports FILE_ACTION_MODIFIED under
 // FILE_NOTIFY_CHANGE_LAST_WRITE.

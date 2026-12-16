@@ -317,7 +317,9 @@ passes; however, while the rejected deleting handle remains open,
 (`samples/dokan_memfs/filenodes_create.cpp:151-169, 492-493`) skips clearing
 `delete_pending` because `delete_setter_handles > 0`, so concurrent shared opens
 fail with `STATUS_DELETE_PENDING` for both data-mapped and `SEC_IMAGE`-mapped
-files. In addition, on `memfs` (`DeleteImageMappedFileFailsCannotDelete`), once
+files. In addition, on `memfs` (`DeleteImageMappedFileFailsCannotDelete` and
+the clean-path `DeleteAndRecreateAfterImageUnmapSucceeds` without any prior
+rejected disposition), once
 an unmapped `SEC_IMAGE` file is deleted via `DeleteFileW`,
 `sys/cleanup.c:174-182` removes the node while Windows Memory Manager
 (builds `>= 17763`, passing on Server 2016 build 14393) retains a cached
@@ -329,7 +331,10 @@ which cannot run while the cached `ImageSectionObject` keeps `OpenCount > 0`),
 so subsequent opens hit
 `DokanCheckShareAccess` (`sys/create.c:292-293`) and fail with
 `STATUS_DELETE_PENDING` instead of `STATUS_OBJECT_NAME_NOT_FOUND` (tracked in
-#1343). In
+#1343). On `mirror`, `DeleteAndRecreateAfterImageUnmapSucceeds` similarly
+observes `STATUS_DELETE_PENDING` on lookup and `ERROR_FILE_EXISTS` on
+`CREATE_NEW` for drive mounts on build `>= 17763`, while passing on
+`mirror_unc`. In
 `sys/create.c`, `DokanDispatchCreate` never calls
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite)` on
 write opens against an active `ImageSectionObject` (and skips
@@ -372,6 +377,8 @@ the file is re-extended via a trailing write without closing the handle.
   (`memfs`, `mirror`, `allow_xpass`)
 - `DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile`
   (`memfs`, `mirror`, `allow_xpass`)
+- `DeleteTest.DeleteAndRecreateAfterImageUnmapSucceeds`
+  (`memfs`, `mirror` without `mirror_unc`, `os_min_build: 17763`, `allow_xpass`)
 - `DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2` (`mirror`)
 - `DeleteTest.DeleteImageMappedFileFailsCannotDelete`
   (`memfs`, `os_min_build: 17763`, `allow_xpass`; `mirror`)
@@ -413,6 +420,8 @@ rules previously tracked here are now enforced in user mode by both `memfs` and
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
+  (`memfs`, `mirror`)
+- `CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare`
   (`memfs`, `mirror`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
@@ -823,6 +832,7 @@ alternate data streams (passing on `mirror_mntmgr` and
   (`memfs`, `mirror` without `mirror_unc`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesExFullInfo` (`memfs`, `mirror`)
+- `InfoQueriesTest.ReadDirectoryChangesNoOpBasicInfoSilent` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede`
   (`memfs`, `mirror`)

@@ -62,6 +62,11 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 | [GAP-34](#gap-34-canceled-oplock-break-wait-create-calls-ioremoveshareaccess-unconditionally) | Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally | Unfiled | High |
+| [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
+| [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
+| [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races-and-premature-file_action_removed) | Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
+| [GAP-38](#gap-38-concurrent-create-seteof-and-file-mapping-hang) | Concurrent Create, SetEOF, and File Mapping Hang | [#759](https://github.com/dokan-dev/dokany/issues/759) | High |
+| [GAP-39](#gap-39-unwaited-network-unmount-broadcast-races-process-exit) | Unwaited Network Unmount Broadcast Races Process Exit | [#1326](https://github.com/dokan-dev/dokany/issues/1326) | Medium |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -645,5 +650,131 @@ as a plain `XFAIL` on all other builds under `--xpass-policy=fail`.
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-35: Directory Enumeration Omits ReparseTag From EaSize and dwReserved0
+
+**Tracking Issue:** [#716](https://github.com/dokan-dev/dokany/issues/716)
+
+`DokanWriteDirectoryEntry` (`dokan/directory.c:134-155`) leaves `EaSize`
+zero-initialized for `FileFullDirectoryInformation`,
+`FileBothDirectoryInformation`, `FileIdFullDirectoryInformation`, and
+`FileIdBothDirectoryInformation` even when `DOKAN_FIND_DATA::ReparseTag` is
+populated alongside `FILE_ATTRIBUTE_REPARSE_POINT` (unlike
+`FileIdExtdDirectoryInformation`, which writes `ReparsePointTag` at line 159).
+Because Win32 `FindFirstFileW` copies `EaSize` into `WIN32_FIND_DATA::dwReserved0`
+for reparse points, `dwReserved0` is also reported as `0`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IssueTrackingSuite.DirectoryEnumerationReportsSyntheticReparseTag` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-36: Network Mount Causes fltmc instances to Fail With 0x80070057
+
+**Tracking Issue:** [#1305](https://github.com/dokan-dev/dokany/issues/1305)
+
+While a volume mounted with `DOKAN_OPTION_NETWORK` is active, running
+`fltmc.exe instances` reports `0x80070057` (`The parameter is incorrect`) and
+recovers after the volume unmounts.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IssueTrackingSuite.NetworkMountKeepsFltmcInstancesHealthy` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-37: Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED
+
+**Tracking Issue:** [#1451](https://github.com/dokan-dev/dokany/issues/1451)
+
+Three related `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here:
+
+- `DokanCheckShareAccess` (`sys/create.c:292-293`) checks
+  `DokanFCBIsPendingDeletion` at dispatch time, while `fcb->UncleanCount` is
+  only incremented in `DokanCompleteCreate` (`sys/create.c:1357`) without
+  re-checking delete-pending. Closing a `FILE_DELETE_ON_CLOSE` handle while a
+  racing `IRP_MJ_CREATE` has already opened the node in user mode lets
+  `DokanDispatchCleanup` (`sys/cleanup.c:155-182`) see
+  `PendingCleanupCount == UncleanCount`, delete the file underneath the
+  succeeding handle, and deliver `Cleanup(DeletePending=TRUE)` a second time
+  when the racing handle closes.
+- `DokanCompleteSetInformation` (`sys/fileinfo.c:939-949`) only sets
+  `DOKAN_FCB_STATE_DELETE_PENDING` after user mode replies. Closing an
+  overlapped handle while `FileDispositionInformation` (`DeleteFile=TRUE`) is
+  parked in user mode lets `DokanDispatchCleanup` (`sys/cleanup.c:172-182`)
+  observe `deletePending == FALSE` and leave the file present.
+- `DokanDispatchCleanup` (`sys/cleanup.c:177-182`) invokes
+  `DokanNotifyReportChange` with `FILE_ACTION_REMOVED` before dispatching
+  `Cleanup(DeletePending=TRUE)` to user mode and waiting for it to return, so a
+  directory watcher observes removal while the user-mode `Cleanup` callback is
+  still in flight.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `IssueTrackingSuite.CloseWhileOverlappedSetDispositionPendingStillDeletes` (`dokan_driver`) (`allow_xpass`)
+- `IssueTrackingSuite.DeleteOnCloseCleanupDoesNotDeleteUnderInFlightCreate` (`dokan_driver`) (`allow_xpass`)
+- `IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns` (`dokan_driver`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-38: Concurrent Create, SetEOF, and File Mapping Hang
+
+**Tracking Issue:** [#759](https://github.com/dokan-dev/dokany/issues/759)
+
+Running concurrent `CreateFileW`, `SetEndOfFile`, `CreateFileMappingW`, and
+`MapViewOfFile` loops against the same file hangs past 60 s on Windows 11 26200
+under both `single_thread = true` and `single_thread = false`. Both variants are
+marked `skip_crash: true` in baseline runs so CI guests do not hang; run either
+directly with `--gtest_filter` (without `--baseline`) to reproduce.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `PagingAndFcbLockSuite.ParallelCreateSetEofAndFileMappingNoTimeoutMultiThread` (`dokan_driver`) (`skip_crash`)
+- `PagingAndFcbLockSuite.ParallelCreateSetEofAndFileMappingNoTimeoutSingleThread` (`dokan_driver`) (`skip_crash`)
+
+<!-- markdownlint-enable MD013 -->
+
+---
+
+### GAP-39: Unwaited Network Unmount Broadcast Races Process Exit
+
+**Tracking Issue:** [#1326](https://github.com/dokan-dev/dokany/issues/1326)
+
+`DokanBroadcastLink` (`dokan/mount.c:684-718`) submits `DokanBroadcastCallback`
+(the caller of `BroadcastSystemMessage` for `DBT_DEVICEREMOVECOMPLETE`) to the
+default process threadpool via `TrySubmitThreadpoolCallback(..., NULL)`, while
+`OnDeviceIoCtlFailed` (`dokan/dokan.c:433-438`) signals `DeviceClosedWaitHandle`
+as soon as `DokanNotifyUnmounted` returns. The module pin only guards against
+DLL unload, not `ExitProcess`, so a process exiting immediately after
+`DokanRemoveMountPoint` can terminate the worker before Explorer receives
+`DBT_DEVICEREMOVECOMPLETE` (`DBTF_NET`). Marked `allow_xpass: true` because the
+worker frequently wins the race on idle hosts; deterministic DOS-device and
+logical-drive-bit cleanup remains unbaselined in
+`NotificationSuite.NetworkDriveChildExitAfterUnmountCleansDrive`.
+
+<!-- markdownlint-disable MD013 -->
+
+**Covered Tests:**
+
+- `NotificationSuite.NetworkDriveChildExitAfterUnmountBroadcastsRemove` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->

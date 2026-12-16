@@ -50,6 +50,11 @@ enum class FsOp : size_t {
   kMoveFile,
   kSetEndOfFile,
   kSetAllocationSize,
+  kLockFile,
+  kUnlockFile,
+  // Runs after HandleCreate succeeds and releases data_lock_, before returning
+  // to the driver; return value and status are ignored to preserve refcounts.
+  kPostCreate,
   kCount,
 };
 
@@ -103,6 +108,10 @@ class ControllableFs {
   // false if the path does not exist or refers to a directory.
   [[nodiscard]] bool SetNodeAllocationSize(std::wstring_view path,
                                            LONGLONG allocation_size);
+  // Overrides the ReparseTag reported by GetFileInformation / FindFiles and
+  // sets or clears FILE_ATTRIBUTE_REPARSE_POINT on an existing node.
+  [[nodiscard]] bool SetNodeReparseTag(std::wstring_view path,
+                                       ULONG reparse_tag);
   bool ReadNodeBytes(std::wstring_view path, std::vector<uint8_t> *out) const;
 
   // Registers a hook and tracks gates so teardown unconditionally unblocks all
@@ -133,6 +142,7 @@ class ControllableFs {
     bool is_directory = false;
     bool unlinked = false;
     ULONG attributes = FILE_ATTRIBUTE_NORMAL;
+    ULONG reparse_tag = 0;
     LARGE_INTEGER creation_time{};
     LARGE_INTEGER last_access_time{};
     LARGE_INTEGER last_write_time{};
@@ -198,6 +208,12 @@ class ControllableFs {
                               PDOKAN_FILE_INFO info);
   NTSTATUS HandleSetAllocationSize(LPCWSTR file_name, LONGLONG alloc_size,
                                    PDOKAN_FILE_INFO info);
+  NTSTATUS HandleLockOp(FsOp op, LPCWSTR file_name, LONGLONG byte_offset,
+                        LONGLONG length, PDOKAN_FILE_INFO info);
+  NTSTATUS HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
+                          LONGLONG length, PDOKAN_FILE_INFO info);
+  NTSTATUS HandleUnlockFile(LPCWSTR file_name, LONGLONG byte_offset,
+                            LONGLONG length, PDOKAN_FILE_INFO info);
   NTSTATUS HandleGetDiskFreeSpace(PULONGLONG free_bytes, PULONGLONG total_bytes,
                                   PULONGLONG total_free_bytes,
                                   PDOKAN_FILE_INFO info);
@@ -249,6 +265,14 @@ class ControllableFs {
   static NTSTATUS DOKAN_CALLBACK ThunkSetAllocationSize(LPCWSTR file_name,
                                                         LONGLONG alloc_size,
                                                         PDOKAN_FILE_INFO info);
+  static NTSTATUS DOKAN_CALLBACK ThunkLockFile(LPCWSTR file_name,
+                                               LONGLONG byte_offset,
+                                               LONGLONG length,
+                                               PDOKAN_FILE_INFO info);
+  static NTSTATUS DOKAN_CALLBACK ThunkUnlockFile(LPCWSTR file_name,
+                                                 LONGLONG byte_offset,
+                                                 LONGLONG length,
+                                                 PDOKAN_FILE_INFO info);
   static NTSTATUS DOKAN_CALLBACK
   ThunkGetDiskFreeSpace(PULONGLONG free_bytes, PULONGLONG total_bytes,
                         PULONGLONG total_free_bytes, PDOKAN_FILE_INFO info);

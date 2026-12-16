@@ -774,6 +774,46 @@ TEST_F(CreateOpenTest,
   EXPECT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
 }
 
+// Spec: [MS-FSA] 2.1.5.1.2.1 / Win32 CreateFileMappingW -- MAXIMUM_ALLOWED on a
+// FILE_ATTRIBUTE_READONLY file strips write data access so PAGE_READWRITE
+// mapping fails with ERROR_ACCESS_DENIED while a peer FILE_READ_DATA open
+// omitting FILE_SHARE_WRITE succeeds (#1424).
+TEST_F(CreateOpenTest,
+       MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare) {
+  const std::wstring path = TestPath(L"max_allowed_ro_map.dat");
+  const std::wstring nt_path = TestNtPath(L"max_allowed_ro_map.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "readonly-payload"));
+  ASSERT_WIN32_TRUE(
+      ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  {
+    auto h_ro = core::NtCreateFilePath(nt_path, MAXIMUM_ALLOWED | SYNCHRONIZE,
+                                       FILE_ATTRIBUTE_NORMAL, core::kShareAll,
+                                       nt::kFileOpen, kSyncFile);
+    ASSERT_NT_STATUS(h_ro.status, STATUS_SUCCESS);
+
+    core::UniqueHandle rw_map(::CreateFileMappingW(
+        h_ro.value->get(), nullptr, PAGE_READWRITE, 0, 0, nullptr));
+    EXPECT_FALSE(rw_map.valid());
+    if (!rw_map.valid()) {
+      EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    }
+
+    core::UniqueHandle ro_map(::CreateFileMappingW(
+        h_ro.value->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    EXPECT_TRUE(ro_map.valid());
+
+    auto peer = core::CreateWin32File(path, FILE_READ_DATA,
+                                      FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    EXPECT_WIN32_OK(peer);
+  }
+
+  EXPECT_WIN32_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL));
+}
+
 // Spec: Win32 CreateFileW / [MS-FSA] 2.1.5.1.2.1 -- SeBackupPrivilege combined
 // with FILE_FLAG_BACKUP_SEMANTICS bypasses a read-deny DACL on an open.
 TEST_F(CreateOpenTest, BackupPrivilegeBypassesDenyDacl) {

@@ -18,6 +18,10 @@
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
           "gap": "GAP-06"
         },
+        "CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare": {
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never narrows AccessState->PreviouslyGrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
+          "gap": "GAP-06"
+        },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
           "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize (#898)",
           "gap": "GAP-09"
@@ -131,6 +135,12 @@
         "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
           "gap": "GAP-09"
+        },
+        "DeleteTest.DeleteAndRecreateAfterImageUnmapSucceeds": {
+          "reason": "dokan3.sys/mirror leaves an unmapped SEC_IMAGE file in STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED on lookup, ERROR_FILE_EXISTS on CREATE_NEW) after DeleteFileW on build >= 17763 when Memory Manager retains a cached image section; passes on mirror_unc (#1343)",
+          "gap": "GAP-05",
+          "os_min_build": 17763,
+          "allow_xpass": true
         },
         "DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2": {
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition",
@@ -378,6 +388,10 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesExFullInfo": {
           "reason": "dokan3.sys DokanDispatchDirectoryControl (sys/directory.c) does not handle IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, failing ReadDirectoryChangesExW(ReadDirectoryNotifyFullInformation) with ERROR_INVALID_PARAMETER",
+          "gap": "GAP-13"
+        },
+        "InfoQueriesTest.ReadDirectoryChangesNoOpBasicInfoSilent": {
+          "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally fires ATTRIBUTES|LAST_WRITE|LAST_ACCESS|CREATION notifications even for all-zero FileBasicInformation no-op sets (#1175)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent": {
@@ -1063,7 +1077,10 @@
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
           "gap": "GAP-03"
         }
-      }
+      },
+      "remove_xfails": [
+        "DeleteTest.DeleteAndRecreateAfterImageUnmapSucceeds"
+      ]
     }
   }
 }
