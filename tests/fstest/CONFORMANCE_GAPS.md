@@ -875,7 +875,7 @@ a trailing backslash fails (`STATUS_OBJECT_NAME_INVALID` /
 trailing `\` from `fileObject->FileName` before forwarding to userland or
 checking whether the target is a directory, allowing regular files to be opened
 or created with a trailing backslash on both `memfs` and `mirror`. Similarly,
-`PopulateRenameEventInformations` (`sys/fileinfo.c:503-507`) strips trailing
+`PopulateRenameEventInformations` (`sys/fileinfo.c:522-526`) strips trailing
 `\` characters unconditionally from `FileRenameInformation.FileName`, accepting
 simple same-directory (`RootDirectory == NULL`) regular-file renames ending in
 `\` instead of returning `STATUS_OBJECT_NAME_INVALID` (verified against NTFS on
@@ -931,10 +931,11 @@ and DLL also ignore `POSIX_SEMANTICS`). Both
 `DispositionInfoExIgnoreReadOnly` on both `memfs` and `mirror`), but on Windows
 11 24H2+ (build `>= 26100`), `DeleteFileW` uses POSIX unlink on data-mapped
 files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
-Likewise, although `DokanSetRenameInformation` (`dokan/setfile.c`) forwards
-`RenameFlags` to `DOKAN_OPERATIONS::MoveFile`, `PopulateRenameEventInformations`
-(`sys/fileinfo.c`) copies only the 1-byte low-byte flags without POSIX/extended
-kernel rename handling, and `MirrorMoveFile`
+Likewise, although `PopulateRenameEventInformations` (`sys/fileinfo.c`) copies
+the full 32-bit `Flags` for `FileRenameInformationEx` and
+`DokanSetRenameInformation` (`dokan/setfile.c`) forwards `RenameFlags` to
+`DOKAN_OPERATIONS::MoveFile`, `dokan3.sys` still lacks POSIX/extended kernel
+rename handling, and `MirrorMoveFile`
 (`samples/dokan_mirror/mirror_operations.c`) uses legacy `FileRenameInformation`
 (class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only without forwarding
 `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` via `FileRenameInformationEx`. On
@@ -1414,7 +1415,7 @@ includes `relatedFileName->Length` (`sizeof(WCHAR)`) even though
 `Vcb->FcbTable` instead of `L"\\:stream"`. As a result, handle-relative and
 absolute opens of the same mount-root stream map to distinct FCBs (breaking
 cross-path kernel identity, byte-range locks, and `DeletePending` sharing), and
-`PopulateRenameEventInformations` (`sys/fileinfo.c:512-518`) mistakes `L':'` at
+`PopulateRenameEventInformations` (`sys/fileinfo.c:536-542`) mistakes `L':'` at
 index `0` for "not found", appending the target stream name after the embedded
 NUL instead of replacing the stream suffix (tracked in #1472).
 
@@ -1448,7 +1449,7 @@ forms therefore creates separate FCBs with independent `FileLock` and
 `DeletePending` state, concatenates handle-relative `":rel_ads"` onto
 `"base::$DATA"` as `"base::$DATA:rel_ads"` (failing with
 `STATUS_OBJECT_NAME_INVALID`), and causes `PopulateRenameEventInformations`
-(`sys/fileinfo.c:512-530`)—which scans backward for the final `L':'`—to replace
+(`sys/fileinfo.c:536-549`)—which scans backward for the final `L':'`—to replace
 `:$DATA` instead of the source stream name.
 
 **Covered Tests:**
@@ -1475,7 +1476,7 @@ path (`\??\...\file:dst`) or a directory-relative path (`file:dst` with
 `STATUS_OBJECT_NAME_INVALID` on a default-stream handle.
 
 **Observed Dokan Behavior:**
-`PopulateRenameEventInformations` (`sys/fileinfo.c:509-559`) expands bare
+`PopulateRenameEventInformations` (`sys/fileinfo.c:528-578`) expands bare
 `":dst"` to `"\dir\file:dst"` and passes fully qualified
 (`targetFileObject->FileName`) and `RootDirectory`-relative (`file:dst`) targets
 through in the same serialized full-path format without rejecting colon-bearing
@@ -1700,10 +1701,15 @@ Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex],
 `DokanFCBIsPendingDeletion(fcb)`; when an undefined bit does reach user mode,
 `DokanSetDispositionInformation` (`dokan/setfile.c:29-32, 116-124`) returns
 `STATUS_INVALID_PARAMETER` instead of `STATUS_NOT_SUPPORTED`. For renames,
-`PopulateRenameEventInformations` (`sys/fileinfo.c:499`) copies only the
-1-byte `ReplaceIfExists` field, discarding upper `Flags` bits so reserved
-`FileRenameInformationEx` flags succeed on local mounts (on `mirror_unc`,
-absolute-path `FileRenameInformationEx` fails earlier under `GAP-03`).
+`PopulateRenameEventInformations` (`sys/fileinfo.c`) copies the full 32-bit
+`Flags` for `FileRenameInformationEx` and `DokanSetRenameInformation`
+(`dokan/setfile.c`) forwards them to `DOKAN_OPERATIONS::MoveFile`, but neither
+`dokan3.sys`, `dokan3.dll`, `MirrorMoveFile`
+(`samples/dokan_mirror/mirror_operations.c`), nor `fs_filenodes::move`
+(`samples/dokan_memfs/filenodes_move.cpp`) rejects undefined flag bits, so
+reserved `FileRenameInformationEx` flags succeed on local mounts (on
+`mirror_unc`, absolute-path `FileRenameInformationEx` fails earlier under
+`GAP-03`).
 
 **Covered Tests:**
 
