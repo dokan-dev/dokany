@@ -47,6 +47,30 @@ bool DokanCoreIsMountPointDriveLetter(const uint16_t *mount_point,
 int32_t DokanCoreSearchUtf16Char(const uint16_t *str, size_t byte_len,
                                  uint16_t target);
 
+// Returns `unc_chars` with all trailing `\` separators stripped, or 0 if `unc`
+// is NULL, empty, or consists solely of `\` separators.
+size_t DokanCoreEffectiveUncChars(const uint16_t *unc, size_t unc_chars);
+
+// Returns true if non-empty `prefix` (`prefix_chars` UTF-16 code units) ends on
+// a path component boundary within `path` (`path_chars` UTF-16 code units):
+// either the lengths are equal, `prefix` already ends with `\`, or the next
+// code unit in `path` is `\`. Does not compare the prefix contents itself.
+bool DokanCoreHasUncBoundary(const uint16_t *path, size_t path_chars,
+                             const uint16_t *prefix, size_t prefix_chars);
+
+// Given a UNC prefix `\server\share...` (`unc_chars` UTF-16 code units),
+// returns the code-unit length of the leading `\server` segment (excluding the
+// separator before `share`), or 0 if `unc` is NULL, does not start with `\`,
+// has an empty server component, or has no second `\`.
+size_t DokanCoreFindUncServerPrefixChars(const uint16_t *unc, size_t unc_chars);
+
+// Returns the number of leading UTF-16 code units to strip from `path` after
+// trimming trailing `\` separators from `unc` and confirming a path component
+// boundary (caller must still compare the trimmed prefix contents). Returns 0
+// when `unc` is empty/all-backslashes or does not end on a boundary of `path`.
+size_t DokanCoreUncStripLengthChars(const uint16_t *path, size_t path_chars,
+                                    const uint16_t *unc, size_t unc_chars);
+
 #ifdef __cplusplus
 }
 #endif

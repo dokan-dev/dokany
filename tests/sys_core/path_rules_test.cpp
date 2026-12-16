@@ -150,4 +150,94 @@ TEST(PathRulesTest, SearchUtf16CharFindsFirstOrMinusOne) {
   EXPECT_EQ(DokanCoreSearchUtf16Char(embedded_nul.data(), emb_bytes, u'z'), 3);
 }
 
+TEST(PathRulesTest, HasUncBoundaryAndServerPrefix) {
+  auto has_boundary = [](std::u16string_view p, std::u16string_view pref) {
+    const auto pv = ToUtf16(p);
+    const auto fv = ToUtf16(pref);
+    return DokanCoreHasUncBoundary(pv.empty() ? nullptr : pv.data(), pv.size(),
+                                   fv.empty() ? nullptr : fv.data(), fv.size());
+  };
+
+  EXPECT_FALSE(DokanCoreHasUncBoundary(nullptr, 0u, nullptr, 0u));
+  EXPECT_FALSE(has_boundary(u"\\server\\docs", u""));
+  EXPECT_FALSE(has_boundary(u"", u"\\server\\docs"));
+  EXPECT_FALSE(has_boundary(u"\\server\\do", u"\\server\\docs"));
+
+  // Exact match and backslash-delimited suffix satisfy the boundary.
+  EXPECT_TRUE(has_boundary(u"\\server\\docs", u"\\server\\docs"));
+  EXPECT_TRUE(has_boundary(u"\\server\\docs\\", u"\\server\\docs"));
+  EXPECT_TRUE(has_boundary(u"\\server\\docs\\file.txt", u"\\server\\docs"));
+  EXPECT_TRUE(has_boundary(u"\\server\\docs\\file.txt", u"\\server\\docs\\"));
+  EXPECT_TRUE(has_boundary(u"\\foo", u"\\"));
+
+  // Non-boundary continuations (sibling share, sibling server, colon stream).
+  EXPECT_FALSE(has_boundary(u"\\server\\docs-2", u"\\server\\docs"));
+  EXPECT_FALSE(has_boundary(u"\\server\\docs-2\\file.txt", u"\\server\\docs"));
+  EXPECT_FALSE(has_boundary(u"\\server-2\\docs", u"\\server"));
+  EXPECT_FALSE(has_boundary(u"\\server\\docs:stream", u"\\server\\docs"));
+  EXPECT_TRUE(has_boundary(u"\\server\\docs-2", u"\\server"));
+  EXPECT_TRUE(has_boundary(u"\\server\\do", u"\\server"));
+  EXPECT_TRUE(has_boundary(u"\\server", u"\\server"));
+
+  auto server_len = [](std::u16string_view unc) {
+    const auto uv = ToUtf16(unc);
+    return DokanCoreFindUncServerPrefixChars(uv.empty() ? nullptr : uv.data(),
+                                             uv.size());
+  };
+
+  EXPECT_EQ(DokanCoreFindUncServerPrefixChars(nullptr, 4u), 0u);
+  EXPECT_EQ(server_len(u""), 0u);
+  EXPECT_EQ(server_len(u"\\"), 0u);
+  EXPECT_EQ(server_len(u"\\\\"), 0u);
+  EXPECT_EQ(server_len(u"\\\\server\\docs"), 0u);
+  EXPECT_EQ(server_len(u"server\\docs"), 0u);
+  EXPECT_EQ(server_len(u"\\server"), 0u);
+  EXPECT_EQ(server_len(u"\\server\\"), 7u);
+  EXPECT_EQ(server_len(u"\\server\\docs"), 7u);
+  EXPECT_EQ(server_len(u"\\server\\docs\\"), 7u);
+}
+
+TEST(PathRulesTest, UncStripLengthPreservesLeadingBackslash) {
+  auto effective_len = [](std::u16string_view unc) {
+    const auto uv = ToUtf16(unc);
+    return DokanCoreEffectiveUncChars(uv.empty() ? nullptr : uv.data(),
+                                      uv.size());
+  };
+  EXPECT_EQ(DokanCoreEffectiveUncChars(nullptr, 4u), 0u);
+  EXPECT_EQ(effective_len(u""), 0u);
+  EXPECT_EQ(effective_len(u"\\"), 0u);
+  EXPECT_EQ(effective_len(u"\\\\"), 0u);
+  EXPECT_EQ(effective_len(u"\\\\\\"), 0u);
+  EXPECT_EQ(effective_len(u"\\server\\docs"), 12u);
+  EXPECT_EQ(effective_len(u"\\server\\docs\\"), 12u);
+  EXPECT_EQ(effective_len(u"\\server\\docs\\\\"), 12u);
+
+  auto strip_len = [](std::u16string_view p, std::u16string_view unc) {
+    const auto pv = ToUtf16(p);
+    const auto uv = ToUtf16(unc);
+    return DokanCoreUncStripLengthChars(
+        pv.empty() ? nullptr : pv.data(), pv.size(),
+        uv.empty() ? nullptr : uv.data(), uv.size());
+  };
+
+  EXPECT_EQ(strip_len(u"\\server\\docs-2\\a.txt", u"\\server\\docs"), 0u);
+  EXPECT_EQ(strip_len(u"\\server\\docs-2\\a.txt", u"\\server\\docs\\"), 0u);
+  EXPECT_EQ(strip_len(u"\\server\\do", u"\\server\\docs"), 0u);
+  EXPECT_EQ(strip_len(u"\\server\\docs", u"\\server\\docs"), 12u);
+  EXPECT_EQ(strip_len(u"\\server\\docs\\a.txt", u"\\server\\docs"), 12u);
+
+  // Trailing-backslash UNC trims to the share boundary so share-root opens
+  // match cleanly and child paths preserve their leading backslash.
+  EXPECT_EQ(strip_len(u"\\server\\docs", u"\\server\\docs\\"), 12u);
+  EXPECT_EQ(strip_len(u"\\server\\docs\\", u"\\server\\docs\\"), 12u);
+  EXPECT_EQ(strip_len(u"\\server\\docs\\a.txt", u"\\server\\docs\\"), 12u);
+  EXPECT_EQ(strip_len(u"\\server\\docs\\a.txt", u"\\server\\docs\\\\"), 12u);
+
+  // All-backslash UNC prefixes never match or strip any path.
+  EXPECT_EQ(strip_len(u"\\a.txt", u"\\"), 0u);
+  EXPECT_EQ(strip_len(u"\\", u"\\"), 0u);
+  EXPECT_EQ(strip_len(u"\\victim\\share\\a.txt", u"\\\\"), 0u);
+  EXPECT_EQ(strip_len(u"\\victim\\share\\a.txt", u"\\\\\\"), 0u);
+}
+
 }  // namespace
