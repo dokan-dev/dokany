@@ -1065,6 +1065,30 @@ static BOOLEAN IsDcbMountPointDetermined(__in PDokanDCB Dcb) {
   return determined;
 }
 
+static VOID EnsureDriveLetterMountPoint(__in PDokanDCB Dcb,
+                                        __inout PEVENT_DRIVER_INFO DriverInfo,
+                                        __in PDOKAN_LOGGER Logger) {
+  if (IsDcbMountPointDetermined(Dcb)) {
+    return;
+  }
+  // Getting into this block is considered very rare, and we are not even sure
+  // how to achieve it naturally. It can be triggered artificially by adding an
+  // applicable deleted volume record under HKLM\System\MountedDevices.
+  DokanLogInfo(Logger, L"Warning: mount point creation is being forced.");
+  DriverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
+  DokanCreateMountPoint(Dcb);
+  if (!IsDcbMountPointDetermined(Dcb)) {
+    // This is not believed to be possible. We have historical evidence that
+    // DokanCreateMountPoint always works, but we don't have proof that it
+    // always updates MountPointDetermined synchronously, so we still report
+    // success in this case.
+    DokanLogError(Logger, 0,
+                  L"Mount point was still not assigned after forcing.");
+    DriverInfo->Status = DOKAN_START_FAILED;
+    DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+  }
+}
+
 static VOID SetupDirectoryReparseMountPoint(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
     __inout PEVENT_DRIVER_INFO DriverInfo, __in PDOKAN_LOGGER Logger) {
@@ -1740,26 +1764,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
       // mountEntry->Resource exclusively.
       if (isMountPointDriveLetter) {
-        if (!IsDcbMountPointDetermined(dcb)) {
-          // Getting into this block is considered very rare, and we are not
-          // even sure how to achieve it naturally. It can be triggered
-          // artificially by adding an applicable deleted volume record under
-          // HKLM\System\MountedDevices.
-          DokanLogInfo(&logger,
-                       L"Warning: mount point creation is being forced.");
-          driverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
-          DokanCreateMountPoint(dcb);
-          if (!IsDcbMountPointDetermined(dcb)) {
-            // This is not believed to be possible. We have historical evidence
-            // that DokanCreateMountPoint always works, but we don't have proof
-            // that it always updates MountPointDetermined synchronously, so we
-            // still report success in this case.
-            DokanLogError(&logger, 0,
-                          L"Mount point was still not assigned after forcing.");
-            driverInfo->Status = DOKAN_START_FAILED;
-            driverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
-          }
-        }
+        EnsureDriveLetterMountPoint(dcb, driverInfo, &logger);
       } else {
         SetupDirectoryReparseMountPoint(RequestContext, dcb, driverInfo,
                                         &logger);
