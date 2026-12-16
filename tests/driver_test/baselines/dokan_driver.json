@@ -78,6 +78,28 @@
           "reason": "FileFsVolumeInformation overflow reports truncated VolumeLabelLength (and STATUS_SUCCESS when Dcb->VolumeLabel is NULL), while FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs (#1495).",
           "gap": "GAP-18"
         },
+        "IssueTrackingSuite.CloseWhileOverlappedSetDispositionPendingStillDeletes": {
+          "reason": "DokanCompleteSetInformation (sys/fileinfo.c:939-949) only sets DOKAN_FCB_STATE_DELETE_PENDING after user mode replies, so closing an overlapped handle while SetFileDisposition(TRUE) is parked runs DokanDispatchCleanup (sys/cleanup.c:172-182) with deletePending=FALSE and leaves the file present (#1451).",
+          "gap": "GAP-37",
+          "allow_xpass": true
+        },
+        "IssueTrackingSuite.DeleteOnCloseCleanupDoesNotDeleteUnderInFlightCreate": {
+          "reason": "DokanCheckShareAccess (sys/create.c:292-293) checks DokanFCBIsPendingDeletion before dispatch while fcb->UncleanCount only increments in DokanCompleteCreate (sys/create.c:1357) without re-checking delete-pending, so closing a FILE_DELETE_ON_CLOSE handle while a racing open is parked in user mode deletes the file underneath the succeeding handle and triggers Cleanup(DeletePending=TRUE) twice (#1451).",
+          "gap": "GAP-37",
+          "allow_xpass": true
+        },
+        "IssueTrackingSuite.DirectoryEnumerationReportsSyntheticReparseTag": {
+          "reason": "DokanWriteDirectoryEntry (dokan/directory.c:134-155) leaves EaSize zero-initialized for FileFull/FileBoth/FileIdFull/FileIdBoth directory info classes (and WIN32_FIND_DATA::dwReserved0 reads EaSize for reparse points) even when DOKAN_FIND_DATA::ReparseTag is set (#716).",
+          "gap": "GAP-35"
+        },
+        "IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns": {
+          "reason": "DokanDispatchCleanup (sys/cleanup.c:177-182) emits FILE_ACTION_REMOVED before dispatching Cleanup(DeletePending=TRUE) to user mode and waiting for it to return (#1451).",
+          "gap": "GAP-37"
+        },
+        "IssueTrackingSuite.NetworkMountKeepsFltmcInstancesHealthy": {
+          "reason": "While a DOKAN_OPTION_NETWORK volume is mounted, fltmc instances fails with 0x80070057 (The parameter is incorrect) (#1305).",
+          "gap": "GAP-36"
+        },
         "NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames": {
           "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report (#1544).",
           "gap": "GAP-33",
@@ -86,6 +108,11 @@
         "NotificationSuite.AncestorDirectoryRenameWithOpenDescendantRejected": {
           "reason": "DokanDispatchSetInformation does not reject renaming a directory while descendant watcher or file handles remain open with STATUS_ACCESS_DENIED ([MS-FSA] 2.1.5.15.12), leaving open descendant FCB names stale.",
           "gap": "GAP-17"
+        },
+        "NotificationSuite.NetworkDriveChildExitAfterUnmountBroadcastsRemove": {
+          "reason": "DokanBroadcastLink (dokan/mount.c:684-718) submits DokanBroadcastCallback via detached TrySubmitThreadpoolCallback(..., NULL) without waiting before OnDeviceIoCtlFailed signals DeviceClosedWaitHandle (dokan/dokan.c:433-438), so ExitProcess can terminate the broadcast worker before DBT_DEVICEREMOVECOMPLETE (DBTF_NET) is sent under load (#1326).",
+          "gap": "GAP-39",
+          "allow_xpass": true
         },
         "NotificationSuite.NotifyPathAlternateDataStreamRename": {
           "reason": "DokanNotifyReportChange0 maps alternate-stream FILE_NOTIFY_CHANGE_FILE_NAME events to FILE_NOTIFY_CHANGE_STREAM_NAME, leaves FILE_ACTION_RENAMED_OLD_NAME/NEW_NAME unconverted, and clears non-stream filter bits instead of emitting NTFS host LAST_WRITE and stream STREAM_WRITE events.",
@@ -103,6 +130,16 @@
         "PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite": {
           "reason": "DokanDispatchWrite does not call FsRtlCheckLockForWriteAccess, so non-paging writes overlapping another handle's exclusive or shared byte-range lock succeed instead of failing with ERROR_LOCK_VIOLATION (#894).",
           "gap": "GAP-31"
+        },
+        "PagingAndFcbLockSuite.ParallelCreateSetEofAndFileMappingNoTimeoutMultiThread": {
+          "reason": "Concurrent CreateFileW + SetEndOfFile + CreateFileMappingW + MapViewOfFile loops across the multi-thread pull pool hang past 60 s on Windows 11 26200; skipped in baseline runs to avoid hanging CI guests (#759).",
+          "gap": "GAP-38",
+          "skip_crash": true
+        },
+        "PagingAndFcbLockSuite.ParallelCreateSetEofAndFileMappingNoTimeoutSingleThread": {
+          "reason": "Concurrent CreateFileW + SetEndOfFile + CreateFileMappingW + MapViewOfFile loops under single_thread=true hang past 60 s on Windows 11 26200; skipped in baseline runs to avoid hanging CI guests (#759).",
+          "gap": "GAP-38",
+          "skip_crash": true
         },
         "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery": {
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize for FileAllInformation and FileNetworkOpenInformation, skipping oplock breaks for byte-range locks (#1411).",

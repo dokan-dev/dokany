@@ -4480,5 +4480,215 @@ TEST(NotificationSuite, NotifyPathRacesDokanCloseHandle) {
   EXPECT_TRUE(absent) << "Mount remained active after notify-close-race exit";
 }
 
+constexpr wchar_t kNetMountExitHelperMode[] = L"net-mount-exit";
+
+int RunNetMountExitHelper(const std::vector<std::wstring> &args) {
+  std::wstring dll_path;
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::wstring ready_event_name;
+  if (!GetHelperArgValue(args, L"dokan-dll", &dll_path) ||
+      !GetHelperArgValue(args, L"mount-point", &mount_point) ||
+      !GetHelperArgValue(args, L"unc-name", &unc_name) ||
+      !GetHelperArgValue(args, L"ready-event", &ready_event_name)) {
+    std::fprintf(stderr, "[net-mount-exit] missing required arguments\n");
+    return 10;
+  }
+
+  DokanRuntime runtime;
+  std::string error;
+  if (!runtime.Initialize(dll_path, &error)) {
+    std::fprintf(stderr, "[net-mount-exit] %s\n", error.c_str());
+    return 11;
+  }
+  using FnDokanMain = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS);
+  FnDokanMain dokan_main = nullptr;
+  if (!ResolveProc(runtime.api().module, "DokanMain", &dokan_main)) {
+    std::fprintf(stderr, "[net-mount-exit] missing DokanMain export\n");
+    return 12;
+  }
+
+  UniqueHandle ready_ev(
+      ::OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_event_name.c_str()));
+  if (!ready_ev.valid()) {
+    std::fprintf(stderr, "[net-mount-exit] OpenEventW failed: %lu\n",
+                 ::GetLastError());
+    return 13;
+  }
+
+  auto fs = ControllableFs::Create(L"NetExitVol");
+  const std::string seed = "ok";
+  fs->SeedFile(L"\\probe.txt", std::vector<uint8_t>(seed.begin(), seed.end()));
+  DOKAN_OPERATIONS ops = fs->BuildOperations();
+  static HANDLE g_ready_handle = nullptr;
+  static decltype(ops.Mounted) g_orig_mounted = nullptr;
+  g_ready_handle = ready_ev.get();
+  g_orig_mounted = ops.Mounted;
+  ops.Mounted = [](LPCWSTR mp, PDOKAN_FILE_INFO info) -> NTSTATUS {
+    const NTSTATUS st =
+        (g_orig_mounted != nullptr) ? g_orig_mounted(mp, info) : STATUS_SUCCESS;
+    if (g_ready_handle != nullptr) {
+      ::SetEvent(g_ready_handle);
+    }
+    return st;
+  };
+
+  DOKAN_OPTIONS opts{};
+  opts.Version = DOKAN_VERSION;
+  opts.GlobalContext = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&fs));
+  opts.MountPoint = mount_point.c_str();
+  opts.UNCName = unc_name.c_str();
+  opts.Options = DOKAN_OPTION_NETWORK;
+  opts.AllocationUnitSize = 4096;
+  opts.SectorSize = 512;
+
+  const int rc = dokan_main(&opts, &ops);
+  return (rc == DOKAN_SUCCESS) ? 0 : (100 + rc);
+}
+
+const ScopedHelperRegistration kRegisterNetMountExit(kNetMountExitHelperMode,
+                                                     &RunNetMountExitHelper);
+
+void RunNetMountExitLifecycle(DWORD timeout_ms,
+                              BroadcastListenerSession *listener,
+                              DWORD *unit_mask_out,
+                              size_t *pre_unmount_idx_out) {
+  std::string error;
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const wchar_t upper_letter =
+      static_cast<wchar_t>(std::towupper(slot.drive_letter()));
+  const DWORD unit_mask = 1UL << static_cast<ULONG>(upper_letter - L'A');
+  const std::wstring unc_name = MakeUniqueUncName(L"netexit");
+  const std::wstring ready_name = MakeUniqueKernelObjectName(L"netexit_ready");
+  UniqueHandle ready_ev(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE,
+                                       ready_name.c_str()));
+  ASSERT_TRUE(ready_ev.valid()) << FormatWin32Error(::GetLastError());
+
+  ChildHelperProcess child;
+  const std::vector<std::wstring> args = {
+      L"--dokan-dll=" + GetDokanApi().loaded_path,
+      L"--mount-point=" + slot.mount_point(),
+      L"--unc-name=" + unc_name,
+      L"--ready-event=" + ready_name,
+  };
+  ASSERT_TRUE(child.Launch(kNetMountExitHelperMode, args, &error)) << error;
+  bool unmount_completed = false;
+  auto unmount_guard = MakeScopeExit([&] {
+    if (unmount_completed) {
+      return;
+    }
+    static_cast<void>(
+        GetDokanApi().RemoveMountPoint(slot.mount_point().c_str()));
+    DWORD ignored_code = 0;
+    if (!child.Wait(timeout_ms, &ignored_code)) {
+      child.Terminate(0xBADu, 5000);
+    }
+    if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+      slot_guard.Disarm();
+    }
+  });
+  const HANDLE ready_handles[] = {ready_ev.get(), child.process_handle()};
+  const DWORD ready_rc =
+      ::WaitForMultipleObjects(2, ready_handles, FALSE, timeout_ms);
+  if (ready_rc == WAIT_OBJECT_0 + 1) {
+    DWORD early_code = 0;
+    static_cast<void>(child.Wait(0, &early_code));
+    FAIL() << "net-mount-exit helper exited early before mounting (code="
+           << early_code << ")";
+  }
+  ASSERT_EQ(ready_rc, WAIT_OBJECT_0)
+      << "net-mount-exit helper did not mount within timeout (rc=" << ready_rc
+      << ")";
+
+  // Exercise a file open/read/close on the network drive before unmount.
+  {
+    const std::wstring probe =
+        fstest::core::JoinPath(slot.mount_point(), L"probe.txt");
+    UniqueHandle h(::CreateFileW(probe.c_str(), GENERIC_READ, kShareAll,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                 nullptr));
+    ASSERT_TRUE(h.valid()) << FormatWin32Error(::GetLastError());
+    char buf[8]{};
+    DWORD n = 0;
+    ASSERT_NE(::ReadFile(h.get(), buf, sizeof(buf), &n, nullptr), FALSE);
+    EXPECT_EQ(std::string(buf, buf + n), "ok");
+  }
+
+  if (listener != nullptr && pre_unmount_idx_out != nullptr) {
+    *pre_unmount_idx_out = listener->ReadLines().size();
+  }
+  EXPECT_NE(GetDokanApi().RemoveMountPoint(slot.mount_point().c_str()), FALSE);
+
+  DWORD exit_code = 0;
+  const bool exited = child.Wait(timeout_ms, &exit_code);
+  if (!exited) {
+    child.Terminate(0xBADu, 5000);
+  }
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  if (absent) {
+    slot_guard.Disarm();
+  }
+  unmount_completed = true;
+  ASSERT_TRUE(exited) << "net-mount-exit helper did not exit after unmount";
+  EXPECT_EQ(exit_code, 0u) << "net-mount-exit exit_code=" << exit_code;
+  EXPECT_TRUE(absent);
+
+  const std::wstring dos_name = std::wstring(1, upper_letter) + L":";
+  wchar_t target[260]{};
+  EXPECT_EQ(::QueryDosDeviceW(dos_name.c_str(), target,
+                              static_cast<DWORD>(std::size(target))),
+            0u);
+  EXPECT_EQ(::GetLogicalDrives() & unit_mask, 0u);
+  if (unit_mask_out != nullptr) {
+    *unit_mask_out = unit_mask;
+  }
+}
+
+// Verifies that when a separate process running DokanMain with
+// DOKAN_OPTION_NETWORK exits immediately after DokanRemoveMountPoint, the DOS
+// device and logical-drive bit are cleaned up cleanly (#1326).
+TEST(NotificationSuite, NetworkDriveChildExitAfterUnmountCleansDrive) {
+  RunNetMountExitLifecycle(GetTestConfig().timeout_ms, nullptr, nullptr,
+                           nullptr);
+}
+
+// Verifies that when a separate process running DokanMain with
+// DOKAN_OPTION_NETWORK exits immediately after DokanRemoveMountPoint, an
+// external listener still receives DBT_DEVICEREMOVECOMPLETE (DBTF_NET) (#1326).
+// Kept separate from NetworkDriveChildExitAfterUnmountCleansDrive because
+// DokanBroadcastLink posts DokanBroadcastCallback via an unwaited threadpool
+// callback that races ExitProcess.
+TEST(NotificationSuite, NetworkDriveChildExitAfterUnmountBroadcastsRemove) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD quiet_ms =
+      std::max<DWORD>(GetTestConfig().negative_wait_ms, kBroadcastQuietFloorMs);
+
+  BroadcastListenerSession listener;
+  std::string error;
+  ASSERT_TRUE(listener.Start(timeout_ms, &error)) << error;
+  size_t start_idx = 0;
+  ASSERT_TRUE(listener.WaitForQuiet(quiet_ms, timeout_ms, &start_idx))
+      << listener.ReadLog();
+
+  DWORD unit_mask = 0;
+  size_t pre_unmount_idx = 0;
+  ASSERT_NO_FATAL_FAILURE(RunNetMountExitLifecycle(
+      timeout_ms, &listener, &unit_mask, &pre_unmount_idx));
+
+  const bool got_remove = listener.WaitForCondition(
+      [&](const std::vector<std::string> &lines) {
+        return HasDevBroadcast(lines, "remove", /*expected_mask=*/unit_mask,
+                               /*expect_net=*/true, pre_unmount_idx);
+      },
+      timeout_ms);
+  EXPECT_TRUE(got_remove)
+      << "Missing DBT_DEVICEREMOVECOMPLETE (DBTF_NET) after child exit. Log:\n"
+      << listener.ReadLog();
+  StopListenerAndExpectClean(&listener);
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

@@ -3299,5 +3299,270 @@ TEST(PagingAndFcbLockSuite, UnmountCompletesWhileCreateAndMappedFlushOverlap) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+constexpr DWORD kBatchWorkerTeardownMs = 500u;
+
+struct WorkerErrorCounts {
+  std::atomic<int> timeouts{0};
+  std::atomic<int> other{0};
+  std::atomic<DWORD> first_other{ERROR_SUCCESS};
+
+  void Record(DWORD err) noexcept {
+    if (err == ERROR_NO_SYSTEM_RESOURCES || err == ERROR_SEM_TIMEOUT) {
+      timeouts.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    other.fetch_add(1, std::memory_order_relaxed);
+    DWORD expected = ERROR_SUCCESS;
+    first_other.compare_exchange_strong(expected, err,
+                                        std::memory_order_relaxed);
+  }
+};
+
+// Waits for `extra` (if non-null) and every worker in `workers` against one
+// shared deadline so a wedged batch does not wait sequentially per worker.
+// Cancels synchronous I/O on all workers if any fail to join.
+bool JoinWorkersByDeadline(std::vector<ScopedWorker> *workers,
+                           ScopedWorker *extra, ULONGLONG deadline_ms) {
+  auto join_one = [deadline_ms](ScopedWorker *w) {
+    const ULONGLONG now = ::GetTickCount64();
+    const DWORD remaining =
+        (now < deadline_ms)
+            ? static_cast<DWORD>(
+                  (std::min<ULONGLONG>)(deadline_ms - now, MAXDWORD))
+            : 0u;
+    return w->Join(remaining);
+  };
+  bool all_joined = true;
+  if (extra != nullptr && !join_one(extra)) {
+    all_joined = false;
+  }
+  for (auto &worker : *workers) {
+    if (!join_one(&worker)) {
+      all_joined = false;
+    }
+  }
+  if (!all_joined) {
+    if (extra != nullptr) {
+      extra->CancelSyncIo();
+    }
+    for (auto &worker : *workers) {
+      worker.CancelSyncIo();
+    }
+  }
+  return all_joined;
+}
+
+void RunParallelCreateSetEofAndFileMapping(bool single_thread) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr int kIters = 25;
+  SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+  auto fs = ControllableFs::Create(L"MmapDeadlockVol");
+  fs->SeedFile(L"\\shared.bin", std::vector<uint8_t>(4096, 0x11u));
+
+  // Leave cfg.timeout_ms at the default (sys/event.c clamps values below the
+  // 15000 ms DOKAN_IRP_PENDING_TIMEOUT floor).
+  MountConfig cfg;
+  cfg.single_thread = single_thread;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const int worker_count =
+      single_thread ? 4 : (std::min)(ComputePullThreadCount() + 4, 12);
+  const std::wstring target = mount.Path(L"shared.bin");
+  auto barrier = std::make_shared<SyncBarrier>(worker_count);
+  auto errors = std::make_shared<WorkerErrorCounts>();
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(static_cast<size_t>(worker_count));
+  BarrierAbortGuard barrier_guard(barrier);
+  for (int w = 0; w < worker_count; ++w) {
+    workers.emplace_back(kBatchWorkerTeardownMs);
+    ASSERT_TRUE(workers.back().Start([w, target, barrier, errors] {
+      if (!barrier->ArriveAndWait()) {
+        return;
+      }
+      for (int i = 0; i < kIters; ++i) {
+        fstest::core::UniqueHandle h(::CreateFileW(
+            target.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!h.valid()) {
+          errors->Record(::GetLastError());
+          continue;
+        }
+        LARGE_INTEGER pos{};
+        pos.QuadPart = ((w + i) % 2 == 0) ? 4096 : 8192;
+        if (::SetFilePointerEx(h.get(), pos, nullptr, FILE_BEGIN) == FALSE) {
+          errors->Record(::GetLastError());
+        } else if (::SetEndOfFile(h.get()) == FALSE) {
+          errors->Record(::GetLastError());
+        }
+        fstest::core::UniqueHandle sec(::CreateFileMappingW(
+            h.get(), nullptr, PAGE_READWRITE, 0, 4096, nullptr));
+        if (!sec.valid()) {
+          errors->Record(::GetLastError());
+          continue;
+        }
+        fstest::core::UniqueViewOfFile view(
+            ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 1));
+        if (view.get() == nullptr) {
+          errors->Record(::GetLastError());
+          continue;
+        }
+        volatile uint8_t b = *static_cast<const uint8_t *>(view.get());
+        (void)b;
+      }
+    }));
+  }
+
+  ASSERT_TRUE(JoinWorkersByDeadline(
+      &workers, nullptr,
+      ::GetTickCount64() + static_cast<ULONGLONG>(timeout_ms) * 2u));
+  EXPECT_EQ(errors->timeouts.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(errors->other.load(std::memory_order_acquire), 0)
+      << "first_err="
+      << fstest::core::FormatWin32Error(
+             errors->first_other.load(std::memory_order_acquire));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies concurrent CreateFile + SetEndOfFile + CreateFileMappingW loops on
+// the same file do not deadlock or hit the driver's IrpTimeout under
+// single_thread (#759).
+TEST(PagingAndFcbLockSuite,
+     ParallelCreateSetEofAndFileMappingNoTimeoutSingleThread) {
+  RunParallelCreateSetEofAndFileMapping(/*single_thread=*/true);
+}
+
+// Verifies concurrent CreateFile + SetEndOfFile + CreateFileMappingW loops on
+// the same file do not deadlock or hit the driver's IrpTimeout when caller
+// count exceeds the pull-thread pool (#759).
+TEST(PagingAndFcbLockSuite,
+     ParallelCreateSetEofAndFileMappingNoTimeoutMultiThread) {
+  RunParallelCreateSetEofAndFileMapping(/*single_thread=*/false);
+}
+
+void RunImageSectionContendRound(
+    const std::wstring &dll_path, int contend_count, DWORD timeout_ms,
+    const std::shared_ptr<CallbackGate> &create_gate,
+    const std::shared_ptr<std::atomic<bool>> &arm_gate) {
+  constexpr DWORD kCreateGateWaitMs = 3000u;
+  auto h_img = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(dll_path.c_str(), GENERIC_READ | GENERIC_EXECUTE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_img->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_TRUE(create_gate->Reset());
+  arm_gate->store(true, std::memory_order_release);
+
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto errors = std::make_shared<WorkerErrorCounts>();
+  auto barrier = std::make_shared<SyncBarrier>(contend_count + 1);
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(static_cast<size_t>(contend_count));
+  ScopedWorker map_worker(kBatchWorkerTeardownMs);
+  BarrierAbortGuard barrier_guard(barrier);
+  GateReleaseGuard release_guard(create_gate);
+  for (int i = 0; i < contend_count; ++i) {
+    workers.emplace_back(kBatchWorkerTeardownMs);
+    ASSERT_TRUE(workers.back().Start([barrier, dll_path, errors] {
+      if (!barrier->ArriveAndWait()) {
+        return;
+      }
+      fstest::core::UniqueHandle h(::CreateFileW(
+          dll_path.c_str(), GENERIC_READ | GENERIC_EXECUTE, kShareAll, nullptr,
+          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (!h.valid()) {
+        errors->Record(::GetLastError());
+      }
+    }));
+  }
+
+  ASSERT_TRUE(map_worker.Start([barrier, h_img, map_err] {
+    if (!barrier->ArriveAndWait()) {
+      return;
+    }
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        h_img->get(), nullptr, SEC_IMAGE | PAGE_READONLY, 0, 0, nullptr));
+    if (!sec.valid()) {
+      map_err->store(::GetLastError(), std::memory_order_release);
+    }
+  }));
+
+  // Release once at least one contending create enters so MainResource
+  // acquisition for SEC_IMAGE races live create/cleanup completions.
+  static_cast<void>(create_gate->WaitForEntries(1, kCreateGateWaitMs));
+  WaitBoundedMs(25);
+  arm_gate->store(false, std::memory_order_release);
+  create_gate->ReleaseAll();
+
+  ASSERT_TRUE(JoinWorkersByDeadline(
+      &workers, &map_worker,
+      ::GetTickCount64() + static_cast<ULONGLONG>(timeout_ms) * 2u));
+  EXPECT_TRUE(create_gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(create_gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(
+             map_err->load(std::memory_order_acquire));
+  EXPECT_EQ(errors->timeouts.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(errors->other.load(std::memory_order_acquire), 0)
+      << "first_err="
+      << fstest::core::FormatWin32Error(
+             errors->first_other.load(std::memory_order_acquire));
+  h_img->reset();
+}
+
+// Verifies SEC_IMAGE section creation while concurrent CreateFile calls contend
+// for the same DLL completes before the driver's IrpTimeout under single_thread
+// and saturated pull-thread pools (#1119).
+TEST(PagingAndFcbLockSuite, ImageSectionCreateWithContendedCreatesNoTimeout) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::vector<uint8_t> pe_bytes;
+  std::string error;
+  ASSERT_TRUE(ReadSystemVersionDll(&pe_bytes, &error)) << error;
+
+  for (bool single_thread : {true, false}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"ImgSecDeadlockVol");
+    fs->SeedFile(L"\\img.dll", pe_bytes);
+
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring dll_path = mount.Path(L"img.dll");
+    const int pull_count = single_thread ? 1 : ComputePullThreadCount();
+    const int contend_count = (std::min)(pull_count + 2, 10);
+    auto create_gate =
+        CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+    fs->TrackGate(create_gate);
+    auto arm_gate = std::make_shared<std::atomic<bool>>(false);
+    fs->SetHook(FsOp::kCreate,
+                [create_gate, arm_gate](const OpContext &ctx, NTSTATUS *) {
+                  if (arm_gate->load(std::memory_order_acquire) &&
+                      ctx.normalized_path == L"\\IMG.DLL") {
+                    create_gate->Enter();
+                  }
+                  return false;
+                });
+    ScopedClearHooks clear_hooks(fs);
+
+    for (int round = 0; round < 3; ++round) {
+      SCOPED_TRACE("round=" + std::to_string(round));
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionContendRound(
+          dll_path, contend_count, timeout_ms, create_gate, arm_gate));
+    }
+
+    fs->ClearHooks();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

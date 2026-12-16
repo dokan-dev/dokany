@@ -1381,6 +1381,34 @@ TEST_F(DeleteTest, DeleteImageMappedFileFailsCannotDelete) {
   EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
 }
 
+// Spec: [MS-FSA] 2.1.5.15.3 / Win32 CreateFileMappingW(SEC_IMAGE) -- after
+// unmapping a SEC_IMAGE section and deleting the file without any prior
+// rejected disposition, lookup must report not found (not
+// STATUS_DELETE_PENDING) and CREATE_NEW at the same path must succeed (#1343).
+TEST_F(DeleteTest, DeleteAndRecreateAfterImageUnmapSucceeds) {
+  const std::wstring img_path = TestPath(L"unmapped_image_recreate.exe");
+  auto copy_res = fstest::CopyCurrentExecutableTo(img_path);
+  ASSERT_WIN32_OK(copy_res);
+
+  MappedFileGuard mapped;
+  ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
+                               PAGE_READONLY | SEC_IMAGE, FILE_MAP_READ,
+                               &mapped));
+  mapped.view.reset();
+  mapped.mapping.reset();
+
+  ASSERT_WIN32_TRUE(::DeleteFileW(img_path.c_str()));
+  EXPECT_TRUE(helpers::CheckFileNotFound(img_path));
+
+  auto recreated =
+      core::CreateWin32File(img_path, GENERIC_READ | GENERIC_WRITE,
+                            core::kShareAll, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(recreated);
+  ASSERT_WIN32_OK(core::WriteAllBytes(recreated.value->get(), "rebuilt", 7));
+  recreated.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(img_path, "rebuilt"));
+}
+
 // Spec: [MS-FSA] 2.1.5.15.3 -- when FileDispositionInformation fails with
 // STATUS_CANNOT_DELETE on a SEC_IMAGE-mapped file, the file must remain
 // openable by peer handles while the rejected deleting handle is still open.

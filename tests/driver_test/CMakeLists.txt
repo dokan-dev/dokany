@@ -69,7 +69,8 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/paging_and_fcb_lock_test.cpp
     src/suites/dokan_filename_test.cpp
     src/suites/dokan_event_result_test.cpp
-    src/suites/unc_routing_test.cpp)
+    src/suites/unc_routing_test.cpp
+    src/suites/issue_tracking_test.cpp)
 
 # Compile shared dokan/ and sys/core/ C sources in an OBJECT library so they do
 # not inherit WIN32_LEAN_AND_MEAN (which hides NTSTATUS) from ntfs_helpers.
