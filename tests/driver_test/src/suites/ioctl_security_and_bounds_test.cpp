@@ -636,69 +636,6 @@ void RunSetDebugModeHelperWithTokenExpectDenied(const char *label, HANDLE token,
                          "FSCTL_SET_DEBUG_MODE was not denied cleanly");
 }
 
-void RunImpersonatedCheck(
-    const char *label, HANDLE primary_or_imp_token, bool is_primary,
-    DWORD timeout_ms,
-    std::function<bool(std::string *detail_out)> check_in_context) {
-  SCOPED_TRACE(label);
-  HANDLE dup = nullptr;
-  if (is_primary) {
-    ASSERT_NE(::DuplicateTokenEx(
-                  primary_or_imp_token, TOKEN_IMPERSONATE | TOKEN_QUERY,
-                  nullptr, SecurityImpersonation, TokenImpersonation, &dup),
-              FALSE)
-        << fstest::core::FormatWin32Error(::GetLastError());
-  } else {
-    ASSERT_NE(
-        ::DuplicateHandle(::GetCurrentProcess(), primary_or_imp_token,
-                          ::GetCurrentProcess(), &dup, 0,
-                          /*bInheritHandle=*/FALSE, DUPLICATE_SAME_ACCESS),
-        FALSE)
-        << fstest::core::FormatWin32Error(::GetLastError());
-  }
-  auto imp_token = std::make_shared<fstest::core::UniqueHandle>(dup);
-  auto ok_flag = std::make_shared<std::atomic<bool>>(false);
-  auto detail = std::make_shared<std::string>();
-  ScopedWorker worker(timeout_ms);
-  ASSERT_TRUE(worker.Start([imp_token, is_primary,
-                            check_in_context = std::move(check_in_context),
-                            ok_flag, detail] {
-    ScopedThreadImpersonation imp;
-    if (!imp.Impersonate(imp_token->get(), detail.get())) {
-      return;
-    }
-    if (is_primary) {
-      // Guard against silent SetThreadToken downgrade to
-      // SecurityIdentification (for example if SeImpersonatePrivilege is
-      // absent), which would mask the intended authorization branch.
-      HANDLE thread_tok_raw = nullptr;
-      if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY,
-                            /*OpenAsSelf=*/TRUE, &thread_tok_raw) == FALSE) {
-        *detail = "OpenThreadToken failed: " +
-                  fstest::core::FormatWin32Error(::GetLastError());
-        return;
-      }
-      fstest::core::UniqueHandle thread_tok(thread_tok_raw);
-      SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
-      DWORD returned = 0;
-      if (::GetTokenInformation(thread_tok.get(), TokenImpersonationLevel,
-                                &level, sizeof(level), &returned) == FALSE) {
-        *detail = "GetTokenInformation(TokenImpersonationLevel) failed: " +
-                  fstest::core::FormatWin32Error(::GetLastError());
-        return;
-      }
-      if (level != SecurityImpersonation) {
-        *detail = "Thread impersonation silently degraded to level " +
-                  std::to_string(static_cast<int>(level));
-        return;
-      }
-    }
-    ok_flag->store(check_in_context(detail.get()), std::memory_order_release);
-  }));
-  ASSERT_TRUE(worker.Join(timeout_ms));
-  EXPECT_TRUE(ok_flag->load(std::memory_order_acquire)) << *detail;
-}
-
 void RunSetDebugModeImpersonatedExpectDenied(const char *label,
                                              HANDLE primary_or_imp_token,
                                              bool is_primary,
@@ -4666,6 +4603,34 @@ TEST(IoctlSecurityAndBoundsSuite, MountpointCleanupRejectsUnauthorizedCallers) {
                       /*self_open_allowed=*/true);
       },
       check_cleanup));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     MountpointCleanupRejectsSandboxedAndIdentificationCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix(
+      [&](const char *label, HANDLE token, bool is_primary, bool) {
+        RunImpersonatedCheck(
+            label, token, is_primary, timeout_ms,
+            [pre_global, timeout_ms](std::string *detail_out) {
+              const FsctlOutcome out =
+                  SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP,
+                                   nullptr, 0, nullptr, 0, timeout_ms);
+              if (!out.timed_out && out.status == STATUS_ACCESS_DENIED &&
+                  out.information == 0u) {
+                return true;
+              }
+              *detail_out = "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
+                            fstest::core::FormatNtStatus(out.status) +
+                            " info=" + std::to_string(out.information);
+              return false;
+            });
+      }));
 }
 
 TEST(IoctlSecurityAndBoundsSuite,

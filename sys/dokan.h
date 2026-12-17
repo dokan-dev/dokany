@@ -212,24 +212,51 @@ typedef struct _DOKAN_GLOBAL {
   // possible another process conflict with it but that the best we can do.
   ERESOURCE MountManagerLock;
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  // Guards SessionMountPointList and SessionMountPointCount. Leaf passive/APC
+  // lock ordered after DokanGlobal->Resource, MountPointListLock, and
+  // MOUNT_ENTRY.Resource; never hold across symbolic-link Zw*/Io* calls,
+  // logging, RtlEqualUnicodeString, or RtlEqualSid.
+  FAST_MUTEX SessionMountPointLock;
+  LIST_ENTRY SessionMountPointList;
+  ULONG SessionMountPointCount;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 } DOKAN_GLOBAL, *PDOKAN_GLOBAL;
 
 #define DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED ((PVOID)(ULONG_PTR)1)
 
 // Immutable caller-ownership snapshot and cached fast-path credentials
-// captured during UserMode FSCTL_EVENT_START. OwnerSid stays valid inline for
-// the lifetime of the disk DEVICE_OBJECT (read by DokanGlobalEventRelease while
-// holding a pointer reference). Process, PrimaryToken, and PrimaryTokenHandle
-// are released idempotently by DokanReleaseAuthContext once ReferenceCount hits
-// zero in DeleteDeviceDelayed.
+// captured during UserMode FSCTL_EVENT_START. OwnerSid (and, when optional
+// FSCTLs are enabled, OwnerSidLength and AuthenticationId) stay valid inline
+// for the lifetime of the disk DEVICE_OBJECT (read by DokanGlobalEventRelease
+// while holding a pointer reference, and by per-session mount point cleanup).
+// Process, PrimaryToken, and PrimaryTokenHandle are released idempotently by
+// DokanReleaseAuthContext once ReferenceCount hits zero in DeleteDeviceDelayed.
 typedef struct _DOKAN_AUTH_CONTEXT {
   DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
   LONG HasOwnerSid;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  ULONG OwnerSidLength;
+  LUID AuthenticationId;
+  LONG HasAuthenticationId;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   PEPROCESS Process;
   PACCESS_TOKEN PrimaryToken;
   HANDLE PrimaryTokenHandle;
   LONG64 PrimaryTokenModifiedId;
 } DOKAN_AUTH_CONTEXT, *PDOKAN_AUTH_CONTEXT;
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Validated caller identity captured for FSCTL_MOUNTPOINT_CLEANUP.
+typedef struct _DOKAN_SESSION_CLEANUP_CALLER {
+  ULONG SessionId;
+  LUID AuthenticationId;
+  DECLSPEC_ALIGN(4) UCHAR UserSid[SECURITY_MAX_SID_SIZE];
+  ULONG UserSidLength;
+  BOOLEAN IsPrivileged;
+  BOOLEAN HasAuthenticationId;
+} DOKAN_SESSION_CLEANUP_CALLER, *PDOKAN_SESSION_CLEANUP_CALLER;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 struct _DOKAN_PULL_PEEK_CONTEXT;
 
@@ -487,7 +514,6 @@ static __inline BOOLEAN DokanHasEventWait(__in const DokanVCB *Vcb) {
 
 // Flags for device
 #define DCB_DELETE_PENDING 0x00000001
-#define DCB_MOUNTPOINT_DELETED 0x00000004
 
 // Captures information about how oplocks have been used with an FCB for the
 // whole lifetime of the FCB (and therefore the lifetime of the associated
@@ -852,9 +878,7 @@ typedef struct _DEVICE_ENTRY {
   LIST_ENTRY ListEntry;
   PDEVICE_OBJECT DiskDeviceObject;
   PDEVICE_OBJECT VolumeDeviceObject;
-  ULONG SessionId;
   ULONG Counter;
-  UNICODE_STRING MountPoint;
 } DEVICE_ENTRY, *PDEVICE_ENTRY;
 
 typedef struct _DRIVER_EVENT_CONTEXT {
@@ -1026,6 +1050,16 @@ DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
 NTSTATUS
 DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
                              __out PDOKAN_AUTH_CONTEXT AuthContext);
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Validates a caller invoking FSCTL_MOUNTPOINT_CLEANUP (rejecting sandboxed
+// and sub-SecurityImpersonation UserMode callers with STATUS_ACCESS_DENIED) and
+// captures session ID, logon AuthenticationId LUID, privilege state, and
+// TokenUser SID (when unprivileged).
+NTSTATUS
+DokanCaptureSessionCleanupCaller(__in PREQUEST_CONTEXT RequestContext,
+                                 __out PDOKAN_SESSION_CLEANUP_CALLER Caller);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 // Moves ownership of a captured DOKAN_AUTH_CONTEXT onto a freshly created DCB
 // and clears Source.
@@ -1370,16 +1404,24 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
 BOOLEAN
 DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement);
 
-BOOLEAN DeleteMountPointSymbolicLink(__in PUNICODE_STRING MountPoint);
-
 ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext);
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
-PDEVICE_ENTRY
-FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal, ULONG sessionId);
+// Detaches and removes retained per-session mount point symlinks matching
+// Caller's session ID, logon AuthenticationId LUID, and ownership (or any owner
+// in that logon session when Caller->IsPrivileged) whose current target still
+// matches the recorded device name. Opens with kernel access (matching
+// IoDeleteSymbolicLink, since IoCreateSymbolicLink creates protected links
+// without DELETE for non-elevated users) and re-inserts entries on transient
+// failures. Call at PASSIVE_LEVEL without holding SessionMountPointLock.
+VOID DokanRemoveSessionMountPoints(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in const DOKAN_SESSION_CLEANUP_CALLER *Caller);
 
-VOID RemoveSessionDevices(__in PREQUEST_CONTEXT RequestContext,
-                          __in ULONG sessionId);
+// Frees all retained per-session mount point entries without modifying
+// symbolic links. Call during global device teardown before deleting the
+// global device object.
+VOID DokanDrainSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 static UNICODE_STRING sddl = RTL_CONSTANT_STRING(

@@ -36,6 +36,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Documentation - Add `winget` installation instructions (#1319).
 
 ### Changed
+
+- Kernel - `FSCTL_MOUNTPOINT_CLEANUP` now rejects sandboxed and
+  sub-`SecurityImpersonation` callers, scopes cleanup by logon
+  `AuthenticationId` LUID and owner SID, skips symbolic links whose target no
+  longer matches the recorded Dokan device (verifying and marking the link
+  temporary on one `OBJ_KERNEL_HANDLE` at `PASSIVE_LEVEL`, keeping kernel-mode
+  open access so standard users can remove driver-created `IoCreateSymbolicLink`
+  links), and re-inserts entries on transient resource-exhaustion failures.
+  Failed-delete per-session drive-letter links now live in a bounded,
+  deduplicated `SessionMountPointList` under `DOKAN_ENABLE_OPTIONAL_FSCTLS` (256
+  global, 64 per logon, oldest-first eviction, drained in
+  `CleanupGlobalDiskDevice`) instead of pinning `DeviceDeleteList`, removing
+  `InsertDcbToDelete`, `FindDeviceForDeleteBySessionId`, `RemoveSessionDevices`,
+  `DCB_MOUNTPOINT_DELETED`, and `DEVICE_ENTRY.{SessionId,MountPoint}` (#1524).
 - Breaking / Kernel & Library - Freeze the 3.0.0 architecture-invariant wire ABI
   across `sys/public.h`, `sys/`, and `dokan/`: add `StructSize` and explicit
   fields to `EVENT_START` (variable-length `MountPoint`, `UNCName`, and

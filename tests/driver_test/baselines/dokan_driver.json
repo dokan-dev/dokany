@@ -59,7 +59,7 @@
           "gap": "GAP-20"
         },
         "IoctlSecurityAndBoundsSuite.MountpointCleanupRejectsUnauthorizedCallers": {
-          "reason": "FSCTL_MOUNTPOINT_CLEANUP calls RemoveSessionDevices without caller authorization checks (#1401).",
+          "reason": "FSCTL_MOUNTPOINT_CLEANUP rejects sandboxed and sub-SecurityImpersonation callers and scopes cleanup by logon AuthenticationId and owner SID, but still returns STATUS_SUCCESS to unprivileged and filtered-admin callers; requiring privileged callers vs narrowing the test contract remains open (#1401).",
           "gap": "GAP-21"
         },
         "IoctlSecurityAndBoundsSuite.RequestorTokenDoesNotGrantMutationRights": {

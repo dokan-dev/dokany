@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/status.h"
 
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -111,5 +112,13 @@ class ScopedThreadImpersonation {
  private:
   bool active_ = false;
 };
+
+// Runs check_in_context on a dedicated worker thread impersonating
+// primary_or_imp_token (duplicating primary tokens at SecurityImpersonation and
+// verifying the kernel did not silently downgrade the impersonation level).
+void RunImpersonatedCheck(
+    const char *label, HANDLE primary_or_imp_token, bool is_primary,
+    DWORD timeout_ms,
+    std::function<bool(std::string *detail_out)> check_in_context);
 
 }  // namespace dokan_driver_test

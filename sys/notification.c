@@ -1016,6 +1016,92 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
   return authorized;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+static NTSTATUS CopyTokenUserSid(__in PACCESS_TOKEN Token,
+                                 _Out_writes_bytes_to_(BufferSize, *LengthOut)
+                                     PUCHAR Buffer,
+                                 __in ULONG BufferSize,
+                                 __out PULONG LengthOut) {
+  *LengthOut = 0;
+  PTOKEN_USER callerUser = NULL;
+  NTSTATUS status =
+      SeQueryInformationToken(Token, TokenUser, (PVOID *)&callerUser);
+  if (!NT_SUCCESS(status) || callerUser == NULL ||
+      callerUser->User.Sid == NULL || !RtlValidSid(callerUser->User.Sid)) {
+    if (callerUser != NULL) {
+      ExFreePoolWithTag(callerUser, 0);
+    }
+    return NT_SUCCESS(status) ? STATUS_INVALID_SECURITY_DESCR : status;
+  }
+  ULONG sidLength = RtlLengthSid(callerUser->User.Sid);
+  if (sidLength == 0 || sidLength > BufferSize) {
+    ExFreePoolWithTag(callerUser, 0);
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+  RtlCopyMemory(Buffer, callerUser->User.Sid, sidLength);
+  *LengthOut = sidLength;
+  ExFreePoolWithTag(callerUser, 0);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DokanCaptureSessionCleanupCaller(__in PREQUEST_CONTEXT RequestContext,
+                                          __out PDOKAN_SESSION_CLEANUP_CALLER
+                                              Caller) {
+  RtlZeroMemory(Caller, sizeof(*Caller));
+  Caller->SessionId = GetCurrentSessionId(RequestContext);
+
+  NTSTATUS status = STATUS_ACCESS_DENIED;
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  SeCaptureSubjectContext(&subjectContext);
+  __try {
+    if (RequestContext->Irp->RequestorMode == KernelMode) {
+      PACCESS_TOKEN token = SeQuerySubjectContextToken(&subjectContext);
+      LUID authId;
+      if (token != NULL &&
+          NT_SUCCESS(SeQueryAuthenticationIdToken(token, &authId))) {
+        Caller->AuthenticationId = authId;
+        Caller->IsPrivileged = TRUE;
+        Caller->HasAuthenticationId = TRUE;
+      }
+      status = STATUS_SUCCESS;
+      __leave;
+    }
+
+    PACCESS_TOKEN token = NULL;
+    BOOLEAN isPrivileged = IsCallerPrivilegedSubjectContext(
+        &subjectContext, RequestContext->Irp->RequestorMode, &token);
+    if (token == NULL) {
+      status = STATUS_ACCESS_DENIED;
+      __leave;
+    }
+
+    LUID authId;
+    NTSTATUS authIdStatus = SeQueryAuthenticationIdToken(token, &authId);
+    if (!NT_SUCCESS(authIdStatus)) {
+      status = authIdStatus;
+      __leave;
+    }
+
+    if (!isPrivileged) {
+      status = CopyTokenUserSid(token, Caller->UserSid, sizeof(Caller->UserSid),
+                                &Caller->UserSidLength);
+      if (!NT_SUCCESS(status)) {
+        __leave;
+      }
+    }
+
+    Caller->AuthenticationId = authId;
+    Caller->IsPrivileged = isPrivileged;
+    Caller->HasAuthenticationId = TRUE;
+    status = STATUS_SUCCESS;
+  } __finally {
+    SeReleaseSubjectContext(&subjectContext);
+  }
+
+  return status;
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
 static __inline LONG64 LuidToInt64(__in LUID Value) {
   return (LONG64)(((ULONG64)(ULONG)Value.HighPart << 32) |
                   (ULONG64)Value.LowPart);
@@ -1120,6 +1206,19 @@ DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
       __leave;
     }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    LUID authId;
+    NTSTATUS authIdStatus =
+        SeQueryAuthenticationIdToken(effectiveToken, &authId);
+    if (!NT_SUCCESS(authIdStatus)) {
+      status = authIdStatus;
+      __leave;
+    }
+    AuthContext->OwnerSidLength = sidLength;
+    AuthContext->AuthenticationId = authId;
+    AuthContext->HasAuthenticationId = 1;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
     RtlCopyMemory(AuthContext->OwnerSid, tokenOwner->Owner, sidLength);
     AuthContext->HasOwnerSid = 1;
     status = STATUS_SUCCESS;
@@ -1175,11 +1274,23 @@ VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
          Dcb->AuthContext.PrimaryToken == NULL &&
          Dcb->AuthContext.PrimaryTokenHandle == NULL &&
          Dcb->AuthContext.HasOwnerSid == 0);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  ASSERT(Dcb->AuthContext.HasAuthenticationId == 0);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   if (Source->HasOwnerSid != 0) {
     RtlCopyMemory(Dcb->AuthContext.OwnerSid, Source->OwnerSid,
                   sizeof(Dcb->AuthContext.OwnerSid));
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    Dcb->AuthContext.OwnerSidLength = Source->OwnerSidLength;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
     WriteRelease(&Dcb->AuthContext.HasOwnerSid, 1);
   }
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (Source->HasAuthenticationId != 0) {
+    Dcb->AuthContext.AuthenticationId = Source->AuthenticationId;
+    WriteRelease(&Dcb->AuthContext.HasAuthenticationId, 1);
+  }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   WritePointerNoFence((PVOID volatile *)&Dcb->AuthContext.PrimaryToken,
                       Source->PrimaryToken);
   WritePointerNoFence((PVOID volatile *)&Dcb->AuthContext.PrimaryTokenHandle,
@@ -1194,8 +1305,10 @@ VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext) {
   if (AuthContext == NULL) {
     return;
   }
-  // Keep OwnerSid and HasOwnerSid intact so DokanGlobalEventRelease callers
-  // holding only an Ob pointer reference to DiskDeviceObject never race reads.
+  // Keep OwnerSid, HasOwnerSid, and (when optional FSCTLs are enabled)
+  // OwnerSidLength, AuthenticationId, and HasAuthenticationId intact so
+  // DokanGlobalEventRelease callers and per-session mount point cleanup never
+  // race reads against teardown.
   PEPROCESS process = (PEPROCESS)InterlockedExchangePointer(
       (PVOID volatile *)&AuthContext->Process, NULL);
   HANDLE tokenHandle = (HANDLE)InterlockedExchangePointer(

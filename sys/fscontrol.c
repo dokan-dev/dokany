@@ -378,9 +378,18 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       return STATUS_SUCCESS;
     }
 
-    case FSCTL_MOUNTPOINT_CLEANUP:
-      RemoveSessionDevices(RequestContext, GetCurrentSessionId(RequestContext));
+    case FSCTL_MOUNTPOINT_CLEANUP: {
+      DOKAN_SESSION_CLEANUP_CALLER caller;
+      NTSTATUS status =
+          DokanCaptureSessionCleanupCaller(RequestContext, &caller);
+      if (!NT_SUCCESS(status)) {
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "Caller is not authorized for mount point cleanup");
+        return status;
+      }
+      DokanRemoveSessionMountPoints(RequestContext->DokanGlobal, &caller);
       return STATUS_SUCCESS;
+    }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   }
   DOKAN_LOG_FINE_IRP(
