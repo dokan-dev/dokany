@@ -48,6 +48,7 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb);
 #pragma alloc_text(PAGE, PushDokanLogEntry)
 #pragma alloc_text(PAGE, PopDokanLogEntry)
 #pragma alloc_text(PAGE, CleanDokanLogEntry)
+#pragma alloc_text(PAGE, DokanShutdownLogCache)
 #endif
 
 #define DOKAN_LOG_MAX_ENTRY_CACHED 1024
@@ -58,12 +59,10 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb);
 #define DOKAN_LOG_MAX_PACKET_NONNULL_CHARS \
   (DOKAN_LOG_MAX_PACKET_BYTES / sizeof(WCHAR) - 1)
 
-static VOID DokanPrintToSysLog(__in PDRIVER_OBJECT DriverObject,
+static VOID DokanPrintToSysLog(__in_opt PDRIVER_OBJECT DriverObject,
                                __in UCHAR MajorFunctionCode,
-                               __in NTSTATUS MessageId,
-                               __in NTSTATUS Status,
-                               __in LPCTSTR Format,
-                               __in va_list Args) {
+                               __in NTSTATUS MessageId, __in NTSTATUS Status,
+                               __in LPCTSTR Format, __in va_list Args) {
   NTSTATUS status = STATUS_SUCCESS;
   PIO_ERROR_LOG_PACKET packet = NULL;
   WCHAR *message = NULL;
@@ -76,7 +75,10 @@ static VOID DokanPrintToSysLog(__in PDRIVER_OBJECT DriverObject,
   UCHAR packetSize = 0;
 
   __try {
-  	if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
+    if (DriverObject == NULL) {
+      __leave;
+    }
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
       DOKAN_LOG_("Event viewer logging called at a too high IRQL\n");
       __leave;
     }
@@ -531,6 +533,12 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
 
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
+    if (!IsLogCacheEnabled(requestContext) ||
+        (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
+         (!requestContext->Vcb->Dcb->DispatchDriverLogs ||
+          IsVcbUnmountingQuiet(requestContext->Vcb)))) {
+      __leave;
+    }
     if (g_DokanLogEntryList.NumberOfCachedEntries >=
         DOKAN_LOG_MAX_ENTRY_CACHED) {
       ASSERT(!IsListEmpty(&g_DokanLogEntryList.Log));
@@ -627,14 +635,27 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
 // Is it a global log (NULL IRP) and we have the global cache enabled or it is a
 // volume log (Valid IRP) with an active volume having the cache log enabled.
 BOOLEAN IsLogCacheEnabled(_In_opt_ PVOID RequestContext) {
-  return (!RequestContext && g_DokanDriverLogCacheEnabled) ||
-         (RequestContext && g_DokanVcbDriverLogCacheCount);
+  if (RequestContext == NULL) {
+    return ReadAcquire8((CHAR const volatile *)&g_DokanDriverLogCacheEnabled) !=
+           FALSE;
+  }
+  return ReadAcquire(&g_DokanVcbDriverLogCacheCount) > 0;
 }
 
 VOID IncrementVcbLogCacheCount() {
   InterlockedIncrement(&g_DokanVcbDriverLogCacheCount);
-  if (!g_DokanDriverLogCacheEnabled) {
-    g_DokanDriverLogCacheEnabled = TRUE;
+  WriteRelease8((CHAR volatile *)&g_DokanDriverLogCacheEnabled, (CHAR)TRUE);
+}
+
+VOID DecrementVcbLogCacheCount(VOID) {
+  LONG prev = ReadAcquire(&g_DokanVcbDriverLogCacheCount);
+  while (prev > 0) {
+    LONG observed = InterlockedCompareExchange(&g_DokanVcbDriverLogCacheCount,
+                                               prev - 1, prev);
+    if (observed == prev) {
+      return;
+    }
+    prev = observed;
   }
 }
 
@@ -650,7 +671,9 @@ VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
     return;
   }
 
-  InterlockedDecrement(&g_DokanVcbDriverLogCacheCount);
+  if (InterlockedExchange(&vcb->Dcb->LogCacheCounted, 0) != 0) {
+    DecrementVcbLogCacheCount();
+  }
 
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
@@ -672,4 +695,27 @@ VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
   } __finally {
     DokanResourceUnlock(&(g_DokanLogEntryList.Resource));
   }
+}
+
+VOID DokanShutdownLogCache(VOID) {
+  PAGED_CODE();
+
+  WriteRelease8((CHAR volatile *)&g_DokanDriverLogCacheEnabled, (CHAR)FALSE);
+  InterlockedExchange(&g_DokanVcbDriverLogCacheCount, 0);
+
+  __try {
+    DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
+    while (!IsListEmpty(&g_DokanLogEntryList.Log)) {
+      PLIST_ENTRY listEntry = RemoveHeadList(&g_DokanLogEntryList.Log);
+      PDOKAN_LOG_ENTRY logEntry =
+          CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
+      DokanFree(logEntry);
+      --g_DokanLogEntryList.NumberOfCachedEntries;
+    }
+  } __finally {
+    DokanResourceUnlock(&(g_DokanLogEntryList.Resource));
+  }
+
+  ExDeleteResourceLite(&g_DokanLogEntryList.Resource);
+  DOKAN_NO_CACHE_LOG("Log cache shut down");
 }

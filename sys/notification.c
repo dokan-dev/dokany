@@ -709,25 +709,10 @@ VOID NotificationThread(__in PVOID pDcb) {
 
 NTSTATUS
 DokanStartEventNotificationThread(__in PDokanDCB Dcb) {
-  NTSTATUS status;
-  HANDLE thread;
-
   KeResetEvent(&Dcb->ReleaseEvent);
-
-  status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                                (PKSTART_ROUTINE)NotificationThread, Dcb);
-
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("Failed to create Thread %s", DokanGetNTSTATUSStr(status));
-    return status;
-  }
-
-  ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS, NULL, KernelMode,
-                            (PVOID *)&Dcb->EventNotificationThread, NULL);
-
-  ZwClose(thread);
-
-  return STATUS_SUCCESS;
+  return DokanStartSystemThread((PKSTART_ROUTINE)NotificationThread, Dcb,
+                                &Dcb->ReleaseEvent,
+                                &Dcb->EventNotificationThread);
 }
 
 VOID DokanStopEventNotificationThread(__in PDokanDCB Dcb) {
@@ -745,6 +730,7 @@ VOID DokanCleanupAllChangeNotificationWaiters(__in PDokanVCB Vcb) {
 VOID DokanStopFcbGarbageCollectorThread(__in PDokanVCB Vcb) {
   PKTHREAD gcThread = Vcb->FcbGarbageCollectorThread;
   if (gcThread != NULL) {
+    KeSetEvent(&Vcb->FcbGarbageCollectorStopEvent, 0, FALSE);
     ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     KeWaitForSingleObject(gcThread, Executive, KernelMode, FALSE, NULL);
     DokanVCBLockRW(Vcb);
@@ -810,9 +796,6 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanStopCheckThread(dcb);
   DokanStopEventNotificationThread(dcb);
 
-  // Note that the garbage collector thread also gets signalled to stop by
-  // DokanStopEventNotificationThread. TODO: maybe separate out
-  // the signal to stop.
   DokanStopFcbGarbageCollectorThread(vcb);
   ClearLongFlag(vcb->Flags, VCB_MOUNTED);
 

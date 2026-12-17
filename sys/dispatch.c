@@ -87,7 +87,7 @@ VOID DokanCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
 
 NTSTATUS DokanBuildRequestContext(_In_ PDEVICE_OBJECT DeviceObject,
                                   _In_ PIRP Irp, BOOLEAN IsTopLevelIrp,
-                                  _Outptr_ PREQUEST_CONTEXT RequestContext) {
+                                  _Out_ PREQUEST_CONTEXT RequestContext) {
   RtlZeroMemory(RequestContext, sizeof(REQUEST_CONTEXT));
   RequestContext->DeviceObject = DeviceObject;
   RequestContext->Irp = Irp;

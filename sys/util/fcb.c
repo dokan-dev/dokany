@@ -411,7 +411,7 @@ BOOLEAN DokanForceFcbGarbageCollection(__in PDokanVCB Vcb) {
 // indefinitely for one to appear.
 NTSTATUS WaitForNewFcbGarbage(__in PDokanVCB Vcb) {
   PVOID events[2];
-  events[0] = &Vcb->Dcb->ReleaseEvent;
+  events[0] = &Vcb->FcbGarbageCollectorStopEvent;
   events[1] = &Vcb->FcbGarbageListNotEmpty;
   NTSTATUS status = KeWaitForMultipleObjects(2, events, WaitAny, Executive,
                                              KernelMode, FALSE, NULL, NULL);
@@ -426,7 +426,7 @@ NTSTATUS AgeAndDeleteFcbGarbage(__in PDokanVCB Vcb, __in PKTIMER Timer) {
   ULONG pendingCount = 0;
   PVOID events[2];
   BOOLEAN waited = FALSE;
-  events[0] = &Vcb->Dcb->ReleaseEvent;
+  events[0] = &Vcb->FcbGarbageCollectorStopEvent;
   events[1] = Timer;
   ++Vcb->VolumeMetrics.NormalFcbGarbageCollectionCycles;
   for (;;) {
@@ -481,24 +481,15 @@ VOID FcbGarbageCollectorThread(__in PVOID pVcb) {
   KeCancelTimer(&timer);
 }
 
-void DokanStartFcbGarbageCollector(PDokanVCB Vcb) {
-  NTSTATUS status = STATUS_INVALID_PARAMETER;
-  HANDLE thread = NULL;
+NTSTATUS DokanStartFcbGarbageCollector(__in PDokanVCB Vcb) {
   Vcb->FcbGarbageCollectorThread = NULL;
   if (Vcb->Dcb->FcbGarbageCollectionIntervalMs == 0) {
-    return;
+    return STATUS_SUCCESS;
   }
-  status =
-      PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                           (PKSTART_ROUTINE)FcbGarbageCollectorThread, Vcb);
-  if (!NT_SUCCESS(status)) {
-    // Note: we will revert to shared_ptr-style deletion if the thread is NULL.
-    return;
-  }
-  ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS, NULL, KernelMode,
-                            (PVOID *)&Vcb->FcbGarbageCollectorThread, NULL);
-
-  ZwClose(thread);
+  KeResetEvent(&Vcb->FcbGarbageCollectorStopEvent);
+  return DokanStartSystemThread((PKSTART_ROUTINE)FcbGarbageCollectorThread, Vcb,
+                                &Vcb->FcbGarbageCollectorStopEvent,
+                                &Vcb->FcbGarbageCollectorThread);
 }
 
 RTL_GENERIC_COMPARE_RESULTS DokanCompareFcb(__in struct _RTL_AVL_TABLE *Table,

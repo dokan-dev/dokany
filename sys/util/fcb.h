@@ -45,10 +45,11 @@ VOID DokanUnpinFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb);
 PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
                       __in PWCHAR FileName, __in USHORT FileNameLength);
 
-// Starts the FCB garbage collector thread for the given volume. If the
-// Vcb->FcbGarbageCollectorThread is NULL after this then it could not be
-// started.
-VOID DokanStartFcbGarbageCollector(PDokanVCB Vcb);
+// Starts the FCB garbage collector thread for the given volume when
+// FcbGarbageCollectionIntervalMs is nonzero. Returns STATUS_SUCCESS when
+// disabled (leaving Vcb->FcbGarbageCollectorThread NULL) or started (leaving it
+// non-NULL).
+NTSTATUS DokanStartFcbGarbageCollector(__in PDokanVCB Vcb);
 
 // Schedules the given FCB for garbage collection, and returns whether
 // scheduling it was successful. Currently it would only fail if garbage

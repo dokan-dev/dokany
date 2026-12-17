@@ -24,14 +24,47 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
 
-VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb) {
-  PDokanVCB vcb = Dcb->Vcb;
+static IO_WORKITEM_ROUTINE_EX DokanDeferredReleaseWorkItem;
+static VOID DokanDeferredReleaseWorkItem(_In_ PVOID IoObject,
+                                         _In_opt_ PVOID Context,
+                                         _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  PDEVICE_OBJECT volDeviceObject = (PDEVICE_OBJECT)Context;
+  IoFreeWorkItem(IoWorkItem);
+  if (volDeviceObject == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  FsRtlEnterFileSystem();
+  DokanEventRelease(NULL, volDeviceObject);
+  FsRtlExitFileSystem();
+  ObDereferenceObject(volDeviceObject);
+}
 
+VOID DokanQueueDeferredRelease(__in PDokanDCB Dcb) {
+  PDEVICE_OBJECT volDeviceObject = DokanTryReferenceVcbDevice(Dcb);
+  if (volDeviceObject == NULL) {
+    return;
+  }
+  PIO_WORKITEM workItem = (PIO_WORKITEM)InterlockedExchangePointer(
+      (PVOID volatile *)&Dcb->DeferredReleaseWorkItem, NULL);
+  if (workItem == NULL) {
+    ObDereferenceObject(volDeviceObject);
+    return;
+  }
+  IoQueueWorkItemEx(workItem, DokanDeferredReleaseWorkItem, DelayedWorkQueue,
+                    volDeviceObject);
+}
+
+VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext,
+                  __in PDokanDCB Dcb) {
   DOKAN_LOG("Start");
-  if (vcb) {
+  PDEVICE_OBJECT volDeviceObject = DokanTryReferenceVcbDevice(Dcb);
+  if (volDeviceObject != NULL) {
     FsRtlEnterFileSystem();
-    DokanEventRelease(RequestContext, vcb->DeviceObject);
+    DokanEventRelease(RequestContext, volDeviceObject);
     FsRtlExitFileSystem();
+    ObDereferenceObject(volDeviceObject);
   }
   DOKAN_LOG("End");
 }
@@ -301,32 +334,10 @@ Routine Description:
 }
 
 NTSTATUS
-DokanStartCheckThread(__in PDokanDCB Dcb)
-/*++
-
-Routine Description:
-
-        execute DokanTimeoutThread
-
---*/
-{
-  NTSTATUS status;
-  HANDLE thread;
-
-  status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                                (PKSTART_ROUTINE)DokanTimeoutThread, Dcb);
-
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG("Failed to create Thread");
-    return status;
-  }
-
-  ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS, NULL, KernelMode,
-                            (PVOID *)&Dcb->TimeoutThread, NULL);
-
-  ZwClose(thread);
-
-  return STATUS_SUCCESS;
+DokanStartCheckThread(__in PDokanDCB Dcb) {
+  KeResetEvent(&Dcb->KillEvent);
+  return DokanStartSystemThread((PKSTART_ROUTINE)DokanTimeoutThread, Dcb,
+                                &Dcb->KillEvent, &Dcb->TimeoutThread);
 }
 
 VOID DokanStopCheckThread(__in PDokanDCB Dcb)
