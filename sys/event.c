@@ -1788,8 +1788,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // Look up by immutable stack-local DeviceName (clearing MountPoint in-place
   // to reuse dokanControl without a second stack copy): Mount Manager may have
   // auto-assigned a different drive letter during IoVerifyVolume, and avoiding
-  // FindMountEntryByName avoids both a fallible pool allocation and touching
-  // dcb after RemoveLock release.
+  // FindMountEntryByName avoids touching dcb after RemoveLock release.
   dokanControl.MountPoint[0] = L'\0';
   PMOUNT_ENTRY mountEntry = FindMountEntry(
       RequestContext->DokanGlobal, &dokanControl, /*ExclusiveLock=*/FALSE);

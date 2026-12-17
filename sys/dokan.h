@@ -1329,7 +1329,12 @@ PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
                             __in PDOKAN_CONTROL DokanControl,
                             __in BOOLEAN ExclusiveLock);
 
-// Returns the mount entry for the given names if present.
+// Returns the mount entry matching DiskDeviceName if present. Uses a
+// stack-local lookup buffer instead of a fallible pool allocation, so the
+// lookup cannot fail with OOM (returns NULL only when DiskDeviceName is invalid
+// or has no matching entry); best-effort DokanLogInfo logging inside
+// FindMountEntryLocked still allocates temporary buffers at PASSIVE_LEVEL and
+// ignores allocation failure.
 // The mount entry returned has its resource locked
 // and must be released when its access is no longer required.
 // Caller must be in a critical region and must not hold any MountEntry lock.
@@ -1340,7 +1345,6 @@ _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
                                   __in PUNICODE_STRING DiskDeviceName,
-                                  __in_opt PUNICODE_STRING UNCName,
                                   __in BOOLEAN ExclusiveLock);
 // clang-format on
 

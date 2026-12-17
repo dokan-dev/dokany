@@ -414,7 +414,8 @@ execute DokanDeviceDeleteDelayedThread
 }
 
 // Caller must hold DokanGlobal->MountPointListLock exclusively inside a
-// critical region.
+// critical region. A non-empty MountPoint matches together with SessionId; an
+// empty MountPoint matches by DeviceName and ignores SessionId.
 // clang-format off
 _Ret_maybenull_
 _When_(return != NULL && ExclusiveLock,
@@ -422,22 +423,23 @@ _When_(return != NULL && ExclusiveLock,
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
-                                         __in PDOKAN_CONTROL DokanControl,
+                                         __in PCWSTR MountPoint,
+                                         __in ULONG SessionId,
+                                         __in PCWSTR DeviceName,
                                          __in BOOLEAN ExclusiveLock) {
   // clang-format on
   PMOUNT_ENTRY mountEntry = NULL;
   PLIST_ENTRY listEntry;
   PMOUNT_ENTRY mountEntryLookup = NULL;
   PDOKAN_CONTROL dokanControlLookup = NULL;
-  BOOLEAN useMountPoint = (DokanControl->MountPoint[0] != L'\0');
+  BOOLEAN useMountPoint = (MountPoint[0] != L'\0');
   BOOLEAN isSessionIdMatch = FALSE;
   DOKAN_INIT_LOGGER(logger, DokanGlobal->DeviceObject->DriverObject, 0);
 
   ASSERT(KeAreApcsDisabled());
   ASSERT(ExIsResourceAcquiredExclusiveLite(&DokanGlobal->MountPointListLock));
 
-  DokanLogInfo(&logger, L"Finding mount entry; mount point = %s.",
-               DokanControl->MountPoint);
+  DokanLogInfo(&logger, L"Finding mount entry; mount point = %s.", MountPoint);
 
   for (listEntry = DokanGlobal->MountPointList.Flink;
        listEntry != &DokanGlobal->MountPointList;
@@ -447,19 +449,18 @@ static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
     dokanControlLookup = &mountEntryLookup->MountControl;
     if (useMountPoint) {
       isSessionIdMatch =
-          (DokanControl->SessionId == DOKAN_GLOBAL_SESSION_ID) ||
+          (SessionId == DOKAN_GLOBAL_SESSION_ID) ||
           (dokanControlLookup->SessionId == DOKAN_GLOBAL_SESSION_ID) ||
-          (DokanControl->SessionId == dokanControlLookup->SessionId);
-      if (isSessionIdMatch && (wcscmp(DokanControl->MountPoint,
-                                      dokanControlLookup->MountPoint) == 0)) {
+          (SessionId == dokanControlLookup->SessionId);
+      if (isSessionIdMatch &&
+          (wcscmp(MountPoint, dokanControlLookup->MountPoint) == 0)) {
         DokanLogInfo(&logger, L"Found entry with matching mount point.");
         mountEntry = mountEntryLookup;
         break;
       }
       DokanLogInfo(&logger, L"Skipping entry with non-matching mount point: %s",
                    dokanControlLookup->MountPoint);
-    } else if (wcscmp(DokanControl->DeviceName,
-                      dokanControlLookup->DeviceName) == 0) {
+    } else if (wcscmp(DeviceName, dokanControlLookup->DeviceName) == 0) {
       DokanLogInfo(&logger, L"Found entry with matching device name: %s",
                    dokanControlLookup->DeviceName);
       mountEntry = mountEntryLookup;
@@ -493,8 +494,9 @@ VOID RemoveMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   // Refetch under MountPointListLock so removal and deletion observe the
   // canonical MountPointListLock -> MOUNT_ENTRY.Resource lock order without
   // racing a concurrent FindMountEntry caller.
-  PMOUNT_ENTRY mountEntry =
-      FindMountEntryLocked(DokanGlobal, DokanControl, /*ExclusiveLock=*/TRUE);
+  PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
+      DokanGlobal, DokanControl->MountPoint, DokanControl->SessionId,
+      DokanControl->DeviceName, /*ExclusiveLock=*/TRUE);
   if (!mountEntry) {
     // Already removed
     ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
@@ -629,8 +631,9 @@ PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   // clang-format on
   ASSERT(KeAreApcsDisabled());
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
-  PMOUNT_ENTRY mountEntry =
-      FindMountEntryLocked(DokanGlobal, DokanControl, ExclusiveLock);
+  PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
+      DokanGlobal, DokanControl->MountPoint, DokanControl->SessionId,
+      DokanControl->DeviceName, ExclusiveLock);
   ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
   return mountEntry;
 }
@@ -643,29 +646,23 @@ _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
                                   __in PUNICODE_STRING DiskDeviceName,
-                                  __in_opt PUNICODE_STRING UNCName,
                                   __in BOOLEAN ExclusiveLock) {
   // clang-format on
-  PMOUNT_ENTRY mountEntry = NULL;
+  ASSERT(KeAreApcsDisabled());
   if (DiskDeviceName == NULL || DiskDeviceName->Buffer == NULL ||
+      DiskDeviceName->Length == 0 ||
       (DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
       DiskDeviceName->Length >
           RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
     return NULL;
   }
-  PDOKAN_CONTROL dokanControl = DokanAllocZero(sizeof(DOKAN_CONTROL));
-  if (dokanControl == NULL) {
-    return NULL;
-  }
-  RtlCopyMemory(dokanControl->DeviceName, DiskDeviceName->Buffer,
-                DiskDeviceName->Length);
-  if (UNCName != NULL && UNCName->Buffer != NULL && UNCName->Length > 0 &&
-      (UNCName->Length % sizeof(WCHAR)) == 0 &&
-      UNCName->Length <= sizeof(dokanControl->UNCName) - sizeof(WCHAR)) {
-    RtlCopyMemory(dokanControl->UNCName, UNCName->Buffer, UNCName->Length);
-  }
-  mountEntry = FindMountEntry(DokanGlobal, dokanControl, ExclusiveLock);
-  DokanFree(dokanControl);
+  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)] =
+      {0};
+  RtlCopyMemory(deviceName, DiskDeviceName->Buffer, DiskDeviceName->Length);
+  ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
+  PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
+      DokanGlobal, L"", DOKAN_GLOBAL_SESSION_ID, deviceName, ExclusiveLock);
+  ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
   return mountEntry;
 }
 
