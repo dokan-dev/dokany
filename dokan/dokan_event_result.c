@@ -133,14 +133,6 @@ static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
   ReleaseDokanOpenInfo(IoEvent);
 
   const ULONG major = IoEvent->EventContext->MajorFunction;
-  if (major == IRP_MJ_WRITE &&
-      IoEvent->EventContext->Operation.Write.RequestLength > 0) {
-    // DokanCompleteWrite does not release DRIVER_CONTEXT_EVENT for staged
-    // writes larger than EVENT_CONTEXT_MAX_SIZE (sys/write.c); skip the early
-    // fallback reply so cancel/timeout cleanup frees that NonPagedPoolNx
-    // buffer instead of leaking it.
-    return;
-  }
   BOOL clearContext =
       major == IRP_MJ_CREATE || (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
 

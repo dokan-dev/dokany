@@ -596,7 +596,7 @@ completes the IRP with user-mode `EventInfo->Status` (`STATUS_SUCCESS`).
 `FsRtlOplockBreakH` and fails with `STATUS_SHARING_VIOLATION`.) Finally,
 `DokanInitializeFcb` (`sys/util/fcb.c:61`) initializes
 `AdvancedFCBHeader.AllocationSize` to `4096`, `DokanCompleteWrite`
-(`sys/write.c:328-347`) updates only `FileSize` (never `AllocationSize`), and
+(`sys/write.c:333-352`) updates only `FileSize` (never `AllocationSize`), and
 `DokanCommonLockControl` (`sys/lock.c:67-72`) only invokes `DokanCheckOplock`
 when `ByteOffset < AllocationSize`, so a byte-range lock at offset `>= 4096` on
 a larger file skips the Read oplock break even while the FCB stays live (without
@@ -616,7 +616,7 @@ and never checks `FILE_RESERVE_OPFILTER` (and
 oplock-request path (`sys/fscontrol.c:207-208, 261-262`) calls
 `FsRtlCheckLockForOplockRequest` with the same stale
 `AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c:61`),
-never updated by `DokanCompleteWrite` (`sys/write.c:328-347`), and refreshed
+never updated by `DokanCompleteWrite` (`sys/write.c:333-352`), and refreshed
 only by `DokanCompleteQueryInformation` (`sys/fileinfo.c:240-271`), allowing
 shared oplock requests to succeed over locks at offset `>= 4096` unless a host
 minifilter queries file size first.
@@ -756,7 +756,7 @@ its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
-(`sys/write.c:330-347`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
+(`sys/write.c:335-352`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
 `FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
 `sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless a
 host minifilter first updates `FileSize` via `FileStandardInformation`
@@ -773,7 +773,7 @@ instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`,
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
 `FileBasicInformation` set (tracked in #1175), `DokanCompleteWrite`
-(`sys/write.c:349`) sets `DOKAN_FILE_CHANGE_LAST_WRITE` without
+(`sys/write.c:354`) sets `DOKAN_FILE_CHANGE_LAST_WRITE` without
 `DokanDispatchCleanup` (`sys/cleanup.c:147-150`) ever clearing it (emitting
 spurious `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes
 while the FCB stays live, tracked in #1333), and `DokanDispatchDirectoryControl`
@@ -1769,9 +1769,9 @@ pointer-relative writes append at the new EOF.
 (`dokan/dokan.h:852-858`) passes `Offset` by value with no out-parameter for
 the resolved end offset, so `dokan/write.c:131-133` sets
 `Operation.Write.CurrentByteOffset` to `ByteOffset + writtenLength`
-(`-1 + writtenLength`), and `DokanCompleteWrite` (`sys/write.c:355-360`) stores
+(`-1 + writtenLength`), and `DokanCompleteWrite` (`sys/write.c:360-367`) stores
 that value directly in `fileObject->CurrentByteOffset` (also leaving
-`AdvancedFCBHeader.FileSize` stale in `sys/write.c:330-347`).
+`AdvancedFCBHeader.FileSize` stale in `sys/write.c:335-352`).
 
 **Covered Tests:**
 

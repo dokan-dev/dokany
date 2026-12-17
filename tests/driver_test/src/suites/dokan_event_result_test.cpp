@@ -677,9 +677,9 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(io_event.FallbackContext, 0u);
   }
 
-  // Staged large IRP_MJ_WRITE (RequestLength > 0) skips recording a fallback
-  // reply so the driver's cancel/timeout path frees DRIVER_CONTEXT_EVENT;
-  // inline IRP_MJ_WRITE (RequestLength == 0) still records the fallback reply.
+  // Both staged large IRP_MJ_WRITE (RequestLength > 0, whose staged
+  // DRIVER_CONTEXT_EVENT is released by DokanCompleteWrite) and inline
+  // IRP_MJ_WRITE (RequestLength == 0) record the fallback reply.
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
@@ -695,8 +695,10 @@ TEST(DokanEventResultSuite,
         DokanPrepareDispatchResult(&io_event, 0, /*UseExtraMemoryPool=*/FALSE,
                                    /*ClearNonPoolBuffer=*/TRUE, nullptr));
     EXPECT_EQ(g_stub.release_open_info_calls, 1);
-    EXPECT_FALSE(DokanHasPendingEventReply(&io_event));
-    EXPECT_FALSE(io_event.HasFallbackStatus);
+    EXPECT_TRUE(DokanHasPendingEventReply(&io_event));
+    EXPECT_TRUE(io_event.HasFallbackStatus);
+    EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
+    EXPECT_EQ(io_event.FallbackContext, 0x5555u);
     EXPECT_EQ(io_event.EventResult, nullptr);
   }
   {
