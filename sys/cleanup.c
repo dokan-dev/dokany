@@ -87,15 +87,21 @@ static VOID DokanCleanupDiskFileObject(__in PREQUEST_CONTEXT RequestContext,
   if (!isKeepalive) {
     return;
   }
-  PDokanVCB vcb = (PDokanVCB)ReadPointerAcquire(
-      (PVOID const volatile *)&RequestContext->Dcb->Vcb);
-  if (vcb != NULL && !IsUnmountPendingVcb(vcb)) {
+  PDEVICE_OBJECT volDeviceObject =
+      DokanTryReferenceVcbDevice(RequestContext->Dcb);
+  if (volDeviceObject != NULL &&
+      !IsUnmountPendingVcb(volDeviceObject->DeviceExtension)) {
     DokanLogInfo(&logger, L"Unmounting due to keepalive close.");
-    DokanUnmount(RequestContext, RequestContext->Dcb);
+    FsRtlEnterFileSystem();
+    DokanEventRelease(RequestContext, volDeviceObject);
+    FsRtlExitFileSystem();
   } else {
     DokanLogInfo(&logger,
                  L"Ignoring keepalive close because unmount is already in"
                  L" progress.");
+  }
+  if (volDeviceObject != NULL) {
+    ObDereferenceObject(volDeviceObject);
   }
 }
 

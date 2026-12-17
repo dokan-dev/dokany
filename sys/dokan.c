@@ -196,8 +196,12 @@ DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement) {
 VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
   WCHAR symbolicLinkBuf[] = DOKAN_GLOBAL_SYMBOLIC_LINK_NAME;
   UNICODE_STRING symbolicLinkName;
+  PDEVICE_OBJECT fsDiskDeviceObject = dokanGlobal->FsDiskDeviceObject;
+  PDEVICE_OBJECT fsCdDeviceObject = dokanGlobal->FsCdDeviceObject;
+  PDEVICE_OBJECT deviceObject = dokanGlobal->DeviceObject;
 
-  KeSetEvent(&dokanGlobal->KillDeleteDeviceEvent, 0, FALSE);
+  DokanStopSystemThread(&dokanGlobal->KillDeleteDeviceEvent,
+                        &dokanGlobal->DeviceDeleteThread);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   DokanDrainSessionMountPoints(dokanGlobal);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -205,15 +209,18 @@ VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
   RtlInitUnicodeString(&symbolicLinkName, symbolicLinkBuf);
   IoDeleteSymbolicLink(&symbolicLinkName);
 
-  IoUnregisterFileSystem(dokanGlobal->FsDiskDeviceObject);
-  IoUnregisterFileSystem(dokanGlobal->FsCdDeviceObject);
+  IoUnregisterFileSystem(fsDiskDeviceObject);
+  IoUnregisterFileSystem(fsCdDeviceObject);
 
-  IoDeleteDevice(dokanGlobal->FsDiskDeviceObject);
-  IoDeleteDevice(dokanGlobal->FsCdDeviceObject);
-  IoDeleteDevice(dokanGlobal->DeviceObject);
+  // Delete ERESOURCEs embedded in deviceObject->DeviceExtension before
+  // IoDeleteDevice can free dokanGlobal.
   ExDeleteResourceLite(&dokanGlobal->Resource);
   ExDeleteResourceLite(&dokanGlobal->MountPointListLock);
   ExDeleteResourceLite(&dokanGlobal->MountManagerLock);
+
+  IoDeleteDevice(fsDiskDeviceObject);
+  IoDeleteDevice(fsCdDeviceObject);
+  IoDeleteDevice(deviceObject);
 }
 
 static RTL_GENERIC_COMPARE_RESULTS
@@ -288,7 +295,11 @@ Return Value:
 
   // Initialize log entry list first before any log.
   InitializeListHead(&g_DokanLogEntryList.Log);
-  ExInitializeResourceLite(&g_DokanLogEntryList.Resource);
+  status = ExInitializeResourceLite(&g_DokanLogEntryList.Resource);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_NO_CACHE_LOG("ExInitializeResourceLite failed for log cache");
+    return status;
+  }
 
 #if DBG
   DOKAN_LOG_("ver.%x, %s %s", DOKAN_DRIVER_VERSION, __DATE__,
@@ -297,7 +308,8 @@ Return Value:
 
   status = DokanCreateGlobalDiskDevice(DriverObject, &dokanGlobal);
 
-  if (NT_ERROR(status)) {
+  if (!NT_SUCCESS(status)) {
+    DokanShutdownLogCache();
     return status;
   }
   //
@@ -361,9 +373,10 @@ Return Value:
       FsRtlRegisterFileSystemFilterCallbacks(DriverObject, &filterCallbacks);
 
   if (!NT_SUCCESS(status)) {
-    CleanupGlobalDiskDevice(dokanGlobal);
     DOKAN_LOG_("  FsRtlRegisterFileSystemFilterCallbacks returned 0x%x %s",
               status, DokanGetNTSTATUSStr(status));
+    CleanupGlobalDiskDevice(dokanGlobal);
+    DokanShutdownLogCache();
     return status;
   }
 
@@ -371,6 +384,7 @@ Return Value:
   if (g_DokanFcbAvlNodeSize == 0) {
     DOKAN_LOG("DokanProbeFcbAvlNodeSize failed");
     CleanupGlobalDiskDevice(dokanGlobal);
+    DokanShutdownLogCache();
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
@@ -394,6 +408,7 @@ Return Value:
         ExDeleteLookasideListEx(lookasideLists[j - 1].List);
       }
       CleanupGlobalDiskDevice(dokanGlobal);
+      DokanShutdownLogCache();
       return STATUS_INSUFFICIENT_RESOURCES;
     }
   }
@@ -441,15 +456,16 @@ Return Value:
 
 {
 
-  PDEVICE_OBJECT deviceObject = DriverObject->DeviceObject;
-  PDOKAN_GLOBAL dokanGlobal;
-
   PAGED_CODE();
 
-  dokanGlobal = deviceObject->DeviceExtension;
-  if (GetIdentifierType(dokanGlobal) == DGL) {
-    DOKAN_LOG("Delete Global DeviceObject");
-    CleanupGlobalDiskDevice(dokanGlobal);
+  for (PDEVICE_OBJECT deviceObject = DriverObject->DeviceObject;
+       deviceObject != NULL; deviceObject = deviceObject->NextDevice) {
+    if (deviceObject->DeviceExtension != NULL &&
+        GetIdentifierType(deviceObject->DeviceExtension) == DGL) {
+      DOKAN_LOG("Delete Global DeviceObject");
+      CleanupGlobalDiskDevice(deviceObject->DeviceExtension);
+      break;
+    }
   }
 
   ExDeleteLookasideListEx(&DokanIrpEntryLookasideList);
@@ -458,7 +474,8 @@ Return Value:
   ExDeleteLookasideListEx(&g_DokanFCBLookasideList);
   ExDeleteLookasideListEx(&g_DokanFcbAvlNodeLookasideList);
 
-  DOKAN_LOG("All resources released");
+  DokanShutdownLogCache();
+  DOKAN_NO_CACHE_LOG("All resources released");
 }
 
 NTSTATUS
@@ -934,11 +951,13 @@ void OplockDebugRecordAtomicRequest(PDokanFCB Fcb) {
   InterlockedIncrement(&Fcb->OplockDebugInfo.AtomicRequestCount);
 }
 
-VOID RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine, PVOID StartContext) {
-  HANDLE handle;
-  PKTHREAD thread;
+NTSTATUS DokanStartSystemThread(
+    _In_ PKSTART_ROUTINE StartRoutine, _In_opt_ PVOID StartContext,
+    _In_opt_ PKEVENT StopEvent,
+    _Outptr_result_nullonfailure_ PKTHREAD *Thread) {
+  *Thread = NULL;
+  HANDLE handle = NULL;
   OBJECT_ATTRIBUTES objectAttribs;
-
   InitializeObjectAttributes(&objectAttribs, NULL, OBJ_KERNEL_HANDLE, NULL,
                              NULL);
   NTSTATUS status =
@@ -946,14 +965,40 @@ VOID RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine, PVOID StartContext) {
                            NULL, StartRoutine, StartContext);
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("PsCreateSystemThread failed: 0x%X %s", status,
-              DokanGetNTSTATUSStr(status));
-  } else {
-    ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, NULL, KernelMode,
-                              &thread, NULL);
-    ZwClose(handle);
-    KeWaitForSingleObject(thread, Executive, KernelMode, FALSE, NULL);
-    ObDereferenceObject(thread);
+               DokanGetNTSTATUSStr(status));
+    return status;
   }
+
+  PKTHREAD threadObject = NULL;
+  status = ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, *PsThreadType,
+                                     KernelMode, (PVOID *)&threadObject, NULL);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("ObReferenceObjectByHandle failed: 0x%X %s", status,
+               DokanGetNTSTATUSStr(status));
+    if (StopEvent != NULL) {
+      KeSetEvent(StopEvent, 0, FALSE);
+    }
+    (VOID) ZwWaitForSingleObject(handle, FALSE, NULL);
+    ZwClose(handle);
+    return status;
+  }
+
+  ZwClose(handle);
+  *Thread = threadObject;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine,
+                     _In_opt_ PVOID StartContext) {
+  PKTHREAD thread = NULL;
+  NTSTATUS status =
+      DokanStartSystemThread(StartRoutine, StartContext, NULL, &thread);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  KeWaitForSingleObject(thread, Executive, KernelMode, FALSE, NULL);
+  ObDereferenceObject(thread);
+  return STATUS_SUCCESS;
 }
 
 VOID DokanStopSystemThread(__in PKEVENT StopEvent, __inout PKTHREAD *Thread) {

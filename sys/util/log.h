@@ -68,6 +68,15 @@ BOOLEAN IsLogCacheEnabled(_In_opt_ PVOID RequestContext);
 // global caching if not already.
 VOID IncrementVcbLogCacheCount();
 
+// Decrement the active volume count for driver log caching (paired once per
+// mount via Dcb->LogCacheCounted).
+VOID DecrementVcbLogCacheCount(VOID);
+
+// Disable driver log caching, free any queued entries, and delete the global
+// log cache resource. Must be called at PASSIVE_LEVEL during DriverUnload or
+// DriverEntry failure cleanup with no subsequent cached logs.
+VOID DokanShutdownLogCache(VOID);
+
 // Stringify variable name
 #define STR(x) #x
 

@@ -36,12 +36,15 @@ VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry) {
     IoFreeWorkItem(IrpEntry->CancelWorkItem);
     IrpEntry->CancelWorkItem = NULL;
   }
+  PEX_RUNDOWN_REF cancelWorkRundown = NULL;
   if (IrpEntry->CancelRundownAcquired) {
     IrpEntry->CancelRundownAcquired = FALSE;
-    ExReleaseRundownProtection(
-        &IrpEntry->RequestContext.Dcb->CancelWorkRundown);
+    cancelWorkRundown = &IrpEntry->RequestContext.Dcb->CancelWorkRundown;
   }
   ExFreeToLookasideListEx(&DokanIrpEntryLookasideList, IrpEntry);
+  if (cancelWorkRundown != NULL) {
+    ExReleaseRundownProtection(cancelWorkRundown);
+  }
 }
 
 // Completes a canceled or failed IRP_MJ_CREATE at PASSIVE_LEVEL without holding
@@ -965,7 +968,9 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     DokanLogInfo(
         &logger,
         L"Unmounting to avoid hanging requests due to incorrect usage.");
-    DokanUnmount(RequestContext, RequestContext->Dcb);
+    // Defer off-thread because DokanDiskUserFsRequest holds Dcb->RemoveLock
+    // across DokanCompleteIrp.
+    DokanQueueDeferredRelease(RequestContext->Dcb);
   }
   return result;
 }
@@ -1108,9 +1113,10 @@ static VOID SetupDirectoryReparseMountPoint(
   // Set our existing directory path as reparse point outside
   // IoVerifyVolume/DokanMountVolume because MountManager also calls
   // IoVerifyVolume on the device, which would deadlock on the MountManager DB.
-  NTSTATUS status = SendDirectoryFsctl(RequestContext, mountPointCopy,
-                                       FSCTL_SET_REPARSE_POINT, setReparseInput,
-                                       setReparseInputLength);
+  NTSTATUS status = SendDirectoryFsctl(
+      RequestContext->DeviceObject->DriverObject, RequestContext,
+      mountPointCopy, FSCTL_SET_REPARSE_POINT, setReparseInput,
+      setReparseInputLength);
   DokanFree(setReparseInput);
   if (NT_SUCCESS(status)) {
     NotifyDirectoryMountPointCreated(Dcb, mountPointCopy);
@@ -1604,6 +1610,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   if (dcb->DispatchDriverLogs) {
     IncrementVcbLogCacheCount();
+    InterlockedExchange(&dcb->LogCacheCounted, 1);
   }
 
   // This has 2 effects that differ from legacy behavior: (1) try to get rid of

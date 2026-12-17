@@ -183,6 +183,37 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel - Fix `DEVICE_OBJECT`, `ERESOURCE`, per-stream context, and log-cache
+  teardown leaks and synchronize `Dcb->Vcb` access ahead of retiring
+  `DeleteDeviceDelayed`: add `DokanTryReferenceVcbDevice` (routing
+  `DokanUnmount`, `DokanCleanupDiskFileObject`, `MaybeUnmountOldDrive`,
+  `IsUnmountPending`, and `DokanCreateMountPointSysProc` through it, and holding
+  `Dcb->RemoveLock` directly across `IsMounted`), guard `DokanDiskUserFsRequest`
+  with `Dcb->RemoveLock` (mapping `STATUS_DELETE_PENDING` to
+  `STATUS_NO_SUCH_DEVICE`, pinning and releasing the volume device across
+  `FSCTL_EVENT_RELEASE`), defer `badUsageByCaller` unmount via a pre-allocated
+  `Dcb->DeferredReleaseWorkItem` work item, serialize and reorder
+  `DokanMountVolume` with `FindMountEntryByName` and fail-before-publish cleanup
+  (changing `DokanStartFcbGarbageCollector` to return `NTSTATUS`, adding a
+  dedicated `Vcb->FcbGarbageCollectorStopEvent`, and resetting `Dcb->KillEvent`
+  on `DokanStartCheckThread` so failed mounts stay retryable without signaling
+  `Dcb->ReleaseEvent`), remove the five unbalanced `ObReferenceObject`
+  self-pins, drop the `IopMountVolume`-transferred `Vcb->TargetDeviceObject`
+  reference on teardown, call
+  `FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader)`, delete
+  `Dcb->Resource` and clear `VPB_MOUNTED`, set `VPB_REMOVE_PENDING`, and clear
+  `Vpb->DeviceObject` under `IoAcquireVpbSpinLock` before `IoDeleteDevice`,
+  clean up `VolumeDeviceObject == NULL` entries and failed
+  `DokanSetVolumeSecurity` devices, track `VcbLogCacheCount` with atomic
+  `Dcb->LogCacheCounted`, check all `ExInitializeResourceLite`,
+  `DokanStartDeleteDeviceThread`, and `ObReferenceObjectByHandle` calls
+  (returning `NTSTATUS` from `RunAsSystem`), join `DeviceDeleteThread` and
+  delete global `ERESOURCE`s before `IoDeleteDevice`, make `DokanUnload`
+  NULL/extension-safe, add `DokanShutdownLogCache`, reorder `DokanFreeIrpEntry`
+  so lookaside free precedes `ExReleaseRundownProtection`, pass an explicit
+  `PDRIVER_OBJECT` to `SendDirectoryFsctl` (guarding `RequestContext` and
+  `DriverObject == NULL`), and fix `_Out_` SAL on `DokanBuildRequestContext`
+  (#1524).
 - Kernel - Guard `Dcb->MountPoint`, `Dcb->PersistentSymbolicLinkName`, and
   `Dcb->MountPointDetermined` with `Dcb->Resource` (fixing the
   `IOCTL_MOUNTDEV_LINK_CREATED` use-after-free in #1572), replace the broken

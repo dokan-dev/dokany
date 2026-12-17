@@ -265,14 +265,14 @@ typedef struct _DokanDiskControlBlock {
 
   FSD_IDENTIFIER Identifier;
 
-  // Guards VolumeLabel, PersistentSymbolicLinkName, MountPoint, and
-  // MountPointDetermined. Acquire inside a critical region at <= APC_LEVEL
-  // (PASSIVE_LEVEL when calling RtlEqualUnicodeString or logging). Lock order:
-  // DokanGlobal->Resource -> Dcb->Resource -> DokanGlobal->MountPointListLock
-  // -> MOUNT_ENTRY.Resource (and DokanGlobal->MountManagerLock ->
-  // Dcb->Resource). Never hold across Mount Manager IOCTLs, Zw*/Io*
-  // symbolic-link calls, RunAsSystem, InsertDeviceToDelete, or
-  // DokanEventRelease.
+  // Guards VolumeLabel, PersistentSymbolicLinkName, MountPoint,
+  // MountPointDetermined, and MountClaimed. Acquire inside a critical region at
+  // <= APC_LEVEL (PASSIVE_LEVEL when calling RtlEqualUnicodeString or logging).
+  // Lock order: DokanGlobal->Resource -> Dcb->Resource ->
+  // DokanGlobal->MountPointListLock -> MOUNT_ENTRY.Resource (and
+  // DokanGlobal->MountManagerLock -> Dcb->Resource). Never hold across Mount
+  // Manager IOCTLs, Zw*/Io* symbolic-link calls, RunAsSystem,
+  // InsertDeviceToDelete, or DokanEventRelease.
   ERESOURCE Resource;
 
   PDOKAN_GLOBAL Global;
@@ -348,6 +348,16 @@ typedef struct _DokanDiskControlBlock {
   ULONG SessionId;
   IO_REMOVE_LOCK RemoveLock;
   EX_RUNDOWN_REF CancelWorkRundown;
+  // Pre-allocated work item claimed once via InterlockedExchangePointer to
+  // defer DokanEventRelease off threads that already hold RemoveLock.
+  PIO_WORKITEM DeferredReleaseWorkItem;
+  // Atomic once-flag set alongside IncrementVcbLogCacheCount so cleanup drops
+  // g_DokanVcbDriverLogCacheCount at most once, including on unmounted failure.
+  volatile LONG LogCacheCounted;
+  // Guarded by Dcb->Resource; set while DokanMountVolume owns a mount attempt,
+  // cleared on unwind before publication, and left set after a successful
+  // mount.
+  BOOLEAN MountClaimed;
 
   // If true, we know the requested mount point is occupied by a dokan drive we
   // can't remove, so force the mount manager to auto-assign a different drive
@@ -468,6 +478,10 @@ typedef struct _DokanVolumeControlBlock {
 
   ERESOURCE Resource;
   PDEVICE_OBJECT DeviceObject;
+  // Reference transferred by IopMountVolume on NT_SUCCESS from
+  // DokanMountVolume (IrpSp->Parameters.MountVolume.DeviceObject). Dropped
+  // after deleting both the volume and disk device objects.
+  PDEVICE_OBJECT TargetDeviceObject;
   PDokanDCB Dcb;
 
   // Avl Table storing the DokanFCB instances.
@@ -498,6 +512,7 @@ typedef struct _DokanVolumeControlBlock {
   LONG64 ValidFcbMask;
 
   PKTHREAD FcbGarbageCollectorThread;
+  KEVENT FcbGarbageCollectorStopEvent;
   LIST_ENTRY FcbGarbageList;
   KEVENT FcbGarbageListNotEmpty;
 
@@ -940,7 +955,7 @@ DOKAN_DISPATCH DokanBuildRequest;
 // canceled or we lose the ownership.
 NTSTATUS DokanBuildRequestContext(_In_ PDEVICE_OBJECT DeviceObject,
                                   _In_ PIRP Irp, BOOLEAN IsTopLevelIrp,
-                                  _Outptr_ PREQUEST_CONTEXT RequestContext);
+                                  _Out_ PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanDispatchClose(__in PREQUEST_CONTEXT RequestContext);
@@ -1262,12 +1277,14 @@ PCHAR CreateRemoveReparsePointRequest(__in_opt PREQUEST_CONTEXT RequestContext,
                                       __out PULONG Length);
 
 // Open a Directory path and send a FsControl with the input buffer.
-NTSTATUS SendDirectoryFsctl(__in_opt PREQUEST_CONTEXT RequestContext,
+NTSTATUS SendDirectoryFsctl(__in PDRIVER_OBJECT DriverObject,
+                            __in_opt PREQUEST_CONTEXT RequestContext,
                             __in PUNICODE_STRING Path, __in ULONG Code,
                             __in PCHAR Input, __in ULONG Length);
 
 // Run function as System user and wait that it returns.
-VOID RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine, PVOID StartContext);
+NTSTATUS RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine,
+                     _In_opt_ PVOID StartContext);
 
 NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext);
 NTSTATUS DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext);
@@ -1312,6 +1329,14 @@ PDokanCCB DokanAllocateCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB 
 NTSTATUS
 DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB Ccb);
 
+// Creates a system thread (using OBJ_KERNEL_HANDLE) and captures its
+// referenced PKTHREAD into *Thread. If ObReferenceObjectByHandle fails, signals
+// StopEvent (when provided), waits on the thread handle, and closes it.
+NTSTATUS DokanStartSystemThread(_In_ PKSTART_ROUTINE StartRoutine,
+                                _In_opt_ PVOID StartContext,
+                                _In_opt_ PKEVENT StopEvent,
+                                _Outptr_result_nullonfailure_ PKTHREAD *Thread);
+
 // Signals StopEvent, waits for *Thread to terminate (unless called on *Thread
 // itself), clears *Thread, and drops the thread object reference.
 VOID DokanStopSystemThread(__in PKEVENT StopEvent, __inout PKTHREAD *Thread);
@@ -1332,9 +1357,25 @@ DokanStartEventNotificationThread(__in PDokanDCB Dcb);
 
 VOID DokanStopEventNotificationThread(__in PDokanDCB Dcb);
 
+// Signals Vcb->FcbGarbageCollectorStopEvent, waits for
+// Vcb->FcbGarbageCollectorThread to exit, flushes pending FCB garbage, and
+// drops the thread reference.
+VOID DokanStopFcbGarbageCollectorThread(__in PDokanVCB Vcb);
+
 VOID DokanUpdateTimeout(__out PLARGE_INTEGER KickCount, __in ULONG Timeout);
 
+// Acquires Dcb->RemoveLock briefly with a local tag, reads Dcb->Vcb with
+// acquire semantics, and returns an Ob-referenced volume DEVICE_OBJECT (or NULL
+// if the DCB is unmounted or RemoveLock is already removed). Safe at
+// <= DISPATCH_LEVEL.
+_Ret_maybenull_ PDEVICE_OBJECT DokanTryReferenceVcbDevice(__in PDokanDCB Dcb);
+
 VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb);
+
+// Claims Dcb->DeferredReleaseWorkItem and queues an asynchronous
+// DokanEventRelease on a system worker thread, pinning the volume device object
+// until the call completes. Safe to call while holding Dcb->RemoveLock.
+VOID DokanQueueDeferredRelease(__in PDokanDCB Dcb);
 
 BOOLEAN IsUnmountPending(__in PDEVICE_OBJECT DeviceObject);
 

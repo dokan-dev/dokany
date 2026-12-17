@@ -193,9 +193,10 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
       Dcb->MountPointDetermined = TRUE;
 
       // Update the mount point in dokan's global list while holding
-      // Dcb->Resource exclusively (matching DokanMountVolume's Dcb->Resource ->
-      // MountPointListLock -> MOUNT_ENTRY.Resource order) so concurrent
-      // updates cannot leave MountEntry out of sync with Dcb->MountPoint.
+      // Dcb->Resource exclusively (following the documented Dcb->Resource ->
+      // MountPointListLock -> MOUNT_ENTRY.Resource lock order in dokan.h) so
+      // concurrent updates cannot leave MountEntry out of sync with
+      // Dcb->MountPoint.
       PMOUNT_ENTRY mountEntry = FindMountEntryByName(
           Dcb->Global, Dcb->DiskDeviceName, /*ExclusiveLock=*/TRUE);
       if (mountEntry != NULL) {
@@ -291,7 +292,7 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_DEVICE_REMOVED;
   }
 
-  vcb = dcb->Vcb;
+  vcb = (PDokanVCB)ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb);
   if (IsUnmountPendingVcb(vcb)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Volume is unmounted so ignore dcb requests");

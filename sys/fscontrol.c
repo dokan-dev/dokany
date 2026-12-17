@@ -678,40 +678,66 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
        RequestContext->IrpSp->FileObject->FsContext2 != NULL)) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
+  PDokanDCB dcb = requestContext.Dcb;
+  NTSTATUS lockStatus =
+      IoAcquireRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
+  if (!NT_SUCCESS(lockStatus)) {
+    return (lockStatus == STATUS_DELETE_PENDING) ? STATUS_NO_SUCH_DEVICE
+                                                 : lockStatus;
+  }
   // TODO: Fake the request target the Vcb until we migrate the
   // following function to expected being called to a Dcb.
-  requestContext.Vcb = (PDokanVCB)ReadPointerAcquire(
-      (PVOID const volatile *)&requestContext.Dcb->Vcb);
+  requestContext.Vcb =
+      (PDokanVCB)ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb);
   NTSTATUS authStatus = DokanAuthorizeDiskControlCaller(&requestContext);
   if (!NT_SUCCESS(authStatus)) {
+    IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
     return authStatus;
   }
+  if (fsControlCode == FSCTL_EVENT_RELEASE) {
+    if (requestContext.Vcb == NULL) {
+      IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
+      return STATUS_INVALID_PARAMETER;
+    }
+    PDEVICE_OBJECT volDeviceObject = requestContext.Vcb->DeviceObject;
+    ObReferenceObject(volDeviceObject);
+    IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
+    NTSTATUS releaseStatus =
+        DokanEventRelease(&requestContext, volDeviceObject);
+    ObDereferenceObject(volDeviceObject);
+    return releaseStatus;
+  }
+
+  NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
   switch (fsControlCode) {
     case FSCTL_EVENT_PROCESS_N_PULL:
-      return DokanProcessAndPullEvents(&requestContext);
-    case FSCTL_EVENT_RELEASE:
-      if (requestContext.Vcb == NULL) {
-        return STATUS_INVALID_PARAMETER;
-      }
-      return DokanEventRelease(&requestContext,
-                               requestContext.Vcb->DeviceObject);
+      status = DokanProcessAndPullEvents(&requestContext);
+      break;
     case FSCTL_EVENT_WRITE:
-      return DokanEventWrite(&requestContext);
+      status = DokanEventWrite(&requestContext);
+      break;
     case FSCTL_ACTIVATE_KEEPALIVE:
-      return DokanActivateKeepalive(&requestContext);
+      status = DokanActivateKeepalive(&requestContext);
+      break;
     case FSCTL_GET_VOLUME_METRICS:
-      return DokanGetVolumeMetrics(&requestContext);
+      status = DokanGetVolumeMetrics(&requestContext);
+      break;
     case FSCTL_NOTIFY_PATH:
-      return DokanHandleNotifyPath(&requestContext);
+      status = DokanHandleNotifyPath(&requestContext);
+      break;
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
     case FSCTL_RESET_TIMEOUT:
-      return DokanResetPendingIrpTimeout(&requestContext);
+      status = DokanResetPendingIrpTimeout(&requestContext);
+      break;
     case FSCTL_GET_ACCESS_TOKEN:
-      return DokanGetAccessToken(&requestContext);
+      status = DokanGetAccessToken(&requestContext);
+      break;
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
     default:
-      return STATUS_INVALID_DEVICE_REQUEST;
+      break;
   }
+  IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
+  return status;
 }
 
 NTSTATUS
@@ -804,16 +830,15 @@ PCHAR CreateRemoveReparsePointRequest(PREQUEST_CONTEXT RequestContext,
   return (PCHAR)reparseData;
 }
 
-NTSTATUS SendDirectoryFsctl(PREQUEST_CONTEXT RequestContext,
-                            PUNICODE_STRING Path, ULONG Code, PCHAR Input,
-                            ULONG Length) {
-  UNREFERENCED_PARAMETER(RequestContext);
+NTSTATUS SendDirectoryFsctl(__in PDRIVER_OBJECT DriverObject,
+                            __in_opt PREQUEST_CONTEXT RequestContext,
+                            __in PUNICODE_STRING Path, __in ULONG Code,
+                            __in PCHAR Input, __in ULONG Length) {
   HANDLE handle = 0;
   PUNICODE_STRING directoryStr = NULL;
   NTSTATUS status = STATUS_SUCCESS;
   PIRP topLevelIrp = NULL;
-  DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
-                    IRP_MJ_FILE_SYSTEM_CONTROL);
+  DOKAN_INIT_LOGGER(logger, DriverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
 
   __try {
     // Convert Dcb MountPoint \DosDevices\C:\foo to \??\C:\foo
@@ -826,7 +851,7 @@ NTSTATUS SendDirectoryFsctl(PREQUEST_CONTEXT RequestContext,
       __leave;
     }
 
-    if (RequestContext->IsTopLevelIrp) {
+    if (RequestContext != NULL && RequestContext->IsTopLevelIrp) {
       topLevelIrp = IoGetTopLevelIrp();
       IoSetTopLevelIrp(NULL);
     }
@@ -880,9 +905,8 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   PDokanDCB dcb = NULL;
   PDokanVCB vcb = NULL;
   PVPB vpb = NULL;
-  DOKAN_CONTROL dokanControl;
   PMOUNT_ENTRY mountEntry = NULL;
-  PDEVICE_OBJECT volDeviceObject;
+  PDEVICE_OBJECT volDeviceObject = NULL;
   PDRIVER_OBJECT driverObject = RequestContext->DeviceObject->DriverObject;
   NTSTATUS status = STATUS_UNRECOGNIZED_VOLUME;
   // Note: this can't live on DOKAN_GLOBAL because we can't reliably access that
@@ -892,8 +916,9 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   DOKAN_INIT_LOGGER(logger, driverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
   DOKAN_LOG_FINE_IRP(RequestContext, "Mounting disk device.");
 
-  PDEVICE_OBJECT currentDeviceObject =
+  PDEVICE_OBJECT targetDeviceObject =
       RequestContext->IrpSp->Parameters.MountVolume.DeviceObject;
+  PDEVICE_OBJECT currentDeviceObject = targetDeviceObject;
   PDEVICE_OBJECT lowerDeviceObject = NULL;
   while (currentDeviceObject != NULL) {
     // Only inspect DeviceExtension after verifying the device belongs to this
@@ -954,130 +979,203 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   BOOLEAN isNetworkFileSystem = DokanIsNetworkFileSystem(dcb->VolumeDeviceType);
+  BOOLEAN mountClaimed = FALSE;
+  BOOLEAN criticalRegionEntered = FALSE;
+  BOOLEAN vcbResourceInitialized = FALSE;
+  BOOLEAN notifySyncInitialized = FALSE;
+  BOOLEAN volumeHeaderInitialized = FALSE;
+  BOOLEAN timeoutThreadStarted = FALSE;
+  BOOLEAN gcThreadStarted = FALSE;
+  BOOLEAN published = FALSE;
 
-  KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&dcb->Resource, TRUE);
-  DokanLogInfo(&logger,
-               L"Mounting volume using MountPoint \"%wZ\" device \"%wZ\"",
-               dcb->MountPoint, dcb->DiskDeviceName);
-  ExReleaseResourceLite(&dcb->Resource);
-  KeLeaveCriticalRegion();
-
-  if (!isNetworkFileSystem) {
-    status = IoCreateDevice(driverObject,               // DriverObject
-                            sizeof(DokanVCB),           // DeviceExtensionSize
-                            NULL,                       // DeviceName
-                            dcb->VolumeDeviceType,      // DeviceType
-                            dcb->DeviceCharacteristics, // DeviceCharacteristics
-                            FALSE,                      // Not Exclusive
-                            &volDeviceObject);          // DeviceObject
-  } else {
-    status = IoCreateDeviceSecure(
-        driverObject,               // DriverObject
-        sizeof(DokanVCB),           // DeviceExtensionSize
-        dcb->DiskDeviceName,        // DeviceName
-        dcb->VolumeDeviceType,      // DeviceType
-        dcb->DeviceCharacteristics, // DeviceCharacteristics
-        FALSE,                      // Not Exclusive
-        &sddl,                      // Default SDDL String
-        NULL,                       // Device Class GUID
-        &volDeviceObject);          // DeviceObject
-  }
-
-  if (!NT_SUCCESS(status)) {
-    return DokanLogError(&logger, status, L"IoCreateDevice failed.");
-  }
-
-  vcb = volDeviceObject->DeviceExtension;
-  vcb->Identifier.Type = VCB;
-  vcb->Identifier.Size = sizeof(DokanVCB);
-
-  vcb->DeviceObject = volDeviceObject;
-  vcb->Dcb = dcb;
-  vcb->ResourceLogger.DriverObject = driverObject;
-  vcb->ValidFcbMask = 0xffffffffffffffff;
-
-  status = ExInitializeResourceLite(&vcb->Resource);
-  if (!NT_SUCCESS(status)) {
-    IoDeleteDevice(volDeviceObject);
-    return DokanLogError(&logger, status,
-                         L"Failed to initialize VCB resource.");
-  }
-
-  RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
-                               DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
-
-  InitializeListHead(&vcb->DirNotifyList);
   __try {
-    FsRtlNotifyInitializeSync(&vcb->NotifySync);
-  } __except (GetExceptionCode() == STATUS_INSUFFICIENT_RESOURCES
-                  ? EXCEPTION_EXECUTE_HANDLER
-                  : EXCEPTION_CONTINUE_SEARCH) {
-    status = GetExceptionCode();
-    ExDeleteResourceLite(&vcb->Resource);
-    IoDeleteDevice(volDeviceObject);
-    return DokanLogError(&logger, status,
-                         L"Failed to initialize VCB notify sync.");
-  }
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&dcb->Resource, TRUE);
+    if (dcb->MountClaimed ||
+        ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL ||
+        IsDeletePending(dcb->DeviceObject)) {
+      ExReleaseResourceLite(&dcb->Resource);
+      KeLeaveCriticalRegion();
+      status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
+                             L"This is a remount try of the device.");
+      __leave;
+    }
+    dcb->MountClaimed = TRUE;
+    mountClaimed = TRUE;
+    DokanLogInfo(&logger,
+                 L"Mounting volume using MountPoint \"%wZ\" device \"%wZ\"",
+                 dcb->MountPoint, dcb->DiskDeviceName);
+    ExReleaseResourceLite(&dcb->Resource);
+    KeLeaveCriticalRegion();
 
-  ExInitializeFastMutex(&vcb->AdvancedFCBHeaderMutex);
+    if (!isNetworkFileSystem) {
+      status =
+          IoCreateDevice(driverObject,                // DriverObject
+                         sizeof(DokanVCB),            // DeviceExtensionSize
+                         NULL,                        // DeviceName
+                         dcb->VolumeDeviceType,       // DeviceType
+                         dcb->DeviceCharacteristics,  // DeviceCharacteristics
+                         FALSE,                       // Not Exclusive
+                         &volDeviceObject);           // DeviceObject
+    } else {
+      status = IoCreateDeviceSecure(
+          driverObject,                // DriverObject
+          sizeof(DokanVCB),            // DeviceExtensionSize
+          dcb->DiskDeviceName,         // DeviceName
+          dcb->VolumeDeviceType,       // DeviceType
+          dcb->DeviceCharacteristics,  // DeviceCharacteristics
+          FALSE,                       // Not Exclusive
+          &sddl,                       // Default SDDL String
+          NULL,                        // Device Class GUID
+          &volDeviceObject);           // DeviceObject
+    }
 
-  FsRtlSetupAdvancedHeader(&vcb->VolumeFileHeader,
-                           &vcb->AdvancedFCBHeaderMutex);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status, L"IoCreateDevice failed.");
+      __leave;
+    }
 
-  if (vcb->Dcb->FcbGarbageCollectionIntervalMs != 0) {
+    vcb = volDeviceObject->DeviceExtension;
+    vcb->Identifier.Type = VCB;
+    vcb->Identifier.Size = sizeof(DokanVCB);
+
+    vcb->DeviceObject = volDeviceObject;
+    // Owned by IopMountVolume until this routine returns NT_SUCCESS; do not
+    // dereference on error exits.
+    vcb->TargetDeviceObject = targetDeviceObject;
+    vcb->Dcb = dcb;
+    vcb->ResourceLogger.DriverObject = driverObject;
+    vcb->ValidFcbMask = 0xffffffffffffffff;
+
+    status = ExInitializeResourceLite(&vcb->Resource);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status, L"Failed to initialize VCB resource.");
+      __leave;
+    }
+    vcbResourceInitialized = TRUE;
+
+    RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
+                                 DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
+
+    InitializeListHead(&vcb->DirNotifyList);
+    __try {
+      FsRtlNotifyInitializeSync(&vcb->NotifySync);
+      notifySyncInitialized = TRUE;
+    } __except (GetExceptionCode() == STATUS_INSUFFICIENT_RESOURCES
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+      status = GetExceptionCode();
+      DokanLogError(&logger, status, L"Failed to initialize VCB notify sync.");
+      __leave;
+    }
+
+    ExInitializeFastMutex(&vcb->AdvancedFCBHeaderMutex);
+    FsRtlSetupAdvancedHeader(&vcb->VolumeFileHeader,
+                             &vcb->AdvancedFCBHeaderMutex);
+    volumeHeaderInitialized = TRUE;
+
+    KeInitializeEvent(&vcb->FcbGarbageCollectorStopEvent, NotificationEvent,
+                      FALSE);
+    // Initialize unconditionally so DokanStartFcbGarbageCollector is the sole
+    // reader deciding whether to launch the GC thread.
     InitializeListHead(&vcb->FcbGarbageList);
     KeInitializeEvent(&vcb->FcbGarbageListNotEmpty, SynchronizationEvent,
                       FALSE);
-    DokanStartFcbGarbageCollector(vcb);
-  }
 
-  // Publish dcb->Vcb only after VCB locks, NotifySync, and the optional GC
-  // thread are initialized so a concurrent FSCTL_EVENT_RELEASE cannot miss
-  // stopping the GC thread or observe torn initialization on ARM64.
-  InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, vcb);
+    if (IsDeletePending(dcb->DeviceObject)) {
+      status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
+                             L"This is a remount try of the device.");
+      __leave;
+    }
 
-  vpb = RequestContext->IrpSp->Parameters.MountVolume.Vpb;
-  DokanInitVpb(vpb, vcb->DeviceObject);
+    // Start background threads before acquiring mountEntry->Resource so no
+    // ERESOURCE is held across PsCreateSystemThread or failure-path joins.
+    status = DokanStartCheckThread(dcb);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status, L"DokanStartCheckThread failed.");
+      __leave;
+    }
+    timeoutThreadStarted = TRUE;
 
-  //
-  // Establish user-buffer access method.
-  //
-  SetLongFlag(volDeviceObject->Flags, DO_DIRECT_IO);
-  ClearLongFlag(volDeviceObject->Flags, DO_DEVICE_INITIALIZING);
-  SetLongFlag(vcb->Flags, VCB_MOUNTED);
+    status = DokanStartFcbGarbageCollector(vcb);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status, L"DokanStartFcbGarbageCollector failed.");
+      __leave;
+    }
+    gcThreadStarted = (vcb->FcbGarbageCollectorThread != NULL);
 
-  ObReferenceObject(volDeviceObject);
+    KeEnterCriticalRegion();
+    criticalRegionEntered = TRUE;
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "ExAcquireResourceExclusiveLite dcb resource");
-  ExAcquireResourceExclusiveLite(&dcb->Resource, TRUE);
+    mountEntry = FindMountEntryByName(dcb->Global, dcb->DiskDeviceName,
+                                      /*ExclusiveLock=*/TRUE);
+    if (mountEntry == NULL) {
+      status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
+                             L"MountEntry not found.");
+      __leave;
+    }
+    if (IsDeletePending(dcb->DeviceObject)) {
+      status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
+                             L"This is a remount try of the device.");
+      __leave;
+    }
 
-  // set the device on dokanControl
-  RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
-  RtlCopyMemory(dokanControl.DeviceName, dcb->DiskDeviceName->Buffer,
-                dcb->DiskDeviceName->Length);
-  if (dcb->UNCName != NULL && dcb->UNCName->Buffer != NULL &&
-      dcb->UNCName->Length > 0) {
-    RtlCopyMemory(dokanControl.UNCName, dcb->UNCName->Buffer,
-                  dcb->UNCName->Length);
-  }
-  dokanControl.SessionId = dcb->SessionId;
-  mountEntry =
-      FindMountEntry(dcb->Global, &dokanControl, /*ExclusiveLock=*/TRUE);
-  if (mountEntry != NULL) {
+    // All fallible steps succeeded; initialize VCB/VPB/mount-entry state before
+    // publishing dcb->Vcb (full barrier) and clearing DO_DEVICE_INITIALIZING so
+    // callers opening a named network volume or reading dcb->Vcb never observe
+    // partial state. mountEntry->Resource remains held until after all writes.
+    vpb = RequestContext->IrpSp->Parameters.MountVolume.Vpb;
+    SetLongFlag(volDeviceObject->Flags, DO_DIRECT_IO);
+    SetLongFlag(vcb->Flags, VCB_MOUNTED);
+    DokanInitVpb(vpb, volDeviceObject);
     mountEntry->MountControl.VolumeDeviceObject = volDeviceObject;
     mountEntry->MountControl.MountOptions = dcb->MountOptions;
-    ExReleaseResourceLite(&mountEntry->Resource);
-  } else {
-    ExReleaseResourceLite(&dcb->Resource);
-    return DokanLogError(&logger, STATUS_DEVICE_REMOVED,
-                         L"MountEntry not found.");
+    InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, vcb);
+    ClearLongFlag(volDeviceObject->Flags, DO_DEVICE_INITIALIZING);
+    published = TRUE;
+    status = STATUS_SUCCESS;
+  } __finally {
+    if (mountEntry != NULL) {
+      ExReleaseResourceLite(&mountEntry->Resource);
+    }
+    if (criticalRegionEntered) {
+      KeLeaveCriticalRegion();
+    }
+    if (!published) {
+      if (gcThreadStarted) {
+        DokanStopFcbGarbageCollectorThread(vcb);
+      }
+      if (timeoutThreadStarted) {
+        DokanStopCheckThread(dcb);
+      }
+      if (mountClaimed) {
+        // DokanStartCheckThread resets KillEvent on start and the GC thread
+        // uses its own FcbGarbageCollectorStopEvent, leaving ReleaseEvent and
+        // EventNotificationThread untouched so the DCB remains retryable.
+        KeEnterCriticalRegion();
+        ExAcquireResourceExclusiveLite(&dcb->Resource, TRUE);
+        dcb->MountClaimed = FALSE;
+        ExReleaseResourceLite(&dcb->Resource);
+        KeLeaveCriticalRegion();
+      }
+      if (volumeHeaderInitialized) {
+        FsRtlTeardownPerStreamContexts(&vcb->VolumeFileHeader);
+      }
+      if (notifySyncInitialized) {
+        FsRtlNotifyUninitializeSync(&vcb->NotifySync);
+      }
+      if (vcbResourceInitialized) {
+        ExDeleteResourceLite(&vcb->Resource);
+      }
+      if (volDeviceObject != NULL) {
+        IoDeleteDevice(volDeviceObject);
+      }
+    }
   }
 
-  ExReleaseResourceLite(&dcb->Resource);
-
-  // Start check thread
-  DokanStartCheckThread(dcb);
+  if (!published) {
+    return status;
+  }
 
   BOOLEAN isDriveLetter = DokanIsDcbMountPointDriveLetter(dcb);
   // Create mount point for the volume
