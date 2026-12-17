@@ -228,8 +228,7 @@ typedef struct _DOKAN_IO_EVENT {
    * TRUE when allocating EventResult failed and SendAndPullEventInformation
    * must send a stack-allocated fallback reply carrying FallbackStatus. Remains
    * FALSE for events that expect no kernel reply (such as IRP_MJ_CLOSE and
-   * DOKAN_IRP_LOG_MESSAGE) and for staged IRP_MJ_WRITE events (RequestLength >
-   * 0; see DokanCompleteDispatchError).
+   * DOKAN_IRP_LOG_MESSAGE).
    */
   BOOL HasFallbackStatus;
   /**
@@ -319,10 +318,8 @@ BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
 
 // Replies with Status using a default result buffer and calls EventCompletion.
 // When default-pool allocation fails, calls ReleaseDokanOpenInfo and records a
-// fallback error status on IoEvent (mapping IRP_MJ_CLEANUP to STATUS_SUCCESS,
-// and leaving staged IRP_MJ_WRITE events with RequestLength > 0 without a
-// fallback reply so cancel/timeout cleanup frees DRIVER_CONTEXT_EVENT) so
-// SendAndPullEventInformation sends a stack-allocated error reply.
+// fallback error status on IoEvent (mapping IRP_MJ_CLEANUP to STATUS_SUCCESS)
+// so SendAndPullEventInformation sends a stack-allocated error reply.
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status);
 
 // Allocates and initializes IoEvent->EventResult. On failure, releases FileName
@@ -330,8 +327,8 @@ VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status);
 // STATUS_INSUFFICIENT_RESOURCES on non-default allocation failure when a
 // default result buffer is available (otherwise calls ReleaseDokanOpenInfo and
 // records the fallback error status on IoEvent for a stack-allocated reply,
-// with the same IRP_MJ_CLEANUP and staged IRP_MJ_WRITE rules as
-// DokanCompleteDispatchError), and returns FALSE.
+// with the same IRP_MJ_CLEANUP rule as DokanCompleteDispatchError), and returns
+// FALSE.
 BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
                                 BOOL UseExtraMemoryPool,
                                 BOOL ClearNonPoolBuffer,
