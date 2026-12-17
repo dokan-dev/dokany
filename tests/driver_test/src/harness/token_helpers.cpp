@@ -21,12 +21,16 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/token_helpers.h"
 
+#include "harness/gate.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
 
 #include <sddl.h>
 
+#include <gtest/gtest.h>
+
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -379,6 +383,69 @@ void ScopedThreadImpersonation::Revert() noexcept {
     static_cast<void>(::RevertToSelf());
     active_ = false;
   }
+}
+
+void RunImpersonatedCheck(
+    const char *label, HANDLE primary_or_imp_token, bool is_primary,
+    DWORD timeout_ms,
+    std::function<bool(std::string *detail_out)> check_in_context) {
+  SCOPED_TRACE(label);
+  HANDLE dup = nullptr;
+  if (is_primary) {
+    ASSERT_NE(::DuplicateTokenEx(
+                  primary_or_imp_token, TOKEN_IMPERSONATE | TOKEN_QUERY,
+                  nullptr, SecurityImpersonation, TokenImpersonation, &dup),
+              FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+  } else {
+    ASSERT_NE(
+        ::DuplicateHandle(::GetCurrentProcess(), primary_or_imp_token,
+                          ::GetCurrentProcess(), &dup, 0,
+                          /*bInheritHandle=*/FALSE, DUPLICATE_SAME_ACCESS),
+        FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+  auto imp_token = std::make_shared<fstest::core::UniqueHandle>(dup);
+  auto ok_flag = std::make_shared<std::atomic<bool>>(false);
+  auto detail = std::make_shared<std::string>();
+  ScopedWorker worker(timeout_ms);
+  ASSERT_TRUE(worker.Start([imp_token, is_primary,
+                            check_in_context = std::move(check_in_context),
+                            ok_flag, detail] {
+    ScopedThreadImpersonation imp;
+    if (!imp.Impersonate(imp_token->get(), detail.get())) {
+      return;
+    }
+    if (is_primary) {
+      // Guard against silent SetThreadToken downgrade to
+      // SecurityIdentification (for example if SeImpersonatePrivilege is
+      // absent), which would mask the intended authorization branch.
+      HANDLE thread_tok_raw = nullptr;
+      if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY,
+                            /*OpenAsSelf=*/TRUE, &thread_tok_raw) == FALSE) {
+        *detail = "OpenThreadToken failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+        return;
+      }
+      fstest::core::UniqueHandle thread_tok(thread_tok_raw);
+      SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+      DWORD returned = 0;
+      if (::GetTokenInformation(thread_tok.get(), TokenImpersonationLevel,
+                                &level, sizeof(level), &returned) == FALSE) {
+        *detail = "GetTokenInformation(TokenImpersonationLevel) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+        return;
+      }
+      if (level != SecurityImpersonation) {
+        *detail = "Thread impersonation silently degraded to level " +
+                  std::to_string(static_cast<int>(level));
+        return;
+      }
+    }
+    ok_flag->store(check_in_context(detail.get()), std::memory_order_release);
+  }));
+  ASSERT_TRUE(worker.Join(timeout_ms));
+  EXPECT_TRUE(ok_flag->load(std::memory_order_acquire)) << *detail;
 }
 
 }  // namespace dokan_driver_test

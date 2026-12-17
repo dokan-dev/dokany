@@ -53,7 +53,7 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-17](#gap-17-open-descendant-directory-rename-succeeds) | Open-Descendant Directory Rename Succeeds | Unfiled | Medium |
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-20](#gap-20-ioctl_mountdev_link_created-and-link_deleted-accept-user-mode-callers) | IOCTL_MOUNTDEV_LINK_CREATED and LINK_DELETED Accept User-Mode Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | High |
-| [GAP-21](#gap-21-fsctl_mountpoint_cleanup-lacks-caller-authorization-checks) | FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
+| [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-27](#gap-27-ioctl_volume_get_volume_disk_extents-misreports-bounds-and-extent-length) | IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length | Unfiled | Medium |
 | [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
@@ -441,14 +441,18 @@ Mount Manager instead of sending `IOCTL_MOUNTDEV_LINK_CREATED` from user mode.
 
 ---
 
-### GAP-21: FSCTL_MOUNTPOINT_CLEANUP Lacks Caller Authorization Checks
+### GAP-21: FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers
 
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
-`DokanGlobalUserFsRequest` (`sys/fscontrol.c:442-444`) invokes
-`RemoveSessionDevices` (`sys/event.c:1005-1032`) on `FSCTL_MOUNTPOINT_CLEANUP`
-without verifying caller authorization and returns `STATUS_SUCCESS` to
-unauthorized, sandboxed, and identification-level callers.
+`DokanGlobalUserFsRequest` (`sys/fscontrol.c:381-391`) rejects sandboxed and
+sub-`SecurityImpersonation` callers and scopes cleanup to the caller's logon
+`AuthenticationId` LUID and owner SID (opening verified links with kernel access
+because `IoCreateSymbolicLink` assigns a protected descriptor without `DELETE`
+for non-elevated users), but still returns `STATUS_SUCCESS` to unprivileged and
+filtered-admin callers. Whether to require privileged callers or narrow the test
+contract remains open under `#1401` because unprivileged `DokanCreateFileSystem`
+calls `DokanMountPointsCleanUp` (`dokan/dokan.c:216`).
 
 <!-- markdownlint-disable MD013 -->
 

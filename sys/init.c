@@ -96,8 +96,7 @@ VOID DokanInitIrpList(__in PIRP_LIST IrpList, __in BOOLEAN EventEnabled) {
 
 PDEVICE_ENTRY
 InsertDeviceToDelete(PDOKAN_GLOBAL dokanGlobal, PDEVICE_OBJECT DiskDeviceObject,
-                     PDEVICE_OBJECT VolumeDeviceObject, ULONG SessionId,
-                     PUNICODE_STRING MountPoint) {
+                     PDEVICE_OBJECT VolumeDeviceObject) {
   PDEVICE_ENTRY deviceEntry;
 
   ASSERT(DiskDeviceObject != NULL);
@@ -109,19 +108,6 @@ InsertDeviceToDelete(PDOKAN_GLOBAL dokanGlobal, PDEVICE_OBJECT DiskDeviceObject,
   }
   deviceEntry->DiskDeviceObject = DiskDeviceObject;
   deviceEntry->VolumeDeviceObject = VolumeDeviceObject;
-  deviceEntry->SessionId = SessionId;
-
-  if (SessionId != (ULONG)-1 && MountPoint != NULL &&
-      MountPoint->MaximumLength > 0) {
-    deviceEntry->MountPoint.Buffer = DokanAlloc(MountPoint->MaximumLength);
-    if (deviceEntry->MountPoint.Buffer == NULL) {
-      DOKAN_LOG("MountPoint allocation failed");
-      DokanFree(deviceEntry);
-      return NULL;
-    }
-    deviceEntry->MountPoint.MaximumLength = MountPoint->MaximumLength;
-    RtlUnicodeStringCopy(&deviceEntry->MountPoint, MountPoint);
-  }
 
   InitializeListHead(&deviceEntry->ListEntry);
 
@@ -133,36 +119,6 @@ InsertDeviceToDelete(PDOKAN_GLOBAL dokanGlobal, PDEVICE_OBJECT DiskDeviceObject,
   ExReleaseResourceLite(&dokanGlobal->Resource);
   KeLeaveCriticalRegion();
   return deviceEntry;
-}
-
-PDEVICE_ENTRY
-InsertDcbToDelete(PDokanDCB Dcb, PDEVICE_OBJECT VolumeDeviceObject) {
-#if !DOKAN_ENABLE_OPTIONAL_FSCTLS
-  // Without FSCTL_MOUNTPOINT_CLEANUP / RemoveSessionDevices, no later path
-  // clears a retained SessionId on DeviceDeleteList entries. Reset SessionId
-  // to DOKAN_GLOBAL_SESSION_ID so DeleteDeviceDelayed frees the entry once
-  // both device objects are deleted; a per-session mount point link that could
-  // not be deleted at unmount is then not cleaned up by the driver.
-  Dcb->SessionId = DOKAN_GLOBAL_SESSION_ID;
-#else
-  if (IsFlagOn(Dcb->Flags, DCB_MOUNTPOINT_DELETED)) {
-    DOKAN_LOG("MountPoint has been deleted so reset the sessionid");
-    Dcb->SessionId = DOKAN_GLOBAL_SESSION_ID;
-  }
-#endif  // !DOKAN_ENABLE_OPTIONAL_FSCTLS
-  // Snapshot MountPoint before InsertDeviceToDelete acquires
-  // dokanGlobal->Resource so Dcb->Resource is not nested above it.
-  PUNICODE_STRING mountPointCopy = NULL;
-  if (Dcb->SessionId != DOKAN_GLOBAL_SESSION_ID &&
-      !NT_SUCCESS(DokanCopyDcbMountPoint(Dcb, &mountPointCopy))) {
-    DOKAN_LOG("MountPoint snapshot allocation failed");
-    return NULL;
-  }
-  PDEVICE_ENTRY entry =
-      InsertDeviceToDelete(Dcb->Global, Dcb->DeviceObject, VolumeDeviceObject,
-                           Dcb->SessionId, mountPointCopy);
-  DokanFreeUnicodeString(mountPointCopy);
-  return entry;
 }
 
 BOOLEAN
@@ -185,32 +141,370 @@ InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
 }
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
-PDEVICE_ENTRY FindDeviceForDeleteBySessionId(PDOKAN_GLOBAL dokanGlobal,
-                                             ULONG sessionId) {
-  PLIST_ENTRY listHead = &dokanGlobal->DeviceDeleteList;
-  PLIST_ENTRY entry;
-  PLIST_ENTRY nextEntry;
+// Bounds retained failed-delete per-session symlinks if no caller invokes
+// FSCTL_MOUNTPOINT_CLEANUP. The global budget is shared across logon sessions,
+// with a per-logon cap so one logon session cannot crowd out others.
+#define DOKAN_MAX_SESSION_MOUNT_POINTS 256u
+#define DOKAN_MAX_SESSION_MOUNT_POINTS_PER_LOGON 64u
 
-  if (sessionId == -1) {
-    return NULL;
+typedef struct _SESSION_MOUNT_POINT_ENTRY {
+  LIST_ENTRY ListEntry;
+  ULONG SessionId;
+  LUID AuthenticationId;
+  DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
+  ULONG OwnerSidLength;
+  UNICODE_STRING MountPoint;
+  UNICODE_STRING TargetDeviceName;
+} SESSION_MOUNT_POINT_ENTRY, *PSESSION_MOUNT_POINT_ENTRY;
+
+static BOOLEAN IsValidSessionString(__in_opt const UNICODE_STRING *Str) {
+  return (BOOLEAN)(Str != NULL && Str->Buffer != NULL && Str->Length > 0 &&
+                   Str->Length <= Str->MaximumLength &&
+                   (Str->Length % sizeof(WCHAR)) == 0 &&
+                   Str->Length <= MAXUSHORT - sizeof(WCHAR));
+}
+
+static VOID FreeSessionMountPointEntry(
+    __in_opt PSESSION_MOUNT_POINT_ENTRY Entry) {
+  if (Entry == NULL) {
+    return;
+  }
+  if (Entry->MountPoint.Buffer != NULL) {
+    DokanFree(Entry->MountPoint.Buffer);
+  }
+  if (Entry->TargetDeviceName.Buffer != NULL) {
+    DokanFree(Entry->TargetDeviceName.Buffer);
+  }
+  DokanFree(Entry);
+}
+
+static BOOLEAN AreSessionStringsEqualBytes(__in const UNICODE_STRING *Left,
+                                           __in const UNICODE_STRING *Right) {
+  return (BOOLEAN)(Left->Length == Right->Length &&
+                   RtlCompareMemory(Left->Buffer, Right->Buffer,
+                                    Left->Length) == Left->Length);
+}
+
+static BOOLEAN AreSidBytesEqual(__in_bcount(LeftLength) const UCHAR *Left,
+                                __in ULONG LeftLength,
+                                __in_bcount(RightLength) const UCHAR *Right,
+                                __in ULONG RightLength) {
+  return (BOOLEAN)(LeftLength > 0 && LeftLength == RightLength &&
+                   RtlCompareMemory(Left, Right, LeftLength) == LeftLength);
+}
+
+static BOOLEAN IsSameLogonLocked(__in ULONG LeftSessionId,
+                                 __in const LUID *LeftAuthId,
+                                 __in ULONG RightSessionId,
+                                 __in const LUID *RightAuthId) {
+  return (BOOLEAN)(LeftSessionId == RightSessionId &&
+                   RtlEqualLuid(LeftAuthId, RightAuthId));
+}
+
+static BOOLEAN FindSessionMountPointStateLocked(
+    __in PDOKAN_GLOBAL DokanGlobal, __in const SESSION_MOUNT_POINT_ENTRY *Cand,
+    __out PULONG SameLogonCount,
+    _Outptr_result_maybenull_ PSESSION_MOUNT_POINT_ENTRY *OldestSameLogon) {
+  *SameLogonCount = 0;
+  *OldestSameLogon = NULL;
+  // SessionMountPointLock is a FAST_MUTEX (APC_LEVEL). RtlEqualUnicodeString
+  // and RtlEqualSid require PASSIVE_LEVEL, so compare nonpaged bytes here;
+  // target verification at PASSIVE_LEVEL compares case-insensitively.
+  for (PLIST_ENTRY link = DokanGlobal->SessionMountPointList.Flink;
+       link != &DokanGlobal->SessionMountPointList; link = link->Flink) {
+    PSESSION_MOUNT_POINT_ENTRY existing =
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    if (!IsSameLogonLocked(existing->SessionId, &existing->AuthenticationId,
+                           Cand->SessionId, &Cand->AuthenticationId)) {
+      continue;
+    }
+    if (AreSidBytesEqual(existing->OwnerSid, existing->OwnerSidLength,
+                         Cand->OwnerSid, Cand->OwnerSidLength) &&
+        AreSessionStringsEqualBytes(&existing->MountPoint, &Cand->MountPoint) &&
+        AreSessionStringsEqualBytes(&existing->TargetDeviceName,
+                                    &Cand->TargetDeviceName)) {
+      return TRUE;
+    }
+    if (*OldestSameLogon == NULL) {
+      *OldestSameLogon = existing;
+    }
+    (*SameLogonCount)++;
+  }
+  return FALSE;
+}
+
+static VOID InsertSessionMountPointLocked(
+    __in PDOKAN_GLOBAL DokanGlobal, __in PSESSION_MOUNT_POINT_ENTRY Candidate,
+    _Outptr_result_maybenull_ PSESSION_MOUNT_POINT_ENTRY *EntryToFree,
+    __out PBOOLEAN Evicted) {
+  *EntryToFree = NULL;
+  *Evicted = FALSE;
+  ULONG sameLogonCount = 0;
+  PSESSION_MOUNT_POINT_ENTRY oldestSameLogon = NULL;
+  if (FindSessionMountPointStateLocked(DokanGlobal, Candidate, &sameLogonCount,
+                                       &oldestSameLogon)) {
+    *EntryToFree = Candidate;
+    return;
   }
 
-  if (IsListEmpty(&dokanGlobal->DeviceDeleteList)) {
-    return NULL;
+  PSESSION_MOUNT_POINT_ENTRY victim = NULL;
+  if (sameLogonCount >= DOKAN_MAX_SESSION_MOUNT_POINTS_PER_LOGON) {
+    victim = oldestSameLogon;
+  } else if (DokanGlobal->SessionMountPointCount >=
+             DOKAN_MAX_SESSION_MOUNT_POINTS) {
+    if (oldestSameLogon != NULL) {
+      victim = oldestSameLogon;
+    } else if (!IsListEmpty(&DokanGlobal->SessionMountPointList)) {
+      victim = CONTAINING_RECORD(DokanGlobal->SessionMountPointList.Flink,
+                                 SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    }
+  }
+  if (victim != NULL) {
+    RemoveEntryList(&victim->ListEntry);
+    if (DokanGlobal->SessionMountPointCount > 0) {
+      DokanGlobal->SessionMountPointCount--;
+    }
+    *EntryToFree = victim;
+    *Evicted = TRUE;
   }
 
-  for (entry = listHead->Flink, nextEntry = entry->Flink; entry != listHead;
-       entry = nextEntry, nextEntry = entry->Flink) {
-    PDEVICE_ENTRY deviceEntry =
-        CONTAINING_RECORD(entry, DEVICE_ENTRY, ListEntry);
-    if (deviceEntry) {
-      if (deviceEntry->SessionId == sessionId) {
-        DOKAN_LOG("Device to delete found for a specific session\n");
-        return deviceEntry;
+  InsertTailList(&DokanGlobal->SessionMountPointList, &Candidate->ListEntry);
+  DokanGlobal->SessionMountPointCount++;
+}
+
+static VOID DokanRecordSessionMountPoint(
+    __in PDOKAN_GLOBAL DokanGlobal, __in ULONG SessionId,
+    __in const DOKAN_AUTH_CONTEXT *AuthContext,
+    __in_opt PUNICODE_STRING MountPoint,
+    __in_opt PUNICODE_STRING TargetDeviceName) {
+  // DokanCreateMountPoint only creates symlinks for drive-letter paths.
+  if (SessionId == DOKAN_GLOBAL_SESSION_ID ||
+      ReadAcquire(&AuthContext->HasAuthenticationId) == 0 ||
+      ReadAcquire(&AuthContext->HasOwnerSid) == 0 || MountPoint == NULL ||
+      TargetDeviceName == NULL || !IsValidSessionString(MountPoint) ||
+      !IsValidSessionString(TargetDeviceName) ||
+      !IsMountPointDriveLetter(MountPoint)) {
+    return;
+  }
+  ULONG ownerSidLength = AuthContext->OwnerSidLength;
+  if (ownerSidLength == 0 || ownerSidLength > SECURITY_MAX_SID_SIZE) {
+    return;
+  }
+
+  PSESSION_MOUNT_POINT_ENTRY entry =
+      DokanAllocZero(sizeof(SESSION_MOUNT_POINT_ENTRY));
+  if (entry == NULL) {
+    DOKAN_LOG("Failed to allocate session mount point entry");
+    return;
+  }
+  entry->SessionId = SessionId;
+  entry->AuthenticationId = AuthContext->AuthenticationId;
+  entry->OwnerSidLength = ownerSidLength;
+  RtlCopyMemory(entry->OwnerSid, AuthContext->OwnerSid, ownerSidLength);
+  if (!DokanDuplicateUnicodeString(&entry->MountPoint, MountPoint) ||
+      !DokanDuplicateUnicodeString(&entry->TargetDeviceName,
+                                   TargetDeviceName)) {
+    DOKAN_LOG("Failed to copy session mount point strings");
+    FreeSessionMountPointEntry(entry);
+    return;
+  }
+
+  PSESSION_MOUNT_POINT_ENTRY entryToFree = NULL;
+  BOOLEAN evicted = FALSE;
+  ExAcquireFastMutex(&DokanGlobal->SessionMountPointLock);
+  InsertSessionMountPointLocked(DokanGlobal, entry, &entryToFree, &evicted);
+  ExReleaseFastMutex(&DokanGlobal->SessionMountPointLock);
+
+  if (evicted && entryToFree != NULL) {
+    DOKAN_LOG_(
+        "Session mount point retention cap reached; evicted \"%wZ\" "
+        "(session %lu) for \"%wZ\"",
+        &entryToFree->MountPoint, entryToFree->SessionId, MountPoint);
+  }
+  FreeSessionMountPointEntry(entryToFree);
+}
+
+static BOOLEAN CallerMatchesEntryLocked(
+    __in const DOKAN_SESSION_CLEANUP_CALLER *Caller,
+    __in const SESSION_MOUNT_POINT_ENTRY *Entry) {
+  if (!IsSameLogonLocked(Entry->SessionId, &Entry->AuthenticationId,
+                         Caller->SessionId, &Caller->AuthenticationId)) {
+    return FALSE;
+  }
+  return (BOOLEAN)(Caller->IsPrivileged ||
+                   AreSidBytesEqual(Entry->OwnerSid, Entry->OwnerSidLength,
+                                    Caller->UserSid, Caller->UserSidLength));
+}
+
+static VOID DetachSessionMountPoints(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const DOKAN_SESSION_CLEANUP_CALLER *Caller,
+    __out PLIST_ENTRY DetachedList) {
+  InitializeListHead(DetachedList);
+  if (Caller != NULL && (Caller->SessionId == DOKAN_GLOBAL_SESSION_ID ||
+                         !Caller->HasAuthenticationId ||
+                         (!Caller->IsPrivileged &&
+                          (Caller->UserSidLength == 0 ||
+                           Caller->UserSidLength > SECURITY_MAX_SID_SIZE)))) {
+    return;
+  }
+
+  ExAcquireFastMutex(&DokanGlobal->SessionMountPointLock);
+  PLIST_ENTRY listHead = &DokanGlobal->SessionMountPointList;
+  for (PLIST_ENTRY link = listHead->Flink, next = link->Flink; link != listHead;
+       link = next, next = link->Flink) {
+    PSESSION_MOUNT_POINT_ENTRY entry =
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    if (Caller == NULL || CallerMatchesEntryLocked(Caller, entry)) {
+      RemoveEntryList(link);
+      InsertTailList(DetachedList, link);
+      if (DokanGlobal->SessionMountPointCount > 0) {
+        DokanGlobal->SessionMountPointCount--;
       }
     }
   }
-  return NULL;
+  ExReleaseFastMutex(&DokanGlobal->SessionMountPointLock);
+}
+
+static BOOLEAN IsRetryableSessionCleanupStatus(__in NTSTATUS Status) {
+  return (BOOLEAN)(Status == STATUS_INSUFFICIENT_RESOURCES ||
+                   Status == STATUS_NO_MEMORY ||
+                   Status == STATUS_QUOTA_EXCEEDED);
+}
+
+static BOOLEAN DeleteVerifiedMountPointSymbolicLink(
+    __in PUNICODE_STRING MountPoint, __in PUNICODE_STRING ExpectedTarget) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  if (!IsValidSessionString(MountPoint) ||
+      !IsValidSessionString(ExpectedTarget)) {
+    return FALSE;
+  }
+
+  // Open without OBJ_FORCE_ACCESS_CHECK (matching IoDeleteSymbolicLink):
+  // IoCreateSymbolicLink assigns a protected default security descriptor that
+  // omits DELETE for non-elevated users, so forcing a user-mode DELETE check
+  // blocks standard users from cleaning up their own stale session links.
+  // Authorization is enforced by rejecting sandboxed and
+  // sub-SecurityImpersonation callers, matching (SessionId, AuthenticationId,
+  // OwnerSid) against a driver-recorded entry, and verifying the target on this
+  // same kernel handle before marking it temporary.
+  OBJECT_ATTRIBUTES objectAttributes;
+  InitializeObjectAttributes(&objectAttributes, MountPoint,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL,
+                             NULL);
+
+  HANDLE linkHandle = NULL;
+  NTSTATUS status = ZwOpenSymbolicLinkObject(
+      &linkHandle, SYMBOLIC_LINK_QUERY | DELETE, &objectAttributes);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Open session mount point \"%wZ\" failed: 0x%X %s", MountPoint,
+               status, DokanGetNTSTATUSStr(status));
+    return IsRetryableSessionCleanupStatus(status);
+  }
+
+  USHORT targetBufferBytes = (USHORT)(ExpectedTarget->Length + sizeof(WCHAR));
+  PWSTR targetBuffer = DokanAllocZero(targetBufferBytes);
+  if (targetBuffer == NULL) {
+    DOKAN_LOG_("Failed to allocate target buffer for \"%wZ\"", MountPoint);
+    ZwClose(linkHandle);
+    return TRUE;
+  }
+
+  UNICODE_STRING linkTarget;
+  linkTarget.Buffer = targetBuffer;
+  linkTarget.Length = 0;
+  linkTarget.MaximumLength = targetBufferBytes;
+
+  BOOLEAN shouldRetry = FALSE;
+  status = ZwQuerySymbolicLinkObject(linkHandle, &linkTarget, NULL);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Query session mount point \"%wZ\" failed: 0x%X %s", MountPoint,
+               status, DokanGetNTSTATUSStr(status));
+    shouldRetry = IsRetryableSessionCleanupStatus(status);
+  } else if (RtlEqualUnicodeString(&linkTarget, ExpectedTarget,
+                                   /*CaseInSensitive=*/TRUE)) {
+    // Make the verified handle temporary before closing so a concurrent
+    // remount cannot swap the link name between check and deletion.
+    status = ZwMakeTemporaryObject(linkHandle);
+    if (NT_SUCCESS(status)) {
+      DOKAN_LOG_("Deleted session mount point \"%wZ\" -> \"%wZ\"", MountPoint,
+                 ExpectedTarget);
+    } else {
+      DOKAN_LOG_("ZwMakeTemporaryObject failed for \"%wZ\": 0x%X %s",
+                 MountPoint, status, DokanGetNTSTATUSStr(status));
+      shouldRetry = IsRetryableSessionCleanupStatus(status);
+    }
+  } else {
+    DOKAN_LOG_(
+        "Skipping session mount point \"%wZ\": target \"%wZ\" != expected "
+        "\"%wZ\"",
+        MountPoint, &linkTarget, ExpectedTarget);
+  }
+
+  DokanFree(targetBuffer);
+  ZwClose(linkHandle);
+  return shouldRetry;
+}
+
+static VOID ReinsertSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal,
+                                       __inout PLIST_ENTRY RetryList) {
+  LIST_ENTRY freeList;
+  InitializeListHead(&freeList);
+
+  ExAcquireFastMutex(&DokanGlobal->SessionMountPointLock);
+  while (!IsListEmpty(RetryList)) {
+    PLIST_ENTRY link = RemoveHeadList(RetryList);
+    PSESSION_MOUNT_POINT_ENTRY entry =
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    PSESSION_MOUNT_POINT_ENTRY entryToFree = NULL;
+    BOOLEAN evicted = FALSE;
+    InsertSessionMountPointLocked(DokanGlobal, entry, &entryToFree, &evicted);
+    if (entryToFree != NULL) {
+      InsertTailList(&freeList, &entryToFree->ListEntry);
+    }
+  }
+  ExReleaseFastMutex(&DokanGlobal->SessionMountPointLock);
+
+  while (!IsListEmpty(&freeList)) {
+    PLIST_ENTRY link = RemoveHeadList(&freeList);
+    FreeSessionMountPointEntry(
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry));
+  }
+}
+
+VOID DokanRemoveSessionMountPoints(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in const DOKAN_SESSION_CLEANUP_CALLER *Caller) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  LIST_ENTRY detachedList;
+  LIST_ENTRY retryList;
+  InitializeListHead(&retryList);
+  DetachSessionMountPoints(DokanGlobal, Caller, &detachedList);
+  while (!IsListEmpty(&detachedList)) {
+    PLIST_ENTRY link = RemoveHeadList(&detachedList);
+    PSESSION_MOUNT_POINT_ENTRY entry =
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    if (DeleteVerifiedMountPointSymbolicLink(&entry->MountPoint,
+                                             &entry->TargetDeviceName)) {
+      InsertTailList(&retryList, &entry->ListEntry);
+    } else {
+      FreeSessionMountPointEntry(entry);
+    }
+  }
+  if (!IsListEmpty(&retryList)) {
+    ReinsertSessionMountPoints(DokanGlobal, &retryList);
+  }
+}
+
+VOID DokanDrainSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal) {
+  LIST_ENTRY detachedList;
+  DetachSessionMountPoints(DokanGlobal, /*Caller=*/NULL, &detachedList);
+  while (!IsListEmpty(&detachedList)) {
+    PLIST_ENTRY link = RemoveHeadList(&detachedList);
+    PSESSION_MOUNT_POINT_ENTRY entry =
+        CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
+    FreeSessionMountPointEntry(entry);
+  }
 }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
@@ -316,17 +610,9 @@ VOID DeleteDeviceDelayed(PDOKAN_GLOBAL dokanGlobal) {
 
       if (deviceEntry->VolumeDeviceObject == NULL &&
           deviceEntry->DiskDeviceObject == NULL) {
-        if (deviceEntry->SessionId == (ULONG)-1) {
-          RemoveEntryList(&deviceEntry->ListEntry);
-          InitializeListHead(&deviceEntry->ListEntry);
-          if (deviceEntry->MountPoint.Buffer != NULL) {
-            DokanFree(deviceEntry->MountPoint.Buffer);
-            deviceEntry->MountPoint.Buffer = NULL;
-          }
-          DokanFree(deviceEntry);
-        } else {
-          DOKAN_LOG("Device is just there because of the sessionId");
-        }
+        RemoveEntryList(&deviceEntry->ListEntry);
+        InitializeListHead(&deviceEntry->ListEntry);
+        DokanFree(deviceEntry);
       }
     }
   }
@@ -886,6 +1172,11 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
 
   InitializeListHead(&dokanGlobal->MountPointList);
   InitializeListHead(&dokanGlobal->DeviceDeleteList);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  ExInitializeFastMutex(&dokanGlobal->SessionMountPointLock);
+  InitializeListHead(&dokanGlobal->SessionMountPointList);
+  dokanGlobal->SessionMountPointCount = 0;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   ExInitializeResourceLite(&dokanGlobal->Resource);
   ExInitializeResourceLite(&dokanGlobal->MountPointListLock);
   ExInitializeResourceLite(&dokanGlobal->MountManagerLock);
@@ -978,7 +1269,7 @@ VOID DokanCreateMountPoint(__in PDokanDCB Dcb) {
   DokanFreeUnicodeString(mountPoint);
 }
 
-BOOLEAN DeleteMountPointSymbolicLink(__in PUNICODE_STRING MountPoint) {
+static BOOLEAN DeleteMountPointSymbolicLink(__in PUNICODE_STRING MountPoint) {
   if (MountPoint == NULL || MountPoint->Length <= 0) {
     DOKAN_LOG("Mount Point is null");
     return FALSE;
@@ -999,8 +1290,13 @@ VOID DokanDeleteMountPointSysProc(__in PVOID Context) {
   PDOKAN_MOUNT_POINT_SYS_CONTEXT ctx = Context;
   if (DeleteMountPointSymbolicLink(ctx->MountPoint)) {
     DOKAN_LOG_("Delete Mount Point Symbolic Name: \"%wZ\"", ctx->MountPoint);
-    SetLongFlag(ctx->Dcb->Flags, DCB_MOUNTPOINT_DELETED);
+    return;
   }
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  DokanRecordSessionMountPoint(ctx->Dcb->Global, ctx->Dcb->SessionId,
+                               &ctx->Dcb->AuthContext, ctx->MountPoint,
+                               ctx->Dcb->DiskDeviceName);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 }
 
 static VOID DeleteDirectoryReparseMountPoint(
@@ -1438,7 +1734,7 @@ VOID DokanDeleteDeviceObject(__in_opt PREQUEST_CONTEXT RequestContext,
     volumeDeviceObject = vcb->DeviceObject;
   }
 
-  InsertDcbToDelete(Dcb, volumeDeviceObject);
+  InsertDeviceToDelete(Dcb->Global, Dcb->DeviceObject, volumeDeviceObject);
 
   DokanLogInfo(&logger, L"Finished deleting device.");
 }

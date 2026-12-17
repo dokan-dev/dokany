@@ -30,6 +30,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
+#include "harness/token_helpers.h"
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
@@ -2416,6 +2417,469 @@ TEST(TeardownAndMountSuite, MountUnmountRacesArmedPullExpiryTimer) {
     slot_guard.Arm();
     RunPullTimerUnmountRaceRound(slot, round, timeout_ms, &slot_clean);
     ASSERT_TRUE(slot_clean);
+    slot_guard.Disarm();
+  }
+}
+
+bool QueryDosDeviceFirstTarget(const std::wstring &dos_name,
+                               std::wstring *target_out, DWORD *error_out) {
+  constexpr DWORD kTargetBufChars = 512u;
+  wchar_t buffer[kTargetBufChars]{};
+  const DWORD chars =
+      ::QueryDosDeviceW(dos_name.c_str(), buffer, kTargetBufChars);
+  if (chars == 0u) {
+    if (error_out != nullptr) {
+      *error_out = ::GetLastError();
+    }
+    return false;
+  }
+  if (target_out != nullptr) {
+    *target_out = buffer;
+  }
+  if (error_out != nullptr) {
+    *error_out = ERROR_SUCCESS;
+  }
+  return true;
+}
+
+template <typename Fn>
+bool ResolveProc(HMODULE module, const char *name, Fn *out) noexcept {
+  const FARPROC proc = ::GetProcAddress(module, name);
+  if (proc == nullptr) {
+    return false;
+  }
+  static_assert(sizeof(Fn) == sizeof(FARPROC));
+  std::memcpy(out, &proc, sizeof(Fn));
+  return true;
+}
+
+bool TryDeleteNtSymbolicLink(const std::wstring &nt_name) {
+  using NtOpenSymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(PHANDLE, ACCESS_MASK, fstest::nt::ObjectAttributes *);
+  using NtMakeTemporaryObjectFn = NTSTATUS(NTAPI *)(HANDLE);
+
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    return false;
+  }
+  NtOpenSymbolicLinkObjectFn open_fn = nullptr;
+  NtMakeTemporaryObjectFn make_temp_fn = nullptr;
+  if (!ResolveProc(ntdll, "NtOpenSymbolicLinkObject", &open_fn) ||
+      !ResolveProc(ntdll, "NtMakeTemporaryObject", &make_temp_fn)) {
+    return false;
+  }
+  std::wstring name_copy = nt_name;
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(name_copy.data(), name_copy.size());
+  fstest::nt::ObjectAttributes oa{};
+  oa.object_name = &us;
+  oa.attributes = fstest::nt::kObjCaseInsensitive;
+  HANDLE raw_handle = nullptr;
+  if (!fstest::nt::NtSuccess(open_fn(&raw_handle, DELETE, &oa))) {
+    return false;
+  }
+  fstest::core::UniqueHandle handle(raw_handle);
+  return fstest::nt::NtSuccess(make_temp_fn(handle.get()));
+}
+
+bool TryDeleteDosLinkViaNt(const std::wstring &dos_name) {
+  return TryDeleteNtSymbolicLink(L"\\??\\" + dos_name);
+}
+
+void RemoveDosLinkBestEffort(const std::wstring &dos_name,
+                             const std::wstring &target) {
+  ::DefineDosDeviceW(DDD_REMOVE_DEFINITION | DDD_RAW_TARGET_PATH |
+                         DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+                     dos_name.c_str(), target.c_str());
+  std::wstring current;
+  if (QueryDosDeviceFirstTarget(dos_name, &current, nullptr) &&
+      ::_wcsicmp(current.c_str(), target.c_str()) == 0) {
+    TryDeleteDosLinkViaNt(dos_name);
+  }
+}
+
+class ScopedDosDeviceLink {
+ public:
+  ScopedDosDeviceLink(std::wstring dos_name, std::wstring target)
+      : dos_name_(std::move(dos_name)), target_(std::move(target)) {}
+  ~ScopedDosDeviceLink() {
+    if (armed_) {
+      RemoveDosLinkBestEffort(dos_name_, target_);
+    }
+  }
+  ScopedDosDeviceLink(const ScopedDosDeviceLink &) = delete;
+  ScopedDosDeviceLink &operator=(const ScopedDosDeviceLink &) = delete;
+
+  bool Create(DWORD *error_out) {
+    if (::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                           dos_name_.c_str(), target_.c_str()) == FALSE) {
+      if (error_out != nullptr) {
+        *error_out = ::GetLastError();
+      }
+      return false;
+    }
+    armed_ = true;
+    return true;
+  }
+
+ private:
+  std::wstring dos_name_;
+  std::wstring target_;
+  bool armed_ = false;
+};
+
+void RecordFailedSessionMountDelete(const MountSlot &slot,
+                                    const std::wstring &dos_name,
+                                    DWORD timeout_ms,
+                                    std::wstring *target_out) {
+  std::string error;
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_CURRENT_SESSION,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  DWORD query_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryDosDeviceFirstTarget(dos_name, target_out, &query_err))
+      << fstest::core::FormatWin32Error(query_err);
+  ASSERT_FALSE(target_out->empty());
+
+  // Remove the symlink before unmount so IoDeleteSymbolicLink fails and
+  // records the (session, mount point, target device) entry for cleanup.
+  RemoveDosLinkBestEffort(dos_name, *target_out);
+  ASSERT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
+      << "Failed to remove session symlink before unmount";
+  EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+
+  ASSERT_TRUE(session.Release(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+}
+
+void ExpectCleanupPreservesLink(HANDLE global_handle,
+                                const std::wstring &dos_name,
+                                const std::wstring &target, DWORD timeout_ms) {
+  ScopedDosDeviceLink link(dos_name, target);
+  DWORD link_err = ERROR_SUCCESS;
+  ASSERT_TRUE(link.Create(&link_err))
+      << fstest::core::FormatWin32Error(link_err);
+
+  const FsctlOutcome cleanup =
+      SendFsctlBounded(global_handle, FSCTL_MOUNTPOINT_CLEANUP, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  ASSERT_TRUE(cleanup.succeeded_strict())
+      << fstest::core::FormatNtStatus(cleanup.status);
+
+  std::wstring current_target;
+  DWORD query_err = ERROR_SUCCESS;
+  EXPECT_TRUE(QueryDosDeviceFirstTarget(dos_name, &current_target, &query_err))
+      << fstest::core::FormatWin32Error(query_err);
+  EXPECT_EQ(::_wcsicmp(current_target.c_str(), target.c_str()), 0);
+}
+
+TEST(TeardownAndMountSuite,
+     SessionMountPointCleanupVerifiesTargetAndDeletesStaleLink) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  const FsctlOutcome initial_cleanup =
+      SendFsctlBounded(global.value->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  ASSERT_TRUE(initial_cleanup.succeeded_strict())
+      << fstest::core::FormatNtStatus(initial_cleanup.status);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+
+  // Mismatching target must be preserved while the recorded entry is detached,
+  // so a subsequent link to the original target also stays untouched.
+  std::wstring first_target;
+  ASSERT_NO_FATAL_FAILURE(RecordFailedSessionMountDelete(
+      slot, dos_name, timeout_ms, &first_target));
+  ASSERT_NO_FATAL_FAILURE(ExpectCleanupPreservesLink(
+      global.value->get(), dos_name, L"\\Device\\Null", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ExpectCleanupPreservesLink(
+      global.value->get(), dos_name, first_target, timeout_ms));
+
+  // Matching stale target must be removed, and a subsequent cleanup must not
+  // delete a recreated link once the entry has been detached.
+  std::wstring second_target;
+  ASSERT_NO_FATAL_FAILURE(RecordFailedSessionMountDelete(
+      slot, dos_name, timeout_ms, &second_target));
+  {
+    ScopedDosDeviceLink stale(dos_name, second_target);
+    DWORD link_err = ERROR_SUCCESS;
+    ASSERT_TRUE(stale.Create(&link_err))
+        << fstest::core::FormatWin32Error(link_err);
+
+    const FsctlOutcome cleanup =
+        SendFsctlBounded(global.value->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                         0, nullptr, 0, timeout_ms);
+    ASSERT_TRUE(cleanup.succeeded_strict())
+        << fstest::core::FormatNtStatus(cleanup.status);
+
+    DWORD query_err = ERROR_SUCCESS;
+    EXPECT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
+        << "Expected matching stale session symlink to be removed";
+    EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectCleanupPreservesLink(
+      global.value->get(), dos_name, second_target, timeout_ms));
+
+  slot_guard.Disarm();
+}
+
+void ExpectCleanupAsTokenPreservesLink(const char *label, HANDLE global_handle,
+                                       HANDLE primary_token,
+                                       const std::wstring &dos_name,
+                                       const std::wstring &expected_target,
+                                       DWORD timeout_ms) {
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      label, primary_token, /*is_primary=*/true, timeout_ms,
+      [global_handle, timeout_ms](std::string *detail_out) {
+        const FsctlOutcome out =
+            SendFsctlBounded(global_handle, FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                             0, nullptr, 0, timeout_ms);
+        if (!out.timed_out && out.succeeded_strict()) {
+          return true;
+        }
+        *detail_out = "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
+                      fstest::core::FormatNtStatus(out.status);
+        return false;
+      }));
+  std::wstring current_target;
+  DWORD query_err = ERROR_SUCCESS;
+  EXPECT_TRUE(QueryDosDeviceFirstTarget(dos_name, &current_target, &query_err))
+      << label << ": " << fstest::core::FormatWin32Error(query_err);
+  EXPECT_EQ(::_wcsicmp(current_target.c_str(), expected_target.c_str()), 0)
+      << label;
+}
+
+TEST(TeardownAndMountSuite,
+     SessionMountPointCleanupIsolatesFilteredAdminAndOtherLogon) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+
+  std::wstring target;
+  ASSERT_NO_FATAL_FAILURE(
+      RecordFailedSessionMountDelete(slot, dos_name, timeout_ms, &target));
+
+  ScopedDosDeviceLink stale(dos_name, target);
+  DWORD link_err = ERROR_SUCCESS;
+  ASSERT_TRUE(stale.Create(&link_err))
+      << fstest::core::FormatWin32Error(link_err);
+
+  // Filtered admin shares the logon AuthenticationId LUID but lacks the
+  // elevated owner SID/privilege; it must neither delete nor detach the entry.
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(ExpectCleanupAsTokenPreservesLink(
+      "filtered_admin", global.value->get(), filtered_admin.get(), dos_name,
+      target, timeout_ms));
+
+  // A distinct logon LUID in the same session must also leave the entry intact.
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+    fstest::core::UniqueHandle user_token;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_token, &error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(ExpectCleanupAsTokenPreservesLink(
+        "standard_local_user", global.value->get(), user_token.get(), dos_name,
+        target, timeout_ms));
+  }
+
+  // The original elevated owner in the matching logon LUID must still see and
+  // delete the retained entry afterward.
+  const FsctlOutcome owner_cleanup =
+      SendFsctlBounded(global.value->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  ASSERT_TRUE(owner_cleanup.succeeded_strict())
+      << fstest::core::FormatNtStatus(owner_cleanup.status);
+  DWORD query_err = ERROR_SUCCESS;
+  EXPECT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
+      << "Expected owner cleanup to remove retained stale symlink";
+  EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+
+  slot_guard.Disarm();
+}
+
+bool TryFormatTokenDosLinkPath(HANDLE token, const std::wstring &dos_name,
+                               std::wstring *nt_path_out) {
+  TOKEN_STATISTICS stats{};
+  DWORD returned = 0;
+  if (::GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats),
+                            &returned) == FALSE) {
+    return false;
+  }
+  wchar_t buf[96]{};
+  const int written =
+      std::swprintf(buf, sizeof(buf) / sizeof(buf[0]),
+                    L"\\Sessions\\0\\DosDevices\\%08lx-%08lx\\%ls",
+                    static_cast<unsigned long>(stats.AuthenticationId.HighPart),
+                    static_cast<unsigned long>(stats.AuthenticationId.LowPart),
+                    dos_name.c_str());
+  if (written <= 0) {
+    return false;
+  }
+  *nt_path_out = buf;
+  return true;
+}
+
+TEST(TeardownAndMountSuite,
+     SessionMountPointCleanupRemovesUnprivilegedDriverCreatedLink) {
+  const TestConfig &cfg = GetTestConfig();
+  if (cfg.unprivileged_user.empty()) {
+    GTEST_SKIP() << "--unprivileged-user not configured";
+  }
+  const DWORD timeout_ms = cfg.timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  std::wstring password;
+  ScopedWstringScrub wipe{&password};
+  ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+  std::string error;
+  fstest::core::UniqueHandle user_token;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &user_token, &error))
+      << error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+  const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+  std::wstring user_nt_link;
+  const bool has_user_nt_link =
+      TryFormatTokenDosLinkPath(user_token.get(), dos_name, &user_nt_link);
+
+  // Mount per-session while impersonating the standard user so the driver's
+  // own IoCreateSymbolicLink creates the link under the user's logon context.
+  auto mounted_flag = std::make_shared<std::atomic<bool>>(false);
+  auto user_sees_link = std::make_shared<std::atomic<bool>>(false);
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "standard_local_user_mount", user_token.get(), /*is_primary=*/true,
+      timeout_ms,
+      [mp, dos_name, timeout_ms, mounted_flag,
+       user_sees_link](std::string *detail_out) {
+        auto ug = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (!ug.ok()) {
+          *detail_out = "OpenGlobalControlDevice failed: " +
+                        fstest::core::FormatWin32Error(ug.error);
+          return false;
+        }
+        RawEventStartParams params;
+        params.flags = DOKAN_EVENT_CURRENT_SESSION;
+        params.mount_point = mp;
+        const std::vector<uint8_t> start_buf = PackEventStart(params);
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome out = SendFsctlBounded(
+            ug.value->get(), FSCTL_EVENT_START, start_buf.data(),
+            static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+            timeout_ms);
+        if (!out.ok() || info.Status != DOKAN_MOUNTED) {
+          *detail_out = "FSCTL_EVENT_START failed: status=" +
+                        fstest::core::FormatNtStatus(out.status) +
+                        " driver_status=" + std::to_string(info.Status);
+          return false;
+        }
+        mounted_flag->store(true, std::memory_order_release);
+        DWORD qerr = ERROR_SUCCESS;
+        std::wstring target;
+        user_sees_link->store(
+            QueryDosDeviceFirstTarget(dos_name, &target, &qerr),
+            std::memory_order_release);
+        return true;
+      }));
+
+  // Release from the elevated thread so IoDeleteSymbolicLink runs in the
+  // elevated device map and records the orphaned user-session symlink.
+  const bool admin_saw_link =
+      QueryDosDeviceFirstTarget(dos_name, nullptr, nullptr);
+  bool mount_absent = false;
+  if (mounted_flag->load(std::memory_order_acquire)) {
+    const FsctlOutcome rel =
+        ReleaseMountByNameRaw(global.value->get(), mp, timeout_ms);
+    EXPECT_TRUE(rel.ok()) << fstest::core::FormatNtStatus(rel.status);
+    mount_absent = WaitUntilMountAbsent(mp, timeout_ms);
+    EXPECT_TRUE(mount_absent);
+  }
+
+  auto link_still_present = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_checked = std::make_shared<std::atomic<bool>>(false);
+  auto present_after = std::make_shared<std::atomic<bool>>(false);
+  auto query_err_after = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  RunImpersonatedCheck(
+      "standard_local_user_cleanup", user_token.get(), /*is_primary=*/true,
+      timeout_ms,
+      [dos_name, timeout_ms, link_still_present, cleanup_checked, present_after,
+       query_err_after](std::string *detail_out) {
+        link_still_present->store(
+            QueryDosDeviceFirstTarget(dos_name, nullptr, nullptr),
+            std::memory_order_release);
+        auto ug = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (!ug.ok()) {
+          *detail_out = "OpenGlobalControlDevice failed: " +
+                        fstest::core::FormatWin32Error(ug.error);
+          return false;
+        }
+        const FsctlOutcome out =
+            SendFsctlBounded(ug.value->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                             0, nullptr, 0, timeout_ms);
+        if (out.timed_out || !out.succeeded_strict()) {
+          *detail_out = "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
+                        fstest::core::FormatNtStatus(out.status);
+          return false;
+        }
+        DWORD qerr = ERROR_SUCCESS;
+        present_after->store(
+            QueryDosDeviceFirstTarget(dos_name, nullptr, &qerr),
+            std::memory_order_release);
+        query_err_after->store(qerr, std::memory_order_release);
+        cleanup_checked->store(true, std::memory_order_release);
+        return true;
+      });
+
+  const bool saw_user_link = user_sees_link->load(std::memory_order_acquire);
+  const bool present_before =
+      link_still_present->load(std::memory_order_acquire);
+  const bool checked = cleanup_checked->load(std::memory_order_acquire);
+  const bool orphaned_after = present_after->load(std::memory_order_acquire);
+  if (orphaned_after || (!checked && (present_before || saw_user_link))) {
+    if (has_user_nt_link) {
+      TryDeleteNtSymbolicLink(user_nt_link);
+    }
+    TryDeleteDosLinkViaNt(dos_name);
+  }
+
+  EXPECT_TRUE(saw_user_link) << "admin_saw_link=" << admin_saw_link;
+  EXPECT_TRUE(present_before) << "admin_saw_link=" << admin_saw_link;
+  EXPECT_TRUE(checked);
+  if (checked) {
+    EXPECT_FALSE(orphaned_after)
+        << "Expected unprivileged cleanup to delete driver-created symlink "
+           "(admin_saw_link="
+        << admin_saw_link << ", user_nt_link_known=" << has_user_nt_link << ")";
+    EXPECT_EQ(query_err_after->load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  }
+
+  if (mount_absent && checked && !orphaned_after &&
+      !QueryDosDeviceFirstTarget(dos_name, nullptr, nullptr)) {
     slot_guard.Disarm();
   }
 }

@@ -198,6 +198,9 @@ VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
   UNICODE_STRING symbolicLinkName;
 
   KeSetEvent(&dokanGlobal->KillDeleteDeviceEvent, 0, FALSE);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  DokanDrainSessionMountPoints(dokanGlobal);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
   RtlInitUnicodeString(&symbolicLinkName, symbolicLinkBuf);
   IoDeleteSymbolicLink(&symbolicLinkName);
