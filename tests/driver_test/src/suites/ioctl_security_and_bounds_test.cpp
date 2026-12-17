@@ -4243,6 +4243,22 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
   auto vol_rw = OpenNtObject(
       vol_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll, 0);
   ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
+  const FsctlOutcome reassigned = SendNtDeviceIoctlBounded(
+      vol_rw.value->get(), kIoctlMountDevLinkCreated, state->alt_payload.data(),
+      static_cast<ULONG>(state->alt_payload.size()), nullptr, 0, timeout_ms);
+  ASSERT_TRUE(reassigned.succeeded_strict())
+      << fstest::core::FormatNtStatus(reassigned.status);
+  std::wstring updated_device;
+  error.clear();
+  EXPECT_TRUE(
+      FindActiveMountPoint(alt_slot.mount_point(), &updated_device, &error))
+      << error;
+  EXPECT_EQ(updated_device, kernel_device);
+  error.clear();
+  EXPECT_FALSE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+  EXPECT_TRUE(error.empty()) << error;
+
   const FsctlOutcome restored = SendNtDeviceIoctlBounded(
       vol_rw.value->get(), kIoctlMountDevLinkCreated, orig_payload.data(),
       static_cast<ULONG>(orig_payload.size()), nullptr, 0, timeout_ms);
@@ -4251,9 +4267,12 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
   vol_rw.value->reset();
   restore_guard.armed = false;
 
+  std::wstring restored_device;
   error.clear();
-  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+  EXPECT_TRUE(
+      FindActiveMountPoint(mount.mount_point(), &restored_device, &error))
       << error;
+  EXPECT_EQ(restored_device, kernel_device);
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 

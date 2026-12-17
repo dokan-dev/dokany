@@ -196,9 +196,8 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
       // Dcb->Resource exclusively (matching DokanMountVolume's Dcb->Resource ->
       // MountPointListLock -> MOUNT_ENTRY.Resource order) so concurrent
       // updates cannot leave MountEntry out of sync with Dcb->MountPoint.
-      PMOUNT_ENTRY mountEntry =
-          FindMountEntryByName(Dcb->Global, Dcb->DiskDeviceName, Dcb->UNCName,
-                               /*ExclusiveLock=*/TRUE);
+      PMOUNT_ENTRY mountEntry = FindMountEntryByName(
+          Dcb->Global, Dcb->DiskDeviceName, /*ExclusiveLock=*/TRUE);
       if (mountEntry != NULL) {
         RtlStringCchCopyUnicodeString(mountEntry->MountControl.MountPoint,
                                       MAXIMUM_FILENAME_LENGTH, Dcb->MountPoint);
