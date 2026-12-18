@@ -251,8 +251,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   reorder `DokanMountVolume` with `FindMountEntryByName` and fail-before-publish
   cleanup (changing `DokanStartFcbGarbageCollector` to return `NTSTATUS`, adding
   a dedicated `Vcb->FcbGarbageCollectorStopEvent`, and resetting
-  `Dcb->KillEvent` on `DokanStartCheckThread` so failed mounts stay retryable
-  without signaling `Dcb->ReleaseEvent`), remove the five unbalanced
+  `Dcb->KillEvent` in `DokanStartCheckThread` without signaling
+  `Dcb->ReleaseEvent`; failed mount attempts are terminal `DcbMountFailed`),
+  remove the five unbalanced
   `ObReferenceObject` self-pins, drop the `IopMountVolume`-transferred
   `Vcb->TargetDeviceObject` reference on teardown, call
   `FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader)`, delete
@@ -322,7 +323,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   pair `FsRtlInitializeFileLock`/`FsRtlUninitializeFileLock` per FCB; initialize
   `Vcb->Resource` and `Vcb->NotifySync` (before publishing `Dcb->Vcb` with
   release semantics after starting the FCB garbage collector) and delete both in
-  `DeleteDeviceDelayed`; drop the redundant `Dcb->Resource` lock around
+  `DokanDeleteVcb`; drop the redundant `Dcb->Resource` lock around
   immutable `Dcb->IrpTimeout`; guard `CCB` identifier checks during timeout
   cancellation; fix pool, security-descriptor, object-reference, and
   `FreeDcbNames` teardown bugs across create, read, device, event, init, and

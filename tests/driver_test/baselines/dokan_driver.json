@@ -79,21 +79,21 @@
           "gap": "GAP-18"
         },
         "IssueTrackingSuite.CloseWhileOverlappedSetDispositionPendingStillDeletes": {
-          "reason": "DokanCompleteSetInformation (sys/fileinfo.c:939-949) only sets DOKAN_FCB_STATE_DELETE_PENDING after user mode replies, so closing an overlapped handle while SetFileDisposition(TRUE) is parked runs DokanDispatchCleanup (sys/cleanup.c:172-182) with deletePending=FALSE and leaves the file present (#1451).",
+          "reason": "DokanCompleteSetInformation (sys/fileinfo.c) only sets DOKAN_FCB_STATE_DELETE_PENDING after user mode replies, so closing an overlapped handle while SetFileDisposition(TRUE) is parked runs DokanDispatchCleanup (sys/cleanup.c) with deletePending=FALSE and leaves the file present (#1451).",
           "gap": "GAP-37",
           "allow_xpass": true
         },
         "IssueTrackingSuite.DeleteOnCloseCleanupDoesNotDeleteUnderInFlightCreate": {
-          "reason": "DokanCheckShareAccess (sys/create.c:292-293) checks DokanFCBIsPendingDeletion before dispatch while fcb->UncleanCount only increments in DokanCompleteCreate (sys/create.c:1357) without re-checking delete-pending, so closing a FILE_DELETE_ON_CLOSE handle while a racing open is parked in user mode deletes the file underneath the succeeding handle and triggers Cleanup(DeletePending=TRUE) twice (#1451).",
+          "reason": "DokanCheckShareAccess (sys/create.c) checks DokanFCBIsPendingDeletion before dispatch while fcb->UncleanCount only increments in DokanCompleteCreate (sys/create.c) without re-checking delete-pending, so closing a FILE_DELETE_ON_CLOSE handle while a racing open is parked in user mode deletes the file underneath the succeeding handle and triggers Cleanup(DeletePending=TRUE) twice (#1451).",
           "gap": "GAP-37",
           "allow_xpass": true
         },
         "IssueTrackingSuite.DirectoryEnumerationReportsSyntheticReparseTag": {
-          "reason": "DokanWriteDirectoryEntry (dokan/directory.c:134-155) leaves EaSize zero-initialized for FileFull/FileBoth/FileIdFull/FileIdBoth directory info classes (and WIN32_FIND_DATA::dwReserved0 reads EaSize for reparse points) even when DOKAN_FIND_DATA::ReparseTag is set (#716).",
+          "reason": "DokanWriteDirectoryEntry (dokan/directory.c) leaves EaSize zero-initialized for FileFull/FileBoth/FileIdFull/FileIdBoth directory info classes (and WIN32_FIND_DATA::dwReserved0 reads EaSize for reparse points) even when DOKAN_FIND_DATA::ReparseTag is set (#716).",
           "gap": "GAP-35"
         },
         "IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns": {
-          "reason": "DokanDispatchCleanup (sys/cleanup.c:177-182) emits FILE_ACTION_REMOVED before dispatching Cleanup(DeletePending=TRUE) to user mode and waiting for it to return (#1451).",
+          "reason": "DokanDispatchCleanup (sys/cleanup.c) emits FILE_ACTION_REMOVED before dispatching Cleanup(DeletePending=TRUE) to user mode and waiting for it to return (#1451).",
           "gap": "GAP-37"
         },
         "IssueTrackingSuite.NetworkMountKeepsFltmcInstancesHealthy": {
@@ -110,7 +110,7 @@
           "gap": "GAP-17"
         },
         "NotificationSuite.NetworkDriveChildExitAfterUnmountBroadcastsRemove": {
-          "reason": "DokanBroadcastLink (dokan/mount.c:684-718) submits DokanBroadcastCallback via detached TrySubmitThreadpoolCallback(..., NULL) without waiting before OnDeviceIoCtlFailed signals DeviceClosedWaitHandle (dokan/dokan.c:433-438), so ExitProcess can terminate the broadcast worker before DBT_DEVICEREMOVECOMPLETE (DBTF_NET) is sent under load (#1326).",
+          "reason": "DokanBroadcastLink (dokan/mount.c) submits DokanBroadcastCallback via detached TrySubmitThreadpoolCallback(..., NULL) without waiting before OnDeviceIoCtlFailed signals DeviceClosedWaitHandle (dokan/dokan.c), so ExitProcess can terminate the broadcast worker before DBT_DEVICEREMOVECOMPLETE (DBTF_NET) is sent under load (#1326).",
           "gap": "GAP-39",
           "allow_xpass": true
         },
@@ -132,7 +132,7 @@
           "gap": "GAP-31"
         },
         "PagingAndFcbLockSuite.ImageSectionCreateWithContendedCreatesNoTimeout": {
-          "reason": "DokanFilterCallbackAcquireForCreateSection (sys/dokan.c:167) holds DokanFCBLockRW during SEC_IMAGE creation while DokanCompleteCreate (sys/create.c:1309) on a completing contending create blocks the pull thread on the same exclusive FCB lock, starving the pool until IrpTimeout returns ERROR_NO_SYSTEM_RESOURCES (1450); timing-dependent (reproduced on Server 2025 single_thread round=1, passed on Server 2016/2019/2022 and Win11 26200) (#1119).",
+          "reason": "DokanFilterCallbackAcquireForCreateSection (sys/dokan.c) holds DokanFCBLockRW during SEC_IMAGE creation while DokanCompleteCreate (sys/create.c) on a completing contending create blocks the pull thread on the same exclusive FCB lock, starving the pool until IrpTimeout returns ERROR_NO_SYSTEM_RESOURCES (1450); timing-dependent (reproduced on Server 2025 single_thread round=1, passed on Server 2016/2019/2022 and Win11 26200) (#1119).",
           "gap": "GAP-40",
           "allow_xpass": true
         },
