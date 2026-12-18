@@ -1290,7 +1290,7 @@ if ($r.ExitCode -ne 0 -or $r.ChildExited -or -not $r.SawExitFile -or $r.ExitReas
     throw "ExitFileGraceTimeout case failed: $($r | ConvertTo-Json -Compress)"
 }
 
-foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded')) {
+foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded', 'Test-IsDokanObjectName', 'Assert-NoLingeringDokanObjects', 'Assert-FltmcNoLingeringDokan')) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
 }
 
@@ -1299,6 +1299,7 @@ Verifier Flags: 0x021209bb
     [X] 0x00000008 Pool tracking.
     [X] 0x02000000 Code integrity checks.
   Pool Allocations Failed:                         0
+  Pool Allocations With No Tag:                    0
   Pool Allocations Not Tracked:               283990
 
   Driver Verification List
@@ -1309,6 +1310,7 @@ Verifier Flags: 0x021209bb
 $goodUnloadOmittedMulti = @"
 Verifier Flags: 0x020209bb
   Pool Allocations Failed: 0
+  Pool Allocations With No Tag: 0
   Pool Allocations Not Tracked: 2491234
 
   MODULE: other_before.sys (load: 2 / unload: 0)
@@ -1327,6 +1329,7 @@ Verifier Flags: 0x020209bb
 $goodUnloadWithStats = @"
 Verifier Flags: 0x021209bb
   Pool Allocations Failed: 0
+  Pool Allocations With No Tag: 0
   Pool Allocations Not Tracked: 808427
 
   MODULE: other_before.sys (load: 2 / unload: 0)
@@ -1353,21 +1356,23 @@ Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadWithStats
 
 foreach ($badUnload in @(
     @{ Name = 'empty'; Out = '' },
-    @{ Name = 'missing-flags'; Out = "  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'missing-flags'; Out = "  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
     @{ Name = 'missing-pool-tracking-bit'; Out = ($goodUnloadOmitted -replace '0x021209bb', '0x021209b3') },
-    @{ Name = 'missing-failed'; Out = "Verifier Flags: 0x021209bb`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'missing-failed'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
     @{ Name = 'nonzero-failed'; Out = ($goodUnloadOmitted -replace 'Pool Allocations Failed:\s*0', 'Pool Allocations Failed: 2') },
-    @{ Name = 'missing-module'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n" },
-    @{ Name = 'zero-load'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 0 / unload: 0)`n" },
+    @{ Name = 'missing-no-tag'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'nonzero-no-tag'; Out = ($goodUnloadOmitted -replace 'Pool Allocations With No Tag:\s*0', 'Pool Allocations With No Tag: 1') },
+    @{ Name = 'missing-module'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'zero-load'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 0 / unload: 0)`n" },
     @{ Name = 'still-loaded'; Out = ($goodUnloadOmitted -replace 'load: 3 / unload: 3', 'load: 3 / unload: 2') },
-    @{ Name = 'unexpected-section-text'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Unrecognized Warning: 1`n" },
+    @{ Name = 'unexpected-section-text'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Unrecognized Warning: 1`n" },
     @{ Name = 'leaked-nonpaged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (1 / 0)') },
     @{ Name = 'leaked-paged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (0 / 1)') },
     @{ Name = 'leaked-bytes'; Out = ($goodUnloadWithStats -replace 'Current Pool Bytes:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Bytes: (0 / 64)') },
     @{ Name = 'leaked-contiguous'; Out = ($goodUnloadWithStats -replace 'Contiguous Memory Bytes:\s+0', 'Contiguous Memory Bytes: 4096') },
-    @{ Name = 'partial-stats-missing-alloc'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Bytes: (0 / 0)`n    Contiguous Memory Bytes: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n" },
-    @{ Name = 'partial-stats-missing-bytes'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Contiguous Memory Bytes: 0`n" },
-    @{ Name = 'partial-stats-missing-contig'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Current Pool Bytes: (0 / 0)`n" }
+    @{ Name = 'partial-stats-missing-alloc'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Bytes: (0 / 0)`n    Contiguous Memory Bytes: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n" },
+    @{ Name = 'partial-stats-missing-bytes'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Contiguous Memory Bytes: 0`n" },
+    @{ Name = 'partial-stats-missing-contig'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Current Pool Bytes: (0 / 0)`n" }
 )) {
     $threw = $false
     try { Assert-DriverVerifierUnloadedClean -QueryOutput $badUnload.Out } catch { $threw = $true }
@@ -1446,6 +1451,48 @@ try {
 }
 if (-not $threw -or $errMsg -notmatch 'Timed out') {
     throw "Wait-DriverVerifierUnloaded timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+# Assert-NoLingeringDokanObjects unit tests
+Assert-NoLingeringDokanObjects -GetEntries {
+    param([string]$Dir)
+    if ($Dir -eq '\Device') { return @('HarddiskVolume1', 'Mup', 'Volume{11111111-2222-3333-4444-555555555555}') }
+    return @('C: -> \Device\HarddiskVolume1', 'MountPointManager', 'Volume{11111111-2222-3333-4444-555555555555}')
+}
+foreach ($badObj in @(
+    @{ Name = 'empty-device-dir'; Dev = @(); Sym = @('C:') },
+    @{ Name = 'empty-global-dir'; Dev = @('Mup'); Sym = @() },
+    @{ Name = 'lingering-dokan-control'; Dev = @('Mup', 'Dokan_3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-fs'; Dev = @('Mup', 'DokanFs3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-symlink'; Dev = @('Mup'); Sym = @('C:', 'DokanRedirector3') },
+    @{ Name = 'lingering-dokan-volume-device'; Dev = @('Mup', 'Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-volume-symlink'; Dev = @('Mup'); Sym = @('C:', 'Volume{9819C768-44BA-4BE7-90F4-FDB87ADD2FDD}') },
+    @{ Name = 'lingering-drive-letter-volume-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}') },
+    @{ Name = 'lingering-drive-letter-dokan-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\Dokan_3{9819c768-1234-abcd-90f4-fdb87add2fdd}') }
+)) {
+    $threw = $false
+    try {
+        Assert-NoLingeringDokanObjects -GetEntries {
+            param([string]$Dir)
+            if ($Dir -eq '\Device') { return $badObj.Dev }
+            return $badObj.Sym
+        }
+    } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-NoLingeringDokanObjects unexpectedly accepted $($badObj.Name)" }
+}
+
+# Assert-FltmcNoLingeringDokan unit tests
+$cleanFltmc = "Filter                Volume Name`r`n--------------------  -----------`r`nFileInfo              C:`r`nWdFilter              \Device\Mup`r`n"
+Assert-FltmcNoLingeringDokan -RunFltmc { return @{ ExitCode = 0; Output = $cleanFltmc } }
+foreach ($badFltmc in @(
+    @{ Name = 'nonzero-exit'; Res = @{ ExitCode = 1; Output = $cleanFltmc } },
+    @{ Name = 'empty-output'; Res = @{ ExitCode = 0; Output = '' } },
+    @{ Name = 'lingering-dokan-name'; Res = @{ ExitCode = 0; Output = ($cleanFltmc + "WdFilter              \Device\Dokan_3`r`n") } },
+    @{ Name = 'lingering-dokan-guid'; Res = @{ ExitCode = 0; Output = ($cleanFltmc + "WdFilter              \Device\Volume{9819c768-beef-cafe-90f4-fdb87add2fdd}`r`n") } }
+)) {
+    $threw = $false
+    try { Assert-FltmcNoLingeringDokan -RunFltmc { return $badFltmc.Res } } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-FltmcNoLingeringDokan unexpectedly accepted $($badFltmc.Name)" }
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
