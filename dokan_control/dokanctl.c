@@ -43,6 +43,7 @@ int ShowUsage() {
           "dokanctl /u M\n"
           "dokanctl /i [d|n|a]\n"
           "dokanctl /r [d|n|a]\n"
+          "dokanctl /s\n"
           "dokanctl /v\n"
           "\n"
           "Example:\n"
@@ -52,6 +53,7 @@ int ShowUsage() {
           "  /i n                : Install network provider\n"
           "  /r d                : Remove driver\n"
           "  /r n                : Remove network provider\n"
+          "  /s                  : Unload idle driver without reboot\n"
           "  /l a                : List current mount points\n"
           "  /d [0-7]            : Enable Kernel Debug output\n"
           "  /v                  : Print Dokan version\n");
@@ -138,8 +140,8 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
     return ShowUsage();
   }
 
-  if (!isAdmin &&
-      (option == L'i' || option == L'r' || option == L'd' || option == L'u')) {
+  if (!isAdmin && (option == L'i' || option == L'r' || option == L'd' ||
+                   option == L'u' || option == L's')) {
     fprintf(stderr, "Admin rights required to process this operation\n");
     return EXIT_FAILURE;
   }
@@ -215,6 +217,19 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
       return DefaultCaseOption();
     }
     return Unmount(argv[2]);
+  }
+
+  case L's': {
+    if (argc != 2) {
+      return DefaultCaseOption();
+    }
+    if (!DokanDriverUnload()) {
+      DWORD err = GetLastError();
+      fprintf(stderr, "Driver unload failed (error = %lu)\n", err);
+      return EXIT_FAILURE;
+    }
+    fprintf(stdout, "Driver unloaded successfully.\n");
+    return EXIT_SUCCESS;
   }
 
   // No admin rights required

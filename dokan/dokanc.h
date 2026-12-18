@@ -166,6 +166,29 @@ BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
 BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName);
 
 /**
+ * \brief Request a clean unload of the Dokan kernel driver without rebooting.
+ *
+ * Requires an elevated caller and opens the SCM service handle before sending
+ * FSCTL_UNLOAD so failures prior to the request leave the driver untouched.
+ * Fails with ERROR_BUSY while any mount, disk handle, extra control handle, or
+ * driver work item remains active, or with ERROR_FILE_NOT_FOUND when the driver
+ * is already stopped. Waits up to 5000 ms for the driver service to report
+ * SERVICE_STOPPED; if this function returns FALSE with ERROR_TIMEOUT (or a
+ * QueryServiceStatus error) after FSCTL_UNLOAD succeeds, teardown is already
+ * committed and a reboot may still be required if an external filter prevents
+ * the driver from unloading. After SERVICE_STOPPED is reported, image unmap can
+ * still leave a brief window where restarting fails with
+ * ERROR_SERVICE_ALREADY_RUNNING or ERROR_FILE_NOT_FOUND, or replacing the
+ * driver binary fails with ERROR_SHARING_VIOLATION. Because teardown completes
+ * via ZwUnloadDriver rather than SERVICE_CONTROL_STOP, SCM reports
+ * WIN32_EXIT_CODE 31 (ERROR_GEN_FAILURE) while stopped. A plain stop request
+ * (such as "sc stop") marks the control devices unload-pending without
+ * unloading the driver and prevents subsequent DokanDriverUnload calls from
+ * opening the global device.
+ */
+BOOL DOKANAPI DokanDriverUnload(VOID);
+
+/**
  * \brief Install dokan network provider.
  *
  * Note: This is only used by dokanctl.

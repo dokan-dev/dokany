@@ -50,6 +50,7 @@ struct DokanApi {
   using FnVersion = ULONG(DOKANAPI *)();
   using FnDriverVersion = ULONG(DOKANAPI *)();
   using FnNtStatusFromWin32 = NTSTATUS(DOKANAPI *)(DWORD);
+  using FnDriverUnload = BOOL(DOKANAPI *)();
 
   HMODULE module = nullptr;
   std::wstring loaded_path;
@@ -72,6 +73,7 @@ struct DokanApi {
   FnVersion Version = nullptr;
   FnDriverVersion DriverVersion = nullptr;
   FnNtStatusFromWin32 NtStatusFromWin32 = nullptr;
+  FnDriverUnload DriverUnload = nullptr;
 
   bool loaded() const noexcept { return module != nullptr; }
 };

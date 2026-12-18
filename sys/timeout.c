@@ -35,10 +35,13 @@ static VOID DokanDeferredReleaseWorkItem(_In_ PVOID IoObject,
     ASSERT(FALSE);
     return;
   }
+  PDOKAN_GLOBAL dokanGlobal =
+      ((PDokanVCB)volDeviceObject->DeviceExtension)->Global;
   FsRtlEnterFileSystem();
   DokanEventRelease(NULL, volDeviceObject);
   FsRtlExitFileSystem();
   ObDereferenceObject(volDeviceObject);
+  DokanReleaseWorkItemRef(dokanGlobal);
 }
 
 VOID DokanQueueDeferredRelease(__in PDokanDCB Dcb) {
@@ -52,8 +55,8 @@ VOID DokanQueueDeferredRelease(__in PDokanDCB Dcb) {
     ObDereferenceObject(volDeviceObject);
     return;
   }
-  IoQueueWorkItemEx(workItem, DokanDeferredReleaseWorkItem, DelayedWorkQueue,
-                    volDeviceObject);
+  DokanQueueTrackedWorkItem(Dcb->Global, workItem, DokanDeferredReleaseWorkItem,
+                            DelayedWorkQueue, volDeviceObject);
 }
 
 VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext,

@@ -29,6 +29,9 @@ static RTL_AVL_COMPARE_ROUTINE DokanProbeFcbAvlCompare;
 static RTL_AVL_ALLOCATE_ROUTINE DokanProbeFcbAvlAllocate;
 static RTL_AVL_FREE_ROUTINE DokanProbeFcbAvlFree;
 static size_t DokanProbeFcbAvlNodeSize();
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+static ULONG DokanGenerateInitialMountId(VOID);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -36,6 +39,9 @@ static size_t DokanProbeFcbAvlNodeSize();
 #pragma alloc_text(INIT, DokanProbeFcbAvlAllocate)
 #pragma alloc_text(INIT, DokanProbeFcbAvlFree)
 #pragma alloc_text(INIT, DokanProbeFcbAvlNodeSize)
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+#pragma alloc_text(INIT, DokanGenerateInitialMountId)
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 #pragma alloc_text(PAGE, DokanUnload)
 #endif
 
@@ -44,6 +50,8 @@ LOOKASIDE_LIST_EX g_DokanFCBLookasideList;
 LOOKASIDE_LIST_EX g_DokanFcbAvlNodeLookasideList;
 size_t g_DokanFcbAvlNodeSize = 0;
 BOOLEAN g_FixFileNameForReparseMountPoint;
+BOOLEAN g_SupportsMountMgrVolumeRemoval;
+PDEVICE_OBJECT g_DokanGlobalDeviceObject = NULL;
 
 LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
 
@@ -193,33 +201,64 @@ DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement) {
   return TRUE;
 }
 
-VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
+static VOID DokanDeleteGlobalResources(__inout PDOKAN_GLOBAL DokanGlobal) {
+  InterlockedExchangePointer((PVOID volatile *)&g_DokanGlobalDeviceObject,
+                             NULL);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  DokanDrainSessionMountPoints(DokanGlobal);
+  if (DokanGlobal->RegistryPath.Buffer != NULL) {
+    DokanFree(DokanGlobal->RegistryPath.Buffer);
+    RtlInitUnicodeString(&DokanGlobal->RegistryPath, NULL);
+  }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
+  // Delete ERESOURCEs embedded in deviceObject->DeviceExtension before
+  // IoDeleteDevice or ObDereferenceObject can free dokanGlobal.
+  ExDeleteResourceLite(&DokanGlobal->VcbListLock);
+  ExDeleteResourceLite(&DokanGlobal->Resource);
+  ExDeleteResourceLite(&DokanGlobal->MountPointListLock);
+  ExDeleteResourceLite(&DokanGlobal->MountManagerLock);
+}
+
+VOID DokanTeardownGlobalDevices(__in PDOKAN_GLOBAL DokanGlobal,
+                                __in BOOLEAN DeferResourceDelete) {
   WCHAR symbolicLinkBuf[] = DOKAN_GLOBAL_SYMBOLIC_LINK_NAME;
   UNICODE_STRING symbolicLinkName;
-  PDEVICE_OBJECT fsDiskDeviceObject = dokanGlobal->FsDiskDeviceObject;
-  PDEVICE_OBJECT fsCdDeviceObject = dokanGlobal->FsCdDeviceObject;
-  PDEVICE_OBJECT deviceObject = dokanGlobal->DeviceObject;
-
-#if DOKAN_ENABLE_OPTIONAL_FSCTLS
-  DokanDrainSessionMountPoints(dokanGlobal);
-#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+  PDEVICE_OBJECT fsDiskDeviceObject = DokanGlobal->FsDiskDeviceObject;
+  PDEVICE_OBJECT fsCdDeviceObject = DokanGlobal->FsCdDeviceObject;
+  PDEVICE_OBJECT deviceObject = DokanGlobal->DeviceObject;
 
   RtlInitUnicodeString(&symbolicLinkName, symbolicLinkBuf);
   IoDeleteSymbolicLink(&symbolicLinkName);
 
-  IoUnregisterFileSystem(fsDiskDeviceObject);
-  IoUnregisterFileSystem(fsCdDeviceObject);
-
-  // Delete ERESOURCEs embedded in deviceObject->DeviceExtension before
-  // IoDeleteDevice can free dokanGlobal.
-  ExDeleteResourceLite(&dokanGlobal->VcbListLock);
-  ExDeleteResourceLite(&dokanGlobal->Resource);
-  ExDeleteResourceLite(&dokanGlobal->MountPointListLock);
-  ExDeleteResourceLite(&dokanGlobal->MountManagerLock);
+  if (DokanGlobal->FsRegistered) {
+    IoUnregisterFileSystem(fsDiskDeviceObject);
+    IoUnregisterFileSystem(fsCdDeviceObject);
+    DokanGlobal->FsRegistered = FALSE;
+  }
 
   IoDeleteDevice(fsDiskDeviceObject);
   IoDeleteDevice(fsCdDeviceObject);
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (DeferResourceDelete) {
+    // Pin deviceObject across the final control-handle close so DokanUnload can
+    // delete DokanGlobal's embedded ERESOURCEs before dropping this reference.
+    ObReferenceObject(deviceObject);
+    InterlockedExchange(&DokanGlobal->UnloadState, DglGlobalDevicesDeleted);
+    IoDeleteDevice(deviceObject);
+    return;
+  }
+#else
+  UNREFERENCED_PARAMETER(DeferResourceDelete);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
+  DokanDeleteGlobalResources(DokanGlobal);
   IoDeleteDevice(deviceObject);
+}
+
+VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
+  DokanTeardownGlobalDevices(dokanGlobal, FALSE);
 }
 
 static RTL_GENERIC_COMPARE_RESULTS
@@ -261,6 +300,32 @@ static size_t DokanProbeFcbAvlNodeSize() {
   return nodeSize;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Mix a fresh UUID and performance counter into the starting MountId on every
+// load when rebootless unload is compiled in. This prevents a same-boot reload
+// from reusing a prior volume GUID against Mount Manager records retained on
+// builds before Windows 10 2004 (build 19041) or after a failed removal
+// notification, as well as stale per-session symbolic links left behind when
+// FSCTL_UNLOAD drains SessionMountPointList.
+static ULONG DokanGenerateInitialMountId(VOID) {
+  GUID seed;
+  RtlZeroMemory(&seed, sizeof(seed));
+  (VOID) ExUuidCreate(&seed);
+  LARGE_INTEGER counter = KeQueryPerformanceCounter(NULL);
+  ULONG words[6];
+  RtlCopyMemory(words, &seed, sizeof(seed));
+  RtlCopyMemory(&words[4], &counter.QuadPart, sizeof(counter.QuadPart));
+  ULONG hash = 2166136261u;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(words); ++i) {
+    hash ^= words[i];
+    hash *= 16777619u;
+  }
+  // Keep MountId well below MAXULONG so increments do not wrap to the zero
+  // sentinel written into EVENT_DRIVER_INFO on mount failure.
+  return hash & 0x7FFFFFFFu;
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
 NTSTATUS
 DriverEntry(__in PDRIVER_OBJECT DriverObject, __in PUNICODE_STRING RegistryPath)
 
@@ -286,7 +351,9 @@ Return Value:
   FS_FILTER_CALLBACKS filterCallbacks;
   PDOKAN_GLOBAL dokanGlobal = NULL;
 
+#if !DOKAN_ENABLE_OPTIONAL_FSCTLS
   UNREFERENCED_PARAMETER(RegistryPath);
+#endif  // !DOKAN_ENABLE_OPTIONAL_FSCTLS
 
   // Initialize driver runtime first so ExAllocatePoolZero detects native pool
   // zeroing support before any pool allocation or logging occurs.
@@ -305,12 +372,69 @@ Return Value:
             __TIME__);
 #endif
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+      RegistryPath->Length == 0 ||
+      RegistryPath->Length > RegistryPath->MaximumLength ||
+      (RegistryPath->Length % sizeof(WCHAR)) != 0 ||
+      RegistryPath->Length > 0xFFFFu - sizeof(WCHAR)) {
+    DOKAN_LOG("Invalid RegistryPath supplied to DriverEntry");
+    DokanShutdownLogCache();
+    return STATUS_INVALID_PARAMETER;
+  }
+  USHORT registryPathMaxLength = (USHORT)(RegistryPath->Length + sizeof(WCHAR));
+  PWCH registryPathBuffer = DokanAllocZero(registryPathMaxLength);
+  if (registryPathBuffer == NULL) {
+    DOKAN_LOG("Failed to allocate RegistryPath copy");
+    DokanShutdownLogCache();
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  RtlCopyMemory(registryPathBuffer, RegistryPath->Buffer, RegistryPath->Length);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
+  // Detect OS build capabilities before creating devices or seeding MountId.
+  // RtlIsNtDdiVersionAvailable rejects any nonzero SPVERSION_MASK or
+  // SUBVERSION_MASK byte and therefore returns FALSE for NTDDI_WIN10_RS4+
+  // constants (0x0A000005 and later).
+  RTL_OSVERSIONINFOW osVersion;
+  RtlZeroMemory(&osVersion, sizeof(osVersion));
+  osVersion.dwOSVersionInfoSize = sizeof(osVersion);
+  if (NT_SUCCESS(RtlGetVersion(&osVersion))) {
+    g_FixFileNameForReparseMountPoint =
+        (BOOLEAN)(osVersion.dwMajorVersion < 10 ||
+                  (osVersion.dwMajorVersion == 10 &&
+                   osVersion.dwMinorVersion == 0 &&
+                   osVersion.dwBuildNumber < 17134));
+    // Require Windows 10 2004 (build 19041) or later. Although WDK mountmgr.h
+    // declares IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION under
+    // NTDDI_WIN10_RS5 (17763), Server 2019 (17763.3650) does not release the
+    // Mount Manager record for manually registered non-PnP volumes.
+    g_SupportsMountMgrVolumeRemoval =
+        (BOOLEAN)(osVersion.dwMajorVersion > 10 ||
+                  (osVersion.dwMajorVersion == 10 &&
+                   (osVersion.dwMinorVersion > 0 ||
+                    osVersion.dwBuildNumber >= 19041)));
+  } else {
+    g_FixFileNameForReparseMountPoint = TRUE;
+    g_SupportsMountMgrVolumeRemoval = FALSE;
+  }
+
   status = DokanCreateGlobalDiskDevice(DriverObject, &dokanGlobal);
 
   if (!NT_SUCCESS(status)) {
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    DokanFree(registryPathBuffer);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
     DokanShutdownLogCache();
     return status;
   }
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  dokanGlobal->RegistryPath.Buffer = registryPathBuffer;
+  dokanGlobal->RegistryPath.Length = RegistryPath->Length;
+  dokanGlobal->RegistryPath.MaximumLength = registryPathMaxLength;
+  dokanGlobal->MountId = DokanGenerateInitialMountId();
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   //
   // Set up dispatch entry points for the driver.
   //
@@ -412,26 +536,12 @@ Return Value:
     }
   }
 
-  // Detect whether the running OS is older than Windows 10 1803 (RS4, build
-  // 17134), which still needs FileName casing repair on reparse mount points.
-  // RtlIsNtDdiVersionAvailable rejects any nonzero SPVERSION_MASK or
-  // SUBVERSION_MASK byte and therefore always returns FALSE for
-  // NTDDI_WIN10_RS4 (0x0A000005).
-  RTL_OSVERSIONINFOW osVersion;
-  RtlZeroMemory(&osVersion, sizeof(osVersion));
-  osVersion.dwOSVersionInfoSize = sizeof(osVersion);
-  if (NT_SUCCESS(RtlGetVersion(&osVersion))) {
-    g_FixFileNameForReparseMountPoint =
-        (BOOLEAN)(osVersion.dwMajorVersion < 10 ||
-                  (osVersion.dwMajorVersion == 10 &&
-                   osVersion.dwMinorVersion == 0 &&
-                   osVersion.dwBuildNumber < 17134));
-  } else {
-    g_FixFileNameForReparseMountPoint = TRUE;
-  }
+  DOKAN_LOG_(
+      "%s FixFileNameForReparseMountPoint=%d SupportsMountMgrVolumeRemoval=%d",
+      DokanGetNTSTATUSStr(status), g_FixFileNameForReparseMountPoint,
+      g_SupportsMountMgrVolumeRemoval);
 
-  DOKAN_LOG_("%s FixFileNameForReparseMountPoint=%d",
-             DokanGetNTSTATUSStr(status), g_FixFileNameForReparseMountPoint);
+  DokanRegisterGlobalFileSystems(dokanGlobal);
 
   return (status);
 }
@@ -456,15 +566,34 @@ Return Value:
 {
   PAGED_CODE();
 
-  for (PDEVICE_OBJECT deviceObject = DriverObject->DeviceObject;
-       deviceObject != NULL; deviceObject = deviceObject->NextDevice) {
-    if (deviceObject->DeviceExtension != NULL &&
-        GetIdentifierType(deviceObject->DeviceExtension) == DGL) {
-      PDOKAN_GLOBAL dokanGlobal = deviceObject->DeviceExtension;
-      DokanScanForDismountedVcb(dokanGlobal);
+  PDEVICE_OBJECT deviceObject = (PDEVICE_OBJECT)ReadPointerAcquire(
+      (PVOID const volatile *)&g_DokanGlobalDeviceObject);
+  if (deviceObject == NULL) {
+    for (PDEVICE_OBJECT cur = DriverObject->DeviceObject; cur != NULL;
+         cur = cur->NextDevice) {
+      if (cur->DeviceExtension != NULL &&
+          GetIdentifierType(cur->DeviceExtension) == DGL) {
+        deviceObject = cur;
+        break;
+      }
+    }
+  }
+  if (deviceObject != NULL) {
+    PDOKAN_GLOBAL dokanGlobal = deviceObject->DeviceExtension;
+    DokanScanForDismountedVcb(dokanGlobal);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    if (ReadAcquire(&dokanGlobal->UnloadState) == DglGlobalDevicesDeleted) {
+      ASSERT(ReadAcquire(&dokanGlobal->ActiveWorkItems) == 0);
+      ASSERT(ReadAcquire(&dokanGlobal->ActiveDiskDevices) == 0);
+      ASSERT(ReadAcquire(&dokanGlobal->ActiveControlHandles) == 0);
+      DOKAN_LOG("Release already-deleted Global DeviceObject");
+      DokanDeleteGlobalResources(dokanGlobal);
+      ObDereferenceObject(deviceObject);
+    } else
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+    {
       DOKAN_LOG("Delete Global DeviceObject");
       CleanupGlobalDiskDevice(dokanGlobal);
-      break;
     }
   }
 

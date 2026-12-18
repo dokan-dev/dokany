@@ -145,13 +145,28 @@ VOID NotifyDirectoryMountPointDeleted(
   DokanSendVolumeMountPoint(Dcb, MountPoint, /*Create*/ FALSE);
 }
 
-NTSTATUS
-DokanSendVolumeArrivalNotification(PUNICODE_STRING DeviceName) {
+#ifndef IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION
+// Declared in WDK mountmgr.h under NTDDI_WIN10_RS5 (build 17763), though
+// issuance is gated on build 19041+ via g_SupportsMountMgrVolumeRemoval
+// because Server 2019 (17763.3650) does not release manually registered
+// non-PnP records. Mirror the official code here because the driver targets
+// NTDDI_VERSION=0x0A000000 for Server 2016 compatibility.
+#define IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION \
+  CTL_CODE(MOUNTMGRCONTROLTYPE, 22, METHOD_BUFFERED, FILE_READ_ACCESS)
+#endif
+
+static NTSTATUS SendMountManagerTargetName(__in ULONG IoControlCode,
+                                           __in PUNICODE_STRING DeviceName) {
   NTSTATUS status;
   PMOUNTMGR_TARGET_NAME targetName;
   ULONG length;
 
-  length = sizeof(MOUNTMGR_TARGET_NAME) + DeviceName->Length - 1;
+  if (DeviceName == NULL || DeviceName->Buffer == NULL ||
+      DeviceName->Length == 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  length = FIELD_OFFSET(MOUNTMGR_TARGET_NAME, DeviceName) + DeviceName->Length;
   targetName = DokanAllocZero(length);
 
   if (targetName == NULL) {
@@ -162,11 +177,26 @@ DokanSendVolumeArrivalNotification(PUNICODE_STRING DeviceName) {
   targetName->DeviceNameLength = DeviceName->Length;
   RtlCopyMemory(targetName->DeviceName, DeviceName->Buffer, DeviceName->Length);
 
-  status = DokanSendIoContlToMountManager(
-      IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION, targetName, length, NULL, 0);
+  status = DokanSendIoContlToMountManager(IoControlCode, targetName, length,
+                                          NULL, 0);
 
   DokanFree(targetName);
   return status;
+}
+
+NTSTATUS
+DokanSendVolumeArrivalNotification(PUNICODE_STRING DeviceName) {
+  return SendMountManagerTargetName(IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION,
+                                    DeviceName);
+}
+
+NTSTATUS
+DokanSendVolumeRemovalNotification(PUNICODE_STRING DeviceName) {
+  if (!g_SupportsMountMgrVolumeRemoval) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  return SendMountManagerTargetName(IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION,
+                                    DeviceName);
 }
 
 // Note that invoking this with a drive letter MountPoint and no DeviceName has

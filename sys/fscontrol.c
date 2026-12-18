@@ -356,6 +356,94 @@ DokanVolumeUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+typedef struct _DOKAN_UNLOAD_DRIVER_CONTEXT {
+  PUNICODE_STRING RegistryPath;
+  NTSTATUS Status;
+  BOOLEAN Ran;
+} DOKAN_UNLOAD_DRIVER_CONTEXT, *PDOKAN_UNLOAD_DRIVER_CONTEXT;
+
+static KSTART_ROUTINE DokanUnloadDriverSysProc;
+static VOID DokanUnloadDriverSysProc(__in PVOID Context) {
+  PDOKAN_UNLOAD_DRIVER_CONTEXT ctx = (PDOKAN_UNLOAD_DRIVER_CONTEXT)Context;
+  ctx->Status = ZwUnloadDriver(ctx->RegistryPath);
+  ctx->Ran = TRUE;
+}
+
+static NTSTATUS DokanHandleUnload(__in PREQUEST_CONTEXT RequestContext) {
+  PDOKAN_GLOBAL dokanGlobal = RequestContext->DokanGlobal;
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  if (dokanGlobal == NULL || fileObject == NULL ||
+      FlagOn(fileObject->Flags, FO_STREAM_FILE)) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (!DokanIsCallerPrivileged(RequestContext)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Caller is not authorized to unload");
+    return STATUS_ACCESS_DENIED;
+  }
+
+  DokanScanForDismountedVcb(dokanGlobal);
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceExclusiveLite(&dokanGlobal->Resource, TRUE);
+  LONG unloadState = ReadAcquire(&dokanGlobal->UnloadState);
+  if (unloadState == DglGlobalDevicesDeleted) {
+    ExReleaseResourceLite(&dokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+    return STATUS_SUCCESS;
+  }
+  if (unloadState == DglUnloadInProgress) {
+    ExReleaseResourceLite(&dokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+    return STATUS_DEVICE_BUSY;
+  }
+
+  ExAcquireResourceExclusiveLite(&dokanGlobal->VcbListLock, TRUE);
+  BOOLEAN hasVcbs = !IsListEmpty(&dokanGlobal->VcbList);
+  LONG activeDisks = ReadAcquire(&dokanGlobal->ActiveDiskDevices);
+  LONG activeWork = ReadAcquire(&dokanGlobal->ActiveWorkItems);
+  ExReleaseResourceLite(&dokanGlobal->VcbListLock);
+
+  ExAcquireResourceExclusiveLite(&dokanGlobal->MountPointListLock, TRUE);
+  BOOLEAN hasMounts = !IsListEmpty(&dokanGlobal->MountPointList);
+  ExReleaseResourceLite(&dokanGlobal->MountPointListLock);
+
+  if (hasVcbs || hasMounts || activeDisks != 0 || activeWork != 0) {
+    ExReleaseResourceLite(&dokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+    return STATUS_DEVICE_BUSY;
+  }
+
+  InterlockedExchange(&dokanGlobal->UnloadState, DglUnloadInProgress);
+  if (ReadAcquire(&dokanGlobal->ActiveControlHandles) > 1) {
+    InterlockedExchange(&dokanGlobal->UnloadState, DglUnloadNone);
+    ExReleaseResourceLite(&dokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+    return STATUS_DEVICE_BUSY;
+  }
+  ExReleaseResourceLite(&dokanGlobal->Resource);
+  KeLeaveCriticalRegion();
+
+  DOKAN_UNLOAD_DRIVER_CONTEXT unloadCtx;
+  unloadCtx.RegistryPath = &dokanGlobal->RegistryPath;
+  unloadCtx.Status = STATUS_INSUFFICIENT_RESOURCES;
+  unloadCtx.Ran = FALSE;
+  NTSTATUS runStatus = RunAsSystem(DokanUnloadDriverSysProc, &unloadCtx);
+  // DokanStartSystemThread waits for the routine before failing if
+  // ObReferenceObjectByHandle fails, so prefer unloadCtx.Status once it ran.
+  NTSTATUS unloadStatus = unloadCtx.Ran ? unloadCtx.Status : runStatus;
+  if (!NT_SUCCESS(unloadStatus)) {
+    InterlockedExchange(&dokanGlobal->UnloadState, DglUnloadNone);
+    DOKAN_LOG_FINE_IRP(RequestContext, "ZwUnloadDriver failed: 0x%x %s",
+                       unloadStatus, DokanGetNTSTATUSStr(unloadStatus));
+    return unloadStatus;
+  }
+
+  DokanTeardownGlobalDevices(dokanGlobal, TRUE);
+  return STATUS_SUCCESS;
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
 NTSTATUS
 DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
@@ -404,6 +492,9 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       DokanRemoveSessionMountPoints(RequestContext->DokanGlobal, &caller);
       return STATUS_SUCCESS;
     }
+
+    case FSCTL_UNLOAD:
+      return DokanHandleUnload(RequestContext);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   }
   DOKAN_LOG_FINE_IRP(

@@ -294,6 +294,75 @@ BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName) {
   return TRUE;
 }
 
+BOOL DOKANAPI DokanDriverUnload(VOID) {
+  const ULONGLONG kUnloadTimeoutMs = 5000;
+  const DWORD kPollIntervalMs = 50;
+  ULONG returnedLength = 0;
+
+  // Open the SCM and driver service handles before issuing the irreversible
+  // FSCTL_UNLOAD so failures here leave the running driver untouched.
+  SC_HANDLE controlHandle = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+  if (controlHandle == NULL) {
+    DWORD lastError = GetLastError();
+    DbgPrint("DokanDriverUnload: OpenSCManagerW failed. error = %lu\n",
+             lastError);
+    SetLastError(lastError);
+    return FALSE;
+  }
+
+  SC_HANDLE serviceHandle =
+      OpenServiceW(controlHandle, DOKAN_DRIVER_SERVICE, SERVICE_QUERY_STATUS);
+  if (serviceHandle == NULL) {
+    DWORD lastError = GetLastError();
+    DokanDbgPrintW(L"DokanDriverUnload: OpenServiceW(%s) failed. error = %lu\n",
+                   DOKAN_DRIVER_SERVICE, lastError);
+    CloseServiceHandle(controlHandle);
+    SetLastError(lastError);
+    return FALSE;
+  }
+
+  // SendToDevice closes the global control handle before returning and
+  // preserves GetLastError() on failure (for example ERROR_FILE_NOT_FOUND when
+  // stopped, ERROR_ACCESS_DENIED, or ERROR_BUSY).
+  if (!SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_UNLOAD, NULL, 0, NULL, 0,
+                    &returnedLength)) {
+    DWORD lastError = GetLastError();
+    CloseServiceHandle(serviceHandle);
+    CloseServiceHandle(controlHandle);
+    SetLastError(lastError);
+    return FALSE;
+  }
+
+  BOOL stopped = FALSE;
+  DWORD lastError = ERROR_TIMEOUT;
+  ULONGLONG startTick = GetTickCount64();
+  for (;;) {
+    SERVICE_STATUS serviceStatus;
+    ZeroMemory(&serviceStatus, sizeof(serviceStatus));
+    if (!QueryServiceStatus(serviceHandle, &serviceStatus)) {
+      lastError = GetLastError();
+      DbgPrint("DokanDriverUnload: QueryServiceStatus failed. error = %lu\n",
+               lastError);
+      break;
+    }
+    if (serviceStatus.dwCurrentState == SERVICE_STOPPED) {
+      stopped = TRUE;
+      lastError = ERROR_SUCCESS;
+      break;
+    }
+    if (GetTickCount64() - startTick >= kUnloadTimeoutMs) {
+      lastError = ERROR_TIMEOUT;
+      break;
+    }
+    Sleep(kPollIntervalMs);
+  }
+
+  CloseServiceHandle(serviceHandle);
+  CloseServiceHandle(controlHandle);
+  SetLastError(lastError);
+  return stopped;
+}
+
 BOOL DOKANAPI DokanUnmount(WCHAR DriveLetter) {
   WCHAR mountPoint[MAX_PATH] = L"M:";
   mountPoint[0] = DriveLetter;

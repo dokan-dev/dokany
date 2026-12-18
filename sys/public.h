@@ -100,6 +100,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define FSCTL_NOTIFY_PATH \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+// DeviceIoControl code sent on the global control device by a privileged caller
+// to unload the driver once all mounts, open handles, and work items have
+// drained.
+#define FSCTL_UNLOAD \
+  CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 #define DRIVER_FUNC_INSTALL 0x01
 #define DRIVER_FUNC_REMOVE 0x02
 

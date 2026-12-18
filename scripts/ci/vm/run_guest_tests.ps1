@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Runs inside the CI test VM: installs Dokan, checks Driver Verifier, and runs one test shard.
+    Runs inside the CI test VM: installs Dokan, checks Driver Verifier, runs one test shard, and enforces the post-shard driver unload leak gate.
 
 .DESCRIPTION
     Expects the C:\ci layout staged by run_vm_tests.sh:
@@ -12,6 +12,8 @@
         C:\ci\repo\scripts\run_ifstest.ps1, ifstest_baseline.ps1, fstest_common.ps1, build_helper.ps1
         C:\ci\repo\tests\ifstest\baselines\*.json
     The samples\ harnesses are the same scripts developers run locally, so CI and local runs stay identical.
+    Each shard ends by unloading dokan3.sys via dokanctl.exe /s (retrying ERROR_BUSY / 170 up to 15 s)
+    and asserting Pool Tracking (0x00000008), matching load/unload counts, and zero live Driver Verifier counters.
 
     When invoked over Win32-OpenSSH (Session 0), relaunches itself inside interactive Session 1
     (WinSta0\Default) via a one-shot Scheduled Task so IFSTest multi-process security tests
@@ -387,6 +389,180 @@ if (-not [string]::IsNullOrWhiteSpace($PidFile)) {
     Write-AtomicAsciiFile -Path $PidFile -Value "$PID"
 }
 
+function Assert-DriverVerifierZeroScalar {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$Scope
+    )
+    $escaped = [regex]::Escape($Label)
+    $m = [regex]::Match($Text, "(?im)^\s*$escaped\s*:\s*(\d+)\s*$")
+    if (-not $m.Success) {
+        throw "Driver Verifier /query $Scope missing $Label."
+    }
+    if ([int64]$m.Groups[1].Value -ne 0) {
+        throw "Driver Verifier $Scope reported $Label=$($m.Groups[1].Value) (expected 0)."
+    }
+}
+
+function Assert-DriverVerifierZeroPair {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$Scope
+    )
+    $escaped = [regex]::Escape($Label)
+    $m = [regex]::Match($Text, "(?im)^\s*$escaped\s*:\s*\(\s*(\d+)\s*/\s*(\d+)\s*\)\s*$")
+    if (-not $m.Success) {
+        throw "Driver Verifier /query $Scope missing $Label."
+    }
+    if ([int64]$m.Groups[1].Value -ne 0 -or [int64]$m.Groups[2].Value -ne 0) {
+        throw "Driver Verifier $Scope reported $Label=($($m.Groups[1].Value) / $($m.Groups[2].Value)) (expected (0 / 0))."
+    }
+}
+
+function Assert-DriverVerifierUnloadedSection {
+    param(
+        [AllowEmptyString()][string]$Section,
+        [Parameter(Mandatory = $true)][string]$DriverName
+    )
+    # Windows omits the per-module Pool Allocation Statistics block once a driver
+    # is unloaded (after Pool Tracking 0x00000008 verifies zero leaked allocations
+    # on image unload, bugchecking 0xC4/0x62 otherwise). If an OS build still
+    # emits stats, verify every live counter is zero.
+    if ([string]::IsNullOrWhiteSpace($Section)) {
+        return
+    }
+    if ($Section -notmatch '(?i)Pool Allocation Statistics|Current Pool Allocations|Current Pool Bytes|Contiguous Memory Bytes') {
+        throw "Driver Verifier /query section for $DriverName contained unexpected text after unload:`n$Section"
+    }
+    $scope = "section for $DriverName"
+    Assert-DriverVerifierZeroPair -Text $Section -Label 'Current Pool Allocations' -Scope $scope
+    Assert-DriverVerifierZeroPair -Text $Section -Label 'Current Pool Bytes' -Scope $scope
+    Assert-DriverVerifierZeroScalar -Text $Section -Label 'Contiguous Memory Bytes' -Scope $scope
+}
+
+function Assert-DriverVerifierUnloadedClean {
+    param(
+        [AllowEmptyString()][string]$QueryOutput,
+        [string]$DriverName = 'dokan3.sys'
+    )
+    if ([string]::IsNullOrWhiteSpace($QueryOutput)) {
+        throw 'Driver Verifier /query output was empty.'
+    }
+    $flagsMatch = [regex]::Match($QueryOutput, '(?im)^\s*Verifier Flags:\s*0x([0-9a-fA-F]+)\s*$')
+    if (-not $flagsMatch.Success) {
+        throw 'Driver Verifier /query output did not contain Verifier Flags.'
+    }
+    $flags = [Convert]::ToUInt32($flagsMatch.Groups[1].Value, 16)
+    if (($flags -band [uint32]0x00000008) -eq 0) {
+        throw ("Driver Verifier /query flags 0x{0:x8} missing Pool tracking bit 0x00000008." -f $flags)
+    }
+
+    $firstModule = [regex]::Match($QueryOutput, '(?im)^\s*MODULE:\s+')
+    $globalSection = if ($firstModule.Success) { $QueryOutput.Substring(0, $firstModule.Index) } else { $QueryOutput }
+    Assert-DriverVerifierZeroScalar -Text $globalSection -Label 'Pool Allocations Failed' -Scope 'global summary'
+
+    $escaped = [regex]::Escape($DriverName)
+    $headerPattern = "(?im)^\s*MODULE:\s+$escaped\s+\(\s*load:\s*(\d+)\s*/\s*unload:\s*(\d+)\s*\)\s*$"
+    $headerMatch = [regex]::Match($QueryOutput, $headerPattern)
+    if (-not $headerMatch.Success) {
+        throw "Driver Verifier /query output did not list MODULE: $DriverName with load/unload counts."
+    }
+    $loadCount = [int64]$headerMatch.Groups[1].Value
+    $unloadCount = [int64]$headerMatch.Groups[2].Value
+    if ($loadCount -lt 1 -or $unloadCount -ne $loadCount) {
+        throw "Driver Verifier reported $DriverName not cleanly unloaded (load: $loadCount / unload: $unloadCount)."
+    }
+
+    $rest = $QueryOutput.Substring($headerMatch.Index + $headerMatch.Length)
+    $nextModule = [regex]::Match($rest, '(?im)^\s*MODULE:\s+')
+    $section = if ($nextModule.Success) { $rest.Substring(0, $nextModule.Index) } else { $rest }
+    Assert-DriverVerifierUnloadedSection -Section $section -DriverName $DriverName
+}
+
+function Invoke-DokanDriverUnload {
+    param(
+        [Parameter(Mandatory = $true)][string]$DokanCtlPath,
+        [int]$TimeoutSeconds = 15,
+        [int]$PollIntervalMs = 250,
+        [scriptblock]$RunUnload = {
+            param([string]$Exe)
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $text = (& $Exe /s 2>&1 | ForEach-Object { "$_" }) -join [Environment]::NewLine
+                return @{ ExitCode = $LASTEXITCODE; Output = $text }
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        },
+        [scriptblock]$SleepMs = { param([int]$Ms) Start-Sleep -Milliseconds $Ms }
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        $res = & $RunUnload $DokanCtlPath
+        $outText = [string]$res.Output
+        if ($res.ExitCode -eq 0) {
+            Write-Host $outText
+            return
+        }
+        $isBusy = $outText -match 'error\s*=\s*170\b'
+        if (-not $isBusy -or [DateTime]::UtcNow -ge $deadline) {
+            Write-Host $outText
+            throw "dokanctl.exe /s failed after $attempt attempt(s) with exit code $($res.ExitCode)."
+        }
+        Write-Host "dokanctl.exe /s reported ERROR_BUSY (170) on attempt $attempt; retrying in ${PollIntervalMs}ms..." -ForegroundColor Yellow
+        if ($PollIntervalMs -gt 0) {
+            & $SleepMs $PollIntervalMs
+        }
+    }
+}
+
+function Wait-DriverVerifierUnloaded {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [string]$DriverName = 'dokan3.sys',
+        [int]$TimeoutSeconds = 15,
+        [int]$PollIntervalMs = 250,
+        [scriptblock]$QueryVerifier = {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $out = (& verifier.exe /query 2>&1 | ForEach-Object { "$_" }) -join [Environment]::NewLine
+                if ($LASTEXITCODE -ne 0) {
+                    throw "verifier.exe /query failed with exit code $LASTEXITCODE.`n$out"
+                }
+                return $out
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        },
+        [scriptblock]$SleepMs = { param([int]$Ms) Start-Sleep -Milliseconds $Ms }
+    )
+    $escaped = [regex]::Escape($DriverName)
+    $headerPattern = "(?im)^\s*MODULE:\s+$escaped\s+\(\s*load:\s*(\d+)\s*/\s*unload:\s*(\d+)\s*\)\s*$"
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $lastOutput = ''
+    while ($true) {
+        $lastOutput = [string](& $QueryVerifier)
+        $m = [regex]::Match($lastOutput, $headerPattern)
+        if ($m.Success -and [int64]$m.Groups[1].Value -ge 1 -and
+            [int64]$m.Groups[1].Value -eq [int64]$m.Groups[2].Value) {
+            return $lastOutput
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Timed out after ${TimeoutSeconds}s waiting for $DriverName to unload in Driver Verifier.`n$lastOutput"
+        }
+        if ($PollIntervalMs -gt 0) {
+            & $SleepMs $PollIntervalMs
+        }
+    }
+}
+
 function Assert-NoBugCheck {
     $bugChecks = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -ErrorAction SilentlyContinue
     if ($bugChecks) {
@@ -641,8 +817,30 @@ public static class TokenPrivileges {
         Pop-Location
     }
 
-    Write-Host '=== Driver Verifier statistics ===' -ForegroundColor Cyan
-    Exec-External { & verifier.exe /query }
+    Write-Host '=== Unloading Dokan driver and checking Driver Verifier statistics ===' -ForegroundColor Cyan
+    $dokanCtlExe = Join-Path -Path $env:DokanLibrary3 -ChildPath 'dokanctl.exe'
+    if (-not (Test-Path -LiteralPath $dokanCtlExe -PathType Leaf)) {
+        throw "dokanctl.exe not found at $dokanCtlExe."
+    }
+    try {
+        Invoke-DokanDriverUnload -DokanCtlPath $dokanCtlExe
+    } catch {
+        Write-Host 'Dumping active mounts, service state, and Driver Verifier output after unload failure:' -ForegroundColor Yellow
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $dokanCtlExe /l a
+            & sc.exe query dokan3
+            & verifier.exe /query
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        throw
+    }
+    $postVerifier = Wait-DriverVerifierUnloaded
+    Write-Host $postVerifier
+    Assert-DriverVerifierFlags -Output $postVerifier -Context 'Driver Verifier /query (post-unload)'
+    Assert-DriverVerifierUnloadedClean -QueryOutput $postVerifier
     Assert-NoBugCheck
     Write-Host "=== Shard $Shard passed ===" -ForegroundColor Green
     $scriptExit = 0

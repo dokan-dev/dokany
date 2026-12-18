@@ -63,6 +63,15 @@ extern LOOKASIDE_LIST_EX g_DokanFCBLookasideList;
 extern LOOKASIDE_LIST_EX g_DokanFcbAvlNodeLookasideList;
 extern size_t g_DokanFcbAvlNodeSize;
 extern BOOLEAN g_FixFileNameForReparseMountPoint;
+// TRUE on Windows 10 2004 (build 19041) and later, where Mount Manager
+// releases manually registered non-PnP volume records on
+// IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION.
+extern BOOLEAN g_SupportsMountMgrVolumeRemoval;
+// Global control DEVICE_OBJECT published before clearing DO_DEVICE_INITIALIZING
+// on the registered filesystem devices so control-device accounting and
+// DokanUnload can locate DOKAN_GLOBAL even after DriverObject->DeviceObject is
+// emptied.
+extern PDEVICE_OBJECT g_DokanGlobalDeviceObject;
 
 #define DOKAN_DISK_DEVICE_NAME L"\\Device\\Volume"
 #define DOKAN_SYMBOLIC_LINK_NAME L"\\DosDevices\\Global\\Volume"
@@ -177,6 +186,14 @@ typedef struct _IRP_LIST {
   KSPIN_LOCK ListLock;
 } IRP_LIST, *PIRP_LIST;
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+typedef enum _DOKAN_GLOBAL_UNLOAD_STATE {
+  DglUnloadNone = 0,
+  DglUnloadInProgress = 1,
+  DglGlobalDevicesDeleted = 2,
+} DOKAN_GLOBAL_UNLOAD_STATE;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
 typedef struct _DOKAN_GLOBAL {
   FSD_IDENTIFIER Identifier;
   ERESOURCE Resource;
@@ -196,7 +213,10 @@ typedef struct _DOKAN_GLOBAL {
   LIST_ENTRY MountPointList;
 
   ULONG DriverVersion;
-  
+  // TRUE after DokanRegisterGlobalFileSystems registers FsDiskDeviceObject and
+  // FsCdDeviceObject via IoRegisterFileSystem.
+  BOOLEAN FsRegistered;
+
   // We try to avoid having race condition when switching the AutoMount flag of
   // the MountManager. Yes, this only guarantee for dokan mount and it is still
   // possible another process conflict with it but that the best we can do.
@@ -210,6 +230,20 @@ typedef struct _DOKAN_GLOBAL {
   FAST_MUTEX SessionMountPointLock;
   LIST_ENTRY SessionMountPointList;
   ULONG SessionMountPointCount;
+  // NUL-terminated copy of DriverEntry's RegistryPath passed to ZwUnloadDriver.
+  UNICODE_STRING RegistryPath;
+  // Lifecycle state (DOKAN_GLOBAL_UNLOAD_STATE): DglUnloadNone ->
+  // DglUnloadInProgress (under Resource; rolled back only if a concurrent
+  // control handle is open or ZwUnloadDriver fails) -> DglGlobalDevicesDeleted
+  // (after deleting the global/filesystem control devices while holding one
+  // extra Ob reference on DeviceObject for DokanUnload).
+  volatile LONG UnloadState;
+  // Open non-FO_STREAM_FILE handles across DokanGlobal, FsDisk, and FsCd.
+  volatile LONG ActiveControlHandles;
+  // Live DCBs whose ActiveRefCount has not yet transitioned 1 -> 0.
+  volatile LONG ActiveDiskDevices;
+  // Queued or executing IO_WORKITEM callbacks owned by the driver.
+  volatile LONG ActiveWorkItems;
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 } DOKAN_GLOBAL, *PDOKAN_GLOBAL;
 
@@ -379,6 +413,13 @@ typedef struct _DokanDiskControlBlock {
   // Atomic once-flag set alongside IncrementVcbLogCacheCount so cleanup drops
   // g_DokanVcbDriverLogCacheCount at most once, including on unmounted failure.
   volatile LONG LogCacheCounted;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  // Biased reference count initialized to 1 in DokanCreateDiskDevice when the
+  // DCB is created (alongside ActiveDiskDevices++). Non-FO_STREAM_FILE
+  // IRP_MJ_CREATE CAS-increments strictly from > 0; IRP_MJ_CLOSE and
+  // DokanDeleteDcb each decrement once, dropping ActiveDiskDevices on 1 -> 0.
+  volatile LONG ActiveRefCount;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
   // If true, we know the requested mount point is occupied by a dokan drive we
   // can't remove, so force the mount manager to auto-assign a different drive
@@ -924,6 +965,13 @@ typedef struct _REQUEST_CONTEXT {
   // TRUE while this dispatch frame owns a Vcb->OpenFileCount reference that
   // must be released if IRP_MJ_CREATE completes synchronously with an error.
   BOOLEAN OwnsVcbOpenRef;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  // TRUE while this dispatch frame owns an ActiveControlHandles or
+  // Dcb->ActiveRefCount increment from IRP_MJ_CREATE that must roll back if
+  // creation fails.
+  BOOLEAN OwnsControlHandleRef;
+  BOOLEAN OwnsDiskHandleRef;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 } REQUEST_CONTEXT, *PREQUEST_CONTEXT;
 
 // IRP list which has pending status
@@ -1301,6 +1349,11 @@ NTSTATUS
 DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
                             __out PDOKAN_GLOBAL *DokanGlobal);
 
+VOID DokanRegisterGlobalFileSystems(__inout PDOKAN_GLOBAL DokanGlobal);
+
+VOID DokanTeardownGlobalDevices(__in PDOKAN_GLOBAL DokanGlobal,
+                                __in BOOLEAN DeferResourceDelete);
+
 NTSTATUS
 DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
                       __in PWCHAR MountPoint, __in PWCHAR UNCName,
@@ -1447,8 +1500,66 @@ VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb);
 
 // Claims Dcb->DeferredReleaseWorkItem and queues an asynchronous
 // DokanEventRelease on a system worker thread, pinning the volume device object
-// until the call completes. Safe to call while holding Dcb->RemoveLock.
+// until the call completes. Safe to call while holding Dcb->RemoveLock. Callers
+// must keep Dcb and Dcb->DeviceObject alive across the call (for example, via
+// Dcb->RemoveLock or DokanTimeoutThread).
 VOID DokanQueueDeferredRelease(__in PDokanDCB Dcb);
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+FORCEINLINE VOID DokanAcquireWorkItemRef(__in_opt PDOKAN_GLOBAL DokanGlobal) {
+  if (DokanGlobal != NULL) {
+    InterlockedIncrement(&DokanGlobal->ActiveWorkItems);
+  }
+}
+
+// Must remain the final statement of a work-item callback: the IO_WORKITEM
+// reference keeps the driver image mapped past return, not DokanGlobal or the
+// driver's lookaside lists.
+FORCEINLINE VOID DokanReleaseWorkItemRef(__in_opt PDOKAN_GLOBAL DokanGlobal) {
+  if (DokanGlobal != NULL) {
+    LONG remaining = InterlockedDecrement(&DokanGlobal->ActiveWorkItems);
+    ASSERT(remaining >= 0);
+    UNREFERENCED_PARAMETER(remaining);
+  }
+}
+
+FORCEINLINE VOID DokanQueueTrackedWorkItem(__in_opt PDOKAN_GLOBAL DokanGlobal,
+                                           __in PIO_WORKITEM WorkItem,
+                                           __in PIO_WORKITEM_ROUTINE_EX Routine,
+                                           __in WORK_QUEUE_TYPE QueueType,
+                                           __in_opt PVOID Context) {
+  DokanAcquireWorkItemRef(DokanGlobal);
+  IoQueueWorkItemEx(WorkItem, Routine, QueueType, Context);
+}
+
+FORCEINLINE VOID DokanReleaseDiskDeviceRef(__in PDOKAN_GLOBAL DokanGlobal,
+                                           __inout PDokanDCB Dcb) {
+  LONG remaining = InterlockedDecrement(&Dcb->ActiveRefCount);
+  ASSERT(remaining >= 0);
+  if (remaining == 0) {
+    LONG disks = InterlockedDecrement(&DokanGlobal->ActiveDiskDevices);
+    ASSERT(disks >= 0);
+    UNREFERENCED_PARAMETER(disks);
+  }
+}
+#else
+FORCEINLINE VOID DokanAcquireWorkItemRef(__in_opt PDOKAN_GLOBAL DokanGlobal) {
+  UNREFERENCED_PARAMETER(DokanGlobal);
+}
+
+FORCEINLINE VOID DokanReleaseWorkItemRef(__in_opt PDOKAN_GLOBAL DokanGlobal) {
+  UNREFERENCED_PARAMETER(DokanGlobal);
+}
+
+FORCEINLINE VOID DokanQueueTrackedWorkItem(__in_opt PDOKAN_GLOBAL DokanGlobal,
+                                           __in PIO_WORKITEM WorkItem,
+                                           __in PIO_WORKITEM_ROUTINE_EX Routine,
+                                           __in WORK_QUEUE_TYPE QueueType,
+                                           __in_opt PVOID Context) {
+  UNREFERENCED_PARAMETER(DokanGlobal);
+  IoQueueWorkItemEx(WorkItem, Routine, QueueType, Context);
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 BOOLEAN IsUnmountPending(__in PDEVICE_OBJECT DeviceObject);
 

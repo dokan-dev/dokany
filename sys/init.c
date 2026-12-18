@@ -563,7 +563,24 @@ VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
   DokanReleaseAuthContext(&Dcb->AuthContext);
   ExDeleteResourceLite(&Dcb->Resource);
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  PDOKAN_GLOBAL dokanGlobal = Dcb->Global;
+  PDEVICE_OBJECT diskDeviceObject = Dcb->DeviceObject;
+  ObReferenceObject(diskDeviceObject);
+  IoDeleteDevice(diskDeviceObject);
+  LONG remaining = InterlockedDecrement(&Dcb->ActiveRefCount);
+  ASSERT(remaining >= 0);
+  // ObReferenceObject above keeps diskDeviceObject alive across IoDeleteDevice.
+#pragma warning(suppress : 6001)
+  ObDereferenceObject(diskDeviceObject);
+  if (remaining == 0) {
+    LONG disks = InterlockedDecrement(&dokanGlobal->ActiveDiskDevices);
+    ASSERT(disks >= 0);
+    UNREFERENCED_PARAMETER(disks);
+  }
+#else
   IoDeleteDevice(Dcb->DeviceObject);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 }
 
 VOID DokanReleaseUnmountedDcb(__in PDokanDCB Dcb) {
@@ -722,10 +739,13 @@ static VOID DokanDismountRetryWorkItem(_In_ PVOID IoObject,
     ASSERT(FALSE);
     return;
   }
+  PDOKAN_GLOBAL dokanGlobal =
+      ((PDokanVCB)volDeviceObject->DeviceExtension)->Global;
   FsRtlEnterFileSystem();
   DokanCheckForDismount((PDokanVCB)volDeviceObject->DeviceExtension);
   FsRtlExitFileSystem();
   ObDereferenceObject(volDeviceObject);
+  DokanReleaseWorkItemRef(dokanGlobal);
 }
 
 BOOLEAN DokanCheckForDismount(__in PDokanVCB Vcb) {
@@ -746,6 +766,7 @@ BOOLEAN DokanCheckForDismount(__in PDokanVCB Vcb) {
   if (!deleteVcb && retryWorkItem != NULL) {
     volDeviceObject = Vcb->DeviceObject;
     ObReferenceObject(volDeviceObject);
+    DokanAcquireWorkItemRef(dokanGlobal);
   }
   ExReleaseResourceLite(&dokanGlobal->VcbListLock);
   KeLeaveCriticalRegion();
@@ -1004,6 +1025,12 @@ BOOLEAN IsDeletePending(__in PDEVICE_OBJECT DeviceObject) {
     PDokanVCB vcb = DeviceObject->DeviceExtension;
     return (BOOLEAN)(ReadAcquire(&vcb->Condition) >= VcbDismounted);
   }
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (type == DGL) {
+    PDOKAN_GLOBAL dokanGlobal = DeviceObject->DeviceExtension;
+    return (BOOLEAN)(ReadAcquire(&dokanGlobal->UnloadState) != DglUnloadNone);
+  }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   return FALSE;
 }
 
@@ -1233,7 +1260,8 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   }
   DOKAN_LOG_("\"%wZ\" created", &deviceName);
 
-  // Create supported file system device types and register them
+  // Create supported file system device types; registered after DriverEntry
+  // completes all fallible initialization.
 
   status = IoCreateDeviceSecure(DriverObject,      // DriverObject
                                 0,                 // DeviceExtensionSize
@@ -1290,6 +1318,7 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   dokanGlobal->FsCdDeviceObject = fsCdDeviceObject;
   dokanGlobal->MountId = 0;
   dokanGlobal->DriverVersion = DOKAN_DRIVER_VERSION;
+  dokanGlobal->FsRegistered = FALSE;
 
   InitializeListHead(&dokanGlobal->MountPointList);
   InitializeListHead(&dokanGlobal->VcbList);
@@ -1348,18 +1377,23 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   SetFlag(fsDiskDeviceObject->Flags, DO_LOW_PRIORITY_FILESYSTEM);
   SetFlag(fsCdDeviceObject->Flags, DO_LOW_PRIORITY_FILESYSTEM);
 
-  //
-  // The initialization is complete.
-  //
-  ClearFlag(fsDiskDeviceObject->Flags, DO_DEVICE_INITIALIZING);
-  ClearFlag(fsCdDeviceObject->Flags, DO_DEVICE_INITIALIZING);
-
-  // Register file systems
-  IoRegisterFileSystem(fsDiskDeviceObject);
-  IoRegisterFileSystem(fsCdDeviceObject);
-
   *DokanGlobal = dokanGlobal;
   return STATUS_SUCCESS;
+}
+
+VOID DokanRegisterGlobalFileSystems(__inout PDOKAN_GLOBAL DokanGlobal) {
+  // Publish g_DokanGlobalDeviceObject before exposing the filesystem devices so
+  // control-device handle tracking and DokanUnload can always locate it. Called
+  // only after DriverEntry completes all fallible initialization.
+  WritePointerRelease((PVOID volatile *)&g_DokanGlobalDeviceObject,
+                      DokanGlobal->DeviceObject);
+
+  ClearFlag(DokanGlobal->FsDiskDeviceObject->Flags, DO_DEVICE_INITIALIZING);
+  ClearFlag(DokanGlobal->FsCdDeviceObject->Flags, DO_DEVICE_INITIALIZING);
+
+  IoRegisterFileSystem(DokanGlobal->FsDiskDeviceObject);
+  IoRegisterFileSystem(DokanGlobal->FsCdDeviceObject);
+  DokanGlobal->FsRegistered = TRUE;
 }
 
 typedef struct _DOKAN_MOUNT_POINT_SYS_CONTEXT {
@@ -1520,6 +1554,18 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
       // MountPoint is empty or DcbDismounting raced IOCTL_MOUNTDEV_LINK_CREATED
       // before PersistentSymbolicLinkName was recorded).
       DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
+    }
+    // Pair IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION with removal on build
+    // 19041+ so Mount Manager drops its in-memory record for this non-PnP disk
+    // device (IOCTL_MOUNTMGR_DELETE_POINTS alone only removes symbolic links).
+    if (g_SupportsMountMgrVolumeRemoval) {
+      NTSTATUS removalStatus =
+          DokanSendVolumeRemovalNotification(Dcb->DiskDeviceName);
+      if (!NT_SUCCESS(removalStatus)) {
+        DokanLogError(&logger, removalStatus,
+                      L"DokanSendVolumeRemovalNotification failed: 0x%08X.",
+                      (ULONG)removalStatus);
+      }
     }
     DokanFreeUnicodeString(mountPoint);
     return;
@@ -1790,6 +1836,13 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
       __leave;
     }
     created = TRUE;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    // Bias ActiveRefCount by 1 once ownership transfers from __finally cleanup
+    // to DokanDeleteDcb (including if DokanReleaseUnmountedDcb runs before
+    // DO_DEVICE_INITIALIZING is cleared).
+    dcb->ActiveRefCount = 1;
+    InterlockedIncrement(&DokanGlobal->ActiveDiskDevices);
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
     DokanLogInfo(&logger, L"SymbolicLink: \"%wZ\" -> \"%wZ\" created",
                  dcb->SymbolicLinkName, dcb->DiskDeviceName);
 
