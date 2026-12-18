@@ -780,6 +780,7 @@ jobs:
 
       - name: Run tests in VM
         env:
+          OS_ID: ${{ matrix.os }}
           SHARD: ${{ matrix.shard }}
         run: |
           ./scripts/ci/vm/run_vm_tests.sh \
@@ -1007,6 +1008,7 @@ jobs:
 
       - name: Crash the VM and collect the dump
         env:
+          OS_ID: ${{ env.SELFTEST_OS }}
           SIMULATE: ${{ inputs.crash_selftest }}
         run: |
           ./scripts/ci/vm/run_vm_tests.sh \
