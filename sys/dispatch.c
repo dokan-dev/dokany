@@ -22,6 +22,43 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+static _Ret_maybenull_ PDOKAN_GLOBAL
+DokanGetControlDeviceGlobal(__in PDEVICE_OBJECT DeviceObject) {
+  PDEVICE_OBJECT globalDev = (PDEVICE_OBJECT)ReadPointerAcquire(
+      (PVOID const volatile *)&g_DokanGlobalDeviceObject);
+  if (globalDev == NULL || globalDev->DeviceExtension == NULL) {
+    return NULL;
+  }
+  PDOKAN_GLOBAL dokanGlobal = (PDOKAN_GLOBAL)globalDev->DeviceExtension;
+  if (DeviceObject == globalDev ||
+      DeviceObject == dokanGlobal->FsDiskDeviceObject ||
+      DeviceObject == dokanGlobal->FsCdDeviceObject) {
+    return dokanGlobal;
+  }
+  return NULL;
+}
+
+static VOID DokanReleaseControlHandleRef(__inout PDOKAN_GLOBAL DokanGlobal) {
+  LONG remaining = InterlockedDecrement(&DokanGlobal->ActiveControlHandles);
+  ASSERT(remaining >= 0);
+  UNREFERENCED_PARAMETER(remaining);
+}
+
+static BOOLEAN DokanTryAcquireDiskDeviceRef(__inout PDokanDCB Dcb) {
+  LONG cur = ReadAcquire(&Dcb->ActiveRefCount);
+  while (cur > 0) {
+    LONG observed =
+        InterlockedCompareExchange(&Dcb->ActiveRefCount, cur + 1, cur);
+    if (observed == cur) {
+      return TRUE;
+    }
+    cur = observed;
+  }
+  return FALSE;
+}
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+
 NTSTATUS DokanBuildRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
   BOOLEAN isTopLevelIrp = FALSE;
   NTSTATUS status = STATUS_UNSUCCESSFUL;
@@ -145,6 +182,39 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
   UCHAR majorFunction = requestContext.IrpSp->MajorFunction;
   PFILE_OBJECT fileObject = requestContext.IrpSp->FileObject;
   PDokanVCB vcb = requestContext.Vcb;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  BOOLEAN isNonStreamFile =
+      (BOOLEAN)(fileObject != NULL &&
+                !FlagOn(fileObject->Flags, FO_STREAM_FILE));
+  PDOKAN_GLOBAL controlGlobal = NULL;
+  if (isNonStreamFile && vcb == NULL && requestContext.Dcb == NULL &&
+      (majorFunction == IRP_MJ_CREATE || majorFunction == IRP_MJ_CLOSE)) {
+    controlGlobal = (requestContext.DokanGlobal != NULL)
+                        ? requestContext.DokanGlobal
+                        : DokanGetControlDeviceGlobal(DeviceObject);
+  }
+  BOOLEAN isCountedDiskHandle =
+      (BOOLEAN)(isNonStreamFile && requestContext.Dcb != NULL && vcb == NULL &&
+                (majorFunction == IRP_MJ_CREATE ||
+                 majorFunction == IRP_MJ_CLOSE));
+  if (majorFunction == IRP_MJ_CREATE && controlGlobal != NULL) {
+    // Dekker gate paired with FSCTL_UNLOAD setting UnloadState to
+    // DglUnloadInProgress before checking ActiveControlHandles <= 1.
+    InterlockedIncrement(&controlGlobal->ActiveControlHandles);
+    if (ReadAcquire(&controlGlobal->UnloadState) != DglUnloadNone) {
+      DokanReleaseControlHandleRef(controlGlobal);
+      DokanCompleteIrpRequest(Irp, STATUS_DELETE_PENDING);
+      return STATUS_DELETE_PENDING;
+    }
+    requestContext.OwnsControlHandleRef = TRUE;
+  } else if (majorFunction == IRP_MJ_CREATE && isCountedDiskHandle) {
+    if (!DokanTryAcquireDiskDeviceRef(requestContext.Dcb)) {
+      DokanCompleteIrpRequest(Irp, STATUS_DELETE_PENDING);
+      return STATUS_DELETE_PENDING;
+    }
+    requestContext.OwnsDiskHandleRef = TRUE;
+  }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   // Sample FsContext before DokanDispatchClose runs so filter-synthesized
   // FO_STREAM_FILE objects (FsContext == NULL, never seen in IRP_MJ_CREATE)
   // do not decrement Vcb->OpenFileCount.
@@ -204,12 +274,20 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
       // Allow IRP_MJ_CREATE and IRP_MJ_DEVICE_CONTROL against the disk device
       // while DcbDismounting so Mount Manager can finish link deletion;
       // DiskDeviceControl restricts DcbDismounting to its 3-IOCTL allowlist.
+      // Exempt control-device IRP_MJ_CREATE (already gated by the Dekker check
+      // above) so all three control devices consistently return
+      // STATUS_DELETE_PENDING and cannot fail if a racing unload rolls back.
+      BOOLEAN skipUnmountCheck = FALSE;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+      skipUnmountCheck = requestContext.OwnsControlHandleRef;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
       BOOLEAN checkDeleteOnly =
           (BOOLEAN)(requestContext.Dcb != NULL && vcb == NULL &&
                     (majorFunction == IRP_MJ_CREATE ||
                      majorFunction == IRP_MJ_DEVICE_CONTROL));
-      if (checkDeleteOnly ? IsDeletePending(DeviceObject)
-                          : IsUnmountPending(DeviceObject)) {
+      if (!skipUnmountCheck &&
+          (checkDeleteOnly ? IsDeletePending(DeviceObject)
+                           : IsUnmountPending(DeviceObject))) {
         DOKAN_LOG_FINE_IRP(
             (&requestContext),
             "Volume is not mounted so return STATUS_NO_SUCH_DEVICE");
@@ -310,6 +388,24 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
         releaseOpenRef = TRUE;
       }
     }
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    // Drop control- and disk-handle unload counters strictly before
+    // DOKAN_LOG_END_MJ completes the IRP so an upper filter that pends
+    // IRP_MJ_CLOSE/CREATE onto a worker cannot let I/O Manager invoke
+    // DokanUnload before these counters reach 0. The I/O Manager retains a
+    // device reference until completion returns, keeping both device extensions
+    // valid across DOKAN_LOG_END_MJ.
+    if (controlGlobal != NULL &&
+        ((requestContext.OwnsControlHandleRef && !NT_SUCCESS(status)) ||
+         majorFunction == IRP_MJ_CLOSE)) {
+      DokanReleaseControlHandleRef(controlGlobal);
+    } else if (isCountedDiskHandle &&
+               ((requestContext.OwnsDiskHandleRef && !NT_SUCCESS(status)) ||
+                majorFunction == IRP_MJ_CLOSE)) {
+      DokanReleaseDiskDeviceRef(requestContext.Dcb->Global, requestContext.Dcb);
+    }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
     DOKAN_LOG_END_MJ((&requestContext), status);
 

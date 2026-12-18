@@ -442,7 +442,7 @@ Mount Manager instead of sending `IOCTL_MOUNTDEV_LINK_CREATED` from user mode.
 
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
-`DokanGlobalUserFsRequest` (`sys/fscontrol.c:381-391`) rejects sandboxed and
+`DokanGlobalUserFsRequest` (`sys/fscontrol.c:483-494`) rejects sandboxed and
 sub-`SecurityImpersonation` callers and scopes cleanup to the caller's logon
 `AuthenticationId` LUID and owner SID (opening verified links with kernel access
 because `IoCreateSymbolicLink` assigns a protected descriptor without `DELETE`

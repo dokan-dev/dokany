@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 ## [Unreleased] - 3.0.0.1000
 
 ### Added
+
+- Kernel / Library / Control / Testing / CI - Add privileged, rebootless driver
+  unload via `FSCTL_UNLOAD` (`0x814`, `0x00092050`, gated behind
+  `DOKAN_ENABLE_OPTIONAL_FSCTLS`), `DokanDriverUnload()` in `dokan3.dll`, and
+  `dokanctl /s`: tracks active control handles (Dekker gate against
+  `UnloadState`), disk devices/handles (`ActiveRefCount` ->
+  `ActiveDiskDevices`), and queued work items (`ActiveWorkItems`), returns
+  `STATUS_DEVICE_BUSY` while any mount, mount entry, disk device, extra control
+  handle, or work item remains active, rejects `FSCTL_EVENT_START` with
+  `STATUS_DELETE_PENDING` once unloading, calls `ZwUnloadDriver` via
+  `RunAsSystem`, unregisters and deletes the global/filesystem control devices
+  while pinning `DOKAN_GLOBAL` until `DokanUnload` releases its `ERESOURCE`s,
+  defers `g_DokanGlobalDeviceObject` publication and `IoRegisterFileSystem`
+  until `DriverEntry` completes fallible initialization
+  (`DokanRegisterGlobalFileSystems` / `FsRegistered`), pairs
+  `IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION` with
+  `IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION` on Windows 10 2004+ so Mount
+  Manager drops non-PnP device records on unmount, seeds the initial `MountId`
+  on every load when `DOKAN_ENABLE_OPTIONAL_FSCTLS` is enabled so same-boot
+  reloads avoid reusing a volume GUID against retained Mount Manager records or
+  stale per-session symbolic links, adds `UnloadSuite` in `driver_test`, and
+  unloads `dokan3.sys` at the end of each CI VM shard to assert zero Driver
+  Verifier leaks and matching load/unload counts (#1387, #1408).
 - Kernel / Testing - Add `FSCTL_VOLUME_LABEL` (`0x810`, `0x00092040`) returning
   the NUL-terminated `VOLUME_LABEL` string via the pure-C11 helper
   `DokanCoreCopyVolumeLabel` (`sys/core/volume_label.{h,c}` with

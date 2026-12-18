@@ -31,6 +31,22 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #pragma alloc_text(PAGE, DokanOplockComplete)
 #endif
 
+static _Ret_maybenull_ PDOKAN_GLOBAL
+DokanGetRequestGlobal(__in const REQUEST_CONTEXT *RequestContext) {
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (RequestContext->Vcb != NULL) {
+    return RequestContext->Vcb->Global;
+  }
+  if (RequestContext->Dcb != NULL) {
+    return RequestContext->Dcb->Global;
+  }
+  return RequestContext->DokanGlobal;
+#else
+  UNREFERENCED_PARAMETER(RequestContext);
+  return NULL;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+}
+
 VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry) {
   if (IrpEntry->CancelWorkItem != NULL) {
     IoFreeWorkItem(IrpEntry->CancelWorkItem);
@@ -57,11 +73,13 @@ static VOID DokanCancelCreateIrpWorkItem(_In_ PVOID IoObject,
   UNREFERENCED_PARAMETER(IoObject);
   PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
   ASSERT(irpEntry != NULL);
+  PDOKAN_GLOBAL dokanGlobal = DokanGetRequestGlobal(&irpEntry->RequestContext);
   IoFreeWorkItem(IoWorkItem);
   // DokanCancelCreateIrp enters and exits the file system critical region
   // internally.
   DokanCancelCreateIrp(&irpEntry->RequestContext, irpEntry->AsyncStatus);
   DokanFreeIrpEntry(irpEntry);
+  DokanReleaseWorkItemRef(dokanGlobal);
 }
 
 // Executes DokanExecuteCleanup and completes a canceled IRP_MJ_CLEANUP on a
@@ -74,9 +92,11 @@ static VOID DokanCancelCleanupIrpWorkItem(_In_ PVOID IoObject,
   UNREFERENCED_PARAMETER(IoObject);
   PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
   ASSERT(irpEntry != NULL);
+  PDOKAN_GLOBAL dokanGlobal = DokanGetRequestGlobal(&irpEntry->RequestContext);
   IoFreeWorkItem(IoWorkItem);
   DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
   DokanFreeIrpEntry(irpEntry);
+  DokanReleaseWorkItemRef(dokanGlobal);
 }
 
 BOOLEAN DokanIsPagingIoIrp(__in const IRP_ENTRY *IrpEntry) {
@@ -103,16 +123,18 @@ VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
       PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
       IrpEntry->CancelWorkItem = NULL;
       IrpEntry->AsyncStatus = Status;
-      IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem,
-                        DelayedWorkQueue, IrpEntry);
+      DokanQueueTrackedWorkItem(DokanGetRequestGlobal(requestContext), workItem,
+                                DokanCancelCreateIrpWorkItem, DelayedWorkQueue,
+                                IrpEntry);
       return;
     }
     if (major == IRP_MJ_CLEANUP) {
       PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
       IrpEntry->CancelWorkItem = NULL;
       IrpEntry->AsyncStatus = Status;
-      IoQueueWorkItemEx(workItem, DokanCancelCleanupIrpWorkItem,
-                        DelayedWorkQueue, IrpEntry);
+      DokanQueueTrackedWorkItem(DokanGetRequestGlobal(requestContext), workItem,
+                                DokanCancelCleanupIrpWorkItem, DelayedWorkQueue,
+                                IrpEntry);
       return;
     }
   }
@@ -179,8 +201,9 @@ static VOID DokanQueueAsyncCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
   ASSERT(workItem != NULL);
   CancelEntry->RequestContext = *RequestContext;
   CancelEntry->AsyncStatus = cancelStatus;
-  IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem, DelayedWorkQueue,
-                    CancelEntry);
+  DokanQueueTrackedWorkItem(DokanGetRequestGlobal(&CancelEntry->RequestContext),
+                            workItem, DokanCancelCreateIrpWorkItem,
+                            DelayedWorkQueue, CancelEntry);
 }
 
 VOID DokanCreateIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
@@ -215,9 +238,12 @@ VOID DokanCreateIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     // Always defer to the pre-allocated CancelWorkItem so DokanCancelCreateIrp
     // never runs on an arbitrary IoCancelIrp caller context (which may hold
     // filter locks or a guarded region even at PASSIVE_LEVEL).
+    PDOKAN_GLOBAL dokanGlobal =
+        DokanGetRequestGlobal(&irpEntry->RequestContext);
     PIO_WORKITEM workItem = irpEntry->CancelWorkItem;
     irpEntry->CancelWorkItem = NULL;
     irpEntry->AsyncStatus = STATUS_CANCELLED;
+    DokanAcquireWorkItemRef(dokanGlobal);
     KeReleaseSpinLock(lock, oldIrql);
     ASSERT(workItem != NULL);
     IoQueueWorkItemEx(workItem, DokanCancelCreateIrpWorkItem, DelayedWorkQueue,
@@ -290,6 +316,8 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
       // filter locks / a guarded region). Keep irpEntry alive for the
       // pre-allocated CancelWorkItem.
       cleanupIrpEntry = irpEntry;
+      DokanAcquireWorkItemRef(
+          DokanGetRequestGlobal(&cleanupIrpEntry->RequestContext));
     } else {
       DokanFreeIrpEntry(irpEntry);
       irpEntry = NULL;
@@ -1672,6 +1700,17 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(&RequestContext->DokanGlobal->Resource, TRUE);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  if (ReadAcquire(&RequestContext->DokanGlobal->UnloadState) != DglUnloadNone) {
+    ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    DokanFree(dokanControl);
+    return STATUS_DELETE_PENDING;
+  }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
   RtlStringCchCopyW(dokanControl->MountPoint, MAXIMUM_FILENAME_LENGTH,
                     parsed.NormalizedMountPoint);
@@ -1735,6 +1774,18 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&RequestContext->DokanGlobal->Resource,
                                    TRUE);
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    if (ReadAcquire(&RequestContext->DokanGlobal->UnloadState) !=
+        DglUnloadNone) {
+      ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
+      KeLeaveCriticalRegion();
+      DokanReleaseAuthContext(&authContext);
+      FreeParsedEventStart(&parsed);
+      DokanFree(baseGuidString);
+      DokanFree(dokanControl);
+      return STATUS_DELETE_PENDING;
+    }
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
     PMOUNT_ENTRY concurrentEntry = FindMountEntry(
         RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
     if (concurrentEntry != NULL) {

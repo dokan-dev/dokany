@@ -35,3 +35,4 @@ DokanWaitForFileSystemClosed
 DokanRegisterWaitForFileSystemClosed
 DokanUnregisterWaitForFileSystemClosed
 DokanCloseHandle
+DokanDriverUnload

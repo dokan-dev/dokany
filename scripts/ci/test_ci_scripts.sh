@@ -1290,7 +1290,165 @@ if ($r.ExitCode -ne 0 -or $r.ChildExited -or -not $r.SawExitFile -or $r.ExitReas
     throw "ExitFileGraceTimeout case failed: $($r | ConvertTo-Json -Compress)"
 }
 
-Write-Output 'run_guest_tests.ps1 trampoline & collect_guest_diagnostics.ps1 unit tests passed.'
+foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded')) {
+    Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
+}
+
+$goodUnloadOmitted = @"
+Verifier Flags: 0x021209bb
+    [X] 0x00000008 Pool tracking.
+    [X] 0x02000000 Code integrity checks.
+  Pool Allocations Failed:                         0
+  Pool Allocations Not Tracked:               283990
+
+  Driver Verification List
+
+    MODULE: dokan3.sys (load: 3 / unload: 3)
+"@ -replace "`r?`n", "`r`n"
+
+$goodUnloadOmittedMulti = @"
+Verifier Flags: 0x020209bb
+  Pool Allocations Failed: 0
+  Pool Allocations Not Tracked: 2491234
+
+  MODULE: other_before.sys (load: 2 / unload: 0)
+    Current Pool Allocations: (9 / 4)
+    Current Pool Bytes: (4096 / 1024)
+    Contiguous Memory Bytes: 8192
+
+  MODULE: dokan3.sys (load: 1 / unload: 1)
+
+  MODULE: other_after.sys (load: 1 / unload: 0)
+    Current Pool Allocations: (1 / 0)
+    Current Pool Bytes: (64 / 0)
+    Contiguous Memory Bytes: 0
+"@
+
+$goodUnloadWithStats = @"
+Verifier Flags: 0x021209bb
+  Pool Allocations Failed: 0
+  Pool Allocations Not Tracked: 808427
+
+  MODULE: other_before.sys (load: 2 / unload: 0)
+    Current Pool Allocations: (9 / 4)
+    Current Pool Bytes: (4096 / 1024)
+    Contiguous Memory Bytes: 8192
+
+  MODULE: dokan3.sys (load: 3 / unload: 3)
+    Pool Allocation Statistics: ( NonPaged / Paged )
+      Current Pool Allocations:  (        0 /        0 )
+      Current Pool Bytes:        (        0 /        0 )
+      Peak Pool Allocations:     (      412 /       90 )
+      Contiguous Memory Bytes:              0
+
+  MODULE: other_after.sys (load: 1 / unload: 0)
+    Current Pool Allocations: (1 / 0)
+    Current Pool Bytes: (64 / 0)
+    Contiguous Memory Bytes: 0
+"@
+
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadOmitted
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadOmittedMulti
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadWithStats
+
+foreach ($badUnload in @(
+    @{ Name = 'empty'; Out = '' },
+    @{ Name = 'missing-flags'; Out = "  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'missing-pool-tracking-bit'; Out = ($goodUnloadOmitted -replace '0x021209bb', '0x021209b3') },
+    @{ Name = 'missing-failed'; Out = "Verifier Flags: 0x021209bb`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'nonzero-failed'; Out = ($goodUnloadOmitted -replace 'Pool Allocations Failed:\s*0', 'Pool Allocations Failed: 2') },
+    @{ Name = 'missing-module'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'zero-load'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 0 / unload: 0)`n" },
+    @{ Name = 'still-loaded'; Out = ($goodUnloadOmitted -replace 'load: 3 / unload: 3', 'load: 3 / unload: 2') },
+    @{ Name = 'unexpected-section-text'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Unrecognized Warning: 1`n" },
+    @{ Name = 'leaked-nonpaged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (1 / 0)') },
+    @{ Name = 'leaked-paged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (0 / 1)') },
+    @{ Name = 'leaked-bytes'; Out = ($goodUnloadWithStats -replace 'Current Pool Bytes:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Bytes: (0 / 64)') },
+    @{ Name = 'leaked-contiguous'; Out = ($goodUnloadWithStats -replace 'Contiguous Memory Bytes:\s+0', 'Contiguous Memory Bytes: 4096') },
+    @{ Name = 'partial-stats-missing-alloc'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Bytes: (0 / 0)`n    Contiguous Memory Bytes: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n" },
+    @{ Name = 'partial-stats-missing-bytes'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Contiguous Memory Bytes: 0`n" },
+    @{ Name = 'partial-stats-missing-contig'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Current Pool Bytes: (0 / 0)`n" }
+)) {
+    $threw = $false
+    try { Assert-DriverVerifierUnloadedClean -QueryOutput $badUnload.Out } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-DriverVerifierUnloadedClean unexpectedly accepted $($badUnload.Name)" }
+}
+
+$script:unloadAttempts = 0
+$script:unloadSlept = 0
+Invoke-DokanDriverUnload -DokanCtlPath 'dokanctl.exe' -TimeoutSeconds 5 -PollIntervalMs 15 `
+    -RunUnload {
+        param([string]$Exe)
+        $script:unloadAttempts++
+        if ($script:unloadAttempts -lt 3) {
+            return @{ ExitCode = 1; Output = 'Driver unload failed (error = 170)' }
+        }
+        return @{ ExitCode = 0; Output = 'Driver unloaded successfully.' }
+    } `
+    -SleepMs { param([int]$Ms) $script:unloadSlept += $Ms }
+if ($script:unloadAttempts -ne 3 -or $script:unloadSlept -ne 30) {
+    throw "Invoke-DokanDriverUnload retry failed: attempts=$($script:unloadAttempts) slept=$($script:unloadSlept)"
+}
+
+$script:unloadFailAttempts = 0
+$threw = $false
+try {
+    Invoke-DokanDriverUnload -DokanCtlPath 'dokanctl.exe' -TimeoutSeconds 5 -PollIntervalMs 15 `
+        -RunUnload {
+            param([string]$Exe)
+            $script:unloadFailAttempts++
+            return @{ ExitCode = 1; Output = 'Driver unload failed (error = 5)' }
+        } `
+        -SleepMs { param([int]$Ms) throw 'Must not sleep on non-busy failure' }
+} catch {
+    $threw = $true
+}
+if (-not $threw -or $script:unloadFailAttempts -ne 1) {
+    throw "Invoke-DokanDriverUnload should fail fast on error = 5: threw=$threw attempts=$($script:unloadFailAttempts)"
+}
+
+$threw = $false
+try {
+    Invoke-DokanDriverUnload -DokanCtlPath 'dokanctl.exe' -TimeoutSeconds 0 -PollIntervalMs 0 `
+        -RunUnload { param([string]$Exe) return @{ ExitCode = 1; Output = 'Driver unload failed (error = 170)' } } `
+        -SleepMs { param([int]$Ms) }
+} catch {
+    $threw = $true
+}
+if (-not $threw) {
+    throw 'Invoke-DokanDriverUnload should throw when ERROR_BUSY persists past timeout'
+}
+
+$script:dvPollCount = 0
+$script:dvSlept = 0
+$waited = Wait-DriverVerifierUnloaded -TimeoutSeconds 5 -PollIntervalMs 10 `
+    -QueryVerifier {
+        $script:dvPollCount++
+        if ($script:dvPollCount -lt 3) {
+            return "  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 2 / unload: 1)`n"
+        }
+        return $goodUnloadOmitted
+    } `
+    -SleepMs { param([int]$Ms) $script:dvSlept += $Ms }
+if ($script:dvPollCount -ne 3 -or $script:dvSlept -ne 20 -or $waited -notmatch 'load: 3 / unload: 3') {
+    throw "Wait-DriverVerifierUnloaded retry failed: polls=$($script:dvPollCount) slept=$($script:dvSlept)"
+}
+
+$threw = $false
+$errMsg = ''
+try {
+    [void](Wait-DriverVerifierUnloaded -TimeoutSeconds 0 -PollIntervalMs 0 `
+        -QueryVerifier { return "  MODULE: dokan3.sys (load: 1 / unload: 0)`n" } `
+        -SleepMs { param([int]$Ms) })
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'Timed out') {
+    throw "Wait-DriverVerifierUnloaded timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
 PWSH
 pwsh -NoProfile -File "$WORK_DIR/test_ps.ps1"
 

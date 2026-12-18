@@ -43,6 +43,11 @@ NTSTATUS DokanSendAutoMount(BOOLEAN State);
 // Notify a new device arrived and is available to be registered.
 NTSTATUS DokanSendVolumeArrivalNotification(PUNICODE_STRING DeviceName);
 
+// Notify MountManager that a previously arrived non-PnP device was removed so
+// its in-memory device record is released (issued on Windows 10 2004, build
+// 19041+, and later; returns STATUS_NOT_SUPPORTED on older builds).
+NTSTATUS DokanSendVolumeRemovalNotification(PUNICODE_STRING DeviceName);
+
 // Sends a control code directly to the MountManager.
 NTSTATUS
 DokanSendIoContlToMountManager(__in ULONG IoControlCode,
