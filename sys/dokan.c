@@ -455,7 +455,6 @@ Return Value:
 --*/
 
 {
-
   PAGED_CODE();
 
   for (PDEVICE_OBJECT deviceObject = DriverObject->DeviceObject;
