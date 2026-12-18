@@ -174,16 +174,15 @@ once alignment and non-zero length are enforced for all inputs.
 
 When a pending `IRP_MJ_CREATE` times out or is canceled via
 `CancelSynchronousIo` in `dokan3.sys` after user mode has already entered
-`ZwCreateFile`, `DokanCompleteIrp` (`sys/event.c:729-745, 756-774, 848-855`)
-discards the late `STATUS_SUCCESS` reply carrying a non-zero `Context` without
-delivering synthetic `Cleanup` (`DeletePending == FALSE`) followed by
-`CloseFile` callbacks. On build `26100`, `GAP-02` (`#1497`) can also delay
-canceled-create completion until the 15 s IRP timeout
-(`ERROR_NO_SYSTEM_RESOURCES`); if `GAP-06` is pruned before `GAP-02` is fixed,
-add a build-`26100`-gated `GAP-02` entry for
-`CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose`. Executes live and
-fails with exit `3` (`XPASS`) once orphaned create replies trigger clean
-teardown.
+`ZwCreateFile`, `sys/event.c` (`DokanCompleteIrp`) discards the late
+`STATUS_SUCCESS` reply carrying a non-zero `Context` without delivering
+synthetic `Cleanup` (`DeletePending == FALSE`) followed by `CloseFile`
+callbacks. On build `26100`, `GAP-02` (`#1497`) can also delay canceled-create
+completion until the 15 s IRP timeout (`ERROR_NO_SYSTEM_RESOURCES`); if
+`GAP-06` is pruned before `GAP-02` is fixed, add a build-`26100`-gated `GAP-02`
+entry for `CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose`. Executes
+live and fails with exit `3` (`XPASS`) once orphaned create replies trigger
+clean teardown.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -243,18 +242,18 @@ and dismount semantics are wired into `VcbCondition`.
 
 **Tracking Issue:** [#1459](https://github.com/dokan-dev/dokany/issues/1459)
 
-In `sys/create.c:1375-1380` and `sys/cleanup.c:127-137`, opening the volume
-root (`\` or its default directory index aliases `\::$INDEX_ALLOCATION` /
-`\:$I30:$INDEX_ALLOCATION`, absolute or root-handle-relative; where
-`sys/create.c:600-644` also omits the leading `\` for root-relative opens) with
-`FILE_DELETE_ON_CLOSE` causes `DokanDispatchCleanup` to set
-`DOKAN_FCB_STATE_DELETE_PENDING` on the FCB and deliver `DeletePending == TRUE`
-on last-handle cleanup, poisoning subsequent root opens with
-`STATUS_DELETE_PENDING` while any sibling handle pins the FCB. On live NTFS
-(verified on Windows 10 `19045` and Windows 11 `26200`), these opens return
-`STATUS_SUCCESS` without setting `DeletePending` (the tests pin `STATUS_SUCCESS`
-with `DeletePending == FALSE`). Executes live and fails with exit `3` (`XPASS`)
-once root opens suppress `DOKAN_DELETE_ON_CLOSE` /
+In `sys/create.c` (`DokanCompleteCreate`) and `sys/cleanup.c`
+(`DokanDispatchCleanup`), opening the volume root (`\` or its default directory
+index aliases `\::$INDEX_ALLOCATION` / `\:$I30:$INDEX_ALLOCATION`, absolute or
+root-handle-relative; where `sys/create.c` (`DokanDispatchCreate`) also omits
+the leading `\` for root-relative opens) with `FILE_DELETE_ON_CLOSE` causes
+`DokanDispatchCleanup` to set `DOKAN_FCB_STATE_DELETE_PENDING` on the FCB and
+deliver `DeletePending == TRUE` on last-handle cleanup, poisoning subsequent
+root opens with `STATUS_DELETE_PENDING` while any sibling handle pins the FCB.
+On live NTFS (verified on Windows 10 `19045` and Windows 11 `26200`), these
+opens return `STATUS_SUCCESS` without setting `DeletePending` (the tests pin
+`STATUS_SUCCESS` with `DeletePending == FALSE`). Executes live and fails with
+exit `3` (`XPASS`) once root opens suppress `DOKAN_DELETE_ON_CLOSE` /
 `DOKAN_FCB_STATE_DELETE_PENDING` without poisoning.
 
 <!-- markdownlint-disable MD013 -->
@@ -273,17 +272,18 @@ once root opens suppress `DOKAN_DELETE_ON_CLOSE` /
 
 **Tracking Issue:** [#1411](https://github.com/dokan-dev/dokany/issues/1411)
 
-In `sys/fileinfo.c:245-276` (`DokanCompleteQueryInformation`), userland-reported
+In `sys/fileinfo.c` (`DokanCompleteQueryInformation`), userland-reported
 `AllocationSize == 0` (`DOKAN_ALLOCATION_SIZE_ZERO`) is copied verbatim into
 `AdvancedFCBHeader.AllocationSize` across `FileStandardInformation`,
 `FileAllInformation`, and `FileNetworkOpenInformation`. As a result,
-`DokanCommonLockControl` (`sys/lock.c:67-70`) skips oplock breaks for
-byte-range locks past offset 0, `FsRtlCheckLockForOplockRequest`
-(`sys/fscontrol.c:206-207`) ignores existing byte-range locks past offset 0 when
+`sys/lock.c` (`DokanCommonLockControl`) skips oplock breaks for byte-range
+locks past offset 0, `FsRtlCheckLockForOplockRequest` in `sys/fscontrol.c`
+(`DokanOplockRequest`) ignores existing byte-range locks past offset 0 when
 granting shared Read oplocks, and `FileAllocationInformation` truncation to 0
-(`sys/fileinfo.c:619-624`) skips `MmCanFileBeTruncated` instead of returning
-`STATUS_USER_MAPPED_FILE`. Executes live and fails with exit `3` (`XPASS`) once
-`AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
+in `sys/fileinfo.c` (`DokanDispatchSetInformation`) skips `MmCanFileBeTruncated`
+instead of returning `STATUS_USER_MAPPED_FILE`. Executes live and fails with
+exit `3` (`XPASS`) once `AdvancedFCBHeader.AllocationSize` is clamped to at
+least `FileSize`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -302,14 +302,14 @@ granting shared Read oplocks, and `FileAllocationInformation` truncation to 0
 
 **Tracking Issue:** Unfiled
 
-`DokanNotifyXAttrUpdate` (`dokan/dokan.c:1854-1858`) forwards
+`dokan/dokan.c` (`DokanNotifyXAttrUpdate`) forwards
 `FILE_NOTIFY_CHANGE_ATTRIBUTES` with `FILE_ACTION_MODIFIED` rather than
-`FILE_NOTIFY_CHANGE_EA` (`0x00000080`), even though `dokan/dokan.h:1641`
-documents it as reporting extended attribute changes. On Windows 11 (`26200`),
-`ReadDirectoryChangesW` accepts `FILE_NOTIFY_CHANGE_EA`, times out on
-`DokanNotifyXAttrUpdate`, and instead signals a parallel watcher registered for
-`FILE_NOTIFY_CHANGE_ATTRIBUTES`. Executes live and fails with exit `3` (`XPASS`)
-if behavior changes.
+`FILE_NOTIFY_CHANGE_EA` (`0x00000080`), even though `dokan/dokan.h`
+(`DokanNotifyXAttrUpdate`) documents it as reporting extended attribute
+changes. On Windows 11 (`26200`), `ReadDirectoryChangesW` accepts
+`FILE_NOTIFY_CHANGE_EA`, times out on `DokanNotifyXAttrUpdate`, and instead
+signals a parallel watcher registered for `FILE_NOTIFY_CHANGE_ATTRIBUTES`.
+Executes live and fails with exit `3` (`XPASS`) if behavior changes.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -325,11 +325,10 @@ if behavior changes.
 
 **Tracking Issue:** Unfiled
 
-`DokanNotifyRename` (`dokan/dokan.c:1860-1886`) sends
-`FILE_NOTIFY_CHANGE_FILE_NAME` with `FILE_ACTION_RENAMED_OLD_NAME` and
-`FILE_ACTION_RENAMED_NEW_NAME`. For paths containing `:`,
-`DokanNotifyReportChangeForVcb` (`sys/dokan.c:519-548`) maps the filter to
-`FILE_NOTIFY_CHANGE_STREAM_NAME`, leaves `FILE_ACTION_RENAMED_OLD_NAME` and
+`dokan/dokan.c` (`DokanNotifyRename`) sends `FILE_NOTIFY_CHANGE_FILE_NAME` with
+`FILE_ACTION_RENAMED_OLD_NAME` and `FILE_ACTION_RENAMED_NEW_NAME`. For paths
+containing `:`, `sys/dokan.c` (`DokanNotifyReportChangeForVcb`) maps the filter
+to `FILE_NOTIFY_CHANGE_STREAM_NAME`, leaves `FILE_ACTION_RENAMED_OLD_NAME` and
 `FILE_ACTION_RENAMED_NEW_NAME` unconverted (only remapping `ADDED`, `REMOVED`,
 and `MODIFIED`), and clears all non-stream filter bits. Watchers waiting on real
 NTFS stream-rename events (`FILE_ACTION_MODIFIED` on the host file under
@@ -352,14 +351,14 @@ fails with exit `3` (`XPASS`) if behavior changes. See also `GAP-13` in
 
 **Tracking Issue:** Unfiled
 
-`DokanDispatchSetInformation` (`sys/fileinfo.c:693-830`) does not reject
-renaming a directory while descendant handles (directory watchers or files)
-remain open, unlike NTFS (`STATUS_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
+`sys/fileinfo.c` (`DokanDispatchSetInformation`) does not reject renaming a
+directory while descendant handles (directory watchers or files) remain open,
+unlike NTFS (`STATUS_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
 `RenameMoveTest.RenameDirectoryWithOpenDescendantFails` in `tests/fstest/`).
-In addition, `DokanCompleteSetInformation` (`sys/fileinfo.c:957-974`) invokes
-`DokanRenameFcb` (`sys/util/fcb.c:538-598`), replacing `FileName` only on the
-renamed directory FCB and leaving open descendant FCB paths stale. The contract
-tests below enforce `STATUS_ACCESS_DENIED` (with the directory preserved and
+In addition, `sys/fileinfo.c` (`DokanCompleteSetInformation`) invokes
+`sys/util/fcb.c` (`DokanRenameFcb`), replacing `FileName` only on the renamed
+directory FCB and leaving open descendant FCB paths stale. The contract tests
+below enforce `STATUS_ACCESS_DENIED` (with the directory preserved and
 armed watchers kept active). Three active tests stay on the pre-fix allow path
 until this gap is fixed and must be updated or retired alongside pruning this
 entry (as must `GAP-32` and the ancestor half of `GAP-33`,
@@ -390,13 +389,12 @@ Per `[MS-FSCC]` 2.5.5 and 2.5.9 (see also `GAP-31` in
 untruncated `VolumeLabelLength` and `IoStatus.Information` equal to the buffer
 length, odd `VolumeLabelLength` in `FileFsLabelInformation` returns
 `STATUS_INVALID_VOLUME_LABEL`, and embedded NUL code units are accepted.
-`DokanFsVolumeInformation` (`dokan/volume.c:178-190`, when `Dcb->VolumeLabel`
-is `NULL`) returns `STATUS_SUCCESS` with truncated `VolumeLabelLength`;
-`DokanCompleteQueryVolumeInformation` (`sys/volume.c:296-313`) rounds
-`bytesToCopy` down to an even `WCHAR` count and reports truncated
-`VolumeLabelLength`; and `DokanDispatchSetVolumeInformation`
-(`sys/volume.c:352-365`) returns `STATUS_INVALID_PARAMETER` for odd lengths and
-rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
+`dokan/volume.c` (`DokanFsVolumeInformation`, when `Dcb->VolumeLabel` is `NULL`)
+returns `STATUS_SUCCESS` with truncated `VolumeLabelLength`; `sys/volume.c`
+(`DokanCompleteQueryVolumeInformation`) rounds `bytesToCopy` down to an even
+`WCHAR` count and reports truncated `VolumeLabelLength`; and `sys/volume.c`
+(`DokanDispatchSetVolumeInformation`) returns `STATUS_INVALID_PARAMETER` for odd
+lengths and rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -421,9 +419,9 @@ or `IOCTL_MOUNTDEV_LINK_DELETED`; the test passes a non-matching path for
 `LINK_DELETED` so the probe does not trigger an asynchronous unmount of the
 mounted volume under test. The xfail test expects
 `STATUS_ACCESS_DENIED` (if a fix instead returns `STATUS_INVALID_DEVICE_REQUEST`
-matching `sys/network.c:172-174`, update both this test and the coupled
-truncated-input check in `DiskDeviceControlBoundsAndOutput` when pruning this
-entry). When closing GAP-20, also update
+matching `sys/network.c` (`DokanHandleQueryPathIoctl`), update both this test
+and the coupled truncated-input check in `DiskDeviceControlBoundsAndOutput` when
+pruning this entry). When closing GAP-20, also update
 `MountDevLinkCreatedRacesCreateAndQueries` and
 `MountDevLinkCreatedRacesDebugLockAndVolumeGuid` to trigger reassignment through
 Mount Manager instead of sending `IOCTL_MOUNTDEV_LINK_CREATED` from user mode.
@@ -442,14 +440,15 @@ Mount Manager instead of sending `IOCTL_MOUNTDEV_LINK_CREATED` from user mode.
 
 **Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
 
-`DokanGlobalUserFsRequest` (`sys/fscontrol.c:483-494`) rejects sandboxed and
+`sys/fscontrol.c` (`DokanGlobalUserFsRequest`) rejects sandboxed and
 sub-`SecurityImpersonation` callers and scopes cleanup to the caller's logon
 `AuthenticationId` LUID and owner SID (opening verified links with kernel access
 because `IoCreateSymbolicLink` assigns a protected descriptor without `DELETE`
 for non-elevated users), but still returns `STATUS_SUCCESS` to unprivileged and
 filtered-admin callers. Whether to require privileged callers or narrow the test
-contract remains open under `#1401` because unprivileged `DokanCreateFileSystem`
-calls `DokanMountPointsCleanUp` (`dokan/dokan.c:216`).
+contract remains open under `#1401` because `dokan/dokan.c`
+(`CheckDriveLetterAvailability`, called by `DokanCreateFileSystem` and
+`DokanStart`) calls `DokanMountPointsCleanUp` for unprivileged callers.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -465,10 +464,11 @@ calls `DokanMountPointsCleanUp` (`dokan/dokan.c:216`).
 
 **Tracking Issue:** Unfiled
 
-`DiskDeviceControl` (`sys/device.c:120-130`) returns a hardcoded
-`1024 * 1024 * 500` (500 MiB) for `IOCTL_DISK_GET_LENGTH_INFO`, disagreeing
-with `DOKAN_DEFAULT_DISK_SIZE` (1 GiB, `sys/public.h:95`) returned by the
-geometry and partition IOCTLs (`sys/device.c:42-74`).
+`sys/device.c` (`DiskDeviceControl`) returns a hardcoded `1024 * 1024 * 500`
+(500 MiB) for `IOCTL_DISK_GET_LENGTH_INFO`, disagreeing with
+`DOKAN_DEFAULT_DISK_SIZE` (1 GiB, `sys/public.h`) returned by the geometry and
+partition IOCTLs in `sys/device.c` (`DokanPopulateDiskGeometry`,
+`DokanPopulatePartitionInfo`, and `DokanPopulatePartitionInfoEx`).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -484,8 +484,8 @@ geometry and partition IOCTLs (`sys/device.c:42-74`).
 
 **Tracking Issue:** Unfiled
 
-`DiskDeviceControl` (`sys/device.c:484-493`) returns `STATUS_INVALID_PARAMETER`
-instead of `STATUS_BUFFER_TOO_SMALL` when the output buffer is smaller than
+`sys/device.c` (`DiskDeviceControl`) returns `STATUS_INVALID_PARAMETER` instead
+of `STATUS_BUFFER_TOO_SMALL` when the output buffer is smaller than
 `sizeof(VOLUME_DISK_EXTENTS)`, and sets `NumberOfDiskExtents = 1` without
 populating `Extents[0]` (`ExtentLength` stays `0`).
 
@@ -503,14 +503,15 @@ populating `Extents[0]` (`ExtentLength` stays `0`).
 
 **Tracking Issue:** Unfiled
 
-`DiskDeviceControl` (`sys/device.c:232-280`) calls `GET_IRP_BUFFER_OR_BREAK`
-(lines 243 and 262), which validates `InputBufferLength` instead of
-`OutputBufferLength` (`sys/util/irp_buffer_helper.h:105-107`). As a result, a
-padded `StorageDeviceProperty` query with a 4-byte output returns
-`STATUS_SUCCESS` with `0` bytes, a standard-sized `STORAGE_PROPERTY_QUERY` with
-a full `STORAGE_DEVICE_DESCRIPTOR` output returns `STATUS_BUFFER_TOO_SMALL`,
-and `PropertyExistsQuery` for `StorageDeviceUniqueIdProperty` returns
-`STATUS_BUFFER_TOO_SMALL` with a standard-sized input.
+`sys/device.c` (`DiskDeviceControl`) calls `GET_IRP_BUFFER_OR_BREAK` in the
+`IOCTL_STORAGE_QUERY_PROPERTY` handler, which validates `InputBufferLength`
+instead of `OutputBufferLength` (`sys/util/irp_buffer_helper.h`
+(`GET_IRP_GENERIC_BUFFER_EX`)). As a result, a padded `StorageDeviceProperty`
+query with a 4-byte output returns `STATUS_SUCCESS` with `0` bytes, a
+standard-sized `STORAGE_PROPERTY_QUERY` with a full `STORAGE_DEVICE_DESCRIPTOR`
+output returns `STATUS_BUFFER_TOO_SMALL`, and `PropertyExistsQuery` for
+`StorageDeviceUniqueIdProperty` returns `STATUS_BUFFER_TOO_SMALL` with a
+standard-sized input.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -526,14 +527,14 @@ and `PropertyExistsQuery` for `StorageDeviceUniqueIdProperty` returns
 
 **Tracking Issue:** [#1488](https://github.com/dokan-dev/dokany/issues/1488)
 
-In the pre-mount (`!Vcb->HasEventWait`) branch of `DokanDispatchCreate`
-(`sys/create.c:468-476`), `\System Volume Information` is matched via
+In the pre-mount (`!Vcb->HasEventWait`) branch of `sys/create.c`
+(`DokanDispatchCreate`), `\System Volume Information` is matched via
 case-sensitive `StartsWith` (unlike `snapvol.cfg`, which uses
-`RtlEqualUnicodeString` with `CaseInsensitive = TRUE` at
-`sys/create.c:480-481`). Case variants such as `\system volume information`
-and `\SYSTEM VOLUME INFORMATION` fall through and receive `STATUS_SUCCESS`
-dummy handles instead of `STATUS_NO_SUCH_FILE` (tracked under `#1488`, which
-covers revisiting the hardcoded pre-mount denylist).
+`RtlEqualUnicodeString` with `CaseInsensitive = TRUE` in the same branch). Case
+variants such as `\system volume information` and `\SYSTEM VOLUME INFORMATION`
+fall through and receive `STATUS_SUCCESS` dummy handles instead of
+`STATUS_NO_SUCH_FILE` (tracked under `#1488`, which covers revisiting the
+hardcoded pre-mount denylist).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -549,13 +550,12 @@ covers revisiting the hardcoded pre-mount denylist).
 
 **Tracking Issue:** [#894](https://github.com/dokan-dev/dokany/issues/894)
 
-`DokanDispatchRead` (`sys/read.c:226-227`) enforces kernel byte-range locks via
-`FsRtlCheckLockForReadAccess`, whereas `DokanDispatchWrite` never calls
-`FsRtlCheckLockForWriteAccess` in either its inline (`sys/write.c:213-232`) or
-large-write (`sys/write.c:266-289`, `> EVENT_CONTEXT_MAX_SIZE`) non-paging
-branch. Non-paging writes overlapping another handle's exclusive or shared
-byte-range lock succeed instead of failing with `ERROR_LOCK_VIOLATION`
-(`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
+`sys/read.c` (`DokanDispatchRead`) enforces kernel byte-range locks via
+`FsRtlCheckLockForReadAccess`, whereas `sys/write.c` (`DokanDispatchWrite`)
+never calls `FsRtlCheckLockForWriteAccess` in either its inline or large-write
+(`> EVENT_CONTEXT_MAX_SIZE`) non-paging branch. Non-paging writes overlapping
+another handle's exclusive or shared byte-range lock succeed instead of failing
+with `ERROR_LOCK_VIOLATION` (`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
 `tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
@@ -572,16 +572,16 @@ byte-range lock succeed instead of failing with `ERROR_LOCK_VIOLATION`
 
 **Tracking Issue:** Unfiled
 
-`IsCachedDescendantFcb` (`sys/fileinfo.c:352-369`), called by
-`FlushAllCachedFcb` (`sys/fileinfo.c:403-443`) on directory rename, calls
-case-sensitive `StartsWith` (`sys/util/str.c:95-108` ->
-`DokanCoreStartsWithUtf16` at `sys/core/path_rules.c:31-50`). Opening
-`\PARENT\TREE\dirty2.bin` and renaming `\parent\tree` on a default
-case-insensitive mount skips flushing the cached descendant prior to rename
-completion because neither the renamed directory FCB nor the
-`SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c:679-686`, flushed at
-`sys/fileinfo.c:702-712`) shares a case-sensitive prefix (root-level renames
-mask this because `targetFcb` is `\`). Superseded if `GAP-17` rejects
+`sys/fileinfo.c` (`IsCachedDescendantFcb`), called by `sys/fileinfo.c`
+(`FlushAllCachedFcb`) on directory rename, calls case-sensitive `StartsWith`
+(`sys/util/str.c` (`StartsWith`) -> `sys/core/path_rules.c`
+(`DokanCoreStartsWithUtf16`)). Opening `\PARENT\TREE\dirty2.bin` and renaming
+`\parent\tree` on a default case-insensitive mount skips flushing the cached
+descendant prior to rename completion because neither the renamed directory FCB
+nor the `SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c`
+(`DokanDispatchCreate`), flushed in `sys/fileinfo.c`
+(`DokanDispatchSetInformation`)) shares a case-sensitive prefix (root-level
+renames mask this because `targetFcb` is `\`). Superseded if `GAP-17` rejects
 open-descendant renames with `STATUS_ACCESS_DENIED`. See also `GAP-44` in
 `tests/fstest/CONFORMANCE_GAPS.md`.
 
@@ -599,16 +599,16 @@ open-descendant renames with `STATUS_ACCESS_DENIED`. See also `GAP-44` in
 
 **Tracking Issue:** [#1544](https://github.com/dokan-dev/dokany/issues/1544)
 
-`DokanNotifyChangeDirectory` (`sys/directory.c:238-246`) registers the uncopied
+`sys/directory.c` (`DokanNotifyChangeDirectory`) registers the uncopied
 `&fcb->FileName` `UNICODE_STRING` pointer in `FsRtlNotifyFullChangeDirectory`,
-while `DokanCompleteSetInformation` (`sys/fileinfo.c:961-978, 1022-1023`) calls
-`DokanRenameFcb` (`sys/util/fcb.c:552-566`) to overwrite `Fcb->FileName` without
-holding `Vcb->NotifySync`. When `Fcb->FileName.Length` shrinks from the long
-name (`name_a` + `"_"` + 180 `'b'`s) back to `name_a` while
-`FsRtlNotifyFullReportChange` (`sys/dokan.c:554-560`) is formatting a matching
-notification under `name_b`, the kernel slices past `name_a` + `"_"` and emits
-the 180-`'b'` tail prepended to the relative filename (observed on Windows
-Server 2016 build `14393` for watcher 0 in
+while `sys/fileinfo.c` (`DokanCompleteSetInformation`) calls `sys/util/fcb.c`
+(`DokanRenameFcb`) to overwrite `Fcb->FileName` without holding
+`Vcb->NotifySync`. When `Fcb->FileName.Length` shrinks from the long name
+(`name_a` + `"_"` + 180 `'b'`s) back to `name_a` while
+`FsRtlNotifyFullReportChange` in `sys/dokan.c` (`DokanNotifyReportChangeForVcb`)
+is formatting a matching notification under `name_b`, the kernel slices past
+`name_a` + `"_"` and emits the 180-`'b'` tail prepended to the relative
+filename (observed on Windows Server 2016 build `14393` for watcher 0 in
 `AncestorDirectoryRenameRacesConcurrentNotify`, emitting `FILE_ACTION_ADDED`
 with the 180-`'b'` prefix followed by `\sub\n_...txt`). Marked
 `allow_xpass: true` across all builds because the race is timing-sensitive and
@@ -635,15 +635,15 @@ retire the ancestor pair alongside `GAP-17`).
 **Tracking Issue:** Unfiled
 
 When `DokanCheckShareAccess` fails with `STATUS_SHARING_VIOLATION` and
-`FsRtlOplockBreakH` returns `STATUS_PENDING` (`sys/create.c:1026-1077`),
-`DokanDispatchCreate` leaves before calling `IoUpdateShareAccess` or setting the
-stack-local `unwindShareAccess` flag (`sys/create.c:1152-1160`). If the parked
-create IRP is then canceled, `DokanRetryCreateAfterOplockBreak` routes it
-through `DokanRegisterAsyncCreateFailure` (`sys/event.c:592-603`) and
-`DokanCancelCreateIrp` (`sys/dispatch.c:54-86`) into `DokanCompleteCreate`
-(`sys/create.c:1394-1402`), which unconditionally calls
-`IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess)` at
-`sys/create.c:1397` even though share access was never added to the FCB. While a
+`FsRtlOplockBreakH` returns `STATUS_PENDING` in `sys/create.c`
+(`DokanDispatchCreate`), `DokanDispatchCreate` leaves before calling
+`IoUpdateShareAccess` or setting the stack-local `unwindShareAccess` flag. If
+the parked create IRP is then canceled, `DokanRetryCreateAfterOplockBreak`
+routes it through `sys/event.c` (`DokanRegisterAsyncCreateFailure`) and
+`sys/dispatch.c` (`DokanCancelCreateIrp`) into `sys/create.c`
+(`DokanCompleteCreate`), which unconditionally calls
+`IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess)`
+even though share access was never added to the FCB. While a
 metadata-only handle keeps `fcb->OpenCount >= 1`, closing the original holder
 and opening the file exclusively fails with `STATUS_SHARING_VIOLATION`
 (`0xC0000043`). The test skips strictly on Windows build `26100` to avoid the
@@ -664,14 +664,15 @@ as a plain `XFAIL` on all other builds under `--xpass-policy=fail`.
 
 **Tracking Issue:** [#716](https://github.com/dokan-dev/dokany/issues/716)
 
-`DokanWriteDirectoryEntry` (`dokan/directory.c:134-155`) leaves `EaSize`
+`dokan/directory.c` (`DokanWriteDirectoryEntry`) leaves `EaSize`
 zero-initialized for `FileFullDirectoryInformation`,
 `FileBothDirectoryInformation`, `FileIdFullDirectoryInformation`, and
 `FileIdBothDirectoryInformation` even when `DOKAN_FIND_DATA::ReparseTag` is
 populated alongside `FILE_ATTRIBUTE_REPARSE_POINT` (unlike
-`FileIdExtdDirectoryInformation`, which writes `ReparsePointTag` at line 159).
-Because Win32 `FindFirstFileW` copies `EaSize` into `WIN32_FIND_DATA::dwReserved0`
-for reparse points, `dwReserved0` is also reported as `0`.
+`FileIdExtdDirectoryInformation`, which writes `ReparsePointTag` in the same
+function). Because Win32 `FindFirstFileW` copies `EaSize` into
+`WIN32_FIND_DATA::dwReserved0` for reparse points, `dwReserved0` is also
+reported as `0`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -707,25 +708,23 @@ recovers after the volume unmounts.
 
 Three related `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here:
 
-- `DokanCheckShareAccess` (`sys/create.c:292-293`) checks
-  `DokanFCBIsPendingDeletion` at dispatch time, while `fcb->UncleanCount` is
-  only incremented in `DokanCompleteCreate` (`sys/create.c:1357`) without
-  re-checking delete-pending. Closing a `FILE_DELETE_ON_CLOSE` handle while a
-  racing `IRP_MJ_CREATE` has already opened the node in user mode lets
-  `DokanDispatchCleanup` (`sys/cleanup.c:155-182`) see
+- `sys/create.c` (`DokanCheckShareAccess`) checks `DokanFCBIsPendingDeletion` at
+  dispatch time, while `fcb->UncleanCount` is only incremented in `sys/create.c`
+  (`DokanCompleteCreate`) without re-checking delete-pending. Closing a
+  `FILE_DELETE_ON_CLOSE` handle while a racing `IRP_MJ_CREATE` has already
+  opened the node in user mode lets `sys/cleanup.c` (`DokanDispatchCleanup`) see
   `PendingCleanupCount == UncleanCount`, delete the file underneath the
   succeeding handle, and deliver `Cleanup(DeletePending=TRUE)` a second time
   when the racing handle closes.
-- `DokanCompleteSetInformation` (`sys/fileinfo.c:939-949`) only sets
+- `sys/fileinfo.c` (`DokanCompleteSetInformation`) only sets
   `DOKAN_FCB_STATE_DELETE_PENDING` after user mode replies. Closing an
   overlapped handle while `FileDispositionInformation` (`DeleteFile=TRUE`) is
-  parked in user mode lets `DokanDispatchCleanup` (`sys/cleanup.c:172-182`)
-  observe `deletePending == FALSE` and leave the file present.
-- `DokanDispatchCleanup` (`sys/cleanup.c:177-182`) invokes
-  `DokanNotifyReportChange` with `FILE_ACTION_REMOVED` before dispatching
-  `Cleanup(DeletePending=TRUE)` to user mode and waiting for it to return, so a
-  directory watcher observes removal while the user-mode `Cleanup` callback is
-  still in flight.
+  parked in user mode lets `sys/cleanup.c` (`DokanDispatchCleanup`) observe
+  `deletePending == FALSE` and leave the file present.
+- `sys/cleanup.c` (`DokanDispatchCleanup`) invokes `DokanNotifyReportChange`
+  with `FILE_ACTION_REMOVED` before dispatching `Cleanup(DeletePending=TRUE)` to
+  user mode and waiting for it to return, so a directory watcher observes
+  removal while the user-mode `Cleanup` callback is still in flight.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -764,11 +763,11 @@ directly with `--gtest_filter` (without `--baseline`) to reproduce.
 
 **Tracking Issue:** [#1326](https://github.com/dokan-dev/dokany/issues/1326)
 
-`DokanBroadcastLink` (`dokan/mount.c:684-718`) submits `DokanBroadcastCallback`
-(the caller of `BroadcastSystemMessage` for `DBT_DEVICEREMOVECOMPLETE`) to the
+`dokan/mount.c` (`DokanBroadcastLink`) submits `DokanBroadcastCallback` (the
+caller of `BroadcastSystemMessage` for `DBT_DEVICEREMOVECOMPLETE`) to the
 default process threadpool via `TrySubmitThreadpoolCallback(..., NULL)`, while
-`OnDeviceIoCtlFailed` (`dokan/dokan.c:433-438`) signals `DeviceClosedWaitHandle`
-as soon as `DokanNotifyUnmounted` returns. The module pin only guards against
+`dokan/dokan.c` (`OnDeviceIoCtlFailed`) signals `DeviceClosedWaitHandle` as soon
+as `DokanNotifyUnmounted` returns. The module pin only guards against
 DLL unload, not `ExitProcess`, so a process exiting immediately after
 `DokanRemoveMountPoint` can terminate the worker before Explorer receives
 `DBT_DEVICEREMOVECOMPLETE` (`DBTF_NET`). Marked `allow_xpass: true` because the
@@ -790,18 +789,18 @@ logical-drive-bit cleanup remains unbaselined in
 
 **Tracking Issue:** [#1119](https://github.com/dokan-dev/dokany/issues/1119)
 
-`DokanFilterCallbackAcquireForCreateSection` (`sys/dokan.c:167`, and
-`DokanAcquireForCreateSection` at `sys/dokan.c:95`) acquires
-`DokanFCBLockRW(ccb->Fcb)` exclusively during `CreateFileMappingW(SEC_IMAGE)`,
-while `DokanCompleteCreate` (`sys/create.c:1309`) acquires `DokanFCBLockRW(fcb)`
-on the user-mode pull thread completing a concurrent `IRP_MJ_CREATE` for the
-same file. When the pull pool is exhausted by completing creates (observed under
-`single_thread` on Windows Server 2025 `round=1`, `20294 ms`), the section
-creation stalls waiting for the pull pool until the 15 s `IrpTimeout` cancels
-the pending IRPs with `ERROR_NO_SYSTEM_RESOURCES` (`1450`). Marked
-`allow_xpass: true` with no OS-build cap because the lock-ordering race is
-timing-dependent (reported on Server 2016; passed on Windows 11 26200 and Server
-2016/2019/2022, failed on Server 2025).
+`sys/dokan.c` (`DokanFilterCallbackAcquireForCreateSection` and
+`DokanAcquireForCreateSection`) acquires `DokanFCBLockRW(ccb->Fcb)` exclusively
+during `CreateFileMappingW(SEC_IMAGE)`, while `sys/create.c`
+(`DokanCompleteCreate`) acquires `DokanFCBLockRW(fcb)` on the user-mode pull
+thread completing a concurrent `IRP_MJ_CREATE` for the same file. When the pull
+pool is exhausted by completing creates (observed under `single_thread` on
+Windows Server 2025 `round=1`, `20294 ms`), the section creation stalls waiting
+for the pull pool until the 15 s `IrpTimeout` cancels the pending IRPs with
+`ERROR_NO_SYSTEM_RESOURCES` (`1450`). Marked `allow_xpass: true` with no
+OS-build cap because the lock-ordering race is timing-dependent (reported on
+Server 2016; passed on Windows 11 26200 and Server 2016/2019/2022, failed on
+Server 2025).
 
 <!-- markdownlint-disable MD013 -->
 

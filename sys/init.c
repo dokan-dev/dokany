@@ -665,9 +665,9 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
 // Caller must hold Vcb->Global->VcbListLock exclusively inside a critical
 // region. Returns TRUE iff this call transitioned Vcb from VcbDismounted to
 // VcbDeleted and unlinked it from VcbList (transferring sole deletion ownership
-// to the caller). Otherwise, if OpenFileCount == 0 and a VPB reference still
-// remains, claims the single-shot DismountWorkItem into *RetryWorkItem when
-// requested.
+// to the caller). Otherwise, if OpenFileCount == 0 while Vpb->ReferenceCount is
+// still non-zero or VPB teardown is not yet ready, claims the single-shot
+// DismountWorkItem into *RetryWorkItem when requested.
 static BOOLEAN DokanTryClaimVcbDeletionLocked(
     __in PDokanVCB Vcb,
     _Outptr_opt_result_maybenull_ PIO_WORKITEM *RetryWorkItem) {

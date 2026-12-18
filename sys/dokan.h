@@ -1383,7 +1383,7 @@ BOOLEAN DokanCheckForDismount(__in PDokanVCB Vcb);
 // the 1 -> 0 transition while keeping Vcb->DeviceObject pinned.
 VOID DokanReleaseVcbOpenRef(__in PDokanVCB Vcb);
 // Reaps all VcbDismounted entries on DokanGlobal->VcbList whose OpenFileCount
-// and Vpb->ReferenceCount are both 0.
+// and Vpb->ReferenceCount are both 0 and whose VPB teardown is ready.
 VOID DokanScanForDismountedVcb(__in_opt PDOKAN_GLOBAL DokanGlobal);
 // Zero-allocation mount entry removal matching DiskDeviceName.
 VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
