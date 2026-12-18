@@ -99,4 +99,11 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT Request, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength);
 
+// Purges cached data and image sections on all remaining active FCBs (in both
+// FcbTable and ReplacedFcbList) during VcbDismountInProgress using fixed stack
+// batches (zero pool allocation). Skips CcFlushCache because user-mode I/O is
+// already tearing down. Caller must be the sole DokanEventRelease winner and
+// must hold no locks.
+VOID DokanPurgeVolumeCachedSections(__in PDokanVCB Vcb);
+
 #endif  // FCB_H_

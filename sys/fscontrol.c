@@ -187,6 +187,10 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
         ((fsControlCode == FSCTL_REQUEST_OPLOCK) &&
             FlagOn(inputBuffer->Flags, REQUEST_OPLOCK_INPUT_FLAG_REQUEST))
     ) {
+      if (ReadAcquire(&vcb->Condition) != VcbGood) {
+        status = STATUS_NO_SUCH_DEVICE;
+        __leave;
+      }
 
       DokanVCBLockRO(fcb->Vcb);
       acquiredVcb = TRUE;
@@ -326,7 +330,17 @@ DokanVolumeUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
 
     case FSCTL_LOCK_VOLUME:
     case FSCTL_UNLOCK_VOLUME:
+      if (RequestContext->Vcb != NULL &&
+          IsUnmountPendingVcb(RequestContext->Vcb)) {
+        return STATUS_NO_SUCH_DEVICE;
+      }
+      return STATUS_SUCCESS;
+
     case FSCTL_IS_VOLUME_MOUNTED:
+      if (RequestContext->Vcb != NULL &&
+          !IsMounted(RequestContext->Vcb->DeviceObject)) {
+        return STATUS_VOLUME_DISMOUNTED;
+      }
       return STATUS_SUCCESS;
 
     case FSCTL_GET_REPARSE_POINT:
@@ -490,9 +504,10 @@ static NTSTATUS DokanPullEventsNonBlocking(__in PREQUEST_CONTEXT RequestContext,
   NTSTATUS pullStatus = STATUS_NO_SUCH_DEVICE;
   KIRQL oldIrql;
   KeAcquireSpinLock(&Dcb->NotifyEvent.ListLock, &oldIrql);
-  if (!IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) &&
-      RequestContext->Vcb != NULL &&
-      !IsUnmountPendingVcb(RequestContext->Vcb)) {
+  // Keep non-blocking pulls alive until DokanDrainPullIrpQueue publishes
+  // DcbDeletePending after DokanDeleteMountPoint completes.
+  if (ReadAcquire(&Dcb->Condition) < DcbDeletePending &&
+      RequestContext->Vcb != NULL) {
     WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
                   (CHAR)TRUE);
     RequestContext->Irp->IoStatus.Information = 0;
@@ -899,6 +914,55 @@ NTSTATUS SendDirectoryFsctl(__in PDRIVER_OBJECT DriverObject,
   return status;
 }
 
+static VOID DokanPublishMountPoint(__in PDokanDCB Dcb,
+                                   __in PDOKAN_LOGGER Logger) {
+  if (ReadAcquire(&Dcb->Condition) >= DcbDismounting) {
+    return;
+  }
+  BOOLEAN isDriveLetter = DokanIsDcbMountPointDriveLetter(Dcb);
+  // Create mount point for the volume.
+  if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) != FALSE) {
+    BOOLEAN autoMountStateBackup = TRUE;
+    BOOLEAN mountManagerLocked = FALSE;
+    BOOLEAN autoMountDisabled = FALSE;
+    __try {
+      if (!isDriveLetter) {
+        ExAcquireResourceExclusiveLite(&Dcb->Global->MountManagerLock, TRUE);
+        mountManagerLocked = TRUE;
+        // Query current AutoMount State to restore it afterward.
+        DokanQueryAutoMount(&autoMountStateBackup);
+        // In case of failure, we suppose it was Enabled.
+
+        // MountManager suggest workflow do not accept a path longer than
+        // a driver letter mount point so we cannot use it to suggest
+        // our directory mount point. We disable Mount Manager AutoMount
+        // for avoiding having a driver letter assign to our device
+        // for the time we create our own mount point.
+        if (autoMountStateBackup) {
+          DokanSendAutoMount(FALSE);
+          autoMountDisabled = TRUE;
+        }
+      }
+      NTSTATUS arrivalStatus =
+          DokanSendVolumeArrivalNotification(Dcb->DiskDeviceName);
+      if (!NT_SUCCESS(arrivalStatus)) {
+        DokanLogError(Logger, arrivalStatus,
+                      L"DokanSendVolumeArrivalNotification failed.");
+      }
+    } __finally {
+      if (autoMountDisabled) {
+        // Restore previous AutoMount state.
+        DokanSendAutoMount(TRUE);
+      }
+      if (mountManagerLocked) {
+        ExReleaseResourceLite(&Dcb->Global->MountManagerLock);
+      }
+    }
+  } else if (isDriveLetter) {
+    DokanCreateMountPoint(Dcb);
+  }
+}
+
 // TODO: Change DDbgPrint in this function to DokanLogInfo when we have
 // better logging.
 NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
@@ -973,35 +1037,44 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
                          L"The driver version of the disk does not match.");
   }
 
-  if (IsDeletePending(dcb->DeviceObject)) {
+  NTSTATUS removeLockStatus =
+      IoAcquireRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
+  if (!NT_SUCCESS(removeLockStatus)) {
     return DokanLogError(&logger, STATUS_DEVICE_REMOVED,
                          L"This is a remount try of the device.");
   }
 
   BOOLEAN isNetworkFileSystem = DokanIsNetworkFileSystem(dcb->VolumeDeviceType);
-  BOOLEAN mountClaimed = FALSE;
+  BOOLEAN claimedMount = FALSE;
   BOOLEAN criticalRegionEntered = FALSE;
+  BOOLEAN vcbListLocked = FALSE;
   BOOLEAN vcbResourceInitialized = FALSE;
   BOOLEAN notifySyncInitialized = FALSE;
   BOOLEAN volumeHeaderInitialized = FALSE;
   BOOLEAN timeoutThreadStarted = FALSE;
   BOOLEAN gcThreadStarted = FALSE;
-  BOOLEAN published = FALSE;
+  BOOLEAN vcbPublished = FALSE;
 
   __try {
+    if (ReadAcquire(&dcb->Condition) >= DcbDismounting) {
+      status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
+                             L"This is a remount try of the device.");
+      __leave;
+    }
+
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&dcb->Resource, TRUE);
-    if (dcb->MountClaimed ||
+    if (ReadAcquire(&dcb->MountState) != DcbMountUnclaimed ||
         ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL ||
-        IsDeletePending(dcb->DeviceObject)) {
+        ReadAcquire(&dcb->Condition) >= DcbDismounting) {
       ExReleaseResourceLite(&dcb->Resource);
       KeLeaveCriticalRegion();
       status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
                              L"This is a remount try of the device.");
       __leave;
     }
-    dcb->MountClaimed = TRUE;
-    mountClaimed = TRUE;
+    InterlockedExchange(&dcb->MountState, DcbMountMounting);
+    claimedMount = TRUE;
     DokanLogInfo(&logger,
                  L"Mounting volume using MountPoint \"%wZ\" device \"%wZ\"",
                  dcb->MountPoint, dcb->DiskDeviceName);
@@ -1039,13 +1112,19 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     vcb->Identifier.Type = VCB;
     vcb->Identifier.Size = sizeof(DokanVCB);
 
+    vcb->Global = dcb->Global;
     vcb->DeviceObject = volDeviceObject;
     // Owned by IopMountVolume until this routine returns NT_SUCCESS; do not
     // dereference on error exits.
     vcb->TargetDeviceObject = targetDeviceObject;
     vcb->Dcb = dcb;
+    vcb->DispatchDriverLogs = dcb->DispatchDriverLogs;
+    vcb->Condition = VcbNotMounted;
+    vcb->OpenFileCount = 0;
     vcb->ResourceLogger.DriverObject = driverObject;
     vcb->ValidFcbMask = 0xffffffffffffffff;
+    InitializeListHead(&vcb->VcbLinks);
+    InitializeListHead(&vcb->ReplacedFcbList);
 
     status = ExInitializeResourceLite(&vcb->Resource);
     if (!NT_SUCCESS(status)) {
@@ -1072,6 +1151,8 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     ExInitializeFastMutex(&vcb->AdvancedFCBHeaderMutex);
     FsRtlSetupAdvancedHeader(&vcb->VolumeFileHeader,
                              &vcb->AdvancedFCBHeaderMutex);
+    FsRtlSetupAdvancedHeader(&vcb->PreStartFileHeader,
+                             &vcb->AdvancedFCBHeaderMutex);
     volumeHeaderInitialized = TRUE;
 
     KeInitializeEvent(&vcb->FcbGarbageCollectorStopEvent, NotificationEvent,
@@ -1082,14 +1163,22 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     KeInitializeEvent(&vcb->FcbGarbageListNotEmpty, SynchronizationEvent,
                       FALSE);
 
-    if (IsDeletePending(dcb->DeviceObject)) {
+    vcb->DismountWorkItem = IoAllocateWorkItem(volDeviceObject);
+    if (vcb->DismountWorkItem == NULL) {
+      status = DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
+                             L"Failed to allocate dismount retry work item.");
+      __leave;
+    }
+
+    if (ReadAcquire(&dcb->Condition) >= DcbDismounting) {
       status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
                              L"This is a remount try of the device.");
       __leave;
     }
 
-    // Start background threads before acquiring mountEntry->Resource so no
-    // ERESOURCE is held across PsCreateSystemThread or failure-path joins.
+    // Start background threads before acquiring
+    // VcbListLock/mountEntry->Resource so no ERESOURCE is held across
+    // PsCreateSystemThread or failure-path joins.
     status = DokanStartCheckThread(dcb);
     if (!NT_SUCCESS(status)) {
       DokanLogError(&logger, status, L"DokanStartCheckThread failed.");
@@ -1104,8 +1193,12 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     }
     gcThreadStarted = (vcb->FcbGarbageCollectorThread != NULL);
 
+    // Acquire VcbListLock before FindMountEntryByName (MountPointListLock ->
+    // MOUNT_ENTRY.Resource) to preserve the canonical lock hierarchy.
     KeEnterCriticalRegion();
     criticalRegionEntered = TRUE;
+    ExAcquireResourceExclusiveLite(&dcb->Global->VcbListLock, TRUE);
+    vcbListLocked = TRUE;
 
     mountEntry = FindMountEntryByName(dcb->Global, dcb->DiskDeviceName,
                                       /*ExclusiveLock=*/TRUE);
@@ -1114,51 +1207,77 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
                              L"MountEntry not found.");
       __leave;
     }
-    if (IsDeletePending(dcb->DeviceObject)) {
+    if (ReadAcquire(&dcb->Condition) >= DcbDismounting) {
       status = DokanLogError(&logger, STATUS_DEVICE_REMOVED,
                              L"This is a remount try of the device.");
       __leave;
     }
 
-    // All fallible steps succeeded; initialize VCB/VPB/mount-entry state before
-    // publishing dcb->Vcb (full barrier) and clearing DO_DEVICE_INITIALIZING so
-    // callers opening a named network volume or reading dcb->Vcb never observe
-    // partial state. mountEntry->Resource remains held until after all writes.
+    // All fallible steps succeeded; publish VCB/VPB state before setting
+    // dcb->Vcb (full barrier) and clearing DO_DEVICE_INITIALIZING. Defer
+    // MountControl.VolumeDeviceObject until after Mount Manager / MUP handoff.
     vpb = RequestContext->IrpSp->Parameters.MountVolume.Vpb;
+    vcb->Vpb = vpb;
     SetLongFlag(volDeviceObject->Flags, DO_DIRECT_IO);
-    SetLongFlag(vcb->Flags, VCB_MOUNTED);
+    InterlockedExchange(&vcb->Condition, VcbGood);
+    InsertTailList(&dcb->Global->VcbList, &vcb->VcbLinks);
     DokanInitVpb(vpb, volDeviceObject);
-    mountEntry->MountControl.VolumeDeviceObject = volDeviceObject;
     mountEntry->MountControl.MountOptions = dcb->MountOptions;
     InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, vcb);
     ClearLongFlag(volDeviceObject->Flags, DO_DEVICE_INITIALIZING);
-    published = TRUE;
+    vcbPublished = TRUE;
+
+    ExReleaseResourceLite(&mountEntry->Resource);
+    mountEntry = NULL;
+    ExReleaseResourceLite(&dcb->Global->VcbListLock);
+    vcbListLocked = FALSE;
+    KeLeaveCriticalRegion();
+    criticalRegionEntered = FALSE;
+
+    DokanPublishMountPoint(dcb, &logger);
+    if (ReadAcquire(&dcb->Condition) < DcbDismounting) {
+      DokanMaybeRegisterUncProvider(dcb);
+    }
+
+    KeEnterCriticalRegion();
+    criticalRegionEntered = TRUE;
+    mountEntry = FindMountEntryByName(dcb->Global, dcb->DiskDeviceName,
+                                      /*ExclusiveLock=*/TRUE);
+    if (mountEntry != NULL) {
+      mountEntry->MountControl.VolumeDeviceObject = volDeviceObject;
+      ExReleaseResourceLite(&mountEntry->Resource);
+      mountEntry = NULL;
+    }
+    KeLeaveCriticalRegion();
+    criticalRegionEntered = FALSE;
+
+    InterlockedOr(&hasMountedAnyDisk, 1);
+    DokanLogInfo(&logger, L"Mounting successfully done.");
+    DOKAN_LOG_FINE_IRP(RequestContext, "Mounting successfully done.");
     status = STATUS_SUCCESS;
   } __finally {
     if (mountEntry != NULL) {
       ExReleaseResourceLite(&mountEntry->Resource);
     }
+    if (vcbListLocked) {
+      ExReleaseResourceLite(&dcb->Global->VcbListLock);
+    }
     if (criticalRegionEntered) {
       KeLeaveCriticalRegion();
     }
-    if (!published) {
+    if (!vcbPublished) {
       if (gcThreadStarted) {
         DokanStopFcbGarbageCollectorThread(vcb);
       }
       if (timeoutThreadStarted) {
         DokanStopCheckThread(dcb);
       }
-      if (mountClaimed) {
-        // DokanStartCheckThread resets KillEvent on start and the GC thread
-        // uses its own FcbGarbageCollectorStopEvent, leaving ReleaseEvent and
-        // EventNotificationThread untouched so the DCB remains retryable.
-        KeEnterCriticalRegion();
-        ExAcquireResourceExclusiveLite(&dcb->Resource, TRUE);
-        dcb->MountClaimed = FALSE;
-        ExReleaseResourceLite(&dcb->Resource);
-        KeLeaveCriticalRegion();
+      if (vcb != NULL && vcb->DismountWorkItem != NULL) {
+        IoFreeWorkItem(vcb->DismountWorkItem);
+        vcb->DismountWorkItem = NULL;
       }
       if (volumeHeaderInitialized) {
+        FsRtlTeardownPerStreamContexts(&vcb->PreStartFileHeader);
         FsRtlTeardownPerStreamContexts(&vcb->VolumeFileHeader);
       }
       if (notifySyncInitialized) {
@@ -1171,54 +1290,15 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
         IoDeleteDevice(volDeviceObject);
       }
     }
+    if (claimedMount) {
+      InterlockedExchange(&dcb->MountState,
+                          vcbPublished ? DcbMountMounted : DcbMountFailed);
+      KeSetEvent(&dcb->MountAttemptDoneEvent, 0, FALSE);
+    }
+    IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext->Irp);
   }
 
-  if (!published) {
-    return status;
-  }
-
-  BOOLEAN isDriveLetter = DokanIsDcbMountPointDriveLetter(dcb);
-  // Create mount point for the volume
-  if (dcb->UseMountManager) {
-    BOOLEAN autoMountStateBackup = TRUE;
-    if (!isDriveLetter) {
-      ExAcquireResourceExclusiveLite(&dcb->Global->MountManagerLock, TRUE);
-      // Query current AutoMount State to restore it afterward.
-      DokanQueryAutoMount(&autoMountStateBackup);
-      // In case of failure, we suppose it was Enabled.
-
-      // MountManager suggest workflow do not accept a path longer than
-      // a driver letter mount point so we cannot use it to suggest
-      // our directory mount point. We disable Mount Manager AutoMount
-      // for avoiding having a driver letter assign to our device
-      // for the time we create our own mount point.
-      if (autoMountStateBackup) {
-        DokanSendAutoMount(FALSE);
-      }
-    }
-    status = DokanSendVolumeArrivalNotification(dcb->DiskDeviceName);
-    if (!NT_SUCCESS(status)) {
-      DokanLogError(&logger, status,
-                    L"DokanSendVolumeArrivalNotification failed.");
-    }
-    if (!isDriveLetter) {
-      // Restore previous AutoMount state.
-      if (autoMountStateBackup) {
-        DokanSendAutoMount(TRUE);
-      }
-      ExReleaseResourceLite(&dcb->Global->MountManagerLock);
-    }
-  } else if (isDriveLetter) {
-    DokanCreateMountPoint(dcb);
-  }
-
-  DokanMaybeRegisterUncProvider(dcb);
-
-  InterlockedOr(&hasMountedAnyDisk, 1);
-  DokanLogInfo(&logger, L"Mounting successfully done.");
-  DOKAN_LOG_FINE_IRP(RequestContext, "Mounting successfully done.");
-
-  return STATUS_SUCCESS;
+  return status;
 }
 
 VOID DokanInitVpb(__in PVPB Vpb, __in PDEVICE_OBJECT VolumeDevice) {

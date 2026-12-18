@@ -141,18 +141,6 @@ extern LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
   ExAllocateFromLookasideListEx(&DokanIrpEntryLookasideList)
 
 //
-//  Undocumented definition of ExtensionFlags
-//
-
-#ifndef DOE_UNLOAD_PENDING
-#define DOE_UNLOAD_PENDING 0x00000001
-#define DOE_DELETE_PENDING 0x00000002
-#define DOE_REMOVE_PENDING 0x00000004
-#define DOE_REMOVE_PROCESSED 0x00000008
-#define DOE_START_PENDING 0x00000010
-#endif
-
-//
 // FSD_IDENTIFIER_TYPE
 //
 // Identifiers used to mark the structures
@@ -197,13 +185,15 @@ typedef struct _DOKAN_GLOBAL {
   PDEVICE_OBJECT FsCdDeviceObject;
   ULONG MountId;
 
-  PKTHREAD DeviceDeleteThread;
+  // Guards VcbList and VcbDeleted transition claims. Lock order:
+  // DokanGlobal->Resource -> VcbListLock -> Vcb->Resource -> ... ->
+  // MountPointListLock -> MOUNT_ENTRY.Resource. Never hold across
+  // DokanDeleteVcb or IoDeleteDevice.
+  ERESOURCE VcbListLock;
+  LIST_ENTRY VcbList;
 
   ERESOURCE MountPointListLock;
   LIST_ENTRY MountPointList;
-
-  LIST_ENTRY DeviceDeleteList;
-  KEVENT KillDeleteDeviceEvent;
 
   ULONG DriverVersion;
   
@@ -231,7 +221,8 @@ typedef struct _DOKAN_GLOBAL {
 // for the lifetime of the disk DEVICE_OBJECT (read by DokanGlobalEventRelease
 // while holding a pointer reference, and by per-session mount point cleanup).
 // Process, PrimaryToken, and PrimaryTokenHandle are released idempotently by
-// DokanReleaseAuthContext once ReferenceCount hits zero in DeleteDeviceDelayed.
+// DokanReleaseAuthContext after draining RemoveLock in DokanEventRelease (at
+// PASSIVE_LEVEL, with a fallback call in DokanDeleteDcb for unmounted DCBs).
 typedef struct _DOKAN_AUTH_CONTEXT {
   DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
   LONG HasOwnerSid;
@@ -260,19 +251,35 @@ typedef struct _DOKAN_SESSION_CLEANUP_CALLER {
 
 struct _DOKAN_PULL_PEEK_CONTEXT;
 
+typedef enum _DOKAN_DCB_CONDITION {
+  DcbActive = 0,
+  DcbDismounting = 1,
+  DcbDeletePending = 2,
+  DcbDeleted = 3,
+} DOKAN_DCB_CONDITION;
+
+typedef enum _DOKAN_DCB_MOUNT_STATE {
+  DcbMountUnclaimed = 0,
+  DcbMountMounting = 1,
+  DcbMountMounted = 2,
+  DcbMountFailed = 3,
+} DOKAN_DCB_MOUNT_STATE;
+
 // make sure Identifier is the top of struct
 typedef struct _DokanDiskControlBlock {
 
   FSD_IDENTIFIER Identifier;
 
   // Guards VolumeLabel, PersistentSymbolicLinkName, MountPoint,
-  // MountPointDetermined, and MountClaimed. Acquire inside a critical region at
-  // <= APC_LEVEL (PASSIVE_LEVEL when calling RtlEqualUnicodeString or logging).
-  // Lock order: DokanGlobal->Resource -> Dcb->Resource ->
-  // DokanGlobal->MountPointListLock -> MOUNT_ENTRY.Resource (and
+  // MountPointDetermined, and MountState claims. Acquire inside a critical
+  // region at <= APC_LEVEL (PASSIVE_LEVEL when calling RtlEqualUnicodeString or
+  // logging). Lock order: DokanGlobal->Resource -> VcbListLock -> Vcb->Resource
+  // -> Fcb->MainResource -> Fcb->PagingIoResource, and (never nested with
+  // Vcb->Resource in either direction) Dcb->Resource ->
+  // DokanGlobal->MountPointListLock -> MOUNT_ENTRY.Resource (with
   // DokanGlobal->MountManagerLock -> Dcb->Resource). Never hold across Mount
-  // Manager IOCTLs, Zw*/Io* symbolic-link calls, RunAsSystem,
-  // InsertDeviceToDelete, or DokanEventRelease.
+  // Manager IOCTLs, Zw*/Io* symbolic-link calls, RunAsSystem, or
+  // DokanEventRelease.
   ERESOURCE Resource;
 
   PDOKAN_GLOBAL Global;
@@ -331,7 +338,8 @@ typedef struct _DokanDiskControlBlock {
 
   // When UseAltStream is 1, use Alternate stream
   USHORT UseAltStream;
-  USHORT UseMountManager;
+  BOOLEAN UseMountManager;
+  BOOLEAN SymbolicLinkDeleted;
   USHORT MountGlobally;
   USHORT FileLockInUserMode;
 
@@ -339,7 +347,24 @@ typedef struct _DokanDiskControlBlock {
   ULONG SerialNumber;
 
   ULONG MountId;
-  ULONG Flags;
+  // Monotonic DOKAN_DCB_CONDITION state accessed via ReadAcquire and
+  // InterlockedCompareExchange.
+  volatile LONG Condition;
+  // Monotonic DOKAN_DCB_MOUNT_STATE coordinating DokanMountVolume and
+  // DokanReleaseUnmountedDcb.
+  volatile LONG MountState;
+  // Atomic once-flag claiming standalone unmounted DCB teardown.
+  volatile LONG UnmountedReleaseStarted;
+  // Signaled once DokanMountVolume's claimed attempt finishes (Mounted or
+  // MountFailed) and after any post-publication Mount Manager / MUP handoff.
+  KEVENT MountAttemptDoneEvent;
+  // Signaled once DokanEventStart finishes its post-mount setup (strictly
+  // before releasing RemoveLock) or in DokanReleaseUnmountedDcb.
+  KEVENT MountCompletedEvent;
+  // Set via WriteRelease8 once DokanTriggerVolumeMountCallout observes a
+  // serialized mount completion (NT_SUCCESS from ZwCreateFile or return from
+  // IoVerifyVolume), confirming IopMountVolume has finished updating the VPB.
+  BOOLEAN MountTriggerSerialized;
 
   CACHE_MANAGER_CALLBACKS CacheManagerCallbacks;
   CACHE_MANAGER_CALLBACKS CacheManagerNoOpCallbacks;
@@ -354,10 +379,6 @@ typedef struct _DokanDiskControlBlock {
   // Atomic once-flag set alongside IncrementVcbLogCacheCount so cleanup drops
   // g_DokanVcbDriverLogCacheCount at most once, including on unmounted failure.
   volatile LONG LogCacheCounted;
-  // Guarded by Dcb->Resource; set while DokanMountVolume owns a mount attempt,
-  // cleared on unwind before publication, and left set after a successful
-  // mount.
-  BOOLEAN MountClaimed;
 
   // If true, we know the requested mount point is occupied by a dokan drive we
   // can't remove, so force the mount manager to auto-assign a different drive
@@ -468,39 +489,72 @@ typedef struct _DokanResourceDebugInfo {
   ULONG ExclusiveLockCount;
 } DokanResourceDebugInfo, *PDokanResourceDebugInfo;
 
+typedef enum _DOKAN_VCB_CONDITION {
+  VcbNotMounted = 0,
+  VcbGood = 1,
+  VcbDismountInProgress = 2,
+  VcbDismounted = 3,
+  VcbDeleted = 4,
+} DOKAN_VCB_CONDITION;
+
 typedef struct _DokanVolumeControlBlock {
 
   FSD_IDENTIFIER Identifier;
 
   FSRTL_ADVANCED_FCB_HEADER VolumeFileHeader;
+  // Distinct header assigned to succeeded pre-HasEventWait opens so filter
+  // drivers observe a valid FSRTL_ADVANCED_FCB_HEADER without IsVolumeOpen
+  // matching them.
+  FSRTL_ADVANCED_FCB_HEADER PreStartFileHeader;
   SECTION_OBJECT_POINTERS SectionObjectPointers;
   FAST_MUTEX AdvancedFCBHeaderMutex;
 
   ERESOURCE Resource;
+  PDOKAN_GLOBAL Global;
   PDEVICE_OBJECT DeviceObject;
+  PVPB Vpb;
   // Reference transferred by IopMountVolume on NT_SUCCESS from
   // DokanMountVolume (IrpSp->Parameters.MountVolume.DeviceObject). Dropped
   // after deleting both the volume and disk device objects.
   PDEVICE_OBJECT TargetDeviceObject;
   PDokanDCB Dcb;
 
+  // Links this VCB into Global->VcbList from VcbGood until VcbDeleted.
+  // Guarded by Global->VcbListLock.
+  LIST_ENTRY VcbLinks;
+
   // Avl Table storing the DokanFCB instances.
   RTL_AVL_TABLE FcbTable;
+  // FCBs detached from FcbTable (ReplacedByRename == TRUE), guarded by
+  // Vcb->Resource. Scanned during dismount cache purge so displaced FCBs
+  // cannot keep standby sections pinning Vpb->ReferenceCount.
+  LIST_ENTRY ReplacedFcbList;
 
   // NotifySync is used by notify directory change
   PNOTIFY_SYNC NotifySync;
   LIST_ENTRY DirNotifyList;
 
+  // Pre-allocated single-shot work item claimed under Global->VcbListLock when
+  // OpenFileCount hits 0 while Vpb->ReferenceCount is still non-zero or VPB
+  // teardown is not yet ready.
+  PIO_WORKITEM DismountWorkItem;
+
   LONG FcbAllocated;
   LONG FcbFreed;
   LONG CcbAllocated;
   LONG CcbFreed;
-  ULONG Flags;
-  // Atomically claimed via InterlockedCompareExchange at entry to
-  // DokanEventRelease to prevent concurrent teardown races while preserving
-  // MountManager IOCTL handling during DokanDeleteMountPoint.
-  volatile LONG ReleaseStarted;
+  // Monotonic DOKAN_VCB_CONDITION state accessed atomically.
+  volatile LONG Condition;
+  // Active counted opens (plus in-flight IRP_MJ_CREATEs) against this VCB.
+  volatile LONG OpenFileCount;
   BOOLEAN HasEventWait;
+  // Immutable snapshot of Dcb->DispatchDriverLogs taken at mount so logging
+  // checks on a VCB never dereference Dcb.
+  BOOLEAN DispatchDriverLogs;
+  // Guarded by IoAcquireVpbSpinLock. Set once VPB_MOUNTED is observed on
+  // Vcb->Vpb so deletion never clears Vpb->DeviceObject before IopMountVolume
+  // finishes post-mount VPB initialization if a trigger failed before waiting.
+  BOOLEAN VpbMountedObserved;
   DokanResourceDebugInfo ResourceDebugInfo;
   DOKAN_LOGGER ResourceLogger;
 
@@ -522,13 +576,6 @@ typedef struct _DokanVolumeControlBlock {
 static __inline BOOLEAN DokanHasEventWait(__in const DokanVCB *Vcb) {
   return ReadAcquire8((CHAR const volatile *)&Vcb->HasEventWait) != FALSE;
 }
-
-// Flags for volume
-#define VCB_MOUNTED 0x00000004
-#define VCB_DISMOUNT_PENDING 0x00000008
-
-// Flags for device
-#define DCB_DELETE_PENDING 0x00000001
 
 // Captures information about how oplocks have been used with an FCB for the
 // whole lifetime of the FCB (and therefore the lifetime of the associated
@@ -649,6 +696,10 @@ typedef struct _DokanFileControlBlock {
   // owned by the VCB and guarded by the VCB lock.
   BOOLEAN GarbageCollectionGracePeriodPassed;
 
+  // Links this FCB into Vcb->ReplacedFcbList while ReplacedByRename is TRUE.
+  // Guarded by Vcb->Resource.
+  LIST_ENTRY ReplacedFcbLinks;
+
   // TRUE iff this FCB is detached from Vcb->FcbTable (either displaced by
   // another FCB renamed onto its name while handles/sections remained open, or
   // left outside the table because AVL node allocation failed during rename).
@@ -656,6 +707,9 @@ typedef struct _DokanFileControlBlock {
   // final close must not remove a detached FCB from Vcb->FcbTable. Guarded by
   // the VCB lock.
   BOOLEAN ReplacedByRename;
+  // Set once DokanPurgeVolumeCachedSections schedules this FCB for dismount
+  // cache/image purge so stacked batches make guaranteed forward progress.
+  BOOLEAN PurgedOnDismount;
 } DokanFCB, *PDokanFCB;
 
 #define DokanResourceLockRO(resource)                                          \
@@ -864,6 +918,12 @@ typedef struct _REQUEST_CONTEXT {
 
   // Whether if we are the top-level IRP.
   BOOLEAN IsTopLevelIrp;
+  // TRUE when this IRP_MJ_CREATE is a post-oplock retry inheriting the
+  // Vcb->OpenFileCount reference from its first dispatch attempt.
+  BOOLEAN IsRetryCreate;
+  // TRUE while this dispatch frame owns a Vcb->OpenFileCount reference that
+  // must be released if IRP_MJ_CREATE completes synchronously with an error.
+  BOOLEAN OwnsVcbOpenRef;
 } REQUEST_CONTEXT, *PREQUEST_CONTEXT;
 
 // IRP list which has pending status
@@ -888,13 +948,6 @@ typedef struct _IRP_ENTRY {
   // RequestContext.Dcb->CancelWorkRundown (released by DokanFreeIrpEntry).
   BOOLEAN CancelRundownAcquired;
 } IRP_ENTRY, *PIRP_ENTRY;
-
-typedef struct _DEVICE_ENTRY {
-  LIST_ENTRY ListEntry;
-  PDEVICE_OBJECT DiskDeviceObject;
-  PDEVICE_OBJECT VolumeDeviceObject;
-  ULONG Counter;
-} DEVICE_ENTRY, *PDEVICE_ENTRY;
 
 typedef struct _DRIVER_EVENT_CONTEXT {
   LIST_ENTRY ListEntry;
@@ -1163,7 +1216,7 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
 // Must be called after DokanInitIrpList(&Dcb->NotifyEvent, ...).
 NTSTATUS DokanInitPullIrpQueue(__inout PDokanDCB Dcb);
 
-// Publishes DCB_DELETE_PENDING under NotifyEvent.ListLock, drains all pended
+// Publishes DcbDeletePending under NotifyEvent.ListLock, drains all pended
 // pull IRPs with STATUS_NO_SUCH_DEVICE, cancels the expiry timer, and flushes
 // queued DPCs. Must be called at PASSIVE_LEVEL outside NotifyEvent.ListLock.
 VOID DokanDrainPullIrpQueue(__inout PDokanDCB Dcb);
@@ -1260,8 +1313,28 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
                       __out PDOKAN_CONTROL DokanControl);
 
 VOID DokanInitVpb(__in PVPB Vpb, __in PDEVICE_OBJECT VolumeDevice);
-VOID DokanDeleteDeviceObject(__in_opt PREQUEST_CONTEXT RequestContext,
-                             __in PDokanDCB Dcb);
+BOOLEAN DokanAdvanceDcbCondition(__inout PDokanDCB Dcb,
+                                 __in DOKAN_DCB_CONDITION Target);
+VOID DokanDisableDeviceInterfacesAndSymlink(__inout PDokanDCB Dcb);
+VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb);
+// Tears down a DCB whose start sequence failed before or during mount. Caller
+// must hold an Ob reference on Dcb->DeviceObject and must not hold RemoveLock,
+// DokanGlobal->Resource, mountEntry->Resource, or Dcb->Resource.
+VOID DokanReleaseUnmountedDcb(__in PDokanDCB Dcb);
+// Checks whether a VcbDismounted volume can be unlinked and deleted (or
+// schedules its single-shot retry work item if Vpb->ReferenceCount is still
+// non-zero or VPB teardown is not yet ready). Caller must hold an Ob reference
+// on Vcb->DeviceObject and hold no locks.
+BOOLEAN DokanCheckForDismount(__in PDokanVCB Vcb);
+// Releases one Vcb->OpenFileCount reference and calls DokanCheckForDismount on
+// the 1 -> 0 transition while keeping Vcb->DeviceObject pinned.
+VOID DokanReleaseVcbOpenRef(__in PDokanVCB Vcb);
+// Reaps all VcbDismounted entries on DokanGlobal->VcbList whose OpenFileCount
+// and Vpb->ReferenceCount are both 0.
+VOID DokanScanForDismountedVcb(__in_opt PDOKAN_GLOBAL DokanGlobal);
+// Zero-allocation mount entry removal matching DiskDeviceName.
+VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
+                                       __in PUNICODE_STRING DiskDeviceName);
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb);
 

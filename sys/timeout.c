@@ -218,7 +218,9 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
         &logger,
         L"Unmounting due to operation timeout before keepalive handle was"
         L" activated.");
-    DokanUnmount(NULL, Dcb);
+    // Defer off-thread so DokanEventRelease can join DokanTimeoutThread before
+    // draining RemoveLock and deleting the DCB.
+    DokanQueueDeferredRelease(Dcb);
   }
 
   DOKAN_LOG("End");

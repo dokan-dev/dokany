@@ -151,7 +151,7 @@ VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
 // volume teardown, still queues the work item with CancelRundownAcquired=FALSE
 // and STATUS_NO_SUCH_DEVICE so CCB/FCB/ShareAccess cleanup always runs while
 // IoQueueWorkItemEx and the pending IRP keep VolumeDeviceObject alive until
-// DeleteDeviceDelayed deletes it.
+// DokanDeleteVcb deletes it.
 static VOID DokanQueueAsyncCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
                                            __in PIRP_ENTRY CancelEntry,
                                            __in NTSTATUS Status) {
@@ -663,8 +663,16 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
     break;
   }
 
-  DOKAN_LOG_END_MJ((&irpEntry->RequestContext),
-                   irpEntry->RequestContext.Irp->IoStatus.Status);
+  PDokanVCB vcb = irpEntry->RequestContext.Vcb;
+  UCHAR majorFunction = irpEntry->RequestContext.IrpSp->MajorFunction;
+  NTSTATUS finalStatus = irpEntry->RequestContext.Irp->IoStatus.Status;
+
+  DOKAN_LOG_END_MJ((&irpEntry->RequestContext), finalStatus);
+
+  if (majorFunction == IRP_MJ_CREATE && vcb != NULL &&
+      !NT_SUCCESS(finalStatus)) {
+    DokanReleaseVcbOpenRef(vcb);
+  }
 }
 
 static BOOLEAN ValidateMatchedReplyPayloadLocked(
@@ -885,7 +893,11 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   ULONG bufferLength = 0;
   PCHAR buffer = NULL;
 
-  if (RequestContext->Vcb == NULL || IsUnmountPendingVcb(RequestContext->Vcb)) {
+  // Keep user-mode replies flowing until DokanDrainPullIrpQueue publishes
+  // DcbDeletePending after DokanDeleteMountPoint completes so pull loops do
+  // not exit before the mount point is removed.
+  if (RequestContext->Vcb == NULL ||
+      ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted");
     return STATUS_NO_SUCH_DEVICE;
   }
@@ -919,7 +931,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   while (!IsListEmpty(&pagingList)) {
     listHead = RemoveHeadList(&pagingList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
       DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
       result = STATUS_NO_SUCH_DEVICE;
@@ -948,7 +960,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   while (!IsListEmpty(&completeList)) {
     listHead = RemoveHeadList(&completeList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
       // These IRPs were already removed from PendingIrp with their cancel
       // routines cleared; ReleasePendingIrp cannot see them, so unwind and
@@ -981,42 +993,43 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
 // DOKAN_EVENT_MOUNT_MANAGER on an occupied mount point. Fails closed when
 // either mount lacks a captured owner SID (for example KernelMode mounts).
 static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
-                                 __in_opt PDokanDCB NewDcb,
-                                 __in_opt PDokanDCB OldDcb) {
-  if (NewDcb == NULL || OldDcb == NULL ||
-      ReadAcquire(&NewDcb->AuthContext.HasOwnerSid) == 0 ||
-      ReadAcquire(&OldDcb->AuthContext.HasOwnerSid) == 0) {
+                                 __in_opt const DOKAN_AUTH_CONTEXT *NewAuth,
+                                 __in_opt const DOKAN_AUTH_CONTEXT *OldAuth) {
+  if (NewAuth == NULL || OldAuth == NULL ||
+      ReadAcquire(&NewAuth->HasOwnerSid) == 0 ||
+      ReadAcquire(&OldAuth->HasOwnerSid) == 0) {
     DokanLogInfo(Logger, L"Missing captured owner SID for drive replacement.");
     return FALSE;
   }
-  if (!RtlEqualSid((PSID)NewDcb->AuthContext.OwnerSid,
-                   (PSID)OldDcb->AuthContext.OwnerSid)) {
+  if (!RtlEqualSid((PSID)NewAuth->OwnerSid, (PSID)OldAuth->OwnerSid)) {
     DokanLogInfo(Logger, L"Captured mount owners do not match.");
     return FALSE;
   }
   return TRUE;
 }
 
-// Unmounts the drive indicated by OldControl in order for the caller to replace
-// it with the one indicated by NewControl. If this cannot be done due to
-// different ownership, or mysteriously fails, returns FALSE; otherwise returns
-// TRUE.
+// Unmounts OldDcb so the caller can replace it with NewControl. Caller must
+// pin OldDcb->DeviceObject and must not hold DokanGlobal->Resource or its
+// critical region. Returns FALSE if ownership differs or the mount entry is
+// still present after unmount.
 BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
                              __in PDOKAN_LOGGER Logger,
                              __in PDOKAN_GLOBAL DokanGlobal,
+                             __in const DOKAN_AUTH_CONTEXT *NewAuth,
                              __in PDokanDCB OldDcb,
                              __in PDOKAN_CONTROL NewControl) {
   DokanLogInfo(Logger,
-      L"Mount point exists and"
-      L" DOKAN_EVENT_REPLACE_DOKAN_DRIVE_IF_EXISTS is set: %s",
-      NewControl->MountPoint);
-  if (!HasSameMountOwner(Logger, NewControl->Dcb, OldDcb)) {
+               L"Mount point exists and"
+               L" DOKAN_EVENT_REPLACE_DOKAN_DRIVE_IF_EXISTS is set: %s",
+               NewControl->MountPoint);
+  if (!HasSameMountOwner(Logger, NewAuth, &OldDcb->AuthContext)) {
     DokanLogInfo(Logger,
                  L"Not replacing existing drive with different owner.");
     return FALSE;
   }
   DokanLogInfo(Logger, L"Unmounting the existing drive.");
   DokanUnmount(RequestContext, OldDcb);
+  KeEnterCriticalRegion();
   PMOUNT_ENTRY entryAfterUnmount =
       FindMountEntry(DokanGlobal, NewControl, /*ExclusiveLock=*/FALSE);
   if (entryAfterUnmount != NULL) {
@@ -1024,8 +1037,10 @@ BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
         Logger,
         L"Warning: old mount entry was not removed by unmount attempt.");
     ExReleaseResourceLite(&entryAfterUnmount->Resource);
+    KeLeaveCriticalRegion();
     return FALSE;
   }
+  KeLeaveCriticalRegion();
   DokanLogInfo(Logger, L"The existing mount entry is now gone.");
   return TRUE;
 }
@@ -1110,9 +1125,9 @@ static VOID SetupDirectoryReparseMountPoint(
     return;
   }
 
-  // Set our existing directory path as reparse point outside
-  // IoVerifyVolume/DokanMountVolume because MountManager also calls
-  // IoVerifyVolume on the device, which would deadlock on the MountManager DB.
+  // Set our existing directory path as reparse point outside the mount trigger
+  // and DokanMountVolume because MountManager also invokes IoVerifyVolume on
+  // the device, which would deadlock on the MountManager DB.
   NTSTATUS status = SendDirectoryFsctl(
       RequestContext->DeviceObject->DriverObject, RequestContext,
       mountPointCopy, FSCTL_SET_REPARSE_POINT, setReparseInput,
@@ -1312,6 +1327,156 @@ static NTSTATUS ResolveBaseVolumeGuid(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
+#define DOKAN_MOUNT_TRIGGER_STACK_SIZE (40 * 1024)
+
+typedef struct _DOKAN_TRIGGER_MOUNT_PARAMS {
+  PDokanDCB Dcb;
+  BOOLEAN IsNetworkFileSystem;
+} DOKAN_TRIGGER_MOUNT_PARAMS, *PDOKAN_TRIGGER_MOUNT_PARAMS;
+
+// Triggers IopMountVolume on a newly created disk device using the standard
+// Windows mount path instead of calling IoVerifyVolume on an unmounted disk
+// (IoVerifyVolume allocates a replacement VPB when VPB_MOUNTED is clear,
+// leaking the initial VPB allocated by IoCreateDevice). For local disk mounts,
+// opening the named FILE_DEVICE_DISK object with FILE_READ_DATA routes through
+// IopParseDevice -> IopCheckVpbMounted -> IopMountVolume on the initial VPB.
+// Network mounts currently use an unnamed dummy FILE_DEVICE_DISK (so they
+// cannot be opened by name here) and remain on IoVerifyVolume until replaced by
+// a direct network redirector.
+static EXPAND_STACK_CALLOUT DokanTriggerVolumeMountCallout;
+static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
+  if (Parameter == NULL) {
+    return;
+  }
+  PDOKAN_TRIGGER_MOUNT_PARAMS params = (PDOKAN_TRIGGER_MOUNT_PARAMS)Parameter;
+  PDokanDCB dcb = params->Dcb;
+  if (ReadAcquire(&dcb->Condition) >= DcbDismounting) {
+    return;
+  }
+
+  if (!params->IsNetworkFileSystem) {
+    if (dcb->DiskDeviceName == NULL || dcb->DiskDeviceName->Length == 0 ||
+        (dcb->DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
+        dcb->DiskDeviceName->Length >
+            RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
+      return;
+    }
+    // Append a trailing backslash so RemainingName is non-empty and
+    // IopCheckVpbMounted does not fall back to a RAW mount if DokanMountVolume
+    // fails.
+    WCHAR
+    rootPathBuf[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR) + 1];
+    USHORT nameBytes = dcb->DiskDeviceName->Length;
+    RtlCopyMemory(rootPathBuf, dcb->DiskDeviceName->Buffer, nameBytes);
+    rootPathBuf[nameBytes / sizeof(WCHAR)] = L'\\';
+    rootPathBuf[nameBytes / sizeof(WCHAR) + 1] = L'\0';
+    UNICODE_STRING rootPath;
+    rootPath.Buffer = rootPathBuf;
+    rootPath.Length = nameBytes + sizeof(WCHAR);
+    rootPath.MaximumLength = sizeof(rootPathBuf);
+
+    // Clear DO_DEVICE_INITIALIZING only here, after dcb initialization,
+    // InsertMountEntry, DokanStartEventNotificationThread, RemoveLock, and
+    // stack expansion have all succeeded.
+    ClearLongFlag(dcb->DeviceObject->Flags, DO_DEVICE_INITIALIZING);
+
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    HANDLE volumeHandle = NULL;
+    PIRP topLevelIrp = IoGetTopLevelIrp();
+
+    __try {
+      if (topLevelIrp != NULL) {
+        IoSetTopLevelIrp(NULL);
+      }
+
+      IO_STATUS_BLOCK ioStatusBlock;
+      OBJECT_ATTRIBUTES objectAttributes;
+      InitializeObjectAttributes(&objectAttributes, &rootPath,
+                                 OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL,
+                                 NULL);
+      status =
+          ZwCreateFile(&volumeHandle, FILE_READ_DATA | SYNCHRONIZE,
+                       &objectAttributes, &ioStatusBlock, NULL, 0,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    } __finally {
+      if (volumeHandle != NULL) {
+        ZwClose(volumeHandle);
+      }
+      if (topLevelIrp != NULL) {
+        IoSetTopLevelIrp(topLevelIrp);
+      }
+    }
+
+    if (NT_SUCCESS(status)) {
+      WriteRelease8((CHAR volatile *)&dcb->MountTriggerSerialized, (CHAR)TRUE);
+    }
+    if (!NT_SUCCESS(status) ||
+        ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) == NULL) {
+      DOKAN_LOG_("ZwCreateFile volume mount trigger did not mount (0x%x %s)",
+                 status, DokanGetNTSTATUSStr(status));
+    }
+    return;
+  }
+
+  ClearLongFlag(dcb->DeviceObject->Flags, DO_DEVICE_INITIALIZING);
+  IoVerifyVolume(dcb->DeviceObject, FALSE);
+  WriteRelease8((CHAR volatile *)&dcb->MountTriggerSerialized, (CHAR)TRUE);
+}
+
+static VOID DokanTriggerVolumeMount(__in PDokanDCB Dcb,
+                                    __in BOOLEAN IsNetworkFileSystem) {
+  DOKAN_TRIGGER_MOUNT_PARAMS params;
+  params.Dcb = Dcb;
+  params.IsNetworkFileSystem = IsNetworkFileSystem;
+
+  // Expand onto a fresh kernel stack segment in the caller's thread/session
+  // context so re-entrant ZwCreateFile -> IopMountVolume -> filter stack stays
+  // safely within stack bounds while preserving per-session \DosDevices\
+  // visibility for DOKAN_EVENT_CURRENT_SESSION mounts. Never fall back to the
+  // unexpanded stack on expansion failure.
+  SIZE_T expandSize =
+      ((SIZE_T)DOKAN_MOUNT_TRIGGER_STACK_SIZE < (SIZE_T)MAXIMUM_EXPANSION_SIZE)
+          ? (SIZE_T)DOKAN_MOUNT_TRIGGER_STACK_SIZE
+          : (SIZE_T)MAXIMUM_EXPANSION_SIZE;
+  NTSTATUS expandStatus = KeExpandKernelStackAndCalloutEx(
+      DokanTriggerVolumeMountCallout, &params, expandSize,
+      /*Wait=*/TRUE, /*Context=*/NULL);
+  if (!NT_SUCCESS(expandStatus)) {
+    DOKAN_LOG_("KeExpandKernelStackAndCalloutEx failed (0x%x %s)", expandStatus,
+               DokanGetNTSTATUSStr(expandStatus));
+  }
+}
+
+// Releases the newly created DCB and temporary buffers on DokanEventStart
+// failures after DokanCreateDiskDevice succeeds. When DokanGlobalLocked is
+// non-NULL, pins Dcb->DeviceObject before dropping DokanGlobalLocked->Resource
+// and its critical region; otherwise the caller must keep Dcb->DeviceObject
+// pinned across the call.
+static VOID CleanupFailedEventStartAfterDcb(
+    __in_opt PDOKAN_GLOBAL DokanGlobalLocked, __in PDokanDCB Dcb,
+    __inout_opt PEVENT_DRIVER_INFO DriverInfoToReset,
+    __inout PARSED_EVENT_START *Parsed, __in PWCHAR BaseGuidString,
+    __in PDOKAN_CONTROL DokanControl) {
+  PDEVICE_OBJECT pinnedDiskDevice = NULL;
+  if (DokanGlobalLocked != NULL) {
+    pinnedDiskDevice = Dcb->DeviceObject;
+    ObReferenceObject(pinnedDiskDevice);
+    ExReleaseResourceLite(&DokanGlobalLocked->Resource);
+    KeLeaveCriticalRegion();
+  }
+  DokanReleaseUnmountedDcb(Dcb);
+  if (pinnedDiskDevice != NULL) {
+    ObDereferenceObject(pinnedDiskDevice);
+  }
+  if (DriverInfoToReset != NULL) {
+    FillEventDriverInfoHeader(DriverInfoToReset, DOKAN_START_FAILED);
+  }
+  FreeParsedEventStart(Parsed);
+  DokanFree(BaseGuidString);
+  DokanFree(DokanControl);
+}
+
 // start event dispatching
 NTSTATUS
 DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
@@ -1494,21 +1659,30 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Network unmount enabled");
   }
 
+  PDOKAN_CONTROL dokanControl = DokanAllocZero(sizeof(DOKAN_CONTROL));
+  if (dokanControl == NULL) {
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
+                         L"Failed to allocate mount control buffer.");
+  }
+
+  DokanScanForDismountedVcb(RequestContext->DokanGlobal);
+
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(&RequestContext->DokanGlobal->Resource, TRUE);
 
-  DOKAN_CONTROL dokanControl;
-  RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
-  RtlStringCchCopyW(dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH,
+  RtlStringCchCopyW(dokanControl->MountPoint, MAXIMUM_FILENAME_LENGTH,
                     parsed.NormalizedMountPoint);
-  dokanControl.SessionId = sessionId;
-  dokanControl.MountOptions = parsed.Header.Flags;
+  dokanControl->SessionId = sessionId;
+  dokanControl->MountOptions = parsed.Header.Flags;
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Checking for MountPoint %ls",
-                     dokanControl.MountPoint);
+                     dokanControl->MountPoint);
   PMOUNT_ENTRY foundPrevEntry = NULL;
   if (parsed.NormalizedMountPoint[0] != L'\0') {
-    foundPrevEntry = FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
+    foundPrevEntry = FindMountEntry(RequestContext->DokanGlobal, dokanControl,
                                     /*ExclusiveLock=*/FALSE);
   }
   if (foundPrevEntry != NULL && !useMountManager) {
@@ -1523,20 +1697,50 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    DokanFree(dokanControl);
     return CompleteEventStartFailed(RequestContext);
   }
 
-  // Snapshot and pin oldDevice now, then release foundPrevEntry->Resource
-  // before GUID/device creation so a concurrent RemoveMountEntry cannot stall
-  // MountPointListLock waiting on foundPrevEntry->Resource.
-  PDEVICE_OBJECT oldDevice = NULL;
-  PDokanDCB oldDcb = NULL;
+  // This has 2 effects that differ from legacy behavior: (1) try to get rid of
+  // the occupied drive, if it's a dokan drive owned by the same user; (2) have
+  // the mount manager avoid using the occupied drive, if it's not one we're
+  // willing to get rid of. By having the mount manager take care of that, we
+  // avoid having to figure out a new suitable mount point ourselves. Because of
+  // various explicit mount manager IOCTLs that dokan historically issues, we
+  // need a stricter flag to avoid clobbering dokan drives than to avoid
+  // clobbering real ones.
+  //
+  // Unmount any conflicting Mount Manager drive outside DokanGlobal->Resource
+  // (and its critical region) before deriving the MountId-based GUID and
+  // creating the new disk device so GUID derivation and MountId increment stay
+  // in a single lock hold and Mount Manager / NTFS IOCTLs never run under the
+  // global lock.
+  BOOLEAN oldDriveAttempted = FALSE;
+  BOOLEAN oldDriveUnmounted = FALSE;
   if (foundPrevEntry != NULL) {
-    oldDevice = foundPrevEntry->MountControl.DiskDeviceObject;
-    oldDcb = foundPrevEntry->MountControl.Dcb;
+    PDEVICE_OBJECT oldDevice = foundPrevEntry->MountControl.DiskDeviceObject;
+    PDokanDCB oldDcb = foundPrevEntry->MountControl.Dcb;
     ObReferenceObject(oldDevice);
     ExReleaseResourceLite(&foundPrevEntry->Resource);
     foundPrevEntry = NULL;
+    ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
+    KeLeaveCriticalRegion();
+
+    oldDriveAttempted = TRUE;
+    oldDriveUnmounted = MaybeUnmountOldDrive(
+        RequestContext, &logger, RequestContext->DokanGlobal, &authContext,
+        oldDcb, dokanControl);
+    ObDereferenceObject(oldDevice);
+
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&RequestContext->DokanGlobal->Resource,
+                                   TRUE);
+    PMOUNT_ENTRY concurrentEntry = FindMountEntry(
+        RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
+    if (concurrentEntry != NULL) {
+      ExReleaseResourceLite(&concurrentEntry->Resource);
+      oldDriveUnmounted = FALSE;
+    }
   }
 
   baseGuid.Data2 =
@@ -1546,14 +1750,12 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   status = RtlStringFromGUID(&baseGuid, &unicodeGuid);
   if (!NT_SUCCESS(status)) {
-    if (oldDevice != NULL) {
-      ObDereferenceObject(oldDevice);
-    }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    DokanFree(dokanControl);
     return DokanLogError(&logger, status, L"Failed to convert GUID to string.");
   }
 
@@ -1575,17 +1777,15 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       RequestContext->DokanGlobal->MountId, parsed.MountPoint, parsed.UNCName,
       volumeSecurityDescriptor, sessionId, baseGuidString,
       RequestContext->DokanGlobal, deviceType, deviceCharacteristics,
-      mountGlobally, useMountManager, &dokanControl);
+      mountGlobally, useMountManager, dokanControl);
 
   if (!NT_SUCCESS(status)) {
-    if (oldDevice != NULL) {
-      ObDereferenceObject(oldDevice);
-    }
     ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
     KeLeaveCriticalRegion();
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    DokanFree(dokanControl);
     return DokanLogError(&logger, status, L"Disk device creation failed.");
   }
 
@@ -1593,9 +1793,9 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       (PEVENT_DRIVER_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
   FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
 
-  dcb = dokanControl.Dcb;
+  dcb = dokanControl->Dcb;
   DokanCommitDcbAuthContext(dcb, &authContext);
-  dokanControl.MountOptions = parsed.Header.Flags;
+  dokanControl->MountOptions = parsed.Header.Flags;
   dcb->MountOptions = parsed.Header.Flags;
   dcb->DispatchDriverLogs =
       (parsed.Header.Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
@@ -1613,24 +1813,13 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     InterlockedExchange(&dcb->LogCacheCounted, 1);
   }
 
-  // This has 2 effects that differ from legacy behavior: (1) try to get rid of
-  // the occupied drive, if it's a dokan drive owned by the same user; (2) have
-  // the mount manager avoid using the occupied drive, if it's not one we're
-  // willing to get rid of. By having the mount manager take care of that, we
-  // avoid having to figure out a new suitable mount point ourselves. Because of
-  // various explicit mount manager IOCTLs that dokan historically issues, we
-  // need a stricter flag to avoid clobbering dokan drives than to avoid
-  // clobbering real ones.
-  if (oldDevice != NULL) {
-    if (MaybeUnmountOldDrive(RequestContext, &logger,
-                             RequestContext->DokanGlobal, oldDcb,
-                             &dokanControl)) {
+  if (oldDriveAttempted) {
+    if (oldDriveUnmounted) {
       driverInfo->Flags |= DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED;
     } else {
       driverInfo->Flags |= DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED;
       dcb->ForceDriveLetterAutoAssignment = TRUE;
     }
-    ObDereferenceObject(oldDevice);
   } else if (parsed.Header.Flags & DOKAN_EVENT_DRIVE_LETTER_IN_USE) {
     // The drive letter is perceived as being in use in user mode, and this
     // driver doesn't own it. In this case we explicitly ask not to use it.
@@ -1649,13 +1838,10 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (dcb->ForceDriveLetterAutoAssignment) {
     driverInfo->Flags |= DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED;
   }
-  if (!InsertMountEntry(RequestContext->DokanGlobal, &dokanControl)) {
-    ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
-    KeLeaveCriticalRegion();
-    FreeParsedEventStart(&parsed);
-    DokanFree(baseGuidString);
-    DokanDrainPullIrpQueue(dcb);
-    DokanDeleteDeviceObject(RequestContext, dcb);
+  if (!InsertMountEntry(RequestContext->DokanGlobal, dokanControl)) {
+    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb,
+                                    driverInfo, &parsed, baseGuidString,
+                                    dokanControl);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate new mount entry.");
   }
@@ -1679,8 +1865,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
                     sizeof(driverInfo->DeviceName) / sizeof(WCHAR),
                     &(dcb->SymbolicLinkName->Buffer[deviceNamePos]));
 
-  // Set the irp timeout in milliseconds
-  // If the IrpTimeout is 0, we assume that the value was not changed
+  // Set the irp timeout in milliseconds.
+  // If the IrpTimeout is 0, we assume that the value was not changed.
   dcb->IrpTimeout = DOKAN_IRP_PENDING_TIMEOUT;
   if (parsed.Header.IrpTimeout > 0) {
     if (parsed.Header.IrpTimeout > DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX) {
@@ -1696,9 +1882,10 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       parsed.Header.FcbGarbageCollectionIntervalMs;
   // Sanitize the garbage collection parameter.
   if (dcb->FcbGarbageCollectionIntervalMs > 0) {
-    if (dcb->FcbGarbageCollectionIntervalMs
-        < MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
-      DokanLogInfo(&logger, L"Not using FCB garbage collection because the"
+    if (dcb->FcbGarbageCollectionIntervalMs <
+        MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
+      DokanLogInfo(&logger,
+                   L"Not using FCB garbage collection because the"
                    L" specified interval of %lu is too low to be useful.",
                    dcb->FcbGarbageCollectionIntervalMs);
       dcb->FcbGarbageCollectionIntervalMs = 0;
@@ -1714,12 +1901,18 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     dcb->UseAltStream = 1;
   }
 
-  DokanStartEventNotificationThread(dcb);
+  status = DokanStartEventNotificationThread(dcb);
+  if (!NT_SUCCESS(status)) {
+    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb,
+                                    driverInfo, &parsed, baseGuidString,
+                                    dokanControl);
+    return DokanLogError(&logger, status,
+                         L"Failed to start event notification thread.");
+  }
 
-  // Pin diskDeviceObject (preventing pool deallocation) and acquire
-  // dcb->RemoveLock (blocking any concurrent DokanEventRelease before
-  // DokanDeleteDeviceObject -> DeleteDeviceDelayed -> FreeDcbNames) across the
-  // post-unlock Mount Manager and directory reparse handoff.
+  // Pin diskDeviceObject across the remainder of DokanEventStart (including any
+  // fallback DokanReleaseUnmountedDcb) and hold dcb->RemoveLock across the
+  // post-unlock mount trigger and Mount Manager / directory reparse handoff.
   PDEVICE_OBJECT diskDeviceObject = dcb->DeviceObject;
   ObReferenceObject(diskDeviceObject);
   NTSTATUS removeLockStatus =
@@ -1729,12 +1922,12 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   ExReleaseResourceLite(&RequestContext->DokanGlobal->Resource);
   KeLeaveCriticalRegion();
 
-  IoVerifyVolume(diskDeviceObject, FALSE);
-
   BOOLEAN unmountPending = !NT_SUCCESS(removeLockStatus);
   if (NT_SUCCESS(removeLockStatus)) {
+    DokanTriggerVolumeMount(dcb, DokanIsNetworkFileSystem(deviceType));
     unmountPending = IsUnmountPending(diskDeviceObject);
-    if (useMountManager && !unmountPending) {
+    if (useMountManager && !unmountPending &&
+        ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL) {
       // Run forced drive-letter creation and directory reparse setup before
       // acquiring mountEntry->Resource so re-entrant
       // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
@@ -1747,43 +1940,49 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       }
     }
     unmountPending = unmountPending || IsUnmountPending(diskDeviceObject);
-    // Release RemoveLock before FindMountEntry and before any error-path
-    // DokanEventRelease (which calls IoReleaseRemoveLockAndWait).
+    // Signal MountCompletedEvent strictly before releasing RemoveLock so any
+    // waiting DokanEventRelease wakes only once post-mount setup completes.
+    KeSetEvent(&dcb->MountCompletedEvent, 0, FALSE);
     IoReleaseRemoveLock(&dcb->RemoveLock, RequestContext);
+  } else {
+    KeSetEvent(&dcb->MountCompletedEvent, 0, FALSE);
   }
-  ObDereferenceObject(diskDeviceObject);
 
   if (unmountPending) {
-    FreeParsedEventStart(&parsed);
-    DokanFree(baseGuidString);
+    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb,
+                                    /*DriverInfoToReset=*/NULL, &parsed,
+                                    baseGuidString, dokanControl);
+    ObDereferenceObject(diskDeviceObject);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"The device is unmounting before DokanEventStart "
                          L"completed.");
   }
 
-  // Look up by immutable stack-local DeviceName (clearing MountPoint in-place
-  // to reuse dokanControl without a second stack copy): Mount Manager may have
-  // auto-assigned a different drive letter during IoVerifyVolume, and avoiding
-  // FindMountEntryByName avoids touching dcb after RemoveLock release.
-  dokanControl.MountPoint[0] = L'\0';
+  // Look up by immutable heap-allocated DeviceName (clearing MountPoint
+  // in-place to reuse dokanControl without a second copy): Mount Manager may
+  // have auto-assigned a different drive letter during the mount trigger, and
+  // avoiding FindMountEntryByName avoids touching dcb after RemoveLock release.
+  dokanControl->MountPoint[0] = L'\0';
   PMOUNT_ENTRY mountEntry = FindMountEntry(
-      RequestContext->DokanGlobal, &dokanControl, /*ExclusiveLock=*/FALSE);
+      RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
   if (!mountEntry) {
-    // The device was removed right after being mounted and before we finish.
-    FreeParsedEventStart(&parsed);
-    DokanFree(baseGuidString);
-    return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
-                         L"Unable to find mount entry after insert and "
-                         L"IoVerifyVolume. The device must have been removed.");
+    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb,
+                                    /*DriverInfoToReset=*/NULL, &parsed,
+                                    baseGuidString, dokanControl);
+    ObDereferenceObject(diskDeviceObject);
+    return DokanLogError(
+        &logger, STATUS_INSUFFICIENT_RESOURCES,
+        L"Unable to find mount entry after insert and volume mount trigger. "
+        L"The device must have been removed.");
   }
 
   if (useMountManager && isMountPointDriveLetter) {
-    // The mount entry now has the actual mount point, because IoVerifyVolume
-    // re-entrantly invokes DokanMountVolume, which calls DokanCreateMountPoint,
-    // which re-entrantly issues IOCTL_MOUNTDEV_LINK_CREATED, and that updates
-    // the mount entry. We now copy the actual drive letter to the returned
-    // info. We expect it to be in the form \DosDevices\G:. If it's a directory
-    // mount point, this value is unused by the library.
+    // The mount entry now has the actual mount point, because the mount trigger
+    // re-entrantly invokes DokanMountVolume, which publishes the volume to
+    // Mount Manager (re-entrantly issuing IOCTL_MOUNTDEV_LINK_CREATED and
+    // updating the mount entry). We now copy the actual drive letter to the
+    // returned info. We expect it to be in the form \DosDevices\G:. If it's a
+    // directory mount point, this value is unused by the library.
     if (RtlCompareMemory(mountEntry->MountControl.MountPoint, L"\\DosDevices\\",
                          24) == 24) {
       driverInfo->ActualDriveLetter = mountEntry->MountControl.MountPoint[12];
@@ -1809,8 +2008,12 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   FreeParsedEventStart(&parsed);
   DokanFree(baseGuidString);
+  DokanFree(dokanControl);
 
-  if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
+  if (volumeDeviceObject == NULL) {
+    FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
+    DokanReleaseUnmountedDcb(dcb);
+  } else if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
     DokanEventRelease(RequestContext, volumeDeviceObject);
     driverInfo->DeviceNumber = 0;
     driverInfo->MountId = 0;
@@ -1819,6 +2022,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (volumeDeviceObject != NULL) {
     ObDereferenceObject(volumeDeviceObject);
   }
+  ObDereferenceObject(diskDeviceObject);
 
   DokanLogInfo(&logger, L"Finished event start with status %d and flags: %I32x",
                driverInfo->Status, driverInfo->Flags);

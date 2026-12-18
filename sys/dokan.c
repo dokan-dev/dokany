@@ -200,8 +200,6 @@ VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
   PDEVICE_OBJECT fsCdDeviceObject = dokanGlobal->FsCdDeviceObject;
   PDEVICE_OBJECT deviceObject = dokanGlobal->DeviceObject;
 
-  DokanStopSystemThread(&dokanGlobal->KillDeleteDeviceEvent,
-                        &dokanGlobal->DeviceDeleteThread);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   DokanDrainSessionMountPoints(dokanGlobal);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -214,6 +212,7 @@ VOID CleanupGlobalDiskDevice(PDOKAN_GLOBAL dokanGlobal) {
 
   // Delete ERESOURCEs embedded in deviceObject->DeviceExtension before
   // IoDeleteDevice can free dokanGlobal.
+  ExDeleteResourceLite(&dokanGlobal->VcbListLock);
   ExDeleteResourceLite(&dokanGlobal->Resource);
   ExDeleteResourceLite(&dokanGlobal->MountPointListLock);
   ExDeleteResourceLite(&dokanGlobal->MountManagerLock);
@@ -461,8 +460,10 @@ Return Value:
        deviceObject != NULL; deviceObject = deviceObject->NextDevice) {
     if (deviceObject->DeviceExtension != NULL &&
         GetIdentifierType(deviceObject->DeviceExtension) == DGL) {
+      PDOKAN_GLOBAL dokanGlobal = deviceObject->DeviceExtension;
+      DokanScanForDismountedVcb(dokanGlobal);
       DOKAN_LOG("Delete Global DeviceObject");
-      CleanupGlobalDiskDevice(deviceObject->DeviceExtension);
+      CleanupGlobalDiskDevice(dokanGlobal);
       break;
     }
   }

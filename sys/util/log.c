@@ -499,22 +499,7 @@ PCHAR DokanGetIoctlStr(ULONG ControlCode) {
 // Silent unmount check safe to call inside PushDokanLogEntry without
 // re-entering DOKAN_LOG / PushDokanLogEntry via IsUnmountPendingVcb.
 static BOOLEAN IsVcbUnmountingQuiet(_In_ PDokanVCB Vcb) {
-  if (IsFlagOn(Vcb->Flags, VCB_DISMOUNT_PENDING)) {
-    return TRUE;
-  }
-  PDokanDCB dcb = Vcb->Dcb;
-  if (dcb == NULL || IsFlagOn(dcb->Flags, DCB_DELETE_PENDING)) {
-    return TRUE;
-  }
-  PDEVICE_OBJECT deviceObject = dcb->DeviceObject;
-  if (deviceObject == NULL ||
-      (deviceObject->DeviceObjectExtension != NULL &&
-       (deviceObject->DeviceObjectExtension->ExtensionFlags &
-        (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING | DOE_REMOVE_PENDING |
-         DOE_REMOVE_PROCESSED)) != 0)) {
-    return TRUE;
-  }
-  return FALSE;
+  return (BOOLEAN)(ReadAcquire(&Vcb->Condition) >= VcbDismountInProgress);
 }
 
 VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
@@ -523,20 +508,21 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
 
   PAGED_CODE();
 
-  // Is that a global log or a Vcb log that has driver log disptached
-  // enabled ?
-  if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
-      (!requestContext->Vcb->Dcb->DispatchDriverLogs ||
-       IsVcbUnmountingQuiet(requestContext->Vcb))) {
+  // Is that a global log or a Vcb log that has driver log dispatch enabled?
+  // Check Vcb->Condition and the cached DispatchDriverLogs flag without
+  // dereferencing Vcb->Dcb.
+  if (requestContext && requestContext->Vcb &&
+      (IsVcbUnmountingQuiet(requestContext->Vcb) ||
+       !requestContext->Vcb->DispatchDriverLogs)) {
     return;
   }
 
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
     if (!IsLogCacheEnabled(requestContext) ||
-        (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
-         (!requestContext->Vcb->Dcb->DispatchDriverLogs ||
-          IsVcbUnmountingQuiet(requestContext->Vcb)))) {
+        (requestContext && requestContext->Vcb &&
+         (IsVcbUnmountingQuiet(requestContext->Vcb) ||
+          !requestContext->Vcb->DispatchDriverLogs))) {
       __leave;
     }
     if (g_DokanLogEntryList.NumberOfCachedEntries >=
@@ -576,9 +562,9 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
     ++g_DokanLogEntryList.NumberOfCachedEntries;
     InsertTailList(&g_DokanLogEntryList.Log, &logEntry->ListEntry);
 
-    if (requestContext && requestContext->Vcb && requestContext->Vcb->Dcb &&
-        DokanHasEventWait(requestContext->Vcb) &&
-        !IsVcbUnmountingQuiet(requestContext->Vcb)) {
+    if (requestContext && requestContext->Vcb &&
+        !IsVcbUnmountingQuiet(requestContext->Vcb) &&
+        requestContext->Vcb->Dcb && DokanHasEventWait(requestContext->Vcb)) {
       PopDokanLogEntry(requestContext, requestContext->Vcb);
     }
   } __finally {
@@ -667,12 +653,8 @@ VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
 
   PAGED_CODE();
 
-  if (!vcb->Dcb->DispatchDriverLogs) {
+  if (!vcb->DispatchDriverLogs) {
     return;
-  }
-
-  if (InterlockedExchange(&vcb->Dcb->LogCacheCounted, 0) != 0) {
-    DecrementVcbLogCacheCount();
   }
 
   __try {

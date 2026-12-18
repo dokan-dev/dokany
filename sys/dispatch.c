@@ -54,6 +54,9 @@ NTSTATUS DokanBuildRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
 VOID DokanCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
                           __in NTSTATUS Status) {
   BOOLEAN isTopLevelIrp = FALSE;
+  PDokanVCB vcb = RequestContext->Vcb;
+  BOOLEAN completedCreate = FALSE;
+  NTSTATUS finalStatus = Status;
   EVENT_INFORMATION eventInfo;
 
   __try {
@@ -68,17 +71,25 @@ VOID DokanCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
       RtlZeroMemory(&eventInfo, sizeof(EVENT_INFORMATION));
       eventInfo.Status = Status;
       DokanCompleteCreate(RequestContext, &eventInfo);
+      finalStatus = RequestContext->Irp->IoStatus.Status;
 
-      DOKAN_LOG_END_MJ(RequestContext, RequestContext->Irp->IoStatus.Status);
+      DOKAN_LOG_END_MJ(RequestContext, finalStatus);
+      completedCreate = TRUE;
 
     } __except (
         DokanExceptionFilter(RequestContext->Irp, GetExceptionInformation())) {
-      DokanExceptionHandler(RequestContext->DeviceObject, RequestContext->Irp,
-                            GetExceptionCode());
+      finalStatus =
+          DokanExceptionHandler(RequestContext->DeviceObject,
+                                RequestContext->Irp, GetExceptionCode());
+      completedCreate = TRUE;
     }
   } __finally {
     if (isTopLevelIrp) {
       IoSetTopLevelIrp(NULL);
+    }
+
+    if (vcb != NULL && (!completedCreate || !NT_SUCCESS(finalStatus))) {
+      DokanReleaseVcbOpenRef(vcb);
     }
 
     FsRtlExitFileSystem();
@@ -131,18 +142,86 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
     return buildRequestStatus;
   }
 
+  UCHAR majorFunction = requestContext.IrpSp->MajorFunction;
+  PFILE_OBJECT fileObject = requestContext.IrpSp->FileObject;
+  PDokanVCB vcb = requestContext.Vcb;
+  // Sample FsContext before DokanDispatchClose runs so filter-synthesized
+  // FO_STREAM_FILE objects (FsContext == NULL, never seen in IRP_MJ_CREATE)
+  // do not decrement Vcb->OpenFileCount.
+  BOOLEAN isCountedClose =
+      (BOOLEAN)(majorFunction == IRP_MJ_CLOSE && vcb != NULL &&
+                fileObject != NULL &&
+                !(FlagOn(fileObject->Flags, FO_STREAM_FILE) &&
+                  fileObject->FsContext == NULL));
+  BOOLEAN isUncountedStreamFile =
+      (BOOLEAN)(vcb != NULL && fileObject != NULL &&
+                FlagOn(fileObject->Flags, FO_STREAM_FILE) &&
+                fileObject->FsContext == NULL &&
+                fileObject->FsContext2 == NULL);
+  if (vcb != NULL &&
+      ((majorFunction == IRP_MJ_CLOSE &&
+        (fileObject == NULL || isUncountedStreamFile)) ||
+       (majorFunction == IRP_MJ_CLEANUP && isUncountedStreamFile))) {
+    if (majorFunction == IRP_MJ_CLEANUP) {
+      InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
+    }
+    DokanCompleteIrpRequest(Irp, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+  }
+
+  BOOLEAN isRetryCreate = FALSE;
+  if (majorFunction == IRP_MJ_CREATE && vcb != NULL && fileObject != NULL &&
+      fileObject->FsContext2 != NULL &&
+      GetIdentifierType(fileObject->FsContext2) == CCB &&
+      DokanCCBFlagsIsSet((PDokanCCB)fileObject->FsContext2,
+                         DOKAN_RETRY_CREATE)) {
+    isRetryCreate = TRUE;
+    requestContext.IsRetryCreate = TRUE;
+    requestContext.OwnsVcbOpenRef = TRUE;
+  }
+
+  // Acquire the VCB open reference before logging or inspecting Vcb->Dcb so a
+  // direct volDeviceObject open (such as on a named network volume where
+  // vpb->ReferenceCount is 0) cannot race DokanDeleteVcb deleting the DCB.
+  if (majorFunction == IRP_MJ_CREATE && vcb != NULL && !isRetryCreate) {
+    InterlockedIncrement(&vcb->OpenFileCount);
+    requestContext.OwnsVcbOpenRef = TRUE;
+    if (ReadAcquire(&vcb->Condition) != VcbGood) {
+      // Release before completing the IRP so the in-flight IRP keeps the
+      // volume device object pinned until DokanReleaseVcbOpenRef finishes.
+      DokanReleaseVcbOpenRef(vcb);
+      DokanCompleteIrpRequest(Irp, STATUS_NO_SUCH_DEVICE);
+      return STATUS_NO_SUCH_DEVICE;
+    }
+  }
+
   DOKAN_LOG_BEGIN_MJ((&requestContext));
 
   __try {
-    if (requestContext.IrpSp->MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL &&
-        requestContext.IrpSp->MajorFunction != IRP_MJ_SHUTDOWN &&
-        requestContext.IrpSp->MajorFunction != IRP_MJ_CLEANUP &&
-        requestContext.IrpSp->MajorFunction != IRP_MJ_CLOSE) {
-      if (IsUnmountPending(DeviceObject)) {
+    if (majorFunction != IRP_MJ_FILE_SYSTEM_CONTROL &&
+        majorFunction != IRP_MJ_SHUTDOWN && majorFunction != IRP_MJ_CLEANUP &&
+        majorFunction != IRP_MJ_CLOSE) {
+      // Allow IRP_MJ_CREATE and IRP_MJ_DEVICE_CONTROL against the disk device
+      // while DcbDismounting so Mount Manager can finish link deletion;
+      // DiskDeviceControl restricts DcbDismounting to its 3-IOCTL allowlist.
+      BOOLEAN checkDeleteOnly =
+          (BOOLEAN)(requestContext.Dcb != NULL && vcb == NULL &&
+                    (majorFunction == IRP_MJ_CREATE ||
+                     majorFunction == IRP_MJ_DEVICE_CONTROL));
+      if (checkDeleteOnly ? IsDeletePending(DeviceObject)
+                          : IsUnmountPending(DeviceObject)) {
         DOKAN_LOG_FINE_IRP(
             (&requestContext),
             "Volume is not mounted so return STATUS_NO_SUCH_DEVICE");
-        status = STATUS_NO_SUCH_DEVICE;
+        if (isRetryCreate) {
+          EVENT_INFORMATION eventInfo;
+          RtlZeroMemory(&eventInfo, sizeof(eventInfo));
+          eventInfo.Status = STATUS_NO_SUCH_DEVICE;
+          DokanCompleteCreate(&requestContext, &eventInfo);
+          status = requestContext.Irp->IoStatus.Status;
+        } else {
+          status = STATUS_NO_SUCH_DEVICE;
+        }
         __leave;
       }
     }
@@ -221,7 +300,22 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
         break;
     }
   } __finally {
+    BOOLEAN releaseOpenRef = FALSE;
+    if (vcb != NULL && status != STATUS_PENDING &&
+        !requestContext.DoNotComplete) {
+      if (isCountedClose) {
+        releaseOpenRef = TRUE;
+      } else if (requestContext.OwnsVcbOpenRef &&
+                 majorFunction == IRP_MJ_CREATE && !NT_SUCCESS(status)) {
+        releaseOpenRef = TRUE;
+      }
+    }
+
     DOKAN_LOG_END_MJ((&requestContext), status);
+
+    if (releaseOpenRef) {
+      DokanReleaseVcbOpenRef(vcb);
+    }
   }
   return status;
 }

@@ -436,6 +436,10 @@ void AssertGatedUnmountOutcome(const char *label, FsOp op,
   //   ERROR_FILE_NOT_FOUND on Server 2016/2019, ERROR_NO_SUCH_DEVICE on newer
   //   builds), or ERROR_PATH_NOT_FOUND for path-based opens once the mount
   //   symlink is removed.
+  // - rejected after VPB_MOUNTED is cleared and VPB_REMOVE_PENDING is set:
+  //   IopCheckVpbMounted / IopMountVolume may return
+  //   STATUS_DEVICE_DOES_NOT_EXIST (ERROR_DEV_NOT_EXIST) for non-relative path
+  //   opens.
   // - between DokanDispatchRequest's IsUnmountPending check and DokanCheckCCB
   //   (sys/dokan.c): STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) for
   //   Read (sys/read.c) and STATUS_INVALID_PARAMETER (ERROR_INVALID_PARAMETER)
@@ -451,7 +455,8 @@ void AssertGatedUnmountOutcome(const char *label, FsOp op,
       err == static_cast<DWORD>(ERROR_OPERATION_ABORTED) ||
       err == no_such_device_err ||
       err == static_cast<DWORD>(ERROR_NO_SUCH_DEVICE) ||
-      (is_path_op && err == static_cast<DWORD>(ERROR_PATH_NOT_FOUND)) ||
+      (is_path_op && (err == static_cast<DWORD>(ERROR_PATH_NOT_FOUND) ||
+                      err == static_cast<DWORD>(ERROR_DEV_NOT_EXIST))) ||
       (op == FsOp::kRead &&
        err == static_cast<DWORD>(ERROR_INVALID_FUNCTION)) ||
       ((op == FsOp::kWrite || op == FsOp::kFindFiles) &&
@@ -1675,7 +1680,7 @@ TEST(TeardownAndMountSuite, VolumeIsMountedReportsSuccessOnActiveMount) {
 
 // Known dokan3.sys volume-lock / dismount gap tracked as GAP-09 (#1412) in
 // baselines/dokan_driver.json: FSCTL_LOCK_VOLUME and FSCTL_UNLOCK_VOLUME return
-// STATUS_SUCCESS unconditionally without tracking exclusive ownership, and
+// STATUS_SUCCESS on a mounted volume without tracking exclusive ownership, and
 // FSCTL_DISMOUNT_VOLUME is unhandled.
 TEST(TeardownAndMountSuite, VolumeLockRejectsBusyAndConcurrentOpens) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -2882,6 +2887,266 @@ TEST(TeardownAndMountSuite,
       !QueryDosDeviceFirstTarget(dos_name, nullptr, nullptr)) {
     slot_guard.Disarm();
   }
+}
+
+bool WaitUntilDeviceObjectAbsent(const std::wstring &device_nt_path,
+                                 HANDLE global_handle, DWORD max_wait_ms,
+                                 NTSTATUS *last_status_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + max_wait_ms;
+  NTSTATUS last_status = STATUS_SUCCESS;
+  std::vector<uint8_t> scratch(4096u);
+  for (;;) {
+    // Issue FSCTL_EVENT_MOUNTPOINT_LIST to drive DokanScanForDismountedVcb in
+    // case the single-shot dismount retry work item ran while a transient VPB
+    // reference was still held.
+    (void)SendFsctlBounded(global_handle, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr,
+                           0, scratch.data(),
+                           static_cast<ULONG>(scratch.size()), 1000u);
+    const auto opened =
+        OpenNtObject(device_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    last_status = opened.ok() ? STATUS_SUCCESS : opened.status;
+    if (!opened.ok() && (last_status == STATUS_OBJECT_NAME_NOT_FOUND ||
+                         last_status == STATUS_OBJECT_PATH_NOT_FOUND)) {
+      if (last_status_out != nullptr) {
+        *last_status_out = last_status;
+      }
+      return true;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      break;
+    }
+    WaitBoundedMs(static_cast<DWORD>(std::min<ULONGLONG>(50u, deadline - now)));
+  }
+  if (last_status_out != nullptr) {
+    *last_status_out = last_status;
+  }
+  return false;
+}
+
+TEST(TeardownAndMountSuite, VolumeIsMountedReportsDismountedAfterUnmount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DismountedVol");
+  fs->SeedFile(L"\\probe.txt", {'p'});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+
+  fstest::core::UniqueHandle file_h(::CreateFileW(
+      mount.Path(L"probe.txt").c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(file_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle vol_h = OpenVolumeReadWrite(mount);
+  ASSERT_TRUE(vol_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  ASSERT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+
+  for (const HANDLE h : {file_h.get(), vol_h.get()}) {
+    const FsctlOutcome after = SendFsctlBounded(
+        h, FSCTL_IS_VOLUME_MOUNTED, nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(after.timed_out);
+    EXPECT_EQ(after.status, STATUS_VOLUME_DISMOUNTED)
+        << fstest::core::FormatNtStatus(after.status);
+    EXPECT_EQ(after.information, 0u);
+  }
+  const FsctlOutcome lock_after = SendFsctlBounded(
+      vol_h.get(), FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(lock_after.timed_out);
+  EXPECT_EQ(lock_after.status, STATUS_NO_SUCH_DEVICE)
+      << fstest::core::FormatNtStatus(lock_after.status);
+  const FsctlOutcome unlock_after = SendFsctlBounded(
+      vol_h.get(), FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(unlock_after.timed_out);
+  EXPECT_EQ(unlock_after.status, STATUS_NO_SUCH_DEVICE)
+      << fstest::core::FormatNtStatus(unlock_after.status);
+
+  // While open volume/file handles remain, the device object is not deleted
+  // yet (cannot report OBJECT_NAME_NOT_FOUND).
+  const auto while_open =
+      OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(while_open.ok());
+  EXPECT_NE(while_open.status, STATUS_OBJECT_NAME_NOT_FOUND);
+
+  file_h.reset();
+  vol_h.reset();
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(device_nt, global.value->get(), 5000u,
+                                          &last_status))
+      << "Device still present after closing handles; last status="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+TEST(TeardownAndMountSuite, UnmountDeletesVolumeDevicePromptly) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PromptDelete");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+  const size_t last_slash = device_name.rfind(L'\\');
+  const std::wstring volume_leaf = (last_slash == std::wstring::npos)
+                                       ? device_name
+                                       : device_name.substr(last_slash + 1u);
+  const std::wstring link_nt = L"\\GLOBAL??\\" + volume_leaf;
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  const auto link_after =
+      OpenNtObject(link_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(link_after.ok());
+  EXPECT_EQ(link_after.status, STATUS_OBJECT_NAME_NOT_FOUND)
+      << fstest::core::FormatNtStatus(link_after.status);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(device_nt, global.value->get(), 5000u,
+                                          &last_status))
+      << "Device still present after unmount; last status="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+TEST(TeardownAndMountSuite,
+     ReplacedByRenameMappedFileDoesNotPinVolumeAfterUnmount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"ReplacedMapped");
+  std::vector<uint8_t> page_a(4096u, 0x41u);
+  std::vector<uint8_t> page_b(4096u, 0x42u);
+  fs->SeedFile(L"\\a.bin", page_a);
+  fs->SeedFile(L"\\b.bin", page_b);
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+
+  const std::wstring path_a = mount.Path(L"a.bin");
+  const std::wstring path_b = mount.Path(L"b.bin");
+  const std::wstring nt_b = fstest::core::VerbatimToNtPath(path_b);
+  const ULONG kPosixReplace = fstest::nt::kFileRenameReplaceIfExists |
+                              fstest::nt::kFileRenamePosixSemantics;
+
+  fstest::core::UniqueHandle hb(::CreateFileW(
+      path_b.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(hb.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle mapping(
+      ::CreateFileMappingW(hb.get(), nullptr, PAGE_READWRITE, 0, 0, nullptr));
+  ASSERT_TRUE(mapping.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const void *view = ::MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 4096u);
+  ASSERT_NE(view, nullptr) << fstest::core::FormatWin32Error(::GetLastError());
+  const volatile uint8_t touched = *static_cast<const volatile uint8_t *>(view);
+  EXPECT_EQ(touched, 0x42u);
+
+  // Displace b.bin's FCB into Vcb->ReplacedFcbList while mapped.
+  fstest::core::UniqueHandle ha(
+      ::CreateFileW(path_a.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  const bool ha_valid = ha.valid();
+  const DWORD ha_err = ha_valid ? ERROR_SUCCESS : ::GetLastError();
+  NTSTATUS rename_status = STATUS_UNSUCCESSFUL;
+  if (ha_valid) {
+    rename_status =
+        fstest::core::SetRenameInfoEx(ha.get(), nt_b, nullptr, kPosixReplace)
+            .status;
+    ha.reset();
+  }
+
+  // Drop the active view/handle so only the displaced standby section remains
+  // (always unmap before asserting so teardown cannot leak the mapping).
+  EXPECT_NE(::UnmapViewOfFile(view), FALSE);
+  mapping.reset();
+  hb.reset();
+  ASSERT_TRUE(ha_valid) << fstest::core::FormatWin32Error(ha_err);
+  ASSERT_EQ(rename_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rename_status);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(device_nt, global.value->get(), 5000u,
+                                          &last_status))
+      << "Replaced-by-rename mapped file pinned device after unmount; status="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+TEST(TeardownAndMountSuite, RelativeRenameWithDeviceRootDoesNotPinVolume) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DevRootRename");
+  fs->SeedDirectory(L"\\dir");
+  fs->SeedDirectory(L"\\dir2");
+  fs->SeedFile(L"\\dir\\file.txt", std::vector<uint8_t>{0x61u, 0x62u});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+
+  const std::wstring src_path = mount.Path(L"dir\\file.txt");
+  fstest::core::UniqueHandle file_h(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(file_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Open the disk device directly (FO_DIRECT_DEVICE_OPEN, Vpb == NULL) and use
+  // it as FileRenameInformation.RootDirectory so IopParseDevice performs a
+  // relative SL_OPEN_TARGET_DIRECTORY open with a fresh VPB reference.
+  auto root_dev =
+      OpenNtObject(device_nt, SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                   FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT);
+  ASSERT_TRUE(root_dev.ok()) << fstest::core::FormatNtStatus(root_dev.status);
+
+  const auto ren = fstest::core::SetRenameInfo(
+      file_h.get(), L"\\dir2\\file2.txt", root_dev.value->get(),
+      /*replace_if_exists=*/false);
+  root_dev.value->reset();
+  file_h.reset();
+  ASSERT_TRUE(ren.ok()) << fstest::core::FormatNtStatus(ren.status);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(device_nt, global.value->get(), 5000u,
+                                          &last_status))
+      << "Relative rename with direct disk-device RootDirectory pinned device "
+         "after unmount; status="
+      << fstest::core::FormatNtStatus(last_status);
 }
 
 }  // namespace

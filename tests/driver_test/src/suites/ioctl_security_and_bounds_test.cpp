@@ -3800,11 +3800,8 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
   EXPECT_EQ(created.status, STATUS_ACCESS_DENIED)
       << fstest::core::FormatNtStatus(created.status);
 
-  // Also pass non_dos to LINK_DELETED: sending the matching \DosDevices\<X>:
-  // mount point hits DokanEventRelease synchronously while
-  // DiskDeviceControlWithLock still holds dcb->RemoveLock (sys/device.c ->
-  // sys/notification.c IoReleaseRemoveLockAndWait), permanently deadlocking
-  // the calling thread under GAP-20.
+  // Pass non_dos to LINK_DELETED so the negative-authorization probe under
+  // GAP-20 does not unmount the volume under test.
   const FsctlOutcome deleted = SendNtDeviceIoctlBounded(
       vol_rw.value->get(), kIoctlMountDevLinkDeleted, non_dos.data(),
       static_cast<ULONG>(non_dos.size()), nullptr, 0, timeout_ms);
@@ -4117,8 +4114,8 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
   state->alt_dos = alt_dos;
   state->orig_payload = orig_payload;
   state->alt_payload = BuildMountDevNamePayload(alt_dos);
-  // Keep LINK_DELETED non-matching to avoid the pre-existing RemoveLock
-  // self-deadlock on matching deletion (GAP-20).
+  // Keep LINK_DELETED non-matching so the race probe does not unmount the
+  // volume under test (GAP-20).
   state->non_matching_delete =
       BuildMountDevNamePayload(L"\\Device\\DokanTestNonMatchingLink");
   state->timeout_ms = timeout_ms;
