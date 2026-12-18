@@ -6,6 +6,7 @@
     Expects the C:\ci layout staged by run_vm_tests.sh:
         C:\ci\DokanSetup.exe
         C:\ci\verifier_helpers.ps1
+        C:\ci\verifier_config.env (optional; staged when OS_ID is set, else common floor 0x020209bb)
         C:\ci\fstest\dokan_fstest.exe, C:\ci\fstest\baselines\
         C:\ci\driver_test\dokan_driver_test.exe, C:\ci\driver_test\baselines\
         C:\ci\repo\samples\memfs_test.ps1, mirror_test.ps1, fstools\src\fsx\fsx.exe
@@ -680,6 +681,13 @@ $scriptExit = 1
 try {
     . (Join-Path -Path $PSScriptRoot -ChildPath 'repo\scripts\build_helper.ps1')
     . (Join-Path -Path $PSScriptRoot -ChildPath 'verifier_helpers.ps1')
+    $verifierCfgPath = Join-Path -Path $PSScriptRoot -ChildPath 'verifier_config.env'
+    if (Test-Path -LiteralPath $verifierCfgPath -PathType Leaf) {
+        $verifierCfg = Import-DriverVerifierConfig -Path $verifierCfgPath
+    } else {
+        Write-Warning "Driver Verifier config not found at $verifierCfgPath (OS_ID not set); using common floor 0x020209bb."
+        $verifierCfg = Get-DefaultDriverVerifierConfig
+    }
     $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $sessionId = (Get-Process -Id $PID).SessionId
     Write-Host "=== $($os.ProductName), build $($os.CurrentBuildNumber).$($os.UBR), Session $sessionId, shard $Shard ===" -ForegroundColor Cyan
@@ -702,7 +710,22 @@ try {
 
     $verifierState = & verifier.exe /query | Out-String
     Write-Host $verifierState
-    Assert-DriverVerifierActive -QueryOutput $verifierState
+    Assert-DriverVerifierActive -QueryOutput $verifierState -RequiredMask $verifierCfg.RequiredMask
+    if (@($verifierCfg.RequiredRuleClasses | Where-Object { $_ -gt 32 }).Count -gt 0) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $verifierSettings = (& verifier.exe /querysettings 2>&1 | Out-String)
+            $settingsExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($settingsExit -notin @(0, 2)) {
+            throw "verifier.exe /querysettings failed with exit code $settingsExit.`n$verifierSettings"
+        }
+        Write-Host $verifierSettings
+        Assert-DriverVerifierSettings -QuerySettingsOutput $verifierSettings -RequiredMask $verifierCfg.RequiredMask -RequiredRuleClasses $verifierCfg.RequiredRuleClasses
+    }
 
     if ($SimulateHang) {
         Write-Host '=== Self-test: blocking so the host detects a hang and injects an NMI ===' -ForegroundColor Yellow
@@ -944,7 +967,7 @@ public static class TokenPrivileges {
     }
     $postVerifier = Wait-DriverVerifierUnloaded
     Write-Host $postVerifier
-    Assert-DriverVerifierFlags -Output $postVerifier -Context 'Driver Verifier /query (post-unload)'
+    Assert-DriverVerifierFlags -Output $postVerifier -Context 'Driver Verifier /query (post-unload)' -RequiredMask $verifierCfg.RequiredMask
     Assert-DriverVerifierUnloadedClean -QueryOutput $postVerifier
     Assert-NoLingeringDokanObjects
     Assert-FltmcNoLingeringDokan

@@ -14,6 +14,8 @@
 #   GUEST_IDLE_TIMEOUT       Seconds of SSH output silence before a running shard is declared hung
 #                            (default: 300; 0 for simulate=hang; set 0 to disable).
 #   INSTALLER_REBOOT_TIMEOUT Seconds to wait for the guest reboot between PreReboot and PostReboot phases (default: 240).
+#   OS_ID                 Optional OS identifier (e.g. server2022) matching scripts/ci/vm/os/<OS_ID>.env;
+#                         when set, stages its VERIFIER_* settings to C:\ci\verifier_config.env.
 #   SSH_PORT              Loopback port forwarded to guest SSH (default: 2222; override for concurrent local runs).
 #   QEMU_CPU              Override the QEMU -cpu model (for investigations).
 #   BOOT_MAX_ATTEMPTS     Number of fresh-overlay boot attempts before failing (default: 4).
@@ -90,9 +92,58 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # shellcheck source=scripts/ci/vm/common.sh
 source "$SCRIPT_DIR/common.sh"
 
+OS_ID="${OS_ID:-}"
+OS_ENV=""
+if [[ -n "$OS_ID" ]]; then
+  if [[ ! "$OS_ID" =~ ^[a-z0-9_-]+$ ]] || [[ ! -f "$SCRIPT_DIR/os/${OS_ID}.env" ]]; then
+    echo "ERROR: unsupported OS_ID '$OS_ID' (missing $SCRIPT_DIR/os/${OS_ID}.env)." >&2
+    exit 2
+  fi
+  OS_ENV="$SCRIPT_DIR/os/${OS_ID}.env"
+fi
+
 WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vm-test.XXXXXX")"
 chmod 700 "$WORK_DIR"
 mkdir -p "$RESULTS_DIR"
+
+VERIFIER_CFG_FILE=""
+if [[ -n "$OS_ENV" ]]; then
+  VERIFIER_CFG_FILE="$WORK_DIR/verifier_config.env"
+  if ! grep -E '^VERIFIER_[A-Z0-9_]+=' "$OS_ENV" > "$VERIFIER_CFG_FILE"; then
+    echo "ERROR: $OS_ENV contains no VERIFIER_* settings." >&2
+    exit 2
+  fi
+  if command -v pwsh >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
+    VERIFIER_HELPERS_PATH="$SCRIPT_DIR/provisioning/verifier_helpers.ps1" \
+    VERIFIER_CFG_PATH="$VERIFIER_CFG_FILE" \
+      pwsh -NoProfile -Command '. $env:VERIFIER_HELPERS_PATH; [void](Import-DriverVerifierConfig -Path $env:VERIFIER_CFG_PATH)'
+  else
+    (
+      unset VERIFIER_MODE VERIFIER_EXTRA_FLAGS VERIFIER_RULE_CLASSES VERIFIER_REQUIRED_MASK VERIFIER_REQUIRED_RULE_CLASSES
+      # shellcheck source=/dev/null
+      source "$VERIFIER_CFG_FILE"
+      : "${VERIFIER_MODE:?VERIFIER_MODE not set in $OS_ENV}"
+      : "${VERIFIER_REQUIRED_MASK:?VERIFIER_REQUIRED_MASK not set in $OS_ENV}"
+      if [[ -z "${VERIFIER_REQUIRED_RULE_CLASSES+x}" ]]; then
+        echo "ERROR: VERIFIER_REQUIRED_RULE_CLASSES not set in $OS_ENV." >&2
+        exit 2
+      fi
+      case "$VERIFIER_MODE" in
+        ruleclasses)
+          : "${VERIFIER_RULE_CLASSES:?VERIFIER_RULE_CLASSES not set in $OS_ENV}"
+          ;;
+        standard_plus_flags)
+          : "${VERIFIER_EXTRA_FLAGS:?VERIFIER_EXTRA_FLAGS not set in $OS_ENV}"
+          ;;
+        *)
+          echo "ERROR: unsupported VERIFIER_MODE '$VERIFIER_MODE' in $OS_ENV." >&2
+          exit 2
+          ;;
+      esac
+    )
+  fi
+fi
 
 BASE_IMG="$IMAGE_DIR/base.qcow2"
 SSH_KEY="$IMAGE_DIR/id_ed25519"
@@ -403,6 +454,9 @@ stage_guest_files() {
       cp -r "$PAYLOAD_DIR/driver_test" "$stage/" || return 1
     fi
     cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/" || return 1
+    if [[ -n "$VERIFIER_CFG_FILE" ]]; then
+      cp "$VERIFIER_CFG_FILE" "$stage/verifier_config.env" || return 1
+    fi
     cp "$REPO_ROOT/samples/memfs_test.ps1" "$REPO_ROOT/samples/mirror_test.ps1" "$stage/repo/samples/" || return 1
     cp "$REPO_ROOT/scripts/run_ifstest.ps1" "$REPO_ROOT/scripts/ifstest_baseline.ps1" "$REPO_ROOT/scripts/fstest_common.ps1" "$REPO_ROOT/scripts/build_helper.ps1" "$stage/repo/scripts/" || return 1
     cp "$REPO_ROOT/tests/ifstest/baselines"/*.json "$stage/repo/tests/ifstest/baselines/" || return 1
