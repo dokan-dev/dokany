@@ -84,4 +84,10 @@ bool GetHelperArgValue(const std::vector<std::wstring> &args,
 DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
                            DWORD fallback_ms) noexcept;
 
+// Runs a console executable with combined stdout/stderr captured into
+// `output_out`, enforcing a bounded wait of `timeout_ms`.
+bool RunConsoleCommand(const std::wstring &exe, const std::wstring &cmdline,
+                       DWORD timeout_ms, DWORD *exit_code_out,
+                       std::string *output_out, std::string *error_out);
+
 }  // namespace dokan_driver_test
