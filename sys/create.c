@@ -424,7 +424,9 @@ Return Value:
       __leave;
     }
 
-    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    ASSERT(RequestContext->OwnsVcbOpenRef);
+
+    if (ReadAcquire(&RequestContext->Vcb->Condition) != VcbGood) {
       DOKAN_LOG_FINE_IRP(RequestContext, "IdentifierType is VCB which is not mounted");
       status = STATUS_NO_SUCH_DEVICE;
       __leave;
@@ -437,20 +439,26 @@ Return Value:
         DokanIsNetworkFileSystem(RequestContext->Dcb->VolumeDeviceType);
 
     if (!isNetworkFileSystem) {
-      if (relatedFileObject != NULL) {
+      // Match IopParseDevice: a relative open whose RelatedFileObject carries
+      // FO_DIRECT_DEVICE_OPEN (for example a direct open of the disk device
+      // used as FILE_RENAME_INFORMATION.RootDirectory) calls
+      // IopCheckVpbMounted and takes a fresh VPB reference instead of keeping
+      // RelatedFileObject->Vpb (NULL). Copying NULL would skip
+      // IopDecrementVpbRefCount in IopDeleteFile and pin the volume forever.
+      if (relatedFileObject != NULL &&
+          !FlagOn(relatedFileObject->Flags, FO_DIRECT_DEVICE_OPEN)) {
         fileObject->Vpb = relatedFileObject->Vpb;
-      } else {
-        fileObject->Vpb = RequestContext->Dcb->DeviceObject->Vpb;
+      } else if (!FlagOn(fileObject->Flags, FO_DIRECT_DEVICE_OPEN)) {
+        fileObject->Vpb = RequestContext->Vcb->Vpb;
       }
     }
 
     if (!DokanHasEventWait(RequestContext->Vcb)) {
-      // We want to always dispatch non-root opens so we don't have to
-      // special-case anything here, but it needs a lot of testing.
-      DOKAN_LOG_FINE_IRP(
-          RequestContext,
-          "Here we only go in if some antivirus software tries to "
-          "create files before startup is finished.");
+      // Reached by the driver's internal ZwCreateFile mount trigger and by
+      // early kernel/filter opens (such as antivirus) arriving before user
+      // mode starts pulling events.
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Pre-event-loop open before startup is finished.");
       if (fileObject->FileName.Length > 0) {
         DOKAN_LOG_FINE_IRP(
             RequestContext,
@@ -475,9 +483,23 @@ Return Value:
           __leave;
         }
       }
-      DokanLogInfo(&logger,
-                   L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
-                   &fileObject->FileName);
+      BOOLEAN isInternalRootOpen =
+          (BOOLEAN)(RequestContext->Irp->RequestorMode == KernelMode &&
+                    (fileObject->FileName.Length == 0 ||
+                     (fileObject->FileName.Length == sizeof(WCHAR) &&
+                      fileObject->FileName.Buffer != NULL &&
+                      fileObject->FileName.Buffer[0] == L'\\')));
+      if (isInternalRootOpen) {
+        DOKAN_LOG_FINE_IRP(
+            RequestContext,
+            "Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
+            &fileObject->FileName);
+      } else {
+        DokanLogInfo(&logger,
+                     L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
+                     &fileObject->FileName);
+      }
+      fileObject->FsContext = &RequestContext->Vcb->PreStartFileHeader;
       status = STATUS_SUCCESS;
       __leave;
     }
@@ -1268,19 +1290,31 @@ Return Value:
     }
 
     if (!NT_SUCCESS(status)) {
-      if (ccb) {
-        DokanFreeCCB(RequestContext, ccb);
-      }
-      if (fcb) {
-        DokanFreeFCB(RequestContext->Vcb, fcb);
+      if (RequestContext->IsRetryCreate && ccb == NULL && fileObject != NULL &&
+          fileObject->FsContext2 != NULL &&
+          GetIdentifierType(fileObject->FsContext2) == CCB) {
+        EVENT_INFORMATION eventInfo;
+        RtlZeroMemory(&eventInfo, sizeof(eventInfo));
+        eventInfo.Status = status;
+        DokanCompleteCreate(RequestContext, &eventInfo);
+        status = RequestContext->Irp->IoStatus.Status;
+      } else {
+        if (ccb) {
+          DokanFreeCCB(RequestContext, ccb);
+        }
+        if (fcb) {
+          DokanFreeFCB(RequestContext->Vcb, fcb);
+        }
       }
 
       // Since we have just un-referenced the CCB and FCB, don't leave the
       // contexts on the FILE_OBJECT pointing to them, or they might be misused
-      // later. The pgpfsfd filter driver has been seen to do that when saving
-      // attachments from Outlook.
-      fileObject->FsContext = NULL;
-      fileObject->FsContext2 = NULL;
+      // later.
+      if (fileObject != NULL) {
+        fileObject->FsContext = NULL;
+        fileObject->FsContext2 = NULL;
+        fileObject->SectionObjectPointer = NULL;
+      }
     }
 
     // If it's SL_OPEN_TARGET_DIRECTORY then
@@ -1331,6 +1365,16 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
     }
   }
 
+  // Allow only STATUS_SUCCESS among NT_SUCCESS user-mode create replies so
+  // STATUS_PENDING, STATUS_REPARSE, STATUS_REPARSE_OBJECT,
+  // STATUS_REPARSE_GLOBAL, and other non-zero informational codes cannot bypass
+  // failure cleanup or leak Vcb->OpenFileCount.
+  if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
+      RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    RequestContext->Irp->IoStatus.Information = 0;
+  }
+
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
     if (options & FILE_DIRECTORY_FILE ||
         EventInfo->Operation.Create.Flags & DOKAN_FILE_DIRECTORY) {
@@ -1372,7 +1416,9 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
     DokanFCBUnlock(fcb);
     DokanFreeFCB(RequestContext->Vcb, fcb);
     fcb = NULL;
+    RequestContext->IrpSp->FileObject->FsContext = NULL;
     RequestContext->IrpSp->FileObject->FsContext2 = NULL;
+    RequestContext->IrpSp->FileObject->SectionObjectPointer = NULL;
   }
 
   if (fcb)

@@ -191,11 +191,11 @@
           "gap": "GAP-09"
         },
         "TeardownAndMountSuite.VolumeLockRejectsBusyAndConcurrentOpens": {
-          "reason": "FSCTL_LOCK_VOLUME returns STATUS_SUCCESS unconditionally without rejecting busy volumes or blocking concurrent opens (#1412).",
+          "reason": "FSCTL_LOCK_VOLUME returns STATUS_SUCCESS on a mounted volume without rejecting busy volumes or blocking concurrent opens (#1412).",
           "gap": "GAP-09"
         },
         "TeardownAndMountSuite.VolumeUnlockOwnershipAndCloseAutoUnlock": {
-          "reason": "FSCTL_UNLOCK_VOLUME returns STATUS_SUCCESS unconditionally instead of STATUS_NOT_LOCKED for non-owners or unlocked volumes, and lock state is not tracked across handle close (#1412).",
+          "reason": "FSCTL_UNLOCK_VOLUME returns STATUS_SUCCESS on a mounted volume instead of STATUS_NOT_LOCKED for non-owners or unlocked volumes, and lock state is not tracked across handle close (#1412).",
           "gap": "GAP-09"
         }
       }

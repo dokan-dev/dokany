@@ -37,6 +37,39 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Testing - Replace `DeleteDeviceDelayed`, `DokanDeleteDeviceThread`,
+  `DeviceDeleteList`, `DEVICE_ENTRY`, `DOE_*`, and `VCB_*`/`DCB_*` teardown
+  flags with deterministic refcount-driven VCB/DCB/VPB lifecycle teardown
+  (`DOKAN_VCB_CONDITION`, `DOKAN_DCB_CONDITION`, `DOKAN_DCB_MOUNT_STATE`,
+  `DokanGlobal->VcbList`/`VcbListLock`, `Vcb->OpenFileCount` Dekker gate with
+  CAS `1 -> 0` release across `DokanDispatchRequest`,
+  `DokanDispatchCompletion`, and `DokanCancelCreateIrp`, `Vcb->Vpb` and
+  `PreStartFileHeader`, lock-free `DokanCheckForDismount` fast path,
+  pre-allocated single-shot `Vcb->DismountWorkItem`, and
+  `DokanScanForDismountedVcb` sweeps on mount, list, and unload). Trigger local
+  disk mounts via `KeExpandKernelStackAndCalloutEx` + `ZwCreateFile` so
+  `IopMountVolume` reuses the initial VPB instead of calling `IoVerifyVolume`
+  on an unmounted disk (retaining `IoVerifyVolume` only for unnamed dummy
+  network disks). Move `MaybeUnmountOldDrive` before GUID derivation outside
+  `DokanGlobal->Resource`, heap-allocate `DOKAN_CONTROL` in `DokanEventStart`,
+  check `DokanStartEventNotificationThread`, guard `DokanMountVolume` with
+  `Dcb->RemoveLock` and `MountAttemptDoneEvent`/`MountCompletedEvent` with
+  deferred `VolumeDeviceObject` publication, add `DokanReleaseUnmountedDcb`,
+  make `DokanRemoveMountEntryByDeviceName` zero-allocation, extend
+  `DokanQueueDeferredRelease` to `HandleMountDevLinkDeleted` and
+  `ReleaseTimeoutPendingIrp`, enforce the 3-IOCTL `DcbDismounting` allowlist
+  and atomic `Dcb->UseMountManager`, make `CleanDokanLogEntry` purge-only
+  (decrementing `VcbLogCacheCount` once in `DokanDeleteDcb`), track
+  `ReplacedByRename` FCBs in `Vcb->ReplacedFcbList` for stack-batched
+  `DokanPurgeVolumeCachedSections` with `MmForceSectionClosed`, return
+  `STATUS_VOLUME_DISMOUNTED` from `FSCTL_IS_VOLUME_MOUNTED` when unmounted,
+  reject `FSCTL_LOCK_VOLUME`/`FSCTL_UNLOCK_VOLUME` and new oplock requests on
+  dismounting volumes, rewrite non-`STATUS_SUCCESS` success replies and clear
+  `FILE_OBJECT` contexts on failed `DokanCompleteCreate`, keep pull/reply loops
+  active through `DcbDismounting` until `DokanDrainPullIrpQueue` publishes
+  `DcbDeletePending`, assign `Vcb->Vpb` on relative opens whose
+  `RelatedFileObject` has `FO_DIRECT_DEVICE_OPEN`, and add `driver_test`
+  regression coverage (Fixes #1524).
 - Kernel - `FSCTL_MOUNTPOINT_CLEANUP` now rejects sandboxed and
   sub-`SecurityImpersonation` callers, scopes cleanup by logon
   `AuthenticationId` LUID and owner SID, skips symbolic links whose target no
@@ -186,28 +219,26 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Kernel - Fix `DEVICE_OBJECT`, `ERESOURCE`, per-stream context, and log-cache
   teardown leaks and synchronize `Dcb->Vcb` access ahead of retiring
   `DeleteDeviceDelayed`: add `DokanTryReferenceVcbDevice` (routing
-  `DokanUnmount`, `DokanCleanupDiskFileObject`, `MaybeUnmountOldDrive`,
-  `IsUnmountPending`, and `DokanCreateMountPointSysProc` through it, and holding
-  `Dcb->RemoveLock` directly across `IsMounted`), guard `DokanDiskUserFsRequest`
-  with `Dcb->RemoveLock` (mapping `STATUS_DELETE_PENDING` to
-  `STATUS_NO_SUCH_DEVICE`, pinning and releasing the volume device across
-  `FSCTL_EVENT_RELEASE`), defer `badUsageByCaller` unmount via a pre-allocated
-  `Dcb->DeferredReleaseWorkItem` work item, serialize and reorder
-  `DokanMountVolume` with `FindMountEntryByName` and fail-before-publish cleanup
-  (changing `DokanStartFcbGarbageCollector` to return `NTSTATUS`, adding a
-  dedicated `Vcb->FcbGarbageCollectorStopEvent`, and resetting `Dcb->KillEvent`
-  on `DokanStartCheckThread` so failed mounts stay retryable without signaling
-  `Dcb->ReleaseEvent`), remove the five unbalanced `ObReferenceObject`
-  self-pins, drop the `IopMountVolume`-transferred `Vcb->TargetDeviceObject`
-  reference on teardown, call
+  `DokanUnmount`, `DokanCleanupDiskFileObject`, and `DokanQueueDeferredRelease`
+  through it, and holding `Dcb->RemoveLock` directly across `IsMounted`), guard
+  `DokanDiskUserFsRequest` with `Dcb->RemoveLock` (mapping
+  `STATUS_DELETE_PENDING` to `STATUS_NO_SUCH_DEVICE`, pinning and releasing the
+  volume device across `FSCTL_EVENT_RELEASE`), defer `badUsageByCaller` unmount
+  via a pre-allocated `Dcb->DeferredReleaseWorkItem` work item, serialize and
+  reorder `DokanMountVolume` with `FindMountEntryByName` and fail-before-publish
+  cleanup (changing `DokanStartFcbGarbageCollector` to return `NTSTATUS`, adding
+  a dedicated `Vcb->FcbGarbageCollectorStopEvent`, and resetting
+  `Dcb->KillEvent` on `DokanStartCheckThread` so failed mounts stay retryable
+  without signaling `Dcb->ReleaseEvent`), remove the five unbalanced
+  `ObReferenceObject` self-pins, drop the `IopMountVolume`-transferred
+  `Vcb->TargetDeviceObject` reference on teardown, call
   `FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader)`, delete
   `Dcb->Resource` and clear `VPB_MOUNTED`, set `VPB_REMOVE_PENDING`, and clear
   `Vpb->DeviceObject` under `IoAcquireVpbSpinLock` before `IoDeleteDevice`,
   clean up `VolumeDeviceObject == NULL` entries and failed
   `DokanSetVolumeSecurity` devices, track `VcbLogCacheCount` with atomic
-  `Dcb->LogCacheCounted`, check all `ExInitializeResourceLite`,
-  `DokanStartDeleteDeviceThread`, and `ObReferenceObjectByHandle` calls
-  (returning `NTSTATUS` from `RunAsSystem`), join `DeviceDeleteThread` and
+  `Dcb->LogCacheCounted`, check all `ExInitializeResourceLite` and
+  `ObReferenceObjectByHandle` calls (returning `NTSTATUS` from `RunAsSystem`),
   delete global `ERESOURCE`s before `IoDeleteDevice`, make `DokanUnload`
   NULL/extension-safe, add `DokanShutdownLogCache`, reorder `DokanFreeIrpEntry`
   so lookaside free precedes `ExReleaseRundownProtection`, pass an explicit

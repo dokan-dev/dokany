@@ -221,8 +221,8 @@ exit `3` (`XPASS`) once the handle is narrowed to read/impersonation rights.
 **Tracking Issue:** [#1412](https://github.com/dokan-dev/dokany/issues/1412)
 
 In `sys/fscontrol.c` (`DokanVolumeUserFsRequest`), `FSCTL_LOCK_VOLUME` and
-`FSCTL_UNLOCK_VOLUME` return `STATUS_SUCCESS` unconditionally without tracking
-single-handle volume lock ownership or rejecting concurrent opens, and
+`FSCTL_UNLOCK_VOLUME` return `STATUS_SUCCESS` on a mounted volume without
+tracking single-handle volume lock ownership or rejecting concurrent opens, and
 `FSCTL_DISMOUNT_VOLUME` falls through with `STATUS_INVALID_DEVICE_REQUEST`.
 Executes live and fails with exit `3` (`XPASS`) once WDK FastFAT lock, unlock,
 and dismount semantics are wired into `VcbCondition`.
@@ -417,12 +417,9 @@ rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
 via `VolumeDeviceControl`, handles `IOCTL_MOUNTDEV_LINK_CREATED` and
 `IOCTL_MOUNTDEV_LINK_DELETED` without checking `RequestorMode == KernelMode` or
 caller authorization. A user-mode caller can send `IOCTL_MOUNTDEV_LINK_CREATED`
-or `IOCTL_MOUNTDEV_LINK_DELETED`; sending the live `\DosDevices\<X>:` mount
-point on `IOCTL_MOUNTDEV_LINK_DELETED` also enters `DokanEventRelease` in
-`HandleMountDevLinkDeleted` synchronously while `DiskDeviceControlWithLock`
-still holds `dcb->RemoveLock`, self-deadlocking in `IoReleaseRemoveLockAndWait`
-(`sys/notification.c:395, 444`), so the test passes a non-matching path for
-`LINK_DELETED` to stay live without hanging the runner. The xfail test expects
+or `IOCTL_MOUNTDEV_LINK_DELETED`; the test passes a non-matching path for
+`LINK_DELETED` so the probe does not trigger an asynchronous unmount of the
+mounted volume under test. The xfail test expects
 `STATUS_ACCESS_DENIED` (if a fix instead returns `STATUS_INVALID_DEVICE_REQUEST`
 matching `sys/network.c:172-174`, update both this test and the coupled
 truncated-input check in `DiskDeviceControlBoundsAndOutput` when pruning this

@@ -219,8 +219,7 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
   return status;
 }
 
-static NTSTATUS HandleMountDevLinkDeleted(__in PREQUEST_CONTEXT RequestContext,
-                                          __in PDokanDCB Dcb,
+static NTSTATUS HandleMountDevLinkDeleted(__in PDokanDCB Dcb,
                                           __in_opt PDokanVCB Vcb,
                                           __in PUNICODE_STRING MountDevName,
                                           __in PDOKAN_LOGGER Logger) {
@@ -230,7 +229,8 @@ static NTSTATUS HandleMountDevLinkDeleted(__in PREQUEST_CONTEXT RequestContext,
   // process. However, it can be triggered due to external deletion of the
   // mount point, in which case we trigger the actual unmounting from here.
   DokanLogInfo(Logger, L"Link deleted: \"%wZ\"", MountDevName);
-  if (!Dcb->UseMountManager) {
+  if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) == FALSE ||
+      ReadAcquire(&Dcb->Condition) >= DcbDismounting) {
     DokanLogInfo(Logger,
                  L"Mount manager is disabled for this device or dokan initiated"
                  L" deletion; ignoring.");
@@ -267,7 +267,9 @@ static NTSTATUS HandleMountDevLinkDeleted(__in PREQUEST_CONTEXT RequestContext,
   if (Vcb == NULL) {
     return STATUS_NO_SUCH_DEVICE;
   }
-  return DokanEventRelease(RequestContext, Vcb->DeviceObject);
+  // Defer off-thread because DiskDeviceControlWithLock holds Dcb->RemoveLock.
+  DokanQueueDeferredRelease(Dcb);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -292,8 +294,16 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_DEVICE_REMOVED;
   }
 
+  ULONG ioControlCode =
+      RequestContext->IrpSp->Parameters.DeviceIoControl.IoControlCode;
+  BOOLEAN allowDuringDismount =
+      (RequestContext->Vcb == NULL &&
+       (ioControlCode == IOCTL_MOUNTDEV_QUERY_DEVICE_NAME ||
+        ioControlCode == IOCTL_MOUNTDEV_QUERY_UNIQUE_ID ||
+        ioControlCode == IOCTL_MOUNTDEV_LINK_DELETED));
   vcb = (PDokanVCB)ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb);
-  if (IsUnmountPendingVcb(vcb)) {
+  if (!allowDuringDismount && (ReadAcquire(&dcb->Condition) >= DcbDismounting ||
+                               IsUnmountPendingVcb(vcb))) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Volume is unmounted so ignore dcb requests");
     return STATUS_NO_SUCH_DEVICE;
@@ -537,8 +547,8 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
       GET_IRP_MOUNTDEV_NAME_OR_BREAK(RequestContext->Irp, mountdevName);
       UNICODE_STRING mountdevNameString =
           DokanWrapUnicodeString(mountdevName->Name, mountdevName->NameLength);
-      status = HandleMountDevLinkDeleted(RequestContext, dcb, vcb,
-                                         &mountdevNameString, &logger);
+      status =
+          HandleMountDevLinkDeleted(dcb, vcb, &mountdevNameString, &logger);
     } break;
 
     case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: {

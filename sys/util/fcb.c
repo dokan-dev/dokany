@@ -66,6 +66,7 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
 
   InitializeListHead(&Fcb->NextCCB);
+  InitializeListHead(&Fcb->ReplacedFcbLinks);
 
   InterlockedIncrement(&RequestContext->Vcb->FcbAllocated);
   InterlockedAnd64(&RequestContext->Vcb->ValidFcbMask, (LONG64)Fcb);
@@ -287,6 +288,10 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
     BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &Fcb);
     ASSERT(removed);
     UNREFERENCED_PARAMETER(removed);
+  }
+  if (!IsListEmpty(&Fcb->ReplacedFcbLinks)) {
+    RemoveEntryList(&Fcb->ReplacedFcbLinks);
+    InitializeListHead(&Fcb->ReplacedFcbLinks);
   }
   ASSERT(IsListEmpty(&Fcb->NextCCB));
   InitializeListHead(&Fcb->NextCCB);
@@ -529,6 +534,27 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE *Table, __in PVOID Buffer) {
   ExFreeToLookasideListEx(&g_DokanFcbAvlNodeLookasideList, Buffer);
 }
 
+static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  if (!Fcb->ReplacedByRename) {
+    Fcb->ReplacedByRename = TRUE;
+    ASSERT(IsListEmpty(&Fcb->ReplacedFcbLinks));
+    InsertTailList(&Vcb->ReplacedFcbList, &Fcb->ReplacedFcbLinks);
+  }
+}
+
+static VOID MarkFcbAttachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb) {
+  UNREFERENCED_PARAMETER(Vcb);
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  if (Fcb->ReplacedByRename) {
+    if (!IsListEmpty(&Fcb->ReplacedFcbLinks)) {
+      RemoveEntryList(&Fcb->ReplacedFcbLinks);
+      InitializeListHead(&Fcb->ReplacedFcbLinks);
+    }
+    Fcb->ReplacedByRename = FALSE;
+  }
+}
+
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength) {
   // Only remove Fcb from FcbTable if it is still the active entry for its old
@@ -555,11 +581,11 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
                        "Failed to insert renamed FCB %p into FcbTable; "
                        "detaching FCB",
                        Fcb);
-    Fcb->ReplacedByRename = TRUE;
+    MarkFcbDetachedLocked(RequestContext->Vcb, Fcb);
     return;
   }
   if (newElement) {
-    Fcb->ReplacedByRename = FALSE;
+    MarkFcbAttachedLocked(RequestContext->Vcb, Fcb);
     return;
   }
 
@@ -567,7 +593,7 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
   if (conflictingFcb == Fcb) {
     // Defensive guard against an inconsistent table or failed prior delete in
     // release builds so Fcb never self-evicts.
-    Fcb->ReplacedByRename = FALSE;
+    MarkFcbAttachedLocked(RequestContext->Vcb, Fcb);
     return;
   }
 
@@ -583,10 +609,94 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     // (for example, a POSIX-semantics replace or an active data-mapped view
     // after handle cleanup). Mark it detached so close does not remove the
     // replacement entry from FcbTable.
-    conflictingFcb->ReplacedByRename = TRUE;
+    MarkFcbDetachedLocked(RequestContext->Vcb, conflictingFcb);
   }
 
   // Reinsert the Fcb with the updated name.
   *fcbInTable = Fcb;
-  Fcb->ReplacedByRename = FALSE;
+  MarkFcbAttachedLocked(RequestContext->Vcb, Fcb);
+}
+
+#define DOKAN_DISMOUNT_PURGE_BATCH_SIZE 16
+
+static BOOLEAN TryCollectFcbForDismountPurge(__inout PDokanFCB Fcb,
+                                             _Out_writes_to_(Capacity, *Count)
+                                                 PDokanFCB *Batch,
+                                             __inout PULONG Count,
+                                             __in ULONG Capacity) {
+  if (*Count >= Capacity) {
+    return FALSE;
+  }
+  if (ReadNoFence8((CHAR const volatile *)&Fcb->PurgedOnDismount) != FALSE) {
+    return TRUE;
+  }
+  if (Fcb->SectionObjectPointers.DataSectionObject == NULL &&
+      Fcb->SectionObjectPointers.ImageSectionObject == NULL) {
+    return TRUE;
+  }
+  if (!DokanTryPinFcb(Fcb)) {
+    return TRUE;
+  }
+  WriteRelease8((CHAR volatile *)&Fcb->PurgedOnDismount, (CHAR)TRUE);
+  Batch[(*Count)++] = Fcb;
+  return (BOOLEAN)(*Count < Capacity);
+}
+
+VOID DokanPurgeVolumeCachedSections(__in PDokanVCB Vcb) {
+  ASSERT(ReadAcquire(&Vcb->Condition) == VcbDismountInProgress);
+  for (;;) {
+    PDokanFCB batch[DOKAN_DISMOUNT_PURGE_BATCH_SIZE];
+    ULONG count = 0;
+
+    DokanVCBLockRO(Vcb);
+    PVOID restartKey = NULL;
+    for (PDokanFCB *fcbInTable =
+             (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+                 &Vcb->FcbTable, &restartKey);
+         fcbInTable != NULL && count < DOKAN_DISMOUNT_PURGE_BATCH_SIZE;
+         fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+             &Vcb->FcbTable, &restartKey)) {
+      if (!TryCollectFcbForDismountPurge(*fcbInTable, batch, &count,
+                                         DOKAN_DISMOUNT_PURGE_BATCH_SIZE)) {
+        break;
+      }
+    }
+    for (PLIST_ENTRY entry = Vcb->ReplacedFcbList.Flink;
+         entry != &Vcb->ReplacedFcbList &&
+         count < DOKAN_DISMOUNT_PURGE_BATCH_SIZE;
+         entry = entry->Flink) {
+      PDokanFCB fcb = CONTAINING_RECORD(entry, DokanFCB, ReplacedFcbLinks);
+      if (!TryCollectFcbForDismountPurge(fcb, batch, &count,
+                                         DOKAN_DISMOUNT_PURGE_BATCH_SIZE)) {
+        break;
+      }
+    }
+    DokanVCBUnlock(Vcb);
+
+    if (count == 0) {
+      break;
+    }
+
+    for (ULONG i = 0; i < count; ++i) {
+      PDokanFCB fcb = batch[i];
+      if (fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+        MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite);
+      }
+      if (fcb->SectionObjectPointers.DataSectionObject != NULL) {
+        DokanFCBLockRW(fcb);
+        DokanPagingIoLockRW(fcb);
+        DokanPagingIoUnlock(fcb);
+        CcPurgeCacheSection(&fcb->SectionObjectPointers, /*FileOffset=*/NULL,
+                            /*Length=*/0, /*UninitializeCacheMaps=*/FALSE);
+        DokanFCBUnlock(fcb);
+      }
+      // Call MmForceSectionClosed outside Fcb->MainResource so standby
+      // sections can drop their FILE_OBJECT references cleanly.
+      if (fcb->SectionObjectPointers.DataSectionObject != NULL ||
+          fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+        MmForceSectionClosed(&fcb->SectionObjectPointers, /*DelayClose=*/TRUE);
+      }
+      DokanUnpinFcb(Vcb, fcb);
+    }
+  }
 }

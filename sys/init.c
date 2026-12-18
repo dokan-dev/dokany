@@ -30,10 +30,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <ntddstor.h>
 #include <wdmsec.h>
 
-#ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, DokanDeleteDeviceObject)
-#endif
-
 BOOLEAN DokanIsDcbMountPointDriveLetter(__in PDokanDCB Dcb) {
   KeEnterCriticalRegion();
   ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
@@ -92,33 +88,6 @@ VOID DokanInitIrpList(__in PIRP_LIST IrpList, __in BOOLEAN EventEnabled) {
   KeInitializeSpinLock(&IrpList->ListLock);
   KeInitializeEvent(&IrpList->NotEmpty, NotificationEvent, FALSE);
   IrpList->EventEnabled = EventEnabled;
-}
-
-PDEVICE_ENTRY
-InsertDeviceToDelete(PDOKAN_GLOBAL dokanGlobal, PDEVICE_OBJECT DiskDeviceObject,
-                     PDEVICE_OBJECT VolumeDeviceObject) {
-  PDEVICE_ENTRY deviceEntry;
-
-  ASSERT(DiskDeviceObject != NULL);
-
-  deviceEntry = DokanAllocZero(sizeof(DEVICE_ENTRY));
-  if (deviceEntry == NULL) {
-    DOKAN_LOG("Allocation failed");
-    return NULL;
-  }
-  deviceEntry->DiskDeviceObject = DiskDeviceObject;
-  deviceEntry->VolumeDeviceObject = VolumeDeviceObject;
-
-  InitializeListHead(&deviceEntry->ListEntry);
-
-  KeEnterCriticalRegion();
-  ExAcquireResourceExclusiveLite(&dokanGlobal->Resource, TRUE);
-
-  InsertTailList(&dokanGlobal->DeviceDeleteList, &deviceEntry->ListEntry);
-
-  ExReleaseResourceLite(&dokanGlobal->Resource);
-  KeLeaveCriticalRegion();
-  return deviceEntry;
 }
 
 BOOLEAN
@@ -514,66 +483,53 @@ VOID DokanDrainSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal) {
 }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
-static VOID ClearVpbDeviceObject(__in PDEVICE_OBJECT DiskDeviceObject,
-                                 __in_opt PDEVICE_OBJECT ExpectedVolumeDevice) {
-  KIRQL vpbIrql;
-  IoAcquireVpbSpinLock(&vpbIrql);
-  PVPB vpb = DiskDeviceObject->Vpb;
-  if (vpb != NULL && (ExpectedVolumeDevice == NULL ||
-                      vpb->DeviceObject == ExpectedVolumeDevice)) {
-    ClearFlag(vpb->Flags, VPB_MOUNTED);
-    SetFlag(vpb->Flags, VPB_REMOVE_PENDING);
-    vpb->DeviceObject = NULL;
+BOOLEAN DokanAdvanceDcbCondition(__inout PDokanDCB Dcb,
+                                 __in DOKAN_DCB_CONDITION Target) {
+  LONG prev = ReadAcquire(&Dcb->Condition);
+  while (prev < (LONG)Target) {
+    LONG observed =
+        InterlockedCompareExchange(&Dcb->Condition, (LONG)Target, prev);
+    if (observed == prev) {
+      return TRUE;
+    }
+    prev = observed;
   }
-  IoReleaseVpbSpinLock(vpbIrql);
+  return FALSE;
 }
 
-static PDEVICE_OBJECT DeleteReadyVolumeDevice(
-    __inout PDEVICE_ENTRY DeviceEntry, __inout PBOOLEAN CanDeleteDiskDevice) {
-  PDEVICE_OBJECT volDeviceObject = DeviceEntry->VolumeDeviceObject;
-  if (volDeviceObject == NULL) {
-    return NULL;
+VOID DokanDisableDeviceInterfacesAndSymlink(__inout PDokanDCB Dcb) {
+  DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
+  if (Dcb->MountedDeviceInterfaceName.Buffer != NULL) {
+    DokanLogInfo(
+        &logger,
+        L"Changing interface state to false for mounted device \"%wZ\"",
+        &Dcb->MountedDeviceInterfaceName);
+    NTSTATUS ifaceStatus =
+        IoSetDeviceInterfaceState(&Dcb->MountedDeviceInterfaceName, FALSE);
+    if (!NT_SUCCESS(ifaceStatus)) {
+      DOKAN_LOG_("Disable mounted interface failed: %wZ %s",
+                 &Dcb->MountedDeviceInterfaceName,
+                 DokanGetNTSTATUSStr(ifaceStatus));
+    }
+    RtlFreeUnicodeString(&Dcb->MountedDeviceInterfaceName);
+    RtlInitUnicodeString(&Dcb->MountedDeviceInterfaceName, NULL);
   }
-  DOKAN_LOG_("Counter reached the limit. ReferenceCount %lu",
-             volDeviceObject->ReferenceCount);
-  if (volDeviceObject->ReferenceCount != 0) {
-    *CanDeleteDiskDevice = FALSE;
-    DOKAN_LOG_(
-        "Counter reached the limit. Can't delete the volume "
-        "device. ReferenceCount %lu",
-        volDeviceObject->ReferenceCount);
-    return NULL;
+  if (Dcb->DiskDeviceInterfaceName.Buffer != NULL) {
+    DokanLogInfo(&logger,
+                 L"Changing interface state to false for disk device \"%wZ\"",
+                 &Dcb->DiskDeviceInterfaceName);
+    NTSTATUS ifaceStatus =
+        IoSetDeviceInterfaceState(&Dcb->DiskDeviceInterfaceName, FALSE);
+    if (!NT_SUCCESS(ifaceStatus)) {
+      DOKAN_LOG_("Disable disk interface failed: %wZ %s",
+                 &Dcb->DiskDeviceInterfaceName,
+                 DokanGetNTSTATUSStr(ifaceStatus));
+    }
+    RtlFreeUnicodeString(&Dcb->DiskDeviceInterfaceName);
+    RtlInitUnicodeString(&Dcb->DiskDeviceInterfaceName, NULL);
   }
-  PDEVICE_OBJECT diskDeviceObject = DeviceEntry->DiskDeviceObject;
-  if (!*CanDeleteDiskDevice || diskDeviceObject == NULL) {
-    DOKAN_LOG_(
-        "Disk device has still some references. "
-        "ReferenceCount %lu",
-        diskDeviceObject != NULL ? diskDeviceObject->ReferenceCount : 0UL);
-    return NULL;
-  }
-
-  PDokanVCB vcb = volDeviceObject->DeviceExtension;
-  PDEVICE_OBJECT targetDeviceObject = vcb->TargetDeviceObject;
-
-  ClearVpbDeviceObject(diskDeviceObject, volDeviceObject);
-  FsRtlTeardownPerStreamContexts(&vcb->VolumeFileHeader);
-  FsRtlNotifyUninitializeSync(&vcb->NotifySync);
-  ExDeleteResourceLite(&vcb->Resource);
-
-  DOKAN_LOG_("Delete the volume device. ReferenceCount %lu",
-             volDeviceObject->ReferenceCount);
-  IoDeleteDevice(volDeviceObject);
-  DeviceEntry->VolumeDeviceObject = NULL;
-  return targetDeviceObject;
-}
-
-static VOID DeleteReadyDiskDevice(__inout PDEVICE_ENTRY DeviceEntry,
-                                  __in PDEVICE_OBJECT DiskDeviceObject,
-                                  __in PDokanDCB Dcb) {
-  DOKAN_LOG_("Delete the disk device. ReferenceCount %lu",
-             DiskDeviceObject->ReferenceCount);
-  if (Dcb->SymbolicLinkName != NULL) {
+  if (!Dcb->SymbolicLinkDeleted && Dcb->SymbolicLinkName != NULL) {
+    Dcb->SymbolicLinkDeleted = TRUE;
     DOKAN_LOG_("Delete Symbolic Name: \"%wZ\"", Dcb->SymbolicLinkName);
     NTSTATUS status = IoDeleteSymbolicLink(Dcb->SymbolicLinkName);
     if (!NT_SUCCESS(status)) {
@@ -581,135 +537,288 @@ static VOID DeleteReadyDiskDevice(__inout PDEVICE_ENTRY DeviceEntry,
                  Dcb->SymbolicLinkName, DokanGetNTSTATUSStr(status));
     }
   }
-  FreeDcbNames(Dcb);
+}
+
+VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
+  if (Dcb == NULL) {
+    return;
+  }
+  if (!DokanAdvanceDcbCondition(Dcb, DcbDeleted)) {
+    return;
+  }
+
   if (InterlockedExchange(&Dcb->LogCacheCounted, 0) != 0) {
     DecrementVcbLogCacheCount();
   }
+  DokanDisableDeviceInterfacesAndSymlink(Dcb);
+  FreeDcbNames(Dcb);
   PIO_WORKITEM deferredWorkItem = (PIO_WORKITEM)InterlockedExchangePointer(
       (PVOID volatile *)&Dcb->DeferredReleaseWorkItem, NULL);
   if (deferredWorkItem != NULL) {
     IoFreeWorkItem(deferredWorkItem);
   }
+  // Fallback for DokanReleaseUnmountedDcb; mounted volumes release cached
+  // token handles at PASSIVE_LEVEL in DokanEventRelease so ZwClose never runs
+  // if DokanDeleteVcb executes during IRP_MJ_CLOSE at APC_LEVEL.
   DokanReleaseAuthContext(&Dcb->AuthContext);
   ExDeleteResourceLite(&Dcb->Resource);
-  ClearVpbDeviceObject(DiskDeviceObject, NULL);
-  IoDeleteDevice(DiskDeviceObject);
-  DeviceEntry->DiskDeviceObject = NULL;
+
+  IoDeleteDevice(Dcb->DeviceObject);
 }
 
-VOID DeleteDeviceDelayed(PDOKAN_GLOBAL dokanGlobal) {
-  PLIST_ENTRY listHead = &dokanGlobal->DeviceDeleteList;
-  PLIST_ENTRY entry;
-  PLIST_ENTRY nextEntry;
-  ULONG totalCount = 0;
+VOID DokanReleaseUnmountedDcb(__in PDokanDCB Dcb) {
+  if (Dcb == NULL) {
+    return;
+  }
+  UCHAR lockTag = 0;
+  if (!NT_SUCCESS(IoAcquireRemoveLock(&Dcb->RemoveLock, &lockTag))) {
+    return;
+  }
+
+  KIRQL vpbIrql;
+  IoAcquireVpbSpinLock(&vpbIrql);
+  if (Dcb->DeviceObject->Vpb != NULL) {
+    SetFlag(Dcb->DeviceObject->Vpb->Flags, VPB_REMOVE_PENDING);
+  }
+  IoReleaseVpbSpinLock(vpbIrql);
 
   KeEnterCriticalRegion();
-  if (!ExAcquireResourceExclusiveLite(&dokanGlobal->Resource, FALSE)) {
-    KeLeaveCriticalRegion();
-    DOKAN_LOG("Not able to acquire dokanGlobal->Resource");
-    return;
+  ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+  LONG state = ReadAcquire(&Dcb->MountState);
+  if (state == DcbMountUnclaimed) {
+    InterlockedExchange(&Dcb->MountState, DcbMountFailed);
+    (VOID) DokanAdvanceDcbCondition(Dcb, DcbDismounting);
+    state = DcbMountFailed;
   }
-
-  if (IsListEmpty(listHead)) {
-    ExReleaseResourceLite(&dokanGlobal->Resource);
-    KeLeaveCriticalRegion();
-    return;
-  }
-
-  for (entry = listHead->Flink, nextEntry = entry->Flink; entry != listHead;
-       entry = nextEntry, nextEntry = entry->Flink, totalCount++) {
-    PDEVICE_ENTRY deviceEntry =
-        CONTAINING_RECORD(entry, DEVICE_ENTRY, ListEntry);
-    DOKAN_LOG_("There is a device for delayed delete. Counter %lu",
-               deviceEntry->Counter);
-
-    BOOLEAN canDeleteDiskDevice = FALSE;
-    PDokanDCB dcb = NULL;
-    PDEVICE_OBJECT diskDeviceObject = deviceEntry->DiskDeviceObject;
-    if (diskDeviceObject != NULL) {
-      canDeleteDiskDevice = diskDeviceObject->ReferenceCount == 0;
-      dcb = diskDeviceObject->DeviceExtension;
-      InterlockedIncrement((LONG *)&deviceEntry->Counter);
-    }
-
-    // Ensure that each device waits a minimum number of ticks so pending
-    // requests can finish before removal (3 is a heuristic threshold).
-    if (deviceEntry->Counter > 3) {
-      PDEVICE_OBJECT targetDeviceObject =
-          DeleteReadyVolumeDevice(deviceEntry, &canDeleteDiskDevice);
-      if (diskDeviceObject != NULL && dcb != NULL && canDeleteDiskDevice) {
-        DeleteReadyDiskDevice(deviceEntry, diskDeviceObject, dcb);
-      }
-      if (targetDeviceObject != NULL) {
-        ObDereferenceObject(targetDeviceObject);
-      }
-    }
-
-    if (deviceEntry->VolumeDeviceObject == NULL &&
-        deviceEntry->DiskDeviceObject == NULL) {
-      RemoveEntryList(&deviceEntry->ListEntry);
-      InitializeListHead(&deviceEntry->ListEntry);
-      DokanFree(deviceEntry);
-    }
-  }
-
-  DOKAN_LOG_("Total devices to delete in the list %lu", totalCount);
-
-  ExReleaseResourceLite(&dokanGlobal->Resource);
+  ExReleaseResourceLite(&Dcb->Resource);
   KeLeaveCriticalRegion();
-}
 
-KSTART_ROUTINE DokanDeleteDeviceThread;
-VOID DokanDeleteDeviceThread(__in PVOID pdokanGlobal)
-/*++
-
-Routine Description:
-
-checks wheter pending IRP is timeout or not each DOKAN_CHECK_INTERVAL
-
---*/
-{
-  NTSTATUS status;
-  KTIMER timer;
-  PVOID pollevents[2];
-  LARGE_INTEGER timeout = {0};
-  BOOLEAN waitObj = TRUE;
-  PDOKAN_GLOBAL dokanGlobal = pdokanGlobal;
-
-  DOKAN_LOG("Start");
-
-  KeInitializeTimerEx(&timer, SynchronizationTimer);
-
-  pollevents[0] = (PVOID)&dokanGlobal->KillDeleteDeviceEvent;
-  pollevents[1] = (PVOID)&timer;
-
-  KeSetTimerEx(&timer, timeout, DOKAN_CHECK_INTERVAL, NULL);
-
-  while (waitObj) {
-    status = KeWaitForMultipleObjects(2, pollevents, WaitAny, Executive,
-                                      KernelMode, FALSE, NULL, NULL);
-
-    if (!NT_SUCCESS(status) || status == STATUS_WAIT_0) {
-      DOKAN_LOG("Catched KillEvent");
-      // KillEvent or something error is occurred
-      waitObj = FALSE;
-    } else {
-      DeleteDeviceDelayed(dokanGlobal);
-    }
+  if (state == DcbMountMounting || state == DcbMountMounted) {
+    KeWaitForSingleObject(&Dcb->MountAttemptDoneEvent, Executive, KernelMode,
+                          FALSE, NULL);
+    state = ReadAcquire(&Dcb->MountState);
+  }
+  if (state == DcbMountMounted) {
+    KeSetEvent(&Dcb->MountCompletedEvent, 0, FALSE);
+    IoReleaseRemoveLock(&Dcb->RemoveLock, &lockTag);
+    DokanUnmount(NULL, Dcb);
+    return;
   }
 
-  KeCancelTimer(&timer);
-
-  DOKAN_LOG("Stop");
-
-  PsTerminateSystemThread(STATUS_SUCCESS);
+  if (InterlockedCompareExchange(&Dcb->UnmountedReleaseStarted, 1, 0) != 0) {
+    IoReleaseRemoveLock(&Dcb->RemoveLock, &lockTag);
+    return;
+  }
+  (VOID) DokanAdvanceDcbCondition(Dcb, DcbDismounting);
+  DokanDrainPullIrpQueue(Dcb);
+  DokanStopEventNotificationThread(Dcb);
+  DokanRemoveMountEntryByDeviceName(Dcb->Global, Dcb->DiskDeviceName);
+  KeSetEvent(&Dcb->MountCompletedEvent, 0, FALSE);
+  IoReleaseRemoveLockAndWait(&Dcb->RemoveLock, &lockTag);
+  DokanDeleteDcb(Dcb);
 }
 
-NTSTATUS
-DokanStartDeleteDeviceThread(__in PDOKAN_GLOBAL dokanGlobal) {
-  return DokanStartSystemThread(
-      (PKSTART_ROUTINE)DokanDeleteDeviceThread, dokanGlobal,
-      &dokanGlobal->KillDeleteDeviceEvent, &dokanGlobal->DeviceDeleteThread);
+static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
+  PDokanDCB dcb = Vcb->Dcb;
+  PDEVICE_OBJECT volDeviceObject = Vcb->DeviceObject;
+  PDEVICE_OBJECT targetDeviceObject = Vcb->TargetDeviceObject;
+
+  DOKAN_LOG_("Deleting VCB %p (FCB alloc=%ld free=%ld, CCB alloc=%ld free=%ld)",
+             Vcb, Vcb->FcbAllocated, Vcb->FcbFreed, Vcb->CcbAllocated,
+             Vcb->CcbFreed);
+
+  CleanDokanLogEntry(Vcb);
+  InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, NULL);
+  if (Vcb->DismountWorkItem != NULL) {
+    IoFreeWorkItem(Vcb->DismountWorkItem);
+    Vcb->DismountWorkItem = NULL;
+  }
+  FsRtlTeardownPerStreamContexts(&Vcb->PreStartFileHeader);
+  FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader);
+  FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
+  ExDeleteResourceLite(&Vcb->Resource);
+
+  IoDeleteDevice(volDeviceObject);
+  DokanDeleteDcb(dcb);
+  if (targetDeviceObject != NULL) {
+    ObDereferenceObject(targetDeviceObject);
+  }
+}
+
+// Caller must hold Vcb->Global->VcbListLock exclusively inside a critical
+// region. Returns TRUE iff this call transitioned Vcb from VcbDismounted to
+// VcbDeleted and unlinked it from VcbList (transferring sole deletion ownership
+// to the caller). Otherwise, if OpenFileCount == 0 and a VPB reference still
+// remains, claims the single-shot DismountWorkItem into *RetryWorkItem when
+// requested.
+static BOOLEAN DokanTryClaimVcbDeletionLocked(
+    __in PDokanVCB Vcb,
+    _Outptr_opt_result_maybenull_ PIO_WORKITEM *RetryWorkItem) {
+  ASSERT(KeAreApcsDisabled());
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Global->VcbListLock));
+  if (RetryWorkItem != NULL) {
+    *RetryWorkItem = NULL;
+  }
+  if (ReadAcquire(&Vcb->Condition) != VcbDismounted) {
+    return FALSE;
+  }
+
+  DokanVCBLockRW(Vcb);
+  if (ReadAcquire(&Vcb->OpenFileCount) != 0) {
+    DokanVCBUnlock(Vcb);
+    return FALSE;
+  }
+
+  PVPB vpb = Vcb->Vpb;
+  ULONG vpbRefs = 0;
+  BOOLEAN vpbReady = TRUE;
+  if (vpb != NULL) {
+    BOOLEAN triggerSerialized =
+        (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Vcb->Dcb
+                                   ->MountTriggerSerialized) != FALSE);
+    KIRQL vpbIrql;
+    IoAcquireVpbSpinLock(&vpbIrql);
+    if (vpb->DeviceObject == Vcb->DeviceObject) {
+      if (FlagOn(vpb->Flags, VPB_MOUNTED)) {
+        Vcb->VpbMountedObserved = TRUE;
+        ClearFlag(vpb->Flags, VPB_MOUNTED);
+      }
+      // Re-assert unconditionally because IopMountInitializeVpb overwrites
+      // Vpb->Flags when setting VPB_MOUNTED, clearing an earlier
+      // VPB_REMOVE_PENDING even if VPB references are still nonzero.
+      SetFlag(vpb->Flags, VPB_REMOVE_PENDING);
+      vpbReady = (BOOLEAN)(Vcb->VpbMountedObserved || triggerSerialized);
+      vpbRefs = vpb->ReferenceCount;
+      if (vpbReady && vpbRefs == 0) {
+        vpb->DeviceObject = NULL;
+      }
+    }
+    IoReleaseVpbSpinLock(vpbIrql);
+  }
+  if (vpbReady && vpbRefs == 0) {
+    InterlockedExchange(&Vcb->Condition, VcbDeleted);
+    RemoveEntryList(&Vcb->VcbLinks);
+    InitializeListHead(&Vcb->VcbLinks);
+    DokanVCBUnlock(Vcb);
+    return TRUE;
+  }
+  DokanVCBUnlock(Vcb);
+
+  if (RetryWorkItem != NULL && Vcb->DismountWorkItem != NULL) {
+    *RetryWorkItem = Vcb->DismountWorkItem;
+    Vcb->DismountWorkItem = NULL;
+  }
+  return FALSE;
+}
+
+static IO_WORKITEM_ROUTINE_EX DokanDismountRetryWorkItem;
+static VOID DokanDismountRetryWorkItem(_In_ PVOID IoObject,
+                                       _In_opt_ PVOID Context,
+                                       _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  PDEVICE_OBJECT volDeviceObject = (PDEVICE_OBJECT)Context;
+  IoFreeWorkItem(IoWorkItem);
+  if (volDeviceObject == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  FsRtlEnterFileSystem();
+  DokanCheckForDismount((PDokanVCB)volDeviceObject->DeviceExtension);
+  FsRtlExitFileSystem();
+  ObDereferenceObject(volDeviceObject);
+}
+
+BOOLEAN DokanCheckForDismount(__in PDokanVCB Vcb) {
+  // Lock-free fast path avoids acquiring VcbListLock under Fcb->MainResource
+  // if CcPurgeCacheSection triggers a recursive IRP_MJ_CLOSE during
+  // VcbDismountInProgress.
+  if (ReadAcquire(&Vcb->Condition) != VcbDismounted) {
+    return FALSE;
+  }
+
+  PDOKAN_GLOBAL dokanGlobal = Vcb->Global;
+  PIO_WORKITEM retryWorkItem = NULL;
+  PDEVICE_OBJECT volDeviceObject = NULL;
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceExclusiveLite(&dokanGlobal->VcbListLock, TRUE);
+  BOOLEAN deleteVcb = DokanTryClaimVcbDeletionLocked(Vcb, &retryWorkItem);
+  if (!deleteVcb && retryWorkItem != NULL) {
+    volDeviceObject = Vcb->DeviceObject;
+    ObReferenceObject(volDeviceObject);
+  }
+  ExReleaseResourceLite(&dokanGlobal->VcbListLock);
+  KeLeaveCriticalRegion();
+
+  if (deleteVcb) {
+    DokanDeleteVcb(Vcb);
+    return TRUE;
+  }
+  if (retryWorkItem != NULL) {
+    IoQueueWorkItemEx(retryWorkItem, DokanDismountRetryWorkItem,
+                      DelayedWorkQueue, volDeviceObject);
+  }
+  return FALSE;
+}
+
+VOID DokanReleaseVcbOpenRef(__in PDokanVCB Vcb) {
+  if (Vcb == NULL) {
+    return;
+  }
+  for (;;) {
+    LONG cur = ReadAcquire(&Vcb->OpenFileCount);
+    ASSERT(cur > 0);
+    if (cur <= 0) {
+      return;
+    }
+    if (cur > 1) {
+      if (InterlockedCompareExchange(&Vcb->OpenFileCount, cur - 1, cur) ==
+          cur) {
+        return;
+      }
+      continue;
+    }
+    PDEVICE_OBJECT volDeviceObject = Vcb->DeviceObject;
+    ObReferenceObject(volDeviceObject);
+    if (InterlockedCompareExchange(&Vcb->OpenFileCount, 0, 1) == 1) {
+      DokanCheckForDismount(Vcb);
+      ObDereferenceObject(volDeviceObject);
+      return;
+    }
+    ObDereferenceObject(volDeviceObject);
+  }
+}
+
+#define DOKAN_SCAN_VCB_BATCH_SIZE 16
+
+VOID DokanScanForDismountedVcb(__in_opt PDOKAN_GLOBAL DokanGlobal) {
+  if (DokanGlobal == NULL) {
+    return;
+  }
+  for (;;) {
+    PDokanVCB batch[DOKAN_SCAN_VCB_BATCH_SIZE];
+    ULONG count = 0;
+
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&DokanGlobal->VcbListLock, TRUE);
+    for (PLIST_ENTRY entry = DokanGlobal->VcbList.Flink, next = entry->Flink;
+         entry != &DokanGlobal->VcbList && count < DOKAN_SCAN_VCB_BATCH_SIZE;
+         entry = next, next = entry->Flink) {
+      PDokanVCB vcb = CONTAINING_RECORD(entry, DokanVCB, VcbLinks);
+      if (DokanTryClaimVcbDeletionLocked(vcb, /*RetryWorkItem=*/NULL)) {
+        batch[count++] = vcb;
+      }
+    }
+    ExReleaseResourceLite(&DokanGlobal->VcbListLock);
+    KeLeaveCriticalRegion();
+
+    for (ULONG i = 0; i < count; ++i) {
+      DokanDeleteVcb(batch[i]);
+    }
+    if (count < DOKAN_SCAN_VCB_BATCH_SIZE) {
+      break;
+    }
+  }
 }
 
 // Caller must hold DokanGlobal->MountPointListLock exclusively inside a
@@ -785,8 +894,31 @@ static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
   return mountEntry;
 }
 
-VOID RemoveMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
-                      __in PDOKAN_CONTROL DokanControl) {
+static BOOLEAN CopyDiskDeviceNameToBuffer(
+    __in_opt PUNICODE_STRING DiskDeviceName,
+    _Out_writes_z_(RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR))
+        PWCHAR OutBuffer) {
+  RtlZeroMemory(OutBuffer, RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName));
+  if (DiskDeviceName == NULL || DiskDeviceName->Buffer == NULL ||
+      DiskDeviceName->Length == 0 ||
+      (DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
+      DiskDeviceName->Length >
+          RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
+    OutBuffer[0] = L'\0';
+    return FALSE;
+  }
+  RtlCopyMemory(OutBuffer, DiskDeviceName->Buffer, DiskDeviceName->Length);
+  OutBuffer[DiskDeviceName->Length / sizeof(WCHAR)] = L'\0';
+  return TRUE;
+}
+
+VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
+                                       __in PUNICODE_STRING DiskDeviceName) {
+  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)];
+  if (!CopyDiskDeviceNameToBuffer(DiskDeviceName, deviceName)) {
+    return;
+  }
+
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
 
@@ -794,9 +926,9 @@ VOID RemoveMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   // canonical MountPointListLock -> MOUNT_ENTRY.Resource lock order without
   // racing a concurrent FindMountEntry caller.
   PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
-      DokanGlobal, DokanControl->MountPoint, DokanControl->SessionId,
-      DokanControl->DeviceName, /*ExclusiveLock=*/TRUE);
-  if (!mountEntry) {
+      DokanGlobal, L"", DOKAN_GLOBAL_SESSION_ID, deviceName,
+      /*ExclusiveLock=*/TRUE);
+  if (mountEntry == NULL) {
     // Already removed
     ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
     KeLeaveCriticalRegion();
@@ -828,120 +960,74 @@ _Ret_maybenull_ PDEVICE_OBJECT DokanTryReferenceVcbDevice(__in PDokanDCB Dcb) {
   return volDeviceObject;
 }
 
-static BOOLEAN IsVcbVpbMounted(__in PDEVICE_OBJECT DiskDeviceObject) {
-  KIRQL oldIrql;
-  IoAcquireVpbSpinLock(&oldIrql);
-  PVPB vpb = DiskDeviceObject->Vpb;
-  BOOLEAN mounted = (vpb != NULL) ? IsFlagOn(vpb->Flags, VPB_MOUNTED) : TRUE;
-  IoReleaseVpbSpinLock(oldIrql);
-  return mounted;
-}
-
 BOOLEAN IsMounted(__in PDEVICE_OBJECT DeviceObject) {
-  if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL)
+  if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL) {
     return FALSE;
+  }
 
-  PDokanDCB dcb = DeviceObject->DeviceExtension;
-  if (GetIdentifierType(dcb) == DCB) {
+  FSD_IDENTIFIER_TYPE type = GetIdentifierType(DeviceObject->DeviceExtension);
+  if (type == DCB) {
+    PDokanDCB dcb = DeviceObject->DeviceExtension;
+    if (ReadAcquire(&dcb->Condition) != DcbActive) {
+      return FALSE;
+    }
     UCHAR lockTag = 0;
     if (!NT_SUCCESS(IoAcquireRemoveLock(&dcb->RemoveLock, &lockTag))) {
       return FALSE;
     }
     PDokanVCB vcb =
         (PDokanVCB)ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb);
-    BOOLEAN mounted = (vcb != NULL && GetIdentifierType(vcb) == VCB &&
-                       IsFlagOn(vcb->Flags, VCB_MOUNTED)) &&
-                      IsVcbVpbMounted(DeviceObject);
+    BOOLEAN mounted = (BOOLEAN)(vcb != NULL && GetIdentifierType(vcb) == VCB &&
+                                ReadAcquire(&vcb->Condition) == VcbGood);
     IoReleaseRemoveLock(&dcb->RemoveLock, &lockTag);
     return mounted;
   }
 
-  PDokanVCB vcb = DeviceObject->DeviceExtension;
-  if (GetIdentifierType(vcb) != VCB || !IsFlagOn(vcb->Flags, VCB_MOUNTED)) {
-    return FALSE;
+  if (type == VCB) {
+    PDokanVCB vcb = DeviceObject->DeviceExtension;
+    return (BOOLEAN)(ReadAcquire(&vcb->Condition) == VcbGood);
   }
-  return IsVcbVpbMounted(vcb->Dcb->DeviceObject);
+  return FALSE;
 }
 
 BOOLEAN IsDeletePending(__in PDEVICE_OBJECT DeviceObject) {
-  PDokanDCB dcb;
-
-  if (DeviceObject == NULL) {
-    DOKAN_LOG("DeviceObject is null");
+  if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL) {
     return TRUE;
   }
 
-  if (DeviceObject->Vpb == NULL && DeviceObject->DeviceExtension == NULL &&
-      DeviceObject->Characteristics == 0) {
-    DOKAN_LOG("This device seems to be deleted");
-    return TRUE;
+  FSD_IDENTIFIER_TYPE type = GetIdentifierType(DeviceObject->DeviceExtension);
+  if (type == DCB) {
+    PDokanDCB dcb = DeviceObject->DeviceExtension;
+    return (BOOLEAN)(ReadAcquire(&dcb->Condition) >= DcbDeletePending);
   }
-
-  dcb = DeviceObject->DeviceExtension;
-  if (dcb == NULL)
-    return TRUE;
-
-  if (GetIdentifierType(dcb) == DCB) {
-
-    if (IsFlagOn(dcb->Flags, DCB_DELETE_PENDING)) {
-      DOKAN_LOG("Delete is pending for this device");
-      return TRUE;
-    }
+  if (type == VCB) {
+    PDokanVCB vcb = DeviceObject->DeviceExtension;
+    return (BOOLEAN)(ReadAcquire(&vcb->Condition) >= VcbDismounted);
   }
-
-  if (DeviceObject->DeviceObjectExtension &&
-      DeviceObject->DeviceObjectExtension->ExtensionFlags &
-          (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING | DOE_REMOVE_PENDING |
-           DOE_REMOVE_PROCESSED)) {
-    DOKAN_LOG("This device is deleted");
-    return TRUE;
-  }
-
   return FALSE;
 }
 
 BOOLEAN IsUnmountPending(__in PDEVICE_OBJECT DeviceObject) {
-
-  PDokanVCB vcb;
-  PDokanDCB dcb;
-
-  if (DeviceObject == NULL)
+  if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL) {
     return FALSE;
-
-  dcb = DeviceObject->DeviceExtension;
-
-  if (dcb == NULL)
-    return FALSE;
-
-  if (GetIdentifierType(dcb) == DCB) {
-    PDEVICE_OBJECT referencedVol = DokanTryReferenceVcbDevice(dcb);
-    if (referencedVol == NULL) {
-      return IsDeletePending(DeviceObject);
-    }
-    BOOLEAN pending = IsDeletePending(DeviceObject) ||
-                      IsUnmountPendingVcb(referencedVol->DeviceExtension);
-    ObDereferenceObjectDeferDelete(referencedVol);
-    return pending;
   }
-  vcb = DeviceObject->DeviceExtension;
-  return IsDeletePending(DeviceObject) || IsUnmountPendingVcb(vcb);
+
+  FSD_IDENTIFIER_TYPE type = GetIdentifierType(DeviceObject->DeviceExtension);
+  if (type == DCB) {
+    PDokanDCB dcb = DeviceObject->DeviceExtension;
+    return (BOOLEAN)(ReadAcquire(&dcb->Condition) >= DcbDismounting);
+  }
+  if (type == VCB) {
+    return IsUnmountPendingVcb(DeviceObject->DeviceExtension);
+  }
+  return IsDeletePending(DeviceObject);
 }
 
 BOOLEAN IsUnmountPendingVcb(__in PDokanVCB vcb) {
-
-  if (vcb == NULL) {
+  if (vcb == NULL || GetIdentifierType(vcb) != VCB) {
     return FALSE;
   }
-
-  if (GetIdentifierType(vcb) == VCB) {
-    if (IsFlagOn(vcb->Flags, VCB_DISMOUNT_PENDING)) {
-      DOKAN_LOG("Volume is dismounting");
-      return TRUE;
-    }
-    return IsDeletePending(vcb->Dcb->DeviceObject);
-  }
-
-  return FALSE;
+  return (BOOLEAN)(ReadAcquire(&vcb->Condition) >= VcbDismountInProgress);
 }
 
 // clang-format off
@@ -974,16 +1060,10 @@ PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
                                   __in BOOLEAN ExclusiveLock) {
   // clang-format on
   ASSERT(KeAreApcsDisabled());
-  if (DiskDeviceName == NULL || DiskDeviceName->Buffer == NULL ||
-      DiskDeviceName->Length == 0 ||
-      (DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
-      DiskDeviceName->Length >
-          RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
+  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)];
+  if (!CopyDiskDeviceNameToBuffer(DiskDeviceName, deviceName)) {
     return NULL;
   }
-  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)] =
-      {0};
-  RtlCopyMemory(deviceName, DiskDeviceName->Buffer, DiskDeviceName->Length);
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
   PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
       DokanGlobal, L"", DOKAN_GLOBAL_SESSION_ID, deviceName, ExclusiveLock);
@@ -1075,6 +1155,8 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
                              RequestContext->Irp->RequestorMode);
 
   ULONG sessionId = GetCurrentSessionId(RequestContext);
+
+  DokanScanForDismountedVcb(RequestContext->DokanGlobal);
 
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(
@@ -1210,7 +1292,7 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   dokanGlobal->DriverVersion = DOKAN_DRIVER_VERSION;
 
   InitializeListHead(&dokanGlobal->MountPointList);
-  InitializeListHead(&dokanGlobal->DeviceDeleteList);
+  InitializeListHead(&dokanGlobal->VcbList);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   ExInitializeFastMutex(&dokanGlobal->SessionMountPointLock);
   InitializeListHead(&dokanGlobal->SessionMountPointList);
@@ -1218,9 +1300,14 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
   status = ExInitializeResourceLite(&dokanGlobal->Resource);
   BOOLEAN resourceInit = NT_SUCCESS(status);
+  BOOLEAN vcbListLockInit = FALSE;
   BOOLEAN mountPointLockInit = FALSE;
   BOOLEAN mountManagerLockInit = FALSE;
   if (resourceInit) {
+    status = ExInitializeResourceLite(&dokanGlobal->VcbListLock);
+    vcbListLockInit = NT_SUCCESS(status);
+  }
+  if (vcbListLockInit) {
     status = ExInitializeResourceLite(&dokanGlobal->MountPointListLock);
     mountPointLockInit = NT_SUCCESS(status);
   }
@@ -1234,6 +1321,9 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
     if (mountPointLockInit) {
       ExDeleteResourceLite(&dokanGlobal->MountPointListLock);
     }
+    if (vcbListLockInit) {
+      ExDeleteResourceLite(&dokanGlobal->VcbListLock);
+    }
     if (resourceInit) {
       ExDeleteResourceLite(&dokanGlobal->Resource);
     }
@@ -1246,20 +1336,6 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
 
   dokanGlobal->Identifier.Type = DGL;
   dokanGlobal->Identifier.Size = sizeof(DOKAN_GLOBAL);
-
-  KeInitializeEvent(&dokanGlobal->KillDeleteDeviceEvent, NotificationEvent,
-                    FALSE);
-  status = DokanStartDeleteDeviceThread(dokanGlobal);
-  if (!NT_SUCCESS(status)) {
-    ExDeleteResourceLite(&dokanGlobal->Resource);
-    ExDeleteResourceLite(&dokanGlobal->MountPointListLock);
-    ExDeleteResourceLite(&dokanGlobal->MountManagerLock);
-    IoDeleteSymbolicLink(&symbolicLinkName);
-    IoDeleteDevice(fsDiskDeviceObject);
-    IoDeleteDevice(fsCdDeviceObject);
-    IoDeleteDevice(deviceObject);
-    return status;
-  }
   //
   // Request direct I/O user-buffer access method.
   //
@@ -1323,7 +1399,7 @@ VOID DokanCreateMountPoint(__in PDokanDCB Dcb) {
     DokanLogInfo(&logger, L"Mount point string is empty.");
     return;
   }
-  if (Dcb->UseMountManager) {
+  if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) != FALSE) {
     DokanSendVolumeCreatePoint(Dcb->DriverObject, Dcb->DiskDeviceName,
                                mountPoint);
   } else {
@@ -1398,7 +1474,9 @@ static VOID DeleteDirectoryReparseMountPoint(
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb) {
   DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
-  BOOLEAN useMountManager = (BOOLEAN)(Dcb->UseMountManager != 0);
+  BOOLEAN useMountManager =
+      (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) !=
+                FALSE);
   BOOLEAN hasMountPoint = FALSE;
   BOOLEAN isDriveLetter = FALSE;
   BOOLEAN hasPersistentLink = FALSE;
@@ -1427,23 +1505,26 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
   ExReleaseResourceLite(&Dcb->Resource);
   KeLeaveCriticalRegion();
 
-  if (!hasMountPoint) {
-    return;
-  }
   if (useMountManager) {
-    Dcb->UseMountManager = FALSE;  // To avoid recursive call
-    if (isDriveLetter) {
+    WriteRelease8((CHAR volatile *)&Dcb->UseMountManager,
+                  (CHAR)FALSE);  // To avoid recursive call
+    if (hasMountPoint && !isDriveLetter && hasPersistentLink) {
+      DeleteDirectoryReparseMountPoint(RequestContext, Dcb, mountPoint,
+                                       copyStatus, &logger);
+    } else {
       DokanLogInfo(&logger,
                    L"Issuing a clean mount manager delete for device \"%wZ\"",
                    Dcb->DiskDeviceName);
       // This is the correct way to do it. It makes the mount manager forget
-      // the volume rather than leaving a do-not-assign record.
+      // the volume rather than leaving a do-not-assign record (including when
+      // MountPoint is empty or DcbDismounting raced IOCTL_MOUNTDEV_LINK_CREATED
+      // before PersistentSymbolicLinkName was recorded).
       DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
-    } else if (hasPersistentLink) {
-      DeleteDirectoryReparseMountPoint(RequestContext, Dcb, mountPoint,
-                                       copyStatus, &logger);
     }
     DokanFreeUnicodeString(mountPoint);
+    return;
+  }
+  if (!hasMountPoint) {
     return;
   }
   if (!NT_SUCCESS(copyStatus) || mountPoint == NULL) {
@@ -1633,6 +1714,8 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     dcb->SessionId = SessionId;
     KeInitializeEvent(&dcb->KillEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dcb->ForceTimeoutEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&dcb->MountAttemptDoneEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&dcb->MountCompletedEvent, NotificationEvent, FALSE);
     IoInitializeRemoveLock(&dcb->RemoveLock, TAG, 0, 0);
     ExInitializeRundownProtection(&dcb->CancelWorkRundown);
     //
@@ -1672,10 +1755,11 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     dcb->CacheManagerNoOpCallbacks.ReleaseFromReadAhead = &DokanNoOpRelease;
 
     dcb->MountGlobally = MountGlobally;
-    dcb->UseMountManager = UseMountManager;
-    if (mountPointBuf[0] != L'\0' && isNetworkFileSystem) {
-      dcb->UseMountManager = FALSE;
-    }
+    BOOLEAN effectiveUseMountManager =
+        (BOOLEAN)(UseMountManager &&
+                  !(mountPointBuf[0] != L'\0' && isNetworkFileSystem));
+    WriteRelease8((CHAR volatile *)&dcb->UseMountManager,
+                  (CHAR)effectiveUseMountManager);
 
     dcb->DiskDeviceName = DokanAllocateUnicodeString(diskDeviceNameBuf);
     dcb->SymbolicLinkName = DokanAllocateUnicodeString(symbolicLinkNameBuf);
@@ -1709,8 +1793,10 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     DokanLogInfo(&logger, L"SymbolicLink: \"%wZ\" -> \"%wZ\" created",
                  dcb->SymbolicLinkName, dcb->DiskDeviceName);
 
-    // Mark devices as initialized
-    diskDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+    // Leave DO_DEVICE_INITIALIZING set until DokanTriggerVolumeMountCallout
+    // clears it after DokanEventStart finishes initializing dcb, inserting the
+    // mount entry, starting the event notification thread, acquiring
+    // RemoveLock, and expanding the kernel stack.
 
     // Prepare the DOKAN_CONTROL struct that the caller will add to the mount
     // list.
@@ -1754,81 +1840,4 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
   }
 
   return status;
-}
-
-VOID DokanDeleteDeviceObject(__in_opt PREQUEST_CONTEXT RequestContext,
-                             __in PDokanDCB Dcb) {
-  PDokanVCB vcb;
-  DOKAN_CONTROL dokanControl;
-  PMOUNT_ENTRY mountEntry = NULL;
-  DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
-
-  PAGED_CODE();
-
-  UNREFERENCED_PARAMETER(RequestContext);
-
-  vcb = Dcb->Vcb;
-
-  if (Dcb->SymbolicLinkName == NULL) {
-    DokanLogInfo(&logger, L"Symbolic name already deleted.");
-    return;
-  }
-
-  DokanLogInfo(&logger, L"Deleting device object.");
-  RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
-  RtlCopyMemory(dokanControl.DeviceName, Dcb->DiskDeviceName->Buffer,
-                Dcb->DiskDeviceName->Length);
-  dokanControl.SessionId = Dcb->SessionId;
-  KeEnterCriticalRegion();
-  mountEntry =
-      FindMountEntry(Dcb->Global, &dokanControl, /*ExclusiveLock=*/FALSE);
-  if (mountEntry != NULL) {
-    ExReleaseResourceLite(&mountEntry->Resource);
-    KeLeaveCriticalRegion();
-    DokanMaybeDeregisterUncProvider(Dcb);
-    DokanLogInfo(&logger, L"Removing mount entry.");
-    RemoveMountEntry(Dcb->Global, &dokanControl);
-  } else {
-    KeLeaveCriticalRegion();
-    DOKAN_LOG_FINE_IRP(RequestContext, "Cannot found associated mount entry.");
-  }
-
-  if (Dcb->MountedDeviceInterfaceName.Buffer != NULL) {
-    DokanLogInfo(&logger,
-                 L"Changing interface state to false for mounted device \"%wZ\"",
-                 &Dcb->MountedDeviceInterfaceName);
-    IoSetDeviceInterfaceState(&Dcb->MountedDeviceInterfaceName, FALSE);
-
-    RtlFreeUnicodeString(&Dcb->MountedDeviceInterfaceName);
-    RtlInitUnicodeString(&Dcb->MountedDeviceInterfaceName, NULL);
-  }
-  if (Dcb->DiskDeviceInterfaceName.Buffer != NULL) {
-    DokanLogInfo(&logger,
-                 L"Changing interface state to false for disk device \"%wZ\"",
-                 &Dcb->DiskDeviceInterfaceName);
-    IoSetDeviceInterfaceState(&Dcb->DiskDeviceInterfaceName, FALSE);
-
-    RtlFreeUnicodeString(&Dcb->DiskDeviceInterfaceName);
-    RtlInitUnicodeString(&Dcb->DiskDeviceInterfaceName, NULL);
-  }
-
-  PDEVICE_OBJECT volumeDeviceObject = NULL;
-
-  if (vcb != NULL) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "FCB allocated: %d", vcb->FcbAllocated);
-    DOKAN_LOG_FINE_IRP(RequestContext, "FCB     freed: %d", vcb->FcbFreed);
-    DOKAN_LOG_FINE_IRP(RequestContext, "CCB allocated: %d", vcb->CcbAllocated);
-    DOKAN_LOG_FINE_IRP(RequestContext, "CCB     freed: %d", vcb->CcbFreed);
-
-    CleanDokanLogEntry(vcb);
-
-    DokanLogInfo(&logger, L"Deleting volume device object.");
-    volumeDeviceObject = vcb->DeviceObject;
-  } else if (InterlockedExchange(&Dcb->LogCacheCounted, 0) != 0) {
-    DecrementVcbLogCacheCount();
-  }
-
-  InsertDeviceToDelete(Dcb->Global, Dcb->DeviceObject, volumeDeviceObject);
-
-  DokanLogInfo(&logger, L"Finished deleting device.");
 }

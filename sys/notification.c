@@ -155,7 +155,7 @@ static __inline ULONGLONG DokanGetPullIrpDeadline(__in PIRP Irp) {
 static VOID DokanArmPullTimerLocked(__inout PDokanDCB Dcb, __in ULONGLONG Now,
                                     __in ULONGLONG Deadline) {
   ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
-  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) || Deadline == 0) {
+  if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending || Deadline == 0) {
     return;
   }
   if (Dcb->PullTimerDeadline != 0 && Dcb->PullTimerDeadline <= Deadline) {
@@ -191,9 +191,12 @@ static NTSTATUS DokanPullCsqInsertIrpEx(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
                                         _In_ PVOID InsertContext) {
   PDokanDCB dcb = CONTAINING_RECORD(Csq, DokanDCB, PullIrpCsq);
   PDOKAN_PULL_INSERT_CONTEXT ctx = (PDOKAN_PULL_INSERT_CONTEXT)InsertContext;
+  // Keep pull IRPs accepted until DokanDrainPullIrpQueue publishes
+  // DcbDeletePending under NotifyEvent.ListLock after DokanDeleteMountPoint
+  // completes so user mode does not observe teardown before the mount point
+  // symlink or drive letter is removed.
   if (ctx == NULL || ctx->Vcb == NULL ||
-      IsFlagOn(dcb->Flags, DCB_DELETE_PENDING) ||
-      IsUnmountPendingVcb(ctx->Vcb)) {
+      ReadAcquire(&dcb->Condition) >= DcbDeletePending) {
     Irp->IoStatus.Information = 0;
     return STATUS_NO_SUCH_DEVICE;
   }
@@ -252,7 +255,7 @@ static VOID DokanPullCsqRemoveIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp) {
 static PIRP DokanPullCsqPeekDeliver(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
                                     __inout PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
   if (!PeekCtx->EventEnqueued && !PeekCtx->EventDropped) {
-    if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING)) {
+    if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending) {
       PeekCtx->EventDropped = TRUE;
       Dcb->ActivePullPeek = NULL;
       return NULL;
@@ -261,7 +264,7 @@ static PIRP DokanPullCsqPeekDeliver(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
                    &PeekCtx->EventToEnqueue->ListEntry);
     PeekCtx->EventEnqueued = TRUE;
   }
-  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING) ||
+  if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending ||
       IsListEmpty(&Dcb->NotifyEvent.ListHead)) {
     Dcb->ActivePullPeek = NULL;
     return NULL;
@@ -278,7 +281,7 @@ static PIRP DokanPullCsqPeekDeliver(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
 
 static PIRP DokanPullCsqPeekExpire(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
                                    __inout PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
-  if (IsFlagOn(Dcb->Flags, DCB_DELETE_PENDING)) {
+  if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending) {
     Dcb->PullTimerDeadline = 0;
     return NULL;
   }
@@ -421,7 +424,7 @@ VOID DokanDrainPullIrpQueue(__inout PDokanDCB Dcb) {
   ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   KIRQL oldIrql;
   KeAcquireSpinLock(&Dcb->NotifyEvent.ListLock, &oldIrql);
-  SetLongFlag(Dcb->Flags, DCB_DELETE_PENDING);
+  (VOID) DokanAdvanceDcbCondition(Dcb, DcbDeletePending);
   KeReleaseSpinLock(&Dcb->NotifyEvent.ListLock, oldIrql);
 
   PIRP pullIrp = NULL;
@@ -758,36 +761,61 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanLogInfo(&logger, L"Entered event release.");
 
   vcb = DeviceObject->DeviceExtension;
-  if (GetIdentifierType(vcb) != VCB) {
+  if (vcb == NULL || GetIdentifierType(vcb) != VCB) {
     return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
                          L"VCB being released has wrong identifier type.");
   }
-  if (InterlockedCompareExchange(&vcb->ReleaseStarted, 1, 0) != 0 ||
-      IsDeletePending(vcb->Dcb->DeviceObject) || IsUnmountPendingVcb(vcb)) {
-    DokanLogInfo(&logger, L"Event release is already running for this volume.");
-    return STATUS_SUCCESS;
+  LONG prevCondition = InterlockedCompareExchange(
+      &vcb->Condition, VcbDismountInProgress, VcbGood);
+  if (prevCondition != VcbGood) {
+    DokanLogInfo(&logger, L"Event release skipped; VCB condition is %ld.",
+                 prevCondition);
+    return (prevCondition == VcbNotMounted) ? STATUS_DEVICE_BUSY
+                                            : STATUS_SUCCESS;
   }
   dcb = vcb->Dcb;
 
-  status = IoAcquireRemoveLock(&dcb->RemoveLock, RequestContext);
+  UCHAR removeLockTag = 0;
+  status = IoAcquireRemoveLock(&dcb->RemoveLock, &removeLockTag);
   if (!NT_SUCCESS(status)) {
     DokanLogError(&logger, status, L"IoAcquireRemoveLock failed in release.");
     return STATUS_DEVICE_REMOVED;
   }
 
-  // as first delete the mountpoint
-  // in case of MountManager some request because of delete
-  // must be handled properly
-  DokanDeleteMountPoint(RequestContext, dcb);
+  (VOID) DokanAdvanceDcbCondition(dcb, DcbDismounting);
 
-  // Mark the VCB dismounting first; DokanDrainPullIrpQueue below publishes
-  // DCB_DELETE_PENDING under NotifyEvent.ListLock before draining PullIrpCsq,
-  // preventing concurrent inserts, deliveries, or timer re-arms.
-  SetLongFlag(vcb->Flags, VCB_DISMOUNT_PENDING);
+  // Wait with no locks held until DokanMountVolume and DokanEventStart finish
+  // mount-point publication before clearing VPB_MOUNTED or deleting mount
+  // points. DokanTryClaimVcbDeletionLocked separately gates clearing
+  // Vpb->DeviceObject on VpbMountedObserved or dcb->MountTriggerSerialized in
+  // case a mount trigger failed before serializing behind IopMountVolume.
+  KeWaitForSingleObject(&dcb->MountAttemptDoneEvent, Executive, KernelMode,
+                        FALSE, NULL);
+  KeWaitForSingleObject(&dcb->MountCompletedEvent, Executive, KernelMode, FALSE,
+                        NULL);
+
+  if (vcb->Vpb != NULL) {
+    KIRQL vpbIrql;
+    IoAcquireVpbSpinLock(&vpbIrql);
+    if (vcb->Vpb->DeviceObject == vcb->DeviceObject) {
+      if (FlagOn(vcb->Vpb->Flags, VPB_MOUNTED)) {
+        vcb->VpbMountedObserved = TRUE;
+        ClearFlag(vcb->Vpb->Flags, VPB_MOUNTED);
+      }
+      SetFlag(vcb->Vpb->Flags, VPB_REMOVE_PENDING);
+    }
+    IoReleaseVpbSpinLock(vpbIrql);
+  }
+
+  // Delete the mount point while DcbDismounting still permits Mount Manager's
+  // 3-IOCTL allowlist on the disk device.
+  DokanDeleteMountPoint(RequestContext, dcb);
 
   DokanLogInfo(&logger, L"Starting unmount for device \"%wZ\"",
                dcb->DiskDeviceName);
 
+  // Publishes DcbDeletePending under NotifyEvent.ListLock before draining
+  // PullIrpCsq, preventing concurrent inserts, deliveries, or timer re-arms.
   DokanDrainPullIrpQueue(dcb);
 
   ReleasePendingIrp(&dcb->PendingIrp);
@@ -795,17 +823,24 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   ReleaseNotifyEvent(&dcb->NotifyEvent);
   DokanStopCheckThread(dcb);
   DokanStopEventNotificationThread(dcb);
-
   DokanStopFcbGarbageCollectorThread(vcb);
-  ClearLongFlag(vcb->Flags, VCB_MOUNTED);
 
-  // Wait for all in-flight cancel work items before tearing down device
-  // objects.
+  // Wait for all in-flight cancel work items before draining RemoveLock.
   ExWaitForRundownProtectionRelease(&dcb->CancelWorkRundown);
   DokanCleanupAllChangeNotificationWaiters(vcb);
-  IoReleaseRemoveLockAndWait(&dcb->RemoveLock, RequestContext);
+  IoReleaseRemoveLockAndWait(&dcb->RemoveLock, &removeLockTag);
+  // MatchesCachedMountAuth runs only under RemoveLock, so releasing cached
+  // token handles here at PASSIVE_LEVEL keeps ZwClose off APC_LEVEL closes.
+  DokanReleaseAuthContext(&dcb->AuthContext);
 
-  DokanDeleteDeviceObject(RequestContext, dcb);
+  DokanMaybeDeregisterUncProvider(dcb);
+  DokanRemoveMountEntryByDeviceName(dcb->Global, dcb->DiskDeviceName);
+  DokanDisableDeviceInterfacesAndSymlink(dcb);
+
+  DokanPurgeVolumeCachedSections(vcb);
+
+  InterlockedExchange(&vcb->Condition, VcbDismounted);
+  DokanCheckForDismount(vcb);
 
   DokanLogInfo(&logger, L"Finished event release.");
 
@@ -1454,18 +1489,34 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
                        "Caller is not authorized to release mount point %ws",
                        dokanControl.MountPoint);
     status = STATUS_ACCESS_DENIED;
-  } else if (volumeDeviceObject == NULL ||
-             IsDeletePending(volumeDeviceObject)) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
-    status = STATUS_DEVICE_REMOVED;
-  } else if (!IsMounted(volumeDeviceObject)) {
-    DOKAN_LOG_FINE_IRP(
-        RequestContext,
-        "Device is still not mounted, so an unmount not possible at this "
-        "point");
-    status = STATUS_DEVICE_BUSY;
+  } else if (volumeDeviceObject == NULL) {
+    if (dcb != NULL && ReadAcquire(&dcb->MountState) != DcbMountFailed &&
+        ReadAcquire(&dcb->Condition) < DcbDismounting) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Device is still mounting");
+      status = STATUS_DEVICE_BUSY;
+    } else {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
+      status = STATUS_DEVICE_REMOVED;
+    }
   } else {
-    status = DokanEventRelease(RequestContext, volumeDeviceObject);
+    PDokanVCB vcb = (PDokanVCB)volumeDeviceObject->DeviceExtension;
+    LONG condition = (vcb != NULL && GetIdentifierType(vcb) == VCB)
+                         ? ReadAcquire(&vcb->Condition)
+                         : VcbDeleted;
+    if (condition == VcbNotMounted) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Device is still not mounted, so an unmount is not possible at this "
+          "point");
+      status = STATUS_DEVICE_BUSY;
+    } else if (condition == VcbDismountInProgress) {
+      status = STATUS_SUCCESS;
+    } else if (condition == VcbDismounted || condition == VcbDeleted) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
+      status = STATUS_DEVICE_REMOVED;
+    } else {
+      status = DokanEventRelease(RequestContext, volumeDeviceObject);
+    }
   }
 
   if (diskDeviceObject != NULL && diskDeviceObject != volumeDeviceObject) {

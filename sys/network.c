@@ -308,6 +308,10 @@ NTSTATUS DokanDispatchNetworkRedirectorFsctl(
     __in PREQUEST_CONTEXT RequestContext) {
   // Forward disk-device FSCTLs that arrive on the network redirector volume
   // device object to DokanDiskUserFsRequest.
+  if (RequestContext->Vcb != NULL &&
+      ReadAcquire(&RequestContext->Vcb->Condition) >= VcbDismounted) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
   if (RequestContext->Dcb != NULL &&
       DokanIsNetworkFileSystem(RequestContext->Dcb->VolumeDeviceType)) {
     return DokanDiskUserFsRequest(RequestContext);
