@@ -453,7 +453,7 @@ stage_guest_files() {
     if [[ -d "$PAYLOAD_DIR/driver_test" ]]; then
       cp -r "$PAYLOAD_DIR/driver_test" "$stage/" || return 1
     fi
-    cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/" || return 1
+    cp "$SCRIPT_DIR/run_guest_tests.ps1" "$SCRIPT_DIR/GuestNativeHelpers.cs" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" "$SCRIPT_DIR/provisioning/verifier_helpers.ps1" "$stage/" || return 1
     if [[ -n "$VERIFIER_CFG_FILE" ]]; then
       cp "$VERIFIER_CFG_FILE" "$stage/verifier_config.env" || return 1
     fi
@@ -487,83 +487,11 @@ run_guest_with_watchdog() {
   TEST_TIMEOUT_REASON=""
 
   set +e
-  python3 - "$GUEST_TEST_TIMEOUT" "$GUEST_IDLE_TIMEOUT" "$reason_file" -- \
-      ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd" <<'PY'
-import os
-import select
-import subprocess
-import sys
-import time
-
-overall_timeout = int(sys.argv[1])
-idle_timeout = int(sys.argv[2])
-reason_file = sys.argv[3]
-assert sys.argv[4] == '--'
-cmd = sys.argv[5:]
-
-proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-)
-assert proc.stdout is not None
-fd = proc.stdout.fileno()
-start = time.monotonic()
-last_output = start
-timed_out_reason = None
-
-try:
-    while True:
-        now = time.monotonic()
-        elapsed = now - start
-        idle = now - last_output
-        if elapsed >= overall_timeout:
-            timed_out_reason = f'overall timeout ({overall_timeout}s)'
-            break
-        if idle_timeout > 0 and idle >= idle_timeout:
-            timed_out_reason = f'idle timeout ({idle_timeout}s without guest output)'
-            break
-
-        remaining = overall_timeout - elapsed
-        if idle_timeout > 0:
-            remaining = min(remaining, idle_timeout - idle)
-        wait_sec = min(1.0, max(0.05, remaining))
-
-        readable, _, _ = select.select([fd], [], [], wait_sec)
-        if readable:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-            last_output = time.monotonic()
-        elif proc.poll() is not None:
-            while True:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                sys.stdout.buffer.write(chunk)
-                sys.stdout.buffer.flush()
-            break
-finally:
-    if timed_out_reason is not None:
-        with open(reason_file, 'w', encoding='utf-8') as f:
-            f.write(timed_out_reason)
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    proc.stdout.close()
-
-if timed_out_reason is not None:
-    sys.exit(124)
-
-rc = proc.wait()
-sys.exit(rc if rc >= 0 else 128 + (-rc))
-PY
+  python3 -B "$SCRIPT_DIR/run_with_watchdog.py" \
+      --overall-timeout "$GUEST_TEST_TIMEOUT" \
+      --idle-timeout "$GUEST_IDLE_TIMEOUT" \
+      --reason-file "$reason_file" \
+      -- ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd"
   rc=$?
   set -e
 
@@ -594,47 +522,18 @@ has_hv_crash_log() {
 }
 
 # Prints concise C: free space, pagefile, CrashControl, and dump-related System events directly to
-# the job log when MEMORY.DMP is not collected after a crash, NMI, reset, or self-test. Queries each
-# provider separately so an unregistered provider never suppresses the rest and boot-time event
-# volume cannot push early crash-dump entries out of a fixed window.
+# the job log when MEMORY.DMP is not collected after a crash, NMI, reset, or self-test. Uses
+# collect_guest_diagnostics.ps1 -MissingDumpOnly staged into C:\ci\ (best-effort re-staging it if
+# C:\ci\ was wiped by a staging failure or lost before flush on a hard crash).
 log_missing_dump_diagnostics() {
-  local ps_cmd
-  read -r -d '' ps_cmd <<'PS' || true
-$drive = Get-PSDrive -Name C -ErrorAction SilentlyContinue
-if ($null -ne $drive) {
-  Write-Output ('C: FreeBytes={0} UsedBytes={1}' -f $drive.Free, $drive.Used)
-}
-$pf = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
-if ($pf.Count -eq 0) {
-  Write-Output 'PageFileUsage: (none)'
-} else {
-  foreach ($p in $pf) {
-    Write-Output ('PageFile: {0} AllocatedMB={1} PeakMB={2}' -f $p.Name, $p.AllocatedBaseSize, $p.PeakUsage)
-  }
-}
-$cc = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction SilentlyContinue
-if ($null -ne $cc) {
-  Write-Output ('CrashControl: CrashDumpEnabled={0} AutoReboot={1} AlwaysKeepMemoryDump={2} DumpFile={3}' -f $cc.CrashDumpEnabled, $cc.AutoReboot, $cc.AlwaysKeepMemoryDump, $cc.DumpFile)
-}
-$providers = @('volmgr', 'SaveDump', 'Microsoft-Windows-WER-SystemErrorReporting', 'Microsoft-Windows-Kernel-Power')
-$rawEvents = foreach ($prov in $providers) {
-  Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $prov } -MaxEvents 25 -ErrorAction SilentlyContinue
-}
-$events = @($rawEvents | Sort-Object TimeCreated -Descending | Select-Object -First 25)
-if ($events.Count -eq 0) {
-  Write-Output 'Crash-dump System events: (none)'
-} else {
-  foreach ($ev in $events) {
-    $ts = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('o') } else { '<n/a>' }
-    $msg = if ($null -ne $ev.Message) { ($ev.Message -replace '\r?\n', ' ').Trim() } else { '' }
-    if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) + '...' }
-    Write-Output ('[{0}] Id={1} Level={2} Provider={3} :: {4}' -f $ts, $ev.Id, $ev.LevelDisplayName, $ev.ProviderName, $msg)
-  }
-}
-PS
   log "Collecting crash-dump System events and C:/CrashControl state (MEMORY.DMP not collected)"
-  # shellcheck disable=SC2029 # PowerShell executed verbatim on the guest.
-  timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$ps_cmd" || true
+  if ! timeout 15 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 \
+      'if (-not (Test-Path -LiteralPath C:\ci\collect_guest_diagnostics.ps1 -PathType Leaf)) { New-Item -ItemType Directory -Force -Path C:\ci | Out-Null; exit 2 }' \
+      >/dev/null 2>&1; then
+    timeout 15 scp "${SCP_OPTS[@]}" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" \
+      'Administrator@127.0.0.1:C:/ci/collect_guest_diagnostics.ps1' >/dev/null 2>&1 || true
+  fi
+  timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 '& C:\ci\collect_guest_diagnostics.ps1 -MissingDumpOnly' || true
 }
 
 # Copies and compresses the newest non-empty minidump as MINIDUMP.DMP.7z when MEMORY.DMP is not

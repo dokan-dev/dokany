@@ -62,46 +62,6 @@ BOOT_MAX_ATTEMPTS="${BOOT_MAX_ATTEMPTS:-4}"
 BOOT_ATTEMPT_TIMEOUT="${BOOT_ATTEMPT_TIMEOUT:-60}"
 REBOOT_TIMEOUT="${REBOOT_TIMEOUT:-180}"
 
-case "$BENCH_PROFILE" in
-  quick|standard|full) ;;
-  *) echo "ERROR: invalid BENCH_PROFILE '$BENCH_PROFILE' (expected quick|standard|full)." >&2; exit 2 ;;
-esac
-case "$BENCH_MEMFS_CASE_INSENSITIVE" in
-  true|false) ;;
-  *) echo "ERROR: invalid BENCH_MEMFS_CASE_INSENSITIVE '$BENCH_MEMFS_CASE_INSENSITIVE' (expected true|false)." >&2; exit 2 ;;
-esac
-case "$BENCH_MIRROR_IMPERSONATE" in
-  true|false) ;;
-  *) echo "ERROR: invalid BENCH_MIRROR_IMPERSONATE '$BENCH_MIRROR_IMPERSONATE' (expected true|false)." >&2; exit 2 ;;
-esac
-if [[ ! "$BENCH_EXTRA_LABEL" =~ ^[A-Za-z0-9_-]+$ ]]; then
-  echo "ERROR: invalid BENCH_EXTRA_LABEL '$BENCH_EXTRA_LABEL'." >&2
-  exit 2
-fi
-if [[ ! "$BENCH_FILTER" =~ ^[A-Za-z0-9_.*,?-]*$ ]]; then
-  echo "ERROR: invalid BENCH_FILTER '$BENCH_FILTER'." >&2
-  exit 2
-fi
-if [[ -n "$BENCH_REPS" && ! "$BENCH_REPS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: BENCH_REPS must be a positive integer." >&2
-  exit 2
-fi
-if [[ -n "$BENCH_WARMUP_REPS" && ! "$BENCH_WARMUP_REPS" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: BENCH_WARMUP_REPS must be a non-negative integer." >&2
-  exit 2
-fi
-if [[ -n "$BENCH_TARGET_REP_MS" && ! "$BENCH_TARGET_REP_MS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: BENCH_TARGET_REP_MS must be a positive integer." >&2
-  exit 2
-fi
-if [[ -n "$BENCH_IO_FILE_MB" && ! "$BENCH_IO_FILE_MB" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: BENCH_IO_FILE_MB must be a positive integer." >&2
-  exit 2
-fi
-if [[ -n "$BENCH_SEED" && ! "$BENCH_SEED" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
-  echo "ERROR: invalid BENCH_SEED '$BENCH_SEED'." >&2
-  exit 2
-fi
 if [[ ! "$BENCH_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
     || [[ ! "$BENCH_IDLE_TIMEOUT" =~ ^[0-9]+$ ]] \
     || [[ ! "$BOOT_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] \
@@ -143,74 +103,7 @@ build_bench_config() {
     BENCH_DOKAN3_MEMFS_EXTRA_ARGS="$BENCH_DOKAN3_MEMFS_EXTRA_ARGS" \
     BENCH_DOKAN3_MIRROR_EXTRA_ARGS="$BENCH_DOKAN3_MIRROR_EXTRA_ARGS" \
     BENCH_EXTRA_LABEL="$BENCH_EXTRA_LABEL" \
-    python3 -B - "$CONFIG_JSON" <<'PY'
-import json
-import os
-import re
-import sys
-
-out_path = sys.argv[1]
-allowed_targets = {
-    'ntfs',
-    'dokan2_memfs',
-    'dokan2_mirror',
-    'dokan3_memfs',
-    'dokan3_mirror',
-}
-raw_targets = [t.strip() for t in os.environ['BENCH_TARGETS'].split(',') if t.strip()]
-targets = []
-seen = set()
-for t in raw_targets:
-  if t not in allowed_targets:
-    print(f"ERROR: invalid benchmark target '{t}'", file=sys.stderr)
-    sys.exit(2)
-  if t not in seen:
-    seen.add(t)
-    targets.append(t)
-if not targets:
-  print('ERROR: BENCH_TARGETS must contain at least one valid target.', file=sys.stderr)
-  sys.exit(2)
-
-token_re = re.compile(r'^[A-Za-z0-9_/:.=-]+$')
-
-def parse_extra(env_name: str) -> list[str]:
-  raw = os.environ.get(env_name, '').strip()
-  if not raw:
-    return []
-  tokens = raw.split()
-  for tok in tokens:
-    if not token_re.match(tok):
-      print(f"ERROR: unsafe token '{tok}' in {env_name}", file=sys.stderr)
-      sys.exit(2)
-  return tokens
-
-def opt_int(env_name: str) -> int | None:
-  val = os.environ.get(env_name, '').strip()
-  return int(val) if val else None
-
-cfg = {
-    'profile': os.environ['BENCH_PROFILE'],
-    'targets': targets,
-    'filter': os.environ['BENCH_FILTER'],
-    'reps': opt_int('BENCH_REPS'),
-    'warmup_reps': opt_int('BENCH_WARMUP_REPS'),
-    'target_rep_ms': opt_int('BENCH_TARGET_REP_MS'),
-    'io_file_mb': opt_int('BENCH_IO_FILE_MB'),
-    'seed': os.environ['BENCH_SEED'],
-    'memfs_case_insensitive': os.environ['BENCH_MEMFS_CASE_INSENSITIVE'] == 'true',
-    'mirror_impersonate': os.environ['BENCH_MIRROR_IMPERSONATE'] == 'true',
-    'dokan3_memfs_extra_args': parse_extra('BENCH_DOKAN3_MEMFS_EXTRA_ARGS'),
-    'dokan3_mirror_extra_args': parse_extra('BENCH_DOKAN3_MIRROR_EXTRA_ARGS'),
-    'extra_target_label': os.environ['BENCH_EXTRA_LABEL'],
-}
-with open(out_path, 'w', encoding='utf-8') as f:
-  json.dump(cfg, f, indent=2)
-  f.write('\n')
-
-need_v2 = any(t.startswith('dokan2_') for t in targets)
-need_v3 = any(t.startswith('dokan3_') for t in targets)
-print(f"{'true' if need_v2 else 'false'} {'true' if need_v3 else 'false'}")
-PY
+    python3 -B "$SCRIPT_DIR/write_bench_config.py" "$CONFIG_JSON"
   )"
   read -r NEED_V2 NEED_V3 <<< "$summary"
 }
@@ -389,78 +282,11 @@ run_guest_with_watchdog() {
   local guest_cmd="$1"
   local rc=0
   set +e
-  python3 -B - "$BENCH_TEST_TIMEOUT" "$BENCH_IDLE_TIMEOUT" -- \
-      ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd" <<'PY'
-import os
-import select
-import subprocess
-import sys
-import time
-
-overall_timeout = int(sys.argv[1])
-idle_timeout = int(sys.argv[2])
-assert sys.argv[3] == '--'
-cmd = sys.argv[4:]
-
-proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-)
-assert proc.stdout is not None
-fd = proc.stdout.fileno()
-start = time.monotonic()
-last_output = start
-timed_out = None
-
-try:
-  while True:
-    now = time.monotonic()
-    elapsed = now - start
-    idle = now - last_output
-    if elapsed >= overall_timeout:
-      timed_out = f'overall timeout ({overall_timeout}s)'
-      break
-    if idle_timeout > 0 and idle >= idle_timeout:
-      timed_out = f'idle timeout ({idle_timeout}s without guest output)'
-      break
-    remaining = overall_timeout - elapsed
-    if idle_timeout > 0:
-      remaining = min(remaining, idle_timeout - idle)
-    wait_sec = min(1.0, max(0.05, remaining))
-    readable, _, _ = select.select([fd], [], [], wait_sec)
-    if readable:
-      chunk = os.read(fd, 4096)
-      if not chunk:
-        break
-      sys.stdout.buffer.write(chunk)
-      sys.stdout.buffer.flush()
-      last_output = time.monotonic()
-    elif proc.poll() is not None:
-      while True:
-        chunk = os.read(fd, 4096)
-        if not chunk:
-          break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
-      break
-finally:
-  if timed_out is not None:
-    print(f'ERROR: benchmark VM timed out: {timed_out}', file=sys.stderr)
-    proc.terminate()
-    try:
-      proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-      proc.kill()
-      proc.wait()
-  proc.stdout.close()
-
-if timed_out is not None:
-  sys.exit(124)
-rc = proc.wait()
-sys.exit(rc if rc >= 0 else 128 + (-rc))
-PY
+  python3 -B "$SCRIPT_DIR/run_with_watchdog.py" \
+      --overall-timeout "$BENCH_TEST_TIMEOUT" \
+      --idle-timeout "$BENCH_IDLE_TIMEOUT" \
+      --timeout-prefix 'ERROR: benchmark VM timed out' \
+      -- ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$guest_cmd"
   rc=$?
   set -e
   return "$rc"

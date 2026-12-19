@@ -1,0 +1,1301 @@
+# Behavioral unit tests for Dokan CI and release PowerShell helpers.
+# Executed on Linux (pwsh) by scripts/ci/test_ci_scripts.sh.
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$workDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("dokan_ci_ps_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+Push-Location -LiteralPath (Resolve-Path (Join-Path -Path $PSScriptRoot -ChildPath '../..')).Path
+try {
+
+function Import-AstFunction {
+    param([string]$FilePath, [string]$FunctionName)
+    $resolved = (Resolve-Path $FilePath).Path
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$null, [ref]$null)
+    $fn = $ast.Find({
+        param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq $FunctionName
+    }, $true)
+    if ($null -eq $fn) { throw "$FunctionName not found in $FilePath" }
+    return $fn.Extent.Text
+}
+
+# 2b. Assert-CygwinGpgVerification (scripts/ci/install_cygwin.ps1)
+$cygText = Get-Content -LiteralPath (Resolve-Path 'scripts/ci/install_cygwin.ps1').Path -Raw
+$fprMatch = [regex]::Match($cygText, "CygwinKeyFingerprint\s*=\s*'([0-9A-F]{40})'")
+if (-not $fprMatch.Success) { throw 'CygwinKeyFingerprint constant not found in scripts/ci/install_cygwin.ps1' }
+$script:CygwinKeyFingerprint = $fprMatch.Groups[1].Value
+$keyId = $script:CygwinKeyFingerprint.Substring($script:CygwinKeyFingerprint.Length - 16)
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/install_cygwin.ps1' -FunctionName 'Assert-CygwinGpgVerification')
+
+$goodOut = "[GNUPG:] GOODSIG $keyId Cygwin <cygwin@cygwin.com>`n[GNUPG:] VALIDSIG $($script:CygwinKeyFingerprint) 2026-11-01"
+Assert-CygwinGpgVerification -ExitCode 0 -StatusOutput $goodOut
+
+foreach ($badCase in @(
+    @{ Name = 'expired'; Rc = 0; Out = "[GNUPG:] EXPKEYSIG $keyId Cygwin`n[GNUPG:] VALIDSIG $($script:CygwinKeyFingerprint) 2026-11-01" },
+    @{ Name = 'revoked'; Rc = 0; Out = "[GNUPG:] REVKEYSIG $keyId Cygwin`n[GNUPG:] VALIDSIG $($script:CygwinKeyFingerprint) 2026-11-01" },
+    @{ Name = 'wrong-fpr'; Rc = 0; Out = "[GNUPG:] GOODSIG $keyId Cygwin`n[GNUPG:] VALIDSIG 0000000000000000000000000000000000000000 2026-11-01" },
+    @{ Name = 'nonzero-rc'; Rc = 1; Out = $goodOut }
+)) {
+    $threw = $false
+    try { Assert-CygwinGpgVerification -ExitCode $badCase.Rc -StatusOutput $badCase.Out } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-CygwinGpgVerification unexpectedly accepted $($badCase.Name)" }
+}
+Write-Output 'install_cygwin.ps1 Assert-CygwinGpgVerification unit tests passed.'
+
+# 2c. Import-DriverVerifierConfig / Assert-DriverVerifierSettings / Assert-DriverVerifierActive (scripts/ci/vm/provisioning/verifier_helpers.ps1)
+. (Resolve-Path 'scripts/ci/vm/provisioning/verifier_helpers.ps1').Path
+
+# Default floor config helper and strict missing-file check
+$defaultCfg = Get-DefaultDriverVerifierConfig
+if ($defaultCfg.Mode -ne 'standard_plus_flags' -or $defaultCfg.RequiredMask -ne [uint32]0x020209bb) {
+    throw "Unexpected default verifier config: $($defaultCfg | ConvertTo-Json -Compress)"
+}
+$missingErr = $null
+try { [void](Import-DriverVerifierConfig -Path (Join-Path -Path $workDir -ChildPath 'does_not_exist.env')) } catch { $missingErr = $_.Exception.Message }
+if ($null -eq $missingErr -or $missingErr -notmatch 'Required Driver Verifier config not found') {
+    throw "Import-DriverVerifierConfig missing-file error mismatch: '$missingErr'"
+}
+
+# Parse every checked-in per-OS env file dynamically so new OS files cannot skip validation.
+$expectedOsCfgs = @{
+    server2016 = @{ Mode = 'standard_plus_flags'; Mask = [uint32]0x02024bbb; Extra = [uint32]0x02004200; RuleClasses = @(); Rcs = @() }
+    server2019 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x02124bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 26, 34); Rcs = @(10, 15, 26) }
+    server2022 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34); Rcs = @(10, 15, 20, 26) }
+    server2025 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34, 37); Rcs = @(10, 15, 20, 26, 34, 37) }
+}
+$osEnvFiles = @(Get-ChildItem -Path 'scripts/ci/vm/os/*.env' -File | Sort-Object Name)
+if ($osEnvFiles.Count -lt $expectedOsCfgs.Count) {
+    throw "Expected at least $($expectedOsCfgs.Count) os/*.env files, found $($osEnvFiles.Count)."
+}
+foreach ($osFile in $osEnvFiles) {
+    $osId = $osFile.BaseName
+    $parsed = Import-DriverVerifierConfig -Path $osFile.FullName
+    if (-not $expectedOsCfgs.ContainsKey($osId)) {
+        continue
+    }
+    $exp = $expectedOsCfgs[$osId]
+    if ($parsed.Mode -ne $exp.Mode -or $parsed.RequiredMask -ne $exp.Mask) {
+        throw "Unexpected verifier config for ${osId}: mode=$($parsed.Mode) mask=0x$($parsed.RequiredMask.ToString('x8'))"
+    }
+    if (($parsed.RuleClasses -join ',') -ne ($exp.RuleClasses -join ',')) {
+        throw "Unexpected RuleClasses for ${osId}: $($parsed.RuleClasses -join ',')"
+    }
+    if (($parsed.RequiredRuleClasses -join ',') -ne ($exp.Rcs -join ',')) {
+        throw "Unexpected RequiredRuleClasses for ${osId}: $($parsed.RequiredRuleClasses -join ',')"
+    }
+    if ($exp.ContainsKey('Extra') -and $parsed.ExtraFlags -ne $exp.Extra) {
+        throw "Unexpected ExtraFlags for ${osId}: 0x$($parsed.ExtraFlags.ToString('x8'))"
+    }
+    if ($exp.Mode -eq 'ruleclasses' -and $parsed.ExtraFlags -ne [uint32]0) {
+        throw "Expected zero ExtraFlags in ruleclasses mode for ${osId}: 0x$($parsed.ExtraFlags.ToString('x8'))"
+    }
+}
+
+foreach ($badEnv in @(
+    @{ Name = 'empty-file'; Body = "# comments only`n"; ExpectedError = 'contained no VERIFIER_\* settings' },
+    @{ Name = 'unknown-key'; Body = "VERIFIER_REQURIED_MASK=`"0x02124bbb`"`n"; ExpectedError = "Unknown Driver Verifier config key 'VERIFIER_REQURIED_MASK'" },
+    @{ Name = 'duplicate-key'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_MODE=`"ruleclasses`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Duplicate Driver Verifier config key 'VERIFIER_MODE'" },
+    @{ Name = 'missing-mode'; Body = "VERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_MODE'" },
+    @{ Name = 'missing-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_REQUIRED_MASK'" },
+    @{ Name = 'missing-extra-flags'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_EXTRA_FLAGS'" },
+    @{ Name = 'missing-req-rcs'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Missing required key 'VERIFIER_REQUIRED_RULE_CLASSES'" },
+    @{ Name = 'empty-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'Invalid hex mask for VERIFIER_REQUIRED_MASK' },
+    @{ Name = 'empty-mode'; Body = "VERIFIER_MODE=`"`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Unsupported VERIFIER_MODE ''" },
+    @{ Name = 'weak-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x000209bb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'weaker than common floor' },
+    @{ Name = 'bad-mode'; Body = "VERIFIER_MODE=`"bogus`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Unsupported VERIFIER_MODE 'bogus'" },
+    @{ Name = 'empty-rcs'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26`"`n"; ExpectedError = 'requires non-empty VERIFIER_RULE_CLASSES' },
+    @{ Name = 'extra-flags-in-rc-mode'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_EXTRA_FLAGS=`"0x02000000`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26`"`n"; ExpectedError = "VERIFIER_EXTRA_FLAGS is not valid when VERIFIER_MODE='ruleclasses'" },
+    @{ Name = 'rcs-in-flags-mode'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "VERIFIER_RULE_CLASSES is not valid when VERIFIER_MODE='standard_plus_flags'" },
+    @{ Name = 'extended-rc-in-flags-mode'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"37`"`n"; ExpectedError = 'entry 37 \(> 32\) is not supported' },
+    @{ Name = 'extra-flags-not-in-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02804200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'does not cover VERIFIER_EXTRA_FLAGS' },
+    @{ Name = 'rc-mask-under-covered'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 2 4 5 6 8 9 10 12 15 18 20 26 34`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"10 15 26`"`n"; ExpectedError = 'implied mask 0x021a4bbb does not match VERIFIER_REQUIRED_MASK 0x02124bbb' },
+    @{ Name = 'rc-mask-over-claimed'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 2 4 5 6 8 9 10 15 18 26 34`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"10 15 26`"`n"; ExpectedError = 'implied mask 0x021243bb does not match VERIFIER_REQUIRED_MASK 0x02124bbb' },
+    @{ Name = 'req-rc-not-in-rcs'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26 37`"`n"; ExpectedError = 'entry 37 is missing from VERIFIER_RULE_CLASSES' },
+    @{ Name = 'bad-hex'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"nothex`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'Invalid hex mask for VERIFIER_REQUIRED_MASK' },
+    @{ Name = 'bad-rc-range'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 99`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"1`"`n"; ExpectedError = 'Rule class 99 in VERIFIER_RULE_CLASSES is out of range' }
+)) {
+    $badPath = Join-Path -Path $workDir -ChildPath "bad_verifier_$($badEnv.Name).env"
+    [System.IO.File]::WriteAllText($badPath, $badEnv.Body, [System.Text.Encoding]::ASCII)
+    $errMsg = $null
+    try { [void](Import-DriverVerifierConfig -Path $badPath) } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Import-DriverVerifierConfig unexpectedly accepted $($badEnv.Name)" }
+    if ($errMsg -notmatch $badEnv.ExpectedError) { throw "Import-DriverVerifierConfig ($($badEnv.Name)) threw unexpected error '$errMsg' (expected /$($badEnv.ExpectedError)/)" }
+}
+
+$goodSettings2016 = "Verifier Flags: 0x02024bbb`r`n    [X] 0x00000001 Special pool.`r`n    [X] 0x00000200 Force pending I/O requests.`r`n    [X] 0x00004000 Invariant MDL checking for driver.`r`n    [X] 0x02000000 Code integrity checks.`r`n  Verified Drivers:`r`n    dokan3.sys`r`n"
+$goodSettings2022 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n  Verified Drivers:`n    dokan3.sys`n"
+$goodSettings2025 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000001 Special pool.`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n  Active Rule Classes:`n    10 - Force pending I/O requests.`n    15 - Invariant MDL checking for driver.`n    20 - DDI compliance checking (additional).`n    26 - Code integrity checks.`n    34 - WDF Verification.`n    37 - File System Filter verification.`n  Verified Drivers:`n    dokan3.sys`n"
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2016 -RequiredMask ([uint32]0x02024bbb) -RequiredRuleClasses @()
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2022 -RequiredMask ([uint32]0x021a4bbb) -RequiredRuleClasses @(10, 15, 20, 26)
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2025 -RequiredMask ([uint32]0x021a4bbb) -RequiredRuleClasses @(10, 15, 20, 26, 34, 37)
+
+foreach ($badCase in @(
+    @{ Name = 'empty'; Out = ''; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'did not contain Verifier Flags' },
+    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'missing required bits' },
+    @{ Name = 'unchecked-ddi-line'; Out = ($goodSettings2022 -replace '\[X\] 0x00080000', '[ ] 0x00080000'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26); ExpectedError = 'did not show \[X\] 0x00080000 enabled' },
+    @{ Name = 'missing-rc26'; Out = ($goodSettings2025 -replace '26 - Code integrity checks\.', '21 - Extended Verifier flags (internal).'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 26' },
+    @{ Name = 'missing-rc34'; Out = ($goodSettings2025 -replace '34 - WDF Verification\.', ''); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 34' },
+    @{ Name = 'missing-rc37'; Out = ($goodSettings2025 -replace '37 - File System Filter verification\.', ''); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 37' },
+    @{ Name = 'missing-rc-section-for-rc37'; Out = $goodSettings2022; Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing Active Rule Classes section' },
+    @{ Name = 'missing-force-pending'; Out = "Verifier Flags: 0x020249bb`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x02024bbb; Rcs = @(); ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-ddi-additional'; Out = ($goodSettings2022 -replace '0x021a4bbb', '0x02124bbb' -replace '\[X\] 0x00080000', '[ ] 0x00080000'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26); ExpectedError = 'missing required bits' },
+    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-driver'; Out = ($goodSettings2025 -replace 'dokan3\.sys', 'other.sys'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'did not list dokan3\.sys' }
+)) {
+    $errMsg = $null
+    try { Assert-DriverVerifierSettings -QuerySettingsOutput $badCase.Out -RequiredMask $badCase.Mask -RequiredRuleClasses $badCase.Rcs } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Assert-DriverVerifierSettings unexpectedly accepted $($badCase.Name)" }
+    if ($errMsg -notmatch $badCase.ExpectedError) { throw "Assert-DriverVerifierSettings ($($badCase.Name)) threw unexpected error '$errMsg' (expected /$($badCase.ExpectedError)/)" }
+}
+Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierSettings unit tests passed.'
+
+$goodQuery2016 = "Verifier Flags: 0x02024bbb`r`n    [X] 0x00000200 Force pending I/O requests.`r`n    [X] 0x00004000 Invariant MDL checking for driver.`r`n    [X] 0x02000000 Code integrity checks.`r`n    MODULE: dokan3.sys (load: 1 / unload: 0)`r`n"
+$goodQuery2025 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"
+Assert-DriverVerifierActive -QueryOutput $goodQuery2016 -RequiredMask ([uint32]0x02024bbb)
+Assert-DriverVerifierActive -QueryOutput $goodQuery2025 -RequiredMask ([uint32]0x021a4bbb)
+
+foreach ($badCase in @(
+    @{ Name = 'empty'; Out = ''; Mask = [uint32]0x020209bb; ExpectedError = 'did not contain Verifier Flags' },
+    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"; Mask = [uint32]0x020209bb; ExpectedError = 'missing required bits' },
+    @{ Name = 'unchecked-force-pending-line'; Out = ($goodQuery2016 -replace '\[X\] 0x00000200', '[ ] 0x00000200'); Mask = [uint32]0x02024bbb; ExpectedError = 'did not show \[X\] 0x00000200 enabled' },
+    @{ Name = 'missing-per-os-ddi'; Out = $goodQuery2016; Mask = [uint32]0x021a4bbb; ExpectedError = 'missing required bits' },
+    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"; Mask = [uint32]0x020209bb; ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-module'; Out = ($goodQuery2025 -replace 'dokan3\.sys', 'other.sys'); Mask = [uint32]0x021a4bbb; ExpectedError = 'not monitoring dokan3\.sys' }
+)) {
+    $errMsg = $null
+    try { Assert-DriverVerifierActive -QueryOutput $badCase.Out -RequiredMask $badCase.Mask } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Assert-DriverVerifierActive unexpectedly accepted $($badCase.Name)" }
+    if ($errMsg -notmatch $badCase.ExpectedError) { throw "Assert-DriverVerifierActive ($($badCase.Name)) threw unexpected error '$errMsg' (expected /$($badCase.ExpectedError)/)" }
+}
+Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed.'
+
+# 2d. Session-0 -> Session-1 trampoline (scripts/ci/vm/run_guest_tests.ps1),
+#     shard partition contract, build helpers, & .ps1 syntax checks
+foreach ($psFile in @(
+    'scripts/ci/vm/provisioning/provision_guest.ps1',
+    'scripts/ci/vm/run_guest_tests.ps1',
+    'scripts/ci/vm/run_guest_bench.ps1',
+    'scripts/ci/vm/collect_guest_diagnostics.ps1',
+    'scripts/ci/analyze_crash_dumps.ps1',
+    'scripts/ci/build_and_package.ps1',
+    'scripts/ci/build_bench_payload.ps1',
+    'scripts/ci/build_test_tools.ps1',
+    'scripts/build.ps1',
+    'scripts/build_and_release.ps1',
+    'scripts/build_bench.ps1',
+    'scripts/build_driver_test.ps1',
+    'scripts/build_fstest.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
+    'scripts/run_bench.ps1',
+    'scripts/set_assembly_version.ps1',
+    'scripts/sign.ps1',
+    'scripts/sonar-build.ps1',
+    'dokan_fuse/build.ps1',
+    'chocolatey/package.ps1',
+    'chocolatey/release.ps1'
+)) {
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "Parse error(s) in ${psFile}: $(($parseErrors | ForEach-Object { $_.Message }) -join '; ')"
+    }
+}
+
+# Standalone local-release scripts must never reference CI/GitHub Actions env vars (see RELEASING.md).
+function Find-CiEnvVarViolation {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $FilePath).Path, [ref]$null, [ref]$null)
+    $hits = @()
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            $vp = $node.VariablePath
+            if ($vp.IsDriveQualified -and $vp.DriveName -ieq 'env') {
+                $name = $vp.UserPath -replace '^env:', ''
+                return ($name -ieq 'CI' -or $name -ilike 'GITHUB_*' -or $name -ilike 'RUNNER_*')
+            }
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Member.Value -ieq 'GetEnvironmentVariable') {
+            return ($node.Extent.Text -match '(?i)[''"](CI|GITHUB_[^''"]*|RUNNER_[^''"]*)[''"]')
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    $hits += $ast.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            return ($node.Value -match '(?i)^env:\\?(CI$|GITHUB_|RUNNER_)')
+        }
+        return $false
+    }, $true) | ForEach-Object { $_.Extent.Text }
+    return @($hits)
+}
+
+$badCiFixture = Join-Path -Path $workDir -ChildPath 'bad_ci_env_fixture.ps1'
+[System.IO.File]::WriteAllText($badCiFixture, "`$x = `$env:GITHUB_SHA`n`$y = [Environment]::GetEnvironmentVariable('CI')`n`$z = Test-Path Env:RUNNER_OS`n`$ok = `$obj.`$dynMethod()`n", [System.Text.Encoding]::ASCII)
+$fixtureHits = @(Find-CiEnvVarViolation -FilePath $badCiFixture)
+if ($fixtureHits.Count -ne 3) {
+    throw "Find-CiEnvVarViolation positive fixture expected 3 hits, got $($fixtureHits.Count): $($fixtureHits -join ', ')"
+}
+
+foreach ($releaseScript in @(
+    'scripts/build_and_release.ps1',
+    'scripts/set_assembly_version.ps1',
+    'scripts/build.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/sign.ps1',
+    'dokan_fuse/build.ps1',
+    'chocolatey/package.ps1',
+    'chocolatey/release.ps1'
+)) {
+    $violations = @(Find-CiEnvVarViolation -FilePath $releaseScript)
+    if ($violations.Count -gt 0) {
+        throw "Standalone release script '${releaseScript}' references CI environment variable(s): $($violations -join ', ')"
+    }
+}
+Write-Output 'Standalone local-release script CI-independence checks passed.'
+
+# Shared helpers in scripts/build_helper.ps1
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Test-NuGetPackagesComplete')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Get-DokanFuseToolchainStatus')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Resolve-SevenZipPath')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/build_helper.ps1' -FunctionName 'Get-DokanCabEntries')
+$nugetTestDir = Join-Path -Path $workDir -ChildPath 'nuget_pkg_check'
+$nugetPkgRoot = Join-Path -Path $nugetTestDir -ChildPath 'packages'
+New-Item -ItemType Directory -Force -Path $nugetPkgRoot | Out-Null
+$nugetCfg = Join-Path -Path $nugetTestDir -ChildPath 'packages.config'
+[System.IO.File]::WriteAllText($nugetCfg, '<?xml version="1.0"?><packages><package id="PkgA" version="1.0.0" /><package id="PkgB" version="2.0.0" /></packages>', [System.Text.Encoding]::ASCII)
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty packages dir'
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.0.9.0') | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgA.0.9.0/marker.txt'), 'old', [System.Text.Encoding]::ASCII)
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgB.2.0.0') | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgB.2.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for stale package version'
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $nugetPkgRoot 'PkgA.1.0.0') | Out-Null
+if (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned true for empty package subdirectory'
+}
+[System.IO.File]::WriteAllText((Join-Path $nugetPkgRoot 'PkgA.1.0.0/marker.txt'), 'ok', [System.Text.Encoding]::ASCII)
+if (-not (Test-NuGetPackagesComplete -PackagesConfigPath $nugetCfg -PackagesDirectory $nugetPkgRoot)) {
+    throw 'Test-NuGetPackagesComplete unexpectedly returned false when all packages were present'
+}
+
+# Get-DokanFuseToolchainStatus and Resolve-SevenZipPath
+$helperEnvBackup = @{
+    CYGWIN_INST_DIR = $env:CYGWIN_INST_DIR
+    MSYS2_INST_DIR  = $env:MSYS2_INST_DIR
+    ProgramFiles    = $env:ProgramFiles
+}
+try {
+    $fakeTools = Join-Path -Path $workDir -ChildPath 'fake_tools'
+    $fakeCyg = Join-Path -Path $fakeTools -ChildPath 'cygwin64'
+    $fakeMsys = Join-Path -Path $fakeTools -ChildPath 'msys64'
+    $fakePf = Join-Path -Path $fakeTools -ChildPath 'pf'
+    $env:CYGWIN_INST_DIR = $fakeCyg
+    $env:MSYS2_INST_DIR = $fakeMsys
+    $env:ProgramFiles = $fakePf
+    $stEmpty = Get-DokanFuseToolchainStatus
+    if ($stEmpty.HasCygwin -or $stEmpty.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus unexpectedly reported toolchains present'
+    }
+    New-Item -ItemType Directory -Force -Path ([System.IO.Path]::Combine($fakeCyg, 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin')), ([System.IO.Path]::Combine($fakeMsys, 'mingw32', 'bin')) | Out-Null
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeCyg, 'bin', 'bash.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin', 'gcc.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'mingw32', 'bin', 'gcc.exe'), '', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin', 'make.exe'), '', [System.Text.Encoding]::ASCII)
+    $stNoBash = Get-DokanFuseToolchainStatus
+    if (-not $stNoBash.HasCygwin -or $stNoBash.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus must require MSYS2 usr/bin/bash.exe'
+    }
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fakeMsys, 'usr', 'bin', 'bash.exe'), '', [System.Text.Encoding]::ASCII)
+    $stFull = Get-DokanFuseToolchainStatus
+    if (-not ($stFull.HasCygwin -and $stFull.HasMsys2)) {
+        throw 'Get-DokanFuseToolchainStatus failed to detect complete toolchains'
+    }
+    Remove-Item -LiteralPath ([System.IO.Path]::Combine($fakeMsys, 'ucrt64', 'bin', 'gcc.exe')) -Force
+    $stMissingGcc = Get-DokanFuseToolchainStatus
+    if ($stMissingGcc.HasMsys2) {
+        throw 'Get-DokanFuseToolchainStatus must require MSYS2 UCRT64/MINGW32 gcc and make, not just bash.exe'
+    }
+    if (-not (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        $missing7zThrew = $false
+        try { [void](Resolve-SevenZipPath) } catch { $missing7zThrew = $true }
+        if (-not $missing7zThrew) { throw 'Resolve-SevenZipPath unexpectedly succeeded when 7z.exe was absent' }
+        $fake7zDir = Join-Path -Path $fakePf -ChildPath '7-Zip'
+        New-Item -ItemType Directory -Force -Path $fake7zDir | Out-Null
+        $fake7z = Join-Path -Path $fake7zDir -ChildPath '7z.exe'
+        [System.IO.File]::WriteAllText($fake7z, '', [System.Text.Encoding]::ASCII)
+        if ((Resolve-SevenZipPath) -ne $fake7z) { throw 'Resolve-SevenZipPath did not return ProgramFiles fallback' }
+    }
+} finally {
+    foreach ($k in $helperEnvBackup.Keys) {
+        if ($null -eq $helperEnvBackup[$k]) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$k" $helperEnvBackup[$k] }
+    }
+}
+
+# dokan_wix/dokan.ddf contract vs Dokan.props and WiX manifests
+$propsXml = [xml](Get-Content -LiteralPath 'Dokan.props')
+$apiVer = $propsXml.SelectSingleNode('//*[local-name()="DOKANAPIVersion"]').InnerText.Trim()
+$cabSections = Get-DokanCabEntries -DdfPath 'dokan_wix/dokan.ddf'
+$expectedCab = @{
+    Releasex64   = @("x64\Release\Driver\sys\dokan.inf", "x64\Release\Driver\sys\dokan${apiVer}.sys", "x64\Release\Driver\sys\dokan${apiVer}.cat", "x64\Release\Driver\dokan${apiVer}.pdb")
+    ReleaseARM64 = @("ARM64\Release\Driver\sys\dokan.inf", "ARM64\Release\Driver\sys\dokan${apiVer}.sys", "ARM64\Release\Driver\sys\dokan${apiVer}.cat", "ARM64\Release\Driver\dokan${apiVer}.pdb")
+    Debugx64     = @("x64\Debug\Driver\sys\dokan.inf", "x64\Debug\Driver\sys\dokan${apiVer}.sys", "x64\Debug\Driver\sys\dokan${apiVer}.cat", "x64\Debug\Driver\dokan${apiVer}.pdb")
+    DebugARM64   = @("ARM64\Debug\Driver\sys\dokan.inf", "ARM64\Debug\Driver\sys\dokan${apiVer}.sys", "ARM64\Debug\Driver\sys\dokan${apiVer}.cat", "ARM64\Debug\Driver\dokan${apiVer}.pdb")
+}
+if ($cabSections.Count -ne $expectedCab.Count) {
+    throw "Unexpected section count in dokan_wix/dokan.ddf: $($cabSections.Keys -join ', ')"
+}
+foreach ($sec in $expectedCab.Keys) {
+    if (-not $cabSections.ContainsKey($sec) -or (($cabSections[$sec] -join '|') -ne ($expectedCab[$sec] -join '|'))) {
+        throw "dokan_wix/dokan.ddf mismatch in section '$sec': got '$($cabSections[$sec] -join '|')'"
+    }
+}
+foreach ($arch in @('x64', 'ARM64')) {
+    $wxsRaw = Get-Content -LiteralPath "dokan_wix/Dokan_${arch}.wxs" -Raw
+    foreach ($needle in @(
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan`$(var.MajorVersion).sys",
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan`$(var.MajorVersion).cat",
+        "..\${arch}\`$(var.Configuration)\Driver\sys\dokan.inf",
+        "..\${arch}\`$(var.Configuration)\Driver\dokan`$(var.MajorVersion).pdb"
+    )) {
+        if (-not $wxsRaw.Contains($needle)) {
+            throw "dokan_wix/Dokan_${arch}.wxs is missing expected driver source '$needle'"
+        }
+    }
+}
+Write-Output 'build_helper.ps1 and dokan_wix/dokan.ddf unit tests passed.'
+
+# scripts/sign.ps1 explicit-file signing behavior (EV -CertThumbprint, default timestamping, dual-sign)
+$signTestDir = Join-Path -Path $workDir -ChildPath 'sign_ps1_test'
+New-Item -ItemType Directory -Force -Path $signTestDir | Out-Null
+$mockSignLog = Join-Path -Path $signTestDir -ChildPath 'calls.log'
+$mockSignTool = Join-Path -Path $signTestDir -ChildPath 'mock-signtool.sh'
+$mockCab = Join-Path -Path $signTestDir -ChildPath 'Dokan.cab'
+[System.IO.File]::WriteAllText($mockCab, 'cab', [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($mockSignTool, "#!/bin/sh`nprintf '%s\n' `"`$*`" >> `"$mockSignLog`"`n", [System.Text.Encoding]::ASCII)
+& /bin/chmod +x $mockSignTool
+$signEnvBackup = @{
+    SIGNTOOL             = $env:SIGNTOOL
+    SHA1_CERTTHUMBPRINT  = $env:SHA1_CERTTHUMBPRINT
+    SHA2_CERTTHUMBPRINT  = $env:SHA2_CERTTHUMBPRINT
+    DOKAN_TIMESTAMP_URL  = $env:DOKAN_TIMESTAMP_URL
+    DOKAN_SKIP_TIMESTAMP = $env:DOKAN_SKIP_TIMESTAMP
+}
+try {
+    $env:SIGNTOOL = $mockSignTool
+    Remove-Item Env:\SHA1_CERTTHUMBPRINT, Env:\SHA2_CERTTHUMBPRINT, Env:\DOKAN_TIMESTAMP_URL, Env:\DOKAN_SKIP_TIMESTAMP -ErrorAction SilentlyContinue
+    $noThumbThrew = $false
+    try { & (Resolve-Path 'scripts/sign.ps1').Path -Files $mockCab } catch { $noThumbThrew = $true }
+    if (-not $noThumbThrew) { throw 'sign.ps1 unexpectedly succeeded without SHA2_CERTTHUMBPRINT or -CertThumbprint' }
+
+    $env:SHA1_CERTTHUMBPRINT = 'AAA111'
+    $env:SHA2_CERTTHUMBPRINT = 'BBB222'
+    $env:DOKAN_TIMESTAMP_URL = 'http://tsa.example.test'
+    & (Resolve-Path 'scripts/sign.ps1').Path -Sha2Only -CertThumbprint 'EV999' -Files $mockCab
+    $evCalls = @(Get-Content -LiteralPath $mockSignLog)
+    if ($evCalls.Count -ne 1 -or $evCalls[0] -ne "sign /v /fd sha256 /tr http://tsa.example.test /td sha256 /sha1 EV999 $mockCab") {
+        throw "Unexpected EV sign.ps1 invocation: $($evCalls -join ' || ')"
+    }
+
+    Remove-Item -LiteralPath $mockSignLog -Force
+    Remove-Item Env:\DOKAN_TIMESTAMP_URL -ErrorAction SilentlyContinue
+    & (Resolve-Path 'scripts/sign.ps1').Path -Files $mockCab
+    $dualCalls = @(Get-Content -LiteralPath $mockSignLog)
+    if ($dualCalls.Count -ne 2 -or
+        $dualCalls[0] -ne "sign /v /fd sha1 /sha1 AAA111 /t http://timestamp.digicert.com $mockCab" -or
+        $dualCalls[1] -ne "sign /v /fd sha256 /as /tr http://timestamp.digicert.com /td sha256 /sha1 BBB222 $mockCab") {
+        throw "Unexpected dual-sign sign.ps1 invocations: $($dualCalls -join ' || ')"
+    }
+} finally {
+    foreach ($k in $signEnvBackup.Keys) {
+        if ($null -eq $signEnvBackup[$k]) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$k" $signEnvBackup[$k] }
+    }
+}
+Write-Output 'scripts/sign.ps1 unit tests passed.'
+
+# Benchmark harness pure helper unit tests (scripts/run_bench.ps1 & scripts/ci/vm/run_guest_bench.ps1)
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-NormalizedUniquePath')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Test-HasComparableBenchPair')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Resolve-BenchRoundCount')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/run_bench.ps1' -FunctionName 'Get-BenchRoundTargetOrder')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Add-OptionalBenchParam')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_bench.ps1' -FunctionName 'Get-RunBenchParameterMap')
+
+$normEmpty = @(Get-NormalizedUniquePath -Paths @($null, '', '   '))
+if ($normEmpty.Count -ne 0) { throw "Expected 0 normalized paths, got $($normEmpty.Count)" }
+$normDedup = @(Get-NormalizedUniquePath -Paths @($null, 'C:\', 'C:\Dokan\v2\', 'c:\dokan\v2', '  C:\Dokan\v2/  '))
+if (($normDedup -join '|') -ne 'C:\|C:\Dokan\v2') { throw "Unexpected normalized paths: $($normDedup -join '|')" }
+
+if (Test-HasComparableBenchPair -Stems @()) { throw 'Empty stems should not be comparable' }
+if (Test-HasComparableBenchPair -Stems @('', 'ntfs')) { throw 'Single valid stem should not be comparable' }
+if (Test-HasComparableBenchPair -Stems @('dokan3_memfs', 'dokan3_mirror')) { throw 'Unpaired memfs+mirror should not be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('ntfs', 'dokan3_memfs'))) { throw 'ntfs + dokan3_memfs should be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('dokan2_memfs', 'dokan3_memfs'))) { throw 'v2 + v3 memfs should be comparable' }
+if (-not (Test-HasComparableBenchPair -Stems @('dokan3_mirror', 'dokan3_mirror_cache'))) { throw 'v3 mirror + extra should be comparable' }
+
+$cfgObj = '{"profile":"quick","targets":["ntfs","dokan2_memfs","dokan3_memfs"],"filter":"meta.*","reps":5,"warmup_reps":1,"target_rep_ms":100,"io_file_mb":8,"seed":"0x1234","memfs_case_insensitive":true,"mirror_impersonate":false,"dokan3_memfs_extra_args":["/i","10000"],"dokan3_mirror_extra_args":[],"extra_target_label":"ab"}' | ConvertFrom-Json
+$parsedBench = Get-RunBenchParameterMap -Config $cfgObj
+if (-not $parsedBench['EnsureDokan2']) { throw 'Expected EnsureDokan2=true when dokan2_memfs is requested' }
+if (-not $parsedBench['MemfsCaseInsensitive']) { throw 'Expected MemfsCaseInsensitive=true' }
+if ($parsedBench.ContainsKey('MirrorImpersonate')) { throw 'Unexpected MirrorImpersonate when false' }
+if (($parsedBench['Dokan3MemfsExtraArgs'] -join ' ') -ne '/i 10000') { throw 'Unexpected Dokan3MemfsExtraArgs' }
+if ($parsedBench['ExtraTargetLabel'] -ne 'ab') { throw 'Unexpected ExtraTargetLabel' }
+
+$cfgNoV2 = '{"profile":"standard","targets":["ntfs","dokan3_mirror"],"filter":"","reps":null,"warmup_reps":null,"target_rep_ms":null,"io_file_mb":null,"seed":"","memfs_case_insensitive":false,"mirror_impersonate":true,"dokan3_memfs_extra_args":[],"dokan3_mirror_extra_args":[],"extra_target_label":"extra"}' | ConvertFrom-Json
+$parsedNoV2 = Get-RunBenchParameterMap -Config $cfgNoV2
+if ($parsedNoV2.ContainsKey('EnsureDokan2')) { throw 'Unexpected EnsureDokan2 when no dokan2_* targets requested' }
+if (-not $parsedNoV2['MirrorImpersonate']) { throw 'Expected MirrorImpersonate=true' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('ntfs')) -ne 1) { throw 'Single target should default to 1 round' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('ntfs', 'dokan3_memfs')) -ne 6) { throw 'Multi-target should default to 6 rounds' }
+if ((Resolve-BenchRoundCount -RequestedRounds 0 -TargetList @('dokan3_memfs') -HasMemfsExtra $true) -ne 6) { throw 'Single target with extra A/B args should default to 6 rounds' }
+if ((Resolve-BenchRoundCount -RequestedRounds 3 -TargetList @('ntfs', 'dokan3_memfs')) -ne 3) { throw 'Explicit -Rounds should override default' }
+$oddOrder = (Get-BenchRoundTargetOrder -TargetList @('ntfs', 'dokan2_memfs', 'dokan2_mirror', 'dokan3_memfs', 'dokan3_mirror') -RoundIndex 1) -join ','
+$evenOrder = (Get-BenchRoundTargetOrder -TargetList @('ntfs', 'dokan2_memfs', 'dokan2_mirror', 'dokan3_memfs', 'dokan3_mirror') -RoundIndex 2) -join ','
+if ($oddOrder -ne 'ntfs,dokan2_memfs,dokan3_memfs,dokan2_mirror,dokan3_mirror') { throw "Unexpected odd round order: $oddOrder" }
+if ($evenOrder -ne 'dokan3_mirror,dokan2_mirror,dokan3_memfs,dokan2_memfs,ntfs') { throw "Unexpected even round order: $evenOrder" }
+$mixedOrder = (Get-BenchRoundTargetOrder -TargetList @('NTFS', 'dokan3_memfs') -RoundIndex 1) -join ','
+if ($mixedOrder -ne 'ntfs,dokan3_memfs') { throw "Mixed-case targets should not duplicate: $mixedOrder" }
+Write-Output 'run_bench.ps1 and run_guest_bench.ps1 helper unit tests passed.'
+
+# Shard partition invariant: shard1 U shard2 == all with zero duplicates
+$guestAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path, [ref]$null, [ref]$null)
+$mirrorAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'samples/mirror_test.ps1').Path, [ref]$null, [ref]$null)
+$mirrorAllConfigs = @()
+$configsAssign = $mirrorAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$Configs'
+}, $true)
+if ($null -eq $configsAssign) { throw 'Could not find $Configs in samples/mirror_test.ps1' }
+foreach ($kv in $configsAssign.Right.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.HashtableAst]
+}, $true)) {
+    foreach ($pair in $kv.KeyValuePairs) {
+        if ($pair.Item1.SafeGetValue() -eq 'Name') {
+            $mirrorAllConfigs += $pair.Item2.PipelineElements[0].Expression.SafeGetValue()
+        }
+    }
+}
+if ($mirrorAllConfigs.Count -lt 6) { throw "Expected >= 6 mirror configs, got $($mirrorAllConfigs.Count)" }
+
+$guestText = Get-Content -LiteralPath (Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path -Raw
+$ntfsGateMatch = [regex]::Match($guestText, "if\s*\(\`$Shard\s+-in\s+@\('all',\s*'(shard\d+)'\)\)")
+if (-not $ntfsGateMatch.Success) { throw 'Could not find real NTFS --strict shard gate condition in run_guest_tests.ps1' }
+$ntfsGateShard = $ntfsGateMatch.Groups[1].Value
+
+$shardSwitch = $guestAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.SwitchStatementAst] -and
+    $n.Condition.Extent.Text -eq '$Shard'
+}, $true)
+if ($null -eq $shardSwitch) { throw 'Could not find switch ($Shard) in run_guest_tests.ps1' }
+
+$shardItems = @{}
+foreach ($clause in $shardSwitch.Clauses) {
+    $key = $clause.Item1.SafeGetValue()
+    $cmds = $clause.Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    $items = @()
+    foreach ($cmd in $cmds) {
+        $cmdText = $cmd.Extent.Text
+        if ($cmdText -match 'memfs_test\.ps1') {
+            $matchedMemfs = $false
+            if ($cmdText -match '\$memfsX64') { $items += 'memfs:x64'; $matchedMemfs = $true }
+            if ($cmdText -match '\$memfsX86') { $items += 'memfs:x86'; $matchedMemfs = $true }
+            if (-not $matchedMemfs) {
+                if ($cmdText -match '-Memfs\s+\$memfs\b') { $items += @('memfs:x64', 'memfs:x86') }
+                else { throw "Unrecognized memfs invocation in ${key}: $cmdText" }
+            }
+        } elseif ($cmdText -match 'mirror_test\.ps1') {
+            $arch = if ($cmdText -match '\$mirrorX64') { 'x64' } elseif ($cmdText -match '\$mirrorX86') { 'x86' } else { throw "Unrecognized mirror arch in ${key}: $cmdText" }
+            $cfgMatch = [regex]::Match($cmdText, '-ConfigNames\s+@\(([^)]+)\)')
+            if ($cfgMatch.Success) {
+                $cfgs = @([regex]::Matches($cfgMatch.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+            } else {
+                $cfgs = $mirrorAllConfigs
+            }
+            foreach ($cfg in $cfgs) { $items += "mirror:${arch}:${cfg}" }
+        }
+    }
+    $shardItems[$key] = $items
+}
+if (-not $shardItems.ContainsKey('all')) { throw 'switch ($Shard) is missing an ''all'' clause' }
+if (-not $shardItems.ContainsKey($ntfsGateShard)) { throw "ntfs_strict gate shard '$ntfsGateShard' not found in switch (`$Shard)" }
+$shardItems[$ntfsGateShard] += 'ntfs_strict'
+$shardItems['all'] += 'ntfs_strict'
+$driverGateMatch = [regex]::Match($guestText, "if\s*\(\`$Shard\s+-in\s+@\('all',\s*'(shard\d+)',\s*'driver'\)\)")
+if (-not $driverGateMatch.Success) { throw 'Could not find driver_test shard gate condition in run_guest_tests.ps1' }
+$driverGateShard = $driverGateMatch.Groups[1].Value
+if (-not $shardItems.ContainsKey($driverGateShard)) { throw "driver_test gate shard '$driverGateShard' not found in switch (`$Shard)" }
+$shardItems[$driverGateShard] += 'driver_test'
+$shardItems['all'] += 'driver_test'
+$shardKeys = @($shardItems.Keys | Where-Object { $_ -ne 'all' } | Sort-Object)
+if ($shardKeys.Count -lt 1) { throw 'No non-all shards found in switch ($Shard)' }
+$combined = @()
+foreach ($sk in $shardKeys) { $combined += @($shardItems[$sk]) }
+$combinedSorted = @($combined | Sort-Object)
+$uniqueSorted = @($combined | Sort-Object -Unique)
+$allSorted = @($shardItems['all'] | Sort-Object)
+if ($combinedSorted.Count -ne $uniqueSorted.Count) {
+    throw "Duplicate mount(s) across shards ($($shardKeys -join ', ')): $($combinedSorted -join ', ')"
+}
+if (($combinedSorted -join ',') -ne ($allSorted -join ',')) {
+    throw "Union of ($($shardKeys -join ', ')) ($($combinedSorted -join ',')) != all ($($allSorted -join ','))"
+}
+Write-Output 'run_guest_tests.ps1 shard partition contract tests passed.'
+
+# scripts/set_assembly_version.ps1: verify tracked .rc manifest stays in sync with git ls-files '*.rc'
+$savScriptPath = (Resolve-Path 'scripts/set_assembly_version.ps1').Path
+$savAst = [System.Management.Automation.Language.Parser]::ParseFile($savScriptPath, [ref]$null, [ref]$null)
+$rcAssign = $savAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$script:ResourceFiles'
+}, $true)
+if ($null -eq $rcAssign) { throw 'Could not find $script:ResourceFiles in scripts/set_assembly_version.ps1' }
+$declaredRcs = @($rcAssign.Right.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.StringConstantExpressionAst]
+}, $true) | ForEach-Object { $_.Value } | Sort-Object)
+$trackedRcs = @(& git ls-files '*.rc' | Sort-Object)
+if (($declaredRcs -join ',') -ne ($trackedRcs -join ',')) {
+    throw "set_assembly_version.ps1 ResourceFiles ($($declaredRcs -join ',')) != git ls-files '*.rc' ($($trackedRcs -join ','))"
+}
+
+# scripts/set_assembly_version.ps1 end-to-end fixture tests (including relative paths when $PWD != [Environment]::CurrentDirectory)
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$savFixture = Join-Path -Path $workDir -ChildPath 'set_assembly_version_fixture'
+foreach ($sub in @('dokan', 'dokan_fuse/src', 'dokan_np', 'sys', 'dokan_wix', 'packages/fake')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $savFixture $sub) | Out-Null
+}
+foreach ($rel in @('CHANGELOG.md', 'Dokan.props', 'dokan/dokan.h', 'sys/public.h', 'dokan/dokan.rc', 'dokan_fuse/src/dokanfuse.rc', 'dokan_np/dokan_np.rc', 'sys/dokan.rc', 'dokan_wix/version.xml')) {
+    Copy-Item -LiteralPath (Resolve-Path $rel).Path -Destination (Join-Path $savFixture $rel)
+}
+$ignoredRc = Join-Path $savFixture 'packages/fake/ignored.rc'
+[System.IO.File]::WriteAllText($ignoredRc, "FILEVERSION 9,9,9,9999`r`n`"FileVersion`", `"9.9.9.9999`"`r`n", $utf8NoBom)
+$fixtureChangelog = Join-Path $savFixture 'CHANGELOG.md'
+$clText = [System.IO.File]::ReadAllText($fixtureChangelog, $utf8NoBom)
+$clText = ([regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
+[System.IO.File]::WriteAllText($fixtureChangelog, $clText, $utf8NoBom)
+if (-not ([regex]'## \[(?!3\.1\.2\.0042\])\d+\.\d+\.\d+\.\d+\]').IsMatch($clText)) {
+    throw 'Fixture CHANGELOG.md lost historical versions during test setup'
+}
+
+# Exercise -WhatIf (must not modify any files)
+$beforeXml = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
+Push-Location -LiteralPath $savFixture
+try {
+    & $savScriptPath -ChangelogPath '.\CHANGELOG.md' -VersionXmlPath '.\dokan_wix\version.xml' -RepoRoot '.' -WhatIf | Out-Null
+} finally {
+    Pop-Location
+}
+if ([System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom) -cne $beforeXml) {
+    throw 'set_assembly_version.ps1 -WhatIf unexpectedly modified version.xml'
+}
+
+# Exercise relative paths from Push-Location where PowerShell $PWD differs from [Environment]::CurrentDirectory
+Push-Location -LiteralPath $savFixture
+try {
+    & $savScriptPath -ChangelogPath '.\CHANGELOG.md' -VersionXmlPath '.\dokan_wix\version.xml' -RepoRoot '.' | Out-Null
+} finally {
+    Pop-Location
+}
+$vXmlBytes = [System.IO.File]::ReadAllBytes((Join-Path $savFixture 'dokan_wix/version.xml'))
+if ($vXmlBytes.Length -ge 3 -and $vXmlBytes[0] -eq 0xEF -and $vXmlBytes[1] -eq 0xBB -and $vXmlBytes[2] -eq 0xBF) {
+    throw 'set_assembly_version.ps1 wrote a UTF-8 BOM to version.xml'
+}
+$vXmlText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
+foreach ($needle in @(
+    'BaseVersion="3.1.2"',
+    'MajorVersion="3"',
+    'BuildVersion="0042"'
+)) {
+    if (-not $vXmlText.Contains($needle)) {
+        throw "version.xml missing expected '$needle':`n$vXmlText"
+    }
+}
+if ($vXmlText -match 'ProductCode(?:X86|X64|ARM64)') {
+    throw "version.xml should not hardcode ProductCode* defines (WiX v5 auto-generates ProductCode):`n$vXmlText"
+}
+if ($vXmlText.Contains("`r`n")) {
+    throw 'set_assembly_version.ps1 converted LF version.xml to CRLF'
+}
+foreach ($rcRel in @('dokan/dokan.rc', 'dokan_fuse/src/dokanfuse.rc', 'dokan_np/dokan_np.rc', 'sys/dokan.rc')) {
+    $origCrlf = ([System.IO.File]::ReadAllText((Resolve-Path $rcRel).Path, $utf8NoBom)).Contains("`r`n")
+    $rcFull = Join-Path $savFixture $rcRel
+    $rcBytes = [System.IO.File]::ReadAllBytes($rcFull)
+    if ($rcBytes.Length -ge 3 -and $rcBytes[0] -eq 0xEF -and $rcBytes[1] -eq 0xBB -and $rcBytes[2] -eq 0xBF) {
+        throw "set_assembly_version.ps1 wrote a UTF-8 BOM to $rcRel"
+    }
+    $rcText = [System.IO.File]::ReadAllText($rcFull, $utf8NoBom)
+    if (-not $rcText.Contains('FILEVERSION 3,1,2,0042') -or -not $rcText.Contains('"ProductVersion", "3.1.2.0042"') -or ($rcText.Contains("`r`n") -ne $origCrlf)) {
+        throw "RC file $rcRel did not get expected version or line-ending preservation (expected crlf=$origCrlf)"
+    }
+}
+if (-not ([System.IO.File]::ReadAllText($ignoredRc, $utf8NoBom)).Contains('9.9.9.9999')) {
+    throw 'set_assembly_version.ps1 unexpectedly modified packages/fake/ignored.rc'
+}
+$propsText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'Dokan.props'), $utf8NoBom)
+if (-not $propsText.Contains('<DOKANAPIVersion>3</DOKANAPIVersion>') -or -not $propsText.Contains('<DOKANVersion>3.1.2</DOKANVersion>')) {
+    throw "Dokan.props not updated as expected:`n$propsText"
+}
+$dokanHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan/dokan.h'), $utf8NoBom)
+if (-not $dokanHText.Contains('#define DOKAN_VERSION 312') -or -not $dokanHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $dokanHText.Contains("`r`n")) {
+    throw 'dokan/dokan.h not updated as expected or line endings changed'
+}
+$publicHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'sys/public.h'), $utf8NoBom)
+if (-not $publicHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $publicHText.Contains("`r`n")) {
+    throw 'sys/public.h not updated as expected or line endings changed'
+}
+
+# Negative cases: missing version, out-of-range component, missing version.xml anchor
+$badChangelog = Join-Path $savFixture 'BAD_CHANGELOG.md'
+[System.IO.File]::WriteAllText($badChangelog, "# Change Log`nNo version here`n", $utf8NoBom)
+foreach ($neg in @(
+    @{ Name = 'missing-version'; Cl = $badChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
+    @{ Name = 'out-of-range'; Cl = (Join-Path $savFixture 'OOR_CHANGELOG.md'); Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
+    @{ Name = 'missing-xml-anchor'; Cl = $fixtureChangelog; Xml = (Join-Path $savFixture 'dokan_wix/bad_version.xml') }
+)) {
+    if ($neg.Name -eq 'out-of-range') {
+        [System.IO.File]::WriteAllText($neg.Cl, "## [Unreleased] - 3.10.0.1000`n", $utf8NoBom)
+    } elseif ($neg.Name -eq 'missing-xml-anchor') {
+        [System.IO.File]::WriteAllText($neg.Xml, "<Include>`n<?define MajorVersion=`"3`" ?>`n</Include>`n", $utf8NoBom)
+    }
+    $threw = $false
+    try {
+        $savScript = (Resolve-Path 'scripts/set_assembly_version.ps1').Path
+        $savParams = @{ ChangelogPath = $neg.Cl; VersionXmlPath = $neg.Xml; RepoRoot = $savFixture }
+        & $savScript @savParams | Out-Null
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw "set_assembly_version.ps1 unexpectedly accepted $($neg.Name)" }
+}
+Write-Output 'scripts/set_assembly_version.ps1 unit tests passed.'
+
+foreach ($fn in @('Read-GuestLogChunk', 'Open-GuestSession1Process', 'Wait-GuestSession1Task')) {
+    Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
+}
+
+$trampDir = Join-Path -Path $workDir -ChildPath 'trampoline_tests'
+function Initialize-TrampolineCase {
+    param([string]$Name)
+    $dir = Join-Path -Path $trampDir -ChildPath $Name
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    return @{
+        Log  = Join-Path $dir 'guest.log'
+        Pid  = Join-Path $dir 'guest.pid'
+        Exit = Join-Path $dir 'guest.exit'
+    }
+}
+
+function Get-MockProcess {
+    param(
+        [string]$ProcessName = 'powershell',
+        [int]$ExitAfterMs = 40,
+        [int]$ExitCode = 0,
+        [scriptblock]$OnExit = $null
+    )
+    $state = @{
+        Disposed    = $false
+        Exited      = ($ExitAfterMs -eq 0)
+        ExitAfterMs = $ExitAfterMs
+        ExitAt      = $null
+        OnExit      = $OnExit
+    }
+    $obj = New-Object PSObject -Property @{
+        ProcessName = $ProcessName
+        ExitCode    = $ExitCode
+        _State      = $state
+    }
+    $obj | Add-Member -MemberType ScriptProperty -Name 'HasExited' -Value {
+        if (-not $this._State.Exited -and $this._State.ExitAfterMs -gt 0) {
+            if ($null -eq $this._State.ExitAt) {
+                $this._State.ExitAt = (Get-Date).AddMilliseconds($this._State.ExitAfterMs)
+            } elseif ((Get-Date) -ge $this._State.ExitAt) {
+                $this._State.Exited = $true
+                if ($null -ne $this._State.OnExit) { & $this._State.OnExit }
+            }
+        }
+        return $this._State.Exited
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name 'Dispose' -Value {
+        $this._State.Disposed = $true
+    }
+    return $obj
+}
+
+# Read-GuestLogChunk: missing file, incremental read, no-op re-read, trailing bytes without newline
+$c = Initialize-TrampolineCase 'chunks'
+$buf = New-Object System.Text.StringBuilder
+$off = [int64]0
+$writer = { param([string]$t) [void]$buf.Append($t) }
+Read-GuestLogChunk -Path $c.Log -ByteOffset ([ref]$off) -Writer $writer
+[System.IO.File]::WriteAllText($c.Log, "line1`r`n", [System.Text.Encoding]::ASCII)
+Read-GuestLogChunk -Path $c.Log -ByteOffset ([ref]$off) -Writer $writer
+Read-GuestLogChunk -Path $c.Log -ByteOffset ([ref]$off) -Writer $writer
+[System.IO.File]::AppendAllText($c.Log, 'trailing', [System.Text.Encoding]::ASCII)
+Read-GuestLogChunk -Path $c.Log -ByteOffset ([ref]$off) -Writer $writer
+if ($buf.ToString() -ne "line1`r`ntrailing") { throw "Read-GuestLogChunk mismatch: '$($buf.ToString())'" }
+
+# Happy path: PID attach stops all WMI/CIM Get-ScheduledTask polling and drains trailing output
+$c = Initialize-TrampolineCase 'happy'
+$out = New-Object System.Text.StringBuilder
+$polls = 0
+$pidReady = $false
+$proc = Get-MockProcess -ExitAfterMs 50 -ExitCode 0 -OnExit {
+    [System.IO.File]::AppendAllText($c.Log, "tail`n", [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText($c.Exit, '0', [System.Text.Encoding]::ASCII)
+}
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    ExitGraceSeconds   = 2
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    WarningVariable    = 'warns'
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = {
+        param($Name)
+        if ($pidReady) { throw 'Get-ScheduledTask must not be called after PID attach!' }
+        $script:polls++
+        [System.IO.File]::WriteAllText($c.Log, "start`n", [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllText($c.Pid, '4242', [System.Text.Encoding]::ASCII)
+        $script:pidReady = $true
+        return 'Queued'
+    }
+    GetProcessById     = { param($Id) if ($Id -ne 4242) { throw "Unexpected PID $Id" }; return $proc }
+    LogWriter          = { param([string]$t) [void]$out.Append($t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 0 -or -not $r.ChildExited -or $r.ExitReason -ne 'ExitFile' -or
+    $polls -ne 1 -or -not $proc._State.Disposed -or $out.ToString() -ne "start`ntail`n" -or $warns.Count -ne 0) {
+    throw "Happy path failed: $($r | ConvertTo-Json -Compress) polls=$polls out='$($out.ToString())'"
+}
+
+# Transient Get-ScheduledTask 0x80070002 during startup recovers once PID file appears
+$c = Initialize-TrampolineCase 'transient_cim'
+$cimCalls = 0
+$proc = Get-MockProcess -ExitAfterMs 40 -ExitCode 0 -OnExit {
+    [System.IO.File]::WriteAllText($c.Exit, '0', [System.Text.Encoding]::ASCII)
+}
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    ExitGraceSeconds   = 2
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    WarningVariable    = 'warns'
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = {
+        param($Name)
+        $script:cimCalls++
+        if ($script:cimCalls -ge 2) { [System.IO.File]::WriteAllText($c.Pid, '5150', [System.Text.Encoding]::ASCII) }
+        throw 'The system cannot find the file specified. (HRESULT 0x80070002)'
+    }
+    GetProcessById     = { param($Id) return $proc }
+    LogWriter          = { param([string]$t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 0 -or -not $r.ChildExited -or $r.TaskPollErrors -lt 2 -or $warns.Count -lt 1 -or -not $proc._State.Disposed) {
+    throw "Transient CIM recovery case failed: $($r | ConvertTo-Json -Compress)"
+}
+
+# Fast exit race: exercises real default Process.GetProcessById on a non-existent PID
+$c = Initialize-TrampolineCase 'fast_exit'
+$out = New-Object System.Text.StringBuilder
+[System.IO.File]::WriteAllText($c.Log, "fast-done`n", [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($c.Pid, '2147483647', [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($c.Exit, '42', [System.Text.Encoding]::ASCII)
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    GetTaskState       = { param($Name) throw 'Should not query task when PID file already exists' }
+    LogWriter          = { param([string]$t) [void]$out.Append($t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 42 -or -not $r.ChildExited -or $r.ExitReason -ne 'ExitFile' -or $out.ToString() -ne "fast-done`n") {
+    throw "Fast exit race case failed: $($r | ConvertTo-Json -Compress)"
+}
+
+# Abnormal child crash without ExitFile (0xC0000005) exits 1 and warns with hex exit code
+$c = Initialize-TrampolineCase 'crash_no_exitfile'
+$out = New-Object System.Text.StringBuilder
+[System.IO.File]::WriteAllText($c.Pid, '7001', [System.Text.Encoding]::ASCII)
+$proc = Get-MockProcess -ExitAfterMs 30 -ExitCode ([int]-1073741819) -OnExit {
+    [System.IO.File]::WriteAllText($c.Log, "before-crash`n", [System.Text.Encoding]::ASCII)
+}
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    WarningVariable    = 'warns'
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = { param($Name) throw 'Should not query task after PID attach' }
+    GetProcessById     = { param($Id) return $proc }
+    LogWriter          = { param([string]$t) [void]$out.Append($t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 1 -or -not $r.ChildExited -or $r.SawExitFile -or $r.ExitReason -ne 'ProcessExitedWithoutExitFile' -or
+    -not $proc._State.Disposed -or $out.ToString() -ne "before-crash`n" -or ($warns -join '; ') -notmatch '0xC0000005') {
+    throw "Abnormal child crash case failed: $($r | ConvertTo-Json -Compress) warns=$($warns -join '; ')"
+}
+
+# Recycled PID mismatch before attach returns promptly without hanging
+$c = Initialize-TrampolineCase 'pid_reused'
+[System.IO.File]::WriteAllText($c.Pid, '8001', [System.Text.Encoding]::ASCII)
+$proc = Get-MockProcess -ProcessName 'svchost' -ExitAfterMs -1
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    WarningVariable    = 'warns'
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = { param($Name) throw 'Should not query task when PID file already exists' }
+    GetProcessById     = { param($Id) return $proc }
+    LogWriter          = { param([string]$t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 1 -or -not $r.ChildExited -or $r.ExitReason -ne 'PidReused' -or
+    -not $proc._State.Disposed -or ($warns -join '; ') -notmatch 'svchost') {
+    throw "PID reuse guard case failed: $($r | ConvertTo-Json -Compress)"
+}
+
+# Task exits during startup before writing PID file -> fails fast and drains error output
+$c = Initialize-TrampolineCase 'task_exit_before_pid'
+$out = New-Object System.Text.StringBuilder
+$states = @('Running', 'Ready')
+$idx = 0
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 10
+    PollIntervalMs     = 10
+    TaskPollIntervalMs = 10
+    FinalDrainMs       = 10
+    GetTaskState       = {
+        param($Name)
+        $s = $states[[math]::Min($script:idx, $states.Count - 1)]
+        if ($script:idx -eq 1) { [System.IO.File]::WriteAllText($c.Log, "parse error`n", [System.Text.Encoding]::ASCII) }
+        $script:idx++
+        return $s
+    }
+    LogWriter          = { param([string]$t) [void]$out.Append($t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 1 -or -not $r.ChildExited -or $r.ExitReason -ne 'TaskExitedBeforePid' -or $out.ToString() -ne "parse error`n") {
+    throw "TaskExitedBeforePid case failed: $($r | ConvertTo-Json -Compress) out='$($out.ToString())'"
+}
+
+# Startup timeout MUST fire even after seeing Running once if PID never arrives and CIM errors begin
+$c = Initialize-TrampolineCase 'start_timeout_after_running'
+$threw = $false
+$errMsg = ''
+$pollIdx = 0
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 1
+    PollIntervalMs     = 20
+    TaskPollIntervalMs = 40
+    FinalDrainMs       = 0
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = {
+        param($Name)
+        $script:pollIdx++
+        if ($script:pollIdx -eq 1) { return 'Running' }
+        throw 'CIM boom 0x80070002'
+    }
+    GetTaskInfo        = { param($Name) return $null }
+    LogWriter          = { param([string]$t) }
+}
+try {
+    [void](Wait-GuestSession1Task @waitParams)
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'never started Session 1' -or
+    $errMsg -notmatch 'LastTaskResult=<unavailable>' -or $errMsg -notmatch 'CIM boom 0x80070002') {
+    throw "Startup timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+# ExitFile written while child hangs on teardown -> grace timeout leaves ChildExited=$false so caller stops task
+$c = Initialize-TrampolineCase 'exit_grace_timeout'
+[System.IO.File]::WriteAllText($c.Pid, '9001', [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($c.Exit, '0', [System.Text.Encoding]::ASCII)
+$proc = Get-MockProcess -ExitAfterMs -1
+$waitParams = @{
+    TaskName           = 'DokanCITests'
+    LogPath            = $c.Log
+    PidPath            = $c.Pid
+    ExitPath           = $c.Exit
+    StartTimeoutSeconds = 3
+    ExitGraceSeconds   = 1
+    PollIntervalMs     = 20
+    TaskPollIntervalMs = 20
+    FinalDrainMs       = 0
+    WarningVariable    = 'warns'
+    WarningAction      = 'SilentlyContinue'
+    GetTaskState       = { param($Name) throw 'Should not query task after PID attach' }
+    GetProcessById     = { param($Id) return $proc }
+    LogWriter          = { param([string]$t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 0 -or $r.ChildExited -or -not $r.SawExitFile -or $r.ExitReason -ne 'ExitFileGraceTimeout' -or
+    -not $proc._State.Disposed -or $warns.Count -lt 1) {
+    throw "ExitFileGraceTimeout case failed: $($r | ConvertTo-Json -Compress)"
+}
+
+foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded', 'Get-NtDirectoryEntries', 'Test-IsDokanObjectName', 'Assert-NoLingeringDokanObjects', 'Assert-FltmcNoLingeringDokan')) {
+    Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
+}
+
+$goodUnloadOmitted = @"
+Verifier Flags: 0x021209bb
+    [X] 0x00000008 Pool tracking.
+    [X] 0x02000000 Code integrity checks.
+  Pool Allocations Failed:                         0
+  Pool Allocations With No Tag:                    0
+  Pool Allocations Not Tracked:               283990
+
+  Driver Verification List
+
+    MODULE: dokan3.sys (load: 3 / unload: 3)
+"@ -replace "`r?`n", "`r`n"
+
+$goodUnloadOmittedMulti = @"
+Verifier Flags: 0x020209bb
+  Pool Allocations Failed: 0
+  Pool Allocations With No Tag: 0
+  Pool Allocations Not Tracked: 2491234
+
+  MODULE: other_before.sys (load: 2 / unload: 0)
+    Current Pool Allocations: (9 / 4)
+    Current Pool Bytes: (4096 / 1024)
+    Contiguous Memory Bytes: 8192
+
+  MODULE: dokan3.sys (load: 1 / unload: 1)
+
+  MODULE: other_after.sys (load: 1 / unload: 0)
+    Current Pool Allocations: (1 / 0)
+    Current Pool Bytes: (64 / 0)
+    Contiguous Memory Bytes: 0
+"@
+
+$goodUnloadWithStats = @"
+Verifier Flags: 0x021209bb
+  Pool Allocations Failed: 0
+  Pool Allocations With No Tag: 0
+  Pool Allocations Not Tracked: 808427
+
+  MODULE: other_before.sys (load: 2 / unload: 0)
+    Current Pool Allocations: (9 / 4)
+    Current Pool Bytes: (4096 / 1024)
+    Contiguous Memory Bytes: 8192
+
+  MODULE: dokan3.sys (load: 3 / unload: 3)
+    Pool Allocation Statistics: ( NonPaged / Paged )
+      Current Pool Allocations:  (        0 /        0 )
+      Current Pool Bytes:        (        0 /        0 )
+      Peak Pool Allocations:     (      412 /       90 )
+      Contiguous Memory Bytes:              0
+
+  MODULE: other_after.sys (load: 1 / unload: 0)
+    Current Pool Allocations: (1 / 0)
+    Current Pool Bytes: (64 / 0)
+    Contiguous Memory Bytes: 0
+"@
+
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadOmitted
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadOmittedMulti
+Assert-DriverVerifierUnloadedClean -QueryOutput $goodUnloadWithStats
+
+foreach ($badUnload in @(
+    @{ Name = 'empty'; Out = '' },
+    @{ Name = 'missing-flags'; Out = "  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'missing-pool-tracking-bit'; Out = ($goodUnloadOmitted -replace '0x021209bb', '0x021209b3') },
+    @{ Name = 'missing-failed'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'nonzero-failed'; Out = ($goodUnloadOmitted -replace 'Pool Allocations Failed:\s*0', 'Pool Allocations Failed: 2') },
+    @{ Name = 'missing-no-tag'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'nonzero-no-tag'; Out = ($goodUnloadOmitted -replace 'Pool Allocations With No Tag:\s*0', 'Pool Allocations With No Tag: 1') },
+    @{ Name = 'missing-module'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n" },
+    @{ Name = 'zero-load'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 0 / unload: 0)`n" },
+    @{ Name = 'still-loaded'; Out = ($goodUnloadOmitted -replace 'load: 3 / unload: 3', 'load: 3 / unload: 2') },
+    @{ Name = 'unexpected-section-text'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Unrecognized Warning: 1`n" },
+    @{ Name = 'leaked-nonpaged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (1 / 0)') },
+    @{ Name = 'leaked-paged-alloc'; Out = ($goodUnloadWithStats -replace 'Current Pool Allocations:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Allocations: (0 / 1)') },
+    @{ Name = 'leaked-bytes'; Out = ($goodUnloadWithStats -replace 'Current Pool Bytes:\s*\(\s*0\s*/\s*0\s*\)', 'Current Pool Bytes: (0 / 64)') },
+    @{ Name = 'leaked-contiguous'; Out = ($goodUnloadWithStats -replace 'Contiguous Memory Bytes:\s+0', 'Contiguous Memory Bytes: 4096') },
+    @{ Name = 'partial-stats-missing-alloc'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Bytes: (0 / 0)`n    Contiguous Memory Bytes: 0`n  MODULE: other.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n" },
+    @{ Name = 'partial-stats-missing-bytes'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Contiguous Memory Bytes: 0`n" },
+    @{ Name = 'partial-stats-missing-contig'; Out = "Verifier Flags: 0x021209bb`n  Pool Allocations Failed: 0`n  Pool Allocations With No Tag: 0`n  MODULE: dokan3.sys (load: 1 / unload: 1)`n    Current Pool Allocations: (0 / 0)`n    Current Pool Bytes: (0 / 0)`n" }
+)) {
+    $threw = $false
+    try { Assert-DriverVerifierUnloadedClean -QueryOutput $badUnload.Out } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-DriverVerifierUnloadedClean unexpectedly accepted $($badUnload.Name)" }
+}
+
+$script:unloadAttempts = 0
+$script:unloadSlept = 0
+$unloadParams = @{
+    DokanCtlPath   = 'dokanctl.exe'
+    TimeoutSeconds = 5
+    PollIntervalMs = 15
+    RunUnload      = {
+        param([string]$Exe)
+        $script:unloadAttempts++
+        if ($script:unloadAttempts -lt 3) {
+            return @{ ExitCode = 1; Output = 'Driver unload failed (error = 170)' }
+        }
+        return @{ ExitCode = 0; Output = 'Driver unloaded successfully.' }
+    }
+    SleepMs        = { param([int]$Ms) $script:unloadSlept += $Ms }
+}
+Invoke-DokanDriverUnload @unloadParams
+if ($script:unloadAttempts -ne 3 -or $script:unloadSlept -ne 30) {
+    throw "Invoke-DokanDriverUnload retry failed: attempts=$($script:unloadAttempts) slept=$($script:unloadSlept)"
+}
+
+$script:unloadFailAttempts = 0
+$threw = $false
+$unloadFailParams = @{
+    DokanCtlPath   = 'dokanctl.exe'
+    TimeoutSeconds = 5
+    PollIntervalMs = 15
+    RunUnload      = {
+        param([string]$Exe)
+        $script:unloadFailAttempts++
+        return @{ ExitCode = 1; Output = 'Driver unload failed (error = 5)' }
+    }
+    SleepMs        = { param([int]$Ms) throw 'Must not sleep on non-busy failure' }
+}
+try {
+    Invoke-DokanDriverUnload @unloadFailParams
+} catch {
+    $threw = $true
+}
+if (-not $threw -or $script:unloadFailAttempts -ne 1) {
+    throw "Invoke-DokanDriverUnload should fail fast on error = 5: threw=$threw attempts=$($script:unloadFailAttempts)"
+}
+
+$threw = $false
+$unloadTimeoutParams = @{
+    DokanCtlPath   = 'dokanctl.exe'
+    TimeoutSeconds = 0
+    PollIntervalMs = 0
+    RunUnload      = { param([string]$Exe) return @{ ExitCode = 1; Output = 'Driver unload failed (error = 170)' } }
+    SleepMs        = { param([int]$Ms) }
+}
+try {
+    Invoke-DokanDriverUnload @unloadTimeoutParams
+} catch {
+    $threw = $true
+}
+if (-not $threw) {
+    throw 'Invoke-DokanDriverUnload should throw when ERROR_BUSY persists past timeout'
+}
+
+$script:dvPollCount = 0
+$script:dvSlept = 0
+$dvWaitParams = @{
+    TimeoutSeconds = 5
+    PollIntervalMs = 10
+    QueryVerifier  = {
+        $script:dvPollCount++
+        if ($script:dvPollCount -lt 3) {
+            return "  Pool Allocations Failed: 0`n  MODULE: dokan3.sys (load: 2 / unload: 1)`n"
+        }
+        return $goodUnloadOmitted
+    }
+    SleepMs        = { param([int]$Ms) $script:dvSlept += $Ms }
+}
+$waited = Wait-DriverVerifierUnloaded @dvWaitParams
+if ($script:dvPollCount -ne 3 -or $script:dvSlept -ne 20 -or $waited -notmatch 'load: 3 / unload: 3') {
+    throw "Wait-DriverVerifierUnloaded retry failed: polls=$($script:dvPollCount) slept=$($script:dvSlept)"
+}
+
+$threw = $false
+$errMsg = ''
+$dvTimeoutParams = @{
+    TimeoutSeconds = 0
+    PollIntervalMs = 0
+    QueryVerifier  = { return "  MODULE: dokan3.sys (load: 1 / unload: 0)`n" }
+    SleepMs        = { param([int]$Ms) }
+}
+try {
+    [void](Wait-DriverVerifierUnloaded @dvTimeoutParams)
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'Timed out') {
+    throw "Wait-DriverVerifierUnloaded timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+# Get-NtDirectoryEntries unit tests
+$ntList = @(Get-NtDirectoryEntries -DirectoryPath '\Device' -DriverTestExe '/fake/dokan_driver_test.exe' -RunHelper {
+    param([string]$Exe, [string]$Dir)
+    if ($Exe -ne '/fake/dokan_driver_test.exe' -or $Dir -ne '\Device') {
+        throw "Unexpected args: exe=$Exe dir=$Dir"
+    }
+    return @{ ExitCode = 0; Lines = @('Mup', '', '  ', 'C: -> \Device\HarddiskVolume1') }
+})
+if ($ntList.Count -ne 2 -or $ntList[0] -ne 'Mup' -or $ntList[1] -ne 'C: -> \Device\HarddiskVolume1') {
+    throw "Get-NtDirectoryEntries returned unexpected entries: $($ntList -join ', ')"
+}
+$threw = $false
+try {
+    Get-NtDirectoryEntries -DirectoryPath '\Device' -RunHelper { return @{ ExitCode = 1; Lines = @('NtOpenDirectoryObject failed') } } | Out-Null
+} catch { $threw = $true }
+if (-not $threw) { throw 'Get-NtDirectoryEntries unexpectedly accepted non-zero helper exit' }
+$threw = $false
+$errMsg = ''
+try {
+    Get-NtDirectoryEntries -DirectoryPath '\Device' -DriverTestExe (Join-Path -Path $workDir -ChildPath 'nonexistent_dokan_driver_test.exe') | Out-Null
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'not found') {
+    throw "Get-NtDirectoryEntries missing-exe case failed: threw=$threw msg='$errMsg'"
+}
+
+# Assert-NoLingeringDokanObjects unit tests (including Dokan 2.x coexistence objects)
+Assert-NoLingeringDokanObjects -GetEntries {
+    param([string]$Dir)
+    if ($Dir -eq '\Device') {
+        return @('HarddiskVolume1', 'Mup', 'Dokan_2', 'DokanFs2', 'DokanCdFs2', 'DokanRedirector2', 'DokanRedirector2{11111111-2222-3333-4444-555555555555}', 'Volume{11111111-2222-3333-4444-555555555555}')
+    }
+    return @('C: -> \Device\HarddiskVolume1', 'Dokan_2 -> \Device\Dokan_2', 'N: -> \Device\Dokan_2{11111111-2222-3333-4444-555555555555}', 'O: -> \Device\DokanRedirector2{11111111-2222-3333-4444-555555555555}', 'MountPointManager', 'Volume{11111111-2222-3333-4444-555555555555}')
+}
+foreach ($badObj in @(
+    @{ Name = 'empty-device-dir'; Dev = @(); Sym = @('C:') },
+    @{ Name = 'empty-global-dir'; Dev = @('Mup'); Sym = @() },
+    @{ Name = 'lingering-dokan-control'; Dev = @('Mup', 'Dokan_3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-fs'; Dev = @('Mup', 'DokanFs3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-cdfs'; Dev = @('Mup', 'DokanCdFs3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-symlink'; Dev = @('Mup'); Sym = @('C:', 'DokanRedirector3') },
+    @{ Name = 'lingering-dokan-redirector-guid-device'; Dev = @('Mup', 'DokanRedirector3{9819c768-1234-abcd-90f4-fdb87add2fdd}'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-redirector-guid-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\DokanRedirector3{9819c768-1234-abcd-90f4-fdb87add2fdd}') },
+    @{ Name = 'lingering-dokan-volume-device'; Dev = @('Mup', 'Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-volume-symlink'; Dev = @('Mup'); Sym = @('C:', 'Volume{9819C768-44BA-4BE7-90F4-FDB87ADD2FDD}') },
+    @{ Name = 'lingering-drive-letter-volume-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}') },
+    @{ Name = 'lingering-drive-letter-dokan-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\Dokan_3{9819c768-1234-abcd-90f4-fdb87add2fdd}') }
+)) {
+    $threw = $false
+    try {
+        Assert-NoLingeringDokanObjects -GetEntries {
+            param([string]$Dir)
+            if ($Dir -eq '\Device') { return $badObj.Dev }
+            return $badObj.Sym
+        }
+    } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-NoLingeringDokanObjects unexpectedly accepted $($badObj.Name)" }
+}
+
+# Assert-FltmcNoLingeringDokan unit tests
+$cleanFltmc = "Filter                Volume Name`r`n--------------------  -----------`r`nFileInfo              C:`r`nWdFilter              \Device\Mup`r`n"
+Assert-FltmcNoLingeringDokan -RunFltmc { return @{ ExitCode = 0; Output = $cleanFltmc } }
+foreach ($badFltmc in @(
+    @{ Name = 'nonzero-exit'; Res = @{ ExitCode = 1; Output = $cleanFltmc } },
+    @{ Name = 'empty-output'; Res = @{ ExitCode = 0; Output = '' } },
+    @{ Name = 'lingering-dokan-name'; Res = @{ ExitCode = 0; Output = ($cleanFltmc + "WdFilter              \Device\Dokan_3`r`n") } },
+    @{ Name = 'lingering-dokan-guid'; Res = @{ ExitCode = 0; Output = ($cleanFltmc + "WdFilter              \Device\Volume{9819c768-beef-cafe-90f4-fdb87add2fdd}`r`n") } }
+)) {
+    $threw = $false
+    try { Assert-FltmcNoLingeringDokan -RunFltmc { return $badFltmc.Res } } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-FltmcNoLingeringDokan unexpectedly accepted $($badFltmc.Name)" }
+}
+
+# Import-GuestNativeHelpers, GuestNativeHelpers.cs (C# 5 compile check) & collect_guest_diagnostics.ps1 -MissingDumpOnly checks
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName 'Import-GuestNativeHelpers')
+$guestRunText = Get-Content -LiteralPath (Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path -Raw
+if ($guestRunText -match 'Add-Type\s+-TypeDefinition') {
+    throw 'run_guest_tests.ps1 must not embed inline C# via Add-Type -TypeDefinition; keep native helpers in GuestNativeHelpers.cs.'
+}
+$threw = $false
+$errMsg = ''
+try {
+    Import-GuestNativeHelpers -Path (Join-Path -Path $workDir -ChildPath 'nonexistent_GuestNativeHelpers.cs')
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'not found') {
+    throw "Import-GuestNativeHelpers missing-file case failed: threw=$threw msg='$errMsg'"
+}
+$nativeHelpersPath = (Resolve-Path 'scripts/ci/vm/GuestNativeHelpers.cs').Path
+if (-not ('TokenPrivileges' -as [type]) -or -not ('CrashTrigger' -as [type])) {
+    Add-Type -LiteralPath $nativeHelpersPath -CompilerOptions '-langversion:5'
+}
+foreach ($className in @('CrashTrigger', 'TokenPrivileges')) {
+    if (-not ($className -as [type])) {
+        throw "GuestNativeHelpers.cs failed to compile/expose expected type $className under -langversion:5."
+    }
+}
+# Calling Import-GuestNativeHelpers once loaded is an idempotent no-op.
+Import-GuestNativeHelpers -Path $nativeHelpersPath
+
+$diagAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/collect_guest_diagnostics.ps1').Path, [ref]$null, [ref]$null)
+$hasMissingDumpSwitch = $null -ne $diagAst.ParamBlock -and ($diagAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MissingDumpOnly' })
+if (-not $hasMissingDumpSwitch) {
+    throw 'collect_guest_diagnostics.ps1 must declare the -MissingDumpOnly switch parameter.'
+}
+$hasMissingDumpFn = $null -ne $diagAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Write-MissingDumpDiagnostics'
+}, $true)
+if (-not $hasMissingDumpFn) {
+    throw 'collect_guest_diagnostics.ps1 must define Write-MissingDumpDiagnostics.'
+}
+
+Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+}
