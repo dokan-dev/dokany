@@ -1290,7 +1290,7 @@ if ($r.ExitCode -ne 0 -or $r.ChildExited -or -not $r.SawExitFile -or $r.ExitReas
     throw "ExitFileGraceTimeout case failed: $($r | ConvertTo-Json -Compress)"
 }
 
-foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded', 'Test-IsDokanObjectName', 'Assert-NoLingeringDokanObjects', 'Assert-FltmcNoLingeringDokan')) {
+foreach ($fn in @('Assert-DriverVerifierZeroScalar', 'Assert-DriverVerifierZeroPair', 'Assert-DriverVerifierUnloadedSection', 'Assert-DriverVerifierUnloadedClean', 'Invoke-DokanDriverUnload', 'Wait-DriverVerifierUnloaded', 'Get-NtDirectoryEntries', 'Test-IsDokanObjectName', 'Assert-NoLingeringDokanObjects', 'Assert-FltmcNoLingeringDokan')) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
 }
 
@@ -1453,18 +1453,51 @@ if (-not $threw -or $errMsg -notmatch 'Timed out') {
     throw "Wait-DriverVerifierUnloaded timeout case failed: threw=$threw msg='$errMsg'"
 }
 
-# Assert-NoLingeringDokanObjects unit tests
+# Get-NtDirectoryEntries unit tests
+$ntList = @(Get-NtDirectoryEntries -DirectoryPath '\Device' -DriverTestExe '/fake/dokan_driver_test.exe' -RunHelper {
+    param([string]$Exe, [string]$Dir)
+    if ($Exe -ne '/fake/dokan_driver_test.exe' -or $Dir -ne '\Device') {
+        throw "Unexpected args: exe=$Exe dir=$Dir"
+    }
+    return @{ ExitCode = 0; Lines = @('Mup', '', '  ', 'C: -> \Device\HarddiskVolume1') }
+})
+if ($ntList.Count -ne 2 -or $ntList[0] -ne 'Mup' -or $ntList[1] -ne 'C: -> \Device\HarddiskVolume1') {
+    throw "Get-NtDirectoryEntries returned unexpected entries: $($ntList -join ', ')"
+}
+$threw = $false
+try {
+    Get-NtDirectoryEntries -DirectoryPath '\Device' -RunHelper { return @{ ExitCode = 1; Lines = @('NtOpenDirectoryObject failed') } } | Out-Null
+} catch { $threw = $true }
+if (-not $threw) { throw 'Get-NtDirectoryEntries unexpectedly accepted non-zero helper exit' }
+$threw = $false
+$errMsg = ''
+try {
+    Get-NtDirectoryEntries -DirectoryPath '\Device' -DriverTestExe (Join-Path ([System.IO.Path]::GetTempPath()) 'nonexistent_dokan_driver_test.exe') | Out-Null
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'not found') {
+    throw "Get-NtDirectoryEntries missing-exe case failed: threw=$threw msg='$errMsg'"
+}
+
+# Assert-NoLingeringDokanObjects unit tests (including Dokan 2.x coexistence objects)
 Assert-NoLingeringDokanObjects -GetEntries {
     param([string]$Dir)
-    if ($Dir -eq '\Device') { return @('HarddiskVolume1', 'Mup', 'Volume{11111111-2222-3333-4444-555555555555}') }
-    return @('C: -> \Device\HarddiskVolume1', 'MountPointManager', 'Volume{11111111-2222-3333-4444-555555555555}')
+    if ($Dir -eq '\Device') {
+        return @('HarddiskVolume1', 'Mup', 'Dokan_2', 'DokanFs2', 'DokanCdFs2', 'DokanRedirector2', 'DokanRedirector2{11111111-2222-3333-4444-555555555555}', 'Volume{11111111-2222-3333-4444-555555555555}')
+    }
+    return @('C: -> \Device\HarddiskVolume1', 'Dokan_2 -> \Device\Dokan_2', 'N: -> \Device\Dokan_2{11111111-2222-3333-4444-555555555555}', 'O: -> \Device\DokanRedirector2{11111111-2222-3333-4444-555555555555}', 'MountPointManager', 'Volume{11111111-2222-3333-4444-555555555555}')
 }
 foreach ($badObj in @(
     @{ Name = 'empty-device-dir'; Dev = @(); Sym = @('C:') },
     @{ Name = 'empty-global-dir'; Dev = @('Mup'); Sym = @() },
     @{ Name = 'lingering-dokan-control'; Dev = @('Mup', 'Dokan_3'); Sym = @('C:') },
     @{ Name = 'lingering-dokan-fs'; Dev = @('Mup', 'DokanFs3'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-cdfs'; Dev = @('Mup', 'DokanCdFs3'); Sym = @('C:') },
     @{ Name = 'lingering-dokan-symlink'; Dev = @('Mup'); Sym = @('C:', 'DokanRedirector3') },
+    @{ Name = 'lingering-dokan-redirector-guid-device'; Dev = @('Mup', 'DokanRedirector3{9819c768-1234-abcd-90f4-fdb87add2fdd}'); Sym = @('C:') },
+    @{ Name = 'lingering-dokan-redirector-guid-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\DokanRedirector3{9819c768-1234-abcd-90f4-fdb87add2fdd}') },
     @{ Name = 'lingering-dokan-volume-device'; Dev = @('Mup', 'Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}'); Sym = @('C:') },
     @{ Name = 'lingering-dokan-volume-symlink'; Dev = @('Mup'); Sym = @('C:', 'Volume{9819C768-44BA-4BE7-90F4-FDB87ADD2FDD}') },
     @{ Name = 'lingering-drive-letter-volume-target'; Dev = @('Mup'); Sym = @('C: -> \Device\HarddiskVolume1', 'M: -> \Device\Volume{9819c768-1234-abcd-90f4-fdb87add2fdd}') },

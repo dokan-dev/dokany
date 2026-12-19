@@ -54,6 +54,7 @@ set(DRIVER_TEST_HARNESS_SOURCES
     src/harness/gate.cpp
     src/harness/mount_allocator.cpp
     src/harness/notify_helpers.cpp
+    src/harness/nt_object_directory.cpp
     src/harness/raw_ioctl.cpp
     src/harness/scoped_mount.cpp
     src/harness/subprocess_helpers.cpp
