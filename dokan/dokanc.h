@@ -176,13 +176,15 @@ BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName);
  * SERVICE_STOPPED; if this function returns FALSE with ERROR_TIMEOUT (or a
  * QueryServiceStatus error) after FSCTL_UNLOAD succeeds, teardown is already
  * committed and a reboot may still be required if an external filter prevents
- * the driver from unloading. After SERVICE_STOPPED is reported, image unmap can
- * still leave a brief window where restarting fails with
- * ERROR_SERVICE_ALREADY_RUNNING or ERROR_FILE_NOT_FOUND, or replacing the
- * driver binary fails with ERROR_SHARING_VIOLATION. Because teardown completes
- * via ZwUnloadDriver rather than SERVICE_CONTROL_STOP, SCM reports
- * WIN32_EXIT_CODE 31 (ERROR_GEN_FAILURE) while stopped. A plain stop request
- * (such as "sc stop") marks the control devices unload-pending without
+ * the driver from unloading. While the driver is draining before
+ * SERVICE_STOPPED, opening the global control device fails with
+ * ERROR_FILE_NOT_FOUND or ERROR_ACCESS_DENIED. After SERVICE_STOPPED is
+ * reported, image unmap can still leave a brief window where StartServiceW
+ * fails with ERROR_SERVICE_ALREADY_RUNNING or ERROR_SERVICE_START_HANG, or
+ * replacing the driver binary fails with ERROR_SHARING_VIOLATION. Because
+ * teardown completes via ZwUnloadDriver rather than SERVICE_CONTROL_STOP, SCM
+ * reports WIN32_EXIT_CODE 31 (ERROR_GEN_FAILURE) while stopped. A plain stop
+ * request (such as "sc stop") marks the control devices unload-pending without
  * unloading the driver and prevents subsequent DokanDriverUnload calls from
  * opening the global device.
  */

@@ -257,8 +257,10 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
     InterlockedIncrement(&vcb->OpenFileCount);
     requestContext.OwnsVcbOpenRef = TRUE;
     if (ReadAcquire(&vcb->Condition) != VcbGood) {
-      // Release before completing the IRP so the in-flight IRP keeps the
-      // volume device object pinned until DokanReleaseVcbOpenRef finishes.
+      // A create rejected here may have lost the race with VCB deletion, so its
+      // open reference does not protect the VCB (unlike the complete-first
+      // sites). Release before completing the IRP so the in-flight IRP keeps
+      // the volume device object pinned until DokanReleaseVcbOpenRef finishes.
       DokanReleaseVcbOpenRef(vcb);
       DokanCompleteIrpRequest(Irp, STATUS_NO_SUCH_DEVICE);
       return STATUS_NO_SUCH_DEVICE;
