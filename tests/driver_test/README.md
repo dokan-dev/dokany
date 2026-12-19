@@ -87,8 +87,11 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
 - `--json-out=<path>`: write a structured `schema_version: 1` JSON scorecard
   (`"suite": "dokan_driver_test"`).
 - `--verbose`: print full failure traces for expected `XFAIL` tests.
-- `--helper=<mode>`: internal self-re-exec entrypoint for isolated child
-  helpers (bound to a kill-on-close Job Object).
+- `--helper=<mode>`: standalone helper entrypoint (exits before GTest init and
+  without loading `dokan3.dll`). Used for isolated child test helpers (bound to
+  a kill-on-close Job Object) and for CI post-unload inspection via
+  `--helper=list-nt-dir --dir=<nt_path>` (consumed by
+  `scripts/ci/vm/run_guest_tests.ps1`).
 - All remaining flags (such as `--gtest_filter`, `--gtest_repeat`, and
   `--gtest_output`) are forwarded to GoogleTest; unrecognized arguments exit
   with code `2`.

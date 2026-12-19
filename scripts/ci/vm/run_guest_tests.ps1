@@ -570,204 +570,30 @@ function Get-NtDirectoryEntries {
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
-        [Parameter(Mandatory = $true)][string]$DirectoryPath
+        [Parameter(Mandatory = $true)][string]$DirectoryPath,
+        [string]$DriverTestExe = 'C:\ci\driver_test\dokan_driver_test.exe',
+        [scriptblock]$RunHelper = {
+            param([string]$Exe, [string]$Dir)
+            if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+                throw "dokan_driver_test.exe not found at $Exe (required to enumerate NT Object Manager directory '$Dir')."
+            }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $lines = @(& $Exe '--helper=list-nt-dir' "--dir=$Dir" 2>&1 | ForEach-Object { "$_" })
+                return @{ ExitCode = $LASTEXITCODE; Lines = $lines }
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        }
     )
-    if (-not ('NtObjectDirectory' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-public static class NtObjectDirectory {
-    const uint DIRECTORY_QUERY = 0x0001;
-    const uint SYMBOLIC_LINK_QUERY = 0x0001;
-    const uint OBJ_CASE_INSENSITIVE = 0x00000040;
-    const uint STATUS_SUCCESS = 0x00000000;
-    const uint STATUS_MORE_ENTRIES = 0x00000105;
-    const uint STATUS_NO_MORE_ENTRIES = 0x8000001A;
-    const uint STATUS_BUFFER_TOO_SMALL = 0xC0000023;
-    [StructLayout(LayoutKind.Sequential)]
-    public struct UNICODE_STRING {
-        public ushort Length;
-        public ushort MaximumLength;
-        public IntPtr Buffer;
+    $res = & $RunHelper $DriverTestExe $DirectoryPath
+    $lines = @($res.Lines | ForEach-Object { "$_" })
+    if ($res.ExitCode -ne 0) {
+        $detail = $lines -join [Environment]::NewLine
+        throw "dokan_driver_test.exe --helper=list-nt-dir --dir=$DirectoryPath failed with exit code $($res.ExitCode).`n$detail"
     }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct OBJECT_ATTRIBUTES {
-        public int Length;
-        public IntPtr RootDirectory;
-        public IntPtr ObjectName;
-        public uint Attributes;
-        public IntPtr SecurityDescriptor;
-        public IntPtr SecurityQualityOfService;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct OBJECT_DIRECTORY_INFORMATION {
-        public UNICODE_STRING Name;
-        public UNICODE_STRING TypeName;
-    }
-    [DllImport("ntdll.dll")]
-    static extern uint NtOpenDirectoryObject(out IntPtr handle, uint access, ref OBJECT_ATTRIBUTES attrs);
-    [DllImport("ntdll.dll")]
-    static extern uint NtQueryDirectoryObject(
-        IntPtr handle, IntPtr buffer, uint length,
-        [MarshalAs(UnmanagedType.U1)] bool returnSingleEntry,
-        [MarshalAs(UnmanagedType.U1)] bool restartScan,
-        ref uint context, out uint returnLength);
-    [DllImport("ntdll.dll")]
-    static extern uint NtOpenSymbolicLinkObject(out IntPtr handle, uint access, ref OBJECT_ATTRIBUTES attrs);
-    [DllImport("ntdll.dll")]
-    static extern uint NtQuerySymbolicLinkObject(IntPtr handle, ref UNICODE_STRING target, out uint returnedLength);
-    [DllImport("ntdll.dll")]
-    static extern uint NtClose(IntPtr handle);
-
-    static string TryQuerySymbolicLinkTarget(IntPtr dirHandle, string linkName) {
-        if (string.IsNullOrEmpty(linkName) || linkName.Length > (ushort.MaxValue - 2) / 2) {
-            return null;
-        }
-        IntPtr linkBuf = IntPtr.Zero;
-        IntPtr linkNamePtr = IntPtr.Zero;
-        IntPtr linkHandle = IntPtr.Zero;
-        IntPtr targetBuf = IntPtr.Zero;
-        try {
-            linkBuf = Marshal.StringToHGlobalUni(linkName);
-            linkNamePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
-            var ustr = new UNICODE_STRING {
-                Length = (ushort)(linkName.Length * 2),
-                MaximumLength = (ushort)((linkName.Length + 1) * 2),
-                Buffer = linkBuf
-            };
-            Marshal.StructureToPtr(ustr, linkNamePtr, false);
-            var attrs = new OBJECT_ATTRIBUTES {
-                Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES)),
-                RootDirectory = dirHandle,
-                ObjectName = linkNamePtr,
-                Attributes = OBJ_CASE_INSENSITIVE,
-                SecurityDescriptor = IntPtr.Zero,
-                SecurityQualityOfService = IntPtr.Zero
-            };
-            if (NtOpenSymbolicLinkObject(out linkHandle, SYMBOLIC_LINK_QUERY, ref attrs) != STATUS_SUCCESS) {
-                return null;
-            }
-            uint targetCap = 2048;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                targetBuf = Marshal.AllocHGlobal((int)targetCap);
-                var target = new UNICODE_STRING {
-                    Length = 0,
-                    MaximumLength = (ushort)targetCap,
-                    Buffer = targetBuf
-                };
-                uint needed;
-                uint st = NtQuerySymbolicLinkObject(linkHandle, ref target, out needed);
-                if (st == STATUS_SUCCESS && target.Length > 0) {
-                    return Marshal.PtrToStringUni(target.Buffer, target.Length / 2);
-                }
-                if (st == STATUS_BUFFER_TOO_SMALL && needed > targetCap && needed <= 65534) {
-                    Marshal.FreeHGlobal(targetBuf);
-                    targetBuf = IntPtr.Zero;
-                    targetCap = needed;
-                    continue;
-                }
-                return null;
-            }
-            return null;
-        } finally {
-            if (targetBuf != IntPtr.Zero) Marshal.FreeHGlobal(targetBuf);
-            if (linkHandle != IntPtr.Zero) NtClose(linkHandle);
-            if (linkNamePtr != IntPtr.Zero) Marshal.FreeHGlobal(linkNamePtr);
-            if (linkBuf != IntPtr.Zero) Marshal.FreeHGlobal(linkBuf);
-        }
-    }
-
-    public static string[] List(string path) {
-        if (string.IsNullOrEmpty(path) || path.Length > (ushort.MaxValue - 2) / 2) {
-            throw new ArgumentOutOfRangeException("path", "Directory path must be non-empty and fit in UNICODE_STRING.");
-        }
-        IntPtr pathBuf = IntPtr.Zero;
-        IntPtr namePtr = IntPtr.Zero;
-        IntPtr dirHandle = IntPtr.Zero;
-        IntPtr queryBuf = IntPtr.Zero;
-        try {
-            pathBuf = Marshal.StringToHGlobalUni(path);
-            namePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
-            var ustr = new UNICODE_STRING {
-                Length = (ushort)(path.Length * 2),
-                MaximumLength = (ushort)((path.Length + 1) * 2),
-                Buffer = pathBuf
-            };
-            Marshal.StructureToPtr(ustr, namePtr, false);
-            var attrs = new OBJECT_ATTRIBUTES {
-                Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES)),
-                RootDirectory = IntPtr.Zero,
-                ObjectName = namePtr,
-                Attributes = OBJ_CASE_INSENSITIVE,
-                SecurityDescriptor = IntPtr.Zero,
-                SecurityQualityOfService = IntPtr.Zero
-            };
-            uint st = NtOpenDirectoryObject(out dirHandle, DIRECTORY_QUERY, ref attrs);
-            if (st != STATUS_SUCCESS) {
-                throw new InvalidOperationException(string.Format("NtOpenDirectoryObject('{0}') failed: 0x{1:X8}", path, st));
-            }
-            var names = new List<string>();
-            uint bufSize = 65536;
-            queryBuf = Marshal.AllocHGlobal((int)bufSize);
-            uint context = 0;
-            bool restart = true;
-            int entrySize = Marshal.SizeOf(typeof(OBJECT_DIRECTORY_INFORMATION));
-            while (true) {
-                uint retLen;
-                st = NtQueryDirectoryObject(dirHandle, queryBuf, bufSize, false, restart, ref context, out retLen);
-                if (st == STATUS_BUFFER_TOO_SMALL && retLen > bufSize && retLen <= 4 * 1024 * 1024) {
-                    Marshal.FreeHGlobal(queryBuf);
-                    queryBuf = IntPtr.Zero;
-                    bufSize = retLen;
-                    queryBuf = Marshal.AllocHGlobal((int)bufSize);
-                    continue;
-                }
-                if (st == STATUS_NO_MORE_ENTRIES) {
-                    break;
-                }
-                if (st != STATUS_SUCCESS && st != STATUS_MORE_ENTRIES) {
-                    throw new InvalidOperationException(string.Format("NtQueryDirectoryObject('{0}') failed: 0x{1:X8}", path, st));
-                }
-                restart = false;
-                int validBytes = (retLen > 0 && retLen < bufSize) ? (int)retLen : (int)bufSize;
-                for (int offset = 0; offset + entrySize <= validBytes; offset += entrySize) {
-                    var info = (OBJECT_DIRECTORY_INFORMATION)Marshal.PtrToStructure(
-                        IntPtr.Add(queryBuf, offset), typeof(OBJECT_DIRECTORY_INFORMATION));
-                    if (info.Name.Buffer == IntPtr.Zero && info.TypeName.Buffer == IntPtr.Zero) {
-                        break;
-                    }
-                    if (info.Name.Buffer != IntPtr.Zero && info.Name.Length > 0) {
-                        string entryName = Marshal.PtrToStringUni(info.Name.Buffer, info.Name.Length / 2);
-                        string typeName = (info.TypeName.Buffer != IntPtr.Zero && info.TypeName.Length > 0)
-                            ? Marshal.PtrToStringUni(info.TypeName.Buffer, info.TypeName.Length / 2)
-                            : null;
-                        if (string.Equals(typeName, "SymbolicLink", StringComparison.OrdinalIgnoreCase)) {
-                            string target = TryQuerySymbolicLinkTarget(dirHandle, entryName);
-                            if (!string.IsNullOrEmpty(target)) {
-                                names.Add(entryName + " -> " + target);
-                                continue;
-                            }
-                        }
-                        names.Add(entryName);
-                    }
-                }
-                if (st == STATUS_SUCCESS) {
-                    break;
-                }
-            }
-            return names.ToArray();
-        } finally {
-            if (queryBuf != IntPtr.Zero) Marshal.FreeHGlobal(queryBuf);
-            if (dirHandle != IntPtr.Zero) NtClose(dirHandle);
-            if (namePtr != IntPtr.Zero) Marshal.FreeHGlobal(namePtr);
-            if (pathBuf != IntPtr.Zero) Marshal.FreeHGlobal(pathBuf);
-        }
-    }
-}
-'@
-    }
-    return [NtObjectDirectory]::List($DirectoryPath)
+    return @($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 
 function Test-IsDokanObjectName {
@@ -780,7 +606,7 @@ function Test-IsDokanObjectName {
         $candidates = @($Matches[1], $targetLeaf)
     }
     foreach ($candidate in $candidates) {
-        if ($candidate -match '(?i)^Dokan' -or
+        if ($candidate -match '(?i)^Dokan(_3(\{|$)|Fs3$|CdFs3$|Redirector3(\{|$))' -or
             $candidate -match '(?i)^Volume\{9819c768-[0-9a-f]{4}-[0-9a-f]{4}-90f4-fdb87add2fdd\}$') {
             return $true
         }

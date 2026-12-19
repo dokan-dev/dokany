@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/nt_object_directory.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -569,6 +570,74 @@ void ExpectFltmcCleanAfterUnload(DWORD timeout_ms) {
       << fltmc_output;
 }
 
+bool IsDokanNtObjectCandidate(std::string_view name) {
+  static const std::string kMajor = []() {
+    std::string s = fstest::core::WideToUtf8(DOKAN_MAJOR_API_VERSION);
+    for (char &ch : s) {
+      ch = ToLowerAscii(ch);
+    }
+    return s;
+  }();
+  static const std::string kControlName = "dokan_" + kMajor;
+  static const std::string kVolumePrefix = kControlName + "{";
+  static const std::string kFsName = "dokanfs" + kMajor;
+  static const std::string kCdFsName = "dokancdfs" + kMajor;
+  static const std::string kRedirectorName = "dokanredirector" + kMajor;
+  static const std::string kRedirectorPrefix = kRedirectorName + "{";
+
+  std::string lower;
+  lower.reserve(name.size());
+  for (const char ch : name) {
+    lower.push_back(ToLowerAscii(ch));
+  }
+  if (lower == kControlName || lower.starts_with(kVolumePrefix) ||
+      lower == kFsName || lower == kCdFsName || lower == kRedirectorName ||
+      lower.starts_with(kRedirectorPrefix)) {
+    return true;
+  }
+  constexpr size_t kVolumeGuidLen = 44u;  // "volume{" (7) + 36-char GUID + "}"
+  return lower.size() == kVolumeGuidLen && lower.starts_with("volume{") &&
+         lower.back() == '}' &&
+         ContainsDokanBaseGuidAscii(std::string_view(lower).substr(7u, 36u));
+}
+
+bool IsDokanNtObjectEntry(std::string_view entry) {
+  constexpr std::string_view kArrow = " -> ";
+  const size_t arrow = entry.find(kArrow);
+  if (arrow == std::string_view::npos) {
+    return IsDokanNtObjectCandidate(entry);
+  }
+  const std::string_view link_name = entry.substr(0u, arrow);
+  const std::string_view target = entry.substr(arrow + kArrow.size());
+  const size_t last_sep = target.rfind('\\');
+  const std::string_view target_leaf = (last_sep == std::string_view::npos)
+                                           ? target
+                                           : target.substr(last_sep + 1u);
+  return IsDokanNtObjectCandidate(link_name) ||
+         IsDokanNtObjectCandidate(target_leaf);
+}
+
+void ExpectNoLingeringDokanObjectsAfterUnload() {
+  std::vector<std::string> lingering;
+  for (const std::wstring_view dir : {L"\\Device", L"\\GLOBAL??"}) {
+    std::vector<std::wstring> entries;
+    std::string error;
+    ASSERT_TRUE(ListNtObjectDirectory(dir, &entries, &error)) << error;
+    EXPECT_FALSE(entries.empty())
+        << "NT Object Manager directory '" << fstest::core::WideToUtf8(dir)
+        << "' returned zero entries";
+    for (const std::wstring &entry : entries) {
+      const std::string utf8 = fstest::core::WideToUtf8(entry);
+      if (IsDokanNtObjectEntry(utf8)) {
+        lingering.push_back(fstest::core::WideToUtf8(dir) + "\\" + utf8);
+      }
+    }
+  }
+  EXPECT_TRUE(lingering.empty())
+      << "Lingering Dokan NT object(s) after unload: "
+      << JoinStrings(lingering, ", ");
+}
+
 std::wstring ExtractDeviceNameFromDriverInfo(
     const EVENT_DRIVER_INFO &driver_info) {
   const size_t max_chars = std::size(driver_info.DeviceName);
@@ -949,6 +1018,7 @@ TEST(UnloadSuite, DokanDriverUnloadStopsIdleDriverAndReloads) {
   ASSERT_TRUE(QueryDriverServiceState(&state, &error)) << error;
   EXPECT_EQ(state, static_cast<DWORD>(SERVICE_STOPPED));
   ASSERT_NO_FATAL_FAILURE(ExpectFltmcCleanAfterUnload(timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ExpectNoLingeringDokanObjectsAfterUnload());
 
   ASSERT_TRUE(reload_guard.ReloadNow(timeout_ms, &error)) << error;
   ASSERT_NO_FATAL_FAILURE(
