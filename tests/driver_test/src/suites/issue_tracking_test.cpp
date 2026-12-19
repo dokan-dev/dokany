@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/gate.h"
 #include "harness/notify_helpers.h"
 #include "harness/scoped_mount.h"
+#include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
@@ -60,91 +61,6 @@ std::wstring MakeUniqueUncName(const wchar_t *tag) {
   return std::wstring(L"\\dkit_") + tag + L"_" +
          std::to_wstring(::GetCurrentProcessId()) + L"_" + std::to_wstring(n) +
          L"\\s";
-}
-
-bool RunConsoleCommand(const std::wstring &exe, const std::wstring &cmdline,
-                       DWORD timeout_ms, DWORD *exit_code_out,
-                       std::string *output_out, std::string *error_out) {
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  HANDLE raw_read = INVALID_HANDLE_VALUE;
-  HANDLE raw_write = INVALID_HANDLE_VALUE;
-  if (::CreatePipe(&raw_read, &raw_write, &sa, 0) == FALSE) {
-    *error_out = "CreatePipe failed: " + FormatWin32Error(::GetLastError());
-    return false;
-  }
-  UniqueHandle pipe_read(raw_read);
-  UniqueHandle pipe_write(raw_write);
-  if (::SetHandleInformation(pipe_read.get(), HANDLE_FLAG_INHERIT, 0) ==
-      FALSE) {
-    *error_out =
-        "SetHandleInformation failed: " + FormatWin32Error(::GetLastError());
-    return false;
-  }
-
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdOutput = pipe_write.get();
-  si.hStdError = pipe_write.get();
-  si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
-
-  std::wstring mutable_cmd = cmdline;
-  PROCESS_INFORMATION pi{};
-  if (::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
-                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) == FALSE) {
-    *error_out = "CreateProcessW failed: " + FormatWin32Error(::GetLastError());
-    return false;
-  }
-  UniqueHandle proc(pi.hProcess);
-  UniqueHandle thread(pi.hThread);
-  pipe_write.reset();
-
-  auto buf = std::make_shared<std::string>();
-  const HANDLE r_handle = pipe_read.get();
-  ScopedWorker reader(timeout_ms);
-  if (!reader.Start([r_handle, buf] {
-        char chunk[1024];
-        DWORD got = 0;
-        while (::ReadFile(r_handle, chunk, sizeof(chunk), &got, nullptr) !=
-                   FALSE &&
-               got > 0) {
-          buf->append(chunk, chunk + got);
-        }
-      })) {
-    ::TerminateProcess(proc.get(), 1u);
-    *error_out = "Failed to start pipe reader";
-    return false;
-  }
-
-  const DWORD wait_rc = ::WaitForSingleObject(proc.get(), timeout_ms);
-  if (wait_rc != WAIT_OBJECT_0) {
-    ::TerminateProcess(proc.get(), 1u);
-    static_cast<void>(::WaitForSingleObject(proc.get(), 5000));
-    reader.CancelSyncIo();
-    const bool joined = reader.Join(5000);
-    if (joined) {
-      pipe_read.reset();
-    } else {
-      static_cast<void>(pipe_read.release());
-    }
-    *error_out = "Command timed out";
-    return false;
-  }
-  DWORD code = 0;
-  ::GetExitCodeProcess(proc.get(), &code);
-  if (!reader.Join(5000)) {
-    reader.CancelSyncIo();
-    if (!reader.Join(5000)) {
-      static_cast<void>(pipe_read.release());
-      *error_out = "Pipe reader timed out";
-      return false;
-    }
-  }
-  *exit_code_out = code;
-  *output_out = *buf;
-  return true;
 }
 
 // Starts closing `file` on `closer`, waits until the worker thread is running,

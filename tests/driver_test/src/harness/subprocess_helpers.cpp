@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/subprocess_helpers.h"
 
+#include "harness/gate.h"
 #include "harness/test_config.h"
 #include "fstest/core/status.h"
 
@@ -321,6 +322,99 @@ DWORD ParseHelperTimeoutMs(const std::vector<std::wstring> &args,
     }
   }
   return static_cast<DWORD>(std::max<uint64_t>(val, 1000u));
+}
+
+bool RunConsoleCommand(const std::wstring &exe, const std::wstring &cmdline,
+                       DWORD timeout_ms, DWORD *exit_code_out,
+                       std::string *output_out, std::string *error_out) {
+  error_out->clear();
+  output_out->clear();
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE raw_read = INVALID_HANDLE_VALUE;
+  HANDLE raw_write = INVALID_HANDLE_VALUE;
+  if (::CreatePipe(&raw_read, &raw_write, &sa, 0) == FALSE) {
+    *error_out = "CreatePipe failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  auto pipe_read = std::make_shared<fstest::core::UniqueHandle>(raw_read);
+  fstest::core::UniqueHandle pipe_write(raw_write);
+  if (::SetHandleInformation(pipe_read->get(), HANDLE_FLAG_INHERIT, 0) ==
+      FALSE) {
+    *error_out = "SetHandleInformation failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = pipe_write.get();
+  si.hStdError = pipe_write.get();
+  si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+
+  std::wstring mutable_cmd = cmdline;
+  PROCESS_INFORMATION pi{};
+  if (::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr,
+                       /*bInheritHandles=*/TRUE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, &si, &pi) == FALSE) {
+    *error_out = "CreateProcessW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle proc(pi.hProcess);
+  fstest::core::UniqueHandle thread(pi.hThread);
+  pipe_write.reset();
+
+  auto buf = std::make_shared<std::string>();
+  constexpr DWORD kPipeDrainTimeoutMs = 5000;
+  ScopedWorker reader(kPipeDrainTimeoutMs);
+  if (!reader.Start([pipe_read, buf] {
+        char chunk[1024];
+        DWORD got = 0;
+        while (::ReadFile(pipe_read->get(), chunk, sizeof(chunk), &got,
+                          nullptr) != FALSE &&
+               got > 0) {
+          buf->append(chunk, chunk + got);
+        }
+      })) {
+    ::TerminateProcess(proc.get(), 1u);
+    static_cast<void>(::WaitForSingleObject(proc.get(), kPipeDrainTimeoutMs));
+    *error_out = "Failed to start pipe reader";
+    return false;
+  }
+
+  const DWORD wait_rc = ::WaitForSingleObject(proc.get(), timeout_ms);
+  if (wait_rc != WAIT_OBJECT_0) {
+    const DWORD wait_err = (wait_rc == WAIT_FAILED) ? ::GetLastError() : 0u;
+    ::TerminateProcess(proc.get(), 1u);
+    static_cast<void>(::WaitForSingleObject(proc.get(), kPipeDrainTimeoutMs));
+    if (wait_rc == WAIT_TIMEOUT) {
+      *error_out = "Command timed out";
+    } else if (wait_rc == WAIT_FAILED) {
+      *error_out = "WaitForSingleObject failed: " +
+                   fstest::core::FormatWin32Error(wait_err);
+    } else {
+      *error_out = "WaitForSingleObject returned unexpected result " +
+                   std::to_string(wait_rc);
+    }
+    return false;
+  }
+  DWORD code = 0;
+  if (::GetExitCodeProcess(proc.get(), &code) == FALSE) {
+    *error_out = "GetExitCodeProcess failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (!reader.Join(kPipeDrainTimeoutMs)) {
+    *error_out = "Pipe reader timed out";
+    return false;
+  }
+  *exit_code_out = code;
+  *output_out = *buf;
+  return true;
 }
 
 }  // namespace dokan_driver_test
