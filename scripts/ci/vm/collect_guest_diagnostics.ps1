@@ -7,14 +7,67 @@
     (or produces an unexpected MEMORY.DMP). Captures OS/boot metadata, Session-1 trampoline
     file/task state, live test processes, and recent Windows Event Log entries without failing
     the caller if any individual subsystem (such as WMI or a log channel) is unhealthy.
+    When invoked with -MissingDumpOnly, emits only C: free space, pagefile, CrashControl, and
+    crash-dump-related System events for missing MEMORY.DMP diagnosis.
 #>
 param(
     [int]$LookbackMinutes = 60,
-    [int]$MaxEvents = 40
+    [int]$MaxEvents = 40,
+    [switch]$MissingDumpOnly
 )
 
 $ErrorActionPreference = 'Continue'
 $since = (Get-Date).AddMinutes(-$LookbackMinutes)
+
+function Write-FormattedDiagEvent {
+    param(
+        [Parameter(Mandatory = $true)]$EventRecord
+    )
+    $ts = if ($null -ne $EventRecord.TimeCreated) { $EventRecord.TimeCreated.ToUniversalTime().ToString('o') } else { '<n/a>' }
+    $msg = if ($null -ne $EventRecord.Message) { ($EventRecord.Message -replace '\r?\n', ' ').Trim() } else { '' }
+    if ($msg.Length -gt 400) {
+        $msg = $msg.Substring(0, 400) + '...'
+    }
+    Write-Output ("[{0}] Id={1} Level={2} Provider={3} :: {4}" -f $ts, $EventRecord.Id, $EventRecord.LevelDisplayName, $EventRecord.ProviderName, $msg)
+}
+
+function Write-MissingDumpDiagnostics {
+    $drive = Get-PSDrive -Name C -ErrorAction SilentlyContinue
+    if ($null -ne $drive) {
+        Write-Output ('C: FreeBytes={0} UsedBytes={1}' -f $drive.Free, $drive.Used)
+    }
+    $pf = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
+    if ($pf.Count -eq 0) {
+        Write-Output 'PageFileUsage: (none)'
+    } else {
+        foreach ($p in $pf) {
+            Write-Output ('PageFile: {0} AllocatedMB={1} PeakMB={2}' -f $p.Name, $p.AllocatedBaseSize, $p.PeakUsage)
+        }
+    }
+    $cc = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction SilentlyContinue
+    if ($null -ne $cc) {
+        Write-Output ('CrashControl: CrashDumpEnabled={0} AutoReboot={1} AlwaysKeepMemoryDump={2} DumpFile={3}' -f $cc.CrashDumpEnabled, $cc.AutoReboot, $cc.AlwaysKeepMemoryDump, $cc.DumpFile)
+    }
+    # Query each provider separately so an unregistered provider never suppresses the rest and
+    # boot-time event volume cannot push early crash-dump entries out of a fixed window.
+    $providers = @('volmgr', 'SaveDump', 'Microsoft-Windows-WER-SystemErrorReporting', 'Microsoft-Windows-Kernel-Power')
+    $rawEvents = foreach ($prov in $providers) {
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $prov } -MaxEvents 25 -ErrorAction SilentlyContinue
+    }
+    $events = @($rawEvents | Sort-Object TimeCreated -Descending | Select-Object -First 25)
+    if ($events.Count -eq 0) {
+        Write-Output 'Crash-dump System events: (none)'
+    } else {
+        foreach ($ev in $events) {
+            Write-FormattedDiagEvent -EventRecord $ev
+        }
+    }
+}
+
+if ($MissingDumpOnly) {
+    Write-MissingDumpDiagnostics
+    return
+}
 
 function Write-DiagSection {
     param(
@@ -52,12 +105,7 @@ function Write-DiagEvents {
             return
         }
         foreach ($ev in $events) {
-            $ts = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime().ToString('o') } else { '<n/a>' }
-            $msg = if ($null -ne $ev.Message) { ($ev.Message -replace '\r?\n', ' ').Trim() } else { '' }
-            if ($msg.Length -gt 400) {
-                $msg = $msg.Substring(0, 400) + '...'
-            }
-            Write-Output ("[{0}] Id={1} Level={2} Provider={3} :: {4}" -f $ts, $ev.Id, $ev.LevelDisplayName, $ev.ProviderName, $msg)
+            Write-FormattedDiagEvent -EventRecord $ev
         }
     }
 }

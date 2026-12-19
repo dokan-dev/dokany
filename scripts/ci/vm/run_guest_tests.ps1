@@ -5,6 +5,7 @@
 .DESCRIPTION
     Expects the C:\ci layout staged by run_vm_tests.sh:
         C:\ci\DokanSetup.exe
+        C:\ci\GuestNativeHelpers.cs
         C:\ci\verifier_helpers.ps1
         C:\ci\verifier_config.env (optional; staged when OS_ID is set, else common floor 0x020209bb)
         C:\ci\fstest\dokan_fstest.exe, C:\ci\fstest\baselines\
@@ -669,6 +670,18 @@ function Assert-FltmcNoLingeringDokan {
     }
 }
 
+function Import-GuestNativeHelpers {
+    param(
+        [string]$Path = (Join-Path -Path $PSScriptRoot -ChildPath 'GuestNativeHelpers.cs')
+    )
+    if (-not ('TokenPrivileges' -as [type]) -or -not ('CrashTrigger' -as [type])) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            throw "Guest native helper source not found at $Path."
+        }
+        Add-Type -LiteralPath $Path
+    }
+}
+
 function Assert-NoBugCheck {
     $bugChecks = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -ErrorAction SilentlyContinue
     if ($bugChecks) {
@@ -734,22 +747,7 @@ try {
     }
     if ($SimulateBugCheck) {
         Write-Host '=== Self-test: raising BugCheck 0xDEADDEAD ===' -ForegroundColor Yellow
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrashTrigger {
-    [DllImport("ntdll.dll")]
-    static extern uint RtlAdjustPrivilege(int privilege, bool enable, bool currentThread, out bool enabled);
-    [DllImport("ntdll.dll")]
-    static extern uint NtRaiseHardError(uint status, uint parameterCount, uint stringMask, IntPtr parameters, uint responseOption, out uint response);
-    public static void BugCheck() {
-        bool enabled;
-        uint response;
-        RtlAdjustPrivilege(19 /* SeShutdownPrivilege */, true, false, out enabled);
-        NtRaiseHardError(0xDEADDEAD, 0, 0, IntPtr.Zero, 6 /* OptionShutdownSystem */, out response);
-    }
-}
-'@
+        Import-GuestNativeHelpers
         [CrashTrigger]::BugCheck()
         throw 'NtRaiseHardError returned without crashing the system.'
     }
@@ -758,73 +756,7 @@ public static class CrashTrigger {
     # SeImpersonate and SeCreateGlobal enabled; all others remain present-but-disabled so tools that
     # need them can re-enable them on demand, while Kernel32 FILE_OPEN_FOR_BACKUP_INTENT never silently
     # bypasses deny DACLs in security tests).
-    Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class TokenPrivileges {
-    const uint SE_PRIVILEGE_ENABLED = 0x2;
-    const uint TOKEN_ADJUST_PRIVILEGES = 0x20, TOKEN_QUERY = 0x8;
-    const int TokenPrivilegesClass = 3;
-    const int ERROR_INSUFFICIENT_BUFFER = 122;
-    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returnLength);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, IntPtr newState, int length, IntPtr previous, IntPtr returnLength);
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    static extern bool LookupPrivilegeNameW(string system, ref long luid, StringBuilder name, ref int length);
-
-    // Disables every enabled privilege whose name is not in 'keep'; returns the names it disabled.
-    public static string[] DisableAllExcept(string[] keep) {
-        IntPtr token;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token)) throw new Win32Exception();
-        var disabled = new List<string>();
-        IntPtr info = IntPtr.Zero;
-        try {
-            int length;
-            if (!GetTokenInformation(token, TokenPrivilegesClass, IntPtr.Zero, 0, out length)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err != ERROR_INSUFFICIENT_BUFFER || length <= 0) throw new Win32Exception(err);
-            }
-            info = Marshal.AllocHGlobal(length);
-            if (!GetTokenInformation(token, TokenPrivilegesClass, info, length, out length)) throw new Win32Exception();
-            int count = Marshal.ReadInt32(info);
-            for (int i = 0; i < count; i++) {
-                IntPtr entry = IntPtr.Add(info, 4 + i * 12);  // TOKEN_PRIVILEGES: count, then LUID_AND_ATTRIBUTES[]
-                long luid = Marshal.ReadInt64(entry);
-                uint attributes = (uint)Marshal.ReadInt32(IntPtr.Add(entry, 8));
-                if ((attributes & SE_PRIVILEGE_ENABLED) == 0) continue;
-                var name = new StringBuilder(64);
-                int nameLength = name.Capacity;
-                string privilege = LookupPrivilegeNameW(null, ref luid, name, ref nameLength) ? name.ToString() : luid.ToString();
-                if (Array.IndexOf(keep, privilege) >= 0) continue;
-                IntPtr state = Marshal.AllocHGlobal(16);
-                try {
-                    Marshal.WriteInt32(state, 1);
-                    Marshal.WriteInt64(IntPtr.Add(state, 4), luid);
-                    Marshal.WriteInt32(IntPtr.Add(state, 12), 0);
-                    if (!AdjustTokenPrivileges(token, false, state, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-                    int adjustErr = Marshal.GetLastWin32Error();
-                    if (adjustErr != 0) throw new Win32Exception(adjustErr);
-                } finally {
-                    Marshal.FreeHGlobal(state);
-                }
-                disabled.Add(privilege);
-            }
-        } finally {
-            if (info != IntPtr.Zero) Marshal.FreeHGlobal(info);
-            CloseHandle(token);
-        }
-        return disabled.ToArray();
-    }
-}
-'@
+    Import-GuestNativeHelpers
     $disabledPrivileges = [TokenPrivileges]::DisableAllExcept(@('SeChangeNotifyPrivilege', 'SeImpersonatePrivilege', 'SeCreateGlobalPrivilege'))
     Write-Host "Disabled privileges for the tests: $($disabledPrivileges -join ', ')"
     & whoami.exe /user /priv
