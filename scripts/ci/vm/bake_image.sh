@@ -39,6 +39,42 @@ fi
 chmod 700 "$WORK_DIR"
 mkdir -p "$OUT_DIR"
 
+VERIFIER_CFG_FILE="$WORK_DIR/verifier_config.env"
+if ! grep -E '^VERIFIER_[A-Z0-9_]+=' "$OS_ENV" > "$VERIFIER_CFG_FILE"; then
+  echo "ERROR: failed to extract VERIFIER_* settings from $OS_ENV." >&2
+  exit 2
+fi
+if command -v pwsh >/dev/null 2>&1; then
+  # shellcheck disable=SC2016
+  VERIFIER_HELPERS_PATH="$PROVISIONING_DIR/verifier_helpers.ps1" \
+  VERIFIER_CFG_PATH="$VERIFIER_CFG_FILE" \
+    pwsh -NoProfile -Command '. $env:VERIFIER_HELPERS_PATH; [void](Import-DriverVerifierConfig -Path $env:VERIFIER_CFG_PATH)'
+else
+  (
+    unset VERIFIER_MODE VERIFIER_EXTRA_FLAGS VERIFIER_RULE_CLASSES VERIFIER_REQUIRED_MASK VERIFIER_REQUIRED_RULE_CLASSES
+    # shellcheck source=/dev/null
+    source "$VERIFIER_CFG_FILE"
+    : "${VERIFIER_MODE:?VERIFIER_MODE not set in $OS_ENV}"
+    : "${VERIFIER_REQUIRED_MASK:?VERIFIER_REQUIRED_MASK not set in $OS_ENV}"
+    if [[ -z "${VERIFIER_REQUIRED_RULE_CLASSES+x}" ]]; then
+      echo "ERROR: VERIFIER_REQUIRED_RULE_CLASSES not set in $OS_ENV." >&2
+      exit 2
+    fi
+    case "$VERIFIER_MODE" in
+      ruleclasses)
+        : "${VERIFIER_RULE_CLASSES:?VERIFIER_RULE_CLASSES not set in $OS_ENV}"
+        ;;
+      standard_plus_flags)
+        : "${VERIFIER_EXTRA_FLAGS:?VERIFIER_EXTRA_FLAGS not set in $OS_ENV}"
+        ;;
+      *)
+        echo "ERROR: unsupported VERIFIER_MODE '$VERIFIER_MODE' in $OS_ENV." >&2
+        exit 2
+        ;;
+    esac
+  )
+fi
+
 # Win32-OpenSSH 10.x (currently published as Preview by PowerShell/Win32-OpenSSH); pinned by SHA-256.
 OPENSSH_URL="https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip"
 OPENSSH_SHA256="b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957"
@@ -91,7 +127,7 @@ ssh-keygen -q -t ed25519 -N "" -C "dokany-ci" -f "$OUT_DIR/id_ed25519"
 cp "$OUT_DIR/id_ed25519.pub" "$SEED_DIR/authorized_keys"
 rm -f "$OUT_DIR/id_ed25519.pub"
 cp "$WORK_DIR/OpenSSH-Win64.zip" "$REPO_ROOT/cert/DokanCA.cer" "$REPO_ROOT/scripts/install_wlk_ifstest.ps1" \
-   "$PROVISIONING_DIR/provision_guest.ps1" "$PROVISIONING_DIR/verifier_helpers.ps1" "$SEED_DIR/"
+   "$PROVISIONING_DIR/provision_guest.ps1" "$PROVISIONING_DIR/verifier_helpers.ps1" "$VERIFIER_CFG_FILE" "$SEED_DIR/"
 sed "s/@IMAGE_INDEX@/$IMAGE_INDEX/" "$PROVISIONING_DIR/autounattend.xml" > "$SEED_DIR/autounattend.xml"
 sed 's/\r$//; s/$/\r/' "$PROVISIONING_DIR/run_provisioning.cmd" > "$SEED_DIR/run_provisioning.cmd"
 xmllint --noout "$SEED_DIR/autounattend.xml"

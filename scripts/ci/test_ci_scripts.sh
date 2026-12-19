@@ -509,47 +509,137 @@ foreach ($badCase in @(
 }
 Write-Output 'install_cygwin.ps1 Assert-CygwinGpgVerification unit tests passed.'
 
-# 2c. Assert-DriverVerifierSettings / Assert-DriverVerifierActive (scripts/ci/vm/provisioning/verifier_helpers.ps1)
+# 2c. Import-DriverVerifierConfig / Assert-DriverVerifierSettings / Assert-DriverVerifierActive (scripts/ci/vm/provisioning/verifier_helpers.ps1)
 . (Resolve-Path 'scripts/ci/vm/provisioning/verifier_helpers.ps1').Path
 
-$goodSettings2016 = "Verifier Flags: 0x020209bb`r`n    [X] 0x00000001 Special pool.`r`n    [X] 0x02000000 Code integrity checks.`r`n  Verified Drivers:`r`n    dokan3.sys`r`n"
-$goodSettings2025 = "Verifier Flags: 0x021209bb`n    [X] 0x00000001 Special pool.`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n  Active Rule Classes:`n    26 - Code integrity checks.`n  Verified Drivers:`n    dokan3.sys`n"
-Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2016
-Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2025
+# Default floor config helper and strict missing-file check
+$defaultCfg = Get-DefaultDriverVerifierConfig
+if ($defaultCfg.Mode -ne 'standard_plus_flags' -or $defaultCfg.RequiredMask -ne [uint32]0x020209bb) {
+    throw "Unexpected default verifier config: $($defaultCfg | ConvertTo-Json -Compress)"
+}
+$missingErr = $null
+try { [void](Import-DriverVerifierConfig -Path (Join-Path $PSScriptRoot 'does_not_exist.env')) } catch { $missingErr = $_.Exception.Message }
+if ($null -eq $missingErr -or $missingErr -notmatch 'Required Driver Verifier config not found') {
+    throw "Import-DriverVerifierConfig missing-file error mismatch: '$missingErr'"
+}
+
+# Parse every checked-in per-OS env file dynamically so new OS files cannot skip validation.
+$expectedOsCfgs = @{
+    server2016 = @{ Mode = 'standard_plus_flags'; Mask = [uint32]0x02024bbb; Extra = [uint32]0x02004200; RuleClasses = @(); Rcs = @() }
+    server2019 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x02124bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 26, 34); Rcs = @(10, 15, 26) }
+    server2022 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34); Rcs = @(10, 15, 20, 26) }
+    server2025 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34, 37); Rcs = @(10, 15, 20, 26, 34, 37) }
+}
+$osEnvFiles = @(Get-ChildItem -Path 'scripts/ci/vm/os/*.env' -File | Sort-Object Name)
+if ($osEnvFiles.Count -lt $expectedOsCfgs.Count) {
+    throw "Expected at least $($expectedOsCfgs.Count) os/*.env files, found $($osEnvFiles.Count)."
+}
+foreach ($osFile in $osEnvFiles) {
+    $osId = $osFile.BaseName
+    $parsed = Import-DriverVerifierConfig -Path $osFile.FullName
+    if (-not $expectedOsCfgs.ContainsKey($osId)) {
+        continue
+    }
+    $exp = $expectedOsCfgs[$osId]
+    if ($parsed.Mode -ne $exp.Mode -or $parsed.RequiredMask -ne $exp.Mask) {
+        throw "Unexpected verifier config for ${osId}: mode=$($parsed.Mode) mask=0x$($parsed.RequiredMask.ToString('x8'))"
+    }
+    if (($parsed.RuleClasses -join ',') -ne ($exp.RuleClasses -join ',')) {
+        throw "Unexpected RuleClasses for ${osId}: $($parsed.RuleClasses -join ',')"
+    }
+    if (($parsed.RequiredRuleClasses -join ',') -ne ($exp.Rcs -join ',')) {
+        throw "Unexpected RequiredRuleClasses for ${osId}: $($parsed.RequiredRuleClasses -join ',')"
+    }
+    if ($exp.ContainsKey('Extra') -and $parsed.ExtraFlags -ne $exp.Extra) {
+        throw "Unexpected ExtraFlags for ${osId}: 0x$($parsed.ExtraFlags.ToString('x8'))"
+    }
+    if ($exp.Mode -eq 'ruleclasses' -and $parsed.ExtraFlags -ne [uint32]0) {
+        throw "Expected zero ExtraFlags in ruleclasses mode for ${osId}: 0x$($parsed.ExtraFlags.ToString('x8'))"
+    }
+}
+
+foreach ($badEnv in @(
+    @{ Name = 'empty-file'; Body = "# comments only`n"; ExpectedError = 'contained no VERIFIER_\* settings' },
+    @{ Name = 'unknown-key'; Body = "VERIFIER_REQURIED_MASK=`"0x02124bbb`"`n"; ExpectedError = "Unknown Driver Verifier config key 'VERIFIER_REQURIED_MASK'" },
+    @{ Name = 'duplicate-key'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_MODE=`"ruleclasses`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Duplicate Driver Verifier config key 'VERIFIER_MODE'" },
+    @{ Name = 'missing-mode'; Body = "VERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_MODE'" },
+    @{ Name = 'missing-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_REQUIRED_MASK'" },
+    @{ Name = 'missing-extra-flags'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "Missing required key 'VERIFIER_EXTRA_FLAGS'" },
+    @{ Name = 'missing-req-rcs'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Missing required key 'VERIFIER_REQUIRED_RULE_CLASSES'" },
+    @{ Name = 'empty-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'Invalid hex mask for VERIFIER_REQUIRED_MASK' },
+    @{ Name = 'empty-mode'; Body = "VERIFIER_MODE=`"`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Unsupported VERIFIER_MODE ''" },
+    @{ Name = 'weak-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x000209bb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'weaker than common floor' },
+    @{ Name = 'bad-mode'; Body = "VERIFIER_MODE=`"bogus`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`n"; ExpectedError = "Unsupported VERIFIER_MODE 'bogus'" },
+    @{ Name = 'empty-rcs'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26`"`n"; ExpectedError = 'requires non-empty VERIFIER_RULE_CLASSES' },
+    @{ Name = 'extra-flags-in-rc-mode'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_EXTRA_FLAGS=`"0x02000000`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26`"`n"; ExpectedError = "VERIFIER_EXTRA_FLAGS is not valid when VERIFIER_MODE='ruleclasses'" },
+    @{ Name = 'rcs-in-flags-mode'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = "VERIFIER_RULE_CLASSES is not valid when VERIFIER_MODE='standard_plus_flags'" },
+    @{ Name = 'extended-rc-in-flags-mode'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"37`"`n"; ExpectedError = 'entry 37 \(> 32\) is not supported' },
+    @{ Name = 'extra-flags-not-in-mask'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02804200`"`nVERIFIER_REQUIRED_MASK=`"0x02024bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'does not cover VERIFIER_EXTRA_FLAGS' },
+    @{ Name = 'rc-mask-under-covered'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 2 4 5 6 8 9 10 12 15 18 20 26 34`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"10 15 26`"`n"; ExpectedError = 'implied mask 0x021a4bbb does not match VERIFIER_REQUIRED_MASK 0x02124bbb' },
+    @{ Name = 'rc-mask-over-claimed'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 2 4 5 6 8 9 10 15 18 26 34`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"10 15 26`"`n"; ExpectedError = 'implied mask 0x021243bb does not match VERIFIER_REQUIRED_MASK 0x02124bbb' },
+    @{ Name = 'req-rc-not-in-rcs'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 26`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"26 37`"`n"; ExpectedError = 'entry 37 is missing from VERIFIER_RULE_CLASSES' },
+    @{ Name = 'bad-hex'; Body = "VERIFIER_MODE=`"standard_plus_flags`"`nVERIFIER_EXTRA_FLAGS=`"0x02004200`"`nVERIFIER_REQUIRED_MASK=`"nothex`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"`"`n"; ExpectedError = 'Invalid hex mask for VERIFIER_REQUIRED_MASK' },
+    @{ Name = 'bad-rc-range'; Body = "VERIFIER_MODE=`"ruleclasses`"`nVERIFIER_RULE_CLASSES=`"1 99`"`nVERIFIER_REQUIRED_MASK=`"0x02124bbb`"`nVERIFIER_REQUIRED_RULE_CLASSES=`"1`"`n"; ExpectedError = 'Rule class 99 in VERIFIER_RULE_CLASSES is out of range' }
+)) {
+    $badPath = Join-Path $PSScriptRoot "bad_verifier_$($badEnv.Name).env"
+    [System.IO.File]::WriteAllText($badPath, $badEnv.Body, [System.Text.Encoding]::ASCII)
+    $errMsg = $null
+    try { [void](Import-DriverVerifierConfig -Path $badPath) } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Import-DriverVerifierConfig unexpectedly accepted $($badEnv.Name)" }
+    if ($errMsg -notmatch $badEnv.ExpectedError) { throw "Import-DriverVerifierConfig ($($badEnv.Name)) threw unexpected error '$errMsg' (expected /$($badEnv.ExpectedError)/)" }
+}
+
+$goodSettings2016 = "Verifier Flags: 0x02024bbb`r`n    [X] 0x00000001 Special pool.`r`n    [X] 0x00000200 Force pending I/O requests.`r`n    [X] 0x00004000 Invariant MDL checking for driver.`r`n    [X] 0x02000000 Code integrity checks.`r`n  Verified Drivers:`r`n    dokan3.sys`r`n"
+$goodSettings2022 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n  Verified Drivers:`n    dokan3.sys`n"
+$goodSettings2025 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000001 Special pool.`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n  Active Rule Classes:`n    10 - Force pending I/O requests.`n    15 - Invariant MDL checking for driver.`n    20 - DDI compliance checking (additional).`n    26 - Code integrity checks.`n    34 - WDF Verification.`n    37 - File System Filter verification.`n  Verified Drivers:`n    dokan3.sys`n"
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2016 -RequiredMask ([uint32]0x02024bbb) -RequiredRuleClasses @()
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2022 -RequiredMask ([uint32]0x021a4bbb) -RequiredRuleClasses @(10, 15, 20, 26)
+Assert-DriverVerifierSettings -QuerySettingsOutput $goodSettings2025 -RequiredMask ([uint32]0x021a4bbb) -RequiredRuleClasses @(10, 15, 20, 26, 34, 37)
 
 foreach ($badCase in @(
-    @{ Name = 'empty'; Out = '' },
-    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    dokan3.sys`n" },
-    @{ Name = 'missing-rc26'; Out = "Verifier Flags: 0x021209bb`n    [X] 0x02000000 Code integrity checks.`n  Active Rule Classes:`n    21 - Extended Verifier flags (internal).`n    dokan3.sys`n" },
-    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    dokan3.sys`n" },
-    @{ Name = 'missing-driver'; Out = "Verifier Flags: 0x021209bb`n    [X] 0x02000000 Code integrity checks.`n    other.sys`n" }
+    @{ Name = 'empty'; Out = ''; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'did not contain Verifier Flags' },
+    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'missing required bits' },
+    @{ Name = 'unchecked-ddi-line'; Out = ($goodSettings2022 -replace '\[X\] 0x00080000', '[ ] 0x00080000'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26); ExpectedError = 'did not show \[X\] 0x00080000 enabled' },
+    @{ Name = 'missing-rc26'; Out = ($goodSettings2025 -replace '26 - Code integrity checks\.', '21 - Extended Verifier flags (internal).'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 26' },
+    @{ Name = 'missing-rc34'; Out = ($goodSettings2025 -replace '34 - WDF Verification\.', ''); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 34' },
+    @{ Name = 'missing-rc37'; Out = ($goodSettings2025 -replace '37 - File System Filter verification\.', ''); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing rule class 37' },
+    @{ Name = 'missing-rc-section-for-rc37'; Out = $goodSettings2022; Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'missing Active Rule Classes section' },
+    @{ Name = 'missing-force-pending'; Out = "Verifier Flags: 0x020249bb`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x02024bbb; Rcs = @(); ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-ddi-additional'; Out = ($goodSettings2022 -replace '0x021a4bbb', '0x02124bbb' -replace '\[X\] 0x00080000', '[ ] 0x00080000'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26); ExpectedError = 'missing required bits' },
+    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    dokan3.sys`n"; Mask = [uint32]0x020209bb; Rcs = @(26); ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-driver'; Out = ($goodSettings2025 -replace 'dokan3\.sys', 'other.sys'); Mask = [uint32]0x021a4bbb; Rcs = @(10, 15, 20, 26, 34, 37); ExpectedError = 'did not list dokan3\.sys' }
 )) {
-    $threw = $false
-    try { Assert-DriverVerifierSettings -QuerySettingsOutput $badCase.Out } catch { $threw = $true }
-    if (-not $threw) { throw "Assert-DriverVerifierSettings unexpectedly accepted $($badCase.Name)" }
+    $errMsg = $null
+    try { Assert-DriverVerifierSettings -QuerySettingsOutput $badCase.Out -RequiredMask $badCase.Mask -RequiredRuleClasses $badCase.Rcs } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Assert-DriverVerifierSettings unexpectedly accepted $($badCase.Name)" }
+    if ($errMsg -notmatch $badCase.ExpectedError) { throw "Assert-DriverVerifierSettings ($($badCase.Name)) threw unexpected error '$errMsg' (expected /$($badCase.ExpectedError)/)" }
 }
 Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierSettings unit tests passed.'
 
-$goodQuery2016 = "Verifier Flags: 0x020209bb`r`n    [X] 0x02000000 Code integrity checks.`r`n    MODULE: dokan3.sys (load: 1 / unload: 0)`r`n"
-$goodQuery2025 = "Verifier Flags: 0x021209bb`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"
-Assert-DriverVerifierActive -QueryOutput $goodQuery2016
-Assert-DriverVerifierActive -QueryOutput $goodQuery2025
+$goodQuery2016 = "Verifier Flags: 0x02024bbb`r`n    [X] 0x00000200 Force pending I/O requests.`r`n    [X] 0x00004000 Invariant MDL checking for driver.`r`n    [X] 0x02000000 Code integrity checks.`r`n    MODULE: dokan3.sys (load: 1 / unload: 0)`r`n"
+$goodQuery2025 = "Verifier Flags: 0x021a4bbb`n    [X] 0x00000200 Force pending I/O requests.`n    [X] 0x00004000 Invariant MDL checking for driver.`n    [X] 0x00080000 DDI compliance checking (additional).`n    [X] 0x02000000 Code integrity checks.`n    [X] 0x00100000 Extended Verifier flags (internal).`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"
+Assert-DriverVerifierActive -QueryOutput $goodQuery2016 -RequiredMask ([uint32]0x02024bbb)
+Assert-DriverVerifierActive -QueryOutput $goodQuery2025 -RequiredMask ([uint32]0x021a4bbb)
 
 foreach ($badCase in @(
-    @{ Name = 'empty'; Out = '' },
-    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n" },
-    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n" },
-    @{ Name = 'missing-module'; Out = "Verifier Flags: 0x021209bb`n    [X] 0x02000000 Code integrity checks.`n    MODULE: other.sys (load: 1 / unload: 0)`n" }
+    @{ Name = 'empty'; Out = ''; Mask = [uint32]0x020209bb; ExpectedError = 'did not contain Verifier Flags' },
+    @{ Name = 'missing-ci-bit'; Out = "Verifier Flags: 0x001209bb`n    [ ] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"; Mask = [uint32]0x020209bb; ExpectedError = 'missing required bits' },
+    @{ Name = 'unchecked-force-pending-line'; Out = ($goodQuery2016 -replace '\[X\] 0x00000200', '[ ] 0x00000200'); Mask = [uint32]0x02024bbb; ExpectedError = 'did not show \[X\] 0x00000200 enabled' },
+    @{ Name = 'missing-per-os-ddi'; Out = $goodQuery2016; Mask = [uint32]0x021a4bbb; ExpectedError = 'missing required bits' },
+    @{ Name = 'dropped-standard'; Out = "Verifier Flags: 0x02000000`n    [X] 0x02000000 Code integrity checks.`n    MODULE: dokan3.sys (load: 1 / unload: 0)`n"; Mask = [uint32]0x020209bb; ExpectedError = 'missing required bits' },
+    @{ Name = 'missing-module'; Out = ($goodQuery2025 -replace 'dokan3\.sys', 'other.sys'); Mask = [uint32]0x021a4bbb; ExpectedError = 'not monitoring dokan3\.sys' }
 )) {
-    $threw = $false
-    try { Assert-DriverVerifierActive -QueryOutput $badCase.Out } catch { $threw = $true }
-    if (-not $threw) { throw "Assert-DriverVerifierActive unexpectedly accepted $($badCase.Name)" }
+    $errMsg = $null
+    try { Assert-DriverVerifierActive -QueryOutput $badCase.Out -RequiredMask $badCase.Mask } catch { $errMsg = $_.Exception.Message }
+    if ($null -eq $errMsg) { throw "Assert-DriverVerifierActive unexpectedly accepted $($badCase.Name)" }
+    if ($errMsg -notmatch $badCase.ExpectedError) { throw "Assert-DriverVerifierActive ($($badCase.Name)) threw unexpected error '$errMsg' (expected /$($badCase.ExpectedError)/)" }
 }
 Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed.'
 
 # 2d. Session-0 -> Session-1 trampoline (scripts/ci/vm/run_guest_tests.ps1),
 #     shard partition contract, build helpers, & .ps1 syntax checks
 foreach ($psFile in @(
+    'scripts/ci/vm/provisioning/provision_guest.ps1',
     'scripts/ci/vm/run_guest_tests.ps1',
     'scripts/ci/vm/run_guest_bench.ps1',
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
@@ -1676,6 +1766,9 @@ if [[ -n "${MOCK_STATE:-}" ]]; then
       printf 'stub guest log\n' > "${last_arg%/}/guest_tests.log"
     elif [[ -f "$arg" ]]; then
       printf '%s\n' "${arg##*/}" >> "$MOCK_STATE/staged_top_files"
+      if [[ "${arg##*/}" == "verifier_config.env" ]]; then
+        cp "$arg" "$MOCK_STATE/staged_verifier_config.env"
+      fi
     fi
   done
 fi
@@ -1721,6 +1814,7 @@ OUT_3A="$VM_TEST_DIR/out-3a.log"
 PATH="$MOCK_BIN:$PATH" \
   KVM_AMD_SYSFS="$VM_TEST_DIR/no-kvm-amd" \
   QEMU_CPU="" \
+  OS_ID="server2022" \
   MOCK_STATE="$STATE_3A" \
   MOCK_SUCCEED_ON_BOOT=2 \
   BOOT_MAX_ATTEMPTS=4 \
@@ -1749,6 +1843,19 @@ grep -Fxq './dokan_driver_test.exe' "$STATE_3A/staged_driver_test_files" || {
   echo "FAIL (3a): stage_guest_files did not stage driver_test/dokan_driver_test.exe" >&2
   exit 1
 }
+if ! grep -Fxq 'verifier_config.env' "$STATE_3A/staged_top_files" || \
+   ! grep -Fxq 'VERIFIER_REQUIRED_MASK="0x021a4bbb"' "$STATE_3A/staged_verifier_config.env"; then
+  echo "FAIL (3a): stage_guest_files did not stage server2022 verifier_config.env" >&2
+  exit 1
+fi
+bad_os_out="$STATE_3A/bad_os_id.out"
+bad_os_rc=0
+OS_ID="nonexistent_os" ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A" shard1 >"$bad_os_out" 2>&1 || bad_os_rc=$?
+if [[ $bad_os_rc -ne 2 ]] || ! grep -Fq "unsupported OS_ID 'nonexistent_os'" "$bad_os_out"; then
+  echo "FAIL (3a): run_vm_tests.sh invalid OS_ID expected rc=2 and error message (got rc=$bad_os_rc)" >&2
+  cat "$bad_os_out" >&2
+  exit 1
+fi
 grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A/qemu_args" || {
   echo "FAIL (3a): expected non-AMD default QEMU_CPU with scoped hv_crash (without hv_time) in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
@@ -2484,6 +2591,23 @@ echo "# provisioning change" >> "$KEY_COPY/scripts/ci/vm/provisioning/provision_
 key_after_prov="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
 if [[ "$key_before" == "$key_after_prov" ]]; then
   echo "FAIL (4): image_cache_key.sh did not change when provisioning/provision_guest.ps1 changed" >&2
+  exit 1
+fi
+key_2016_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2016)"
+key_2019_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2019)"
+key_2022_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+key_2025_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)"
+echo "# per-OS verifier tweak" >> "$KEY_COPY/scripts/ci/vm/os/server2022.env"
+key_2016_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2016)"
+key_2019_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2019)"
+key_2022_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+key_2025_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)"
+if [[ "$key_2022_before" == "$key_2022_after" ]]; then
+  echo "FAIL (4): image_cache_key.sh did not change for server2022 when os/server2022.env changed" >&2
+  exit 1
+fi
+if [[ "$key_2016_before" != "$key_2016_after" || "$key_2019_before" != "$key_2019_after" || "$key_2025_before" != "$key_2025_after" ]]; then
+  echo "FAIL (4): editing os/server2022.env unexpectedly invalidated another OS cache key" >&2
   exit 1
 fi
 echo "image_cache_key.sh unit tests passed."

@@ -69,41 +69,53 @@ try {
     & certutil.exe -addstore -f TrustedPublisher "$localSeed\DokanCA.cer" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "certutil TrustedPublisher failed: $LASTEXITCODE" }
 
-    # 3. Enable TESTSIGNING and pre-arm Driver Verifier (/standard + 0x02000000 Code integrity checks)
-    Write-ProvisionLog 'Enabling TESTSIGNING and Driver Verifier (/standard + 0x02000000) for dokan3.sys...'
+    # 3. Enable TESTSIGNING and pre-arm Driver Verifier using per-OS settings from verifier_config.env
+    $verifierCfgPath = Join-Path -Path $localSeed -ChildPath 'verifier_config.env'
+    $verifierCfg = Import-DriverVerifierConfig -Path $verifierCfgPath
+    Write-ProvisionLog ("Enabling TESTSIGNING and Driver Verifier (mode={0}, requiredMask=0x{1:x8}) for dokan3.sys..." -f $verifierCfg.Mode, $verifierCfg.RequiredMask)
     & bcdedit.exe /set testsigning on | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "bcdedit testsigning failed: $LASTEXITCODE" }
-    $vRes = Invoke-NativeCapture { & verifier.exe /standard /driver dokan3.sys }
-    # verifier.exe exit code 2 = EXIT_CODE_REBOOT_REQUIRED (success; changes take effect on next boot)
-    Write-ProvisionLog "verifier /standard exit=$($vRes.ExitCode): $($vRes.Output)"
-    if ($vRes.ExitCode -ne 0 -and $vRes.ExitCode -ne 2) { throw "verifier /standard failed: $($vRes.ExitCode)" }
-
-    # verifier.exe /standard and /flags are mutually exclusive, and /flags would drop OS-specific
-    # flags such as 0x00100000 (Extended Verifier flags on Server 2019+). Bitwise-OR 0x02000000
-    # (Code integrity checks / HVCI compliance) directly into VerifyDriverLevel and confirm via
-    # verifier.exe /querysettings.
     $mmKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
-    $rawLevel = (Get-ItemProperty -Path $mmKey -Name 'VerifyDriverLevel').VerifyDriverLevel
-    if ($null -eq $rawLevel) {
-        throw 'VerifyDriverLevel registry value missing after verifier /standard.'
-    }
-    $curLevelU32 = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawLevel), 0)
-    if ($curLevelU32 -eq [uint32]0) {
-        throw 'Unexpected VerifyDriverLevel=0x00000000 after verifier /standard.'
-    }
-    $newLevelU32 = $curLevelU32 -bor [uint32]0x02000000
-    $newLevel = [BitConverter]::ToInt32([BitConverter]::GetBytes($newLevelU32), 0)
-    Set-ItemProperty -Path $mmKey -Name 'VerifyDriverLevel' -Type DWord -Value $newLevel
-    Write-ProvisionLog ("Updated VerifyDriverLevel: 0x{0:x8} -> 0x{1:x8}" -f $curLevelU32, $newLevelU32)
 
-    # Server 2019+ / Win11 also maintains VerifierSettingState (REG_BINARY little-endian bitmask of
-    # rule classes 1..64; bit 25 = byte[3] bit 1 = rule class 26 Code integrity checks). Keep it
-    # in sync with VerifyDriverLevel when present.
-    $vss = (Get-ItemProperty -Path $mmKey -Name 'VerifierSettingState' -ErrorAction SilentlyContinue).VerifierSettingState
-    if ($vss -is [byte[]] -and $vss.Length -ge 4) {
-        $vss[3] = [byte]($vss[3] -bor 0x02)
-        Set-ItemProperty -Path $mmKey -Name 'VerifierSettingState' -Type Binary -Value $vss
-        Write-ProvisionLog ("Updated VerifierSettingState: {0}" -f (($vss | ForEach-Object { '{0:x2}' -f $_ }) -join ' '))
+    if ($verifierCfg.Mode -eq 'ruleclasses') {
+        $rcArgs = @($verifierCfg.RuleClasses | ForEach-Object { [string]$_ })
+        $vRes = Invoke-NativeCapture { & verifier.exe /rc @rcArgs /driver dokan3.sys }
+        # verifier.exe exit code 2 = EXIT_CODE_REBOOT_REQUIRED (success; changes take effect on next boot)
+        Write-ProvisionLog "verifier /rc ($($rcArgs -join ' ')) exit=$($vRes.ExitCode): $($vRes.Output)"
+        if ($vRes.ExitCode -ne 0 -and $vRes.ExitCode -ne 2) { throw "verifier /rc failed: $($vRes.ExitCode)" }
+    } else {
+        $vRes = Invoke-NativeCapture { & verifier.exe /standard /driver dokan3.sys }
+        Write-ProvisionLog "verifier /standard exit=$($vRes.ExitCode): $($vRes.Output)"
+        if ($vRes.ExitCode -ne 0 -and $vRes.ExitCode -ne 2) { throw "verifier /standard failed: $($vRes.ExitCode)" }
+
+        # Server 2016 predates /ruleclasses, and /standard vs /flags are mutually exclusive.
+        # Bitwise-OR the per-OS extra flags directly into VerifyDriverLevel and confirm via
+        # verifier.exe /querysettings.
+        $rawLevel = (Get-ItemProperty -Path $mmKey -Name 'VerifyDriverLevel').VerifyDriverLevel
+        if ($null -eq $rawLevel) {
+            throw 'VerifyDriverLevel registry value missing after verifier /standard.'
+        }
+        $curLevelU32 = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawLevel), 0)
+        if ($curLevelU32 -eq [uint32]0) {
+            throw 'Unexpected VerifyDriverLevel=0x00000000 after verifier /standard.'
+        }
+        $newLevelU32 = $curLevelU32 -bor $verifierCfg.ExtraFlags
+        $newLevel = [BitConverter]::ToInt32([BitConverter]::GetBytes($newLevelU32), 0)
+        Set-ItemProperty -Path $mmKey -Name 'VerifyDriverLevel' -Type DWord -Value $newLevel
+        Write-ProvisionLog ("Updated VerifyDriverLevel: 0x{0:x8} -> 0x{1:x8}" -f $curLevelU32, $newLevelU32)
+
+        # Keep VerifierSettingState in sync when present on newer builds using fallback mode.
+        $vss = (Get-ItemProperty -Path $mmKey -Name 'VerifierSettingState' -ErrorAction SilentlyContinue).VerifierSettingState
+        if ($vss -is [byte[]] -and $vss.Length -ge 4) {
+            for ($bit = 0; $bit -lt 32; $bit++) {
+                if (($verifierCfg.ExtraFlags -band ([uint32]1 -shl $bit)) -ne 0) {
+                    $byteIdx = [int][math]::Floor($bit / 8)
+                    $vss[$byteIdx] = [byte]($vss[$byteIdx] -bor (1 -shl ($bit % 8)))
+                }
+            }
+            Set-ItemProperty -Path $mmKey -Name 'VerifierSettingState' -Type Binary -Value $vss
+            Write-ProvisionLog ("Updated VerifierSettingState: {0}" -f (($vss | ForEach-Object { '{0:x2}' -f $_ }) -join ' '))
+        }
     }
 
     $vqRes = Invoke-NativeCapture { & verifier.exe /querysettings }
@@ -111,7 +123,7 @@ try {
     if ($vqRes.ExitCode -ne 0 -and $vqRes.ExitCode -ne 2) {
         throw "verifier /querysettings failed: $($vqRes.ExitCode)"
     }
-    Assert-DriverVerifierSettings -QuerySettingsOutput $vqRes.Output
+    Assert-DriverVerifierSettings -QuerySettingsOutput $vqRes.Output -RequiredMask $verifierCfg.RequiredMask -RequiredRuleClasses $verifierCfg.RequiredRuleClasses
 
     # 4. Configure Kernel Memory Dump (CrashDumpEnabled=2 -> C:\Windows\MEMORY.DMP) + AutoReboot
     Write-ProvisionLog 'Configuring Kernel Memory Dump (MEMORY.DMP)...'

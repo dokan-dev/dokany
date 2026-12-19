@@ -93,10 +93,13 @@ future `BuildVersion` hotfix bumps.
 ## Test coverage
 
 Windows Server Core **2016 (14393)**, **2019 (17763)**, **2022 (20348)**, and
-**2025 (26100)**, x64, with Driver Verifier (`/standard` plus `0x02000000` Code
-integrity / HVCI checks for `dokan3.sys`) active from the first load of the
-driver. Each OS runs two shards in parallel; together they match the full
-former AppVeyor FsTest coverage:
+**2025 (26100)**, x64, with per-OS Driver Verifier settings active for
+`dokan3.sys` from first load (`/standard`, `0x02000000` Code integrity,
+`0x00000200` Force pending I/O, and `0x00004000` Invariant MDL checking for
+driver on all four OSes; plus `0x00080000` additional DDI compliance on Server
+2022 and 2025, retaining Server 2025's standard rule class `37`). Each OS runs
+two shards in parallel; together they match the full former AppVeyor FsTest
+coverage:
 
 <!-- markdownlint-disable MD013 -->
 
@@ -179,15 +182,16 @@ summary. Every crash or hang on all 8 `vm-test` matrix legs and
 
 ## VM images
 
-`bake_image.sh` reads per-OS settings (`ISO_URL`, `IMAGE_INDEX`) from
-`scripts/ci/vm/os/<os>.env`, runs an unattended install
+`bake_image.sh` reads per-OS settings (`ISO_URL`, `IMAGE_INDEX`, and
+`VERIFIER_*`) from `scripts/ci/vm/os/<os>.env`, writes `verifier_config.env`
+onto the seed ISO, runs an unattended install
 ([`vm/provisioning/autounattend.xml`](vm/provisioning/autounattend.xml)), and
 invokes
 [`vm/provisioning/provision_guest.ps1`](vm/provisioning/provision_guest.ps1)
 inside the guest: test signing on, `cert/DokanCA.cer` trusted, Driver Verifier
-armed for `dokan3.sys` (`/standard` plus `0x02000000` Code integrity / HVCI
-checks, preserving OS-specific extended flags via `VerifyDriverLevel` and
-`VerifierSettingState`), kernel memory dumps and NMI dumps enabled, console
+armed for `dokan3.sys` (`verifier.exe /rc` on Server 2019-2025, or `/standard`
+plus `VERIFIER_EXTRA_FLAGS` via `VerifyDriverLevel` on Server 2016), kernel
+memory dumps and NMI dumps enabled, console
 `AutoAdminLogon` for interactive Session 1, Windows Update and Defender
 real-time scanning off, Win32-OpenSSH (key-only for `Administrator`) with a
 per-image key, the `dokan_ifstest` user with password expiration disabled (`net
@@ -215,8 +219,8 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 
 ### Adding a Windows version
 
-1. Add `scripts/ci/vm/os/<os>.env` with the Microsoft evaluation `ISO_URL` and Server Core WIM
-   `IMAGE_INDEX`.
+1. Add `scripts/ci/vm/os/<os>.env` with the Microsoft evaluation `ISO_URL`,
+   Server Core WIM `IMAGE_INDEX`, and per-OS `VERIFIER_*` settings.
 2. Check [`scripts/install_wlk_ifstest.ps1`](../install_wlk_ifstest.ps1) and add an OS-matched HLK kit
    entry (MSIs, CABs, and SHA-256 hashes) if the new Windows build requires a newer HLK.
 3. Add `<os>` to the default `fromJSON(...)` OS lists in `jobs.vm-image.strategy.matrix.os` and
@@ -325,10 +329,13 @@ local Linux machine; instead add your user to the `kvm` group
 
 ```sh
 scripts/ci/vm/bake_image.sh server2022 ~/dokan-vm/server2022
-# Payload: the dokan-test-payload and dokan-test-tools artifacts of a CI run, unzipped into one folder.
-scripts/ci/vm/run_vm_tests.sh ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-1 shard1
-# Override SSH_PORT (default 2222) when running multiple shards concurrently on the same host:
-SSH_PORT=2223 scripts/ci/vm/run_vm_tests.sh ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-2 shard2
+# Payload: dokan-test-payload and dokan-test-tools unzipped into one folder.
+# Pass OS_ID to enforce the per-OS Driver Verifier mask from os/<os>.env:
+OS_ID=server2022 scripts/ci/vm/run_vm_tests.sh \
+  ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-1 shard1
+# Override SSH_PORT (default 2222) when running shards concurrently:
+OS_ID=server2022 SSH_PORT=2223 scripts/ci/vm/run_vm_tests.sh \
+  ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-2 shard2
 # Installer & coexistence (copy Dokan 2.3.1.1000 as DokanSetup_v2.exe):
 scripts/ci/vm/run_vm_tests.sh \
   ~/dokan-vm/server2022 ~/dokan-payload ~/dokan-results-inst installer
