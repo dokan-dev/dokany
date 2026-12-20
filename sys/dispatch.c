@@ -167,6 +167,127 @@ NTSTATUS DokanBuildRequestContext(_In_ PDEVICE_OBJECT DeviceObject,
   return STATUS_SUCCESS;
 }
 
+// Resolves the completion status for an expected exception caught inside
+// DokanDispatchRequest so the outer __finally tail remains the single IRP
+// completion point (completing before DokanReleaseVcbOpenRef and avoiding
+// BugCheck 0x44 from DokanBuildRequest's outer __except). Leaves
+// Irp->IoStatus.Information untouched when DoNotComplete is TRUE or
+// status == STATUS_PENDING because the IRP may already be owned elsewhere.
+static NTSTATUS DokanResolveDispatchExceptionStatus(_In_opt_ PDokanVCB Vcb,
+                                                    BOOLEAN DoNotComplete,
+                                                    _Inout_ PIRP Irp,
+                                                    NTSTATUS ExceptionCode) {
+  if (DoNotComplete) {
+    return ExceptionCode;
+  }
+  NTSTATUS status = ExceptionCode;
+  if (Vcb != NULL && IsUnmountPendingVcb(Vcb)) {
+    status = STATUS_NO_SUCH_DEVICE;
+  }
+  if (status != STATUS_PENDING) {
+    Irp->IoStatus.Information = 0;
+  }
+  return status;
+}
+
+static NTSTATUS DokanDispatchMajorFunction(
+    _Inout_ PREQUEST_CONTEXT RequestContext) {
+  PDEVICE_OBJECT deviceObject = RequestContext->DeviceObject;
+  UCHAR majorFunction = RequestContext->IrpSp->MajorFunction;
+  PDokanVCB vcb = RequestContext->Vcb;
+
+  if (majorFunction != IRP_MJ_FILE_SYSTEM_CONTROL &&
+      majorFunction != IRP_MJ_SHUTDOWN && majorFunction != IRP_MJ_CLEANUP &&
+      majorFunction != IRP_MJ_CLOSE) {
+    // Allow IRP_MJ_CREATE and IRP_MJ_DEVICE_CONTROL against the disk device
+    // while DcbDismounting so Mount Manager can finish link deletion;
+    // DiskDeviceControl restricts DcbDismounting to its 3-IOCTL allowlist.
+    // Exempt control-device IRP_MJ_CREATE (already gated by the Dekker check in
+    // DokanDispatchRequest) so all three control devices consistently return
+    // STATUS_DELETE_PENDING and cannot fail if a racing unload rolls back.
+    BOOLEAN skipUnmountCheck = FALSE;
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+    skipUnmountCheck = RequestContext->OwnsControlHandleRef;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+    BOOLEAN checkDeleteOnly =
+        (BOOLEAN)(RequestContext->Dcb != NULL && vcb == NULL &&
+                  (majorFunction == IRP_MJ_CREATE ||
+                   majorFunction == IRP_MJ_DEVICE_CONTROL));
+    if (!skipUnmountCheck &&
+        (checkDeleteOnly ? IsDeletePending(deviceObject)
+                         : IsUnmountPending(deviceObject))) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Volume is not mounted so return STATUS_NO_SUCH_DEVICE");
+      if (RequestContext->IsRetryCreate) {
+        EVENT_INFORMATION eventInfo;
+        RtlZeroMemory(&eventInfo, sizeof(eventInfo));
+        eventInfo.Status = STATUS_NO_SUCH_DEVICE;
+        DokanCompleteCreate(RequestContext, &eventInfo);
+        return RequestContext->Irp->IoStatus.Status;
+      }
+      return STATUS_NO_SUCH_DEVICE;
+    }
+  }
+
+  // If volume is write protected and this request
+  // would modify it then return write protected status.
+  if (IS_DEVICE_READ_ONLY(deviceObject)) {
+    if ((majorFunction == IRP_MJ_WRITE) ||
+        (majorFunction == IRP_MJ_SET_INFORMATION) ||
+        (majorFunction == IRP_MJ_SET_EA) ||
+        (majorFunction == IRP_MJ_FLUSH_BUFFERS) ||
+        (majorFunction == IRP_MJ_SET_SECURITY) ||
+        (majorFunction == IRP_MJ_SET_VOLUME_INFORMATION) ||
+        (majorFunction == IRP_MJ_FILE_SYSTEM_CONTROL &&
+         RequestContext->IrpSp->MinorFunction == IRP_MN_USER_FS_REQUEST &&
+         RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode ==
+             FSCTL_MARK_VOLUME_DIRTY)) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Media is write protected");
+      return STATUS_MEDIA_WRITE_PROTECTED;
+    }
+  }
+
+  switch (majorFunction) {
+    case IRP_MJ_CREATE:
+      return DokanDispatchCreate(RequestContext);
+    case IRP_MJ_CLOSE:
+      return DokanDispatchClose(RequestContext);
+    case IRP_MJ_READ:
+      return DokanDispatchRead(RequestContext);
+    case IRP_MJ_WRITE:
+      return DokanDispatchWrite(RequestContext);
+    case IRP_MJ_FLUSH_BUFFERS:
+      return DokanDispatchFlush(RequestContext);
+    case IRP_MJ_QUERY_INFORMATION:
+      return DokanDispatchQueryInformation(RequestContext);
+    case IRP_MJ_SET_INFORMATION:
+      return DokanDispatchSetInformation(RequestContext);
+    case IRP_MJ_QUERY_VOLUME_INFORMATION:
+      return DokanDispatchQueryVolumeInformation(RequestContext);
+    case IRP_MJ_SET_VOLUME_INFORMATION:
+      return DokanDispatchSetVolumeInformation(RequestContext);
+    case IRP_MJ_DIRECTORY_CONTROL:
+      return DokanDispatchDirectoryControl(RequestContext);
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+      return DokanDispatchFileSystemControl(RequestContext);
+    case IRP_MJ_DEVICE_CONTROL:
+      return DokanDispatchDeviceControl(RequestContext);
+    case IRP_MJ_LOCK_CONTROL:
+      return DokanDispatchLock(RequestContext);
+    case IRP_MJ_CLEANUP:
+      return DokanDispatchCleanup(RequestContext);
+    case IRP_MJ_SHUTDOWN:
+      return DokanDispatchShutdown(RequestContext);
+    case IRP_MJ_QUERY_SECURITY:
+      return DokanDispatchQuerySecurity(RequestContext);
+    case IRP_MJ_SET_SECURITY:
+      return DokanDispatchSetSecurity(RequestContext);
+    default:
+      return STATUS_DRIVER_INTERNAL_ERROR;
+  }
+}
+
 NTSTATUS
 DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
                      BOOLEAN IsTopLevelIrp) {
@@ -176,6 +297,7 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
   NTSTATUS buildRequestStatus = DokanBuildRequestContext(
       DeviceObject, Irp, IsTopLevelIrp, &requestContext);
   if (!NT_SUCCESS(buildRequestStatus)) {
+    DokanCompleteIrpRequest(Irp, buildRequestStatus);
     return buildRequestStatus;
   }
 
@@ -270,114 +392,14 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
   DOKAN_LOG_BEGIN_MJ((&requestContext));
 
   __try {
-    if (majorFunction != IRP_MJ_FILE_SYSTEM_CONTROL &&
-        majorFunction != IRP_MJ_SHUTDOWN && majorFunction != IRP_MJ_CLEANUP &&
-        majorFunction != IRP_MJ_CLOSE) {
-      // Allow IRP_MJ_CREATE and IRP_MJ_DEVICE_CONTROL against the disk device
-      // while DcbDismounting so Mount Manager can finish link deletion;
-      // DiskDeviceControl restricts DcbDismounting to its 3-IOCTL allowlist.
-      // Exempt control-device IRP_MJ_CREATE (already gated by the Dekker check
-      // above) so all three control devices consistently return
-      // STATUS_DELETE_PENDING and cannot fail if a racing unload rolls back.
-      BOOLEAN skipUnmountCheck = FALSE;
-#if DOKAN_ENABLE_OPTIONAL_FSCTLS
-      skipUnmountCheck = requestContext.OwnsControlHandleRef;
-#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
-      BOOLEAN checkDeleteOnly =
-          (BOOLEAN)(requestContext.Dcb != NULL && vcb == NULL &&
-                    (majorFunction == IRP_MJ_CREATE ||
-                     majorFunction == IRP_MJ_DEVICE_CONTROL));
-      if (!skipUnmountCheck &&
-          (checkDeleteOnly ? IsDeletePending(DeviceObject)
-                           : IsUnmountPending(DeviceObject))) {
-        DOKAN_LOG_FINE_IRP(
-            (&requestContext),
-            "Volume is not mounted so return STATUS_NO_SUCH_DEVICE");
-        if (isRetryCreate) {
-          EVENT_INFORMATION eventInfo;
-          RtlZeroMemory(&eventInfo, sizeof(eventInfo));
-          eventInfo.Status = STATUS_NO_SUCH_DEVICE;
-          DokanCompleteCreate(&requestContext, &eventInfo);
-          status = requestContext.Irp->IoStatus.Status;
-        } else {
-          status = STATUS_NO_SUCH_DEVICE;
-        }
-        __leave;
-      }
-    }
-
-    // If volume is write protected and this request
-    // would modify it then return write protected status.
-    if (IS_DEVICE_READ_ONLY(DeviceObject)) {
-      if ((requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) ||
-          (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) ||
-          (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_EA) ||
-          (requestContext.IrpSp->MajorFunction == IRP_MJ_FLUSH_BUFFERS) ||
-          (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_SECURITY) ||
-          (requestContext.IrpSp->MajorFunction ==
-           IRP_MJ_SET_VOLUME_INFORMATION) ||
-          (requestContext.IrpSp->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL &&
-           requestContext.IrpSp->MinorFunction == IRP_MN_USER_FS_REQUEST &&
-           requestContext.IrpSp->Parameters.FileSystemControl.FsControlCode ==
-               FSCTL_MARK_VOLUME_DIRTY)) {
-        DOKAN_LOG_FINE_IRP((&requestContext), "Media is write protected");
-        status = STATUS_MEDIA_WRITE_PROTECTED;
-        __leave;
-      }
-    }
-
-    switch (requestContext.IrpSp->MajorFunction) {
-      case IRP_MJ_CREATE:
-        status = DokanDispatchCreate(&requestContext);
-        break;
-      case IRP_MJ_CLOSE:
-        status = DokanDispatchClose(&requestContext);
-        break;
-      case IRP_MJ_READ:
-        status = DokanDispatchRead(&requestContext);
-        break;
-      case IRP_MJ_WRITE:
-        status = DokanDispatchWrite(&requestContext);
-        break;
-      case IRP_MJ_FLUSH_BUFFERS:
-        status = DokanDispatchFlush(&requestContext);
-        break;
-      case IRP_MJ_QUERY_INFORMATION:
-        status = DokanDispatchQueryInformation(&requestContext);
-        break;
-      case IRP_MJ_SET_INFORMATION:
-        status = DokanDispatchSetInformation(&requestContext);
-        break;
-      case IRP_MJ_QUERY_VOLUME_INFORMATION:
-        status = DokanDispatchQueryVolumeInformation(&requestContext);
-        break;
-      case IRP_MJ_SET_VOLUME_INFORMATION:
-        status = DokanDispatchSetVolumeInformation(&requestContext);
-        break;
-      case IRP_MJ_DIRECTORY_CONTROL:
-        status = DokanDispatchDirectoryControl(&requestContext);
-        break;
-      case IRP_MJ_FILE_SYSTEM_CONTROL:
-        status = DokanDispatchFileSystemControl(&requestContext);
-        break;
-      case IRP_MJ_DEVICE_CONTROL:
-        status = DokanDispatchDeviceControl(&requestContext);
-        break;
-      case IRP_MJ_LOCK_CONTROL:
-        status = DokanDispatchLock(&requestContext);
-        break;
-      case IRP_MJ_CLEANUP:
-        status = DokanDispatchCleanup(&requestContext);
-        break;
-      case IRP_MJ_SHUTDOWN:
-        status = DokanDispatchShutdown(&requestContext);
-        break;
-      case IRP_MJ_QUERY_SECURITY:
-        status = DokanDispatchQuerySecurity(&requestContext);
-        break;
-      case IRP_MJ_SET_SECURITY:
-        status = DokanDispatchSetSecurity(&requestContext);
-        break;
+    // Catch expected exceptions here rather than letting them unwind to
+    // DokanBuildRequest's outer __except so the __finally tail below remains
+    // the single IRP completion site.
+    __try {
+      status = DokanDispatchMajorFunction(&requestContext);
+    } __except (DokanExceptionFilter(Irp, GetExceptionInformation())) {
+      status = DokanResolveDispatchExceptionStatus(
+          vcb, requestContext.DoNotComplete, Irp, GetExceptionCode());
     }
   } __finally {
     BOOLEAN releaseOpenRef = FALSE;

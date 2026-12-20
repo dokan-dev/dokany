@@ -232,21 +232,24 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   DokanFCBLockRO(fcb);
-  // These flags are only set for debugging purposes.
-  DokanFCBFlagsSetBit(fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
-  DokanCCBFlagsSetBit(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
-  // Note that this stores a pointer to the FileName embedded in the FCB in the
-  // opaque DirNotifyList (the string is not copied).
-  FsRtlNotifyFullChangeDirectory(
-      RequestContext->Vcb->NotifySync, &RequestContext->Vcb->DirNotifyList, ccb,
-      (PSTRING)&fcb->FileName,
-      (RequestContext->IrpSp->Flags & SL_WATCH_TREE) ? TRUE : FALSE, FALSE,
-      RequestContext->IrpSp->Parameters.NotifyDirectory.CompletionFilter,
-      RequestContext->Irp, NULL, NULL);
-  DokanFCBUnlock(fcb);
+  __try {
+    // These flags are only set for debugging purposes.
+    DokanFCBFlagsSetBit(fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
+    DokanCCBFlagsSetBit(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
+    // Note that this stores a pointer to the FileName embedded in the FCB in
+    // the opaque DirNotifyList (the string is not copied).
+    FsRtlNotifyFullChangeDirectory(
+        RequestContext->Vcb->NotifySync, &RequestContext->Vcb->DirNotifyList,
+        ccb, (PSTRING)&fcb->FileName,
+        BooleanFlagOn(RequestContext->IrpSp->Flags, SL_WATCH_TREE), FALSE,
+        RequestContext->IrpSp->Parameters.NotifyDirectory.CompletionFilter,
+        RequestContext->Irp, NULL, NULL);
+  } __finally {
+    DokanFCBUnlock(fcb);
+  }
 
-  // FsRtlNotifyFullChangeDirectory has now completed the IRP and it is unsafe
-  // to access or complete the IRP.
+  // FsRtlNotifyFullChangeDirectory has now completed or pended the IRP and it
+  // is unsafe to access or complete the IRP.
   RequestContext->DoNotComplete = TRUE;
 
   return STATUS_PENDING;
