@@ -189,3 +189,11 @@ bool DokanCoreParseMountPointReparseTarget(
   *out_subst_bytes = subst_len;
   return true;
 }
+
+bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
+                                   uint16_t name_length) {
+  if (buffer_len < name_offset || (name_length & 1u) != 0) {
+    return false;
+  }
+  return (uint32_t)name_length <= buffer_len - name_offset;
+}
