@@ -1531,11 +1531,17 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO DokanFileInfo);
  * \brief Get the handle to Access Token.
  *
  * This method needs be called in \ref DOKAN_OPERATIONS.ZwCreateFile callback.
- * The caller must call <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/ms724211(v=vs.85).aspx">CloseHandle</a>
+ * The returned handle grants only read, source-query, impersonation,
+ * duplication, and standard read rights (\c TOKEN_QUERY,
+ * \c TOKEN_QUERY_SOURCE, \c TOKEN_IMPERSONATE, \c TOKEN_DUPLICATE, and
+ * \c READ_CONTROL) and excludes token mutation rights.
+ * The caller must call <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/ms724211(v=vs.85).aspx">CloseHandle</a>
  * for the returned handle.
  *
  * \param DokanFileInfo \ref DOKAN_FILE_INFO of the operation to extend.
- * \return A handle to the account token for the user on whose behalf the code is running.
+ * \return A handle to the account token for the user on whose behalf the code
+ * is running.
  */
 HANDLE DOKANAPI DokanOpenRequestorToken(PDOKAN_FILE_INFO DokanFileInfo);
 

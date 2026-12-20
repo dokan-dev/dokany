@@ -198,7 +198,14 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
                          eventInfo->SerialNumber);
       __leave;
     }
-    status = ObOpenObjectByPointer(accessToken, 0, NULL, GENERIC_ALL,
+    // TOKEN_DUPLICATE is required for user-mode callers to pass primary tokens
+    // to ImpersonateLoggedOnUser or DuplicateTokenEx; withhold token mutation
+    // and DACL/owner-write rights (TOKEN_ADJUST_*, TOKEN_ASSIGN_PRIMARY,
+    // WRITE_DAC, WRITE_OWNER, DELETE).
+    const ACCESS_MASK tokenDesiredAccess = TOKEN_QUERY | TOKEN_QUERY_SOURCE |
+                                           TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
+                                           READ_CONTROL;
+    status = ObOpenObjectByPointer(accessToken, 0, NULL, tokenDesiredAccess,
                                    *SeTokenObjectType, KernelMode, &handle);
     if (!NT_SUCCESS(status)) {
       DOKAN_LOG_FINE_IRP(RequestContext, "ObOpenObjectByPointer failed: 0x%x %s", status,
