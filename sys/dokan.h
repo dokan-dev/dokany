@@ -478,6 +478,11 @@ typedef struct _DokanDiskControlBlock {
   // Ownership snapshot and optional cached primary-token fast-path credentials
   // populated from FSCTL_EVENT_START.
   DOKAN_AUTH_CONTEXT AuthContext;
+  // Owned self-relative copy of caller-supplied VolumeSecurityDescriptor
+  // transferred from DokanEventStart for DOKAN_NETWORK_FILE_SYSTEM mounts,
+  // applied to the named volume device object in DokanMountVolume before
+  // publication, and freed in DokanDeleteDcb.
+  PSECURITY_DESCRIPTOR VolumeSecurityDescriptor;
 
 } DokanDCB, *PDokanDCB;
 
@@ -1375,6 +1380,10 @@ VOID DokanRegisterGlobalFileSystems(__inout PDOKAN_GLOBAL DokanGlobal);
 
 VOID DokanTeardownGlobalDevices(__in PDOKAN_GLOBAL DokanGlobal,
                                 __in BOOLEAN DeferResourceDelete);
+
+NTSTATUS
+DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
+                       __in PSECURITY_DESCRIPTOR SecurityDescriptor);
 
 NTSTATUS
 DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
