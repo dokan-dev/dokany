@@ -8489,20 +8489,23 @@ bool RunSession0ScheduledTaskHelper(const std::string &principal_sid,
     *detail_out = "GetModuleFileNameW failed";
     return false;
   }
-  wchar_t prog_data[MAX_PATH] = {};
-  const DWORD pd_len =
-      ::GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
-  const std::wstring base_dir = (pd_len > 0 && pd_len < MAX_PATH)
-                                    ? std::wstring(prog_data)
-                                    : L"C:\\ProgramData";
+  const bool drive_ok = sys_len >= 3 &&
+                        ((sys_dir[0] >= L'A' && sys_dir[0] <= L'Z') ||
+                         (sys_dir[0] >= L'a' && sys_dir[0] <= L'z')) &&
+                        sys_dir[1] == L':' && sys_dir[2] == L'\\';
+  if (!drive_ok) {
+    *detail_out = "GetSystemDirectoryW returned unexpected drive prefix";
+    return false;
+  }
+  const std::wstring base_dir = std::wstring(sys_dir, 3) + L"ProgramData";
   const std::wstring work_dir = base_dir + L"\\dokan_dt_" + task_tag + L"_" +
                                 std::to_wstring(::GetCurrentProcessId()) +
                                 L"_" + std::to_wstring(::GetTickCount64());
 
   PSECURITY_DESCRIPTOR sd = nullptr;
   if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;LS)",
-          SDDL_REVISION_1, &sd, nullptr)) {
+          L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)", SDDL_REVISION_1, &sd,
+          nullptr)) {
     *detail_out = "ConvertStringSecurityDescriptorToSecurityDescriptorW failed";
     return false;
   }
@@ -8657,9 +8660,13 @@ bool RunCrossSessionChildrenWithTcb(DWORD cur_session_id,
 int RunCrossSessionSystemBridgeHelper(const std::vector<std::wstring> &args) {
   std::wstring expected_global;
   std::wstring expected_session;
+  std::wstring cur_session_str;
+  std::wstring other_session_str;
   std::wstring result_file;
   if (!GetHelperArgValue(args, L"expect-present", &expected_global) ||
-      !GetHelperArgValue(args, L"expect-absent", &expected_session)) {
+      !GetHelperArgValue(args, L"expect-absent", &expected_session) ||
+      !GetHelperArgValue(args, L"cur-session", &cur_session_str) ||
+      !GetHelperArgValue(args, L"other-session", &other_session_str)) {
     return 10;
   }
   (void)GetHelperArgValue(args, L"result-file", &result_file);
@@ -8671,6 +8678,18 @@ int RunCrossSessionSystemBridgeHelper(const std::vector<std::wstring> &args) {
     return code;
   };
 
+  wchar_t *cur_end = nullptr;
+  wchar_t *other_end = nullptr;
+  const unsigned long cur_val =
+      std::wcstoul(cur_session_str.c_str(), &cur_end, 10);
+  const unsigned long other_val =
+      std::wcstoul(other_session_str.c_str(), &other_end, 10);
+  if (cur_end == cur_session_str.c_str() || *cur_end != L'\0' ||
+      other_end == other_session_str.c_str() || *other_end != L'\0' ||
+      cur_val == other_val) {
+    return finish(12, "invalid session arguments");
+  }
+
   TOKEN_PRIVILEGES prev_tcb{};
   bool tcb_changed = false;
   if (!TryEnableCurrentProcessPrivilege(SE_TCB_NAME, &prev_tcb, &tcb_changed)) {
@@ -8678,9 +8697,9 @@ int RunCrossSessionSystemBridgeHelper(const std::vector<std::wstring> &args) {
   }
   const DWORD child_timeout_ms = std::max<DWORD>(timeout_ms / 2u, 1000u);
   std::string err;
-  if (!RunCrossSessionChildrenWithTcb(/*cur_session=*/0u, /*other_session=*/1u,
-                                      expected_global, expected_session,
-                                      child_timeout_ms, &err)) {
+  if (!RunCrossSessionChildrenWithTcb(
+          static_cast<DWORD>(cur_val), static_cast<DWORD>(other_val),
+          expected_global, expected_session, child_timeout_ms, &err)) {
     return finish(13, err);
   }
   return finish(0, "ok");
@@ -8695,7 +8714,7 @@ void VerifyCrossSessionMountPointList(const std::wstring &expected_global,
   DWORD cur_session_id = 0;
   ASSERT_TRUE(::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session_id))
       << fstest::core::FormatWin32Error(::GetLastError());
-  DWORD other_session_id = (cur_session_id == 0) ? 1u : 0u;
+  const DWORD other_session_id = (cur_session_id == 0) ? 1u : 0u;
 
   TOKEN_PRIVILEGES prev_tcb{};
   bool tcb_changed = false;
@@ -8718,40 +8737,18 @@ void VerifyCrossSessionMountPointList(const std::wstring &expected_global,
     return;
   }
 
-  if (cur_session_id != 0) {
-    ::testing::Test::RecordProperty("cross_session_mountpoint_list_tested",
-                                    "1");
-    std::string detail;
-    const std::wstring ls_args =
-        L"--expect-present=" + expected_global + L" --expect-absent=" +
-        expected_session + L" --require-seimpersonate" +
-        L" --expect-different-session=" + std::to_wstring(cur_session_id);
-    EXPECT_TRUE(RunSession0ScheduledTaskHelper("S-1-5-19", L"ls",
-                                               L"check-mountpoint-list",
-                                               ls_args, timeout_ms, &detail))
-        << detail;
-
-    // Positive control: privileged Session 0 caller (SYSTEM, S-1-5-18) sees
-    // Session 1's per-session mount.
-    const std::wstring sys_args = L"--expect-present=" + expected_session +
-                                  L" --expect-different-session=" +
-                                  std::to_wstring(cur_session_id);
-    EXPECT_TRUE(RunSession0ScheduledTaskHelper("S-1-5-18", L"sy",
-                                               L"check-mountpoint-list",
-                                               sys_args, timeout_ms, &detail))
-        << detail;
-    return;
-  }
-
-  // Session 0 without SeTcbPrivilege (e.g., interactive admin launched in
-  // Session 0): bridge via a one-shot S-1-5-18 (SYSTEM) task that holds
-  // SeTcbPrivilege and launches the Session 1 non-admin + admin helpers.
+  // Without SeTcbPrivilege (both Session 0 and interactive Session 1+),
+  // bridge via a one-shot S-1-5-18 (SYSTEM) task that holds SeTcbPrivilege and
+  // SeImpersonatePrivilege and launches the cross-session non-admin and
+  // privileged helpers in other_session_id.
   ::testing::Test::RecordProperty("cross_session_mountpoint_list_tested", "1");
   std::string detail;
   const DWORD bridge_timeout_ms =
       timeout_ms <= 150000u ? timeout_ms * 2u : 300000u;
-  const std::wstring bridge_args = L"--expect-present=" + expected_global +
-                                   L" --expect-absent=" + expected_session;
+  const std::wstring bridge_args =
+      L"--expect-present=" + expected_global + L" --expect-absent=" +
+      expected_session + L" --cur-session=" + std::to_wstring(cur_session_id) +
+      L" --other-session=" + std::to_wstring(other_session_id);
   EXPECT_TRUE(RunSession0ScheduledTaskHelper(
       "S-1-5-18", L"cs", L"cross-session-mountpoint-list", bridge_args,
       bridge_timeout_ms, &detail))
