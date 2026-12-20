@@ -240,4 +240,114 @@ TEST(PathRulesTest, UncStripLengthPreservesLeadingBackslash) {
   EXPECT_EQ(strip_len(u"\\victim\\share\\a.txt", u"\\\\\\"), 0u);
 }
 
+TEST(PathRulesTest, NormalizeMountPointDriveLettersStrictDirsAndCapacity) {
+  auto normalize = [](std::u16string_view raw, bool allow_empty,
+                      bool strict_dir_syntax, size_t capacity,
+                      std::u16string *out_str, bool *out_is_drive) {
+    const auto rv = ToUtf16(raw);
+    std::vector<uint16_t> dest(capacity, 0xBEEFu);
+    size_t out_units = 99u;
+    bool is_drive = true;
+    const bool ok = DokanCoreNormalizeMountPoint(
+        rv.empty() ? nullptr : rv.data(), rv.size() * sizeof(uint16_t),
+        allow_empty, strict_dir_syntax, capacity == 0u ? nullptr : dest.data(),
+        capacity, &out_units, &is_drive);
+    if (ok) {
+      EXPECT_LT(out_units, capacity);
+      EXPECT_EQ(dest[out_units], 0u);
+      out_str->assign(reinterpret_cast<const char16_t *>(dest.data()),
+                      out_units);
+    } else {
+      EXPECT_EQ(out_units, 0u);
+      EXPECT_FALSE(is_drive);
+      if (capacity > 0u) {
+        EXPECT_EQ(dest[0], 0u);
+      }
+      out_str->clear();
+    }
+    *out_is_drive = is_drive;
+    return ok;
+  };
+
+  std::u16string out;
+  bool is_drive = false;
+
+  // Empty input obeys allow_empty and never dereferences NULL.
+  ASSERT_TRUE(normalize(u"", true, true, 32u, &out, &is_drive));
+  EXPECT_EQ(out, u"");
+  EXPECT_FALSE(is_drive);
+  EXPECT_FALSE(normalize(u"", false, true, 32u, &out, &is_drive));
+
+  // NULL/zero destination capacity and NULL non-empty raw fail closed.
+  uint16_t small_dest[32] = {1u};
+  size_t units = 7u;
+  is_drive = true;
+  EXPECT_FALSE(DokanCoreNormalizeMountPoint(nullptr, 2u, true, true, small_dest,
+                                            32u, &units, &is_drive));
+  EXPECT_EQ(units, 0u);
+  EXPECT_FALSE(is_drive);
+  EXPECT_EQ(small_dest[0], 0u);
+  EXPECT_FALSE(normalize(u"M:", true, true, 0u, &out, &is_drive));
+
+  // Valid short drive-letter spellings normalize to \DosDevices\<UPPER(X)>:.
+  for (std::u16string_view drv : {u"m", u"M", u"m:", u"M:", u"m:\\", u"M:\\"}) {
+    ASSERT_TRUE(normalize(drv, false, true, 32u, &out, &is_drive));
+    EXPECT_EQ(out, u"\\DosDevices\\M:");
+    EXPECT_TRUE(is_drive);
+  }
+
+  // Exact capacity off-by-one for drive letters: 14 units + NUL = 15.
+  EXPECT_FALSE(normalize(u"m:", false, true, 14u, &out, &is_drive));
+  ASSERT_TRUE(normalize(u"m:", false, true, 15u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\M:");
+  EXPECT_TRUE(is_drive);
+
+  // Malformed short spellings (< 4 chars) are always rejected.
+  for (std::u16string_view bad :
+       {u"1", u"1:", u"ab", u"Z/", u"Z:a", u"XYZ", u"::", u"\\"}) {
+    EXPECT_FALSE(normalize(bad, true, true, 32u, &out, &is_drive));
+  }
+
+  // Odd byte lengths and embedded NULs fail closed.
+  const auto odd_src = ToUtf16(u"M:");
+  EXPECT_FALSE(DokanCoreNormalizeMountPoint(
+      odd_src.data(), 3u, true, true, small_dest, 32u, &units, &is_drive));
+  auto emb_nul = ToUtf16(u"C:\\dir");
+  emb_nul[3] = 0u;
+  EXPECT_FALSE(DokanCoreNormalizeMountPoint(
+      emb_nul.data(), emb_nul.size() * sizeof(uint16_t), true, true, small_dest,
+      32u, &units, &is_drive));
+
+  // Valid directory mount points under strict_dir_syntax.
+  ASSERT_TRUE(normalize(u"C:\\dir", false, true, 64u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\C:\\dir");
+  EXPECT_FALSE(is_drive);
+  ASSERT_TRUE(normalize(u"c:\\a..b\\sub\\", false, true, 64u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\c:\\a..b\\sub\\");
+  EXPECT_FALSE(is_drive);
+  ASSERT_TRUE(normalize(u"C:\\...\\sub", false, true, 64u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\C:\\...\\sub");
+  EXPECT_FALSE(is_drive);
+
+  // Exact capacity off-by-one for "C:\dir": 12 + 6 + 1 = 19 units.
+  EXPECT_FALSE(normalize(u"C:\\dir", false, true, 18u, &out, &is_drive));
+  ASSERT_TRUE(normalize(u"C:\\dir", false, true, 19u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\C:\\dir");
+
+  // Strict directory syntax rejects namespace escapes, leading slashes,
+  // empty subpaths, and ".." segments.
+  for (std::u16string_view bad_dir :
+       {u"Global\\C:", u"\\Device\\X", u"\\??\\C:\\dir", u"C:\\\\", u"C:\\..",
+        u"C:\\..\\foo", u"C:\\foo\\..", u"C:\\foo\\..\\bar", u"C:\\foo/../bar",
+        u"1:\\dir", u"relative\\dir"}) {
+    EXPECT_FALSE(normalize(bad_dir, false, true, 64u, &out, &is_drive));
+  }
+
+  // Non-strict mode still prefixes length >= 4 inputs without directory syntax
+  // validation while enforcing capacity and embedded-NUL checks.
+  ASSERT_TRUE(normalize(u"Global\\C:", false, false, 64u, &out, &is_drive));
+  EXPECT_EQ(out, u"\\DosDevices\\Global\\C:");
+  EXPECT_FALSE(is_drive);
+}
+
 }  // namespace

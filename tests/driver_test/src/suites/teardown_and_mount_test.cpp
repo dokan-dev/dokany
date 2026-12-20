@@ -2549,8 +2549,9 @@ void RecordFailedSessionMountDelete(const MountSlot &slot,
       << fstest::core::FormatWin32Error(query_err);
   ASSERT_FALSE(target_out->empty());
 
-  // Remove the symlink before unmount so IoDeleteSymbolicLink fails and
-  // records the (session, mount point, target device) entry for cleanup.
+  // Remove the symlink before unmount so the driver's verified symlink delete
+  // fails and records the (session, mount point, target device) entry for
+  // cleanup.
   RemoveDosLinkBestEffort(dos_name, *target_out);
   ASSERT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
       << "Failed to remove session symlink before unmount";
@@ -2811,8 +2812,9 @@ TEST(TeardownAndMountSuite,
         return true;
       }));
 
-  // Release from the elevated thread so IoDeleteSymbolicLink runs in the
-  // elevated device map and records the orphaned user-session symlink.
+  // Release from the elevated thread so the driver's verified symlink delete
+  // runs in the elevated device map and records the orphaned user-session
+  // symlink.
   const bool admin_saw_link =
       QueryDosDeviceFirstTarget(dos_name, nullptr, nullptr);
   bool mount_absent = false;

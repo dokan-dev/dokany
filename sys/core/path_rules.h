@@ -40,6 +40,25 @@ bool DokanCoreStartsWithUtf16(const uint16_t *str, size_t str_bytes,
 bool DokanCoreIsMountPointDriveLetter(const uint16_t *mount_point,
                                       size_t byte_len);
 
+// Normalizes a counted UTF-16 mount point (`raw_units`, `raw_bytes` bytes) into
+// NUL-terminated `dest_units` (`dest_capacity_units` code units).
+// - Rejects odd `raw_bytes`, embedded NULs, insufficient destination capacity,
+//   and empty input when `allow_empty` is false.
+// - Empty input (when `allow_empty` is true) writes `""` (`*out_units = 0`).
+// - Short inputs (< 4 UTF-16 units) accept only `"X"`, `"X:"`, or `"X:\\"`
+//   with ASCII letter `X`, writing `"\DosDevices\<UPPER(X)>:"` and setting
+//   `*out_is_drive_letter = true`.
+// - Inputs of >= 4 UTF-16 units write `"\DosDevices\<raw>"` with
+//   `*out_is_drive_letter = false`. When `strict_dir_syntax` is true, requires
+//   `<ASCII letter>:\<subpath>` with at least one non-separator character and
+//   no `".."` path segments (rejecting `Global\...`, leading `\`, etc.).
+// Zeroes `dest_units[0]` and non-NULL outputs on failure.
+bool DokanCoreNormalizeMountPoint(const uint16_t *raw_units, size_t raw_bytes,
+                                  bool allow_empty, bool strict_dir_syntax,
+                                  uint16_t *dest_units,
+                                  size_t dest_capacity_units, size_t *out_units,
+                                  bool *out_is_drive_letter);
+
 // Searches up to the first `INT32_MAX` UTF-16 code units of `str`
 // (`byte_len / 2` code units) for the first occurrence of `target`. Returns
 // its 0-based code-unit index, or -1 if `str` is NULL or `target` is not found

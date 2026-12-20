@@ -378,6 +378,10 @@ typedef struct _DokanDiskControlBlock {
   // SetupDirectoryReparseMountPoint; checked via ReadAcquire8 before teardown
   // deletes any reparse point on MountPoint.
   BOOLEAN DirectoryReparsePointCreated;
+  // Set via WriteRelease8 only when IoCreateSymbolicLink succeeds for a
+  // legacy non-MountManager drive-letter mount; checked via ReadAcquire8 before
+  // teardown deletes any symbolic link on MountPoint.
+  BOOLEAN MountPointLinkCreated;
   USHORT MountGlobally;
   USHORT FileLockInUserMode;
 
@@ -1172,6 +1176,13 @@ DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
                              __out PDOKAN_AUTH_CONTEXT AuthContext);
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
+// Validates a caller invoking FSCTL_EVENT_MOUNTPOINT_LIST (rejecting sandboxed
+// and sub-SecurityImpersonation UserMode callers with STATUS_ACCESS_DENIED) and
+// sets *IsPrivileged to TRUE for KernelMode or DokanIsCallerPrivileged callers.
+NTSTATUS
+DokanAuthorizeMountPointListCaller(__in PREQUEST_CONTEXT RequestContext,
+                                   __out PBOOLEAN IsPrivileged);
+
 // Validates a caller invoking FSCTL_MOUNTPOINT_CLEANUP (rejecting sandboxed
 // and sub-SecurityImpersonation UserMode callers with STATUS_ACCESS_DENIED) and
 // captures session ID, logon AuthenticationId LUID, privilege state, and
@@ -1625,7 +1636,7 @@ ULONG PointerAlignSize(ULONG sizeInBytes);
 // Dcb->Resource shared.
 BOOLEAN DokanIsDcbMountPointDriveLetter(__in PDokanDCB Dcb);
 
-VOID DokanCreateMountPoint(__in PDokanDCB Dcb);
+NTSTATUS DokanCreateMountPoint(__in PDokanDCB Dcb);
 
 VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,

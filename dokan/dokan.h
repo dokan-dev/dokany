@@ -268,14 +268,20 @@ extern "C" {
 #define DOKAN_OPTION_REMOVABLE (1ULL << 5)
 /**
  * Use Windows Mount Manager.
- * This option is highly recommended to use for better system integration
+ * This option is highly recommended to use for better system integration.
+ * Non-elevated callers must specify this option or
+ * \ref DOKAN_OPTION_CURRENT_SESSION (for per-session drive letters), as global
+ * non-MountManager mounts require a privileged caller.
  *
- * If a drive letter is used but is busy, Mount manager will assign one for us and 
- * \ref DOKAN_OPERATIONS.Mounted parameters will contain the new mount point.
+ * If a drive letter is used but is busy, Mount manager will assign one for us
+ * and \ref DOKAN_OPERATIONS.Mounted parameters will contain the new mount
+ * point.
  */
 #define DOKAN_OPTION_MOUNT_MANAGER (1ULL << 6)
 /**
- * Mount the drive on current session only
+ * Mount the drive on current session only.
+ * Required for non-elevated drive-letter mounts that do not use
+ * \ref DOKAN_OPTION_MOUNT_MANAGER.
  * Note: As Windows process only have on sessionID which is here used to define
  * what is the current session, impersonation will not work if someone attend to
  * mount for a user from another one (like system service). Has no effect on
@@ -427,8 +433,9 @@ typedef struct _DOKAN_OPTIONS {
   /** FileSystem can store anything here. */
   ULONG64 GlobalContext;
   /**
-   * Mount point. It can be a drive letter like \c "M:\\" or an existing empty
-   * folder path \c "C:\\mount\\dokan" on an NTFS partition.
+   * Mount point. It can be a drive letter like \c "M:\\" (or \c "M:" / \c "M")
+   * or an existing empty folder path matching \c "X:\\subpath" (such as
+   * \c "C:\\mount\\dokan") on an NTFS partition without \c ".." segments.
    */
   LPCWSTR MountPoint;
   /**
@@ -1539,6 +1546,12 @@ HANDLE DOKANAPI DokanOpenRequestorToken(PDOKAN_FILE_INFO DokanFileInfo);
  * \ref DokanReleaseMountPointList. When no matching mount points exist, this
  * function returns a valid non-NULL allocation with \c *nbRead set to 0, which
  * must still be released with \ref DokanReleaseMountPointList.
+ *
+ * Sandboxed (restricted, AppContainer, or below-Medium integrity) and
+ * sub-SecurityImpersonation callers are rejected with \c ERROR_ACCESS_DENIED
+ * (\c NULL return). Non-privileged unsandboxed callers see global mounts and
+ * mounts in their own session; elevated administrators or callers holding
+ * \c SeLoadDriverPrivilege see mounts across all sessions.
  *
  * \param uncOnly Get only instances that have UNC Name.
  * \param nbRead Number of instances successfully retrieved.

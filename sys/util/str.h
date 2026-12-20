@@ -97,8 +97,9 @@ BOOLEAN IsMountPointDriveLetter(__in const UNICODE_STRING* MountPoint);
 // Normalizes a raw user-mode mount point into Dest (without truncation):
 // - "" -> ""
 // - "X", "X:", or "X:\" (ASCII letter) -> "\DosDevices\X:" (uppercased)
-// - strings of length >= 4 -> "\DosDevices\<RawMountPoint>"
-// Returns FALSE for malformed short strings (< 4 chars) or insufficient Dest.
+// - directory paths matching "<ASCII letter>:\<subpath>" (with no ".."
+//   segments) -> "\DosDevices\<RawMountPoint>"
+// Returns FALSE for malformed inputs or insufficient Dest.
 BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
                                  _Out_writes_opt_z_(DestChars) PWCHAR Dest,
                                  __in SIZE_T DestChars);

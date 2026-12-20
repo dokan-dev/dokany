@@ -42,7 +42,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-01](#gap-01-oplock-break-wait-create-cancellation-hang-on-build-26100) | Oplock-Break-Wait Create Cancellation Hang on Build 26100 | [#1496](https://github.com/dokan-dev/dokany/issues/1496) | Crash / Hang |
 | [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
-| [GAP-05](#gap-05-dokanglobaleventrelease-short-branch-odd-length-alignment-bypass) | DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-08](#gap-08-dokangetaccesstoken-grants-generic_all-token-mutation-rights) | DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights | [#1350](https://github.com/dokan-dev/dokany/issues/1350) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
@@ -140,28 +139,6 @@ gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousSetEndOfFileAtGate` (`dokan_driver`) (build `<= 26100`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-05: DokanGlobalEventRelease Short-Branch Odd-Length Alignment Bypass
-
-**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
-
-In `sys/notification.c` (`DokanGlobalEventRelease`), the short drive-letter
-branch checks `(szMountPoint->Length / sizeof(WCHAR)) < 4` before checking
-`Length == 0` or `(szMountPoint->Length % sizeof(WCHAR)) != 0`. `Length == 0`
-and odd byte lengths in `{1, 3, 5, 7}` therefore bypass validation and release
-the drive named by `Buffer[0]`. Executes live and fails with exit `3` (`XPASS`)
-once alignment and non-zero length are enforced for all inputs.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsShortOddMountPointLength` (`dokan_driver`)
-- `IoctlSecurityAndBoundsSuite.GlobalEventReleaseRejectsZeroMountPointLength` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

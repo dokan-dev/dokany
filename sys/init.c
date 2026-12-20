@@ -115,6 +115,116 @@ InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   return TRUE;
 }
 
+static BOOLEAN IsValidSymbolicLinkString(__in_opt const UNICODE_STRING *Str) {
+  return (BOOLEAN)(Str != NULL && Str->Buffer != NULL && Str->Length > 0 &&
+                   Str->Length <= Str->MaximumLength &&
+                   (Str->Length % sizeof(WCHAR)) == 0 &&
+                   Str->Length <= MAXUSHORT - sizeof(WCHAR));
+}
+
+static BOOLEAN IsRetryableSymbolicLinkStatus(__in NTSTATUS Status) {
+  return (BOOLEAN)(Status == STATUS_INSUFFICIENT_RESOURCES ||
+                   Status == STATUS_NO_MEMORY ||
+                   Status == STATUS_QUOTA_EXCEEDED);
+}
+
+// Opens MountPoint, verifies its target matches ExpectedTarget (case-
+// insensitively) on the same kernel handle, and marks the link temporary.
+// Sets *Deleted to TRUE iff the link was verified and marked temporary.
+// Returns TRUE if a transient resource failure warrants retry.
+static BOOLEAN DeleteVerifiedSymbolicLink(__in PUNICODE_STRING MountPoint,
+                                          __in PUNICODE_STRING ExpectedTarget,
+                                          __out_opt PBOOLEAN Deleted) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  if (Deleted != NULL) {
+    *Deleted = FALSE;
+  }
+  if (!IsValidSymbolicLinkString(MountPoint) ||
+      !IsValidSymbolicLinkString(ExpectedTarget)) {
+    return FALSE;
+  }
+
+  // Open without OBJ_FORCE_ACCESS_CHECK (matching IoDeleteSymbolicLink):
+  // IoCreateSymbolicLink assigns a protected default security descriptor that
+  // omits DELETE for non-elevated users, so forcing a user-mode DELETE check
+  // blocks standard users from cleaning up their own session links. Target
+  // verification on this same kernel handle ensures only links pointing to this
+  // Dokan device are ever deleted.
+  OBJECT_ATTRIBUTES objectAttributes;
+  InitializeObjectAttributes(&objectAttributes, MountPoint,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL,
+                             NULL);
+
+  HANDLE linkHandle = NULL;
+  NTSTATUS status = ZwOpenSymbolicLinkObject(
+      &linkHandle, SYMBOLIC_LINK_QUERY | DELETE, &objectAttributes);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Open mount point symbolic link \"%wZ\" failed: 0x%X %s",
+               MountPoint, status, DokanGetNTSTATUSStr(status));
+    return IsRetryableSymbolicLinkStatus(status);
+  }
+
+  USHORT targetBufferBytes = (USHORT)(ExpectedTarget->Length + sizeof(WCHAR));
+  // Use stack storage for standard Dokan device names so teardown stays
+  // OOM-safe under Low Resources Simulation; fall back to pool only for
+  // unexpectedly long targets.
+  WCHAR
+  stackTargetBuf[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR) + 1];
+  PWSTR heapTargetBuf = NULL;
+  PWSTR targetBuffer = stackTargetBuf;
+  if (targetBufferBytes <= sizeof(stackTargetBuf)) {
+    RtlZeroMemory(stackTargetBuf, targetBufferBytes);
+  } else {
+    heapTargetBuf = DokanAllocZero(targetBufferBytes);
+    if (heapTargetBuf == NULL) {
+      DOKAN_LOG_("Failed to allocate target buffer for \"%wZ\"", MountPoint);
+      ZwClose(linkHandle);
+      return TRUE;
+    }
+    targetBuffer = heapTargetBuf;
+  }
+
+  UNICODE_STRING linkTarget;
+  linkTarget.Buffer = targetBuffer;
+  linkTarget.Length = 0;
+  linkTarget.MaximumLength = targetBufferBytes;
+
+  BOOLEAN shouldRetry = FALSE;
+  status = ZwQuerySymbolicLinkObject(linkHandle, &linkTarget, NULL);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Query mount point symbolic link \"%wZ\" failed: 0x%X %s",
+               MountPoint, status, DokanGetNTSTATUSStr(status));
+    shouldRetry = IsRetryableSymbolicLinkStatus(status);
+  } else if (RtlEqualUnicodeString(&linkTarget, ExpectedTarget,
+                                   /*CaseInSensitive=*/TRUE)) {
+    // Make the verified handle temporary before closing so a concurrent
+    // remount cannot swap the link name between check and deletion.
+    status = ZwMakeTemporaryObject(linkHandle);
+    if (NT_SUCCESS(status)) {
+      if (Deleted != NULL) {
+        *Deleted = TRUE;
+      }
+      DOKAN_LOG_("Deleted mount point symbolic link \"%wZ\" -> \"%wZ\"",
+                 MountPoint, ExpectedTarget);
+    } else {
+      DOKAN_LOG_("ZwMakeTemporaryObject failed for \"%wZ\": 0x%X %s",
+                 MountPoint, status, DokanGetNTSTATUSStr(status));
+      shouldRetry = IsRetryableSymbolicLinkStatus(status);
+    }
+  } else {
+    DOKAN_LOG_(
+        "Skipping mount point symbolic link \"%wZ\": target \"%wZ\" != "
+        "expected \"%wZ\"",
+        MountPoint, &linkTarget, ExpectedTarget);
+  }
+
+  if (heapTargetBuf != NULL) {
+    DokanFree(heapTargetBuf);
+  }
+  ZwClose(linkHandle);
+  return shouldRetry;
+}
+
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
 // Bounds retained failed-delete per-session symlinks if no caller invokes
 // FSCTL_MOUNTPOINT_CLEANUP. The global budget is shared across logon sessions,
@@ -131,13 +241,6 @@ typedef struct _SESSION_MOUNT_POINT_ENTRY {
   UNICODE_STRING MountPoint;
   UNICODE_STRING TargetDeviceName;
 } SESSION_MOUNT_POINT_ENTRY, *PSESSION_MOUNT_POINT_ENTRY;
-
-static BOOLEAN IsValidSessionString(__in_opt const UNICODE_STRING *Str) {
-  return (BOOLEAN)(Str != NULL && Str->Buffer != NULL && Str->Length > 0 &&
-                   Str->Length <= Str->MaximumLength &&
-                   (Str->Length % sizeof(WCHAR)) == 0 &&
-                   Str->Length <= MAXUSHORT - sizeof(WCHAR));
-}
 
 static VOID FreeSessionMountPointEntry(
     __in_opt PSESSION_MOUNT_POINT_ENTRY Entry) {
@@ -256,8 +359,8 @@ static VOID DokanRecordSessionMountPoint(
   if (SessionId == DOKAN_GLOBAL_SESSION_ID ||
       ReadAcquire(&AuthContext->HasAuthenticationId) == 0 ||
       ReadAcquire(&AuthContext->HasOwnerSid) == 0 || MountPoint == NULL ||
-      TargetDeviceName == NULL || !IsValidSessionString(MountPoint) ||
-      !IsValidSessionString(TargetDeviceName) ||
+      TargetDeviceName == NULL || !IsValidSymbolicLinkString(MountPoint) ||
+      !IsValidSymbolicLinkString(TargetDeviceName) ||
       !IsMountPointDriveLetter(MountPoint)) {
     return;
   }
@@ -341,86 +444,6 @@ static VOID DetachSessionMountPoints(
   ExReleaseFastMutex(&DokanGlobal->SessionMountPointLock);
 }
 
-static BOOLEAN IsRetryableSessionCleanupStatus(__in NTSTATUS Status) {
-  return (BOOLEAN)(Status == STATUS_INSUFFICIENT_RESOURCES ||
-                   Status == STATUS_NO_MEMORY ||
-                   Status == STATUS_QUOTA_EXCEEDED);
-}
-
-static BOOLEAN DeleteVerifiedMountPointSymbolicLink(
-    __in PUNICODE_STRING MountPoint, __in PUNICODE_STRING ExpectedTarget) {
-  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-  if (!IsValidSessionString(MountPoint) ||
-      !IsValidSessionString(ExpectedTarget)) {
-    return FALSE;
-  }
-
-  // Open without OBJ_FORCE_ACCESS_CHECK (matching IoDeleteSymbolicLink):
-  // IoCreateSymbolicLink assigns a protected default security descriptor that
-  // omits DELETE for non-elevated users, so forcing a user-mode DELETE check
-  // blocks standard users from cleaning up their own stale session links.
-  // Authorization is enforced by rejecting sandboxed and
-  // sub-SecurityImpersonation callers, matching (SessionId, AuthenticationId,
-  // OwnerSid) against a driver-recorded entry, and verifying the target on this
-  // same kernel handle before marking it temporary.
-  OBJECT_ATTRIBUTES objectAttributes;
-  InitializeObjectAttributes(&objectAttributes, MountPoint,
-                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL,
-                             NULL);
-
-  HANDLE linkHandle = NULL;
-  NTSTATUS status = ZwOpenSymbolicLinkObject(
-      &linkHandle, SYMBOLIC_LINK_QUERY | DELETE, &objectAttributes);
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("Open session mount point \"%wZ\" failed: 0x%X %s", MountPoint,
-               status, DokanGetNTSTATUSStr(status));
-    return IsRetryableSessionCleanupStatus(status);
-  }
-
-  USHORT targetBufferBytes = (USHORT)(ExpectedTarget->Length + sizeof(WCHAR));
-  PWSTR targetBuffer = DokanAllocZero(targetBufferBytes);
-  if (targetBuffer == NULL) {
-    DOKAN_LOG_("Failed to allocate target buffer for \"%wZ\"", MountPoint);
-    ZwClose(linkHandle);
-    return TRUE;
-  }
-
-  UNICODE_STRING linkTarget;
-  linkTarget.Buffer = targetBuffer;
-  linkTarget.Length = 0;
-  linkTarget.MaximumLength = targetBufferBytes;
-
-  BOOLEAN shouldRetry = FALSE;
-  status = ZwQuerySymbolicLinkObject(linkHandle, &linkTarget, NULL);
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("Query session mount point \"%wZ\" failed: 0x%X %s", MountPoint,
-               status, DokanGetNTSTATUSStr(status));
-    shouldRetry = IsRetryableSessionCleanupStatus(status);
-  } else if (RtlEqualUnicodeString(&linkTarget, ExpectedTarget,
-                                   /*CaseInSensitive=*/TRUE)) {
-    // Make the verified handle temporary before closing so a concurrent
-    // remount cannot swap the link name between check and deletion.
-    status = ZwMakeTemporaryObject(linkHandle);
-    if (NT_SUCCESS(status)) {
-      DOKAN_LOG_("Deleted session mount point \"%wZ\" -> \"%wZ\"", MountPoint,
-                 ExpectedTarget);
-    } else {
-      DOKAN_LOG_("ZwMakeTemporaryObject failed for \"%wZ\": 0x%X %s",
-                 MountPoint, status, DokanGetNTSTATUSStr(status));
-      shouldRetry = IsRetryableSessionCleanupStatus(status);
-    }
-  } else {
-    DOKAN_LOG_(
-        "Skipping session mount point \"%wZ\": target \"%wZ\" != expected "
-        "\"%wZ\"",
-        MountPoint, &linkTarget, ExpectedTarget);
-  }
-
-  DokanFree(targetBuffer);
-  ZwClose(linkHandle);
-  return shouldRetry;
-}
-
 static VOID ReinsertSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal,
                                        __inout PLIST_ENTRY RetryList) {
   LIST_ENTRY freeList;
@@ -459,8 +482,8 @@ VOID DokanRemoveSessionMountPoints(
     PLIST_ENTRY link = RemoveHeadList(&detachedList);
     PSESSION_MOUNT_POINT_ENTRY entry =
         CONTAINING_RECORD(link, SESSION_MOUNT_POINT_ENTRY, ListEntry);
-    if (DeleteVerifiedMountPointSymbolicLink(&entry->MountPoint,
-                                             &entry->TargetDeviceName)) {
+    if (DeleteVerifiedSymbolicLink(&entry->MountPoint, &entry->TargetDeviceName,
+                                   NULL)) {
       InsertTailList(&retryList, &entry->ListEntry);
     } else {
       FreeSessionMountPointEntry(entry);
@@ -1177,9 +1200,11 @@ DokanGetMountPointList(__in PREQUEST_CONTEXT RequestContext) {
   PEVENT_MOUNT_POINT_INFO prevEntry = NULL;
   ULONG prevStride = 0;
 
-  BOOLEAN isAdmin =
-      SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_IMPERSONATE_PRIVILEGE),
-                             RequestContext->Irp->RequestorMode);
+  BOOLEAN isAdmin = FALSE;
+  status = DokanAuthorizeMountPointListCaller(RequestContext, &isAdmin);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
 
   ULONG sessionId = GetCurrentSessionId(RequestContext);
 
@@ -1399,77 +1424,75 @@ VOID DokanRegisterGlobalFileSystems(__inout PDOKAN_GLOBAL DokanGlobal) {
 typedef struct _DOKAN_MOUNT_POINT_SYS_CONTEXT {
   PDokanDCB Dcb;
   PUNICODE_STRING MountPoint;
+  NTSTATUS Status;
+  BOOLEAN Ran;
 } DOKAN_MOUNT_POINT_SYS_CONTEXT, *PDOKAN_MOUNT_POINT_SYS_CONTEXT;
 
 KSTART_ROUTINE DokanCreateMountPointSysProc;
 VOID DokanCreateMountPointSysProc(__in PVOID Context) {
   PDOKAN_MOUNT_POINT_SYS_CONTEXT ctx = Context;
+  ctx->Ran = TRUE;
 
   if (IsUnmountPending(ctx->Dcb->DeviceObject)) {
     DOKAN_LOG("Device was in meantime deleted");
+    ctx->Status = STATUS_DEVICE_REMOVED;
     return;
   }
-  NTSTATUS status =
-      IoCreateSymbolicLink(ctx->MountPoint, ctx->Dcb->DiskDeviceName);
-  if (!NT_SUCCESS(status)) {
+  ctx->Status = IoCreateSymbolicLink(ctx->MountPoint, ctx->Dcb->DiskDeviceName);
+  if (NT_SUCCESS(ctx->Status)) {
+    WriteRelease8((CHAR volatile *)&ctx->Dcb->MountPointLinkCreated,
+                  (CHAR)TRUE);
+  } else {
     DOKAN_LOG_("IoCreateSymbolicLink for mount point \"%wZ\" failed: 0x%X %s",
-               ctx->MountPoint, status, DokanGetNTSTATUSStr(status));
+               ctx->MountPoint, ctx->Status, DokanGetNTSTATUSStr(ctx->Status));
   }
 }
 
 // This function is deprecated and should not be used if MountManager & ResolveMountConflicts
 // semantics are flagged on. The volume arrival notification should be
 // sufficient and more correct in that case.
-VOID DokanCreateMountPoint(__in PDokanDCB Dcb) {
+NTSTATUS DokanCreateMountPoint(__in PDokanDCB Dcb) {
   DOKAN_INIT_LOGGER(logger, Dcb->DriverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
   PUNICODE_STRING mountPoint = NULL;
   NTSTATUS status = DokanCopyDcbMountPoint(Dcb, &mountPoint);
   if (!NT_SUCCESS(status)) {
     DokanLogError(&logger, status,
                   L"Failed to snapshot mount point for creation.");
-    return;
+    return status;
   }
   if (mountPoint == NULL) {
     DokanLogInfo(&logger, L"Mount point string is empty.");
-    return;
+    return STATUS_SUCCESS;
   }
   if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) != FALSE) {
-    DokanSendVolumeCreatePoint(Dcb->DriverObject, Dcb->DiskDeviceName,
-                               mountPoint);
+    status = DokanSendVolumeCreatePoint(Dcb->DriverObject, Dcb->DiskDeviceName,
+                                        mountPoint);
   } else {
     DokanLogInfo(&logger, L"Not using Mount Manager.");
-    DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint};
+    DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint, STATUS_UNSUCCESSFUL,
+                                         FALSE};
     if (Dcb->MountGlobally) {
       // Run DokanCreateMountPointSysProc synchronously in a system thread.
-      RunAsSystem(DokanCreateMountPointSysProc, &ctx);
+      // DokanStartSystemThread waits for the routine before failing if
+      // ObReferenceObjectByHandle fails, so prefer ctx.Status once it ran.
+      NTSTATUS runStatus = RunAsSystem(DokanCreateMountPointSysProc, &ctx);
+      status = ctx.Ran ? ctx.Status : runStatus;
     } else {
       DokanCreateMountPointSysProc(&ctx);
+      status = ctx.Status;
     }
   }
   DokanFreeUnicodeString(mountPoint);
-}
-
-static BOOLEAN DeleteMountPointSymbolicLink(__in PUNICODE_STRING MountPoint) {
-  if (MountPoint == NULL || MountPoint->Length <= 0) {
-    DOKAN_LOG("Mount Point is null");
-    return FALSE;
-  }
-
-  DOKAN_LOG_("Delete Mount Point Symbolic Name: %wZ", MountPoint);
-  NTSTATUS status = IoDeleteSymbolicLink(MountPoint);
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("Delete Mount Point failed Symbolic Name: %wZ %s", MountPoint,
-               DokanGetNTSTATUSStr(status));
-    return FALSE;
-  }
-  return TRUE;
+  return status;
 }
 
 KSTART_ROUTINE DokanDeleteMountPointSysProc;
 VOID DokanDeleteMountPointSysProc(__in PVOID Context) {
   PDOKAN_MOUNT_POINT_SYS_CONTEXT ctx = Context;
-  if (DeleteMountPointSymbolicLink(ctx->MountPoint)) {
-    DOKAN_LOG_("Delete Mount Point Symbolic Name: \"%wZ\"", ctx->MountPoint);
+  BOOLEAN deleted = FALSE;
+  DeleteVerifiedSymbolicLink(ctx->MountPoint, ctx->Dcb->DiskDeviceName,
+                             &deleted);
+  if (deleted) {
     return;
   }
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -1506,6 +1529,7 @@ typedef struct _MOUNT_POINT_DELETE_SNAPSHOT {
   BOOLEAN IsDriveLetter;
   BOOLEAN HasPersistentLink;
   BOOLEAN ReparsePointCreated;
+  BOOLEAN MountPointLinkCreated;
   PUNICODE_STRING MountPoint;
   PUNICODE_STRING PersistentSymbolicLink;
   NTSTATUS CopyStatus;
@@ -1529,12 +1553,19 @@ static VOID SnapshotMountPointForDelete(
     Snapshot->ReparsePointCreated =
         (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb
                                    ->DirectoryReparsePointCreated) != FALSE);
-    // Skip duplicating MountPoint for MountManager drive-letter deletion or
-    // failed directory mounts where no reparse point was created, so unmount
-    // stays OOM-safe.
-    needCopy = (BOOLEAN)(!UseMountManager || (!Snapshot->IsDriveLetter &&
-                                              Snapshot->HasPersistentLink &&
-                                              Snapshot->ReparsePointCreated));
+    Snapshot->MountPointLinkCreated =
+        (BOOLEAN)(ReadAcquire8(
+                      (CHAR const volatile *)&Dcb->MountPointLinkCreated) !=
+                  FALSE);
+    // Skip duplicating MountPoint when teardown does not need the path
+    // (MountManager drive-letter deletion, failed directory mounts, or legacy
+    // mounts that never created a drive-letter symlink), keeping unmount
+    // OOM-safe.
+    needCopy = (BOOLEAN)((!UseMountManager && Snapshot->IsDriveLetter &&
+                          Snapshot->MountPointLinkCreated) ||
+                         (UseMountManager && !Snapshot->IsDriveLetter &&
+                          Snapshot->HasPersistentLink &&
+                          Snapshot->ReparsePointCreated));
   }
   if (needCopy) {
     Snapshot->MountPoint = DokanAllocDuplicateString(Dcb->MountPoint);
@@ -1596,7 +1627,8 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
     DokanFreeUnicodeString(snap.MountPoint);
     return;
   }
-  if (!snap.HasMountPoint) {
+  if (!snap.HasMountPoint || !snap.IsDriveLetter ||
+      !snap.MountPointLinkCreated) {
     return;
   }
   if (!NT_SUCCESS(snap.CopyStatus) || snap.MountPoint == NULL) {
@@ -1605,10 +1637,14 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
     return;
   }
   PUNICODE_STRING mountPoint = snap.MountPoint;
-  DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint};
+  DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint, STATUS_SUCCESS, FALSE};
   if (Dcb->MountGlobally) {
     // Run DokanDeleteMountPointSysProc synchronously in a system thread.
-    RunAsSystem(DokanDeleteMountPointSysProc, &ctx);
+    NTSTATUS runStatus = RunAsSystem(DokanDeleteMountPointSysProc, &ctx);
+    if (!NT_SUCCESS(runStatus)) {
+      DokanLogError(&logger, runStatus,
+                    L"RunAsSystem failed for DokanDeleteMountPointSysProc.");
+    }
   } else {
     DOKAN_LOG(
         "Device mounted for current session only so run "

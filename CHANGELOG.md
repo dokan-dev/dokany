@@ -60,6 +60,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Security - Harden legacy global mount symbolic-link ownership,
+  mount-point normalization, and mount-list caller authorization: require a
+  privileged caller (`DokanIsCallerPrivileged`) for global non-MountManager
+  mounts (`STATUS_ACCESS_DENIED` for unprivileged callers; use
+  `DOKAN_OPTION_MOUNT_MANAGER` or `DOKAN_OPTION_CURRENT_SESSION`), track
+  `IoCreateSymbolicLink` ownership (`MountPointLinkCreated`) and propagate
+  creation failure as `DOKAN_START_FAILED |
+  DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED`, replace raw
+  `IoDeleteSymbolicLink` teardown with same-handle target-verified deletion
+  (`DeleteVerifiedSymbolicLink`), share Layer-1 `DokanCoreValidateCountedUtf16LE`
+  and `DokanCoreNormalizeMountPoint` (enforcing `<ASCII letter>:\<subpath>`
+  without `..` segments across `FSCTL_EVENT_START` and `FSCTL_EVENT_RELEASE` and
+  closing odd/zero-length short-branch release validation), and align
+  `FSCTL_EVENT_MOUNTPOINT_LIST` with `DokanIsCallerPrivileged` while rejecting
+  sandboxed and sub-`SecurityImpersonation` tokens with `STATUS_ACCESS_DENIED`
+  (#1401, #1409).
 - Kernel / Security - Restrict `IOCTL_MOUNTDEV_LINK_CREATED` and
   `IOCTL_MOUNTDEV_LINK_DELETED` in `DiskDeviceControl` (`sys/device.c`) to
   `KernelMode` callers (user-mode callers now fail with
