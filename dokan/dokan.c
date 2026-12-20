@@ -1324,8 +1324,9 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
       if (driverInfo->Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED) {
         DokanDbgPrintW(
             L"Dokan Error: Driver failed to set reparse point on mount point "
-            L"\"%s\" (ensure it is an existing empty directory on an NTFS "
-            L"volume).\n",
+            L"\"%s\" (ensure it is an existing writable empty directory on an "
+            L"NTFS volume without an existing reparse point; remove stale "
+            L"junctions with rmdir or fsutil reparsepoint delete).\n",
             DokanInstance->MountPoint);
       } else {
         DokanDbgPrintW(

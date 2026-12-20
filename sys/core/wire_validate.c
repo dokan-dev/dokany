@@ -85,3 +85,107 @@ bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
   *out_length = total > min_struct_size ? total : min_struct_size;
   return true;
 }
+
+static uint16_t ReadLeU16(const uint8_t *p) {
+  return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u));
+}
+
+static uint32_t ReadLeU32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) |
+         ((uint32_t)p[3] << 24u);
+}
+
+bool DokanCoreCalcMountPointReparseSize(
+    uint32_t target_bytes, uint32_t path_buffer_offset,
+    uint32_t reparse_header_size, uint32_t max_reparse_bytes,
+    uint32_t *out_total_bytes, uint16_t *out_reparse_data_length,
+    uint16_t *out_subst_bytes, uint16_t *out_print_offset) {
+  if (out_total_bytes != NULL) {
+    *out_total_bytes = 0;
+  }
+  if (out_reparse_data_length != NULL) {
+    *out_reparse_data_length = 0;
+  }
+  if (out_subst_bytes != NULL) {
+    *out_subst_bytes = 0;
+  }
+  if (out_print_offset != NULL) {
+    *out_print_offset = 0;
+  }
+  if (out_total_bytes == NULL || out_reparse_data_length == NULL ||
+      out_subst_bytes == NULL || out_print_offset == NULL) {
+    return false;
+  }
+  if (path_buffer_offset < reparse_header_size ||
+      max_reparse_bytes < path_buffer_offset || target_bytes == 0 ||
+      (target_bytes & 1u) != 0) {
+    return false;
+  }
+  // SubstituteName appends L'\\' (2 bytes) and PrintNameOffset adds the NUL
+  // terminator (2 more bytes); both must fit in uint16_t.
+  if (target_bytes > (uint32_t)UINT16_MAX - 4u) {
+    return false;
+  }
+  uint32_t subst_bytes = target_bytes + 2u;
+  uint32_t print_offset = subst_bytes + 2u;
+  // Empty PrintName still carries a 2-byte NUL terminator.
+  uint32_t path_tail_bytes = print_offset + 2u;
+  if (path_tail_bytes > max_reparse_bytes - path_buffer_offset) {
+    return false;
+  }
+  uint32_t total_bytes = path_buffer_offset + path_tail_bytes;
+  uint32_t reparse_data_length = total_bytes - reparse_header_size;
+  if (reparse_data_length > (uint32_t)UINT16_MAX) {
+    return false;
+  }
+  *out_total_bytes = total_bytes;
+  *out_reparse_data_length = (uint16_t)reparse_data_length;
+  *out_subst_bytes = (uint16_t)subst_bytes;
+  *out_print_offset = (uint16_t)print_offset;
+  return true;
+}
+
+bool DokanCoreParseMountPointReparseTarget(
+    const uint8_t *buf, uint32_t buf_bytes, uint32_t path_buffer_offset,
+    uint32_t reparse_header_size, uint32_t expected_tag,
+    uint32_t *out_subst_offset, uint32_t *out_subst_bytes) {
+  if (out_subst_offset != NULL) {
+    *out_subst_offset = 0;
+  }
+  if (out_subst_bytes != NULL) {
+    *out_subst_bytes = 0;
+  }
+  if (buf == NULL || out_subst_offset == NULL || out_subst_bytes == NULL) {
+    return false;
+  }
+  if (reparse_header_size < 8u || reparse_header_size > UINT32_MAX - 8u ||
+      path_buffer_offset < reparse_header_size + 8u ||
+      buf_bytes < path_buffer_offset) {
+    return false;
+  }
+  uint32_t tag = ReadLeU32(buf);
+  if (tag != expected_tag) {
+    return false;
+  }
+  uint32_t reparse_data_length = (uint32_t)ReadLeU16(buf + 4u);
+  if (reparse_data_length > buf_bytes - reparse_header_size) {
+    return false;
+  }
+  uint32_t total_valid_bytes = reparse_header_size + reparse_data_length;
+  if (total_valid_bytes < path_buffer_offset) {
+    return false;
+  }
+  uint32_t path_buf_bytes = total_valid_bytes - path_buffer_offset;
+  uint32_t subst_rel_offset = (uint32_t)ReadLeU16(buf + reparse_header_size);
+  uint32_t subst_len = (uint32_t)ReadLeU16(buf + reparse_header_size + 2u);
+  if (subst_len == 0 || (subst_len & 1u) != 0 || (subst_rel_offset & 1u) != 0) {
+    return false;
+  }
+  if (subst_rel_offset > path_buf_bytes ||
+      subst_len > path_buf_bytes - subst_rel_offset) {
+    return false;
+  }
+  *out_subst_offset = path_buffer_offset + subst_rel_offset;
+  *out_subst_bytes = subst_len;
+  return true;
+}

@@ -60,6 +60,15 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Library - Harden Mount Manager directory reparse mount points:
+  enforce caller ACLs via `OBJ_FORCE_ACCESS_CHECK` (omitting backup intent for
+  non-privileged callers), open directories synchronously
+  (`FILE_SYNCHRONOUS_IO_NONALERT`), reject directories that already carry a
+  reparse point (including stale junctions; remove with `rmdir` or
+  `fsutil reparsepoint delete`), verify target ownership on the same handle
+  before `FSCTL_DELETE_REPARSE_POINT` during teardown, validate reparse buffer
+  bounds in `sys/core/wire_validate`, and check `DokanQueryAutoMount` /
+  `DokanSendAutoMount` failures before publishing volume arrival (#1401, #1409).
 - Kernel / Testing - Replace `DeleteDeviceDelayed`, `DokanDeleteDeviceThread`,
   `DeviceDeleteList`, `DEVICE_ENTRY`, `DOE_*`, and `VCB_*`/`DCB_*` teardown
   flags with deterministic refcount-driven VCB/DCB/VPB lifecycle teardown

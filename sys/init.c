@@ -1481,22 +1481,18 @@ VOID DokanDeleteMountPointSysProc(__in PVOID Context) {
 
 static VOID DeleteDirectoryReparseMountPoint(
     __in_opt PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
-    __in_opt PUNICODE_STRING MountPoint, __in NTSTATUS CopyStatus,
+    __in_opt PUNICODE_STRING MountPoint,
+    __in_opt PUNICODE_STRING PersistentSymbolicLink, __in NTSTATUS CopyStatus,
     __in PDOKAN_LOGGER Logger) {
-  if (!NT_SUCCESS(CopyStatus) || MountPoint == NULL) {
+  if (!NT_SUCCESS(CopyStatus) || MountPoint == NULL ||
+      PersistentSymbolicLink == NULL) {
     DokanLogError(Logger, CopyStatus,
                   L"Failed to snapshot mount point for deletion.");
   } else {
-    // Remove the actual reparse point on our directory mount point.
-    ULONG removeReparseInputlength = 0;
-    PCHAR removeReparseInput = CreateRemoveReparsePointRequest(
-        RequestContext, &removeReparseInputlength);
-    if (removeReparseInput != NULL) {
-      SendDirectoryFsctl(Dcb->DeviceObject->DriverObject, RequestContext,
-                         MountPoint, FSCTL_DELETE_REPARSE_POINT,
-                         removeReparseInput, removeReparseInputlength);
-      DokanFree(removeReparseInput);
-    }
+    // Verify the directory still points to this Dokan volume before deleting.
+    DeleteVerifiedDirectoryReparsePoint(Dcb->DeviceObject->DriverObject,
+                                        RequestContext, MountPoint,
+                                        PersistentSymbolicLink);
   }
   // Inform MountManager we are removing the reparse point.
   NotifyDirectoryMountPointDeleted(Dcb, MountPoint);
@@ -1505,54 +1501,83 @@ static VOID DeleteDirectoryReparseMountPoint(
   DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
 }
 
+typedef struct _MOUNT_POINT_DELETE_SNAPSHOT {
+  BOOLEAN HasMountPoint;
+  BOOLEAN IsDriveLetter;
+  BOOLEAN HasPersistentLink;
+  BOOLEAN ReparsePointCreated;
+  PUNICODE_STRING MountPoint;
+  PUNICODE_STRING PersistentSymbolicLink;
+  NTSTATUS CopyStatus;
+} MOUNT_POINT_DELETE_SNAPSHOT;
+
+static VOID SnapshotMountPointForDelete(
+    __in PDokanDCB Dcb, __in BOOLEAN UseMountManager,
+    __out MOUNT_POINT_DELETE_SNAPSHOT *Snapshot) {
+  RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+  Snapshot->CopyStatus = STATUS_SUCCESS;
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  Snapshot->HasMountPoint =
+      (BOOLEAN)(Dcb->MountPoint != NULL && Dcb->MountPoint->Length > 0);
+  BOOLEAN needCopy = FALSE;
+  if (Snapshot->HasMountPoint) {
+    Snapshot->IsDriveLetter = IsMountPointDriveLetter(Dcb->MountPoint);
+    Snapshot->HasPersistentLink =
+        (BOOLEAN)(Dcb->PersistentSymbolicLinkName != NULL);
+    Snapshot->ReparsePointCreated =
+        (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb
+                                   ->DirectoryReparsePointCreated) != FALSE);
+    // Skip duplicating MountPoint for MountManager drive-letter deletion or
+    // failed directory mounts where no reparse point was created, so unmount
+    // stays OOM-safe.
+    needCopy = (BOOLEAN)(!UseMountManager || (!Snapshot->IsDriveLetter &&
+                                              Snapshot->HasPersistentLink &&
+                                              Snapshot->ReparsePointCreated));
+  }
+  if (needCopy) {
+    Snapshot->MountPoint = DokanAllocDuplicateString(Dcb->MountPoint);
+    if (Snapshot->MountPoint == NULL) {
+      Snapshot->CopyStatus = STATUS_INSUFFICIENT_RESOURCES;
+    } else if (UseMountManager) {
+      Snapshot->PersistentSymbolicLink =
+          DokanAllocDuplicateString(Dcb->PersistentSymbolicLinkName);
+      if (Snapshot->PersistentSymbolicLink == NULL) {
+        Snapshot->CopyStatus = STATUS_INSUFFICIENT_RESOURCES;
+      }
+    }
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+}
+
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb) {
   DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
   BOOLEAN useMountManager =
       (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) !=
                 FALSE);
-  BOOLEAN hasMountPoint = FALSE;
-  BOOLEAN isDriveLetter = FALSE;
-  BOOLEAN hasPersistentLink = FALSE;
-  BOOLEAN needCopy = FALSE;
-  PUNICODE_STRING mountPoint = NULL;
-  NTSTATUS copyStatus = STATUS_SUCCESS;
-
-  KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
-  hasMountPoint =
-      (BOOLEAN)(Dcb->MountPoint != NULL && Dcb->MountPoint->Length > 0);
-  if (hasMountPoint) {
-    isDriveLetter = IsMountPointDriveLetter(Dcb->MountPoint);
-    hasPersistentLink = (BOOLEAN)(Dcb->PersistentSymbolicLinkName != NULL);
-    // Skip duplicating MountPoint for MountManager drive-letter deletion,
-    // which only passes immutable DiskDeviceName, so unmount stays OOM-safe.
-    needCopy =
-        (BOOLEAN)(!useMountManager || (!isDriveLetter && hasPersistentLink));
-  }
-  if (needCopy) {
-    mountPoint = DokanAllocDuplicateString(Dcb->MountPoint);
-    if (mountPoint == NULL) {
-      copyStatus = STATUS_INSUFFICIENT_RESOURCES;
-    }
-  }
-  ExReleaseResourceLite(&Dcb->Resource);
-  KeLeaveCriticalRegion();
+  MOUNT_POINT_DELETE_SNAPSHOT snap;
+  SnapshotMountPointForDelete(Dcb, useMountManager, &snap);
 
   if (useMountManager) {
     WriteRelease8((CHAR volatile *)&Dcb->UseMountManager,
                   (CHAR)FALSE);  // To avoid recursive call
-    if (hasMountPoint && !isDriveLetter && hasPersistentLink) {
-      DeleteDirectoryReparseMountPoint(RequestContext, Dcb, mountPoint,
-                                       copyStatus, &logger);
+    if (snap.HasMountPoint && !snap.IsDriveLetter && snap.HasPersistentLink &&
+        snap.ReparsePointCreated) {
+      DeleteDirectoryReparseMountPoint(RequestContext, Dcb, snap.MountPoint,
+                                       snap.PersistentSymbolicLink,
+                                       snap.CopyStatus, &logger);
     } else {
       DokanLogInfo(&logger,
                    L"Issuing a clean mount manager delete for device \"%wZ\"",
                    Dcb->DiskDeviceName);
       // This is the correct way to do it. It makes the mount manager forget
       // the volume rather than leaving a do-not-assign record (including when
-      // MountPoint is empty or DcbDismounting raced IOCTL_MOUNTDEV_LINK_CREATED
-      // before PersistentSymbolicLinkName was recorded).
+      // MountPoint is empty, FSCTL_SET_REPARSE_POINT failed, or DcbDismounting
+      // raced IOCTL_MOUNTDEV_LINK_CREATED before PersistentSymbolicLinkName
+      // was recorded).
       DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
     }
     // Pair IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION with removal on build
@@ -1567,17 +1592,19 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                       (ULONG)removalStatus);
       }
     }
-    DokanFreeUnicodeString(mountPoint);
+    DokanFreeUnicodeString(snap.PersistentSymbolicLink);
+    DokanFreeUnicodeString(snap.MountPoint);
     return;
   }
-  if (!hasMountPoint) {
+  if (!snap.HasMountPoint) {
     return;
   }
-  if (!NT_SUCCESS(copyStatus) || mountPoint == NULL) {
-    DokanLogError(&logger, copyStatus,
+  if (!NT_SUCCESS(snap.CopyStatus) || snap.MountPoint == NULL) {
+    DokanLogError(&logger, snap.CopyStatus,
                   L"Failed to snapshot mount point for deletion.");
     return;
   }
+  PUNICODE_STRING mountPoint = snap.MountPoint;
   DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint};
   if (Dcb->MountGlobally) {
     // Run DokanDeleteMountPointSysProc synchronously in a system thread.

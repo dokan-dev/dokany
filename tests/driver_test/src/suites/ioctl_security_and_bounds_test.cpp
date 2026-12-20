@@ -39,6 +39,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
+#include <aclapi.h>
 #include <sddl.h>
 #include <winioctl.h>
 
@@ -6741,6 +6742,553 @@ TEST(IoctlSecurityAndBoundsSuite,
   opened_handles.clear();
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
+}
+
+constexpr DWORD kMountMgrControlType = 0x0000006Du;
+constexpr DWORD kIoctlMountMgrQueryAutoMount =
+    CTL_CODE(kMountMgrControlType, 15, METHOD_BUFFERED, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlMountMgrSetAutoMount =
+    CTL_CODE(kMountMgrControlType, 16, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+
+struct MountPointReparseBufferLayout {
+  ULONG ReparseTag;
+  USHORT ReparseDataLength;
+  USHORT Reserved;
+  USHORT SubstituteNameOffset;
+  USHORT SubstituteNameLength;
+  USHORT PrintNameOffset;
+  USHORT PrintNameLength;
+  WCHAR PathBuffer[1];
+};
+
+bool ApplySddlDaclToPath(const std::wstring &path, const wchar_t *sddl,
+                         std::string *error_out) {
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl, SDDL_REVISION_1, &sd, nullptr) == FALSE) {
+    *error_out =
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " +
+        fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  BOOL dacl_present = FALSE;
+  PACL dacl = nullptr;
+  BOOL dacl_defaulted = FALSE;
+  const BOOL got_dacl =
+      ::GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted);
+  if (got_dacl == FALSE || dacl_present == FALSE) {
+    const DWORD err = ::GetLastError();
+    ::LocalFree(sd);
+    *error_out = "GetSecurityDescriptorDacl failed: " +
+                 fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  const DWORD set_err = ::SetNamedSecurityInfoW(
+      const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+      nullptr, dacl, nullptr);
+  ::LocalFree(sd);
+  if (set_err != ERROR_SUCCESS) {
+    *error_out = "SetNamedSecurityInfoW failed: " +
+                 fstest::core::FormatWin32Error(set_err);
+    return false;
+  }
+  return true;
+}
+
+bool SetNtfsDirectoryJunction(const std::wstring &junction_dir,
+                              const std::wstring &target_nt_path,
+                              std::string *error_out) {
+  fstest::core::UniqueHandle dir_handle(::CreateFileW(
+      junction_dir.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr));
+  if (!dir_handle.valid()) {
+    *error_out = "CreateFileW(junction_dir) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const size_t target_bytes = target_nt_path.size() * sizeof(WCHAR);
+  const size_t path_buf_off =
+      offsetof(MountPointReparseBufferLayout, PathBuffer);
+  const size_t total_bytes = path_buf_off + target_bytes + 2 * sizeof(WCHAR);
+  std::vector<BYTE> buf(total_bytes, 0);
+  auto *rp = reinterpret_cast<MountPointReparseBufferLayout *>(buf.data());
+  rp->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+  rp->ReparseDataLength = static_cast<USHORT>(total_bytes - 8u);
+  rp->SubstituteNameOffset = 0;
+  rp->SubstituteNameLength = static_cast<USHORT>(target_bytes);
+  rp->PrintNameOffset = static_cast<USHORT>(target_bytes + sizeof(WCHAR));
+  rp->PrintNameLength = 0;
+  std::memcpy(buf.data() + path_buf_off, target_nt_path.data(), target_bytes);
+
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(dir_handle.get(), FSCTL_SET_REPARSE_POINT, buf.data(),
+                        static_cast<DWORD>(buf.size()), nullptr, 0,
+                        &bytes_returned, nullptr) == FALSE) {
+    *error_out = "FSCTL_SET_REPARSE_POINT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+bool ReadNtfsJunctionSubstituteName(const std::wstring &junction_dir,
+                                    std::wstring *target_out,
+                                    std::string *error_out) {
+  fstest::core::UniqueHandle dir_handle(::CreateFileW(
+      junction_dir.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr));
+  if (!dir_handle.valid()) {
+    *error_out = "CreateFileW(read junction) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<BYTE> buf(MAXIMUM_REPARSE_DATA_BUFFER_SIZE, 0);
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(dir_handle.get(), FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                        buf.data(), static_cast<DWORD>(buf.size()),
+                        &bytes_returned, nullptr) == FALSE) {
+    *error_out = "FSCTL_GET_REPARSE_POINT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const size_t path_buf_off =
+      offsetof(MountPointReparseBufferLayout, PathBuffer);
+  if (bytes_returned < path_buf_off) {
+    *error_out = "FSCTL_GET_REPARSE_POINT returned truncated header";
+    return false;
+  }
+  const auto *rp =
+      reinterpret_cast<const MountPointReparseBufferLayout *>(buf.data());
+  if (rp->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+    *error_out = "Unexpected reparse tag";
+    return false;
+  }
+  const size_t start = path_buf_off + rp->SubstituteNameOffset;
+  if (start + rp->SubstituteNameLength > bytes_returned ||
+      (rp->SubstituteNameLength % sizeof(WCHAR)) != 0) {
+    *error_out = "SubstituteName bounds invalid";
+    return false;
+  }
+  target_out->assign(reinterpret_cast<const WCHAR *>(buf.data() + start),
+                     rp->SubstituteNameLength / sizeof(WCHAR));
+  return true;
+}
+
+void DeleteNtfsDirectoryJunctionBestEffort(const std::wstring &junction_dir) {
+  fstest::core::UniqueHandle dir_handle(::CreateFileW(
+      junction_dir.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr));
+  if (!dir_handle.valid()) {
+    return;
+  }
+  REPARSE_GUID_DATA_BUFFER del_req{};
+  del_req.ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+  DWORD bytes_returned = 0;
+  ::DeviceIoControl(dir_handle.get(), FSCTL_DELETE_REPARSE_POINT, &del_req,
+                    REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, nullptr, 0,
+                    &bytes_returned, nullptr);
+}
+
+bool QueryMountMgrAutoMount(HANDLE mgr_handle, bool *enabled_out,
+                            std::string *error_out) {
+  // MOUNTMGR_QUERY_AUTO_MOUNT wraps MOUNTMGR_AUTO_MOUNT_STATE (4-byte enum).
+  DWORD state = 0;
+  static_assert(sizeof(state) == 4u, "MOUNTMGR_AUTO_MOUNT_STATE is 4 bytes");
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(mgr_handle, kIoctlMountMgrQueryAutoMount, nullptr, 0,
+                        &state, sizeof(state), &bytes_returned,
+                        nullptr) == FALSE) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (bytes_returned != sizeof(state)) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT returned " +
+                 std::to_string(bytes_returned) + " bytes, expected 4";
+    return false;
+  }
+  *enabled_out = (state != 0u);
+  return true;
+}
+
+bool SetMountMgrAutoMount(HANDLE mgr_handle, bool enabled,
+                          std::string *error_out) {
+  // MOUNTMGR_SET_AUTO_MOUNT wraps MOUNTMGR_AUTO_MOUNT_STATE (4-byte enum).
+  DWORD state = enabled ? 1u : 0u;
+  static_assert(sizeof(state) == 4u, "MOUNTMGR_AUTO_MOUNT_STATE is 4 bytes");
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(mgr_handle, kIoctlMountMgrSetAutoMount, &state,
+                        sizeof(state), nullptr, 0, &bytes_returned,
+                        nullptr) == FALSE) {
+    *error_out = "IOCTL_MOUNTMGR_SET_AUTO_MOUNT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+struct ScopedDriverInfoRelease {
+  EVENT_DRIVER_INFO info{};
+  std::wstring mount_point;
+  DWORD timeout_ms = 0;
+  bool active = false;
+
+  void ReleaseNow() {
+    if (!active) {
+      return;
+    }
+    active = false;
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+    if (!mount_point.empty()) {
+      WaitUntilMountAbsent(mount_point, timeout_ms);
+    }
+  }
+
+  ~ScopedDriverInfoRelease() { ReleaseNow(); }
+};
+
+TEST(IoctlSecurityAndBoundsSuite, DirectoryReparseMountEnforcesCallerDacl) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot readonly_slot;
+  MountSlot writable_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&readonly_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&writable_slot, &error)) << error;
+  SlotAbandonGuard readonly_guard(&readonly_slot);
+  SlotAbandonGuard writable_guard(&writable_slot);
+
+  // Omit SY Full Access so a filtered token under LocalSystem is also denied.
+  ASSERT_TRUE(ApplySddlDaclToPath(readonly_slot.mount_point(),
+                                  L"D:P(A;;FA;;;BA)(A;;FR;;;WD)", &error))
+      << error;
+  ASSERT_TRUE(ApplySddlDaclToPath(writable_slot.mount_point(),
+                                  L"D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;WD)",
+                                  &error))
+      << error;
+
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered, &error)) << error;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  const std::wstring readonly_mp = readonly_slot.mount_point();
+  RunImpersonatedCheck(
+      "filtered_admin_readonly_dir_reparse", filtered.get(),
+      /*is_primary=*/true, timeout_ms,
+      [preopen, readonly_mp, timeout_ms](std::string *detail_out) {
+        RawEventStartParams params;
+        params.mount_point = readonly_mp;
+        params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome out = SendPackedEventStart(
+            preopen->get(), PackEventStart(params), &info, timeout_ms);
+        if (out.ok() && info.Status == DOKAN_MOUNTED) {
+          ReleaseDeviceByDriverInfo(info, timeout_ms);
+          WaitUntilMountAbsent(readonly_mp, timeout_ms);
+        }
+        if (out.timed_out || !out.ok() || info.Status != DOKAN_START_FAILED ||
+            (info.Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED) == 0 ||
+            (info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) == 0) {
+          *detail_out =
+              "Expected DOKAN_START_FAILED with "
+              "SET_REPARSE_POINT_FAILED, got timed_out=" +
+              std::to_string(out.timed_out ? 1 : 0) +
+              " nt=" + fstest::core::FormatNtStatus(out.status) +
+              " status=" + std::to_string(info.Status) +
+              " flags=" + std::to_string(info.Flags);
+          return false;
+        }
+        return true;
+      });
+  const DWORD ro_attrs = ::GetFileAttributesW(readonly_mp.c_str());
+  ASSERT_NE(ro_attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(ro_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+
+  const std::wstring writable_mp = writable_slot.mount_point();
+  RunImpersonatedCheck(
+      "filtered_admin_writable_dir_reparse", filtered.get(),
+      /*is_primary=*/true, timeout_ms,
+      [preopen, writable_mp, timeout_ms](std::string *detail_out) {
+        RawEventStartParams params;
+        params.mount_point = writable_mp;
+        params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome out = SendPackedEventStart(
+            preopen->get(), PackEventStart(params), &info, timeout_ms);
+        if (out.timed_out || !out.ok() || info.Status != DOKAN_MOUNTED) {
+          *detail_out = "Expected DOKAN_MOUNTED on writable dir, got nt=" +
+                        fstest::core::FormatNtStatus(out.status) +
+                        " status=" + std::to_string(info.Status) +
+                        " flags=" + std::to_string(info.Flags);
+          return false;
+        }
+        const DWORD mounted_attrs = ::GetFileAttributesW(writable_mp.c_str());
+        ReleaseDeviceByDriverInfo(info, timeout_ms);
+        const bool absent = WaitUntilMountAbsent(writable_mp, timeout_ms);
+        if (mounted_attrs == INVALID_FILE_ATTRIBUTES ||
+            (mounted_attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+          *detail_out = "Writable directory mount missing reparse attribute";
+          return false;
+        }
+        if (!absent) {
+          *detail_out = "Failed to release writable directory mount cleanly";
+          return false;
+        }
+        return true;
+      });
+  const DWORD post_attrs = ::GetFileAttributesW(writable_mp.c_str());
+  ASSERT_NE(post_attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(post_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+
+  readonly_guard.Disarm();
+  writable_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     DirectoryReparseMountRollbackPreservesPreExistingJunction) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot junction_slot;
+  MountSlot target_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&junction_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&target_slot, &error)) << error;
+  SlotAbandonGuard junction_guard(&junction_slot);
+  SlotAbandonGuard target_guard(&target_slot);
+
+  const std::wstring target_nt = L"\\??\\" + target_slot.mount_point();
+  ASSERT_TRUE(
+      SetNtfsDirectoryJunction(junction_slot.mount_point(), target_nt, &error))
+      << error;
+  struct JunctionCleanupGuard {
+    std::wstring path;
+    ~JunctionCleanupGuard() { DeleteNtfsDirectoryJunctionBestEffort(path); }
+  } cleanup_guard{junction_slot.mount_point()};
+
+  std::wstring initial_target;
+  ASSERT_TRUE(ReadNtfsJunctionSubstituteName(junction_slot.mount_point(),
+                                             &initial_target, &error))
+      << error;
+  ASSERT_EQ(initial_target, target_nt);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  RawEventStartParams params;
+  params.mount_point = junction_slot.mount_point();
+  params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(
+      global.value->get(), PackEventStart(params), &info, timeout_ms);
+  if (out.ok() && info.Status == DOKAN_MOUNTED) {
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+    ASSERT_TRUE(WaitUntilMountAbsent(junction_slot.mount_point(), timeout_ms));
+  }
+  ASSERT_FALSE(out.timed_out);
+  ASSERT_EQ(out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out.status);
+  ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_START_FAILED));
+  EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED, 0u);
+  EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+
+  // Pre-existing junction must remain intact with its original target.
+  const DWORD attrs = ::GetFileAttributesW(junction_slot.mount_point().c_str());
+  ASSERT_NE(attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_NE(attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  std::wstring after_target;
+  ASSERT_TRUE(ReadNtfsJunctionSubstituteName(junction_slot.mount_point(),
+                                             &after_target, &error))
+      << error;
+  EXPECT_EQ(after_target, target_nt);
+
+  junction_guard.Disarm();
+  target_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     DirectoryReparseTeardownSkipsRetargetedJunction) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot mount_slot;
+  MountSlot alt_target_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&mount_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&alt_target_slot, &error)) << error;
+  SlotAbandonGuard mount_guard(&mount_slot);
+  SlotAbandonGuard alt_guard(&alt_target_slot);
+
+  struct JunctionCleanupGuard {
+    std::wstring path;
+    ~JunctionCleanupGuard() { DeleteNtfsDirectoryJunctionBestEffort(path); }
+  } cleanup_guard{mount_slot.mount_point()};
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  RawEventStartParams params;
+  params.mount_point = mount_slot.mount_point();
+  params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  ScopedDriverInfoRelease mount_release{
+      {}, mount_slot.mount_point(), timeout_ms, false};
+  const FsctlOutcome out =
+      SendPackedEventStart(global.value->get(), PackEventStart(params),
+                           &mount_release.info, timeout_ms);
+  ASSERT_FALSE(out.timed_out);
+  ASSERT_EQ(out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out.status);
+  if (mount_release.info.Status == DOKAN_MOUNTED) {
+    mount_release.active = true;
+  }
+  ASSERT_EQ(mount_release.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+  // Retarget the mounted directory junction in-place to a different directory;
+  // teardown must verify target ownership and skip deleting the swapped target.
+  const std::wstring alt_nt = L"\\??\\" + alt_target_slot.mount_point();
+  ASSERT_TRUE(
+      SetNtfsDirectoryJunction(mount_slot.mount_point(), alt_nt, &error))
+      << error;
+
+  mount_release.ReleaseNow();
+  ASSERT_TRUE(WaitUntilMountAbsent(mount_slot.mount_point(), timeout_ms));
+
+  const DWORD attrs = ::GetFileAttributesW(mount_slot.mount_point().c_str());
+  ASSERT_NE(attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_NE(attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  std::wstring after_target;
+  ASSERT_TRUE(ReadNtfsJunctionSubstituteName(mount_slot.mount_point(),
+                                             &after_target, &error))
+      << error;
+  EXPECT_EQ(after_target, alt_nt);
+
+  // Also verify teardown succeeds cleanly if the reparse point was already
+  // deleted before unmount (STATUS_NOT_A_REPARSE_POINT path).
+  DeleteNtfsDirectoryJunctionBestEffort(mount_slot.mount_point());
+  ScopedDriverInfoRelease second_release{
+      {}, mount_slot.mount_point(), timeout_ms, false};
+  const FsctlOutcome out2 =
+      SendPackedEventStart(global.value->get(), PackEventStart(params),
+                           &second_release.info, timeout_ms);
+  ASSERT_FALSE(out2.timed_out);
+  ASSERT_EQ(out2.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out2.status);
+  if (second_release.info.Status == DOKAN_MOUNTED) {
+    second_release.active = true;
+  }
+  ASSERT_EQ(second_release.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  DeleteNtfsDirectoryJunctionBestEffort(mount_slot.mount_point());
+  const DWORD pre_release_attrs =
+      ::GetFileAttributesW(mount_slot.mount_point().c_str());
+  ASSERT_NE(pre_release_attrs, INVALID_FILE_ATTRIBUTES);
+  ASSERT_EQ(pre_release_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  second_release.ReleaseNow();
+  ASSERT_TRUE(WaitUntilMountAbsent(mount_slot.mount_point(), timeout_ms));
+
+  mount_guard.Disarm();
+  alt_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     DirectoryReparseMountPreservesAutoMountAndPathlessMountSucceeds) {
+  // Temporarily toggles machine-wide Mount Manager AutoMount (disposable VM
+  // recommended) to guard the happy-path save/restore across directory mounts.
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  fstest::core::UniqueHandle mgr_handle(
+      ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(mgr_handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  bool initial_auto_mount = true;
+  std::string error;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &initial_auto_mount, &error))
+      << error;
+  struct AutoMountRestoreGuard {
+    HANDLE handle;
+    bool initial_state;
+    bool restored = false;
+    ~AutoMountRestoreGuard() {
+      if (!restored) {
+        std::string restore_err;
+        if (!SetMountMgrAutoMount(handle, initial_state, &restore_err)) {
+          ADD_FAILURE() << "AutoMount restore in guard failed: " << restore_err;
+        }
+      }
+    }
+  } restore_guard{mgr_handle.get(), initial_auto_mount};
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  for (const bool desired_state : {false, true}) {
+    ASSERT_TRUE(SetMountMgrAutoMount(mgr_handle.get(), desired_state, &error))
+        << error;
+    MountSlot dir_slot;
+    ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+    SlotAbandonGuard dir_guard(&dir_slot);
+
+    RawEventStartParams params;
+    params.mount_point = dir_slot.mount_point();
+    params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+    ScopedDriverInfoRelease mount_release{
+        {}, dir_slot.mount_point(), timeout_ms, false};
+    const FsctlOutcome out =
+        SendPackedEventStart(global.value->get(), PackEventStart(params),
+                             &mount_release.info, timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    if (mount_release.info.Status == DOKAN_MOUNTED) {
+      mount_release.active = true;
+    }
+    ExpectEventDriverInfoHeader(mount_release.info,
+                                static_cast<ULONG>(DOKAN_MOUNTED));
+
+    bool observed_state = !desired_state;
+    EXPECT_TRUE(
+        QueryMountMgrAutoMount(mgr_handle.get(), &observed_state, &error))
+        << error;
+    EXPECT_EQ(observed_state, desired_state);
+
+    mount_release.ReleaseNow();
+    ASSERT_TRUE(WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms));
+    dir_guard.Disarm();
+  }
+
+  // Restore AutoMount immediately after the directory subtest, then verify
+  // again after the pathless control (which also traverses Mount Manager)
+  // before disarming the fallback restore guard.
+  ASSERT_TRUE(
+      SetMountMgrAutoMount(mgr_handle.get(), initial_auto_mount, &error))
+      << error;
+  bool verified_restored = !initial_auto_mount;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &verified_restored, &error))
+      << error;
+  ASSERT_EQ(verified_restored, initial_auto_mount);
+
+  // Positive control: pathless mount with DOKAN_EVENT_MOUNT_MANAGER still
+  // succeeds without triggering directory reparse setup.
+  RawDriverSession pathless_session;
+  ASSERT_TRUE(pathless_session.Start(L"", DOKAN_EVENT_MOUNT_MANAGER,
+                                     /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  EXPECT_TRUE(pathless_session.Release(timeout_ms));
+
+  bool verified_final = !initial_auto_mount;
+  ASSERT_TRUE(QueryMountMgrAutoMount(mgr_handle.get(), &verified_final, &error))
+      << error;
+  ASSERT_EQ(verified_final, initial_auto_mount);
+  restore_guard.restored = true;
 }
 
 }  // namespace

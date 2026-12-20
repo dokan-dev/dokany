@@ -39,11 +39,20 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 #endif
 
+#ifndef UINT16_MAX
+#define UINT16_MAX 0xffffu
+#endif
 #ifndef INT32_MAX
 #define INT32_MAX 0x7fffffff
 #endif
 #ifndef UINT32_MAX
 #define UINT32_MAX 0xffffffffu
+#endif
+#ifndef INT64_MAX
+#define INT64_MAX 0x7fffffffffffffffll
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX 0xffffffffffffffffull
 #endif
 #ifndef SIZE_MAX
 #ifdef _WIN64
