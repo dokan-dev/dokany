@@ -43,7 +43,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
-| [GAP-08](#gap-08-dokangetaccesstoken-grants-generic_all-token-mutation-rights) | DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights | [#1350](https://github.com/dokan-dev/dokany/issues/1350) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
 | [GAP-10](#gap-10-volume-root-file_delete_on_close-poisons-root-fcb-state) | Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State | [#1459](https://github.com/dokan-dev/dokany/issues/1459) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
@@ -166,26 +165,6 @@ clean teardown.
 
 - `CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
 - `CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-08: DokanGetAccessToken Grants GENERIC_ALL Token Mutation Rights
-
-**Tracking Issue:** [#1350](https://github.com/dokan-dev/dokany/issues/1350)
-
-In `sys/access.c` (`DokanGetAccessToken`), `ObOpenObjectByPointer` opens the
-requestor's `ACCESS_TOKEN` in `KernelMode` with `GENERIC_ALL`, granting
-user-mode handles token mutation rights (`WRITE_DAC`, `WRITE_OWNER`, `DELETE`,
-`TOKEN_ADJUST_*`, and `TOKEN_ASSIGN_PRIMARY`). Executes live and fails with
-exit `3` (`XPASS`) once the handle is narrowed to read/impersonation rights.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.RequestorTokenDoesNotGrantMutationRights` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

@@ -2359,10 +2359,11 @@ struct TokenProbeResult {
 void CaptureRequestorTokenOnCreate(
     const std::shared_ptr<ControllableFs> &fs, const std::wstring &expected_key,
     const std::function<void()> &trigger_open,
-    const std::shared_ptr<TokenProbeResult> &probe) {
+    const std::shared_ptr<TokenProbeResult> &probe,
+    const std::function<void(HANDLE)> &extra_probe = {}) {
   const DWORD self_pid = ::GetCurrentProcessId();
   ScopedClearHooks clear_hooks{fs};
-  fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key](
+  fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key, extra_probe](
                                  const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
         ctx.normalized_path != expected_key ||
@@ -2400,6 +2401,9 @@ void CaptureRequestorTokenOnCreate(
                              std::memory_order_release);
     } else {
       probe->impersonate_err.store(::GetLastError(), std::memory_order_release);
+    }
+    if (extra_probe) {
+      extra_probe(token.get());
     }
     return false;
   });
@@ -2529,10 +2533,10 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenOpenAndImpersonateSucceeds) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known dokan3.sys privilege-escalation gap tracked as GAP-08 (#1350) in
-// baselines/dokan_driver.json: DokanGetAccessToken calls ObOpenObjectByPointer
-// with GENERIC_ALL from KernelMode, granting excessive rights on the
-// requestor's token handle.
+// Verifies that DokanGetAccessToken narrows the returned requestor token handle
+// to read/impersonation/duplication rights and rejects token mutation calls
+// (AdjustTokenPrivileges, SetKernelObjectSecurity) with ERROR_ACCESS_DENIED
+// (#1350).
 TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"TokenRightsVol");
@@ -2543,6 +2547,16 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
+  struct MutationProbeResult {
+    std::atomic<bool> duplicate_ok{false};
+    std::atomic<DWORD> duplicate_err{ERROR_SUCCESS};
+    std::atomic<bool> adjust_privs_ok{false};
+    std::atomic<DWORD> adjust_privs_err{ERROR_SUCCESS};
+    std::atomic<bool> get_security_ok{false};
+    std::atomic<bool> set_security_ok{false};
+    std::atomic<DWORD> set_security_err{ERROR_SUCCESS};
+  };
+  auto mut_probe = std::make_shared<MutationProbeResult>();
   auto probe = std::make_shared<TokenProbeResult>();
   const std::wstring target = mount.Path(L"token_probe.bin");
   CaptureRequestorTokenOnCreate(
@@ -2551,7 +2565,54 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
         std::string open_err;
         ASSERT_TRUE(OpenProbeReadOnly(target, &open_err)) << open_err;
       },
-      probe);
+      probe,
+      [mut_probe](HANDLE token) {
+        HANDLE dup_raw = nullptr;
+        ::SetLastError(ERROR_SUCCESS);
+        if (::DuplicateTokenEx(
+                token, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
+                nullptr, SecurityImpersonation, TokenImpersonation,
+                &dup_raw) != FALSE) {
+          fstest::core::UniqueHandle dup(dup_raw);
+          mut_probe->duplicate_ok.store(true, std::memory_order_release);
+        } else {
+          mut_probe->duplicate_err.store(::GetLastError(),
+                                         std::memory_order_release);
+        }
+
+        TOKEN_PRIVILEGES empty_privs{};
+        empty_privs.PrivilegeCount = 0;
+        ::SetLastError(ERROR_SUCCESS);
+        if (::AdjustTokenPrivileges(token, FALSE, &empty_privs, 0, nullptr,
+                                    nullptr) != FALSE) {
+          mut_probe->adjust_privs_ok.store(true, std::memory_order_release);
+        } else {
+          mut_probe->adjust_privs_err.store(::GetLastError(),
+                                            std::memory_order_release);
+        }
+
+        DWORD sd_needed = 0;
+        ::GetKernelObjectSecurity(token, DACL_SECURITY_INFORMATION, nullptr, 0,
+                                  &sd_needed);
+        if (sd_needed == 0) {
+          return;
+        }
+        std::vector<uint8_t> sd_buf(sd_needed);
+        if (::GetKernelObjectSecurity(token, DACL_SECURITY_INFORMATION,
+                                      sd_buf.data(), sd_needed,
+                                      &sd_needed) == FALSE) {
+          return;
+        }
+        mut_probe->get_security_ok.store(true, std::memory_order_release);
+        ::SetLastError(ERROR_SUCCESS);
+        if (::SetKernelObjectSecurity(token, DACL_SECURITY_INFORMATION,
+                                      sd_buf.data()) != FALSE) {
+          mut_probe->set_security_ok.store(true, std::memory_order_release);
+        } else {
+          mut_probe->set_security_err.store(::GetLastError(),
+                                            std::memory_order_release);
+        }
+      });
   ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
 
   // Allowlist only read/impersonation rights (TOKEN_DUPLICATE is permitted
@@ -2567,6 +2628,17 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
   EXPECT_EQ(leaked, 0u) << "Requestor token granted excessive rights "
                         << "(granted=0x" << std::hex << granted
                         << ", disallowed_bits=0x" << leaked << std::dec << ")";
+  EXPECT_TRUE(mut_probe->duplicate_ok.load(std::memory_order_acquire))
+      << "DuplicateTokenEx failed: "
+      << fstest::core::FormatWin32Error(
+             mut_probe->duplicate_err.load(std::memory_order_acquire));
+  EXPECT_FALSE(mut_probe->adjust_privs_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(mut_probe->adjust_privs_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_ACCESS_DENIED));
+  EXPECT_TRUE(mut_probe->get_security_ok.load(std::memory_order_acquire));
+  EXPECT_FALSE(mut_probe->set_security_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(mut_probe->set_security_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_ACCESS_DENIED));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }

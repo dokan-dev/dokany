@@ -60,6 +60,12 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Security - Restrict `FSCTL_GET_ACCESS_TOKEN` (`DokanGetAccessToken`
+  in `sys/access.c`) to open the requestor's access token with
+  `TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
+  READ_CONTROL` instead of `GENERIC_ALL`, removing token mutation rights
+  (`TOKEN_ADJUST_*`, `TOKEN_ASSIGN_PRIMARY`, `WRITE_DAC`, `WRITE_OWNER`, and
+  `DELETE`) from handles returned by `DokanOpenRequestorToken` (#1350, #1401).
 - Kernel / Security - Harden legacy global mount symbolic-link ownership,
   mount-point normalization, and mount-list caller authorization: require a
   privileged caller (`DokanIsCallerPrivileged`) for global non-MountManager
