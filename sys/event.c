@@ -1139,6 +1139,12 @@ static VOID SetupDirectoryReparseMountPoint(
   KeLeaveCriticalRegion();
 
   if (!hasPersistentLink) {
+    DokanLogError(Logger, STATUS_UNSUCCESSFUL,
+                  L"Mount Manager did not assign a persistent volume link for "
+                  L"directory mount point.");
+    DriverInfo->Status = DOKAN_START_FAILED;
+    DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
+                         DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
     return;
   }
   if (!NT_SUCCESS(snapshotStatus)) {
@@ -1156,12 +1162,13 @@ static VOID SetupDirectoryReparseMountPoint(
   // Set our existing directory path as reparse point outside the mount trigger
   // and DokanMountVolume because MountManager also invokes IoVerifyVolume on
   // the device, which would deadlock on the MountManager DB.
-  NTSTATUS status = SendDirectoryFsctl(
+  NTSTATUS status = SetDirectoryReparsePoint(
       RequestContext->DeviceObject->DriverObject, RequestContext,
-      mountPointCopy, FSCTL_SET_REPARSE_POINT, setReparseInput,
-      setReparseInputLength);
+      mountPointCopy, setReparseInput, setReparseInputLength);
   DokanFree(setReparseInput);
   if (NT_SUCCESS(status)) {
+    WriteRelease8((CHAR volatile *)&Dcb->DirectoryReparsePointCreated,
+                  (CHAR)TRUE);
     NotifyDirectoryMountPointCreated(Dcb, mountPointCopy);
   } else {
     DokanLogError(Logger, status,
@@ -1584,6 +1591,9 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   UNICODE_STRING normalizedMountUnicode;
   RtlInitUnicodeString(&normalizedMountUnicode, parsed.NormalizedMountPoint);
   isMountPointDriveLetter = IsMountPointDriveLetter(&normalizedMountUnicode);
+  BOOLEAN isDirectoryMountPoint =
+      (BOOLEAN)(parsed.NormalizedMountPoint[0] != L'\0' &&
+                !isMountPointDriveLetter);
 
   DOKAN_AUTH_CONTEXT authContext;
   status = DokanCaptureStartAuthContext(RequestContext, &authContext);
@@ -1977,7 +1987,10 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (NT_SUCCESS(removeLockStatus)) {
     DokanTriggerVolumeMount(dcb, DokanIsNetworkFileSystem(deviceType));
     unmountPending = IsUnmountPending(diskDeviceObject);
-    if (useMountManager && !unmountPending &&
+    BOOLEAN effectiveUseMountManager =
+        (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&dcb->UseMountManager) !=
+                  FALSE);
+    if (effectiveUseMountManager && !unmountPending &&
         ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL) {
       // Run forced drive-letter creation and directory reparse setup before
       // acquiring mountEntry->Resource so re-entrant
@@ -1985,7 +1998,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       // mountEntry->Resource exclusively.
       if (isMountPointDriveLetter) {
         EnsureDriveLetterMountPoint(dcb, driverInfo, &logger);
-      } else {
+      } else if (isDirectoryMountPoint) {
         SetupDirectoryReparseMountPoint(RequestContext, dcb, driverInfo,
                                         &logger);
       }

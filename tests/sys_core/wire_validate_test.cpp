@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -189,6 +190,182 @@ TEST(WireValidateTest, CalcEventInfoLengthBoundariesAndWraparound) {
         DokanCoreCalcEventInfoLength(kMinStruct, kBufOff, wrapping, &length));
     EXPECT_EQ(length, 0u);
   }
+}
+
+void WriteLeU16(uint8_t *dst, uint16_t value) {
+  dst[0] = static_cast<uint8_t>(value & 0xffu);
+  dst[1] = static_cast<uint8_t>((value >> 8u) & 0xffu);
+}
+
+void WriteLeU32(uint8_t *dst, uint32_t value) {
+  dst[0] = static_cast<uint8_t>(value & 0xffu);
+  dst[1] = static_cast<uint8_t>((value >> 8u) & 0xffu);
+  dst[2] = static_cast<uint8_t>((value >> 16u) & 0xffu);
+  dst[3] = static_cast<uint8_t>((value >> 24u) & 0xffu);
+}
+
+TEST(WireValidateTest, CalcMountPointReparseSizeBoundariesAndOverflow) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kPathBufOff = 16u;
+  constexpr uint32_t kHeaderSize = 8u;
+  constexpr uint32_t kMaxReparse = 16384u;
+
+  uint32_t total = 1u;
+  uint16_t data_len = 2u;
+  uint16_t subst_bytes = 3u;
+  uint16_t print_off = 4u;
+
+  // Null output pointers fail closed and zero non-null outputs.
+  EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+      10u, kPathBufOff, kHeaderSize, kMaxReparse, nullptr, &data_len,
+      &subst_bytes, &print_off));
+  EXPECT_EQ(data_len, 0u);
+  EXPECT_EQ(subst_bytes, 0u);
+  EXPECT_EQ(print_off, 0u);
+
+  // Invalid layout parameters fail closed.
+  EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+      10u, 4u, kHeaderSize, kMaxReparse, &total, &data_len, &subst_bytes,
+      &print_off));
+  EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+      10u, kPathBufOff, kHeaderSize, kPathBufOff - 1u, &total, &data_len,
+      &subst_bytes, &print_off));
+
+  // Zero and odd target lengths fail closed.
+  for (uint32_t bad_target : {0u, 1u, 3u}) {
+    total = 9u;
+    EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+        bad_target, kPathBufOff, kHeaderSize, kMaxReparse, &total, &data_len,
+        &subst_bytes, &print_off));
+    EXPECT_EQ(total, 0u);
+  }
+
+  // Minimum valid 2-byte UTF-16 target.
+  ASSERT_TRUE(DokanCoreCalcMountPointReparseSize(2u, kPathBufOff, kHeaderSize,
+                                                 kMaxReparse, &total, &data_len,
+                                                 &subst_bytes, &print_off));
+  EXPECT_EQ(total, 24u);
+  EXPECT_EQ(data_len, 16u);
+  EXPECT_EQ(subst_bytes, 4u);
+  EXPECT_EQ(print_off, 6u);
+
+  // Exact maximum fit for 16384-byte NTFS reparse buffer: 16 + (16362 + 6).
+  ASSERT_TRUE(DokanCoreCalcMountPointReparseSize(
+      16362u, kPathBufOff, kHeaderSize, kMaxReparse, &total, &data_len,
+      &subst_bytes, &print_off));
+  EXPECT_EQ(total, kMaxReparse);
+  EXPECT_EQ(data_len, 16376u);
+  EXPECT_EQ(subst_bytes, 16364u);
+  EXPECT_EQ(print_off, 16366u);
+
+  // Exceeding MAXIMUM_REPARSE_DATA_BUFFER_SIZE by 2 bytes (16364) fails.
+  total = 9u;
+  EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+      16364u, kPathBufOff, kHeaderSize, kMaxReparse, &total, &data_len,
+      &subst_bytes, &print_off));
+  EXPECT_EQ(total, 0u);
+
+  // 16-bit PrintNameOffset / SubstituteNameLength / ReparseDataLength overflow
+  // guards even when max_reparse_bytes is raised above 64 KiB.
+  for (uint32_t overflow_target : {65522u, 65530u, 65532u, 65534u, 65535u,
+                                   kMaxU32 - 4u, kMaxU32 - 2u, kMaxU32}) {
+    total = 9u;
+    data_len = 8u;
+    subst_bytes = 7u;
+    print_off = 6u;
+    EXPECT_FALSE(DokanCoreCalcMountPointReparseSize(
+        overflow_target, kPathBufOff, kHeaderSize, 131072u, &total, &data_len,
+        &subst_bytes, &print_off));
+    EXPECT_EQ(total, 0u);
+    EXPECT_EQ(data_len, 0u);
+    EXPECT_EQ(subst_bytes, 0u);
+    EXPECT_EQ(print_off, 0u);
+  }
+}
+
+TEST(WireValidateTest, ParseMountPointReparseTargetValidation) {
+  constexpr uint32_t kPathBufOff = 16u;
+  constexpr uint32_t kHeaderSize = 8u;
+  constexpr uint32_t kMountTag = 0xA0000003u;
+
+  uint32_t subst_off = 99u;
+  uint32_t subst_bytes = 88u;
+
+  // Null arguments fail closed.
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(nullptr, 32u, kPathBufOff,
+                                                     kHeaderSize, kMountTag,
+                                                     &subst_off, &subst_bytes));
+  EXPECT_EQ(subst_off, 0u);
+  EXPECT_EQ(subst_bytes, 0u);
+
+  // Valid buffer with SubstituteName at offset 4 inside PathBuffer.
+  std::vector<uint8_t> buf(48u, 0u);
+  WriteLeU32(buf.data(), kMountTag);
+  WriteLeU16(buf.data() + 4u, 32u);   // ReparseDataLength: 8 + 32 = 40 <= 48.
+  WriteLeU16(buf.data() + 8u, 4u);    // SubstituteNameOffset
+  WriteLeU16(buf.data() + 10u, 12u);  // SubstituteNameLength
+  ASSERT_TRUE(DokanCoreParseMountPointReparseTarget(
+      buf.data(), static_cast<uint32_t>(buf.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+  EXPECT_EQ(subst_off, kPathBufOff + 4u);
+  EXPECT_EQ(subst_bytes, 12u);
+
+  // Wrong reparse tag fails.
+  std::vector<uint8_t> bad = buf;
+  WriteLeU32(bad.data(), 0xA000000Cu);  // IO_REPARSE_TAG_SYMLINK
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+  EXPECT_EQ(subst_off, 0u);
+  EXPECT_EQ(subst_bytes, 0u);
+
+  // Truncated buffer shorter than path_buffer_offset fails.
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      buf.data(), kPathBufOff - 1u, kPathBufOff, kHeaderSize, kMountTag,
+      &subst_off, &subst_bytes));
+
+  // ReparseDataLength exceeding buf_bytes fails.
+  bad = buf;
+  WriteLeU16(bad.data() + 4u, 41u);  // 8 + 41 = 49 > 48.
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+
+  // ReparseDataLength smaller than MountPointReparseBuffer fixed header fails.
+  bad = buf;
+  WriteLeU16(bad.data() + 4u, 6u);  // 8 + 6 = 14 < 16.
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+
+  // Zero SubstituteNameLength fails.
+  bad = buf;
+  WriteLeU16(bad.data() + 10u, 0u);
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+
+  // Odd SubstituteNameOffset or SubstituteNameLength fails.
+  bad = buf;
+  WriteLeU16(bad.data() + 8u, 3u);
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+
+  bad = buf;
+  WriteLeU16(bad.data() + 10u, 11u);
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
+
+  // Wrapping 16-bit SubstituteNameOffset + SubstituteNameLength (65534 + 4)
+  // fails cleanly.
+  bad = buf;
+  WriteLeU16(bad.data() + 8u, 65534u);
+  WriteLeU16(bad.data() + 10u, 4u);
+  EXPECT_FALSE(DokanCoreParseMountPointReparseTarget(
+      bad.data(), static_cast<uint32_t>(bad.size()), kPathBufOff, kHeaderSize,
+      kMountTag, &subst_off, &subst_bytes));
 }
 
 }  // namespace

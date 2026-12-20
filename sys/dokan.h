@@ -374,6 +374,10 @@ typedef struct _DokanDiskControlBlock {
   USHORT UseAltStream;
   BOOLEAN UseMountManager;
   BOOLEAN SymbolicLinkDeleted;
+  // Set via WriteRelease8 only when FSCTL_SET_REPARSE_POINT succeeds in
+  // SetupDirectoryReparseMountPoint; checked via ReadAcquire8 before teardown
+  // deletes any reparse point on MountPoint.
+  BOOLEAN DirectoryReparsePointCreated;
   USHORT MountGlobally;
   USHORT FileLockInUserMode;
 
@@ -1391,22 +1395,25 @@ VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb);
 
-// Create FSCTL_SET_REPARSE_POINT payload request aim to be sent with
-// SendDirectoryFsctl.
+// Create FSCTL_SET_REPARSE_POINT payload request to be sent with
+// SetDirectoryReparsePoint.
 PCHAR CreateSetReparsePointRequest(__in PREQUEST_CONTEXT RequestContext,
                                    __in PUNICODE_STRING SymbolicLinkName,
                                    __out PULONG Length);
 
-// Create FSCTL_DELETE_REPARSE_POINT payload request aim to be sent with
-// SendDirectoryFsctl.
-PCHAR CreateRemoveReparsePointRequest(__in_opt PREQUEST_CONTEXT RequestContext,
-                                      __out PULONG Length);
+// Open a directory synchronously with OBJ_FORCE_ACCESS_CHECK, reject
+// pre-existing reparse points, and issue FSCTL_SET_REPARSE_POINT.
+NTSTATUS SetDirectoryReparsePoint(__in PDRIVER_OBJECT DriverObject,
+                                  __in_opt PREQUEST_CONTEXT RequestContext,
+                                  __in PUNICODE_STRING Path, __in PCHAR Input,
+                                  __in ULONG Length);
 
-// Open a Directory path and send a FsControl with the input buffer.
-NTSTATUS SendDirectoryFsctl(__in PDRIVER_OBJECT DriverObject,
-                            __in_opt PREQUEST_CONTEXT RequestContext,
-                            __in PUNICODE_STRING Path, __in ULONG Code,
-                            __in PCHAR Input, __in ULONG Length);
+// Open a directory synchronously, verify on the same handle that its mount
+// point reparse target matches ExpectedTarget + L"\\", and only then delete
+// the reparse point.
+NTSTATUS DeleteVerifiedDirectoryReparsePoint(
+    __in PDRIVER_OBJECT DriverObject, __in_opt PREQUEST_CONTEXT RequestContext,
+    __in PUNICODE_STRING Path, __in PUNICODE_STRING ExpectedTarget);
 
 // Run function as System user and wait that it returns.
 NTSTATUS RunAsSystem(_In_ PKSTART_ROUTINE StartRoutine,

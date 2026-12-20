@@ -890,119 +890,356 @@ PCHAR CreateSetReparsePointRequest(PREQUEST_CONTEXT RequestContext,
                                    PUNICODE_STRING SymbolicLinkName,
                                    PULONG Length) {
   UNREFERENCED_PARAMETER(RequestContext);
-  USHORT mountPointReparsePathLength =
-      SymbolicLinkName->Length + sizeof(WCHAR) /* "\\" */;
-  *Length =
-      FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer) +
-      mountPointReparsePathLength + sizeof(WCHAR) + sizeof(WCHAR);
-  PREPARSE_DATA_BUFFER reparseData = DokanAllocZero(*Length);
+  *Length = 0;
+  if (SymbolicLinkName == NULL || SymbolicLinkName->Buffer == NULL) {
+    return NULL;
+  }
+
+  uint32_t totalBytes = 0;
+  uint16_t reparseDataLength = 0;
+  uint16_t substBytes = 0;
+  uint16_t printOffset = 0;
+  if (!DokanCoreCalcMountPointReparseSize(
+          SymbolicLinkName->Length,
+          FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer),
+          REPARSE_DATA_BUFFER_HEADER_SIZE, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+          &totalBytes, &reparseDataLength, &substBytes, &printOffset)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Invalid mount point reparse target length %u",
+                       SymbolicLinkName->Length);
+    return NULL;
+  }
+
+  PREPARSE_DATA_BUFFER reparseData = DokanAllocZero(totalBytes);
   if (!reparseData) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Failed to allocate reparseData buffer");
-    *Length = 0;
     return NULL;
   }
 
   reparseData->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
-  reparseData->ReparseDataLength =
-      (USHORT)(*Length) - REPARSE_DATA_BUFFER_HEADER_SIZE;
+  reparseData->ReparseDataLength = reparseDataLength;
   reparseData->MountPointReparseBuffer.SubstituteNameOffset = 0;
-  reparseData->MountPointReparseBuffer.SubstituteNameLength =
-      mountPointReparsePathLength;
-  reparseData->MountPointReparseBuffer.PrintNameOffset =
-      reparseData->MountPointReparseBuffer.SubstituteNameLength + sizeof(WCHAR);
+  reparseData->MountPointReparseBuffer.SubstituteNameLength = substBytes;
+  reparseData->MountPointReparseBuffer.PrintNameOffset = printOffset;
   reparseData->MountPointReparseBuffer.PrintNameLength = 0;
-  // SET_REPARSE expect a path ending with a backslash
-  // We add it manually to our PersistanteSymbolicLink: \??\Volume{GUID}
+  // FSCTL_SET_REPARSE_POINT expects a mount-point target ending with a
+  // backslash, appended to PersistentSymbolicLinkName (\??\Volume{GUID}).
   RtlCopyMemory(reparseData->MountPointReparseBuffer.PathBuffer,
                 SymbolicLinkName->Buffer, SymbolicLinkName->Length);
   reparseData->MountPointReparseBuffer
-      .PathBuffer[mountPointReparsePathLength / sizeof(WCHAR) - 1] = L'\\';
+      .PathBuffer[substBytes / sizeof(WCHAR) - 1] = L'\\';
 
+  *Length = totalBytes;
   return (PCHAR)reparseData;
 }
 
-PCHAR CreateRemoveReparsePointRequest(PREQUEST_CONTEXT RequestContext,
-                                      PULONG Length) {
-  UNREFERENCED_PARAMETER(RequestContext);
-  *Length = REPARSE_GUID_DATA_BUFFER_HEADER_SIZE;
-  PREPARSE_DATA_BUFFER reparseData =
-      DokanAllocZero(sizeof(REPARSE_DATA_BUFFER));
-  if (!reparseData) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to allocate reparseGuidData buffer");
-    *Length = 0;
-    return NULL;
+static BOOLEAN IsMatchingMountPointReparseTarget(
+    __in const UCHAR *SubstBuffer, __in uint32_t SubstBytes,
+    __in const UNICODE_STRING *ExpectedTarget) {
+  if (SubstBytes != (uint32_t)ExpectedTarget->Length + sizeof(WCHAR)) {
+    return FALSE;
   }
-  reparseData->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
-  return (PCHAR)reparseData;
+  const WCHAR *substChars = (const WCHAR *)SubstBuffer;
+  if (substChars[ExpectedTarget->Length / sizeof(WCHAR)] != L'\\') {
+    return FALSE;
+  }
+  UNICODE_STRING actualPrefix;
+  actualPrefix.Length = ExpectedTarget->Length;
+  actualPrefix.MaximumLength = ExpectedTarget->Length;
+  actualPrefix.Buffer = (PWCH)substChars;
+  return RtlEqualUnicodeString(&actualPrefix, ExpectedTarget,
+                               /*CaseInSensitive=*/TRUE);
 }
 
-NTSTATUS SendDirectoryFsctl(__in PDRIVER_OBJECT DriverObject,
-                            __in_opt PREQUEST_CONTEXT RequestContext,
-                            __in PUNICODE_STRING Path, __in ULONG Code,
-                            __in PCHAR Input, __in ULONG Length) {
-  HANDLE handle = 0;
-  PUNICODE_STRING directoryStr = NULL;
+typedef struct _DIRECTORY_REPARSE_HANDLE {
+  HANDLE Handle;
+  PUNICODE_STRING DirectoryStr;
+  PIRP TopLevelIrp;
+} DIRECTORY_REPARSE_HANDLE;
+
+static VOID CloseDirectoryReparseHandle(
+    __inout DIRECTORY_REPARSE_HANDLE *DirHandle) {
+  if (DirHandle->DirectoryStr != NULL) {
+    DokanFreeUnicodeString(DirHandle->DirectoryStr);
+    DirHandle->DirectoryStr = NULL;
+  }
+  if (DirHandle->Handle != 0) {
+    ZwClose(DirHandle->Handle);
+    DirHandle->Handle = 0;
+  }
+  if (DirHandle->TopLevelIrp != NULL) {
+    IoSetTopLevelIrp(DirHandle->TopLevelIrp);
+    DirHandle->TopLevelIrp = NULL;
+  }
+}
+
+static NTSTATUS OpenDirectoryReparseHandle(
+    __in_opt PREQUEST_CONTEXT RequestContext, __in PUNICODE_STRING Path,
+    __in ACCESS_MASK DesiredAccess, __in BOOLEAN ForceAccessCheck,
+    __in PDOKAN_LOGGER Logger, __out DIRECTORY_REPARSE_HANDLE *DirHandle) {
+  RtlZeroMemory(DirHandle, sizeof(*DirHandle));
+
+  // Convert Dcb MountPoint \DosDevices\C:\foo to \??\C:\foo
+  DirHandle->DirectoryStr = ChangePrefix(
+      Path, &g_DosDevicesPrefix, TRUE /*HasPrefix*/, &g_ObjectManagerPrefix);
+  if (DirHandle->DirectoryStr == NULL) {
+    DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                  L"Failed to change prefix for \"%wZ\"\n", Path);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (RequestContext != NULL && RequestContext->IsTopLevelIrp) {
+    DirHandle->TopLevelIrp = IoGetTopLevelIrp();
+    IoSetTopLevelIrp(NULL);
+  }
+
+  ULONG objAttributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE;
+  ULONG createOptions = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+                        FILE_SYNCHRONOUS_IO_NONALERT;
+  if (ForceAccessCheck) {
+    objAttributes |= OBJ_FORCE_ACCESS_CHECK;
+    if (RequestContext != NULL && DokanIsCallerPrivileged(RequestContext)) {
+      createOptions |= FILE_OPEN_FOR_BACKUP_INTENT;
+    }
+  } else {
+    createOptions |= FILE_OPEN_FOR_BACKUP_INTENT;
+  }
+
+  IO_STATUS_BLOCK ioStatusBlock;
+  OBJECT_ATTRIBUTES objectAttributes;
+  InitializeObjectAttributes(&objectAttributes, DirHandle->DirectoryStr,
+                             objAttributes, NULL, NULL);
+  DOKAN_LOG_FINE_IRP(RequestContext, "Open directory \"%wZ\"",
+                     DirHandle->DirectoryStr);
+  NTSTATUS status = ZwOpenFile(
+      &DirHandle->Handle, DesiredAccess, &objectAttributes, &ioStatusBlock,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, createOptions);
+  if (!NT_SUCCESS(status)) {
+    DokanLogError(Logger, status,
+                  L"OpenDirectoryReparseHandle - ZwOpenFile failed to open "
+                  L"\"%wZ\"\n",
+                  DirHandle->DirectoryStr);
+    CloseDirectoryReparseHandle(DirHandle);
+    return status;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS SetDirectoryReparsePoint(__in PDRIVER_OBJECT DriverObject,
+                                  __in_opt PREQUEST_CONTEXT RequestContext,
+                                  __in PUNICODE_STRING Path, __in PCHAR Input,
+                                  __in ULONG Length) {
+  DIRECTORY_REPARSE_HANDLE dirHandle;
+  RtlZeroMemory(&dirHandle, sizeof(dirHandle));
   NTSTATUS status = STATUS_SUCCESS;
-  PIRP topLevelIrp = NULL;
   DOKAN_INIT_LOGGER(logger, DriverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
 
   __try {
-    // Convert Dcb MountPoint \DosDevices\C:\foo to \??\C:\foo
-    directoryStr = ChangePrefix(Path, &g_DosDevicesPrefix, TRUE /*HasPrefix*/,
-                                &g_ObjectManagerPrefix);
-    if (!directoryStr) {
-      status = STATUS_INVALID_PARAMETER;
-      DokanLogError(&logger, status, L"Failed to change prefix for \"%wZ\"\n",
+    status = OpenDirectoryReparseHandle(
+        RequestContext, Path,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        /*ForceAccessCheck=*/TRUE, &logger, &dirHandle);
+    if (!NT_SUCCESS(status)) {
+      __leave;
+    }
+
+    // NTFS FSCTL_SET_REPARSE_POINT overwrites an existing mount point when the
+    // reparse tag matches. Reject directories that already hold a reparse point
+    // (best-effort on the same handle; stale Dokan junctions are rejected on
+    // purpose so callers remove them explicitly rather than clobbering
+    // targets).
+    IO_STATUS_BLOCK ioStatusBlock;
+    FILE_ATTRIBUTE_TAG_INFORMATION tagInfo;
+    RtlZeroMemory(&tagInfo, sizeof(tagInfo));
+    status =
+        ZwQueryInformationFile(dirHandle.Handle, &ioStatusBlock, &tagInfo,
+                               sizeof(tagInfo), FileAttributeTagInformation);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"SetDirectoryReparsePoint - ZwQueryInformationFile on "
+                    L"\"%wZ\" failed\n",
+                    dirHandle.DirectoryStr);
+      __leave;
+    }
+    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      status = STATUS_REPARSE_POINT_ENCOUNTERED;
+      DokanLogError(&logger, status,
+                    L"SetDirectoryReparsePoint - Directory \"%wZ\" already has "
+                    L"a reparse point\n",
+                    dirHandle.DirectoryStr);
+      __leave;
+    }
+
+    status = ZwFsControlFile(dirHandle.Handle, NULL, NULL, NULL, &ioStatusBlock,
+                             FSCTL_SET_REPARSE_POINT, Input, Length, NULL, 0);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"SetDirectoryReparsePoint - FSCTL_SET_REPARSE_POINT on "
+                    L"\"%wZ\" failed\n",
+                    dirHandle.DirectoryStr);
+      __leave;
+    }
+  } __finally {
+    CloseDirectoryReparseHandle(&dirHandle);
+  }
+
+  if (NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Success");
+  }
+  return status;
+}
+
+NTSTATUS DeleteVerifiedDirectoryReparsePoint(
+    __in PDRIVER_OBJECT DriverObject, __in_opt PREQUEST_CONTEXT RequestContext,
+    __in PUNICODE_STRING Path, __in PUNICODE_STRING ExpectedTarget) {
+  DIRECTORY_REPARSE_HANDLE dirHandle;
+  RtlZeroMemory(&dirHandle, sizeof(dirHandle));
+  PUCHAR reparseBuf = NULL;
+  NTSTATUS status = STATUS_SUCCESS;
+  DOKAN_INIT_LOGGER(logger, DriverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
+
+  if (Path == NULL || ExpectedTarget == NULL ||
+      ExpectedTarget->Buffer == NULL || ExpectedTarget->Length == 0 ||
+      (ExpectedTarget->Length & 1u) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  __try {
+    reparseBuf = DokanAllocZero(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    if (reparseBuf == NULL) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      DokanLogError(&logger, status,
+                    L"Failed to allocate reparse query buffer for \"%wZ\"\n",
                     Path);
       __leave;
     }
 
-    if (RequestContext != NULL && RequestContext->IsTopLevelIrp) {
-      topLevelIrp = IoGetTopLevelIrp();
-      IoSetTopLevelIrp(NULL);
-    }
-
-    // Open the directory as \??\C:\foo
-    IO_STATUS_BLOCK ioStatusBlock;
-    OBJECT_ATTRIBUTES objectAttributes;
-    InitializeObjectAttributes(&objectAttributes, directoryStr,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL,
-                               NULL);
-    DOKAN_LOG_FINE_IRP(RequestContext, "Open directory \"%wZ\"", directoryStr);
-    status = ZwOpenFile(&handle, FILE_WRITE_ATTRIBUTES, &objectAttributes,
-                        &ioStatusBlock,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT);
+    status = OpenDirectoryReparseHandle(
+        RequestContext, Path,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        /*ForceAccessCheck=*/FALSE, &logger, &dirHandle);
     if (!NT_SUCCESS(status)) {
-      DokanLogError(&logger, status,
-          L"SendDirectoryFsctl - ZwOpenFile failed to open\"%wZ\"\n",
-          directoryStr);
       __leave;
     }
 
-    status = ZwFsControlFile(handle, NULL, NULL, NULL, &ioStatusBlock, Code,
-                             Input, Length, NULL, 0);
+    IO_STATUS_BLOCK ioStatusBlock;
+    status = ZwFsControlFile(dirHandle.Handle, NULL, NULL, NULL, &ioStatusBlock,
+                             FSCTL_GET_REPARSE_POINT, NULL, 0, reparseBuf,
+                             MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
     if (!NT_SUCCESS(status)) {
-      DokanLogError(
-          &logger, status,
-          L"SendDirectoryFsctl - ZwFsControlFile Code %X on \"%wZ\" failed\n",
-          Code, directoryStr);
+      DokanLogError(&logger, status,
+                    L"DeleteVerifiedDirectoryReparsePoint - "
+                    L"FSCTL_GET_REPARSE_POINT on \"%wZ\" failed\n",
+                    dirHandle.DirectoryStr);
+      __leave;
+    }
+
+    uint32_t substOffset = 0;
+    uint32_t substBytes = 0;
+    if (ioStatusBlock.Information > MAXIMUM_REPARSE_DATA_BUFFER_SIZE ||
+        !DokanCoreParseMountPointReparseTarget(
+            reparseBuf, (uint32_t)ioStatusBlock.Information,
+            FIELD_OFFSET(REPARSE_DATA_BUFFER,
+                         MountPointReparseBuffer.PathBuffer),
+            REPARSE_DATA_BUFFER_HEADER_SIZE, IO_REPARSE_TAG_MOUNT_POINT,
+            &substOffset, &substBytes)) {
+      status = STATUS_IO_REPARSE_DATA_INVALID;
+      DokanLogError(&logger, status,
+                    L"DeleteVerifiedDirectoryReparsePoint - Reparse data on "
+                    L"\"%wZ\" is not a valid mount point\n",
+                    dirHandle.DirectoryStr);
+      __leave;
+    }
+
+    if (!IsMatchingMountPointReparseTarget(reparseBuf + substOffset, substBytes,
+                                           ExpectedTarget)) {
+      status = STATUS_NOT_SAME_DEVICE;
+      DokanLogInfo(&logger,
+                   L"DeleteVerifiedDirectoryReparsePoint - Reparse target on "
+                   L"\"%wZ\" does not match this Dokan volume; skipping "
+                   L"delete.",
+                   dirHandle.DirectoryStr);
+      __leave;
+    }
+
+    REPARSE_GUID_DATA_BUFFER deleteInput;
+    RtlZeroMemory(&deleteInput, sizeof(deleteInput));
+    deleteInput.ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+    status = ZwFsControlFile(dirHandle.Handle, NULL, NULL, NULL, &ioStatusBlock,
+                             FSCTL_DELETE_REPARSE_POINT, &deleteInput,
+                             REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, NULL, 0);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"DeleteVerifiedDirectoryReparsePoint - "
+                    L"FSCTL_DELETE_REPARSE_POINT on \"%wZ\" failed\n",
+                    dirHandle.DirectoryStr);
       __leave;
     }
   } __finally {
-    if (directoryStr) {
-      DokanFreeUnicodeString(directoryStr);
+    if (reparseBuf != NULL) {
+      DokanFree(reparseBuf);
     }
-    if (handle) {
-      ZwClose(handle);
-    }
-    if (topLevelIrp) {
-      IoSetTopLevelIrp(topLevelIrp);
-    }
+    CloseDirectoryReparseHandle(&dirHandle);
   }
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "Success");
   return status;
+}
+
+static VOID DokanPublishMountManagerVolume(__in PDokanDCB Dcb,
+                                           __in BOOLEAN IsDriveLetter,
+                                           __in PDOKAN_LOGGER Logger) {
+  BOOLEAN autoMountStateBackup = FALSE;
+  BOOLEAN mountManagerLocked = FALSE;
+  BOOLEAN autoMountDisabled = FALSE;
+  __try {
+    if (!IsDriveLetter) {
+      KeEnterCriticalRegion();
+      ExAcquireResourceExclusiveLite(&Dcb->Global->MountManagerLock, TRUE);
+      mountManagerLocked = TRUE;
+      // Query current AutoMount state so we can restore it afterward.
+      NTSTATUS queryStatus = DokanQueryAutoMount(&autoMountStateBackup);
+      if (!NT_SUCCESS(queryStatus)) {
+        DokanLogError(Logger, queryStatus,
+                      L"DokanQueryAutoMount failed; aborting Mount Manager "
+                      L"volume arrival.");
+        __leave;
+      }
+
+      // MountManager suggest workflow does not accept a path longer than a
+      // drive letter mount point, so temporarily disable AutoMount to avoid
+      // assigning a drive letter while creating our mount point.
+      if (autoMountStateBackup) {
+        NTSTATUS disableStatus = DokanSendAutoMount(FALSE);
+        if (!NT_SUCCESS(disableStatus)) {
+          DokanLogError(Logger, disableStatus,
+                        L"DokanSendAutoMount(FALSE) failed; aborting Mount "
+                        L"Manager volume arrival.");
+          __leave;
+        }
+        autoMountDisabled = TRUE;
+      }
+    }
+    NTSTATUS arrivalStatus =
+        DokanSendVolumeArrivalNotification(Dcb->DiskDeviceName);
+    if (!NT_SUCCESS(arrivalStatus)) {
+      DokanLogError(Logger, arrivalStatus,
+                    L"DokanSendVolumeArrivalNotification failed.");
+    }
+  } __finally {
+    if (autoMountDisabled) {
+      // Restore previous AutoMount state.
+      NTSTATUS restoreStatus = DokanSendAutoMount(TRUE);
+      if (!NT_SUCCESS(restoreStatus)) {
+        DokanLogError(Logger, restoreStatus,
+                      L"DokanSendAutoMount(TRUE) failed while restoring "
+                      L"AutoMount state.");
+      }
+    }
+    if (mountManagerLocked) {
+      ExReleaseResourceLite(&Dcb->Global->MountManagerLock);
+      KeLeaveCriticalRegion();
+    }
+  }
 }
 
 static VOID DokanPublishMountPoint(__in PDokanDCB Dcb,
@@ -1013,42 +1250,7 @@ static VOID DokanPublishMountPoint(__in PDokanDCB Dcb,
   BOOLEAN isDriveLetter = DokanIsDcbMountPointDriveLetter(Dcb);
   // Create mount point for the volume.
   if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) != FALSE) {
-    BOOLEAN autoMountStateBackup = TRUE;
-    BOOLEAN mountManagerLocked = FALSE;
-    BOOLEAN autoMountDisabled = FALSE;
-    __try {
-      if (!isDriveLetter) {
-        ExAcquireResourceExclusiveLite(&Dcb->Global->MountManagerLock, TRUE);
-        mountManagerLocked = TRUE;
-        // Query current AutoMount State to restore it afterward.
-        DokanQueryAutoMount(&autoMountStateBackup);
-        // In case of failure, we suppose it was Enabled.
-
-        // MountManager suggest workflow do not accept a path longer than
-        // a driver letter mount point so we cannot use it to suggest
-        // our directory mount point. We disable Mount Manager AutoMount
-        // for avoiding having a driver letter assign to our device
-        // for the time we create our own mount point.
-        if (autoMountStateBackup) {
-          DokanSendAutoMount(FALSE);
-          autoMountDisabled = TRUE;
-        }
-      }
-      NTSTATUS arrivalStatus =
-          DokanSendVolumeArrivalNotification(Dcb->DiskDeviceName);
-      if (!NT_SUCCESS(arrivalStatus)) {
-        DokanLogError(Logger, arrivalStatus,
-                      L"DokanSendVolumeArrivalNotification failed.");
-      }
-    } __finally {
-      if (autoMountDisabled) {
-        // Restore previous AutoMount state.
-        DokanSendAutoMount(TRUE);
-      }
-      if (mountManagerLocked) {
-        ExReleaseResourceLite(&Dcb->Global->MountManagerLock);
-      }
-    }
+    DokanPublishMountManagerVolume(Dcb, isDriveLetter, Logger);
   } else if (isDriveLetter) {
     DokanCreateMountPoint(Dcb);
   }

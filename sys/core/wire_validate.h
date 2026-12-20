@@ -62,6 +62,27 @@ bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
                                   uint32_t buffer_offset, uint32_t buffer_size,
                                   uint32_t *out_length);
 
+// Computes validated buffer sizes and 16-bit REPARSE_DATA_BUFFER fields for an
+// IO_REPARSE_TAG_MOUNT_POINT request whose SubstituteName is `target_bytes`
+// UTF-16LE bytes plus a trailing backslash, followed by a NUL terminator and an
+// empty NUL-terminated PrintName. Fails closed (zeroing all non-NULL outputs)
+// if `target_bytes` is 0 or odd, if any 16-bit field or 32-bit sum would
+// overflow, or if the total size exceeds `max_reparse_bytes`.
+bool DokanCoreCalcMountPointReparseSize(
+    uint32_t target_bytes, uint32_t path_buffer_offset,
+    uint32_t reparse_header_size, uint32_t max_reparse_bytes,
+    uint32_t *out_total_bytes, uint16_t *out_reparse_data_length,
+    uint16_t *out_subst_bytes, uint16_t *out_print_offset);
+
+// Validates a returned REPARSE_DATA_BUFFER (`buf`, `buf_bytes`) for
+// `expected_tag` and returns the byte offset from `buf` (`*out_subst_offset`)
+// and byte length (`*out_subst_bytes`) of the non-empty even-length
+// SubstituteName slice within `PathBuffer`. Zeroes non-NULL outputs on failure.
+bool DokanCoreParseMountPointReparseTarget(
+    const uint8_t *buf, uint32_t buf_bytes, uint32_t path_buffer_offset,
+    uint32_t reparse_header_size, uint32_t expected_tag,
+    uint32_t *out_subst_offset, uint32_t *out_subst_bytes);
+
 #ifdef __cplusplus
 }
 #endif
