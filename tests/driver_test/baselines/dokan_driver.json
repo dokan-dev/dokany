@@ -54,10 +54,6 @@
           "reason": "DokanGlobalEventRelease enters the short drive branch for Length == 0 and reads Buffer[0], releasing the matching drive mount (#1401).",
           "gap": "GAP-05"
         },
-        "IoctlSecurityAndBoundsSuite.MountDevLinkIoctlsRejectUserModeCallers": {
-          "reason": "IOCTL_MOUNTDEV_LINK_CREATED and IOCTL_MOUNTDEV_LINK_DELETED do not check RequestorMode == KernelMode or caller authorization (#1401).",
-          "gap": "GAP-20"
-        },
         "IoctlSecurityAndBoundsSuite.MountpointCleanupRejectsUnauthorizedCallers": {
           "reason": "FSCTL_MOUNTPOINT_CLEANUP rejects sandboxed and sub-SecurityImpersonation callers and scopes cleanup by logon AuthenticationId and owner SID, but still returns STATUS_SUCCESS to unprivileged and filtered-admin callers; requiring privileged callers vs narrowing the test contract remains open (#1401).",
           "gap": "GAP-21"

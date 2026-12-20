@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <ntifs.h>
 
+#include "../core/wire_validate.h"
 #include "../public.h"
 
 ULONG GetProvidedInputSize(_In_ PIRP Irp);
@@ -74,10 +75,11 @@ static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
   (sizeof(*(Buffer)) > (BufferLen))
 
 // Specific type calcul size
-#define MOUNTDEV_NAME_SIZE_COMPARE(MountDevName, BufferLen) \
-  (GENERIC_SIZE_COMPARE(MountDevName, BufferLen) ||         \
-   (ULONG)(FIELD_OFFSET(MOUNTDEV_NAME, Name[0]) +           \
-           (MountDevName)->NameLength) > (BufferLen))
+#define MOUNTDEV_NAME_SIZE_COMPARE(MountDevName, BufferLen)                   \
+  (GENERIC_SIZE_COMPARE(MountDevName, BufferLen) ||                           \
+   !DokanCoreValidateMountDevName(                                            \
+       (uint32_t)(BufferLen), (uint32_t)FIELD_OFFSET(MOUNTDEV_NAME, Name[0]), \
+       (MountDevName)->NameLength))
 
 #define DOKAN_UNICODE_STRING_INTERMEDIATE_SIZE_COMPARE(DokanUnicodeString, \
                                                        BufferLen)          \

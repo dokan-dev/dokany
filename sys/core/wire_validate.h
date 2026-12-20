@@ -83,6 +83,13 @@ bool DokanCoreParseMountPointReparseTarget(
     uint32_t reparse_header_size, uint32_t expected_tag,
     uint32_t *out_subst_offset, uint32_t *out_subst_bytes);
 
+// Validates a MOUNTDEV_NAME input buffer (`buffer_len` total bytes, `Name`
+// starting at `name_offset`, declared `name_length` UTF-16LE bytes). Requires
+// `buffer_len >= name_offset`, even `name_length`, and `name_length` fitting
+// within `buffer_len - name_offset` without overflow.
+bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
+                                   uint16_t name_length);
+
 #ifdef __cplusplus
 }
 #endif

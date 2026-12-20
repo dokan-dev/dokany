@@ -151,6 +151,13 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
     return STATUS_SUCCESS;
   }
   if (StartsWithVolumeGuidPrefix(MountDevName)) {
+    if (MountDevName->Length > MAXIMUM_REPARSE_DATA_BUFFER_SIZE ||
+        (MountDevName->Length & 1u) != 0) {
+      return DokanLogError(
+          Logger, STATUS_INVALID_PARAMETER,
+          L"Volume GUID link name length %hu is invalid; rejecting.",
+          MountDevName->Length);
+    }
     NTSTATUS status = STATUS_SUCCESS;
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
@@ -534,6 +541,10 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
       break;
 
     case IOCTL_MOUNTDEV_LINK_CREATED: {
+      if (RequestContext->Irp->RequestorMode != KernelMode) {
+        status = STATUS_ACCESS_DENIED;
+        break;
+      }
       PMOUNTDEV_NAME mountdevName = NULL;
       GET_IRP_MOUNTDEV_NAME_OR_BREAK(RequestContext->Irp, mountdevName);
       UNICODE_STRING mountdevNameString =
@@ -543,6 +554,10 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
     } break;
 
     case IOCTL_MOUNTDEV_LINK_DELETED: {
+      if (RequestContext->Irp->RequestorMode != KernelMode) {
+        status = STATUS_ACCESS_DENIED;
+        break;
+      }
       PMOUNTDEV_NAME mountdevName = NULL;
       GET_IRP_MOUNTDEV_NAME_OR_BREAK(RequestContext->Irp, mountdevName);
       UNICODE_STRING mountdevNameString =

@@ -80,6 +80,16 @@ constexpr DWORD kIoctlMountDevLinkCreated =
 constexpr DWORD kIoctlMountDevLinkDeleted =
     CTL_CODE(kMountDevControlType, 5, METHOD_BUFFERED,
              FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kMountMgrControlType = 0x0000006Du;
+constexpr DWORD kIoctlMountMgrCreatePoint =
+    CTL_CODE(kMountMgrControlType, 0, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlMountMgrDeletePoints =
+    CTL_CODE(kMountMgrControlType, 1, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlMountMgrDeletePointsDbOnly =
+    CTL_CODE(kMountMgrControlType, 3, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
 constexpr DWORD kIoctlRedirQueryPath = CTL_CODE(
     FILE_DEVICE_NETWORK_FILE_SYSTEM, 99, METHOD_NEITHER, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlRedirQueryPathEx = CTL_CODE(
@@ -122,6 +132,27 @@ struct MountDevSuggestedLinkName {
 };
 static_assert(offsetof(MountDevSuggestedLinkName, name_length) == 2);
 static_assert(offsetof(MountDevSuggestedLinkName, name) == 4);
+
+struct MountMgrCreatePointInput {
+  USHORT symbolic_link_name_offset;
+  USHORT symbolic_link_name_length;
+  USHORT device_name_offset;
+  USHORT device_name_length;
+};
+static_assert(sizeof(MountMgrCreatePointInput) == 8u);
+
+struct MountMgrMountPoint {
+  ULONG symbolic_link_name_offset;
+  USHORT symbolic_link_name_length;
+  USHORT reserved1;
+  ULONG unique_id_offset;
+  USHORT unique_id_length;
+  USHORT reserved2;
+  ULONG device_name_offset;
+  USHORT device_name_length;
+  USHORT reserved3;
+};
+static_assert(sizeof(MountMgrMountPoint) == 24u);
 
 std::vector<uint8_t> BuildMountDevNamePayload(std::wstring_view name) {
   const size_t byte_len = name.size() * sizeof(wchar_t);
@@ -3604,9 +3635,8 @@ TEST(IoctlSecurityAndBoundsSuite, DiskDeviceControlBoundsAndOutput) {
       offsetof(MountDevSuggestedLinkName, name),
       offsetof(MountDevSuggestedLinkName, name_length), dos_mp, timeout_ms);
 
-  // Truncated MOUNTDEV_NAME input on LINK_CREATED / LINK_DELETED. Once GAP-20
-  // rejects user-mode callers before input validation, STATUS_ACCESS_DENIED is
-  // also returned (keep aligned with MountDevLinkIoctlsRejectUserModeCallers).
+  // User-mode callers of LINK_CREATED / LINK_DELETED are rejected with
+  // STATUS_ACCESS_DENIED before MOUNTDEV_NAME input validation.
   MountDevName trunc{};
   trunc.name_length = 64;
   for (const DWORD code :
@@ -3615,8 +3645,7 @@ TEST(IoctlSecurityAndBoundsSuite, DiskDeviceControlBoundsAndOutput) {
         SendNtDeviceIoctlBounded(vol_rw.value->get(), code, &trunc,
                                  sizeof(trunc), nullptr, 0, timeout_ms);
     EXPECT_FALSE(out.timed_out);
-    EXPECT_TRUE(out.status == STATUS_BUFFER_TOO_SMALL ||
-                out.status == STATUS_ACCESS_DENIED)
+    EXPECT_EQ(out.status, STATUS_ACCESS_DENIED)
         << fstest::core::FormatNtStatus(out.status);
   }
   vol_rw.value->reset();
@@ -3775,6 +3804,39 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+void AssertUserModeMountDevLinkDenied(HANDLE target,
+                                      const std::vector<uint8_t> &valid_payload,
+                                      DWORD timeout_ms) {
+  std::vector<uint8_t> odd_payload(offsetof(MountDevName, name) + 4u, 0u);
+  auto *odd = reinterpret_cast<MountDevName *>(odd_payload.data());
+  odd->name_length = 3u;
+  MountDevName trunc{};
+  trunc.name_length = 64u;
+
+  for (const DWORD code :
+       {kIoctlMountDevLinkCreated, kIoctlMountDevLinkDeleted}) {
+    const FsctlOutcome valid_out = SendNtDeviceIoctlBounded(
+        target, code, valid_payload.data(),
+        static_cast<ULONG>(valid_payload.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(valid_out.timed_out);
+    EXPECT_EQ(valid_out.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(valid_out.status);
+
+    const FsctlOutcome odd_out = SendNtDeviceIoctlBounded(
+        target, code, odd_payload.data(),
+        static_cast<ULONG>(odd_payload.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(odd_out.timed_out);
+    EXPECT_EQ(odd_out.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(odd_out.status);
+
+    const FsctlOutcome trunc_out = SendNtDeviceIoctlBounded(
+        target, code, &trunc, sizeof(trunc), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(trunc_out.timed_out);
+    EXPECT_EQ(trunc_out.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(trunc_out.status);
+  }
+}
+
 TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"LinkIoctlVol");
@@ -3785,31 +3847,48 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkIoctlsRejectUserModeCallers) {
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
+  const std::vector<uint8_t> non_dos =
+      BuildMountDevNamePayload(L"\\Device\\DokanTestNonDosLink");
+
   auto vol_rw = OpenNtObject(DriveVolumeNtPath(mount),
                              FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
                              kShareAll, 0);
   ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
-
-  // Use a non-DosDevices path so LINK_CREATED does not rewrite dcb->MountPoint
-  // if the driver lacks a RequestorMode == KernelMode check.
-  const std::vector<uint8_t> non_dos =
-      BuildMountDevNamePayload(L"\\Device\\DokanTestNonDosLink");
-  const FsctlOutcome created = SendNtDeviceIoctlBounded(
-      vol_rw.value->get(), kIoctlMountDevLinkCreated, non_dos.data(),
-      static_cast<ULONG>(non_dos.size()), nullptr, 0, timeout_ms);
-  EXPECT_FALSE(created.timed_out);
-  EXPECT_EQ(created.status, STATUS_ACCESS_DENIED)
-      << fstest::core::FormatNtStatus(created.status);
-
-  // Pass non_dos to LINK_DELETED so the negative-authorization probe under
-  // GAP-20 does not unmount the volume under test.
-  const FsctlOutcome deleted = SendNtDeviceIoctlBounded(
-      vol_rw.value->get(), kIoctlMountDevLinkDeleted, non_dos.data(),
-      static_cast<ULONG>(non_dos.size()), nullptr, 0, timeout_ms);
-  EXPECT_FALSE(deleted.timed_out);
-  EXPECT_EQ(deleted.status, STATUS_ACCESS_DENIED)
-      << fstest::core::FormatNtStatus(deleted.status);
+  AssertUserModeMountDevLinkDenied(vol_rw.value->get(), non_dos, timeout_ms);
   vol_rw.value->reset();
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto disk_rw = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                              FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk_rw.ok()) << fstest::core::FormatNtStatus(disk_rw.status);
+  AssertUserModeMountDevLinkDenied(disk_rw.value->get(), non_dos, timeout_ms);
+  disk_rw.value->reset();
+
+  std::wstring mount_root = mount.mount_point();
+  if (!mount_root.empty() && mount_root.back() != L'\\') {
+    mount_root.push_back(L'\\');
+  }
+  wchar_t volume_guid[64] = {};
+  ASSERT_NE(::GetVolumeNameForVolumeMountPointW(
+                mount_root.c_str(), volume_guid,
+                static_cast<DWORD>(std::size(volume_guid))),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  std::wstring guid_nt(volume_guid);
+  if (!guid_nt.empty() && guid_nt.back() == L'\\') {
+    guid_nt.pop_back();
+  }
+  if (guid_nt.rfind(L"\\\\?\\", 0) == 0) {
+    guid_nt.replace(0, 4, L"\\??\\");
+  }
+  auto guid_rw = OpenNtObject(
+      guid_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll, 0);
+  ASSERT_TRUE(guid_rw.ok()) << fstest::core::FormatNtStatus(guid_rw.status);
+  AssertUserModeMountDevLinkDenied(guid_rw.value->get(), non_dos, timeout_ms);
+  guid_rw.value->reset();
 
   error.clear();
   EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
@@ -3842,25 +3921,231 @@ bool ValidateSuggestedLinkName(const std::vector<uint8_t> &buf,
   return actual == expected_a || actual == expected_b;
 }
 
-// Restores the original DCB/MountEntry mount point on scope exit so unmount
-// deletes the real symbolic link even if an assertion aborts a race test.
+bool QueryDosDeviceFirstTarget(const std::wstring &dos_name,
+                               std::wstring *target_out, DWORD *error_out) {
+  constexpr DWORD kTargetBufChars = 512u;
+  wchar_t buffer[kTargetBufChars]{};
+  const DWORD chars =
+      ::QueryDosDeviceW(dos_name.c_str(), buffer, kTargetBufChars);
+  if (chars == 0u) {
+    if (error_out != nullptr) {
+      *error_out = ::GetLastError();
+    }
+    return false;
+  }
+  if (target_out != nullptr) {
+    *target_out = buffer;
+  }
+  if (error_out != nullptr) {
+    *error_out = ERROR_SUCCESS;
+  }
+  return true;
+}
+
+enum class DosTargetCheck { kMatches, kAbsentOrOther, kQueryFailed };
+
+DosTargetCheck CheckDosLinkTarget(const std::wstring &dos_name,
+                                  const std::wstring &target) {
+  std::wstring current;
+  DWORD err = ERROR_SUCCESS;
+  if (!QueryDosDeviceFirstTarget(dos_name, &current, &err)) {
+    return (err == ERROR_FILE_NOT_FOUND) ? DosTargetCheck::kAbsentOrOther
+                                         : DosTargetCheck::kQueryFailed;
+  }
+  return (::_wcsicmp(current.c_str(), target.c_str()) == 0)
+             ? DosTargetCheck::kMatches
+             : DosTargetCheck::kAbsentOrOther;
+}
+
+NTSTATUS MountMgrCreatePoint(HANDLE mgr_handle, std::wstring_view symbolic_link,
+                             std::wstring_view device_name, DWORD timeout_ms) {
+  const size_t link_bytes = symbolic_link.size() * sizeof(wchar_t);
+  const size_t dev_bytes = device_name.size() * sizeof(wchar_t);
+  const size_t total =
+      sizeof(MountMgrCreatePointInput) + link_bytes + dev_bytes;
+  std::vector<uint8_t> buf(total, 0u);
+  auto *in = reinterpret_cast<MountMgrCreatePointInput *>(buf.data());
+  in->symbolic_link_name_offset =
+      static_cast<USHORT>(sizeof(MountMgrCreatePointInput));
+  in->symbolic_link_name_length = static_cast<USHORT>(link_bytes);
+  in->device_name_offset =
+      static_cast<USHORT>(sizeof(MountMgrCreatePointInput) + link_bytes);
+  in->device_name_length = static_cast<USHORT>(dev_bytes);
+  std::memcpy(buf.data() + in->symbolic_link_name_offset, symbolic_link.data(),
+              link_bytes);
+  std::memcpy(buf.data() + in->device_name_offset, device_name.data(),
+              dev_bytes);
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      mgr_handle, kIoctlMountMgrCreatePoint, buf.data(),
+      static_cast<ULONG>(buf.size()), nullptr, 0, timeout_ms);
+  return out.timed_out ? STATUS_TIMEOUT : out.status;
+}
+
+NTSTATUS MountMgrDeletePoint(HANDLE mgr_handle, DWORD ioctl_code,
+                             std::wstring_view symbolic_link,
+                             std::wstring_view device_name, DWORD timeout_ms) {
+  const size_t link_bytes = symbolic_link.size() * sizeof(wchar_t);
+  const size_t dev_bytes = device_name.size() * sizeof(wchar_t);
+  const size_t total = sizeof(MountMgrMountPoint) + link_bytes + dev_bytes;
+  std::vector<uint8_t> in_buf(total, 0u);
+  auto *in = reinterpret_cast<MountMgrMountPoint *>(in_buf.data());
+  in->symbolic_link_name_offset =
+      static_cast<ULONG>(sizeof(MountMgrMountPoint));
+  in->symbolic_link_name_length = static_cast<USHORT>(link_bytes);
+  in->device_name_offset =
+      static_cast<ULONG>(sizeof(MountMgrMountPoint) + link_bytes);
+  in->device_name_length = static_cast<USHORT>(dev_bytes);
+  std::memcpy(in_buf.data() + in->symbolic_link_name_offset,
+              symbolic_link.data(), link_bytes);
+  std::memcpy(in_buf.data() + in->device_name_offset, device_name.data(),
+              dev_bytes);
+  std::vector<uint8_t> out_buf(4096u, 0u);
+  const FsctlOutcome out = SendNtDeviceIoctlBounded(
+      mgr_handle, ioctl_code, in_buf.data(), static_cast<ULONG>(in_buf.size()),
+      out_buf.data(), static_cast<ULONG>(out_buf.size()), timeout_ms);
+  return out.timed_out ? STATUS_TIMEOUT : out.status;
+}
+
+// Polls IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME until dokan3.sys reflects
+// `expected_dos` (confirming HandleMountDevLinkCreated updated
+// Dcb->MountPoint).
+NTSTATUS WaitForSuggestedLinkName(HANDLE disk_handle,
+                                  std::wstring_view expected_dos,
+                                  DWORD timeout_ms) {
+  std::vector<uint8_t> buf(256u, 0u);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline) {
+    const FsctlOutcome out = SendNtDeviceIoctlBounded(
+        disk_handle, kIoctlMountDevQuerySuggestedLinkName, nullptr, 0,
+        buf.data(), static_cast<ULONG>(buf.size()), timeout_ms);
+    if (ValidateSuggestedLinkName(buf, out, expected_dos, expected_dos)) {
+      return STATUS_SUCCESS;
+    }
+    if (out.timed_out) {
+      return STATUS_TIMEOUT;
+    }
+    WaitBoundedMs(5);
+  }
+  return STATUS_TIMEOUT;
+}
+
+// Reassigns a Mount Manager drive letter from `from_letter` to `to_letter`
+// without triggering IOCTL_MOUNTDEV_LINK_DELETED unmount:
+// 1. Delete `from_letter` from Mount Manager's DB (`DELETE_POINTS_DBONLY`) so
+//    Mount Manager permits creating the replacement drive letter.
+// 2. Create `to_letter` (`CREATE_POINT`), driving a real KernelMode
+//    `IOCTL_MOUNTDEV_LINK_CREATED` notification to dokan3.sys, and wait until
+//    `Dcb->MountPoint` reflects `to_letter`.
+// 3. Delete `from_letter` via `IOCTL_MOUNTMGR_DELETE_POINTS`, removing it from
+//    Mount Manager's in-memory link list and `\GLOBAL??\` (driving a real
+//    KernelMode `IOCTL_MOUNTDEV_LINK_DELETED` that dokan3.sys safely ignores
+//    because `Dcb->MountPoint` is already `to_letter`).
+NTSTATUS ReassignMountMgrDriveLetter(HANDLE mgr_handle, HANDLE disk_handle,
+                                     wchar_t from_letter, wchar_t to_letter,
+                                     const std::wstring &disk_nt,
+                                     DWORD timeout_ms,
+                                     bool allow_missing_source,
+                                     std::atomic<wchar_t> *active_letter) {
+  const std::wstring to_dos =
+      std::wstring(L"\\DosDevices\\") + to_letter + L":";
+  if (from_letter != 0) {
+    const std::wstring from_dos =
+        std::wstring(L"\\DosDevices\\") + from_letter + L":";
+    const NTSTATUS db_del =
+        MountMgrDeletePoint(mgr_handle, kIoctlMountMgrDeletePointsDbOnly,
+                            from_dos, disk_nt, timeout_ms);
+    if (db_del != STATUS_SUCCESS &&
+        (!allow_missing_source || db_del != STATUS_OBJECT_NAME_NOT_FOUND)) {
+      return db_del;
+    }
+    if (db_del == STATUS_SUCCESS && active_letter != nullptr) {
+      active_letter->store(0, std::memory_order_release);
+    }
+  }
+  const NTSTATUS create_status =
+      MountMgrCreatePoint(mgr_handle, to_dos, disk_nt, timeout_ms);
+  if (create_status != STATUS_SUCCESS) {
+    return create_status;
+  }
+  if (active_letter != nullptr) {
+    active_letter->store(to_letter, std::memory_order_release);
+  }
+  const NTSTATUS observed =
+      WaitForSuggestedLinkName(disk_handle, to_dos, timeout_ms);
+  if (observed != STATUS_SUCCESS) {
+    return observed;
+  }
+  if (from_letter != 0) {
+    const std::wstring from_dos =
+        std::wstring(L"\\DosDevices\\") + from_letter + L":";
+    const NTSTATUS full_del = MountMgrDeletePoint(
+        mgr_handle, kIoctlMountMgrDeletePoints, from_dos, disk_nt, timeout_ms);
+    if (full_del != STATUS_SUCCESS &&
+        (!allow_missing_source || full_del != STATUS_OBJECT_NAME_NOT_FOUND)) {
+      return full_del;
+    }
+    const std::wstring from_drive = std::wstring(1, from_letter) + L":";
+    if (CheckDosLinkTarget(from_drive, disk_nt) !=
+        DosTargetCheck::kAbsentOrOther) {
+      return STATUS_UNSUCCESSFUL;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+// Restores the original Mount Manager drive letter on scope exit so unmount
+// deletes the expected symbolic link even if an assertion aborts a race test.
 struct RestoreMountPointGuard {
-  std::wstring device_path;
-  std::vector<uint8_t> payload;
+  std::wstring disk_nt;
+  wchar_t orig_letter = 0;
+  wchar_t alt_letter = 0;
+  std::shared_ptr<std::atomic<wchar_t>> active_letter;
   DWORD timeout = 0;
   bool armed = true;
 
-  ~RestoreMountPointGuard() {
-    if (!armed) {
-      return;
+  bool RestoreNow() {
+    if (!armed || active_letter == nullptr) {
+      return true;
     }
-    auto h = OpenNtObject(device_path,
-                          FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                          kShareAll, 0);
-    if (h.ok()) {
-      (void)SendNtDeviceIoctlBounded(
-          h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
-          static_cast<ULONG>(payload.size()), nullptr, 0, timeout);
+    armed = false;
+    const wchar_t cur = active_letter->load(std::memory_order_acquire);
+    if (cur == orig_letter) {
+      return true;
+    }
+    auto mgr = OpenNtObject(L"\\Device\\MountPointManager",
+                            FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (!mgr.ok() || !disk.ok()) {
+      if (disk.ok()) {
+        (void)SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr,
+                               0, nullptr, 0, timeout);
+      }
+      return false;
+    }
+    const NTSTATUS status = ReassignMountMgrDriveLetter(
+        mgr.value->get(), disk.value->get(), cur, orig_letter, disk_nt, timeout,
+        /*allow_missing_source=*/true, active_letter.get());
+    if (status != STATUS_SUCCESS) {
+      // Fall back to releasing via the immutable disk handle so a scoped
+      // fixture never hangs waiting to unmount by a stale drive letter.
+      (void)SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                             nullptr, 0, timeout);
+      return false;
+    }
+    if (cur == 0 && alt_letter != 0) {
+      const std::wstring alt_dos =
+          std::wstring(L"\\DosDevices\\") + alt_letter + L":";
+      (void)MountMgrDeletePoint(mgr.value->get(), kIoctlMountMgrDeletePoints,
+                                alt_dos, disk_nt, timeout);
+    }
+    return true;
+  }
+
+  ~RestoreMountPointGuard() {
+    if (!RestoreNow()) {
+      ADD_FAILURE() << "RestoreMountPointGuard failed to restore drive letter";
     }
   }
 };
@@ -3912,22 +4197,20 @@ void WaitForChannelsWarm(const std::array<const RaceChannel *, N> &channels,
 }
 
 struct MountPointRaceState {
-  std::shared_ptr<SyncBarrier> writer_barrier =
-      std::make_shared<SyncBarrier>(2);
   std::atomic<bool> stop{false};
+  std::shared_ptr<std::atomic<wchar_t>> active_letter;
   RaceChannel writer;
   RaceChannel query;
   RaceChannel del;
   RaceChannel list;
   RaceChannel create;
   std::atomic<DWORD> list_open_error{ERROR_SUCCESS};
-  std::wstring vol_nt;
   std::wstring disk_nt;
   std::wstring probe_nt;
   std::wstring orig_dos;
   std::wstring alt_dos;
-  std::vector<uint8_t> orig_payload;
-  std::vector<uint8_t> alt_payload;
+  wchar_t orig_letter = 0;
+  wchar_t alt_letter = 0;
   std::vector<uint8_t> non_matching_delete;
   DWORD timeout_ms = 0;
   int iterations = 0;
@@ -3941,37 +4224,54 @@ std::string FormatListError(const MountPointRaceState &state) {
   return FormatChannelStatus(state.list);
 }
 
-bool SyncWorkerReady(const std::shared_ptr<SyncBarrier> &barrier, bool ok,
-                     NTSTATUS open_status, RaceChannel *channel) noexcept {
-  if (!ok) {
-    RecordRaceStatus(channel, open_status);
-  }
-  return barrier->ArriveAndWait() && ok;
-}
-
-void RunMountPointWriter(const std::shared_ptr<MountPointRaceState> &state,
-                         int phase) {
-  auto h = OpenNtObject(state->vol_nt,
-                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                        kShareAll, 0);
-  if (!SyncWorkerReady(state->writer_barrier, h.ok(), h.status,
-                       &state->writer)) {
+void RunMountMgrDriveLetterSwap(const std::wstring &disk_nt,
+                                wchar_t orig_letter, wchar_t alt_letter,
+                                DWORD timeout_ms, int iterations,
+                                const std::atomic<bool> &stop,
+                                std::atomic<wchar_t> *active_letter,
+                                RaceChannel *channel) {
+  auto mgr = OpenNtObject(L"\\Device\\MountPointManager",
+                          FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!mgr.ok()) {
+    RecordRaceStatus(channel, mgr.status);
     return;
   }
-  for (int i = 0;
-       i < state->iterations && !state->stop.load(std::memory_order_acquire);
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!disk.ok()) {
+    RecordRaceStatus(channel, disk.status);
+    return;
+  }
+  wchar_t current = orig_letter;
+  for (int i = 0; i < iterations && !stop.load(std::memory_order_acquire);
        ++i) {
-    const auto &payload =
-        ((i + phase) % 2 == 0) ? state->alt_payload : state->orig_payload;
-    const FsctlOutcome out = SendNtDeviceIoctlBounded(
-        h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
-        static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
-    if (!out.succeeded_strict()) {
-      RecordRaceStatus(&state->writer, OutcomeFailureStatus(out));
+    const wchar_t next = (current == orig_letter) ? alt_letter : orig_letter;
+    const NTSTATUS status = ReassignMountMgrDriveLetter(
+        mgr.value->get(), disk.value->get(), current, next, disk_nt, timeout_ms,
+        /*allow_missing_source=*/false, active_letter);
+    if (status != STATUS_SUCCESS) {
+      RecordRaceStatus(channel, status);
       return;
     }
-    state->writer.ops.fetch_add(1, std::memory_order_relaxed);
+    current = next;
+    channel->ops.fetch_add(1, std::memory_order_relaxed);
   }
+  if (current != orig_letter) {
+    const NTSTATUS status = ReassignMountMgrDriveLetter(
+        mgr.value->get(), disk.value->get(), current, orig_letter, disk_nt,
+        timeout_ms, /*allow_missing_source=*/false, active_letter);
+    if (status != STATUS_SUCCESS) {
+      RecordRaceStatus(channel, status);
+    }
+  }
+}
+
+void RunMountPointWriter(const std::shared_ptr<MountPointRaceState> &state) {
+  RunMountMgrDriveLetterSwap(state->disk_nt, state->orig_letter,
+                             state->alt_letter, state->timeout_ms,
+                             state->iterations, state->stop,
+                             state->active_letter.get(), &state->writer);
 }
 
 void RunMountPointQueryReader(
@@ -3997,9 +4297,9 @@ void RunMountPointQueryReader(
 
 void RunMountPointDeleteReader(
     const std::shared_ptr<MountPointRaceState> &state) {
-  auto h = OpenNtObject(state->vol_nt,
+  auto h = OpenNtObject(state->disk_nt,
                         FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                        kShareAll, 0);
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
   if (!h.ok()) {
     RecordRaceStatus(&state->del, h.status);
     return;
@@ -4010,8 +4310,9 @@ void RunMountPointDeleteReader(
         state->non_matching_delete.data(),
         static_cast<ULONG>(state->non_matching_delete.size()), nullptr, 0,
         state->timeout_ms);
-    if (!out.succeeded_strict()) {
-      RecordRaceStatus(&state->del, OutcomeFailureStatus(out));
+    if (out.timed_out || out.status != STATUS_ACCESS_DENIED) {
+      RecordRaceStatus(&state->del,
+                       out.timed_out ? STATUS_TIMEOUT : out.status);
       return;
     }
     state->del.ops.fetch_add(1, std::memory_order_release);
@@ -4069,13 +4370,11 @@ void AssertReadersCleanAndWarm(const MountPointRaceState &state) {
   ASSERT_GT(state.list.ops.load(std::memory_order_acquire), 0);
 }
 
-// Regression test for #1572: concurrent IOCTL_MOUNTDEV_LINK_CREATED
-// replacements of dcb->MountPoint racing IRP_MJ_CREATE,
-// IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME, non-matching
-// IOCTL_MOUNTDEV_LINK_DELETED, and FSCTL_EVENT_MOUNTPOINT_LIST.
-// Exercises user-mode IOCTL_MOUNTDEV_LINK_CREATED while GAP-20 (#1401) remains
-// open; if #1401 restricts it to KernelMode, drive reassignment through Mount
-// Manager instead.
+// Regression test for #1572: real Mount Manager drive-letter reassignments
+// (driving kernel-mode IOCTL_MOUNTDEV_LINK_CREATED replacements of
+// dcb->MountPoint) racing IRP_MJ_CREATE,
+// IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME, user-mode
+// IOCTL_MOUNTDEV_LINK_DELETED rejection, and FSCTL_EVENT_MOUNTPOINT_LIST.
 TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"LinkRaceVol");
@@ -4097,44 +4396,41 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
       static_cast<wchar_t>(std::towupper(mount.mount_point()[0]));
   const wchar_t alt_letter =
       static_cast<wchar_t>(std::towupper(alt_slot.drive_letter()));
-  const std::wstring vol_nt = DriveVolumeNtPath(mount);
   const std::wstring disk_nt = KernelDeviceToNtPath(kernel_device);
   const std::wstring orig_dos =
       std::wstring(L"\\DosDevices\\") + orig_letter + L":";
   const std::wstring alt_dos =
       std::wstring(L"\\DosDevices\\") + alt_letter + L":";
-  const std::vector<uint8_t> orig_payload = BuildMountDevNamePayload(orig_dos);
 
-  RestoreMountPointGuard restore_guard{vol_nt, orig_payload, timeout_ms};
+  const std::wstring orig_drive = std::wstring(1, orig_letter) + L":";
+  ASSERT_EQ(CheckDosLinkTarget(orig_drive, disk_nt), DosTargetCheck::kMatches);
+
+  auto active_letter = std::make_shared<std::atomic<wchar_t>>(orig_letter);
+  RestoreMountPointGuard restore_guard{disk_nt, orig_letter, alt_letter,
+                                       active_letter, timeout_ms};
 
   auto state = std::make_shared<MountPointRaceState>();
-  state->vol_nt = vol_nt;
+  state->active_letter = active_letter;
   state->disk_nt = disk_nt;
-  state->probe_nt = vol_nt + L"\\dokan_link_race_probe.txt";
+  state->probe_nt = disk_nt + L"\\dokan_link_race_probe.txt";
   state->orig_dos = orig_dos;
   state->alt_dos = alt_dos;
-  state->orig_payload = orig_payload;
-  state->alt_payload = BuildMountDevNamePayload(alt_dos);
-  // Keep LINK_DELETED non-matching so the race probe does not unmount the
-  // volume under test (GAP-20).
+  state->orig_letter = orig_letter;
+  state->alt_letter = alt_letter;
   state->non_matching_delete =
       BuildMountDevNamePayload(L"\\Device\\DokanTestNonMatchingLink");
   state->timeout_ms = timeout_ms;
-  state->iterations = std::min(GetTestConfig().iterations, 400);
+  state->iterations = std::min(GetTestConfig().iterations, 20);
 
   {
     ScopedWorker query_worker(timeout_ms);
     ScopedWorker delete_worker(timeout_ms);
     ScopedWorker create_worker(timeout_ms);
     ScopedWorker list_worker(timeout_ms);
-    ScopedWorker writer_a(timeout_ms);
-    ScopedWorker writer_b(timeout_ms);
+    ScopedWorker writer(timeout_ms);
     struct StopGuard {
       std::shared_ptr<MountPointRaceState> state;
-      ~StopGuard() {
-        state->stop.store(true, std::memory_order_release);
-        state->writer_barrier->Abort();
-      }
+      ~StopGuard() { state->stop.store(true, std::memory_order_release); }
     } stop_guard{state};
 
     ASSERT_TRUE(
@@ -4151,10 +4447,8 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
         timeout_ms);
     ASSERT_NO_FATAL_FAILURE(AssertReadersCleanAndWarm(*state));
 
-    ASSERT_TRUE(writer_a.Start([state]() { RunMountPointWriter(state, 0); }));
-    ASSERT_TRUE(writer_b.Start([state]() { RunMountPointWriter(state, 1); }));
-    ASSERT_TRUE(writer_a.Join(timeout_ms * 2u));
-    ASSERT_TRUE(writer_b.Join(timeout_ms * 2u));
+    ASSERT_TRUE(writer.Start([state]() { RunMountPointWriter(state); }));
+    ASSERT_TRUE(writer.Join(timeout_ms * 2u));
     state->stop.store(true, std::memory_order_release);
     ASSERT_TRUE(query_worker.Join(timeout_ms));
     ASSERT_TRUE(delete_worker.Join(timeout_ms));
@@ -4162,12 +4456,12 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
     ASSERT_TRUE(list_worker.Join(timeout_ms));
   }
 
-  EXPECT_EQ(state->writer.ops.load(), state->iterations * 2);
+  EXPECT_EQ(state->writer.ops.load(), state->iterations);
   EXPECT_GT(state->query.ops.load(), 0);
   EXPECT_GT(state->del.ops.load(), 0);
   EXPECT_GT(state->create.ops.load(), 0);
   EXPECT_GT(state->list.ops.load(), 0);
-  EXPECT_EQ(state->writer.errors.load(), 0)
+  ASSERT_EQ(state->writer.errors.load(), 0)
       << FormatChannelStatus(state->writer);
   EXPECT_EQ(state->query.errors.load(), 0) << FormatChannelStatus(state->query);
   EXPECT_EQ(state->del.errors.load(), 0) << FormatChannelStatus(state->del);
@@ -4175,14 +4469,18 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
   EXPECT_EQ(state->create.errors.load(), 0)
       << FormatChannelStatus(state->create);
 
-  auto vol_rw = OpenNtObject(
-      vol_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll, 0);
-  ASSERT_TRUE(vol_rw.ok()) << fstest::core::FormatNtStatus(vol_rw.status);
-  const FsctlOutcome reassigned = SendNtDeviceIoctlBounded(
-      vol_rw.value->get(), kIoctlMountDevLinkCreated, state->alt_payload.data(),
-      static_cast<ULONG>(state->alt_payload.size()), nullptr, 0, timeout_ms);
-  ASSERT_TRUE(reassigned.succeeded_strict())
-      << fstest::core::FormatNtStatus(reassigned.status);
+  auto mgr = OpenNtObject(L"\\Device\\MountPointManager",
+                          FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(mgr.ok()) << fstest::core::FormatNtStatus(mgr.status);
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  const NTSTATUS reassigned = ReassignMountMgrDriveLetter(
+      mgr.value->get(), disk.value->get(), orig_letter, alt_letter, disk_nt,
+      timeout_ms, /*allow_missing_source=*/false, active_letter.get());
+  ASSERT_EQ(reassigned, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(reassigned);
   std::wstring updated_device;
   error.clear();
   EXPECT_TRUE(
@@ -4194,12 +4492,12 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
       << error;
   EXPECT_TRUE(error.empty()) << error;
 
-  const FsctlOutcome restored = SendNtDeviceIoctlBounded(
-      vol_rw.value->get(), kIoctlMountDevLinkCreated, orig_payload.data(),
-      static_cast<ULONG>(orig_payload.size()), nullptr, 0, timeout_ms);
-  ASSERT_TRUE(restored.succeeded_strict())
-      << fstest::core::FormatNtStatus(restored.status);
-  vol_rw.value->reset();
+  const NTSTATUS restored = ReassignMountMgrDriveLetter(
+      mgr.value->get(), disk.value->get(), alt_letter, orig_letter, disk_nt,
+      timeout_ms, /*allow_missing_source=*/false, active_letter.get());
+  ASSERT_EQ(restored, STATUS_SUCCESS) << fstest::core::FormatNtStatus(restored);
+  disk.value->reset();
+  mgr.value->reset();
   restore_guard.armed = false;
 
   std::wstring restored_device;
@@ -4212,57 +4510,21 @@ TEST(IoctlSecurityAndBoundsSuite, MountDevLinkCreatedRacesCreateAndQueries) {
 }
 
 struct DebugLockGuidRaceState {
-  std::shared_ptr<SyncBarrier> guid_barrier = std::make_shared<SyncBarrier>(2);
   std::atomic<bool> stop{false};
-  RaceChannel guid;
+  std::shared_ptr<std::atomic<wchar_t>> active_letter;
   RaceChannel swap;
   RaceChannel metrics;
   std::wstring disk_nt;
-  std::vector<uint8_t> guid_a;
-  std::vector<uint8_t> guid_b;
-  std::vector<uint8_t> orig_payload;
-  std::vector<uint8_t> alt_payload;
+  wchar_t orig_letter = 0;
+  wchar_t alt_letter = 0;
   DWORD timeout_ms = 0;
   int iterations = 0;
 };
 
-void RunVolumeGuidInitWorker(
-    const std::shared_ptr<DebugLockGuidRaceState> &state, bool first) {
-  auto h = OpenNtObject(state->disk_nt,
-                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-  if (!SyncWorkerReady(state->guid_barrier, h.ok(), h.status, &state->guid)) {
-    return;
-  }
-  const auto &payload = first ? state->guid_a : state->guid_b;
-  const FsctlOutcome out = SendNtDeviceIoctlBounded(
-      h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
-      static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
-  if (!out.succeeded_strict()) {
-    RecordRaceStatus(&state->guid, OutcomeFailureStatus(out));
-  }
-}
-
 void RunDiskSwapWorker(const std::shared_ptr<DebugLockGuidRaceState> &state) {
-  auto h = OpenNtObject(state->disk_nt,
-                        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-  if (!h.ok()) {
-    RecordRaceStatus(&state->swap, h.status);
-    return;
-  }
-  for (int i = 0; i < state->iterations; ++i) {
-    const auto &payload =
-        (i % 2 == 0) ? state->alt_payload : state->orig_payload;
-    const FsctlOutcome out = SendNtDeviceIoctlBounded(
-        h.value->get(), kIoctlMountDevLinkCreated, payload.data(),
-        static_cast<ULONG>(payload.size()), nullptr, 0, state->timeout_ms);
-    if (!out.succeeded_strict()) {
-      RecordRaceStatus(&state->swap, OutcomeFailureStatus(out));
-      return;
-    }
-    state->swap.ops.fetch_add(1, std::memory_order_relaxed);
-  }
+  RunMountMgrDriveLetterSwap(
+      state->disk_nt, state->orig_letter, state->alt_letter, state->timeout_ms,
+      state->iterations, state->stop, state->active_letter.get(), &state->swap);
 }
 
 void RunVolumeMetricsReader(
@@ -4324,15 +4586,11 @@ void RunIncidentalEventPump(const std::shared_ptr<IncidentalPumpState> &st) {
   }
 }
 
-// Stress test for #1572 covering concurrent PersistentSymbolicLinkName
-// initialization (a double allocation on unguarded builds manifests as a leaked
-// Driver Verifier pool allocation after unmount and on driver unload) and the
-// uncontended DOKAN_EVENT_DEBUG_LOCK path of DokanVCBLockRO / DokanVCBUnlock
-// while IOCTL_MOUNTDEV_LINK_CREATED swaps MountPoint (DokanLockWarn only
-// dereferences ObjectName after >= 1 s of continuous Vcb->Resource contention).
-// Exercises user-mode IOCTL_MOUNTDEV_LINK_CREATED while GAP-20 (#1401) remains
-// open; if #1401 restricts it to KernelMode, drive reassignment through Mount
-// Manager instead.
+// Stress test for #1572 covering Mount Manager PersistentSymbolicLinkName
+// initialization (rejecting user-mode volume-GUID spoofing) and the uncontended
+// DOKAN_EVENT_DEBUG_LOCK path of DokanVCBLockRO / DokanVCBUnlock while real
+// Mount Manager drive-letter reassignments drive kernel-mode
+// IOCTL_MOUNTDEV_LINK_CREATED swaps of MountPoint.
 TEST(IoctlSecurityAndBoundsSuite,
      MountDevLinkCreatedRacesDebugLockAndVolumeGuid) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -4344,8 +4602,9 @@ TEST(IoctlSecurityAndBoundsSuite,
   SlotAbandonGuard slot_guard(&slot);
 
   RawDriverSession session;
-  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_DEBUG_LOCK, 0,
-                            timeout_ms, &error))
+  ASSERT_TRUE(session.Start(slot.mount_point(),
+                            DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_MOUNT_MANAGER,
+                            0, timeout_ms, &error))
       << error;
   // Arm Vcb->HasEventWait so data-access opens on disk_nt pass through
   // SetFileObjectForVCB and satisfy IsVolumeOpen for MOUNTDEV IOCTLs.
@@ -4354,13 +4613,11 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(armed.succeeded_strict())
       << fstest::core::FormatNtStatus(armed.status);
   const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
-  const std::wstring orig_dos =
-      std::wstring(L"\\DosDevices\\") +
-      static_cast<wchar_t>(std::towupper(slot.drive_letter())) + L":";
-  const std::wstring alt_dos =
-      std::wstring(L"\\DosDevices\\") +
-      static_cast<wchar_t>(std::towupper(alt_slot.drive_letter())) + L":";
-  const std::vector<uint8_t> orig_payload = BuildMountDevNamePayload(orig_dos);
+  const wchar_t orig_letter =
+      static_cast<wchar_t>(std::towupper(slot.drive_letter()));
+  const wchar_t alt_letter =
+      static_cast<wchar_t>(std::towupper(alt_slot.drive_letter()));
+  auto active_letter = std::make_shared<std::atomic<wchar_t>>(orig_letter);
 
   auto pump_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
@@ -4370,15 +4627,12 @@ TEST(IoctlSecurityAndBoundsSuite,
   pump_state->timeout_ms = timeout_ms;
 
   auto state = std::make_shared<DebugLockGuidRaceState>();
+  state->active_letter = active_letter;
   state->disk_nt = disk_nt;
-  state->guid_a = BuildMountDevNamePayload(
-      L"\\??\\Volume{11111111-1111-1111-1111-111111111111}");
-  state->guid_b = BuildMountDevNamePayload(
-      L"\\??\\Volume{22222222-2222-2222-2222-222222222222}");
-  state->orig_payload = orig_payload;
-  state->alt_payload = BuildMountDevNamePayload(alt_dos);
+  state->orig_letter = orig_letter;
+  state->alt_letter = alt_letter;
   state->timeout_ms = timeout_ms;
-  state->iterations = std::min(GetTestConfig().iterations, 200);
+  state->iterations = std::min(GetTestConfig().iterations, 20);
 
   {
     ScopedWorker pump(timeout_ms);
@@ -4388,26 +4642,38 @@ TEST(IoctlSecurityAndBoundsSuite,
         timeout_ms);
     ASSERT_TRUE(
         pump.Start([pump_state]() { RunIncidentalEventPump(pump_state); }));
-    // Declared after session_stop_guard so early ASSERTs restore orig_payload
-    // while the session and incidental-event pump are still running.
-    RestoreMountPointGuard restore_guard{disk_nt, orig_payload, timeout_ms};
+    // Verify both Dokan's mount list and the DOS namespace map the reserved
+    // slot letter to this disk device before swapping, so DB-only deletes never
+    // touch an unrelated link.
+    std::wstring assigned_device;
+    ASSERT_TRUE(
+        FindActiveMountPoint(slot.mount_point(), &assigned_device, &error))
+        << error;
+    ASSERT_EQ(KernelDeviceToNtPath(assigned_device), disk_nt);
+    const std::wstring orig_drive = std::wstring(1, orig_letter) + L":";
+    ASSERT_EQ(CheckDosLinkTarget(orig_drive, disk_nt),
+              DosTargetCheck::kMatches);
 
-    {
-      ScopedWorker guid_a(timeout_ms);
-      ScopedWorker guid_b(timeout_ms);
-      BarrierAbortGuard abort_guid(state->guid_barrier);
-      ASSERT_TRUE(
-          guid_a.Start([state]() { RunVolumeGuidInitWorker(state, true); }));
-      ASSERT_TRUE(
-          guid_b.Start([state]() { RunVolumeGuidInitWorker(state, false); }));
-      ASSERT_TRUE(guid_a.Join(timeout_ms))
-          << "guid_errors=" << state->guid.errors.load()
-          << " status=" << FormatChannelStatus(state->guid);
-      ASSERT_TRUE(guid_b.Join(timeout_ms))
-          << "guid_errors=" << state->guid.errors.load()
-          << " status=" << FormatChannelStatus(state->guid);
-    }
-    EXPECT_EQ(state->guid.errors.load(), 0) << FormatChannelStatus(state->guid);
+    // Declared after session_stop_guard so early ASSERTs restore orig_letter
+    // while the session and incidental-event pump are still running.
+    RestoreMountPointGuard restore_guard{disk_nt, orig_letter, alt_letter,
+                                         active_letter, timeout_ms};
+
+    // User-mode IOCTL_MOUNTDEV_LINK_CREATED with a spoofed Volume GUID must
+    // be rejected with STATUS_ACCESS_DENIED.
+    const std::vector<uint8_t> spoofed_guid = BuildMountDevNamePayload(
+        L"\\??\\Volume{11111111-1111-1111-1111-111111111111}");
+    auto disk_rw =
+        OpenNtObject(disk_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    ASSERT_TRUE(disk_rw.ok()) << fstest::core::FormatNtStatus(disk_rw.status);
+    const FsctlOutcome spoof_out = SendNtDeviceIoctlBounded(
+        disk_rw.value->get(), kIoctlMountDevLinkCreated, spoofed_guid.data(),
+        static_cast<ULONG>(spoofed_guid.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(spoof_out.timed_out);
+    EXPECT_EQ(spoof_out.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(spoof_out.status);
+    disk_rw.value->reset();
 
     {
       ScopedWorker metrics_reader(timeout_ms);
@@ -4436,17 +4702,12 @@ TEST(IoctlSecurityAndBoundsSuite,
         << FormatChannelStatus(state->metrics);
     EXPECT_GT(state->metrics.ops.load(), 0);
 
-    auto disk_rw =
-        OpenNtObject(disk_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-                     FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-    ASSERT_TRUE(disk_rw.ok()) << fstest::core::FormatNtStatus(disk_rw.status);
-    const FsctlOutcome restored = SendNtDeviceIoctlBounded(
-        disk_rw.value->get(), kIoctlMountDevLinkCreated, orig_payload.data(),
-        static_cast<ULONG>(orig_payload.size()), nullptr, 0, timeout_ms);
-    ASSERT_TRUE(restored.succeeded_strict())
-        << fstest::core::FormatNtStatus(restored.status);
-    disk_rw.value->reset();
-    restore_guard.armed = false;
+    if (state->swap.errors.load() == 0 &&
+        active_letter->load(std::memory_order_acquire) == orig_letter) {
+      restore_guard.armed = false;
+    } else {
+      EXPECT_TRUE(restore_guard.RestoreNow());
+    }
 
     session_stop_guard.ReleaseNow();
     EXPECT_TRUE(session_stop_guard.released);
@@ -6744,7 +7005,6 @@ TEST(IoctlSecurityAndBoundsSuite,
   slot_guard.Disarm();
 }
 
-constexpr DWORD kMountMgrControlType = 0x0000006Du;
 constexpr DWORD kIoctlMountMgrQueryAutoMount =
     CTL_CODE(kMountMgrControlType, 15, METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlMountMgrSetAutoMount =

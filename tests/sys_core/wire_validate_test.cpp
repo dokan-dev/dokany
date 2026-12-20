@@ -368,4 +368,41 @@ TEST(WireValidateTest, ParseMountPointReparseTargetValidation) {
       kMountTag, &subst_off, &subst_bytes));
 }
 
+TEST(WireValidateTest, ValidateMountDevNameBoundariesAndAlignment) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint16_t kMaxU16 = std::numeric_limits<uint16_t>::max();
+  constexpr uint32_t kNameOff = 2u;
+
+  // Buffer shorter than name_offset fails even for zero-length names.
+  EXPECT_FALSE(DokanCoreValidateMountDevName(0u, kNameOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(1u, kNameOff, 0u));
+
+  // Zero-length name succeeds once buffer_len >= name_offset.
+  EXPECT_TRUE(DokanCoreValidateMountDevName(kNameOff, kNameOff, 0u));
+  EXPECT_TRUE(DokanCoreValidateMountDevName(64u, kNameOff, 0u));
+
+  // Odd UTF-16 byte lengths are always rejected, even when buffer is large.
+  EXPECT_FALSE(DokanCoreValidateMountDevName(64u, kNameOff, 1u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(64u, kNameOff, 3u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(kMaxU32, kNameOff, kMaxU16));
+
+  // Exact fit and overflow by 1 or 2 bytes.
+  EXPECT_TRUE(DokanCoreValidateMountDevName(4u, kNameOff, 2u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(3u, kNameOff, 2u));
+  EXPECT_TRUE(DokanCoreValidateMountDevName(kNameOff + 28u, kNameOff, 28u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(kNameOff + 27u, kNameOff, 28u));
+
+  // Largest even uint16_t (65534) at exact fit and 1 byte short.
+  EXPECT_TRUE(
+      DokanCoreValidateMountDevName(kNameOff + 65534u, kNameOff, 65534u));
+  EXPECT_FALSE(
+      DokanCoreValidateMountDevName(kNameOff + 65533u, kNameOff, 65534u));
+
+  // High buffer_len and name_offset near UINT32_MAX without wraparound.
+  EXPECT_TRUE(DokanCoreValidateMountDevName(kMaxU32, kMaxU32, 0u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(kMaxU32, kMaxU32, 2u));
+  EXPECT_TRUE(DokanCoreValidateMountDevName(kMaxU32, kMaxU32 - 2u, 2u));
+  EXPECT_FALSE(DokanCoreValidateMountDevName(kMaxU32 - 1u, kMaxU32, 0u));
+}
+
 }  // namespace

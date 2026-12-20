@@ -60,6 +60,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Security - Restrict `IOCTL_MOUNTDEV_LINK_CREATED` and
+  `IOCTL_MOUNTDEV_LINK_DELETED` in `DiskDeviceControl` (`sys/device.c`) to
+  `KernelMode` callers (user-mode callers now fail with
+  `STATUS_ACCESS_DENIED` before `MOUNTDEV_NAME` parsing), validate even-length
+  UTF-16 `MOUNTDEV_NAME` framing via `DokanCoreValidateMountDevName`
+  (`sys/core/wire_validate.{h,c}`), and bound `PersistentSymbolicLinkName` to
+  `<= MAXIMUM_REPARSE_DATA_BUFFER_SIZE` even bytes (#1401, #1409).
 - Kernel / Library - Harden Mount Manager directory reparse mount points:
   enforce caller ACLs via `OBJ_FORCE_ACCESS_CHECK` (omitting backup intent for
   non-privileged callers), open directories synchronously
