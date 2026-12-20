@@ -64,40 +64,44 @@ DokanExceptionFilter(__in PIRP Irp, __in PEXCEPTION_POINTERS ExceptionPointer) {
 NTSTATUS
 DokanExceptionHandler(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
                       __in NTSTATUS ExceptionCode) {
-  NTSTATUS status;
+  NTSTATUS status = ExceptionCode;
 
-  status = ExceptionCode;
-
-  if (Irp) {
-
-    PDokanVCB Vcb = NULL;
-    PIO_STACK_LOCATION IrpSp;
-
-    IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    Vcb = (PDokanVCB)DeviceObject->DeviceExtension;
-
-    if (NULL == Vcb) {
-      status = STATUS_INVALID_PARAMETER;
-    } else if (Vcb->Identifier.Type != VCB) {
-      status = STATUS_INVALID_PARAMETER;
-    } else if (IsUnmountPendingVcb(Vcb)) {
-      status = STATUS_NO_SUCH_DEVICE;
-    }
-
-    if (status == STATUS_PENDING) {
-      goto errorout;
-    }
-
-    Irp->IoStatus.Information = 0;
-    DokanCompleteIrpRequest(Irp, status);
+  if (Irp == NULL) {
+    return STATUS_INVALID_PARAMETER;
   }
 
-  else {
-
+  if (DeviceObject == NULL) {
     status = STATUS_INVALID_PARAMETER;
+  } else if (DeviceObject->DeviceExtension != NULL) {
+    FSD_IDENTIFIER_TYPE deviceType =
+        GetIdentifierType(DeviceObject->DeviceExtension);
+    if (deviceType == VCB) {
+      PDokanVCB vcb = (PDokanVCB)DeviceObject->DeviceExtension;
+      if (IsUnmountPendingVcb(vcb)) {
+        status = STATUS_NO_SUCH_DEVICE;
+      }
+    } else if (deviceType != DGL && deviceType != DCB) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+  } else {
+    // FsDiskDeviceObject and FsCdDeviceObject have no DeviceExtension;
+    // preserve ExceptionCode for those control devices.
+    PDEVICE_OBJECT globalDev = (PDEVICE_OBJECT)ReadPointerAcquire(
+        (PVOID const volatile *)&g_DokanGlobalDeviceObject);
+    PDOKAN_GLOBAL dokanGlobal =
+        (globalDev != NULL) ? (PDOKAN_GLOBAL)globalDev->DeviceExtension : NULL;
+    if (dokanGlobal == NULL ||
+        (DeviceObject != dokanGlobal->FsDiskDeviceObject &&
+         DeviceObject != dokanGlobal->FsCdDeviceObject)) {
+      status = STATUS_INVALID_PARAMETER;
+    }
   }
 
-errorout:
+  if (status == STATUS_PENDING) {
+    return status;
+  }
 
+  Irp->IoStatus.Information = 0;
+  DokanCompleteIrpRequest(Irp, status);
   return status;
 }

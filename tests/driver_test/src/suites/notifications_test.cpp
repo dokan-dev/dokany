@@ -4638,5 +4638,129 @@ TEST(NotificationSuite, NetworkDriveChildExitAfterUnmountBroadcastsRemove) {
   StopListenerAndExpectClean(&listener);
 }
 
+bool IsTransientResourceError(DWORD err) {
+  return err == ERROR_NO_SYSTEM_RESOURCES || err == ERROR_NOT_ENOUGH_MEMORY ||
+         err == ERROR_OUTOFMEMORY;
+}
+
+bool ProbeDirectoryExistsWithRetry(const std::wstring &path) {
+  for (int probe = 0; probe < 8; ++probe) {
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+      return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    }
+    if (!IsTransientResourceError(::GetLastError())) {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool RenameDirectoryWithResourceRetry(const std::wstring &src,
+                                      const std::wstring &dst,
+                                      DWORD *last_err_out) {
+  // Retry briefly if Low Resources Simulation injects a transient pool failure
+  // on the rename IRP itself; a leaked Fcb->MainResource would deadlock rather
+  // than return a transient resource error. If a prior attempt committed the
+  // user-mode rename before a kernel completion allocation fault, a retry may
+  // observe ERROR_FILE_NOT_FOUND while dst already exists.
+  bool saw_resource_error = false;
+  DWORD last_err = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    if (::MoveFileExW(src.c_str(), dst.c_str(), 0) != FALSE) {
+      *last_err_out = ERROR_SUCCESS;
+      return true;
+    }
+    last_err = ::GetLastError();
+    if (IsTransientResourceError(last_err)) {
+      saw_resource_error = true;
+      continue;
+    }
+    if (saw_resource_error && last_err == ERROR_FILE_NOT_FOUND &&
+        ProbeDirectoryExistsWithRetry(dst)) {
+      *last_err_out = ERROR_SUCCESS;
+      return true;
+    }
+    break;
+  }
+  *last_err_out = last_err;
+  return false;
+}
+
+// Exercises repeated ReadDirectoryChangesW registrations, cancellations, and a
+// subsequent rename of the watched directory. Under standard Driver Verifier
+// this is a non-fault-injected smoke test of the notify registration/cancel
+// lifecycle; it also tolerates transient pool-exhaustion errors when run
+// manually with Low Resources Simulation enabled.
+TEST(NotificationSuite,
+     RepeatedNotifyRegistrationAllowsSubsequentDirectoryRename) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"NotifySehVol");
+  fs->SeedDirectory(L"\\watch_seh");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring watch_path = mount.Path(L"watch_seh");
+  constexpr int kIterations = 64;
+  int armed_count = 0;
+  int cancelled_count = 0;
+  for (int i = 0; i < kIterations; ++i) {
+    UniqueHandle watch_h = OpenWatchDir(watch_path);
+    if (!watch_h.valid()) {
+      const DWORD open_err = ::GetLastError();
+      ASSERT_TRUE(IsTransientResourceError(open_err))
+          << "iter=" << i
+          << " OpenWatchDir failed: " << FormatWin32Error(open_err);
+      continue;
+    }
+
+    AsyncRequestGuard guard;
+    guard.handle = watch_h.get();
+    guard.req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+    ASSERT_TRUE(guard.req->valid());
+
+    if (!ArmWatcher(
+            guard.req.get(), watch_h.get(), /*subtree=*/true,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)) {
+      const DWORD err = ::GetLastError();
+      EXPECT_TRUE(IsTransientResourceError(err))
+          << "iter=" << i << " unexpected ReadDirectoryChangesW failure: "
+          << FormatWin32Error(err);
+      continue;
+    }
+    ++armed_count;
+    guard.CancelAndDrain();
+    ASSERT_NE(guard.req, nullptr)
+        << "iter=" << i << " cancelled watcher timed out during drain";
+    const auto io_status = static_cast<NTSTATUS>(guard.req->ov.Internal);
+    const ULONG_PTR bytes = guard.req->ov.InternalHigh;
+    if (io_status == STATUS_CANCELLED && bytes == 0u) {
+      ++cancelled_count;
+    } else if (!(io_status == STATUS_SUCCESS && bytes == 0u) &&
+               io_status != STATUS_INSUFFICIENT_RESOURCES &&
+               io_status != STATUS_NO_MEMORY) {
+      ADD_FAILURE() << "iter=" << i << " unexpected async completion: "
+                    << FormatNtStatus(io_status) << " (bytes=" << bytes << ")";
+    }
+  }
+  EXPECT_GT(armed_count, 0)
+      << "No ReadDirectoryChangesW registration succeeded across "
+      << kIterations << " iterations";
+  EXPECT_GT(cancelled_count, 0)
+      << "No ReadDirectoryChangesW cancellation completed cleanly across "
+      << armed_count << " armed iterations";
+
+  const std::wstring renamed_path = mount.Path(L"watch_seh_renamed");
+  DWORD last_err = ERROR_SUCCESS;
+  EXPECT_TRUE(
+      RenameDirectoryWithResourceRetry(watch_path, renamed_path, &last_err))
+      << "MoveFileExW failed after notify loop: " << FormatWin32Error(last_err);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test
