@@ -1995,6 +1995,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   dcb = dokanControl->Dcb;
   DokanCommitDcbAuthContext(dcb, &authContext);
+  if (DokanIsNetworkFileSystem(deviceType) &&
+      parsed.VolumeSecurityDescriptor != NULL) {
+    dcb->VolumeSecurityDescriptor = parsed.VolumeSecurityDescriptor;
+    parsed.VolumeSecurityDescriptor = NULL;
+  }
   dokanControl->MountOptions = parsed.Header.Flags;
   dcb->MountOptions = parsed.Header.Flags;
   dcb->DispatchDriverLogs =

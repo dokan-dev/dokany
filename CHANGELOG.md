@@ -277,6 +277,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel - Apply `DOKAN_OPTIONS.VolumeSecurityDescriptor` to the named network
+  redirector volume device for `DOKAN_OPTION_NETWORK` mounts before publication
+  instead of discarding it on the unnamed placeholder disk device (#1401).
 - Kernel / Testing - Preserve staged large-write `DRIVER_CONTEXT_EVENT`
   payloads across recoverable `FSCTL_EVENT_WRITE` failures (freeing only on
   transfer success or inline cancel reclaim), reject chained or undersized

@@ -9224,5 +9224,287 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_TRUE(st->close_ok.load(std::memory_order_acquire));
 }
 
+bool QueryCurrentProcessUserSidString(std::vector<uint8_t> *sid_bytes_out,
+                                      std::wstring *sid_string_out,
+                                      std::string *error_out) {
+  HANDLE raw_tok = nullptr;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_tok) ==
+      FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle tok(raw_tok);
+  if (!QueryTokenUserSidBytes(tok.get(), sid_bytes_out)) {
+    *error_out = "QueryTokenUserSidBytes failed";
+    return false;
+  }
+  LPWSTR sid_str = nullptr;
+  if (::ConvertSidToStringSidW(sid_bytes_out->data(), &sid_str) == FALSE ||
+      sid_str == nullptr) {
+    *error_out = "ConvertSidToStringSidW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *sid_string_out = sid_str;
+  ::LocalFree(sid_str);
+  return true;
+}
+
+void VerifyDeviceDaclMatchesSystemAndOwner(
+    const std::wstring &device_nt, const std::vector<uint8_t> &owner_sid,
+    const std::vector<uint8_t> &sys_sid, bool owner_is_system) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQuerySecurityObject, nullptr);
+
+  auto dev = OpenNtObject(device_nt, READ_CONTROL | SYNCHRONIZE, kShareAll,
+                          FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(dev.ok()) << "OpenNtObject(" << device_nt.size()
+                        << " chars) failed: "
+                        << fstest::core::FormatNtStatus(dev.status);
+
+  ULONG needed = 0;
+  NTSTATUS st = ntdll.NtQuerySecurityObject(
+      dev.value->get(), DACL_SECURITY_INFORMATION, nullptr, 0, &needed);
+  ASSERT_EQ(st, STATUS_BUFFER_TOO_SMALL) << fstest::core::FormatNtStatus(st);
+  ASSERT_GT(needed, 0u);
+
+  std::vector<uint8_t> sd_buf(needed, 0u);
+  st = ntdll.NtQuerySecurityObject(dev.value->get(), DACL_SECURITY_INFORMATION,
+                                   sd_buf.data(), needed, &needed);
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+
+  BOOL dacl_present = FALSE;
+  BOOL dacl_defaulted = FALSE;
+  PACL dacl = nullptr;
+  ASSERT_NE(::GetSecurityDescriptorDacl(sd_buf.data(), &dacl_present, &dacl,
+                                        &dacl_defaulted),
+            FALSE);
+  ASSERT_NE(dacl_present, FALSE);
+  ASSERT_NE(dacl, nullptr);
+  const DWORD expected_aces = owner_is_system ? 1u : 2u;
+  ASSERT_EQ(dacl->AceCount, expected_aces)
+      << "Expected custom DACL (SYSTEM + owner) on network volume device";
+
+  bool saw_system = false;
+  bool saw_owner = false;
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    PVOID ace_raw = nullptr;
+    ASSERT_NE(::GetAce(dacl, i, &ace_raw), FALSE);
+    const auto *hdr = static_cast<const ACE_HEADER *>(ace_raw);
+    ASSERT_EQ(hdr->AceType, ACCESS_ALLOWED_ACE_TYPE);
+    const auto *ace = static_cast<const ACCESS_ALLOWED_ACE *>(ace_raw);
+    PSID ace_sid = const_cast<DWORD *>(&ace->SidStart);
+    ASSERT_NE(::IsValidSid(ace_sid), FALSE);
+    const DWORD ace_sid_len = ::GetLengthSid(ace_sid);
+    std::vector<uint8_t> ace_sid_bytes(
+        reinterpret_cast<const uint8_t *>(ace_sid),
+        reinterpret_cast<const uint8_t *>(ace_sid) + ace_sid_len);
+    const bool is_sys = SidBytesEqual(ace_sid_bytes, sys_sid);
+    const bool is_owner = SidBytesEqual(ace_sid_bytes, owner_sid);
+    if (is_sys) {
+      saw_system = true;
+    }
+    if (is_owner) {
+      saw_owner = true;
+    }
+    if (!is_sys && !is_owner) {
+      ADD_FAILURE() << "Unexpected SID in network volume device DACL";
+    }
+  }
+  EXPECT_TRUE(saw_system);
+  EXPECT_TRUE(saw_owner);
+}
+
+bool BuildAliasedAndPaddedSelfRelativeSd(const std::vector<uint8_t> &owner_sid,
+                                         const void *source_sd,
+                                         std::vector<uint8_t> *out_sd) {
+  BOOL dacl_present = FALSE;
+  BOOL dacl_defaulted = FALSE;
+  PACL dacl = nullptr;
+  if (::GetSecurityDescriptorDacl(const_cast<void *>(source_sd), &dacl_present,
+                                  &dacl, &dacl_defaulted) == FALSE ||
+      !dacl_present || dacl == nullptr) {
+    return false;
+  }
+  const DWORD sid_len = static_cast<DWORD>(owner_sid.size());
+  const DWORD dacl_len = dacl->AclSize;
+  const DWORD owner_off = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
+  // Intentionally alias Owner == Group and add 8 bytes of padding before Dacl.
+  const DWORD dacl_off = ((owner_off + sid_len + 7u) & ~7u) + 8u;
+  const DWORD total_len = dacl_off + dacl_len;
+  out_sd->assign(total_len, 0u);
+  auto *hdr = reinterpret_cast<SECURITY_DESCRIPTOR_RELATIVE *>(out_sd->data());
+  hdr->Revision = SECURITY_DESCRIPTOR_REVISION;
+  hdr->Control = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED;
+  hdr->Owner = owner_off;
+  hdr->Group = owner_off;
+  hdr->Dacl = dacl_off;
+  std::memcpy(out_sd->data() + owner_off, owner_sid.data(), sid_len);
+  std::memcpy(out_sd->data() + dacl_off, dacl, dacl_len);
+  return ::IsValidSecurityDescriptor(out_sd->data()) != FALSE;
+}
+
+bool ExpectNtOpenAccessDenied(const std::wstring &nt_path, const char *what,
+                              std::string *detail_out) {
+  auto res = OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  if (res.ok()) {
+    *detail_out = std::string(what) + " open unexpectedly succeeded";
+    return false;
+  }
+  if (res.status != STATUS_ACCESS_DENIED) {
+    *detail_out = std::string(what) + " open returned " +
+                  fstest::core::FormatNtStatus(res.status) +
+                  " instead of STATUS_ACCESS_DENIED";
+    return false;
+  }
+  return true;
+}
+
+void VerifyPrincipalDeniedOnNetworkVolume(const char *label, HANDLE token,
+                                          const std::wstring &device_nt,
+                                          const std::wstring &drive_file_nt,
+                                          const std::wstring &unc_file_nt,
+                                          DWORD timeout_ms) {
+  RunImpersonatedCheck(
+      label, token, /*is_primary=*/true, timeout_ms,
+      [device_nt, drive_file_nt, unc_file_nt](std::string *detail_out) {
+        return ExpectNtOpenAccessDenied(device_nt, "network volume device",
+                                        detail_out) &&
+               ExpectNtOpenAccessDenied(drive_file_nt, "drive-letter file",
+                                        detail_out) &&
+               ExpectNtOpenAccessDenied(unc_file_nt, "UNC/MUP file",
+                                        detail_out);
+      });
+}
+
+// Verifies VolumeSecurityDescriptor on DOKAN_NETWORK_FILE_SYSTEM mounts is
+// applied to the named \Device\DokanRedirector3{GUID} volume device object
+// before publication, allowing owner/MUP access while denying disallowed
+// secondary principals.
+TEST(IoctlSecurityAndBoundsSuite,
+     NetworkVolumeAppliesCustomVolumeSecurityDescriptor) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::vector<uint8_t> owner_sid;
+  std::wstring owner_sid_str;
+  std::string error;
+  ASSERT_TRUE(
+      QueryCurrentProcessUserSidString(&owner_sid, &owner_sid_str, &error))
+      << error;
+
+  std::array<BYTE, SECURITY_MAX_SID_SIZE> sys_sid_buf{};
+  DWORD sys_sid_len = static_cast<DWORD>(sys_sid_buf.size());
+  ASSERT_NE(::CreateWellKnownSid(WinLocalSystemSid, nullptr, sys_sid_buf.data(),
+                                 &sys_sid_len),
+            FALSE);
+  std::vector<uint8_t> sys_sid(sys_sid_buf.begin(),
+                               sys_sid_buf.begin() + sys_sid_len);
+  const bool owner_is_system = SidBytesEqual(owner_sid, sys_sid);
+
+  const std::wstring sddl =
+      owner_is_system ? std::wstring(L"D:P(A;;GA;;;SY)")
+                      : (L"D:P(A;;GA;;;SY)(A;;GA;;;" + owner_sid_str + L")");
+  auto sd = fstest::core::SddlToSecurityDescriptor(sddl);
+  ASSERT_TRUE(sd.ok()) << fstest::core::FormatWin32Error(sd.error);
+  const DWORD sd_len = ::GetSecurityDescriptorLength(sd.value->get());
+  ASSERT_GT(sd_len, 0u);
+
+  auto fs = ControllableFs::Create(L"NetDaclVol");
+  const std::string kPayload = "network-volume-dacl-ok";
+  fs->SeedFile(L"\\net_sec_probe.txt",
+               std::vector<uint8_t>(kPayload.begin(), kPayload.end()));
+
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  cfg.extra_options = DOKAN_OPTION_NETWORK;
+  cfg.unc_name = MakeUniqueUncName(L"netdacl");
+  cfg.volume_security_descriptor.resize(sd_len);
+  std::memcpy(cfg.volume_security_descriptor.data(), sd.value->get(), sd_len);
+
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  ASSERT_NE(kernel_device.find(L"DokanRedirector"), std::wstring::npos);
+  const std::wstring device_nt = KernelDeviceToNtPath(kernel_device);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyDeviceDaclMatchesSystemAndOwner(
+      device_nt, owner_sid, sys_sid, owner_is_system));
+
+  // Owner file operations succeed via both drive-letter and MUP/UNC paths.
+  const std::wstring drive_file = mount.Path(L"net_sec_probe.txt");
+  auto drive_read = fstest::core::ReadFileContents(drive_file);
+  ASSERT_TRUE(drive_read.ok())
+      << fstest::core::FormatWin32Error(drive_read.error);
+  EXPECT_EQ(*drive_read.value, kPayload);
+
+  const std::wstring unc_file = L"\\" + cfg.unc_name + L"\\net_sec_probe.txt";
+  auto unc_read = fstest::core::ReadFileContents(unc_file);
+  ASSERT_TRUE(unc_read.ok()) << fstest::core::FormatWin32Error(unc_read.error);
+  EXPECT_EQ(*unc_read.value, kPayload);
+
+  const std::wstring drive_file_nt = fstest::core::VerbatimToNtPath(drive_file);
+  const std::wstring unc_file_nt =
+      L"\\??\\UNC" + cfg.unc_name + L"\\net_sec_probe.txt";
+
+  // Restricted token whose restricting SIDs (BA/WD/BU/RC) omit SYSTEM and the
+  // owner SID must receive STATUS_ACCESS_DENIED on the device and file paths.
+  {
+    fstest::core::UniqueHandle restricted;
+    ASSERT_TRUE(CreateTrueRestrictedToken(&restricted, &error)) << error;
+    ASSERT_NO_FATAL_FAILURE(VerifyPrincipalDeniedOnNetworkVolume(
+        "restricted_token_network_dacl", restricted.get(), device_nt,
+        drive_file_nt, unc_file_nt, timeout_ms));
+  }
+
+  // Distinct unprivileged local user (when configured) must also be denied.
+  const TestConfig &test_cfg = GetTestConfig();
+  if (!test_cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(test_cfg, &password));
+    fstest::core::UniqueHandle user_tok;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(test_cfg.unprivileged_user, password,
+                                           &user_tok, &error))
+        << error;
+    std::vector<uint8_t> user_sid;
+    ASSERT_TRUE(QueryTokenUserSidBytes(user_tok.get(), &user_sid));
+    ASSERT_FALSE(SidBytesEqual(user_sid, owner_sid));
+    ASSERT_NO_FATAL_FAILURE(VerifyPrincipalDeniedOnNetworkVolume(
+        "unprivileged_user_network_dacl", user_tok.get(), device_nt,
+        drive_file_nt, unc_file_nt, timeout_ms));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // Verify a self-relative SD with aliased Owner/Group offsets and internal
+  // padding before the DACL is transferred intact without re-sizing or OOB
+  // reads.
+  MountConfig aliased_cfg;
+  aliased_cfg.kind = MountKind::kDriveLetter;
+  aliased_cfg.extra_options = DOKAN_OPTION_NETWORK;
+  aliased_cfg.unc_name = MakeUniqueUncName(L"netdacl_alias");
+  ASSERT_TRUE(BuildAliasedAndPaddedSelfRelativeSd(
+      owner_sid, sd.value->get(), &aliased_cfg.volume_security_descriptor));
+
+  auto aliased_fs = ControllableFs::Create(L"NetDaclAliasVol");
+  ScopedMount aliased_mount;
+  ASSERT_TRUE(aliased_mount.Mount(aliased_fs, aliased_cfg, &error)) << error;
+  ASSERT_TRUE(
+      WaitForDispatchReady(aliased_fs, aliased_mount, timeout_ms, &error))
+      << error;
+  std::wstring aliased_dev;
+  ASSERT_TRUE(
+      FindActiveMountPoint(aliased_mount.mount_point(), &aliased_dev, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(VerifyDeviceDaclMatchesSystemAndOwner(
+      KernelDeviceToNtPath(aliased_dev), owner_sid, sys_sid, owner_is_system));
+  ASSERT_TRUE(aliased_mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

@@ -575,6 +575,10 @@ VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
   }
   DokanDisableDeviceInterfacesAndSymlink(Dcb);
   FreeDcbNames(Dcb);
+  if (Dcb->VolumeSecurityDescriptor != NULL) {
+    DokanFree(Dcb->VolumeSecurityDescriptor);
+    Dcb->VolumeSecurityDescriptor = NULL;
+  }
   PIO_WORKITEM deferredWorkItem = (PIO_WORKITEM)InterlockedExchangePointer(
       (PVOID volatile *)&Dcb->DeferredReleaseWorkItem, NULL);
   if (deferredWorkItem != NULL) {
@@ -1792,9 +1796,9 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
       __leave;
     }
 
-    if (VolumeSecurityDescriptor != NULL) {
-      status = DokanSetVolumeSecurity(diskDeviceObject,
-                                      VolumeSecurityDescriptor);
+    if (VolumeSecurityDescriptor != NULL && !isNetworkFileSystem) {
+      status =
+          DokanSetVolumeSecurity(diskDeviceObject, VolumeSecurityDescriptor);
 
       if (!NT_SUCCESS(status)) {
         DokanLogError(&logger, status,

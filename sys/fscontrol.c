@@ -1406,6 +1406,18 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
+    if (isNetworkFileSystem && dcb->VolumeSecurityDescriptor != NULL) {
+      status = DokanSetVolumeSecurity(volDeviceObject,
+                                      dcb->VolumeSecurityDescriptor);
+      if (!NT_SUCCESS(status)) {
+        DokanLogError(&logger, status,
+                      L"Failed to set network volume security descriptor.");
+        __leave;
+      }
+      DokanLogInfo(&logger,
+                   L"Set network volume security descriptor successfully.");
+    }
+
     vcb = volDeviceObject->DeviceExtension;
     vcb->Identifier.Type = VCB;
     vcb->Identifier.Size = sizeof(DokanVCB);
