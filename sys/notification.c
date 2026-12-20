@@ -42,6 +42,8 @@ FSCTL_EVENT_PROCESS_N_PULL:
     DokanEnqueueOrPullEvents -> DokanPullEventsLocked
 */
 
+#include "core/path_rules.h"
+#include "core/wire_validate.h"
 #include "dokan.h"
 #include "network.h"
 #include "util/fcb.h"
@@ -1035,6 +1037,28 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
 }
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
+NTSTATUS DokanAuthorizeMountPointListCaller(
+    __in PREQUEST_CONTEXT RequestContext, __out PBOOLEAN IsPrivileged) {
+  *IsPrivileged = FALSE;
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    *IsPrivileged = TRUE;
+    return STATUS_SUCCESS;
+  }
+
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  PACCESS_TOKEN token = NULL;
+  SeCaptureSubjectContext(&subjectContext);
+  BOOLEAN privileged = IsCallerPrivilegedSubjectContext(
+      &subjectContext, RequestContext->Irp->RequestorMode, &token);
+  SeReleaseSubjectContext(&subjectContext);
+
+  if (token == NULL) {
+    return STATUS_ACCESS_DENIED;
+  }
+  *IsPrivileged = privileged;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS CopyTokenUserSid(__in PACCESS_TOKEN Token,
                                  _Out_writes_bytes_to_(BufferSize, *LengthOut)
                                      PUCHAR Buffer,
@@ -1429,21 +1453,17 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
                                                 szMountPoint);
 
   RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
-  RtlStringCchCopyW(dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH,
-                    L"\\DosDevices\\");
-  if ((szMountPoint->Length / sizeof(WCHAR)) < 4) {
-    dokanControl.MountPoint[12] = towupper(szMountPoint->Buffer[0]);
-    dokanControl.MountPoint[13] = L':';
-    dokanControl.MountPoint[14] = L'\0';
-  } else {
-    if ((szMountPoint->Length % sizeof(WCHAR)) != 0 ||
-        szMountPoint->Length >=
-            sizeof(dokanControl.MountPoint) - 12 * sizeof(WCHAR)) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Mount point buffer has invalid size");
-      return STATUS_BUFFER_OVERFLOW;
-    }
-    RtlCopyMemory(&dokanControl.MountPoint[12], szMountPoint->Buffer,
-                  szMountPoint->Length);
+  if (!DokanCoreValidateCountedUtf16LE((const uint8_t *)szMountPoint->Buffer,
+                                       szMountPoint->Length,
+                                       /*allow_empty=*/false) ||
+      !DokanCoreNormalizeMountPoint(
+          (const uint16_t *)szMountPoint->Buffer, szMountPoint->Length,
+          /*allow_empty=*/false, /*strict_dir_syntax=*/true,
+          (uint16_t *)dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH, NULL,
+          NULL)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Mount point is malformed or exceeds maximum length");
+    return STATUS_BUFFER_OVERFLOW;
   }
 
   // FindMountEntry enforces session scoping for session-scoped mounts

@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/nt_object_directory.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -1250,9 +1251,9 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
 
   // Malformed MountPoint validation on \\.\Dokan_3 (odd byte length >= 8 and
   // declared Length exceeding the passed DOKAN_UNICODE_STRING_INTERMEDIATE).
-  // Short odd lengths (< 8) currently bypass the alignment check in
-  // DokanGlobalEventRelease; see
-  // GlobalEventReleaseRejectsShortOddMountPointLength (GAP-05, #1401).
+  // Short odd and zero lengths (< 8) are covered by
+  // GlobalEventReleaseRejectsShortOddMountPointLength and
+  // GlobalEventReleaseRejectsZeroMountPointLength.
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
   const wchar_t long_mp[] = L"C:\\mnt\\dok";
@@ -1351,14 +1352,10 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
   EXPECT_EQ(admin_out.information, 0u);
 }
 
-// Known dokan3.sys validation bug tracked as GAP-05 (#1401) in
-// baselines/dokan_driver.json: DokanGlobalEventRelease's short drive branch
-// checks (szMountPoint->Length / sizeof(WCHAR)) < 4 before checking
-// Length == 0 or (szMountPoint->Length % sizeof(WCHAR)) != 0, so Length == 0
-// and odd byte lengths in {1, 3, 5, 7} bypass validation and release the drive
-// named by Buffer[0]. Pins STATUS_BUFFER_OVERFLOW to match the existing
-// Length >= 8 odd-length check in EventReleaseRejectsUnauthorizedCallers (if a
-// fix returns STATUS_INVALID_PARAMETER instead, update both together).
+// Verifies DokanGlobalEventRelease rejects zero and short odd byte lengths
+// ({1, 3, 5, 7}) via DokanCoreValidateCountedUtf16LE without touching the
+// active mount. Pins STATUS_BUFFER_OVERFLOW to match the Length >= 8 odd-length
+// check in EventReleaseRejectsUnauthorizedCallers.
 void AssertGlobalEventReleaseRejectsShortLength(USHORT declared_len,
                                                 DWORD timeout_ms) {
   SCOPED_TRACE("declared_len=" + std::to_string(declared_len));
@@ -6565,10 +6562,14 @@ TEST(IoctlSecurityAndBoundsSuite,
     GUID base_guid;
     ULONG64 flags;
   };
+  // Include DOKAN_EVENT_CURRENT_SESSION so the non-MountManager global mount
+  // privilege gate does not mask the BaseVolumeGuid and debug-flag gates.
   const std::array<PrivilegedStartCase, 3> privileged_cases = {{
-      {"filtered_admin_custom_guid", kCustomGuid, 0ULL},
-      {"filtered_admin_debug_lock", GUID{}, DOKAN_EVENT_DEBUG_LOCK},
-      {"filtered_admin_debug_oplocks", GUID{}, DOKAN_EVENT_DEBUG_OPLOCKS},
+      {"filtered_admin_custom_guid", kCustomGuid, DOKAN_EVENT_CURRENT_SESSION},
+      {"filtered_admin_debug_lock", GUID{},
+       DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_DEBUG_LOCK},
+      {"filtered_admin_debug_oplocks", GUID{},
+       DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_DEBUG_OPLOCKS},
   }};
   for (const auto &tc : privileged_cases) {
     RunImpersonatedCheck(
@@ -7549,6 +7550,1287 @@ TEST(IoctlSecurityAndBoundsSuite,
       << error;
   ASSERT_EQ(verified_final, initial_auto_mount);
   restore_guard.restored = true;
+}
+
+std::vector<uint8_t> PackGlobalReleaseName(const wchar_t *chars,
+                                           size_t char_count) {
+  const USHORT byte_len = static_cast<USHORT>(char_count * sizeof(WCHAR));
+  const USHORT max_len =
+      static_cast<USHORT>(byte_len + static_cast<USHORT>(sizeof(WCHAR)));
+  std::vector<uint8_t> buf(
+      FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) + max_len, 0);
+  auto *str = reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(buf.data());
+  str->Length = byte_len;
+  str->MaximumLength = max_len;
+  if (byte_len > 0) {
+    std::memcpy(str->Buffer, chars, byte_len);
+  }
+  return buf;
+}
+
+bool MountPointListContains(const std::vector<uint8_t> &raw, ULONG bytes,
+                            const std::wstring &expected_dos_mount) {
+  ULONG offset = 0;
+  while (offset + sizeof(EVENT_MOUNT_POINT_INFO) <= bytes) {
+    const auto *entry =
+        reinterpret_cast<const EVENT_MOUNT_POINT_INFO *>(raw.data() + offset);
+    if (entry->StructSize < sizeof(EVENT_MOUNT_POINT_INFO) ||
+        entry->StructSize > bytes - offset) {
+      break;
+    }
+    if (entry->MountPointLength > 0 &&
+        (entry->MountPointLength % sizeof(WCHAR)) == 0 &&
+        entry->MountPointOffset >= entry->StructSize &&
+        entry->MountPointOffset <= bytes - offset &&
+        entry->MountPointLength <= bytes - offset - entry->MountPointOffset) {
+      const auto *mp = reinterpret_cast<const wchar_t *>(
+          raw.data() + offset + entry->MountPointOffset);
+      std::wstring current(mp, entry->MountPointLength / sizeof(WCHAR));
+      if (::_wcsicmp(current.c_str(), expected_dos_mount.c_str()) == 0) {
+        return true;
+      }
+    }
+    if (entry->NextEntryOffset == 0 ||
+        entry->NextEntryOffset > bytes - offset) {
+      break;
+    }
+    offset += entry->NextEntryOffset;
+  }
+  return false;
+}
+
+bool HasGlobalSymbolicLinkTarget(const std::wstring &dos_name,
+                                 const std::wstring &expected_target,
+                                 std::string *error_out) {
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(L"\\GLOBAL??", &entries, error_out)) {
+    return false;
+  }
+  const std::wstring expected_entry = dos_name + L" -> " + expected_target;
+  for (const auto &entry : entries) {
+    if (::_wcsicmp(entry.c_str(), expected_entry.c_str()) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CheckGlobalSymbolicLinkAbsent(const std::wstring &dos_name,
+                                   std::string *error_out) {
+  error_out->clear();
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(L"\\GLOBAL??", &entries, error_out)) {
+    return false;
+  }
+  const std::wstring prefix = dos_name + L" -> ";
+  for (const auto &entry : entries) {
+    if (::_wcsicmp(entry.c_str(), dos_name.c_str()) == 0 ||
+        (entry.size() >= prefix.size() &&
+         ::_wcsnicmp(entry.c_str(), prefix.c_str(), prefix.size()) == 0)) {
+      *error_out = "unexpected entry: " + fstest::core::WideToUtf8(entry);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool RunSession0ScheduledTaskHelper(const std::string &principal_sid,
+                                    const std::wstring &task_tag,
+                                    const std::wstring &helper_mode,
+                                    const std::wstring &extra_args,
+                                    DWORD timeout_ms, std::string *detail_out);
+
+bool DeleteVerifiedGlobalNtSymbolicLink(const std::wstring &dos_name,
+                                        const std::wstring &expected_target,
+                                        bool ok_if_absent,
+                                        std::string *error_out) {
+  using NtOpenSymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(PHANDLE, ACCESS_MASK, fstest::nt::ObjectAttributes *);
+  using NtQuerySymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(HANDLE, fstest::nt::UnicodeString *, PULONG);
+  using NtMakeTemporaryObjectFn = NTSTATUS(NTAPI *)(HANDLE);
+  constexpr ACCESS_MASK kSymbolicLinkQuery = 0x0001u;
+
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    *error_out = "GetModuleHandleW(ntdll.dll) failed";
+    return false;
+  }
+  const FARPROC open_raw = ::GetProcAddress(ntdll, "NtOpenSymbolicLinkObject");
+  const FARPROC query_raw =
+      ::GetProcAddress(ntdll, "NtQuerySymbolicLinkObject");
+  const FARPROC temp_raw = ::GetProcAddress(ntdll, "NtMakeTemporaryObject");
+  if (open_raw == nullptr || query_raw == nullptr || temp_raw == nullptr) {
+    *error_out = "Failed to resolve Nt*SymbolicLinkObject APIs";
+    return false;
+  }
+  NtOpenSymbolicLinkObjectFn open_fn = nullptr;
+  NtQuerySymbolicLinkObjectFn query_fn = nullptr;
+  NtMakeTemporaryObjectFn temp_fn = nullptr;
+  static_assert(sizeof(open_fn) == sizeof(FARPROC));
+  static_assert(sizeof(query_fn) == sizeof(FARPROC));
+  static_assert(sizeof(temp_fn) == sizeof(FARPROC));
+  std::memcpy(&open_fn, &open_raw, sizeof(open_fn));
+  std::memcpy(&query_fn, &query_raw, sizeof(query_fn));
+  std::memcpy(&temp_fn, &temp_raw, sizeof(temp_fn));
+
+  std::wstring nt_name = L"\\GLOBAL??\\" + dos_name;
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(nt_name.data(), nt_name.size());
+  fstest::nt::ObjectAttributes oa{};
+  oa.object_name = &us;
+  oa.attributes = fstest::nt::kObjCaseInsensitive;
+  HANDLE raw_handle = nullptr;
+  const NTSTATUS open_st =
+      open_fn(&raw_handle, kSymbolicLinkQuery | DELETE, &oa);
+  if (open_st == STATUS_OBJECT_NAME_NOT_FOUND) {
+    if (ok_if_absent) {
+      return true;
+    }
+    *error_out =
+        "NtOpenSymbolicLinkObject returned STATUS_OBJECT_NAME_NOT_FOUND";
+    return false;
+  }
+  if (!fstest::nt::NtSuccess(open_st)) {
+    *error_out = "NtOpenSymbolicLinkObject failed: " +
+                 fstest::core::FormatNtStatus(open_st);
+    return false;
+  }
+  fstest::core::UniqueHandle handle(raw_handle);
+
+  std::vector<wchar_t> target_buf(512, L'\0');
+  fstest::nt::UnicodeString link_target{};
+  link_target.length = 0;
+  link_target.maximum_length =
+      static_cast<USHORT>(target_buf.size() * sizeof(wchar_t));
+  link_target.buffer = target_buf.data();
+  const NTSTATUS query_st = query_fn(handle.get(), &link_target, nullptr);
+  if (!fstest::nt::NtSuccess(query_st)) {
+    *error_out = "NtQuerySymbolicLinkObject failed: " +
+                 fstest::core::FormatNtStatus(query_st);
+    return false;
+  }
+  std::wstring actual_target(link_target.buffer,
+                             link_target.length / sizeof(wchar_t));
+  if (::_wcsicmp(actual_target.c_str(), expected_target.c_str()) != 0) {
+    *error_out = "Target mismatch on \\GLOBAL??\\" +
+                 fstest::core::WideToUtf8(dos_name) + ": actual='" +
+                 fstest::core::WideToUtf8(actual_target) + "' expected='" +
+                 fstest::core::WideToUtf8(expected_target) + "'";
+    return false;
+  }
+
+  const NTSTATUS temp_st = temp_fn(handle.get());
+  if (!fstest::nt::NtSuccess(temp_st)) {
+    *error_out = "NtMakeTemporaryObject failed: " +
+                 fstest::core::FormatNtStatus(temp_st);
+    return false;
+  }
+  return true;
+}
+
+bool IsCurrentProcessLocalSystem() {
+  BYTE sid_buf[SECURITY_MAX_SID_SIZE] = {};
+  DWORD sid_size = sizeof(sid_buf);
+  if (::CreateWellKnownSid(WinLocalSystemSid, nullptr, sid_buf, &sid_size) ==
+      FALSE) {
+    return false;
+  }
+  BOOL is_member = FALSE;
+  if (::CheckTokenMembership(nullptr, sid_buf, &is_member) == FALSE) {
+    return false;
+  }
+  return is_member != FALSE;
+}
+
+bool CreatePermanentGlobalDosLink(const std::wstring &dos_name,
+                                  const std::wstring &target, DWORD timeout_ms,
+                                  std::string *error_out) {
+  if (IsCurrentProcessLocalSystem()) {
+    if (::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                           dos_name.c_str(), target.c_str()) == FALSE) {
+      *error_out = "DefineDosDeviceW failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    return HasGlobalSymbolicLinkTarget(dos_name, target, error_out);
+  }
+  const std::wstring args = L"--dos-name=" + dos_name + L" --target=" + target;
+  if (!RunSession0ScheduledTaskHelper("S-1-5-18", L"mklink",
+                                      L"create-global-symlink", args,
+                                      timeout_ms, error_out)) {
+    return false;
+  }
+  return HasGlobalSymbolicLinkTarget(dos_name, target, error_out);
+}
+
+struct ScopedGlobalDosLink {
+  std::wstring dos_name;
+  std::wstring expected_target;
+  bool active = false;
+  ~ScopedGlobalDosLink() {
+    std::string err;
+    if (!RemoveNow(&err)) {
+      ADD_FAILURE() << "Failed to clean up \\GLOBAL??\\"
+                    << fstest::core::WideToUtf8(dos_name) << ": " << err;
+    }
+  }
+  bool RemoveNow(std::string *error_out) {
+    if (!active) {
+      return true;
+    }
+    if (!DeleteVerifiedGlobalNtSymbolicLink(dos_name, expected_target,
+                                            /*ok_if_absent=*/true, error_out)) {
+      return false;
+    }
+    active = false;
+    return true;
+  }
+};
+
+bool CreateNonAdminImpersonateToken(fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out,
+                                    const DWORD *target_session_id = nullptr) {
+  fstest::core::UniqueHandle base;
+  if (!::OpenProcessToken(::GetCurrentProcess(),
+                          TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                              TOKEN_ADJUST_PRIVILEGES | TOKEN_ADJUST_SESSIONID,
+                          base.put())) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  HANDLE source_token = base.get();
+  fstest::core::UniqueHandle session_dup;
+  if (target_session_id != nullptr) {
+    if (!::DuplicateTokenEx(base.get(),
+                            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE |
+                                TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES |
+                                TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT,
+                            nullptr, SecurityImpersonation, TokenPrimary,
+                            session_dup.put())) {
+      *error_out = "DuplicateTokenEx(session_dup) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    DWORD sid_val = *target_session_id;
+    if (!::SetTokenInformation(session_dup.get(), TokenSessionId, &sid_val,
+                               sizeof(sid_val))) {
+      *error_out = "SetTokenInformation(session_dup, TokenSessionId) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    source_token = session_dup.get();
+  }
+  LUID imp_luid{};
+  if (!::LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &imp_luid)) {
+    *error_out = "LookupPrivilegeValueW(SeImpersonatePrivilege) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  DWORD priv_size = 0;
+  ::GetTokenInformation(source_token, TokenPrivileges, nullptr, 0, &priv_size);
+  if (priv_size == 0) {
+    *error_out = "GetTokenInformation(TokenPrivileges) size failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<BYTE> priv_buf(priv_size, 0);
+  if (!::GetTokenInformation(source_token, TokenPrivileges, priv_buf.data(),
+                             priv_size, &priv_size)) {
+    *error_out = "GetTokenInformation(TokenPrivileges) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const auto *privs =
+      reinterpret_cast<const TOKEN_PRIVILEGES *>(priv_buf.data());
+  std::vector<LUID_AND_ATTRIBUTES> to_delete;
+  for (DWORD i = 0; i < privs->PrivilegeCount; ++i) {
+    const LUID &cur = privs->Privileges[i].Luid;
+    if (cur.LowPart != imp_luid.LowPart || cur.HighPart != imp_luid.HighPart) {
+      to_delete.push_back({cur, 0});
+    }
+  }
+  BYTE admin_sid_buf[SECURITY_MAX_SID_SIZE] = {};
+  DWORD sid_size = sizeof(admin_sid_buf);
+  if (!::CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid_buf,
+                            &sid_size)) {
+    *error_out = "CreateWellKnownSid(Administrators) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  SID_AND_ATTRIBUTES deny_sids[1] = {{admin_sid_buf, 0}};
+  HANDLE restricted_raw = nullptr;
+  if (!::CreateRestrictedToken(source_token, /*Flags=*/0, /*DisableSidCount=*/1,
+                               deny_sids, static_cast<DWORD>(to_delete.size()),
+                               to_delete.empty() ? nullptr : to_delete.data(),
+                               /*RestrictedSidCount=*/0, nullptr,
+                               &restricted_raw)) {
+    *error_out = "CreateRestrictedToken(non-admin SeImpersonate) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle restricted(restricted_raw);
+  TOKEN_PRIVILEGES enable_imp{};
+  enable_imp.PrivilegeCount = 1;
+  enable_imp.Privileges[0].Luid = imp_luid;
+  enable_imp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (::AdjustTokenPrivileges(restricted.get(), FALSE, &enable_imp,
+                              sizeof(enable_imp), nullptr, nullptr) == FALSE ||
+      ::GetLastError() != ERROR_SUCCESS) {
+    *error_out = "AdjustTokenPrivileges(SeImpersonatePrivilege) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *token_out = std::move(restricted);
+  return true;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     GlobalEventReleaseRejectsMalformedNamesAndAllowsValidRelease) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  auto fs = ControllableFs::Create(L"ReleaseNormVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::array<const wchar_t *, 8> malformed_names = {{
+      L"1:",
+      L"ab",
+      L"Z/",
+      L"Z:a",
+      L"XYZ",
+      L"Global\\C:",
+      L"\\Device\\X",
+      L"C:\\..\\foo",
+  }};
+  for (const wchar_t *bad : malformed_names) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(bad));
+    const std::vector<uint8_t> buf =
+        PackGlobalReleaseName(bad, std::wcslen(bad));
+    const FsctlOutcome out = SendFsctlBounded(
+        global.value->get(), FSCTL_EVENT_RELEASE, buf.data(),
+        static_cast<ULONG>(buf.size()), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_BUFFER_OVERFLOW)
+        << fstest::core::FormatNtStatus(out.status);
+  }
+
+  const wchar_t emb_nul[] = {mount.mount_point()[0], L'\0', L':'};
+  const std::vector<uint8_t> nul_buf = PackGlobalReleaseName(emb_nul, 3);
+  const FsctlOutcome nul_out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, nul_buf.data(),
+      static_cast<ULONG>(nul_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(nul_out.timed_out);
+  EXPECT_EQ(nul_out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(nul_out.status);
+  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+
+  // Valid lowercase bare drive letter releases the active drive mount.
+  const wchar_t lower_letter =
+      static_cast<wchar_t>(std::towlower(mount.mount_point()[0]));
+  const std::vector<uint8_t> valid_drv =
+      PackGlobalReleaseName(&lower_letter, 1);
+  const FsctlOutcome rel_drv = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, valid_drv.data(),
+      static_cast<ULONG>(valid_drv.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(rel_drv.timed_out);
+  EXPECT_EQ(rel_drv.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rel_drv.status);
+  EXPECT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // Valid directory release parity.
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+  RawEventStartParams dir_params;
+  dir_params.mount_point = dir_slot.mount_point();
+  dir_params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  ScopedDriverInfoRelease dir_release{
+      {}, dir_slot.mount_point(), timeout_ms, false};
+  const FsctlOutcome start_out =
+      SendPackedEventStart(global.value->get(), PackEventStart(dir_params),
+                           &dir_release.info, timeout_ms);
+  ASSERT_FALSE(start_out.timed_out);
+  ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(start_out.status);
+  if (dir_release.info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    dir_release.active = true;
+  }
+  ASSERT_EQ(dir_release.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+  const std::vector<uint8_t> valid_dir = PackGlobalReleaseName(
+      dir_slot.mount_point().c_str(), dir_slot.mount_point().size());
+  const FsctlOutcome rel_dir = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_RELEASE, valid_dir.data(),
+      static_cast<ULONG>(valid_dir.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(rel_dir.timed_out);
+  EXPECT_EQ(rel_dir.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rel_dir.status);
+  ASSERT_TRUE(WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms));
+  dir_release.active = false;
+  dir_guard.Disarm();
+}
+
+void VerifyLegacyGlobalCleanAndRetargetedTeardown(HANDLE global_handle,
+                                                  DWORD timeout_ms) {
+  constexpr wchar_t kSentinelTarget[] = L"\\Device\\Null";
+
+  // Subcase A: Clean legacy global drive mount creates \GLOBAL??\<X>: pointing
+  // to the Dokan disk device and removes it completely on release.
+  {
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+
+    RawEventStartParams params;
+    params.mount_point = slot.mount_point();
+    params.flags = 0ULL;
+    ScopedDriverInfoRelease mount_release{
+        {}, slot.mount_point(), timeout_ms, false};
+    const FsctlOutcome out = SendPackedEventStart(
+        global_handle, PackEventStart(params), &mount_release.info, timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    if (mount_release.info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      mount_release.active = true;
+    }
+    ASSERT_EQ(mount_release.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+    const std::wstring disk_nt =
+        KernelDeviceToNtPath(ExtractDriverDeviceName(mount_release.info));
+    EXPECT_TRUE(HasGlobalSymbolicLinkTarget(dos_name, disk_nt, &error))
+        << "Expected \\GLOBAL??\\" << fstest::core::WideToUtf8(dos_name)
+        << " -> " << fstest::core::WideToUtf8(disk_nt) << " err=" << error;
+
+    mount_release.ReleaseNow();
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error))
+        << "Legacy global symlink survived clean release or enumeration "
+           "failed: "
+        << error;
+    slot_guard.Disarm();
+  }
+
+  // Subcase B: When MountPointLinkCreated is TRUE and \GLOBAL??\<X>: is
+  // retargeted before teardown, DeleteVerifiedSymbolicLink preserves the
+  // retargeted link instead of deleting an unrelated target.
+  {
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+
+    RawEventStartParams params;
+    params.mount_point = slot.mount_point();
+    params.flags = 0ULL;
+    ScopedDriverInfoRelease mount_release{
+        {}, slot.mount_point(), timeout_ms, false};
+    const FsctlOutcome out = SendPackedEventStart(
+        global_handle, PackEventStart(params), &mount_release.info, timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    if (mount_release.info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      mount_release.active = true;
+    }
+    ASSERT_EQ(mount_release.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+    const std::wstring disk_nt =
+        KernelDeviceToNtPath(ExtractDriverDeviceName(mount_release.info));
+    ASSERT_TRUE(HasGlobalSymbolicLinkTarget(dos_name, disk_nt, &error))
+        << error;
+    ASSERT_TRUE(DeleteVerifiedGlobalNtSymbolicLink(
+        dos_name, disk_nt, /*ok_if_absent=*/false, &error))
+        << error;
+    // Arm target-verified cleanup guard before creation so partial failures
+    // (e.g., helper result-file error or verification failure) still remove our
+    // sentinel without touching unrelated targets.
+    ScopedGlobalDosLink sentinel_guard{dos_name, kSentinelTarget, true};
+    ASSERT_TRUE(CreatePermanentGlobalDosLink(dos_name, kSentinelTarget,
+                                             timeout_ms, &error))
+        << error;
+
+    mount_release.ReleaseNow();
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    EXPECT_TRUE(HasGlobalSymbolicLinkTarget(dos_name, kSentinelTarget, &error))
+        << "Retargeted \\GLOBAL?? symlink was deleted during teardown: "
+        << error;
+    EXPECT_TRUE(sentinel_guard.RemoveNow(&error)) << error;
+    slot_guard.Disarm();
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     LegacyGlobalMountSymlinkOwnershipAndPrivilegeGate) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  // Part 1: Legacy non-MountManager global mount colliding with a pre-existing
+  // disposable global drive symlink fails with DOKAN_START_FAILED +
+  // DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED and preserves the symlink.
+  {
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+    constexpr wchar_t kSentinelTarget[] = L"\\Device\\Null";
+    ScopedGlobalDosLink link_guard{dos_name, kSentinelTarget, true};
+    ASSERT_TRUE(CreatePermanentGlobalDosLink(dos_name, kSentinelTarget,
+                                             timeout_ms, &error))
+        << "Sentinel symlink was not created in \\GLOBAL??: " << error;
+
+    RawEventStartParams params;
+    params.mount_point = slot.mount_point();
+    params.flags = 0ULL;
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome out = SendPackedEventStart(
+        global.value->get(), PackEventStart(params), &info, timeout_ms);
+    ASSERT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+    if (info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      ReleaseDeviceByDriverInfo(info, timeout_ms);
+    }
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+
+    EXPECT_TRUE(HasGlobalSymbolicLinkTarget(dos_name, kSentinelTarget, &error))
+        << "Pre-existing \\GLOBAL?? sentinel symlink was lost or altered: "
+        << error;
+    slot_guard.Disarm();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyLegacyGlobalCleanAndRetargetedTeardown(
+      global.value->get(), timeout_ms));
+
+  // Part 2: Non-privileged (filtered-admin) callers are rejected with
+  // STATUS_ACCESS_DENIED for global legacy mounts (flags = 0), while
+  // DOKAN_EVENT_CURRENT_SESSION continues to succeed.
+  {
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    fstest::core::UniqueHandle filtered;
+    ASSERT_TRUE(CreateFilteredAdminToken(&filtered, &error)) << error;
+    auto attr_global =
+        OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_TRUE(attr_global.ok())
+        << fstest::core::FormatWin32Error(attr_global.error);
+    auto preopen = std::make_shared<fstest::core::UniqueHandle>(
+        std::move(*attr_global.value));
+    const std::wstring mp = slot.mount_point();
+
+    RunImpersonatedCheck(
+        "filtered_admin_legacy_global_denied", filtered.get(),
+        /*is_primary=*/true, timeout_ms,
+        [preopen, mp, timeout_ms](std::string *detail_out) {
+          RawEventStartParams params;
+          params.mount_point = mp;
+          params.flags = 0ULL;
+          EVENT_DRIVER_INFO info{};
+          const FsctlOutcome out = SendPackedEventStart(
+              preopen->get(), PackEventStart(params), &info, timeout_ms);
+          if (out.ok() && info.Status == DOKAN_MOUNTED) {
+            ReleaseDeviceByDriverInfo(info, timeout_ms);
+            WaitUntilMountAbsent(mp, timeout_ms);
+          }
+          if (out.timed_out || out.status != STATUS_ACCESS_DENIED) {
+            *detail_out = "Expected STATUS_ACCESS_DENIED, got timed_out=" +
+                          std::to_string(out.timed_out ? 1 : 0) +
+                          " status=" + fstest::core::FormatNtStatus(out.status);
+            return false;
+          }
+          return true;
+        });
+
+    RunImpersonatedCheck(
+        "filtered_admin_current_session_allowed", filtered.get(),
+        /*is_primary=*/true, timeout_ms,
+        [preopen, mp, timeout_ms](std::string *detail_out) {
+          RawEventStartParams params;
+          params.mount_point = mp;
+          params.flags = DOKAN_EVENT_CURRENT_SESSION;
+          EVENT_DRIVER_INFO info{};
+          const FsctlOutcome out = SendPackedEventStart(
+              preopen->get(), PackEventStart(params), &info, timeout_ms);
+          if (out.timed_out || !out.ok() || info.Status != DOKAN_MOUNTED) {
+            *detail_out =
+                "Expected DOKAN_MOUNTED for CURRENT_SESSION, got nt=" +
+                fstest::core::FormatNtStatus(out.status) +
+                " status=" + std::to_string(info.Status);
+            return false;
+          }
+          ReleaseDeviceByDriverInfo(info, timeout_ms);
+          if (!WaitUntilMountAbsent(mp, timeout_ms)) {
+            *detail_out = "Failed to release CURRENT_SESSION mount cleanly";
+            return false;
+          }
+          return true;
+        });
+    if (WaitUntilMountAbsent(mp, timeout_ms)) {
+      slot_guard.Disarm();
+    }
+  }
+}
+
+void WriteHelperResultFile(const std::wstring &path, const std::string &line) {
+  if (path.empty()) {
+    return;
+  }
+  HANDLE file =
+      ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  DWORD written = 0;
+  ::WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written,
+              nullptr);
+  ::CloseHandle(file);
+}
+
+bool TryEnableCurrentProcessPrivilege(const wchar_t *privilege_name,
+                                      TOKEN_PRIVILEGES *previous_out,
+                                      bool *changed_out) {
+  *changed_out = false;
+  fstest::core::UniqueHandle token;
+  if (!::OpenProcessToken(::GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, token.put())) {
+    return false;
+  }
+  LUID luid{};
+  if (!::LookupPrivilegeValueW(nullptr, privilege_name, &luid)) {
+    return false;
+  }
+  TOKEN_PRIVILEGES req{};
+  req.PrivilegeCount = 1;
+  req.Privileges[0].Luid = luid;
+  req.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  DWORD prev_len = sizeof(TOKEN_PRIVILEGES);
+  if (!::AdjustTokenPrivileges(token.get(), FALSE, &req, sizeof(req),
+                               previous_out, &prev_len) ||
+      ::GetLastError() != ERROR_SUCCESS) {
+    return false;
+  }
+  *changed_out = (previous_out->PrivilegeCount > 0);
+  return true;
+}
+
+void RestoreCurrentProcessPrivilege(const TOKEN_PRIVILEGES &previous,
+                                    bool changed) {
+  if (!changed) {
+    return;
+  }
+  fstest::core::UniqueHandle token;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES,
+                         token.put())) {
+    TOKEN_PRIVILEGES copy = previous;
+    ::AdjustTokenPrivileges(token.get(), FALSE, &copy, sizeof(copy), nullptr,
+                            nullptr);
+  }
+}
+
+int RunMountPointListCheckHelper(const std::vector<std::wstring> &args) {
+  std::wstring expect_present;
+  std::wstring expect_absent;
+  std::wstring result_file;
+  std::wstring parent_session_str;
+  if (!GetHelperArgValue(args, L"expect-present", &expect_present)) {
+    return 10;
+  }
+  (void)GetHelperArgValue(args, L"expect-absent", &expect_absent);
+  (void)GetHelperArgValue(args, L"result-file", &result_file);
+  (void)GetHelperArgValue(args, L"expect-different-session",
+                          &parent_session_str);
+  const bool require_seimpersonate =
+      std::find(args.begin(), args.end(), L"--require-seimpersonate") !=
+      args.end();
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+
+  auto finish = [&](int code, const std::string &msg) {
+    if (code != 0) {
+      std::fprintf(stderr, "[check-mountpoint-list] %s\n", msg.c_str());
+    }
+    WriteHelperResultFile(result_file,
+                          (code == 0 ? "OK\n" : "ERR:" + msg + "\n"));
+    return code;
+  };
+
+  if (require_seimpersonate) {
+    TOKEN_PRIVILEGES prev{};
+    bool changed = false;
+    if (!TryEnableCurrentProcessPrivilege(SE_IMPERSONATE_NAME, &prev,
+                                          &changed)) {
+      return finish(15, "SeImpersonatePrivilege unavailable");
+    }
+  }
+  if (!parent_session_str.empty()) {
+    DWORD actual_session = 0;
+    const DWORD parent_session = static_cast<DWORD>(
+        std::wcstoul(parent_session_str.c_str(), nullptr, 10));
+    if (!::ProcessIdToSessionId(::GetCurrentProcessId(), &actual_session) ||
+        actual_session == parent_session) {
+      return finish(16, "helper did not execute in a different session");
+    }
+  }
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  if (!global.ok()) {
+    return finish(
+        11, "open failed: " + fstest::core::FormatWin32Error(global.error));
+  }
+  std::vector<uint8_t> out_buf(32768, 0);
+  const FsctlOutcome out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+      out_buf.data(), static_cast<ULONG>(out_buf.size()), timeout_ms);
+  if (out.timed_out || !out.ok()) {
+    return finish(12,
+                  "fsctl failed: " + fstest::core::FormatNtStatus(out.status));
+  }
+  const ULONG bytes = static_cast<ULONG>(out.information);
+  if (!MountPointListContains(out_buf, bytes, expect_present)) {
+    return finish(13, "missing expected mount");
+  }
+  if (!expect_absent.empty() &&
+      MountPointListContains(out_buf, bytes, expect_absent)) {
+    return finish(14, "leaked other-session mount");
+  }
+  return finish(0, "ok");
+}
+
+const ScopedHelperRegistration kRegisterMountPointListCheck(
+    L"check-mountpoint-list", &RunMountPointListCheckHelper);
+
+void VerifyMountPointListInContext(HANDLE preopen, HANDLE token,
+                                   const char *label,
+                                   const std::wstring &expected_global,
+                                   const std::wstring &expected_session,
+                                   DWORD timeout_ms) {
+  RunImpersonatedCheck(
+      label, token, /*is_primary=*/true, timeout_ms,
+      [preopen, expected_global, expected_session,
+       timeout_ms](std::string *detail_out) {
+        std::vector<uint8_t> out_buf(32768, 0);
+        const FsctlOutcome out = SendFsctlBounded(
+            preopen, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0, out_buf.data(),
+            static_cast<ULONG>(out_buf.size()), timeout_ms);
+        if (out.timed_out || !out.ok()) {
+          *detail_out = "FSCTL_EVENT_MOUNTPOINT_LIST failed: " +
+                        fstest::core::FormatNtStatus(out.status);
+          return false;
+        }
+        const ULONG bytes = static_cast<ULONG>(out.information);
+        if (!MountPointListContains(out_buf, bytes, expected_global) ||
+            !MountPointListContains(out_buf, bytes, expected_session)) {
+          *detail_out = "Same-session non-admin missing expected mount entry";
+          return false;
+        }
+        return true;
+      });
+}
+
+int RunCreateGlobalSymlinkHelper(const std::vector<std::wstring> &args) {
+  std::wstring dos_name;
+  std::wstring target;
+  std::wstring result_file;
+  if (!GetHelperArgValue(args, L"dos-name", &dos_name) ||
+      !GetHelperArgValue(args, L"target", &target)) {
+    return 10;
+  }
+  (void)GetHelperArgValue(args, L"result-file", &result_file);
+  if (::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                         dos_name.c_str(), target.c_str()) == FALSE) {
+    const std::string msg = "DefineDosDeviceW failed: " +
+                            fstest::core::FormatWin32Error(::GetLastError());
+    WriteHelperResultFile(result_file, "ERR:" + msg + "\n");
+    return 11;
+  }
+  WriteHelperResultFile(result_file, "OK\n");
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterCreateGlobalSymlink(
+    L"create-global-symlink", &RunCreateGlobalSymlinkHelper);
+
+std::wstring EscapeXmlWide(const std::wstring &input) {
+  std::wstring out;
+  out.reserve(input.size());
+  for (const wchar_t ch : input) {
+    if (ch == L'&') {
+      out += L"&amp;";
+    } else if (ch == L'<') {
+      out += L"&lt;";
+    } else if (ch == L'>') {
+      out += L"&gt;";
+    } else if (ch == L'"') {
+      out += L"&quot;";
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
+bool WriteScheduledTaskXml(const std::wstring &xml_path,
+                           const std::string &principal_sid,
+                           const std::wstring &exe_path,
+                           const std::wstring &arguments,
+                           std::string *error_out) {
+  std::wstring sid_wide(principal_sid.begin(), principal_sid.end());
+  const std::wstring xml =
+      L"\xFEFF<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+      L"<Task version=\"1.2\" "
+      L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+      L"  <Triggers />\r\n"
+      L"  <Principals>\r\n"
+      L"    <Principal id=\"Author\">\r\n"
+      L"      <UserId>" +
+      EscapeXmlWide(sid_wide) +
+      L"</UserId>\r\n"
+      L"    </Principal>\r\n"
+      L"  </Principals>\r\n"
+      L"  <Settings>\r\n"
+      L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+      L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+      L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+      L"    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>\r\n"
+      L"    <Enabled>true</Enabled>\r\n"
+      L"  </Settings>\r\n"
+      L"  <Actions Context=\"Author\">\r\n"
+      L"    <Exec>\r\n"
+      L"      <Command>" +
+      EscapeXmlWide(exe_path) +
+      L"</Command>\r\n"
+      L"      <Arguments>" +
+      EscapeXmlWide(arguments) +
+      L"</Arguments>\r\n"
+      L"    </Exec>\r\n"
+      L"  </Actions>\r\n"
+      L"</Task>\r\n";
+  HANDLE file =
+      ::CreateFileW(xml_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    *error_out = "CreateFileW(task xml) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const DWORD byte_len = static_cast<DWORD>(xml.size() * sizeof(wchar_t));
+  DWORD written = 0;
+  const BOOL ok = ::WriteFile(file, xml.data(), byte_len, &written, nullptr);
+  const DWORD err = ::GetLastError();
+  ::CloseHandle(file);
+  if (!ok || written != byte_len) {
+    *error_out =
+        "WriteFile(task xml) failed: " + fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  return true;
+}
+
+std::string WaitForHelperResultLine(const std::wstring &result_file,
+                                    DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  std::string content;
+  while (::GetTickCount64() < deadline) {
+    HANDLE f = ::CreateFileW(result_file.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+      char buf[512] = {};
+      DWORD read = 0;
+      if (::ReadFile(f, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
+        content.assign(buf, read);
+      }
+      ::CloseHandle(f);
+      if (content.find('\n') != std::string::npos) {
+        break;
+      }
+    }
+    ::Sleep(50);
+  }
+  return content;
+}
+
+bool RunSession0ScheduledTaskHelper(const std::string &principal_sid,
+                                    const std::wstring &task_tag,
+                                    const std::wstring &helper_mode,
+                                    const std::wstring &extra_args,
+                                    DWORD timeout_ms, std::string *detail_out) {
+  wchar_t sys_dir[MAX_PATH] = {};
+  const UINT sys_len =
+      ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+  if (sys_len == 0 || sys_len >= std::size(sys_dir)) {
+    *detail_out = "GetSystemDirectoryW failed";
+    return false;
+  }
+  const std::wstring schtasks_exe =
+      std::wstring(sys_dir, sys_len) + L"\\schtasks.exe";
+
+  wchar_t exe_path[MAX_PATH] = {};
+  const DWORD exe_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (exe_len == 0 || exe_len >= MAX_PATH) {
+    *detail_out = "GetModuleFileNameW failed";
+    return false;
+  }
+  const bool drive_ok = sys_len >= 3 &&
+                        ((sys_dir[0] >= L'A' && sys_dir[0] <= L'Z') ||
+                         (sys_dir[0] >= L'a' && sys_dir[0] <= L'z')) &&
+                        sys_dir[1] == L':' && sys_dir[2] == L'\\';
+  if (!drive_ok) {
+    *detail_out = "GetSystemDirectoryW returned unexpected drive prefix";
+    return false;
+  }
+  const std::wstring base_dir = std::wstring(sys_dir, 3) + L"ProgramData";
+  const std::wstring work_dir = base_dir + L"\\dokan_dt_" + task_tag + L"_" +
+                                std::to_wstring(::GetCurrentProcessId()) +
+                                L"_" + std::to_wstring(::GetTickCount64());
+
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)", SDDL_REVISION_1, &sd,
+          nullptr)) {
+    *detail_out = "ConvertStringSecurityDescriptorToSecurityDescriptorW failed";
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+  const BOOL dir_ok = ::CreateDirectoryW(work_dir.c_str(), &sa);
+  ::LocalFree(sd);
+  if (!dir_ok) {
+    *detail_out = "CreateDirectoryW failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const std::wstring result_file = work_dir + L"\\result.txt";
+  const std::wstring xml_path = work_dir + L"\\task.xml";
+  const std::wstring task_name = L"DokanDtCs_" + task_tag + L"_" +
+                                 std::to_wstring(::GetCurrentProcessId());
+
+  struct TaskCleanupGuard {
+    std::wstring schtasks;
+    std::wstring task;
+    std::wstring xml;
+    std::wstring file;
+    std::wstring dir;
+    DWORD timeout;
+    ~TaskCleanupGuard() {
+      DWORD ec = 0;
+      std::string out;
+      std::string err;
+      RunConsoleCommand(schtasks,
+                        L"\"schtasks.exe\" /End /TN \"" + task + L"\"", timeout,
+                        &ec, &out, &err);
+      RunConsoleCommand(schtasks,
+                        L"\"schtasks.exe\" /Delete /TN \"" + task + L"\" /F",
+                        timeout, &ec, &out, &err);
+      ::DeleteFileW(xml.c_str());
+      ::DeleteFileW(file.c_str());
+      ::RemoveDirectoryW(dir.c_str());
+    }
+  } guard{schtasks_exe, task_name, xml_path, result_file, work_dir, timeout_ms};
+
+  const std::wstring helper_args =
+      L"--helper=" + helper_mode + L" " + extra_args + L" \"--result-file=" +
+      result_file + L"\" --timeout-ms=" + std::to_wstring(timeout_ms);
+  if (!WriteScheduledTaskXml(xml_path, principal_sid, exe_path, helper_args,
+                             detail_out)) {
+    return false;
+  }
+
+  DWORD ec = 1;
+  std::string cmd_out;
+  std::string cmd_err;
+  const std::wstring create_cmd = L"\"schtasks.exe\" /Create /XML \"" +
+                                  xml_path + L"\" /TN \"" + task_name +
+                                  L"\" /F";
+  if (!RunConsoleCommand(schtasks_exe, create_cmd, timeout_ms, &ec, &cmd_out,
+                         &cmd_err) ||
+      ec != 0) {
+    *detail_out = "schtasks /Create failed ec=" + std::to_string(ec) +
+                  " out=" + cmd_out + " err=" + cmd_err;
+    return false;
+  }
+  const std::wstring run_cmd =
+      L"\"schtasks.exe\" /Run /TN \"" + task_name + L"\"";
+  if (!RunConsoleCommand(schtasks_exe, run_cmd, timeout_ms, &ec, &cmd_out,
+                         &cmd_err) ||
+      ec != 0) {
+    *detail_out = "schtasks /Run failed ec=" + std::to_string(ec) +
+                  " out=" + cmd_out + " err=" + cmd_err;
+    return false;
+  }
+
+  const std::string content = WaitForHelperResultLine(result_file, timeout_ms);
+  if (content.rfind("OK", 0) != 0) {
+    *detail_out =
+        "Session 0 helper (" + principal_sid + ") result='" + content + "'";
+    return false;
+  }
+  return true;
+}
+
+bool RunCrossSessionChildrenWithTcb(DWORD cur_session_id,
+                                    DWORD other_session_id,
+                                    const std::wstring &expected_global,
+                                    const std::wstring &expected_session,
+                                    DWORD timeout_ms, std::string *detail_out) {
+  fstest::core::UniqueHandle non_admin_other;
+  if (!CreateNonAdminImpersonateToken(&non_admin_other, detail_out,
+                                      &other_session_id)) {
+    return false;
+  }
+  ChildHelperProcess child;
+  std::string launch_err;
+  const std::vector<std::wstring> helper_args = {
+      L"--expect-present=" + expected_global,
+      L"--expect-absent=" + expected_session,
+      L"--require-seimpersonate",
+      L"--expect-different-session=" + std::to_wstring(cur_session_id),
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  if (!child.Launch(L"check-mountpoint-list", helper_args, &launch_err,
+                    non_admin_other.get())) {
+    *detail_out = "non-admin cross-session Launch failed: " + launch_err;
+    return false;
+  }
+  DWORD exit_code = 1;
+  if (!child.Wait(timeout_ms, &exit_code) || exit_code != 0u) {
+    *detail_out = "non-admin SeImpersonate cross-session exit_code=" +
+                  std::to_string(exit_code);
+    return false;
+  }
+
+  // Positive control: elevated token in other_session_id sees cur_session_id's
+  // per-session mount.
+  fstest::core::UniqueHandle base;
+  fstest::core::UniqueHandle priv_other;
+  if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
+                          base.put()) ||
+      !::DuplicateTokenEx(base.get(),
+                          TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                              TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT,
+                          nullptr, SecurityImpersonation, TokenPrimary,
+                          priv_other.put())) {
+    *detail_out = "DuplicateTokenEx(privileged) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (!::SetTokenInformation(priv_other.get(), TokenSessionId,
+                             &other_session_id, sizeof(other_session_id))) {
+    *detail_out = "SetTokenInformation(priv_other, TokenSessionId) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  ChildHelperProcess priv_child;
+  const std::vector<std::wstring> priv_args = {
+      L"--expect-present=" + expected_session,
+      L"--expect-different-session=" + std::to_wstring(cur_session_id),
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  if (!priv_child.Launch(L"check-mountpoint-list", priv_args, &launch_err,
+                         priv_other.get())) {
+    *detail_out = "privileged cross-session Launch failed: " + launch_err;
+    return false;
+  }
+  exit_code = 1;
+  if (!priv_child.Wait(timeout_ms, &exit_code) || exit_code != 0u) {
+    *detail_out =
+        "privileged cross-session exit_code=" + std::to_string(exit_code);
+    return false;
+  }
+  return true;
+}
+
+int RunCrossSessionSystemBridgeHelper(const std::vector<std::wstring> &args) {
+  std::wstring expected_global;
+  std::wstring expected_session;
+  std::wstring cur_session_str;
+  std::wstring other_session_str;
+  std::wstring result_file;
+  if (!GetHelperArgValue(args, L"expect-present", &expected_global) ||
+      !GetHelperArgValue(args, L"expect-absent", &expected_session) ||
+      !GetHelperArgValue(args, L"cur-session", &cur_session_str) ||
+      !GetHelperArgValue(args, L"other-session", &other_session_str)) {
+    return 10;
+  }
+  (void)GetHelperArgValue(args, L"result-file", &result_file);
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+
+  auto finish = [&](int code, const std::string &msg) {
+    WriteHelperResultFile(result_file,
+                          (code == 0 ? "OK\n" : "ERR:" + msg + "\n"));
+    return code;
+  };
+
+  wchar_t *cur_end = nullptr;
+  wchar_t *other_end = nullptr;
+  const unsigned long cur_val =
+      std::wcstoul(cur_session_str.c_str(), &cur_end, 10);
+  const unsigned long other_val =
+      std::wcstoul(other_session_str.c_str(), &other_end, 10);
+  if (cur_end == cur_session_str.c_str() || *cur_end != L'\0' ||
+      other_end == other_session_str.c_str() || *other_end != L'\0' ||
+      cur_val == other_val) {
+    return finish(12, "invalid session arguments");
+  }
+
+  TOKEN_PRIVILEGES prev_tcb{};
+  bool tcb_changed = false;
+  if (!TryEnableCurrentProcessPrivilege(SE_TCB_NAME, &prev_tcb, &tcb_changed)) {
+    return finish(11, "SeTcbPrivilege unavailable in SYSTEM bridge");
+  }
+  const DWORD child_timeout_ms = std::max<DWORD>(timeout_ms / 2u, 1000u);
+  std::string err;
+  if (!RunCrossSessionChildrenWithTcb(
+          static_cast<DWORD>(cur_val), static_cast<DWORD>(other_val),
+          expected_global, expected_session, child_timeout_ms, &err)) {
+    return finish(13, err);
+  }
+  return finish(0, "ok");
+}
+
+const ScopedHelperRegistration kRegisterCrossSessionSystemBridge(
+    L"cross-session-mountpoint-list", &RunCrossSessionSystemBridgeHelper);
+
+void VerifyCrossSessionMountPointList(const std::wstring &expected_global,
+                                      const std::wstring &expected_session,
+                                      DWORD timeout_ms) {
+  DWORD cur_session_id = 0;
+  ASSERT_TRUE(::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session_id))
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const DWORD other_session_id = (cur_session_id == 0) ? 1u : 0u;
+
+  TOKEN_PRIVILEGES prev_tcb{};
+  bool tcb_changed = false;
+  const bool has_tcb =
+      TryEnableCurrentProcessPrivilege(SE_TCB_NAME, &prev_tcb, &tcb_changed);
+  struct TcbRestoreGuard {
+    TOKEN_PRIVILEGES prev;
+    bool changed;
+    ~TcbRestoreGuard() { RestoreCurrentProcessPrivilege(prev, changed); }
+  } tcb_guard{prev_tcb, tcb_changed};
+
+  if (has_tcb) {
+    ::testing::Test::RecordProperty("cross_session_mountpoint_list_tested",
+                                    "1");
+    std::string detail;
+    EXPECT_TRUE(RunCrossSessionChildrenWithTcb(
+        cur_session_id, other_session_id, expected_global, expected_session,
+        timeout_ms, &detail))
+        << detail;
+    return;
+  }
+
+  // Without SeTcbPrivilege (both Session 0 and interactive Session 1+),
+  // bridge via a one-shot S-1-5-18 (SYSTEM) task that holds SeTcbPrivilege and
+  // SeImpersonatePrivilege and launches the cross-session non-admin and
+  // privileged helpers in other_session_id.
+  ::testing::Test::RecordProperty("cross_session_mountpoint_list_tested", "1");
+  std::string detail;
+  const DWORD bridge_timeout_ms =
+      timeout_ms <= 150000u ? timeout_ms * 2u : 300000u;
+  const std::wstring bridge_args =
+      L"--expect-present=" + expected_global + L" --expect-absent=" +
+      expected_session + L" --cur-session=" + std::to_wstring(cur_session_id) +
+      L" --other-session=" + std::to_wstring(other_session_id);
+  EXPECT_TRUE(RunSession0ScheduledTaskHelper(
+      "S-1-5-18", L"cs", L"cross-session-mountpoint-list", bridge_args,
+      bridge_timeout_ms, &detail))
+      << detail;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     MountPointListEnforcesPrivilegeAndRejectsSandboxedCallers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto attr_global =
+      OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(attr_global.ok())
+      << fstest::core::FormatWin32Error(attr_global.error);
+  auto preopen = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*attr_global.value));
+
+  // Part 1: Sandboxed and sub-SecurityImpersonation tokens are rejected with
+  // STATUS_ACCESS_DENIED.
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix(
+      [&](const char *label, HANDLE token, bool is_primary, bool) {
+        RunImpersonatedCheck(
+            label, token, is_primary, timeout_ms,
+            [preopen, timeout_ms](std::string *detail_out) {
+              std::vector<uint8_t> out_buf(16384, 0);
+              const FsctlOutcome out = SendFsctlBounded(
+                  preopen->get(), FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+                  out_buf.data(), static_cast<ULONG>(out_buf.size()),
+                  timeout_ms);
+              if (out.timed_out || out.status != STATUS_ACCESS_DENIED) {
+                *detail_out =
+                    "Expected STATUS_ACCESS_DENIED for sandboxed caller, got "
+                    "status=" +
+                    fstest::core::FormatNtStatus(out.status);
+                return false;
+              }
+              return true;
+            });
+      }));
+
+  // Part 2: Start a global mount and a per-session mount, then verify
+  // non-admin (including SeImpersonatePrivilege) visibility rules.
+  MountSlot global_slot;
+  MountSlot session_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&global_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&session_slot, &error)) << error;
+  SlotAbandonGuard global_guard(&global_slot);
+  SlotAbandonGuard session_guard(&session_slot);
+
+  RawDriverSession global_sess;
+  ASSERT_TRUE(global_sess.Start(global_slot.mount_point(),
+                                DOKAN_EVENT_MOUNT_MANAGER,
+                                /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  RawDriverSession session_sess;
+  ASSERT_TRUE(session_sess.Start(session_slot.mount_point(),
+                                 DOKAN_EVENT_CURRENT_SESSION,
+                                 /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+
+  const std::wstring expected_global =
+      std::wstring(L"\\DosDevices\\") +
+      static_cast<wchar_t>(::towupper(global_slot.drive_letter())) + L":";
+  const std::wstring expected_session =
+      std::wstring(L"\\DosDevices\\") +
+      static_cast<wchar_t>(::towupper(session_slot.drive_letter())) + L":";
+
+  fstest::core::UniqueHandle non_admin_imp;
+  ASSERT_TRUE(CreateNonAdminImpersonateToken(&non_admin_imp, &error)) << error;
+
+  ASSERT_NO_FATAL_FAILURE(VerifyMountPointListInContext(
+      preopen->get(), non_admin_imp.get(), "non_admin_same_session_list",
+      expected_global, expected_session, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(VerifyCrossSessionMountPointList(
+      expected_global, expected_session, timeout_ms));
+
+  EXPECT_TRUE(session_sess.Release(timeout_ms));
+  EXPECT_TRUE(global_sess.Release(timeout_ms));
+  EXPECT_TRUE(WaitUntilMountAbsent(session_slot.mount_point(), timeout_ms));
+  EXPECT_TRUE(WaitUntilMountAbsent(global_slot.mount_point(), timeout_ms));
+  session_guard.Disarm();
+  global_guard.Disarm();
 }
 
 }  // namespace

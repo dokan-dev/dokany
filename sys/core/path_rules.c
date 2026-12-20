@@ -69,6 +69,129 @@ bool DokanCoreIsMountPointDriveLetter(const uint16_t *mount_point,
          mount_point[colon_index] == (uint16_t)':';
 }
 
+static bool IsAsciiAlpha(uint16_t ch) {
+  return (ch >= (uint16_t)'A' && ch <= (uint16_t)'Z') ||
+         (ch >= (uint16_t)'a' && ch <= (uint16_t)'z');
+}
+
+static uint16_t ToUpperAscii(uint16_t ch) {
+  if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') {
+    return (uint16_t)(ch - (uint16_t)'a' + (uint16_t)'A');
+  }
+  return ch;
+}
+
+static bool IsStrictDirectoryMountSyntax(const uint16_t *raw_units,
+                                         size_t raw_chars) {
+  if (raw_chars < 4u || !IsAsciiAlpha(raw_units[0]) ||
+      raw_units[1] != (uint16_t)':' || raw_units[2] != (uint16_t)'\\') {
+    return false;
+  }
+  bool has_non_sep = false;
+  size_t seg_start = 3u;
+  for (size_t i = 3u; i <= raw_chars; ++i) {
+    bool at_sep = (i == raw_chars) || (raw_units[i] == (uint16_t)'\\') ||
+                  (raw_units[i] == (uint16_t)'/');
+    if (!at_sep) {
+      has_non_sep = true;
+      continue;
+    }
+    size_t seg_len = i - seg_start;
+    if (seg_len == 2u && raw_units[seg_start] == (uint16_t)'.' &&
+        raw_units[seg_start + 1u] == (uint16_t)'.') {
+      return false;
+    }
+    seg_start = i + 1u;
+  }
+  return has_non_sep;
+}
+
+static bool NormalizeDriveLetterMountPoint(
+    const uint16_t *raw_units, size_t raw_chars, uint16_t *dest_units,
+    size_t dest_capacity_units, size_t *out_units, bool *out_is_drive_letter) {
+  if (!IsAsciiAlpha(raw_units[0]) ||
+      (raw_chars >= 2u && raw_units[1] != (uint16_t)':') ||
+      (raw_chars == 3u && raw_units[2] != (uint16_t)'\\')) {
+    return false;
+  }
+  if (dest_capacity_units <= kDosDevicesPrefixChars + 2u) {
+    return false;
+  }
+  for (size_t i = 0u; i < kDosDevicesPrefixChars; ++i) {
+    dest_units[i] = kDosDevicesPrefix[i];
+  }
+  dest_units[kDosDevicesPrefixChars] = ToUpperAscii(raw_units[0]);
+  dest_units[kDosDevicesPrefixChars + 1u] = (uint16_t)':';
+  dest_units[kDosDevicesPrefixChars + 2u] = 0u;
+  if (out_units != NULL) {
+    *out_units = kDosDevicesPrefixChars + 2u;
+  }
+  if (out_is_drive_letter != NULL) {
+    *out_is_drive_letter = true;
+  }
+  return true;
+}
+
+bool DokanCoreNormalizeMountPoint(const uint16_t *raw_units, size_t raw_bytes,
+                                  bool allow_empty, bool strict_dir_syntax,
+                                  uint16_t *dest_units,
+                                  size_t dest_capacity_units, size_t *out_units,
+                                  bool *out_is_drive_letter) {
+  if (out_units != NULL) {
+    *out_units = 0u;
+  }
+  if (out_is_drive_letter != NULL) {
+    *out_is_drive_letter = false;
+  }
+  if (dest_units == NULL || dest_capacity_units == 0u) {
+    return false;
+  }
+  dest_units[0] = 0u;
+
+  if ((raw_bytes % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+  if (raw_bytes == 0u) {
+    return allow_empty;
+  }
+  if (raw_units == NULL) {
+    return false;
+  }
+
+  const size_t raw_chars = raw_bytes / sizeof(uint16_t);
+  for (size_t i = 0u; i < raw_chars; ++i) {
+    if (raw_units[i] == 0u) {
+      return false;
+    }
+  }
+
+  if (raw_chars < 4u) {
+    return NormalizeDriveLetterMountPoint(raw_units, raw_chars, dest_units,
+                                          dest_capacity_units, out_units,
+                                          out_is_drive_letter);
+  }
+
+  if (strict_dir_syntax &&
+      !IsStrictDirectoryMountSyntax(raw_units, raw_chars)) {
+    return false;
+  }
+  if (dest_capacity_units <= kDosDevicesPrefixChars ||
+      raw_chars > dest_capacity_units - kDosDevicesPrefixChars - 1u) {
+    return false;
+  }
+  for (size_t i = 0u; i < kDosDevicesPrefixChars; ++i) {
+    dest_units[i] = kDosDevicesPrefix[i];
+  }
+  for (size_t i = 0u; i < raw_chars; ++i) {
+    dest_units[kDosDevicesPrefixChars + i] = raw_units[i];
+  }
+  dest_units[kDosDevicesPrefixChars + raw_chars] = 0u;
+  if (out_units != NULL) {
+    *out_units = kDosDevicesPrefixChars + raw_chars;
+  }
+  return true;
+}
+
 int32_t DokanCoreSearchUtf16Char(const uint16_t *str, size_t byte_len,
                                  uint16_t target) {
   if (str == NULL) {

@@ -405,4 +405,59 @@ TEST(WireValidateTest, ValidateMountDevNameBoundariesAndAlignment) {
   EXPECT_FALSE(DokanCoreValidateMountDevName(kMaxU32 - 1u, kMaxU32, 0u));
 }
 
+TEST(WireValidateTest, ValidateCountedUtf16LEAlignmentEmptyAndEmbeddedNul) {
+  // Empty input reads zero bytes (even with NULL pointer) and obeys
+  // allow_empty.
+  EXPECT_TRUE(DokanCoreValidateCountedUtf16LE(nullptr, 0u, true));
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(nullptr, 0u, false));
+  const uint8_t dummy[2] = {0x41u, 0x00u};
+  EXPECT_TRUE(DokanCoreValidateCountedUtf16LE(dummy, 0u, true));
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(dummy, 0u, false));
+
+  // NULL pointer with non-zero length fails closed.
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(nullptr, 2u, true));
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(nullptr, 1u, true));
+
+  // Odd byte lengths always fail, even with valid UTF-16LE bytes.
+  const uint8_t valid_ascii_le[] = {
+      'M', 0x00u, ':', 0x00u, '\\', 0x00u, 'x', 0x00u,
+  };
+  for (uint32_t odd_len : {1u, 3u, 5u, 7u}) {
+    EXPECT_FALSE(
+        DokanCoreValidateCountedUtf16LE(valid_ascii_le, odd_len, true));
+    EXPECT_FALSE(
+        DokanCoreValidateCountedUtf16LE(valid_ascii_le, odd_len, false));
+  }
+
+  // Valid UTF-16LE including high-byte-only 0x00 (ASCII) and low-byte-only
+  // 0x00 (e.g. U+0100).
+  const uint8_t mixed_le[] = {0x41u, 0x00u, 0x00u, 0x01u, 0xFFu, 0xFEu};
+  EXPECT_TRUE(
+      DokanCoreValidateCountedUtf16LE(mixed_le, sizeof(mixed_le), false));
+
+  // Unaligned base pointer (offset by 1 byte) scans safely without UB.
+  std::vector<uint8_t> unaligned(1u + sizeof(valid_ascii_le), 0xAAu);
+  for (size_t i = 0u; i < sizeof(valid_ascii_le); ++i) {
+    unaligned[1u + i] = valid_ascii_le[i];
+  }
+  EXPECT_TRUE(DokanCoreValidateCountedUtf16LE(
+      unaligned.data() + 1u, static_cast<uint32_t>(sizeof(valid_ascii_le)),
+      false));
+
+  // Embedded NUL at start, middle, and end fails closed (including unaligned).
+  const uint8_t nul_start[] = {0x00u, 0x00u, 'M', 0x00u};
+  const uint8_t nul_mid[] = {'M', 0x00u, 0x00u, 0x00u, ':', 0x00u};
+  const uint8_t nul_end[] = {'M', 0x00u, ':', 0x00u, 0x00u, 0x00u};
+  EXPECT_FALSE(
+      DokanCoreValidateCountedUtf16LE(nul_start, sizeof(nul_start), true));
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(nul_mid, sizeof(nul_mid), true));
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(nul_end, sizeof(nul_end), true));
+
+  unaligned[1u + 2u] = 0x00u;
+  unaligned[1u + 3u] = 0x00u;
+  EXPECT_FALSE(DokanCoreValidateCountedUtf16LE(
+      unaligned.data() + 1u, static_cast<uint32_t>(sizeof(valid_ascii_le)),
+      true));
+}
+
 }  // namespace

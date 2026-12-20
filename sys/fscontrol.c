@@ -1252,7 +1252,11 @@ static VOID DokanPublishMountPoint(__in PDokanDCB Dcb,
   if (ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) != FALSE) {
     DokanPublishMountManagerVolume(Dcb, isDriveLetter, Logger);
   } else if (isDriveLetter) {
-    DokanCreateMountPoint(Dcb);
+    NTSTATUS createStatus = DokanCreateMountPoint(Dcb);
+    if (!NT_SUCCESS(createStatus)) {
+      DokanLogError(Logger, createStatus,
+                    L"DokanCreateMountPoint failed for legacy drive mount.");
+    }
   }
 }
 

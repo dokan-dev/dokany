@@ -1093,7 +1093,11 @@ static VOID EnsureDriveLetterMountPoint(__in PDokanDCB Dcb,
   // applicable deleted volume record under HKLM\System\MountedDevices.
   DokanLogInfo(Logger, L"Warning: mount point creation is being forced.");
   DriverInfo->Flags |= DOKAN_DRIVER_INFO_MOUNT_FORCED;
-  DokanCreateMountPoint(Dcb);
+  NTSTATUS createStatus = DokanCreateMountPoint(Dcb);
+  if (!NT_SUCCESS(createStatus)) {
+    DokanLogError(Logger, createStatus,
+                  L"Forced DokanCreateMountPoint failed.");
+  }
   if (!IsDcbMountPointDetermined(Dcb)) {
     // This is not believed to be possible. We have historical evidence that
     // DokanCreateMountPoint always works, but we don't have proof that it
@@ -1181,6 +1185,39 @@ static VOID SetupDirectoryReparseMountPoint(
   DokanFreeUnicodeString(mountPointCopy);
 }
 
+static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
+                                        __in PDokanDCB Dcb,
+                                        __in BOOLEAN IsMountPointDriveLetter,
+                                        __in BOOLEAN IsDirectoryMountPoint,
+                                        __inout PEVENT_DRIVER_INFO DriverInfo,
+                                        __in PDOKAN_LOGGER Logger) {
+  BOOLEAN effectiveUseMountManager =
+      (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) !=
+                FALSE);
+  if (effectiveUseMountManager) {
+    // Run forced drive-letter creation and directory reparse setup before
+    // acquiring mountEntry->Resource so re-entrant
+    // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
+    // mountEntry->Resource exclusively.
+    if (IsMountPointDriveLetter) {
+      EnsureDriveLetterMountPoint(Dcb, DriverInfo, Logger);
+    } else if (IsDirectoryMountPoint) {
+      SetupDirectoryReparseMountPoint(RequestContext, Dcb, DriverInfo, Logger);
+    }
+    return;
+  }
+
+  if (IsMountPointDriveLetter &&
+      ReadAcquire8((CHAR const volatile *)&Dcb->MountPointLinkCreated) ==
+          FALSE) {
+    DokanLogError(
+        Logger, STATUS_UNSUCCESSFUL,
+        L"Mount point symbolic link was not created for legacy drive mount.");
+    DriverInfo->Status = DOKAN_START_FAILED;
+    DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+  }
+}
+
 typedef struct _PARSED_EVENT_START {
   EVENT_START Header;
   PWCHAR MountPoint;
@@ -1250,16 +1287,16 @@ static NTSTATUS CopyValidatedStartWideSlice(
     *CapacityExceeded = TRUE;
     return STATUS_SUCCESS;
   }
+  if (!DokanCoreValidateCountedUtf16LE(Length > 0 ? Raw + Offset : NULL, Length,
+                                       /*allow_empty=*/true)) {
+    return STATUS_INVALID_PARAMETER;
+  }
   PWCHAR buf = DokanAllocZero((SIZE_T)Length + sizeof(WCHAR));
   if (buf == NULL) {
     return STATUS_INSUFFICIENT_RESOURCES;
   }
   if (Length > 0) {
     RtlCopyMemory(buf, Raw + Offset, Length);
-    if (DokanSearchStringChar(buf, Length, L'\0') != -1) {
-      DokanFree(buf);
-      return STATUS_INVALID_PARAMETER;
-    }
   }
   *OutString = buf;
   return STATUS_SUCCESS;
@@ -1684,6 +1721,19 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
   }
 
+  BOOLEAN willUseMountManager =
+      (BOOLEAN)(useMountManager && !(parsed.NormalizedMountPoint[0] != L'\0' &&
+                                     DokanIsNetworkFileSystem(deviceType)));
+  if (!willUseMountManager && mountGlobally &&
+      !DokanIsCallerPrivileged(RequestContext)) {
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return DokanLogError(
+        &logger, STATUS_ACCESS_DENIED,
+        L"Caller is not authorized to create a global non-MountManager mount.");
+  }
+
   if (parsed.Header.Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
     DOKAN_LOG_FINE_IRP(RequestContext, "FileLock in User Mode");
     fileLockUserMode = TRUE;
@@ -1987,21 +2037,10 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (NT_SUCCESS(removeLockStatus)) {
     DokanTriggerVolumeMount(dcb, DokanIsNetworkFileSystem(deviceType));
     unmountPending = IsUnmountPending(diskDeviceObject);
-    BOOLEAN effectiveUseMountManager =
-        (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&dcb->UseMountManager) !=
-                  FALSE);
-    if (effectiveUseMountManager && !unmountPending &&
+    if (!unmountPending &&
         ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL) {
-      // Run forced drive-letter creation and directory reparse setup before
-      // acquiring mountEntry->Resource so re-entrant
-      // IOCTL_MOUNTDEV_LINK_CREATED cannot deadlock acquiring
-      // mountEntry->Resource exclusively.
-      if (isMountPointDriveLetter) {
-        EnsureDriveLetterMountPoint(dcb, driverInfo, &logger);
-      } else if (isDirectoryMountPoint) {
-        SetupDirectoryReparseMountPoint(RequestContext, dcb, driverInfo,
-                                        &logger);
-      }
+      FinalizePostMountPointSetup(RequestContext, dcb, isMountPointDriveLetter,
+                                  isDirectoryMountPoint, driverInfo, &logger);
     }
     unmountPending = unmountPending || IsUnmountPending(diskDeviceObject);
     // Signal MountCompletedEvent strictly before releasing RemoveLock so any

@@ -90,6 +90,13 @@ bool DokanCoreParseMountPointReparseTarget(
 bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
                                    uint16_t name_length);
 
+// Validates a counted UTF-16LE byte slice (`bytes`, `length` bytes) without
+// assuming 2-byte alignment. Reads zero bytes when `length == 0` (returning
+// `allow_empty`). For non-empty slices, requires non-NULL `bytes`, even
+// `length`, and zero embedded UTF-16 NUL code units (`0x00, 0x00`).
+bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
+                                     bool allow_empty);
+
 #ifdef __cplusplus
 }
 #endif

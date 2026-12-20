@@ -197,3 +197,20 @@ bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
   }
   return (uint32_t)name_length <= buffer_len - name_offset;
 }
+
+bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
+                                     bool allow_empty) {
+  if (length == 0u) {
+    return allow_empty;
+  }
+  if (bytes == NULL || (length & 1u) != 0u) {
+    return false;
+  }
+  const uint32_t pair_count = length / 2u;
+  for (uint32_t i = 0u; i < pair_count; ++i) {
+    if (bytes[i * 2u] == 0u && bytes[i * 2u + 1u] == 0u) {
+      return false;
+    }
+  }
+  return true;
+}
