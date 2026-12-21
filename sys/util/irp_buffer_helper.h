@@ -50,18 +50,18 @@ static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
 // Main Get DeviceIOControl Buffer from IRP.
 // Those should not be used directly, but instead see GET_IRP_BUFFER.
 
-#define GET_IRP_GENERIC_BUFFER_EX(Irp, Buffer, SizeCompare, Exit, Status,    \
-                                  InformationSize)                           \
-  {                                                                          \
-    ULONG irpBufferLen = GetProvidedInputSize(Irp);                          \
-    (Buffer) = GetInputBuffer(Irp);                                          \
-    if (!(Buffer)) {                                                         \
-      Exit((Irp), (Status), (InformationSize));                              \
-    } else if (SizeCompare((Buffer), irpBufferLen)) {                        \
-      DOKAN_LOG("Invalid Input Buffer length");                              \
-      (Buffer) = NULL;                                                       \
-      Exit((Irp), (Status), (InformationSize));                              \
-    }                                                                        \
+#define GET_IRP_GENERIC_BUFFER_EX(Irp, Buffer, SizeCompare, Exit, Status, \
+                                  InformationSize)                        \
+  {                                                                       \
+    ULONG irpBufferLen = GetProvidedInputSize(Irp);                       \
+    (Buffer) = GetInputBuffer(Irp);                                       \
+    if (!(Buffer)) {                                                      \
+      Exit((Irp), (Status), (InformationSize));                           \
+    } else if (SizeCompare((Buffer), irpBufferLen)) {                     \
+      DOKAN_LOG("Invalid Input Buffer length");                           \
+      (Buffer) = NULL;                                                    \
+      Exit((Irp), (Status), (InformationSize));                           \
+    }                                                                     \
   }
 
 #define GET_IRP_GENERIC_BUFFER(Irp, Buffer, CompareSize) \
