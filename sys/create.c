@@ -386,7 +386,7 @@ Return Value:
   PUNICODE_STRING relatedFileName = NULL;
   PSECURITY_DESCRIPTOR newFileSecurityDescriptor = NULL;
   BOOLEAN openRequiringOplock = FALSE;
-  BOOLEAN unwindShareAccess = FALSE;
+  BOOLEAN checkedShareAccess = FALSE;
   BOOLEAN eventContextConsumed = FALSE;
   DWORD disposition = 0;
   BOOLEAN fcbLocked = FALSE;
@@ -1016,8 +1016,10 @@ Return Value:
       //  sharing.
       //
 
-      // DokanCheckShareAccess() will update the share access in the fcb if
-      // the operation is allowed to go forward
+      // DokanCheckShareAccess() validates share access with Update=FALSE.
+      // Share access is committed to fcb->ShareAccess after oplock checks
+      // complete synchronously so a create parked in FsRtlCheckOplock does not
+      // double-count or self-conflict on retry.
 
       status = DokanCheckShareAccess(
           RequestContext, fileObject, fcb,
@@ -1145,15 +1147,8 @@ Return Value:
           __leave;
         }
       }
-      IoUpdateShareAccess(fileObject, &fcb->ShareAccess);
-    } else {
-      IoSetShareAccess(
-          eventContext->Operation.Create.SecurityContext.DesiredAccess,
-          eventContext->Operation.Create.ShareAccess, fileObject,
-          &fcb->ShareAccess);
+      checkedShareAccess = TRUE;
     }
-
-    unwindShareAccess = TRUE;
 
     //  Now check that we can continue based on the oplock state of the
     //  file.  If there are no open handles yet in addition to this new one
@@ -1244,6 +1239,21 @@ Return Value:
       }
     }
 
+    // Commit share access only after oplock checks complete synchronously so
+    // parked creates never leave stale or duplicate reservations in
+    // fcb->ShareAccess.
+    if (!ccb->ShareAccessAdded) {
+      if (checkedShareAccess) {
+        IoUpdateShareAccess(fileObject, &fcb->ShareAccess);
+      } else {
+        IoSetShareAccess(
+            eventContext->Operation.Create.SecurityContext.DesiredAccess,
+            eventContext->Operation.Create.ShareAccess, fileObject,
+            &fcb->ShareAccess);
+      }
+      ccb->ShareAccessAdded = TRUE;
+    }
+
     // register this IRP to waiting IPR list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
@@ -1263,9 +1273,8 @@ Return Value:
     if (!NT_SUCCESS(status)) {
       if (ccb != NULL) {
         DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
-      }
-      if (unwindShareAccess) {
-        IoRemoveShareAccess(fileObject, &fcb->ShareAccess);
+        ASSERT(!ccb->ShareAccessAdded || fcbLocked);
+        DokanRemoveShareAccessIfAdded(fileObject, ccb);
       }
     }
 
@@ -1411,8 +1420,8 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
     ccb->AtomicOplockRequestPending = FALSE;
   } else {
     DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
+    DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
     DokanFreeCCB(RequestContext, ccb);
-    IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
     DokanFCBUnlock(fcb);
     DokanFreeFCB(RequestContext->Vcb, fcb);
     fcb = NULL;

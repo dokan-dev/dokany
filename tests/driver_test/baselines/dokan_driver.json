@@ -18,10 +18,6 @@
           "os_max_build": 26100,
           "skip_crash": true
         },
-        "CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess": {
-          "reason": "DokanDispatchCreate returns STATUS_PENDING from FsRtlOplockBreakH before IoUpdateShareAccess runs, and DokanCompleteCreate unconditionally calls IoRemoveShareAccess on async cancellation without checking whether share access was added, causing a subsequent exclusive open while a metadata handle pins the FCB to fail with STATUS_SHARING_VIOLATION.",
-          "gap": "GAP-34"
-        },
         "CancelSuite.CancelSynchronousCreateRacesOplockBreakAck": {
           "reason": "Build 26100 (Windows Server 2025): the former combined oplock-cancel test hung the guest past the 300 s idle timeout when canceling an oplock-break-wait IRP_MJ_CREATE (#1496; both split cancellation subtests stay skip_crash pending individual build-26100 probing).",
           "gap": "GAP-01",
