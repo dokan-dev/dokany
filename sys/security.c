@@ -140,10 +140,7 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
   }
 
-  if (RequestContext->Flags & DOKAN_MDL_ALLOCATED) {
-    DokanFreeMdl(RequestContext->Irp);
-    RequestContext->Flags &= ~DOKAN_MDL_ALLOCATED;
-  }
+  DokanFreeAllocatedMdl(RequestContext);
 
   ccb = fileObject->FsContext2;
   if (ccb != NULL) {

@@ -134,6 +134,7 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
           DokanAllocZero(ccb->SearchPatternLength + sizeof(WCHAR));
 
       if (ccb->SearchPattern == NULL) {
+        DokanFreeAllocatedMdl(RequestContext);
         return STATUS_INSUFFICIENT_RESOURCES;
       }
 
@@ -156,6 +157,7 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
+    DokanFreeAllocatedMdl(RequestContext);
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
@@ -310,8 +312,5 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
   }
 
-  if (RequestContext->Flags & DOKAN_MDL_ALLOCATED) {
-    DokanFreeMdl(RequestContext->Irp);
-    RequestContext->Flags &= ~DOKAN_MDL_ALLOCATED;
-  }
+  DokanFreeAllocatedMdl(RequestContext);
 }

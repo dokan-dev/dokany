@@ -1007,6 +1007,10 @@ typedef struct _IRP_ENTRY {
 
 typedef struct _DRIVER_EVENT_CONTEXT {
   LIST_ENTRY ListEntry;
+  // Snapshot of REQUEST_CONTEXT.Flags at AllocateEventContext time, consumed
+  // only by DokanOplockComplete; callers that pass the event context to
+  // DokanCheckOplock must set DOKAN_MDL_ALLOCATED before allocation.
+  ULONG RequestFlags;
   EVENT_CONTEXT EventContext;
 } DRIVER_EVENT_CONTEXT, *PDRIVER_EVENT_CONTEXT;
 
@@ -1256,6 +1260,9 @@ VOID DokanFreeIrpEntry(__in PIRP_ENTRY IrpEntry);
 // waiting on a parked oplock). Returns NULL on OOM.
 PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject);
 
+// Registers a pending IRP and queues EventContext to user mode. Whenever this
+// function does not return STATUS_PENDING, it frees EventContext, any staged
+// write EventContext, and any DOKAN_MDL_ALLOCATED MDL on RequestContext->Irp.
 NTSTATUS
 DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_CONTEXT EventContext);
@@ -1629,6 +1636,14 @@ NTSTATUS DokanAllocateMdl(__in PREQUEST_CONTEXT RequestContext,
                           __in ULONG Length);
 
 VOID DokanFreeMdl(__in PIRP Irp);
+
+FORCEINLINE VOID
+DokanFreeAllocatedMdl(__inout PREQUEST_CONTEXT RequestContext) {
+  if (RequestContext->Flags & DOKAN_MDL_ALLOCATED) {
+    DokanFreeMdl(RequestContext->Irp);
+    RequestContext->Flags &= ~DOKAN_MDL_ALLOCATED;
+  }
+}
 
 ULONG PointerAlignSize(ULONG sizeInBytes);
 
