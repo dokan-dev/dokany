@@ -127,6 +127,7 @@ Return Value:
       if (!NT_SUCCESS(status)) {
         __leave;
       }
+      RequestContext->Flags |= DOKAN_MDL_ALLOCATED;
     }
 
     ccb = fileObject->FsContext2;
@@ -232,6 +233,9 @@ Return Value:
   } __finally {
     if (fcbLocked)
       DokanFCBUnlock(fcb);
+    if (status != STATUS_PENDING) {
+      DokanFreeAllocatedMdl(RequestContext);
+    }
   }
 
   return status;
@@ -294,8 +298,5 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
     }
   }
 
-  if (RequestContext->Flags & DOKAN_MDL_ALLOCATED) {
-    DokanFreeMdl(RequestContext->Irp);
-    RequestContext->Flags &= ~DOKAN_MDL_ALLOCATED;
-  }
+  DokanFreeAllocatedMdl(RequestContext);
 }

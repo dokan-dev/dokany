@@ -101,6 +101,7 @@ constexpr UCHAR kIrpMjClose = 0x02;
 constexpr UCHAR kIrpMjRead = 0x03;
 constexpr UCHAR kIrpMjWrite = 0x04;
 constexpr UCHAR kIrpMjQueryInformation = 0x05;
+constexpr UCHAR kIrpMjFlushBuffers = 0x09;
 constexpr UCHAR kIrpMjQueryVolumeInformation = 0x0A;
 constexpr UCHAR kIrpMjDirectoryControl = 0x0C;
 constexpr UCHAR kIrpMjCleanup = 0x12;
@@ -8831,6 +8832,233 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_TRUE(WaitUntilMountAbsent(global_slot.mount_point(), timeout_ms));
   session_guard.Disarm();
   global_guard.Disarm();
+}
+
+constexpr ULONG64 kPendingReplyIncidentalContext = 1u;
+constexpr ULONG64 kPendingReplyTargetContext = 2u;
+
+struct PendingReplyProbeState {
+  fstest::core::UniqueHandle disk;
+  std::wstring target;
+  std::wstring pending_create_target;
+  DWORD timeout_ms = 10000;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> arm_ok{false};
+  std::atomic<bool> client_done{false};
+  std::atomic<bool> client_finished_before_stop{false};
+  std::atomic<int> create_pending_sent{0};
+  std::atomic<int> read_pending_sent{0};
+  std::atomic<int> flush_pending_sent{0};
+  std::atomic<int> cleanup_pending_sent{0};
+  std::atomic<NTSTATUS> pending_create_status{STATUS_SUCCESS};
+  std::atomic<bool> open_ok{false};
+  std::atomic<NTSTATUS> read_status{STATUS_SUCCESS};
+  std::atomic<bool> read_buf_poisoned{true};
+  std::atomic<bool> flush_ok{true};
+  std::atomic<DWORD> flush_err{ERROR_SUCCESS};
+  std::atomic<bool> close_ok{false};
+};
+
+bool BuildPendingReply(const std::shared_ptr<PendingReplyProbeState> &st,
+                       const EVENT_CONTEXT *ev, ULONG ev_bytes,
+                       EVENT_INFORMATION *reply) {
+  *reply = EVENT_INFORMATION{};
+  reply->StructSize = sizeof(*reply);
+  reply->SerialNumber = ev->SerialNumber;
+  reply->Context =
+      (ev->Context != 0) ? ev->Context : kPendingReplyIncidentalContext;
+  reply->Status = STATUS_SUCCESS;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    reply->Operation.Create.Information = kFileOpened;
+    if (CreateEventMatchesSuffix(ev, ev_bytes, L"\\pending_create.bin")) {
+      reply->Status = STATUS_PENDING;
+      st->create_pending_sent.fetch_add(1, std::memory_order_acq_rel);
+    } else if (CreateEventMatchesSuffix(ev, ev_bytes, L"\\pending_reply.bin")) {
+      reply->Context = kPendingReplyTargetContext;
+    } else {
+      reply->Context = kPendingReplyIncidentalContext;
+    }
+    return true;
+  }
+  if (ev->Context != kPendingReplyTargetContext) {
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjRead) {
+    reply->Status = STATUS_PENDING;
+    reply->BufferLength = 4u;
+    std::memset(reply->Buffer, 0x5Au, 4u);
+    st->read_pending_sent.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjFlushBuffers) {
+    reply->Status = STATUS_PENDING;
+    st->flush_pending_sent.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
+    reply->Status = STATUS_PENDING;
+    // Submit the target cleanup reply immediately with zero output buffer so
+    // it is sent before teardown and cannot be rescued by unmount.
+    const FsctlOutcome sent =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, reply,
+                         sizeof(*reply), nullptr, 0, st->timeout_ms);
+    if (sent.ok()) {
+      st->cleanup_pending_sent.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  }
+  return true;
+}
+
+void RunPendingReplyPump(const std::shared_ptr<PendingReplyProbeState> &st,
+                         HANDLE ready) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  EVENT_INFORMATION reply{};
+  const void *in_ptr = nullptr;
+  ULONG in_size = 0;
+  // Publish Vcb->HasEventWait before releasing the client so the very first
+  // CREATE cannot hit the pre-start dummy handle path.
+  const FsctlOutcome armed = ArmRawSession(st->disk.get(), st->timeout_ms);
+  st->arm_ok.store(armed.ok(), std::memory_order_release);
+  ::SetEvent(ready);
+  if (!armed.ok()) {
+    return;
+  }
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    in_ptr = nullptr;
+    in_size = 0;
+    if (!res.ok()) {
+      return;
+    }
+    if (res.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
+    if (ev->MajorFunction == kIrpMjClose) {
+      continue;
+    }
+    if (BuildPendingReply(st, ev, static_cast<ULONG>(res.information),
+                          &reply)) {
+      in_ptr = &reply;
+      in_size = sizeof(reply);
+    }
+  }
+}
+
+void RunPendingReplyClient(const std::shared_ptr<PendingReplyProbeState> &st) {
+  const auto &ntdll = fstest::core::Ntdll();
+  if (!st->arm_ok.load(std::memory_order_acquire) ||
+      ntdll.NtCreateFile == nullptr || ntdll.NtReadFile == nullptr) {
+    st->client_done.store(true, std::memory_order_release);
+    return;
+  }
+  const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
+  while (!st->stop.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    // Subcase 1: CREATE reply with STATUS_PENDING and FILE_OPENED must fail
+    // with STATUS_INVALID_PARAMETER (user IOSB.Information is not populated on
+    // NT_ERROR by IoCreateFile, so assert status only).
+    fstest::nt::IoStatusBlock create_iosb{};
+    std::wstring create_path = st->pending_create_target;
+    auto create_us =
+        fstest::nt::MakeUnicodeString(create_path.data(), create_path.size());
+    auto create_oa = fstest::nt::MakeObjectAttributes(
+        &create_us, fstest::nt::kObjCaseInsensitive);
+    HANDLE create_raw = nullptr;
+    const NTSTATUS create_st = ntdll.NtCreateFile(
+        &create_raw, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &create_oa,
+        &create_iosb, nullptr, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOpen, FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+    if (create_raw != nullptr) {
+      ::CloseHandle(create_raw);
+    }
+    st->pending_create_status.store(create_st, std::memory_order_release);
+
+    // Subcase 2: READ, FLUSH, and CLEANUP replies with STATUS_PENDING.
+    auto opened = OpenNtObject(
+        st->target, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NO_INTERMEDIATE_BUFFERING);
+    if (!opened.ok()) {
+      WaitBoundedMs(20);
+      continue;
+    }
+    st->open_ok.store(true, std::memory_order_release);
+    HANDLE h = opened.value->get();
+    VirtualBuffer buf(kBlockSize);
+    if (buf.ptr != nullptr) {
+      std::memset(buf.ptr, 0xCCu, kBlockSize);
+      fstest::nt::IoStatusBlock read_iosb{};
+      LARGE_INTEGER offset{};
+      const NTSTATUS read_st =
+          ntdll.NtReadFile(h, nullptr, nullptr, nullptr, &read_iosb, buf.ptr,
+                           kBlockSize, &offset, nullptr);
+      st->read_status.store(read_st, std::memory_order_release);
+      const auto *bytes = static_cast<const uint8_t *>(buf.ptr);
+      const bool poisoned = bytes[0] == 0x5Au || bytes[1] == 0x5Au ||
+                            bytes[2] == 0x5Au || bytes[3] == 0x5Au;
+      st->read_buf_poisoned.store(poisoned, std::memory_order_release);
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL flush_ok = ::FlushFileBuffers(h);
+    st->flush_ok.store(flush_ok != FALSE, std::memory_order_release);
+    st->flush_err.store(flush_ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                        std::memory_order_release);
+
+    // Liveness check: CloseHandle must complete promptly when CLEANUP replies
+    // STATUS_PENDING instead of stranding the detached IRP.
+    const HANDLE raw = opened.value->release();
+    const BOOL close_ok = ::CloseHandle(raw);
+    st->close_ok.store(close_ok != FALSE, std::memory_order_release);
+    st->client_finished_before_stop.store(
+        !st->stop.load(std::memory_order_acquire), std::memory_order_release);
+    st->client_done.store(true, std::memory_order_release);
+    return;
+  }
+  st->client_done.store(true, std::memory_order_release);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     ReplyStatusPendingIsSanitizedForReadFlushAndCleanup) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto st = std::make_shared<PendingReplyProbeState>();
+  st->timeout_ms = timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunRawSessionProbe(
+      "status_pending_reply", L"pending_reply.bin", timeout_ms,
+      std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+      std::shared_ptr<std::atomic<bool>>(st, &st->client_done),
+      [st](fstest::core::UniqueHandle disk, HANDLE ready) {
+        st->disk = std::move(disk);
+        RunPendingReplyPump(st, ready);
+      },
+      [st](const std::wstring &target) {
+        st->target = target;
+        const size_t slash = target.rfind(L'\\');
+        st->pending_create_target =
+            target.substr(0, slash + 1) + L"pending_create.bin";
+        RunPendingReplyClient(st);
+      }));
+
+  ASSERT_TRUE(st->arm_ok.load(std::memory_order_acquire))
+      << "ArmRawSession failed";
+  ASSERT_TRUE(st->client_finished_before_stop.load(std::memory_order_acquire))
+      << "Client did not finish before forced session teardown";
+  EXPECT_GE(st->create_pending_sent.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->pending_create_status.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
+  ASSERT_TRUE(st->open_ok.load(std::memory_order_acquire));
+  EXPECT_GE(st->read_pending_sent.load(std::memory_order_acquire), 1);
+  EXPECT_GE(st->flush_pending_sent.load(std::memory_order_acquire), 1);
+  EXPECT_GE(st->cleanup_pending_sent.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->read_status.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
+  EXPECT_FALSE(st->read_buf_poisoned.load(std::memory_order_acquire));
+  EXPECT_FALSE(st->flush_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(st->flush_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  EXPECT_TRUE(st->close_ok.load(std::memory_order_acquire));
 }
 
 }  // namespace

@@ -2763,5 +2763,320 @@ TEST(CancelSuite, CancelIoExAndCancelSynchronousIoOnBlockingPull) {
   slot_guard.Disarm();
 }
 
+void CancelSyncWorkerAndWait(ScopedWorker *worker, DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline) {
+    static_cast<void>(worker->CancelSyncIo());
+    if (worker->Join(/*timeout_ms=*/25)) {
+      return;
+    }
+  }
+  EXPECT_TRUE(worker->Join(/*timeout_ms=*/0));
+}
+
+void VerifyCancelPendingDirectory(const std::wstring &dir_path,
+                                  const std::shared_ptr<CallbackGate> &gate,
+                                  DWORD wait_ms) {
+  auto status_out = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  ScopedWorker worker(wait_ms);
+  GateReleaseGuard guard{gate};
+  ASSERT_TRUE(worker.Start([dir_path, status_out] {
+    const auto &ntdll = fstest::core::Ntdll();
+    fstest::core::UniqueHandle dir(::CreateFileW(
+        dir_path.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!dir.valid()) {
+      status_out->store(STATUS_UNSUCCESSFUL, std::memory_order_release);
+      return;
+    }
+    fstest::nt::IoStatusBlock iosb{};
+    alignas(uint64_t) uint8_t buf[512] = {};
+    const NTSTATUS st = ntdll.NtQueryDirectoryFile(
+        dir.get(), nullptr, nullptr, nullptr, &iosb, buf,
+        static_cast<ULONG>(sizeof(buf)),
+        fstest::nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr,
+        TRUE);
+    status_out->store(st, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+  CancelSyncWorkerAndWait(&worker, wait_ms);
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(status_out->load(std::memory_order_acquire), STATUS_CANCELLED);
+}
+
+void VerifyTimeoutPendingSecurity(const std::wstring &file_path,
+                                  const std::shared_ptr<CallbackGate> &gate,
+                                  DWORD wait_ms) {
+  // CancelSynchronousIo does not cancel NtQuerySecurityObject (it waits until
+  // IRP timeout). Trigger timeout cancellation via ResetTimeout(1) in the
+  // kGetFileSecurity hook instead to exercise ReleaseTimeoutPendingIrp ->
+  // DokanCancelPendingIrp -> DokanFreeAllocatedMdl on the driver-allocated MDL.
+  auto status_out = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  ScopedWorker worker(wait_ms);
+  GateReleaseGuard guard{gate};
+  ASSERT_TRUE(worker.Start([file_path, status_out] {
+    fstest::core::UniqueHandle file(
+        ::CreateFileW(file_path.c_str(), READ_CONTROL | SYNCHRONIZE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file.valid()) {
+      status_out->store(STATUS_UNSUCCESSFUL, std::memory_order_release);
+      return;
+    }
+    alignas(uint64_t) uint8_t buf[512] = {};
+    ULONG needed = 0;
+    const NTSTATUS st = fstest::core::Ntdll().NtQuerySecurityObject(
+        file.get(), OWNER_SECURITY_INFORMATION, buf,
+        static_cast<ULONG>(sizeof(buf)), &needed);
+    status_out->store(st, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+  ASSERT_TRUE(worker.Join(wait_ms));
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(status_out->load(std::memory_order_acquire),
+            STATUS_INSUFFICIENT_RESOURCES);
+}
+
+void RunForceUnmountReadAndDirBatch(DWORD timeout_ms, DWORD wait_ms) {
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\mdl_read.bin", std::vector<uint8_t>(kBlockSize, 0x33u));
+  fs->SeedDirectory(L"\\mdl_dir");
+  fs->SeedFile(L"\\mdl_dir\\child.txt", std::vector<uint8_t>(16u, 0x44u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Pre-open handles before hooking so CreateFileW cannot compete with parked
+  // callbacks on 2-pull-thread (1-2 vCPU) hosts.
+  auto read_handle = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"mdl_read.bin").c_str(), GENERIC_READ, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(read_handle->valid());
+  auto dir_handle = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"mdl_dir").c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(dir_handle->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  ScopedClearHooks clear_hooks{fs};
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto gate_hook = [gate, self_pid](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        (ctx.normalized_path == L"\\MDL_READ.BIN" ||
+         ctx.normalized_path == L"\\MDL_DIR")) {
+      gate->Enter();
+    }
+    return false;
+  };
+  fs->SetHook(FsOp::kRead, gate_hook);
+  fs->SetHook(FsOp::kFindFiles, gate_hook);
+
+  auto unmount_read_ok = std::make_shared<std::atomic<bool>>(true);
+  auto unmount_dir_st = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  ScopedWorker read_worker(wait_ms);
+  ScopedWorker dir_worker(wait_ms);
+  {
+    GateReleaseGuard guard{gate};
+    ASSERT_TRUE(read_worker.Start([read_handle, unmount_read_ok] {
+      VirtualBuffer buf(kBlockSize);
+      DWORD bytes = 0;
+      const bool ok = buf.ptr != nullptr &&
+                      ::ReadFile(read_handle->get(), buf.ptr, kBlockSize,
+                                 &bytes, nullptr) != FALSE;
+      unmount_read_ok->store(ok, std::memory_order_release);
+    }));
+    ASSERT_TRUE(dir_worker.Start([dir_handle, unmount_dir_st] {
+      fstest::nt::IoStatusBlock iosb{};
+      alignas(uint64_t) uint8_t buf[512] = {};
+      unmount_dir_st->store(
+          fstest::core::Ntdll().NtQueryDirectoryFile(
+              dir_handle->get(), nullptr, nullptr, nullptr, &iosb, buf,
+              static_cast<ULONG>(sizeof(buf)),
+              fstest::nt::FileInfoClass::FileBothDirectoryInformation, TRUE,
+              nullptr, TRUE),
+          std::memory_order_release);
+    }));
+
+    ASSERT_TRUE(gate->WaitForEntries(2, wait_ms));
+    ASSERT_NE(GetDokanApi().RemoveMountPoint(mount.mount_point().c_str()),
+              FALSE);
+    ASSERT_TRUE(read_worker.Join(wait_ms));
+    ASSERT_TRUE(dir_worker.Join(wait_ms));
+    gate->ReleaseAll();
+    EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  }
+
+  read_handle->reset();
+  dir_handle->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_FALSE(unmount_read_ok->load(std::memory_order_acquire));
+  EXPECT_FALSE(
+      fstest::nt::NtSuccess(unmount_dir_st->load(std::memory_order_acquire)));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+}
+
+void RunForceUnmountSecurityBatch(DWORD timeout_ms, DWORD wait_ms) {
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\mdl_sec.bin", std::vector<uint8_t>(kBlockSize, 0x55u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto sec_handle = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"mdl_sec.bin").c_str(), READ_CONTROL | SYNCHRONIZE, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(sec_handle->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  ScopedClearHooks clear_hooks{fs};
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fs->SetHook(FsOp::kGetFileSecurity, [gate, self_pid](const OpContext &ctx,
+                                                       NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\MDL_SEC.BIN") {
+      gate->Enter();
+    }
+    return false;
+  });
+
+  auto unmount_sec_st = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  ScopedWorker sec_worker(wait_ms);
+  {
+    GateReleaseGuard guard{gate};
+    ASSERT_TRUE(sec_worker.Start([sec_handle, unmount_sec_st] {
+      alignas(uint64_t) uint8_t buf[512] = {};
+      ULONG needed = 0;
+      unmount_sec_st->store(fstest::core::Ntdll().NtQuerySecurityObject(
+                                sec_handle->get(), OWNER_SECURITY_INFORMATION,
+                                buf, static_cast<ULONG>(sizeof(buf)), &needed),
+                            std::memory_order_release);
+    }));
+
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    ASSERT_NE(GetDokanApi().RemoveMountPoint(mount.mount_point().c_str()),
+              FALSE);
+    ASSERT_TRUE(sec_worker.Join(wait_ms));
+    gate->ReleaseAll();
+    EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  }
+
+  sec_handle->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_FALSE(
+      fstest::nt::NtSuccess(unmount_sec_st->load(std::memory_order_acquire)));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+}
+
+TEST(CancelSuite, PendingMdlOperationsCancelAndForceUnmountCleanly) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\mdl_read.bin", std::vector<uint8_t>(kBlockSize, 0x33u));
+  fs->SeedDirectory(L"\\mdl_dir");
+  fs->SeedFile(L"\\mdl_dir\\child.txt", std::vector<uint8_t>(16u, 0x44u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_path = mount.Path(L"mdl_read.bin");
+  const std::wstring dir_path = mount.Path(L"mdl_dir");
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  // Subcase A: Cancel pending ReadFile and NtQueryDirectoryFile (I/O-manager-
+  // owned MDLs on DO_DIRECT_IO volumes, verifying Dokan leaves non-driver MDLs
+  // intact under Driver Verifier), then time out a pending
+  // NtQuerySecurityObject (driver-allocated MDL via DokanAllocateMdl /
+  // DOKAN_MDL_ALLOCATED), which CancelSynchronousIo does not cancel.
+  auto cancel_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(cancel_gate->valid());
+  fs->TrackGate(cancel_gate);
+  ScopedClearHooks clear_hooks{fs};
+  auto gate_hook = [cancel_gate, self_pid](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        (ctx.normalized_path == L"\\MDL_READ.BIN" ||
+         ctx.normalized_path == L"\\MDL_DIR")) {
+      cancel_gate->Enter();
+    }
+    return false;
+  };
+  fs->SetHook(FsOp::kRead, gate_hook);
+  fs->SetHook(FsOp::kFindFiles, gate_hook);
+  auto sec_reset_ok = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kGetFileSecurity, [cancel_gate, sec_reset_ok, self_pid](
+                                          const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\MDL_READ.BIN") {
+      if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+        sec_reset_ok->fetch_add(1, std::memory_order_acq_rel);
+      }
+      cancel_gate->Enter();
+    }
+    return false;
+  });
+
+  {
+    fstest::core::UniqueHandle read_handle(::CreateFileW(
+        file_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+    ASSERT_TRUE(read_handle.valid());
+    AsyncRequestGuard read_guard;
+    read_guard.handle = read_handle.get();
+    read_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+    ASSERT_TRUE(read_guard.req->valid());
+    GateReleaseGuard guard{cancel_gate};
+    DWORD bytes = 0;
+    const BOOL ok = ::ReadFile(read_handle.get(), read_guard.req->buf.ptr,
+                               kBlockSize, &bytes, &read_guard.req->ov);
+    ASSERT_FALSE(ok);
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+    read_guard.req->pending = true;
+    ASSERT_TRUE(cancel_gate->WaitForEntries(1, wait_ms));
+    ASSERT_NE(::CancelIoEx(read_handle.get(), &read_guard.req->ov), FALSE);
+    DWORD err = ERROR_SUCCESS;
+    ASSERT_TRUE(WaitOverlappedError(read_handle.get(), read_guard.req.get(),
+                                    wait_ms, &err, &bytes));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    cancel_gate->ReleaseAll();
+    EXPECT_TRUE(cancel_gate->WaitForDrain(wait_ms));
+  }
+
+  EXPECT_EQ(cancel_gate->SafetyTimeoutCount(), 0);
+  ASSERT_TRUE(cancel_gate->Reset());
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyCancelPendingDirectory(dir_path, cancel_gate, wait_ms));
+
+  EXPECT_EQ(cancel_gate->SafetyTimeoutCount(), 0);
+  ASSERT_TRUE(cancel_gate->Reset());
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyTimeoutPendingSecurity(file_path, cancel_gate, wait_ms));
+  EXPECT_EQ(sec_reset_ok->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(cancel_gate->SafetyTimeoutCount(), 0);
+
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // Subcase B: Force-unmount while pending MDL operations are in flight,
+  // capped at <= 2 concurrent parked callbacks per mount so 1-2 vCPU hosts
+  // (DOKAN_MAIN_PULL_THREAD_COUNT_MIN == 2) never starve pull threads.
+  ASSERT_NO_FATAL_FAILURE(RunForceUnmountReadAndDirBatch(timeout_ms, wait_ms));
+  ASSERT_NO_FATAL_FAILURE(RunForceUnmountSecurityBatch(timeout_ms, wait_ms));
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

@@ -52,6 +52,10 @@ FSCTL_EVENT_PROCESS_N_PULL:
 VOID SetCommonEventContext(__in PREQUEST_CONTEXT RequestContext,
                            __in PEVENT_CONTEXT EventContext,
                            __in_opt PDokanCCB Ccb) {
+  PDRIVER_EVENT_CONTEXT driverEventContext =
+      CONTAINING_RECORD(EventContext, DRIVER_EVENT_CONTEXT, EventContext);
+  driverEventContext->RequestFlags = RequestContext->Flags;
+
   EventContext->MountId = RequestContext->Dcb->MountId;
   EventContext->MajorFunction = RequestContext->IrpSp->MajorFunction;
   EventContext->MinorFunction = RequestContext->IrpSp->MinorFunction;
@@ -595,6 +599,7 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
       DokanFreePendingWriteEventContext(RequestContext->Irp);
     }
+    DokanFreeAllocatedMdl(RequestContext);
     RequestContext->Irp->IoStatus.Information = 0;
     DokanCompleteIrpRequest(RequestContext->Irp, Status);
   }
@@ -687,28 +692,21 @@ VOID RetryIrps(__in PIRP_LIST PendingRetryIrp) {
 KSTART_ROUTINE NotificationThread;
 VOID NotificationThread(__in PVOID pDcb) {
   PKEVENT events[2];
-  PKWAIT_BLOCK waitBlock;
   NTSTATUS status;
   PDokanDCB Dcb = pDcb;
 
   DOKAN_LOG("Start");
 
-  waitBlock = DokanAlloc(sizeof(KWAIT_BLOCK) * 6);
-  if (waitBlock == NULL) {
-    DOKAN_LOG("Can't allocate WAIT_BLOCK");
-    return;
-  }
   events[0] = &Dcb->ReleaseEvent;
   events[1] = &Dcb->PendingRetryIrp.NotEmpty;
   do {
     status = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode,
-                                      FALSE, NULL, waitBlock);
+                                      FALSE, NULL, NULL);
     if (status == STATUS_WAIT_1) {
       RetryIrps(&Dcb->PendingRetryIrp);
     }
   } while (status != STATUS_WAIT_0);
 
-  DokanFree(waitBlock);
   DOKAN_LOG("Stop");
 }
 

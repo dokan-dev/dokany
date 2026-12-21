@@ -58,6 +58,7 @@ enum class FsOp : size_t {
   // the HandleCreate status; the hook's return value and any write to
   // *status_out are ignored to preserve refcounts.
   kPostCreate,
+  kGetFileSecurity,
   kCount,
 };
 
@@ -201,6 +202,11 @@ class ControllableFs {
                              PDOKAN_FILE_INFO info);
   NTSTATUS HandleFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
                            ULONG find_flags, PDOKAN_FILE_INFO info);
+  NTSTATUS HandleGetFileSecurity(LPCWSTR file_name,
+                                 PSECURITY_INFORMATION security_info,
+                                 PSECURITY_DESCRIPTOR security_descriptor,
+                                 ULONG buffer_length, PULONG length_needed,
+                                 PDOKAN_FILE_INFO info);
   NTSTATUS HandleSetBasicInfo(LPCWSTR file_name,
                               const DOKAN_BASIC_INFORMATION *basic_info,
                               PDOKAN_FILE_INFO info);
@@ -253,6 +259,10 @@ class ControllableFs {
                                                 PFillFindData fill_find_data,
                                                 ULONG find_flags,
                                                 PDOKAN_FILE_INFO info);
+  static NTSTATUS DOKAN_CALLBACK ThunkGetFileSecurity(
+      LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+      PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
+      PULONG length_needed, PDOKAN_FILE_INFO info);
   static NTSTATUS DOKAN_CALLBACK ThunkSetBasicInfo(
       LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
       PDOKAN_FILE_INFO info);

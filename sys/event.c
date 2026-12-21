@@ -264,6 +264,7 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
   KIRQL oldIrql;
   PIRP_ENTRY irpEntry;
   PIRP_ENTRY cleanupIrpEntry = NULL;
+  BOOLEAN freeMdl = FALSE;
   REQUEST_CONTEXT requestContext;
   NTSTATUS status;
 
@@ -303,6 +304,8 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     }
 
     Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
+    freeMdl =
+        BooleanFlagOn(irpEntry->RequestContext.Flags, DOKAN_MDL_ALLOCATED);
 
     // If Write is canceled before completion and buffer that saves writing
     // content is not freed, free it here
@@ -336,8 +339,28 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     }
   }
 
+  if (freeMdl) {
+    DokanFreeMdl(Irp);
+  }
   Irp->IoStatus.Information = 0;
   DokanCompleteIrpRequest(Irp, STATUS_CANCELLED);
+}
+
+static VOID DokanCompleteFailedOplockIrp(__in_opt PVOID Context, __in PIRP Irp,
+                                         __in UCHAR MajorFunction,
+                                         __in BOOLEAN MdlAllocated,
+                                         __in NTSTATUS Status) {
+  if (Context != NULL) {
+    DokanFreeEventContext((PEVENT_CONTEXT)Context);
+  }
+  if (MajorFunction == IRP_MJ_WRITE) {
+    DokanFreePendingWriteEventContext(Irp);
+  }
+  if (MdlAllocated) {
+    DokanFreeMdl(Irp);
+  }
+  Irp->IoStatus.Information = 0;
+  DokanCompleteIrpRequest(Irp, Status);
 }
 
 VOID DokanOplockComplete(IN PVOID Context, IN PIRP Irp)
@@ -364,6 +387,13 @@ None.
     return;
   }
   PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  BOOLEAN mdlAllocated = FALSE;
+  if (Context != NULL) {
+    PDRIVER_EVENT_CONTEXT driverEventContext =
+        CONTAINING_RECORD(Context, DRIVER_EVENT_CONTEXT, EventContext);
+    mdlAllocated =
+        BooleanFlagOn(driverEventContext->RequestFlags, DOKAN_MDL_ALLOCATED);
+  }
 
   REQUEST_CONTEXT requestContext;
   NTSTATUS status = DokanBuildRequestContext(
@@ -371,14 +401,8 @@ None.
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
                DokanGetNTSTATUSStr(status));
-    if (Context != NULL) {
-      DokanFreeEventContext((PEVENT_CONTEXT)Context);
-    }
-    if (irpSp->MajorFunction == IRP_MJ_WRITE) {
-      DokanFreePendingWriteEventContext(Irp);
-    }
-    Irp->IoStatus.Information = 0;
-    DokanCompleteIrpRequest(Irp, status);
+    DokanCompleteFailedOplockIrp(Context, Irp, irpSp->MajorFunction,
+                                 mdlAllocated, status);
     return;
   }
 
@@ -390,21 +414,20 @@ None.
   //
   //  Check on the return value in the Irp.
   //
-  if (Irp->IoStatus.Status == STATUS_SUCCESS) {
-    status = DokanRegisterPendingIrp(&requestContext, (PEVENT_CONTEXT)Context);
-    if (status != STATUS_PENDING) {
-      Irp->IoStatus.Information = 0;
-      DokanCompleteIrpRequest(Irp, status);
-    }
-  } else {
-    if (Context != NULL) {
-      DokanFreeEventContext((PEVENT_CONTEXT)Context);
-    }
-    if (requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      DokanFreePendingWriteEventContext(Irp);
-    }
+  if (Irp->IoStatus.Status != STATUS_SUCCESS) {
+    DokanCompleteFailedOplockIrp(Context, Irp,
+                                 requestContext.IrpSp->MajorFunction,
+                                 mdlAllocated, Irp->IoStatus.Status);
+    return;
+  }
+
+  if (mdlAllocated) {
+    requestContext.Flags |= DOKAN_MDL_ALLOCATED;
+  }
+  status = DokanRegisterPendingIrp(&requestContext, (PEVENT_CONTEXT)Context);
+  if (status != STATUS_PENDING) {
     Irp->IoStatus.Information = 0;
-    DokanCompleteIrpRequest(Irp, Irp->IoStatus.Status);
+    DokanCompleteIrpRequest(Irp, status);
   }
 }
 
@@ -559,6 +582,7 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
       DokanFreePendingWriteEventContext(RequestContext->Irp);
     }
+    DokanFreeAllocatedMdl(RequestContext);
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -588,6 +612,7 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
       DokanFreePendingWriteEventContext(RequestContext->Irp);
     }
+    DokanFreeAllocatedMdl(RequestContext);
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Pending Registration: %s", DokanGetNTSTATUSStr(status));
@@ -639,15 +664,28 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
 
 void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
                              __in PIRP_ENTRY irpEntry,
-                             __in PEVENT_INFORMATION eventInfo) {
+                             __inout PEVENT_INFORMATION eventInfo) {
   DOKAN_INIT_LOGGER(logger, DeviceObject->DriverObject, 0);
   DOKAN_LOG_BEGIN_MJ((&irpEntry->RequestContext));
 
+  UCHAR majorFunction = irpEntry->RequestContext.IrpSp->MajorFunction;
+  // User mode must never reply STATUS_PENDING: DOKAN_LOG_END_MJ skips
+  // IoCompleteRequest when finalStatus == STATUS_PENDING, which would orphan
+  // the detached IRP. IRP_MJ_CLEANUP must still succeed after local teardown.
   if (eventInfo->Status == STATUS_PENDING) {
     DokanLogError(&logger, /*Status=*/0,
                   L"DLL returned STATUS_PENDING for IRP of type %d. "
                   L"It should never return STATUS_PENDING for any IRP.",
-                  irpEntry->RequestContext.IrpSp->MajorFunction);
+                  majorFunction);
+    if (majorFunction == IRP_MJ_CLEANUP) {
+      eventInfo->Status = STATUS_SUCCESS;
+    } else {
+      eventInfo->Status = STATUS_INVALID_PARAMETER;
+    }
+    eventInfo->BufferLength = 0;
+    if (majorFunction == IRP_MJ_CREATE) {
+      eventInfo->Operation.Create.Information = 0;
+    }
   }
 
   ASSERT(!irpEntry->RequestContext.DoNotComplete);
@@ -692,8 +730,21 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
   }
 
   PDokanVCB vcb = irpEntry->RequestContext.Vcb;
-  UCHAR majorFunction = irpEntry->RequestContext.IrpSp->MajorFunction;
   NTSTATUS finalStatus = irpEntry->RequestContext.Irp->IoStatus.Status;
+  // Defensive invariant guard: never hand STATUS_PENDING to DOKAN_LOG_END_MJ
+  // after a completion handler, even if a handler left IoStatus.Status unset.
+  if (finalStatus == STATUS_PENDING) {
+    DokanLogError(&logger, /*Status=*/0,
+                  L"Completion handler left STATUS_PENDING for IRP of type %d.",
+                  majorFunction);
+    if (majorFunction == IRP_MJ_CLEANUP) {
+      finalStatus = STATUS_SUCCESS;
+    } else {
+      finalStatus = STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    irpEntry->RequestContext.Irp->IoStatus.Status = finalStatus;
+    irpEntry->RequestContext.Irp->IoStatus.Information = 0;
+  }
 
   DOKAN_LOG_END_MJ((&irpEntry->RequestContext), finalStatus);
 

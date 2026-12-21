@@ -41,10 +41,11 @@ constexpr DWORD kDefaultFsFlags =
     FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
 
 constexpr const char *kOpNames[] = {
-    "Create",       "Cleanup",  "Close",       "Read",
-    "Write",        "Flush",    "GetFileInfo", "FindFiles",
-    "SetBasicInfo", "SetDisp",  "MoveFile",    "SetEndOfFile",
-    "SetAllocSize", "LockFile", "UnlockFile",  "PostCreate",
+    "Create",          "Cleanup",  "Close",       "Read",
+    "Write",           "Flush",    "GetFileInfo", "FindFiles",
+    "SetBasicInfo",    "SetDisp",  "MoveFile",    "SetEndOfFile",
+    "SetAllocSize",    "LockFile", "UnlockFile",  "PostCreate",
+    "GetFileSecurity",
 };
 static_assert(std::size(kOpNames) == static_cast<size_t>(FsOp::kCount));
 
@@ -208,6 +209,7 @@ DOKAN_OPERATIONS ControllableFs::BuildOperations() noexcept {
   ops.FlushFileBuffers = &ThunkFlush;
   ops.GetFileInformation = &ThunkGetFileInfo;
   ops.FindFiles = &ThunkFindFiles;
+  ops.GetFileSecurity = &ThunkGetFileSecurity;
   ops.SetFileBasicInformation = &ThunkSetBasicInfo;
   ops.SetFileDisposition = &ThunkSetDisposition;
   ops.MoveFile = &ThunkMoveFile;
@@ -1250,6 +1252,25 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileInfo(
                            : STATUS_DEVICE_REMOVED;
 }
 
+NTSTATUS ControllableFs::HandleGetFileSecurity(
+    LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+    PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
+    PULONG length_needed, PDOKAN_FILE_INFO info) {
+  UNREFERENCED_PARAMETER(security_info);
+  UNREFERENCED_PARAMETER(security_descriptor);
+  UNREFERENCED_PARAMETER(buffer_length);
+  ScopedActiveCounter active(
+      &active_ops_[static_cast<size_t>(FsOp::kGetFileSecurity)]);
+  NTSTATUS hook_status = STATUS_SUCCESS;
+  if (RunHook(FsOp::kGetFileSecurity, file_name, info, &hook_status)) {
+    return hook_status;
+  }
+  if (length_needed != nullptr) {
+    *length_needed = 0;
+  }
+  return STATUS_NOT_IMPLEMENTED;
+}
+
 NTSTATUS DOKAN_CALLBACK
 ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
                                ULONG find_flags, PDOKAN_FILE_INFO info) {
@@ -1257,6 +1278,19 @@ ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
   return (self != nullptr) ? self->HandleFindFiles(file_name, fill_find_data,
                                                    find_flags, info)
                            : STATUS_DEVICE_REMOVED;
+}
+
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileSecurity(
+    LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+    PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
+    PULONG length_needed, PDOKAN_FILE_INFO info) {
+  ControllableFs *self = FromInfo(info);
+  if (self == nullptr) {
+    return STATUS_DEVICE_REMOVED;
+  }
+  return self->HandleGetFileSecurity(file_name, security_info,
+                                     security_descriptor, buffer_length,
+                                     length_needed, info);
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetBasicInfo(
