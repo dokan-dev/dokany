@@ -509,7 +509,9 @@ FsctlOutcome AckOplockToNone(HANDLE handle, DWORD timeout_ms,
   return outcome;
 }
 
-void AssertOplockBreakOutput(const void *buf, DWORD bytes_out) {
+void AssertOplockBreakOutput(const void *buf, DWORD bytes_out,
+                             DWORD expected_orig = kOplockRwh,
+                             DWORD expected_new = kOplockRh) {
   ASSERT_GE(bytes_out, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
   REQUEST_OPLOCK_OUTPUT_BUFFER out{};
   std::memcpy(&out, buf, sizeof(out));
@@ -517,8 +519,8 @@ void AssertOplockBreakOutput(const void *buf, DWORD bytes_out) {
             static_cast<WORD>(REQUEST_OPLOCK_CURRENT_VERSION));
   EXPECT_GE(out.StructureLength,
             static_cast<WORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
-  EXPECT_EQ(out.OriginalOplockLevel, kOplockRwh);
-  EXPECT_EQ(out.NewOplockLevel, kOplockRh);
+  EXPECT_EQ(out.OriginalOplockLevel, expected_orig);
+  EXPECT_EQ(out.NewOplockLevel, expected_new);
   EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
 }
 
@@ -3076,6 +3078,318 @@ TEST(CancelSuite, PendingMdlOperationsCancelAndForceUnmountCleanly) {
   // (DOKAN_MAIN_PULL_THREAD_COUNT_MIN == 2) never starve pull threads.
   ASSERT_NO_FATAL_FAILURE(RunForceUnmountReadAndDirBatch(timeout_ms, wait_ms));
   ASSERT_NO_FATAL_FAILURE(RunForceUnmountSecurityBatch(timeout_ms, wait_ms));
+}
+
+constexpr DWORD kOplockRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+
+void RunByteRangeLockOverlappedSync(HANDLE handle, bool lock, DWORD offset,
+                                    DWORD length, DWORD timeout_ms) {
+  AsyncRequestGuard guard;
+  guard.handle = handle;
+  guard.req = std::make_unique<AsyncRequest>(64, offset);
+  ASSERT_TRUE(guard.req->valid());
+  BOOL ok = FALSE;
+  if (lock) {
+    ok = ::LockFileEx(handle,
+                      LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                      /*dwReserved=*/0, length,
+                      /*nNumberOfBytesToLockHigh=*/0, &guard.req->ov);
+  } else {
+    ok = ::UnlockFileEx(handle, /*dwReserved=*/0, length,
+                        /*nNumberOfBytesToUnlockHigh=*/0, &guard.req->ov);
+  }
+  if (ok != FALSE) {
+    return;
+  }
+  const DWORD err = ::GetLastError();
+  ASSERT_EQ(err, static_cast<DWORD>(ERROR_IO_PENDING))
+      << fstest::core::FormatWin32Error(err);
+  guard.req->pending = true;
+  DWORD wait_err = ERROR_SUCCESS;
+  DWORD bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(handle, guard.req.get(), timeout_ms,
+                                  &wait_err, &bytes));
+  ASSERT_EQ(wait_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(wait_err);
+}
+
+struct RwOplockBreakFixture {
+  fstest::core::UniqueHandle holder;
+  AsyncRequestGuard break_guard;
+  fstest::core::UniqueHandle peer;
+};
+
+void SetupRwOplockBreakToRead(const std::wstring &path, bool lock_holder_range,
+                              DWORD wait_ms, RwOplockBreakFixture *out) {
+  out->holder.reset(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(out->holder.valid());
+  ASSERT_TRUE(StartPendingOplockRequest(out->holder.get(), kOplockRw,
+                                        &out->break_guard));
+  if (lock_holder_range) {
+    ASSERT_NO_FATAL_FAILURE(RunByteRangeLockOverlappedSync(
+        out->holder.get(), /*lock=*/true, 0, kBlockSize, wait_ms));
+  }
+
+  // Opening a second handle with FILE_COMPLETE_IF_OPLOCKED initiates the
+  // R|W -> R oplock break and lets the open proceed without waiting for ACK;
+  // subsequent I/O on peer parks in FsRtlCheckOplock until holder acknowledges,
+  // closes, or the IRP cancels.
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+  auto peer = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+      kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_NO_INTERMEDIATE_BUFFERING |
+          fstest::nt::kFileCompleteIfOplocked);
+  ASSERT_TRUE(peer.ok()) << fstest::core::FormatNtStatus(peer.status);
+  out->peer = std::move(*peer.value);
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(out->holder.get(), out->break_guard.req.get(),
+                                  wait_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockBreakOutput(out->break_guard.req->buf.ptr,
+                                                  break_bytes, kOplockRw,
+                                                  OPLOCK_LEVEL_CACHE_READ));
+}
+
+TEST(CancelSuite, CancelOplockParkedReadAndWrite) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock_cancel_rw.bin",
+               std::vector<uint8_t>(kBlockSize * 2, 0x44u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  RwOplockBreakFixture fx;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupRwOplockBreakToRead(mount.Path(L"oplock_cancel_rw.bin"),
+                               /*lock_holder_range=*/false, wait_ms, &fx));
+
+  // Arm counters after setup opens/break so post-create filter reads are
+  // excluded.
+  auto read_calls = std::make_shared<std::atomic<int>>(0);
+  auto write_calls = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kRead, [read_calls, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\OPLOCK_CANCEL_RW.BIN") {
+          read_calls->fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+  fs->SetHook(
+      FsOp::kWrite, [write_calls, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\OPLOCK_CANCEL_RW.BIN") {
+          write_calls->fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+
+  AsyncRequestGuard read_guard;
+  read_guard.handle = fx.peer.get();
+  read_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+  ASSERT_TRUE(read_guard.req->valid());
+  DWORD bytes = 0;
+  ASSERT_FALSE(::ReadFile(fx.peer.get(), read_guard.req->buf.ptr, kBlockSize,
+                          &bytes, &read_guard.req->ov));
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+  read_guard.req->pending = true;
+
+  AsyncRequestGuard write_guard;
+  write_guard.handle = fx.peer.get();
+  write_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+  ASSERT_TRUE(write_guard.req->valid());
+  std::memset(write_guard.req->buf.ptr, 0x55, kBlockSize);
+  ASSERT_FALSE(::WriteFile(fx.peer.get(), write_guard.req->buf.ptr, kBlockSize,
+                           &bytes, &write_guard.req->ov));
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+  write_guard.req->pending = true;
+
+  // Confirm both IRPs stay parked in FsRtlCheckOplock without dispatching to
+  // user mode before canceling.
+  EXPECT_EQ(::WaitForSingleObject(read_guard.req->event.get(), neg_ms),
+            WAIT_TIMEOUT);
+  EXPECT_EQ(::WaitForSingleObject(write_guard.req->event.get(), neg_ms),
+            WAIT_TIMEOUT);
+  EXPECT_EQ(read_calls->load(std::memory_order_acquire), 0);
+  EXPECT_EQ(write_calls->load(std::memory_order_acquire), 0);
+
+  ASSERT_NE(::CancelIoEx(fx.peer.get(), &read_guard.req->ov), FALSE);
+  ASSERT_NE(::CancelIoEx(fx.peer.get(), &write_guard.req->ov), FALSE);
+
+  DWORD read_err = ERROR_SUCCESS;
+  DWORD write_err = ERROR_SUCCESS;
+  ASSERT_TRUE(WaitOverlappedError(fx.peer.get(), read_guard.req.get(), wait_ms,
+                                  &read_err, &bytes));
+  EXPECT_EQ(read_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+  ASSERT_TRUE(WaitOverlappedError(fx.peer.get(), write_guard.req.get(), wait_ms,
+                                  &write_err, &bytes));
+  EXPECT_EQ(write_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+
+  bool ack_out_untouched = false;
+  const FsctlOutcome ack =
+      AckOplockToNone(fx.holder.get(), wait_ms, &ack_out_untouched);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+  EXPECT_EQ(read_calls->load(std::memory_order_acquire), 0);
+  EXPECT_EQ(write_calls->load(std::memory_order_acquire), 0);
+
+  fx.peer.reset();
+  fx.holder.reset();
+  fs->ClearHooks();
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_cancel_rw.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(CancelSuite, ResumedReadAfterOplockBreakHonorsExclusiveByteRangeLock) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock_read_lock.bin",
+               std::vector<uint8_t>(kBlockSize * 2, 0x7Au));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"oplock_read_lock.bin");
+
+  // Subcase A: Holder holds R|W + exclusive byte-range lock and ACKs break to
+  // none -> resumed non-paging read must fail with ERROR_LOCK_VIOLATION and
+  // zero FsOp::kRead dispatches; unlocking allows a subsequent read to succeed.
+  {
+    RwOplockBreakFixture fx;
+    ASSERT_NO_FATAL_FAILURE(SetupRwOplockBreakToRead(
+        path, /*lock_holder_range=*/true, wait_ms, &fx));
+
+    auto read_calls = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [read_calls, self_pid](const OpContext &ctx,
+                                                    NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\OPLOCK_READ_LOCK.BIN") {
+        read_calls->fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    AsyncRequestGuard read_guard;
+    read_guard.handle = fx.peer.get();
+    read_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+    ASSERT_TRUE(read_guard.req->valid());
+    DWORD bytes = 0;
+    ASSERT_FALSE(::ReadFile(fx.peer.get(), read_guard.req->buf.ptr, kBlockSize,
+                            &bytes, &read_guard.req->ov));
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+    read_guard.req->pending = true;
+    EXPECT_EQ(::WaitForSingleObject(read_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+    EXPECT_EQ(read_calls->load(std::memory_order_acquire), 0);
+
+    bool ack_out_untouched = false;
+    const FsctlOutcome ack =
+        AckOplockToNone(fx.holder.get(), wait_ms, &ack_out_untouched);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+    DWORD read_err = ERROR_SUCCESS;
+    ASSERT_TRUE(WaitOverlappedError(fx.peer.get(), read_guard.req.get(),
+                                    wait_ms, &read_err, &bytes));
+    EXPECT_EQ(read_err, static_cast<DWORD>(ERROR_LOCK_VIOLATION))
+        << fstest::core::FormatWin32Error(read_err);
+    EXPECT_EQ(bytes, 0u);
+    EXPECT_EQ(read_calls->load(std::memory_order_acquire), 0);
+
+    // Positive control: once unlocked, a non-paging read on peer succeeds.
+    ASSERT_NO_FATAL_FAILURE(RunByteRangeLockOverlappedSync(
+        fx.holder.get(), /*lock=*/false, 0, kBlockSize, wait_ms));
+    AsyncRequestGuard control_guard;
+    control_guard.handle = fx.peer.get();
+    control_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+    ASSERT_TRUE(control_guard.req->valid());
+    DWORD control_bytes = 0;
+    const BOOL ok =
+        ::ReadFile(fx.peer.get(), control_guard.req->buf.ptr, kBlockSize,
+                   &control_bytes, &control_guard.req->ov);
+    if (!ok) {
+      ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+      control_guard.req->pending = true;
+      DWORD control_err = ERROR_SUCCESS;
+      ASSERT_TRUE(WaitOverlappedError(fx.peer.get(), control_guard.req.get(),
+                                      wait_ms, &control_err, &control_bytes));
+      ASSERT_EQ(control_err, ERROR_SUCCESS)
+          << fstest::core::FormatWin32Error(control_err);
+    }
+    EXPECT_EQ(control_bytes, kBlockSize);
+    EXPECT_EQ(control_guard.req->bytes()[0], 0x7Au);
+    EXPECT_GE(read_calls->load(std::memory_order_acquire), 1);
+  }
+
+  // Subcase B: Holder holds R|W + exclusive byte-range lock and closes its
+  // handle instead of ACKing -> cleanup releases locks before resuming oplock
+  // waiters, so the parked non-paging read succeeds and dispatches FsOp::kRead.
+  {
+    RwOplockBreakFixture fx;
+    ASSERT_NO_FATAL_FAILURE(SetupRwOplockBreakToRead(
+        path, /*lock_holder_range=*/true, wait_ms, &fx));
+
+    auto read_calls = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kRead, [read_calls, self_pid](const OpContext &ctx,
+                                                    NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\OPLOCK_READ_LOCK.BIN") {
+        read_calls->fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    AsyncRequestGuard read_guard;
+    read_guard.handle = fx.peer.get();
+    read_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+    ASSERT_TRUE(read_guard.req->valid());
+    DWORD bytes = 0;
+    ASSERT_FALSE(::ReadFile(fx.peer.get(), read_guard.req->buf.ptr, kBlockSize,
+                            &bytes, &read_guard.req->ov));
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+    read_guard.req->pending = true;
+    EXPECT_EQ(::WaitForSingleObject(read_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+    EXPECT_EQ(read_calls->load(std::memory_order_acquire), 0);
+
+    // Closing holder releases both its byte-range lock and its oplock.
+    fx.holder.reset();
+
+    DWORD read_err = ERROR_SUCCESS;
+    ASSERT_TRUE(WaitOverlappedError(fx.peer.get(), read_guard.req.get(),
+                                    wait_ms, &read_err, &bytes));
+    EXPECT_EQ(read_err, ERROR_SUCCESS)
+        << fstest::core::FormatWin32Error(read_err);
+    EXPECT_EQ(bytes, kBlockSize);
+    EXPECT_EQ(read_guard.req->bytes()[0], 0x7Au);
+    EXPECT_GE(read_calls->load(std::memory_order_acquire), 1);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_read_lock.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

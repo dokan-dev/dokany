@@ -3533,5 +3533,102 @@ TEST(PagingAndFcbLockSuite, ImageSectionCreateWithContendedCreatesNoTimeout) {
   }
 }
 
+void AssertExclusiveOplocksRejectedWithTwoHandles(HANDLE h1, DWORD timeout_ms) {
+  const DWORD wait_ms = (std::min)(timeout_ms, kXfailOplockWaitMs);
+
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel =
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+  const IoctlOutcome rw_res =
+      SendIoctlBounded(h1, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
+                       &out_buf, sizeof(out_buf), wait_ms);
+  EXPECT_FALSE(rw_res.timed_out);
+  EXPECT_FALSE(rw_res.succeeded);
+  EXPECT_EQ(rw_res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+      << fstest::core::FormatWin32Error(rw_res.win32_error);
+
+  const IoctlOutcome l1_res = SendIoctlBounded(h1, FSCTL_REQUEST_OPLOCK_LEVEL_1,
+                                               nullptr, 0, nullptr, 0, wait_ms);
+  EXPECT_FALSE(l1_res.timed_out);
+  EXPECT_FALSE(l1_res.succeeded);
+  EXPECT_EQ(l1_res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+      << fstest::core::FormatWin32Error(l1_res.win32_error);
+}
+
+void AssertLevel1OplockGrantedOnSingleHandle(const std::wstring &path) {
+  fstest::core::UniqueHandle h1(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard l1_guard;
+  l1_guard.handle = h1.get();
+  l1_guard.req = std::make_unique<AsyncRequest>(kBlockSize);
+  ASSERT_TRUE(l1_guard.req->valid());
+  DWORD bytes = 0;
+  const BOOL ok =
+      ::DeviceIoControl(h1.get(), FSCTL_REQUEST_OPLOCK_LEVEL_1, nullptr, 0,
+                        nullptr, 0, &bytes, &l1_guard.req->ov);
+  ASSERT_FALSE(ok);
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING))
+      << fstest::core::FormatWin32Error(::GetLastError());
+  l1_guard.req->pending = true;
+}
+
+TEST(PagingAndFcbLockSuite, ExclusiveOplockHonorsOpenCountWithUserModeLocks) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  for (bool user_mode_locks : {false, true}) {
+    SCOPED_TRACE(user_mode_locks ? "user_mode_locks" : "kernel_locks");
+    auto fs = ControllableFs::Create(L"OplockCountVol");
+    fs->SeedFile(L"\\oplock_count.bin", std::vector<uint8_t>(kBlockSize, 0x33));
+
+    MountConfig cfg;
+    cfg.extra_options = user_mode_locks ? DOKAN_OPTION_FILELOCK_USER_MODE : 0;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring path = mount.Path(L"oplock_count.bin");
+
+    // Single handle: exclusive R|W and legacy Level 1 oplocks must succeed.
+    {
+      fstest::core::UniqueHandle h1(
+          ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                        nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+      ASSERT_TRUE(h1.valid())
+          << fstest::core::FormatWin32Error(::GetLastError());
+      AsyncRequestGuard rw_guard;
+      ASSERT_TRUE(StartPendingOplockRequest(
+          h1.get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE,
+          &rw_guard));
+    }
+    ASSERT_NO_FATAL_FAILURE(AssertLevel1OplockGrantedOnSingleHandle(path));
+
+    // Two open handles: exclusive R|W and Level 1 oplocks must be rejected.
+    {
+      fstest::core::UniqueHandle h1(
+          ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                        nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+      fstest::core::UniqueHandle h2(::CreateFileW(
+          path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      ASSERT_TRUE(h1.valid() && h2.valid())
+          << fstest::core::FormatWin32Error(::GetLastError());
+      ASSERT_NO_FATAL_FAILURE(
+          AssertExclusiveOplocksRejectedWithTwoHandles(h1.get(), timeout_ms));
+    }
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

@@ -54,6 +54,13 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
 
   IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
 
+  // Unlock all outstanding byte-range locks under Fcb->MainResource before
+  // DokanCheckOplock so in-flight DokanDispatchLock calls serialize behind
+  // cleanup and any parked non-paging read resumed inline by
+  // DokanOplockComplete when this handle closes does not observe stale locks.
+  (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
+                            IoGetRequestorProcess(RequestContext->Irp), NULL);
+
   // From Fastfat: Cleanup operations can always cleanup immediately therefore
   // we execute it sync.
   DokanCheckOplock(fcb, RequestContext->Irp, /*Context=*/NULL,
@@ -61,11 +68,6 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
                    /*PostIrpRoutine=*/NULL);
 
   DokanFCBUnlock(fcb);
-  //
-  //  Unlock all outstanding file locks.
-  //
-  (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
-                            IoGetRequestorProcess(RequestContext->Irp), NULL);
 }
 
 static VOID DokanCleanupDiskFileObject(__in PREQUEST_CONTEXT RequestContext,

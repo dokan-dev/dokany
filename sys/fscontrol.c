@@ -90,6 +90,25 @@ void DokanMaybeLogOplockResult(__in PDOKAN_LOGGER Logger,
                DokanGetIoctlStr(FsControlCode), &Fcb->FileName, Status);
 }
 
+static ULONG DokanGetOplockRequestCount(
+    __in const REQUEST_CONTEXT *RequestContext, __in const DokanDCB *Dcb,
+    __in PDokanFCB Fcb) {
+  // Exclusive oplocks depend on the open-handle count, which the kernel tracks
+  // regardless of whether byte-range locks are handled in user mode.
+  if (!FsRtlOplockIsSharedRequest(RequestContext->Irp)) {
+    return Fcb->UncleanCount;
+  }
+  // Byte-range locks are only valid on files and when managed by the kernel
+  // FsRtl file-lock package.
+  if (Dcb->FileLockInUserMode ||
+      DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+    return 0;
+  }
+  // Return nonzero if FsRtl denies access based on current byte-range locks.
+  return (ULONG)!FsRtlCheckLockForOplockRequest(
+      &Fcb->FileLock, &Fcb->AdvancedFCBHeader.AllocationSize);
+}
+
 NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_SUCCESS;
   ULONG fsControlCode;
@@ -197,25 +216,7 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
       DokanFCBLockRW(fcb);
       acquiredFcb = TRUE;
 
-      if (!dcb->FileLockInUserMode) {
-
-        if (FsRtlOplockIsSharedRequest(RequestContext->Irp)) {
-          //
-          //  Byte-range locks are only valid on files.
-          //
-          if (!DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-
-            //
-            //  Set OplockCount to nonzero if FsRtl denies access
-            //  based on current byte-range lock state.
-            //
-            oplockCount = (ULONG)!FsRtlCheckLockForOplockRequest(
-                &fcb->FileLock, &fcb->AdvancedFCBHeader.AllocationSize);
-          }
-        } else {
-          oplockCount = fcb->UncleanCount;
-        }
-      }
+      oplockCount = DokanGetOplockRequestCount(RequestContext, dcb, fcb);
     } else if ((fsControlCode == FSCTL_OPLOCK_BREAK_ACKNOWLEDGE) ||
                (fsControlCode == FSCTL_OPBATCH_ACK_CLOSE_PENDING) ||
                (fsControlCode == FSCTL_OPLOCK_BREAK_NOTIFY) ||

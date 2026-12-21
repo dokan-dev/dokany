@@ -134,6 +134,11 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
     if (!RequestContext->Dcb->FileLockInUserMode) {
       DokanFCBLockRW(fcb);
       fcbLocked = TRUE;
+      if (RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK &&
+          FlagOn(fileObject->Flags, FO_CLEANUP_COMPLETE)) {
+        status = STATUS_FILE_CLOSED;
+        __leave;
+      }
       status = DokanCommonLockControl(RequestContext);
       __leave;
     }
