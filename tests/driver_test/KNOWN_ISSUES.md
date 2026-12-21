@@ -56,7 +56,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
-| [GAP-34](#gap-34-canceled-oplock-break-wait-create-calls-ioremoveshareaccess-unconditionally) | Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally | Unfiled | High |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
 | [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races-and-premature-file_action_removed) | Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
@@ -81,12 +80,12 @@ timeout and triggers host NMI crash capture. The non-canceling slices
 (`OpenRequiringOplockReturnsCannotBreakOplock` and
 `RetriedCreateAfterOplockBreakTimesOut`) remain unbaselined and run live on
 build `26100`; only the two cancellation subtests below are skipped in the
-baseline (and `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess`
-under `GAP-34` also calls runtime `GTEST_SKIP()` on build `26100`) until
-`#1496` narrows and fixes the hang. The former combined test passed on Windows
-Server 2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2
-(`26200`) under Driver Verifier. See also `GAP-32` in
-`tests/fstest/CONFORMANCE_GAPS.md`.
+baseline (and
+`CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess`
+also calls runtime `GTEST_SKIP()` on build `26100`) until `#1496` narrows and
+fixes the hang. The former combined test passed on Windows Server 2016
+(`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2 (`26200`) under
+Driver Verifier. See also `GAP-32` in `tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -508,36 +507,6 @@ retire the ancestor pair alongside `GAP-17`).
 
 - `NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 - `NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-34: Canceled Oplock-Break-Wait Create Calls IoRemoveShareAccess Unconditionally
-
-**Tracking Issue:** Unfiled
-
-When `DokanCheckShareAccess` fails with `STATUS_SHARING_VIOLATION` and
-`FsRtlOplockBreakH` returns `STATUS_PENDING` in `sys/create.c`
-(`DokanDispatchCreate`), `DokanDispatchCreate` leaves before calling
-`IoUpdateShareAccess` or setting the stack-local `unwindShareAccess` flag. If
-the parked create IRP is then canceled, `DokanRetryCreateAfterOplockBreak`
-routes it through `sys/event.c` (`DokanRegisterAsyncCreateFailure`) and
-`sys/dispatch.c` (`DokanCancelCreateIrp`) into `sys/create.c`
-(`DokanCompleteCreate`), which unconditionally calls
-`IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess)`
-even though share access was never added to the FCB. While a
-metadata-only handle keeps `fcb->OpenCount >= 1`, closing the original holder
-and opening the file exclusively fails with `STATUS_SHARING_VIOLATION`
-(`0xC0000043`). The test skips strictly on Windows build `26100` to avoid the
-`GAP-01` (`#1496`) guest hang until that issue is resolved, while executing live
-as a plain `XFAIL` on all other builds under `--xpass-policy=fail`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

@@ -52,7 +52,7 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
   ASSERT(fcb->PendingCleanupCount > 0);
   --fcb->PendingCleanupCount;
 
-  IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
+  DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
 
   // Unlock all outstanding byte-range locks under Fcb->MainResource before
   // DokanCheckOplock so in-flight DokanDispatchLock calls serialize behind
