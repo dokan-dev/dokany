@@ -256,3 +256,42 @@ bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
   }
   return true;
 }
+
+bool DokanCoreAlignEventContextLength(uint32_t raw_length,
+                                      uint32_t min_header_size,
+                                      uint32_t max_driver_overhead,
+                                      uint32_t *out_aligned_length) {
+  if (out_aligned_length == NULL) {
+    return false;
+  }
+  *out_aligned_length = 0u;
+  if (min_header_size == 0u || raw_length < min_header_size ||
+      raw_length > UINT32_MAX - 7u) {
+    return false;
+  }
+  const uint32_t aligned = (raw_length + 7u) & ~7u;
+  if (aligned > UINT32_MAX - max_driver_overhead) {
+    return false;
+  }
+  *out_aligned_length = aligned;
+  return true;
+}
+
+bool DokanCoreStepEventContextBatch(size_t remaining_bytes,
+                                    uint32_t frame_length,
+                                    uint32_t min_header_size,
+                                    size_t *out_advance) {
+  if (out_advance == NULL) {
+    return false;
+  }
+  *out_advance = 0u;
+  if (min_header_size == 0u || remaining_bytes < (size_t)min_header_size) {
+    return false;
+  }
+  if (frame_length < min_header_size ||
+      (size_t)frame_length > remaining_bytes || (frame_length & 7u) != 0u) {
+    return false;
+  }
+  *out_advance = (size_t)frame_length;
+  return true;
+}

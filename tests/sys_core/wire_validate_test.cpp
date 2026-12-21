@@ -580,4 +580,95 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
   EXPECT_EQ(offset, kTotalLen);
 }
 
+TEST(WireValidateTest, AlignEventContextLengthRoundingAndOverflow) {
+  constexpr uint32_t kHdr = 176u;
+  constexpr uint32_t kOverhead = 200u;
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  uint32_t aligned = 0xDEADBEEFu;
+
+  // Reject NULL output and zero min_header_size.
+  EXPECT_FALSE(
+      DokanCoreAlignEventContextLength(kHdr, kHdr, kOverhead, nullptr));
+  EXPECT_FALSE(DokanCoreAlignEventContextLength(kHdr, 0u, kOverhead, &aligned));
+  EXPECT_EQ(aligned, 0u);
+
+  // Reject lengths smaller than the fixed header.
+  EXPECT_FALSE(
+      DokanCoreAlignEventContextLength(kHdr - 1u, kHdr, kOverhead, &aligned));
+  EXPECT_EQ(aligned, 0u);
+
+  // Exact multiples of 8 stay unchanged; residues 1..7 round up to next 8.
+  EXPECT_TRUE(
+      DokanCoreAlignEventContextLength(kHdr, kHdr, kOverhead, &aligned));
+  EXPECT_EQ(aligned, kHdr);
+  for (uint32_t rem = 1u; rem <= 7u; ++rem) {
+    EXPECT_TRUE(DokanCoreAlignEventContextLength(kHdr + rem, kHdr, kOverhead,
+                                                 &aligned));
+    EXPECT_EQ(aligned, kHdr + 8u);
+  }
+
+  // Inline max boundary: 32767 rounds to 32768 without crossing 32768.
+  EXPECT_TRUE(
+      DokanCoreAlignEventContextLength(32767u, kHdr, kOverhead, &aligned));
+  EXPECT_EQ(aligned, 32768u);
+  EXPECT_TRUE(
+      DokanCoreAlignEventContextLength(32769u, kHdr, kOverhead, &aligned));
+  EXPECT_EQ(aligned, 32776u);
+
+  // Overflow guards: round-up wrap and driver-overhead wrap.
+  EXPECT_FALSE(DokanCoreAlignEventContextLength(kMaxU32 - 6u, kHdr, kOverhead,
+                                                &aligned));
+  EXPECT_EQ(aligned, 0u);
+  EXPECT_FALSE(DokanCoreAlignEventContextLength(kMaxU32 - kOverhead + 1u, kHdr,
+                                                kOverhead, &aligned));
+  EXPECT_EQ(aligned, 0u);
+
+  // Largest aligned value fitting below UINT32_MAX - kOverhead succeeds.
+  const uint32_t max_aligned = (kMaxU32 - kOverhead) & ~7u;
+  EXPECT_TRUE(
+      DokanCoreAlignEventContextLength(max_aligned, kHdr, kOverhead, &aligned));
+  EXPECT_EQ(aligned, max_aligned);
+  EXPECT_FALSE(DokanCoreAlignEventContextLength(max_aligned + 1u, kHdr,
+                                                kOverhead, &aligned));
+  EXPECT_EQ(aligned, 0u);
+}
+
+TEST(WireValidateTest, StepEventContextBatchValidationAndWalk) {
+  constexpr uint32_t kHdr = 176u;
+  size_t advance = 0xDEADBEEFu;
+
+  // Invalid arguments.
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(kHdr, kHdr, kHdr, nullptr));
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(kHdr, kHdr, 0u, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  // Truncated tail (< header).
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(kHdr - 1u, kHdr, kHdr, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  // Frame smaller than header or larger than remaining.
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(512u, 0u, kHdr, &advance));
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(512u, kHdr - 8u, kHdr, &advance));
+  EXPECT_FALSE(DokanCoreStepEventContextBatch(kHdr, kHdr + 8u, kHdr, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  // Unaligned frame lengths (residues 1..7) are rejected.
+  for (uint32_t rem = 1u; rem <= 7u; ++rem) {
+    EXPECT_FALSE(
+        DokanCoreStepEventContextBatch(512u, kHdr + rem, kHdr, &advance));
+    EXPECT_EQ(advance, 0u);
+  }
+
+  // Multi-frame exact walk of 3 aligned frames (184 + 192 + 176 = 552).
+  const uint32_t frames[] = {184u, 192u, 176u};
+  size_t remaining = 184u + 192u + 176u;
+  for (uint32_t frame_len : frames) {
+    ASSERT_TRUE(
+        DokanCoreStepEventContextBatch(remaining, frame_len, kHdr, &advance));
+    EXPECT_EQ(advance, frame_len);
+    remaining -= advance;
+  }
+  EXPECT_EQ(remaining, 0u);
+}
+
 }  // namespace

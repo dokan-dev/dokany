@@ -7642,6 +7642,363 @@ TEST(IoctlSecurityAndBoundsSuite,
   slot_guard.Disarm();
 }
 
+void VerifyCreateTargetPadding(const uint8_t *frame, const EVENT_CONTEXT *ctx,
+                               const std::array<std::wstring, 3> &targets,
+                               std::array<bool, 3> *matched,
+                               bool *matched_padded_target) {
+  if (ctx->MajorFunction != kIrpMjCreate) {
+    return;
+  }
+  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG name_len = ctx->Operation.Create.FileNameLength;
+  const ULONG name_off = ctx->Operation.Create.FileNameOffset;
+  ASSERT_EQ(name_len % sizeof(wchar_t), 0u);
+  ASSERT_LE(create_off, ctx->Length);
+  ASSERT_LE(name_off, ctx->Length - create_off);
+  ASSERT_LE(name_len, ctx->Length - create_off - name_off);
+  std::wstring name(name_len / sizeof(wchar_t), L'\0');
+  if (name_len > 0) {
+    std::memcpy(name.data(), frame + create_off + name_off, name_len);
+  }
+  for (size_t i = 0; i < targets.size(); ++i) {
+    if (name != targets[i]) {
+      continue;
+    }
+    EXPECT_EQ(name_len, targets[i].size() * sizeof(wchar_t));
+    const size_t unpadded_end = create_off + name_off + name_len;
+    // DokanDispatchCreate appends a trailing NUL WCHAR after FileName; prove
+    // alignment padding strictly beyond that NUL is present and zeroed.
+    EXPECT_GT(ctx->Length, unpadded_end + sizeof(wchar_t));
+    for (size_t pad = unpadded_end; pad < ctx->Length; ++pad) {
+      EXPECT_EQ(frame[pad], 0u) << "Non-zero padding byte at offset " << pad;
+    }
+    (*matched)[i] = true;
+    *matched_padded_target = true;
+  }
+}
+
+void VerifyAlignedEventBatch(const uint8_t *buf, ULONG_PTR bytes,
+                             const std::array<std::wstring, 3> &targets,
+                             std::array<bool, 3> *matched,
+                             size_t *batch_frames_out,
+                             bool *saw_padded_nonfinal_out) {
+  EXPECT_EQ(bytes % 8u, 0u);
+  size_t offset = 0;
+  size_t batch_frames = 0;
+  while (offset < bytes) {
+    ASSERT_EQ(offset % 8u, 0u);
+    ASSERT_GE(bytes - offset, sizeof(EVENT_CONTEXT));
+    const auto *ctx = reinterpret_cast<const EVENT_CONTEXT *>(buf + offset);
+    ASSERT_GE(ctx->Length, sizeof(EVENT_CONTEXT));
+    ASSERT_LE(ctx->Length, bytes - offset);
+    ASSERT_EQ(ctx->Length % 8u, 0u);
+    ++batch_frames;
+    bool matched_padded_target = false;
+    ASSERT_NO_FATAL_FAILURE(VerifyCreateTargetPadding(
+        buf + offset, ctx, targets, matched, &matched_padded_target));
+    offset += ctx->Length;
+    if (matched_padded_target && offset < bytes) {
+      *saw_padded_nonfinal_out = true;
+    }
+  }
+  *batch_frames_out = batch_frames;
+}
+
+bool RunAlignedCreateBatchAttempt(RawDriverSession *session,
+                                  const std::wstring &prefix,
+                                  const std::array<std::wstring, 3> &targets,
+                                  DWORD timeout_ms,
+                                  std::vector<SharedHandle> *opened_handles,
+                                  std::array<bool, 3> *matched,
+                                  bool *saw_padded_nonfinal_in_multiframe) {
+  HANDLE disk = session->disk_handle();
+  DrainIncidentalRejectingCreate(disk, timeout_ms);
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  std::array<ScopedWorker, 3> workers = {
+      ScopedWorker(timeout_ms),
+      ScopedWorker(timeout_ms),
+      ScopedWorker(timeout_ms),
+  };
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+
+  for (size_t i = 0; i < targets.size(); ++i) {
+    bool started = false;
+    StartProbeOpenWorker(prefix + targets[i], opened_handles, &workers[i],
+                         &started);
+    if (!started) {
+      return false;
+    }
+  }
+  // Allow all three CREATE IRPs to queue before pulling so they batch together.
+  WaitBoundedMs(50);
+
+  std::array<bool, 3> attempt_matched = {false, false, false};
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE * 4u, 0xCCu);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!(attempt_matched[0] && attempt_matched[1] && attempt_matched[2]) &&
+         ::GetTickCount64() < deadline) {
+    std::fill(buf.begin(), buf.end(), static_cast<uint8_t>(0xCCu));
+    const FsctlOutcome pull = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, buf.data(),
+        static_cast<ULONG>(buf.size()), timeout_ms);
+    if (!pull.ok()) {
+      ADD_FAILURE() << fstest::core::FormatNtStatus(pull.status);
+      return false;
+    }
+    if (pull.information == 0) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    size_t batch_frames = 0;
+    bool saw_padded_nonfinal = false;
+    VerifyAlignedEventBatch(buf.data(), pull.information, targets,
+                            &attempt_matched, &batch_frames,
+                            &saw_padded_nonfinal);
+    if (batch_frames >= 2u && saw_padded_nonfinal) {
+      *saw_padded_nonfinal_in_multiframe = true;
+    }
+    ReplyBatchRejectingCreate(disk, buf.data(), pull.information, timeout_ms);
+  }
+
+  for (size_t i = 0; i < targets.size(); ++i) {
+    (*matched)[i] = (*matched)[i] || attempt_matched[i];
+    if (!JoinWhilePumping(disk, &workers[i], timeout_ms)) {
+      return false;
+    }
+  }
+  stop_guard.released = true;
+  return true;
+}
+
+// Verifies that outbound batched EVENT_CONTEXT frames are padded to 8-byte
+// boundaries (with zeroed trailing padding) while preserving exact unpadded
+// payload lengths such as Create.FileNameLength across multi-frame pulls.
+TEST(IoctlSecurityAndBoundsSuite,
+     OutboundEventContextFramesAreEightByteAligned) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  std::vector<SharedHandle> opened_handles;
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << fstest::core::FormatNtStatus(arm.status);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+  // Including the driver's trailing NUL WCHAR (2 bytes), these 2/4/5-WCHAR
+  // names yield unpadded lengths with residues 6, 2, and 4 mod 8 (requiring
+  // 2, 6, and 4 bytes of alignment padding respectively).
+  const std::array<std::wstring, 3> targets = {L"\\a", L"\\abc", L"\\abcd"};
+
+  std::array<bool, 3> matched = {false, false, false};
+  bool saw_padded_nonfinal_in_multiframe = false;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    ASSERT_TRUE(RunAlignedCreateBatchAttempt(
+        &session, prefix, targets, timeout_ms, &opened_handles, &matched,
+        &saw_padded_nonfinal_in_multiframe));
+    if (matched[0] && matched[1] && matched[2] &&
+        saw_padded_nonfinal_in_multiframe) {
+      break;
+    }
+  }
+
+  EXPECT_TRUE(matched[0]);
+  EXPECT_TRUE(matched[1]);
+  EXPECT_TRUE(matched[2]);
+  EXPECT_TRUE(saw_padded_nonfinal_in_multiframe);
+
+  ASSERT_TRUE(session.Release(timeout_ms));
+  opened_handles.clear();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+void WriteAndVerifyOddSizedFile(const ScopedMount &mount, const wchar_t *name,
+                                size_t length, uint8_t seed) {
+  SCOPED_TRACE(fstest::core::WideToUtf8(name));
+  std::vector<uint8_t> expected(length);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = static_cast<uint8_t>((seed + i) & 0xFFu);
+  }
+  const std::wstring path = mount.Path(name);
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(h.get(), expected.data(),
+                        static_cast<DWORD>(expected.size()), &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(written, expected.size());
+  h.reset();
+
+  auto read_back = fstest::core::ReadFileContents(path);
+  ASSERT_TRUE(read_back.ok())
+      << fstest::core::FormatWin32Error(read_back.error);
+  ASSERT_EQ(read_back.value->size(), expected.size());
+  EXPECT_EQ(
+      std::memcmp(read_back.value->data(), expected.data(), expected.size()),
+      0);
+}
+
+struct ConcurrentOddWriteState {
+  static constexpr size_t kCount = 20u;
+  std::array<std::wstring, kCount> names;
+  std::array<fstest::core::UniqueHandle, kCount> handles;
+  std::array<std::vector<uint8_t>, kCount> payloads;
+  std::array<DWORD, kCount> offsets{};
+  std::array<DWORD, kCount> errors{};
+  std::array<DWORD, kCount> bytes_written{};
+};
+
+void VerifyConcurrentOddWriteResults(const ScopedMount &mount,
+                                     ConcurrentOddWriteState *state) {
+  for (size_t i = 0; i < ConcurrentOddWriteState::kCount; ++i) {
+    EXPECT_EQ(state->errors[i], ERROR_SUCCESS);
+    EXPECT_EQ(state->bytes_written[i], state->payloads[i].size());
+    state->handles[i].reset();
+    auto read_back =
+        fstest::core::ReadFileContents(mount.Path(state->names[i]));
+    ASSERT_TRUE(read_back.ok())
+        << fstest::core::FormatWin32Error(read_back.error);
+    const size_t expected_size =
+        static_cast<size_t>(state->offsets[i]) + state->payloads[i].size();
+    ASSERT_EQ(read_back.value->size(), expected_size);
+    for (size_t z = 0; z < state->offsets[i]; ++z) {
+      EXPECT_EQ(static_cast<uint8_t>((*read_back.value)[z]), 0u);
+    }
+    EXPECT_EQ(std::memcmp(read_back.value->data() + state->offsets[i],
+                          state->payloads[i].data(), state->payloads[i].size()),
+              0);
+  }
+}
+
+void RunConcurrentOddInlineWrites(const std::shared_ptr<ControllableFs> &fs,
+                                  const ScopedMount &mount, DWORD timeout_ms) {
+  // Exceed DOKAN_MAIN_PULL_THREAD_COUNT_MAX (16) while gating FsOp::kWrite so
+  // every main pull thread blocks in WriteFile and remaining writes queue into
+  // NotifyEvent, deterministically producing a multi-frame DOKAN_IO_BATCH once
+  // the gate releases.
+  auto state = std::make_shared<ConcurrentOddWriteState>();
+  for (size_t i = 0; i < ConcurrentOddWriteState::kCount; ++i) {
+    state->names[i] = L"cw_" + std::to_wstring(i) + L".bin";
+    state->offsets[i] = static_cast<DWORD>((i + 1u) * 16u);
+    const size_t len = 1u + (i % 7u) * 2u;  // 1, 3, 5, 7, 9, 11, 13 (all odd)
+    state->payloads[i].resize(len);
+    for (size_t j = 0; j < len; ++j) {
+      state->payloads[i][j] =
+          static_cast<uint8_t>((0x51u + i * 11u + j) & 0xFFu);
+    }
+    const std::wstring path = mount.Path(state->names[i]);
+    state->handles[i].reset(
+        ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(state->handles[i].valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>(state->offsets[i]);
+    ASSERT_NE(
+        ::SetFilePointerEx(state->handles[i].get(), pos, nullptr, FILE_BEGIN),
+        FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(FsOp::kWrite, [gate](const OpContext &, NTSTATUS *) {
+    gate->Enter();
+    return false;
+  });
+
+  auto barrier = std::make_shared<SyncBarrier>(
+      static_cast<int>(ConcurrentOddWriteState::kCount));
+  std::vector<ScopedWorker> workers;
+  workers.reserve(ConcurrentOddWriteState::kCount);
+  // Declare guards after workers so scope unwind releases the gate and aborts
+  // the barrier before ScopedWorker destructors join.
+  GateReleaseGuard gate_guard(gate);
+  BarrierAbortGuard barrier_guard(barrier);
+
+  for (size_t i = 0; i < ConcurrentOddWriteState::kCount; ++i) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([state, barrier, i]() {
+      if (!barrier->ArriveAndWait()) {
+        state->errors[i] = ERROR_OPERATION_ABORTED;
+        return;
+      }
+      if (::WriteFile(state->handles[i].get(), state->payloads[i].data(),
+                      static_cast<DWORD>(state->payloads[i].size()),
+                      &state->bytes_written[i], nullptr) == FALSE) {
+        state->errors[i] = ::GetLastError();
+      }
+    }));
+  }
+
+  ASSERT_TRUE(gate->WaitForEntries(2, timeout_ms));
+  // Allow remaining pull threads to park in the gate and excess writes to queue
+  // in NotifyEvent before releasing all parked callbacks.
+  WaitBoundedMs(80);
+  fs->ClearHooks();
+  gate->ReleaseAll();
+
+  for (auto &w : workers) {
+    ASSERT_TRUE(w.Join(timeout_ms));
+  }
+  ASSERT_NO_FATAL_FAILURE(VerifyConcurrentOddWriteResults(mount, state.get()));
+}
+
+// Verifies dokan3.dll batched event dispatch, inline DispatchWrite frame
+// selection, and FSCTL_EVENT_WRITE handling for odd-byte inline writes
+// (including the EVENT_CONTEXT_MAX_SIZE - 1 boundary and gated multi-frame
+// batches) and an odd-byte large write exceeding EVENT_CONTEXT_MAX_SIZE.
+TEST(IoctlSecurityAndBoundsSuite,
+     BatchedOddSizedAndLargeOddWritesPreserveExactPayload) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"AlignBatchVol");
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  cfg.extra_options = DOKAN_OPTION_ALLOW_IPC_BATCHING;
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  struct WriteCase {
+    const wchar_t *name;
+    size_t length;
+    uint8_t seed;
+  };
+  constexpr size_t kMaxInlineOddWrite =
+      static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE) - sizeof(EVENT_CONTEXT) - 1u;
+  const std::array<WriteCase, 5> cases = {{
+      {L"w1", 1u, 0x11u},
+      {L"w33", 3u, 0x22u},
+      {L"w5555", 5u, 0x33u},
+      {L"wmaxinline", kMaxInlineOddWrite, 0x55u},
+      {L"wbig3", static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE) + 3u, 0x44u},
+  }};
+  for (const auto &tc : cases) {
+    ASSERT_NO_FATAL_FAILURE(
+        WriteAndVerifyOddSizedFile(mount, tc.name, tc.length, tc.seed));
+  }
+  ASSERT_NO_FATAL_FAILURE(RunConcurrentOddInlineWrites(fs, mount, timeout_ms));
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 constexpr DWORD kIoctlMountMgrQueryAutoMount =
     CTL_CODE(kMountMgrControlType, 15, METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlMountMgrSetAutoMount =

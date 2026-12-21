@@ -55,6 +55,7 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
 
 VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   PDOKAN_IO_BATCH writeIoBatch = IoEvent->IoBatch;
+  PEVENT_CONTEXT writeEventContext = IoEvent->EventContext;
   ULONG writtenLength = 0;
   NTSTATUS status;
 
@@ -104,17 +105,17 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
       EventCompletion(IoEvent);
       return;
     }
+    writeEventContext = writeIoBatch->EventContext;
   }
 
   // for the case SendWriteRequest success
   if (IoEvent->DokanInstance->DokanOperations->WriteFile) {
     status = IoEvent->DokanInstance->DokanOperations->WriteFile(
         fileName->Buffer,
-        (PCHAR)writeIoBatch->EventContext +
-            writeIoBatch->EventContext->Operation.Write.BufferOffset,
-        writeIoBatch->EventContext->Operation.Write.BufferLength,
-        &writtenLength,
-        writeIoBatch->EventContext->Operation.Write.ByteOffset.QuadPart,
+        (PCHAR)writeEventContext +
+            writeEventContext->Operation.Write.BufferOffset,
+        writeEventContext->Operation.Write.BufferLength, &writtenLength,
+        writeEventContext->Operation.Write.ByteOffset.QuadPart,
         &IoEvent->DokanFileInfo);
   } else {
     status = STATUS_NOT_IMPLEMENTED;
@@ -126,8 +127,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   if (status == STATUS_SUCCESS) {
     IoEvent->EventResult->BufferLength = writtenLength;
     IoEvent->EventResult->Operation.Write.CurrentByteOffset.QuadPart =
-        writeIoBatch->EventContext->Operation.Write.ByteOffset.QuadPart +
-        writtenLength;
+        writeEventContext->Operation.Write.ByteOffset.QuadPart + writtenLength;
   }
 
   if (writeIoBatch != IoEvent->IoBatch) {
