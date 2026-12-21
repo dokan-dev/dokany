@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fileinfo.h"
 #include "list.h"
 #include "dokan_pool.h"
+#include "core/wire_validate.h"
 
 #include <conio.h>
 #include <limits.h>
@@ -552,6 +553,40 @@ static VOID HandleMissingIoBatch(PDOKAN_INSTANCE DokanInstance,
   OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
 }
 
+static BOOL ValidateEventContextBatch(_In_ const DOKAN_IO_BATCH *IoBatch,
+                                      _Out_ PLONG OutBatchCount) {
+  *OutBatchCount = 0;
+  const EVENT_CONTEXT *context = IoBatch->EventContext;
+  size_t remaining = (size_t)IoBatch->NumberOfBytesTransferred;
+  LONG count = 0;
+  while (remaining > 0u) {
+    if (remaining < sizeof(EVENT_CONTEXT)) {
+      DokanDbgPrintW(
+          L"Dokan Error: Truncated EVENT_CONTEXT frame "
+          L"(remaining=%Iu).\n",
+          remaining);
+      return FALSE;
+    }
+    assert(((uintptr_t)context % 8u) == 0u);
+    ULONG contextLength = context->Length;
+    size_t advance = 0u;
+    if (!DokanCoreStepEventContextBatch(remaining, contextLength,
+                                        (uint32_t)sizeof(EVENT_CONTEXT),
+                                        &advance)) {
+      DokanDbgPrintW(
+          L"Dokan Error: Invalid EVENT_CONTEXT length %lu "
+          L"(remaining=%Iu).\n",
+          contextLength, remaining);
+      return FALSE;
+    }
+    ++count;
+    remaining -= advance;
+    context = (const EVENT_CONTEXT *)((const CHAR *)context + advance);
+  }
+  *OutBatchCount = count;
+  return TRUE;
+}
+
 VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Parameter,
                                PTP_WORK Work) {
   UNREFERENCED_PARAMETER(Instance);
@@ -616,17 +651,17 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
       return;
     }
 
-    PEVENT_CONTEXT context = ioBatch->EventContext;
-    ULONG_PTR currentNumberOfBytesTransferred =
-        ioBatch->NumberOfBytesTransferred;
-    while (currentNumberOfBytesTransferred) {
-      ++ioBatch->EventContextBatchCount;
-      currentNumberOfBytesTransferred -= context->Length;
-      context = (PEVENT_CONTEXT)((PCHAR)(context) + context->Length);
+    LONG eventContextBatchCount = 0;
+    if (!ValidateEventContextBatch(ioBatch, &eventContextBatchCount)) {
+      // Initiate kernel release so sibling parked pull workers wake up before
+      // DeleteDokanInstance waits on the threadpool cleanup group.
+      SendReleaseIRP(dokanInstance->DeviceName);
+      HandleProcessIoFatalError(dokanInstance, ioBatch, ERROR_INVALID_DATA);
+      return;
     }
+    ioBatch->EventContextBatchCount = eventContextBatchCount;
     // 3 - Dispatch Events
-    context = ioBatch->EventContext;
-    LONG eventContextBatchCount = ioBatch->EventContextBatchCount;
+    PEVENT_CONTEXT context = ioBatch->EventContext;
     while (eventContextBatchCount) {
       ioEvent = PopIoEventBuffer();
       if (!ioEvent) {
@@ -683,6 +718,21 @@ VOID CALLBACK DispatchDedicatedIoCallback(PTP_CALLBACK_INSTANCE Instance,
     // 2 - Restart pulling as there is nothing to process.
     if (!ioBatch->NumberOfBytesTransferred) {
       continue;
+    }
+    LONG eventContextBatchCount = 0;
+    if (!ValidateEventContextBatch(ioBatch, &eventContextBatchCount) ||
+        eventContextBatchCount != 1) {
+      if (eventContextBatchCount > 1) {
+        DokanDbgPrintW(
+            L"Dokan Error: Unexpected multi-frame EVENT_CONTEXT "
+            L"batch (%ld frames) on non-batching mount.\n",
+            eventContextBatchCount);
+      }
+      SendReleaseIRP(ioBatch->DokanInstance->DeviceName);
+      PushIoEventBuffer(ioEvent);
+      HandleProcessIoFatalError(ioBatch->DokanInstance, ioBatch,
+                                ERROR_INVALID_DATA);
+      return;
     }
     // 3 - Process event
     DispatchEvent(ioEvent);

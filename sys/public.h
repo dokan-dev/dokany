@@ -35,6 +35,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_DRIVER_MINOR_VERSION 0u
 #define DOKAN_SUPPORTED_FEATURES 0ULL
 
+// Maximum byte size of an inline outbound EVENT_CONTEXT frame (must remain a
+// multiple of 8 so 8-byte-rounded frame lengths never cross this threshold).
 #define EVENT_CONTEXT_MAX_SIZE (1024 * 32)
 // Arbitrary upper bound on the variable-length trailing security descriptor
 // slice carried in EVENT_START.
@@ -247,6 +249,8 @@ typedef struct _WRITE_CONTEXT {
   LARGE_INTEGER ByteOffset;
   ULONG BufferLength;
   ULONG BufferOffset;
+  // Total 8-byte-rounded byte size of the staged EVENT_CONTEXT frame to fetch
+  // via FSCTL_EVENT_WRITE, or 0 for inline writes.
   ULONG RequestLength;
 } WRITE_CONTEXT, *PWRITE_CONTEXT;
 
@@ -292,6 +296,13 @@ typedef struct _SET_SECURITY_CONTEXT {
   ULONG BufferOffset;
 } SET_SECURITY_CONTEXT, *PSET_SECURITY_CONTEXT;
 
+// Outbound event frame delivered to userland via FSCTL_EVENT_PROCESS_N_PULL
+// (and FSCTL_EVENT_WRITE for large writes). Length is always >=
+// sizeof(EVENT_CONTEXT) and rounded up to an 8-byte boundary (with trailing
+// padding bytes zeroed) so consecutive batched frames in a pull buffer are
+// naturally 8-byte aligned. Per-operation payload length fields (such as
+// Operation.Write.BufferLength and Operation.Create.FileNameLength) carry the
+// exact unpadded byte counts.
 typedef struct _EVENT_CONTEXT {
   ULONG Length;
   ULONG MountId;

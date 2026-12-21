@@ -172,7 +172,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   without stopping batches on missing entries or `STATUS_BUFFER_OVERFLOW`;
   reserve `SerialNumber == 0` and add `DOKAN_EVENT_INFO_NONBLOCKING` so
   `DokanCreateFileSystem` synchronously arms `Vcb->HasEventWait` before invoking
-  `Mounted` (#1388, #1394, #1488, #661).
+  `Mounted`; pad outbound `EVENT_CONTEXT.Length` (and `WRITE_CONTEXT.RequestLength`)
+  up to 8-byte boundaries with zeroed padding while keeping per-operation
+  payload length fields exact, validate pulled `EVENT_CONTEXT` batches in
+  `dokan3.dll`, and fix inline `DispatchWrite` batch frame selection (#1388,
+  #1394, #1488, #661).
 - Breaking / Kernel & Library - Move `FSCTL_ACTIVATE_KEEPALIVE` (`0x80F`) and
   relocated `FSCTL_NOTIFY_PATH` (`0x813`, `0x0009204C`, moved from `0x810`) to
   `DokanDiskUserFsRequest` on direct access-0 disk control handles (and network

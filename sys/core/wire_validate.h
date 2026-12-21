@@ -126,6 +126,25 @@ bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
 bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
                                      bool allow_empty);
 
+// Rounds an outbound EVENT_CONTEXT byte length up to an 8-byte boundary while
+// checking `raw_length >= min_header_size`, 32-bit round-up overflow, and
+// `aligned <= UINT32_MAX - max_driver_overhead`. Zeroes `*out_aligned_length`
+// on failure when non-NULL.
+bool DokanCoreAlignEventContextLength(uint32_t raw_length,
+                                      uint32_t min_header_size,
+                                      uint32_t max_driver_overhead,
+                                      uint32_t *out_aligned_length);
+
+// Validates one outbound EVENT_CONTEXT frame within `remaining_bytes` of a
+// pulled batch buffer, requiring `min_header_size > 0`,
+// `remaining_bytes >= min_header_size`, `frame_length >= min_header_size`,
+// `frame_length <= remaining_bytes`, and `(frame_length & 7u) == 0u`. Writes
+// `frame_length` to `*out_advance` on success (0 on failure when non-NULL).
+bool DokanCoreStepEventContextBatch(size_t remaining_bytes,
+                                    uint32_t frame_length,
+                                    uint32_t min_header_size,
+                                    size_t *out_advance);
+
 #ifdef __cplusplus
 }
 #endif

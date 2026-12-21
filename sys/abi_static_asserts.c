@@ -75,10 +75,37 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) == 128,
                     "EVENT_INFORMATION.Buffer offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(EVENT_CONTEXT) == 176, "EVENT_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(EVENT_CONTEXT) == 8,
+                    "EVENT_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT((sizeof(EVENT_CONTEXT) % 8u) == 0u,
+                    "EVENT_CONTEXT size must be 8-byte aligned");
+DOKAN_STATIC_ASSERT((EVENT_CONTEXT_MAX_SIZE % 8u) == 0u,
+                    "EVENT_CONTEXT_MAX_SIZE must be 8-byte aligned");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Context) == 32,
                     "EVENT_CONTEXT.Context offset changed");
+DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Context) % 8u) == 0u,
+                    "EVENT_CONTEXT.Context must be 8-byte aligned");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation) == 40,
                     "EVENT_CONTEXT.Operation offset changed");
+DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation) % 8u) == 0u,
+                    "EVENT_CONTEXT.Operation must be 8-byte aligned");
+DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Read.ByteOffset) % 8u) ==
+                        0u,
+                    "EVENT_CONTEXT.Operation.Read.ByteOffset must be 8-byte "
+                    "aligned");
+DOKAN_STATIC_ASSERT(
+    (offsetof(EVENT_CONTEXT, Operation.Write.ByteOffset) % 8u) == 0u,
+    "EVENT_CONTEXT.Operation.Write.ByteOffset must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(
+    (offsetof(EVENT_CONTEXT, Operation.Lock.ByteOffset) % 8u) == 0u,
+    "EVENT_CONTEXT.Operation.Lock.ByteOffset must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(
+    (offsetof(EVENT_CONTEXT, Operation.Lock.Length) % 8u) == 0u,
+    "EVENT_CONTEXT.Operation.Lock.Length must be 8-byte aligned");
+DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Create.FcbId) % 8u) ==
+                        0u,
+                    "EVENT_CONTEXT.Operation.Create.FcbId must be 8-byte "
+                    "aligned");
 
 // Per-operation EVENT_CONTEXT payload structs and intermediate wire types.
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 6,

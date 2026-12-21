@@ -198,10 +198,9 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
                       eventContext->Operation.Write.BufferOffset,
         buffer, RequestContext->IrpSp->Parameters.Write.Length);
 
-    // When eventlength is less than event notification buffer,
-    // returns it to user-mode using pending event.
-    if (eventLength <= EVENT_CONTEXT_MAX_SIZE) {
-
+    // When eventContext->Length fits in the inline event notification buffer,
+    // return it to user-mode using a pending event.
+    if (eventContext->Length <= EVENT_CONTEXT_MAX_SIZE) {
       // EventContext is no longer needed, clear it
       RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = 0;
 
@@ -254,8 +253,8 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       RtlCopyMemory(eventWriteContext, eventContext, sizeof(EVENT_CONTEXT));
       // puts actual size of RequestContext
       eventWriteContext->Length = eventWriteContextLength;
-      // requsts enough size to copy EventContext
-      eventWriteContext->Operation.Write.RequestLength = eventLength;
+      // requests enough size to copy EventContext (already 8-byte aligned)
+      eventWriteContext->Operation.Write.RequestLength = eventContext->Length;
 
       //
       //  We now check whether we can proceed based on the state of

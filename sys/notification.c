@@ -71,18 +71,20 @@ VOID SetCommonEventContext(__in PREQUEST_CONTEXT RequestContext,
 
 PEVENT_CONTEXT
 AllocateEventContextRaw(__in ULONG EventContextLength) {
+  uint32_t alignedLength = 0u;
   ULONG driverContextLength;
   PDRIVER_EVENT_CONTEXT driverEventContext;
   PEVENT_CONTEXT eventContext;
 
-  if (EventContextLength < sizeof(EVENT_CONTEXT) ||
-      EventContextLength > MAXULONG - sizeof(DRIVER_EVENT_CONTEXT)) {
+  if (!DokanCoreAlignEventContextLength(
+          EventContextLength, (uint32_t)sizeof(EVENT_CONTEXT),
+          (uint32_t)sizeof(DRIVER_EVENT_CONTEXT), &alignedLength)) {
     DOKAN_LOG("Invalid EventContextLength requested.");
     return NULL;
   }
 
-  driverContextLength =
-      EventContextLength - sizeof(EVENT_CONTEXT) + sizeof(DRIVER_EVENT_CONTEXT);
+  driverContextLength = (ULONG)alignedLength - sizeof(EVENT_CONTEXT) +
+                        sizeof(DRIVER_EVENT_CONTEXT);
   driverEventContext = DokanAllocZero(driverContextLength);
   if (driverEventContext == NULL) {
     return NULL;
@@ -91,7 +93,7 @@ AllocateEventContextRaw(__in ULONG EventContextLength) {
   InitializeListHead(&driverEventContext->ListEntry);
 
   eventContext = &driverEventContext->EventContext;
-  eventContext->Length = EventContextLength;
+  eventContext->Length = (ULONG)alignedLength;
 
   return eventContext;
 }
