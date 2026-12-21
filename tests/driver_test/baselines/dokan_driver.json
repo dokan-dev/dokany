@@ -50,14 +50,6 @@
           "reason": "FSCTL_MOUNTPOINT_CLEANUP rejects sandboxed and sub-SecurityImpersonation callers and scopes cleanup by logon AuthenticationId and owner SID, but still returns STATUS_SUCCESS to unprivileged and filtered-admin callers; requiring privileged callers vs narrowing the test contract remains open (#1401).",
           "gap": "GAP-21"
         },
-        "IoctlSecurityAndBoundsSuite.StorageQueryPropertyValidatesOutputBufferAndPopulatesDescriptor": {
-          "reason": "IOCTL_STORAGE_QUERY_PROPERTY validates InputBufferLength instead of OutputBufferLength via GET_IRP_BUFFER_OR_BREAK and never populates STORAGE_DEVICE_DESCRIPTOR.",
-          "gap": "GAP-28"
-        },
-        "IoctlSecurityAndBoundsSuite.VolumeDiskExtentsChecksBoundsAndPopulatesExtent": {
-          "reason": "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS returns STATUS_INVALID_PARAMETER instead of STATUS_BUFFER_TOO_SMALL when undersized and leaves Extents[0] unpopulated.",
-          "gap": "GAP-27"
-        },
         "IoctlSecurityAndBoundsSuite.VolumeLabelAndQueryOverflowMatchNtfsContract": {
           "reason": "FileFsVolumeInformation overflow reports truncated VolumeLabelLength (and STATUS_SUCCESS when Dcb->VolumeLabel is NULL), while FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs (#1495).",
           "gap": "GAP-18"

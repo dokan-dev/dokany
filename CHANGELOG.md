@@ -60,6 +60,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Testing - Fix storage and volume device IOCTLs in `sys/device.c`:
+  validate output buffer sizes and populate `STORAGE_DESCRIPTOR_HEADER` /
+  `STORAGE_DEVICE_DESCRIPTOR` (`BusTypeVirtual`, `RemovableMedia`) in
+  `IOCTL_STORAGE_QUERY_PROPERTY` (returning `STATUS_NOT_SUPPORTED` for
+  unsupported property IDs and query types), route `IOCTL_VOLUME_BASE` on
+  volume handles in `VolumeDeviceControl` (returning `STATUS_INVALID_PARAMETER`
+  for non-volume file/directory handles), return `STATUS_BUFFER_TOO_SMALL` and
+  populate `Extents[0]` in `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, and reflect
+  `IS_DEVICE_READ_ONLY` (`MEDIA_READ_ONLY | MEDIA_WRITE_PROTECTED`) in
+  `IOCTL_STORAGE_GET_MEDIA_TYPES_EX`.
 - Kernel / Security - Restrict `FSCTL_GET_ACCESS_TOKEN` (`DokanGetAccessToken`
   in `sys/access.c`) to open the requestor's access token with
   `TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |

@@ -52,8 +52,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
-| [GAP-27](#gap-27-ioctl_volume_get_volume_disk_extents-misreports-bounds-and-extent-length) | IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length | Unfiled | Medium |
-| [GAP-28](#gap-28-ioctl_storage_query_property-checks-input-size-instead-of-output-size) | IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size | Unfiled | Medium |
 | [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
@@ -400,49 +398,6 @@ partition IOCTLs in `sys/device.c` (`DokanPopulateDiskGeometry`,
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-27: IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS Misreports Bounds and Extent Length
-
-**Tracking Issue:** Unfiled
-
-`sys/device.c` (`DiskDeviceControl`) returns `STATUS_INVALID_PARAMETER` instead
-of `STATUS_BUFFER_TOO_SMALL` when the output buffer is smaller than
-`sizeof(VOLUME_DISK_EXTENTS)`, and sets `NumberOfDiskExtents = 1` without
-populating `Extents[0]` (`ExtentLength` stays `0`).
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.VolumeDiskExtentsChecksBoundsAndPopulatesExtent` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-28: IOCTL_STORAGE_QUERY_PROPERTY Checks Input Size Instead of Output Size
-
-**Tracking Issue:** Unfiled
-
-`sys/device.c` (`DiskDeviceControl`) calls `GET_IRP_BUFFER_OR_BREAK` in the
-`IOCTL_STORAGE_QUERY_PROPERTY` handler, which validates `InputBufferLength`
-instead of `OutputBufferLength` (`sys/util/irp_buffer_helper.h`
-(`GET_IRP_GENERIC_BUFFER_EX`)). As a result, a padded `StorageDeviceProperty`
-query with a 4-byte output returns `STATUS_SUCCESS` with `0` bytes, a
-standard-sized `STORAGE_PROPERTY_QUERY` with a full `STORAGE_DEVICE_DESCRIPTOR`
-output returns `STATUS_BUFFER_TOO_SMALL`, and `PropertyExistsQuery` for
-`StorageDeviceUniqueIdProperty` returns `STATUS_BUFFER_TOO_SMALL` with a
-standard-sized input.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.StorageQueryPropertyValidatesOutputBufferAndPopulatesDescriptor` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

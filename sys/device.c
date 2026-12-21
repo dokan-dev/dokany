@@ -27,8 +27,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <mountdev.h>
 #include <mountmgr.h>
+#include <ntddstor.h>
 #include <ntddvol.h>
-#include <storduid.h>
 
 NTSTATUS
 GlobalDeviceControl(__in PREQUEST_CONTEXT RequestContext) {
@@ -279,6 +279,77 @@ static NTSTATUS HandleMountDevLinkDeleted(__in PDokanDCB Dcb,
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS HandleStorageQueryProperty(__in PREQUEST_CONTEXT RequestContext,
+                                           __in PDEVICE_OBJECT DeviceObject) {
+  RequestContext->Irp->IoStatus.Information = 0;
+  PSTORAGE_PROPERTY_QUERY query =
+      (PSTORAGE_PROPERTY_QUERY)GetInputBuffer(RequestContext->Irp);
+  if (query == NULL || GetProvidedInputSize(RequestContext->Irp) <
+                           sizeof(STORAGE_PROPERTY_QUERY)) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  // Snapshot input fields before PrepareOutputWithSize zeroes SystemBuffer
+  // (IOCTL_STORAGE_QUERY_PROPERTY uses METHOD_BUFFERED).
+  STORAGE_QUERY_TYPE queryType = query->QueryType;
+  STORAGE_PROPERTY_ID propertyId = query->PropertyId;
+
+  if (queryType == PropertyExistsQuery) {
+    if (propertyId == StorageDeviceProperty) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "PropertyExistsQuery StorageDeviceProperty");
+      return STATUS_SUCCESS;
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "PropertyExistsQuery Unsupported PropertyId %d",
+                       propertyId);
+    return STATUS_NOT_SUPPORTED;
+  }
+
+  if (queryType != PropertyStandardQuery) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Unsupported query type %d", queryType);
+    return STATUS_NOT_SUPPORTED;
+  }
+
+  if (propertyId != StorageDeviceProperty) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "PropertyStandardQuery Unsupported PropertyId %d",
+                       propertyId);
+    return STATUS_NOT_SUPPORTED;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "PropertyStandardQuery StorageDeviceProperty");
+  ULONG outputLength =
+      RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+  if (outputLength < sizeof(STORAGE_DESCRIPTOR_HEADER)) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (outputLength >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+    PSTORAGE_DEVICE_DESCRIPTOR descriptor = NULL;
+    if (!PREPARE_OUTPUT(RequestContext->Irp, descriptor,
+                        /*SetInformationOnFailure=*/FALSE)) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    descriptor->Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+    descriptor->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+    descriptor->RemovableMedia =
+        BooleanFlagOn(DeviceObject->Characteristics, FILE_REMOVABLE_MEDIA);
+    descriptor->BusType = BusTypeVirtual;
+    return STATUS_SUCCESS;
+  }
+
+  PSTORAGE_DESCRIPTOR_HEADER header = NULL;
+  if (!PREPARE_OUTPUT(RequestContext->Irp, header,
+                      /*SetInformationOnFailure=*/FALSE)) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  header->Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+  header->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
                   __in PDEVICE_OBJECT DeviceObject) {
@@ -443,55 +514,9 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
       status = STATUS_SUCCESS;
       break;
 
-    case IOCTL_STORAGE_QUERY_PROPERTY: {
-      PSTORAGE_PROPERTY_QUERY query = NULL;
-      GET_IRP_BUFFER_OR_BREAK(RequestContext->Irp, query);
-
-      if (query->QueryType == PropertyExistsQuery) {
-        if (query->PropertyId == StorageDeviceUniqueIdProperty) {
-          DOKAN_LOG_FINE_IRP(
-              RequestContext,
-              "PropertyExistsQuery StorageDeviceUniqueIdProperty");
-
-          PSTORAGE_DEVICE_UNIQUE_IDENTIFIER storage = NULL;
-          GET_IRP_BUFFER_OR_BREAK(RequestContext->Irp, storage);
-
-          status = STATUS_SUCCESS;
-        } else if (query->PropertyId == StorageDeviceWriteCacheProperty) {
-          DOKAN_LOG_FINE_IRP(
-              RequestContext,
-              "PropertyExistsQuery StorageDeviceWriteCacheProperty");
-          status = STATUS_NOT_SUPPORTED;
-        } else {
-          DOKAN_LOG_FINE_IRP(RequestContext, "PropertyExistsQuery Unknown %d",
-                             query->PropertyId);
-          status = STATUS_NOT_SUPPORTED;
-        }
-      } else if (query->QueryType == PropertyStandardQuery) {
-        if (query->PropertyId == StorageDeviceProperty) {
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "PropertyStandardQuery StorageDeviceProperty");
-
-          PSTORAGE_DEVICE_DESCRIPTOR storage = NULL;
-          GET_IRP_BUFFER_OR_BREAK(RequestContext->Irp, storage);
-
-          status = STATUS_SUCCESS;
-        } else if (query->PropertyId == StorageAdapterProperty) {
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "PropertyStandardQuery StorageAdapterProperty");
-          status = STATUS_NOT_SUPPORTED;
-        } else {
-          DOKAN_LOG_FINE_IRP(RequestContext, "PropertyStandardQuery Unknown %d",
-                             query->PropertyId);
-          status = STATUS_ACCESS_DENIED;
-        }
-      } else {
-        DOKAN_LOG_FINE_IRP(RequestContext, "Unknown query type %d",
-                           query->QueryType);
-        status = STATUS_ACCESS_DENIED;
-      }
+    case IOCTL_STORAGE_QUERY_PROPERTY:
+      status = HandleStorageQueryProperty(RequestContext, DeviceObject);
       break;
-    }
 
     case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
       // Note: GetVolumeNameForVolumeMountPoint, which wraps this function, may
@@ -570,10 +595,13 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
       PVOLUME_DISK_EXTENTS volume;
       if (!PREPARE_OUTPUT(RequestContext->Irp, volume,
                           /*SetInformationOnFailure=*/FALSE)) {
-        status = STATUS_INVALID_PARAMETER;
+        status = STATUS_BUFFER_TOO_SMALL;
         break;
       }
       volume->NumberOfDiskExtents = 1;
+      volume->Extents[0].DiskNumber = 0;
+      volume->Extents[0].StartingOffset.QuadPart = 0;
+      volume->Extents[0].ExtentLength.QuadPart = DOKAN_DEFAULT_DISK_SIZE;
       status = STATUS_SUCCESS;
     } break;
 
@@ -608,7 +636,10 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
           (STORAGE_MEDIA_TYPE)diskGeometry->MediaType;
       mediaInfo->DeviceSpecific.DiskInfo.NumberMediaSides = 1;
       mediaInfo->DeviceSpecific.DiskInfo.MediaCharacteristics =
-          (MEDIA_CURRENTLY_MOUNTED | MEDIA_READ_WRITE);
+          MEDIA_CURRENTLY_MOUNTED |
+          (IS_DEVICE_READ_ONLY(DeviceObject)
+               ? (MEDIA_READ_ONLY | MEDIA_WRITE_PROTECTED)
+               : MEDIA_READ_WRITE);
       mediaInfo->DeviceSpecific.DiskInfo.Cylinders.QuadPart =
           diskGeometry->Cylinders.QuadPart;
       mediaInfo->DeviceSpecific.DiskInfo.TracksPerCylinder =
@@ -727,6 +758,7 @@ VolumeDeviceControl(__in PREQUEST_CONTEXT RequestContext) {
       break;
 
     case MOUNTDEVCONTROLTYPE:
+    case IOCTL_VOLUME_BASE:
       // Device control functions are only supposed to work on a volume handle.
       // Some win32 functions, like GetVolumePathName, rely on these operations
       // failing for file/directory handles. On the other hand, dokan issues its
