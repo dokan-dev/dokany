@@ -2139,8 +2139,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 // holds PendingIrp.ListLock. Returns TRUE if the IRP was canceled while its
 // cancel routine was cleared and this caller reclaimed ownership (unlinked
 // IrpEntry and cleared DRIVER_CONTEXT_IRP_ENTRY); the caller must then free
-// IrpEntry and complete WriteIrp with STATUS_CANCELLED after releasing the
-// spinlock.
+// any remaining DRIVER_CONTEXT_EVENT payload, free IrpEntry, and complete
+// WriteIrp with STATUS_CANCELLED after releasing the spinlock.
 static BOOLEAN ReclaimWriteIrpIfCanceledLocked(__in PIRP_ENTRY IrpEntry,
                                                __in PIRP WriteIrp) {
   IoSetCancelRoutine(WriteIrp, DokanIrpCancelRoutine);
@@ -2171,15 +2171,21 @@ static NTSTATUS CopyPendingWriteEvent(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
-  // FSCTL_EVENT_WRITE uses METHOD_OUT_DIRECT; reject a missing output MDL
-  // instead of falling back to SystemBuffer (which holds the input struct).
-  if (RequestContext->Irp->MdlAddress == NULL) {
+  // FSCTL_EVENT_WRITE uses METHOD_OUT_DIRECT; reject a missing, chained, or
+  // undersized output MDL instead of falling back to SystemBuffer (which holds
+  // the input struct).
+  PMDL outputMdl = RequestContext->Irp->MdlAddress;
+  if (outputMdl == NULL) {
     DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Missing output MDL");
     return STATUS_INVALID_PARAMETER;
   }
+  if (outputMdl->Next != NULL ||
+      MmGetMdlByteCount(outputMdl) < EventContext->Length) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Invalid output MDL span");
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  PVOID buffer =
-      MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
+  PVOID buffer = MmGetSystemAddressForMdlNormalSafe(outputMdl);
   if (buffer == NULL) {
     DOKAN_LOG_FINE_IRP(RequestContext, "EventWrite: Failed to map buffer");
     return STATUS_INSUFFICIENT_RESOURCES;
@@ -2258,6 +2264,7 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
       break;
     }
 
+    PEVENT_CONTEXT eventContextToFree = NULL;
     eventContext =
         (PEVENT_CONTEXT)
             writeIrp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
@@ -2269,13 +2276,24 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
     } else {
       status = CopyPendingWriteEvent(RequestContext, eventContext,
                                      irpEntry->SerialNumber, &info);
-      DokanFreePendingWriteEventContext(writeIrp);
+      // Only consume the staged payload on success so recoverable transfer
+      // failures can be retried; otherwise DokanCompleteWrite, cancel, or
+      // timeout owns cleanup.
+      if (NT_SUCCESS(status)) {
+        eventContextToFree = eventContext;
+        writeIrp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+      }
     }
 
     BOOLEAN writeCanceled = ReclaimWriteIrpIfCanceledLocked(irpEntry, writeIrp);
     KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
 
+    if (eventContextToFree != NULL) {
+      DokanFreeEventContext(eventContextToFree);
+    }
+
     if (writeCanceled) {
+      DokanFreePendingWriteEventContext(writeIrp);
       DokanFreeIrpEntry(irpEntry);
       writeIrp->IoStatus.Information = 0;
       DokanCompleteIrpRequest(writeIrp, STATUS_CANCELLED);

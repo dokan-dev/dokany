@@ -271,6 +271,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Preserve staged large-write `DRIVER_CONTEXT_EVENT`
+  payloads across recoverable `FSCTL_EVENT_WRITE` failures (freeing only on
+  transfer success or inline cancel reclaim), reject chained or undersized
+  output MDLs in `CopyPendingWriteEvent` and `GetOutputBuffer`, remove the
+  Checked-build `ASSERT((Buffer) != NULL)` in `GET_IRP_GENERIC_BUFFER_EX`,
+  reject raw unpinned `UserMode` `METHOD_NEITHER` / `UserBuffer` pointers in
+  `GetInputBuffer` and `GetOutputBuffer`, and add
+  `EventWritePreservesPayloadOnRecoverableFailure` in `driver_test` (#1401).
 - Kernel - Fix `DEVICE_OBJECT`, `ERESOURCE`, per-stream context, and log-cache
   teardown leaks and synchronize `Dcb->Vcb` access ahead of retiring
   `DeleteDeviceDelayed`: add `DokanTryReferenceVcbDevice` (routing

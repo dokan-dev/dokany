@@ -55,7 +55,6 @@ static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
   {                                                                          \
     ULONG irpBufferLen = GetProvidedInputSize(Irp);                          \
     (Buffer) = GetInputBuffer(Irp);                                          \
-    ASSERT((Buffer) != NULL);                                                \
     if (!(Buffer)) {                                                         \
       Exit((Irp), (Status), (InformationSize));                              \
     } else if (SizeCompare((Buffer), irpBufferLen)) {                        \
