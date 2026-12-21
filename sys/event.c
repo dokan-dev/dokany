@@ -928,6 +928,28 @@ static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
   }
 }
 
+static NTSTATUS LogReplyStepError(
+    __in PDOKAN_LOGGER Logger, __in DOKAN_CORE_REPLY_STEP_STATUS StepStatus) {
+  switch (StepStatus) {
+    case DokanCoreReplyStepTruncated:
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Truncated EVENT_INFORMATION entry in batch.");
+    case DokanCoreReplyStepInvalidSize:
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Invalid EVENT_INFORMATION StructSize in batch.");
+    case DokanCoreReplyStepBatchDisabled:
+      return DokanLogError(
+          Logger, STATUS_INVALID_PARAMETER,
+          L"Unexpected batch reply with batching flagged off.");
+    case DokanCoreReplyStepInvalidSerial:
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Reply batch has zero or unsorted serial number.");
+    default:
+      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                           L"Invalid EVENT_INFORMATION entry in batch.");
+  }
+}
+
 static NTSTATUS CollectReplyBatchLocked(
     __in PDOKAN_LOGGER Logger, __in PDokanDCB Dcb, __in PCHAR Buffer,
     __in ULONG BufferLength, __in ULONG MinHeaderSize,
@@ -948,24 +970,14 @@ static NTSTATUS CollectReplyBatchLocked(
                            L"Truncated EVENT_INFORMATION entry in batch.");
     }
     PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)(Buffer + offset);
-    uint32_t advance = 0;
-    if (!DokanCoreValidateReplyFrame(eventInfo->StructSize, MinHeaderSize,
-                                     remaining, &advance)) {
+    uint32_t nextOffset = offset;
+    DOKAN_CORE_REPLY_STEP_STATUS stepStatus = DokanCoreStepReplyBatch(
+        BufferLength, offset, MinHeaderSize, eventInfo->StructSize,
+        eventInfo->SerialNumber, lastSerialNumber, Dcb->AllowIpcBatching != 0,
+        /*allow_zero_sentinel=*/false, &nextOffset);
+    if (stepStatus != DokanCoreReplyStepOk) {
       *BadUsageByCaller = TRUE;
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Invalid EVENT_INFORMATION StructSize in batch.");
-    }
-    if (!Dcb->AllowIpcBatching && advance < remaining) {
-      *BadUsageByCaller = TRUE;
-      return DokanLogError(
-          Logger, STATUS_INVALID_PARAMETER,
-          L"Unexpected batch reply with batching flagged off.");
-    }
-    if (eventInfo->SerialNumber == 0 ||
-        eventInfo->SerialNumber < lastSerialNumber) {
-      *BadUsageByCaller = TRUE;
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Reply batch has zero or unsorted serial number.");
+      return LogReplyStepError(Logger, stepStatus);
     }
     lastSerialNumber = eventInfo->SerialNumber;
 
@@ -989,7 +1001,7 @@ static NTSTATUS CollectReplyBatchLocked(
       DetachMatchedIrpLocked(irpEntry, eventInfo, PagingList, CompleteList,
                              ForceCancelList);
     }
-    offset += advance;
+    offset = nextOffset;
   }
   return STATUS_SUCCESS;
 }

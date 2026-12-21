@@ -246,4 +246,86 @@ TEST(IrpMathTest, PullDeadlineAndRelativeDueTime) {
   EXPECT_EQ(DokanCoreCalcRelativeDueTime100ns(0u, UINT64_MAX), -INT64_MAX);
 }
 
+TEST(IrpMathTest, PlanUtf16AppendBoundariesAndPolicies) {
+  size_t copy_bytes = 99u;
+  size_t info = 99u;
+
+  // Null output pointers fail closed and initialize non-null output.
+  EXPECT_FALSE(
+      DokanCorePlanUtf16Append(32u, 16u, 14u, 4u, true, false, nullptr, &info));
+  EXPECT_EQ(info, 16u);
+  copy_bytes = 77u;
+  EXPECT_FALSE(DokanCorePlanUtf16Append(32u, 16u, 14u, 4u, true, false,
+                                        &copy_bytes, nullptr));
+  EXPECT_EQ(copy_bytes, 0u);
+
+  // Invalid geometry: dest_offset > reserved or reserved > capacity.
+  copy_bytes = 77u;
+  info = 77u;
+  EXPECT_FALSE(DokanCorePlanUtf16Append(32u, 16u, 17u, 2u, true, true,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 16u);
+
+  copy_bytes = 77u;
+  info = 77u;
+  EXPECT_FALSE(DokanCorePlanUtf16Append(16u, 18u, 14u, 2u, true, true,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 18u);
+
+  // Empty string succeeds without changing information.
+  ASSERT_TRUE(DokanCorePlanUtf16Append(16u, 16u, 16u, 0u, false, false,
+                                       &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 16u);
+
+  // Fits entirely inside reserved tail (e.g. WCHAR Name[1] placeholder).
+  ASSERT_TRUE(DokanCorePlanUtf16Append(16u, 16u, 14u, 2u, false, false,
+                                       &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 2u);
+  EXPECT_EQ(info, 16u);
+
+  // Extends past reserved up to exact capacity.
+  ASSERT_TRUE(DokanCorePlanUtf16Append(24u, 16u, 14u, 10u, false, false,
+                                       &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 10u);
+  EXPECT_EQ(info, 24u);
+
+  // 1 byte short with allow_partial=false, report_required=false keeps
+  // reserved.
+  EXPECT_FALSE(DokanCorePlanUtf16Append(23u, 16u, 14u, 10u, false, false,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 16u);
+
+  // 1 byte short with allow_partial=false, report_required=true reports
+  // required total bytes (14 + 10 = 24).
+  EXPECT_FALSE(DokanCorePlanUtf16Append(23u, 16u, 14u, 10u, true, false,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 24u);
+
+  // 1 byte short with allow_partial=true (odd remaining space 9 -> copies 8).
+  // Partial copy takes precedence over report_required for information.
+  EXPECT_FALSE(DokanCorePlanUtf16Append(23u, 16u, 14u, 10u, true, true,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 8u);
+  EXPECT_EQ(info, 22u);
+
+  // Odd 1-byte remaining space with allow_partial=true copies 0 whole code
+  // units.
+  EXPECT_FALSE(DokanCorePlanUtf16Append(17u, 17u, 16u, 4u, false, true,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 0u);
+  EXPECT_EQ(info, 16u);
+
+  // Exact 2-byte remaining space with allow_partial=true copies 1 UTF-16 code
+  // unit.
+  EXPECT_FALSE(DokanCorePlanUtf16Append(18u, 16u, 16u, 4u, false, true,
+                                        &copy_bytes, &info));
+  EXPECT_EQ(copy_bytes, 2u);
+  EXPECT_EQ(info, 18u);
+}
+
 }  // namespace

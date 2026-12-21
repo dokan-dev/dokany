@@ -45,6 +45,48 @@ bool DokanCoreValidateReplyFrame(uint32_t struct_size, uint32_t min_header_size,
   return true;
 }
 
+DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
+    uint32_t buffer_length, uint32_t offset, uint32_t min_header_size,
+    uint32_t struct_size, uint32_t serial_number, uint32_t last_serial_number,
+    bool allow_batching, bool allow_zero_sentinel, uint32_t *out_next_offset) {
+  if (out_next_offset == NULL) {
+    return DokanCoreReplyStepInvalidArg;
+  }
+  *out_next_offset = offset;
+  if (min_header_size == 0u) {
+    return DokanCoreReplyStepInvalidArg;
+  }
+  if (offset >= buffer_length) {
+    return DokanCoreReplyStepTruncated;
+  }
+  const uint32_t remaining = buffer_length - offset;
+  if (remaining < min_header_size) {
+    return DokanCoreReplyStepTruncated;
+  }
+  uint32_t advance = 0u;
+  if (!DokanCoreValidateReplyFrame(struct_size, min_header_size, remaining,
+                                   &advance)) {
+    return DokanCoreReplyStepInvalidSize;
+  }
+  if (advance < remaining) {
+    if (!allow_batching) {
+      return DokanCoreReplyStepBatchDisabled;
+    }
+    if (remaining - advance < min_header_size) {
+      return DokanCoreReplyStepTruncated;
+    }
+  }
+  if (serial_number == 0u) {
+    if (!allow_zero_sentinel || offset != 0u || struct_size != buffer_length) {
+      return DokanCoreReplyStepInvalidSerial;
+    }
+  } else if (serial_number < last_serial_number) {
+    return DokanCoreReplyStepInvalidSerial;
+  }
+  *out_next_offset = offset + advance;
+  return DokanCoreReplyStepOk;
+}
+
 bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,
                                    uint32_t buffer_length,
                                    bool reads_inline_buffer) {

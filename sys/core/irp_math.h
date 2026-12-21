@@ -50,6 +50,28 @@ bool DokanCoreCalcExtendOutput(uint32_t provided_size, size_t used_size,
 bool DokanCoreCalcPartialUtf16Copy(uint32_t provided_size, size_t dest_offset,
                                    size_t str_bytes, size_t *copy_bytes);
 
+// Plans appending `text_bytes` of UTF-16 data at `dest_offset` inside a
+// `capacity`-byte output buffer whose first `reserved` bytes are already
+// accounted for, composing `DokanCoreCalcExtendOutput` and
+// `DokanCoreCalcPartialUtf16Copy`.
+// - Fails closed (`*copy_bytes = 0`, `*information = reserved`) on NULL output
+//   pointers, `dest_offset > reserved`, or `reserved > capacity`.
+// - When `text_bytes == 0`: sets `*copy_bytes = 0`, `*information = reserved`,
+//   and returns true.
+// - When the string fits (within `reserved` or after extending up to
+//   `capacity`): sets `*copy_bytes = text_bytes`, `*information` to the new
+//   high-water mark, and returns true.
+// - On insufficient capacity: when `allow_partial` is true, computes the
+//   largest even UTF-16 prefix fitting in `[dest_offset, capacity)`, sets
+//   `*information = dest_offset + *copy_bytes`, and returns false; otherwise
+//   sets `*copy_bytes = 0`, sets `*information` to the required size when
+//   `report_required` is true (or `reserved` when false or overflowing
+//   `size_t`), and returns false.
+bool DokanCorePlanUtf16Append(uint32_t capacity, size_t reserved,
+                              size_t dest_offset, uint32_t text_bytes,
+                              bool report_required, bool allow_partial,
+                              size_t *copy_bytes, size_t *information);
+
 typedef enum _DOKAN_CORE_SWEEP_ACTION {
   DokanCoreSweepKeep = 0,
   DokanCoreSweepCancel = 1,
