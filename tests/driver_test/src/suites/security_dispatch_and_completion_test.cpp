@@ -322,7 +322,8 @@ void VerifyCapturedSelfRelativeSd(const std::vector<uint8_t> &payload,
     }
     constexpr size_t kMinSidHeaderBytes = 8u;
     ASSERT_GE(off, sizeof(SECURITY_DESCRIPTOR_RELATIVE));
-    ASSERT_LE(static_cast<size_t>(off) + kMinSidHeaderBytes, payload.size());
+    ASSERT_LE(off, payload.size());
+    ASSERT_LE(kMinSidHeaderBytes, payload.size() - off);
     const uint8_t sub_count = payload[off + 1u];
     ASSERT_LE(sub_count, SID_MAX_SUB_AUTHORITIES);
     const size_t sid_len =
@@ -334,7 +335,8 @@ void VerifyCapturedSelfRelativeSd(const std::vector<uint8_t> &payload,
       return;
     }
     ASSERT_GE(off, sizeof(SECURITY_DESCRIPTOR_RELATIVE));
-    ASSERT_LE(static_cast<size_t>(off) + sizeof(ACL), payload.size());
+    ASSERT_LE(off, payload.size());
+    ASSERT_LE(sizeof(ACL), payload.size() - off);
     ACL acl_hdr{};
     std::memcpy(&acl_hdr, payload.data() + off, sizeof(acl_hdr));
     ASSERT_GE(acl_hdr.AclSize, sizeof(ACL));
@@ -822,15 +824,12 @@ TEST(SecurityDispatchAndCompletionSuite,
     // absolute-SD branch in DokanDispatchSetSecurity handles kernel/minifilter
     // callers directly.
     {
-      std::vector<uint8_t> null_dacl_sd(sizeof(SECURITY_DESCRIPTOR), 0u);
-      ASSERT_NE(::InitializeSecurityDescriptor(null_dacl_sd.data(),
-                                               SECURITY_DESCRIPTOR_REVISION),
-                FALSE);
-      ASSERT_NE(::SetSecurityDescriptorDacl(null_dacl_sd.data(),
-                                            /*bDaclPresent=*/TRUE,
-                                            /*pDacl=*/nullptr,
-                                            /*bDaclDefaulted=*/FALSE),
-                FALSE);
+      std::vector<uint8_t> null_dacl_sd(sizeof(SECURITY_DESCRIPTOR_RELATIVE),
+                                        0u);
+      auto *rel_sd =
+          reinterpret_cast<SECURITY_DESCRIPTOR_RELATIVE *>(null_dacl_sd.data());
+      rel_sd->Revision = SECURITY_DESCRIPTOR_REVISION;
+      rel_sd->Control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
 
       CapturedSecurityEvent ev{};
       NTSTATUS st = STATUS_UNSUCCESSFUL;
