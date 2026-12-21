@@ -52,3 +52,75 @@ bool DokanCoreCalcPartialUtf16Copy(uint32_t provided_size, size_t dest_offset,
   *copy_bytes = available & ~(size_t)1u;
   return false;
 }
+
+DOKAN_CORE_SWEEP_ACTION DokanCoreClassifyPendingEntry(
+    bool async_status_is_success, bool forced_canceled, bool skip_tick_expiry,
+    uint64_t now_ticks, uint64_t deadline_ticks) {
+  if (forced_canceled) {
+    return DokanCoreSweepCancel;
+  }
+  if (!async_status_is_success) {
+    return DokanCoreSweepExpireAsyncFailure;
+  }
+  if (skip_tick_expiry) {
+    return DokanCoreSweepKeep;
+  }
+  if (now_ticks >= deadline_ticks) {
+    return DokanCoreSweepExpireTimeout;
+  }
+  return DokanCoreSweepKeep;
+}
+
+bool DokanCoreCalcTimeoutTicks(uint64_t current_ticks, uint32_t timeout_ms,
+                               uint32_t max_timeout_ms,
+                               uint32_t time_increment_100ns,
+                               uint64_t *out_deadline_ticks) {
+  if (out_deadline_ticks == NULL) {
+    return false;
+  }
+  if (time_increment_100ns == 0u) {
+    *out_deadline_ticks = current_ticks;
+    return false;
+  }
+  const uint32_t clamped_ms =
+      (timeout_ms > max_timeout_ms) ? max_timeout_ms : timeout_ms;
+  const uint64_t delta_ticks =
+      ((uint64_t)clamped_ms * 10000ull) / (uint64_t)time_increment_100ns;
+  if (delta_ticks > UINT64_MAX - current_ticks) {
+    *out_deadline_ticks = UINT64_MAX;
+  } else {
+    *out_deadline_ticks = current_ticks + delta_ticks;
+  }
+  return true;
+}
+
+bool DokanCoreCalcPullDeadline(uint64_t now_100ns, uint32_t wait_timeout_ms,
+                               uint64_t *out_deadline_100ns) {
+  if (out_deadline_100ns == NULL) {
+    return false;
+  }
+  if (wait_timeout_ms == 0u) {
+    *out_deadline_100ns = 0u;
+    return true;
+  }
+  const uint64_t delta = (uint64_t)wait_timeout_ms * 10000ull;
+  if (delta >= UINT64_MAX - now_100ns) {
+    *out_deadline_100ns = UINT64_MAX;
+  } else {
+    *out_deadline_100ns = now_100ns + delta;
+  }
+  return true;
+}
+
+int64_t DokanCoreCalcRelativeDueTime100ns(uint64_t now_100ns,
+                                          uint64_t deadline_100ns) {
+  if (deadline_100ns == 0u) {
+    return 0;
+  }
+  uint64_t remaining =
+      (deadline_100ns > now_100ns) ? (deadline_100ns - now_100ns) : 1ull;
+  if (remaining > (uint64_t)INT64_MAX) {
+    remaining = (uint64_t)INT64_MAX;
+  }
+  return -((int64_t)remaining);
+}

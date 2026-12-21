@@ -3392,5 +3392,440 @@ TEST(CancelSuite, ResumedReadAfterOplockBreakHonorsExclusiveByteRangeLock) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+constexpr UCHAR kRawIrpMjCreate = 0x00u;
+constexpr UCHAR kRawIrpMjClose = 0x02u;
+constexpr UCHAR kRawIrpMjCleanup = 0x12u;
+constexpr ULONG kRawFileOpened = 1u;
+
+bool ExtractCreateEventFileName(const EVENT_CONTEXT *ev,
+                                std::wstring *name_out) {
+  const ULONG ev_len = ev->Length;
+  const ULONG name_len = ev->Operation.Create.FileNameLength;
+  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
+  if ((name_len % sizeof(WCHAR)) != 0 || ev_len < create_offset ||
+      rel_offset > ev_len - create_offset ||
+      name_len > ev_len - create_offset - rel_offset) {
+    return false;
+  }
+  name_out->assign(name_len / sizeof(WCHAR), L'\0');
+  if (name_len > 0) {
+    const auto *src =
+        reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+    std::memcpy(name_out->data(), src, name_len);
+  }
+  return true;
+}
+
+bool EqualsIgnoreCaseWide(std::wstring_view actual,
+                          std::wstring_view expected) {
+  if (actual.size() != expected.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < actual.size(); ++i) {
+    WCHAR a = actual[i];
+    WCHAR b = expected[i];
+    if (a >= L'a' && a <= L'z') {
+      a = static_cast<WCHAR>(a - L'a' + L'A');
+    }
+    if (b >= L'a' && b <= L'z') {
+      b = static_cast<WCHAR>(b - L'a' + L'A');
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void HandleRawEventNoKeepalive(HANDLE disk, const EVENT_CONTEXT *ev,
+                               HANDLE create_entered, DWORD timeout_ms) {
+  if (ev->MajorFunction == kRawIrpMjClose) {
+    return;
+  }
+  EVENT_INFORMATION reply{};
+  reply.StructSize = sizeof(reply);
+  reply.SerialNumber = ev->SerialNumber;
+  reply.Context = ev->Context;
+  reply.Status = STATUS_NOT_IMPLEMENTED;
+
+  if (ev->MajorFunction == kRawIrpMjCreate) {
+    std::wstring name;
+    if (ExtractCreateEventFileName(ev, &name) &&
+        EqualsIgnoreCaseWide(name, L"\\CANCEL_NO_KEEPALIVE.BIN")) {
+      ::SetEvent(create_entered);
+      return;
+    }
+    reply.Status = STATUS_SUCCESS;
+    reply.Context = 1;
+    reply.Operation.Create.Information = kRawFileOpened;
+  } else if (ev->MajorFunction == kRawIrpMjCleanup) {
+    reply.Status = STATUS_SUCCESS;
+  }
+  static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                                     sizeof(reply), nullptr, 0, timeout_ms));
+}
+
+struct RawNoKeepaliveState {
+  fstest::core::UniqueHandle pump_disk;
+  fstest::core::UniqueHandle create_entered;
+  fstest::core::UniqueHandle create_done;
+  std::atomic<bool> stop{false};
+  std::atomic<DWORD> create_err{ERROR_SUCCESS};
+};
+
+void RunRawNoKeepalivePullLoop(
+    const std::shared_ptr<RawNoKeepaliveState> &state, DWORD timeout_ms) {
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = 200;
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 4u, 0);
+
+  while (!state->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome pull =
+        SendFsctlBounded(state->pump_disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                         &pull_in, sizeof(pull_in), out_buf.data(),
+                         static_cast<ULONG>(out_buf.size()), timeout_ms);
+    if (!pull.ok()) {
+      break;
+    }
+    if (!pull.succeeded_strict() || pull.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    size_t offset = 0;
+    while (offset + sizeof(EVENT_CONTEXT) <= pull.information) {
+      const auto *ev =
+          reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data() + offset);
+      if (ev->Length < sizeof(EVENT_CONTEXT) ||
+          ev->Length > pull.information - offset) {
+        break;
+      }
+      HandleRawEventNoKeepalive(state->pump_disk.get(), ev,
+                                state->create_entered.get(), timeout_ms);
+      offset += ev->Length;
+    }
+  }
+}
+
+TEST(CancelSuite, CancelSynchronousCreateWithoutKeepaliveDoesNotUnmount) {
+  const auto &os = fstest::core::GetOsInfo();
+  if (!os.version_probe_error.empty()) {
+    RecordFatalSetupFailure();
+    FAIL() << "Failed to query OS build: " << os.version_probe_error;
+  }
+  if (os.build == fstest::core::kBuildWin11_24H2) {
+    GTEST_SKIP() << "Skipped on build 26100 due to GAP-02 (#1497) synchronous "
+                    "create cancel delivery stall";
+  }
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  // Start a raw volume without calling FSCTL_ACTIVATE_KEEPALIVE so
+  // Dcb->KeepAliveFileObject remains NULL.
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  // Arm Vcb->HasEventWait synchronously before opening any file so
+  // DokanDispatchCreate never takes the pre-start dummy-handle path.
+  EVENT_INFORMATION arm_probe{};
+  arm_probe.StructSize = sizeof(arm_probe);
+  arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  const FsctlOutcome armed =
+      SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                       &arm_probe, sizeof(arm_probe), nullptr, 0, timeout_ms);
+  ASSERT_TRUE(armed.succeeded_strict())
+      << "Failed to arm HasEventWait: "
+      << fstest::core::FormatNtStatus(armed.status);
+
+  auto state = std::make_shared<RawNoKeepaliveState>();
+  auto pump_open = OpenNtObject(
+      KernelDeviceToNtPath(session.info().device_name),
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      /*create_options=*/0);
+  ASSERT_TRUE(pump_open.ok()) << fstest::core::FormatNtStatus(pump_open.status);
+  state->pump_disk = std::move(*pump_open.value);
+  state->create_entered.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                             /*bInitialState=*/FALSE, nullptr));
+  state->create_done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                          /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(state->create_entered.valid() && state->create_done.valid());
+
+  const std::wstring cancel_path =
+      slot.mount_point() + L"\\cancel_no_keepalive.bin";
+  const std::wstring probe_path =
+      slot.mount_point() + L"\\post_cancel_open.bin";
+
+  {
+    ScopedWorker pull_worker(timeout_ms);
+    ScopedWorker create_worker(timeout_ms);
+    RawSessionStopGuard stop_guard(
+        &session, std::shared_ptr<std::atomic<bool>>(state, &state->stop),
+        timeout_ms);
+
+    ASSERT_TRUE(pull_worker.Start(
+        [state, timeout_ms] { RunRawNoKeepalivePullLoop(state, timeout_ms); }));
+
+    ASSERT_TRUE(create_worker.Start([cancel_path, state] {
+      ::SetLastError(ERROR_SUCCESS);
+      fstest::core::UniqueHandle h(
+          ::CreateFileW(cancel_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      state->create_err.store(h.valid() ? ERROR_SUCCESS : ::GetLastError(),
+                              std::memory_order_release);
+      ::SetEvent(state->create_done.get());
+    }));
+
+    ASSERT_EQ(::WaitForSingleObject(state->create_entered.get(), timeout_ms),
+              WAIT_OBJECT_0);
+    const auto cancel_res = CancelSyncUntilDone(
+        create_worker.native_handle(), state->create_done.get(), timeout_ms);
+    ASSERT_TRUE(cancel_res);
+    ASSERT_TRUE(create_worker.Join(timeout_ms));
+    EXPECT_EQ(state->create_err.load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+
+    // Wait across a negative-wait window so any regressed asynchronous
+    // DokanDeferredReleaseWorkItem unmount would be observed before probing.
+    EXPECT_FALSE(WaitUntilMountAbsent(slot.mount_point(),
+                                      GetTestConfig().negative_wait_ms))
+        << "Volume unmounted asynchronously after canceled Create without "
+           "keepalive";
+    EXPECT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
+        << error;
+    fstest::core::UniqueHandle probe(
+        ::CreateFileW(probe_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(probe.valid())
+        << "Volume failed subsequent open after canceled Create without "
+           "keepalive: "
+        << fstest::core::FormatWin32Error(::GetLastError());
+    probe.reset();
+
+    state->stop.store(true, std::memory_order_release);
+    stop_guard.ReleaseNow();
+    ASSERT_TRUE(pull_worker.Join(timeout_ms));
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+struct CancelResetRaceState {
+  fstest::core::UniqueHandle entered;
+  fstest::core::UniqueHandle done;
+  fstest::core::UniqueHandle hook_exited;
+  std::atomic<bool> stop_reset{false};
+  std::atomic<bool> hook_entered{false};
+  std::atomic<bool> safety_timeout_hit{false};
+  std::atomic<int> reset_calls{0};
+  std::atomic<NTSTATUS> result_status{STATUS_SUCCESS};
+  std::atomic<ULONG_PTR> result_info{99u};
+};
+
+struct AtomicBoolSetGuard {
+  std::shared_ptr<CancelResetRaceState> state;
+  ~AtomicBoolSetGuard() {
+    if (state) {
+      state->stop_reset.store(true, std::memory_order_release);
+    }
+  }
+};
+
+struct EventSignalGuard {
+  HANDLE event = nullptr;
+  ~EventSignalGuard() {
+    if (event != nullptr) {
+      ::SetEvent(event);
+    }
+  }
+};
+
+void RunCancelResetTimeoutRaceIteration(
+    const ScopedMount &mount, const std::shared_ptr<ControllableFs> &fs,
+    int iteration, DWORD timeout_ms) {
+  SCOPED_TRACE(iteration);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const DWORD safety_ms = ClampGateSafetyTimeoutMs(timeout_ms);
+  const std::wstring leaf =
+      L"cancel_reset_race_" + std::to_wstring(iteration) + L".bin";
+  const std::wstring key =
+      L"\\CANCEL_RESET_RACE_" + std::to_wstring(iteration) + L".BIN";
+  const std::wstring nt_path =
+      fstest::core::VerbatimToNtPath(mount.Path(leaf.c_str()));
+
+  auto state = std::make_shared<CancelResetRaceState>();
+  state->entered.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  state->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                   /*bInitialState=*/FALSE, nullptr));
+  state->hook_exited.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                          /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(state->entered.valid() && state->done.valid() &&
+              state->hook_exited.valid());
+
+  ScopedClearHooks clear_hooks{fs};
+  AtomicBoolSetGuard stop_guard{state};
+  fs->SetHook(FsOp::kCreate, [key, self_pid, safety_ms, state](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        ctx.normalized_path != key) {
+      return false;
+    }
+    EventSignalGuard exit_guard{state->hook_exited.get()};
+    state->hook_entered.store(true, std::memory_order_release);
+    if (GetDokanApi().ResetTimeout(/*timeout=*/60000u, ctx.file_info) !=
+        FALSE) {
+      state->reset_calls.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ::SetEvent(state->entered.get());
+    const ULONGLONG deadline = ::GetTickCount64() + safety_ms;
+    while (!state->stop_reset.load(std::memory_order_acquire)) {
+      if (::GetTickCount64() >= deadline) {
+        state->safety_timeout_hit.store(true, std::memory_order_release);
+        break;
+      }
+      if (GetDokanApi().ResetTimeout(/*timeout=*/60000u, ctx.file_info) !=
+          FALSE) {
+        state->reset_calls.fetch_add(1, std::memory_order_acq_rel);
+      }
+      ::SwitchToThread();
+    }
+    return false;
+  });
+
+  ScopedWorker opener(timeout_ms);
+  ASSERT_TRUE(opener.Start([nt_path, state] {
+    auto res =
+        OpenNtObject(nt_path, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    state->result_status.store(res.status, std::memory_order_release);
+    state->result_info.store(res.information, std::memory_order_release);
+    ::SetEvent(state->done.get());
+  }));
+
+  const DWORD entered_rc =
+      ::WaitForSingleObject(state->entered.get(), timeout_ms);
+  ::testing::AssertionResult cancel_res = ::testing::AssertionFailure()
+                                          << "Create callback was never "
+                                             "entered";
+  if (entered_rc == WAIT_OBJECT_0) {
+    cancel_res = CancelSyncUntilDone(opener.native_handle(), state->done.get(),
+                                     timeout_ms);
+  }
+  state->stop_reset.store(true, std::memory_order_release);
+  const bool joined = opener.Join(timeout_ms);
+  if (state->hook_entered.load(std::memory_order_acquire)) {
+    EXPECT_EQ(::WaitForSingleObject(state->hook_exited.get(), timeout_ms),
+              WAIT_OBJECT_0);
+  }
+  fs->ClearHooks();
+
+  ASSERT_TRUE(cancel_res);
+  ASSERT_TRUE(joined);
+  EXPECT_FALSE(state->safety_timeout_hit.load(std::memory_order_acquire));
+  EXPECT_GT(state->reset_calls.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(state->result_status.load(std::memory_order_acquire),
+            STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(
+             state->result_status.load(std::memory_order_acquire));
+  EXPECT_EQ(state->result_info.load(std::memory_order_acquire), 0u);
+}
+
+TEST(CancelSuite, ResetTimeoutDoesNotMaskCanceledCreate) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create();
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Control: ordinary non-canceled Create timeout returns
+  // STATUS_INSUFFICIENT_RESOURCES with information 0.
+  {
+    auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+    ASSERT_TRUE(gate->valid());
+    fs->TrackGate(gate);
+    auto reset_ok = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kCreate, [gate, reset_ok, self_pid](const OpContext &ctx,
+                                                          NTSTATUS *) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\CREATE_TIMEOUT_CONTROL.BIN") {
+        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        gate->Enter();
+      }
+      return false;
+    });
+
+    const std::wstring control_nt = fstest::core::VerbatimToNtPath(
+        mount.Path(L"create_timeout_control.bin"));
+    auto status_out = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+    auto info_out = std::make_shared<std::atomic<ULONG_PTR>>(99u);
+    ScopedWorker opener(wait_ms);
+    GateReleaseGuard gate_guard{gate};
+    ASSERT_TRUE(opener.Start([control_nt, status_out, info_out] {
+      auto res =
+          OpenNtObject(control_nt, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+                       FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+      status_out->store(res.status, std::memory_order_release);
+      info_out->store(res.information, std::memory_order_release);
+    }));
+
+    const bool entered = gate->WaitForEntries(1, wait_ms);
+    const bool joined = entered && opener.Join(wait_ms);
+    gate->ReleaseAll();
+    EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+    fs->ClearHooks();
+    if (!joined) {
+      ASSERT_TRUE(opener.Join(wait_ms));
+    }
+    ASSERT_TRUE(entered);
+    EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+    EXPECT_EQ(status_out->load(std::memory_order_acquire),
+              STATUS_INSUFFICIENT_RESOURCES)
+        << fstest::core::FormatNtStatus(
+               status_out->load(std::memory_order_acquire));
+    EXPECT_EQ(info_out->load(std::memory_order_acquire), 0u);
+  }
+
+  const auto &os = fstest::core::GetOsInfo();
+  if (!os.version_probe_error.empty()) {
+    ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+    RecordFatalSetupFailure();
+    FAIL() << "Failed to query OS build: " << os.version_probe_error;
+  }
+  if (os.build == fstest::core::kBuildWin11_24H2) {
+    ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+    GTEST_SKIP() << "Skipped cancel/reset race on build 26100 due to GAP-02 "
+                    "(#1497) synchronous create cancel delivery stall";
+  }
+
+  // Cap at 8 iterations so large --iterations stress runs stay bounded while
+  // still honoring smaller --iterations values (including --iterations=1).
+  const int race_iters = std::min(GetTestConfig().iterations, 8);
+  for (int i = 0; i < race_iters; ++i) {
+    ASSERT_NO_FATAL_FAILURE(
+        RunCancelResetTimeoutRaceIteration(mount, fs, i, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_reset_cancel_race.txt"));
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

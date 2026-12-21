@@ -50,6 +50,52 @@ bool DokanCoreCalcExtendOutput(uint32_t provided_size, size_t used_size,
 bool DokanCoreCalcPartialUtf16Copy(uint32_t provided_size, size_t dest_offset,
                                    size_t str_bytes, size_t *copy_bytes);
 
+typedef enum _DOKAN_CORE_SWEEP_ACTION {
+  DokanCoreSweepKeep = 0,
+  DokanCoreSweepCancel = 1,
+  DokanCoreSweepExpireAsyncFailure = 2,
+  DokanCoreSweepExpireTimeout = 3,
+} DOKAN_CORE_SWEEP_ACTION;
+
+// Classifies a pending IRP entry during a timeout sweep.
+// - `forced_canceled` always yields `DokanCoreSweepCancel` (even when
+//   `skip_tick_expiry` is true or `now_ticks < deadline_ticks`) and does not
+//   count toward pre-keepalive unmount.
+// - `!async_status_is_success` (when not `forced_canceled`) yields
+//   `DokanCoreSweepExpireAsyncFailure` and does not count toward pre-keepalive
+//   unmount.
+// - Genuine timeout (`!skip_tick_expiry && async_status_is_success &&
+//   !forced_canceled && now_ticks >= deadline_ticks`) yields
+//   `DokanCoreSweepExpireTimeout` (the sole action that counts toward
+//   pre-keepalive unmount).
+// - Otherwise yields `DokanCoreSweepKeep`.
+DOKAN_CORE_SWEEP_ACTION DokanCoreClassifyPendingEntry(
+    bool async_status_is_success, bool forced_canceled, bool skip_tick_expiry,
+    uint64_t now_ticks, uint64_t deadline_ticks);
+
+// Computes a 64-bit tick deadline from `current_ticks` plus `timeout_ms`
+// clamped to `max_timeout_ms`, converted using `time_increment_100ns`
+// (100-ns units per tick). Saturates at `UINT64_MAX` on addition overflow.
+// Returns false if `out_deadline_ticks == NULL` or `time_increment_100ns == 0`.
+bool DokanCoreCalcTimeoutTicks(uint64_t current_ticks, uint32_t timeout_ms,
+                               uint32_t max_timeout_ms,
+                               uint32_t time_increment_100ns,
+                               uint64_t *out_deadline_ticks);
+
+// Computes a 100-ns pull-timer deadline from `now_100ns` and `wait_timeout_ms`,
+// preserving `0` as an infinite wait and saturating at `UINT64_MAX`.
+// Returns false if `out_deadline_100ns == NULL`.
+bool DokanCoreCalcPullDeadline(uint64_t now_100ns, uint32_t wait_timeout_ms,
+                               uint64_t *out_deadline_100ns);
+
+// Computes a negative relative 100-ns due time for `KeSetTimer` from
+// `now_100ns` and `deadline_100ns`. Returns `0` when `deadline_100ns == 0`
+// (meaning do not arm; callers must not pass `0` to `KeSetTimer`), returns `-1`
+// when already due (`deadline_100ns <= now_100ns`), and clamps large deltas to
+// `-INT64_MAX`.
+int64_t DokanCoreCalcRelativeDueTime100ns(uint64_t now_100ns,
+                                          uint64_t deadline_100ns);
+
 #ifdef __cplusplus
 }
 #endif
