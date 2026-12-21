@@ -507,6 +507,8 @@ function Add-IfsTestCleanupWarning {
     $State.CleanupWarnings.Add($warnObj)
 }
 
+$script:IfsTestReservedSyntheticStatuses = @('E0000018')
+
 function Add-IfsTestBlockValidationErrors {
     param(
         [Parameter(Mandatory = $true)][hashtable]$State,
@@ -515,6 +517,8 @@ function Add-IfsTestBlockValidationErrors {
         [Parameter(Mandatory = $true)][string]$EffectiveTest,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$StatusRaw,
         [Parameter(Mandatory = $true)][bool]$StatusMalformed,
+        [Parameter(Mandatory = $true)][string]$StatusCode,
+        [bool]$IsSyntheticStatus = $false,
         [AllowNull()][AllowEmptyCollection()][string[]]$DuplicateErrors = @()
     )
 
@@ -523,6 +527,8 @@ function Add-IfsTestBlockValidationErrors {
     }
     if ($StatusMalformed) {
         $State.MalformedBlocks.Add("${TestId}: malformed or missing Status field ('$StatusRaw').")
+    } elseif (-not $IsSyntheticStatus -and ($script:IfsTestReservedSyntheticStatuses -ccontains $StatusCode)) {
+        $State.MalformedBlocks.Add("${TestId}: raw block uses reserved synthetic status '$StatusCode' (Status=$StatusRaw).")
     } elseif ($EffectiveGroup -eq '<unknown>' -or $EffectiveTest -eq '<unknown>') {
         $State.MalformedBlocks.Add("${TestId}: record missing Group or Test name (Status=$StatusRaw).")
     } elseif ($EffectiveTest -cnotmatch '\A[A-Za-z0-9_]+\z') {
@@ -671,6 +677,40 @@ function Add-IfsTestGroupTracking {
     }
 }
 
+function Get-IfsTestKnownMalformedRecord {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$TestName,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Group,
+        [Parameter(Mandatory = $true)][hashtable]$StatusInfo,
+        [Parameter(Mandatory = $true)][bool]$HasDupErrors,
+        [Parameter(Mandatory = $true)][bool]$HasCreateProcHit,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$FieldMap
+    )
+
+    if ($HasDupErrors -or $HasCreateProcHit -or $TestName -ne '' -or
+        -not $FieldMap.ContainsKey('Group') -or $Group -ne '' -or
+        $StatusInfo.Code -cne '00000000' -or $StatusInfo.Name -cne 'IFSTEST_SUCCESS') {
+        return $null
+    }
+    $desc = if ($FieldMap.ContainsKey('Description')) { $FieldMap['Description'].Trim() } else { '' }
+    # HLK ifstest.exe (oplocks.dll) emits blank Test/Group and Status=00000000
+    # when OplockSetInfoBreakTest fails with {Msg# oplocks!stinfbrk!18}.
+    # Map it back to OpLocks.OplockSetInfoBreakTest with a reserved synthetic
+    # non-passing status (E0000018) so baselines pin it explicitly without
+    # colliding with real HLK C00000xx status codes or aborting as malformed.
+    if ($desc -cmatch '\A\{Msg#\s*oplocks!stinfbrk!18\}\s+Acknowledge of break from\s+Batch Oplock to Level 2 did not return pending\.?\z') {
+        return @{
+            Group      = 'OpLocks'
+            TestName   = 'OplockSetInfoBreakTest'
+            TestToken  = 'OplockSetInfoBreakTest'
+            StatusCode = 'E0000018'
+            StatusName = 'IFSTEST_MALFORMED_STINFBRK_18'
+            StatusRaw  = 'E0000018 (IFSTEST_MALFORMED_STINFBRK_18)'
+        }
+    }
+    return $null
+}
+
 function Invoke-IfsTestRecordFlush {
     param(
         [AllowNull()][hashtable]$Block,
@@ -701,16 +741,30 @@ function Invoke-IfsTestRecordFlush {
         return
     }
 
-    $id = Get-IfsTestRecordIdentity -Group $group -TestName $testName -TestToken $Block.TestToken
+    $testToken = $Block.TestToken
+    $isSyntheticStatus = $false
+    $malformedOverride = Get-IfsTestKnownMalformedRecord -TestName $testName -Group $group -StatusInfo $statusInfo -HasDupErrors $hasDupErrors -HasCreateProcHit ([bool]$Block.HasCreateProcHit) -FieldMap $fieldMap
+    if ($null -ne $malformedOverride) {
+        $group = $malformedOverride.Group
+        $testName = $malformedOverride.TestName
+        $testToken = $malformedOverride.TestToken
+        $statusRaw = $malformedOverride.StatusRaw
+        $statusInfo = @{ Code = $malformedOverride.StatusCode; Name = $malformedOverride.StatusName; Malformed = $false }
+        $isSyntheticStatus = $true
+    }
+
+    $id = Get-IfsTestRecordIdentity -Group $group -TestName $testName -TestToken $testToken
 
     $valArgs = @{
-        State           = $State
-        TestId          = $id.TestId
-        EffectiveGroup  = $id.EffectiveGroup
-        EffectiveTest   = $id.EffectiveTest
-        StatusRaw       = $statusRaw
-        StatusMalformed = $statusInfo.Malformed
-        DuplicateErrors = $parsedFields.DuplicateErrors
+        State             = $State
+        TestId            = $id.TestId
+        EffectiveGroup    = $id.EffectiveGroup
+        EffectiveTest     = $id.EffectiveTest
+        StatusRaw         = $statusRaw
+        StatusMalformed   = $statusInfo.Malformed
+        StatusCode        = $statusInfo.Code
+        IsSyntheticStatus = $isSyntheticStatus
+        DuplicateErrors   = $parsedFields.DuplicateErrors
     }
     Add-IfsTestBlockValidationErrors @valArgs
 

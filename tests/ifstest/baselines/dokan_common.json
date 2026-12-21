@@ -126,9 +126,9 @@
           "allow_xpass": true
         },
         "OpLocks.OplockSetInfoBreakTest": {
-          "reason": "dokan3.sys evaluates share access before breaking the active oplock on a conflicting Delete open, returning NTSTATUS STATUS_SHARING_VIOLATION (0xC0000043; IFSTest status C0000025) (#1456)",
+          "reason": "After eliminating the create-retry STATUS_SHARING_VIOLATION self-conflict (stinfbrk!29), OplockSetInfoBreakTest advances to stinfbrk!18 (Acknowledge of break from Batch Oplock to Level 2 did not return pending), which HLK ifstest.exe emits with blank Test/Group and Status=00000000 (normalized to reserved synthetic status E0000018 by scripts/ifstest_baseline.ps1) (#1456)",
           "expected_statuses": [
-            "C0000025"
+            "E0000018"
           ]
         },
         "OpenCreateGeneral.OpenVolumeTest": {
