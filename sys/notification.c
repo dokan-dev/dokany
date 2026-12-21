@@ -42,6 +42,7 @@ FSCTL_EVENT_PROCESS_N_PULL:
     DokanEnqueueOrPullEvents -> DokanPullEventsLocked
 */
 
+#include "core/irp_math.h"
 #include "core/path_rules.h"
 #include "core/wire_validate.h"
 #include "dokan.h"
@@ -167,12 +168,8 @@ static VOID DokanArmPullTimerLocked(__inout PDokanDCB Dcb, __in ULONGLONG Now,
   if (Dcb->PullTimerDeadline != 0 && Dcb->PullTimerDeadline <= Deadline) {
     return;
   }
-  ULONGLONG remaining = (Deadline > Now) ? (Deadline - Now) : 1ULL;
-  if (remaining > (ULONGLONG)MAXLONGLONG) {
-    remaining = (ULONGLONG)MAXLONGLONG;
-  }
   LARGE_INTEGER dueTime;
-  dueTime.QuadPart = -((LONGLONG)remaining);
+  dueTime.QuadPart = (LONGLONG)DokanCoreCalcRelativeDueTime100ns(Now, Deadline);
   Dcb->PullTimerDeadline = Deadline;
   KeSetTimer(&Dcb->PullTimeoutTimer, dueTime, &Dcb->PullTimeoutDpc);
 }
@@ -228,8 +225,7 @@ static NTSTATUS DokanPullCsqInsertIrpEx(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
   ULONGLONG deadline = 0;
   if (ctx->WaitTimeoutMs != 0) {
     ULONGLONG now = KeQueryUnbiasedInterruptTime();
-    ULONGLONG delta = (ULONGLONG)ctx->WaitTimeoutMs * 10000ULL;
-    deadline = (delta >= MAXULONGLONG - now) ? MAXULONGLONG : (now + delta);
+    (void)DokanCoreCalcPullDeadline(now, ctx->WaitTimeoutMs, &deadline);
     DokanArmPullTimerLocked(dcb, now, deadline);
   }
   DokanSetPullIrpDeadline(Irp, deadline);

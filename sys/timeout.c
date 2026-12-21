@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/irp_math.h"
 #include "dokan.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
@@ -72,20 +73,34 @@ VOID DokanUnmount(__in_opt PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG("End");
 }
 
-NTSTATUS
-ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
+static NTSTATUS DokanGetSweepCompletionStatus(__in PIRP_ENTRY IrpEntry) {
+  PIO_STACK_LOCATION irpSp = IrpEntry->RequestContext.IrpSp;
+  if (irpSp->MajorFunction != IRP_MJ_CREATE) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  BOOLEAN canceled = IrpEntry->RequestContext.ForcedCanceled ||
+                     IrpEntry->AsyncStatus == STATUS_CANCELLED;
+  PFILE_OBJECT fileObject = irpSp->FileObject;
+  if (fileObject != NULL) {
+    PDokanCCB ccb = fileObject->FsContext2;
+    if (ccb != NULL && GetIdentifierType(ccb) == CCB) {
+      OplockDebugRecordFlag(ccb->Fcb,
+                            canceled ? DOKAN_OPLOCK_DEBUG_CANCELED_CREATE
+                                     : DOKAN_OPLOCK_DEBUG_TIMED_OUT_CREATE);
+    }
+  }
+  return canceled ? STATUS_CANCELLED : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static BOOLEAN DokanCollectExpiredPendingIrps(
+    __in PDokanDCB Dcb, __in BOOLEAN SkipTickExpiry,
+    __inout PLIST_ENTRY CompleteList) {
   KIRQL oldIrql;
   PLIST_ENTRY thisEntry, nextEntry, listHead;
   PIRP_ENTRY irpEntry;
   LARGE_INTEGER tickCount;
-  LIST_ENTRY completeList;
-  LIST_ENTRY deferredList;
   PIRP irp;
-  BOOLEAN shouldUnmount = FALSE;
-  DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
-
-  DOKAN_LOG("Start");
-  InitializeListHead(&completeList);
+  BOOLEAN hasTimedOutIrp = FALSE;
 
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   KeAcquireSpinLock(&Dcb->PendingIrp.ListLock, &oldIrql);
@@ -94,7 +109,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
   if (IsListEmpty(&Dcb->PendingIrp.ListHead)) {
     KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
     DOKAN_LOG("IrpQueue is Empty");
-    return STATUS_SUCCESS;
+    return FALSE;
   }
 
   KeQueryTickCount(&tickCount);
@@ -109,13 +124,12 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
 
     irpEntry = CONTAINING_RECORD(thisEntry, IRP_ENTRY, ListEntry);
 
-    // If an async operation (like an oplock break or CancelIoEx call from user
-    // mode) has set the AsyncStatus to a failure status, then we clean up that
-    // IRP as if it had timed out but use the status. The normal way an IRP gets
-    // timed out is by its TickCount being too long ago. Continuing here means
-    // the IRP is not eligible for cleanup in either way.
-    if (irpEntry->AsyncStatus == STATUS_SUCCESS &&
-        tickCount.QuadPart < irpEntry->TickCount.QuadPart) {
+    const DOKAN_CORE_SWEEP_ACTION action = DokanCoreClassifyPendingEntry(
+        irpEntry->AsyncStatus == STATUS_SUCCESS,
+        irpEntry->RequestContext.ForcedCanceled != FALSE,
+        SkipTickExpiry != FALSE, (uint64_t)tickCount.QuadPart,
+        (uint64_t)irpEntry->TickCount.QuadPart);
+    if (action == DokanCoreSweepKeep) {
       continue;
     }
 
@@ -151,18 +165,39 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
     // Prevent possible future runs of the cancel routine from doing anything.
     irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
 
-    InsertTailList(&completeList, &irpEntry->ListEntry);
+    if (action == DokanCoreSweepExpireTimeout) {
+      hasTimedOutIrp = TRUE;
+    }
+    InsertTailList(CompleteList, &irpEntry->ListEntry);
   }
 
   if (IsListEmpty(&Dcb->PendingIrp.ListHead)) {
     KeClearEvent(&Dcb->PendingIrp.NotEmpty);
   }
   KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
+  return hasTimedOutIrp;
+}
+
+NTSTATUS
+ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb, __in BOOLEAN SkipTickExpiry) {
+  PLIST_ENTRY listHead;
+  PIRP_ENTRY irpEntry;
+  LIST_ENTRY completeList;
+  LIST_ENTRY deferredList;
+  BOOLEAN hasTimedOutIrp = FALSE;
+  BOOLEAN shouldUnmount = FALSE;
+  DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
+
+  DOKAN_LOG("Start");
+  InitializeListHead(&completeList);
+
+  hasTimedOutIrp =
+      DokanCollectExpiredPendingIrps(Dcb, SkipTickExpiry, &completeList);
 
   BOOLEAN isKeepaliveActive =
       ReadPointerAcquire((PVOID const volatile *)&Dcb->KeepAliveFileObject) !=
       NULL;
-  shouldUnmount = !isKeepaliveActive && !IsListEmpty(&completeList);
+  shouldUnmount = !isKeepaliveActive && hasTimedOutIrp;
   InitializeListHead(&deferredList);
   // Drain lock-free paging I/O synchronously first, then defer CREATE/CLEANUP
   // via CancelWorkItem so the sole timeout thread never wedges on
@@ -193,23 +228,8 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb) {
         DokanGetMajorFunctionStr(irpSp->MajorFunction),
         DokanGetMinorFunctionStr(irpSp->MajorFunction, irpSp->MinorFunction),
         irpSp->FileObject);
-    NTSTATUS cancelStatus = STATUS_INSUFFICIENT_RESOURCES;
-    if (irpSp->MajorFunction == IRP_MJ_CREATE) {
-      BOOLEAN canceled = (irpEntry->TickCount.QuadPart == 0);
-      PFILE_OBJECT fileObject = irpSp->FileObject;
-      if (fileObject != NULL) {
-        PDokanCCB ccb = fileObject->FsContext2;
-        if (ccb != NULL && GetIdentifierType(ccb) == CCB) {
-          OplockDebugRecordFlag(ccb->Fcb,
-                                canceled ? DOKAN_OPLOCK_DEBUG_CANCELED_CREATE
-                                         : DOKAN_OPLOCK_DEBUG_TIMED_OUT_CREATE);
-        }
-      }
-      if (canceled) {
-        cancelStatus = STATUS_CANCELLED;
-      }
-    }
-    DokanQueueAsyncCancelPendingIrp(irpEntry, cancelStatus);
+    DokanQueueAsyncCancelPendingIrp(irpEntry,
+                                    DokanGetSweepCompletionStatus(irpEntry));
   }
 
   if (shouldUnmount) {
@@ -267,7 +287,10 @@ DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext) {
       continue;
     }
 
-    DokanUpdateTimeout(&irpEntry->TickCount, timeout);
+    if (!irpEntry->RequestContext.ForcedCanceled &&
+        irpEntry->AsyncStatus == STATUS_SUCCESS) {
+      DokanUpdateTimeout(&irpEntry->TickCount, timeout);
+    }
     break;
   }
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
@@ -322,10 +345,13 @@ Routine Description:
       // means the system was in sleep mode.
       KeQuerySystemTime(&CurrentTime);
       if ((CurrentTime.QuadPart - LastTime.QuadPart) >
-          ((DOKAN_CHECK_INTERVAL + 2000) * 10000)) {
+          ((LONGLONG)(DOKAN_CHECK_INTERVAL + 2000) * 10000LL)) {
         DokanLogInfo(&logger, L"Wake from sleep detected.");
+        // Defer tick-based expiry for one sweep after a wall-clock jump, while
+        // still draining forced-canceled and async-failed entries immediately.
+        ReleaseTimeoutPendingIrp(Dcb, /*SkipTickExpiry=*/TRUE);
       } else {
-        ReleaseTimeoutPendingIrp(Dcb);
+        ReleaseTimeoutPendingIrp(Dcb, /*SkipTickExpiry=*/FALSE);
       }
       KeQuerySystemTime(&LastTime);
     }
@@ -358,6 +384,11 @@ Routine Description:
 }
 
 VOID DokanUpdateTimeout(__out PLARGE_INTEGER TickCount, __in ULONG Timeout) {
-  KeQueryTickCount(TickCount);
-  TickCount->QuadPart += Timeout * 1000 * 10 / KeQueryTimeIncrement();
+  LARGE_INTEGER now;
+  uint64_t deadline = 0;
+  KeQueryTickCount(&now);
+  (void)DokanCoreCalcTimeoutTicks((uint64_t)now.QuadPart, Timeout,
+                                  DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX,
+                                  KeQueryTimeIncrement(), &deadline);
+  TickCount->QuadPart = (LONGLONG)deadline;
 }

@@ -111,7 +111,10 @@ On Windows build `26100` (Windows Server 2025 in CI; the `os_min_build` /
 `ZwCreateFile` does not abort the pending create promptly; the caller waits for
 the full 15 s Dokan IRP timeout (`ERROR_NO_SYSTEM_RESOURCES`). The test still
 executes live on build `26100` and remains strict on builds `14393`, `17763`,
-`20348`, and `26200`.
+`20348`, and `26200`. `CancelSuite.CancelSynchronousCreateWithoutKeepaliveDoesNotUnmount`
+and the cancel/reset race subcase of
+`CancelSuite.ResetTimeoutDoesNotMaskCanceledCreate` also call runtime
+`GTEST_SKIP()` on build `26100` for the same reason.
 
 <!-- markdownlint-disable MD013 -->
 
