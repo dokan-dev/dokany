@@ -98,7 +98,7 @@ static BOOLEAN DokanCollectExpiredPendingIrps(
   KIRQL oldIrql;
   PLIST_ENTRY thisEntry, nextEntry, listHead;
   PIRP_ENTRY irpEntry;
-  LARGE_INTEGER tickCount;
+  LARGE_INTEGER tickCount = {0};
   PIRP irp;
   BOOLEAN hasTimedOutIrp = FALSE;
 
@@ -384,7 +384,7 @@ Routine Description:
 }
 
 VOID DokanUpdateTimeout(__out PLARGE_INTEGER TickCount, __in ULONG Timeout) {
-  LARGE_INTEGER now;
+  LARGE_INTEGER now = {0};
   uint64_t deadline = 0;
   KeQueryTickCount(&now);
   (void)DokanCoreCalcTimeoutTicks((uint64_t)now.QuadPart, Timeout,
