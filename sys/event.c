@@ -27,10 +27,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/mountmgr.h"
 #include "util/str.h"
 
-#ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, DokanOplockComplete)
-#endif
-
 static _Ret_maybenull_ PDOKAN_GLOBAL
 DokanGetRequestGlobal(__in const REQUEST_CONTEXT *RequestContext) {
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -363,13 +359,49 @@ static VOID DokanCompleteFailedOplockIrp(__in_opt PVOID Context, __in PIRP Irp,
   DokanCompleteIrpRequest(Irp, Status);
 }
 
+// Rechecks kernel byte-range locks when a non-paging IRP_MJ_READ resumes from
+// an oplock break (DokanDispatchRead skipped FsRtlCheckLockForReadAccess when
+// DokanCheckOplock returned STATUS_PENDING). No FCB ERESOURCE is acquired here
+// because STATUS_SUCCESS resumes run inline under the ACK or cleanup thread's
+// FCB lock at <= APC_LEVEL (only non-success cancel completions arrive at
+// elevated IRQL and exit before this helper).
+static NTSTATUS DokanCheckResumedOplockReadLock(
+    __in const REQUEST_CONTEXT *RequestContext, __in PIRP Irp) {
+  if (RequestContext->IrpSp->MajorFunction != IRP_MJ_READ ||
+      FlagOn(Irp->Flags, IRP_PAGING_IO) || RequestContext->Dcb == NULL ||
+      RequestContext->Dcb->FileLockInUserMode) {
+    return STATUS_SUCCESS;
+  }
+
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  if (fileObject == NULL || fileObject->FsContext2 == NULL ||
+      GetIdentifierType(fileObject->FsContext2) != CCB) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+
+  PDokanCCB ccb = (PDokanCCB)fileObject->FsContext2;
+  PDokanFCB fcb = ccb->Fcb;
+  if (fcb == NULL || fcb->Identifier.Type != FCB) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+
+  ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+  if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp)) {
+    return STATUS_FILE_LOCK_CONFLICT;
+  }
+
+  return STATUS_SUCCESS;
+}
+
 VOID DokanOplockComplete(IN PVOID Context, IN PIRP Irp)
 /*++
 Routine Description:
 This routine is called by the oplock package when an oplock break has
-completed, allowing an Irp to resume execution.  If the status in
-the Irp is STATUS_SUCCESS, then we queue the Irp to the Fsp queue.
-Otherwise we complete the Irp with the status in the Irp.
+completed, allowing an Irp to resume execution. Intentionally non-paged so
+elevated-IRQL cancel completions do not fault. If Irp->IoStatus.Status is
+STATUS_SUCCESS and any resumed non-paging read passes the kernel byte-range
+lock check, the Irp is queued to the Fsp queue; otherwise it is completed with
+the error or lock-conflict status.
 Arguments:
 Context - Pointer to the EventContext to be queued to the Fsp
 Irp - I/O Request Packet.
@@ -377,8 +409,6 @@ Return Value:
 None.
 --*/
 {
-  PAGED_CODE();
-
   if (Irp == NULL) {
     DOKAN_LOG("NULL Irp received");
     if (Context != NULL) {
@@ -418,6 +448,14 @@ None.
     DokanCompleteFailedOplockIrp(Context, Irp,
                                  requestContext.IrpSp->MajorFunction,
                                  mdlAllocated, Irp->IoStatus.Status);
+    return;
+  }
+
+  status = DokanCheckResumedOplockReadLock(&requestContext, Irp);
+  if (!NT_SUCCESS(status)) {
+    DokanCompleteFailedOplockIrp(Context, Irp,
+                                 requestContext.IrpSp->MajorFunction,
+                                 mdlAllocated, status);
     return;
   }
 
