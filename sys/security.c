@@ -97,10 +97,44 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
   return DokanRegisterPendingIrp(RequestContext, eventContext);
 }
 
+static VOID DokanCopyQuerySecurityReply(
+    __in PREQUEST_CONTEXT RequestContext, __in PEVENT_INFORMATION EventInfo,
+    __in SECURITY_INFORMATION SecurityInfo) {
+  if (EventInfo->BufferLength == 0 ||
+      !RtlValidRelativeSecurityDescriptor(
+          EventInfo->Buffer, EventInfo->BufferLength, SecurityInfo)) {
+    // No valid security descriptor to return.
+    DOKAN_LOG_FINE_IRP(RequestContext, "Security Descriptor is not valid.");
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  if (RequestContext->Irp->MdlAddress == NULL ||
+      MmGetMdlByteCount(RequestContext->Irp->MdlAddress) <
+          EventInfo->BufferLength) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "QuerySecurity output MDL invalid.");
+    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+    return;
+  }
+
+  PVOID buffer =
+      MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
+  if (buffer == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "MmGetSystemAddressForMdlNormalSafe failed.");
+    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+    return;
+  }
+
+  RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
+  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
+  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
+}
+
 VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
                                 __in PEVENT_INFORMATION EventInfo) {
-  PVOID buffer = NULL;
   ULONG bufferLength;
+  SECURITY_INFORMATION securityInfo;
   PFILE_OBJECT fileObject;
   PDokanCCB ccb;
 
@@ -109,33 +143,23 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
 
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-  if (RequestContext->Irp->MdlAddress) {
-    buffer =
-        MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-  }
-
   bufferLength = RequestContext->IrpSp->Parameters.QuerySecurity.Length;
+  securityInfo =
+      RequestContext->IrpSp->Parameters.QuerySecurity.SecurityInformation;
+  RequestContext->Irp->IoStatus.Information = 0;
 
-  if (EventInfo->Status == STATUS_SUCCESS &&
-      EventInfo->BufferLength <= bufferLength && buffer != NULL) {
-    if (!RtlValidRelativeSecurityDescriptor(
-            EventInfo->Buffer, EventInfo->BufferLength,
-            RequestContext->IrpSp->Parameters.QuerySecurity
-                .SecurityInformation)) {
-      // No valid security descriptor to return.
-      DOKAN_LOG_FINE_IRP(RequestContext, "Security Descriptor is not valid.");
-      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-    } else {
-      RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
-      RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-      RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-    }
-  } else if (EventInfo->Status == STATUS_BUFFER_OVERFLOW ||
-             (EventInfo->Status == STATUS_SUCCESS &&
-              bufferLength < EventInfo->BufferLength)) {
+  if (EventInfo->Status == STATUS_BUFFER_OVERFLOW ||
+      (EventInfo->Status == STATUS_SUCCESS &&
+       bufferLength < EventInfo->BufferLength)) {
     RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
     RequestContext->Irp->IoStatus.Status = STATUS_BUFFER_OVERFLOW;
-
+  } else if (EventInfo->Status == STATUS_SUCCESS) {
+    DokanCopyQuerySecurityReply(RequestContext, EventInfo, securityInfo);
+  } else if (NT_SUCCESS(EventInfo->Status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unexpected non-zero NT_SUCCESS status 0x%08X.",
+                       EventInfo->Status);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
   } else {
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
   }
@@ -150,6 +174,89 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
+static NTSTATUS DokanAllocateSetSecurityEventContext(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanCCB Ccb,
+    __in_opt PSECURITY_DESCRIPTOR SecurityDescriptor,
+    __out PEVENT_CONTEXT *EventContextOut, __out PULONG DescriptorLengthOut) {
+  SECURITY_DESCRIPTOR_CONTROL control;
+  ULONG descLength = 0;
+  BOOLEAN isSelfRelative;
+  NTSTATUS status;
+  PEVENT_CONTEXT eventContext;
+  const ULONG maxDescLength = EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT);
+
+  *EventContextOut = NULL;
+  *DescriptorLengthOut = 0;
+
+  if (SecurityDescriptor == NULL ||
+      !RtlValidSecurityDescriptor(SecurityDescriptor)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "SecurityDescriptor is invalid.");
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+
+  control = ((const SECURITY_DESCRIPTOR_RELATIVE *)SecurityDescriptor)->Control;
+  isSelfRelative = BooleanFlagOn(control, SE_SELF_RELATIVE);
+  if (isSelfRelative) {
+    descLength = RtlLengthSecurityDescriptor(SecurityDescriptor);
+    if (descLength == 0 ||
+        !RtlValidRelativeSecurityDescriptor(SecurityDescriptor, descLength,
+                                            /*RequiredInformation=*/0)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Self-relative SecurityDescriptor is invalid.");
+      return STATUS_INVALID_SECURITY_DESCR;
+    }
+  } else {
+    status = RtlAbsoluteToSelfRelativeSD(SecurityDescriptor, NULL, &descLength);
+    if (status != STATUS_BUFFER_TOO_SMALL || descLength == 0) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "RtlAbsoluteToSelfRelativeSD size query failed: "
+                         "0x%08X (len=%lu)",
+                         status, descLength);
+      return STATUS_INVALID_SECURITY_DESCR;
+    }
+  }
+
+  // sizeof(EVENT_CONTEXT) is 8-byte aligned (pinned in abi_static_asserts.c),
+  // satisfying the 4-byte alignment required for PSECURITY_DESCRIPTOR.
+  if (descLength > maxDescLength) {
+    // TODO: Handle this case like DispatchWrite.
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "SecurityDescriptor is too big: %lu (limit %lu)",
+                       descLength, maxDescLength);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  eventContext = AllocateEventContext(RequestContext,
+                                      sizeof(EVENT_CONTEXT) + descLength, Ccb);
+  if (eventContext == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  if (isSelfRelative) {
+    RtlCopyMemory((PCHAR)eventContext + sizeof(EVENT_CONTEXT),
+                  SecurityDescriptor, descLength);
+  } else {
+    ULONG writtenLength = descLength;
+    status = RtlAbsoluteToSelfRelativeSD(
+        SecurityDescriptor, (PCHAR)eventContext + sizeof(EVENT_CONTEXT),
+        &writtenLength);
+    if (!NT_SUCCESS(status) || writtenLength == 0 ||
+        writtenLength > descLength) {
+      DokanFreeEventContext(eventContext);
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "RtlAbsoluteToSelfRelativeSD conversion failed: "
+                         "0x%08X (written=%lu, expected<=%lu)",
+                         status, writtenLength, descLength);
+      return !NT_SUCCESS(status) ? status : STATUS_INVALID_SECURITY_DESCR;
+    }
+    descLength = writtenLength;
+  }
+
+  *EventContextOut = eventContext;
+  *DescriptorLengthOut = descLength;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanDispatchSetSecurity(__in PREQUEST_CONTEXT RequestContext) {
   PDokanCCB ccb;
@@ -157,9 +264,9 @@ DokanDispatchSetSecurity(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject;
   PSECURITY_INFORMATION securityInfo;
   PSECURITY_DESCRIPTOR securityDescriptor;
-  ULONG securityDescLength;
-  ULONG eventLength;
-  PEVENT_CONTEXT eventContext;
+  ULONG securityDescLength = 0;
+  PEVENT_CONTEXT eventContext = NULL;
+  NTSTATUS status;
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
@@ -199,34 +306,17 @@ DokanDispatchSetSecurity(__in PREQUEST_CONTEXT RequestContext) {
 
   securityDescriptor =
       RequestContext->IrpSp->Parameters.SetSecurity.SecurityDescriptor;
-
-  // Assumes the parameter is self relative SD.
-  securityDescLength = RtlLengthSecurityDescriptor(securityDescriptor);
-
-  // sizeof(EVENT_CONTEXT) is 8-byte aligned (pinned in abi_static_asserts.c),
-  // satisfying the 4-byte alignment required for PSECURITY_DESCRIPTOR.
-  if (securityDescLength > EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT)) {
-    // TODO: Handle this case like DispatchWrite.
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "SecurityDescriptor is too big: %lu (limit %lu)",
-                       securityDescLength,
-                       (ULONG)(EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT)));
-    return STATUS_INSUFFICIENT_RESOURCES;
+  status = DokanAllocateSetSecurityEventContext(
+      RequestContext, ccb, securityDescriptor, &eventContext,
+      &securityDescLength);
+  if (!NT_SUCCESS(status)) {
+    return status;
   }
 
-  eventLength = sizeof(EVENT_CONTEXT) + securityDescLength;
-  eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
-
-  if (eventContext == NULL) {
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
   eventContext->Context = ccb->UserContext;
   eventContext->Operation.SetSecurity.SecurityInformation = *securityInfo;
   eventContext->Operation.SetSecurity.BufferLength = securityDescLength;
   eventContext->Operation.SetSecurity.BufferOffset = sizeof(EVENT_CONTEXT);
-  RtlCopyMemory(
-      (PCHAR)eventContext + eventContext->Operation.SetSecurity.BufferOffset,
-      securityDescriptor, securityDescLength);
 
   return DokanRegisterPendingIrp(RequestContext, eventContext);
 }
