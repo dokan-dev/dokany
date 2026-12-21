@@ -2577,6 +2577,8 @@ enum class EventWriteProbeMode {
   kNonWriteCreate,
   kShortWriteOutput,
   kNullWriteOutput,
+  kShortThenRetryWrite,
+  kNullThenRetryWrite,
   kSkipEventWrite,
 };
 
@@ -2708,7 +2710,8 @@ void HandleNonWriteEventWriteProbe(
 
 void HandleShortOrNullWriteOutput(
     const std::shared_ptr<DuplicateEventWriteState> &st,
-    const EVENT_CONTEXT *ev) {
+    const EVENT_CONTEXT *ev, bool retry_full) {
+  constexpr ULONG kMaxExpectedRequestLength = 1024u * 1024u;
   const ULONG req_len = ev->Operation.Write.RequestLength;
   st->request_length.store(req_len, std::memory_order_release);
   EVENT_INFORMATION req{};
@@ -2717,7 +2720,10 @@ void HandleShortOrNullWriteOutput(
   std::vector<uint8_t> short_buf;
   void *out_ptr = nullptr;
   ULONG out_len = 0;
-  if (st->mode == EventWriteProbeMode::kShortWriteOutput && req_len > 1) {
+  const bool use_short_buf =
+      st->mode == EventWriteProbeMode::kShortWriteOutput ||
+      st->mode == EventWriteProbeMode::kShortThenRetryWrite;
+  if (use_short_buf && req_len > 1 && req_len <= kMaxExpectedRequestLength) {
     out_len = req_len - 1u;
     short_buf.resize(out_len, kRejectPoisonByte);
     out_ptr = short_buf.data();
@@ -2734,6 +2740,22 @@ void HandleShortOrNullWriteOutput(
         AllBytesEqual(short_buf.data(), tail_start, out_len, kRejectPoisonByte),
         std::memory_order_release);
   }
+  if (retry_full && req_len >= sizeof(EVENT_CONTEXT) &&
+      req_len <= kMaxExpectedRequestLength) {
+    std::vector<uint8_t> retry_buf(req_len, 0);
+    const FsctlOutcome retry =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_WRITE, &req,
+                         static_cast<ULONG>(sizeof(req)), retry_buf.data(),
+                         req_len, st->timeout_ms);
+    st->first_timed_out.store(retry.timed_out, std::memory_order_release);
+    st->first_nt.store(retry.status, std::memory_order_release);
+    st->first_info.store(retry.information, std::memory_order_release);
+    if (retry.ok() && retry.information == req_len) {
+      st->payload_valid.store(
+          ValidateLargeWritePayload(retry_buf, ev->SerialNumber, req_len),
+          std::memory_order_release);
+    }
+  }
   st->tested.store(true, std::memory_order_release);
 }
 
@@ -2747,8 +2769,14 @@ void HandleWriteEventProbe(const std::shared_ptr<DuplicateEventWriteState> &st,
       break;
     case EventWriteProbeMode::kShortWriteOutput:
     case EventWriteProbeMode::kNullWriteOutput:
-      HandleShortOrNullWriteOutput(st, ev);
+      HandleShortOrNullWriteOutput(st, ev, /*retry_full=*/false);
       reply->Status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    case EventWriteProbeMode::kShortThenRetryWrite:
+    case EventWriteProbeMode::kNullThenRetryWrite:
+      HandleShortOrNullWriteOutput(st, ev, /*retry_full=*/true);
+      reply->BufferLength = kLargeWriteSize;
+      reply->Operation.Write.CurrentByteOffset.QuadPart = kLargeWriteSize;
       break;
     case EventWriteProbeMode::kSkipEventWrite:
       // Reply without issuing FSCTL_EVENT_WRITE so DokanCompleteWrite must
@@ -3104,6 +3132,69 @@ TEST(IoctlSecurityAndBoundsSuite, EventWriteRejectsShortAndNullOutputBuffers) {
   ASSERT_NO_FATAL_FAILURE(RunEventWriteProbeExpectStatus(
       "null_output_buffer", EventWriteProbeMode::kNullWriteOutput,
       L"null_ew.bin", STATUS_INSUFFICIENT_RESOURCES, timeout_ms));
+}
+
+void RunEventWriteRetryAfterFailureCase(const char *label,
+                                        EventWriteProbeMode mode,
+                                        const wchar_t *file_name,
+                                        DWORD timeout_ms) {
+  auto st = std::make_shared<DuplicateEventWriteState>();
+  st->mode = mode;
+  st->timeout_ms = timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunRawSessionProbe(
+      label, file_name, timeout_ms,
+      std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+      std::shared_ptr<std::atomic<bool>>(st, &st->client_done),
+      [st](fstest::core::UniqueHandle disk, HANDLE ready) {
+        st->disk = std::move(disk);
+        RunDuplicateEventWritePump(st, ready);
+      },
+      [st](const std::wstring &target) {
+        st->target = target;
+        RunDuplicateEventWriteClient(st);
+      }));
+  SCOPED_TRACE(label);
+  EXPECT_FALSE(st->client_alloc_failed.load(std::memory_order_acquire));
+  ASSERT_TRUE(st->tested.load(std::memory_order_acquire))
+      << label << ": large IRP_MJ_WRITE never observed";
+  ASSERT_TRUE(st->client_done.load(std::memory_order_acquire))
+      << label << ": client WriteFile thread did not finish";
+  const ULONG req_len = st->request_length.load(std::memory_order_acquire);
+  EXPECT_GT(req_len, static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE));
+
+  // HandleShortOrNullWriteOutput records the rejected attempt in dup_* and the
+  // subsequent full-size retry in first_*.
+  EXPECT_FALSE(st->dup_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS fail_nt = st->dup_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(fail_nt, STATUS_INSUFFICIENT_RESOURCES)
+      << fstest::core::FormatNtStatus(fail_nt);
+  EXPECT_EQ(st->dup_info.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(st->dup_buf_untouched.load(std::memory_order_acquire));
+
+  EXPECT_FALSE(st->first_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS retry_nt = st->first_nt.load(std::memory_order_acquire);
+  EXPECT_EQ(retry_nt, STATUS_SUCCESS) << fstest::core::FormatNtStatus(retry_nt);
+  EXPECT_EQ(st->first_info.load(std::memory_order_acquire), req_len);
+  EXPECT_TRUE(st->payload_valid.load(std::memory_order_acquire));
+
+  EXPECT_TRUE(st->write_ok.load(std::memory_order_acquire))
+      << fstest::core::FormatWin32Error(
+             st->write_err.load(std::memory_order_acquire));
+  EXPECT_EQ(st->write_bytes.load(std::memory_order_acquire), kLargeWriteSize);
+}
+
+// Verifies a recoverable FSCTL_EVENT_WRITE failure (undersized or null output
+// buffer) preserves the staged large-write payload so a subsequent full-sized
+// FSCTL_EVENT_WRITE succeeds with intact data.
+TEST(IoctlSecurityAndBoundsSuite,
+     EventWritePreservesPayloadOnRecoverableFailure) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunEventWriteRetryAfterFailureCase(
+      "short_then_retry", EventWriteProbeMode::kShortThenRetryWrite,
+      L"retry_short_ew.bin", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunEventWriteRetryAfterFailureCase(
+      "null_then_retry", EventWriteProbeMode::kNullThenRetryWrite,
+      L"retry_null_ew.bin", timeout_ms));
 }
 
 struct StagedWriteNoEventWriteCase {

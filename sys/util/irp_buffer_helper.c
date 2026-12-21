@@ -54,74 +54,93 @@ ULONG GetProvidedOutputSize(_In_ PIRP Irp) {
   }
 }
 
-PVOID GetInputBuffer(_In_ PIRP Irp) {
-  static const ULONG methodMask =
-      METHOD_BUFFERED | METHOD_IN_DIRECT | METHOD_NEITHER;
-  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-  PCHAR buffer = Irp->AssociatedIrp.SystemBuffer;
-
-  // Figure out if we should be using something other than SystemBuffer.
-  if (irpSp->MajorFunction == IRP_MJ_DEVICE_CONTROL
-      && (irpSp->Parameters.DeviceIoControl.IoControlCode & methodMask)
-        == METHOD_NEITHER) {
-    buffer = irpSp->Parameters.DeviceIoControl.Type3InputBuffer;
+static PVOID MapSingleOutputMdl(_In_ PIRP Irp) {
+  PMDL outputMdl = Irp->MdlAddress;
+  ULONG providedSize = GetProvidedOutputSize(Irp);
+  if (outputMdl == NULL || outputMdl->Next != NULL || providedSize == 0 ||
+      MmGetMdlByteCount(outputMdl) < providedSize) {
+    return NULL;
   }
-  if (irpSp->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL
-      && (irpSp->Parameters.FileSystemControl.FsControlCode & methodMask)
-          == METHOD_NEITHER) {
-    buffer = irpSp->Parameters.FileSystemControl.Type3InputBuffer;
-  }
+  return MmGetSystemAddressForMdlNormalSafe(outputMdl);
+}
 
-  // If using a Type3InputBuffer, we need to probe it.
-  if (Irp->RequestorMode != KernelMode && buffer != NULL
-      && buffer != Irp->AssociatedIrp.SystemBuffer) {
-    __try {
-      ProbeForRead(buffer, GetProvidedInputSize(Irp), sizeof(char));
-    } __except (DokanExceptionFilter(Irp, GetExceptionInformation())) {
-      buffer = NULL;
+static PVOID GetIoControlInputBuffer(_In_ PIRP Irp, _In_ ULONG ControlCode,
+                                     _In_opt_ PVOID Type3InputBuffer) {
+  if (METHOD_FROM_CTL_CODE(ControlCode) == METHOD_NEITHER) {
+    // Raw METHOD_NEITHER pointers are unpinned and cannot be safely
+    // dereferenced outside caller-scoped SEH; only KernelMode callers (such as
+    // MUP IOCTL_REDIR_QUERY_PATH*) are permitted here.
+    if (Irp->RequestorMode != KernelMode) {
+      return NULL;
     }
+    return Type3InputBuffer;
   }
-  return buffer;
+  return Irp->AssociatedIrp.SystemBuffer;
+}
+
+static PVOID GetIoControlOutputBuffer(_In_ PIRP Irp, _In_ ULONG ControlCode) {
+  switch (METHOD_FROM_CTL_CODE(ControlCode)) {
+    case METHOD_BUFFERED:
+      return Irp->AssociatedIrp.SystemBuffer;
+    case METHOD_OUT_DIRECT:
+      return MapSingleOutputMdl(Irp);
+    case METHOD_NEITHER:
+      // Raw METHOD_NEITHER pointers are unpinned and cannot be safely
+      // dereferenced outside caller-scoped SEH; only KernelMode callers (such
+      // as MUP IOCTL_REDIR_QUERY_PATH*) are permitted here.
+      if (Irp->RequestorMode != KernelMode) {
+        return NULL;
+      }
+      return Irp->UserBuffer;
+    default:
+      // METHOD_IN_DIRECT uses MdlAddress as an additional input buffer.
+      return NULL;
+  }
+}
+
+PVOID GetInputBuffer(_In_ PIRP Irp) {
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+
+  switch (irpSp->MajorFunction) {
+    case IRP_MJ_DEVICE_CONTROL:
+      return GetIoControlInputBuffer(
+          Irp, irpSp->Parameters.DeviceIoControl.IoControlCode,
+          irpSp->Parameters.DeviceIoControl.Type3InputBuffer);
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+      return GetIoControlInputBuffer(
+          Irp, irpSp->Parameters.FileSystemControl.FsControlCode,
+          irpSp->Parameters.FileSystemControl.Type3InputBuffer);
+    default:
+      return Irp->AssociatedIrp.SystemBuffer;
+  }
 }
 
 PVOID GetOutputBuffer(_In_ PIRP Irp) {
-  static const ULONG methodMask =
-      METHOD_BUFFERED | METHOD_OUT_DIRECT | METHOD_NEITHER;
   PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-  PCHAR buffer = Irp->AssociatedIrp.SystemBuffer;
 
-  // Figure out if we should be using something other than SystemBuffer.
-  if (irpSp->MajorFunction == IRP_MJ_DEVICE_CONTROL
-      && (irpSp->Parameters.DeviceIoControl.IoControlCode & methodMask)
-           == METHOD_NEITHER) {
-    buffer = Irp->UserBuffer;
+  switch (irpSp->MajorFunction) {
+    case IRP_MJ_DEVICE_CONTROL:
+      return GetIoControlOutputBuffer(
+          Irp, irpSp->Parameters.DeviceIoControl.IoControlCode);
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+      return GetIoControlOutputBuffer(
+          Irp, irpSp->Parameters.FileSystemControl.FsControlCode);
+    case IRP_MJ_QUERY_SECURITY:
+      if (Irp->RequestorMode != KernelMode) {
+        return NULL;
+      }
+      return Irp->UserBuffer;
+    case IRP_MJ_DIRECTORY_CONTROL:
+      if (Irp->MdlAddress != NULL) {
+        return MapSingleOutputMdl(Irp);
+      }
+      if (Irp->RequestorMode != KernelMode) {
+        return NULL;
+      }
+      return Irp->UserBuffer;
+    default:
+      return Irp->AssociatedIrp.SystemBuffer;
   }
-  if (irpSp->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL
-      && (irpSp->Parameters.FileSystemControl.FsControlCode & methodMask)
-           == METHOD_NEITHER) {
-    buffer = Irp->UserBuffer;
-  }
-  if (irpSp->MajorFunction == IRP_MJ_QUERY_SECURITY) {
-    buffer = Irp->UserBuffer;
-  }
-  if (irpSp->MajorFunction == IRP_MJ_DIRECTORY_CONTROL) {
-    if (Irp->MdlAddress) {
-      buffer = MmGetSystemAddressForMdlNormalSafe(Irp->MdlAddress);
-    } else {
-      buffer = Irp->UserBuffer;
-    }
-  }
-
-  // If using UserBuffer, we need to probe it, or they could pass us a kernel
-  // memory address and have us overwrite it.
-  if (Irp->RequestorMode != KernelMode && buffer == Irp->UserBuffer) {
-    __try {
-      ProbeForWrite(buffer, GetProvidedOutputSize(Irp), sizeof(char));
-    } __except (DokanExceptionFilter(Irp, GetExceptionInformation())) {
-      buffer = NULL;
-    }
-  }
-  return buffer;
 }
 
 PVOID PrepareOutputWithSize(_Inout_ PIRP Irp, _In_ ULONG Size,

@@ -312,9 +312,10 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
 
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-  // Release any staged payload if user mode replied without issuing
-  // FSCTL_EVENT_WRITE. The IRP is already detached from PendingIrp with its
-  // cancel routine cleared, and the helper is a no-op when the slot is NULL.
+  // Release any staged payload if user mode replied without completing a
+  // successful FSCTL_EVENT_WRITE transfer. The IRP is already detached from
+  // PendingIrp with its cancel routine cleared, and the helper is a no-op when
+  // the slot is NULL.
   DokanFreePendingWriteEventContext(RequestContext->Irp);
 
   isPagingIo = (RequestContext->Irp->Flags & IRP_PAGING_IO);
