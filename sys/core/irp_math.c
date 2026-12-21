@@ -53,6 +53,51 @@ bool DokanCoreCalcPartialUtf16Copy(uint32_t provided_size, size_t dest_offset,
   return false;
 }
 
+bool DokanCorePlanUtf16Append(uint32_t capacity, size_t reserved,
+                              size_t dest_offset, uint32_t text_bytes,
+                              bool report_required, bool allow_partial,
+                              size_t *copy_bytes, size_t *information) {
+  if (copy_bytes != NULL) {
+    *copy_bytes = 0;
+  }
+  if (information != NULL) {
+    *information = reserved;
+  }
+  if (copy_bytes == NULL || information == NULL) {
+    return false;
+  }
+  if (dest_offset > reserved || reserved > (size_t)capacity) {
+    return false;
+  }
+  if (text_bytes == 0u) {
+    return true;
+  }
+  const size_t remaining = reserved - dest_offset;
+  if ((size_t)text_bytes <= remaining) {
+    *copy_bytes = (size_t)text_bytes;
+    *information = reserved;
+    return true;
+  }
+  const uint32_t additional = text_bytes - (uint32_t)remaining;
+  size_t new_used = reserved;
+  if (DokanCoreCalcExtendOutput(capacity, reserved, additional, &new_used)) {
+    *copy_bytes = (size_t)text_bytes;
+    *information = new_used;
+    return true;
+  }
+  if (allow_partial) {
+    size_t partial = 0;
+    (void)DokanCoreCalcPartialUtf16Copy(capacity, dest_offset,
+                                        (size_t)text_bytes, &partial);
+    *copy_bytes = partial;
+    *information = dest_offset + partial;
+    return false;
+  }
+  *copy_bytes = 0;
+  *information = report_required ? new_used : reserved;
+  return false;
+}
+
 DOKAN_CORE_SWEEP_ACTION DokanCoreClassifyPendingEntry(
     bool async_status_is_success, bool forced_canceled, bool skip_tick_expiry,
     uint64_t now_ticks, uint64_t deadline_ticks) {

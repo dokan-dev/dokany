@@ -7383,6 +7383,265 @@ TEST(IoctlSecurityAndBoundsSuite,
   slot_guard.Disarm();
 }
 
+struct PulledCreateSummary {
+  std::wstring name;
+  ULONG serial = 0;
+  ULONG frame_length = 0;
+};
+
+std::vector<PulledCreateSummary> ExtractCreateEventsFromBatch(
+    const uint8_t *buf, ULONG_PTR bytes) {
+  std::vector<PulledCreateSummary> events;
+  size_t offset = 0;
+  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
+  while (offset < bytes && bytes - offset >= sizeof(EVENT_CONTEXT)) {
+    EVENT_CONTEXT ctx{};
+    std::memcpy(&ctx, buf + offset, sizeof(ctx));
+    if (ctx.Length < sizeof(EVENT_CONTEXT) || ctx.Length > bytes - offset) {
+      break;
+    }
+    if (ctx.MajorFunction == kIrpMjCreate) {
+      const ULONG name_len = ctx.Operation.Create.FileNameLength;
+      const ULONG name_off = ctx.Operation.Create.FileNameOffset;
+      if (name_len > 0 && (name_len & 1u) == 0 && create_off <= ctx.Length &&
+          name_off <= ctx.Length - create_off &&
+          name_len <= ctx.Length - create_off - name_off) {
+        std::wstring name(name_len / sizeof(wchar_t), L'\0');
+        std::memcpy(name.data(), buf + offset + create_off + name_off,
+                    name_len);
+        events.push_back({std::move(name), ctx.SerialNumber, ctx.Length});
+      }
+    }
+    offset += ctx.Length;
+  }
+  return events;
+}
+
+const PulledCreateSummary *FindCreateByName(
+    const std::vector<PulledCreateSummary> &events, const std::wstring &name,
+    size_t *out_index = nullptr) {
+  for (size_t i = 0; i < events.size(); ++i) {
+    if (events[i].name == name) {
+      if (out_index != nullptr) {
+        *out_index = i;
+      }
+      return &events[i];
+    }
+  }
+  return nullptr;
+}
+
+bool MeasureCreateFrameLength(RawDriverSession *session,
+                              const std::wstring &full_nt_path,
+                              const std::wstring &expected_name,
+                              DWORD timeout_ms,
+                              std::vector<SharedHandle> *opened_handles,
+                              ULONG *out_frame_length) {
+  HANDLE disk = session->disk_handle();
+  DrainIncidentalRejectingCreate(disk, timeout_ms);
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+  bool started = false;
+  StartProbeOpenWorker(full_nt_path, opened_handles, &worker, &started);
+  if (!started) {
+    return false;
+  }
+  ULONG measured = 0;
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE, 0);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (measured == 0 && ::GetTickCount64() < deadline) {
+    const FsctlOutcome pull = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, buf.data(),
+        static_cast<ULONG>(buf.size()), timeout_ms);
+    if (!pull.ok() || pull.information == 0) {
+      break;
+    }
+    const auto pulled =
+        ExtractCreateEventsFromBatch(buf.data(), pull.information);
+    ReplyBatchRejectingCreate(disk, buf.data(), pull.information, timeout_ms);
+    if (const auto *found = FindCreateByName(pulled, expected_name)) {
+      measured = found->frame_length;
+    }
+  }
+  if (!JoinWhilePumping(disk, &worker, timeout_ms)) {
+    return false;
+  }
+  stop_guard.released = true;
+  if (measured == 0) {
+    return false;
+  }
+  *out_frame_length = measured;
+  return true;
+}
+
+enum class BatchFairnessOutcome { kVerified, kRetry, kFailed };
+
+BatchFairnessOutcome EvaluateBatchFairness(
+    const std::vector<PulledCreateSummary> &first_events,
+    const std::vector<PulledCreateSummary> &second_events,
+    const std::wstring &short_a, const std::wstring &long_mid,
+    const std::wstring &short_b, ULONG bounded_size) {
+  const auto *ev_a = FindCreateByName(first_events, short_a);
+  const auto *ev_b_first = FindCreateByName(first_events, short_b);
+  size_t mid_idx = 0;
+  size_t b_idx = 0;
+  const auto *ev_mid = FindCreateByName(second_events, long_mid, &mid_idx);
+  const auto *ev_b_second = FindCreateByName(second_events, short_b, &b_idx);
+
+  if (ev_a != nullptr && ev_mid != nullptr && ev_b_first != nullptr &&
+      ev_a->serial < ev_mid->serial && ev_mid->serial < ev_b_first->serial) {
+    ADD_FAILURE() << "short_b (serial " << ev_b_first->serial
+                  << ") overtook oversized long_mid (serial " << ev_mid->serial
+                  << ") in bounded batch pull";
+    return BatchFairnessOutcome::kFailed;
+  }
+  if (ev_a != nullptr && ev_mid != nullptr && ev_b_second != nullptr &&
+      ev_a->serial < ev_mid->serial && ev_mid->serial < ev_b_second->serial) {
+    EXPECT_LE(ev_a->frame_length + ev_b_second->frame_length, bounded_size);
+    EXPECT_GT(ev_a->frame_length + ev_mid->frame_length, bounded_size);
+    EXPECT_LT(mid_idx, b_idx)
+        << "long_mid was rotated behind short_b instead of staying at head";
+    return BatchFairnessOutcome::kVerified;
+  }
+  return BatchFairnessOutcome::kRetry;
+}
+
+BatchFairnessOutcome RunBatchFairnessAttempt(
+    RawDriverSession *session, const std::wstring &prefix,
+    const std::wstring &short_a, const std::wstring &long_mid,
+    const std::wstring &short_b, ULONG bounded_size, DWORD timeout_ms,
+    std::vector<SharedHandle> *opened_handles) {
+  HANDLE disk = session->disk_handle();
+  DrainIncidentalRejectingCreate(disk, timeout_ms);
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker w1(timeout_ms);
+  ScopedWorker w2(timeout_ms);
+  ScopedWorker w3(timeout_ms);
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+  bool s1 = false;
+  bool s2 = false;
+  bool s3 = false;
+  StartProbeOpenWorker(prefix + short_a, opened_handles, &w1, &s1);
+  if (!s1) {
+    ADD_FAILURE() << "Failed to start short_a probe worker";
+    return BatchFairnessOutcome::kFailed;
+  }
+  WaitBoundedMs(40);
+  StartProbeOpenWorker(prefix + long_mid, opened_handles, &w2, &s2);
+  if (!s2) {
+    ADD_FAILURE() << "Failed to start long_mid probe worker";
+    return BatchFairnessOutcome::kFailed;
+  }
+  WaitBoundedMs(40);
+  StartProbeOpenWorker(prefix + short_b, opened_handles, &w3, &s3);
+  if (!s3) {
+    ADD_FAILURE() << "Failed to start short_b probe worker";
+    return BatchFairnessOutcome::kFailed;
+  }
+  WaitBoundedMs(60);
+
+  BatchFairnessOutcome outcome = BatchFairnessOutcome::kRetry;
+  const EVENT_INFORMATION nb = MakeNonBlockingProbe();
+  std::vector<uint8_t> small_buf(bounded_size, 0);
+  const FsctlOutcome first_pull =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb),
+                       small_buf.data(), bounded_size, timeout_ms);
+  EXPECT_FALSE(first_pull.timed_out);
+  if (first_pull.status == STATUS_SUCCESS && first_pull.information > 0) {
+    const auto first_events =
+        ExtractCreateEventsFromBatch(small_buf.data(), first_pull.information);
+    ReplyBatchRejectingCreate(disk, small_buf.data(), first_pull.information,
+                              timeout_ms);
+
+    std::vector<uint8_t> full_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+    const FsctlOutcome second_pull = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb), full_buf.data(),
+        static_cast<ULONG>(full_buf.size()), timeout_ms);
+    EXPECT_FALSE(second_pull.timed_out);
+    std::vector<PulledCreateSummary> second_events;
+    if (second_pull.status == STATUS_SUCCESS && second_pull.information > 0) {
+      second_events = ExtractCreateEventsFromBatch(full_buf.data(),
+                                                   second_pull.information);
+      ReplyBatchRejectingCreate(disk, full_buf.data(), second_pull.information,
+                                timeout_ms);
+    }
+    outcome = EvaluateBatchFairness(first_events, second_events, short_a,
+                                    long_mid, short_b, bounded_size);
+  }
+
+  const bool j1 = JoinWhilePumping(disk, &w1, timeout_ms);
+  const bool j2 = JoinWhilePumping(disk, &w2, timeout_ms);
+  const bool j3 = JoinWhilePumping(disk, &w3, timeout_ms);
+  EXPECT_TRUE(j1);
+  EXPECT_TRUE(j2);
+  EXPECT_TRUE(j3);
+  if (!j1 || !j2 || !j3) {
+    return BatchFairnessOutcome::kFailed;
+  }
+  stop_guard.released = true;
+  return outcome;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     PullBatchFairnessDoesNotOvertakeOversizedEvent) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  std::vector<SharedHandle> opened_handles;
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << fstest::core::FormatNtStatus(arm.status);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+  const std::wstring short_a = L"\\fair_a.txt";
+  const std::wstring long_mid = L"\\" + std::wstring(400, L'm') + L".txt";
+  const std::wstring short_b = L"\\fair_b.txt";
+
+  ULONG short_len = 0;
+  ULONG long_len = 0;
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + short_a, short_a,
+                                       timeout_ms, &opened_handles,
+                                       &short_len));
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + long_mid, long_mid,
+                                       timeout_ms, &opened_handles, &long_len));
+  ASSERT_GT(long_len, short_len + 64u);
+
+  // Exact measured capacity: fits two short CREATE events (short_a + short_b)
+  // yet strictly smaller than short_a + long_mid, so tail rotation would pack
+  // short_b ahead of long_mid while bounded fairness stops at long_mid.
+  const ULONG bounded_size = short_len * 2u + 32u;
+  ASSERT_LT(bounded_size, short_len + long_len);
+
+  bool verified = false;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    const BatchFairnessOutcome outcome =
+        RunBatchFairnessAttempt(&session, prefix, short_a, long_mid, short_b,
+                                bounded_size, timeout_ms, &opened_handles);
+    if (outcome == BatchFairnessOutcome::kVerified) {
+      verified = true;
+      break;
+    }
+    if (outcome == BatchFairnessOutcome::kFailed) {
+      break;
+    }
+  }
+  EXPECT_TRUE(verified);
+
+  ASSERT_TRUE(session.Release(timeout_ms));
+  opened_handles.clear();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
 constexpr DWORD kIoctlMountMgrQueryAutoMount =
     CTL_CODE(kMountMgrControlType, 15, METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlMountMgrSetAutoMount =

@@ -523,17 +523,22 @@ VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
     workItem =
         CONTAINING_RECORD(workItemListEntry, DRIVER_EVENT_CONTEXT, ListEntry);
     workItemBytes = workItem->EventContext.Length;
-    // Buffer is too short for this item (for example, remaining tail space in
-    // batch mode). Re-queue it at the tail so a smaller item or larger buffer
-    // can claim it.
+    // Buffer is too short for this item. Once the batch already carries at
+    // least one event, preserve FIFO order by returning the item to the head
+    // and stopping so smaller events cannot overtake it or force an O(N) scan
+    // under NotifyEvent.ListLock. When the buffer is still empty, rotate
+    // non-fitting items once so an undersized pull can still claim a smaller
+    // queued event, restoring the first seen item to the head on wrap.
     if (currentIoctlBufferBytesRemaining < workItemBytes) {
-      InsertTailList(&notifyEvent->ListHead, &workItem->ListEntry);
-      if (alreadySeenWorkItem == workItem) {
+      if (Irp->IoStatus.Information > 0 || alreadySeenWorkItem == workItem ||
+          IsListEmpty(&notifyEvent->ListHead)) {
+        InsertHeadList(&notifyEvent->ListHead, &workItem->ListEntry);
         break;
       }
-      if (!alreadySeenWorkItem) {
+      if (alreadySeenWorkItem == NULL) {
         alreadySeenWorkItem = workItem;
       }
+      InsertTailList(&notifyEvent->ListHead, &workItem->ListEntry);
       continue;
     }
     RtlCopyMemory(currentIoctlBuffer, &workItem->EventContext, workItemBytes);
@@ -563,30 +568,30 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_SUCCESS;
   }
   const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
-  if (inputBufferLength < minHeaderSize) {
-    return STATUS_INVALID_PARAMETER;
-  }
   PEVENT_INFORMATION eventInfo =
       (PEVENT_INFORMATION)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  if (eventInfo == NULL) {
+  if (inputBufferLength < minHeaderSize || eventInfo == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
-  uint32_t advance = 0;
-  ULONG firstStructSize = eventInfo->StructSize;
-  if (!DokanCoreValidateReplyFrame(firstStructSize, minHeaderSize,
-                                   inputBufferLength, &advance)) {
+  uint32_t nextOffset = 0u;
+  DOKAN_CORE_REPLY_STEP_STATUS stepStatus = DokanCoreStepReplyBatch(
+      inputBufferLength, /*offset=*/0u, minHeaderSize, eventInfo->StructSize,
+      eventInfo->SerialNumber, /*last_serial_number=*/0u,
+      RequestContext->Dcb->AllowIpcBatching != 0, /*allow_zero_sentinel=*/true,
+      &nextOffset);
+  // Defer multi-frame batching/trailing-fragment violations on live replies to
+  // CollectReplyBatchLocked so bad-usage logging and deferred unmount still
+  // run.
+  if (stepStatus != DokanCoreReplyStepOk &&
+      !(eventInfo->SerialNumber != 0 &&
+        (stepStatus == DokanCoreReplyStepBatchDisabled ||
+         stepStatus == DokanCoreReplyStepTruncated))) {
     return STATUS_INVALID_PARAMETER;
   }
   Parsed->WaitTimeoutMs = eventInfo->PullEventTimeoutMs;
   Parsed->Flags = eventInfo->Flags;
   Parsed->SerialNumber = eventInfo->SerialNumber;
-  if (Parsed->SerialNumber == 0) {
-    if (firstStructSize < inputBufferLength) {
-      return STATUS_INVALID_PARAMETER;
-    }
-    return STATUS_SUCCESS;
-  }
-  Parsed->HasReply = TRUE;
+  Parsed->HasReply = (Parsed->SerialNumber != 0);
   return STATUS_SUCCESS;
 }
 

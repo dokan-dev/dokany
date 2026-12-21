@@ -1305,7 +1305,8 @@ VOID DokanCancelPullIrpsForFileObject(__inout PDokanDCB Dcb,
 // Copies queued DRIVER_EVENT_CONTEXT items from Dcb->NotifyEvent into Irp's
 // SystemBuffer (up to OutputBufferLength bytes, or one item when
 // !Dcb->AllowIpcBatching), updating Irp->IoStatus.Information. Caller must
-// hold Dcb->NotifyEvent.ListLock at DISPATCH_LEVEL.
+// zero Irp->IoStatus.Information before entry and hold
+// Dcb->NotifyEvent.ListLock at DISPATCH_LEVEL.
 VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
                            __in ULONG OutputBufferLength);
 

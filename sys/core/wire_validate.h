@@ -36,6 +36,35 @@ bool DokanCoreValidateReplyFrame(uint32_t struct_size, uint32_t min_header_size,
                                  uint32_t remaining_bytes,
                                  uint32_t *out_advance);
 
+typedef enum _DOKAN_CORE_REPLY_STEP_STATUS {
+  DokanCoreReplyStepOk = 0,
+  DokanCoreReplyStepInvalidArg = 1,
+  DokanCoreReplyStepTruncated = 2,
+  DokanCoreReplyStepInvalidSize = 3,
+  DokanCoreReplyStepBatchDisabled = 4,
+  DokanCoreReplyStepInvalidSerial = 5,
+} DOKAN_CORE_REPLY_STEP_STATUS;
+
+// Validates one reply frame at `offset` within a `buffer_length`-byte reply
+// buffer and writes the next frame offset to `*out_next_offset` (unchanged
+// `offset` on failure when non-NULL).
+// - Rejects `out_next_offset == NULL` or `min_header_size == 0` (InvalidArg).
+// - Rejects `offset >= buffer_length` or `buffer_length - offset <
+//   min_header_size` (Truncated).
+// - Validates `struct_size` via `DokanCoreValidateReplyFrame` (exact-fit final
+//   frame or 8-byte-rounded non-final frame) (InvalidSize).
+// - When more bytes follow (`advance < remaining`): rejects if
+//   `!allow_batching` (BatchDisabled) or if the remaining tail is smaller than
+//   `min_header_size` (Truncated).
+// - Enforces non-zero non-decreasing serial numbers (`serial_number >=
+//   last_serial_number`, preserving equal-serial acceptance) unless
+//   `allow_zero_sentinel` is true and `serial_number == 0 && offset == 0 &&
+//   struct_size == buffer_length` (first-frame no-reply control sentinel).
+DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
+    uint32_t buffer_length, uint32_t offset, uint32_t min_header_size,
+    uint32_t struct_size, uint32_t serial_number, uint32_t last_serial_number,
+    bool allow_batching, bool allow_zero_sentinel, uint32_t *out_next_offset);
+
 // Validates that an inline reply payload of `buffer_length` bytes fits within
 // `[buffer_offset, struct_size)` when `reads_inline_buffer` is true, and always
 // verifies `struct_size >= buffer_offset`.

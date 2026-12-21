@@ -460,4 +460,124 @@ TEST(WireValidateTest, ValidateCountedUtf16LEAlignmentEmptyAndEmbeddedNul) {
       true));
 }
 
+TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kMinHdr = 128u;
+  uint32_t next_offset = 77u;
+
+  // Invalid arguments write `offset` to out_next_offset when non-NULL.
+  EXPECT_EQ(DokanCoreStepReplyBatch(256u, 0u, kMinHdr, 128u, 1u, 0u, true,
+                                    false, nullptr),
+            DokanCoreReplyStepInvalidArg);
+  EXPECT_EQ(DokanCoreStepReplyBatch(256u, 16u, 0u, 128u, 1u, 0u, true, false,
+                                    &next_offset),
+            DokanCoreReplyStepInvalidArg);
+  EXPECT_EQ(next_offset, 16u);
+
+  struct Case {
+    const char *name;
+    uint32_t buffer_len;
+    uint32_t offset;
+    uint32_t struct_size;
+    uint32_t serial;
+    uint32_t last_serial;
+    bool allow_batching;
+    bool allow_zero_sentinel;
+    DOKAN_CORE_REPLY_STEP_STATUS expected_status;
+    uint32_t expected_next;
+  };
+  constexpr Case kCases[] = {
+      // Offset at/past buffer end or remaining < min_header_size -> Truncated.
+      {"offset_eq_len", 128u, 128u, 128u, 1u, 0u, true, false,
+       DokanCoreReplyStepTruncated, 128u},
+      {"offset_gt_len", 128u, 136u, 128u, 1u, 0u, true, false,
+       DokanCoreReplyStepTruncated, 136u},
+      {"remaining_lt_min_hdr", 200u, 128u, 128u, 1u, 0u, true, false,
+       DokanCoreReplyStepTruncated, 128u},
+      // Invalid struct_size (below min_header_size, past remaining, or +7
+      // rounding overflow).
+      {"struct_below_min_hdr", 256u, 0u, 127u, 1u, 0u, true, false,
+       DokanCoreReplyStepInvalidSize, 0u},
+      {"struct_gt_remaining", 256u, 128u, 129u, 1u, 0u, true, false,
+       DokanCoreReplyStepInvalidSize, 128u},
+      {"struct_rounding_overflows_remaining", 135u, 0u, 131u, 1u, 0u, true,
+       false, DokanCoreReplyStepInvalidSize, 0u},
+      {"struct_near_u32_max_wrap", kMaxU32, 0u, kMaxU32 - 6u, 1u, 0u, true,
+       false, DokanCoreReplyStepInvalidSize, 0u},
+      // Exact-fit final frame (aligned and unaligned), batching off or on.
+      {"exact_final_aligned_no_batch", 136u, 0u, 136u, 1u, 0u, false, false,
+       DokanCoreReplyStepOk, 136u},
+      {"exact_final_unaligned_no_batch", 131u, 0u, 131u, 1u, 0u, false, false,
+       DokanCoreReplyStepOk, 131u},
+      {"padded_single_frame_no_batch", 136u, 0u, 129u, 1u, 0u, false, false,
+       DokanCoreReplyStepOk, 136u},
+      // Batching disabled rejects any remaining bytes after advance.
+      {"batch_disabled_with_second_frame", 272u, 0u, 136u, 1u, 0u, false, false,
+       DokanCoreReplyStepBatchDisabled, 0u},
+      {"batch_disabled_with_trailing_fragment", 140u, 0u, 128u, 1u, 0u, false,
+       false, DokanCoreReplyStepBatchDisabled, 0u},
+      // Batching enabled rejects trailing fragments < min_header_size.
+      {"batch_trailing_fragment_lt_min_hdr", 255u, 0u, 128u, 1u, 0u, true,
+       false, DokanCoreReplyStepTruncated, 0u},
+      {"batch_unaligned_frame_trailing_fragment", 263u, 0u, 129u, 1u, 0u, true,
+       false, DokanCoreReplyStepTruncated, 0u},
+      // Batching enabled accepts 8-byte-rounded non-final frame when tail >=
+      // min_header_size.
+      {"batch_aligned_non_final", 256u, 0u, 128u, 1u, 0u, true, false,
+       DokanCoreReplyStepOk, 128u},
+      {"batch_unaligned_rounded_non_final", 264u, 0u, 129u, 1u, 0u, true, false,
+       DokanCoreReplyStepOk, 136u},
+      // High offset near UINT32_MAX without offset+advance wraparound.
+      {"high_offset_exact_final", kMaxU32, kMaxU32 - 128u, 128u, 5u, 4u, true,
+       false, DokanCoreReplyStepOk, kMaxU32},
+      // Serial rules: zero disallowed unless sentinel; equal allowed;
+      // decreasing rejected.
+      {"serial_zero_disallowed", 136u, 0u, 136u, 0u, 0u, false, false,
+       DokanCoreReplyStepInvalidSerial, 0u},
+      {"serial_zero_sentinel_exact", 136u, 0u, 136u, 0u, 0u, false, true,
+       DokanCoreReplyStepOk, 136u},
+      {"serial_zero_sentinel_unaligned_exact", 131u, 0u, 131u, 0u, 0u, false,
+       true, DokanCoreReplyStepOk, 131u},
+      {"serial_zero_sentinel_rejects_padding", 136u, 0u, 129u, 0u, 0u, true,
+       true, DokanCoreReplyStepInvalidSerial, 0u},
+      {"serial_zero_sentinel_rejects_second_frame", 272u, 0u, 136u, 0u, 0u,
+       true, true, DokanCoreReplyStepInvalidSerial, 0u},
+      {"serial_zero_sentinel_rejects_nonzero_offset", 272u, 136u, 136u, 0u, 1u,
+       true, true, DokanCoreReplyStepInvalidSerial, 136u},
+      {"serial_equal_accepted", 272u, 136u, 136u, 7u, 7u, true, false,
+       DokanCoreReplyStepOk, 272u},
+      {"serial_decreasing_rejected", 272u, 136u, 136u, 6u, 7u, true, false,
+       DokanCoreReplyStepInvalidSerial, 136u},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    next_offset = 0xDEADBEEFu;
+    EXPECT_EQ(DokanCoreStepReplyBatch(tc.buffer_len, tc.offset, kMinHdr,
+                                      tc.struct_size, tc.serial, tc.last_serial,
+                                      tc.allow_batching, tc.allow_zero_sentinel,
+                                      &next_offset),
+              tc.expected_status);
+    EXPECT_EQ(next_offset, tc.expected_next);
+  }
+
+  // Multi-frame walk: 3 frames (unaligned 129 -> 136, aligned 136 -> 272,
+  // unaligned exact final 131 -> 403) with equal then increasing serials.
+  constexpr uint32_t kTotalLen = 136u + 136u + 131u;
+  uint32_t offset = 0u;
+  uint32_t last_serial = 0u;
+  const uint32_t sizes[] = {129u, 136u, 131u};
+  const uint32_t serials[] = {10u, 10u, 11u};
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_EQ(DokanCoreStepReplyBatch(kTotalLen, offset, kMinHdr, sizes[i],
+                                      serials[i], last_serial, true, false,
+                                      &next_offset),
+              DokanCoreReplyStepOk);
+    EXPECT_GT(next_offset, offset);
+    offset = next_offset;
+    last_serial = serials[i];
+  }
+  EXPECT_EQ(offset, kTotalLen);
+}
+
 }  // namespace

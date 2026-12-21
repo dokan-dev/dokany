@@ -187,36 +187,22 @@ BOOLEAN AppendVarSizeOutputString(_Inout_ PIRP Irp, _Inout_ PVOID Dest,
                                   _In_ BOOLEAN FillSpaceWithPartialString) {
   PCHAR buffer = GetOutputBuffer(Irp);
   ULONG_PTR allocatedSize = Irp->IoStatus.Information;
-  if ((PCHAR)Dest < buffer || (PCHAR)Dest > buffer + allocatedSize) {
+  if (buffer == NULL || (PCHAR)Dest < buffer ||
+      (PCHAR)Dest > buffer + allocatedSize) {
     // This is misuse of the function.
     return FALSE;
   }
-  if (Str->Length == 0) {
-    return TRUE;
+  ULONG providedSize = GetProvidedOutputSize(Irp);
+  size_t destOffset = (size_t)((PCHAR)Dest - buffer);
+  size_t copySize = 0;
+  size_t newInformation = allocatedSize;
+  BOOLEAN fits = (BOOLEAN)DokanCorePlanUtf16Append(
+      providedSize, allocatedSize, destOffset, Str->Length,
+      UpdateInformationOnFailure != FALSE, FillSpaceWithPartialString != FALSE,
+      &copySize, &newInformation);
+  Irp->IoStatus.Information = newInformation;
+  if (copySize > 0) {
+    RtlCopyMemory(Dest, Str->Buffer, copySize);
   }
-  ULONG_PTR destOffset = (PCHAR)Dest - buffer;
-  ULONG_PTR remainingSize = allocatedSize - destOffset;
-  ULONG_PTR copySize = Str->Length;
-  if (remainingSize < copySize) {
-    ULONG additionalSize = (ULONG)(copySize - remainingSize);
-    if (!ExtendOutputBufferBySize(Irp, additionalSize,
-                                  UpdateInformationOnFailure)) {
-      if (FillSpaceWithPartialString) {
-        ULONG providedSize = GetProvidedOutputSize(Irp);
-        size_t partialBytes = 0;
-        // ExtendOutputBufferBySize already failed, so full fit is unreachable;
-        // compute the largest whole UTF-16 prefix that fits, like NTFS.
-        BOOLEAN fits = (BOOLEAN)DokanCoreCalcPartialUtf16Copy(
-            providedSize, destOffset, Str->Length, &partialBytes);
-        ASSERT(!fits);
-        DBG_UNREFERENCED_LOCAL_VARIABLE(fits);
-        copySize = partialBytes;
-        Irp->IoStatus.Information = copySize + destOffset;
-      } else {
-        return FALSE;
-      }
-    }
-  }
-  RtlCopyMemory(Dest, Str->Buffer, copySize);
-  return copySize == Str->Length;
+  return fits;
 }
