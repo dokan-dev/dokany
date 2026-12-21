@@ -3925,6 +3925,15 @@ TEST(IoctlSecurityAndBoundsSuite,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
   ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
 
+  // Undersized input buffer must return STATUS_BUFFER_TOO_SMALL without
+  // asserting even when both input and output lengths are 0.
+  const FsctlOutcome zero_in =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_EQ(zero_in.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(zero_in.status);
+  EXPECT_EQ(zero_in.information, 0u);
+
   // Oversized input paired with undersized output must still check output size.
   std::vector<uint8_t> padded_in(64u, 0u);
   auto *pq = reinterpret_cast<STORAGE_PROPERTY_QUERY *>(padded_in.data());
@@ -3937,32 +3946,236 @@ TEST(IoctlSecurityAndBoundsSuite,
       timeout_ms);
   EXPECT_EQ(short_out.status, STATUS_BUFFER_TOO_SMALL)
       << fstest::core::FormatNtStatus(short_out.status);
+  EXPECT_EQ(short_out.information, 0u);
 
-  // Standard input size with full descriptor output must populate descriptor.
+  // 8-byte STORAGE_DESCRIPTOR_HEADER probe reports full descriptor size.
   STORAGE_PROPERTY_QUERY q{};
   q.PropertyId = StorageDeviceProperty;
   q.QueryType = PropertyStandardQuery;
+  STORAGE_DESCRIPTOR_HEADER hdr{};
+  const FsctlOutcome hdr_out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), &hdr, sizeof(hdr), timeout_ms);
+  EXPECT_EQ(hdr_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(hdr_out.status);
+  EXPECT_EQ(hdr_out.information, sizeof(STORAGE_DESCRIPTOR_HEADER));
+  EXPECT_EQ(hdr.Version, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(hdr.Size, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+
+  // Standard input size with full descriptor output must populate descriptor.
   STORAGE_DEVICE_DESCRIPTOR desc{};
   const FsctlOutcome full_out =
       SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
                                &q, sizeof(q), &desc, sizeof(desc), timeout_ms);
   EXPECT_EQ(full_out.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(full_out.status);
-  EXPECT_GE(full_out.information, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(full_out.information, sizeof(STORAGE_DEVICE_DESCRIPTOR));
   EXPECT_EQ(desc.Version, sizeof(STORAGE_DEVICE_DESCRIPTOR));
-  EXPECT_GE(desc.Size, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(desc.Size, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(desc.BusType, BusTypeVirtual);
+  EXPECT_EQ(desc.RemovableMedia, FALSE);
 
-  // PropertyExistsQuery only requires STORAGE_PROPERTY_QUERY input size.
-  q.PropertyId = StorageDeviceUniqueIdProperty;
+  // PropertyExistsQuery only requires STORAGE_PROPERTY_QUERY input size and
+  // succeeds only for supported properties.
+  q.PropertyId = StorageDeviceProperty;
   q.QueryType = PropertyExistsQuery;
   const FsctlOutcome exists_out =
       SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
                                &q, sizeof(q), nullptr, 0, timeout_ms);
   EXPECT_EQ(exists_out.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(exists_out.status);
+  EXPECT_EQ(exists_out.information, 0u);
+
+  q.PropertyId = StorageDeviceUniqueIdProperty;
+  q.QueryType = PropertyExistsQuery;
+  const FsctlOutcome unsup_exists =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), nullptr, 0, timeout_ms);
+  EXPECT_EQ(unsup_exists.status, STATUS_NOT_SUPPORTED)
+      << fstest::core::FormatNtStatus(unsup_exists.status);
+
+  // Unsupported property IDs and query types return STATUS_NOT_SUPPORTED.
+  q.PropertyId = StorageDeviceUniqueIdProperty;
+  q.QueryType = PropertyStandardQuery;
+  const FsctlOutcome unsup_prop =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), &desc, sizeof(desc), timeout_ms);
+  EXPECT_EQ(unsup_prop.status, STATUS_NOT_SUPPORTED)
+      << fstest::core::FormatNtStatus(unsup_prop.status);
+
+  q.PropertyId = StorageDeviceProperty;
+  q.QueryType = PropertyMaskQuery;
+  const FsctlOutcome unsup_type =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_STORAGE_QUERY_PROPERTY,
+                               &q, sizeof(q), &desc, sizeof(desc), timeout_ms);
+  EXPECT_EQ(unsup_type.status, STATUS_NOT_SUPPORTED)
+      << fstest::core::FormatNtStatus(unsup_type.status);
 
   disk.value->reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  // Removable mount must reflect FILE_REMOVABLE_MEDIA in RemovableMedia
+  // through the VPB volume handle path.
+  auto rem_fs = ControllableFs::Create(L"RemProp");
+  ScopedMount rem_mount;
+  MountConfig rem_cfg;
+  rem_cfg.extra_options = DOKAN_OPTION_REMOVABLE;
+  ASSERT_TRUE(rem_mount.Mount(rem_fs, rem_cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(rem_fs, rem_mount, timeout_ms, &error))
+      << error;
+  auto rem_vol = OpenNtObject(
+      DriveVolumeNtPath(rem_mount),
+      FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, 0);
+  ASSERT_TRUE(rem_vol.ok()) << fstest::core::FormatNtStatus(rem_vol.status);
+  EXPECT_EQ(rem_vol.information, kFileOpened);
+  q.PropertyId = StorageDeviceProperty;
+  q.QueryType = PropertyStandardQuery;
+  STORAGE_DEVICE_DESCRIPTOR rem_desc{};
+  const FsctlOutcome rem_out = SendNtDeviceIoctlBounded(
+      rem_vol.value->get(), IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+      &rem_desc, sizeof(rem_desc), timeout_ms);
+  EXPECT_EQ(rem_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rem_out.status);
+  EXPECT_EQ(rem_out.information, sizeof(STORAGE_DEVICE_DESCRIPTOR));
+  EXPECT_EQ(rem_desc.RemovableMedia, TRUE);
+  EXPECT_EQ(rem_desc.BusType, BusTypeVirtual);
+  rem_vol.value->reset();
+  ASSERT_TRUE(rem_mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, VolumeBaseIoctlsRouteOnlyOnVolumeHandles) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"VolRoute");
+  fs->SeedFile(L"\\regular.txt", {'h', 'e', 'l', 'l', 'o'});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Include FILE_READ_DATA so I/O Manager traverses the VPB to
+  // Vcb->DeviceObject (reaching VolumeDeviceControl) rather than opening
+  // Dcb->DeviceObject directly.
+  auto vol = OpenNtObject(DriveVolumeNtPath(mount),
+                          FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          kShareAll, 0);
+  ASSERT_TRUE(vol.ok()) << fstest::core::FormatNtStatus(vol.status);
+  EXPECT_EQ(vol.information, kFileOpened);
+
+  // Confirm VPB traversal: FSCTL_IS_VOLUME_MOUNTED succeeds only on Vcb
+  // handles.
+  const FsctlOutcome mounted =
+      SendFsctlBounded(vol.value->get(), FSCTL_IS_VOLUME_MOUNTED, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  EXPECT_EQ(mounted.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(mounted.status);
+
+  VOLUME_GET_GPT_ATTRIBUTES_INFORMATION gpt{};
+  const FsctlOutcome vol_gpt = SendNtDeviceIoctlBounded(
+      vol.value->get(), IOCTL_VOLUME_GET_GPT_ATTRIBUTES, nullptr, 0, &gpt,
+      sizeof(gpt), timeout_ms);
+  EXPECT_EQ(vol_gpt.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(vol_gpt.status);
+  EXPECT_EQ(vol_gpt.information, sizeof(gpt));
+  EXPECT_EQ(gpt.GptAttributes, 0u);
+
+  VOLUME_DISK_EXTENTS ext{};
+  const FsctlOutcome vol_ext = SendNtDeviceIoctlBounded(
+      vol.value->get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &ext,
+      sizeof(ext), timeout_ms);
+  EXPECT_EQ(vol_ext.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(vol_ext.status);
+  EXPECT_EQ(vol_ext.information, sizeof(ext));
+  EXPECT_EQ(ext.NumberOfDiskExtents, 1u);
+  EXPECT_EQ(ext.Extents[0].DiskNumber, 0u);
+  EXPECT_EQ(ext.Extents[0].StartingOffset.QuadPart, 0);
+  EXPECT_EQ(ext.Extents[0].ExtentLength.QuadPart,
+            static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE));
+
+  // Regular file and directory handles must reject IOCTL_VOLUME_* with
+  // STATUS_INVALID_PARAMETER.
+  const std::wstring file_nt = DriveVolumeNtPath(mount) + L"\\regular.txt";
+  auto file = OpenNtObject(file_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file.ok()) << fstest::core::FormatNtStatus(file.status);
+
+  const std::wstring dir_nt = DriveVolumeNtPath(mount) + L"\\";
+  auto dir = OpenNtObject(dir_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                          FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(dir.ok()) << fstest::core::FormatNtStatus(dir.status);
+
+  for (HANDLE non_vol : {file.value->get(), dir.value->get()}) {
+    const FsctlOutcome non_vol_gpt =
+        SendNtDeviceIoctlBounded(non_vol, IOCTL_VOLUME_GET_GPT_ATTRIBUTES,
+                                 nullptr, 0, &gpt, sizeof(gpt), timeout_ms);
+    EXPECT_EQ(non_vol_gpt.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(non_vol_gpt.status);
+
+    const FsctlOutcome non_vol_ext =
+        SendNtDeviceIoctlBounded(non_vol, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                                 nullptr, 0, &ext, sizeof(ext), timeout_ms);
+    EXPECT_EQ(non_vol_ext.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(non_vol_ext.status);
+  }
+
+  dir.value->reset();
+  file.value->reset();
+  vol.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     MediaTypesExAndDiskWritableReflectWriteProtectOption) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  for (const bool write_protect : {false, true}) {
+    auto fs = ControllableFs::Create(write_protect ? L"RoMedia" : L"RwMedia");
+    ScopedMount mount;
+    MountConfig cfg;
+    if (write_protect) {
+      cfg.extra_options = DOKAN_OPTION_WRITE_PROTECT;
+    }
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    auto vol = OpenNtObject(DriveVolumeNtPath(mount),
+                            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, 0);
+    ASSERT_TRUE(vol.ok()) << fstest::core::FormatNtStatus(vol.status);
+    EXPECT_EQ(vol.information, kFileOpened);
+
+    const FsctlOutcome writable =
+        SendNtDeviceIoctlBounded(vol.value->get(), IOCTL_DISK_IS_WRITABLE,
+                                 nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_EQ(writable.status,
+              write_protect ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(writable.status);
+
+    GET_MEDIA_TYPES mt{};
+    const FsctlOutcome media = SendNtDeviceIoctlBounded(
+        vol.value->get(), IOCTL_STORAGE_GET_MEDIA_TYPES_EX, nullptr, 0, &mt,
+        sizeof(mt), timeout_ms);
+    EXPECT_EQ(media.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(media.status);
+    EXPECT_EQ(media.information, sizeof(mt));
+    const DWORD expected_chars =
+        MEDIA_CURRENTLY_MOUNTED |
+        (write_protect ? (MEDIA_READ_ONLY | MEDIA_WRITE_PROTECTED)
+                       : MEDIA_READ_WRITE);
+    EXPECT_EQ(mt.MediaInfo[0].DeviceSpecific.DiskInfo.MediaCharacteristics,
+              expected_chars);
+
+    VOLUME_GET_GPT_ATTRIBUTES_INFORMATION gpt{};
+    const FsctlOutcome gpt_out = SendNtDeviceIoctlBounded(
+        vol.value->get(), IOCTL_VOLUME_GET_GPT_ATTRIBUTES, nullptr, 0, &gpt,
+        sizeof(gpt), timeout_ms);
+    EXPECT_EQ(gpt_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(gpt_out.status);
+    EXPECT_EQ(gpt.GptAttributes,
+              write_protect ? GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY : 0ULL);
+
+    vol.value->reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
 }
 
 void AssertUserModeMountDevLinkDenied(HANDLE target,
