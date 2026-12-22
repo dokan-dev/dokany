@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/fcb.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
+#include "core/path_rules.h"
 
 NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
                              __in PDokanFCB Fcb,
@@ -491,6 +492,30 @@ static VOID PopulateRenameFlags(__in FILE_INFORMATION_CLASS InfoClass,
   }
 }
 
+// Caller must hold RootDirectoryFcb locked RO so RootFileName stays stable.
+static ULONG PopulateRelativeRenamePath(__in PUNICODE_STRING RootFileName,
+                                        __out_opt PWCHAR DestBuffer,
+                                        __in_bcount(RenameFileNameLength)
+                                            const WCHAR *RenameFileName,
+                                        __in ULONG RenameFileNameLength) {
+  ULONG rootLength = (RootFileName->Buffer != NULL) ? RootFileName->Length : 0;
+  BOOLEAN addSeparator =
+      rootLength >= sizeof(WCHAR) &&
+      RootFileName->Buffer[rootLength / sizeof(WCHAR) - 1] != L'\\';
+  ULONG prefixLength = rootLength + (addSeparator ? sizeof(WCHAR) : 0);
+  if (DestBuffer != NULL) {
+    if (rootLength > 0) {
+      RtlCopyMemory(DestBuffer, RootFileName->Buffer, rootLength);
+    }
+    if (addSeparator) {
+      DestBuffer[rootLength / sizeof(WCHAR)] = L'\\';
+    }
+    RtlCopyMemory((PCHAR)DestBuffer + prefixLength, RenameFileName,
+                  RenameFileNameLength);
+  }
+  return prefixLength + RenameFileNameLength;
+}
+
 // Need to be called with RootDirectoryFcb locked RO.
 // If EventContext is NULL, the function will do a Dry run where it will only
 // calculate the renamed FileName size and return it.
@@ -548,12 +573,19 @@ ULONG PopulateRenameEventInformations(__in PREQUEST_CONTEXT RequestContext,
                     renameInfo->FileName, renameInfoFileNameLength);
     }
   } else if (renameInfo->RootDirectory == NULL || !RootDirectoryFcb) {
-    // Fully qualified rename: TargetFileObject hold the full path
-    // destination
+    // Fully qualified rename: TargetFileObject holds the full destination path.
+    // Strip a single trailing backslash (except on volume root) so directory
+    // renames ending in '\' keep canonical FCB keys.
     fileNameLength = targetFileObject->FileName.Length;
-    if (renameContext) {
+    if (fileNameLength > sizeof(WCHAR) &&
+        targetFileObject->FileName.Buffer != NULL &&
+        targetFileObject->FileName.Buffer[fileNameLength / sizeof(WCHAR) - 1] ==
+            L'\\') {
+      fileNameLength -= sizeof(WCHAR);
+    }
+    if (renameContext && fileNameLength > 0) {
       RtlCopyMemory(renameContext->FileName, targetFileObject->FileName.Buffer,
-                    targetFileObject->FileName.Length);
+                    fileNameLength);
     }
   } else {
     // Relative rename: RenameInfo only contains the filename. We need to
@@ -561,20 +593,10 @@ ULONG PopulateRenameEventInformations(__in PREQUEST_CONTEXT RequestContext,
     // TargetFileObject->RelatedFileObject is possible but not enough in some
     // cases.
     // Note: FASTFAT does not support this type of rename but NTFS does.
-    PUNICODE_STRING rootFileName = &RootDirectoryFcb->FileName;
-    BOOLEAN addSeparator =
-        rootFileName->Buffer[rootFileName->Length / sizeof(WCHAR) - 1] != L'\\';
-    fileNameLength = rootFileName->Length + (addSeparator ? sizeof(WCHAR) : 0);
-    if (renameContext) {
-      RtlCopyMemory(renameContext->FileName, rootFileName->Buffer,
-                    rootFileName->Length);
-      if (addSeparator) {
-        renameContext->FileName[rootFileName->Length / sizeof(WCHAR)] = L'\\';
-      }
-      RtlCopyMemory((PCHAR)renameContext->FileName + fileNameLength,
-                    renameInfo->FileName, renameInfoFileNameLength);
-    }
-    fileNameLength += renameInfoFileNameLength;
+    fileNameLength = PopulateRelativeRenamePath(
+        &RootDirectoryFcb->FileName,
+        renameContext ? renameContext->FileName : NULL, renameInfo->FileName,
+        renameInfoFileNameLength);
   }
 
   if (renameContext) {
@@ -990,15 +1012,21 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       // Process rename
       oldFileName =
           DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);
-      // Copy new file name
-      PVOID buffer = DokanAllocZero(EventInfo->BufferLength + sizeof(WCHAR));
+      // Copy new file name, canonicalizing trailing :$DATA / ::$DATA suffixes
+      // when alternate streams are enabled so Vcb->FcbTable keys stay aligned
+      // with DokanAcquireCreateFcb.
+      size_t canonicalLength = EventInfo->BufferLength;
+      if (RequestContext->Dcb->UseAltStream) {
+        canonicalLength = DokanCoreTrimDefaultDataStream(
+            (const uint16_t *)EventInfo->Buffer, EventInfo->BufferLength);
+      }
+      PVOID buffer = DokanAllocZero(canonicalLength + sizeof(WCHAR));
       if (buffer == NULL) {
         RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
         __leave;
       }
-      RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
-      DokanRenameFcb(RequestContext, fcb, buffer,
-                     (USHORT)EventInfo->BufferLength);
+      RtlCopyMemory(buffer, EventInfo->Buffer, canonicalLength);
+      DokanRenameFcb(RequestContext, fcb, buffer, (USHORT)canonicalLength);
       DOKAN_LOG_FINE_IRP(RequestContext, "Fcb=%p renamed \"%wZ\"", fcb,
                          &fcb->FileName);
       break;

@@ -60,6 +60,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel - Align `SL_OPEN_TARGET_DIRECTORY` on the volume root `L"\\"` in
+  `sys/create.c` (`DokanGetParentDir`) from `STATUS_ACCESS_DENIED` to
+  `STATUS_INVALID_PARAMETER` per `[MS-FSA 2.1.5.1.2]`, and reject create paths
+  containing embedded NULs, consecutive backslashes, or relative compositions
+  exceeding 65534 bytes (`UINT16_MAX - 1`) with `STATUS_OBJECT_NAME_INVALID`.
 - Kernel / Testing - Fix storage and volume device IOCTLs in `sys/device.c`:
   validate output buffer sizes and populate `STORAGE_DESCRIPTOR_HEADER` /
   `STORAGE_DEVICE_DESCRIPTOR` (`BusTypeVirtual`, `RemovableMedia`) in
@@ -291,6 +296,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Extract Layer 1 pure-C11 path planning, validation,
+  `:$DATA` canonicalization, and parent-span helpers into
+  `sys/core/path_rules.{h,c}` (`DokanCorePlanRelativeName`,
+  `DokanCoreValidateCreatePath`, `DokanCoreTrimDefaultDataStream`,
+  `DokanCoreParentSpan`): fix handle-relative mount-root alternate data stream
+  FCB keys (`\ + :stream -> \:stream` without trailing embedded NUL, #1472),
+  prevent `USHORT` truncation on overlong relative create compositions and
+  guard `PopulateRelativeRenamePath` (`sys/fileinfo.c`) against zero-length
+  root FCBs, canonicalize trailing `:$DATA`/`::$DATA` FCB keys across create
+  and rename completion while preserving explicit stream syntax for user-mode
+  callbacks, eliminate trailing-backslash FCB key duplication in
+  `DokanGetParentDir`, and add `tests/sys_core/` and `driver_test` coverage.
 - Kernel - Apply `DOKAN_OPTIONS.VolumeSecurityDescriptor` to the named network
   redirector volume device for `DOKAN_OPTION_NETWORK` mounts before publication
   instead of discarding it on the unnamed placeholder disk device (#1401).

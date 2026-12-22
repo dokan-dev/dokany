@@ -151,9 +151,9 @@ static BOOL MirrorDetermineIsDirectory(_In_ HANDLE Handle,
 
 // Matches the mount root L"\\" and its default directory index aliases
 // (NTFS opens a directory's default $I30 index via ::$INDEX_ALLOCATION or
-// :$I30:$INDEX_ALLOCATION; dokan3.sys omits the leading '\\' when opened
-// relative to a root directory handle). Named $DATA streams on the root
-// (e.g. L"\\:ads" or L":ads") do not match and remain deletable.
+// :$I30:$INDEX_ALLOCATION, accepting both rooted and unrooted forms for
+// defense-in-depth). Named $DATA streams on the root (e.g. L"\\:ads" or
+// L":ads") do not match and remain deletable.
 static BOOL MirrorIsMountRootPath(_In_ LPCWSTR FileName) {
   if (wcscmp(FileName, L"\\") == 0) {
     return TRUE;
