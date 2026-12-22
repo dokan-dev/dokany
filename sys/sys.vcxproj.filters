@@ -100,6 +100,9 @@
     <ClCompile Include="dispatch.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="core\create_rules.c">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
     <ClCompile Include="core\irp_math.c">
       <Filter>Source Files\core</Filter>
     </ClCompile>
@@ -139,6 +142,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="core\core_types.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\create_rules.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
     <ClInclude Include="core\irp_math.h">

@@ -24,7 +24,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "network.h"
 #include "util/fcb.h"
 #include "util/str.h"
+#include "core/create_rules.h"
 #include "core/path_rules.h"
+#include "core/wire_validate.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DokanDispatchCreate)
@@ -625,6 +627,342 @@ static NTSTATUS DokanEvaluateCreateOplockState(
   return oplockStatus;
 }
 
+static BOOLEAN DokanIsPreStartSystemVolumeInfoPath(
+    __in const UNICODE_STRING *FileName) {
+  if (FileName->Length < systemVolumeInformationFileName.Length ||
+      FileName->Buffer == NULL) {
+    return FALSE;
+  }
+  if (!RtlPrefixUnicodeString(&systemVolumeInformationFileName, FileName,
+                              /*CaseInSensitive=*/TRUE)) {
+    return FALSE;
+  }
+  if (FileName->Length == systemVolumeInformationFileName.Length) {
+    return TRUE;
+  }
+  if (FileName->Length <
+      systemVolumeInformationFileName.Length + sizeof(WCHAR)) {
+    return FALSE;
+  }
+  WCHAR nextChar =
+      FileName->Buffer[systemVolumeInformationFileName.Length / sizeof(WCHAR)];
+  return (BOOLEAN)(nextChar == L'\\' || nextChar == L':');
+}
+
+// Handles early IRP_MJ_CREATE requests arriving before user mode starts
+// pulling events (internal mount trigger, pre-mount root FileFs* probes, and
+// early minifilter opens). Rejects System Volume Information (case-insensitive)
+// and snapvol.cfg without deadlocking mount startup; returns FILE_OPENED for
+// accepted pre-start opens.
+static NTSTATUS DokanHandlePreStartCreate(__in PREQUEST_CONTEXT RequestContext,
+                                          __in PFILE_OBJECT FileObject,
+                                          __in PDOKAN_LOGGER Logger) {
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Pre-event-loop open before startup is finished.");
+  if (FileObject->FileName.Length > 0 && FileObject->FileName.Buffer != NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Verify if the system tries to access System Volume");
+    if (DokanIsPreStartSystemVolumeInfoPath(&FileObject->FileName)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "It's an access to System Volume, so don't return "
+                         "SUCCESS. We don't have one.");
+      return STATUS_NO_SUCH_FILE;
+    }
+    // VMware App Volumes Agent would immediately issue an unmount request if a
+    // dummy handle were returned for this file before startup finishes, which
+    // can deadlock in that mount context.
+    if (RtlEqualUnicodeString(&FileObject->FileName, &snapvolCfgFileName,
+                              /*CaseInsensitive=*/TRUE)) {
+      DokanLogInfo(Logger,
+                   L"Failing open request for snapvol.cfg before "
+                   L"IOCTL_EVENT_WAIT");
+      return STATUS_NO_SUCH_FILE;
+    }
+  }
+  BOOLEAN isInternalRootOpen =
+      (BOOLEAN)(RequestContext->Irp->RequestorMode == KernelMode &&
+                (FileObject->FileName.Length == 0 ||
+                 (FileObject->FileName.Length == sizeof(WCHAR) &&
+                  FileObject->FileName.Buffer != NULL &&
+                  FileObject->FileName.Buffer[0] == L'\\')));
+  if (isInternalRootOpen) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
+        &FileObject->FileName);
+  } else {
+    DokanLogInfo(Logger,
+                 L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
+                 &FileObject->FileName);
+  }
+  FileObject->FsContext = &RequestContext->Vcb->PreStartFileHeader;
+  RequestContext->Irp->IoStatus.Information = FILE_OPENED;
+  return STATUS_SUCCESS;
+}
+
+// Resolves the base name for a relative IRP_MJ_CREATE. For non-FCB handles
+// (FsContext2 == NULL), allows rooted targets on FO_DIRECT_DEVICE_OPEN (used
+// by direct-device relative rename) and empty-name volume reopens, rejecting
+// non-empty relative names against volume handles and all other non-FCB
+// handles with STATUS_INVALID_PARAMETER (matching NTFS).
+static NTSTATUS DokanResolveRelatedCreateFileName(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in_opt PFILE_OBJECT RelatedFileObject,
+    __out PUNICODE_STRING *OutRelatedFileName) {
+  *OutRelatedFileName = NULL;
+  if (RelatedFileObject == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  if (RelatedFileObject->FsContext2 == NULL) {
+    if (FileObject->FileName.Length == 0) {
+      if (RelatedFileObject->FsContext ==
+          &RequestContext->Vcb->VolumeFileHeader) {
+        return STATUS_SUCCESS;
+      }
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejecting empty-name relative create against non-volume "
+          "RelatedFileObject=%p",
+          RelatedFileObject);
+      return STATUS_INVALID_PARAMETER;
+    }
+    BOOLEAN isRooted = (BOOLEAN)(FileObject->FileName.Length >= sizeof(WCHAR) &&
+                                 FileObject->FileName.Buffer != NULL &&
+                                 FileObject->FileName.Buffer[0] == L'\\');
+    if (isRooted && FlagOn(RelatedFileObject->Flags, FO_DIRECT_DEVICE_OPEN)) {
+      return STATUS_SUCCESS;
+    }
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting relative create against non-FCB RelatedFileObject=%p "
+        "(Flags=0x%lx, FileName=\"%wZ\")",
+        RelatedFileObject, RelatedFileObject->Flags, &FileObject->FileName);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (GetIdentifierType(RelatedFileObject->FsContext2) != CCB) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Using relatedFileObject->FileName is not safe here; copy the cached FCB
+  // name under Fcb->MainResource shared.
+  PDokanCCB relatedCcb = (PDokanCCB)RelatedFileObject->FsContext2;
+  PDokanFCB relatedFcb = relatedCcb->Fcb;
+  if (relatedFcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  DokanFCBLockRO(relatedFcb);
+  if (relatedFcb->FileName.Length == 0 || relatedFcb->FileName.Buffer == NULL) {
+    DokanFCBUnlock(relatedFcb);
+    return STATUS_INVALID_PARAMETER;
+  }
+  PUNICODE_STRING relatedFileName = DokanAlloc(sizeof(UNICODE_STRING));
+  if (relatedFileName == NULL) {
+    DokanFCBUnlock(relatedFcb);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Can't allocatePool for relatedFileName");
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  relatedFileName->Buffer = DokanAlloc(relatedFcb->FileName.MaximumLength);
+  if (relatedFileName->Buffer == NULL) {
+    DokanFCBUnlock(relatedFcb);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Can't allocatePool for relatedFileName buffer");
+    DokanFree(relatedFileName);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  relatedFileName->MaximumLength = relatedFcb->FileName.MaximumLength;
+  relatedFileName->Length = relatedFcb->FileName.Length;
+  RtlUnicodeStringCopy(relatedFileName, &relatedFcb->FileName);
+  DokanFCBUnlock(relatedFcb);
+  *OutRelatedFileName = relatedFileName;
+  return STATUS_SUCCESS;
+}
+
+static VOID DokanWriteIntermediateUnicodeString(__in PVOID AccessStateBase,
+                                                __in ULONG SlotOffset,
+                                                __in_bcount_opt(Length)
+                                                    const WCHAR *Buffer,
+                                                __in USHORT Length,
+                                                __in USHORT MaxLen) {
+  PDOKAN_UNICODE_STRING_INTERMEDIATE dst =
+      (PDOKAN_UNICODE_STRING_INTERMEDIATE)((PCHAR)AccessStateBase + SlotOffset);
+  dst->Length = Length;
+  dst->MaximumLength = MaxLen;
+  if (Length > 0 && Buffer != NULL) {
+    RtlCopyMemory(dst->Buffer, Buffer, Length);
+    *(WCHAR *)((PCHAR)dst->Buffer + Length) = 0;
+  } else {
+    dst->Buffer[0] = 0;
+  }
+}
+
+static VOID DokanCaptureCreateAccessStateInputs(
+    __in const IO_STACK_LOCATION *IrpSp, __in BOOLEAN OpenTargetDirectory,
+    __out PSECURITY_DESCRIPTOR *OutAssignedSd, __out ULONG *OutSdLen,
+    __out ULONG *OutObjNameLen, __out ULONG *OutObjTypeLen) {
+  *OutAssignedSd = NULL;
+  *OutSdLen = 0;
+  *OutObjNameLen = 0;
+  *OutObjTypeLen = 0;
+
+  const PACCESS_STATE accessState =
+      IrpSp->Parameters.Create.SecurityContext->AccessState;
+  if (accessState == NULL) {
+    return;
+  }
+
+  if (accessState->SecurityDescriptor != NULL) {
+    BOOLEAN isDirObject = (BOOLEAN)(((IrpSp->Parameters.Create.Options &
+                                      FILE_DIRECTORY_FILE) != 0) ||
+                                    OpenTargetDirectory);
+    if (SeAssignSecurity(NULL,  // Parent inheritance is handled in user mode.
+                         accessState->SecurityDescriptor, OutAssignedSd,
+                         isDirObject, &accessState->SubjectSecurityContext,
+                         IoGetFileObjectGenericMapping(),
+                         PagedPool) == STATUS_SUCCESS) {
+      *OutSdLen = RtlLengthSecurityDescriptor(*OutAssignedSd);
+    } else {
+      *OutAssignedSd = NULL;
+    }
+  }
+  if (accessState->ObjectName.Length > 0 &&
+      accessState->ObjectName.Buffer != NULL) {
+    *OutObjNameLen = accessState->ObjectName.Length;
+  }
+  if (accessState->ObjectTypeName.Length > 0 &&
+      accessState->ObjectTypeName.Buffer != NULL) {
+    *OutObjTypeLen = accessState->ObjectTypeName.Length;
+  }
+}
+
+static VOID DokanPopulateCreateAccessState(
+    __in const ACCESS_STATE *AccessState,
+    __in const DOKAN_CORE_CREATE_EVENT_LAYOUT *Layout, __in USHORT ObjNameLen,
+    __in USHORT ObjTypeLen, __out PDOKAN_ACCESS_STATE_INTERMEDIATE DstAccess) {
+  DstAccess->SecurityEvaluated = AccessState->SecurityEvaluated;
+  DstAccess->GenerateAudit = AccessState->GenerateAudit;
+  DstAccess->GenerateOnClose = AccessState->GenerateOnClose;
+  DstAccess->AuditPrivileges = AccessState->AuditPrivileges;
+  DstAccess->Flags = AccessState->Flags;
+  DstAccess->RemainingDesiredAccess = AccessState->RemainingDesiredAccess;
+  DstAccess->PreviouslyGrantedAccess = AccessState->PreviouslyGrantedAccess;
+  DstAccess->OriginalDesiredAccess = AccessState->OriginalDesiredAccess;
+
+  // AccessState offsets are relative to the start address of AccessState.
+  DstAccess->SecurityDescriptorOffset = Layout->sd_offset;
+  DstAccess->UnicodeStringObjectNameOffset = Layout->obj_name_offset;
+  DstAccess->UnicodeStringObjectTypeOffset = Layout->obj_type_offset;
+
+  DokanWriteIntermediateUnicodeString(DstAccess, Layout->obj_name_offset,
+                                      AccessState->ObjectName.Buffer,
+                                      ObjNameLen, Layout->obj_name_max_len);
+  DokanWriteIntermediateUnicodeString(DstAccess, Layout->obj_type_offset,
+                                      AccessState->ObjectTypeName.Buffer,
+                                      ObjTypeLen, Layout->obj_type_max_len);
+}
+
+// Plans, allocates, and populates the outbound IRP_MJ_CREATE EVENT_CONTEXT
+// frame. Always releases any SeAssignSecurity descriptor before returning. Must
+// be called with DokanFCBLockRW(Fcb) held exclusively.
+static NTSTATUS DokanBuildCreateEventContext(
+    __in PREQUEST_CONTEXT RequestContext, __in PDOKAN_LOGGER Logger,
+    __in PDokanFCB Fcb, __in PDokanCCB Ccb,
+    __in_bcount(EventFileNameLength) const WCHAR *EventFileName,
+    __in ULONG EventFileNameLength, __in BOOLEAN IsReadOnly,
+    __in BOOLEAN OpenTargetDirectory, __out PEVENT_CONTEXT *OutEventContext) {
+  *OutEventContext = NULL;
+
+  const PIO_SECURITY_CONTEXT secCtx =
+      RequestContext->IrpSp->Parameters.Create.SecurityContext;
+  const PACCESS_STATE accessState = secCtx->AccessState;
+  PSECURITY_DESCRIPTOR newFileSecurityDescriptor = NULL;
+  ULONG sdLen = 0;
+  ULONG objNameLen = 0;
+  ULONG objTypeLen = 0;
+
+  DokanCaptureCreateAccessStateInputs(
+      RequestContext->IrpSp, OpenTargetDirectory, &newFileSecurityDescriptor,
+      &sdLen, &objNameLen, &objTypeLen);
+
+  DOKAN_CORE_CREATE_EVENT_LAYOUT layout;
+  if (!DokanCorePlanCreateEvent(
+          (uint32_t)sizeof(EVENT_CONTEXT),
+          (uint32_t)FIELD_OFFSET(EVENT_CONTEXT,
+                                 Operation.Create.SecurityContext.AccessState),
+          (uint32_t)FIELD_OFFSET(EVENT_CONTEXT, Operation.Create),
+          (uint32_t)FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer),
+          (uint32_t)sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE),
+          (uint32_t)sizeof(void *), sdLen, objNameLen, objTypeLen,
+          EventFileNameLength, EVENT_CONTEXT_MAX_SIZE, &layout)) {
+    if (newFileSecurityDescriptor != NULL) {
+      SeDeassignSecurity(&newFileSecurityDescriptor);
+    }
+    InterlockedIncrement64((LONG64 *)&RequestContext->Vcb->VolumeMetrics
+                               .LargeIRPRegistrationCanceled);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Create event frame failed bounds validation "
+                       "(sd=%lu obj=%lu type=%lu name=%lu)",
+                       sdLen, objNameLen, objTypeLen, EventFileNameLength);
+    return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                         L"Create event frame failed bounds validation "
+                         L"(sd=%lu obj=%lu type=%lu name=%lu), canceling IRP.",
+                         sdLen, objNameLen, objTypeLen, EventFileNameLength);
+  }
+
+  PEVENT_CONTEXT eventContext =
+      AllocateEventContext(RequestContext, layout.raw_event_length, Ccb);
+  if (eventContext == NULL) {
+    if (newFileSecurityDescriptor != NULL) {
+      SeDeassignSecurity(&newFileSecurityDescriptor);
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext, "Was not able to allocate eventContext");
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  if (accessState != NULL) {
+    DokanPopulateCreateAccessState(
+        accessState, &layout, (USHORT)objNameLen, (USHORT)objTypeLen,
+        &eventContext->Operation.Create.SecurityContext.AccessState);
+  }
+
+  eventContext->Operation.Create.SecurityContext.DesiredAccess =
+      secCtx->DesiredAccess;
+  eventContext->Operation.Create.FileAttributes =
+      RequestContext->IrpSp->Parameters.Create.FileAttributes;
+  eventContext->Operation.Create.CreateOptions =
+      DokanCoreEffectiveCreateOptions(
+          IsReadOnly != FALSE, RequestContext->IrpSp->Parameters.Create.Options,
+          OpenTargetDirectory != FALSE);
+  eventContext->Operation.Create.ShareAccess =
+      RequestContext->IrpSp->Parameters.Create.ShareAccess;
+  eventContext->Operation.Create.FileNameLength = EventFileNameLength;
+  eventContext->Operation.Create.FileNameOffset = layout.file_name_offset;
+  eventContext->Operation.Create.FcbId = Fcb->FcbId;
+
+  if (newFileSecurityDescriptor != NULL) {
+    if (sdLen > 0) {
+      RtlCopyMemory((PCHAR)eventContext + layout.aligned_base_size,
+                    newFileSecurityDescriptor, sdLen);
+    }
+    SeDeassignSecurity(&newFileSecurityDescriptor);
+  }
+
+  eventContext->Context = 0;
+  eventContext->FileFlags |= DokanFCBFlagsGet(Fcb);
+
+  PCHAR dstFileName =
+      (PCHAR)&eventContext->Operation.Create + layout.file_name_offset;
+  if (EventFileNameLength > 0 && EventFileName != NULL) {
+    RtlCopyMemory(dstFileName, EventFileName, EventFileNameLength);
+  }
+  *(PWCHAR)(dstFileName + EventFileNameLength) = 0;
+
+  *OutEventContext = eventContext;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanDispatchCreate(__in PREQUEST_CONTEXT RequestContext)
 
@@ -650,21 +988,11 @@ Return Value:
   PEVENT_CONTEXT eventContext = NULL;
   PFILE_OBJECT relatedFileObject;
   ULONG fileNameLength = 0;
-  ULONG eventLength;
   PDokanFCB fcb = NULL;
-  PDokanFCB relatedFcb = NULL;
   PDokanCCB ccb = NULL;
   PWCHAR fileName = NULL;
   BOOLEAN useOriginalFileNameForEvent = FALSE;
-  ULONG securityDescriptorSize = 0;
-  ULONG alignedEventContextSize = 0;
-  ULONG alignedObjectNameSize =
-      PointerAlignSize(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE));
-  ULONG alignedObjectTypeNameSize =
-      PointerAlignSize(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE));
-  PDOKAN_UNICODE_STRING_INTERMEDIATE intermediateUnicodeStr = NULL;
   PUNICODE_STRING relatedFileName = NULL;
-  PSECURITY_DESCRIPTOR newFileSecurityDescriptor = NULL;
   BOOLEAN openRequiringOplock = FALSE;
   BOOLEAN checkedShareAccess = FALSE;
   BOOLEAN eventContextConsumed = FALSE;
@@ -734,53 +1062,7 @@ Return Value:
     }
 
     if (!DokanHasEventWait(RequestContext->Vcb)) {
-      // Reached by the driver's internal ZwCreateFile mount trigger and by
-      // early kernel/filter opens (such as antivirus) arriving before user
-      // mode starts pulling events.
-      DOKAN_LOG_FINE_IRP(RequestContext,
-                         "Pre-event-loop open before startup is finished.");
-      if (fileObject->FileName.Length > 0) {
-        DOKAN_LOG_FINE_IRP(
-            RequestContext,
-            "Verify if the system tries to access System Volume");
-        if (StartsWith(&fileObject->FileName,
-                       &systemVolumeInformationFileName)) {
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "It's an access to System Volume, so don't return "
-                             "SUCCESS. We don't have one.");
-          status = STATUS_NO_SUCH_FILE;
-          __leave;
-        }
-        // VMware App Volumes Agent would immediately issue an unmount request
-        // if a dummy handle were returned for this file before startup
-        // finishes, which can deadlock in that mount context.
-        if (RtlEqualUnicodeString(&fileObject->FileName, &snapvolCfgFileName,
-                                  /*CaseInsensitive=*/TRUE)) {
-          DokanLogInfo(&logger,
-                       L"Failing open request for snapvol.cfg before "
-                       L"IOCTL_EVENT_WAIT");
-          status = STATUS_NO_SUCH_FILE;
-          __leave;
-        }
-      }
-      BOOLEAN isInternalRootOpen =
-          (BOOLEAN)(RequestContext->Irp->RequestorMode == KernelMode &&
-                    (fileObject->FileName.Length == 0 ||
-                     (fileObject->FileName.Length == sizeof(WCHAR) &&
-                      fileObject->FileName.Buffer != NULL &&
-                      fileObject->FileName.Buffer[0] == L'\\')));
-      if (isInternalRootOpen) {
-        DOKAN_LOG_FINE_IRP(
-            RequestContext,
-            "Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
-            &fileObject->FileName);
-      } else {
-        DokanLogInfo(&logger,
-                     L"Handle created before IOCTL_EVENT_WAIT for file \"%wZ\"",
-                     &fileObject->FileName);
-      }
-      fileObject->FsContext = &RequestContext->Vcb->PreStartFileHeader;
-      status = STATUS_SUCCESS;
+      status = DokanHandlePreStartCreate(RequestContext, fileObject, &logger);
       __leave;
     }
 
@@ -798,9 +1080,9 @@ Return Value:
     }
 
     if ((fileObject->FileName.Length > sizeof(WCHAR)) &&
+        (fileObject->FileName.Buffer != NULL) &&
         (fileObject->FileName.Buffer[1] == L'\\') &&
         (fileObject->FileName.Buffer[0] == L'\\')) {
-
       fileObject->FileName.Length -= sizeof(WCHAR);
 
       RtlMoveMemory(&fileObject->FileName.Buffer[0],
@@ -808,52 +1090,23 @@ Return Value:
                     fileObject->FileName.Length);
     }
 
-    // Get RelatedFileObject filename.
-    if (relatedFileObject != NULL && relatedFileObject->FsContext2) {
-      // Using relatedFileObject->FileName is not safe here, use cached filename
-      // from context.
-      PDokanCCB relatedCcb = (PDokanCCB)relatedFileObject->FsContext2;
-      if (relatedCcb->Fcb) {
-        relatedFcb = relatedCcb->Fcb;
-        DokanFCBLockRO(relatedFcb);
-        if (relatedFcb->FileName.Length > 0 &&
-            relatedFcb->FileName.Buffer != NULL) {
-          relatedFileName = DokanAlloc(sizeof(UNICODE_STRING));
-          if (relatedFileName == NULL) {
-            DOKAN_LOG_FINE_IRP(RequestContext, "Can't allocatePool for relatedFileName");
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            DokanFCBUnlock(relatedFcb);
-            __leave;
-          }
-          relatedFileName->Buffer =
-              DokanAlloc(relatedFcb->FileName.MaximumLength);
-          if (relatedFileName->Buffer == NULL) {
-            DOKAN_LOG_FINE_IRP(RequestContext, "Can't allocatePool for relatedFileName buffer");
-            DokanFree(relatedFileName);
-            relatedFileName = NULL;
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            DokanFCBUnlock(relatedFcb);
-            __leave;
-          }
-          relatedFileName->MaximumLength = relatedFcb->FileName.MaximumLength;
-          relatedFileName->Length = relatedFcb->FileName.Length;
-          RtlUnicodeStringCopy(relatedFileName, &relatedFcb->FileName);
-        }
-        DokanFCBUnlock(relatedFcb);
-      }
+    status = DokanResolveRelatedCreateFileName(
+        RequestContext, fileObject, relatedFileObject, &relatedFileName);
+    if (!NT_SUCCESS(status)) {
+      __leave;
     }
 
+    BOOLEAN openTargetDirectory =
+        BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
+
     if (relatedFileName == NULL && fileObject->FileName.Length == 0) {
-
       DOKAN_LOG_FINE_IRP(RequestContext, "Request for FS device");
-
-      if (RequestContext->IrpSp->Parameters.Create.Options &
-          FILE_DIRECTORY_FILE) {
-        status = STATUS_NOT_A_DIRECTORY;
-      } else {
+      status = (NTSTATUS)DokanCoreValidateVolumeOpen(
+          disposition, RequestContext->IrpSp->Parameters.Create.Options,
+          openTargetDirectory != FALSE);
+      if (NT_SUCCESS(status)) {
         SetFileObjectForVCB(fileObject, RequestContext->Vcb);
         RequestContext->Irp->IoStatus.Information = FILE_OPENED;
-        status = STATUS_SUCCESS;
       }
       __leave;
     }
@@ -865,26 +1118,16 @@ Return Value:
       __leave;
     }
 
-    // Fail if device is read-only and request involves a write operation
-    if (IS_DEVICE_READ_ONLY(RequestContext->DeviceObject) &&
-        ((disposition == FILE_SUPERSEDE) || (disposition == FILE_CREATE) ||
-         (disposition == FILE_OVERWRITE) ||
-         (disposition == FILE_OVERWRITE_IF) ||
-         (RequestContext->IrpSp->Parameters.Create.Options &
-          FILE_DELETE_ON_CLOSE))) {
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Media is write protected");
-      status = STATUS_MEDIA_WRITE_PROTECTED;
-      __leave;
-    }
-
-    // Cannot create a directory temporary
-    if (FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
-               FILE_DIRECTORY_FILE) &&
-        FlagOn(RequestContext->IrpSp->Parameters.Create.FileAttributes,
-               FILE_ATTRIBUTE_TEMPORARY) &&
-        (FILE_CREATE == disposition || FILE_OPEN_IF == disposition)) {
-      status = STATUS_INVALID_PARAMETER;
+    BOOLEAN isReadOnly =
+        (BOOLEAN)(IS_DEVICE_READ_ONLY(RequestContext->DeviceObject) != 0);
+    status = (NTSTATUS)DokanCoreValidateCreatePolicy(
+        isReadOnly != FALSE, disposition,
+        RequestContext->IrpSp->Parameters.Create.Options,
+        RequestContext->IrpSp->Parameters.Create.FileAttributes,
+        openTargetDirectory != FALSE);
+    if (!NT_SUCCESS(status)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Create policy rejected request: 0x%08x", status);
       __leave;
     }
 
@@ -897,8 +1140,6 @@ Return Value:
       __leave;
     }
 
-    BOOLEAN openTargetDirectory =
-        BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
     status = DokanResolveAndLockCreateFcb(
         RequestContext, fileObject, openTargetDirectory, fileName,
         fileNameLength, &fcb, &ccb, &useOriginalFileNameForEvent);
@@ -947,240 +1188,21 @@ Return Value:
     fileObject->SectionObjectPointer = &fcb->SectionObjectPointers;
     // fileObject->Flags |= FILE_NO_INTERMEDIATE_BUFFERING;
 
-    alignedEventContextSize = PointerAlignSize(sizeof(EVENT_CONTEXT));
-
-    if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState) {
-
-      if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->SecurityDescriptor) {
-        // (CreateOptions & FILE_DIRECTORY_FILE) == FILE_DIRECTORY_FILE
-        if (SeAssignSecurity(
-                NULL,  // we don't keep track of parents, this will have to be
-                       // handled in user mode
-                RequestContext->IrpSp->Parameters.Create.SecurityContext
-                    ->AccessState->SecurityDescriptor,
-                &newFileSecurityDescriptor,
-                (RequestContext->IrpSp->Parameters.Create.Options &
-                 FILE_DIRECTORY_FILE) ||
-                    (RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY),
-                &RequestContext->IrpSp->Parameters.Create.SecurityContext
-                     ->AccessState->SubjectSecurityContext,
-                IoGetFileObjectGenericMapping(), PagedPool) == STATUS_SUCCESS) {
-          securityDescriptorSize = PointerAlignSize(
-              RtlLengthSecurityDescriptor(newFileSecurityDescriptor));
-        } else {
-          newFileSecurityDescriptor = NULL;
-        }
-      }
-
-      if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectName
-              .Length > 0) {
-        // add 1 WCHAR for NULL
-        alignedObjectNameSize = PointerAlignSize(
-            sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) +
-            RequestContext->IrpSp->Parameters.Create.SecurityContext
-                ->AccessState->ObjectName.Length +
-            sizeof(WCHAR));
-      }
-      // else alignedObjectNameSize =
-      // PointerAlignSize(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE)) SEE
-      // DECLARATION
-
-      if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectTypeName
-              .Length > 0) {
-        // add 1 WCHAR for NULL
-        alignedObjectTypeNameSize =
-            PointerAlignSize(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) +
-            RequestContext->IrpSp->Parameters.Create.SecurityContext
-                                 ->AccessState->ObjectTypeName.Length +
-                             sizeof(WCHAR));
-      }
-      // else alignedObjectTypeNameSize =
-      // PointerAlignSize(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE)) SEE
-      // DECLARATION
-    }
-
-    eventLength = alignedEventContextSize + securityDescriptorSize;
-    eventLength += alignedObjectNameSize;
-    eventLength += alignedObjectTypeNameSize;
-    eventLength +=
-        (useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length) +
-        sizeof(WCHAR);  // add WCHAR for NULL
-
-    eventContext =
-        AllocateEventContext(RequestContext, eventLength, ccb);
-
-    if (eventContext == NULL) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Was not able to allocate eventContext");
-      status = STATUS_INSUFFICIENT_RESOURCES;
+    const WCHAR *eventFileName =
+        useOriginalFileNameForEvent ? fileName : fcb->FileName.Buffer;
+    ULONG eventFileNameLength =
+        useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length;
+    status = DokanBuildCreateEventContext(
+        RequestContext, &logger, fcb, ccb, eventFileName, eventFileNameLength,
+        isReadOnly, openTargetDirectory, &eventContext);
+    if (!NT_SUCCESS(status)) {
       __leave;
-    }
-
-    RtlZeroMemory((char *)eventContext + alignedEventContextSize,
-                  eventLength - alignedEventContextSize);
-
-    if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState) {
-      // Copy security context
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .SecurityEvaluated =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->SecurityEvaluated;
-      eventContext->Operation.Create.SecurityContext.AccessState.GenerateAudit =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->GenerateAudit;
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .GenerateOnClose = RequestContext->IrpSp->Parameters.Create
-                                 .SecurityContext->AccessState->GenerateOnClose;
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .AuditPrivileges = RequestContext->IrpSp->Parameters.Create
-                                 .SecurityContext->AccessState->AuditPrivileges;
-      eventContext->Operation.Create.SecurityContext.AccessState.Flags =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->Flags;
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .RemainingDesiredAccess =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->RemainingDesiredAccess;
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .PreviouslyGrantedAccess =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->PreviouslyGrantedAccess;
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .OriginalDesiredAccess =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->OriginalDesiredAccess;
-
-      // NOTE: AccessState offsets are relative to the start address of
-      // AccessState
-
-      if (securityDescriptorSize > 0) {
-        eventContext->Operation.Create.SecurityContext.AccessState
-            .SecurityDescriptorOffset =
-            (ULONG)(((char *)eventContext + alignedEventContextSize) -
-                    (char *)&eventContext->Operation.Create.SecurityContext
-                        .AccessState);
-      }
-
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .UnicodeStringObjectNameOffset = (ULONG)(
-          ((char *)eventContext + alignedEventContextSize +
-           securityDescriptorSize) -
-          (char *)&eventContext->Operation.Create.SecurityContext.AccessState);
-      eventContext->Operation.Create.SecurityContext.AccessState
-          .UnicodeStringObjectTypeOffset =
-          eventContext->Operation.Create.SecurityContext.AccessState
-              .UnicodeStringObjectNameOffset +
-          alignedObjectNameSize;
     }
 
     OplockDebugRecordCreateRequest(
         fcb,
         RequestContext->IrpSp->Parameters.Create.SecurityContext->DesiredAccess,
         RequestContext->IrpSp->Parameters.Create.ShareAccess);
-
-    // Other SecurityContext attributes
-    eventContext->Operation.Create.SecurityContext.DesiredAccess =
-        RequestContext->IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
-
-    // Other Create attributes
-    eventContext->Operation.Create.FileAttributes =
-        RequestContext->IrpSp->Parameters.Create.FileAttributes;
-    eventContext->Operation.Create.CreateOptions =
-        RequestContext->IrpSp->Parameters.Create.Options;
-    if (IS_DEVICE_READ_ONLY(
-            RequestContext->DeviceObject) &&  // do not reorder eval as
-        disposition == FILE_OPEN_IF) {
-      // Substitute FILE_OPEN for FILE_OPEN_IF
-      // We check on return from userland in DokanCompleteCreate below
-      // and if file didn't exist, return write-protected status
-      eventContext->Operation.Create.CreateOptions &=
-          ((FILE_OPEN << 24) | 0x00FFFFFF);
-    }
-    eventContext->Operation.Create.ShareAccess =
-        RequestContext->IrpSp->Parameters.Create.ShareAccess;
-    eventContext->Operation.Create.FileNameLength =
-        useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length;
-    eventContext->Operation.Create.FileNameOffset =
-        (ULONG)(((char *)eventContext + alignedEventContextSize +
-                 securityDescriptorSize + alignedObjectNameSize +
-                 alignedObjectTypeNameSize) -
-                (char *)&eventContext->Operation.Create);
-    eventContext->Operation.Create.FcbId = fcb->FcbId;
-
-    if (newFileSecurityDescriptor != NULL) {
-      // Copy security descriptor
-      RtlCopyMemory((char *)eventContext + alignedEventContextSize,
-                    newFileSecurityDescriptor,
-                    RtlLengthSecurityDescriptor(newFileSecurityDescriptor));
-      SeDeassignSecurity(&newFileSecurityDescriptor);
-      newFileSecurityDescriptor = NULL;
-    }
-
-    if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState) {
-      // Object name
-      intermediateUnicodeStr = (PDOKAN_UNICODE_STRING_INTERMEDIATE)(
-          (char *)&eventContext->Operation.Create.SecurityContext.AccessState +
-          eventContext->Operation.Create.SecurityContext.AccessState
-              .UnicodeStringObjectNameOffset);
-      intermediateUnicodeStr->Length =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectName.Length;
-      intermediateUnicodeStr->MaximumLength = (USHORT)alignedObjectNameSize;
-
-      if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectName.Length > 0) {
-        RtlCopyMemory(intermediateUnicodeStr->Buffer,
-                      RequestContext->IrpSp->Parameters.Create.SecurityContext
-                          ->AccessState->ObjectName.Buffer,
-                      RequestContext->IrpSp->Parameters.Create.SecurityContext
-                          ->AccessState->ObjectName.Length);
-
-        *(WCHAR *)((char *)intermediateUnicodeStr->Buffer +
-                   intermediateUnicodeStr->Length) = 0;
-      } else {
-        intermediateUnicodeStr->Buffer[0] = 0;
-      }
-
-      // Object type name
-      intermediateUnicodeStr = (PDOKAN_UNICODE_STRING_INTERMEDIATE)(
-          (char *)intermediateUnicodeStr + alignedObjectNameSize);
-      intermediateUnicodeStr->Length =
-          RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectTypeName.Length;
-      intermediateUnicodeStr->MaximumLength = (USHORT)alignedObjectTypeNameSize;
-
-      if (RequestContext->IrpSp->Parameters.Create.SecurityContext->AccessState
-              ->ObjectTypeName.Length > 0) {
-        RtlCopyMemory(intermediateUnicodeStr->Buffer,
-                      RequestContext->IrpSp->Parameters.Create.SecurityContext
-                          ->AccessState->ObjectTypeName.Buffer,
-                      RequestContext->IrpSp->Parameters.Create.SecurityContext
-                          ->AccessState->ObjectTypeName.Length);
-
-        *(WCHAR *)((char *)intermediateUnicodeStr->Buffer +
-                   intermediateUnicodeStr->Length) = 0;
-      } else {
-        intermediateUnicodeStr->Buffer[0] = 0;
-      }
-    }
-
-    // other context info
-    eventContext->Context = 0;
-    eventContext->FileFlags |= DokanFCBFlagsGet(fcb);
-
-    // copy the file name
-
-    RtlCopyMemory(
-        ((char *)&eventContext->Operation.Create +
-         eventContext->Operation.Create.FileNameOffset),
-        useOriginalFileNameForEvent ? fileName : fcb->FileName.Buffer,
-        useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length);
-    *(PWCHAR)((char *)&eventContext->Operation.Create +
-              eventContext->Operation.Create.FileNameOffset +
-              (useOriginalFileNameForEvent ? fileNameLength
-                                           : fcb->FileName.Length)) = 0;
 
     // The FCB lock used to be released here, but that creates a race condition
     // with oplock allocation, which is done lazily during calls like
@@ -1411,11 +1433,6 @@ Return Value:
       DokanFree(relatedFileName);
     }
 
-    if (newFileSecurityDescriptor != NULL) {
-      SeDeassignSecurity(&newFileSecurityDescriptor);
-      newFileSecurityDescriptor = NULL;
-    }
-
     // DokanRegisterPendingIrp consumes eventContext. Free it on every exit path
     // where it was not handed off, including STATUS_PENDING from async oplock
     // breaks (where NT_SUCCESS(status) is TRUE).
@@ -1479,12 +1496,17 @@ static VOID DokanFinalizeSuccessfulCreate(__in PREQUEST_CONTEXT RequestContext,
   DokanCCBFlagsSetBit(Ccb, DOKAN_FILE_OPENED);
 
   // On Windows 8 and above, you can mark the file for delete-on-close at
-  // create time, which is acted on during cleanup. For
-  // SL_OPEN_TARGET_DIRECTORY, the FCB/CCB refers to the parent directory
-  // opened for target inspection rather than the child path, so
-  // FILE_DELETE_ON_CLOSE must not mark the parent directory for deletion.
-  if ((Options & FILE_DELETE_ON_CLOSE) &&
-      !FlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
+  // create time, which is acted on during cleanup. Suppress delete-on-close
+  // for SL_OPEN_TARGET_DIRECTORY (parent open) and for volume-root opens
+  // (matching NTFS, where opening `\` or its `$INDEX_ALLOCATION` aliases with
+  // FILE_DELETE_ON_CLOSE succeeds without poisoning the root FCB with
+  // DOKAN_FCB_STATE_DELETE_PENDING).
+  BOOLEAN openTargetDirectory =
+      BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
+  BOOLEAN isVolumeRoot = (BOOLEAN)DokanCoreIsVolumeRootPath(
+      (const uint16_t *)Fcb->FileName.Buffer, Fcb->FileName.Length);
+  if (DokanCoreShouldMarkDeleteOnClose(Options, openTargetDirectory != FALSE,
+                                       isVolumeRoot != FALSE)) {
     DokanCCBFlagsSetBit(Ccb, DOKAN_DELETE_ON_CLOSE);
     DOKAN_LOG_FINE_IRP(
         RequestContext,
@@ -1530,28 +1552,27 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
       DokanGetCreateInformationStr(RequestContext->Irp->IoStatus.Information));
 
   ULONG options = RequestContext->IrpSp->Parameters.Create.Options;
+  ULONG origDisposition = (options >> 24) & 0x000000ff;
+  BOOLEAN isReadOnly =
+      (BOOLEAN)(IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject) != 0);
+  BOOLEAN openTargetDirectory =
+      BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
 
-  // If volume is write-protected, we subbed FILE_OPEN for FILE_OPEN_IF
-  // before call to userland in DokanDispatchCreate.
-  // In this case, a not found error should return write protected status.
-  if ((RequestContext->Irp->IoStatus.Information == FILE_DOES_NOT_EXIST) &&
-      (IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject))) {
-    DWORD disposition = (options >> 24) & 0x000000ff;
-    if (disposition == FILE_OPEN_IF) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Media is write protected");
-      RequestContext->Irp->IoStatus.Status = STATUS_MEDIA_WRITE_PROTECTED;
-    }
-  }
-
-  // Allow only STATUS_SUCCESS among NT_SUCCESS user-mode create replies so
-  // STATUS_PENDING, STATUS_REPARSE, STATUS_REPARSE_OBJECT,
-  // STATUS_REPARSE_GLOBAL, and other non-zero informational codes cannot bypass
-  // failure cleanup or leak Vcb->OpenFileCount.
-  if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-      RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
-    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-    RequestContext->Irp->IoStatus.Information = 0;
-  }
+  // Normalize user-mode create replies: translate STATUS_OBJECT_NAME_NOT_FOUND
+  // to STATUS_MEDIA_WRITE_PROTECTED only when FILE_OPEN_IF was downgraded to
+  // FILE_OPEN on a read-only mount (preserving non-missing errors such as
+  // STATUS_NOT_A_DIRECTORY or STATUS_OBJECT_PATH_NOT_FOUND), and reject any
+  // non-zero NT_SUCCESS reply code so STATUS_PENDING/STATUS_REPARSE cannot
+  // bypass failure cleanup or leak Vcb->OpenFileCount.
+  uint32_t normalizedStatus = (uint32_t)EventInfo->Status;
+  uint64_t normalizedInfo = (uint64_t)EventInfo->Operation.Create.Information;
+  DokanCoreNormalizeCreateReply(
+      (uint32_t)EventInfo->Status,
+      (uint64_t)EventInfo->Operation.Create.Information, isReadOnly != FALSE,
+      origDisposition, openTargetDirectory != FALSE, &normalizedStatus,
+      &normalizedInfo);
+  RequestContext->Irp->IoStatus.Status = (NTSTATUS)normalizedStatus;
+  RequestContext->Irp->IoStatus.Information = (ULONG_PTR)normalizedInfo;
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
     DokanFinalizeSuccessfulCreate(RequestContext, EventInfo, fcb, ccb, options);

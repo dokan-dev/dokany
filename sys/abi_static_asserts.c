@@ -35,6 +35,7 @@ typedef LONG NTSTATUS;
 #include <stddef.h>
 
 #include "public.h"
+#include "core/create_rules.h"
 
 #define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
 #define DOKAN_CTL_FUNCTION(code) (((ULONG)(code) >> 2) & 0xFFFu)
@@ -110,6 +111,14 @@ DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Create.FcbId) % 8u) ==
 // Per-operation EVENT_CONTEXT payload structs and intermediate wire types.
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 6,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE size changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) == 4,
+                    "DOKAN_UNICODE_STRING_INTERMEDIATE.Buffer offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Create) == 40,
+                    "EVENT_CONTEXT.Operation.Create offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(EVENT_CONTEXT, Operation.Create.SecurityContext.AccessState) == 40,
+    "EVENT_CONTEXT.Operation.Create.SecurityContext.AccessState offset "
+    "changed");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE) == 12,
                     "DOKAN_NOTIFY_PATH_INTERMEDIATE size changed");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 36,
@@ -370,3 +379,43 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_ALTERNATIVE_STREAM_ON) ==
 DOKAN_STATIC_ASSERT((DOKAN_SUPPORTED_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) ==
                         0ULL,
                     "DOKAN_SUPPORTED_FEATURES overlaps private mask");
+
+// Layer 1 sys/core/create_rules.h constants pinned to Windows/WDK values.
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_ATTRIBUTE_TEMPORARY ==
+                        FILE_ATTRIBUTE_TEMPORARY,
+                    "DOKAN_CORE_FILE_ATTRIBUTE_TEMPORARY drift");
+#ifdef _KERNEL_MODE
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_SUPERSEDE == FILE_SUPERSEDE,
+                    "DOKAN_CORE_FILE_SUPERSEDE drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_OPEN == FILE_OPEN,
+                    "DOKAN_CORE_FILE_OPEN drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_CREATE == FILE_CREATE,
+                    "DOKAN_CORE_FILE_CREATE drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_OPEN_IF == FILE_OPEN_IF,
+                    "DOKAN_CORE_FILE_OPEN_IF drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_OVERWRITE == FILE_OVERWRITE,
+                    "DOKAN_CORE_FILE_OVERWRITE drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_OVERWRITE_IF == FILE_OVERWRITE_IF,
+                    "DOKAN_CORE_FILE_OVERWRITE_IF drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DIRECTORY_FILE == FILE_DIRECTORY_FILE,
+                    "DOKAN_CORE_FILE_DIRECTORY_FILE drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DELETE_ON_CLOSE == FILE_DELETE_ON_CLOSE,
+                    "DOKAN_CORE_FILE_DELETE_ON_CLOSE drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_SUCCESS == (uint32_t)STATUS_SUCCESS,
+                    "DOKAN_CORE_STATUS_SUCCESS drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_INVALID_PARAMETER ==
+                        (uint32_t)STATUS_INVALID_PARAMETER,
+                    "DOKAN_CORE_STATUS_INVALID_PARAMETER drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_ACCESS_DENIED ==
+                        (uint32_t)STATUS_ACCESS_DENIED,
+                    "DOKAN_CORE_STATUS_ACCESS_DENIED drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND ==
+                        (uint32_t)STATUS_OBJECT_NAME_NOT_FOUND,
+                    "DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED ==
+                        (uint32_t)STATUS_MEDIA_WRITE_PROTECTED,
+                    "DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_NOT_A_DIRECTORY ==
+                        (uint32_t)STATUS_NOT_A_DIRECTORY,
+                    "DOKAN_CORE_STATUS_NOT_A_DIRECTORY drift");
+#endif

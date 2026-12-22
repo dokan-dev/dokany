@@ -590,4 +590,40 @@ TEST(PathRulesTest, ParentSpanHandlesRootTrailingSlashesAndNonAscii) {
   EXPECT_EQ(pb, 0u);
 }
 
+TEST(PathRulesTest, IsVolumeRootPathMatchesRootAndIndexAliasesOnly) {
+  const auto check = [](std::u16string_view s) {
+    const auto buf = ToUtf16(s);
+    return DokanCoreIsVolumeRootPath(buf.data(), buf.size() * sizeof(uint16_t));
+  };
+
+  EXPECT_TRUE(check(u"\\"));
+  EXPECT_TRUE(check(u"\\::$INDEX_ALLOCATION"));
+  EXPECT_TRUE(check(u"\\::$index_allocation"));
+  EXPECT_TRUE(check(u"\\:$I30:$INDEX_ALLOCATION"));
+  EXPECT_TRUE(check(u"\\:$i30:$Index_Allocation"));
+
+  // Named ADS on root must remain deletable (not classified as volume root).
+  EXPECT_FALSE(check(u"\\:ads"));
+  EXPECT_FALSE(check(u"\\:ads:$DATA"));
+  EXPECT_FALSE(check(u"\\::$DATA"));
+
+  // Non-root paths, trailing slash, unrooted forms, and malformed spans.
+  EXPECT_FALSE(check(u"\\dir"));
+  EXPECT_FALSE(check(u"\\dir::$INDEX_ALLOCATION"));
+  EXPECT_FALSE(check(u"\\dir:$I30:$INDEX_ALLOCATION"));
+  EXPECT_FALSE(check(u"\\\\"));
+  EXPECT_FALSE(check(u"\\::$INDEX_ALLOCATION\\"));
+  EXPECT_FALSE(check(u"\\:$I30:$INDEX_ALLOCATION:extra"));
+  EXPECT_FALSE(check(u"::$INDEX_ALLOCATION"));
+  EXPECT_FALSE(check(u":$I30:$INDEX_ALLOCATION"));
+  EXPECT_FALSE(DokanCoreIsVolumeRootPath(nullptr, 0u));
+  EXPECT_FALSE(DokanCoreIsVolumeRootPath(nullptr, 2u));
+  const auto root = ToUtf16(u"\\");
+  EXPECT_FALSE(DokanCoreIsVolumeRootPath(root.data(), 0u));
+  EXPECT_FALSE(DokanCoreIsVolumeRootPath(root.data(), 1u));
+  const auto alias = ToUtf16(u"\\::$INDEX_ALLOCATION");
+  EXPECT_FALSE(DokanCoreIsVolumeRootPath(alias.data(),
+                                         alias.size() * sizeof(uint16_t) - 1u));
+}
+
 }  // namespace

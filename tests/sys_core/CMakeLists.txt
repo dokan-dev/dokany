@@ -102,6 +102,7 @@ endif()
 set(DOKAN_SYS_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core")
 
 add_library(dokan_sys_core STATIC
+  "${DOKAN_SYS_CORE_DIR}/create_rules.c"
   "${DOKAN_SYS_CORE_DIR}/irp_math.c"
   "${DOKAN_SYS_CORE_DIR}/path_rules.c"
   "${DOKAN_SYS_CORE_DIR}/volume_label.c"
@@ -110,6 +111,7 @@ add_library(dokan_sys_core STATIC
 target_include_directories(dokan_sys_core PUBLIC "${DOKAN_SYS_CORE_DIR}")
 
 add_executable(dokan_sys_core_test
+  create_rules_test.cpp
   irp_math_test.cpp
   path_rules_test.cpp
   volume_label_test.cpp

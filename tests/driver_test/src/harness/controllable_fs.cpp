@@ -505,7 +505,8 @@ std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
 bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
                              NTSTATUS *status_out, ACCESS_MASK desired_access,
                              ULONG create_options, int64_t offset,
-                             uint32_t length, ULONG rename_flags) {
+                             uint32_t length, ULONG rename_flags,
+                             PDOKAN_IO_SECURITY_CONTEXT security_context) {
   OpHook hook;
   {
     ScopedSrwShared guard(&hook_lock_);
@@ -520,6 +521,8 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
   ctx.op = op;
   ctx.normalized_path =
       NormalizeKey(raw_path != nullptr ? std::wstring_view(raw_path) : L"");
+  ctx.raw_file_name = raw_path;
+  ctx.security_context = security_context;
   ctx.file_info = info;
   ctx.desired_access = desired_access;
   ctx.create_options = create_options;
@@ -633,13 +636,13 @@ NTSTATUS ControllableFs::OpenExistingNodeLocked(
 NTSTATUS ControllableFs::CreateNewNodeLocked(
     const std::wstring &display, const std::wstring &key, ULONG file_attributes,
     ULONG create_disposition, bool want_dir, PDOKAN_FILE_INFO info) {
-  if (create_disposition == FILE_OPEN || create_disposition == FILE_OVERWRITE) {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-  }
   const auto parent_it = path_index_.find(ParentKey(key));
   if (parent_it == path_index_.end() ||
       !nodes_.at(parent_it->second).is_directory) {
     return STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  if (create_disposition == FILE_OPEN || create_disposition == FILE_OVERWRITE) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
   }
   const LARGE_INTEGER now = CurrentFileTime();
   Node node;
@@ -671,13 +674,13 @@ NTSTATUS ControllableFs::HandleCreate(
     LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
     ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
     ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
-  UNREFERENCED_PARAMETER(security_context);
   UNREFERENCED_PARAMETER(share_access);
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCreate)]);
 
   NTSTATUS hook_status = STATUS_SUCCESS;
   if (RunHook(FsOp::kCreate, file_name, info, &hook_status, desired_access,
-              create_options)) {
+              create_options, /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
+              security_context)) {
     return hook_status;
   }
 
@@ -709,7 +712,9 @@ NTSTATUS ControllableFs::HandleCreate(
   if (create_succeeded) {
     NTSTATUS ignored_status = status;
     static_cast<void>(RunHook(FsOp::kPostCreate, file_name, info,
-                              &ignored_status, desired_access, create_options));
+                              &ignored_status, desired_access, create_options,
+                              /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
+                              security_context));
   }
   return status;
 }

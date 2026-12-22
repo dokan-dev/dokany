@@ -91,6 +91,9 @@ TEST(ControllableFsSuite,
       {"open_if_missing_parent", L"\\no_parent\\child.txt",
        L"\\NO_PARENT\\CHILD.TXT", FILE_OPEN_IF, 0u,
        STATUS_OBJECT_PATH_NOT_FOUND, false},
+      {"open_missing_parent", L"\\no_parent\\child.txt",
+       L"\\NO_PARENT\\CHILD.TXT", FILE_OPEN, 0u, STATUS_OBJECT_PATH_NOT_FOUND,
+       false},
   };
 
   for (const CreateCase &tc : cases) {

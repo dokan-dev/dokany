@@ -31,7 +31,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
+#include "sys/public.h"
 
 #include <gtest/gtest.h>
 
@@ -39,7 +41,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -825,6 +829,402 @@ TEST(IssueTrackingSuite, RelativeCreatePathOverflowAndRootTargetDirRejected) {
   }
 
   dir_res.value.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies DokanCompleteCreate only translates STATUS_OBJECT_NAME_NOT_FOUND
+// into STATUS_MEDIA_WRITE_PROTECTED for downgraded read-only FILE_OPEN_IF
+// requests, preserving STATUS_NOT_A_DIRECTORY, STATUS_FILE_IS_A_DIRECTORY,
+// STATUS_OBJECT_PATH_NOT_FOUND, and STATUS_ACCESS_DENIED.
+TEST(IssueTrackingSuite, ReadOnlyOpenIfPreservesNonMissingErrors) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RoOpenIfVol");
+  fs->SeedFile(L"\\existing.txt", std::vector<uint8_t>{'a', 'b'});
+  fs->SeedDirectory(L"\\existing_dir");
+
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_WRITE_PROTECT;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Install test create hook after WaitForDispatchReady, which temporarily
+  // replaces and clears the kCreate hook for its readiness probe.
+  fs->SetHook(FsOp::kCreate, [](const OpContext &ctx, NTSTATUS *status_out) {
+    if (ctx.normalized_path == L"\\DENIED.TXT") {
+      *status_out = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    return false;
+  });
+  ScopedClearHooks clear_hooks(fs);
+
+  std::wstring nt_root = L"\\??\\" + mount.mount_point();
+  while (!nt_root.empty() && nt_root.back() == L'\\') {
+    nt_root.pop_back();
+  }
+
+  struct Case {
+    const char *label;
+    const wchar_t *rel_path;
+    ULONG disposition;
+    ULONG options;
+    NTSTATUS expected_status;
+  };
+  const Case kCases[] = {
+      {"open_existing_file_as_dir", L"\\existing.txt", nt::kFileOpen,
+       nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_NOT_A_DIRECTORY},
+      {"open_if_existing_file_as_dir", L"\\existing.txt", nt::kFileOpenIf,
+       nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_NOT_A_DIRECTORY},
+      {"open_if_existing_dir_as_file", L"\\existing_dir", nt::kFileOpenIf,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_FILE_IS_A_DIRECTORY},
+      {"open_if_missing_parent", L"\\missing_dir\\child.txt", nt::kFileOpenIf,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_OBJECT_PATH_NOT_FOUND},
+      {"open_if_access_denied", L"\\denied.txt", nt::kFileOpenIf,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_ACCESS_DENIED},
+      {"open_if_missing_leaf", L"\\new_leaf.txt", nt::kFileOpenIf,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+      {"create_rejected", L"\\new_create.txt", nt::kFileCreate,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+      {"overwrite_rejected", L"\\existing.txt", nt::kFileOverwrite,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+      {"overwrite_if_rejected", L"\\existing.txt", nt::kFileOverwriteIf,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+      {"supersede_rejected", L"\\existing.txt", nt::kFileSupersede,
+       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+      {"open_delete_on_close_rejected", L"\\existing.txt", nt::kFileOpen,
+       nt::kFileDeleteOnClose | nt::kFileSynchronousIoNonalert,
+       STATUS_MEDIA_WRITE_PROTECTED},
+  };
+
+  for (const Case &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const ACCESS_MASK access =
+        (tc.options & nt::kFileDeleteOnClose) != 0u
+            ? (DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            : (FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    auto res = fstest::core::NtCreateFilePath(nt_root + tc.rel_path, access,
+                                              FILE_ATTRIBUTE_NORMAL, kShareAll,
+                                              tc.disposition, tc.options);
+    EXPECT_FALSE(res.value.has_value());
+    EXPECT_EQ(res.status, tc.expected_status) << FormatNtStatus(res.status);
+  }
+
+  // Positive control: FILE_OPEN_IF on an existing regular file succeeds.
+  auto existing_open = fstest::core::NtCreateFilePath(
+      nt_root + L"\\existing.txt", FILE_READ_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileOpenIf,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(existing_open.status, STATUS_SUCCESS)
+      << FormatNtStatus(existing_open.status);
+  EXPECT_EQ(existing_open.information, nt::kFileOpened);
+  existing_open.value.reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies DokanDispatchCreate sets DOKAN_UNICODE_STRING_INTERMEDIATE
+// MaximumLength to actual Buffer[] capacity (slot_size - 4) so ObjectName and
+// ObjectType buffers never overlap the adjacent slot header or FileName.
+TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"CreateFrameVol");
+
+  struct FrameSample {
+    std::wstring path;
+    bool has_security_ctx = false;
+    bool has_sd = false;
+    USHORT obj_name_len = 0;
+    USHORT obj_name_max = 0;
+    USHORT obj_type_len = 0;
+    USHORT obj_type_max = 0;
+    uintptr_t obj_name_end = 0;
+    uintptr_t obj_type_hdr = 0;
+    uintptr_t obj_type_end = 0;
+    uintptr_t file_name_ptr = 0;
+  };
+  struct SharedSamples {
+    std::mutex mutex;
+    std::vector<FrameSample> items;
+  };
+  auto shared = std::make_shared<SharedSamples>();
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fs->SetHook(FsOp::kCreate, [shared](const OpContext &ctx,
+                                      NTSTATUS *status_out) {
+    UNREFERENCED_PARAMETER(status_out);
+    if (ctx.normalized_path == L"\\BOUNDS_NO_SD.TXT" ||
+        ctx.normalized_path == L"\\BOUNDS_WITH_SD.TXT") {
+      FrameSample s;
+      s.path = ctx.normalized_path;
+      s.file_name_ptr = reinterpret_cast<uintptr_t>(ctx.raw_file_name);
+      if (ctx.security_context != nullptr) {
+        s.has_security_ctx = true;
+        const auto &as = ctx.security_context->AccessState;
+        s.has_sd = (as.SecurityDescriptor != nullptr);
+        s.obj_name_len = as.ObjectName.Length;
+        s.obj_name_max = as.ObjectName.MaximumLength;
+        s.obj_type_len = as.ObjectType.Length;
+        s.obj_type_max = as.ObjectType.MaximumLength;
+        s.obj_name_end = reinterpret_cast<uintptr_t>(as.ObjectName.Buffer) +
+                         as.ObjectName.MaximumLength;
+        s.obj_type_hdr = reinterpret_cast<uintptr_t>(as.ObjectType.Buffer) -
+                         offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+        s.obj_type_end = reinterpret_cast<uintptr_t>(as.ObjectType.Buffer) +
+                         as.ObjectType.MaximumLength;
+      }
+      std::lock_guard<std::mutex> lock(shared->mutex);
+      shared->items.push_back(std::move(s));
+    }
+    return false;
+  });
+  ScopedClearHooks clear_hooks(fs);
+
+  std::wstring nt_root = L"\\??\\" + mount.mount_point();
+  while (!nt_root.empty() && nt_root.back() == L'\\') {
+    nt_root.pop_back();
+  }
+
+  auto h1 = fstest::core::NtCreateFilePath(
+      nt_root + L"\\bounds_no_sd.txt",
+      FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(h1.status, STATUS_SUCCESS) << FormatNtStatus(h1.status);
+  h1.value.reset();
+
+  // Build a minimal self-relative SECURITY_DESCRIPTOR with a NULL DACL so
+  // SeAssignSecurity produces a non-empty security descriptor slot in the
+  // CREATE_CONTEXT frame.
+  SECURITY_DESCRIPTOR abs_sd{};
+  ASSERT_NE(
+      ::InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION),
+      FALSE);
+  ASSERT_NE(::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE,
+                                        /*pDacl=*/nullptr,
+                                        /*bDaclDefaulted=*/FALSE),
+            FALSE);
+  DWORD sd_size = 0;
+  ::MakeSelfRelativeSD(&abs_sd, nullptr, &sd_size);
+  ASSERT_GT(sd_size, 0u);
+  std::vector<uint8_t> sd_buf(sd_size, 0u);
+  ASSERT_NE(::MakeSelfRelativeSD(&abs_sd, sd_buf.data(), &sd_size), FALSE);
+
+  auto h2 = fstest::core::NtCreateFilePath(
+      nt_root + L"\\bounds_with_sd.txt",
+      FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+      kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/nullptr, /*ea_buffer=*/nullptr, /*ea_length=*/0u,
+      /*allocation_size=*/nullptr, nt::kObjCaseInsensitive, sd_buf.data());
+  ASSERT_EQ(h2.status, STATUS_SUCCESS) << FormatNtStatus(h2.status);
+  h2.value.reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  std::vector<FrameSample> recorded;
+  {
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    recorded = shared->items;
+  }
+
+  bool saw_no_sd = false;
+  bool saw_with_sd = false;
+  for (const FrameSample &s : recorded) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(s.path));
+    ASSERT_TRUE(s.has_security_ctx);
+    EXPECT_LE(static_cast<size_t>(s.obj_name_len) + sizeof(WCHAR),
+              static_cast<size_t>(s.obj_name_max));
+    EXPECT_LE(static_cast<size_t>(s.obj_type_len) + sizeof(WCHAR),
+              static_cast<size_t>(s.obj_type_max));
+    EXPECT_EQ(s.obj_name_end, s.obj_type_hdr);
+    EXPECT_EQ(s.obj_type_end, s.file_name_ptr);
+    if (s.path == L"\\BOUNDS_NO_SD.TXT") {
+      saw_no_sd = true;
+    } else if (s.path == L"\\BOUNDS_WITH_SD.TXT") {
+      saw_with_sd = true;
+      EXPECT_TRUE(s.has_sd);
+    }
+  }
+  EXPECT_TRUE(saw_no_sd);
+  EXPECT_TRUE(saw_with_sd);
+}
+
+// Verifies volume-open policy validation (destructive dispositions,
+// FILE_DIRECTORY_FILE, FILE_DELETE_ON_CLOSE), rejection of non-empty relative
+// opens against a volume handle, and temporary directory creation rejection.
+TEST(IssueTrackingSuite, VolumeOpenPolicyAndRelativeVolumeOpenRejection) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"VolPolicyVol");
+  fs->SeedDirectory(L"\\existing_dir");
+
+  auto unexpected_rel_hits = std::make_shared<std::atomic<int>>(0);
+  auto positive_hits = std::make_shared<std::atomic<int>>(0);
+
+  // Grant GENERIC_ALL (including DELETE) to Builtin Administrators on the disk
+  // device object so IopParseDevice lets FILE_DELETE_ON_CLOSE reach
+  // DokanDispatchCreate -> DokanCoreValidateVolumeOpen instead of failing the
+  // default GRGWGX device DACL with STATUS_ACCESS_DENIED.
+  auto vol_sd = fstest::core::SddlToSecurityDescriptor(
+      L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;WD)");
+  ASSERT_TRUE(vol_sd.ok()) << FormatWin32Error(vol_sd.error);
+  const DWORD vol_sd_len = ::GetSecurityDescriptorLength(vol_sd.value->get());
+  ASSERT_GT(vol_sd_len, 0u);
+  MountConfig cfg;
+  cfg.volume_security_descriptor.resize(vol_sd_len);
+  std::memcpy(cfg.volume_security_descriptor.data(), vol_sd.value->get(),
+              vol_sd_len);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fs->SetHook(FsOp::kCreate, [unexpected_rel_hits, positive_hits](
+                                 const OpContext &ctx, NTSTATUS *status_out) {
+    UNREFERENCED_PARAMETER(status_out);
+    if (ctx.normalized_path == L"\\REL_VOL.TXT") {
+      unexpected_rel_hits->fetch_add(1, std::memory_order_acq_rel);
+    } else if (ctx.normalized_path == L"\\EXISTING_DIR") {
+      positive_hits->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+  ScopedClearHooks clear_hooks(fs);
+
+  std::wstring nt_vol = L"\\??\\" + mount.mount_point();
+  while (!nt_vol.empty() && nt_vol.back() == L'\\') {
+    nt_vol.pop_back();
+  }
+
+  // Include FILE_READ_DATA on every volume open so I/O Manager traverses the
+  // VPB to Vcb->DeviceObject (VolumeFileHeader) instead of opening
+  // Dcb->DeviceObject directly.
+  constexpr ACCESS_MASK kVolumeReadAccess =
+      FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+  // Allowed volume opens: FILE_OPEN and FILE_OPEN_IF.
+  for (ULONG disp : {nt::kFileOpen, nt::kFileOpenIf}) {
+    auto vol =
+        fstest::core::NtCreateFilePath(nt_vol, kVolumeReadAccess, 0u, kShareAll,
+                                       disp, nt::kFileSynchronousIoNonalert);
+    ASSERT_EQ(vol.status, STATUS_SUCCESS) << FormatNtStatus(vol.status);
+    EXPECT_EQ(vol.information, nt::kFileOpened);
+    vol.value.reset();
+  }
+
+  // Rejected volume opens: FILE_DIRECTORY_FILE, destructive dispositions
+  // (STATUS_ACCESS_DENIED matching NTFS/FastFAT), and FILE_DELETE_ON_CLOSE.
+  struct VolCase {
+    const char *label;
+    ULONG disp;
+    ULONG opts;
+    NTSTATUS expected;
+  };
+  const VolCase kVolCases[] = {
+      {"dir_flag", nt::kFileOpen,
+       nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+       STATUS_NOT_A_DIRECTORY},
+      {"file_create", nt::kFileCreate, nt::kFileSynchronousIoNonalert,
+       STATUS_ACCESS_DENIED},
+      {"file_overwrite", nt::kFileOverwrite, nt::kFileSynchronousIoNonalert,
+       STATUS_ACCESS_DENIED},
+      {"file_overwrite_if", nt::kFileOverwriteIf,
+       nt::kFileSynchronousIoNonalert, STATUS_ACCESS_DENIED},
+      {"file_supersede", nt::kFileSupersede, nt::kFileSynchronousIoNonalert,
+       STATUS_ACCESS_DENIED},
+      {"delete_on_close", nt::kFileOpen,
+       nt::kFileDeleteOnClose | nt::kFileSynchronousIoNonalert,
+       STATUS_INVALID_PARAMETER},
+  };
+  for (const VolCase &tc : kVolCases) {
+    SCOPED_TRACE(tc.label);
+    const ACCESS_MASK access = (tc.opts & nt::kFileDeleteOnClose) != 0u
+                                   ? (DELETE | kVolumeReadAccess)
+                                   : kVolumeReadAccess;
+    auto res = fstest::core::NtCreateFilePath(nt_vol, access, 0u, kShareAll,
+                                              tc.disp, tc.opts);
+    EXPECT_FALSE(res.value.has_value());
+    EXPECT_EQ(res.status, tc.expected) << FormatNtStatus(res.status);
+  }
+
+  // Relative opens against a VCB volume handle (VolumeFileHeader,
+  // FsContext2 == NULL): both non-rooted and rooted non-empty target names
+  // must be rejected before user-mode dispatch / FCB lookup (matching NTFS);
+  // empty-name volume reopens follow DokanCoreValidateVolumeOpen.
+  auto vol_h = fstest::core::NtCreateFilePath(nt_vol, kVolumeReadAccess, 0u,
+                                              kShareAll, nt::kFileOpen,
+                                              nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(vol_h.status, STATUS_SUCCESS) << FormatNtStatus(vol_h.status);
+  EXPECT_EQ(vol_h.information, nt::kFileOpened);
+
+  for (const wchar_t *rel_name : {L"rel_vol.txt", L"\\rel_vol.txt"}) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(rel_name));
+    auto rel_open = fstest::core::NtCreateFilePath(
+        rel_name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        kShareAll, nt::kFileOpenIf,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/vol_h.value->get());
+    EXPECT_FALSE(rel_open.value.has_value());
+    EXPECT_EQ(rel_open.status, STATUS_INVALID_PARAMETER)
+        << FormatNtStatus(rel_open.status);
+  }
+
+  auto rel_empty_open = fstest::core::NtCreateFilePath(
+      L"", kVolumeReadAccess, 0u, kShareAll, nt::kFileOpen,
+      nt::kFileSynchronousIoNonalert, /*root_directory=*/vol_h.value->get());
+  ASSERT_EQ(rel_empty_open.status, STATUS_SUCCESS)
+      << FormatNtStatus(rel_empty_open.status);
+  EXPECT_EQ(rel_empty_open.information, nt::kFileOpened);
+  rel_empty_open.value.reset();
+
+  auto rel_empty_create = fstest::core::NtCreateFilePath(
+      L"", kVolumeReadAccess, 0u, kShareAll, nt::kFileCreate,
+      nt::kFileSynchronousIoNonalert, /*root_directory=*/vol_h.value->get());
+  EXPECT_FALSE(rel_empty_create.value.has_value());
+  EXPECT_EQ(rel_empty_create.status, STATUS_ACCESS_DENIED)
+      << FormatNtStatus(rel_empty_create.status);
+
+  vol_h.value.reset();
+
+  // Temporary directory creation must be rejected for FILE_CREATE and
+  // FILE_OPEN_IF, while FILE_OPEN on an existing directory succeeds (and acts
+  // as a positive control that the kCreate hook is active).
+  for (ULONG disp : {nt::kFileCreate, nt::kFileOpenIf}) {
+    auto tmp_dir = fstest::core::NtCreateFilePath(
+        nt_vol + L"\\temp_dir", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_TEMPORARY, kShareAll, disp,
+        nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+    EXPECT_FALSE(tmp_dir.value.has_value());
+    EXPECT_EQ(tmp_dir.status, STATUS_INVALID_PARAMETER)
+        << FormatNtStatus(tmp_dir.status);
+  }
+  auto open_existing_dir = fstest::core::NtCreateFilePath(
+      nt_vol + L"\\existing_dir", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_TEMPORARY, kShareAll,
+      nt::kFileOpen, nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(open_existing_dir.status, STATUS_SUCCESS)
+      << FormatNtStatus(open_existing_dir.status);
+  open_existing_dir.value.reset();
+
+  EXPECT_GE(positive_hits->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(unexpected_rel_hits->load(std::memory_order_acquire), 0);
+
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 

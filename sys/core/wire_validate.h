@@ -145,6 +145,43 @@ bool DokanCoreStepEventContextBatch(size_t remaining_bytes,
                                     uint32_t min_header_size,
                                     size_t *out_advance);
 
+typedef struct _DOKAN_CORE_CREATE_EVENT_LAYOUT {
+  uint32_t aligned_base_size;
+  uint32_t sd_slot_size;
+  uint32_t obj_name_slot_size;
+  uint32_t obj_type_slot_size;
+  uint32_t sd_offset;
+  uint32_t obj_name_offset;
+  uint32_t obj_type_offset;
+  uint32_t file_name_offset;
+  uint16_t obj_name_max_len;
+  uint16_t obj_type_max_len;
+  uint32_t raw_event_length;
+  uint32_t aligned_event_length;
+} DOKAN_CORE_CREATE_EVENT_LAYOUT;
+
+// Plans the variable-length tail of an outbound IRP_MJ_CREATE EVENT_CONTEXT
+// frame (optional SecurityDescriptor, ObjectName and ObjectTypeName
+// DOKAN_UNICODE_STRING_INTERMEDIATE slots, and NUL-terminated FileName).
+// - Preserves exact pointer_align (4 or 8) slot spacing and relative offsets
+//   (sd_offset/obj_name_offset/obj_type_offset relative to access_state_offset;
+//   file_name_offset relative to create_op_offset; sd_offset == 0 when
+//   sd_len == 0).
+// - Sets obj_name_max_len = obj_name_slot_size - intermediate_header_size and
+//   obj_type_max_len = obj_type_slot_size - intermediate_header_size so
+//   MaximumLength reflects actual Buffer[] capacity without overlapping the
+//   adjacent slot header.
+// - Rejects NULL out_layout, invalid pointer_align/header geometry, odd UTF-16
+//   string byte lengths, 16-bit MaximumLength overflow, 32-bit sum overflow, or
+//   8-byte-aligned total length exceeding max_frame_size (zeroing *out_layout
+//   on failure).
+bool DokanCorePlanCreateEvent(
+    uint32_t base_event_size, uint32_t access_state_offset,
+    uint32_t create_op_offset, uint32_t intermediate_header_size,
+    uint32_t intermediate_struct_size, uint32_t pointer_align, uint32_t sd_len,
+    uint32_t obj_name_len, uint32_t obj_type_len, uint32_t file_name_len,
+    uint32_t max_frame_size, DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout);
+
 #ifdef __cplusplus
 }
 #endif

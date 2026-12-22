@@ -65,6 +65,8 @@ enum class FsOp : size_t {
 struct OpContext {
   FsOp op = FsOp::kCreate;
   std::wstring normalized_path;
+  LPCWSTR raw_file_name = nullptr;
+  PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr;
   PDOKAN_FILE_INFO file_info = nullptr;
   ACCESS_MASK desired_access = 0;
   ULONG create_options = 0;
@@ -169,7 +171,8 @@ class ControllableFs {
   bool RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
                NTSTATUS *status_out, ACCESS_MASK desired_access = 0,
                ULONG create_options = 0, int64_t offset = 0,
-               uint32_t length = 0, ULONG rename_flags = 0);
+               uint32_t length = 0, ULONG rename_flags = 0,
+               PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr);
   void ReleaseNodeRefLocked(uint64_t node_id);
   bool DirectoryHasChildrenLocked(std::wstring_view dir_key) const;
   void RelocateDescendantsLocked(std::wstring_view old_key,

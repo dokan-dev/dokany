@@ -309,6 +309,26 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Extract Layer 1 pure-C11 create policy rules
+  (`sys/core/create_rules.{h,c}`: `DokanCoreValidateVolumeOpen`,
+  `DokanCoreValidateCreatePolicy`, `DokanCoreEffectiveCreateOptions`,
+  `DokanCoreShouldMarkDeleteOnClose`, `DokanCoreNormalizeCreateReply`), volume
+  root path classification (`DokanCoreIsVolumeRootPath` in
+  `sys/core/path_rules.{h,c}`), and the `IRP_MJ_CREATE` event frame planner
+  (`DokanCorePlanCreateEvent` in `sys/core/wire_validate.{h,c}`, pinned via
+  `sys/abi_static_asserts.c`): fix `DOKAN_UNICODE_STRING_INTERMEDIATE`
+  `MaximumLength` over-reporting `Buffer[]` capacity by 4 bytes, stop masking
+  non-missing read-only `FILE_OPEN_IF` errors (`STATUS_NOT_A_DIRECTORY`,
+  `STATUS_OBJECT_PATH_NOT_FOUND`, `STATUS_ACCESS_DENIED`) into
+  `STATUS_MEDIA_WRITE_PROTECTED`, reject destructive (`STATUS_ACCESS_DENIED`),
+  delete-on-close, and target-dir volume opens and non-empty relative creates
+  against non-FCB (`FsContext2 == NULL`) handles while preserving direct-device
+  relative rename, suppress `DOKAN_DELETE_ON_CLOSE` on volume-root opens (`\`
+  and its `$INDEX_ALLOCATION` aliases, keeping root named `$DATA` streams
+  deletable; #1459), match pre-start `\System Volume Information`
+  case-insensitively (#1488) and return `FILE_OPENED` on accepted pre-start
+  opens, remove dead `PointerAlignSize`, and add `tests/sys_core` and
+  `driver_test` coverage (#1409, #1459, #1488).
 - Kernel / Testing - Count in-flight admitted `IRP_MJ_CREATE` requests
   (`DokanFCB::PendingCreateCount` / `DokanCCB::PendingCreateCounted`) in
   exclusive oplock grant checks (`DokanGetOplockRequestCount` in

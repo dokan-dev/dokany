@@ -671,4 +671,165 @@ TEST(WireValidateTest, StepEventContextBatchValidationAndWalk) {
   EXPECT_EQ(remaining, 0u);
 }
 
+uint32_t LegacyPointerAlign(uint32_t size, uint32_t align) {
+  const uint32_t rem = size & (align - 1u);
+  return rem > 0u ? (size + (align - rem)) : size;
+}
+
+TEST(WireValidateTest, PlanCreateEventLayoutMaximumLengthAndOverflow) {
+  constexpr uint32_t kBase = 176u;
+  constexpr uint32_t kAccessOff = 40u;
+  constexpr uint32_t kCreateOff = 40u;
+  constexpr uint32_t kHdr = 4u;
+  constexpr uint32_t kStruct = 6u;
+  constexpr uint32_t kMaxFrame = 32768u;
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+
+  DOKAN_CORE_CREATE_EVENT_LAYOUT layout{};
+
+  // Invalid output pointer, alignment, or header geometry fails closed.
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        nullptr));
+  layout.raw_event_length = 99u;
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 16u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_EQ(layout.raw_event_length, 0u);
+  EXPECT_FALSE(DokanCorePlanCreateEvent(0u, 0u, 0u, kHdr, kStruct, 8u, 0u, 0u,
+                                        0u, 2u, kMaxFrame, &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kBase, kCreateOff, kHdr, kStruct,
+                                        8u, 16u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kBase + 1u, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kBase, kHdr, kStruct,
+                                        8u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kBase + 1u, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, 0u,
+                                        kStruct, 8u, 0u, 0u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kHdr + 1u, 8u, 0u, 0u, 0u, 2u,
+                                        kMaxFrame, &layout));
+
+  // Odd UTF-16 byte lengths fail closed.
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 1u, 0u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 3u, 2u, kMaxFrame,
+                                        &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, 5u, kMaxFrame,
+                                        &layout));
+
+  // Byte-for-byte offset parity with legacy PointerAlignSize across 4-byte and
+  // 8-byte alignment, while MaximumLength == slot_size - 4 (no 4-byte overlap).
+  struct Case {
+    uint32_t sd_len;
+    uint32_t obj_name_len;
+    uint32_t obj_type_len;
+    uint32_t file_name_len;
+  };
+  constexpr Case kCases[] = {
+      {0u, 0u, 0u, 2u},     {0u, 2u, 0u, 10u},     {0u, 0u, 8u, 14u},
+      {20u, 10u, 14u, 24u}, {21u, 6u, 12u, 4096u}, {128u, 32u, 16u, 0u},
+  };
+  for (uint32_t align : {4u, 8u}) {
+    for (const Case &tc : kCases) {
+      ASSERT_TRUE(DokanCorePlanCreateEvent(
+          kBase, kAccessOff, kCreateOff, kHdr, kStruct, align, tc.sd_len,
+          tc.obj_name_len, tc.obj_type_len, tc.file_name_len, kMaxFrame,
+          &layout));
+
+      const uint32_t exp_base = LegacyPointerAlign(kBase, align);
+      const uint32_t exp_sd =
+          tc.sd_len > 0u ? LegacyPointerAlign(tc.sd_len, align) : 0u;
+      const uint32_t exp_name_slot =
+          tc.obj_name_len > 0u
+              ? LegacyPointerAlign(kStruct + tc.obj_name_len + 2u, align)
+              : LegacyPointerAlign(kStruct, align);
+      const uint32_t exp_type_slot =
+          tc.obj_type_len > 0u
+              ? LegacyPointerAlign(kStruct + tc.obj_type_len + 2u, align)
+              : LegacyPointerAlign(kStruct, align);
+      const uint32_t exp_raw = exp_base + exp_sd + exp_name_slot +
+                               exp_type_slot + tc.file_name_len + 2u;
+      const uint32_t exp_aligned = (exp_raw + 7u) & ~7u;
+
+      EXPECT_EQ(layout.aligned_base_size, exp_base);
+      EXPECT_EQ(layout.sd_slot_size, exp_sd);
+      EXPECT_EQ(layout.obj_name_slot_size, exp_name_slot);
+      EXPECT_EQ(layout.obj_type_slot_size, exp_type_slot);
+      EXPECT_EQ(layout.sd_offset, exp_sd > 0u ? (exp_base - kAccessOff) : 0u);
+      EXPECT_EQ(layout.obj_name_offset, exp_base + exp_sd - kAccessOff);
+      EXPECT_EQ(layout.obj_type_offset, layout.obj_name_offset + exp_name_slot);
+      EXPECT_EQ(layout.file_name_offset,
+                exp_base + exp_sd + exp_name_slot + exp_type_slot - kCreateOff);
+      EXPECT_EQ(layout.obj_name_max_len, exp_name_slot - kHdr);
+      EXPECT_EQ(layout.obj_type_max_len, exp_type_slot - kHdr);
+      EXPECT_EQ(layout.raw_event_length, exp_raw);
+      EXPECT_EQ(layout.aligned_event_length, exp_aligned);
+
+      // Buffer capacity must never overlap the adjacent slot header or path.
+      EXPECT_LE(layout.obj_name_offset + kHdr + layout.obj_name_max_len,
+                layout.obj_type_offset);
+      EXPECT_LE(layout.obj_type_offset + kHdr + layout.obj_type_max_len,
+                layout.file_name_offset);
+      EXPECT_GE(layout.obj_name_max_len, tc.obj_name_len + 2u);
+      EXPECT_GE(layout.obj_type_max_len, tc.obj_type_len + 2u);
+    }
+  }
+
+  // Exact EVENT_CONTEXT_MAX_SIZE boundary: 176 + 8 + 8 + (32574 + 2) = 32768.
+  ASSERT_TRUE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                       kStruct, 8u, 0u, 0u, 0u, 32574u,
+                                       kMaxFrame, &layout));
+  EXPECT_EQ(layout.raw_event_length, kMaxFrame);
+  EXPECT_EQ(layout.aligned_event_length, kMaxFrame);
+
+  // Exceeding EVENT_CONTEXT_MAX_SIZE by 2 bytes fails closed and zeroes output.
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, 32576u,
+                                        kMaxFrame, &layout));
+  EXPECT_EQ(layout.aligned_event_length, 0u);
+
+  // Oversize ObjectName / ObjectTypeName near UINT16_MAX (with raised
+  // max_frame_size so only the 16-bit MaximumLength guard is tested).
+  constexpr uint32_t kBigFrame = 262144u;
+  for (uint32_t align : {4u, 8u}) {
+    // 65528 -> raw slot 65536 -> aligned 65536 -> max_len 65532 (fits u16).
+    ASSERT_TRUE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                         kStruct, align, 0u, 65528u, 0u, 2u,
+                                         kBigFrame, &layout));
+    EXPECT_EQ(layout.obj_name_slot_size, 65536u);
+    EXPECT_EQ(layout.obj_name_max_len, 65532u);
+
+    // 65530 -> raw slot 65538 -> aligned 65540/65544 -> max_len >= 65536.
+    for (uint32_t too_big : {65530u, 65532u, 65534u, kMaxU32 - 2u}) {
+      EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                            kStruct, align, 0u, too_big, 0u, 2u,
+                                            kBigFrame, &layout));
+      EXPECT_EQ(layout.obj_name_max_len, 0u);
+      EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                            kStruct, align, 0u, 0u, too_big, 2u,
+                                            kBigFrame, &layout));
+      EXPECT_EQ(layout.obj_type_max_len, 0u);
+    }
+  }
+
+  // 32-bit sum overflow guard on sd_len and file_name_len.
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, kMaxU32 - 4u, 0u, 0u, 2u,
+                                        kMaxU32, &layout));
+  EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
+                                        kStruct, 8u, 0u, 0u, 0u, kMaxU32 - 1u,
+                                        kMaxU32, &layout));
+}
+
 }  // namespace

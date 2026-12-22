@@ -27,9 +27,11 @@ All entries follow the `schema_version: 1` baseline schema documented in
   rate is nondeterministic; entries using it must still cite a `GAP-XX` section
   and a tracking issue.
 
-Retired identifiers are not reused: `GAP-12` (the `DokanEventWrite`
-cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
-`f89cc0d9`.
+Retired identifiers are not reused: `GAP-10` (volume-root
+`FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12` (the
+`DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in commit
+`f89cc0d9`), and `GAP-29` (case-sensitive pre-start `\System Volume Information`
+prefix matching, `#1488`) have been fixed and removed.
 
 ---
 
@@ -44,7 +46,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
-| [GAP-10](#gap-10-volume-root-file_delete_on_close-poisons-root-fcb-state) | Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State | [#1459](https://github.com/dokan-dev/dokany/issues/1459) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
@@ -52,7 +53,6 @@ cancel-routine race under Verifier, `#1403`) was fixed and removed in commit
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
-| [GAP-29](#gap-29-pre-mount-system-volume-information-rejection-is-case-sensitive) | Pre-Mount System Volume Information Rejection Is Case-Sensitive | [#1488](https://github.com/dokan-dev/dokany/issues/1488) | Medium |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
 | [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
@@ -188,36 +188,6 @@ and dismount semantics are wired into `VcbCondition`.
 - `TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles` (`dokan_driver`)
 - `TeardownAndMountSuite.VolumeLockRejectsBusyAndConcurrentOpens` (`dokan_driver`)
 - `TeardownAndMountSuite.VolumeUnlockOwnershipAndCloseAutoUnlock` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-10: Volume Root FILE_DELETE_ON_CLOSE Poisons Root FCB State
-
-**Tracking Issue:** [#1459](https://github.com/dokan-dev/dokany/issues/1459)
-
-In `sys/create.c` (`DokanCompleteCreate`) and `sys/cleanup.c`
-(`DokanDispatchCleanup`), opening the volume root (`\` or its default directory
-index aliases `\::$INDEX_ALLOCATION` / `\:$I30:$INDEX_ALLOCATION`, absolute or
-root-handle-relative; where `sys/create.c` (`DokanDispatchCreate`) also omits
-the leading `\` for root-relative opens) with `FILE_DELETE_ON_CLOSE` causes
-`DokanDispatchCleanup` to set `DOKAN_FCB_STATE_DELETE_PENDING` on the FCB and
-deliver `DeletePending == TRUE` on last-handle cleanup, poisoning subsequent
-root opens with `STATUS_DELETE_PENDING` while any sibling handle pins the FCB.
-On live NTFS (verified on Windows 10 `19045` and Windows 11 `26200`), these
-opens return `STATUS_SUCCESS` without setting `DeletePending` (the tests pin
-`STATUS_SUCCESS` with `DeletePending == FALSE`). Executes live and fails with
-exit `3` (`XPASS`) once root opens suppress `DOKAN_DELETE_ON_CLOSE` /
-`DOKAN_FCB_STATE_DELETE_PENDING` without poisoning.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `PagingAndFcbLockSuite.VolumeRootDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
-- `PagingAndFcbLockSuite.VolumeRootIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
-- `PagingAndFcbLockSuite.VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -400,29 +370,6 @@ partition IOCTLs in `sys/device.c` (`DokanPopulateDiskGeometry`,
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-29: Pre-Mount System Volume Information Rejection Is Case-Sensitive
-
-**Tracking Issue:** [#1488](https://github.com/dokan-dev/dokany/issues/1488)
-
-In the pre-mount (`!Vcb->HasEventWait`) branch of `sys/create.c`
-(`DokanDispatchCreate`), `\System Volume Information` is matched via
-case-sensitive `StartsWith` (unlike `snapvol.cfg`, which uses
-`RtlEqualUnicodeString` with `CaseInsensitive = TRUE` in the same branch). Case
-variants such as `\system volume information` and `\SYSTEM VOLUME INFORMATION`
-fall through and receive `STATUS_SUCCESS` dummy handles instead of
-`STATUS_NO_SUCH_FILE` (tracked under `#1488`, which covers revisiting the
-hardcoded pre-mount denylist).
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `TeardownAndMountSuite.PreMountWindowRejectsSystemVolumeInformationCaseInsensitively` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
