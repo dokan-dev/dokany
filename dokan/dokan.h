@@ -289,7 +289,18 @@ extern "C" {
  * visible. See issue #1196
  */
 #define DOKAN_OPTION_CURRENT_SESSION (1ULL << 7)
-/** Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it
+/**
+ * Enable LockFile/UnlockFile operations in user mode. Otherwise Dokan manages
+ * byte-range locks in the kernel driver.
+ *
+ * When enabled, the kernel driver still rejects directory lock/unlock requests
+ * with \c STATUS_INVALID_PARAMETER, rejects post-cleanup locks with
+ * \c STATUS_FILE_CLOSED, and breaks conflicting oplocks before dispatching
+ * \ref DOKAN_OPERATIONS.LockFile to user mode. Because the kernel driver cannot
+ * inspect user-mode byte-range lock ranges, shared file oplock requests
+ * (Level 2, Read, and Read-Handle) are declined with
+ * \c STATUS_OPLOCK_NOT_GRANTED while exclusive file oplocks and directory
+ * oplocks remain supported.
  */
 #define DOKAN_OPTION_FILELOCK_USER_MODE (1ULL << 8)
 /**
@@ -1113,7 +1124,7 @@ typedef struct _DOKAN_OPERATIONS {
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param ByteOffset Offset from where the lock has to be continued.
   * \param Length Data length to lock.
-  * \param DokanFileInfo Information about the file or directory.
+  * \param DokanFileInfo Information about the file.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   * \see UnlockFile
   */
@@ -1132,7 +1143,7 @@ typedef struct _DOKAN_OPERATIONS {
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param ByteOffset Offset from where the lock has to be continued.
   * \param Length Data length to lock.
-  * \param DokanFileInfo Information about the file or directory.
+  * \param DokanFileInfo Information about the file.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   * \see LockFile
   */

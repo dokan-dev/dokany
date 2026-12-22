@@ -675,7 +675,9 @@ VOID RetryIrps(__in PIRP_LIST PendingRetryIrp) {
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     REQUEST_CONTEXT requestContext = irpEntry->RequestContext;
     if (requestContext.ForcedCanceled) {
-      DokanCancelCreateIrp(&requestContext, STATUS_CANCELLED);
+      // DokanCancelPendingIrp routes IRP_MJ_CREATE with a valid CCB to
+      // DokanCancelCreateIrp and completes non-create IRPs safely.
+      DokanCancelPendingIrp(&requestContext, STATUS_CANCELLED);
     } else if (IsUnmountPendingVcb(requestContext.Vcb)) {
       DokanCancelPendingIrp(&requestContext, STATUS_NO_SUCH_DEVICE);
     } else {

@@ -89,4 +89,9 @@ struct AsyncRequestGuard {
 ::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
                                                      AsyncRequestGuard *guard);
 
+// Issues an overlapped exclusive immediate LockFileEx (or UnlockFileEx when
+// `lock` is false) on `handle` and waits up to `timeout_ms` for completion.
+::testing::AssertionResult RunByteRangeLockOverlappedSync(
+    HANDLE handle, bool lock, DWORD offset, DWORD length, DWORD timeout_ms);
+
 }  // namespace dokan_driver_test

@@ -98,11 +98,17 @@ static ULONG DokanGetOplockRequestCount(
   if (!FsRtlOplockIsSharedRequest(RequestContext->Irp)) {
     return Fcb->UncleanCount;
   }
-  // Byte-range locks are only valid on files and when managed by the kernel
-  // FsRtl file-lock package.
-  if (Dcb->FileLockInUserMode ||
-      DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+  // Directories cannot carry byte-range locks, so shared directory oplocks
+  // (Read / Read-Handle) remain eligible regardless of lock mode.
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
     return 0;
+  }
+  // When byte-range locks are delegated to user mode, the kernel cannot
+  // inspect active lock ranges. Decline shared file oplocks (Level 2 / R / RH)
+  // by returning a nonzero lock count while keeping exclusive file oplocks and
+  // directory oplocks available.
+  if (Dcb->FileLockInUserMode) {
+    return 1;
   }
   // Return nonzero if FsRtl denies access based on current byte-range locks.
   return (ULONG)!FsRtlCheckLockForOplockRequest(

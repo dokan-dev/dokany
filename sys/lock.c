@@ -22,9 +22,121 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 
+static BOOLEAN DokanLockNeedsOplockCheck(
+    __in const REQUEST_CONTEXT *RequestContext, __in PDokanFCB Fcb);
+static NTSTATUS DokanCheckLockPreconditions(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in PDokanFCB Fcb);
+
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text(PAGE, DokanLockNeedsOplockCheck)
+#pragma alloc_text(PAGE, DokanCheckLockPreconditions)
 #pragma alloc_text(PAGE, DokanCommonLockControl)
 #endif
+
+// Oplock break completion routine for async oplock breaks triggered in
+// DokanDispatchLock / DokanCommonLockControl. Intentionally non-paged: FsRtl
+// may invoke it at <= DISPATCH_LEVEL on cancellation, and on success it runs
+// inline under the acknowledging or cleanup thread's FCB lock, so it must
+// never acquire Fcb->MainResource or Vcb->Resource here.
+static VOID DokanRetryLockAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
+  if (Irp == NULL) {
+    DOKAN_LOG("NULL Irp received");
+    return;
+  }
+
+  PDEVICE_OBJECT deviceObject = (PDEVICE_OBJECT)Context;
+  if (deviceObject == NULL) {
+    DOKAN_LOG_("Missing DeviceObject for lock retry IRP=%p", Irp);
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, STATUS_INVALID_DEVICE_REQUEST);
+    return;
+  }
+
+  REQUEST_CONTEXT requestContext;
+  NTSTATUS status = DokanBuildRequestContext(
+      deviceObject, Irp, /*IsTopLevelIrp=*/FALSE, &requestContext);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
+               DokanGetNTSTATUSStr(status));
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, status);
+    return;
+  }
+
+  NTSTATUS completionStatus = Irp->IoStatus.Status;
+  if (completionStatus == STATUS_SUCCESS) {
+    DokanRegisterPendingRetryIrp(&requestContext, /*FallbackCancelEntry=*/NULL);
+    return;
+  }
+
+  if (completionStatus == STATUS_PENDING) {
+    completionStatus = STATUS_DRIVER_INTERNAL_ERROR;
+  }
+  Irp->IoStatus.Information = 0;
+  DokanCompleteIrpRequest(Irp, completionStatus);
+}
+
+static BOOLEAN DokanLockNeedsOplockCheck(
+    __in const REQUEST_CONTEXT *RequestContext, __in PDokanFCB Fcb) {
+  PAGED_CODE();
+
+  if (RequestContext->Dcb->FileLockInUserMode) {
+    // Delegated user-mode locks are opaque to the kernel FILE_LOCK package, so
+    // check oplocks on every IRP_MN_LOCK regardless of AllocationSize. Unlocks
+    // (including synchronous I/O-manager IRP_MN_UNLOCK_ALL on process handle
+    // close) skip oplock breaks: every waiting user-mode lock already broke
+    // conflicting oplocks on IRP_MN_LOCK, and DokanGetOplockRequestCount
+    // declines shared file oplocks while exclusive oplocks require UncleanCount
+    // == 1.
+    return RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK;
+  }
+
+  // Check whether we can proceed based on the state of file oplocks if doing
+  // an operation that interferes with oplocks:
+  //   1. Lock a range within the file's AllocationSize.
+  //   2. Unlock a range when there are waiting locks on the file, since
+  //      unlocking may grant a waiting lock within AllocationSize.
+  if (RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK) {
+    return (ULONGLONG)RequestContext->IrpSp->Parameters.LockControl.ByteOffset
+               .QuadPart <
+           (ULONGLONG)Fcb->AdvancedFCBHeader.AllocationSize.QuadPart;
+  }
+  return FsRtlAreThereWaitingFileLocks(&Fcb->FileLock);
+}
+
+// Runs directory, post-cleanup, and asynchronous oplock pre-checks under
+// Fcb->MainResource (exclusive for kernel locks, shared for user-mode locks).
+static NTSTATUS DokanCheckLockPreconditions(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in PDokanFCB Fcb) {
+  PAGED_CODE();
+
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Not a user file open");
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK &&
+      FlagOn(FileObject->Flags, FO_CLEANUP_COMPLETE)) {
+    return STATUS_FILE_CLOSED;
+  }
+
+  if (!DokanLockNeedsOplockCheck(RequestContext, Fcb)) {
+    return STATUS_SUCCESS;
+  }
+
+  // Break conflicting oplocks asynchronously so Fcb->MainResource is released
+  // before waiting for the oplock holder's acknowledgement or cleanup.
+  NTSTATUS status =
+      DokanCheckOplock(Fcb, RequestContext->Irp, RequestContext->DeviceObject,
+                       DokanRetryLockAfterOplockBreak, DokanPrePostIrp);
+  if (status == STATUS_PENDING) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "FsRtlCheckOplock returned STATUS_PENDING");
+  }
+  return status;
+}
 
 NTSTATUS
 DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext) {
@@ -38,6 +150,10 @@ DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext) {
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
+  if (fileObject == NULL || RequestContext->Dcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
   ccb = fileObject->FsContext2;
   if (ccb == NULL || ccb->Identifier.Type != CCB) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Invalid CCB or wrong type");
@@ -50,54 +166,13 @@ DokanCommonLockControl(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  //
-  //  If the file is not a user file open then we reject the request
-  //  as an invalid parameter
-  //
-  if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Not a user file open");
-    return STATUS_INVALID_PARAMETER;
-  }
-
-  //
-  //  We check whether we can proceed
-  //  based on the state of the file oplocks.
-  //
-
-  if (((IRP_MN_LOCK == RequestContext->IrpSp->MinorFunction) &&
-       ((ULONGLONG)
-            RequestContext->IrpSp->Parameters.LockControl.ByteOffset.QuadPart <
-        (ULONGLONG)fcb->AdvancedFCBHeader.AllocationSize.QuadPart)) ||
-      ((IRP_MN_LOCK != RequestContext->IrpSp->MinorFunction) &&
-       FsRtlAreThereWaitingFileLocks(&fcb->FileLock))) {
-    //
-    //  Check whether we can proceed based on the state of file oplocks if doing
-    //  an operation that interferes with oplocks. Those operations are:
-    //
-    //      1. Lock a range within the file's AllocationSize.
-    //      2. Unlock a range when there are waiting locks on the file. This one
-    //         is not guaranteed to interfere with oplocks, but it could, as
-    //         unlocking this range might cause a waiting lock to be granted
-    //         within AllocationSize!
-    //
-
-    // Dokan DokanOplockComplete sends the operation to user mode, which isn't
-    // what we want to do
-    // so now wait for the oplock to be broken (pass in NULL for the callback)
-    // This may block and enter wait state.
-    status = DokanCheckOplock(fcb, RequestContext->Irp, NULL /* EventContext */,
-                              NULL /*DokanOplockComplete*/, NULL);
-  }
-
-  //  If we were waiting for the callback, then STATUS_PENDING would be ok too
+  status = DokanCheckLockPreconditions(RequestContext, fileObject, fcb);
   if (status == STATUS_SUCCESS) {
-    //
-    //  Now call the FsRtl routine to do the actual processing of the
-    //  Lock request
-    //
+    // Now call the FsRtl routine to do the actual processing of the lock
+    // request.
     status = FsRtlProcessFileLock(&fcb->FileLock, RequestContext->Irp, NULL);
 
-    // FsRtlProcessFileLock relinquish control of the input IRP
+    // FsRtlProcessFileLock relinquishes ownership of the input IRP.
     RequestContext->DoNotComplete = TRUE;
   }
 
@@ -118,30 +193,44 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
     fileObject = RequestContext->IrpSp->FileObject;
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-    if (fileObject == NULL || !RequestContext->Vcb ||
+    if (fileObject == NULL || !RequestContext->Vcb || !RequestContext->Dcb ||
         !DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
       status = STATUS_INVALID_PARAMETER;
       __leave;
     }
 
     ccb = fileObject->FsContext2;
-    ASSERT(ccb != NULL);
+    if (ccb == NULL || ccb->Identifier.Type != CCB) {
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
 
     fcb = ccb->Fcb;
-    ASSERT(fcb != NULL);
+    if (fcb == NULL || fcb->Identifier.Type != FCB) {
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
 
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_LOCK_CONTROL);
+
     if (!RequestContext->Dcb->FileLockInUserMode) {
       DokanFCBLockRW(fcb);
       fcbLocked = TRUE;
-      if (RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK &&
-          FlagOn(fileObject->Flags, FO_CLEANUP_COMPLETE)) {
-        status = STATUS_FILE_CLOSED;
-        __leave;
-      }
       status = DokanCommonLockControl(RequestContext);
       __leave;
     }
+
+    DokanFCBLockRO(fcb);
+    fcbLocked = TRUE;
+
+    status = DokanCheckLockPreconditions(RequestContext, fileObject, fcb);
+    if (status != STATUS_SUCCESS) {
+      __leave;
+    }
+
+    // Never hold Fcb->MainResource across user-mode event dispatch.
+    DokanFCBUnlock(fcb);
+    fcbLocked = FALSE;
 
     eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
