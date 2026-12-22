@@ -1286,12 +1286,13 @@ NTSTATUS
 DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_CONTEXT EventContext);
 
-// Registers an oplock-broken IRP_MJ_CREATE for retry, falling back to async
-// cancellation on failure. Unconditionally takes ownership of
-// FallbackCancelEntry (which must be allocated via
-// DokanAllocateCreateCancelEntry).
+// Registers an oplock-broken IRP for retry on Dcb->PendingRetryIrp, falling
+// back to completion (or async cancellation for IRP_MJ_CREATE) on failure. When
+// FallbackCancelEntry is non-NULL (required for IRP_MJ_CREATE, allocated via
+// DokanAllocateCreateCancelEntry), this routine unconditionally takes ownership
+// of it.
 VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
-                                  __in PIRP_ENTRY FallbackCancelEntry);
+                                  __in_opt PIRP_ENTRY FallbackCancelEntry);
 
 // Defers DokanCancelCreateIrp for a failed/canceled oplock-parked Create IRP
 // to a PASSIVE_LEVEL system worker thread; safe at <= DISPATCH_LEVEL or with

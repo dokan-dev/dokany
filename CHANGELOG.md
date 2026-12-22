@@ -60,6 +60,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Docs / Testing - Make `IRP_MJ_LOCK_CONTROL` oplock breaks
+  asynchronous (`DokanCommonLockControl`, `DokanDispatchLock`, and non-paged
+  `DokanRetryLockAfterOplockBreak` in `sys/lock.c`) so `Fcb->MainResource` is
+  released before waiting for oplock break acknowledgements or handle cleanup
+  instead of deadlocking, guard `RetryIrps` (`sys/notification.c`) forced-cancel
+  handling via `DokanCancelPendingIrp` so non-`IRP_MJ_CREATE` retry IRPs cannot
+  reach `DokanCancelCreateIrp`, unify directory, post-cleanup
+  (`FO_CLEANUP_COMPLETE`), and oplock-break pre-checks for
+  `DOKAN_OPTION_FILELOCK_USER_MODE` mounts while unlocking `Fcb->MainResource`
+  before user-mode dispatch, and decline shared file oplock requests
+  (Level 2 / Read / Read-Handle) on `DOKAN_OPTION_FILELOCK_USER_MODE` mounts in
+  `DokanGetOplockRequestCount` (`sys/fscontrol.c`) while preserving exclusive
+  file oplocks and directory oplocks (#1571, #1353).
 - Kernel - Align `SL_OPEN_TARGET_DIRECTORY` on the volume root `L"\\"` in
   `sys/create.c` (`DokanGetParentDir`) from `STATUS_ACCESS_DENIED` to
   `STATUS_INVALID_PARAMETER` per `[MS-FSA 2.1.5.1.2]`, and reject create paths

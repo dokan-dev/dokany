@@ -185,4 +185,49 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
   return ::testing::AssertionSuccess();
 }
 
+::testing::AssertionResult RunByteRangeLockOverlappedSync(
+    HANDLE handle, bool lock, DWORD offset, DWORD length, DWORD timeout_ms) {
+  AsyncRequestGuard guard;
+  guard.handle = handle;
+  guard.req = std::make_unique<AsyncRequest>(64, offset);
+  if (!guard.req->valid()) {
+    return ::testing::AssertionFailure() << "Failed to allocate AsyncRequest";
+  }
+  ::SetLastError(ERROR_SUCCESS);
+  BOOL ok = FALSE;
+  if (lock) {
+    ok = ::LockFileEx(handle,
+                      LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                      /*dwReserved=*/0, length,
+                      /*nNumberOfBytesToLockHigh=*/0, &guard.req->ov);
+  } else {
+    ok = ::UnlockFileEx(handle, /*dwReserved=*/0, length,
+                        /*nNumberOfBytesToUnlockHigh=*/0, &guard.req->ov);
+  }
+  if (ok != FALSE) {
+    return ::testing::AssertionSuccess();
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_IO_PENDING) {
+    return ::testing::AssertionFailure()
+           << (lock ? "LockFileEx" : "UnlockFileEx")
+           << " failed: " << fstest::core::FormatWin32Error(err);
+  }
+  guard.req->pending = true;
+  DWORD wait_err = ERROR_SUCCESS;
+  DWORD bytes = 0;
+  auto res = WaitOverlappedError(handle, guard.req.get(), timeout_ms, &wait_err,
+                                 &bytes);
+  if (!res) {
+    return res;
+  }
+  if (wait_err != ERROR_SUCCESS) {
+    return ::testing::AssertionFailure()
+           << (lock ? "LockFileEx" : "UnlockFileEx")
+           << " overlapped completion failed: "
+           << fstest::core::FormatWin32Error(wait_err);
+  }
+  return ::testing::AssertionSuccess();
+}
+
 }  // namespace dokan_driver_test

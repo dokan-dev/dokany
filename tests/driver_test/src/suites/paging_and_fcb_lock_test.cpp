@@ -3630,5 +3630,291 @@ TEST(PagingAndFcbLockSuite, ExclusiveOplockHonorsOpenCountWithUserModeLocks) {
   }
 }
 
+struct UserModeRangeLockTable {
+  struct Range {
+    int64_t offset = 0;
+    uint32_t length = 0;
+  };
+
+  std::mutex mu;
+  std::vector<Range> held;
+  std::atomic<int> lock_calls{0};
+  std::atomic<int> unlock_calls{0};
+
+  NTSTATUS Lock(int64_t offset, uint32_t length) {
+    lock_calls.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> guard(mu);
+    const uint64_t start = static_cast<uint64_t>(offset);
+    const uint64_t end = start + static_cast<uint64_t>(length);
+    for (const Range &r : held) {
+      const uint64_t r_start = static_cast<uint64_t>(r.offset);
+      const uint64_t r_end = r_start + static_cast<uint64_t>(r.length);
+      if (start < r_end && r_start < end) {
+        return STATUS_LOCK_NOT_GRANTED;
+      }
+    }
+    held.push_back(Range{offset, length});
+    return STATUS_SUCCESS;
+  }
+
+  NTSTATUS Unlock(int64_t offset, uint32_t length) {
+    unlock_calls.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> guard(mu);
+    for (auto it = held.begin(); it != held.end(); ++it) {
+      if (it->offset == offset && it->length == length) {
+        held.erase(it);
+        return STATUS_SUCCESS;
+      }
+    }
+    return STATUS_RANGE_NOT_LOCKED;
+  }
+};
+
+void AssertSharedFileOplocksDeclined(HANDLE handle, DWORD wait_ms) {
+  const std::array<DWORD, 2> levels = {
+      OPLOCK_LEVEL_CACHE_READ,
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
+  };
+  for (DWORD level : levels) {
+    REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+    in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+    in_buf.StructureLength = sizeof(in_buf);
+    in_buf.RequestedOplockLevel = level;
+    in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+    REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+    const IoctlOutcome res =
+        SendIoctlBounded(handle, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
+                         &out_buf, sizeof(out_buf), wait_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_FALSE(res.succeeded);
+    EXPECT_EQ(res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+        << fstest::core::FormatWin32Error(res.win32_error);
+  }
+
+  const IoctlOutcome l2_res = SendIoctlBounded(
+      handle, FSCTL_REQUEST_OPLOCK_LEVEL_2, nullptr, 0, nullptr, 0, wait_ms);
+  EXPECT_FALSE(l2_res.timed_out);
+  EXPECT_FALSE(l2_res.succeeded);
+  EXPECT_EQ(l2_res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+      << fstest::core::FormatWin32Error(l2_res.win32_error);
+}
+
+void AssertDirectoryLockRejectedInKernel(const std::wstring &dir_path,
+                                         UserModeRangeLockTable *table) {
+  fstest::core::UniqueHandle dir_h(
+      ::CreateFileW(dir_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(dir_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  OVERLAPPED ov{};
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_FALSE(::LockFileEx(dir_h.get(),
+                            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                            /*dwReserved=*/0, kBlockSize, 0, &ov));
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER))
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_FALSE(
+      ::UnlockFileEx(dir_h.get(), /*dwReserved=*/0, kBlockSize, 0, &ov));
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER))
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  EXPECT_EQ(table->lock_calls.load(std::memory_order_acquire), 0);
+  EXPECT_EQ(table->unlock_calls.load(std::memory_order_acquire), 0);
+}
+
+void AssertDirectorySharedOplocksAllowed(const std::wstring &dir_path) {
+  fstest::core::UniqueHandle d1(::CreateFileW(
+      dir_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  fstest::core::UniqueHandle d2(::CreateFileW(
+      dir_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(d1.valid() && d2.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard r_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(d1.get(), OPLOCK_LEVEL_CACHE_READ, &r_guard));
+  AsyncRequestGuard rh_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(
+      d2.get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
+      &rh_guard));
+}
+
+void AssertExclusiveOplockDowngradeBrokenByUserModeLockAbove4KiB(
+    const std::wstring &file_path, UserModeRangeLockTable *table,
+    DWORD timeout_ms) {
+  fstest::core::UniqueHandle h1(::CreateFileW(
+      file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard rw_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(
+      h1.get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE, &rw_guard));
+
+  // Same-handle user-mode locks at offsets 0 and 4096 must succeed without
+  // breaking the holder's own exclusive R|W oplock.
+  ASSERT_TRUE(RunByteRangeLockOverlappedSync(
+      h1.get(), /*lock=*/true, /*offset=*/0, kBlockSize, timeout_ms));
+  ASSERT_TRUE(RunByteRangeLockOverlappedSync(
+      h1.get(), /*lock=*/true, /*offset=*/kBlockSize, kBlockSize, timeout_ms));
+  EXPECT_EQ(::WaitForSingleObject(rw_guard.req->event.get(), 0), WAIT_TIMEOUT);
+  ASSERT_TRUE(RunByteRangeLockOverlappedSync(
+      h1.get(), /*lock=*/false, /*offset=*/0, kBlockSize, timeout_ms));
+  ASSERT_TRUE(RunByteRangeLockOverlappedSync(
+      h1.get(), /*lock=*/false, /*offset=*/kBlockSize, kBlockSize, timeout_ms));
+  EXPECT_EQ(::WaitForSingleObject(rw_guard.req->event.get(), 0), WAIT_TIMEOUT);
+
+  // Opening a peer handle breaks R|W -> R (ack required); acknowledge down to
+  // R so the holder retains a pending downgraded Read oplock.
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(file_path);
+  auto h2 = OpenNtObject(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+          fstest::nt::kFileCompleteIfOplocked);
+  ASSERT_TRUE(h2.ok()) << fstest::core::FormatNtStatus(h2.status);
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(h1.get(), rw_guard.req.get(), timeout_ms,
+                                  &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_GE(break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER break_out{};
+  std::memcpy(&break_out, rw_guard.req->buf.ptr, sizeof(break_out));
+  EXPECT_EQ(
+      break_out.OriginalOplockLevel,
+      static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE));
+  EXPECT_EQ(break_out.NewOplockLevel,
+            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
+  EXPECT_NE(break_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+
+  AsyncRequestGuard ack_guard;
+  ack_guard.handle = h1.get();
+  ack_guard.req = std::make_unique<AsyncRequest>(
+      static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
+  ASSERT_TRUE(ack_guard.req->valid());
+  REQUEST_OPLOCK_INPUT_BUFFER ack_in{};
+  ack_in.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  ack_in.StructureLength = sizeof(ack_in);
+  ack_in.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
+  ack_in.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
+  DWORD ack_bytes = 0;
+  ASSERT_FALSE(::DeviceIoControl(h1.get(), FSCTL_REQUEST_OPLOCK, &ack_in,
+                                 sizeof(ack_in), ack_guard.req->buf.ptr,
+                                 ack_guard.req->size(), &ack_bytes,
+                                 &ack_guard.req->ov));
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING))
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ack_guard.req->pending = true;
+
+  // Peer user-mode lock at offset 4096 (>= initial AllocationSize) must break
+  // the downgraded Read oplock to None and invoke user-mode LockFile.
+  OVERLAPPED peer_ov{};
+  peer_ov.Offset = kBlockSize;
+  ASSERT_NE(::LockFileEx(h2.value->get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kBlockSize, 0, &peer_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Duplicate overlapping lock must fail through the real user-mode handler.
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_FALSE(::LockFileEx(h2.value->get(),
+                            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                            /*dwReserved=*/0, kBlockSize, 0, &peer_ov));
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_LOCK_VIOLATION))
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  DWORD r_break_err = ERROR_SUCCESS;
+  DWORD r_break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(h1.get(), ack_guard.req.get(), timeout_ms,
+                                  &r_break_err, &r_break_bytes));
+  ASSERT_EQ(r_break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(r_break_err);
+  ASSERT_GE(r_break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER r_out{};
+  std::memcpy(&r_out, ack_guard.req->buf.ptr, sizeof(r_out));
+  EXPECT_EQ(r_out.OriginalOplockLevel,
+            static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
+  EXPECT_EQ(r_out.NewOplockLevel, 0u);
+  EXPECT_EQ(r_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+
+  ASSERT_NE(::UnlockFileEx(h2.value->get(), /*dwReserved=*/0, kBlockSize, 0,
+                           &peer_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(table->lock_calls.load(std::memory_order_acquire), 4);
+  EXPECT_EQ(table->unlock_calls.load(std::memory_order_acquire), 3);
+}
+
+TEST(PagingAndFcbLockSuite, UserModeLocksEnforcePreChecksAndOplockPolicy) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::min)(timeout_ms, kXfailOplockWaitMs);
+  auto fs = ControllableFs::Create(L"UserLockPolicyVol");
+  fs->SeedFile(L"\\policy.bin", std::vector<uint8_t>(kBlockSize * 2, 0x5Au));
+  fs->SeedDirectory(L"\\policy_dir");
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto lock_table = std::make_shared<UserModeRangeLockTable>();
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kLockFile, [lock_table, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *st) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        (ctx.normalized_path != L"\\POLICY.BIN" &&
+         ctx.normalized_path != L"\\POLICY_DIR")) {
+      return false;
+    }
+    *st = lock_table->Lock(ctx.offset, ctx.length);
+    return true;
+  });
+  fs->SetHook(FsOp::kUnlockFile, [lock_table, self_pid](const OpContext &ctx,
+                                                        NTSTATUS *st) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        (ctx.normalized_path != L"\\POLICY.BIN" &&
+         ctx.normalized_path != L"\\POLICY_DIR")) {
+      return false;
+    }
+    *st = lock_table->Unlock(ctx.offset, ctx.length);
+    return true;
+  });
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_FILELOCK_USER_MODE;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_path = mount.Path(L"policy.bin");
+  const std::wstring dir_path = mount.Path(L"policy_dir");
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertDirectoryLockRejectedInKernel(dir_path, lock_table.get()));
+
+  {
+    fstest::core::UniqueHandle h1(::CreateFileW(
+        file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(AssertSharedFileOplocksDeclined(h1.get(), wait_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertExclusiveOplockDowngradeBrokenByUserModeLockAbove4KiB(
+          file_path, lock_table.get(), timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(AssertDirectorySharedOplocksAllowed(dir_path));
+
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

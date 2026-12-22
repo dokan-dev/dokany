@@ -658,9 +658,13 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
 }
 
 VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
-                                  __in PIRP_ENTRY FallbackCancelEntry) {
+                                  __in_opt PIRP_ENTRY FallbackCancelEntry) {
   if (!RequestContext->Vcb) {
-    DokanFreeIrpEntry(FallbackCancelEntry);
+    if (FallbackCancelEntry != NULL) {
+      DokanFreeIrpEntry(FallbackCancelEntry);
+    }
+    RequestContext->Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(RequestContext->Irp, STATUS_INVALID_DEVICE_REQUEST);
     return;
   }
   if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE) {
@@ -677,13 +681,22 @@ VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
       &RequestContext->Dcb->PendingRetryIrp, /*CheckMount=*/TRUE,
       /*CurrentStatus=*/STATUS_SUCCESS);
   if (status == STATUS_PENDING) {
-    DokanFreeIrpEntry(FallbackCancelEntry);
-  } else {
+    if (FallbackCancelEntry != NULL) {
+      DokanFreeIrpEntry(FallbackCancelEntry);
+    }
+  } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE &&
+             FallbackCancelEntry != NULL) {
     // Never invoke DokanCancelCreateIrp inline here: our caller
     // DokanRetryCreateAfterOplockBreak runs under FsRtl oplock completion with
     // FCB locks held (or at elevated IRQL). Reuse FallbackCancelEntry so no
     // failure-time allocation is needed.
     DokanQueueAsyncCancelCreateIrp(RequestContext, FallbackCancelEntry, status);
+  } else {
+    if (FallbackCancelEntry != NULL) {
+      DokanFreeIrpEntry(FallbackCancelEntry);
+    }
+    RequestContext->Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(RequestContext->Irp, status);
   }
 }
 
