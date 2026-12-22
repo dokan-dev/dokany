@@ -40,10 +40,11 @@ BOOLEAN DokanTryPinFcb(__in PDokanFCB Fcb);
 // Vcb->Resource exclusively to schedule garbage collection or delete the FCB.
 VOID DokanUnpinFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb);
 
-// Return the FCB instance attached to the FileName if already present in the
-// VolumeControlBlock Fcb list.
+// Return the FCB instance attached to FileName if already present in the
+// VolumeControlBlock Fcb table, or allocate and insert a new FCB with an owned
+// copy of FileName. Caller retains ownership of FileName->Buffer.
 PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
-                      __in PWCHAR FileName, __in USHORT FileNameLength);
+                      __in const UNICODE_STRING *FileName);
 
 // Starts the FCB garbage collector thread for the given volume when
 // FcbGarbageCollectionIntervalMs is nonzero. Returns STATUS_SUCCESS when
@@ -52,20 +53,19 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
 NTSTATUS DokanStartFcbGarbageCollector(__in PDokanVCB Vcb);
 
 // Schedules the given FCB for garbage collection, and returns whether
-// scheduling it was successful. Currently it would only fail if garbage
-// collection is not enabled. It must be called with the VCB locked RW.
+// scheduling it was successful. Fails when garbage collection is disabled,
+// ReplacedByRename is set, or Unlinked is set. Must be called with the VCB
+// locked RW.
 BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
                                              __in PDokanFCB Fcb);
 
 // Cancels the scheduled garbage collection of the given FCB. This is a no-op if
 // collection was never scheduled. It must be called with the VCB locked RW. The
-// NewFileName must be the same as the current Fcb->FileName but may be in a
-// different case. This is to prevent the case from being sticky if the user
-// abandons the use of one case representation and starts using a different one
-// within the GC interval. This function always deletes or transfers ownership
-// of NewFileName->Buffer.
+// NewFileName must match the current Fcb->FileName (same length, possibly
+// different casing) so casing is refreshed in place without taking ownership of
+// NewFileName->Buffer.
 VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
-                                     _Inout_ PUNICODE_STRING NewFileName);
+                                     __in const UNICODE_STRING *NewFileName);
 
 // Forces FCB garbage collection (if enabled) and returns whether anything was
 // deleted as a consequence. This must be called with the VCB locked RW.
@@ -92,10 +92,21 @@ PVOID DokanAllocateFcbAvl(__in struct _RTL_AVL_TABLE* Table,
 // Deallocation callback routine for the AVL table.
 VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 
+// Detaches any live conflicting FCB currently occupying NewFileName in
+// Vcb->FcbTable under that conflicting FCB's exclusive MainResource before
+// DokanRenameFcb locks SourceFcb. Must be called with Vcb->Resource held
+// exclusively and NO FCB locks held so single-FCB lock ordering
+// (Vcb->Resource -> single Fcb->MainResource) is strictly preserved while
+// serializing rename displacement against DokanDispatchCreate.
+VOID DokanDetachConflictingRenameTargetLocked(
+    __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *NewFileName);
+
 // Update the filename of the given Fcb and re-index it in Vcb->FcbTable.
 // On AVL node allocation failure, updates Fcb->FileName and leaves Fcb
-// detached (ReplacedByRename = TRUE). The Vcb & Fcb must be acquired prior
-// to the call.
+// detached (ReplacedByRename = TRUE). Callers must hold Vcb->Resource RW,
+// call DokanDetachConflictingRenameTargetLocked before acquiring Fcb RW, and
+// hold both Vcb->Resource RW and Fcb->MainResource RW for this call.
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT Request, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength);
 

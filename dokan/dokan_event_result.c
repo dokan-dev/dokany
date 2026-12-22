@@ -137,9 +137,11 @@ static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
       major == IRP_MJ_CREATE || (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
 
   IoEvent->HasFallbackStatus = TRUE;
-  // Match DokanCancelPendingIrp and DispatchCleanup: never fail IRP_MJ_CLEANUP
-  // on fallback OOM after local teardown.
-  IoEvent->FallbackStatus = major == IRP_MJ_CLEANUP ? STATUS_SUCCESS : Status;
+  // Preserve the dispatch error status (including for IRP_MJ_CLEANUP) so
+  // kernel DokanCompleteCleanup knows user-mode Cleanup did not run and skips
+  // latching FinalDeleteCompleted/Unlinked before normalizing the outward
+  // IRP_MJ_CLEANUP status to STATUS_SUCCESS.
+  IoEvent->FallbackStatus = Status;
   IoEvent->FallbackContext = clearContext ? 0 : IoEvent->EventContext->Context;
 }
 

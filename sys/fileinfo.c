@@ -931,11 +931,45 @@ BOOLEAN IsInSameDirectory(PUNICODE_STRING fileName1,
   return TRUE;
 }
 
+static _Success_(NT_SUCCESS(return)) NTSTATUS
+    DokanPrepareRenameCompletionBuffer(__in PREQUEST_CONTEXT RequestContext,
+                                       __in PEVENT_INFORMATION EventInfo,
+                                       _Outptr_ PVOID *OutBuffer,
+                                       __out PUSHORT OutLength) {
+  *OutBuffer = NULL;
+  *OutLength = 0;
+
+  if (EventInfo->BufferLength == 0 ||
+      EventInfo->BufferLength > MAXUSHORT - sizeof(WCHAR) ||
+      (EventInfo->BufferLength % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // Copy new file name, canonicalizing trailing :$DATA / ::$DATA suffixes
+  // when alternate streams are enabled so Vcb->FcbTable keys stay aligned
+  // with DokanComputeCreateLookupKey.
+  size_t canonicalLength = EventInfo->BufferLength;
+  if (RequestContext->Dcb->UseAltStream) {
+    canonicalLength = DokanCoreTrimDefaultDataStream(
+        (const uint16_t *)EventInfo->Buffer, EventInfo->BufferLength);
+  }
+  PVOID buffer = DokanAllocZero(canonicalLength + sizeof(WCHAR));
+  if (buffer == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  RtlCopyMemory(buffer, EventInfo->Buffer, canonicalLength);
+  *OutBuffer = buffer;
+  *OutLength = (USHORT)canonicalLength;
+  return STATUS_SUCCESS;
+}
+
 VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
   UNICODE_STRING oldFileName;
+  PVOID renameBuffer = NULL;
+  USHORT renameLength = 0;
   BOOLEAN fcbLocked = FALSE;
   BOOLEAN vcbLocked = FALSE;
   FILE_INFORMATION_CLASS infoClass;
@@ -967,14 +1001,29 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       __leave;
     }
 
-    // If we are going to change the FileName on the FCB, then we want the VCB
-    // locked so that we don't race with the loop in create.c that searches
-    // currently open FCBs for a matching name. However, we need to lock that
-    // before the FCB so that the lock order is consistent everywhere.
+    // If we are going to change the FileName on the FCB, acquire Vcb->Resource
+    // exclusively before any FCB lock and detach any live conflicting target
+    // FCB under its own MainResource before locking the source FCB. This
+    // preserves single-FCB lock order (Vcb->Resource -> single
+    // Fcb->MainResource) while serializing rename displacement against
+    // DokanDispatchCreate.
     if (infoClass == FileRenameInformation ||
         infoClass == FileRenameInformationEx) {
+      NTSTATUS prepStatus = DokanPrepareRenameCompletionBuffer(
+          RequestContext, EventInfo, &renameBuffer, &renameLength);
+      if (!NT_SUCCESS(prepStatus)) {
+        if (prepStatus == STATUS_INVALID_PARAMETER) {
+          RequestContext->Irp->IoStatus.Information = 0;
+        }
+        RequestContext->Irp->IoStatus.Status = prepStatus;
+        __leave;
+      }
       DokanVCBLockRW(RequestContext->Vcb);
       vcbLocked = TRUE;
+      UNICODE_STRING newName =
+          DokanWrapUnicodeString((PWCH)renameBuffer, renameLength);
+      DokanDetachConflictingRenameTargetLocked(RequestContext->Vcb, fcb,
+                                               &newName);
     }
     DokanFCBLockRW(fcb);
     fcbLocked = TRUE;
@@ -1002,31 +1051,12 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     }
     case FileRenameInformation:
     case FileRenameInformationEx: {
-      if (EventInfo->BufferLength == 0 ||
-          EventInfo->BufferLength > MAXUSHORT - sizeof(WCHAR) ||
-          (EventInfo->BufferLength % sizeof(WCHAR)) != 0) {
-        RequestContext->Irp->IoStatus.Information = 0;
-        RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-        __leave;
-      }
+      NT_ASSERT(renameBuffer != NULL);
       // Process rename
       oldFileName =
           DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);
-      // Copy new file name, canonicalizing trailing :$DATA / ::$DATA suffixes
-      // when alternate streams are enabled so Vcb->FcbTable keys stay aligned
-      // with DokanAcquireCreateFcb.
-      size_t canonicalLength = EventInfo->BufferLength;
-      if (RequestContext->Dcb->UseAltStream) {
-        canonicalLength = DokanCoreTrimDefaultDataStream(
-            (const uint16_t *)EventInfo->Buffer, EventInfo->BufferLength);
-      }
-      PVOID buffer = DokanAllocZero(canonicalLength + sizeof(WCHAR));
-      if (buffer == NULL) {
-        RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-        __leave;
-      }
-      RtlCopyMemory(buffer, EventInfo->Buffer, canonicalLength);
-      DokanRenameFcb(RequestContext, fcb, buffer, (USHORT)canonicalLength);
+      DokanRenameFcb(RequestContext, fcb, (PWCH)renameBuffer, renameLength);
+      renameBuffer = NULL;
       DOKAN_LOG_FINE_IRP(RequestContext, "Fcb=%p renamed \"%wZ\"", fcb,
                          &fcb->FileName);
       break;
@@ -1084,6 +1114,9 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     }
 
   } __finally {
+    if (renameBuffer != NULL) {
+      DokanFree(renameBuffer);
+    }
     if (fcbLocked) {
       DokanFCBUnlock(fcb);
     }

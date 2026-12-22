@@ -716,7 +716,7 @@ typedef struct _DokanFileControlBlock {
   // has not run yet (still counted in `UncleanCount`).
   LONG PendingCleanupCount;
 
-  // Locking: Read-only after assignment in GetOrCreateUninitializedFcb.
+  // Locking: Read-only after assignment in DokanGetFCB.
   ULONG64 FcbId;
   // Locking: Use atomic flag operations - DokanFCBFlags*
   ULONG Flags;
@@ -754,13 +754,30 @@ typedef struct _DokanFileControlBlock {
   // Guarded by Vcb->Resource.
   LIST_ENTRY ReplacedFcbLinks;
 
-  // TRUE iff this FCB is detached from Vcb->FcbTable (either displaced by
-  // another FCB renamed onto its name while handles/sections remained open, or
-  // left outside the table because AVL node allocation failed during rename).
-  // Cleared back to FALSE if a subsequent DokanRenameFcb re-inserts the FCB;
-  // final close must not remove a detached FCB from Vcb->FcbTable. Guarded by
-  // the VCB lock.
+  // TRUE iff this FCB is detached from Vcb->FcbTable (displaced by another FCB
+  // renamed onto its name while handles/sections remained open, detached when
+  // replaced after Unlinked final delete, or left outside the table because
+  // AVL node allocation failed during rename). Cleared back to FALSE if a
+  // subsequent DokanRenameFcb re-inserts the FCB; final close must not remove
+  // a detached FCB from Vcb->FcbTable. Writes are guarded by Vcb->Resource
+  // exclusive (and, for live rename-displaced FCBs, also Fcb->MainResource
+  // exclusive via DokanDetachConflictingRenameTargetLocked so displacement
+  // serializes against DokanDispatchCreate); published via WriteRelease8 and
+  // read outside Vcb->Resource via ReadAcquire8.
   BOOLEAN ReplacedByRename;
+  // TRUE once DokanCompleteCleanup has executed the confirmed user-mode final
+  // delete cleanup for this FCB (even if concurrent cleanups complete out of
+  // order while UncleanCount is still > 0). Protected by DokanFCBLockRW(Fcb)
+  // during open lifetimes and reset by DokanResetFcbOpenLifetimeFlags under
+  // Vcb->Resource exclusive when OpenCount == 0.
+  BOOLEAN FinalDeleteCompleted;
+  // TRUE once DokanExecuteCleanup completes the confirmed user-mode final
+  // delete cleanup for this FCB and UncleanCount reaches 0. Written via
+  // WriteRelease8 under Fcb->MainResource exclusive; read via ReadAcquire8 in
+  // DokanGetFCB (under Vcb->Resource) and DokanDispatchCreate (under
+  // Fcb->MainResource) so retried or subsequent opens detach this FCB and
+  // allocate a fresh one.
+  BOOLEAN Unlinked;
   // Set once DokanPurgeVolumeCachedSections schedules this FCB for dismount
   // cache/image purge so stacked batches make guaranteed forward progress.
   BOOLEAN PurgedOnDismount;
@@ -932,6 +949,12 @@ typedef struct _DokanContextControlBlock {
   // added to Fcb->ShareAccess (via IoSetShareAccess or IoUpdateShareAccess) and
   // has not yet been removed via IoRemoveShareAccess.
   BOOLEAN ShareAccessAdded;
+
+  // Locking: DokanFCBLockRW(Fcb). TRUE when DokanDispatchCleanup determined
+  // this cleanup is the final delete cleanup (isLastHandle &&
+  // DokanFCBIsPendingDeletion); consumed by DokanExecuteCleanup to mark
+  // Fcb->Unlinked when UncleanCount reaches 0.
+  BOOLEAN FinalDeleteCleanup;
 
   // The process that created the CCB, for debugging purposes.
   HANDLE ProcessId;
@@ -1130,7 +1153,8 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanDispatchCleanup(__in PREQUEST_CONTEXT RequestContext);
-VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext);
+VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
+                         __in BOOLEAN UserModeCompleted);
 
 NTSTATUS
 DokanDispatchShutdown(__in PREQUEST_CONTEXT RequestContext);

@@ -118,44 +118,6 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
   return STATUS_SUCCESS;
 }
 
-// Creates a NUL-terminated buffer from DokanAllocZero() containing the parent
-// directory of the rooted counted path `fileName` (`fileNameLength` bytes).
-// Trailing `\` separators on the target component are ignored and the returned
-// parent omits any trailing `\` (except for the volume root `\`).
-//
-//  e.g. \foo\bar.txt -> \foo
-//       \foo\bar\    -> \foo
-//       \foo         -> \
-//
-// Returns STATUS_INVALID_PARAMETER if there is no parent (e.g. volume root `\`,
-// per [MS-FSA 2.1.5.1.2]) or the input is malformed,
-// STATUS_INSUFFICIENT_RESOURCES on allocation failure, or STATUS_SUCCESS.
-
-static NTSTATUS DokanGetParentDir(__in_bcount(fileNameLength)
-                                      const WCHAR *fileName,
-                                  __in ULONG fileNameLength,
-                                  __out WCHAR **parentDir,
-                                  __out ULONG *parentDirLength) {
-  size_t parentBytes = 0;
-
-  *parentDir = NULL;
-  *parentDirLength = 0;
-
-  if (!DokanCoreParentSpan((const uint16_t *)fileName, fileNameLength,
-                           &parentBytes)) {
-    return STATUS_INVALID_PARAMETER;
-  }
-
-  *parentDir = (WCHAR *)DokanAllocZero(parentBytes + sizeof(WCHAR));
-  if (*parentDir == NULL) {
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  RtlCopyMemory(*parentDir, fileName, parentBytes);
-  *parentDirLength = (ULONG)parentBytes;
-  return STATUS_SUCCESS;
-}
-
 static NTSTATUS DokanBuildCreateFileName(
     __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
     __in_opt const UNICODE_STRING *RelatedFileName, __out PWCHAR *OutFileName,
@@ -256,61 +218,176 @@ static NTSTATUS DokanBuildCreateFileName(
   return STATUS_SUCCESS;
 }
 
-static BOOLEAN DokanDoesFcbMatchAliasKey(__in PDokanDCB Dcb, __in PDokanFCB Fcb,
-                                         __in_bcount(FileNameLength)
-                                             PWCHAR FileName,
-                                         __in ULONG FileNameLength) {
-  size_t canonicalLength = DokanCoreTrimDefaultDataStream(
-      (const uint16_t *)FileName, FileNameLength);
-  UNICODE_STRING expectedKey =
-      DokanWrapUnicodeString(FileName, (USHORT)canonicalLength);
+// Computes the Vcb->FcbTable lookup key (slice of FileName, no allocation) and
+// whether the original FileName must be forwarded in EVENT_CONTEXT rather than
+// Fcb->FileName. Returns STATUS_INVALID_PARAMETER when SL_OPEN_TARGET_DIRECTORY
+// targets volume root `\` (no parent directory per [MS-FSA 2.1.5.1.2]).
+static NTSTATUS DokanComputeCreateLookupKey(
+    __in PDokanDCB Dcb, __in_bcount(FileNameLength) PWCHAR FileName,
+    __in ULONG FileNameLength, __in BOOLEAN OpenTargetDirectory,
+    __out PUNICODE_STRING OutLookupKey,
+    __out BOOLEAN *OutUseOriginalFileNameForEvent) {
+  OutLookupKey->Buffer = NULL;
+  OutLookupKey->Length = 0;
+  OutLookupKey->MaximumLength = 0;
+  *OutUseOriginalFileNameForEvent = FALSE;
+
+  size_t keyLength = FileNameLength;
+  if (OpenTargetDirectory) {
+    if (!DokanCoreParentSpan((const uint16_t *)FileName, FileNameLength,
+                             &keyLength)) {
+      return STATUS_INVALID_PARAMETER;
+    }
+    *OutUseOriginalFileNameForEvent = TRUE;
+  } else if (Dcb->UseAltStream) {
+    keyLength = DokanCoreTrimDefaultDataStream((const uint16_t *)FileName,
+                                               FileNameLength);
+    if (keyLength < FileNameLength) {
+      *OutUseOriginalFileNameForEvent = TRUE;
+    }
+  }
+
+  *OutLookupKey = DokanWrapUnicodeString(FileName, (USHORT)keyLength);
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN DokanDoesFcbMatchKey(__in PDokanDCB Dcb, __in PDokanFCB Fcb,
+                                    __in const UNICODE_STRING *ExpectedKey) {
   return RtlEqualUnicodeString(
-      &Fcb->FileName, &expectedKey,
+      &Fcb->FileName, ExpectedKey,
       !(Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE));
 }
 
-static NTSTATUS DokanAcquireCreateFcb(
-    __in PREQUEST_CONTEXT RequestContext, __inout PWCHAR *FileName,
-    __in ULONG FileNameLength, __out PDokanFCB *OutFcb,
+static BOOLEAN DokanIsFcbDetachedOrUnlinked(__in PDokanFCB Fcb) {
+  return (
+      BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
+               ReadAcquire8((CHAR const volatile *)&Fcb->ReplacedByRename) !=
+                   FALSE);
+}
+
+// Must be called with DokanFCBLockRW(Fcb) held exclusively. Releases the FCB
+// lock before calling DokanFreeFCB so Vcb->Resource -> Fcb->MainResource order
+// is strictly preserved.
+static VOID DokanUnwindRetryCreateState(__in PREQUEST_CONTEXT RequestContext,
+                                        __in PFILE_OBJECT FileObject,
+                                        __in PDokanCCB Ccb,
+                                        __in PDokanFCB Fcb) {
+  DokanMaybeBackOutAtomicOplockRequest(Ccb, RequestContext->Irp);
+  DokanRemoveShareAccessIfAdded(FileObject, Ccb);
+  DokanFreeCCB(RequestContext, Ccb);
+  FileObject->FsContext = NULL;
+  FileObject->FsContext2 = NULL;
+  FileObject->SectionObjectPointer = NULL;
+  DokanFCBUnlock(Fcb);
+  DokanFreeFCB(RequestContext->Vcb, Fcb);
+}
+
+// Bounded retry limit for re-resolving an FCB when a concurrent rename or final
+// delete cleanup invalidates the lookup between DokanGetFCB and DokanFCBLockRW.
+#define DOKAN_CREATE_FCB_LOOKUP_ATTEMPTS 8
+
+// Validates a parked retry CCB/FCB under Fcb->MainResource. Returns TRUE with
+// *OutFcb exclusively locked and *OutCcb set when the parked FCB is still live
+// and matches ExpectedKey; returns FALSE when not a retry or after unwinding a
+// stale retry CCB/FCB.
+static BOOLEAN DokanTryReuseRetryCreateFcb(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in const UNICODE_STRING *ExpectedKey, __out PDokanFCB *OutFcb,
+    __out PDokanCCB *OutCcb) {
+  *OutFcb = NULL;
+  *OutCcb = NULL;
+
+  if (FileObject->FsContext2 == NULL) {
+    return FALSE;
+  }
+  PDokanCCB retryCcb = FileObject->FsContext2;
+  if (GetIdentifierType(retryCcb) != CCB ||
+      !DokanCCBFlagsIsSet(retryCcb, DOKAN_RETRY_CREATE)) {
+    return FALSE;
+  }
+
+  DokanCCBFlagsClearBit(retryCcb, DOKAN_RETRY_CREATE);
+  PDokanFCB retryFcb = retryCcb->Fcb;
+  OplockDebugRecordFlag(retryFcb, DOKAN_OPLOCK_DEBUG_CREATE_RETRIED);
+
+  DokanFCBLockRW(retryFcb);
+  BOOLEAN stale =
+      DokanIsFcbDetachedOrUnlinked(retryFcb) ||
+      !DokanDoesFcbMatchKey(RequestContext->Dcb, retryFcb, ExpectedKey);
+  if (!stale) {
+    *OutFcb = retryFcb;
+    *OutCcb = retryCcb;
+    return TRUE;
+  }
+
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Retried create FCB=%p is stale (Unlinked=%u Detached=%u "
+      "FcbName=\"%wZ\"); unwinding to fresh lookup",
+      retryFcb,
+      (ULONG)(ReadAcquire8((CHAR const volatile *)&retryFcb->Unlinked) !=
+              FALSE),
+      (ULONG)(ReadAcquire8(
+                  (CHAR const volatile *)&retryFcb->ReplacedByRename) != FALSE),
+      &retryFcb->FileName);
+  DokanUnwindRetryCreateState(RequestContext, FileObject, retryCcb, retryFcb);
+  return FALSE;
+}
+
+// Resolves and exclusively locks a live, key-matching FCB for IRP_MJ_CREATE.
+// On STATUS_SUCCESS, *OutFcb is locked exclusively; *OutCcb is non-NULL if the
+// retry CCB was reused, or NULL if the caller must allocate a new CCB.
+static NTSTATUS DokanResolveAndLockCreateFcb(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in BOOLEAN OpenTargetDirectory,
+    __in_bcount(FileNameLength) PWCHAR FileName, __in ULONG FileNameLength,
+    __out PDokanFCB *OutFcb, __out PDokanCCB *OutCcb,
     __out BOOLEAN *OutUseOriginalFileNameForEvent) {
   *OutFcb = NULL;
+  *OutCcb = NULL;
   *OutUseOriginalFileNameForEvent = FALSE;
 
-  if (RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) {
-    PWCHAR parentDir = NULL;
-    ULONG parentDirLength = 0;
-    NTSTATUS status = DokanGetParentDir(*FileName, FileNameLength, &parentDir,
-                                        &parentDirLength);
-    if (status != STATUS_SUCCESS) {
-      return status;
-    }
-    *OutUseOriginalFileNameForEvent = TRUE;
-    *OutFcb = DokanGetFCB(RequestContext, parentDir, (USHORT)parentDirLength);
-    return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+  UNICODE_STRING lookupKey;
+  BOOLEAN useOrigName = FALSE;
+  NTSTATUS keyStatus = DokanComputeCreateLookupKey(
+      RequestContext->Dcb, FileName, FileNameLength, OpenTargetDirectory,
+      &lookupKey, &useOrigName);
+  if (!NT_SUCCESS(keyStatus)) {
+    return keyStatus;
   }
 
-  size_t canonicalLength = FileNameLength;
-  if (RequestContext->Dcb->UseAltStream) {
-    canonicalLength = DokanCoreTrimDefaultDataStream(
-        (const uint16_t *)*FileName, FileNameLength);
+  if (DokanTryReuseRetryCreateFcb(RequestContext, FileObject, &lookupKey,
+                                  OutFcb, OutCcb)) {
+    *OutUseOriginalFileNameForEvent = useOrigName;
+    return STATUS_SUCCESS;
   }
-  if (canonicalLength < FileNameLength) {
-    PWCHAR canonicalFcbName =
-        (PWCHAR)DokanAllocZero(canonicalLength + sizeof(WCHAR));
-    if (canonicalFcbName == NULL) {
+
+  for (ULONG attempt = 0; attempt < DOKAN_CREATE_FCB_LOOKUP_ATTEMPTS;
+       ++attempt) {
+    PDokanFCB fcb = DokanGetFCB(RequestContext, &lookupKey);
+    if (fcb == NULL) {
       return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlCopyMemory(canonicalFcbName, *FileName, canonicalLength);
-    *OutUseOriginalFileNameForEvent = TRUE;
-    *OutFcb =
-        DokanGetFCB(RequestContext, canonicalFcbName, (USHORT)canonicalLength);
-    return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
+
+    DokanFCBLockRW(fcb);
+    BOOLEAN stale = DokanIsFcbDetachedOrUnlinked(fcb) ||
+                    !DokanDoesFcbMatchKey(RequestContext->Dcb, fcb, &lookupKey);
+    if (!stale) {
+      *OutFcb = fcb;
+      *OutUseOriginalFileNameForEvent = useOrigName;
+      return STATUS_SUCCESS;
+    }
+
+    DokanFCBUnlock(fcb);
+    DokanFreeFCB(RequestContext->Vcb, fcb);
   }
 
-  PWCHAR fcbOwnedName = *FileName;
-  *FileName = NULL;
-  *OutFcb = DokanGetFCB(RequestContext, fcbOwnedName, (USHORT)FileNameLength);
-  return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+  // Strictly bounded failure under extreme rename/unlink churn: parent-dir
+  // target opens map missing parent to STATUS_OBJECT_PATH_NOT_FOUND to match
+  // dokan/create.c; regular opens fail with STATUS_OBJECT_NAME_NOT_FOUND.
+  return OpenTargetDirectory ? STATUS_OBJECT_PATH_NOT_FOUND
+                             : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 /*
@@ -412,7 +489,7 @@ Otherwise, STATUS_SHARING_VIOLATION is returned.
 
   UNREFERENCED_PARAMETER(RequestContext);
 
-  // Cannot open a file with delete pending without share delete
+  // Cannot open a file with delete pending
   if ((FcbOrDcb->Identifier.Type == FCB) && DokanFCBIsPendingDeletion(FcbOrDcb))
     return STATUS_DELETE_PENDING;
 
@@ -720,43 +797,6 @@ Return Value:
       __leave;
     }
 
-    BOOLEAN allocateCcb = TRUE;
-    if (fileObject->FsContext2 != NULL) {
-      // Check if we are retrying a create we started before.
-      ccb = fileObject->FsContext2;
-      if (GetIdentifierType(ccb) == CCB &&
-          (DokanCCBFlagsIsSet(ccb, DOKAN_RETRY_CREATE))) {
-        DokanCCBFlagsClearBit(ccb, DOKAN_RETRY_CREATE);
-        fcb = ccb->Fcb;
-        OplockDebugRecordFlag(fcb, DOKAN_OPLOCK_DEBUG_CREATE_RETRIED);
-        allocateCcb = FALSE;
-        if (RequestContext->Dcb->UseAltStream &&
-            !(RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) &&
-            DokanCoreTrimDefaultDataStream((const uint16_t *)fileName,
-                                           fileNameLength) < fileNameLength) {
-          useOriginalFileNameForEvent = TRUE;
-        } else {
-          DokanFree(fileName);
-          fileName = NULL;
-        }
-      }
-    }
-    if (allocateCcb) {
-      // Allocate an FCB or find one in the open list.
-      status = DokanAcquireCreateFcb(RequestContext, &fileName, fileNameLength,
-                                     &fcb, &useOriginalFileNameForEvent);
-      if (!NT_SUCCESS(status)) {
-        __leave;
-      }
-      DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
-
-      // Cannot create a file already open
-      if (fcb->UncleanCount != 0 && disposition == FILE_CREATE) {
-        status = STATUS_OBJECT_NAME_COLLISION;
-        __leave;
-      }
-    }
-
     // Cannot create a directory temporary
     if (FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
                FILE_DIRECTORY_FILE) &&
@@ -765,39 +805,6 @@ Return Value:
         (FILE_CREATE == disposition || FILE_OPEN_IF == disposition)) {
       status = STATUS_INVALID_PARAMETER;
       __leave;
-    }
-
-    fcbLocked = TRUE;
-    DokanFCBLockRW(fcb);
-
-    if (allocateCcb && useOriginalFileNameForEvent &&
-        !(RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) &&
-        !DokanDoesFcbMatchAliasKey(RequestContext->Dcb, fcb, fileName,
-                                   fileNameLength)) {
-      // Another handle renamed this FCB between DokanGetFCB and DokanFCBLockRW;
-      // re-resolve once so we never dispatch an explicit :$DATA path against a
-      // renamed FCB.
-      DokanFCBUnlock(fcb);
-      fcbLocked = FALSE;
-      DokanFreeFCB(RequestContext->Vcb, fcb);
-      fcb = NULL;
-      status = DokanAcquireCreateFcb(RequestContext, &fileName, fileNameLength,
-                                     &fcb, &useOriginalFileNameForEvent);
-      if (!NT_SUCCESS(status)) {
-        __leave;
-      }
-      if (fcb->UncleanCount != 0 && disposition == FILE_CREATE) {
-        status = STATUS_OBJECT_NAME_COLLISION;
-        __leave;
-      }
-      fcbLocked = TRUE;
-      DokanFCBLockRW(fcb);
-      if (useOriginalFileNameForEvent &&
-          !DokanDoesFcbMatchAliasKey(RequestContext->Dcb, fcb, fileName,
-                                     fileNameLength)) {
-        status = STATUS_OBJECT_NAME_NOT_FOUND;
-        __leave;
-      }
     }
 
     if (RequestContext->IrpSp->Flags & SL_OPEN_PAGING_FILE) {
@@ -809,7 +816,36 @@ Return Value:
       __leave;
     }
 
-    if (allocateCcb) {
+    BOOLEAN openTargetDirectory =
+        BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
+    status = DokanResolveAndLockCreateFcb(
+        RequestContext, fileObject, openTargetDirectory, fileName,
+        fileNameLength, &fcb, &ccb, &useOriginalFileNameForEvent);
+    if (!NT_SUCCESS(status)) {
+      __leave;
+    }
+    fcbLocked = TRUE;
+
+    // Enforce delete-pending before FILE_CREATE collision checks
+    // ([MS-FSA 2.1.5.1.2]) and regardless of OpenCount. Confirmed user-mode
+    // final delete publishes Unlinked (causing DokanGetFCB to detach the FCB);
+    // if a local/canceled teardown left DELETE_PENDING set while mapped
+    // sections still pin OpenCount > 0, conservatively reject reuse until
+    // OpenCount drops to 0.
+    if (DokanFCBIsPendingDeletion(fcb)) {
+      status = STATUS_DELETE_PENDING;
+      __leave;
+    }
+
+    // Cannot create a file already open (for SL_OPEN_TARGET_DIRECTORY, fcb is
+    // the parent directory, so its open handles must not reject target opens).
+    if (!openTargetDirectory && fcb->UncleanCount != 0 &&
+        disposition == FILE_CREATE) {
+      status = STATUS_OBJECT_NAME_COLLISION;
+      __leave;
+    }
+
+    if (ccb == NULL) {
       ccb = DokanAllocateCCB(RequestContext, fcb);
     }
 
@@ -1406,8 +1442,7 @@ Return Value:
       }
     }
 
-    // Free fileName when ownership was not transferred to DokanGetFCB (early
-    // exit, SL_OPEN_TARGET_DIRECTORY, or canonicalized :$DATA FCB key).
+    // Free fileName (owned by DokanDispatchCreate across lookup and retries).
     if (fileName != NULL) {
       DokanFree(fileName);
     }
@@ -1479,7 +1514,11 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
 
     // On Windows 8 and above, you can mark the file
     // for delete-on-close at create time, which is acted on during cleanup.
-    if (options & FILE_DELETE_ON_CLOSE) {
+    // For SL_OPEN_TARGET_DIRECTORY, the FCB/CCB refers to the parent directory
+    // opened for target inspection rather than the child path, so
+    // FILE_DELETE_ON_CLOSE must not mark the parent directory for deletion.
+    if ((options & FILE_DELETE_ON_CLOSE) &&
+        !FlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
       DokanCCBFlagsSetBit(ccb, DOKAN_DELETE_ON_CLOSE);
       DOKAN_LOG_FINE_IRP(
           RequestContext,

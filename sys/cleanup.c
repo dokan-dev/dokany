@@ -22,7 +22,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 
-VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
+VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
+                         __in BOOLEAN UserModeCompleted) {
   PFILE_OBJECT fileObject;
   PDokanCCB ccb = NULL;
   PDokanFCB fcb = NULL;
@@ -48,7 +49,7 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
 
   DokanFCBLockRW(fcb);
 
-  InterlockedDecrement(&fcb->UncleanCount);
+  LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
   ASSERT(fcb->PendingCleanupCount > 0);
   --fcb->PendingCleanupCount;
 
@@ -60,6 +61,25 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext) {
   // DokanOplockComplete when this handle closes does not observe stale locks.
   (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
                             IoGetRequestorProcess(RequestContext->Irp), NULL);
+
+  // Publish Unlinked before DokanCheckOplock wakes any parked creates so
+  // retried and subsequent opens detach this FCB instead of reusing stale
+  // DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_FILE_DIRECTORY flags. Only latch
+  // FinalDeleteCompleted when user mode actually completed the final delete
+  // cleanup (UserModeCompleted == TRUE); local OOM/canceled/unmount teardowns
+  // must preserve section identity while keeping DELETE_PENDING active until
+  // OpenCount reaches 0. Latching FinalDeleteCompleted on the FCB ensures
+  // out-of-order concurrent cleanup completions still publish Unlinked when
+  // UncleanCount reaches 0.
+  if (ccb->FinalDeleteCleanup) {
+    ccb->FinalDeleteCleanup = FALSE;
+    if (UserModeCompleted) {
+      fcb->FinalDeleteCompleted = TRUE;
+    }
+  }
+  if (remainingUnclean == 0 && fcb->FinalDeleteCompleted) {
+    WriteRelease8((CHAR volatile *)&fcb->Unlinked, (CHAR)TRUE);
+  }
 
   // From Fastfat: Cleanup operations can always cleanup immediately therefore
   // we execute it sync.
@@ -190,6 +210,7 @@ Return Value:
   BOOLEAN deletePending = isLastHandle && DokanFCBIsPendingDeletion(fcb);
   BOOLEAN isDirectory = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY);
   if (deletePending) {
+    ccb->FinalDeleteCleanup = TRUE;
     DokanNotifyReportChange(RequestContext, fcb,
                             isDirectory ? FILE_NOTIFY_CHANGE_DIR_NAME
                                         : FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -211,7 +232,7 @@ Return Value:
                           /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
                           /*FlushImageSection=*/TRUE);
     fileObject->Flags |= FO_CLEANUP_COMPLETE;
-    DokanExecuteCleanup(RequestContext);
+    DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
     return STATUS_SUCCESS;
   }
 
@@ -224,7 +245,7 @@ Return Value:
 
   if (eventContext == NULL) {
     fileObject->Flags |= FO_CLEANUP_COMPLETE;
-    DokanExecuteCleanup(RequestContext);
+    DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
     return STATUS_SUCCESS;
   }
 
@@ -241,7 +262,7 @@ Return Value:
   NTSTATUS registerStatus =
       DokanRegisterPendingIrp(RequestContext, eventContext);
   if (registerStatus != STATUS_PENDING) {
-    DokanExecuteCleanup(RequestContext);
+    DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
     return STATUS_SUCCESS;
   }
   return STATUS_PENDING;
@@ -252,7 +273,14 @@ VOID DokanCompleteCleanup(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
                      RequestContext->IrpSp->FileObject);
 
-  DokanExecuteCleanup(RequestContext);
+  // Only a STATUS_SUCCESS reply confirms user-mode Cleanup actually ran; DLL
+  // fallback OOM / missing-filename replies preserve their non-success status
+  // and malformed STATUS_PENDING replies are rewritten to
+  // STATUS_INVALID_PARAMETER in DokanDispatchCompletion.
+  DokanExecuteCleanup(
+      RequestContext,
+      /*UserModeCompleted=*/(BOOLEAN)(EventInfo->Status == STATUS_SUCCESS));
 
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+  // Windows FSDs must never fail IRP_MJ_CLEANUP after local teardown.
+  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
 }

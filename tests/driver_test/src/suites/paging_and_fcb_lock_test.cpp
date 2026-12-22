@@ -1672,9 +1672,9 @@ void CloseHandleExpectSuccess(fstest::core::UniqueHandle *handle,
 // Injects a failing NTSTATUS directly into DokanCompleteCleanup (in
 // sys/cleanup.c) via RawDriverSession, because DOKAN_OPERATIONS::Cleanup has a
 // void return type, and verifies share-access and byte-range-lock teardown
-// still execute. Note: DokanCompleteCleanup currently copies EventInfo->Status
-// to Irp->IoStatus.Status, which user-mode NtClose cannot observe because
-// IopCloseFile discards IRP_MJ_CLEANUP's status.
+// still execute (DokanCompleteCleanup normalizes Irp->IoStatus.Status to
+// STATUS_SUCCESS after accounting while treating non-success replies as
+// unconfirmed user-mode cleanup).
 void RunRawCleanupStatusSubcase(DWORD timeout_ms) {
   ASSERT_NE(fstest::core::Ntdll().NtClose, nullptr);
   MountSlot slot;

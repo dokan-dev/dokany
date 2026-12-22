@@ -5,10 +5,6 @@
     "memfs_drive": {
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
-        "CreateOpenTest.CreateNewOnDeletePendingFileReturnsDeletePending": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) short-circuits FILE_CREATE on any FCB with UncleanCount != 0 to STATUS_OBJECT_NAME_COLLISION before checking delete-pending state, instead of returning STATUS_DELETE_PENDING",
-          "gap": "GAP-38"
-        },
         "CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) short-circuits FILE_CREATE on any FCB with UncleanCount != 0 to STATUS_OBJECT_NAME_COLLISION before checking FILE_NON_DIRECTORY_FILE against directory FCBs, instead of returning STATUS_FILE_IS_A_DIRECTORY",
           "gap": "GAP-38"

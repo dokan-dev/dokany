@@ -232,8 +232,10 @@ typedef struct _DOKAN_IO_EVENT {
    */
   BOOL HasFallbackStatus;
   /**
-   * Status sent when HasFallbackStatus is TRUE and EventResult is NULL (see
-   * DokanCompleteDispatchError for IRP_MJ_CLEANUP mapping).
+   * Dispatch error status sent when HasFallbackStatus is TRUE and EventResult
+   * is NULL. Preserved as-is (including for IRP_MJ_CLEANUP, where kernel
+   * DokanCompleteCleanup normalizes the outward IRP status to STATUS_SUCCESS
+   * after checking whether user-mode Cleanup ran).
    */
   NTSTATUS FallbackStatus;
   /**
@@ -317,18 +319,18 @@ BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
                                        PULONG EventInfoLength);
 
 // Replies with Status using a default result buffer and calls EventCompletion.
-// When default-pool allocation fails, calls ReleaseDokanOpenInfo and records a
-// fallback error status on IoEvent (mapping IRP_MJ_CLEANUP to STATUS_SUCCESS)
-// so SendAndPullEventInformation sends a stack-allocated error reply.
+// When default-pool allocation fails, calls ReleaseDokanOpenInfo and records
+// Status as a fallback error on IoEvent so SendAndPullEventInformation sends a
+// stack-allocated error reply (kernel DokanCompleteCleanup normalizes the
+// outward IRP_MJ_CLEANUP status to STATUS_SUCCESS after accounting).
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status);
 
 // Allocates and initializes IoEvent->EventResult. On failure, releases FileName
 // (if non-NULL), replies with STATUS_INVALID_PARAMETER on uint32 overflow or
 // STATUS_INSUFFICIENT_RESOURCES on non-default allocation failure when a
 // default result buffer is available (otherwise calls ReleaseDokanOpenInfo and
-// records the fallback error status on IoEvent for a stack-allocated reply,
-// with the same IRP_MJ_CLEANUP rule as DokanCompleteDispatchError), and returns
-// FALSE.
+// records the fallback error status on IoEvent for a stack-allocated reply),
+// and returns FALSE.
 BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
                                 BOOL UseExtraMemoryPool,
                                 BOOL ClearNonPoolBuffer,

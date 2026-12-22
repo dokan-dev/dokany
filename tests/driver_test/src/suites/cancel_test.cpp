@@ -1552,6 +1552,820 @@ TEST(CancelSuite, RetriedCreateAfterOplockBreakPreservesShareAccess) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+class CreatePathRecorder {
+ public:
+  void Record(const std::wstring &path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    paths_.push_back(path);
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    paths_.clear();
+  }
+
+  std::vector<std::wstring> Snapshot() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return paths_;
+  }
+
+  static bool Contains(const std::vector<std::wstring> &paths,
+                       const std::wstring &target) {
+    return std::find(paths.begin(), paths.end(), target) != paths.end();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::vector<std::wstring> paths_;
+};
+
+void AssertRhBreakOutput(const void *buf, DWORD bytes_out) {
+  ASSERT_GE(bytes_out, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER out{};
+  std::memcpy(&out, buf, sizeof(out));
+  EXPECT_EQ(out.StructureVersion,
+            static_cast<WORD>(REQUEST_OPLOCK_CURRENT_VERSION));
+  EXPECT_GE(out.StructureLength,
+            static_cast<WORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
+  EXPECT_EQ(out.OriginalOplockLevel, kOplockRh);
+  EXPECT_EQ(out.NewOplockLevel & OPLOCK_LEVEL_CACHE_HANDLE, 0u);
+  EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+}
+
+void RunRenamedFcbRetryCase(const std::shared_ptr<ControllableFs> &fs,
+                            const ScopedMount &mount, const wchar_t *src_rel,
+                            const wchar_t *dst_rel, const wchar_t *src_norm,
+                            const wchar_t *dst_norm, ULONG disposition,
+                            DWORD timeout_ms) {
+  const std::wstring src_path = mount.Path(src_rel);
+  const std::wstring dst_path = mount.Path(dst_rel);
+  const std::wstring src_nt = fstest::core::VerbatimToNtPath(src_path);
+  const std::wstring dst_nt = fstest::core::VerbatimToNtPath(dst_path);
+
+  auto recorder = std::make_shared<CreatePathRecorder>();
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kCreate, [recorder, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+          recorder->Record(ctx.normalized_path);
+        }
+        return false;
+      });
+
+  // Declare opener before holder/break_guard so early-ASSERT unwind releases
+  // the oplock before ~ScopedWorker() issues CancelSynchronousIo.
+  ScopedWorker opener(timeout_ms);
+  fstest::core::UniqueHandle holder(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                    kShareAll, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+  struct NtCreateOutcome {
+    fstest::core::UniqueHandle done;
+    fstest::core::UniqueHandle handle;
+    std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+    std::atomic<ULONG_PTR> info{0u};
+  };
+  auto outcome = std::make_shared<NtCreateOutcome>();
+  outcome->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(outcome->done.valid());
+
+  ASSERT_TRUE(opener.Start([src_nt, disposition, outcome] {
+    auto res = fstest::core::NtCreateFilePath(
+        src_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, disposition,
+        fstest::nt::kFileNonDirectoryFile |
+            fstest::nt::kFileSynchronousIoNonalert);
+    outcome->status.store(res.status, std::memory_order_release);
+    outcome->info.store(res.information, std::memory_order_release);
+    if (res.value.has_value()) {
+      outcome->handle = std::move(*res.value);
+    }
+    ::SetEvent(outcome->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Rename the parked FCB from src -> dst before acknowledging the break.
+  auto rename_res = fstest::core::SetRenameInfo(holder.get(), dst_nt, nullptr,
+                                                /*replace_if_exists=*/false);
+  ASSERT_EQ(rename_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rename_res.status);
+
+  // Clear recordings from H1's open and rename so only H2's retried create is
+  // inspected.
+  recorder->Clear();
+
+  bool ack_out_untouched = false;
+  const FsctlOutcome ack =
+      AckOplockToNone(holder.get(), timeout_ms, &ack_out_untouched);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+  ASSERT_EQ(::WaitForSingleObject(outcome->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(opener.Join(timeout_ms));
+  fs->ClearHooks();
+
+  const std::vector<std::wstring> seen = recorder->Snapshot();
+  EXPECT_TRUE(CreatePathRecorder::Contains(seen, src_norm))
+      << "Retried create did not dispatch requested path";
+  EXPECT_FALSE(CreatePathRecorder::Contains(seen, dst_norm))
+      << "Retried create misdirected to renamed FCB path";
+
+  const NTSTATUS final_status = outcome->status.load(std::memory_order_acquire);
+  if (disposition == fstest::nt::kFileOpen) {
+    EXPECT_EQ(final_status, STATUS_OBJECT_NAME_NOT_FOUND)
+        << fstest::core::FormatNtStatus(final_status);
+    EXPECT_FALSE(outcome->handle.valid());
+  } else {
+    ASSERT_EQ(final_status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(final_status);
+    EXPECT_EQ(outcome->info.load(std::memory_order_acquire),
+              fstest::nt::kFileCreated);
+    ASSERT_TRUE(outcome->handle.valid());
+    const std::string fresh = "new-src-data";
+    auto wr = fstest::core::WriteAllBytes(outcome->handle.get(), fresh.data(),
+                                          fresh.size());
+    ASSERT_TRUE(wr.ok()) << fstest::core::FormatWin32Error(wr.error);
+    outcome->handle.reset();
+    auto read_src = fstest::core::ReadFileContents(src_path);
+    ASSERT_TRUE(read_src.ok())
+        << fstest::core::FormatWin32Error(read_src.error);
+    EXPECT_EQ(*read_src.value, fresh);
+  }
+
+  holder.reset();
+  auto read_dst = fstest::core::ReadFileContents(dst_path);
+  ASSERT_TRUE(read_dst.ok()) << fstest::core::FormatWin32Error(read_dst.error);
+  EXPECT_EQ(*read_dst.value, "orig-data");
+  if (disposition == fstest::nt::kFileOpen) {
+    auto attr_src = fstest::core::QueryWin32Attributes(src_path);
+    EXPECT_FALSE(attr_src.ok());
+    EXPECT_EQ(attr_src.error, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  }
+}
+
+void RunDisplacedByRenameRetryCase(const ScopedMount &mount, DWORD timeout_ms) {
+  const std::wstring target_path = mount.Path(L"disp_target.bin");
+  const std::wstring src_path = mount.Path(L"disp_src.bin");
+  const std::wstring target_nt = fstest::core::VerbatimToNtPath(target_path);
+  const std::wstring src_nt = fstest::core::VerbatimToNtPath(src_path);
+
+  ScopedWorker opener(timeout_ms);
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      target_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+  struct OpenerState {
+    fstest::core::UniqueHandle done;
+    fstest::core::UniqueHandle handle;
+    std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  };
+  auto opener_st = std::make_shared<OpenerState>();
+  opener_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(opener_st->done.valid());
+
+  ASSERT_TRUE(opener.Start([target_nt, opener_st] {
+    auto res = fstest::core::NtCreateFilePath(
+        target_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, fstest::nt::kFileOpen,
+        fstest::nt::kFileNonDirectoryFile |
+            fstest::nt::kFileSynchronousIoNonalert);
+    opener_st->status.store(res.status, std::memory_order_release);
+    if (res.value.has_value()) {
+      opener_st->handle = std::move(*res.value);
+    }
+    ::SetEvent(opener_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Displace holder's FCB from Vcb->FcbTable via POSIX rename while keeping
+  // its stored FileName equal to \disp_target.bin.
+  {
+    auto repl_h = fstest::core::NtCreateFilePath(
+        src_nt, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOpen,
+        fstest::nt::kFileNonDirectoryFile |
+            fstest::nt::kFileSynchronousIoNonalert);
+    ASSERT_EQ(repl_h.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(repl_h.status);
+    ASSERT_TRUE(repl_h.value.has_value());
+    const ULONG posix_replace = fstest::nt::kFileRenameReplaceIfExists |
+                                fstest::nt::kFileRenamePosixSemantics;
+    auto ren = fstest::core::SetRenameInfoEx(repl_h.value->get(), target_nt,
+                                             nullptr, posix_replace);
+    ASSERT_EQ(ren.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ren.status);
+  }
+
+  bool ack_out_untouched = false;
+  const FsctlOutcome ack =
+      AckOplockToNone(holder.get(), timeout_ms, &ack_out_untouched);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+  ASSERT_EQ(::WaitForSingleObject(opener_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(opener.Join(timeout_ms));
+
+  ASSERT_EQ(opener_st->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             opener_st->status.load(std::memory_order_acquire));
+  ASSERT_TRUE(opener_st->handle.valid());
+
+  auto body = fstest::core::ReadAllBytes(opener_st->handle.get());
+  ASSERT_TRUE(body.ok()) << fstest::core::FormatWin32Error(body.error);
+  EXPECT_EQ(*body.value, "replacement");
+
+  // Close the displaced holder so only opener_st->handle holds the replacement
+  // node, then verify an exclusive open conflicts on the shared live FCB.
+  holder.reset();
+  auto excl = fstest::core::NtCreateFilePath(
+      target_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, /*share_access=*/0, fstest::nt::kFileOpen,
+      fstest::nt::kFileNonDirectoryFile |
+          fstest::nt::kFileSynchronousIoNonalert);
+  EXPECT_EQ(excl.status, STATUS_SHARING_VIOLATION)
+      << "Retried open stayed on displaced FCB instead of live table FCB: "
+      << fstest::core::FormatNtStatus(excl.status);
+  if (excl.value.has_value()) {
+    excl.value->reset();
+  }
+  opener_st->handle.reset();
+}
+
+// Verifies that an oplock-retried create whose parked FCB was renamed or
+// displaced from Vcb->FcbTable unwinds to a fresh DokanGetFCB lookup for the
+// originally requested path instead of opening the renamed/stale FCB.
+TEST(CancelSuite, RetriedCreateAfterRenamedFcbUsesRequestedPath) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  const std::string orig = "orig-data";
+  const std::vector<uint8_t> orig_bytes(orig.begin(), orig.end());
+  const std::string repl = "replacement";
+  const std::vector<uint8_t> repl_bytes(repl.begin(), repl.end());
+  fs->SeedFile(L"\\rename_open_a.bin", orig_bytes);
+  fs->SeedFile(L"\\rename_openif_a.bin", orig_bytes);
+  fs->SeedFile(L"\\disp_target.bin", orig_bytes);
+  fs->SeedFile(L"\\disp_src.bin", repl_bytes);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    SCOPED_TRACE("file_open_after_rename");
+    ASSERT_NO_FATAL_FAILURE(RunRenamedFcbRetryCase(
+        fs, mount, L"rename_open_a.bin", L"rename_open_b.bin",
+        L"\\RENAME_OPEN_A.BIN", L"\\RENAME_OPEN_B.BIN", fstest::nt::kFileOpen,
+        timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("file_open_if_after_rename");
+    ASSERT_NO_FATAL_FAILURE(RunRenamedFcbRetryCase(
+        fs, mount, L"rename_openif_a.bin", L"rename_openif_b.bin",
+        L"\\RENAME_OPENIF_A.BIN", L"\\RENAME_OPENIF_B.BIN",
+        fstest::nt::kFileOpenIf, timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("displaced_by_posix_rename");
+    ASSERT_NO_FATAL_FAILURE(RunDisplacedByRenameRetryCase(mount, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_retry_rename.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void RunDeleteDuringOplockBreakCase(const ScopedMount &mount,
+                                    const wchar_t *rel_name, bool is_dir,
+                                    DWORD timeout_ms) {
+  const std::wstring path = mount.Path(rel_name);
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+
+  ScopedWorker opener(timeout_ms);
+  const DWORD holder_access =
+      is_dir ? (FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES)
+             : (GENERIC_READ | DELETE);
+  const DWORD holder_flags =
+      FILE_FLAG_OVERLAPPED |
+      (is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL);
+  fstest::core::UniqueHandle holder(
+      ::CreateFileW(path.c_str(), holder_access, kShareAll, nullptr,
+                    OPEN_EXISTING, holder_flags, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRh, &break_guard));
+
+  struct OpenerState {
+    fstest::core::UniqueHandle done;
+    fstest::core::UniqueHandle handle;
+    std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+    std::atomic<ULONG_PTR> info{0u};
+  };
+  auto opener_st = std::make_shared<OpenerState>();
+  opener_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(opener_st->done.valid());
+
+  // ShareAccess=0 conflicts with holder and parks on FsRtlOplockBreakH.
+  ASSERT_TRUE(opener.Start([nt_path, opener_st] {
+    auto res = fstest::core::NtCreateFilePath(
+        nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, /*share_access=*/0, fstest::nt::kFileOpenIf,
+        fstest::nt::kFileNonDirectoryFile |
+            fstest::nt::kFileSynchronousIoNonalert);
+    opener_st->status.store(res.status, std::memory_order_release);
+    opener_st->info.store(res.information, std::memory_order_release);
+    if (res.value.has_value()) {
+      opener_st->handle = std::move(*res.value);
+    }
+    ::SetEvent(opener_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertRhBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Mark for deletion and close holder so Cleanup(DeletePending=TRUE) deletes
+  // the original object and wakes the parked create.
+  auto disp = fstest::core::SetDisposition(holder.get(), /*delete_file=*/true);
+  ASSERT_EQ(disp.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disp.status);
+  holder.reset();
+
+  ASSERT_EQ(::WaitForSingleObject(opener_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(opener.Join(timeout_ms));
+
+  ASSERT_EQ(opener_st->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             opener_st->status.load(std::memory_order_acquire));
+  EXPECT_EQ(opener_st->info.load(std::memory_order_acquire),
+            fstest::nt::kFileCreated);
+  ASSERT_TRUE(opener_st->handle.valid());
+
+  const std::string fresh = is_dir ? "file-after-dir" : "recreated-after-del";
+  auto wr = fstest::core::WriteAllBytes(opener_st->handle.get(), fresh.data(),
+                                        fresh.size());
+  ASSERT_TRUE(wr.ok()) << fstest::core::FormatWin32Error(wr.error);
+  opener_st->handle.reset();
+
+  // The recreated file must survive close without stale
+  // DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_FILE_DIRECTORY flags.
+  auto attrs = fstest::core::QueryWin32Attributes(path);
+  ASSERT_TRUE(attrs.ok())
+      << "Recreated file missing after close (stale delete-pending FCB): "
+      << fstest::core::FormatWin32Error(attrs.error);
+  EXPECT_EQ(*attrs.value & FILE_ATTRIBUTE_DIRECTORY, 0u);
+  auto body = fstest::core::ReadFileContents(path);
+  ASSERT_TRUE(body.ok()) << fstest::core::FormatWin32Error(body.error);
+  EXPECT_EQ(*body.value, fresh);
+}
+
+// Verifies that deleting a file or directory while a create is parked on
+// FsRtlOplockBreakH marks the old FCB Unlinked so the retried create gets a
+// fresh FCB without stale DOKAN_FCB_STATE_DELETE_PENDING or
+// DOKAN_FILE_DIRECTORY flags.
+TEST(CancelSuite,
+     RetriedCreateAfterDeleteDuringOplockBreakPreservesRecreatedFile) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  const std::string old_data = "old-data";
+  fs->SeedFile(L"\\del_retry_file.bin",
+               std::vector<uint8_t>(old_data.begin(), old_data.end()));
+  fs->SeedDirectory(L"\\del_retry_dir_to_file");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    SCOPED_TRACE("file_deleted_then_recreated");
+    ASSERT_NO_FATAL_FAILURE(RunDeleteDuringOplockBreakCase(
+        mount, L"del_retry_file.bin", /*is_dir=*/false, timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("directory_deleted_then_file_recreated");
+    ASSERT_NO_FATAL_FAILURE(RunDeleteDuringOplockBreakCase(
+        mount, L"del_retry_dir_to_file", /*is_dir=*/true, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_retry_delete.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void RunTargetDirRetryMoveCase(const std::shared_ptr<ControllableFs> &fs,
+                               const ScopedMount &mount,
+                               const std::wstring &holder_dir_path,
+                               const wchar_t *src_rel, const wchar_t *dst_rel,
+                               const wchar_t *expected_probe_norm,
+                               const wchar_t *expected_parent_norm,
+                               const wchar_t *forbidden_norm,
+                               DWORD timeout_ms) {
+  const std::wstring src_path = mount.Path(src_rel);
+  const std::wstring dst_path = mount.Path(dst_rel);
+
+  auto recorder = std::make_shared<CreatePathRecorder>();
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kCreate, [recorder, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+          recorder->Record(ctx.normalized_path);
+        }
+        return false;
+      });
+
+  ScopedWorker mover(timeout_ms);
+  // Hold FILE_SHARE_READ (omitting FILE_SHARE_WRITE) with an RH directory
+  // oplock so IopOpenLinkOrRenameTarget's SL_OPEN_TARGET_DIRECTORY open
+  // (DesiredAccess=FILE_WRITE_DATA) hits STATUS_SHARING_VIOLATION and parks in
+  // FsRtlOplockBreakH.
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      holder_dir_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRh, &break_guard));
+
+  struct MoveState {
+    fstest::core::UniqueHandle done;
+    std::atomic<BOOL> ok{FALSE};
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto move_st = std::make_shared<MoveState>();
+  move_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(move_st->done.valid());
+
+  ASSERT_TRUE(mover.Start([src_path, dst_path, move_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::MoveFileExW(src_path.c_str(), dst_path.c_str(), 0);
+    move_st->ok.store(ok, std::memory_order_release);
+    move_st->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                       std::memory_order_release);
+    ::SetEvent(move_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertRhBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Clear recordings from source open so only the retried
+  // SL_OPEN_TARGET_DIRECTORY probe + parent open are captured.
+  recorder->Clear();
+  holder.reset();
+
+  ASSERT_EQ(::WaitForSingleObject(move_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(mover.Join(timeout_ms));
+  fs->ClearHooks();
+
+  EXPECT_NE(move_st->ok.load(std::memory_order_acquire), FALSE)
+      << "MoveFileExW failed after SL_OPEN_TARGET_DIRECTORY retry: "
+      << fstest::core::FormatWin32Error(
+             move_st->err.load(std::memory_order_acquire));
+
+  const std::vector<std::wstring> seen = recorder->Snapshot();
+  EXPECT_TRUE(CreatePathRecorder::Contains(seen, expected_probe_norm))
+      << "Retried SL_OPEN_TARGET_DIRECTORY did not forward full target path";
+  EXPECT_TRUE(CreatePathRecorder::Contains(seen, expected_parent_norm))
+      << "Retried SL_OPEN_TARGET_DIRECTORY did not open target parent dir";
+  if (forbidden_norm != nullptr) {
+    EXPECT_FALSE(CreatePathRecorder::Contains(seen, forbidden_norm))
+        << "Retried SL_OPEN_TARGET_DIRECTORY double-stripped parent directory";
+  }
+
+  auto body = fstest::core::ReadFileContents(dst_path);
+  ASSERT_TRUE(body.ok()) << fstest::core::FormatWin32Error(body.error);
+  EXPECT_EQ(*body.value, "target-dir-payload");
+  auto src_attr = fstest::core::QueryWin32Attributes(src_path);
+  EXPECT_FALSE(src_attr.ok());
+  EXPECT_EQ(src_attr.error, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+}
+
+void RunTargetDirRenamedParentRetryCase(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    DWORD timeout_ms) {
+  const std::wstring dir_path = mount.Path(L"tdir_rename_old");
+  const std::wstring new_dir_path = mount.Path(L"tdir_rename_new");
+  const std::wstring new_dir_nt = fstest::core::VerbatimToNtPath(new_dir_path);
+  const std::wstring src_path = mount.Path(L"tdir_rename_src.bin");
+  const std::wstring dst_path = mount.Path(L"tdir_rename_old\\moved.bin");
+
+  auto recorder = std::make_shared<CreatePathRecorder>();
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kCreate, [recorder, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+          recorder->Record(ctx.normalized_path);
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kMoveFile, [move_calls, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      move_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  ScopedWorker mover(timeout_ms);
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      dir_path.c_str(), FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRh, &break_guard));
+
+  struct MoveState {
+    fstest::core::UniqueHandle done;
+    std::atomic<BOOL> ok{FALSE};
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto move_st = std::make_shared<MoveState>();
+  move_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(move_st->done.valid());
+
+  ASSERT_TRUE(mover.Start([src_path, dst_path, move_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::MoveFileExW(src_path.c_str(), dst_path.c_str(), 0);
+    move_st->ok.store(ok, std::memory_order_release);
+    move_st->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                       std::memory_order_release);
+    ::SetEvent(move_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertRhBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Rename the parked parent directory before closing holder.
+  auto ren = fstest::core::SetRenameInfo(holder.get(), new_dir_nt, nullptr,
+                                         /*replace_if_exists=*/false);
+  ASSERT_EQ(ren.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ren.status);
+
+  // Clear setup callbacks so only the retried SL_OPEN_TARGET_DIRECTORY
+  // callbacks are observed.
+  recorder->Clear();
+  move_calls->store(0, std::memory_order_release);
+  holder.reset();
+
+  ASSERT_EQ(::WaitForSingleObject(move_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(mover.Join(timeout_ms));
+  fs->ClearHooks();
+
+  EXPECT_EQ(move_st->ok.load(std::memory_order_acquire), FALSE);
+  EXPECT_EQ(move_st->err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_PATH_NOT_FOUND))
+      << fstest::core::FormatWin32Error(
+             move_st->err.load(std::memory_order_acquire));
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0)
+      << "Retried SL_OPEN_TARGET_DIRECTORY must fail before MoveFile dispatch";
+
+  const std::vector<std::wstring> seen = recorder->Snapshot();
+  EXPECT_TRUE(
+      CreatePathRecorder::Contains(seen, L"\\TDIR_RENAME_OLD\\MOVED.BIN"))
+      << "Retried SL_OPEN_TARGET_DIRECTORY did not probe original full target";
+  EXPECT_TRUE(CreatePathRecorder::Contains(seen, L"\\TDIR_RENAME_OLD"))
+      << "Retried SL_OPEN_TARGET_DIRECTORY did not attempt original parent dir";
+  EXPECT_FALSE(CreatePathRecorder::Contains(seen, L"\\TDIR_RENAME_NEW"))
+      << "Retried SL_OPEN_TARGET_DIRECTORY leaked renamed FCB path";
+  EXPECT_FALSE(CreatePathRecorder::Contains(seen, L"\\"))
+      << "Retried SL_OPEN_TARGET_DIRECTORY double-stripped renamed parent to "
+         "root";
+
+  auto src_body = fstest::core::ReadFileContents(src_path);
+  ASSERT_TRUE(src_body.ok()) << fstest::core::FormatWin32Error(src_body.error);
+  EXPECT_EQ(*src_body.value, "target-dir-payload");
+  auto wrong_dst = fstest::core::QueryWin32Attributes(
+      mount.Path(L"tdir_rename_new\\moved.bin"));
+  EXPECT_FALSE(wrong_dst.ok());
+}
+
+// Independently verifies stale parent-FCB unwind on SL_OPEN_TARGET_DIRECTORY
+// retry: while parked on \tdir_recreate_old, the directory is renamed away,
+// recreated at the original name, and opened with ShareMode=0. Reusing the
+// stale renamed FCB would bypass the new FCB's share conflict and succeed.
+void RunTargetDirRecreatedParentShareConflictCase(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    DWORD timeout_ms) {
+  const std::wstring dir_path = mount.Path(L"tdir_recreate_old");
+  const std::wstring new_dir_path = mount.Path(L"tdir_recreate_new");
+  const std::wstring new_dir_nt = fstest::core::VerbatimToNtPath(new_dir_path);
+  const std::wstring src_path = mount.Path(L"tdir_recreate_src.bin");
+  const std::wstring dst_path = mount.Path(L"tdir_recreate_old\\moved.bin");
+
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kMoveFile, [move_calls, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      move_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  ScopedWorker mover(timeout_ms);
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      dir_path.c_str(), FILE_LIST_DIRECTORY | DELETE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRh, &break_guard));
+
+  struct MoveState {
+    fstest::core::UniqueHandle done;
+    std::atomic<BOOL> ok{FALSE};
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto move_st = std::make_shared<MoveState>();
+  move_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                     /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(move_st->done.valid());
+
+  ASSERT_TRUE(mover.Start([src_path, dst_path, move_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::MoveFileExW(src_path.c_str(), dst_path.c_str(), 0);
+    move_st->ok.store(ok, std::memory_order_release);
+    move_st->err.store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                       std::memory_order_release);
+    ::SetEvent(move_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertRhBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  // Rename parked parent away, recreate the original directory path, and hold
+  // an exclusive share-denying handle on the recreated directory before
+  // releasing the oplock break.
+  auto ren = fstest::core::SetRenameInfo(holder.get(), new_dir_nt, nullptr,
+                                         /*replace_if_exists=*/false);
+  ASSERT_EQ(ren.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ren.status);
+  ASSERT_NE(::CreateDirectoryW(dir_path.c_str(), nullptr), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle blocker(
+      ::CreateFileW(dir_path.c_str(), FILE_LIST_DIRECTORY | FILE_ADD_FILE,
+                    /*dwShareMode=*/0, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(blocker.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  move_calls->store(0, std::memory_order_release);
+  holder.reset();
+
+  ASSERT_EQ(::WaitForSingleObject(move_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(mover.Join(timeout_ms));
+  blocker.reset();
+  fs->ClearHooks();
+
+  EXPECT_EQ(move_st->ok.load(std::memory_order_acquire), FALSE);
+  EXPECT_EQ(move_st->err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SHARING_VIOLATION))
+      << fstest::core::FormatWin32Error(
+             move_st->err.load(std::memory_order_acquire));
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0)
+      << "Retried SL_OPEN_TARGET_DIRECTORY bypassed recreated parent FCB share "
+         "check";
+
+  auto src_body = fstest::core::ReadFileContents(src_path);
+  ASSERT_TRUE(src_body.ok()) << fstest::core::FormatWin32Error(src_body.error);
+  EXPECT_EQ(*src_body.value, "target-dir-payload");
+  EXPECT_FALSE(fstest::core::QueryWin32Attributes(dst_path).ok());
+  EXPECT_FALSE(fstest::core::QueryWin32Attributes(
+                   mount.Path(L"tdir_recreate_new\\moved.bin"))
+                   .ok());
+}
+
+// Verifies that SL_OPEN_TARGET_DIRECTORY opens retried after a parent-directory
+// oplock break preserve the full target path (preventing double-stripping of
+// \dir\target to \ and root-child \target failures), and unwind cleanly if the
+// parked parent directory FCB was renamed while parked.
+TEST(CancelSuite, RetriedOpenTargetDirectoryPreservesFullTargetPath) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  const std::string payload = "target-dir-payload";
+  const std::vector<uint8_t> payload_bytes(payload.begin(), payload.end());
+  fs->SeedDirectory(L"\\tdir");
+  fs->SeedFile(L"\\tdir_src.bin", payload_bytes);
+  fs->SeedFile(L"\\root_src.bin", payload_bytes);
+  fs->SeedDirectory(L"\\tdir_rename_old");
+  fs->SeedFile(L"\\tdir_rename_src.bin", payload_bytes);
+  fs->SeedDirectory(L"\\tdir_recreate_old");
+  fs->SeedFile(L"\\tdir_recreate_src.bin", payload_bytes);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    SCOPED_TRACE("subdir_target_retry");
+    ASSERT_NO_FATAL_FAILURE(RunTargetDirRetryMoveCase(
+        fs, mount, mount.Path(L"tdir"), L"tdir_src.bin", L"tdir\\target.bin",
+        L"\\TDIR\\TARGET.BIN", L"\\TDIR", L"\\", timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("root_child_target_retry");
+    ASSERT_NO_FATAL_FAILURE(RunTargetDirRetryMoveCase(
+        fs, mount, mount.mount_point(), L"root_src.bin", L"root_target.bin",
+        L"\\ROOT_TARGET.BIN", L"\\", /*forbidden_norm=*/nullptr, timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("renamed_parent_dir_target_retry");
+    ASSERT_NO_FATAL_FAILURE(
+        RunTargetDirRenamedParentRetryCase(fs, mount, timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("recreated_parent_dir_share_conflict_retry");
+    ASSERT_NO_FATAL_FAILURE(
+        RunTargetDirRecreatedParentShareConflictCase(fs, mount, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_retry_target_dir.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 // Known build-26100 (Windows Server 2025) guest hang tracked with
 // skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json.
 TEST(CancelSuite, CancelSynchronousCreateRacesOplockBreakAck) {

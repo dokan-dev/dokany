@@ -85,7 +85,7 @@ under `baselines/`.
 | [GAP-35](#gap-35-qualified-and-relative-same-file-stream-rename-targets-accepted) | Qualified and Relative Same-File Stream Rename Targets Accepted | `memfs`, `mirror` | Semantic Bug |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
-| [GAP-38](#gap-38-file_create-short-circuit-on-open-dirs-and-delete-pending-files) | `FILE_CREATE` Short-Circuit on Open Dirs and Delete-Pending Files | `memfs`, `mirror` | Semantic Bug |
+| [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
 | [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
 | [GAP-43](#gap-43-undefined-dispositionex-and-renameex-flag-bits-not-rejected) | Undefined DispositionEx and RenameEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
@@ -1466,7 +1466,7 @@ an open named `$DATA` stream continues to report `FALSE`.
 - `StreamsTest.BaseFileDeletePendingVisibleOnOpenNamedStream`
   (`memfs`, `mirror`)
 
-### GAP-38: `FILE_CREATE` Short-Circuit on Open Dirs and Delete-Pending Files
+### GAP-38: `FILE_CREATE` Short-Circuit on Open Directories
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
@@ -1475,23 +1475,19 @@ an open named `$DATA` stream continues to report `FALSE`.
 Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing]
 (verified against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
 `FILE_CREATE` with `FILE_NON_DIRECTORY_FILE` on an existing directory returns
-`STATUS_FILE_IS_A_DIRECTORY` (Win32 `ERROR_ACCESS_DENIED`), and `FILE_CREATE`
-on an open delete-pending regular file returns `STATUS_DELETE_PENDING`, even
-while another handle to the target remains open.
+`STATUS_FILE_IS_A_DIRECTORY` (Win32 `ERROR_ACCESS_DENIED`), even while another
+handle to the target directory remains open.
 
 **Observed Dokan Behavior:**
-When any handle holds the target FCB open (`UncleanCount != 0`, incremented in
-`sys/create.c:1382`), `DokanDispatchCreate` (`sys/create.c:702-705`)
-unconditionally returns `STATUS_OBJECT_NAME_COLLISION` for `FILE_CREATE` before
-checking `FILE_NON_DIRECTORY_FILE` against directory FCBs or delegating to
-`DokanCheckShareAccess` (`sys/create.c:273, 1026`) for delete-pending state.
-Both `memfs` and `mirror` therefore report `STATUS_OBJECT_NAME_COLLISION`
-instead of `STATUS_FILE_IS_A_DIRECTORY` or `STATUS_DELETE_PENDING`.
+When any handle holds the target directory FCB open (`UncleanCount != 0`,
+incremented in `sys/create.c`), `DokanDispatchCreate` returns
+`STATUS_OBJECT_NAME_COLLISION` for `FILE_CREATE` before checking
+`FILE_NON_DIRECTORY_FILE` against directory FCBs. Both `memfs` and `mirror`
+therefore report `STATUS_OBJECT_NAME_COLLISION` instead of
+`STATUS_FILE_IS_A_DIRECTORY`.
 
 **Covered Tests:**
 
-- `CreateOpenTest.CreateNewOnDeletePendingFileReturnsDeletePending`
-  (`memfs`, `mirror`)
 - `CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory`
   (`memfs`, `mirror`)
 
