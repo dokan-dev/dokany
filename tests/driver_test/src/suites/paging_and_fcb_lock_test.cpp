@@ -3798,8 +3798,8 @@ void AssertExclusiveOplockDowngradeBrokenByUserModeLockAbove4KiB(
 
   AsyncRequestGuard ack_guard;
   ack_guard.handle = h1.get();
-  ack_guard.req =
-      std::make_unique<AsyncRequest>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  ack_guard.req = std::make_unique<AsyncRequest>(
+      static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
   ASSERT_TRUE(ack_guard.req->valid());
   REQUEST_OPLOCK_INPUT_BUFFER ack_in{};
   ack_in.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
