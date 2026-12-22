@@ -1116,6 +1116,7 @@ void AssertPreMountPathsRejected(const wchar_t *const *paths, size_t count,
 
 struct PreMountVolumeQueryResult {
   NTSTATUS open_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR open_info = 0;
   NTSTATUS dev_status = STATUS_UNSUCCESSFUL;
   ULONG_PTR dev_info = 0;
   fstest::nt::FileFsDeviceInfo dev{};
@@ -1144,6 +1145,7 @@ void RunPreMountVolumeQueries(const std::wstring &root_nt,
   auto root = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                            kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
   out->open_status = root.status;
+  out->open_info = root.information;
   if (!root.ok()) {
     return;
   }
@@ -1247,6 +1249,7 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
       << "Pre-mount FileFs* queries deadlocked";
   ASSERT_EQ(qres->open_status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(qres->open_status);
+  EXPECT_EQ(qres->open_info, fstest::nt::kFileOpened);
 
   constexpr ULONG kFileDeviceIsMounted = 0x00000020u;
   EXPECT_EQ(qres->dev_status, STATUS_SUCCESS)

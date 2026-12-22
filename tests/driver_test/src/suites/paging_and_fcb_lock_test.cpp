@@ -2043,10 +2043,10 @@ TEST(PagingAndFcbLockSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known dokan3.sys root-FCB poisoning bug tracked as GAP-10 (#1459) in
-// baselines/dokan_driver.json: DokanDispatchCleanup transfers
-// DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root
-// FCB, poisoning subsequent opens with STATUS_DELETE_PENDING.
+// Regression guards (#1459): FILE_DELETE_ON_CLOSE on the volume root (`\` or
+// its `$INDEX_ALLOCATION` aliases, absolute or root-relative) succeeds without
+// setting DOKAN_DELETE_ON_CLOSE on the CCB or poisoning the root FCB with
+// DOKAN_FCB_STATE_DELETE_PENDING.
 TEST(PagingAndFcbLockSuite, VolumeRootDeleteOnCloseDoesNotPoisonRootFcb) {
   RunRootDeleteOnCloseCases({{"root", L"root", L"", false}});
 }
@@ -2067,6 +2067,62 @@ TEST(PagingAndFcbLockSuite,
       {"rel_i30_index_allocation", L"rel_i30", L":$I30:$INDEX_ALLOCATION",
        true},
   });
+}
+
+// Companion guard (#1459): suppressing FILE_DELETE_ON_CLOSE on the volume root
+// and its `$INDEX_ALLOCATION` aliases must not suppress deletion of named
+// alternate data streams attached to the root (`\:ads`).
+TEST(PagingAndFcbLockSuite,
+     VolumeRootNamedStreamDeleteOnCloseStillSetsDeletePending) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RootAdsDocVol");
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring root_nt =
+      fstest::core::VerbatimToNtPath(mount.mount_point());
+  ASSERT_TRUE(root_nt.ends_with(L'\\')) << fstest::core::WideToUtf8(root_nt);
+
+  fs->ClearCleanupRecords();
+  auto ads_open = fstest::core::NtCreateFilePath(
+      root_nt + L":rootads",
+      DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, fstest::nt::kFileOpenIf,
+      fstest::nt::kFileNonDirectoryFile | fstest::nt::kFileDeleteOnClose |
+          fstest::nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(ads_open.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ads_open.status);
+  ads_open.value->reset();
+
+  bool saw_ads_delete_pending = false;
+  for (const auto &rec : fs->SnapshotCleanupRecords()) {
+    if (ControllableFs::NormalizeKey(rec.path) == L"\\:ROOTADS") {
+      EXPECT_TRUE(rec.delete_pending);
+      saw_ads_delete_pending = rec.delete_pending;
+    } else if (rec.node_id == ControllableFs::kRootNodeId ||
+               ControllableFs::IsVolumeRootPath(rec.path)) {
+      EXPECT_FALSE(rec.delete_pending);
+    }
+  }
+  EXPECT_TRUE(saw_ads_delete_pending);
+
+  auto root_check =
+      OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_EQ(root_check.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(root_check.status);
+  const auto root_std =
+      fstest::core::QueryStandardInfo(root_check.value->get());
+  ASSERT_EQ(root_std.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(root_std.status);
+  EXPECT_EQ(root_std.value->delete_pending, FALSE);
+  root_check.value->reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 constexpr DWORD kXfailOplockWaitMs = 5000u;

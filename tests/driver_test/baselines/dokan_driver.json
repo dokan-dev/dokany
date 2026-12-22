@@ -142,22 +142,6 @@
           "reason": "IsCachedDescendantFcb matches FCB paths with case-sensitive StartsWith, skipping cached descendant flush when parent and descendant paths differ in letter casing on a case-insensitive mount.",
           "gap": "GAP-32"
         },
-        "PagingAndFcbLockSuite.VolumeRootDeleteOnCloseDoesNotPoisonRootFcb": {
-          "reason": "DokanDispatchCleanup transfers DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING on the volume root FCB instead of leaving DeletePending clear after STATUS_SUCCESS (#1459).",
-          "gap": "GAP-10"
-        },
-        "PagingAndFcbLockSuite.VolumeRootIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb": {
-          "reason": "DokanDispatchCleanup sets DOKAN_FCB_STATE_DELETE_PENDING on absolute root $INDEX_ALLOCATION alias FCBs opened with FILE_DELETE_ON_CLOSE (#1459).",
-          "gap": "GAP-10"
-        },
-        "PagingAndFcbLockSuite.VolumeRootRelativeIndexAllocationDeleteOnCloseDoesNotPoisonRootFcb": {
-          "reason": "DokanDispatchCleanup sets DOKAN_FCB_STATE_DELETE_PENDING on root-handle-relative $INDEX_ALLOCATION alias FCBs (and root-relative opens omit the leading backslash in Fcb->FileName) (#1459).",
-          "gap": "GAP-10"
-        },
-        "TeardownAndMountSuite.PreMountWindowRejectsSystemVolumeInformationCaseInsensitively": {
-          "reason": "Pre-mount System Volume Information rejection in DokanDispatchCreate uses case-sensitive StartsWith, returning STATUS_SUCCESS dummy handles for case variants (#1488).",
-          "gap": "GAP-29"
-        },
         "TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles": {
           "reason": "FSCTL_DISMOUNT_VOLUME is unhandled in DokanVolumeUserFsRequest and does not invalidate open handles with STATUS_VOLUME_DISMOUNTED (#1412).",
           "gap": "GAP-09"

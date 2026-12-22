@@ -129,6 +129,13 @@ size_t DokanCoreTrimDefaultDataStream(const uint16_t *path, size_t path_bytes);
 bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
                          size_t *parent_bytes);
 
+// Returns true iff a counted UTF-16 path (`path`, `path_bytes` bytes) refers to
+// the volume root directory (`\`) or one of its NTFS default directory index
+// stream aliases (`\::$INDEX_ALLOCATION` or `\:$I30:$INDEX_ALLOCATION`, ASCII
+// case-insensitive). Named alternate data streams on the root (such as `\:ads`
+// or `\:ads:$DATA`) return false.
+bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1718,8 +1718,6 @@ DokanFreeAllocatedMdl(__inout PREQUEST_CONTEXT RequestContext) {
   }
 }
 
-ULONG PointerAlignSize(ULONG sizeInBytes);
-
 // Returns TRUE if Dcb->MountPoint is a drive-letter path, reading it under
 // Dcb->Resource shared.
 BOOLEAN DokanIsDcbMountPointDriveLetter(__in PDokanDCB Dcb);

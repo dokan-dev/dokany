@@ -407,3 +407,36 @@ bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
   *parent_bytes = parent_chars * sizeof(uint16_t);
   return true;
 }
+
+static bool EqualsAsciiCaseInsensitive(const uint16_t *units, size_t count,
+                                       const char *ascii, size_t ascii_len) {
+  if (count != ascii_len) {
+    return false;
+  }
+  for (size_t i = 0u; i < count; ++i) {
+    if (ToUpperAscii(units[i]) != ToUpperAscii((uint16_t)(uint8_t)ascii[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes) {
+  if (path == NULL || path_bytes == 0u ||
+      (path_bytes % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+  const size_t chars = path_bytes / sizeof(uint16_t);
+  if (path[0] != (uint16_t)'\\') {
+    return false;
+  }
+  if (chars == 1u) {
+    return true;
+  }
+  static const char kUnnamedIndex[] = "::$INDEX_ALLOCATION";
+  static const char kI30Index[] = ":$I30:$INDEX_ALLOCATION";
+  return EqualsAsciiCaseInsensitive(path + 1u, chars - 1u, kUnnamedIndex,
+                                    sizeof(kUnnamedIndex) - 1u) ||
+         EqualsAsciiCaseInsensitive(path + 1u, chars - 1u, kI30Index,
+                                    sizeof(kI30Index) - 1u);
+}

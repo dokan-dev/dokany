@@ -841,18 +841,6 @@ VOID DokanFreeMdl(__in PIRP Irp) {
   }
 }
 
-ULONG
-PointerAlignSize(ULONG sizeInBytes) {
-  // power of 2 cheat to avoid using %
-  ULONG remainder = sizeInBytes & (sizeof(void *) - 1);
-
-  if (remainder > 0) {
-    return sizeInBytes + (sizeof(void *) - remainder);
-  }
-
-  return sizeInBytes;
-}
-
 #define DOKAN_RESOURCE_LOCK_DEBUG_INTERVAL_MSEC 10
 #define DOKAN_RESOURCE_LOCK_WARNING_USEC 1000000  // 1 sec
 
