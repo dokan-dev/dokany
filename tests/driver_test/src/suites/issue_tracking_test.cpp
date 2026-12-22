@@ -1008,22 +1008,12 @@ TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
   ASSERT_EQ(h1.status, STATUS_SUCCESS) << FormatNtStatus(h1.status);
   h1.value.reset();
 
-  // Build a minimal self-relative SECURITY_DESCRIPTOR with a NULL DACL so
-  // SeAssignSecurity produces a non-empty security descriptor slot in the
-  // CREATE_CONTEXT frame.
-  SECURITY_DESCRIPTOR abs_sd{};
-  ASSERT_NE(
-      ::InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION),
-      FALSE);
-  ASSERT_NE(::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE,
-                                        /*pDacl=*/nullptr,
-                                        /*bDaclDefaulted=*/FALSE),
-            FALSE);
-  DWORD sd_size = 0;
-  ::MakeSelfRelativeSD(&abs_sd, nullptr, &sd_size);
-  ASSERT_GT(sd_size, 0u);
-  std::vector<uint8_t> sd_buf(sd_size, 0u);
-  ASSERT_NE(::MakeSelfRelativeSD(&abs_sd, sd_buf.data(), &sd_size), FALSE);
+  // Build a minimal self-relative SECURITY_DESCRIPTOR with an explicit
+  // protected DACL so SeAssignSecurity produces a non-empty security
+  // descriptor slot in the CREATE_CONTEXT frame.
+  auto file_sd =
+      fstest::core::SddlToSecurityDescriptor(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+  ASSERT_TRUE(file_sd.ok()) << FormatWin32Error(file_sd.error);
 
   auto h2 = fstest::core::NtCreateFilePath(
       nt_root + L"\\bounds_with_sd.txt",
@@ -1031,7 +1021,8 @@ TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
       kShareAll, nt::kFileCreate,
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
       /*root_directory=*/nullptr, /*ea_buffer=*/nullptr, /*ea_length=*/0u,
-      /*allocation_size=*/nullptr, nt::kObjCaseInsensitive, sd_buf.data());
+      /*allocation_size=*/nullptr, nt::kObjCaseInsensitive,
+      file_sd.value->get());
   ASSERT_EQ(h2.status, STATUS_SUCCESS) << FormatNtStatus(h2.status);
   h2.value.reset();
 
