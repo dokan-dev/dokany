@@ -913,7 +913,7 @@ if (`$n -eq 1) {
     $memfsAuto = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target '' -OsBuild 20348 -Arch 'x64'
     if ($memfsAuto.Target -ne 'memfs_drive' -or
         @($memfsAuto.ExpectedGroups).Count -ne 14 -or
-        @($memfsAuto.ActiveEntries.Keys).Count -ne 31 -or
+        @($memfsAuto.ActiveEntries.Keys).Count -ne 30 -or
         -not $memfsAuto.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         -not $memfsAuto.ActiveEntries.Contains('FileInformation.EndOfFileInformationTest') -or
         -not $memfsAuto.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseTest') -or
@@ -925,8 +925,8 @@ if (`$n -eq 1) {
     $memfs2025 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 26100 -Arch 'x64'
     if ($memfs2016.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         $memfs2025.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
-        @($memfs2016.ActiveEntries.Keys).Count -ne 30 -or
-        @($memfs2025.ActiveEntries.Keys).Count -ne 30) {
+        @($memfs2016.ActiveEntries.Keys).Count -ne 29 -or
+        @($memfs2025.ActiveEntries.Keys).Count -ne 29) {
         throw 'StatInformationTest os_min_build/os_max_build predicate failed'
     }
     $mirror2019 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 17763 -Arch 'x64'
