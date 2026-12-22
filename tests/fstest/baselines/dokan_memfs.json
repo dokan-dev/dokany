@@ -616,10 +616,6 @@
           "reason": "dokan3.sys evaluates share access before FsRtlCheckOplock and calls only FsRtlOplockBreakH on STATUS_SHARING_VIOLATION, leaving legacy Filter oplocks unbroken on conflicting ShareMode=0 opens (#1456)",
           "gap": "GAP-11"
         },
-        "LocksOplocksTest.OplockCompleteIfOplockedFlag": {
-          "reason": "dokan3.sys DokanDispatchCreate overwrites FsRtlCheckOplock's STATUS_OPLOCK_BREAK_IN_PROGRESS via FsRtlCheckOplockEx(OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY) and DokanCompleteCreate returns user-mode STATUS_SUCCESS (#1456)",
-          "gap": "GAP-11"
-        },
         "LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener": {
           "reason": "dokan3.sys evaluates share access before breaking Batch oplock on conflicting ShareMode=0 open, never signaling oplock break (#1456)",
           "gap": "GAP-11"

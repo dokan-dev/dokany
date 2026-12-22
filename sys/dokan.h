@@ -712,6 +712,10 @@ typedef struct _DokanFileControlBlock {
   // deleted or scheduled for GC only when RefCount reaches 0.
   LONG RefCount;
   LONG UncleanCount; /* Reference between Create Success - Cleanup */
+  // Locking: DokanFCBLockRW. Creates admitted past share/oplock checks and
+  // currently pending in user mode (not yet counted in UncleanCount and not
+  // including parked pre-admission oplock retries).
+  LONG PendingCreateCount;
   // Locking: DokanFCBLockRW. Cleanups dispatched whose `DokanExecuteCleanup`
   // has not run yet (still counted in `UncleanCount`).
   LONG PendingCleanupCount;
@@ -950,6 +954,17 @@ typedef struct _DokanContextControlBlock {
   // has not yet been removed via IoRemoveShareAccess.
   BOOLEAN ShareAccessAdded;
 
+  // Locking: DokanFCBLockRW(Fcb). TRUE iff this create incremented
+  // Fcb->PendingCreateCount before user-mode dispatch and has not yet
+  // decremented it on completion or synchronous unwind.
+  BOOLEAN PendingCreateCounted;
+
+  // Locking: DokanFCBLockRW(Fcb). TRUE when FsRtlCheckOplock returned
+  // STATUS_OPLOCK_BREAK_IN_PROGRESS for a FILE_COMPLETE_IF_OPLOCKED create;
+  // preserved through DokanCompleteCreate when user mode returns
+  // STATUS_SUCCESS.
+  BOOLEAN OplockBreakInProgress;
+
   // Locking: DokanFCBLockRW(Fcb). TRUE when DokanDispatchCleanup determined
   // this cleanup is the final delete cleanup (isLastHandle &&
   // DokanFCBIsPendingDeletion); consumed by DokanExecuteCleanup to mark
@@ -966,6 +981,15 @@ static __inline VOID DokanRemoveShareAccessIfAdded(__in PFILE_OBJECT FileObject,
   if (Ccb->ShareAccessAdded) {
     Ccb->ShareAccessAdded = FALSE;
     IoRemoveShareAccess(FileObject, &Ccb->Fcb->ShareAccess);
+  }
+}
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held.
+static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
+  if (Ccb->PendingCreateCounted) {
+    Ccb->PendingCreateCounted = FALSE;
+    ASSERT(Ccb->Fcb->PendingCreateCount > 0);
+    --Ccb->Fcb->PendingCreateCount;
   }
 }
 

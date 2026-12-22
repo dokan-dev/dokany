@@ -5236,5 +5236,574 @@ TEST(CancelSuite, ResetTimeoutDoesNotMaskCanceledCreate) {
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }
 
+void AssertExclusiveOplockDenied(HANDLE handle, DWORD wait_ms) {
+  const FsctlOutcome batch =
+      SendFsctlBounded(handle, fstest::nt::kFsctlRequestBatchOplock, nullptr, 0,
+                       nullptr, 0, wait_ms);
+  EXPECT_FALSE(batch.timed_out) << "FSCTL_REQUEST_BATCH_OPLOCK was granted";
+  EXPECT_EQ(batch.status, fstest::nt::kStatusOplockNotGranted)
+      << fstest::core::FormatNtStatus(batch.status);
+
+  const FsctlOutcome level1 =
+      SendFsctlBounded(handle, fstest::nt::kFsctlRequestOplockLevel1, nullptr,
+                       0, nullptr, 0, wait_ms);
+  EXPECT_FALSE(level1.timed_out) << "FSCTL_REQUEST_OPLOCK_LEVEL_1 was granted";
+  EXPECT_EQ(level1.status, fstest::nt::kStatusOplockNotGranted)
+      << fstest::core::FormatNtStatus(level1.status);
+
+  const DWORD kExclusiveLevels[] = {kOplockRw, kOplockRwh};
+  for (DWORD level : kExclusiveLevels) {
+    REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+    in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+    in_buf.StructureLength = sizeof(in_buf);
+    in_buf.RequestedOplockLevel = level;
+    in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+    REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+    const FsctlOutcome res =
+        SendFsctlBounded(handle, fstest::nt::kFsctlRequestOplock, &in_buf,
+                         static_cast<ULONG>(sizeof(in_buf)), &out_buf,
+                         static_cast<ULONG>(sizeof(out_buf)), wait_ms);
+    EXPECT_FALSE(res.timed_out) << "FSCTL_REQUEST_OPLOCK level=0x" << std::hex
+                                << level << " was unexpectedly granted";
+    EXPECT_EQ(res.status, fstest::nt::kStatusOplockNotGranted)
+        << "level=0x" << std::hex << level << ": "
+        << fstest::core::FormatNtStatus(res.status);
+  }
+}
+
+void AssertExclusiveRwhOplockGranted(HANDLE handle) {
+  AsyncRequestGuard guard;
+  ASSERT_TRUE(StartPendingOplockRequest(handle, kOplockRwh, &guard));
+  guard.CancelAndDrain();
+}
+
+struct SyncOpenerResult {
+  fstest::core::UniqueHandle handle;
+  std::atomic<DWORD> err{ERROR_SUCCESS};
+};
+
+void StartReadOpenWorker(const std::wstring &path, ScopedWorker *opener,
+                         const std::shared_ptr<SyncOpenerResult> &result) {
+  ASSERT_TRUE(opener->Start([path, result] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (h.valid()) {
+      result->handle = std::move(h);
+      result->err.store(ERROR_SUCCESS, std::memory_order_release);
+    } else {
+      result->err.store(::GetLastError(), std::memory_order_release);
+    }
+  })) << fstest::core::FormatWin32Error(opener->last_error());
+}
+
+void RunInFlightCreateCompletionVsExclusiveOplock(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    const wchar_t *rel_name, const wchar_t *normalized_key, bool fail_create,
+    DWORD wait_ms) {
+  SCOPED_TRACE(normalized_key);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring path = mount.Path(rel_name);
+
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  auto gated_once = std::make_shared<std::atomic<int>>(0);
+  const std::wstring target_key(normalized_key);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kCreate, [gate, gated_once, self_pid, target_key, fail_create](
+                         const OpContext &ctx, NTSTATUS *status_out) {
+        if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+            ctx.normalized_path != target_key ||
+            (ctx.desired_access & FILE_READ_DATA) == 0 ||
+            gated_once->fetch_add(1, std::memory_order_acq_rel) != 0) {
+          return false;
+        }
+        gate->Enter();
+        if (fail_create) {
+          *status_out = STATUS_ACCESS_DENIED;
+          return true;
+        }
+        return false;
+      });
+
+  auto opener_res = std::make_shared<SyncOpenerResult>();
+  ScopedWorker opener(wait_ms);
+  GateReleaseGuard gate_guard{gate};
+  ASSERT_NO_FATAL_FAILURE(StartReadOpenWorker(path, &opener, opener_res));
+
+  ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+  ASSERT_NO_FATAL_FAILURE(AssertExclusiveOplockDenied(holder.get(), wait_ms));
+
+  gate->ReleaseAll();
+  ASSERT_TRUE(opener.Join(wait_ms))
+      << fstest::core::FormatWin32Error(opener.last_error());
+  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  fs->ClearHooks();
+
+  if (fail_create) {
+    EXPECT_FALSE(opener_res->handle.valid());
+    EXPECT_EQ(opener_res->err.load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    ASSERT_NO_FATAL_FAILURE(AssertExclusiveRwhOplockGranted(holder.get()));
+    return;
+  }
+
+  ASSERT_TRUE(opener_res->handle.valid()) << fstest::core::FormatWin32Error(
+      opener_res->err.load(std::memory_order_acquire));
+  ASSERT_NO_FATAL_FAILURE(AssertExclusiveOplockDenied(holder.get(), wait_ms));
+  opener_res->handle.reset();
+  ASSERT_NO_FATAL_FAILURE(AssertExclusiveRwhOplockGranted(holder.get()));
+}
+
+void RunInFlightCreateTimeoutVsExclusiveOplock(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    const wchar_t *rel_name, const wchar_t *normalized_key, DWORD wait_ms) {
+  SCOPED_TRACE(normalized_key);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring path = mount.Path(rel_name);
+
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto deny_check_gate =
+      CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  auto timeout_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(deny_check_gate->valid() && timeout_gate->valid());
+  fs->TrackGate(deny_check_gate);
+  fs->TrackGate(timeout_gate);
+  auto gated_once = std::make_shared<std::atomic<int>>(0);
+  auto reset_ok = std::make_shared<std::atomic<int>>(0);
+  const std::wstring target_key(normalized_key);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kCreate, [deny_check_gate, timeout_gate, gated_once, reset_ok,
+                      self_pid, target_key](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+            ctx.normalized_path != target_key ||
+            (ctx.desired_access & FILE_READ_DATA) == 0 ||
+            gated_once->fetch_add(1, std::memory_order_acq_rel) != 0) {
+          return false;
+        }
+        // Hold before shortening the IRP timeout so AssertExclusiveOplockDenied
+        // cannot race a periodic DokanTimeoutThread sweep.
+        deny_check_gate->Enter();
+        if (GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
+          reset_ok->fetch_add(1, std::memory_order_acq_rel);
+        }
+        timeout_gate->Enter();
+        return false;
+      });
+
+  auto opener_res = std::make_shared<SyncOpenerResult>();
+  ScopedWorker opener(wait_ms);
+  GateReleaseGuard timeout_guard{timeout_gate};
+  GateReleaseGuard deny_check_guard{deny_check_gate};
+  ASSERT_NO_FATAL_FAILURE(StartReadOpenWorker(path, &opener, opener_res));
+
+  ASSERT_TRUE(deny_check_gate->WaitForEntries(1, wait_ms));
+  ASSERT_NO_FATAL_FAILURE(AssertExclusiveOplockDenied(holder.get(), wait_ms));
+  deny_check_gate->ReleaseAll();
+  EXPECT_TRUE(deny_check_gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(deny_check_gate->SafetyTimeoutCount(), 0);
+
+  ASSERT_TRUE(timeout_gate->WaitForEntries(1, wait_ms));
+  const bool joined = opener.Join(wait_ms);
+  timeout_gate->ReleaseAll();
+  EXPECT_TRUE(timeout_gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(timeout_gate->SafetyTimeoutCount(), 0);
+  fs->ClearHooks();
+
+  ASSERT_TRUE(joined) << "Timed-out in-flight create did not finish";
+  EXPECT_EQ(reset_ok->load(std::memory_order_acquire), 1);
+  EXPECT_FALSE(opener_res->handle.valid());
+  EXPECT_EQ(opener_res->err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES));
+  ASSERT_NO_FATAL_FAILURE(AssertExclusiveRwhOplockGranted(holder.get()));
+}
+
+// Runs NtCreateFilePath on a bounded ScopedWorker so a regression that parks
+// the create on the caller's own oplock holder or callback gate fails cleanly
+// instead of deadlocking the test thread. On timeout, invokes
+// release_on_timeout before joining the worker for clean teardown.
+::testing::AssertionResult RunBoundedNtOpen(
+    const std::wstring &nt_path, ACCESS_MASK desired_access, ULONG share_access,
+    ULONG create_disposition, ULONG create_options, DWORD wait_ms,
+    const std::function<void()> &release_on_timeout,
+    fstest::core::NtResult<fstest::core::UniqueHandle> *result_out) {
+  auto state =
+      std::make_shared<fstest::core::NtResult<fstest::core::UniqueHandle>>();
+  ScopedWorker worker(wait_ms);
+  if (!worker.Start([nt_path, desired_access, share_access, create_disposition,
+                     create_options, state] {
+        *state = fstest::core::NtCreateFilePath(
+            nt_path, desired_access, FILE_ATTRIBUTE_NORMAL, share_access,
+            create_disposition, create_options);
+      })) {
+    return ::testing::AssertionFailure()
+           << "Failed to start NtCreateFilePath worker: "
+           << fstest::core::FormatWin32Error(worker.last_error());
+  }
+  if (!worker.Join(wait_ms)) {
+    if (release_on_timeout) {
+      release_on_timeout();
+    }
+    static_cast<void>(worker.Join(wait_ms));
+    return ::testing::AssertionFailure()
+           << "NtCreateFile unexpectedly blocked for " << wait_ms << " ms";
+  }
+  *result_out = std::move(*state);
+  return ::testing::AssertionSuccess();
+}
+
+void RunInFlightAtomicOplockBlocksConcurrentCreate(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    const wchar_t *rel_name, const wchar_t *normalized_key, DWORD wait_ms) {
+  SCOPED_TRACE(normalized_key);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring nt_path =
+      fstest::core::VerbatimToNtPath(mount.Path(rel_name));
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  auto create_calls = std::make_shared<std::atomic<int>>(0);
+  const std::wstring target_key(normalized_key);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kCreate, [gate, create_calls, self_pid, target_key](
+                                 const OpContext &ctx, NTSTATUS *status_out) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        ctx.normalized_path != target_key ||
+        (ctx.create_options & fstest::nt::kFileOpenRequiringOplock) == 0) {
+      return false;
+    }
+    if (create_calls->fetch_add(1, std::memory_order_acq_rel) == 0) {
+      gate->Enter();
+      *status_out = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    return false;
+  });
+
+  auto first_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  ScopedWorker opener(wait_ms);
+  GateReleaseGuard gate_guard{gate};
+  ASSERT_TRUE(opener.Start([nt_path, first_status] {
+    auto res = OpenNtObject(
+        nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
+    first_status->store(res.status, std::memory_order_release);
+  })) << fstest::core::FormatWin32Error(opener.last_error());
+
+  ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+
+  // UncleanCount is still 0, but PendingCreateCount == 1. Use compatible
+  // kShareAll so DokanCheckShareAccess succeeds (bypassing FsRtlOplockBreakH),
+  // and pass FILE_OVERWRITE with FILE_OPEN_REQUIRING_OPLOCK so FsRtlCheckOplock
+  // must run against first's in-flight atomic reservation and fail with
+  // STATUS_CANNOT_BREAK_OPLOCK without reaching user mode.
+  fstest::core::NtResult<fstest::core::UniqueHandle> second;
+  ASSERT_TRUE(RunBoundedNtOpen(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+      fstest::nt::kFileOverwrite,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock, wait_ms,
+      [&gate] { gate->ReleaseAll(); }, &second));
+  EXPECT_EQ(second.status, fstest::nt::kStatusCannotBreakOplock)
+      << fstest::core::FormatNtStatus(second.status);
+  if (second.ok()) {
+    second.value->reset();
+  }
+  EXPECT_EQ(create_calls->load(std::memory_order_acquire), 1);
+
+  gate->ReleaseAll();
+  ASSERT_TRUE(opener.Join(wait_ms))
+      << fstest::core::FormatWin32Error(opener.last_error());
+  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  fs->ClearHooks();
+  EXPECT_EQ(first_status->load(std::memory_order_acquire),
+            STATUS_ACCESS_DENIED);
+
+  // After the gated atomic open fails, PendingCreateCount and the atomic
+  // oplock reservation unwind so a fresh atomic open can claim an exclusive
+  // RWH oplock.
+  auto third = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock);
+  ASSERT_TRUE(third.ok()) << fstest::core::FormatNtStatus(third.status);
+  EXPECT_EQ(third.status, STATUS_SUCCESS);
+  AsyncRequestGuard oplock_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(third.value->get(), kOplockRwh, &oplock_guard));
+  oplock_guard.CancelAndDrain();
+}
+
+// Verifies DokanFCB::PendingCreateCount prevents exclusive oplock grants while
+// a second create is pending in user mode, enforces FsRtlCheckOplock against
+// in-flight FILE_OPEN_REQUIRING_OPLOCK creates when UncleanCount == 0, and
+// unwinds accurately across success, failure, and timeout completions.
+TEST(CancelSuite, InFlightCreateBlocksExclusiveOplockAndUnwinds) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\inflight_fail.bin", std::vector<uint8_t>(kBlockSize, 0x31u));
+  fs->SeedFile(L"\\inflight_ok.bin", std::vector<uint8_t>(kBlockSize, 0x32u));
+  fs->SeedFile(L"\\inflight_to.bin", std::vector<uint8_t>(kBlockSize, 0x33u));
+  fs->SeedFile(L"\\inflight_atom.bin", std::vector<uint8_t>(kBlockSize, 0x34u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  ASSERT_NO_FATAL_FAILURE(RunInFlightCreateCompletionVsExclusiveOplock(
+      fs, mount, L"inflight_fail.bin", L"\\INFLIGHT_FAIL.BIN",
+      /*fail_create=*/true, wait_ms));
+  ASSERT_NO_FATAL_FAILURE(RunInFlightCreateCompletionVsExclusiveOplock(
+      fs, mount, L"inflight_ok.bin", L"\\INFLIGHT_OK.BIN",
+      /*fail_create=*/false, wait_ms));
+  ASSERT_NO_FATAL_FAILURE(RunInFlightCreateTimeoutVsExclusiveOplock(
+      fs, mount, L"inflight_to.bin", L"\\INFLIGHT_TO.BIN", wait_ms));
+  ASSERT_NO_FATAL_FAILURE(RunInFlightAtomicOplockBlocksConcurrentCreate(
+      fs, mount, L"inflight_atom.bin", L"\\INFLIGHT_ATOM.BIN", wait_ms));
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_inflight_oplock.txt"));
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+void RunSharedOpenRequiringOplockFailsWithoutClobber(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
+    const std::wstring &normalized_key, DWORD wait_ms, DWORD neg_ms) {
+  SCOPED_TRACE("SharedOpenRequiringOplockPreservesCannotBreakOplock");
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+  auto create_calls = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kCreate, [create_calls, self_pid, normalized_key](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == normalized_key &&
+        (ctx.create_options & fstest::nt::kFileOpenRequiringOplock) != 0) {
+      create_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  // Compatible kShareAll passes DokanCheckShareAccess and reaches
+  // FsRtlCheckOplock, which returns STATUS_CANNOT_BREAK_OPLOCK. That status
+  // must be preserved rather than overwritten by OPLOCK_KEY_CHECK_ONLY.
+  fstest::core::NtResult<fstest::core::UniqueHandle> h2;
+  ASSERT_TRUE(RunBoundedNtOpen(
+      nt_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      fstest::nt::kFileOpen,
+      FILE_NON_DIRECTORY_FILE | fstest::nt::kFileOpenRequiringOplock, wait_ms,
+      [&break_guard, &holder] {
+        break_guard.CancelAndDrain();
+        holder.reset();
+      },
+      &h2));
+  EXPECT_EQ(h2.status, fstest::nt::kStatusCannotBreakOplock)
+      << fstest::core::FormatNtStatus(h2.status);
+  EXPECT_FALSE(h2.ok());
+  EXPECT_EQ(create_calls->load(std::memory_order_acquire), 0);
+  EXPECT_EQ(::WaitForSingleObject(break_guard.req->event.get(), neg_ms),
+            WAIT_TIMEOUT)
+      << "Rejected FILE_OPEN_REQUIRING_OPLOCK unexpectedly broke RWH oplock";
+}
+
+void RunCompleteIfOplockedPreservesBreakStatus(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
+    const std::wstring &normalized_key, DWORD wait_ms) {
+  SCOPED_TRACE("CompleteIfOplockedPreservesBreakInProgress");
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+
+  // Subcase 1: Held RWH oplock -> FILE_COMPLETE_IF_OPLOCKED returns exact
+  // STATUS_OPLOCK_BREAK_IN_PROGRESS with a valid handle and initiates break
+  // without waiting for ACK.
+  {
+    fstest::core::UniqueHandle holder(::CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(holder.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    AsyncRequestGuard break_guard;
+    ASSERT_TRUE(
+        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+    fstest::core::NtResult<fstest::core::UniqueHandle> h2;
+    ASSERT_TRUE(RunBoundedNtOpen(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, kShareAll, fstest::nt::kFileOpen,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+            fstest::nt::kFileCompleteIfOplocked,
+        wait_ms,
+        [&break_guard, &holder] {
+          break_guard.CancelAndDrain();
+          holder.reset();
+        },
+        &h2));
+    ASSERT_TRUE(h2.ok()) << fstest::core::FormatNtStatus(h2.status);
+    EXPECT_EQ(h2.status, fstest::nt::kStatusOplockBreakInProgress)
+        << fstest::core::FormatNtStatus(h2.status);
+    EXPECT_EQ(h2.information, fstest::nt::kFileOpened);
+
+    DWORD break_err = ERROR_SUCCESS;
+    DWORD break_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                    wait_ms, &break_err, &break_bytes));
+    ASSERT_EQ(break_err, ERROR_SUCCESS)
+        << fstest::core::FormatWin32Error(break_err);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+    bool ack_out_untouched = false;
+    const FsctlOutcome ack =
+        AckOplockToNone(holder.get(), wait_ms, &ack_out_untouched);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+    std::vector<uint8_t> read_buf(kBlockSize, 0);
+    DWORD read_bytes = 0;
+    ASSERT_NE(::ReadFile(h2.value->get(), read_buf.data(), kBlockSize,
+                         &read_bytes, nullptr),
+              FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(read_bytes, kBlockSize);
+    EXPECT_TRUE(AllBytesEqual(read_buf.data(), kBlockSize, 0x41u));
+  }
+
+  // Subcase 2: User-mode create failure with FILE_COMPLETE_IF_OPLOCKED must
+  // return the error status (not STATUS_OPLOCK_BREAK_IN_PROGRESS) and unwind
+  // PendingCreateCount so the holder can acquire an exclusive oplock again.
+  {
+    fstest::core::UniqueHandle holder(::CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(holder.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    AsyncRequestGuard break_guard;
+    ASSERT_TRUE(
+        StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+    auto failed_once = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kCreate, [failed_once, self_pid, normalized_key](
+                                   const OpContext &ctx, NTSTATUS *status_out) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == normalized_key &&
+          (ctx.create_options & fstest::nt::kFileCompleteIfOplocked) != 0 &&
+          failed_once->fetch_add(1, std::memory_order_acq_rel) == 0) {
+        *status_out = STATUS_ACCESS_DENIED;
+        return true;
+      }
+      return false;
+    });
+
+    fstest::core::NtResult<fstest::core::UniqueHandle> h2;
+    ASSERT_TRUE(RunBoundedNtOpen(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, kShareAll, fstest::nt::kFileOpen,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+            fstest::nt::kFileCompleteIfOplocked,
+        wait_ms,
+        [&break_guard, &holder] {
+          break_guard.CancelAndDrain();
+          holder.reset();
+        },
+        &h2));
+    EXPECT_EQ(h2.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(h2.status);
+    EXPECT_FALSE(h2.ok());
+    EXPECT_EQ(failed_once->load(std::memory_order_acquire), 1);
+
+    DWORD break_err = ERROR_SUCCESS;
+    DWORD break_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                    wait_ms, &break_err, &break_bytes));
+    ASSERT_EQ(break_err, ERROR_SUCCESS)
+        << fstest::core::FormatWin32Error(break_err);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+    bool ack_out_untouched = false;
+    const FsctlOutcome ack =
+        AckOplockToNone(holder.get(), wait_ms, &ack_out_untouched);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+    ASSERT_NO_FATAL_FAILURE(AssertExclusiveRwhOplockGranted(holder.get()));
+  }
+
+  // Subcase 3: Negative control -- no oplock held -> STATUS_SUCCESS.
+  {
+    fstest::core::UniqueHandle holder(
+        ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(holder.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    auto h2 =
+        OpenNtObject(nt_path, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+                         fstest::nt::kFileCompleteIfOplocked);
+    ASSERT_TRUE(h2.ok()) << fstest::core::FormatNtStatus(h2.status);
+    EXPECT_EQ(h2.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(h2.status);
+  }
+}
+
+// Verifies FsRtlCheckOplock statuses (STATUS_CANNOT_BREAK_OPLOCK and
+// STATUS_OPLOCK_BREAK_IN_PROGRESS) are preserved across DokanDispatchCreate
+// and DokanCompleteCreate without being overwritten by OPLOCK_KEY_CHECK_ONLY.
+TEST(CancelSuite, CreatePreservesOplockCheckStatusAndCompleteIfOplocked) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{20000});
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\oplock_status.bin", std::vector<uint8_t>(kBlockSize, 0x41u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"oplock_status.bin");
+  ASSERT_NO_FATAL_FAILURE(RunSharedOpenRequiringOplockFailsWithoutClobber(
+      fs, path, L"\\OPLOCK_STATUS.BIN", wait_ms, neg_ms));
+  ASSERT_NO_FATAL_FAILURE(RunCompleteIfOplockedPreservesBreakStatus(
+      fs, path, L"\\OPLOCK_STATUS.BIN", wait_ms));
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_status.txt"));
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

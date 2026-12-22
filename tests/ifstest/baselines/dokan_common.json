@@ -76,13 +76,6 @@
             "C000001E"
           ]
         },
-        "OpLocks.CompleteImmediatelyTest": {
-          "reason": "Intermittent multi-process oplock break race when opening with FILE_COMPLETE_IF_OPLOCKED (STATUS_OPLOCK_BREAK_IN_PROGRESS overwritten by subsequent oplock check) (#1456)",
-          "expected_statuses": [
-            "C0000051"
-          ],
-          "allow_xpass": true
-        },
         "OpLocks.LockOplockBreakTest": {
           "reason": "dokan3.sys lock-control oplock break path fails in Process D under Dokan's FCB allocation-size / oplock-check logic (#1390, #1456)",
           "expected_statuses": [
