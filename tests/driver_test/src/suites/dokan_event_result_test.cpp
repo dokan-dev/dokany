@@ -721,7 +721,9 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(io_event.FallbackContext, 0x5555u);
   }
 
-  // IRP_MJ_CLEANUP maps fallback OOM status to STATUS_SUCCESS.
+  // IRP_MJ_CLEANUP preserves the fallback OOM status so kernel
+  // DokanCompleteCleanup knows user-mode Cleanup did not run before
+  // normalizing the outward IRP_MJ_CLEANUP completion to STATUS_SUCCESS.
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
@@ -737,7 +739,7 @@ TEST(DokanEventResultSuite,
                                    /*ClearNonPoolBuffer=*/TRUE, nullptr));
     EXPECT_EQ(g_stub.release_open_info_calls, 1);
     EXPECT_TRUE(io_event.HasFallbackStatus);
-    EXPECT_EQ(io_event.FallbackStatus, STATUS_SUCCESS);
+    EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
     EXPECT_EQ(io_event.FallbackContext, 0x6666u);
   }
 }

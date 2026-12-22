@@ -74,7 +74,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `DokanGetOplockRequestCount` (`sys/fscontrol.c`) while preserving exclusive
   file oplocks and directory oplocks (#1571, #1353).
 - Kernel - Align `SL_OPEN_TARGET_DIRECTORY` on the volume root `L"\\"` in
-  `sys/create.c` (`DokanGetParentDir`) from `STATUS_ACCESS_DENIED` to
+  `sys/create.c` (`DokanComputeCreateLookupKey`) from `STATUS_ACCESS_DENIED` to
   `STATUS_INVALID_PARAMETER` per `[MS-FSA 2.1.5.1.2]`, and reject create paths
   containing embedded NULs, consecutive backslashes, or relative compositions
   exceeding 65534 bytes (`UINT16_MAX - 1`) with `STATUS_OBJECT_NAME_INVALID`.
@@ -309,6 +309,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Library / Testing - Re-validate oplock-retried `IRP_MJ_CREATE` FCBs
+  under `Fcb->MainResource` (`DokanResolveAndLockCreateFcb` /
+  `DokanComputeCreateLookupKey` in `sys/create.c`): preserve full target paths
+  on `SL_OPEN_TARGET_DIRECTORY` retries (fixing parent double-stripping and
+  guarding `FILE_CREATE` collision and `FILE_DELETE_ON_CLOSE` parent transfer),
+  unwind and re-resolve stale renamed, displaced (`ReplacedByRename`), or
+  unlinked (`Unlinked`) FCBs while preserving `Vcb->Resource ->
+  Fcb->MainResource` lock order, publish `DokanFCB::Unlinked` only after
+  confirmed user-mode final delete cleanup (`DokanCompleteCleanup` verifying
+  `EventInfo->Status == STATUS_SUCCESS` while preserving dispatch error
+  statuses in `dokan/dokan_event_result.c` and normalizing outward
+  `IRP_MJ_CLEANUP` completion to `STATUS_SUCCESS`) so `DokanGetFCB` detaches
+  unlinked FCBs even while cached sections retain references, pre-detach live
+  conflicting rename targets under their own `MainResource`
+  (`DokanDetachConflictingRenameTargetLocked` in `sys/util/fcb.c` /
+  `sys/fileinfo.c`), enforce `STATUS_DELETE_PENDING` ahead of `FILE_CREATE`
+  collision checks
+  (`CreateOpenTest.CreateNewOnDeletePendingFileReturnsDeletePending`), and add
+  `CancelSuite` regression coverage (#1343, #1456).
 - Kernel / Testing - Extract Layer 1 pure-C11 path planning, validation,
   `:$DATA` canonicalization, and parent-span helpers into
   `sys/core/path_rules.{h,c}` (`DokanCorePlanRelativeName`,
@@ -320,7 +339,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   root FCBs, canonicalize trailing `:$DATA`/`::$DATA` FCB keys across create
   and rename completion while preserving explicit stream syntax for user-mode
   callbacks, eliminate trailing-backslash FCB key duplication in
-  `DokanGetParentDir`, and add `tests/sys_core/` and `driver_test` coverage.
+  `DokanComputeCreateLookupKey`, and add `tests/sys_core/` and `driver_test`
+  coverage.
 - Kernel - Apply `DOKAN_OPTIONS.VolumeSecurityDescriptor` to the named network
   redirector volume device for `DOKAN_OPTION_NETWORK` mounts before publication
   instead of discarding it on the unnamed placeholder disk device (#1401).

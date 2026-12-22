@@ -722,17 +722,16 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
   UCHAR majorFunction = irpEntry->RequestContext.IrpSp->MajorFunction;
   // User mode must never reply STATUS_PENDING: DOKAN_LOG_END_MJ skips
   // IoCompleteRequest when finalStatus == STATUS_PENDING, which would orphan
-  // the detached IRP. IRP_MJ_CLEANUP must still succeed after local teardown.
+  // the detached IRP. Rewrite to STATUS_INVALID_PARAMETER for every IRP
+  // (including IRP_MJ_CLEANUP so DokanCompleteCleanup does not treat a
+  // malformed STATUS_PENDING reply as confirmed callback execution before
+  // completing the outward IRP_MJ_CLEANUP with STATUS_SUCCESS).
   if (eventInfo->Status == STATUS_PENDING) {
     DokanLogError(&logger, /*Status=*/0,
                   L"DLL returned STATUS_PENDING for IRP of type %d. "
                   L"It should never return STATUS_PENDING for any IRP.",
                   majorFunction);
-    if (majorFunction == IRP_MJ_CLEANUP) {
-      eventInfo->Status = STATUS_SUCCESS;
-    } else {
-      eventInfo->Status = STATUS_INVALID_PARAMETER;
-    }
+    eventInfo->Status = STATUS_INVALID_PARAMETER;
     eventInfo->BufferLength = 0;
     if (majorFunction == IRP_MJ_CREATE) {
       eventInfo->Operation.Create.Information = 0;

@@ -589,7 +589,7 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
   } else {
     if (RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP) {
       FsRtlEnterFileSystem();
-      DokanExecuteCleanup(RequestContext);
+      DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
       FsRtlExitFileSystem();
       // Windows FSDs must never fail IRP_MJ_CLEANUP once local handle state
       // has been torn down (see DokanDispatchCleanup).

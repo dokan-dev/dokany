@@ -74,81 +74,158 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   return TRUE;
 }
 
-PDokanFCB GetOrCreateUninitializedFcb(__in PREQUEST_CONTEXT RequestContext,
-                                      __in PUNICODE_STRING FileName,
-                                      __in PBOOLEAN NewElement) {
-  PDokanFCB fcb = NULL;
+static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb);
+VOID GarbageCollectFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
+                       __in BOOLEAN RemoveFromTable);
 
-  fcb = ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
+static BOOLEAN DokanCopyUnicodeStringBuffer(__in const UNICODE_STRING *Source,
+                                            __out PUNICODE_STRING Dest) {
+  Dest->Buffer = NULL;
+  Dest->Length = 0;
+  Dest->MaximumLength = 0;
+  PWCHAR copy = (PWCHAR)DokanAllocZero((SIZE_T)Source->Length + sizeof(WCHAR));
+  if (copy == NULL) {
+    return FALSE;
+  }
+  if (Source->Length > 0) {
+    RtlCopyMemory(copy, Source->Buffer, Source->Length);
+  }
+  *Dest = DokanWrapUnicodeString(copy, Source->Length);
+  return TRUE;
+}
+
+static PDokanFCB DokanAllocateCandidateFcb(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *FileName) {
+  PDokanFCB fcb = ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
   // Try again if garbage collection frees up space. This is a no-op when
   // garbage collection is disabled.
-  if (fcb == NULL && DokanForceFcbGarbageCollection(RequestContext->Vcb)) {
+  if (fcb == NULL && DokanForceFcbGarbageCollection(Vcb)) {
     fcb = ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
   }
   if (fcb == NULL) {
     return NULL;
   }
   RtlZeroMemory(fcb, sizeof(DokanFCB));
+  // Temporarily alias the caller's FileName solely for AVL key comparison;
+  // DokanGetFCB replaces it with an owned pool copy before publishing the FCB.
   fcb->FileName = *FileName;
+  return fcb;
+}
 
-  PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(
-      &RequestContext->Vcb->FcbTable, &fcb, sizeof(PDokanFCB), NewElement);
-  if (!fcbInTable) {
-    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, fcb);
+// Copies FileName into an owned pool buffer, assigns FcbId, and initializes
+// Candidate under exclusive Vcb->Resource. On failure, frees any allocated
+// FileName buffer and restores Candidate->FileName to the caller's non-owning
+// FileName alias so an already-inserted table entry can be removed safely.
+static BOOLEAN DokanInitCandidateFcb(__in PREQUEST_CONTEXT RequestContext,
+                                     __in PDokanVCB Vcb,
+                                     __inout PDokanFCB Candidate,
+                                     __in const UNICODE_STRING *FileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+
+  UNICODE_STRING ownedName;
+  if (!DokanCopyUnicodeStringBuffer(FileName, &ownedName)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Failed to copy FileName for FCB %p (%wZ)", Candidate,
+                       FileName);
+    return FALSE;
+  }
+  Candidate->FileName = ownedName;
+  Candidate->FcbId = (ULONG64)InterlockedIncrement64(&Vcb->NextFcbId);
+  if (!DokanInitializeFcb(RequestContext, Candidate)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to init FCB %p for %wZ",
+                       Candidate, &Candidate->FileName);
+    DokanFree(Candidate->FileName.Buffer);
+    Candidate->FileName = *FileName;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// Replaces an Unlinked FCB currently occupying *FcbInTable with a freshly
+// initialized Candidate under exclusive Vcb->Resource. Allocates an owned
+// FileName copy and initializes Candidate before mutating the table so failure
+// leaves the existing entry intact.
+static PDokanFCB DokanReplaceUnlinkedFcbLocked(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanVCB Vcb,
+    __inout PDokanFCB *FcbInTable, __in PDokanFCB Candidate,
+    __in const UNICODE_STRING *FileName) {
+  PDokanFCB existingFcb = *FcbInTable;
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(!existingFcb->ReplacedByRename);
+
+  if (!DokanInitCandidateFcb(RequestContext, Vcb, Candidate, FileName)) {
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, Candidate);
     return NULL;
   }
-  if (!(*NewElement)) {
-    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, fcb);
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Replacing unlinked FCB %p with new FCB %p for %wZ",
+                     existingFcb, Candidate, &Candidate->FileName);
+  if (existingFcb->NextGarbageCollectableFcb.Flink != NULL) {
+    GarbageCollectFCB(Vcb, existingFcb, /*RemoveFromTable=*/FALSE);
   } else {
-    fcb->FcbId =
-        (ULONG64)InterlockedIncrement64(&RequestContext->Vcb->NextFcbId);
+    MarkFcbDetachedLocked(Vcb, existingFcb);
   }
-  return *fcbInTable;
+  *FcbInTable = Candidate;
+  return Candidate;
 }
 
 static VOID DokanResetFcbOpenLifetimeFlags(__in PDokanFCB Fcb) {
   DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
   DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_DIRECTORY);
   DokanFCBFlagsClearBit(Fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
+  Fcb->FinalDeleteCompleted = FALSE;
 }
 
 PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
-                      __in PWCHAR FileName, __in USHORT FileNameLength) {
-  UNICODE_STRING fn = DokanWrapUnicodeString(FileName, FileNameLength);
+                      __in const UNICODE_STRING *FileName) {
+  PDokanVCB vcb = RequestContext->Vcb;
 
-  UNREFERENCED_PARAMETER(RequestContext);
+  DokanVCBLockRW(vcb);
 
-  DokanVCBLockRW(RequestContext->Vcb);
-
-  BOOLEAN newElement = FALSE;
-  PDokanFCB fcb = GetOrCreateUninitializedFcb(RequestContext, &fn, &newElement);
-  if (!fcb) {
-    DokanFree(FileName);
-    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to find or allocate FCB for %wZ",
-                       &fn);
-    DokanVCBUnlock(RequestContext->Vcb);
+  PDokanFCB candidate = DokanAllocateCandidateFcb(vcb, FileName);
+  if (candidate == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to allocate FCB for %wZ",
+                       FileName);
+    DokanVCBUnlock(vcb);
     return NULL;
   }
 
+  BOOLEAN newElement = FALSE;
+  PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(
+      &vcb->FcbTable, &candidate, sizeof(PDokanFCB), &newElement);
+  if (fcbInTable == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to insert FCB for %wZ",
+                       FileName);
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, candidate);
+    DokanVCBUnlock(vcb);
+    return NULL;
+  }
+
+  PDokanFCB fcb = *fcbInTable;
   if (newElement) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
-                       &fcb->FileName);
-    if (!DokanInitializeFcb(RequestContext, fcb)) {
-      BOOLEAN removed =
-          RtlDeleteElementGenericTableAvl(&RequestContext->Vcb->FcbTable, &fcb);
+    if (!DokanInitCandidateFcb(RequestContext, vcb, fcb, FileName)) {
+      BOOLEAN removed = RtlDeleteElementGenericTableAvl(&vcb->FcbTable, &fcb);
       ASSERT(removed);
       UNREFERENCED_PARAMETER(removed);
-      DOKAN_LOG_FINE_IRP(RequestContext, "Failed to init FCB %p for %wZ", fcb,
-                         &fcb->FileName);
-      DokanFree(FileName);
       ExFreeToLookasideListEx(&g_DokanFCBLookasideList, fcb);
-      DokanVCBUnlock(RequestContext->Vcb);
+      DokanVCBUnlock(vcb);
+      return NULL;
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
+                       &fcb->FileName);
+  } else if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE) {
+    fcb = DokanReplaceUnlinkedFcbLocked(RequestContext, vcb, fcbInTable,
+                                        candidate, FileName);
+    if (fcb == NULL) {
+      DokanVCBUnlock(vcb);
       return NULL;
     }
   } else {
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, candidate);
     DOKAN_LOG_FINE_IRP(RequestContext, "Found existing FCB %p for %wZ", fcb,
                        &fcb->FileName);
-    DokanCancelFcbGarbageCollection(fcb, &fn);
+    DokanCancelFcbGarbageCollection(fcb, FileName);
     if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) == 0) {
       // No open handles remain (either the FCB is kept alive by a transient
       // kernel pin such as FlushAllCachedFcb, or its last DokanFreeFCB just
@@ -161,7 +238,7 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
 
   InterlockedIncrement(&fcb->RefCount);
   InterlockedIncrement(&fcb->OpenCount);
-  DokanVCBUnlock(RequestContext->Vcb);
+  DokanVCBUnlock(vcb);
   return fcb;
 }
 
@@ -194,8 +271,8 @@ static VOID DokanReleaseFcbReference(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
   // Every caller that increments RefCount from 0 holds Vcb->Resource
   // exclusively, so RefCount == 0 is stable while we hold Vcb->Resource.
   if (!DokanScheduleFcbForGarbageCollection(Vcb, Fcb)) {
-    // We get here when garbage collection is disabled or ReplacedByRename is
-    // set.
+    // We get here when garbage collection is disabled, ReplacedByRename is
+    // set, or Unlinked is set.
     DokanDeleteFcb(Vcb, Fcb, /*RemoveFromTable=*/!Fcb->ReplacedByRename);
   } else {
     DokanFCBUnlock(Fcb);
@@ -323,7 +400,8 @@ BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
   if (Vcb->FcbGarbageCollectorThread == NULL) {
     return FALSE;
   }
-  if (Fcb->ReplacedByRename) {
+  if (Fcb->ReplacedByRename ||
+      ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE) {
     return FALSE;
   }
   if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
@@ -340,25 +418,22 @@ BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
 }
 
 VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
-                                     _Inout_ PUNICODE_STRING NewFileName) {
+                                     __in const UNICODE_STRING *NewFileName) {
   if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
     ++Fcb->Vcb->VolumeMetrics.FcbGarbageCollectionCancellations;
-    // Update the case of the file name and clear flags. Note that there cannot
-    // be concurrent use of an FCB in the GC list while we are in this function.
+    // Refresh casing in place and clear per-open-lifetime flags. No concurrent
+    // readers exist while an FCB is scheduled for GC under Vcb->Resource RW.
     ASSERT(Fcb->FileName.Length == NewFileName->Length);
-    DokanFree(Fcb->FileName.Buffer);
-    Fcb->FileName = *NewFileName;
+    if (Fcb->FileName.Length == NewFileName->Length &&
+        NewFileName->Length > 0) {
+      RtlCopyMemory(Fcb->FileName.Buffer, NewFileName->Buffer,
+                    NewFileName->Length);
+    }
     RemoveEntryList(&Fcb->NextGarbageCollectableFcb);
     Fcb->NextGarbageCollectableFcb.Flink = NULL;
     Fcb->GarbageCollectionGracePeriodPassed = FALSE;
     DokanResetFcbOpenLifetimeFlags(Fcb);
-  } else {
-    // It's not actually scheduled for GC, so this function is a no-op aside
-    // from its obligation to clean up the string.
-    DokanFree(NewFileName->Buffer);
   }
-  NewFileName->Buffer = NULL;
-  NewFileName->Length = 0;
 }
 
 VOID GarbageCollectFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
@@ -537,7 +612,7 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE *Table, __in PVOID Buffer) {
 static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
   if (!Fcb->ReplacedByRename) {
-    Fcb->ReplacedByRename = TRUE;
+    WriteRelease8((CHAR volatile *)&Fcb->ReplacedByRename, (CHAR)TRUE);
     ASSERT(IsListEmpty(&Fcb->ReplacedFcbLinks));
     InsertTailList(&Vcb->ReplacedFcbList, &Fcb->ReplacedFcbLinks);
   }
@@ -551,8 +626,52 @@ static VOID MarkFcbAttachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb) {
       RemoveEntryList(&Fcb->ReplacedFcbLinks);
       InitializeListHead(&Fcb->ReplacedFcbLinks);
     }
-    Fcb->ReplacedByRename = FALSE;
+    WriteRelease8((CHAR volatile *)&Fcb->ReplacedByRename, (CHAR)FALSE);
   }
+}
+
+static PDokanFCB DokanLookupFcbByNameLocked(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *FileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  PDokanFCB lookupKey = DokanAllocateCandidateFcb(Vcb, FileName);
+  if (lookupKey != NULL) {
+    PDokanFCB *fcbInTable = (PDokanFCB *)RtlLookupElementGenericTableAvl(
+        &Vcb->FcbTable, &lookupKey);
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, lookupKey);
+    return fcbInTable != NULL ? *fcbInTable : NULL;
+  }
+
+  // OOM fallback: enumerate without allocation so live rename-target
+  // detachment cannot fail or skip serialization under memory pressure.
+  BOOLEAN caseInsensitive =
+      !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+  PVOID restartKey = NULL;
+  for (PDokanFCB *fcbInTable =
+           (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+               &Vcb->FcbTable, &restartKey);
+       fcbInTable != NULL;
+       fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+           &Vcb->FcbTable, &restartKey)) {
+    if (RtlEqualUnicodeString(&(*fcbInTable)->FileName, FileName,
+                              caseInsensitive)) {
+      return *fcbInTable;
+    }
+  }
+  return NULL;
+}
+
+VOID DokanDetachConflictingRenameTargetLocked(
+    __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *NewFileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  PDokanFCB conflictingFcb = DokanLookupFcbByNameLocked(Vcb, NewFileName);
+  if (conflictingFcb == NULL || conflictingFcb == SourceFcb ||
+      conflictingFcb->NextGarbageCollectableFcb.Flink != NULL) {
+    return;
+  }
+  DokanFCBLockRW(conflictingFcb);
+  MarkFcbDetachedLocked(Vcb, conflictingFcb);
+  DokanFCBUnlock(conflictingFcb);
 }
 
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
@@ -597,18 +716,19 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     return;
   }
 
-  ASSERT(!conflictingFcb->ReplacedByRename);
   // An Fcb with the same name already exists in the table and needs to be
   // removed to allow the new Fcb to take over.
   if (conflictingFcb->NextGarbageCollectableFcb.Flink) {
+    ASSERT(!conflictingFcb->ReplacedByRename);
     // The Fcb is pending GC. Force its deletion now.
     GarbageCollectFCB(RequestContext->Vcb, conflictingFcb,
                       /*RemoveFromTable=*/FALSE);
   } else {
-    // An existing open handle or section object still references the target FCB
-    // (for example, a POSIX-semantics replace or an active data-mapped view
-    // after handle cleanup). Mark it detached so close does not remove the
-    // replacement entry from FcbTable.
+    // Callers serialize live conflicting target detachment under
+    // conflictingFcb->MainResource via DokanDetachConflictingRenameTargetLocked
+    // before acquiring Fcb->MainResource. Keep MarkFcbDetachedLocked as an
+    // idempotent defensive guard.
+    ASSERT(conflictingFcb->ReplacedByRename);
     MarkFcbDetachedLocked(RequestContext->Vcb, conflictingFcb);
   }
 
