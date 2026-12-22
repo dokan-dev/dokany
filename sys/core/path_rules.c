@@ -255,3 +255,155 @@ size_t DokanCoreUncStripLengthChars(const uint16_t *path, size_t path_chars,
   }
   return effective;
 }
+
+// Maximum even byte length representable in a Windows UNICODE_STRING.Length
+// (32767 UTF-16 code units = 65534 bytes = 0xFFFE).
+static const size_t kMaxUtf16PathBytes = (size_t)UINT16_MAX - 1u;
+
+bool DokanCorePlanRelativeName(const uint16_t *base, size_t base_bytes,
+                               const uint16_t *leaf, size_t leaf_bytes,
+                               bool *insert_separator, size_t *joined_bytes) {
+  if (insert_separator != NULL) {
+    *insert_separator = false;
+  }
+  if (joined_bytes != NULL) {
+    *joined_bytes = 0u;
+  }
+  if (insert_separator == NULL || joined_bytes == NULL) {
+    return false;
+  }
+  if ((base_bytes % sizeof(uint16_t)) != 0u ||
+      (leaf_bytes % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+  if (base == NULL || base_bytes == 0u) {
+    return false;
+  }
+  if (leaf_bytes > 0u && leaf == NULL) {
+    return false;
+  }
+  if (leaf_bytes > 0u && leaf[0] == (uint16_t)'\\') {
+    return false;
+  }
+  if (base_bytes > kMaxUtf16PathBytes ||
+      leaf_bytes > kMaxUtf16PathBytes - base_bytes) {
+    return false;
+  }
+
+  const size_t base_chars = base_bytes / sizeof(uint16_t);
+  const bool need_sep = (leaf_bytes > 0u) && (leaf[0] != (uint16_t)':') &&
+                        (base[base_chars - 1u] != (uint16_t)'\\');
+  const size_t sep_bytes = need_sep ? sizeof(uint16_t) : 0u;
+  const size_t sum_bytes = base_bytes + leaf_bytes;
+  if (sep_bytes > kMaxUtf16PathBytes - sum_bytes) {
+    return false;
+  }
+
+  *insert_separator = need_sep;
+  *joined_bytes = sum_bytes + sep_bytes;
+  return true;
+}
+
+bool DokanCoreValidateCreatePath(const uint16_t *path, size_t path_bytes) {
+  if (path == NULL || path_bytes == 0u ||
+      (path_bytes % sizeof(uint16_t)) != 0u ||
+      path_bytes > kMaxUtf16PathBytes) {
+    return false;
+  }
+  const size_t chars = path_bytes / sizeof(uint16_t);
+  for (size_t i = 0u; i < chars; ++i) {
+    if (path[i] == 0u) {
+      return false;
+    }
+    if (path[i] == (uint16_t)'\\' && i > 0u && path[i - 1u] == (uint16_t)'\\') {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool IsDollarDataSuffix(const uint16_t *units, size_t count) {
+  return count == 5u && units[0] == (uint16_t)'$' &&
+         ToUpperAscii(units[1]) == (uint16_t)'D' &&
+         ToUpperAscii(units[2]) == (uint16_t)'A' &&
+         ToUpperAscii(units[3]) == (uint16_t)'T' &&
+         ToUpperAscii(units[4]) == (uint16_t)'A';
+}
+
+size_t DokanCoreTrimDefaultDataStream(const uint16_t *path, size_t path_bytes) {
+  if (path == NULL || path_bytes == 0u ||
+      (path_bytes % sizeof(uint16_t)) != 0u) {
+    return path_bytes;
+  }
+  const size_t chars = path_bytes / sizeof(uint16_t);
+  size_t comp_start = 0u;
+  for (size_t i = chars; i > 0u; --i) {
+    if (path[i - 1u] == (uint16_t)'\\') {
+      comp_start = i;
+      break;
+    }
+  }
+
+  size_t first_colon = 0u;
+  size_t second_colon = 0u;
+  size_t colon_count = 0u;
+  for (size_t i = comp_start; i < chars; ++i) {
+    if (path[i] != (uint16_t)':') {
+      continue;
+    }
+    if (colon_count == 0u) {
+      first_colon = i;
+    } else if (colon_count == 1u) {
+      second_colon = i;
+    } else {
+      return path_bytes;
+    }
+    ++colon_count;
+  }
+
+  if (colon_count != 2u || !IsDollarDataSuffix(path + second_colon + 1u,
+                                               chars - (second_colon + 1u))) {
+    return path_bytes;
+  }
+  // Reject empty base names except directly at the volume root (`\::$DATA` or
+  // `\:stream:$DATA`, where `comp_start == 1`).
+  if (first_colon == comp_start && comp_start != 1u) {
+    return path_bytes;
+  }
+
+  const size_t trimmed_chars =
+      (second_colon == first_colon + 1u) ? first_colon : second_colon;
+  return trimmed_chars * sizeof(uint16_t);
+}
+
+bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
+                         size_t *parent_bytes) {
+  if (parent_bytes == NULL) {
+    return false;
+  }
+  *parent_bytes = 0u;
+  if (path == NULL || path_bytes == 0u ||
+      (path_bytes % sizeof(uint16_t)) != 0u ||
+      path_bytes > kMaxUtf16PathBytes) {
+    return false;
+  }
+  if (path[0] != (uint16_t)'\\') {
+    return false;
+  }
+
+  size_t end = path_bytes / sizeof(uint16_t);
+  while (end > 0u && path[end - 1u] == (uint16_t)'\\') {
+    --end;
+  }
+  if (end == 0u) {
+    return false;
+  }
+
+  size_t slash = end;
+  while (slash > 0u && path[slash - 1u] != (uint16_t)'\\') {
+    --slash;
+  }
+  const size_t parent_chars = (slash <= 1u) ? 1u : (slash - 1u);
+  *parent_bytes = parent_chars * sizeof(uint16_t);
+  return true;
+}

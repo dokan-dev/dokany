@@ -350,4 +350,244 @@ TEST(PathRulesTest, NormalizeMountPointDriveLettersStrictDirsAndCapacity) {
   EXPECT_FALSE(is_drive);
 }
 
+TEST(PathRulesTest, PlanRelativeNameAndUshortBounds) {
+  auto plan = [](std::u16string_view base, std::u16string_view leaf,
+                 bool *insert_sep, size_t *joined_bytes) {
+    const auto bv = ToUtf16(base);
+    const auto lv = ToUtf16(leaf);
+    return DokanCorePlanRelativeName(
+        bv.empty() ? nullptr : bv.data(), bv.size() * sizeof(uint16_t),
+        lv.empty() ? nullptr : lv.data(), lv.size() * sizeof(uint16_t),
+        insert_sep, joined_bytes);
+  };
+
+  bool insert_sep = true;
+  size_t joined_bytes = 99u;
+
+  // Root + child, root + :stream (#1472), root + empty.
+  ASSERT_TRUE(plan(u"\\", u"child.txt", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 20u);
+
+  ASSERT_TRUE(plan(u"\\", u":stream", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 16u);
+
+  ASSERT_TRUE(plan(u"\\", u"", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 2u);
+
+  // Nested + child, nested with trailing slash + child, nested + :stream.
+  ASSERT_TRUE(plan(u"\\dir", u"child", &insert_sep, &joined_bytes));
+  EXPECT_TRUE(insert_sep);
+  EXPECT_EQ(joined_bytes, 20u);
+
+  ASSERT_TRUE(plan(u"\\dir\\", u"child", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 20u);
+
+  ASSERT_TRUE(plan(u"\\dir\\file", u":ads", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 26u);
+
+  ASSERT_TRUE(plan(u"\\dir\\file", u"", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 18u);
+
+  // Absolute leaf, empty base, NULL pointers, odd lengths fail and zero out.
+  insert_sep = true;
+  joined_bytes = 42u;
+  EXPECT_FALSE(plan(u"\\dir", u"\\abs", &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 0u);
+
+  EXPECT_FALSE(plan(u"", u"child", &insert_sep, &joined_bytes));
+  const auto root = ToUtf16(u"\\");
+  const auto child = ToUtf16(u"a");
+  EXPECT_FALSE(DokanCorePlanRelativeName(nullptr, 2u, child.data(), 2u,
+                                         &insert_sep, &joined_bytes));
+  EXPECT_FALSE(DokanCorePlanRelativeName(root.data(), 2u, nullptr, 2u,
+                                         &insert_sep, &joined_bytes));
+  EXPECT_FALSE(DokanCorePlanRelativeName(root.data(), 1u, child.data(), 2u,
+                                         &insert_sep, &joined_bytes));
+  EXPECT_FALSE(DokanCorePlanRelativeName(root.data(), 2u, child.data(), 1u,
+                                         &insert_sep, &joined_bytes));
+  EXPECT_FALSE(DokanCorePlanRelativeName(root.data(), 2u, child.data(), 2u,
+                                         nullptr, &joined_bytes));
+  EXPECT_FALSE(DokanCorePlanRelativeName(root.data(), 2u, child.data(), 2u,
+                                         &insert_sep, nullptr));
+
+  // Exact USHORT boundary: 65534 bytes passes; 65536 bytes and 65532 + 4 wrap
+  // fail cleanly (no USHORT truncation).
+  std::vector<uint16_t> big_base(16384u, static_cast<uint16_t>(u'a'));
+  big_base[0] = static_cast<uint16_t>(u'\\');
+  // base = 32768 bytes (no trailing slash), leaf = 32764 bytes -> + 2 sep =
+  // 65534 bytes (exact max).
+  std::vector<uint16_t> leaf_max(16382u, static_cast<uint16_t>(u'b'));
+  ASSERT_TRUE(DokanCorePlanRelativeName(
+      big_base.data(), big_base.size() * sizeof(uint16_t), leaf_max.data(),
+      leaf_max.size() * sizeof(uint16_t), &insert_sep, &joined_bytes));
+  EXPECT_TRUE(insert_sep);
+  EXPECT_EQ(joined_bytes, 65534u);
+
+  // Adding 1 more UTF-16 code unit (total 65536 bytes) must fail.
+  std::vector<uint16_t> leaf_overflow(16383u, static_cast<uint16_t>(u'b'));
+  EXPECT_FALSE(DokanCorePlanRelativeName(
+      big_base.data(), big_base.size() * sizeof(uint16_t), leaf_overflow.data(),
+      leaf_overflow.size() * sizeof(uint16_t), &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 0u);
+
+  // 65532-byte base + 4-byte ":a" stream = 65536 bytes (exact USHORT wrap).
+  std::vector<uint16_t> near_max_base(32766u, static_cast<uint16_t>(u'a'));
+  near_max_base[0] = static_cast<uint16_t>(u'\\');
+  const auto stream_leaf = ToUtf16(u":a");
+  EXPECT_FALSE(DokanCorePlanRelativeName(
+      near_max_base.data(), near_max_base.size() * sizeof(uint16_t),
+      stream_leaf.data(), stream_leaf.size() * sizeof(uint16_t), &insert_sep,
+      &joined_bytes));
+  EXPECT_EQ(joined_bytes, 0u);
+
+  // 65530-byte base + 4-byte ":a" stream = 65534 bytes (exact max without sep).
+  ASSERT_TRUE(DokanCorePlanRelativeName(
+      near_max_base.data(), 65530u, stream_leaf.data(),
+      stream_leaf.size() * sizeof(uint16_t), &insert_sep, &joined_bytes));
+  EXPECT_FALSE(insert_sep);
+  EXPECT_EQ(joined_bytes, 65534u);
+}
+
+TEST(PathRulesTest, ValidateCreatePathRejectsNulDoubleSlashAndOverlong) {
+  auto valid = [](std::u16string_view p) {
+    const auto pv = ToUtf16(p);
+    return DokanCoreValidateCreatePath(pv.empty() ? nullptr : pv.data(),
+                                       pv.size() * sizeof(uint16_t));
+  };
+
+  EXPECT_TRUE(valid(u"\\"));
+  EXPECT_TRUE(valid(u"\\file.txt"));
+  EXPECT_TRUE(valid(u"\\dir\\sub\\file:ads:$DATA"));
+  EXPECT_TRUE(valid(u"\\:root_stream"));
+  EXPECT_TRUE(valid(u"\\dir\\"));
+
+  // Empty, NULL, odd length, and > 65534 bytes fail.
+  EXPECT_FALSE(valid(u""));
+  EXPECT_FALSE(DokanCoreValidateCreatePath(nullptr, 2u));
+  const auto ok = ToUtf16(u"\\a");
+  EXPECT_FALSE(DokanCoreValidateCreatePath(ok.data(), 3u));
+
+  std::vector<uint16_t> max_path(32767u, static_cast<uint16_t>(u'a'));
+  max_path[0] = static_cast<uint16_t>(u'\\');
+  EXPECT_TRUE(DokanCoreValidateCreatePath(max_path.data(), 65534u));
+  max_path.push_back(static_cast<uint16_t>(u'a'));
+  EXPECT_FALSE(DokanCoreValidateCreatePath(max_path.data(), 65536u));
+
+  // Embedded NUL at start, middle, and end.
+  for (size_t nul_pos : {size_t{0u}, size_t{2u}, size_t{4u}}) {
+    auto s = ToUtf16(u"\\abcd");
+    s[nul_pos] = 0u;
+    EXPECT_FALSE(
+        DokanCoreValidateCreatePath(s.data(), s.size() * sizeof(uint16_t)));
+  }
+
+  // Consecutive backslashes at start, interior, and trailing.
+  EXPECT_FALSE(valid(u"\\\\a"));
+  EXPECT_FALSE(valid(u"\\\\"));
+  EXPECT_FALSE(valid(u"\\a\\\\b"));
+  EXPECT_FALSE(valid(u"\\a\\b\\\\"));
+}
+
+TEST(PathRulesTest, TrimDefaultDataStreamCanonicalizesDataSuffixOnly) {
+  auto trim = [](std::u16string_view p) {
+    const auto pv = ToUtf16(p);
+    const size_t bytes = DokanCoreTrimDefaultDataStream(
+        pv.empty() ? nullptr : pv.data(), pv.size() * sizeof(uint16_t));
+    return std::u16string(reinterpret_cast<const char16_t *>(pv.data()),
+                          bytes / sizeof(uint16_t));
+  };
+
+  EXPECT_EQ(trim(u"\\file::$DATA"), u"\\file");
+  EXPECT_EQ(trim(u"\\dir\\file::$data"), u"\\dir\\file");
+  EXPECT_EQ(trim(u"\\::$DATA"), u"\\");
+  EXPECT_EQ(trim(u"\\file:ads:$DATA"), u"\\file:ads");
+  EXPECT_EQ(trim(u"\\file:ads:$DaTa"), u"\\file:ads");
+  EXPECT_EQ(trim(u"\\:root_ads:$DATA"), u"\\:root_ads");
+
+  // Single-colon, non-$DATA, extra colons, empty non-root base, and plain paths
+  // are left unchanged.
+  EXPECT_EQ(trim(u"\\file"), u"\\file");
+  EXPECT_EQ(trim(u"\\file:ads"), u"\\file:ads");
+  EXPECT_EQ(trim(u"\\file:$DATA"), u"\\file:$DATA");
+  EXPECT_EQ(trim(u"\\:$DATA"), u"\\:$DATA");
+  EXPECT_EQ(trim(u"\\file:ads:$INDEX_ALLOCATION"),
+            u"\\file:ads:$INDEX_ALLOCATION");
+  EXPECT_EQ(trim(u"\\file:ads:$DATA2"), u"\\file:ads:$DATA2");
+  EXPECT_EQ(trim(u"\\file:a:b:$DATA"), u"\\file:a:b:$DATA");
+  EXPECT_EQ(trim(u"\\dir\\::$DATA"), u"\\dir\\::$DATA");
+  EXPECT_EQ(trim(u"\\dir\\:ads:$DATA"), u"\\dir\\:ads:$DATA");
+  EXPECT_EQ(trim(u"::$DATA"), u"::$DATA");
+
+  // NULL and odd byte lengths pass through safely.
+  EXPECT_EQ(DokanCoreTrimDefaultDataStream(nullptr, 4u), 4u);
+  const auto sample = ToUtf16(u"\\a::$DATA");
+  EXPECT_EQ(DokanCoreTrimDefaultDataStream(sample.data(), 3u), 3u);
+}
+
+TEST(PathRulesTest, ParentSpanHandlesRootTrailingSlashesAndNonAscii) {
+  auto parent = [](std::u16string_view p, std::u16string *out) {
+    const auto pv = ToUtf16(p);
+    size_t parent_bytes = 99u;
+    const bool ok =
+        DokanCoreParentSpan(pv.empty() ? nullptr : pv.data(),
+                            pv.size() * sizeof(uint16_t), &parent_bytes);
+    if (ok) {
+      out->assign(reinterpret_cast<const char16_t *>(pv.data()),
+                  parent_bytes / sizeof(uint16_t));
+    } else {
+      EXPECT_EQ(parent_bytes, 0u);
+      out->clear();
+    }
+    return ok;
+  };
+
+  std::u16string out;
+  // Volume root and all-backslash paths have no parent.
+  EXPECT_FALSE(parent(u"\\", &out));
+  EXPECT_FALSE(parent(u"\\\\", &out));
+  EXPECT_FALSE(parent(u"", &out));
+  EXPECT_FALSE(parent(u"relative\\child", &out));
+
+  // Direct children of root return "\".
+  ASSERT_TRUE(parent(u"\\a", &out));
+  EXPECT_EQ(out, u"\\");
+  ASSERT_TRUE(parent(u"\\a\\", &out));
+  EXPECT_EQ(out, u"\\");
+
+  // Nested paths strip trailing slashes and never leave a trailing slash on the
+  // parent.
+  ASSERT_TRUE(parent(u"\\a\\b", &out));
+  EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\a\\b\\", &out));
+  EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\a\\b\\\\", &out));
+  EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\dir\\sub\\leaf.txt", &out));
+  EXPECT_EQ(out, u"\\dir\\sub");
+
+  // Non-ASCII UTF-16 code units.
+  ASSERT_TRUE(parent(u"\\caf\u00E9\\\u65E5\u672C\u8A9E\\", &out));
+  EXPECT_EQ(out, u"\\caf\u00E9");
+
+  // Odd lengths, NULL pointers, and overlong inputs fail closed.
+  size_t pb = 77u;
+  const auto p = ToUtf16(u"\\a\\b");
+  EXPECT_FALSE(DokanCoreParentSpan(p.data(), 3u, &pb));
+  EXPECT_EQ(pb, 0u);
+  EXPECT_FALSE(DokanCoreParentSpan(nullptr, 4u, &pb));
+  EXPECT_FALSE(DokanCoreParentSpan(p.data(), 8u, nullptr));
+  std::vector<uint16_t> overlong(32768u, static_cast<uint16_t>(u'x'));
+  overlong[0] = static_cast<uint16_t>(u'\\');
+  EXPECT_FALSE(DokanCoreParentSpan(overlong.data(), 65536u, &pb));
+  EXPECT_EQ(pb, 0u);
+}
+
 }  // namespace

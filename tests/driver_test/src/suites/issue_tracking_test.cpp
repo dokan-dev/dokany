@@ -684,5 +684,149 @@ TEST(IssueTrackingSuite, DirectoryEnumerationReportsSyntheticReparseTag) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+// Verifies DokanDispatchCreate rejects relative path compositions whose total
+// byte length exceeds 65534 bytes (preventing USHORT wrap to 0-byte or
+// truncated FCB keys), preserves RootDirectory relative rename targets, and
+// rejects SL_OPEN_TARGET_DIRECTORY on the volume root with
+// STATUS_INVALID_PARAMETER per [MS-FSA 2.1.5.1.2].
+TEST(IssueTrackingSuite, RelativeCreatePathOverflowAndRootTargetDirRejected) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PathBoundsVol");
+
+  // Build a nested directory path of exact length 4096 WCHARs (8192 bytes):
+  // 16 segments of 255 'd' characters, each preceded by '\\' (16 * 256), so
+  // CREATE/RENAME frames fit comfortably inside EVENT_CONTEXT_MAX_SIZE (32768).
+  std::wstring deep_dir;
+  deep_dir.reserve(4096);
+  const std::wstring seg(255, L'd');
+  for (int i = 0; i < 16; ++i) {
+    deep_dir.push_back(L'\\');
+    deep_dir.append(seg);
+    fs->SeedDirectory(deep_dir);
+  }
+  ASSERT_EQ(deep_dir.size() * sizeof(wchar_t), 8192u);
+  fs->SeedFile(L"\\root_target_src.txt", std::vector<uint8_t>{'x'});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring nt_root = L"\\??\\" + mount.mount_point();
+  while (!nt_root.empty() && nt_root.back() == L'\\') {
+    nt_root.pop_back();
+  }
+
+  // Open the 8192-byte directory via verbatim NT path so Object Manager does
+  // not reject Win32 MAX_PATH.
+  const std::wstring deep_nt = nt_root + deep_dir;
+  auto dir_res = fstest::core::NtCreateFilePath(
+      deep_nt, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_DIRECTORY, kShareAll, nt::kFileOpen,
+      nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(dir_res.status, STATUS_SUCCESS) << FormatNtStatus(dir_res.status);
+  ASSERT_TRUE(dir_res.value.has_value());
+
+  // Positive control: a short relative create under the nested directory
+  // succeeds cleanly.
+  {
+    auto ok_res = fstest::core::NtCreateFilePath(
+        L"ok.txt", FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileCreate,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/dir_res.value->get());
+    ASSERT_EQ(ok_res.status, STATUS_SUCCESS) << FormatNtStatus(ok_res.status);
+    ASSERT_TRUE(ok_res.value.has_value());
+  }
+
+  // Build multi-component relative leaves (<= 255 chars per component, never
+  // ending in '\\') so Object Manager forwards the counted UNICODE_STRING.
+  auto make_relative_leaf = [](size_t target_chars, wchar_t fill) {
+    std::wstring leaf;
+    leaf.reserve(target_chars);
+    while (leaf.size() < target_chars) {
+      if (!leaf.empty()) {
+        leaf.push_back(L'\\');
+      }
+      const size_t rem = target_chars - leaf.size();
+      size_t chunk = (rem > 255u) ? 255u : rem;
+      if (rem == 256u) {
+        // Avoid leaving 1 char remaining (which would become a trailing '\\').
+        chunk = 254u;
+      }
+      leaf.append(chunk, fill);
+    }
+    return leaf;
+  };
+
+  // Exact 65536-byte composition: 8192 (base) + 2 ('\\') + 57342 (28671 chars)
+  // = 65536 bytes (would wrap to USHORT 0 without bounds validation).
+  const std::wstring leaf_exact_wrap = make_relative_leaf(28671u, L'x');
+  ASSERT_EQ(leaf_exact_wrap.back(), L'x');
+  ASSERT_EQ(deep_dir.size() * sizeof(wchar_t) + sizeof(wchar_t) +
+                leaf_exact_wrap.size() * sizeof(wchar_t),
+            65536u);
+  auto wrap_res = fstest::core::NtCreateFilePath(
+      leaf_exact_wrap, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/dir_res.value->get());
+  EXPECT_FALSE(wrap_res.value.has_value());
+  EXPECT_EQ(wrap_res.status, STATUS_OBJECT_NAME_INVALID)
+      << FormatNtStatus(wrap_res.status);
+
+  // 65538-byte composition (would wrap to USHORT 2).
+  const std::wstring leaf_over_wrap = make_relative_leaf(28672u, L'y');
+  ASSERT_EQ(leaf_over_wrap.back(), L'y');
+  ASSERT_EQ(deep_dir.size() * sizeof(wchar_t) + sizeof(wchar_t) +
+                leaf_over_wrap.size() * sizeof(wchar_t),
+            65538u);
+  auto over_res = fstest::core::NtCreateFilePath(
+      leaf_over_wrap, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+      /*root_directory=*/dir_res.value->get());
+  EXPECT_FALSE(over_res.value.has_value());
+  EXPECT_EQ(over_res.status, STATUS_OBJECT_NAME_INVALID)
+      << FormatNtStatus(over_res.status);
+
+  // Relative rename with RootDirectory preserves the directory prefix.
+  {
+    auto src_h = fstest::core::NtCreateFilePath(
+        L"ok.txt", DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert,
+        /*root_directory=*/dir_res.value->get());
+    ASSERT_EQ(src_h.status, STATUS_SUCCESS) << FormatNtStatus(src_h.status);
+    auto ren = fstest::core::SetRenameInfo(src_h.value->get(), L"renamed.txt",
+                                           dir_res.value->get(),
+                                           /*replace_if_exists=*/false);
+    EXPECT_EQ(ren.status, STATUS_SUCCESS) << FormatNtStatus(ren.status);
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(fs->ReadNodeBytes(deep_dir + L"\\renamed.txt", &bytes));
+    EXPECT_FALSE(fs->ReadNodeBytes(deep_dir + L"\\ok.txt", &bytes));
+  }
+
+  // Renaming onto the volume root triggers SL_OPEN_TARGET_DIRECTORY on L"\\",
+  // which must fail with STATUS_INVALID_PARAMETER per [MS-FSA 2.1.5.1.2].
+  {
+    const std::wstring src_nt = nt_root + L"\\root_target_src.txt";
+    auto src_h = fstest::core::NtCreateFilePath(
+        src_nt, DELETE | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_EQ(src_h.status, STATUS_SUCCESS) << FormatNtStatus(src_h.status);
+    const std::wstring root_nt = nt_root + L"\\";
+    auto ren_root = fstest::core::SetRenameInfo(src_h.value->get(), root_nt,
+                                                /*root_dir=*/nullptr,
+                                                /*replace_if_exists=*/false);
+    EXPECT_EQ(ren_root.status, STATUS_INVALID_PARAMETER)
+        << FormatNtStatus(ren_root.status);
+  }
+
+  dir_res.value.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

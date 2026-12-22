@@ -90,6 +90,45 @@ size_t DokanCoreFindUncServerPrefixChars(const uint16_t *unc, size_t unc_chars);
 size_t DokanCoreUncStripLengthChars(const uint16_t *path, size_t path_chars,
                                     const uint16_t *unc, size_t unc_chars);
 
+// Plans a relative path composition `base` + optional `\` + `leaf` in counted
+// UTF-16 byte lengths.
+// - Rejects NULL outputs, odd byte lengths, NULL non-empty spans, empty `base`,
+//   absolute `leaf` (`leaf[0] == '\\'`), and any composed length exceeding
+//   65534 bytes (`UINT16_MAX - 1`, the maximum even `UNICODE_STRING.Length`).
+// - Preserves `base` in full (including `\` when `base` is the volume root).
+// - Sets `*insert_separator = true` when `leaf` is non-empty, `leaf[0] != ':'`,
+//   and `base` does not already end with `\`.
+// Zeroes outputs on failure.
+bool DokanCorePlanRelativeName(const uint16_t *base, size_t base_bytes,
+                               const uint16_t *leaf, size_t leaf_bytes,
+                               bool *insert_separator, size_t *joined_bytes);
+
+// Validates a counted UTF-16 create path (`path`, `path_bytes` bytes) after
+// prefix normalization:
+// - Rejects NULL, empty, odd byte lengths, and lengths > 65534 bytes.
+// - Rejects any embedded NUL code unit (`0x0000`).
+// - Rejects any consecutive backslash pair (`\\`).
+bool DokanCoreValidateCreatePath(const uint16_t *path, size_t path_bytes);
+
+// Returns the canonical FCB-key byte length for a counted UTF-16 path with
+// alternate streams enabled by trimming a redundant trailing case-insensitive
+// `::$DATA` (default data stream) or `:<stream>:$DATA` type suffix (`:$DATA`),
+// including volume-root forms (`\::$DATA` -> `\`, `\:ads:$DATA` -> `\:ads`).
+// Leaves non-matching, malformed, odd-length, NULL, single-colon, non-`$DATA`
+// stream types, or non-root empty-component inputs (`\dir\::$DATA`) unchanged
+// (returning `path_bytes`).
+size_t DokanCoreTrimDefaultDataStream(const uint16_t *path, size_t path_bytes);
+
+// Computes the byte length of the parent directory prefix of a rooted counted
+// UTF-16 path (`path`, `path_bytes` bytes) without a trailing `\` (except for
+// the volume root `\`, which is 2 bytes).
+// - Rejects NULL outputs/inputs, empty or odd byte lengths, lengths > 65534
+//   bytes, non-rooted paths (`path[0] != '\\'`), and the volume root `\`.
+// - Ignores trailing `\` separators on the target component.
+// Zeroes `*parent_bytes` on failure.
+bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
+                         size_t *parent_bytes);
+
 #ifdef __cplusplus
 }
 #endif

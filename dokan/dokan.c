@@ -1104,9 +1104,9 @@ VOID CheckFileName(LPWSTR FileName) {
 }
 
 // Matches the volume root L"\\" and its default directory index aliases
-// (::$INDEX_ALLOCATION and :$I30:$INDEX_ALLOCATION, with or without the
-// leading '\\' that dokan3.sys omits on root-handle-relative opens). Named
-// $DATA streams on the root (e.g. L"\\:ads" or L":ads") return FALSE.
+// (::$INDEX_ALLOCATION and :$I30:$INDEX_ALLOCATION, with or without a leading
+// '\\' for defense-in-depth). Named $DATA streams on the root (e.g. L"\\:ads"
+// or L":ads") return FALSE.
 BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName) {
   if (FileName == NULL) {
     return FALSE;

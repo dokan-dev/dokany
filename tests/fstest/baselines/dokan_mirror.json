@@ -652,10 +652,6 @@
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock (#894)",
           "gap": "GAP-07"
         },
-        "NamingPathsTest.EmbeddedNulInNtFilenameRejected": {
-          "reason": "dokan3.sys preserves counted FileNameLength without rejecting embedded NUL, and dokan3.dll CheckFileName (dokan/dokan.c) plus DOKAN_OPERATIONS::ZwCreateFile (LPCWSTR) truncate the name at the first NUL instead of returning STATUS_OBJECT_NAME_INVALID",
-          "gap": "GAP-40"
-        },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
           "reason": "dokan3.dll DokanEndDispatchGetFileInformation (dokan/fileinfo.c) and DispatchSetInformation (dokan/setfile.c) do not implement FileCaseSensitiveInformation (returning STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"
@@ -671,10 +667,6 @@
         "NamingPathsTest.TrailingBackslashOnRegularFileFails": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
           "gap": "GAP-14"
-        },
-        "NamingPathsTest.VerbatimTripleLeadingBackslashRejected": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) and dokan3.dll CheckFileName (dokan/dokan.c) each strip one leading backslash, normalizing triple leading backslashes instead of returning STATUS_OBJECT_NAME_INVALID",
-          "gap": "GAP-41"
         },
         "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
           "reason": "MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) uses legacy FileRenameInformation (class 10) with FILE_RENAME_REPLACE_IF_EXISTS only and does not forward FILE_RENAME_IGNORE_READONLY_ATTRIBUTE via FileRenameInformationEx",
@@ -736,18 +728,6 @@
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) sets DOKAN_FCB_STATE_DELETE_PENDING only on the target file's FCB, so DokanCompleteQueryInformation overwrites FileStandardInformation.DeletePending with FALSE on open sibling named-stream handles",
           "gap": "GAP-37"
         },
-        "StreamsTest.HandleRelativeAlternateStreamOpenFromDefaultDataAlias": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) retains trailing '::$DATA' in Fcb->FileName and concatenates handle-relative ':rel_ads' verbatim as 'base::$DATA:rel_ads', failing with STATUS_OBJECT_NAME_INVALID",
-          "gap": "GAP-34"
-        },
-        "StreamsTest.MountRootHandleRelativeStreamFcbIdentity": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) drops the leading '\\' while keeping relatedFileName->Length on handle-relative mount-root ADS opens, storing L\":stream\\0\" in Vcb->FcbTable and splitting FCB identity from L\"\\:stream\" (#1472)",
-          "gap": "GAP-33"
-        },
-        "StreamsTest.MountRootHandleRelativeStreamRename": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) drops the leading '\\' on handle-relative mount-root ADS opens and PopulateRenameEventInformations (sys/fileinfo.c) treats L':' at index 0 as absent, breaking same-base stream rename (#1472)",
-          "gap": "GAP-33"
-        },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
           "reason": "Dokan does not unlink file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
           "gap": "GAP-21"
@@ -760,14 +740,6 @@
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess across handles (#894)",
           "gap": "GAP-07"
         },
-        "StreamsTest.StreamByteRangeLockSharedAcrossDataTypeAlias": {
-          "reason": "dokan3.sys does not strip trailing ':$DATA' / '::$DATA' when building Fcb->FileName (sys/create.c), splitting Vcb->FcbTable entries and kernel byte-range locks across stream-type aliases",
-          "gap": "GAP-34"
-        },
-        "StreamsTest.StreamDeletePendingSharedAcrossDataTypeAlias": {
-          "reason": "dokan3.sys does not strip trailing ':$DATA' / '::$DATA' when building Fcb->FileName (sys/create.c), splitting Vcb->FcbTable entries and DeletePending state across stream-type aliases",
-          "gap": "GAP-34"
-        },
         "StreamsTest.StreamGetFinalPathNameDos": {
           "reason": "GetFinalPathNameByHandleW(VOLUME_NAME_DOS) on alternate stream handle requires Mount Manager registration (/o)",
           "gap": "GAP-13"
@@ -775,10 +747,6 @@
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
           "gap": "GAP-13"
-        },
-        "StreamsTest.StreamRenameFromExplicitDataTypeAlias": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) scans backward for the last ':' in uncanonicalized Fcb->FileName, rewriting ':$DATA' / '::$DATA' instead of replacing the source stream component",
-          "gap": "GAP-34"
         },
         "StreamsTest.StreamRenameQualifiedSameFileTargetRejected": {
           "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) accepts fully qualified and directory-relative same-file stream rename targets instead of rejecting them",
