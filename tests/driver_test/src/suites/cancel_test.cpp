@@ -1348,16 +1348,15 @@ void RunCancelCreateBlockedInOplockBreak(bool verify_share_access_unwind) {
 
 // Known build-26100 (Windows Server 2025) guest hang tracked with
 // skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json. The
-// pinned-FCB share-access unwind check is isolated below under GAP-34.
+// pinned-FCB share-access unwind check is isolated in the test below.
 TEST(CancelSuite, CancelSynchronousCreateBlockedInOplockBreak) {
   RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/false);
 }
 
 // Verifies canceling a synchronous create parked in FsRtlOplockBreakH (before
-// IoUpdateShareAccess runs) leaves fcb->ShareAccess intact while a
-// metadata-only handle keeps the FCB alive. Tracked as GAP-34 in
-// baselines/dokan_driver.json; skipped strictly on build 26100 to avoid the
-// GAP-01 (#1496) guest hang until that issue is resolved.
+// share access is committed) leaves fcb->ShareAccess intact while a
+// metadata-only handle keeps the FCB alive. Skipped strictly on build 26100 to
+// avoid the GAP-01 (#1496) guest hang until that issue is resolved.
 TEST(CancelSuite,
      CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess) {
   const auto &os = fstest::core::GetOsInfo();
@@ -1370,6 +1369,187 @@ TEST(CancelSuite,
                     "oplock-break-wait create cancellation hang";
   }
   RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/true);
+}
+
+void AssertPinnedExclusiveReopenSucceeds(const std::wstring &nt_path,
+                                         fstest::core::UniqueHandle *holder,
+                                         fstest::core::UniqueHandle *second) {
+  auto pin_h =
+      OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!pin_h.ok()) {
+    RecordFatalSetupFailure();
+    FAIL() << "Failed to open metadata pin handle: "
+           << fstest::core::FormatNtStatus(pin_h.status);
+  }
+  if (second != nullptr) {
+    second->reset();
+  }
+  holder->reset();
+
+  auto excl_h =
+      OpenNtObject(nt_path, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                   /*share_access=*/0,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_EQ(excl_h.status, STATUS_SUCCESS)
+      << "Exclusive reopen while metadata handle pins FCB failed: "
+      << fstest::core::FormatNtStatus(excl_h.status);
+  if (excl_h.ok()) {
+    excl_h.value->reset();
+  }
+  pin_h.value->reset();
+}
+
+void RunOplockBreakRetryShareAccessCase(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    const wchar_t *rel_name, const wchar_t *normalized_name,
+    bool fail_retried_create, DWORD timeout_ms) {
+  const std::wstring path = mount.Path(rel_name);
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+
+  // Declare opener before holder/break_guard so early-ASSERT unwind releases
+  // the oplock before ~ScopedWorker() issues CancelSynchronousIo.
+  ScopedWorker opener(timeout_ms);
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+
+  auto failed_once = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  if (fail_retried_create) {
+    const DWORD self_pid = ::GetCurrentProcessId();
+    const std::wstring target_norm(normalized_name);
+    fs->SetHook(FsOp::kCreate, [failed_once, self_pid, target_norm](
+                                   const OpContext &ctx, NTSTATUS *status_out) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == target_norm &&
+          failed_once->fetch_add(1, std::memory_order_acq_rel) == 0) {
+        *status_out = STATUS_ACCESS_DENIED;
+        return true;
+      }
+      return false;
+    });
+  }
+
+  struct OpenerState {
+    std::wstring target;
+    fstest::core::UniqueHandle done;
+    fstest::core::UniqueHandle handle;
+    std::atomic<DWORD> err{ERROR_SUCCESS};
+  };
+  auto opener_st = std::make_shared<OpenerState>();
+  opener_st->target = path;
+  opener_st->done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(opener_st->done.valid());
+
+  ASSERT_TRUE(opener.Start([opener_st] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(::CreateFileW(
+        opener_st->target.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h.valid()) {
+      opener_st->err.store(::GetLastError(), std::memory_order_release);
+    } else {
+      opener_st->handle = std::move(h);
+      opener_st->err.store(ERROR_SUCCESS, std::memory_order_release);
+    }
+    ::SetEvent(opener_st->done.get());
+  }));
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), break_guard.req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+
+  bool ack_out_untouched = false;
+  const FsctlOutcome ack =
+      AckOplockToNone(holder.get(), timeout_ms, &ack_out_untouched);
+  ASSERT_NO_FATAL_FAILURE(AssertOplockAckToNoneOutput(ack, ack_out_untouched));
+
+  ASSERT_EQ(::WaitForSingleObject(opener_st->done.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  ASSERT_TRUE(opener.Join(timeout_ms));
+  fs->ClearHooks();
+
+  const DWORD err = opener_st->err.load(std::memory_order_acquire);
+  if (fail_retried_create) {
+    EXPECT_EQ(failed_once->load(std::memory_order_acquire), 1);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_ACCESS_DENIED))
+        << fstest::core::FormatWin32Error(err);
+    EXPECT_FALSE(opener_st->handle.valid());
+  } else {
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(err);
+    ASSERT_TRUE(opener_st->handle.valid());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(AssertPinnedExclusiveReopenSucceeds(
+      nt_path, &holder, &opener_st->handle));
+}
+
+// Verifies share access is committed only after FsRtlCheckOplock completes
+// synchronously: an acknowledged RWH->RH break where the retried create
+// succeeds (or fails in user mode) must neither double-count nor underflow
+// fcb->ShareAccess while a metadata-only handle pins the FCB.
+TEST(CancelSuite, RetriedCreateAfterOplockBreakPreservesShareAccess) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\share_ctrl.bin", std::vector<uint8_t>(kBlockSize, 0x21u));
+  fs->SeedFile(L"\\share_retry_ok.bin",
+               std::vector<uint8_t>(kBlockSize, 0x22u));
+  fs->SeedFile(L"\\share_retry_fail.bin",
+               std::vector<uint8_t>(kBlockSize, 0x23u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Control: no oplock held; two data handles open and close while pinned.
+  {
+    SCOPED_TRACE("no_oplock_control");
+    const std::wstring path = mount.Path(L"share_ctrl.bin");
+    const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+    fstest::core::UniqueHandle h1(
+        ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueHandle h2(
+        ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h2.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(
+        AssertPinnedExclusiveReopenSucceeds(nt_path, &h1, &h2));
+  }
+
+  {
+    SCOPED_TRACE("acknowledged_rwh_break_retry_succeeds");
+    ASSERT_NO_FATAL_FAILURE(RunOplockBreakRetryShareAccessCase(
+        fs, mount, L"share_retry_ok.bin", L"\\SHARE_RETRY_OK.BIN",
+        /*fail_retried_create=*/false, timeout_ms));
+  }
+
+  {
+    SCOPED_TRACE("acknowledged_rwh_break_retry_fails");
+    ASSERT_NO_FATAL_FAILURE(RunOplockBreakRetryShareAccessCase(
+        fs, mount, L"share_retry_fail.bin", L"\\SHARE_RETRY_FAIL.BIN",
+        /*fail_retried_create=*/true, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_oplock_retry_share.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 // Known build-26100 (Windows Server 2025) guest hang tracked with

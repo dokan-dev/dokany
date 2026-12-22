@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "network.h"
 #include "util/fcb.h"
 #include "util/str.h"
+#include "core/path_rules.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DokanDispatchCreate)
@@ -117,75 +118,199 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
   return STATUS_SUCCESS;
 }
 
-// Creates a buffer from DokanAlloc() containing
-// the parent dir of file/dir pointed to by fileName.
-// the buffer IS null terminated
-// in *parentDirLength returns length in bytes of string (not counting null
-// terminator)
-// fileName MUST be null terminated
-// if last char of fileName is \, then it is ignored but a slash
-// is appened to the returned path
+// Creates a NUL-terminated buffer from DokanAllocZero() containing the parent
+// directory of the rooted counted path `fileName` (`fileNameLength` bytes).
+// Trailing `\` separators on the target component are ignored and the returned
+// parent omits any trailing `\` (except for the volume root `\`).
 //
-//  e.g. \foo\bar.txt becomes \foo
-//       \foo\bar\ bcomes \foo\
+//  e.g. \foo\bar.txt -> \foo
+//       \foo\bar\    -> \foo
+//       \foo         -> \
 //
-// if there is no parent, then it return STATUS_ACCESS_DENIED
-// if DokanAlloc() fails, then it returns STATUS_INSUFFICIENT_RESOURCES
-// otherwise returns STATUS_SUCCESS
+// Returns STATUS_INVALID_PARAMETER if there is no parent (e.g. volume root `\`,
+// per [MS-FSA 2.1.5.1.2]) or the input is malformed,
+// STATUS_INSUFFICIENT_RESOURCES on allocation failure, or STATUS_SUCCESS.
 
-NTSTATUS DokanGetParentDir(__in const WCHAR *fileName, __out WCHAR **parentDir,
-                           __out ULONG *parentDirLength) {
-  // first check if there is a parent
-
-  LONG len = (LONG)wcslen(fileName);
-
-  LONG i;
-
-  BOOLEAN trailingSlash;
+static NTSTATUS DokanGetParentDir(__in_bcount(fileNameLength)
+                                      const WCHAR *fileName,
+                                  __in ULONG fileNameLength,
+                                  __out WCHAR **parentDir,
+                                  __out ULONG *parentDirLength) {
+  size_t parentBytes = 0;
 
   *parentDir = NULL;
   *parentDirLength = 0;
 
-  if (len < 1) {
+  if (!DokanCoreParentSpan((const uint16_t *)fileName, fileNameLength,
+                           &parentBytes)) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  if (!wcscmp(fileName, L"\\"))
-    return STATUS_ACCESS_DENIED;
-
-  trailingSlash = fileName[len - 1] == '\\';
-
-  *parentDir = (WCHAR *)DokanAllocZero((len + 1) * sizeof(WCHAR));
-
-  if (!*parentDir)
+  *parentDir = (WCHAR *)DokanAllocZero(parentBytes + sizeof(WCHAR));
+  if (*parentDir == NULL) {
     return STATUS_INSUFFICIENT_RESOURCES;
-
-  RtlStringCchCopyW(*parentDir, len, fileName);
-
-  for (i = len - 1; i >= 0; i--) {
-    if ((*parentDir)[i] == '\\') {
-      if (i == len - 1 && trailingSlash) {
-        continue;
-      }
-      (*parentDir)[i] = 0;
-      break;
-    }
   }
 
-  if (i <= 0) {
-    i = 1;
-    (*parentDir)[0] = '\\';
-    (*parentDir)[1] = 0;
-  }
-
-  *parentDirLength = i * sizeof(WCHAR);
-  if (trailingSlash && i > 1) {
-    (*parentDir)[i] = '\\';
-    (*parentDir)[i + 1] = 0;
-    *parentDirLength += sizeof(WCHAR);
-  }
-
+  RtlCopyMemory(*parentDir, fileName, parentBytes);
+  *parentDirLength = (ULONG)parentBytes;
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanBuildCreateFileName(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in_opt const UNICODE_STRING *RelatedFileName, __out PWCHAR *OutFileName,
+    __out ULONG *OutFileNameLength) {
+  BOOLEAN needBackSlashAfterRelatedFile = FALSE;
+  ULONG fileNameLength = 0;
+
+  *OutFileName = NULL;
+  *OutFileNameLength = 0;
+
+  if (RelatedFileName != NULL) {
+    if (FileObject->FileName.Length >= sizeof(WCHAR) &&
+        FileObject->FileName.Buffer != NULL &&
+        FileObject->FileName.Buffer[0] == L'\\') {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "When RelatedFileObject is specified, the file name should "
+          "be relative path");
+      return STATUS_INVALID_PARAMETER;
+    }
+
+    bool insertSeparator = false;
+    size_t joinedBytes = 0;
+    if (!DokanCorePlanRelativeName(
+            (const uint16_t *)RelatedFileName->Buffer, RelatedFileName->Length,
+            (const uint16_t *)FileObject->FileName.Buffer,
+            FileObject->FileName.Length, &insertSeparator, &joinedBytes)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Invalid or overlong relative file name composition "
+                         "(RelatedLength=%hu, FileNameLength=%hu)",
+                         RelatedFileName->Length, FileObject->FileName.Length);
+      return STATUS_OBJECT_NAME_INVALID;
+    }
+    needBackSlashAfterRelatedFile = (BOOLEAN)insertSeparator;
+    fileNameLength = (ULONG)joinedBytes;
+  } else {
+    if (FileObject->FileName.Length > 0 &&
+        FileObject->FileName.Buffer == NULL) {
+      return STATUS_OBJECT_NAME_INVALID;
+    }
+    fileNameLength = FileObject->FileName.Length;
+  }
+
+  // don't open file like stream
+  if (!RequestContext->Dcb->UseAltStream &&
+      DokanSearchUnicodeStringChar(&FileObject->FileName, L':') != -1) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Alternate stream");
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // "+ sizeof(WCHAR)" is for the trailing NUL character.
+  PWCHAR fileName = DokanAllocZero(fileNameLength + sizeof(WCHAR));
+  if (fileName == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Can't allocatePool for fileName");
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  if (RelatedFileName != NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "RelatedFileName=\"%wZ\"",
+                       RelatedFileName);
+    RtlCopyMemory(fileName, RelatedFileName->Buffer, RelatedFileName->Length);
+    if (needBackSlashAfterRelatedFile) {
+      fileName[RelatedFileName->Length / sizeof(WCHAR)] = L'\\';
+    }
+    if (FileObject->FileName.Length > 0) {
+      RtlCopyMemory((PCHAR)fileName + RelatedFileName->Length +
+                        (needBackSlashAfterRelatedFile ? sizeof(WCHAR) : 0),
+                    FileObject->FileName.Buffer, FileObject->FileName.Length);
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext, "Absolute FileName=\"%ls\"", fileName);
+  } else if (FileObject->FileName.Length > 0) {
+    RtlCopyMemory(fileName, FileObject->FileName.Buffer,
+                  FileObject->FileName.Length);
+  }
+
+  // Remove possible UNCName prefix
+  DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
+
+  if (!DokanCoreValidateCreatePath((const uint16_t *)fileName,
+                                   fileNameLength)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejected malformed create path (Length=%lu)",
+                       fileNameLength);
+    DokanFree(fileName);
+    return STATUS_OBJECT_NAME_INVALID;
+  }
+
+  // Strip a single trailing backslash only after validation so consecutive
+  // trailing backslashes (e.g. \dir\\ or \\\ root) are rejected first.
+  if (fileNameLength > sizeof(WCHAR) &&
+      fileName[fileNameLength / sizeof(WCHAR) - 1] == L'\\') {
+    fileNameLength -= sizeof(WCHAR);
+    fileName[fileNameLength / sizeof(WCHAR)] = L'\0';
+  }
+
+  *OutFileName = fileName;
+  *OutFileNameLength = fileNameLength;
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN DokanDoesFcbMatchAliasKey(__in PDokanDCB Dcb, __in PDokanFCB Fcb,
+                                         __in_bcount(FileNameLength)
+                                             PWCHAR FileName,
+                                         __in ULONG FileNameLength) {
+  size_t canonicalLength = DokanCoreTrimDefaultDataStream(
+      (const uint16_t *)FileName, FileNameLength);
+  UNICODE_STRING expectedKey =
+      DokanWrapUnicodeString(FileName, (USHORT)canonicalLength);
+  return RtlEqualUnicodeString(
+      &Fcb->FileName, &expectedKey,
+      !(Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE));
+}
+
+static NTSTATUS DokanAcquireCreateFcb(
+    __in PREQUEST_CONTEXT RequestContext, __inout PWCHAR *FileName,
+    __in ULONG FileNameLength, __out PDokanFCB *OutFcb,
+    __out BOOLEAN *OutUseOriginalFileNameForEvent) {
+  *OutFcb = NULL;
+  *OutUseOriginalFileNameForEvent = FALSE;
+
+  if (RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) {
+    PWCHAR parentDir = NULL;
+    ULONG parentDirLength = 0;
+    NTSTATUS status = DokanGetParentDir(*FileName, FileNameLength, &parentDir,
+                                        &parentDirLength);
+    if (status != STATUS_SUCCESS) {
+      return status;
+    }
+    *OutUseOriginalFileNameForEvent = TRUE;
+    *OutFcb = DokanGetFCB(RequestContext, parentDir, (USHORT)parentDirLength);
+    return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  size_t canonicalLength = FileNameLength;
+  if (RequestContext->Dcb->UseAltStream) {
+    canonicalLength = DokanCoreTrimDefaultDataStream(
+        (const uint16_t *)*FileName, FileNameLength);
+  }
+  if (canonicalLength < FileNameLength) {
+    PWCHAR canonicalFcbName =
+        (PWCHAR)DokanAllocZero(canonicalLength + sizeof(WCHAR));
+    if (canonicalFcbName == NULL) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(canonicalFcbName, *FileName, canonicalLength);
+    *OutUseOriginalFileNameForEvent = TRUE;
+    *OutFcb =
+        DokanGetFCB(RequestContext, canonicalFcbName, (USHORT)canonicalLength);
+    return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  PWCHAR fcbOwnedName = *FileName;
+  *FileName = NULL;
+  *OutFcb = DokanGetFCB(RequestContext, fcbOwnedName, (USHORT)FileNameLength);
+  return (*OutFcb != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 /*
@@ -372,10 +497,7 @@ Return Value:
   PDokanFCB relatedFcb = NULL;
   PDokanCCB ccb = NULL;
   PWCHAR fileName = NULL;
-  PWCHAR parentDir = NULL; // for SL_OPEN_TARGET_DIRECTORY
-  ULONG parentDirLength = 0;
-  BOOLEAN needBackSlashAfterRelatedFile = FALSE;
-  BOOLEAN alternateDataStreamOfRootDir = FALSE;
+  BOOLEAN useOriginalFileNameForEvent = FALSE;
   ULONG securityDescriptorSize = 0;
   ULONG alignedEventContextSize = 0;
   ULONG alignedObjectNameSize =
@@ -386,7 +508,7 @@ Return Value:
   PUNICODE_STRING relatedFileName = NULL;
   PSECURITY_DESCRIPTOR newFileSecurityDescriptor = NULL;
   BOOLEAN openRequiringOplock = FALSE;
-  BOOLEAN unwindShareAccess = FALSE;
+  BOOLEAN checkedShareAccess = FALSE;
   BOOLEAN eventContextConsumed = FALSE;
   DWORD disposition = 0;
   BOOLEAN fcbLocked = FALSE;
@@ -578,83 +700,12 @@ Return Value:
       __leave;
     }
 
-    if (fileObject->FileName.Length > sizeof(WCHAR) &&
-        fileObject->FileName
-                .Buffer[fileObject->FileName.Length / sizeof(WCHAR) - 1] ==
-            L'\\') {
-      fileObject->FileName.Length -= sizeof(WCHAR);
-    }
-
-    fileNameLength = fileObject->FileName.Length;
-    if (relatedFileName != NULL) {
-      fileNameLength += relatedFileName->Length;
-
-      if (fileObject->FileName.Length > 0 &&
-          fileObject->FileName.Buffer[0] == '\\') {
-        DOKAN_LOG_FINE_IRP(
-            RequestContext,
-            "When RelatedFileObject is specified, the file name should "
-            "be relative path");
-        status = STATUS_INVALID_PARAMETER;
-        __leave;
-      }
-      if (relatedFileName->Length > 0 && fileObject->FileName.Length > 0 &&
-          relatedFileName->Buffer[relatedFileName->Length / sizeof(WCHAR) -
-                                  1] != '\\' && fileObject->FileName.Buffer[0] != ':') {
-        needBackSlashAfterRelatedFile = TRUE;
-        fileNameLength += sizeof(WCHAR);
-      }
-      // for if we're trying to open a file that's actually an alternate data
-      // stream of the root dircetory as in "\:foo"
-      // in this case we won't prepend relatedFileName to the file name
-      if (relatedFileName->Length / sizeof(WCHAR) == 1 &&
-          fileObject->FileName.Length > 0 &&
-          relatedFileName->Buffer[0] == '\\' &&
-          fileObject->FileName.Buffer[0] == ':') {
-        alternateDataStreamOfRootDir = TRUE;
-      }
-    }
-
-    // don't open file like stream
-    if (!RequestContext->Dcb->UseAltStream &&
-        DokanSearchUnicodeStringChar(&fileObject->FileName, L':') != -1) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Alternate stream");
-      status = STATUS_INVALID_PARAMETER;
+    status =
+        DokanBuildCreateFileName(RequestContext, fileObject, relatedFileName,
+                                 &fileName, &fileNameLength);
+    if (!NT_SUCCESS(status)) {
       __leave;
     }
-
-    // this memory is freed by DokanGetFCB if needed
-    // "+ sizeof(WCHAR)" is for the last NULL character
-    fileName = DokanAllocZero(fileNameLength + sizeof(WCHAR));
-    if (fileName == NULL) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Can't allocatePool for fileName");
-      status = STATUS_INSUFFICIENT_RESOURCES;
-      __leave;
-    }
-
-    if (relatedFileName != NULL && !alternateDataStreamOfRootDir) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "RelatedFileName=\"%wZ\"", relatedFileName);
-
-      // copy the file name of related file object
-      RtlCopyMemory(fileName, relatedFileName->Buffer, relatedFileName->Length);
-
-      if (needBackSlashAfterRelatedFile) {
-        ((PWCHAR)fileName)[relatedFileName->Length / sizeof(WCHAR)] = '\\';
-      }
-      // copy the file name of fileObject
-      RtlCopyMemory((PCHAR)fileName + relatedFileName->Length +
-                        (needBackSlashAfterRelatedFile ? sizeof(WCHAR) : 0),
-                    fileObject->FileName.Buffer, fileObject->FileName.Length);
-      DOKAN_LOG_FINE_IRP(RequestContext, "Absolute FileName=\"%ls\"", fileName);
-    } else {
-      // if related file object is not specified, copy the file name of file
-      // object
-      RtlCopyMemory(fileName, fileObject->FileName.Buffer,
-                    fileObject->FileName.Length);
-    }
-
-    // Remove possible UNCName prefix
-    DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
 
     // Fail if device is read-only and request involves a write operation
     if (IS_DEVICE_READ_ONLY(RequestContext->DeviceObject) &&
@@ -666,7 +717,6 @@ Return Value:
 
       DOKAN_LOG_FINE_IRP(RequestContext, "Media is write protected");
       status = STATUS_MEDIA_WRITE_PROTECTED;
-      DokanFree(fileName);
       __leave;
     }
 
@@ -680,25 +730,22 @@ Return Value:
         fcb = ccb->Fcb;
         OplockDebugRecordFlag(fcb, DOKAN_OPLOCK_DEBUG_CREATE_RETRIED);
         allocateCcb = FALSE;
-        DokanFree(fileName);
-        fileName = NULL;
+        if (RequestContext->Dcb->UseAltStream &&
+            !(RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) &&
+            DokanCoreTrimDefaultDataStream((const uint16_t *)fileName,
+                                           fileNameLength) < fileNameLength) {
+          useOriginalFileNameForEvent = TRUE;
+        } else {
+          DokanFree(fileName);
+          fileName = NULL;
+        }
       }
     }
     if (allocateCcb) {
       // Allocate an FCB or find one in the open list.
-      if (RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) {
-        status = DokanGetParentDir(fileName, &parentDir, &parentDirLength);
-        if (status != STATUS_SUCCESS) {
-          DokanFree(fileName);
-          fileName = NULL;
-          __leave;
-        }
-        fcb = DokanGetFCB(RequestContext, parentDir, (USHORT)parentDirLength);
-      } else {
-        fcb = DokanGetFCB(RequestContext, fileName, (USHORT)fileNameLength);
-      }
-      if (fcb == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
+      status = DokanAcquireCreateFcb(RequestContext, &fileName, fileNameLength,
+                                     &fcb, &useOriginalFileNameForEvent);
+      if (!NT_SUCCESS(status)) {
         __leave;
       }
       DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
@@ -722,6 +769,36 @@ Return Value:
 
     fcbLocked = TRUE;
     DokanFCBLockRW(fcb);
+
+    if (allocateCcb && useOriginalFileNameForEvent &&
+        !(RequestContext->IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) &&
+        !DokanDoesFcbMatchAliasKey(RequestContext->Dcb, fcb, fileName,
+                                   fileNameLength)) {
+      // Another handle renamed this FCB between DokanGetFCB and DokanFCBLockRW;
+      // re-resolve once so we never dispatch an explicit :$DATA path against a
+      // renamed FCB.
+      DokanFCBUnlock(fcb);
+      fcbLocked = FALSE;
+      DokanFreeFCB(RequestContext->Vcb, fcb);
+      fcb = NULL;
+      status = DokanAcquireCreateFcb(RequestContext, &fileName, fileNameLength,
+                                     &fcb, &useOriginalFileNameForEvent);
+      if (!NT_SUCCESS(status)) {
+        __leave;
+      }
+      if (fcb->UncleanCount != 0 && disposition == FILE_CREATE) {
+        status = STATUS_OBJECT_NAME_COLLISION;
+        __leave;
+      }
+      fcbLocked = TRUE;
+      DokanFCBLockRW(fcb);
+      if (useOriginalFileNameForEvent &&
+          !DokanDoesFcbMatchAliasKey(RequestContext->Dcb, fcb, fileName,
+                                     fileNameLength)) {
+        status = STATUS_OBJECT_NAME_NOT_FOUND;
+        __leave;
+      }
+    }
 
     if (RequestContext->IrpSp->Flags & SL_OPEN_PAGING_FILE) {
       // Paging file is not supported
@@ -811,8 +888,9 @@ Return Value:
     eventLength = alignedEventContextSize + securityDescriptorSize;
     eventLength += alignedObjectNameSize;
     eventLength += alignedObjectTypeNameSize;
-    eventLength += (parentDir ? fileNameLength : fcb->FileName.Length) +
-                   sizeof(WCHAR); // add WCHAR for NULL
+    eventLength +=
+        (useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length) +
+        sizeof(WCHAR);  // add WCHAR for NULL
 
     eventContext =
         AllocateEventContext(RequestContext, eventLength, ccb);
@@ -906,7 +984,7 @@ Return Value:
     eventContext->Operation.Create.ShareAccess =
         RequestContext->IrpSp->Parameters.Create.ShareAccess;
     eventContext->Operation.Create.FileNameLength =
-        parentDir ? fileNameLength : fcb->FileName.Length;
+        useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length;
     eventContext->Operation.Create.FileNameOffset =
         (ULONG)(((char *)eventContext + alignedEventContextSize +
                  securityDescriptorSize + alignedObjectNameSize +
@@ -977,13 +1055,15 @@ Return Value:
 
     // copy the file name
 
-    RtlCopyMemory(((char *)&eventContext->Operation.Create +
-                   eventContext->Operation.Create.FileNameOffset),
-                  parentDir ? fileName : fcb->FileName.Buffer,
-                  parentDir ? fileNameLength : fcb->FileName.Length);
+    RtlCopyMemory(
+        ((char *)&eventContext->Operation.Create +
+         eventContext->Operation.Create.FileNameOffset),
+        useOriginalFileNameForEvent ? fileName : fcb->FileName.Buffer,
+        useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length);
     *(PWCHAR)((char *)&eventContext->Operation.Create +
               eventContext->Operation.Create.FileNameOffset +
-              (parentDir ? fileNameLength : fcb->FileName.Length)) = 0;
+              (useOriginalFileNameForEvent ? fileNameLength
+                                           : fcb->FileName.Length)) = 0;
 
     // The FCB lock used to be released here, but that creates a race condition
     // with oplock allocation, which is done lazily during calls like
@@ -1016,8 +1096,10 @@ Return Value:
       //  sharing.
       //
 
-      // DokanCheckShareAccess() will update the share access in the fcb if
-      // the operation is allowed to go forward
+      // DokanCheckShareAccess() validates share access with Update=FALSE.
+      // Share access is committed to fcb->ShareAccess after oplock checks
+      // complete synchronously so a create parked in FsRtlCheckOplock does not
+      // double-count or self-conflict on retry.
 
       status = DokanCheckShareAccess(
           RequestContext, fileObject, fcb,
@@ -1145,15 +1227,8 @@ Return Value:
           __leave;
         }
       }
-      IoUpdateShareAccess(fileObject, &fcb->ShareAccess);
-    } else {
-      IoSetShareAccess(
-          eventContext->Operation.Create.SecurityContext.DesiredAccess,
-          eventContext->Operation.Create.ShareAccess, fileObject,
-          &fcb->ShareAccess);
+      checkedShareAccess = TRUE;
     }
-
-    unwindShareAccess = TRUE;
 
     //  Now check that we can continue based on the oplock state of the
     //  file.  If there are no open handles yet in addition to this new one
@@ -1244,6 +1319,21 @@ Return Value:
       }
     }
 
+    // Commit share access only after oplock checks complete synchronously so
+    // parked creates never leave stale or duplicate reservations in
+    // fcb->ShareAccess.
+    if (!ccb->ShareAccessAdded) {
+      if (checkedShareAccess) {
+        IoUpdateShareAccess(fileObject, &fcb->ShareAccess);
+      } else {
+        IoSetShareAccess(
+            eventContext->Operation.Create.SecurityContext.DesiredAccess,
+            eventContext->Operation.Create.ShareAccess, fileObject,
+            &fcb->ShareAccess);
+      }
+      ccb->ShareAccessAdded = TRUE;
+    }
+
     // register this IRP to waiting IPR list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
@@ -1263,9 +1353,8 @@ Return Value:
     if (!NT_SUCCESS(status)) {
       if (ccb != NULL) {
         DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
-      }
-      if (unwindShareAccess) {
-        IoRemoveShareAccess(fileObject, &fcb->ShareAccess);
+        ASSERT(!ccb->ShareAccessAdded || fcbLocked);
+        DokanRemoveShareAccessIfAdded(fileObject, ccb);
       }
     }
 
@@ -1317,9 +1406,9 @@ Return Value:
       }
     }
 
-    // If it's SL_OPEN_TARGET_DIRECTORY then
-    // the FCB takes ownership of parentDir instead of fileName
-    if (parentDir && fileName) {
+    // Free fileName when ownership was not transferred to DokanGetFCB (early
+    // exit, SL_OPEN_TARGET_DIRECTORY, or canonicalized :$DATA FCB key).
+    if (fileName != NULL) {
       DokanFree(fileName);
     }
   }
@@ -1411,8 +1500,8 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
     ccb->AtomicOplockRequestPending = FALSE;
   } else {
     DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
+    DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
     DokanFreeCCB(RequestContext, ccb);
-    IoRemoveShareAccess(RequestContext->IrpSp->FileObject, &fcb->ShareAccess);
     DokanFCBUnlock(fcb);
     DokanFreeFCB(RequestContext->Vcb, fcb);
     fcb = NULL;

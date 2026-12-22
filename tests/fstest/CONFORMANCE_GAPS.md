@@ -82,15 +82,11 @@ under `baselines/`.
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
 | [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
-| [GAP-33](#gap-33-handle-relative-mount-root-ads-fcb-key-and-stream-rename) | Handle-Relative Mount-Root ADS FCB Key and Stream Rename | `memfs`, `mirror` | Semantic Bug |
-| [GAP-34](#gap-34-data-stream-type-suffix-not-canonicalized-in-fcb-keys) | `:$DATA` Stream-Type Suffix Not Canonicalized in FCB Keys | `memfs`, `mirror` | Semantic Bug |
 | [GAP-35](#gap-35-qualified-and-relative-same-file-stream-rename-targets-accepted) | Qualified and Relative Same-File Stream Rename Targets Accepted | `memfs`, `mirror` | Semantic Bug |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-dirs-and-delete-pending-files) | `FILE_CREATE` Short-Circuit on Open Dirs and Delete-Pending Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
-| [GAP-40](#gap-40-embedded-nul-truncated-in-counted-nt-filenames) | Embedded NUL Truncated in Counted NT Filenames | `memfs`, `mirror` | Semantic Bug |
-| [GAP-41](#gap-41-verbatim-repeated-backslashes-accepted-on-create) | Verbatim Repeated Backslashes Accepted on Create | `memfs`, `mirror` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
 | [GAP-43](#gap-43-undefined-dispositionex-and-renameex-flag-bits-not-rejected) | Undefined DispositionEx and RenameEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
 | [GAP-44](#gap-44-mixed-case-subtree-rename-skips-dirty-unmapped-descendant-flush) | Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush | `memfs`, `mirror` | Semantic Bug |
@@ -871,11 +867,11 @@ a trailing backslash fails (`STATUS_OBJECT_NAME_INVALID` /
 `STATUS_NOT_A_DIRECTORY`).
 
 **Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c:560-565`) unconditionally strips a
-trailing `\` from `fileObject->FileName` before forwarding to userland or
-checking whether the target is a directory, allowing regular files to be opened
-or created with a trailing backslash on both `memfs` and `mirror`. Similarly,
-`PopulateRenameEventInformations` (`sys/fileinfo.c:522-526`) strips trailing
+`DokanBuildCreateFileName` (`sys/create.c`) unconditionally strips a trailing
+`\` from the copied create path after validation before forwarding to userland
+or checking whether the target is a directory, allowing regular files to be
+opened or created with a trailing backslash on both `memfs` and `mirror`.
+Similarly, `PopulateRenameEventInformations` (`sys/fileinfo.c`) strips trailing
 `\` characters unconditionally from `FileRenameInformation.FileName`, accepting
 simple same-directory (`RootDirectory == NULL`) regular-file renames ending in
 `\` instead of returning `STATUS_OBJECT_NAME_INVALID` (verified against NTFS on
@@ -1389,77 +1385,6 @@ on a build-`26100` host (re-verify with `--strict` once fixed).
   (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
   `skip_crash`)
 
-### GAP-33: Handle-Relative Mount-Root ADS FCB Key and Stream Rename
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-- **Tracking Issue:**
-  [#1472](https://github.com/dokan-dev/dokany/issues/1472)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] and
-[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], opening a named
-alternate data stream on the volume root handle-relative to a root handle
-(`RootDirectory = root_h`, `ObjectName = L":<stream>"`) must resolve to the
-same stream identity (including `FileNameInformation` starting with `\` without
-an embedded NUL, share-access reservation, byte-range locks, and `DeletePending`
-state) as an absolute `"\:<stream>"` open and support same-base stream rename
-(`":<new>"` with `RootDirectory == NULL`).
-
-**Observed Dokan Behavior:**
-In `DokanDispatchCreate` (`sys/create.c:569-634`), when `relatedFileName` is
-`L"\\"` and `fileObject->FileName` starts with `L':'`, `fileNameLength` still
-includes `relatedFileName->Length` (`sizeof(WCHAR)`) even though
-`alternateDataStreamOfRootDir = TRUE` skips copying the leading `'\\'`, storing
-`Fcb->FileName = L":stream\0"` (with a trailing embedded NUL) in
-`Vcb->FcbTable` instead of `L"\\:stream"`. As a result, handle-relative and
-absolute opens of the same mount-root stream map to distinct FCBs (breaking
-cross-path kernel identity, byte-range locks, and `DeletePending` sharing), and
-`PopulateRenameEventInformations` (`sys/fileinfo.c:536-542`) mistakes `L':'` at
-index `0` for "not found", appending the target stream name after the embedded
-NUL instead of replacing the stream suffix (tracked in #1472).
-
-**Covered Tests:**
-
-- `StreamsTest.MountRootHandleRelativeStreamFcbIdentity` (`memfs`, `mirror`)
-- `StreamsTest.MountRootHandleRelativeStreamRename` (`memfs`, `mirror`)
-
-### GAP-34: `:$DATA` Stream-Type Suffix Not Canonicalized in FCB Keys
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1 (Open of a File) and
-2.1.5.8 (Byte-Range Lock)][ms-fsa-events],
-[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp],
-[MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename], and
-[`ZwCreateFile`][wdk-zwcreatefile] (verified against NTFS on Windows 10 build
-19045 and Windows 11 build 26200), `"file:stream"` aliases `"file:stream:$DATA"`
-and `"file"` aliases `"file::$DATA"`. Both forms refer to the same open stream
-for byte-range locks and `DeletePending` propagation/clearing, support same-base
-stream renames from the explicit-type handle, and allow opening `":rel_ads"`
-relative to a `"file::$DATA"` handle.
-
-**Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c:578-644`) keeps any trailing `:$DATA` or
-`::$DATA` stream-type suffix verbatim in `Fcb->FileName` instead of stripping it
-to the canonical form used in `Vcb->FcbTable`. Opening shorthand and explicit
-forms therefore creates separate FCBs with independent `FileLock` and
-`DeletePending` state, concatenates handle-relative `":rel_ads"` onto
-`"base::$DATA"` as `"base::$DATA:rel_ads"` (failing with
-`STATUS_OBJECT_NAME_INVALID`), and causes `PopulateRenameEventInformations`
-(`sys/fileinfo.c:536-549`)—which scans backward for the final `L':'`—to replace
-`:$DATA` instead of the source stream name.
-
-**Covered Tests:**
-
-- `StreamsTest.HandleRelativeAlternateStreamOpenFromDefaultDataAlias`
-  (`memfs`, `mirror`)
-- `StreamsTest.StreamByteRangeLockSharedAcrossDataTypeAlias` (`memfs`, `mirror`)
-- `StreamsTest.StreamDeletePendingSharedAcrossDataTypeAlias` (`memfs`, `mirror`)
-- `StreamsTest.StreamRenameFromExplicitDataTypeAlias` (`memfs`, `mirror`)
-
 ### GAP-35: Qualified and Relative Same-File Stream Rename Targets Accepted
 
 - **Severity:** Semantic Bug
@@ -1476,7 +1401,7 @@ path (`\??\...\file:dst`) or a directory-relative path (`file:dst` with
 `STATUS_OBJECT_NAME_INVALID` on a default-stream handle.
 
 **Observed Dokan Behavior:**
-`PopulateRenameEventInformations` (`sys/fileinfo.c:528-578`) expands bare
+`PopulateRenameEventInformations` (`sys/fileinfo.c:553-610`) expands bare
 `":dst"` to `"\dir\file:dst"` and passes fully qualified
 (`targetFileObject->FileName`) and `RootDirectory`-relative (`file:dst`) targets
 through in the same serialized full-path format without rejecting colon-bearing
@@ -1598,59 +1523,6 @@ passes today by delegating share checks on backing NTFS handles.
 **Covered Tests:**
 
 - `CreateOpenTest.MaximumAllowedEnforcesShareMode` (`memfs`)
-
-### GAP-40: Embedded NUL Truncated in Counted NT Filenames
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [Naming Files, Paths, and Namespaces][win32-naming] and
-[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] (verified against NTFS on
-Windows 10 build 19045 and Windows 11 build 26200), an embedded `U+0000` inside
-a counted `UNICODE_STRING` object name passed to `NtCreateFile` fails with
-`STATUS_OBJECT_NAME_INVALID` on both `FILE_CREATE` and `FILE_OPEN` without
-creating or opening the prefix preceding the NUL.
-
-**Observed Dokan Behavior:**
-`DokanDispatchCreate` forwards the counted `FileNameLength` without rejecting
-embedded NUL characters, while `DOKAN_OPERATIONS::ZwCreateFile`
-(`dokan/dokan.h:741`) accepts only a NUL-terminated `LPCWSTR`. `CheckFileName`
-(`dokan/dokan.c:1002-1012`) and `HasLiteralDotOrDotDotSegment`
-(`dokan/create.c:117, 261`) inspect strings only up to the first `L'\0'`, so
-both `memfs` and `mirror` truncate the path at the embedded NUL instead of
-returning `STATUS_OBJECT_NAME_INVALID`.
-
-**Covered Tests:**
-
-- `NamingPathsTest.EmbeddedNulInNtFilenameRejected` (`memfs`, `mirror`)
-
-### GAP-41: Verbatim Repeated Backslashes Accepted on Create
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [Naming Files, Paths, and Namespaces][win32-naming] and
-[MS-FSA 2.1.5.1 (Open of a File)][ms-fsa-events] (verified against NTFS on
-Windows 10 build 19045 and Windows 11 build 26200), verbatim `\\?\` and native
-`\??\` paths containing empty components from interior double backslashes
-(`sub\\file`) or triple leading backslashes (`\\?\X:\\\...`) fail with
-`STATUS_OBJECT_NAME_INVALID` (Win32 `ERROR_INVALID_NAME`).
-
-**Observed Dokan Behavior:**
-For interior double backslashes, `split_path_segments`
-(`samples/dokan_memfs/memfs_helper.cpp:146-164`) skips arbitrary runs of path
-separators so `memfs` accepts `sub\\file` (while `mirror` rejects it via
-backing NTFS). For triple leading backslashes, `DokanDispatchCreate`
-(`sys/create.c:510-519`) strips one leading `\` and `CheckFileName`
-(`dokan/dokan.c:1002-1012`, invoked at `dokan/create.c:251`) strips a second
-leading `\`, normalizing `\\\...` into `\...` on both `memfs` and `mirror`.
-
-**Covered Tests:**
-
-- `NamingPathsTest.VerbatimInteriorDoubleBackslashRejected` (`memfs`)
-- `NamingPathsTest.VerbatimTripleLeadingBackslashRejected` (`memfs`, `mirror`)
 
 ### GAP-42: Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending
 

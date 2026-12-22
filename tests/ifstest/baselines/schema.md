@@ -55,6 +55,15 @@ Key principles:
 - **Cleanup warnings are tracked separately.** Empty-name `IfsTestRtl` records
   with status `4000000C` (`IFSTEST_INFO_PROBLEM_IN_CLEANUP`) are captured in
   `cleanup_warnings` rather than failing or masking individual test outcomes.
+- **Known HLK malformed failure normalization.** When HLK `ifstest.exe` emits a
+  blank `Test:` and blank `Group:` record with `Status: 00000000
+  (IFSTEST_SUCCESS)` and the exact `{Msg# oplocks!stinfbrk!18}` description
+  (with no duplicate fields and no `IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE`
+  hit), `scripts/ifstest_baseline.ps1` normalizes it to
+  `OpLocks.OplockSetInfoBreakTest` with reserved synthetic failure status
+  `E0000018` (`IFSTEST_MALFORMED_STINFBRK_18`). Raw (non-synthetic) blocks
+  carrying `E0000018` and all other blank or missing-name records still fail
+  closed as `malformed_blocks` with exit code `2`.
 - **Exact canonical test IDs only.** Every test ID must match
   `<Group>.<TestName>` (`^[A-Za-z0-9_]+\.[A-Za-z0-9_]+$`). Wildcards (`*`, `?`)
   and whitespace are rejected.

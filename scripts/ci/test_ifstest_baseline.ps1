@@ -786,6 +786,12 @@ if (`$n -eq 1) {
         'SystemText   :ABC123',
         'Description  :Process D failure',
         '',
+        'Test         :',
+        'Group        :',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'Description  :{Msg# oplocks!stinfbrk!18} Acknowledge of break from',
+        '              Batch Oplock to Level 2 did not return pending.',
+        '',
         'Test         :OpLocks',
         'Group        :OpLocks',
         'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)',
@@ -804,9 +810,67 @@ if (`$n -eq 1) {
         'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
     )
     $parsed = ConvertFrom-IfsTestOutput -OutputLines $sampleOutput
-    if ($parsed.Tests.Count -ne 7 -or $parsed.CleanupWarnings.Count -ne 1 -or
+    if ($parsed.Tests.Count -ne 8 -or $parsed.CleanupWarnings.Count -ne 1 -or
         $parsed.IncompleteGroups.Count -ne 0 -or $parsed.MalformedBlocks.Count -ne 0) {
         throw "ConvertFrom-IfsTestOutput counts mismatch: tests=$($parsed.Tests.Count) cleanups=$($parsed.CleanupWarnings.Count) incomplete=$($parsed.IncompleteGroups.Count)"
+    }
+    if (-not $parsed.TestsById.Contains('OpLocks.OplockSetInfoBreakTest') -or
+        $parsed.TestsById['OpLocks.OplockSetInfoBreakTest'].Passed -or
+        $parsed.TestsById['OpLocks.OplockSetInfoBreakTest'].FailureStatuses[0] -ne 'E0000018') {
+        throw 'OplockSetInfoBreakTest malformed stinfbrk!18 normalization failed'
+    }
+
+    # Negative/fail-closed checks for stinfbrk!18 normalization:
+    # (a) Different Msg# with blank Test/Group still lands in MalformedBlocks.
+    $badMsg = ConvertFrom-IfsTestOutput -OutputLines @(
+        'Test         :',
+        'Group        :',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'Description  :{Msg# oplocks!stinfbrk!19} Acknowledge of break from',
+        '              Batch Oplock to Level 2 did not return pending.'
+    )
+    if ($badMsg.MalformedBlocks.Count -ne 1 -or $badMsg.TestsById.Contains('OpLocks.OplockSetInfoBreakTest')) {
+        throw 'Non-stinfbrk!18 blank block must remain malformed'
+    }
+    # (b) Missing Group field (not explicitly blank Group:) still lands in MalformedBlocks.
+    $missingGroup = ConvertFrom-IfsTestOutput -OutputLines @(
+        'Test         :',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'Description  :{Msg# oplocks!stinfbrk!18} Acknowledge of break from',
+        '              Batch Oplock to Level 2 did not return pending.'
+    )
+    if ($missingGroup.MalformedBlocks.Count -ne 1 -or $missingGroup.TestsById.Contains('OpLocks.OplockSetInfoBreakTest')) {
+        throw 'Missing-Group stinfbrk!18 block must remain malformed'
+    }
+    # (c) Blank stinfbrk!18 block with CreateProc failure must stay unmaskable (never XFAIL).
+    $cpStinf = ConvertFrom-IfsTestOutput -OutputLines @(
+        'Test         :',
+        'Group        :',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        'SystemText   :IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE',
+        'Description  :{Msg# oplocks!stinfbrk!18} Acknowledge of break from',
+        '              Batch Oplock to Level 2 did not return pending.',
+        'Test         :OpLocks',
+        'Group        :OpLocks',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $stinfBaseline = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 20348 -Arch 'x64'
+    $evCpStinf = Invoke-IfsTestEvaluation -ParsedOutput $cpStinf -ResolvedBaseline $stinfBaseline -FailurePolicy 'warn' -IsFilteredRun
+    if ($evCpStinf.ExitCode -ne 1 -or -not $evCpStinf.Tests[0].Unmaskable) {
+        throw "stinfbrk!18 with CreateProc failure must remain unmaskable exit 1: exit=$($evCpStinf.ExitCode)"
+    }
+    # (d) Raw (non-synthetic) E0000018 on a named record must be rejected as malformed (exit 2).
+    $rawSynth = ConvertFrom-IfsTestOutput -OutputLines @(
+        'Test         :OplockSetInfoBreakTest',
+        'Group        :OpLocks',
+        'Status       :E0000018 (RAW_COLLISION)',
+        'Test         :OpLocks',
+        'Group        :OpLocks',
+        'Status       :40000006 (IFSTEST_INFO_END_OF_GROUP)'
+    )
+    $evRawSynth = Invoke-IfsTestEvaluation -ParsedOutput $rawSynth -ResolvedBaseline $stinfBaseline -FailurePolicy 'enforce' -IsFilteredRun
+    if ($rawSynth.MalformedBlocks.Count -ne 1 -or $evRawSynth.ExitCode -ne 2) {
+        throw "Raw E0000018 collision must fail closed as malformed exit 2: mal=$($rawSynth.MalformedBlocks.Count) exit=$($evRawSynth.ExitCode)"
     }
     if (-not $parsed.TestsById.Contains('Security.SetDaclSecurityTest') -or
         -not $parsed.TestsById['Security.SetDaclSecurityTest'].Passed) {

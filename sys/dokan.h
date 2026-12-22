@@ -928,9 +928,23 @@ typedef struct _DokanContextControlBlock {
   // request is backed out.
   BOOLEAN AtomicOplockRequestPending;
 
+  // Locking: DokanFCBLockRW(Fcb). TRUE iff this handle's share access has been
+  // added to Fcb->ShareAccess (via IoSetShareAccess or IoUpdateShareAccess) and
+  // has not yet been removed via IoRemoveShareAccess.
+  BOOLEAN ShareAccessAdded;
+
   // The process that created the CCB, for debugging purposes.
   HANDLE ProcessId;
 } DokanCCB, *PDokanCCB;
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held.
+static __inline VOID DokanRemoveShareAccessIfAdded(__in PFILE_OBJECT FileObject,
+                                                   __in PDokanCCB Ccb) {
+  if (Ccb->ShareAccessAdded) {
+    Ccb->ShareAccessAdded = FALSE;
+    IoRemoveShareAccess(FileObject, &Ccb->Fcb->ShareAccess);
+  }
+}
 
 //
 //  Retrieves the oplock structure embedded in FSRTL_ADVANCED_FCB_HEADER.
