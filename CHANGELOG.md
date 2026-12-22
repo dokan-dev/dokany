@@ -309,6 +309,22 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Count in-flight admitted `IRP_MJ_CREATE` requests
+  (`DokanFCB::PendingCreateCount` / `DokanCCB::PendingCreateCounted`) in
+  exclusive oplock grant checks (`DokanGetOplockRequestCount` in
+  `sys/fscontrol.c`) and concurrent create oplock evaluation
+  (`DokanEvaluateCreateOplockState` in `sys/create.c`), hand off to
+  `UncleanCount` atomically under exclusive `Fcb->MainResource` in
+  `DokanCompleteCreate` (and unwind on failure, cancel, timeout, or synchronous
+  registration errors), move `FsRtlCheckOplockEx(...,
+  OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY, ...)` ahead of share/oplock break
+  evaluation, preserve `FsRtlCheckOplock` error statuses (such as
+  `STATUS_CANNOT_BREAK_OPLOCK`) and `STATUS_OPLOCK_BREAK_IN_PROGRESS` through
+  `DokanCompleteCreate` for `FILE_COMPLETE_IF_OPLOCKED` opens (pruning
+  `LocksOplocksTest.OplockCompleteIfOplockedFlag` from the `memfs` and `mirror`
+  `fstest` baselines and `OpLocks.CompleteImmediatelyTest` from
+  `tests/ifstest/baselines/dokan_common.json`), and add `CancelSuite`
+  regression tests (#1456).
 - Kernel / Library / Testing - Re-validate oplock-retried `IRP_MJ_CREATE` FCBs
   under `Fcb->MainResource` (`DokanResolveAndLockCreateFcb` /
   `DokanComputeCreateLookupKey` in `sys/create.c`): preserve full target paths

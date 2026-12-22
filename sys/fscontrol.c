@@ -93,10 +93,12 @@ void DokanMaybeLogOplockResult(__in PDOKAN_LOGGER Logger,
 static ULONG DokanGetOplockRequestCount(
     __in const REQUEST_CONTEXT *RequestContext, __in const DokanDCB *Dcb,
     __in PDokanFCB Fcb) {
-  // Exclusive oplocks depend on the open-handle count, which the kernel tracks
-  // regardless of whether byte-range locks are handled in user mode.
+  // Exclusive oplocks depend on the open-handle count (including creates
+  // already admitted to user mode that have not yet incremented UncleanCount),
+  // which the kernel tracks regardless of whether byte-range locks are handled
+  // in user mode.
   if (!FsRtlOplockIsSharedRequest(RequestContext->Irp)) {
-    return Fcb->UncleanCount;
+    return (ULONG)Fcb->UncleanCount + (ULONG)Fcb->PendingCreateCount;
   }
   // Directories cannot carry byte-range locks, so shared directory oplocks
   // (Read / Read-Handle) remain eligible regardless of lock mode.

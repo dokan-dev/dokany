@@ -272,6 +272,8 @@ static VOID DokanUnwindRetryCreateState(__in PREQUEST_CONTEXT RequestContext,
                                         __in PFILE_OBJECT FileObject,
                                         __in PDokanCCB Ccb,
                                         __in PDokanFCB Fcb) {
+  ASSERT(!Ccb->PendingCreateCounted);
+  Ccb->OplockBreakInProgress = FALSE;
   DokanMaybeBackOutAtomicOplockRequest(Ccb, RequestContext->Irp);
   DokanRemoveShareAccessIfAdded(FileObject, Ccb);
   DokanFreeCCB(RequestContext, Ccb);
@@ -542,6 +544,85 @@ VOID DokanRetryCreateAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
     DokanRegisterAsyncCreateFailure(&requestContext, cancelEntry,
                                     Irp->IoStatus.Status);
   }
+}
+
+// Evaluates oplock breaks against open and in-flight admitted creates and, when
+// FILE_OPEN_REQUIRING_OPLOCK is set and no break is in progress, reserves the
+// atomic oplock. Preserves FsRtlCheckOplock errors (such as
+// STATUS_CANNOT_BREAK_OPLOCK) and latches STATUS_OPLOCK_BREAK_IN_PROGRESS on
+// Ccb for DokanCompleteCreate. Must be called with DokanFCBLockRW(Fcb) held
+// exclusively.
+static NTSTATUS DokanEvaluateCreateOplockState(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in BOOLEAN OpenRequiringOplock) {
+  NTSTATUS oplockStatus = STATUS_SUCCESS;
+  ULONG activeOrPendingCreates =
+      (ULONG)Fcb->UncleanCount + (ULONG)Fcb->PendingCreateCount;
+
+  if (activeOrPendingCreates != 0) {
+    PIRP_ENTRY cancelEntry =
+        DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
+    if (cancelEntry == NULL) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    oplockStatus = FsRtlCheckOplock(
+        DokanGetFcbOplock(Fcb), RequestContext->Irp, cancelEntry,
+        DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+    if (oplockStatus == STATUS_PENDING) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "FsRtlCheckOplock returned STATUS_PENDING, fcb = %p, "
+          "OpenCount = %ld, UncleanCount = %ld, PendingCreateCount = %ld",
+          Fcb, Fcb->OpenCount, Fcb->UncleanCount, Fcb->PendingCreateCount);
+      return STATUS_PENDING;
+    }
+    DokanFreeIrpEntry(cancelEntry);
+    if (oplockStatus != STATUS_SUCCESS &&
+        oplockStatus != STATUS_OPLOCK_BREAK_IN_PROGRESS) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned 0x%x %s",
+                         oplockStatus, DokanGetNTSTATUSStr(oplockStatus));
+      return NT_SUCCESS(oplockStatus) ? STATUS_DRIVER_INTERNAL_ERROR
+                                      : oplockStatus;
+    }
+  }
+
+  if (OpenRequiringOplock) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "OpenRequiringOplock");
+    OplockDebugRecordAtomicRequest(Fcb);
+
+    // Reserve the atomic oplock only when FsRtlCheckOplock returned
+    // STATUS_SUCCESS (not STATUS_OPLOCK_BREAK_IN_PROGRESS), including
+    // in-flight admitted creates in the open count.
+    if (oplockStatus == STATUS_SUCCESS) {
+      oplockStatus =
+          FsRtlOplockFsctrl(DokanGetFcbOplock(Fcb), RequestContext->Irp,
+                            activeOrPendingCreates + 1);
+    }
+
+    if (oplockStatus != STATUS_SUCCESS &&
+        oplockStatus != STATUS_OPLOCK_BREAK_IN_PROGRESS) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "FsRtlOplockFsctrl failed with 0x%x %s, fcb = %p, "
+          "OpenCount = %ld, UncleanCount = %ld, PendingCreateCount = %ld",
+          oplockStatus, DokanGetNTSTATUSStr(oplockStatus), Fcb, Fcb->OpenCount,
+          Fcb->UncleanCount, Fcb->PendingCreateCount);
+      return NT_SUCCESS(oplockStatus) ? STATUS_DRIVER_INTERNAL_ERROR
+                                      : oplockStatus;
+    }
+
+    if (oplockStatus == STATUS_SUCCESS) {
+      Ccb->AtomicOplockRequestPending = TRUE;
+    }
+  }
+
+  Ccb->OplockBreakInProgress =
+      (BOOLEAN)(oplockStatus == STATUS_OPLOCK_BREAK_IN_PROGRESS);
+  if (Ccb->OplockBreakInProgress) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "STATUS_OPLOCK_BREAK_IN_PROGRESS");
+  }
+  return oplockStatus;
 }
 
 NTSTATUS
@@ -1121,6 +1202,18 @@ Return Value:
       OplockDebugRecordFlag(fcb, DOKAN_OPLOCK_DEBUG_COMPLETE_IF_OPLOCKED);
     }
 
+    // Store any caller-supplied oplock key on the FILE_OBJECT before share and
+    // oplock break checks so same-key opens do not self-break.
+    // OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY never initiates a break or blocks.
+    status =
+        FsRtlCheckOplockEx(DokanGetFcbOplock(fcb), RequestContext->Irp,
+                           OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY, NULL, NULL, NULL);
+    if (!NT_SUCCESS(status)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "FsRtlCheckOplockEx key check failed: 0x%08x", status);
+      __leave;
+    }
+
     // Share access support
 
     if (fcb->OpenCount > 1) {
@@ -1229,23 +1322,11 @@ Return Value:
               __leave;
           }
 
-          //
-          //  The initial sharing check failed with something
-          //  other than sharing
-          //  violation (which should never happen, but let's
-          //  be future-proof),
-          //  or we *did* get a sharing violation and the
-          //  caller specified
-          //  FILE_COMPLETE_IF_OPLOCKED.  Either way this
-          //  create is over.
-          //
-          // We can't really handle FILE_COMPLETE_IF_OPLOCKED correctly because
-          // we don't have a way of creating a useable file handle
-          // without actually creating the file in user mode, which
-          // won't work unless the oplock gets broken before the
-          // user mode create happens.
-          // It is believed that FILE_COMPLETE_IF_OPLOCKED is extremely
-          // rare and may never happened during normal operation.
+          // The initial sharing check failed with something other than
+          // STATUS_SHARING_VIOLATION, or it hit STATUS_SHARING_VIOLATION while
+          // FILE_COMPLETE_IF_OPLOCKED was set (which bypasses
+          // FsRtlOplockBreakH here and fails immediately without entering user
+          // mode). Either way this create is over.
         } else {
 
           if (status == STATUS_SHARING_VIOLATION &&
@@ -1266,93 +1347,10 @@ Return Value:
       checkedShareAccess = TRUE;
     }
 
-    //  Now check that we can continue based on the oplock state of the
-    //  file.  If there are no open handles yet in addition to this new one
-    //  we don't need to do this check; oplocks can only exist when there are
-    //  handles.
-    //
-    //  It is important that we modified the DesiredAccess in place so
-    //  that the Oplock check proceeds against any added access we had
-    //  to give the caller.
-    //
-    if (fcb->UncleanCount != 0) {
-      PIRP_ENTRY cancelEntry =
-          DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
-      if (cancelEntry == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        __leave;
-      }
-
-      status = FsRtlCheckOplock(DokanGetFcbOplock(fcb), RequestContext->Irp,
-                                cancelEntry, DokanRetryCreateAfterOplockBreak,
-                                DokanPrePostIrp);
-
-      //
-      //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
-      //  to service an oplock break and we need to leave now.
-      //
-      if (status == STATUS_PENDING) {
-        DOKAN_LOG_FINE_IRP(RequestContext,
-                           "FsRtlCheckOplock returned STATUS_PENDING, fcb = "
-                           "%p, OpenCount = %lu, UncleanCount = %lu",
-                           fcb, fcb->OpenCount, fcb->UncleanCount);
-        __leave;
-      }
-      DokanFreeIrpEntry(cancelEntry);
-    }
-
-    //
-    //  Let's make sure that if the caller provided an oplock key that it
-    //  gets stored in the file object.
-    //
-    // OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY means that no blocking.
-
-    status =
-        FsRtlCheckOplockEx(DokanGetFcbOplock(fcb), RequestContext->Irp,
-                           OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY, NULL, NULL, NULL);
-
-    if (!NT_SUCCESS(status)) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplockEx return status = 0x%08x",
-                       status);
+    status = DokanEvaluateCreateOplockState(RequestContext, fcb, ccb,
+                                            openRequiringOplock);
+    if (status == STATUS_PENDING || !NT_SUCCESS(status)) {
       __leave;
-    }
-
-    if (openRequiringOplock) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "OpenRequiringOplock");
-      OplockDebugRecordAtomicRequest(fcb);
-
-      //
-      //  If the caller wants atomic create-with-oplock semantics, tell
-      //  the oplock package. Increment `UncleanCount` by 1 as it was not yet.
-      if ((status == STATUS_SUCCESS)) {
-        status = FsRtlOplockFsctrl(DokanGetFcbOplock(fcb), RequestContext->Irp,
-                                   fcb->UncleanCount + 1);
-      }
-
-      //
-      //  If we've encountered a failure we need to leave.  FsRtlCheckOplock
-      //  will have returned STATUS_OPLOCK_BREAK_IN_PROGRESS if it initiated
-      //  and oplock break and the caller specified FILE_COMPLETE_IF_OPLOCKED
-      //  on the create call.  That's an NT_SUCCESS code, so we need to keep
-      //  going.
-      //
-      if ((status != STATUS_SUCCESS) &&
-          (status != STATUS_OPLOCK_BREAK_IN_PROGRESS)) {
-        DOKAN_LOG_FINE_IRP(RequestContext,
-                           "FsRtlOplockFsctrl failed with 0x%x %s, fcb = %p, "
-                           "OpenCount = %lu, UncleanCount = %lu",
-                           status, DokanGetNTSTATUSStr(status), fcb,
-                           fcb->OpenCount, fcb->UncleanCount + 1);
-
-        __leave;
-      } else if (status == STATUS_OPLOCK_BREAK_IN_PROGRESS) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "STATUS_OPLOCK_BREAK_IN_PROGRESS");
-      }
-      // if we fail after this point, the oplock will need to be backed out
-      // if the oplock was granted (status == STATUS_SUCCESS)
-      if (status == STATUS_SUCCESS) {
-        ccb->AtomicOplockRequestPending = TRUE;
-      }
     }
 
     // Commit share access only after oplock checks complete synchronously so
@@ -1368,6 +1366,14 @@ Return Value:
             &fcb->ShareAccess);
       }
       ccb->ShareAccessAdded = TRUE;
+    }
+
+    // Count this admitted create while it is pending in user mode so
+    // concurrent exclusive oplock requests and creates observe it before
+    // DokanCompleteCreate increments UncleanCount.
+    if (!ccb->PendingCreateCounted) {
+      ++fcb->PendingCreateCount;
+      ccb->PendingCreateCounted = TRUE;
     }
 
     // register this IRP to waiting IPR list
@@ -1388,6 +1394,9 @@ Return Value:
 
     if (!NT_SUCCESS(status)) {
       if (ccb != NULL) {
+        ASSERT(!ccb->PendingCreateCounted || fcbLocked);
+        DokanReleasePendingCreateIfCounted(ccb);
+        ccb->OplockBreakInProgress = FALSE;
         DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
         ASSERT(!ccb->ShareAccessAdded || fcbLocked);
         DokanRemoveShareAccessIfAdded(fileObject, ccb);
@@ -1451,11 +1460,57 @@ Return Value:
   return status;
 }
 
+// Finalizes FCB/CCB state for a successful IRP_MJ_CREATE completion while
+// holding DokanFCBLockRW(Fcb) exclusively.
+static VOID DokanFinalizeSuccessfulCreate(__in PREQUEST_CONTEXT RequestContext,
+                                          __in PEVENT_INFORMATION EventInfo,
+                                          __in PDokanFCB Fcb,
+                                          __in PDokanCCB Ccb,
+                                          __in ULONG Options) {
+  if ((Options & FILE_DIRECTORY_FILE) ||
+      (EventInfo->Operation.Create.Flags & DOKAN_FILE_DIRECTORY)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "%s %p",
+                       (Options & FILE_DIRECTORY_FILE) ? "FILE_DIRECTORY_FILE"
+                                                       : "DOKAN_FILE_DIRECTORY",
+                       Fcb);
+    DokanFCBFlagsSetBit(Fcb, DOKAN_FILE_DIRECTORY);
+  }
+
+  DokanCCBFlagsSetBit(Ccb, DOKAN_FILE_OPENED);
+
+  // On Windows 8 and above, you can mark the file for delete-on-close at
+  // create time, which is acted on during cleanup. For
+  // SL_OPEN_TARGET_DIRECTORY, the FCB/CCB refers to the parent directory
+  // opened for target inspection rather than the child path, so
+  // FILE_DELETE_ON_CLOSE must not mark the parent directory for deletion.
+  if ((Options & FILE_DELETE_ON_CLOSE) &&
+      !FlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
+    DokanCCBFlagsSetBit(Ccb, DOKAN_DELETE_ON_CLOSE);
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "FILE_DELETE_ON_CLOSE is set so remember for delete in cleanup");
+  }
+
+  InterlockedIncrement(&Fcb->UncleanCount);
+  DokanReleasePendingCreateIfCounted(Ccb);
+  if (RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
+    ULONG notifyFilter = DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)
+                             ? FILE_NOTIFY_CHANGE_DIR_NAME
+                             : FILE_NOTIFY_CHANGE_FILE_NAME;
+    DokanNotifyReportChange(RequestContext, Fcb, notifyFilter,
+                            FILE_ACTION_ADDED);
+  }
+  Ccb->AtomicOplockRequestPending = FALSE;
+  if (Ccb->OplockBreakInProgress) {
+    Ccb->OplockBreakInProgress = FALSE;
+    RequestContext->Irp->IoStatus.Status = STATUS_OPLOCK_BREAK_IN_PROGRESS;
+  }
+}
+
 VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
                          __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb = NULL;
   PDokanFCB fcb = NULL;
-
 
   ccb = RequestContext->IrpSp->FileObject->FsContext2;
   ASSERT(ccb != NULL);
@@ -1481,7 +1536,6 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   // In this case, a not found error should return write protected status.
   if ((RequestContext->Irp->IoStatus.Information == FILE_DOES_NOT_EXIST) &&
       (IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject))) {
-
     DWORD disposition = (options >> 24) & 0x000000ff;
     if (disposition == FILE_OPEN_IF) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Media is write protected");
@@ -1500,44 +1554,10 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   }
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
-    if (options & FILE_DIRECTORY_FILE ||
-        EventInfo->Operation.Create.Flags & DOKAN_FILE_DIRECTORY) {
-      if (options & FILE_DIRECTORY_FILE) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "FILE_DIRECTORY_FILE %p", fcb);
-      } else {
-        DOKAN_LOG_FINE_IRP(RequestContext, "DOKAN_FILE_DIRECTORY %p", fcb);
-      }
-      DokanFCBFlagsSetBit(fcb, DOKAN_FILE_DIRECTORY);
-    }
-
-    DokanCCBFlagsSetBit(ccb, DOKAN_FILE_OPENED);
-
-    // On Windows 8 and above, you can mark the file
-    // for delete-on-close at create time, which is acted on during cleanup.
-    // For SL_OPEN_TARGET_DIRECTORY, the FCB/CCB refers to the parent directory
-    // opened for target inspection rather than the child path, so
-    // FILE_DELETE_ON_CLOSE must not mark the parent directory for deletion.
-    if ((options & FILE_DELETE_ON_CLOSE) &&
-        !FlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
-      DokanCCBFlagsSetBit(ccb, DOKAN_DELETE_ON_CLOSE);
-      DOKAN_LOG_FINE_IRP(
-          RequestContext,
-          "FILE_DELETE_ON_CLOSE is set so remember for delete in cleanup");
-    }
-
-    InterlockedIncrement(&fcb->UncleanCount);
-    if (RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
-      if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-        DokanNotifyReportChange(RequestContext, fcb,
-                                FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
-      } else {
-        DokanNotifyReportChange(RequestContext, fcb,
-                                FILE_NOTIFY_CHANGE_FILE_NAME,
-                                FILE_ACTION_ADDED);
-      }
-    }
-    ccb->AtomicOplockRequestPending = FALSE;
+    DokanFinalizeSuccessfulCreate(RequestContext, EventInfo, fcb, ccb, options);
   } else {
+    ccb->OplockBreakInProgress = FALSE;
+    DokanReleasePendingCreateIfCounted(ccb);
     DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
     DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
     DokanFreeCCB(RequestContext, ccb);

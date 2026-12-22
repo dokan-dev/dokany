@@ -68,7 +68,7 @@ under `baselines/`.
 | [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
 | [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
-| [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-complete-if-oplocked) | Oplock Breaks, Batch Ordering, and `FILE_COMPLETE_IF_OPLOCKED` | `memfs`, `mirror` | Semantic Bug |
+| [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-allocationsize) | Oplock Breaks, Batch Ordering, and `AllocationSize` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-14](#gap-14-trailing-backslash-on-regular-files) | Trailing Backslash on Regular Files | `memfs`, `mirror` | Semantic Bug |
@@ -538,7 +538,7 @@ handles.
 - `DataIoTest.ReadOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
 - `DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
 
-### GAP-11: Oplock Breaks, Batch Ordering, and Complete-If-Oplocked
+### GAP-11: Oplock Breaks, Batch Ordering, and AllocationSize
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
@@ -546,20 +546,18 @@ handles.
   [#1390](https://github.com/dokan-dev/dokany/issues/1390),
   [#1411](https://github.com/dokan-dev/dokany/issues/1411),
   [#1456](https://github.com/dokan-dev/dokany/issues/1456) (oplock break
-  ordering, `FILE_COMPLETE_IF_OPLOCKED`, and parent-directory RH oplock breaks)
+  ordering and parent-directory RH oplock breaks)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing],
 [MS-FSA 2.1.5.18 (Server Requests an Oplock)][ms-fsa-oplock], and
 [`ZwCreateFile`][wdk-zwcreatefile], creating a child entry inside a directory
 holding a Read-Handle (`RH`) oplock must break the parent directory's oplock,
-conflicting opens (including `ShareMode = 0`) must break an existing Batch
+and conflicting opens (including `ShareMode = 0`) must break an existing Batch
 oplock *before* share-access validation so the holder can acknowledge with
-`FSCTL_OPBATCH_ACK_CLOSE_PENDING` and close cleanly, and opens specifying
-`FILE_COMPLETE_IF_OPLOCKED` against a conflicting oplock must initiate an
-oplock break and return `STATUS_OPLOCK_BREAK_IN_PROGRESS`. Per MS-FSA 2.1.5.8
-and [`LockFileEx`][win32-lockfileex], acquiring a byte-range lock starting
-within the file's allocation size must break a held shared Read (`R`) oplock to
+`FSCTL_OPBATCH_ACK_CLOSE_PENDING` and close cleanly. Per MS-FSA 2.1.5.8 and
+[`LockFileEx`][win32-lockfileex], acquiring a byte-range lock starting within
+the file's allocation size must break a held shared Read (`R`) oplock to
 `None`.
 
 Similarly (verified against NTFS on Windows 10 build 19045 and Windows 11 build
@@ -579,43 +577,37 @@ directory FCB when creating a child file. For regular opens,
 *before* calling `FsRtlCheckOplock`; on `STATUS_SHARING_VIOLATION`, it calls
 only `FsRtlOplockBreakH` (`CACHE_HANDLE_LEVEL` oplocks) and never breaks a
 legacy Batch oplock (`FSCTL_REQUEST_BATCH_OPLOCK`), so a conflicting
-`ShareMode = 0` open fails immediately without signaling an oplock break. On
-non-conflicting `FILE_COMPLETE_IF_OPLOCKED` opens (where both handles pass
-`kShareAll`), `FsRtlCheckOplock` (`sys/create.c:1153`) *does* initiate the
-break and returns `STATUS_OPLOCK_BREAK_IN_PROGRESS`, but `DokanDispatchCreate`
-immediately overwrites `status` via
-`FsRtlCheckOplockEx(..., OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY, ...)`
-(`sys/create.c:1178`), and `DokanCompleteCreate` (`sys/create.c:1311`)
-completes the IRP with user-mode `EventInfo->Status` (`STATUS_SUCCESS`).
-(Separately, when a sharing conflict *does* occur alongside
-`FILE_COMPLETE_IF_OPLOCKED`, `sys/create.c:1021-1124` bypasses
-`FsRtlOplockBreakH` and fails with `STATUS_SHARING_VIOLATION`.) Finally,
-`DokanInitializeFcb` (`sys/util/fcb.c:61`) initializes
-`AdvancedFCBHeader.AllocationSize` to `4096`, `DokanCompleteWrite`
-(`sys/write.c:333-352`) updates only `FileSize` (never `AllocationSize`), and
-`DokanCommonLockControl` (`sys/lock.c:67-72`) only invokes `DokanCheckOplock`
-when `ByteOffset < AllocationSize`, so a byte-range lock at offset `>= 4096` on
-a larger file skips the Read oplock break even while the FCB stays live (without
-requiring FCB GC) unless a host minifilter first updates `AllocationSize` via
-`FileStandardInformation` / `FileNetworkOpenInformation` / `FileAllInformation`
-(`sys/fileinfo.c:224-271`) -- deferred to the kernel metadata cache (#1390,
-#1411).
+`ShareMode = 0` open fails immediately without signaling an oplock break.
+(When a sharing conflict occurs alongside `FILE_COMPLETE_IF_OPLOCKED`,
+`DokanDispatchCreate` also bypasses `FsRtlOplockBreakH` and fails with
+`STATUS_SHARING_VIOLATION`, whereas share-compatible opens preserve
+`STATUS_OPLOCK_BREAK_IN_PROGRESS`.) Finally, `DokanInitializeFcb`
+(`sys/util/fcb.c`) initializes `AdvancedFCBHeader.AllocationSize` to `4096`,
+`DokanCompleteWrite` (`sys/write.c`) updates only `FileSize` (never
+`AllocationSize`), and `DokanCheckLockPreconditions` (`sys/lock.c`) gates
+`DokanCheckOplock` on `DokanLockNeedsOplockCheck`
+(`ByteOffset < AllocationSize`) on kernel-lock mounts, so a byte-range lock
+at offset `>= 4096` on a larger file skips the Read oplock break even while the
+FCB stays live (without requiring FCB GC) unless a host minifilter first
+updates `AllocationSize` via `FileStandardInformation` /
+`FileNetworkOpenInformation` / `FileAllInformation` (`sys/fileinfo.c`) --
+deferred to the kernel metadata cache (#1390, #1411).
 
-Three additional paths share these defects: `DokanDispatchCreate`
-(`sys/create.c:978-980, 1187-1223`) handles only `FILE_OPEN_REQUIRING_OPLOCK`
-and never checks `FILE_RESERVE_OPFILTER` (and
-`samples/dokan_mirror/mirror_operations.c:221-224` strips
+Three additional paths share these defects: `DokanDispatchCreate` /
+`DokanEvaluateCreateOplockState` (`sys/create.c`) handles only
+`FILE_OPEN_REQUIRING_OPLOCK` and never checks `FILE_RESERVE_OPFILTER` (and
+`MirrorCreateFile` in `samples/dokan_mirror/mirror_operations.c` strips
 `FILE_RESERVE_OPFILTER` on backing opens), so contended
 `FILE_RESERVE_OPFILTER` opens return `STATUS_SUCCESS`; the
-`STATUS_SHARING_VIOLATION` branch (`sys/create.c:1021-1041`) invoking
-`FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and the
-oplock-request path (`sys/fscontrol.c:207-208, 261-262`) calls
+`STATUS_SHARING_VIOLATION` branch in `DokanDispatchCreate` (`sys/create.c`)
+invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
+`DokanGetOplockRequestCount` (`sys/fscontrol.c`) calls
 `FsRtlCheckLockForOplockRequest` with the same stale
-`AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c:61`),
-never updated by `DokanCompleteWrite` (`sys/write.c:333-352`), and refreshed
-only by `DokanCompleteQueryInformation` (`sys/fileinfo.c:240-271`), allowing
-shared oplock requests to succeed over locks at offset `>= 4096` unless a host
-minifilter queries file size first.
+`AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c`),
+never updated by `DokanCompleteWrite` (`sys/write.c`), and refreshed only by
+`DokanCompleteQueryInformation` (`sys/fileinfo.c`), allowing shared oplock
+requests to succeed over locks at offset `>= 4096` unless a host minifilter
+queries file size first.
 
 **Covered Tests:**
 
@@ -623,7 +615,6 @@ minifilter queries file size first.
   (`memfs`, `mirror`, `allow_xpass`)
 - `LocksOplocksTest.DirectoryOplockBreaksOnChildCreate` (`memfs`, `mirror`)
 - `LocksOplocksTest.FilterOplockBrokenByShareConflictOpen` (`memfs`, `mirror`)
-- `LocksOplocksTest.OplockCompleteIfOplockedFlag` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener`
   (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld`
