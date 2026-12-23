@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "core/wire_validate.h"
 #include "util/irp_buffer_helper.h"
 
 // EVENT_CONTEXT_MAX_SIZE and sizeof(EVENT_CONTEXT) are both 8-byte aligned
@@ -354,6 +355,167 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
+// Compile-time layout invariants relied on by DokanCoreValidateDirEntryChain
+// and DokanValidateDirEntryShortNames for every supported directory class.
+#define DOKAN_ASSERT_DIR_ENTRY_LAYOUT(type, expected_align)             \
+  C_ASSERT(FIELD_OFFSET(type, NextEntryOffset) == 0 &&                  \
+           RTL_FIELD_SIZE(type, NextEntryOffset) == sizeof(uint32_t) && \
+           RTL_FIELD_SIZE(type, FileNameLength) == sizeof(uint32_t) &&  \
+           _Alignof(type) == (expected_align))
+#define DOKAN_ASSERT_DIR_BOTH_LAYOUT(type)                             \
+  C_ASSERT(FIELD_OFFSET(type, ShortNameLength) > 0 &&                  \
+           FIELD_OFFSET(type, ShortNameLength) <                       \
+               FIELD_OFFSET(type, FileName) &&                         \
+           RTL_FIELD_SIZE(type, ShortNameLength) == sizeof(uint8_t) && \
+           RTL_FIELD_SIZE(type, ShortName) == 12u * sizeof(WCHAR))
+
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_DIRECTORY_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_FULL_DIR_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_BOTH_DIR_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_NAMES_INFORMATION, sizeof(ULONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_ID_BOTH_DIR_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_ID_FULL_DIR_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_ID_EXTD_DIR_INFORMATION, sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_ID_EXTD_BOTH_DIR_INFORMATION,
+                              sizeof(ULONGLONG));
+DOKAN_ASSERT_DIR_BOTH_LAYOUT(FILE_BOTH_DIR_INFORMATION);
+DOKAN_ASSERT_DIR_BOTH_LAYOUT(FILE_ID_BOTH_DIR_INFORMATION);
+DOKAN_ASSERT_DIR_BOTH_LAYOUT(FILE_ID_EXTD_BOTH_DIR_INFORMATION);
+
+#undef DOKAN_ASSERT_DIR_BOTH_LAYOUT
+#undef DOKAN_ASSERT_DIR_ENTRY_LAYOUT
+
+typedef struct _DOKAN_DIR_ENTRY_LAYOUT {
+  uint32_t NameLengthOffset;
+  uint32_t NameOffset;
+  uint32_t EntryAlignment;
+  uint32_t ShortNameLengthOffset;  // 0 when the class has no ShortName field.
+  uint32_t ShortNameMaxBytes;
+} DOKAN_DIR_ENTRY_LAYOUT;
+
+// Maps each supported directory FILE_INFORMATION_CLASS to its WDK entry layout.
+// Per WDK <ntifs.h>, FILE_NAMES_INFORMATION requires LONG (4-byte) alignment
+// (which also accepts 8-byte QuadAlign output from dokan3.dll, matching
+// [MS-FSCC] batching); all other supported classes require LONGLONG (8-byte)
+// alignment.
+static BOOLEAN DokanGetDirEntryLayout(__in FILE_INFORMATION_CLASS InfoClass,
+                                      __out DOKAN_DIR_ENTRY_LAYOUT *Layout) {
+#define DOKAN_DIR_LAYOUT(type)                                           \
+  (DOKAN_DIR_ENTRY_LAYOUT){(uint32_t)FIELD_OFFSET(type, FileNameLength), \
+                           (uint32_t)FIELD_OFFSET(type, FileName),       \
+                           (uint32_t)_Alignof(type), 0u, 0u}
+#define DOKAN_DIR_BOTH_LAYOUT(type)                                       \
+  (DOKAN_DIR_ENTRY_LAYOUT) {                                              \
+    (uint32_t)FIELD_OFFSET(type, FileNameLength),                         \
+        (uint32_t)FIELD_OFFSET(type, FileName), (uint32_t)_Alignof(type), \
+        (uint32_t)FIELD_OFFSET(type, ShortNameLength),                    \
+        (uint32_t)RTL_FIELD_SIZE(type, ShortName)                         \
+  }
+
+  switch (InfoClass) {
+    case FileDirectoryInformation:
+      *Layout = DOKAN_DIR_LAYOUT(FILE_DIRECTORY_INFORMATION);
+      return TRUE;
+    case FileFullDirectoryInformation:
+      *Layout = DOKAN_DIR_LAYOUT(FILE_FULL_DIR_INFORMATION);
+      return TRUE;
+    case FileBothDirectoryInformation:
+      *Layout = DOKAN_DIR_BOTH_LAYOUT(FILE_BOTH_DIR_INFORMATION);
+      return TRUE;
+    case FileNamesInformation:
+      *Layout = DOKAN_DIR_LAYOUT(FILE_NAMES_INFORMATION);
+      return TRUE;
+    case FileIdBothDirectoryInformation:
+      *Layout = DOKAN_DIR_BOTH_LAYOUT(FILE_ID_BOTH_DIR_INFORMATION);
+      return TRUE;
+    case FileIdFullDirectoryInformation:
+      *Layout = DOKAN_DIR_LAYOUT(FILE_ID_FULL_DIR_INFORMATION);
+      return TRUE;
+    case FileIdExtdDirectoryInformation:
+      *Layout = DOKAN_DIR_LAYOUT(FILE_ID_EXTD_DIR_INFORMATION);
+      return TRUE;
+    case FileIdExtdBothDirectoryInformation:
+      *Layout = DOKAN_DIR_BOTH_LAYOUT(FILE_ID_EXTD_BOTH_DIR_INFORMATION);
+      return TRUE;
+    default:
+      RtlZeroMemory(Layout, sizeof(*Layout));
+      return FALSE;
+  }
+
+#undef DOKAN_DIR_BOTH_LAYOUT
+#undef DOKAN_DIR_LAYOUT
+}
+
+// Validates ShortNameLength on *Both* directory classes after
+// DokanCoreValidateDirEntryChain has verified every entry header and
+// NextEntryOffset lies in [0, BufBytes) and terminates at 0.
+static BOOLEAN DokanValidateDirEntryShortNames(
+    __in_bcount(BufBytes) const uint8_t *Buf, __in uint32_t BufBytes,
+    __in const DOKAN_DIR_ENTRY_LAYOUT *Layout) {
+  uint32_t pos = 0u;
+  if (Layout->ShortNameLengthOffset == 0u) {
+    return TRUE;
+  }
+  while (BufBytes - pos >= Layout->NameOffset) {
+    // Read unsigned so negative CCHAR values (0x80..0xFF) fail the upper bound.
+    const uint8_t shortNameLen = Buf[pos + Layout->ShortNameLengthOffset];
+    uint32_t nextOffset = 0u;
+    if (shortNameLen > Layout->ShortNameMaxBytes || (shortNameLen & 1u) != 0u) {
+      return FALSE;
+    }
+    RtlCopyMemory(&nextOffset, Buf + pos, sizeof(nextOffset));
+    if (nextOffset == 0u) {
+      return TRUE;
+    }
+    if (nextOffset < Layout->NameOffset || nextOffset > BufBytes - pos) {
+      return FALSE;
+    }
+    pos += nextOffset;
+  }
+  return FALSE;
+}
+
+// Validates an untrusted METHOD_BUFFERED directory reply payload (already
+// bounded against EventInfo->StructSize by DokanCoreValidateReplyPayload)
+// before copying it into the caller's output buffer. Rejects zero-length
+// NT_SUCCESS / STATUS_BUFFER_OVERFLOW replies as a Dokan wire rule matching
+// MatchFiles (dokan/directory.c), which always emits at least one entry on
+// STATUS_SUCCESS and at least the fixed header on STATUS_BUFFER_OVERFLOW (and
+// STATUS_NO_SUCH_FILE / STATUS_NO_MORE_FILES when empty, rather than the WDK
+// NtQueryDirectoryFile subsequent-call STATUS_SUCCESS / Information == 0
+// signal), so callers never observe success/overflow over an uninitialized
+// output buffer.
+static BOOLEAN DokanValidateDirectoryReply(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const EVENT_INFORMATION *EventInfo,
+    __in_bcount(EventInfo->BufferLength) const uint8_t *Payload) {
+  const FILE_INFORMATION_CLASS infoClass =
+      RequestContext->IrpSp->Parameters.QueryDirectory.FileInformationClass;
+  DOKAN_DIR_ENTRY_LAYOUT layout = {0};
+
+  if (!DokanGetDirEntryLayout(infoClass, &layout)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting directory reply for unsupported FileInformationClass=%d",
+        (int)infoClass);
+    return FALSE;
+  }
+  if (!DokanCoreValidateDirEntryChain(
+          Payload, EventInfo->BufferLength, layout.NameLengthOffset,
+          layout.NameOffset, layout.EntryAlignment,
+          EventInfo->Status == STATUS_BUFFER_OVERFLOW) ||
+      !DokanValidateDirEntryShortNames(Payload, EventInfo->BufferLength,
+                                       &layout)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting malformed directory entry chain (class=%d, status=%x, "
+        "len=%lu)",
+        (int)infoClass, EventInfo->Status, EventInfo->BufferLength);
+    return FALSE;
+  }
+  return TRUE;
+}
+
 // Runs on the pull thread without Fcb->MainResource. A failed SL_RESTART_SCAN
 // still rewinds the cursor (user mode may have dropped its cached DirList);
 // never trust EventInfo->Operation.Directory.Index on error paths.
@@ -392,8 +554,19 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
   isSuccessOrOverflow = (BOOLEAN)(NT_SUCCESS(EventInfo->Status) ||
                                   EventInfo->Status == STATUS_BUFFER_OVERFLOW);
 
-  if (isSuccessOrOverflow && EventInfo->BufferLength > 0) {
-    RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
+  if (isSuccessOrOverflow) {
+    // Address the variable-length tail via FIELD_OFFSET rather than the fixed
+    // 8-byte EventInfo->Buffer array member.
+    const uint8_t *payload =
+        (const uint8_t *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+    if (!DokanValidateDirectoryReply(RequestContext, EventInfo, payload)) {
+      DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
+      RequestContext->Irp->IoStatus.Information = 0;
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+      DokanFreeAllocatedMdl(RequestContext);
+      return;
+    }
+    RtlCopyMemory(buffer, payload, EventInfo->BufferLength);
     if (EventInfo->BufferLength < bufferLen) {
       RtlZeroMemory((PUCHAR)buffer + EventInfo->BufferLength,
                     bufferLen - EventInfo->BufferLength);

@@ -182,6 +182,37 @@ bool DokanCorePlanCreateEvent(
     uint32_t obj_name_len, uint32_t obj_type_len, uint32_t file_name_len,
     uint32_t max_frame_size, DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout);
 
+// Validates a non-empty chain of FILE_*_DIR_INFORMATION-style entries stored in
+// `buf[0, buf_bytes)` without assuming `buf` alignment (little-endian reads).
+// Each entry carries a 32-bit `NextEntryOffset` at offset 0, a 32-bit
+// `FileNameLength` at `name_length_offset`, and trailing UTF-16LE name bytes at
+// `name_offset`.
+// - Rejects `buf == NULL`, empty/short buffers (`buf_bytes < name_offset`),
+//   zero or non-power-of-two `entry_alignment`, `name_length_offset < 4`
+//   (overlapping `NextEntryOffset`), `name_offset < 8`, or
+//   `name_length_offset > name_offset - 4` (without 32-bit overflow).
+// - Requires every entry's `FileNameLength` to be non-zero, even, and
+//   `<= 65534` (`UINT16_MAX - 1`, the maximum even `UNICODE_STRING.Length`).
+//   Validates structural framing and byte lengths only; does not inspect
+//   `FileName` code units for embedded NULs or path separators.
+// - For non-final entries (`NextEntryOffset != 0`), rejects when
+//   `allow_truncated_single_entry` is true, and requires
+//   `NextEntryOffset >= name_offset`, alignment to `entry_alignment`,
+//   `NextEntryOffset <= remaining`, `FileNameLength <= NextEntryOffset -
+//   name_offset`, and at least `name_offset` bytes remaining for the next
+//   entry.
+// - For the final entry (`NextEntryOffset == 0`), requires
+//   `FileNameLength <= remaining - name_offset`, except when
+//   `allow_truncated_single_entry` is true (single-entry
+//   `STATUS_BUFFER_OVERFLOW` reply), which permits a larger `FileNameLength`
+//   and either an even or odd available name tail (matching [MS-FSA] 2.1.5.6.3
+//   / NTFS).
+bool DokanCoreValidateDirEntryChain(const uint8_t *buf, uint32_t buf_bytes,
+                                    uint32_t name_length_offset,
+                                    uint32_t name_offset,
+                                    uint32_t entry_alignment,
+                                    bool allow_truncated_single_entry);
+
 #ifdef __cplusplus
 }
 #endif

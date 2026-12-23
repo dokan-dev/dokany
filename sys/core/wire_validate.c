@@ -421,3 +421,73 @@ bool DokanCorePlanCreateEvent(
   out_layout->aligned_event_length = aligned_total;
   return true;
 }
+
+// Maximum even UTF-16LE byte count representable in a 16-bit UNICODE_STRING
+// length (32767 code units = 65534 bytes), matching dokan_dir_list.c.
+static const uint32_t kMaxDirEntryNameBytes = (uint32_t)UINT16_MAX - 1u;
+
+static bool IsValidDirEntryGeometry(uint32_t name_length_offset,
+                                    uint32_t name_offset,
+                                    uint32_t entry_alignment) {
+  if (entry_alignment == 0u ||
+      (entry_alignment & (entry_alignment - 1u)) != 0u) {
+    return false;
+  }
+  // NextEntryOffset occupies [0, 4) and FileNameLength occupies
+  // [name_length_offset, name_length_offset + 4), both before name_offset.
+  if (name_length_offset < 4u || name_offset < 8u ||
+      name_length_offset > name_offset - 4u) {
+    return false;
+  }
+  return true;
+}
+
+bool DokanCoreValidateDirEntryChain(const uint8_t *buf, uint32_t buf_bytes,
+                                    uint32_t name_length_offset,
+                                    uint32_t name_offset,
+                                    uint32_t entry_alignment,
+                                    bool allow_truncated_single_entry) {
+  if (buf == NULL || !IsValidDirEntryGeometry(name_length_offset, name_offset,
+                                              entry_alignment)) {
+    return false;
+  }
+
+  const uint32_t align_mask = entry_alignment - 1u;
+  uint32_t pos = 0u;
+  for (;;) {
+    const uint32_t remaining = buf_bytes - pos;
+    if (remaining < name_offset) {
+      return false;
+    }
+    // Use byte-wise ReadLeU32 rather than memcpy: sys/core forbids <string.h>,
+    // and byte-wise loads stay strictly UBSan-safe for unaligned buffers.
+    const uint8_t *entry = buf + pos;
+    const uint32_t next_entry_offset = ReadLeU32(entry);
+    const uint32_t file_name_length = ReadLeU32(entry + name_length_offset);
+    if (file_name_length == 0u || (file_name_length & 1u) != 0u ||
+        file_name_length > kMaxDirEntryNameBytes) {
+      return false;
+    }
+
+    if (next_entry_offset == 0u) {
+      const uint32_t avail_name_bytes = remaining - name_offset;
+      if (file_name_length <= avail_name_bytes) {
+        return true;
+      }
+      // Non-zero NextEntryOffset is rejected below when
+      // allow_truncated_single_entry is true, so this truncated-entry return is
+      // reachable only at pos == 0. Odd avail_name_bytes is allowed because
+      // NTFS fills every remaining byte of an odd-length buffer on
+      // STATUS_BUFFER_OVERFLOW ([MS-FSA] 2.1.5.6.3).
+      return allow_truncated_single_entry;
+    }
+
+    if (allow_truncated_single_entry || next_entry_offset < name_offset ||
+        (next_entry_offset & align_mask) != 0u ||
+        next_entry_offset > remaining ||
+        file_name_length > next_entry_offset - name_offset) {
+      return false;
+    }
+    pos += next_entry_offset;
+  }
+}
