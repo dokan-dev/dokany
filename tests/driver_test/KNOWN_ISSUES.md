@@ -132,9 +132,10 @@ same build-`26100` (`26100.1742`) cancellation stall on a gated
 `NtSetInformationFile(FileRenameInformation)` (opened with
 `FILE_FLAG_OVERLAPPED` and parked inside `MoveFile`): `CancelIoEx` /
 `CancelSynchronousIo` in `CancelRenameWorkerUntilDone` blocks past the 20 s loop
-deadline until the 60 s `CallbackGate` safety timeout releases `MoveFile`,
-completing the rename with `STATUS_SUCCESS` instead of `STATUS_CANCELLED` (see
-also `GAP-03` / `#1498`). It continues to execute live on build `26100` and
+deadline until the 60 s `CallbackGate` safety timeout releases `MoveFile`
+(`STATUS_SUCCESS`, observed) or the equal 60 s IRP timeout expires
+(`STATUS_INSUFFICIENT_RESOURCES`), instead of completing with `STATUS_CANCELLED`
+(see also `GAP-03` / `#1498`). It continues to execute live on build `26100` and
 remains strict on builds `14393`, `17763`, `20348`, and `26300` (where it
 passes under Driver Verifier).
 
