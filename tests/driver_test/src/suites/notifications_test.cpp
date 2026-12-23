@@ -4661,5 +4661,716 @@ TEST(NotificationSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+constexpr int kSameHandleCloseWatchers = 3;
+constexpr int kSameHandleCloseDoneCount = kSameHandleCloseWatchers + 1;
+
+void AbandonAsyncRequest(std::unique_ptr<AsyncRequest> *req) noexcept {
+  MarkHarnessLeaked();
+  RecordFatalTeardownFailure();
+  static_cast<void>(req->release());
+}
+
+struct SameHandleCloseRaceState {
+  SameHandleCloseRaceState()
+      : start_barrier(
+            std::make_shared<SyncBarrier>(kSameHandleCloseWatchers + 2)) {}
+
+  std::shared_ptr<SyncBarrier> start_barrier;
+  std::array<UniqueHandle, kSameHandleCloseDoneCount> done_events;
+  UniqueHandle iter0_armed_event;
+  std::atomic<HANDLE> target_handle{INVALID_HANDLE_VALUE};
+  std::atomic<int> iter_index{0};
+  std::atomic<bool> done{false};
+  std::array<std::unique_ptr<AsyncRequest>, kSameHandleCloseWatchers> reqs;
+  std::array<bool, kSameHandleCloseWatchers> armed{};
+  std::array<DWORD, kSameHandleCloseWatchers> sync_err{};
+  ThreadSafeErrorLog errors;
+};
+
+void SpinYieldCount(int count) noexcept {
+  for (int i = 0; i < count; ++i) {
+    YieldProcessor();
+  }
+}
+
+bool ValidateSameHandleCloseWatcher(int iter, int watcher_idx,
+                                    std::unique_ptr<AsyncRequest> *req,
+                                    bool armed, DWORD sync_err,
+                                    DWORD timeout_ms, int *saw_notify_cleanup,
+                                    int *saw_invalid_handle,
+                                    std::string *error_out) {
+  if (!armed) {
+    if (sync_err == ERROR_NOTIFY_CLEANUP) {
+      ++(*saw_notify_cleanup);
+      return true;
+    }
+    if (sync_err == ERROR_INVALID_HANDLE) {
+      ++(*saw_invalid_handle);
+      return true;
+    }
+    *error_out = "iter=" + std::to_string(iter) +
+                 " watcher=" + std::to_string(watcher_idx) +
+                 " unexpected ReadDirectoryChangesW error: " +
+                 FormatWin32Error(sync_err);
+    return false;
+  }
+
+  const DWORD rc = ::WaitForSingleObject((*req)->event.get(), timeout_ms);
+  if (rc != WAIT_OBJECT_0) {
+    *error_out = "iter=" + std::to_string(iter) +
+                 " watcher=" + std::to_string(watcher_idx) +
+                 " ReadDirectoryChangesW orphaned after CloseHandle (wait_rc=" +
+                 std::to_string(rc) + ")";
+    AbandonAsyncRequest(req);
+    return false;
+  }
+  (*req)->pending = false;
+  const auto status = static_cast<NTSTATUS>((*req)->ov.Internal);
+  const ULONG_PTR bytes = (*req)->ov.InternalHigh;
+  if (status != STATUS_NOTIFY_CLEANUP || bytes != 0u) {
+    *error_out = "iter=" + std::to_string(iter) +
+                 " watcher=" + std::to_string(watcher_idx) +
+                 " expected STATUS_NOTIFY_CLEANUP (0 bytes), got " +
+                 FormatNtStatus(status) + " (bytes=" + std::to_string(bytes) +
+                 ")";
+    return false;
+  }
+  ++(*saw_notify_cleanup);
+  return true;
+}
+
+void RunSameHandleCloseWatcherWorker(
+    const std::shared_ptr<SameHandleCloseRaceState> &st, int w,
+    AsyncRequest *req) {
+  const auto idx = static_cast<size_t>(w);
+  const bool subtree = (w % 2) != 0;
+  while (st->start_barrier->ArriveAndWait()) {
+    if (st->done.load(std::memory_order_acquire)) {
+      return;
+    }
+    const int iter = st->iter_index.load(std::memory_order_acquire);
+    const HANDLE raw_h = st->target_handle.load(std::memory_order_acquire);
+    const int yields =
+        ((iter == 0 || (iter % 3) == 1) && w == 0) ? 0 : ((iter + w) % 4);
+    SpinYieldCount(yields);
+    ::SetLastError(ERROR_SUCCESS);
+    if (::ReadDirectoryChangesW(raw_h, req->buf.ptr, req->size(),
+                                static_cast<BOOL>(subtree), kRaceFilterAll,
+                                nullptr, &req->ov, nullptr) != FALSE) {
+      req->pending = true;
+      st->armed[idx] = true;
+    } else {
+      st->sync_err[idx] = ::GetLastError();
+    }
+    if (iter == 0 && w == 0) {
+      ::SetEvent(st->iter0_armed_event.get());
+    }
+    ::SetEvent(st->done_events[idx].get());
+  }
+}
+
+void RunSameHandleCloseCloserWorker(
+    const std::shared_ptr<SameHandleCloseRaceState> &st, DWORD timeout_ms) {
+  const auto done_idx = static_cast<size_t>(kSameHandleCloseWatchers);
+  const DWORD iter0_wait_ms = std::min<DWORD>(timeout_ms, 2000);
+  while (st->start_barrier->ArriveAndWait()) {
+    if (st->done.load(std::memory_order_acquire)) {
+      return;
+    }
+    const int iter = st->iter_index.load(std::memory_order_acquire);
+    const HANDLE raw_h = st->target_handle.load(std::memory_order_acquire);
+    if (iter == 0) {
+      ::WaitForSingleObject(st->iter0_armed_event.get(), iter0_wait_ms);
+    } else {
+      SpinYieldCount(((iter % 3) == 1) ? 8 : (iter % 3));
+    }
+    if (::CloseHandle(raw_h) == FALSE) {
+      st->errors.Add("iter=" + std::to_string(iter) + " CloseHandle failed: " +
+                     FormatWin32Error(::GetLastError()));
+    }
+    ::SetEvent(st->done_events[done_idx].get());
+  }
+}
+
+bool RunSameHandleCloseIteration(
+    int iter, const std::wstring &watch_path, const std::wstring &watch_probe,
+    const std::wstring &other_probe, DOKAN_HANDLE inst, DWORD timeout_ms,
+    const std::shared_ptr<SameHandleCloseRaceState> &st,
+    int *saw_notify_cleanup, int *saw_invalid_handle) {
+  UniqueHandle watch_h = OpenWatchDir(watch_path);
+  if (!watch_h.valid()) {
+    st->errors.Add("iter=" + std::to_string(iter) + " OpenWatchDir failed: " +
+                   FormatWin32Error(::GetLastError()));
+    return false;
+  }
+  if (iter == 0) {
+    ::ResetEvent(st->iter0_armed_event.get());
+  }
+  HANDLE done_handles[kSameHandleCloseDoneCount]{};
+  for (size_t i = 0; i < static_cast<size_t>(kSameHandleCloseDoneCount); ++i) {
+    ::ResetEvent(st->done_events[i].get());
+    done_handles[i] = st->done_events[i].get();
+  }
+  for (int w = 0; w < kSameHandleCloseWatchers; ++w) {
+    const auto idx = static_cast<size_t>(w);
+    st->reqs[idx]->Reset();
+    std::memset(st->reqs[idx]->buf.ptr, 0, st->reqs[idx]->size());
+    st->armed[idx] = false;
+    st->sync_err[idx] = ERROR_SUCCESS;
+  }
+  st->iter_index.store(iter, std::memory_order_release);
+  st->target_handle.store(watch_h.release(), std::memory_order_release);
+
+  if (!st->start_barrier->ArriveAndWait()) {
+    st->errors.Add("iter=" + std::to_string(iter) + " start barrier aborted");
+    return false;
+  }
+  const DWORD done_rc = ::WaitForMultipleObjects(
+      kSameHandleCloseDoneCount, done_handles, /*bWaitAll=*/TRUE, timeout_ms);
+  if (done_rc != WAIT_OBJECT_0) {
+    for (int w = 0; w < kSameHandleCloseWatchers; ++w) {
+      AbandonAsyncRequest(&st->reqs[static_cast<size_t>(w)]);
+    }
+    st->start_barrier->Abort();
+    st->errors.Add("iter=" + std::to_string(iter) +
+                   " workers timed out in ReadDirectoryChangesW/CloseHandle "
+                   "(wait_rc=" +
+                   std::to_string(done_rc) + ")");
+    return false;
+  }
+
+  // CloseHandle has returned (FsRtlNotifyCleanup already ran). Fire a child
+  // notification under watch_path so any orphaned post-cleanup waiter completes
+  // immediately with unexpected STATUS_SUCCESS (and drops its FILE_OBJECT ref),
+  // then ALWAYS drain every armed watcher before returning so pending
+  // AsyncRequest buffers are never freed ahead of kernel completion.
+  bool ok = true;
+  if (GetDokanApi().NotifyCreate(inst, watch_probe.c_str(),
+                                 /*IsDirectory=*/FALSE) == FALSE) {
+    st->errors.Add("iter=" + std::to_string(iter) +
+                   " post-close watch probe NotifyCreate failed");
+    ok = false;
+  }
+
+  for (int w = 0; w < kSameHandleCloseWatchers; ++w) {
+    const auto idx = static_cast<size_t>(w);
+    std::string check_err;
+    if (!ValidateSameHandleCloseWatcher(
+            iter, w, &st->reqs[idx], st->armed[idx], st->sync_err[idx],
+            timeout_ms, saw_notify_cleanup, saw_invalid_handle, &check_err)) {
+      st->errors.Add(check_err);
+      ok = false;
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+  if (GetDokanApi().NotifyCreate(inst, other_probe.c_str(),
+                                 /*IsDirectory=*/FALSE) == FALSE) {
+    st->errors.Add("iter=" + std::to_string(iter) +
+                   " sibling probe NotifyCreate failed");
+    return false;
+  }
+  return true;
+}
+
+// Hammers ReadDirectoryChangesW against concurrent CloseHandle on the same
+// directory handle (with zero handle allocations during the race window so the
+// handle slot is never recycled). Any post-cleanup orphan is caught by the
+// post-close child notification / bounded wait, and subsequent sibling
+// notifications walk Vcb->DirNotifyList after the closed directory's FCB is
+// freed to surface stale &fcb->FileName pointers under Special Pool.
+TEST(NotificationSuite, NotifyRegistrationRacesSameHandleClose) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int target_iters = std::min(GetTestConfig().iterations, 200);
+  const DWORD wall_cap_ms = std::min<DWORD>(timeout_ms / 2, kRaceWallCapMs);
+
+  const std::wstring watch_dir = L"watch_close_" + std::wstring(64, L'w');
+  auto fs = ControllableFs::Create(L"NotifySameClose");
+  fs->SeedDirectory(L"\\" + watch_dir);
+  fs->SeedDirectory(L"\\sibling");
+  fs->SeedDirectory(L"\\probe_other");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle sibling_watch = OpenWatchDir(mount.Path(L"sibling"));
+  ASSERT_TRUE(sibling_watch.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard sibling_guard{
+      sibling_watch.get(), std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(sibling_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(sibling_guard.req.get(), sibling_watch.get(),
+                         /*subtree=*/false, FILE_NOTIFY_CHANGE_FILE_NAME))
+      << FormatWin32Error(::GetLastError());
+
+  auto st = std::make_shared<SameHandleCloseRaceState>();
+  st->iter0_armed_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                             /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(st->iter0_armed_event.valid())
+      << FormatWin32Error(::GetLastError());
+  for (size_t i = 0; i < static_cast<size_t>(kSameHandleCloseDoneCount); ++i) {
+    st->done_events[i].reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                            /*bInitialState=*/FALSE, nullptr));
+    ASSERT_TRUE(st->done_events[i].valid())
+        << FormatWin32Error(::GetLastError());
+  }
+  for (int w = 0; w < kSameHandleCloseWatchers; ++w) {
+    st->reqs[static_cast<size_t>(w)] =
+        std::make_unique<AsyncRequest>(kNotifyBufSize);
+    ASSERT_TRUE(st->reqs[static_cast<size_t>(w)]->valid());
+  }
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(static_cast<size_t>(kSameHandleCloseWatchers + 1));
+  BarrierAbortGuard start_guard{st->start_barrier};
+
+  for (int w = 0; w < kSameHandleCloseWatchers; ++w) {
+    AsyncRequest *req = st->reqs[static_cast<size_t>(w)].get();
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start(
+        [st, w, req] { RunSameHandleCloseWatcherWorker(st, w, req); }));
+  }
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start(
+      [st, timeout_ms] { RunSameHandleCloseCloserWorker(st, timeout_ms); }));
+
+  const std::wstring watch_path = mount.Path(watch_dir);
+  const std::wstring watch_probe =
+      mount.Path(watch_dir + L"\\post_close_probe.txt");
+  const std::wstring other_probe = mount.Path(L"probe_other\\uaf_probe.txt");
+  const DOKAN_HANDLE inst = mount.dokan_handle();
+  const ULONGLONG deadline = ::GetTickCount64() + wall_cap_ms;
+
+  int completed_iters = 0;
+  int saw_notify_cleanup = 0;
+  int saw_invalid_handle = 0;
+
+  for (int iter = 0; iter < target_iters && ::GetTickCount64() < deadline;
+       ++iter) {
+    ++completed_iters;
+    if (!RunSameHandleCloseIteration(iter, watch_path, watch_probe, other_probe,
+                                     inst, timeout_ms, st, &saw_notify_cleanup,
+                                     &saw_invalid_handle)) {
+      break;
+    }
+  }
+
+  st->done.store(true, std::memory_order_release);
+  st->start_barrier->Abort();
+  for (size_t i = 0; i < workers.size(); ++i) {
+    ASSERT_TRUE(workers[i].Join(timeout_ms))
+        << "worker " << i << " did not exit promptly";
+  }
+
+  EXPECT_TRUE(st->errors.empty())
+      << "Same-handle close race failures:\n  " << st->errors.Format();
+  EXPECT_GE(completed_iters, 1);
+  EXPECT_GE(saw_notify_cleanup, 1)
+      << "Never observed STATUS_NOTIFY_CLEANUP / ERROR_NOTIFY_CLEANUP across "
+      << completed_iters << " iterations (invalid_handle=" << saw_invalid_handle
+      << ")";
+
+  const std::wstring sentinel =
+      mount.Path(L"sibling\\after_same_handle_close.txt");
+  EXPECT_NE(
+      GetDokanApi().NotifyCreate(inst, sentinel.c_str(), /*IsDirectory=*/FALSE),
+      FALSE);
+  ASSERT_NO_FATAL_FAILURE(ExpectArmedWatchAdded(
+      sibling_watch.get(), sibling_guard.req.get(), timeout_ms,
+      L"after_same_handle_close.txt", "sibling watcher"));
+
+  sibling_guard.CancelAndDrain();
+  sibling_watch.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr int kRearmUnmountWorkers = 4;
+
+struct RearmUnmountRaceState {
+  explicit RearmUnmountRaceState(int parties)
+      : barrier(std::make_shared<SyncBarrier>(parties)),
+        stop(StopSignal::Create()) {}
+
+  std::shared_ptr<SyncBarrier> barrier;
+  std::shared_ptr<StopSignal> stop;
+  std::atomic<bool> teardown_started{false};
+  std::atomic<bool> unmount_completed{false};
+  std::array<std::atomic<int>, kRearmUnmountWorkers> arms_per_worker{};
+  std::atomic<int> pulse_calls{0};
+  std::atomic<int> worker_no_such_device{0};
+  ThreadSafeErrorLog errors;
+};
+
+bool AllRearmWorkersActive(const RearmUnmountRaceState &st) noexcept {
+  if (st.pulse_calls.load(std::memory_order_acquire) < 1) {
+    return false;
+  }
+  for (const auto &arms : st.arms_per_worker) {
+    if (arms.load(std::memory_order_acquire) < 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateRearmUnmountCompletion(AsyncRequest *req, bool allow_cancelled,
+                                    const AllowedNotifySet &allowed,
+                                    std::string *error_out) {
+  req->pending = false;
+  const auto status = static_cast<NTSTATUS>(req->ov.Internal);
+  const ULONG_PTR bytes = req->ov.InternalHigh;
+  if (bytes > req->size()) {
+    *error_out =
+        "ReadDirectoryChangesW completion exceeded buffer size (bytes=" +
+        std::to_string(bytes) + ")";
+    return false;
+  }
+  if (status == STATUS_NOTIFY_CLEANUP || status == STATUS_NOTIFY_ENUM_DIR ||
+      (allow_cancelled && status == STATUS_CANCELLED)) {
+    if (bytes != 0u) {
+      *error_out = FormatNtStatus(status) +
+                   " returned non-zero bytes=" + std::to_string(bytes);
+      return false;
+    }
+    return true;
+  }
+  if (status != STATUS_SUCCESS || bytes == 0u) {
+    *error_out = "Unexpected re-arm completion: " + FormatNtStatus(status) +
+                 " (bytes=" + std::to_string(bytes) + ")";
+    return false;
+  }
+  std::vector<NotifyRecord> parsed;
+  if (!TryParseNotifyRecords(req->bytes(), static_cast<DWORD>(bytes), &parsed,
+                             error_out)) {
+    return false;
+  }
+  return ValidateNotifyRecordsAllowed(parsed, allowed, error_out);
+}
+
+void DrainRearmWatcherOnStop(const std::shared_ptr<RearmUnmountRaceState> &st,
+                             HANDLE watch_h, std::unique_ptr<AsyncRequest> *req,
+                             const AllowedNotifySet &allowed,
+                             DWORD timeout_ms) {
+  if (st->unmount_completed.load(std::memory_order_acquire)) {
+    // DokanEventRelease already ran FsRtlNotifyCleanupAll; allow the completion
+    // APC to signal req->event without CancelIoEx so a truly orphaned waiter
+    // cannot be masked by user-mode cancellation.
+    const DWORD drain_rc = ::WaitForSingleObject(
+        (*req)->event.get(), std::min<DWORD>(timeout_ms, 5000));
+    if (drain_rc == WAIT_OBJECT_0) {
+      std::string check_err;
+      if (!ValidateRearmUnmountCompletion(req->get(), /*allow_cancelled=*/false,
+                                          allowed, &check_err)) {
+        st->errors.Add(check_err);
+      }
+      return;
+    }
+    ::CancelIoEx(watch_h, &(*req)->ov);
+    if (::WaitForSingleObject((*req)->event.get(), timeout_ms) !=
+        WAIT_OBJECT_0) {
+      AbandonAsyncRequest(req);
+    } else {
+      (*req)->pending = false;
+    }
+    st->errors.Add(
+        "ReadDirectoryChangesW waiter stayed pending after DokanEventRelease");
+    return;
+  }
+
+  ::CancelIoEx(watch_h, &(*req)->ov);
+  if (::WaitForSingleObject((*req)->event.get(), timeout_ms) != WAIT_OBJECT_0) {
+    AbandonAsyncRequest(req);
+    st->errors.Add(
+        "ReadDirectoryChangesW remained orphaned after cancel on stop");
+    return;
+  }
+  (*req)->pending = false;
+}
+
+bool HandleRearmArmError(const std::shared_ptr<RearmUnmountRaceState> &st,
+                         DWORD err) {
+  const bool in_teardown = st->teardown_started.load(std::memory_order_acquire);
+  if (err == ERROR_NOTIFY_ENUM_DIR) {
+    return true;
+  }
+  if (in_teardown && err == NoSuchDeviceWin32Error()) {
+    st->worker_no_such_device.fetch_add(1, std::memory_order_release);
+    YieldProcessor();
+    return true;
+  }
+  if (in_teardown && err == ERROR_INVALID_PARAMETER) {
+    YieldProcessor();
+    return true;
+  }
+  st->errors.Add(std::string("re-arm ReadDirectoryChangesW unexpected ") +
+                 (in_teardown ? "teardown " : "pre-teardown ") +
+                 "error: " + FormatWin32Error(err));
+  return false;
+}
+
+void RunNotifyRearmWorkerLoop(const std::shared_ptr<RearmUnmountRaceState> &st,
+                              int worker_idx,
+                              const std::shared_ptr<UniqueHandle> &watch_h,
+                              bool subtree, bool cancel_mode,
+                              const AllowedNotifySet &allowed,
+                              DWORD timeout_ms) {
+  auto req = std::make_unique<AsyncRequest>(kNotifyBufSize);
+  if (!req->valid()) {
+    st->errors.Add("re-arm AsyncRequest allocation failed");
+    st->barrier->Abort();
+    return;
+  }
+  if (!st->barrier->ArriveAndWait()) {
+    return;
+  }
+
+  const HANDLE raw_h = watch_h->get();
+  const HANDLE wait_handles[] = {req->event.get(), st->stop->event.get()};
+  while (!st->stop->is_set()) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (!ArmWatcher(req.get(), raw_h, subtree, kRaceFilterAll)) {
+      if (!HandleRearmArmError(st, ::GetLastError())) {
+        return;
+      }
+      continue;
+    }
+
+    st->arms_per_worker[static_cast<size_t>(worker_idx)].fetch_add(
+        1, std::memory_order_release);
+    if (cancel_mode) {
+      ::CancelIoEx(raw_h, &req->ov);
+    }
+
+    const DWORD wait_rc =
+        cancel_mode ? ::WaitForSingleObject(req->event.get(), timeout_ms)
+                    : ::WaitForMultipleObjects(2, wait_handles,
+                                               /*bWaitAll=*/FALSE, timeout_ms);
+    if (wait_rc == WAIT_OBJECT_0 + 1) {
+      DrainRearmWatcherOnStop(st, raw_h, &req, allowed, timeout_ms);
+      return;
+    }
+    if (wait_rc != WAIT_OBJECT_0) {
+      AbandonAsyncRequest(&req);
+      st->errors.Add(
+          "ReadDirectoryChangesW timed out waiting for completion (wait_rc=" +
+          std::to_string(wait_rc) + ")");
+      return;
+    }
+
+    std::string check_err;
+    if (!ValidateRearmUnmountCompletion(req.get(), cancel_mode, allowed,
+                                        &check_err)) {
+      st->errors.Add(check_err);
+      return;
+    }
+  }
+}
+
+void RunRearmPulseWorker(const std::shared_ptr<RearmUnmountRaceState> &st,
+                         DOKAN_HANDLE inst, const std::wstring &pulse_a,
+                         const std::wstring &pulse_b) {
+  if (!st->barrier->ArriveAndWait()) {
+    return;
+  }
+  const auto &api = GetDokanApi();
+  int seq = 0;
+  while (!st->stop->is_set()) {
+    const std::wstring &target = ((seq % 2) == 0) ? pulse_a : pulse_b;
+    if (api.NotifyCreate(inst, target.c_str(), /*IsDirectory=*/FALSE) !=
+        FALSE) {
+      st->pulse_calls.fetch_add(1, std::memory_order_release);
+    } else if (!st->teardown_started.load(std::memory_order_acquire)) {
+      st->errors.Add("pulse NotifyCreate failed before teardown");
+      return;
+    }
+    ++seq;
+  }
+}
+
+void RunNotifyRearmUnmountRound(int round, DWORD timeout_ms,
+                                int *total_worker_no_such_device) {
+  SCOPED_TRACE("round=" + std::to_string(round));
+
+  auto fs = ControllableFs::Create(L"NotifyRearmUnm");
+  fs->SeedDirectory(L"\\watch_a");
+  fs->SeedDirectory(L"\\watch_b");
+  fs->SeedDirectory(L"\\quiet");
+
+  auto mount = std::make_unique<ScopedMount>();
+  std::string error;
+  ASSERT_TRUE(mount->Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, *mount, timeout_ms, &error)) << error;
+
+  // Pin mount only if a worker genuinely fails to join on teardown/unwind so
+  // DokanCloseHandle never frees dokan_handle() out from under a detached pulse
+  // worker, without leaking the mount on ordinary early ASSERT failures.
+  bool any_worker_hung = false;
+  auto mount_pin_guard = MakeScopeExit([&] {
+    if (any_worker_hung && mount != nullptr) {
+      MarkMountAbandoned();
+      MarkHarnessLeaked();
+      RecordFatalTeardownFailure();
+      static_cast<void>(mount.release());
+    }
+  });
+
+  const std::wstring mount_point = mount->mount_point();
+  const std::wstring watch_a = mount->Path(L"watch_a");
+  const std::wstring watch_b = mount->Path(L"watch_b");
+  const std::wstring quiet_path = mount->Path(L"quiet");
+
+  std::vector<std::shared_ptr<UniqueHandle>> watch_handles;
+  watch_handles.reserve(static_cast<size_t>(kRearmUnmountWorkers));
+  for (int w = 0; w < kRearmUnmountWorkers; ++w) {
+    watch_handles.push_back(std::make_shared<UniqueHandle>(
+        OpenWatchDir(((w % 2) == 0) ? watch_a : watch_b)));
+    ASSERT_TRUE(watch_handles.back()->valid())
+        << "worker=" << w << " " << FormatWin32Error(::GetLastError());
+  }
+
+  UniqueHandle quiet_watch = OpenWatchDir(quiet_path);
+  ASSERT_TRUE(quiet_watch.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard quiet_guard{quiet_watch.get(),
+                                std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(quiet_guard.req->valid());
+  ASSERT_TRUE(ArmWatcher(quiet_guard.req.get(), quiet_watch.get(),
+                         /*subtree=*/true, kRaceFilterAll))
+      << FormatWin32Error(::GetLastError());
+
+  auto st = std::make_shared<RearmUnmountRaceState>(kRearmUnmountWorkers + 2);
+  ASSERT_TRUE(st->stop->valid());
+
+  const std::wstring pulse_a = mount->Path(L"watch_a\\pulse.txt");
+  const std::wstring pulse_b = mount->Path(L"watch_b\\pulse.txt");
+  const DOKAN_HANDLE inst = mount->dokan_handle();
+  const AllowedNotifySet rearm_allowed{kActionMask1To5, {L"pulse.txt"}};
+
+  std::vector<ScopedWorker> workers;
+  workers.reserve(static_cast<size_t>(kRearmUnmountWorkers + 1));
+  bool join_attempted = false;
+  auto join_workers = [&] {
+    if (join_attempted) {
+      return;
+    }
+    join_attempted = true;
+    for (size_t i = 0; i < workers.size(); ++i) {
+      if (!workers[i].Join(timeout_ms)) {
+        ADD_FAILURE() << "worker " << i << " did not exit promptly";
+        any_worker_hung = true;
+      }
+    }
+  };
+  auto join_guard = MakeScopeExit([&] { join_workers(); });
+  StopSignalGuard stop_guard{st->stop};
+  BarrierAbortGuard barrier_guard{st->barrier};
+
+  for (int w = 0; w < kRearmUnmountWorkers; ++w) {
+    const auto h = watch_handles[static_cast<size_t>(w)];
+    const bool subtree = (w >= 2);
+    const bool cancel_mode = ((w % 2) == 1);
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start(
+        [st, w, h, subtree, cancel_mode, rearm_allowed, timeout_ms] {
+          RunNotifyRearmWorkerLoop(st, w, h, subtree, cancel_mode,
+                                   rearm_allowed, timeout_ms);
+        }));
+  }
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([st, inst, pulse_a, pulse_b] {
+    RunRearmPulseWorker(st, inst, pulse_a, pulse_b);
+  }));
+
+  ASSERT_TRUE(st->barrier->ArriveAndWait());
+  const ULONGLONG active_deadline =
+      ::GetTickCount64() + std::min<DWORD>(timeout_ms, 5000);
+  ASSERT_TRUE(WaitUntilCondition(&st->errors, active_deadline, [&] {
+    return AllRearmWorkersActive(*st);
+  })) << st->errors.Format();
+
+  const DWORD stagger_ms = static_cast<DWORD>((round % 5) * 2);
+  if (stagger_ms > 0) {
+    WaitBoundedMs(stagger_ms);
+  }
+  ASSERT_EQ(::WaitForSingleObject(quiet_guard.req->event.get(), 0),
+            WAIT_TIMEOUT)
+      << "quiet watcher completed before DokanRemoveMountPoint";
+
+  st->teardown_started.store(true, std::memory_order_release);
+  EXPECT_NE(GetDokanApi().RemoveMountPoint(mount_point.c_str()), FALSE);
+  ASSERT_TRUE(mount->UnmountKeepHandle(timeout_ms, &error)) << error;
+  st->unmount_completed.store(true, std::memory_order_release);
+
+  const DWORD quiet_rc =
+      ::WaitForSingleObject(quiet_guard.req->event.get(), timeout_ms);
+  EXPECT_EQ(quiet_rc, WAIT_OBJECT_0)
+      << "quiet watcher stayed pending after DokanRemoveMountPoint";
+  if (quiet_rc == WAIT_OBJECT_0) {
+    std::string quiet_err;
+    EXPECT_TRUE(ValidateQuietTeardownWatch(quiet_guard.req.get(), &quiet_err))
+        << quiet_err;
+  }
+
+  // Verify post-unmount ReadDirectoryChangesW on an open directory handle
+  // fails cleanly with STATUS_NO_SUCH_DEVICE without registering an orphan.
+  {
+    AsyncRequestGuard post_guard{
+        quiet_watch.get(), std::make_unique<AsyncRequest>(kNotifyBufSize)};
+    ASSERT_TRUE(post_guard.req->valid());
+    ::SetLastError(ERROR_SUCCESS);
+    const bool armed_after_unmount =
+        ArmWatcher(post_guard.req.get(), quiet_watch.get(), /*subtree=*/false,
+                   kRaceFilterAll);
+    const DWORD post_err = ::GetLastError();
+    EXPECT_FALSE(armed_after_unmount);
+    EXPECT_EQ(post_err, NoSuchDeviceWin32Error())
+        << "Expected STATUS_NO_SUCH_DEVICE after unmount, got "
+        << FormatWin32Error(post_err);
+    post_guard.CancelAndDrain();
+  }
+
+  // Wait boundedly for at least one concurrent re-arm worker to observe
+  // STATUS_NO_SUCH_DEVICE before stopping the storm.
+  const ULONGLONG reject_deadline =
+      ::GetTickCount64() + std::min<DWORD>(timeout_ms, 2000);
+  EXPECT_TRUE(WaitUntilCondition(&st->errors, reject_deadline, [&] {
+    return st->worker_no_such_device.load(std::memory_order_acquire) >= 1;
+  })) << st->errors.Format();
+
+  st->stop->Trigger();
+  join_workers();
+  ASSERT_FALSE(any_worker_hung);
+
+  quiet_guard.CancelAndDrain();
+  quiet_watch.reset();
+  watch_handles.clear();
+
+  ASSERT_TRUE(mount->Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+  EXPECT_TRUE(st->errors.empty())
+      << "Re-arm unmount race failures:\n  " << st->errors.Format();
+
+  *total_worker_no_such_device +=
+      st->worker_no_such_device.load(std::memory_order_acquire);
+}
+
+// Hammers tight ReadDirectoryChangesW re-arms on pre-opened directory handles
+// against concurrent DokanRemoveMountPoint, verifying clean
+// STATUS_NO_SUCH_DEVICE rejections and timely VCB teardown with zero orphaned
+// waiters in Vcb->DirNotifyList.
+TEST(NotificationSuite, NotifyRearmStormRacesVolumeUnmount) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const int rounds = std::min(GetTestConfig().churn_rounds, 6);
+  int total_worker_no_such_device = 0;
+  for (int round = 0; round < rounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(RunNotifyRearmUnmountRound(
+        round, timeout_ms, &total_worker_no_such_device));
+  }
+  EXPECT_GE(total_worker_no_such_device, rounds);
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

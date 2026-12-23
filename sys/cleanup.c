@@ -180,6 +180,12 @@ Return Value:
   ASSERT(fcb != NULL);
 
   DokanFCBLockRW(fcb);
+  // Publish FO_CLEANUP_COMPLETE atomically under Fcb->MainResource RW before
+  // FsRtlNotifyCleanup so concurrent DokanNotifyChangeDirectory and
+  // DokanDispatchLock calls cannot register notify waiters or kernel byte-range
+  // locks after cleanup has drained this handle, and overlapped writes cannot
+  // clobber FileObject->Flags.
+  InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
   if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_CHANGE_LAST_WRITE)) {
     DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_LAST_WRITE,
                             FILE_ACTION_MODIFIED);
@@ -232,7 +238,6 @@ Return Value:
     DokanFlushAndPurgeFcb(RequestContext, fcb, fileObject,
                           /*FileOffset=*/NULL, /*Length=*/0, /*Purge=*/TRUE,
                           /*FlushImageSection=*/TRUE);
-    fileObject->Flags |= FO_CLEANUP_COMPLETE;
     DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
     return STATUS_SUCCESS;
   }
@@ -245,12 +250,9 @@ Return Value:
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
-    fileObject->Flags |= FO_CLEANUP_COMPLETE;
     DokanExecuteCleanup(RequestContext, /*UserModeCompleted=*/FALSE);
     return STATUS_SUCCESS;
   }
-
-  fileObject->Flags |= FO_CLEANUP_COMPLETE;
 
   eventContext->Context = ccb->UserContext;
   eventContext->FileFlags |=

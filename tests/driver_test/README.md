@@ -53,7 +53,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   `%DokanLibrary3%\dokan3.dll`, then executable directory).
 - `--iterations=<N>`: race-loop iterations for `CancelSuite` (oplock cancel race
   is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
-  watcher-close race (capped at `100`),
+  watcher-close race (capped at `100`) and same-handle close race (capped at
+  `200`),
   `TeardownAndMountSuite.MountUnmountRacesArmedPullExpiryTimer` (capped at
   `12`),
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesCreateAndQueries`

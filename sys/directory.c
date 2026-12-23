@@ -211,30 +211,57 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
   PDokanCCB ccb;
   PDokanFCB fcb;
   PFILE_OBJECT fileObject;
+  NTSTATUS status = STATUS_PENDING;
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-  if (!RequestContext->Vcb) {
+  if (fileObject == NULL || !RequestContext->Vcb) {
     return STATUS_INVALID_PARAMETER;
   }
 
   ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
+  if (ccb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   fcb = ccb->Fcb;
-  ASSERT(fcb != NULL);
+  if (fcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
+  // Reject non-directory handles before acquiring VCB/FCB resources
+  // (DOKAN_FILE_DIRECTORY is set at create completion and only cleared once
+  // OpenCount reaches 0), matching FastFAT status order and keeping invalid
+  // file-handle calls off Vcb->Resource.
   if (!DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  if (DokanFCBIsPendingDeletion(fcb)) {
-    return STATUS_DELETE_PENDING;
-  }
-
+  // Acquire Vcb->Resource RO before Fcb->MainResource RO to preserve canonical
+  // lock ordering (Vcb->Resource -> Fcb->MainResource -> Vcb->NotifySync) while
+  // serializing against both DokanCleanupAllChangeNotificationWaiters
+  // (Vcb->Resource RW) and DokanDispatchCleanup (Fcb->MainResource RW).
+  DokanVCBLockRO(RequestContext->Vcb);
   DokanFCBLockRO(fcb);
   __try {
+    if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+      status = STATUS_NO_SUCH_DEVICE;
+      __leave;
+    }
+
+    if ((ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+         FO_CLEANUP_COMPLETE) != 0) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_NOTIFY_CLEANUP;
+      __leave;
+    }
+
+    if (DokanFCBIsPendingDeletion(fcb)) {
+      status = STATUS_DELETE_PENDING;
+      __leave;
+    }
+
     // These flags are only set for debugging purposes.
     DokanFCBFlagsSetBit(fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
     DokanCCBFlagsSetBit(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
@@ -246,15 +273,16 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
         BooleanFlagOn(RequestContext->IrpSp->Flags, SL_WATCH_TREE), FALSE,
         RequestContext->IrpSp->Parameters.NotifyDirectory.CompletionFilter,
         RequestContext->Irp, NULL, NULL);
+
+    // FsRtlNotifyFullChangeDirectory has now completed or pended the IRP and it
+    // is unsafe to access or complete the IRP.
+    RequestContext->DoNotComplete = TRUE;
   } __finally {
     DokanFCBUnlock(fcb);
+    DokanVCBUnlock(RequestContext->Vcb);
   }
 
-  // FsRtlNotifyFullChangeDirectory has now completed or pended the IRP and it
-  // is unsafe to access or complete the IRP.
-  RequestContext->DoNotComplete = TRUE;
-
-  return STATUS_PENDING;
+  return status;
 }
 
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
