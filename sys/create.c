@@ -275,6 +275,7 @@ static VOID DokanUnwindRetryCreateState(__in PREQUEST_CONTEXT RequestContext,
                                         __in PDokanCCB Ccb,
                                         __in PDokanFCB Fcb) {
   ASSERT(!Ccb->PendingCreateCounted);
+  ASSERT(!Ccb->PendingOverwriteCounted);
   Ccb->OplockBreakInProgress = FALSE;
   DokanMaybeBackOutAtomicOplockRequest(Ccb, RequestContext->Irp);
   DokanRemoveShareAccessIfAdded(FileObject, Ccb);
@@ -625,6 +626,111 @@ static NTSTATUS DokanEvaluateCreateOplockState(
     DOKAN_LOG_FINE_IRP(RequestContext, "STATUS_OPLOCK_BREAK_IN_PROGRESS");
   }
   return oplockStatus;
+}
+
+static BOOLEAN DokanIsDestructiveFileCreate(__in PDokanFCB Fcb,
+                                            __in ULONG Disposition,
+                                            __in BOOLEAN OpenTargetDirectory) {
+  BOOLEAN isDestructive = (BOOLEAN)(Disposition == FILE_OVERWRITE ||
+                                    Disposition == FILE_OVERWRITE_IF ||
+                                    Disposition == FILE_SUPERSEDE);
+  return (BOOLEAN)(isDestructive && !OpenTargetDirectory &&
+                   !DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY));
+}
+
+// Validates image/data section constraints and flushes/purges cached data
+// before dispatching a destructive FILE_OVERWRITE, FILE_OVERWRITE_IF, or
+// FILE_SUPERSEDE create to user mode. Must be called on a create dispatch or
+// oplock-retry thread at PASSIVE_LEVEL (never on a user-mode pull thread) with
+// DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource nor
+// Fcb->PagingIoResource held.
+static NTSTATUS DokanPrepareOverwriteOrSupersedeCreate(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in BOOLEAN IsDestructiveCreate) {
+  if (!IsDestructiveCreate) {
+    return STATUS_SUCCESS;
+  }
+
+  if (Fcb->SectionObjectPointers.ImageSectionObject != NULL &&
+      !MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForWrite)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Cannot overwrite/supersede active image section FCB=%p",
+                       Fcb);
+    return STATUS_SHARING_VIOLATION;
+  }
+
+  if (Fcb->SectionObjectPointers.DataSectionObject != NULL) {
+    LARGE_INTEGER zero = {0};
+    if (!MmCanFileBeTruncated(&Fcb->SectionObjectPointers, &zero)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Cannot overwrite/supersede user-mapped file FCB=%p",
+                         Fcb);
+      return STATUS_USER_MAPPED_FILE;
+    }
+    NTSTATUS flushStatus = DokanFlushAndPurgeFcbChecked(RequestContext, Fcb);
+    if (!NT_SUCCESS(flushStatus)) {
+      return flushStatus;
+    }
+  }
+
+  return STATUS_SUCCESS;
+}
+
+// Validates destructive overwrite/supersede section constraints and commits
+// share-access, pending-create, and pending-overwrite admission state. Must be
+// called on a create dispatch or oplock-retry thread at PASSIVE_LEVEL (never
+// on a user-mode pull thread) with DokanFCBLockRW(Fcb) held exclusively and
+// neither Vcb->Resource nor Fcb->PagingIoResource held.
+static NTSTATUS DokanPrepareAndAdmitCreate(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in PDokanFCB Fcb, __in PDokanCCB Ccb,
+    __in const EVENT_CONTEXT *EventContext, __in ULONG Disposition,
+    __in BOOLEAN OpenTargetDirectory, __in BOOLEAN CheckedShareAccess) {
+  BOOLEAN isDestructiveCreate =
+      DokanIsDestructiveFileCreate(Fcb, Disposition, OpenTargetDirectory);
+  NTSTATUS status = DokanPrepareOverwriteOrSupersedeCreate(RequestContext, Fcb,
+                                                           isDestructiveCreate);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  // Commit share access only after oplock and overwrite section checks succeed
+  // so parked or rejected creates never leave stale or duplicate reservations
+  // in Fcb->ShareAccess.
+  if (!Ccb->ShareAccessAdded) {
+    if (CheckedShareAccess) {
+      IoUpdateShareAccess(FileObject, &Fcb->ShareAccess);
+    } else {
+      IoSetShareAccess(
+          EventContext->Operation.Create.SecurityContext.DesiredAccess,
+          EventContext->Operation.Create.ShareAccess, FileObject,
+          &Fcb->ShareAccess);
+    }
+    Ccb->ShareAccessAdded = TRUE;
+  }
+
+  // Count this admitted create while it is pending in user mode so concurrent
+  // exclusive oplock requests and creates observe it before
+  // DokanCompleteCreate increments UncleanCount.
+  if (!Ccb->PendingCreateCounted) {
+    ++Fcb->PendingCreateCount;
+    Ccb->PendingCreateCounted = TRUE;
+  }
+
+  // Serialize concurrent SyncTypeCreateSection attempts and non-paging write
+  // EOF updates while this destructive create executes in user mode. Track the
+  // concurrent write high-water mark per pending CCB (starting at 0 here) so
+  // writes completed before this create starts are not carried into it, while
+  // a failed overlapping create leaves sibling pending CCBs untouched.
+  if (isDestructiveCreate && !Ccb->PendingOverwriteCounted) {
+    InterlockedExchange64(&Ccb->OverwriteConcurrentWriteEnd, 0);
+    if (InterlockedIncrement(&Fcb->PendingOverwriteCount) == 1) {
+      KeClearEvent(&Fcb->OverwriteDoneEvent);
+    }
+    Ccb->PendingOverwriteCounted = TRUE;
+  }
+
+  return STATUS_SUCCESS;
 }
 
 static BOOLEAN DokanIsPreStartSystemVolumeInfoPath(
@@ -1375,27 +1481,11 @@ Return Value:
       __leave;
     }
 
-    // Commit share access only after oplock checks complete synchronously so
-    // parked creates never leave stale or duplicate reservations in
-    // fcb->ShareAccess.
-    if (!ccb->ShareAccessAdded) {
-      if (checkedShareAccess) {
-        IoUpdateShareAccess(fileObject, &fcb->ShareAccess);
-      } else {
-        IoSetShareAccess(
-            eventContext->Operation.Create.SecurityContext.DesiredAccess,
-            eventContext->Operation.Create.ShareAccess, fileObject,
-            &fcb->ShareAccess);
-      }
-      ccb->ShareAccessAdded = TRUE;
-    }
-
-    // Count this admitted create while it is pending in user mode so
-    // concurrent exclusive oplock requests and creates observe it before
-    // DokanCompleteCreate increments UncleanCount.
-    if (!ccb->PendingCreateCounted) {
-      ++fcb->PendingCreateCount;
-      ccb->PendingCreateCounted = TRUE;
+    status = DokanPrepareAndAdmitCreate(
+        RequestContext, fileObject, fcb, ccb, eventContext, disposition,
+        openTargetDirectory, checkedShareAccess);
+    if (!NT_SUCCESS(status)) {
+      __leave;
     }
 
     // register this IRP to waiting IPR list
@@ -1416,6 +1506,8 @@ Return Value:
 
     if (!NT_SUCCESS(status)) {
       if (ccb != NULL) {
+        ASSERT(!ccb->PendingOverwriteCounted || fcbLocked);
+        DokanReleasePendingOverwriteIfCounted(ccb);
         ASSERT(!ccb->PendingCreateCounted || fcbLocked);
         DokanReleasePendingCreateIfCounted(ccb);
         ccb->OplockBreakInProgress = FALSE;
@@ -1477,13 +1569,95 @@ Return Value:
   return status;
 }
 
+// Caps sibling pending destructive CCBs' recorded concurrent-write high-water
+// marks after a successful truncation so an older late completion cannot
+// resurrect an earlier write superseded by this truncation. Caller holds
+// DokanFCBLockRW(Fcb) exclusively.
+static VOID DokanCapPendingOverwriteWriteEnds(__in PDokanFCB Fcb,
+                                              __in PDokanCCB CompletingCcb,
+                                              __in LONG64 CapEndOffset) {
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB other = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (other != CompletingCcb && other->PendingOverwriteCounted &&
+        other->OverwriteConcurrentWriteEnd > CapEndOffset) {
+      other->OverwriteConcurrentWriteEnd = CapEndOffset;
+    }
+  }
+}
+
+// Reconciles cached FCB EOF and emits directory change notifications for a
+// successful IRP_MJ_CREATE completion while holding DokanFCBLockRW(Fcb)
+// exclusively on the user-mode pull thread.
+static VOID DokanHandleCreateCompletionMetadataAndNotify(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in ULONG OrigDisposition,
+    __in BOOLEAN OpenTargetDirectory) {
+  if (OpenTargetDirectory) {
+    return;
+  }
+
+  ULONG_PTR createInfo = RequestContext->Irp->IoStatus.Information;
+  if (createInfo == FILE_CREATED) {
+    ULONG notifyFilter = DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)
+                             ? FILE_NOTIFY_CHANGE_DIR_NAME
+                             : FILE_NOTIFY_CHANGE_FILE_NAME;
+    DokanNotifyReportChange(RequestContext, Fcb, notifyFilter,
+                            FILE_ACTION_ADDED);
+    return;
+  }
+
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+    return;
+  }
+
+  BOOLEAN isOverwritten = (BOOLEAN)((OrigDisposition == FILE_OVERWRITE ||
+                                     OrigDisposition == FILE_OVERWRITE_IF) &&
+                                    createInfo == FILE_OVERWRITTEN);
+  BOOLEAN isSuperseded = (BOOLEAN)(OrigDisposition == FILE_SUPERSEDE &&
+                                   createInfo == FILE_SUPERSEDED);
+  if (!isOverwritten && !isSuperseded) {
+    return;
+  }
+
+  // Reconcile cached FileSize after user-mode truncation, preserving any
+  // higher EOF recorded by a concurrent non-paging write that completed while
+  // this destructive create was in flight. Cap any other still-pending
+  // destructive CCBs on Fcb to reconciledFileSize so an older late completion
+  // cannot resurrect an earlier write superseded by this truncation. Without
+  // an ABI extension returning an authoritative EOF in
+  // EVENT_INFORMATION.Operation.Create, keeping the per-create concurrent
+  // write max avoids clobbering a post-truncate write back to 0 (conservative
+  // if user mode ran an overlapping write before truncating) without blocking
+  // overlapped WriteFile IRPs on an uncancellable wait. Keep ValidDataLength
+  // at MAXLONGLONG (writes never advance VDL) and leave AllocationSize
+  // untouched so byte-range lock oplock checks stay active before a size
+  // query. Never acquire PagingIoResource or call CcFlushCache here on the
+  // pull thread; DokanPrepareOverwriteOrSupersedeCreate already ran checked
+  // flush/purge on the create dispatch or oplock-retry thread.
+  LONG64 reconciledFileSize = Ccb->PendingOverwriteCounted
+                                  ? InterlockedCompareExchange64(
+                                        &Ccb->OverwriteConcurrentWriteEnd, 0, 0)
+                                  : 0;
+  LONG otherPendingThreshold = Ccb->PendingOverwriteCounted ? 1 : 0;
+  if (ReadAcquire(&Fcb->PendingOverwriteCount) > otherPendingThreshold) {
+    DokanCapPendingOverwriteWriteEnds(Fcb, Ccb, reconciledFileSize);
+  }
+  InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,
+                        reconciledFileSize);
+  DokanNotifyReportChange(RequestContext, Fcb,
+                          FILE_NOTIFY_CHANGE_SIZE |
+                              FILE_NOTIFY_CHANGE_LAST_WRITE |
+                              FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                          FILE_ACTION_MODIFIED);
+}
+
 // Finalizes FCB/CCB state for a successful IRP_MJ_CREATE completion while
 // holding DokanFCBLockRW(Fcb) exclusively.
-static VOID DokanFinalizeSuccessfulCreate(__in PREQUEST_CONTEXT RequestContext,
-                                          __in PEVENT_INFORMATION EventInfo,
-                                          __in PDokanFCB Fcb,
-                                          __in PDokanCCB Ccb,
-                                          __in ULONG Options) {
+static VOID DokanFinalizeSuccessfulCreate(
+    __in PREQUEST_CONTEXT RequestContext, __in PEVENT_INFORMATION EventInfo,
+    __in PDokanFCB Fcb, __in PDokanCCB Ccb, __in ULONG Options,
+    __in ULONG OrigDisposition, __in BOOLEAN OpenTargetDirectory) {
   if ((Options & FILE_DIRECTORY_FILE) ||
       (EventInfo->Operation.Create.Flags & DOKAN_FILE_DIRECTORY)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "%s %p",
@@ -1501,11 +1675,9 @@ static VOID DokanFinalizeSuccessfulCreate(__in PREQUEST_CONTEXT RequestContext,
   // (matching NTFS, where opening `\` or its `$INDEX_ALLOCATION` aliases with
   // FILE_DELETE_ON_CLOSE succeeds without poisoning the root FCB with
   // DOKAN_FCB_STATE_DELETE_PENDING).
-  BOOLEAN openTargetDirectory =
-      BooleanFlagOn(RequestContext->IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
   BOOLEAN isVolumeRoot = (BOOLEAN)DokanCoreIsVolumeRootPath(
       (const uint16_t *)Fcb->FileName.Buffer, Fcb->FileName.Length);
-  if (DokanCoreShouldMarkDeleteOnClose(Options, openTargetDirectory != FALSE,
+  if (DokanCoreShouldMarkDeleteOnClose(Options, OpenTargetDirectory != FALSE,
                                        isVolumeRoot != FALSE)) {
     DokanCCBFlagsSetBit(Ccb, DOKAN_DELETE_ON_CLOSE);
     DOKAN_LOG_FINE_IRP(
@@ -1515,13 +1687,9 @@ static VOID DokanFinalizeSuccessfulCreate(__in PREQUEST_CONTEXT RequestContext,
 
   InterlockedIncrement(&Fcb->UncleanCount);
   DokanReleasePendingCreateIfCounted(Ccb);
-  if (RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
-    ULONG notifyFilter = DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)
-                             ? FILE_NOTIFY_CHANGE_DIR_NAME
-                             : FILE_NOTIFY_CHANGE_FILE_NAME;
-    DokanNotifyReportChange(RequestContext, Fcb, notifyFilter,
-                            FILE_ACTION_ADDED);
-  }
+  DokanHandleCreateCompletionMetadataAndNotify(
+      RequestContext, Fcb, Ccb, OrigDisposition, OpenTargetDirectory);
+  DokanReleasePendingOverwriteIfCounted(Ccb);
   Ccb->AtomicOplockRequestPending = FALSE;
   if (Ccb->OplockBreakInProgress) {
     Ccb->OplockBreakInProgress = FALSE;
@@ -1575,9 +1743,11 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Information = (ULONG_PTR)normalizedInfo;
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
-    DokanFinalizeSuccessfulCreate(RequestContext, EventInfo, fcb, ccb, options);
+    DokanFinalizeSuccessfulCreate(RequestContext, EventInfo, fcb, ccb, options,
+                                  origDisposition, openTargetDirectory);
   } else {
     ccb->OplockBreakInProgress = FALSE;
+    DokanReleasePendingOverwriteIfCounted(ccb);
     DokanReleasePendingCreateIfCounted(ccb);
     DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
     DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);

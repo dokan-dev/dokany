@@ -22,14 +22,6 @@
           "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize (#898)",
           "gap": "GAP-09"
         },
-        "CreateOpenTest.OverwriteAndSupersedeOfReadOnlyUserMappedFileFail": {
-          "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a read-only user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
-          "gap": "GAP-05"
-        },
-        "CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail": {
-          "reason": "dokan3.sys DokanDispatchCreate does not call MmCanFileBeTruncated on overwrite/supersede of a user-mapped file, allowing truncation instead of STATUS_USER_MAPPED_FILE",
-          "gap": "GAP-05"
-        },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens/creates with trailing '\\'",
           "gap": "GAP-14"
@@ -392,10 +384,6 @@
         },
         "InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) unconditionally emits FILE_NOTIFY_CHANGE_SIZE on FileEndOfFileInformation and FileAllocationInformation even when the size is unchanged",
-          "gap": "GAP-13"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede": {
-          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) emits change notifications only for FILE_CREATED, omitting FILE_ACTION_MODIFIED for FILE_OVERWRITTEN (CREATE_ALWAYS) and FILE_SUPERSEDED (FILE_SUPERSEDE)",
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify": {

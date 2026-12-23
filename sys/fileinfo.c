@@ -343,6 +343,58 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
+// Checked cache flush, paging-I/O drain fence, and cache purge for callers
+// (such as destructive IRP_MJ_CREATE) that must propagate writeback or purge
+// failures instead of discarding dirty data or proceeding with stale pages.
+// Callers must hold Fcb->MainResource exclusively and must not hold
+// Vcb->Resource or Fcb->PagingIoResource.
+NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
+                                      __in PDokanFCB Fcb) {
+  if (Fcb == NULL || Fcb->SectionObjectPointers.DataSectionObject == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
+
+  if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+
+  IO_STATUS_BLOCK ioStatus;
+  RtlZeroMemory(&ioStatus, sizeof(ioStatus));
+  ioStatus.Status = STATUS_SUCCESS;
+
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "CcFlushCache (checked) FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
+      Fcb->OpenCount, Fcb->UncleanCount);
+  CcFlushCache(&Fcb->SectionObjectPointers, /*FileOffset=*/NULL, /*Length=*/0,
+               &ioStatus);
+  if (!NT_SUCCESS(ioStatus.Status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "CcFlushCache failed FCB=%p Status=0x%08x %s", Fcb,
+                       ioStatus.Status, DokanGetNTSTATUSStr(ioStatus.Status));
+    return ioStatus.Status;
+  }
+
+  DokanPagingIoLockRW(Fcb);
+  DokanPagingIoUnlock(Fcb);
+
+  if (Fcb->SectionObjectPointers.DataSectionObject != NULL &&
+      !CcPurgeCacheSection(&Fcb->SectionObjectPointers, /*FileOffset=*/NULL,
+                           /*Length=*/0, /*UninitializeCacheMaps=*/FALSE)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "CcPurgeCacheSection failed FCB=%p",
+                       Fcb);
+    return STATUS_USER_MAPPED_FILE;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "CcFlushCache+Purge (checked) done FCB=%p, OpenCount=%lu, "
+                     "UncleanCount=%lu.",
+                     Fcb, Fcb->OpenCount, Fcb->UncleanCount);
+  return STATUS_SUCCESS;
+}
+
 #define DOKAN_INLINE_FLUSH_FCB_COUNT 16
 
 static BOOLEAN IsCachedDescendantFcb(__in PREQUEST_CONTEXT RequestContext,

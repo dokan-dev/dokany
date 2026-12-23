@@ -96,12 +96,30 @@ DokanFastIoRead(__in PFILE_OBJECT FileObject, __in PLARGE_INTEGER FileOffset,
   return FALSE;
 }
 
+// Acquires Fcb->MainResource exclusively for section synchronization. When
+// WaitForPendingOverwrite is TRUE (SyncTypeCreateSection), releases
+// MainResource while waiting for any in-flight destructive create
+// (FILE_OVERWRITE / FILE_OVERWRITE_IF / FILE_SUPERSEDE) to complete so new
+// sections cannot be created over pre-truncation file contents.
+static VOID DokanAcquireFcbForSectionSync(
+    __in PDokanFCB Fcb, __in BOOLEAN WaitForPendingOverwrite) {
+  DokanFCBLockRW(Fcb);
+  if (WaitForPendingOverwrite) {
+    while (ReadAcquire(&Fcb->PendingOverwriteCount) > 0) {
+      DokanFCBUnlock(Fcb);
+      KeWaitForSingleObject(&Fcb->OverwriteDoneEvent, Executive, KernelMode,
+                            /*Alertable=*/FALSE, /*Timeout=*/NULL);
+      DokanFCBLockRW(Fcb);
+    }
+  }
+  KeLeaveCriticalRegion();
+}
+
 FAST_IO_ACQUIRE_FILE DokanAcquireForCreateSection;
 VOID DokanAcquireForCreateSection(__in PFILE_OBJECT FileObject) {
   PDokanCCB ccb = (PDokanCCB)FileObject->FsContext2;
   if (ccb != NULL) {
-    DokanFCBLockRW(ccb->Fcb);
-    KeLeaveCriticalRegion();
+    DokanAcquireFcbForSectionSync(ccb->Fcb, /*WaitForPendingOverwrite=*/TRUE);
   }
   DOKAN_LOG_("FileObject=%p CCB=%p", FileObject, ccb);
 }
@@ -171,14 +189,14 @@ DokanFilterCallbackAcquireForCreateSection(__in PFS_FILTER_CALLBACK_DATA
 
   ccb = CallbackData->FileObject->FsContext2;
   DOKAN_LOG_("CCB=%p", ccb);
+  BOOLEAN isCreateSection =
+      (BOOLEAN)(CallbackData->Parameters.AcquireForSectionSynchronization
+                    .SyncType == SyncTypeCreateSection);
   if (ccb != NULL) {
-    DokanFCBLockRW(ccb->Fcb);
-    KeLeaveCriticalRegion();
+    DokanAcquireFcbForSectionSync(ccb->Fcb, isCreateSection);
   }
 
-  if (ccb == NULL ||
-      CallbackData->Parameters.AcquireForSectionSynchronization.SyncType !=
-          SyncTypeCreateSection) {
+  if (ccb == NULL || !isCreateSection) {
     return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
   } else if (ccb->Fcb->ShareAccess.Writers == 0) {
     return STATUS_FILE_LOCKED_WITH_ONLY_READERS;
