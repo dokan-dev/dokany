@@ -39,8 +39,10 @@ PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src);
 
 // Performs a deep copy of a UNICODE_STRING, where the actual destination
 // UNICODE_STRING struct already exists. If the destination struct has a
-// buffer already allocated, this function deletes it.
-BOOLEAN DokanDuplicateUnicodeString(__out PUNICODE_STRING Dest,
+// buffer already allocated, this function replaces it after copying so
+// self-copy (`Dest == Src`) is safe and allocation failure leaves `Dest`
+// unchanged.
+BOOLEAN DokanDuplicateUnicodeString(__inout PUNICODE_STRING Dest,
                                     __in const PUNICODE_STRING Src);
 
 // Wraps the given raw string as a UNICODE_STRING with no copying.

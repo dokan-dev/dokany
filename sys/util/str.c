@@ -58,12 +58,17 @@ DokanAllocateUnicodeString(__in PCWSTR String) {
 
 VOID DokanFreeUnicodeString(__in_opt PUNICODE_STRING UnicodeString) {
   if (UnicodeString != NULL) {
-    DokanFree(UnicodeString->Buffer);
+    if (UnicodeString->Buffer != NULL) {
+      DokanFree(UnicodeString->Buffer);
+    }
     DokanFree(UnicodeString);
   }
 }
 
 PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src) {
+  if (Src == NULL) {
+    return NULL;
+  }
   PUNICODE_STRING result = DokanAllocZero(sizeof(UNICODE_STRING));
   if (!result) {
     return NULL;
@@ -75,20 +80,35 @@ PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src) {
   return result;
 }
 
-BOOLEAN DokanDuplicateUnicodeString(__out PUNICODE_STRING Dest,
+BOOLEAN DokanDuplicateUnicodeString(__inout PUNICODE_STRING Dest,
                                     __in const PUNICODE_STRING Src) {
-  if (Dest->Buffer) {
-    DokanFree(Dest->Buffer);
-  }
-  Dest->Buffer = DokanAlloc(Src->MaximumLength);
-  if (!Dest->Buffer) {
-    Dest->Length = 0;
-    Dest->MaximumLength = 0;
+  if (Dest == NULL || Src == NULL || Src->Length > Src->MaximumLength ||
+      (Src->MaximumLength > 0 && Src->Buffer == NULL)) {
     return FALSE;
   }
-  Dest->MaximumLength = Src->MaximumLength;
+
+  PWSTR oldBuffer = Dest->Buffer;
+  if (Src->MaximumLength == 0) {
+    Dest->Buffer = NULL;
+    Dest->Length = 0;
+    Dest->MaximumLength = 0;
+    if (oldBuffer != NULL) {
+      DokanFree(oldBuffer);
+    }
+    return TRUE;
+  }
+
+  PWSTR newBuffer = DokanAlloc(Src->MaximumLength);
+  if (newBuffer == NULL) {
+    return FALSE;
+  }
+  RtlCopyMemory(newBuffer, Src->Buffer, Src->MaximumLength);
+  Dest->Buffer = newBuffer;
   Dest->Length = Src->Length;
-  RtlCopyMemory(Dest->Buffer, Src->Buffer, Dest->MaximumLength);
+  Dest->MaximumLength = Src->MaximumLength;
+  if (oldBuffer != NULL) {
+    DokanFree(oldBuffer);
+  }
   return TRUE;
 }
 
@@ -115,42 +135,72 @@ BOOLEAN StartsWithVolumeGuidPrefix(__in const UNICODE_STRING* Str) {
   return StartsWith(Str, &g_VolumeGuidPrefix);
 }
 
+static BOOLEAN IsWellFormedUnicodeString(__in const UNICODE_STRING *Str) {
+  return (BOOLEAN)((Str->Length % sizeof(WCHAR)) == 0 &&
+                   (Str->Length == 0 || Str->Buffer != NULL));
+}
+
 PUNICODE_STRING ChangePrefix(const UNICODE_STRING* Str,
                              const UNICODE_STRING* Prefix, BOOLEAN HasPrefix,
                              const UNICODE_STRING* NewPrefix) {
-  PUNICODE_STRING newStr = NULL;
-  BOOLEAN startWithPrefix = FALSE;
-  USHORT prefixLength = 0;
-
-  startWithPrefix = StartsWith(Str, Prefix);
-  if (!startWithPrefix && HasPrefix) {
-    DOKAN_LOG_("\"%wZ\" do not start with Prefix \"%wZ\"", Str, Prefix);
+  if (Str == NULL || NewPrefix == NULL) {
     return NULL;
   }
 
-  USHORT length = Str->Length + NewPrefix->Length;
-  if (startWithPrefix) {
-    prefixLength = Prefix->Length;
-    length -= Prefix->Length;
+  const uint16_t *prefixBuf = NULL;
+  size_t prefixLen = 0;
+  if (Prefix != NULL) {
+    prefixBuf = (const uint16_t *)Prefix->Buffer;
+    prefixLen = Prefix->Length;
   }
-  newStr = DokanAllocZero(sizeof(UNICODE_STRING));
+
+  size_t stripBytes = 0;
+  size_t resultBytes = 0;
+  if (!DokanCorePlanChangePrefix(
+          (const uint16_t *)Str->Buffer, Str->Length, prefixBuf, prefixLen,
+          HasPrefix != FALSE, (const uint16_t *)NewPrefix->Buffer,
+          NewPrefix->Length, &stripBytes, &resultBytes)) {
+    if (HasPrefix && Prefix != NULL && IsWellFormedUnicodeString(Str) &&
+        IsWellFormedUnicodeString(Prefix) && !StartsWith(Str, Prefix)) {
+      DOKAN_LOG_("\"%wZ\" do not start with Prefix \"%wZ\"", Str, Prefix);
+    }
+    return NULL;
+  }
+
+  PUNICODE_STRING newStr = DokanAllocZero(sizeof(UNICODE_STRING));
   if (!newStr) {
     DOKAN_LOG("Failed to allocate unicode_string");
     return NULL;
   }
+
+  const SIZE_T allocBytes = resultBytes + sizeof(WCHAR);
+  USHORT maxLength = (USHORT)resultBytes;
+  if (allocBytes <= MAXUSHORT) {
+    maxLength = (USHORT)allocBytes;
+  }
   newStr->Length = 0;
-  newStr->MaximumLength = length;
-  newStr->Buffer = DokanAllocZero(length);
+  newStr->MaximumLength = maxLength;
+  newStr->Buffer = DokanAllocZero(allocBytes);
   if (!newStr->Buffer) {
     DOKAN_LOG("Failed to allocate unicode_string buffer");
     DokanFree(newStr);
     return NULL;
   }
 
-  RtlUnicodeStringCopy(newStr, NewPrefix);
-  UNICODE_STRING strAfterPrefix = DokanWrapUnicodeString(
-      (PWCHAR)((PCHAR)Str->Buffer + prefixLength), Str->Length - prefixLength);
-  RtlUnicodeStringCat(newStr, &strAfterPrefix);
+  NTSTATUS status = STATUS_SUCCESS;
+  if (NewPrefix->Length > 0) {
+    status = RtlUnicodeStringCopy(newStr, NewPrefix);
+  }
+  if (NT_SUCCESS(status) && Str->Length > stripBytes) {
+    UNICODE_STRING strAfterPrefix =
+        DokanWrapUnicodeString((PWCHAR)((PCHAR)Str->Buffer + stripBytes),
+                               (USHORT)(Str->Length - stripBytes));
+    status = RtlUnicodeStringCat(newStr, &strAfterPrefix);
+  }
+  if (!NT_SUCCESS(status)) {
+    DokanFreeUnicodeString(newStr);
+    return NULL;
+  }
   return newStr;
 }
 
@@ -186,27 +236,13 @@ BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
 ULONG DokanSearchWcharinUnicodeStringWithUlong(
     __in PUNICODE_STRING inputPUnicodeString, __in WCHAR targetWchar,
     __in ULONG offsetPosition, __in int isIgnoreTargetWchar) {
-  ASSERT(inputPUnicodeString != NULL);
-
-  if (offsetPosition > inputPUnicodeString->MaximumLength) {
-    // trying to prevent BSOD for invalid input parameter
-    offsetPosition = inputPUnicodeString->Length;
-    // if inputPUnicodeString->Length == 0, the while loop will be skiped
-    // directly. So, the return value will be 0.
+  if (inputPUnicodeString == NULL) {
+    return 0;
   }
-
-  // 0 > 0 will return false and end the loop
-  while (offsetPosition > 0) {
-    offsetPosition--;
-
-    if (inputPUnicodeString->Buffer[offsetPosition] == targetWchar) {
-      if (isIgnoreTargetWchar == 1) {
-        offsetPosition++;  // the next is the beginning of filename
-      }
-      break;
-    }
-  }
-  return offsetPosition;
+  return (ULONG)DokanCoreFindLastUtf16Char(
+      (const uint16_t *)inputPUnicodeString->Buffer,
+      inputPUnicodeString->Length, (uint16_t)targetWchar,
+      (size_t)offsetPosition, isIgnoreTargetWchar != 0);
 }
 
 LONG DokanSearchUnicodeStringChar(__in PUNICODE_STRING UnicodeString,
