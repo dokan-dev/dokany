@@ -394,10 +394,6 @@
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
           "gap": "GAP-13"
         },
-        "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
-          "reason": "dokan3.sys IsInSameDirectory (sys/fileinfo.c) compares parent directory prefixes case-sensitively, emitting REMOVED/ADDED instead of RENAMED_OLD_NAME/RENAMED_NEW_NAME when the destination parent differs only in case",
-          "gap": "GAP-13"
-        },
         "InfoQueriesTest.ReadDirectoryChangesSetEndOfFileEmitsLastWrite": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only FILE_NOTIFY_CHANGE_SIZE on FileEndOfFileInformation and omits FILE_NOTIFY_CHANGE_LAST_WRITE when file size changes",
           "gap": "GAP-13"
@@ -652,10 +648,6 @@
           "reason": "MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) uses legacy FileRenameInformation (class 10) with FILE_RENAME_REPLACE_IF_EXISTS only and does not forward FILE_RENAME_IGNORE_READONLY_ATTRIBUTE via FileRenameInformationEx",
           "gap": "GAP-21"
         },
-        "RenameMoveTest.FileRenameInfoExInvalidFlagsRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) forwards all 32 FileRenameInformationEx Flags bits to DokanSetRenameInformation (dokan/setfile.c), but neither the kernel, dokan3.dll, nor MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) rejects undefined flag bits with STATUS_NOT_SUPPORTED",
-          "gap": "GAP-43"
-        },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
           "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS replacing an open target",
           "gap": "GAP-21"
@@ -679,10 +671,6 @@
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
           "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident (#1425)",
           "gap": "GAP-04"
-        },
-        "RenameMoveTest.RenameRegularFileBareTrailingBackslashFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) unconditionally strips trailing backslashes from FileRenameInformation.FileName, accepting simple same-directory regular-file renames ending in '\\' instead of returning STATUS_OBJECT_NAME_INVALID",
-          "gap": "GAP-14"
         },
         "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
           "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
@@ -727,10 +715,6 @@
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
           "gap": "GAP-13"
-        },
-        "StreamsTest.StreamRenameQualifiedSameFileTargetRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) accepts fully qualified and directory-relative same-file stream rename targets instead of rejecting them",
-          "gap": "GAP-35"
         },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
@@ -779,252 +763,24 @@
       "extends": "mirror_base",
       "description": "mirror.exe mounted as a network UNC share (/l M /n \\myfs\\dokan /p)",
       "xfails": {
-        "CreateOpenTest.ReOpenFileUpgradesAccessAfterRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations does not strip Dcb->UNCName from targetFileObject->FileName, failing MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "CreateOpenTest.ReadOnlyDirectoryAllowsChildRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
         "DataIoTest.NoBufferingUnalignedSeekOffsetRejected": {
           "reason": "MUP/dokan3.sys network mount accepts unaligned SetFilePointerEx offsets on FILE_FLAG_NO_BUFFERING handles",
           "gap": "GAP-08"
-        },
-        "InfoQueriesTest.FileId128BitStableAcrossRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.FileIndexStableAcrossRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.GetFinalPathNameByHandleWVolumeNameNone": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
         },
         "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller casing instead of canonical on-disk casing (queried on UNC starting build 17763)",
           "gap": "GAP-13",
           "os_min_build": 17763
         },
-        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryDirMove": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMove": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesDirNameRenamed": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesSubtreeRenameInChildDir": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryMovedAcrossParents": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryRenamed": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "LocksOplocksTest.OplockRhBrokenByMoveFileEx": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "LocksOplocksTest.OplockRhBrokenByRenameWithShareDelete": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformation with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "NamingPathsTest.ExtendedLengthLongPathRenameOverMaxPath": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.CaseOnlyRenameFileAndDirectory": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.ConcurrentRenameAndEnumerateStress": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.FileRenameInfoExInvalidFlagsRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformationEx with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.FileRenameInfoReplaceMappedTargetNonPosixFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformation with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails absolute-path FileRenameInformation with STATUS_OBJECT_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.MoveDirectoryReplaceFailsAndAfterRemoveSucceeds": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.MoveFileAcrossSubdirectories": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.MoveFileBasicReplaceAndReadOnlyTarget": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.MoveNonEmptyDirectorySubtreeAcrossParents": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameDeletePendingFileFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW/FileRenameInformation with PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails the direct-child MoveFileExW with ERROR_PATH_NOT_FOUND instead of ERROR_INVALID_PARAMETER on UNC mounts on build >= 26100 (deeper-descendant moves now fail ERROR_ACCESS_DENIED via DokanHasOpenDescendantFcb, and builds < 26100 fail the direct-child SL_OPEN_TARGET_DIRECTORY with ERROR_SHARING_VIOLATION before rename dispatch)",
-          "gap": "GAP-03",
-          "os_min_build": 26100
-        },
-        "RenameMoveTest.RenameDirectoryOverExistingFileSemantics": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameDirectoryWhileDirectoryHandleOpen": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameDirectoryWithOpenDescendantFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameFileOverExistingDirectoryFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameOverDataMappedTargetSucceeds": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenamePreservesAlternateDataStreams": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenamePreservesFileCreationAndLastWriteTimes": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenamePreservesFileIndexAndData": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameReadOnlySourceSucceedsAndKeepsReadOnly": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameSameNameNoOp": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameSubtreeWithDirtyCachedAndUnmappedSections": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameUpdatesFileChangeTime": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameWhileOpenWithShareDelete": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.RenameWhileOpenWithoutShareDeleteFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "RenameMoveTest.ReplaceFileWAtomicSwapPreservesCreationTimeAndBackup": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails ReplaceFileW internal rename with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
-        },
-        "SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
+          "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident, unless a host minifilter (such as WdFilter scanning remote files on open) pre-faults page 0 before the rename (#1425)",
+          "gap": "GAP-04",
+          "allow_xpass": true
         },
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller-supplied stream casing instead of canonical stored casing (normalized casing asserted on UNC starting build 17763)",
           "gap": "GAP-13",
           "os_min_build": 17763
-        },
-        "StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails stream rename with STATUS_OBJECT_PATH_NOT_FOUND instead of STATUS_INVALID_PARAMETER on UNC mounts because the UNC prefix is not stripped",
-          "gap": "GAP-03"
-        },
-        "TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
         }
       },
       "remove_xfails": [

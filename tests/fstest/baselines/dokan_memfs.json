@@ -387,10 +387,6 @@
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only RENAMED_OLD_NAME and RENAMED_NEW_NAME on same-directory replace renames, omitting FILE_ACTION_REMOVED for the displaced destination",
           "gap": "GAP-13"
         },
-        "InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase": {
-          "reason": "dokan3.sys IsInSameDirectory (sys/fileinfo.c) compares parent directory prefixes case-sensitively, emitting REMOVED/ADDED instead of RENAMED_OLD_NAME/RENAMED_NEW_NAME when the destination parent differs only in case",
-          "gap": "GAP-13"
-        },
         "InfoQueriesTest.ReadDirectoryChangesSetEndOfFileEmitsLastWrite": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits only FILE_NOTIFY_CHANGE_SIZE on FileEndOfFileInformation and omits FILE_NOTIFY_CHANGE_LAST_WRITE when file size changes",
           "gap": "GAP-13"
@@ -645,10 +641,6 @@
           "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) honors only FILE_RENAME_REPLACE_IF_EXISTS and does not yet implement FILE_RENAME_IGNORE_READONLY_ATTRIBUTE",
           "gap": "GAP-21"
         },
-        "RenameMoveTest.FileRenameInfoExInvalidFlagsRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) forwards all 32 FileRenameInformationEx Flags bits to DokanSetRenameInformation (dokan/setfile.c), but neither the kernel, dokan3.dll, nor fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects undefined flag bits with STATUS_NOT_SUPPORTED",
-          "gap": "GAP-43"
-        },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
           "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
@@ -668,10 +660,6 @@
         "RenameMoveTest.RenameHardLinkOntoSiblingHardLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
-        },
-        "RenameMoveTest.RenameRegularFileBareTrailingBackslashFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) unconditionally strips trailing backslashes from FileRenameInformation.FileName, accepting simple same-directory regular-file renames ending in '\\' instead of returning STATUS_OBJECT_NAME_INVALID",
-          "gap": "GAP-14"
         },
         "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
           "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
@@ -720,10 +708,6 @@
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
           "gap": "GAP-13"
-        },
-        "StreamsTest.StreamRenameQualifiedSameFileTargetRejected": {
-          "reason": "dokan3.sys PopulateRenameEventInformations (sys/fileinfo.c) accepts fully qualified and directory-relative same-file stream rename targets instead of rejecting them",
-          "gap": "GAP-35"
         },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",

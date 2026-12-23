@@ -62,25 +62,6 @@ inline UNICODE_STRING DokanWrapUnicodeString(__in WCHAR* Buffer,
   return result;
 }
 
-// Search WCHAR character position in a string.
-//
-// inputPUnicodeString, the input PUNICODE_STRING to search
-// targetWchar, the target WCHAR you want to search in the UNICODE_STRING
-// offsetPosition, the starting point to search
-// isIgnoreTargetWchar, boolean value, determine you want to truncate(ignore)
-// the UNICODE_STRING with the targetWchar or not.
-//
-// Example input :
-// \\DosDevices\\Global\\Volume{D6CC17C5-1734-4085-BCE7-964F1E9F5DE9} and
-// targetWchar = L'\\'
-// Set isIgnoreTargetWchar = 0, you are trying to get the offset in order to
-// get something like : \Volume{D6CC17C5-1734-4085-BCE7-964F1E9F5DE9}
-// Set isIgnoreTargetWchar = 1, you are trying to get the offset in order to
-// get something like : Volume{D6CC17C5-1734-4085-BCE7-964F1E9F5DE9}
-ULONG DokanSearchWcharinUnicodeStringWithUlong(
-    __in PUNICODE_STRING inputPUnicodeString, __in WCHAR targetWchar,
-    __in ULONG offsetPosition, __in int isIgnoreTargetWchar);
-
 // Return Char position in Unicode String if exist.
 LONG DokanSearchUnicodeStringChar(__in PUNICODE_STRING UnicodeString,
                                   __in WCHAR Char);

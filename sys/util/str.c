@@ -233,18 +233,6 @@ BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
       DestChars, NULL, NULL);
 }
 
-ULONG DokanSearchWcharinUnicodeStringWithUlong(
-    __in PUNICODE_STRING inputPUnicodeString, __in WCHAR targetWchar,
-    __in ULONG offsetPosition, __in int isIgnoreTargetWchar) {
-  if (inputPUnicodeString == NULL) {
-    return 0;
-  }
-  return (ULONG)DokanCoreFindLastUtf16Char(
-      (const uint16_t *)inputPUnicodeString->Buffer,
-      inputPUnicodeString->Length, (uint16_t)targetWchar,
-      (size_t)offsetPosition, isIgnoreTargetWchar != 0);
-}
-
 LONG DokanSearchUnicodeStringChar(__in PUNICODE_STRING UnicodeString,
                                   __in WCHAR Char) {
   return DokanSearchStringChar(UnicodeString->Buffer, UnicodeString->Length,
