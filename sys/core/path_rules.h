@@ -140,7 +140,8 @@ bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes);
 // `min(start_char, str_bytes / 2)` for the last occurrence of `target`.
 // Returns the matching 0-based code-unit index when `after_match` is false,
 // `index + 1` when `after_match` is true, or 0 if `str` is NULL, `str_bytes`
-// is odd or 0, `start_char` is 0, or `target` is not found.
+// is odd or 0, `start_char` is 0, or `target` is not found (indistinguishable
+// from a match at index 0 when `after_match` is false).
 size_t DokanCoreFindLastUtf16Char(const uint16_t *str, size_t str_bytes,
                                   uint16_t target, size_t start_char,
                                   bool after_match);
@@ -186,6 +187,11 @@ bool DokanCorePlanSimpleRename(const uint16_t *fcb_name, size_t fcb_bytes,
 // extracting the final component from `target_file_name` (`target_bytes` bytes)
 // and composing it under rooted `parent_dir` (`parent_bytes` bytes) via
 // `DokanCorePlanRelativeName`:
+// - `parent_dir` must be the FCB name of the opened `SL_OPEN_TARGET_DIRECTORY`
+//   target directory (the immediate parent of the final component), never the
+//   `RootDirectory` handle's FCB name. Leading components of `target_file_name`
+//   are validated for embedded NULs and consecutive `\\`, then discarded
+//   without matching against `parent_dir` or scanning for `:`.
 // - Rejects NULL outputs/inputs, empty/odd/overlong inputs, non-rooted
 //   `parent_dir`, embedded NULs, and consecutive `\\` separators.
 // - Strips at most one trailing `\` unconditionally (matching NTFS qualified

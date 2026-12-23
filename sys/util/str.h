@@ -35,13 +35,20 @@ PUNICODE_STRING DokanAllocateUnicodeString(__in PCWSTR String);
 VOID DokanFreeUnicodeString(__in_opt PUNICODE_STRING UnicodeString);
 
 // Allocates a new UNICODE_STRING and then deep copies the given one into it.
+// Returns NULL if `Src` is NULL, malformed, or allocation fails. When
+// `Src->MaximumLength == 0` (and `Src->Length == 0`), returns a non-NULL
+// UNICODE_STRING with `Buffer == NULL` (safely freed by
+// DokanFreeUnicodeString).
 PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src);
 
 // Performs a deep copy of a UNICODE_STRING, where the actual destination
 // UNICODE_STRING struct already exists. If the destination struct has a
 // buffer already allocated, this function replaces it after copying so
-// self-copy (`Dest == Src`) is safe and allocation failure leaves `Dest`
-// unchanged.
+// self-copy (`Dest == Src`) is safe and failure leaves `Dest` unchanged.
+// Returns FALSE if `Dest` or `Src` is NULL, `Src->Length > Src->MaximumLength`,
+// `Src->MaximumLength > 0 && Src->Buffer == NULL`, or allocation fails. When
+// `Src->MaximumLength == 0`, returns TRUE with `Dest->Buffer == NULL` (freeing
+// any prior `Dest->Buffer`) without allocating zero bytes.
 BOOLEAN DokanDuplicateUnicodeString(__inout PUNICODE_STRING Dest,
                                     __in const PUNICODE_STRING Src);
 

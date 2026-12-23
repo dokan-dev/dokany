@@ -309,6 +309,21 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Extract Layer 1 pure-C11 UTF-16 reverse-search,
+  prefix-change, and rename planning helpers into `sys/core/path_rules.{h,c}`
+  (`DokanCoreFindLastUtf16Char`, `DokanCorePlanChangePrefix`,
+  `DokanCorePlanSimpleRename`, `DokanCorePlanTargetRename`,
+  `DokanCoreCalcRenameEventLength`), harden `sys/util/str.{h,c}` (guard `NULL`
+  buffers in `DokanFreeUnicodeString`, guard `NULL`/malformed inputs in
+  `DokanAllocDuplicateString` and `DokanDuplicateUnicodeString`, make
+  `DokanDuplicateUnicodeString` self-copy safe and avoid zero-byte allocations
+  when `MaximumLength == 0`, guard `NULL`/overflow/zero-byte allocations,
+  malformed `%wZ` mismatch logging, and `RtlUnicodeStringCopy` /
+  `RtlUnicodeStringCat` return statuses in `ChangePrefix`, and fix
+  `WCHAR`-index vs. byte-length clamping in
+  `DokanSearchWcharinUnicodeStringWithUlong`), migrate reverse-backslash
+  lookups in `sys/dokan.c` and `sys/event.c` to `DokanCoreFindLastUtf16Char`,
+  and expand `tests/sys_core/path_rules_test.cpp` (#1409).
 - Kernel / Testing - Extract Layer 1 pure-C11 create policy rules
   (`sys/core/create_rules.{h,c}`: `DokanCoreValidateVolumeOpen`,
   `DokanCoreValidateCreatePolicy`, `DokanCoreEffectiveCreateOptions`,
