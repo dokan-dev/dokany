@@ -344,7 +344,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   lengths and reject undefined `FileRenameInformationEx` flag bits outside
   `0x000001FF` with `STATUS_NOT_SUPPORTED` (#1579); enforce
   `EVENT_CONTEXT_MAX_SIZE` before `AllocateEventContext` for all
-  `SetInformation` classes (incrementing `LargeIRPRegistrationCanceled`); fix
+  `SetInformation` classes (incrementing `LargeIRPRegistrationCanceled`), and
+  set `Operation.SetFile.BufferLength` on rename events to the serialized
+  `DOKAN_RENAME_INFORMATION` size (`FIELD_OFFSET(DOKAN_RENAME_INFORMATION,
+  FileName) + FileNameLength`, excluding the trailing NUL in the exact-sized,
+  8-byte-aligned frame) instead of the caller's `SetFile.Length`; reject
+  volume-root directory rename sources before `FlushAllCachedFcb` so rejected
+  root renames do not flush/purge cached descendants; fix
   pass-by-value `UNICODE_STRING` `%wZ` logging in
   `PopulateRenameEventInformations`; remove the now-unused
   `DokanSearchWcharinUnicodeStringWithUlong` helper from `sys/util/str.{h,c}`;
