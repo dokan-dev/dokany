@@ -96,11 +96,14 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 // descendant FCB (respecting path-component boundaries and the mount's case
 // sensitivity policy) with an open handle (UncleanCount > 0) or an admitted
 // in-flight create (PendingCreateCount > 0), observed via a single ReadAcquire8
-// of HasOpenOrPendingCreate. Intentionally still checks Vcb->FcbTable when
-// DirFcb->ReplacedByRename is TRUE to stay conservative for directories left
-// detached by AVL-node-allocation OOM in DokanRenameFcb. Acquires and releases
-// Vcb->Resource shared without locking any FCB; must be called at PASSIVE_LEVEL
-// with NO FCB locks held.
+// of HasOpenOrPendingCreate. Also checks non-Unlinked RenameOutcomeUnknown FCBs
+// on Vcb->ReplacedFcbList (ignoring ordinary rename-displaced FCBs) so an
+// intervening open/close that detaches a still-open child after a canceled or
+// timed-out rename cannot bypass open-descendant rejection before that handle
+// closes. Intentionally still checks when DirFcb->ReplacedByRename is TRUE to
+// stay conservative for directories left detached by AVL-node-allocation OOM in
+// DokanRenameFcb. Acquires and releases Vcb->Resource shared without locking
+// any FCB; must be called at PASSIVE_LEVEL with NO FCB locks held.
 BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb);
 
 // Prepares Vcb->FcbTable for renaming SourceFcb to NewFileName before the

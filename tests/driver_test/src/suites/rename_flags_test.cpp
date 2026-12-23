@@ -1818,6 +1818,141 @@ TEST(RenameFlagsSuite, CanceledRenameDetachesFcbBeforeLateMoveCommit) {
       RunAbortedRenameDetachesFcbCase(/*use_timeout=*/false));
 }
 
+// Verifies that when an in-flight rename of an open child times out, user mode
+// ultimately fails MoveFile (leaving the child in place), and an intervening
+// open/close detaches the original RenameOutcomeUnknown FCB onto
+// Vcb->ReplacedFcbList, DokanHasOpenDescendantFcb still rejects renaming the
+// parent directory with STATUS_ACCESS_DENIED until the original child handle
+// closes.
+TEST(RenameFlagsSuite,
+     TimedOutFailedChildRenameStillBlocksParentRenameAfterReopen) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"RenTimeoutChildVol");
+  fs->SeedDirectory(L"\\dir");
+  fs->SeedFile(L"\\dir\\child.bin",
+               std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto child_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(mount.Path(L"dir\\child.bin").c_str(),
+                    GENERIC_READ | DELETE | SYNCHRONIZE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(child_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  auto reset_ok = std::make_shared<std::atomic<bool>>(false);
+  fs->SetHook(FsOp::kMoveFile, [gate, reset_ok, self_pid](
+                                   const OpContext &ctx, NTSTATUS *status_out) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\DIR\\CHILD.BIN") {
+      if (GetDokanApi().ResetTimeout(/*timeout=*/1u, ctx.file_info) != FALSE) {
+        reset_ok->store(true, std::memory_order_release);
+      }
+      gate->Enter();
+      if (status_out != nullptr) {
+        *status_out = STATUS_ACCESS_DENIED;
+      }
+      return true;
+    }
+    return false;
+  });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    ScopedWorker worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(worker.Start([child_h, rename_status] {
+      const auto res = fstest::core::SetRenameInfo(child_h->get(), L"moved.bin",
+                                                   nullptr, false);
+      rename_status->store(res.status, std::memory_order_release);
+    })) << fstest::core::FormatWin32Error(worker.last_error());
+
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    EXPECT_TRUE(reset_ok->load(std::memory_order_acquire));
+    ASSERT_TRUE(worker.Join(wait_ms))
+        << fstest::core::FormatWin32Error(worker.last_error());
+
+    gate->ReleaseAll();
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+
+  const NTSTATUS observed = rename_status->load(std::memory_order_acquire);
+  ASSERT_EQ(observed, STATUS_INSUFFICIENT_RESOURCES)
+      << fstest::core::FormatNtStatus(observed);
+
+  std::vector<uint8_t> child_bytes;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\dir\\child.bin", &child_bytes));
+  std::vector<uint8_t> moved_bytes;
+  ASSERT_FALSE(fs->ReadNodeBytes(L"\\dir\\moved.bin", &moved_bytes));
+
+  // Reopen without FILE_SHARE_DELETE and immediately close: ControllableFs
+  // ignores share_access, so succeeding while child_h holds DELETE proves
+  // DokanGetFCB detached child_h's RenameOutcomeUnknown FCB onto
+  // Vcb->ReplacedFcbList and installed a fresh FCB (whose cleanup clears only
+  // the replacement's HasOpenOrPendingCreate).
+  {
+    fstest::core::UniqueHandle reopen(::CreateFileW(
+        mount.Path(L"dir\\child.bin").c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(reopen.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  auto dir_move_calls = std::make_shared<std::atomic<uint32_t>>(0u);
+  fs->SetHook(FsOp::kMoveFile, [dir_move_calls, self_pid](const OpContext &ctx,
+                                                          NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\DIR") {
+      dir_move_calls->fetch_add(1u, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      mount.Path(L"dir").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(dir_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const auto blocked =
+      fstest::core::SetRenameInfo(dir_h.get(), L"dir_renamed", nullptr, false);
+  EXPECT_EQ(blocked.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(blocked.status);
+  EXPECT_EQ(dir_move_calls->load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(fs->ReadNodeBytes(L"\\dir\\child.bin", &child_bytes));
+  EXPECT_FALSE(fs->ReadNodeBytes(L"\\dir_renamed\\child.bin", &moved_bytes));
+
+  // Closing the original detached child handle clears its
+  // HasOpenOrPendingCreate and removes it from ReplacedFcbList, allowing the
+  // parent directory rename to proceed.
+  child_h->reset();
+
+  const auto allowed =
+      fstest::core::SetRenameInfo(dir_h.get(), L"dir_renamed", nullptr, false);
+  EXPECT_EQ(allowed.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(allowed.status);
+  EXPECT_EQ(dir_move_calls->load(std::memory_order_acquire), 1u);
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\dir_renamed\\child.bin", &moved_bytes));
+  EXPECT_EQ(moved_bytes, std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  dir_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
 struct OplockHolderCloseGuard {
   AsyncRequestGuard *op_guard = nullptr;
   fstest::core::UniqueHandle *holder = nullptr;

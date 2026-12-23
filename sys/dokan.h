@@ -583,8 +583,10 @@ typedef struct _DokanVolumeControlBlock {
   // Avl Table storing the DokanFCB instances.
   RTL_AVL_TABLE FcbTable;
   // FCBs detached from FcbTable (ReplacedByRename == TRUE), guarded by
-  // Vcb->Resource. Scanned during dismount cache purge so displaced FCBs
-  // cannot keep standby sections pinning Vpb->ReferenceCount.
+  // Vcb->Resource. Scanned during dismount cache purge (so displaced FCBs
+  // cannot keep standby sections pinning Vpb->ReferenceCount) and by
+  // DokanHasOpenDescendantFcb (for active non-Unlinked RenameOutcomeUnknown
+  // entries only).
   LIST_ENTRY ReplacedFcbList;
   // Number of FCBs currently in FcbTable (live or GC-queued) whose FileName
   // contains ':' when Dcb->UseAltStream is enabled. Guarded by Vcb->Resource
@@ -813,14 +815,20 @@ typedef struct _DokanFileControlBlock {
   // if a STATUS_SUCCESS rename completion finds a missing staged rename buffer.
   // Written lock-free via WriteRelease8 at <= DISPATCH_LEVEL without holding
   // any ERESOURCE; read via ReadAcquire8 in DokanGetFCB,
-  // DokanScheduleFcbForGarbageCollection, and DokanIsFcbDetachedOrUnlinked so
-  // subsequent or retried opens of the old path detach this FCB and allocate a
-  // fresh one instead of aliasing SectionObjectPointers or colliding on
-  // FILE_CREATE. Sticky for the FCB's lifetime (never cleared, so it survives a
-  // later DokanRenameFcb and detaches again on the next open of the new name).
-  // Trade-off: if user mode ultimately fails the canceled or timed-out rename,
-  // existing handles' ShareAccess, oplock, and byte-range-lock state no longer
-  // constrains new opens of the same path because they land on a fresh FCB.
+  // DokanScheduleFcbForGarbageCollection, DokanIsFcbDetachedOrUnlinked, and
+  // DokanHasOpenDescendantFcb so subsequent or retried opens of the old path
+  // detach this FCB and allocate a fresh one instead of aliasing
+  // SectionObjectPointers or colliding on FILE_CREATE, while an active
+  // non-Unlinked marked FCB continues to block ancestor directory renames under
+  // its recorded FileName even after moving to Vcb->ReplacedFcbList. Sticky for
+  // the FCB's lifetime (never cleared, so it survives a later DokanRenameFcb
+  // and detaches again on the next open of the new name). Trade-off: if user
+  // mode ultimately fails the canceled or timed-out rename, existing handles'
+  // ShareAccess, oplock, and byte-range-lock state no longer constrains new
+  // opens of the same path because they land on a fresh FCB; conversely, if
+  // user mode commits a cross-directory move late, ancestor renames of the old
+  // parent stay conservatively blocked until existing handles close (and the
+  // untracked destination parent is not blocked).
   BOOLEAN RenameOutcomeUnknown;
   // Set once DokanPurgeVolumeCachedSections schedules this FCB for dismount
   // cache/image purge so stacked batches make guaranteed forward progress.
