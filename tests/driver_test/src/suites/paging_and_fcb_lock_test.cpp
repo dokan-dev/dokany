@@ -3988,7 +3988,7 @@ void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
                                       const std::atomic<int> &create_count,
                                       NTSTATUS expected_status,
                                       bool include_atomic_oplock,
-                                      NTSTATUS atomic_oplock_status = 0) {
+                                      NTSTATUS alt_atomic_oplock_status = 0) {
   constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
                               fstest::nt::kFileSynchronousIoNonalert;
   const std::array<DestructiveCreateAttempt, 4> attempts = {{
@@ -4009,11 +4009,16 @@ void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
     auto res = fstest::core::NtCreateFilePath(
         nt_path, attempt.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
         attempt.disposition, kSyncFile | attempt.extra_options);
-    const NTSTATUS want_status = (i == 3u && atomic_oplock_status != 0)
-                                     ? atomic_oplock_status
-                                     : expected_status;
-    EXPECT_EQ(res.status, want_status)
-        << fstest::core::FormatNtStatus(res.status);
+    const bool is_atomic_oplock =
+        (attempt.extra_options & fstest::nt::kFileOpenRequiringOplock) != 0;
+    if (is_atomic_oplock && alt_atomic_oplock_status != 0) {
+      EXPECT_TRUE(res.status == expected_status ||
+                  res.status == alt_atomic_oplock_status)
+          << fstest::core::FormatNtStatus(res.status);
+    } else {
+      EXPECT_EQ(res.status, expected_status)
+          << fstest::core::FormatNtStatus(res.status);
+    }
     EXPECT_EQ(create_count.load(std::memory_order_acquire), before);
   }
 }
@@ -4089,17 +4094,18 @@ void AssertUserMappedOverwriteBlockedAndRecovers(
     return false;
   });
 
-  // With PAGE_READWRITE, FsRtlOplockFsctrl declines FILE_OPEN_REQUIRING_OPLOCK
-  // (STATUS_OPLOCK_NOT_GRANTED) ahead of section truncation checks because
-  // writable user-mapped references exist; with PAGE_READONLY, the atomic
-  // oplock is reserved and then unwound on STATUS_USER_MAPPED_FILE.
-  const NTSTATUS atomic_status = (fl_protect == PAGE_READWRITE)
-                                     ? STATUS_OPLOCK_NOT_GRANTED
-                                     : STATUS_USER_MAPPED_FILE;
+  // With PAGE_READWRITE, FsRtlOplockFsctrl grants FILE_OPEN_REQUIRING_OPLOCK
+  // on Server 2016-2022 (so DokanPrepareOverwriteOrSupersedeCreate rejects and
+  // unwinds with STATUS_USER_MAPPED_FILE), whereas newer Windows 11 builds
+  // decline it with STATUS_OPLOCK_NOT_GRANTED ahead of section checks while
+  // writable user references exist. With PAGE_READONLY, all OS builds reserve
+  // the atomic oplock and unwind on STATUS_USER_MAPPED_FILE.
+  const NTSTATUS alt_atomic_status =
+      (fl_protect == PAGE_READWRITE) ? STATUS_OPLOCK_NOT_GRANTED : 0;
   AssertDestructiveCreatesRejected(fstest::core::VerbatimToNtPath(path),
                                    *create_count, STATUS_USER_MAPPED_FILE,
                                    /*include_atomic_oplock=*/true,
-                                   atomic_status);
+                                   alt_atomic_status);
   fs->ClearHooks();
 
   // Verify zero leaked share-access or atomic-oplock reservations on the same
