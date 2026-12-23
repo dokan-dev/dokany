@@ -137,6 +137,9 @@ inline PVOID DokanAllocZero(SIZE_T size) {
 // Pended pull IRPs store their monotonic 64-bit unbiased interrupt-time
 // deadline (0 = infinite) across DriverContext[0..1]; WDM IoCsq owns slot 3
 // (DRIVER_CONTEXT_IRP_ENTRY), and pull IRPs never enter PendingIrp lists.
+// DRIVER_CONTEXT_EVENT holds a staged large-write PEVENT_CONTEXT on
+// IRP_MJ_WRITE IRPs, or a staged PDOKAN_PENDING_RENAME on
+// IRP_MJ_SET_INFORMATION rename IRPs (FileRenameInformation / Ex).
 #define DRIVER_CONTEXT_PULL_DEADLINE 0
 #define DRIVER_CONTEXT_EVENT 2
 #define DRIVER_CONTEXT_IRP_ENTRY 3
@@ -779,18 +782,18 @@ typedef struct _DokanFileControlBlock {
   // TRUE iff this FCB is detached from Vcb->FcbTable (displaced by another FCB
   // renamed onto its name while handles/sections remained open, removed and
   // detached as a stale descendant or alternate-stream FCB during rename,
-  // detached when replaced after Unlinked final delete, or left outside the
-  // table because AVL node allocation failed during rename). Cleared back to
-  // FALSE if a subsequent DokanRenameFcb re-inserts the FCB; final close must
-  // not remove a detached FCB from Vcb->FcbTable. Writes are guarded by
-  // Vcb->Resource exclusive (and, for a live conflicting rename target, also
-  // Fcb->MainResource exclusive via DokanDetachConflictingRenameTargetLocked so
-  // displacement serializes against DokanDispatchCreate; stale descendant/ADS
-  // FCBs are removed and detached without acquiring Fcb->MainResource so rename
-  // completion on a pull thread cannot block on a candidate MainResource held
-  // across a user-mode round trip such as NtCreateSection or CcFlushCache);
-  // published via WriteRelease8 and read outside Vcb->Resource via
-  // ReadAcquire8.
+  // detached when replaced after Unlinked final delete or RenameOutcomeUnknown,
+  // or left outside the table because AVL node allocation failed during
+  // rename). Cleared back to FALSE if a subsequent DokanRenameFcb re-inserts
+  // the FCB; final close must not remove a detached FCB from Vcb->FcbTable.
+  // Writes are guarded by Vcb->Resource exclusive (and, for a live conflicting
+  // rename target, also Fcb->MainResource exclusive via
+  // DokanDetachConflictingRenameTargetLocked so displacement serializes
+  // against DokanDispatchCreate; stale descendant/ADS FCBs are removed and
+  // detached without acquiring Fcb->MainResource so rename completion on a
+  // pull thread cannot block on a candidate MainResource held across a
+  // user-mode round trip such as NtCreateSection or CcFlushCache); published
+  // via WriteRelease8 and read outside Vcb->Resource via ReadAcquire8.
   BOOLEAN ReplacedByRename;
   // TRUE once DokanCompleteCleanup has executed the confirmed user-mode final
   // delete cleanup for this FCB (even if concurrent cleanups complete out of
@@ -805,6 +808,20 @@ typedef struct _DokanFileControlBlock {
   // Fcb->MainResource) so retried or subsequent opens detach this FCB and
   // allocate a fresh one.
   BOOLEAN Unlinked;
+  // Latched TRUE when an in-flight rename IRP for this FCB is canceled or timed
+  // out after pending registration (so user mode may still commit MoveFile), or
+  // if a STATUS_SUCCESS rename completion finds a missing staged rename buffer.
+  // Written lock-free via WriteRelease8 at <= DISPATCH_LEVEL without holding
+  // any ERESOURCE; read via ReadAcquire8 in DokanGetFCB,
+  // DokanScheduleFcbForGarbageCollection, and DokanIsFcbDetachedOrUnlinked so
+  // subsequent or retried opens of the old path detach this FCB and allocate a
+  // fresh one instead of aliasing SectionObjectPointers or colliding on
+  // FILE_CREATE. Sticky for the FCB's lifetime (never cleared, so it survives a
+  // later DokanRenameFcb and detaches again on the next open of the new name).
+  // Trade-off: if user mode ultimately fails the canceled or timed-out rename,
+  // existing handles' ShareAccess, oplock, and byte-range-lock state no longer
+  // constrains new opens of the same path because they land on a fresh FCB.
+  BOOLEAN RenameOutcomeUnknown;
   // Set once DokanPurgeVolumeCachedSections schedules this FCB for dismount
   // cache/image purge so stacked batches make guaranteed forward progress.
   BOOLEAN PurgedOnDismount;
@@ -1389,9 +1406,29 @@ AllocateEventContext(__in PREQUEST_CONTEXT RequestContext,
 
 VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
 
+// Pre-allocated canonical destination filename staged in
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] for an in-flight
+// IRP_MJ_SET_INFORMATION rename (FileRenameInformation / Ex). Buffer is owned
+// by this struct until DokanCompleteSetInformation transfers it to
+// DokanRenameFcb or DokanFreePendingRenameContext frees both allocations.
+typedef struct _DOKAN_PENDING_RENAME {
+  PWCH Buffer;
+  USHORT Length;
+} DOKAN_PENDING_RENAME, *PDOKAN_PENDING_RENAME;
+
 // Frees any stashed large-write EVENT_CONTEXT stored in
-// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT].
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an IRP_MJ_WRITE IRP.
 VOID DokanFreePendingWriteEventContext(__in PIRP Irp);
+
+// Frees any staged DOKAN_PENDING_RENAME (and its filename buffer) stored in
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an
+// IRP_MJ_SET_INFORMATION IRP. When a staged rename was present and
+// MarkOutcomeUnknown is TRUE, latches Fcb->RenameOutcomeUnknown via
+// WriteRelease8 without acquiring any ERESOURCE. Non-paged; safe at
+// <= DISPATCH_LEVEL.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreePendingRenameContext(__inout PIRP Irp,
+                                  __in BOOLEAN MarkOutcomeUnknown);
 
 // Returns TRUE when IrpEntry represents an IRP_PAGING_IO read, write, or
 // set-information request (whose completion/cancellation takes no FCB lock).
@@ -1416,7 +1453,8 @@ PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject);
 
 // Registers a pending IRP and queues EventContext to user mode. Whenever this
 // function does not return STATUS_PENDING, it frees EventContext, any staged
-// write EventContext, and any DOKAN_MDL_ALLOCATED MDL on RequestContext->Irp.
+// write EventContext or rename context (without latching RenameOutcomeUnknown),
+// and any DOKAN_MDL_ALLOCATED MDL on RequestContext->Irp.
 NTSTATUS
 DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_CONTEXT EventContext);

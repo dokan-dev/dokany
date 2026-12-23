@@ -614,14 +614,15 @@ TEST(PagingAndFcbLockSuite, RenameDirectoryWithOpenCachedDescendantRejected) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Tracked as GAP-32 in baselines/dokan_driver.json: IsCachedDescendantFcb uses
-// case-sensitive StartsWith, so mapping \PARENT\TREE\dirty2.bin, closing its
-// file handle (UncleanCount == 0) before dirtying and unmapping (leaving a
-// dirty section prior to IRP_MJ_CLOSE), and renaming \parent\tree on a default
-// case-insensitive mount (nested beneath \parent so neither the renamed
-// directory FCB nor the SL_OPEN_TARGET_DIRECTORY parent FCB shares a
-// case-sensitive prefix; a root-level rename flushes everything via targetFcb
-// "\") skips flushing dirty2.bin before rename completes.
+// Regression test (formerly GAP-32): IsCachedDescendantFcb must match
+// descendant FCB paths using the mount's case-sensitivity policy so mapping
+// \PARENT\TREE\dirty2.bin, closing its file handle (UncleanCount == 0) before
+// dirtying and unmapping (leaving a dirty section prior to IRP_MJ_CLOSE), and
+// renaming \parent\tree on a default case-insensitive mount (nested beneath
+// \parent so neither the renamed directory FCB nor the
+// SL_OPEN_TARGET_DIRECTORY parent FCB shares a case-sensitive prefix; a
+// root-level rename flushes everything via targetFcb "\") flushes dirty2.bin
+// before rename completes.
 TEST(PagingAndFcbLockSuite,
      SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -655,6 +656,171 @@ TEST(PagingAndFcbLockSuite,
   EXPECT_TRUE(AllBytesEqual(stored, 0x33u));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+struct SiblingFlushCounts {
+  std::atomic<int> child_self{0};
+  std::atomic<int> child_other{0};
+  std::atomic<DWORD> child_other_pid{0};
+  std::atomic<int> dir2_self{0};
+  std::atomic<int> dir2_other{0};
+  std::atomic<int> dst2_self{0};
+  std::atomic<int> dst2_other{0};
+};
+
+void RecordSiblingPagingWrite(const OpContext &ctx, DWORD self_pid,
+                              SiblingFlushCounts *counts) noexcept {
+  if (ctx.file_info == nullptr || ctx.file_info->PagingIo == FALSE) {
+    return;
+  }
+  const bool is_self = (ctx.file_info->ProcessId == self_pid);
+  if (ctx.normalized_path == L"\\SRC\\DIR\\CHILD.DAT") {
+    if (!is_self) {
+      counts->child_other_pid.store(ctx.file_info->ProcessId,
+                                    std::memory_order_release);
+    }
+    (is_self ? counts->child_self : counts->child_other)
+        .fetch_add(1, std::memory_order_acq_rel);
+  } else if (ctx.normalized_path == L"\\SRC\\DIR2\\FILE.DAT") {
+    (is_self ? counts->dir2_self : counts->dir2_other)
+        .fetch_add(1, std::memory_order_acq_rel);
+  } else if (ctx.normalized_path == L"\\DST2\\FILE.DAT") {
+    (is_self ? counts->dst2_self : counts->dst2_other)
+        .fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+// Verifies IsCachedDescendantFcb enforces a path component boundary on both the
+// renamed source directory (\src\Dir vs. \src\Dir2\file.dat) and the
+// destination parent directory (\dst vs. \dst2\file.dat), while still flushing
+// a mixed-case dirty descendant (\src\DIR\child.dat) of the renamed subtree.
+// Uses a cross-parent move so flushing targetFcb (\dst) does not cover \src.
+TEST(PagingAndFcbLockSuite, SubtreeRenameDoesNotFlushLexicalSibling) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create();
+  fs->SeedDirectory(L"\\src");
+  fs->SeedDirectory(L"\\src\\Dir");
+  fs->SeedDirectory(L"\\src\\Dir2");
+  fs->SeedDirectory(L"\\dst");
+  fs->SeedDirectory(L"\\dst2");
+  fs->SeedFile(L"\\src\\Dir\\child.dat",
+               std::vector<uint8_t>(kFileSize, 0x16u));
+  fs->SeedFile(L"\\src\\Dir2\\file.dat",
+               std::vector<uint8_t>(kFileSize, 0x12u));
+  fs->SeedFile(L"\\dst2\\file.dat", std::vector<uint8_t>(kFileSize, 0x14u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Install the hook before dirtying any section so no background
+  // modified-page-writer HandleWrite can slip past RunHook (before data_lock_)
+  // prior to the pre-rename snapshot.
+  auto counts = std::make_shared<SiblingFlushCounts>();
+  fs->SetHook(FsOp::kWrite,
+              [counts, self_pid](const OpContext &ctx, NTSTATUS *) {
+                RecordSiblingPagingWrite(ctx, self_pid, counts.get());
+                return false;
+              });
+
+  ASSERT_NO_FATAL_FAILURE(DirtyClosedHandleUnmappedSection(
+      mount.Path(L"src\\DIR\\child.dat"), 0x55u));
+  fstest::core::UniqueHandle dir2_h;
+  fstest::core::UniqueHandle dst2_h;
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(L"src\\Dir2\\file.dat"), 0x33u, &dir2_h));
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(L"dst2\\file.dat"), 0x44u, &dst2_h));
+
+  std::vector<uint8_t> before_child;
+  std::vector<uint8_t> before_dir2;
+  std::vector<uint8_t> before_dst2;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\src\\Dir\\child.dat", &before_child));
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\src\\Dir2\\file.dat", &before_dir2));
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\dst2\\file.dat", &before_dst2));
+  const bool pre_flushed =
+      !AllBytesEqual(before_child, 0x16u) ||
+      !AllBytesEqual(before_dir2, 0x12u) ||
+      !AllBytesEqual(before_dst2, 0x14u) ||
+      counts->child_other.load(std::memory_order_acquire) > 0 ||
+      counts->dir2_other.load(std::memory_order_acquire) > 0 ||
+      counts->dst2_other.load(std::memory_order_acquire) > 0;
+  if (pre_flushed) {
+    const int pre_child_self =
+        counts->child_self.load(std::memory_order_acquire);
+    const int pre_child_other =
+        counts->child_other.load(std::memory_order_acquire);
+    fs->ClearHooks();
+    dir2_h.reset();
+    dst2_h.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+    GTEST_SKIP() << "Dirty section flushed before rename (child_self="
+                 << pre_child_self << ", child_other=" << pre_child_other
+                 << ")";
+  }
+
+  ASSERT_NE(::MoveFileExW(mount.Path(L"src\\Dir").c_str(),
+                          mount.Path(L"dst\\Dir_moved").c_str(), 0),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Read backing bytes before snapshotting counters and clearing the hook (and
+  // before closing sibling handles, whose IRP_MJ_CLEANUP flushes them) so any
+  // background modified-page-writer flush visible in the bytes is counted.
+  std::vector<uint8_t> child_after;
+  std::vector<uint8_t> dir2_after;
+  std::vector<uint8_t> dst2_after;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\dst\\Dir_moved\\child.dat", &child_after));
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\src\\Dir2\\file.dat", &dir2_after));
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\dst2\\file.dat", &dst2_after));
+  const int child_self = counts->child_self.load(std::memory_order_acquire);
+  const int child_other = counts->child_other.load(std::memory_order_acquire);
+  const DWORD child_other_pid =
+      counts->child_other_pid.load(std::memory_order_acquire);
+  const int dir2_self = counts->dir2_self.load(std::memory_order_acquire);
+  const int dir2_other = counts->dir2_other.load(std::memory_order_acquire);
+  const int dst2_self = counts->dst2_self.load(std::memory_order_acquire);
+  const int dst2_other = counts->dst2_other.load(std::memory_order_acquire);
+  fs->ClearHooks();
+
+  // Positive control: mixed-case descendant of \src\Dir was flushed on rename
+  // on the caller's thread. Also require child_self > 0 whenever a non-caller
+  // paging write hits a sibling so a FlushAllCachedFcb flush routed under a
+  // non-caller ProcessId fails instead of turning into a skip.
+  EXPECT_TRUE(AllBytesEqual(child_after, 0x55u));
+  const bool sibling_other_flush = (dir2_other > 0 || dst2_other > 0);
+  if (child_other == 0 || sibling_other_flush) {
+    EXPECT_GT(child_self, 0)
+        << "child_other=" << child_other
+        << " child_other_pid=" << child_other_pid
+        << " dir2_other=" << dir2_other << " dst2_other=" << dst2_other;
+  }
+  // Neither lexical sibling may be flushed by FlushAllCachedFcb.
+  EXPECT_EQ(dir2_self, 0);
+  EXPECT_EQ(dst2_self, 0);
+  if (dir2_other == 0) {
+    EXPECT_TRUE(AllBytesEqual(dir2_after, 0x12u));
+  }
+  if (dst2_other == 0) {
+    EXPECT_TRUE(AllBytesEqual(dst2_after, 0x14u));
+  }
+
+  dir2_h.reset();
+  dst2_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  if (sibling_other_flush && !HasFailure()) {
+    GTEST_SKIP() << "Background writer flushed sibling during rename "
+                    "(dir2_other="
+                 << dir2_other << ", dst2_other=" << dst2_other << ")";
+  }
+  if (child_self == 0 && !HasFailure()) {
+    GTEST_SKIP() << "Descendant flushed by non-caller PID during rename "
+                    "(child_other="
+                 << child_other << ", child_other_pid=" << child_other_pid
+                 << ")";
+  }
 }
 
 struct OplockCase {

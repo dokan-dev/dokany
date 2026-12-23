@@ -672,10 +672,6 @@
           "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident (#1425)",
           "gap": "GAP-04"
         },
-        "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
-          "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
-          "gap": "GAP-44"
-        },
         "SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) swallows non-STATUS_SUCCESS returns from SeAssignSecurity and resets newFileSecurityDescriptor to NULL, so dokan3.dll forwards NULL and mirror creates the file with inherited security instead of failing STATUS_INVALID_OWNER",
           "gap": "GAP-48"

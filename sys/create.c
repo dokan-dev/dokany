@@ -263,6 +263,9 @@ static BOOLEAN DokanDoesFcbMatchKey(__in PDokanDCB Dcb, __in PDokanFCB Fcb,
 static BOOLEAN DokanIsFcbDetachedOrUnlinked(__in PDokanFCB Fcb) {
   return (
       BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
+               ReadAcquire8(
+                   (CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
+                   FALSE ||
                ReadAcquire8((CHAR const volatile *)&Fcb->ReplacedByRename) !=
                    FALSE);
 }
@@ -327,10 +330,13 @@ static BOOLEAN DokanTryReuseRetryCreateFcb(
 
   DOKAN_LOG_FINE_IRP(
       RequestContext,
-      "Retried create FCB=%p is stale (Unlinked=%u Detached=%u "
-      "FcbName=\"%wZ\"); unwinding to fresh lookup",
+      "Retried create FCB=%p is stale (Unlinked=%u RenameUnknown=%u "
+      "Detached=%u FcbName=\"%wZ\"); unwinding to fresh lookup",
       retryFcb,
       (ULONG)(ReadAcquire8((CHAR const volatile *)&retryFcb->Unlinked) !=
+              FALSE),
+      (ULONG)(ReadAcquire8(
+                  (CHAR const volatile *)&retryFcb->RenameOutcomeUnknown) !=
               FALSE),
       (ULONG)(ReadAcquire8(
                   (CHAR const volatile *)&retryFcb->ReplacedByRename) != FALSE),

@@ -80,7 +80,6 @@ manifests under `baselines/`.
 | [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
 | [GAP-43](#gap-43-undefined-dispositionex-flag-bits-not-rejected) | Undefined DispositionEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
-| [GAP-44](#gap-44-mixed-case-subtree-rename-skips-dirty-unmapped-descendant-flush) | Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush | `memfs`, `mirror` | Semantic Bug |
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
@@ -640,14 +639,7 @@ host minifilter first updates `FileSize` via `FileStandardInformation`
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
 `FILE_NOTIFY_CHANGE_LAST_WRITE` when `FileEndOfFileInformation` changes EOF,
-`IsInSameDirectory` (`sys/fileinfo.c`) still compares parent directory
-prefixes case-sensitively when the source FCB and target parent FCB hold
-different parent casing, emitting `FILE_ACTION_REMOVED` / `FILE_ACTION_ADDED`
-instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`
-(note that `ReadDirectoryChangesSameDirRenameDifferentParentCase` now passes
-because `DokanPlanQualifiedRenameTarget` composes the destination from the live
-watched parent FCB's `FileName`),
-`DokanCompleteSetInformation` (`sys/fileinfo.c:981-987`) unconditionally fires
+`DokanCompleteSetInformation` (`sys/fileinfo.c`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
 `FileBasicInformation` set (tracked in #1175), `DokanCompleteWrite`
@@ -1414,36 +1406,6 @@ at dispatch in `DokanValidateRenameInput` in `sys/fileinfo.c`.)
 **Covered Tests:**
 
 - `DeleteTest.DispositionInfoExInvalidFlagsRejected` (`memfs`, `mirror`)
-
-### GAP-44: Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-- **Related:** `GAP-32` in `tests/driver_test/KNOWN_ISSUES.md`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] (verified
-against NTFS on Windows 10 build 19045 and Windows 11 build 26200), moving a
-directory across parents using differing case on a case-insensitive mount
-preserves dirty bytes written through a writable file mapping whose handle was
-closed prior to writing and unmapping.
-
-**Observed Dokan Behavior:**
-`FlushAllCachedFcb` (`sys/fileinfo.c`, called from
-`DokanPrepareRenameDispatch`) filters `Vcb->FcbTable` via
-`IsCachedDescendantFcb` (`sys/fileinfo.c`), which calls `StartsWith`
-(`sys/util/str.c`) and performs a case-sensitive UTF-16 comparison
-(`DokanCoreStartsWithUtf16`, `sys/core/path_rules.c`). Moving a lowercase
-source directory into a distinct destination parent skips flushing dirty
-unmapped descendant FCBs opened under uppercase casing (same-parent moves mask
-this via the destination parent flush in `DokanPrepareRenameDispatch`), and
-because `DokanRenameFcb` (`sys/util/fcb.c`) does not rewrite descendant FCB
-paths, reading the moved files returns stale bytes.
-
-**Covered Tests:**
-
-- `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection`
-  (`memfs`, `mirror`)
 
 ### GAP-45: Synchronous Append Writes Corrupt `CurrentByteOffset`
 

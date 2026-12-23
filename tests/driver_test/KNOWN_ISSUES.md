@@ -31,8 +31,9 @@ Retired identifiers are not reused: `GAP-10` (volume-root
 `FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12` (the
 `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in commit
 `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding instead of
-returning `STATUS_ACCESS_DENIED`), and `GAP-29` (case-sensitive pre-start
-`\System Volume Information` prefix matching, `#1488`) have been fixed and
+returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
+`\System Volume Information` prefix matching, `#1488`), and `GAP-32`
+(case-sensitive `IsCachedDescendantFcb` prefix matching) have been fixed and
 removed.
 
 ---
@@ -55,7 +56,6 @@ removed.
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
-| [GAP-32](#gap-32-iscacheddescendantfcb-uses-case-sensitive-prefix-matching) | IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching | Unfiled | Medium |
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
@@ -361,33 +361,6 @@ with `ERROR_LOCK_VIOLATION` (`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-32: IsCachedDescendantFcb Uses Case-Sensitive Prefix Matching
-
-**Tracking Issue:** Unfiled
-
-`sys/fileinfo.c` (`IsCachedDescendantFcb`), called by `sys/fileinfo.c`
-(`FlushAllCachedFcb`) on directory rename, calls case-sensitive `StartsWith`
-(`sys/util/str.c` (`StartsWith`) -> `sys/core/path_rules.c`
-(`DokanCoreStartsWithUtf16`)). Mapping `\PARENT\TREE\dirty2.bin`, closing its
-file handle (`UncleanCount == 0`) before dirtying and unmapping the view (so a
-dirty section remains prior to `IRP_MJ_CLOSE`), and renaming `\parent\tree` on a
-default case-insensitive mount skips flushing the cached descendant prior to
-rename completion because neither the renamed directory FCB nor the
-`SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c` (`DokanDispatchCreate`),
-flushed in `sys/fileinfo.c` (`DokanDispatchSetInformation`)) shares a
-case-sensitive prefix (root-level renames mask this because `targetFcb` is `\`).
-See also `GAP-44` in `tests/fstest/CONFORMANCE_GAPS.md`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `PagingAndFcbLockSuite.SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

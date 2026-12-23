@@ -19,11 +19,13 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
@@ -83,6 +85,16 @@ constexpr ULONG kFileRenameInfoExClass =
 constexpr ULONG kFileFsAttributeInfoClass =
     static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
 
+constexpr NTSTATUS kStatusReparse = static_cast<NTSTATUS>(0x00000104L);
+
+enum class RawRenameReplyMode : uint8_t {
+  kEcho = 0,
+  kSpoofed,
+  kEmpty,
+  kFailAccessDenied,
+  kNonZeroSuccess,
+};
+
 struct CapturedWireRename {
   ULONG info_class = 0;
   ULONG flags = 0;
@@ -90,6 +102,7 @@ struct CapturedWireRename {
   ULONG file_name_length = 0;
   BOOLEAN replace_if_exists = FALSE;
   bool payload_truncated = false;
+  std::wstring dest_name;
 };
 
 struct RawRenamePumpState {
@@ -98,6 +111,9 @@ struct RawRenamePumpState {
   fstest::core::UniqueHandle dispatch_ready;
   DWORD self_pid = 0;
   DWORD timeout_ms = 15000;
+  bool advertise_named_streams = false;
+  std::atomic<RawRenameReplyMode> rename_reply_mode{RawRenameReplyMode::kEcho};
+  std::atomic<bool> reply_basic_with_payload{false};
   std::atomic<bool> stop{false};
   std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
   std::atomic<bool> last_timed_out{false};
@@ -179,6 +195,7 @@ fstest::core::NtResult<void> SendLegacyRenameWithDirtyPadding(
   }
 
   fstest::nt::IoStatusBlock iosb{};
+  iosb.information = 0x1234u;
   result.status = ntdll.NtSetInformationFile(
       handle, &iosb, bytes, static_cast<ULONG>(total_size),
       fstest::nt::FileInfoClass::FileRenameInformation);
@@ -286,7 +303,8 @@ void HandleRawQueryVolumeInformation(RawRenamePumpState *st,
       reply_buf->Reset(ev->SerialNumber, ev->Context, kRequired);
   fstest::nt::FileFsAttributeInfo header{};
   header.file_system_attributes =
-      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES;
+      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+      (st->advertise_named_streams ? FILE_NAMED_STREAMS : 0UL);
   header.maximum_component_name_length = 255;
   header.file_system_name_length = kFsNameBytes;
   uint8_t *out = reply_buf->payload();
@@ -316,6 +334,9 @@ void HandleRawRename(RawRenamePumpState *st, const uint8_t *buf,
         (wire.FileNameLength % sizeof(WCHAR)) == 0u) {
       name_bytes = wire.FileNameLength;
       entry.file_name_length = wire.FileNameLength;
+      entry.dest_name.resize(wire.FileNameLength / sizeof(WCHAR));
+      std::memcpy(entry.dest_name.data(), buf + offset + kMinRenameBytes,
+                  wire.FileNameLength);
     } else {
       entry.payload_truncated = true;
     }
@@ -329,6 +350,27 @@ void HandleRawRename(RawRenamePumpState *st, const uint8_t *buf,
   if (name_bytes == 0u) {
     reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
         STATUS_INVALID_PARAMETER;
+    return;
+  }
+  const RawRenameReplyMode mode =
+      st->rename_reply_mode.load(std::memory_order_acquire);
+  if (mode == RawRenameReplyMode::kEmpty ||
+      mode == RawRenameReplyMode::kNonZeroSuccess) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context, 0u)->Status =
+        (mode == RawRenameReplyMode::kEmpty) ? STATUS_SUCCESS : kStatusReparse;
+    return;
+  }
+  if (mode == RawRenameReplyMode::kSpoofed ||
+      mode == RawRenameReplyMode::kFailAccessDenied) {
+    constexpr wchar_t kSpoofed[] = L"\\spoofed.bin";
+    constexpr ULONG kSpoofedBytes =
+        static_cast<ULONG>((std::size(kSpoofed) - 1u) * sizeof(wchar_t));
+    EVENT_INFORMATION *reply =
+        reply_buf->Reset(ev->SerialNumber, ev->Context, kSpoofedBytes);
+    std::memcpy(reply_buf->payload(), kSpoofed, kSpoofedBytes);
+    reply->Status = (mode == RawRenameReplyMode::kSpoofed)
+                        ? STATUS_SUCCESS
+                        : STATUS_ACCESS_DENIED;
     return;
   }
   EVENT_INFORMATION *reply =
@@ -389,6 +431,17 @@ void HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
     st->unexpected_rename_events.fetch_add(1u, std::memory_order_acq_rel);
     reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
         STATUS_UNSUCCESSFUL;
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjSetInformation &&
+      ev->ProcessId == st->self_pid &&
+      ev->Operation.SetFile.FileInformationClass == kFileBasicInfoClass &&
+      st->reply_basic_with_payload.load(std::memory_order_acquire)) {
+    constexpr uint8_t kDummy[4] = {0xAAu, 0xBBu, 0xCCu, 0xDDu};
+    EVENT_INFORMATION *reply = reply_buf->Reset(
+        ev->SerialNumber, ev->Context, static_cast<ULONG>(sizeof(kDummy)));
+    std::memcpy(reply_buf->payload(), kDummy, sizeof(kDummy));
+    reply->Status = STATUS_SUCCESS;
     return;
   }
   const ULONG info_class = (ev->MajorFunction == kIrpMjSetInformation)
@@ -501,6 +554,7 @@ void ExerciseRenameFlagCases(HANDLE handle, RawRenamePumpState *trace_state) {
         fstest::core::SetRenameInfoEx(handle, target, nullptr, flags);
     EXPECT_EQ(res.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(res.status) << format_unhandled();
+    EXPECT_EQ(res.information, 0u);
   }
   for (const ULONG flags : kInvalidExFlagCases) {
     SCOPED_TRACE(testing::Message()
@@ -518,6 +572,7 @@ void ExerciseRenameFlagCases(HANDLE handle, RawRenamePumpState *trace_state) {
     const auto res = SendLegacyRenameWithDirtyPadding(handle, target, replace);
     EXPECT_EQ(res.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(res.status) << format_unhandled();
+    EXPECT_EQ(res.information, 0u);
   }
 }
 
@@ -536,6 +591,7 @@ void ExerciseRawLargeAndRootRename(HANDLE file_handle,
   EXPECT_EQ(large_res.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(large_res.status)
       << "; unhandled=" << FormatUnhandledTrace(st);
+  EXPECT_EQ(large_res.information, 0u);
 
   // Volume-root rename must fail at kernel dispatch without emitting a rename
   // event to the raw pump (bypassing dokan3.dll's own root check).
@@ -1284,6 +1340,784 @@ TEST(RenameFlagsSuite, OversizedSetInformationAndVolumeRootRenameRejected) {
   EXPECT_EQ(counts->move_calls.load(std::memory_order_acquire), 0u);
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr DWORD kSectionPageSize = 4096u;
+constexpr DWORD kMaxDriverIrpTimeoutMs = 300000u;
+constexpr DWORD kRenameNotifyBufSize = 4096u;
+
+MountConfig MakeLongRenameIrpTimeoutConfig(DWORD wait_ms) noexcept {
+  MountConfig cfg;
+  const uint64_t scaled = static_cast<uint64_t>(wait_ms) * 3u;
+  cfg.timeout_ms = static_cast<ULONG>(
+      (std::min)(scaled, static_cast<uint64_t>(kMaxDriverIrpTimeoutMs)));
+  return cfg;
+}
+
+bool AllViewBytesEqual(const void *ptr, size_t len, uint8_t expected) noexcept {
+  const auto *bytes = static_cast<const volatile uint8_t *>(ptr);
+  for (size_t i = 0; i < len; ++i) {
+    if (bytes[i] != expected) {
+      return false;
+    }
+  }
+  return len > 0u;
+}
+
+fstest::core::NtResult<void> SendRenameWithSeededIosb(
+    HANDLE handle, fstest::nt::FileInfoClass info_class,
+    std::wstring_view target_name, ULONG_PTR iosb_seed) {
+  fstest::core::NtResult<void> result{};
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtSetInformationFile == nullptr) {
+    result.status = STATUS_NOT_IMPLEMENTED;
+    return result;
+  }
+  constexpr size_t kHeaderOffset =
+      offsetof(fstest::nt::FileRenameInfo, file_name);
+  const size_t name_bytes = target_name.size() * sizeof(wchar_t);
+  const size_t total_size = (std::max)(sizeof(fstest::nt::FileRenameInfo),
+                                       kHeaderOffset + name_bytes);
+  const size_t word_count =
+      (total_size + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  std::vector<uint64_t> storage(word_count, 0u);
+  auto *bytes = reinterpret_cast<uint8_t *>(storage.data());
+  auto *info = reinterpret_cast<fstest::nt::FileRenameInfo *>(bytes);
+  info->file_name_length = static_cast<ULONG>(name_bytes);
+  if (name_bytes > 0u) {
+    std::memcpy(bytes + kHeaderOffset, target_name.data(), name_bytes);
+  }
+  fstest::nt::IoStatusBlock iosb{};
+  iosb.information = iosb_seed;
+  result.status = ntdll.NtSetInformationFile(
+      handle, &iosb, bytes, static_cast<ULONG>(total_size), info_class);
+  result.information = iosb.information;
+  return result;
+}
+
+void ExpectHandleFileName(HANDLE handle, std::wstring_view expected) {
+  const auto queried = fstest::core::QueryFileNameInfo(handle);
+  ASSERT_EQ(queried.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(queried.status);
+  ASSERT_TRUE(queried.value.has_value());
+  EXPECT_EQ(*queried.value, expected);
+}
+
+void ExerciseRawStagedRenameReplies(HANDLE handle, RawRenamePumpState *st) {
+  // 1. Spoofed echoed filename on FileRenameInformation is ignored and
+  // IoStatus.Information is overwritten with 0.
+  st->rename_reply_mode.store(RawRenameReplyMode::kSpoofed,
+                              std::memory_order_release);
+  const auto r1 = SendRenameWithSeededIosb(
+      handle, fstest::nt::FileInfoClass::FileRenameInformation, L"staged_1.bin",
+      0x1234u);
+  EXPECT_EQ(r1.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(r1.status);
+  EXPECT_EQ(r1.information, 0u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(handle, L"\\staged_1.bin"));
+
+  // 2. Empty reply payload (BufferLength == 0) on FileRenameInformationEx
+  // succeeds using the dispatch-staged buffer and zeroes IoStatus.Information.
+  st->rename_reply_mode.store(RawRenameReplyMode::kEmpty,
+                              std::memory_order_release);
+  const auto r2 = SendRenameWithSeededIosb(
+      handle, fstest::nt::FileInfoClass::FileRenameInformationEx,
+      L"staged_2.bin", 0x5678u);
+  EXPECT_EQ(r2.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(r2.status);
+  EXPECT_EQ(r2.information, 0u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(handle, L"\\staged_2.bin"));
+
+  // 3. Trailing :$DATA is trimmed in the staged FCB key while remaining
+  // untrimmed on the outbound wire event, even with a spoofed reply payload.
+  st->rename_reply_mode.store(RawRenameReplyMode::kSpoofed,
+                              std::memory_order_release);
+  const auto r3 = SendRenameWithSeededIosb(
+      handle, fstest::nt::FileInfoClass::FileRenameInformation, L":ads:$DATA",
+      0x9ABCu);
+  EXPECT_EQ(r3.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(r3.status);
+  EXPECT_EQ(r3.information, 0u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(handle, L"\\staged_2.bin:ads"));
+
+  // 4. Failed rename reply with non-zero BufferLength leaves FCB name intact
+  // and frees the staged rename context.
+  st->rename_reply_mode.store(RawRenameReplyMode::kFailAccessDenied,
+                              std::memory_order_release);
+  const auto r4 = SendRenameWithSeededIosb(
+      handle, fstest::nt::FileInfoClass::FileRenameInformation, L":rejected",
+      0xCDEu);
+  EXPECT_EQ(r4.status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(r4.status);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(handle, L"\\staged_2.bin:ads"));
+
+  // 5. Non-zero NT_SUCCESS reply (STATUS_REPARSE, BufferLength == 0, matching
+  // dokan/setfile.c when MoveFile returns != STATUS_SUCCESS) is normalized to
+  // STATUS_INVALID_PARAMETER without renaming the FCB, and frees the staged
+  // rename context.
+  st->rename_reply_mode.store(RawRenameReplyMode::kNonZeroSuccess,
+                              std::memory_order_release);
+  const auto r5 = SendRenameWithSeededIosb(
+      handle, fstest::nt::FileInfoClass::FileRenameInformation, L":reparse",
+      0xDEFu);
+  EXPECT_EQ(r5.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(r5.status);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(handle, L"\\staged_2.bin:ads"));
+
+  // 6. Non-rename SetInformation also zeroes IoStatus.Information regardless of
+  // EventInfo->BufferLength.
+  ASSERT_NE(fstest::core::Ntdll().NtSetInformationFile, nullptr);
+  st->reply_basic_with_payload.store(true, std::memory_order_release);
+  fstest::nt::FileBasicInfo basic{};
+  fstest::nt::IoStatusBlock basic_iosb{};
+  basic_iosb.information = 0xBEEFu;
+  const NTSTATUS basic_st = fstest::core::Ntdll().NtSetInformationFile(
+      handle, &basic_iosb, &basic, static_cast<ULONG>(sizeof(basic)),
+      fstest::nt::FileInfoClass::FileBasicInformation);
+  EXPECT_EQ(basic_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(basic_st);
+  EXPECT_EQ(basic_iosb.information, 0u);
+}
+
+// Verifies DokanCompleteSetInformation consumes the canonical destination
+// buffer staged at dispatch (ignoring spoofed or empty EVENT_INFORMATION.Buffer
+// replies and trimming :$DATA while forwarding the untrimmed wire name),
+// releases the staged buffer on failure and non-zero NT_SUCCESS replies
+// (normalizing the latter to STATUS_INVALID_PARAMETER), and unconditionally
+// zeroes IoStatus.Information for both rename and non-rename SetInformation
+// classes.
+TEST(RenameFlagsSuite, RawRenameCompletionUsesStagedNameAndZeroesInformation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(),
+                            DOKAN_EVENT_ALTERNATIVE_STREAM_ON,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  auto opened_disk = OpenNtObject(
+      KernelDeviceToNtPath(session.info().device_name),
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+
+  auto st = std::make_shared<RawRenamePumpState>();
+  st->disk = std::move(*opened_disk.value);
+  st->pump_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  st->dispatch_ready.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                          /*bInitialState=*/FALSE, nullptr));
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+  st->advertise_named_streams = true;
+  ASSERT_TRUE(st->pump_ready.valid() && st->dispatch_ready.valid());
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard release_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+  ASSERT_TRUE(pump.Start([st] { RunRawRenamePump(st); }))
+      << fstest::core::FormatWin32Error(pump.last_error());
+
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  ASSERT_NO_FATAL_FAILURE(WaitForRawDispatch(st, nt_prefix, timeout_ms));
+
+  auto handle = OpenNtObject(
+      nt_prefix + L"staged_0.bin",
+      DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(handle.ok()) << fstest::core::FormatNtStatus(handle.status);
+
+  ExerciseRawStagedRenameReplies(handle.value->get(), st.get());
+  handle.value->reset();
+
+  release_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms))
+      << fstest::core::FormatWin32Error(pump.last_error());
+  EXPECT_FALSE(st->last_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st->last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->last_status.load(std::memory_order_acquire));
+  EXPECT_FALSE(st->trailing_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS trailing_st =
+      st->trailing_status.load(std::memory_order_acquire);
+  EXPECT_TRUE(trailing_st == STATUS_SUCCESS ||
+              trailing_st == STATUS_NO_SUCH_DEVICE ||
+              trailing_st == STATUS_DEVICE_REMOVED)
+      << fstest::core::FormatNtStatus(trailing_st);
+  ASSERT_TRUE(release_guard.released);
+  slot_guard.Disarm();
+
+  std::vector<CapturedWireRename> captures;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    captures = st->captures;
+  }
+  EXPECT_EQ(st->unexpected_rename_events.load(std::memory_order_acquire), 0u);
+  ASSERT_EQ(captures.size(), 5u)
+      << "unhandled=" << FormatUnhandledTrace(st.get());
+  EXPECT_EQ(captures[2].dest_name, L"\\staged_2.bin:ads:$DATA");
+}
+
+bool CancelRenameWorkerUntilDone(HANDLE file_handle, HANDLE worker_thread,
+                                 DWORD wait_ms, std::string *error_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+  while (::GetTickCount64() < deadline) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelIoEx(file_handle, nullptr) == FALSE) {
+      const DWORD err = ::GetLastError();
+      if (err != ERROR_NOT_FOUND) {
+        *error_out =
+            "CancelIoEx failed: " + fstest::core::FormatWin32Error(err);
+        return false;
+      }
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelSynchronousIo(worker_thread) == FALSE) {
+      const DWORD err = ::GetLastError();
+      if (err != ERROR_NOT_FOUND) {
+        *error_out = "CancelSynchronousIo failed: " +
+                     fstest::core::FormatWin32Error(err);
+        return false;
+      }
+    }
+    const DWORD rc = ::WaitForSingleObject(worker_thread, 10u);
+    if (rc == WAIT_OBJECT_0) {
+      return true;
+    }
+    if (rc != WAIT_TIMEOUT) {
+      *error_out = "WaitForSingleObject failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+  }
+  return false;
+}
+
+bool WaitForMoveCallbackIdle(const std::shared_ptr<ControllableFs> &fs,
+                             DWORD wait_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+  while (fs->ActiveCallbacks(FsOp::kMoveFile) > 0) {
+    if (::GetTickCount64() >= deadline) {
+      return false;
+    }
+    WaitBoundedMs(10u);
+  }
+  return true;
+}
+
+void VerifyFreshFcbAndNoSectionAliasing(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    const void *old_view_ptr, fstest::core::UniqueHandle *new_handle_out) {
+  const std::wstring old_path = mount.Path(L"old.bin");
+  // CREATE_NEW (FILE_CREATE) must succeed while the old handle remains open:
+  // RenameOutcomeUnknown causes DokanGetFCB to detach the stale FCB instead of
+  // failing with STATUS_OBJECT_NAME_COLLISION or sharing SectionObjectPointers.
+  fstest::core::UniqueHandle new_h(
+      ::CreateFileW(old_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(new_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const std::vector<uint8_t> replacement(kSectionPageSize, 0x22u);
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(new_h.get(), replacement.data(), kSectionPageSize,
+                        &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kSectionPageSize);
+
+  fstest::core::UniqueHandle new_sec(::CreateFileMappingW(
+      new_h.get(), nullptr, PAGE_READWRITE, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(new_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile new_view(::MapViewOfFile(
+      new_sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(new_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  EXPECT_TRUE(AllViewBytesEqual(new_view.get(), kSectionPageSize, 0x22u));
+  EXPECT_TRUE(AllViewBytesEqual(old_view_ptr, kSectionPageSize, 0x11u));
+
+  std::memset(new_view.get(), 0x33u, kSectionPageSize);
+  ASSERT_NE(::FlushViewOfFile(new_view.get(), kSectionPageSize), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_TRUE(AllViewBytesEqual(old_view_ptr, kSectionPageSize, 0x11u));
+
+  std::vector<uint8_t> moved_bytes;
+  std::vector<uint8_t> old_bytes;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\moved.bin", &moved_bytes));
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\old.bin", &old_bytes));
+  EXPECT_EQ(moved_bytes, std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  EXPECT_EQ(old_bytes, std::vector<uint8_t>(kSectionPageSize, 0x33u));
+  *new_handle_out = std::move(new_h);
+}
+
+// Faults in an RO mapping of ro_handle at initial_byte, then writes
+// updated_byte (unflushed) through an RW mapping of rw_handle; ro_handle's
+// already-resident view reflects updated_byte iff both handles share the same
+// FCB DataSectionObject.
+void ExpectHandlesShareDataSection(HANDLE ro_handle, HANDLE rw_handle,
+                                   uint8_t initial_byte, uint8_t updated_byte) {
+  fstest::core::UniqueHandle ro_sec(::CreateFileMappingW(
+      ro_handle, nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(ro_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle rw_sec(::CreateFileMappingW(
+      rw_handle, nullptr, PAGE_READWRITE, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(rw_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile ro_view(
+      ::MapViewOfFile(ro_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(ro_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile rw_view(::MapViewOfFile(
+      rw_sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(rw_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(AllViewBytesEqual(ro_view.get(), kSectionPageSize, initial_byte));
+  std::memset(rw_view.get(), updated_byte, kSectionPageSize);
+  EXPECT_TRUE(AllViewBytesEqual(ro_view.get(), kSectionPageSize, updated_byte));
+}
+
+void RunAbortedRenameDetachesFcbCase(bool use_timeout) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs =
+      ControllableFs::Create(use_timeout ? L"RenTimeoutVol" : L"RenCancelVol");
+  fs->SeedFile(L"\\old.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const DWORD open_flags =
+      use_timeout ? FILE_ATTRIBUTE_NORMAL : FILE_FLAG_OVERLAPPED;
+  const DWORD open_access = use_timeout ? (GENERIC_READ | DELETE | SYNCHRONIZE)
+                                        : (GENERIC_READ | DELETE);
+  auto old_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(mount.Path(L"old.bin").c_str(), open_access, kShareAll,
+                    nullptr, OPEN_EXISTING, open_flags, nullptr));
+  ASSERT_TRUE(old_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle old_sec(::CreateFileMappingW(
+      old_h->get(), nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(old_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile old_view(
+      ::MapViewOfFile(old_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(old_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(AllViewBytesEqual(old_view.get(), kSectionPageSize, 0x11u));
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  auto reset_ok = std::make_shared<std::atomic<bool>>(false);
+  fs->SetHook(FsOp::kMoveFile, [gate, reset_ok, self_pid, use_timeout](
+                                   const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\OLD.BIN") {
+      if (use_timeout &&
+          GetDokanApi().ResetTimeout(/*timeout=*/1u, ctx.file_info) != FALSE) {
+        reset_ok->store(true, std::memory_order_release);
+      }
+      gate->Enter();
+    }
+    // Return false so HandleMoveFile commits \old.bin -> \moved.bin
+    // after the kernel has already canceled or timed out the IRP.
+    return false;
+  });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    ScopedWorker worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(worker.Start([old_h, rename_status] {
+      const auto res = fstest::core::SetRenameInfo(old_h->get(), L"moved.bin",
+                                                   nullptr, false);
+      rename_status->store(res.status, std::memory_order_release);
+    })) << fstest::core::FormatWin32Error(worker.last_error());
+
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    if (use_timeout) {
+      EXPECT_TRUE(reset_ok->load(std::memory_order_acquire));
+      ASSERT_TRUE(worker.Join(wait_ms))
+          << fstest::core::FormatWin32Error(worker.last_error());
+    } else {
+      std::string cancel_err;
+      const bool canceled = CancelRenameWorkerUntilDone(
+          old_h->get(), worker.native_handle(), wait_ms, &cancel_err);
+      ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+      ASSERT_TRUE(canceled)
+          << "Timed out canceling in-flight FileRenameInformation IRP";
+    }
+
+    gate->ReleaseAll();
+    if (worker.joinable()) {
+      ASSERT_TRUE(worker.Join(wait_ms))
+          << fstest::core::FormatWin32Error(worker.last_error());
+    }
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+
+  const NTSTATUS observed = rename_status->load(std::memory_order_acquire);
+  const NTSTATUS expected =
+      use_timeout ? STATUS_INSUFFICIENT_RESOURCES : STATUS_CANCELLED;
+  ASSERT_EQ(observed, expected) << fstest::core::FormatNtStatus(observed);
+
+  std::vector<uint8_t> stale_old;
+  ASSERT_FALSE(fs->ReadNodeBytes(L"\\old.bin", &stale_old));
+
+  fstest::core::UniqueHandle new_h;
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyFreshFcbAndNoSectionAliasing(fs, mount, old_view.get(), &new_h));
+
+  // Closing the detached old FCB must not evict the replacement FCB at
+  // \old.bin; verify reopen still shares new_h's DataSectionObject.
+  old_view.reset();
+  old_sec.reset();
+  old_h->reset();
+  {
+    fstest::core::UniqueHandle reopen(
+        ::CreateFileW(mount.Path(L"old.bin").c_str(), GENERIC_READ, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(reopen.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectHandlesShareDataSection(reopen.get(), new_h.get(), 0x33u, 0x44u));
+  }
+  new_h.reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies an in-flight rename IRP expired by the kernel timeout sweep frees
+// its staged rename context and latches RenameOutcomeUnknown so a subsequent
+// CREATE_NEW at the old path (after user mode commits MoveFile late) allocates
+// a fresh FCB with no cross-file SectionObjectPointers aliasing.
+TEST(RenameFlagsSuite, TimedOutRenameDetachesFcbBeforeLateMoveCommit) {
+  ASSERT_NO_FATAL_FAILURE(
+      RunAbortedRenameDetachesFcbCase(/*use_timeout=*/true));
+}
+
+// Verifies canceling an in-flight rename IRP (DokanIrpCancelRoutine) frees its
+// staged rename context and latches RenameOutcomeUnknown before user mode
+// commits MoveFile late, preventing FILE_CREATE collision and section aliasing.
+TEST(RenameFlagsSuite, CanceledRenameDetachesFcbBeforeLateMoveCommit) {
+  ASSERT_NO_FATAL_FAILURE(
+      RunAbortedRenameDetachesFcbCase(/*use_timeout=*/false));
+}
+
+struct OplockHolderCloseGuard {
+  AsyncRequestGuard *op_guard = nullptr;
+  fstest::core::UniqueHandle *holder = nullptr;
+  ~OplockHolderCloseGuard() { Release(); }
+  void Release() noexcept {
+    if (op_guard != nullptr) {
+      op_guard->CancelAndDrain();
+      op_guard = nullptr;
+    }
+    if (holder != nullptr) {
+      holder->reset();
+      holder = nullptr;
+    }
+  }
+};
+
+// Verifies a rename IRP parked inside FsRtlCheckOplock (RH oplock break) keeps
+// its staged DOKAN_PENDING_RENAME intact across DokanOplockComplete when
+// resumed, and completes with IoStatus.Information == 0 and the renamed FCB.
+TEST(RenameFlagsSuite, OplockParkedRenameResumesWithStagedName) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  auto fs = ControllableFs::Create(L"RenOplockResVol");
+  fs->SeedFile(L"\\op_src.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"op_src.bin");
+  fstest::core::UniqueHandle h1(::CreateFileW(src_path.c_str(), GENERIC_READ,
+                                              kShareAll, nullptr, OPEN_EXISTING,
+                                              FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  AsyncRequestGuard op_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(
+      h1.get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
+      &op_guard));
+
+  auto h2 = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      src_path.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h2->valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 0u), WAIT_TIMEOUT);
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_info = std::make_shared<std::atomic<ULONG_PTR>>(0xFFFFu);
+  {
+    ScopedWorker worker(wait_ms);
+    OplockHolderCloseGuard close_guard{&op_guard, &h1};
+    ASSERT_TRUE(worker.Start([h2, rename_status, rename_info] {
+      const auto res = SendRenameWithSeededIosb(
+          h2->get(), fstest::nt::FileInfoClass::FileRenameInformation,
+          L"op_dst.bin", 0x4321u);
+      rename_info->store(res.information, std::memory_order_release);
+      rename_status->store(res.status, std::memory_order_release);
+    })) << fstest::core::FormatWin32Error(worker.last_error());
+
+    DWORD break_err = ERROR_SUCCESS;
+    ASSERT_TRUE(
+        WaitOverlappedError(h1.get(), op_guard.req.get(), wait_ms, &break_err));
+    EXPECT_EQ(break_err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+    // Closing the RH oplock holder releases the break and resumes the rename.
+    close_guard.Release();
+    ASSERT_TRUE(worker.Join(wait_ms))
+        << fstest::core::FormatWin32Error(worker.last_error());
+  }
+
+  EXPECT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+  EXPECT_EQ(rename_info->load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(h2->get(), L"\\op_dst.bin"));
+  h2->reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies canceling a rename IRP while still parked in FsRtlCheckOplock (never
+// sent to user mode) frees its staged context via DokanCompleteFailedOplockIrp
+// without latching RenameOutcomeUnknown, so a subsequent open still shares the
+// same FCB and DataSectionObject.
+TEST(RenameFlagsSuite, OplockParkedRenameCancelPreservesFcbIdentity) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  auto fs = ControllableFs::Create(L"RenOplockCanVol");
+  fs->SeedFile(L"\\op_can.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"op_can.bin");
+  fstest::core::UniqueHandle h1(::CreateFileW(src_path.c_str(), GENERIC_READ,
+                                              kShareAll, nullptr, OPEN_EXISTING,
+                                              FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h1.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  AsyncRequestGuard op_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(
+      h1.get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
+      &op_guard));
+
+  auto h2 = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h2->valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 0u), WAIT_TIMEOUT);
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    ScopedWorker worker(wait_ms);
+    OplockHolderCloseGuard close_guard{&op_guard, &h1};
+    ASSERT_TRUE(worker.Start([h2, rename_status] {
+      const auto res = fstest::core::SetRenameInfo(h2->get(), L"op_never.bin",
+                                                   nullptr, false);
+      rename_status->store(res.status, std::memory_order_release);
+    })) << fstest::core::FormatWin32Error(worker.last_error());
+
+    DWORD break_err = ERROR_SUCCESS;
+    ASSERT_TRUE(
+        WaitOverlappedError(h1.get(), op_guard.req.get(), wait_ms, &break_err));
+    EXPECT_EQ(break_err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+    std::string cancel_err;
+    const bool canceled = CancelRenameWorkerUntilDone(
+        h2->get(), worker.native_handle(), wait_ms, &cancel_err);
+    ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+    ASSERT_TRUE(canceled)
+        << "Timed out canceling oplock-parked FileRenameInformation IRP";
+
+    close_guard.Release();
+    if (worker.joinable()) {
+      ASSERT_TRUE(worker.Join(wait_ms))
+          << fstest::core::FormatWin32Error(worker.last_error());
+    }
+  }
+
+  const NTSTATUS observed = rename_status->load(std::memory_order_acquire);
+  ASSERT_EQ(observed, STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(observed);
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+  // Confirm h2 and a fresh open h3 still share the same FCB
+  // (RenameOutcomeUnknown == FALSE).
+  fstest::core::UniqueHandle h3(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h3.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectHandlesShareDataSection(h2->get(), h3.get(), 0x11u, 0x77u));
+
+  h3.reset();
+  h2->reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+bool ArmSubtreeFileNameWatch(HANDLE watch_h, AsyncRequest *req) {
+  req->Reset();
+  std::memset(req->buf.ptr, 0, req->size());
+  if (::ReadDirectoryChangesW(watch_h, req->buf.ptr, req->size(),
+                              /*bWatchSubtree=*/TRUE,
+                              FILE_NOTIFY_CHANGE_FILE_NAME, nullptr, &req->ov,
+                              nullptr) == FALSE) {
+    return false;
+  }
+  req->pending = true;
+  return true;
+}
+
+void CollectSubtreeNotifyRecords(HANDLE watch_h, AsyncRequest *req,
+                                 size_t expected_count, DWORD timeout_ms,
+                                 std::vector<NotifyRecord> *out) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (out->size() < expected_count) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      break;
+    }
+    const DWORD wait_ms = static_cast<DWORD>(deadline - now);
+    if (::WaitForSingleObject(req->event.get(), wait_ms) != WAIT_OBJECT_0) {
+      break;
+    }
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(
+        WaitOverlappedError(watch_h, req, /*timeout_ms=*/0u, &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(err);
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(req->bytes(), bytes, out, &parse_err,
+                                      EmptyNotifyBehavior::kReject))
+        << parse_err;
+    if (out->size() < expected_count) {
+      ASSERT_TRUE(ArmSubtreeFileNameWatch(watch_h, req))
+          << fstest::core::FormatWin32Error(::GetLastError());
+    }
+  }
+}
+
+void RunSameDirParentCaseNotifyCase(bool case_sensitive) {
+  SCOPED_TRACE(case_sensitive ? "case_sensitive" : "case_insensitive");
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenParentCaseVol");
+  fs->SeedDirectory(L"\\watch_root");
+  fs->SeedDirectory(L"\\watch_root\\CaseParent");
+  fs->SeedFile(L"\\watch_root\\CaseParent\\before.txt", {'r'});
+
+  MountConfig cfg;
+  if (case_sensitive) {
+    cfg.extra_options = DOKAN_OPTION_CASE_SENSITIVE;
+  }
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Watch the ancestor \watch_root (not \watch_root\CaseParent) so no live
+  // directory FCB pins the source parent's casing when SL_OPEN_TARGET_DIRECTORY
+  // opens \watch_root\caseparent.
+  fstest::core::UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"watch_root").c_str(), FILE_LIST_DIRECTORY, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  std::vector<NotifyRecord> records;
+  {
+    AsyncRequestGuard watch_guard{
+        watch_h.get(), std::make_unique<AsyncRequest>(kRenameNotifyBufSize)};
+    ASSERT_TRUE(watch_guard.req->valid());
+    ASSERT_TRUE(ArmSubtreeFileNameWatch(watch_h.get(), watch_guard.req.get()))
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    fstest::core::UniqueHandle src_h(
+        ::CreateFileW(mount.Path(L"watch_root\\CaseParent\\before.txt").c_str(),
+                      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(
+        src_h.get(), L"\\watch_root\\CaseParent\\before.txt"));
+
+    const std::wstring nt_dst = L"\\??\\" +
+                                std::wstring(1, mount.mount_point()[0]) +
+                                L":\\watch_root\\caseparent\\after.txt";
+    const auto res =
+        fstest::core::SetRenameInfo(src_h.get(), nt_dst, nullptr, false);
+    ASSERT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+    ASSERT_NO_FATAL_FAILURE(ExpectHandleFileName(
+        src_h.get(), L"\\watch_root\\caseparent\\after.txt"));
+    src_h.reset();
+
+    ASSERT_NO_FATAL_FAILURE(CollectSubtreeNotifyRecords(
+        watch_h.get(), watch_guard.req.get(), /*expected_count=*/2u, timeout_ms,
+        &records));
+  }
+  watch_h.reset();
+
+  ASSERT_EQ(records.size(), 2u);
+  const DWORD expected_first =
+      case_sensitive ? FILE_ACTION_REMOVED : FILE_ACTION_RENAMED_OLD_NAME;
+  const DWORD expected_second =
+      case_sensitive ? FILE_ACTION_ADDED : FILE_ACTION_RENAMED_NEW_NAME;
+  EXPECT_EQ(records[0].action, expected_first);
+  EXPECT_EQ(records[0].name, L"CaseParent\\before.txt");
+  EXPECT_EQ(records[1].action, expected_second);
+  EXPECT_EQ(records[1].name, L"caseparent\\after.txt");
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies IsInSameDirectory follows the mount's case-sensitivity policy when
+// no live handle keeps the source-cased parent FCB pinned: case-insensitive
+// mounts emit RENAMED_OLD_NAME/RENAMED_NEW_NAME for differing parent casing,
+// while DOKAN_OPTION_CASE_SENSITIVE mounts emit REMOVED/ADDED.
+TEST(RenameFlagsSuite, SameDirRenameDifferentParentCaseEmitsRenamedPair) {
+  ASSERT_NO_FATAL_FAILURE(
+      RunSameDirParentCaseNotifyCase(/*case_sensitive=*/false));
+  ASSERT_NO_FATAL_FAILURE(
+      RunSameDirParentCaseNotifyCase(/*case_sensitive=*/true));
 }
 
 }  // namespace
