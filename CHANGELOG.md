@@ -327,6 +327,32 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Pre-allocate and stage the canonicalized rename
+  destination buffer (`DOKAN_PENDING_RENAME` in `DRIVER_CONTEXT_EVENT`) at
+  `IRP_MJ_SET_INFORMATION` dispatch before `DokanCheckOplock` and
+  `DokanRegisterPendingIrp`, consuming it in `DokanCompleteSetInformation`
+  instead of allocating post-commit or trusting user mode's echoed
+  `EVENT_INFORMATION.Buffer` (with non-paged `DokanFreePendingRenameContext`
+  cleanup across all completion, cancel, oplock-failure, timeout/unmount,
+  registration-failure, and dispatch-unwind paths, plus a mirror `IRP_MJ_WRITE`
+  guard in `DokanFreePendingWriteEventContext`); normalize non-zero
+  `NT_SUCCESS` rename replies to `STATUS_INVALID_PARAMETER` without mutating
+  `Vcb->FcbTable` to stay aligned with `dokan/setfile.c`; unconditionally zero
+  `Irp->IoStatus.Information` in `DokanCompleteSetInformation`; latch lock-free
+  `DokanFCB::RenameOutcomeUnknown` via `WriteRelease8` on rename cancel/timeout
+  so `DokanGetFCB`, `DokanScheduleFcbForGarbageCollection`, and
+  `DokanIsFcbDetachedOrUnlinked` detach stale FCBs on subsequent opens of the
+  old path instead of aliasing `SectionObjectPointers` or colliding on
+  `FILE_CREATE` (related #1425, #1579);
+  fix `IsCachedDescendantFcb` to enforce path component boundaries via
+  `DokanCoreHasUncBoundary` (preserving directory-attached `:stream` flushes
+  when alternate streams are enabled) and honor `DOKAN_EVENT_CASE_SENSITIVE`
+  via `RtlPrefixUnicodeString`; fix `IsInSameDirectory` using
+  `DokanCoreParentSpan` and `RtlEqualUnicodeString` with the mount
+  case-sensitivity policy (removing `GetParentDirectoryEndingIndex` and its
+  malformed `-1 == -1` match); prune resolved `driver_test` `GAP-32` and
+  `fstest` `GAP-44` baselines; and add regression tests in `RenameFlagsSuite`
+  and `PagingAndFcbLockSuite`.
 - Kernel / Testing - Harden `IRP_MJ_SET_INFORMATION` and rename dispatch in
   `sys/fileinfo.c`: remove `ObReferenceObjectByHandle` on
   `FILE_RENAME_INFORMATION.RootDirectory` (and `PopulateRelativeRenamePath`),

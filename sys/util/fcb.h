@@ -54,8 +54,8 @@ NTSTATUS DokanStartFcbGarbageCollector(__in PDokanVCB Vcb);
 
 // Schedules the given FCB for garbage collection, and returns whether
 // scheduling it was successful. Fails when garbage collection is disabled,
-// ReplacedByRename is set, or Unlinked is set. Must be called with the VCB
-// locked RW.
+// ReplacedByRename is set, Unlinked is set, or RenameOutcomeUnknown is set.
+// Must be called with the VCB locked RW.
 BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
                                              __in PDokanFCB Fcb);
 

@@ -167,10 +167,10 @@ static BOOLEAN DokanInitCandidateFcb(__in PREQUEST_CONTEXT RequestContext,
   return TRUE;
 }
 
-// Replaces an Unlinked FCB currently occupying *FcbInTable with a freshly
-// initialized Candidate under exclusive Vcb->Resource. Allocates an owned
-// FileName copy and initializes Candidate before mutating the table so failure
-// leaves the existing entry intact.
+// Replaces an Unlinked or RenameOutcomeUnknown FCB currently occupying
+// *FcbInTable with a freshly initialized Candidate under exclusive
+// Vcb->Resource. Allocates an owned FileName copy and initializes Candidate
+// before mutating the table so failure leaves the existing entry intact.
 static PDokanFCB DokanReplaceUnlinkedFcbLocked(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanVCB Vcb,
     __inout PDokanFCB *FcbInTable, __in PDokanFCB Candidate,
@@ -184,9 +184,17 @@ static PDokanFCB DokanReplaceUnlinkedFcbLocked(
     return NULL;
   }
 
-  DOKAN_LOG_FINE_IRP(RequestContext,
-                     "Replacing unlinked FCB %p with new FCB %p for %wZ",
-                     existingFcb, Candidate, &Candidate->FileName);
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Replacing stale FCB %p (Unlinked=%u RenameUnknown=%u) with new FCB %p "
+      "for %wZ",
+      existingFcb,
+      (ULONG)(ReadAcquire8((CHAR const volatile *)&existingFcb->Unlinked) !=
+              FALSE),
+      (ULONG)(ReadAcquire8(
+                  (CHAR const volatile *)&existingFcb->RenameOutcomeUnknown) !=
+              FALSE),
+      Candidate, &Candidate->FileName);
   DokanAccountFcbTableRemoveLocked(Vcb, &existingFcb->FileName);
   if (existingFcb->NextGarbageCollectableFcb.Flink != NULL) {
     GarbageCollectFCB(Vcb, existingFcb, /*RemoveFromTable=*/FALSE);
@@ -243,7 +251,9 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
     DokanAccountFcbTableInsertLocked(vcb, &fcb->FileName);
     DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
                        &fcb->FileName);
-  } else if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE) {
+  } else if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE ||
+             ReadAcquire8((CHAR const volatile *)&fcb->RenameOutcomeUnknown) !=
+                 FALSE) {
     fcb = DokanReplaceUnlinkedFcbLocked(RequestContext, vcb, fcbInTable,
                                         candidate, FileName);
     if (fcb == NULL) {
@@ -301,7 +311,7 @@ static VOID DokanReleaseFcbReference(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
   // exclusively, so RefCount == 0 is stable while we hold Vcb->Resource.
   if (!DokanScheduleFcbForGarbageCollection(Vcb, Fcb)) {
     // We get here when garbage collection is disabled, ReplacedByRename is
-    // set, or Unlinked is set.
+    // set, Unlinked is set, or RenameOutcomeUnknown is set.
     DokanDeleteFcb(Vcb, Fcb, /*RemoveFromTable=*/!Fcb->ReplacedByRename);
   } else {
     DokanFCBUnlock(Fcb);
@@ -435,7 +445,9 @@ BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
     return FALSE;
   }
   if (Fcb->ReplacedByRename ||
-      ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE) {
+      ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
+      ReadAcquire8((CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
+          FALSE) {
     return FALSE;
   }
   if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {

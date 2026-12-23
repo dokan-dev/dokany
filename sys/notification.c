@@ -596,6 +596,9 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
       Status = STATUS_SUCCESS;
     } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
       DokanFreePendingWriteEventContext(RequestContext->Irp);
+    } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) {
+      DokanFreePendingRenameContext(RequestContext->Irp,
+                                    /*MarkOutcomeUnknown=*/TRUE);
     }
     DokanFreeAllocatedMdl(RequestContext);
     RequestContext->Irp->IoStatus.Information = 0;

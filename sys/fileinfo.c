@@ -413,7 +413,33 @@ static BOOLEAN IsCachedDescendantFcb(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "Check \"%wZ\" if is related to \"%wZ\"",
                      &Fcb->FileName, &FcbRelatedTo->FileName);
 
-  return StartsWith(&Fcb->FileName, &FcbRelatedTo->FileName);
+  if (Fcb->FileName.Buffer == NULL || FcbRelatedTo->FileName.Buffer == NULL ||
+      FcbRelatedTo->FileName.Length == 0 ||
+      (Fcb->FileName.Length % sizeof(WCHAR)) != 0 ||
+      (FcbRelatedTo->FileName.Length % sizeof(WCHAR)) != 0 ||
+      Fcb->FileName.Length <= FcbRelatedTo->FileName.Length) {
+    return FALSE;
+  }
+
+  const size_t pathChars = Fcb->FileName.Length / sizeof(WCHAR);
+  const size_t prefixChars = FcbRelatedTo->FileName.Length / sizeof(WCHAR);
+  const BOOLEAN hasComponentBoundary = (BOOLEAN)DokanCoreHasUncBoundary(
+      (const uint16_t *)Fcb->FileName.Buffer, pathChars,
+      (const uint16_t *)FcbRelatedTo->FileName.Buffer, prefixChars);
+  // Preserve flushing named data streams attached directly to the directory
+  // (e.g. \Dir:stream) when alternate streams are enabled, while still
+  // excluding lexical siblings such as \Dir2\file.dat.
+  const BOOLEAN isDirectoryStream =
+      (BOOLEAN)(RequestContext->Dcb->UseAltStream &&
+                Fcb->FileName.Buffer[prefixChars] == L':');
+  if (!hasComponentBoundary && !isDirectoryStream) {
+    return FALSE;
+  }
+
+  const BOOLEAN caseInsensitive = (BOOLEAN)((RequestContext->Dcb->MountOptions &
+                                             DOKAN_EVENT_CASE_SENSITIVE) == 0);
+  return RtlPrefixUnicodeString(&FcbRelatedTo->FileName, &Fcb->FileName,
+                                caseInsensitive);
 }
 
 static BOOLEAN EnsureFcbArrayCapacity(__in PREQUEST_CONTEXT RequestContext,
@@ -931,7 +957,58 @@ static NTSTATUS DokanValidateSetInfoEventLength(
   return STATUS_SUCCESS;
 }
 
-// Populates DOKAN_RENAME_INFORMATION from a validated DOKAN_RENAME_PLAN.
+// Pre-allocates the canonical destination filename buffer (trimming trailing
+// :$DATA / ::$DATA when alternate streams are enabled so Vcb->FcbTable keys
+// stay aligned with DokanComputeCreateLookupKey) and stages it in
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] before oplock checks or
+// pending registration. Eliminates post-commit rename OOM desync and reliance
+// on user mode's echoed EVENT_INFORMATION.Buffer while keeping the outbound
+// DOKAN_RENAME_INFORMATION.FileName untrimmed for user-mode callbacks.
+static NTSTATUS DokanStagePendingRenameContext(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in_bcount(DestBytes) const WCHAR *DestName, __in size_t DestBytes) {
+  if (DestName == NULL || DestBytes == 0 ||
+      DestBytes > MAXUSHORT - sizeof(WCHAR) ||
+      (DestBytes % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  size_t canonicalLength = DestBytes;
+  if (RequestContext->Dcb->UseAltStream) {
+    canonicalLength =
+        DokanCoreTrimDefaultDataStream((const uint16_t *)DestName, DestBytes);
+  }
+  if (canonicalLength == 0 || canonicalLength > DestBytes ||
+      (canonicalLength % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PDOKAN_PENDING_RENAME pendingRename =
+      (PDOKAN_PENDING_RENAME)DokanAllocZero(sizeof(DOKAN_PENDING_RENAME));
+  if (pendingRename == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  PWCH buffer = (PWCH)DokanAllocZero(canonicalLength + sizeof(WCHAR));
+  if (buffer == NULL) {
+    DokanFree(pendingRename);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  RtlCopyMemory(buffer, DestName, canonicalLength);
+  pendingRename->Buffer = buffer;
+  pendingRename->Length = (USHORT)canonicalLength;
+
+  NT_ASSERT(
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] ==
+      NULL);
+  RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+      pendingRename;
+  return STATUS_SUCCESS;
+}
+
+// Populates DOKAN_RENAME_INFORMATION from a validated DOKAN_RENAME_PLAN and
+// stages the pre-allocated canonical completion buffer on RequestContext->Irp.
 // Caller must hold DokanFCBLockRO(Fcb).
 static NTSTATUS PopulateRenameEventInformations(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
@@ -983,7 +1060,10 @@ static NTSTATUS PopulateRenameEventInformations(
       RequestContext,
       "Rename: \"%wZ\" => \"%wZ\", Fcb=%p, OpenCount=%lu, UncleanCount=%lu",
       &Fcb->FileName, &destName, Fcb, Fcb->OpenCount, Fcb->UncleanCount);
-  return STATUS_SUCCESS;
+  // Stage last so no intervening call can unwind before the caller sets
+  // renameContextStaged = TRUE.
+  return DokanStagePendingRenameContext(RequestContext, (const WCHAR *)dest,
+                                        Plan->DestBytes);
 }
 
 NTSTATUS
@@ -1004,8 +1084,14 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
   PEVENT_CONTEXT eventContext;
   BOOLEAN isPagingIo = FALSE;
   BOOLEAN fcbLocked = FALSE;
+  BOOLEAN renameContextStaged = FALSE;
 
   __try {
+    // Clear any stale caller-left value in DRIVER_CONTEXT_EVENT so teardown
+    // paths never treat it as a staged DOKAN_PENDING_RENAME on non-rename or
+    // early-failing IRP_MJ_SET_INFORMATION requests.
+    RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+        NULL;
     fileObject = RequestContext->IrpSp->FileObject;
     DOKAN_LOG_FINE_IRP(
         RequestContext, "FileObject=%p InfoClass=%s", fileObject,
@@ -1186,6 +1272,7 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
         DokanFreeEventContext(eventContext);
         __leave;
       }
+      renameContextStaged = TRUE;
     } else {
       eventContext->Operation.SetFile.BufferLength =
           RequestContext->IrpSp->Parameters.SetFile.Length;
@@ -1209,6 +1296,7 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
       //
       if (status != STATUS_SUCCESS) {
         if (status == STATUS_PENDING) {
+          renameContextStaged = FALSE;
           DOKAN_LOG_FINE_IRP(RequestContext,
                              "FsRtlCheckOplock returned STATUS_PENDING");
         } else {
@@ -1218,10 +1306,18 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
       }
     }
 
+    // DokanRegisterPendingIrp assumes ownership of any staged rename context
+    // (freeing it on every non-STATUS_PENDING return); clear the local flag
+    // first so __finally never touches an IRP that may already have completed.
+    renameContextStaged = FALSE;
     // register this IRP to waiting IRP list and make it pending status
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
   } __finally {
+    if (renameContextStaged) {
+      DokanFreePendingRenameContext(RequestContext->Irp,
+                                    /*MarkOutcomeUnknown=*/FALSE);
+    }
     if (targetParentHeapBuf != NULL) {
       DokanFree(targetParentHeapBuf);
     }
@@ -1232,79 +1328,81 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
-// Returns the last index, |i|, so that [0, i] represents the range of the path
-// to the parent directory. For example, if |fileName| is |C:\temp\text.txt|,
-// returns 7 (the index of |\| right before |text.txt|).
-//
-// Returns -1 if no '\\' is found,
-LONG GetParentDirectoryEndingIndex(PUNICODE_STRING fileName) {
-  if (fileName == NULL || fileName->Buffer == NULL ||
-      fileName->Length < sizeof(WCHAR)) {
-    return -1;
-  }
-  // If the path ends with L'\\' (in which case, this is a directory, that last
-  // '\\' character can be ignored.)
-  LONG lastIndex = (LONG)(fileName->Length / sizeof(WCHAR)) - 1;
-  if (fileName->Buffer[lastIndex] == L'\\') {
-    lastIndex--;
-  }
-  for (LONG index = lastIndex; index >= 0; index--) {
-    if (fileName->Buffer[index] == L'\\') {
-      return index;
-    }
-  }
-  // There is no '\\' found.
-  return -1;
-}
-
-// Returns |TRUE| if |fileName1| and |fileName2| represent paths to two
-// files/folders that are in the same directory.
-BOOLEAN IsInSameDirectory(PUNICODE_STRING fileName1,
-                          PUNICODE_STRING fileName2) {
-  LONG parentEndingIndex = GetParentDirectoryEndingIndex(fileName1);
-  if (parentEndingIndex != GetParentDirectoryEndingIndex(fileName2)) {
+// Returns TRUE if FileName1 and FileName2 are rooted paths whose parent
+// directories match under CaseInsensitive. Malformed, non-rooted, or
+// volume-root paths return FALSE.
+static BOOLEAN IsInSameDirectory(__in_opt const UNICODE_STRING *FileName1,
+                                 __in_opt const UNICODE_STRING *FileName2,
+                                 __in BOOLEAN CaseInsensitive) {
+  if (FileName1 == NULL || FileName2 == NULL) {
     return FALSE;
   }
-  for (LONG i = 0; i < parentEndingIndex; i++) {
-    // TODO: This code assumes case sensitive, which is not always
-    // true. As of now we do not know if the user is in case sensitive or case
-    // insensitive mode.
-    if (fileName1->Buffer[i] != fileName2->Buffer[i]) {
-      return FALSE;
-    }
+  size_t parentBytes1 = 0;
+  size_t parentBytes2 = 0;
+  if (!DokanCoreParentSpan((const uint16_t *)FileName1->Buffer,
+                           FileName1->Length, &parentBytes1) ||
+      !DokanCoreParentSpan((const uint16_t *)FileName2->Buffer,
+                           FileName2->Length, &parentBytes2)) {
+    return FALSE;
   }
-  return TRUE;
+  if (parentBytes1 != parentBytes2) {
+    return FALSE;
+  }
+  UNICODE_STRING parent1 =
+      DokanWrapUnicodeString(FileName1->Buffer, (USHORT)parentBytes1);
+  UNICODE_STRING parent2 =
+      DokanWrapUnicodeString(FileName2->Buffer, (USHORT)parentBytes2);
+  return RtlEqualUnicodeString(&parent1, &parent2, CaseInsensitive);
 }
 
+// Validates a successful rename reply and transfers ownership of the
+// dispatch-staged canonical destination filename buffer. dokan3.dll
+// (dokan/setfile.c) commits FileNameTable renames strictly on STATUS_SUCCESS
+// and sends BufferLength == 0 for any non-zero NT_SUCCESS status, so normalize
+// non-zero NT_SUCCESS replies to STATUS_INVALID_PARAMETER without mutating
+// Vcb->FcbTable (leaving the staged context for DokanCompleteSetInformation's
+// __finally to free with MarkOutcomeUnknown=FALSE).
 static _Success_(NT_SUCCESS(return)) NTSTATUS
-    DokanPrepareRenameCompletionBuffer(__in PREQUEST_CONTEXT RequestContext,
-                                       __in PEVENT_INFORMATION EventInfo,
-                                       _Outptr_ PVOID *OutBuffer,
-                                       __out PUSHORT OutLength) {
+    DokanConsumePendingRenameContext(__in PREQUEST_CONTEXT RequestContext,
+                                     __inout PDokanFCB Fcb,
+                                     _Outptr_ PWCH *OutBuffer,
+                                     __out PUSHORT OutLength) {
   *OutBuffer = NULL;
   *OutLength = 0;
 
-  if (EventInfo->BufferLength == 0 ||
-      EventInfo->BufferLength > MAXUSHORT - sizeof(WCHAR) ||
-      (EventInfo->BufferLength % sizeof(WCHAR)) != 0) {
+  if (RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unexpected non-zero NT_SUCCESS rename status 0x%08X.",
+                       RequestContext->Irp->IoStatus.Status);
     return STATUS_INVALID_PARAMETER;
   }
 
-  // Copy new file name, canonicalizing trailing :$DATA / ::$DATA suffixes
-  // when alternate streams are enabled so Vcb->FcbTable keys stay aligned
-  // with DokanComputeCreateLookupKey.
-  size_t canonicalLength = EventInfo->BufferLength;
-  if (RequestContext->Dcb->UseAltStream) {
-    canonicalLength = DokanCoreTrimDefaultDataStream(
-        (const uint16_t *)EventInfo->Buffer, EventInfo->BufferLength);
+  PDOKAN_PENDING_RENAME pendingRename =
+      (PDOKAN_PENDING_RENAME)InterlockedExchangePointer(
+          (PVOID volatile *)&RequestContext->Irp->Tail.Overlay
+              .DriverContext[DRIVER_CONTEXT_EVENT],
+          NULL);
+  if (pendingRename == NULL) {
+    NT_ASSERT(FALSE);
+    WriteRelease8((CHAR volatile *)&Fcb->RenameOutcomeUnknown, (CHAR)TRUE);
+    return STATUS_DRIVER_INTERNAL_ERROR;
   }
-  PVOID buffer = DokanAllocZero(canonicalLength + sizeof(WCHAR));
-  if (buffer == NULL) {
-    return STATUS_INSUFFICIENT_RESOURCES;
+
+  PWCH buffer = pendingRename->Buffer;
+  USHORT length = pendingRename->Length;
+  DokanFree(pendingRename);
+
+  if (buffer == NULL || length == 0 || (length % sizeof(WCHAR)) != 0) {
+    if (buffer != NULL) {
+      DokanFree(buffer);
+    }
+    NT_ASSERT(FALSE);
+    WriteRelease8((CHAR volatile *)&Fcb->RenameOutcomeUnknown, (CHAR)TRUE);
+    return STATUS_DRIVER_INTERNAL_ERROR;
   }
-  RtlCopyMemory(buffer, EventInfo->Buffer, canonicalLength);
+
   *OutBuffer = buffer;
-  *OutLength = (USHORT)canonicalLength;
+  *OutLength = length;
   return STATUS_SUCCESS;
 }
 
@@ -1312,15 +1410,18 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
-  UNICODE_STRING oldFileName;
-  PVOID renameBuffer = NULL;
+  UNICODE_STRING oldFileName = {0, 0, NULL};
+  PWCH renameBuffer = NULL;
   USHORT renameLength = 0;
   BOOLEAN fcbLocked = FALSE;
   BOOLEAN vcbLocked = FALSE;
   FILE_INFORMATION_CLASS infoClass;
 
   __try {
-    RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
+    // IRP_MJ_SET_INFORMATION writes no output payload; never leak user mode's
+    // EventInfo->BufferLength (such as an echoed rename path length) back to
+    // the caller via IoStatus.Information.
+    RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
 
     ccb = RequestContext->IrpSp->FileObject->FsContext2;
@@ -1354,19 +1455,16 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     // DokanDispatchCreate.
     if (infoClass == FileRenameInformation ||
         infoClass == FileRenameInformationEx) {
-      NTSTATUS prepStatus = DokanPrepareRenameCompletionBuffer(
-          RequestContext, EventInfo, &renameBuffer, &renameLength);
-      if (!NT_SUCCESS(prepStatus)) {
-        if (prepStatus == STATUS_INVALID_PARAMETER) {
-          RequestContext->Irp->IoStatus.Information = 0;
-        }
-        RequestContext->Irp->IoStatus.Status = prepStatus;
+      NTSTATUS renameStatus = DokanConsumePendingRenameContext(
+          RequestContext, fcb, &renameBuffer, &renameLength);
+      if (!NT_SUCCESS(renameStatus)) {
+        RequestContext->Irp->IoStatus.Status = renameStatus;
         __leave;
       }
       DokanVCBLockRW(RequestContext->Vcb);
       vcbLocked = TRUE;
       UNICODE_STRING newName =
-          DokanWrapUnicodeString((PWCH)renameBuffer, renameLength);
+          DokanWrapUnicodeString(renameBuffer, renameLength);
       DokanDetachConflictingRenameTargetLocked(RequestContext->Vcb, fcb,
                                                &newName);
     }
@@ -1400,7 +1498,7 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       // Process rename
       oldFileName =
           DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);
-      DokanRenameFcb(RequestContext, fcb, (PWCH)renameBuffer, renameLength);
+      DokanRenameFcb(RequestContext, fcb, renameBuffer, renameLength);
       renameBuffer = NULL;
       DOKAN_LOG_FINE_IRP(RequestContext, "Fcb=%p renamed \"%wZ\"", fcb,
                          &fcb->FileName);
@@ -1426,7 +1524,10 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
       break;
     case FileRenameInformation:
     case FileRenameInformationEx: {
-      if (IsInSameDirectory(&oldFileName, &fcb->FileName)) {
+      const BOOLEAN caseInsensitive =
+          (BOOLEAN)((RequestContext->Dcb->MountOptions &
+                     DOKAN_EVENT_CASE_SENSITIVE) == 0);
+      if (IsInSameDirectory(&oldFileName, &fcb->FileName, caseInsensitive)) {
         DokanNotifyReportChange0(RequestContext, fcb, &oldFileName,
                                  DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)
                                      ? FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1450,7 +1551,9 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                 FILE_ACTION_ADDED);
       }
       // free old file name
-      DokanFree(oldFileName.Buffer);
+      if (oldFileName.Buffer != NULL) {
+        DokanFree(oldFileName.Buffer);
+      }
     } break;
     case FileValidDataLengthInformation:
       DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
@@ -1459,6 +1562,8 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     }
 
   } __finally {
+    DokanFreePendingRenameContext(RequestContext->Irp,
+                                  /*MarkOutcomeUnknown=*/FALSE);
     if (renameBuffer != NULL) {
       DokanFree(renameBuffer);
     }

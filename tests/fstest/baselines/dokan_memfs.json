@@ -661,10 +661,6 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
-        "RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection": {
-          "reason": "dokan3.sys IsCachedDescendantFcb (sys/fileinfo.c) matches descendant FCB paths with case-sensitive StartsWith (sys/util/str.c), skipping pre-rename flush of mixed-case dirty unmapped sections during cross-parent subtree moves",
-          "gap": "GAP-44"
-        },
         "SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) swallows non-STATUS_SUCCESS returns from SeAssignSecurity and resets newFileSecurityDescriptor to NULL, so dokan3.dll forwards NULL and memfs creates the file with inherited security instead of failing STATUS_INVALID_OWNER",
           "gap": "GAP-48"

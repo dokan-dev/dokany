@@ -156,11 +156,68 @@ PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject) {
 }
 
 VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
+  if (Irp == NULL) {
+    return;
+  }
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  if (irpSp == NULL || irpSp->MajorFunction != IRP_MJ_WRITE) {
+    return;
+  }
   PVOID writeEventContext =
       Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
   if (writeEventContext != NULL) {
     DokanFreeEventContext(writeEventContext);
     Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+  }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreePendingRenameContext(__inout PIRP Irp,
+                                  __in BOOLEAN MarkOutcomeUnknown) {
+  if (Irp == NULL) {
+    return;
+  }
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  if (irpSp == NULL || irpSp->MajorFunction != IRP_MJ_SET_INFORMATION) {
+    return;
+  }
+  PVOID volatile *slot =
+      (PVOID volatile *)&Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
+  if (ReadPointerAcquire((PVOID const volatile *)slot) == NULL) {
+    return;
+  }
+  PDOKAN_PENDING_RENAME pendingRename =
+      (PDOKAN_PENDING_RENAME)InterlockedExchangePointer(slot, NULL);
+  if (pendingRename == NULL) {
+    return;
+  }
+  if (pendingRename->Buffer != NULL) {
+    DokanFree(pendingRename->Buffer);
+  }
+  DokanFree(pendingRename);
+
+  if (!MarkOutcomeUnknown) {
+    return;
+  }
+  // FILE_OBJECT, DokanCCB, and DokanFCB all reside in non-paged pool and stay
+  // pinned until this IRP completes; publish without acquiring any ERESOURCE.
+  PFILE_OBJECT fileObject = irpSp->FileObject;
+  if (fileObject == NULL || fileObject->FsContext2 == NULL ||
+      GetIdentifierType(fileObject->FsContext2) != CCB) {
+    return;
+  }
+  PDokanFCB fcb = ((PDokanCCB)fileObject->FsContext2)->Fcb;
+  if (fcb != NULL && fcb->Identifier.Type == FCB) {
+    WriteRelease8((CHAR volatile *)&fcb->RenameOutcomeUnknown, (CHAR)TRUE);
+  }
+}
+
+static VOID DokanFreeStagedIrpContext(__inout PIRP Irp,
+                                      __in UCHAR MajorFunction) {
+  if (MajorFunction == IRP_MJ_WRITE) {
+    DokanFreePendingWriteEventContext(Irp);
+  } else if (MajorFunction == IRP_MJ_SET_INFORMATION) {
+    DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/FALSE);
   }
 }
 
@@ -336,6 +393,9 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     }
   }
 
+  if (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) {
+    DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/TRUE);
+  }
   if (freeMdl) {
     DokanFreeMdl(Irp);
   }
@@ -350,9 +410,7 @@ static VOID DokanCompleteFailedOplockIrp(__in_opt PVOID Context, __in PIRP Irp,
   if (Context != NULL) {
     DokanFreeEventContext((PEVENT_CONTEXT)Context);
   }
-  if (MajorFunction == IRP_MJ_WRITE) {
-    DokanFreePendingWriteEventContext(Irp);
-  }
+  DokanFreeStagedIrpContext(Irp, MajorFunction);
   if (MdlAllocated) {
     DokanFreeMdl(Irp);
   }
@@ -618,9 +676,8 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
   if (!RequestContext->Vcb) {
     DOKAN_LOG_FINE_IRP(RequestContext, "IdentifierType is not VCB");
     DokanFreeEventContext(EventContext);
-    if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      DokanFreePendingWriteEventContext(RequestContext->Irp);
-    }
+    DokanFreeStagedIrpContext(RequestContext->Irp,
+                              RequestContext->IrpSp->MajorFunction);
     DokanFreeAllocatedMdl(RequestContext);
     return STATUS_INVALID_PARAMETER;
   }
@@ -648,9 +705,8 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     DokanEventNotification(RequestContext->Dcb, EventContext);
   } else {
     DokanFreeEventContext(EventContext);
-    if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      DokanFreePendingWriteEventContext(RequestContext->Irp);
-    }
+    DokanFreeStagedIrpContext(RequestContext->Irp,
+                              RequestContext->IrpSp->MajorFunction);
     DokanFreeAllocatedMdl(RequestContext);
   }
 
