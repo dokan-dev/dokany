@@ -28,6 +28,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 ULONG GetProvidedInputSize(_In_ PIRP Irp);
 PVOID GetInputBuffer(_In_ PIRP Irp);
+PVOID GetOutputBuffer(_In_ PIRP Irp);
 
 // Returns the input EVENT_INFORMATION header when the IRP provides at least the
 // fixed header (up to Buffer) and StructSize lies within
