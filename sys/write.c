@@ -299,6 +299,57 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
+static BOOLEAN DokanAdvanceFcbFileSizeMax(__in PDokanFCB Fcb,
+                                          __in LONG64 WriteEndOffset) {
+  LONG64 current = InterlockedCompareExchange64(
+      &Fcb->AdvancedFCBHeader.FileSize.QuadPart, 0, 0);
+  while (current < WriteEndOffset) {
+    LONG64 prev = InterlockedCompareExchange64(
+        &Fcb->AdvancedFCBHeader.FileSize.QuadPart, WriteEndOffset, current);
+    if (prev == current) {
+      return TRUE;
+    }
+    current = prev;
+  }
+  return FALSE;
+}
+
+static VOID DokanUpdateFileSizeOnWriteComplete(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in LONG64 WriteEndOffset, __in ULONG BytesWritten,
+    __in BOOLEAN IsPagingIo) {
+  // Skip change notifications on paging I/O: we do not acquire the FCB lock on
+  // paging writes (avoiding deadlock with Mm/Cc), and reading fcb->FileName
+  // unlocked would race DokanRenameFcb. Paging-only writes report size/write
+  // changes on SetEndOfFile or Cleanup.
+  if (IsPagingIo) {
+    DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset);
+    return;
+  }
+
+  // Fast path when no destructive create is in flight and FileSize already
+  // covers WriteEndOffset: skip MainResource acquisition.
+  if (ReadAcquire(&Fcb->PendingOverwriteCount) == 0 &&
+      InterlockedCompareExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart, 0,
+                                   0) >= WriteEndOffset) {
+    return;
+  }
+
+  // Serialize non-paging EOF updates under Fcb->MainResource RO against
+  // DokanCompleteCreate's MainResource RW so a completing destructive create
+  // cannot interleave between recording concurrent write ends and advancing
+  // FileSize, and advance FileSize monotonically under the shared lock.
+  DokanFCBLockRO(Fcb);
+  if (BytesWritten > 0 && ReadAcquire(&Fcb->PendingOverwriteCount) > 0) {
+    DokanRecordOverwriteConcurrentWriteEnd(Fcb, WriteEndOffset);
+  }
+  if (DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset)) {
+    DokanNotifyReportChange(RequestContext, Fcb, FILE_NOTIFY_CHANGE_SIZE,
+                            FILE_ACTION_MODIFIED);
+  }
+  DokanFCBUnlock(Fcb);
+}
+
 VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_INFORMATION EventInfo) {
   PDokanFCB fcb;
@@ -331,25 +382,10 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
-    // Check if file size changed
-    if (fcb->AdvancedFCBHeader.FileSize.QuadPart <
-        EventInfo->Operation.Write.CurrentByteOffset.QuadPart) {
-      // Skip change notifications on paging I/O: we do not acquire the FCB
-      // lock on paging writes (avoiding deadlock with Mm/Cc), and reading
-      // fcb->FileName unlocked would race DokanRenameFcb. Paging-only writes
-      // report size/write changes on SetEndOfFile or Cleanup.
-      if (!isPagingIo) {
-        DokanFCBLockRO(fcb);
-        DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SIZE,
-                                FILE_ACTION_MODIFIED);
-        DokanFCBUnlock(fcb);
-      }
-
-      // Update size with new offset
-      InterlockedExchange64(
-          &fcb->AdvancedFCBHeader.FileSize.QuadPart,
-          EventInfo->Operation.Write.CurrentByteOffset.QuadPart);
-    }
+    DokanUpdateFileSizeOnWriteComplete(
+        RequestContext, fcb,
+        EventInfo->Operation.Write.CurrentByteOffset.QuadPart,
+        EventInfo->BufferLength, isPagingIo);
 
     DokanFCBFlagsSetBit(fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
 

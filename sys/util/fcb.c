@@ -64,6 +64,7 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   Fcb->AdvancedFCBHeader.IsFastIoPossible = FastIoIsNotPossible;
   FsRtlInitializeFileLock(&Fcb->FileLock, NULL, NULL);
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
+  KeInitializeEvent(&Fcb->OverwriteDoneEvent, NotificationEvent, TRUE);
 
   InitializeListHead(&Fcb->NextCCB);
   InitializeListHead(&Fcb->ReplacedFcbLinks);
@@ -358,6 +359,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
 
   ASSERT(Fcb->UncleanCount == 0);
   ASSERT(Fcb->PendingCreateCount == 0);
+  ASSERT(Fcb->PendingOverwriteCount == 0);
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
   ASSERT(Fcb->RefCount == 0);

@@ -3972,5 +3972,1075 @@ TEST(PagingAndFcbLockSuite, UserModeLocksEnforcePreChecksAndOplockPolicy) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+bool IsDestructiveCreateDisposition(ULONG disposition) noexcept {
+  return disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF ||
+         disposition == FILE_SUPERSEDE;
+}
+
+struct DestructiveCreateAttempt {
+  const char *label;
+  ACCESS_MASK access;
+  ULONG disposition;
+  ULONG extra_options;
+};
+
+void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
+                                      const std::atomic<int> &create_count,
+                                      NTSTATUS expected_status,
+                                      bool include_atomic_oplock,
+                                      NTSTATUS atomic_oplock_status = 0) {
+  constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  const std::array<DestructiveCreateAttempt, 4> attempts = {{
+      {"FILE_OVERWRITE", FILE_WRITE_DATA | SYNCHRONIZE,
+       fstest::nt::kFileOverwrite, 0u},
+      {"FILE_OVERWRITE_IF", FILE_WRITE_DATA | SYNCHRONIZE,
+       fstest::nt::kFileOverwriteIf, 0u},
+      {"FILE_SUPERSEDE", DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+       fstest::nt::kFileSupersede, 0u},
+      {"FILE_OVERWRITE_IF|REQUIRING_OPLOCK", FILE_WRITE_DATA | SYNCHRONIZE,
+       fstest::nt::kFileOverwriteIf, fstest::nt::kFileOpenRequiringOplock},
+  }};
+  const size_t count = include_atomic_oplock ? attempts.size() : 3u;
+  for (size_t i = 0; i < count; ++i) {
+    const auto &attempt = attempts[i];
+    SCOPED_TRACE(attempt.label);
+    const int before = create_count.load(std::memory_order_acquire);
+    auto res = fstest::core::NtCreateFilePath(
+        nt_path, attempt.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        attempt.disposition, kSyncFile | attempt.extra_options);
+    const NTSTATUS want_status = (i == 3u && atomic_oplock_status != 0)
+                                     ? atomic_oplock_status
+                                     : expected_status;
+    EXPECT_EQ(res.status, want_status)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(create_count.load(std::memory_order_acquire), before);
+  }
+}
+
+// Probes the same live FCB (still pinned by an active mapping with zero open
+// handles) to verify rejected destructive creates left no leaked ShareAccess
+// or AtomicOplockRequestPending state. FsRtlOplockFsctrl denies exclusive RWH
+// oplocks while a writable user mapping exists, so request RWH when only a
+// read-only or SEC_IMAGE section pins the FCB.
+void AssertLiveFcbCleanUnwind(const std::wstring &path,
+                              bool has_writable_mapping) {
+  const DWORD probe_share = has_writable_mapping ? FILE_SHARE_WRITE : 0u;
+  fstest::core::UniqueHandle probe(::CreateFileW(
+      path.c_str(), GENERIC_READ, probe_share, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(probe.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  if (!has_writable_mapping) {
+    AsyncRequestGuard oplock_guard;
+    ASSERT_TRUE(StartPendingOplockRequest(probe.get(),
+                                          OPLOCK_LEVEL_CACHE_READ |
+                                              OPLOCK_LEVEL_CACHE_WRITE |
+                                              OPLOCK_LEVEL_CACHE_HANDLE,
+                                          &oplock_guard));
+    oplock_guard.CancelAndDrain();
+  }
+}
+
+void AssertUserMappedOverwriteBlockedAndRecovers(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
+    const std::wstring &node_key, DWORD open_access, DWORD fl_protect,
+    DWORD map_access) {
+  const std::vector<uint8_t> seed(kFileSize, 0x4Du);
+  fs->SeedFile(node_key, seed);
+
+  fstest::core::UniqueHandle mapping;
+  fstest::core::UniqueViewOfFile view;
+  {
+    fstest::core::UniqueHandle h_map(
+        ::CreateFileW(path.c_str(), open_access, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h_map.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    mapping.reset(
+        ::CreateFileMappingW(h_map.get(), nullptr, fl_protect, 0, 0, nullptr));
+    ASSERT_TRUE(mapping.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    view.reset(::MapViewOfFile(mapping.get(), map_access, 0, 0, 0));
+    ASSERT_TRUE(view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto create_count = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks(fs);
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
+  fs->SetHook(FsOp::kCreate, [create_count, norm_key, self_pid](
+                                 const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path != norm_key) {
+      return false;
+    }
+    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+      // Reject non-destructive PreCreate minifilter probes (e.g., WdFilter)
+      // so they neither inflate create_count nor hold scan handles open during
+      // FILE_OPEN_REQUIRING_OPLOCK checks.
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      create_count->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  // With PAGE_READWRITE, FsRtlOplockFsctrl declines FILE_OPEN_REQUIRING_OPLOCK
+  // (STATUS_OPLOCK_NOT_GRANTED) ahead of section truncation checks because
+  // writable user-mapped references exist; with PAGE_READONLY, the atomic
+  // oplock is reserved and then unwound on STATUS_USER_MAPPED_FILE.
+  const NTSTATUS atomic_status = (fl_protect == PAGE_READWRITE)
+                                     ? STATUS_OPLOCK_NOT_GRANTED
+                                     : STATUS_USER_MAPPED_FILE;
+  AssertDestructiveCreatesRejected(fstest::core::VerbatimToNtPath(path),
+                                   *create_count, STATUS_USER_MAPPED_FILE,
+                                   /*include_atomic_oplock=*/true,
+                                   atomic_status);
+  fs->ClearHooks();
+
+  // Verify zero leaked share-access or atomic-oplock reservations on the same
+  // live FCB while the mapping still pins it.
+  ASSERT_NO_FATAL_FAILURE(
+      AssertLiveFcbCleanUnwind(path, fl_protect == PAGE_READWRITE));
+
+  view.reset();
+  mapping.reset();
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_EQ(stored, seed);
+
+  ::SetLastError(ERROR_SUCCESS);
+  fstest::core::UniqueHandle after_unmap(
+      ::CreateFileW(path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(after_unmap.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ALREADY_EXISTS));
+  after_unmap.reset();
+
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_TRUE(stored.empty());
+}
+
+void AssertImageMappedOverwriteBlockedAndRecovers(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
+    const std::wstring &node_key, const std::vector<uint8_t> &pe_bytes) {
+  fs->SeedFile(node_key, pe_bytes);
+
+  fstest::core::UniqueHandle h_exec(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_exec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle exec_sec(::CreateFileMappingW(
+      h_exec.get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+  ASSERT_TRUE(exec_sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile exec_view(
+      ::MapViewOfFile(exec_sec.get(), FILE_MAP_READ, 0, 0, 0));
+  ASSERT_TRUE(exec_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(*static_cast<const volatile uint8_t *>(exec_view.get()),
+            static_cast<uint8_t>('M'));
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto create_count = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks(fs);
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
+  fs->SetHook(FsOp::kCreate, [create_count, norm_key, self_pid](
+                                 const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path != norm_key) {
+      return false;
+    }
+    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      create_count->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
+  {
+    // With h_exec still open (UncleanCount == 1), FILE_OPEN_REQUIRING_OPLOCK
+    // is evaluated by FsRtlOplockFsctrl ahead of the image-section check, so
+    // keep the atomic-oplock rejection case in the mapping-only phase below
+    // (UncleanCount == 0).
+    SCOPED_TRACE("with_handle_open");
+    AssertDestructiveCreatesRejected(nt_path, *create_count,
+                                     STATUS_SHARING_VIOLATION,
+                                     /*include_atomic_oplock=*/false);
+  }
+  h_exec.reset();
+  {
+    SCOPED_TRACE("with_only_sec_image_mapping");
+    AssertDestructiveCreatesRejected(nt_path, *create_count,
+                                     STATUS_SHARING_VIOLATION,
+                                     /*include_atomic_oplock=*/true);
+  }
+  fs->ClearHooks();
+
+  // Verify zero leaked share-access or atomic-oplock reservations on the same
+  // live FCB while the SEC_IMAGE view still pins it.
+  ASSERT_NO_FATAL_FAILURE(
+      AssertLiveFcbCleanUnwind(path, /*has_writable_mapping=*/false));
+
+  exec_view.reset();
+  exec_sec.reset();
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_EQ(stored, pe_bytes);
+
+  fstest::core::UniqueHandle truncated(
+      ::CreateFileW(path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                    TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(truncated.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  truncated.reset();
+
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_TRUE(stored.empty());
+}
+
+void ArmSingleDirWatch(const std::wstring &dir_path, DWORD notify_filter,
+                       fstest::core::UniqueHandle *dir_out,
+                       AsyncRequestGuard *guard_out) {
+  dir_out->reset(::CreateFileW(
+      dir_path.c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(dir_out->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  guard_out->handle = dir_out->get();
+  guard_out->req = std::make_unique<AsyncRequest>(kBlockSize);
+  ASSERT_TRUE(guard_out->req->valid());
+  ASSERT_NE(::ReadDirectoryChangesW(dir_out->get(), guard_out->req->buf.ptr,
+                                    guard_out->req->size(),
+                                    /*bWatchSubtree=*/FALSE, notify_filter,
+                                    nullptr, &guard_out->req->ov, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  guard_out->req->pending = true;
+}
+
+void ExpectModifiedWatchEvent(HANDLE dir_handle, AsyncRequestGuard *guard,
+                              DWORD timeout_ms, std::wstring_view leaf_name,
+                              const char *label) {
+  const std::wstring want_key = ControllableFs::NormalizeKey(leaf_name);
+  DWORD watch_err = ERROR_SUCCESS;
+  DWORD watch_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(dir_handle, guard->req.get(), timeout_ms,
+                                  &watch_err, &watch_bytes))
+      << label;
+  EXPECT_EQ(watch_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << label << ": " << fstest::core::FormatWin32Error(watch_err);
+  EXPECT_GT(watch_bytes, 0u) << label;
+  if (watch_err == ERROR_SUCCESS && watch_bytes > 0u) {
+    EXPECT_TRUE(BufferHasNotifyAction(guard->req->bytes(), watch_bytes,
+                                      FILE_ACTION_MODIFIED, want_key))
+        << label;
+    EXPECT_FALSE(BufferHasNotifyAction(guard->req->bytes(), watch_bytes,
+                                       FILE_ACTION_ADDED, want_key))
+        << label;
+  }
+  guard->CancelAndDrain();
+}
+
+void AssertPinnedOverwritePurgedInteriorPages(HANDLE h_new, uint8_t new_fill,
+                                              DWORD short_write_len) {
+  constexpr DWORD kTailOffset = 8192u;
+  constexpr DWORD kTailLen = 512u;
+  constexpr uint8_t kTailFill = 0xEEu;
+  LARGE_INTEGER seek_pos{};
+  seek_pos.QuadPart = kTailOffset;
+  ASSERT_NE(::SetFilePointerEx(h_new, seek_pos, nullptr, FILE_BEGIN), FALSE);
+  const std::vector<uint8_t> tail_payload(kTailLen, kTailFill);
+  DWORD tail_written = 0;
+  ASSERT_NE(
+      ::WriteFile(h_new, tail_payload.data(), kTailLen, &tail_written, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(tail_written, kTailLen);
+
+  // Map while both pre-overwrite and overwrite handles remain open (before any
+  // IRP_MJ_CLEANUP purge) and confirm the untouched interior page [4096, 8192)
+  // is zero-filled rather than exposing stale pre-overwrite cached bytes.
+  const DWORD mapped_size = kTailOffset + kTailLen;
+  fstest::core::UniqueHandle map_live(
+      ::CreateFileMappingW(h_new, nullptr, PAGE_READONLY, 0, 0, nullptr));
+  ASSERT_TRUE(map_live.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view_live(
+      ::MapViewOfFile(map_live.get(), FILE_MAP_READ, 0, 0, mapped_size));
+  ASSERT_TRUE(view_live.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const auto *bytes = static_cast<const uint8_t *>(view_live.get());
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(bytes, bytes + short_write_len), new_fill));
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(bytes + kBlockSize, bytes + kTailOffset), 0x00u));
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(bytes + kTailOffset, bytes + mapped_size),
+      kTailFill));
+}
+
+void VerifyShortWriteAfterOverwriteCoherency(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &watch_dir,
+    const std::wstring &file_path, const std::wstring &node_key,
+    std::wstring_view leaf_name, bool close_before_overwrite,
+    uint8_t dirty_fill, uint8_t new_fill, DWORD timeout_ms) {
+  constexpr DWORD kShortWriteLen = 512u;
+  fs->SeedFile(node_key, std::vector<uint8_t>(kFileSize, 0x11u));
+
+  fstest::core::UniqueHandle pin_h;
+  ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(file_path, dirty_fill, &pin_h));
+  if (close_before_overwrite) {
+    pin_h.reset();
+  }
+
+  // In the pinned case, snapshot user-mode bytes on entry to FsOp::kCreate
+  // before ControllableFs truncates to prove CcFlushCache wrote back dirty
+  // pages prior to truncation.
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
+  auto pre_truncate_bytes = std::make_shared<std::vector<uint8_t>>();
+  auto snapshot_taken = std::make_shared<std::atomic<bool>>(false);
+  ScopedClearHooks clear_hooks(fs);
+  if (!close_before_overwrite) {
+    fs->SetHook(FsOp::kCreate, [fs, node_key, norm_key, self_pid,
+                                pre_truncate_bytes, snapshot_taken](
+                                   const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path != norm_key) {
+        return false;
+      }
+      if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+        // Reject PreCreate minifilter FILE_OPEN probes so their cleanup does
+        // not flush cached_open.dat ahead of CREATE_ALWAYS.
+        *st = STATUS_ACCESS_DENIED;
+        return true;
+      }
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          !snapshot_taken->exchange(true, std::memory_order_acq_rel)) {
+        fs->ReadNodeBytes(node_key, pre_truncate_bytes.get());
+      }
+      return false;
+    });
+  }
+
+  fstest::core::UniqueHandle overwrite_watch_dir;
+  AsyncRequestGuard overwrite_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(watch_dir, FILE_NOTIFY_CHANGE_SIZE,
+                                            &overwrite_watch_dir,
+                                            &overwrite_watch));
+
+  ::SetLastError(ERROR_SUCCESS);
+  fstest::core::UniqueHandle h_new(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_new.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ALREADY_EXISTS));
+  fs->ClearHooks();
+
+  if (!close_before_overwrite) {
+    ASSERT_TRUE(snapshot_taken->load(std::memory_order_acquire));
+    EXPECT_EQ(pre_truncate_bytes->size(), kFileSize);
+    EXPECT_TRUE(AllBytesEqual(*pre_truncate_bytes, dirty_fill));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      overwrite_watch_dir.get(), &overwrite_watch, timeout_ms, leaf_name,
+      "CREATE_ALWAYS size notify"));
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_TRUE(stored.empty());
+
+  // Arm a fresh FILE_NOTIFY_CHANGE_SIZE watch before issuing any size query.
+  // Because DokanCompleteCreate reset AdvancedFCBHeader.FileSize to 0, a
+  // sub-4KiB write must still emit FILE_NOTIFY_CHANGE_SIZE.
+  fstest::core::UniqueHandle write_watch_dir;
+  AsyncRequestGuard write_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(watch_dir, FILE_NOTIFY_CHANGE_SIZE,
+                                            &write_watch_dir, &write_watch));
+
+  const std::vector<uint8_t> short_payload(kShortWriteLen, new_fill);
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(h_new.get(), short_payload.data(), kShortWriteLen,
+                        &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kShortWriteLen);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      write_watch_dir.get(), &write_watch, timeout_ms, leaf_name,
+      "post-overwrite short write size notify"));
+
+  if (!close_before_overwrite) {
+    ASSERT_NO_FATAL_FAILURE(AssertPinnedOverwritePurgedInteriorPages(
+        h_new.get(), new_fill, kShortWriteLen));
+    pin_h.reset();
+    h_new.reset();
+    // Confirm closing both handles does not flush stale pre-overwrite pages
+    // over the 8704-byte stream.
+    ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+    ASSERT_EQ(stored.size(), 8192u + 512u);
+    EXPECT_TRUE(AllBytesEqual(
+        std::vector<uint8_t>(stored.begin(), stored.begin() + kShortWriteLen),
+        new_fill));
+    EXPECT_TRUE(AllBytesEqual(std::vector<uint8_t>(stored.begin() + kBlockSize,
+                                                   stored.begin() + 8192u),
+                              0x00u));
+    EXPECT_TRUE(AllBytesEqual(
+        std::vector<uint8_t>(stored.begin() + 8192u, stored.end()), 0xEEu));
+    return;
+  }
+
+  h_new.reset();
+  ASSERT_TRUE(fs->ReadNodeBytes(node_key, &stored));
+  EXPECT_EQ(stored, short_payload);
+
+  // Verify both ReadFile and a fresh memory mapping see only the shorter EOF
+  // and fresh bytes with no stale cached tail.
+  fstest::core::UniqueHandle h_verify(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_verify.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  LARGE_INTEGER eof{};
+  ASSERT_NE(::GetFileSizeEx(h_verify.get(), &eof), FALSE);
+  EXPECT_EQ(eof.QuadPart, static_cast<LONGLONG>(kShortWriteLen));
+
+  std::vector<uint8_t> read_back(kShortWriteLen + 64u, 0xFFu);
+  DWORD read_bytes = 0;
+  ASSERT_NE(
+      ::ReadFile(h_verify.get(), read_back.data(),
+                 static_cast<DWORD>(read_back.size()), &read_bytes, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(read_bytes, kShortWriteLen);
+  read_back.resize(read_bytes);
+  EXPECT_EQ(read_back, short_payload);
+
+  fstest::core::UniqueHandle map_verify(::CreateFileMappingW(
+      h_verify.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+  ASSERT_TRUE(map_verify.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view_verify(
+      ::MapViewOfFile(map_verify.get(), FILE_MAP_READ, 0, 0, kShortWriteLen));
+  ASSERT_TRUE(view_verify.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(
+      std::memcmp(view_verify.get(), short_payload.data(), kShortWriteLen), 0);
+}
+
+void VerifyOverwriteNotifyFilters(const std::shared_ptr<ControllableFs> &fs,
+                                  const std::wstring &watch_dir,
+                                  const std::wstring &file_path,
+                                  const std::wstring &node_key,
+                                  std::wstring_view leaf_name,
+                                  const char *label, ACCESS_MASK access,
+                                  ULONG disposition, ULONG_PTR expected_info,
+                                  DWORD timeout_ms, DWORD neg_ms) {
+  SCOPED_TRACE(label);
+  fs->SeedFile(node_key, std::vector<uint8_t>(kBlockSize * 2, 0x22u));
+
+  fstest::core::UniqueHandle size_dir;
+  fstest::core::UniqueHandle lw_dir;
+  fstest::core::UniqueHandle attr_dir;
+  fstest::core::UniqueHandle name_dir;
+  AsyncRequestGuard size_watch;
+  AsyncRequestGuard lw_watch;
+  AsyncRequestGuard attr_watch;
+  AsyncRequestGuard name_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(watch_dir, FILE_NOTIFY_CHANGE_SIZE,
+                                            &size_dir, &size_watch));
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      watch_dir, FILE_NOTIFY_CHANGE_LAST_WRITE, &lw_dir, &lw_watch));
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      watch_dir, FILE_NOTIFY_CHANGE_ATTRIBUTES, &attr_dir, &attr_watch));
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      watch_dir, FILE_NOTIFY_CHANGE_FILE_NAME, &name_dir, &name_watch));
+
+  constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  auto opened = fstest::core::NtCreateFilePath(
+      fstest::core::VerbatimToNtPath(file_path), access, FILE_ATTRIBUTE_NORMAL,
+      kShareAll, disposition, kSyncFile);
+  ASSERT_EQ(opened.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(opened.status);
+  EXPECT_EQ(opened.information, expected_info);
+  opened.value->reset();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_watch, timeout_ms, leaf_name, "SIZE"));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      lw_dir.get(), &lw_watch, timeout_ms, leaf_name, "LAST_WRITE"));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      attr_dir.get(), &attr_watch, timeout_ms, leaf_name, "ATTRIBUTES"));
+  EXPECT_EQ(::WaitForSingleObject(name_watch.req->event.get(), neg_ms),
+            WAIT_TIMEOUT)
+      << label << " must not emit FILE_NOTIFY_CHANGE_FILE_NAME";
+  name_watch.CancelAndDrain();
+}
+
+TEST(PagingAndFcbLockSuite,
+     OverwriteAndSupersedeRejectActiveUserAndImageSections) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::vector<uint8_t> pe_bytes;
+  std::string error;
+  ASSERT_TRUE(ReadSystemVersionDll(&pe_bytes, &error)) << error;
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"OverwriteSectionVol");
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    {
+      SCOPED_TRACE("read_write_data_mapping");
+      ASSERT_NO_FATAL_FAILURE(AssertUserMappedOverwriteBlockedAndRecovers(
+          fs, mount.Path(L"mapped_rw.dat"), L"\\mapped_rw.dat",
+          GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
+          FILE_MAP_READ | FILE_MAP_WRITE));
+    }
+    {
+      SCOPED_TRACE("read_only_data_mapping");
+      ASSERT_NO_FATAL_FAILURE(AssertUserMappedOverwriteBlockedAndRecovers(
+          fs, mount.Path(L"mapped_ro.dat"), L"\\mapped_ro.dat", GENERIC_READ,
+          PAGE_READONLY, FILE_MAP_READ));
+    }
+    {
+      SCOPED_TRACE("sec_image_mapping");
+      ASSERT_NO_FATAL_FAILURE(AssertImageMappedOverwriteBlockedAndRecovers(
+          fs, mount.Path(L"mapped_img.dll"), L"\\mapped_img.dll", pe_bytes));
+    }
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+TEST(PagingAndFcbLockSuite, OverwritePurgesCachedDataResetsEofAndNotifies) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"OverwriteCacheVol");
+    fs->SeedDirectory(L"\\watch");
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring watch_dir = mount.Path(L"watch");
+    {
+      SCOPED_TRACE("dirty_unmapped_section_open_handle");
+      ASSERT_NO_FATAL_FAILURE(VerifyShortWriteAfterOverwriteCoherency(
+          fs, watch_dir, mount.Path(L"watch\\cached_open.dat"),
+          L"\\watch\\cached_open.dat", L"cached_open.dat",
+          /*close_before_overwrite=*/false, 0xAAu, 0xBBu, timeout_ms));
+    }
+    {
+      SCOPED_TRACE("closed_handle_before_overwrite");
+      ASSERT_NO_FATAL_FAILURE(VerifyShortWriteAfterOverwriteCoherency(
+          fs, watch_dir, mount.Path(L"watch\\cached_closed.dat"),
+          L"\\watch\\cached_closed.dat", L"cached_closed.dat",
+          /*close_before_overwrite=*/true, 0xDDu, 0xCCu, timeout_ms));
+    }
+
+    const std::wstring notify_path = mount.Path(L"watch\\notify.dat");
+    ASSERT_NO_FATAL_FAILURE(VerifyOverwriteNotifyFilters(
+        fs, watch_dir, notify_path, L"\\watch\\notify.dat", L"notify.dat",
+        "FILE_OVERWRITE", FILE_WRITE_DATA | SYNCHRONIZE,
+        fstest::nt::kFileOverwrite, fstest::nt::kFileOverwritten, timeout_ms,
+        neg_ms));
+    ASSERT_NO_FATAL_FAILURE(VerifyOverwriteNotifyFilters(
+        fs, watch_dir, notify_path, L"\\watch\\notify.dat", L"notify.dat",
+        "FILE_OVERWRITE_IF", FILE_WRITE_DATA | SYNCHRONIZE,
+        fstest::nt::kFileOverwriteIf, fstest::nt::kFileOverwritten, timeout_ms,
+        neg_ms));
+    ASSERT_NO_FATAL_FAILURE(VerifyOverwriteNotifyFilters(
+        fs, watch_dir, notify_path, L"\\watch\\notify.dat", L"notify.dat",
+        "FILE_SUPERSEDE", DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+        fstest::nt::kFileSupersede, fstest::nt::kFileSuperseded, timeout_ms,
+        neg_ms));
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+void RunOverlapSectionCreationCase(const std::shared_ptr<ControllableFs> &fs,
+                                   const std::wstring &file_path,
+                                   const std::wstring &node_key,
+                                   bool fail_create, DWORD timeout_ms,
+                                   DWORD neg_ms) {
+  const std::vector<uint8_t> seed(kFileSize, 0x4Du);
+  fs->SeedFile(node_key, seed);
+
+  auto h_existing = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_existing->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
+  auto parked = std::make_shared<std::atomic<bool>>(false);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kCreate, [gate, parked, norm_key, self_pid, fail_create](
+                                 const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path != norm_key) {
+      return false;
+    }
+    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+      // Do not let PreCreate minifilter FILE_OPEN probes steal the gate or
+      // interfere with SyncTypeCreateSection ordering.
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      if (!parked->exchange(true, std::memory_order_acq_rel)) {
+        gate->Enter();
+      }
+      if (fail_create) {
+        *st = STATUS_ACCESS_DENIED;
+        return true;
+      }
+    }
+    return false;
+  });
+
+  auto create_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_ok = std::make_shared<std::atomic<bool>>(false);
+  auto map_entered = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(map_entered->valid());
+  ScopedWorker create_worker(timeout_ms);
+  ScopedWorker map_worker(timeout_ms);
+  GateReleaseGuard release_guard{gate};
+
+  ASSERT_TRUE(create_worker.Start([file_path, create_err]() {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(file_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h.valid()) {
+      create_err->store(::GetLastError(), std::memory_order_release);
+    }
+  }));
+  ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
+
+  // Capture h_existing by shared_ptr so a timed-out detached ScopedWorker
+  // cannot touch a closed handle.
+  ASSERT_TRUE(map_worker.Start([h_existing, map_entered, map_err, map_ok]() {
+    ::SetEvent(map_entered->get());
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        h_existing->get(), nullptr, PAGE_READWRITE, 0, 0, nullptr));
+    if (sec.valid()) {
+      map_ok->store(true, std::memory_order_release);
+    } else {
+      map_err->store(::GetLastError(), std::memory_order_release);
+    }
+  }));
+  ASSERT_EQ(::WaitForSingleObject(map_entered->get(), timeout_ms),
+            WAIT_OBJECT_0);
+
+  // CreateFileMappingW must wait on SyncTypeCreateSection until the in-flight
+  // destructive create completes rather than mapping pre-truncation bytes.
+  EXPECT_EQ(::WaitForSingleObject(map_worker.native_handle(), neg_ms),
+            WAIT_TIMEOUT);
+
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  ASSERT_TRUE(create_worker.Join(timeout_ms));
+  ASSERT_TRUE(map_worker.Join(timeout_ms));
+  fs->ClearHooks();
+
+  if (fail_create) {
+    EXPECT_EQ(create_err->load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    EXPECT_TRUE(map_ok->load(std::memory_order_acquire));
+  } else {
+    EXPECT_EQ(create_err->load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_FALSE(map_ok->load(std::memory_order_acquire));
+    EXPECT_EQ(map_err->load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_FILE_INVALID));
+  }
+}
+
+TEST(PagingAndFcbLockSuite, OverwriteSerializesConcurrentSectionCreation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  auto fs = ControllableFs::Create(L"OverwriteSecSyncVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    SCOPED_TRACE("overwrite_succeeds_blocks_stale_mapping");
+    ASSERT_NO_FATAL_FAILURE(RunOverlapSectionCreationCase(
+        fs, mount.Path(L"overlap_ok.dat"), L"\\overlap_ok.dat",
+        /*fail_create=*/false, timeout_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("overwrite_fails_unblocks_mapping");
+    ASSERT_NO_FATAL_FAILURE(RunOverlapSectionCreationCase(
+        fs, mount.Path(L"overlap_fail.dat"), L"\\overlap_fail.dat",
+        /*fail_create=*/true, timeout_ms, neg_ms));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite, OverwriteCompletionPreservesConcurrentWriteEof) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  auto fs = ControllableFs::Create(L"OverwriteEofOrderVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\overlap_eof.dat",
+               std::vector<uint8_t>(kBlockSize * 2, 0x33u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring watch_dir = mount.Path(L"watch");
+  const std::wstring file_path = mount.Path(L"watch\\overlap_eof.dat");
+  fstest::core::UniqueHandle h_existing(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_existing.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring norm_key =
+      ControllableFs::NormalizeKey(L"\\watch\\overlap_eof.dat");
+  auto parked = std::make_shared<std::atomic<bool>>(false);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kPostCreate, [gate, parked, norm_key, self_pid](
+                                     const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == norm_key &&
+        IsDestructiveCreateDisposition(ctx.create_disposition) &&
+        !parked->exchange(true, std::memory_order_acq_rel)) {
+      gate->Enter();
+    }
+    return false;
+  });
+
+  auto create_ok = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker create_worker(timeout_ms);
+  GateReleaseGuard release_guard{gate};
+  ASSERT_TRUE(create_worker.Start([file_path, create_ok]() {
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(file_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    create_ok->store(h.valid(), std::memory_order_release);
+  }));
+  ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
+
+  // The backing file is now 0 bytes while CREATE_ALWAYS is parked in
+  // kPostCreate. Write 8 KiB via h_existing so DokanCompleteWrite records the
+  // concurrent EOF before DokanCompleteCreate runs.
+  const DWORD kConcurrentWriteLen = kBlockSize * 2;
+  const std::vector<uint8_t> concurrent_buf(kConcurrentWriteLen, 0x55u);
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(h_existing.get(), concurrent_buf.data(),
+                        kConcurrentWriteLen, &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kConcurrentWriteLen);
+
+  // An overlapping second destructive create that fails in user mode must not
+  // wipe OverwriteConcurrentWriteEnd for the already-pending first create.
+  fs->SetHook(
+      FsOp::kCreate, [norm_key, self_pid](const OpContext &ctx, NTSTATUS *st) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == norm_key &&
+            IsDestructiveCreateDisposition(ctx.create_disposition)) {
+          *st = STATUS_ACCESS_DENIED;
+          return true;
+        }
+        return false;
+      });
+  ::SetLastError(ERROR_SUCCESS);
+  fstest::core::UniqueHandle denied_overlap(
+      ::CreateFileW(file_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+  EXPECT_FALSE(denied_overlap.valid());
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  ASSERT_TRUE(create_worker.Join(timeout_ms));
+  fs->ClearHooks();
+  EXPECT_TRUE(create_ok->load(std::memory_order_acquire));
+
+  // Arm a FILE_NOTIFY_CHANGE_SIZE watcher before any size query. Because
+  // DokanCompleteCreate preserved EOF = 8192 instead of clobbering it to 0, an
+  // in-place 512-byte write at offset 0 must not emit a spurious SIZE event,
+  // while extending past 8192 must emit one.
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(watch_dir, FILE_NOTIFY_CHANGE_SIZE,
+                                            &size_dir, &size_watch));
+
+  LARGE_INTEGER zero{};
+  ASSERT_NE(::SetFilePointerEx(h_existing.get(), zero, nullptr, FILE_BEGIN),
+            FALSE);
+  const std::vector<uint8_t> inplace_buf(512u, 0x66u);
+  ASSERT_NE(
+      ::WriteFile(h_existing.get(), inplace_buf.data(),
+                  static_cast<DWORD>(inplace_buf.size()), &written, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, static_cast<DWORD>(inplace_buf.size()));
+
+  EXPECT_EQ(::WaitForSingleObject(size_watch.req->event.get(), neg_ms),
+            WAIT_TIMEOUT)
+      << "In-place write below concurrent EOF must not emit SIZE notify";
+
+  LARGE_INTEGER extend_pos{};
+  extend_pos.QuadPart = kConcurrentWriteLen;
+  ASSERT_NE(
+      ::SetFilePointerEx(h_existing.get(), extend_pos, nullptr, FILE_BEGIN),
+      FALSE);
+  ASSERT_NE(
+      ::WriteFile(h_existing.get(), inplace_buf.data(),
+                  static_cast<DWORD>(inplace_buf.size()), &written, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, static_cast<DWORD>(inplace_buf.size()));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_watch, timeout_ms, L"overlap_eof.dat",
+      "growth past concurrent EOF emits SIZE"));
+
+  h_existing.reset();
+
+  // Case 2: When a second destructive create starts *after* the concurrent
+  // 8 KiB write completed and *succeeds*, its truncation supersedes that
+  // earlier write; releasing the older parked create must not resurrect 8192
+  // as cached FileSize (so a subsequent 512-byte write must emit SIZE).
+  const std::wstring file2_path = mount.Path(L"watch\\overlap_eof_succ.dat");
+  const std::wstring norm2_key =
+      ControllableFs::NormalizeKey(L"\\watch\\overlap_eof_succ.dat");
+  fs->SeedFile(L"\\watch\\overlap_eof_succ.dat",
+               std::vector<uint8_t>(kBlockSize * 2, 0x44u));
+
+  fstest::core::UniqueHandle h_existing2(
+      ::CreateFileW(file2_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h_existing2.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto gate2 = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate2->valid());
+  fs->TrackGate(gate2);
+  auto parked2 = std::make_shared<std::atomic<bool>>(false);
+  fs->SetHook(FsOp::kPostCreate, [gate2, parked2, norm2_key, self_pid](
+                                     const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == norm2_key &&
+        IsDestructiveCreateDisposition(ctx.create_disposition) &&
+        !parked2->exchange(true, std::memory_order_acq_rel)) {
+      gate2->Enter();
+    }
+    return false;
+  });
+
+  auto create2_ok = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker create_worker2(timeout_ms);
+  GateReleaseGuard release_guard2{gate2};
+  ASSERT_TRUE(create_worker2.Start([file2_path, create2_ok]() {
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(file2_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    create2_ok->store(h.valid(), std::memory_order_release);
+  }));
+  ASSERT_TRUE(gate2->WaitForEntries(1, timeout_ms));
+
+  ASSERT_NE(::WriteFile(h_existing2.get(), concurrent_buf.data(),
+                        kConcurrentWriteLen, &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kConcurrentWriteLen);
+
+  // Second CREATE_ALWAYS starts after the 8 KiB write finished and succeeds,
+  // truncating the file back to 0 and capping the older parked create's
+  // recorded write end to 0.
+  fstest::core::UniqueHandle second_overwrite(
+      ::CreateFileW(file2_path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(second_overwrite.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  second_overwrite.reset();
+
+  gate2->ReleaseAll();
+  EXPECT_TRUE(gate2->WaitForDrain(timeout_ms));
+  EXPECT_EQ(gate2->SafetyTimeoutCount(), 0);
+  ASSERT_TRUE(create_worker2.Join(timeout_ms));
+  fs->ClearHooks();
+  EXPECT_TRUE(create2_ok->load(std::memory_order_acquire));
+
+  fstest::core::UniqueHandle size_dir2;
+  AsyncRequestGuard size_watch2;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(watch_dir, FILE_NOTIFY_CHANGE_SIZE,
+                                            &size_dir2, &size_watch2));
+
+  ASSERT_NE(::SetFilePointerEx(h_existing2.get(), zero, nullptr, FILE_BEGIN),
+            FALSE);
+  ASSERT_NE(
+      ::WriteFile(h_existing2.get(), inplace_buf.data(),
+                  static_cast<DWORD>(inplace_buf.size()), &written, nullptr),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, static_cast<DWORD>(inplace_buf.size()));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir2.get(), &size_watch2, timeout_ms, L"overlap_eof_succ.dat",
+      "512-byte write after superseding second overwrite emits SIZE"));
+
+  h_existing2.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite,
+     OverwritePropagatesFlushErrorWithoutLosingDirtyData) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"OverwriteFlushErrVol");
+    const std::vector<uint8_t> seed(kFileSize, 0x20u);
+    fs->SeedFile(L"\\flush_err.dat", seed);
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring path = mount.Path(L"flush_err.dat");
+    const DWORD self_pid = ::GetCurrentProcessId();
+    const std::wstring norm_key =
+        ControllableFs::NormalizeKey(L"\\flush_err.dat");
+    auto paging_err_hits = std::make_shared<std::atomic<int>>(0);
+    auto create_hits = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks(fs);
+
+    // Install the paging-write fault hook before dirtying the section so the
+    // modified page writer cannot silently flush 0x77u to backing storage
+    // ahead of CREATE_ALWAYS.
+    fs->SetHook(FsOp::kWrite, [norm_key, paging_err_hits](const OpContext &ctx,
+                                                          NTSTATUS *st) {
+      if (ctx.file_info != nullptr && ctx.file_info->PagingIo != FALSE &&
+          ctx.normalized_path == norm_key) {
+        paging_err_hits->fetch_add(1, std::memory_order_acq_rel);
+        *st = STATUS_DISK_FULL;
+        return true;
+      }
+      return false;
+    });
+
+    fstest::core::UniqueHandle pin_h;
+    ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(path, 0x77u, &pin_h));
+
+    fs->SetHook(FsOp::kCreate, [norm_key, self_pid, create_hits](
+                                   const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path != norm_key) {
+        return false;
+      }
+      if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+        // Reject non-destructive PreCreate minifilter probes (e.g., WdFilter)
+        // so their handle cleanup cannot prematurely invoke
+        // DokanFlushAndPurgeFcb ahead of CREATE_ALWAYS.
+        *st = STATUS_ACCESS_DENIED;
+        return true;
+      }
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+        create_hits->fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle failed_create(
+        ::CreateFileW(path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const DWORD err = ::GetLastError();
+    EXPECT_FALSE(failed_create.valid());
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_DISK_FULL))
+        << fstest::core::FormatWin32Error(err);
+    EXPECT_GE(paging_err_hits->load(std::memory_order_acquire), 1);
+    EXPECT_EQ(create_hits->load(std::memory_order_acquire), 0);
+
+    // Verify backing storage was neither overwritten nor truncated while fault
+    // injection is still active, then verify the 0x77u pages remain resident
+    // in DataSectionObject (not discarded by CcPurgeCacheSection on flush
+    // error).
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\flush_err.dat", &stored));
+    EXPECT_EQ(stored, seed);
+
+    fs->ClearHooks();
+    {
+      fstest::core::UniqueHandle check_map(::CreateFileMappingW(
+          pin_h.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+      ASSERT_TRUE(check_map.valid())
+          << fstest::core::FormatWin32Error(::GetLastError());
+      fstest::core::UniqueViewOfFile check_view(
+          ::MapViewOfFile(check_map.get(), FILE_MAP_READ, 0, 0, kFileSize));
+      ASSERT_TRUE(check_view.valid())
+          << fstest::core::FormatWin32Error(::GetLastError());
+      const auto *mapped = static_cast<const uint8_t *>(check_view.get());
+      EXPECT_TRUE(AllBytesEqual(
+          std::vector<uint8_t>(mapped, mapped + kFileSize), 0x77u));
+    }
+
+    // After clearing fault injection, CREATE_ALWAYS succeeds and truncates.
+    fstest::core::UniqueHandle recovered(
+        ::CreateFileW(path.c_str(), GENERIC_WRITE, kShareAll, nullptr,
+                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(recovered.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    recovered.reset();
+    pin_h.reset();
+
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\flush_err.dat", &stored));
+    EXPECT_TRUE(stored.empty());
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

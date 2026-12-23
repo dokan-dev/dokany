@@ -333,15 +333,13 @@ observes `STATUS_DELETE_PENDING` on lookup and `ERROR_FILE_EXISTS` on
 `mirror_unc`. In
 `sys/create.c`, `DokanDispatchCreate` never calls
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForWrite)` on
-write opens against an active `ImageSectionObject` (and skips
-`DokanCheckShareAccess` altogether when `fcb->OpenCount == 1` after the mapping
-handle was closed), allowing `GENERIC_WRITE` opens on `SEC_IMAGE`-mapped files
-instead of failing `STATUS_SHARING_VIOLATION`, and never calls
-`MmCanFileBeTruncated` on overwrite/supersede (`CREATE_ALWAYS` /
-`TRUNCATE_EXISTING` / `FILE_SUPERSEDE`) against an active user-mapped section
-(allowing truncation instead of `STATUS_USER_MAPPED_FILE`), and accepts
-`FILE_DELETE_ON_CLOSE` opens against an active `ImageSectionObject` without
-calling `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)`
+non-destructive `FILE_OPEN` / `FILE_OPEN_IF` write opens against an active
+`ImageSectionObject` (and skips `DokanCheckShareAccess` altogether when
+`fcb->OpenCount == 1` after the mapping handle was closed), allowing
+`GENERIC_WRITE` opens on `SEC_IMAGE`-mapped files instead of failing
+`STATUS_SHARING_VIOLATION`, and accepts `FILE_DELETE_ON_CLOSE` opens against an
+active `ImageSectionObject` without calling
+`MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)`
 (allowing a running or `SEC_IMAGE`-mapped executable to be deleted on close
 instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338). Similarly,
 `DokanDispatchSetInformation` (`sys/fileinfo.c:619-625, 659-665`) skips
@@ -363,9 +361,6 @@ the file is re-extended via a trailing write without closing the handle.
 
 **Covered Tests:**
 
-- `CreateOpenTest.OverwriteAndSupersedeOfReadOnlyUserMappedFileFail`
-  (`memfs`, `mirror`)
-- `CreateOpenTest.OverwriteAndSupersedeOfUserMappedFileFail` (`memfs`, `mirror`)
 - `DataIoTest.FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose`
   (`memfs`, `mirror`)
 - `DataIoTest.ImageMappedFileRejectsWriteOpen` (`memfs`, `mirror`)
@@ -767,10 +762,7 @@ while the FCB stays live, tracked in #1333), and `DokanDispatchDirectoryControl`
 (`sys/directory.c:43-51`) does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`,
 failing `ReadDirectoryChangesExW` (both `ReadDirectoryNotifyExtendedInformation`
 and `ReadDirectoryNotifyFullInformation`) with `STATUS_INVALID_PARAMETER`. In
-addition, `DokanCompleteCreate` (`sys/create.c:1357-1366`) emits notifications
-only when `IoStatus.Information == FILE_CREATED` (omitting
-`FILE_ACTION_MODIFIED` on `FILE_OVERWRITTEN` via `CREATE_ALWAYS` and
-`FILE_SUPERSEDED` via `FILE_SUPERSEDE`), `DokanCompleteSetInformation`
+addition, `DokanCompleteSetInformation`
 (`sys/fileinfo.c:995-1017`) omits `FILE_ACTION_REMOVED` for a displaced target
 on both same-directory and cross-directory replace renames,
 `DokanCompleteSetInformation` (`sys/fileinfo.c:1021-1023`) emits
@@ -821,8 +813,6 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.ReadDirectoryChangesExFullInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesNoOpBasicInfoSilent` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesNoOpSetSizeSilent` (`memfs`, `mirror`)
-- `InfoQueriesTest.ReadDirectoryChangesOverwriteAndSupersede`
-  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`

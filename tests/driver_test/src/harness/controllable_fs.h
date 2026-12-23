@@ -70,6 +70,7 @@ struct OpContext {
   PDOKAN_FILE_INFO file_info = nullptr;
   ACCESS_MASK desired_access = 0;
   ULONG create_options = 0;
+  ULONG create_disposition = 0;
   int64_t offset = 0;
   uint32_t length = 0;
   ULONG rename_flags = 0;
@@ -172,7 +173,8 @@ class ControllableFs {
                NTSTATUS *status_out, ACCESS_MASK desired_access = 0,
                ULONG create_options = 0, int64_t offset = 0,
                uint32_t length = 0, ULONG rename_flags = 0,
-               PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr);
+               PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr,
+               ULONG create_disposition = 0);
   void ReleaseNodeRefLocked(uint64_t node_id);
   bool DirectoryHasChildrenLocked(std::wstring_view dir_key) const;
   void RelocateDescendantsLocked(std::wstring_view old_key,

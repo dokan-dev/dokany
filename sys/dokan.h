@@ -716,6 +716,19 @@ typedef struct _DokanFileControlBlock {
   // currently pending in user mode (not yet counted in UncleanCount and not
   // including parked pre-admission oplock retries).
   LONG PendingCreateCount;
+  // Locking: DokanFCBLockRW (read atomically via ReadAcquire outside the lock).
+  // Destructive creates (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE on
+  // non-directory, non-target-directory FCBs) admitted to user mode and not yet
+  // completed. Paired with OverwriteDoneEvent (signaled iff count == 0) so
+  // SyncTypeCreateSection waits until the kernel IRP completes. Bound to
+  // kernel IRP lifetime (exact parity with PendingCreateCount): if a caller
+  // cancels or times out the IRP while user mode is still running, the
+  // reservation releases so later section opens cannot hang until dismount (a
+  // late user-mode truncation after cancel is therefore not fenced).
+  volatile LONG PendingOverwriteCount;
+  // Notification event signaled iff PendingOverwriteCount == 0. Guarded on
+  // transitions by DokanFCBLockRW(Fcb).
+  KEVENT OverwriteDoneEvent;
   // Locking: DokanFCBLockRW. Cleanups dispatched whose `DokanExecuteCleanup`
   // has not run yet (still counted in `UncleanCount`).
   LONG PendingCleanupCount;
@@ -959,6 +972,17 @@ typedef struct _DokanContextControlBlock {
   // decremented it on completion or synchronous unwind.
   BOOLEAN PendingCreateCounted;
 
+  // Locking: DokanFCBLockRW(Fcb). TRUE iff this destructive create incremented
+  // Fcb->PendingOverwriteCount before user-mode dispatch and has not yet
+  // decremented it on completion or synchronous unwind.
+  BOOLEAN PendingOverwriteCounted;
+
+  // Maximum non-paging write CurrentByteOffset observed by DokanCompleteWrite
+  // while this CCB's PendingOverwriteCounted is TRUE (initialized to 0 at
+  // admission under DokanFCBLockRW, updated via CAS under DokanFCBLockRO, and
+  // capped by any newer successful truncation under DokanFCBLockRW).
+  volatile LONG64 OverwriteConcurrentWriteEnd;
+
   // Locking: DokanFCBLockRW(Fcb). TRUE when FsRtlCheckOplock returned
   // STATUS_OPLOCK_BREAK_IN_PROGRESS for a FILE_COMPLETE_IF_OPLOCKED create;
   // preserved through DokanCompleteCreate when user mode returns
@@ -990,6 +1014,42 @@ static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
     Ccb->PendingCreateCounted = FALSE;
     ASSERT(Ccb->Fcb->PendingCreateCount > 0);
     --Ccb->Fcb->PendingCreateCount;
+  }
+}
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held.
+static __inline VOID DokanReleasePendingOverwriteIfCounted(__in PDokanCCB Ccb) {
+  if (Ccb->PendingOverwriteCounted) {
+    Ccb->PendingOverwriteCounted = FALSE;
+    ASSERT(Ccb->Fcb->PendingOverwriteCount > 0);
+    if (InterlockedDecrement(&Ccb->Fcb->PendingOverwriteCount) == 0) {
+      KeSetEvent(&Ccb->Fcb->OverwriteDoneEvent, 0, FALSE);
+    }
+  }
+}
+
+// Records the highest non-paging write end offset observed while each
+// currently pending destructive create on Fcb is in flight in user mode.
+// Caller holds DokanFCBLockRO(Fcb) (guarding Fcb->NextCCB against insert/remove
+// and PendingOverwriteCounted against state transitions).
+static __inline VOID DokanRecordOverwriteConcurrentWriteEnd(
+    __in PDokanFCB Fcb, __in LONG64 EndOffset) {
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (!ccb->PendingOverwriteCounted) {
+      continue;
+    }
+    LONG64 current =
+        InterlockedCompareExchange64(&ccb->OverwriteConcurrentWriteEnd, 0, 0);
+    while (EndOffset > current) {
+      LONG64 prev = InterlockedCompareExchange64(
+          &ccb->OverwriteConcurrentWriteEnd, EndOffset, current);
+      if (prev == current) {
+        break;
+      }
+      current = prev;
+    }
   }
 }
 
@@ -1729,6 +1789,9 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in_opt PLARGE_INTEGER FileOffset,
                            __in ULONG Length, __in BOOLEAN Purge,
                            __in BOOLEAN FlushImageSection);
+
+NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
+                                      __in PDokanFCB Fcb);
 
 BOOLEAN
 DokanLookasideCreate(__in LOOKASIDE_LIST_EX *pCache, __in size_t cbElement);

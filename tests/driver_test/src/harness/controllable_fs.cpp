@@ -506,7 +506,8 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
                              NTSTATUS *status_out, ACCESS_MASK desired_access,
                              ULONG create_options, int64_t offset,
                              uint32_t length, ULONG rename_flags,
-                             PDOKAN_IO_SECURITY_CONTEXT security_context) {
+                             PDOKAN_IO_SECURITY_CONTEXT security_context,
+                             ULONG create_disposition) {
   OpHook hook;
   {
     ScopedSrwShared guard(&hook_lock_);
@@ -526,6 +527,7 @@ bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
   ctx.file_info = info;
   ctx.desired_access = desired_access;
   ctx.create_options = create_options;
+  ctx.create_disposition = create_disposition;
   ctx.offset = offset;
   ctx.length = length;
   ctx.rename_flags = rename_flags;
@@ -680,7 +682,7 @@ NTSTATUS ControllableFs::HandleCreate(
   NTSTATUS hook_status = STATUS_SUCCESS;
   if (RunHook(FsOp::kCreate, file_name, info, &hook_status, desired_access,
               create_options, /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
-              security_context)) {
+              security_context, create_disposition)) {
     return hook_status;
   }
 
@@ -714,7 +716,7 @@ NTSTATUS ControllableFs::HandleCreate(
     static_cast<void>(RunHook(FsOp::kPostCreate, file_name, info,
                               &ignored_status, desired_access, create_options,
                               /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
-                              security_context));
+                              security_context, create_disposition));
   }
   return status;
 }
