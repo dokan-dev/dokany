@@ -345,7 +345,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   source FCB on subsequent opens of the old path instead of reusing it to alias
   `SectionObjectPointers` or collide on `FILE_CREATE` (intervening opens of the
   old path that land before a late `MoveFile` commit install an unmarked
-  replacement FCB and are not fenced; related #1425, #1579);
+  replacement FCB and are not fenced), and also scan non-`Unlinked`
+  `RenameOutcomeUnknown` entries on `Vcb->ReplacedFcbList` in
+  `DokanHasOpenDescendantFcb` so an intervening open/close cannot bypass
+  open-descendant directory rename rejection before the original handle closes
+  (related #1425, #1579);
   fix `IsCachedDescendantFcb` to enforce path component boundaries via
   `DokanCoreHasUncBoundary` (preserving directory-attached `:stream` flushes
   when alternate streams are enabled) and honor `DOKAN_EVENT_CASE_SENSITIVE`

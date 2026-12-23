@@ -1057,6 +1057,27 @@ static VOID DokanEvictStaleRenameDescendantFcbsLocked(
   }
 }
 
+// Caller must hold Vcb->Resource shared or exclusive so DirFcb->FileName and
+// Candidate->FileName remain stable without locking either FCB.
+static BOOLEAN DokanIsOpenDescendantCandidateLocked(
+    __in PDokanFCB DirFcb, __in PDokanFCB Candidate,
+    __in BOOLEAN CaseInsensitive) {
+  if (Candidate == DirFcb ||
+      Candidate->NextGarbageCollectableFcb.Flink != NULL) {
+    return FALSE;
+  }
+  // Read the single atomic HasOpenOrPendingCreate flag (maintained under
+  // Candidate->MainResource RW) to avoid both a torn (0, 0) read across
+  // overlapping create admission/completion/cleanup and blocking on
+  // Candidate->MainResource while holding Vcb->Resource shared.
+  if (ReadAcquire8((CHAR const volatile *)&Candidate->HasOpenOrPendingCreate) ==
+      FALSE) {
+    return FALSE;
+  }
+  return DokanIsProperDirectoryDescendantName(
+      &DirFcb->FileName, &Candidate->FileName, CaseInsensitive);
+}
+
 BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb) {
   ASSERT(Vcb != NULL);
   ASSERT(DirFcb != NULL);
@@ -1080,24 +1101,31 @@ BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb) {
        fcbInTable != NULL;
        fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
            &Vcb->FcbTable, &restartKey)) {
-    PDokanFCB candidate = *fcbInTable;
-    if (candidate == DirFcb ||
-        candidate->NextGarbageCollectableFcb.Flink != NULL) {
-      continue;
-    }
-    // Read the single atomic HasOpenOrPendingCreate flag (maintained under
-    // candidate->MainResource RW) to avoid both a torn (0, 0) read across
-    // overlapping create admission/completion/cleanup and blocking on
-    // candidate->MainResource while holding Vcb->Resource shared.
-    if (ReadAcquire8(
-            (CHAR const volatile *)&candidate->HasOpenOrPendingCreate) ==
-        FALSE) {
-      continue;
-    }
-    if (DokanIsProperDirectoryDescendantName(
-            &DirFcb->FileName, &candidate->FileName, caseInsensitive)) {
+    if (DokanIsOpenDescendantCandidateLocked(DirFcb, *fcbInTable,
+                                             caseInsensitive)) {
       hasOpen = TRUE;
       break;
+    }
+  }
+  // Also check detached RenameOutcomeUnknown FCBs (excluding confirmed Unlinked
+  // and ordinary rename-displaced FCBs): if user mode ultimately failed an
+  // aborted rename (or moved the child within the same directory), an
+  // intervening open of the old path moved the still-open original FCB onto
+  // ReplacedFcbList via DokanReplaceUnlinkedFcbLocked, so it must keep blocking
+  // ancestor directory renames until cleanup. If user mode instead committed a
+  // cross-directory move late, this remains conservatively blocking until
+  // cleanup, matching an unreplaced RenameOutcomeUnknown FCB in FcbTable.
+  for (PLIST_ENTRY entry = Vcb->ReplacedFcbList.Flink;
+       !hasOpen && entry != &Vcb->ReplacedFcbList; entry = entry->Flink) {
+    PDokanFCB candidate = CONTAINING_RECORD(entry, DokanFCB, ReplacedFcbLinks);
+    if (ReadAcquire8((CHAR const volatile *)&candidate->RenameOutcomeUnknown) ==
+            FALSE ||
+        ReadAcquire8((CHAR const volatile *)&candidate->Unlinked) != FALSE) {
+      continue;
+    }
+    if (DokanIsOpenDescendantCandidateLocked(DirFcb, candidate,
+                                             caseInsensitive)) {
+      hasOpen = TRUE;
     }
   }
   DokanVCBUnlock(Vcb);
