@@ -30,6 +30,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/os_info.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -70,6 +71,7 @@ constexpr UCHAR kIrpMnQueryDirectory = 0x01;
 constexpr ULONG kFileOpened = 1;
 constexpr ULONG64 kRegularFileContext = 42;
 constexpr ULONG64 kCursorDirContext = 1001;
+constexpr ULONG64 kChainDirContext = 1002;
 constexpr ULONG kMaxPatternBytes =
     EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT);
 // Windows NtQueryDirectoryFile enforces a 255-WCHAR (510-byte) single-component
@@ -83,6 +85,7 @@ constexpr uint8_t kSentinelByte = 0xA5u;
 constexpr ULONG_PTR kIosbInfoSentinel = static_cast<ULONG_PTR>(0xDEADBEEFu);
 constexpr size_t kQueryBufBytes = 4096u;
 constexpr size_t kCursorBufBytes = 256u;
+constexpr size_t kChainBufBytes = 512u;
 
 EVENT_INFORMATION MakeNonBlockingProbe() {
   EVENT_INFORMATION probe{};
@@ -209,6 +212,8 @@ void RecordAbandonedDirQuery() noexcept {
 }
 
 struct OverlappedDirQueryOptions {
+  nt::FileInfoClass info_class =
+      nt::FileInfoClass::FileBothDirectoryInformation;
   const std::wstring *pattern = nullptr;
   BOOLEAN return_single_entry = FALSE;
   BOOLEAN restart_scan = FALSE;
@@ -259,9 +264,8 @@ OverlappedDirQueryResult RunOverlappedQueryDirectory(
 
   NTSTATUS st = Ntdll().NtQueryDirectoryFile(
       dir_handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
-      state->out_words.data(), out_buf_len,
-      nt::FileInfoClass::FileBothDirectoryInformation, opts.return_single_entry,
-      pat_ptr, opts.restart_scan);
+      state->out_words.data(), out_buf_len, opts.info_class,
+      opts.return_single_entry, pat_ptr, opts.restart_scan);
   if (st == STATUS_PENDING) {
     result.pended = true;
     const DWORD wait =
@@ -873,7 +877,12 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
   }
 }
 
-void PumpRawCursorReplies(const std::shared_ptr<RawDirPumpState> &st) {
+using RawDirStepReplyFn =
+    std::function<std::vector<uint8_t>(int, const EVENT_CONTEXT *)>;
+
+void PumpRawDirReplies(const std::shared_ptr<RawDirPumpState> &st,
+                       std::wstring_view dir_suffix, ULONG64 dir_context,
+                       const RawDirStepReplyFn &build_reply) {
   const EVENT_INFORMATION probe = MakeNonBlockingProbe();
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 2, 0u);
   int step = 0;
@@ -894,21 +903,20 @@ void PumpRawCursorReplies(const std::shared_ptr<RawDirPumpState> &st) {
     }
     ForEachPulledEvent(
         out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
-          if (CreateEventMatchesSuffix(ev, ev_len, L"\\cursor_dir")) {
-            ReplySimpleCreate(st->disk.get(), ev->SerialNumber,
-                              kCursorDirContext, DOKAN_FILE_DIRECTORY,
-                              st->timeout_ms);
+          if (CreateEventMatchesSuffix(ev, ev_len, dir_suffix)) {
+            ReplySimpleCreate(st->disk.get(), ev->SerialNumber, dir_context,
+                              DOKAN_FILE_DIRECTORY, st->timeout_ms);
             return;
           }
           if (ev->MajorFunction == kIrpMjDirectoryControl &&
               ev->MinorFunction == kIrpMnQueryDirectory &&
-              ev->Context == kCursorDirContext) {
+              ev->Context == dir_context) {
             {
               std::lock_guard<std::mutex> lock(st->mu);
               st->observed_file_indices.push_back(
                   ev->Operation.Directory.FileIndex);
             }
-            const auto reply = BuildCursorStepReply(step++, ev);
+            const auto reply = build_reply(step++, ev);
             SendRawReply(st->disk.get(), reply.data(),
                          static_cast<ULONG>(reply.size()), st->timeout_ms);
             return;
@@ -955,7 +963,10 @@ TEST(DirectoryQuerySuite,
   ScopedWorker pump(timeout_ms);
   RawSessionStopGuard stop_guard(
       &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
-  ASSERT_TRUE(pump.Start([st] { PumpRawCursorReplies(st); }));
+  ASSERT_TRUE(pump.Start([st] {
+    PumpRawDirReplies(st, L"\\cursor_dir", kCursorDirContext,
+                      BuildCursorStepReply);
+  }));
 
   const std::wstring target =
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\cursor_dir";
@@ -1070,6 +1081,395 @@ TEST(DirectoryQuerySuite,
   }
   const std::vector<ULONG> expected = {0u, 7u, 7u, 11u, 11u, 0u, 0u, 0u, 0u};
   EXPECT_EQ(observed, expected);
+
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+void WriteU32At(std::vector<uint8_t> *buf, size_t offset, ULONG value) {
+  std::memcpy(buf->data() + offset, &value, sizeof(value));
+}
+
+std::vector<uint8_t> BuildTwoBothDirEntries(std::wstring_view first_name,
+                                            std::wstring_view second_name,
+                                            ULONG stride) {
+  const auto first = BuildSingleBothDirEntry(first_name, 1);
+  const auto second = BuildSingleBothDirEntry(second_name, 2);
+  std::vector<uint8_t> buf(static_cast<size_t>(stride) + second.size(), 0u);
+  std::memcpy(buf.data(), first.data(), first.size());
+  WriteU32At(&buf, offsetof(nt::FileBothDirInfo, next_entry_offset), stride);
+  std::memcpy(buf.data() + stride, second.data(), second.size());
+  return buf;
+}
+
+std::vector<uint8_t> BuildTruncatedBothDirEntry(std::wstring_view full_name,
+                                                size_t copied_name_bytes) {
+  constexpr size_t kHeaderBytes = offsetof(nt::FileBothDirInfo, file_name);
+  const ULONG full_name_bytes =
+      static_cast<ULONG>(full_name.size() * sizeof(wchar_t));
+  std::vector<uint8_t> buf(kHeaderBytes + copied_name_bytes, 0u);
+  WriteU32At(&buf, offsetof(nt::FileBothDirInfo, file_index), 1u);
+  WriteU32At(&buf, offsetof(nt::FileBothDirInfo, file_attributes),
+             FILE_ATTRIBUTE_NORMAL);
+  WriteU32At(&buf, offsetof(nt::FileBothDirInfo, file_name_length),
+             full_name_bytes);
+  if (copied_name_bytes > 0) {
+    std::memcpy(buf.data() + kHeaderBytes, full_name.data(), copied_name_bytes);
+  }
+  return buf;
+}
+
+std::vector<uint8_t> BuildTwoNamesDirEntries(ULONG stride) {
+  constexpr size_t kHeaderBytes = offsetof(nt::FileNamesInfo, file_name);
+  constexpr wchar_t kFirst[] = L"abc";
+  constexpr wchar_t kSecond[] = L"de";
+  constexpr size_t kFirstBytes = 3u * sizeof(wchar_t);
+  constexpr size_t kSecondBytes = 2u * sizeof(wchar_t);
+  std::vector<uint8_t> buf(
+      static_cast<size_t>(stride) + kHeaderBytes + kSecondBytes, 0u);
+  WriteU32At(&buf, offsetof(nt::FileNamesInfo, next_entry_offset), stride);
+  WriteU32At(&buf, offsetof(nt::FileNamesInfo, file_index), 1u);
+  WriteU32At(&buf, offsetof(nt::FileNamesInfo, file_name_length),
+             static_cast<ULONG>(kFirstBytes));
+  std::memcpy(buf.data() + kHeaderBytes, kFirst, kFirstBytes);
+
+  WriteU32At(&buf, stride + offsetof(nt::FileNamesInfo, file_index), 2u);
+  WriteU32At(&buf, stride + offsetof(nt::FileNamesInfo, file_name_length),
+             static_cast<ULONG>(kSecondBytes));
+  std::memcpy(buf.data() + stride + kHeaderBytes, kSecond, kSecondBytes);
+  return buf;
+}
+
+template <typename EntryStruct>
+std::vector<uint8_t> BuildSingleBothLikeEntry(std::wstring_view name,
+                                              uint8_t short_name_len) {
+  constexpr size_t kHeaderBytes = offsetof(EntryStruct, file_name);
+  constexpr wchar_t kShortSample[] = L"A1234567.TXT";
+  constexpr size_t kShortSampleBytes = 12u * sizeof(wchar_t);
+  const size_t name_bytes = name.size() * sizeof(wchar_t);
+  std::vector<uint8_t> buf(kHeaderBytes + name_bytes, 0u);
+  WriteU32At(&buf, offsetof(EntryStruct, file_index), 1u);
+  WriteU32At(&buf, offsetof(EntryStruct, file_attributes),
+             FILE_ATTRIBUTE_NORMAL);
+  WriteU32At(&buf, offsetof(EntryStruct, file_name_length),
+             static_cast<ULONG>(name_bytes));
+  buf[offsetof(EntryStruct, short_name_length)] = short_name_len;
+  const size_t copy_short =
+      (std::min)(static_cast<size_t>(short_name_len), kShortSampleBytes);
+  if (copy_short > 0) {
+    std::memcpy(buf.data() + offsetof(EntryStruct, short_name), kShortSample,
+                copy_short);
+  }
+  if (name_bytes > 0) {
+    std::memcpy(buf.data() + kHeaderBytes, name.data(), name_bytes);
+  }
+  return buf;
+}
+
+struct DirChainStep {
+  const char *name;
+  nt::FileInfoClass info_class;
+  BOOLEAN restart_scan;
+  NTSTATUS reply_status;
+  ULONG64 reply_context;
+  ULONG reply_index;
+  std::vector<uint8_t> payload;
+  NTSTATUS expected_status;
+  bool expect_copied;
+  ULONG expected_observed_index;
+  size_t out_buf_len = kChainBufBytes;
+};
+
+std::vector<DirChainStep> BuildDirChainSteps(bool include_extd_both) {
+  constexpr size_t kBothNextOff =
+      offsetof(nt::FileBothDirInfo, next_entry_offset);
+  constexpr size_t kBothNameLenOff =
+      offsetof(nt::FileBothDirInfo, file_name_length);
+  constexpr size_t kBothShortLenOff =
+      offsetof(nt::FileBothDirInfo, short_name_length);
+  constexpr size_t kBothHeader = offsetof(nt::FileBothDirInfo, file_name);
+  static_assert(kBothHeader + 8u >= sizeof(nt::FileBothDirInfo));
+  constexpr auto kBoth = nt::FileInfoClass::FileBothDirectoryInformation;
+  constexpr auto kIdBoth = nt::FileInfoClass::FileIdBothDirectoryInformation;
+  constexpr auto kIdExtdBoth =
+      nt::FileInfoClass::FileIdExtdBothDirectoryInformation;
+  constexpr auto kNames = nt::FileInfoClass::FileNamesInformation;
+  constexpr auto kReparse = nt::FileInfoClass::FileReparsePointInformation;
+  constexpr ULONG64 kCtx = kChainDirContext;
+  constexpr ULONG64 kBogusCtx = 9999u;
+  const std::vector<uint8_t> empty;
+
+  // "a.txt" is 10 bytes: header 94 + 10 = 104 (8-byte aligned).
+  const auto valid_two = BuildTwoBothDirEntries(L"a.txt", L"b.txt", 104u);
+
+  auto next_max = BuildSingleBothDirEntry(L"a.txt", 1);
+  WriteU32At(&next_max, kBothNextOff, 0xFFFFFFFFu);
+
+  // 108 is 4-byte aligned, not 8-byte aligned, with room for a second entry.
+  const auto next_unaligned = BuildTwoBothDirEntries(L"a.txt", L"b.txt", 108u);
+
+  auto next_past_end = BuildSingleBothDirEntry(L"a.txt", 1);
+  next_past_end.resize(160u, 0u);
+  WriteU32At(&next_past_end, kBothNextOff, 112u);  // 48 < kBothHeader (94).
+
+  auto next_beyond_buf = BuildSingleBothDirEntry(L"a.txt", 1);
+  WriteU32At(&next_beyond_buf, kBothNextOff, 200u);  // 200 > 104, 8-aligned.
+
+  auto next_below_header = valid_two;
+  WriteU32At(&next_below_header, kBothNextOff, 88u);
+
+  auto name_oversized = BuildSingleBothDirEntry(L"a.txt", 1);
+  WriteU32At(&name_oversized, kBothNameLenOff, 12u);  // 10 bytes available.
+
+  auto name_overlaps_next = valid_two;
+  WriteU32At(&name_overlaps_next, kBothNameLenOff, 12u);  // 94 + 12 > 104.
+
+  auto name_odd = BuildSingleBothDirEntry(L"a.txt", 1);
+  WriteU32At(&name_odd, kBothNameLenOff, 9u);
+
+  auto name_empty = BuildSingleBothDirEntry(L"a.txt", 1);
+  WriteU32At(&name_empty, kBothNameLenOff, 0u);
+
+  auto short_too_long = BuildSingleBothDirEntry(L"a.txt", 1);
+  short_too_long[kBothShortLenOff] = 26u;
+
+  auto short_negative = BuildSingleBothDirEntry(L"a.txt", 1);
+  short_negative[kBothShortLenOff] = 0xFEu;  // -2 as signed CCHAR.
+
+  auto short_odd = BuildSingleBothDirEntry(L"a.txt", 1);
+  short_odd[kBothShortLenOff] = 3u;
+
+  auto short_bad_second = valid_two;
+  short_bad_second[104u + kBothShortLenOff] = 26u;
+
+  const auto short_valid_max =
+      BuildSingleBothLikeEntry<nt::FileBothDirInfo>(L"a.txt", 24u);
+  const auto id_both_short_too_long =
+      BuildSingleBothLikeEntry<nt::FileIdBothDirInfo>(L"a.txt", 26u);
+  // FileIdExtdBothDirInfo places ShortNameLength at offset 88 (vs 68 on
+  // FileBothDirInfo / FileIdBothDirInfo), pinning the per-class layout row.
+  const auto extd_both_short_too_long =
+      BuildSingleBothLikeEntry<nt::FileIdExtdBothDirInfo>(L"a.txt", 26u);
+  const auto extd_both_short_valid_max =
+      BuildSingleBothLikeEntry<nt::FileIdExtdBothDirInfo>(L"a.txt", 24u);
+
+  auto short_header = BuildSingleBothDirEntry(L"a.txt", 1);
+  short_header.resize(kBothHeader - 2u);
+
+  auto overflow_huge_name =
+      BuildTruncatedBothDirEntry(L"overflow_long_name.txt", 8u);
+  WriteU32At(&overflow_huge_name, kBothNameLenOff, 0xFFFFFFFEu);
+
+  const auto overflow_even =
+      BuildTruncatedBothDirEntry(L"overflow_long_name.txt", 8u);
+  const auto overflow_odd =
+      BuildTruncatedBothDirEntry(L"overflow_long_name.txt", 9u);
+
+  // FileNamesInformation header 12 + "abc" (6) = 18 -> 20 is 4-byte aligned
+  // (not 8-byte aligned); 18 is only 2-byte aligned.
+  const auto names_align4 = BuildTwoNamesDirEntries(20u);
+  const auto names_align2 = BuildTwoNamesDirEntries(18u);
+
+  std::vector<DirChainStep> steps = {
+      {"valid_two_both", kBoth, TRUE, STATUS_SUCCESS, kCtx, 5u, valid_two,
+       STATUS_SUCCESS, true, 0u},
+      {"next_u32_max_and_bogus_ctx", kBoth, FALSE, STATUS_SUCCESS, kBogusCtx,
+       101u, next_max, STATUS_INVALID_PARAMETER, false, 5u},
+      {"next_unaligned_both", kBoth, FALSE, STATUS_SUCCESS, kCtx, 102u,
+       next_unaligned, STATUS_INVALID_PARAMETER, false, 5u},
+      {"next_past_end_short_tail", kBoth, FALSE, STATUS_SUCCESS, kCtx, 103u,
+       next_past_end, STATUS_INVALID_PARAMETER, false, 5u},
+      {"next_beyond_buf", kBoth, FALSE, STATUS_SUCCESS, kCtx, 103u,
+       next_beyond_buf, STATUS_INVALID_PARAMETER, false, 5u},
+      {"next_below_header", kBoth, FALSE, STATUS_SUCCESS, kCtx, 104u,
+       next_below_header, STATUS_INVALID_PARAMETER, false, 5u},
+      {"name_oversized", kBoth, FALSE, STATUS_SUCCESS, kCtx, 105u,
+       name_oversized, STATUS_INVALID_PARAMETER, false, 5u},
+      {"name_overlaps_next", kBoth, FALSE, STATUS_SUCCESS, kCtx, 106u,
+       name_overlaps_next, STATUS_INVALID_PARAMETER, false, 5u},
+      {"name_odd", kBoth, FALSE, STATUS_SUCCESS, kCtx, 107u, name_odd,
+       STATUS_INVALID_PARAMETER, false, 5u},
+      {"name_empty", kBoth, FALSE, STATUS_SUCCESS, kCtx, 107u, name_empty,
+       STATUS_INVALID_PARAMETER, false, 5u},
+      {"overflow_name_empty", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx, 107u,
+       name_empty, STATUS_INVALID_PARAMETER, false, 5u},
+      {"short_name_too_long", kBoth, FALSE, STATUS_SUCCESS, kCtx, 108u,
+       short_too_long, STATUS_INVALID_PARAMETER, false, 5u},
+      {"short_name_negative", kBoth, FALSE, STATUS_SUCCESS, kCtx, 109u,
+       short_negative, STATUS_INVALID_PARAMETER, false, 5u},
+      {"short_name_odd", kBoth, FALSE, STATUS_SUCCESS, kCtx, 110u, short_odd,
+       STATUS_INVALID_PARAMETER, false, 5u},
+      {"short_name_bad_second_entry", kBoth, FALSE, STATUS_SUCCESS, kCtx, 110u,
+       short_bad_second, STATUS_INVALID_PARAMETER, false, 5u},
+      {"id_both_short_name_too_long", kIdBoth, FALSE, STATUS_SUCCESS, kCtx,
+       110u, id_both_short_too_long, STATUS_INVALID_PARAMETER, false, 5u},
+      {"short_header", kBoth, FALSE, STATUS_SUCCESS, kCtx, 111u, short_header,
+       STATUS_INVALID_PARAMETER, false, 5u},
+      {"success_zero_length", kBoth, FALSE, STATUS_SUCCESS, kCtx, 112u, empty,
+       STATUS_INVALID_PARAMETER, false, 5u},
+      {"overflow_zero_length", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx, 112u,
+       empty, STATUS_INVALID_PARAMETER, false, 5u},
+      {"overflow_multi_entry", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx, 113u,
+       valid_two, STATUS_INVALID_PARAMETER, false, 5u},
+      {"overflow_huge_name", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx, 114u,
+       overflow_huge_name, STATUS_INVALID_PARAMETER, false, 5u},
+      // Exact-fit caller buffers (102 and 103 bytes) also exercise the
+      // EventInfo->BufferLength == bufferLen path (no trailing RtlZeroMemory).
+      {"overflow_single_even_tail", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx,
+       9u, overflow_even, STATUS_BUFFER_OVERFLOW, true, 5u,
+       overflow_even.size()},
+      {"overflow_single_odd_tail", kBoth, FALSE, STATUS_BUFFER_OVERFLOW, kCtx,
+       12u, overflow_odd, STATUS_BUFFER_OVERFLOW, true, 9u,
+       overflow_odd.size()},
+      {"short_name_valid_max_24", kBoth, FALSE, STATUS_SUCCESS, kCtx, 13u,
+       short_valid_max, STATUS_SUCCESS, true, 12u},
+  };
+  ULONG cursor = 13u;
+  if (include_extd_both) {
+    steps.push_back({"id_extd_both_short_name_too_long", kIdExtdBoth, FALSE,
+                     STATUS_SUCCESS, kCtx, 118u, extd_both_short_too_long,
+                     STATUS_INVALID_PARAMETER, false, cursor});
+    steps.push_back({"id_extd_both_short_name_valid_24", kIdExtdBoth, FALSE,
+                     STATUS_SUCCESS, kCtx, 14u, extd_both_short_valid_max,
+                     STATUS_SUCCESS, true, cursor});
+    cursor = 14u;
+  }
+  steps.push_back({"names_valid_4byte_align", kNames, FALSE, STATUS_SUCCESS,
+                   kCtx, 15u, names_align4, STATUS_SUCCESS, true, cursor});
+  steps.push_back({"names_invalid_2byte_align", kNames, FALSE, STATUS_SUCCESS,
+                   kCtx, 115u, names_align2, STATUS_INVALID_PARAMETER, false,
+                   15u});
+  steps.push_back({"unsupported_class_success", kReparse, FALSE, STATUS_SUCCESS,
+                   kCtx, 116u, std::vector<uint8_t>(32u, 0u),
+                   STATUS_INVALID_PARAMETER, false, 15u});
+  steps.push_back({"malformed_on_restart_rewinds", kBoth, TRUE, STATUS_SUCCESS,
+                   kCtx, 117u, next_max, STATUS_INVALID_PARAMETER, false, 0u});
+  steps.push_back({"observe_rewound_cursor", kBoth, FALSE, STATUS_NO_MORE_FILES,
+                   kCtx, 0u, empty, STATUS_NO_MORE_FILES, false, 0u});
+  return steps;
+}
+
+// Injects crafted raw FSCTL_EVENT_PROCESS_N_PULL directory replies to verify
+// DokanCompleteDirectoryControl rejects malformed entry chains, invalid
+// ShortNameLength values, zero-length success replies, and unsupported classes
+// with STATUS_INVALID_PARAMETER, IoStatus.Information == 0, untouched caller
+// buffers, and preserved ccb->Context / ccb->UserContext (rewinding cursor to 0
+// on failed SL_RESTART_SCAN), while preserving valid multi-entry and truncated
+// single-entry STATUS_BUFFER_OVERFLOW replies.
+TEST(DirectoryQuerySuite,
+     CompletionRejectsMalformedEntryChainsAndPreservesOverflow) {
+  const auto &ntdll = Ntdll();
+  ASSERT_NE(ntdll.NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  const bool include_extd_both =
+      fstest::core::GetOsInfo().build >= fstest::core::kBuildWin10_1607;
+  const auto steps = std::make_shared<std::vector<DirChainStep>>(
+      BuildDirChainSteps(include_extd_both));
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok()) << FormatNtStatus(opened_disk.status);
+  const FsctlOutcome arm = ArmRawSession(opened_disk.value->get(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << FormatNtStatus(arm.status);
+
+  auto st = std::make_shared<RawDirPumpState>();
+  st->disk = std::move(*opened_disk.value);
+  st->timeout_ms = timeout_ms;
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st, steps] {
+    PumpRawDirReplies(
+        st, L"\\chain_dir", kChainDirContext,
+        [steps](int step, const EVENT_CONTEXT *ev) {
+          const size_t idx = static_cast<size_t>(step);
+          if (idx >= steps->size()) {
+            return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
+                                 ev->Context, 0u, nullptr, 0u, 0u);
+          }
+          const DirChainStep &tc = (*steps)[idx];
+          const ULONG len = static_cast<ULONG>(tc.payload.size());
+          return BuildDirReply(ev->SerialNumber, tc.reply_status,
+                               tc.reply_context, tc.reply_index,
+                               len > 0 ? tc.payload.data() : nullptr, len, len);
+        });
+  }));
+
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\chain_dir";
+  // Omit FILE_SYNCHRONOUS_IO_NONALERT so pended NT_ERROR completions copy
+  // Irp->IoStatus back to UserIosb (verified against kIosbInfoSentinel).
+  auto h = OpenNtObject(target, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                        FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+
+  std::vector<uint64_t> buf(kChainBufBytes / sizeof(uint64_t), 0u);
+  auto *buf_bytes = reinterpret_cast<uint8_t *>(buf.data());
+  std::vector<ULONG> expected_indices;
+  expected_indices.reserve(steps->size());
+
+  for (const DirChainStep &tc : *steps) {
+    SCOPED_TRACE(tc.name);
+    expected_indices.push_back(tc.expected_observed_index);
+    ASSERT_LE(tc.out_buf_len, kChainBufBytes);
+    ASSERT_LE(tc.payload.size(), tc.out_buf_len);
+    std::memset(buf_bytes, kSentinelByte, kChainBufBytes);
+
+    OverlappedDirQueryOptions opts;
+    opts.info_class = tc.info_class;
+    opts.return_single_entry = FALSE;
+    opts.restart_scan = tc.restart_scan;
+    opts.buffer_fill = kSentinelByte;
+    opts.initial_iosb_info = kIosbInfoSentinel;
+    opts.timeout_ms = timeout_ms;
+    const OverlappedDirQueryResult res = RunOverlappedQueryDirectory(
+        h.value->get(), buf.data(), static_cast<ULONG>(tc.out_buf_len), opts);
+
+    EXPECT_TRUE(res.pended);
+    EXPECT_EQ(res.status, tc.expected_status) << FormatNtStatus(res.status);
+    if (!res.pended) {
+      // Avoid shifting the pump's step index for subsequent cases if a request
+      // was rejected synchronously above dokan3.sys.
+      break;
+    }
+    if (tc.expect_copied) {
+      ASSERT_EQ(res.information, tc.payload.size());
+      EXPECT_EQ(std::memcmp(buf_bytes, tc.payload.data(), tc.payload.size()),
+                0);
+      EXPECT_TRUE(AllBytesEqual(buf_bytes + tc.payload.size(),
+                                tc.out_buf_len - tc.payload.size(), 0u));
+    } else {
+      EXPECT_EQ(res.information, 0u);
+      EXPECT_TRUE(AllBytesEqual(buf_bytes, tc.out_buf_len, kSentinelByte));
+    }
+  }
+
+  h.value->reset();
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+
+  std::vector<ULONG> observed;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    observed = st->observed_file_indices;
+  }
+  EXPECT_EQ(observed, expected_indices);
 
   if (stop_guard.released) {
     slot_guard.Disarm();

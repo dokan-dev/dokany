@@ -832,4 +832,341 @@ TEST(WireValidateTest, PlanCreateEventLayoutMaximumLengthAndOverflow) {
                                         kMaxU32, &layout));
 }
 
+void WriteDirEntryHeader(uint8_t *entry, uint32_t next_entry_offset,
+                         uint32_t name_length_offset,
+                         uint32_t file_name_length) {
+  WriteLeU32(entry, next_entry_offset);
+  WriteLeU32(entry + name_length_offset, file_name_length);
+}
+
+TEST(WireValidateTest, ValidateDirEntryChainRejectsInvalidGeometryAndEmpty) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kNameLenOff = 60u;
+  constexpr uint32_t kNameOff = 94u;
+  std::vector<uint8_t> buf(128u, 0u);
+  WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, 4u);
+
+  // NULL and empty / shorter-than-header buffers fail closed.
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(nullptr, 0u, kNameLenOff,
+                                              kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(nullptr, 128u, kNameLenOff,
+                                              kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(nullptr, 128u, kNameLenOff,
+                                              kNameOff, 8u, true));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 0u, kNameLenOff,
+                                              kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 0u, kNameLenOff,
+                                              kNameOff, 8u, true));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      buf.data(), kNameOff - 1u, kNameLenOff, kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff - 1u,
+                                              kNameLenOff, kNameOff, 8u, true));
+
+  // Zero and non-power-of-two alignments fail closed.
+  for (uint32_t bad_align :
+       {0u, 3u, 5u, 6u, 7u, 12u, 24u, 0x80000001u, kMaxU32}) {
+    SCOPED_TRACE(bad_align);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 128u, kNameLenOff,
+                                                kNameOff, bad_align, false));
+  }
+  for (uint32_t good_align : {1u, 2u, 4u, 8u, 16u, 0x80000000u}) {
+    SCOPED_TRACE(good_align);
+    EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), 128u, kNameLenOff,
+                                               kNameOff, good_align, false));
+  }
+
+  // name_length_offset overlapping NextEntryOffset [0, 4) or extending past
+  // name_offset (including 32-bit wraparound near UINT32_MAX) fails closed.
+  for (uint32_t bad_len_off : {0u, 1u, 2u, 3u, kNameOff - 3u, kNameOff - 1u,
+                               kNameOff, kMaxU32 - 3u, kMaxU32 - 1u, kMaxU32}) {
+    SCOPED_TRACE(bad_len_off);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 128u, bad_len_off,
+                                                kNameOff, 8u, false));
+  }
+  for (uint32_t bad_name_off : {0u, 4u, 7u}) {
+    SCOPED_TRACE(bad_name_off);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 128u, 4u,
+                                                bad_name_off, 4u, false));
+  }
+
+  // Minimum valid geometry: NextEntryOffset [0, 4), FileNameLength [4, 8).
+  // Zero FileNameLength is rejected; header-only 8-byte buffer passes only as a
+  // truncated single entry with non-zero even FileNameLength.
+  WriteDirEntryHeader(buf.data(), 0u, 4u, 0u);
+  EXPECT_FALSE(
+      DokanCoreValidateDirEntryChain(buf.data(), 8u, 4u, 8u, 4u, false));
+  EXPECT_FALSE(
+      DokanCoreValidateDirEntryChain(buf.data(), 8u, 4u, 8u, 4u, true));
+  WriteDirEntryHeader(buf.data(), 0u, 4u, 2u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), 8u, 4u, 8u, 4u, true));
+  EXPECT_TRUE(
+      DokanCoreValidateDirEntryChain(buf.data(), 10u, 4u, 8u, 4u, false));
+  EXPECT_FALSE(
+      DokanCoreValidateDirEntryChain(buf.data(), 9u, 4u, 8u, 4u, false));
+}
+
+TEST(WireValidateTest, ValidateDirEntryChainSingleEntryAndNameLengthBounds) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kNameLenOff = 60u;
+  constexpr uint32_t kNameOff = 94u;
+  std::vector<uint8_t> buf(160u, 0u);
+
+  // Zero-length FileNameLength is rejected (even with spare buffer space or
+  // allow_truncated_single_entry); exact-fit and trailing-slack entries pass.
+  WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, 0u);
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff, kNameLenOff,
+                                              kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 160u, kNameLenOff,
+                                              kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 160u, kNameLenOff,
+                                              kNameOff, 8u, true));
+  WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, 14u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff + 14u,
+                                             kNameLenOff, kNameOff, 8u, false));
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff + 21u,
+                                             kNameLenOff, kNameOff, 8u, false));
+
+  // Oversized FileNameLength (including 1 byte short on odd tail and huge
+  // values) is rejected when allow_truncated_single_entry is false.
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      buf.data(), kNameOff + 13u, kNameLenOff, kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      buf.data(), kNameOff + 12u, kNameLenOff, kNameOff, 8u, false));
+  for (uint32_t too_long : {68u, 65534u, kMaxU32 - 1u}) {
+    SCOPED_TRACE(too_long);
+    WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, too_long);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 160u, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // Odd UTF-16 byte lengths are always rejected.
+  for (uint32_t odd_len : {1u, 3u, 15u, 65535u, kMaxU32}) {
+    SCOPED_TRACE(odd_len);
+    WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, odd_len);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 160u, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // Maximum even 16-bit UNICODE_STRING.Length (65534) passes when it fits;
+  // 65536 fails even when the buffer is large enough to hold it.
+  constexpr uint32_t kNamesLenOff = 8u;
+  constexpr uint32_t kNamesOff = 12u;
+  std::vector<uint8_t> big(kNamesOff + 65536u, 0u);
+  WriteDirEntryHeader(big.data(), 0u, kNamesLenOff, 65534u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(
+      big.data(), kNamesOff + 65534u, kNamesLenOff, kNamesOff, 4u, false));
+  WriteDirEntryHeader(big.data(), 0u, kNamesLenOff, 65536u);
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      big.data(), kNamesOff + 65536u, kNamesLenOff, kNamesOff, 4u, false));
+}
+
+TEST(WireValidateTest, ValidateDirEntryChainMultiEntryAndMalformedOffsets) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  // FILE_BOTH_DIR_INFORMATION geometry: FileNameLength=60, FileName=94,
+  // align=8.
+  constexpr uint32_t kNameLenOff = 60u;
+  constexpr uint32_t kNameOff = 94u;
+  // 3-entry chain: [0, 104) name=10, [104, 216) name=14, [216, 316) name=6.
+  constexpr uint32_t kOff1 = 104u;
+  constexpr uint32_t kOff2 = 112u;
+  constexpr uint32_t kTotal = kOff1 + kOff2 + kNameOff + 6u;
+  std::vector<uint8_t> valid(kTotal, 0u);
+  WriteDirEntryHeader(valid.data(), kOff1, kNameLenOff, 10u);
+  WriteDirEntryHeader(valid.data() + kOff1, kOff2, kNameLenOff, 14u);
+  WriteDirEntryHeader(valid.data() + kOff1 + kOff2, 0u, kNameLenOff, 6u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(valid.data(), kTotal, kNameLenOff,
+                                             kNameOff, 8u, false));
+
+  // Unaligned NextEntryOffset residues 1..7 rejected on entry 0 and entry 1.
+  for (uint32_t rem = 1u; rem <= 7u; ++rem) {
+    SCOPED_TRACE(rem);
+    std::vector<uint8_t> bad = valid;
+    WriteDirEntryHeader(bad.data(), kOff1 + rem, kNameLenOff, 10u);
+    WriteDirEntryHeader(bad.data() + kOff1 + rem, 0u, kNameLenOff, 2u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+
+    bad = valid;
+    bad.resize(kTotal + 8u, 0u);
+    WriteDirEntryHeader(bad.data() + kOff1, kOff2 + rem, kNameLenOff, 14u);
+    WriteDirEntryHeader(bad.data() + kOff1 + kOff2 + rem, 0u, kNameLenOff, 2u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+        bad.data(), kTotal + 8u, kNameLenOff, kNameOff, 8u, false));
+  }
+
+  // NextEntryOffset < name_offset (even if aligned), overlapping
+  // FileNameLength, exact-end (0 remaining), trailing slack < name_offset,
+  // past-end, and 32-bit wraparound back to 0 (loop attempt from entry 1).
+  for (uint32_t small_next : {8u, 64u, 88u}) {
+    SCOPED_TRACE(small_next);
+    std::vector<uint8_t> bad = valid;
+    WriteDirEntryHeader(bad.data(), small_next, kNameLenOff, 2u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // Entry 0 FileNameLength fits in the whole buffer but crosses into entry 1.
+  {
+    std::vector<uint8_t> bad = valid;
+    WriteDirEntryHeader(bad.data(), kOff1, kNameLenOff, 12u);  // 94 + 12 > 104.
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // NextEntryOffset leaves 0 bytes or name_offset - 1 bytes for the next entry,
+  // or points past the end of the buffer.
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      valid.data(), kOff1 + kOff2, kNameLenOff, kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+      valid.data(), kOff1 + kOff2 + kNameOff - 1u, kNameLenOff, kNameOff, 8u,
+      false));
+  for (uint32_t huge_next : {320u, 0xFFFFFFF8u, kMaxU32}) {
+    SCOPED_TRACE(huge_next);
+    std::vector<uint8_t> bad = valid;
+    WriteDirEntryHeader(bad.data(), huge_next, kNameLenOff, 4u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // From entry 1 (pos = 104, 8-byte aligned), wrap_to_zero = 2^32 - 104 is also
+  // 8-byte aligned and would loop back to pos = 0 under unchecked addition.
+  {
+    std::vector<uint8_t> bad = valid;
+    const uint32_t wrap_to_zero = 0u - kOff1;
+    WriteDirEntryHeader(bad.data() + kOff1, wrap_to_zero, kNameLenOff, 4u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // Malformed final entry (zero, odd, or oversized FileNameLength) is caught.
+  {
+    std::vector<uint8_t> bad = valid;
+    WriteDirEntryHeader(bad.data() + kOff1 + kOff2, 0u, kNameLenOff, 0u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+    WriteDirEntryHeader(bad.data() + kOff1 + kOff2, 0u, kNameLenOff, 5u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+    WriteDirEntryHeader(bad.data() + kOff1 + kOff2, 0u, kNameLenOff, 8u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(bad.data(), kTotal, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+
+  // Verify 2-entry chains across all 8 WDK directory info class geometries,
+  // including 4-byte-aligned (non-8-byte-aligned) FILE_NAMES_INFORMATION.
+  struct ClassGeom {
+    uint32_t name_len_off;
+    uint32_t name_off;
+    uint32_t align;
+  };
+  constexpr ClassGeom kClasses[] = {
+      {60u, 64u, 8u},   // FILE_DIRECTORY_INFORMATION
+      {60u, 68u, 8u},   // FILE_FULL_DIR_INFORMATION
+      {60u, 94u, 8u},   // FILE_BOTH_DIR_INFORMATION
+      {8u, 12u, 4u},    // FILE_NAMES_INFORMATION
+      {60u, 104u, 8u},  // FILE_ID_BOTH_DIR_INFORMATION
+      {60u, 80u, 8u},   // FILE_ID_FULL_DIR_INFORMATION
+      {60u, 88u, 8u},   // FILE_ID_EXTD_DIR_INFORMATION
+      {60u, 114u, 8u},  // FILE_ID_EXTD_BOTH_DIR_INFORMATION
+  };
+  for (const ClassGeom &g : kClasses) {
+    SCOPED_TRACE(g.name_off);
+    const uint32_t stride =
+        (g.name_off + 6u + (g.align - 1u)) & ~(g.align - 1u);
+    const uint32_t total = stride + g.name_off + 4u;
+    std::vector<uint8_t> chain(total, 0u);
+    WriteDirEntryHeader(chain.data(), stride, g.name_len_off, 6u);
+    WriteDirEntryHeader(chain.data() + stride, 0u, g.name_len_off, 4u);
+    EXPECT_TRUE(DokanCoreValidateDirEntryChain(
+        chain.data(), total, g.name_len_off, g.name_off, g.align, false));
+  }
+  // FILE_NAMES_INFORMATION stride 20 (4-byte aligned, not 8-byte aligned) is
+  // accepted with align=4 and rejected with align=8; stride 18 fails align=4.
+  {
+    std::vector<uint8_t> names(40u, 0u);
+    WriteDirEntryHeader(names.data(), 20u, 8u, 6u);
+    WriteDirEntryHeader(names.data() + 20u, 0u, 8u, 4u);
+    EXPECT_TRUE(
+        DokanCoreValidateDirEntryChain(names.data(), 36u, 8u, 12u, 4u, false));
+    EXPECT_FALSE(
+        DokanCoreValidateDirEntryChain(names.data(), 36u, 8u, 12u, 8u, false));
+    WriteDirEntryHeader(names.data(), 18u, 8u, 6u);
+    WriteDirEntryHeader(names.data() + 18u, 0u, 8u, 4u);
+    EXPECT_FALSE(
+        DokanCoreValidateDirEntryChain(names.data(), 34u, 8u, 12u, 4u, false));
+    // Aligned NextEntryOffset == name_offset (12) cannot hold a non-empty name
+    // (would alias FileName[0] onto the next entry's NextEntryOffset).
+    WriteDirEntryHeader(names.data(), 12u, 8u, 0u);
+    WriteDirEntryHeader(names.data() + 12u, 0u, 8u, 4u);
+    EXPECT_FALSE(
+        DokanCoreValidateDirEntryChain(names.data(), 28u, 8u, 12u, 4u, false));
+    WriteDirEntryHeader(names.data(), 12u, 8u, 2u);
+    EXPECT_FALSE(
+        DokanCoreValidateDirEntryChain(names.data(), 28u, 8u, 12u, 4u, false));
+  }
+}
+
+TEST(WireValidateTest,
+     ValidateDirEntryChainTruncatedSingleEntryAndMisalignedPointer) {
+  constexpr uint32_t kNameLenOff = 60u;
+  constexpr uint32_t kNameOff = 94u;
+  std::vector<uint8_t> buf(256u, 0u);
+
+  // Truncated single entry (STATUS_BUFFER_OVERFLOW): header-only (0), even (8),
+  // and odd (1, 9, matching NTFS [MS-FSA] 2.1.5.6.3) available name tails pass
+  // when allow_truncated_single_entry is true, and fail when false.
+  WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, 40u);
+  for (uint32_t avail : {0u, 1u, 8u, 9u, 39u}) {
+    SCOPED_TRACE(avail);
+    EXPECT_TRUE(DokanCoreValidateDirEntryChain(
+        buf.data(), kNameOff + avail, kNameLenOff, kNameOff, 8u, true));
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+        buf.data(), kNameOff + avail, kNameLenOff, kNameOff, 8u, false));
+  }
+  // Exact-fit and shorter-than-available single entries also pass.
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff + 40u,
+                                             kNameLenOff, kNameOff, 8u, true));
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff + 48u,
+                                             kNameLenOff, kNameOff, 8u, true));
+
+  // Truncated single entry still enforces non-zero, even FileNameLength <=
+  // 65534.
+  WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, 65534u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), kNameOff + 8u,
+                                             kNameLenOff, kNameOff, 8u, true));
+  for (uint32_t bad_len : {0u, 41u, 65535u, 65536u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+    SCOPED_TRACE(bad_len);
+    WriteDirEntryHeader(buf.data(), 0u, kNameLenOff, bad_len);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(
+        buf.data(), kNameOff + 8u, kNameLenOff, kNameOff, 8u, true));
+  }
+
+  // Multi-entry chains are rejected when allow_truncated_single_entry is true,
+  // even when every entry is otherwise valid and aligned.
+  WriteDirEntryHeader(buf.data(), 104u, kNameLenOff, 8u);
+  WriteDirEntryHeader(buf.data() + 104u, 0u, kNameLenOff, 4u);
+  EXPECT_TRUE(DokanCoreValidateDirEntryChain(buf.data(), 104u + kNameOff + 4u,
+                                             kNameLenOff, kNameOff, 8u, false));
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 104u + kNameOff + 4u,
+                                              kNameLenOff, kNameOff, 8u, true));
+  WriteDirEntryHeader(buf.data() + 104u, 0u, kNameLenOff, 40u);
+  EXPECT_FALSE(DokanCoreValidateDirEntryChain(buf.data(), 104u + kNameOff + 4u,
+                                              kNameLenOff, kNameOff, 8u, true));
+
+  // Misaligned base pointers (1..7 byte shifts) stay UBSan-clean.
+  constexpr uint32_t kChainBytes = 104u + kNameOff + 6u;
+  for (size_t shift = 1u; shift <= 7u; ++shift) {
+    SCOPED_TRACE(shift);
+    std::vector<uint8_t> raw(shift + kChainBytes, 0xCCu);
+    uint8_t *p = raw.data() + shift;
+    WriteDirEntryHeader(p, 104u, kNameLenOff, 10u);
+    WriteDirEntryHeader(p + 104u, 0u, kNameLenOff, 6u);
+    EXPECT_TRUE(DokanCoreValidateDirEntryChain(p, kChainBytes, kNameLenOff,
+                                               kNameOff, 8u, false));
+    WriteDirEntryHeader(p + 104u, 0u, kNameLenOff, 8u);
+    EXPECT_FALSE(DokanCoreValidateDirEntryChain(p, kChainBytes, kNameLenOff,
+                                                kNameOff, 8u, false));
+  }
+}
+
 }  // namespace
