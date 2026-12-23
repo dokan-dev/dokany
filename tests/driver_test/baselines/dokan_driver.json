@@ -125,6 +125,19 @@
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize, causing DokanCommonLockControl to skip oplock breaks for byte-range locks (#1411).",
           "gap": "GAP-11"
         },
+        "RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit": {
+          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated NtSetInformationFile(FileRenameInformation) blocks past the 20 s loop deadline until the 60 s CallbackGate safety timeout releases MoveFile, completing with STATUS_SUCCESS (#1497; see also #1498). Passes on builds 14393, 17763, 20348, and 26300.",
+          "gap": "GAP-02",
+          "os_min_build": 26100,
+          "os_max_build": 26100
+        },
+        "RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity": {
+          "reason": "Build 26100 (Windows Server 2025): canceling NtSetInformationFile(FileRenameInformation) parked in FsRtlCheckOplock via CancelIoEx / CancelSynchronousIo hangs past the 300 s idle timeout and triggers host NMI crash capture (0 contended locks and 0 dokan_driver_test threads in dokan3) (#1496). Passes on builds 14393, 17763, 20348, and 26300.",
+          "gap": "GAP-01",
+          "os_min_build": 26100,
+          "os_max_build": 26100,
+          "skip_crash": true
+        },
         "TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles": {
           "reason": "FSCTL_DISMOUNT_VOLUME is unhandled in DokanVolumeUserFsRequest and does not invalidate open handles with STATUS_VOLUME_DISMOUNTED (#1412).",
           "gap": "GAP-09"
