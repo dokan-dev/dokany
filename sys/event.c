@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/path_rules.h"
 #include "core/wire_validate.h"
 #include "dokan.h"
 #include "network.h"
@@ -2086,9 +2087,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // \\DosDevices\\Global\\Volume{D6CC17C5-1734-4085-BCE7-964F1E9F5DE9}
   // Finds the last '\' and copy into DeviceName.
   // DeviceName is \Volume{D6CC17C5-1734-4085-BCE7-964F1E9F5DE9}
-  deviceNamePos = dcb->SymbolicLinkName->Length / sizeof(WCHAR) - 1;
-  deviceNamePos = DokanSearchWcharinUnicodeStringWithUlong(
-      dcb->SymbolicLinkName, L'\\', deviceNamePos, 0);
+  const size_t symLinkChars = dcb->SymbolicLinkName->Length / sizeof(WCHAR);
+  deviceNamePos = (ULONG)DokanCoreFindLastUtf16Char(
+      (const uint16_t *)dcb->SymbolicLinkName->Buffer,
+      dcb->SymbolicLinkName->Length, (uint16_t)'\\',
+      symLinkChars > 0u ? symLinkChars - 1u : 0u, /*after_match=*/false);
 
   RtlStringCchCopyW(driverInfo->DeviceName,
                     sizeof(driverInfo->DeviceName) / sizeof(WCHAR),

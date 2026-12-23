@@ -626,4 +626,572 @@ TEST(PathRulesTest, IsVolumeRootPathMatchesRootAndIndexAliasesOnly) {
                                          alias.size() * sizeof(uint16_t) - 1u));
 }
 
+TEST(PathRulesTest, FindLastUtf16CharBoundsClampedAndOffsets) {
+  const auto path = ToUtf16(u"\\DosDevices\\Global\\Volume{123}");
+  const size_t path_bytes = path.size() * sizeof(uint16_t);
+
+  // Offset at separator (after_match=false) vs after separator (true).
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\',
+                                       path.size(), false),
+            18u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\',
+                                       path.size(), true),
+            19u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\',
+                                       path.size() - 1u, false),
+            18u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\',
+                                       path.size() - 1u, true),
+            19u);
+
+  // start_char beyond char_count (including byte-length confusion values and
+  // SIZE_MAX) clamps safely to char_count without out-of-bounds reads.
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\',
+                                       path_bytes, false),
+            18u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\', SIZE_MAX,
+                                       true),
+            19u);
+  // Match on the very last character when start_char >= char_count.
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'}',
+                                       path.size(), false),
+            path.size() - 1u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'}',
+                                       path.size(), true),
+            path.size());
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'}',
+                                       path.size() - 1u, false),
+            0u);
+
+  // Trailing slash skipped when start_char == char_count - 1 (notify offset).
+  const auto trailing = ToUtf16(u"\\dir\\");
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(trailing.data(),
+                                       trailing.size() * sizeof(uint16_t),
+                                       u'\\', trailing.size() - 1u, true),
+            1u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(trailing.data(),
+                                       trailing.size() * sizeof(uint16_t),
+                                       u'\\', trailing.size(), true),
+            5u);
+
+  // Match at index 0 distinguishes after_match false (0) vs true (1).
+  const auto root_child = ToUtf16(u"\\a");
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(root_child.data(),
+                                       root_child.size() * sizeof(uint16_t),
+                                       u'\\', 2u, false),
+            0u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(root_child.data(),
+                                       root_child.size() * sizeof(uint16_t),
+                                       u'\\', 2u, true),
+            1u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(root_child.data(),
+                                       root_child.size() * sizeof(uint16_t),
+                                       u'\\', 1u, true),
+            1u);
+
+  // Not found, start_char == 0, empty, NULL, and odd byte lengths return 0.
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'Z',
+                                       path.size(), true),
+            0u);
+  EXPECT_EQ(
+      DokanCoreFindLastUtf16Char(path.data(), path_bytes, u'\\', 0u, true), 0u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), 0u, u'\\', 1u, true), 0u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(nullptr, 0u, u'\\', 1u, true), 0u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(nullptr, 4u, u'\\', 2u, true), 0u);
+  EXPECT_EQ(DokanCoreFindLastUtf16Char(path.data(), path_bytes - 1u, u'\\',
+                                       path.size(), true),
+            0u);
+}
+
+TEST(PathRulesTest, PlanChangePrefixOverflowAndEdgeCases) {
+  auto plan = [](std::u16string_view s, std::u16string_view p, bool req,
+                 std::u16string_view np, size_t *strip, size_t *res) {
+    const auto sv = ToUtf16(s);
+    const auto pv = ToUtf16(p);
+    const auto npv = ToUtf16(np);
+    return DokanCorePlanChangePrefix(
+        sv.empty() ? nullptr : sv.data(), sv.size() * sizeof(uint16_t),
+        pv.empty() ? nullptr : pv.data(), pv.size() * sizeof(uint16_t), req,
+        npv.empty() ? nullptr : npv.data(), npv.size() * sizeof(uint16_t),
+        strip, res);
+  };
+
+  size_t strip = 99u;
+  size_t result = 99u;
+
+  // Standard \DosDevices\ -> \??\ replacement.
+  ASSERT_TRUE(plan(u"\\DosDevices\\C:\\mnt", u"\\DosDevices\\", true, u"\\??\\",
+                   &strip, &result));
+  EXPECT_EQ(strip, 24u);
+  EXPECT_EQ(result, 20u);
+
+  // Prefix absent: fails when require_prefix is true, prepends when false.
+  strip = 77u;
+  result = 77u;
+  EXPECT_FALSE(plan(u"\\Device\\Disk", u"\\DosDevices\\", true, u"\\??\\",
+                    &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 0u);
+
+  ASSERT_TRUE(plan(u"\\Device\\Disk", u"\\DosDevices\\", false, u"\\??\\",
+                   &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 32u);
+
+  // 0-byte result when entire string is stripped and new_prefix is empty.
+  ASSERT_TRUE(
+      plan(u"\\DosDevices\\", u"\\DosDevices\\", true, u"", &strip, &result));
+  EXPECT_EQ(strip, 24u);
+  EXPECT_EQ(result, 0u);
+
+  // Empty prefix with NULL/empty str succeeds; NULL non-empty str fails even
+  // when prefix is empty.
+  ASSERT_TRUE(DokanCorePlanChangePrefix(nullptr, 0u, nullptr, 0u, true, nullptr,
+                                        0u, &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 0u);
+
+  const auto np = ToUtf16(u"\\??\\");
+  ASSERT_TRUE(DokanCorePlanChangePrefix(nullptr, 0u, nullptr, 0u, true,
+                                        np.data(), np.size() * sizeof(uint16_t),
+                                        &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 8u);
+
+  EXPECT_FALSE(DokanCorePlanChangePrefix(nullptr, 2u, nullptr, 0u, false,
+                                         nullptr, 0u, &strip, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, nullptr, 2u, false,
+                                         nullptr, 0u, &strip, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, nullptr, 0u, false,
+                                         nullptr, 2u, &strip, &result));
+
+  // Odd lengths and NULL output pointers fail closed.
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 7u, nullptr, 0u, false,
+                                         nullptr, 0u, &strip, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, np.data(), 3u, false,
+                                         nullptr, 0u, &strip, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, nullptr, 0u, false,
+                                         np.data(), 3u, &strip, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, nullptr, 0u, false,
+                                         nullptr, 0u, nullptr, &result));
+  EXPECT_FALSE(DokanCorePlanChangePrefix(np.data(), 8u, nullptr, 0u, false,
+                                         nullptr, 0u, &strip, nullptr));
+
+  // Exact 65534-byte boundary and USHORT wrap (65536 bytes).
+  std::vector<uint16_t> big_str(32766u, static_cast<uint16_t>(u'a'));
+  const auto two_chars = ToUtf16(u"XY");
+  const auto one_char = ToUtf16(u"Z");
+  // 65532 + 2 = 65534 (exact max).
+  ASSERT_TRUE(DokanCorePlanChangePrefix(
+      big_str.data(), big_str.size() * sizeof(uint16_t), nullptr, 0u, false,
+      one_char.data(), one_char.size() * sizeof(uint16_t), &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 65534u);
+
+  // 65532 + 4 = 65536 (would wrap USHORT to 0): rejected.
+  EXPECT_FALSE(DokanCorePlanChangePrefix(
+      big_str.data(), big_str.size() * sizeof(uint16_t), nullptr, 0u, false,
+      two_chars.data(), two_chars.size() * sizeof(uint16_t), &strip, &result));
+  EXPECT_EQ(strip, 0u);
+  EXPECT_EQ(result, 0u);
+
+  // Stripping prefix brings a 65536-byte input down to 65534 bytes cleanly.
+  std::vector<uint16_t> over_max(32768u, static_cast<uint16_t>(u'a'));
+  over_max[0] = static_cast<uint16_t>(u'X');
+  over_max[1] = static_cast<uint16_t>(u'Y');
+  ASSERT_TRUE(DokanCorePlanChangePrefix(
+      over_max.data(), over_max.size() * sizeof(uint16_t), two_chars.data(),
+      two_chars.size() * sizeof(uint16_t), true, one_char.data(),
+      one_char.size() * sizeof(uint16_t), &strip, &result));
+  EXPECT_EQ(strip, 4u);
+  EXPECT_EQ(result, 65534u);
+}
+
+TEST(PathRulesTest, PlanSimpleRenameFilesDirsStreamsAndBounds) {
+  auto plan = [](std::u16string_view fcb, std::u16string_view leaf,
+                 bool use_alt_stream, bool is_dir, std::u16string *out_dest,
+                 size_t *out_prefix_bytes = nullptr,
+                 size_t *out_leaf_bytes = nullptr) {
+    const auto fv = ToUtf16(fcb);
+    const auto lv = ToUtf16(leaf);
+    size_t prefix_bytes = 99u;
+    size_t trimmed_bytes = 99u;
+    size_t dest_bytes = 99u;
+    const bool ok = DokanCorePlanSimpleRename(
+        fv.empty() ? nullptr : fv.data(), fv.size() * sizeof(uint16_t),
+        lv.empty() ? nullptr : lv.data(), lv.size() * sizeof(uint16_t),
+        use_alt_stream, is_dir, &prefix_bytes, &trimmed_bytes, &dest_bytes);
+    if (ok) {
+      EXPECT_EQ(prefix_bytes % sizeof(uint16_t), 0u);
+      EXPECT_EQ(trimmed_bytes % sizeof(uint16_t), 0u);
+      EXPECT_LE(prefix_bytes, fcb.size() * sizeof(uint16_t));
+      EXPECT_LE(trimmed_bytes, leaf.size() * sizeof(uint16_t));
+      EXPECT_EQ(prefix_bytes + trimmed_bytes, dest_bytes);
+      out_dest->assign(fcb.substr(0u, prefix_bytes / sizeof(uint16_t)));
+      out_dest->append(leaf.substr(0u, trimmed_bytes / sizeof(uint16_t)));
+      if (out_prefix_bytes != nullptr) {
+        *out_prefix_bytes = prefix_bytes;
+      }
+      if (out_leaf_bytes != nullptr) {
+        *out_leaf_bytes = trimmed_bytes;
+      }
+    } else {
+      EXPECT_EQ(prefix_bytes, 0u);
+      EXPECT_EQ(trimmed_bytes, 0u);
+      EXPECT_EQ(dest_bytes, 0u);
+      out_dest->clear();
+    }
+    return ok;
+  };
+
+  std::u16string dest;
+
+  // Same-directory file and directory renames.
+  ASSERT_TRUE(plan(u"\\old.txt", u"new.txt", false, false, &dest));
+  EXPECT_EQ(dest, u"\\new.txt");
+  ASSERT_TRUE(plan(u"\\dir\\old.txt", u"new.txt", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\new.txt");
+  ASSERT_TRUE(plan(u"\\dir\\old.txt", u"...", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\...");
+  ASSERT_TRUE(plan(u"\\dir\\old.txt", u".dotfile", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\.dotfile");
+
+  // Literal '.' and '..' non-stream leaves are rejected, while stream names
+  // ':.' and ':..' remain valid.
+  EXPECT_FALSE(plan(u"\\dir\\old.txt", u".", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\old.txt", u"..", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u".\\", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u"..\\", true, true, &dest));
+  ASSERT_TRUE(plan(u"\\dir\\old.txt", u":.", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\old.txt:.");
+  ASSERT_TRUE(plan(u"\\dir\\old.txt", u":..", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\old.txt:..");
+
+  // Single trailing '\' accepted on directories, rejected on regular files;
+  // consecutive trailing '\\' rejected even on directories.
+  ASSERT_TRUE(plan(u"\\dir\\sub", u"sub2\\", false, true, &dest));
+  EXPECT_EQ(dest, u"\\dir\\sub2");
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u"new.txt\\", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u"sub2\\\\", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u"\\", true, true, &dest));
+
+  // Backslash inside leaf is always rejected.
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u"a\\b", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u"a\\b", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u"\\new", true, true, &dest));
+
+  // Alternate data stream renames: require use_alt_stream, replace from the
+  // first ':' in the final component (including explicit :$DATA aliases and
+  // root-attached streams).
+  ASSERT_TRUE(plan(u"\\dir\\file.txt", u":ads", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\file.txt:ads");
+  ASSERT_TRUE(plan(u"\\dir\\file.txt:old", u":new", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\file.txt:new");
+  ASSERT_TRUE(
+      plan(u"\\dir\\file.txt:old:$DATA", u"::$DATA", true, false, &dest));
+  EXPECT_EQ(dest, u"\\dir\\file.txt::$DATA");
+  ASSERT_TRUE(plan(u"\\:root_old", u":root_new", true, false, &dest));
+  EXPECT_EQ(dest, u"\\:root_new");
+  ASSERT_TRUE(plan(u"\\dir\\sub", u":dir_ads", true, true, &dest));
+  EXPECT_EQ(dest, u"\\dir\\sub:dir_ads");
+
+  // ':' rejected when !use_alt_stream, or inside a non-stream leaf, or bare
+  // ':' / ':\' / ':ads\'.
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u":ads", false, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u"other:ads", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u"other:ads", false, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u":", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u":", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\file.txt", u":\\", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u":\\", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\sub", u":ads\\", true, true, &dest));
+
+  // Volume root (including NTFS root index-stream aliases) and
+  // non-rooted/malformed FCB names are rejected.
+  EXPECT_FALSE(plan(u"\\", u"foo", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\", u":ads", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\::$INDEX_ALLOCATION", u"foo", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\::$index_allocation", u":ads", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\:$I30:$INDEX_ALLOCATION", u"foo", true, true, &dest));
+  EXPECT_FALSE(plan(u"\\:$i30:$Index_Allocation", u":ads", true, true, &dest));
+  EXPECT_FALSE(plan(u"relative", u"new", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\a\\\\b", u"new", true, false, &dest));
+  EXPECT_FALSE(plan(u"\\dir\\", u":ads", true, true, &dest));
+
+  // Embedded NUL in leaf or FCB, odd lengths, empty, and NULL pointers fail.
+  auto nul_leaf = ToUtf16(u"ab");
+  nul_leaf[1] = 0u;
+  const auto fcb_ok = ToUtf16(u"\\a");
+  size_t pb = 1u;
+  size_t lb = 1u;
+  size_t db = 1u;
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, nul_leaf.data(), 4u,
+                                         true, false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 3u, fcb_ok.data() + 1,
+                                         2u, true, false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
+                                         1u, true, false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, nullptr, 0u, true,
+                                         false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
+                                         2u, true, false, nullptr, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
+                                         2u, true, false, &pb, nullptr, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
+                                         2u, true, false, &pb, &lb, nullptr));
+
+  // Exact 65534-byte boundary: prefix 32768 bytes ("\aaa...\") + leaf 32766
+  // bytes = 65534 bytes succeeds; + 2 bytes (65536) fails.
+  std::vector<uint16_t> long_fcb(16385u, static_cast<uint16_t>(u'a'));
+  long_fcb[0] = static_cast<uint16_t>(u'\\');
+  long_fcb[16383u] = static_cast<uint16_t>(u'\\');  // prefix = 16384 chars
+  std::vector<uint16_t> max_leaf(16383u, static_cast<uint16_t>(u'b'));
+  ASSERT_TRUE(DokanCorePlanSimpleRename(
+      long_fcb.data(), long_fcb.size() * sizeof(uint16_t), max_leaf.data(),
+      max_leaf.size() * sizeof(uint16_t), true, false, &pb, &lb, &db));
+  EXPECT_EQ(pb, 32768u);
+  EXPECT_EQ(lb, 32766u);
+  EXPECT_EQ(db, 65534u);
+
+  max_leaf.push_back(static_cast<uint16_t>(u'b'));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(
+      long_fcb.data(), long_fcb.size() * sizeof(uint16_t), max_leaf.data(),
+      max_leaf.size() * sizeof(uint16_t), true, false, &pb, &lb, &db));
+  EXPECT_EQ(pb, 0u);
+  EXPECT_EQ(lb, 0u);
+  EXPECT_EQ(db, 0u);
+}
+
+TEST(PathRulesTest, PlanTargetRenameComposesParentAndLeafSafely) {
+  auto plan = [](std::u16string_view parent, std::u16string_view target,
+                 std::u16string *out_dest, size_t *out_leaf_off = nullptr,
+                 size_t *out_leaf_bytes = nullptr,
+                 bool *out_insert_sep = nullptr) {
+    const auto pv = ToUtf16(parent);
+    const auto tv = ToUtf16(target);
+    size_t leaf_off = 99u;
+    size_t leaf_bytes = 99u;
+    bool insert_sep = true;
+    size_t dest_bytes = 99u;
+    const bool ok = DokanCorePlanTargetRename(
+        pv.empty() ? nullptr : pv.data(), pv.size() * sizeof(uint16_t),
+        tv.empty() ? nullptr : tv.data(), tv.size() * sizeof(uint16_t),
+        &leaf_off, &leaf_bytes, &insert_sep, &dest_bytes);
+    if (ok) {
+      EXPECT_EQ(leaf_off % sizeof(uint16_t), 0u);
+      EXPECT_EQ(leaf_bytes % sizeof(uint16_t), 0u);
+      EXPECT_LE(leaf_off, target.size() * sizeof(uint16_t));
+      EXPECT_LE(leaf_bytes, target.size() * sizeof(uint16_t) - leaf_off);
+      out_dest->assign(parent);
+      if (insert_sep) {
+        out_dest->push_back(u'\\');
+      }
+      out_dest->append(target.substr(leaf_off / sizeof(uint16_t),
+                                     leaf_bytes / sizeof(uint16_t)));
+      EXPECT_EQ(out_dest->size() * sizeof(uint16_t), dest_bytes);
+      if (out_leaf_off != nullptr) {
+        *out_leaf_off = leaf_off;
+      }
+      if (out_leaf_bytes != nullptr) {
+        *out_leaf_bytes = leaf_bytes;
+      }
+      if (out_insert_sep != nullptr) {
+        *out_insert_sep = insert_sep;
+      }
+    } else {
+      EXPECT_EQ(leaf_off, 0u);
+      EXPECT_EQ(leaf_bytes, 0u);
+      EXPECT_FALSE(insert_sep);
+      EXPECT_EQ(dest_bytes, 0u);
+      out_dest->clear();
+    }
+    return ok;
+  };
+
+  std::u16string dest;
+  size_t leaf_off = 0u;
+  size_t leaf_bytes = 0u;
+  bool insert_sep = false;
+
+  // Root parent '\' with direct child and UNC-prefixed target path.
+  ASSERT_TRUE(
+      plan(u"\\", u"\\dst.txt", &dest, &leaf_off, &leaf_bytes, &insert_sep));
+  EXPECT_EQ(dest, u"\\dst.txt");
+  EXPECT_EQ(leaf_off, 2u);
+  EXPECT_EQ(leaf_bytes, 14u);
+  EXPECT_FALSE(insert_sep);
+
+  ASSERT_TRUE(plan(u"\\", u"\\myfs\\dokan\\dst.txt", &dest, &leaf_off,
+                   &leaf_bytes, &insert_sep));
+  EXPECT_EQ(dest, u"\\dst.txt");
+  EXPECT_EQ(leaf_off, 24u);
+  EXPECT_EQ(leaf_bytes, 14u);
+  EXPECT_FALSE(insert_sep);
+
+  // Nested parent '\a\b' with qualified, UNC-prefixed, and relative targets.
+  ASSERT_TRUE(plan(u"\\a\\b", u"\\a\\b\\dst.txt", &dest, &leaf_off, &leaf_bytes,
+                   &insert_sep));
+  EXPECT_EQ(dest, u"\\a\\b\\dst.txt");
+  EXPECT_TRUE(insert_sep);
+
+  ASSERT_TRUE(plan(u"\\a\\b", u"\\server\\share\\a\\b\\dst.txt", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\dst.txt");
+
+  ASSERT_TRUE(
+      plan(u"\\a\\b", u"dst.txt", &dest, &leaf_off, &leaf_bytes, &insert_sep));
+  EXPECT_EQ(dest, u"\\a\\b\\dst.txt");
+  EXPECT_EQ(leaf_off, 0u);
+  EXPECT_EQ(leaf_bytes, 14u);
+  EXPECT_TRUE(insert_sep);
+
+  ASSERT_TRUE(plan(u"\\a\\b", u"sub\\dst.txt", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\dst.txt");
+  ASSERT_TRUE(plan(u"\\a\\b", u"\\a\\b\\...", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\...");
+  ASSERT_TRUE(plan(u"\\a\\b", u".dotfile", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\.dotfile");
+
+  // Single trailing '\' is stripped unconditionally on qualified and
+  // RootDirectory-relative targets (matching NTFS).
+  ASSERT_TRUE(plan(u"\\a\\b", u"\\server\\share\\a\\b\\sub\\", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\sub");
+  ASSERT_TRUE(plan(u"\\a\\b", u"sub\\", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\sub");
+  ASSERT_TRUE(plan(u"\\a\\b", u"\\a\\b\\file.txt\\", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\file.txt");
+  ASSERT_TRUE(plan(u"\\a\\b", u"file.txt\\", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\file.txt");
+
+  // Empty final component, literal '.' / '..', double '\\', ':' in leaf, and
+  // non-rooted parent fail.
+  EXPECT_FALSE(plan(u"\\", u"\\", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\a\\b\\.", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\a\\b\\..", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u".\\", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"..\\", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\a\\b\\sub\\\\", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\a\\\\b\\dst", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\\\server\\share\\dst", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"\\a\\b\\file:dst", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u"file:dst", &dest));
+  EXPECT_FALSE(plan(u"\\a\\b", u":dst", &dest));
+  EXPECT_FALSE(plan(u"a\\b", u"dst", &dest));
+
+  // Embedded NUL, odd lengths, NULL output pointers, and > 65534-byte compose
+  // fail closed.
+  auto nul_target = ToUtf16(u"\\a\\bc");
+  nul_target[3] = 0u;
+  const auto p = ToUtf16(u"\\a");
+  const auto t = ToUtf16(u"\\a\\b");
+  size_t lo = 1u;
+  size_t lb = 1u;
+  bool ins = true;
+  size_t db = 1u;
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, nul_target.data(), 10u,
+                                         &lo, &lb, &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 3u, t.data(), 8u, &lo, &lb,
+                                         &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, t.data(), 7u, &lo, &lb,
+                                         &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, t.data(), 8u, nullptr,
+                                         &lb, &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, t.data(), 8u, &lo,
+                                         nullptr, &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, t.data(), 8u, &lo, &lb,
+                                         nullptr, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, t.data(), 8u, &lo, &lb,
+                                         &ins, nullptr));
+
+  // Exact 65534-byte boundary: parent 32768 bytes + sep 2 + leaf 32764 = 65534.
+  std::vector<uint16_t> big_parent(16384u, static_cast<uint16_t>(u'a'));
+  big_parent[0] = static_cast<uint16_t>(u'\\');
+  std::vector<uint16_t> big_leaf(16382u, static_cast<uint16_t>(u'b'));
+  ASSERT_TRUE(DokanCorePlanTargetRename(
+      big_parent.data(), big_parent.size() * sizeof(uint16_t), big_leaf.data(),
+      big_leaf.size() * sizeof(uint16_t), &lo, &lb, &ins, &db));
+  EXPECT_EQ(lo, 0u);
+  EXPECT_EQ(lb, 32764u);
+  EXPECT_TRUE(ins);
+  EXPECT_EQ(db, 65534u);
+
+  big_leaf.push_back(static_cast<uint16_t>(u'b'));
+  EXPECT_FALSE(DokanCorePlanTargetRename(
+      big_parent.data(), big_parent.size() * sizeof(uint16_t), big_leaf.data(),
+      big_leaf.size() * sizeof(uint16_t), &lo, &lb, &ins, &db));
+  EXPECT_EQ(lo, 0u);
+  EXPECT_EQ(lb, 0u);
+  EXPECT_FALSE(ins);
+  EXPECT_EQ(db, 0u);
+}
+
+TEST(PathRulesTest, CalcRenameEventLengthAlignmentOverflowAndMaxFrame) {
+  constexpr uint32_t kEventBase = 176u;
+  constexpr uint32_t kRenameHeader = 8u;
+  constexpr uint32_t kMaxFrame = 32768u;  // EVENT_CONTEXT_MAX_SIZE
+
+  uint32_t len = 99u;
+
+  // Basic alignment: 176 + 8 + 10 + 2 = 196 -> aligned to 200.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 10u,
+                                             kMaxFrame, &len));
+  EXPECT_EQ(len, 200u);
+
+  // Already 8-byte aligned: 176 + 8 + 6 + 2 = 192 -> stays 192.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 6u,
+                                             kMaxFrame, &len));
+  EXPECT_EQ(len, 192u);
+
+  // Exact EVENT_CONTEXT_MAX_SIZE boundary:
+  // 176 + 8 + 32582 + 2 = 32768 (aligned = 32768) passes;
+  // 176 + 8 + 32584 + 2 = 32770 (aligned = 32776 > 32768) fails.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32582u,
+                                             kMaxFrame, &len));
+  EXPECT_EQ(len, kMaxFrame);
+
+  // Rounding up to exact boundary: 176 + 8 + 32576 + 2 = 32762 -> 32768.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32576u,
+                                             kMaxFrame, &len));
+  EXPECT_EQ(len, kMaxFrame);
+
+  len = 77u;
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32584u,
+                                              kMaxFrame, &len));
+  EXPECT_EQ(len, 0u);
+
+  // Unaligned max_frame_size rejects frames whose 8-byte rounding exceeds max.
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 10u,
+                                              198u, &len));
+  EXPECT_EQ(len, 0u);
+
+  // Zero/odd/NULL arguments fail closed.
+  EXPECT_FALSE(
+      DokanCoreCalcRenameEventLength(0u, kRenameHeader, 10u, kMaxFrame, &len));
+  EXPECT_FALSE(
+      DokanCoreCalcRenameEventLength(kEventBase, 0u, 10u, kMaxFrame, &len));
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 0u,
+                                              kMaxFrame, &len));
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 9u,
+                                              kMaxFrame, &len));
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 10u,
+                                              kMaxFrame, nullptr));
+
+  // UINT32_MAX overflow at every addition and alignment step fails closed.
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(
+      kEventBase, kRenameHeader, UINT32_MAX - 1u, UINT32_MAX, &len));
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, UINT32_MAX - 4u, 6u,
+                                              UINT32_MAX, &len));
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(UINT32_MAX - 10u, kRenameHeader,
+                                              4u, UINT32_MAX, &len));
+  // Raw sum = UINT32_MAX - 5u (0xFFFFFFFA), overflows on +7 alignment.
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(
+      kEventBase, kRenameHeader,
+      UINT32_MAX - 5u - kEventBase - kRenameHeader - 2u, UINT32_MAX, &len));
+  // Largest 8-byte aligned value fits when max_frame_size == UINT32_MAX.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(
+      kEventBase, kRenameHeader, 0xFFFFFFF8u - kEventBase - kRenameHeader - 2u,
+      UINT32_MAX, &len));
+  EXPECT_EQ(len, 0xFFFFFFF8u);
+}
+
 }  // namespace

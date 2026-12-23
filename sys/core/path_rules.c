@@ -440,3 +440,296 @@ bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes) {
          EqualsAsciiCaseInsensitive(path + 1u, chars - 1u, kI30Index,
                                     sizeof(kI30Index) - 1u);
 }
+
+static bool HasEmbeddedNul(const uint16_t *str, size_t chars) {
+  for (size_t i = 0u; i < chars; ++i) {
+    if (str[i] == 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool HasUtf16CharInRange(const uint16_t *str, size_t start, size_t end,
+                                uint16_t target) {
+  for (size_t i = start; i < end; ++i) {
+    if (str[i] == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static size_t FindFirstUtf16CharInRange(const uint16_t *str, size_t start,
+                                        size_t end, uint16_t target) {
+  for (size_t i = start; i < end; ++i) {
+    if (str[i] == target) {
+      return i;
+    }
+  }
+  return end;
+}
+
+static bool IsDotOrDotDot(const uint16_t *units, size_t chars) {
+  return (chars == 1u && units[0] == (uint16_t)'.') ||
+         (chars == 2u && units[0] == (uint16_t)'.' &&
+          units[1] == (uint16_t)'.');
+}
+
+size_t DokanCoreFindLastUtf16Char(const uint16_t *str, size_t str_bytes,
+                                  uint16_t target, size_t start_char,
+                                  bool after_match) {
+  if (str == NULL || (str_bytes % sizeof(uint16_t)) != 0u) {
+    return 0u;
+  }
+  const size_t char_count = str_bytes / sizeof(uint16_t);
+  size_t pos = (start_char > char_count) ? char_count : start_char;
+  while (pos > 0u) {
+    --pos;
+    if (str[pos] == target) {
+      return after_match ? (pos + 1u) : pos;
+    }
+  }
+  return 0u;
+}
+
+bool DokanCorePlanChangePrefix(const uint16_t *str, size_t str_bytes,
+                               const uint16_t *prefix, size_t prefix_bytes,
+                               bool require_prefix, const uint16_t *new_prefix,
+                               size_t new_prefix_bytes, size_t *out_strip_bytes,
+                               size_t *out_result_bytes) {
+  if (out_strip_bytes != NULL) {
+    *out_strip_bytes = 0u;
+  }
+  if (out_result_bytes != NULL) {
+    *out_result_bytes = 0u;
+  }
+  if (out_strip_bytes == NULL || out_result_bytes == NULL) {
+    return false;
+  }
+  if ((str_bytes % sizeof(uint16_t)) != 0u ||
+      (prefix_bytes % sizeof(uint16_t)) != 0u ||
+      (new_prefix_bytes % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+  if ((str_bytes > 0u && str == NULL) ||
+      (prefix_bytes > 0u && prefix == NULL) ||
+      (new_prefix_bytes > 0u && new_prefix == NULL)) {
+    return false;
+  }
+
+  const bool has_prefix =
+      DokanCoreStartsWithUtf16(str, str_bytes, prefix, prefix_bytes);
+  if (!has_prefix && require_prefix) {
+    return false;
+  }
+
+  const size_t strip_bytes = has_prefix ? prefix_bytes : 0u;
+  const size_t tail_bytes = str_bytes - strip_bytes;
+  if (new_prefix_bytes > kMaxUtf16PathBytes ||
+      tail_bytes > kMaxUtf16PathBytes - new_prefix_bytes) {
+    return false;
+  }
+
+  *out_strip_bytes = strip_bytes;
+  *out_result_bytes = new_prefix_bytes + tail_bytes;
+  return true;
+}
+
+static bool ValidateSimpleRenameLeaf(const uint16_t *new_leaf,
+                                     size_t leaf_chars, bool use_alt_stream,
+                                     bool is_directory, bool *out_is_stream,
+                                     size_t *out_trimmed_chars) {
+  if (HasEmbeddedNul(new_leaf, leaf_chars)) {
+    return false;
+  }
+  const bool is_stream = (new_leaf[0] == (uint16_t)':');
+  if (is_stream && !use_alt_stream) {
+    return false;
+  }
+
+  size_t trimmed_chars = leaf_chars;
+  if (new_leaf[trimmed_chars - 1u] == (uint16_t)'\\') {
+    if (!is_directory || is_stream) {
+      return false;
+    }
+    --trimmed_chars;
+  }
+  if (trimmed_chars == 0u || (is_stream && trimmed_chars == 1u)) {
+    return false;
+  }
+  if (HasUtf16CharInRange(new_leaf, 0u, trimmed_chars, (uint16_t)'\\')) {
+    return false;
+  }
+  if (!is_stream &&
+      (HasUtf16CharInRange(new_leaf, 0u, trimmed_chars, (uint16_t)':') ||
+       IsDotOrDotDot(new_leaf, trimmed_chars))) {
+    return false;
+  }
+
+  *out_is_stream = is_stream;
+  *out_trimmed_chars = trimmed_chars;
+  return true;
+}
+
+bool DokanCorePlanSimpleRename(const uint16_t *fcb_name, size_t fcb_bytes,
+                               const uint16_t *new_leaf, size_t new_leaf_bytes,
+                               bool use_alt_stream, bool is_directory,
+                               size_t *out_fcb_prefix_bytes,
+                               size_t *out_trimmed_leaf_bytes,
+                               size_t *out_dest_bytes) {
+  if (out_fcb_prefix_bytes != NULL) {
+    *out_fcb_prefix_bytes = 0u;
+  }
+  if (out_trimmed_leaf_bytes != NULL) {
+    *out_trimmed_leaf_bytes = 0u;
+  }
+  if (out_dest_bytes != NULL) {
+    *out_dest_bytes = 0u;
+  }
+  if (out_fcb_prefix_bytes == NULL || out_trimmed_leaf_bytes == NULL ||
+      out_dest_bytes == NULL) {
+    return false;
+  }
+  if (!DokanCoreValidateCreatePath(fcb_name, fcb_bytes) ||
+      fcb_name[0] != (uint16_t)'\\' ||
+      DokanCoreIsVolumeRootPath(fcb_name, fcb_bytes) || new_leaf == NULL ||
+      new_leaf_bytes == 0u || (new_leaf_bytes % sizeof(uint16_t)) != 0u ||
+      new_leaf_bytes > kMaxUtf16PathBytes) {
+    return false;
+  }
+
+  bool is_stream = false;
+  size_t trimmed_leaf_chars = 0u;
+  if (!ValidateSimpleRenameLeaf(new_leaf, new_leaf_bytes / sizeof(uint16_t),
+                                use_alt_stream, is_directory, &is_stream,
+                                &trimmed_leaf_chars)) {
+    return false;
+  }
+
+  const size_t fcb_chars = fcb_bytes / sizeof(uint16_t);
+  const size_t last_slash_after = DokanCoreFindLastUtf16Char(
+      fcb_name, fcb_bytes, (uint16_t)'\\', fcb_chars - 1u, true);
+  if (last_slash_after == 0u) {
+    return false;
+  }
+
+  size_t prefix_chars = last_slash_after;
+  if (is_stream) {
+    if (fcb_name[fcb_chars - 1u] == (uint16_t)'\\') {
+      return false;
+    }
+    prefix_chars = FindFirstUtf16CharInRange(fcb_name, last_slash_after,
+                                             fcb_chars, (uint16_t)':');
+  }
+
+  const size_t prefix_bytes = prefix_chars * sizeof(uint16_t);
+  const size_t trimmed_leaf_bytes = trimmed_leaf_chars * sizeof(uint16_t);
+  if (trimmed_leaf_bytes > kMaxUtf16PathBytes - prefix_bytes) {
+    return false;
+  }
+
+  *out_fcb_prefix_bytes = prefix_bytes;
+  *out_trimmed_leaf_bytes = trimmed_leaf_bytes;
+  *out_dest_bytes = prefix_bytes + trimmed_leaf_bytes;
+  return true;
+}
+
+bool DokanCorePlanTargetRename(const uint16_t *parent_dir, size_t parent_bytes,
+                               const uint16_t *target_file_name,
+                               size_t target_bytes,
+                               size_t *out_leaf_offset_bytes,
+                               size_t *out_leaf_bytes, bool *out_insert_sep,
+                               size_t *out_dest_bytes) {
+  if (out_leaf_offset_bytes != NULL) {
+    *out_leaf_offset_bytes = 0u;
+  }
+  if (out_leaf_bytes != NULL) {
+    *out_leaf_bytes = 0u;
+  }
+  if (out_insert_sep != NULL) {
+    *out_insert_sep = false;
+  }
+  if (out_dest_bytes != NULL) {
+    *out_dest_bytes = 0u;
+  }
+  if (out_leaf_offset_bytes == NULL || out_leaf_bytes == NULL ||
+      out_insert_sep == NULL || out_dest_bytes == NULL) {
+    return false;
+  }
+  if (!DokanCoreValidateCreatePath(parent_dir, parent_bytes) ||
+      parent_dir[0] != (uint16_t)'\\' ||
+      !DokanCoreValidateCreatePath(target_file_name, target_bytes)) {
+    return false;
+  }
+
+  size_t effective_chars = target_bytes / sizeof(uint16_t);
+  if (target_file_name[effective_chars - 1u] == (uint16_t)'\\') {
+    --effective_chars;
+  }
+  if (effective_chars == 0u) {
+    return false;
+  }
+
+  const size_t leaf_start_chars = DokanCoreFindLastUtf16Char(
+      target_file_name, effective_chars * sizeof(uint16_t), (uint16_t)'\\',
+      effective_chars, true);
+  const size_t leaf_chars = effective_chars - leaf_start_chars;
+  if (leaf_chars == 0u ||
+      IsDotOrDotDot(target_file_name + leaf_start_chars, leaf_chars) ||
+      HasUtf16CharInRange(target_file_name, leaf_start_chars, effective_chars,
+                          (uint16_t)':')) {
+    return false;
+  }
+
+  const size_t leaf_bytes = leaf_chars * sizeof(uint16_t);
+  bool insert_sep = false;
+  size_t dest_bytes = 0u;
+  if (!DokanCorePlanRelativeName(parent_dir, parent_bytes,
+                                 target_file_name + leaf_start_chars,
+                                 leaf_bytes, &insert_sep, &dest_bytes)) {
+    return false;
+  }
+
+  *out_leaf_offset_bytes = leaf_start_chars * sizeof(uint16_t);
+  *out_leaf_bytes = leaf_bytes;
+  *out_insert_sep = insert_sep;
+  *out_dest_bytes = dest_bytes;
+  return true;
+}
+
+bool DokanCoreCalcRenameEventLength(uint32_t event_base_size,
+                                    uint32_t rename_header_size,
+                                    uint32_t dest_name_bytes,
+                                    uint32_t max_frame_size,
+                                    uint32_t *out_event_length) {
+  if (out_event_length != NULL) {
+    *out_event_length = 0u;
+  }
+  if (out_event_length == NULL || event_base_size == 0u ||
+      rename_header_size == 0u || dest_name_bytes == 0u ||
+      (dest_name_bytes & 1u) != 0u) {
+    return false;
+  }
+  if (dest_name_bytes > UINT32_MAX - (uint32_t)sizeof(uint16_t)) {
+    return false;
+  }
+  const uint32_t name_with_nul = dest_name_bytes + (uint32_t)sizeof(uint16_t);
+  if (rename_header_size > UINT32_MAX - name_with_nul) {
+    return false;
+  }
+  const uint32_t payload_bytes = rename_header_size + name_with_nul;
+  if (event_base_size > UINT32_MAX - payload_bytes) {
+    return false;
+  }
+  const uint32_t raw_length = event_base_size + payload_bytes;
+  if (raw_length > UINT32_MAX - 7u) {
+    return false;
+  }
+  const uint32_t aligned_length = (raw_length + 7u) & ~7u;
+  if (aligned_length > max_frame_size) {
+    return false;
+  }
+  *out_event_length = aligned_length;
+  return true;
+}

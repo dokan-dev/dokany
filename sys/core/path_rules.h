@@ -136,6 +136,82 @@ bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
 // or `\:ads:$DATA`) return false.
 bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes);
 
+// Scans backwards through `str` (`str_bytes` UTF-16 bytes) starting before
+// `min(start_char, str_bytes / 2)` for the last occurrence of `target`.
+// Returns the matching 0-based code-unit index when `after_match` is false,
+// `index + 1` when `after_match` is true, or 0 if `str` is NULL, `str_bytes`
+// is odd or 0, `start_char` is 0, or `target` is not found.
+size_t DokanCoreFindLastUtf16Char(const uint16_t *str, size_t str_bytes,
+                                  uint16_t target, size_t start_char,
+                                  bool after_match);
+
+// Plans a counted UTF-16 prefix replacement `new_prefix + (str without prefix)`
+// with 32/64-bit overflow checking:
+// - Rejects NULL outputs, odd byte lengths, NULL non-empty inputs, missing
+//   prefix when `require_prefix` is true, and outputs exceeding 65534 bytes.
+// - Writes the byte count stripped from `str` to `*out_strip_bytes` and the
+//   resulting byte length to `*out_result_bytes`.
+// Zeroes non-NULL outputs on failure.
+bool DokanCorePlanChangePrefix(const uint16_t *str, size_t str_bytes,
+                               const uint16_t *prefix, size_t prefix_bytes,
+                               bool require_prefix, const uint16_t *new_prefix,
+                               size_t new_prefix_bytes, size_t *out_strip_bytes,
+                               size_t *out_result_bytes);
+
+// Plans a simple same-directory or `:stream` rename from rooted `fcb_name`
+// (`fcb_bytes` bytes) to `new_leaf` (`new_leaf_bytes` bytes):
+// - Rejects NULL outputs/inputs, empty or odd lengths, inputs > 65534 bytes,
+//   non-rooted `fcb_name`, volume-root `fcb_name` (per
+//   `DokanCoreIsVolumeRootPath`, while preserving root-attached named streams
+//   such as `\:ads`), embedded NULs, and `\\` in `fcb_name`.
+// - For `:stream` leaves (`new_leaf[0] == ':'`), requires `use_alt_stream`,
+//   rejects `fcb_name` ending in `\`, rejects bare `:` and any `\` (including
+//   trailing `\`), and keeps the base file span of `fcb_name` before any
+//   existing `:` in the final component.
+// - For non-stream leaves, rejects `:` anywhere, strips at most one trailing
+//   `\` when `is_directory` is true (rejecting trailing `\` on regular files),
+//   and rejects empty results, literal `.` / `..`, or any remaining `\`.
+//   Callers must reject renaming a named-stream source FCB to a non-stream leaf
+//   beforehand if a distinct status (`STATUS_INVALID_PARAMETER`) is required.
+// - Rejects composed destinations exceeding 65534 bytes.
+// Zeroes non-NULL outputs on failure.
+bool DokanCorePlanSimpleRename(const uint16_t *fcb_name, size_t fcb_bytes,
+                               const uint16_t *new_leaf, size_t new_leaf_bytes,
+                               bool use_alt_stream, bool is_directory,
+                               size_t *out_fcb_prefix_bytes,
+                               size_t *out_trimmed_leaf_bytes,
+                               size_t *out_dest_bytes);
+
+// Plans a qualified or `RootDirectory`-relative rename destination by
+// extracting the final component from `target_file_name` (`target_bytes` bytes)
+// and composing it under rooted `parent_dir` (`parent_bytes` bytes) via
+// `DokanCorePlanRelativeName`:
+// - Rejects NULL outputs/inputs, empty/odd/overlong inputs, non-rooted
+//   `parent_dir`, embedded NULs, and consecutive `\\` separators.
+// - Strips at most one trailing `\` unconditionally (matching NTFS qualified
+//   and `RootDirectory`-relative rename semantics; consecutive `\\` and bare
+//   `\` fail).
+// - Rejects empty final components, literal `.` / `..`, and any `:` in the
+//   extracted leaf.
+// Zeroes non-NULL outputs on failure.
+bool DokanCorePlanTargetRename(const uint16_t *parent_dir, size_t parent_bytes,
+                               const uint16_t *target_file_name,
+                               size_t target_bytes,
+                               size_t *out_leaf_offset_bytes,
+                               size_t *out_leaf_bytes, bool *out_insert_sep,
+                               size_t *out_dest_bytes);
+
+// Calculates the 8-byte-aligned EVENT_CONTEXT byte length for a rename event:
+// `align8(event_base_size + rename_header_size + dest_name_bytes + 2)` checked
+// against `uint32_t` overflow and `max_frame_size`. Rejects NULL output, zero
+// sizes, odd `dest_name_bytes`, overflow, or aligned lengths >
+// `max_frame_size`. Zeroes `*out_event_length` on failure when non-NULL.
+bool DokanCoreCalcRenameEventLength(uint32_t event_base_size,
+                                    uint32_t rename_header_size,
+                                    uint32_t dest_name_bytes,
+                                    uint32_t max_frame_size,
+                                    uint32_t *out_event_length);
+
 #ifdef __cplusplus
 }
 #endif

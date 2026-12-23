@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/path_rules.h"
 #include "dokan.h"
 #include "util/str.h"
 
@@ -728,11 +729,13 @@ NTSTATUS DokanNotifyReportChangeForVcb(__in PREQUEST_CONTEXT RequestContext,
                              FILE_NOTIFY_CHANGE_STREAM_WRITE));
   }
 
-  nameOffset = (USHORT)(FileName->Length / sizeof(WCHAR) - 1);
+  const size_t fileNameChars = FileName->Length / sizeof(WCHAR);
 
-  // search the last "\" and then calculate the Offset in bytes
-  nameOffset = (USHORT)(DokanSearchWcharinUnicodeStringWithUlong(
-      FileName, L'\\', (ULONG)nameOffset, 1));
+  // Search the last "\" before the final code unit and calculate the byte
+  // offset of the leaf component.
+  nameOffset = (USHORT)DokanCoreFindLastUtf16Char(
+      (const uint16_t *)FileName->Buffer, FileName->Length, (uint16_t)'\\',
+      fileNameChars - 1u, /*after_match=*/true);
   nameOffset *= sizeof(WCHAR);  // Offset is in bytes
 
   __try {
