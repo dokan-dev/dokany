@@ -731,12 +731,16 @@ std::wstring GetHostTempDirectory() {
   }
 }
 
-// Verifies DokanDispatchSetInformation never calls ObReferenceObjectByHandle on
-// FILE_RENAME_INFORMATION.RootDirectory: (1) a plain NTFS directory handle as
-// RootDirectory fails cleanly with STATUS_NOT_SAME_DEVICE, and (2) an NTFS
-// directory handle containing an NTFS junction reparsing onto the Dokan mount
-// succeeds by resolving targetFileObject's Dokan parent FCB without touching
-// the NTFS RootDirectory handle's FsContext2.
+// Verifies cross-filesystem FILE_RENAME_INFORMATION.RootDirectory handling:
+// (1) as an I/O-manager precondition, a plain NTFS directory handle as
+// RootDirectory fails with STATUS_NOT_SAME_DEVICE (rejected by the I/O manager
+// before IRP_MJ_SET_INFORMATION reaches DokanDispatchSetInformation; the
+// driver's own DokanIsTargetFileObjectOnVolume check is defense-in-depth for
+// kernel-built IRPs), and (2) an NTFS directory handle containing an NTFS
+// junction reparsing onto the Dokan mount reaches DokanDispatchSetInformation
+// with a foreign RootDirectory handle and succeeds by resolving
+// targetFileObject's Dokan parent FCB without calling ObReferenceObjectByHandle
+// or touching the NTFS RootDirectory handle's FsContext2.
 TEST(RenameFlagsSuite, CrossFsRootDirectoryHandleAndJunctionTargetSafe) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"CrossFsRenameVol");
@@ -784,7 +788,8 @@ TEST(RenameFlagsSuite, CrossFsRootDirectoryHandleAndJunctionTargetSafe) {
     ASSERT_TRUE(h_src.valid())
         << fstest::core::FormatWin32Error(::GetLastError());
 
-    // 1. Direct target on NTFS RootDirectory fails STATUS_NOT_SAME_DEVICE.
+    // 1. I/O-manager precondition: direct target on an NTFS RootDirectory fails
+    // STATUS_NOT_SAME_DEVICE before entering DokanDispatchSetInformation.
     const auto cross_res = fstest::core::SetRenameInfo(
         h_src.get(), L"cross_fs_target.txt", h_ntfs_dir.get(),
         /*replace_if_exists=*/false);

@@ -692,7 +692,7 @@ static NTSTATUS DokanResolveRenameTargetFcb(
 // TargetFcb before returning so callers never hold two FCB locks at once.
 static NTSTATUS DokanSnapshotFcbFileName(
     __in PDokanFCB TargetFcb,
-    _Out_writes_bytes_to_opt_(StackBufBytes, 0) PWCH StackBuf,
+    _Pre_maybenull_ _Pre_writable_byte_size_(StackBufBytes) PWCH StackBuf,
     __in USHORT StackBufBytes, __out PUNICODE_STRING OutName,
     _Outptr_result_maybenull_ PWCH *OutHeapBuf) {
   OutName->Buffer = NULL;
@@ -724,14 +724,21 @@ static NTSTATUS DokanSnapshotFcbFileName(
   return STATUS_SUCCESS;
 }
 
-// Validates rename input and targetFileObject, flushes cached descendants with
-// no locks held, and snapshots targetFcb->FileName (releasing targetFcb before
-// returning so DokanDispatchSetInformation can acquire fcb without dual-FCB
-// lock nesting).
+static BOOLEAN DokanIsVolumeRootFcb(__in PDokanFCB Fcb) {
+  DokanFCBLockRO(Fcb);
+  BOOLEAN isRoot = (BOOLEAN)DokanCoreIsVolumeRootPath(
+      (const uint16_t *)Fcb->FileName.Buffer, Fcb->FileName.Length);
+  DokanFCBUnlock(Fcb);
+  return isRoot;
+}
+
+// Validates rename input and targetFileObject, rejects volume-root directory
+// sources before flushing, flushes cached descendants with no locks held, and
+// snapshots targetFcb->FileName (releasing targetFcb before returning so
+// DokanDispatchSetInformation can acquire fcb without dual-FCB lock nesting).
 static NTSTATUS DokanPrepareRenameDispatch(
-    __in PREQUEST_CONTEXT RequestContext, __in FILE_INFORMATION_CLASS InfoClass,
-    __in PDokanFCB Fcb, __in PFILE_OBJECT FileObject,
-    _Out_writes_bytes_to_opt_(StackBufBytes, 0) PWCH StackBuf,
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    _Pre_maybenull_ _Pre_writable_byte_size_(StackBufBytes) PWCH StackBuf,
     __in USHORT StackBufBytes, __out PFILE_OBJECT *OutTargetFileObject,
     __out PUNICODE_STRING OutTargetParentName,
     _Outptr_result_maybenull_ PWCH *OutTargetParentHeapBuf) {
@@ -741,7 +748,9 @@ static NTSTATUS DokanPrepareRenameDispatch(
   OutTargetParentName->MaximumLength = 0;
   *OutTargetParentHeapBuf = NULL;
 
-  NTSTATUS status = DokanValidateRenameInput(RequestContext, InfoClass);
+  NTSTATUS status = DokanValidateRenameInput(
+      RequestContext,
+      RequestContext->IrpSp->Parameters.SetFile.FileInformationClass);
   if (!NT_SUCCESS(status)) {
     return status;
   }
@@ -755,14 +764,26 @@ static NTSTATUS DokanPrepareRenameDispatch(
     if (!NT_SUCCESS(status)) {
       return status;
     }
+  }
+
+  // Reject volume-root directory sources before flushing so a caller holding
+  // DELETE on "\" does not flush/purge every cached FCB in Vcb->FcbTable only
+  // to fail with STATUS_ACCESS_DENIED. Gate on DOKAN_FILE_DIRECTORY to avoid
+  // an extra lock on regular-file renames; DokanPlanRenameEvent still enforces
+  // the check unconditionally under Fcb's shared lock.
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) &&
+      DokanIsVolumeRootFcb(Fcb)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Rejecting rename of volume root");
+    return STATUS_ACCESS_DENIED;
+  }
+
+  if (targetFileObject != NULL && targetFcb != NULL && targetFcb != Fcb) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "FileObject Specified so perform flush %p \"%wZ\"",
                        targetFileObject, &(targetFileObject->FileName));
-    if (targetFcb != Fcb) {
-      FlushAllCachedFcb(RequestContext, targetFcb, targetFileObject);
-    }
+    FlushAllCachedFcb(RequestContext, targetFcb, targetFileObject);
   }
-  FlushAllCachedFcb(RequestContext, Fcb, FileObject);
+  FlushAllCachedFcb(RequestContext, Fcb, RequestContext->IrpSp->FileObject);
 
   if (targetFcb != NULL) {
     status =
@@ -1107,9 +1128,7 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
       }
       isRename = TRUE;
       status = DokanPrepareRenameDispatch(
-          RequestContext,
-          RequestContext->IrpSp->Parameters.SetFile.FileInformationClass, fcb,
-          fileObject, targetParentStackBuf,
+          RequestContext, fcb, targetParentStackBuf,
           (USHORT)sizeof(targetParentStackBuf), &targetFileObject,
           &targetParentName, &targetParentHeapBuf);
       if (!NT_SUCCESS(status)) {
