@@ -670,6 +670,7 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
   DOKAN_LOG_("Deleting VCB %p (FCB alloc=%ld free=%ld, CCB alloc=%ld free=%ld)",
              Vcb, Vcb->FcbAllocated, Vcb->FcbFreed, Vcb->CcbAllocated,
              Vcb->CcbFreed);
+  ASSERT(Vcb->StreamFcbCount == 0);
 
   CleanDokanLogEntry(Vcb);
   InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, NULL);

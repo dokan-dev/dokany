@@ -30,8 +30,10 @@ All entries follow the `schema_version: 1` baseline schema documented in
 Retired identifiers are not reused: `GAP-10` (volume-root
 `FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12` (the
 `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in commit
-`f89cc0d9`), and `GAP-29` (case-sensitive pre-start `\System Volume Information`
-prefix matching, `#1488`) have been fixed and removed.
+`f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding instead of
+returning `STATUS_ACCESS_DENIED`), and `GAP-29` (case-sensitive pre-start
+`\System Volume Information` prefix matching, `#1488`) have been fixed and
+removed.
 
 ---
 
@@ -49,7 +51,6 @@ prefix matching, `#1488`) have been fixed and removed.
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
-| [GAP-17](#gap-17-open-descendant-directory-rename-succeeds) | Open-Descendant Directory Rename Succeeds | Unfiled | Medium |
 | [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
@@ -272,38 +273,6 @@ fails with exit `3` (`XPASS`) if behavior changes. See also `GAP-13` in
 
 ---
 
-### GAP-17: Open-Descendant Directory Rename Succeeds
-
-**Tracking Issue:** Unfiled
-
-`sys/fileinfo.c` (`DokanDispatchSetInformation`) does not reject renaming a
-directory while descendant handles (directory watchers or files) remain open,
-unlike NTFS (`STATUS_ACCESS_DENIED` per `[MS-FSA]` 2.1.5.15.12; see
-`RenameMoveTest.RenameDirectoryWithOpenDescendantFails` in `tests/fstest/`).
-In addition, `sys/fileinfo.c` (`DokanCompleteSetInformation`) invokes
-`sys/util/fcb.c` (`DokanRenameFcb`), replacing `FileName` only on the renamed
-directory FCB and leaving open descendant FCB paths stale. The contract tests
-below enforce `STATUS_ACCESS_DENIED` (with the directory preserved and
-armed watchers kept active). Three active tests stay on the pre-fix allow path
-until this gap is fixed and must be updated or retired alongside pruning this
-entry (as must `GAP-32` and the ancestor half of `GAP-33`,
-`NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames`): the two
-concurrency race tests
-`NotificationSuite.AncestorDirectoryRenameRacesConcurrentNotify` and
-`PagingAndFcbLockSuite.SlowPagingIoRacesSubtreeRenameSiblingOpsAndSizes`, plus
-`PagingAndFcbLockSuite.OpenChildHandleSeesRenamedParentDirectory`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `NotificationSuite.AncestorDirectoryRenameWithOpenDescendantRejected` (`dokan_driver`)
-- `PagingAndFcbLockSuite.RenameDirectoryWithOpenCachedDescendantRejected` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
 ### GAP-18: Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS
 
 **Tracking Issue:** [#1495](https://github.com/dokan-dev/dokany/issues/1495)
@@ -404,15 +373,15 @@ with `ERROR_LOCK_VIOLATION` (`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
 `sys/fileinfo.c` (`IsCachedDescendantFcb`), called by `sys/fileinfo.c`
 (`FlushAllCachedFcb`) on directory rename, calls case-sensitive `StartsWith`
 (`sys/util/str.c` (`StartsWith`) -> `sys/core/path_rules.c`
-(`DokanCoreStartsWithUtf16`)). Opening `\PARENT\TREE\dirty2.bin` and renaming
-`\parent\tree` on a default case-insensitive mount skips flushing the cached
-descendant prior to rename completion because neither the renamed directory FCB
-nor the `SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c`
-(`DokanDispatchCreate`), flushed in `sys/fileinfo.c`
-(`DokanDispatchSetInformation`)) shares a case-sensitive prefix (root-level
-renames mask this because `targetFcb` is `\`). Superseded if `GAP-17` rejects
-open-descendant renames with `STATUS_ACCESS_DENIED`. See also `GAP-44` in
-`tests/fstest/CONFORMANCE_GAPS.md`.
+(`DokanCoreStartsWithUtf16`)). Mapping `\PARENT\TREE\dirty2.bin`, closing its
+file handle (`UncleanCount == 0`) before dirtying and unmapping the view (so a
+dirty section remains prior to `IRP_MJ_CLOSE`), and renaming `\parent\tree` on a
+default case-insensitive mount skips flushing the cached descendant prior to
+rename completion because neither the renamed directory FCB nor the
+`SL_OPEN_TARGET_DIRECTORY` parent FCB (`sys/create.c` (`DokanDispatchCreate`),
+flushed in `sys/fileinfo.c` (`DokanDispatchSetInformation`)) shares a
+case-sensitive prefix (root-level renames mask this because `targetFcb` is `\`).
+See also `GAP-44` in `tests/fstest/CONFORMANCE_GAPS.md`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -437,22 +406,23 @@ while `sys/fileinfo.c` (`DokanCompleteSetInformation`) calls `sys/util/fcb.c`
 `FsRtlNotifyFullReportChange` in `sys/dokan.c` (`DokanNotifyReportChangeForVcb`)
 is formatting a matching notification under `name_b`, the kernel slices past
 `name_a` + `"_"` and emits the 180-`'b'` tail prepended to the relative
-filename (observed on Windows Server 2016 build `14393` for watcher 0 in
-`AncestorDirectoryRenameRacesConcurrentNotify`, emitting `FILE_ACTION_ADDED`
-with the 180-`'b'` prefix followed by `\sub\n_...txt`). Marked
-`allow_xpass: true` across all builds because the race is timing-sensitive and
-lives in `dokan3.sys` on every Windows version. The primary
-`*RacesConcurrentNotify` tests stay unbaselined and admit only that exact
-shrink-torn suffix so access-violation counters, buffer framing, action masks,
-sibling isolation, and post-race sentinel delivery remain unmasked; remove the
-allowance and fold these companion tests back in once `GAP-33` is fixed (or
-retire the ancestor pair alongside `GAP-17`).
+filename (originally observed on Windows Server 2016 build `14393` for watcher
+0 in the now-retired `AncestorDirectoryRenameRacesConcurrentNotify`, emitting
+`FILE_ACTION_ADDED` with the 180-`'b'` prefix followed by `\sub\n_...txt`; the
+ancestor-directory pair was retired once the `GAP-17` fix
+(`DokanHasOpenDescendantFcb`) began rejecting directory renames with open
+descendant handles). Marked `allow_xpass: true` across all builds because the
+race is timing-sensitive and lives in `dokan3.sys` on every Windows version. The
+primary `WatchedDirectoryRenameRacesConcurrentNotify` test stays unbaselined and
+admits only that exact shrink-torn suffix so access-violation counters, buffer
+framing, action masks, sibling isolation, and post-race sentinel delivery remain
+unmasked; remove the allowance and fold the companion test back in once `GAP-33`
+is fixed.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
-- `NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 - `NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->

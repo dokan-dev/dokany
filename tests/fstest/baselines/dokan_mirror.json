@@ -929,8 +929,9 @@
           "gap": "GAP-03"
         },
         "RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails": {
-          "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",
-          "gap": "GAP-03"
+          "reason": "dokan3.sys PopulateRenameEventInformations fails the direct-child MoveFileExW with ERROR_PATH_NOT_FOUND instead of ERROR_INVALID_PARAMETER on UNC mounts on build >= 26100 (deeper-descendant moves now fail ERROR_ACCESS_DENIED via DokanHasOpenDescendantFcb, and builds < 26100 fail the direct-child SL_OPEN_TARGET_DIRECTORY with ERROR_SHARING_VIOLATION before rename dispatch)",
+          "gap": "GAP-03",
+          "os_min_build": 26100
         },
         "RenameMoveTest.RenameDirectoryOverExistingFileSemantics": {
           "reason": "dokan3.sys PopulateRenameEventInformations fails MoveFileExW with ERROR_PATH_NOT_FOUND on UNC mounts",

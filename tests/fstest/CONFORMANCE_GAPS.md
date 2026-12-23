@@ -203,7 +203,8 @@ to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
 - `RenameMoveTest.MoveFileBasicReplaceAndReadOnlyTarget` (`mirror_unc`)
 - `RenameMoveTest.MoveNonEmptyDirectorySubtreeAcrossParents` (`mirror_unc`)
 - `RenameMoveTest.RenameDeletePendingFileFails` (`mirror_unc`)
-- `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails` (`mirror_unc`)
+- `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails`
+  (`mirror_unc`, `os_min_build: 26100`)
 - `RenameMoveTest.RenameDirectoryOverExistingFileSemantics` (`mirror_unc`)
 - `RenameMoveTest.RenameDirectoryWhileDirectoryHandleOpen` (`mirror_unc`)
 - `RenameMoveTest.RenameDirectoryWithOpenDescendantFails` (`mirror_unc`)

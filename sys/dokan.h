@@ -583,6 +583,11 @@ typedef struct _DokanVolumeControlBlock {
   // Vcb->Resource. Scanned during dismount cache purge so displaced FCBs
   // cannot keep standby sections pinning Vpb->ReferenceCount.
   LIST_ENTRY ReplacedFcbList;
+  // Number of FCBs currently in FcbTable (live or GC-queued) whose FileName
+  // contains ':' when Dcb->UseAltStream is enabled. Guarded by Vcb->Resource
+  // (exclusive on writes, shared or exclusive on reads) so regular-file renames
+  // skip alternate-stream eviction in O(1) when no stream FCBs are resident.
+  ULONG StreamFcbCount;
 
   // NotifySync is used by notify directory change
   PNOTIFY_SYNC NotifySync;
@@ -772,15 +777,20 @@ typedef struct _DokanFileControlBlock {
   LIST_ENTRY ReplacedFcbLinks;
 
   // TRUE iff this FCB is detached from Vcb->FcbTable (displaced by another FCB
-  // renamed onto its name while handles/sections remained open, detached when
-  // replaced after Unlinked final delete, or left outside the table because
-  // AVL node allocation failed during rename). Cleared back to FALSE if a
-  // subsequent DokanRenameFcb re-inserts the FCB; final close must not remove
-  // a detached FCB from Vcb->FcbTable. Writes are guarded by Vcb->Resource
-  // exclusive (and, for live rename-displaced FCBs, also Fcb->MainResource
-  // exclusive via DokanDetachConflictingRenameTargetLocked so displacement
-  // serializes against DokanDispatchCreate); published via WriteRelease8 and
-  // read outside Vcb->Resource via ReadAcquire8.
+  // renamed onto its name while handles/sections remained open, removed and
+  // detached as a stale descendant or alternate-stream FCB during rename,
+  // detached when replaced after Unlinked final delete, or left outside the
+  // table because AVL node allocation failed during rename). Cleared back to
+  // FALSE if a subsequent DokanRenameFcb re-inserts the FCB; final close must
+  // not remove a detached FCB from Vcb->FcbTable. Writes are guarded by
+  // Vcb->Resource exclusive (and, for a live conflicting rename target, also
+  // Fcb->MainResource exclusive via DokanDetachConflictingRenameTargetLocked so
+  // displacement serializes against DokanDispatchCreate; stale descendant/ADS
+  // FCBs are removed and detached without acquiring Fcb->MainResource so rename
+  // completion on a pull thread cannot block on a candidate MainResource held
+  // across a user-mode round trip such as NtCreateSection or CcFlushCache);
+  // published via WriteRelease8 and read outside Vcb->Resource via
+  // ReadAcquire8.
   BOOLEAN ReplacedByRename;
   // TRUE once DokanCompleteCleanup has executed the confirmed user-mode final
   // delete cleanup for this FCB (even if concurrent cleanups complete out of
@@ -798,6 +808,12 @@ typedef struct _DokanFileControlBlock {
   // Set once DokanPurgeVolumeCachedSections schedules this FCB for dismount
   // cache/image purge so stacked batches make guaranteed forward progress.
   BOOLEAN PurgedOnDismount;
+  // TRUE iff UncleanCount > 0 || PendingCreateCount > 0. Updated solely under
+  // DokanFCBLockRW(Fcb) via DokanUpdateFcbOpenOrPendingCreateLocked
+  // (WriteRelease8) and read outside Fcb->MainResource via ReadAcquire8 in
+  // DokanHasOpenDescendantFcb so overlapping create admission, completion, and
+  // cleanup never expose a torn (0, 0) state.
+  BOOLEAN HasOpenOrPendingCreate;
 } DokanFCB, *PDokanFCB;
 
 #define DokanResourceLockRO(resource)                                          \
@@ -1008,12 +1024,23 @@ static __inline VOID DokanRemoveShareAccessIfAdded(__in PFILE_OBJECT FileObject,
   }
 }
 
-// Must be called with DokanFCBLockRW(Ccb->Fcb) held.
+// Must be called with DokanFCBLockRW(Fcb) held.
+static __inline VOID DokanUpdateFcbOpenOrPendingCreateLocked(
+    __inout PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+  const BOOLEAN active =
+      (BOOLEAN)(Fcb->UncleanCount > 0 || Fcb->PendingCreateCount > 0);
+  WriteRelease8((CHAR volatile *)&Fcb->HasOpenOrPendingCreate, (CHAR)active);
+}
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held whenever
+// Ccb->PendingCreateCounted is TRUE.
 static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
   if (Ccb->PendingCreateCounted) {
     Ccb->PendingCreateCounted = FALSE;
     ASSERT(Ccb->Fcb->PendingCreateCount > 0);
     --Ccb->Fcb->PendingCreateCount;
+    DokanUpdateFcbOpenOrPendingCreateLocked(Ccb->Fcb);
   }
 }
 

@@ -50,6 +50,7 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
   DokanFCBLockRW(fcb);
 
   LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
+  DokanUpdateFcbOpenOrPendingCreateLocked(fcb);
   ASSERT(fcb->PendingCleanupCount > 0);
   --fcb->PendingCleanupCount;
 

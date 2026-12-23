@@ -72,15 +72,6 @@
           "reason": "While a DOKAN_OPTION_NETWORK volume is mounted, fltmc instances fails with 0x80070057 (The parameter is incorrect) (#1305).",
           "gap": "GAP-36"
         },
-        "NotificationSuite.AncestorDirectoryRenameNotifyRejectsTornNames": {
-          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report (#1544).",
-          "gap": "GAP-33",
-          "allow_xpass": true
-        },
-        "NotificationSuite.AncestorDirectoryRenameWithOpenDescendantRejected": {
-          "reason": "DokanDispatchSetInformation does not reject renaming a directory while descendant watcher or file handles remain open with STATUS_ACCESS_DENIED ([MS-FSA] 2.1.5.15.12), leaving open descendant FCB names stale.",
-          "gap": "GAP-17"
-        },
         "NotificationSuite.NetworkDriveChildExitAfterUnmountBroadcastsRemove": {
           "reason": "DokanBroadcastLink (dokan/mount.c) submits DokanBroadcastCallback via detached TrySubmitThreadpoolCallback(..., NULL) without waiting before OnDeviceIoCtlFailed signals DeviceClosedWaitHandle (dokan/dokan.c), so ExitProcess can terminate the broadcast worker before DBT_DEVICEREMOVECOMPLETE (DBTF_NET) is sent under load (#1326).",
           "gap": "GAP-39",
@@ -133,10 +124,6 @@
         "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock": {
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize, causing DokanCommonLockControl to skip oplock breaks for byte-range locks (#1411).",
           "gap": "GAP-11"
-        },
-        "PagingAndFcbLockSuite.RenameDirectoryWithOpenCachedDescendantRejected": {
-          "reason": "DokanDispatchSetInformation permits renaming a directory while a descendant file handle stays open instead of returning STATUS_ACCESS_DENIED ([MS-FSA] 2.1.5.15.12).",
-          "gap": "GAP-17"
         },
         "PagingAndFcbLockSuite.SubtreeRenameFlushesMixedCaseCachedDescendantBeforeClose": {
           "reason": "IsCachedDescendantFcb matches FCB paths with case-sensitive StartsWith, skipping cached descendant flush when parent and descendant paths differ in letter casing on a case-insensitive mount.",

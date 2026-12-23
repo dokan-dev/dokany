@@ -142,7 +142,10 @@ populated during `ZwCreateFile`, so `open_handle` captures it at open time.
 volume does not advertise `FILE_SUPPORTS_POSIX_UNLINK_RENAME` (`[MS-FSCC]`
 2.4.43). Path and stream syntax errors (`STATUS_OBJECT_NAME_INVALID`, or
 `STATUS_ACCESS_DENIED` for internal NTFS attribute types) are rejected first;
-the remaining checks apply in table order.
+the remaining checks apply in table order. Note that `dokan3.sys` also rejects
+any directory rename with an open descendant handle or admitted in-flight create
+(`STATUS_ACCESS_DENIED`) before dispatching to `memfs`, ahead of the table
+below (including exact same-name directory renames).
 
 Node renames:
 

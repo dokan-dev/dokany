@@ -60,6 +60,24 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Testing - Reject directory renames (`FileRenameInformation` and
+  `FileRenameInformationEx`) with `STATUS_ACCESS_DENIED` in
+  `DokanDispatchSetInformation` (`sys/fileinfo.c`) when any proper descendant
+  FCB has an open handle (`UncleanCount > 0`) or an admitted in-flight create
+  (`PendingCreateCount > 0`) per `[MS-FSA] 2.1.5.15.12`
+  (`DokanHasOpenDescendantFcb` in `sys/util/fcb.{h,c}`, reading a single
+  `DokanFCB::HasOpenOrPendingCreate` byte published via `WriteRelease8` under
+  `Fcb->MainResource` in `sys/dokan.h`, `sys/create.c`, and `sys/cleanup.c`).
+  On rename completion, evict stale GC-queued and remove/detach stale live
+  descendant and alternate-stream FCBs (including alternate streams under a
+  replaced destination base path) in `DokanDetachConflictingRenameTargetLocked`
+  under exclusive `Vcb->Resource` without acquiring each candidate's
+  `MainResource` (avoiding pull-thread deadlocks with `NtCreateSection` or
+  `CcFlushCache`), gated in `O(1)` by `DokanVCB::StreamFcbCount` and seeking
+  contiguous AVL prefix ranges via `RtlEnumerateGenericTableLikeADirectory`
+  (with an allocation-free linear OOM fallback) in fixed stack batches outside
+  active AVL enumeration while preserving same-key and same-file stream renames
+  (#1425, #1544).
 - Kernel / Docs / Testing - Make `IRP_MJ_LOCK_CONTROL` oplock breaks
   asynchronous (`DokanCommonLockControl`, `DokanDispatchLock`, and non-paged
   `DokanRetryLockAfterOplockBreak` in `sys/lock.c`) so `Fcb->MainResource` is
