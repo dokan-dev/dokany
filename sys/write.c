@@ -389,8 +389,9 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
 
     DokanFCBFlagsSetBit(fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
 
-    if (!isPagingIo) {
-      SetFlag(fileObject->Flags, FO_FILE_MODIFIED);
+    if (!isPagingIo && (ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+                        FO_FILE_MODIFIED) == 0) {
+      InterlockedOr((LONG volatile *)&fileObject->Flags, FO_FILE_MODIFIED);
     }
 
     if (EventInfo->BufferLength != 0 && fileObject->Flags & FO_SYNCHRONOUS_IO &&
