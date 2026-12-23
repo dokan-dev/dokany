@@ -761,7 +761,7 @@ all four basic-info notify filters
 `DokanDispatchCleanup` (`sys/cleanup.c:147-150`) ever clearing it (emitting
 spurious `FILE_ACTION_MODIFIED` notifications on subsequent read-only closes
 while the FCB stays live, tracked in #1333), and `DokanDispatchDirectoryControl`
-(`sys/directory.c:43-51`) does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`,
+(`sys/directory.c`) does not handle `IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX`,
 failing `ReadDirectoryChangesExW` (both `ReadDirectoryNotifyExtendedInformation`
 and `ReadDirectoryNotifyFullInformation`) with `STATUS_INVALID_PARAMETER`. In
 addition, `DokanCompleteSetInformation`

@@ -80,6 +80,7 @@ constexpr size_t kMaxUserModePatternChars = 255u;
 constexpr int kConcurrentQueryThreads = 8;
 constexpr int kConcurrentRaceRounds = 24;
 constexpr uint8_t kSentinelByte = 0xA5u;
+constexpr ULONG_PTR kIosbInfoSentinel = static_cast<ULONG_PTR>(0xDEADBEEFu);
 constexpr size_t kQueryBufBytes = 4096u;
 constexpr size_t kCursorBufBytes = 256u;
 
@@ -207,30 +208,50 @@ void RecordAbandonedDirQuery() noexcept {
   }
 }
 
+struct OverlappedDirQueryOptions {
+  const std::wstring *pattern = nullptr;
+  BOOLEAN return_single_entry = FALSE;
+  BOOLEAN restart_scan = FALSE;
+  uint8_t buffer_fill = 0u;
+  ULONG_PTR initial_iosb_info = 0u;
+  DWORD timeout_ms = 0;
+};
+
+struct OverlappedDirQueryResult {
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR information = 0;
+  bool pended = false;
+};
+
 // Issues one overlapped NtQueryDirectoryFile using heap-owned state (matching
 // raw_ioctl.cpp's cancel-and-drain/abandon discipline). On timeout, cancels
 // only this request via its IOSB address, waits kCancelDrainTimeoutMs, and
 // abandons the heap allocation if undrained before returning STATUS_IO_TIMEOUT.
-NTSTATUS RunOverlappedQueryDirectory(HANDLE dir_handle, void *out_buf,
-                                     ULONG out_buf_len,
-                                     const std::wstring *pattern,
-                                     BOOLEAN restart_scan, DWORD timeout_ms,
-                                     ULONG_PTR *info_out) {
-  *info_out = 0;
+OverlappedDirQueryResult RunOverlappedQueryDirectory(
+    HANDLE dir_handle, void *out_buf, ULONG out_buf_len,
+    const OverlappedDirQueryOptions &opts) {
+  OverlappedDirQueryResult result;
+  result.information = opts.initial_iosb_info;
   auto state = std::make_unique<AsyncDirQueryState>();
   state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                     /*bInitialState=*/FALSE, nullptr));
   if (!state->event.valid()) {
-    return STATUS_INSUFFICIENT_RESOURCES;
+    result.status = STATUS_INSUFFICIENT_RESOURCES;
+    return result;
   }
+  state->iosb.status = STATUS_PENDING;
+  state->iosb.information = opts.initial_iosb_info;
   const size_t word_count =
       (static_cast<size_t>(out_buf_len) + sizeof(uint64_t) - 1u) /
       sizeof(uint64_t);
   state->out_words.assign((std::max)(word_count, size_t{1}), 0u);
+  if (opts.buffer_fill != 0u && out_buf_len > 0) {
+    std::memset(state->out_words.data(), opts.buffer_fill, out_buf_len);
+  }
 
   nt::UnicodeString *pat_ptr = nullptr;
-  if (pattern != nullptr) {
-    state->pattern_storage = *pattern;
+  if (opts.pattern != nullptr) {
+    state->pattern_storage = *opts.pattern;
     state->pattern_us = nt::MakeUnicodeString(state->pattern_storage.data(),
                                               state->pattern_storage.size());
     pat_ptr = &state->pattern_us;
@@ -239,10 +260,12 @@ NTSTATUS RunOverlappedQueryDirectory(HANDLE dir_handle, void *out_buf,
   NTSTATUS st = Ntdll().NtQueryDirectoryFile(
       dir_handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
       state->out_words.data(), out_buf_len,
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/FALSE, pat_ptr, restart_scan);
+      nt::FileInfoClass::FileBothDirectoryInformation, opts.return_single_entry,
+      pat_ptr, opts.restart_scan);
   if (st == STATUS_PENDING) {
-    const DWORD wait = ::WaitForSingleObject(state->event.get(), timeout_ms);
+    result.pended = true;
+    const DWORD wait =
+        ::WaitForSingleObject(state->event.get(), opts.timeout_ms);
     if (wait != WAIT_OBJECT_0) {
       ::CancelIoEx(dir_handle, reinterpret_cast<LPOVERLAPPED>(&state->iosb));
       if (::WaitForSingleObject(state->event.get(), kCancelDrainTimeoutMs) !=
@@ -250,16 +273,18 @@ NTSTATUS RunOverlappedQueryDirectory(HANDLE dir_handle, void *out_buf,
         RecordAbandonedDirQuery();
         static_cast<void>(state.release());
       }
-      return STATUS_IO_TIMEOUT;
+      result.status = STATUS_IO_TIMEOUT;
+      return result;
     }
     st = state->iosb.status;
   }
 
-  *info_out = state->iosb.information;
+  result.status = st;
+  result.information = state->iosb.information;
   if (out_buf != nullptr && out_buf_len > 0) {
     std::memcpy(out_buf, state->out_words.data(), out_buf_len);
   }
-  return st;
+  return result;
 }
 
 bool EnumerateAllOverlapped(HANDLE dir_handle, DWORD timeout_ms,
@@ -270,22 +295,26 @@ bool EnumerateAllOverlapped(HANDLE dir_handle, DWORD timeout_ms,
   const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
   BOOLEAN restart = TRUE;
   for (int iter = 0; iter < 32; ++iter) {
-    ULONG_PTR info = 0;
-    const NTSTATUS st = RunOverlappedQueryDirectory(
-        dir_handle, words.data(), static_cast<ULONG>(kQueryBufBytes), nullptr,
-        restart, timeout_ms, &info);
+    OverlappedDirQueryOptions opts;
+    opts.restart_scan = restart;
+    opts.timeout_ms = timeout_ms;
+    const OverlappedDirQueryResult res = RunOverlappedQueryDirectory(
+        dir_handle, words.data(), static_cast<ULONG>(kQueryBufBytes), opts);
     restart = FALSE;
-    if (st == STATUS_NO_MORE_FILES || st == STATUS_NO_SUCH_FILE) {
+    if (res.status == STATUS_NO_MORE_FILES ||
+        res.status == STATUS_NO_SUCH_FILE) {
       return true;
     }
-    if (st != STATUS_SUCCESS) {
-      *error_out = "EnumerateAllOverlapped failed: " + FormatNtStatus(st);
+    if (res.status != STATUS_SUCCESS) {
+      *error_out =
+          "EnumerateAllOverlapped failed: " + FormatNtStatus(res.status);
       return false;
     }
     std::vector<std::wstring> batch;
     if (!ParseBothDirNames(
-            raw, (std::min)(static_cast<size_t>(info), kQueryBufBytes), &batch,
-            error_out)) {
+            raw,
+            (std::min)(static_cast<size_t>(res.information), kQueryBufBytes),
+            &batch, error_out)) {
       return false;
     }
     for (auto &n : batch) {
@@ -397,10 +426,15 @@ void RunConcurrentQueryWorker(
     return;
   }
 
-  ULONG_PTR info = 0;
-  const NTSTATUS status = RunOverlappedQueryDirectory(
-      st->dir_handle.get(), buf.data(), static_cast<ULONG>(kQueryBufBytes),
-      pat_ptr, /*restart_scan=*/TRUE, st->timeout_ms, &info);
+  OverlappedDirQueryOptions opts;
+  opts.pattern = pat_ptr;
+  opts.restart_scan = TRUE;
+  opts.timeout_ms = st->timeout_ms;
+  const OverlappedDirQueryResult res =
+      RunOverlappedQueryDirectory(st->dir_handle.get(), buf.data(),
+                                  static_cast<ULONG>(kQueryBufBytes), opts);
+  const NTSTATUS status = res.status;
+  const ULONG_PTR info = res.information;
   if (status == STATUS_NO_SUCH_FILE || status == STATUS_NO_MORE_FILES) {
     if (info != 0) {
       std::lock_guard<std::mutex> lock(st->err_mu);
@@ -685,7 +719,8 @@ TEST(DirectoryQuerySuite, RegularFileHandleRejectedBeforeUserMode) {
   ASSERT_NE(ntdll.NtQueryDirectoryFile, nullptr);
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
 
-  // 1. ControllableFs check: FindFiles is never invoked for the regular file.
+  // 1. End-to-end ControllableFs check (dokan3.dll also rejects non-directory
+  // opens before FindFiles; part 2 below isolates the dokan3.sys rejection).
   {
     auto fs = ControllableFs::Create(L"DirRegVol");
     fs->SeedFile(L"\\regular.txt", {'r', 'e', 'g'});
@@ -784,60 +819,58 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
       0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au,
       0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au, 0x5Au,
   };
-  if (step == 0) {
-    // Step 0: STATUS_SUCCESS advances cursor to 7.
-    const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
-    return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
-                         /*dir_index=*/7, entry.data(),
-                         static_cast<ULONG>(entry.size()),
-                         static_cast<ULONG>(entry.size()));
+  switch (step) {
+    case 0:
+    case 6: {
+      // Step 0 advances cursor to 7; step 6 observes the rewind from step 5 and
+      // advances cursor to 19 before the oversized restart reply in step 7.
+      const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
+      const ULONG next_index = (step == 0) ? 7u : 19u;
+      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
+                           next_index, entry.data(),
+                           static_cast<ULONG>(entry.size()),
+                           static_cast<ULONG>(entry.size()));
+    }
+    case 1:
+    case 5:
+      // Step 1 (non-restart) must keep cursor 7; step 5 (SL_RESTART_SCAN) must
+      // rewind cursor 11 -> 0. Both must ignore bogus Index=999, leave the
+      // caller output buffer untouched, and report Information == 0.
+      return BuildDirReply(ev->SerialNumber, STATUS_ACCESS_DENIED, ev->Context,
+                           /*dir_index=*/999, kBogusPayload.data(),
+                           static_cast<ULONG>(kBogusPayload.size()),
+                           static_cast<ULONG>(kBogusPayload.size()));
+    case 2: {
+      // Step 2: STATUS_BUFFER_OVERFLOW returns partial entry and updates cursor
+      // to 11.
+      const auto entry = BuildSingleBothDirEntry(L"two.txt", 2);
+      return BuildDirReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW,
+                           ev->Context, /*dir_index=*/11, entry.data(),
+                           static_cast<ULONG>(entry.size()),
+                           static_cast<ULONG>(entry.size()));
+    }
+    case 3:
+    case 7: {
+      // BufferLength exceeding caller's QueryDirectory.Length fails closed with
+      // STATUS_INSUFFICIENT_RESOURCES, Information == 0, and untouched caller
+      // buffer. Step 3 (non-restart) keeps cursor 11; step 7 (SL_RESTART_SCAN)
+      // rewinds cursor 19 -> 0 (ignoring bogus Index=777).
+      const ULONG oversized = ev->Operation.Directory.BufferLength + 16;
+      std::vector<uint8_t> payload(oversized, 0x3Cu);
+      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
+                           /*dir_index=*/777, payload.data(), oversized,
+                           oversized);
+    }
+    case 4:
+      // Step 4: non-restart query verifies step 3 preserved cursor 11, then
+      // returns STATUS_NO_MORE_FILES with bogus Index=888 (preserving 11).
+      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
+                           /*dir_index=*/888, nullptr, 0, 0);
+    default:
+      // Step 8: observe cursor rewound to 0 by step 7 and finish cleanly.
+      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
+                           /*dir_index=*/0, nullptr, 0, 0);
   }
-  if (step == 1) {
-    // Step 1: non-restart error with bogus Index=999 and non-zero payload must
-    // NOT clobber ccb->Context (7), must not touch caller output buffer, and
-    // must report Information == 0.
-    return BuildDirReply(ev->SerialNumber, STATUS_ACCESS_DENIED, ev->Context,
-                         /*dir_index=*/999, kBogusPayload.data(),
-                         static_cast<ULONG>(kBogusPayload.size()),
-                         static_cast<ULONG>(kBogusPayload.size()));
-  }
-  if (step == 2) {
-    // Step 2: STATUS_BUFFER_OVERFLOW returns partial entry and updates cursor
-    // to 11.
-    const auto entry = BuildSingleBothDirEntry(L"two.txt", 2);
-    return BuildDirReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW, ev->Context,
-                         /*dir_index=*/11, entry.data(),
-                         static_cast<ULONG>(entry.size()),
-                         static_cast<ULONG>(entry.size()));
-  }
-  if (step == 3) {
-    // Step 3: BufferLength exceeding caller's QueryDirectory.Length fails
-    // closed with STATUS_INSUFFICIENT_RESOURCES, leaves caller buffer
-    // untouched, and keeps cursor 11 untouched.
-    const ULONG oversized = ev->Operation.Directory.BufferLength + 16;
-    std::vector<uint8_t> payload(oversized, 0x3Cu);
-    return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
-                         /*dir_index=*/777, payload.data(), oversized,
-                         oversized);
-  }
-  if (step == 4) {
-    // Step 4: non-restart query verifies Step 3 preserved cursor 11, then
-    // returns STATUS_NO_MORE_FILES with bogus Index=888 (also preserving 11).
-    return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
-                         /*dir_index=*/888, nullptr, 0, 0);
-  }
-  if (step == 5) {
-    // Step 5: failed SL_RESTART_SCAN query with bogus Index=999 must ignore the
-    // untrusted Index, leave caller buffer untouched, and rewind ccb->Context
-    // from 11 to 0 so the next non-restart continuation does not skip entries.
-    return BuildDirReply(ev->SerialNumber, STATUS_ACCESS_DENIED, ev->Context,
-                         /*dir_index=*/999, kBogusPayload.data(),
-                         static_cast<ULONG>(kBogusPayload.size()),
-                         static_cast<ULONG>(kBogusPayload.size()));
-  }
-  // Step 6: observe cursor rewound to 0 and finish cleanly.
-  return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
-                       /*dir_index=*/0, nullptr, 0, 0);
 }
 
 void PumpRawCursorReplies(const std::shared_ptr<RawDirPumpState> &st) {
@@ -889,7 +922,9 @@ void PumpRawCursorReplies(const std::shared_ptr<RawDirPumpState> &st) {
 // ccb->Context on NT_SUCCESS / STATUS_BUFFER_OVERFLOW, preserves ccb->Context
 // and leaves the caller buffer untouched on non-restart errors or oversized
 // replies, and rewinds ccb->Context to 0 (ignoring untrusted Index) on failed
-// SL_RESTART_SCAN queries.
+// SL_RESTART_SCAN queries (including oversized-reply buffer failures). Uses an
+// asynchronous handle with a non-zero IOSB Information sentinel so pended
+// NT_ERROR completions actually copy Irp->IoStatus back to UserIosb.
 TEST(DirectoryQuerySuite,
      CompletionCursorUpdatedOnlyOnSuccessOrOverflowAndRejectsOversizedReply) {
   const auto &ntdll = Ntdll();
@@ -924,25 +959,33 @@ TEST(DirectoryQuerySuite,
 
   const std::wstring target =
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\cursor_dir";
+  // Omit FILE_SYNCHRONOUS_IO_NONALERT so the I/O Manager writes UserIosb on
+  // pended NT_ERROR completions (synchronous file objects skip UserIosb there).
   auto h = OpenNtObject(target, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
-                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE);
+                        FILE_DIRECTORY_FILE);
   ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
 
   const auto expected_one = BuildSingleBothDirEntry(L"one.txt", 1);
   const auto expected_two = BuildSingleBothDirEntry(L"two.txt", 2);
   std::vector<uint64_t> buf(kCursorBufBytes / sizeof(uint64_t), 0u);
   auto *buf_bytes = reinterpret_cast<uint8_t *>(buf.data());
-  nt::IoStatusBlock iosb{};
+
+  const auto run_step = [&](BOOLEAN restart_scan) {
+    std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
+    OverlappedDirQueryOptions opts;
+    opts.return_single_entry = TRUE;
+    opts.restart_scan = restart_scan;
+    opts.buffer_fill = kSentinelByte;
+    opts.initial_iosb_info = kIosbInfoSentinel;
+    opts.timeout_ms = timeout_ms;
+    return RunOverlappedQueryDirectory(
+        h.value->get(), buf.data(), static_cast<ULONG>(kCursorBufBytes), opts);
+  };
 
   // Step 0: STATUS_SUCCESS -> exact entry copied, trailing zeroed, cursor = 7.
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  NTSTATUS qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/TRUE);
-  ASSERT_EQ(qst, STATUS_SUCCESS) << FormatNtStatus(qst);
-  ASSERT_EQ(iosb.information, expected_one.size());
+  OverlappedDirQueryResult res = run_step(/*restart_scan=*/TRUE);
+  ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+  ASSERT_EQ(res.information, expected_one.size());
   EXPECT_EQ(std::memcmp(buf_bytes, expected_one.data(), expected_one.size()),
             0);
   EXPECT_TRUE(AllBytesEqual(buf_bytes + expected_one.size(),
@@ -950,28 +993,17 @@ TEST(DirectoryQuerySuite,
 
   // Step 1: non-restart STATUS_ACCESS_DENIED -> cursor stays 7, info == 0,
   // entire caller buffer untouched.
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/FALSE);
-  EXPECT_EQ(qst, STATUS_ACCESS_DENIED) << FormatNtStatus(qst);
-  EXPECT_EQ(iosb.information, 0u);
+  res = run_step(/*restart_scan=*/FALSE);
+  EXPECT_TRUE(res.pended);
+  EXPECT_EQ(res.status, STATUS_ACCESS_DENIED) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
   EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
 
   // Step 2: STATUS_BUFFER_OVERFLOW -> exact partial entry copied, trailing
   // zeroed, cursor advances to 11.
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/FALSE);
-  ASSERT_EQ(qst, STATUS_BUFFER_OVERFLOW) << FormatNtStatus(qst);
-  ASSERT_EQ(iosb.information, expected_two.size());
+  res = run_step(/*restart_scan=*/FALSE);
+  ASSERT_EQ(res.status, STATUS_BUFFER_OVERFLOW) << FormatNtStatus(res.status);
+  ASSERT_EQ(res.information, expected_two.size());
   EXPECT_EQ(std::memcmp(buf_bytes, expected_two.data(), expected_two.size()),
             0);
   EXPECT_TRUE(AllBytesEqual(buf_bytes + expected_two.size(),
@@ -979,51 +1011,51 @@ TEST(DirectoryQuerySuite,
 
   // Step 3: oversized reply BufferLength -> STATUS_INSUFFICIENT_RESOURCES,
   // info == 0, entire caller buffer untouched, cursor stays 11.
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/FALSE);
-  EXPECT_EQ(qst, STATUS_INSUFFICIENT_RESOURCES) << FormatNtStatus(qst);
-  EXPECT_EQ(iosb.information, 0u);
+  res = run_step(/*restart_scan=*/FALSE);
+  EXPECT_TRUE(res.pended);
+  EXPECT_EQ(res.status, STATUS_INSUFFICIENT_RESOURCES)
+      << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
   EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
 
-  // Step 4: non-restart query verifies cursor is still 11 after Step 3.
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/FALSE);
-  EXPECT_EQ(qst, STATUS_NO_MORE_FILES) << FormatNtStatus(qst);
-  EXPECT_EQ(iosb.information, 0u);
+  // Step 4: non-restart query verifies cursor is still 11 after step 3.
+  res = run_step(/*restart_scan=*/FALSE);
+  EXPECT_EQ(res.status, STATUS_NO_MORE_FILES) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
   EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
 
   // Step 5: failed SL_RESTART_SCAN -> STATUS_ACCESS_DENIED, info == 0, entire
   // buffer untouched, cursor rewinds from 11 to 0 (ignoring untrusted 999).
-  std::memset(buf_bytes, kSentinelByte, kCursorBufBytes);
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/TRUE);
-  EXPECT_EQ(qst, STATUS_ACCESS_DENIED) << FormatNtStatus(qst);
-  EXPECT_EQ(iosb.information, 0u);
+  res = run_step(/*restart_scan=*/TRUE);
+  EXPECT_TRUE(res.pended);
+  EXPECT_EQ(res.status, STATUS_ACCESS_DENIED) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
   EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
 
-  // Step 6: non-restart continuation observes cursor == 0 (rewound by step 5).
-  iosb = {};
-  qst = ntdll.NtQueryDirectoryFile(
-      h.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
-      static_cast<ULONG>(kCursorBufBytes),
-      nt::FileInfoClass::FileBothDirectoryInformation,
-      /*return_single_entry=*/TRUE, nullptr, /*restart_scan=*/FALSE);
-  EXPECT_EQ(qst, STATUS_NO_MORE_FILES) << FormatNtStatus(qst);
-  EXPECT_EQ(iosb.information, 0u);
+  // Step 6: non-restart continuation observes cursor == 0 (rewound by step 5)
+  // and advances cursor to 19.
+  res = run_step(/*restart_scan=*/FALSE);
+  ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+  ASSERT_EQ(res.information, expected_one.size());
+  EXPECT_EQ(std::memcmp(buf_bytes, expected_one.data(), expected_one.size()),
+            0);
+  EXPECT_TRUE(AllBytesEqual(buf_bytes + expected_one.size(),
+                            kCursorBufBytes - expected_one.size(), 0u));
+
+  // Step 7: oversized reply on SL_RESTART_SCAN -> STATUS_INSUFFICIENT_RESOURCES
+  // (early-return path), info == 0, buffer untouched, cursor rewinds 19 -> 0.
+  res = run_step(/*restart_scan=*/TRUE);
+  EXPECT_TRUE(res.pended);
+  EXPECT_EQ(res.status, STATUS_INSUFFICIENT_RESOURCES)
+      << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
+
+  // Step 8: non-restart continuation observes cursor == 0 (rewound by step 7).
+  res = run_step(/*restart_scan=*/FALSE);
+  EXPECT_EQ(res.status, STATUS_NO_MORE_FILES) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
 
   h.value->reset();
 
@@ -1036,7 +1068,7 @@ TEST(DirectoryQuerySuite,
     std::lock_guard<std::mutex> lock(st->mu);
     observed = st->observed_file_indices;
   }
-  const std::vector<ULONG> expected = {0u, 7u, 7u, 11u, 11u, 0u, 0u};
+  const std::vector<ULONG> expected = {0u, 7u, 7u, 11u, 11u, 0u, 0u, 0u, 0u};
   EXPECT_EQ(observed, expected);
 
   if (stop_guard.released) {
