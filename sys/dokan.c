@@ -866,9 +866,8 @@ static const UNICODE_STRING noName = RTL_CONSTANT_STRING(L"<no name>");
 
 VOID DokanLockWarn(__in const ERESOURCE *Resource,
                    __in const DokanResourceDebugInfo *DebugInfo,
-                   __in PDOKAN_LOGGER Logger,
-                   __in const char *Site,
-                   __in const UNICODE_STRING *ObjectName,
+                   __in PDOKAN_LOGGER Logger, __in const char *Site,
+                   __in_opt const UNICODE_STRING *ObjectName,
                    __in const void *ObjectPointer) {
   if (ObjectName == NULL || ObjectName->Length == 0) {
     ObjectName = &noName;
@@ -951,7 +950,7 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in PDokanResourceDebugInfo DebugInfo,
                                     __in PDOKAN_LOGGER Logger,
                                     __in const char *Site,
-                                    __in const UNICODE_STRING *ObjectName,
+                                    __in_opt const UNICODE_STRING *ObjectName,
                                     __in const void *ObjectPointer) {
   // The wait is in 100ns units (10,000 ticks per millisecond). Negative means
   // "from now" as opposed to an absolute wake up time.

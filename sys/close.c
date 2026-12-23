@@ -66,11 +66,11 @@ Return Value:
 
     DokanFCBLockRW(fcb);
     DokanFreeCCB(RequestContext, ccb);
+    fileObject->FsContext2 = NULL;
     DokanFCBUnlock(fcb);
 
     DokanFreeFCB(RequestContext->Vcb, fcb);
 
-    fileObject->FsContext2 = NULL;
     return STATUS_SUCCESS;
   }
 
@@ -90,6 +90,7 @@ Return Value:
     // status = STATUS_INSUFFICIENT_RESOURCES;
     DOKAN_LOG_FINE_IRP(RequestContext, "EventContext == NULL");
     DokanFreeCCB(RequestContext, ccb);
+    fileObject->FsContext2 = NULL;
     DokanFCBUnlock(fcb);
     DokanFreeFCB(RequestContext->Vcb, fcb);
     return STATUS_SUCCESS;
@@ -99,6 +100,7 @@ Return Value:
   DOKAN_LOG_FINE_IRP(RequestContext, "UserContext:%X", (ULONG)ccb->UserContext);
 
   DokanFreeCCB(RequestContext, ccb);
+  fileObject->FsContext2 = NULL;
   DokanFCBUnlock(fcb);
   DokanFreeFCB(RequestContext->Vcb, fcb);
 

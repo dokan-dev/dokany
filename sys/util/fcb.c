@@ -667,9 +667,17 @@ VOID DokanDetachConflictingRenameTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
     __in const UNICODE_STRING *NewFileName) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(ExIsResourceAcquiredSharedLite(&SourceFcb->MainResource) == 0);
   PDokanFCB conflictingFcb = DokanLookupFcbByNameLocked(Vcb, NewFileName);
-  if (conflictingFcb == NULL || conflictingFcb == SourceFcb ||
-      conflictingFcb->NextGarbageCollectableFcb.Flink != NULL) {
+  if (conflictingFcb == NULL || conflictingFcb == SourceFcb) {
+    return;
+  }
+  if (conflictingFcb->NextGarbageCollectableFcb.Flink != NULL) {
+    // Collect GC-queued targets here while no FCB locks are held so
+    // DokanRenameFcb never acquires conflictingFcb->MainResource or runs
+    // FsRtlTeardownPerStreamContexts nested under SourceFcb->MainResource.
+    ASSERT(!conflictingFcb->ReplacedByRename);
+    GarbageCollectFCB(Vcb, conflictingFcb, /*RemoveFromTable=*/TRUE);
     return;
   }
   DokanFCBLockRW(conflictingFcb);
@@ -722,8 +730,11 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
   // An Fcb with the same name already exists in the table and needs to be
   // removed to allow the new Fcb to take over.
   if (conflictingFcb->NextGarbageCollectableFcb.Flink) {
+    // DokanDetachConflictingRenameTargetLocked already evicts GC-queued targets
+    // under the same unbroken Vcb->Resource RW hold before Fcb->MainResource is
+    // acquired; keep this only as a defensive fallback.
+    ASSERT(FALSE);
     ASSERT(!conflictingFcb->ReplacedByRename);
-    // The Fcb is pending GC. Force its deletion now.
     GarbageCollectFCB(RequestContext->Vcb, conflictingFcb,
                       /*RemoveFromTable=*/FALSE);
   } else {

@@ -92,12 +92,15 @@ PVOID DokanAllocateFcbAvl(__in struct _RTL_AVL_TABLE* Table,
 // Deallocation callback routine for the AVL table.
 VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 
-// Detaches any live conflicting FCB currently occupying NewFileName in
-// Vcb->FcbTable under that conflicting FCB's exclusive MainResource before
-// DokanRenameFcb locks SourceFcb. Must be called with Vcb->Resource held
-// exclusively and NO FCB locks held so single-FCB lock ordering
-// (Vcb->Resource -> single Fcb->MainResource) is strictly preserved while
-// serializing rename displacement against DokanDispatchCreate.
+// Evicts any GC-queued conflicting FCB (removing it from Vcb->FcbGarbageList
+// and Vcb->FcbTable) or detaches any live conflicting FCB currently occupying
+// NewFileName in Vcb->FcbTable under that conflicting FCB's exclusive
+// MainResource before the caller locks SourceFcb for DokanRenameFcb. Must be
+// called with Vcb->Resource held exclusively and NO FCB locks held so
+// single-FCB lock ordering (Vcb->Resource -> single Fcb->MainResource) is
+// strictly preserved, keeping FsRtlTeardownPerStreamContexts off nested FCB
+// locks while serializing live rename displacement against
+// DokanDispatchCreate.
 VOID DokanDetachConflictingRenameTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
     __in const UNICODE_STRING *NewFileName);

@@ -5048,5 +5048,1329 @@ TEST(PagingAndFcbLockSuite,
   }
 }
 
+constexpr UCHAR kIrpMjQueryInformation = 0x05;
+constexpr UCHAR kIrpMjSetInformation = 0x06;
+constexpr UCHAR kIrpMjQueryVolumeInformation = 0x0A;
+
+constexpr ULONG kFileBasicInfoClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileBasicInformation);
+constexpr ULONG kFileStandardInfoClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileStandardInformation);
+constexpr ULONG kFileAttributeTagInfoClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileAttributeTagInformation);
+constexpr ULONG kFileRenameInfoClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileRenameInformation);
+constexpr ULONG kFileRenameInfoExClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileRenameInformationEx);
+constexpr ULONG kFileFsAttributeInfoClass =
+    static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
+
+constexpr ULONG64 kRawFcbDefaultCtx = 1;
+constexpr ULONG64 kRawFcbRenameCtx = 2;
+constexpr ULONG64 kRawFcbMapCtx = 3;
+constexpr ULONG64 kRawFcbTargetCtxBase = 100;
+
+struct RawFcbReplyBuffer {
+  std::vector<uint64_t> words;
+  ULONG byte_size = 0;
+
+  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+                           ULONG payload_bytes = 0) {
+    constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
+    const size_t total =
+        (std::max)(sizeof(EVENT_INFORMATION),
+                   kBufOffset + static_cast<size_t>(payload_bytes));
+    const size_t word_count =
+        (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+    words.assign(word_count, 0u);
+    byte_size = static_cast<ULONG>(total);
+    auto *reply = reinterpret_cast<EVENT_INFORMATION *>(words.data());
+    reply->StructSize = byte_size;
+    reply->SerialNumber = serial_number;
+    reply->Context = context;
+    reply->BufferLength = payload_bytes;
+    return reply;
+  }
+
+  uint8_t *payload() noexcept {
+    return reinterpret_cast<uint8_t *>(words.data()) +
+           offsetof(EVENT_INFORMATION, Buffer);
+  }
+
+  const void *data() const noexcept { return words.data(); }
+};
+
+struct HeldRawEvent {
+  bool valid = false;
+  ULONG serial = 0;
+  ULONG64 context = 0;
+  std::vector<uint8_t> payload;
+};
+
+struct RawFcbPumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle dispatch_ready;
+  fstest::core::UniqueHandle target_closed;
+  fstest::core::UniqueHandle rename_held;
+  fstest::core::UniqueHandle std_info_held;
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 15000;
+  std::atomic<bool> stop{false};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+  std::atomic<bool> last_timed_out{false};
+  std::atomic<NTSTATUS> trailing_status{STATUS_SUCCESS};
+  std::atomic<bool> trailing_timed_out{false};
+
+  std::mutex mu;
+  bool hold_rename = false;
+  bool hold_std_info = false;
+  LONGLONG map_std_info_eof = kBlockSize;
+  std::wstring tracked_src_key;
+  std::wstring tracked_target_key;
+  ULONG64 last_src_fcb_id = 0;
+  ULONG64 last_target_fcb_id = 0;
+  ULONG64 active_target_ctx = 0;
+  ULONG64 next_target_ctx = kRawFcbTargetCtxBase;
+  int target_open_count = 0;
+  int target_creates_seen = 0;
+  bool track_target_closes = false;
+  HeldRawEvent held_rename_ev;
+  HeldRawEvent held_std_info_ev;
+};
+
+bool InitRawFcbPumpState(RawFcbPumpState *st, fstest::core::UniqueHandle disk,
+                         DWORD timeout_ms) {
+  st->disk = std::move(disk);
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+  st->pump_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->dispatch_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->target_closed.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->rename_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->std_info_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  return st->pump_ready.valid() && st->dispatch_ready.valid() &&
+         st->target_closed.valid() && st->rename_held.valid() &&
+         st->std_info_held.valid();
+}
+
+void FillRawFixedQueryReply(const EVENT_CONTEXT *ev, const void *payload,
+                            ULONG payload_bytes, RawFcbReplyBuffer *reply_buf) {
+  if (ev->Operation.File.BufferLength < payload_bytes) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_INFO_LENGTH_MISMATCH;
+    return;
+  }
+  EVENT_INFORMATION *reply =
+      reply_buf->Reset(ev->SerialNumber, ev->Context, payload_bytes);
+  std::memcpy(reply_buf->payload(), payload, payload_bytes);
+  reply->Status = STATUS_SUCCESS;
+}
+
+void HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
+                        ULONG_PTR bytes_received,
+                        RawFcbReplyBuffer *reply_buf) {
+  ::SetEvent(st->dispatch_ready.get());
+  const ACCESS_MASK desired =
+      ev->Operation.Create.SecurityContext.DesiredAccess;
+  const bool is_self = ev->ProcessId == st->self_pid;
+  ULONG64 ctx = kRawFcbDefaultCtx;
+  bool reject_external = false;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    const bool is_src =
+        !st->tracked_src_key.empty() &&
+        CreateEventMatchesKey(ev, bytes_received, st->tracked_src_key);
+    const bool is_target =
+        !st->tracked_target_key.empty() &&
+        CreateEventMatchesKey(ev, bytes_received, st->tracked_target_key);
+    if (is_target) {
+      ++st->target_creates_seen;
+    }
+    if ((is_src || is_target) && !is_self) {
+      // Prevent unrelated background scanners from pinning a tracked FCB while
+      // the test checks GC-queue eviction or lock-debug contention.
+      reject_external = true;
+    } else if (is_src) {
+      st->last_src_fcb_id = ev->Operation.Create.FcbId;
+      if ((desired & DELETE) != 0u) {
+        ctx = kRawFcbRenameCtx;
+      } else if ((desired & FILE_READ_DATA) != 0u) {
+        ctx = kRawFcbMapCtx;
+      }
+    } else if (is_target) {
+      st->last_target_fcb_id = ev->Operation.Create.FcbId;
+      if (st->track_target_closes) {
+        ctx = st->active_target_ctx;
+        ++st->target_open_count;
+        ::ResetEvent(st->target_closed.get());
+      }
+    }
+  }
+  if (reject_external) {
+    reply_buf->Reset(ev->SerialNumber, kRawFcbDefaultCtx)->Status =
+        STATUS_ACCESS_DENIED;
+    return;
+  }
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
+  reply->Status = STATUS_SUCCESS;
+  reply->Operation.Create.Information =
+      static_cast<ULONG>(fstest::nt::kFileOpened);
+}
+
+bool HandleRawFcbQueryInfo(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
+                           RawFcbReplyBuffer *reply_buf) {
+  const ULONG info_class = ev->Operation.File.FileInformationClass;
+  if (info_class == kFileBasicInfoClass) {
+    fstest::nt::FileBasicInfo info{};
+    info.file_attributes = FILE_ATTRIBUTE_NORMAL;
+    FillRawFixedQueryReply(ev, &info, static_cast<ULONG>(sizeof(info)),
+                           reply_buf);
+    return true;
+  }
+  if (info_class == kFileStandardInfoClass) {
+    LONGLONG eof = kBlockSize;
+    if (ev->Context == kRawFcbMapCtx &&
+        ev->Operation.File.BufferLength >=
+            static_cast<ULONG>(sizeof(fstest::nt::FileStandardInfo))) {
+      bool held = false;
+      {
+        std::lock_guard<std::mutex> lock(st->mu);
+        eof = st->map_std_info_eof;
+        if (st->hold_std_info) {
+          st->hold_std_info = false;
+          st->held_std_info_ev =
+              HeldRawEvent{true, ev->SerialNumber, ev->Context, {}};
+          held = true;
+        }
+      }
+      if (held) {
+        ::SetEvent(st->std_info_held.get());
+        return false;
+      }
+    }
+    fstest::nt::FileStandardInfo info{};
+    info.allocation_size.QuadPart = eof;
+    info.end_of_file.QuadPart = eof;
+    info.number_of_links = 1;
+    FillRawFixedQueryReply(ev, &info, static_cast<ULONG>(sizeof(info)),
+                           reply_buf);
+    return true;
+  }
+  if (info_class == kFileAttributeTagInfoClass) {
+    fstest::nt::FileAttributeTagInfo info{};
+    info.file_attributes = FILE_ATTRIBUTE_NORMAL;
+    FillRawFixedQueryReply(ev, &info, static_cast<ULONG>(sizeof(info)),
+                           reply_buf);
+    return true;
+  }
+  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+      STATUS_NOT_IMPLEMENTED;
+  return true;
+}
+
+void HandleRawFcbQueryVolumeInfo(const EVENT_CONTEXT *ev,
+                                 RawFcbReplyBuffer *reply_buf) {
+  if (ev->Operation.Volume.FsInformationClass != kFileFsAttributeInfoClass) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_NOT_IMPLEMENTED;
+    return;
+  }
+  constexpr wchar_t kFsName[] = L"NTFS";
+  constexpr ULONG kFsNameBytes =
+      static_cast<ULONG>((std::size(kFsName) - 1u) * sizeof(wchar_t));
+  constexpr size_t kNameOffset =
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
+  constexpr ULONG kRequired = static_cast<ULONG>(kNameOffset + kFsNameBytes);
+  if (ev->Operation.Volume.BufferLength < kRequired) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_BUFFER_TOO_SMALL;
+    return;
+  }
+  EVENT_INFORMATION *reply =
+      reply_buf->Reset(ev->SerialNumber, ev->Context, kRequired);
+  fstest::nt::FileFsAttributeInfo header{};
+  header.file_system_attributes =
+      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES;
+  header.maximum_component_name_length = 255;
+  header.file_system_name_length = kFsNameBytes;
+  uint8_t *out = reply_buf->payload();
+  std::memcpy(out, &header, kNameOffset);
+  std::memcpy(out + kNameOffset, kFsName, kFsNameBytes);
+  reply->Status = STATUS_SUCCESS;
+}
+
+bool HandleRawFcbRename(RawFcbPumpState *st, const uint8_t *buf,
+                        ULONG_PTR bytes_received, const EVENT_CONTEXT *ev,
+                        RawFcbReplyBuffer *reply_buf) {
+  const size_t offset = ev->Operation.SetFile.BufferOffset;
+  constexpr size_t kMinRenameBytes =
+      offsetof(DOKAN_RENAME_INFORMATION, FileName);
+  if (offset > bytes_received || bytes_received - offset < kMinRenameBytes) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_INVALID_PARAMETER;
+    return true;
+  }
+  DOKAN_RENAME_INFORMATION wire{};
+  std::memcpy(&wire, buf + offset, kMinRenameBytes);
+  const size_t remaining = bytes_received - offset - kMinRenameBytes;
+  if (wire.FileNameLength == 0u || wire.FileNameLength > remaining ||
+      wire.FileNameLength > UINT16_MAX - sizeof(WCHAR) ||
+      (wire.FileNameLength % sizeof(WCHAR)) != 0u) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_INVALID_PARAMETER;
+    return true;
+  }
+  const uint8_t *name_ptr = buf + offset + kMinRenameBytes;
+  bool held = false;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->hold_rename) {
+      st->hold_rename = false;
+      st->held_rename_ev = HeldRawEvent{
+          true, ev->SerialNumber, ev->Context,
+          std::vector<uint8_t>(name_ptr, name_ptr + wire.FileNameLength)};
+      held = true;
+    }
+  }
+  if (held) {
+    ::SetEvent(st->rename_held.get());
+    return false;
+  }
+  EVENT_INFORMATION *reply =
+      reply_buf->Reset(ev->SerialNumber, ev->Context, wire.FileNameLength);
+  std::memcpy(reply_buf->payload(), name_ptr, wire.FileNameLength);
+  reply->Status = STATUS_SUCCESS;
+  return true;
+}
+
+bool DispatchRawFcbEvent(RawFcbPumpState *st, const uint8_t *buf,
+                         ULONG_PTR bytes_received, const EVENT_CONTEXT *ev,
+                         RawFcbReplyBuffer *reply_buf) {
+  if (ev->MajorFunction == kIrpMjClose) {
+    if (ev->Context >= kRawFcbTargetCtxBase) {
+      std::lock_guard<std::mutex> lock(st->mu);
+      if (ev->Context == st->active_target_ctx && st->target_open_count > 0 &&
+          --st->target_open_count == 0) {
+        ::SetEvent(st->target_closed.get());
+      }
+    }
+    return false;
+  }
+  if (ev->MajorFunction == kIrpMjCreate) {
+    HandleRawFcbCreate(st, ev, bytes_received, reply_buf);
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjQueryInformation) {
+    return HandleRawFcbQueryInfo(st, ev, reply_buf);
+  }
+  if (ev->MajorFunction == kIrpMjQueryVolumeInformation) {
+    HandleRawFcbQueryVolumeInfo(ev, reply_buf);
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjSetInformation &&
+      ev->ProcessId == st->self_pid && ev->Context == kRawFcbRenameCtx) {
+    const ULONG info_class = ev->Operation.SetFile.FileInformationClass;
+    if (info_class == kFileRenameInfoClass ||
+        info_class == kFileRenameInfoExClass) {
+      return HandleRawFcbRename(st, buf, bytes_received, ev, reply_buf);
+    }
+  }
+  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+      STATUS_NOT_IMPLEMENTED;
+  return true;
+}
+
+void RunRawFcbPump(const std::shared_ptr<RawFcbPumpState> &st) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0u);
+  RawFcbReplyBuffer reply_buf;
+  const void *in_ptr = nullptr;
+  ULONG in_size = 0;
+  ::SetEvent(st->pump_ready.get());
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    in_ptr = nullptr;
+    in_size = 0;
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->last_status.store(res.status, std::memory_order_release);
+      }
+      if (res.timed_out) {
+        st->last_timed_out.store(true, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
+    if (DispatchRawFcbEvent(st.get(), out_buf.data(), res.information, ev,
+                            &reply_buf)) {
+      in_ptr = reply_buf.data();
+      in_size = reply_buf.byte_size;
+    }
+  }
+  if (in_ptr != nullptr) {
+    const FsctlOutcome trailing =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
+                         in_size, nullptr, 0, st->timeout_ms);
+    st->trailing_status.store(trailing.status, std::memory_order_release);
+    st->trailing_timed_out.store(trailing.timed_out, std::memory_order_release);
+  }
+}
+
+void WaitForRawFcbDispatch(const std::shared_ptr<RawFcbPumpState> &st,
+                           const std::wstring &nt_prefix,
+                           std::wstring_view probe_name, DWORD timeout_ms) {
+  ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  const std::wstring probe_path = nt_prefix + std::wstring(probe_name);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  NTSTATUS last_status = STATUS_UNSUCCESSFUL;
+  while (::WaitForSingleObject(st->dispatch_ready.get(), 0) != WAIT_OBJECT_0 &&
+         ::GetTickCount64() < deadline) {
+    auto probe = OpenNtObject(probe_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    last_status = probe.status;
+    if (probe.ok()) {
+      probe.value->reset();
+    }
+    if (::WaitForSingleObject(st->dispatch_ready.get(), 0) != WAIT_OBJECT_0) {
+      WaitBoundedMs(10);
+    }
+  }
+  ASSERT_EQ(::WaitForSingleObject(st->dispatch_ready.get(), 0), WAIT_OBJECT_0)
+      << "Raw pump did not observe IRP_MJ_CREATE before timeout; last probe="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+void ExpectRawFcbPumpClean(const RawFcbPumpState &st) {
+  EXPECT_FALSE(st.last_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st.last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st.last_status.load(std::memory_order_acquire));
+  EXPECT_FALSE(st.trailing_timed_out.load(std::memory_order_acquire));
+  const NTSTATUS trailing_st =
+      st.trailing_status.load(std::memory_order_acquire);
+  EXPECT_TRUE(trailing_st == STATUS_SUCCESS ||
+              trailing_st == STATUS_NO_SUCH_DEVICE ||
+              trailing_st == STATUS_DEVICE_REMOVED)
+      << fstest::core::FormatNtStatus(trailing_st);
+}
+
+bool WaitForGcPassCount(std::wstring_view device_name, uint64_t min_passes,
+                        DWORD timeout_ms, std::string *error_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  VolumeMetricsSnapshot snap{};
+  for (;;) {
+    if (!QueryVolumeMetricsRaw(device_name, &snap, timeout_ms, error_out)) {
+      return false;
+    }
+    if (snap.normal_gc_passes >= min_passes) {
+      return true;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      *error_out = "Timed out waiting for normal_gc_passes >= " +
+                   std::to_string(min_passes) + " (got " +
+                   std::to_string(snap.normal_gc_passes) + ")";
+      return false;
+    }
+    WaitBoundedMs(static_cast<DWORD>(std::min<ULONGLONG>(25, deadline - now)));
+  }
+}
+
+// Runs one rename A -> B where B was opened and closed into
+// Vcb->FcbGarbageList. Sets *observed_clean_window = false when the periodic or
+// forced GC ran across the observation window, or when a concurrent open may
+// have resurrected B via DokanGetFCB before rename, so the caller can retry.
+void RunGcTargetRenameAttempt(const std::shared_ptr<RawFcbPumpState> &st,
+                              std::wstring_view device_name,
+                              const std::wstring &nt_prefix,
+                              const std::wstring &src_leaf,
+                              const std::wstring &target_leaf,
+                              const std::wstring &rename_leaf, DWORD timeout_ms,
+                              bool *observed_clean_window) {
+  *observed_clean_window = false;
+  std::string error;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->tracked_src_key = ControllableFs::NormalizeKey(L"\\" + src_leaf);
+    st->tracked_target_key = ControllableFs::NormalizeKey(L"\\" + target_leaf);
+    st->last_src_fcb_id = 0;
+    st->last_target_fcb_id = 0;
+    st->active_target_ctx = st->next_target_ctx++;
+    st->target_open_count = 0;
+    st->target_creates_seen = 0;
+    st->track_target_closes = true;
+    ::ResetEvent(st->target_closed.get());
+  }
+
+  auto ha = OpenNtObject(
+      nt_prefix + src_leaf, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(ha.ok()) << fstest::core::FormatNtStatus(ha.status);
+
+  VolumeMetricsSnapshot before_b{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(device_name, &before_b, timeout_ms, &error))
+      << error;
+
+  auto hb = OpenNtObject(
+      nt_prefix + target_leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(hb.ok()) << fstest::core::FormatNtStatus(hb.status);
+
+  ULONG64 fcb_id_a = 0;
+  ULONG64 fcb_id_b = 0;
+  int target_creates_before_close = 0;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    fcb_id_a = st->last_src_fcb_id;
+    fcb_id_b = st->last_target_fcb_id;
+    target_creates_before_close = st->target_creates_seen;
+  }
+  ASSERT_NE(fcb_id_a, 0u);
+  ASSERT_NE(fcb_id_b, 0u);
+  ASSERT_NE(fcb_id_a, fcb_id_b);
+
+  // DokanDispatchClose calls DokanFreeFCB (scheduling B onto FcbGarbageList)
+  // before queueing the IRP_MJ_CLOSE notification to user mode.
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*hb.value, "gc target B"));
+  ASSERT_EQ(::WaitForSingleObject(st->target_closed.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->track_target_closes = false;
+  }
+  // Allow the GC thread's immediate grace-period-marking pass (Pass 1) to
+  // settle if it was parked in WaitForNewFcbGarbage before snapshotting.
+  WaitBoundedMs(25);
+
+  VolumeMetricsSnapshot before_rename{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(device_name, &before_rename, timeout_ms, &error))
+      << error;
+  if (before_rename.fcb_deletions != before_b.fcb_deletions) {
+    ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*ha.value, "gc src A"));
+    return;
+  }
+
+  const auto rn =
+      fstest::core::SetRenameInfo(ha.value->get(), rename_leaf, nullptr,
+                                  /*replace_if_exists=*/true);
+  ASSERT_EQ(rn.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rn.status);
+
+  VolumeMetricsSnapshot after_rename{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(device_name, &after_rename, timeout_ms, &error))
+      << error;
+
+  const auto queried_name = fstest::core::QueryFileNameInfo(ha.value->get());
+  ASSERT_EQ(queried_name.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(queried_name.status);
+  ASSERT_TRUE(queried_name.value.has_value());
+  EXPECT_EQ(*queried_name.value, L"\\" + rename_leaf);
+
+  // Re-open the destination while A stays open to confirm A replaced B in
+  // Vcb->FcbTable rather than resurrecting B or leaving a stale slot.
+  bool target_create_raced = false;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    target_create_raced =
+        st->target_creates_seen != target_creates_before_close;
+    st->last_target_fcb_id = 0;
+  }
+  auto h_reopen = OpenNtObject(
+      nt_prefix + rename_leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h_reopen.ok()) << fstest::core::FormatNtStatus(h_reopen.status);
+  ULONG64 reopen_fcb_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    reopen_fcb_id = st->last_target_fcb_id;
+  }
+  EXPECT_EQ(reopen_fcb_id, fcb_id_a);
+  EXPECT_NE(reopen_fcb_id, fcb_id_b);
+
+  ASSERT_NO_FATAL_FAILURE(
+      CloseHandleExpectSuccess(&*h_reopen.value, "gc reopen"));
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*ha.value, "gc src A"));
+
+  // Even rejected external opens call DokanGetFCB (cancelling B's GC entry)
+  // before reaching user mode; retry if any target create was pulled after hb
+  // started closing, or if an unpulled DokanGetFCB cancelled GC before rename.
+  if (after_rename.normal_gc_passes != before_rename.normal_gc_passes ||
+      after_rename.forced_gc_passes != before_rename.forced_gc_passes ||
+      target_create_raced ||
+      (after_rename.fcb_deletions == before_rename.fcb_deletions &&
+       after_rename.fcb_gc_cancellations != before_b.fcb_gc_cancellations)) {
+    return;
+  }
+  EXPECT_GE(after_rename.fcb_deletions, before_rename.fcb_deletions + 1u);
+  *observed_clean_window = true;
+}
+
+// Verifies renaming A -> B over a closed target B queued in Vcb->FcbGarbageList
+// (FcbGarbageCollectionIntervalMs = 5000) synchronously evicts B
+// (RemoveFromTable=TRUE), updates FileNameInformation (including a
+// case-differing target), and installs A at B's FcbTable slot. On Release
+// (!DBG) builds these post-rename checks verify the functional contract only;
+// the pre-SourceFcb->MainResource single-FCB lock ordering is enforced on
+// Debug (DBG) drivers by the ASSERTs in
+// DokanDetachConflictingRenameTargetLocked and DokanRenameFcb (Driver Verifier
+// Deadlock Detection 0x00000020 does not monitor ERESOURCE, and no reverse B ->
+// A edge exists here).
+TEST(PagingAndFcbLockSuite, RenameOverGcQueuedTargetEvictsImmediately) {
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/5000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  auto pump_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                /*create_options=*/0);
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+
+  auto st = std::make_shared<RawFcbPumpState>();
+  ASSERT_TRUE(
+      InitRawFcbPumpState(st.get(), std::move(*pump_disk.value), timeout_ms));
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard release_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+  ASSERT_TRUE(pump.Start([st] { RunRawFcbPump(st); }));
+
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForRawFcbDispatch(st, nt_prefix, L"gc_probe.bin", timeout_ms));
+  // Open and close a dedicated warmup file in case an incidental background
+  // IRP_MJ_CREATE signaled dispatch_ready before WaitForRawFcbDispatch opened
+  // gc_probe.bin and kept its handle open. FcbGarbageCollectorThread starts its
+  // periodic SynchronizationTimer with a zero initial due time; wait for two
+  // passes to consume that initial signal so subsequent targets get the full
+  // 5000 ms GC window.
+  {
+    auto warmup = OpenNtObject(
+        nt_prefix + L"gc_warmup.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(warmup.ok()) << fstest::core::FormatNtStatus(warmup.status);
+    ASSERT_NO_FATAL_FAILURE(
+        CloseHandleExpectSuccess(&*warmup.value, "gc warmup"));
+  }
+  ASSERT_TRUE(
+      WaitForGcPassCount(session.info().device_name, 2u, timeout_ms, &error))
+      << error;
+
+  for (int round = 0; round < 3; ++round) {
+    bool observed = false;
+    for (int attempt = 0; attempt < 4 && !observed; ++attempt) {
+      const std::wstring tag =
+          std::to_wstring(round) + L"_" + std::to_wstring(attempt);
+      SCOPED_TRACE("round=" + std::to_string(round) +
+                   " attempt=" + std::to_string(attempt));
+      const std::wstring src_leaf = L"gc_src_" + tag + L".bin";
+      const std::wstring target_leaf = L"gc_target_" + tag + L".bin";
+      const std::wstring rename_leaf =
+          (round == 1) ? (L"GC_TARGET_" + tag + L".BIN") : target_leaf;
+      ASSERT_NO_FATAL_FAILURE(RunGcTargetRenameAttempt(
+          st, session.info().device_name, nt_prefix, src_leaf, target_leaf,
+          rename_leaf, timeout_ms, &observed));
+    }
+    EXPECT_TRUE(observed)
+        << "Did not observe a clean GC-eviction rename window in round "
+        << round;
+  }
+
+  release_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ExpectRawFcbPumpClean(*st);
+  ASSERT_TRUE(release_guard.released);
+  slot_guard.Disarm();
+}
+
+struct ScopedEventLog {
+  HANDLE handle = nullptr;
+  explicit ScopedEventLog(HANDLE h) noexcept : handle(h) {}
+  ~ScopedEventLog() {
+    if (handle != nullptr) {
+      ::CloseEventLog(handle);
+    }
+  }
+  ScopedEventLog(const ScopedEventLog &) = delete;
+  ScopedEventLog &operator=(const ScopedEventLog &) = delete;
+};
+
+bool ReadEventLogChunk(HANDLE log, std::vector<uint8_t> *buf,
+                       DWORD *bytes_read_out, bool *eof_out) {
+  *bytes_read_out = 0;
+  *eof_out = false;
+  constexpr DWORD kFlags = EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ;
+  DWORD min_needed = 0;
+  if (::ReadEventLogW(log, kFlags, 0, buf->data(),
+                      static_cast<DWORD>(buf->size()), bytes_read_out,
+                      &min_needed) != FALSE) {
+    return true;
+  }
+  const DWORD err = ::GetLastError();
+  if (err == ERROR_HANDLE_EOF) {
+    *eof_out = true;
+    return true;
+  }
+  if (err != ERROR_INSUFFICIENT_BUFFER || min_needed == 0u) {
+    return false;
+  }
+  buf->resize(min_needed);
+  return ::ReadEventLogW(log, kFlags, 0, buf->data(),
+                         static_cast<DWORD>(buf->size()), bytes_read_out,
+                         &min_needed) != FALSE;
+}
+
+bool QueryLatestSystemEventRecord(DWORD *record_out, DWORD *error_out) {
+  *record_out = 0;
+  ScopedEventLog log(::OpenEventLogW(nullptr, L"System"));
+  if (log.handle == nullptr) {
+    *error_out = ::GetLastError();
+    return false;
+  }
+  std::vector<uint8_t> buf(64u * 1024u, 0u);
+  DWORD bytes_read = 0;
+  bool eof = false;
+  if (!ReadEventLogChunk(log.handle, &buf, &bytes_read, &eof)) {
+    *error_out = ::GetLastError();
+    return false;
+  }
+  if (!eof && bytes_read >= sizeof(EVENTLOGRECORD)) {
+    EVENTLOGRECORD rec{};
+    std::memcpy(&rec, buf.data(), sizeof(rec));
+    *record_out = rec.RecordNumber;
+  }
+  return true;
+}
+
+void InspectEventLogRecordStrings(const uint8_t *rec_bytes,
+                                  const EVENTLOGRECORD &rec, bool *saw_no_name,
+                                  bool *saw_leaked_name) {
+  if (rec.NumStrings == 0 || rec.StringOffset < sizeof(EVENTLOGRECORD) ||
+      rec.StringOffset >= rec.Length) {
+    return;
+  }
+  constexpr std::wstring_view kNoNamePrefix =
+      L"Stuck trying to lock \"<no name>\"";
+  constexpr std::wstring_view kWarnPrefix = L"Stuck trying to lock \"";
+  constexpr std::wstring_view kTestNameMarker = L"lock_warn_";
+  const size_t avail_bytes = rec.Length - rec.StringOffset;
+  const size_t avail_chars = avail_bytes / sizeof(wchar_t);
+  if (avail_chars == 0u) {
+    return;
+  }
+  std::wstring slab(avail_chars, L'\0');
+  std::memcpy(slab.data(), rec_bytes + rec.StringOffset,
+              avail_chars * sizeof(wchar_t));
+  size_t pos = 0;
+  for (WORD i = 0; i < rec.NumStrings && pos < slab.size(); ++i) {
+    const size_t nul = slab.find(L'\0', pos);
+    const size_t end = (nul == std::wstring::npos) ? slab.size() : nul;
+    const std::wstring_view str(slab.data() + pos, end - pos);
+    if (str.find(kNoNamePrefix) != std::wstring_view::npos) {
+      *saw_no_name = true;
+    }
+    if (str.find(kWarnPrefix) != std::wstring_view::npos &&
+        str.find(kTestNameMarker) != std::wstring_view::npos) {
+      *saw_leaked_name = true;
+    }
+    pos = (nul == std::wstring::npos) ? slab.size() : (nul + 1u);
+  }
+}
+
+bool ScanSystemEventLogForLockWarn(DWORD after_record, bool *saw_no_name,
+                                   bool *saw_leaked_name, DWORD *error_out) {
+  *error_out = ERROR_SUCCESS;
+  ScopedEventLog log(::OpenEventLogW(nullptr, L"System"));
+  if (log.handle == nullptr) {
+    *error_out = ::GetLastError();
+    return false;
+  }
+  std::vector<uint8_t> buf(64u * 1024u, 0u);
+  for (;;) {
+    DWORD bytes_read = 0;
+    bool eof = false;
+    if (!ReadEventLogChunk(log.handle, &buf, &bytes_read, &eof)) {
+      *error_out = ::GetLastError();
+      return false;
+    }
+    if (eof || bytes_read == 0u) {
+      return true;
+    }
+    size_t offset = 0;
+    while (offset + sizeof(EVENTLOGRECORD) <= bytes_read) {
+      EVENTLOGRECORD rec{};
+      std::memcpy(&rec, buf.data() + offset, sizeof(rec));
+      if (rec.Length < sizeof(EVENTLOGRECORD) ||
+          rec.Length > bytes_read - offset) {
+        *error_out = ERROR_INVALID_DATA;
+        return false;
+      }
+      if (rec.RecordNumber <= after_record) {
+        return true;
+      }
+      InspectEventLogRecordStrings(buf.data() + offset, rec, saw_no_name,
+                                   saw_leaked_name);
+      offset += rec.Length;
+    }
+  }
+}
+
+FsctlOutcome SendHeldStdInfoReply(HANDLE disk, const HeldRawEvent &held,
+                                  LONGLONG end_of_file, DWORD timeout_ms) {
+  RawFcbReplyBuffer reply_buf;
+  fstest::nt::FileStandardInfo info{};
+  info.allocation_size.QuadPart = end_of_file;
+  info.end_of_file.QuadPart = end_of_file;
+  info.number_of_links = 1;
+  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context,
+                                             static_cast<ULONG>(sizeof(info)));
+  std::memcpy(reply_buf.payload(), &info, sizeof(info));
+  reply->Status = STATUS_SUCCESS;
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
+                          reply_buf.byte_size, nullptr, 0, timeout_ms);
+}
+
+FsctlOutcome SendHeldRenameReply(HANDLE disk, const HeldRawEvent &held,
+                                 DWORD timeout_ms,
+                                 NTSTATUS status = STATUS_SUCCESS) {
+  RawFcbReplyBuffer reply_buf;
+  ULONG payload_bytes = 0;
+  if (fstest::nt::NtSuccess(status)) {
+    payload_bytes = static_cast<ULONG>(held.payload.size());
+  }
+  EVENT_INFORMATION *reply =
+      reply_buf.Reset(held.serial, held.context, payload_bytes);
+  if (payload_bytes > 0u) {
+    std::memcpy(reply_buf.payload(), held.payload.data(), payload_bytes);
+  }
+  reply->Status = status;
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
+                          reply_buf.byte_size, nullptr, 0, timeout_ms);
+}
+
+struct QueryWaitResult {
+  fstest::core::UniqueHandle started;
+  fstest::core::UniqueHandle done;
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  std::atomic<ULONGLONG> elapsed_ms{0};
+  std::mutex mu;
+  std::wstring name;
+
+  bool Init() {
+    started.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return started.valid() && done.valid();
+  }
+};
+
+void RunTimedNameQuery(const std::shared_ptr<fstest::core::UniqueHandle> &h,
+                       const std::shared_ptr<QueryWaitResult> &out) {
+  const ULONGLONG t0 = ::GetTickCount64();
+  ::SetEvent(out->started.get());
+  const auto res = fstest::core::QueryFileNameInfo(h->get());
+  out->elapsed_ms.store(::GetTickCount64() - t0, std::memory_order_release);
+  if (res.value.has_value()) {
+    std::lock_guard<std::mutex> lock(out->mu);
+    out->name = *res.value;
+  }
+  out->status.store(res.status, std::memory_order_release);
+  ::SetEvent(out->done.get());
+}
+
+struct DebugLockHandles {
+  std::shared_ptr<fstest::core::UniqueHandle> map_h;
+  std::shared_ptr<fstest::core::UniqueHandle> rename_h;
+  std::shared_ptr<fstest::core::UniqueHandle> query1_h;
+  std::shared_ptr<fstest::core::UniqueHandle> query2_h;
+  std::shared_ptr<fstest::core::UniqueHandle> rename_disk;
+  std::shared_ptr<fstest::core::UniqueHandle> reply_disk;
+};
+
+struct HeldRepliesGuard {
+  std::shared_ptr<RawFcbPumpState> st;
+  HANDLE reply_disk = nullptr;
+  DWORD timeout_ms = 0;
+  bool std_info_pending = false;
+  bool rename_pending = false;
+  HeldRawEvent std_info_ev;
+  HeldRawEvent rename_ev;
+
+  HeldRepliesGuard(std::shared_ptr<RawFcbPumpState> state, HANDLE disk,
+                   DWORD timeout) noexcept
+      : st(std::move(state)), reply_disk(disk), timeout_ms(timeout) {}
+  HeldRepliesGuard(const HeldRepliesGuard &) = delete;
+  HeldRepliesGuard &operator=(const HeldRepliesGuard &) = delete;
+
+  ~HeldRepliesGuard() {
+    HeldRawEvent extra_std_info;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->hold_std_info = false;
+      st->hold_rename = false;
+      st->map_std_info_eof = 0;
+      if (st->held_std_info_ev.valid) {
+        if (!std_info_pending) {
+          std_info_ev = std::move(st->held_std_info_ev);
+          std_info_pending = true;
+        } else {
+          extra_std_info = std::move(st->held_std_info_ev);
+        }
+        st->held_std_info_ev = HeldRawEvent{};
+      }
+      if (!rename_pending && st->held_rename_ev.valid) {
+        rename_ev = std::move(st->held_rename_ev);
+        st->held_rename_ev = HeldRawEvent{};
+        rename_pending = true;
+      }
+    }
+    // Always complete held FileStandardInformation first so NtCreateSection
+    // drops Fcb->MainResource before any waiting rename completion or unmount.
+    // Unwind any unsubmitted rename with STATUS_CANCELLED so
+    // DokanCompleteSetInformation returns before acquiring Vcb/Fcb locks even
+    // if the FileStandardInformation reply could not be delivered.
+    if (std_info_pending && std_info_ev.valid) {
+      static_cast<void>(
+          SendHeldStdInfoReply(reply_disk, std_info_ev, 0, timeout_ms));
+    }
+    if (extra_std_info.valid) {
+      static_cast<void>(
+          SendHeldStdInfoReply(reply_disk, extra_std_info, 0, timeout_ms));
+    }
+    if (rename_pending && rename_ev.valid) {
+      static_cast<void>(SendHeldRenameReply(reply_disk, rename_ev, timeout_ms,
+                                            STATUS_CANCELLED));
+    }
+  }
+};
+
+bool WaitForLockedStdInfoHold(const std::shared_ptr<RawFcbPumpState> &st,
+                              const DebugLockHandles &handles, HANDLE map_done,
+                              DWORD wait_ms, HeldRepliesGuard *guard,
+                              ScopedWorker *query1_worker,
+                              std::shared_ptr<QueryWaitResult> *q1_out) {
+  constexpr DWORD kProbeBlockMs = 150u;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    HANDLE waits[2] = {st->std_info_held.get(), map_done};
+    if (::WaitForMultipleObjects(2, waits, FALSE, wait_ms) != WAIT_OBJECT_0) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      guard->std_info_ev = st->held_std_info_ev;
+      st->held_std_info_ev = HeldRawEvent{};
+    }
+    guard->std_info_pending = guard->std_info_ev.valid;
+    if (!guard->std_info_pending) {
+      return false;
+    }
+    auto q1 = std::make_shared<QueryWaitResult>();
+    if (!q1->Init() || !query1_worker->Start([h = handles.query1_h, q1] {
+          RunTimedNameQuery(h, q1);
+        }) ||
+        ::WaitForSingleObject(q1->started.get(), wait_ms) != WAIT_OBJECT_0) {
+      return false;
+    }
+    if (::WaitForSingleObject(q1->done.get(), kProbeBlockMs) == WAIT_TIMEOUT) {
+      *q1_out = std::move(q1);
+      return true;
+    }
+    // A minifilter queried FileStandardInformation before
+    // DokanFilterCallbackAcquireForCreateSection took MainResource; release it
+    // with a non-zero size and catch the section-creation query under the lock.
+    if (!query1_worker->Join(wait_ms)) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      ::ResetEvent(st->std_info_held.get());
+      st->hold_std_info = true;
+    }
+    const FsctlOutcome rel = SendHeldStdInfoReply(
+        handles.reply_disk->get(), guard->std_info_ev, kBlockSize, wait_ms);
+    if (!rel.succeeded_strict()) {
+      return false;
+    }
+    guard->std_info_pending = false;
+  }
+  return false;
+}
+
+void RunDebugLockContentionRound(const std::shared_ptr<RawFcbPumpState> &st,
+                                 const DebugLockHandles &handles,
+                                 const std::wstring &src_leaf,
+                                 const std::wstring &dst_leaf, DWORD wait_ms) {
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_ack_status =
+      std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_ack_timeout = std::make_shared<std::atomic<bool>>(false);
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto rename_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto q2 = std::make_shared<QueryWaitResult>();
+  ASSERT_TRUE(rename_done->valid() && map_done->valid() && q2->Init());
+
+  ScopedWorker rename_worker(wait_ms);
+  ScopedWorker map_worker(wait_ms);
+  ScopedWorker rename_complete_worker(wait_ms);
+  ScopedWorker query1_worker(wait_ms);
+  ScopedWorker query2_worker(wait_ms);
+  HeldRepliesGuard guard(st, handles.reply_disk->get(), wait_ms);
+
+  // 1. Dispatch rename first and hold its reply so DokanDispatchSetInformation
+  // releases MainResource RO before NtCreateSection takes MainResource RW.
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    ::ResetEvent(st->rename_held.get());
+    st->hold_rename = true;
+  }
+  ASSERT_TRUE(rename_worker.Start([h = handles.rename_h, dst_leaf,
+                                   rename_status, rename_done] {
+    const auto res = fstest::core::SetRenameInfo(h->get(), dst_leaf, nullptr,
+                                                 /*replace_if_exists=*/true);
+    rename_status->store(res.status, std::memory_order_release);
+    ::SetEvent(rename_done->get());
+  }));
+  HANDLE rename_waits[2] = {st->rename_held.get(), rename_done->get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2, rename_waits, FALSE, wait_ms),
+            WAIT_OBJECT_0)
+      << "rename completed before pump held it; status="
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    guard.rename_ev = std::move(st->held_rename_ev);
+    st->held_rename_ev = HeldRawEvent{};
+  }
+  ASSERT_TRUE(guard.rename_ev.valid);
+  guard.rename_pending = true;
+
+  // 2. Hold Fcb->MainResource RW inside NtCreateSection by deferring its
+  // FileStandardInformation query, and confirm query1 blocks on DokanFCBLockRO.
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    ::ResetEvent(st->std_info_held.get());
+    st->map_std_info_eof = kBlockSize;
+    st->hold_std_info = true;
+  }
+  ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle sec(
+        ::CreateFileMappingW(h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    if (!sec.valid()) {
+      map_err->store(::GetLastError(), std::memory_order_release);
+    }
+    ::SetEvent(map_done->get());
+  }));
+  std::shared_ptr<QueryWaitResult> q1;
+  ASSERT_TRUE(WaitForLockedStdInfoHold(st, handles, map_done->get(), wait_ms,
+                                       &guard, &query1_worker, &q1))
+      << "CreateFileMappingW did not hold Fcb->MainResource across "
+         "FileStandardInformation; map_err="
+      << fstest::core::FormatWin32Error(
+             map_err->load(std::memory_order_acquire));
+
+  // 3. Submit the rename completion on a separate disk handle so
+  // DokanCompleteSetInformation blocks on DokanFCBLockRW(fcb) (and swaps/frees
+  // Fcb->FileName.Buffer immediately once MainResource is released).
+  HeldRawEvent rename_ev = guard.rename_ev;
+  const bool rename_complete_started = rename_complete_worker.Start(
+      [disk = handles.rename_disk, rename_ev, wait_ms, rename_ack_status,
+       rename_ack_timeout] {
+        const FsctlOutcome ack =
+            SendHeldRenameReply(disk->get(), rename_ev, wait_ms);
+        rename_ack_timeout->store(ack.timed_out, std::memory_order_release);
+        rename_ack_status->store(ack.status, std::memory_order_release);
+      });
+  if (rename_complete_started) {
+    guard.rename_pending = false;
+  }
+  ASSERT_TRUE(rename_complete_started);
+
+  // 4. Stagger query2 so its 1000 ms DokanLockWarn threshold aligns with the
+  // lock release and concurrent Fcb->FileName.Buffer replacement/free, while
+  // query1 (~1400 ms) and rename_complete (~1250 ms) exceed 1.2 s.
+  WaitBoundedMs(250);
+  ASSERT_TRUE(query2_worker.Start(
+      [h = handles.query2_h, q2] { RunTimedNameQuery(h, q2); }));
+  ASSERT_EQ(::WaitForSingleObject(q2->started.get(), wait_ms), WAIT_OBJECT_0);
+  WaitBoundedMs(1000);
+  EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0), WAIT_TIMEOUT);
+
+  // 5. Release FileStandardInformation with EOF=0 so NtCreateSection cleanly
+  // drops MainResource RW with STATUS_MAPPED_FILE_SIZE_ZERO without leaving a
+  // DataSectionObject behind for the next round (also latch map_std_info_eof=0
+  // in case a post-acquire filter consumed the held query ahead of Mm).
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->map_std_info_eof = 0;
+  }
+  const FsctlOutcome rel = SendHeldStdInfoReply(
+      handles.reply_disk->get(), guard.std_info_ev, /*end_of_file=*/0, wait_ms);
+  if (rel.succeeded_strict()) {
+    guard.std_info_pending = false;
+  }
+  ASSERT_TRUE(rel.succeeded_strict())
+      << fstest::core::FormatNtStatus(rel.status);
+
+  ASSERT_TRUE(map_worker.Join(wait_ms));
+  ASSERT_TRUE(rename_complete_worker.Join(wait_ms));
+  ASSERT_TRUE(rename_worker.Join(wait_ms));
+  ASSERT_TRUE(query1_worker.Join(wait_ms));
+  ASSERT_TRUE(query2_worker.Join(wait_ms));
+
+  EXPECT_EQ(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_FILE_INVALID));
+  EXPECT_FALSE(rename_ack_timeout->load(std::memory_order_acquire));
+  EXPECT_EQ(rename_ack_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_ack_status->load(std::memory_order_acquire));
+  EXPECT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  EXPECT_GE(q1->elapsed_ms.load(std::memory_order_acquire), 1200u);
+
+  const std::wstring want_src = L"\\" + src_leaf;
+  const std::wstring want_dst = L"\\" + dst_leaf;
+  for (const auto &qr : {q1, q2}) {
+    EXPECT_EQ(qr->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               qr->status.load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(qr->mu);
+    EXPECT_TRUE(qr->name == want_src || qr->name == want_dst)
+        << "unexpected name: " << fstest::core::WideToUtf8(qr->name);
+  }
+}
+
+void RunDebugLockRenameBurst(const DebugLockHandles &handles,
+                             const std::wstring &short_leaf,
+                             const std::wstring &long_leaf, DWORD wait_ms) {
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto bad_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  auto bad_name = std::make_shared<std::atomic<bool>>(false);
+  auto saw_long = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto saw_short_after_long = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto reader_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(saw_long->valid() && saw_short_after_long->valid() &&
+              reader_done->valid());
+  const std::wstring want_short = L"\\" + short_leaf;
+  const std::wstring want_long = L"\\" + long_leaf;
+
+  ScopedWorker reader(wait_ms);
+  RaceStopGuard stop_guard{nullptr, stop};
+  ASSERT_TRUE(
+      reader.Start([h = handles.query1_h, stop, bad_status, bad_name, saw_long,
+                    saw_short_after_long, reader_done, want_short, want_long] {
+        bool observed_long = false;
+        while (!stop->load(std::memory_order_acquire)) {
+          const auto res = fstest::core::QueryFileNameInfo(h->get());
+          if (res.status != STATUS_SUCCESS || !res.value.has_value()) {
+            NTSTATUS err = res.status;
+            if (err == STATUS_SUCCESS) {
+              err = STATUS_INFO_LENGTH_MISMATCH;
+            }
+            bad_status->store(err, std::memory_order_release);
+            break;
+          }
+          if (*res.value == want_long) {
+            observed_long = true;
+            ::SetEvent(saw_long->get());
+          } else if (*res.value != want_short) {
+            bad_name->store(true, std::memory_order_release);
+            break;
+          } else if (observed_long) {
+            ::SetEvent(saw_short_after_long->get());
+          }
+        }
+        ::SetEvent(reader_done->get());
+      }));
+
+  for (int i = 0; i < 16; ++i) {
+    const std::wstring &dst = ((i % 2) == 0) ? long_leaf : short_leaf;
+    const auto rn =
+        fstest::core::SetRenameInfo(handles.rename_h->get(), dst, nullptr,
+                                    /*replace_if_exists=*/true);
+    ASSERT_EQ(rn.status, STATUS_SUCCESS)
+        << "iter=" << i << " " << fstest::core::FormatNtStatus(rn.status);
+    // Confirm the reader is actively observing both name transitions before
+    // letting the remaining burst iterations run freely.
+    if (i == 0 || i == 1) {
+      HANDLE waits[2] = {
+          (i == 0) ? saw_long->get() : saw_short_after_long->get(),
+          reader_done->get()};
+      ASSERT_EQ(::WaitForMultipleObjects(2, waits, FALSE, wait_ms),
+                WAIT_OBJECT_0)
+          << "reader did not observe renamed path at iter=" << i << " status="
+          << fstest::core::FormatNtStatus(
+                 bad_status->load(std::memory_order_acquire))
+          << " bad_name=" << bad_name->load(std::memory_order_acquire);
+    }
+  }
+  stop->store(true, std::memory_order_release);
+  ASSERT_TRUE(reader.Join(wait_ms));
+  EXPECT_EQ(bad_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             bad_status->load(std::memory_order_acquire));
+  EXPECT_FALSE(bad_name->load(std::memory_order_acquire));
+}
+
+// Verifies DOKAN_EVENT_DEBUG_LOCK contention (> 1.2 s) on Fcb->MainResource
+// racing concurrent renames that replace and free Fcb->FileName.Buffer invokes
+// DokanLockWarn safely with "<no name>" instead of reading mutable FileName.
+TEST(PagingAndFcbLockSuite, DebugLockContentionRacesConcurrentRename) {
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_DEBUG_LOCK,
+                            /*gc_interval_ms=*/0, wait_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  auto open_disk = [&disk_nt]() {
+    return OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  };
+  auto pump_disk = open_disk();
+  auto rename_disk = open_disk();
+  auto reply_disk = open_disk();
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+  ASSERT_TRUE(rename_disk.ok())
+      << fstest::core::FormatNtStatus(rename_disk.status);
+  ASSERT_TRUE(reply_disk.ok())
+      << fstest::core::FormatNtStatus(reply_disk.status);
+
+  auto st = std::make_shared<RawFcbPumpState>();
+  ASSERT_TRUE(
+      InitRawFcbPumpState(st.get(), std::move(*pump_disk.value), wait_ms));
+
+  ScopedWorker pump(wait_ms);
+  RawSessionStopGuard release_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), wait_ms};
+  ASSERT_TRUE(pump.Start([st] { RunRawFcbPump(st); }));
+
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForRawFcbDispatch(st, nt_prefix, L"lock_probe.bin", wait_ms));
+
+  DWORD baseline_record = 0;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&baseline_record, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  const std::wstring short_leaf = L"lock_warn_a.bin";
+  const std::wstring long_leaf =
+      L"lock_warn_b_extended_name_for_buffer_reallocation_0123456789.bin";
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->tracked_src_key = ControllableFs::NormalizeKey(L"\\" + short_leaf);
+    st->tracked_target_key = ControllableFs::NormalizeKey(L"\\" + long_leaf);
+  }
+  const std::wstring nt_file = nt_prefix + short_leaf;
+  constexpr ULONG kFileOpts =
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+  auto h_map =
+      OpenNtObject(nt_file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   kShareAll, kFileOpts);
+  auto h_rename =
+      OpenNtObject(nt_file, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   kShareAll, kFileOpts);
+  auto h_q1 = OpenNtObject(nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, kFileOpts);
+  auto h_q2 = OpenNtObject(nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, kFileOpts);
+  ASSERT_TRUE(h_map.ok()) << fstest::core::FormatNtStatus(h_map.status);
+  ASSERT_TRUE(h_rename.ok()) << fstest::core::FormatNtStatus(h_rename.status);
+  ASSERT_TRUE(h_q1.ok()) << fstest::core::FormatNtStatus(h_q1.status);
+  ASSERT_TRUE(h_q2.ok()) << fstest::core::FormatNtStatus(h_q2.status);
+
+  DebugLockHandles handles{
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_map.value)),
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_rename.value)),
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_q1.value)),
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_q2.value)),
+      std::make_shared<fstest::core::UniqueHandle>(
+          std::move(*rename_disk.value)),
+      std::make_shared<fstest::core::UniqueHandle>(
+          std::move(*reply_disk.value)),
+  };
+
+  {
+    SCOPED_TRACE("short_to_long");
+    ASSERT_NO_FATAL_FAILURE(RunDebugLockContentionRound(st, handles, short_leaf,
+                                                        long_leaf, wait_ms));
+  }
+  {
+    SCOPED_TRACE("long_to_short");
+    ASSERT_NO_FATAL_FAILURE(RunDebugLockContentionRound(st, handles, long_leaf,
+                                                        short_leaf, wait_ms));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      RunDebugLockRenameBurst(handles, short_leaf, long_leaf, wait_ms));
+
+  // Close handles and release the mount before polling the System Event Log so
+  // an Event Log read stall cannot leave the raw pump idling into timeout_ms.
+  handles.query2_h->reset();
+  handles.query1_h->reset();
+  handles.rename_h->reset();
+  handles.map_h->reset();
+  handles.rename_disk->reset();
+  handles.reply_disk->reset();
+
+  release_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(wait_ms));
+  ExpectRawFcbPumpClean(*st);
+  ASSERT_TRUE(release_guard.released);
+  slot_guard.Disarm();
+
+  bool saw_no_name = false;
+  bool saw_leaked_name = false;
+  bool last_scan_ok = false;
+  DWORD scan_err = ERROR_SUCCESS;
+  const ULONGLONG log_deadline =
+      ::GetTickCount64() + (std::min)(wait_ms, DWORD{5000});
+  for (;;) {
+    last_scan_ok = ScanSystemEventLogForLockWarn(baseline_record, &saw_no_name,
+                                                 &saw_leaked_name, &scan_err);
+    if ((last_scan_ok && saw_no_name) || ::GetTickCount64() >= log_deadline) {
+      break;
+    }
+    WaitBoundedMs(50);
+  }
+  ASSERT_TRUE(last_scan_ok) << fstest::core::FormatWin32Error(scan_err);
+  EXPECT_TRUE(saw_no_name)
+      << "Expected DokanLockWarn System event with \"<no name>\" after >1.2 s "
+         "FCB lock contention";
+  EXPECT_FALSE(saw_leaked_name)
+      << "DokanLockWarn logged mutable FCB FileName instead of \"<no name>\"";
+}
+
 }  // namespace
 }  // namespace dokan_driver_test
