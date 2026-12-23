@@ -20,6 +20,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "fcb.h"
 #include "str.h"
+#include "../core/path_rules.h"
 
 // We must NOT call without VCB lock
 BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
@@ -78,6 +79,30 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
 static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb);
 VOID GarbageCollectFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
                        __in BOOLEAN RemoveFromTable);
+
+static BOOLEAN DokanNameContainsStreamColon(__in const UNICODE_STRING *Name) {
+  return (BOOLEAN)(DokanCoreSearchUtf16Char((const uint16_t *)Name->Buffer,
+                                            Name->Length, (uint16_t)L':') >= 0);
+}
+
+static VOID DokanAccountFcbTableInsertLocked(
+    __inout PDokanVCB Vcb, __in const UNICODE_STRING *FileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  if (Vcb->Dcb->UseAltStream != 0 && DokanNameContainsStreamColon(FileName)) {
+    ++Vcb->StreamFcbCount;
+  }
+}
+
+static VOID DokanAccountFcbTableRemoveLocked(
+    __inout PDokanVCB Vcb, __in const UNICODE_STRING *FileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  if (Vcb->Dcb->UseAltStream != 0 && DokanNameContainsStreamColon(FileName)) {
+    ASSERT(Vcb->StreamFcbCount > 0);
+    if (Vcb->StreamFcbCount > 0) {
+      --Vcb->StreamFcbCount;
+    }
+  }
+}
 
 static BOOLEAN DokanCopyUnicodeStringBuffer(__in const UNICODE_STRING *Source,
                                             __out PUNICODE_STRING Dest) {
@@ -162,12 +187,14 @@ static PDokanFCB DokanReplaceUnlinkedFcbLocked(
   DOKAN_LOG_FINE_IRP(RequestContext,
                      "Replacing unlinked FCB %p with new FCB %p for %wZ",
                      existingFcb, Candidate, &Candidate->FileName);
+  DokanAccountFcbTableRemoveLocked(Vcb, &existingFcb->FileName);
   if (existingFcb->NextGarbageCollectableFcb.Flink != NULL) {
     GarbageCollectFCB(Vcb, existingFcb, /*RemoveFromTable=*/FALSE);
   } else {
     MarkFcbDetachedLocked(Vcb, existingFcb);
   }
   *FcbInTable = Candidate;
+  DokanAccountFcbTableInsertLocked(Vcb, &Candidate->FileName);
   return Candidate;
 }
 
@@ -213,6 +240,7 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
       DokanVCBUnlock(vcb);
       return NULL;
     }
+    DokanAccountFcbTableInsertLocked(vcb, &fcb->FileName);
     DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
                        &fcb->FileName);
   } else if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE) {
@@ -359,6 +387,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
 
   ASSERT(Fcb->UncleanCount == 0);
   ASSERT(Fcb->PendingCreateCount == 0);
+  ASSERT(!Fcb->HasOpenOrPendingCreate);
   ASSERT(Fcb->PendingOverwriteCount == 0);
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
@@ -367,7 +396,9 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   if (DeleteFromTable) {
     BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &Fcb);
     ASSERT(removed);
-    UNREFERENCED_PARAMETER(removed);
+    if (removed) {
+      DokanAccountFcbTableRemoveLocked(Vcb, &Fcb->FileName);
+    }
   }
   if (!IsListEmpty(&Fcb->ReplacedFcbLinks)) {
     RemoveEntryList(&Fcb->ReplacedFcbLinks);
@@ -663,11 +694,414 @@ static PDokanFCB DokanLookupFcbByNameLocked(
   return NULL;
 }
 
+// Removes a live (non-GC-queued) FCB from Vcb->FcbTable and marks it detached
+// on Vcb->ReplacedFcbList under exclusive Vcb->Resource. Unlike in-place
+// rename-target replacement (where DokanRenameFcb overwrites *fcbInTable),
+// callers detaching an FCB without replacing its slot must delete it from
+// Vcb->FcbTable first so DokanReleaseFcbReference (RemoveFromTable =
+// !Fcb->ReplacedByRename) never leaves a dangling pointer in the table.
+//
+// Intentionally does NOT acquire Fcb->MainResource: Fcb->FileName is immutable
+// under Vcb->Resource RW, FcbTable and ReplacedFcbList are guarded solely by
+// Vcb->Resource, RefCount >= 1 cannot drop to 0 without Vcb->Resource RW, and
+// MarkFcbDetachedLocked publishes ReplacedByRename via WriteRelease8 (paired
+// with ReadAcquire8 in DokanDispatchCreate). Avoiding Fcb->MainResource ensures
+// rename completion on a pull thread never blocks or deadlocks behind a live
+// descendant or ADS MainResource held across a user-mode round trip (for
+// example, NtCreateSection awaiting FileStandardInformation in the same IPC
+// reply batch or on a single-threaded mount, or CcFlushCache).
+static BOOLEAN DokanRemoveAndDetachFcbLocked(__in PDokanVCB Vcb,
+                                             __inout PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(!Fcb->ReplacedByRename);
+  ASSERT(Fcb->NextGarbageCollectableFcb.Flink == NULL);
+  if (Fcb->ReplacedByRename) {
+    return FALSE;
+  }
+  BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &Fcb);
+  ASSERT(removed);
+  if (!removed) {
+    return FALSE;
+  }
+  DokanAccountFcbTableRemoveLocked(Vcb, &Fcb->FileName);
+  MarkFcbDetachedLocked(Vcb, Fcb);
+  return TRUE;
+}
+
+static BOOLEAN DokanCanBeStrictPrefixName(
+    __in const UNICODE_STRING *Prefix, __in const UNICODE_STRING *Candidate) {
+  return (BOOLEAN)(Prefix->Buffer != NULL && Candidate->Buffer != NULL &&
+                   Prefix->Length > 0 &&
+                   (Prefix->Length % sizeof(WCHAR)) == 0 &&
+                   (Candidate->Length % sizeof(WCHAR)) == 0 &&
+                   Candidate->Length > Prefix->Length);
+}
+
+static BOOLEAN DokanIsProperDirectoryDescendantName(
+    __in const UNICODE_STRING *DirName,
+    __in const UNICODE_STRING *CandidateName, __in BOOLEAN CaseInsensitive) {
+  if (!DokanCanBeStrictPrefixName(DirName, CandidateName)) {
+    return FALSE;
+  }
+  const size_t dirChars = DirName->Length / sizeof(WCHAR);
+  const size_t candidateChars = CandidateName->Length / sizeof(WCHAR);
+  if (!DokanCoreHasUncBoundary((const uint16_t *)CandidateName->Buffer,
+                               candidateChars,
+                               (const uint16_t *)DirName->Buffer, dirChars)) {
+    return FALSE;
+  }
+  if (CandidateName->Buffer[dirChars] == L':') {
+    // Volume-root alternate data streams (such as "\:ads") reside on "\"
+    // itself rather than beneath it as child entries.
+    return FALSE;
+  }
+  return RtlPrefixUnicodeString(DirName, CandidateName, CaseInsensitive);
+}
+
+static BOOLEAN DokanIsAlternateStreamName(
+    __in const UNICODE_STRING *BaseName,
+    __in const UNICODE_STRING *CandidateName, __in BOOLEAN CaseInsensitive) {
+  if (!DokanCanBeStrictPrefixName(BaseName, CandidateName)) {
+    return FALSE;
+  }
+  const size_t baseChars = BaseName->Length / sizeof(WCHAR);
+  if (CandidateName->Buffer[baseChars] != L':') {
+    return FALSE;
+  }
+  return RtlPrefixUnicodeString(BaseName, CandidateName, CaseInsensitive);
+}
+
+#define DOKAN_RENAME_DETACH_BATCH_SIZE 16
+#define DOKAN_RENAME_SEEK_STACK_CHARS 128
+
+typedef struct _DOKAN_RENAME_EVICT_FILTER {
+  UNICODE_STRING SourceName;
+  UNICODE_STRING DestName;
+  BOOLEAN CaseInsensitive;
+  BOOLEAN EvictSourceDescendants;
+  BOOLEAN EvictSourceAds;
+  BOOLEAN EvictDestAds;
+} DOKAN_RENAME_EVICT_FILTER;
+
+typedef struct _DOKAN_RENAME_PREFIX_QUERY {
+  const UNICODE_STRING *BaseName;
+  PDokanFCB SourceFcb;
+  WCHAR Separator;
+  BOOLEAN CaseInsensitive;
+} DOKAN_RENAME_PREFIX_QUERY;
+
+static BOOLEAN DokanInitRenameEvictFilter(
+    __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *NewFileName,
+    __out DOKAN_RENAME_EVICT_FILTER *Filter) {
+  RtlZeroMemory(Filter, sizeof(*Filter));
+  const BOOLEAN hasResidentStreams =
+      (BOOLEAN)(Vcb->Dcb->UseAltStream != 0 && Vcb->StreamFcbCount > 0);
+  const BOOLEAN isDirectory =
+      (BOOLEAN)(DokanFCBFlagsIsSet(SourceFcb, DOKAN_FILE_DIRECTORY) != 0);
+  if (!isDirectory && !hasResidentStreams) {
+    return FALSE;
+  }
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+  // Same-key renames (no-op, or case-only on case-insensitive mounts) keep the
+  // same AVL key and underlying object identity when SourceFcb is still
+  // attached.
+  if (!SourceFcb->ReplacedByRename &&
+      RtlEqualUnicodeString(&SourceFcb->FileName, NewFileName,
+                            caseInsensitive)) {
+    return FALSE;
+  }
+  const BOOLEAN sourceIsStream =
+      (BOOLEAN)(hasResidentStreams &&
+                DokanNameContainsStreamColon(&SourceFcb->FileName));
+  const BOOLEAN destIsStream =
+      (BOOLEAN)(hasResidentStreams &&
+                DokanNameContainsStreamColon(NewFileName));
+  // Renaming a file's unnamed default stream ("\a" -> "\a:s1") leaves the base
+  // file and its other alternate streams ("\a:s2") in place; only "\a:s1" is
+  // handled as the conflicting rename target.
+  const BOOLEAN isDefaultStreamRename =
+      (BOOLEAN)(!isDirectory && hasResidentStreams && !sourceIsStream &&
+                DokanIsAlternateStreamName(&SourceFcb->FileName, NewFileName,
+                                           caseInsensitive));
+  // A detached SourceFcb no longer owns SourceFcb->FileName in Vcb->FcbTable,
+  // so entries under that key belong to a replacement object.
+  const BOOLEAN evictSource =
+      (BOOLEAN)(!SourceFcb->ReplacedByRename && !isDefaultStreamRename);
+
+  Filter->SourceName = SourceFcb->FileName;
+  Filter->DestName = *NewFileName;
+  Filter->CaseInsensitive = caseInsensitive;
+  Filter->EvictSourceDescendants = (BOOLEAN)(evictSource && isDirectory);
+  Filter->EvictSourceAds =
+      (BOOLEAN)(evictSource && hasResidentStreams && !sourceIsStream);
+  // Also evict stale ADS FCBs under a replaced destination base path (for
+  // example "\b:ads" left GC-queued after "\a" replaces "\b"), while leaving
+  // sibling streams untouched when renaming a named stream onto "::$DATA".
+  Filter->EvictDestAds =
+      (BOOLEAN)(hasResidentStreams && !sourceIsStream && !destIsStream);
+  return (BOOLEAN)(Filter->EvictSourceDescendants || Filter->EvictSourceAds ||
+                   Filter->EvictDestAds);
+}
+
+static BOOLEAN DokanMatchesRenamePrefix(
+    __in const DOKAN_RENAME_PREFIX_QUERY *Query, __in PDokanFCB Candidate) {
+  if (Candidate == Query->SourceFcb) {
+    return FALSE;
+  }
+  if (Query->Separator == L'\\') {
+    return DokanIsProperDirectoryDescendantName(
+        Query->BaseName, &Candidate->FileName, Query->CaseInsensitive);
+  }
+  return DokanIsAlternateStreamName(Query->BaseName, &Candidate->FileName,
+                                    Query->CaseInsensitive);
+}
+
+static ULONG DokanCollectRenamePrefixBatchSeekLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    __in PDokanFCB LookupKey,
+    _Out_writes_to_(Capacity, return) PDokanFCB *Batch, __in ULONG Capacity) {
+  ULONG count = 0;
+  PVOID restartKey = NULL;
+  ULONG deleteCount = 0;
+  ULONG nextFlag = FALSE;
+  PDokanFCB keyPtr = LookupKey;
+  while (count < Capacity) {
+    PDokanFCB *fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableLikeADirectory(
+        &Vcb->FcbTable, /*MatchFunction=*/NULL, /*MatchData=*/NULL, nextFlag,
+        &restartKey, &deleteCount, &keyPtr);
+    if (fcbInTable == NULL) {
+      break;
+    }
+    nextFlag = TRUE;
+    PDokanFCB candidate = *fcbInTable;
+    // Vcb->FcbTable is ordered by RtlCompareUnicodeString (1:1 NLS upcase when
+    // case-insensitive), so all keys sharing LookupKey->FileName form a single
+    // contiguous range starting at the first entry >= LookupKey->FileName.
+    if (!RtlPrefixUnicodeString(&LookupKey->FileName, &candidate->FileName,
+                                Query->CaseInsensitive)) {
+      break;
+    }
+    if (!DokanMatchesRenamePrefix(Query, candidate)) {
+      continue;
+    }
+    Batch[count++] = candidate;
+  }
+  return count;
+}
+
+static ULONG DokanCollectRenamePrefixBatchLinearLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    _Out_writes_to_(Capacity, return) PDokanFCB *Batch, __in ULONG Capacity) {
+  ULONG count = 0;
+  PVOID restartKey = NULL;
+  for (PDokanFCB *fcbInTable =
+           (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+               &Vcb->FcbTable, &restartKey);
+       fcbInTable != NULL && count < Capacity;
+       fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+           &Vcb->FcbTable, &restartKey)) {
+    PDokanFCB candidate = *fcbInTable;
+    if (!DokanMatchesRenamePrefix(Query, candidate)) {
+      continue;
+    }
+    Batch[count++] = candidate;
+  }
+  return count;
+}
+
+static BOOLEAN DokanEvictRenameBatchLocked(__in PDokanVCB Vcb,
+                                           _In_reads_(Count)
+                                               PDokanFCB const *Batch,
+                                           __in ULONG Count) {
+  BOOLEAN removedAny = FALSE;
+  for (ULONG i = 0; i < Count; ++i) {
+    PDokanFCB candidate = Batch[i];
+    if (candidate->NextGarbageCollectableFcb.Flink != NULL) {
+      // GC-queued FCBs have RefCount == 0 and are unreachable while
+      // Vcb->Resource is held exclusively, so GarbageCollectFCB cannot contend
+      // on candidate->MainResource and removes it from both FcbGarbageList and
+      // FcbTable with zero outer FCB locks held.
+      ASSERT(!candidate->ReplacedByRename);
+      GarbageCollectFCB(Vcb, candidate, /*RemoveFromTable=*/TRUE);
+      removedAny = TRUE;
+    } else if (DokanRemoveAndDetachFcbLocked(Vcb, candidate)) {
+      removedAny = TRUE;
+    }
+  }
+  return removedAny;
+}
+
+static VOID DokanEvictRenamePrefixRangeLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    __in_opt PDokanFCB LookupKey) {
+  const UNICODE_STRING *base = Query->BaseName;
+  if (base->Buffer == NULL || base->Length == 0 ||
+      (base->Length % sizeof(WCHAR)) != 0 ||
+      base->Length > MAXUSHORT - sizeof(WCHAR)) {
+    // No even-length UNICODE_STRING can be strictly longer than 65534 bytes.
+    return;
+  }
+
+  const size_t baseChars = base->Length / sizeof(WCHAR);
+  const BOOLEAN alreadyHasSep = (BOOLEAN)(Query->Separator == L'\\' &&
+                                          base->Buffer[baseChars - 1] == L'\\');
+  WCHAR stackBuf[DOKAN_RENAME_SEEK_STACK_CHARS] = {0};
+  PWCHAR heapBuf = NULL;
+  PDokanFCB seekKey = NULL;
+  if (LookupKey != NULL && alreadyHasSep) {
+    LookupKey->FileName = *base;
+    seekKey = LookupKey;
+  } else if (LookupKey != NULL) {
+    const USHORT neededBytes = (USHORT)(base->Length + sizeof(WCHAR));
+    PWCHAR buf = stackBuf;
+    if (neededBytes > sizeof(stackBuf)) {
+      heapBuf = (PWCHAR)DokanAlloc(neededBytes);
+      buf = heapBuf;
+    }
+    if (buf != NULL) {
+      UNICODE_STRING seekName;
+      seekName.Length = 0;
+      seekName.MaximumLength = neededBytes;
+      seekName.Buffer = buf;
+      WCHAR sepChar = Query->Separator;
+      UNICODE_STRING sep = DokanWrapUnicodeString(&sepChar, sizeof(WCHAR));
+      RtlCopyUnicodeString(&seekName, base);
+      if (NT_SUCCESS(RtlAppendUnicodeStringToString(&seekName, &sep))) {
+        LookupKey->FileName = seekName;
+        seekKey = LookupKey;
+      }
+    }
+  }
+
+  // Every GC-queued FCB resides in Vcb->FcbTable, so seeking each prefix range
+  // covers both GC-queued and live entries (alternate streams, closed-handle
+  // section-backed descendants, and descendants that raced open between rename
+  // dispatch and completion) without walking Vcb->FcbGarbageList. Collect into
+  // fixed stack batches and mutate Vcb->FcbTable only after enumeration exits;
+  // fall back to an allocation-free linear scan on OOM.
+  for (;;) {
+    PDokanFCB batch[DOKAN_RENAME_DETACH_BATCH_SIZE];
+    ULONG count =
+        (seekKey != NULL)
+            ? DokanCollectRenamePrefixBatchSeekLocked(
+                  Vcb, Query, seekKey, batch, DOKAN_RENAME_DETACH_BATCH_SIZE)
+            : DokanCollectRenamePrefixBatchLinearLocked(
+                  Vcb, Query, batch, DOKAN_RENAME_DETACH_BATCH_SIZE);
+    if (count == 0) {
+      break;
+    }
+    BOOLEAN removedAny = DokanEvictRenameBatchLocked(Vcb, batch, count);
+    // Vcb->Resource stays held exclusively, so a partial batch already reached
+    // the end of the matching prefix range (or table).
+    if (!removedAny || count < DOKAN_RENAME_DETACH_BATCH_SIZE) {
+      break;
+    }
+  }
+
+  if (heapBuf != NULL) {
+    DokanFree(heapBuf);
+  }
+}
+
+static VOID DokanEvictStaleRenameDescendantFcbsLocked(
+    __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *NewFileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(ExIsResourceAcquiredSharedLite(&SourceFcb->MainResource) == 0);
+
+  DOKAN_RENAME_EVICT_FILTER filter;
+  if (!DokanInitRenameEvictFilter(Vcb, SourceFcb, NewFileName, &filter)) {
+    return;
+  }
+
+  // Allocate directly from the lookaside list (without forcing a full GC pass
+  // via DokanAllocateCandidateFcb); NULL falls back to a linear AVL scan.
+  PDokanFCB lookupKey =
+      (PDokanFCB)ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
+  if (lookupKey != NULL) {
+    RtlZeroMemory(lookupKey, sizeof(DokanFCB));
+  }
+
+  if (filter.EvictSourceDescendants) {
+    DOKAN_RENAME_PREFIX_QUERY query = {&filter.SourceName, SourceFcb, L'\\',
+                                       filter.CaseInsensitive};
+    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+  }
+  if (filter.EvictSourceAds && Vcb->StreamFcbCount > 0) {
+    DOKAN_RENAME_PREFIX_QUERY query = {&filter.SourceName, SourceFcb, L':',
+                                       filter.CaseInsensitive};
+    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+  }
+  if (filter.EvictDestAds && Vcb->StreamFcbCount > 0) {
+    DOKAN_RENAME_PREFIX_QUERY query = {&filter.DestName, SourceFcb, L':',
+                                       filter.CaseInsensitive};
+    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+  }
+
+  if (lookupKey != NULL) {
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, lookupKey);
+  }
+}
+
+BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb) {
+  ASSERT(Vcb != NULL);
+  ASSERT(DirFcb != NULL);
+  if (Vcb == NULL || DirFcb == NULL) {
+    return FALSE;
+  }
+  ASSERT(ExIsResourceAcquiredSharedLite(&DirFcb->MainResource) == 0);
+  if (!DokanFCBFlagsIsSet(DirFcb, DOKAN_FILE_DIRECTORY)) {
+    return FALSE;
+  }
+
+  BOOLEAN hasOpen = FALSE;
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+
+  DokanVCBLockRO(Vcb);
+  PVOID restartKey = NULL;
+  for (PDokanFCB *fcbInTable =
+           (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+               &Vcb->FcbTable, &restartKey);
+       fcbInTable != NULL;
+       fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+           &Vcb->FcbTable, &restartKey)) {
+    PDokanFCB candidate = *fcbInTable;
+    if (candidate == DirFcb ||
+        candidate->NextGarbageCollectableFcb.Flink != NULL) {
+      continue;
+    }
+    // Read the single atomic HasOpenOrPendingCreate flag (maintained under
+    // candidate->MainResource RW) to avoid both a torn (0, 0) read across
+    // overlapping create admission/completion/cleanup and blocking on
+    // candidate->MainResource while holding Vcb->Resource shared.
+    if (ReadAcquire8(
+            (CHAR const volatile *)&candidate->HasOpenOrPendingCreate) ==
+        FALSE) {
+      continue;
+    }
+    if (DokanIsProperDirectoryDescendantName(
+            &DirFcb->FileName, &candidate->FileName, caseInsensitive)) {
+      hasOpen = TRUE;
+      break;
+    }
+  }
+  DokanVCBUnlock(Vcb);
+  return hasOpen;
+}
+
 VOID DokanDetachConflictingRenameTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
     __in const UNICODE_STRING *NewFileName) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
   ASSERT(ExIsResourceAcquiredSharedLite(&SourceFcb->MainResource) == 0);
+  // Evict stale descendants and alternate-stream FCBs before looking up or
+  // marking conflictingFcb detached in place, so non-replacing renames still
+  // evict and every entry in Vcb->FcbTable satisfies !ReplacedByRename during
+  // the scan.
+  DokanEvictStaleRenameDescendantFcbsLocked(Vcb, SourceFcb, NewFileName);
   PDokanFCB conflictingFcb = DokanLookupFcbByNameLocked(Vcb, NewFileName);
   if (conflictingFcb == NULL || conflictingFcb == SourceFcb) {
     return;
@@ -695,7 +1129,9 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     BOOLEAN removed =
         RtlDeleteElementGenericTableAvl(&RequestContext->Vcb->FcbTable, &Fcb);
     ASSERT(removed);
-    UNREFERENCED_PARAMETER(removed);
+    if (removed) {
+      DokanAccountFcbTableRemoveLocked(RequestContext->Vcb, &Fcb->FileName);
+    }
   }
 
   Fcb->FileName = DokanWrapUnicodeString(FileName, FileNameLength);
@@ -715,6 +1151,7 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     return;
   }
   if (newElement) {
+    DokanAccountFcbTableInsertLocked(RequestContext->Vcb, &Fcb->FileName);
     MarkFcbAttachedLocked(RequestContext->Vcb, Fcb);
     return;
   }
@@ -729,6 +1166,8 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
 
   // An Fcb with the same name already exists in the table and needs to be
   // removed to allow the new Fcb to take over.
+  DokanAccountFcbTableRemoveLocked(RequestContext->Vcb,
+                                   &conflictingFcb->FileName);
   if (conflictingFcb->NextGarbageCollectableFcb.Flink) {
     // DokanDetachConflictingRenameTargetLocked already evicts GC-queued targets
     // under the same unbroken Vcb->Resource RW hold before Fcb->MainResource is
@@ -748,6 +1187,7 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
 
   // Reinsert the Fcb with the updated name.
   *fcbInTable = Fcb;
+  DokanAccountFcbTableInsertLocked(RequestContext->Vcb, &Fcb->FileName);
   MarkFcbAttachedLocked(RequestContext->Vcb, Fcb);
 }
 

@@ -92,15 +92,40 @@ PVOID DokanAllocateFcbAvl(__in struct _RTL_AVL_TABLE* Table,
 // Deallocation callback routine for the AVL table.
 VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 
-// Evicts any GC-queued conflicting FCB (removing it from Vcb->FcbGarbageList
-// and Vcb->FcbTable) or detaches any live conflicting FCB currently occupying
-// NewFileName in Vcb->FcbTable under that conflicting FCB's exclusive
-// MainResource before the caller locks SourceFcb for DokanRenameFcb. Must be
-// called with Vcb->Resource held exclusively and NO FCB locks held so
-// single-FCB lock ordering (Vcb->Resource -> single Fcb->MainResource) is
-// strictly preserved, keeping FsRtlTeardownPerStreamContexts off nested FCB
-// locks while serializing live rename displacement against
-// DokanDispatchCreate.
+// Returns TRUE if DirFcb is a directory and Vcb->FcbTable contains any proper
+// descendant FCB (respecting path-component boundaries and the mount's case
+// sensitivity policy) with an open handle (UncleanCount > 0) or an admitted
+// in-flight create (PendingCreateCount > 0), observed via a single ReadAcquire8
+// of HasOpenOrPendingCreate. Intentionally still checks Vcb->FcbTable when
+// DirFcb->ReplacedByRename is TRUE to stay conservative for directories left
+// detached by AVL-node-allocation OOM in DokanRenameFcb. Acquires and releases
+// Vcb->Resource shared without locking any FCB; must be called at PASSIVE_LEVEL
+// with NO FCB locks held.
+BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb);
+
+// Prepares Vcb->FcbTable for renaming SourceFcb to NewFileName before the
+// caller locks SourceFcb for DokanRenameFcb:
+//   1. Evicts GC-queued and removes/detaches live stale descendant FCBs (when
+//      SourceFcb is a directory) and alternate-stream FCBs under SourceFcb's
+//      vacated key and any displaced NewFileName base key (skipping same-key
+//      and same-file stream renames, skipping SourceFcb's old key if SourceFcb
+//      is already detached, and skipping stream checks in O(1) when
+//      Vcb->StreamFcbCount == 0). Live stale descendant/ADS FCBs are removed
+//      from Vcb->FcbTable and marked detached (WriteRelease8) under
+//      Vcb->Resource exclusive WITHOUT acquiring each candidate's MainResource,
+//      so rename completion on a pull thread cannot deadlock behind a candidate
+//      MainResource held across a user-mode round trip (e.g. NtCreateSection or
+//      CcFlushCache).
+//   2. Evicts any GC-queued conflicting FCB (removing it from
+//      Vcb->FcbGarbageList and Vcb->FcbTable) or detaches any live conflicting
+//      FCB currently occupying NewFileName in Vcb->FcbTable under that
+//      conflicting FCB's exclusive MainResource (leaving its AVL slot for
+//      in-place replacement by DokanRenameFcb).
+// Must be called at PASSIVE_LEVEL with Vcb->Resource held exclusively and NO
+// FCB locks held so single-FCB lock ordering (Vcb->Resource -> single
+// Fcb->MainResource) is strictly preserved, keeping
+// FsRtlTeardownPerStreamContexts off nested FCB locks while serializing live
+// conflicting-target displacement against DokanDispatchCreate.
 VOID DokanDetachConflictingRenameTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
     __in const UNICODE_STRING *NewFileName);

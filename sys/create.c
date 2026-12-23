@@ -715,6 +715,7 @@ static NTSTATUS DokanPrepareAndAdmitCreate(
   if (!Ccb->PendingCreateCounted) {
     ++Fcb->PendingCreateCount;
     Ccb->PendingCreateCounted = TRUE;
+    DokanUpdateFcbOpenOrPendingCreateLocked(Fcb);
   }
 
   // Serialize concurrent SyncTypeCreateSection attempts and non-paging write
@@ -1686,6 +1687,7 @@ static VOID DokanFinalizeSuccessfulCreate(
   }
 
   InterlockedIncrement(&Fcb->UncleanCount);
+  ASSERT(Ccb->PendingCreateCounted);
   DokanReleasePendingCreateIfCounted(Ccb);
   DokanHandleCreateCompletionMetadataAndNotify(
       RequestContext, Fcb, Ccb, OrigDisposition, OpenTargetDirectory);

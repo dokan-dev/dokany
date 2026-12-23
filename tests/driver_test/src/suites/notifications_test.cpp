@@ -2736,19 +2736,13 @@ void WaitForSentinelNotify(HANDLE watch_h, bool subtree, DWORD filter,
 struct WatchEntrySpec {
   std::wstring rel_dir;
   bool subtree = false;
-  std::wstring sentinel_prefix;
-  bool check_sentinel = true;
 };
 
 struct RenameRaceSpec {
   const char *label = "";
   std::wstring name_a;
   std::wstring name_b;
-  std::vector<std::wstring> extra_dirs;
-  std::wstring notify_subpath;
-  std::wstring extra_mut_file;
   std::vector<WatchEntrySpec> watches;
-  std::wstring sentinel_subpath;
   std::wstring sentinel_stem;
   bool allow_torn_shrink_prefix = false;
 };
@@ -2867,32 +2861,25 @@ void VerifyPostRaceSentinels(
   std::vector<std::wstring> prior_leaves;
   const DWORD neg_ms = GetTestConfig().negative_wait_ms;
   for (size_t i = 0; i < watch_handles.size(); ++i) {
-    if (!spec.watches[i].check_sentinel) {
-      continue;
-    }
     SCOPED_TRACE("watcher=" + std::to_string(i) + " (" +
                  WideToUtf8(spec.watches[i].rel_dir) +
                  ", subtree=" + (watch_subtrees[i] ? "true" : "false") + ")");
     AllowedNotifySet drain_allowed = allowed_per_watcher[i];
     for (const auto &prior_leaf : prior_leaves) {
-      drain_allowed.names.push_back(spec.watches[i].sentinel_prefix +
-                                    prior_leaf);
+      drain_allowed.names.push_back(prior_leaf);
     }
     const std::wstring leaf =
         spec.sentinel_stem + L"_" + std::to_wstring(i) + L".txt";
-    const std::wstring sentinel_full =
-        mount.Path(spec.name_b + spec.sentinel_subpath + L"\\" + leaf);
-    const std::wstring expected_name = spec.watches[i].sentinel_prefix + leaf;
+    const std::wstring sentinel_full = mount.Path(spec.name_b + L"\\" + leaf);
     EXPECT_NO_FATAL_FAILURE(
         WaitForSentinelNotify(watch_handles[i]->get(), watch_subtrees[i],
                               FILE_NOTIFY_CHANGE_FILE_NAME, inst, sentinel_full,
-                              expected_name, drain_allowed, timeout_ms));
+                              leaf, drain_allowed, timeout_ms));
     // Verify silence on the pre-rename directory name immediately after
     // draining watcher i (before iteration i + 1 emits another sentinel under
     // spec.name_b that FsRtl would buffer into disarmed sibling handles).
-    const std::wstring stale_full =
-        mount.Path(spec.name_a + spec.sentinel_subpath + L"\\stale_old_" +
-                   std::to_wstring(i) + L".txt");
+    const std::wstring stale_full = mount.Path(spec.name_a + L"\\stale_old_" +
+                                               std::to_wstring(i) + L".txt");
     EXPECT_NO_FATAL_FAILURE(AssertNoNotify(
         watch_handles[i]->get(), watch_subtrees[i],
         FILE_NOTIFY_CHANGE_FILE_NAME, neg_ms, [&] {
@@ -2919,14 +2906,8 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
 
   auto fs = ControllableFs::Create(L"NotifyRenRace");
   fs->SeedDirectory(L"\\" + spec.name_a);
-  for (const auto &d : spec.extra_dirs) {
-    fs->SeedDirectory(L"\\" + d);
-  }
   fs->SeedDirectory(L"\\" + sib_dir);
   fs->SeedFile(L"\\" + sib_file, {'s'});
-  if (!spec.extra_mut_file.empty()) {
-    fs->SeedFile(L"\\" + spec.extra_mut_file, {'l'});
-  }
 
   ScopedMount mount;
   std::string error;
@@ -2954,15 +2935,6 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
       kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   ASSERT_TRUE(sib_h->valid()) << FormatWin32Error(::GetLastError());
 
-  std::shared_ptr<UniqueHandle> extra_mut_h;
-  if (!spec.extra_mut_file.empty()) {
-    extra_mut_h = std::make_shared<UniqueHandle>(
-        ::CreateFileW(mount.Path(spec.extra_mut_file).c_str(),
-                      FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    ASSERT_TRUE(extra_mut_h->valid()) << FormatWin32Error(::GetLastError());
-  }
-
   auto raw_notify_h1 = std::make_shared<UniqueHandle>();
   auto raw_notify_h2 = std::make_shared<UniqueHandle>();
   ASSERT_TRUE(
@@ -2972,12 +2944,9 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
       OpenRawNotifyHandle(mount.mount_point(), raw_notify_h2.get(), &error))
       << error;
 
-  const std::wstring rel_a =
-      spec.name_a + spec.notify_subpath + L"\\" + long_leaf;
-  const std::wstring rel_b =
-      spec.name_b + spec.notify_subpath + L"\\" + long_leaf;
-  const std::wstring rel_a_alt =
-      spec.name_a + spec.notify_subpath + L"\\" + long_leaf_alt;
+  const std::wstring rel_a = spec.name_a + L"\\" + long_leaf;
+  const std::wstring rel_b = spec.name_b + L"\\" + long_leaf;
+  const std::wstring rel_a_alt = spec.name_a + L"\\" + long_leaf_alt;
   const std::wstring full_a = mount.Path(rel_a);
   const std::wstring full_b = mount.Path(rel_b);
   const std::wstring full_a_alt = mount.Path(rel_a_alt);
@@ -3008,15 +2977,11 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
 
   std::vector<AllowedNotifySet> allowed_per_watcher;
   allowed_per_watcher.reserve(spec.watches.size());
-  const std::wstring mut_leaf =
-      spec.extra_mut_file.empty()
-          ? std::wstring{}
-          : spec.extra_mut_file.substr(spec.extra_mut_file.rfind(L'\\') + 1);
   for (const auto &w : spec.watches) {
     AllowedNotifySet allowed;
     allowed.action_mask = kActionMask1To5;
-    allowed.names.push_back(w.sentinel_prefix + long_leaf);
-    allowed.names.push_back(w.sentinel_prefix + long_leaf_alt);
+    allowed.names.push_back(long_leaf);
+    allowed.names.push_back(long_leaf_alt);
     if (w.rel_dir == spec.name_a) {
       allowed.names.push_back(L"f.txt");
       if (spec.allow_torn_shrink_prefix) {
@@ -3026,19 +2991,17 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
         // FsRtlNotifyFullReportChange slices past name_a + "_" and leaves
         // name_b's tail on spec.name_b notifications. Allow only that exact
         // suffix here so obj_name_invalid/invalid_param, framing errors, bad
-        // actions, sibling leaks, and sentinel misses stay unmasked; the
-        // *NotifyRejectsTornNames tests enforce exact names under GAP-33.
+        // actions, sibling leaks, and sentinel misses stay unmasked;
+        // WatchedDirectoryRenameNotifyRejectsTornNames enforces exact names
+        // under GAP-33.
         ASSERT_GT(spec.name_b.size(), spec.name_a.size() + 1u);
         ASSERT_EQ(spec.name_b.compare(0, spec.name_a.size(), spec.name_a), 0);
         ASSERT_EQ(spec.name_b[spec.name_a.size()], L'_');
         const std::wstring torn_prefix =
             spec.name_b.substr(spec.name_a.size() + 1u) + L"\\";
-        allowed.names.push_back(torn_prefix + w.sentinel_prefix + long_leaf);
+        allowed.names.push_back(torn_prefix + long_leaf);
         allowed.names.push_back(torn_prefix + L"f.txt");
       }
-    }
-    if (!mut_leaf.empty()) {
-      allowed.names.push_back(w.sentinel_prefix + mut_leaf);
     }
     allowed_per_watcher.push_back(std::move(allowed));
   }
@@ -3049,13 +3012,9 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
     RunWatcherPumpLoop(st, watch_handles, watch_subtrees, allowed_per_watcher);
   }));
 
-  std::vector<bool> check_sentinels;
-  check_sentinels.reserve(spec.watches.size());
-  for (const auto &w : spec.watches) {
-    check_sentinels.push_back(w.check_sentinel);
-  }
+  const size_t watch_count = spec.watches.size();
   workers.emplace_back(timeout_ms);
-  ASSERT_TRUE(workers.back().Start([st, rename_h, nt_a, nt_b, check_sentinels,
+  ASSERT_TRUE(workers.back().Start([st, rename_h, nt_a, nt_b, watch_count,
                                     target_renames, wall_cap_ms] {
     auto done = MakeScopeExit([&] { st->stop->Trigger(); });
     if (!st->barrier->ArriveAndWait()) {
@@ -3073,17 +3032,15 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
       }
       st->renames.fetch_add(1, std::memory_order_release);
     }
-    const int done_renames = st->renames.load(std::memory_order_acquire);
     static_cast<void>(WaitUntilCondition(&st->errors, deadline, [&] {
       if (st->dokan_notifies.load(std::memory_order_acquire) < 1 ||
           st->raw_notifies.load(std::memory_order_acquire) < 1 ||
           st->fs_ops.load(std::memory_order_acquire) < 1) {
         return false;
       }
-      for (size_t i = 0; i < check_sentinels.size(); ++i) {
-        if ((check_sentinels[i] || done_renames >= 2) &&
-            st->watch_completions_by_idx[i]->load(std::memory_order_acquire) <
-                1) {
+      for (size_t i = 0; i < watch_count; ++i) {
+        if (st->watch_completions_by_idx[i]->load(std::memory_order_acquire) <
+            1) {
           return false;
         }
       }
@@ -3148,7 +3105,7 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
   }
 
   workers.emplace_back(timeout_ms);
-  ASSERT_TRUE(workers.back().Start([st, sib_h, extra_mut_h, sib_mut_prefix] {
+  ASSERT_TRUE(workers.back().Start([st, sib_h, sib_mut_prefix] {
     if (!st->barrier->ArriveAndWait()) {
       return;
     }
@@ -3157,10 +3114,7 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
       FILE_BASIC_INFO basic{};
       basic.FileAttributes =
           ((seq % 2) == 0) ? FILE_ATTRIBUTE_ARCHIVE : FILE_ATTRIBUTE_NORMAL;
-      HANDLE target = (extra_mut_h != nullptr && (seq % 2) == 1)
-                          ? extra_mut_h->get()
-                          : sib_h->get();
-      if (::SetFileInformationByHandle(target, FileBasicInfo, &basic,
+      if (::SetFileInformationByHandle(sib_h->get(), FileBasicInfo, &basic,
                                        sizeof(basic)) == FALSE) {
         st->errors.Add("SetFileInformationByHandle(FileBasicInfo) failed: " +
                        FormatWin32Error(::GetLastError()));
@@ -3220,11 +3174,9 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
   EXPECT_GE(st->raw_notifies.load(std::memory_order_relaxed), 1);
   EXPECT_GE(st->fs_ops.load(std::memory_order_relaxed), 1);
   for (size_t i = 0; i < spec.watches.size(); ++i) {
-    if (spec.watches[i].check_sentinel || completed_renames >= 2) {
-      EXPECT_GE(
-          st->watch_completions_by_idx[i]->load(std::memory_order_relaxed), 1)
-          << "watcher " << i << " saw zero completions";
-    }
+    EXPECT_GE(st->watch_completions_by_idx[i]->load(std::memory_order_relaxed),
+              1)
+        << "watcher " << i << " saw zero completions";
   }
   EXPECT_EQ(completed_renames % 2, 1)
       << "Expected race to finish on renamed directory "
@@ -3239,9 +3191,6 @@ void RunDirectoryRenameNotifyRace(const RenameRaceSpec &spec) {
 
   raw_notify_h2->reset();
   raw_notify_h1->reset();
-  if (extra_mut_h != nullptr) {
-    extra_mut_h->reset();
-  }
   sib_h->reset();
   rename_h->reset();
   watch_handles.clear();
@@ -3257,35 +3206,10 @@ RenameRaceSpec MakeWatchedDirRenameRaceSpec(const char *label,
   spec.name_a = L"watch_a";
   spec.name_b = L"watch_a_" + std::wstring(180, L'b');
   spec.watches = {
-      {L"watch_a", /*subtree=*/false, L""},
-      {L"watch_a", /*subtree=*/true, L""},
+      {L"watch_a", /*subtree=*/false},
+      {L"watch_a", /*subtree=*/true},
   };
   spec.sentinel_stem = L"after_watch_rename";
-  spec.allow_torn_shrink_prefix = allow_torn_shrink_prefix;
-  return spec;
-}
-
-RenameRaceSpec MakeAncestorDirRenameRaceSpec(const char *label,
-                                             bool allow_torn_shrink_prefix) {
-  RenameRaceSpec spec;
-  spec.label = label;
-  spec.name_a = L"anc_a";
-  spec.name_b = L"anc_a_" + std::wstring(180, L'b');
-  spec.extra_dirs = {L"anc_a\\sub"};
-  spec.notify_subpath = L"\\sub";
-  spec.extra_mut_file = L"anc_a\\sub\\leaf_" + std::wstring(36, L'l') + L".txt";
-  spec.watches = {
-      {L"anc_a", /*subtree=*/true, L"sub\\", /*check_sentinel=*/true},
-      // NTFS STATUS_ACCESS_DENIED rejection for open-descendant renames is
-      // enforced separately in
-      // AncestorDirectoryRenameWithOpenDescendantRejected (GAP-17); keep
-      // sentinel delivery scoped to the ancestor watcher here while descendant
-      // FCB paths stay stale under the pre-fix allow path.
-      {L"anc_a\\sub", /*subtree=*/false, L"", /*check_sentinel=*/false},
-      {L"anc_a\\sub", /*subtree=*/true, L"", /*check_sentinel=*/false},
-  };
-  spec.sentinel_subpath = L"\\sub";
-  spec.sentinel_stem = L"after_anc_rename";
   spec.allow_torn_shrink_prefix = allow_torn_shrink_prefix;
   return spec;
 }
@@ -3310,31 +3234,6 @@ TEST(NotificationSuite, WatchedDirectoryRenameRacesConcurrentNotify) {
 TEST(NotificationSuite, WatchedDirectoryRenameNotifyRejectsTornNames) {
   RunDirectoryRenameNotifyRace(MakeWatchedDirRenameRaceSpec(
       "WatchedDirectoryRenameNotifyRejectsTornNames",
-      /*allow_torn_shrink_prefix=*/false));
-}
-
-// Exercises the pre-GAP-17 ancestor-directory rename path between short and
-// long paths while both ancestor and descendant watchers stay registered and
-// concurrent notifications and descendant attribute mutations run. Tolerates
-// only the exact shrink-torn prefix here so AV/framing/sentinel checks stay
-// unmasked (strict name check is baselined in
-// AncestorDirectoryRenameNotifyRejectsTornNames under GAP-33). Update or
-// retire alongside GAP-17 once open-descendant renames return
-// STATUS_ACCESS_DENIED (enforced in
-// AncestorDirectoryRenameWithOpenDescendantRejected).
-TEST(NotificationSuite, AncestorDirectoryRenameRacesConcurrentNotify) {
-  RunDirectoryRenameNotifyRace(MakeAncestorDirRenameRaceSpec(
-      "AncestorDirectoryRenameRacesConcurrentNotify",
-      /*allow_torn_shrink_prefix=*/true));
-}
-
-// Strict companion to AncestorDirectoryRenameRacesConcurrentNotify rejecting
-// torn relative names when DokanRenameFcb shrinks fcb->FileName concurrently
-// with FsRtlNotifyFullReportChange (GAP-33). Fold back or retire alongside
-// GAP-33 and GAP-17.
-TEST(NotificationSuite, AncestorDirectoryRenameNotifyRejectsTornNames) {
-  RunDirectoryRenameNotifyRace(MakeAncestorDirRenameRaceSpec(
-      "AncestorDirectoryRenameNotifyRejectsTornNames",
       /*allow_torn_shrink_prefix=*/false));
 }
 
@@ -3443,7 +3342,7 @@ TEST(NotificationSuite,
 // Verifies NTFS [MS-FSA] 2.1.5.15.12 parity: renaming an ancestor directory
 // while descendant directory watcher handles or a descendant file handle stay
 // open must fail with STATUS_ACCESS_DENIED, leave the directory in place, and
-// keep armed watchers delivering under the original path (tracked as GAP-17).
+// keep armed watchers delivering under the original path.
 TEST(NotificationSuite, AncestorDirectoryRenameWithOpenDescendantRejected) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"NotifyAncDesc");

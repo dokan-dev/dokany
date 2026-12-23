@@ -788,6 +788,18 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
         status = STATUS_INVALID_PARAMETER;
         __leave;
       }
+      // Reject directory renames while any descendant has an open handle or
+      // admitted in-flight create ([MS-FSA] 2.1.5.15.12), before flushing or
+      // acquiring any FCB lock.
+      if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY) &&
+          DokanHasOpenDescendantFcb(RequestContext->Vcb, fcb)) {
+        DOKAN_LOG_FINE_IRP(
+            RequestContext,
+            "Rejecting directory rename for FCB=%p: open descendant exists",
+            fcb);
+        status = STATUS_ACCESS_DENIED;
+        __leave;
+      }
       isRename = TRUE;
       /* Flush any opened files before doing a rename
        * of the parent directory or the specific file
