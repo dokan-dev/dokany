@@ -80,13 +80,25 @@ synchronous `IRP_MJ_CREATE` parked waiting for an oplock break
 timeout and triggers host NMI crash capture. The non-canceling slices
 (`OpenRequiringOplockReturnsCannotBreakOplock` and
 `RetriedCreateAfterOplockBreakTimesOut`) remain unbaselined and run live on
-build `26100`; only the two cancellation subtests below are skipped in the
-baseline (and
+build `26100`; only the two create cancellation subtests below are skipped in
+the baseline (and
 `CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess`
 also calls runtime `GTEST_SKIP()` on build `26100`) until `#1496` narrows and
 fixes the hang. The former combined test passed on Windows Server 2016
 (`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2 (`26200`) under
 Driver Verifier. See also `GAP-32` in `tests/fstest/CONFORMANCE_GAPS.md`.
+
+`RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity` hits the same
+build-`26100` (`26100.1742`) hang when canceling an
+`NtSetInformationFile(FileRenameInformation)` IRP (opened with
+`FILE_FLAG_OVERLAPPED`) parked in `FsRtlCheckOplock` via `CancelIoEx` and
+`CancelSynchronousIo`: the test stalls past the 300 s CI idle timeout and
+triggers host NMI crash capture (`MEMORY.DMP` shows 0 contended `ERESOURCE`
+locks and 0 `dokan_driver_test` threads in `dokan3`, with `NotificationThread`
+idle for the full ~306 s interval from test start to NMI). The non-canceling
+`RenameFlagsSuite.OplockParkedRenameResumesWithStagedName` passes on build
+`26100`, and `OplockParkedRenameCancelPreservesFcbIdentity` passes on builds
+`14393`, `17763`, `20348`, and `26300` (Windows 11 26H2) under Driver Verifier.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -94,6 +106,7 @@ Driver Verifier. See also `GAP-32` in `tests/fstest/CONFORMANCE_GAPS.md`.
 
 - `CancelSuite.CancelSynchronousCreateBlockedInOplockBreak` (`dokan_driver`) (`skip_crash`, build `== 26100`)
 - `CancelSuite.CancelSynchronousCreateRacesOplockBreakAck` (`dokan_driver`) (`skip_crash`, build `== 26100`)
+- `RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity` (`dokan_driver`) (`skip_crash`, build `== 26100`)
 
 <!-- markdownlint-enable MD013 -->
 
@@ -114,11 +127,23 @@ and the cancel/reset race subcase of
 `CancelSuite.ResetTimeoutDoesNotMaskCanceledCreate` also call runtime
 `GTEST_SKIP()` on build `26100` for the same reason.
 
+`RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit` exhibits the
+same build-`26100` (`26100.1742`) cancellation stall on a gated
+`NtSetInformationFile(FileRenameInformation)` (opened with
+`FILE_FLAG_OVERLAPPED` and parked inside `MoveFile`): `CancelIoEx` /
+`CancelSynchronousIo` in `CancelRenameWorkerUntilDone` blocks past the 20 s loop
+deadline until the 60 s `CallbackGate` safety timeout releases `MoveFile`,
+completing the rename with `STATUS_SUCCESS` instead of `STATUS_CANCELLED` (see
+also `GAP-03` / `#1498`). It continues to execute live on build `26100` and
+remains strict on builds `14393`, `17763`, `20348`, and `26300` (where it
+passes under Driver Verifier).
+
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousCreateAtGate` (`dokan_driver`) (build `== 26100`)
+- `RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit` (`dokan_driver`) (build `== 26100`)
 
 <!-- markdownlint-enable MD013 -->
 
