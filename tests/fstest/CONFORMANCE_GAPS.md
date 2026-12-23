@@ -541,13 +541,14 @@ empty queries, fill every remaining byte (including an odd trailing byte) on
 `NtQueryDirectoryFile` with `FileIdExtdBothDirectoryInformation` /
 `FileIdBothDirectoryInformation`) populate 64-bit `FileId` and 128-bit
 `FILE_ID_128` values across both `memfs` and `mirror`. However,
-`DokanQueryDirectory` and `DokanCompleteDirectoryControl`
-(`sys/directory.c:118-149, 172-179, 299`) ignore `SL_NO_CURSOR_UPDATE` (`0x10`)
-alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`) (unconditionally advancing
-`ccb->Context`), ignore a new `QueryDirectory.FileName` pattern whenever
-`initial == FALSE` including with `SL_RESTART_SCAN` (replaying the prior scan
-instead of evaluating the new pattern, tracked in #1158), and copy literal `.`
-and `..` patterns into `ccb->SearchPattern` without rejecting them (matched by
+`DokanQueryDirectory`, `DokanAllocateQueryDirectoryEvent`, and
+`DokanCompleteDirectoryControl` (`sys/directory.c`) ignore
+`SL_NO_CURSOR_UPDATE` (`0x10`) alongside `SL_RETURN_SINGLE_ENTRY` (`0x02`)
+(advancing `ccb->Context` on success/overflow), ignore a new
+`QueryDirectory.FileName` pattern once a pattern or `DOKAN_DIR_MATCH_ALL` is
+latched including with `SL_RESTART_SCAN` (replaying the prior scan instead of
+evaluating the new pattern, tracked in #1158), and copy literal `.` and `..`
+patterns into `ccb->SearchPattern` without rejecting them (matched by
 `AddMissingCurrentAndParentFolder` at `dokan/directory.c:356-359` and
 `FilterDirectoryList` at `dokan/directory.c:443` via `DokanIsNameInExpression`
 at `dokan/directory.c:832`). In `dokan/directory.c`, `MatchFiles` returns

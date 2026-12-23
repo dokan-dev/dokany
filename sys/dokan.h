@@ -984,9 +984,15 @@ typedef struct _DokanContextControlBlock {
   // Locking: Modified with the *FCB* lock held.
   LIST_ENTRY NextCCB;
 
+  // Locking: 64-bit interlocked access (read in DokanQueryDirectory, written on
+  // the pull thread in DokanCompleteDirectoryControl without
+  // Fcb->MainResource).
   ULONG64 Context;
   ULONG64 UserContext;
 
+  // Locking: Written once under DokanFCBLockRW(Fcb) in
+  // DokanAllocateQueryDirectoryEvent, read under DokanFCBLock{RO,RW}(Fcb), and
+  // freed in DokanFreeCCB during IRP_MJ_CLOSE.
   PWCHAR SearchPattern;
   ULONG SearchPatternLength;
 

@@ -77,6 +77,7 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/notify_helpers_test.cpp
     src/suites/rename_flags_test.cpp
     src/suites/security_dispatch_and_completion_test.cpp
+    src/suites/directory_query_test.cpp
     src/suites/unload_test.cpp)
 
 # Compile shared dokan/ and sys/core/ C sources in an OBJECT library so they do
