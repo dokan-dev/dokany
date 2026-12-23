@@ -126,7 +126,7 @@
           "gap": "GAP-11"
         },
         "RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit": {
-          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated NtSetInformationFile(FileRenameInformation) blocks past the 20 s loop deadline until the 60 s CallbackGate safety timeout releases MoveFile, completing with STATUS_SUCCESS (#1497; see also #1498). Passes on builds 14393, 17763, 20348, and 26300.",
+          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated NtSetInformationFile(FileRenameInformation) blocks past the 20 s loop deadline until the 60 s CallbackGate safety timeout releases MoveFile (STATUS_SUCCESS, observed) or the equal 60 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 20348, and 26300.",
           "gap": "GAP-02",
           "os_min_build": 26100,
           "os_max_build": 26100

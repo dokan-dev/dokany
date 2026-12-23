@@ -341,9 +341,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `Irp->IoStatus.Information` in `DokanCompleteSetInformation`; latch lock-free
   `DokanFCB::RenameOutcomeUnknown` via `WriteRelease8` on rename cancel/timeout
   so `DokanGetFCB`, `DokanScheduleFcbForGarbageCollection`, and
-  `DokanIsFcbDetachedOrUnlinked` detach stale FCBs on subsequent opens of the
-  old path instead of aliasing `SectionObjectPointers` or colliding on
-  `FILE_CREATE` (related #1425, #1579);
+  `DokanIsFcbDetachedOrUnlinked` detach the canceled or timed-out rename's
+  source FCB on subsequent opens of the old path instead of reusing it to alias
+  `SectionObjectPointers` or collide on `FILE_CREATE` (intervening opens of the
+  old path that land before a late `MoveFile` commit install an unmarked
+  replacement FCB and are not fenced; related #1425, #1579);
   fix `IsCachedDescendantFcb` to enforce path component boundaries via
   `DokanCoreHasUncBoundary` (preserving directory-attached `:stream` flushes
   when alternate streams are enabled) and honor `DOKAN_EVENT_CASE_SENSITIVE`
@@ -382,8 +384,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `DokanSearchWcharinUnicodeStringWithUlong` helper from `sys/util/str.{h,c}`;
   prune resolved `GAP-03`, `GAP-14` (rename), `GAP-35`, `GAP-43` (rename), and
   `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
-  (`GAP-13`, now passing via live target-parent FCB casing while
-  `IsInSameDirectory` remains unchanged) `fstest` baseline entries, mark
+  (`GAP-13`, passing via live target-parent FCB casing before
+  `IsInSameDirectory` was updated) `fstest` baseline entries, mark
   `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` (`GAP-04`)
   `allow_xpass` on `mirror_unc` when a host minifilter pre-faults remote files
   on open; and expand `RenameFlagsSuite` in `driver_test`.
