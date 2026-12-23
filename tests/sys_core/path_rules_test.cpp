@@ -921,17 +921,38 @@ TEST(PathRulesTest, PlanSimpleRenameFilesDirsStreamsAndBounds) {
   // Embedded NUL in leaf or FCB, odd lengths, empty, and NULL pointers fail.
   auto nul_leaf = ToUtf16(u"ab");
   nul_leaf[1] = 0u;
+  auto nul_fcb = ToUtf16(u"\\ab");
+  nul_fcb[2] = 0u;
   const auto fcb_ok = ToUtf16(u"\\a");
   size_t pb = 1u;
   size_t lb = 1u;
   size_t db = 1u;
   EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, nul_leaf.data(), 4u,
                                          true, false, &pb, &lb, &db));
+  EXPECT_EQ(pb, 0u);
+  EXPECT_EQ(lb, 0u);
+  EXPECT_EQ(db, 0u);
+  pb = 1u;
+  lb = 1u;
+  db = 1u;
+  EXPECT_FALSE(DokanCorePlanSimpleRename(nul_fcb.data(), 6u, fcb_ok.data() + 1,
+                                         2u, true, false, &pb, &lb, &db));
+  EXPECT_EQ(pb, 0u);
+  EXPECT_EQ(lb, 0u);
+  EXPECT_EQ(db, 0u);
+  EXPECT_FALSE(DokanCorePlanSimpleRename(nullptr, 0u, fcb_ok.data() + 1, 2u,
+                                         true, false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(nullptr, 4u, fcb_ok.data() + 1, 2u,
+                                         true, false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 0u, fcb_ok.data() + 1,
+                                         2u, true, false, &pb, &lb, &db));
   EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 3u, fcb_ok.data() + 1,
                                          2u, true, false, &pb, &lb, &db));
   EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
                                          1u, true, false, &pb, &lb, &db));
   EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, nullptr, 0u, true,
+                                         false, &pb, &lb, &db));
+  EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, nullptr, 2u, true,
                                          false, &pb, &lb, &db));
   EXPECT_FALSE(DokanCorePlanSimpleRename(fcb_ok.data(), 4u, fcb_ok.data() + 1,
                                          2u, true, false, nullptr, &lb, &db));
@@ -1044,7 +1065,13 @@ TEST(PathRulesTest, PlanTargetRenameComposesParentAndLeafSafely) {
   EXPECT_EQ(leaf_bytes, 14u);
   EXPECT_TRUE(insert_sep);
 
-  ASSERT_TRUE(plan(u"\\a\\b", u"sub\\dst.txt", &dest));
+  // Multi-segment relative target: parent_dir is the SL_OPEN_TARGET_DIRECTORY
+  // FCB name (immediate parent of the final component), not RootDirectory.
+  ASSERT_TRUE(plan(u"\\a\\b\\sub", u"sub\\dst.txt", &dest));
+  EXPECT_EQ(dest, u"\\a\\b\\sub\\dst.txt");
+  // Leading components of target_file_name are discarded without matching
+  // parent_dir; only the final component is composed under parent_dir.
+  ASSERT_TRUE(plan(u"\\a\\b", u"ignored\\dst.txt", &dest));
   EXPECT_EQ(dest, u"\\a\\b\\dst.txt");
   ASSERT_TRUE(plan(u"\\a\\b", u"\\a\\b\\...", &dest));
   EXPECT_EQ(dest, u"\\a\\b\\...");
@@ -1082,6 +1109,10 @@ TEST(PathRulesTest, PlanTargetRenameComposesParentAndLeafSafely) {
   // fail closed.
   auto nul_target = ToUtf16(u"\\a\\bc");
   nul_target[3] = 0u;
+  auto nul_prefix = ToUtf16(u"\\ab\\c");
+  nul_prefix[2] = 0u;
+  auto nul_parent = ToUtf16(u"\\ab");
+  nul_parent[2] = 0u;
   const auto p = ToUtf16(u"\\a");
   const auto t = ToUtf16(u"\\a\\b");
   size_t lo = 1u;
@@ -1089,6 +1120,10 @@ TEST(PathRulesTest, PlanTargetRenameComposesParentAndLeafSafely) {
   bool ins = true;
   size_t db = 1u;
   EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, nul_target.data(), 10u,
+                                         &lo, &lb, &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 4u, nul_prefix.data(), 10u,
+                                         &lo, &lb, &ins, &db));
+  EXPECT_FALSE(DokanCorePlanTargetRename(nul_parent.data(), 6u, t.data(), 8u,
                                          &lo, &lb, &ins, &db));
   EXPECT_FALSE(DokanCorePlanTargetRename(p.data(), 3u, t.data(), 8u, &lo, &lb,
                                          &ins, &db));
