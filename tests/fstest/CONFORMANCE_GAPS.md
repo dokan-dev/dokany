@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-03`-`GAP-50`). The baseline JSON manifests are the
+root-cause clusters (`GAP-04`-`GAP-50`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -23,22 +23,16 @@ behavior in `dokan3.sys` (`sys/`), `dokan3.dll` (`dokan/`), `memfs.exe`
 
 ## Top Critical Bugs
 
-Three high-impact defects stand out because they break all UNC renames or
-corrupt mapped-file and image-delete invariants:
+Two high-impact defects stand out because they corrupt mapped-file and
+image-delete invariants:
 
-1. **[GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) —
-   Broken renames on UNC mounts (`Semantic Bug`):**
-   `PopulateRenameEventInformations` in `sys/fileinfo.c` copies
-   `targetFileObject->FileName` verbatim without stripping `Dcb->UNCName`,
-   failing `MoveFileExW`, `ReplaceFileW`, and absolute-path
-   `FileRenameInformation` tests on `mirror_unc`.
-2. **[GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) —
+1. **[GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) —
    Path-keyed FCB aliasing on rename over data-mapped files (`Semantic Bug`):**
    `DokanCompareFcb` and `DokanRenameFcb` in `sys/util/fcb.c` key
    `Vcb->FcbTable` strictly by path name; when a data-mapped file is replaced
    by rename, subsequent paging reads on the old section fault bytes from the
    replacement file at that path.
-3. **[GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) —
+2. **[GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) —
    Deleting `SEC_IMAGE`-mapped files despite `STATUS_CANNOT_DELETE`
    (`Semantic Bug`):** `DokanCompleteSetInformation` in `sys/fileinfo.c` calls
    `MmFlushImageSection(..., MmFlushForDelete)` only *after* user-mode
@@ -51,18 +45,16 @@ corrupt mapped-file and image-delete invariants:
 
 ## Executive Summary
 
-Some tests fail for distinct root causes on different targets (for example,
-`RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` is tracked under
-`GAP-04` on local `mirror` and hits the UNC rename bug in `GAP-03` on
-`mirror_unc`). Exact per-target counts and modifiers live in the JSON manifests
-under `baselines/`.
+Some tests are tracked only on specific targets (for example,
+`DataIoTest.NoBufferingUnalignedSeekOffsetRejected` fails only on `mirror_unc`,
+under `GAP-08`). Exact per-target counts and modifiers live in the JSON
+manifests under `baselines/`.
 
 <!-- markdownlint-disable MD013 -->
 
 | Cluster | Title | Affected Targets | Severity |
 | :--- | :--- | :--- | :--- |
-| [GAP-03](#gap-03-unc-prefix-not-stripped-in-fully-qualified-renames) | UNC Prefix Not Stripped in Fully Qualified Renames | `mirror_unc` | Semantic Bug |
-| [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` (local) | Semantic Bug |
+| [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-06](#gap-06-maximum-allowed-granted-access-not-narrowed) | `MAXIMUM_ALLOWED` Granted Access Not Narrowed | `memfs`, `mirror` | Semantic Bug |
 | [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
@@ -82,13 +74,12 @@ under `baselines/`.
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
 | [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
-| [GAP-35](#gap-35-qualified-and-relative-same-file-stream-rename-targets-accepted) | Qualified and Relative Same-File Stream Rename Targets Accepted | `memfs`, `mirror` | Semantic Bug |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
 | [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
-| [GAP-43](#gap-43-undefined-dispositionex-and-renameex-flag-bits-not-rejected) | Undefined DispositionEx and RenameEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
+| [GAP-43](#gap-43-undefined-dispositionex-flag-bits-not-rejected) | Undefined DispositionEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
 | [GAP-44](#gap-44-mixed-case-subtree-rename-skips-dirty-unmapped-descendant-flush) | Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush | `memfs`, `mirror` | Semantic Bug |
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
@@ -130,114 +121,10 @@ are intentionally absent from `baselines/dokan_*.json` and tracked here instead:
 
 ## Root-Cause Clusters
 
-### GAP-03: UNC Prefix Not Stripped in Fully Qualified Renames
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `mirror_unc`
-- **Tracking Issue:**
-  [#1099](https://github.com/dokan-dev/dokany/issues/1099)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
-[`FILE_RENAME_INFORMATION`][wdk-rename-info], fully qualified intra-volume
-renames (`RootDirectory == NULL`) must resolve the target path relative to
-the mounted share or volume root identically across local drive letters and
-network UNC shares.
-
-**Observed Dokan Behavior:**
-While `DokanDispatchCreate` in `sys/create.c` strips
-`RequestContext->Dcb->UNCName` from incoming create paths via
-`RtlPrefixUnicodeString`, `PopulateRenameEventInformations` in `sys/fileinfo.c`
-copies `targetFileObject->FileName` verbatim into `DOKAN_RENAME_INFORMATION`
-without stripping `Dcb->UNCName`. User-mode `MirrorMoveFile`
-(`samples/dokan_mirror/mirror_operations.c`) then prepends `gRootNtVerbatim`
-(via `MirrorBuildNtPath` in `samples/dokan_mirror/mirror_path.c`) to a path
-still starting with `\myfs\dokan\...`, causing every `MoveFileExW`,
-`ReplaceFileW`, and absolute-path `FileRenameInformation` call on UNC mounts
-to fail with `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
-
-**Covered Tests:**
-
-<!-- markdownlint-disable MD013 -->
-
-- `CreateOpenTest.ReOpenFileUpgradesAccessAfterRename` (`mirror_unc`)
-- `CreateOpenTest.ReadOnlyDirectoryAllowsChildRename` (`mirror_unc`)
-- `InfoQueriesTest.FileId128BitStableAcrossRename` (`mirror_unc`)
-- `InfoQueriesTest.FileIndexStableAcrossRename` (`mirror_unc`)
-- `InfoQueriesTest.GetFinalPathNameByHandleWVolumeNameNone` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRename` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryDirMove` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMove` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesCrossDirectoryMoveDualNonRecursiveWatchers`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesDirNameRenamed` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesNonAsciiUnicodeRename` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesRenameOldAndNewName` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesSubtreeRenameInChildDir` (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryMovedAcrossParents`
-  (`mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryRenamed` (`mirror_unc`)
-- `LocksOplocksTest.OplockRhBrokenByMoveFileEx` (`mirror_unc`)
-- `LocksOplocksTest.OplockRhBrokenByRenameWithShareDelete` (`mirror_unc`)
-- `NamingPathsTest.ExtendedLengthLongPathRenameOverMaxPath` (`mirror_unc`)
-- `RenameMoveTest.CaseOnlyRenameFileAndDirectory` (`mirror_unc`)
-- `RenameMoveTest.ConcurrentFileRenameInfoExAndCreateStress` (`mirror_unc`)
-- `RenameMoveTest.ConcurrentRenameAndEnumerateStress` (`mirror_unc`)
-- `RenameMoveTest.FileRenameInfoExInvalidFlagsRejected` (`mirror_unc`)
-- `RenameMoveTest.FileRenameInfoExNonPosixBasicAndReplace` (`mirror_unc`)
-- `RenameMoveTest.FileRenameInfoExReplaceReadOnlyWithoutIgnoreFails`
-  (`mirror_unc`)
-- `RenameMoveTest.FileRenameInfoReplaceMappedTargetNonPosixFails` (`mirror_unc`)
-- `RenameMoveTest.FileRenameInfoReplaceOpenTargetNonPosixFails` (`mirror_unc`)
-- `RenameMoveTest.MoveDirectoryReplaceFailsAndAfterRemoveSucceeds`
-  (`mirror_unc`)
-- `RenameMoveTest.MoveFileAcrossSubdirectories` (`mirror_unc`)
-- `RenameMoveTest.MoveFileBasicReplaceAndReadOnlyTarget` (`mirror_unc`)
-- `RenameMoveTest.MoveNonEmptyDirectorySubtreeAcrossParents` (`mirror_unc`)
-- `RenameMoveTest.RenameDeletePendingFileFails` (`mirror_unc`)
-- `RenameMoveTest.RenameDirectoryIntoOwnSubtreeFails`
-  (`mirror_unc`, `os_min_build: 26100`)
-- `RenameMoveTest.RenameDirectoryOverExistingFileSemantics` (`mirror_unc`)
-- `RenameMoveTest.RenameDirectoryWhileDirectoryHandleOpen` (`mirror_unc`)
-- `RenameMoveTest.RenameDirectoryWithOpenDescendantFails` (`mirror_unc`)
-- `RenameMoveTest.RenameFileOverExistingDirectoryFails` (`mirror_unc`)
-- `RenameMoveTest.RenameOntoDeletePendingTargetFailsAccessDenied` (`mirror_unc`)
-- `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` (`mirror_unc`)
-- `RenameMoveTest.RenameOverDataMappedTargetSucceeds` (`mirror_unc`)
-- `RenameMoveTest.RenamePreservesAlternateDataStreams` (`mirror_unc`)
-- `RenameMoveTest.RenamePreservesFileCreationAndLastWriteTimes` (`mirror_unc`)
-- `RenameMoveTest.RenamePreservesFileIndexAndData` (`mirror_unc`)
-- `RenameMoveTest.RenameReadOnlySourceSucceedsAndKeepsReadOnly` (`mirror_unc`)
-- `RenameMoveTest.RenameSameNameNoOp` (`mirror_unc`)
-- `RenameMoveTest.RenameSubtreeWithDirtyCachedAndUnmappedSections`
-  (`mirror_unc`)
-- `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection` (`mirror_unc`)
-- `RenameMoveTest.RenameUpdatesBothParentDirLastWriteTimes` (`mirror_unc`)
-- `RenameMoveTest.RenameUpdatesFileChangeTime` (`mirror_unc`)
-- `RenameMoveTest.RenameWhileOpenWithShareDelete` (`mirror_unc`)
-- `RenameMoveTest.RenameWhileOpenWithoutShareDeleteFails` (`mirror_unc`)
-- `RenameMoveTest.ReplaceFileWAtomicSwapPreservesCreationTimeAndBackup`
-  (`mirror_unc`)
-- `SecurityAclTest.SecurityDescriptorPreservedAcrossIntraVolumeRename`
-  (`mirror_unc`)
-- `StreamsTest.StreamRenameToNonStreamTargetFailsInvalidParameter`
-  (`mirror_unc`)
-- `TimestampsAttrsTest.RenameUpdatesChangeTimeNotLastWriteTime` (`mirror_unc`)
-
-<!-- markdownlint-enable MD013 -->
-
 ### GAP-04: Path-Keyed FCB Aliasing on Mapped Rename
 
 - **Severity:** Semantic Bug
-- **Affected Targets:** `mirror` without `mirror_unc`
+- **Affected Targets:** `mirror`
 - **Tracking Issue:**
   [#1425](https://github.com/dokan-dev/dokany/issues/1425)
 
@@ -260,12 +147,17 @@ mode; `MirrorReadFile` re-opens the path after `MirrorCleanup` closed its
 backing handle and reads from the newly renamed replacement file instead of
 the unlinked original object. (`memfs` now resolves all post-create I/O via
 handle-pinned `open_handle` references in `samples/dokan_memfs/filenode.h`
-until `CloseFile`, preserving displaced mapped views cleanly.)
+until `CloseFile`, preserving displaced mapped views cleanly.) On `mirror_unc`,
+an active host minifilter such as Windows Defender (`WdFilter` / `MsMpEng.exe`)
+can scan remote (`\Device\Mup`) files on open via a synchronous paging read on
+the caller's `FILE_OBJECT`, pre-faulting page 0 before `MoveFileExW` and
+masking the failure (whereas local volumes are scanned on close of the writer
+handle), so the `mirror_unc` entry carries `allow_xpass`.
 
 **Covered Tests:**
 
 - `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView`
-  (`mirror` without `mirror_unc`)
+  (`mirror` without `mirror_unc`; `mirror_unc`, `allow_xpass`)
 
 ### GAP-05: Deleting Image-Mapped and User-Mapped Files
 
@@ -748,10 +640,13 @@ host minifilter first updates `FileSize` via `FileStandardInformation`
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
 `FILE_NOTIFY_CHANGE_LAST_WRITE` when `FileEndOfFileInformation` changes EOF,
-`IsInSameDirectory` (`sys/fileinfo.c:870-885`) compares parent directory
-prefixes case-sensitively so same-directory renames whose destination path
-differs only in parent casing emit `FILE_ACTION_REMOVED` / `FILE_ACTION_ADDED`
-instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`,
+`IsInSameDirectory` (`sys/fileinfo.c`) still compares parent directory
+prefixes case-sensitively when the source FCB and target parent FCB hold
+different parent casing, emitting `FILE_ACTION_REMOVED` / `FILE_ACTION_ADDED`
+instead of `FILE_ACTION_RENAMED_OLD_NAME` / `FILE_ACTION_RENAMED_NEW_NAME`
+(note that `ReadDirectoryChangesSameDirRenameDifferentParentCase` now passes
+because `DokanPlanQualifiedRenameTarget` composes the destination from the live
+watched parent FCB's `FileName`),
 `DokanCompleteSetInformation` (`sys/fileinfo.c:981-987`) unconditionally fires
 all four basic-info notify filters
 (`ATTRIBUTES | LAST_WRITE | LAST_ACCESS | CREATION`) on every
@@ -807,9 +702,9 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase`
-  (`memfs`, `mirror` without `mirror_unc`)
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesCrossDirRenameReplaceExistingTarget`
-  (`memfs`, `mirror` without `mirror_unc`)
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesExExtendedInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesExFullInfo` (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesNoOpBasicInfoSilent` (`memfs`, `mirror`)
@@ -817,9 +712,7 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.ReadDirectoryChangesReadOnlyCloseAfterWriteNoSpuriousNotify`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesRenameReplaceExistingTarget`
-  (`memfs`, `mirror` without `mirror_unc`)
-- `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
-  (`memfs`, `mirror` without `mirror_unc`)
+  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSetEndOfFileEmitsLastWrite`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify`
@@ -853,24 +746,16 @@ a trailing backslash fails (`STATUS_OBJECT_NAME_INVALID` /
 `\` from the copied create path after validation before forwarding to userland
 or checking whether the target is a directory, allowing regular files to be
 opened or created with a trailing backslash on both `memfs` and `mirror`.
-Similarly, `PopulateRenameEventInformations` (`sys/fileinfo.c`) strips trailing
-`\` characters unconditionally from `FileRenameInformation.FileName`, accepting
-simple same-directory (`RootDirectory == NULL`) regular-file renames ending in
-`\` instead of returning `STATUS_OBJECT_NAME_INVALID` (verified against NTFS on
-Windows 10 build 19045 and Windows 11 build 26200, where `MoveFileExW` and
-`RootDirectory`-relative targets accept a trailing `\` while bare
-same-directory targets fail `STATUS_OBJECT_NAME_INVALID`). (Verbatim
-long paths, 255-character components and stream names, trailing dots/spaces,
-and literal DOS device names now pass on `mirror` via verbatim NT `\??\...`
-paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`
-(`mirror_path.c` / `mirror_operations.c`).)
+(Simple same-directory regular-file renames ending in `\` are now rejected by
+`DokanCorePlanSimpleRename` in `sys/core/path_rules.c` / `sys/fileinfo.c`, and
+verbatim long paths, 255-character components and stream names, trailing
+dots/spaces, and literal DOS device names now pass on `mirror` via verbatim NT
+`\??\...` paths and direct `NtCreateFile` calls in `samples/dokan_mirror/`.)
 
 **Covered Tests:**
 
 - `CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory` (`memfs`, `mirror`)
 - `NamingPathsTest.TrailingBackslashOnRegularFileFails` (`memfs`, `mirror`)
-- `RenameMoveTest.RenameRegularFileBareTrailingBackslashFails`
-  (`memfs`, `mirror`)
 
 ### GAP-21: POSIX Delete, Rename, and Extended Disposition Flags
 
@@ -909,8 +794,10 @@ and DLL also ignore `POSIX_SEMANTICS`). Both
 `DispositionInfoExIgnoreReadOnly` on both `memfs` and `mirror`), but on Windows
 11 24H2+ (build `>= 26100`), `DeleteFileW` uses POSIX unlink on data-mapped
 files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
-Likewise, although `PopulateRenameEventInformations` (`sys/fileinfo.c`) copies
-the full 32-bit `Flags` for `FileRenameInformationEx` and
+Likewise, although `DokanValidateRenameInput` (`sys/fileinfo.c`) rejects
+undefined `FileRenameInformationEx` flag bits outside
+`DOKAN_VALID_FILE_RENAME_EX_FLAGS` (`0x000001FF`) with `STATUS_NOT_SUPPORTED`,
+`PopulateRenameEventInformations` copies the validated 32-bit `Flags`, and
 `DokanSetRenameInformation` (`dokan/setfile.c`) forwards `RenameFlags` to
 `DOKAN_OPERATIONS::MoveFile`, `dokan3.sys` still lacks POSIX/extended kernel
 rename handling, and `MirrorMoveFile`
@@ -1367,35 +1254,6 @@ on a build-`26100` host (re-verify with `--strict` once fixed).
   (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
   `skip_crash`)
 
-### GAP-35: Qualified and Relative Same-File Stream Rename Targets Accepted
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.12 (`FileRenameInformation`)][ms-fsa-rename] and
-[`FILE_RENAME_INFORMATION`][wdk-rename-info] (verified against NTFS on Windows
-10 build 19045 and Windows 11 build 26200), a stream rename must supply a bare
-`":<stream>"` target with `RootDirectory == NULL`. Passing a fully qualified NT
-path (`\??\...\file:dst`) or a directory-relative path (`file:dst` with
-`RootDirectory` set to the parent directory) targeting the same file fails with
-`STATUS_INVALID_PARAMETER` on a named-stream handle and
-`STATUS_OBJECT_NAME_INVALID` on a default-stream handle.
-
-**Observed Dokan Behavior:**
-`PopulateRenameEventInformations` (`sys/fileinfo.c:553-610`) expands bare
-`":dst"` to `"\dir\file:dst"` and passes fully qualified
-(`targetFileObject->FileName`) and `RootDirectory`-relative (`file:dst`) targets
-through in the same serialized full-path format without rejecting colon-bearing
-non-stream-syntax targets, so both `memfs` and `mirror` treat them as valid
-same-file stream renames (on `mirror_unc`, the fully qualified target fails
-earlier under `GAP-03` because `Dcb->UNCName` remains prefixed, while the
-directory-relative target hits `GAP-35`).
-
-**Covered Tests:**
-
-- `StreamsTest.StreamRenameQualifiedSameFileTargetRejected` (`memfs`, `mirror`)
-
 ### GAP-36: `memfs` Reports Directory Flag on Directory Named `$DATA` Streams
 
 - **Severity:** Semantic Bug
@@ -1531,41 +1389,31 @@ the meantime (`samples/dokan_memfs/filenodes.cpp:531, 569`).
 - `DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending`
   (`memfs`, `mirror`)
 
-### GAP-43: Undefined DispositionEx and RenameEx Flag Bits Not Rejected
+### GAP-43: Undefined DispositionEx Flag Bits Not Rejected
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex],
-[`FILE_DISPOSITION_INFORMATION_EX`][wdk-disp-ex], and
-[`FILE_RENAME_INFORMATION`][wdk-rename-info] (verified against NTFS on Windows
-10 build 19045 and Windows 11 build 26200), passing undefined flag bits to
-`FileDispositionInformationEx` (class 64) or `FileRenameInformationEx`
-(class 65) fails with `STATUS_NOT_SUPPORTED` regardless of whether
-`FILE_DISPOSITION_DELETE` matches the object's current delete-pending state.
+Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex] and
+[`FILE_DISPOSITION_INFORMATION_EX`][wdk-disp-ex] (verified against NTFS on
+Windows 10 build 19045 and Windows 11 build 26200), passing undefined flag bits
+to `FileDispositionInformationEx` (class 64) fails with `STATUS_NOT_SUPPORTED`
+regardless of whether `FILE_DISPOSITION_DELETE` matches the object's current
+delete-pending state.
 
 **Observed Dokan Behavior:**
-`DokanDispatchSetInformation` (`sys/fileinfo.c:641-651`) inspects only
+`DokanDispatchSetInformation` (`sys/fileinfo.c`) inspects only
 `FILE_DISPOSITION_DELETE` and returns `STATUS_SUCCESS` whenever it matches
 `DokanFCBIsPendingDeletion(fcb)`; when an undefined bit does reach user mode,
 `DokanSetDispositionInformation` (`dokan/setfile.c:29-32, 116-124`) returns
-`STATUS_INVALID_PARAMETER` instead of `STATUS_NOT_SUPPORTED`. For renames,
-`PopulateRenameEventInformations` (`sys/fileinfo.c`) copies the full 32-bit
-`Flags` for `FileRenameInformationEx` and `DokanSetRenameInformation`
-(`dokan/setfile.c`) forwards them to `DOKAN_OPERATIONS::MoveFile`, but neither
-`dokan3.sys`, `dokan3.dll`, `MirrorMoveFile`
-(`samples/dokan_mirror/mirror_operations.c`), nor `fs_filenodes::move`
-(`samples/dokan_memfs/filenodes_move.cpp`) rejects undefined flag bits, so
-reserved `FileRenameInformationEx` flags succeed on local mounts (on
-`mirror_unc`, absolute-path `FileRenameInformationEx` fails earlier under
-`GAP-03`).
+`STATUS_INVALID_PARAMETER` instead of `STATUS_NOT_SUPPORTED`. (Undefined
+`FileRenameInformationEx` flag bits are now rejected with `STATUS_NOT_SUPPORTED`
+at dispatch in `DokanValidateRenameInput` in `sys/fileinfo.c`.)
 
 **Covered Tests:**
 
 - `DeleteTest.DispositionInfoExInvalidFlagsRejected` (`memfs`, `mirror`)
-- `RenameMoveTest.FileRenameInfoExInvalidFlagsRejected`
-  (`memfs`, `mirror` without `mirror_unc`)
 
 ### GAP-44: Mixed-Case Subtree Rename Skips Dirty Unmapped Descendant Flush
 
@@ -1581,22 +1429,21 @@ preserves dirty bytes written through a writable file mapping whose handle was
 closed prior to writing and unmapping.
 
 **Observed Dokan Behavior:**
-`FlushAllCachedFcb` (`sys/fileinfo.c:403-468`, called at `sys/fileinfo.c:712`)
-filters `Vcb->FcbTable` via `IsCachedDescendantFcb` (`sys/fileinfo.c:352-369`),
-which calls `StartsWith` (`sys/util/str.c:105-107`) and performs a
-case-sensitive UTF-16 comparison (`DokanCoreStartsWithUtf16`,
-`sys/core/path_rules.c:31`). Moving a lowercase source directory into a
-distinct destination parent skips flushing dirty unmapped descendant FCBs
-opened under uppercase casing (same-parent moves mask this via the destination
-parent flush at `sys/fileinfo.c:710`), and because `DokanRenameFcb`
-(`sys/util/fcb.c:552-584`) does not rewrite descendant FCB paths, reading the
-moved files returns stale bytes (on `mirror_unc`, `MoveFileExW` fails earlier
-under `GAP-03`).
+`FlushAllCachedFcb` (`sys/fileinfo.c`, called from
+`DokanPrepareRenameDispatch`) filters `Vcb->FcbTable` via
+`IsCachedDescendantFcb` (`sys/fileinfo.c`), which calls `StartsWith`
+(`sys/util/str.c`) and performs a case-sensitive UTF-16 comparison
+(`DokanCoreStartsWithUtf16`, `sys/core/path_rules.c`). Moving a lowercase
+source directory into a distinct destination parent skips flushing dirty
+unmapped descendant FCBs opened under uppercase casing (same-parent moves mask
+this via the destination parent flush in `DokanPrepareRenameDispatch`), and
+because `DokanRenameFcb` (`sys/util/fcb.c`) does not rewrite descendant FCB
+paths, reading the moved files returns stale bytes.
 
 **Covered Tests:**
 
 - `RenameMoveTest.RenameSubtreeWithMixedCaseDirtyUnmappedSection`
-  (`memfs`, `mirror` without `mirror_unc`)
+  (`memfs`, `mirror`)
 
 ### GAP-45: Synchronous Append Writes Corrupt `CurrentByteOffset`
 

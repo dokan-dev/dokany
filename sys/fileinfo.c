@@ -522,143 +522,447 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "Finished");
 }
 
+// Defined FileRenameInformationEx flags from WDK <ntifs.h> (Win10 RS1+ / RS5+);
+// sys/sys.vcxproj compiles with NTDDI_VERSION=0x0A000000 (below RS1), so guard
+// each constant with #ifndef.
+#ifndef FILE_RENAME_REPLACE_IF_EXISTS
+#define FILE_RENAME_REPLACE_IF_EXISTS 0x00000001UL
+#endif
+#ifndef FILE_RENAME_POSIX_SEMANTICS
+#define FILE_RENAME_POSIX_SEMANTICS 0x00000002UL
+#endif
+#ifndef FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE
+#define FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE 0x00000004UL
+#endif
+#ifndef FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE
+#define FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE 0x00000008UL
+#endif
+#ifndef FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE
+#define FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE 0x00000010UL
+#endif
+#ifndef FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE
+#define FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE 0x00000020UL
+#endif
+#ifndef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+#define FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040UL
+#endif
+#ifndef FILE_RENAME_FORCE_RESIZE_TARGET_SR
+#define FILE_RENAME_FORCE_RESIZE_TARGET_SR 0x00000080UL
+#endif
+#ifndef FILE_RENAME_FORCE_RESIZE_SOURCE_SR
+#define FILE_RENAME_FORCE_RESIZE_SOURCE_SR 0x00000100UL
+#endif
+
+#define DOKAN_VALID_FILE_RENAME_EX_FLAGS                         \
+  (FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | \
+   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |                  \
+   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE |            \
+   FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE |                     \
+   FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE |                     \
+   FILE_RENAME_IGNORE_READONLY_ATTRIBUTE |                       \
+   FILE_RENAME_FORCE_RESIZE_TARGET_SR | FILE_RENAME_FORCE_RESIZE_SOURCE_SR)
+
+// Inline stack buffer size (in UTF-16 code units) for snapshotting the target
+// parent directory FCB path before releasing targetFcb's lock.
+#define DOKAN_INLINE_RENAME_PARENT_CHARS 128
+
+typedef struct _DOKAN_RENAME_PLAN {
+  BOOLEAN IsSimpleRename;
+  BOOLEAN InsertSeparator;
+  size_t SourcePrefixBytes;
+  size_t LeafOffsetBytes;
+  size_t LeafBytes;
+  size_t DestBytes;
+  uint32_t EventLength;
+} DOKAN_RENAME_PLAN, *PDOKAN_RENAME_PLAN;
+
+static ULONG DokanReadRenameExFlags(
+    __in const FILE_RENAME_INFORMATION *RenameInfo) {
+  // FILE_RENAME_INFORMATION exposes the Flags union member only when
+  // NTDDI_VERSION >= NTDDI_WIN10_RS1; it occupies bytes [0, sizeof(ULONG))
+  // ahead of RootDirectory across all target architectures.
+  _Static_assert(
+      FIELD_OFFSET(FILE_RENAME_INFORMATION, ReplaceIfExists) == 0,
+      "FILE_RENAME_INFORMATION.ReplaceIfExists must start at offset 0");
+  _Static_assert(
+      FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory) >=
+          (LONG)sizeof(ULONG),
+      "FILE_RENAME_INFORMATION.RootDirectory must follow ULONG Flags");
+  ULONG flags = 0;
+  RtlCopyMemory(&flags, RenameInfo, sizeof(flags));
+  return flags;
+}
+
 static VOID PopulateRenameFlags(__in FILE_INFORMATION_CLASS InfoClass,
                                 __in const FILE_RENAME_INFORMATION *RenameInfo,
                                 __inout PDOKAN_RENAME_INFORMATION
                                     RenameContext) {
   if (InfoClass == FileRenameInformationEx) {
-    // FILE_RENAME_INFORMATION exposes the Flags union member only when
-    // NTDDI_VERSION >= NTDDI_WIN10_RS1; it occupies bytes [0, sizeof(ULONG))
-    // ahead of RootDirectory across all target architectures.
-    _Static_assert(
-        FIELD_OFFSET(FILE_RENAME_INFORMATION, ReplaceIfExists) == 0,
-        "FILE_RENAME_INFORMATION.ReplaceIfExists must start at offset 0");
-    _Static_assert(
-        FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory) >=
-            (LONG)sizeof(ULONG),
-        "FILE_RENAME_INFORMATION.RootDirectory must follow ULONG Flags");
-    RtlCopyMemory(&RenameContext->Flags, RenameInfo,
-                  sizeof(RenameContext->Flags));
+    RenameContext->Flags = DokanReadRenameExFlags(RenameInfo);
   } else {
     RenameContext->ReplaceIfExists = RenameInfo->ReplaceIfExists;
   }
 }
 
-// Caller must hold RootDirectoryFcb locked RO so RootFileName stays stable.
-static ULONG PopulateRelativeRenamePath(__in PUNICODE_STRING RootFileName,
-                                        __out_opt PWCHAR DestBuffer,
-                                        __in_bcount(RenameFileNameLength)
-                                            const WCHAR *RenameFileName,
-                                        __in ULONG RenameFileNameLength) {
-  ULONG rootLength = (RootFileName->Buffer != NULL) ? RootFileName->Length : 0;
-  BOOLEAN addSeparator =
-      rootLength >= sizeof(WCHAR) &&
-      RootFileName->Buffer[rootLength / sizeof(WCHAR) - 1] != L'\\';
-  ULONG prefixLength = rootLength + (addSeparator ? sizeof(WCHAR) : 0);
-  if (DestBuffer != NULL) {
-    if (rootLength > 0) {
-      RtlCopyMemory(DestBuffer, RootFileName->Buffer, rootLength);
-    }
-    if (addSeparator) {
-      DestBuffer[rootLength / sizeof(WCHAR)] = L'\\';
-    }
-    RtlCopyMemory((PCHAR)DestBuffer + prefixLength, RenameFileName,
-                  RenameFileNameLength);
+static NTSTATUS DokanValidateRenameInput(__in PREQUEST_CONTEXT RequestContext,
+                                         __in FILE_INFORMATION_CLASS
+                                             InfoClass) {
+  const FILE_RENAME_INFORMATION *renameInfo =
+      (const FILE_RENAME_INFORMATION *)
+          RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (renameInfo == NULL) {
+    return STATUS_INVALID_PARAMETER;
   }
-  return prefixLength + RenameFileNameLength;
+
+  ULONG inputLength = RequestContext->IrpSp->Parameters.SetFile.Length;
+  const ULONG headerBytes =
+      (ULONG)FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+  if (inputLength < headerBytes) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  ULONG maxFileNameBytes = inputLength - headerBytes;
+  if (renameInfo->FileNameLength == 0 ||
+      (renameInfo->FileNameLength % sizeof(WCHAR)) != 0 ||
+      renameInfo->FileNameLength > maxFileNameBytes) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (InfoClass == FileRenameInformationEx) {
+    ULONG flags = DokanReadRenameExFlags(renameInfo);
+    if ((flags & ~(ULONG)DOKAN_VALID_FILE_RENAME_EX_FLAGS) != 0) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Unsupported FileRenameInformationEx Flags=0x%lx",
+                         flags);
+      return STATUS_NOT_SUPPORTED;
+    }
+  }
+
+  return STATUS_SUCCESS;
 }
 
-// Need to be called with RootDirectoryFcb locked RO.
-// If EventContext is NULL, the function will do a Dry run where it will only
-// calculate the renamed FileName size and return it.
-ULONG PopulateRenameEventInformations(__in PREQUEST_CONTEXT RequestContext,
-                                      __in PDokanFCB Fcb,
-                                      __in_opt PEVENT_CONTEXT EventContext,
-                                      __in_opt PDokanFCB RootDirectoryFcb) {
-  ULONG fileNameLength = 0;
+static BOOLEAN DokanIsTargetFileObjectOnVolume(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT TargetFileObject) {
+  PDokanVCB vcb = RequestContext->Vcb;
+  if (vcb == NULL || TargetFileObject == NULL) {
+    return FALSE;
+  }
+  // Network mounts address the named volume device (Vcb->DeviceObject) with
+  // Vpb == NULL; disk mounts address the underlying storage device bound to
+  // this volume's VPB (TargetFileObject->Vpb == vcb->Vpb).
+  if (TargetFileObject->DeviceObject == vcb->DeviceObject) {
+    return TRUE;
+  }
+  if (vcb->Vpb != NULL && TargetFileObject->Vpb == vcb->Vpb &&
+      (TargetFileObject->DeviceObject == RequestContext->Dcb->DeviceObject ||
+       TargetFileObject->DeviceObject == vcb->TargetDeviceObject ||
+       TargetFileObject->DeviceObject == vcb->Vpb->RealDevice)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static NTSTATUS DokanResolveRenameTargetFcb(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT TargetFileObject,
+    __out PDokanFCB *OutTargetFcb) {
+  *OutTargetFcb = NULL;
+  if (!DokanIsTargetFileObjectOnVolume(RequestContext, TargetFileObject)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rename target FileObject=%p is not on this volume",
+                       TargetFileObject);
+    return STATUS_NOT_SAME_DEVICE;
+  }
+  if (TargetFileObject->FsContext2 == NULL ||
+      GetIdentifierType(TargetFileObject->FsContext2) != CCB) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rename target FileObject=%p lacks valid CCB",
+                       TargetFileObject);
+    return STATUS_INVALID_PARAMETER;
+  }
+  PDokanCCB targetCcb = (PDokanCCB)TargetFileObject->FsContext2;
+  if (!DokanCheckCCB(RequestContext, targetCcb) || targetCcb->Fcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *OutTargetFcb = targetCcb->Fcb;
+  return STATUS_SUCCESS;
+}
+
+// Copies TargetFcb->FileName into StackBuf (or a pool allocation returned via
+// *OutHeapBuf for long paths) under TargetFcb's shared lock and unlocks
+// TargetFcb before returning so callers never hold two FCB locks at once.
+static NTSTATUS DokanSnapshotFcbFileName(
+    __in PDokanFCB TargetFcb,
+    _Out_writes_bytes_to_opt_(StackBufBytes, 0) PWCH StackBuf,
+    __in USHORT StackBufBytes, __out PUNICODE_STRING OutName,
+    _Outptr_result_maybenull_ PWCH *OutHeapBuf) {
+  OutName->Buffer = NULL;
+  OutName->Length = 0;
+  OutName->MaximumLength = 0;
+  *OutHeapBuf = NULL;
+
+  DokanFCBLockRO(TargetFcb);
+  USHORT len = TargetFcb->FileName.Length;
+  PWCH src = TargetFcb->FileName.Buffer;
+  if (src == NULL || len == 0 || (len % sizeof(WCHAR)) != 0) {
+    DokanFCBUnlock(TargetFcb);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PWCH dst = StackBuf;
+  if (StackBuf == NULL || len > StackBufBytes) {
+    dst = (PWCH)DokanAlloc(len);
+    if (dst == NULL) {
+      DokanFCBUnlock(TargetFcb);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *OutHeapBuf = dst;
+  }
+  RtlCopyMemory(dst, src, len);
+  DokanFCBUnlock(TargetFcb);
+
+  *OutName = DokanWrapUnicodeString(dst, len);
+  return STATUS_SUCCESS;
+}
+
+// Validates rename input and targetFileObject, flushes cached descendants with
+// no locks held, and snapshots targetFcb->FileName (releasing targetFcb before
+// returning so DokanDispatchSetInformation can acquire fcb without dual-FCB
+// lock nesting).
+static NTSTATUS DokanPrepareRenameDispatch(
+    __in PREQUEST_CONTEXT RequestContext, __in FILE_INFORMATION_CLASS InfoClass,
+    __in PDokanFCB Fcb, __in PFILE_OBJECT FileObject,
+    _Out_writes_bytes_to_opt_(StackBufBytes, 0) PWCH StackBuf,
+    __in USHORT StackBufBytes, __out PFILE_OBJECT *OutTargetFileObject,
+    __out PUNICODE_STRING OutTargetParentName,
+    _Outptr_result_maybenull_ PWCH *OutTargetParentHeapBuf) {
+  *OutTargetFileObject = NULL;
+  OutTargetParentName->Buffer = NULL;
+  OutTargetParentName->Length = 0;
+  OutTargetParentName->MaximumLength = 0;
+  *OutTargetParentHeapBuf = NULL;
+
+  NTSTATUS status = DokanValidateRenameInput(RequestContext, InfoClass);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
   PFILE_OBJECT targetFileObject =
       RequestContext->IrpSp->Parameters.SetFile.FileObject;
+  PDokanFCB targetFcb = NULL;
+  if (targetFileObject != NULL) {
+    status = DokanResolveRenameTargetFcb(RequestContext, targetFileObject,
+                                         &targetFcb);
+    if (!NT_SUCCESS(status)) {
+      return status;
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "FileObject Specified so perform flush %p \"%wZ\"",
+                       targetFileObject, &(targetFileObject->FileName));
+    if (targetFcb != Fcb) {
+      FlushAllCachedFcb(RequestContext, targetFcb, targetFileObject);
+    }
+  }
+  FlushAllCachedFcb(RequestContext, Fcb, FileObject);
 
-  // We need to hanle FileRenameInformation separetly because the structure
-  // of FILE_RENAME_INFORMATION has HANDLE type field, which size is
-  // different in 32 bit and 64 bit environment. This cases problems when
-  // driver is 64 bit and user mode library is 32 bit.
-  PFILE_RENAME_INFORMATION renameInfo =
-      (PFILE_RENAME_INFORMATION)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  PDOKAN_RENAME_INFORMATION renameContext = NULL;
-
-  if (EventContext) {
-    renameContext = (PDOKAN_RENAME_INFORMATION)(
-        (PCHAR)EventContext + EventContext->Operation.SetFile.BufferOffset);
-    PopulateRenameFlags(
-        RequestContext->IrpSp->Parameters.SetFile.FileInformationClass,
-        renameInfo, renameContext);
+  if (targetFcb != NULL) {
+    status =
+        DokanSnapshotFcbFileName(targetFcb, StackBuf, StackBufBytes,
+                                 OutTargetParentName, OutTargetParentHeapBuf);
+    if (!NT_SUCCESS(status)) {
+      return status;
+    }
   }
 
-  // It is valid to provide a FileName ending with '\'. Clean them up.
-  ULONG renameInfoFileNameLength = renameInfo->FileNameLength;
-  while (renameInfoFileNameLength > sizeof(WCHAR) &&
-         renameInfo->FileName[renameInfoFileNameLength / sizeof(WCHAR) - 1] ==
-             L'\\')
-    renameInfoFileNameLength -= sizeof(WCHAR);
+  *OutTargetFileObject = targetFileObject;
+  return STATUS_SUCCESS;
+}
 
-  if (targetFileObject == NULL) {
-    // Simple rename in the same directory: RenameInfo only contains the
-    // filename. We need to build the full path from the Fcb.
-    ULONG fcbFileNamePos = Fcb->FileName.Length / sizeof(WCHAR) - 1;
-    BOOLEAN isAlternateRename = renameInfo->FileNameLength > sizeof(WCHAR) &&
-                                renameInfo->FileName[0] == L':';
-    WCHAR targetWchar = isAlternateRename ? L':' : L'\\';
-    BOOLEAN isIgnoreTargetWchar = !isAlternateRename;
-    fcbFileNamePos = DokanSearchWcharinUnicodeStringWithUlong(
-        &Fcb->FileName, targetWchar, fcbFileNamePos, isIgnoreTargetWchar);
-    if (isAlternateRename && fcbFileNamePos == 0) {
-      // Here FCB doesn't contain the $DATA stream name but it is actually
-      // renamed so we just need to append the stream.
-      fcbFileNamePos = Fcb->FileName.Length / sizeof(WCHAR);
-    }
-    fileNameLength = fcbFileNamePos * sizeof(WCHAR) + renameInfoFileNameLength;
-    if (renameContext) {
-      RtlCopyMemory(renameContext->FileName, Fcb->FileName.Buffer,
-                    fcbFileNamePos * sizeof(WCHAR));
-      RtlCopyMemory(renameContext->FileName + fcbFileNamePos,
-                    renameInfo->FileName, renameInfoFileNameLength);
-    }
-  } else if (renameInfo->RootDirectory == NULL || !RootDirectoryFcb) {
-    // Fully qualified rename: TargetFileObject holds the full destination path.
-    // Strip a single trailing backslash (except on volume root) so directory
-    // renames ending in '\' keep canonical FCB keys.
-    fileNameLength = targetFileObject->FileName.Length;
-    if (fileNameLength > sizeof(WCHAR) &&
-        targetFileObject->FileName.Buffer != NULL &&
-        targetFileObject->FileName.Buffer[fileNameLength / sizeof(WCHAR) - 1] ==
-            L'\\') {
-      fileNameLength -= sizeof(WCHAR);
-    }
-    if (renameContext && fileNameLength > 0) {
-      RtlCopyMemory(renameContext->FileName, targetFileObject->FileName.Buffer,
-                    fileNameLength);
-    }
-  } else {
-    // Relative rename: RenameInfo only contains the filename. We need to
-    // build the full path with the RootDirectory. Using
-    // TargetFileObject->RelatedFileObject is possible but not enough in some
-    // cases.
-    // Note: FASTFAT does not support this type of rename but NTFS does.
-    fileNameLength = PopulateRelativeRenamePath(
-        &RootDirectoryFcb->FileName,
-        renameContext ? renameContext->FileName : NULL, renameInfo->FileName,
-        renameInfoFileNameLength);
+static NTSTATUS DokanPlanSimpleRenameTarget(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in BOOLEAN IsSourceNamedStream, __out PDOKAN_RENAME_PLAN OutPlan) {
+  const FILE_RENAME_INFORMATION *renameInfo =
+      (const FILE_RENAME_INFORMATION *)
+          RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (IsSourceNamedStream && renameInfo->FileName[0] != L':') {
+    return STATUS_INVALID_PARAMETER;
   }
+  if (!RequestContext->Dcb->UseAltStream && renameInfo->FileName[0] == L':') {
+    return STATUS_INVALID_PARAMETER;
+  }
+  BOOLEAN isDirectory =
+      (BOOLEAN)(DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);
+  if (!DokanCorePlanSimpleRename(
+          (const uint16_t *)Fcb->FileName.Buffer, Fcb->FileName.Length,
+          (const uint16_t *)renameInfo->FileName, renameInfo->FileNameLength,
+          RequestContext->Dcb->UseAltStream != 0, isDirectory != FALSE,
+          &OutPlan->SourcePrefixBytes, &OutPlan->LeafBytes,
+          &OutPlan->DestBytes)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejected invalid simple rename target (Length=%lu)",
+                       renameInfo->FileNameLength);
+    return IsSourceNamedStream ? STATUS_INVALID_PARAMETER
+                               : STATUS_OBJECT_NAME_INVALID;
+  }
+  OutPlan->IsSimpleRename = TRUE;
+  return STATUS_SUCCESS;
+}
 
-  if (renameContext) {
-    renameContext->FileNameLength = fileNameLength;
+static NTSTATUS DokanPlanQualifiedRenameTarget(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT TargetFileObject,
+    __in_opt const UNICODE_STRING *TargetParentName,
+    __in BOOLEAN IsSourceNamedStream, __out PDOKAN_RENAME_PLAN OutPlan) {
+  // Qualified and RootDirectory-relative targets cannot rename a named
+  // stream handle ([MS-FSA 2.1.5.15.12] requires a bare ":<stream>" target).
+  if (IsSourceNamedStream) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  bool insertSep = false;
+  if (TargetParentName == NULL || TargetFileObject->FileName.Buffer == NULL ||
+      TargetFileObject->FileName.Length == 0 ||
+      !DokanCorePlanTargetRename(
+          (const uint16_t *)TargetParentName->Buffer, TargetParentName->Length,
+          (const uint16_t *)TargetFileObject->FileName.Buffer,
+          TargetFileObject->FileName.Length, &OutPlan->LeafOffsetBytes,
+          &OutPlan->LeafBytes, &insertSep, &OutPlan->DestBytes)) {
     DOKAN_LOG_FINE_IRP(
-        RequestContext, "Rename: \"%wZ\" => \"%ls\", Fcb=%p, OpenCount=%lu, UncleanCount=%lu",
-        Fcb->FileName, renameContext->FileName, Fcb, Fcb->OpenCount,
-        Fcb->UncleanCount);
+        RequestContext,
+        "Rejected invalid target rename path (Parent=%hu Target=%hu)",
+        TargetParentName != NULL ? TargetParentName->Length : 0,
+        TargetFileObject->FileName.Length);
+    return STATUS_OBJECT_NAME_INVALID;
   }
-  return fileNameLength;
+  OutPlan->IsSimpleRename = FALSE;
+  OutPlan->InsertSeparator = (BOOLEAN)insertSep;
+  return STATUS_SUCCESS;
+}
+
+// Plans a single-pass rename destination and 8-byte-aligned EVENT_CONTEXT frame
+// length while holding DokanFCBLockRO(Fcb).
+static NTSTATUS DokanPlanRenameEvent(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in_opt PFILE_OBJECT TargetFileObject,
+    __in_opt const UNICODE_STRING *TargetParentName,
+    __out PDOKAN_RENAME_PLAN OutPlan) {
+  RtlZeroMemory(OutPlan, sizeof(*OutPlan));
+
+  if (Fcb->FileName.Buffer == NULL || Fcb->FileName.Length == 0 ||
+      (Fcb->FileName.Length % sizeof(WCHAR)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (DokanCoreIsVolumeRootPath((const uint16_t *)Fcb->FileName.Buffer,
+                                Fcb->FileName.Length)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Rejecting rename of volume root");
+    return STATUS_ACCESS_DENIED;
+  }
+
+  BOOLEAN isSourceNamedStream =
+      (BOOLEAN)(DokanSearchUnicodeStringChar(&Fcb->FileName, L':') != -1);
+  NTSTATUS status;
+  if (TargetFileObject == NULL) {
+    status = DokanPlanSimpleRenameTarget(RequestContext, Fcb,
+                                         isSourceNamedStream, OutPlan);
+  } else {
+    status = DokanPlanQualifiedRenameTarget(RequestContext, TargetFileObject,
+                                            TargetParentName,
+                                            isSourceNamedStream, OutPlan);
+  }
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  if (OutPlan->DestBytes > MAXUSHORT - sizeof(WCHAR) ||
+      !DokanCoreCalcRenameEventLength(
+          (uint32_t)sizeof(EVENT_CONTEXT),
+          (uint32_t)FIELD_OFFSET(DOKAN_RENAME_INFORMATION, FileName),
+          (uint32_t)OutPlan->DestBytes, (uint32_t)EVENT_CONTEXT_MAX_SIZE,
+          &OutPlan->EventLength)) {
+    InterlockedIncrement64((LONG64 *)&RequestContext->Vcb->VolumeMetrics
+                               .LargeIRPRegistrationCanceled);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rename destination exceeds EVENT_CONTEXT_MAX_SIZE "
+                       "(DestBytes=%Iu)",
+                       OutPlan->DestBytes);
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanValidateSetInfoEventLength(
+    __in PREQUEST_CONTEXT RequestContext, __out PULONG OutEventLength) {
+  *OutEventLength = 0;
+  ULONG setFileLength = RequestContext->IrpSp->Parameters.SetFile.Length;
+  if (setFileLength > 0 &&
+      RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  // EVENT_CONTEXT_MAX_SIZE and sizeof(EVENT_CONTEXT) are both 8-byte aligned
+  // (pinned in sys/abi_static_asserts.c), so 8-byte rounding in
+  // AllocateEventContext cannot cross EVENT_CONTEXT_MAX_SIZE.
+  if (setFileLength > EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT)) {
+    InterlockedIncrement64((LONG64 *)&RequestContext->Vcb->VolumeMetrics
+                               .LargeIRPRegistrationCanceled);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "SetFile Length=%lu exceeds EVENT_CONTEXT_MAX_SIZE",
+                       setFileLength);
+    return STATUS_INVALID_PARAMETER;
+  }
+  *OutEventLength = sizeof(EVENT_CONTEXT) + setFileLength;
+  return STATUS_SUCCESS;
+}
+
+// Populates DOKAN_RENAME_INFORMATION from a validated DOKAN_RENAME_PLAN.
+// Caller must hold DokanFCBLockRO(Fcb).
+static NTSTATUS PopulateRenameEventInformations(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PEVENT_CONTEXT EventContext, __in_opt PFILE_OBJECT TargetFileObject,
+    __in_opt const UNICODE_STRING *TargetParentName,
+    __in const DOKAN_RENAME_PLAN *Plan) {
+  // Handle FileRenameInformation separately because FILE_RENAME_INFORMATION
+  // contains a HANDLE field whose size differs between 32-bit and 64-bit.
+  const FILE_RENAME_INFORMATION *renameInfo =
+      (const FILE_RENAME_INFORMATION *)
+          RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  PDOKAN_RENAME_INFORMATION renameContext =
+      (PDOKAN_RENAME_INFORMATION)((PCHAR)EventContext +
+                                  EventContext->Operation.SetFile.BufferOffset);
+
+  PopulateRenameFlags(
+      RequestContext->IrpSp->Parameters.SetFile.FileInformationClass,
+      renameInfo, renameContext);
+
+  PCHAR dest = (PCHAR)renameContext->FileName;
+  if (Plan->IsSimpleRename) {
+    RtlCopyMemory(dest, Fcb->FileName.Buffer, Plan->SourcePrefixBytes);
+    RtlCopyMemory(dest + Plan->SourcePrefixBytes, renameInfo->FileName,
+                  Plan->LeafBytes);
+  } else {
+    if (TargetFileObject == NULL || TargetParentName == NULL ||
+        TargetParentName->Buffer == NULL ||
+        TargetFileObject->FileName.Buffer == NULL) {
+      return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(dest, TargetParentName->Buffer, TargetParentName->Length);
+    size_t offset = TargetParentName->Length;
+    if (Plan->InsertSeparator) {
+      *(PWCHAR)(dest + offset) = L'\\';
+      offset += sizeof(WCHAR);
+    }
+    RtlCopyMemory(
+        dest + offset,
+        (const CHAR *)TargetFileObject->FileName.Buffer + Plan->LeafOffsetBytes,
+        Plan->LeafBytes);
+  }
+
+  *(PWCHAR)(dest + Plan->DestBytes) = L'\0';
+  renameContext->FileNameLength = (ULONG)Plan->DestBytes;
+
+  UNICODE_STRING destName =
+      DokanWrapUnicodeString(renameContext->FileName, (USHORT)Plan->DestBytes);
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Rename: \"%wZ\" => \"%wZ\", Fcb=%p, OpenCount=%lu, UncleanCount=%lu",
+      &Fcb->FileName, &destName, Fcb, Fcb->OpenCount, Fcb->UncleanCount);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -669,12 +973,13 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
-  ULONG eventLength;
+  ULONG eventLength = 0;
   BOOLEAN isRename = FALSE;
   PFILE_OBJECT targetFileObject = NULL;
-  PDokanFCB rootDirectoryFcb = NULL;
-  BOOLEAN rootDirectoryFcbLocked = FALSE;
-  PFILE_OBJECT rootDirObject = NULL;
+  WCHAR targetParentStackBuf[DOKAN_INLINE_RENAME_PARENT_CHARS];
+  UNICODE_STRING targetParentName = {0, 0, NULL};
+  PWCH targetParentHeapBuf = NULL;
+  DOKAN_RENAME_PLAN renamePlan = {0};
   PEVENT_CONTEXT eventContext;
   BOOLEAN isPagingIo = FALSE;
   BOOLEAN fcbLocked = FALSE;
@@ -801,20 +1106,15 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
         __leave;
       }
       isRename = TRUE;
-      /* Flush any opened files before doing a rename
-       * of the parent directory or the specific file
-       */
-      targetFileObject = RequestContext->IrpSp->Parameters.SetFile.FileObject;
-      if (targetFileObject != NULL) {
-        DOKAN_LOG_FINE_IRP(RequestContext,
-                           "FileObject Specified so perform flush %p \"%wZ\"",
-                           targetFileObject, &(targetFileObject->FileName));
-        PDokanCCB targetCcb = (PDokanCCB)targetFileObject->FsContext2;
-        ASSERT(targetCcb != NULL);
-        PDokanFCB targetFcb = (PDokanFCB)targetCcb->Fcb;
-        FlushAllCachedFcb(RequestContext, targetFcb, targetFileObject);
+      status = DokanPrepareRenameDispatch(
+          RequestContext,
+          RequestContext->IrpSp->Parameters.SetFile.FileInformationClass, fcb,
+          fileObject, targetParentStackBuf,
+          (USHORT)sizeof(targetParentStackBuf), &targetFileObject,
+          &targetParentName, &targetParentHeapBuf);
+      if (!NT_SUCCESS(status)) {
+        __leave;
       }
-      FlushAllCachedFcb(RequestContext, fcb, fileObject);
       break;
     default:
       DOKAN_LOG_FINE_IRP(
@@ -827,64 +1127,19 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
       fcbLocked = TRUE;
     }
 
-    // When this IRP is not handled in switch case, calculate the size of
-    // EVENT_CONTEXT: fixed header plus FileInformation buffer size.
-    eventLength = sizeof(EVENT_CONTEXT);
-    if (RequestContext->IrpSp->Parameters.SetFile.Length >
-        MAXULONG - eventLength) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Invalid SetFile Length received");
-      status = STATUS_INSUFFICIENT_RESOURCES;
-      __leave;
-    }
-    eventLength += RequestContext->IrpSp->Parameters.SetFile.Length;
-
     if (isRename) {
-      PFILE_RENAME_INFORMATION renameInfo =
-          (PFILE_RENAME_INFORMATION)
-              RequestContext->Irp->AssociatedIrp.SystemBuffer;
-      if (renameInfo->RootDirectory != NULL) {
-        // Relative rename
-        status = ObReferenceObjectByHandle(
-            renameInfo->RootDirectory, /*DesiredAccess=*/0, *IoFileObjectType,
-            RequestContext->Irp->RequestorMode, (PVOID*)&rootDirObject, NULL);
-        if (!NT_SUCCESS(status)) {
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "Failed to get RootDirectory object - %s",
-                             DokanGetNTSTATUSStr(status));
-          __leave;
-        }
-        // TODO: Create a helper to get FCB directly from FsContext2
-        PDokanCCB rootDirectoryCcb = (PDokanCCB)rootDirObject->FsContext2;
-        if (DokanCheckCCB(RequestContext, rootDirectoryCcb)) {
-          rootDirectoryFcb = (PDokanFCB)rootDirectoryCcb->Fcb;
-          ASSERT(rootDirectoryFcb != NULL);
-          DokanFCBLockRO(rootDirectoryFcb);
-          rootDirectoryFcbLocked = TRUE;
-          DOKAN_LOG_FINE_IRP(RequestContext, "RootDirectory FCB %p \"%wZ\"",
-                             rootDirectoryFcb, rootDirectoryFcb->FileName);
-          // NTFS does not seem to support relative stream rename. In our case
-          // we do our best but having a FileName without the base is clearly
-          // invalid.
-          if (renameInfo->FileNameLength >= sizeof(WCHAR) &&
-              renameInfo->FileName[0] == L':') {
-            status = STATUS_INVALID_PARAMETER;
-            __leave;
-          }
-        } else {
-          ObDereferenceObject(rootDirObject);
-        }
-      }
-      // This is a dry run just to get the needed size to AllocateEventContext
-      ULONG renameFileNameLength = PopulateRenameEventInformations(
-          RequestContext, fcb, NULL, rootDirectoryFcb);
-      if (renameFileNameLength > MAXULONG - eventLength) {
-        DOKAN_LOG_FINE_IRP(RequestContext,
-                           "Invalid destination FileName length %lu",
-                           renameFileNameLength);
-        status = STATUS_INSUFFICIENT_RESOURCES;
+      status = DokanPlanRenameEvent(
+          RequestContext, fcb, targetFileObject,
+          targetFileObject != NULL ? &targetParentName : NULL, &renamePlan);
+      if (!NT_SUCCESS(status)) {
         __leave;
       }
-      eventLength += renameFileNameLength;
+      eventLength = renamePlan.EventLength;
+    } else {
+      status = DokanValidateSetInfoEventLength(RequestContext, &eventLength);
+      if (!NT_SUCCESS(status)) {
+        __leave;
+      }
     }
 
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
@@ -898,22 +1153,30 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.SetFile.FileInformationClass =
         RequestContext->IrpSp->Parameters.SetFile.FileInformationClass;
 
-    // the size of FileInformation
-    eventContext->Operation.SetFile.BufferLength =
-        RequestContext->IrpSp->Parameters.SetFile.Length;
-
     // the offset from beginning of structure to fill FileInfo
     eventContext->Operation.SetFile.BufferOffset = sizeof(EVENT_CONTEXT);
 
     if (isRename) {
-      PopulateRenameEventInformations(RequestContext, fcb, eventContext,
-                                      rootDirectoryFcb);
+      eventContext->Operation.SetFile.BufferLength =
+          (ULONG)FIELD_OFFSET(DOKAN_RENAME_INFORMATION, FileName) +
+          (ULONG)renamePlan.DestBytes;
+      status = PopulateRenameEventInformations(
+          RequestContext, fcb, eventContext, targetFileObject,
+          targetFileObject != NULL ? &targetParentName : NULL, &renamePlan);
+      if (!NT_SUCCESS(status)) {
+        DokanFreeEventContext(eventContext);
+        __leave;
+      }
     } else {
-      // copy FileInformation
-      RtlCopyMemory(
-          (PCHAR)eventContext + eventContext->Operation.SetFile.BufferOffset,
-          RequestContext->Irp->AssociatedIrp.SystemBuffer,
-          RequestContext->IrpSp->Parameters.SetFile.Length);
+      eventContext->Operation.SetFile.BufferLength =
+          RequestContext->IrpSp->Parameters.SetFile.Length;
+      if (RequestContext->IrpSp->Parameters.SetFile.Length > 0) {
+        // copy FileInformation
+        RtlCopyMemory(
+            (PCHAR)eventContext + eventContext->Operation.SetFile.BufferOffset,
+            RequestContext->Irp->AssociatedIrp.SystemBuffer,
+            RequestContext->IrpSp->Parameters.SetFile.Length);
+      }
     }
 
     if (!isPagingIo) {
@@ -940,9 +1203,8 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
   } __finally {
-    if (rootDirectoryFcbLocked) {
-      DokanFCBUnlock(rootDirectoryFcb);
-      ObDereferenceObject(rootDirObject);
+    if (targetParentHeapBuf != NULL) {
+      DokanFree(targetParentHeapBuf);
     }
     if (fcbLocked)
       DokanFCBUnlock(fcb);

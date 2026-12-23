@@ -327,6 +327,34 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Harden `IRP_MJ_SET_INFORMATION` and rename dispatch in
+  `sys/fileinfo.c`: remove `ObReferenceObjectByHandle` on
+  `FILE_RENAME_INFORMATION.RootDirectory` (and `PopulateRelativeRenamePath`),
+  validate `Parameters.SetFile.FileObject` belongs to the mount's device/VPB
+  with a valid `CCB` (`STATUS_NOT_SAME_DEVICE` / `STATUS_INVALID_PARAMETER`),
+  and snapshot the target parent FCB name under `DokanFCBLockRO` before
+  unlocking it and locking the source FCB (eliminating cross-filesystem
+  `FsContext2` type confusion, dual-FCB lock deadlocks, and
+  `ObDereferenceObject` under `MainResource`); replace duplicate rename
+  dry-run sizing with single-pass `DokanCorePlanSimpleRename` /
+  `DokanCorePlanTargetRename` / `DokanCoreCalcRenameEventLength` planning
+  (fixing UNC fully qualified renames, #1099, trailing-backslash regular-file
+  simple renames, qualified/relative stream rename rejection, and volume-root
+  rename rejection with `STATUS_ACCESS_DENIED`); validate rename input buffer
+  lengths and reject undefined `FileRenameInformationEx` flag bits outside
+  `0x000001FF` with `STATUS_NOT_SUPPORTED` (#1579); enforce
+  `EVENT_CONTEXT_MAX_SIZE` before `AllocateEventContext` for all
+  `SetInformation` classes (incrementing `LargeIRPRegistrationCanceled`); fix
+  pass-by-value `UNICODE_STRING` `%wZ` logging in
+  `PopulateRenameEventInformations`; remove the now-unused
+  `DokanSearchWcharinUnicodeStringWithUlong` helper from `sys/util/str.{h,c}`;
+  prune resolved `GAP-03`, `GAP-14` (rename), `GAP-35`, `GAP-43` (rename), and
+  `InfoQueriesTest.ReadDirectoryChangesSameDirRenameDifferentParentCase`
+  (`GAP-13`, now passing via live target-parent FCB casing while
+  `IsInSameDirectory` remains unchanged) `fstest` baseline entries, mark
+  `RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView` (`GAP-04`)
+  `allow_xpass` on `mirror_unc` when a host minifilter pre-faults remote files
+  on open; and expand `RenameFlagsSuite` in `driver_test`.
 - Kernel / Testing - Extract Layer 1 pure-C11 UTF-16 reverse-search,
   prefix-change, and rename planning helpers into `sys/core/path_rules.{h,c}`
   (`DokanCoreFindLastUtf16Char`, `DokanCorePlanChangePrefix`,
@@ -403,9 +431,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `DokanCoreValidateCreatePath`, `DokanCoreTrimDefaultDataStream`,
   `DokanCoreParentSpan`): fix handle-relative mount-root alternate data stream
   FCB keys (`\ + :stream -> \:stream` without trailing embedded NUL, #1472),
-  prevent `USHORT` truncation on overlong relative create compositions and
-  guard `PopulateRelativeRenamePath` (`sys/fileinfo.c`) against zero-length
-  root FCBs, canonicalize trailing `:$DATA`/`::$DATA` FCB keys across create
+  prevent `USHORT` truncation on overlong relative create compositions,
+  canonicalize trailing `:$DATA`/`::$DATA` FCB keys across create
   and rename completion while preserving explicit stream syntax for user-mode
   callbacks, eliminate trailing-backslash FCB key duplication in
   `DokanComputeCreateLookupKey`, and add `tests/sys_core/` and `driver_test`
