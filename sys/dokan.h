@@ -817,8 +817,8 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in PDokanResourceDebugInfo DebugInfo,
                                     __in PDOKAN_LOGGER Logger,
                                     __in const char *Site,
-                                    __in const UNICODE_STRING *ResourceName,
-                                    __in const void *ResourcePointer);
+                                    __in_opt const UNICODE_STRING *ObjectName,
+                                    __in const void *ObjectPointer);
 
 VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
                                       __in PDokanResourceDebugInfo DebugInfo);
@@ -831,13 +831,16 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
 
 #define DokanLockDebugEnabled(dcb) ((dcb)->LockDebugEnabled)
 
+// Pass NULL rather than mutable &(fcb)->FileName in the FCB and paging-I/O lock
+// macros so lock-debug contention warnings never read a torn or freed FileName
+// buffer during a concurrent rename (DokanLockWarn formats NULL as <no name>
+// alongside the FCB pointer).
 #define DokanFCBLockRW(fcb)                                                   \
   do {                                                                        \
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                             \
       DokanResourceLockWithDebugInfo(                                         \
           TRUE, (fcb)->AdvancedFCBHeader.Resource, &(fcb)->ResourceDebugInfo, \
-          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,     \
-          (fcb));                                                             \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, NULL, (fcb));         \
     } else {                                                                  \
       DokanResourceLockRW((fcb)->AdvancedFCBHeader.Resource);                 \
     }                                                                         \
@@ -848,8 +851,7 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                              \
       DokanResourceLockWithDebugInfo(                                          \
           FALSE, (fcb)->AdvancedFCBHeader.Resource, &(fcb)->ResourceDebugInfo, \
-          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,      \
-          (fcb));                                                              \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, NULL, (fcb));          \
     } else {                                                                   \
       DokanResourceLockRO((fcb)->AdvancedFCBHeader.Resource);                  \
     }                                                                          \
@@ -870,8 +872,7 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                            \
       DokanResourceLockWithDebugInfo(                                        \
           TRUE, &(fcb)->PagingIoResource, &(fcb)->PagingIoResourceDebugInfo, \
-          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,    \
-          (fcb));                                                            \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, NULL, (fcb));        \
     } else {                                                                 \
       DokanResourceLockRW(&(fcb)->PagingIoResource);                         \
     }                                                                        \
@@ -882,8 +883,7 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                             \
       DokanResourceLockWithDebugInfo(                                         \
           FALSE, &(fcb)->PagingIoResource, &(fcb)->PagingIoResourceDebugInfo, \
-          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, &(fcb)->FileName,     \
-          (fcb));                                                             \
+          &(fcb)->Vcb->ResourceLogger, DokanCallSiteID, NULL, (fcb));         \
     } else {                                                                  \
       DokanResourceLockRO(&(fcb)->PagingIoResource);                          \
     }                                                                         \
