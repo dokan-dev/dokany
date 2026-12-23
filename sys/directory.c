@@ -354,6 +354,17 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
+// Runs on the pull thread without Fcb->MainResource. A failed SL_RESTART_SCAN
+// still rewinds the cursor (user mode may have dropped its cached DirList);
+// never trust EventInfo->Operation.Directory.Index on error paths.
+static VOID DokanRewindCursorOnFailedRestart(__in UCHAR IrpSpFlags,
+                                             __inout_opt PDokanCCB Ccb) {
+  if (Ccb != NULL && FlagOn(IrpSpFlags, SL_RESTART_SCAN) &&
+      !FlagOn(IrpSpFlags, SL_INDEX_SPECIFIED)) {
+    InterlockedExchange64((LONG64 volatile *)&Ccb->Context, 0);
+  }
+}
+
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo) {
   ULONG bufferLen = 0;
@@ -366,17 +377,18 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
 
   buffer = GetOutputBuffer(RequestContext->Irp);
   bufferLen = RequestContext->IrpSp->Parameters.QueryDirectory.Length;
+  ccb = (RequestContext->IrpSp->FileObject != NULL)
+            ? RequestContext->IrpSp->FileObject->FsContext2
+            : NULL;
 
   if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
+    DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
     RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
     DokanFreeAllocatedMdl(RequestContext);
     return;
   }
 
-  ccb = (RequestContext->IrpSp->FileObject != NULL)
-            ? RequestContext->IrpSp->FileObject->FsContext2
-            : NULL;
   isSuccessOrOverflow = (BOOLEAN)(NT_SUCCESS(EventInfo->Status) ||
                                   EventInfo->Status == STATUS_BUFFER_OVERFLOW);
 
@@ -400,11 +412,8 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
     if (isSuccessOrOverflow) {
       InterlockedExchange64((LONG64 volatile *)&ccb->Context,
                             (LONG64)EventInfo->Operation.Directory.Index);
-    } else if (FlagOn(RequestContext->IrpSp->Flags, SL_RESTART_SCAN) &&
-               !FlagOn(RequestContext->IrpSp->Flags, SL_INDEX_SPECIFIED)) {
-      // A failed SL_RESTART_SCAN still rewinds the cursor (user mode may have
-      // dropped its cached DirList); never trust EventInfo->Index on errors.
-      InterlockedExchange64((LONG64 volatile *)&ccb->Context, 0);
+    } else {
+      DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
     }
     ccb->UserContext = EventInfo->Context;
   }

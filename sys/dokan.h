@@ -988,6 +988,9 @@ typedef struct _DokanContextControlBlock {
   // the pull thread in DokanCompleteDirectoryControl without
   // Fcb->MainResource).
   ULONG64 Context;
+
+  // Locking: Plain 64-bit load/store (not interlocked; read in dispatch and
+  // written from EventInfo->Context in completion handlers).
   ULONG64 UserContext;
 
   // Locking: Written once under DokanFCBLockRW(Fcb) in
