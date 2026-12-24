@@ -73,7 +73,6 @@ manifests under `baselines/`.
 | [GAP-27](#gap-27-open-by-file-id-and-ntfs-object-ids) | Open-by-File-ID and NTFS Object IDs | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
-| [GAP-32](#gap-32-guest-hang-canceling-oplock-break-wait-create-irp-on-build-26100) | Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100 | `memfs`, `mirror` | Crash / Handle Leak |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
@@ -1177,50 +1176,6 @@ NTFS on Windows 11 build 26200):
 - `InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
-
-### GAP-32: Guest Hang Canceling Oplock-Break-Wait Create IRP on Build 26100
-
-- **Severity:** Crash / Handle Leak
-- **Affected Targets:** `memfs`, `mirror` (Windows build `26100`)
-- **Tracking Issue:**
-  [#1496](https://github.com/dokan-dev/dokany/issues/1496)
-  (see also `GAP-01` in `tests/driver_test/KNOWN_ISSUES.md`)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1][ms-fsa-open-existing] and
-[MS-FSA 2.1.5.18][ms-fsa-oplock], canceling a synchronous `CreateFileW` /
-`NtCreateFile` blocked awaiting an oplock break acknowledgment (via
-`CancelSynchronousIo`) unblocks the caller promptly with
-`ERROR_OPERATION_ABORTED` / `STATUS_CANCELLED` without deadlocking the holder
-handle (verified against NTFS `--strict` in 14 ms on Windows Server 2025 build
-26100.1742).
-
-**Observed Dokan Behavior:**
-On Windows Server 2025 build 26100.1742 in CI, invoking `CancelSynchronousIo`
-against a synchronous open waiting on an oplock break
-(`FsRtlOplockBreakH` / `FsRtlCheckOplock` with
-`DokanRetryCreateAfterOplockBreak` and `DokanQueueAsyncCancelCreateIrp` in
-`sys/create.c` and `sys/event.c`) hangs the guest past the 300 s idle timeout
-(requiring NMI BugCheck `0x80`). This reproduced deterministically on both
-`memfs_drive` x86 and `memfs_drive` x64 (before `mirror_*` targets executed on
-the same guest), while passing on Server 2016 (14393), Server 2019 (17763),
-Server 2022 (20348), and Windows 11 25H2 (26200). Both `dokan_memfs.json` and
-`dokan_mirror.json` (`mirror_base`) mark the test `skip_crash` strictly on build
-`26100` until the kernel hang ([#1496](https://github.com/dokan-dev/dokany/issues/1496))
-is fixed. The test is split into
-`CancelSynchronousIoAbortsRwhBreakWaitCreate` (`FsRtlCheckOplock`) and
-`CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate` (`FsRtlOplockBreakH`);
-both halves keep `skip_crash` on build `26100` until each is individually probed
-on a build-`26100` host (re-verify with `--strict` once fixed).
-
-**Covered Tests:**
-
-- `LocksOplocksTest.CancelSynchronousIoAbortsOpenRequiringOplockWaitCreate`
-  (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
-  `skip_crash`)
-- `LocksOplocksTest.CancelSynchronousIoAbortsRwhBreakWaitCreate`
-  (`memfs`, `mirror`, `os_min_build: 26100`, `os_max_build: 26100`,
-  `skip_crash`)
 
 ### GAP-36: `memfs` Reports Directory Flag on Directory Named `$DATA` Streams
 

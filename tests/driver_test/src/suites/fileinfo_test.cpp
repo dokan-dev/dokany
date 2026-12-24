@@ -3522,10 +3522,10 @@ TEST(FileInfoSuite, ConcurrentSameHandleSetEndOfFileCancelReleasesReservation) {
     EXPECT_TRUE(out.map_ok) << FormatWin32Error(out.map_err);
     EXPECT_TRUE(out.after_map_ok) << FormatWin32Error(out.after_map_err);
     // Stop after the first non-fatal EXPECT failure (e.g. a blocked cancel
-    // returning once the gate safety timeout releases the callback on build
-    // 26100) so remaining cases do not repeat the wait; a cancel_wait_ms
-    // timeout inside the helper exits earlier via ASSERT_NO_FATAL_FAILURE and
-    // leaves unmount to ~ScopedMount.
+    // returning once the gate safety timeout releases the callback) so
+    // remaining cases do not repeat the wait; a cancel_wait_ms timeout inside
+    // the helper exits earlier via ASSERT_NO_FATAL_FAILURE and leaves unmount
+    // to ~ScopedMount.
     if (::testing::Test::HasFailure()) {
       break;
     }

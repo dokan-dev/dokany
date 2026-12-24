@@ -677,10 +677,14 @@ NTSTATUS DokanCheckOplock(
 }
 
 VOID DokanCompleteIrpRequest(__in PIRP Irp, __in NTSTATUS Status) {
-  if (Status != STATUS_PENDING) {
-    Irp->IoStatus.Status = Status;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+  if (Status == STATUS_PENDING) {
+    return;
   }
+  Irp->IoStatus.Status = Status;
+  if (DokanTrySignalSyncWait(Irp, Status)) {
+    return;
+  }
+  IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
 NTSTATUS DokanNotifyReportChangeForVcb(__in PREQUEST_CONTEXT RequestContext,
@@ -985,7 +989,9 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
       warned = TRUE;
       lastWarnTime = systemTime;
     }
-    KeDelayExecutionThread(KernelMode, TRUE, &wait);
+    // Stay non-alertable so polling does not consume a pending kernel-mode
+    // cancellation or thread-termination alert.
+    KeDelayExecutionThread(KernelMode, /*Alertable=*/FALSE, &wait);
   }
 
   if (ExIsResourceAcquiredExclusiveLite(Resource)) {

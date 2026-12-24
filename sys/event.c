@@ -556,7 +556,7 @@ VOID DokanPrePostIrp(IN PVOID Context, IN PIRP Irp)
   DokanBuildRequestContext(irpSp->DeviceObject, Irp, /*IsTopLevelIrp=*/FALSE,
                            &requestContext);
   DOKAN_LOG_FINE_IRP((&requestContext), "Mark Irp pending");
-  IoMarkIrpPending(Irp);
+  DokanMarkIrpPending(Irp);
 }
 
 NTSTATUS
@@ -651,8 +651,8 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
   }
 
   // If the IRP was canceled just before or during our setup, try to back out
-  // before calling IoMarkIrpPending so returning STATUS_CANCELLED never leaves
-  // SL_PENDING_RETURNED set (which triggers Driver Verifier 0xC9).
+  // before calling DokanMarkIrpPending so returning STATUS_CANCELLED never
+  // leaves SL_PENDING_RETURNED set (which triggers Driver Verifier 0xC9).
   if (RequestContext->Irp->Cancel) {
     if (IoSetCancelRoutine(RequestContext->Irp, NULL) != NULL) {
       // We successfully unregistered the cancel routine before the OS fired it.
@@ -668,7 +668,7 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
     // release the lock.
   }
 
-  IoMarkIrpPending(RequestContext->Irp);
+  DokanMarkIrpPending(RequestContext->Irp);
   InsertTailList(&IrpList->ListHead, &irpEntry->ListEntry);
 
   if (IrpList->EventEnabled) {
@@ -821,6 +821,10 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
                                      __in NTSTATUS Status) {
   if (!RequestContext->Vcb) {
     DokanFreeIrpEntry(CancelEntry);
+    RequestContext->Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(
+        RequestContext->Irp,
+        NT_SUCCESS(Status) ? STATUS_INVALID_DEVICE_REQUEST : Status);
     return;
   }
   // Always defer DokanCancelCreateIrp to a PASSIVE_LEVEL system worker thread:

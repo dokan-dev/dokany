@@ -545,6 +545,8 @@ VOID DokanRetryCreateAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
     DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
                DokanGetNTSTATUSStr(status));
     DokanFreeIrpEntry(cancelEntry);
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, status);
     return;
   }
   if (NT_SUCCESS(Irp->IoStatus.Status)) {
