@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Bakes a test-ready Windows Server Core qcow2 image under QEMU/KVM (unattended install + provisioning).
+# Bakes a test-ready Windows CI qcow2 image under QEMU/KVM (unattended install + provisioning).
 #
 # Usage: bake_image.sh <os_id> <output_dir>
-#   os_id: must match scripts/ci/vm/os/<os_id>.env (e.g. server2016, server2019, server2022, server2025)
+#   os_id: must match scripts/ci/vm/os/<os_id>.env (e.g. server2016, server2019, server2022, server2025, win11-26h2)
 #
-# Output (<output_dir>): base.qcow2 (compacted, uncompressed; actions/cache compresses it with zstd)
-# and id_ed25519 (the key authorized for SSH into the guest as Administrator).
+# Output (<output_dir>): base.qcow2 (compacted, uncompressed; actions/cache compresses it with zstd),
+# id_ed25519 (the key authorized for SSH into the guest as Administrator), and vm_uuid (the unique
+# per-image UUID used to derive matching SMBIOS/disk/NIC identity at bake and test time).
 set -euo pipefail
 
 usage='usage: bake_image.sh <os_id> <output_dir>'
@@ -17,16 +18,26 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 PROVISIONING_DIR="$SCRIPT_DIR/provisioning"
 # shellcheck source=scripts/ci/vm/common.sh
 source "$SCRIPT_DIR/common.sh"
+# shellcheck source=scripts/ci/vm/os_env.sh
+source "$SCRIPT_DIR/os_env.sh"
+# shellcheck source=scripts/ci/vm/vm_identity.sh
+source "$SCRIPT_DIR/vm_identity.sh"
 
-OS_ENV="$SCRIPT_DIR/os/${OS_ID}.env"
-if [[ ! "$OS_ID" =~ ^[a-z0-9_-]+$ ]] || [[ ! -f "$OS_ENV" ]]; then
-  echo "ERROR: unsupported OS '$OS_ID' (missing $OS_ENV). $usage" >&2
-  exit 2
-fi
-# shellcheck source=/dev/null
-source "$OS_ENV"
+load_vm_os_env "$SCRIPT_DIR" "$OS_ID" "$usage"
 : "${ISO_URL:?ISO_URL not set in $OS_ENV}"
 : "${IMAGE_INDEX:?IMAGE_INDEX not set in $OS_ENV}"
+if [[ ! "$IMAGE_INDEX" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: invalid IMAGE_INDEX '$IMAGE_INDEX' in $OS_ENV (expected positive integer)." >&2
+  exit 2
+fi
+if [[ ! "$DISK_SIZE" =~ ^[1-9][0-9]*[GM]$ ]]; then
+  echo "ERROR: invalid DISK_SIZE '$DISK_SIZE' in $OS_ENV (expected e.g. 20G or 64G)." >&2
+  exit 2
+fi
+if [[ ! "$INSTALL_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: invalid INSTALL_TIMEOUT '$INSTALL_TIMEOUT' in $OS_ENV (expected positive integer seconds)." >&2
+  exit 2
+fi
 
 EPHEMERAL_WORK_DIR=false
 if [[ -n "${RUNNER_TEMP:-}" ]]; then
@@ -88,19 +99,47 @@ CURL_OPTS=(
 
 TAIL_PID=""
 WATCH_PID=""
+BAKE_OK=false
+log_disk_usage() {
+  echo "--- Host disk usage ($1) ---"
+  df -h "$WORK_DIR" "$OUT_DIR"
+}
 cleanup() {
   if [[ -n "$TAIL_PID" ]]; then kill "$TAIL_PID" 2>/dev/null || true; fi
   if [[ -n "$WATCH_PID" ]]; then kill "$WATCH_PID" 2>/dev/null || true; fi
   pkill -f "qemu-system-x86_64.*$WORK_DIR/install.qcow2" 2>/dev/null || true
   if [[ -n "$TAIL_PID" ]]; then wait "$TAIL_PID" 2>/dev/null || true; fi
   if [[ -n "$WATCH_PID" ]]; then wait "$WATCH_PID" 2>/dev/null || true; fi
-  if [[ "$EPHEMERAL_WORK_DIR" == true ]]; then
+  rm -f "$OUT_DIR/base.qcow2.tmp"
+  if [[ "$EPHEMERAL_WORK_DIR" == true || "$BAKE_OK" == true ]]; then
     rm -rf "$WORK_DIR"
+  else
+    # Keep serial.log and diag*/ for the workflow's failure-diagnostics upload,
+    # and remove large/temporary bake files so failed runs leave no disk bloat.
+    rm -rf "$WORK_DIR/seed"
+    rm -f \
+      "$WORK_DIR/windows.iso" \
+      "$WORK_DIR/seed.iso" \
+      "$WORK_DIR/install.qcow2" \
+      "$WORK_DIR/OpenSSH-Win64.zip" \
+      "$WORK_DIR/verifier_config.env" \
+      "$WORK_DIR/id_ed25519" \
+      "$WORK_DIR/id_ed25519.pub" \
+      "$WORK_DIR/vm_uuid" \
+      "$WORK_DIR/monitor.sock" \
+      "$WORK_DIR/install-stalled"
   fi
 }
 trap cleanup EXIT
 
 log "Host CPU: $(host_cpu_model); QEMU CPU model: $QEMU_CPU"
+log "Bake config ($OS_ID): disk=$DISK_SIZE install_timeout=${INSTALL_TIMEOUT}s index=$IMAGE_INDEX unattend=$UNATTEND_FILE extra_provision=${EXTRA_PROVISION_SCRIPT:-none}"
+VM_UUID="$(tr '[:upper:]' '[:lower:]' < /proc/sys/kernel/random/uuid)"
+set_vm_identity_from_uuid "$VM_UUID"
+printf '%s\n' "$VM_UUID" > "$WORK_DIR/vm_uuid"
+# Log only the prefix so a live public bake log does not expose the full UUID.
+log "Generated per-image VM identity (UUID prefix ${VM_UUID:0:8})"
+log_disk_usage "start"
 
 log "Downloading Windows evaluation ISO ($OS_ID)"
 t0=$(date +%s)
@@ -113,6 +152,7 @@ if (( iso_bytes < 2147483648 )) || [[ "$iso_magic" != "CD001" && "$iso_magic" !=
   exit 1
 fi
 echo "windows.iso: $(du -h "$WORK_DIR/windows.iso" | cut -f1) in $(( $(date +%s) - t0 ))s, magic $iso_magic, sha256 $(sha256sum "$WORK_DIR/windows.iso" | cut -d' ' -f1)"
+log_disk_usage "after ISO download"
 
 log "Downloading Win32-OpenSSH"
 curl "${CURL_OPTS[@]}" -o "$WORK_DIR/OpenSSH-Win64.zip" "$OPENSSH_URL"
@@ -122,13 +162,16 @@ log "Building seed ISO"
 SEED_DIR="$WORK_DIR/seed"
 rm -rf "$SEED_DIR"
 mkdir -p "$SEED_DIR"
-rm -f "$OUT_DIR/id_ed25519" "$OUT_DIR/id_ed25519.pub"
-ssh-keygen -q -t ed25519 -N "" -C "dokany-ci" -f "$OUT_DIR/id_ed25519"
-cp "$OUT_DIR/id_ed25519.pub" "$SEED_DIR/authorized_keys"
-rm -f "$OUT_DIR/id_ed25519.pub"
+rm -f "$WORK_DIR/id_ed25519" "$WORK_DIR/id_ed25519.pub"
+ssh-keygen -q -t ed25519 -N "" -C "dokany-ci" -f "$WORK_DIR/id_ed25519"
+cp "$WORK_DIR/id_ed25519.pub" "$SEED_DIR/authorized_keys"
+rm -f "$WORK_DIR/id_ed25519.pub"
 cp "$WORK_DIR/OpenSSH-Win64.zip" "$REPO_ROOT/cert/DokanCA.cer" "$REPO_ROOT/scripts/install_wlk_ifstest.ps1" \
    "$PROVISIONING_DIR/provision_guest.ps1" "$PROVISIONING_DIR/verifier_helpers.ps1" "$VERIFIER_CFG_FILE" "$SEED_DIR/"
-sed "s/@IMAGE_INDEX@/$IMAGE_INDEX/" "$PROVISIONING_DIR/autounattend.xml" > "$SEED_DIR/autounattend.xml"
+if [[ -n "$EXTRA_PROVISION_SCRIPT" ]]; then
+  cp "$SCRIPT_DIR/$EXTRA_PROVISION_SCRIPT" "$SEED_DIR/extra_provision.ps1"
+fi
+sed "s/@IMAGE_INDEX@/$IMAGE_INDEX/" "$SCRIPT_DIR/$UNATTEND_FILE" > "$SEED_DIR/autounattend.xml"
 sed 's/\r$//; s/$/\r/' "$PROVISIONING_DIR/run_provisioning.cmd" > "$SEED_DIR/run_provisioning.cmd"
 xmllint --noout "$SEED_DIR/autounattend.xml"
 genisoimage -quiet -J -r -V DOKANSEED -o "$WORK_DIR/seed.iso" "$SEED_DIR"
@@ -197,10 +240,12 @@ install_windows() {
   watch_install &
   WATCH_PID=$!
   local rc=0
-  # 20 minute cap per attempt so 2 attempts + ISO download + compaction stay inside the 60m job timeout.
-  timeout 1200 qemu-system-x86_64 \
+  # Per-attempt cap (default 1200s / 20m for Server Core; 2100s / 35m for win11-26h2)
+  # so 2 attempts + ISO download + compaction stay inside the vm-image job timeout.
+  timeout "$INSTALL_TIMEOUT" qemu-system-x86_64 \
     -enable-kvm \
     -machine q35,accel=kvm \
+    "${QEMU_IDENTITY_ARGS[@]}" \
     -cpu "$QEMU_CPU" \
     -smp 4 \
     -m 6G \
@@ -210,13 +255,13 @@ install_windows() {
     -serial "file:$SERIAL_LOG" \
     -device ahci,id=ahci \
     -drive "file=$WORK_DIR/install.qcow2,format=qcow2,if=none,id=hd0,cache=unsafe,discard=unmap" \
-    -device ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1 \
+    -device "ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1${QEMU_DISK_SERIAL_OPT}" \
     -drive "file=$WORK_DIR/windows.iso,media=cdrom,if=none,id=cd0" \
     -device ide-cd,drive=cd0,bus=ahci.1 \
     -drive "file=$WORK_DIR/seed.iso,media=cdrom,if=none,id=cd1" \
     -device ide-cd,drive=cd1,bus=ahci.2 \
     -netdev user,id=net0 \
-    -device e1000e,netdev=net0 \
+    -device "e1000e,netdev=net0${QEMU_NIC_MAC_OPT}" \
     -boot order=dc || rc=$?
   kill "$TAIL_PID" "$WATCH_PID" 2>/dev/null || true
   wait "$TAIL_PID" "$WATCH_PID" 2>/dev/null || true
@@ -229,11 +274,11 @@ for attempt in 1 2; do
   log "Installing and provisioning Windows ($OS_ID) under QEMU/KVM (attempt $attempt)"
   # Keep disk creation outside the ||-guarded function so set -e aborts immediately if it fails.
   rm -f "$WORK_DIR/install.qcow2"
-  qemu-img create -q -f qcow2 "$WORK_DIR/install.qcow2" 20G
+  qemu-img create -q -f qcow2 "$WORK_DIR/install.qcow2" "$DISK_SIZE"
   t0=$(date +%s)
   qemu_rc=0
   install_windows || qemu_rc=$?
-  echo "QEMU exited with code $qemu_rc after $(( $(date +%s) - t0 ))s"
+  echo "QEMU exited with code $qemu_rc after $(( $(date +%s) - t0 ))s (install.qcow2: $(du -h "$WORK_DIR/install.qcow2" 2>/dev/null | cut -f1 || echo missing))"
   if [[ $qemu_rc -eq 0 ]] && grep -q PROVISIONING_SUCCEEDED "$SERIAL_LOG"; then
     break
   fi
@@ -249,9 +294,19 @@ for attempt in 1 2; do
 done
 
 log "Compacting image"
-rm -f "$WORK_DIR/windows.iso" "$WORK_DIR/seed.iso"
+rm -rf "$WORK_DIR/seed"
+rm -f "$WORK_DIR/windows.iso" "$WORK_DIR/seed.iso" "$WORK_DIR/OpenSSH-Win64.zip"
+ls -lh "$WORK_DIR/install.qcow2"
+log_disk_usage "before compaction"
 # Drops the TRIMmed free space and the pagefile cleared at shutdown. No extra compression here:
-# actions/cache already compresses with 'zstd --long=30' and decompresses inline on restore.
-qemu-img convert -O qcow2 "$WORK_DIR/install.qcow2" "$OUT_DIR/base.qcow2"
+# actions/cache compresses with zstdmt (ZSTD_CLEVEL in build-and-test.yml) and decompresses on restore.
+rm -f "$OUT_DIR/base.qcow2.tmp"
+qemu-img convert -O qcow2 "$WORK_DIR/install.qcow2" "$OUT_DIR/base.qcow2.tmp"
+mv -f "$OUT_DIR/base.qcow2.tmp" "$OUT_DIR/base.qcow2"
+mv -f "$WORK_DIR/id_ed25519" "$OUT_DIR/id_ed25519"
+mv -f "$WORK_DIR/vm_uuid" "$OUT_DIR/vm_uuid"
+BAKE_OK=true
 rm -f "$WORK_DIR/install.qcow2"
 ls -lh "$OUT_DIR/base.qcow2"
+echo "base.qcow2 bytes: $(stat -c%s "$OUT_DIR/base.qcow2")"
+log_disk_usage "after compaction"

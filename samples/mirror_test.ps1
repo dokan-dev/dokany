@@ -339,8 +339,8 @@ foreach ($mirror in $Mirrors) {
 		$null = $app.Handle
 		$testBodySucceeded = $false
 		try {
-			# When mirror finished mounting, Test-Path will return success.
-			$count = 20;
+			# When mirror finishes mounting, Test-Path returns success (up to 15s).
+			$count = 60;
 			while (!(Test-Path -LiteralPath "$($destination)\tmp") -and ($count -ne 0)) {
 				if ($app.HasExited) {
 					throw "Mirror process exited prematurely with code $($app.ExitCode) for command $command"

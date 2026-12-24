@@ -923,17 +923,53 @@ if (`$n -eq 1) {
     }
     $memfs2016 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 14393 -Arch 'x86'
     $memfs2025 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 26100 -Arch 'x64'
+    $memfs26300 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target 'memfs_drive' -OsBuild 26300 -Arch 'x64'
     if ($memfs2016.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         $memfs2025.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
+        $memfs26300.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         @($memfs2016.ActiveEntries.Keys).Count -ne 29 -or
         @($memfs2025.ActiveEntries.Keys).Count -ne 29) {
         throw 'StatInformationTest os_min_build/os_max_build predicate failed'
     }
+    if ($memfs2025.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
+        $memfs2025.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseDirTest') -or
+        -not $memfs26300.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
+        -not $memfs26300.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseDirTest') -or
+        @($memfs26300.ActiveEntries.Keys).Count -ne 31) {
+        throw "memfs_drive 26300 os_min_build=26300 predicate failed (count=$(@($memfs26300.ActiveEntries.Keys).Count))"
+    }
+    $memfsNotif = $memfs26300.ActiveEntries['ChangeNotification.NotificationCleanupAttribTest']
+    $memfsDirTime = $memfs26300.ActiveEntries['CloseCleanupDelete.UpdateOnCloseDirTest']
+    if (-not $memfsNotif.AllowXpass -or (($memfsNotif.ExpectedStatuses -join ',') -ne 'C0000046') -or
+        -not $memfsDirTime.AllowXpass -or (($memfsDirTime.ExpectedStatuses -join ',') -ne 'C000001C') -or
+        (($memfsDirTime.ExpectedVariants -join ',') -ne '00000003')) {
+        throw 'memfs_drive 26300 LastAccess xfail entry fields mismatch'
+    }
     $mirror2019 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 17763 -Arch 'x64'
     $mirror2022 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 20348 -Arch 'x64'
-    if (-not $mirror2019.ActiveEntries.Contains('StreamEnhancements.StreamNotifySizeTest') -or
-        $mirror2022.ActiveEntries.Contains('StreamEnhancements.StreamNotifySizeTest')) {
-        throw 'mirror StreamNotifySizeTest os_max_build=17763 predicate failed'
+    $mirror2025 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 26100 -Arch 'x64'
+    $mirror26300 = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_drive' -OsBuild 26300 -Arch 'x64'
+    foreach ($mr in @($mirror2019, $mirror2022, $mirror2025, $mirror26300)) {
+        if (-not $mr.ActiveEntries.Contains('StreamEnhancements.StreamNotifySizeTest')) {
+            throw 'mirror StreamNotifySizeTest should be active across builds (#1555)'
+        }
+        $sns = $mr.ActiveEntries['StreamEnhancements.StreamNotifySizeTest']
+        if (-not $sns.AllowXpass -or (($sns.ExpectedStatuses -join ',') -ne 'C0000046')) {
+            throw 'mirror StreamNotifySizeTest must pin C0000046 with allow_xpass=true'
+        }
+    }
+    if ($mirror2025.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
+        -not $mirror26300.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
+        $mirror26300.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseDirTest')) {
+        throw 'mirror_drive 26300 LastAccess predicate failed'
+    }
+    # Keep standalone os_max_build (without os_min_build) covered.
+    $maxOnlyPath = Join-Path $ifsTmpDir 'os_max_only.json'
+    Write-Utf8File -Path $maxOnlyPath -Content '{"schema_version":1,"targets":{"t":{"xfails":{"A.B":{"reason":"r","expected_statuses":["C0000046"],"os_max_build":17763}}}}}'
+    $maxOnly17763 = Resolve-IfsTestBaselineTarget -Path $maxOnlyPath -Target 't' -OsBuild 17763 -Arch 'x64'
+    $maxOnly20348 = Resolve-IfsTestBaselineTarget -Path $maxOnlyPath -Target 't' -OsBuild 20348 -Arch 'x64'
+    if (-not $maxOnly17763.ActiveEntries.Contains('A.B') -or $maxOnly20348.ActiveEntries.Contains('A.B')) {
+        throw 'Standalone os_max_build=17763 predicate failed'
     }
     $juncRes = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_mirror.json' -Target 'mirror_junction' -OsBuild 20348 -Arch 'x64'
     if (@($juncRes.ExpectedGroups).Count -ne 14 -or

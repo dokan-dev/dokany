@@ -1,7 +1,7 @@
 name: Build and Test
 
 # Builds, test-signs and packages Dokan, then installs it with Driver Verifier enabled in Windows
-# Server 2016 / 2019 / 2022 / 2025 VMs (QEMU/KVM on Linux runners) and runs the file system test suites.
+# Server 2016 / 2019 / 2022 / 2025 and Windows 11 26H2 VMs (QEMU/KVM on Linux runners) and runs the file system test suites.
 # See scripts/ci/README.md.
 
 on:
@@ -31,6 +31,7 @@ on:
           - server2019
           - server2022
           - server2025
+          - win11-26h2
         default: all
 
 permissions: {}
@@ -670,11 +671,11 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || '["server2016","server2019","server2022","server2025"]') }}
+        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || '["server2016","server2019","server2022","server2025","win11-26h2"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -723,6 +724,10 @@ jobs:
       - name: Save image to cache
         if: steps.image-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          # actions/cache invokes zstdmt (default level 3) on cache misses only;
+          # level 9 shrinks cached VM images without changing restore flags.
+          ZSTD_CLEVEL: '9'
         with:
           path: ${{ runner.temp }}/vm-image
           key: ${{ steps.image-key.outputs.key }}
@@ -734,11 +739,11 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 75 }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || '["server2016","server2019","server2022","server2025"]') }}
+        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || '["server2016","server2019","server2022","server2025","win11-26h2"]') }}
         shard: [shard1, shard2]
     steps:
       - name: Check out repository
@@ -782,6 +787,11 @@ jobs:
         env:
           OS_ID: ${{ matrix.os }}
           SHARD: ${{ matrix.shard }}
+          # Windows 11 desktop boots to SSH in ~50-68s vs ~17-26s on Server Core.
+          BOOT_ATTEMPT_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '120' || '60' }}
+          # Give win11-26h2 extra wall-clock headroom for shard2 on slower
+          # runners; GUEST_IDLE_TIMEOUT remains 300s for silent hangs.
+          GUEST_TEST_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '2400' || '1800' }}
         run: |
           ./scripts/ci/vm/run_vm_tests.sh \
             "$RUNNER_TEMP/vm-image" \
@@ -1010,6 +1020,7 @@ jobs:
         env:
           OS_ID: ${{ env.SELFTEST_OS }}
           SIMULATE: ${{ inputs.crash_selftest }}
+          BOOT_ATTEMPT_TIMEOUT: ${{ env.SELFTEST_OS == 'win11-26h2' && '120' || '60' }}
         run: |
           ./scripts/ci/vm/run_vm_tests.sh \
             "$RUNNER_TEMP/vm-image" \

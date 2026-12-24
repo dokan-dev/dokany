@@ -139,7 +139,7 @@ references in
 
 GitHub Actions CI builds, test-signs, and packages Dokan, then runs the test
 suites (`dokan_fstest`, `fsx`, and HLK IFSTest) with Driver Verifier enabled in
-cached Windows Server 2016–2025 QEMU/KVM VMs. See
+cached Windows Server 2016-2025 and Windows 11 26H2 QEMU/KVM VMs. See
 [`scripts/ci/README.md`](scripts/ci/README.md) for the CI architecture and
 workflow details.
 

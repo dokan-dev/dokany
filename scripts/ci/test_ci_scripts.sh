@@ -9,7 +9,7 @@
 #      trampoline/unload gate/GuestNativeHelpers.cs C# 5 compile, collect_guest_diagnostics,
 #      run_bench, set_assembly_version, & local-release contracts)
 #   4. scripts/ci/test_vm_helpers.py (vm/run_with_watchdog.py & vm/write_bench_config.py)
-#      plus mock-QEMU tests for vm/run_vm_tests.sh and vm/image_cache_key.sh
+#      plus mock-QEMU tests for vm/run_vm_tests.sh, vm/image_cache_key.sh, and vm/bake_image.sh
 #   5. scripts/ci/test_classify_changes.py (classify_changes.py path modes & git diff)
 #   6. scripts/ci/test_codeql_sarif.py (codeql-driver.yml SARIF normalizer & filter_codeql_sarif.py)
 #   7. scripts/ci/lint_ifstest_baselines.py (strict RFC 8259 formatting lints)
@@ -201,6 +201,7 @@ case "$cmd" in
   *"run_guest_tests.ps1"*)
     if [[ -n "${MOCK_STATE:-}" ]]; then
       : > "$MOCK_STATE/test_started"
+      printf '%s\n' "$cmd" >> "$MOCK_STATE/guest_test_cmds"
     fi
     if [[ "${MOCK_HANG_GUEST:-0}" == "1" ]]; then
       echo "starting guest tests..."
@@ -222,8 +223,12 @@ case "$cmd" in
     ;;
   *"collect_guest_diagnostics.ps1 -MissingDumpOnly"*)
     : > "$MOCK_STATE/missing_dump_diag_ran"
+    printf '%s\n' "$cmd" >> "$MOCK_STATE/diag_cmds"
     printf 'C: FreeBytes=10000000000 UsedBytes=10000000000\n'
     printf '[2026-12-13T00:00:00Z] Id=162 Level=Information Provider=volmgr :: stub\n'
+    ;;
+  *'& C:\ci\collect_guest_diagnostics.ps1'*)
+    printf '%s\n' "$cmd" >> "$MOCK_STATE/diag_cmds"
     ;;
   *"Stop-Computer"*)
     if [[ -f "$MOCK_STATE/qemu.pid" ]]; then
@@ -358,6 +363,11 @@ for top_staged in run_guest_tests.ps1 GuestNativeHelpers.cs collect_guest_diagno
     exit 1
   }
 done
+grep -Fq 'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\ci\run_guest_tests.ps1 -Shard ' "$STATE_3A/guest_test_cmds" || {
+  echo "FAIL (3a): run_guest_tests.ps1 must run with process-scoped ExecutionPolicy Bypass" >&2
+  cat "$STATE_3A/guest_test_cmds" >&2
+  exit 1
+}
 grep -Fxq 'host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A/qemu_args" || {
   echo "FAIL (3a): expected non-AMD default QEMU_CPU with scoped hv_crash (without hv_time) in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
@@ -385,7 +395,11 @@ fi
 # (without hv_time) so Windows clears PF_VIRT_FIRMWARE_ENABLED and never arms the broken int1 check.
 STATE_3A_AMD="$VM_TEST_DIR/state-3a-amd"
 RES_3A_AMD="$VM_TEST_DIR/results-3a-amd"
-mkdir -p "$STATE_3A_AMD" "$RES_3A_AMD"
+MOCK_IMG_ID="$VM_TEST_DIR/img-with-uuid"
+mkdir -p "$STATE_3A_AMD" "$RES_3A_AMD" "$MOCK_IMG_ID"
+cp "$MOCK_IMG/base.qcow2" "$MOCK_IMG/id_ed25519" "$MOCK_IMG_ID/"
+TEST_VM_UUID="11223344-5566-4777-8899-aabbccddeeff"
+printf '%s\n' "$TEST_VM_UUID" > "$MOCK_IMG_ID/vm_uuid"
 OUT_3A_AMD="$VM_TEST_DIR/out-3a-amd.log"
 PATH="$MOCK_BIN:$PATH" \
   KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
@@ -395,7 +409,7 @@ PATH="$MOCK_BIN:$PATH" \
   BOOT_MAX_ATTEMPTS=2 \
   BOOT_ATTEMPT_TIMEOUT=1 \
   BOOT_STALL_DIAG_DELAY=0 \
-  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG_ID" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
 grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A_AMD/qemu_args" || {
   echo "FAIL (3a-amd): expected AMD kvm_amd default QEMU_CPU with scoped hv_crash in qemu args" >&2
   cat "$STATE_3A_AMD/qemu_args" >&2
@@ -411,11 +425,80 @@ grep -Fq 'cache=unsafe,discard=unmap' "$STATE_3A/qemu_args" || {
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 }
-grep -Fq 'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1' "$STATE_3A/qemu_args" || {
-  echo "FAIL (3a): expected rotation_rate=1 on AHCI ide-hd for guest TRIM in qemu args" >&2
+grep -Fxq 'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1' "$STATE_3A/qemu_args" || {
+  echo "FAIL (3a): expected rotation_rate=1 on AHCI ide-hd for guest TRIM (no serial without vm_uuid) in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
   exit 1
 }
+if grep -Fxq -- '-uuid' "$STATE_3A/qemu_args" || grep -Fxq -- '-smbios' "$STATE_3A/qemu_args" || ! grep -Fxq 'e1000e,netdev=net0' "$STATE_3A/qemu_args"; then
+  echo "FAIL (3a): expected no identity flags when vm_uuid is absent" >&2
+  cat "$STATE_3A/qemu_args" >&2
+  exit 1
+fi
+for id_arg in \
+    '-uuid' \
+    "$TEST_VM_UUID" \
+    'type=1,manufacturer=DokanCI,product=DokanCI-Q35,version=1.0,serial=DK-11223344556647778899AABBCCDDEEFF,sku=DokanCI-VM,family=DokanCI' \
+    'type=2,manufacturer=DokanCI,product=DokanCI-Board,version=1.0,serial=DKB-11223344556647778899AABBCCDDEEFF' \
+    'type=3,manufacturer=DokanCI,version=1.0,serial=DKC-11223344556647778899AABBCCDDEEFF' \
+    'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1,serial=DKD112233445566AABB' \
+    'e1000e,netdev=net0,mac=52:54:00:dd:ee:ff'; do
+  grep -Fxq -- "$id_arg" "$STATE_3A_AMD/qemu_args" || {
+    echo "FAIL (3a-amd): missing expected vm_uuid QEMU arg: $id_arg" >&2
+    cat "$STATE_3A_AMD/qemu_args" >&2
+    exit 1
+  }
+done
+MOCK_IMG_BAD_ID="$VM_TEST_DIR/img-bad-uuid"
+mkdir -p "$MOCK_IMG_BAD_ID"
+cp "$MOCK_IMG/base.qcow2" "$MOCK_IMG/id_ed25519" "$MOCK_IMG_BAD_ID/"
+for bad_uuid in '' '00000000-0000-0000-0000-000000000000' 'not-a-uuid' '11223344-5566-4777-8899-AABBCCDDEEFF' $'11223344-5566-4777-8899-aabbccddeeff\nextra'; do
+  printf '%s\n' "$bad_uuid" > "$MOCK_IMG_BAD_ID/vm_uuid"
+  rc_bad_id=0
+  err_bad_id="$VM_TEST_DIR/bad-id.err"
+  PATH="$MOCK_BIN:$PATH" ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG_BAD_ID" "$MOCK_PAY" "$VM_TEST_DIR/res-bad-id" shard1 >/dev/null 2>"$err_bad_id" || rc_bad_id=$?
+  if [[ $rc_bad_id -ne 2 ]]; then
+    echo "FAIL (3a-id): expected exit 2 for invalid vm_uuid '$bad_uuid', got $rc_bad_id" >&2
+    exit 1
+  fi
+  if [[ -n "$bad_uuid" ]] && grep -Fq -- "${bad_uuid%%$'\n'*}" "$err_bad_id"; then
+    echo "FAIL (3a-id): invalid vm_uuid value leaked to stderr" >&2
+    cat "$err_bad_id" >&2
+    exit 1
+  fi
+done
+rm -f "$MOCK_IMG_BAD_ID/vm_uuid"
+ln -s "$MOCK_IMG_ID/vm_uuid" "$MOCK_IMG_BAD_ID/vm_uuid"
+rc_bad_id=0
+PATH="$MOCK_BIN:$PATH" ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG_BAD_ID" "$MOCK_PAY" "$VM_TEST_DIR/res-bad-id" shard1 >/dev/null 2>&1 || rc_bad_id=$?
+if [[ $rc_bad_id -ne 2 ]]; then
+  echo "FAIL (3a-id): expected exit 2 for symlinked vm_uuid, got $rc_bad_id" >&2
+  exit 1
+fi
+if [[ $EUID -ne 0 ]]; then
+  rm -f "$MOCK_IMG_BAD_ID/vm_uuid"
+  printf '%s\n' "$TEST_VM_UUID" > "$MOCK_IMG_BAD_ID/vm_uuid"
+  chmod 000 "$MOCK_IMG_BAD_ID/vm_uuid"
+  rc_bad_id=0
+  PATH="$MOCK_BIN:$PATH" ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG_BAD_ID" "$MOCK_PAY" "$VM_TEST_DIR/res-bad-id" shard1 >/dev/null 2>&1 || rc_bad_id=$?
+  chmod 600 "$MOCK_IMG_BAD_ID/vm_uuid"
+  if [[ $rc_bad_id -ne 2 ]]; then
+    echo "FAIL (3a-id): expected exit 2 for unreadable vm_uuid, got $rc_bad_id" >&2
+    exit 1
+  fi
+  mkdir -p "$VM_TEST_DIR/unreadable-env/os" "$VM_TEST_DIR/unreadable-env/provisioning"
+  : > "$VM_TEST_DIR/unreadable-env/provisioning/autounattend.xml"
+  printf 'ISO_URL="https://example.invalid/x.iso"\nIMAGE_INDEX=1\n' > "$VM_TEST_DIR/unreadable-env/os/bad.env"
+  chmod 000 "$VM_TEST_DIR/unreadable-env/os/bad.env"
+  rc_bad_env=0
+  bash -c 'set -euo pipefail; source ./scripts/ci/vm/os_env.sh; load_vm_os_env "$1" bad || exit $?' \
+    _ "$VM_TEST_DIR/unreadable-env" 2>/dev/null || rc_bad_env=$?
+  chmod 600 "$VM_TEST_DIR/unreadable-env/os/bad.env"
+  if [[ $rc_bad_env -ne 2 ]]; then
+    echo "FAIL (3a-id): expected exit 2 for unreadable os env under ||, got $rc_bad_env" >&2
+    exit 1
+  fi
+fi
 grep -q 'Boot to SSH:.*(retries: 1)' "$OUT_3A" || { echo "FAIL (3a): missing retries: 1 in summary" >&2; cat "$OUT_3A" >&2; exit 1; }
 [[ -s "$RES_3A/no-ssh-boot-attempt-1.ppm" ]] || { echo "FAIL (3a): no-ssh-boot-attempt-1.ppm was not retained on retry recovery" >&2; exit 1; }
 [[ -s "$RES_3A/boot-stall-diag.txt" ]] || { echo "FAIL (3a): boot-stall-diag.txt missing after transient stall" >&2; exit 1; }
@@ -605,6 +688,9 @@ import sys
 with open(sys.argv[1], encoding='utf-8') as f:
     lines = [line.strip() for line in f if line.strip()]
 assert len(lines) == 6, f'Expected 6 guest commands (Pre/reboot/Post x2), got {len(lines)}: {lines}'
+ps_prefix = 'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\\ci\\verify_installer_coexistence.ps1 '
+for idx in (0, 2, 3, 5):
+    assert lines[idx].startswith(ps_prefix), f'Missing process-scoped ExecutionPolicy Bypass: {lines[idx]}'
 assert '-Scenario All ' in lines[0] and '-Phase PreReboot' in lines[0], lines[0]
 assert 'shutdown.exe /r /t 2 /f' in lines[1], lines[1]
 assert '-Scenario All ' in lines[2] and '-Phase PostReboot' in lines[2], lines[2]
@@ -976,14 +1062,67 @@ grep -Fxq 'host,-hv_crash' "$STATE_3J/qemu_args" || {
   exit 1
 }
 python3 -B - <<'PY'
+import xml.etree.ElementTree as ET
+
 with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
     wf = f.read()
 vm_img_expr = (
     "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
     "|| (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '[\"server2022\"]' "
-    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
+    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\",\"win11-26h2\"]') }}"
+)
+vm_test_expr = (
+    "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
+    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\",\"win11-26h2\"]') }}"
 )
 assert vm_img_expr in wf, 'vm-image matrix must prioritize explicit inputs.os ahead of crash_selftest default'
+assert vm_test_expr in wf, 'vm-test matrix must include all 5 OS targets including win11-26h2'
+assert '          - win11-26h2\n' in wf, 'workflow_dispatch inputs.os.options must include win11-26h2'
+assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 60 }}" in wf, 'vm-image must give win11-26h2 a 90m timeout'
+assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 75 }}" in wf, 'vm-test must give win11-26h2 a 90m timeout'
+assert "BOOT_ATTEMPT_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '120' || '60' }}" in wf, 'vm-test must give win11-26h2 a 120s boot timeout'
+assert "GUEST_TEST_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '2400' || '1800' }}" in wf, 'vm-test must give win11-26h2 a 2400s guest test timeout'
+assert "BOOT_ATTEMPT_TIMEOUT: ${{ env.SELFTEST_OS == 'win11-26h2' && '120' || '60' }}" in wf, 'crash-selftest must give win11-26h2 a 120s boot timeout'
+save_idx = wf.index('- name: Save image to cache')
+save_block = wf[save_idx:wf.index('\n  vm-test:', save_idx)]
+assert "ZSTD_CLEVEL: '9'" in save_block, 'vm-image Save image to cache must set ZSTD_CLEVEL=9'
+ns = {'u': 'urn:schemas-microsoft-com:unattend'}
+for unattend in (
+    'scripts/ci/vm/provisioning/autounattend.xml',
+    'scripts/ci/vm/os/win11-26h2.autounattend.xml',
+):
+    with open(unattend, encoding='utf-8') as uf:
+        xml_text = uf.read()
+    assert '@IMAGE_INDEX@' in xml_text, f'{unattend} missing @IMAGE_INDEX@ placeholder'
+    root = ET.fromstring(xml_text.replace('@IMAGE_INDEX@', '1'))
+    for elem in root.findall('.//u:RunSynchronousCommand/u:Path', ns):
+        assert len(elem.text or '') <= 259, f'{unattend} RunSynchronousCommand/Path exceeds 259 chars: {elem.text}'
+    for elem in root.findall('.//u:FirstLogonCommands/u:SynchronousCommand/u:CommandLine', ns):
+        assert len(elem.text or '') <= 259, f'{unattend} FirstLogonCommands/CommandLine exceeds 259 chars: {elem.text}'
+with open('scripts/ci/vm/os/win11-26h2.autounattend.xml', encoding='utf-8') as uf:
+    win11_xml = uf.read()
+for key in ('BypassTPMCheck', 'BypassSecureBootCheck', 'BypassCPUCheck'):
+    assert key in win11_xml, f'win11-26h2.autounattend.xml missing {key}'
+win11_root = ET.fromstring(win11_xml.replace('@IMAGE_INDEX@', '1'))
+spec_paths = [
+    (e.text or '')
+    for e in win11_root.findall("./u:settings[@pass='specialize']//u:RunSynchronousCommand/u:Path", ns)
+]
+disable_cmds = [p for p in spec_paths if 'extra_provision.ps1 -Phase DisableNetwork' in p]
+assert len(disable_cmds) == 1, 'win11-26h2 specialize must invoke extra_provision.ps1 -Phase DisableNetwork once'
+assert disable_cmds[0].endswith('& exit /b 0"'), f'win11-26h2 DisableNetwork must end with & exit /b 0: {disable_cmds[0]}'
+assert all('COM1:' not in p for p in spec_paths), 'win11-26h2 specialize must not write to COM1: (breaks OOBE screenshot stall check)'
+first_logon = [
+    (int(cmd.findtext('u:Order', namespaces=ns)), cmd.findtext('u:CommandLine', default='', namespaces=ns))
+    for cmd in win11_root.findall("./u:settings[@pass='oobeSystem']//u:FirstLogonCommands/u:SynchronousCommand", ns)
+]
+assert len(first_logon) == 1, f'win11-26h2 FirstLogonCommands must use one sequential command: {first_logon}'
+fl_cmd = first_logon[0][1]
+enable_pos = fl_cmd.find('extra_provision.ps1 -Phase EnableNetwork > COM1: 2>&1')
+prov_pos = fl_cmd.find('& call %i:\\run_provisioning.cmd %i:')
+assert enable_pos != -1 and prov_pos != -1 and enable_pos < prov_pos and '&& call' not in fl_cmd, (
+    f'win11-26h2 FirstLogonCommands must run EnableNetwork, release COM1:, then unconditionally call run_provisioning.cmd: {fl_cmd}'
+)
 assert "SELFTEST_OS: ${{ (inputs.os != '' && inputs.os != 'all') && inputs.os || 'server2022' }}" in wf
 assert 'image_cache_key.sh "$SELFTEST_OS"' in wf
 assert 'image_cache_key.sh server2022' in wf  # vm-installer-test only
@@ -1012,6 +1151,15 @@ fi
   cat "$OUT_3K" >&2
   exit 1
 }
+for diag_cmd in \
+    'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\ci\collect_guest_diagnostics.ps1 -MissingDumpOnly' \
+    'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\ci\collect_guest_diagnostics.ps1'; do
+  grep -Fxq "$diag_cmd" "$STATE_3K/diag_cmds" || {
+    echo "FAIL (3k): expected process-scoped ExecutionPolicy Bypass on '$diag_cmd'" >&2
+    cat "$STATE_3K/diag_cmds" >&2
+    exit 1
+  }
+done
 for expected in \
     "MINIDUMP.DMP.7z:" \
     "121326-5703-01.dmp" \
@@ -1079,7 +1227,7 @@ echo "=== 4. image_cache_key.sh determinism & independence from common.sh ==="
 KEY_COPY="$WORK_DIR/repo-copy"
 mkdir -p "$KEY_COPY/scripts/ci/vm" "$KEY_COPY/scripts" "$KEY_COPY/cert"
 cp -r scripts/ci/vm/os scripts/ci/vm/provisioning "$KEY_COPY/scripts/ci/vm/"
-cp scripts/ci/vm/image_cache_key.sh scripts/ci/vm/bake_image.sh scripts/ci/vm/common.sh "$KEY_COPY/scripts/ci/vm/"
+cp scripts/ci/vm/image_cache_key.sh scripts/ci/vm/bake_image.sh scripts/ci/vm/os_env.sh scripts/ci/vm/vm_identity.sh scripts/ci/vm/common.sh "$KEY_COPY/scripts/ci/vm/"
 cp scripts/install_wlk_ifstest.ps1 "$KEY_COPY/scripts/"
 cp cert/DokanCA.cer "$KEY_COPY/cert/"
 key_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
@@ -1095,24 +1243,306 @@ if [[ "$key_before" == "$key_after_prov" ]]; then
   echo "FAIL (4): image_cache_key.sh did not change when provisioning/provision_guest.ps1 changed" >&2
   exit 1
 fi
+echo "# os_env default change" >> "$KEY_COPY/scripts/ci/vm/os_env.sh"
+key_after_os_env="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+if [[ "$key_after_prov" == "$key_after_os_env" ]]; then
+  echo "FAIL (4): image_cache_key.sh did not change when os_env.sh changed" >&2
+  exit 1
+fi
+echo "# vm_identity change" >> "$KEY_COPY/scripts/ci/vm/vm_identity.sh"
+key_after_vm_id="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+if [[ "$key_after_os_env" == "$key_after_vm_id" ]]; then
+  echo "FAIL (4): image_cache_key.sh did not change when vm_identity.sh changed" >&2
+  exit 1
+fi
 key_2016_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2016)"
 key_2019_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2019)"
 key_2022_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
 key_2025_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)"
+key_win11_before="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" win11-26h2)"
+# Caller env vars must not spoof per-OS unattend or extra provisioning paths.
+key_2022_spoof="$(UNATTEND_FILE="os/win11-26h2.autounattend.xml" EXTRA_PROVISION_SCRIPT="os/win11-26h2.provision.ps1" "$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
+if [[ "$key_2022_before" != "$key_2022_spoof" ]]; then
+  echo "FAIL (4): caller env vars altered image_cache_key.sh output for server2022" >&2
+  exit 1
+fi
 echo "# per-OS verifier tweak" >> "$KEY_COPY/scripts/ci/vm/os/server2022.env"
 key_2016_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2016)"
 key_2019_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2019)"
 key_2022_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2022)"
 key_2025_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)"
+key_win11_after="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" win11-26h2)"
 if [[ "$key_2022_before" == "$key_2022_after" ]]; then
   echo "FAIL (4): image_cache_key.sh did not change for server2022 when os/server2022.env changed" >&2
   exit 1
 fi
-if [[ "$key_2016_before" != "$key_2016_after" || "$key_2019_before" != "$key_2019_after" || "$key_2025_before" != "$key_2025_after" ]]; then
+if [[ "$key_2016_before" != "$key_2016_after" || "$key_2019_before" != "$key_2019_after" || "$key_2025_before" != "$key_2025_after" || "$key_win11_before" != "$key_win11_after" ]]; then
   echo "FAIL (4): editing os/server2022.env unexpectedly invalidated another OS cache key" >&2
   exit 1
 fi
+# Editing win11-26h2's unattend or extra provisioning script invalidates only win11-26h2.
+echo "<!-- win11 tweak -->" >> "$KEY_COPY/scripts/ci/vm/os/win11-26h2.autounattend.xml"
+key_win11_unattend="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" win11-26h2)"
+if [[ "$key_win11_unattend" == "$key_win11_after" ]]; then
+  echo "FAIL (4): editing win11-26h2.autounattend.xml did not invalidate win11-26h2 cache key" >&2
+  exit 1
+fi
+echo "# win11 extra tweak" >> "$KEY_COPY/scripts/ci/vm/os/win11-26h2.provision.ps1"
+key_win11_extra="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" win11-26h2)"
+if [[ "$key_win11_extra" == "$key_win11_unattend" ]]; then
+  echo "FAIL (4): editing win11-26h2.provision.ps1 did not invalidate win11-26h2 cache key" >&2
+  exit 1
+fi
+for pair in "server2016:$key_2016_after" "server2019:$key_2019_after" "server2022:$key_2022_after" "server2025:$key_2025_after"; do
+  os_name="${pair%%:*}"
+  os_prev="${pair#*:}"
+  if [[ "$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" "$os_name")" != "$os_prev" ]]; then
+    echo "FAIL (4): editing win11-26h2 files unexpectedly invalidated $os_name cache key" >&2
+    exit 1
+  fi
+done
+# Editing the default Server autounattend.xml invalidates Server images, not win11-26h2.
+echo "<!-- server tweak -->" >> "$KEY_COPY/scripts/ci/vm/provisioning/autounattend.xml"
+if [[ "$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)" == "$key_2025_after" ]]; then
+  echo "FAIL (4): editing provisioning/autounattend.xml did not invalidate server2025 cache key" >&2
+  exit 1
+fi
+if [[ "$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" win11-26h2)" != "$key_win11_extra" ]]; then
+  echo "FAIL (4): editing provisioning/autounattend.xml unexpectedly invalidated win11-26h2 cache key" >&2
+  exit 1
+fi
+# Reject traversal, absolute, missing, and symlinked UNATTEND_FILE / EXTRA_PROVISION_SCRIPT.
+ln -s "$KEY_COPY/scripts/ci/vm/provisioning/autounattend.xml" "$KEY_COPY/scripts/ci/vm/os/link.xml"
+ln -s "$KEY_COPY/scripts/ci/vm/provisioning" "$KEY_COPY/scripts/ci/vm/os/linkdir"
+# shellcheck disable=SC2016 # intentional literal $(id) rejection test
+for bad_line in \
+    'UNATTEND_FILE="../README.md"' \
+    'UNATTEND_FILE="/etc/passwd"' \
+    'UNATTEND_FILE="os/missing.xml"' \
+    'UNATTEND_FILE="os/link.xml"' \
+    'UNATTEND_FILE="os/linkdir/autounattend.xml"' \
+    'EXTRA_PROVISION_SCRIPT="../README.md"' \
+    'EXTRA_PROVISION_SCRIPT="os/missing.ps1"' \
+    'UNATTEND_FILE="os/unterminated.xml' \
+    $'DISK_SIZE = "64G"\nINSTALL_TIMEOUT=1500' \
+    'DISK_SIZE="$(id)"' \
+    'PATH="/tmp"'; do
+  cp "$KEY_COPY/scripts/ci/vm/os/server2025.env" "$KEY_COPY/scripts/ci/vm/os/badcfg.env"
+  printf '%s\n' "$bad_line" >> "$KEY_COPY/scripts/ci/vm/os/badcfg.env"
+  rc_bad_key=0
+  "$KEY_COPY/scripts/ci/vm/image_cache_key.sh" badcfg >/dev/null 2>&1 || rc_bad_key=$?
+  if [[ $rc_bad_key -ne 2 ]]; then
+    echo "FAIL (4): image_cache_key.sh expected exit 2 for $bad_line, got $rc_bad_key" >&2
+    exit 1
+  fi
+done
+rm -f "$KEY_COPY/scripts/ci/vm/os/badcfg.env" "$KEY_COPY/scripts/ci/vm/os/link.xml" "$KEY_COPY/scripts/ci/vm/os/linkdir"
 echo "image_cache_key.sh unit tests passed."
+
+echo "=== 4b. bake_image.sh per-OS config validation, seed staging & cleanup ==="
+BAKE_TEST_DIR="$WORK_DIR/bake-test"
+BAKE_BIN="$BAKE_TEST_DIR/bin"
+mkdir -p "$BAKE_BIN"
+cat <<'STUB' > "$BAKE_BIN/lscpu"
+#!/usr/bin/env bash
+echo "Model name:             AMD EPYC 7763 64-Core Processor"
+STUB
+cat <<'STUB' > "$BAKE_BIN/curl"
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then out="$2"; shift 2; else shift; fi
+done
+if [[ "$out" == *windows.iso ]]; then
+  truncate -s 2147483648 "$out"
+  printf 'CD001' | dd of="$out" bs=1 seek=32769 conv=notrunc status=none
+else
+  printf 'stub-zip' > "$out"
+fi
+STUB
+cat <<'STUB' > "$BAKE_BIN/sha256sum"
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--check" ]]; then cat >/dev/null; exit 0; fi
+printf '%064d  %s\n' 0 "${1:-}"
+STUB
+cat <<'STUB' > "$BAKE_BIN/ssh-keygen"
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-f" ]]; then out="$2"; shift 2; else shift; fi
+done
+printf 'priv' > "$out"
+printf 'pub' > "${out}.pub"
+STUB
+cat <<'STUB' > "$BAKE_BIN/xmllint"
+#!/usr/bin/env bash
+python3 -B -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "${@: -1}"
+STUB
+cat <<'STUB' > "$BAKE_BIN/genisoimage"
+#!/usr/bin/env bash
+out=""
+seed_dir="${@: -1}"
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then out="$2"; shift 2; else shift; fi
+done
+(cd "$seed_dir" && find . -type f | LC_ALL=C sort) > "$BAKE_MOCK_STATE/seed_files"
+cp "$seed_dir/autounattend.xml" "$BAKE_MOCK_STATE/autounattend.xml"
+printf 'seed-iso' > "$out"
+STUB
+cat <<'STUB' > "$BAKE_BIN/qemu-img"
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$BAKE_MOCK_STATE/qemu_img_calls"
+if [[ "$1" == "create" ]]; then
+  printf 'install-disk' > "${@: -2:1}"
+elif [[ "$1" == "convert" ]]; then
+  printf 'base-disk' > "${@: -1}"
+  if [[ "${BAKE_FAIL_CONVERT:-0}" == "1" ]]; then exit 1; fi
+fi
+STUB
+cat <<'STUB' > "$BAKE_BIN/qemu-system-x86_64"
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$BAKE_MOCK_STATE/qemu_args"
+serial=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "-serial" ]]; then serial="${arg#file:}"; fi
+  prev="$arg"
+done
+diag_dir="$(dirname "$serial")/diag"
+printf 'ppm' > "$diag_dir/screen-001.ppm"
+if [[ "${BAKE_FAIL_QEMU:-0}" == "1" ]]; then
+  printf 'PROVISIONING_FAILED: stub\n' > "$serial"
+  exit 1
+fi
+printf 'PROVISIONING_SUCCEEDED\n' > "$serial"
+STUB
+chmod +x "$BAKE_BIN"/*
+
+# Invalid DISK_SIZE / INSTALL_TIMEOUT / IMAGE_INDEX / UNATTEND_FILE exit 2 before downloading.
+# shellcheck disable=SC2016 # intentional literal $(id) rejection test
+for bad_line in \
+    'DISK_SIZE="0G"' \
+    'DISK_SIZE="64X"' \
+    'INSTALL_TIMEOUT="0"' \
+    'INSTALL_TIMEOUT="30m"' \
+    'IMAGE_INDEX="0"' \
+    'IMAGE_INDEX="1/foo"' \
+    'UNATTEND_FILE="../README.md"' \
+    'UNATTEND_FILE="os/unterminated.xml' \
+    $'DISK_SIZE = "64G"\nINSTALL_TIMEOUT=1500' \
+    'DISK_SIZE="$(id)"' \
+    'PATH="/tmp"'; do
+  cp "$KEY_COPY/scripts/ci/vm/os/server2025.env" "$KEY_COPY/scripts/ci/vm/os/badbake.env"
+  printf '%s\n' "$bad_line" >> "$KEY_COPY/scripts/ci/vm/os/badbake.env"
+  rc_bad_bake=0
+  PATH="$BAKE_BIN:$PATH" RUNNER_TEMP="$BAKE_TEST_DIR/rt-bad" \
+    "$KEY_COPY/scripts/ci/vm/bake_image.sh" badbake "$BAKE_TEST_DIR/out-bad" >/dev/null 2>&1 || rc_bad_bake=$?
+  if [[ $rc_bad_bake -ne 2 ]]; then
+    echo "FAIL (4b): bake_image.sh expected exit 2 for $bad_line, got $rc_bad_bake" >&2
+    exit 1
+  fi
+done
+rm -f "$KEY_COPY/scripts/ci/vm/os/badbake.env"
+
+# Launch the 4 mock bake_image.sh runs concurrently (disjoint state/RUNNER_TEMP/output dirs).
+BAKE_S1="$BAKE_TEST_DIR/state-win11"
+BAKE_RT1="$BAKE_TEST_DIR/rt-win11"
+BAKE_OUT1="$BAKE_TEST_DIR/out-win11"
+BAKE_S2="$BAKE_TEST_DIR/state-2025"
+BAKE_RT2="$BAKE_TEST_DIR/rt-2025"
+BAKE_OUT2="$BAKE_TEST_DIR/out-2025"
+BAKE_SF_Q="$BAKE_TEST_DIR/state-fail-qemu"
+BAKE_RTF_Q="$BAKE_TEST_DIR/rt-fail-qemu"
+BAKE_OUTF_Q="$BAKE_TEST_DIR/out-fail-qemu"
+BAKE_SF_C="$BAKE_TEST_DIR/state-fail-convert"
+BAKE_RTF_C="$BAKE_TEST_DIR/rt-fail-convert"
+BAKE_OUTF_C="$BAKE_TEST_DIR/out-fail-convert"
+mkdir -p "$BAKE_S1" "$BAKE_RT1" "$BAKE_S2" "$BAKE_RT2" "$BAKE_SF_Q" "$BAKE_RTF_Q" "$BAKE_SF_C" "$BAKE_RTF_C"
+
+PATH="$BAKE_BIN:$PATH" BAKE_MOCK_STATE="$BAKE_S1" RUNNER_TEMP="$BAKE_RT1" \
+  ./scripts/ci/vm/bake_image.sh win11-26h2 "$BAKE_OUT1" > "$BAKE_TEST_DIR/win11.log" 2>&1 &
+pid_b1=$!
+PATH="$BAKE_BIN:$PATH" BAKE_MOCK_STATE="$BAKE_S2" RUNNER_TEMP="$BAKE_RT2" DISK_SIZE="99G" INSTALL_TIMEOUT="9999" \
+  ./scripts/ci/vm/bake_image.sh server2025 "$BAKE_OUT2" > "$BAKE_TEST_DIR/2025.log" 2>&1 &
+pid_b2=$!
+PATH="$BAKE_BIN:$PATH" BAKE_MOCK_STATE="$BAKE_SF_Q" RUNNER_TEMP="$BAKE_RTF_Q" BAKE_FAIL_QEMU=1 \
+  ./scripts/ci/vm/bake_image.sh win11-26h2 "$BAKE_OUTF_Q" > "$BAKE_TEST_DIR/fail-qemu.log" 2>&1 &
+pid_bf_q=$!
+PATH="$BAKE_BIN:$PATH" BAKE_MOCK_STATE="$BAKE_SF_C" RUNNER_TEMP="$BAKE_RTF_C" BAKE_FAIL_CONVERT=1 \
+  ./scripts/ci/vm/bake_image.sh win11-26h2 "$BAKE_OUTF_C" > "$BAKE_TEST_DIR/fail-convert.log" 2>&1 &
+pid_bf_c=$!
+
+rc_b1=0; wait "$pid_b1" || rc_b1=$?
+rc_b2=0; wait "$pid_b2" || rc_b2=$?
+rc_bf_q=0; wait "$pid_bf_q" || rc_bf_q=$?
+rc_bf_c=0; wait "$pid_bf_c" || rc_bf_c=$?
+
+# Success path for win11-26h2: 64G disk, Win11 unattend, extra_provision.ps1, df -h logged, WORK_DIR removed.
+if [[ $rc_b1 -ne 0 ]]; then
+  echo "FAIL (4b): win11-26h2 bake_image.sh failed (rc=$rc_b1)" >&2
+  cat "$BAKE_TEST_DIR/win11.log" >&2
+  exit 1
+fi
+grep -Fq 'install.qcow2 64G' "$BAKE_S1/qemu_img_calls" || { echo "FAIL (4b): win11-26h2 did not use 64G disk" >&2; exit 1; }
+grep -Fq 'install_timeout=2100s' "$BAKE_TEST_DIR/win11.log" || { echo "FAIL (4b): win11-26h2 did not use 2100s install timeout" >&2; exit 1; }
+grep -Fxq './extra_provision.ps1' "$BAKE_S1/seed_files" || { echo "FAIL (4b): win11-26h2 missing extra_provision.ps1" >&2; exit 1; }
+grep -Fq 'BypassTPMCheck' "$BAKE_S1/autounattend.xml" || { echo "FAIL (4b): win11-26h2 did not stage Win11 unattend" >&2; exit 1; }
+grep -Fq 'Host disk usage (before compaction)' "$BAKE_TEST_DIR/win11.log" || { echo "FAIL (4b): missing df -h log" >&2; exit 1; }
+[[ -s "$BAKE_OUT1/base.qcow2" && -s "$BAKE_OUT1/id_ed25519" && -s "$BAKE_OUT1/vm_uuid" && ! -e "$BAKE_OUT1/base.qcow2.tmp" && ! -e "$BAKE_RT1/vm-bake-win11-26h2" ]] || {
+  echo "FAIL (4b): win11-26h2 success left temp files or missed outputs" >&2
+  exit 1
+}
+bake_uuid1="$(cat "$BAKE_OUT1/vm_uuid")"
+grep -Fxq "$bake_uuid1" "$BAKE_S1/qemu_args" || { echo "FAIL (4b): win11-26h2 QEMU did not receive vm_uuid" >&2; exit 1; }
+grep -Fq 'type=1,manufacturer=DokanCI,product=DokanCI-Q35,' "$BAKE_S1/qemu_args" || { echo "FAIL (4b): win11-26h2 QEMU missing SMBIOS type=1" >&2; exit 1; }
+grep -Fq ',serial=DKD' "$BAKE_S1/qemu_args" || { echo "FAIL (4b): win11-26h2 QEMU missing ide-hd serial" >&2; exit 1; }
+grep -Fq 'e1000e,netdev=net0,mac=52:54:00:' "$BAKE_S1/qemu_args" || { echo "FAIL (4b): win11-26h2 QEMU missing e1000e mac" >&2; exit 1; }
+if grep -Fq "$bake_uuid1" "$BAKE_TEST_DIR/win11.log"; then
+  echo "FAIL (4b): bake_image.sh must log only the vm_uuid prefix, not the full UUID" >&2
+  exit 1
+fi
+
+# Success path for server2025: defaults to 20G disk, no extra_provision.ps1, ignores caller DISK_SIZE.
+if [[ $rc_b2 -ne 0 ]]; then
+  echo "FAIL (4b): server2025 bake_image.sh failed (rc=$rc_b2)" >&2
+  cat "$BAKE_TEST_DIR/2025.log" >&2
+  exit 1
+fi
+grep -Fq 'install.qcow2 20G' "$BAKE_S2/qemu_img_calls" || { echo "FAIL (4b): server2025 did not default to 20G disk" >&2; exit 1; }
+grep -Fq 'install_timeout=1200s' "$BAKE_TEST_DIR/2025.log" || { echo "FAIL (4b): server2025 did not default to 1200s install timeout" >&2; exit 1; }
+if grep -Fxq './extra_provision.ps1' "$BAKE_S2/seed_files"; then
+  echo "FAIL (4b): server2025 unexpectedly staged extra_provision.ps1" >&2
+  exit 1
+fi
+[[ -s "$BAKE_OUT2/vm_uuid" && "$(cat "$BAKE_OUT2/vm_uuid")" != "$bake_uuid1" ]] || {
+  echo "FAIL (4b): expected distinct per-image vm_uuid across bakes" >&2
+  exit 1
+}
+
+# Failure paths (QEMU failure and qemu-img convert failure): drop large temp files & partial outputs, keep serial.log + diag/.
+for fail_spec in "qemu:$rc_bf_q:$BAKE_RTF_Q:$BAKE_OUTF_Q" "convert:$rc_bf_c:$BAKE_RTF_C:$BAKE_OUTF_C"; do
+  IFS=: read -r fail_mode rc_bf BAKE_RTF BAKE_OUTF <<< "$fail_spec"
+  if [[ $rc_bf -eq 0 ]]; then
+    echo "FAIL (4b): expected non-zero exit on $fail_mode failure" >&2
+    exit 1
+  fi
+  bw="$BAKE_RTF/vm-bake-win11-26h2"
+  for gone in windows.iso seed.iso install.qcow2 OpenSSH-Win64.zip seed verifier_config.env id_ed25519 id_ed25519.pub vm_uuid; do
+    if [[ -e "$bw/$gone" ]]; then
+      echo "FAIL (4b): $fail_mode failure left $gone behind" >&2
+      exit 1
+    fi
+  done
+  [[ -s "$bw/serial.log" && -s "$bw/diag/screen-001.ppm" ]] || {
+    echo "FAIL (4b): $fail_mode failure did not preserve serial.log and diag/" >&2
+    exit 1
+  }
+  [[ ! -e "$BAKE_OUTF/base.qcow2" && ! -e "$BAKE_OUTF/base.qcow2.tmp" && ! -e "$BAKE_OUTF/id_ed25519" && ! -e "$BAKE_OUTF/vm_uuid" ]] || {
+    echo "FAIL (4b): $fail_mode failure left partial output in OUT_DIR" >&2
+    exit 1
+  }
+done
+echo "bake_image.sh unit tests passed."
 
 echo "=== 5. Shared scripts/ci/classify_changes.py path classifier ==="
 python3 -B scripts/ci/test_classify_changes.py
@@ -1145,6 +1575,7 @@ BENCH_RES="$BENCH_VM_DIR/res"
 mkdir -p "$BENCH_BIN" "$BENCH_IMG" "$BENCH_PAY/dokan3" "$BENCH_PAY/bench-cache" "$BENCH_STATE" "$BENCH_RES"
 : > "$BENCH_IMG/base.qcow2"
 : > "$BENCH_IMG/id_ed25519"
+printf '%s\n' "$TEST_VM_UUID" > "$BENCH_IMG/vm_uuid"
 : > "$BENCH_PAY/dokan_bench.exe"
 for f in dokan3.sys dokan3.dll dokannp3.dll dokanctl.exe memfs.exe mirror.exe; do
   : > "$BENCH_PAY/dokan3/$f"
@@ -1238,10 +1669,17 @@ for bad_env in \
   fi
 done
 
-# 11b. Mock happy path with transient reboot stall: verifies offline restrict=on QEMU launch,
-# ResetVerifier + system_reset reboot recovery, staged bench_config.json, RunBenchmarks, and JSON collection.
+# Launch 11b-11d concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
 BENCH_OUT="$BENCH_VM_DIR/out.log"
+BENCH_STATE_EMPTY="$BENCH_VM_DIR/state-empty"
+BENCH_RES_EMPTY="$BENCH_VM_DIR/res-empty"
+BENCH_STATE_RNDS="$BENCH_VM_DIR/state-rounds"
+BENCH_RES_RNDS="$BENCH_VM_DIR/res-rounds"
+BENCH_OUT_RNDS="$BENCH_VM_DIR/out-rounds.log"
+mkdir -p "$BENCH_STATE_EMPTY" "$BENCH_RES_EMPTY" "$BENCH_STATE_RNDS" "$BENCH_RES_RNDS"
+
 PATH="$BENCH_BIN:$PATH" \
+  SSH_PORT=2241 \
   BENCH_MOCK_STATE="$BENCH_STATE" \
   BENCH_STALL_FIRST_REBOOT=1 \
   BENCH_PROFILE=quick \
@@ -1250,8 +1688,44 @@ PATH="$BENCH_BIN:$PATH" \
   BENCH_EXTRA_LABEL='ab_test' \
   BOOT_ATTEMPT_TIMEOUT=2 \
   REBOOT_TIMEOUT=1 \
-  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES" > "$BENCH_OUT" 2>&1
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES" > "$BENCH_OUT" 2>&1 &
+pid_11b=$!
+PATH="$BENCH_BIN:$PATH" \
+  SSH_PORT=2242 \
+  BENCH_MOCK_STATE="$BENCH_STATE_EMPTY" \
+  BENCH_EMPTY_SCP=1 \
+  BENCH_PROFILE=quick \
+  BENCH_TARGETS='ntfs' \
+  BOOT_ATTEMPT_TIMEOUT=2 \
+  REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_EMPTY" >/dev/null 2>&1 &
+pid_11c=$!
+PATH="$BENCH_BIN:$PATH" \
+  SSH_PORT=2243 \
+  BENCH_MOCK_STATE="$BENCH_STATE_RNDS" \
+  BENCH_USE_ROUNDS=1 \
+  BENCH_PROFILE=quick \
+  BENCH_TARGETS='ntfs,dokan3_memfs' \
+  BOOT_ATTEMPT_TIMEOUT=2 \
+  REBOOT_TIMEOUT=5 \
+  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_RNDS" > "$BENCH_OUT_RNDS" 2>&1 &
+pid_11d=$!
+
+rc_11b=0; wait "$pid_11b" || rc_11b=$?
+rc_empty=0; wait "$pid_11c" || rc_empty=$?
+rc_11d=0; wait "$pid_11d" || rc_11d=$?
+
+# 11b. Mock happy path with transient reboot stall: verifies offline restrict=on QEMU launch,
+# ResetVerifier + system_reset reboot recovery, staged bench_config.json, RunBenchmarks, and JSON collection.
+if [[ $rc_11b -ne 0 ]]; then
+  echo "FAIL (11b): expected exit 0 for mock happy path, got $rc_11b" >&2
+  cat "$BENCH_OUT" >&2
+  exit 1
+fi
 grep -Fq 'restrict=on' "$BENCH_STATE/qemu_args" || { echo "FAIL (11b): QEMU missing restrict=on" >&2; exit 1; }
+grep -Fxq "$TEST_VM_UUID" "$BENCH_STATE/qemu_args" || { echo "FAIL (11b): QEMU missing vm_uuid" >&2; exit 1; }
+grep -Fxq 'ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1,serial=DKD112233445566AABB' "$BENCH_STATE/qemu_args" || { echo "FAIL (11b): QEMU missing disk serial" >&2; exit 1; }
+grep -Fxq 'e1000e,netdev=net0,mac=52:54:00:dd:ee:ff' "$BENCH_STATE/qemu_args" || { echo "FAIL (11b): QEMU missing NIC MAC" >&2; exit 1; }
 grep -Fq 'run_guest_bench.ps1 -Phase ResetVerifier' "$BENCH_STATE/ssh_cmds" || { echo "FAIL (11b): missing ResetVerifier phase" >&2; exit 1; }
 grep -Fq 'Restart-Computer -Force' "$BENCH_STATE/ssh_cmds" || { echo "FAIL (11b): missing verifier-reset reboot" >&2; exit 1; }
 [[ -f "$BENCH_STATE/system_reset_sent" ]] || { echo "FAIL (11b): missing system_reset recovery on reboot stall" >&2; exit 1; }
@@ -1268,34 +1742,16 @@ assert cfg['extra_target_label'] == 'ab_test'
 EOF
 
 # 11c. Fail closed when guest exits 0 but zero JSON files are collected by scp.
-BENCH_STATE_EMPTY="$BENCH_VM_DIR/state-empty"
-BENCH_RES_EMPTY="$BENCH_VM_DIR/res-empty"
-mkdir -p "$BENCH_STATE_EMPTY" "$BENCH_RES_EMPTY"
-rc_empty=0
-PATH="$BENCH_BIN:$PATH" \
-  BENCH_MOCK_STATE="$BENCH_STATE_EMPTY" \
-  BENCH_EMPTY_SCP=1 \
-  BENCH_PROFILE=quick \
-  BENCH_TARGETS='ntfs' \
-  BOOT_ATTEMPT_TIMEOUT=2 \
-  REBOOT_TIMEOUT=5 \
-  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_EMPTY" >/dev/null 2>&1 || rc_empty=$?
 if [[ $rc_empty -eq 0 ]]; then
   echo "FAIL (11c): expected non-zero exit when zero benchmark JSON files are collected" >&2
   exit 1
 fi
 # 11d. Interleaved rounds/ directory collection path.
-BENCH_STATE_RNDS="$BENCH_VM_DIR/state-rounds"
-BENCH_RES_RNDS="$BENCH_VM_DIR/res-rounds"
-mkdir -p "$BENCH_STATE_RNDS" "$BENCH_RES_RNDS"
-PATH="$BENCH_BIN:$PATH" \
-  BENCH_MOCK_STATE="$BENCH_STATE_RNDS" \
-  BENCH_USE_ROUNDS=1 \
-  BENCH_PROFILE=quick \
-  BENCH_TARGETS='ntfs,dokan3_memfs' \
-  BOOT_ATTEMPT_TIMEOUT=2 \
-  REBOOT_TIMEOUT=5 \
-  ./scripts/ci/vm/run_vm_bench.sh "$BENCH_IMG" "$BENCH_PAY" "$BENCH_RES_RNDS" >/dev/null 2>&1
+if [[ $rc_11d -ne 0 ]]; then
+  echo "FAIL (11d): expected exit 0 for interleaved rounds path, got $rc_11d" >&2
+  cat "$BENCH_OUT_RNDS" >&2
+  exit 1
+fi
 [[ -s "$BENCH_RES_RNDS/json/rounds/round_01/ntfs.json" ]] || { echo "FAIL (11d): expected collected rounds/round_01/ntfs.json" >&2; exit 1; }
 echo "run_vm_bench.sh unit tests passed."
 

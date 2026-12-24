@@ -66,6 +66,7 @@ $expectedOsCfgs = @{
     server2019 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x02124bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 26, 34); Rcs = @(10, 15, 26) }
     server2022 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34); Rcs = @(10, 15, 20, 26) }
     server2025 = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34, 37); Rcs = @(10, 15, 20, 26, 34, 37) }
+    'win11-26h2' = @{ Mode = 'ruleclasses'; Mask = [uint32]0x021a4bbb; RuleClasses = @(1, 2, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 26, 34, 37); Rcs = @(10, 15, 20, 26, 34, 37) }
 }
 $osEnvFiles = @(Get-ChildItem -Path 'scripts/ci/vm/os/*.env' -File | Sort-Object Name)
 if ($osEnvFiles.Count -lt $expectedOsCfgs.Count) {
@@ -177,6 +178,7 @@ Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed
 #     shard partition contract, build helpers, & .ps1 syntax checks
 foreach ($psFile in @(
     'scripts/ci/vm/provisioning/provision_guest.ps1',
+    'scripts/ci/vm/os/win11-26h2.provision.ps1',
     'scripts/ci/vm/run_guest_tests.ps1',
     'scripts/ci/vm/run_guest_bench.ps1',
     'scripts/ci/vm/collect_guest_diagnostics.ps1',
@@ -1591,6 +1593,203 @@ if ($artEmpty.Count -ne 1 -or $artEmpty[0] -ne 'DumpStack: (none)') {
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
+
+# win11-26h2.provision.ps1 pure helper unit tests
+$win11ProvPath = 'scripts/ci/vm/os/win11-26h2.provision.ps1'
+foreach ($fnName in @(
+    'Write-OobeNetLog',
+    'Invoke-NativeCapture',
+    'Assert-ComputerName',
+    'Test-IsZeroInteger',
+    'Test-IsEmptyZeroTouchField',
+    'ConvertFrom-JsonObjectOrNull',
+    'Test-IsEmptyAadServerData',
+    'Test-IsUnassignedAutopilotPolicyField',
+    'Test-IsUnassignedAutopilotPolicyJson',
+    'Format-AutopilotJsonField',
+    'Format-PolicyJsonSummary',
+    'Test-IsEmptyAutopilotCacheValue',
+    'Format-AutopilotCacheSummary',
+    'Get-UnexpectedAutopilotCacheKeys',
+    'Assert-NoAutopilotProfile',
+    'ConvertFrom-CiToolJson',
+    'Test-IsSmartAppControlPolicy',
+    'Test-IsPolicyActive',
+    'Format-PolicyLabel',
+    'Assert-SmartAppControlPoliciesInactive',
+    'Test-WindowsEvaluationLicensed',
+    'Format-DriveLetter',
+    'Get-DirectoryChildrenSafe',
+    'Get-DirectorySizeSummary'
+)) {
+    Invoke-Expression (Import-AstFunction -FilePath $win11ProvPath -FunctionName $fnName)
+}
+
+$global:LASTEXITCODE = 0
+$missingCmdRes = Invoke-NativeCapture -FilePath (Join-Path -Path $workDir -ChildPath 'definitely_missing_binary')
+if ($missingCmdRes.ExitCode -ne 1 -or [string]::IsNullOrWhiteSpace($missingCmdRes.Output)) {
+    throw "Invoke-NativeCapture must return ExitCode=1 on missing command, got: $($missingCmdRes | ConvertTo-Json -Compress)"
+}
+$shOk = Invoke-NativeCapture -FilePath '/bin/sh' -Arguments @('-c', 'printf ok')
+if ($shOk.ExitCode -ne 0 -or $shOk.Output -ne 'ok') {
+    throw "Invoke-NativeCapture ok case mismatch: $($shOk | ConvertTo-Json -Compress)"
+}
+$shErr = Invoke-NativeCapture -FilePath '/bin/sh' -Arguments @('-c', 'printf boom >&2; exit 7')
+if ($shErr.ExitCode -ne 7 -or $shErr.Output -ne 'boom') {
+    throw "Invoke-NativeCapture stderr/exit case mismatch: $($shErr | ConvertTo-Json -Compress)"
+}
+
+Assert-ComputerName -EnvName 'DOKAN-CI' -ActiveName 'dokan-ci' -PendingName 'DOKAN-CI'
+foreach ($badName in @(
+    @{ Env = 'W-'; Act = 'DOKAN-CI'; Pen = 'DOKAN-CI' },
+    @{ Env = 'DOKAN-CI'; Act = 'W-'; Pen = 'DOKAN-CI' },
+    @{ Env = 'DOKAN-CI'; Act = 'DOKAN-CI'; Pen = 'W-' }
+)) {
+    $threw = $false
+    try { Assert-ComputerName -EnvName $badName.Env -ActiveName $badName.Act -PendingName $badName.Pen } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-ComputerName unexpectedly accepted $($badName | ConvertTo-Json -Compress)" }
+}
+
+$script:oobeNetLog = Join-Path -Path $workDir -ChildPath 'missing_parent/ci-oobe-net.log'
+$oobeOut = Write-OobeNetLog 'best-effort-check'
+if ($oobeOut -notlike '*best-effort-check*') {
+    throw "Write-OobeNetLog must emit message even when log file cannot be written, got: $oobeOut"
+}
+
+$offlineStubJson = '{"AutopilotCorrelationVector":"abcdefghijklmnopqr","AutopilotCreationDate":"2026-12-25T17:36:00Z","AutopilotUpdateTimeout":1800000,"CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"CloudAssignedTenantUpn\":\"\",\"CloudAssignedTenantDomain\":\"\",\"ForcedEnrollment\":0}}"}'
+$unassignedModeJson = '{"AutopilotCreationDate":"2026-12-25T17:36:00Z","AutopilotMode":0,"AutopilotServiceCorrelationId":"00000000-0000-4000-8000-000000000001","CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"CloudAssignedTenantDomain\":\"\",\"ForcedEnrollment\":0}}"}'
+$unregisteredDdsJson = '{"ErrorCode":807,"ErrorReason":"ZtdDeviceIsNotRegistered","PolicyDownloadCorrelationVector":"00000000-0000-4000-8000-000000000002","PolicyDownloadDate":"2026-12-25T18:31:15Z"}'
+$unregisteredCacheJson = '{"AutopilotCorrelationVector":"abcdefghijklmnopqr","AutopilotCreationDate":"2026-12-25T18:30:00Z","AutopilotUpdateTimeout":1800000,"CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"CloudAssignedTenantUpn\":\"\",\"CloudAssignedTenantDomain\":\"\",\"ForcedEnrollment\":0}}","ErrorCode":807,"ErrorReason":"ZtdDeviceIsNotRegistered","PolicyDownloadCorrelationVector":"00000000-0000-4000-8000-000000000002","PolicyDownloadDate":"2026-12-25T18:31:15Z","TagDownloadDisposition":1,"TagDownloadFailureCode":2164506628}'
+Assert-NoAutopilotProfile -Exists $false
+Assert-NoAutopilotProfile -Exists $true -Values @{} -SubKeyNames @()
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = 0; PolicyJsonCache = '' } -SubKeyNames @()
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = 0; PolicyJsonCache = '{}' } -SubKeyNames @()
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = [int64]0; PolicyJsonCache = ' { } ' } -SubKeyNames @()
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = 0; PolicyJsonCache = $offlineStubJson } -SubKeyNames @()
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = 0; PolicyJsonCache = $unassignedModeJson } -SubKeyNames @() -DdsFileExists $true -DdsFileContent $null
+Assert-NoAutopilotProfile -Exists $true -Values @{ ProfileAvailable = 0; PolicyJsonCache = $unregisteredCacheJson } -SubKeyNames @() -DdsFileExists $true -DdsFileContent $unregisteredDdsJson
+Assert-NoAutopilotProfile -Exists $false -DdsFileExists $true -DdsFileContent '{}'
+$unregSummary = Format-PolicyJsonSummary -Value $unregisteredDdsJson
+if ($unregSummary -notlike '*ErrorCode=807*' -or $unregSummary -notlike '*ErrorReason=ZtdDeviceIsNotRegistered*') {
+    throw "Format-PolicyJsonSummary should show fixed 807/ZtdDeviceIsNotRegistered sentinel, got: $unregSummary"
+}
+foreach ($badAp in @(
+    @{ Name = 'profile-available-1'; Exists = $true; Vals = @{ ProfileAvailable = 1; PolicyJsonCache = $offlineStubJson }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'profile-available-str'; Exists = $true; Vals = @{ ProfileAvailable = '0' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'profile-available-str-sentinel'; Exists = $true; Vals = @{ ProfileAvailable = 'secret-tenant.example' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'profile-available-null'; Exists = $true; Vals = @{ ProfileAvailable = $null }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-populated'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"CloudAssignedTenantDomain":"secret-tenant.example","CloudAssignedOobeConfig":284}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-ztd-id'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ZtdRegistrationId":"secret-tenant.example"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-mode-nonzero'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"AutopilotMode":1}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-0'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":0}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-806'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":806,"ErrorReason":"ZtdDeviceAlreadyAssigned"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-808'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":808,"ErrorReason":"ZtdDeviceAssignedToOtherTenant"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-809'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":809,"ErrorReason":"ZtdDeviceHasNoAssignedProfile"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-str'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":"807","ErrorReason":"ZtdDeviceIsNotRegistered"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-reason-other'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":807,"ErrorReason":"secret-tenant.example"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-reason-case'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":807,"ErrorReason":"ztddeviceisnotregistered"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-error-807-plus-tenant'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"ErrorCode":807,"ErrorReason":"ZtdDeviceIsNotRegistered","CloudAssignedTenantDomain":"secret-tenant.example"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'aad-data-tenant-domain'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"CloudAssignedTenantUpn\":\"\",\"CloudAssignedTenantDomain\":\"secret-tenant.example\",\"ForcedEnrollment\":0}}"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'aad-data-forced-enroll'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"CloudAssignedTenantUpn\":\"\",\"CloudAssignedTenantDomain\":\"\",\"ForcedEnrollment\":1}}"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'aad-data-extra-key'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '{"CloudAssignedAadServerData":"{\"ZeroTouchConfig\":{\"Extra\":\"secret-tenant.example\"}}"}' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-array'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = '[{"a":1}]' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-null-literal'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = 'null' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-invalid'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = 'not-json' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'policy-json-int'; Exists = $true; Vals = @{ ProfileAvailable = 0; PolicyJsonCache = 0 }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'named-value'; Exists = $true; Vals = @{ CloudAssignedTenantId = 'secret-tenant.example' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'default-value'; Exists = $true; Vals = @{ '' = 'x' }; Subs = @(); Dds = $false; DdsRaw = $null },
+    @{ Name = 'subkey'; Exists = $true; Vals = @{ ProfileAvailable = 0 }; Subs = @('Profile'); Dds = $false; DdsRaw = $null },
+    @{ Name = 'dds-file-populated'; Exists = $false; Vals = @{}; Subs = @(); Dds = $true; DdsRaw = '{"CloudAssignedTenantDomain":"secret-tenant.example","CloudAssignedForcedEnrollment":1}' },
+    @{ Name = 'dds-file-error-808'; Exists = $false; Vals = @{}; Subs = @(); Dds = $true; DdsRaw = '{"ErrorCode":808,"ErrorReason":"secret-tenant.example"}' }
+)) {
+    $apErr = ''
+    try {
+        Assert-NoAutopilotProfile -Exists $badAp.Exists -Values $badAp.Vals -SubKeyNames $badAp.Subs -DdsFileExists $badAp.Dds -DdsFileContent $badAp.DdsRaw
+    } catch {
+        $apErr = $_.Exception.Message
+    }
+    if ([string]::IsNullOrEmpty($apErr)) { throw "Assert-NoAutopilotProfile unexpectedly accepted $($badAp.Name)" }
+    if ($apErr -like '*secret-tenant.example*') { throw "Assert-NoAutopilotProfile leaked string value for $($badAp.Name): $apErr" }
+}
+
+[void](ConvertFrom-CiToolJson -Label 'CiTool.exe -r -json' -ExitCode 0 -Output '{"OperationResult":0}')
+foreach ($badCi in @(
+    @{ Name = 'nonzero-exit'; Rc = 1; Out = '{"OperationResult":0}' },
+    @{ Name = 'empty'; Rc = 0; Out = '   ' },
+    @{ Name = 'bad-json'; Rc = 0; Out = 'not-json' },
+    @{ Name = 'array-json'; Rc = 0; Out = '[1,2]' },
+    @{ Name = 'missing-op'; Rc = 0; Out = '{}' },
+    @{ Name = 'string-op'; Rc = 0; Out = '{"OperationResult":"0"}' },
+    @{ Name = 'nonzero-op'; Rc = 0; Out = '{"OperationResult":5}' }
+)) {
+    $threw = $false
+    try { [void](ConvertFrom-CiToolJson -Label 'CiTool.exe -r -json' -ExitCode $badCi.Rc -Output $badCi.Out) } catch { $threw = $true }
+    if (-not $threw) { throw "ConvertFrom-CiToolJson unexpectedly accepted $($badCi.Name)" }
+}
+
+$inactivePoliciesJson = '{"Policies":[{"PolicyID":"1283ac0f-fff1-49ae-ada1-8a933130cad6","BasePolicyID":"1283ac0f-fff1-49ae-ada1-8a933130cad6","FriendlyName":"VerifiedAndReputableDesktopEvaluation","IsEnforced":false,"IsAuthorized":false},{"PolicyID":"1939ed82-bfd5-4d32-b58e-d31d3c49715a","BasePolicyID":"1283ac0f-fff1-49ae-ada1-8a933130cad6","FriendlyName":"VerifiedAndReputableDesktopEvaluationTestSupplemental","IsEnforced":false,"IsAuthorized":false},{"PolicyID":"d2bda982-ccf6-4344-ac5b-0b44427b6816","BasePolicyID":"d2bda982-ccf6-4344-ac5b-0b44427b6816","FriendlyName":"Microsoft Windows Driver Policy","IsEnforced":true,"IsAuthorized":true}],"OperationResult":0}'
+Assert-SmartAppControlPoliciesInactive -ExitCode 0 -Output $inactivePoliciesJson
+foreach ($badLp in @(
+    @{ Name = 'missing-policies'; Out = '{"OperationResult":0}' },
+    @{ Name = 'null-policies'; Out = '{"Policies":null,"OperationResult":0}' },
+    @{ Name = 'non-array-policies'; Out = '{"Policies":{},"OperationResult":0}' },
+    @{ Name = 'sac-enforced'; Out = '{"Policies":[{"PolicyID":"1939ed82-bfd5-4d32-b58e-d31d3c49715a","FriendlyName":"VerifiedAndReputableDesktopEvaluationTestSupplemental","IsEnforced":true,"IsAuthorized":false}],"OperationResult":0}' },
+    @{ Name = 'sac-base-authorized-no-name'; Out = '{"Policies":[{"BasePolicyID":"1283AC0F-FFF1-49AE-ADA1-8A933130CAD6","IsEnforced":false,"IsAuthorized":true}],"OperationResult":0}' },
+    @{ Name = 'sac-missing-is-enforced'; Out = '{"Policies":[{"FriendlyName":"VerifiedAndReputableDesktopEvaluation","IsAuthorized":false}],"OperationResult":0}' },
+    @{ Name = 'sac-string-is-authorized'; Out = '{"Policies":[{"FriendlyName":"VerifiedAndReputableDesktopEvaluation","IsEnforced":false,"IsAuthorized":"false"}],"OperationResult":0}' },
+    @{ Name = 'nonzero-op'; Out = '{"Policies":[],"OperationResult":1}' }
+)) {
+    $threw = $false
+    try { Assert-SmartAppControlPoliciesInactive -ExitCode 0 -Output $badLp.Out } catch { $threw = $true }
+    if (-not $threw) { throw "Assert-SmartAppControlPoliciesInactive unexpectedly accepted $($badLp.Name)" }
+}
+
+if (Test-WindowsEvaluationLicensed -Products @()) { throw 'Empty license list must not be licensed' }
+if (Test-WindowsEvaluationLicensed -Products @([pscustomobject]@{ Name = 'Windows(R), EnterpriseEval edition'; LicenseStatus = 5 })) {
+    throw 'LicenseStatus=5 must not be treated as licensed'
+}
+if (Test-WindowsEvaluationLicensed -Products @([pscustomobject]@{ Name = 'Office'; LicenseStatus = 1 })) {
+    throw 'Non-Windows product must not satisfy Windows license check'
+}
+if (Test-WindowsEvaluationLicensed -Products @(
+    [pscustomobject]@{ Name = 'Windows(R), EnterpriseEval edition'; LicenseStatus = 5 },
+    [pscustomobject]@{ Name = 'Windows(R), Enterprise edition'; LicenseStatus = 1 }
+)) {
+    throw 'Licensed non-evaluation Windows edition must not mask unlicensed EnterpriseEval'
+}
+if (-not (Test-WindowsEvaluationLicensed -Products @(
+    [pscustomobject]@{ Name = 'Other'; LicenseStatus = 0 },
+    [pscustomobject]@{ Name = 'Windows(R), EnterpriseEval edition'; LicenseStatus = 1 }
+))) {
+    throw 'Windows product with LicenseStatus=1 must be treated as licensed'
+}
+
+if ((Format-DriveLetter -Letter ([char]0)) -ne '-' -or (Format-DriveLetter -Letter $null) -ne '-' -or (Format-DriveLetter -Letter 'C') -ne 'C') {
+    throw 'Format-DriveLetter failed NUL/null/letter checks'
+}
+
+$sizeRoot = Join-Path -Path $workDir -ChildPath 'size_test'
+$sizeSub = Join-Path -Path $sizeRoot -ChildPath 'sub'
+New-Item -ItemType Directory -Force -Path $sizeSub | Out-Null
+[System.IO.File]::WriteAllBytes((Join-Path -Path $sizeRoot -ChildPath 'a.bin'), [byte[]](1..10))
+[System.IO.File]::WriteAllBytes((Join-Path -Path $sizeSub -ChildPath 'b.bin'), [byte[]](1..5))
+$sizeMissing = Get-DirectorySizeSummary -Path (Join-Path -Path $workDir -ChildPath 'no_such_dir')
+if ($sizeMissing.Exists) { throw 'Get-DirectorySizeSummary must report Exists=false for missing dir' }
+if ((Get-DirectoryChildrenSafe -Path (Join-Path -Path $workDir -ChildPath 'no_such_dir')).Ok) {
+    throw 'Get-DirectoryChildrenSafe must return Ok=false for missing dir'
+}
+$sizeSum = Get-DirectorySizeSummary -Path $sizeRoot
+if (-not $sizeSum.Exists -or $sizeSum.Bytes -ne 15 -or $sizeSum.Files -ne 2 -or $sizeSum.Skipped -ne 0) {
+    throw "Get-DirectorySizeSummary mismatch: $($sizeSum | ConvertTo-Json -Compress)"
+}
+$win11ProvText = Get-Content -LiteralPath (Resolve-Path $win11ProvPath).Path -Raw
+if ($win11ProvText -match 'Add-MpPreference') {
+    throw 'win11-26h2.provision.ps1 must not add extra Defender path exclusions (keep C:\Program Files\Dokan scanned).'
+}
+if ($win11ProvText -match 'CiTool\.exe' -and $win11ProvText -notmatch "'-r',\s*'-json'") {
+    throw 'win11-26h2.provision.ps1 must invoke CiTool.exe -r with -json so it never blocks on stdin.'
+}
+Write-Output 'win11-26h2.provision.ps1 helper unit tests passed.'
 } finally {
     Pop-Location
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue

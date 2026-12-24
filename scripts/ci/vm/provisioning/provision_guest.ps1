@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-time provisioning of the Windows Server Core CI image (runs inside the guest during bake_image.sh).
+    One-time provisioning of the Windows CI image (runs inside the guest during bake_image.sh).
 
 .DESCRIPTION
     Invoked by run_provisioning.cmd from autounattend.xml FirstLogonCommands with the seed CD drive letter.
@@ -36,26 +36,64 @@ function Invoke-NativeCapture {
     return @{ Output = $output.Trim(); ExitCode = $code }
 }
 
+function Write-DiskUsageLog {
+    param([Parameter(Mandatory = $true)][string]$Label)
+    $cDrive = Get-PSDrive -Name C
+    Write-ProvisionLog ("C: usage ({0}): used={1:N2} GiB free={2:N2} GiB" -f $Label, ($cDrive.Used / 1GB), ($cDrive.Free / 1GB))
+}
+
+function Invoke-DefenderConfiguration {
+    if (-not (Get-Command Set-MpPreference -ErrorAction SilentlyContinue)) {
+        Write-ProvisionLog 'Defender cmdlets not present; skipping.'
+        return
+    }
+    try {
+        Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+    } catch {
+        Write-ProvisionLog "WARNING: Set-MpPreference -DisableRealtimeMonitoring failed: $($_.Exception.Message)"
+    }
+    foreach ($excl in @('C:\ci', 'C:\FSTMP', 'C:\FSTMP2', 'C:\DokanMount', 'C:\fstest_ntfs', 'M:\')) {
+        try {
+            Add-MpPreference -ExclusionPath $excl -ErrorAction Stop
+        } catch {
+            Write-ProvisionLog "WARNING: Add-MpPreference -ExclusionPath '$excl' failed: $($_.Exception.Message)"
+        }
+    }
+    if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
+        try {
+            $mpStatus = Get-MpComputerStatus -ErrorAction Stop
+            Write-ProvisionLog "Defender status: IsTamperProtected=$($mpStatus.IsTamperProtected) RealTimeProtectionEnabled=$($mpStatus.RealTimeProtectionEnabled)"
+        } catch {
+            Write-ProvisionLog "WARNING: Get-MpComputerStatus failed: $($_.Exception.Message)"
+        }
+    }
+    if (Get-Command Get-MpPreference -ErrorAction SilentlyContinue) {
+        try {
+            $excls = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            Write-ProvisionLog "Defender ExclusionPath: $($excls -join ', ')"
+        } catch {
+            Write-ProvisionLog "WARNING: Get-MpPreference failed: $($_.Exception.Message)"
+        }
+    }
+}
+
 try {
     . (Join-Path -Path $PSScriptRoot -ChildPath 'verifier_helpers.ps1')
 
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    Write-ProvisionLog "Guest booted: $($cv.ProductName) build $($cv.CurrentBuildNumber).$($cv.UBR)"
+    Write-ProvisionLog "Guest booted: $($cv.ProductName) ($($cv.EditionID)) build $($cv.CurrentBuildNumber).$($cv.UBR)"
+    $fltmgrPath = 'C:\Windows\System32\drivers\fltmgr.sys'
+    if (Test-Path -LiteralPath $fltmgrPath -PathType Leaf) {
+        $fv = (Get-Item -LiteralPath $fltmgrPath).VersionInfo
+        $fvNum = '{0}.{1}.{2}.{3}' -f $fv.FileMajorPart, $fv.FileMinorPart, $fv.FileBuildPart, $fv.FilePrivatePart
+        Write-ProvisionLog "fltmgr.sys version=$fvNum FileVersion='$($fv.FileVersion)'"
+    }
 
     # 1. Disable Windows Update & Defender real-time overhead for deterministic CI
     Write-ProvisionLog 'Disabling Windows Update and adding Defender exclusions...'
     Stop-Service wuauserv -Force -ErrorAction SilentlyContinue
     Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
-    if (Get-Command Set-MpPreference -ErrorAction SilentlyContinue) {
-        try {
-            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-            foreach ($excl in @('C:\ci', 'C:\FSTMP', 'C:\FSTMP2', 'C:\DokanMount', 'C:\fstest_ntfs', 'M:\')) {
-                Add-MpPreference -ExclusionPath $excl -ErrorAction SilentlyContinue
-            }
-        } catch {
-            Write-ProvisionLog "Defender configuration skipped: $($_.Exception.Message)"
-        }
-    }
+    Invoke-DefenderConfiguration
 
     # Copy seed files to local writable temp dir before using them
     $localSeed = 'C:\Windows\Temp\seed'
@@ -78,6 +116,18 @@ try {
     $mmKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
 
     if ($verifierCfg.Mode -eq 'ruleclasses') {
+        # Log this OS build's /standard baseline before applying /rc so new
+        # standard rule classes are visible in the bake log, then reset cleanly.
+        $stdRes = Invoke-NativeCapture { & verifier.exe /standard /driver dokan3.sys }
+        Write-ProvisionLog "verifier /standard probe exit=$($stdRes.ExitCode): $($stdRes.Output)"
+        if ($stdRes.ExitCode -eq 0 -or $stdRes.ExitCode -eq 2) {
+            $stdQuery = Invoke-NativeCapture { & verifier.exe /querysettings }
+            Write-ProvisionLog "verifier /standard /querysettings exit=$($stdQuery.ExitCode): $($stdQuery.Output)"
+            $rstRes = Invoke-NativeCapture { & verifier.exe /reset }
+            if ($rstRes.ExitCode -ne 0 -and $rstRes.ExitCode -ne 2) {
+                throw "verifier /reset after /standard probe failed: $($rstRes.ExitCode): $($rstRes.Output)"
+            }
+        }
         $rcArgs = @($verifierCfg.RuleClasses | ForEach-Object { [string]$_ })
         $vRes = Invoke-NativeCapture { & verifier.exe /rc @rcArgs /driver dokan3.sys }
         # verifier.exe exit code 2 = EXIT_CODE_REBOOT_REQUIRED (success; changes take effect on next boot)
@@ -223,6 +273,14 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$localSeed\install_wlk_ifstest.ps1"
     if ($LASTEXITCODE -ne 0) { throw "install_wlk_ifstest.ps1 failed: $LASTEXITCODE" }
     Remove-Item -Path 'C:\Windows\Temp\wlk_inst' -Recurse -Force -ErrorAction SilentlyContinue
+
+    Write-DiskUsageLog -Label 'before cleanup'
+    $extraProvision = Join-Path -Path $localSeed -ChildPath 'extra_provision.ps1'
+    if (Test-Path -LiteralPath $extraProvision -PathType Leaf) {
+        Write-ProvisionLog 'Running per-OS extra_provision.ps1...'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $extraProvision
+        if ($LASTEXITCODE -ne 0) { throw "extra_provision.ps1 failed: $LASTEXITCODE" }
+    }
     Remove-Item -Path $localSeed -Recurse -Force -ErrorAction SilentlyContinue
 
     # 8. Shrink OS component store and TRIM free blocks for sparse hole-punching before qemu-img convert
@@ -258,6 +316,7 @@ try {
         Write-ProvisionLog "WARNING: Optimize-Volume -ReTrim failed: $($_.Exception.Message)"
     }
 
+    Write-DiskUsageLog -Label 'after cleanup'
     Write-ProvisionLog 'PROVISIONING_SUCCEEDED'
     exit 0
 } catch {

@@ -76,6 +76,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # shellcheck source=scripts/ci/vm/common.sh
 source "$SCRIPT_DIR/common.sh"
+# shellcheck source=scripts/ci/vm/vm_identity.sh
+source "$SCRIPT_DIR/vm_identity.sh"
+load_vm_identity "$IMAGE_DIR"
 
 WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vm-bench.XXXXXX")"
 chmod 700 "$WORK_DIR"
@@ -187,6 +190,7 @@ start_qemu() {
   qemu-system-x86_64 \
     -enable-kvm \
     -machine q35,accel=kvm \
+    "${QEMU_IDENTITY_ARGS[@]}" \
     -cpu "$QEMU_CPU" \
     -smp 4 \
     -m 6G \
@@ -196,9 +200,9 @@ start_qemu() {
     -serial "file:$SERIAL_LOG" \
     -device ahci,id=ahci \
     -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=unsafe,discard=unmap" \
-    -device ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1 \
+    -device "ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1${QEMU_DISK_SERIAL_OPT}" \
     -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device e1000e,netdev=net0 &
+    -device "e1000e,netdev=net0${QEMU_NIC_MAC_OPT}" &
   QEMU_PID=$!
 }
 

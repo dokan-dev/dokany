@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boots a baked Windows Server Core image under QEMU/KVM, installs Dokan with Driver Verifier armed,
+# Boots a baked Windows CI image under QEMU/KVM, installs Dokan with Driver Verifier armed,
 # runs one test shard, and collects logs, fstest scorecards and crash dumps.
 #
 # Usage: run_vm_tests.sh <image_dir> <payload_dir> <results_dir> [shard] [simulate]
@@ -91,6 +91,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # shellcheck source=scripts/ci/vm/common.sh
 source "$SCRIPT_DIR/common.sh"
+# shellcheck source=scripts/ci/vm/vm_identity.sh
+source "$SCRIPT_DIR/vm_identity.sh"
+load_vm_identity "$IMAGE_DIR"
 
 OS_ID="${OS_ID:-}"
 OS_ENV=""
@@ -225,6 +228,7 @@ start_qemu() {
   qemu-system-x86_64 \
     -enable-kvm \
     -machine q35,accel=kvm \
+    "${QEMU_IDENTITY_ARGS[@]}" \
     -cpu "$QEMU_RUN_CPU" \
     -smp 4 \
     -m 6G \
@@ -237,9 +241,9 @@ start_qemu() {
     -serial "file:$SERIAL_LOG" \
     -device ahci,id=ahci \
     -drive "file=$OVERLAY_IMG,format=qcow2,if=none,id=hd0,cache=unsafe,discard=unmap" \
-    -device ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1 \
+    -device "ide-hd,drive=hd0,bus=ahci.0,rotation_rate=1${QEMU_DISK_SERIAL_OPT}" \
     -netdev "user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device e1000e,netdev=net0 &
+    -device "e1000e,netdev=net0${QEMU_NIC_MAC_OPT}" &
   QEMU_PID=$!
 }
 
@@ -326,6 +330,10 @@ SCP_OPTS=(-F /dev/null -i "$SSH_KEY" -o IdentitiesOnly=yes -o ForwardAgent=no -o
 # Commands are PowerShell executed by the guest's sshd, so they are meant to be passed through verbatim.
 # shellcheck disable=SC2029
 guest_ssh() { ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$@"; }
+# Windows client SKUs default PowerShell execution policy to Restricted (Server
+# uses RemoteSigned). Scope Bypass to the SSH shell process so staged scripts run
+# without changing LocalMachine policy or re-quoting args for -File (e.g. $true).
+PS_BYPASS='Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force'
 
 get_guest_boot_time() {
   guest_ssh '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o")' 2>/dev/null | tr -d '\r\n'
@@ -513,7 +521,8 @@ collect_failure_diagnostics() {
   {
     printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\nMinidump collected: %s\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED" "$MINIDUMP_COLLECTED"
-    timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 '& C:\ci\collect_guest_diagnostics.ps1'
+    # shellcheck disable=SC2029 # PS_BYPASS expands locally; the rest runs in guest PowerShell.
+    timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "${PS_BYPASS}; & C:\\ci\\collect_guest_diagnostics.ps1"
   } > "$diag_file" 2>&1 || true
 }
 
@@ -533,7 +542,8 @@ log_missing_dump_diagnostics() {
     timeout 15 scp "${SCP_OPTS[@]}" "$SCRIPT_DIR/collect_guest_diagnostics.ps1" \
       'Administrator@127.0.0.1:C:/ci/collect_guest_diagnostics.ps1' >/dev/null 2>&1 || true
   fi
-  timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 '& C:\ci\collect_guest_diagnostics.ps1 -MissingDumpOnly' || true
+  # shellcheck disable=SC2029 # PS_BYPASS expands locally; the rest runs in guest PowerShell.
+  timeout 30 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "${PS_BYPASS}; & C:\\ci\\collect_guest_diagnostics.ps1 -MissingDumpOnly" || true
 }
 
 # Copies and compresses the newest non-empty minidump as MINIDUMP.DMP.7z when MEMORY.DMP is not
@@ -756,7 +766,7 @@ boot_guest() {
   log "Booting guest ($label)"
   t_boot=$(date +%s)
   # Under nested KVM Windows occasionally stalls on the pre-spinner boot logo; retry on a fresh
-  # overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal boot).
+  # overlay up to BOOT_MAX_ATTEMPTS times (default: 4 x 60s = 240s budget, vs 17-26s normal Server Core boot; win11-26h2 uses 120s).
   # Retain boot-stall-diag.txt and no-ssh-boot-*.ppm even when a retry succeeds so transient
   # stalls still upload monitor dumps in vm-logs.
   for (( boot_attempt = 1; boot_attempt <= BOOT_MAX_ATTEMPTS; boot_attempt++ )); do
@@ -810,7 +820,7 @@ run_installer_scenario() {
     # The baked image clears the pagefile at shutdown only so baking compacts well, and its 20 GiB disk
     # leaves free space below Windows' default auto-delete threshold for MEMORY.DMP.
     guest_ssh "\$ErrorActionPreference = 'Stop'; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl' -Name 'AlwaysKeepMemoryDump' -Type DWord -Value 1" || echo "WARNING: failed to configure crash-dump preservation registry values." >&2
-    base_cmd="& C:\\ci\\verify_installer_coexistence.ps1 -Dokan3Installer C:\\ci\\DokanSetup.exe -Dokan2Installer C:\\ci\\DokanSetup_v2.exe -Scenario ${scenario} -StateFile C:\\ci\\state.json -LogDir C:\\ci\\installer-logs\\${scenario} -InstallDevFiles \$true -CleanupSurvivor"
+    base_cmd="${PS_BYPASS}; & C:\\ci\\verify_installer_coexistence.ps1 -Dokan3Installer C:\\ci\\DokanSetup.exe -Dokan2Installer C:\\ci\\DokanSetup_v2.exe -Scenario ${scenario} -StateFile C:\\ci\\state.json -LogDir C:\\ci\\installer-logs\\${scenario} -InstallDevFiles \$true -CleanupSurvivor"
     pre_cmd="${base_cmd} -Phase PreReboot -ResultsJson C:\\ci\\installer-results\\${scenario}_pre.json"
     log "Running installer scenario ${scenario} (PreReboot, timeout ${GUEST_TEST_TIMEOUT}s, idle timeout ${GUEST_IDLE_TIMEOUT}s)"
     t_phase=$(date +%s)
@@ -886,7 +896,7 @@ else
   pre_boot_time="$(get_guest_boot_time || true)"
   stage_guest_files
 
-  guest_cmd="& C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
+  guest_cmd="${PS_BYPASS}; & C:\\ci\\run_guest_tests.ps1 -Shard $SHARD"
   case "$SIMULATE" in
     bugcheck) guest_cmd+=" -SimulateBugCheck" ;;
     hang) guest_cmd+=" -SimulateHang" ;;
