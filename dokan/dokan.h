@@ -218,17 +218,69 @@ extern "C" {
 /** Rename flag: request POSIX replacement semantics on rename. */
 #define FILE_RENAME_POSIX_SEMANTICS 0x00000002
 #endif
+#ifndef FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE
+/** Rename flag: suppress parent directory pin-state inheritance. */
+#define FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE 0x00000004
+#endif
+#ifndef FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE
+/** Rename flag: suppress parent directory storage-reserve ID inheritance. */
+#define FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE 0x00000008
+#endif
+#ifndef FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE
+/**
+ * Rename flag: resize storage reserves so available space does not increase
+ * (requires manage-volume access).
+ */
+#define FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE 0x00000010
+#endif
+#ifndef FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE
+/**
+ * Rename flag: resize storage reserves so available space does not decrease
+ * (requires manage-volume access).
+ */
+#define FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE 0x00000020
+#endif
+#ifndef FILE_RENAME_PRESERVE_AVAILABLE_SPACE
+/**
+ * Rename flag: combination of \c FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE and
+ * \c FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE (requires manage-volume access).
+ */
+#define FILE_RENAME_PRESERVE_AVAILABLE_SPACE 0x00000030
+#endif
 #ifndef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
 /** Rename flag: allow replacing a target with FILE_ATTRIBUTE_READONLY set. */
 #define FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040
 #endif
+#ifndef FILE_RENAME_FORCE_RESIZE_TARGET_SR
+/**
+ * Rename flag: force the target storage reserve to grow by the renamed file
+ * size (requires manage-volume access).
+ */
+#define FILE_RENAME_FORCE_RESIZE_TARGET_SR 0x00000080
+#endif
+#ifndef FILE_RENAME_FORCE_RESIZE_SOURCE_SR
+/**
+ * Rename flag: force the source storage reserve to shrink by the renamed file
+ * size (requires manage-volume access).
+ */
+#define FILE_RENAME_FORCE_RESIZE_SOURCE_SR 0x00000100
+#endif
+#ifndef FILE_RENAME_FORCE_RESIZE_SR
+/**
+ * Rename flag: combination of \c FILE_RENAME_FORCE_RESIZE_TARGET_SR and
+ * \c FILE_RENAME_FORCE_RESIZE_SOURCE_SR (requires manage-volume access).
+ */
+#define FILE_RENAME_FORCE_RESIZE_SR 0x00000180
+#endif
 
 #ifndef DOS_STAR
-/** DOS wildcard: matches zero or more characters without consuming the last '.'. */
+/** DOS wildcard: matches zero or more characters without consuming the last
+ * '.'. */
 #define DOS_STAR (L'<')
 #endif
 #ifndef DOS_QM
-/** DOS wildcard: matches one non-'.' character, or zero at '.' or end of name. */
+/** DOS wildcard: matches one non-'.' character, or zero at '.' or end of name.
+ */
 #define DOS_QM (L'>')
 #endif
 #ifndef DOS_DOT
@@ -1058,15 +1110,37 @@ typedef struct _DOKAN_OPERATIONS {
   * Move or rename a file, directory, or alternate data stream to a new destination.
   * Legacy \c FileRenameInformation is normalized to \c FILE_RENAME_REPLACE_IF_EXISTS or 0;
   * \c FileRenameInformationEx passes its \c FILE_RENAME_* flags in \a RenameFlags.
+  * Both \c dokan3.sys and \c dokan3.dll validate \c FileRenameInformationEx flags
+  * against the 9-bit WDK and [MS-FSCC] 2.4.43 mask \c 0x000001FF, rejecting any
+  * undefined bit with \c STATUS_NOT_SUPPORTED before invoking this callback.
   *
-  * Note: \c FILE_RENAME_POSIX_SEMANTICS and \c FILE_RENAME_IGNORE_READONLY_ATTRIBUTE are
-  * not yet kernel-backed in the current \c dokan3.sys driver (\c dokan3.sys still lacks
-  * FCB locking on \c FileRenameInformationEx and POSIX detach semantics until a future
-  * \c dokan3.sys update supports them).
+  * Per-flag contract:
+  *
+  * - \c FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (with \c FILE_RENAME_REPLACE_IF_EXISTS)
+  *   allows replacing a target that has \c FILE_ATTRIBUTE_READONLY set. Per the
+  *   WDK, replacing a read-only target requires \c FILE_WRITE_ATTRIBUTES access
+  *   on that target.
+  * - \c FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE and
+  *   \c FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE suppress parent
+  *   pin-state and storage-reserve ID inheritance. Filesystems without those
+  *   features may treat them as no-ops.
+  * - The storage-reserve resize flags (\c 0x000001B0, covering
+  *   \c FILE_RENAME_PRESERVE_AVAILABLE_SPACE and \c FILE_RENAME_FORCE_RESIZE_SR)
+  *   require manage-volume access (\c SeManageVolumePrivilege) per the WDK and
+  *   [MS-FSCC] 2.4.43. Dokan does not reject them centrally when the caller lacks
+  *   \c SeManageVolumePrivilege because NTFS accepts them outside storage-reserve
+  *   areas; filesystems without storage reserves may treat them as no-ops, while
+  *   passthrough filesystems that enable \c SeManageVolumePrivilege on their own
+  *   process must not forward them without impersonating the caller (including
+  *   when opening the backing handle) or verifying caller privilege.
+  * - \c FILE_RENAME_POSIX_SEMANTICS is not yet fully supported by \c dokan3.sys
+  *   (full POSIX unlink-on-replace semantics and
+  *   \c FILE_SUPPORTS_POSIX_UNLINK_RENAME remain unimplemented). Filesystems that
+  *   do not implement POSIX rename should return \c STATUS_NOT_SUPPORTED.
   *
   * \param FileName Path for the file or directory to be moved.
   * \param NewFileName Path for the new location of the file or directory.
-  * \param RenameFlags Bitmask of \c FILE_RENAME_* flags (such as \c FILE_RENAME_REPLACE_IF_EXISTS).
+  * \param RenameFlags Bitmask of \c FILE_RENAME_* flags within \c 0x000001FF.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   */

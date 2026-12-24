@@ -517,14 +517,21 @@ void WaitForRawDispatch(const std::shared_ptr<RawRenamePumpState> &st,
       << fstest::core::FormatNtStatus(last_probe_status);
 }
 
-constexpr std::array<ULONG, 5> kValidExFlagCases = {
+constexpr std::array<ULONG, 12> kValidExFlagCases = {
     0x00000000UL,
     fstest::nt::kFileRenameReplaceIfExists,
+    fstest::nt::kFileRenamePosixSemantics,
+    fstest::nt::kFileRenameSuppressPinStateInheritance,
+    fstest::nt::kFileRenameSuppressStorageReserveInheritance,
+    fstest::nt::kFileRenameNoIncreaseAvailableSpace,
+    fstest::nt::kFileRenameNoDecreaseAvailableSpace,
     fstest::nt::kFileRenameIgnoreReadonlyAttribute,
+    fstest::nt::kFileRenameForceResizeTargetSr,
     fstest::nt::kFileRenameForceResizeSourceSr,
     fstest::nt::kFileRenameReplaceIfExists |
         fstest::nt::kFileRenameIgnoreReadonlyAttribute |
         fstest::nt::kFileRenameForceResizeSourceSr,
+    0x000001FFUL,
 };
 
 constexpr std::array<ULONG, 4> kInvalidExFlagCases = {

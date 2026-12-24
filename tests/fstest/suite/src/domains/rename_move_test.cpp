@@ -8,6 +8,7 @@
 #include "fstest/core/nt_types.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
@@ -290,6 +291,86 @@ core::Win32Result<NTSTATUS> OpenAndRenameEx(std::wstring_view src_path,
   res.error = ERROR_SUCCESS;
   res.value = ren.status;
   return res;
+}
+
+// Restores a permissive DACL (optional) and FILE_ATTRIBUTE_NORMAL on scope exit
+// without holding an open handle, so non-POSIX replacing renames are not
+// blocked by a live cleanup handle on the target.
+struct PathCleanupGuard {
+  std::wstring path;
+  bool reset_dacl = false;
+  bool armed = true;
+
+  PathCleanupGuard(std::wstring target_path, bool restore_dacl)
+      : path(std::move(target_path)), reset_dacl(restore_dacl) {}
+  PathCleanupGuard(const PathCleanupGuard &) = delete;
+  PathCleanupGuard &operator=(const PathCleanupGuard &) = delete;
+  ~PathCleanupGuard() {
+    if (!armed) {
+      return;
+    }
+    if (reset_dacl) {
+      (void)core::SetFileSddl(path, DACL_SECURITY_INFORMATION,
+                              L"D:P(A;;FA;;;WD)");
+    }
+    (void)::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+  }
+};
+
+struct RenameExFlagCase {
+  const char *label;
+  const wchar_t *stem;
+  ULONG flags;
+};
+
+// Exercises same-directory and cross-directory FileRenameInformationEx moves of
+// non-empty 4096-byte files in ordinary (non-storage-reserve) directories while
+// impersonating a token stripped of SeManageVolumePrivilege.
+void ExpectRenameExFlagsAcceptedWithoutManageVolume(
+    const std::wstring &src_dir, const std::wstring &src_dir_nt,
+    const std::wstring &dst_dir, const std::wstring &dst_dir_nt,
+    const std::vector<RenameExFlagCase> &cases) {
+  auto unpriv_token = core::CreateTokenWithoutPrivilege(SE_MANAGE_VOLUME_NAME);
+  ASSERT_WIN32_OK(unpriv_token);
+
+  const std::string payload(4096, 'R');
+  for (const RenameExFlagCase &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring src_leaf = std::wstring(tc.stem) + L"_src.dat";
+    const std::wstring same_leaf = std::wstring(tc.stem) + L"_same.dat";
+    const std::wstring cross_leaf = std::wstring(tc.stem) + L"_cross.dat";
+    const std::wstring src = src_dir + L"\\" + src_leaf;
+    const std::wstring same_dst = src_dir + L"\\" + same_leaf;
+    const std::wstring cross_dst = dst_dir + L"\\" + cross_leaf;
+
+    ASSERT_WIN32_OK(core::WriteFileContents(src, payload));
+    auto orig_idx = core::QueryPathFileIndex(src);
+    ASSERT_WIN32_OK(orig_idx);
+
+    {
+      // Impersonate across both open and rename so open-time and call-time
+      // privilege checks both observe the stripped token.
+      core::ScopedImpersonation imp(unpriv_token.value->get());
+      ASSERT_TRUE(imp) << core::FormatWin32Error(imp.error());
+
+      auto same_ren =
+          OpenAndRenameEx(src, src_dir_nt + L"\\" + same_leaf, tc.flags);
+      ASSERT_WIN32_OK(same_ren);
+      ASSERT_NT_STATUS(*same_ren.value, STATUS_SUCCESS);
+
+      auto cross_ren =
+          OpenAndRenameEx(same_dst, dst_dir_nt + L"\\" + cross_leaf, tc.flags);
+      ASSERT_WIN32_OK(cross_ren);
+      ASSERT_NT_STATUS(*cross_ren.value, STATUS_SUCCESS);
+    }
+
+    EXPECT_TRUE(helpers::CheckFileNotFound(src));
+    EXPECT_TRUE(helpers::CheckFileNotFound(same_dst));
+    EXPECT_TRUE(helpers::CheckFileContents(cross_dst, payload));
+    auto final_idx = core::QueryPathFileIndex(cross_dst);
+    ASSERT_WIN32_OK(final_idx);
+    EXPECT_EQ(*final_idx.value, *orig_idx.value);
+  }
 }
 
 DWORD WINAPI RenameExStressWorkerProc(LPVOID param) {
@@ -1239,6 +1320,14 @@ TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyTarget) {
                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   ASSERT_WIN32_OK(h_src);
 
+  // FILE_RENAME_IGNORE_READONLY_ATTRIBUTE alone (without
+  // FILE_RENAME_REPLACE_IF_EXISTS) must still fail with a name collision.
+  auto collide_ren =
+      core::SetRenameInfoEx(h_src.value->get(), TestNtPath(L"ign_ro_dst.dat"),
+                            nullptr, nt::kFileRenameIgnoreReadonlyAttribute);
+  EXPECT_NT_STATUS(collide_ren.status, STATUS_OBJECT_NAME_COLLISION);
+  EXPECT_TRUE(helpers::CheckFileContents(dst, "readonly_old"));
+
   auto ok_ren = core::SetRenameInfoEx(
       h_src.value->get(), TestNtPath(L"ign_ro_dst.dat"), nullptr,
       nt::kFileRenameReplaceIfExists | nt::kFileRenameIgnoreReadonlyAttribute);
@@ -1253,6 +1342,71 @@ TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyTarget) {
   auto dst_attrs = core::QueryWin32Attributes(dst);
   ASSERT_WIN32_OK(dst_attrs);
   EXPECT_EQ(*dst_attrs.value & FILE_ATTRIBUTE_READONLY, 0u);
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1809+) --
+// replacing a READONLY target with FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+// requires FILE_WRITE_ATTRIBUTES on the replaced target; replacing a writable
+// target with the same DACL succeeds, and restoring FILE_WRITE_ATTRIBUTES lets
+// the READONLY replacement succeed.
+TEST_F(RenameMoveTest, FileRenameInfoExIgnoreReadOnlyRequiresWriteAttributes) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  static_assert((FILE_ALL_ACCESS &
+                 ~static_cast<DWORD>(FILE_WRITE_ATTRIBUTES)) == 0x001F00FFUL);
+  constexpr wchar_t kDenyWriteAttrsSddl[] =
+      L"D:P(D;;0x00000100;;;WD)(A;;0x001F00FF;;;WD)";
+  constexpr ULONG kReplaceIgnoreRo =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenameIgnoreReadonlyAttribute;
+
+  const std::wstring src = TestPath(L"ign_ro_acl_src.dat");
+  const std::wstring ro_dst = TestPath(L"ign_ro_acl_dst.dat");
+  const std::wstring nt_ro_dst = TestNtPath(L"ign_ro_acl_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "new_ro_bytes"));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(ro_dst, "old_ro_bytes", FILE_ATTRIBUTE_READONLY));
+  PathCleanupGuard ro_guard(ro_dst, /*restore_dacl=*/true);
+
+  ASSERT_WIN32_OK(core::SetFileSddl(ro_dst, DACL_SECURITY_INFORMATION,
+                                    kDenyWriteAttrsSddl));
+
+  auto denied = OpenAndRenameEx(src, nt_ro_dst, kReplaceIgnoreRo);
+  ASSERT_WIN32_OK(denied);
+  EXPECT_NT_STATUS(*denied.value, STATUS_ACCESS_DENIED);
+  EXPECT_TRUE(helpers::CheckFileContents(src, "new_ro_bytes"));
+  EXPECT_TRUE(helpers::CheckFileContents(ro_dst, "old_ro_bytes"));
+  auto ro_attrs = core::QueryWin32Attributes(ro_dst);
+  ASSERT_WIN32_OK(ro_attrs);
+  EXPECT_NE(*ro_attrs.value & FILE_ATTRIBUTE_READONLY, 0UL);
+
+  // Control: a non-READONLY target with the same deny-FILE_WRITE_ATTRIBUTES
+  // DACL is still replaceable because FILE_ATTRIBUTE_READONLY is not bypassed.
+  const std::wstring rw_src = TestPath(L"ign_rw_acl_src.dat");
+  const std::wstring rw_dst = TestPath(L"ign_rw_acl_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(rw_src, "new_rw_bytes"));
+  ASSERT_WIN32_OK(core::WriteFileContents(rw_dst, "old_rw_bytes"));
+  PathCleanupGuard rw_guard(rw_dst, /*restore_dacl=*/true);
+  ASSERT_WIN32_OK(core::SetFileSddl(rw_dst, DACL_SECURITY_INFORMATION,
+                                    kDenyWriteAttrsSddl));
+
+  auto rw_ok = OpenAndRenameEx(rw_src, TestNtPath(L"ign_rw_acl_dst.dat"),
+                               kReplaceIgnoreRo);
+  ASSERT_WIN32_OK(rw_ok);
+  ASSERT_NT_STATUS(*rw_ok.value, STATUS_SUCCESS);
+  rw_guard.armed = false;
+  EXPECT_TRUE(helpers::CheckFileNotFound(rw_src));
+  EXPECT_TRUE(helpers::CheckFileContents(rw_dst, "new_rw_bytes"));
+
+  // Restoring FILE_WRITE_ATTRIBUTES on the READONLY target allows replacement.
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(ro_dst, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
+  auto allowed = OpenAndRenameEx(src, nt_ro_dst, kReplaceIgnoreRo);
+  ASSERT_WIN32_OK(allowed);
+  ASSERT_NT_STATUS(*allowed.value, STATUS_SUCCESS);
+  ro_guard.armed = false;
+  EXPECT_TRUE(helpers::CheckFileNotFound(src));
+  EXPECT_TRUE(helpers::CheckFileContents(ro_dst, "new_ro_bytes"));
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 -- moving a non-empty directory subtree across
@@ -2165,7 +2319,9 @@ TEST_F(RenameMoveTest, FileRenameInfoExInvalidFlagsRejected) {
     const wchar_t *dst_name;
     ULONG flags;
   };
-  constexpr std::array<FlagCase, 2> kCases = {{
+  constexpr std::array<FlagCase, 3> kCases = {{
+      {"bit_0x200", L"renex_inv_200_src.dat", L"renex_inv_200_dst.dat",
+       0x00000200UL},
       {"bit_0x400", L"renex_inv_400_src.dat", L"renex_inv_400_dst.dat",
        0x00000400UL},
       {"bit_0x80000000", L"renex_inv_hi_src.dat", L"renex_inv_hi_dst.dat",
@@ -2183,6 +2339,152 @@ TEST_F(RenameMoveTest, FileRenameInfoExInvalidFlagsRejected) {
     EXPECT_TRUE(helpers::CheckFileContents(src, "renex_inv_payload"));
     EXPECT_TRUE(helpers::CheckFileNotFound(dst));
   }
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1709+) --
+// FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE (0x04) is accepted on same-dir
+// and cross-dir moves into an ordinary unpinned directory and preserves data
+// and FileIndex.
+TEST_F(RenameMoveTest, FileRenameInfoExSuppressPinStateAcceptedOnPlainDir) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+
+  const std::wstring dst_dir = TestPath(L"renex_pin_plain_dir");
+  const std::wstring src = TestPath(L"renex_pin_plain_src.dat");
+  const std::wstring same_dst = TestPath(L"renex_pin_plain_same.dat");
+  const std::wstring cross_dst = dst_dir + L"\\moved.dat";
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dst_dir.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "pin_plain_payload"));
+  auto orig_idx = core::QueryPathFileIndex(src);
+  ASSERT_WIN32_OK(orig_idx);
+
+  auto same_ren = OpenAndRenameEx(src, TestNtPath(L"renex_pin_plain_same.dat"),
+                                  nt::kFileRenameSuppressPinStateInheritance);
+  ASSERT_WIN32_OK(same_ren);
+  ASSERT_NT_STATUS(*same_ren.value, STATUS_SUCCESS);
+
+  auto cross_ren =
+      OpenAndRenameEx(same_dst, TestNtPath(L"renex_pin_plain_dir\\moved.dat"),
+                      nt::kFileRenameSuppressPinStateInheritance);
+  ASSERT_WIN32_OK(cross_ren);
+  ASSERT_NT_STATUS(*cross_ren.value, STATUS_SUCCESS);
+
+  EXPECT_TRUE(helpers::CheckFileNotFound(src));
+  EXPECT_TRUE(helpers::CheckFileNotFound(same_dst));
+  EXPECT_TRUE(helpers::CheckFileContents(cross_dst, "pin_plain_payload"));
+  auto final_idx = core::QueryPathFileIndex(cross_dst);
+  ASSERT_WIN32_OK(final_idx);
+  EXPECT_EQ(*final_idx.value, *orig_idx.value);
+  auto attrs = core::QueryWin32Attributes(cross_dst);
+  ASSERT_WIN32_OK(attrs);
+  EXPECT_EQ(*attrs.value & nt::kFileAttributePinned, 0UL);
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1709+) --
+// moving a file into a FILE_ATTRIBUTE_PINNED directory inherits
+// FILE_ATTRIBUTE_PINNED when Flags is 0, and suppresses inheritance when
+// FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE (0x04) is set.
+TEST_F(RenameMoveTest, FileRenameInfoExSuppressPinStateInheritance) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+
+  const std::wstring pinned_dir = TestPath(L"renex_pinned_dir");
+  const std::wstring src_inherit = TestPath(L"renex_pin_inherit_src.dat");
+  const std::wstring dst_inherit = pinned_dir + L"\\inherited.dat";
+  const std::wstring src_suppress = TestPath(L"renex_pin_suppress_src.dat");
+  const std::wstring dst_suppress = pinned_dir + L"\\suppressed.dat";
+
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(pinned_dir.c_str(), nullptr));
+  PathCleanupGuard dir_guard(pinned_dir, /*restore_dacl=*/false);
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(
+      pinned_dir.c_str(), FILE_ATTRIBUTE_DIRECTORY | nt::kFileAttributePinned));
+  auto dir_attrs = core::QueryWin32Attributes(pinned_dir);
+  ASSERT_WIN32_OK(dir_attrs);
+  ASSERT_NE(*dir_attrs.value & nt::kFileAttributePinned, 0UL);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(src_inherit, "inherit_payload"));
+  PathCleanupGuard inherit_guard(dst_inherit, /*restore_dacl=*/false);
+  auto inherit_ren = OpenAndRenameEx(
+      src_inherit, TestNtPath(L"renex_pinned_dir\\inherited.dat"), /*flags=*/0);
+  ASSERT_WIN32_OK(inherit_ren);
+  ASSERT_NT_STATUS(*inherit_ren.value, STATUS_SUCCESS);
+  auto inherit_attrs = core::QueryWin32Attributes(dst_inherit);
+  ASSERT_WIN32_OK(inherit_attrs);
+  EXPECT_NE(*inherit_attrs.value & nt::kFileAttributePinned, 0UL);
+  EXPECT_TRUE(helpers::CheckFileContents(dst_inherit, "inherit_payload"));
+
+  ASSERT_WIN32_OK(core::WriteFileContents(src_suppress, "suppress_payload"));
+  auto suppress_idx = core::QueryPathFileIndex(src_suppress);
+  ASSERT_WIN32_OK(suppress_idx);
+  PathCleanupGuard suppress_guard(dst_suppress, /*restore_dacl=*/false);
+  auto suppress_ren = OpenAndRenameEx(
+      src_suppress, TestNtPath(L"renex_pinned_dir\\suppressed.dat"),
+      nt::kFileRenameSuppressPinStateInheritance);
+  ASSERT_WIN32_OK(suppress_ren);
+  ASSERT_NT_STATUS(*suppress_ren.value, STATUS_SUCCESS);
+  auto suppress_attrs = core::QueryWin32Attributes(dst_suppress);
+  ASSERT_WIN32_OK(suppress_attrs);
+  EXPECT_EQ(*suppress_attrs.value & nt::kFileAttributePinned, 0UL);
+  EXPECT_TRUE(helpers::CheckFileNotFound(src_suppress));
+  EXPECT_TRUE(helpers::CheckFileContents(dst_suppress, "suppress_payload"));
+  auto final_idx = core::QueryPathFileIndex(dst_suppress);
+  ASSERT_WIN32_OK(final_idx);
+  EXPECT_EQ(*final_idx.value, *suppress_idx.value);
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1809+) --
+// RS5 storage-reserve rename flags (0x08..0x30) succeed on ordinary
+// non-storage-reserve directories even without SeManageVolumePrivilege.
+TEST_F(RenameMoveTest, FileRenameInfoExStorageReserveFlagsOutsideReserve) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+
+  const std::wstring src_dir = TestPath(L"renex_sr_rs5_src");
+  const std::wstring dst_dir = TestPath(L"renex_sr_rs5_dst");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(src_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dst_dir.c_str(), nullptr));
+
+  const std::vector<RenameExFlagCase> cases = {
+      {"suppress_sr_0x08", L"sr_08",
+       nt::kFileRenameSuppressStorageReserveInheritance},
+      {"no_increase_0x10", L"sr_10", nt::kFileRenameNoIncreaseAvailableSpace},
+      {"no_decrease_0x20", L"sr_20", nt::kFileRenameNoDecreaseAvailableSpace},
+      {"preserve_0x30", L"sr_30", nt::kFileRenamePreserveAvailableSpace},
+      {"suppress_and_no_increase_0x18", L"sr_18",
+       nt::kFileRenameSuppressStorageReserveInheritance |
+           nt::kFileRenameNoIncreaseAvailableSpace},
+  };
+  ExpectRenameExFlagsAcceptedWithoutManageVolume(
+      src_dir, TestNtPath(L"renex_sr_rs5_src"), dst_dir,
+      TestNtPath(L"renex_sr_rs5_dst"), cases);
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1903+) --
+// 19H1 storage-reserve force-resize flags (0x80..0x180) and the full non-POSIX
+// defined mask (0x1FD) succeed on ordinary non-storage-reserve directories
+// even without SeManageVolumePrivilege.
+TEST_F(RenameMoveTest, FileRenameInfoExForceResizeSrFlagsOutsideReserve) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1903);
+
+  const std::wstring src_dir = TestPath(L"renex_sr_19h1_src");
+  const std::wstring dst_dir = TestPath(L"renex_sr_19h1_dst");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(src_dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dst_dir.c_str(), nullptr));
+
+  constexpr ULONG kAllNonPosixFlags =
+      nt::kFileRenameReplaceIfExists |
+      nt::kFileRenameSuppressPinStateInheritance |
+      nt::kFileRenameSuppressStorageReserveInheritance |
+      nt::kFileRenamePreserveAvailableSpace |
+      nt::kFileRenameIgnoreReadonlyAttribute | nt::kFileRenameForceResizeSr;
+  static_assert(kAllNonPosixFlags == 0x000001FDUL);
+
+  const std::vector<RenameExFlagCase> cases = {
+      {"force_target_0x80", L"sr_80", nt::kFileRenameForceResizeTargetSr},
+      {"force_source_0x100", L"sr_100", nt::kFileRenameForceResizeSourceSr},
+      {"force_both_0x180", L"sr_180", nt::kFileRenameForceResizeSr},
+      {"all_non_posix_0x1fd", L"sr_1fd", kAllNonPosixFlags},
+  };
+  ExpectRenameExFlagsAcceptedWithoutManageVolume(
+      src_dir, TestNtPath(L"renex_sr_19h1_src"), dst_dir,
+      TestNtPath(L"renex_sr_19h1_dst"), cases);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 & WDK FILE_RENAME_INFORMATION -- a simple

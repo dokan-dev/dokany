@@ -216,9 +216,8 @@ class fs_filenodes {
                        stream_kind dst_kind, std::wstring_view dst_stream_name,
                        bool replace_if_existing, bool exact_case);
   NTSTATUS move_node(open_handle *handle, const parsed_path &dst_parsed,
-                     bool replace_if_existing, bool exact_case,
-                     HANDLE imp_token, bool bypass_traverse,
-                     bool restore_bypass);
+                     ULONG rename_flags, bool exact_case, HANDLE imp_token,
+                     bool bypass_traverse, bool restore_bypass);
 
   const bool mount_case_sensitive_;
   const bool last_access_updates_enabled_;

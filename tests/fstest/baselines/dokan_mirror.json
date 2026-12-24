@@ -614,20 +614,16 @@
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
           "gap": "GAP-14"
         },
-        "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "MirrorMoveFile (samples/dokan_mirror/mirror_operations.c) uses legacy FileRenameInformation (class 10) with FILE_RENAME_REPLACE_IF_EXISTS only and does not forward FILE_RENAME_IGNORE_READONLY_ATTRIBUTE via FileRenameInformationEx",
-          "gap": "GAP-21"
-        },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
           "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS replacing an open target",
           "gap": "GAP-21"
         },
         "RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending": {
-          "reason": "Dokan ignores FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx",
+          "reason": "dokan3.sys does not yet implement full POSIX rename semantics, and MirrorMoveFile rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED",
           "gap": "GAP-21"
         },
         "RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates": {
-          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open target (returns STATUS_ACCESS_DENIED)",
+          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open target (MirrorMoveFile returns STATUS_NOT_SUPPORTED)",
           "gap": "GAP-21"
         },
         "RenameMoveTest.PosixRenameReplacesDataMappedTarget": {

@@ -607,13 +607,13 @@
           "reason": "dokan3.sys/memfs allows opening a regular file path with a trailing backslash",
           "gap": "GAP-14"
         },
-        "RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget": {
-          "reason": "fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) honors only FILE_RENAME_REPLACE_IF_EXISTS and does not yet implement FILE_RENAME_IGNORE_READONLY_ATTRIBUTE",
-          "gap": "GAP-21"
-        },
         "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
           "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",
           "gap": "GAP-21"
+        },
+        "RenameMoveTest.FileRenameInfoExSuppressPinStateInheritance": {
+          "reason": "memfs (samples/dokan_memfs/filenode.h) omits FILE_ATTRIBUTE_PINNED from kAllowedFileAttributes/kAllowedDirAttributes and does not implement pin-state inheritance on rename; FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE (0x04) itself is accepted as a no-op",
+          "gap": "GAP-51"
         },
         "RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending": {
           "reason": "dokan3.sys (sys/fileinfo.c) lacks POSIX immediate-unlink/FCB-detach rename semantics, and fs_filenodes::move (samples/dokan_memfs/filenodes_move.cpp) rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED because FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised",

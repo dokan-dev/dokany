@@ -161,10 +161,15 @@ NTSTATUS check_move_source(const open_handle &handle) {
 }
 
 // Non-POSIX replacement rules for an existing target node: only a closed,
-// writable, non-delete-pending regular file whose DELETE access (or parent
-// FILE_DELETE_CHILD) is granted can be replaced.
+// non-delete-pending regular file whose DELETE access (or parent
+// FILE_DELETE_CHILD) is granted can be replaced. A read-only target also
+// requires FILE_RENAME_IGNORE_READONLY_ATTRIBUTE and FILE_WRITE_ATTRIBUTES on
+// the target per the WDK (or SeRestorePrivilege with backup intent, matching
+// check_dst_parent_move_access and NTFS).
 NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing,
-                            HANDLE imp_token, bool parent_allows_delete_child) {
+                            bool ignore_readonly, HANDLE imp_token,
+                            bool parent_allows_delete_child,
+                            bool restore_bypass) {
   if (!replace_if_existing) {
     return STATUS_OBJECT_NAME_COLLISION;
   }
@@ -172,12 +177,20 @@ NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing,
     return STATUS_ACCESS_DENIED;
   }
   std::shared_lock<std::shared_mutex> target_lock(target.node_mutex);
-  if (target.delete_pending || target.total_open_handles > 0 ||
-      (target.attributes & FILE_ATTRIBUTE_READONLY) != 0) {
+  if (target.delete_pending || target.total_open_handles > 0) {
+    return STATUS_ACCESS_DENIED;
+  }
+  const bool target_readonly =
+      (target.attributes & FILE_ATTRIBUTE_READONLY) != 0;
+  if (target_readonly && !ignore_readonly) {
     return STATUS_ACCESS_DENIED;
   }
   if (!parent_allows_delete_child &&
       !target.security.check_single_right(imp_token, DELETE)) {
+    return STATUS_ACCESS_DENIED;
+  }
+  if (target_readonly && !restore_bypass &&
+      !target.security.check_single_right(imp_token, FILE_WRITE_ATTRIBUTES)) {
     return STATUS_ACCESS_DENIED;
   }
   return STATUS_SUCCESS;
@@ -345,7 +358,7 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
 // rename rules of [MS-FSA] 2.1.5.15.12.
 NTSTATUS fs_filenodes::move_node(open_handle *handle,
                                  const parsed_path &dst_parsed,
-                                 bool replace_if_existing, bool exact_case,
+                                 ULONG rename_flags, bool exact_case,
                                  HANDLE imp_token, bool bypass_traverse,
                                  bool restore_bypass) {
   // Declared before tree_lock so a replaced node is destroyed after unlock.
@@ -404,9 +417,13 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
     return STATUS_ACCESS_DENIED;
   }
   if (dst_node != nullptr) {
-    const NTSTATUS replace_status =
-        check_node_replace(*dst_node, replace_if_existing, imp_token,
-                           dst_parent_allows_delete_child);
+    const bool replace_if_existing =
+        (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
+    const bool ignore_readonly =
+        (rename_flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
+    const NTSTATUS replace_status = check_node_replace(
+        *dst_node, replace_if_existing, ignore_readonly, imp_token,
+        dst_parent_allows_delete_child, restore_bypass);
     if (replace_status != STATUS_SUCCESS) {
       return replace_status;
     }
@@ -449,8 +466,10 @@ NTSTATUS fs_filenodes::move(open_handle *handle, std::wstring_view new_filename,
     return STATUS_ACCESS_DENIED;
   }
 
-  // Only FILE_RENAME_REPLACE_IF_EXISTS is honored; read-only targets are
-  // always rejected.
+  // FILE_RENAME_REPLACE_IF_EXISTS and FILE_RENAME_IGNORE_READONLY_ATTRIBUTE are
+  // honored below. Pin-state (0x04) and storage-reserve (0x08, 0x1B0) flags are
+  // no-ops because memfs has neither pin-state inheritance nor storage
+  // reserves; bits outside 0x1FF are rejected by dokan3.sys and dokan3.dll.
   const bool replace_if_existing =
       (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
   // DokanFileInfo->CaseSensitive is only populated during ZwCreateFile, so use
@@ -494,7 +513,7 @@ NTSTATUS fs_filenodes::move(open_handle *handle, std::wstring_view new_filename,
       has_enabled_privilege(imp_token.get(), privilege_kind::kRestore);
   const bool bypass_traverse =
       can_bypass_traverse(imp_token.get(), handle->opened_for_backup_intent);
-  return move_node(handle, dst_parsed, replace_if_existing, exact_case,
+  return move_node(handle, dst_parsed, rename_flags, exact_case,
                    imp_token.get(), bypass_traverse, restore_bypass);
 }
 

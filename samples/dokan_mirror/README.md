@@ -114,7 +114,20 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   returns `STATUS_SUCCESS` with zero entries for directories without named
   streams (and `STATUS_BUFFER_OVERFLOW` if `FillFindStreamData` returns
   `FALSE`). `MoveFile` detects same-base-file stream renames and passes only
-  the `:stream` suffix to NTFS `FileRenameInformation`.
+  the `:stream` suffix to NTFS `FileRenameInformationEx` (or legacy
+  `FileRenameInformation` fallback).
+- **Extended Rename Flags (`FileRenameInformationEx`):**
+  `MirrorMoveFile` issues `FileRenameInformationEx` (class 65) with an explicit
+  forwarded mask (`FILE_RENAME_REPLACE_IF_EXISTS`,
+  `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`,
+  `FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE`, and
+  `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`). It falls back to legacy
+  `FileRenameInformation` (class 10) only when no extended flags are set, and
+  rejects `FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED`. Because
+  `mirror.c` enables `SE_MANAGE_VOLUME_NAME` on the process token for
+  `FileValidDataLengthInformation`, storage-reserve resize flags (`0x1B0`) are
+  forwarded only under `/p` (where both `ctx->Handle` and the rename call run
+  under `ctx->OpenerToken`) and rejected with `STATUS_NOT_SUPPORTED` otherwise.
 - **Security Descriptor Sizing (`GetFileSecurity`):**
   `NtQuerySecurityObject`'s `STATUS_BUFFER_TOO_SMALL` is mapped to
   `STATUS_BUFFER_OVERFLOW` with `*LengthNeeded` populated so Dokan forwards the

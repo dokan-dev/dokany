@@ -146,9 +146,11 @@ inline constexpr ULONG kFileRenameSuppressStorageReserveInheritance =
     0x00000008UL;
 inline constexpr ULONG kFileRenameNoIncreaseAvailableSpace = 0x00000010UL;
 inline constexpr ULONG kFileRenameNoDecreaseAvailableSpace = 0x00000020UL;
+inline constexpr ULONG kFileRenamePreserveAvailableSpace = 0x00000030UL;
 inline constexpr ULONG kFileRenameIgnoreReadonlyAttribute = 0x00000040UL;
 inline constexpr ULONG kFileRenameForceResizeTargetSr = 0x00000080UL;
 inline constexpr ULONG kFileRenameForceResizeSourceSr = 0x00000100UL;
+inline constexpr ULONG kFileRenameForceResizeSr = 0x00000180UL;
 
 // FileLinkInformationEx flags (Windows 10 RS5+)
 inline constexpr ULONG kFileLinkReplaceIfExists = 0x00000001UL;
@@ -194,6 +196,7 @@ inline constexpr UCHAR kFileNeedEa = 0x80;
 // Volume indexing/scrubbing policy attributes
 inline constexpr DWORD kFileAttributeNotContentIndexed = 0x00002000UL;
 inline constexpr DWORD kFileAttributeNoScrubData = 0x00020000UL;
+inline constexpr DWORD kFileAttributePinned = 0x00080000UL;
 
 // FileSystemAttributes flags (safe under _WIN32_WINNT=0x0602)
 inline constexpr ULONG kFileCaseSensitiveSearch = 0x00000001UL;

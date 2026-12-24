@@ -5,7 +5,7 @@
 This catalog documents every tracked NTFS conformance failure recorded in
 [`baselines/dokan_memfs.json`](baselines/dokan_memfs.json) and
 [`baselines/dokan_mirror.json`](baselines/dokan_mirror.json), grouped below into
-root-cause clusters (`GAP-04`-`GAP-50`). The baseline JSON manifests are the
+root-cause clusters (`GAP-04`-`GAP-51`). The baseline JSON manifests are the
 single source of truth via each entry's `"gap"` field; every cluster's
 **Covered Tests** list below is generated from the manifests via
 `python tests/fstest/scripts/check_conformance_docs.py --sync` and verified
@@ -85,6 +85,7 @@ manifests under `baselines/`.
 | [GAP-48](#gap-48-creator-security-descriptor-assignment-errors-silently-dropped) | Creator Security Descriptor Assignment Errors Silently Dropped | `memfs`, `mirror` | Semantic Bug |
 | [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
 | [GAP-50](#gap-50-memfs-non-i30-index_allocation-status) | `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status | `memfs` | Semantic Bug |
+| [GAP-51](#gap-51-memfs-does-not-persist-or-inherit-file_attribute_pinned) | `memfs` Does Not Persist or Inherit `FILE_ATTRIBUTE_PINNED` | `memfs` | Unimplemented NTFS Feature |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -764,21 +765,28 @@ kernel and DLL still ignore `FILE_DISPOSITION_POSIX_SEMANTICS`. Both
 `DispositionInfoExIgnoreReadOnly` on both `memfs` and `mirror`), but on Windows
 11 24H2+ (build `>= 26100`), `DeleteFileW` uses POSIX unlink on data-mapped
 files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
-Likewise, although `DokanValidateRenameInput` (`sys/fileinfo.c`) rejects
-undefined `FileRenameInformationEx` flag bits outside
-`DOKAN_CORE_VALID_FILE_RENAME_EX_FLAGS` (`0x000001FF`, via
-`DokanCoreValidateRenameExFlags`) with `STATUS_NOT_SUPPORTED`,
-`PopulateRenameEventInformations` copies the validated 32-bit `Flags`, and
-`DokanSetRenameInformation` (`dokan/setfile.c`) forwards `RenameFlags` to
-`DOKAN_OPERATIONS::MoveFile`, `dokan3.sys` still lacks POSIX/extended kernel
-rename handling, and `MirrorMoveFile`
-(`samples/dokan_mirror/mirror_operations.c`) uses legacy `FileRenameInformation`
-(class 10) with `FILE_RENAME_REPLACE_IF_EXISTS` only without forwarding
-`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` via `FileRenameInformationEx`. On
-`memfs`, `fs_filenodes::move` (`samples/dokan_memfs/filenodes_move.cpp`) rejects
-`FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED` (since
-`FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not advertised) and does not yet
-implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
+Likewise, `DokanValidateRenameInput` (`sys/fileinfo.c`, via
+`DokanCoreValidateRenameExFlags`) and `DokanSetRenameInformation`
+(`dokan/setfile.c`, via `DOKAN_VALID_FILE_RENAME_EX_FLAGS`) reject undefined
+`FileRenameInformationEx` flag bits outside `0x000001FF` with
+`STATUS_NOT_SUPPORTED`, and `PopulateRenameEventInformations` copies the
+validated 32-bit `Flags` to `DOKAN_OPERATIONS::MoveFile`. `MirrorMoveFile`
+(`samples/dokan_mirror/mirror_operations.c`) forwards
+`FileRenameInformationEx` (class 65) for `FILE_RENAME_REPLACE_IF_EXISTS`,
+`FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`,
+`FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE`, and
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` (plus storage-reserve resize flags
+`0x1B0` under `/p`), and `fs_filenodes::move`
+(`samples/dokan_memfs/filenodes_move.cpp`) honors
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` (requiring `FILE_WRITE_ATTRIBUTES` on
+a replaced read-only target, or `SeRestorePrivilege` with backup intent) while
+treating `0x04`, `0x08`, and `0x1B0` as no-ops, resolving
+`FileRenameInfoExIgnoreReadOnlyTarget` on both `memfs` and
+`mirror`. However, `dokan3.sys` does not yet implement full POSIX
+unlink-on-replace rename semantics, and both `MirrorMoveFile` and
+`fs_filenodes::move` reject `FILE_RENAME_POSIX_SEMANTICS` with
+`STATUS_NOT_SUPPORTED` (since `FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not
+advertised; tracked in [#1579](https://github.com/dokan-dev/dokany/issues/1579)).
 
 **Covered Tests:**
 
@@ -787,7 +795,6 @@ implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
-- `RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget` (`memfs`, `mirror`)
 - `RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget` (`memfs`, `mirror`)
 - `RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending`
   (`memfs`, `mirror`)
@@ -1375,7 +1382,7 @@ pointer-relative writes append at the new EOF.
 `DokanDispatchWrite` (`sys/write.c:91-95, 168-174`) copies the raw sentinel
 `ByteOffset = -1` into `eventContext->Operation.Write.ByteOffset` alongside
 `DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile`
-(`dokan/dokan.h:852-858`) passes `Offset` by value with no out-parameter for
+(`dokan/dokan.h`) passes `Offset` by value with no out-parameter for
 the resolved end offset, so `dokan/write.c:131-133` sets
 `Operation.Write.CurrentByteOffset` to `ByteOffset + writtenLength`
 (`-1 + writtenLength`), and `DokanCompleteWrite` (`sys/write.c:360-367`) stores
@@ -1485,10 +1492,12 @@ switching to a token with `SeRestorePrivilege` enabled must succeed.
 `DokanGetAccessToken` (`sys/access.c:75-79, 90-99`) only resolves pending
 `IRP_MJ_CREATE` IRPs, and `DokanDispatchSetSecurity` (`sys/security.c:156-235`)
 transmits no per-call caller token. Both `memfs`
-(`samples/dokan_memfs/memfs_operations.cpp:105, 576-578`,
+(`memfs_createfile` / `memfs_setfilesecurity` in
+`samples/dokan_memfs/memfs_operations.cpp`,
 `samples/dokan_memfs/filenode.cpp:660-672`,
 `samples/dokan_memfs/memfs_security.cpp:503-543`) and `mirror` under `/p`
-(`samples/dokan_mirror/mirror_operations.c:246-247, 1521-1536`) reuse the
+(`MirrorCreateFile` / `MirrorSetFileSecurity` in
+`samples/dokan_mirror/mirror_operations.c`) reuse the
 opener token captured during `IRP_MJ_CREATE`. Opening with `SeRestorePrivilege`
 enabled and calling `NtSetSecurityObject` under a stripped token succeeds on
 Dokan, while the reverse fails with `STATUS_INVALID_OWNER`.
@@ -1523,6 +1532,31 @@ whereas `mirror` forwards the open to backing NTFS and returns
 **Covered Tests:**
 
 - `StreamsTest.DirectoryNamedIndexAllocationFailsInvalidParameter` (`memfs`)
+
+### GAP-51: `memfs` Does Not Persist or Inherit `FILE_ATTRIBUTE_PINNED`
+
+- **Severity:** Unimplemented NTFS Feature
+- **Affected Targets:** `memfs`
+
+**NTFS Specification (Microsoft proof):**
+Per [`FILE_RENAME_INFORMATION`][wdk-rename-info] and `[MS-FSCC]` 2.4.43
+(Windows 10 1709+), NTFS stores `FILE_ATTRIBUTE_PINNED` (`0x00080000`) on
+directories, propagates it to files moved into a pinned directory under
+`FileRenameInformationEx` with `Flags == 0`, and suppresses that inheritance
+when `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE` (`0x00000004`) is set.
+
+**Observed Dokan Behavior:**
+`kAllowedFileAttributes` and `kAllowedDirAttributes` in
+`samples/dokan_memfs/filenode.h` omit `FILE_ATTRIBUTE_PINNED`, so `memfs`
+masks off the bit on `SetFileBasicInformation` and does not propagate pin state
+on rename. `fs_filenodes::move` accepts
+`FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE` as a no-op (verified by
+`RenameMoveTest.FileRenameInfoExSuppressPinStateAcceptedOnPlainDir`), and
+`mirror` forwards both `FILE_ATTRIBUTE_PINNED` and `0x04` to backing NTFS.
+
+**Covered Tests:**
+
+- `RenameMoveTest.FileRenameInfoExSuppressPinStateInheritance` (`memfs`)
 
 <!-- markdownlint-disable MD013 -->
 
