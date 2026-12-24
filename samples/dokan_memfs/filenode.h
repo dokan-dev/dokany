@@ -274,7 +274,9 @@ struct open_handle {
   const scoped_handle opener_token;
   const ACCESS_MASK granted_access;
   const uint8_t share_reservation_mask;
-  const bool opened_delete_on_close;
+  // Initialized from FILE_DELETE_ON_CLOSE at open time; transitions only from
+  // true to false when cleared via FILE_DISPOSITION_ON_CLOSE under node_mutex.
+  std::atomic<bool> opened_delete_on_close;
   const bool opened_for_backup_intent;
   const bool request_case_sensitive;
   const bool opened_plain_base_file;

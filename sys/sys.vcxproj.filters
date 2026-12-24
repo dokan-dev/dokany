@@ -103,6 +103,9 @@
     <ClCompile Include="core\create_rules.c">
       <Filter>Source Files\core</Filter>
     </ClCompile>
+    <ClCompile Include="core\fileinfo_rules.c">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
     <ClCompile Include="core\irp_math.c">
       <Filter>Source Files\core</Filter>
     </ClCompile>
@@ -145,6 +148,9 @@
       <Filter>Header Files\core</Filter>
     </ClInclude>
     <ClInclude Include="core\create_rules.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\fileinfo_rules.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
     <ClInclude Include="core\irp_math.h">

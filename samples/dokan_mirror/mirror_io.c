@@ -195,7 +195,12 @@ NTSTATUS MirrorSetDispositionOnHandle(_In_ HANDLE Handle,
   NTSTATUS status =
       MirrorNtSetInformationFile(Handle, &iosb, &exInfo, sizeof(exInfo),
                                  MIRROR_FILE_DISPOSITION_INFORMATION_EX);
-  if (MirrorIsUnsupportedInfoClassStatus(status)) {
+  // Legacy FileDispositionInformation cannot change per-handle
+  // FILE_DELETE_ON_CLOSE state, so do not fall back when
+  // FILE_DISPOSITION_ON_CLOSE is requested (for example on Windows Server 2016
+  // backing NTFS, where FILE_DISPOSITION_ON_CLOSE is unsupported).
+  if (MirrorIsUnsupportedInfoClassStatus(status) &&
+      (DispositionFlags & FILE_DISPOSITION_ON_CLOSE) == 0) {
     MIRROR_NT_FILE_DISPOSITION_INFORMATION legacyInfo;
     legacyInfo.DeleteFile =
         (BOOLEAN)((DispositionFlags & FILE_DISPOSITION_DELETE) != 0);

@@ -207,6 +207,7 @@
     <ClCompile Include="cleanup.c" />
     <ClCompile Include="close.c" />
     <ClCompile Include="core\create_rules.c" />
+    <ClCompile Include="core\fileinfo_rules.c" />
     <ClCompile Include="core\irp_math.c" />
     <ClCompile Include="core\path_rules.c" />
     <ClCompile Include="core\volume_label.c" />
@@ -239,6 +240,7 @@
   <ItemGroup>
     <ClInclude Include="core\core_types.h" />
     <ClInclude Include="core\create_rules.h" />
+    <ClInclude Include="core\fileinfo_rules.h" />
     <ClInclude Include="core\irp_math.h" />
     <ClInclude Include="core\path_rules.h" />
     <ClInclude Include="core\volume_label.h" />

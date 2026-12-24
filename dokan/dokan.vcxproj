@@ -291,6 +291,7 @@
   <ItemGroup>
     <ClInclude Include="..\sys\core\core_types.h" />
     <ClInclude Include="..\sys\core\create_rules.h" />
+    <ClInclude Include="..\sys\core\fileinfo_rules.h" />
     <ClInclude Include="..\sys\core\wire_validate.h" />
     <ClInclude Include="dokan.h" />
     <ClInclude Include="dokanc.h" />
