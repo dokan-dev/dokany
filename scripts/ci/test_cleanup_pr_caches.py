@@ -103,6 +103,7 @@ def main() -> int:
     prune_jq_filter = textwrap.dedent(m_prune.group(1))
 
     h1, h2, h3 = '1' * 64, '2' * 64, '3' * 64
+    s1, s2, s3, s4 = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
     cache_pages = json.dumps({
         'actions_caches': [
             # server2022: newest (10) kept; older & stale (11) pruned; older & recently accessed (12) kept
@@ -158,6 +159,37 @@ def main() -> int:
              'created_at': '2026-11-29T16:00:00Z', 'last_accessed_at': '2026-11-29T16:00:00Z', 'size_in_bytes': 20},
             {'id': 464, 'ref': 'refs/heads/master', 'key': 'dokan2-installer-2.3.0.1000-old',
              'created_at': '2026-11-27T16:00:00Z', 'last_accessed_at': '2026-11-27T16:00:00Z', 'size_in_bytes': 20},
+            # codeql-trap-cpp groups across schema and CLI versions with keep_count=1:
+            # newest (471) kept despite being older than cutoff; stale older versions
+            # (472, 475 prerelease+unknown, 476 sha256+null last_accessed_at) pruned;
+            # entries at (473) or after (474) the 2-hour cutoff kept.
+            {'id': 471, 'ref': 'refs/heads/master', 'key': f'codeql-trap-2-2.28.0-cpp-{s4}',
+             'created_at': '2026-11-29T15:00:00.077076Z', 'last_accessed_at': '2026-11-29T15:00:00.077076Z', 'size_in_bytes': 370},
+            {'id': 472, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.27.7-cpp-{s3}',
+             'created_at': '2026-11-29T14:00:00.123456Z', 'last_accessed_at': '2026-11-29T17:59:59.999999Z', 'size_in_bytes': 350},
+            {'id': 473, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.27.7-cpp-{s2}',
+             'created_at': '2026-11-29T13:00:00Z', 'last_accessed_at': '2026-11-29T18:00:00.000000Z', 'size_in_bytes': 350},
+            {'id': 474, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.27.6-cpp-{s1}',
+             'created_at': '2026-11-28T13:00:00Z', 'last_accessed_at': '2026-11-29T19:00:00.464Z', 'size_in_bytes': 340},
+            {'id': 475, 'ref': 'refs/heads/master', 'key': 'codeql-trap-1-2.27.0-rc.1-cpp-unknown',
+             'created_at': '2026-11-27T13:00:00Z', 'last_accessed_at': '2026-11-27T13:00:00Z', 'size_in_bytes': 330},
+            {'id': 476, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.26.0-cpp-{h1}',
+             'created_at': '2026-11-26T13:00:00Z', 'last_accessed_at': None, 'size_in_bytes': 320},
+            # codeql-trap-actions is isolated from cpp: newest (481) kept even though
+            # older than 471, stale older CLI entry (482) pruned.
+            {'id': 481, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.27.7-actions-{s2}',
+             'created_at': '2026-11-28T10:00:00Z', 'last_accessed_at': '2026-11-28T10:00:00Z', 'size_in_bytes': 12},
+            {'id': 482, 'ref': 'refs/heads/master', 'key': f'codeql-trap-1-2.27.6-actions-{s1}',
+             'created_at': '2026-11-27T10:00:00Z', 'last_accessed_at': '2026-11-27T10:00:00Z', 'size_in_bytes': 11},
+            # Malformed codeql-trap keys and PR-scoped TRAP caches must never be pruned here.
+            {'id': 483, 'ref': 'refs/heads/master', 'key': 'codeql-trap-1-2.27.7-cpp-deadbeef',
+             'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 10},
+            {'id': 484, 'ref': 'refs/heads/master', 'key': 'codeql-trap-custom-1',
+             'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 10},
+            {'id': 485, 'ref': 'refs/heads/master', 'key': 'codeql-trap-custom-2',
+             'created_at': '2026-11-21T00:00:00Z', 'last_accessed_at': '2026-11-21T00:00:00Z', 'size_in_bytes': 10},
+            {'id': 486, 'ref': 'refs/pull/42/merge', 'key': f'codeql-trap-1-2.27.7-cpp-{s1}',
+             'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 300},
             # Non-master ref and unrecognized key must NEVER be pruned
             {'id': 50, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-server2022-{h1}',
              'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 3000},
@@ -179,7 +211,10 @@ def main() -> int:
         input=cache_pages.encode('utf-8'),
     ).decode('utf-8').splitlines()
     pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
-    assert pruned_ids == ['11', '31', '42', '46', '462', '464', '47', '490'], f'Unexpected pruned cache IDs: {pruned_ids}'
+    expected_pruned = [
+        '11', '31', '42', '46', '462', '464', '47', '472', '475', '476', '482', '490',
+    ]
+    assert pruned_ids == expected_pruned, f'Unexpected pruned cache IDs: {pruned_ids}'
 
     m_pr_refs = re.search(
         r"read -r -d '' pr_cache_refs_jq_filter <<'PR_CACHE_JQ' \|\| true\n(.*?)\n[ \t]*PR_CACHE_JQ(?:\r?\n|\Z)",

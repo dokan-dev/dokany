@@ -12,11 +12,12 @@ name: Cleanup PR Caches
 #    pull_request token is read-only.
 # 2. On master Build and Test completion / daily schedule / manual dispatch:
 #    prunes superseded Actions caches on refs/heads/master (keeping the newest
-#    entry per logical cache family, or 2 for fstest-tools-bin and msys2, and
-#    never deleting caches accessed in the last 2 hours) and sweeps any
-#    remaining refs/pull/<N>/merge caches belonging to closed/merged PRs
-#    (including fork PRs) so obsolete ~3-4 GB VM images and old weekly
-#    toolchains do not accumulate against the repository cache budget.
+#    entry per logical cache family, or 2 for fstest-tools-bin,
+#    driver-test-bin, and msys2, and never deleting caches accessed in the
+#    last 2 hours) and sweeps any remaining refs/pull/<N>/merge caches
+#    belonging to closed/merged PRs (including fork PRs) so obsolete ~3-4 GB
+#    VM images, CodeQL TRAP caches, and old weekly toolchains do not
+#    accumulate against the repository cache budget.
 
 on:
   pull_request:
@@ -234,6 +235,9 @@ jobs:
           cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
 
           read -r -d '' prune_jq_filter <<'PRUNE_JQ' || true
+          def codeql_trap_re:
+            "^codeql-trap-[0-9]+-[0-9][0-9A-Za-z._+-]*-(?<lang>[a-z][a-z0-9_]*)-([0-9a-f]{40}|[0-9a-f]{64}|unknown)$";
+
           def family:
             if test("^vm-image-[a-z0-9_-]+-[0-9a-f]{64}$") then
               capture("^(?<f>vm-image-[a-z0-9_-]+)-[0-9a-f]{64}$").f
@@ -247,6 +251,12 @@ jobs:
             elif startswith("driver-test-bin-") then "driver-test-bin"
             elif startswith("fstest-deps-") then "fstest-deps"
             elif startswith("codeql-whcp-") then "codeql-whcp"
+            # Group codeql-action TRAP caches by language across schema and CLI
+            # versions so upgrades do not strand older entries. PRs fall back
+            # by prefix to the newest entry matching their schema, CLI version,
+            # and language, so keep_count stays 1.
+            elif test(codeql_trap_re) then
+              "codeql-trap-" + capture(codeql_trap_re).lang
             elif startswith("sonar-scanner-") then "sonar-scanner"
             elif startswith("sonar-cache-") then "sonar-cache"
             elif test("^doxygen-(linux|windows)-") then "doxygen"
