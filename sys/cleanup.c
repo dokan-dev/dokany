@@ -50,7 +50,6 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
   DokanFCBLockRW(fcb);
 
   LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
-  DokanUpdateFcbOpenOrPendingCreateLocked(fcb);
   ASSERT(fcb->PendingCleanupCount > 0);
   --fcb->PendingCleanupCount;
 
@@ -63,24 +62,52 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
   (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
                             IoGetRequestorProcess(RequestContext->Irp), NULL);
 
-  // Publish Unlinked before DokanCheckOplock wakes any parked creates so
-  // retried and subsequent opens detach this FCB instead of reusing stale
+  // Emit FILE_ACTION_REMOVED and publish Unlinked before clearing
+  // HasOpenOrPendingCreate and before DokanCheckOplock wakes any parked creates
+  // so retried and subsequent opens detach this FCB instead of reusing stale
   // DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_FILE_DIRECTORY flags. Only latch
   // FinalDeleteCompleted when user mode actually completed the final delete
-  // cleanup (UserModeCompleted == TRUE); local OOM/canceled/unmount teardowns
-  // must preserve section identity while keeping DELETE_PENDING active until
-  // OpenCount reaches 0. Latching FinalDeleteCompleted on the FCB ensures
-  // out-of-order concurrent cleanup completions still publish Unlinked when
+  // cleanup (UserModeCompleted == TRUE); local OOM, canceled, unmount, and
+  // failed-reply teardowns must neither emit a false removal notification nor
+  // drop section identity while keeping DELETE_PENDING active until OpenCount
+  // reaches 0. Latching FinalDeleteCompleted on the FCB ensures out-of-order
+  // concurrent cleanup completions still notify and publish Unlinked once
   // UncleanCount reaches 0.
+  //
+  // Report removal before publishing Unlinked (and only while Unlinked is still
+  // FALSE) so a concurrent recreate of the same path waits on Fcb->MainResource
+  // instead of emitting FILE_ACTION_ADDED ahead of FILE_ACTION_REMOVED, and so
+  // removal fires at most once per FCB. Skip only the notification (still
+  // publishing Unlinked) when ReplacedByRename is TRUE: the FCB is already
+  // detached from Vcb->FcbTable (displaced by a rename onto the same path,
+  // serialized under Fcb->MainResource by
+  // DokanDetachConflictingRenameTargetLocked; evicted as a stale descendant or
+  // ADS; replaced after RenameOutcomeUnknown; or detached on AVL-insert OOM),
+  // so it no longer owns or fences Fcb->FileName and notifying could report a
+  // live replacement as removed.
   if (ccb->FinalDeleteCleanup) {
     ccb->FinalDeleteCleanup = FALSE;
     if (UserModeCompleted) {
       fcb->FinalDeleteCompleted = TRUE;
     }
   }
-  if (remainingUnclean == 0 && fcb->FinalDeleteCompleted) {
+  if (remainingUnclean == 0 && fcb->FinalDeleteCompleted &&
+      ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) == FALSE) {
+    if (ReadAcquire8((CHAR const volatile *)&fcb->ReplacedByRename) == FALSE) {
+      ULONG notifyFilter = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)
+                               ? FILE_NOTIFY_CHANGE_DIR_NAME
+                               : FILE_NOTIFY_CHANGE_FILE_NAME;
+      DokanNotifyReportChange(RequestContext, fcb, notifyFilter,
+                              FILE_ACTION_REMOVED);
+    }
     WriteRelease8((CHAR volatile *)&fcb->Unlinked, (CHAR)TRUE);
   }
+
+  // Publish HasOpenOrPendingCreate only after reporting FILE_ACTION_REMOVED and
+  // publishing Unlinked so a concurrent ancestor directory rename calling
+  // DokanHasOpenDescendantFcb (which reads HasOpenOrPendingCreate without
+  // acquiring Fcb->MainResource) cannot overtake the child's removal report.
+  DokanUpdateFcbOpenOrPendingCreateLocked(fcb);
 
   // From Fastfat: Cleanup operations can always cleanup immediately therefore
   // we execute it sync.
@@ -217,11 +244,10 @@ Return Value:
   BOOLEAN deletePending = isLastHandle && DokanFCBIsPendingDeletion(fcb);
   BOOLEAN isDirectory = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY);
   if (deletePending) {
+    // Defer FILE_ACTION_REMOVED to DokanExecuteCleanup so watchers only observe
+    // removal after user mode confirms the final delete cleanup and
+    // UncleanCount reaches 0.
     ccb->FinalDeleteCleanup = TRUE;
-    DokanNotifyReportChange(RequestContext, fcb,
-                            isDirectory ? FILE_NOTIFY_CHANGE_DIR_NAME
-                                        : FILE_NOTIFY_CHANGE_FILE_NAME,
-                            FILE_ACTION_REMOVED);
   }
   if (isDirectory) {
     FsRtlNotifyCleanup(RequestContext->Vcb->NotifySync,

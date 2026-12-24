@@ -59,7 +59,7 @@ removed.
 | [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
-| [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races-and-premature-file_action_removed) | Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
+| [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races) | Cleanup Dispatch-vs-Completion Races | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
 | [GAP-38](#gap-38-concurrent-create-seteof-and-file-mapping-hang) | Concurrent Create, SetEOF, and File Mapping Hang | [#759](https://github.com/dokan-dev/dokany/issues/759) | High |
 | [GAP-39](#gap-39-unwaited-network-unmount-broadcast-races-process-exit) | Unwaited Network Unmount Broadcast Races Process Exit | [#1326](https://github.com/dokan-dev/dokany/issues/1326) | Medium |
 | [GAP-40](#gap-40-sec_image-section-creation-deadlocks-with-contended-create-completions) | SEC_IMAGE Section Creation Deadlocks With Contended Create Completions | [#1119](https://github.com/dokan-dev/dokany/issues/1119) | High |
@@ -470,11 +470,15 @@ recovers after the volume unmounts.
 
 ---
 
-### GAP-37: Cleanup Dispatch-vs-Completion Races and Premature FILE_ACTION_REMOVED
+### GAP-37: Cleanup Dispatch-vs-Completion Races
 
 **Tracking Issue:** [#1451](https://github.com/dokan-dev/dokany/issues/1451)
 
-Three related `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here:
+Two remaining `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here
+(the third `#1451` item, premature `FILE_ACTION_REMOVED` emission in
+`DokanDispatchCleanup`, was resolved by deferring notification to
+`DokanExecuteCleanup` once `FinalDeleteCompleted` is latched and `UncleanCount`
+reaches `0`):
 
 - `sys/create.c` (`DokanCheckShareAccess`) checks `DokanFCBIsPendingDeletion` at
   dispatch time, while `fcb->UncleanCount` is only incremented in `sys/create.c`
@@ -489,10 +493,6 @@ Three related `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here:
   overlapped handle while `FileDispositionInformation` (`DeleteFile=TRUE`) is
   parked in user mode lets `sys/cleanup.c` (`DokanDispatchCleanup`) observe
   `deletePending == FALSE` and leave the file present.
-- `sys/cleanup.c` (`DokanDispatchCleanup`) invokes `DokanNotifyReportChange`
-  with `FILE_ACTION_REMOVED` before dispatching `Cleanup(DeletePending=TRUE)` to
-  user mode and waiting for it to return, so a directory watcher observes
-  removal while the user-mode `Cleanup` callback is still in flight.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -500,7 +500,6 @@ Three related `IRP_MJ_CLEANUP` dispatch-vs-completion races are tracked here:
 
 - `IssueTrackingSuite.CloseWhileOverlappedSetDispositionPendingStillDeletes` (`dokan_driver`) (`allow_xpass`)
 - `IssueTrackingSuite.DeleteOnCloseCleanupDoesNotDeleteUnderInFlightCreate` (`dokan_driver`) (`allow_xpass`)
-- `IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 
