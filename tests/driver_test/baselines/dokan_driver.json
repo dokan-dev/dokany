@@ -38,6 +38,18 @@
           "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after timeout without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",
           "gap": "GAP-06"
         },
+        "FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation": {
+          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated FILE_FLAG_OVERLAPPED NtSetInformationFile(FileEndOfFileInformation) blocks past the 10 s loop deadline until the 45 s CallbackGate safety timeout releases SetEndOfFile (STATUS_ACCESS_DENIED, observed) or the equal 45 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 19045, 20348, and 26300.",
+          "gap": "GAP-02",
+          "os_min_build": 26100,
+          "os_max_build": 26100
+        },
+        "FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation": {
+          "reason": "Build 26100 (Windows Server 2025): CancelSynchronousIo on a gated FILE_FLAG_OVERLAPPED NtSetInformationFile(FileEndOfFileInformation) blocks past the 10 s loop deadline until the 45 s CallbackGate safety timeout releases both parked SetEndOfFile gates (STATUS_ACCESS_DENIED, observed; sibling completion also unblocks the waiting section creation) or the equal 45 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 19045, 20348, and 26300.",
+          "gap": "GAP-02",
+          "os_min_build": 26100,
+          "os_max_build": 26100
+        },
         "IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize": {
           "reason": "IOCTL_DISK_GET_LENGTH_INFO returns hardcoded 500 MiB instead of DOKAN_DEFAULT_DISK_SIZE (1 GiB).",
           "gap": "GAP-26"

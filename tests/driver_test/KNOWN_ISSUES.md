@@ -139,11 +139,29 @@ deadline until the 60 s `CallbackGate` safety timeout releases `MoveFile`
 remains strict on builds `14393`, `17763`, `20348`, and `26300` (where it
 passes under Driver Verifier).
 
+`FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation` and
+`FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation`
+exhibit the same build-`26100` (`26100.1742`) cancellation stall on gated
+`NtSetInformationFile(FileEndOfFileInformation)` calls issued on a
+`FILE_FLAG_OVERLAPPED` handle and parked inside `SetEndOfFile`: `CancelIoEx` /
+`CancelSynchronousIo` (or `CancelSynchronousIo` alone in the selective test)
+blocks past the 10 s loop deadline until the 45 s `CallbackGate` safety timeout
+releases `SetEndOfFile` (`STATUS_ACCESS_DENIED`, observed; in the selective
+test the sibling gate also times out and unblocks the waiting section creation)
+or the equal 45 s IRP timeout expires (`STATUS_INSUFFICIENT_RESOURCES`),
+instead of completing with `STATUS_CANCELLED` (see also `GAP-03` / `#1498`).
+Both tests stop after the first failing subcase, continue to execute live on
+build `26100`, and remain strict on builds `14393`, `17763`, `20348`, and
+`26300` (where they pass under Driver Verifier, as well as `19045` without
+Driver Verifier).
+
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `CancelSuite.CancelSynchronousCreateAtGate` (`dokan_driver`) (build `== 26100`)
+- `FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation` (`dokan_driver`) (build `== 26100`)
+- `FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation` (`dokan_driver`) (build `== 26100`)
 - `RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit` (`dokan_driver`) (build `== 26100`)
 
 <!-- markdownlint-enable MD013 -->
