@@ -1231,21 +1231,12 @@ static __inline VOID DokanRecordOverwriteConcurrentWriteEnd(
 // IRPs' recorded concurrent-write high-water marks after a successful
 // truncation/resize so an older late completion cannot resurrect an earlier
 // write superseded by this operation. Caller holds DokanFCBLockRW(Fcb)
-// exclusively.
-static __inline VOID DokanCapPendingOverwriteWriteEnds(
-    __inout PDokanFCB Fcb, __in_opt const DokanCCB *CompletingCcb,
-    __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
-    __in LONG64 CapEndOffset) {
-  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
-       entry = entry->Flink) {
-    PDokanCCB other = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
-    if (other != CompletingCcb && other->PendingOverwriteCounted &&
-        ReadAcquire64(&other->OverwriteConcurrentWriteEnd) > CapEndOffset) {
-      InterlockedExchange64(&other->OverwriteConcurrentWriteEnd, CapEndOffset);
-    }
-  }
-  DokanCapPendingTruncateWriteEnds(Fcb, CompletingTruncate, CapEndOffset);
-}
+// exclusively. Defined out-of-line in non-paged sys/util/fcb.c.
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanCapPendingOverwriteWriteEnds(
+        __inout PDokanFCB Fcb, __in_opt const DokanCCB *CompletingCcb,
+        __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
+        __in LONG64 CapEndOffset);
 
 //
 //  Retrieves the oplock structure embedded in FSRTL_ADVANCED_FCB_HEADER.
