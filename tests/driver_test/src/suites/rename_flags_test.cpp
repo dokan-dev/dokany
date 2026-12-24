@@ -2043,7 +2043,7 @@ TEST(RenameFlagsSuite, OplockParkedRenameResumesWithStagedName) {
 // sent to user mode) frees its staged context via DokanCompleteFailedOplockIrp
 // without latching RenameOutcomeUnknown, so a subsequent open still shares the
 // same FCB and DataSectionObject.
-TEST(RenameFlagsSuite, OplockParkedRenameCancelPreservesFcbIdentity) {
+void RunOplockParkedRenameCancelPreservesFcbIdentity(DWORD rename_open_flags) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
   auto fs = ControllableFs::Create(L"RenOplockCanVol");
@@ -2072,7 +2072,7 @@ TEST(RenameFlagsSuite, OplockParkedRenameCancelPreservesFcbIdentity) {
 
   auto h2 = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, kShareAll, nullptr,
-                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+                    OPEN_EXISTING, rename_open_flags, nullptr));
   ASSERT_TRUE(h2->valid()) << fstest::core::FormatWin32Error(::GetLastError());
   ASSERT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 0u), WAIT_TIMEOUT);
 
@@ -2124,6 +2124,17 @@ TEST(RenameFlagsSuite, OplockParkedRenameCancelPreservesFcbIdentity) {
   h2->reset();
   fs->ClearHooks();
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+TEST(RenameFlagsSuite, OplockParkedRenameCancelPreservesFcbIdentity) {
+  RunOplockParkedRenameCancelPreservesFcbIdentity(FILE_FLAG_OVERLAPPED);
+}
+
+// Same check on a synchronous (FO_SYNCHRONOUS_IO) handle, where
+// NtSetInformationFile holds a critical region across IoCallDriver even on
+// pre-26100 Windows builds whose fltMgr.sys waits with Irp = NULL.
+TEST(RenameFlagsSuite, OplockParkedSyncHandleRenameCancelPreservesFcbIdentity) {
+  RunOplockParkedRenameCancelPreservesFcbIdentity(FILE_ATTRIBUTE_NORMAL);
 }
 
 bool ArmSubtreeFileNameWatch(HANDLE watch_h, AsyncRequest *req) {

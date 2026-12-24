@@ -32,7 +32,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
-#include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
@@ -338,6 +337,31 @@ DWORD WINAPI BlockingReadThreadProc(LPVOID param) {
   return 0;
 }
 
+DWORD WINAPI BlockingSetEofThreadProc(LPVOID param) {
+  const auto *cfg = static_cast<const BlockingReadParams *>(param);
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(cfg->path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!h.valid()) {
+    return 20;
+  }
+  LARGE_INTEGER pos{};
+  pos.QuadPart = static_cast<LONGLONG>(kBlockSize) * 2;
+  if (::SetFilePointerEx(h.get(), pos, nullptr, FILE_BEGIN) == FALSE) {
+    return 24;
+  }
+  if (cfg->open_event != nullptr && ::SetEvent(cfg->open_event) == FALSE) {
+    return 22;
+  }
+  if (cfg->start_event != nullptr &&
+      ::WaitForSingleObject(cfg->start_event, cfg->timeout_ms) !=
+          WAIT_OBJECT_0) {
+    return 23;
+  }
+  (void)::SetEndOfFile(h.get());
+  return 0;
+}
+
 int RunTerminateThreadClient(const std::vector<std::wstring> &args) {
   std::wstring file_path;
   std::wstring kill_event_name;
@@ -366,12 +390,24 @@ int RunTerminateThreadClient(const std::vector<std::wstring> &args) {
   if (!start_event.valid()) {
     return 17;
   }
+  std::wstring op;
+  if (!GetHelperArgValue(args, L"op", &op)) {
+    op = L"read";
+  }
+  LPTHREAD_START_ROUTINE thread_proc = nullptr;
+  if (op == L"read") {
+    thread_proc = &BlockingReadThreadProc;
+  } else if (op == L"set-eof") {
+    thread_proc = &BlockingSetEofThreadProc;
+  } else {
+    return 19;
+  }
   // Intentionally leaked: the worker may be terminated via TerminateThread
   // while still reading from the parameter struct.
   auto *params = new BlockingReadParams{file_path, open_event.get(),
                                         start_event.get(), wait_ms};
   fstest::core::UniqueHandle worker(
-      ::CreateThread(nullptr, 0, &BlockingReadThreadProc, params, 0, nullptr));
+      ::CreateThread(nullptr, 0, thread_proc, params, 0, nullptr));
   if (!worker.valid()) {
     delete params;
     return 12;
@@ -538,8 +574,6 @@ void AssertOplockAckToNoneOutput(const FsctlOutcome &ack, bool out_untouched) {
       << ack.information << ")";
 }
 
-// Known build-26100 (Windows Server 2025) failure tracked as GAP-02 (#1497)
-// in baselines/dokan_driver.json.
 TEST(CancelSuite, CancelSynchronousCreateAtGate) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();
@@ -564,9 +598,34 @@ TEST(CancelSuite, CancelSynchronousCreateAtGate) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known Windows Server 2016-2025 (builds <= 26100) failure tracked as GAP-03
-// (#1498) in baselines/dokan_driver.json (passes on Windows 11 25H2 build
-// 26200 under Driver Verifier).
+// CreateFileW with FILE_FLAG_OVERLAPPED still issues a synchronous
+// IRP_MJ_CREATE (IRP_SYNCHRONOUS_API) and must cancel promptly while parked in
+// user mode.
+TEST(CancelSuite, CancelOverlappedFlagCreateAtGate) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring create_path = mount.Path(L"gated_ov_create.bin");
+  ASSERT_NO_FATAL_FAILURE(RunGatedSyncCancelCase(
+      "ZwCreateFile(FILE_FLAG_OVERLAPPED)", FsOp::kCreate,
+      L"\\GATED_OV_CREATE.BIN", fs, timeout_ms, [create_path]() -> DWORD {
+        ::SetLastError(ERROR_SUCCESS);
+        fstest::core::UniqueHandle h(::CreateFileW(
+            create_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            nullptr));
+        return h.valid() ? ERROR_SUCCESS : ::GetLastError();
+      }));
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHealthyVolume(mount, L"post_ov_create_cancel.txt"));
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 TEST(CancelSuite, CancelSynchronousSetEndOfFileAtGate) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();
@@ -976,13 +1035,89 @@ TEST(CancelSuite, CancelIoExVsCompletionBarrierRace) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+struct ChildTrackState {
+  std::atomic<ULONG64> child_ctx{0};
+  std::atomic<bool> closing{false};
+  std::atomic<int> flag_mismatch{0};
+  std::atomic<int> seq{0};
+  std::atomic<int> cleanup_seq{0};
+  std::atomic<int> close_seq{0};
+  std::atomic<int> cleanup_count{0};
+  std::atomic<int> close_count{0};
+  fstest::core::UniqueHandle cleanup_ev;
+  fstest::core::UniqueHandle close_ev;
+};
+
+enum class ParkedChildTerminationMode {
+  kReadTerminateThread,
+  kReadTerminateProcess,
+  kSetEndOfFileTerminateThread,
+};
+
+void InstallParkedSetEofHook(const std::shared_ptr<ControllableFs> &fs,
+                             const std::shared_ptr<CallbackGate> &gate,
+                             const std::shared_ptr<ChildTrackState> &st,
+                             DWORD child_pid, const std::wstring &target_key) {
+  fs->SetHook(FsOp::kSetEndOfFile, [gate, st, child_pid, target_key](
+                                       const OpContext &ctx,
+                                       NTSTATUS *status_out) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != child_pid ||
+        ctx.file_info->PagingIo != FALSE || ctx.normalized_path != target_key) {
+      return false;
+    }
+    if (ctx.file_info->Context == 0 ||
+        ctx.offset != static_cast<LONGLONG>(kBlockSize) * 2) {
+      st->flag_mismatch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (ctx.file_info->Context != 0) {
+      ULONG64 expected = 0;
+      st->child_ctx.compare_exchange_strong(expected, ctx.file_info->Context,
+                                            std::memory_order_acq_rel);
+    }
+    gate->Enter();
+    *status_out = STATUS_ACCESS_DENIED;
+    return true;
+  });
+}
+
+void InstallParkedReadHook(const std::shared_ptr<ControllableFs> &fs,
+                           const std::shared_ptr<CallbackGate> &gate,
+                           const std::shared_ptr<ChildTrackState> &st,
+                           DWORD child_pid, const std::wstring &target_key) {
+  fs->SetHook(FsOp::kRead, [gate, st, child_pid, target_key](
+                               const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != child_pid ||
+        ctx.file_info->PagingIo != FALSE || ctx.file_info->Nocache == FALSE ||
+        ctx.normalized_path != target_key) {
+      return false;
+    }
+    if (ctx.file_info->SynchronousIo == FALSE || ctx.file_info->Context == 0 ||
+        ctx.offset != 0 || ctx.length != kBlockSize) {
+      st->flag_mismatch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (ctx.file_info->Context != 0) {
+      ULONG64 expected = 0;
+      st->child_ctx.compare_exchange_strong(expected, ctx.file_info->Context,
+                                            std::memory_order_acq_rel);
+    }
+    gate->Enter();
+    return false;
+  });
+}
+
 void RunParkedChildTerminationCase(const char *label,
                                    const std::shared_ptr<ControllableFs> &fs,
                                    const ScopedMount &mount,
                                    const wchar_t *rel_name,
                                    const wchar_t *post_probe_name,
-                                   bool terminate_process, DWORD timeout_ms) {
+                                   ParkedChildTerminationMode termination_mode,
+                                   DWORD timeout_ms) {
   SCOPED_TRACE(label);
+  const bool terminate_process =
+      (termination_mode == ParkedChildTerminationMode::kReadTerminateProcess);
+  const bool park_set_eof =
+      (termination_mode ==
+       ParkedChildTerminationMode::kSetEndOfFileTerminateThread);
   const std::wstring file_path = mount.Path(rel_name);
   const std::wstring target_key =
       ControllableFs::NormalizeKey(std::wstring(L"\\") + rel_name);
@@ -1019,6 +1154,9 @@ void RunParkedChildTerminationCase(const char *label,
                                     kill_name.c_str()));
     ASSERT_TRUE(kill_event.valid());
     helper_args.push_back(L"--kill-event=" + kill_name);
+    if (park_set_eof) {
+      helper_args.push_back(L"--op=set-eof");
+    }
   }
 
   ChildHelperProcess child;
@@ -1041,18 +1179,6 @@ void RunParkedChildTerminationCase(const char *label,
            << ")";
   }
 
-  struct ChildTrackState {
-    std::atomic<ULONG64> child_ctx{0};
-    std::atomic<bool> closing{false};
-    std::atomic<int> flag_mismatch{0};
-    std::atomic<int> seq{0};
-    std::atomic<int> cleanup_seq{0};
-    std::atomic<int> close_seq{0};
-    std::atomic<int> cleanup_count{0};
-    std::atomic<int> close_count{0};
-    fstest::core::UniqueHandle cleanup_ev;
-    fstest::core::UniqueHandle close_ev;
-  };
   auto st = std::make_shared<ChildTrackState>();
   st->cleanup_ev.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
                                       /*bInitialState=*/FALSE, nullptr));
@@ -1066,25 +1192,11 @@ void RunParkedChildTerminationCase(const char *label,
   ScopedClearHooks clear_hooks{fs};
   GateReleaseGuard gate_guard{gate};
   const DWORD child_pid = child.pid();
-  fs->SetHook(FsOp::kRead, [gate, st, child_pid, target_key](
-                               const OpContext &ctx, NTSTATUS *) {
-    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == child_pid &&
-        ctx.file_info->PagingIo == FALSE && ctx.file_info->Nocache != FALSE &&
-        ctx.normalized_path == target_key) {
-      if (ctx.file_info->SynchronousIo == FALSE ||
-          ctx.file_info->Context == 0 || ctx.offset != 0 ||
-          ctx.length != kBlockSize) {
-        st->flag_mismatch.fetch_add(1, std::memory_order_acq_rel);
-      }
-      if (ctx.file_info->Context != 0) {
-        ULONG64 expected = 0;
-        st->child_ctx.compare_exchange_strong(expected, ctx.file_info->Context,
-                                              std::memory_order_acq_rel);
-      }
-      gate->Enter();
-    }
-    return false;
-  });
+  if (park_set_eof) {
+    InstallParkedSetEofHook(fs, gate, st, child_pid, target_key);
+  } else {
+    InstallParkedReadHook(fs, gate, st, child_pid, target_key);
+  }
   fs->SetHook(FsOp::kCleanup, [st, child_pid, target_key](const OpContext &ctx,
                                                           NTSTATUS *) {
     const ULONG64 tracked = st->child_ctx.load(std::memory_order_acquire);
@@ -1126,7 +1238,8 @@ void RunParkedChildTerminationCase(const char *label,
     DWORD early_code = 0;
     const BOOL got_code =
         ::GetExitCodeProcess(child.process_handle(), &early_code);
-    FAIL() << "Child read did not reach gate (exit_code="
+    FAIL() << (park_set_eof ? "Child SetEndOfFile" : "Child read")
+           << " did not reach gate (exit_code="
            << (got_code != FALSE ? std::to_string(early_code) : "unknown")
            << ")";
   }
@@ -1196,10 +1309,40 @@ TEST(CancelSuite, TerminateThreadAndAbruptProcessExitWithParkedCallbacks) {
 
   ASSERT_NO_FATAL_FAILURE(RunParkedChildTerminationCase(
       "TerminateThread", fs, mount, L"proc_cancel_1.bin",
-      L"post_terminate_thread.txt", /*terminate_process=*/false, timeout_ms));
+      L"post_terminate_thread.txt",
+      ParkedChildTerminationMode::kReadTerminateThread, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunParkedChildTerminationCase(
       "TerminateProcess", fs, mount, L"proc_cancel_2.bin",
-      L"post_terminate_process.txt", /*terminate_process=*/true, timeout_ms));
+      L"post_terminate_process.txt",
+      ParkedChildTerminationMode::kReadTerminateProcess, timeout_ms));
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Exercises the STATUS_THREAD_IS_TERMINATING wakeup (Irp->Cancel initially 0)
+// on a synchronous SetEndOfFile with IrpTimeout set above the child wait so
+// exit cannot be masked by the default 15 s IRP timeout.
+TEST(CancelSuite, TerminateThreadWithParkedSetEndOfFile) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD kill_wait_ms =
+      std::min(std::max(timeout_ms, DWORD{15000}), DWORD{60000});
+  MountConfig cfg;
+  cfg.timeout_ms =
+      std::min(ClampGateSafetyTimeoutMs(kill_wait_ms), DWORD{300000});
+
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\proc_cancel_eof.bin",
+               std::vector<uint8_t>(kBlockSize, 0x77u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  ASSERT_NO_FATAL_FAILURE(RunParkedChildTerminationCase(
+      "TerminateThread(SetEndOfFile)", fs, mount, L"proc_cancel_eof.bin",
+      L"post_terminate_thread_eof.txt",
+      ParkedChildTerminationMode::kSetEndOfFileTerminateThread, kill_wait_ms));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
@@ -1346,28 +1489,16 @@ void RunCancelCreateBlockedInOplockBreak(bool verify_share_access_unwind) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known build-26100 (Windows Server 2025) guest hang tracked with
-// skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json. The
-// pinned-FCB share-access unwind check is isolated in the test below.
+// The pinned-FCB share-access unwind check is isolated in the test below.
 TEST(CancelSuite, CancelSynchronousCreateBlockedInOplockBreak) {
   RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/false);
 }
 
 // Verifies canceling a synchronous create parked in FsRtlOplockBreakH (before
 // share access is committed) leaves fcb->ShareAccess intact while a
-// metadata-only handle keeps the FCB alive. Skipped strictly on build 26100 to
-// avoid the GAP-01 (#1496) guest hang until that issue is resolved.
+// metadata-only handle keeps the FCB alive.
 TEST(CancelSuite,
      CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess) {
-  const auto &os = fstest::core::GetOsInfo();
-  if (!os.version_probe_error.empty()) {
-    RecordFatalSetupFailure();
-    FAIL() << "Failed to query OS build: " << os.version_probe_error;
-  }
-  if (os.build == fstest::core::kBuildWin11_24H2) {
-    GTEST_SKIP() << "Skipped on build 26100 due to GAP-01 (#1496) "
-                    "oplock-break-wait create cancellation hang";
-  }
   RunCancelCreateBlockedInOplockBreak(/*verify_share_access_unwind=*/true);
 }
 
@@ -2366,8 +2497,6 @@ TEST(CancelSuite, RetriedOpenTargetDirectoryPreservesFullTargetPath) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Known build-26100 (Windows Server 2025) guest hang tracked with
-// skip_crash: true as GAP-01 (#1496) in baselines/dokan_driver.json.
 TEST(CancelSuite, CancelSynchronousCreateRacesOplockBreakAck) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create();
@@ -2508,8 +2637,7 @@ TEST(CancelSuite, RetriedCreateAfterOplockBreakTimesOut) {
 
   const std::wstring path = mount.Path(L"oplock.bin");
   // Declare opener before holder/break_guard so early-ASSERT unwind releases
-  // the oplock before ~ScopedWorker() issues CancelSynchronousIo (avoids
-  // triggering GAP-01 during teardown on build 26100).
+  // the oplock before ~ScopedWorker() issues CancelSynchronousIo.
   ScopedWorker opener(wait_ms);
   fstest::core::UniqueHandle holder(::CreateFileW(
       path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
@@ -3164,8 +3292,7 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
 // Companion to TimedOutCreateDeliversOrphanCleanupAndClose (GAP-06, #1461):
 // canceling a gated IRP_MJ_CREATE via CancelSynchronousIo before user mode
 // replies STATUS_SUCCESS + non-zero Context must also emit Cleanup then
-// CloseFile. On build 26100, GAP-02 (#1497) can also delay completion until the
-// 15 s IRP timeout.
+// CloseFile.
 TEST(CancelSuite, CanceledCreateDeliversOrphanCleanupAndClose) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
@@ -4917,16 +5044,6 @@ void RunRawNoKeepalivePullLoop(
 }
 
 TEST(CancelSuite, CancelSynchronousCreateWithoutKeepaliveDoesNotUnmount) {
-  const auto &os = fstest::core::GetOsInfo();
-  if (!os.version_probe_error.empty()) {
-    RecordFatalSetupFailure();
-    FAIL() << "Failed to query OS build: " << os.version_probe_error;
-  }
-  if (os.build == fstest::core::kBuildWin11_24H2) {
-    GTEST_SKIP() << "Skipped on build 26100 due to GAP-02 (#1497) synchronous "
-                    "create cancel delivery stall";
-  }
-
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   MountSlot slot;
   std::string error;
@@ -5209,18 +5326,6 @@ TEST(CancelSuite, ResetTimeoutDoesNotMaskCanceledCreate) {
         << fstest::core::FormatNtStatus(
                status_out->load(std::memory_order_acquire));
     EXPECT_EQ(info_out->load(std::memory_order_acquire), 0u);
-  }
-
-  const auto &os = fstest::core::GetOsInfo();
-  if (!os.version_probe_error.empty()) {
-    ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
-    RecordFatalSetupFailure();
-    FAIL() << "Failed to query OS build: " << os.version_probe_error;
-  }
-  if (os.build == fstest::core::kBuildWin11_24H2) {
-    ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
-    GTEST_SKIP() << "Skipped cancel/reset race on build 26100 due to GAP-02 "
-                    "(#1497) synchronous create cancel delivery stall";
   }
 
   // Cap at 8 iterations so large --iterations stress runs stay bounded while

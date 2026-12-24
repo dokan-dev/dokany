@@ -151,13 +151,18 @@ inline PVOID DokanAllocZero(SIZE_T size) {
 #define MmGetSystemAddressForMdlNormalSafe(mdl)                                \
   MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute)
 
-// Pended pull IRPs store their monotonic 64-bit unbiased interrupt-time
-// deadline (0 = infinite) across DriverContext[0..1]; WDM IoCsq owns slot 3
-// (DRIVER_CONTEXT_IRP_ENTRY), and pull IRPs never enter PendingIrp lists.
-// DRIVER_CONTEXT_EVENT holds a staged large-write PEVENT_CONTEXT on
+// Pended pull IRPs (IRP_MJ_FILE_SYSTEM_CONTROL) store their monotonic 64-bit
+// unbiased interrupt-time deadline (0 = infinite) across DriverContext[0..1];
+// WDM IoCsq owns slot 3 (DRIVER_CONTEXT_IRP_ENTRY), and pull IRPs never enter
+// PendingIrp lists. DRIVER_CONTEXT_SYNC_WAIT shares slot 0 strictly on
+// IRP_MJ_CREATE and IRP_MJ_SET_INFORMATION IRPs (disjoint by MajorFunction),
+// holding the originating thread's stack-allocated sync-wait context;
+// DokanBuildRequest clears it on entry and DokanBuildRequestForRetry preserves
+// it. DRIVER_CONTEXT_EVENT holds a staged large-write PEVENT_CONTEXT on
 // IRP_MJ_WRITE IRPs, or a staged PDOKAN_PENDING_RENAME on
 // IRP_MJ_SET_INFORMATION rename IRPs (FileRenameInformation / Ex).
 #define DRIVER_CONTEXT_PULL_DEADLINE 0
+#define DRIVER_CONTEXT_SYNC_WAIT 0
 #define DRIVER_CONTEXT_EVENT 2
 #define DRIVER_CONTEXT_IRP_ENTRY 3
 
@@ -1383,6 +1388,25 @@ _Dispatch_type_(IRP_MJ_QUERY_SECURITY)
 _Dispatch_type_(IRP_MJ_SET_SECURITY)
 DOKAN_DISPATCH DokanBuildRequest;
 // clang-format on
+
+// Re-dispatches an IRP dequeued from Dcb->PendingRetryIrp, preserving any
+// DRIVER_CONTEXT_SYNC_WAIT owned by the originating thread without blocking the
+// retry thread.
+_IRQL_requires_max_(APC_LEVEL) _IRQL_requires_same_ NTSTATUS
+    DokanBuildRequestForRetry(_In_ PDEVICE_OBJECT DeviceObject,
+                              _Inout_ PIRP Irp);
+
+// Marks Irp pending unless an originating thread owns an active
+// DRIVER_CONTEXT_SYNC_WAIT on it, in which case that thread completes Irp
+// inline (still returning STATUS_PENDING if FsRtl marked it pending).
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID DokanMarkIrpPending(_Inout_ PIRP Irp);
+
+// Claims any active DRIVER_CONTEXT_SYNC_WAIT on an IRP_MJ_CREATE or
+// IRP_MJ_SET_INFORMATION IRP and hands completion to the waiting dispatch
+// thread. Returns TRUE when ownership transferred; caller must not touch Irp
+// afterward. Status must not be STATUS_PENDING.
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanTrySignalSyncWait(_Inout_ PIRP Irp, _In_ NTSTATUS Status);
 
 // Build a REQUEST_CONTEXT that holds the Irp, IrpSp and other device
 // information that will be passed during all the context of the request. This

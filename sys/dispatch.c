@@ -59,7 +59,70 @@ static BOOLEAN DokanTryAcquireDiskDeviceRef(__inout PDokanDCB Dcb) {
 }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
-NTSTATUS DokanBuildRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
+_Static_assert(DRIVER_CONTEXT_SYNC_WAIT != DRIVER_CONTEXT_EVENT &&
+                   DRIVER_CONTEXT_SYNC_WAIT != DRIVER_CONTEXT_IRP_ENTRY &&
+                   DRIVER_CONTEXT_SYNC_WAIT < 4,
+               "Sync wait slot must not overlap event or IRP entry slots");
+
+typedef enum _DOKAN_SYNC_WAIT_STATE {
+  DokanSyncWaitDispatched = 0,
+  DokanSyncWaitWaiting = 1,
+  DokanSyncWaitCompleted = 2,
+} DOKAN_SYNC_WAIT_STATE;
+
+typedef struct _DOKAN_SYNC_WAIT {
+  KEVENT Done;
+  volatile LONG State;
+  NTSTATUS Status;
+} DOKAN_SYNC_WAIT, *PDOKAN_SYNC_WAIT;
+
+static BOOLEAN DokanIsSyncWaitMajorFunction(_In_ UCHAR MajorFunction) {
+  return (BOOLEAN)(MajorFunction == IRP_MJ_CREATE ||
+                   MajorFunction == IRP_MJ_SET_INFORMATION);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID DokanMarkIrpPending(_Inout_ PIRP Irp) {
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  if (DokanIsSyncWaitMajorFunction(irpSp->MajorFunction) &&
+      ReadPointerAcquire((PVOID const volatile *)&Irp->Tail.Overlay
+                             .DriverContext[DRIVER_CONTEXT_SYNC_WAIT]) !=
+          NULL) {
+    return;
+  }
+  IoMarkIrpPending(Irp);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanTrySignalSyncWait(_Inout_ PIRP Irp, _In_ NTSTATUS Status) {
+  NT_ASSERT(Status != STATUS_PENDING);
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  if (!DokanIsSyncWaitMajorFunction(irpSp->MajorFunction)) {
+    return FALSE;
+  }
+  PVOID volatile *slot = (PVOID volatile *)&Irp->Tail.Overlay
+                             .DriverContext[DRIVER_CONTEXT_SYNC_WAIT];
+  if (ReadPointerAcquire((PVOID const volatile *)slot) == NULL) {
+    return FALSE;
+  }
+  PDOKAN_SYNC_WAIT syncWait =
+      (PDOKAN_SYNC_WAIT)InterlockedExchangePointer(slot, NULL);
+  if (syncWait == NULL) {
+    return FALSE;
+  }
+  syncWait->Status = Status;
+  // Publish Status and Irp->IoStatus before State. Unless we observe Waiting,
+  // the waiter may complete Irp and unwind its stack frame right after this
+  // exchange, so KeSetEvent must be the final access to syncWait.
+  if (InterlockedExchange(&syncWait->State, DokanSyncWaitCompleted) ==
+      DokanSyncWaitWaiting) {
+    KeSetEvent(&syncWait->Done, IO_NO_INCREMENT, FALSE);
+  }
+  return TRUE;
+}
+
+static _IRQL_requires_max_(APC_LEVEL) _IRQL_requires_same_ NTSTATUS
+    DokanBuildRequestInternal(_In_ PDEVICE_OBJECT DeviceObject,
+                              _Inout_ PIRP Irp) {
   BOOLEAN isTopLevelIrp = FALSE;
   NTSTATUS status = STATUS_UNSUCCESSFUL;
 
@@ -86,6 +149,129 @@ NTSTATUS DokanBuildRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
   }
 
   return status;
+}
+
+// Before fltMgr.sys 10.0.26100.7019 (including 14393, 17763, 19041, 22621, and
+// unpatched 26100.1742), Filter Manager can wait on synchronized pending IRPs
+// via FsRtlCancellableWaitForSingleObject with Irp = NULL, ignoring
+// STATUS_CANCELLED while a caller critical region blocks
+// IopCancelIrpsInThreadList's normal kernel APC (#1496, #1497, #1498). Waiting
+// here with a non-NULL Irp lets cancellation call IoCancelIrp promptly without
+// a UBR check; removable once all supported builds ship unconditional
+// FltpCancellableWaitForIo. Must run before FsRtlEnterFileSystem().
+static BOOLEAN DokanShouldUseSyncWait(_In_ PDEVICE_OBJECT DeviceObject,
+                                      _In_ PIRP Irp,
+                                      _In_ PIO_STACK_LOCATION IrpSp) {
+  if (DeviceObject->DeviceExtension == NULL ||
+      GetIdentifierType(DeviceObject->DeviceExtension) != VCB) {
+    return FALSE;
+  }
+  // IoIsOperationSynchronous dereferences IrpSp->FileObject without checking
+  // for NULL.
+  if (IrpSp->FileObject == NULL || FlagOn(Irp->Flags, IRP_PAGING_IO)) {
+    return FALSE;
+  }
+  if (Irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
+      IoGetTopLevelIrp() != NULL) {
+    return FALSE;
+  }
+  // Require a critical region (normal kernel APCs disabled) with special kernel
+  // APCs still enabled so phase-1 cancel APCs can set Irp->Cancel and alert.
+  if (!KeAreApcsDisabled() || KeAreAllApcsDisabled()) {
+    return FALSE;
+  }
+  // Keep FO_ALERTABLE_IO handles included so synchronized requests cannot hang;
+  // user APCs will not interrupt the KernelMode wait below.
+  return IoIsOperationSynchronous(Irp);
+}
+
+// Waits outside Dokan's critical region and locks, touching only Irp and the
+// caller's stack-allocated SyncWait: a failed async IRP_MJ_CREATE may already
+// have dropped the last Vcb->OpenFileCount reference before this thread wakes.
+static _IRQL_requires_(PASSIVE_LEVEL) _IRQL_requires_same_ NTSTATUS
+    DokanWaitAndCompleteSyncIrp(_Inout_ PIRP Irp,
+                                _Inout_ PDOKAN_SYNC_WAIT SyncWait,
+                                _In_ NTSTATUS DispatchStatus) {
+  UNREFERENCED_PARAMETER(DispatchStatus);
+  if (InterlockedCompareExchange(&SyncWait->State, DokanSyncWaitWaiting,
+                                 DokanSyncWaitDispatched) ==
+      DokanSyncWaitDispatched) {
+    NT_ASSERT(DispatchStatus == STATUS_PENDING);
+
+    // FsRtlCancellableWaitForSingleObject inspects Irp->Cancel only after an
+    // alert, so pre-check it in case an earlier alertable wait consumed the
+    // kernel-mode alert. Keeping Irp->CancelRoutine armed is intentional:
+    // DokanTrySignalSyncWait withholds IoCompleteRequest so Irp stays valid
+    // (matching FsRtlpWaitOnIrp and FltpCancellableWaitForIo), and IoCancelIrp
+    // below drives that routine.
+    NTSTATUS waitStatus = STATUS_CANCELLED;
+    if (ReadAcquire8((CHAR const volatile *)&Irp->Cancel) == 0) {
+      waitStatus = FsRtlCancellableWaitForSingleObject(&SyncWait->Done,
+                                                       /*Timeout=*/NULL, Irp);
+    }
+    if (waitStatus != STATUS_SUCCESS) {
+      NT_ASSERT(waitStatus == STATUS_CANCELLED ||
+                waitStatus == STATUS_THREAD_IS_TERMINATING);
+      if (ReadAcquire(&SyncWait->State) != DokanSyncWaitCompleted) {
+        // Safe against concurrent completion because IoCompleteRequest has not
+        // run yet and callers clear CancelRoutine before signaling SyncWait.
+        (VOID) IoCancelIrp(Irp);
+      }
+      // Wait even if State is already Completed so the completing thread
+      // finishes KeSetEvent before SyncWait leaves the stack.
+      (VOID) KeWaitForSingleObject(&SyncWait->Done, Executive, KernelMode,
+                                   /*Alertable=*/FALSE, /*Timeout=*/NULL);
+    }
+  }
+
+  NTSTATUS finalStatus = SyncWait->Status;
+  NT_ASSERT(finalStatus != STATUS_PENDING);
+  NT_ASSERT(Irp->CancelRoutine == NULL);
+  NT_ASSERT(Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_SYNC_WAIT] == NULL);
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  // FsRtl oplock helpers (FsRtlpWaitOnIrp) still set SL_PENDING_RETURNED
+  // directly when given a completion routine, so match it to avoid 0xC9.
+  BOOLEAN pendingReturned = BooleanFlagOn(irpSp->Control, SL_PENDING_RETURNED);
+  // DRIVER_CONTEXT_SYNC_WAIT is now NULL, so this invokes IoCompleteRequest.
+  DokanCompleteIrpRequest(Irp, finalStatus);
+  return pendingReturned ? STATUS_PENDING : finalStatus;
+}
+
+// Kept out of line so other major functions and paging I/O do not reserve
+// DOKAN_SYNC_WAIT on DokanBuildRequest's stack frame.
+static DECLSPEC_NOINLINE _IRQL_requires_(PASSIVE_LEVEL)
+_IRQL_requires_same_ NTSTATUS DokanBuildRequestWithSyncWait(
+    _In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
+  DOKAN_SYNC_WAIT syncWait;
+  KeInitializeEvent(&syncWait.Done, SynchronizationEvent, FALSE);
+  syncWait.State = DokanSyncWaitDispatched;
+  syncWait.Status = STATUS_PENDING;
+  WritePointerRelease((PVOID volatile *)&Irp->Tail.Overlay
+                          .DriverContext[DRIVER_CONTEXT_SYNC_WAIT],
+                      &syncWait);
+
+  NTSTATUS dispatchStatus = DokanBuildRequestInternal(DeviceObject, Irp);
+  return DokanWaitAndCompleteSyncIrp(Irp, &syncWait, dispatchStatus);
+}
+
+_IRQL_requires_max_(APC_LEVEL) _IRQL_requires_same_ NTSTATUS
+    DokanBuildRequestForRetry(_In_ PDEVICE_OBJECT DeviceObject,
+                              _Inout_ PIRP Irp) {
+  return DokanBuildRequestInternal(DeviceObject, Irp);
+}
+
+NTSTATUS DokanBuildRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp) {
+  PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+  if (DokanIsSyncWaitMajorFunction(irpSp->MajorFunction)) {
+    // Clear any stale value left by an upper driver before dispatch or
+    // completion inspects DRIVER_CONTEXT_SYNC_WAIT.
+    Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_SYNC_WAIT] = NULL;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        DokanShouldUseSyncWait(DeviceObject, Irp, irpSp)) {
+      return DokanBuildRequestWithSyncWait(DeviceObject, Irp);
+    }
+  }
+  return DokanBuildRequestInternal(DeviceObject, Irp);
 }
 
 VOID DokanCancelCreateIrp(__in PREQUEST_CONTEXT RequestContext,
@@ -170,7 +356,7 @@ NTSTATUS DokanBuildRequestContext(_In_ PDEVICE_OBJECT DeviceObject,
 // Resolves the completion status for an expected exception caught inside
 // DokanDispatchRequest so the outer __finally tail remains the single IRP
 // completion point (completing before DokanReleaseVcbOpenRef and avoiding
-// BugCheck 0x44 from DokanBuildRequest's outer __except). Leaves
+// BugCheck 0x44 from DokanBuildRequestInternal's outer __except). Leaves
 // Irp->IoStatus.Information untouched when DoNotComplete is TRUE or
 // status == STATUS_PENDING because the IRP may already be owned elsewhere.
 static NTSTATUS DokanResolveDispatchExceptionStatus(_In_opt_ PDokanVCB Vcb,
@@ -393,8 +579,8 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
 
   __try {
     // Catch expected exceptions here rather than letting them unwind to
-    // DokanBuildRequest's outer __except so the __finally tail below remains
-    // the single IRP completion site.
+    // DokanBuildRequestInternal's outer __except so the __finally tail below
+    // remains the single IRP completion site.
     __try {
       status = DokanDispatchMajorFunction(&requestContext);
     } __except (DokanExceptionFilter(Irp, GetExceptionInformation())) {
@@ -431,6 +617,10 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
     }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
+    // Sync-wait major functions must always complete through
+    // DokanCompleteIrpRequest rather than delegating completion to FsRtl.
+    NT_ASSERT(!requestContext.DoNotComplete ||
+              !DokanIsSyncWaitMajorFunction(majorFunction));
     DOKAN_LOG_END_MJ((&requestContext), status);
 
     if (releaseOpenRef) {

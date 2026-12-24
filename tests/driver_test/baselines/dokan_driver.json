@@ -5,50 +5,13 @@
     "dokan_driver": {
       "description": "dokan_driver_test.exe against installed dokan3.sys under Driver Verifier",
       "xfails": {
-        "CancelSuite.CancelSynchronousCreateAtGate": {
-          "reason": "Build 26100 (Windows Server 2025): CancelSynchronousIo on a gated synchronous IRP_MJ_CREATE stalls until the 15 s Dokan IRP timeout (#1497).",
-          "gap": "GAP-02",
-          "os_min_build": 26100,
-          "os_max_build": 26100
-        },
-        "CancelSuite.CancelSynchronousCreateBlockedInOplockBreak": {
-          "reason": "Build 26100 (Windows Server 2025): the former combined oplock-cancel test hung the guest past the 300 s idle timeout when canceling an oplock-break-wait IRP_MJ_CREATE (#1496; both split cancellation subtests stay skip_crash pending individual build-26100 probing).",
-          "gap": "GAP-01",
-          "os_min_build": 26100,
-          "os_max_build": 26100,
-          "skip_crash": true
-        },
-        "CancelSuite.CancelSynchronousCreateRacesOplockBreakAck": {
-          "reason": "Build 26100 (Windows Server 2025): the former combined oplock-cancel test hung the guest past the 300 s idle timeout when canceling an oplock-break-wait IRP_MJ_CREATE (#1496; both split cancellation subtests stay skip_crash pending individual build-26100 probing).",
-          "gap": "GAP-01",
-          "os_min_build": 26100,
-          "os_max_build": 26100,
-          "skip_crash": true
-        },
-        "CancelSuite.CancelSynchronousSetEndOfFileAtGate": {
-          "reason": "Windows Server 2016-2025 (builds <= 26100): CancelSynchronousIo on a gated synchronous SetEndOfFile stalls until timeout (#1498).",
-          "gap": "GAP-03",
-          "os_max_build": 26100
-        },
         "CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose": {
-          "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after cancellation without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461; on build 26100, #1497 can also delay completion until timeout).",
+          "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after cancellation without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",
           "gap": "GAP-06"
         },
         "CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose": {
           "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after timeout without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",
           "gap": "GAP-06"
-        },
-        "FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation": {
-          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated FILE_FLAG_OVERLAPPED NtSetInformationFile(FileEndOfFileInformation) blocks past the 10 s loop deadline until the 45 s CallbackGate safety timeout releases SetEndOfFile (STATUS_ACCESS_DENIED, observed) or the equal 45 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 19045, 20348, and 26300.",
-          "gap": "GAP-02",
-          "os_min_build": 26100,
-          "os_max_build": 26100
-        },
-        "FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation": {
-          "reason": "Build 26100 (Windows Server 2025): CancelSynchronousIo on a gated FILE_FLAG_OVERLAPPED NtSetInformationFile(FileEndOfFileInformation) blocks past the 10 s loop deadline until the 45 s CallbackGate safety timeout releases both parked SetEndOfFile gates (STATUS_ACCESS_DENIED, observed; sibling completion also unblocks the waiting section creation) or the equal 45 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 19045, 20348, and 26300.",
-          "gap": "GAP-02",
-          "os_min_build": 26100,
-          "os_max_build": 26100
         },
         "IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize": {
           "reason": "IOCTL_DISK_GET_LENGTH_INFO returns hardcoded 500 MiB instead of DOKAN_DEFAULT_DISK_SIZE (1 GiB).",
@@ -128,19 +91,6 @@
         "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock": {
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize, causing DokanCommonLockControl to skip oplock breaks for byte-range locks (#1411).",
           "gap": "GAP-11"
-        },
-        "RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit": {
-          "reason": "Build 26100 (Windows Server 2025): CancelIoEx / CancelSynchronousIo on a gated NtSetInformationFile(FileRenameInformation) blocks past the 20 s loop deadline until the 60 s CallbackGate safety timeout releases MoveFile (STATUS_SUCCESS, observed) or the equal 60 s IRP timeout expires (STATUS_INSUFFICIENT_RESOURCES), instead of STATUS_CANCELLED (#1497; see also #1498). Passes on builds 14393, 17763, 20348, and 26300.",
-          "gap": "GAP-02",
-          "os_min_build": 26100,
-          "os_max_build": 26100
-        },
-        "RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity": {
-          "reason": "Build 26100 (Windows Server 2025): canceling NtSetInformationFile(FileRenameInformation) parked in FsRtlCheckOplock via CancelIoEx / CancelSynchronousIo hangs past the 300 s idle timeout and triggers host NMI crash capture (0 contended locks and 0 dokan_driver_test threads in dokan3) (#1496). Passes on builds 14393, 17763, 20348, and 26300.",
-          "gap": "GAP-01",
-          "os_min_build": 26100,
-          "os_max_build": 26100,
-          "skip_crash": true
         },
         "TeardownAndMountSuite.VolumeDismountInvalidatesOpenHandles": {
           "reason": "FSCTL_DISMOUNT_VOLUME is unhandled in DokanVolumeUserFsRequest and does not invalidate open handles with STATUS_VOLUME_DISMOUNTED (#1412).",

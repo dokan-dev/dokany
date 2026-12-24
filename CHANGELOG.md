@@ -327,6 +327,35 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Work around Windows Filter Manager (`fltMgr.sys` prior to
+  `10.0.26100.7019`, including builds `14393`, `17763`, `19041`, `22621`, and
+  unpatched `26100.1742`) waiting with `Irp = NULL` on synchronized pending IRPs
+  inside a caller critical region, which deadlocked or stalled cancellation of
+  `IRP_MJ_CREATE` and `IRP_MJ_SET_INFORMATION` (#1496, #1497, #1498):
+  when a top-level, non-paging, synchronous VCB `IRP_MJ_CREATE` or
+  `IRP_MJ_SET_INFORMATION` arrives at `PASSIVE_LEVEL` on its originating thread
+  with normal kernel APCs disabled and special kernel APCs enabled,
+  `DokanBuildRequest` (`sys/dispatch.c`) holds a stack-allocated wait context in
+  `DRIVER_CONTEXT_SYNC_WAIT` (slot 0, disjoint from pull IRPs, cleared on entry
+  and preserved across `DokanBuildRequestForRetry` in `RetryIrps`), suppresses
+  `IoMarkIrpPending` via `DokanMarkIrpPending` (`sys/dispatch.c`) at the two
+  pend sites in `sys/event.c`, intercepts completion in
+  `DokanCompleteIrpRequest` (`sys/dokan.c`), waits outside Dokan
+  locks and `FsRtlEnterFileSystem` via `FsRtlCancellableWaitForSingleObject`
+  with `Irp` non-NULL (pre-checking `Irp->Cancel` and calling `IoCancelIrp` on
+  `STATUS_CANCELLED` or `STATUS_THREAD_IS_TERMINATING`), and completes the IRP
+  once inline with no ABI change. Also complete the IRP on the defensive
+  context/VCB error returns in `DokanRetryCreateAfterOplockBreak`
+  (`sys/create.c`) and `DokanRegisterAsyncCreateFailure` (`sys/event.c`),
+  cancel already-canceled entries in `RetryIrps` (`sys/notification.c`) before
+  re-dispatch, and switch `DokanResourceLockWithDebugInfo` (`sys/dokan.c`)
+  backoff to non-alertable so polling cannot consume a pending kernel-mode
+  alert. Prune resolved `driver_test` `GAP-01`, `GAP-02`, and `GAP-03`
+  baselines (and the three build-`26100` runtime `GTEST_SKIP()` guards in
+  `CancelSuite`) plus `fstest` `GAP-32` (`dokan_memfs.json` and
+  `dokan_mirror.json`), and add `CancelSuite.CancelOverlappedFlagCreateAtGate`,
+  `CancelSuite.TerminateThreadWithParkedSetEndOfFile`, and
+  `RenameFlagsSuite.OplockParkedSyncHandleRenameCancelPreservesFcbIdentity`.
 - Kernel / Testing - Serialize `FileEndOfFileInformation` and
   `FileAllocationInformation` against oplock breaks and mapped sections, and
   guard cached FCB size freshness: validate input buffer lengths, reject

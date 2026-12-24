@@ -27,11 +27,15 @@ All entries follow the `schema_version: 1` baseline schema documented in
   rate is nondeterministic; entries using it must still cite a `GAP-XX` section
   and a tracking issue.
 
-Retired identifiers are not reused: `GAP-10` (volume-root
-`FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12` (the
-`DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in commit
-`f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding instead of
-returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
+Retired identifiers are not reused: `GAP-01` (oplock-parked `IRP_MJ_CREATE` and
+`IRP_MJ_SET_INFORMATION` cancellation hang on unpatched build `26100`, `#1496`),
+`GAP-02` (`IRP_MJ_CREATE` and `IRP_MJ_SET_INFORMATION` cancellation stalls until
+timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
+`SetEndOfFile` cancellation stall on builds `<= 26100`, `#1498`), `GAP-10`
+(volume-root `FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12`
+(the `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in
+commit `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding
+instead of returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
 `\System Volume Information` prefix matching, `#1488`), and `GAP-32`
 (case-sensitive `IsCachedDescendantFcb` prefix matching) have been fixed and
 removed.
@@ -44,9 +48,6 @@ removed.
 
 | Cluster | Title | Tracking Issue | Severity |
 | :--- | :--- | :--- | :--- |
-| [GAP-01](#gap-01-oplock-break-wait-create-cancellation-hang-on-build-26100) | Oplock-Break-Wait Create Cancellation Hang on Build 26100 | [#1496](https://github.com/dokan-dev/dokany/issues/1496) | Crash / Hang |
-| [GAP-02](#gap-02-synchronous-create-cancellation-stalls-until-timeout-on-build-26100) | Synchronous Create Cancellation Stalls Until Timeout on Build 26100 | [#1497](https://github.com/dokan-dev/dokany/issues/1497) | High |
-| [GAP-03](#gap-03-synchronous-setendoffile-cancellation-stalls-on-windows-server) | Synchronous SetEndOfFile Cancellation Stalls on Windows Server | [#1498](https://github.com/dokan-dev/dokany/issues/1498) | Medium |
 | [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
@@ -68,126 +69,6 @@ removed.
 
 ---
 
-### GAP-01: Oplock-Break-Wait Create Cancellation Hang on Build 26100
-
-**Tracking Issue:** [#1496](https://github.com/dokan-dev/dokany/issues/1496)
-
-On Windows Server 2025 (build `26100`; the `os_min_build` / `os_max_build`
-predicate also matches Windows 11 24H2 client build `26100`), canceling a
-synchronous `IRP_MJ_CREATE` parked waiting for an oplock break
-(`PendingRetryIrp` / `DokanRetryCreateAfterOplockBreak` /
-`DokanQueueAsyncCancelCreateIrp`) hangs the guest past the 300 s CI idle
-timeout and triggers host NMI crash capture. The non-canceling slices
-(`OpenRequiringOplockReturnsCannotBreakOplock` and
-`RetriedCreateAfterOplockBreakTimesOut`) remain unbaselined and run live on
-build `26100`; only the two create cancellation subtests below are skipped in
-the baseline (and
-`CancelSuite.CancelSynchronousCreateBlockedInOplockBreakPreservesShareAccess`
-also calls runtime `GTEST_SKIP()` on build `26100`) until `#1496` narrows and
-fixes the hang. The former combined test passed on Windows Server 2016
-(`14393`), 2019 (`17763`), 2022 (`20348`), and Windows 11 25H2 (`26200`) under
-Driver Verifier. See also `GAP-32` in `tests/fstest/CONFORMANCE_GAPS.md`.
-
-`RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity` hits the same
-build-`26100` (`26100.1742`) hang when canceling an
-`NtSetInformationFile(FileRenameInformation)` IRP (opened with
-`FILE_FLAG_OVERLAPPED`) parked in `FsRtlCheckOplock` via `CancelIoEx` and
-`CancelSynchronousIo`: the test stalls past the 300 s CI idle timeout and
-triggers host NMI crash capture (`MEMORY.DMP` shows 0 contended `ERESOURCE`
-locks and 0 `dokan_driver_test` threads in `dokan3`, with `NotificationThread`
-idle for the full ~306 s interval from test start to NMI). The non-canceling
-`RenameFlagsSuite.OplockParkedRenameResumesWithStagedName` passes on build
-`26100`, and `OplockParkedRenameCancelPreservesFcbIdentity` passes on builds
-`14393`, `17763`, `20348`, and `26300` (Windows 11 26H2) under Driver Verifier.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.CancelSynchronousCreateBlockedInOplockBreak` (`dokan_driver`) (`skip_crash`, build `== 26100`)
-- `CancelSuite.CancelSynchronousCreateRacesOplockBreakAck` (`dokan_driver`) (`skip_crash`, build `== 26100`)
-- `RenameFlagsSuite.OplockParkedRenameCancelPreservesFcbIdentity` (`dokan_driver`) (`skip_crash`, build `== 26100`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-02: Synchronous Create Cancellation Stalls Until Timeout on Build 26100
-
-**Tracking Issue:** [#1497](https://github.com/dokan-dev/dokany/issues/1497)
-
-On Windows build `26100` (Windows Server 2025 in CI; the `os_min_build` /
-`os_max_build` predicate also matches Windows 11 24H2 client build `26100`),
-`CancelSynchronousIo` against a gated synchronous `CreateFileW` parked inside
-`ZwCreateFile` does not abort the pending create promptly; the caller waits for
-the full 15 s Dokan IRP timeout (`ERROR_NO_SYSTEM_RESOURCES`). The test still
-executes live on build `26100` and remains strict on builds `14393`, `17763`,
-`20348`, and `26200`. `CancelSuite.CancelSynchronousCreateWithoutKeepaliveDoesNotUnmount`
-and the cancel/reset race subcase of
-`CancelSuite.ResetTimeoutDoesNotMaskCanceledCreate` also call runtime
-`GTEST_SKIP()` on build `26100` for the same reason.
-
-`RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit` exhibits the
-same build-`26100` (`26100.1742`) cancellation stall on a gated
-`NtSetInformationFile(FileRenameInformation)` (opened with
-`FILE_FLAG_OVERLAPPED` and parked inside `MoveFile`): `CancelIoEx` /
-`CancelSynchronousIo` in `CancelRenameWorkerUntilDone` blocks past the 20 s loop
-deadline until the 60 s `CallbackGate` safety timeout releases `MoveFile`
-(`STATUS_SUCCESS`, observed) or the equal 60 s IRP timeout expires
-(`STATUS_INSUFFICIENT_RESOURCES`), instead of completing with `STATUS_CANCELLED`
-(see also `GAP-03` / `#1498`). It continues to execute live on build `26100` and
-remains strict on builds `14393`, `17763`, `20348`, and `26300` (where it
-passes under Driver Verifier).
-
-`FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation` and
-`FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation`
-exhibit the same build-`26100` (`26100.1742`) cancellation stall on gated
-`NtSetInformationFile(FileEndOfFileInformation)` calls issued on a
-`FILE_FLAG_OVERLAPPED` handle and parked inside `SetEndOfFile`: `CancelIoEx` /
-`CancelSynchronousIo` (or `CancelSynchronousIo` alone in the selective test)
-blocks past the 10 s loop deadline until the 45 s `CallbackGate` safety timeout
-releases `SetEndOfFile` (`STATUS_ACCESS_DENIED`, observed; in the selective
-test the sibling gate also times out and unblocks the waiting section creation)
-or the equal 45 s IRP timeout expires (`STATUS_INSUFFICIENT_RESOURCES`),
-instead of completing with `STATUS_CANCELLED` (see also `GAP-03` / `#1498`).
-Both tests stop after the first failing subcase, continue to execute live on
-build `26100`, and remain strict on builds `14393`, `17763`, `20348`, and
-`26300` (where they pass under Driver Verifier, as well as `19045` without
-Driver Verifier).
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.CancelSynchronousCreateAtGate` (`dokan_driver`) (build `== 26100`)
-- `FileInfoSuite.ConcurrentSameHandleSetEndOfFileCancelReleasesReservation` (`dokan_driver`) (build `== 26100`)
-- `FileInfoSuite.ConcurrentSameHandleSetEndOfFileSelectiveCancelReleasesReservation` (`dokan_driver`) (build `== 26100`)
-- `RenameFlagsSuite.CanceledRenameDetachesFcbBeforeLateMoveCommit` (`dokan_driver`) (build `== 26100`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-03: Synchronous SetEndOfFile Cancellation Stalls on Windows Server
-
-**Tracking Issue:** [#1498](https://github.com/dokan-dev/dokany/issues/1498)
-
-On Windows Server 2016 (`14393`), 2019 (`17763`), 2022 (`20348`), and 2025
-(`26100`; the `os_max_build` predicate also matches Windows 10/11 client builds
-`<= 26100`), `CancelSynchronousIo` returns `TRUE` while a synchronous
-`SetEndOfFile` (`FileEndOfFileInformation`) remains blocked until the 15 s
-gate/IRP timeout. Passes on Windows 11 25H2 (`26200`) under Driver Verifier.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.CancelSynchronousSetEndOfFileAtGate` (`dokan_driver`) (build `<= 26100`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
 ### GAP-06: Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile
 
 **Tracking Issue:** [#1461](https://github.com/dokan-dev/dokany/issues/1461)
@@ -197,12 +78,8 @@ When a pending `IRP_MJ_CREATE` times out or is canceled via
 `ZwCreateFile`, `sys/event.c` (`DokanCompleteIrp`) discards the late
 `STATUS_SUCCESS` reply carrying a non-zero `Context` without delivering
 synthetic `Cleanup` (`DeletePending == FALSE`) followed by `CloseFile`
-callbacks. On build `26100`, `GAP-02` (`#1497`) can also delay canceled-create
-completion until the 15 s IRP timeout (`ERROR_NO_SYSTEM_RESOURCES`); if
-`GAP-06` is pruned before `GAP-02` is fixed, add a build-`26100`-gated `GAP-02`
-entry for `CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose`. Executes
-live and fails with exit `3` (`XPASS`) once orphaned create replies trigger
-clean teardown.
+callbacks. Executes live and fails with exit `3` (`XPASS`) once orphaned create
+replies trigger clean teardown.
 
 <!-- markdownlint-disable MD013 -->
 
