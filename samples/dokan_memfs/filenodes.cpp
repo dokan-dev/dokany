@@ -217,8 +217,7 @@ void release_and_update_delete_state_locked(open_handle *handle,
   release_handle_counts_locked(node.get(), stream.get(),
                                handle->share_reservation_mask,
                                handle->opened_plain_base_file);
-  const bool delete_on_close =
-      handle->opened_delete_on_close.load(std::memory_order_acquire);
+  const bool delete_on_close = handle->opened_delete_on_close.load();
   if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(
         node.get(), stream, delete_on_close, kernel_delete_pending,
@@ -566,8 +565,7 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
   // actively confirm deletion; ordinary directory/file/stream cleanups avoid
   // tree_mutex_ unless the last handle triggers an unlink.
   if (handle->is_directory_base_handle() &&
-      (handle->opened_delete_on_close.load(std::memory_order_acquire) ||
-       kernel_delete_pending)) {
+      (handle->opened_delete_on_close.load() || kernel_delete_pending)) {
     cleanup_delete_directory_handle(handle, kernel_delete_pending);
     return;
   }
@@ -617,11 +615,10 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
     if (delete_flag) {
       // Defensive only: dokan3.sys resolves DELETE | ON_CLOSE locally without
       // forwarding it to SetFileDisposition.
-      const bool active =
-          handle->opened_delete_on_close.load(std::memory_order_acquire);
+      const bool active = handle->opened_delete_on_close.load();
       return active ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
     }
-    handle->opened_delete_on_close.store(false, std::memory_order_release);
+    handle->opened_delete_on_close.store(false);
     return STATUS_SUCCESS;
   }
 
