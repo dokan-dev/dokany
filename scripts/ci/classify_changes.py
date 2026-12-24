@@ -127,6 +127,8 @@ CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'dokan/security.c',
     'sys/public.h',
     'sys/core/core_types.h',
+    'sys/core/path_rules.h',
+    'sys/core/path_rules.c',
     'sys/core/wire_validate.h',
     'sys/core/wire_validate.c',
     'tests/fstest/CMakeLists.txt',

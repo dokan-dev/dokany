@@ -3703,5 +3703,151 @@ TEST(FileInfoSuite, SetFileSizeRejectsNegativeEndOfFileAndAllocationSize) {
   });
 }
 
+// Verifies overlapped FilePositionInformation succeeds on a write-protected
+// mount (updating only FileObject->CurrentByteOffset) while negative offsets
+// return STATUS_INVALID_PARAMETER and FileEndOfFileInformation on an
+// OPEN_EXISTING writable handle still fails with STATUS_MEDIA_WRITE_PROTECTED.
+TEST(FileInfoSuite, WriteProtectedMountAllowsOverlappedFilePositionInfo) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"PosWriteProt");
+  fs->SeedFile(L"\\ro_pos.bin", std::vector<uint8_t>(8192u, 0x42u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(
+      MountLocal(&mount, fs, DOKAN_OPTION_WRITE_PROTECT, timeout_ms, &error))
+      << error;
+
+  const std::wstring path = mount.Path(L"ro_pos.bin");
+  {
+    auto ro_h = CreateWin32File(path, GENERIC_READ, kShareAll, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED);
+    ASSERT_TRUE(ro_h.ok()) << FormatWin32Error(ro_h.error);
+    EXPECT_EQ(SetFilePositionNt(ro_h.value->get(), 4096), STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(ro_h.value->get(), 4096));
+    EXPECT_EQ(SetFilePositionNt(ro_h.value->get(), -1),
+              STATUS_INVALID_PARAMETER);
+    ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(ro_h.value->get(), 4096));
+  }
+
+  {
+    // OPEN_EXISTING with write access is permitted on write-protected mounts;
+    // mutating IRP_MJ_SET_INFORMATION classes must still be rejected.
+    auto rw_h = CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, kShareAll,
+                                OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED);
+    ASSERT_TRUE(rw_h.ok()) << FormatWin32Error(rw_h.error);
+    const auto eof_res = SetEndOfFileNt(rw_h.value->get(), 1024);
+    EXPECT_EQ(eof_res.status, STATUS_MEDIA_WRITE_PROTECTED)
+        << FormatNtStatus(eof_res.status);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies non-zero NT_SUCCESS SetFileDisposition replies on non-root files
+// normalize to STATUS_INVALID_PARAMETER without altering
+// DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_DELETE_ON_CLOSE (dokan/setfile.c
+// leaves Operation.Delete.DeletePending zero when status != STATUS_SUCCESS).
+TEST(FileInfoSuite,
+     NonZeroNtSuccessDispositionReplyNormalizedAndPreservesState) {
+  constexpr NTSTATUS kStatusObjectNameExists =
+      static_cast<NTSTATUS>(0x40000000L);
+  static_assert(fstest::nt::NtSuccess(kStatusObjectNameExists));
+  constexpr DWORD kAccess = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const uint32_t build = fstest::core::GetOsInfo().build;
+  auto fs = ControllableFs::Create(L"DispNonZeroOk");
+  fs->SeedFile(L"\\disp_nz.bin", {1u, 2u, 3u});
+  fs->SeedFile(L"\\doc_nz.bin", {4u, 5u, 6u});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(MountLocal(&mount, fs, /*extra_options=*/0, timeout_ms, &error))
+      << error;
+
+  ScopedClearHooks clear_hooks(fs);
+  auto hook = std::make_shared<DispositionHookState>();
+  hook->self_pid = ::GetCurrentProcessId();
+  hook->override_status.store(kStatusObjectNameExists,
+                              std::memory_order_release);
+  fs->SetHook(FsOp::kSetDisposition, [hook](const OpContext &ctx,
+                                            NTSTATUS *status_out) {
+    if (ctx.file_info == nullptr ||
+        ctx.file_info->ProcessId != hook->self_pid) {
+      return false;
+    }
+    hook->calls.fetch_add(1, std::memory_order_acq_rel);
+    if (hook->override_active.load(std::memory_order_acquire)) {
+      *status_out = hook->override_status.load(std::memory_order_acquire);
+      return true;
+    }
+    return false;
+  });
+
+  const std::wstring path = mount.Path(L"disp_nz.bin");
+  {
+    auto h = CreateWin32File(path, kAccess, kShareAll, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL);
+    ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+
+    // Setting delete-pending with a non-zero NT_SUCCESS reply fails and leaves
+    // DeletePending false.
+    hook->override_active.store(true, std::memory_order_release);
+    int before = hook->calls.load(std::memory_order_acquire);
+    EXPECT_EQ(SetDisposition(h.value->get(), true).status,
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(hook->calls.load(std::memory_order_acquire), before + 1);
+    ExpectDeletePending(h.value->get(), false);
+
+    if (build >= fstest::core::kBuildWin10_1709) {
+      before = hook->calls.load(std::memory_order_acquire);
+      EXPECT_EQ(
+          SetDispositionEx(h.value->get(), fstest::nt::kFileDispositionDelete)
+              .status,
+          STATUS_INVALID_PARAMETER);
+      EXPECT_EQ(hook->calls.load(std::memory_order_acquire), before + 1);
+      ExpectDeletePending(h.value->get(), false);
+    }
+
+    // Mark delete-pending normally, then attempt to clear it with a non-zero
+    // NT_SUCCESS reply; DOKAN_FCB_STATE_DELETE_PENDING must remain set.
+    hook->override_active.store(false, std::memory_order_release);
+    ASSERT_EQ(SetDisposition(h.value->get(), true).status, STATUS_SUCCESS);
+    ExpectDeletePending(h.value->get(), true);
+
+    hook->override_active.store(true, std::memory_order_release);
+    before = hook->calls.load(std::memory_order_acquire);
+    EXPECT_EQ(SetDisposition(h.value->get(), false).status,
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(hook->calls.load(std::memory_order_acquire), before + 1);
+    ExpectDeletePending(h.value->get(), true);
+    hook->override_active.store(false, std::memory_order_release);
+  }
+  ExpectPathExists(path, false);
+
+  if (build >= fstest::core::kBuildWin10_1809) {
+    // Clearing FILE_DISPOSITION_ON_CLOSE with a non-zero NT_SUCCESS reply must
+    // fail with STATUS_INVALID_PARAMETER and retain DOKAN_DELETE_ON_CLOSE.
+    const std::wstring doc_path = mount.Path(L"doc_nz.bin");
+    {
+      auto h =
+          CreateWin32File(doc_path, kAccess, kShareAll, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE);
+      ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+      hook->override_active.store(true, std::memory_order_release);
+      const int before = hook->calls.load(std::memory_order_acquire);
+      EXPECT_EQ(
+          SetDispositionEx(h.value->get(), fstest::nt::kFileDispositionOnClose)
+              .status,
+          STATUS_INVALID_PARAMETER);
+      EXPECT_EQ(hook->calls.load(std::memory_order_acquire), before + 1);
+      hook->override_active.store(false, std::memory_order_release);
+    }
+    ExpectPathExists(doc_path, false);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

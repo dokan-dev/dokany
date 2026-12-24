@@ -263,6 +263,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\sys\abi_static_asserts.c" />
+    <ClCompile Include="..\sys\core\path_rules.c" />
     <ClCompile Include="..\sys\core\wire_validate.c" />
     <ClCompile Include="access.c" />
     <ClCompile Include="cleanup.c" />
@@ -292,6 +293,7 @@
     <ClInclude Include="..\sys\core\core_types.h" />
     <ClInclude Include="..\sys\core\create_rules.h" />
     <ClInclude Include="..\sys\core\fileinfo_rules.h" />
+    <ClInclude Include="..\sys\core\path_rules.h" />
     <ClInclude Include="..\sys\core\wire_validate.h" />
     <ClInclude Include="dokan.h" />
     <ClInclude Include="dokanc.h" />

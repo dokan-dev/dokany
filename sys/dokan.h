@@ -1044,9 +1044,10 @@ typedef struct _DokanContextControlBlock {
   // Locking: Modified with the *FCB* lock held.
   LIST_ENTRY NextCCB;
 
-  // Locking: 64-bit interlocked access (read in DokanQueryDirectory, written on
-  // the pull thread in DokanCompleteDirectoryControl without
-  // Fcb->MainResource).
+  // Locking: 64-bit interlocked access (read in DokanQueryDirectory, written
+  // without Fcb->MainResource in DokanCompleteDirectoryControl and on
+  // cancel/timeout/unmount in DokanRewindDirectoryCursorOnCanceledRestart at
+  // <= DISPATCH_LEVEL).
   ULONG64 Context;
 
   // Locking: Plain 64-bit load/store (not interlocked; read in dispatch and
@@ -1697,6 +1698,13 @@ VOID DokanEventNotification(__inout PDokanDCB Dcb,
 
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo);
+
+// Rewinds Ccb->Context to 0 when a pended SL_RESTART_SCAN (without
+// SL_INDEX_SPECIFIED) IRP_MN_QUERY_DIRECTORY is canceled or timed out after
+// registration. Safe at <= DISPATCH_LEVEL without Fcb->MainResource.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanRewindDirectoryCursorOnCanceledRestart(
+        _In_ const IO_STACK_LOCATION *IrpSp);
 
 VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo);

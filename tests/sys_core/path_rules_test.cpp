@@ -570,6 +570,14 @@ TEST(PathRulesTest, ParentSpanHandlesRootTrailingSlashesAndNonAscii) {
   EXPECT_EQ(out, u"\\a");
   ASSERT_TRUE(parent(u"\\a\\b\\\\", &out));
   EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\a\\\\b", &out));
+  EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\a\\\\\\b\\\\", &out));
+  EXPECT_EQ(out, u"\\a");
+  ASSERT_TRUE(parent(u"\\\\b", &out));
+  EXPECT_EQ(out, u"\\");
+  ASSERT_TRUE(parent(u"\\\\\\b", &out));
+  EXPECT_EQ(out, u"\\");
   ASSERT_TRUE(parent(u"\\dir\\sub\\leaf.txt", &out));
   EXPECT_EQ(out, u"\\dir\\sub");
 

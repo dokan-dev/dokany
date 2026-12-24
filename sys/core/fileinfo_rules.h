@@ -105,7 +105,7 @@ bool DokanCoreValidateDisposition(bool is_ex, uint32_t raw_flags,
                                   bool fcb_delete_pending,
                                   DOKAN_CORE_DISPOSITION_DECISION *out);
 
-// Validates FilePositionInformation.CurrentByteOffset per [MS-FSA] 2.1.5.15.11:
+// Validates FilePositionInformation.CurrentByteOffset per [MS-FSA] 2.1.5.15.10:
 // rejects negative offsets and, when `no_intermediate_buffering` is true and
 // `sector_size > 0`, offsets that are not an integer multiple of `sector_size`,
 // returning DOKAN_CORE_STATUS_INVALID_PARAMETER.

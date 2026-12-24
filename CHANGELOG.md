@@ -350,6 +350,116 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Library / Testing - Fix file-information, directory-cursor,
+  create-path, and alternate-stream filename edge cases with no public ABI
+  change (#1411, #1629, #1640, #1648):
+  - Move `DokanHasOpenDescendantFcb` into `DokanPrepareRenameDispatch`
+    (`sys/fileinfo.c`) after rename-input validation and the volume-root guard
+    and before `FlushAllCachedFcb`, so invalid `FileRenameInformationEx` flags
+    return `STATUS_NOT_SUPPORTED` instead of `STATUS_ACCESS_DENIED` on
+    directories with open descendants (#1640).
+  - Normalize non-zero `NT_SUCCESS` `FileDispositionInformation(Ex)` replies to
+    `STATUS_INVALID_PARAMETER` in `DokanCompleteDispositionInformation`
+    (`sys/fileinfo.c`), after the `FO_CLEANUP_COMPLETE` (`STATUS_FILE_CLOSED`)
+    and volume-root (`STATUS_CANNOT_DELETE`) guards, preserving
+    `DOKAN_FCB_STATE_DELETE_PENDING` and `DOKAN_DELETE_ON_CLOSE`.
+  - Exempt `FilePositionInformation` from the `IS_DEVICE_READ_ONLY` gate in
+    `DokanDispatchMajorFunction` (`sys/dispatch.c`) so overlapped handles on
+    `DOKAN_OPTION_WRITE_PROTECT` mounts can update
+    `FileObject->CurrentByteOffset` like synchronous handles.
+  - Rewind `DokanCCB::Context` to 0 when a pended `SL_RESTART_SCAN` (without
+    `SL_INDEX_SPECIFIED`) `IRP_MN_QUERY_DIRECTORY` is canceled or timed out via
+    non-paged `DokanRewindDirectoryCursorOnCanceledRestart` (`sys/directory.c`,
+    `sys/dokan.h`, `sys/event.c`, `sys/notification.c`), matching failed
+    completions without rewinding on synchronous registration failure (#1411).
+  - Require `Length >= 2 * sizeof(WCHAR)` before checking a leading `\\` in
+    `DokanDispatchCreate`, and reject empty, odd-length, `NULL`, or unrooted
+    names when `RelatedFileName == NULL` (plus unrooted results after
+    `DokanStripUncPrefix`) in `DokanBuildCreateFileName` (`sys/create.c`).
+  - Trim repeated trailing backslashes in `DokanCoreParentSpan`
+    (`sys/core/path_rules.c`) so non-root parent spans never end with `\`.
+  - Canonicalize `:$DATA` and `::$DATA` stream aliases in internal
+    `dokan/dokan_filename.{h,c}` when `DOKAN_OPTION_ALT_STREAM` is set (reusing
+    `DokanCoreTrimDefaultDataStream`), so handles opened through either alias
+    share one name slot and post-create callbacks (`ReadFile`, `Cleanup`,
+    `CloseFile`, and others) receive the canonical name without the `:$DATA` /
+    `::$DATA` suffix while `ZwCreateFile` still receives the raw `fileName`.
+    Keep stream-source renames from relocating descendants and restrict
+    stream-source or stream-target renames to exact-slot displacement (matching
+    `sys/util/fcb.c`), leaving sibling streams and non-`$DATA` stream types
+    such as `\d:$I30:$INDEX_ALLOCATION` active.
+  - Fix the `[MS-FSA]` `2.1.5.15.10` citation on `DokanCoreValidatePositionInfo`
+    (`sys/core/fileinfo_rules.h`) and replace dead `[ms-fsa-rename]` and
+    `[ms-fscc-fileinfo]` links in `tests/fstest/CONFORMANCE_GAPS.md`.
+  - Add regression tests for the fixes above, plus batched odd-`WCHAR`
+    directory `SearchPattern` framing, 0-byte and undersized
+    `FSCTL_REQUEST_OPLOCK` buffers (#1629), and `> 65534`-byte relative
+    `NtCreateFile` paths in `tests/fstest/` (#1648).
+- Kernel - Validate user-mode `FILE_*_DIR_INFORMATION` reply chains via
+  `DokanCoreValidateDirEntryChain` (`sys/core/wire_validate.{h,c}`,
+  `sys/directory.c`) before copying into caller buffers, rejecting bad offsets,
+  alignment, `FileNameLength`, `ShortNameLength`, unsupported classes, and
+  zero-length replies while keeping truncated single-entry
+  `STATUS_BUFFER_OVERFLOW` replies (#1633, #1401, #1409).
+- Kernel - Avoid unlocked `Fcb->FileName` reads in `DOKAN_EVENT_DEBUG_LOCK`
+  contention warnings, evict GC-queued conflicting rename targets in
+  `DokanDetachConflictingRenameTargetLocked` before locking the source FCB, and
+  clear `fileObject->FsContext2` consistently after `DokanFreeCCB` in
+  `DokanDispatchClose` (#1626, #1401).
+- Kernel - Reject non-directory `IRP_MN_QUERY_DIRECTORY` handles and malformed
+  or oversized search patterns before MDL allocation, synchronize one-time
+  `DokanCCB::SearchPattern` latching under `Fcb->MainResource`, map completion
+  output buffers through `GetOutputBuffer`, and update `DokanCCB::Context` with
+  64-bit interlocked operations without `Fcb->MainResource`
+  (#1622, #1158, #1411).
+- Kernel - Serialize `DokanNotifyChangeDirectory` under `Vcb->Resource` and
+  `Fcb->MainResource` against unmount, `FO_CLEANUP_COMPLETE`, and
+  delete-pending state, and update post-create `FileObject->Flags`
+  (`FO_CLEANUP_COMPLETE`, `FO_FILE_MODIFIED`) atomically via `InterlockedOr`
+  (#1620, #1451).
+- Kernel - Enforce image and data section checks, checked cache flush/purge
+  (`DokanFlushAndPurgeFcbChecked`), in-flight destructive-create serialization
+  against section creation and concurrent writes, EOF reconciliation, and
+  directory change notifications for `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`, and
+  `FILE_SUPERSEDE` (#1619, #1338, #1554).
+- Kernel - Harden `DokanCompleteQuerySecurity` (skip MDL mapping on overflow
+  and short replies, reject 0-byte, invalid self-relative, and non-zero
+  `NT_SUCCESS` replies with `STATUS_INVALID_PARAMETER`, and return
+  `STATUS_INSUFFICIENT_RESOURCES` on `NULL` MDL mapping) and validate or
+  convert `SECURITY_DESCRIPTOR` inputs (including absolute descriptors via
+  `RtlAbsoluteToSelfRelativeSD`) in `DokanDispatchSetSecurity`
+  (#1612, #1381, #1401).
+- Kernel - Track per-CCB `ShareAccessAdded` ownership and commit
+  `IoSetShareAccess` / `IoUpdateShareAccess` only after oplock checks finish
+  synchronously, preventing double-counting on oplock-break retry and
+  `IoRemoveShareAccess` underflow on canceled parked creates (#1611, #1456).
+- Kernel - Preserve bounded FIFO fairness in `DokanPullEventsLocked` by stopping
+  when the next queued event does not fit a non-empty batch, unify reply-batch
+  framing in `DokanCoreStepReplyBatch`, and add `DokanCorePlanUtf16Append` for
+  `AppendVarSizeOutputString` (#1608, #1409, #1573).
+- Kernel - Always pass `Fcb->UncleanCount` for exclusive oplock requests
+  regardless of `DOKAN_OPTION_FILELOCK_USER_MODE`, make `DokanOplockComplete`
+  non-paged and recheck `FsRtlCheckLockForReadAccess` on resumed non-paging
+  reads, release byte-range locks before `DokanCheckOplock` in
+  `DokanExecuteCleanup`, and reject `IRP_MN_LOCK` once `FO_CLEANUP_COMPLETE` is
+  set (#1605).
+- Kernel - Count only expired pending IRPs toward pre-keepalive unmount, keep
+  `FSCTL_RESET_TIMEOUT` from overriding canceled or async-failed
+  `IRP_MJ_CREATE` entries, drain forced cancels and async failures promptly
+  after sleep-resume clock jumps, and extract 64-bit sweep classification and
+  timer math into `sys/core/irp_math.{h,c}` (#1603, #1409, #1497).
+- Kernel - Rewrite user-mode `STATUS_PENDING` replies in
+  `DokanDispatchCompletion` instead of stranding detached IRPs, release
+  `DOKAN_MDL_ALLOCATED` MDLs symmetrically via `DokanFreeAllocatedMdl`
+  (preserving `RequestFlags` across `DokanOplockComplete`), and pass `NULL`
+  `WaitBlockArray` in `NotificationThread` to drop its pool allocation and OOM
+  exit path (#1602).
+- Kernel - Complete `Irp` when `DokanBuildRequestContext` fails, catch expected
+  exceptions inside `DokanDispatchRequest` so each IRP completes once in
+  `__finally` before releasing the VCB open reference, preserve `ExceptionCode`
+  for non-VCB Dokan devices in `DokanExceptionHandler`, and release
+  `Fcb->MainResource` in `__finally` if `FsRtlNotifyFullChangeDirectory` raises
+  (#1594).
 - Kernel / Testing - Work around Windows Filter Manager (`fltMgr.sys` prior to
   `10.0.26100.7019`, including builds `14393`, `17763`, `19041`, `22621`, and
   unpatched `26100.1742`) waiting with `Irp = NULL` on synchronized pending IRPs

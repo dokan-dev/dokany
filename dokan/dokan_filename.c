@@ -25,11 +25,15 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <wchar.h>
 
+#include "core/path_rules.h"
+
 #define DOKAN_FILENAME_BUCKET_MASK (DOKAN_FILENAME_BUCKET_COUNT - 1u)
 _Static_assert(DOKAN_FILENAME_BUCKET_COUNT > 0 &&
                    (DOKAN_FILENAME_BUCKET_COUNT &
                     (DOKAN_FILENAME_BUCKET_COUNT - 1)) == 0,
                "DOKAN_FILENAME_BUCKET_COUNT must be a power of two");
+_Static_assert(sizeof(WCHAR) == sizeof(uint16_t),
+               "WCHAR must be a 16-bit UTF-16 code unit");
 #define DOKAN_FNV1A_OFFSET_BASIS 2166136261u
 #define DOKAN_FNV1A_PRIME 16777619u
 
@@ -60,7 +64,8 @@ static WCHAR FoldChar(const DOKAN_FILENAME_TABLE *Table, WCHAR Ch) {
   return Table->CaseSensitive ? Ch : Table->UpcaseFn(Ch);
 }
 
-static VOID NormalizePathSlice(LPCWSTR FileName, LPCWSTR *OutStart,
+static VOID NormalizePathSlice(const DOKAN_FILENAME_TABLE *Table,
+                               LPCWSTR FileName, LPCWSTR *OutStart,
                                size_t *OutLength) {
   LPCWSTR start = FileName;
   size_t len = wcslen(start);
@@ -70,6 +75,13 @@ static VOID NormalizePathSlice(LPCWSTR FileName, LPCWSTR *OutStart,
   }
   while (len > 1 && start[len - 1] == L'\\') {
     --len;
+  }
+  if (Table->UseAltStream && len > 0 && len <= SIZE_MAX / sizeof(uint16_t)) {
+    // Match kernel FCB keying (sys/create.c and sys/fileinfo.c) so :$DATA and
+    // ::$DATA aliases share one slot across renames.
+    len = DokanCoreTrimDefaultDataStream((const uint16_t *)start,
+                                         len * sizeof(uint16_t)) /
+          sizeof(uint16_t);
   }
   *OutStart = start;
   *OutLength = len;
@@ -321,13 +333,65 @@ static BOOL CollectDescendantUpdatesLocked(
   return TRUE;
 }
 
+typedef enum _DOKAN_DISPLACE_MODE {
+  DOKAN_DISPLACE_NONE = 0,
+  DOKAN_DISPLACE_EXACT,
+  DOKAN_DISPLACE_SUBTREE,
+} DOKAN_DISPLACE_MODE;
+
+static BOOL IsSameFileStreamToDefault(const DOKAN_FILENAME_TABLE *Table,
+                                      const DOKAN_SHARED_FILENAME *OldStr,
+                                      const DOKAN_SHARED_FILENAME *NewStr) {
+  return wmemchr(NewStr->Buffer, L':', NewStr->Length) == NULL &&
+         IsDescendantPath(Table, OldStr, NewStr) &&
+         OldStr->Buffer[NewStr->Length] == L':';
+}
+
+static DOKAN_DISPLACE_MODE SelectRenameScope(
+    const DOKAN_FILENAME_TABLE *Table, const DOKAN_SHARED_FILENAME *OldStr,
+    const DOKAN_SHARED_FILENAME *NewStr, BOOL SameKey, BOOL Replaced,
+    BOOL *OutRelocateDescendants) {
+  const BOOL oldHasColon =
+      wmemchr(OldStr->Buffer, L':', OldStr->Length) != NULL;
+  const BOOL newHasColon =
+      wmemchr(NewStr->Buffer, L':', NewStr->Length) != NULL;
+  // Moving a file's default stream to a named stream (\f -> \f:s) renames only
+  // that stream; sibling alternate streams (\f:other) stay untouched.
+  const BOOL isDefaultStreamRename = !oldHasColon &&
+                                     IsDescendantPath(Table, NewStr, OldStr) &&
+                                     NewStr->Buffer[OldStr->Length] == L':';
+
+  BOOL skipDescendants = isDefaultStreamRename;
+  BOOL displaceExact = FALSE;
+  if (Table->UseAltStream) {
+    // All :$DATA aliases already share one slot, so match sys/util/fcb.c:
+    // stream-source renames never relocate descendants (such as
+    // \d:$I30:$INDEX_ALLOCATION under \d:$I30), and stream-source or
+    // stream-target renames displace only the exact target slot.
+    skipDescendants = skipDescendants || oldHasColon;
+    displaceExact = oldHasColon || newHasColon;
+  } else if (IsSameFileStreamToDefault(Table, OldStr, NewStr)) {
+    skipDescendants = TRUE;
+    displaceExact = TRUE;
+  }
+
+  *OutRelocateDescendants = !Replaced && !skipDescendants;
+  if (SameKey && !Replaced) {
+    return DOKAN_DISPLACE_NONE;
+  }
+  return displaceExact ? DOKAN_DISPLACE_EXACT : DOKAN_DISPLACE_SUBTREE;
+}
+
 static VOID ApplyRenameUpdatesLocked(PDOKAN_FILENAME_TABLE Table,
                                      PDOKAN_FILENAME_SLOT RootSlot,
                                      PDOKAN_SHARED_FILENAME NewRootStr,
-                                     UINT32 NewRootHash, BOOL SameKey,
+                                     UINT32 NewRootHash,
+                                     DOKAN_DISPLACE_MODE DisplaceMode,
                                      DOKAN_RENAME_UPDATE *Updates,
                                      size_t UpdateCount) {
-  if (!SameKey || RootSlot->Replaced) {
+  if (DisplaceMode == DOKAN_DISPLACE_EXACT) {
+    DisplaceOccupantLocked(Table, RootSlot, NewRootStr, NewRootHash);
+  } else if (DisplaceMode == DOKAN_DISPLACE_SUBTREE) {
     DisplaceTargetSubtreeLocked(Table, RootSlot, NewRootStr, NewRootHash);
   }
   if (!RootSlot->Replaced) {
@@ -369,7 +433,7 @@ static VOID ApplyRenameUpdatesLocked(PDOKAN_FILENAME_TABLE Table,
 }
 
 VOID DokanFilenameTableInit(PDOKAN_FILENAME_TABLE Table, BOOL CaseSensitive,
-                            DOKAN_UPCASE_WCHAR_FN UpcaseFn) {
+                            BOOL UseAltStream, DOKAN_UPCASE_WCHAR_FN UpcaseFn) {
   if (Table == NULL) {
     return;
   }
@@ -379,6 +443,7 @@ VOID DokanFilenameTableInit(PDOKAN_FILENAME_TABLE Table, BOOL CaseSensitive,
   }
   InitializeListHead(&Table->AllSlots);
   Table->CaseSensitive = CaseSensitive != FALSE;
+  Table->UseAltStream = UseAltStream != FALSE;
   Table->UpcaseFn = UpcaseFn != NULL ? UpcaseFn : &DefaultUpcaseWchar;
 }
 
@@ -405,7 +470,7 @@ DokanFilenameTablePrepare(const DOKAN_FILENAME_TABLE *Table, LPCWSTR FileName) {
   }
   LPCWSTR start = NULL;
   size_t len = 0;
-  NormalizePathSlice(FileName, &start, &len);
+  NormalizePathSlice(Table, FileName, &start, &len);
   if (len == 0) {
     return NULL;
   }
@@ -520,7 +585,7 @@ BOOL DokanFilenameTableRename(PDOKAN_FILENAME_TABLE Table,
 
   LPCWSTR newStart = NULL;
   size_t newLen = 0;
-  NormalizePathSlice(NewFileName, &newStart, &newLen);
+  NormalizePathSlice(Table, NewFileName, &newStart, &newLen);
   if (newLen == 0 || IsVolumeRootSlice(newStart, newLen)) {
     return FALSE;
   }
@@ -554,21 +619,18 @@ BOOL DokanFilenameTableRename(PDOKAN_FILENAME_TABLE Table,
       Slot->Hash == newHash &&
       SlicesEqualFolded(Table, oldRootStr->Buffer, oldRootStr->Length,
                         newStr->Buffer, newStr->Length);
-  const BOOL oldHasColon =
-      wmemchr(oldRootStr->Buffer, L':', oldRootStr->Length) != NULL;
-  // Moving a file's default stream to a named stream (\f -> \f:s) renames only
-  // that stream; sibling alternate streams (\f:other) stay untouched.
-  const BOOL isDefaultStreamRename =
-      !oldHasColon && IsDescendantPath(Table, newStr, oldRootStr) &&
-      newStr->Buffer[oldRootStr->Length] == L':';
+  BOOL relocateDescendants = FALSE;
+  const DOKAN_DISPLACE_MODE displaceMode = SelectRenameScope(
+      Table, oldRootStr, newStr, sameKey, Slot->Replaced, &relocateDescendants);
   size_t relocPrefixLen = newStr->Length;
-  if (oldHasColon) {
+  if (relocateDescendants &&
+      wmemchr(oldRootStr->Buffer, L':', oldRootStr->Length) != NULL) {
     size_t secondColonIdx = 0;
     if (FindNthChar(newStr->Buffer, newStr->Length, L':', 2, &secondColonIdx)) {
       relocPrefixLen = secondColonIdx;
     }
   }
-  if (!Slot->Replaced && !isDefaultStreamRename &&
+  if (relocateDescendants &&
       !CollectDescendantUpdatesLocked(Table, Slot, oldRootStr, newStr,
                                       relocPrefixLen, &updates, &updateCount)) {
     ReleaseSRWLockExclusive(&Table->Lock);
@@ -576,7 +638,7 @@ BOOL DokanFilenameTableRename(PDOKAN_FILENAME_TABLE Table,
     return FALSE;
   }
 
-  ApplyRenameUpdatesLocked(Table, Slot, newStr, newHash, sameKey, updates,
+  ApplyRenameUpdatesLocked(Table, Slot, newStr, newHash, displaceMode, updates,
                            updateCount);
   ReleaseSRWLockExclusive(&Table->Lock);
 

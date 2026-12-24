@@ -10335,5 +10335,515 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(aliased_mount.Unmount(timeout_ms, &error)) << error;
 }
 
+void VerifyRequestOplockRejectsShortBuffers(HANDLE handle, DWORD timeout_ms) {
+  REQUEST_OPLOCK_INPUT_BUFFER valid_in{};
+  valid_in.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  valid_in.StructureLength = sizeof(valid_in);
+  valid_in.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
+  valid_in.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+
+  std::array<uint8_t, sizeof(REQUEST_OPLOCK_INPUT_BUFFER) - 1u> short_in{};
+  std::memcpy(short_in.data(), &valid_in, short_in.size());
+  std::array<uint8_t, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)> full_out{};
+  std::array<uint8_t, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER) - 1u> short_out{};
+
+  struct BufferCase {
+    const char *label;
+    const void *in_ptr;
+    ULONG in_len;
+    void *out_ptr;
+    ULONG out_len;
+  };
+  const std::array<BufferCase, 5> cases = {{
+      {"zero_in_zero_out", nullptr, 0u, nullptr, 0u},
+      {"zero_in_full_out", nullptr, 0u, full_out.data(),
+       static_cast<ULONG>(full_out.size())},
+      {"short_in_full_out", short_in.data(),
+       static_cast<ULONG>(short_in.size()), full_out.data(),
+       static_cast<ULONG>(full_out.size())},
+      {"valid_in_zero_out", &valid_in, static_cast<ULONG>(sizeof(valid_in)),
+       nullptr, 0u},
+      {"valid_in_short_out", &valid_in, static_cast<ULONG>(sizeof(valid_in)),
+       short_out.data(), static_cast<ULONG>(short_out.size())},
+  }};
+
+  for (const BufferCase &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    full_out.fill(0xA5u);
+    short_out.fill(0xA5u);
+    const FsctlOutcome res =
+        SendFsctlBounded(handle, FSCTL_REQUEST_OPLOCK, tc.in_ptr, tc.in_len,
+                         tc.out_ptr, tc.out_len, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_BUFFER_TOO_SMALL)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+    EXPECT_TRUE(std::all_of(full_out.begin(), full_out.end(),
+                            [](uint8_t b) { return b == 0xA5u; }));
+    EXPECT_TRUE(std::all_of(short_out.begin(), short_out.end(),
+                            [](uint8_t b) { return b == 0xA5u; }));
+  }
+}
+
+// Verifies FSCTL_REQUEST_OPLOCK rejects 0-byte and undersized input/output
+// buffers with STATUS_BUFFER_TOO_SMALL (including on Debug builds without
+// triggering a NULL SystemBuffer assertion) on both file and directory handles.
+TEST(IoctlSecurityAndBoundsSuite,
+     RequestOplockRejectsZeroAndUndersizedBuffers) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"OplockBoundsVol");
+  fs->SeedFile(L"\\oplock_file.bin", {'a', 'b', 'c'});
+  fs->SeedDirectory(L"\\oplock_dir");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  constexpr DWORD kShare =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  {
+    SCOPED_TRACE("file");
+    fstest::core::UniqueHandle file_h(::CreateFileW(
+        mount.Path(L"oplock_file.bin").c_str(), GENERIC_READ, kShare, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(file_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    VerifyRequestOplockRejectsShortBuffers(file_h.get(), timeout_ms);
+  }
+  {
+    SCOPED_TRACE("directory");
+    fstest::core::UniqueHandle dir_h(::CreateFileW(
+        mount.Path(L"oplock_dir").c_str(), FILE_READ_ATTRIBUTES, kShare,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(dir_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    VerifyRequestOplockRejectsShortBuffers(dir_h.get(), timeout_ms);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr UCHAR kIrpMnQueryDirectory = 0x01;
+constexpr ULONG64 kOddPatDirContextBase = 0x5100u;
+
+bool CreateMatchesExactName(const EVENT_CONTEXT *ev, ULONG ev_len,
+                            std::wstring_view expected) {
+  if (ev->MajorFunction != kIrpMjCreate) {
+    return false;
+  }
+  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  const ULONG name_len = ev->Operation.Create.FileNameLength;
+  if (create_off > ev_len || name_off > ev_len - create_off ||
+      name_len > ev_len - create_off - name_off ||
+      name_len != expected.size() * sizeof(wchar_t)) {
+    return false;
+  }
+  const auto *raw = reinterpret_cast<const uint8_t *>(ev);
+  return std::memcmp(raw + create_off + name_off, expected.data(), name_len) ==
+         0;
+}
+
+bool OpenRawDirWhilePumping(RawDriverSession *session,
+                            const std::wstring &nt_prefix,
+                            const std::wstring &rel_name, ULONG64 dir_ctx,
+                            DWORD timeout_ms, SharedHandle *out_handle) {
+  HANDLE disk = session->disk_handle();
+  auto opened = std::make_shared<fstest::core::UniqueHandle>();
+  auto status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+  const std::wstring full_path = nt_prefix + rel_name;
+  if (!worker.Start([full_path, opened, status] {
+        auto res =
+            OpenNtObject(full_path, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+        status->store(res.status, std::memory_order_release);
+        if (res.ok()) {
+          *opened = std::move(*res.value);
+        }
+      })) {
+    return false;
+  }
+
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0u);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (::GetTickCount64() < deadline) {
+    if (worker.Join(0)) {
+      stop_guard.released = true;
+      *out_handle = opened;
+      return fstest::nt::NtSuccess(status->load(std::memory_order_acquire));
+    }
+    const FsctlOutcome pull = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), buf.data(),
+        static_cast<ULONG>(buf.size()), timeout_ms);
+    if (!pull.ok()) {
+      return false;
+    }
+    if (pull.information == 0) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    ForEachPulledEvent(
+        buf, pull.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+          if (CreateMatchesExactName(ev, ev_len, rel_name)) {
+            EVENT_INFORMATION reply = MakeSimpleReply(
+                ev->SerialNumber, STATUS_SUCCESS, dir_ctx, kFileOpened);
+            reply.Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+            static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                               &reply, sizeof(reply), nullptr,
+                                               0, timeout_ms));
+            return;
+          }
+          ReplyToIncidentalEvent(disk, ev, timeout_ms);
+        });
+  }
+  return false;
+}
+
+void VerifyDirPatternFramePadding(const uint8_t *frame,
+                                  const EVENT_CONTEXT *ctx,
+                                  const std::array<std::wstring, 3> &patterns,
+                                  std::array<bool, 3> *matched,
+                                  bool *matched_padded) {
+  if (ctx->MajorFunction != kIrpMjDirectoryControl ||
+      ctx->MinorFunction != kIrpMnQueryDirectory ||
+      ctx->Context < kOddPatDirContextBase ||
+      ctx->Context >= kOddPatDirContextBase + patterns.size()) {
+    return;
+  }
+  const size_t idx = static_cast<size_t>(ctx->Context - kOddPatDirContextBase);
+  const std::wstring &expected = patterns[idx];
+  const size_t base_off =
+      offsetof(EVENT_CONTEXT, Operation.Directory.SearchPatternBase);
+  const ULONG pat_off = ctx->Operation.Directory.SearchPatternOffset;
+  const ULONG pat_len = ctx->Operation.Directory.SearchPatternLength;
+  EXPECT_EQ(pat_off, 0u);
+  ASSERT_LE(base_off, ctx->Length);
+  ASSERT_LE(pat_off, ctx->Length - base_off);
+  ASSERT_LE(pat_len, ctx->Length - base_off - pat_off);
+  ASSERT_EQ(pat_len, expected.size() * sizeof(wchar_t));
+  EXPECT_EQ(std::memcmp(frame + base_off + pat_off, expected.data(), pat_len),
+            0);
+
+  const size_t unpadded_alloc = sizeof(EVENT_CONTEXT) + pat_len;
+  EXPECT_NE(unpadded_alloc % 8u, 0u);
+  EXPECT_EQ(ctx->Length, (unpadded_alloc + 7u) & ~size_t{7u});
+  for (size_t pad = base_off + pat_off + pat_len; pad < ctx->Length; ++pad) {
+    EXPECT_EQ(frame[pad], 0u) << "Non-zero padding byte at offset " << pad;
+  }
+  (*matched)[idx] = true;
+  *matched_padded = true;
+}
+
+void VerifyDirPatternBatch(const std::vector<uint8_t> &buf, ULONG_PTR bytes,
+                           const std::array<std::wstring, 3> &patterns,
+                           std::array<bool, 3> *matched,
+                           bool *saw_padded_nonfinal_in_multiframe) {
+  EXPECT_EQ(bytes % 8u, 0u);
+  size_t offset = 0;
+  size_t batch_frames = 0;
+  bool saw_padded_nonfinal = false;
+  while (offset < bytes) {
+    ASSERT_EQ(offset % 8u, 0u);
+    ASSERT_GE(bytes - offset, sizeof(EVENT_CONTEXT));
+    const auto *ctx =
+        reinterpret_cast<const EVENT_CONTEXT *>(buf.data() + offset);
+    ASSERT_GE(ctx->Length, sizeof(EVENT_CONTEXT));
+    ASSERT_LE(ctx->Length, bytes - offset);
+    ASSERT_EQ(ctx->Length % 8u, 0u);
+    ++batch_frames;
+    bool matched_padded = false;
+    VerifyDirPatternFramePadding(buf.data() + offset, ctx, patterns, matched,
+                                 &matched_padded);
+    offset += ctx->Length;
+    if (matched_padded && offset < bytes) {
+      saw_padded_nonfinal = true;
+    }
+  }
+  if (batch_frames >= 2u && saw_padded_nonfinal) {
+    *saw_padded_nonfinal_in_multiframe = true;
+  }
+}
+
+void ReplyDirPatternBatch(HANDLE disk, const std::vector<uint8_t> &buf,
+                          ULONG_PTR bytes, DWORD timeout_ms) {
+  ForEachPulledEvent(buf, bytes, [&](const EVENT_CONTEXT *ev, ULONG) {
+    if (ev->MajorFunction == kIrpMjDirectoryControl) {
+      const EVENT_INFORMATION reply = MakeSimpleReply(
+          ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context, 0);
+      static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                         &reply, sizeof(reply), nullptr, 0,
+                                         timeout_ms));
+      return;
+    }
+    if (ev->MajorFunction == kIrpMjCreate) {
+      const EVENT_INFORMATION reply = MakeSimpleReply(
+          ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND, ev->Context, 0);
+      static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                         &reply, sizeof(reply), nullptr, 0,
+                                         timeout_ms));
+      return;
+    }
+    ReplyToIncidentalEvent(disk, ev, timeout_ms);
+  });
+}
+
+bool RunAlignedDirPatternBatchAttempt(
+    RawDriverSession *session, const std::array<SharedHandle, 3> &dir_handles,
+    const std::array<std::wstring, 3> &patterns, DWORD timeout_ms,
+    std::array<bool, 3> *matched, bool *saw_padded_nonfinal_in_multiframe) {
+  HANDLE disk = session->disk_handle();
+  DrainIncidentalRejectingCreate(disk, timeout_ms);
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  std::array<ScopedWorker, 3> workers = {
+      ScopedWorker(timeout_ms),
+      ScopedWorker(timeout_ms),
+      ScopedWorker(timeout_ms),
+  };
+  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
+
+  for (size_t i = 0; i < patterns.size(); ++i) {
+    const SharedHandle handle = dir_handles[i];
+    const std::wstring pattern = patterns[i];
+    if (!workers[i].Start([handle, pattern] {
+          std::wstring pat_copy = pattern;
+          fstest::nt::UnicodeString pat_us =
+              fstest::nt::MakeUnicodeString(pat_copy.data(), pat_copy.size());
+          alignas(uint64_t) uint8_t out[256] = {};
+          fstest::nt::IoStatusBlock iosb{};
+          static_cast<void>(fstest::core::Ntdll().NtQueryDirectoryFile(
+              handle->get(), nullptr, nullptr, nullptr, &iosb, out,
+              static_cast<ULONG>(sizeof(out)),
+              fstest::nt::FileInfoClass::FileBothDirectoryInformation,
+              /*return_single_entry=*/TRUE, &pat_us, /*restart_scan=*/TRUE));
+        })) {
+      return false;
+    }
+  }
+  // Allow all three IRP_MN_QUERY_DIRECTORY events to queue before pulling.
+  WaitBoundedMs(50);
+
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::array<bool, 3> attempt_matched = {false, false, false};
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE * 4u, 0xCCu);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!(attempt_matched[0] && attempt_matched[1] && attempt_matched[2]) &&
+         ::GetTickCount64() < deadline) {
+    std::fill(buf.begin(), buf.end(), static_cast<uint8_t>(0xCCu));
+    const FsctlOutcome pull = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), buf.data(),
+        static_cast<ULONG>(buf.size()), timeout_ms);
+    if (!pull.ok()) {
+      ADD_FAILURE() << fstest::core::FormatNtStatus(pull.status);
+      return false;
+    }
+    if (pull.information == 0) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    VerifyDirPatternBatch(buf, pull.information, patterns, &attempt_matched,
+                          saw_padded_nonfinal_in_multiframe);
+    ReplyDirPatternBatch(disk, buf, pull.information, timeout_ms);
+    if (::testing::Test::HasFatalFailure()) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < patterns.size(); ++i) {
+    (*matched)[i] = (*matched)[i] || attempt_matched[i];
+    if (!JoinWhilePumping(disk, &workers[i], timeout_ms)) {
+      return false;
+    }
+  }
+  stop_guard.released = true;
+  return true;
+}
+
+void RunConcurrentOddSearchPatternQueries(DWORD timeout_ms) {
+  static constexpr std::array<const wchar_t *, 20> kOddNames = {
+      L"a",       L"b",       L"c",       L"d",       L"e",
+      L"f01",     L"f02",     L"f03",     L"f04",     L"f05",
+      L"g0001",   L"g0002",   L"g0003",   L"g0004",   L"g0005",
+      L"h000001", L"h000002", L"h000003", L"h000004", L"h000005",
+  };
+  auto fs = ControllableFs::Create(L"OddPatBatchVol");
+  fs->SeedDirectory(L"\\pat_dir");
+  fs->SeedFile(L"\\pat_dir\\decoy_other.txt", {'x'});
+  for (const wchar_t *name : kOddNames) {
+    fs->SeedFile(std::wstring(L"\\pat_dir\\") + name, {'k'});
+  }
+
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  cfg.extra_options = DOKAN_OPTION_ALLOW_IPC_BATCHING;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  struct QueryState {
+    std::array<fstest::core::UniqueHandle, 20> handles;
+    std::array<NTSTATUS, 20> statuses{};
+    std::array<ULONG, 20> next_offsets{};
+    std::array<std::wstring, 20> matched_names;
+  };
+  auto state = std::make_shared<QueryState>();
+  const std::wstring dir_path = mount.Path(L"pat_dir");
+  for (size_t i = 0; i < kOddNames.size(); ++i) {
+    state->statuses[i] = STATUS_UNSUCCESSFUL;
+    state->handles[i].reset(::CreateFileW(
+        dir_path.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    ASSERT_TRUE(state->handles[i].valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  // Exceed DOKAN_MAIN_PULL_THREAD_COUNT_MAX (16) while gating FsOp::kFindFiles
+  // so remaining odd-pattern queries queue into NotifyEvent and dispatch in a
+  // multi-frame batch through dokan3.dll.
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(FsOp::kFindFiles, [gate](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\PAT_DIR") {
+      gate->Enter();
+    }
+    return false;
+  });
+
+  auto barrier =
+      std::make_shared<SyncBarrier>(static_cast<int>(kOddNames.size()));
+  std::vector<ScopedWorker> workers;
+  workers.reserve(kOddNames.size());
+  GateReleaseGuard gate_guard(gate);
+  BarrierAbortGuard barrier_guard(barrier);
+
+  for (size_t i = 0; i < kOddNames.size(); ++i) {
+    workers.emplace_back(timeout_ms);
+    ASSERT_TRUE(workers.back().Start([state, barrier, i] {
+      if (!barrier->ArriveAndWait()) {
+        state->statuses[i] = STATUS_CANCELLED;
+        return;
+      }
+      std::wstring pat(kOddNames[i]);
+      fstest::nt::UnicodeString pat_us =
+          fstest::nt::MakeUnicodeString(pat.data(), pat.size());
+      alignas(uint64_t) uint8_t buf[512] = {};
+      fstest::nt::IoStatusBlock iosb{};
+      const NTSTATUS st = fstest::core::Ntdll().NtQueryDirectoryFile(
+          state->handles[i].get(), nullptr, nullptr, nullptr, &iosb, buf,
+          static_cast<ULONG>(sizeof(buf)),
+          fstest::nt::FileInfoClass::FileBothDirectoryInformation,
+          /*return_single_entry=*/FALSE, &pat_us, /*restart_scan=*/TRUE);
+      state->statuses[i] = st;
+      constexpr size_t kNameOff =
+          offsetof(fstest::nt::FileBothDirInfo, file_name);
+      if (st == STATUS_SUCCESS && iosb.information >= kNameOff) {
+        const auto *info =
+            reinterpret_cast<const fstest::nt::FileBothDirInfo *>(buf);
+        state->next_offsets[i] = info->next_entry_offset;
+        const size_t avail = iosb.information - kNameOff;
+        const size_t copy_bytes =
+            (std::min)(static_cast<size_t>(info->file_name_length), avail);
+        state->matched_names[i].assign(
+            reinterpret_cast<const wchar_t *>(buf + kNameOff),
+            copy_bytes / sizeof(wchar_t));
+      }
+    }));
+  }
+
+  ASSERT_TRUE(gate->WaitForEntries(ComputePullThreadCount(), timeout_ms));
+  WaitBoundedMs(80);
+  fs->ClearHooks();
+  gate->ReleaseAll();
+
+  for (auto &w : workers) {
+    ASSERT_TRUE(w.Join(timeout_ms));
+  }
+  for (size_t i = 0; i < kOddNames.size(); ++i) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(kOddNames[i]));
+    EXPECT_EQ(state->statuses[i], STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(state->statuses[i]);
+    EXPECT_EQ(state->next_offsets[i], 0u);
+    EXPECT_EQ(state->matched_names[i], kOddNames[i]);
+    state->handles[i].reset();
+  }
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies batched IRP_MN_QUERY_DIRECTORY frames carrying odd-WCHAR
+// SearchPattern payloads (1, 3, and 5 WCHARs) are 8-byte aligned with zeroed
+// trailing padding and exact SearchPatternLength on the raw wire, and match
+// exact filenames end-to-end through dokan3.dll under concurrent batching.
+TEST(IoctlSecurityAndBoundsSuite,
+     BatchedOddSearchPatternFramesAreAlignedAndExact) {
+  static_assert(sizeof(EVENT_CONTEXT) % 8u == 0u);
+  ASSERT_NE(fstest::core::Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  {
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    // Declare handles before session so session.Release() runs first and
+    // closing handles never blocks waiting for a stopped raw pump.
+    std::array<SharedHandle, 3> dir_handles;
+
+    RawDriverSession session;
+    ASSERT_TRUE(session.Start(slot.mount_point(),
+                              DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                              /*gc_interval_ms=*/2000, timeout_ms, &error))
+        << error;
+    ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+    const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
+    ASSERT_TRUE(arm.ok()) << fstest::core::FormatNtStatus(arm.status);
+
+    const std::wstring prefix =
+        L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+    const std::array<std::wstring, 3> dir_names = {
+        L"\\pat_dir_0", L"\\pat_dir_1", L"\\pat_dir_2"};
+    for (size_t i = 0; i < dir_names.size(); ++i) {
+      ASSERT_TRUE(OpenRawDirWhilePumping(&session, prefix, dir_names[i],
+                                         kOddPatDirContextBase + i, timeout_ms,
+                                         &dir_handles[i]));
+    }
+
+    const std::array<std::wstring, 3> patterns = {L"a", L"abc", L"abcde"};
+    std::array<bool, 3> matched = {false, false, false};
+    bool saw_padded_nonfinal_in_multiframe = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      ASSERT_TRUE(RunAlignedDirPatternBatchAttempt(
+          &session, dir_handles, patterns, timeout_ms, &matched,
+          &saw_padded_nonfinal_in_multiframe));
+      if (matched[0] && matched[1] && matched[2] &&
+          saw_padded_nonfinal_in_multiframe) {
+        break;
+      }
+    }
+
+    EXPECT_TRUE(matched[0]);
+    EXPECT_TRUE(matched[1]);
+    EXPECT_TRUE(matched[2]);
+    EXPECT_TRUE(saw_padded_nonfinal_in_multiframe);
+
+    ASSERT_TRUE(session.Release(timeout_ms));
+    for (auto &h : dir_handles) {
+      h.reset();
+    }
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(RunConcurrentOddSearchPatternQueries(timeout_ms));
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

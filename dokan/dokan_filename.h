@@ -51,20 +51,23 @@ typedef struct _DOKAN_FILENAME_SLOT DOKAN_FILENAME_SLOT, *PDOKAN_FILENAME_SLOT;
 
 /**
  * Per-mount hash table mapping normalized open paths to shared filename slots.
- * CaseSensitive and UpcaseFn are fixed at initialization for the mount
- * lifetime.
+ * CaseSensitive, UseAltStream, and UpcaseFn are fixed at initialization for
+ * the mount lifetime. When UseAltStream is TRUE, default-data-stream suffixes
+ * (:$DATA and ::$DATA) are trimmed during normalization to match kernel FCB
+ * keying.
  */
 typedef struct _DOKAN_FILENAME_TABLE {
   SRWLOCK Lock;
   LIST_ENTRY Buckets[DOKAN_FILENAME_BUCKET_COUNT];
   LIST_ENTRY AllSlots;
   BOOL CaseSensitive;
+  BOOL UseAltStream;
   DOKAN_UPCASE_WCHAR_FN UpcaseFn;
 } DOKAN_FILENAME_TABLE, *PDOKAN_FILENAME_TABLE;
 
 /** Initializes Table in place; NULL UpcaseFn selects ASCII folding. */
 VOID DokanFilenameTableInit(PDOKAN_FILENAME_TABLE Table, BOOL CaseSensitive,
-                            DOKAN_UPCASE_WCHAR_FN UpcaseFn);
+                            BOOL UseAltStream, DOKAN_UPCASE_WCHAR_FN UpcaseFn);
 
 /** Releases all remaining slots and strings after all workers have stopped. */
 VOID DokanFilenameTableDestroy(PDOKAN_FILENAME_TABLE Table);
@@ -107,11 +110,16 @@ VOID DokanFilenameStringRelease(PDOKAN_SHARED_FILENAME FileName);
 
 /**
  * Atomically updates Slot (and, for non-replaced file or directory moves,
- * active descendant and alternate-stream slots; same-file default-stream
- * renames such as \f -> \f:s update only Slot) to reflect a completed rename
+ * active descendant and alternate-stream slots) to reflect a completed rename
  * to NewFileName, displacing any active target slot and its descendants or
- * streams. Returns FALSE without mutating Table on invalid input, empty or
- * volume-root source/target, or allocation failure.
+ * streams. Same-file default-stream renames (\f -> \f:s) update only Slot, and
+ * same-file stream-to-default renames (\f:s -> \f) update only Slot and
+ * displace only \f. When UseAltStream is TRUE, stream-source renames update
+ * only Slot and stream-source or stream-target renames (including
+ * \f:s -> \f::$DATA and \d:foo -> \d:$I30:$DATA) displace only the exact target
+ * slot, leaving sibling streams and non-$DATA stream types (such as
+ * \d:$I30:$INDEX_ALLOCATION) active. Returns FALSE without mutating Table on
+ * invalid input, empty or volume-root source/target, or allocation failure.
  */
 BOOL DokanFilenameTableRename(PDOKAN_FILENAME_TABLE Table,
                               PDOKAN_FILENAME_SLOT Slot, LPCWSTR NewFileName);

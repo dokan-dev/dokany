@@ -77,7 +77,7 @@ VOID DispatchDriverLogs(PDOKAN_IO_EVENT IoEvent) {
 }
 
 PDOKAN_INSTANCE
-NewDokanInstance(BOOL CaseSensitive) {
+NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
   PDOKAN_INSTANCE dokanInstance =
       (PDOKAN_INSTANCE)malloc(sizeof(DOKAN_INSTANCE));
   if (dokanInstance == NULL)
@@ -95,7 +95,7 @@ NewDokanInstance(BOOL CaseSensitive) {
 
   InitializeListHead(&dokanInstance->ListEntry);
   DokanFilenameTableInit(&dokanInstance->FileNameTable, CaseSensitive,
-                         DokanGetUpcaseUnicodeCharFn());
+                         UseAltStream, DokanGetUpcaseUnicodeCharFn());
 
   dokanInstance->DeviceClosedWaitHandle = CreateEvent(NULL, TRUE, FALSE, NULL);
   if (!dokanInstance->DeviceClosedWaitHandle) {
@@ -884,7 +884,8 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
 
   CheckAllocationUnitSectorSize(DokanOptions);
   dokanInstance = NewDokanInstance(
-      (DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0);
+      (DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0,
+      (DokanOptions->Options & DOKAN_OPTION_ALT_STREAM) != 0);
   if (!dokanInstance) {
     return DOKAN_DRIVER_INSTALL_ERROR;
   }

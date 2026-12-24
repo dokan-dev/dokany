@@ -516,15 +516,32 @@ static BOOLEAN DokanValidateDirectoryReply(
   return TRUE;
 }
 
-// Runs on the pull thread without Fcb->MainResource. A failed SL_RESTART_SCAN
-// still rewinds the cursor (user mode may have dropped its cached DirList);
-// never trust EventInfo->Operation.Directory.Index on error paths.
+// Runs at <= DISPATCH_LEVEL without Fcb->MainResource (pull thread, cancel
+// routine, or pending-IRP teardown). A failed or canceled SL_RESTART_SCAN
+// rewinds the cursor because user mode may have replaced or dropped its cached
+// DirList; never trust EventInfo->Operation.Directory.Index on error paths.
 static VOID DokanRewindCursorOnFailedRestart(__in UCHAR IrpSpFlags,
                                              __inout_opt PDokanCCB Ccb) {
   if (Ccb != NULL && FlagOn(IrpSpFlags, SL_RESTART_SCAN) &&
       !FlagOn(IrpSpFlags, SL_INDEX_SPECIFIED)) {
     InterlockedExchange64((LONG64 volatile *)&Ccb->Context, 0);
   }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanRewindDirectoryCursorOnCanceledRestart(
+        _In_ const IO_STACK_LOCATION *IrpSp) {
+  if (IrpSp->MajorFunction != IRP_MJ_DIRECTORY_CONTROL ||
+      IrpSp->MinorFunction != IRP_MN_QUERY_DIRECTORY) {
+    return;
+  }
+  PFILE_OBJECT fileObject = IrpSp->FileObject;
+  if (fileObject == NULL || fileObject->FsContext2 == NULL ||
+      GetIdentifierType(fileObject->FsContext2) != CCB) {
+    return;
+  }
+  DokanRewindCursorOnFailedRestart(IrpSp->Flags,
+                                   (PDokanCCB)fileObject->FsContext2);
 }
 
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,

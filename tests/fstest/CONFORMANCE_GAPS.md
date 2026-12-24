@@ -1523,10 +1523,10 @@ on rename. `fs_filenodes::move` accepts
 [ms-fsa-disp-ex]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/114c000d-5aae-4e78-8314-e05ee73e73cc
 [ms-fsa-ea]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/837b03b6-963e-46cb-8457-4d7a8d9b1eef
 [ms-fsa-link]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/df33b8a1-6385-48b4-8255-a0cd7c963a70
-[ms-fsa-rename]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/48574d75-4dcf-448c-af9f-5ccab3d5c90a
+[ms-fsa-rename]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/87f86c9b-6c2a-4803-84b7-131a74a434fa
 [ms-fsa-oplock]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/38f0898f-517f-47dc-9f06-e17f0e5eb46d
 [ms-fscc-fsctl]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/e44db832-51e6-4034-81c8-ce79490e6df0
-[ms-fscc-fileinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/a9bcadbf-8d26-47ab-af96-3bc55627685e
+[ms-fscc-fileinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/4718fc40-e539-4014-8e33-b675af74e3e1
 [ms-fscc-fsinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/9611b714-f5a0-4a87-9bb8-dc921869e5d4
 [ms-fscc-notify]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/3c678a3a-3c75-472d-82d2-5a415a999fa1
 [win32-naming]: https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
