@@ -1096,8 +1096,9 @@ typedef struct _DokanContextControlBlock {
 
   // Locking: DokanFCBLockRW(Fcb). TRUE when DokanDispatchCleanup determined
   // this cleanup is the final delete cleanup (isLastHandle &&
-  // DokanFCBIsPendingDeletion); consumed by DokanExecuteCleanup to mark
-  // Fcb->Unlinked when UncleanCount reaches 0.
+  // DokanFCBIsPendingDeletion); consumed by DokanExecuteCleanup to emit
+  // FILE_ACTION_REMOVED once (while still attached) and mark Fcb->Unlinked when
+  // UncleanCount reaches 0.
   BOOLEAN FinalDeleteCleanup;
 
   // The process that created the CCB, for debugging purposes.

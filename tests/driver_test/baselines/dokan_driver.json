@@ -76,10 +76,6 @@
           "reason": "DokanWriteDirectoryEntry (dokan/directory.c) leaves EaSize zero-initialized for FileFull/FileBoth/FileIdFull/FileIdBoth directory info classes (and WIN32_FIND_DATA::dwReserved0 reads EaSize for reparse points) even when DOKAN_FIND_DATA::ReparseTag is set (#716).",
           "gap": "GAP-35"
         },
-        "IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns": {
-          "reason": "DokanDispatchCleanup (sys/cleanup.c) emits FILE_ACTION_REMOVED before dispatching Cleanup(DeletePending=TRUE) to user mode and waiting for it to return (#1451).",
-          "gap": "GAP-37"
-        },
         "IssueTrackingSuite.NetworkMountKeepsFltmcInstancesHealthy": {
           "reason": "While a DOKAN_OPTION_NETWORK volume is mounted, fltmc instances fails with 0x80070057 (The parameter is incorrect) (#1305).",
           "gap": "GAP-36"

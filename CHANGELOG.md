@@ -737,7 +737,31 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   to 32 MiB, and clamp `AllocationUnitSize` to at least `SectorSize` so
   `SectorsPerAllocationUnit` is always at least 1; default `mirror.exe` `/a`
   and `/k` to the backing root volume's cluster and sector geometry (#1458).
-- Kernel - Deliver `DOKAN_DELETE_ON_CLOSE` and the `FILE_ACTION_REMOVED` notification on the last of several concurrent `IRP_MJ_CLEANUP` requests: `DokanDispatchCleanup` now counts cleanups in flight under the exclusive FCB lock and compares that count with `UncleanCount`, which only drops after user mode replies, so overlapping cleanups no longer all see another open handle and drop a pending delete. As a result, the `Cleanup` that carries `DokanFileInfo->DeletePending` can now reach user mode while the `Cleanup` of another handle on the same file is still in progress; that `Cleanup` arrives with `DeletePending` FALSE and must tolerate the file already being deleted (#1445).
+- Kernel / Testing - Defer `FILE_ACTION_REMOVED` from `DokanDispatchCleanup` to
+  `DokanExecuteCleanup` (`sys/cleanup.c`), emitting it at most once per FCB
+  only after a `STATUS_SUCCESS` final-delete `Cleanup` reply latches
+  `FinalDeleteCompleted`, `UncleanCount` reaches `0`, and the FCB is still
+  attached to `Vcb->FcbTable` (`ReplacedByRename == FALSE`), before publishing
+  `Unlinked` and updating `HasOpenOrPendingCreate` (preventing concurrent
+  recreates, rename-over-target displacements, or ancestor directory renames
+  from ordering ahead of a stale removal report). Final-delete cleanups torn
+  down without a `STATUS_SUCCESS` user-mode reply (unmount, allocation or
+  pending-IRP registration failure, cancellation, IRP timeout, or non-success
+  reply, including a timed-out `Cleanup` whose user-mode callback later finishes
+  deleting) no longer emit `FILE_ACTION_REMOVED`. Prune
+  `IssueTrackingSuite.FileActionRemovedDeferredUntilDeleteCleanupReturns` from
+  `tests/driver_test/baselines/dokan_driver.json` (updating `GAP-37` in
+  `tests/driver_test/KNOWN_ISSUES.md`) and add regression tests in
+  `IssueTrackingSuite` (related #1451).
+- Kernel - Deliver `DOKAN_DELETE_ON_CLOSE` on the last of several concurrent
+  `IRP_MJ_CLEANUP` requests: `DokanDispatchCleanup` now counts cleanups in
+  flight under the exclusive FCB lock and compares that count with
+  `UncleanCount`, which only drops after user mode replies, so overlapping
+  cleanups no longer all see another open handle and drop a pending delete. As a
+  result, the `Cleanup` that carries `DokanFileInfo->DeletePending` can now
+  reach user mode while the `Cleanup` of another handle on the same file is
+  still in progress; that `Cleanup` arrives with `DeletePending` FALSE and must
+  tolerate the file already being deleted (#1445).
 - Kernel - Fix IRP cancellation race condition in `RegisterPendingIrpMain` and `IRQL_NOT_LESS_OR_EQUAL` BSOD in `DokanIrpCancelRoutine` by deferring `DokanExecuteCleanup` until after releasing the spinlock.
 - Library - `DokanStart` - Move large `EVENT_START` struct from stack to heap.
 - Library - Fix `DOKAN_OPTION_ALLOW_IPC_BATCHING` flag truncation to zero when cast to `BOOLEAN` in `DokanCreateFileSystem` (#1340).

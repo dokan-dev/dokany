@@ -22,8 +22,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
+#include "harness/dokan_loader.h"
 #include "harness/gate.h"
+#include "harness/mount_allocator.h"
 #include "harness/notify_helpers.h"
+#include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
@@ -146,21 +149,390 @@ bool QueryEntryField(HANDLE dir_handle, nt::FileInfoClass info_class,
   return false;
 }
 
-bool BufferContainsNotify(const uint8_t *buf, DWORD bytes, DWORD action,
+size_t CountMatchingRecords(const std::vector<NotifyRecord> &records,
+                            DWORD action, std::wstring_view leaf) {
+  size_t count = 0;
+  for (const auto &rec : records) {
+    if (rec.action == action && EqualsIgnoreCase(rec.name, leaf)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+size_t CountNotifyMatches(const uint8_t *buf, DWORD bytes, DWORD action,
                           std::wstring_view leaf) {
   std::vector<NotifyRecord> records;
   std::string error;
   if (!TryParseNotifyRecords(buf, bytes, &records, &error,
                              EmptyNotifyBehavior::kAllow)) {
     ADD_FAILURE() << error;
-    return false;
+    return 0;
   }
-  for (const auto &rec : records) {
-    if (rec.action == action && EqualsIgnoreCase(rec.name, leaf)) {
-      return true;
+  return CountMatchingRecords(records, action, leaf);
+}
+
+bool BufferContainsNotify(const uint8_t *buf, DWORD bytes, DWORD action,
+                          std::wstring_view leaf) {
+  return CountNotifyMatches(buf, bytes, action, leaf) > 0;
+}
+
+::testing::AssertionResult ArmDirectoryWatch(HANDLE watch_h, DWORD filter,
+                                             AsyncRequest *req) {
+  if (req == nullptr || !req->valid()) {
+    return ::testing::AssertionFailure() << "Invalid watch AsyncRequest";
+  }
+  req->Reset();
+  ::SetLastError(ERROR_SUCCESS);
+  if (::ReadDirectoryChangesW(watch_h, req->bytes(), req->size(),
+                              /*bWatchSubtree=*/FALSE, filter, nullptr,
+                              &req->ov, nullptr) == FALSE) {
+    return ::testing::AssertionFailure() << "ReadDirectoryChangesW failed: "
+                                         << FormatWin32Error(::GetLastError());
+  }
+  req->pending = true;
+  return ::testing::AssertionSuccess();
+}
+
+// Drains an already-armed directory watcher (re-arming up to 4 batches) until
+// (stop_action, stop_leaf) is observed, appending all decoded records to *out.
+// Leaves req->pending == false on success.
+void DrainNotifyUntil(HANDLE watch_h, DWORD filter, AsyncRequest *req,
+                      DWORD stop_action, std::wstring_view stop_leaf,
+                      DWORD timeout_ms, std::vector<NotifyRecord> *out,
+                      bool *found_out) {
+  *found_out = false;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(watch_h, req, timeout_ms, &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS)) << FormatWin32Error(err);
+    ASSERT_EQ(static_cast<NTSTATUS>(req->ov.Internal), STATUS_SUCCESS)
+        << FormatNtStatus(static_cast<NTSTATUS>(req->ov.Internal));
+    ASSERT_GT(bytes, 0u);
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(req->bytes(), bytes, out, &parse_err,
+                                      EmptyNotifyBehavior::kReject))
+        << parse_err;
+    if (CountMatchingRecords(*out, stop_action, stop_leaf) > 0) {
+      *found_out = true;
+      break;
+    }
+    if (attempt + 1 < 4) {
+      ASSERT_TRUE(ArmDirectoryWatch(watch_h, filter, req));
     }
   }
-  return false;
+}
+
+void ExpectNoRemovalUntilSentinel(HANDLE watch_h, DWORD filter,
+                                  AsyncRequest *req,
+                                  const std::wstring &sentinel_path,
+                                  std::wstring_view sentinel_leaf,
+                                  std::wstring_view removed_leaf, bool is_dir,
+                                  DWORD timeout_ms) {
+  ASSERT_TRUE(ArmDirectoryWatch(watch_h, filter, req));
+  if (is_dir) {
+    ASSERT_NE(::CreateDirectoryW(sentinel_path.c_str(), nullptr), FALSE)
+        << FormatWin32Error(::GetLastError());
+  } else {
+    UniqueHandle sentinel(::CreateFileW(sentinel_path.c_str(), GENERIC_WRITE,
+                                        kShareAll, nullptr, CREATE_NEW,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(sentinel.valid()) << FormatWin32Error(::GetLastError());
+  }
+
+  std::vector<NotifyRecord> records;
+  bool saw_sentinel = false;
+  ASSERT_NO_FATAL_FAILURE(
+      DrainNotifyUntil(watch_h, filter, req, FILE_ACTION_ADDED, sentinel_leaf,
+                       timeout_ms, &records, &saw_sentinel));
+  EXPECT_TRUE(saw_sentinel) << "Did not observe sentinel FILE_ACTION_ADDED";
+  EXPECT_EQ(CountMatchingRecords(records, FILE_ACTION_REMOVED, removed_leaf),
+            0u)
+      << "Unexpected FILE_ACTION_REMOVED observed";
+}
+
+struct StaggeredCleanupState {
+  std::shared_ptr<CallbackGate> gate;
+  std::atomic<int> seq{0};
+  std::atomic<int> first_del{-1};
+  std::atomic<int> second_del{-1};
+};
+
+std::shared_ptr<StaggeredCleanupState> InstallStaggeredCleanupHook(
+    const std::shared_ptr<ControllableFs> &fs, std::wstring key,
+    DWORD timeout_ms) {
+  auto st = std::make_shared<StaggeredCleanupState>();
+  st->gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  if (!st->gate->valid()) {
+    return nullptr;
+  }
+  fs->TrackGate(st->gate);
+  fs->SetHook(FsOp::kCleanup, [st, key = std::move(key)](const OpContext &ctx,
+                                                         NTSTATUS *) {
+    if (ctx.normalized_path != key) {
+      return false;
+    }
+    const int del =
+        (ctx.file_info != nullptr && ctx.file_info->DeletePending != 0) ? 1 : 0;
+    const int idx = st->seq.fetch_add(1, std::memory_order_acq_rel);
+    if (idx == 0) {
+      st->first_del.store(del, std::memory_order_release);
+      st->gate->Enter();
+    } else if (idx == 1) {
+      st->second_del.store(del, std::memory_order_release);
+    }
+    return false;
+  });
+  return st;
+}
+
+void RunOutOfOrderDeleteCleanupCase(const std::shared_ptr<ControllableFs> &fs,
+                                    const ScopedMount &mount, bool is_dir,
+                                    DWORD timeout_ms, DWORD neg_ms) {
+  const std::wstring leaf = is_dir ? L"ooo_dir" : L"ooo.txt";
+  const std::wstring sentinel_leaf = is_dir ? L"sentinel_dir" : L"sentinel.txt";
+  const std::wstring key = is_dir ? L"\\WATCH\\OOO_DIR" : L"\\WATCH\\OOO.TXT";
+  const DWORD filter =
+      is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+  const DWORD open_flags =
+      is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+  const std::wstring full = mount.Path(L"watch\\" + leaf);
+
+  // Open a fresh watcher per subcase because FsRtlNotifyFullChangeDirectory
+  // latches CompletionFilter on the first call for a given handle.
+  UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"watch").c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(4096)};
+  ASSERT_TRUE(ArmDirectoryWatch(watch_h.get(), filter, watch_guard.req.get()));
+
+  auto h0 = std::make_shared<UniqueHandle>(::CreateFileW(
+      full.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+      OPEN_EXISTING, open_flags | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  ASSERT_TRUE(h0->valid()) << FormatWin32Error(::GetLastError());
+  auto h1 = std::make_shared<UniqueHandle>(
+      ::CreateFileW(full.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                    OPEN_EXISTING, open_flags, nullptr));
+  ASSERT_TRUE(h1->valid()) << FormatWin32Error(::GetLastError());
+
+  // Install the gating hook after opening both handles (and declare
+  // ScopedClearHooks after them) so an early open/start failure never parks
+  // handle teardown on an unreleased gate.
+  ScopedClearHooks clear_hooks(fs);
+  auto st = InstallStaggeredCleanupHook(fs, key, timeout_ms);
+  ASSERT_NE(st, nullptr);
+
+  {
+    ScopedWorker w0(timeout_ms * 2);
+    ScopedWorker w1(timeout_ms * 2);
+    GateReleaseGuard release_guard(st->gate);
+
+    // Close h0 first (transfers DELETE_PENDING to FCB, DeletePending=FALSE)
+    // and park its Cleanup in user mode.
+    ASSERT_TRUE(w0.Start([h0] { h0->reset(); }));
+    h0.reset();
+    ASSERT_TRUE(st->gate->WaitForEntries(1, timeout_ms));
+    EXPECT_EQ(st->first_del.load(std::memory_order_acquire), 0);
+
+    // Close h1 while h0 is parked: h1 carries FinalDeleteCleanup=TRUE and
+    // completes first, latching FinalDeleteCompleted while UncleanCount == 1.
+    ASSERT_TRUE(w1.Start([h1] { h1->reset(); }));
+    h1.reset();
+    ASSERT_TRUE(w1.Join(timeout_ms));
+    EXPECT_EQ(st->second_del.load(std::memory_order_acquire), 1);
+
+    EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT)
+        << "FILE_ACTION_REMOVED fired before remainingUnclean reached 0";
+    EXPECT_EQ(st->gate->ActiveCount(), 1);
+
+    // Release h0 so it completes last and drops UncleanCount to 0.
+    st->gate->ReleaseAll();
+    ASSERT_TRUE(w0.Join(timeout_ms * 2));
+    ASSERT_TRUE(st->gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(st->gate->SafetyTimeoutCount(), 0);
+  }
+  EXPECT_EQ(st->seq.load(std::memory_order_acquire), 2);
+
+  DWORD watch_err = ERROR_SUCCESS;
+  DWORD watch_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(watch_h.get(), watch_guard.req.get(),
+                                  timeout_ms, &watch_err, &watch_bytes));
+  ASSERT_EQ(watch_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << FormatWin32Error(watch_err);
+  ASSERT_EQ(static_cast<NTSTATUS>(watch_guard.req->ov.Internal), STATUS_SUCCESS)
+      << FormatNtStatus(static_cast<NTSTATUS>(watch_guard.req->ov.Internal));
+  EXPECT_EQ(CountNotifyMatches(watch_guard.req->bytes(), watch_bytes,
+                               FILE_ACTION_REMOVED, leaf),
+            1u);
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectNoRemovalUntilSentinel(watch_h.get(), filter, watch_guard.req.get(),
+                                   mount.Path(L"watch\\" + sentinel_leaf),
+                                   sentinel_leaf, leaf, is_dir, timeout_ms));
+
+  ::SetLastError(ERROR_SUCCESS);
+  const DWORD attrs = ::GetFileAttributesW(full.c_str());
+  const DWORD attr_err = ::GetLastError();
+  EXPECT_EQ(attrs, INVALID_FILE_ATTRIBUTES);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    EXPECT_EQ(attr_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND))
+        << FormatWin32Error(attr_err);
+  }
+
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+}
+
+constexpr UCHAR kRawIrpMjCreate = 0x00u;
+constexpr UCHAR kRawIrpMjClose = 0x02u;
+constexpr UCHAR kRawIrpMjCleanup = 0x12u;
+constexpr ULONG64 kRawWatchDirCtx = 1u;
+constexpr ULONG64 kRawFailOomCtx = 2u;
+constexpr ULONG64 kRawFailPendingCtx = 3u;
+constexpr ULONG64 kRawOkDelCtx = 4u;
+
+struct RawCleanupNotifyState {
+  UniqueHandle disk;
+  std::atomic<bool> stop{false};
+  std::atomic<int> oom_replies{0};
+  std::atomic<int> pending_replies{0};
+  std::atomic<int> ok_replies{0};
+  std::atomic<int> ack_failures{0};
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 0;
+};
+
+bool ExtractRawCreateKey(const uint8_t *frame, size_t frame_bytes,
+                         const EVENT_CONTEXT *ev, std::wstring *key_out) {
+  key_out->clear();
+  if (frame_bytes < sizeof(EVENT_CONTEXT) ||
+      ev->Length < sizeof(EVENT_CONTEXT)) {
+    return false;
+  }
+  const size_t valid = (std::min)(static_cast<size_t>(ev->Length), frame_bytes);
+  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const ULONG name_bytes = ev->Operation.Create.FileNameLength;
+  if ((name_bytes % sizeof(wchar_t)) != 0 ||
+      rel_offset > valid - create_offset ||
+      name_bytes > valid - create_offset - rel_offset) {
+    return false;
+  }
+  std::wstring name(name_bytes / sizeof(wchar_t), L'\0');
+  if (name_bytes > 0) {
+    std::memcpy(name.data(), frame + create_offset + rel_offset, name_bytes);
+  }
+  while (!name.empty() && name.back() == L'\0') {
+    name.pop_back();
+  }
+  *key_out = ControllableFs::NormalizeKey(name);
+  return true;
+}
+
+void FillRawCreateReply(const uint8_t *frame, size_t frame_bytes,
+                        const EVENT_CONTEXT *ev, DWORD self_pid,
+                        EVENT_INFORMATION *reply) {
+  reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+  std::wstring key;
+  if (!ExtractRawCreateKey(frame, frame_bytes, ev, &key)) {
+    return;
+  }
+  if (key == L"\\" || key == L"\\WATCH") {
+    reply->Status = STATUS_SUCCESS;
+    reply->Context = kRawWatchDirCtx;
+    reply->Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+    reply->Operation.Create.Information = static_cast<ULONG>(nt::kFileOpened);
+    return;
+  }
+  if (ev->ProcessId != self_pid) {
+    return;
+  }
+  ULONG64 ctx = 0;
+  if (key == L"\\WATCH\\FAIL_OOM.TXT") {
+    ctx = kRawFailOomCtx;
+  } else if (key == L"\\WATCH\\FAIL_PENDING.TXT") {
+    ctx = kRawFailPendingCtx;
+  } else if (key == L"\\WATCH\\OK_DEL.TXT") {
+    ctx = kRawOkDelCtx;
+  } else {
+    return;
+  }
+  reply->Status = STATUS_SUCCESS;
+  reply->Context = ctx;
+  reply->Operation.Create.Information = static_cast<ULONG>(nt::kFileOpened);
+}
+
+NTSTATUS SelectRawCleanupStatus(const EVENT_CONTEXT *ev,
+                                RawCleanupNotifyState *st) {
+  if ((ev->FileFlags & DOKAN_DELETE_ON_CLOSE) == 0) {
+    return STATUS_SUCCESS;
+  }
+  if (ev->Context == kRawFailOomCtx) {
+    st->oom_replies.fetch_add(1, std::memory_order_acq_rel);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (ev->Context == kRawFailPendingCtx) {
+    st->pending_replies.fetch_add(1, std::memory_order_acq_rel);
+    return STATUS_PENDING;
+  }
+  if (ev->Context == kRawOkDelCtx) {
+    st->ok_replies.fetch_add(1, std::memory_order_acq_rel);
+    return STATUS_SUCCESS;
+  }
+  return STATUS_SUCCESS;
+}
+
+void RunRawCleanupNotifyPump(const std::shared_ptr<RawCleanupNotifyState> &st) {
+  static_assert(EVENT_CONTEXT_MAX_SIZE % sizeof(uint64_t) == 0);
+  static_assert(alignof(EVENT_CONTEXT) <= alignof(uint64_t));
+  std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
+  const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.PullEventTimeoutMs = 200u;
+
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome pull = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+        static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+        static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE), st->timeout_ms);
+    if (!pull.ok()) {
+      break;
+    }
+    if (!pull.succeeded_strict() || pull.information < sizeof(EVENT_CONTEXT) ||
+        pull.information > EVENT_CONTEXT_MAX_SIZE) {
+      continue;
+    }
+    // event_flags == 0 disables DOKAN_EVENT_ALLOW_IPC_BATCHING, so each pull
+    // yields a single EVENT_CONTEXT frame.
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(raw);
+    if (ev->MajorFunction == kRawIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+      continue;
+    }
+    EVENT_INFORMATION reply{};
+    reply.StructSize = static_cast<ULONG>(sizeof(reply));
+    reply.SerialNumber = ev->SerialNumber;
+    reply.Context = ev->Context;
+    reply.Status = STATUS_NOT_IMPLEMENTED;
+    if (ev->MajorFunction == kRawIrpMjCreate) {
+      FillRawCreateReply(raw, static_cast<size_t>(pull.information), ev,
+                         st->self_pid, &reply);
+    } else if (ev->MajorFunction == kRawIrpMjCleanup) {
+      reply.Status = SelectRawCleanupStatus(ev, st.get());
+    }
+    const FsctlOutcome ack = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
+        static_cast<ULONG>(sizeof(reply)), nullptr, 0, st->timeout_ms);
+    if (!ack.succeeded_strict() && !st->stop.load(std::memory_order_acquire)) {
+      st->ack_failures.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
 }
 
 // Verifies overlapped LockFileEx signals OVERLAPPED.hEvent (fast and gated) and
@@ -620,6 +992,514 @@ TEST(IssueTrackingSuite, FileActionRemovedDeferredUntilDeleteCleanupReturns) {
   watch_h.reset();
   fs->ClearHooks();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies overlapping delete cleanups completing out of order emit exactly one
+// FILE_ACTION_REMOVED (with the matching file or directory filter) only when
+// the last in-flight cleanup drops UncleanCount to 0 (#1451).
+TEST(IssueTrackingSuite,
+     FileActionRemovedEmittedOnceOnOutOfOrderDeleteCleanup) {
+  ASSERT_GE(ComputePullThreadCount(), 2);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  auto fs = ControllableFs::Create(L"CleanupOooVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\ooo.txt", std::vector<uint8_t>{1u, 2u});
+  fs->SeedDirectory(L"\\watch\\ooo_dir");
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  for (bool is_dir : {false, true}) {
+    SCOPED_TRACE(is_dir ? "directory" : "file");
+    ASSERT_NO_FATAL_FAILURE(
+        RunOutOfOrderDeleteCleanupCase(fs, mount, is_dir, timeout_ms, neg_ms));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies a sibling renamed onto the vacated path between out-of-order delete
+// cleanup completions (detaching the old FCB via ReplacedByRename) suppresses
+// the stale FILE_ACTION_REMOVED when the earlier parked cleanup completes last,
+// so watchers never observe the live replacement reported as removed (#1451).
+TEST(IssueTrackingSuite,
+     FileActionRemovedSuppressedWhenRenamedOverBeforeLastCleanup) {
+  ASSERT_GE(ComputePullThreadCount(), 2);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const std::vector<uint8_t> kNewPayload{'n', 'e', 'w'};
+  auto fs = ControllableFs::Create(L"CleanupRenameOverVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\target.txt", std::vector<uint8_t>{'o', 'l', 'd'});
+  fs->SeedFile(L"\\watch\\sibling.txt", kNewPayload);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring target = mount.Path(L"watch\\target.txt");
+  const std::wstring sibling = mount.Path(L"watch\\sibling.txt");
+  UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"watch").c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(4096)};
+  ASSERT_TRUE(ArmDirectoryWatch(watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME,
+                                watch_guard.req.get()));
+
+  auto h0 = std::make_shared<UniqueHandle>(::CreateFileW(
+      target.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  ASSERT_TRUE(h0->valid()) << FormatWin32Error(::GetLastError());
+  auto h1 = std::make_shared<UniqueHandle>(
+      ::CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h1->valid()) << FormatWin32Error(::GetLastError());
+
+  ScopedClearHooks clear_hooks(fs);
+  auto st = InstallStaggeredCleanupHook(fs, L"\\WATCH\\TARGET.TXT", timeout_ms);
+  ASSERT_NE(st, nullptr);
+
+  {
+    ScopedWorker w0(timeout_ms * 2);
+    ScopedWorker w1(timeout_ms * 2);
+    ScopedWorker renamer(timeout_ms * 2);
+    GateReleaseGuard release_guard(st->gate);
+
+    ASSERT_TRUE(w0.Start([h0] { h0->reset(); }));
+    h0.reset();
+    ASSERT_TRUE(st->gate->WaitForEntries(1, timeout_ms));
+    EXPECT_EQ(st->first_del.load(std::memory_order_acquire), 0);
+
+    // h1 unlinks target.txt in user mode and latches FinalDeleteCompleted while
+    // h0 remains parked (UncleanCount == 1, Unlinked == FALSE).
+    ASSERT_TRUE(w1.Start([h1] { h1->reset(); }));
+    h1.reset();
+    ASSERT_TRUE(w1.Join(timeout_ms));
+    EXPECT_EQ(st->second_del.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(st->seq.load(std::memory_order_acquire), 2);
+    EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+
+    // Rename sibling.txt onto the vacated target.txt while h0 is still parked;
+    // DokanDetachConflictingRenameTargetLocked sets ReplacedByRename on the old
+    // FCB before emitting RENAMED_OLD_NAME/RENAMED_NEW_NAME.
+    auto rename_ok = std::make_shared<std::atomic<bool>>(false);
+    auto rename_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+    ASSERT_TRUE(renamer.Start([sibling, target, rename_ok, rename_err] {
+      ::SetLastError(ERROR_SUCCESS);
+      if (::MoveFileExW(sibling.c_str(), target.c_str(), 0u) != FALSE) {
+        rename_ok->store(true, std::memory_order_release);
+      } else {
+        rename_err->store(::GetLastError(), std::memory_order_release);
+      }
+    }));
+    ASSERT_TRUE(renamer.Join(timeout_ms));
+    ASSERT_TRUE(rename_ok->load(std::memory_order_acquire))
+        << FormatWin32Error(rename_err->load(std::memory_order_acquire));
+
+    std::vector<NotifyRecord> rename_records;
+    bool saw_renamed_new = false;
+    ASSERT_NO_FATAL_FAILURE(DrainNotifyUntil(
+        watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME, watch_guard.req.get(),
+        FILE_ACTION_RENAMED_NEW_NAME, L"target.txt", timeout_ms,
+        &rename_records, &saw_renamed_new));
+    EXPECT_TRUE(saw_renamed_new);
+    EXPECT_EQ(CountMatchingRecords(rename_records, FILE_ACTION_RENAMED_OLD_NAME,
+                                   L"sibling.txt"),
+              1u);
+    EXPECT_EQ(CountMatchingRecords(rename_records, FILE_ACTION_RENAMED_NEW_NAME,
+                                   L"target.txt"),
+              1u);
+    EXPECT_EQ(CountMatchingRecords(rename_records, FILE_ACTION_REMOVED,
+                                   L"target.txt"),
+              0u);
+    EXPECT_EQ(st->gate->ActiveCount(), 1);
+
+    st->gate->ReleaseAll();
+    ASSERT_TRUE(w0.Join(timeout_ms * 2));
+    ASSERT_TRUE(st->gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(st->gate->SafetyTimeoutCount(), 0);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectNoRemovalUntilSentinel(
+      watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME, watch_guard.req.get(),
+      mount.Path(L"watch\\sentinel.txt"), L"sentinel.txt", L"target.txt",
+      /*is_dir=*/false, timeout_ms));
+
+  ::SetLastError(ERROR_SUCCESS);
+  const DWORD attrs = ::GetFileAttributesW(target.c_str());
+  const DWORD attr_err = ::GetLastError();
+  EXPECT_NE(attrs, INVALID_FILE_ATTRIBUTES) << FormatWin32Error(attr_err);
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\watch\\target.txt", &stored));
+  EXPECT_EQ(stored, kNewPayload);
+
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies the Unlinked == FALSE guard keeps FILE_ACTION_REMOVED at-most-once
+// when an already-admitted IRP_MJ_CREATE races a FILE_DELETE_ON_CLOSE cleanup
+// (GAP-37 / #1451 item 1) and later closes on the already-unlinked FCB. Holds
+// both while item 1 reproduces (two Cleanup(DeletePending=TRUE) callbacks) and
+// once item 1 is fixed (one callback).
+TEST(IssueTrackingSuite,
+     FileActionRemovedNotDuplicatedAfterRacingInFlightCreate) {
+  ASSERT_GE(ComputePullThreadCount(), 2);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD settle_ms =
+      (std::max)(GetTestConfig().negative_wait_ms, static_cast<DWORD>(500));
+  auto fs = ControllableFs::Create(L"CleanupOnceVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\idempotent.txt", std::vector<uint8_t>{'a', 'b'});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"watch").c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(4096)};
+  ASSERT_TRUE(ArmDirectoryWatch(watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME,
+                                watch_guard.req.get()));
+
+  const std::wstring target = mount.Path(L"watch\\idempotent.txt");
+  auto h1 = std::make_shared<UniqueHandle>(::CreateFileW(
+      target.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  ASSERT_TRUE(h1->valid()) << FormatWin32Error(::GetLastError());
+
+  auto create_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(create_gate->valid());
+  fs->TrackGate(create_gate);
+  auto arm_create = std::make_shared<std::atomic<bool>>(true);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kPostCreate,
+              [create_gate, arm_create](const OpContext &ctx, NTSTATUS *) {
+                if (arm_create->load(std::memory_order_acquire) &&
+                    ctx.normalized_path == L"\\WATCH\\IDEMPOTENT.TXT") {
+                  create_gate->Enter();
+                }
+                return false;
+              });
+
+  auto h2_out = std::make_shared<UniqueHandle>();
+  auto h2_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  {
+    ScopedWorker opener(timeout_ms * 2);
+    ScopedWorker closer(timeout_ms * 2);
+    GateReleaseGuard release_guard(create_gate);
+    ASSERT_TRUE(opener.Start([target, h2_out, h2_err] {
+      UniqueHandle h(::CreateFileW(target.c_str(), GENERIC_READ, kShareAll,
+                                   nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (!h.valid()) {
+        h2_err->store(::GetLastError(), std::memory_order_release);
+      } else {
+        *h2_out = std::move(h);
+      }
+    }));
+    ASSERT_TRUE(create_gate->WaitForEntries(1, timeout_ms));
+
+    ASSERT_NO_FATAL_FAILURE(
+        CloseHandleAsyncAndSettle(&closer, h1, timeout_ms, settle_ms));
+
+    arm_create->store(false, std::memory_order_release);
+    create_gate->ReleaseAll();
+    ASSERT_TRUE(closer.Join(timeout_ms * 2));
+    ASSERT_TRUE(opener.Join(timeout_ms * 2));
+    ASSERT_TRUE(create_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(create_gate->SafetyTimeoutCount(), 0);
+  }
+
+  if (h2_out->valid()) {
+    h2_out->reset();
+  } else {
+    const DWORD err = h2_err->load(std::memory_order_acquire);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_ACCESS_DENIED))
+        << FormatWin32Error(err);
+  }
+
+  int delete_cleanups = 0;
+  for (const auto &rec : fs->SnapshotCleanupRecords()) {
+    if (EqualsIgnoreCase(rec.path, L"\\WATCH\\IDEMPOTENT.TXT") &&
+        rec.delete_pending) {
+      ++delete_cleanups;
+    }
+  }
+  EXPECT_GE(delete_cleanups, 1);
+  ::testing::Test::RecordProperty("delete_cleanups", delete_cleanups);
+
+  {
+    UniqueHandle sentinel(::CreateFileW(
+        mount.Path(L"watch\\sentinel.txt").c_str(), GENERIC_WRITE, kShareAll,
+        nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(sentinel.valid()) << FormatWin32Error(::GetLastError());
+  }
+  std::vector<NotifyRecord> records;
+  bool saw_sentinel = false;
+  ASSERT_NO_FATAL_FAILURE(DrainNotifyUntil(
+      watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME, watch_guard.req.get(),
+      FILE_ACTION_ADDED, L"sentinel.txt", timeout_ms, &records, &saw_sentinel));
+  EXPECT_TRUE(saw_sentinel);
+  EXPECT_EQ(
+      CountMatchingRecords(records, FILE_ACTION_REMOVED, L"idempotent.txt"),
+      1u);
+
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies a parked delete-on-close cleanup canceled by unmount emits no false
+// FILE_ACTION_REMOVED ahead of STATUS_NOTIFY_CLEANUP, and a second
+// delete-on-close handle closed after unmount (once DirNotifyList is drained)
+// tears down locally without dispatching Cleanup to user mode (#1451).
+TEST(IssueTrackingSuite, DeleteOnCloseCleanupCanceledByUnmountEmitsNoRemoved) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  auto fs = ControllableFs::Create(L"CleanupUnmountVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\unmount_parked.txt", std::vector<uint8_t>{7u});
+  fs->SeedFile(L"\\watch\\unmount_after.txt", std::vector<uint8_t>{8u});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"watch").c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid()) << FormatWin32Error(::GetLastError());
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(4096)};
+  ASSERT_TRUE(ArmDirectoryWatch(watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME,
+                                watch_guard.req.get()));
+
+  auto parked_file = std::make_shared<UniqueHandle>(
+      ::CreateFileW(mount.Path(L"watch\\unmount_parked.txt").c_str(),
+                    DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  ASSERT_TRUE(parked_file->valid()) << FormatWin32Error(::GetLastError());
+  UniqueHandle after_file(
+      ::CreateFileW(mount.Path(L"watch\\unmount_after.txt").c_str(),
+                    DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  ASSERT_TRUE(after_file.valid()) << FormatWin32Error(::GetLastError());
+
+  // Install the gating hook after opening both handles (and declare
+  // ScopedClearHooks after them) so an early open/start failure never parks
+  // handle teardown on an unreleased gate.
+  auto cleanup_gate =
+      CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  ASSERT_TRUE(cleanup_gate->valid());
+  fs->TrackGate(cleanup_gate);
+  auto after_cleanup_calls = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kCleanup, [cleanup_gate, after_cleanup_calls](
+                                  const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\WATCH\\UNMOUNT_PARKED.TXT" &&
+        ctx.file_info != nullptr && ctx.file_info->DeletePending != 0) {
+      cleanup_gate->Enter();
+    } else if (ctx.normalized_path == L"\\WATCH\\UNMOUNT_AFTER.TXT") {
+      after_cleanup_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  {
+    ScopedWorker closer(timeout_ms * 2);
+    GateReleaseGuard release_guard(cleanup_gate);
+    ASSERT_TRUE(closer.Start([parked_file] { parked_file->reset(); }));
+    parked_file.reset();
+    ASSERT_TRUE(cleanup_gate->WaitForEntries(1, timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+
+    // DokanEventRelease cancels the parked IRP_MJ_CLEANUP and waits on
+    // CancelWorkRundown (running DokanExecuteCleanup with
+    // UserModeCompleted=FALSE) before draining DirNotifyList, so any spurious
+    // FILE_ACTION_REMOVED would complete the watcher ahead of
+    // STATUS_NOTIFY_CLEANUP.
+    ASSERT_NE(GetDokanApi().RemoveMountPoint(mount.mount_point().c_str()),
+              FALSE);
+    ASSERT_TRUE(closer.Join(timeout_ms));
+
+    DWORD watch_err = ERROR_SUCCESS;
+    DWORD watch_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(watch_h.get(), watch_guard.req.get(),
+                                    timeout_ms, &watch_err, &watch_bytes));
+    const int active_before_release = cleanup_gate->ActiveCount();
+    const NTSTATUS watch_internal =
+        static_cast<NTSTATUS>(watch_guard.req->ov.Internal);
+    EXPECT_EQ(active_before_release, 1);
+    EXPECT_EQ(watch_err, static_cast<DWORD>(ERROR_SUCCESS))
+        << FormatWin32Error(watch_err);
+    EXPECT_EQ(watch_bytes, 0u);
+    EXPECT_EQ(watch_internal, STATUS_NOTIFY_CLEANUP)
+        << FormatNtStatus(watch_internal);
+    if (watch_bytes > 0) {
+      EXPECT_EQ(CountNotifyMatches(watch_guard.req->bytes(), watch_bytes,
+                                   FILE_ACTION_REMOVED, L"unmount_parked.txt"),
+                0u);
+    }
+
+    // Closing a second delete-on-close handle while unmount is pending must
+    // tear down locally without dispatching Cleanup to user mode.
+    after_file.reset();
+
+    cleanup_gate->ReleaseAll();
+    ASSERT_TRUE(cleanup_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(cleanup_gate->SafetyTimeoutCount(), 0);
+  }
+
+  EXPECT_EQ(after_cleanup_calls->load(std::memory_order_acquire), 0);
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies non-STATUS_SUCCESS IRP_MJ_CLEANUP replies (DLL OOM fallback
+// STATUS_INSUFFICIENT_RESOURCES and malformed STATUS_PENDING rewritten to
+// STATUS_INVALID_PARAMETER) do not emit FILE_ACTION_REMOVED, while a
+// subsequent STATUS_SUCCESS reply on the same live watcher does (#1451).
+TEST(IssueTrackingSuite, FailedDeleteCleanupReplyEmitsNoRemoved) {
+  ASSERT_NE(Ntdll().NtClose, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  EVENT_INFORMATION arm_probe{};
+  arm_probe.StructSize = static_cast<ULONG>(sizeof(arm_probe));
+  arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  const FsctlOutcome armed = SendFsctlBounded(
+      session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &arm_probe,
+      static_cast<ULONG>(sizeof(arm_probe)), nullptr, 0, timeout_ms);
+  ASSERT_TRUE(armed.succeeded_strict()) << FormatNtStatus(armed.status);
+
+  auto pump_open = OpenNtObject(
+      KernelDeviceToNtPath(session.info().device_name),
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      /*create_options=*/0);
+  ASSERT_TRUE(pump_open.ok()) << FormatNtStatus(pump_open.status);
+
+  auto st = std::make_shared<RawCleanupNotifyState>();
+  st->disk = std::move(*pump_open.value);
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+
+  // Declare watch_h and watch_guard outside stop_guard so an early ASSERT
+  // releases the raw session first, avoiding blocking handle teardown if the
+  // pump has already stopped.
+  UniqueHandle watch_h;
+  AsyncRequestGuard watch_guard;
+  {
+    ScopedWorker pump(timeout_ms);
+    RawSessionStopGuard stop_guard(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump.Start([st] { RunRawCleanupNotifyPump(st); }));
+
+    auto watch_res = fstest::core::NtCreateFilePath(
+        nt_prefix + L"watch", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_ATTRIBUTE_DIRECTORY, kShareAll, nt::kFileOpen,
+        nt::kFileDirectoryFile);
+    ASSERT_EQ(watch_res.status, STATUS_SUCCESS)
+        << FormatNtStatus(watch_res.status);
+    ASSERT_TRUE(watch_res.value.has_value());
+    watch_h = std::move(*watch_res.value);
+    watch_guard.handle = watch_h.get();
+    watch_guard.req = std::make_unique<AsyncRequest>(4096);
+    ASSERT_TRUE(ArmDirectoryWatch(watch_h.get(), FILE_NOTIFY_CHANGE_FILE_NAME,
+                                  watch_guard.req.get()));
+
+    auto open_and_close_doc = [&nt_prefix](const wchar_t *leaf) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(leaf));
+      auto res = fstest::core::NtCreateFilePath(
+          nt_prefix + L"watch\\" + leaf,
+          DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          kShareAll, nt::kFileOpen,
+          nt::kFileNonDirectoryFile | nt::kFileDeleteOnClose |
+              nt::kFileSynchronousIoNonalert);
+      ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+      ASSERT_TRUE(res.value.has_value());
+      const NTSTATUS close_st = Ntdll().NtClose(res.value->release());
+      EXPECT_EQ(close_st, STATUS_SUCCESS) << FormatNtStatus(close_st);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(open_and_close_doc(L"fail_oom.txt"));
+    EXPECT_EQ(st->oom_replies.load(std::memory_order_acquire), 1);
+    ASSERT_NO_FATAL_FAILURE(open_and_close_doc(L"fail_pending.txt"));
+    EXPECT_EQ(st->pending_replies.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(::WaitForSingleObject(watch_guard.req->event.get(), neg_ms),
+              WAIT_TIMEOUT)
+        << "FILE_ACTION_REMOVED fired on unconfirmed IRP_MJ_CLEANUP reply";
+
+    // Positive control: a confirmed STATUS_SUCCESS delete cleanup wakes the
+    // same watcher with only ok_del.txt.
+    ASSERT_NO_FATAL_FAILURE(open_and_close_doc(L"ok_del.txt"));
+    EXPECT_EQ(st->ok_replies.load(std::memory_order_acquire), 1);
+
+    DWORD watch_err = ERROR_SUCCESS;
+    DWORD watch_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(watch_h.get(), watch_guard.req.get(),
+                                    timeout_ms, &watch_err, &watch_bytes));
+    ASSERT_EQ(watch_err, static_cast<DWORD>(ERROR_SUCCESS))
+        << FormatWin32Error(watch_err);
+    ASSERT_EQ(static_cast<NTSTATUS>(watch_guard.req->ov.Internal),
+              STATUS_SUCCESS)
+        << FormatNtStatus(static_cast<NTSTATUS>(watch_guard.req->ov.Internal));
+    EXPECT_EQ(CountNotifyMatches(watch_guard.req->bytes(), watch_bytes,
+                                 FILE_ACTION_REMOVED, L"ok_del.txt"),
+              1u);
+    EXPECT_EQ(CountNotifyMatches(watch_guard.req->bytes(), watch_bytes,
+                                 FILE_ACTION_REMOVED, L"fail_oom.txt"),
+              0u);
+    EXPECT_EQ(CountNotifyMatches(watch_guard.req->bytes(), watch_bytes,
+                                 FILE_ACTION_REMOVED, L"fail_pending.txt"),
+              0u);
+
+    watch_guard.CancelAndDrain();
+    watch_h.reset();
+    st->stop.store(true, std::memory_order_release);
+    stop_guard.ReleaseNow();
+    ASSERT_TRUE(pump.Join(timeout_ms));
+  }
+
+  EXPECT_EQ(st->ack_failures.load(std::memory_order_acquire), 0);
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 // Verifies DokanWriteDirectoryEntry surfaces DOKAN_FIND_DATA::ReparseTag in
