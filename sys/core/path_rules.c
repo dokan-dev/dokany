@@ -403,7 +403,10 @@ bool DokanCoreParentSpan(const uint16_t *path, size_t path_bytes,
   while (slash > 0u && path[slash - 1u] != (uint16_t)'\\') {
     --slash;
   }
-  const size_t parent_chars = (slash <= 1u) ? 1u : (slash - 1u);
+  size_t parent_chars = (slash <= 1u) ? 1u : (slash - 1u);
+  while (parent_chars > 1u && path[parent_chars - 1u] == (uint16_t)'\\') {
+    --parent_chars;
+  }
   *parent_bytes = parent_chars * sizeof(uint16_t);
   return true;
 }

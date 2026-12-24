@@ -2273,5 +2273,96 @@ TEST(RenameFlagsSuite, SameDirRenameDifferentParentCaseEmitsRenamedPair) {
       RunSameDirParentCaseNotifyCase(/*case_sensitive=*/true));
 }
 
+// Verifies DokanPrepareRenameDispatch validates FileRenameInformationEx flags
+// before rejecting a directory (or volume root) with an open descendant, while
+// valid directory renames still fail with STATUS_ACCESS_DENIED until the
+// descendant closes and never invoke MoveFile while rejected.
+TEST(RenameFlagsSuite, DirectoryWithOpenDescendantValidatesFlagsFirst) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenameOrderVol");
+  fs->SeedDirectory(L"\\parent_dir");
+  fs->SeedFile(L"\\parent_dir\\child.txt", {'o', 'k'});
+
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fs->SetHook(FsOp::kMoveFile, [move_calls, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      move_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    fstest::core::UniqueHandle child_h(
+        ::CreateFileW(mount.Path(L"parent_dir\\child.txt").c_str(),
+                      FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(child_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    fstest::core::UniqueHandle dir_h(::CreateFileW(
+        mount.Path(L"parent_dir").c_str(),
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    ASSERT_TRUE(dir_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    for (const ULONG bad_flags : {0x00000200UL, 0x00000400UL, 0x80000000UL}) {
+      SCOPED_TRACE(testing::Message()
+                   << "bad_flags=0x" << std::hex << bad_flags);
+      const auto res = fstest::core::SetRenameInfoEx(
+          dir_h.get(), L"renamed_dir", nullptr, bad_flags);
+      EXPECT_EQ(res.status, STATUS_NOT_SUPPORTED)
+          << fstest::core::FormatNtStatus(res.status);
+    }
+
+    const auto ex_valid =
+        fstest::core::SetRenameInfoEx(dir_h.get(), L"renamed_dir", nullptr, 0u);
+    EXPECT_EQ(ex_valid.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(ex_valid.status);
+    const auto legacy_valid = fstest::core::SetRenameInfo(
+        dir_h.get(), L"renamed_dir", nullptr, false);
+    EXPECT_EQ(legacy_valid.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(legacy_valid.status);
+
+    // Volume root also validates undefined flags before returning
+    // STATUS_ACCESS_DENIED.
+    const std::wstring nt_root =
+        L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":\\";
+    auto root_h =
+        OpenNtObject(nt_root, DELETE | SYNCHRONIZE, kShareAll,
+                     FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(root_h.ok()) << fstest::core::FormatNtStatus(root_h.status);
+    const auto root_bad = fstest::core::SetRenameInfoEx(
+        root_h.value->get(), L"not_root", nullptr, 0x00000200UL);
+    EXPECT_EQ(root_bad.status, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(root_bad.status);
+    const auto root_valid = fstest::core::SetRenameInfo(
+        root_h.value->get(), L"not_root", nullptr, false);
+    EXPECT_EQ(root_valid.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(root_valid.status);
+    root_h.value->reset();
+
+    EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+    // Closing the descendant lets the valid directory rename proceed.
+    child_h.reset();
+    const auto after_close = fstest::core::SetRenameInfo(
+        dir_h.get(), L"renamed_dir", nullptr, false);
+    EXPECT_EQ(after_close.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(after_close.status);
+    EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+  }
+
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

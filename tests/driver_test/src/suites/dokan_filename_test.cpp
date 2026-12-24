@@ -45,8 +45,9 @@ WCHAR NTAPI TestUpcaseWchar(WCHAR ch) {
 
 class ScopedFilenameTable {
  public:
-  ScopedFilenameTable(BOOL case_sensitive, DOKAN_UPCASE_WCHAR_FN upcase_fn) {
-    DokanFilenameTableInit(&table_, case_sensitive, upcase_fn);
+  ScopedFilenameTable(BOOL case_sensitive, DOKAN_UPCASE_WCHAR_FN upcase_fn,
+                      BOOL use_alt_stream = FALSE) {
+    DokanFilenameTableInit(&table_, case_sensitive, use_alt_stream, upcase_fn);
   }
   ~ScopedFilenameTable() { DokanFilenameTableDestroy(&table_); }
 
@@ -277,9 +278,13 @@ TEST(DokanFilenameTableSuite, DefaultStreamRenameLeavesSiblingStreamsIntact) {
 }
 
 TEST(DokanFilenameTableSuite, StreamRenameWithTypeSuffixAvoidsDuplication) {
-  ScopedFilenameTable table(/*case_sensitive=*/FALSE, TestUpcaseWchar);
+  // With UseAltStream disabled, :$DATA is kept literally as a separate slot and
+  // renaming \file.txt:old -> \file.txt:new:$DATA folds without duplicating.
+  ScopedFilenameTable table(/*case_sensitive=*/FALSE, TestUpcaseWchar,
+                            /*use_alt_stream=*/FALSE);
   PDOKAN_FILENAME_SLOT stream = AttachPath(table.get(), L"\\file.txt:old");
   PDOKAN_FILENAME_SLOT typed = AttachPath(table.get(), L"\\file.txt:old:$DATA");
+  EXPECT_NE(stream, typed);
 
   EXPECT_NE(
       DokanFilenameTableRename(table.get(), stream, L"\\file.txt:new:$DATA"),
@@ -294,6 +299,191 @@ TEST(DokanFilenameTableSuite, StreamRenameWithTypeSuffixAvoidsDuplication) {
   DokanFilenameTableDetach(table.get(), &reopened);
   DokanFilenameTableDetach(table.get(), &typed);
   DokanFilenameTableDetach(table.get(), &stream);
+}
+
+TEST(DokanFilenameTableSuite,
+     AltStreamCanonicalizesDataAliasesAcrossReverseAndDoubleRenames) {
+  ScopedFilenameTable table(/*case_sensitive=*/FALSE, TestUpcaseWchar,
+                            /*use_alt_stream=*/TRUE);
+  PDOKAN_FILENAME_SLOT stream = AttachPath(table.get(), L"\\a:s");
+  PDOKAN_FILENAME_SLOT typed = AttachPath(table.get(), L"\\a:s:$DATA");
+  PDOKAN_FILENAME_SLOT lower_typed = AttachPath(table.get(), L"\\a:s:$data");
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(stream, typed);
+  EXPECT_EQ(stream, lower_typed);
+  EXPECT_EQ(SnapshotPath(table.get(), typed), L"\\a:s");
+
+  // Reverse-direction rename through the :$DATA handle updates the untyped
+  // sibling and keeps it active across a second rename (including a typed
+  // target).
+  EXPECT_NE(DokanFilenameTableRename(table.get(), typed, L"\\a:t"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), stream), L"\\a:t");
+  EXPECT_EQ(SnapshotPath(table.get(), typed), L"\\a:t");
+
+  EXPECT_NE(DokanFilenameTableRename(table.get(), stream, L"\\a:u:$DATA"),
+            FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), stream), L"\\a:u");
+  EXPECT_EQ(SnapshotPath(table.get(), typed), L"\\a:u");
+  EXPECT_EQ(SnapshotPath(table.get(), lower_typed), L"\\a:u");
+
+  PDOKAN_FILENAME_SLOT reopened = AttachPath(table.get(), L"\\a:u:$Data");
+  EXPECT_EQ(reopened, stream);
+  EXPECT_EQ(reopened, typed);
+
+  // Self-rename to the :$DATA alias is a clean no-op.
+  EXPECT_NE(DokanFilenameTableRename(table.get(), typed, L"\\a:u:$DATA"),
+            FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), stream), L"\\a:u");
+
+  DokanFilenameTableDetach(table.get(), &reopened);
+  DokanFilenameTableDetach(table.get(), &lower_typed);
+  DokanFilenameTableDetach(table.get(), &typed);
+  DokanFilenameTableDetach(table.get(), &stream);
+}
+
+TEST(DokanFilenameTableSuite,
+     AltStreamDefaultDataAliasAndRootCanonicalization) {
+  ScopedFilenameTable table(/*case_sensitive=*/FALSE, TestUpcaseWchar,
+                            /*use_alt_stream=*/TRUE);
+  PDOKAN_FILENAME_SLOT base = AttachPath(table.get(), L"\\a");
+  PDOKAN_FILENAME_SLOT def_alias = AttachPath(table.get(), L"\\a::$DATA");
+  PDOKAN_FILENAME_SLOT other = AttachPath(table.get(), L"\\a:other");
+  ASSERT_NE(base, nullptr);
+  EXPECT_EQ(base, def_alias);
+  EXPECT_NE(base, other);
+  EXPECT_EQ(SnapshotPath(table.get(), def_alias), L"\\a");
+
+  // Moving the file via the ::$DATA handle relocates \a and sibling \a:other.
+  EXPECT_NE(DokanFilenameTableRename(table.get(), def_alias, L"\\b"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), base), L"\\b");
+  EXPECT_EQ(SnapshotPath(table.get(), def_alias), L"\\b");
+  EXPECT_EQ(SnapshotPath(table.get(), other), L"\\b:other");
+
+  // Moving the default stream to a named stream via the ::$DATA handle leaves
+  // sibling \b:other untouched.
+  EXPECT_NE(DokanFilenameTableRename(table.get(), def_alias, L"\\b:moved"),
+            FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), base), L"\\b:moved");
+  EXPECT_EQ(SnapshotPath(table.get(), other), L"\\b:other");
+
+  // Moving a named stream back onto ::$DATA displaces only \b, keeping sibling
+  // \b:other active for a subsequent file rename.
+  PDOKAN_FILENAME_SLOT new_def = AttachPath(table.get(), L"\\b");
+  EXPECT_NE(new_def, base);
+  EXPECT_NE(DokanFilenameTableRename(table.get(), base, L"\\b::$DATA"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), base), L"\\b");
+  EXPECT_EQ(SnapshotPath(table.get(), new_def), L"\\b");
+  EXPECT_EQ(SnapshotPath(table.get(), other), L"\\b:other");
+  EXPECT_NE(DokanFilenameTableRename(table.get(), base, L"\\c"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), base), L"\\c");
+  EXPECT_EQ(SnapshotPath(table.get(), new_def), L"\\b");
+  EXPECT_EQ(SnapshotPath(table.get(), other), L"\\c:other");
+
+  // Volume-root ::$DATA folds to \ and cannot be a rename source or target;
+  // root named streams still trim :$DATA.
+  PDOKAN_FILENAME_SLOT root = AttachPath(table.get(), L"\\");
+  PDOKAN_FILENAME_SLOT root_def = AttachPath(table.get(), L"\\::$DATA");
+  PDOKAN_FILENAME_SLOT root_ads = AttachPath(table.get(), L"\\:s:$DATA");
+  EXPECT_EQ(root, root_def);
+  EXPECT_EQ(SnapshotPath(table.get(), root_def), L"\\");
+  EXPECT_EQ(SnapshotPath(table.get(), root_ads), L"\\:s");
+  EXPECT_EQ(DokanFilenameTableRename(table.get(), root_def, L"\\x"), FALSE);
+  EXPECT_EQ(DokanFilenameTableRename(table.get(), base, L"\\::$DATA"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), base), L"\\c");
+
+  // Non-$DATA stream types and case-sensitive stream names remain distinct,
+  // while :$DATA suffix folding stays case-insensitive.
+  ScopedFilenameTable cs(/*case_sensitive=*/TRUE, TestUpcaseWchar,
+                         /*use_alt_stream=*/TRUE);
+  PDOKAN_FILENAME_SLOT cs_lower = AttachPath(cs.get(), L"\\f:s");
+  PDOKAN_FILENAME_SLOT cs_typed = AttachPath(cs.get(), L"\\f:s:$data");
+  PDOKAN_FILENAME_SLOT cs_upper = AttachPath(cs.get(), L"\\f:S");
+  PDOKAN_FILENAME_SLOT cs_idx =
+      AttachPath(cs.get(), L"\\d:$I30:$INDEX_ALLOCATION");
+  EXPECT_EQ(cs_lower, cs_typed);
+  EXPECT_NE(cs_lower, cs_upper);
+  EXPECT_EQ(SnapshotPath(cs.get(), cs_idx), L"\\d:$I30:$INDEX_ALLOCATION");
+
+  DokanFilenameTableDetach(cs.get(), &cs_idx);
+  DokanFilenameTableDetach(cs.get(), &cs_upper);
+  DokanFilenameTableDetach(cs.get(), &cs_typed);
+  DokanFilenameTableDetach(cs.get(), &cs_lower);
+  DokanFilenameTableDetach(table.get(), &root_ads);
+  DokanFilenameTableDetach(table.get(), &root_def);
+  DokanFilenameTableDetach(table.get(), &root);
+  DokanFilenameTableDetach(table.get(), &new_def);
+  DokanFilenameTableDetach(table.get(), &other);
+  DokanFilenameTableDetach(table.get(), &def_alias);
+  DokanFilenameTableDetach(table.get(), &base);
+}
+
+TEST(DokanFilenameTableSuite, AltStreamRenameLeavesNonDataStreamTypeIntact) {
+  ScopedFilenameTable table(/*case_sensitive=*/FALSE, TestUpcaseWchar,
+                            /*use_alt_stream=*/TRUE);
+  PDOKAN_FILENAME_SLOT dir = AttachPath(table.get(), L"\\d");
+  PDOKAN_FILENAME_SLOT data = AttachPath(table.get(), L"\\d:$I30:$DATA");
+  PDOKAN_FILENAME_SLOT idx =
+      AttachPath(table.get(), L"\\d:$I30:$INDEX_ALLOCATION");
+  ASSERT_NE(dir, nullptr);
+  ASSERT_NE(data, nullptr);
+  ASSERT_NE(idx, nullptr);
+  EXPECT_NE(data, idx);
+  EXPECT_EQ(SnapshotPath(table.get(), data), L"\\d:$I30");
+
+  // Renaming \d:$I30:$DATA -> \d:foo must not rewrite \d:$I30:$INDEX_ALLOCATION
+  // into \d:foo:$INDEX_ALLOCATION.
+  EXPECT_NE(DokanFilenameTableRename(table.get(), data, L"\\d:foo"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), data), L"\\d:foo");
+  EXPECT_EQ(SnapshotPath(table.get(), idx), L"\\d:$I30:$INDEX_ALLOCATION");
+  PDOKAN_FILENAME_SLOT idx_check1 =
+      AttachPath(table.get(), L"\\d:$I30:$INDEX_ALLOCATION");
+  EXPECT_EQ(idx_check1, idx);
+
+  // Renaming \d:foo -> \d:$I30:$DATA must not displace
+  // \d:$I30:$INDEX_ALLOCATION, even when replacing an existing \d:$I30 slot.
+  PDOKAN_FILENAME_SLOT old_i30 = AttachPath(table.get(), L"\\d:$I30");
+  EXPECT_NE(old_i30, data);
+  EXPECT_NE(DokanFilenameTableRename(table.get(), data, L"\\d:$I30:$DATA"),
+            FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), data), L"\\d:$I30");
+  EXPECT_EQ(SnapshotPath(table.get(), idx), L"\\d:$I30:$INDEX_ALLOCATION");
+  PDOKAN_FILENAME_SLOT idx_check2 =
+      AttachPath(table.get(), L"\\d:$I30:$INDEX_ALLOCATION");
+  EXPECT_EQ(idx_check2, idx);
+  PDOKAN_FILENAME_SLOT data_check = AttachPath(table.get(), L"\\d:$I30:$DATA");
+  EXPECT_EQ(data_check, data);
+  EXPECT_NE(data_check, old_i30);
+
+  // Renaming the directory itself still relocates both active stream slots,
+  // while leaving the displaced old_i30 slot behind.
+  EXPECT_NE(DokanFilenameTableRename(table.get(), dir, L"\\d2"), FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), dir), L"\\d2");
+  EXPECT_EQ(SnapshotPath(table.get(), data), L"\\d2:$I30");
+  EXPECT_EQ(SnapshotPath(table.get(), idx), L"\\d2:$I30:$INDEX_ALLOCATION");
+  EXPECT_EQ(SnapshotPath(table.get(), old_i30), L"\\d:$I30");
+
+  // Default-to-named stream rename (\f -> \f:$I30) also displaces only the
+  // exact target slot, not a sibling non-$DATA stream type.
+  PDOKAN_FILENAME_SLOT file = AttachPath(table.get(), L"\\f");
+  PDOKAN_FILENAME_SLOT file_other_type =
+      AttachPath(table.get(), L"\\f:$I30:$INDEX_ALLOCATION");
+  EXPECT_NE(DokanFilenameTableRename(table.get(), file, L"\\f:$I30:$DATA"),
+            FALSE);
+  EXPECT_EQ(SnapshotPath(table.get(), file), L"\\f:$I30");
+  PDOKAN_FILENAME_SLOT file_other_check =
+      AttachPath(table.get(), L"\\f:$I30:$INDEX_ALLOCATION");
+  EXPECT_EQ(file_other_check, file_other_type);
+
+  DokanFilenameTableDetach(table.get(), &file_other_check);
+  DokanFilenameTableDetach(table.get(), &file_other_type);
+  DokanFilenameTableDetach(table.get(), &file);
+  DokanFilenameTableDetach(table.get(), &data_check);
+  DokanFilenameTableDetach(table.get(), &idx_check2);
+  DokanFilenameTableDetach(table.get(), &old_i30);
+  DokanFilenameTableDetach(table.get(), &idx_check1);
+  DokanFilenameTableDetach(table.get(), &idx);
+  DokanFilenameTableDetach(table.get(), &data);
+  DokanFilenameTableDetach(table.get(), &dir);
 }
 
 TEST(DokanFilenameTableSuite, ReplacingRenameDisplacesTargetStreams) {
@@ -366,7 +556,8 @@ TEST(DokanFilenameTableSuite, NormalizationAndInvalidInputs) {
 
 TEST(DokanFilenameTableSuite, PrepareDiscardAndDestroyUnclosedSlots) {
   DOKAN_FILENAME_TABLE table{};
-  DokanFilenameTableInit(&table, /*CaseSensitive=*/FALSE, TestUpcaseWchar);
+  DokanFilenameTableInit(&table, /*CaseSensitive=*/FALSE,
+                         /*UseAltStream=*/FALSE, TestUpcaseWchar);
 
   DokanFilenameTableDiscard(nullptr);
   DokanFilenameStringRelease(nullptr);

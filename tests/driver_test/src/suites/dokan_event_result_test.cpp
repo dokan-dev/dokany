@@ -124,7 +124,8 @@ PEVENT_INFORMATION PopExtraStub(size_t size) {
 class ScopedSecurityHarness {
  public:
   explicit ScopedSecurityHarness(LPCWSTR path) {
-    DokanFilenameTableInit(&table_, /*CaseSensitive=*/FALSE, nullptr);
+    DokanFilenameTableInit(&table_, /*CaseSensitive=*/FALSE,
+                           /*UseAltStream=*/FALSE, nullptr);
     PDOKAN_FILENAME_SLOT prepared = DokanFilenameTablePrepare(&table_, path);
     slot_ = DokanFilenameTableCommit(&table_, prepared);
     g_stub.table = &table_;

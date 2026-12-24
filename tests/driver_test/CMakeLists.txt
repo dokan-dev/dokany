@@ -86,6 +86,7 @@ set(DRIVER_TEST_SUITE_SOURCES
 add_library(dokan_event_result_obj OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_event_result.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/path_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
 target_compile_definitions(dokan_event_result_obj PRIVATE
     _EXPORTING
@@ -111,6 +112,11 @@ add_executable(dokan_driver_test
     $<TARGET_OBJECTS:dokan_event_result_obj>
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})
+
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
+    PROPERTIES
+      INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../../sys")
 
 set_source_files_properties(
     src/suites/dokan_event_result_test.cpp

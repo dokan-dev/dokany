@@ -404,6 +404,8 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
 
   if (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) {
     DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/TRUE);
+  } else if (requestContext.IrpSp->MajorFunction == IRP_MJ_DIRECTORY_CONTROL) {
+    DokanRewindDirectoryCursorOnCanceledRestart(requestContext.IrpSp);
   }
   if (releaseTruncate) {
     // Release after dropping IrpList->ListLock (no nested spinlocks) and before

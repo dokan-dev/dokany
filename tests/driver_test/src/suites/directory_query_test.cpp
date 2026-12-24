@@ -192,19 +192,19 @@ struct AsyncDirQueryState {
   nt::UnicodeString pattern_us{};
 };
 
-void RecordAbandonedDirQuery() noexcept {
+void RecordAbandonedDirQuery(DWORD drain_ms = kCancelDrainTimeoutMs) noexcept {
   MarkHarnessLeaked();
   RecordFatalTeardownFailure();
   std::fprintf(stderr,
                "[directory_query_test] NtQueryDirectoryFile did not drain "
                "within %lu ms after CancelIoEx; abandoning async state to "
                "avoid late-completion UAF.\n",
-               kCancelDrainTimeoutMs);
+               drain_ms);
   if (IsRunningGtestCase()) {
     try {
       ADD_FAILURE() << "[directory_query_test] NtQueryDirectoryFile did not "
                        "drain within "
-                    << kCancelDrainTimeoutMs
+                    << drain_ms
                     << " ms after CancelIoEx; abandoning async state.";
     } catch (...) {
     }
@@ -917,8 +917,10 @@ void PumpRawDirReplies(const std::shared_ptr<RawDirPumpState> &st,
                   ev->Operation.Directory.FileIndex);
             }
             const auto reply = build_reply(step++, ev);
-            SendRawReply(st->disk.get(), reply.data(),
-                         static_cast<ULONG>(reply.size()), st->timeout_ms);
+            if (!reply.empty()) {
+              SendRawReply(st->disk.get(), reply.data(),
+                           static_cast<ULONG>(reply.size()), st->timeout_ms);
+            }
             return;
           }
           ReplyIncidental(st->disk.get(), ev, st->timeout_ms);
@@ -1470,6 +1472,447 @@ TEST(DirectoryQuerySuite,
     observed = st->observed_file_indices;
   }
   EXPECT_EQ(observed, expected_indices);
+
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+constexpr ULONG64 kCancelDirContext = 1003;
+constexpr ULONG64 kTimeoutKeepDirContext = 1004;
+constexpr ULONG64 kTimeoutRestartDirContext = 1005;
+// Exceeds DOKAN_IRP_PENDING_TIMEOUT (15 s) + DOKAN_CHECK_INTERVAL (5 s) with
+// slack so the driver's timeout sweep fires before the test cancels.
+constexpr DWORD kMinTimeoutWaitMs = 35000u;
+
+void ActivateRawKeepalive(const RawDriverSession &session, DWORD timeout_ms,
+                          UniqueHandle *keepalive_out) {
+  auto opened =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened.ok()) << FormatNtStatus(opened.status);
+  const FsctlOutcome act =
+      SendFsctlBounded(opened.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  ASSERT_TRUE(act.ok()) << FormatNtStatus(act.status);
+  *keepalive_out = std::move(*opened.value);
+}
+
+OverlappedDirQueryResult RunCanceledQueryDirectory(
+    HANDLE dir_handle, BOOLEAN restart_scan, HANDLE parked_event,
+    DWORD park_timeout_ms, DWORD drain_timeout_ms, uint8_t *out_buf) {
+  OverlappedDirQueryResult result;
+  result.information = kIosbInfoSentinel;
+  auto state = std::make_unique<AsyncDirQueryState>();
+  state->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                    /*bInitialState=*/FALSE, nullptr));
+  if (!state->event.valid()) {
+    result.status = STATUS_INSUFFICIENT_RESOURCES;
+    return result;
+  }
+  state->iosb.status = STATUS_PENDING;
+  state->iosb.information = kIosbInfoSentinel;
+  state->out_words.assign(kCursorBufBytes / sizeof(uint64_t), 0u);
+  std::memset(state->out_words.data(), kSentinelByte, kCursorBufBytes);
+  ::ResetEvent(parked_event);
+
+  NTSTATUS st = Ntdll().NtQueryDirectoryFile(
+      dir_handle, state->event.get(), nullptr, &state->iosb, &state->iosb,
+      state->out_words.data(), static_cast<ULONG>(kCursorBufBytes),
+      nt::FileInfoClass::FileBothDirectoryInformation,
+      /*return_single_entry=*/TRUE, nullptr, restart_scan);
+  if (st != STATUS_PENDING) {
+    result.status = st;
+    result.information = state->iosb.information;
+    std::memcpy(out_buf, state->out_words.data(), kCursorBufBytes);
+    return result;
+  }
+
+  result.pended = true;
+  const HANDLE waits[2] = {parked_event, state->event.get()};
+  const DWORD wait =
+      ::WaitForMultipleObjects(2, waits, /*bWaitAll=*/FALSE, park_timeout_ms);
+  if (wait != WAIT_OBJECT_0 + 1) {
+    const BOOL canceled =
+        ::CancelIoEx(dir_handle, reinterpret_cast<LPOVERLAPPED>(&state->iosb));
+    const DWORD cancel_err = (canceled == FALSE) ? ::GetLastError() : 0u;
+    if (canceled == FALSE && cancel_err != ERROR_NOT_FOUND) {
+      ADD_FAILURE() << "CancelIoEx failed: " << FormatWin32Error(cancel_err);
+    }
+    const DWORD drain_ms =
+        (wait == WAIT_OBJECT_0) ? drain_timeout_ms : kCancelDrainTimeoutMs;
+    if (::WaitForSingleObject(state->event.get(), drain_ms) != WAIT_OBJECT_0) {
+      RecordAbandonedDirQuery(drain_ms);
+      static_cast<void>(state.release());
+      result.status = STATUS_IO_TIMEOUT;
+      return result;
+    }
+    if (wait != WAIT_OBJECT_0) {
+      result.status = STATUS_IO_TIMEOUT;
+      return result;
+    }
+  }
+
+  result.status = state->iosb.status;
+  result.information = state->iosb.information;
+  std::memcpy(out_buf, state->out_words.data(), kCursorBufBytes);
+  return result;
+}
+
+// Verifies DokanIrpCancelRoutine rewinds ccb->Context to 0 when a pended
+// SL_RESTART_SCAN IRP_MN_QUERY_DIRECTORY is canceled, while canceling a
+// non-restart query preserves the existing cursor (7). Kept separate from the
+// timeout test and bounded with an active keepalive handle so the 15 s driver
+// IRP timeout still unblocks without unmounting if a filter synchronizes the
+// request.
+TEST(DirectoryQuerySuite, RestartScanCancelRewindsCursor) {
+  ASSERT_NE(Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD drain_ms = (std::max)(timeout_ms, kMinTimeoutWaitMs);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok()) << FormatNtStatus(opened_disk.status);
+  const FsctlOutcome arm = ArmRawSession(opened_disk.value->get(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << FormatNtStatus(arm.status);
+
+  auto st = std::make_shared<RawDirPumpState>();
+  st->disk = std::move(*opened_disk.value);
+  st->timeout_ms = timeout_ms;
+  auto parked = std::make_shared<UniqueHandle>(::CreateEventW(
+      nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(parked->valid());
+
+  // Declare keepalive_disk before pump and stop_guard so teardown releases the
+  // session before closing the keepalive handle.
+  UniqueHandle keepalive_disk;
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st, parked] {
+    PumpRawDirReplies(
+        st, L"\\cancel_dir", kCancelDirContext,
+        [parked](int step, const EVENT_CONTEXT *ev) -> std::vector<uint8_t> {
+          if (step == 0) {
+            const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
+            return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
+                                 /*dir_index=*/7u, entry.data(),
+                                 static_cast<ULONG>(entry.size()),
+                                 static_cast<ULONG>(entry.size()));
+          }
+          if (step == 1 || step == 3) {
+            ::SetEvent(parked->get());
+            return {};
+          }
+          return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
+                               ev->Context, /*dir_index=*/0u, nullptr, 0u, 0u);
+        });
+  }));
+
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\cancel_dir";
+  auto h = OpenNtObject(target, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                        FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+  ASSERT_NO_FATAL_FAILURE(
+      ActivateRawKeepalive(session, timeout_ms, &keepalive_disk));
+
+  std::vector<uint64_t> buf(kCursorBufBytes / sizeof(uint64_t), 0u);
+  auto *buf_bytes = reinterpret_cast<uint8_t *>(buf.data());
+  const auto run_normal = [&](BOOLEAN restart_scan) {
+    OverlappedDirQueryOptions opts;
+    opts.return_single_entry = TRUE;
+    opts.restart_scan = restart_scan;
+    opts.buffer_fill = kSentinelByte;
+    opts.initial_iosb_info = kIosbInfoSentinel;
+    opts.timeout_ms = timeout_ms;
+    return RunOverlappedQueryDirectory(
+        h.value->get(), buf.data(), static_cast<ULONG>(kCursorBufBytes), opts);
+  };
+
+  // Advance cursor to 7.
+  OverlappedDirQueryResult res = run_normal(/*restart_scan=*/TRUE);
+  ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+
+  // Non-restart cancel control: cursor must stay 7.
+  res =
+      RunCanceledQueryDirectory(h.value->get(), /*restart_scan=*/FALSE,
+                                parked->get(), timeout_ms, drain_ms, buf_bytes);
+  ASSERT_TRUE(res.pended);
+  ASSERT_EQ(res.status, STATUS_CANCELLED) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
+
+  res = run_normal(/*restart_scan=*/FALSE);
+  ASSERT_EQ(res.status, STATUS_NO_MORE_FILES) << FormatNtStatus(res.status);
+
+  // Restart cancel: cursor must rewind from 7 to 0.
+  res =
+      RunCanceledQueryDirectory(h.value->get(), /*restart_scan=*/TRUE,
+                                parked->get(), timeout_ms, drain_ms, buf_bytes);
+  ASSERT_TRUE(res.pended);
+  ASSERT_EQ(res.status, STATUS_CANCELLED) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(buf_bytes, kCursorBufBytes, kSentinelByte));
+
+  res = run_normal(/*restart_scan=*/FALSE);
+  ASSERT_EQ(res.status, STATUS_NO_MORE_FILES) << FormatNtStatus(res.status);
+
+  h.value->reset();
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  keepalive_disk.reset();
+  EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+
+  std::vector<ULONG> observed;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    observed = st->observed_file_indices;
+  }
+  const std::vector<ULONG> expected = {0u, 7u, 7u, 0u, 0u};
+  EXPECT_EQ(observed, expected);
+
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+struct RawTimeoutDirState {
+  UniqueHandle disk;
+  DWORD timeout_ms = 15000;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> pump_error{false};
+  std::mutex mu;
+  std::array<std::vector<ULONG>, 2> observed;
+};
+
+void DispatchTimeoutDirEvent(RawTimeoutDirState *st, std::array<int, 2> *steps,
+                             const EVENT_CONTEXT *ev, ULONG ev_len) {
+  static constexpr std::array<std::wstring_view, 2> kSuffixes = {
+      L"\\timeout_keep", L"\\timeout_restart"};
+  static constexpr std::array<ULONG64, 2> kContexts = {
+      kTimeoutKeepDirContext, kTimeoutRestartDirContext};
+
+  for (size_t i = 0; i < 2u; ++i) {
+    if (CreateEventMatchesSuffix(ev, ev_len, kSuffixes[i])) {
+      ReplySimpleCreate(st->disk.get(), ev->SerialNumber, kContexts[i],
+                        DOKAN_FILE_DIRECTORY, st->timeout_ms);
+      return;
+    }
+    if (ev->MajorFunction != kIrpMjDirectoryControl ||
+        ev->MinorFunction != kIrpMnQueryDirectory ||
+        ev->Context != kContexts[i]) {
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->observed[i].push_back(ev->Operation.Directory.FileIndex);
+    }
+    const int step = (*steps)[i]++;
+    if (step == 0) {
+      const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
+      const auto reply = BuildDirReply(
+          ev->SerialNumber, STATUS_SUCCESS, ev->Context, /*dir_index=*/7u,
+          entry.data(), static_cast<ULONG>(entry.size()),
+          static_cast<ULONG>(entry.size()));
+      SendRawReply(st->disk.get(), reply.data(),
+                   static_cast<ULONG>(reply.size()), st->timeout_ms);
+    } else if (step >= 2) {
+      const auto reply =
+          BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
+                        /*dir_index=*/0u, nullptr, 0u, 0u);
+      SendRawReply(st->disk.get(), reply.data(),
+                   static_cast<ULONG>(reply.size()), st->timeout_ms);
+    }
+    // Step 1 intentionally withholds the reply so DokanTimeoutThread expires
+    // it.
+    return;
+  }
+  ReplyIncidental(st->disk.get(), ev, st->timeout_ms);
+}
+
+void PumpRawTimeoutDirReplies(const std::shared_ptr<RawTimeoutDirState> &st) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 2, 0u);
+  std::array<int, 2> steps = {0, 0};
+
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe),
+        out_buf.data(), static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->pump_error.store(true, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information == 0) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    ForEachPulledEvent(out_buf, res.information,
+                       [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+                         DispatchTimeoutDirEvent(st.get(), &steps, ev, ev_len);
+                       });
+  }
+}
+
+// Verifies DokanCancelPendingIrp rewinds ccb->Context to 0 when a pended
+// SL_RESTART_SCAN IRP_MN_QUERY_DIRECTORY expires in DokanTimeoutThread with an
+// active keepalive handle, while a concurrent non-restart timeout preserves
+// cursor 7. Both handles expire in one 15 s pending-IRP timeout window.
+TEST(DirectoryQuerySuite, RestartScanTimeoutRewindsCursorWithKeepalive) {
+  ASSERT_NE(Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, kMinTimeoutWaitMs);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok()) << FormatNtStatus(opened_disk.status);
+  const FsctlOutcome arm = ArmRawSession(opened_disk.value->get(), timeout_ms);
+  ASSERT_TRUE(arm.ok()) << FormatNtStatus(arm.status);
+
+  auto st = std::make_shared<RawTimeoutDirState>();
+  st->disk = std::move(*opened_disk.value);
+  st->timeout_ms = timeout_ms;
+
+  struct TimeoutQueryOutcome {
+    OverlappedDirQueryResult res;
+    std::vector<uint8_t> buf = std::vector<uint8_t>(kCursorBufBytes, 0u);
+  };
+  auto keep_h = std::make_shared<UniqueHandle>();
+  auto restart_h = std::make_shared<UniqueHandle>();
+  auto keep_out = std::make_shared<TimeoutQueryOutcome>();
+  auto restart_out = std::make_shared<TimeoutQueryOutcome>();
+
+  // Declare stop_guard after the workers and keepalive_disk so early-exit
+  // unwind releases the session (canceling parked IRPs) before joining workers
+  // or closing the keepalive handle.
+  UniqueHandle keepalive_disk;
+  ScopedWorker pump(timeout_ms);
+  ScopedWorker keep_worker(wait_ms);
+  ScopedWorker restart_worker(wait_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st] { PumpRawTimeoutDirReplies(st); }));
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+  auto opened_keep = OpenNtObject(prefix + L"\\timeout_keep",
+                                  FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                                  FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(opened_keep.ok()) << FormatNtStatus(opened_keep.status);
+  *keep_h = std::move(*opened_keep.value);
+
+  auto opened_restart = OpenNtObject(prefix + L"\\timeout_restart",
+                                     FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                                     kShareAll, FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(opened_restart.ok()) << FormatNtStatus(opened_restart.status);
+  *restart_h = std::move(*opened_restart.value);
+
+  ASSERT_NO_FATAL_FAILURE(
+      ActivateRawKeepalive(session, timeout_ms, &keepalive_disk));
+
+  const auto run_query = [](HANDLE h, BOOLEAN restart_scan, DWORD q_timeout_ms,
+                            uint8_t *buf) {
+    OverlappedDirQueryOptions opts;
+    opts.return_single_entry = TRUE;
+    opts.restart_scan = restart_scan;
+    opts.buffer_fill = kSentinelByte;
+    opts.initial_iosb_info = kIosbInfoSentinel;
+    opts.timeout_ms = q_timeout_ms;
+    return RunOverlappedQueryDirectory(
+        h, buf, static_cast<ULONG>(kCursorBufBytes), opts);
+  };
+
+  std::vector<uint8_t> scratch(kCursorBufBytes, 0u);
+  ASSERT_EQ(run_query(keep_h->get(), /*restart_scan=*/TRUE, timeout_ms,
+                      scratch.data())
+                .status,
+            STATUS_SUCCESS);
+  ASSERT_EQ(run_query(restart_h->get(), /*restart_scan=*/TRUE, timeout_ms,
+                      scratch.data())
+                .status,
+            STATUS_SUCCESS);
+
+  ASSERT_TRUE(keep_worker.Start([keep_h, keep_out, wait_ms, run_query] {
+    keep_out->res = run_query(keep_h->get(), /*restart_scan=*/FALSE, wait_ms,
+                              keep_out->buf.data());
+  }));
+  ASSERT_TRUE(
+      restart_worker.Start([restart_h, restart_out, wait_ms, run_query] {
+        restart_out->res = run_query(restart_h->get(), /*restart_scan=*/TRUE,
+                                     wait_ms, restart_out->buf.data());
+      }));
+
+  const DWORD join_ms = wait_ms + kCancelDrainTimeoutMs + 1000u;
+  ASSERT_TRUE(keep_worker.Join(join_ms));
+  ASSERT_TRUE(restart_worker.Join(join_ms));
+
+  EXPECT_TRUE(keep_out->res.pended);
+  EXPECT_EQ(keep_out->res.status, STATUS_INSUFFICIENT_RESOURCES)
+      << FormatNtStatus(keep_out->res.status);
+  EXPECT_EQ(keep_out->res.information, 0u);
+  EXPECT_TRUE(
+      AllBytesEqual(keep_out->buf.data(), kCursorBufBytes, kSentinelByte));
+
+  EXPECT_TRUE(restart_out->res.pended);
+  EXPECT_EQ(restart_out->res.status, STATUS_INSUFFICIENT_RESOURCES)
+      << FormatNtStatus(restart_out->res.status);
+  EXPECT_EQ(restart_out->res.information, 0u);
+  EXPECT_TRUE(
+      AllBytesEqual(restart_out->buf.data(), kCursorBufBytes, kSentinelByte));
+
+  // Volume stays mounted under keepalive; follow-up non-restart queries observe
+  // cursor 7 on the control handle and cursor 0 on the restarted handle.
+  EXPECT_EQ(run_query(keep_h->get(), /*restart_scan=*/FALSE, timeout_ms,
+                      scratch.data())
+                .status,
+            STATUS_NO_MORE_FILES);
+  EXPECT_EQ(run_query(restart_h->get(), /*restart_scan=*/FALSE, timeout_ms,
+                      scratch.data())
+                .status,
+            STATUS_NO_MORE_FILES);
+
+  keep_h->reset();
+  restart_h->reset();
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  keepalive_disk.reset();
+  EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+
+  std::array<std::vector<ULONG>, 2> observed;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    observed = st->observed;
+  }
+  EXPECT_EQ(observed[0], (std::vector<ULONG>{0u, 7u, 7u}));
+  EXPECT_EQ(observed[1], (std::vector<ULONG>{0u, 0u, 0u}));
 
   if (stop_guard.released) {
     slot_guard.Disarm();

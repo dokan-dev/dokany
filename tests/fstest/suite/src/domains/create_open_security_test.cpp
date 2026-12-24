@@ -483,6 +483,67 @@ TEST_F(CreateOpenTest, NtCreateFileRelativeToDirectoryHandle) {
   EXPECT_EQ(*verify.value, "deep");
 }
 
+// Spec: WDK NtCreateFile / [MS-FSA] 2.1.5.1 -- relative creates whose composed
+// volume-relative path exceeds 65534 bytes (max even UNICODE_STRING.Length)
+// fail with STATUS_OBJECT_NAME_INVALID, including the 65536/65538 boundary.
+TEST_F(CreateOpenTest, NtCreateFileRelativePathOverMaxUnicodeStringRejected) {
+  const std::wstring dir = TestPath(L"rel_overlong_parent");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+
+  auto dir_h = core::NtCreateFilePath(
+      TestNtPath(L"rel_overlong_parent"),
+      FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_FILE |
+          FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      0, core::kShareAll, nt::kFileOpen,
+      nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_NT_STATUS(dir_h.status, STATUS_SUCCESS);
+
+  // Keep every component at most 201 WCHARs (<= 255) with no trailing or
+  // consecutive backslashes so rejection reflects total composed length.
+  const auto make_leaf = [](size_t total_chars) {
+    std::wstring leaf(total_chars, L'a');
+    for (size_t i = 200u; i + 1u < total_chars; i += 201u) {
+      leaf[i] = L'\\';
+    }
+    return leaf;
+  };
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  // On every root (including UNC, where FileNameInformation prepends
+  // \server\share), \rel_overlong_parent plus a 32766-WCHAR leaf exceeds
+  // 65534 bytes.
+  {
+    const std::wstring leaf = make_leaf(nt::kMaxUnicodeStringChars);
+    const auto res = core::OpenRelative(
+        dir_h.value->get(), leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        core::kShareAll, nt::kFileCreate, kSyncFile);
+    EXPECT_NT_STATUS(res.status, STATUS_OBJECT_NAME_INVALID);
+  }
+
+  if (IsLocalVolume()) {
+    const auto base_name =
+        core::QueryFileNameInfo(dir_h.value->get(), /*normalized=*/false);
+    ASSERT_NT_STATUS(base_name.status, STATUS_SUCCESS);
+    const size_t base_chars = base_name.value->size();
+    ASSERT_GE(base_chars, 2u);
+    ASSERT_NE(base_name.value->back(), L'\\');
+    ASSERT_LT(base_chars, nt::kMaxUnicodeStringChars);
+
+    for (const size_t target_bytes : {size_t{65536u}, size_t{65538u}}) {
+      SCOPED_TRACE(target_bytes);
+      const size_t leaf_chars =
+          (target_bytes / sizeof(wchar_t)) - base_chars - 1u;
+      ASSERT_LE(leaf_chars, nt::kMaxUnicodeStringChars);
+      const std::wstring leaf = make_leaf(leaf_chars);
+      const auto res = core::OpenRelative(
+          dir_h.value->get(), leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          core::kShareAll, nt::kFileCreate, kSyncFile);
+      EXPECT_NT_STATUS(res.status, STATUS_OBJECT_NAME_INVALID);
+    }
+  }
+}
+
 // Spec: Win32 CreateFileW / [MS-FSA] 2.1.5.1.2.1 -- TRUNCATE_EXISTING fails
 // with ERROR_ACCESS_DENIED on a READONLY file without modifying its contents.
 TEST_F(CreateOpenTest, TruncateExistingOnReadOnlyFileFails) {

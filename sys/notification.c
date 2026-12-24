@@ -600,6 +600,9 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
       DokanFreePendingRenameContext(RequestContext->Irp,
                                     /*MarkOutcomeUnknown=*/TRUE);
       DokanReleasePendingTruncateIfCounted(RequestContext);
+    } else if (RequestContext->IrpSp->MajorFunction ==
+               IRP_MJ_DIRECTORY_CONTROL) {
+      DokanRewindDirectoryCursorOnCanceledRestart(RequestContext->IrpSp);
     }
     DokanFreeAllocatedMdl(RequestContext);
     RequestContext->Irp->IoStatus.Information = 0;

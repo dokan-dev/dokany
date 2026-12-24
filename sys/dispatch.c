@@ -420,7 +420,10 @@ static NTSTATUS DokanDispatchMajorFunction(
   // would modify it then return write protected status.
   if (IS_DEVICE_READ_ONLY(deviceObject)) {
     if ((majorFunction == IRP_MJ_WRITE) ||
-        (majorFunction == IRP_MJ_SET_INFORMATION) ||
+        // FilePositionInformation updates only FileObject->CurrentByteOffset.
+        (majorFunction == IRP_MJ_SET_INFORMATION &&
+         RequestContext->IrpSp->Parameters.SetFile.FileInformationClass !=
+             FilePositionInformation) ||
         (majorFunction == IRP_MJ_SET_EA) ||
         (majorFunction == IRP_MJ_FLUSH_BUFFERS) ||
         (majorFunction == IRP_MJ_SET_SECURITY) ||

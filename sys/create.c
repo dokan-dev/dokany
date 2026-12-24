@@ -120,6 +120,13 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN DokanIsValidRootedCreateName(
+    _In_ const UNICODE_STRING *FileName) {
+  return (BOOLEAN)(FileName->Length > 0 &&
+                   (FileName->Length % sizeof(WCHAR)) == 0 &&
+                   FileName->Buffer != NULL && FileName->Buffer[0] == L'\\');
+}
+
 static NTSTATUS DokanBuildCreateFileName(
     __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
     __in_opt const UNICODE_STRING *RelatedFileName, __out PWCHAR *OutFileName,
@@ -155,11 +162,9 @@ static NTSTATUS DokanBuildCreateFileName(
     }
     needBackSlashAfterRelatedFile = (BOOLEAN)insertSeparator;
     fileNameLength = (ULONG)joinedBytes;
+  } else if (!DokanIsValidRootedCreateName(&FileObject->FileName)) {
+    return STATUS_OBJECT_NAME_INVALID;
   } else {
-    if (FileObject->FileName.Length > 0 &&
-        FileObject->FileName.Buffer == NULL) {
-      return STATUS_OBJECT_NAME_INVALID;
-    }
     fileNameLength = FileObject->FileName.Length;
   }
 
@@ -190,7 +195,7 @@ static NTSTATUS DokanBuildCreateFileName(
                     FileObject->FileName.Buffer, FileObject->FileName.Length);
     }
     DOKAN_LOG_FINE_IRP(RequestContext, "Absolute FileName=\"%ls\"", fileName);
-  } else if (FileObject->FileName.Length > 0) {
+  } else {
     RtlCopyMemory(fileName, FileObject->FileName.Buffer,
                   FileObject->FileName.Length);
   }
@@ -199,7 +204,8 @@ static NTSTATUS DokanBuildCreateFileName(
   DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
 
   if (!DokanCoreValidateCreatePath((const uint16_t *)fileName,
-                                   fileNameLength)) {
+                                   fileNameLength) ||
+      fileName[0] != L'\\') {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Rejected malformed create path (Length=%lu)",
                        fileNameLength);
@@ -1192,7 +1198,7 @@ Return Value:
       DOKAN_LOG_FINE_IRP(RequestContext, "IrpSp->Flags SL_OPEN_TARGET_DIRECTORY");
     }
 
-    if ((fileObject->FileName.Length > sizeof(WCHAR)) &&
+    if ((fileObject->FileName.Length >= 2 * sizeof(WCHAR)) &&
         (fileObject->FileName.Buffer != NULL) &&
         (fileObject->FileName.Buffer[1] == L'\\') &&
         (fileObject->FileName.Buffer[0] == L'\\')) {

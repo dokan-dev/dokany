@@ -862,9 +862,10 @@ static BOOLEAN DokanIsVolumeRootFcb(__in PDokanFCB Fcb) {
 }
 
 // Validates rename input and targetFileObject, rejects volume-root directory
-// sources before flushing, flushes cached descendants with no locks held, and
-// snapshots targetFcb->FileName (releasing targetFcb before returning so
-// DokanDispatchSetInformation can acquire fcb without dual-FCB lock nesting).
+// sources and directories with open descendants before flushing, flushes cached
+// descendants with no locks held, and snapshots targetFcb->FileName (releasing
+// targetFcb before returning so DokanDispatchSetInformation can acquire fcb
+// without dual-FCB lock nesting).
 static NTSTATUS DokanPrepareRenameDispatch(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     _Pre_maybenull_ _Pre_writable_byte_size_(StackBufBytes) PWCH StackBuf,
@@ -903,6 +904,17 @@ static NTSTATUS DokanPrepareRenameDispatch(
   if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) &&
       DokanIsVolumeRootFcb(Fcb)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Rejecting rename of volume root");
+    return STATUS_ACCESS_DENIED;
+  }
+
+  // Reject directory renames while any descendant has an open handle or
+  // admitted in-flight create ([MS-FSA] 2.1.5.15.12), after input validation
+  // and the volume-root check, and before flushing, with no FCB lock held.
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) &&
+      DokanHasOpenDescendantFcb(RequestContext->Vcb, Fcb)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting directory rename for FCB=%p: open descendant exists", Fcb);
     return STATUS_ACCESS_DENIED;
   }
 
@@ -1568,18 +1580,6 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
         status = STATUS_INVALID_PARAMETER;
         __leave;
       }
-      // Reject directory renames while any descendant has an open handle or
-      // admitted in-flight create ([MS-FSA] 2.1.5.15.12), before flushing or
-      // acquiring any FCB lock.
-      if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY) &&
-          DokanHasOpenDescendantFcb(RequestContext->Vcb, fcb)) {
-        DOKAN_LOG_FINE_IRP(
-            RequestContext,
-            "Rejecting directory rename for FCB=%p: open descendant exists",
-            fcb);
-        status = STATUS_ACCESS_DENIED;
-        __leave;
-      }
       isRename = TRUE;
       status = DokanPrepareRenameDispatch(
           RequestContext, fcb, targetParentStackBuf,
@@ -1807,6 +1807,14 @@ static VOID DokanCompleteDispositionInformation(
       RequestContext->Irp->IoStatus.Status = STATUS_FILE_CLOSED;
       return;
     }
+    if (RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Unexpected non-zero NT_SUCCESS disposition status 0x%08X.",
+          RequestContext->Irp->IoStatus.Status);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+      return;
+    }
     DOKAN_CORE_DISPOSITION_DECISION decision = {0};
     const BOOLEAN ccbDeleteOnClose =
         (BOOLEAN)(DokanCCBFlagsIsSet(Ccb, DOKAN_DELETE_ON_CLOSE) != 0);
@@ -1840,6 +1848,18 @@ static VOID DokanCompleteDispositionInformation(
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Refusing delete disposition on volume root");
     RequestContext->Irp->IoStatus.Status = STATUS_CANNOT_DELETE;
+    return;
+  }
+
+  // dokan/setfile.c populates Operation.Delete.DeletePending only on
+  // STATUS_SUCCESS; reject other NT_SUCCESS replies instead of treating a
+  // zeroed echo as a clear of DOKAN_FCB_STATE_DELETE_PENDING.
+  if (RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Unexpected non-zero NT_SUCCESS disposition status 0x%08X.",
+        RequestContext->Irp->IoStatus.Status);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     return;
   }
 
