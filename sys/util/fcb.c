@@ -168,11 +168,33 @@ _IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
        entry != &Fcb->PendingTruncateList; entry = entry->Flink) {
     PDOKAN_PENDING_TRUNCATE node =
         CONTAINING_RECORD(entry, DOKAN_PENDING_TRUNCATE, ListEntry);
-    if (node != CompletingTruncate && node->ConcurrentWriteEnd > CapEndOffset) {
+    if (CompletingTruncate != NULL && node == CompletingTruncate) {
+      continue;
+    }
+    if (node->ConcurrentWriteEnd > CapEndOffset) {
       node->ConcurrentWriteEnd = CapEndOffset;
     }
   }
   KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanCapPendingOverwriteWriteEnds(
+        __inout PDokanFCB Fcb, __in_opt const DokanCCB *CompletingCcb,
+        __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
+        __in LONG64 CapEndOffset) {
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB other = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (CompletingCcb != NULL && other == CompletingCcb) {
+      continue;
+    }
+    if (other->PendingOverwriteCounted &&
+        ReadAcquire64(&other->OverwriteConcurrentWriteEnd) > CapEndOffset) {
+      InterlockedExchange64(&other->OverwriteConcurrentWriteEnd, CapEndOffset);
+    }
+  }
+  DokanCapPendingTruncateWriteEnds(Fcb, CompletingTruncate, CapEndOffset);
 }
 
 static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb);
