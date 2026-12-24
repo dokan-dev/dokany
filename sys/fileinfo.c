@@ -1500,7 +1500,6 @@ static NTSTATUS DokanDispatchSetSizeInformation(
 
 NTSTATUS
 DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
-
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PFILE_OBJECT fileObject;
   PDokanCCB ccb;
