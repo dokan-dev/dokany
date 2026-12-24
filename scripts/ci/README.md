@@ -11,7 +11,9 @@ job classifies modified paths so docs/non-code-only changes skip builds and VM t
 cancels in-flight `pull_request` runs and deletes `refs/pull/<N>/merge` caches
 when a same-repo PR is closed or merged (`pull_request: [closed]`), and prunes
 superseded `refs/heads/master` caches (keeping the newest per logical family,
-or 2 for `fstest-tools-bin` and `msys2`, with a 2-hour access grace window) plus
+or 2 for `fstest-tools-bin`, `driver-test-bin`, and `msys2`, with a 2-hour
+access grace window; `codeql-trap-*` caches are grouped per language across
+schema and CLI versions) plus
 any remaining closed-PR `refs/pull/<N>/merge` caches (including fork PRs) after
 `master` builds complete and on a daily schedule. Kernel driver static analysis
 against Microsoft's WHCP 26H1 CodeQL suites runs in a 2-config matrix (`full`
@@ -274,9 +276,11 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
   `wix-nuget`, `wixca-nuget` (via
   [`.github/actions/restore-wixca-nuget`](../../.github/actions/restore-wixca-nuget/action.yml)),
   `dokan2-installer` (SHA-256 verified against pinned Dokan `2.3.1.1000`),
-  `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`, `fstest-deps`,
-  `codeql-whcp`,
-  `sonar-scanner`, `sonar-cache`, and `doxygen-linux`) are read-only on pull requests (`actions/cache/save` is skipped), and any
+  `cygwin-installed`, `msys2-toolchains`, `fstest-tools-bin`,
+  `driver-test-bin`, `fstest-deps`, `codeql-whcp`, `sonar-scanner`,
+  `sonar-cache`, and `doxygen-linux`) are read-only on pull requests
+  (`actions/cache/save` is skipped), and `codeql-trap-*` caches are uploaded
+  only from the default branch by `github/codeql-action`; any
   VM-image caches created by a pull request are scoped to `refs/pull/<N>/merge`
   (so they cannot replace `master` images) and cleaned up by
   [`.github/workflows/cleanup-pr-caches.yml`](../../.github/workflows/cleanup-pr-caches.yml)
