@@ -113,10 +113,6 @@
           "reason": "DokanCompleteQueryInformation copies zero AllocationSize verbatim into AdvancedFCBHeader.AllocationSize for FileAllInformation and FileNetworkOpenInformation, skipping oplock breaks for byte-range locks (#1411).",
           "gap": "GAP-11"
         },
-        "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation": {
-          "reason": "DokanCompleteQueryInformation leaves AdvancedFCBHeader.AllocationSize at 0, so FileAllocationInformation truncation to 0 skips MmCanFileBeTruncated instead of returning STATUS_USER_MAPPED_FILE (#1411).",
-          "gap": "GAP-11"
-        },
         "PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked": {
           "reason": "DokanCompleteQueryInformation leaves AdvancedFCBHeader.AllocationSize at 0, so FsRtlCheckLockForOplockRequest ignores an existing byte-range lock past offset 0 instead of returning ERROR_OPLOCK_NOT_GRANTED (#1411).",
           "gap": "GAP-11"

@@ -163,8 +163,7 @@ handle), so the `mirror_unc` entry carries `allow_xpass`.
 - **Affected Targets:** `memfs`, `mirror`
 - **Tracking Issues:**
   [#1338](https://github.com/dokan-dev/dokany/issues/1338),
-  [#1343](https://github.com/dokan-dev/dokany/issues/1343),
-  [#1554](https://github.com/dokan-dev/dokany/issues/1554)
+  [#1343](https://github.com/dokan-dev/dokany/issues/1343)
 
 **NTFS Specification (Microsoft proof):**
 Per [`MmFlushImageSection`][wdk-mmflushimage],
@@ -175,9 +174,7 @@ with `STATUS_CANNOT_DELETE` and leave the file intact after unmap, opening a
 `SEC_IMAGE`-mapped file for write access (`GENERIC_WRITE`) must fail with
 `STATUS_SHARING_VIOLATION` (`ERROR_SHARING_VIOLATION`), and opening a
 data-mapped file with `DELETE` access is allowed while legacy
-`FileDispositionInformation` rejects deletion while mapped, and shrinking
-`EndOfFile` or `AllocationSize` below a section size extended by
-`CreateFileMappingW` fails with `STATUS_USER_MAPPED_FILE`.
+`FileDispositionInformation` rejects deletion while mapped.
 
 **Observed Dokan Behavior:**
 In `sys/fileinfo.c:938-948`, `DokanCompleteSetInformation` invokes
@@ -232,33 +229,11 @@ non-destructive `FILE_OPEN` / `FILE_OPEN_IF` write opens against an active
 active `ImageSectionObject` without calling
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)`
 (allowing a running or `SEC_IMAGE`-mapped executable to be deleted on close
-instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338). Similarly,
-`DokanDispatchSetInformation` (`sys/fileinfo.c:619-625, 659-665`) skips
-`MmCanFileBeTruncated` unless the target size is strictly below cached
-`fcb->AdvancedFCBHeader.AllocationSize` or `FileSize` (initialized to `4096` at
-`sys/util/fcb.c:67-68`), while `DokanCompleteSetInformation`
-(`sys/fileinfo.c:924-926, 940-996`) exits early on `IRP_PAGING_IO` and never
-updates those fields on `FileAllocationInformation` or
-`FileEndOfFileInformation`; shrinking a file extended by `CreateFileMappingW`
-therefore succeeds unless a host minifilter refreshes them via
-`FileAllInformation`, `FileStandardInformation`, or
-`FileNetworkOpenInformation` (`sys/fileinfo.c`, tracked in #1554).
-Furthermore, unlike `FileEndOfFileInformation`, `DokanDispatchSetInformation`
-does not call `DokanFlushAndPurgeFcb(..., Purge=TRUE)` (nor does
-`DokanCompleteSetInformation` purge) when shrinking `FileAllocationInformation`
-after unmapping, so standby tail pages in `DataSectionObject` remain visible
-when remapped (and dirty tail pages remain visible to `ReadFile` and remaps) if
-the file is re-extended via a trailing write without closing the handle.
+instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338).
 
 **Covered Tests:**
 
-- `DataIoTest.FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose`
-  (`memfs`, `mirror`)
 - `DataIoTest.ImageMappedFileRejectsWriteOpen` (`memfs`, `mirror`)
-- `DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile`
-  (`memfs`, `mirror`, `allow_xpass`)
-- `DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile`
-  (`memfs`, `mirror`, `allow_xpass`)
 - `DeleteTest.DeleteAndRecreateAfterImageUnmapSucceeds`
   (`memfs`, `mirror` without `mirror_unc`, `os_min_build: 17763`, `allow_xpass`)
 - `DeleteTest.DeleteFileWOnMappedFileFailsBeforeWin11_24H2` (`mirror`)
@@ -487,7 +462,9 @@ legacy Batch oplock (`FSCTL_REQUEST_BATCH_OPLOCK`), so a conflicting
 at offset `>= 4096` on a larger file skips the Read oplock break even while the
 FCB stays live (without requiring FCB GC) unless a host minifilter first
 updates `AllocationSize` via `FileStandardInformation` /
-`FileNetworkOpenInformation` / `FileAllInformation` (`sys/fileinfo.c`) --
+`FileNetworkOpenInformation` / `FileAllInformation` or a
+`FileAllocationInformation` completion (`sys/fileinfo.c`;
+`FileEndOfFileInformation` also leaves `AllocationSize` unchanged) --
 deferred to the kernel metadata cache (#1390, #1411).
 
 Three additional paths share these defects: `DokanDispatchCreate` /
@@ -501,8 +478,10 @@ invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
 `DokanGetOplockRequestCount` (`sys/fscontrol.c`) calls
 `FsRtlCheckLockForOplockRequest` with the same stale
 `AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c`),
-never updated by `DokanCompleteWrite` (`sys/write.c`), and refreshed only by
-`DokanCompleteQueryInformation` (`sys/fileinfo.c`), allowing shared oplock
+never updated by `DokanCompleteWrite` (`sys/write.c`) or
+`FileEndOfFileInformation`, and refreshed only by
+`DokanCompleteQueryInformation` or `FileAllocationInformation` completion in
+`DokanCompleteSetInformation` (`sys/fileinfo.c`), allowing shared oplock
 requests to succeed over locks at offset `>= 4096` unless a host minifilter
 queries file size first.
 

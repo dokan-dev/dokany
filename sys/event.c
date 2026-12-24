@@ -319,6 +319,8 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
   PIRP_ENTRY irpEntry;
   PIRP_ENTRY cleanupIrpEntry = NULL;
   BOOLEAN freeMdl = FALSE;
+  BOOLEAN releaseTruncate = FALSE;
+  PDOKAN_PENDING_TRUNCATE pendingTruncate = NULL;
   REQUEST_CONTEXT requestContext;
   NTSTATUS status;
 
@@ -360,6 +362,13 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
     freeMdl =
         BooleanFlagOn(irpEntry->RequestContext.Flags, DOKAN_MDL_ALLOCATED);
+    releaseTruncate = BooleanFlagOn(irpEntry->RequestContext.Flags,
+                                    DOKAN_PENDING_TRUNCATE_COUNTED);
+    if (releaseTruncate) {
+      pendingTruncate = irpEntry->RequestContext.PendingTruncate;
+      irpEntry->RequestContext.PendingTruncate = NULL;
+      irpEntry->RequestContext.Flags &= ~DOKAN_PENDING_TRUNCATE_COUNTED;
+    }
 
     // If Write is canceled before completion and buffer that saves writing
     // content is not freed, free it here
@@ -395,6 +404,12 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
 
   if (requestContext.IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) {
     DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/TRUE);
+  }
+  if (releaseTruncate) {
+    // Release after dropping IrpList->ListLock (no nested spinlocks) and before
+    // DokanCompleteIrpRequest (which keeps FileObject/CCB/FCB pinned).
+    DokanReleasePendingTruncateForFileObject(requestContext.IrpSp->FileObject,
+                                             pendingTruncate);
   }
   if (freeMdl) {
     DokanFreeMdl(Irp);
@@ -678,6 +693,7 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     DokanFreeEventContext(EventContext);
     DokanFreeStagedIrpContext(RequestContext->Irp,
                               RequestContext->IrpSp->MajorFunction);
+    DokanReleasePendingTruncateIfCounted(RequestContext);
     DokanFreeAllocatedMdl(RequestContext);
     return STATUS_INVALID_PARAMETER;
   }
@@ -707,6 +723,7 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     DokanFreeEventContext(EventContext);
     DokanFreeStagedIrpContext(RequestContext->Irp,
                               RequestContext->IrpSp->MajorFunction);
+    DokanReleasePendingTruncateIfCounted(RequestContext);
     DokanFreeAllocatedMdl(RequestContext);
   }
 
@@ -755,6 +772,48 @@ VOID DokanRegisterPendingRetryIrp(__in PREQUEST_CONTEXT RequestContext,
     RequestContext->Irp->IoStatus.Information = 0;
     DokanCompleteIrpRequest(RequestContext->Irp, status);
   }
+}
+
+// Intentionally non-paged: FsRtl may invoke this routine at <= DISPATCH_LEVEL
+// on cancellation, and on STATUS_SUCCESS it runs inline under the acknowledging
+// or cleanup thread's FCB lock, so it must never acquire Fcb->MainResource or
+// Vcb->Resource here.
+VOID DokanRetryIrpAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
+  if (Irp == NULL) {
+    DOKAN_LOG("NULL Irp received");
+    return;
+  }
+
+  PDEVICE_OBJECT deviceObject = (PDEVICE_OBJECT)Context;
+  if (deviceObject == NULL) {
+    DOKAN_LOG_("Missing DeviceObject for oplock retry IRP=%p", Irp);
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, STATUS_INVALID_DEVICE_REQUEST);
+    return;
+  }
+
+  REQUEST_CONTEXT requestContext;
+  NTSTATUS status = DokanBuildRequestContext(
+      deviceObject, Irp, /*IsTopLevelIrp=*/FALSE, &requestContext);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
+               DokanGetNTSTATUSStr(status));
+    Irp->IoStatus.Information = 0;
+    DokanCompleteIrpRequest(Irp, status);
+    return;
+  }
+
+  NTSTATUS completionStatus = Irp->IoStatus.Status;
+  if (completionStatus == STATUS_SUCCESS) {
+    DokanRegisterPendingRetryIrp(&requestContext, /*FallbackCancelEntry=*/NULL);
+    return;
+  }
+
+  if (completionStatus == STATUS_PENDING) {
+    completionStatus = STATUS_DRIVER_INTERNAL_ERROR;
+  }
+  Irp->IoStatus.Information = 0;
+  DokanCompleteIrpRequest(Irp, completionStatus);
 }
 
 VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,

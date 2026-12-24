@@ -34,49 +34,6 @@ static NTSTATUS DokanCheckLockPreconditions(
 #pragma alloc_text(PAGE, DokanCommonLockControl)
 #endif
 
-// Oplock break completion routine for async oplock breaks triggered in
-// DokanDispatchLock / DokanCommonLockControl. Intentionally non-paged: FsRtl
-// may invoke it at <= DISPATCH_LEVEL on cancellation, and on success it runs
-// inline under the acknowledging or cleanup thread's FCB lock, so it must
-// never acquire Fcb->MainResource or Vcb->Resource here.
-static VOID DokanRetryLockAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
-  if (Irp == NULL) {
-    DOKAN_LOG("NULL Irp received");
-    return;
-  }
-
-  PDEVICE_OBJECT deviceObject = (PDEVICE_OBJECT)Context;
-  if (deviceObject == NULL) {
-    DOKAN_LOG_("Missing DeviceObject for lock retry IRP=%p", Irp);
-    Irp->IoStatus.Information = 0;
-    DokanCompleteIrpRequest(Irp, STATUS_INVALID_DEVICE_REQUEST);
-    return;
-  }
-
-  REQUEST_CONTEXT requestContext;
-  NTSTATUS status = DokanBuildRequestContext(
-      deviceObject, Irp, /*IsTopLevelIrp=*/FALSE, &requestContext);
-  if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("Failed to build request context for IRP=%p Status=%s", Irp,
-               DokanGetNTSTATUSStr(status));
-    Irp->IoStatus.Information = 0;
-    DokanCompleteIrpRequest(Irp, status);
-    return;
-  }
-
-  NTSTATUS completionStatus = Irp->IoStatus.Status;
-  if (completionStatus == STATUS_SUCCESS) {
-    DokanRegisterPendingRetryIrp(&requestContext, /*FallbackCancelEntry=*/NULL);
-    return;
-  }
-
-  if (completionStatus == STATUS_PENDING) {
-    completionStatus = STATUS_DRIVER_INTERNAL_ERROR;
-  }
-  Irp->IoStatus.Information = 0;
-  DokanCompleteIrpRequest(Irp, completionStatus);
-}
-
 static BOOLEAN DokanLockNeedsOplockCheck(
     __in const REQUEST_CONTEXT *RequestContext, __in PDokanFCB Fcb) {
   PAGED_CODE();
@@ -130,7 +87,7 @@ static NTSTATUS DokanCheckLockPreconditions(
   // before waiting for the oplock holder's acknowledgement or cleanup.
   NTSTATUS status =
       DokanCheckOplock(Fcb, RequestContext->Irp, RequestContext->DeviceObject,
-                       DokanRetryLockAfterOplockBreak, DokanPrePostIrp);
+                       DokanRetryIrpAfterOplockBreak, DokanPrePostIrp);
   if (status == STATUS_PENDING) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "FsRtlCheckOplock returned STATUS_PENDING");

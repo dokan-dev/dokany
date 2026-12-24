@@ -123,6 +123,23 @@ extern PDEVICE_OBJECT g_DokanGlobalDeviceObject;
 #define TAG (ULONG)'AKOD'
 
 #define DOKAN_MDL_ALLOCATED 0x1
+// Set on REQUEST_CONTEXT.Flags when a non-paging FileEndOfFileInformation or
+// FileAllocationInformation IRP holds a reference on
+// Fcb->PendingOverwriteCount and an entry in Fcb->PendingTruncateList (tracked
+// per IRP rather than on DokanCCB so concurrent overlapped truncations on the
+// same handle never collide).
+#define DOKAN_PENDING_TRUNCATE_COUNTED 0x2
+
+// Per-IRP node linked into DokanFCB.PendingTruncateList (guarded by leaf
+// DokanFCB.OverwriteEventLock) while a non-paging FileEndOfFileInformation or
+// FileAllocationInformation request is pending in user mode. Tracks the highest
+// non-paging write end offset completed during the request so a delayed resize
+// reply does not roll cached FileSize back over a concurrent write (mirroring
+// DokanCCB.OverwriteConcurrentWriteEnd for destructive creates).
+typedef struct _DOKAN_PENDING_TRUNCATE {
+  LIST_ENTRY ListEntry;
+  LONG64 ConcurrentWriteEnd;
+} DOKAN_PENDING_TRUNCATE, *PDOKAN_PENDING_TRUNCATE;
 
 #define DokanAlloc(size) ExAllocatePoolZero(NonPagedPoolNx, size, TAG)
 #define DokanFree(ptr) ExFreePoolWithTag(ptr, TAG)
@@ -726,19 +743,57 @@ typedef struct _DokanFileControlBlock {
   // currently pending in user mode (not yet counted in UncleanCount and not
   // including parked pre-admission oplock retries).
   LONG PendingCreateCount;
-  // Locking: DokanFCBLockRW (read atomically via ReadAcquire outside the lock).
-  // Destructive creates (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE on
-  // non-directory, non-target-directory FCBs) admitted to user mode and not yet
-  // completed. Paired with OverwriteDoneEvent (signaled iff count == 0) so
-  // SyncTypeCreateSection waits until the kernel IRP completes. Bound to
-  // kernel IRP lifetime (exact parity with PendingCreateCount): if a caller
-  // cancels or times out the IRP while user mode is still running, the
-  // reservation releases so later section opens cannot hang until dismount (a
-  // late user-mode truncation after cancel is therefore not fenced).
+  // Locking: Transitions (and paired OverwriteDoneEvent clear/set) are guarded
+  // by leaf OverwriteEventLock; increments also hold DokanFCBLockRW(Fcb) so
+  // SyncTypeCreateSection cannot slip between section check/purge and
+  // reservation, while decrements may run at <= DISPATCH_LEVEL without
+  // MainResource during IRP cancellation. Read atomically via ReadAcquire
+  // outside OverwriteEventLock. Counts destructive creates (FILE_OVERWRITE,
+  // FILE_OVERWRITE_IF, FILE_SUPERSEDE on non-directory, non-target-directory
+  // FCBs) and non-paging FileEndOfFileInformation / FileAllocationInformation
+  // requests admitted to user mode and not yet completed. Paired with
+  // OverwriteDoneEvent (signaled iff count == 0) so SyncTypeCreateSection waits
+  // until the kernel IRP completes. Bound to kernel IRP lifetime (exact parity
+  // with PendingCreateCount): if a caller cancels or times out the IRP while
+  // user mode is still running, the reservation releases so later section opens
+  // cannot hang until dismount (a late user-mode truncation after cancel is
+  // therefore not fenced).
   volatile LONG PendingOverwriteCount;
+  // Strict leaf spinlock serializing PendingOverwriteCount updates with
+  // OverwriteDoneEvent 0 -> 1 KeClearEvent and 1 -> 0 KeSetEvent transitions,
+  // as well as PendingTruncateList membership and each node's
+  // ConcurrentWriteEnd. Never nest with SizeLock or IrpList->ListLock.
+  KSPIN_LOCK OverwriteEventLock;
   // Notification event signaled iff PendingOverwriteCount == 0. Guarded on
-  // transitions by DokanFCBLockRW(Fcb).
+  // transitions by OverwriteEventLock.
   KEVENT OverwriteDoneEvent;
+  // Active DOKAN_PENDING_TRUNCATE nodes for in-flight non-paging
+  // FileEndOfFileInformation / FileAllocationInformation IRPs. Guarded by
+  // OverwriteEventLock so cancellation can unlink at <= DISPATCH_LEVEL without
+  // acquiring MainResource.
+  LIST_ENTRY PendingTruncateList;
+  // Strict leaf spinlock serializing updates to AdvancedFCBHeader.FileSize,
+  // AdvancedFCBHeader.AllocationSize, and SizeEpoch (and the epoch check+store
+  // in DokanCompleteQueryInformation). Writers store 64-bit sizes via
+  // InterlockedExchange64 inside SizeLock so lock-free readers never observe
+  // torn 64-bit loads. Never nest with OverwriteEventLock or IrpList->ListLock,
+  // and never hold across Cc*/Mm*, IPC, logging, or notifications.
+  KSPIN_LOCK SizeLock;
+  // Monotonic counter incremented under SizeLock whenever a kernel-observed
+  // size mutation completes (extending write, positive non-paging write while
+  // PendingOverwriteCount > 0, FileEndOfFileInformation,
+  // FileAllocationInformation, or overwrite/supersede create) or a query reply
+  // changes cached FileSize or AllocationSize. Read lock-free via
+  // DokanReadFcbSizeEpoch at query dispatch so delayed query replies cannot
+  // overwrite newer cached sizes. Among overlapping queries sharing an epoch,
+  // the first size-changing reply wins; an external backing-store change seen
+  // only by a later overlapping query waits for the next non-overlapping query.
+  // SizeEpoch orders query replies only: non-paging writes completing during a
+  // pending overwrite/resize are preserved via OverwriteConcurrentWriteEnd /
+  // PendingTruncateList, while a write dispatched before a resize/overwrite
+  // whose reply arrives after it still advances cached FileSize by max until
+  // the next uncontended query.
+  volatile LONG64 SizeEpoch;
   // Locking: DokanFCBLockRW. Cleanups dispatched whose `DokanExecuteCleanup`
   // has not run yet (still counted in `UncleanCount`).
   LONG PendingCleanupCount;
@@ -1078,21 +1133,78 @@ static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
   }
 }
 
-// Must be called with DokanFCBLockRW(Ccb->Fcb) held.
+// Increments/decrements Fcb->PendingOverwriteCount and keeps
+// Fcb->OverwriteDoneEvent signaled iff the count is 0 under leaf
+// Fcb->OverwriteEventLock. Defined out-of-line and DECLSPEC_NOINLINE in
+// non-paged sys/util/fcb.c so callers in PAGE sections (such as
+// DokanDispatchCreate) can never inline KeAcquireSpinLock into pageable code.
+// Acquire callers must also hold DokanFCBLockRW(Fcb) to serialize against
+// SyncTypeCreateSection; release is safe at <= DISPATCH_LEVEL without holding
+// Fcb->MainResource. Never nest with SizeLock or IrpList->ListLock.
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanAcquirePendingOverwriteRef(__inout PDokanFCB Fcb);
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanReleasePendingOverwriteRef(__inout PDokanFCB Fcb);
+
+// Inserts PendingTruncate (initializing ConcurrentWriteEnd to 0) into
+// Fcb->PendingTruncateList and acquires a PendingOverwriteCount reference under
+// a single OverwriteEventLock acquisition. Caller must hold
+// DokanFCBLockRW(Fcb).
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanAcquirePendingTruncateRef(
+        __inout PDokanFCB Fcb, __inout PDOKAN_PENDING_TRUNCATE PendingTruncate);
+
+// Unlinks PendingTruncate (when non-NULL) from Fcb->PendingTruncateList,
+// decrements Fcb->PendingOverwriteCount (signaling OverwriteDoneEvent on
+// 1 -> 0) under OverwriteEventLock, and frees PendingTruncate outside the lock.
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanReleasePendingTruncateRef(__inout PDokanFCB Fcb,
+                                   __inout_opt PDOKAN_PENDING_TRUNCATE
+                                       PendingTruncate);
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanRecordPendingTruncateWriteEnd(__inout PDokanFCB Fcb,
+                                       __in LONG64 EndOffset);
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_
+    DECLSPEC_NOINLINE LONG64 DokanReadPendingTruncateWriteEnd(
+        __inout PDokanFCB Fcb,
+        __in const DOKAN_PENDING_TRUNCATE *PendingTruncate);
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanCapPendingTruncateWriteEnds(
+        __inout PDokanFCB Fcb,
+        __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
+        __in LONG64 CapEndOffset);
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held whenever
+// Ccb->PendingOverwriteCounted is TRUE.
 static __inline VOID DokanReleasePendingOverwriteIfCounted(__in PDokanCCB Ccb) {
   if (Ccb->PendingOverwriteCounted) {
     Ccb->PendingOverwriteCounted = FALSE;
-    ASSERT(Ccb->Fcb->PendingOverwriteCount > 0);
-    if (InterlockedDecrement(&Ccb->Fcb->PendingOverwriteCount) == 0) {
-      KeSetEvent(&Ccb->Fcb->OverwriteDoneEvent, 0, FALSE);
-    }
+    DokanReleasePendingOverwriteRef(Ccb->Fcb);
   }
 }
 
+static __inline LONG64 DokanReadFcbSizeEpoch(__in const DokanFCB *Fcb) {
+  return ReadAcquire64(&Fcb->SizeEpoch);
+}
+
+static __inline LONG64 DokanReadFcbFileSize(__in const DokanFCB *Fcb) {
+  return ReadAcquire64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart);
+}
+
+_Requires_lock_held_(Fcb->SizeLock) static __inline VOID
+    DokanBumpFcbSizeEpochLocked(__inout PDokanFCB Fcb) {
+  const LONG64 next = (LONG64)((ULONG64)Fcb->SizeEpoch + 1u);
+  WriteRelease64(&Fcb->SizeEpoch, next);
+}
+
 // Records the highest non-paging write end offset observed while each
-// currently pending destructive create on Fcb is in flight in user mode.
-// Caller holds DokanFCBLockRO(Fcb) (guarding Fcb->NextCCB against insert/remove
-// and PendingOverwriteCounted against state transitions).
+// currently pending destructive create or non-paging resize on Fcb is in flight
+// in user mode. Caller holds DokanFCBLockRO(Fcb) (guarding Fcb->NextCCB against
+// insert/remove and PendingOverwriteCounted against state transitions).
 static __inline VOID DokanRecordOverwriteConcurrentWriteEnd(
     __in PDokanFCB Fcb, __in LONG64 EndOffset) {
   for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
@@ -1112,6 +1224,27 @@ static __inline VOID DokanRecordOverwriteConcurrentWriteEnd(
       current = prev;
     }
   }
+  DokanRecordPendingTruncateWriteEnd(Fcb, EndOffset);
+}
+
+// Caps sibling pending destructive-create CCBs' and pending non-paging resize
+// IRPs' recorded concurrent-write high-water marks after a successful
+// truncation/resize so an older late completion cannot resurrect an earlier
+// write superseded by this operation. Caller holds DokanFCBLockRW(Fcb)
+// exclusively.
+static __inline VOID DokanCapPendingOverwriteWriteEnds(
+    __inout PDokanFCB Fcb, __in_opt const DokanCCB *CompletingCcb,
+    __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
+    __in LONG64 CapEndOffset) {
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB other = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (other != CompletingCcb && other->PendingOverwriteCounted &&
+        ReadAcquire64(&other->OverwriteConcurrentWriteEnd) > CapEndOffset) {
+      InterlockedExchange64(&other->OverwriteConcurrentWriteEnd, CapEndOffset);
+    }
+  }
+  DokanCapPendingTruncateWriteEnds(Fcb, CompletingTruncate, CapEndOffset);
 }
 
 //
@@ -1141,6 +1274,16 @@ typedef struct _REQUEST_CONTEXT {
   PIRP Irp;
   PIO_STACK_LOCATION IrpSp;
   ULONG Flags;
+  // Snapshot of Fcb->SizeEpoch captured before DokanRegisterPendingIrp for
+  // size-publishing IRP_MJ_QUERY_INFORMATION classes (FileAllInformation,
+  // FileStandardInformation, FileNetworkOpenInformation), copied into
+  // IRP_ENTRY.RequestContext and verified under Fcb->SizeLock at completion.
+  LONG64 QuerySizeEpoch;
+  // Owned per-IRP node in Fcb->PendingTruncateList while
+  // DOKAN_PENDING_TRUNCATE_COUNTED is set in Flags (NULL otherwise). Kept here
+  // rather than in Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] to
+  // stay disjoint from DokanFreePendingRenameContext.
+  PDOKAN_PENDING_TRUNCATE PendingTruncate;
 
   // The IRP was already recompleted by a FsRtl function or we lost ownership.
   BOOLEAN DoNotComplete;
@@ -1318,6 +1461,14 @@ DRIVER_CANCEL DokanCreateIrpCancelRoutine;
 
 VOID DokanOplockComplete(IN PVOID Context, IN PIRP Irp);
 
+// Non-paged oplock-break completion routine for non-Create IRPs (such as
+// IRP_MJ_LOCK_CONTROL and FileEndOfFileInformation / FileAllocationInformation)
+// that must be re-dispatched via Dcb->PendingRetryIrp instead of acquiring
+// Fcb->MainResource or calling Cc/Mm inline on the ACK or cleanup thread.
+// Context must be the target PDEVICE_OBJECT; Irp must not carry staged
+// DRIVER_CONTEXT_EVENT state or a DOKAN_PENDING_TRUNCATE_COUNTED reservation.
+VOID DokanRetryIrpAfterOplockBreak(__in PVOID Context, __in PIRP Irp);
+
 VOID DokanPrePostIrp(IN PVOID Context, IN PIRP Irp);
 
 NTSTATUS
@@ -1471,7 +1622,8 @@ PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject);
 // Registers a pending IRP and queues EventContext to user mode. Whenever this
 // function does not return STATUS_PENDING, it frees EventContext, any staged
 // write EventContext or rename context (without latching RenameOutcomeUnknown),
-// and any DOKAN_MDL_ALLOCATED MDL on RequestContext->Irp.
+// any DOKAN_PENDING_TRUNCATE_COUNTED reservation, and any DOKAN_MDL_ALLOCATED
+// MDL on RequestContext->Irp.
 NTSTATUS
 DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_CONTEXT EventContext);
@@ -1858,6 +2010,44 @@ DokanFreeAllocatedMdl(__inout PREQUEST_CONTEXT RequestContext) {
     DokanFreeMdl(RequestContext->Irp);
     RequestContext->Flags &= ~DOKAN_MDL_ALLOCATED;
   }
+}
+
+// Releases one DOKAN_PENDING_TRUNCATE_COUNTED reservation (and unlinks/frees
+// PendingTruncate) on FileObject's FCB. Safe at <= DISPATCH_LEVEL while the
+// owning IRP is still uncompleted (keeping non-paged FILE_OBJECT, DokanCCB,
+// and DokanFCB pinned); caller must not hold IrpList->ListLock or
+// Fcb->SizeLock.
+_IRQL_requires_max_(DISPATCH_LEVEL) static __inline VOID
+    DokanReleasePendingTruncateForFileObject(__in_opt PFILE_OBJECT FileObject,
+                                             __inout_opt PDOKAN_PENDING_TRUNCATE
+                                                 PendingTruncate) {
+  NT_ASSERT(PendingTruncate != NULL);
+  if (FileObject == NULL || FileObject->FsContext2 == NULL ||
+      GetIdentifierType(FileObject->FsContext2) != CCB) {
+    NT_ASSERT(FALSE);
+    return;
+  }
+  PDokanFCB fcb = ((PDokanCCB)FileObject->FsContext2)->Fcb;
+  if (fcb == NULL || fcb->Identifier.Type != FCB) {
+    NT_ASSERT(FALSE);
+    return;
+  }
+  DokanReleasePendingTruncateRef(fcb, PendingTruncate);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) static __inline VOID
+    DokanReleasePendingTruncateIfCounted(
+        __inout PREQUEST_CONTEXT RequestContext) {
+  if (!BooleanFlagOn(RequestContext->Flags, DOKAN_PENDING_TRUNCATE_COUNTED)) {
+    NT_ASSERT(RequestContext->PendingTruncate == NULL);
+    return;
+  }
+  PDOKAN_PENDING_TRUNCATE pendingTruncate = RequestContext->PendingTruncate;
+  RequestContext->PendingTruncate = NULL;
+  RequestContext->Flags &= ~DOKAN_PENDING_TRUNCATE_COUNTED;
+  PFILE_OBJECT fileObject =
+      RequestContext->IrpSp != NULL ? RequestContext->IrpSp->FileObject : NULL;
+  DokanReleasePendingTruncateForFileObject(fileObject, pendingTruncate);
 }
 
 // Returns TRUE if Dcb->MountPoint is a drive-letter path, reading it under

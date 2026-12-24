@@ -731,9 +731,7 @@ static NTSTATUS DokanPrepareAndAdmitCreate(
   // a failed overlapping create leaves sibling pending CCBs untouched.
   if (isDestructiveCreate && !Ccb->PendingOverwriteCounted) {
     InterlockedExchange64(&Ccb->OverwriteConcurrentWriteEnd, 0);
-    if (InterlockedIncrement(&Fcb->PendingOverwriteCount) == 1) {
-      KeClearEvent(&Fcb->OverwriteDoneEvent);
-    }
+    DokanAcquirePendingOverwriteRef(Fcb);
     Ccb->PendingOverwriteCounted = TRUE;
   }
 
@@ -1576,27 +1574,12 @@ Return Value:
   return status;
 }
 
-// Caps sibling pending destructive CCBs' recorded concurrent-write high-water
-// marks after a successful truncation so an older late completion cannot
-// resurrect an earlier write superseded by this truncation. Caller holds
-// DokanFCBLockRW(Fcb) exclusively.
-static VOID DokanCapPendingOverwriteWriteEnds(__in PDokanFCB Fcb,
-                                              __in PDokanCCB CompletingCcb,
-                                              __in LONG64 CapEndOffset) {
-  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
-       entry = entry->Flink) {
-    PDokanCCB other = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
-    if (other != CompletingCcb && other->PendingOverwriteCounted &&
-        other->OverwriteConcurrentWriteEnd > CapEndOffset) {
-      other->OverwriteConcurrentWriteEnd = CapEndOffset;
-    }
-  }
-}
-
 // Reconciles cached FCB EOF and emits directory change notifications for a
 // successful IRP_MJ_CREATE completion while holding DokanFCBLockRW(Fcb)
-// exclusively on the user-mode pull thread.
-static VOID DokanHandleCreateCompletionMetadataAndNotify(
+// exclusively on the user-mode pull thread. Marked DECLSPEC_NOINLINE so its
+// SizeLock acquisition can never be inlined into pageable DokanDispatchCreate
+// via the error-path DokanCompleteCreate call in this translation unit.
+static DECLSPEC_NOINLINE VOID DokanHandleCreateCompletionMetadataAndNotify(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     __in PDokanCCB Ccb, __in ULONG OrigDisposition,
     __in BOOLEAN OpenTargetDirectory) {
@@ -1630,8 +1613,9 @@ static VOID DokanHandleCreateCompletionMetadataAndNotify(
   // Reconcile cached FileSize after user-mode truncation, preserving any
   // higher EOF recorded by a concurrent non-paging write that completed while
   // this destructive create was in flight. Cap any other still-pending
-  // destructive CCBs on Fcb to reconciledFileSize so an older late completion
-  // cannot resurrect an earlier write superseded by this truncation. Without
+  // destructive CCBs and non-paging resize IRPs on Fcb to reconciledFileSize so
+  // an older late completion cannot resurrect an earlier write superseded by
+  // this truncation. Without
   // an ABI extension returning an authoritative EOF in
   // EVENT_INFORMATION.Operation.Create, keeping the per-create concurrent
   // write max avoids clobbering a post-truncate write back to 0 (conservative
@@ -1648,10 +1632,18 @@ static VOID DokanHandleCreateCompletionMetadataAndNotify(
                                   : 0;
   LONG otherPendingThreshold = Ccb->PendingOverwriteCounted ? 1 : 0;
   if (ReadAcquire(&Fcb->PendingOverwriteCount) > otherPendingThreshold) {
-    DokanCapPendingOverwriteWriteEnds(Fcb, Ccb, reconciledFileSize);
+    DokanCapPendingOverwriteWriteEnds(Fcb, Ccb, /*CompletingTruncate=*/NULL,
+                                      reconciledFileSize);
   }
+  // Bump SizeEpoch unconditionally on overwrite/supersede completion (even if
+  // reconciledFileSize matches a stale cached FileSize) so a delayed
+  // pre-overwrite query reply cannot resurrect the old size.
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
   InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,
                         reconciledFileSize);
+  DokanBumpFcbSizeEpochLocked(Fcb);
+  KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
   DokanNotifyReportChange(RequestContext, Fcb,
                           FILE_NOTIFY_CHANGE_SIZE |
                               FILE_NOTIFY_CHANGE_LAST_WRITE |

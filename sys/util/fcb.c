@@ -65,7 +65,11 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   Fcb->AdvancedFCBHeader.IsFastIoPossible = FastIoIsNotPossible;
   FsRtlInitializeFileLock(&Fcb->FileLock, NULL, NULL);
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
+  KeInitializeSpinLock(&Fcb->OverwriteEventLock);
   KeInitializeEvent(&Fcb->OverwriteDoneEvent, NotificationEvent, TRUE);
+  InitializeListHead(&Fcb->PendingTruncateList);
+  KeInitializeSpinLock(&Fcb->SizeLock);
+  Fcb->SizeEpoch = 0;
 
   InitializeListHead(&Fcb->NextCCB);
   InitializeListHead(&Fcb->ReplacedFcbLinks);
@@ -74,6 +78,101 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   InterlockedAnd64(&RequestContext->Vcb->ValidFcbMask, (LONG64)Fcb);
   ++RequestContext->Vcb->VolumeMetrics.FcbAllocations;
   return TRUE;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanAcquirePendingOverwriteRef(__inout PDokanFCB Fcb) {
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  if (InterlockedIncrement(&Fcb->PendingOverwriteCount) == 1) {
+    KeClearEvent(&Fcb->OverwriteDoneEvent);
+  }
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanAcquirePendingTruncateRef(__inout PDokanFCB Fcb,
+                                   __inout PDOKAN_PENDING_TRUNCATE
+                                       PendingTruncate) {
+  PendingTruncate->ConcurrentWriteEnd = 0;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  InsertTailList(&Fcb->PendingTruncateList, &PendingTruncate->ListEntry);
+  if (InterlockedIncrement(&Fcb->PendingOverwriteCount) == 1) {
+    KeClearEvent(&Fcb->OverwriteDoneEvent);
+  }
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanReleasePendingTruncateRef(__inout PDokanFCB Fcb,
+                                   __inout_opt PDOKAN_PENDING_TRUNCATE
+                                       PendingTruncate) {
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  if (PendingTruncate != NULL) {
+    RemoveEntryList(&PendingTruncate->ListEntry);
+    InitializeListHead(&PendingTruncate->ListEntry);
+  }
+  LONG remaining = InterlockedDecrement(&Fcb->PendingOverwriteCount);
+  ASSERT(remaining >= 0);
+  if (remaining == 0) {
+    KeSetEvent(&Fcb->OverwriteDoneEvent, IO_NO_INCREMENT, FALSE);
+  }
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+  if (PendingTruncate != NULL) {
+    DokanFree(PendingTruncate);
+  }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanReleasePendingOverwriteRef(__inout PDokanFCB Fcb) {
+  DokanReleasePendingTruncateRef(Fcb, /*PendingTruncate=*/NULL);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanRecordPendingTruncateWriteEnd(__inout PDokanFCB Fcb,
+                                       __in LONG64 EndOffset) {
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  for (PLIST_ENTRY entry = Fcb->PendingTruncateList.Flink;
+       entry != &Fcb->PendingTruncateList; entry = entry->Flink) {
+    PDOKAN_PENDING_TRUNCATE node =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_TRUNCATE, ListEntry);
+    if (EndOffset > node->ConcurrentWriteEnd) {
+      node->ConcurrentWriteEnd = EndOffset;
+    }
+  }
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_
+    DECLSPEC_NOINLINE LONG64 DokanReadPendingTruncateWriteEnd(
+        __inout PDokanFCB Fcb,
+        __in const DOKAN_PENDING_TRUNCATE *PendingTruncate) {
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  const LONG64 writeEnd = PendingTruncate->ConcurrentWriteEnd;
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
+  return writeEnd;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ DECLSPEC_NOINLINE VOID
+    DokanCapPendingTruncateWriteEnds(
+        __inout PDokanFCB Fcb,
+        __in_opt const DOKAN_PENDING_TRUNCATE *CompletingTruncate,
+        __in LONG64 CapEndOffset) {
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->OverwriteEventLock, &oldIrql);
+  for (PLIST_ENTRY entry = Fcb->PendingTruncateList.Flink;
+       entry != &Fcb->PendingTruncateList; entry = entry->Flink) {
+    PDOKAN_PENDING_TRUNCATE node =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_TRUNCATE, ListEntry);
+    if (node != CompletingTruncate && node->ConcurrentWriteEnd > CapEndOffset) {
+      node->ConcurrentWriteEnd = CapEndOffset;
+    }
+  }
+  KeReleaseSpinLock(&Fcb->OverwriteEventLock, oldIrql);
 }
 
 static VOID MarkFcbDetachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb);
@@ -399,6 +498,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ASSERT(Fcb->PendingCreateCount == 0);
   ASSERT(!Fcb->HasOpenOrPendingCreate);
   ASSERT(Fcb->PendingOverwriteCount == 0);
+  ASSERT(IsListEmpty(&Fcb->PendingTruncateList));
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
   ASSERT(Fcb->RefCount == 0);
