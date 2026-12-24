@@ -15,9 +15,12 @@ name: Cleanup PR Caches
 #    entry per logical cache family, or 2 for fstest-tools-bin,
 #    driver-test-bin, and msys2, and never deleting caches accessed in the
 #    last 2 hours) and sweeps any remaining refs/pull/<N>/merge caches
-#    belonging to closed/merged PRs (including fork PRs) so obsolete ~3-4 GB
+#    belonging to closed/merged PRs (including fork PRs) so obsolete multi-GiB
 #    VM images, CodeQL TRAP caches, and old weekly toolchains do not
-#    accumulate against the repository cache budget.
+#    accumulate against the repository cache budget. Also evicts
+#    vm-image-win11-26h2-* caches on refs/heads/master created more than 75
+#    days ago (before the 90-day Windows 11 Enterprise Evaluation expires)
+#    once unaccessed for 2 hours and when no Build and Test run is active.
 
 on:
   pull_request:
@@ -309,6 +312,92 @@ jobs:
           done <<< "$candidates"
 
           echo "Pruned ${deleted} superseded master cache(s), freeing ~$((freed_bytes / 1048576)) MiB."
+
+      - name: Evict expiring Windows 11 evaluation VM image caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Windows 11 Enterprise Evaluation expires after 90 days, while the
+          # 5-day schedule keep-alive keeps cached images warm past GitHub's
+          # 7-day inactivity eviction. Evict at 75 days (15-day buffer) only
+          # when idle for 2 hours and no Build and Test run is active, because
+          # an active run may already have passed vm-image and vm-test restores
+          # with fail-on-cache-miss: true.
+          eval_cutoff=$(date -u -d '75 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          access_cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+
+          read -r -d '' eval_expire_jq_filter <<'EVAL_EXPIRE_JQ' || true
+          def is_utc_ts:
+            type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$");
+
+          [ .[].actions_caches[]?
+            | select(.ref == "refs/heads/master")
+            | select((.key // "") | test("^vm-image-win11-26h2-[0-9a-f]{64}$"))
+            | select((.created_at | is_utc_ts) and (.created_at | sub("\\.[0-9]+Z$"; "Z")) < $eval_cutoff)
+            | (.last_accessed_at // .created_at) as $accessed
+            | select(($accessed | is_utc_ts) and ($accessed | sub("\\.[0-9]+Z$"; "Z")) < $access_cutoff)
+          ]
+          | .[]
+          | [.id, (.size_in_bytes // 0), .key, .created_at]
+          | @tsv
+          EVAL_EXPIRE_JQ
+
+          candidates=$(
+            gh api --paginate "repos/${GH_REPO}/actions/caches?ref=refs/heads/master&per_page=100" |
+              jq -s -r \
+                --arg eval_cutoff "$eval_cutoff" \
+                --arg access_cutoff "$access_cutoff" \
+                "$eval_expire_jq_filter"
+          )
+
+          if [[ -z "$candidates" ]]; then
+            echo "No Windows 11 evaluation VM image caches eligible for rotation (created < ${eval_cutoff}, accessed < ${access_cutoff})."
+            exit 0
+          fi
+
+          # Check all active statuses across all branches and PRs (PRs restore
+          # master's VM image cache, and status= also catches older re-runs).
+          # Fail closed on lookup errors or unexpected responses.
+          # Poll in forward lifecycle order so a run advancing between calls
+          # (e.g. queued -> in_progress) is not missed.
+          ensure_no_active_build_and_test() {
+            local st="" count=""
+            for st in requested pending waiting queued in_progress; do
+              if ! count=$(gh api "repos/${GH_REPO}/actions/workflows/build-and-test.yml/runs?status=${st}&per_page=1" --jq '.total_count' 2>&1); then
+                echo "::warning::Failed to query Build and Test runs (status=${st}); skipping Windows 11 VM image eviction: ${count}"
+                return 1
+              fi
+              if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+                echo "::warning::Unexpected Build and Test run count '${count}' (status=${st}); skipping Windows 11 VM image eviction."
+                return 1
+              fi
+              if (( 10#$count > 0 )); then
+                echo "Build and Test has ${count} ${st} run(s); deferring Windows 11 VM image eviction."
+                return 1
+              fi
+            done
+          }
+
+          deleted=0
+          freed_bytes=0
+          while IFS=$'\t' read -r cache_id size_bytes cache_key created_at; do
+            [[ "$cache_id" =~ ^[0-9]+$ ]] || continue
+            [[ "$size_bytes" =~ ^[0-9]+$ ]] || size_bytes=0
+            ensure_no_active_build_and_test || break
+            echo "Evicting expiring Windows 11 VM image cache ${cache_id} (${size_bytes} B, created ${created_at}): ${cache_key}"
+            if del_err=$(gh api -X DELETE "repos/${GH_REPO}/actions/caches/${cache_id}" 2>&1); then
+              deleted=$((deleted + 1))
+              freed_bytes=$((freed_bytes + size_bytes))
+            elif [[ "$del_err" == *"HTTP 404"* ]]; then
+              echo "Cache ${cache_id} was already deleted."
+            else
+              echo "::warning::Failed to delete cache ${cache_id} (${cache_key}): ${del_err}"
+            fi
+          done <<< "$candidates"
+
+          echo "Evicted ${deleted} expiring Windows 11 VM image cache(s), freeing ~$((freed_bytes / 1048576)) MiB."
 
       - name: Sweep caches for closed PRs
         env:

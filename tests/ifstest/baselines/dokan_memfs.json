@@ -7,6 +7,17 @@
       "extends": "dokan_base",
       "description": "memfs.exe mounted on a local drive letter (/l M)",
       "xfails": {
+        "CloseCleanupDelete.UpdateOnCloseDirTest": {
+          "reason": "UpdateOnCloseDirTest variant 00000003 (CloseDel!uponcd!19) expects directory timestamps to advance after close when NtfsDisableLastAccessUpdate enables last-access updates (default 0x80000002 on 64 GiB Windows 11 26H2); memfs does not update directory last_access on modification or enumeration, and allow_xpass permits hosts with last-access updates disabled (#1657)",
+          "expected_statuses": [
+            "C000001C"
+          ],
+          "expected_variants": [
+            "00000003"
+          ],
+          "os_min_build": 26300,
+          "allow_xpass": true
+        },
         "CloseCleanupDelete.UpdateOnCloseTest": {
           "reason": "UpdateOnCloseTest variant 00000002 (CloseDel!uponc!24) expects an explicitly set LastWriteTime to remain unchanged while modifying handles stay open; memfs eagerly advances unfrozen LastWriteTime on each non-paging write instead of deferring until handle cleanup",
           "expected_statuses": [

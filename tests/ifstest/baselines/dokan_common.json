@@ -22,6 +22,14 @@
         "VolumeInformation"
       ],
       "xfails": {
+        "ChangeNotification.NotificationCleanupAttribTest": {
+          "reason": "dokan3.sys DokanDispatchCleanup (sys/cleanup.c) only emits FILE_NOTIFY_CHANGE_LAST_WRITE and never FILE_NOTIFY_CHANGE_LAST_ACCESS, timing out (chgnotif!chgclatr!12) when NtfsDisableLastAccessUpdate enables last-access updates (default 0x80000002 on 64 GiB Windows 11 26H2); allow_xpass permits hosts with last-access updates disabled (#1657)",
+          "expected_statuses": [
+            "C0000046"
+          ],
+          "os_min_build": 26300,
+          "allow_xpass": true
+        },
         "ChangeNotification.NotificationDeleteTest": {
           "reason": "dokan3.sys does not deliver the expected FILE_NOTIFY_CHANGE_FILE_NAME delete notification within the IFSTest wait window",
           "expected_statuses": [

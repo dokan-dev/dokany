@@ -116,6 +116,11 @@ def main() -> int:
             # server2025: single entry must never be pruned
             {'id': 20, 'ref': 'refs/heads/master', 'key': f'vm-image-server2025-{h1}',
              'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 4000},
+            # win11-26h2 is its own family: newest (21) kept, older stale (22) pruned
+            {'id': 21, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h2}',
+             'created_at': '2026-11-29T10:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            {'id': 22, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-11-28T10:00:00Z', 'last_accessed_at': '2026-11-28T10:00:00Z', 'size_in_bytes': 8100},
             # legacy cygwin-packages superseded by cygwin-installed -> pruned
             {'id': 30, 'ref': 'refs/heads/master', 'key': 'cygwin-installed-2026-w48',
              'created_at': '2026-11-29T12:00:00Z', 'last_accessed_at': '2026-11-29T12:00:00Z', 'size_in_bytes': 200},
@@ -212,7 +217,7 @@ def main() -> int:
     ).decode('utf-8').splitlines()
     pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
     expected_pruned = [
-        '11', '31', '42', '46', '462', '464', '47', '472', '475', '476', '482', '490',
+        '11', '22', '31', '42', '46', '462', '464', '47', '472', '475', '476', '482', '490',
     ]
     assert pruned_ids == expected_pruned, f'Unexpected pruned cache IDs: {pruned_ids}'
 
@@ -228,6 +233,59 @@ def main() -> int:
         input=cache_pages.encode('utf-8'),
     ).decode('utf-8').splitlines()
     assert pr_refs_out == ['105', '42'], f'Unexpected PR cache refs: {pr_refs_out}'
+
+    m_eval = re.search(
+        r"read -r -d '' eval_expire_jq_filter <<'EVAL_EXPIRE_JQ' \|\| true\n(.*?)\n[ \t]*EVAL_EXPIRE_JQ(?:\r?\n|\Z)",
+        workflow,
+        re.S,
+    )
+    assert m_eval, 'Failed to extract eval_expire_jq_filter heredoc from cleanup-pr-caches.yml'
+    eval_expire_jq_filter = textwrap.dedent(m_eval.group(1))
+    eval_pages = json.dumps({
+        'actions_caches': [
+            # Eligible: created strictly before 75d cutoff, accessed strictly before 2h cutoff
+            {'id': 701, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-09-15T19:59:59.999999Z', 'last_accessed_at': '2026-11-29T17:59:59.999999Z', 'size_in_bytes': 8000},
+            # Eligible: null last_accessed_at falls back to created_at
+            {'id': 702, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h2}',
+             'created_at': '2026-09-01T00:00:00Z', 'last_accessed_at': None, 'size_in_bytes': 8100},
+            # Kept: created_at equal to or newer than 75d cutoff
+            {'id': 703, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h3}',
+             'created_at': '2026-09-15T20:00:00.000000Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            {'id': 704, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h3}',
+             'created_at': '2026-11-01T00:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            # Kept: old enough, but accessed at or after 2h cutoff
+            {'id': 705, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-09-01T00:00:00Z', 'last_accessed_at': '2026-11-29T18:00:00.000000Z', 'size_in_bytes': 8000},
+            {'id': 706, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-09-01T00:00:00Z', 'last_accessed_at': '2026-11-29T19:30:00Z', 'size_in_bytes': 8000},
+            # Kept: missing/malformed timestamps
+            {'id': 707, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': None, 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            {'id': 708, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            {'id': 709, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-09-01T00:00:00Z', 'last_accessed_at': '', 'size_in_bytes': 8000},
+            # Kept: Server image, PR-scoped ref, and malformed key
+            {'id': 710, 'ref': 'refs/heads/master', 'key': f'vm-image-server2025-{h1}',
+             'created_at': '2026-08-01T00:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 3500},
+            {'id': 711, 'ref': 'refs/pull/42/merge', 'key': f'vm-image-win11-26h2-{h1}',
+             'created_at': '2026-08-01T00:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+            {'id': 712, 'ref': 'refs/heads/master', 'key': 'vm-image-win11-26h2-deadbeef',
+             'created_at': '2026-08-01T00:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
+        ]
+    })
+    eval_out = subprocess.check_output(
+        [
+            'jq', '-s', '-r',
+            '--arg', 'eval_cutoff', '2026-09-15T20:00:00Z',
+            '--arg', 'access_cutoff', '2026-11-29T18:00:00Z',
+            eval_expire_jq_filter,
+        ],
+        input=eval_pages.encode('utf-8'),
+    ).decode('utf-8').splitlines()
+    eval_ids = sorted(line.split('\t')[0] for line in eval_out if line)
+    assert eval_ids == ['701', '702'], f'Unexpected eval-expired cache IDs: {eval_ids}'
 
     print('cleanup-pr-caches.yml jq unit tests passed.')
 
@@ -262,34 +320,34 @@ def main() -> int:
         f'Unexpected cleanup.permissions: {perm_lines}'
     )
 
-    # Extract the inline `run: |` block for the cleanup step using stdlib only.
-
+    # Extract inline `run: |` blocks for workflow steps using stdlib only.
     lines = workflow.splitlines()
-    step_idx = next(
-        (
-            i for i, line in enumerate(lines)
-            if line.strip() == '- name: Cancel in-flight PR runs and delete PR caches'
-        ),
-        None,
-    )
-    assert step_idx is not None, 'Failed to locate cleanup step in cleanup-pr-caches.yml'
-    run_idx = None
-    for i in range(step_idx + 1, len(lines)):
-        stripped = lines[i].lstrip(' ')
-        indent = len(lines[i]) - len(stripped)
-        if stripped and indent <= 6:
-            break
-        if stripped == 'run: |':
-            run_idx = i
-            break
-    assert run_idx is not None, 'Failed to locate cleanup step run: | block'
-    run_indent = len(lines[run_idx]) - len(lines[run_idx].lstrip(' '))
-    body_lines = []
-    for line in lines[run_idx + 1:]:
-        if line.strip() and (len(line) - len(line.lstrip(' '))) <= run_indent:
-            break
-        body_lines.append(line)
-    cleanup_script = textwrap.dedent('\n'.join(body_lines)) + '\n'
+
+    def extract_step_script(step_name: str) -> str:
+        step_idx = next(
+            (i for i, line in enumerate(lines) if line.strip() == f'- name: {step_name}'),
+            None,
+        )
+        assert step_idx is not None, f'Failed to locate step {step_name!r} in cleanup-pr-caches.yml'
+        run_idx = None
+        for i in range(step_idx + 1, len(lines)):
+            stripped = lines[i].lstrip(' ')
+            indent = len(lines[i]) - len(stripped)
+            if stripped and indent <= 6:
+                break
+            if stripped == 'run: |':
+                run_idx = i
+                break
+        assert run_idx is not None, f'Failed to locate run: | block for step {step_name!r}'
+        run_indent = len(lines[run_idx]) - len(lines[run_idx].lstrip(' '))
+        body_lines = []
+        for line in lines[run_idx + 1:]:
+            if line.strip() and (len(line) - len(line.lstrip(' '))) <= run_indent:
+                break
+            body_lines.append(line)
+        return textwrap.dedent('\n'.join(body_lines)) + '\n'
+
+    cleanup_script = extract_step_script('Cancel in-flight PR runs and delete PR caches')
     assert 'ensure_pr_still_closed' in cleanup_script
 
     GH_STUB = textwrap.dedent("""\
@@ -481,6 +539,146 @@ def main() -> int:
     assert '::warning::Unexpected state' in out
 
     print('cleanup-pr-caches.yml behavioral PR-state guard tests passed.')
+
+    # Behavioral tests for the 75-day Windows 11 evaluation VM image eviction step.
+    eval_script = extract_step_script('Evict expiring Windows 11 evaluation VM image caches')
+    subprocess.run(['bash', '-n'], input=eval_script, text=True, check=True)
+
+    EVAL_GH_STUB = textwrap.dedent("""\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    printf '%s\\n' "$*" >> "$MOCK_EVAL_DIR/calls.log"
+    if [[ "$*" == "api --paginate repos/dokan-dev/dokany/actions/caches?ref=refs/heads/master&per_page=100" ]]; then
+      cat "$MOCK_EVAL_DIR/caches.json"
+      exit 0
+    fi
+    if [[ "${1:-}" == "api" && "${2:-}" == repos/dokan-dev/dokany/actions/workflows/build-and-test.yml/runs\\?status=* ]]; then
+      st="${2#*status=}"
+      st="${st%%&*}"
+      if [[ "${MOCK_FAIL_STATUS:-}" == "$st" ]]; then
+        echo "gh: HTTP 500 Internal Server Error" >&2
+        exit 1
+      fi
+      if [[ "${MOCK_NULL_STATUS:-}" == "$st" ]]; then
+        echo "null"
+        exit 0
+      fi
+      if [[ "${MOCK_ACTIVE_STATUS:-}" == "$st" ]]; then
+        echo "1"
+        exit 0
+      fi
+      if [[ "${MOCK_ACTIVE_AFTER_DELETE:-0}" == "1" && "$st" == "in_progress" && -f "$MOCK_EVAL_DIR/deleted_one" ]]; then
+        echo "2"
+        exit 0
+      fi
+      echo "0"
+      exit 0
+    fi
+    if [[ "${1:-}" == "api" && "${2:-}" == "-X" && "${3:-}" == "DELETE" && "${4:-}" == repos/dokan-dev/dokany/actions/caches/* ]]; then
+      : > "$MOCK_EVAL_DIR/deleted_one"
+      if [[ "${MOCK_DELETE_404:-0}" == "1" ]]; then
+        echo "gh: HTTP 404 Not Found" >&2
+        exit 1
+      fi
+      exit 0
+    fi
+    echo "Unexpected gh invocation: $*" >&2
+    exit 99
+    """)
+
+    def run_eval_case(name, caches, extra_env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_bin = os.path.join(tmp, 'bin')
+            os.makedirs(mock_bin)
+            gh_path = os.path.join(mock_bin, 'gh')
+            with open(gh_path, 'w', encoding='utf-8') as f:
+                f.write(EVAL_GH_STUB)
+            os.chmod(gh_path, os.stat(gh_path).st_mode | stat.S_IXUSR)
+            with open(os.path.join(tmp, 'caches.json'), 'w', encoding='utf-8') as f:
+                json.dump({'actions_caches': caches}, f)
+            env = os.environ.copy()
+            env.update({
+                'PATH': mock_bin + os.pathsep + env['PATH'],
+                'MOCK_EVAL_DIR': tmp,
+                'GH_TOKEN': 'dummy-token',
+                'GH_REPO': 'dokan-dev/dokany',
+            })
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                ['bash', '-e', '-u', '-o', 'pipefail', '-c', eval_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f'Eval case {name!r} failed (rc={proc.returncode}):\n'
+                f'stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}'
+            )
+            calls_path = os.path.join(tmp, 'calls.log')
+            calls = []
+            if os.path.exists(calls_path):
+                with open(calls_path, encoding='utf-8') as f:
+                    calls = [line.strip() for line in f if line.strip()]
+            return proc.stdout, calls
+
+    old_win11_a = {
+        'id': 801, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
+        'created_at': '2020-01-01T00:00:00Z', 'last_accessed_at': '2020-01-02T00:00:00Z',
+        'size_in_bytes': 1048576,
+    }
+    old_win11_b = {
+        'id': 802, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h2}',
+        'created_at': '2020-01-03T00:00:00Z', 'last_accessed_at': '2020-01-04T00:00:00Z',
+        'size_in_bytes': 2097152,
+    }
+    fresh_win11 = {
+        'id': 803, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h3}',
+        'created_at': '2099-01-01T00:00:00Z', 'last_accessed_at': '2099-01-01T00:00:00Z',
+        'size_in_bytes': 1048576,
+    }
+
+    # No eligible cache -> skips workflow-run queries and deletes.
+    out, calls = run_eval_case('none-eligible', [fresh_win11])
+    assert len(calls) == 1 and 'No Windows 11 evaluation VM image caches eligible' in out, (out, calls)
+
+    # Idle repo -> checks all 5 active statuses and deletes the expiring cache.
+    out, calls = run_eval_case('idle-evicts', [old_win11_a])
+    run_checks = [c for c in calls if 'build-and-test.yml/runs?status=' in c]
+    deletes = [c for c in calls if ' -X DELETE ' in c]
+    assert len(run_checks) == 5, f'Expected 5 status checks, got {run_checks}'
+    assert deletes == ['api -X DELETE repos/dokan-dev/dokany/actions/caches/801'], deletes
+    assert 'Evicted 1 expiring Windows 11 VM image cache(s), freeing ~1 MiB.' in out and '::warning::' not in out
+
+    # Active run (in_progress or pending) -> defers without deleting or warning.
+    for active_st in ('in_progress', 'pending'):
+        out, calls = run_eval_case(f'active-{active_st}', [old_win11_a], {'MOCK_ACTIVE_STATUS': active_st})
+        assert not [c for c in calls if ' -X DELETE ' in c], calls
+        assert f'1 {active_st} run(s); deferring' in out and '::warning::' not in out
+
+    # API error or unexpected null count -> fails closed with warning and zero deletes.
+    out, calls = run_eval_case('api-error', [old_win11_a], {'MOCK_FAIL_STATUS': 'queued'})
+    assert not [c for c in calls if ' -X DELETE ' in c], calls
+    assert '::warning::Failed to query Build and Test runs (status=queued)' in out
+
+    out, calls = run_eval_case('null-count', [old_win11_a], {'MOCK_NULL_STATUS': 'waiting'})
+    assert not [c for c in calls if ' -X DELETE ' in c], calls
+    assert "::warning::Unexpected Build and Test run count 'null' (status=waiting)" in out
+
+    # 404 on delete -> treated as already deleted without warning.
+    out, calls = run_eval_case('delete-404', [old_win11_a], {'MOCK_DELETE_404': '1'})
+    assert 'Cache 801 was already deleted.' in out and '::warning::' not in out
+
+    # Re-checks before each candidate -> stops before second delete if a run starts.
+    out, calls = run_eval_case('race-before-second', [old_win11_a, old_win11_b], {'MOCK_ACTIVE_AFTER_DELETE': '1'})
+    deletes = [c for c in calls if ' -X DELETE ' in c]
+    assert deletes == ['api -X DELETE repos/dokan-dev/dokany/actions/caches/801'], deletes
+    assert '2 in_progress run(s); deferring' in out
+    assert 'Evicted 1 expiring Windows 11 VM image cache(s), freeing ~1 MiB.' in out
+
+    print('cleanup-pr-caches.yml behavioral Win11 eval-eviction tests passed.')
     return 0
 
 

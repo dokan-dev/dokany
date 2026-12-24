@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Prints the deterministic Actions cache key for one Windows Server Core VM image.
-# Single source of truth shared by vm-image, vm-test, and crash-selftest; hashes only the
-# requested OS's env file so updating one ISO URL does not invalidate the other OS images.
+# Prints the deterministic Actions cache key for one Windows CI VM image.
+# Single source of truth shared by vm-image, vm-test, vm-installer-test,
+# crash-selftest, and benchmark; hashes only the requested OS's env file,
+# unattend file, and optional extra provisioning script so per-OS tweaks do
+# not invalidate other OS images.
 set -euo pipefail
 
 OS_ID="${1:?usage: image_cache_key.sh <os_id>}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-OS_ENV="$SCRIPT_DIR/os/${OS_ID}.env"
+# shellcheck source=scripts/ci/vm/os_env.sh
+source "$SCRIPT_DIR/os_env.sh"
 
-if [[ ! "$OS_ID" =~ ^[a-z0-9_-]+$ ]] || [[ ! -f "$OS_ENV" ]]; then
-  echo "ERROR: unsupported OS '$OS_ID' (missing $OS_ENV)." >&2
-  exit 2
-fi
+load_vm_os_env "$SCRIPT_DIR" "$OS_ID"
 
 mapfile -t files < <(
   {
@@ -20,11 +20,19 @@ mapfile -t files < <(
     # and QEMU_CPU launch flags, which do not change the baked disk image.
     printf '%s\n' \
       "scripts/ci/vm/os/${OS_ID}.env" \
+      "scripts/ci/vm/os_env.sh" \
+      "scripts/ci/vm/vm_identity.sh" \
       "scripts/ci/vm/bake_image.sh" \
+      "scripts/ci/vm/${UNATTEND_FILE}" \
       "scripts/install_wlk_ifstest.ps1" \
       "cert/DokanCA.cer"
-    (cd "$REPO_ROOT" && find scripts/ci/vm/provisioning -type f | LC_ALL=C sort)
-  }
+    if [[ -n "$EXTRA_PROVISION_SCRIPT" ]]; then
+      printf '%s\n' "scripts/ci/vm/${EXTRA_PROVISION_SCRIPT}"
+    fi
+    # Exclude the default autounattend.xml here; UNATTEND_FILE adds it above
+    # only for OSes that use it.
+    (cd "$REPO_ROOT" && find scripts/ci/vm/provisioning -type f ! -path scripts/ci/vm/provisioning/autounattend.xml)
+  } | LC_ALL=C sort -u
 )
 
 digest="$(cd "$REPO_ROOT" && sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)"

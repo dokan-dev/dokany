@@ -13,9 +13,11 @@ when a same-repo PR is closed or merged (`pull_request: [closed]`), and prunes
 superseded `refs/heads/master` caches (keeping the newest per logical family,
 or 2 for `fstest-tools-bin`, `driver-test-bin`, and `msys2`, with a 2-hour
 access grace window; `codeql-trap-*` caches are grouped per language across
-schema and CLI versions) plus
-any remaining closed-PR `refs/pull/<N>/merge` caches (including fork PRs) after
-`master` builds complete and on a daily schedule. Kernel driver static analysis
+schema and CLI versions), evicts `vm-image-win11-26h2-*` caches on `master`
+older than 75 days when idle for 2 hours and no `Build and Test` run is active,
+and sweeps any remaining closed-PR `refs/pull/<N>/merge` caches (including fork
+PRs) after `master` builds complete and on a daily schedule. Kernel driver
+static analysis
 against Microsoft's WHCP 26H1 CodeQL suites runs in a 2-config matrix (`full`
 and minimal `{0,0}` with `DOKAN_ENABLE_NETWORK_FS=0` and
 `DOKAN_ENABLE_OPTIONAL_FSCTLS=0`) in
@@ -49,8 +51,8 @@ On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
             │ Build test tools (Windows)         │──► dokan-fstest-<ver>.zip    │  download-artifact)
             │                                    │──► dokan-test-tools ─────────┤
             ├────────────────────────────────────┤                              ▼
-            │ Prepare VM image (×4, cached)      │──────────────────────────► Test (<os>, shard1|shard2)
-            └────────────────────────────────────┘                            (×8, Linux + QEMU/KVM)
+            │ Prepare VM image (×5, cached)      │──────────────────────────► Test (<os>, shard1|shard2)
+            └────────────────────────────────────┘                            (×10, Linux + QEMU/KVM)
                                                  │                            Test installer & coexistence
                                                  └──────────────────────────► (server2022, Linux + QEMU/KVM)
                                                                                         │ crash or hang
@@ -74,11 +76,11 @@ On-demand side-by-side Dokan v2 vs. v3 vs. NTFS benchmarks run via
 | `Build, sign and package` | `windows-2025-vs2026` | [`install_cygwin.ps1`](install_cygwin.ps1) + [`build_and_package.ps1`](build_and_package.ps1): builds Win32/x64/ARM64 and Cygwin + MSYS2 `dokan_fuse`, test-signs with `cert/DokanSign.pfx`, builds the WiX bundle, verifies `dokan_wix/dokan.ddf` Release CAB inputs exist, smoke-tests [`tests/packaging/test_cmake_config.ps1`](../../tests/packaging/test_cmake_config.ps1) (`-TestFuse`) against an `msiexec /a` administrative extract of `Dokan_x64.msi`, and packs + verifies `dokany3.<version>.nupkg` via [`chocolatey/package.ps1`](../../chocolatey/package.ps1). Publishes direct (`archive: false`) release artifacts `DokanSetup-<version>.exe` and `dokan-<version>.zip` (prefixed `pr-<N>-` on pull requests), plus `dokan-test-payload`. |
 | `Build Debug (Win32, x64, ARM64)` | `windows-2025-vs2026` | Compiles `dokan.sln` `Debug` across `Win32`, `x64`, and `ARM64` (`/p:DOKAN_TREAT_WARNING_AS_ERROR=true /p:RunCodeAnalysis=false /p:SignMode=Off`), verifies `dokan_wix/dokan.ddf` Debug CAB inputs exist, rebuilds `sys/sys.vcxproj` across all 4 minimal `{0,0}` configs (`Release`/`Debug` × `x64`/`ARM64` with `/p:DOKAN_ENABLE_NETWORK_FS=0 /p:DOKAN_ENABLE_OPTIONAL_FSCTLS=0 /p:DOKAN_TREAT_WARNING_AS_ERROR=true`), builds `dokan_wix/WiXCA/WiXCA.vcxproj` `Debug` for `x64` and `ARM64`, and builds/runs [`tests/sys_core/`](../../tests/sys_core/) under Windows MSVC ASan (`Release|x64`, `SYS_CORE_WERROR=ON`, `ctest --interactive-debug-mode 0`) via [`scripts/cmake_test_helper.ps1`](../cmake_test_helper.ps1). Skipped on `schedule` and `crash_selftest` runs. |
 | `Build test tools` | `windows-2025-vs2026` | [`build_test_tools.ps1`](build_test_tools.ps1): builds `dokan_fstest.exe` (static CRT, Server 2016 import gate, self-tests), `dokan_driver_test.exe` (static CRT, Server 2016 import gate, `--gtest_list_tests` smoke check), and `fsx.exe`. Publishes single-zipped (`archive: false`) `dokan-fstest-<version>.zip` (prefixed `pr-<N>-` on pull requests, unchanged `fstest`-only layout) and `dokan-test-tools`. Runs in parallel with the Dokan build; skipped on `schedule` and `crash_selftest` runs. |
-| `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows Server Core from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
+| `Prepare VM image (<os>)` | `ubuntu-latest` | Computes the per-OS cache key via [`vm/image_cache_key.sh`](vm/image_cache_key.sh). On a cache miss, [`vm/bake_image.sh`](vm/bake_image.sh) installs Windows (Server Core or Windows 11 Enterprise) from Microsoft's evaluation ISO, provisions it (see below), and saves it to the Actions cache. On the 5-day `schedule:` run on `master`, restores each cached image to refresh its last-accessed time. |
 | `Test (<os>, <shard>)` | `ubuntu-latest` | Depends on `Build, sign and package`, `Build test tools`, and `Prepare VM image`. Restores the cached image, downloads `dokan-test-payload` and `dokan-test-tools` via `actions/download-artifact`, and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (QEMU/KVM) and [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) inside the guest. |
 | `Test installer & coexistence (server2022)` | `ubuntu-latest` | Depends on `Build, sign and package` and `Prepare VM image`. Restores the cached Server 2022 image, downloads `dokan-test-payload`, fetches/caches SHA-256-verified Dokan `2.3.1.1000` (staged as `DokanSetup_v2.exe`), and runs [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh) (`installer` shard, `GUEST_TEST_TIMEOUT=900` per phase inside a 60-minute job timeout) executing [`tests/installer/verify_installer_coexistence.ps1`](../../tests/installer/verify_installer_coexistence.ps1) `All` and `CoexistenceUninstall2First` on separate fresh overlays with a clean reboot between `PreReboot` and `PostReboot`. |
 | `Find crash dumps` / `Analyze crash dumps` | `ubuntu-latest` / `windows-2022` | When any `crash-dump-*-a<attempt>` artifact exists for the current run attempt, [`analyze_crash_dumps.ps1`](analyze_crash_dumps.ps1) runs `kd.exe` with `dokan3.sys`/`dokan3.pdb`, uploads the full reports in the `crash-analysis` artifact, and writes a summary to the job summary. |
-| `Crash-capture self-test (<os>)` | `ubuntu-latest` | Manual only (`workflow_dispatch` `crash_selftest` input: `bugcheck` or `hang`; `os` = `all` selects `server2022`). Depends only on `Prepare VM image (<os>)` and `Build, sign and package` (skips `Build test tools`), crashes or hangs the selected Windows Server VM with Dokan loaded to verify the dump and `kd.exe` pipeline end to end, and uploads logs as `vm-logs-selftest-<os>-<simulate>`. |
+| `Crash-capture self-test (<os>)` | `ubuntu-latest` | Manual only (`workflow_dispatch` `crash_selftest` input: `bugcheck` or `hang`; `os` = `all` selects `server2022`). Depends only on `Prepare VM image (<os>)` and `Build, sign and package` (skips `Build test tools`), crashes or hangs the selected Windows VM with Dokan loaded to verify the dump and `kd.exe` pipeline end to end, and uploads logs as `vm-logs-selftest-<os>-<simulate>`. |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -95,13 +97,18 @@ future `BuildVersion` hotfix bumps.
 ## Test coverage
 
 Windows Server Core **2016 (14393)**, **2019 (17763)**, **2022 (20348)**, and
-**2025 (26100)**, x64, with per-OS Driver Verifier settings active for
-`dokan3.sys` from first load (`/standard`, `0x02000000` Code integrity,
-`0x00000200` Force pending I/O, and `0x00004000` Invariant MDL checking for
-driver on all four OSes; plus `0x00080000` additional DDI compliance on Server
-2022 and 2025, retaining Server 2025's standard rule class `37`). Each OS runs
-two shards in parallel; together they match the full former AppVeyor FsTest
-coverage:
+**2025 (26100.1742)**, plus **Windows 11 Enterprise 26H2 (26300.9457)**, x64,
+with per-OS Driver Verifier settings active for `dokan3.sys` from first load
+(`/standard`, `0x02000000` Code integrity, `0x00000200` Force pending I/O, and
+`0x00004000` Invariant MDL checking for driver on all five OSes; plus
+`0x00080000` additional DDI compliance on Server 2022, Server 2025, and Windows
+11 26H2, retaining standard rule class `37` on Server 2025 and Windows 11
+26H2). `server2025` stays on `26100.1742` to keep testing the unpatched
+`fltmgr.sys` path for `#1496`/`#1497`, while `win11-26h2` covers a newer
+`26300` desktop build (with `explorer.exe`, `Shell_TrayWnd`, Windows Search,
+and default `NtfsDisableLastAccessUpdate=0x80000002` active; see `#1657`). Each
+OS runs two shards in parallel; together they match the full former AppVeyor
+FsTest coverage:
 
 <!-- markdownlint-disable MD013 -->
 
@@ -153,7 +160,8 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
 
 - **BugCheck:** the guest writes a kernel memory dump and reboots; the host copies `C:\Windows\MEMORY.DMP`.
   Test VMs set `CrashControl\AlwaysKeepMemoryDump=1` at runtime (alongside
-  `ClearPageFileAtShutdown=0`) so Windows keeps `MEMORY.DMP` on the 20 GiB disk.
+  `ClearPageFileAtShutdown=0`) so Windows keeps `MEMORY.DMP` even on the 20 GiB
+  Server Core disks.
   If `MEMORY.DMP` is missing or cannot be collected after a crash,
   `run_vm_tests.sh` collects the newest non-empty `C:\Windows\Minidump\*.dmp`
   as `MINIDUMP.DMP.7z` (analyzed by `analyze_crash_dumps.ps1` as a fallback,
@@ -167,7 +175,8 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
   `dokan_driver_test.exe`, so a dumpless `HV crash parameters:` RIP can still be
   mapped to a driver (a crash inside `UnloadSuite` after it reloads
   `dokan3.sys` predates the delta, so its logged base may be stale).
-- **Hang:** if a shard exceeds its wall-clock timeout (`GUEST_TEST_TIMEOUT`, default 1800s) or
+- **Hang:** if a shard exceeds its wall-clock timeout (`GUEST_TEST_TIMEOUT`,
+  default 1800s; 2400s for `win11-26h2`) or
   produces no SSH output for `GUEST_IDLE_TIMEOUT` (default 300s), or SSH stops answering while the VM
   still runs, the host captures pre-NMI QEMU monitor diagnostics and injects an NMI through the QEMU
   monitor. The image sets `CrashControl\NMICrashDump=1`, so Windows bugchecks with `0x80` and the hang
@@ -188,59 +197,130 @@ Dumps are uploaded as `crash-dump-<os>-<shard>-a<run_attempt>` and analyzed by `
 `.reload /f dokan3.sys`, `!analyze -v`, `kP 30`, `dv /t /i /V`, `lmvm dokan3`, `!running -it`, `!locks`,
 `!stacks 2 dokan`, and `!verifier 0x1`. The full raw output is uploaded in the `crash-analysis` artifact,
 and key bugcheck/stack/lock/Dokan/Verifier sections are posted to the job
-summary. Every crash or hang on all 8 `vm-test` matrix legs and
+summary. Every crash or hang on all 10 `vm-test` matrix legs and
 `vm-installer-test` fails hard.
 
 ## VM images
 
-`bake_image.sh` reads per-OS settings (`ISO_URL`, `IMAGE_INDEX`, and
-`VERIFIER_*`) from `scripts/ci/vm/os/<os>.env`, writes `verifier_config.env`
-onto the seed ISO, runs an unattended install
-([`vm/provisioning/autounattend.xml`](vm/provisioning/autounattend.xml)), and
-invokes
+`bake_image.sh` reads per-OS settings (`ISO_URL`, `IMAGE_INDEX`, `VERIFIER_*`,
+and optional `DISK_SIZE` defaulting to `20G`, `INSTALL_TIMEOUT` defaulting to
+`1200` seconds, `UNATTEND_FILE` defaulting to `provisioning/autounattend.xml`,
+and `EXTRA_PROVISION_SCRIPT`) from
+`scripts/ci/vm/os/<os>.env`, generates a unique per-image `vm_uuid` (saved next
+to `base.qcow2` and `id_ed25519` and mapped by
+[`vm/vm_identity.sh`](vm/vm_identity.sh) to matching QEMU `-uuid`, SMBIOS Type
+1/2/3 `DokanCI` serials, `ide-hd` serial, and `e1000e` MAC at bake and test
+time so default QEMU Q35 hardware IDs cannot collide with third-party Windows
+Autopilot registrations and Windows keeps the same hardware identity across
+boots), writes `verifier_config.env` onto the seed ISO,
+runs an unattended install
+([`vm/provisioning/autounattend.xml`](vm/provisioning/autounattend.xml) for
+Server Core, or
+[`vm/os/win11-26h2.autounattend.xml`](vm/os/win11-26h2.autounattend.xml) with
+`64G` sparse disk, `INSTALL_TIMEOUT=2100` inside a 90-minute `vm-image` job
+timeout, and `LabConfig` `BypassTPMCheck`/`BypassSecureBootCheck`/
+`BypassCPUCheck` on legacy BIOS/MBR for Windows 11 26H2, keeping Secure Boot
+off for `testsigning on`, and running OOBE offline by disabling the NIC in
+`specialize` and re-enabling it in `FirstLogonCommands` before provisioning to
+skip ZDP updates and online Autopilot lookups), and invokes
 [`vm/provisioning/provision_guest.ps1`](vm/provisioning/provision_guest.ps1)
 inside the guest: test signing on, `cert/DokanCA.cer` trusted, Driver Verifier
-armed for `dokan3.sys` (`verifier.exe /rc` on Server 2019-2025, or `/standard`
+armed for `dokan3.sys` (`verifier.exe /rc` on Server 2019-2025 and Windows 11
+26H2 after logging the OS's `/standard` baseline and resetting, or `/standard`
 plus `VERIFIER_EXTRA_FLAGS` via `VerifyDriverLevel` on Server 2016), kernel
 memory dumps and NMI dumps enabled, console
 `AutoAdminLogon` for interactive Session 1, Windows Update and Defender
-real-time scanning off, Win32-OpenSSH (key-only for `Administrator`) with a
-per-image key, the `dokan_ifstest` user with password expiration disabled (`net
-accounts /maxpwage:unlimited` so cached images outlive Windows' 42-day password
-limit), and HLK IFSTest
-([`scripts/install_wlk_ifstest.ps1`](../install_wlk_ifstest.ps1)). Provisioning
+real-time scanning off where permitted (logging `IsTamperProtected`,
+`RealTimeProtectionEnabled`, and `ExclusionPath`; on Windows 11 26H2, Tamper
+Protection keeps real-time protection on while the six test and mount path
+exclusions apply), Win32-OpenSSH (key-only for
+`Administrator`) with a per-image key, the `dokan_ifstest` user with password
+expiration disabled (`net accounts /maxpwage:unlimited` so cached images
+outlive Windows' 42-day password limit), HLK IFSTest
+([`scripts/install_wlk_ifstest.ps1`](../install_wlk_ifstest.ps1)), and any
+per-OS `EXTRA_PROVISION_SCRIPT`
+([`vm/os/win11-26h2.provision.ps1`](vm/os/win11-26h2.provision.ps1) asserts the
+`DOKAN-CI` hostname, no assigned Autopilot profile in `AutopilotPolicyCache` or
+`AutopilotDDSZTDFile.json` (allowing only `ProfileAvailable=0`, unassigned
+metadata with an empty `ZeroTouchConfig`, and the unregistered DDS response
+`ErrorCode=807` / `ZtdDeviceIsNotRegistered`, redacting other JSON string
+values in logs), an enabled
+`Administrator` account, and an activated 90-day `EnterpriseEval` license,
+retrying `slmgr.vbs /ato` via `cscript.exe` if needed; disables Smart App
+Control via
+`VerifiedAndReputablePolicyState=0` and `CiTool.exe -r -json` for `#1656` and
+offline `restrict=on` startup; sets Defender `MAPSReporting=0` and
+`SubmitSamplesConsent=2` while leaving `C:\Program Files\Dokan` scanned;
+disables Reserved Storage and clears the Delivery Optimization cache; and logs
+read-only storage diagnostics). Provisioning
 cleans the component store with DISM, disables hibernation, clears the pagefile
 at bake shutdown, and runs `Optimize-Volume -DriveLetter C -ReTrim` (with QEMU
 `discard=unmap` and `rotation_rate=1`) before `qemu-img convert` compacts the
-disk; `actions/cache` compresses the result (~2.6–3.9 GiB per OS).
+disk; `bake_image.sh` logs `df -h` and removes temporary bake files on both
+success and failure (keeping `serial.log` and `diag*/` on failure when
+`RUNNER_TEMP` is set), and
+`actions/cache` compresses the result with `zstdmt` at `ZSTD_CLEVEL=9`
+(~2.6-3.9 GiB per Server Core OS; ~9.6 GiB / 10.3 GB for Windows 11 26H2 from a
+~12.1 GiB `base.qcow2`). At runtime,
+`run_vm_tests.sh` prefixes SSH script calls with
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force` so Windows
+11's default `Restricted` policy stays intact, and `build-and-test.yml` passes
+`BOOT_ATTEMPT_TIMEOUT=120` (~50-68s boot to SSH) and `GUEST_TEST_TIMEOUT=2400`
+for `win11-26h2` inside a 90-minute `vm-test` job timeout (versus `60`,
+`1800`, and 75 minutes for Server Core).
 
-[`vm/image_cache_key.sh`](vm/image_cache_key.sh) computes the deterministic per-OS cache key shared by
-`vm-image`, `vm-test`, `vm-installer-test`, and `crash-selftest`. It hashes
-`scripts/ci/vm/os/<os>.env`,
-`scripts/ci/vm/bake_image.sh`, `scripts/ci/vm/provisioning/**`,
-`scripts/install_wlk_ifstest.ps1`, and `cert/DokanCA.cer` (deliberately omitting runtime-only
-`scripts/ci/vm/common.sh` so `QEMU_CPU` launch tweaks do not rebake the cached images). Updating one `<os>.env` only rebakes that OS;
-changing shared provisioning files rebakes all four images in parallel (~10–20 minutes).
+[`vm/image_cache_key.sh`](vm/image_cache_key.sh) computes the deterministic
+per-OS cache key shared by `vm-image`, `vm-test`, `vm-installer-test`,
+`crash-selftest`, and `benchmark`. It hashes `scripts/ci/vm/os/<os>.env`,
+`scripts/ci/vm/os_env.sh`, `scripts/ci/vm/vm_identity.sh`,
+`scripts/ci/vm/bake_image.sh`,
+`scripts/ci/vm/provisioning/**` (excluding the default `autounattend.xml`), the
+selected OS's `UNATTEND_FILE` and optional `EXTRA_PROVISION_SCRIPT`,
+`scripts/install_wlk_ifstest.ps1`, and `cert/DokanCA.cer` (deliberately
+omitting runtime-only `scripts/ci/vm/common.sh` so `QEMU_CPU` launch tweaks do
+not rebake the cached images). Updating one OS's `.env`, unattend file, or
+extra provisioning script
+under `scripts/ci/vm/os/` only rebakes that OS; changing shared files rebakes
+all five images in parallel.
 
-**Evaluation ISO trade-offs and fork cache quota:** Windows Update is disabled during baking so images
-stay fast and reproducible, meaning VMs run unpatched evaluation builds (note also that Windows Server
-2016 reaches end of extended support in January 2027). All four cached images together exceed GitHub's
-default 10 GB repository cache limit on personal forks; forks can test one OS at a time via the
-`workflow_dispatch` `os` input (`server2016`, `server2019`, `server2022`, or `server2025`).
+**Evaluation ISO trade-offs, expiry, and fork cache quota:** Windows Update is
+disabled during baking so images stay fast and reproducible, meaning VMs run
+unpatched evaluation builds (note also that Windows Server 2016 reaches end of
+extended support in January 2027). Windows 11 Enterprise Evaluation carries a
+**90-day** evaluation period (versus **180 days** for Windows Server
+Evaluation); because the 5-day `schedule:` keep-alive keeps cached images warm
+past GitHub's 7-day inactivity eviction, `cleanup-pr-caches.yml` automatically
+evicts `vm-image-win11-26h2-*` entries on `refs/heads/master` created more than
+75 days ago (leaving a 15-day buffer) once unaccessed for 2 hours and when no
+`Build and Test` run is `requested`, `pending`, `waiting`, `queued`, or
+`in_progress` (failing closed on API errors), so the next run or scheduled
+keep-alive rebakes it cleanly. Because `workflow_run` fires right after a
+`master` build accesses the image, the daily `04:00 UTC` sweep normally
+performs this rotation during a quiet window. All five cached images together
+exceed GitHub's default 10 GB
+repository cache limit on personal forks; forks can test one Server Core OS at
+a time via the `workflow_dispatch` `os` input (`server2016`, `server2019`,
+`server2022`, or `server2025`), while caching `win11-26h2` (~9.6 GiB / 10.3 GB
+alone) exceeds 10 GB decimal and needs a raised repository cache limit.
 
 ### Adding a Windows version
 
 1. Add `scripts/ci/vm/os/<os>.env` with the Microsoft evaluation `ISO_URL`,
-   Server Core WIM `IMAGE_INDEX`, and per-OS `VERIFIER_*` settings.
+   WIM `IMAGE_INDEX`, per-OS `VERIFIER_*` settings, and optional `DISK_SIZE`,
+   `INSTALL_TIMEOUT`, `UNATTEND_FILE`, and `EXTRA_PROVISION_SCRIPT` (place
+   OS-specific files under `scripts/ci/vm/os/` so edits do not invalidate other
+   OS cache keys).
 2. Check [`scripts/install_wlk_ifstest.ps1`](../install_wlk_ifstest.ps1) and add an OS-matched HLK kit
    entry (MSIs, CABs, and SHA-256 hashes) if the new Windows build requires a newer HLK.
 3. Add `<os>` to the default `fromJSON(...)` OS lists in `jobs.vm-image.strategy.matrix.os` and
    `jobs.vm-test.strategy.matrix.os`, and to `on.workflow_dispatch.inputs.os.options` in
    [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml).
-4. Review [`tests/fstest/baselines/`](../../tests/fstest/baselines/) and
-   [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/) for OS-build predicates
-   (`os_min_build` / `os_max_build`) and confirm repository Actions cache quota can accommodate another
-   ~2.6–3.9 GiB image.
+4. Review [`tests/fstest/baselines/`](../../tests/fstest/baselines/),
+   [`tests/driver_test/baselines/`](../../tests/driver_test/baselines/), and
+   [`tests/ifstest/baselines/`](../../tests/ifstest/baselines/) for OS-build
+   predicates (`os_min_build` / `os_max_build`) and confirm repository Actions
+   cache quota can accommodate another ~2.6-3.9 GiB Server Core image (or
+   ~9.6 GiB / 10.3 GB for a Windows 11 desktop image).
 
 ### Changing or rebalancing shards
 
@@ -302,7 +382,8 @@ default 10 GB repository cache limit on personal forks; forks can test one OS at
 on-demand (`workflow_dispatch`) benchmark pipeline that compares raw NTFS,
 pinned Dokan `v2.3.1.1000`, and Dokan 3.x (`memfs` and `mirror`, plus optional
 extra Dokan 3.x A/B flag targets) on any cached Windows Server Core VM image
-(`server2016`-`server2025`, default `server2022`).
+(`server2016`-`server2025`, default `server2022`; `win11-26h2` is intentionally
+excluded to keep benchmarks on headless Server Core).
 
 - [`build_bench_payload.ps1`](build_bench_payload.ps1) builds and test-signs
   only `Release|x64` (`dokan3.sys`, `dokan3.dll`, `dokannp3.dll`,
