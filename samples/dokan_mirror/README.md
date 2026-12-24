@@ -70,7 +70,10 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `FILE_DELETE_ON_CLOSE` directly to backing NTFS `NtCreateFile` so NTFS
   enforces read-only, overwrite, supersede, and zero-orphan creation rules
   atomically and executes delete-on-close when `MirrorCleanup` closes
-  `ctx->Handle`.
+  `ctx->Handle`. `MirrorSetFileDisposition` forwards
+  `FILE_DISPOSITION_ON_CLOSE` (without falling back to legacy
+  `FileDispositionInformation`) so clearing `FILE_DELETE_ON_CLOSE` via
+  `FileDispositionInformationEx` cancels it on the backing NTFS handle as well.
 - **`FILE_NO_INTERMEDIATE_BUFFERING` & Paging EOF Clamping:**
   Because Dokan IPC buffers may not satisfy backing volume address alignment,
   `MirrorReadFile` and `MirrorWriteFile` allocate an aligned bounce buffer only

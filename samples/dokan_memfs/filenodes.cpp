@@ -217,15 +217,16 @@ void release_and_update_delete_state_locked(open_handle *handle,
   release_handle_counts_locked(node.get(), stream.get(),
                                handle->share_reservation_mask,
                                handle->opened_plain_base_file);
+  const bool delete_on_close =
+      handle->opened_delete_on_close.load(std::memory_order_acquire);
   if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(
-        node.get(), stream, handle->opened_delete_on_close,
-        kernel_delete_pending,
+        node.get(), stream, delete_on_close, kernel_delete_pending,
         handle->frozen_times_mask.load(std::memory_order_acquire),
         update_last_access);
     return;
   }
-  if (handle->opened_delete_on_close || kernel_delete_pending) {
+  if (delete_on_close || kernel_delete_pending) {
     if (allow_base_delete) {
       node->delete_pending = true;
       node->delete_confirmed = true;
@@ -565,7 +566,8 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
   // actively confirm deletion; ordinary directory/file/stream cleanups avoid
   // tree_mutex_ unless the last handle triggers an unlink.
   if (handle->is_directory_base_handle() &&
-      (handle->opened_delete_on_close || kernel_delete_pending)) {
+      (handle->opened_delete_on_close.load(std::memory_order_acquire) ||
+       kernel_delete_pending)) {
     cleanup_delete_directory_handle(handle, kernel_delete_pending);
     return;
   }
@@ -603,9 +605,25 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
     return STATUS_ACCESS_DENIED;
   }
   const bool delete_flag = (disposition_flags & FILE_DISPOSITION_DELETE) != 0;
+  const bool on_close = (disposition_flags & FILE_DISPOSITION_ON_CLOSE) != 0;
   const bool ignore_readonly =
       (disposition_flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) != 0;
   const std::shared_ptr<filenode>& node = handle->node;
+
+  // FILE_DISPOSITION_ON_CLOSE targets only this handle's FILE_DELETE_ON_CLOSE
+  // state ([MS-FSA] 2.1.5.15.4) and leaves node/stream delete_pending intact.
+  if (on_close) {
+    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+    if (delete_flag) {
+      // Defensive only: dokan3.sys resolves DELETE | ON_CLOSE locally without
+      // forwarding it to SetFileDisposition.
+      const bool active =
+          handle->opened_delete_on_close.load(std::memory_order_acquire);
+      return active ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+    }
+    handle->opened_delete_on_close.store(false, std::memory_order_release);
+    return STATUS_SUCCESS;
+  }
 
   if (handle->is_directory_base_handle()) {
     // Shared tree_mutex_ keeps node->children stable for the emptiness check.

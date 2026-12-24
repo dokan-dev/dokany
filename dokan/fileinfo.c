@@ -177,8 +177,10 @@ DokanFillFileAllInfo(PFILE_ALL_INFORMATION AllInfo,
                      const DOKAN_FILE_INFORMATION *FileInfo,
                      PULONG RemainingLength, PDOKAN_INSTANCE DokanInstance) {
   ULONG allRemainingLength = *RemainingLength;
+  const ULONG headerBytes =
+      (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
 
-  if (*RemainingLength < sizeof(FILE_ALL_INFORMATION)) {
+  if (*RemainingLength < headerBytes) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
@@ -202,8 +204,7 @@ DokanFillFileAllInfo(PFILE_ALL_INFORMATION AllInfo,
   // AllInfo->NameInformation.FileName is populated by the Kernel
 
   // the size except of FILE_NAME_INFORMATION
-  allRemainingLength -=
-      FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
+  allRemainingLength -= headerBytes;
 
   *RemainingLength = allRemainingLength;
 

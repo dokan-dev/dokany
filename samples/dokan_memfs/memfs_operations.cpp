@@ -354,8 +354,9 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
 
 // SetFileDisposition contract: marks or clears delete_pending on the pinned
 // directory, base file, or named stream (honoring FILE_DISPOSITION_DELETE and
-// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE); actual unlinking runs in Cleanup
-// when the last handle closes.
+// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE), or clears this handle's
+// FILE_DELETE_ON_CLOSE state under FILE_DISPOSITION_ON_CLOSE without changing
+// delete_pending; actual unlinking runs in Cleanup when the last handle closes.
 static NTSTATUS DOKAN_CALLBACK
 memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
                          PDOKAN_FILE_INFO dokan_file_info) {

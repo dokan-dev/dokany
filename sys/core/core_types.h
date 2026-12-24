@@ -65,4 +65,9 @@ typedef unsigned long long uint64_t;
 #include <stdint.h>
 #endif
 
+// Shared WDK status mirrors used across sys/core/ modules; pinned via
+// _Static_assert in sys/abi_static_asserts.c.
+#define DOKAN_CORE_STATUS_SUCCESS 0x00000000u
+#define DOKAN_CORE_STATUS_INVALID_PARAMETER 0xC000000Du
+
 #endif  // DOKAN_CORE_TYPES_H_

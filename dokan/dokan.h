@@ -1016,10 +1016,21 @@ typedef struct _DOKAN_OPERATIONS {
   * \c FILE_DISPOSITION_* flags verbatim. \c (DispositionFlags & FILE_DISPOSITION_DELETE)
   * is canonical; \ref DOKAN_FILE_INFO.DeletePending mirrors it for convenience.
   *
-  * Note: \c FILE_DISPOSITION_POSIX_SEMANTICS and \c FILE_DISPOSITION_ON_CLOSE are not
-  * yet kernel-backed in the current \c dokan3.sys driver; filesystems must not unlink
-  * or detach namespace entries immediately inside SetFileDisposition until a future
-  * \c dokan3.sys update supports them.
+  * Note: \c FILE_DISPOSITION_POSIX_SEMANTICS is not yet kernel-backed in the
+  * current \c dokan3.sys driver; filesystems must not unlink or detach namespace
+  * entries immediately inside SetFileDisposition until a future \c dokan3.sys
+  * update supports it. For \c FILE_DISPOSITION_ON_CLOSE, \c dokan3.sys rejects
+  * \c FILE_DISPOSITION_DELETE when the handle does not have
+  * \c FILE_DELETE_ON_CLOSE active (\c STATUS_NOT_SUPPORTED), completes
+  * \c FILE_DISPOSITION_DELETE locally when it is already active without marking
+  * the FCB delete-pending, and forwards \c FILE_DISPOSITION_ON_CLOSE requests
+  * with \c FILE_DISPOSITION_DELETE clear (preserving any other valid
+  * \c FILE_DISPOSITION_* bits verbatim) only when clearing an active
+  * \c FILE_DELETE_ON_CLOSE handle so filesystems that latched
+  * \c FILE_DELETE_ON_CLOSE at create time can clear their per-handle state
+  * without altering FCB delete-pending; \c dokan3.sys clears the kernel
+  * per-handle flag upon a successful return unless the handle has already
+  * entered cleanup (in which case it fails with \c STATUS_FILE_CLOSED).
   *
   * The object should not be unlinked here; instead validate that deletion can succeed
   * (for example, checking that a directory is empty and returning \c STATUS_DIRECTORY_NOT_EMPTY

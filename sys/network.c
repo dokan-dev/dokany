@@ -287,14 +287,16 @@ NTSTATUS DokanQueryNetworkPhysicalName(__in PREQUEST_CONTEXT RequestContext,
                                        __in PDokanFCB Fcb) {
   // This info class is generally not worth passing to the DLL. It will be
   // filled in with info that is accessible to the driver.
-  PFILE_NETWORK_PHYSICAL_NAME_INFORMATION netInfo;
-  if (!PrepareOutputHelper(
-          RequestContext->Irp, &netInfo,
-          FIELD_OFFSET(FILE_NETWORK_PHYSICAL_NAME_INFORMATION, FileName),
-          /*SetInformationOnFailure=*/FALSE)) {
-    return STATUS_BUFFER_OVERFLOW;
+  PFILE_NETWORK_PHYSICAL_NAME_INFORMATION netInfo = NULL;
+  const ULONG headerBytes =
+      (ULONG)FIELD_OFFSET(FILE_NETWORK_PHYSICAL_NAME_INFORMATION, FileName);
+  if (!PrepareOutputHelper(RequestContext->Irp, &netInfo, headerBytes,
+                           /*SetInformationOnFailure=*/FALSE)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_BUFFER_TOO_SMALL;
   }
 
+  netInfo->FileNameLength = Fcb->FileName.Length;
   if (!AppendVarSizeOutputString(RequestContext->Irp, &netInfo->FileName,
                                  &Fcb->FileName,
                                  /*UpdateInformationOnFailure=*/FALSE,

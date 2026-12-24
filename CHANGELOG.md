@@ -327,6 +327,41 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Library / Samples / Testing - Add freestanding C11
+  `sys/core/fileinfo_rules.{h,c}` (with `sys/abi_static_asserts.c` WDK/SDK
+  checks and `tests/sys_core/fileinfo_rules_test.cpp`) and harden file
+  information query, disposition, and position handling: preserve
+  I/O-manager-prefilled `AccessInformation`, `ModeInformation`, and
+  `AlignmentInformation` in `FileAllInformation` (accepting the
+  `FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName)` header length
+  in `sys/fileinfo.c` and `dokan/fileinfo.c`, copying only the four FSD-owned
+  sub-structures, and resetting `IoStatus.Information` before
+  `FillNameInformation`); fail closed with `STATUS_INVALID_PARAMETER` on short
+  `NT_SUCCESS` `FileAllInformation`, `FileStandardInformation`, and
+  `FileNetworkOpenInformation` replies without overwriting FCB file sizes;
+  return `STATUS_BUFFER_TOO_SMALL` on undersized
+  `FileNetworkPhysicalNameInformation` headers and populate `FileNameLength`
+  before appending the path in `sys/network.c`; reject undefined
+  `FileDispositionInformationEx` flag bits with `STATUS_NOT_SUPPORTED` in
+  `sys/fileinfo.c` and `dokan/setfile.c` (and delegate
+  `FileRenameInformationEx` flag validation to
+  `DokanCoreValidateRenameExFlags`); enforce `FILE_DISPOSITION_ON_CLOSE`
+  against per-handle `DOKAN_DELETE_ON_CLOSE` state without altering FCB
+  delete-pending (forwarding `FILE_DISPOSITION_ON_CLOSE` clears so
+  `dokan_mirror` and `dokan_memfs` clear latched `FILE_DELETE_ON_CLOSE` state
+  before the kernel clears `DOKAN_DELETE_ON_CLOSE` on completion, and failing
+  with `STATUS_FILE_CLOSED` if `FO_CLEANUP_COMPLETE` is already set); refuse
+  `NT_SUCCESS` delete disposition replies on the volume root (and its default
+  index stream aliases, checking both request delete intent and the replied
+  `DeletePending` echo) with `STATUS_CANNOT_DELETE` at completion while
+  preserving backend error statuses such as `STATUS_DIRECTORY_NOT_EMPTY`;
+  reject negative `FilePositionInformation` offsets and unaligned offsets on
+  `FO_NO_INTERMEDIATE_BUFFERING` handles reaching `dokan3.sys` (including
+  overlapped UNC handles; synchronous `FO_SYNCHRONOUS_IO` network/UNC
+  `FilePositionInformation` on `mirror_unc` remains baselined under `GAP-08`)
+  with `STATUS_INVALID_PARAMETER`; prune resolved `fstest` baselines (`GAP-43`
+  and resolved `GAP-13` and `GAP-21` entries); and add `FileInfoSuite` in
+  `tests/driver_test/` (#1409, #1579).
 - Kernel / Testing - Pre-allocate and stage the canonicalized rename
   destination buffer (`DOKAN_PENDING_RENAME` in `DRIVER_CONTEXT_EVENT`) at
   `IRP_MJ_SET_INFORMATION` dispatch before `DokanCheckOplock` and

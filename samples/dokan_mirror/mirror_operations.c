@@ -1061,10 +1061,13 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileDisposition(
     return STATUS_INVALID_HANDLE;
   }
 
-  // Forward only flags backed by dokan3.sys FCB disposition tracking; do not
-  // forward FILE_DISPOSITION_POSIX_SEMANTICS or FILE_DISPOSITION_ON_CLOSE.
-  ULONG flags = DispositionFlags & (FILE_DISPOSITION_DELETE |
-                                    FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE);
+  // Forward flags backed by dokan3.sys disposition tracking. Keep
+  // FILE_DISPOSITION_ON_CLOSE so clearing FILE_DELETE_ON_CLOSE also cancels it
+  // on the backing NTFS handle (MirrorCreateFile forwards FILE_DELETE_ON_CLOSE
+  // directly); do not forward FILE_DISPOSITION_POSIX_SEMANTICS.
+  ULONG flags =
+      DispositionFlags & (FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE |
+                          FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE);
 
   if (MirrorIsMountRootPath(FileName)) {
     BOOL handleValid = FALSE;

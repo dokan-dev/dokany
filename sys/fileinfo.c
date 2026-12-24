@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/fcb.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
+#include "core/fileinfo_rules.h"
 #include "core/path_rules.h"
 
 NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
@@ -84,11 +85,15 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_QUERY_INFORMATION);
     switch (infoClass) {
     case FileAllInformation: {
-      PFILE_ALL_INFORMATION allInfo;
-      if (!PrepareOutputHelper(
-              RequestContext->Irp, &allInfo,
-              FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName),
-              /*SetInformationOnFailure=*/FALSE)) {
+      // Validate the fixed header directly instead of calling
+      // PrepareOutputHelper, which would zero-fill SystemBuffer and wipe the
+      // I/O-manager-prefilled AccessInformation, ModeInformation, and
+      // AlignmentInformation sub-structures.
+      if (RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL ||
+          RequestContext->IrpSp->Parameters.QueryFile.Length <
+              (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
+                                  NameInformation.FileName)) {
+        RequestContext->Irp->IoStatus.Information = 0;
         status = STATUS_BUFFER_TOO_SMALL;
         __leave;
       }
@@ -178,103 +183,182 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
+static ULONG DokanGetMinQueryReplyLength(
+    __in FILE_INFORMATION_CLASS InfoClass) {
+  switch (InfoClass) {
+    case FileAllInformation:
+      return (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
+                                 NameInformation.FileName);
+    case FileStandardInformation:
+      return (ULONG)sizeof(FILE_STANDARD_INFORMATION);
+    case FileNetworkOpenInformation:
+      return (ULONG)sizeof(FILE_NETWORK_OPEN_INFORMATION);
+    default:
+      return 0;
+  }
+}
+
+static VOID DokanPublishQueryFileSizes(__in PREQUEST_CONTEXT RequestContext,
+                                       __in LONGLONG AllocationSize,
+                                       __in LONGLONG FileSize) {
+  FSRTL_ADVANCED_FCB_HEADER *header =
+      (FSRTL_ADVANCED_FCB_HEADER *)RequestContext->IrpSp->FileObject->FsContext;
+  ASSERT(header != NULL);
+  if (header == NULL) {
+    return;
+  }
+  InterlockedExchange64(&header->AllocationSize.QuadPart, AllocationSize);
+  InterlockedExchange64(&header->FileSize.QuadPart, FileSize);
+  DOKAN_LOG_FINE_IRP(RequestContext, "AllocationSize: %lld, EndOfFile: %lld",
+                     AllocationSize, FileSize);
+}
+
+static VOID DokanCompleteFileAllInformation(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    _In_reads_bytes_(ReplyLength) const UCHAR *ReplyPayload,
+    __in ULONG ReplyLength, __inout PFILE_ALL_INFORMATION AllInfo) {
+  // Ensure every byte in [0, NameInformation.FileName) belongs to a copied,
+  // kernel-written, or I/O-manager-prefilled sub-structure so skipping
+  // RtlZeroMemory cannot expose uninitialized inter-member pool padding.
+  _Static_assert(
+      sizeof(FILE_BASIC_INFORMATION) + sizeof(FILE_STANDARD_INFORMATION) +
+              sizeof(FILE_INTERNAL_INFORMATION) + sizeof(FILE_EA_INFORMATION) +
+              sizeof(FILE_ACCESS_INFORMATION) +
+              sizeof(FILE_POSITION_INFORMATION) +
+              sizeof(FILE_MODE_INFORMATION) +
+              sizeof(FILE_ALIGNMENT_INFORMATION) +
+              (size_t)FIELD_OFFSET(FILE_NAME_INFORMATION, FileName) ==
+          (size_t)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName),
+      "FILE_ALL_INFORMATION must have no inter-member padding before "
+      "NameInformation.FileName");
+  const ULONG headerBytes =
+      (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
+  if (ReplyLength < headerBytes) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  // Copy only the four FSD-owned sub-structures so the I/O-manager-prefilled
+  // AccessInformation, ModeInformation, and AlignmentInformation remain intact,
+  // and never copy PositionInformation from user mode.
+  RtlCopyMemory(
+      &AllInfo->BasicInformation,
+      ReplyPayload + FIELD_OFFSET(FILE_ALL_INFORMATION, BasicInformation),
+      sizeof(AllInfo->BasicInformation));
+  RtlCopyMemory(
+      &AllInfo->StandardInformation,
+      ReplyPayload + FIELD_OFFSET(FILE_ALL_INFORMATION, StandardInformation),
+      sizeof(AllInfo->StandardInformation));
+  RtlCopyMemory(
+      &AllInfo->InternalInformation,
+      ReplyPayload + FIELD_OFFSET(FILE_ALL_INFORMATION, InternalInformation),
+      sizeof(AllInfo->InternalInformation));
+  RtlCopyMemory(
+      &AllInfo->EaInformation,
+      ReplyPayload + FIELD_OFFSET(FILE_ALL_INFORMATION, EaInformation),
+      sizeof(AllInfo->EaInformation));
+
+  AllInfo->PositionInformation.CurrentByteOffset =
+      RequestContext->IrpSp->FileObject->CurrentByteOffset;
+  AllInfo->StandardInformation.DeletePending =
+      (BOOLEAN)DokanFCBIsPendingDeletion(Fcb);
+
+  const LONGLONG allocationSize =
+      AllInfo->StandardInformation.AllocationSize.QuadPart;
+  const LONGLONG fileSize = AllInfo->StandardInformation.EndOfFile.QuadPart;
+
+  RequestContext->Irp->IoStatus.Information = headerBytes;
+  DokanFCBLockRO(Fcb);
+  RequestContext->Irp->IoStatus.Status =
+      FillNameInformation(RequestContext, Fcb, &AllInfo->NameInformation);
+  DokanFCBUnlock(Fcb);
+
+  DokanPublishQueryFileSizes(RequestContext, allocationSize, fileSize);
+}
+
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo) {
-  ULONG bufferLen = 0;
-  PVOID buffer = NULL;
-  PDokanCCB ccb;
-  PDokanFCB fcb;
-
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
                      RequestContext->IrpSp->FileObject);
 
-  ccb = RequestContext->IrpSp->FileObject->FsContext2;
-
+  PDokanCCB ccb = (PDokanCCB)RequestContext->IrpSp->FileObject->FsContext2;
   ASSERT(ccb != NULL);
+  if (ccb == NULL || ccb->Fcb == NULL) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
 
   ccb->UserContext = EventInfo->Context;
+  PDokanFCB fcb = ccb->Fcb;
 
-  fcb = ccb->Fcb;
-  ASSERT(fcb != NULL);
+  PVOID buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  const ULONG bufferLen = RequestContext->IrpSp->Parameters.QueryFile.Length;
+  const FILE_INFORMATION_CLASS infoClass =
+      RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass;
 
-  // where we shold copy FileInfo to
-  buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
-
-  // available buffer size
-  bufferLen = RequestContext->IrpSp->Parameters.QueryFile.Length;
-
-  // buffer is not specified or short of size
+  // Buffer is not specified or smaller than the returned payload.
   if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
+    RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+    return;
+  }
 
-  } else {
-
-    //
-    // we write FileInfo from user mode
-    //
-    ASSERT(buffer != NULL);
-
-    RtlZeroMemory(buffer, bufferLen);
-    RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
-
-    // written bytes
-    RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-    RequestContext->Irp->IoStatus.Status = EventInfo->Status;
-
-    //Update file size to FCB
-    if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-        (RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileAllInformation ||
-         RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileStandardInformation ||
-         RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-             FileNetworkOpenInformation)) {
-
-      FSRTL_ADVANCED_FCB_HEADER *header =
-          RequestContext->IrpSp->FileObject->FsContext;
-      LONGLONG allocationSize = 0;
-      LONGLONG fileSize = 0;
-
-      ASSERT(header != NULL);
-
-      BOOLEAN deletePending = DokanFCBIsPendingDeletion(fcb);
-      if (RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass ==
-          FileAllInformation) {
-        PFILE_ALL_INFORMATION allInfo = (PFILE_ALL_INFORMATION)buffer;
-        allocationSize = allInfo->StandardInformation.AllocationSize.QuadPart;
-        fileSize = allInfo->StandardInformation.EndOfFile.QuadPart;
-
-        allInfo->PositionInformation.CurrentByteOffset =
-            RequestContext->IrpSp->FileObject->CurrentByteOffset;
-        allInfo->StandardInformation.DeletePending = deletePending;
-        DokanFCBLockRO(ccb->Fcb);
-        RequestContext->Irp->IoStatus.Status = FillNameInformation(
-            RequestContext, ccb->Fcb, &allInfo->NameInformation);
-        DokanFCBUnlock(ccb->Fcb);
-      } else if (RequestContext->IrpSp->Parameters.QueryFile
-                     .FileInformationClass == FileStandardInformation) {
-        PFILE_STANDARD_INFORMATION standardInfo =
-            (PFILE_STANDARD_INFORMATION)buffer;
-        allocationSize = standardInfo->AllocationSize.QuadPart;
-        fileSize = standardInfo->EndOfFile.QuadPart;
-        standardInfo->DeletePending = deletePending;
-      } else if (RequestContext->IrpSp->Parameters.QueryFile
-                     .FileInformationClass ==
-                 FileNetworkOpenInformation) {
-
-        PFILE_NETWORK_OPEN_INFORMATION networkInfo =
-            (PFILE_NETWORK_OPEN_INFORMATION)buffer;
-        allocationSize = networkInfo->AllocationSize.QuadPart;
-        fileSize = networkInfo->EndOfFile.QuadPart;
-      }
-
-      InterlockedExchange64(&header->AllocationSize.QuadPart, allocationSize);
-      InterlockedExchange64(&header->FileSize.QuadPart, fileSize);
-
-      DOKAN_LOG_FINE_IRP(RequestContext,
-                         "AllocationSize: %llu, EndOfFile: %llu",
-                         allocationSize, fileSize);
+  if (NT_SUCCESS(EventInfo->Status)) {
+    const ULONG minReplyLen = DokanGetMinQueryReplyLength(infoClass);
+    if (bufferLen < minReplyLen || EventInfo->BufferLength < minReplyLen) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Short QueryInformation reply InfoClass=%s BufferLen=%lu "
+          "ReplyLen=%lu MinLen=%lu",
+          DokanGetFileInformationClassStr(infoClass), bufferLen,
+          EventInfo->BufferLength, minReplyLen);
+      RequestContext->Irp->IoStatus.Information = 0;
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+      return;
     }
+  }
+
+  const UCHAR *replyPayload =
+      (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+
+  if (infoClass == FileAllInformation) {
+    if (!NT_SUCCESS(EventInfo->Status)) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+      return;
+    }
+    DokanCompleteFileAllInformation(RequestContext, fcb, replyPayload,
+                                    EventInfo->BufferLength,
+                                    (PFILE_ALL_INFORMATION)buffer);
+    return;
+  }
+
+  RtlZeroMemory(buffer, bufferLen);
+  if (EventInfo->BufferLength > 0) {
+    RtlCopyMemory(buffer, replyPayload, EventInfo->BufferLength);
+  }
+  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
+  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+
+  if (!NT_SUCCESS(EventInfo->Status)) {
+    return;
+  }
+
+  if (infoClass == FileStandardInformation) {
+    PFILE_STANDARD_INFORMATION standardInfo =
+        (PFILE_STANDARD_INFORMATION)buffer;
+    standardInfo->DeletePending = (BOOLEAN)DokanFCBIsPendingDeletion(fcb);
+    DokanPublishQueryFileSizes(RequestContext,
+                               standardInfo->AllocationSize.QuadPart,
+                               standardInfo->EndOfFile.QuadPart);
+  } else if (infoClass == FileNetworkOpenInformation) {
+    PFILE_NETWORK_OPEN_INFORMATION networkInfo =
+        (PFILE_NETWORK_OPEN_INFORMATION)buffer;
+    DokanPublishQueryFileSizes(RequestContext,
+                               networkInfo->AllocationSize.QuadPart,
+                               networkInfo->EndOfFile.QuadPart);
   }
 }
 
@@ -548,46 +632,6 @@ VOID FlushAllCachedFcb(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "Finished");
 }
 
-// Defined FileRenameInformationEx flags from WDK <ntifs.h> (Win10 RS1+ / RS5+);
-// sys/sys.vcxproj compiles with NTDDI_VERSION=0x0A000000 (below RS1), so guard
-// each constant with #ifndef.
-#ifndef FILE_RENAME_REPLACE_IF_EXISTS
-#define FILE_RENAME_REPLACE_IF_EXISTS 0x00000001UL
-#endif
-#ifndef FILE_RENAME_POSIX_SEMANTICS
-#define FILE_RENAME_POSIX_SEMANTICS 0x00000002UL
-#endif
-#ifndef FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE
-#define FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE 0x00000004UL
-#endif
-#ifndef FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE
-#define FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE 0x00000008UL
-#endif
-#ifndef FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE
-#define FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE 0x00000010UL
-#endif
-#ifndef FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE
-#define FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE 0x00000020UL
-#endif
-#ifndef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
-#define FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040UL
-#endif
-#ifndef FILE_RENAME_FORCE_RESIZE_TARGET_SR
-#define FILE_RENAME_FORCE_RESIZE_TARGET_SR 0x00000080UL
-#endif
-#ifndef FILE_RENAME_FORCE_RESIZE_SOURCE_SR
-#define FILE_RENAME_FORCE_RESIZE_SOURCE_SR 0x00000100UL
-#endif
-
-#define DOKAN_VALID_FILE_RENAME_EX_FLAGS                         \
-  (FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | \
-   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |                  \
-   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE |            \
-   FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE |                     \
-   FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE |                     \
-   FILE_RENAME_IGNORE_READONLY_ATTRIBUTE |                       \
-   FILE_RENAME_FORCE_RESIZE_TARGET_SR | FILE_RENAME_FORCE_RESIZE_SOURCE_SR)
-
 // Inline stack buffer size (in UTF-16 code units) for snapshotting the target
 // parent directory FCB path before releasing targetFcb's lock.
 #define DOKAN_INLINE_RENAME_PARENT_CHARS 128
@@ -656,11 +700,13 @@ static NTSTATUS DokanValidateRenameInput(__in PREQUEST_CONTEXT RequestContext,
 
   if (InfoClass == FileRenameInformationEx) {
     ULONG flags = DokanReadRenameExFlags(renameInfo);
-    if ((flags & ~(ULONG)DOKAN_VALID_FILE_RENAME_EX_FLAGS) != 0) {
+    NTSTATUS flagStatus =
+        (NTSTATUS)DokanCoreValidateRenameExFlags((uint32_t)flags);
+    if (!NT_SUCCESS(flagStatus)) {
       DOKAN_LOG_FINE_IRP(RequestContext,
                          "Unsupported FileRenameInformationEx Flags=0x%lx",
                          flags);
-      return STATUS_NOT_SUPPORTED;
+      return flagStatus;
     }
   }
 
@@ -1066,6 +1112,150 @@ static NTSTATUS PopulateRenameEventInformations(
                                         Plan->DestBytes);
 }
 
+static NTSTATUS DokanReadDispositionRequest(
+    __in PREQUEST_CONTEXT RequestContext, __out PBOOLEAN OutIsEx,
+    __out uint32_t *OutRawFlags) {
+  *OutIsEx = FALSE;
+  *OutRawFlags = 0;
+
+  const void *buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (buffer == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const FILE_INFORMATION_CLASS infoClass =
+      RequestContext->IrpSp->Parameters.SetFile.FileInformationClass;
+  const BOOLEAN isEx = (BOOLEAN)(infoClass == FileDispositionInformationEx);
+  ULONG minLen = (ULONG)sizeof(FILE_DISPOSITION_INFORMATION);
+  if (isEx) {
+    minLen = (ULONG)sizeof(FILE_DISPOSITION_INFORMATION_EX);
+  }
+  if (RequestContext->IrpSp->Parameters.SetFile.Length < minLen) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  *OutIsEx = isEx;
+  if (isEx) {
+    *OutRawFlags =
+        (uint32_t)((const FILE_DISPOSITION_INFORMATION_EX *)buffer)->Flags;
+  } else {
+    *OutRawFlags =
+        (uint32_t)((const FILE_DISPOSITION_INFORMATION *)buffer)->DeleteFile;
+  }
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN DokanIsFileObjectCleanupComplete(__in PFILE_OBJECT FileObject) {
+  return (BOOLEAN)((ReadNoFence((LONG const volatile *)&FileObject->Flags) &
+                    FO_CLEANUP_COMPLETE) != 0);
+}
+
+// Validates FileDispositionInformation(Ex) input and decides whether to
+// forward to user mode. Volume-root deletes are intentionally not rejected
+// here so conformant backends can return STATUS_DIRECTORY_NOT_EMPTY on
+// non-empty roots; DokanCompleteDispositionInformation blocks any
+// NT_SUCCESS delete reply on the volume root.
+static NTSTATUS DokanPrepareDispositionDispatch(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in BOOLEAN IsPagingIo,
+    __out PBOOLEAN OutForwardToUserMode) {
+  *OutForwardToUserMode = FALSE;
+  if (IsPagingIo) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  BOOLEAN isEx = FALSE;
+  uint32_t rawFlags = 0;
+  NTSTATUS status =
+      DokanReadDispositionRequest(RequestContext, &isEx, &rawFlags);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  const FILE_INFORMATION_CLASS infoClass =
+      RequestContext->IrpSp->Parameters.SetFile.FileInformationClass;
+  const BOOLEAN isOnClose =
+      (BOOLEAN)(isEx &&
+                (rawFlags & DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE) != 0u);
+  const BOOLEAN hasUndefinedExFlags =
+      (BOOLEAN)(isEx &&
+                (rawFlags & ~DOKAN_CORE_VALID_FILE_DISPOSITION_EX_FLAGS) != 0u);
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+
+  DOKAN_CORE_DISPOSITION_DECISION decision = {0};
+  DokanFCBLockRO(Fcb);
+  if (isOnClose && !hasUndefinedExFlags &&
+      DokanIsFileObjectCleanupComplete(fileObject)) {
+    // DokanDispatchCleanup already published FO_CLEANUP_COMPLETE and consumed
+    // DOKAN_DELETE_ON_CLOSE under Fcb->MainResource RW; reject instead of
+    // reporting a stale no-op success or forwarding post-cleanup.
+    status = STATUS_FILE_CLOSED;
+  } else {
+    const BOOLEAN ccbDeleteOnClose =
+        (BOOLEAN)(DokanCCBFlagsIsSet(Ccb, DOKAN_DELETE_ON_CLOSE) != 0);
+    const BOOLEAN fcbDeletePending =
+        (BOOLEAN)(DokanFCBIsPendingDeletion(Fcb) != 0);
+    const BOOLEAN valid = (BOOLEAN)DokanCoreValidateDisposition(
+        isEx != FALSE, rawFlags, ccbDeleteOnClose != FALSE,
+        fcbDeletePending != FALSE, &decision);
+    status = valid ? (NTSTATUS)decision.status : STATUS_INVALID_PARAMETER;
+    if (NT_SUCCESS(status) && !decision.forward_to_usermode && !isOnClose) {
+      fileObject->DeletePending = fcbDeletePending;
+    }
+  }
+  DokanFCBUnlock(Fcb);
+
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Rejected %s Flags=0x%x Status=0x%08x",
+                       DokanGetFileInformationClassStr(infoClass), rawFlags,
+                       status);
+    return status;
+  }
+
+  *OutForwardToUserMode = (BOOLEAN)decision.forward_to_usermode;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanSetPositionInformation(
+    __in PREQUEST_CONTEXT RequestContext, __inout PFILE_OBJECT FileObject) {
+  const FILE_POSITION_INFORMATION *posInfo =
+      (const FILE_POSITION_INFORMATION *)
+          RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (posInfo == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (RequestContext->IrpSp->Parameters.SetFile.Length <
+      sizeof(FILE_POSITION_INFORMATION)) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  // EVENT_START does not pass a per-mount sector size, and dokan3.sys owns the
+  // virtual FILE_DEVICE_DISK object (reporting DOKAN_DEFAULT_SECTOR_SIZE in
+  // DokanPopulateDiskGeometry and never writing DEVICE_OBJECT::SectorSize).
+  // Use DOKAN_DEFAULT_SECTOR_SIZE directly to match disk/volume geometry and
+  // avoid reading the PREfast-restricted DEVICE_OBJECT::SectorSize (C28175).
+  const ULONG sectorSize = DOKAN_DEFAULT_SECTOR_SIZE;
+
+  const BOOLEAN noIntermediateBuffering =
+      BooleanFlagOn(FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING);
+  const NTSTATUS status = (NTSTATUS)DokanCoreValidatePositionInfo(
+      (int64_t)posInfo->CurrentByteOffset.QuadPart,
+      noIntermediateBuffering != FALSE, (uint32_t)sectorSize);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejected FilePositionInformation %lld (NoBuffering=%u SectorSize=%lu)",
+        posInfo->CurrentByteOffset.QuadPart, (unsigned)noIntermediateBuffering,
+        sectorSize);
+    return status;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext, "FilePositionInformation %lld",
+                     posInfo->CurrentByteOffset.QuadPart);
+  FileObject->CurrentByteOffset = posInfo->CurrentByteOffset;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
 
@@ -1133,24 +1323,12 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
             ((PFILE_ALLOCATION_INFORMATION)buffer)->AllocationSize.QuadPart);
       }
     } break;
-    case FileDispositionInformation: {
-      PFILE_DISPOSITION_INFORMATION dispositionInfo =
-          (PFILE_DISPOSITION_INFORMATION)buffer;
-      if (dispositionInfo->DeleteFile == DokanFCBIsPendingDeletion(fcb)) {
-        RequestContext->IrpSp->FileObject->DeletePending =
-            dispositionInfo->DeleteFile;
-        status = STATUS_SUCCESS;
-        __leave;
-      }
-    } break;
+    case FileDispositionInformation:
     case FileDispositionInformationEx: {
-      PFILE_DISPOSITION_INFORMATION_EX dispositionexInfo =
-          (PFILE_DISPOSITION_INFORMATION_EX)buffer;
-      BOOLEAN deleteRequested =
-          (dispositionexInfo->Flags & FILE_DISPOSITION_DELETE) != 0;
-      if (deleteRequested == DokanFCBIsPendingDeletion(fcb)) {
-        RequestContext->IrpSp->FileObject->DeletePending = deleteRequested;
-        status = STATUS_SUCCESS;
+      BOOLEAN forwardDisposition = FALSE;
+      status = DokanPrepareDispositionDispatch(RequestContext, fcb, ccb,
+                                               isPagingIo, &forwardDisposition);
+      if (!NT_SUCCESS(status) || !forwardDisposition) {
         __leave;
       }
     } break;
@@ -1179,21 +1357,9 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
           RequestContext, "EndOfFile %lld",
           ((PFILE_END_OF_FILE_INFORMATION)buffer)->EndOfFile.QuadPart);
     } break;
-    case FilePositionInformation: {
-      PFILE_POSITION_INFORMATION posInfo;
-
-      posInfo = (PFILE_POSITION_INFORMATION)
-                    RequestContext->Irp->AssociatedIrp.SystemBuffer;
-      ASSERT(posInfo != NULL);
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "FilePositionInformation %lld",
-                         posInfo->CurrentByteOffset.QuadPart);
-      fileObject->CurrentByteOffset = posInfo->CurrentByteOffset;
-
-      status = STATUS_SUCCESS;
-
+    case FilePositionInformation:
+      status = DokanSetPositionInformation(RequestContext, fileObject);
       __leave;
-    } break;
     case FileRenameInformation:
     case FileRenameInformationEx:
       if (isPagingIo) {
@@ -1406,6 +1572,92 @@ static _Success_(NT_SUCCESS(return)) NTSTATUS
   return STATUS_SUCCESS;
 }
 
+// Applies a successful FileDispositionInformation(Ex) reply. Caller must hold
+// DokanFCBLockRW(Fcb) so Fcb->FileName and CCB/FCB delete flags are serialized
+// against DokanDispatchCleanup and rename completion.
+static VOID DokanCompleteDispositionInformation(
+    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __inout PDokanCCB Ccb, __in PEVENT_INFORMATION EventInfo) {
+  BOOLEAN isEx = FALSE;
+  uint32_t rawFlags = 0;
+  const NTSTATUS readStatus =
+      DokanReadDispositionRequest(RequestContext, &isEx, &rawFlags);
+  if (!NT_SUCCESS(readStatus)) {
+    RequestContext->Irp->IoStatus.Status = readStatus;
+    return;
+  }
+
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  const BOOLEAN isOnClose =
+      (BOOLEAN)(isEx &&
+                (rawFlags & DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE) != 0u);
+  if (isOnClose) {
+    // FILE_DISPOSITION_ON_CLOSE targets only this handle's delete-on-close
+    // state and must never alter DOKAN_FCB_STATE_DELETE_PENDING or
+    // FileObject->DeletePending. If DokanDispatchCleanup won the FCB lock while
+    // this request was in flight, it already published FO_CLEANUP_COMPLETE and
+    // consumed DOKAN_DELETE_ON_CLOSE; fail with STATUS_FILE_CLOSED rather than
+    // reporting success for a lost race.
+    if (DokanIsFileObjectCleanupComplete(fileObject)) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejecting FILE_DISPOSITION_ON_CLOSE after cleanup on Ccb=%p", Ccb);
+      RequestContext->Irp->IoStatus.Status = STATUS_FILE_CLOSED;
+      return;
+    }
+    DOKAN_CORE_DISPOSITION_DECISION decision = {0};
+    const BOOLEAN ccbDeleteOnClose =
+        (BOOLEAN)(DokanCCBFlagsIsSet(Ccb, DOKAN_DELETE_ON_CLOSE) != 0);
+    const BOOLEAN fcbDeletePending =
+        (BOOLEAN)(DokanFCBIsPendingDeletion(Fcb) != 0);
+    if (DokanCoreValidateDisposition(
+            /*is_ex=*/true, rawFlags, ccbDeleteOnClose != FALSE,
+            fcbDeletePending != FALSE, &decision) &&
+        decision.clear_ccb_delete_on_close) {
+      DokanCCBFlagsClearBit(Ccb, DOKAN_DELETE_ON_CLOSE);
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Cleared DOKAN_DELETE_ON_CLOSE on Ccb=%p", Ccb);
+    }
+    return;
+  }
+
+  // Check both the validated request's delete intent and the replied echo so a
+  // raw responder (or a non-zero NT_SUCCESS callback, where dokan/setfile.c
+  // leaves Operation.Delete.DeletePending zero) cannot report success for a
+  // volume-root delete.
+  BOOLEAN requestDelete = (BOOLEAN)(rawFlags != 0u);
+  if (isEx) {
+    requestDelete =
+        (BOOLEAN)((rawFlags & DOKAN_CORE_FILE_DISPOSITION_DELETE) != 0u);
+  }
+  const BOOLEAN replyDelete =
+      (BOOLEAN)(EventInfo->Operation.Delete.DeletePending != 0);
+  if ((requestDelete || replyDelete) &&
+      DokanCoreIsVolumeRootPath((const uint16_t *)Fcb->FileName.Buffer,
+                                Fcb->FileName.Length)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Refusing delete disposition on volume root");
+    RequestContext->Irp->IoStatus.Status = STATUS_CANNOT_DELETE;
+    return;
+  }
+
+  if (!replyDelete) {
+    DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
+    DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = FALSE");
+    fileObject->DeletePending = FALSE;
+    return;
+  }
+
+  if (!MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForDelete)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Cannot delete user mapped image");
+    RequestContext->Irp->IoStatus.Status = STATUS_CANNOT_DELETE;
+  } else {
+    DokanFCBFlagsSetBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
+    DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = TRUE");
+    fileObject->DeletePending = TRUE;
+  }
+}
+
 VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb;
@@ -1473,25 +1725,9 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
 
     switch (infoClass) {
     case FileDispositionInformation:
-    case FileDispositionInformationEx: {
-      if (EventInfo->Operation.Delete.DeletePending) {
-        if (!MmFlushImageSection(&fcb->SectionObjectPointers,
-                                 MmFlushForDelete)) {
-          DOKAN_LOG_FINE_IRP(RequestContext, "Cannot delete user mapped image");
-          RequestContext->Irp->IoStatus.Status = STATUS_CANNOT_DELETE;
-        } else {
-          DokanFCBFlagsSetBit(fcb, DOKAN_FCB_STATE_DELETE_PENDING);
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "FileObject->DeletePending = TRUE");
-          RequestContext->IrpSp->FileObject->DeletePending = TRUE;
-        }
-      } else {
-        DokanFCBFlagsClearBit(fcb, DOKAN_FCB_STATE_DELETE_PENDING);
-        DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = FALSE");
-        RequestContext->IrpSp->FileObject->DeletePending = FALSE;
-      }
+    case FileDispositionInformationEx:
+      DokanCompleteDispositionInformation(RequestContext, fcb, ccb, EventInfo);
       break;
-    }
     case FileRenameInformation:
     case FileRenameInformationEx: {
       NT_ASSERT(renameBuffer != NULL);

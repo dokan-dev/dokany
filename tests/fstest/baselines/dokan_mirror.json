@@ -178,18 +178,6 @@
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition, deleting the SEC_IMAGE file on unmap",
           "gap": "GAP-05"
         },
-        "DeleteTest.DispositionInfoExInvalidFlagsRejected": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) short-circuits FileDispositionInformationEx to STATUS_SUCCESS when FILE_DISPOSITION_DELETE matches current FCB state, and DokanSetDispositionInformation (dokan/setfile.c) returns STATUS_INVALID_PARAMETER rather than STATUS_NOT_SUPPORTED for undefined bits",
-          "gap": "GAP-43"
-        },
-        "DeleteTest.DispositionInfoExOnCloseClearsDeleteOnClose": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) ignores FILE_DISPOSITION_ON_CLOSE and short-circuits DO_NOT_DELETE on a non-pending FCB to STATUS_SUCCESS without clearing DOKAN_DELETE_ON_CLOSE from the CCB",
-          "gap": "GAP-21"
-        },
-        "DeleteTest.DispositionInfoExOnCloseRejectedWithoutDeleteOnClose": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) and DokanSetDispositionInformation (dokan/setfile.c) accept FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE on handles opened without FILE_DELETE_ON_CLOSE instead of returning STATUS_NOT_SUPPORTED",
-          "gap": "GAP-21"
-        },
         "DeleteTest.DispositionInfoExPosixOnEmptyDirectory": {
           "reason": "Dokan does not unlink directory immediately under FILE_DISPOSITION_POSIX_SEMANTICS",
           "gap": "GAP-21"
@@ -317,10 +305,6 @@
         "InfoQueriesTest.GetVolumeInformationNtfsFeatureFlags": {
           "reason": "mirror.exe does not advertise sparse, reparse, hard link, or EA volume flags",
           "gap": "GAP-28"
-        },
-        "InfoQueriesTest.NtQueryFileAllInfoAccessModeAlignment": {
-          "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) zeroes and overwrites the entire FILE_ALL_INFORMATION buffer from user mode, refilling only Position/DeletePending/Name and wiping I/O-manager-prefilled AccessInformation, ModeInformation, and AlignmentInformation",
-          "gap": "GAP-13"
         },
         "InfoQueriesTest.NtQueryFileAttributeTagJunctionReparsePoint": {
           "reason": "Dokan does not support reparse points (FSCTL_SET_REPARSE_POINT returns ERROR_INVALID_FUNCTION)",
@@ -760,7 +744,7 @@
       "description": "mirror.exe mounted as a network UNC share (/l M /n \\myfs\\dokan /p)",
       "xfails": {
         "DataIoTest.NoBufferingUnalignedSeekOffsetRejected": {
-          "reason": "MUP/dokan3.sys network mount accepts unaligned SetFilePointerEx offsets on FILE_FLAG_NO_BUFFERING handles",
+          "reason": "On network/UNC mounts (FILE_DEVICE_NETWORK_FILE_SYSTEM, SectorSize unset), synchronous SetFilePointerEx (FO_SYNCHRONOUS_IO) accepts unaligned positive offsets on FILE_FLAG_NO_BUFFERING handles before reaching dokan3.sys (overlapped FilePositionInformation IRPs are rejected by DokanSetPositionInformation)",
           "gap": "GAP-08"
         },
         "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {

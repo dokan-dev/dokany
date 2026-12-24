@@ -120,7 +120,7 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
     dispositionFlags = dispositionexInfo->Flags;
     if ((dispositionFlags & ~(ULONG)DOKAN_VALID_FILE_DISPOSITION_EX_FLAGS) !=
         0) {
-      return STATUS_INVALID_PARAMETER;
+      return STATUS_NOT_SUPPORTED;
     }
   } break;
   default:

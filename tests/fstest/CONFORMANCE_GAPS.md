@@ -79,7 +79,6 @@ manifests under `baselines/`.
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
 | [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
-| [GAP-43](#gap-43-undefined-dispositionex-flag-bits-not-rejected) | Undefined DispositionEx Flag Bits Not Rejected | `memfs`, `mirror` | Semantic Bug |
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
@@ -185,7 +184,7 @@ In `sys/fileinfo.c:938-948`, `DokanCompleteSetInformation` invokes
 `MmFlushImageSection(&fcb->SectionObjectPointers, MmFlushForDelete)` only
 *after* `DokanSetDispositionInformation` (`dokan/setfile.c`) has already
 invoked user-mode `MirrorSetFileDisposition`
-(`samples/dokan_mirror/mirror_operations.c:1097`) or `memfs_setfiledisposition`
+(`samples/dokan_mirror/mirror_operations.c`) or `memfs_setfiledisposition`
 (`samples/dokan_memfs/memfs_operations.cpp`). On `mirror`,
 `MirrorSetFileDisposition` (via `MirrorSetDispositionOnHandle` at
 `samples/dokan_mirror/mirror_io.c:190`) has already called
@@ -197,8 +196,8 @@ request when returning `STATUS_CANNOT_DELETE`, so the backing file rejects new
 opens with `STATUS_DELETE_PENDING` while the deleting handle stays open and is
 deleted as soon as the mapped section unmaps. Separately, `memfs` records
 speculative `delete_pending` state (`apply_base_disposition_flag` at
-`samples/dokan_memfs/filenodes.cpp:134, 642`) and rolls back unconfirmed state
-on `Cleanup` (`samples/dokan_memfs/filenodes.cpp:234`) when the kernel
+`samples/dokan_memfs/filenodes.cpp`) and rolls back unconfirmed state
+on `Cleanup` (`samples/dokan_memfs/filenodes.cpp`) when the kernel
 completion path rejects deletion, so `DispositionInfoExForceImageSectionCheck`
 passes; however, while the rejected deleting handle remains open,
 `reconcile_unconfirmed_delete_pending_locked`
@@ -243,7 +242,7 @@ updates those fields on `FileAllocationInformation` or
 `FileEndOfFileInformation`; shrinking a file extended by `CreateFileMappingW`
 therefore succeeds unless a host minifilter refreshes them via
 `FileAllInformation`, `FileStandardInformation`, or
-`FileNetworkOpenInformation` (`sys/fileinfo.c:230-276`, tracked in #1554).
+`FileNetworkOpenInformation` (`sys/fileinfo.c`, tracked in #1554).
 Furthermore, unlike `FileEndOfFileInformation`, `DokanDispatchSetInformation`
 does not call `DokanFlushAndPurgeFcb(..., Purge=TRUE)` (nor does
 `DokanCompleteSetInformation` purge) when shrinking `FileAllocationInformation`
@@ -375,8 +374,19 @@ valid for a software virtual device (the suite's
 rejection on `FileAlignmentInformation`), and `samples/dokan_mirror/`
 (`mirror_operations.c` / `mirror_io.c`) now uses an aligned bounce buffer when
 forwarding unaligned IPC buffers to a `FILE_NO_INTERMEDIATE_BUFFERING` backing
-handle; however, on `mirror_unc`, MUP/`dokan3.sys` still accepts unaligned
-`SetFilePointerEx` offsets instead of returning `ERROR_INVALID_PARAMETER`.
+handle, and `DokanSetPositionInformation` (`sys/fileinfo.c`, via
+`DokanCoreValidatePositionInfo`) now rejects negative and unaligned
+`FilePositionInformation` IRPs on `FO_NO_INTERMEDIATE_BUFFERING` handles
+(including overlapped UNC handles) with `STATUS_INVALID_PARAMETER`; however, on
+`mirror_unc`, synchronous `FilePositionInformation` (`SetFilePointerEx` /
+`NtSetInformationFile`, `FO_SYNCHRONOUS_IO`) still accepts unaligned positive
+offsets (observed on Windows 11 build 26300): `DokanRegisterUncProvider`
+(`sys/network.c`) uses legacy `FsRtlRegisterUncProvider` so handles target the
+`FILE_DEVICE_NETWORK_FILE_SYSTEM` volume device object (`Vpb == NULL`), where
+`DokanMountVolume` (`sys/fscontrol.c`) leaves `DEVICE_OBJECT::SectorSize` unset,
+and the I/O manager's inline `FO_SYNCHRONOUS_IO` path completes
+`FilePositionInformation` without dispatching `IRP_MJ_SET_INFORMATION` to
+`dokan3.sys`.
 
 **Covered Tests:**
 
@@ -593,15 +603,13 @@ filling the final odd byte.
   `GAP-15` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.12.3 (`FileAllInformation`)][ms-fsa-allinfo],
-[MS-FSA 2.1.5.12.30 (`FileNormalizedNameInformation`)][ms-fsa-normname],
+Per [MS-FSA 2.1.5.12.30 (`FileNormalizedNameInformation`)][ms-fsa-normname],
 [MS-FSCC 2.4 (`FileStandardLinkInformation`)][ms-fscc-fileinfo],
 [MS-FSCC 2.7 (`Directory Change Notifications`)][ms-fscc-notify],
 [`ReadDirectoryChangesExW`][win32-rdc-ex], and
-[`GetFinalPathNameByHandleW`][win32-finalpath], `FileAllInformation` populates
-granted access and file mode, `FileNormalizedNameInformation` returns
-canonical on-disk casing, `FileStandardLinkInformation.DeletePending` reflects
-active delete disposition across handles, file-size growth emits
+[`GetFinalPathNameByHandleW`][win32-finalpath], `FileNormalizedNameInformation`
+returns canonical on-disk casing, `FileStandardLinkInformation.DeletePending`
+reflects active delete disposition across handles, file-size growth emits
 `FILE_NOTIFY_CHANGE_SIZE`, `ReadDirectoryChangesExW` delivers extended records,
 and volume-registered mounts resolve DOS and volume-GUID paths (including on
 alternate data stream handles). In addition, no-op size sets emit no
@@ -615,16 +623,12 @@ via a non-canonical source path), alternate-stream growth emits
 descriptor (including `0` when a non-owner has all access denied).
 
 **Observed Dokan Behavior:**
-`DokanCompleteQueryInformation` (`sys/fileinfo.c:216-252`) runs `RtlZeroMemory`
-and overwrites the entire `FILE_ALL_INFORMATION` buffer from user mode,
-refilling only `Position`, `DeletePending`, and `Name`—wiping the
-I/O-manager-prefilled `AccessInformation` and `ModeInformation` fields (unlike
-FastFAT/NTFS, which skip those sub-structs). `DokanDispatchQueryInformation`
-(`sys/fileinfo.c`) routes `FileNormalizedNameInformation` to
+`DokanDispatchQueryInformation` (`sys/fileinfo.c`) routes
+`FileNormalizedNameInformation` to
 `FillNameInformation`, returning `Fcb->FileName` in caller casing rather than
 canonical on-disk casing (including for alternate data streams), and
-`DokanCompleteQueryInformation`
-(`sys/fileinfo.c:224-276`) omits `FileStandardLinkInformation` (class 54) from
+`DokanCompleteQueryInformation` (`sys/fileinfo.c`) omits
+`FileStandardLinkInformation` (class 54) from
 its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 `DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:314`) hardcodes
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
@@ -635,7 +639,7 @@ delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
 `sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless a
 host minifilter first updates `FileSize` via `FileStandardInformation`
-(`sys/fileinfo.c:253-271`, tracked in #1555), `DokanCompleteSetInformation`
+(`sys/fileinfo.c`, tracked in #1555), `DokanCompleteSetInformation`
 (`sys/fileinfo.c:977-980, 988-991`) unconditionally emits
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
@@ -684,7 +688,6 @@ alternate data streams (passing on `mirror_mntmgr` and
 <!-- markdownlint-disable MD013 -->
 
 - `InfoQueriesTest.GetFinalPathNameByHandleWFormats` (`mirror` without `/o`)
-- `InfoQueriesTest.NtQueryFileAllInfoAccessModeAlignment` (`memfs`, `mirror`)
 - `InfoQueriesTest.NtQueryFileNormalizedNameInfo`
   (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
 - `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
@@ -761,25 +764,20 @@ Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex],
 [`FILE_RENAME_INFORMATION`][wdk-rename-info], Windows 10+ NTFS supports
 `FILE_DISPOSITION_POSIX_SEMANTICS` (immediate namespace unlink while handles
 or, on Windows 11 24H2+, data-mapped views remain open),
-`FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`, rejecting
-`FILE_DISPOSITION_ON_CLOSE` on non-delete-on-close handles with
-`STATUS_NOT_SUPPORTED`, and `FileRenameInformationEx` flags
-`FILE_RENAME_POSIX_SEMANTICS` (including replacing open data-mapped targets on
-Windows 10 1809+) and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
+`FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`, and `FileRenameInformationEx`
+flags `FILE_RENAME_POSIX_SEMANTICS` (including replacing open data-mapped
+targets on Windows 10 1809+) and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 
 **Observed Dokan Behavior:**
-`DokanDispatchSetInformation` (`sys/fileinfo.c:641-651`) extracts only
-`FILE_DISPOSITION_DELETE` and short-circuits matching states to
-`STATUS_SUCCESS` (so
-`FILE_DISPOSITION_DO_NOT_DELETE | FILE_DISPOSITION_ON_CLOSE` returns
-`STATUS_SUCCESS` without clearing `DOKAN_DELETE_ON_CLOSE` from the CCB), and
-neither it nor `DokanSetDispositionInformation` (`dokan/setfile.c:29-32,
-116-124`) rejects `FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE` on
-handles opened without `FILE_DELETE_ON_CLOSE` (on `mirror`,
-`MirrorSetDispositionOnHandle` at `samples/dokan_mirror/mirror_io.c:190-207`
-also catches `STATUS_NOT_SUPPORTED` via `MirrorIsUnsupportedInfoClassStatus` at
-lines 97-108 and retries with legacy `FileDispositionInformation`; both kernel
-and DLL also ignore `POSIX_SEMANTICS`). Both
+`DokanPrepareDispositionDispatch` and `DokanCompleteDispositionInformation`
+(`sys/fileinfo.c`, via `DokanCoreValidateDisposition` in
+`sys/core/fileinfo_rules.c`) now reject undefined
+`FileDispositionInformationEx` flag bits with `STATUS_NOT_SUPPORTED` (matching
+`DokanSetDispositionInformation` in `dokan/setfile.c`) and enforce
+`FILE_DISPOSITION_ON_CLOSE` against per-handle `DOKAN_DELETE_ON_CLOSE` state
+(with `dokan_mirror` forwarding `FILE_DISPOSITION_ON_CLOSE` without legacy
+fallback and `dokan_memfs` clearing per-handle `opened_delete_on_close`). Both
+kernel and DLL still ignore `FILE_DISPOSITION_POSIX_SEMANTICS`. Both
 `DokanSetDispositionInformation` and `MirrorSetFileDisposition`
 (`samples/dokan_mirror/mirror_operations.c`, via
 `FileDispositionInformationEx`) now honor
@@ -789,7 +787,8 @@ and DLL also ignore `POSIX_SEMANTICS`). Both
 files, which still fails `ERROR_ACCESS_DENIED` on both `memfs` and `mirror`.
 Likewise, although `DokanValidateRenameInput` (`sys/fileinfo.c`) rejects
 undefined `FileRenameInformationEx` flag bits outside
-`DOKAN_VALID_FILE_RENAME_EX_FLAGS` (`0x000001FF`) with `STATUS_NOT_SUPPORTED`,
+`DOKAN_CORE_VALID_FILE_RENAME_EX_FLAGS` (`0x000001FF`, via
+`DokanCoreValidateRenameExFlags`) with `STATUS_NOT_SUPPORTED`,
 `PopulateRenameEventInformations` copies the validated 32-bit `Flags`, and
 `DokanSetRenameInformation` (`dokan/setfile.c`) forwards `RenameFlags` to
 `DOKAN_OPERATIONS::MoveFile`, `dokan3.sys` still lacks POSIX/extended kernel
@@ -807,9 +806,6 @@ implement `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 - `DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2`
   (`memfs`, `mirror`)
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
-- `DeleteTest.DispositionInfoExOnCloseClearsDeleteOnClose` (`memfs`, `mirror`)
-- `DeleteTest.DispositionInfoExOnCloseRejectedWithoutDeleteOnClose`
-  (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
 - `RenameMoveTest.FileRenameInfoExIgnoreReadOnlyTarget` (`memfs`, `mirror`)
@@ -1290,7 +1286,7 @@ on an already-open named `$DATA` stream handle of that file to report `TRUE`.
 `DOKAN_FCB_STATE_DELETE_PENDING` only on the base file's `DokanFCB`, leaving
 open sibling named-stream FCBs unchanged. Because `DokanFillFileStandardInfo`
 (`dokan/fileinfo.c:132`) initializes `StandardInfo->DeletePending` to `FALSE`
-and `DokanCompleteQueryInformation` (`sys/fileinfo.c:244, 264`) overwrites it
+and `DokanCompleteQueryInformation` (`sys/fileinfo.c`) overwrites it
 from the queried handle's own `DokanFCB`, querying `FileStandardInformation` on
 an open named `$DATA` stream continues to report `FALSE`.
 
@@ -1372,41 +1368,15 @@ is later removed before the sibling handle closes.
 `DOKAN_FCB_STATE_DELETE_PENDING` on the FCB when any `DOKAN_DELETE_ON_CLOSE`
 handle closes without checking whether the directory is empty. While a sibling
 handle holds the FCB open, `DokanCompleteQueryInformation`
-(`sys/fileinfo.c:244, 253, 264`) reports `DeletePending == TRUE`, new opens
+(`sys/fileinfo.c`) reports `DeletePending == TRUE`, new opens
 fail with `STATUS_DELETE_PENDING`, and on final cleanup
 (`sys/cleanup.c:146-147`) `memfs` removes the directory if it was emptied in
-the meantime (`samples/dokan_memfs/filenodes.cpp:531, 569`).
+the meantime (`samples/dokan_memfs/filenodes.cpp`).
 
 **Covered Tests:**
 
 - `DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending`
   (`memfs`, `mirror`)
-
-### GAP-43: Undefined DispositionEx Flag Bits Not Rejected
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.4 (`FileDispositionInformationEx`)][ms-fsa-disp-ex] and
-[`FILE_DISPOSITION_INFORMATION_EX`][wdk-disp-ex] (verified against NTFS on
-Windows 10 build 19045 and Windows 11 build 26200), passing undefined flag bits
-to `FileDispositionInformationEx` (class 64) fails with `STATUS_NOT_SUPPORTED`
-regardless of whether `FILE_DISPOSITION_DELETE` matches the object's current
-delete-pending state.
-
-**Observed Dokan Behavior:**
-`DokanDispatchSetInformation` (`sys/fileinfo.c`) inspects only
-`FILE_DISPOSITION_DELETE` and returns `STATUS_SUCCESS` whenever it matches
-`DokanFCBIsPendingDeletion(fcb)`; when an undefined bit does reach user mode,
-`DokanSetDispositionInformation` (`dokan/setfile.c:29-32, 116-124`) returns
-`STATUS_INVALID_PARAMETER` instead of `STATUS_NOT_SUPPORTED`. (Undefined
-`FileRenameInformationEx` flag bits are now rejected with `STATUS_NOT_SUPPORTED`
-at dispatch in `DokanValidateRenameInput` in `sys/fileinfo.c`.)
-
-**Covered Tests:**
-
-- `DeleteTest.DispositionInfoExInvalidFlagsRejected` (`memfs`, `mirror`)
 
 ### GAP-45: Synchronous Append Writes Corrupt `CurrentByteOffset`
 
@@ -1451,7 +1421,7 @@ preallocation trims `AllocationSize` back to the cluster-aligned `EndOfFile`.
 **Observed Dokan Behavior:**
 `file_stream::set_allocation_size` (`samples/dokan_memfs/filenode.cpp:392-403`)
 stores the aligned preallocation size in `allocation_size`, and neither
-`fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp:551`) nor
+`fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp`) nor
 `release_and_update_delete_state_locked`
 (`samples/dokan_memfs/filenodes.cpp:205`) truncates unused preallocation back
 to aligned data length when the last handle closes. `mirror` passes by closing
@@ -1580,7 +1550,6 @@ whereas `mirror` forwards the open to backing NTFS and returns
 [ms-fsa-events]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/da2364cd-37da-4e20-8ae3-d3493e8e50b1
 [ms-fsa-open-existing]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/fcb0b2d4-1a91-4c74-9f79-c5c8e31a89f9
 [ms-fsa-wildcard]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/38f095fc-efd0-4054-a690-3a1ec4b9015c
-[ms-fsa-allinfo]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/f67e52b2-f327-463d-8621-e1262d1487ea
 [ms-fsa-normname]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/074a169b-2a78-4389-9dbd-0275ccb9552d
 [ms-fsa-disp]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/d316718d-ef57-45db-9ff0-eb31e0b3c66f
 [ms-fsa-disp-ex]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/114c000d-5aae-4e78-8314-e05ee73e73cc
