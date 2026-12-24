@@ -229,20 +229,16 @@ In `sys/fileinfo.c` (`DokanCompleteQueryInformation`), userland-reported
 `AdvancedFCBHeader.AllocationSize` across `FileStandardInformation`,
 `FileAllInformation`, and `FileNetworkOpenInformation`. As a result,
 `sys/lock.c` (`DokanCommonLockControl`) skips oplock breaks for byte-range
-locks past offset 0, `FsRtlCheckLockForOplockRequest` in `sys/fscontrol.c`
+locks past offset 0, and `FsRtlCheckLockForOplockRequest` in `sys/fscontrol.c`
 (`DokanOplockRequest`) ignores existing byte-range locks past offset 0 when
-granting shared Read oplocks, and `FileAllocationInformation` truncation to 0
-in `sys/fileinfo.c` (`DokanDispatchSetInformation`) skips `MmCanFileBeTruncated`
-instead of returning `STATUS_USER_MAPPED_FILE`. Executes live and fails with
-exit `3` (`XPASS`) once `AdvancedFCBHeader.AllocationSize` is clamped to at
-least `FileSize`.
+granting shared Read oplocks. Executes live and fails with exit `3` (`XPASS`)
+once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
 
 <!-- markdownlint-disable MD013 -->
 
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery` (`dokan_driver`)
-- `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation` (`dokan_driver`)
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked` (`dokan_driver`)
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock` (`dokan_driver`)
 

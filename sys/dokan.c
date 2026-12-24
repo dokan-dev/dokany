@@ -100,8 +100,9 @@ DokanFastIoRead(__in PFILE_OBJECT FileObject, __in PLARGE_INTEGER FileOffset,
 // Acquires Fcb->MainResource exclusively for section synchronization. When
 // WaitForPendingOverwrite is TRUE (SyncTypeCreateSection), releases
 // MainResource while waiting for any in-flight destructive create
-// (FILE_OVERWRITE / FILE_OVERWRITE_IF / FILE_SUPERSEDE) to complete so new
-// sections cannot be created over pre-truncation file contents.
+// (FILE_OVERWRITE / FILE_OVERWRITE_IF / FILE_SUPERSEDE) or non-paging
+// FileEndOfFileInformation / FileAllocationInformation request to complete so
+// new sections cannot be created over pre-truncation file contents.
 static VOID DokanAcquireFcbForSectionSync(
     __in PDokanFCB Fcb, __in BOOLEAN WaitForPendingOverwrite) {
   DokanFCBLockRW(Fcb);

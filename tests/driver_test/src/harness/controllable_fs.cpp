@@ -1097,7 +1097,8 @@ NTSTATUS ControllableFs::HandleSetEndOfFile(LPCWSTR file_name,
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetEndOfFile)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kSetEndOfFile, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kSetEndOfFile, file_name, info, &hook_status,
+              /*desired_access=*/0, /*create_options=*/0, byte_offset)) {
     return hook_status;
   }
   if (byte_offset < 0) {
@@ -1129,7 +1130,8 @@ NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetAllocationSize)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kSetAllocationSize, file_name, info, &hook_status)) {
+  if (RunHook(FsOp::kSetAllocationSize, file_name, info, &hook_status,
+              /*desired_access=*/0, /*create_options=*/0, alloc_size)) {
     return hook_status;
   }
   if (alloc_size < 0) {

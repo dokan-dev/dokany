@@ -49,6 +49,21 @@ NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
+static ULONG DokanGetMinQueryReplyLength(
+    __in FILE_INFORMATION_CLASS InfoClass) {
+  switch (InfoClass) {
+    case FileAllInformation:
+      return (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
+                                 NameInformation.FileName);
+    case FileStandardInformation:
+      return (ULONG)sizeof(FILE_STANDARD_INFORMATION);
+    case FileNetworkOpenInformation:
+      return (ULONG)sizeof(FILE_NETWORK_OPEN_INFORMATION);
+    default:
+      return 0;
+  }
+}
+
 NTSTATUS
 DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -172,6 +187,13 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.File.BufferLength =
         RequestContext->IrpSp->Parameters.QueryFile.Length;
 
+    // Snapshot SizeEpoch before queuing to user mode so a delayed reply for a
+    // size-publishing class cannot overwrite newer writes, truncations, or
+    // overwrite creates at completion.
+    if (DokanGetMinQueryReplyLength(infoClass) > 0) {
+      RequestContext->QuerySizeEpoch = DokanReadFcbSizeEpoch(fcb);
+    }
+
     // register this IRP to pending IRP list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
 
@@ -183,34 +205,54 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
-static ULONG DokanGetMinQueryReplyLength(
-    __in FILE_INFORMATION_CLASS InfoClass) {
-  switch (InfoClass) {
-    case FileAllInformation:
-      return (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
-                                 NameInformation.FileName);
-    case FileStandardInformation:
-      return (ULONG)sizeof(FILE_STANDARD_INFORMATION);
-    case FileNetworkOpenInformation:
-      return (ULONG)sizeof(FILE_NETWORK_OPEN_INFORMATION);
-    default:
-      return 0;
-  }
-}
-
 static VOID DokanPublishQueryFileSizes(__in PREQUEST_CONTEXT RequestContext,
+                                       __inout PDokanFCB Fcb,
                                        __in LONGLONG AllocationSize,
                                        __in LONGLONG FileSize) {
-  FSRTL_ADVANCED_FCB_HEADER *header =
-      (FSRTL_ADVANCED_FCB_HEADER *)RequestContext->IrpSp->FileObject->FsContext;
-  ASSERT(header != NULL);
-  if (header == NULL) {
+  FSRTL_ADVANCED_FCB_HEADER *header = &Fcb->AdvancedFCBHeader;
+  ASSERT(RequestContext->IrpSp->FileObject->FsContext == header);
+  if (AllocationSize < 0 || FileSize < 0) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Skipping negative query sizes AllocationSize: %lld, EndOfFile: %lld",
+        AllocationSize, FileSize);
     return;
   }
-  InterlockedExchange64(&header->AllocationSize.QuadPart, AllocationSize);
-  InterlockedExchange64(&header->FileSize.QuadPart, FileSize);
-  DOKAN_LOG_FINE_IRP(RequestContext, "AllocationSize: %lld, EndOfFile: %lld",
-                     AllocationSize, FileSize);
+
+  const LONG64 dispatchEpoch = RequestContext->QuerySizeEpoch;
+  BOOLEAN published = FALSE;
+  LONG64 currentEpoch = 0;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
+  currentEpoch = Fcb->SizeEpoch;
+  if (currentEpoch == dispatchEpoch) {
+    // Advance SizeEpoch when a query actually changes cached sizes so an older
+    // in-flight query that snapshotted the same epoch cannot roll back a size
+    // published ahead of a delayed extending-write reply (whose completion then
+    // takes the covered-write fast path without bumping SizeEpoch). Among
+    // overlapping queries, the first size-changing reply wins; any fresher
+    // external backing-store change waits for the next non-overlapping query.
+    const BOOLEAN changed =
+        (BOOLEAN)(header->AllocationSize.QuadPart != AllocationSize ||
+                  header->FileSize.QuadPart != FileSize);
+    InterlockedExchange64(&header->AllocationSize.QuadPart, AllocationSize);
+    InterlockedExchange64(&header->FileSize.QuadPart, FileSize);
+    if (changed) {
+      DokanBumpFcbSizeEpochLocked(Fcb);
+    }
+    published = TRUE;
+  }
+  KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
+
+  if (published) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "AllocationSize: %lld, EndOfFile: %lld",
+                       AllocationSize, FileSize);
+  } else {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Skipping stale query sizes (dispatchEpoch=%lld currentEpoch=%lld)",
+        dispatchEpoch, currentEpoch);
+  }
 }
 
 static VOID DokanCompleteFileAllInformation(
@@ -274,7 +316,7 @@ static VOID DokanCompleteFileAllInformation(
       FillNameInformation(RequestContext, Fcb, &AllInfo->NameInformation);
   DokanFCBUnlock(Fcb);
 
-  DokanPublishQueryFileSizes(RequestContext, allocationSize, fileSize);
+  DokanPublishQueryFileSizes(RequestContext, Fcb, allocationSize, fileSize);
 }
 
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
@@ -350,13 +392,13 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
     PFILE_STANDARD_INFORMATION standardInfo =
         (PFILE_STANDARD_INFORMATION)buffer;
     standardInfo->DeletePending = (BOOLEAN)DokanFCBIsPendingDeletion(fcb);
-    DokanPublishQueryFileSizes(RequestContext,
+    DokanPublishQueryFileSizes(RequestContext, fcb,
                                standardInfo->AllocationSize.QuadPart,
                                standardInfo->EndOfFile.QuadPart);
   } else if (infoClass == FileNetworkOpenInformation) {
     PFILE_NETWORK_OPEN_INFORMATION networkInfo =
         (PFILE_NETWORK_OPEN_INFORMATION)buffer;
-    DokanPublishQueryFileSizes(RequestContext,
+    DokanPublishQueryFileSizes(RequestContext, fcb,
                                networkInfo->AllocationSize.QuadPart,
                                networkInfo->EndOfFile.QuadPart);
   }
@@ -427,13 +469,14 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
-// Checked cache flush, paging-I/O drain fence, and cache purge for callers
-// (such as destructive IRP_MJ_CREATE) that must propagate writeback or purge
-// failures instead of discarding dirty data or proceeding with stale pages.
-// Callers must hold Fcb->MainResource exclusively and must not hold
-// Vcb->Resource or Fcb->PagingIoResource.
-NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
-                                      __in PDokanFCB Fcb) {
+// Checked cache flush, paging-I/O drain fence, and cache purge. Always
+// propagates unmount and CcFlushCache writeback errors; when RequirePurge is
+// TRUE, also maps CcPurgeCacheSection returning FALSE to
+// STATUS_USER_MAPPED_FILE. Callers must hold Fcb->MainResource exclusively and
+// must not hold Vcb->Resource or Fcb->PagingIoResource.
+static NTSTATUS DokanFlushAndPurgeFcbLocked(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in BOOLEAN RequirePurge) {
   if (Fcb == NULL || Fcb->SectionObjectPointers.DataSectionObject == NULL) {
     return STATUS_SUCCESS;
   }
@@ -467,9 +510,12 @@ NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
   if (Fcb->SectionObjectPointers.DataSectionObject != NULL &&
       !CcPurgeCacheSection(&Fcb->SectionObjectPointers, /*FileOffset=*/NULL,
                            /*Length=*/0, /*UninitializeCacheMaps=*/FALSE)) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "CcPurgeCacheSection failed FCB=%p",
-                       Fcb);
-    return STATUS_USER_MAPPED_FILE;
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "CcPurgeCacheSection failed FCB=%p RequirePurge=%u", Fcb,
+                       (unsigned)RequirePurge);
+    if (RequirePurge) {
+      return STATUS_USER_MAPPED_FILE;
+    }
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext,
@@ -477,6 +523,17 @@ NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
                      "UncleanCount=%lu.",
                      Fcb, Fcb->OpenCount, Fcb->UncleanCount);
   return STATUS_SUCCESS;
+}
+
+// Checked cache flush, paging-I/O drain fence, and cache purge for callers
+// (such as destructive IRP_MJ_CREATE and truncating SetInformation) that must
+// propagate writeback or purge failures instead of discarding dirty data or
+// proceeding with stale pages. Callers must hold Fcb->MainResource exclusively
+// and must not hold Vcb->Resource or Fcb->PagingIoResource.
+NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
+                                      __in PDokanFCB Fcb) {
+  return DokanFlushAndPurgeFcbLocked(RequestContext, Fcb,
+                                     /*RequirePurge=*/TRUE);
 }
 
 #define DOKAN_INLINE_FLUSH_FCB_COUNT 16
@@ -1256,11 +1313,195 @@ static NTSTATUS DokanSetPositionInformation(
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS DokanReadSetFileSizeRequest(
+    __in PREQUEST_CONTEXT RequestContext, __in FILE_INFORMATION_CLASS InfoClass,
+    __out PLARGE_INTEGER OutNewSize) {
+  OutNewSize->QuadPart = 0;
+
+  const void *buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  if (buffer == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const BOOLEAN isAllocation =
+      (BOOLEAN)(InfoClass == FileAllocationInformation);
+  ULONG minLen = (ULONG)sizeof(FILE_END_OF_FILE_INFORMATION);
+  if (isAllocation) {
+    minLen = (ULONG)sizeof(FILE_ALLOCATION_INFORMATION);
+  }
+  if (RequestContext->IrpSp->Parameters.SetFile.Length < minLen) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  LARGE_INTEGER newSize = {0};
+  if (isAllocation) {
+    newSize = ((const FILE_ALLOCATION_INFORMATION *)buffer)->AllocationSize;
+  } else {
+    newSize = ((const FILE_END_OF_FILE_INFORMATION *)buffer)->EndOfFile;
+  }
+  const NTSTATUS status =
+      (NTSTATUS)DokanCoreValidateSetFileSize((int64_t)newSize.QuadPart);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  *OutNewSize = newSize;
+  return STATUS_SUCCESS;
+}
+
+// Runs oplock, MmCanFileBeTruncated, and flush/purge pre-checks for a
+// non-paging FileEndOfFileInformation or FileAllocationInformation request.
+// Caller must hold DokanFCBLockRW(Fcb) exclusively and neither Vcb->Resource
+// nor Fcb->PagingIoResource.
+static NTSTATUS DokanPrepareSetSizeSectionLocked(
+    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __in FILE_INFORMATION_CLASS InfoClass, __in PLARGE_INTEGER NewSize) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
+
+  // Break conflicting oplocks BEFORE checking/purging sections and route
+  // retries through Dcb->PendingRetryIrp. Never acquire MainResource RW or
+  // flush/purge inline inside the oplock completion routine:
+  // DokanOplockRequest holds MainResource RO on the ACK thread, so acquiring
+  // RW inline would self-deadlock.
+  NTSTATUS status =
+      DokanCheckOplock(Fcb, RequestContext->Irp, RequestContext->DeviceObject,
+                       DokanRetryIrpAfterOplockBreak, DokanPrePostIrp);
+  if (status != STATUS_SUCCESS) {
+    if (status == STATUS_PENDING) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "FsRtlCheckOplock returned STATUS_PENDING");
+    }
+    return status;
+  }
+
+  if (Fcb->SectionObjectPointers.DataSectionObject == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  // Invoke MmCanFileBeTruncated without gating on cached FileSize or
+  // AllocationSize so stale cached sizes (or zero-AllocationSize placeholders)
+  // cannot hide a user-mapped section. Because MmCanFileBeTruncated also
+  // checks active image sections, this fails closed with
+  // STATUS_USER_MAPPED_FILE on extensions when DataSectionObject is non-NULL
+  // and an active SEC_IMAGE section exists (even on a write handle opened
+  // before SEC_IMAGE, where NTFS allows extension); files with only
+  // ImageSectionObject set still return above.
+  if (!MmCanFileBeTruncated(&Fcb->SectionObjectPointers, NewSize)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext, "Cannot resize user-mapped file FCB=%p %s=%lld", Fcb,
+        DokanGetFileInformationClassStr(InfoClass), NewSize->QuadPart);
+    return STATUS_USER_MAPPED_FILE;
+  }
+
+  // Require CcPurgeCacheSection to succeed when truncating file data below
+  // cached FileSize (both EOF and allocation shrinks below EOF). On extensions,
+  // equal-size requests, and FileAllocationInformation trims of unused
+  // preallocation that stay >= FileSize, keep CcFlushCache checked and purge
+  // best-effort so unmapped standby sections still clear while an active mapped
+  // view (already permitted by MmCanFileBeTruncated) does not reject the
+  // request, because CcPurgeCacheSection refuses mapped files (matching NTFS).
+  if (NewSize->QuadPart < DokanReadFcbFileSize(Fcb)) {
+    return DokanFlushAndPurgeFcbChecked(RequestContext, Fcb);
+  }
+  return DokanFlushAndPurgeFcbLocked(RequestContext, Fcb,
+                                     /*RequirePurge=*/FALSE);
+}
+
+static NTSTATUS DokanDispatchSetSizeInformation(
+    __inout PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in FILE_INFORMATION_CLASS InfoClass,
+    __in BOOLEAN IsPagingIo) {
+  LARGE_INTEGER newSize = {0};
+  NTSTATUS status =
+      DokanReadSetFileSizeRequest(RequestContext, InfoClass, &newSize);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Rejected %s Status=0x%08x",
+                       DokanGetFileInformationClassStr(InfoClass), status);
+    return status;
+  }
+
+  if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ULONG eventLength = 0;
+  status = DokanValidateSetInfoEventLength(RequestContext, &eventLength);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext, "%s %lld (PagingIo=%u)",
+                     DokanGetFileInformationClassStr(InfoClass),
+                     newSize.QuadPart, (unsigned)IsPagingIo);
+
+  BOOLEAN fcbLocked = FALSE;
+
+  __try {
+    if (!IsPagingIo) {
+      DokanFCBLockRW(Fcb);
+      fcbLocked = TRUE;
+
+      status = DokanPrepareSetSizeSectionLocked(RequestContext, Fcb, InfoClass,
+                                                &newSize);
+      if (status != STATUS_SUCCESS) {
+        __leave;
+      }
+    }
+
+    PEVENT_CONTEXT eventContext =
+        AllocateEventContext(RequestContext, eventLength, Ccb);
+    if (eventContext == NULL) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      __leave;
+    }
+
+    eventContext->Context = Ccb->UserContext;
+    eventContext->Operation.SetFile.FileInformationClass = InfoClass;
+    eventContext->Operation.SetFile.BufferOffset = sizeof(EVENT_CONTEXT);
+    eventContext->Operation.SetFile.BufferLength =
+        RequestContext->IrpSp->Parameters.SetFile.Length;
+    RtlCopyMemory(
+        (PCHAR)eventContext + eventContext->Operation.SetFile.BufferOffset,
+        RequestContext->Irp->AssociatedIrp.SystemBuffer,
+        RequestContext->IrpSp->Parameters.SetFile.Length);
+
+    if (!IsPagingIo) {
+      PDOKAN_PENDING_TRUNCATE pendingTruncate =
+          (PDOKAN_PENDING_TRUNCATE)DokanAlloc(sizeof(DOKAN_PENDING_TRUNCATE));
+      if (pendingTruncate == NULL) {
+        DokanFreeEventContext(eventContext);
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        __leave;
+      }
+      // Reserve against SyncTypeCreateSection and link pendingTruncate while
+      // still holding MainResource RW so no new section can slip in between
+      // purge and reservation, then release MainResource RW BEFORE
+      // DokanRegisterPendingIrp so it is never held across user-mode IPC.
+      DokanAcquirePendingTruncateRef(Fcb, pendingTruncate);
+      RequestContext->PendingTruncate = pendingTruncate;
+      RequestContext->Flags |= DOKAN_PENDING_TRUNCATE_COUNTED;
+
+      DokanFCBUnlock(Fcb);
+      fcbLocked = FALSE;
+    }
+
+    // DokanRegisterPendingIrp takes ownership of eventContext and any
+    // DOKAN_PENDING_TRUNCATE_COUNTED reservation (releasing both on every
+    // non-STATUS_PENDING return).
+    status = DokanRegisterPendingIrp(RequestContext, eventContext);
+  } __finally {
+    if (fcbLocked) {
+      DokanFCBUnlock(Fcb);
+    }
+  }
+
+  return status;
+}
+
 NTSTATUS
 DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
 
   NTSTATUS status = STATUS_INVALID_PARAMETER;
-  PVOID buffer;
   PFILE_OBJECT fileObject;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
@@ -1297,66 +1538,28 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     ccb = (PDokanCCB)fileObject->FsContext2;
     ASSERT(ccb != NULL);
 
-    buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
-
-    isPagingIo = (RequestContext->Irp->Flags & IRP_PAGING_IO);
+    isPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
 
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_SET_INFORMATION);
     switch (RequestContext->IrpSp->Parameters.SetFile.FileInformationClass) {
-    case FileAllocationInformation: {
-      if ((fileObject->SectionObjectPointer != NULL) &&
-          (fileObject->SectionObjectPointer->DataSectionObject != NULL)) {
-
-        LARGE_INTEGER AllocationSize =
-            ((PFILE_ALLOCATION_INFORMATION)buffer)->AllocationSize;
-        if (AllocationSize.QuadPart <
-                fcb->AdvancedFCBHeader.AllocationSize.QuadPart &&
-            !MmCanFileBeTruncated(fileObject->SectionObjectPointer,
-                                  &AllocationSize)) {
-          status = STATUS_USER_MAPPED_FILE;
-          __leave;
-        }
-        DOKAN_LOG_FINE_IRP(
-            RequestContext, "AllocationSize %lld",
-            ((PFILE_ALLOCATION_INFORMATION)buffer)->AllocationSize.QuadPart);
-      }
-    } break;
-    case FileDispositionInformation:
-    case FileDispositionInformationEx: {
-      BOOLEAN forwardDisposition = FALSE;
-      status = DokanPrepareDispositionDispatch(RequestContext, fcb, ccb,
-                                               isPagingIo, &forwardDisposition);
-      if (!NT_SUCCESS(status) || !forwardDisposition) {
+      case FileAllocationInformation:
+      case FileEndOfFileInformation:
+        status = DokanDispatchSetSizeInformation(
+            RequestContext, fcb, ccb,
+            RequestContext->IrpSp->Parameters.SetFile.FileInformationClass,
+            isPagingIo);
         __leave;
-      }
-    } break;
-    case FileEndOfFileInformation: {
-      if ((fileObject->SectionObjectPointer != NULL) &&
-          (fileObject->SectionObjectPointer->DataSectionObject != NULL)) {
-
-        PFILE_END_OF_FILE_INFORMATION pInfoEoF =
-            (PFILE_END_OF_FILE_INFORMATION)buffer;
-
-        if (pInfoEoF->EndOfFile.QuadPart <
-                fcb->AdvancedFCBHeader.FileSize.QuadPart &&
-            !MmCanFileBeTruncated(fileObject->SectionObjectPointer,
-                                  &pInfoEoF->EndOfFile)) {
-          status = STATUS_USER_MAPPED_FILE;
+      case FileDispositionInformation:
+      case FileDispositionInformationEx: {
+        BOOLEAN forwardDisposition = FALSE;
+        status = DokanPrepareDispositionDispatch(
+            RequestContext, fcb, ccb, isPagingIo, &forwardDisposition);
+        if (!NT_SUCCESS(status) || !forwardDisposition) {
           __leave;
         }
-
-        if (!isPagingIo) {
-          DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
-                                /*FileOffset=*/NULL, /*Length=*/0,
-                                /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
-        }
-      }
-      DOKAN_LOG_FINE_IRP(
-          RequestContext, "EndOfFile %lld",
-          ((PFILE_END_OF_FILE_INFORMATION)buffer)->EndOfFile.QuadPart);
-    } break;
+      } break;
     case FilePositionInformation:
       status = DokanSetPositionInformation(RequestContext, fileObject);
       __leave;
@@ -1658,6 +1861,70 @@ static VOID DokanCompleteDispositionInformation(
   }
 }
 
+// Updates cached FCB FileSize / AllocationSize and bumps SizeEpoch under leaf
+// Fcb->SizeLock after a successful FileEndOfFileInformation or
+// FileAllocationInformation reply (no-op for other classes). When IsPagingIo is
+// FALSE, the caller must hold DokanFCBLockRW(Fcb) so this reconciles any
+// concurrent non-paging write completed while the resize was pending and caps
+// sibling pending overwrite/resize high-water marks (mirroring
+// DokanHandleCreateCompletionMetadataAndNotify). When IsPagingIo is TRUE,
+// acquires no ERESOURCE and does not touch NextCCB or OverwriteEventLock, so it
+// is safe on paging completions such as NtCreateSection -> FsRtlSetFileSize.
+static VOID DokanApplyCompletedSetFileSize(
+    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __in FILE_INFORMATION_CLASS InfoClass, __in BOOLEAN IsPagingIo) {
+  if (InfoClass != FileEndOfFileInformation &&
+      InfoClass != FileAllocationInformation) {
+    return;
+  }
+
+  LARGE_INTEGER newSize = {0};
+  if (!NT_SUCCESS(
+          DokanReadSetFileSizeRequest(RequestContext, InfoClass, &newSize))) {
+    NT_ASSERT(FALSE);
+    return;
+  }
+
+  LONG64 reconciledEof = newSize.QuadPart;
+  if (!IsPagingIo) {
+    ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
+    if (RequestContext->PendingTruncate != NULL) {
+      const LONG64 concurrentWriteEnd = DokanReadPendingTruncateWriteEnd(
+          Fcb, RequestContext->PendingTruncate);
+      if (concurrentWriteEnd > reconciledEof) {
+        reconciledEof = concurrentWriteEnd;
+      }
+    }
+    LONG otherPendingThreshold = 0;
+    if (BooleanFlagOn(RequestContext->Flags, DOKAN_PENDING_TRUNCATE_COUNTED)) {
+      otherPendingThreshold = 1;
+    }
+    if (ReadAcquire(&Fcb->PendingOverwriteCount) > otherPendingThreshold) {
+      DokanCapPendingOverwriteWriteEnds(Fcb, /*CompletingCcb=*/NULL,
+                                        RequestContext->PendingTruncate,
+                                        reconciledEof);
+    }
+  }
+
+  FSRTL_ADVANCED_FCB_HEADER *header = &Fcb->AdvancedFCBHeader;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
+  if (InfoClass == FileEndOfFileInformation) {
+    InterlockedExchange64(&header->FileSize.QuadPart, reconciledEof);
+  } else {
+    InterlockedExchange64(&header->AllocationSize.QuadPart, newSize.QuadPart);
+    if (reconciledEof < header->FileSize.QuadPart) {
+      InterlockedExchange64(&header->FileSize.QuadPart, reconciledEof);
+    }
+  }
+  DokanBumpFcbSizeEpochLocked(Fcb);
+  KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
+
+  DOKAN_LOG_FINE_IRP(RequestContext, "Updated %s to %lld (reconciledEof=%lld)",
+                     DokanGetFileInformationClassStr(InfoClass),
+                     newSize.QuadPart, reconciledEof);
+}
+
 VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb;
@@ -1694,8 +1961,12 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     }
 
     // Do not acquire FCB/VCB locks or emit change notifications for paging I/O
-    // to avoid deadlock with Mm/Cc and unlocked FCB FileName reads.
+    // to avoid deadlock with Mm/Cc and unlocked FCB FileName reads. Still
+    // synchronize cached size under leaf Fcb->SizeLock (for example when
+    // CreateFileMappingW extends EOF via paging FileEndOfFileInformation).
     if (BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
+      DokanApplyCompletedSetFileSize(RequestContext, fcb, infoClass,
+                                     /*IsPagingIo=*/TRUE);
       __leave;
     }
 
@@ -1724,22 +1995,28 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
     fcbLocked = TRUE;
 
     switch (infoClass) {
-    case FileDispositionInformation:
-    case FileDispositionInformationEx:
-      DokanCompleteDispositionInformation(RequestContext, fcb, ccb, EventInfo);
-      break;
-    case FileRenameInformation:
-    case FileRenameInformationEx: {
-      NT_ASSERT(renameBuffer != NULL);
-      // Process rename
-      oldFileName =
-          DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);
-      DokanRenameFcb(RequestContext, fcb, renameBuffer, renameLength);
-      renameBuffer = NULL;
-      DOKAN_LOG_FINE_IRP(RequestContext, "Fcb=%p renamed \"%wZ\"", fcb,
-                         &fcb->FileName);
-      break;
-    }
+      case FileAllocationInformation:
+      case FileEndOfFileInformation:
+        DokanApplyCompletedSetFileSize(RequestContext, fcb, infoClass,
+                                       /*IsPagingIo=*/FALSE);
+        break;
+      case FileDispositionInformation:
+      case FileDispositionInformationEx:
+        DokanCompleteDispositionInformation(RequestContext, fcb, ccb,
+                                            EventInfo);
+        break;
+      case FileRenameInformation:
+      case FileRenameInformationEx: {
+        NT_ASSERT(renameBuffer != NULL);
+        // Process rename
+        oldFileName =
+            DokanWrapUnicodeString(fcb->FileName.Buffer, fcb->FileName.Length);
+        DokanRenameFcb(RequestContext, fcb, renameBuffer, renameLength);
+        renameBuffer = NULL;
+        DOKAN_LOG_FINE_IRP(RequestContext, "Fcb=%p renamed \"%wZ\"", fcb,
+                           &fcb->FileName);
+        break;
+      }
     }
 
     switch (infoClass) {
@@ -1800,6 +2077,7 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
   } __finally {
     DokanFreePendingRenameContext(RequestContext->Irp,
                                   /*MarkOutcomeUnknown=*/FALSE);
+    DokanReleasePendingTruncateIfCounted(RequestContext);
     if (renameBuffer != NULL) {
       DokanFree(renameBuffer);
     }

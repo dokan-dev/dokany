@@ -34,10 +34,6 @@
           "reason": "Dokan does not support NTFS file compression (FSCTL_SET_COMPRESSION returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-25"
         },
-        "DataIoTest.FileAllocationInfoShrinkAfterUnmapPurgesTailBeforeClose": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) does not call DokanFlushAndPurgeFcb(..., Purge=TRUE) on FileAllocationInformation (unlike FileEndOfFileInformation), leaving unpurged tail pages in DataSectionObject exposed on remap (and ReadFile for dirty tail pages) when re-extended before close",
-          "gap": "GAP-05"
-        },
         "DataIoTest.ImageMappedFileRejectsWriteOpen": {
           "reason": "dokan3.sys DokanDispatchCreate does not call MmFlushImageSection(..., MmFlushForWrite) on write opens against an active SEC_IMAGE section, allowing GENERIC_WRITE instead of STATUS_SHARING_VIOLATION",
           "gap": "GAP-05"
@@ -109,16 +105,6 @@
         "DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof": {
           "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c), writing -1 + writtenLength instead of the new EOF on synchronous append writes",
           "gap": "GAP-45"
-        },
-        "DataIoTest.TruncateAllocationBelowMappingExtendedSizeFailsUserMappedFile": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless AllocationSize is below cached AdvancedFCBHeader.AllocationSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
-          "gap": "GAP-05",
-          "allow_xpass": true
-        },
-        "DataIoTest.TruncateEofBelowMappingExtendedSizeFailsUserMappedFile": {
-          "reason": "dokan3.sys DokanDispatchSetInformation (sys/fileinfo.c) skips MmCanFileBeTruncated unless EndOfFile is below cached AdvancedFCBHeader.FileSize, and DokanCompleteSetInformation does not update it after CreateFileMappingW extends the file, allowing truncation unless a host minifilter refreshes it via a size query first (#1554)",
-          "gap": "GAP-05",
-          "allow_xpass": true
         },
         "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",

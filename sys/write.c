@@ -300,18 +300,29 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
 }
 
 static BOOLEAN DokanAdvanceFcbFileSizeMax(__in PDokanFCB Fcb,
-                                          __in LONG64 WriteEndOffset) {
-  LONG64 current = InterlockedCompareExchange64(
-      &Fcb->AdvancedFCBHeader.FileSize.QuadPart, 0, 0);
-  while (current < WriteEndOffset) {
-    LONG64 prev = InterlockedCompareExchange64(
-        &Fcb->AdvancedFCBHeader.FileSize.QuadPart, WriteEndOffset, current);
-    if (prev == current) {
-      return TRUE;
-    }
-    current = prev;
+                                          __in LONG64 WriteEndOffset,
+                                          __in BOOLEAN ForceEpochBump) {
+  if (!ForceEpochBump && DokanReadFcbFileSize(Fcb) >= WriteEndOffset) {
+    return FALSE;
   }
-  return FALSE;
+  KIRQL oldIrql;
+  BOOLEAN advanced = FALSE;
+  KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
+  if (Fcb->AdvancedFCBHeader.FileSize.QuadPart < WriteEndOffset) {
+    InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,
+                          WriteEndOffset);
+    DokanBumpFcbSizeEpochLocked(Fcb);
+    advanced = TRUE;
+  } else if (ForceEpochBump) {
+    // A pending overwrite or resize may already have shrunk the backing file
+    // below cached FileSize. Bump SizeEpoch under the same SizeLock that
+    // rechecks FileSize so a query dispatched before this write completed
+    // cannot publish a stale pre-write shrunk EOF (which a later
+    // FileAllocationInformation clamp would not raise back to WriteEndOffset).
+    DokanBumpFcbSizeEpochLocked(Fcb);
+  }
+  KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
+  return advanced;
 }
 
 static VOID DokanUpdateFileSizeOnWriteComplete(
@@ -323,27 +334,30 @@ static VOID DokanUpdateFileSizeOnWriteComplete(
   // unlocked would race DokanRenameFcb. Paging-only writes report size/write
   // changes on SetEndOfFile or Cleanup.
   if (IsPagingIo) {
-    DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset);
+    DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset, /*ForceEpochBump=*/FALSE);
     return;
   }
 
-  // Fast path when no destructive create is in flight and FileSize already
-  // covers WriteEndOffset: skip MainResource acquisition.
+  // Fast path when no destructive create or size change is in flight and
+  // FileSize already covers WriteEndOffset: skip MainResource acquisition.
   if (ReadAcquire(&Fcb->PendingOverwriteCount) == 0 &&
-      InterlockedCompareExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart, 0,
-                                   0) >= WriteEndOffset) {
+      DokanReadFcbFileSize(Fcb) >= WriteEndOffset) {
     return;
   }
 
   // Serialize non-paging EOF updates under Fcb->MainResource RO against
-  // DokanCompleteCreate's MainResource RW so a completing destructive create
-  // cannot interleave between recording concurrent write ends and advancing
-  // FileSize, and advance FileSize monotonically under the shared lock.
+  // DokanCompleteCreate's and DokanCompleteSetInformation's MainResource RW so
+  // a completing destructive create or resize cannot interleave between
+  // recording concurrent write ends and advancing FileSize, and advance
+  // FileSize monotonically under the shared lock.
   DokanFCBLockRO(Fcb);
+  BOOLEAN recordedPendingOverwrite = FALSE;
   if (BytesWritten > 0 && ReadAcquire(&Fcb->PendingOverwriteCount) > 0) {
     DokanRecordOverwriteConcurrentWriteEnd(Fcb, WriteEndOffset);
+    recordedPendingOverwrite = TRUE;
   }
-  if (DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset)) {
+  if (DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset,
+                                 recordedPendingOverwrite)) {
     DokanNotifyReportChange(RequestContext, Fcb, FILE_NOTIFY_CHANGE_SIZE,
                             FILE_ACTION_MODIFIED);
   }

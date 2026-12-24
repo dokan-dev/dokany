@@ -327,6 +327,45 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Kernel / Testing - Serialize `FileEndOfFileInformation` and
+  `FileAllocationInformation` against oplock breaks and mapped sections, and
+  guard cached FCB size freshness: validate input buffer lengths, reject
+  directories and negative sizes via `DokanCoreValidateSetFileSize` with
+  `STATUS_INVALID_PARAMETER`, run non-paging `DokanCheckOplock` first under
+  exclusive `Fcb->MainResource` (re-dispatching via `Dcb->PendingRetryIrp`
+  through shared non-paged `DokanRetryIrpAfterOplockBreak`, hoisted from
+  `sys/lock.c`, so the oplock ACK thread never self-deadlocks upgrading
+  `MainResource` from shared to exclusive), call `MmCanFileBeTruncated`
+  unconditionally when `DataSectionObject != NULL`, run checked flush/purge on
+  both EOF and allocation truncations below cached `FileSize` (keeping purge
+  best-effort on extensions, equal-size requests, and unused-preallocation
+  trims at or above cached `FileSize` so active mapped views below the new size
+  stay allowed, matching NTFS), and fence
+  `SyncTypeCreateSection` per IRP via `DOKAN_PENDING_TRUNCATE_COUNTED` while
+  releasing `MainResource` before `DokanRegisterPendingIrp`; serialize
+  `PendingOverwriteCount` and `OverwriteDoneEvent` `0 -> 1` / `1 -> 0`
+  transitions under leaf `Fcb->OverwriteEventLock` via non-paged
+  `DECLSPEC_NOINLINE` helpers (releasing on completion, registration failure,
+  timeout/unmount, and `DISPATCH_LEVEL` cancellation outside
+  `IrpList->ListLock`), and track per-IRP concurrent non-paging write
+  high-water marks on `Fcb->PendingTruncateList` (capping sibling pending
+  overwrite creates and resizes via hoisted
+  `DokanCapPendingOverwriteWriteEnds`) so delayed resize replies do not roll
+  cached `FileSize` back over concurrent writes and late overwrite completions
+  do not resurrect writes superseded by a resize; add leaf `Fcb->SizeLock` and
+  monotonic `SizeEpoch` across extending writes, positive non-paging writes
+  completing during a pending overwrite/resize (preserving the lock-free
+  covered-write fast path via `DokanReadFcbFileSize` and `MainResource`-free
+  paging writes), overwrite/supersede create completions,
+  `FileEndOfFileInformation` / `FileAllocationInformation` completions
+  (including `IRP_PAGING_IO` extensions, clamping `FileSize` when
+  `AllocationSize < FileSize`), and size-changing query publications, skipping
+  stale or negative `DokanCompleteQueryInformation` size updates; prune
+  resolved `GAP-05`
+  `fstest` baselines and `GAP-11`
+  `PlaceholderZeroAllocationSizeRejectsMappedAllocationTruncation` from
+  `tests/driver_test/baselines/dokan_driver.json`, and add regression tests in
+  `FileInfoSuite` (#1554, related #759).
 - Kernel / Library / Samples / Testing - Add freestanding C11
   `sys/core/fileinfo_rules.{h,c}` (with `sys/abi_static_asserts.c` WDK/SDK
   checks and `tests/sys_core/fileinfo_rules_test.cpp`) and harden file
