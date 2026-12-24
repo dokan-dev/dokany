@@ -137,10 +137,15 @@ renames a stream of the open file; any other target moves the whole `filenode`,
 keeping its `FileIndex` and alternate streams. Path lookups honor `/b` and the
 `SL_CASE_SENSITIVE` flag of the open: `DokanFileInfo->CaseSensitive` is only
 populated during `ZwCreateFile`, so `open_handle` captures it at open time.
-`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` is not honored, and
-`FILE_RENAME_POSIX_SEMANTICS` fails with `STATUS_NOT_SUPPORTED` because the
-volume does not advertise `FILE_SUPPORTS_POSIX_UNLINK_RENAME` (`[MS-FSCC]`
-2.4.43). Path and stream syntax errors (`STATUS_OBJECT_NAME_INVALID`, or
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` allows replacing a read-only regular
+file when paired with `FILE_RENAME_REPLACE_IF_EXISTS` and the opener holds
+`FILE_WRITE_ATTRIBUTES` on the target (or `SeRestorePrivilege` with backup
+intent). Pin-state (`0x04`) and storage-reserve (`0x08`, `0x1B0`) flags are
+treated as no-ops because `memfs` has neither pin-state inheritance nor storage
+reserves, and `FILE_RENAME_POSIX_SEMANTICS` fails with `STATUS_NOT_SUPPORTED`
+because the volume does not advertise `FILE_SUPPORTS_POSIX_UNLINK_RENAME`
+(`[MS-FSCC]` 2.4.43). Path and stream syntax errors
+(`STATUS_OBJECT_NAME_INVALID`, or
 `STATUS_ACCESS_DENIED` for internal NTFS attribute types) are rejected first;
 the remaining checks apply in table order. Note that `dokan3.sys` also rejects
 any directory rename with an open descendant handle or admitted in-flight create
@@ -148,6 +153,8 @@ any directory rename with an open descendant handle or admitted in-flight create
 below (including exact same-name directory renames).
 
 Node renames:
+
+<!-- markdownlint-disable MD013 -->
 
 | Condition | NTSTATUS | Rationale |
 | :--- | :--- | :--- |
@@ -161,7 +168,9 @@ Node renames:
 | The target is the source itself | `STATUS_SUCCESS` | Same name: no-op, even without `FILE_RENAME_REPLACE_IF_EXISTS`. Case-only change: the stored name is updated in place, unless the source is a directory with open descendants (`STATUS_ACCESS_DENIED`). |
 | The source is a directory with open descendants | `STATUS_ACCESS_DENIED` | Opens of the directory itself are allowed. |
 | The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
-| The target is a directory, or is open, delete-pending, or read-only | `STATUS_ACCESS_DENIED` | Only a closed, writable regular file can be replaced, by a file or a directory. |
+| The target is a directory, open, delete-pending, or read-only without `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` and target `FILE_WRITE_ATTRIBUTES` | `STATUS_ACCESS_DENIED` | Only a closed regular file can be replaced, by a file or a directory; read-only targets also require `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` and `FILE_WRITE_ATTRIBUTES` (or `SeRestorePrivilege` with backup intent). |
+
+<!-- markdownlint-enable MD013 -->
 
 Stream renames:
 
@@ -287,6 +296,8 @@ owning `filenode`'s descriptor.
 
 Access enforcement rules (`[MS-FSA]` 2.1.5.1, 2.1.5.14, 2.1.5.15.12, 2.1.5.17):
 
+<!-- markdownlint-disable MD013 -->
+
 | Operation / Condition | Rule | Status on Failure |
 | :--- | :--- | :--- |
 | Ancestor directory walk (`CreateFile`, `MoveFile`) | Checks `FILE_TRAVERSE` on each ancestor directory unless `SeChangeNotifyPrivilege` (or `SeBackupPrivilege` / `SeRestorePrivilege` with `FILE_OPEN_FOR_BACKUP_INTENT`) is enabled. | `STATUS_ACCESS_DENIED` |
@@ -294,9 +305,11 @@ Access enforcement rules (`[MS-FSA]` 2.1.5.1, 2.1.5.14, 2.1.5.15.12, 2.1.5.17):
 | Existing open (`CreateFile`) | Bypasses DACL evaluation only when `DesiredAccess == 0` (never for `SYNCHRONIZE`-only opens). Evaluates mapped `DesiredAccess` plus synthesized disposition rights (`DELETE` for `FILE_SUPERSEDE`, `FILE_WRITE_DATA` for `FILE_OVERWRITE*` and new ADS creation) via `AccessCheck` (handling NULL vs. empty DACLs, explicit deny vs. inherited allow, owner implicit `READ_CONTROL \| WRITE_DAC`, Low IL `NO_WRITE_UP`, and `FILE_EXECUTE`-only image mapping). | `STATUS_ACCESS_DENIED` |
 | Parent Grants & Privilege Overrides (`CreateFile`) | Parent `FILE_DELETE_CHILD` satisfies `DELETE` and parent `FILE_LIST_DIRECTORY` satisfies `FILE_READ_ATTRIBUTES` even when the child's DACL denies them (`[MS-FSA]` 2.1.5.1.2.1). `FILE_OPEN_FOR_BACKUP_INTENT` applies `SeBackupPrivilege` (read/traverse rights) and `SeRestorePrivilege` (`FILE_GENERIC_WRITE \| WRITE_DAC \| WRITE_OWNER \| DELETE`); `SeTakeOwnershipPrivilege` grants `WRITE_OWNER`; `ACCESS_SYSTEM_SECURITY` requires enabled `SeSecurityPrivilege`. | `STATUS_ACCESS_DENIED` / `STATUS_PRIVILEGE_NOT_HELD` |
 | Delete Disposition (`SetFileDisposition`) | Handle must hold `DELETE` in `granted_access`. | `STATUS_ACCESS_DENIED` |
-| Node / Stream Rename (`MoveFile`) | Source handle must hold `DELETE`. Non-in-place node moves require `FILE_ADD_FILE` / `FILE_ADD_SUBDIRECTORY` on destination parent, and replacing an existing file requires `DELETE` on the target or `FILE_DELETE_CHILD` on the destination parent (unless `SeRestorePrivilege` + backup intent). Stream renames do not re-traverse ancestor directories (`[MS-FSA]` 2.1.5.15.12.1). | `STATUS_ACCESS_DENIED` |
+| Node / Stream Rename (`MoveFile`) | Source handle must hold `DELETE`. Non-in-place node moves require `FILE_ADD_FILE` / `FILE_ADD_SUBDIRECTORY` on destination parent, and replacing an existing file requires `DELETE` on the target or `FILE_DELETE_CHILD` on the destination parent; replacing a read-only target with `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` also requires `FILE_WRITE_ATTRIBUTES` on the target (each bypassed by `SeRestorePrivilege` + backup intent). Stream renames do not re-traverse ancestor directories (`[MS-FSA]` 2.1.5.15.12.1). | `STATUS_ACCESS_DENIED` |
 | `GetFileSecurity` / `SetFileSecurity` | Enforces handle `granted_access` (`READ_CONTROL` for owner/group/DACL/label/attribute/scope queries; `WRITE_DAC` for DACL/attribute/scope updates; `WRITE_OWNER` for owner/group/label updates; `ACCESS_SYSTEM_SECURITY` for SACL). `OWNER_SECURITY_INFORMATION` additionally requires the new owner SID to match `TokenUser`, an enabled `SE_GROUP_OWNER` group in `TokenGroups`, or enabled `SeRestorePrivilege`; `LABEL_SECURITY_INFORMATION` enforces `SeRelabelPrivilege` for labels above the caller's integrity level. | `STATUS_ACCESS_DENIED` / `STATUS_INVALID_OWNER` / `STATUS_INVALID_LABEL` |
 | `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...) \| handle->granted_access` against a fresh impersonation duplicate of `open_handle::opener_token` (ORing `granted_access` avoids reporting `0`, which `dokan3.dll` maps to `FILE_ALL_ACCESS`). | *(reported in `FileStat*`)* |
+
+<!-- markdownlint-enable MD013 -->
 
 ## Building & Running
 

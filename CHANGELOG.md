@@ -60,6 +60,29 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Library / Samples / Testing - Complete non-POSIX `FileRenameInformationEx`
+  flag definitions and sample handling while keeping the `0x000001FF` kernel
+  mask unchanged (#1579): add `#ifndef`-guarded `FILE_RENAME_*` constants
+  (`0x04`, `0x08`..`0x20`, `0x80`, and `0x100`, plus
+  `FILE_RENAME_PRESERVE_AVAILABLE_SPACE` and `FILE_RENAME_FORCE_RESIZE_SR`)
+  and update `DOKAN_OPERATIONS::MoveFile` docs
+  in `dokan/dokan.h`; add a defense-in-depth `~0x1FF` ->
+  `STATUS_NOT_SUPPORTED` check in `DokanSetRenameInformation`
+  (`dokan/setfile.c`) without blanket-rejecting `0x1B0` on missing
+  `SeManageVolumePrivilege`; move `MirrorMoveFile` to class 65 with an explicit
+  allowlist (`0x01 | 0x04 | 0x08 | 0x40`, plus `0x1B0` only under `/p` caller
+  impersonation, rejecting `0x02` and non-`/p` `0x1B0` with
+  `STATUS_NOT_SUPPORTED`, and falling back to class 10 only when no extended
+  flags are set); honor `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` in
+  `dokan_memfs` (requiring `FILE_WRITE_ATTRIBUTES` on a replaced read-only
+  target, or `SeRestorePrivilege` with backup intent) while treating `0x04`,
+  `0x08`, and `0x1B0` as no-ops; document deferred `dokan_fuse` rename flags
+  (#1384); remove resolved `FileRenameInfoExIgnoreReadOnlyTarget` from
+  `GAP-21` baselines, add `0x200`, `FILE_WRITE_ATTRIBUTES`, `0x04`, and
+  `0x08..0x100` `fstest` coverage (baselining pinned-directory inheritance on
+  `memfs` under `GAP-51`), and expand `kValidExFlagCases` in
+  `RenameFlagsSuite`.
+
 - Kernel / Testing - Reject directory renames (`FileRenameInformation` and
   `FileRenameInformationEx`) with `STATUS_ACCESS_DENIED` in
   `DokanDispatchSetInformation` (`sys/fileinfo.c`) when any proper descendant

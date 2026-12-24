@@ -299,6 +299,10 @@ static NTSTATUS DOKAN_CALLBACK FuseMoveFile(
     FPRINTF(stderr, "MoveFile: %ls -> %ls\n\n", FileName, NewFileName);
 
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
+  // Legacy FUSE 2.x move_file maps only FILE_RENAME_REPLACE_IF_EXISTS.
+  // FILE_RENAME_POSIX_SEMANTICS and FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+  // handling is deferred to the dokan_fuse rewrite (#1384); pin-state and
+  // storage-reserve flags have no FUSE equivalent.
   BOOL replaceIfExisting =
       (RenameFlags & FILE_RENAME_REPLACE_IF_EXISTS) != 0 ? TRUE : FALSE;
   return errno_to_ntstatus_error(

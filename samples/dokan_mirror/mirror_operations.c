@@ -1193,11 +1193,80 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
   return STATUS_SUCCESS;
 }
 
+// FileRenameInformationEx flags forwarded unconditionally to the backing
+// volume. FILE_RENAME_POSIX_SEMANTICS is excluded because this volume does not
+// advertise FILE_SUPPORTS_POSIX_UNLINK_RENAME.
+#define MIRROR_RENAME_BASE_FLAGS                      \
+  (FILE_RENAME_REPLACE_IF_EXISTS |                    \
+   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |       \
+   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE | \
+   FILE_RENAME_IGNORE_READONLY_ATTRIBUTE)
+
+// Storage-reserve resize flags (0x1B0) require manage-volume access per the
+// WDK and [MS-FSCC] 2.4.43.
+#define MIRROR_RENAME_SR_RESIZE_FLAGS \
+  (FILE_RENAME_PRESERVE_AVAILABLE_SPACE | FILE_RENAME_FORCE_RESIZE_SR)
+
+static NTSTATUS MirrorValidateRenameFlags(_In_ ULONG RenameFlags) {
+  ULONG allowedFlags = MIRROR_RENAME_BASE_FLAGS;
+  if (g_ImpersonateCallerUser) {
+    // mirror.c enables SE_MANAGE_VOLUME_NAME on the process token for
+    // FileValidDataLengthInformation, so a backing handle opened without /p
+    // carries the mirror process's open-time privilege. Forward 0x1B0 only
+    // under /p, where both ctx->Handle and the rename call impersonate
+    // ctx->OpenerToken, so callers cannot borrow the mirror process privilege.
+    allowedFlags |= MIRROR_RENAME_SR_RESIZE_FLAGS;
+  }
+  if ((RenameFlags & ~allowedFlags) != 0) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS MirrorSetRenameForContext(
+    _In_ PMIRROR_HANDLE_CONTEXT Ctx,
+    _Inout_updates_bytes_(BufferSize)
+        PMIRROR_NT_FILE_RENAME_INFORMATION RenameInfo,
+    _In_ ULONG BufferSize, _In_ ULONG RenameFlags) {
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  // Hold HandleLock shared across both attempts (matching
+  // MirrorSetFileDisposition + MirrorSetDispositionOnHandle) so a concurrent
+  // MirrorCleanup cannot close the handle between class 65 and the fallback.
+  AcquireSRWLockShared(&Ctx->HandleLock);
+  if (MirrorIsValidHandle(Ctx->Handle)) {
+    IO_STATUS_BLOCK iosb;
+    RenameInfo->Flags = RenameFlags;
+    status =
+        MirrorNtSetInformationFile(Ctx->Handle, &iosb, RenameInfo, BufferSize,
+                                   MIRROR_FILE_RENAME_INFORMATION_EX);
+    // Fall back to legacy FileRenameInformation (class 10) for backing
+    // filesystems without class 65 (such as FAT32 and exFAT) only when no
+    // extended flags are set, so extended flags are never silently dropped.
+    // Because MirrorIsUnsupportedInfoClassStatus also matches
+    // STATUS_INVALID_PARAMETER and STATUS_NOT_SUPPORTED, a genuine error with
+    // either status on a class 65-capable volume is retried and reproduced.
+    if ((RenameFlags & ~(ULONG)FILE_RENAME_REPLACE_IF_EXISTS) == 0 &&
+        MirrorIsUnsupportedInfoClassStatus(status)) {
+      RenameInfo->Flags = 0;
+      RenameInfo->ReplaceIfExists =
+          (BOOLEAN)((RenameFlags & FILE_RENAME_REPLACE_IF_EXISTS) != 0);
+      status =
+          MirrorNtSetInformationFile(Ctx->Handle, &iosb, RenameInfo, BufferSize,
+                                     MIRROR_FILE_RENAME_INFORMATION);
+    }
+  }
+  ReleaseSRWLockShared(&Ctx->HandleLock);
+  return status;
+}
+
 // Dokan contract (MoveFile):
-// Renames or moves an open file, directory, or alternate data stream. For
-// same-base-file stream renames, dokan3.sys prepends the base path to
-// NewFileName, whereas NTFS FileRenameInformation requires only the ":stream"
-// suffix; extract that suffix whenever the base paths match.
+// Renames or moves an open file, directory, or alternate data stream via
+// FileRenameInformationEx (class 65), forwarding an explicit flag allowlist
+// (and storage-reserve resize flags 0x1B0 only under /p) and rejecting
+// unsupported flags with STATUS_NOT_SUPPORTED. Falls back to legacy class 10
+// only when no extended flags are set. For same-base-file stream renames,
+// dokan3.sys prepends the base path to NewFileName, whereas NTFS requires only
+// the ":stream" suffix; extract that suffix whenever the base paths match.
 static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
                                               LPCWSTR NewFileName,
                                               ULONG RenameFlags,
@@ -1211,6 +1280,13 @@ static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
 
   if (NewFileName == NULL || NewFileName[0] == L'\0') {
     return STATUS_INVALID_PARAMETER;
+  }
+
+  NTSTATUS flagStatus = MirrorValidateRenameFlags(RenameFlags);
+  if (!NT_SUCCESS(flagStatus)) {
+    MirrorDbgPrint(L"MoveFile %ls -> %ls: unsupported flags=0x%lx\n\n",
+                   FileName, NewFileName, RenameFlags);
+    return flagStatus;
   }
 
   MIRROR_NT_PATH ntNewPath;
@@ -1247,22 +1323,20 @@ static NTSTATUS DOKAN_CALLBACK MirrorMoveFile(LPCWSTR FileName,
   }
 
   ZeroMemory(renameInfo, bufferSize);
-  // Use legacy FileRenameInformation (class 10) with ReplaceIfExists only
-  // until kernel FileRenameInformationEx locking support lands.
-  renameInfo->ReplaceIfExists =
-      (BOOLEAN)((RenameFlags & FILE_RENAME_REPLACE_IF_EXISTS) != 0);
   renameInfo->RootDirectory = rootDirectory;
   renameInfo->FileNameLength = (ULONG)nameBytes;
   memcpy(renameInfo->FileName, targetName, nameBytes);
 
-  // Impersonate the caller around FileRenameInformation (outside HandleLock) so
-  // NTFS enforces target-directory FILE_ADD_FILE, traverse, and overwrite
+  // Impersonate the caller around FileRenameInformationEx (outside HandleLock)
+  // so NTFS enforces target-directory FILE_ADD_FILE, traverse, overwrite
+  // (including FILE_WRITE_ATTRIBUTES for
+  // FILE_RENAME_IGNORE_READONLY_ATTRIBUTE), and storage-reserve privilege
   // checks against the caller's token under /p.
   MIRROR_IMPERSONATION imp;
   NTSTATUS status = MirrorBeginImpersonation(ctx->OpenerToken, &imp);
   if (NT_SUCCESS(status)) {
-    status = MirrorSetInfoForContext(ctx, renameInfo, (ULONG)bufferSize,
-                                     MIRROR_FILE_RENAME_INFORMATION);
+    status = MirrorSetRenameForContext(ctx, renameInfo, (ULONG)bufferSize,
+                                       RenameFlags);
     MirrorEndImpersonation(&imp);
   }
 

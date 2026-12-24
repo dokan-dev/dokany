@@ -31,6 +31,17 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
    FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK | FILE_DISPOSITION_ON_CLOSE |    \
    FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
 
+#define DOKAN_VALID_FILE_RENAME_EX_FLAGS                         \
+  (FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | \
+   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |                  \
+   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE |            \
+   FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE |                     \
+   FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE |                     \
+   FILE_RENAME_IGNORE_READONLY_ATTRIBUTE |                       \
+   FILE_RENAME_FORCE_RESIZE_TARGET_SR | FILE_RENAME_FORCE_RESIZE_SOURCE_SR)
+
+C_ASSERT(DOKAN_VALID_FILE_RENAME_EX_FLAGS == 0x000001FFUL);
+
 NTSTATUS
 DokanSetAllocationInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
                               PDOKAN_FILE_INFO FileInfo,
@@ -185,6 +196,23 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
 
   *OutNewFileName = NULL;
 
+  // Defense-in-depth mirror of DokanCoreValidateRenameExFlags in dokan3.sys.
+  // Do not gate the storage-reserve resize bits (0x1B0) on caller
+  // SeManageVolumePrivilege here: NTFS accepts them outside storage-reserve
+  // areas without it, and DokanOpenInfo->HasManageVolumePrivilege is only
+  // captured for non-directory write opens when SetValidDataLength is set.
+  ULONG renameFlags = 0;
+  if (EventContext->Operation.SetFile.FileInformationClass ==
+      FileRenameInformationEx) {
+    renameFlags = renameInfo->Flags;
+    if ((renameFlags & ~(ULONG)DOKAN_VALID_FILE_RENAME_EX_FLAGS) != 0) {
+      return STATUS_NOT_SUPPORTED;
+    }
+  } else {
+    renameFlags =
+        renameInfo->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
+  }
+
   if (DokanIsVolumeRootPath(FileName)) {
     return STATUS_ACCESS_DENIED;
   }
@@ -202,15 +230,6 @@ DokanSetRenameInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlCopyMemory(newFileName, renameInfo->FileName, renameInfo->FileNameLength);
   newFileName[renameInfo->FileNameLength / sizeof(WCHAR)] = L'\0';
-
-  ULONG renameFlags = 0;
-  if (EventContext->Operation.SetFile.FileInformationClass ==
-      FileRenameInformationEx) {
-    renameFlags = renameInfo->Flags;
-  } else {
-    renameFlags =
-        renameInfo->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
-  }
 
   status =
       DokanOperations->MoveFile(FileName, newFileName, renameFlags, FileInfo);
