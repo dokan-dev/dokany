@@ -221,16 +221,19 @@ Return Value:
   // handle on the object is closed. We transfer the marker to the Fcb and will
   // see below if there is any outstanding open handle that will delay the
   // deletion execution.
+  const BOOLEAN isPosixUnlinked = DokanFCBIsPosixUnlinked(fcb);
   if (DokanCCBFlagsIsSet(ccb, DOKAN_DELETE_ON_CLOSE)) {
-    // `DOKAN_FCB_STATE_DELETE_PENDING` will prevent the Fcb to be open. Note:
-    // Since `UncleanCount` is set on `DokanCompleteCreate` but this flag is
-    // checked during `DokanDispatchCreate`, there is still a possible race
-    // condition where an inflight create will succeed.
-    DokanFCBFlagsSetBit(fcb, DOKAN_FCB_STATE_DELETE_PENDING);
     DokanCCBFlagsClearBit(ccb, DOKAN_DELETE_ON_CLOSE);
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Transfer DeleteOnClose from Ccb=%p to Fcb=%p", ccb,
-                       fcb);
+    if (!isPosixUnlinked) {
+      // `DOKAN_FCB_STATE_DELETE_PENDING` will prevent the Fcb to be open.
+      // Note: Since `UncleanCount` is set on `DokanCompleteCreate` but this
+      // flag is checked during `DokanDispatchCreate`, there is still a
+      // possible race condition where an inflight create will succeed.
+      DokanFCBFlagsSetBit(fcb, DOKAN_FCB_STATE_DELETE_PENDING);
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Transfer DeleteOnClose from Ccb=%p to Fcb=%p", ccb,
+                         fcb);
+    }
   }
   // The Fcb is marked for deletion due to DeleteOnClose or through
   // FileDisposition, the last handle will execute the deletion.
@@ -238,10 +241,15 @@ Return Value:
   // answered, so cleanups that overlap that round trip cannot tell from it
   // which of them is the last. Counting cleanups in flight under the exclusive
   // Fcb lock lets exactly one of them see that every handle is closing.
+  // Once PosixUnlinked is published by a successful MoveFile reply, suppress
+  // DOKAN_DELETE_ON_CLOSE for the displaced FCB (a Cleanup dispatched earlier,
+  // or after a canceled/timed-out rename, can still carry it, so user mode
+  // must delete by DOKAN_FILE_INFO.Context rather than by path).
   ++fcb->PendingCleanupCount;
   ASSERT(fcb->PendingCleanupCount <= fcb->UncleanCount);
   BOOLEAN isLastHandle = fcb->PendingCleanupCount == fcb->UncleanCount;
-  BOOLEAN deletePending = isLastHandle && DokanFCBIsPendingDeletion(fcb);
+  BOOLEAN deletePending =
+      isLastHandle && !isPosixUnlinked && DokanFCBIsPendingDeletion(fcb);
   BOOLEAN isDirectory = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY);
   if (deletePending) {
     // Defer FILE_ACTION_REMOVED to DokanExecuteCleanup so watchers only observe

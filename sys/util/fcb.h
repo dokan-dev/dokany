@@ -106,6 +106,97 @@ VOID DokanFreeFcbAvl(__in struct _RTL_AVL_TABLE* Table, __in PVOID Buffer);
 // any FCB; must be called at PASSIVE_LEVEL with NO FCB locks held.
 BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb);
 
+// Returns TRUE if CandidateName names an alternate stream directly on BaseName
+// (BaseName followed by ':').
+BOOLEAN DokanIsAlternateStreamName(__in const UNICODE_STRING *BaseName,
+                                   __in const UNICODE_STRING *CandidateName,
+                                   __in BOOLEAN CaseInsensitive);
+
+// Waits at <= APC_LEVEL with no locks held for Event to become signaled,
+// returning STATUS_CANCELLED on IRP cancellation or thread termination and
+// STATUS_NO_SUCH_DEVICE if the volume begins unmounting. Uses
+// FsRtlCancellableWaitForSingleObject on the IRP's originating thread at
+// PASSIVE_LEVEL with a short slice so CancelIoEx (which sets Irp->Cancel
+// without alerting when CancelRoutine is NULL) and unmount wake promptly.
+_IRQL_requires_max_(APC_LEVEL) NTSTATUS
+    DokanWaitForPosixRenameEvent(__in PREQUEST_CONTEXT RequestContext,
+                                 __in PKEVENT Event);
+
+// Returns a referenced active POSIX rename fence matching Key (and, when
+// MatchStreams is TRUE and UseAltStream is enabled, any fence whose DestName is
+// the base path of alternate stream Key), or NULL if none is active. Fast-paths
+// in O(1) without locking when Vcb->ActivePosixRenameCount == 0; otherwise
+// takes leaf Vcb->PosixRenameResource shared (safe while holding
+// Fcb->MainResource or Vcb->Resource). Caller must call
+// DokanDereferencePosixRenameFence on a non-NULL return.
+_IRQL_requires_(PASSIVE_LEVEL) _Ret_maybenull_ PDOKAN_POSIX_RENAME_FENCE
+    DokanFindAndRefPosixRenameFence(__in PDokanVCB Vcb,
+                                    __in const UNICODE_STRING *Key,
+                                    __in BOOLEAN MatchStreams);
+
+// Drops a reference obtained from DokanFindAndRefPosixRenameFence or
+// DokanAcquirePosixRenameFence, freeing Fence when RefCount reaches 0.
+VOID DokanDereferencePosixRenameFence(__in PDOKAN_POSIX_RENAME_FENCE Fence);
+
+// Inserts a new active POSIX rename fence for DestName (waiting cancellably if
+// another POSIX node-replacing rename already fences DestName) and enforces the
+// per-VCB count/byte budget. DestName->Buffer must stay alive until
+// DokanReleasePosixRenameFence returns. Must be called at PASSIVE_LEVEL with no
+// VCB or FCB locks held.
+_IRQL_requires_(PASSIVE_LEVEL) _Success_(NT_SUCCESS(return)) NTSTATUS
+    DokanAcquirePosixRenameFence(__in PREQUEST_CONTEXT RequestContext,
+                                 __in const UNICODE_STRING *DestName,
+                                 _Outptr_ PDOKAN_POSIX_RENAME_FENCE *OutFence);
+
+// Removes Fence from Vcb->ActivePosixRenames (under leaf
+// Vcb->PosixRenameResource RW), signals DoneEvent to wake waiting creates and
+// renames, and drops the owner's reference. Safe while holding Vcb->Resource
+// and/or Fcb->MainResource; must be called at <= APC_LEVEL before freeing the
+// buffer backing Fence->DestName.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleasePosixRenameFence(__in_opt PDOKAN_POSIX_RENAME_FENCE Fence);
+
+// Looks up FileName in Vcb->FcbTable under Vcb->Resource exclusive (matching
+// the WDK RTL_AVL_TABLE synchronization contract) and pins it with
+// DokanTryPinFcb if it is live (not GC-queued, detached, unlinked, or
+// RenameOutcomeUnknown) and distinct from ExcludeFcb. Sets *OutIsSameKey when
+// ExcludeFcb is attached and already owns FileName, and *OutHasResidentStreams
+// when UseAltStream is enabled and Vcb->StreamFcbCount > 0. Must be called at
+// PASSIVE_LEVEL with no VCB or FCB locks held; caller must release a non-NULL
+// return value via DokanUnpinFcb.
+_Ret_maybenull_ PDokanFCB DokanFindAndPinLiveFcb(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *FileName,
+    __in_opt PDokanFCB ExcludeFcb, __out PBOOLEAN OutIsSameKey,
+    __out PBOOLEAN OutHasResidentStreams);
+
+// Collects and pins all live alternate-stream FCBs directly under BaseName
+// (excluding ExcludeFcb, and returning 0 if ExcludeFcb is attached at BaseName)
+// under Vcb->Resource exclusive. Uses StackBuf when it fits, or allocates a
+// heap array that the caller must free with DokanFree when *OutFcbs !=
+// StackBuf. On failure, unpins all collected FCBs and leaves *OutCount == 0.
+// Must be called at PASSIVE_LEVEL with no VCB or FCB locks held.
+NTSTATUS DokanCollectAndPinAlternateStreamFcbs(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *BaseName,
+    __in_opt PDokanFCB ExcludeFcb,
+    _Inout_updates_(StackCapacity) PDokanFCB *StackBuf,
+    __in ULONG StackCapacity,
+    _Outptr_result_buffer_(*OutCount) PDokanFCB **OutFcbs,
+    __out PULONG OutCount);
+
+// Latches RenameOutcomeUnknown on the FCB currently occupying DestName and any
+// alternate-stream FCBs under DestName, including GC-queued entries (so a
+// reopen within the GC grace period cannot inherit stale per-stream contexts or
+// cached sizes), skipping SourceFcb and same-key renames of an attached
+// SourceFcb. The *Locked variant requires Vcb->Resource exclusive and acquires
+// no FCB lock; the unlocked variant acquires Vcb->Resource exclusive and
+// requires no FCB lock held.
+VOID DokanMarkRenameTargetOutcomeUnknownLocked(
+    __in PDokanVCB Vcb, __in_opt PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *DestName);
+VOID DokanMarkRenameTargetOutcomeUnknown(__in PDokanVCB Vcb,
+                                         __in_opt PDokanFCB SourceFcb,
+                                         __in const UNICODE_STRING *DestName);
+
 // Prepares Vcb->FcbTable for renaming SourceFcb to NewFileName before the
 // caller locks SourceFcb for DokanRenameFcb:
 //   1. Evicts GC-queued and removes/detaches live stale descendant FCBs (when
@@ -129,9 +220,27 @@ BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb);
 // Fcb->MainResource) is strictly preserved, keeping
 // FsRtlTeardownPerStreamContexts off nested FCB locks while serializing live
 // conflicting-target displacement against DokanDispatchCreate.
-VOID DokanDetachConflictingRenameTargetLocked(
+// When MarkTargetPosixUnlinked is TRUE, also marks a displaced live base
+// target (and any displaced live destination alternate-stream FCBs) with
+// PosixUnlinked = TRUE (skipping entries already Unlinked or
+// RenameOutcomeUnknown) and clears active directory-change notification waiters
+// on a displaced directory target (including directory-index stream aliases
+// such as ::$INDEX_ALLOCATION and even if RenameOutcomeUnknown skipped setting
+// PosixUnlinked) so they never observe events from the replacement directory.
+// When OutContendedFcb is non-NULL and MarkTargetPosixUnlinked is TRUE, uses
+// non-blocking DokanFCBTryLockRW so an IPC pull thread never deadlocks behind
+// a target MainResource held across a user-mode round trip (e.g.
+// NtCreateSection awaiting FileStandardInformation in the same reply batch);
+// returns FALSE with a pinned *OutContendedFcb when the caller must release
+// Vcb->Resource, wait on *OutContendedFcb, unpin it, and retry. When
+// ForceDetachNonDir is TRUE, contended targets without armed directory-change
+// waiters are detached lock-free under Vcb->Resource RW instead of returning
+// FALSE. Returns TRUE once all conflicting entries are detached.
+BOOLEAN DokanDetachConflictingRenameTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
-    __in const UNICODE_STRING *NewFileName);
+    __in const UNICODE_STRING *NewFileName,
+    __in BOOLEAN MarkTargetPosixUnlinked, __in BOOLEAN ForceDetachNonDir,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb);
 
 // Update the filename of the given Fcb and re-index it in Vcb->FcbTable.
 // On AVL node allocation failure, updates Fcb->FileName and leaves Fcb

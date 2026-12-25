@@ -255,7 +255,7 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
          ((fsControlCode == FSCTL_REQUEST_OPLOCK) &&
           FlagOn(inputBuffer->RequestedOplockLevel,
                  OPLOCK_LEVEL_CACHE_HANDLE))) &&
-        DokanFCBIsPendingDeletion(fcb)) {
+        (DokanFCBIsPendingDeletion(fcb) || DokanFCBIsPosixUnlinked(fcb))) {
       status = STATUS_DELETE_PENDING;
       __leave;
     }
@@ -1360,6 +1360,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN criticalRegionEntered = FALSE;
   BOOLEAN vcbListLocked = FALSE;
   BOOLEAN vcbResourceInitialized = FALSE;
+  BOOLEAN posixRenameResourceInitialized = FALSE;
   BOOLEAN notifySyncInitialized = FALSE;
   BOOLEAN volumeHeaderInitialized = FALSE;
   BOOLEAN timeoutThreadStarted = FALSE;
@@ -1448,6 +1449,9 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
     vcb->ValidFcbMask = 0xffffffffffffffff;
     InitializeListHead(&vcb->VcbLinks);
     InitializeListHead(&vcb->ReplacedFcbList);
+    InitializeListHead(&vcb->ActivePosixRenames);
+    vcb->ActivePosixRenameCount = 0;
+    vcb->ActivePosixRenameBytes = 0;
 
     status = ExInitializeResourceLite(&vcb->Resource);
     if (!NT_SUCCESS(status)) {
@@ -1455,6 +1459,14 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
     vcbResourceInitialized = TRUE;
+
+    status = ExInitializeResourceLite(&vcb->PosixRenameResource);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"Failed to initialize VCB POSIX rename resource.");
+      __leave;
+    }
+    posixRenameResourceInitialized = TRUE;
 
     RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
                                  DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
@@ -1605,6 +1617,9 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       }
       if (notifySyncInitialized) {
         FsRtlNotifyUninitializeSync(&vcb->NotifySync);
+      }
+      if (posixRenameResourceInitialized) {
+        ExDeleteResourceLite(&vcb->PosixRenameResource);
       }
       if (vcbResourceInitialized) {
         ExDeleteResourceLite(&vcb->Resource);

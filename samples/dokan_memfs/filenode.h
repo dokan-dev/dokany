@@ -111,6 +111,9 @@ struct share_access_table {
 
   // Releases the exact bits previously returned by check_and_acquire.
   void release(uint8_t reservation);
+
+  // True when every active non-metadata open grants FILE_SHARE_DELETE.
+  bool allows_delete() const { return shared_delete == open_count; }
 };
 
 // A data stream owned by a filenode. Every stream plays exactly one role:
@@ -239,6 +242,9 @@ struct filenode {
   security_descriptor security;
   bool delete_pending = false;
   bool delete_confirmed = false;
+  // True once detached from its parent directory (POSIX rename replacement or
+  // final delete unlink); reported as NumberOfLinks == 0.
+  bool unlinked = false;
   uint32_t delete_setter_handles = 0;
   uint32_t total_open_handles = 0;
   // Data streams keyed by $UpCase(stream_name). Regular files always hold an

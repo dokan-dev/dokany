@@ -375,13 +375,14 @@ memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
 // source path (for example "\dir\file:name"), so both bare ':' and full-path
 // stream targets rename a stream of the open file while other targets move the
 // filenode. DokanFileInfo->CaseSensitive is only populated during ZwCreateFile
-// and is captured on open_handle. Honors FILE_RENAME_REPLACE_IF_EXISTS and
-// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (requiring FILE_WRITE_ATTRIBUTES on a
-// replaced read-only target, or SeRestorePrivilege with backup intent), treats
-// pin-state (0x04) and storage-reserve (0x08, 0x1B0) flags as no-ops, and
-// rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED; rename
-// timestamp, archive, and tunneling rules are implemented in
-// fs_filenodes::finish_move_metadata_locked.
+// and is captured on open_handle. Honors FILE_RENAME_REPLACE_IF_EXISTS,
+// FILE_RENAME_POSIX_SEMANTICS (unlinking replaced open files and empty
+// directories while keeping FILE_SUPPORTS_POSIX_UNLINK_RENAME off until POSIX
+// delete lands), and FILE_RENAME_IGNORE_READONLY_ATTRIBUTE (requiring
+// FILE_WRITE_ATTRIBUTES on a replaced read-only target, or SeRestorePrivilege
+// with backup intent), and treats pin-state (0x04) and storage-reserve (0x08,
+// 0x1B0) flags as no-ops; rename timestamp, archive, and tunneling rules are
+// implemented in fs_filenodes::finish_move_metadata_locked.
 static NTSTATUS DOKAN_CALLBACK
 memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
                PDOKAN_FILE_INFO dokan_file_info) {

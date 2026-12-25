@@ -327,12 +327,13 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    if (DokanFCBIsPendingDeletion(fcb)) {
+    if (DokanFCBIsPendingDeletion(fcb) || DokanFCBIsPosixUnlinked(fcb)) {
       status = STATUS_DELETE_PENDING;
       __leave;
     }
 
-    // These flags are only set for debugging purposes.
+    // Tracked for debugging and to let POSIX directory replacement clean up
+    // only CCBs that registered in DirNotifyList.
     DokanFCBFlagsSetBit(fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
     DokanCCBFlagsSetBit(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
     // Note that this stores a pointer to the FileName embedded in the FCB in

@@ -119,11 +119,15 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
 - **Extended Rename Flags (`FileRenameInformationEx`):**
   `MirrorMoveFile` issues `FileRenameInformationEx` (class 65) with an explicit
   forwarded mask (`FILE_RENAME_REPLACE_IF_EXISTS`,
+  `FILE_RENAME_POSIX_SEMANTICS`,
   `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`,
   `FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE`, and
   `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`). It falls back to legacy
-  `FileRenameInformation` (class 10) only when no extended flags are set, and
-  rejects `FILE_RENAME_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED`. Because
+  `FileRenameInformation` (class 10) only when no extended flags are set, so
+  backing filesystems without POSIX rename (such as FAT32 and exFAT) reject
+  `FILE_RENAME_POSIX_SEMANTICS` instead of silently dropping it.
+  `MirrorGetVolumeInformation` keeps `FILE_SUPPORTS_POSIX_UNLINK_RENAME` off
+  until `FILE_DISPOSITION_POSIX_SEMANTICS` is also supported. Because
   `mirror.c` enables `SE_MANAGE_VOLUME_NAME` on the process token for
   `FileValidDataLengthInformation`, storage-reserve resize flags (`0x1B0`) are
   forwarded only under `/p` (where both `ctx->Handle` and the rename call run
@@ -178,11 +182,15 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
     When `GetFileInformation` runs on a live handle opened without
     `FILE_READ_ATTRIBUTES`, it attempts a caller-impersonated transient
     attribute open (`MirrorOpenAttrHandleInScope`) first to preserve full
-    metadata and `/p` DACL enforcement; if that path-based reopen fails with
-    `STATUS_DELETE_PENDING` while the live handle remains open, it falls back
-    to zero-access queries (`FileStandardInformation` +
-    `FileInternalInformation`) directly on the live handle so zero-access
-    information classes continue to succeed without relaxing DACLs.
+    metadata and `/p` DACL enforcement; if that path-based reopen cannot be
+    positively matched by `FileIdInformation` (missing or mismatched after POSIX
+    rename displacement), fails with `STATUS_DELETE_PENDING`,
+    `STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`, or
+    `STATUS_NOT_A_DIRECTORY`, or fails with `STATUS_ACCESS_DENIED` while the
+    live handle is already unlinked or delete-pending, it falls back to
+    zero-access queries (`FileStandardInformation` + `FileInternalInformation`)
+    directly on the live handle so zero-access information classes continue to
+    succeed without relaxing DACLs on live unreplaced files.
     `GetFileSecurity` fallbacks remain caller-impersonated (requesting only the
     `READ_CONTROL` / `ACCESS_SYSTEM_SECURITY` bits needed by
     `*SecurityInformation`), preventing unprivileged DACL bypass while trading

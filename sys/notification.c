@@ -597,8 +597,8 @@ VOID DokanCancelPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_WRITE) {
       DokanFreePendingWriteEventContext(RequestContext->Irp);
     } else if (RequestContext->IrpSp->MajorFunction == IRP_MJ_SET_INFORMATION) {
-      DokanFreePendingRenameContext(RequestContext->Irp,
-                                    /*MarkOutcomeUnknown=*/TRUE);
+      DokanReleasePendingRenameContext(RequestContext->Irp,
+                                       /*MarkOutcomeUnknown=*/TRUE);
       DokanReleasePendingTruncateIfCounted(RequestContext);
     } else if (RequestContext->IrpSp->MajorFunction ==
                IRP_MJ_DIRECTORY_CONTROL) {
@@ -828,6 +828,7 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   DokanDrainPullIrpQueue(dcb);
 
   ReleasePendingIrp(&dcb->PendingIrp);
+  DokanReleaseOrphanedPosixRenames(dcb);
   ReleasePendingIrp(&dcb->PendingRetryIrp);
   ReleaseNotifyEvent(&dcb->NotifyEvent);
   DokanStopCheckThread(dcb);

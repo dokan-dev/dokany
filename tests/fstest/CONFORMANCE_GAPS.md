@@ -772,20 +772,32 @@ Likewise, `DokanValidateRenameInput` (`sys/fileinfo.c`, via
 validated 32-bit `Flags` to `DOKAN_OPERATIONS::MoveFile`. `MirrorMoveFile`
 (`samples/dokan_mirror/mirror_operations.c`) forwards
 `FileRenameInformationEx` (class 65) for `FILE_RENAME_REPLACE_IF_EXISTS`,
+`FILE_RENAME_POSIX_SEMANTICS`,
 `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`,
 `FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE`, and
 `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` (plus storage-reserve resize flags
 `0x1B0` under `/p`), and `fs_filenodes::move`
 (`samples/dokan_memfs/filenodes_move.cpp`) honors
-`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` (requiring `FILE_WRITE_ATTRIBUTES` on
-a replaced read-only target, or `SeRestorePrivilege` with backup intent) while
-treating `0x04`, `0x08`, and `0x1B0` as no-ops, resolving
-`FileRenameInfoExIgnoreReadOnlyTarget` on both `memfs` and
-`mirror`. However, `dokan3.sys` does not yet implement full POSIX
-unlink-on-replace rename semantics, and both `MirrorMoveFile` and
-`fs_filenodes::move` reject `FILE_RENAME_POSIX_SEMANTICS` with
-`STATUS_NOT_SUPPORTED` (since `FILE_SUPPORTS_POSIX_UNLINK_RENAME` is not
-advertised; tracked in [#1579](https://github.com/dokan-dev/dokany/issues/1579)).
+`FILE_RENAME_POSIX_SEMANTICS` and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`
+(requiring `FILE_WRITE_ATTRIBUTES` on a replaced read-only target, or
+`SeRestorePrivilege` with backup intent) while treating `0x04`, `0x08`, and
+`0x1B0` as no-ops. `dokan3.sys` (`sys/fileinfo.c`, `sys/util/fcb.c`,
+`sys/cleanup.c`, `sys/create.c`, `sys/directory.c`, `sys/fscontrol.c`,
+`sys/dokan.c`, `sys/event.c`) enforces POSIX node-replace pre-dispatch target
+checks (type mismatch, handle-level oplock break, `FILE_SHARE_DELETE` across
+base and live alternate-stream FCBs, legacy `DELETE_PENDING`, and active
+`ImageSectionObject`), tracks displaced targets with `DokanFCB::PosixUnlinked`
+(reporting `DeletePending = TRUE`, rejecting later renames with
+`STATUS_ACCESS_DENIED` and disposition updates with `STATUS_FILE_DELETED`,
+suppressing stale notifications and `DOKAN_DELETE_ON_CLOSE` on `Cleanup`), and
+latches `RenameOutcomeUnknown` on the destination on cancel or timeout,
+resolving `FileRenameInfoExIgnoreReadOnlyTarget` and the four POSIX rename
+tests on both `memfs` and `mirror`
+([#1579](https://github.com/dokan-dev/dokany/issues/1579)). Both samples still
+keep `FILE_SUPPORTS_POSIX_UNLINK_RENAME` off until
+`FILE_DISPOSITION_POSIX_SEMANTICS` is implemented; post-cleanup `PagingIo` on
+`mirror` after closing a displaced mapped handle remains tracked under
+`GAP-04` ([#1425](https://github.com/dokan-dev/dokany/issues/1425)).
 
 **Covered Tests:**
 
@@ -794,12 +806,6 @@ advertised; tracked in [#1579](https://github.com/dokan-dev/dokany/issues/1579))
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
-- `RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget` (`memfs`, `mirror`)
-- `RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending`
-  (`memfs`, `mirror`)
-- `RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates`
-  (`memfs`, `mirror`)
-- `RenameMoveTest.PosixRenameReplacesDataMappedTarget` (`memfs`, `mirror`)
 - `StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName`
   (`memfs`, `mirror`)
 

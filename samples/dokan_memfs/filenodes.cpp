@@ -148,6 +148,23 @@ void apply_base_disposition_flag(bool delete_flag, filenode *node,
   }
 }
 
+// FILE_DISPOSITION_ON_CLOSE targets only this handle's FILE_DELETE_ON_CLOSE
+// state ([MS-FSA] 2.1.5.15.4) and leaves node/stream delete_pending intact.
+NTSTATUS set_on_close_disposition(open_handle *handle, bool delete_flag) {
+  std::unique_lock<std::shared_mutex> node_lock(handle->node->node_mutex);
+  if (handle->node->unlinked) {
+    return STATUS_FILE_DELETED;
+  }
+  if (delete_flag) {
+    // Defensive only: dokan3.sys resolves DELETE | ON_CLOSE locally without
+    // forwarding it to SetFileDisposition.
+    const bool active = handle->opened_delete_on_close.load();
+    return active ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+  }
+  handle->opened_delete_on_close.store(false);
+  return STATUS_SUCCESS;
+}
+
 bool unlink_named_stream_locked(filenode *node,
                                 const std::shared_ptr<file_stream> &stream) {
   const std::wstring key = upcase_string(stream->canonical_name);
@@ -498,12 +515,16 @@ NTSTATUS fs_filenodes::traverse_locked(
 fs_filenodes::unlinked_node_info fs_filenodes::unlink_if_deleted_locked(
     const std::shared_ptr<filenode> &node, bool can_unlink) const {
   unlinked_node_info result;
-  if (!node->delete_pending || node->total_open_handles != 0) {
+  if (node->unlinked || !node->delete_pending ||
+      node->total_open_handles != 0) {
     return result;
   }
   if (can_unlink) {
     result.creation_time = node->times.creation;
     result.parent = unlink_node_from_parent_locked(node, &result.key);
+    if (result.parent != nullptr) {
+      node->unlinked = true;
+    }
   } else {
     // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
     // NtDeleteFile intact and must not remain poisoned as delete-pending.
@@ -583,7 +604,8 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
     release_and_update_delete_state_locked(handle, kernel_delete_pending,
                                            kAllowBaseDelete,
                                            last_access_updates_enabled_);
-    need_tree_cleanup = node->delete_pending && node->total_open_handles == 0;
+    need_tree_cleanup = !node->unlinked && node->delete_pending &&
+                        node->total_open_handles == 0;
   }
 
   if (!need_tree_cleanup) {
@@ -617,24 +639,17 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
       (disposition_flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) != 0;
   const std::shared_ptr<filenode>& node = handle->node;
 
-  // FILE_DISPOSITION_ON_CLOSE targets only this handle's FILE_DELETE_ON_CLOSE
-  // state ([MS-FSA] 2.1.5.15.4) and leaves node/stream delete_pending intact.
   if (on_close) {
-    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
-    if (delete_flag) {
-      // Defensive only: dokan3.sys resolves DELETE | ON_CLOSE locally without
-      // forwarding it to SetFileDisposition.
-      const bool active = handle->opened_delete_on_close.load();
-      return active ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
-    }
-    handle->opened_delete_on_close.store(false);
-    return STATUS_SUCCESS;
+    return set_on_close_disposition(handle, delete_flag);
   }
 
   if (handle->is_directory_base_handle()) {
     // Shared tree_mutex_ keeps node->children stable for the emptiness check.
     std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_);
     std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+    if (node->unlinked) {
+      return STATUS_FILE_DELETED;
+    }
     if (is_readonly_delete_blocked(node->attributes, delete_flag,
                                    ignore_readonly)) {
       return STATUS_CANNOT_DELETE;
@@ -653,6 +668,9 @@ NTSTATUS fs_filenodes::set_disposition(open_handle* handle,
   // can switch the handle's stream between named and unnamed, and deleting the
   // unnamed ::$DATA stream deletes the whole file.
   std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+  if (node->unlinked) {
+    return STATUS_FILE_DELETED;
+  }
   if (is_readonly_delete_blocked(node->attributes, delete_flag,
                                  ignore_readonly)) {
     return STATUS_CANNOT_DELETE;

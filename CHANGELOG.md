@@ -60,6 +60,57 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- Kernel / Library / Samples / Testing - Support
+  `FILE_RENAME_POSIX_SEMANTICS` (`0x02`) in `FileRenameInformationEx` without
+  changing the `sys/public.h` or `dokan/dokan.h` ABI or the `0x000001FF` flag
+  mask (#1579): add NTFS-ordered pre-dispatch checks in `dokan3.sys`
+  (`sys/fileinfo.c`, `sys/util/fcb.{h,c}`) for POSIX node-replacing renames
+  (legacy `DELETE_PENDING` source -> `STATUS_ACCESS_DENIED` before fencing or
+  target checks, file/directory type mismatch, `FsRtlOplockBreakH` on live
+  target and
+  alternate-stream FCBs retried via `PendingRetryIrp`, `FILE_SHARE_DELETE` on
+  non-metadata opens, legacy `DELETE_PENDING`, active `ImageSectionObject` via
+  `MmFlushImageSection(..., MmFlushForDelete)` -> `STATUS_ACCESS_DENIED`, and
+  simple-rename `DataSectionObject` flush without purging mapped views); track
+  POSIX-displaced targets and destination alternate-stream FCBs via
+  `DokanFCB::PosixUnlinked` (reporting `DeletePending = TRUE` on
+  `FileStandardInformation` and `FileAllInformation`, rejecting re-renames with
+  `STATUS_ACCESS_DENIED`, valid disposition updates with `STATUS_FILE_DELETED`,
+  relative opens, handle-level oplock requests, and new directory watches with
+  `STATUS_DELETE_PENDING`, clearing armed directory-change waiters on displaced
+  directories and watched directory-index stream aliases such as
+  `::$INDEX_ALLOCATION`, suppressing stale `DokanNotifyReportChange` events, and
+  omitting `DOKAN_DELETE_ON_CLOSE` on `Cleanup` dispatched after the successful
+  `MoveFile` reply); serialize concurrent `IRP_MJ_CREATE` requests (including
+  alternate streams) and overlapping POSIX renames on the destination path with
+  a bounded per-VCB fence while draining already-admitted creates before
+  dispatch (`sys/create.c`, `sys/fscontrol.c`, `sys/init.c`, `sys/util/fcb.c`);
+  defer completion of a POSIX node-replacing rename onto `CancelWorkItem` when
+  a source, live target, or watched directory-index alias `MainResource` is
+  contended so batched and single-threaded `FileStandardInformation` replies
+  cannot deadlock;
+  retain canceled or timed-out POSIX node-replacing renames in
+  `OrphanedPosixRenames` (`sys/event.c`, `sys/notification.c`, `sys/timeout.c`)
+  to reconcile late replies by serial number so failed replies leave target FCBs
+  intact, only a late `STATUS_SUCCESS` reply or `IrpTimeout` expiry latches
+  `RenameOutcomeUnknown` off the pull thread (including on GC-queued destination
+  and alternate-stream FCBs), and overlapping POSIX node-replacing renames onto
+  a timed-out orphan fail fast with `STATUS_INSUFFICIENT_RESOURCES`;
+  document the contract in
+  `DOKAN_OPERATIONS::MoveFile` (`dokan/dokan.h`); enable
+  `FILE_RENAME_POSIX_SEMANTICS` in `dokan_mirror` (requiring positive
+  `FileIdInformation` verification on live handles and falling back to
+  zero-access handle info in `MirrorGetFileInformation` for displaced or
+  unlinked live handles lacking `FILE_READ_ATTRIBUTES`) and `dokan_memfs`
+  (including POSIX directory and
+  alternate-stream rules, `NumberOfLinks == 0`, `STATUS_FILE_DELETED` on
+  unlinked disposition updates, and `STATUS_INVALID_PARAMETER` on open or
+  delete-pending stream-rename targets), keeping
+  `FILE_SUPPORTS_POSIX_UNLINK_RENAME` off until
+  `FILE_DISPOSITION_POSIX_SEMANTICS` is implemented; remove the four resolved
+  POSIX rename entries from `GAP-21` baselines and add `fstest` and
+  `driver_test` coverage.
+
 - Library / Samples / Testing - Complete non-POSIX `FileRenameInformationEx`
   flag definitions and sample handling while keeping the `0x000001FF` kernel
   mask unchanged (#1579): add `#ifndef`-guarded `FILE_RENAME_*` constants

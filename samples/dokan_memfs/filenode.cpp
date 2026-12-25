@@ -570,7 +570,7 @@ NTSTATUS filenode::fill_file_information(const file_stream &stream,
   out->LastWriteTime.QuadPart = times.last_write;
   out->ChangeTime.QuadPart = times.change;
   out->FileIndex = file_index;
-  out->NumberOfLinks = 1;
+  out->NumberOfLinks = unlinked ? 0 : 1;
   // OR in granted_access so backup/restore/parent-derived handles never report
   // 0 (which dokan3.dll treats as an unpopulated sentinel and maps to
   // FILE_ALL_ACCESS).

@@ -138,21 +138,28 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
 
 ## Rename Semantics (`MoveFile`)
 
-`fs_filenodes::move` follows the non-POSIX rename rules of `[MS-FSA]`
-2.1.5.15.12. A target with stream syntax (`:new`, `::$DATA`, or a full path
+`fs_filenodes::move` follows the legacy and POSIX rename rules of `[MS-FSA]`
+2.1.5.15.12 and `[MS-FSCC]` 2.4.43. A target with stream syntax (`:new`,
+`::$DATA`, or a full path
 such as `\dir\file:new`, which is how `dokan3.sys` expands stream-only targets)
 renames a stream of the open file; any other target moves the whole `filenode`,
 keeping its `FileIndex` and alternate streams. Path lookups honor `/b` and the
 `SL_CASE_SENSITIVE` flag of the open: `DokanFileInfo->CaseSensitive` is only
 populated during `ZwCreateFile`, so `open_handle` captures it at open time.
-`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` allows replacing a read-only regular
-file when paired with `FILE_RENAME_REPLACE_IF_EXISTS` and the opener holds
+`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` allows replacing a read-only target
+when paired with `FILE_RENAME_REPLACE_IF_EXISTS` and the opener holds
 `FILE_WRITE_ATTRIBUTES` on the target (or `SeRestorePrivilege` with backup
-intent). Pin-state (`0x04`) and storage-reserve (`0x08`, `0x1B0`) flags are
-treated as no-ops because `memfs` has neither pin-state inheritance nor storage
-reserves, and `FILE_RENAME_POSIX_SEMANTICS` fails with `STATUS_NOT_SUPPORTED`
-because the volume does not advertise `FILE_SUPPORTS_POSIX_UNLINK_RENAME`
-(`[MS-FSCC]` 2.4.43). Path and stream syntax errors
+intent). `FILE_RENAME_POSIX_SEMANTICS` paired with
+`FILE_RENAME_REPLACE_IF_EXISTS` allows replacing an open regular file (by a
+file) or an open or closed empty directory (by a directory) when every active
+non-metadata open across its streams grants `FILE_SHARE_DELETE`; the displaced
+`filenode` is marked `unlinked` (reporting `NumberOfLinks == 0`, rejecting
+`SetFileDisposition` with `STATUS_FILE_DELETED`, and staying readable/writable
+until its last handle closes). `FILE_SUPPORTS_POSIX_UNLINK_RENAME` stays off
+until `FILE_DISPOSITION_POSIX_SEMANTICS` is also supported. Pin-state (`0x04`)
+and storage-reserve (`0x08`, `0x1B0`) flags are treated as no-ops because
+`memfs` has neither pin-state inheritance nor storage reserves. Path and stream
+syntax errors
 (`STATUS_OBJECT_NAME_INVALID`, or
 `STATUS_ACCESS_DENIED` for internal NTFS attribute types) are rejected first;
 the remaining checks apply in table order. Note that `dokan3.sys` also rejects
@@ -176,21 +183,30 @@ Node renames:
 | The target is the source itself | `STATUS_SUCCESS` | Same name: no-op, even without `FILE_RENAME_REPLACE_IF_EXISTS`. Case-only change: the stored name is updated in place, unless the source is a directory with open descendants (`STATUS_ACCESS_DENIED`). |
 | The source is a directory with open descendants | `STATUS_ACCESS_DENIED` | Opens of the directory itself are allowed. |
 | The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
-| The target is a directory, open, delete-pending, or read-only without `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` and target `FILE_WRITE_ATTRIBUTES` | `STATUS_ACCESS_DENIED` | Only a closed regular file can be replaced, by a file or a directory; read-only targets also require `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` and `FILE_WRITE_ATTRIBUTES` (or `SeRestorePrivilege` with backup intent). |
+| Non-POSIX: the target is a directory, open, delete-pending, or read-only without `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` | `STATUS_ACCESS_DENIED` | Only a closed regular file can be replaced, by a file or a directory. |
+| POSIX: file/directory type mismatch between source and target | `STATUS_FILE_IS_A_DIRECTORY` / `STATUS_NOT_A_DIRECTORY` | A file cannot replace a directory, and a directory cannot replace a file. |
+| POSIX: any non-metadata open on the target (including named streams) lacks `FILE_SHARE_DELETE` | `STATUS_SHARING_VIOLATION` | Pure metadata-only opens (such as `FILE_READ_ATTRIBUTES` with share `0`) do not block replacement. |
+| POSIX: the target directory is non-empty | `STATUS_DIRECTORY_NOT_EMPTY` | Only an empty directory can be replaced by a directory. |
+| POSIX: the target is read-only and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` is clear | `STATUS_ACCESS_DENIED` | Checked before `delete_pending` in `memfs` (through `dokan3.sys`, a live delete-pending target is rejected pre-dispatch with `STATUS_DELETE_PENDING`). |
+| POSIX: the target node is legacy delete-pending | `STATUS_DELETE_PENDING` | A delete-pending named stream does not block replacing the base file. |
+| Caller lacks `DELETE` (and parent `FILE_DELETE_CHILD`), or lacks `FILE_WRITE_ATTRIBUTES` on a read-only target | `STATUS_ACCESS_DENIED` | Bypassed by `SeRestorePrivilege` with backup intent. |
 
 <!-- markdownlint-enable MD013 -->
 
 Stream renames:
 
+<!-- markdownlint-disable MD013 -->
+
 | Condition | NTSTATUS | Rationale |
 | :--- | :--- | :--- |
 | The handle is open on a directory itself, or the target is `::$DATA` on a directory or an `$INDEX_ALLOCATION` stream | `STATUS_INVALID_PARAMETER` | A directory has no unnamed data stream (`[MS-FSA]` 2.1.5.15.12.1). |
 | A full target path names another file or no file | `STATUS_INVALID_PARAMETER` | A stream rename stays within its file. |
-| The file or the source stream is delete-pending | `STATUS_ACCESS_DENIED` | |
+| The file is unlinked, or the file or source stream is delete-pending | `STATUS_ACCESS_DENIED` | |
 | The target is the source stream, in any case | `STATUS_SUCCESS` | No-op that keeps the stored stream name. |
 | The target exists and `FILE_RENAME_REPLACE_IF_EXISTS` is clear | `STATUS_OBJECT_NAME_COLLISION` | |
-| The target stream is open or delete-pending | `STATUS_ACCESS_DENIED` | |
-| The target stream is not empty | `STATUS_INVALID_PARAMETER` | Only an empty stream can be replaced. |
+| The target stream is open, delete-pending, or not empty | `STATUS_INVALID_PARAMETER` | Only a closed, empty stream can be replaced, including with `FILE_RENAME_POSIX_SEMANTICS`. |
+
+<!-- markdownlint-enable MD013 -->
 
 A stream rename moves the `file_stream` object itself to its new key in
 `filenode::streams`, just as `[MS-FSA]` 2.1.5.15.12.1 (Algorithm for Performing
