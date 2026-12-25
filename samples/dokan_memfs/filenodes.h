@@ -193,9 +193,16 @@ class fs_filenodes {
   NTSTATUS create_new_node_locked(const std::shared_ptr<filenode> &parent,
                                   open_context *ctx);
 
-  void finish_delete_unlink_locked(
-      const std::shared_ptr<filenode> &node, bool can_unlink,
-      std::unique_lock<std::shared_mutex> *node_lock);
+  struct unlinked_node_info {
+    std::shared_ptr<filenode> parent;
+    std::wstring key;
+    LONGLONG creation_time = 0;
+  };
+
+  unlinked_node_info unlink_if_deleted_locked(
+      const std::shared_ptr<filenode> &node, bool can_unlink) const;
+  void finalize_unlinked_node_locked(const unlinked_node_info &unlinked,
+                                     bool is_directory);
   void cleanup_delete_directory_handle(open_handle* handle,
                                        bool kernel_delete_pending);
 

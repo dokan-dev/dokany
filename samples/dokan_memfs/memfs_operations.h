@@ -32,8 +32,9 @@ THE SOFTWARE.
 
 namespace memfs {
 
-// DOKAN_OPERATIONS callback table for the in-memory reference filesystem.
-extern DOKAN_OPERATIONS memfs_operations;
+// Builds the DOKAN_OPERATIONS callback table for the in-memory reference
+// filesystem.
+DOKAN_OPERATIONS make_memfs_operations();
 
 }  // namespace memfs
 

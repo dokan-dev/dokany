@@ -271,8 +271,8 @@ NTSTATUS file_stream::resize_data_locked(uint64_t target) {
   return STATUS_SUCCESS;
 }
 
-NTSTATUS file_stream::read(LPVOID buffer, DWORD buffer_length, LONGLONG offset,
-                           LPDWORD read_length) const {
+NTSTATUS file_stream::read(uint8_t *buffer, DWORD buffer_length,
+                           LONGLONG offset, LPDWORD read_length) const {
   if (read_length == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -303,7 +303,7 @@ NTSTATUS file_stream::read(LPVOID buffer, DWORD buffer_length, LONGLONG offset,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS file_stream::write(LPCVOID buffer, DWORD bytes_to_write,
+NTSTATUS file_stream::write(const uint8_t *buffer, DWORD bytes_to_write,
                             LONGLONG offset, bool write_to_eof, bool paging_io,
                             ULONG allocation_unit, LPDWORD bytes_written) {
   if (bytes_written == nullptr) {
@@ -524,8 +524,7 @@ void filenode::apply_data_modification_locked(uint8_t frozen_mask,
 void filenode::touch_data_modification(
     const std::atomic<uint8_t> &frozen_times_mask, bool update_last_access) {
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-  apply_data_modification_locked(
-      frozen_times_mask.load(std::memory_order_acquire), update_last_access);
+  apply_data_modification_locked(frozen_times_mask.load(), update_last_access);
 }
 
 // NTFS batches LastAccessTime updates at ~1-hour granularity; memfs updates
@@ -533,8 +532,7 @@ void filenode::touch_data_modification(
 void filenode::touch_last_access(
     const std::atomic<uint8_t> &frozen_times_mask) {
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-  if ((frozen_times_mask.load(std::memory_order_acquire) & kFreezeLastAccess) !=
-      0) {
+  if ((frozen_times_mask.load() & kFreezeLastAccess) != 0) {
     return;
   }
   times.last_access = filetimes::get_current_time();
@@ -542,7 +540,7 @@ void filenode::touch_last_access(
 
 void filenode::touch_renamed(const std::atomic<uint8_t> &frozen_times_mask) {
   std::unique_lock<std::shared_mutex> node_lock(node_mutex);
-  apply_rename_locked(frozen_times_mask.load(std::memory_order_acquire));
+  apply_rename_locked(frozen_times_mask.load());
 }
 
 void filenode::touch_directory_modified() {
@@ -608,7 +606,7 @@ NTSTATUS filenode::set_basic_information(
         attributes, basic_info.FileAttributes, is_directory);
   }
 
-  uint8_t freeze_mask = frozen_times_mask.load(std::memory_order_acquire);
+  uint8_t freeze_mask = frozen_times_mask.load();
 
   bool non_change_time_set = false;
   bool change_time_set = false;
@@ -621,7 +619,7 @@ NTSTATUS filenode::set_basic_information(
   apply_basic_time_field(basic_info.ChangeTime.QuadPart, &times.change,
                          kFreezeChange, &freeze_mask, &change_time_set);
 
-  frozen_times_mask.store(freeze_mask, std::memory_order_release);
+  frozen_times_mask.store(freeze_mask);
 
   if ((basic_info.FileAttributes != 0 || non_change_time_set) &&
       !change_time_set) {
@@ -682,7 +680,7 @@ NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
   const NTSTATUS status =
       security.update(security_information, modification, imp_token.get());
   if (status == STATUS_SUCCESS) {
-    bump_change_time_locked(frozen_times_mask.load(std::memory_order_acquire));
+    bump_change_time_locked(frozen_times_mask.load());
   }
   return status;
 }

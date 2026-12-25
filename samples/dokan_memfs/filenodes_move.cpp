@@ -146,6 +146,27 @@ NTSTATUS rename_stream_locked(filenode *node,
   return STATUS_SUCCESS;
 }
 
+// Acquires unique node_mutex, renames handle's stream, and bumps ChangeTime
+// when the rename commits. *replaced_out must outlive the caller's locks.
+NTSTATUS rename_stream_on_node(const open_handle &handle,
+                               std::wstring_view dst_stream_name,
+                               bool replace_if_existing,
+                               std::shared_ptr<file_stream> *replaced_out) {
+  filenode &node = *handle.node;
+  std::unique_lock<std::shared_mutex> node_lock(node.node_mutex);
+  if (node.delete_pending) {
+    return STATUS_ACCESS_DENIED;
+  }
+  bool renamed = false;
+  const NTSTATUS status =
+      rename_stream_locked(&node, handle.stream, dst_stream_name,
+                           replace_if_existing, replaced_out, &renamed);
+  if (status == STATUS_SUCCESS && renamed) {
+    node.bump_change_time_locked(handle.frozen_times_mask.load());
+  }
+  return status;
+}
+
 // A node rename needs an open of the node itself or of its unnamed ::$DATA
 // stream; opens of named streams can only rename streams.
 NTSTATUS check_move_source(const open_handle &handle) {
@@ -292,7 +313,7 @@ void fs_filenodes::finish_move_metadata_locked(
     // Capture pre-move CreationTime before applying any tunneled value so the
     // vacated source name records src's original CreationTime.
     src_orig_creation = src->times.creation;
-    const uint8_t frozen = frozen_times_mask.load(std::memory_order_acquire);
+    const uint8_t frozen = frozen_times_mask.load();
     if (has_tunneled_creation && (frozen & kFreezeCreation) == 0) {
       src->times.creation = tunneled_creation;
     }
@@ -317,7 +338,6 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
   if (!is_valid_stream_rename(*handle, dst_kind)) {
     return STATUS_INVALID_PARAMETER;
   }
-  const std::shared_ptr<filenode> &node = handle->node;
   // Declared before the locks so a replaced stream is destroyed after unlock.
   std::shared_ptr<file_stream> replaced_stream;
 
@@ -326,32 +346,23 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
   // FILE_TRAVERSE here because dokan3.sys expands bare stream-only targets
   // (":new") into full paths, and [MS-FSA] 2.1.5.15.12.1 does not re-traverse
   // ancestor directories for stream renames on an already-open handle.
-  std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_, std::defer_lock);
   if (full_target != nullptr) {
-    tree_lock.lock();
+    std::shared_lock<std::shared_mutex> tree_lock(tree_mutex_);
     std::shared_ptr<filenode> dst_parent;
     std::shared_ptr<filenode> dst_node;
     const NTSTATUS trav =
         traverse_locked(*full_target, exact_case, /*imp_token=*/nullptr,
                         /*bypass_traverse=*/true, &dst_parent, &dst_node);
-    if (trav != STATUS_SUCCESS || dst_node != node) {
+    if (trav != STATUS_SUCCESS || dst_node != handle->node) {
       return STATUS_INVALID_PARAMETER;
     }
+    return rename_stream_on_node(*handle, dst_stream_name, replace_if_existing,
+                                 &replaced_stream);
   }
 
-  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
-  if (node->delete_pending) {
-    return STATUS_ACCESS_DENIED;
-  }
-  bool renamed = false;
-  const NTSTATUS status =
-      rename_stream_locked(node.get(), handle->stream, dst_stream_name,
-                           replace_if_existing, &replaced_stream, &renamed);
-  if (status == STATUS_SUCCESS && renamed) {
-    node->bump_change_time_locked(
-        handle->frozen_times_mask.load(std::memory_order_acquire));
-  }
-  return status;
+  // Bare ":new" target: nothing to resolve, so tree_mutex_ is not taken.
+  return rename_stream_on_node(*handle, dst_stream_name, replace_if_existing,
+                               &replaced_stream);
 }
 
 // Moves a filenode, with its streams and FileIndex, following the non-POSIX
