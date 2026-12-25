@@ -2430,7 +2430,7 @@ typedef enum _DOKAN_RENAME_COMPLETE_PREP {
 } DOKAN_RENAME_COMPLETE_PREP;
 
 // Re-stages Consumed (with its active fence) on the already-detached IRP and
-// pins ContendedFcb (caller must hold Vcb->Resource RW) for deferred retry.
+// pins SourceFcb (caller must hold Vcb->Resource RW) for deferred retry.
 static BOOLEAN DokanTryDeferRenameOnSourceLocked(
     __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB SourceFcb,
     __in PDOKAN_PENDING_RENAME Consumed,
