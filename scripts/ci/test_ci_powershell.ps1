@@ -1269,18 +1269,91 @@ if (-not $threw -or $errMsg -notmatch 'not found') {
     throw "Import-GuestNativeHelpers missing-file case failed: threw=$threw msg='$errMsg'"
 }
 $nativeHelpersPath = (Resolve-Path 'scripts/ci/vm/GuestNativeHelpers.cs').Path
-if (-not ('TokenPrivileges' -as [type]) -or -not ('CrashTrigger' -as [type])) {
+if (-not ('TokenPrivileges' -as [type]) -or
+    -not ('CrashTrigger' -as [type]) -or
+    -not ('KernelModules' -as [type]) -or
+    -not ('PrivilegeRestoreException' -as [type])) {
     Add-Type -LiteralPath $nativeHelpersPath -CompilerOptions '-langversion:5'
 }
-foreach ($className in @('CrashTrigger', 'TokenPrivileges')) {
+foreach ($className in @('CrashTrigger', 'TokenPrivileges', 'KernelModules', 'PrivilegeRestoreException')) {
     if (-not ($className -as [type])) {
         throw "GuestNativeHelpers.cs failed to compile/expose expected type $className under -langversion:5."
     }
 }
+if ($null -eq ([KernelModules].GetMethod('GetLoadedModules', [Type]::EmptyTypes))) {
+    throw 'KernelModules must expose static GetLoadedModules().'
+}
 # Calling Import-GuestNativeHelpers once loaded is an idempotent no-op.
 Import-GuestNativeHelpers -Path $nativeHelpersPath
 
-$diagAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/collect_guest_diagnostics.ps1').Path, [ref]$null, [ref]$null)
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName 'Test-IsPrivilegeRestoreException')
+Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName 'Write-KernelModuleSnapshot')
+$modLines = New-Object 'System.Collections.Generic.List[string]'
+$modWriter = { param([string]$Line) $modLines.Add($Line) }
+$singleSnap = @(Write-KernelModuleSnapshot -Label 'single' -GetModules { @('0xfffff80001000000 0x00800000 0x12345678 ntoskrnl.exe \SystemRoot\system32\ntoskrnl.exe') } -WriteLine $modWriter)
+if ($singleSnap.Count -ne 1 -or $singleSnap[0] -notmatch 'ntoskrnl\.exe') {
+    throw "Write-KernelModuleSnapshot single-entry result mismatch: count=$($singleSnap.Count)"
+}
+$modLines.Clear()
+$snap1 = @(Write-KernelModuleSnapshot -Label 'post-install' -GetModules {
+    @(
+        '0xfffff80001000000 0x00800000 0x12345678 ntoskrnl.exe \SystemRoot\system32\ntoskrnl.exe',
+        '0xfffff80100010000 0x0007e000 0xabcdef01 dokan3.sys \SystemRoot\System32\drivers\dokan3.sys'
+    )
+} -WriteLine $modWriter)
+if ($snap1.Count -ne 2 -or $modLines.Count -ne 4 -or $modLines[0] -notmatch 'post-install, count=2') {
+    throw "Write-KernelModuleSnapshot initial output mismatch: snap=$($snap1.Count) lines=$($modLines -join ' | ')"
+}
+$modLines.Clear()
+$snapSame = @(Write-KernelModuleSnapshot -Label 'same' -Previous $snap1 -GetModules { $snap1 } -WriteLine $modWriter)
+if ($snapSame.Count -ne 2 -or $modLines.Count -ne 1 -or $modLines[0] -notmatch 'unchanged \(count=2\)') {
+    throw "Write-KernelModuleSnapshot unchanged output mismatch: $($modLines -join ' | ')"
+}
+$modLines.Clear()
+$snap2 = @(Write-KernelModuleSnapshot -Label 'post-driver_test' -Previous $snap1 -GetModules {
+    @(
+        '0xfffff80001000000 0x00800000 0x12345678 ntoskrnl.exe \SystemRoot\system32\ntoskrnl.exe',
+        '0xfffff80100090000 0x0007e000 0xabcdef01 dokan3.sys \SystemRoot\System32\drivers\dokan3.sys'
+    )
+} -WriteLine $modWriter)
+if ($snap2.Count -ne 2 -or $modLines.Count -ne 3 -or $modLines[0] -notmatch '-1/\+1' -or
+    $modLines[1] -notmatch '^- 0xfffff80100010000' -or $modLines[2] -notmatch '^\+ 0xfffff80100090000') {
+    throw "Write-KernelModuleSnapshot delta output mismatch: $($modLines -join ' | ')"
+}
+$modWarn = @()
+$snapErr = @(Write-KernelModuleSnapshot -Label 'err' -Previous $snap2 -GetModules { throw 'access denied' } -WriteLine $modWriter -WarningVariable modWarn -WarningAction SilentlyContinue)
+if ($snapErr.Count -ne 2 -or $modWarn.Count -ne 1 -or "$($modWarn[0])" -notmatch 'access denied') {
+    throw "Write-KernelModuleSnapshot error fallback mismatch: count=$($snapErr.Count) warn=$($modWarn -join '; ')"
+}
+$modWarn = @()
+$snapEmpty = @(Write-KernelModuleSnapshot -Label 'empty' -Previous $snap2 -GetModules { @() } -WriteLine $modWriter -WarningVariable modWarn -WarningAction SilentlyContinue)
+if ($snapEmpty.Count -ne 2 -or $modWarn.Count -ne 1 -or "$($modWarn[0])" -notmatch 'zero entries') {
+    throw "Write-KernelModuleSnapshot empty fallback mismatch: count=$($snapEmpty.Count) warn=$($modWarn -join '; ')"
+}
+foreach ($wrapRestore in @($false, $true)) {
+    $modWarn = @()
+    $restoreThrew = $false
+    $restoreMsg = ''
+    try {
+        $null = @(Write-KernelModuleSnapshot -Label 'restore-fail' -Previous $snap2 -GetModules {
+            $inner = [PrivilegeRestoreException]::new('Failed to restore SeDebugPrivilege.', [System.ComponentModel.Win32Exception]::new(1300))
+            if ($wrapRestore) {
+                throw [System.Management.Automation.MethodInvocationException]::new('Exception calling "GetLoadedModules": restore failed', $inner)
+            }
+            throw $inner
+        } -WriteLine $modWriter -WarningVariable modWarn -WarningAction SilentlyContinue)
+    } catch {
+        $restoreThrew = $true
+        $restoreMsg = $_.Exception.Message
+    }
+    if (-not $restoreThrew -or $modWarn.Count -ne 0 -or $restoreMsg -notmatch 'restore') {
+        throw "Write-KernelModuleSnapshot must rethrow PrivilegeRestoreException (wrapped=$wrapRestore): threw=$restoreThrew warn=$($modWarn.Count) msg='$restoreMsg'"
+    }
+}
+
+$diagPath = (Resolve-Path 'scripts/ci/vm/collect_guest_diagnostics.ps1').Path
+$diagText = Get-Content -LiteralPath $diagPath -Raw
+$diagAst = [System.Management.Automation.Language.Parser]::ParseFile($diagPath, [ref]$null, [ref]$null)
 $hasMissingDumpSwitch = $null -ne $diagAst.ParamBlock -and ($diagAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MissingDumpOnly' })
 if (-not $hasMissingDumpSwitch) {
     throw 'collect_guest_diagnostics.ps1 must declare the -MissingDumpOnly switch parameter.'
@@ -1292,6 +1365,229 @@ $hasMissingDumpFn = $null -ne $diagAst.Find({
 }, $true)
 if (-not $hasMissingDumpFn) {
     throw 'collect_guest_diagnostics.ps1 must define Write-MissingDumpDiagnostics.'
+}
+if ($diagText -match "['""]SaveDump['""]") {
+    throw "collect_guest_diagnostics.ps1 must not query unregistered 'SaveDump' (use 'Save Dump')."
+}
+$hasProviderHashtable = $null -ne $diagAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.HashtableAst] -and
+    $n.Extent.Text -match '\bProviderName\b'
+}, $true)
+if ($hasProviderHashtable) {
+    throw 'collect_guest_diagnostics.ps1 must query providers via -FilterXPath, not -FilterHashtable ProviderName.'
+}
+$dumpStackFn = $diagAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Write-DumpStackLogs'
+}, $true)
+if ($null -eq $dumpStackFn -or
+    $dumpStackFn.Extent.Text -notmatch 'Get-ChildItem\s+-LiteralPath\b[^\r\n]*-Filter\b') {
+    throw 'Write-DumpStackLogs must enumerate with Get-ChildItem -LiteralPath ... -Filter so PS 5.1 finds locked DumpStack.log.tmp.'
+}
+
+foreach ($diagFn in @(
+    'Format-KernelPower41EventData',
+    'Write-FormattedDiagEvent',
+    'Format-RegistryValue',
+    'Write-RegistryValuesSummary',
+    'Read-BoundedTextFile',
+    'Write-MinidumpDirListing',
+    'Write-DumpStackLogs',
+    'Write-CrashDumpSystemEvents',
+    'Write-CrashdumpOperationalEvents'
+)) {
+    Invoke-Expression (Import-AstFunction -FilePath $diagPath -FunctionName $diagFn)
+}
+
+$kp41 = [pscustomobject]@{
+    TimeCreated      = [DateTime]::SpecifyKind([DateTime]'2026-12-25T02:40:18Z', [DateTimeKind]::Utc)
+    Id               = 41
+    LevelDisplayName = 'Critical'
+    ProviderName     = 'Microsoft-Windows-Kernel-Power'
+    Message          = 'Unexpected reboot.'
+}
+$kp41 | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+    '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="BugcheckCode">209</Data><Data Name="BugcheckParameter1">0xffffad0da0c8f318</Data></EventData></Event>'
+}
+$kp41Out = @(Write-FormattedDiagEvent -EventRecord $kp41)
+if ($kp41Out.Count -ne 2 -or $kp41Out[1] -ne '  EventData: BugcheckCode=209 BugcheckParameter1=0xffffad0da0c8f318') {
+    throw "Kernel-Power 41 EventData formatting mismatch: $($kp41Out -join ' | ')"
+}
+$kp41Bad = [pscustomobject]@{ Id = 41; ProviderName = 'Microsoft-Windows-Kernel-Power' }
+$kp41Bad | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<not-xml' }
+if ((Format-KernelPower41EventData -EventRecord $kp41Bad) -notmatch 'EventData parse error') {
+    throw 'Format-KernelPower41EventData must report malformed XML without throwing.'
+}
+$kp41NoData = [pscustomobject]@{ Id = 41; ProviderName = 'Microsoft-Windows-Kernel-Power' }
+$kp41NoData | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System/></Event>' }
+if ((Format-KernelPower41EventData -EventRecord $kp41NoData) -ne '') {
+    throw 'Format-KernelPower41EventData must return empty string when EventData is absent.'
+}
+$otherEv = [pscustomobject]@{
+    TimeCreated      = [DateTime]::SpecifyKind([DateTime]'2026-12-25T02:40:19Z', [DateTimeKind]::Utc)
+    Id               = 46
+    LevelDisplayName = 'Error'
+    ProviderName     = 'volmgr'
+    Message          = 'Crash dump initialization failed.'
+}
+if ((Format-KernelPower41EventData -EventRecord $otherEv) -ne '') {
+    throw 'Format-KernelPower41EventData must ignore non-Kernel-Power-41 events.'
+}
+
+$seenXPaths = New-Object 'System.Collections.Generic.List[string]'
+$sysEvOut = @(Write-CrashDumpSystemEvents -Providers @('volmgr', 'Save Dump', 'BrokenProv', 'Microsoft-Windows-Kernel-Power') -QueryEvents {
+    param([string]$LogName, [string]$XPath, [int]$Limit)
+    $seenXPaths.Add("$LogName|$XPath|$Limit")
+    if ($XPath -like "*'volmgr'*") { return $otherEv }
+    if ($XPath -like "*'Save Dump'*") {
+        $rec = New-Object System.Management.Automation.ErrorRecord (
+            (New-Object System.Exception 'No events were found.'),
+            'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+            [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+            $null
+        )
+        throw $rec
+    }
+    if ($XPath -like "*'BrokenProv'*") { throw [System.InvalidOperationException]::new('boom') }
+    return $kp41
+})
+if ($seenXPaths.Count -ne 4 -or $seenXPaths[1] -ne "System|*[System[Provider[@Name='Save Dump']]]|25") {
+    throw "Write-CrashDumpSystemEvents XPath mismatch: $($seenXPaths -join ' ; ')"
+}
+$sysEvJoined = $sysEvOut -join "`n"
+if ($sysEvJoined -notmatch '\[event query error\] Provider=BrokenProv: boom' -or
+    $sysEvJoined -match 'Save Dump' -or
+    $sysEvOut.Count -ne 4 -or
+    $sysEvOut[1] -notmatch 'Id=46' -or
+    $sysEvOut[2] -notmatch 'Id=41' -or
+    $sysEvOut[3] -notmatch 'BugcheckCode=209') {
+    throw "Write-CrashDumpSystemEvents output mismatch: $sysEvJoined"
+}
+$defaultXPaths = New-Object 'System.Collections.Generic.List[string]'
+$sysEvNone = @(Write-CrashDumpSystemEvents -QueryEvents {
+    param($L, $X, $N)
+    $defaultXPaths.Add("$L|$X|$N")
+    @()
+})
+$expectedDefaultXPaths = @(
+    "System|*[System[Provider[@Name='volmgr']]]|25",
+    "System|*[System[Provider[@Name='Save Dump']]]|25",
+    "System|*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting']]]|25",
+    "System|*[System[Provider[@Name='Microsoft-Windows-Kernel-Power']]]|25"
+)
+if (($defaultXPaths -join ';') -ne ($expectedDefaultXPaths -join ';')) {
+    throw "Write-CrashDumpSystemEvents default providers mismatch: $($defaultXPaths -join ' ; ')"
+}
+if ($sysEvNone.Count -ne 1 -or $sysEvNone[0] -ne 'Crash-dump System events: (none)') {
+    throw "Write-CrashDumpSystemEvents empty mismatch: $($sysEvNone -join ' | ')"
+}
+
+$opMissing = @(Write-CrashdumpOperationalEvents -GetLogInfo {
+    $rec = New-Object System.Management.Automation.ErrorRecord (
+        (New-Object System.Exception 'Not found'),
+        'NoMatchingLogsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+        [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+        $null
+    )
+    throw $rec
+})
+if ($opMissing[0] -ne 'Microsoft-Windows-Crashdump/Operational: (not present)') {
+    throw "Write-CrashdumpOperationalEvents missing mismatch: $($opMissing -join ' | ')"
+}
+$opDisabled = @(Write-CrashdumpOperationalEvents -GetLogInfo { [pscustomobject]@{ IsEnabled = $false } })
+if ($opDisabled[0] -ne 'Microsoft-Windows-Crashdump/Operational: (disabled)') {
+    throw "Write-CrashdumpOperationalEvents disabled mismatch: $($opDisabled -join ' | ')"
+}
+$opEvents = @(Write-CrashdumpOperationalEvents -GetLogInfo { [pscustomobject]@{ IsEnabled = $true } } -QueryEvents { param($N, $L) @($otherEv) })
+if ($opEvents.Count -ne 2 -or $opEvents[0] -notmatch '\(1 event\(s\)\)' -or $opEvents[1] -notmatch 'Id=46') {
+    throw "Write-CrashdumpOperationalEvents events mismatch: $($opEvents -join ' | ')"
+}
+$opNone = @(Write-CrashdumpOperationalEvents -GetLogInfo { [pscustomobject]@{ IsEnabled = $true } } -QueryEvents {
+    $rec = New-Object System.Management.Automation.ErrorRecord (
+        (New-Object System.Exception 'No events'),
+        'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+        [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+        $null
+    )
+    throw $rec
+})
+if ($opNone[0] -ne 'Microsoft-Windows-Crashdump/Operational: (none)') {
+    throw "Write-CrashdumpOperationalEvents empty mismatch: $($opNone -join ' | ')"
+}
+$opErr = @(Write-CrashdumpOperationalEvents -GetLogInfo { [pscustomobject]@{ IsEnabled = $true } } -QueryEvents { throw 'denied' })
+if ($opErr[0] -ne 'Microsoft-Windows-Crashdump/Operational: (query error: denied)') {
+    throw "Write-CrashdumpOperationalEvents error mismatch: $($opErr -join ' | ')"
+}
+
+$longBytes = New-Object byte[] 40
+$longBytes[0] = 0xAB
+$longBytes[1] = 0x0F
+$fakeReg = [pscustomobject]@{
+    CrashDumpEnabled = 2
+    PagingFiles      = [string[]]@('C:\pagefile.sys 2048 4096')
+    DumpFilters      = @('dumpfve.sys', 'custom.sys')
+    EmptyMulti       = @()
+    RawBin           = $longBytes
+    EmptyBin         = [byte[]]@()
+    PSPath           = 'ignored'
+}
+$regNamed = @(Write-RegistryValuesSummary -Label 'CrashControl' -Path 'HKLM:\fake' -Names @('CrashDumpEnabled', 'PagingFiles', 'DumpFilters', 'EmptyMulti', 'RawBin', 'EmptyBin', 'Missing') -GetProps { $fakeReg })
+if ($regNamed[0] -notmatch 'CrashDumpEnabled=2 PagingFiles=\[C:\\pagefile\.sys 2048 4096\] DumpFilters=\[dumpfve\.sys; custom\.sys\] EmptyMulti=\[\] RawBin=0xab0f0{60}\.\.\.\(40B\) EmptyBin=<empty> Missing=<unset>') {
+    throw "Write-RegistryValuesSummary named mismatch: $($regNamed[0])"
+}
+$regSingle = @(Write-RegistryValuesSummary -Label 'One' -Path 'HKLM:\fake' -Names @('CrashDumpEnabled') -GetProps { $fakeReg })
+if ($regSingle[0] -ne 'One: CrashDumpEnabled=2') {
+    throw "Write-RegistryValuesSummary single-key mismatch: $($regSingle[0])"
+}
+$regAll = @(Write-RegistryValuesSummary -Label 'LastCrashdump' -Path 'HKLM:\fake' -GetProps { [pscustomobject]@{ Z = 1; A = 2; PSPath = 'x'; PSProvider = 'y' } })
+if ($regAll[0] -ne 'LastCrashdump: A=2 Z=1') {
+    throw "Write-RegistryValuesSummary all-keys mismatch: $($regAll[0])"
+}
+$regNone = @(Write-RegistryValuesSummary -Label 'LastCrashdump' -Path 'HKLM:\fake' -GetProps { $null })
+if ($regNone[0] -ne 'LastCrashdump: (none)') {
+    throw "Write-RegistryValuesSummary missing mismatch: $($regNone[0])"
+}
+
+$miniDir = Join-Path -Path $workDir -ChildPath 'Minidump'
+New-Item -ItemType Directory -Force -Path $miniDir | Out-Null
+[System.IO.File]::WriteAllBytes((Join-Path -Path $miniDir -ChildPath '122526-01.dmp'), [byte[]]@(1, 2, 3, 4))
+$dsLog = Join-Path -Path $workDir -ChildPath 'DumpStack.log'
+$dsLines = (1..65 | ForEach-Object { "line $_" }) -join "`r`n"
+$dsBytes = [System.Text.Encoding]::UTF8.GetBytes($dsLines) + (New-Object byte[] 128)
+[System.IO.File]::WriteAllBytes($dsLog, $dsBytes)
+$dsUtf16 = Join-Path -Path $workDir -ChildPath 'DumpStack.log.u16'
+$u16Bytes = [byte[]]@(0xFF, 0xFE) + [System.Text.Encoding]::Unicode.GetBytes("utf16 ok`r`n")
+[System.IO.File]::WriteAllBytes($dsUtf16, $u16Bytes)
+$artOut = @(
+    Write-MinidumpDirListing -MinidumpDirs @($miniDir, "$miniDir/", $miniDir.ToUpperInvariant(), (Join-Path -Path $workDir -ChildPath 'NoSuchMini'))
+    Write-DumpStackLogs -DumpStackDir $workDir -DumpStackFilter 'DumpStack.log*'
+)
+$artJoined = $artOut -join "`n"
+if (@($artOut | Where-Object { $_ -match '^Minidump: .*122526-01\.dmp Size=4 ' }).Count -ne 1 -or
+    @($artOut | Where-Object { $_ -match '^MinidumpDir ' }).Count -ne 1 -or
+    $artJoined -notmatch 'NoSuchMini: \(none\)' -or
+    $artJoined -notmatch 'showing last 60 of 65 lines read' -or
+    $artJoined -match '(?m)^  line 5$' -or
+    $artJoined -notmatch '(?m)^  line 6$' -or
+    $artJoined -notmatch '(?m)^  line 65$' -or
+    $artJoined -notmatch '(?m)^  utf16 ok$') {
+    throw "Minidump/DumpStack listing output mismatch: $artJoined"
+}
+$dsBounded = Join-Path -Path $workDir -ChildPath 'bounded_utf8bom.log'
+$boundedBytes = [byte[]]@(0xEF, 0xBB, 0xBF) + [System.Text.Encoding]::UTF8.GetBytes(('A' * 20) + "`r`nBEYOND_BYTE_CAP`r`n")
+[System.IO.File]::WriteAllBytes($dsBounded, $boundedBytes)
+$boundedOut = @(Read-BoundedTextFile -Path $dsBounded -MaxBytes 25 -MaxLineChars 10)
+if ($boundedOut.Count -ne 2 -or
+    $boundedOut[0] -ne ('  ... (read first 25 of {0} bytes)' -f $boundedBytes.Length) -or
+    $boundedOut[1] -ne '  AAAAAAAAAA...' -or
+    ($boundedOut -join "`n") -match 'BEYOND') {
+    throw "Read-BoundedTextFile byte/char/BOM truncation mismatch: $($boundedOut -join ' | ')"
+}
+$artEmpty = @(Write-DumpStackLogs -DumpStackDir $workDir -DumpStackFilter 'NoDumpStack*')
+if ($artEmpty.Count -ne 1 -or $artEmpty[0] -ne 'DumpStack: (none)') {
+    throw "Write-DumpStackLogs empty mismatch: $($artEmpty -join ' | ')"
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
