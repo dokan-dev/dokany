@@ -716,6 +716,30 @@ void WaitBrieflyForServiceStop(SC_HANDLE svc) {
   }
 }
 
+void RequestDriverServiceStop(SC_HANDLE svc, const std::wstring &service_name) {
+  SERVICE_STATUS status = {};
+  if (!QueryServiceStatus(svc, &status) ||
+      status.dwCurrentState == SERVICE_STOPPED) {
+    return;
+  }
+  if (status.dwCurrentState == SERVICE_STOP_PENDING) {
+    WaitBrieflyForServiceStop(svc);
+    return;
+  }
+  if (ControlService(svc, SERVICE_CONTROL_STOP, &status)) {
+    if (status.dwCurrentState != SERVICE_STOPPED) {
+      WaitBrieflyForServiceStop(svc);
+    }
+    return;
+  }
+  DWORD err = GetLastError();
+  if (err != ERROR_SERVICE_NOT_ACTIVE) {
+    WcaLog(LOGMSG_STANDARD,
+           "StopAndDeleteDriverService: ControlService(%ls, STOP) (%lu).",
+           service_name.c_str(), err);
+  }
+}
+
 HRESULT StopAndDeleteDriverService(const std::wstring &service_name) {
   ScopedScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
   if (!scm.IsValid()) {
@@ -739,25 +763,7 @@ HRESULT StopAndDeleteDriverService(const std::wstring &service_name) {
     return HRESULT_FROM_WIN32(err);
   }
 
-  SERVICE_STATUS status = {};
-  if (QueryServiceStatus(svc.Get(), &status)) {
-    if (status.dwCurrentState == SERVICE_STOP_PENDING) {
-      WaitBrieflyForServiceStop(svc.Get());
-    } else if (status.dwCurrentState != SERVICE_STOPPED) {
-      if (ControlService(svc.Get(), SERVICE_CONTROL_STOP, &status)) {
-        if (status.dwCurrentState != SERVICE_STOPPED) {
-          WaitBrieflyForServiceStop(svc.Get());
-        }
-      } else {
-        DWORD err = GetLastError();
-        if (err != ERROR_SERVICE_NOT_ACTIVE) {
-          WcaLog(LOGMSG_STANDARD,
-                 "StopAndDeleteDriverService: ControlService(%ls, STOP) (%lu).",
-                 service_name.c_str(), err);
-        }
-      }
-    }
-  }
+  RequestDriverServiceStop(svc.Get(), service_name);
 
   if (!DeleteService(svc.Get())) {
     DWORD err = GetLastError();
@@ -840,20 +846,23 @@ UINT __stdcall ExecuteInstallRollback(MSIHANDLE hInstall) {
   }
 
   std::wstring raw_data;
-  if (SUCCEEDED(GetMsiProperty(hInstall, L"CustomActionData", &raw_data))) {
-    ActionParams params;
-    if (ParseCustomActionData(raw_data, &params)) {
-      RemoveDriverEventLog(ToLowerAscii(params.service_name));
-      RemoveNetworkProviderRegistration(params.service_name);
-      if (!IsServiceMarkedForDelete(params.service_name)) {
-        HRESULT rb_hr = StopAndDeleteDriverService(params.service_name);
-        if (FAILED(rb_hr)) {
-          WcaLog(LOGMSG_STANDARD,
-                 "Rollback StopAndDeleteDriverService returned 0x%08lx "
-                 "(ignored).",
-                 rb_hr);
-        }
-      }
+  if (FAILED(GetMsiProperty(hInstall, L"CustomActionData", &raw_data))) {
+    return WcaFinalize(ERROR_SUCCESS);
+  }
+  ActionParams params;
+  if (!ParseCustomActionData(raw_data, &params)) {
+    return WcaFinalize(ERROR_SUCCESS);
+  }
+
+  RemoveDriverEventLog(ToLowerAscii(params.service_name));
+  RemoveNetworkProviderRegistration(params.service_name);
+  if (!IsServiceMarkedForDelete(params.service_name)) {
+    HRESULT rb_hr = StopAndDeleteDriverService(params.service_name);
+    if (FAILED(rb_hr)) {
+      WcaLog(LOGMSG_STANDARD,
+             "Rollback StopAndDeleteDriverService returned 0x%08lx "
+             "(ignored).",
+             rb_hr);
     }
   }
 

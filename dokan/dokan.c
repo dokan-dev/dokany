@@ -984,6 +984,10 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     return DOKAN_DRIVER_INSTALL_ERROR;
   }
 
+  PTP_WORK_CALLBACK ioCallback = &DispatchDedicatedIoCallback;
+  if (dokanInstance->AllowIpcBatching) {
+    ioCallback = &DispatchBatchIoCallback;
+  }
   for (DWORD x = 0; x < mainPullThreadCount; ++x) {
     PDOKAN_IO_EVENT ioEvent = PopIoEventBuffer();
     if (!ioEvent) {
@@ -992,9 +996,7 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
       return DOKAN_MOUNT_ERROR;
     }
     ioEvent->DokanInstance = dokanInstance;
-    QueueIoEvent(ioEvent, dokanInstance->AllowIpcBatching
-                              ? DispatchBatchIoCallback
-                              : DispatchDedicatedIoCallback);
+    QueueIoEvent(ioEvent, ioCallback);
   }
 
   if (!DokanMount(dokanInstance, DokanOptions)) {
@@ -1204,38 +1206,37 @@ BOOL SendReleaseIRP(LPCWSTR DeviceName) {
 }
 
 BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint) {
-  if (MountPoint != NULL) {
-    size_t length = wcslen(MountPoint);
-    if (length > 0) {
-      ULONG returnedLength;
-      ULONG inputLength = sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) +
-                          (MAX_PATH * sizeof(WCHAR));
-      PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint = malloc(inputLength);
-
-      if (szMountPoint != NULL) {
-        ZeroMemory(szMountPoint, inputLength);
-        szMountPoint->MaximumLength = MAX_PATH * sizeof(WCHAR);
-        szMountPoint->Length = (USHORT)(length * sizeof(WCHAR));
-        CopyMemory(szMountPoint->Buffer, MountPoint, szMountPoint->Length);
-
-        DbgPrintW(L"Send global Release for %s\n", MountPoint);
-
-        if (!SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_RELEASE,
-                          szMountPoint, inputLength, NULL, 0,
-                          &returnedLength)) {
-
-          DbgPrintW(L"Failed to unmount: %s\n", MountPoint);
-          free(szMountPoint);
-          return FALSE;
-        }
-
-        free(szMountPoint);
-        return TRUE;
-      }
-    }
+  if (MountPoint == NULL) {
+    return FALSE;
+  }
+  size_t length = wcslen(MountPoint);
+  if (length == 0 || length > MAX_PATH) {
+    return FALSE;
+  }
+  ULONG returnedLength = 0;
+  ULONG inputLength =
+      sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) + (MAX_PATH * sizeof(WCHAR));
+  PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint = malloc(inputLength);
+  if (szMountPoint == NULL) {
+    return FALSE;
   }
 
-  return FALSE;
+  ZeroMemory(szMountPoint, inputLength);
+  szMountPoint->MaximumLength = MAX_PATH * sizeof(WCHAR);
+  szMountPoint->Length = (USHORT)(length * sizeof(WCHAR));
+  CopyMemory(szMountPoint->Buffer, MountPoint, szMountPoint->Length);
+
+  DbgPrintW(L"Send global Release for %s\n", MountPoint);
+
+  if (!SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_RELEASE, szMountPoint,
+                    inputLength, NULL, 0, &returnedLength)) {
+    DbgPrintW(L"Failed to unmount: %s\n", MountPoint);
+    free(szMountPoint);
+    return FALSE;
+  }
+
+  free(szMountPoint);
+  return TRUE;
 }
 
 int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {

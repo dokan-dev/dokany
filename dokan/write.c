@@ -53,6 +53,20 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
       WriteEventContextLength, buffer, NULL);
 }
 
+static VOID ReleaseExtraWriteIoBatch(PDOKAN_IO_BATCH WriteIoBatch,
+                                     const DOKAN_IO_BATCH *OriginalIoBatch) {
+  if (WriteIoBatch == OriginalIoBatch) {
+    return;
+  }
+  // Heap batches from SendWriteRequest leave EventContextBatchCount
+  // uninitialized, so they must bypass PushIoBatchBuffer's refcount decrement.
+  if (WriteIoBatch->PoolAllocated) {
+    PushIoBatchBuffer(WriteIoBatch);
+  } else {
+    FreeIoBatchBuffer(WriteIoBatch);
+  }
+}
+
 VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   PDOKAN_IO_BATCH writeIoBatch = IoEvent->IoBatch;
   PEVENT_CONTEXT writeEventContext = IoEvent->EventContext;
@@ -94,13 +108,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
                  "EventContext had been destoryed. Status = %X. \n",
                  error, IoEvent->EventResult->Status);
       }
-      if (writeIoBatch != IoEvent->IoBatch) {
-        if (writeIoBatch->PoolAllocated) {
-          PushIoBatchBuffer(writeIoBatch);
-        } else {
-          FreeIoBatchBuffer(writeIoBatch);
-        }
-      }
+      ReleaseExtraWriteIoBatch(writeIoBatch, IoEvent->IoBatch);
       DokanFilenameStringRelease(fileName);
       EventCompletion(IoEvent);
       return;
@@ -130,13 +138,7 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
         writeEventContext->Operation.Write.ByteOffset.QuadPart + writtenLength;
   }
 
-  if (writeIoBatch != IoEvent->IoBatch) {
-    if (writeIoBatch->PoolAllocated) {
-      PushIoBatchBuffer(writeIoBatch);
-    } else {
-      FreeIoBatchBuffer(writeIoBatch);
-    }
-  }
+  ReleaseExtraWriteIoBatch(writeIoBatch, IoEvent->IoBatch);
 
   DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
