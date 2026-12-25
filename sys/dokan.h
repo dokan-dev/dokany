@@ -349,6 +349,10 @@ typedef struct _DokanDiskControlBlock {
 
   // Pending IRPs
   IRP_LIST PendingIrp;
+  // Canceled or timed-out POSIX node-replacing renames (DOKAN_PENDING_RENAME)
+  // retained until their late user-mode reply arrives, ExpireTickCount passes,
+  // or DokanEventRelease drains them. Guarded by PendingIrp.ListLock.
+  LIST_ENTRY OrphanedPosixRenames;
   // Pending IRPs waiting to be dispatched to userland
   IRP_LIST NotifyEvent;
   // Cancel-safe LIFO queue for pended FSCTL_EVENT_PROCESS_N_PULL IRPs and its
@@ -616,6 +620,23 @@ typedef struct _DokanVolumeControlBlock {
   // skip alternate-stream eviction in O(1) when no stream FCBs are resident.
   ULONG StreamFcbCount;
 
+  // Strict leaf ERESOURCE guarding ActivePosixRenames and
+  // ActivePosixRenameBytes (lock order: Vcb->Resource -> Fcb->MainResource ->
+  // Vcb->PosixRenameResource; never held across waits, I/O, or any other lock).
+  // Kept as an ERESOURCE rather than a spinlock so case-insensitive
+  // RtlEqualUnicodeString runs at PASSIVE_LEVEL.
+  ERESOURCE PosixRenameResource;
+  // Active in-flight (and orphaned awaiting late reply) POSIX node-replacing
+  // rename destination fences (DOKAN_POSIX_RENAME_FENCE).
+  LIST_ENTRY ActivePosixRenames;
+  // Count of entries in ActivePosixRenames; mutated via Interlocked* under
+  // PosixRenameResource RW and read via ReadAcquire for an O(1) lock-free fast
+  // path on IRP_MJ_CREATE when zero.
+  volatile LONG ActivePosixRenameCount;
+  // Sum of DestName.Length bytes across ActivePosixRenames (guarded by
+  // PosixRenameResource RW).
+  SIZE_T ActivePosixRenameBytes;
+
   // NotifySync is used by notify directory change
   PNOTIFY_SYNC NotifySync;
   LIST_ENTRY DirNotifyList;
@@ -748,6 +769,11 @@ typedef struct _DokanFileControlBlock {
   // currently pending in user mode (not yet counted in UncleanCount and not
   // including parked pre-admission oplock retries).
   LONG PendingCreateCount;
+  // NotificationEvent signaled iff PendingCreateCount == 0. Cleared on 0 -> 1
+  // and set on 1 -> 0 strictly under DokanFCBLockRW(Fcb) so POSIX
+  // node-replacing renames can drain already-admitted creates on the target
+  // without holding any ERESOURCE.
+  KEVENT PendingCreateDoneEvent;
   // Locking: Transitions (and paired OverwriteDoneEvent clear/set) are guarded
   // by leaf OverwriteEventLock; increments also hold DokanFCBLockRW(Fcb) so
   // SyncTypeCreateSection cannot slip between section check/purge and
@@ -851,12 +877,32 @@ typedef struct _DokanFileControlBlock {
   // Writes are guarded by Vcb->Resource exclusive (and, for a live conflicting
   // rename target, also Fcb->MainResource exclusive via
   // DokanDetachConflictingRenameTargetLocked so displacement serializes
-  // against DokanDispatchCreate; stale descendant/ADS FCBs are removed and
-  // detached without acquiring Fcb->MainResource so rename completion on a
-  // pull thread cannot block on a candidate MainResource held across a
-  // user-mode round trip such as NtCreateSection or CcFlushCache); published
-  // via WriteRelease8 and read outside Vcb->Resource via ReadAcquire8.
+  // against DokanDispatchCreate and DokanExecuteCleanup; contended POSIX
+  // node-replacing targets defer off the pull thread and fall back to lock-free
+  // publication on non-directory/unwatched FCBs only after bounded retries;
+  // stale descendant/ADS FCBs without armed directory-change waiters are
+  // removed and detached without acquiring Fcb->MainResource so rename
+  // completion on a pull thread cannot block on a candidate MainResource held
+  // across a user-mode round trip such as NtCreateSection or CcFlushCache);
+  // published via WriteRelease8 and read outside Vcb->Resource via
+  // ReadAcquire8.
   BOOLEAN ReplacedByRename;
+  // TRUE once dokan3.sys processes a successful FileRenameInformationEx node
+  // rename reply with FILE_RENAME_REPLACE_IF_EXISTS |
+  // FILE_RENAME_POSIX_SEMANTICS that displaces this FCB (or a live
+  // alternate-stream FCB under the replaced destination path). Distinct from
+  // DOKAN_FCB_STATE_DELETE_PENDING so DokanDispatchCleanup dispatched after
+  // this flag is published omits DOKAN_DELETE_ON_CLOSE for the old path (a
+  // Cleanup dispatched earlier, or after a canceled/timed-out rename, can still
+  // carry DOKAN_DELETE_ON_CLOSE), and distinct from ReplacedByRename so
+  // OOM-detached, RenameOutcomeUnknown, and evicted source-ADS FCBs remain
+  // renameable. Sticky for the FCB's lifetime and always implies
+  // ReplacedByRename == TRUE. Written via WriteRelease8 under Vcb->Resource
+  // exclusive (plus Fcb->MainResource exclusive for the base target except on
+  // the bounded-retry contended non-directory fallback, and for watched
+  // directory-index aliases; without Fcb->MainResource for regular displaced
+  // destination ADS FCBs); read via DokanFCBIsPosixUnlinked (ReadAcquire8).
+  BOOLEAN PosixUnlinked;
   // TRUE once DokanCompleteCleanup has executed the confirmed user-mode final
   // delete cleanup for this FCB (even if concurrent cleanups complete out of
   // order while UncleanCount is still > 0). Protected by DokanFCBLockRW(Fcb)
@@ -875,7 +921,7 @@ typedef struct _DokanFileControlBlock {
   // if a STATUS_SUCCESS rename completion finds a missing staged rename buffer.
   // Written lock-free via WriteRelease8 at <= DISPATCH_LEVEL without holding
   // any ERESOURCE; read via ReadAcquire8 in DokanGetFCB,
-  // DokanScheduleFcbForGarbageCollection, DokanIsFcbDetachedOrUnlinked, and
+  // DokanScheduleFcbForGarbageCollection, DokanFCBIsDetachedOrUnlinked, and
   // DokanHasOpenDescendantFcb so subsequent or retried opens of the old path
   // detach this FCB and allocate a fresh one instead of aliasing
   // SectionObjectPointers or colliding on FILE_CREATE, while an active
@@ -921,6 +967,19 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in_opt const UNICODE_STRING *ObjectName,
                                     __in const void *ObjectPointer);
 
+static __inline BOOLEAN DokanResourceTryLockRW(__in PERESOURCE Resource) {
+  KeEnterCriticalRegion();
+  if (ExAcquireResourceExclusiveLite(Resource, FALSE)) {
+    return TRUE;
+  }
+  KeLeaveCriticalRegion();
+  return FALSE;
+}
+
+BOOLEAN DokanResourceTryLockRWWithDebugInfo(
+    __in PERESOURCE Resource, __in PDokanResourceDebugInfo DebugInfo,
+    __in const char *Site);
+
 VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
                                       __in PDokanResourceDebugInfo DebugInfo);
 
@@ -946,6 +1005,17 @@ VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
       DokanResourceLockRW((fcb)->AdvancedFCBHeader.Resource);                 \
     }                                                                         \
   } while (0)
+
+static __inline BOOLEAN DokanFCBTryLockRWAt(__in PDokanFCB Fcb,
+                                            __in const char *Site) {
+  if (DokanLockDebugEnabled(Fcb->Vcb->Dcb)) {
+    return DokanResourceTryLockRWWithDebugInfo(Fcb->AdvancedFCBHeader.Resource,
+                                               &Fcb->ResourceDebugInfo, Site);
+  }
+  return DokanResourceTryLockRW(Fcb->AdvancedFCBHeader.Resource);
+}
+
+#define DokanFCBTryLockRW(fcb) DokanFCBTryLockRWAt((fcb), DokanCallSiteID)
 
 #define DokanFCBLockRO(fcb)                                                    \
   do {                                                                         \
@@ -1136,6 +1206,9 @@ static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
     Ccb->PendingCreateCounted = FALSE;
     ASSERT(Ccb->Fcb->PendingCreateCount > 0);
     --Ccb->Fcb->PendingCreateCount;
+    if (Ccb->Fcb->PendingCreateCount == 0) {
+      KeSetEvent(&Ccb->Fcb->PendingCreateDoneEvent, IO_NO_INCREMENT, FALSE);
+    }
     DokanUpdateFcbOpenOrPendingCreateLocked(Ccb->Fcb);
   }
 }
@@ -1325,7 +1398,9 @@ typedef struct _IRP_ENTRY {
   // DokanFreeIrpEntry.
   PEVENT_INFORMATION EventInfo;
   // Pre-allocated work item for PASSIVE_LEVEL cancellation cleanup of
-  // IRP_MJ_CREATE and IRP_MJ_CLEANUP IRPs (freed by DokanFreeIrpEntry if
+  // IRP_MJ_CREATE, IRP_MJ_CLEANUP, and POSIX node-replacing
+  // IRP_MJ_SET_INFORMATION rename IRPs (also reused for contended POSIX rename
+  // completion and expired-orphan cleanup; freed by DokanFreeIrpEntry if
   // unused).
   PIO_WORKITEM CancelWorkItem;
   // TRUE while this IRP_ENTRY holds a reference on
@@ -1591,21 +1666,70 @@ AllocateEventContext(__in PREQUEST_CONTEXT RequestContext,
 
 VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
 
+#define DOKAN_MAX_ACTIVE_POSIX_RENAMES 512L
+#define DOKAN_MAX_ACTIVE_POSIX_RENAME_BYTES (4u * 1024u * 1024u)
+#define DOKAN_POSIX_RENAME_FENCE_WAIT_LIMIT 64u
+
+// Refcounted destination-key fence serializing IRP_MJ_CREATE (and concurrent
+// POSIX node-replacing renames) on DestName and its alternate streams against
+// an in-flight (or orphaned, awaiting late reply) POSIX node-replacing rename
+// without holding any ERESOURCE across user-mode IPC.
+typedef struct _DOKAN_POSIX_RENAME_FENCE {
+  LIST_ENTRY ListEntry;
+  PDokanVCB Vcb;
+  // Non-owning view into the owning DOKAN_PENDING_RENAME::Buffer (or the
+  // renamed FCB's FileName.Buffer while Vcb->Resource RW is still held); read
+  // solely under Vcb->PosixRenameResource while Active is TRUE.
+  UNICODE_STRING DestName;
+  KEVENT DoneEvent;
+  volatile LONG RefCount;
+  BOOLEAN Active;
+  // Set via WriteRelease8 when orphaned by DokanTimeoutThread expiry (never on
+  // caller-initiated cancel) so a new POSIX node-replacing rename (including
+  // Windows's automatic FILE_RENAME_REPLACE_IF_EXISTS retry) fails fast with
+  // STATUS_INSUFFICIENT_RESOURCES instead of stalling a second IrpTimeout.
+  // IRP_MJ_CREATE callers still wait on DoneEvent until reconciliation/expiry.
+  BOOLEAN TimedOut;
+} DOKAN_POSIX_RENAME_FENCE, *PDOKAN_POSIX_RENAME_FENCE;
+
 // Pre-allocated canonical destination filename staged in
 // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] for an in-flight
 // IRP_MJ_SET_INFORMATION rename (FileRenameInformation / Ex). Buffer is owned
 // by this struct until DokanCompleteSetInformation transfers it to
-// DokanRenameFcb or DokanFreePendingRenameContext frees both allocations.
+// DokanRenameFcb or DokanDestroyPendingRename / DokanFreePendingRenameContext
+// frees it. When a POSIX node-replacing rename is canceled or timed out, this
+// struct moves onto Dcb->OrphanedPosixRenames (zero allocation) to reconcile
+// the late user-mode reply by SerialNumber.
 typedef struct _DOKAN_PENDING_RENAME {
+  LIST_ENTRY ListEntry;
   PWCH Buffer;
   USHORT Length;
+  BOOLEAN IsPosixNodeReplace;
+  BOOLEAN CancelRundownAcquired;
+  ULONG SerialNumber;
+  LARGE_INTEGER ExpireTickCount;
+  PDokanDCB Dcb;
+  PDokanVCB Vcb;
+  PIO_WORKITEM WorkItem;
+  PDOKAN_POSIX_RENAME_FENCE Fence;
+  // Owned reply state while a contended POSIX node-replacing rename completion
+  // is deferred onto CancelWorkItem.
+  ULONG64 DeferredUserContext;
+  PDokanFCB ContendedFcb;
 } DOKAN_PENDING_RENAME, *PDOKAN_PENDING_RENAME;
 
 // Frees any stashed large-write EVENT_CONTEXT stored in
 // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an IRP_MJ_WRITE IRP.
 VOID DokanFreePendingWriteEventContext(__in PIRP Irp);
 
-// Frees any staged DOKAN_PENDING_RENAME (and its filename buffer) stored in
+// Releases PendingRename's active POSIX rename fence (if any) before freeing
+// Buffer, frees any transferred WorkItem, frees PendingRename, and releases any
+// transferred Dcb->CancelWorkRundown reference. Must be called at <= APC_LEVEL.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanDestroyPendingRename(__in_opt PDOKAN_PENDING_RENAME PendingRename);
+
+// Frees any staged non-fenced DOKAN_PENDING_RENAME (Fence == NULL, no owned
+// WorkItem/rundown) stored in
 // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an
 // IRP_MJ_SET_INFORMATION IRP. When a staged rename was present and
 // MarkOutcomeUnknown is TRUE, latches Fcb->RenameOutcomeUnknown via
@@ -1615,15 +1739,57 @@ _IRQL_requires_max_(DISPATCH_LEVEL) VOID
     DokanFreePendingRenameContext(__inout PIRP Irp,
                                   __in BOOLEAN MarkOutcomeUnknown);
 
+// Pops and destroys any staged DOKAN_PENDING_RENAME (including releasing an
+// active POSIX rename fence) at <= APC_LEVEL. When MarkOutcomeUnknown is TRUE,
+// latches Fcb->RenameOutcomeUnknown on the source FCB only; destination FCBs
+// are marked only after a late STATUS_SUCCESS reply or orphan timeout expiry.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleasePendingRenameContext(__inout PIRP Irp,
+                                     __in BOOLEAN MarkOutcomeUnknown);
+
+// Moves a staged POSIX node-replacing DOKAN_PENDING_RENAME from a canceled or
+// timed-out PendingIrp entry onto Dcb->OrphanedPosixRenames (transferring
+// CancelWorkItem and CancelRundownAcquired, and latching RenameOutcomeUnknown
+// on the source FCB) when the volume is not unmounting. When TimedOut is TRUE,
+// marks the active fence TimedOut so overlapping POSIX node-replacing renames
+// fail fast with STATUS_INSUFFICIENT_RESOURCES. Caller must hold
+// Dcb->PendingIrp.ListLock. Returns TRUE if orphaned.
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanTryOrphanPosixRenameLocked(__inout PIRP_ENTRY IrpEntry,
+                                    __in BOOLEAN TimedOut);
+
+// Moves expired entries from Dcb->OrphanedPosixRenames onto ExpiredList.
+// Caller must hold Dcb->PendingIrp.ListLock.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanCollectExpiredOrphanPosixRenamesLocked(
+        __inout PDokanDCB Dcb, __in LARGE_INTEGER NowTicks,
+        __inout PLIST_ENTRY ExpiredList);
+
+// Dispatches expired orphan POSIX renames onto their pre-allocated work items
+// so destination RenameOutcomeUnknown latching and fence release run off
+// DokanTimeoutThread at PASSIVE_LEVEL.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanQueueExpiredOrphanPosixRenames(__inout PLIST_ENTRY ExpiredList);
+
+// Drains and frees all remaining entries on Dcb->OrphanedPosixRenames during
+// unmount (releasing their fences and CancelWorkRundown references without
+// latching destination FCBs). Must run after DcbDeletePending is published and
+// before ExWaitForRundownProtectionRelease(&Dcb->CancelWorkRundown).
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleaseOrphanedPosixRenames(__inout PDokanDCB Dcb);
+
 // Returns TRUE when IrpEntry represents an IRP_PAGING_IO read, write, or
 // set-information request (whose completion/cancellation takes no FCB lock).
 BOOLEAN DokanIsPagingIoIrp(__in const IRP_ENTRY *IrpEntry);
 
 // Cancels IrpEntry and takes ownership of it (always freeing it either inline
-// or on a worker thread). Defers IRP_MJ_CREATE and IRP_MJ_CLEANUP using the
+// or on a worker thread). Defers IRP_MJ_CREATE, IRP_MJ_CLEANUP, and un-orphaned
+// POSIX node-replacing IRP_MJ_SET_INFORMATION renames (such as during unmount,
+// where the destination fence must be released under PosixRenameResource at
+// <= APC_LEVEL; normal cancel/timeout orphans them inline) using the
 // pre-allocated CancelWorkItem (holding CancelWorkRundown from
-// RegisterPendingIrpMain) so drain loops never block on Fcb->MainResource
-// behind an in-flight paging flush.
+// RegisterPendingIrpMain) so drain loops never block on Fcb->MainResource or
+// PosixRenameResource.
 VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
                                      __in NTSTATUS Status);
 
@@ -1717,6 +1883,18 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
 
 VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo);
+
+// Attempts to complete an IRP_MJ_SET_INFORMATION without blocking on a
+// contended live POSIX-replace target (or watched directory-index alias)
+// MainResource while holding Vcb->Resource RW. Returns FALSE with a pinned
+// *OutContendedFcb (and DOKAN_PENDING_RENAME still staged on the IRP) when the
+// caller must wait on *OutContendedFcb outside Vcb->Resource and retry. When
+// ForceDetachNonDir is TRUE, contended targets without armed directory-change
+// waiters are detached lock-free under Vcb->Resource RW instead of deferring.
+BOOLEAN DokanTryCompleteSetInformation(
+    __in PREQUEST_CONTEXT RequestContext, __in PEVENT_INFORMATION EventInfo,
+    __in BOOLEAN ForceDetachNonDir,
+    _Outptr_result_maybenull_ PDokanFCB *OutContendedFcb);
 
 // Invokes DokanCompleteCreate safely to time out an IRP_MJ_CREATE from a thread
 // that is not already in the context of a file system request.
@@ -2139,6 +2317,20 @@ __inline VOID DokanClearFlag(PULONG Flags, ULONG FlagBit) {
 
 #define DokanFCBIsPendingDeletion(fcb)                                           \
   (DokanFCBFlagsIsSet(fcb, DOKAN_FCB_STATE_DELETE_PENDING) != 0)
+
+#define DokanFCBIsPosixUnlinked(fcb) \
+  (ReadAcquire8((CHAR const volatile *)&(fcb)->PosixUnlinked) != FALSE)
+
+static __inline BOOLEAN DokanFCBIsDetachedOrUnlinked(__in const DokanFCB *Fcb) {
+  return (
+      BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
+               ReadAcquire8(
+                   (CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
+                   FALSE ||
+               ReadAcquire8((CHAR const volatile *)&Fcb->ReplacedByRename) !=
+                   FALSE ||
+               DokanFCBIsPosixUnlinked(Fcb));
+}
 
 #define DokanCCBFlagsGet DokanFCBFlagsGet
 #define DokanCCBFlagsIsSet DokanFCBFlagsIsSet

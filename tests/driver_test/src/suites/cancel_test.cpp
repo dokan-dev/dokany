@@ -64,6 +64,7 @@ static_assert(kLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
 constexpr DWORD kLargeHeapWriteSize = 256u * 1024u;
 static_assert(kLargeHeapWriteSize > EVENT_CONTEXT_MAX_SIZE * 4u);
 constexpr DWORD kOplockRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
+constexpr DWORD kOplockRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
 constexpr DWORD kOplockRwh = kOplockRh | OPLOCK_LEVEL_CACHE_WRITE;
 // Mirrors DOKAN_IRP_PENDING_TIMEOUT and DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX in
 // sys/dokan.h (kernel-only header; dcb->IrpTimeout clamps into this range).
@@ -1864,9 +1865,11 @@ void RunDisplacedByRenameRetryCase(const ScopedMount &mount, DWORD timeout_ms) {
   ASSERT_TRUE(holder.valid())
       << fstest::core::FormatWin32Error(::GetLastError());
 
+  // Use RW (not RWH) so opener parks on an un-acknowledged RW -> R break while
+  // the synchronous POSIX rename below proceeds without waiting on a target
+  // handle-level oplock break (matching NTFS).
   AsyncRequestGuard break_guard;
-  ASSERT_TRUE(
-      StartPendingOplockRequest(holder.get(), kOplockRwh, &break_guard));
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRw, &break_guard));
 
   struct OpenerState {
     fstest::core::UniqueHandle done;
@@ -1897,8 +1900,9 @@ void RunDisplacedByRenameRetryCase(const ScopedMount &mount, DWORD timeout_ms) {
                                   timeout_ms, &break_err, &break_bytes));
   ASSERT_EQ(break_err, ERROR_SUCCESS)
       << fstest::core::FormatWin32Error(break_err);
-  ASSERT_NO_FATAL_FAILURE(
-      AssertOplockBreakOutput(break_guard.req->buf.ptr, break_bytes));
+  ASSERT_NO_FATAL_FAILURE(AssertOplockBreakOutput(break_guard.req->buf.ptr,
+                                                  break_bytes, kOplockRw,
+                                                  OPLOCK_LEVEL_CACHE_READ));
 
   // Displace holder's FCB from Vcb->FcbTable via POSIX rename while keeping
   // its stored FileName equal to \disp_target.bin.
@@ -4200,8 +4204,6 @@ TEST(CancelSuite, PendingMdlOperationsCancelAndForceUnmountCleanly) {
   ASSERT_NO_FATAL_FAILURE(RunForceUnmountReadAndDirBatch(timeout_ms, wait_ms));
   ASSERT_NO_FATAL_FAILURE(RunForceUnmountSecurityBatch(timeout_ms, wait_ms));
 }
-
-constexpr DWORD kOplockRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
 
 struct RwOplockBreakFixture {
   fstest::core::UniqueHandle holder;

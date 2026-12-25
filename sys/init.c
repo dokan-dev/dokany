@@ -587,6 +587,7 @@ VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
   // Fallback for DokanReleaseUnmountedDcb; mounted volumes release cached
   // token handles at PASSIVE_LEVEL in DokanEventRelease so ZwClose never runs
   // if DokanDeleteVcb executes during IRP_MJ_CLOSE at APC_LEVEL.
+  ASSERT(IsListEmpty(&Dcb->OrphanedPosixRenames));
   DokanReleaseAuthContext(&Dcb->AuthContext);
   ExDeleteResourceLite(&Dcb->Resource);
 
@@ -671,6 +672,9 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
              Vcb, Vcb->FcbAllocated, Vcb->FcbFreed, Vcb->CcbAllocated,
              Vcb->CcbFreed);
   ASSERT(Vcb->StreamFcbCount == 0);
+  ASSERT(IsListEmpty(&Vcb->ActivePosixRenames));
+  ASSERT(Vcb->ActivePosixRenameCount == 0);
+  ASSERT(Vcb->ActivePosixRenameBytes == 0);
 
   CleanDokanLogEntry(Vcb);
   InterlockedExchangePointer((PVOID volatile *)&dcb->Vcb, NULL);
@@ -681,6 +685,7 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
   FsRtlTeardownPerStreamContexts(&Vcb->PreStartFileHeader);
   FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader);
   FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
+  ExDeleteResourceLite(&Vcb->PosixRenameResource);
   ExDeleteResourceLite(&Vcb->Resource);
 
   IoDeleteDevice(volDeviceObject);
@@ -1839,6 +1844,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
 
     // initialize Event and Event queue
     DokanInitIrpList(&dcb->PendingIrp, /*EventEnabled=*/FALSE);
+    InitializeListHead(&dcb->OrphanedPosixRenames);
     DokanInitIrpList(&dcb->NotifyEvent, /*EventEnabled=*/TRUE);
     DokanInitIrpList(&dcb->PendingRetryIrp, /*EventEnabled=*/TRUE);
     KeInitializeSpinLock(&dcb->KeepAliveLock);

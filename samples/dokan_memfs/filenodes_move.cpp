@@ -60,17 +60,17 @@ bool is_live_stream_locked(const filenode &node,
   return it != node.streams.end() && it->second == stream;
 }
 
-// Non-POSIX replacement rules for an existing target stream. Caller holds
-// target.stream_mutex.
+// Replacement rules for an existing target stream ([MS-FSA] 2.1.5.15.12.1).
+// NTFS also rejects replacing an open, delete-pending, or non-empty stream with
+// STATUS_INVALID_PARAMETER when FILE_RENAME_POSIX_SEMANTICS is set. Caller
+// holds target.stream_mutex.
 NTSTATUS check_stream_replace_locked(const file_stream &target,
                                      bool replace_if_existing) {
   if (!replace_if_existing) {
     return STATUS_OBJECT_NAME_COLLISION;
   }
-  if (target.delete_pending || target.open_handles > 0) {
-    return STATUS_ACCESS_DENIED;
-  }
-  if (!target.data.empty()) {
+  if (target.delete_pending || target.open_handles > 0 ||
+      !target.data.empty()) {
     return STATUS_INVALID_PARAMETER;
   }
   return STATUS_SUCCESS;
@@ -154,7 +154,7 @@ NTSTATUS rename_stream_on_node(const open_handle &handle,
                                std::shared_ptr<file_stream> *replaced_out) {
   filenode &node = *handle.node;
   std::unique_lock<std::shared_mutex> node_lock(node.node_mutex);
-  if (node.delete_pending) {
+  if (node.delete_pending || node.unlinked) {
     return STATUS_ACCESS_DENIED;
   }
   bool renamed = false;
@@ -175,37 +175,39 @@ NTSTATUS check_move_source(const open_handle &handle) {
   if (handle.stream->is_named_stream_locked()) {
     return STATUS_INVALID_PARAMETER;
   }
-  if (handle.node->delete_pending) {
+  if (handle.node->delete_pending || handle.node->unlinked) {
     return STATUS_ACCESS_DENIED;
   }
   return STATUS_SUCCESS;
 }
 
-// Non-POSIX replacement rules for an existing target node: only a closed,
-// non-delete-pending regular file whose DELETE access (or parent
-// FILE_DELETE_CHILD) is granted can be replaced. A read-only target also
-// requires FILE_RENAME_IGNORE_READONLY_ATTRIBUTE and FILE_WRITE_ATTRIBUTES on
-// the target per the WDK (or SeRestorePrivilege with backup intent, matching
-// check_dst_parent_move_access and NTFS).
-NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing,
-                            bool ignore_readonly, HANDLE imp_token,
-                            bool parent_allows_delete_child,
-                            bool restore_bypass) {
-  if (!replace_if_existing) {
-    return STATUS_OBJECT_NAME_COLLISION;
+// True when every active non-metadata open on target (directory index stream,
+// default ::$DATA stream, and all named streams) grants FILE_SHARE_DELETE.
+// Caller holds target.node_mutex.
+bool all_streams_share_delete_locked(const filenode &target) {
+  if (target.dir_share_stream != nullptr) {
+    std::lock_guard<std::mutex> lock(target.dir_share_stream->stream_mutex);
+    if (!target.dir_share_stream->share_access.allows_delete()) {
+      return false;
+    }
   }
-  if (target.is_directory) {
-    return STATUS_ACCESS_DENIED;
+  for (const auto &kv : target.streams) {
+    std::lock_guard<std::mutex> lock(kv.second->stream_mutex);
+    if (!kv.second->share_access.allows_delete()) {
+      return false;
+    }
   }
-  std::shared_lock<std::shared_mutex> target_lock(target.node_mutex);
-  if (target.delete_pending || target.total_open_handles > 0) {
-    return STATUS_ACCESS_DENIED;
-  }
-  const bool target_readonly =
-      (target.attributes & FILE_ATTRIBUTE_READONLY) != 0;
-  if (target_readonly && !ignore_readonly) {
-    return STATUS_ACCESS_DENIED;
-  }
+  return true;
+}
+
+// Validates DELETE (or parent FILE_DELETE_CHILD) and, for read-only targets,
+// FILE_WRITE_ATTRIBUTES (or SeRestorePrivilege with backup intent). Caller
+// holds target.node_mutex.
+NTSTATUS check_target_replace_access_locked(const filenode &target,
+                                            bool target_readonly,
+                                            HANDLE imp_token,
+                                            bool parent_allows_delete_child,
+                                            bool restore_bypass) {
   if (!parent_allows_delete_child &&
       !target.security.check_single_right(imp_token, DELETE)) {
     return STATUS_ACCESS_DENIED;
@@ -215,6 +217,72 @@ NTSTATUS check_node_replace(const filenode &target, bool replace_if_existing,
     return STATUS_ACCESS_DENIED;
   }
   return STATUS_SUCCESS;
+}
+
+// POSIX replacement state checks in NTFS precedence order: type mismatch,
+// FILE_SHARE_DELETE across all streams, non-empty directory, read-only
+// attribute, then legacy delete-pending on the node (a delete-pending named
+// stream does not block replacing the base file). Caller holds tree_mutex_ and
+// target.node_mutex.
+NTSTATUS check_posix_node_replace_state_locked(const filenode &target,
+                                               bool src_is_directory,
+                                               bool target_readonly,
+                                               bool ignore_readonly) {
+  if (!src_is_directory && target.is_directory) {
+    return STATUS_FILE_IS_A_DIRECTORY;
+  }
+  if (src_is_directory && !target.is_directory) {
+    return STATUS_NOT_A_DIRECTORY;
+  }
+  if (!all_streams_share_delete_locked(target)) {
+    return STATUS_SHARING_VIOLATION;
+  }
+  if (target.is_directory && !target.children.empty()) {
+    return STATUS_DIRECTORY_NOT_EMPTY;
+  }
+  if (target_readonly && !ignore_readonly) {
+    return STATUS_ACCESS_DENIED;
+  }
+  if (target.delete_pending) {
+    return STATUS_DELETE_PENDING;
+  }
+  return STATUS_SUCCESS;
+}
+
+// Replacement rules for an existing target node (both legacy and POSIX).
+// Caller holds tree_mutex_ and target.node_mutex.
+NTSTATUS check_node_replace_locked(const filenode &target,
+                                   bool src_is_directory, ULONG rename_flags,
+                                   HANDLE imp_token,
+                                   bool parent_allows_delete_child,
+                                   bool restore_bypass) {
+  if ((rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) == 0) {
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  const bool posix = (rename_flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
+  const bool ignore_readonly =
+      (rename_flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
+  const bool target_readonly =
+      (target.attributes & FILE_ATTRIBUTE_READONLY) != 0;
+
+  if (posix) {
+    const NTSTATUS state_status = check_posix_node_replace_state_locked(
+        target, src_is_directory, target_readonly, ignore_readonly);
+    if (state_status != STATUS_SUCCESS) {
+      return state_status;
+    }
+  } else {
+    if (target.is_directory || target.delete_pending ||
+        target.total_open_handles > 0) {
+      return STATUS_ACCESS_DENIED;
+    }
+    if (target_readonly && !ignore_readonly) {
+      return STATUS_ACCESS_DENIED;
+    }
+  }
+  return check_target_replace_access_locked(target, target_readonly, imp_token,
+                                            parent_allows_delete_child,
+                                            restore_bypass);
 }
 
 NTSTATUS check_dst_parent_move_access(const filenode &dst_parent,
@@ -365,8 +433,8 @@ NTSTATUS fs_filenodes::move_stream(open_handle *handle,
                                &replaced_stream);
 }
 
-// Moves a filenode, with its streams and FileIndex, following the non-POSIX
-// rename rules of [MS-FSA] 2.1.5.15.12.
+// Moves a filenode, with its streams and FileIndex, following the legacy and
+// POSIX rename rules of [MS-FSA] 2.1.5.15.12 and [MS-FSCC] 2.4.43.
 NTSTATUS fs_filenodes::move_node(open_handle *handle,
                                  const parsed_path &dst_parsed,
                                  ULONG rename_flags, bool exact_case,
@@ -427,30 +495,31 @@ NTSTATUS fs_filenodes::move_node(open_handle *handle,
   if (src->is_directory && has_open_descendant_locked(src)) {
     return STATUS_ACCESS_DENIED;
   }
-  if (dst_node != nullptr) {
-    const bool replace_if_existing =
-        (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
-    const bool ignore_readonly =
-        (rename_flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
-    const NTSTATUS replace_status = check_node_replace(
-        *dst_node, replace_if_existing, ignore_readonly, imp_token,
-        dst_parent_allows_delete_child, restore_bypass);
-    if (replace_status != STATUS_SUCCESS) {
-      return replace_status;
-    }
-  }
-
-  // Allocate the old key, new key, new name, and map slot before mutating
-  // anything so std::bad_alloc leaves the tree unchanged.
+  // Allocate the old key, new key, and new name before mutating anything so
+  // std::bad_alloc leaves the tree unchanged.
   const bool replaced_existing = dst_node != nullptr;
   const std::wstring old_key = child_key(src->canonical_name);
   const std::wstring dst_key = child_key(dst_name);
   std::wstring new_name = dst_name;
-  std::shared_ptr<filenode> &slot = dst_parent->children[dst_key];
-  if (slot != nullptr) {
-    slot->parent.reset();  // Unlink the replaced target.
+  if (dst_node != nullptr) {
+    // Hold unique dst_node->node_mutex across validation, unlinking, and the
+    // slot swap to serialize against concurrent set_disposition on regular
+    // files (which does not acquire tree_mutex_). Release before
+    // finish_move_metadata_locked so only one node_mutex is held at a time.
+    std::unique_lock<std::shared_mutex> dst_lock(dst_node->node_mutex);
+    const NTSTATUS replace_status = check_node_replace_locked(
+        *dst_node, src->is_directory, rename_flags, imp_token,
+        dst_parent_allows_delete_child, restore_bypass);
+    if (replace_status != STATUS_SUCCESS) {
+      return replace_status;
+    }
+    std::shared_ptr<filenode> &slot = dst_parent->children[dst_key];
+    dst_node->unlinked = true;
+    dst_node->parent.reset();
+    slot = src;
+  } else {
+    dst_parent->children[dst_key] = src;
   }
-  slot = src;
   old_parent->children.erase(old_key);
   src->canonical_name = std::move(new_name);
   src->parent = dst_parent;
@@ -468,19 +537,17 @@ NTSTATUS fs_filenodes::move(open_handle *handle, std::wstring_view new_filename,
   if (new_filename.empty()) {
     return STATUS_INVALID_PARAMETER;
   }
-  if ((rename_flags & FILE_RENAME_POSIX_SEMANTICS) != 0) {
-    // FILE_SUPPORTS_POSIX_UNLINK_RENAME is not advertised by this volume;
-    // reject POSIX rename semantics per [MS-FSCC] 2.4.43.
-    return STATUS_NOT_SUPPORTED;
-  }
   if ((handle->granted_access & DELETE) == 0) {
     return STATUS_ACCESS_DENIED;
   }
 
-  // FILE_RENAME_REPLACE_IF_EXISTS and FILE_RENAME_IGNORE_READONLY_ATTRIBUTE are
-  // honored below. Pin-state (0x04) and storage-reserve (0x08, 0x1B0) flags are
-  // no-ops because memfs has neither pin-state inheritance nor storage
-  // reserves; bits outside 0x1FF are rejected by dokan3.sys and dokan3.dll.
+  // FILE_RENAME_REPLACE_IF_EXISTS, FILE_RENAME_POSIX_SEMANTICS, and
+  // FILE_RENAME_IGNORE_READONLY_ATTRIBUTE are honored below.
+  // FILE_SUPPORTS_POSIX_UNLINK_RENAME stays off until
+  // FILE_DISPOSITION_POSIX_SEMANTICS is also supported. Pin-state (0x04) and
+  // storage-reserve (0x08, 0x1B0) flags are no-ops because memfs has neither
+  // pin-state inheritance nor storage reserves; bits outside 0x1FF are
+  // rejected by dokan3.sys and dokan3.dll.
   const bool replace_if_existing =
       (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
   // DokanFileInfo->CaseSensitive is only populated during ZwCreateFile, so use

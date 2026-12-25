@@ -65,6 +65,7 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   Fcb->AdvancedFCBHeader.IsFastIoPossible = FastIoIsNotPossible;
   FsRtlInitializeFileLock(&Fcb->FileLock, NULL, NULL);
   FsRtlInitializeOplock(DokanGetFcbOplock(Fcb));
+  KeInitializeEvent(&Fcb->PendingCreateDoneEvent, NotificationEvent, TRUE);
   KeInitializeSpinLock(&Fcb->OverwriteEventLock);
   KeInitializeEvent(&Fcb->OverwriteDoneEvent, NotificationEvent, TRUE);
   InitializeListHead(&Fcb->PendingTruncateList);
@@ -570,7 +571,8 @@ BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
   if (Fcb->ReplacedByRename ||
       ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
       ReadAcquire8((CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
-          FALSE) {
+          FALSE ||
+      DokanFCBIsPosixUnlinked(Fcb)) {
     return FALSE;
   }
   if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
@@ -802,8 +804,17 @@ static VOID MarkFcbAttachedLocked(__in PDokanVCB Vcb, __inout PDokanFCB Fcb) {
 static PDokanFCB DokanLookupFcbByNameLocked(
     __in PDokanVCB Vcb, __in const UNICODE_STRING *FileName) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
-  PDokanFCB lookupKey = DokanAllocateCandidateFcb(Vcb, FileName);
+  if (FileName->Buffer == NULL || FileName->Length == 0 ||
+      (FileName->Length % sizeof(WCHAR)) != 0) {
+    return NULL;
+  }
+  // Allocate directly from the lookaside list without forcing a full GC pass;
+  // NULL falls back to an allocation-free linear AVL scan.
+  PDokanFCB lookupKey =
+      (PDokanFCB)ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
   if (lookupKey != NULL) {
+    RtlZeroMemory(lookupKey, sizeof(DokanFCB));
+    lookupKey->FileName = *FileName;
     PDokanFCB *fcbInTable = (PDokanFCB *)RtlLookupElementGenericTableAvl(
         &Vcb->FcbTable, &lookupKey);
     ExFreeToLookasideListEx(&g_DokanFCBLookasideList, lookupKey);
@@ -893,9 +904,9 @@ static BOOLEAN DokanIsProperDirectoryDescendantName(
   return RtlPrefixUnicodeString(DirName, CandidateName, CaseInsensitive);
 }
 
-static BOOLEAN DokanIsAlternateStreamName(
-    __in const UNICODE_STRING *BaseName,
-    __in const UNICODE_STRING *CandidateName, __in BOOLEAN CaseInsensitive) {
+BOOLEAN DokanIsAlternateStreamName(__in const UNICODE_STRING *BaseName,
+                                   __in const UNICODE_STRING *CandidateName,
+                                   __in BOOLEAN CaseInsensitive) {
   if (!DokanCanBeStrictPrefixName(BaseName, CandidateName)) {
     return FALSE;
   }
@@ -1046,11 +1057,92 @@ static ULONG DokanCollectRenamePrefixBatchLinearLocked(
   return count;
 }
 
-static BOOLEAN DokanEvictRenameBatchLocked(__in PDokanVCB Vcb,
-                                           _In_reads_(Count)
-                                               PDokanFCB const *Batch,
-                                           __in ULONG Count) {
-  BOOLEAN removedAny = FALSE;
+static VOID DokanMaybeMarkPosixUnlinkedLocked(__inout PDokanFCB Fcb) {
+  // Skip entries already finalized as Unlinked or whose prior rename outcome
+  // is unknown (they may have already moved away from this path).
+  if (ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
+      ReadAcquire8((CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
+          FALSE) {
+    return;
+  }
+  WriteRelease8((CHAR volatile *)&Fcb->PosixUnlinked, (CHAR)TRUE);
+}
+
+static BOOLEAN DokanNeedsDisplacedDirNotifyCleanup(__in const DokanFCB *Fcb) {
+  // DokanNotifyChangeDirectory holds Vcb->Resource RO when setting
+  // DOKAN_EVER_USED_IN_NOTIFY_LIST, so checking it under Vcb->Resource RW is
+  // race-free against new waiter registrations.
+  return (BOOLEAN)(DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0 &&
+                   DokanFCBFlagsIsSet(Fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST) !=
+                       0);
+}
+
+// Removes active directory-change notification waiters on a POSIX-displaced
+// directory FCB (or directory-index alias such as ::$INDEX_ALLOCATION).
+// DirNotifyList matches by Fcb->FileName, which still holds the old path, so
+// leaving waiters armed would leak events from the replacement directory or
+// leave alias waiters parked after new watches fail. Caller holds Vcb->Resource
+// RW and Fcb->MainResource RW (matching Vcb->Resource -> Fcb->MainResource ->
+// Vcb->NotifySync order).
+static VOID DokanCleanupDisplacedDirNotifyWaitersLocked(__in PDokanVCB Vcb,
+                                                        __in PDokanFCB Fcb) {
+  if (!DokanNeedsDisplacedDirNotifyCleanup(Fcb)) {
+    return;
+  }
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (DokanCCBFlagsIsSet(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST)) {
+      FsRtlNotifyCleanup(Vcb->NotifySync, &Vcb->DirNotifyList, ccb);
+    }
+  }
+}
+
+// Returns FALSE only when Candidate is a watched directory-index alias whose
+// MainResource is contended and was pinned into *OutContendedFcb (leaving
+// Candidate in Vcb->FcbTable for retry). Regular ADS and descendant FCBs are
+// detached without acquiring MainResource.
+static BOOLEAN DokanEvictLiveRenameCandidateLocked(
+    __in PDokanVCB Vcb, __inout PDokanFCB Candidate,
+    __in BOOLEAN MarkPosixUnlinked, __inout PBOOLEAN RemovedAny,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
+  const BOOLEAN drainNotify =
+      (BOOLEAN)(MarkPosixUnlinked &&
+                DokanNeedsDisplacedDirNotifyCleanup(Candidate));
+  if (drainNotify && !DokanFCBTryLockRW(Candidate)) {
+    if (OutContendedFcb != NULL && DokanTryPinFcb(Candidate)) {
+      *OutContendedFcb = Candidate;
+      return FALSE;
+    }
+    DokanFCBLockRW(Candidate);
+  }
+  if (DokanRemoveAndDetachFcbLocked(Vcb, Candidate)) {
+    if (MarkPosixUnlinked) {
+      DokanMaybeMarkPosixUnlinkedLocked(Candidate);
+    }
+    if (drainNotify) {
+      DokanCleanupDisplacedDirNotifyWaitersLocked(Vcb, Candidate);
+    }
+    *RemovedAny = TRUE;
+  }
+  if (drainNotify) {
+    DokanFCBUnlock(Candidate);
+  }
+  return TRUE;
+}
+
+static BOOLEAN DokanEvictRenameBatchLocked(
+    __in PDokanVCB Vcb, _In_reads_(Count) PDokanFCB const *Batch,
+    __in ULONG Count, __in BOOLEAN MarkPosixUnlinked,
+    __out PBOOLEAN OutRemovedAny,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
+  *OutRemovedAny = FALSE;
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
   for (ULONG i = 0; i < Count; ++i) {
     PDokanFCB candidate = Batch[i];
     if (candidate->NextGarbageCollectableFcb.Flink != NULL) {
@@ -1060,55 +1152,146 @@ static BOOLEAN DokanEvictRenameBatchLocked(__in PDokanVCB Vcb,
       // FcbTable with zero outer FCB locks held.
       ASSERT(!candidate->ReplacedByRename);
       GarbageCollectFCB(Vcb, candidate, /*RemoveFromTable=*/TRUE);
-      removedAny = TRUE;
-    } else if (DokanRemoveAndDetachFcbLocked(Vcb, candidate)) {
-      removedAny = TRUE;
+      *OutRemovedAny = TRUE;
+    } else if (!DokanEvictLiveRenameCandidateLocked(
+                   Vcb, candidate, MarkPosixUnlinked, OutRemovedAny,
+                   OutContendedFcb)) {
+      return FALSE;
     }
   }
-  return removedAny;
+  return TRUE;
 }
 
-static VOID DokanEvictRenamePrefixRangeLocked(
-    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
-    __in_opt PDokanFCB LookupKey) {
+static _Ret_maybenull_ PDokanFCB DokanInitRenameSeekKey(
+    __in const DOKAN_RENAME_PREFIX_QUERY *Query, __in_opt PDokanFCB LookupKey,
+    _Pre_writable_byte_size_(StackBufBytes) PWCHAR StackBuf,
+    __in USHORT StackBufBytes, _Outptr_result_maybenull_ PWCHAR *OutHeapBuf) {
+  *OutHeapBuf = NULL;
   const UNICODE_STRING *base = Query->BaseName;
-  if (base->Buffer == NULL || base->Length == 0 ||
-      (base->Length % sizeof(WCHAR)) != 0 ||
+  if (LookupKey == NULL || base->Buffer == NULL ||
+      base->Length < sizeof(WCHAR) || (base->Length % sizeof(WCHAR)) != 0 ||
       base->Length > MAXUSHORT - sizeof(WCHAR)) {
-    // No even-length UNICODE_STRING can be strictly longer than 65534 bytes.
+    return NULL;
+  }
+  const size_t baseChars = base->Length / sizeof(WCHAR);
+  if (Query->Separator == L'\\' && base->Buffer[baseChars - 1] == L'\\') {
+    LookupKey->FileName = *base;
+    return LookupKey;
+  }
+  const USHORT neededBytes = (USHORT)(base->Length + sizeof(WCHAR));
+  PWCHAR buf = StackBuf;
+  if (neededBytes > StackBufBytes) {
+    buf = (PWCHAR)DokanAlloc(neededBytes);
+    if (buf == NULL) {
+      return NULL;
+    }
+    *OutHeapBuf = buf;
+  }
+  RtlCopyMemory(buf, base->Buffer, base->Length);
+  buf[baseChars] = Query->Separator;
+  LookupKey->FileName = DokanWrapUnicodeString(buf, neededBytes);
+  return LookupKey;
+}
+
+static BOOLEAN DokanIsValidRenamePrefixBase(__in const UNICODE_STRING *Base) {
+  // No even-length UNICODE_STRING can be strictly longer than 65534 bytes.
+  return (BOOLEAN)(Base->Buffer != NULL && Base->Length > 0 &&
+                   (Base->Length % sizeof(WCHAR)) == 0 &&
+                   Base->Length <= MAXUSHORT - sizeof(WCHAR));
+}
+
+typedef BOOLEAN (*PDOKAN_RENAME_PREFIX_VISITOR)(__in PDokanFCB Candidate,
+                                                __inout_opt PVOID Context);
+
+static VOID DokanVisitRenamePrefixSeekLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    __in PDokanFCB SeekKey, __in PDOKAN_RENAME_PREFIX_VISITOR Visitor,
+    __inout_opt PVOID Context) {
+  PVOID restartKey = NULL;
+  ULONG deleteCount = 0;
+  ULONG nextFlag = FALSE;
+  PDokanFCB keyPtr = SeekKey;
+  for (;;) {
+    PDokanFCB *fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableLikeADirectory(
+        &Vcb->FcbTable, /*MatchFunction=*/NULL, /*MatchData=*/NULL, nextFlag,
+        &restartKey, &deleteCount, &keyPtr);
+    if (fcbInTable == NULL) {
+      return;
+    }
+    nextFlag = TRUE;
+    PDokanFCB candidate = *fcbInTable;
+    if (!RtlPrefixUnicodeString(&SeekKey->FileName, &candidate->FileName,
+                                Query->CaseInsensitive)) {
+      return;
+    }
+    if (DokanMatchesRenamePrefix(Query, candidate) &&
+        !Visitor(candidate, Context)) {
+      return;
+    }
+  }
+}
+
+// Visits every entry in Vcb->FcbTable matching Query without mutating the AVL
+// table. Caller must hold Vcb->Resource exclusive (matching the WDK
+// RTL_AVL_TABLE synchronization contract).
+static VOID DokanVisitRenamePrefixLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    __in PDOKAN_RENAME_PREFIX_VISITOR Visitor, __inout_opt PVOID Context) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  if (!DokanIsValidRenamePrefixBase(Query->BaseName)) {
     return;
   }
-
-  const size_t baseChars = base->Length / sizeof(WCHAR);
-  const BOOLEAN alreadyHasSep = (BOOLEAN)(Query->Separator == L'\\' &&
-                                          base->Buffer[baseChars - 1] == L'\\');
+  PDokanFCB lookupKey =
+      (PDokanFCB)ExAllocateFromLookasideListEx(&g_DokanFCBLookasideList);
+  if (lookupKey != NULL) {
+    RtlZeroMemory(lookupKey, sizeof(DokanFCB));
+  }
   WCHAR stackBuf[DOKAN_RENAME_SEEK_STACK_CHARS] = {0};
   PWCHAR heapBuf = NULL;
-  PDokanFCB seekKey = NULL;
-  if (LookupKey != NULL && alreadyHasSep) {
-    LookupKey->FileName = *base;
-    seekKey = LookupKey;
-  } else if (LookupKey != NULL) {
-    const USHORT neededBytes = (USHORT)(base->Length + sizeof(WCHAR));
-    PWCHAR buf = stackBuf;
-    if (neededBytes > sizeof(stackBuf)) {
-      heapBuf = (PWCHAR)DokanAlloc(neededBytes);
-      buf = heapBuf;
-    }
-    if (buf != NULL) {
-      UNICODE_STRING seekName;
-      seekName.Length = 0;
-      seekName.MaximumLength = neededBytes;
-      seekName.Buffer = buf;
-      WCHAR sepChar = Query->Separator;
-      UNICODE_STRING sep = DokanWrapUnicodeString(&sepChar, sizeof(WCHAR));
-      RtlCopyUnicodeString(&seekName, base);
-      if (NT_SUCCESS(RtlAppendUnicodeStringToString(&seekName, &sep))) {
-        LookupKey->FileName = seekName;
-        seekKey = LookupKey;
+  PDokanFCB seekKey = DokanInitRenameSeekKey(
+      Query, lookupKey, stackBuf, (USHORT)sizeof(stackBuf), &heapBuf);
+
+  if (seekKey != NULL) {
+    DokanVisitRenamePrefixSeekLocked(Vcb, Query, seekKey, Visitor, Context);
+  } else {
+    PVOID restartKey = NULL;
+    for (PDokanFCB *fcbInTable =
+             (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+                 &Vcb->FcbTable, &restartKey);
+         fcbInTable != NULL;
+         fcbInTable = (PDokanFCB *)RtlEnumerateGenericTableWithoutSplayingAvl(
+             &Vcb->FcbTable, &restartKey)) {
+      if (DokanMatchesRenamePrefix(Query, *fcbInTable) &&
+          !Visitor(*fcbInTable, Context)) {
+        break;
       }
     }
   }
+
+  if (heapBuf != NULL) {
+    DokanFree(heapBuf);
+  }
+  if (lookupKey != NULL) {
+    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, lookupKey);
+  }
+}
+
+static BOOLEAN DokanEvictRenamePrefixRangeLocked(
+    __in PDokanVCB Vcb, __in const DOKAN_RENAME_PREFIX_QUERY *Query,
+    __in_opt PDokanFCB LookupKey, __in BOOLEAN MarkPosixUnlinked,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
+  if (!DokanIsValidRenamePrefixBase(Query->BaseName)) {
+    return TRUE;
+  }
+
+  WCHAR stackBuf[DOKAN_RENAME_SEEK_STACK_CHARS] = {0};
+  PWCHAR heapBuf = NULL;
+  PDokanFCB seekKey = DokanInitRenameSeekKey(
+      Query, LookupKey, stackBuf, (USHORT)sizeof(stackBuf), &heapBuf);
+  BOOLEAN completed = TRUE;
 
   // Every GC-queued FCB resides in Vcb->FcbTable, so seeking each prefix range
   // covers both GC-queued and live entries (alternate streams, closed-handle
@@ -1127,7 +1310,12 @@ static VOID DokanEvictRenamePrefixRangeLocked(
     if (count == 0) {
       break;
     }
-    BOOLEAN removedAny = DokanEvictRenameBatchLocked(Vcb, batch, count);
+    BOOLEAN removedAny = FALSE;
+    if (!DokanEvictRenameBatchLocked(Vcb, batch, count, MarkPosixUnlinked,
+                                     &removedAny, OutContendedFcb)) {
+      completed = FALSE;
+      break;
+    }
     // Vcb->Resource stays held exclusively, so a partial batch already reached
     // the end of the matching prefix range (or table).
     if (!removedAny || count < DOKAN_RENAME_DETACH_BATCH_SIZE) {
@@ -1138,17 +1326,23 @@ static VOID DokanEvictRenamePrefixRangeLocked(
   if (heapBuf != NULL) {
     DokanFree(heapBuf);
   }
+  return completed;
 }
 
-static VOID DokanEvictStaleRenameDescendantFcbsLocked(
+static BOOLEAN DokanEvictStaleRenameDescendantFcbsLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
-    __in const UNICODE_STRING *NewFileName) {
+    __in const UNICODE_STRING *NewFileName,
+    __in BOOLEAN MarkDestAdsPosixUnlinked,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
   ASSERT(ExIsResourceAcquiredSharedLite(&SourceFcb->MainResource) == 0);
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
 
   DOKAN_RENAME_EVICT_FILTER filter;
   if (!DokanInitRenameEvictFilter(Vcb, SourceFcb, NewFileName, &filter)) {
-    return;
+    return TRUE;
   }
 
   // Allocate directly from the lookaside list (without forcing a full GC pass
@@ -1159,25 +1353,411 @@ static VOID DokanEvictStaleRenameDescendantFcbsLocked(
     RtlZeroMemory(lookupKey, sizeof(DokanFCB));
   }
 
+  BOOLEAN completed = TRUE;
   if (filter.EvictSourceDescendants) {
     DOKAN_RENAME_PREFIX_QUERY query = {&filter.SourceName, SourceFcb, L'\\',
                                        filter.CaseInsensitive};
-    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+    (VOID) DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey,
+                                             /*MarkPosixUnlinked=*/FALSE, NULL);
   }
   if (filter.EvictSourceAds && Vcb->StreamFcbCount > 0) {
     DOKAN_RENAME_PREFIX_QUERY query = {&filter.SourceName, SourceFcb, L':',
                                        filter.CaseInsensitive};
-    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+    (VOID) DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey,
+                                             /*MarkPosixUnlinked=*/FALSE, NULL);
   }
   if (filter.EvictDestAds && Vcb->StreamFcbCount > 0) {
     DOKAN_RENAME_PREFIX_QUERY query = {&filter.DestName, SourceFcb, L':',
                                        filter.CaseInsensitive};
-    DokanEvictRenamePrefixRangeLocked(Vcb, &query, lookupKey);
+    completed = DokanEvictRenamePrefixRangeLocked(
+        Vcb, &query, lookupKey, MarkDestAdsPosixUnlinked, OutContendedFcb);
   }
 
   if (lookupKey != NULL) {
     ExFreeToLookasideListEx(&g_DokanFCBLookasideList, lookupKey);
   }
+  return completed;
+}
+
+#define DOKAN_POSIX_RENAME_WAIT_SLICE_100NS (-500000LL)  // 50 ms
+
+_IRQL_requires_max_(APC_LEVEL) NTSTATUS
+    DokanWaitForPosixRenameEvent(__in PREQUEST_CONTEXT RequestContext,
+                                 __in PKEVENT Event) {
+  PIRP irp = RequestContext->Irp;
+  PDokanVCB vcb = RequestContext->Vcb;
+  PDokanDCB dcb = RequestContext->Dcb;
+  LARGE_INTEGER slice;
+  slice.QuadPart = DOKAN_POSIX_RENAME_WAIT_SLICE_100NS;
+
+  for (;;) {
+    if (vcb == NULL || IsUnmountPendingVcb(vcb)) {
+      return STATUS_NO_SUCH_DEVICE;
+    }
+    if (ReadAcquire8((CHAR const volatile *)&irp->Cancel) != 0) {
+      return STATUS_CANCELLED;
+    }
+    NTSTATUS status;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled() &&
+        irp->Tail.Overlay.Thread == PsGetCurrentThread()) {
+      status = FsRtlCancellableWaitForSingleObject(Event, &slice, irp);
+    } else if (dcb != NULL) {
+      PVOID objs[2] = {Event, &dcb->ReleaseEvent};
+      status = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode,
+                                        /*Alertable=*/FALSE, &slice, NULL);
+      if (status == STATUS_WAIT_1) {
+        return STATUS_NO_SUCH_DEVICE;
+      }
+    } else {
+      status = KeWaitForSingleObject(Event, Executive, KernelMode,
+                                     /*Alertable=*/FALSE, &slice);
+    }
+    if (status == STATUS_TIMEOUT) {
+      continue;
+    }
+    if (status == STATUS_CANCELLED || status == STATUS_THREAD_IS_TERMINATING) {
+      return STATUS_CANCELLED;
+    }
+    return status;
+  }
+}
+
+static _Ret_maybenull_ PDOKAN_POSIX_RENAME_FENCE
+DokanFindPosixRenameFenceLocked(__in PDokanVCB Vcb,
+                                __in const UNICODE_STRING *Key,
+                                __in BOOLEAN MatchStreams) {
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+  const BOOLEAN checkStreams =
+      (BOOLEAN)(MatchStreams && Vcb->Dcb->UseAltStream != 0);
+  for (PLIST_ENTRY entry = Vcb->ActivePosixRenames.Flink;
+       entry != &Vcb->ActivePosixRenames; entry = entry->Flink) {
+    PDOKAN_POSIX_RENAME_FENCE fence =
+        CONTAINING_RECORD(entry, DOKAN_POSIX_RENAME_FENCE, ListEntry);
+    if (RtlEqualUnicodeString(&fence->DestName, Key, caseInsensitive) ||
+        (checkStreams &&
+         DokanIsAlternateStreamName(&fence->DestName, Key, caseInsensitive))) {
+      return fence;
+    }
+  }
+  return NULL;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL) _Ret_maybenull_ PDOKAN_POSIX_RENAME_FENCE
+    DokanFindAndRefPosixRenameFence(__in PDokanVCB Vcb,
+                                    __in const UNICODE_STRING *Key,
+                                    __in BOOLEAN MatchStreams) {
+  if (Vcb == NULL || Key == NULL ||
+      ReadAcquire(&Vcb->ActivePosixRenameCount) == 0) {
+    return NULL;
+  }
+  DokanResourceLockRO(&Vcb->PosixRenameResource);
+  PDOKAN_POSIX_RENAME_FENCE fence =
+      DokanFindPosixRenameFenceLocked(Vcb, Key, MatchStreams);
+  if (fence != NULL) {
+    InterlockedIncrement(&fence->RefCount);
+  }
+  DokanResourceUnlock(&Vcb->PosixRenameResource);
+  return fence;
+}
+
+VOID DokanDereferencePosixRenameFence(__in PDOKAN_POSIX_RENAME_FENCE Fence) {
+  if (InterlockedDecrement(&Fence->RefCount) == 0) {
+    DokanFree(Fence);
+  }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL) _Success_(NT_SUCCESS(return)) NTSTATUS
+    DokanAcquirePosixRenameFence(__in PREQUEST_CONTEXT RequestContext,
+                                 __in const UNICODE_STRING *DestName,
+                                 _Outptr_ PDOKAN_POSIX_RENAME_FENCE *OutFence) {
+  *OutFence = NULL;
+  PDokanVCB vcb = RequestContext->Vcb;
+  if (vcb == NULL || DestName == NULL || DestName->Buffer == NULL ||
+      DestName->Length == 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PDOKAN_POSIX_RENAME_FENCE fence = (PDOKAN_POSIX_RENAME_FENCE)DokanAllocZero(
+      sizeof(DOKAN_POSIX_RENAME_FENCE));
+  if (fence == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  InitializeListHead(&fence->ListEntry);
+  fence->Vcb = vcb;
+  fence->DestName = *DestName;
+  KeInitializeEvent(&fence->DoneEvent, NotificationEvent, FALSE);
+  fence->RefCount = 1;
+
+  for (ULONG waits = 0;; ++waits) {
+    DokanResourceLockRW(&vcb->PosixRenameResource);
+    if (IsUnmountPendingVcb(vcb)) {
+      DokanResourceUnlock(&vcb->PosixRenameResource);
+      DokanFree(fence);
+      return STATUS_NO_SUCH_DEVICE;
+    }
+    PDOKAN_POSIX_RENAME_FENCE existing =
+        DokanFindPosixRenameFenceLocked(vcb, DestName, /*MatchStreams=*/FALSE);
+    if (existing == NULL) {
+      if (vcb->ActivePosixRenameCount >= DOKAN_MAX_ACTIVE_POSIX_RENAMES ||
+          vcb->ActivePosixRenameBytes >
+              DOKAN_MAX_ACTIVE_POSIX_RENAME_BYTES - DestName->Length) {
+        DokanResourceUnlock(&vcb->PosixRenameResource);
+        DokanFree(fence);
+        return STATUS_INSUFFICIENT_RESOURCES;
+      }
+      fence->Active = TRUE;
+      InsertTailList(&vcb->ActivePosixRenames, &fence->ListEntry);
+      vcb->ActivePosixRenameBytes += DestName->Length;
+      InterlockedIncrement(&vcb->ActivePosixRenameCount);
+      DokanResourceUnlock(&vcb->PosixRenameResource);
+      *OutFence = fence;
+      return STATUS_SUCCESS;
+    }
+    if (ReadAcquire8((CHAR const volatile *)&existing->TimedOut) != FALSE) {
+      // Fail fast rather than stalling Windows's automatic
+      // FILE_RENAME_REPLACE_IF_EXISTS retry (or a new POSIX replace) behind a
+      // timed-out orphan's IrpTimeout window; IRP_MJ_CREATE stays fenced.
+      DokanResourceUnlock(&vcb->PosixRenameResource);
+      DokanFree(fence);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (waits >= DOKAN_POSIX_RENAME_FENCE_WAIT_LIMIT) {
+      DokanResourceUnlock(&vcb->PosixRenameResource);
+      DokanFree(fence);
+      return STATUS_SHARING_VIOLATION;
+    }
+    InterlockedIncrement(&existing->RefCount);
+    DokanResourceUnlock(&vcb->PosixRenameResource);
+
+    NTSTATUS waitStatus =
+        DokanWaitForPosixRenameEvent(RequestContext, &existing->DoneEvent);
+    DokanDereferencePosixRenameFence(existing);
+    if (!NT_SUCCESS(waitStatus)) {
+      DokanFree(fence);
+      return waitStatus;
+    }
+  }
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleasePosixRenameFence(__in_opt PDOKAN_POSIX_RENAME_FENCE Fence) {
+  if (Fence == NULL) {
+    return;
+  }
+  NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+  if (Fence->Active) {
+    PDokanVCB vcb = Fence->Vcb;
+    BOOLEAN removed = FALSE;
+    DokanResourceLockRW(&vcb->PosixRenameResource);
+    if (Fence->Active) {
+      RemoveEntryList(&Fence->ListEntry);
+      InitializeListHead(&Fence->ListEntry);
+      ASSERT(vcb->ActivePosixRenameBytes >= Fence->DestName.Length);
+      if (vcb->ActivePosixRenameBytes >= Fence->DestName.Length) {
+        vcb->ActivePosixRenameBytes -= Fence->DestName.Length;
+      }
+      LONG remaining = InterlockedDecrement(&vcb->ActivePosixRenameCount);
+      ASSERT(remaining >= 0);
+      UNREFERENCED_PARAMETER(remaining);
+      Fence->DestName.Buffer = NULL;
+      Fence->DestName.Length = 0;
+      Fence->DestName.MaximumLength = 0;
+      Fence->Active = FALSE;
+      removed = TRUE;
+    }
+    DokanResourceUnlock(&vcb->PosixRenameResource);
+    if (removed) {
+      KeSetEvent(&Fence->DoneEvent, IO_NO_INCREMENT, FALSE);
+    }
+  }
+  DokanDereferencePosixRenameFence(Fence);
+}
+
+static BOOLEAN DokanIsAttachedSameKeyLocked(__in_opt PDokanFCB Fcb,
+                                            __in const UNICODE_STRING *FileName,
+                                            __in BOOLEAN CaseInsensitive) {
+  return (BOOLEAN)(Fcb != NULL && !Fcb->ReplacedByRename &&
+                   RtlEqualUnicodeString(&Fcb->FileName, FileName,
+                                         CaseInsensitive));
+}
+
+_Ret_maybenull_ PDokanFCB DokanFindAndPinLiveFcb(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *FileName,
+    __in_opt PDokanFCB ExcludeFcb, __out PBOOLEAN OutIsSameKey,
+    __out PBOOLEAN OutHasResidentStreams) {
+  ASSERT(Vcb != NULL);
+  ASSERT(FileName != NULL);
+  *OutIsSameKey = FALSE;
+  *OutHasResidentStreams = FALSE;
+  if (Vcb == NULL || FileName == NULL) {
+    return NULL;
+  }
+
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+  PDokanFCB pinned = NULL;
+
+  DokanVCBLockRW(Vcb);
+  *OutHasResidentStreams =
+      (BOOLEAN)(Vcb->Dcb->UseAltStream != 0 && Vcb->StreamFcbCount > 0);
+  if (DokanIsAttachedSameKeyLocked(ExcludeFcb, FileName, caseInsensitive)) {
+    *OutIsSameKey = TRUE;
+    DokanVCBUnlock(Vcb);
+    return NULL;
+  }
+  PDokanFCB candidate = DokanLookupFcbByNameLocked(Vcb, FileName);
+  if (candidate != NULL && candidate == ExcludeFcb) {
+    *OutIsSameKey = TRUE;
+  } else if (candidate != NULL &&
+             candidate->NextGarbageCollectableFcb.Flink == NULL &&
+             !DokanFCBIsDetachedOrUnlinked(candidate) &&
+             DokanTryPinFcb(candidate)) {
+    pinned = candidate;
+  }
+  DokanVCBUnlock(Vcb);
+  return pinned;
+}
+
+typedef struct _DOKAN_PIN_ADS_CONTEXT {
+  PDokanFCB *Fcbs;
+  PDokanFCB *StackBuf;
+  ULONG Count;
+  ULONG Capacity;
+  NTSTATUS Status;
+} DOKAN_PIN_ADS_CONTEXT;
+
+static BOOLEAN DokanPinAlternateStreamVisitor(__in PDokanFCB Candidate,
+                                              __inout_opt PVOID Context) {
+  DOKAN_PIN_ADS_CONTEXT *ctx = (DOKAN_PIN_ADS_CONTEXT *)Context;
+  if (ctx == NULL) {
+    return FALSE;
+  }
+  if (Candidate->NextGarbageCollectableFcb.Flink != NULL ||
+      DokanFCBIsDetachedOrUnlinked(Candidate)) {
+    return TRUE;
+  }
+  if (ctx->Count >= ctx->Capacity) {
+    if (ctx->Capacity == 0 ||
+        ctx->Capacity > MAXULONG / 2 / sizeof(PDokanFCB)) {
+      ctx->Status = STATUS_INSUFFICIENT_RESOURCES;
+      return FALSE;
+    }
+    const ULONG newCapacity = ctx->Capacity * 2;
+    PDokanFCB *grown =
+        (PDokanFCB *)DokanAllocZero(newCapacity * sizeof(PDokanFCB));
+    if (grown == NULL) {
+      ctx->Status = STATUS_INSUFFICIENT_RESOURCES;
+      return FALSE;
+    }
+    RtlCopyMemory(grown, ctx->Fcbs, ctx->Count * sizeof(PDokanFCB));
+    if (ctx->Fcbs != ctx->StackBuf) {
+      DokanFree(ctx->Fcbs);
+    }
+    ctx->Fcbs = grown;
+    ctx->Capacity = newCapacity;
+  }
+  if (DokanTryPinFcb(Candidate)) {
+    ctx->Fcbs[ctx->Count++] = Candidate;
+  }
+  return TRUE;
+}
+
+NTSTATUS DokanCollectAndPinAlternateStreamFcbs(
+    __in PDokanVCB Vcb, __in const UNICODE_STRING *BaseName,
+    __in_opt PDokanFCB ExcludeFcb,
+    _Inout_updates_(StackCapacity) PDokanFCB *StackBuf,
+    __in ULONG StackCapacity,
+    _Outptr_result_buffer_(*OutCount) PDokanFCB **OutFcbs,
+    __out PULONG OutCount) {
+  ASSERT(Vcb != NULL);
+  ASSERT(BaseName != NULL);
+  *OutFcbs = StackBuf;
+  *OutCount = 0;
+  if (Vcb == NULL || BaseName == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (Vcb->Dcb->UseAltStream == 0) {
+    return STATUS_SUCCESS;
+  }
+
+  DOKAN_PIN_ADS_CONTEXT ctx = {StackBuf, StackBuf, 0, StackCapacity,
+                               STATUS_SUCCESS};
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+
+  DokanVCBLockRW(Vcb);
+  if (Vcb->StreamFcbCount > 0 &&
+      !DokanIsAttachedSameKeyLocked(ExcludeFcb, BaseName, caseInsensitive)) {
+    DOKAN_RENAME_PREFIX_QUERY query = {BaseName, ExcludeFcb, L':',
+                                       caseInsensitive};
+    DokanVisitRenamePrefixLocked(Vcb, &query, DokanPinAlternateStreamVisitor,
+                                 &ctx);
+  }
+  DokanVCBUnlock(Vcb);
+
+  if (!NT_SUCCESS(ctx.Status)) {
+    // Unpin only after dropping Vcb->Resource because a final unpin acquires
+    // Vcb->Resource exclusively.
+    for (ULONG i = 0; i < ctx.Count; ++i) {
+      DokanUnpinFcb(Vcb, ctx.Fcbs[i]);
+    }
+    if (ctx.Fcbs != StackBuf) {
+      DokanFree(ctx.Fcbs);
+    }
+    return ctx.Status;
+  }
+  *OutFcbs = ctx.Fcbs;
+  *OutCount = ctx.Count;
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN DokanMarkOutcomeUnknownVisitor(__in PDokanFCB Candidate,
+                                              __inout_opt PVOID Context) {
+  UNREFERENCED_PARAMETER(Context);
+  // Also mark GC-queued entries so DokanGetFCB replaces them via
+  // DokanReplaceUnlinkedFcbLocked instead of reusing stale per-stream contexts
+  // or cached FileSize/AllocationSize within the GC grace period.
+  WriteRelease8((CHAR volatile *)&Candidate->RenameOutcomeUnknown, (CHAR)TRUE);
+  return TRUE;
+}
+
+VOID DokanMarkRenameTargetOutcomeUnknownLocked(
+    __in PDokanVCB Vcb, __in_opt PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *DestName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  const BOOLEAN caseInsensitive =
+      (BOOLEAN) !(Vcb->Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE);
+  if (DokanIsAttachedSameKeyLocked(SourceFcb, DestName, caseInsensitive)) {
+    return;
+  }
+  PDokanFCB destFcb = DokanLookupFcbByNameLocked(Vcb, DestName);
+  if (destFcb != NULL && destFcb != SourceFcb) {
+    WriteRelease8((CHAR volatile *)&destFcb->RenameOutcomeUnknown, (CHAR)TRUE);
+  }
+  const BOOLEAN sourceIsStream =
+      (BOOLEAN)(SourceFcb != NULL &&
+                DokanNameContainsStreamColon(&SourceFcb->FileName));
+  if (Vcb->Dcb->UseAltStream != 0 && Vcb->StreamFcbCount > 0 &&
+      !sourceIsStream && !DokanNameContainsStreamColon(DestName)) {
+    DOKAN_RENAME_PREFIX_QUERY query = {DestName, SourceFcb, L':',
+                                       caseInsensitive};
+    DokanVisitRenamePrefixLocked(Vcb, &query, DokanMarkOutcomeUnknownVisitor,
+                                 /*Context=*/NULL);
+  }
+}
+
+VOID DokanMarkRenameTargetOutcomeUnknown(__in PDokanVCB Vcb,
+                                         __in_opt PDokanFCB SourceFcb,
+                                         __in const UNICODE_STRING *DestName) {
+  ASSERT(Vcb != NULL);
+  ASSERT(DestName != NULL);
+  if (Vcb == NULL || DestName == NULL) {
+    return;
+  }
+  DokanVCBLockRW(Vcb);
+  DokanMarkRenameTargetOutcomeUnknownLocked(Vcb, SourceFcb, DestName);
+  DokanVCBUnlock(Vcb);
 }
 
 // Caller must hold Vcb->Resource shared or exclusive so DirFcb->FileName and
@@ -1243,7 +1823,8 @@ BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb) {
     PDokanFCB candidate = CONTAINING_RECORD(entry, DokanFCB, ReplacedFcbLinks);
     if (ReadAcquire8((CHAR const volatile *)&candidate->RenameOutcomeUnknown) ==
             FALSE ||
-        ReadAcquire8((CHAR const volatile *)&candidate->Unlinked) != FALSE) {
+        ReadAcquire8((CHAR const volatile *)&candidate->Unlinked) != FALSE ||
+        DokanFCBIsPosixUnlinked(candidate)) {
       continue;
     }
     if (DokanIsOpenDescendantCandidateLocked(DirFcb, candidate,
@@ -1255,19 +1836,94 @@ BOOLEAN DokanHasOpenDescendantFcb(__in PDokanVCB Vcb, __in PDokanFCB DirFcb) {
   return hasOpen;
 }
 
-VOID DokanDetachConflictingRenameTargetLocked(
+static _Ret_maybenull_ PDokanFCB DokanProbeContendedPosixTargetLocked(
     __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
-    __in const UNICODE_STRING *NewFileName) {
+    __in const UNICODE_STRING *NewFileName, __in BOOLEAN ForceDetachNonDir) {
+  PDokanFCB target = DokanLookupFcbByNameLocked(Vcb, NewFileName);
+  if (target == NULL || target == SourceFcb ||
+      target->NextGarbageCollectableFcb.Flink != NULL) {
+    return NULL;
+  }
+  if (ForceDetachNonDir && !DokanNeedsDisplacedDirNotifyCleanup(target)) {
+    return NULL;
+  }
+  if (DokanFCBTryLockRW(target)) {
+    DokanFCBUnlock(target);
+    return NULL;
+  }
+  return DokanTryPinFcb(target) ? target : NULL;
+}
+
+static BOOLEAN DokanDetachLivePosixTargetLocked(
+    __in PDokanVCB Vcb, __inout PDokanFCB ConflictingFcb,
+    __in BOOLEAN ForceDetachNonDir,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
+  const BOOLEAN needsNotifyCleanup =
+      DokanNeedsDisplacedDirNotifyCleanup(ConflictingFcb);
+  BOOLEAN locked = DokanFCBTryLockRW(ConflictingFcb);
+  if (!locked && OutContendedFcb != NULL &&
+      (needsNotifyCleanup || !ForceDetachNonDir) &&
+      DokanTryPinFcb(ConflictingFcb)) {
+    *OutContendedFcb = ConflictingFcb;
+    return FALSE;
+  }
+  if (!locked && needsNotifyCleanup) {
+    DokanFCBLockRW(ConflictingFcb);
+    locked = TRUE;
+  }
+  // Remove ConflictingFcb from Vcb->FcbTable now so every remaining table entry
+  // stays !ReplacedByRename even if the caller subsequently defers on a
+  // contended source FCB before calling DokanRenameFcb.
+  if (!DokanRemoveAndDetachFcbLocked(Vcb, ConflictingFcb)) {
+    MarkFcbDetachedLocked(Vcb, ConflictingFcb);
+  }
+  DokanMaybeMarkPosixUnlinkedLocked(ConflictingFcb);
+  // Drain armed directory waiters even if RenameOutcomeUnknown skipped setting
+  // PosixUnlinked, since ConflictingFcb no longer owns NewFileName.
+  if (locked && needsNotifyCleanup) {
+    DokanCleanupDisplacedDirNotifyWaitersLocked(Vcb, ConflictingFcb);
+  }
+  if (locked) {
+    DokanFCBUnlock(ConflictingFcb);
+  }
+  return TRUE;
+}
+
+BOOLEAN DokanDetachConflictingRenameTargetLocked(
+    __in PDokanVCB Vcb, __in PDokanFCB SourceFcb,
+    __in const UNICODE_STRING *NewFileName,
+    __in BOOLEAN MarkTargetPosixUnlinked, __in BOOLEAN ForceDetachNonDir,
+    _Outptr_opt_result_maybenull_ PDokanFCB *OutContendedFcb) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
   ASSERT(ExIsResourceAcquiredSharedLite(&SourceFcb->MainResource) == 0);
+  if (OutContendedFcb != NULL) {
+    *OutContendedFcb = NULL;
+  }
+  // Probe a live POSIX target before evicting descendants/ADS so the common
+  // contended case defers with zero Vcb->FcbTable mutation.
+  if (MarkTargetPosixUnlinked && OutContendedFcb != NULL) {
+    PDokanFCB contended = DokanProbeContendedPosixTargetLocked(
+        Vcb, SourceFcb, NewFileName, ForceDetachNonDir);
+    if (contended != NULL) {
+      *OutContendedFcb = contended;
+      return FALSE;
+    }
+  }
   // Evict stale descendants and alternate-stream FCBs before looking up or
   // marking conflictingFcb detached in place, so non-replacing renames still
   // evict and every entry in Vcb->FcbTable satisfies !ReplacedByRename during
   // the scan.
-  DokanEvictStaleRenameDescendantFcbsLocked(Vcb, SourceFcb, NewFileName);
+  if (!DokanEvictStaleRenameDescendantFcbsLocked(
+          Vcb, SourceFcb, NewFileName, MarkTargetPosixUnlinked,
+          MarkTargetPosixUnlinked ? OutContendedFcb : NULL)) {
+    return FALSE;
+  }
   PDokanFCB conflictingFcb = DokanLookupFcbByNameLocked(Vcb, NewFileName);
   if (conflictingFcb == NULL || conflictingFcb == SourceFcb) {
-    return;
+    return TRUE;
   }
   if (conflictingFcb->NextGarbageCollectableFcb.Flink != NULL) {
     // Collect GC-queued targets here while no FCB locks are held so
@@ -1275,11 +1931,16 @@ VOID DokanDetachConflictingRenameTargetLocked(
     // FsRtlTeardownPerStreamContexts nested under SourceFcb->MainResource.
     ASSERT(!conflictingFcb->ReplacedByRename);
     GarbageCollectFCB(Vcb, conflictingFcb, /*RemoveFromTable=*/TRUE);
-    return;
+    return TRUE;
+  }
+  if (MarkTargetPosixUnlinked) {
+    return DokanDetachLivePosixTargetLocked(Vcb, conflictingFcb,
+                                            ForceDetachNonDir, OutContendedFcb);
   }
   DokanFCBLockRW(conflictingFcb);
   MarkFcbDetachedLocked(Vcb, conflictingFcb);
   DokanFCBUnlock(conflictingFcb);
+  return TRUE;
 }
 
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,

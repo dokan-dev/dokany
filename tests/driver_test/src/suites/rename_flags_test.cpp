@@ -34,6 +34,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/os_info.h"
+#include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "fstest/core/temp_dir.h"
 #include "sys/public.h"
@@ -2361,6 +2362,1493 @@ TEST(RenameFlagsSuite, DirectoryWithOpenDescendantValidatesFlagsFirst) {
   }
 
   fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr ULONG kPosixReplaceFlags = fstest::nt::kFileRenameReplaceIfExists |
+                                     fstest::nt::kFileRenamePosixSemantics;
+
+bool LoadSystemVersionDll(std::vector<uint8_t> *out, std::string *error) {
+  std::array<wchar_t, MAX_PATH> sys_dir{};
+  const UINT len =
+      ::GetSystemDirectoryW(sys_dir.data(), static_cast<UINT>(sys_dir.size()));
+  if (len == 0 || len >= sys_dir.size()) {
+    *error = "GetSystemDirectoryW failed";
+    return false;
+  }
+  const std::wstring path =
+      std::wstring(sys_dir.data(), len) + L"\\version.dll";
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!h.valid()) {
+    *error = "CreateFileW(version.dll) failed: " +
+             fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  auto bytes = fstest::core::ReadAllBytes(h.get());
+  if (!bytes.ok() || bytes.value->empty()) {
+    *error = "ReadAllBytes(version.dll) failed";
+    return false;
+  }
+  out->resize(bytes.value->size());
+  std::memcpy(out->data(), bytes.value->data(), bytes.value->size());
+  return true;
+}
+
+bool ArmDirWatch(HANDLE watch_h, AsyncRequest *req, DWORD filter) {
+  req->Reset();
+  std::memset(req->buf.ptr, 0, req->size());
+  if (::ReadDirectoryChangesW(watch_h, req->buf.ptr, req->size(),
+                              /*bWatchSubtree=*/FALSE, filter, nullptr,
+                              &req->ov, nullptr) == FALSE) {
+    return false;
+  }
+  req->pending = true;
+  return true;
+}
+
+// Verifies POSIX replacement detaches the target FCB, reports
+// DeletePending=TRUE on FileStandardInformation and FileAllInformation, blocks
+// re-rename and disposition updates in the kernel without invoking user-mode
+// callbacks, suppresses stale change notifications on the displaced handle, and
+// delivers Cleanup with DeletePending=FALSE even for FILE_DELETE_ON_CLOSE
+// handles.
+TEST(RenameFlagsSuite,
+     PosixReplaceDisplacesTargetAndSuppressesCleanupDeleteAndNotify) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenPosixDispVol");
+  fs->SeedDirectory(L"\\w");
+  fs->SeedFile(L"\\w\\src.bin", std::vector<uint8_t>(16u, 0x22u));
+  fs->SeedFile(L"\\w\\dst.bin", std::vector<uint8_t>(8u, 0x11u));
+
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  auto disp_calls = std::make_shared<std::atomic<int>>(0);
+  auto dst_cleanups = std::make_shared<std::atomic<int>>(0);
+  auto dst_delete_cleanups = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+  fs->SetHook(FsOp::kSetDisposition,
+              [disp_calls](const OpContext &, NTSTATUS *) {
+                disp_calls->fetch_add(1, std::memory_order_acq_rel);
+                return false;
+              });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"w\\src.bin");
+  const std::wstring dst_path = mount.Path(L"w\\dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+
+  auto dst_open = fstest::core::NtOpenFilePath(
+      nt_dst,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+          FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+      kShareAll,
+      fstest::nt::kFileSynchronousIoNonalert | fstest::nt::kFileDeleteOnClose);
+  ASSERT_EQ(dst_open.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(dst_open.status);
+  fstest::core::UniqueHandle dst_h = std::move(*dst_open.value);
+
+  {
+    fstest::core::UniqueHandle src_h(
+        ::CreateFileW(src_path.c_str(), DELETE | SYNCHRONIZE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src_h.valid());
+    const auto ren = fstest::core::SetRenameInfoEx(src_h.get(), nt_dst, nullptr,
+                                                   kPosixReplaceFlags);
+    ASSERT_EQ(ren.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ren.status);
+  }
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+
+  const auto std_info = fstest::core::QueryStandardInfo(dst_h.get());
+  ASSERT_EQ(std_info.status, STATUS_SUCCESS);
+  EXPECT_EQ(std_info.value->delete_pending, TRUE);
+  EXPECT_EQ(std_info.value->number_of_links, 0u);
+
+  std::vector<uint64_t> all_buf(128, 0u);
+  fstest::nt::IoStatusBlock iosb{};
+  const NTSTATUS all_st = fstest::core::Ntdll().NtQueryInformationFile(
+      dst_h.get(), &iosb, all_buf.data(),
+      static_cast<ULONG>(all_buf.size() * sizeof(uint64_t)),
+      fstest::nt::FileInfoClass::FileAllInformation);
+  ASSERT_EQ(all_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(all_st);
+  const auto *all =
+      reinterpret_cast<const fstest::nt::FileAllInfo *>(all_buf.data());
+  EXPECT_EQ(all->standard_information.delete_pending, TRUE);
+  EXPECT_EQ(all->standard_information.number_of_links, 0u);
+
+  // Re-rename and disposition changes are rejected in the kernel.
+  EXPECT_EQ(fstest::core::SetRenameInfoEx(dst_h.get(), L"again.bin", nullptr,
+                                          kPosixReplaceFlags)
+                .status,
+            STATUS_ACCESS_DENIED);
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(fstest::core::SetDisposition(dst_h.get(), false).status,
+            STATUS_FILE_DELETED);
+  EXPECT_EQ(fstest::core::SetDisposition(dst_h.get(), true).status,
+            STATUS_FILE_DELETED);
+  if (fstest::core::GetOsInfo().build >= fstest::core::kBuildWin10_1709) {
+    EXPECT_EQ(fstest::core::SetDispositionEx(
+                  dst_h.get(), fstest::nt::kFileDispositionOnClose)
+                  .status,
+              STATUS_FILE_DELETED);
+  }
+  EXPECT_EQ(disp_calls->load(std::memory_order_acquire), 0);
+
+  // Empty-name relative reopen fails closed instead of opening the replacement.
+  EXPECT_EQ(fstest::core::OpenRelative(dst_h.get(), L"", FILE_READ_ATTRIBUTES,
+                                       kShareAll, fstest::nt::kFileOpen, 0)
+                .status,
+            STATUS_DELETE_PENDING);
+
+  // Arm a directory watcher after replacement; extending write, SetBasicInfo,
+  // and closing dst_h must emit zero events for dst.bin (fenced by sentinel).
+  fstest::core::UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"w").c_str(), FILE_LIST_DIRECTORY, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid());
+  constexpr DWORD kFilter =
+      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES |
+      FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+  AsyncRequestGuard watch_guard{
+      watch_h.get(), std::make_unique<AsyncRequest>(kRenameNotifyBufSize)};
+  ASSERT_TRUE(watch_guard.req->valid());
+  ASSERT_TRUE(ArmDirWatch(watch_h.get(), watch_guard.req.get(), kFilter));
+
+  const std::vector<uint8_t> grown(4096u, 0x55u);
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(dst_h.get(), grown.data(),
+                        static_cast<DWORD>(grown.size()), &written, nullptr),
+            FALSE);
+  fstest::nt::FileBasicInfo basic{};
+  basic.file_attributes = FILE_ATTRIBUTE_HIDDEN;
+  EXPECT_EQ(fstest::core::SetBasicInfo(dst_h.get(), basic).status,
+            STATUS_SUCCESS);
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fs->SetHook(FsOp::kCleanup, [dst_cleanups, dst_delete_cleanups, self_pid](
+                                  const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\W\\DST.BIN") {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+        dst_cleanups->fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (ctx.file_info != nullptr && ctx.file_info->DeletePending != FALSE) {
+        dst_delete_cleanups->fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+    return false;
+  });
+  dst_h.reset();
+  EXPECT_EQ(dst_cleanups->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(dst_delete_cleanups->load(std::memory_order_acquire), 0);
+
+  ASSERT_TRUE(
+      fstest::core::WriteFileContents(mount.Path(L"w\\sentinel.bin"), "s")
+          .ok());
+  std::vector<NotifyRecord> records;
+  bool saw_sentinel = false;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!saw_sentinel) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      break;
+    }
+    const DWORD rem = static_cast<DWORD>(deadline - now);
+    if (::WaitForSingleObject(watch_guard.req->event.get(), rem) !=
+        WAIT_OBJECT_0) {
+      break;
+    }
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(watch_h.get(), watch_guard.req.get(), 0u,
+                                    &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(watch_guard.req->bytes(), bytes, &records,
+                                      &parse_err, EmptyNotifyBehavior::kReject))
+        << parse_err;
+    for (const auto &rec : records) {
+      if (rec.name == L"sentinel.bin") {
+        saw_sentinel = true;
+      }
+    }
+    if (!saw_sentinel) {
+      ASSERT_TRUE(ArmDirWatch(watch_h.get(), watch_guard.req.get(), kFilter));
+    }
+  }
+  EXPECT_TRUE(saw_sentinel);
+  for (const auto &rec : records) {
+    EXPECT_NE(rec.name, L"dst.bin") << "stale action=" << rec.action;
+  }
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+
+  std::vector<uint8_t> repl;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\w\\dst.bin", &repl));
+  EXPECT_EQ(repl, std::vector<uint8_t>(16u, 0x22u));
+
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies a user-mode MoveFile returning STATUS_NOT_SUPPORTED leaves both
+// source and target FCBs attached and sharing their DataSectionObject.
+TEST(RenameFlagsSuite, PosixReplaceMoveFileNotSupportedLeavesFcbsIntact) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenPosixUnsupVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile,
+              [move_calls](const OpContext &, NTSTATUS *status_out) {
+                move_calls->fetch_add(1, std::memory_order_acq_rel);
+                *status_out = STATUS_NOT_SUPPORTED;
+                return true;
+              });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"src.bin");
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  fstest::core::UniqueHandle src_h(::CreateFileW(
+      src_path.c_str(), GENERIC_READ | DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle dst_h(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ | SYNCHRONIZE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(src_h.valid() && dst_h.valid());
+
+  const auto ren = fstest::core::SetRenameInfoEx(
+      src_h.get(), fstest::core::VerbatimToNtPath(dst_path), nullptr,
+      kPosixReplaceFlags);
+  EXPECT_EQ(ren.status, STATUS_NOT_SUPPORTED)
+      << fstest::core::FormatNtStatus(ren.status);
+  // Windows retries failing rename IRPs when FILE_RENAME_REPLACE_IF_EXISTS is
+  // set (observed 2 calls on Windows 11 26300; see
+  // RawWirePreservesExFlagsAndZeroesLegacyUpperBytes).
+  EXPECT_GE(move_calls->load(std::memory_order_acquire), 1);
+
+  const auto std_dst = fstest::core::QueryStandardInfo(dst_h.get());
+  ASSERT_EQ(std_dst.status, STATUS_SUCCESS);
+  EXPECT_EQ(std_dst.value->delete_pending, FALSE);
+  EXPECT_EQ(std_dst.value->number_of_links, 1u);
+
+  fstest::core::UniqueHandle src2(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle dst2(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(src2.valid() && dst2.valid());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectHandlesShareDataSection(src_h.get(), src2.get(), 0x11u, 0x33u));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectHandlesShareDataSection(dst_h.get(), dst2.get(), 0x22u, 0x44u));
+
+  src2.reset();
+  dst2.reset();
+  src_h.reset();
+  dst_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies kernel pre-dispatch checks reject invalid POSIX node replacements
+// (type mismatch, missing FILE_SHARE_DELETE, legacy DELETE_PENDING, transferred
+// FILE_DELETE_ON_CLOSE, and active SEC_IMAGE) without invoking MoveFile.
+TEST(RenameFlagsSuite, PosixReplacePreDispatchRejectionsSkipMoveFile) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::vector<uint8_t> dll_bytes;
+  std::string error;
+  ASSERT_TRUE(LoadSystemVersionDll(&dll_bytes, &error)) << error;
+
+  auto fs = ControllableFs::Create(L"RenPosixPreVol");
+  fs->SeedFile(L"\\src.bin", {'s'});
+  fs->SeedFile(L"\\src_dp.bin", {'p'});
+  fs->SeedDirectory(L"\\sdir");
+  fs->SeedDirectory(L"\\tdir");
+  fs->SeedFile(L"\\tfile.bin", {'t'});
+  fs->SeedFile(L"\\tdp.bin", {'d'});
+  fs->SeedFile(L"\\tdoc.bin", {'c'});
+  fs->SeedFile(L"\\timg.dll", dll_bytes);
+
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle src_h(::CreateFileW(
+      mount.Path(L"src.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle sdir_h(::CreateFileW(
+      mount.Path(L"sdir").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(src_h.valid() && sdir_h.valid());
+
+  // File -> open directory (noD) -> STATUS_FILE_IS_A_DIRECTORY.
+  {
+    fstest::core::UniqueHandle td(::CreateFileW(
+        mount.Path(L"tdir").c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    ASSERT_TRUE(td.valid());
+    EXPECT_EQ(
+        fstest::core::SetRenameInfoEx(
+            src_h.get(), fstest::core::VerbatimToNtPath(mount.Path(L"tdir")),
+            nullptr, kPosixReplaceFlags)
+            .status,
+        STATUS_FILE_IS_A_DIRECTORY);
+  }
+
+  // Directory -> open file (noD) -> STATUS_NOT_A_DIRECTORY; file -> open file
+  // (noD, simple and qualified) -> STATUS_SHARING_VIOLATION.
+  {
+    fstest::core::UniqueHandle tf(
+        ::CreateFileW(mount.Path(L"tfile.bin").c_str(), GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(tf.valid());
+    const std::wstring nt_tf =
+        fstest::core::VerbatimToNtPath(mount.Path(L"tfile.bin"));
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(sdir_h.get(), nt_tf, nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_NOT_A_DIRECTORY);
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(src_h.get(), nt_tf, nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_SHARING_VIOLATION);
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(src_h.get(), L"tfile.bin", nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_SHARING_VIOLATION);
+  }
+
+  // Delete-pending + noD -> STATUS_SHARING_VIOLATION; delete-pending + RWD ->
+  // STATUS_DELETE_PENDING.
+  {
+    const std::wstring nt_dp =
+        fstest::core::VerbatimToNtPath(mount.Path(L"tdp.bin"));
+    fstest::core::UniqueHandle tdp(
+        ::CreateFileW(mount.Path(L"tdp.bin").c_str(), DELETE | GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(tdp.valid());
+    ASSERT_EQ(fstest::core::SetDisposition(tdp.get(), true).status,
+              STATUS_SUCCESS);
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(src_h.get(), nt_dp, nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_SHARING_VIOLATION);
+  }
+  {
+    const std::wstring nt_doc =
+        fstest::core::VerbatimToNtPath(mount.Path(L"tdoc.bin"));
+    auto h1 =
+        fstest::core::NtOpenFilePath(nt_doc, DELETE | SYNCHRONIZE, kShareAll,
+                                     fstest::nt::kFileSynchronousIoNonalert |
+                                         fstest::nt::kFileDeleteOnClose);
+    ASSERT_EQ(h1.status, STATUS_SUCCESS);
+    auto h2 = fstest::core::NtOpenFilePath(
+        nt_doc, FILE_READ_DATA | SYNCHRONIZE, kShareAll,
+        fstest::nt::kFileSynchronousIoNonalert);
+    ASSERT_EQ(h2.status, STATUS_SUCCESS);
+    h1.value->reset();
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(src_h.get(), nt_doc, nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_DELETE_PENDING);
+  }
+
+  // Active SEC_IMAGE section -> STATUS_ACCESS_DENIED.
+  {
+    fstest::core::UniqueHandle ti(::CreateFileW(
+        mount.Path(L"timg.dll").c_str(), GENERIC_READ | GENERIC_EXECUTE,
+        kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(ti.valid());
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        ti.get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+    ASSERT_TRUE(sec.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile view(
+        ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 0));
+    ASSERT_TRUE(view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(
+                  src_h.get(),
+                  fstest::core::VerbatimToNtPath(mount.Path(L"timg.dll")),
+                  nullptr, kPosixReplaceFlags)
+                  .status,
+              STATUS_ACCESS_DENIED);
+  }
+
+  // Legacy DELETE_PENDING source -> STATUS_ACCESS_DENIED before target type,
+  // FILE_SHARE_DELETE, or RH oplock break (matching live NTFS).
+  {
+    fstest::core::UniqueHandle src_dp(::CreateFileW(
+        mount.Path(L"src_dp.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src_dp.valid());
+    ASSERT_EQ(fstest::core::SetDisposition(src_dp.get(), true).status,
+              STATUS_SUCCESS);
+
+    fstest::core::UniqueHandle td(::CreateFileW(
+        mount.Path(L"tdir").c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    ASSERT_TRUE(td.valid());
+    EXPECT_EQ(
+        fstest::core::SetRenameInfoEx(
+            src_dp.get(), fstest::core::VerbatimToNtPath(mount.Path(L"tdir")),
+            nullptr, kPosixReplaceFlags)
+            .status,
+        STATUS_ACCESS_DENIED);
+
+    fstest::core::UniqueHandle tf(
+        ::CreateFileW(mount.Path(L"tfile.bin").c_str(), GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(tf.valid());
+    AsyncRequestGuard op_guard;
+    constexpr DWORD kRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
+    ASSERT_TRUE(StartPendingOplockRequest(tf.get(), kRh, &op_guard));
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(
+                  src_dp.get(),
+                  fstest::core::VerbatimToNtPath(mount.Path(L"tfile.bin")),
+                  nullptr, kPosixReplaceFlags)
+                  .status,
+              STATUS_ACCESS_DENIED);
+    EXPECT_EQ(fstest::core::SetRenameInfoEx(src_dp.get(), L"tfile.bin", nullptr,
+                                            kPosixReplaceFlags)
+                  .status,
+              STATUS_ACCESS_DENIED);
+    EXPECT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 0u),
+              WAIT_TIMEOUT);
+    op_guard.CancelAndDrain();
+  }
+
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+  sdir_h.reset();
+  src_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies POSIX replace breaks a target RH oplock to R before checking
+// FILE_SHARE_DELETE (ACK without closing -> STATUS_SHARING_VIOLATION, close ->
+// STATUS_SUCCESS, cancel while parked preserves both FCBs), and does not break
+// a target RW oplock (no H).
+TEST(RenameFlagsSuite, PosixReplaceBreaksTargetHandleOplockBeforeShareCheck) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  auto fs = ControllableFs::Create(L"RenPosixOpVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  fs->SeedFile(L"\\tgt.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  fs->SeedFile(L"\\src_rw.bin", std::vector<uint8_t>(16u, 0x33u));
+  fs->SeedFile(L"\\tgt_rw.bin", std::vector<uint8_t>(16u, 0x44u));
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"src.bin");
+  const std::wstring tgt_path = mount.Path(L"tgt.bin");
+  const std::wstring nt_tgt = fstest::core::VerbatimToNtPath(tgt_path);
+  constexpr DWORD kRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
+  constexpr DWORD kRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+
+  enum class BreakAction : uint8_t { kCancel, kAckToNone, kClose };
+  auto run_rh_case = [&](BreakAction action) {
+    fstest::core::UniqueHandle holder(::CreateFileW(
+        tgt_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(holder.valid());
+    AsyncRequestGuard op_guard;
+    ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kRh, &op_guard));
+
+    auto src_h = std::make_shared<fstest::core::UniqueHandle>(
+        ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(src_h->valid());
+    auto ren_st = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+    {
+      ScopedWorker worker(wait_ms);
+      OplockHolderCloseGuard close_guard{&op_guard, &holder};
+      ASSERT_TRUE(worker.Start([src_h, nt_tgt, ren_st] {
+        const auto res = fstest::core::SetRenameInfoEx(
+            src_h->get(), nt_tgt, nullptr, kPosixReplaceFlags);
+        ren_st->store(res.status, std::memory_order_release);
+      }));
+
+      DWORD brk_err = ERROR_SUCCESS;
+      DWORD brk_bytes = 0;
+      ASSERT_TRUE(WaitOverlappedError(holder.get(), op_guard.req.get(), wait_ms,
+                                      &brk_err, &brk_bytes));
+      ASSERT_EQ(brk_err, static_cast<DWORD>(ERROR_SUCCESS));
+      ASSERT_GE(brk_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+      REQUEST_OPLOCK_OUTPUT_BUFFER out{};
+      std::memcpy(&out, op_guard.req->buf.ptr, sizeof(out));
+      EXPECT_EQ(out.OriginalOplockLevel, kRh);
+      EXPECT_EQ(out.NewOplockLevel,
+                static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
+      EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+      EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+      auto ack_to_none = [&] {
+        REQUEST_OPLOCK_INPUT_BUFFER ack{};
+        ack.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+        ack.StructureLength = sizeof(ack);
+        ack.RequestedOplockLevel = 0;
+        ack.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
+        REQUEST_OPLOCK_OUTPUT_BUFFER ack_out{};
+        const FsctlOutcome ack_res =
+            SendFsctlBounded(holder.get(), FSCTL_REQUEST_OPLOCK, &ack,
+                             static_cast<ULONG>(sizeof(ack)), &ack_out,
+                             static_cast<ULONG>(sizeof(ack_out)), wait_ms);
+        ASSERT_TRUE(ack_res.succeeded_strict())
+            << fstest::core::FormatNtStatus(ack_res.status);
+      };
+
+      if (action == BreakAction::kCancel) {
+        std::string cancel_err;
+        ASSERT_TRUE(CancelRenameWorkerUntilDone(
+            src_h->get(), worker.native_handle(), wait_ms, &cancel_err))
+            << cancel_err;
+        ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+        if (worker.joinable()) {
+          ASSERT_TRUE(worker.Join(wait_ms));
+        }
+        EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_CANCELLED);
+        // ACK the RH -> R break to None while keeping holder open so opening
+        // tgt2 for write cannot block on the unacknowledged break.
+        ASSERT_NO_FATAL_FAILURE(ack_to_none());
+        // Neither source nor target was marked RenameOutcomeUnknown.
+        fstest::core::UniqueHandle tgt2(
+            ::CreateFileW(tgt_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        ASSERT_TRUE(tgt2.valid());
+        ASSERT_NO_FATAL_FAILURE(ExpectHandlesShareDataSection(
+            holder.get(), tgt2.get(), 0x22u, 0x23u));
+        fstest::core::UniqueHandle src2(::CreateFileW(
+            src_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        ASSERT_TRUE(src2.valid());
+        ASSERT_NO_FATAL_FAILURE(ExpectHandlesShareDataSection(
+            src_h->get(), src2.get(), 0x11u, 0x12u));
+        close_guard.Release();
+      } else if (action == BreakAction::kAckToNone) {
+        ASSERT_NO_FATAL_FAILURE(ack_to_none());
+        ASSERT_TRUE(worker.Join(wait_ms));
+        EXPECT_EQ(ren_st->load(std::memory_order_acquire),
+                  STATUS_SHARING_VIOLATION);
+        EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+        close_guard.Release();
+      } else {
+        close_guard.Release();
+        ASSERT_TRUE(worker.Join(wait_ms));
+        EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_SUCCESS);
+        EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+      }
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kCancel));
+  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kAckToNone));
+  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kClose));
+
+  // RW (no H) on a target with FILE_SHARE_DELETE is not broken by POSIX rename.
+  {
+    const std::wstring tgt_rw = mount.Path(L"tgt_rw.bin");
+    fstest::core::UniqueHandle holder(
+        ::CreateFileW(tgt_rw.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(holder.valid());
+    AsyncRequestGuard op_guard;
+    ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kRw, &op_guard));
+    fstest::core::UniqueHandle src_rw(::CreateFileW(
+        mount.Path(L"src_rw.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src_rw.valid());
+    const auto ren = fstest::core::SetRenameInfoEx(
+        src_rw.get(), fstest::core::VerbatimToNtPath(tgt_rw), nullptr,
+        kPosixReplaceFlags);
+    EXPECT_EQ(ren.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ren.status);
+    EXPECT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 0u),
+              WAIT_TIMEOUT);
+    op_guard.CancelAndDrain();
+  }
+
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+void RunAbortedPosixReplaceDetachesTargetCase(bool use_timeout,
+                                              bool race_open_after_abort) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(use_timeout ? L"RenPosixToVol"
+                                               : L"RenPosixCanVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+  fstest::core::UniqueHandle dst_h(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(dst_h.valid());
+  fstest::core::UniqueHandle dst_sec(::CreateFileMappingW(
+      dst_h.get(), nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(dst_sec.valid());
+  fstest::core::UniqueViewOfFile dst_view(
+      ::MapViewOfFile(dst_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(dst_view.valid());
+  ASSERT_TRUE(AllViewBytesEqual(dst_view.get(), kSectionPageSize, 0x11u));
+
+  const DWORD open_flags =
+      use_timeout ? FILE_ATTRIBUTE_NORMAL : FILE_FLAG_OVERLAPPED;
+  const DWORD open_access =
+      use_timeout ? (DELETE | SYNCHRONIZE) : static_cast<DWORD>(DELETE);
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(mount.Path(L"src.bin").c_str(), open_access, kShareAll,
+                    nullptr, OPEN_EXISTING, open_flags, nullptr));
+  ASSERT_TRUE(src_h->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  auto reset_ok = std::make_shared<std::atomic<bool>>(false);
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [gate, reset_ok, move_calls, self_pid,
+                                use_timeout](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\SRC.BIN") {
+      const int call_idx =
+          move_calls->fetch_add(1, std::memory_order_acq_rel) + 1;
+      if (call_idx == 1) {
+        if (use_timeout && GetDokanApi().ResetTimeout(/*timeout=*/1u,
+                                                      ctx.file_info) != FALSE) {
+          reset_ok->store(true, std::memory_order_release);
+        }
+        gate->Enter();
+      }
+    }
+    // Commit \src.bin -> \dst.bin late after the kernel aborts the IRP.
+    return false;
+  });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto raced_h = std::make_shared<fstest::core::UniqueHandle>();
+  auto raced_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto open_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(open_done->valid());
+  {
+    ScopedWorker worker(wait_ms);
+    ScopedWorker open_worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(worker.Start([src_h, nt_dst, rename_status] {
+      const auto res = fstest::core::SetRenameInfoEx(
+          src_h->get(), nt_dst, nullptr, kPosixReplaceFlags);
+      rename_status->store(res.status, std::memory_order_release);
+    }));
+
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    if (use_timeout) {
+      EXPECT_TRUE(reset_ok->load(std::memory_order_acquire));
+      ASSERT_TRUE(worker.Join(wait_ms))
+          << "move_calls=" << move_calls->load(std::memory_order_acquire);
+    } else {
+      std::string cancel_err;
+      ASSERT_TRUE(CancelRenameWorkerUntilDone(
+          src_h->get(), worker.native_handle(), wait_ms, &cancel_err))
+          << cancel_err;
+      ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+    }
+
+    if (race_open_after_abort) {
+      // An open started between abort and the late MoveFile reply must stay
+      // fenced behind the orphaned rename until reconciliation completes.
+      ASSERT_TRUE(open_worker.Start([dst_path, raced_h, raced_err, open_done] {
+        ::SetLastError(ERROR_SUCCESS);
+        raced_h->reset(::CreateFileW(
+            dst_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!raced_h->valid()) {
+          raced_err->store(::GetLastError(), std::memory_order_release);
+        }
+        ::SetEvent(open_done->get());
+      }));
+      EXPECT_EQ(::WaitForSingleObject(open_done->get(), 150u), WAIT_TIMEOUT);
+    }
+
+    gate->ReleaseAll();
+    if (worker.joinable()) {
+      ASSERT_TRUE(worker.Join(wait_ms));
+    }
+    if (race_open_after_abort) {
+      ASSERT_TRUE(open_worker.Join(wait_ms));
+    }
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+
+  const NTSTATUS expected =
+      use_timeout ? STATUS_INSUFFICIENT_RESOURCES : STATUS_CANCELLED;
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), expected)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+
+  // Reopening \dst.bin (or draining the fenced opener) after the late commit
+  // must allocate a fresh FCB instead of aliasing dst_h's DataSectionObject.
+  fstest::core::UniqueHandle new_h;
+  if (race_open_after_abort) {
+    new_h = std::move(*raced_h);
+    ASSERT_TRUE(new_h.valid()) << fstest::core::FormatWin32Error(
+        raced_err->load(std::memory_order_acquire));
+  } else {
+    new_h.reset(::CreateFileW(dst_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              kShareAll, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(new_h.valid());
+  }
+  fstest::core::UniqueHandle new_sec(::CreateFileMappingW(
+      new_h.get(), nullptr, PAGE_READWRITE, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(new_sec.valid());
+  fstest::core::UniqueViewOfFile new_view(::MapViewOfFile(
+      new_sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(new_view.valid());
+  EXPECT_TRUE(AllViewBytesEqual(new_view.get(), kSectionPageSize, 0x22u));
+  EXPECT_TRUE(AllViewBytesEqual(dst_view.get(), kSectionPageSize, 0x11u));
+  std::memset(new_view.get(), 0x33u, kSectionPageSize);
+  EXPECT_TRUE(AllViewBytesEqual(dst_view.get(), kSectionPageSize, 0x11u));
+
+  // Closing the detached old target FCB must not evict new_h's FCB.
+  dst_view.reset();
+  dst_sec.reset();
+  dst_h.reset();
+  fstest::core::UniqueHandle reopen(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(reopen.valid());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectHandlesShareDataSection(reopen.get(), new_h.get(), 0x33u, 0x44u));
+
+  reopen.reset();
+  new_view.reset();
+  new_sec.reset();
+  new_h.reset();
+  src_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies canceling or timing out an in-flight POSIX node-replacing rename
+// keeps the destination fenced as an orphan until the late STATUS_SUCCESS reply
+// latches RenameOutcomeUnknown on the destination FCB (including for an opener
+// started between cancel and late commit) and preserves cancel/timeout status.
+TEST(RenameFlagsSuite, CanceledPosixReplaceDetachesTargetFcbBeforeLateCommit) {
+  ASSERT_NO_FATAL_FAILURE(RunAbortedPosixReplaceDetachesTargetCase(
+      /*use_timeout=*/false, /*race_open_after_abort=*/false));
+  ASSERT_NO_FATAL_FAILURE(RunAbortedPosixReplaceDetachesTargetCase(
+      /*use_timeout=*/false, /*race_open_after_abort=*/true));
+}
+
+TEST(RenameFlagsSuite, TimedOutPosixReplaceDetachesTargetFcbBeforeLateCommit) {
+  ASSERT_NO_FATAL_FAILURE(RunAbortedPosixReplaceDetachesTargetCase(
+      /*use_timeout=*/true, /*race_open_after_abort=*/false));
+  ASSERT_NO_FATAL_FAILURE(RunAbortedPosixReplaceDetachesTargetCase(
+      /*use_timeout=*/true, /*race_open_after_abort=*/true));
+}
+
+void RunCanceledPosixReplaceUncommittedReplyCase(NTSTATUS reply_status,
+                                                 const wchar_t *vol_label) {
+  SCOPED_TRACE(fstest::core::FormatNtStatus(reply_status));
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(vol_label);
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+  fstest::core::UniqueHandle dst_h(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(mount.Path(L"src.bin").c_str(), DELETE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(dst_h.valid() && src_h->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(FsOp::kMoveFile, [gate, self_pid, reply_status](
+                                   const OpContext &ctx, NTSTATUS *status_out) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\SRC.BIN") {
+      gate->Enter();
+      *status_out = reply_status;
+      return true;
+    }
+    return false;
+  });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    ScopedWorker worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(worker.Start([src_h, nt_dst, rename_status] {
+      const auto res = fstest::core::SetRenameInfoEx(
+          src_h->get(), nt_dst, nullptr, kPosixReplaceFlags);
+      rename_status->store(res.status, std::memory_order_release);
+    }));
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+    std::string cancel_err;
+    ASSERT_TRUE(CancelRenameWorkerUntilDone(
+        src_h->get(), worker.native_handle(), wait_ms, &cancel_err))
+        << cancel_err;
+    ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+    gate->ReleaseAll();
+    if (worker.joinable()) {
+      ASSERT_TRUE(worker.Join(wait_ms));
+    }
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_CANCELLED);
+
+  // Opening dst2 waits behind the orphan fence until the non-STATUS_SUCCESS
+  // reply reconciles and drops the orphan without touching dst_h's FCB.
+  fstest::core::UniqueHandle dst2(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(dst2.valid());
+  const auto std_info = fstest::core::QueryStandardInfo(dst_h.get());
+  ASSERT_TRUE(std_info.ok()) << fstest::core::FormatNtStatus(std_info.status);
+  EXPECT_EQ(std_info.value->delete_pending, FALSE);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectHandlesShareDataSection(dst_h.get(), dst2.get(), 0x11u, 0x33u));
+
+  dst2.reset();
+  dst_h.reset();
+  src_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies canceling a POSIX node-replacing rename whose late MoveFile reply is
+// not STATUS_SUCCESS (both STATUS_ACCESS_DENIED and non-zero NT_SUCCESS
+// STATUS_REPARSE, which dokan/setfile.c and DokanConsumePendingRenameContext do
+// not commit) leaves the destination FCB intact instead of splitting its
+// DataSectionObject via RenameOutcomeUnknown.
+TEST(RenameFlagsSuite,
+     CanceledPosixReplaceDeniedByMoveFileLeavesTargetFcbIntact) {
+  ASSERT_NO_FATAL_FAILURE(RunCanceledPosixReplaceUncommittedReplyCase(
+      STATUS_ACCESS_DENIED, L"RenPosixDenyVol"));
+  ASSERT_NO_FATAL_FAILURE(RunCanceledPosixReplaceUncommittedReplyCase(
+      STATUS_REPARSE, L"RenPosixRepVol"));
+}
+
+// Verifies an empty-name reopen and a relative :stream open started on the old
+// target handle while a POSIX node-replacing rename is in flight stay fenced
+// behind MoveFile and then fail with STATUS_DELETE_PENDING instead of binding
+// to the replacement object.
+TEST(RenameFlagsSuite,
+     PosixReplaceRejectsFencedRelativeCreateOnDisplacedTarget) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"RenPosixRelVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(16u, 0x22u));
+  fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(16u, 0x11u));
+  fs->SeedFile(L"\\dst.bin:ads", std::vector<uint8_t>(16u, 0x33u));
+
+  MountConfig cfg = MakeLongRenameIrpTimeoutConfig(wait_ms);
+  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+  auto dst_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      dst_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"src.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(dst_h->valid() && src_h->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(
+      FsOp::kMoveFile, [gate, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\SRC.BIN") {
+          gate->Enter();
+        }
+        return false;
+      });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto reopen_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto ads_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto reopen_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto ads_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(reopen_done->valid() && ads_done->valid());
+  {
+    ScopedWorker rename_worker(wait_ms);
+    ScopedWorker reopen_worker(wait_ms);
+    ScopedWorker ads_worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(rename_worker.Start([src_h, nt_dst, rename_status] {
+      const auto res = fstest::core::SetRenameInfoEx(
+          src_h->get(), nt_dst, nullptr, kPosixReplaceFlags);
+      rename_status->store(res.status, std::memory_order_release);
+    }));
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+
+    ASSERT_TRUE(reopen_worker.Start([dst_h, reopen_status, reopen_done] {
+      const auto res = fstest::core::OpenRelative(
+          dst_h->get(), L"", FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+          fstest::nt::kFileOpen, fstest::nt::kFileSynchronousIoNonalert);
+      reopen_status->store(res.status, std::memory_order_release);
+      ::SetEvent(reopen_done->get());
+    }));
+    ASSERT_TRUE(ads_worker.Start([dst_h, ads_status, ads_done] {
+      const auto res = fstest::core::OpenRelative(
+          dst_h->get(), L":ads", FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+          fstest::nt::kFileOpen, fstest::nt::kFileSynchronousIoNonalert);
+      ads_status->store(res.status, std::memory_order_release);
+      ::SetEvent(ads_done->get());
+    }));
+    EXPECT_EQ(::WaitForSingleObject(reopen_done->get(), 150u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(ads_done->get(), 0u), WAIT_TIMEOUT);
+
+    gate->ReleaseAll();
+    ASSERT_TRUE(rename_worker.Join(wait_ms));
+    ASSERT_TRUE(reopen_worker.Join(wait_ms));
+    ASSERT_TRUE(ads_worker.Join(wait_ms));
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  EXPECT_EQ(reopen_status->load(std::memory_order_acquire),
+            STATUS_DELETE_PENDING)
+      << fstest::core::FormatNtStatus(
+             reopen_status->load(std::memory_order_acquire));
+  EXPECT_EQ(ads_status->load(std::memory_order_acquire), STATUS_DELETE_PENDING)
+      << fstest::core::FormatNtStatus(
+             ads_status->load(std::memory_order_acquire));
+
+  dst_h->reset();
+  src_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies an in-flight POSIX node-replacing rename onto an absent destination
+// fences concurrent IRP_MJ_CREATE requests so the opener lands on the renamed
+// source FCB instead of being falsely marked PosixUnlinked.
+TEST(RenameFlagsSuite, PosixReplaceSerializesConcurrentCreateOnAbsentTarget) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"RenPosixFenceVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"src.bin").c_str(), GENERIC_READ | DELETE | SYNCHRONIZE,
+      kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(src_h->valid());
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(
+      FsOp::kMoveFile, [gate, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\SRC.BIN") {
+          gate->Enter();
+        }
+        return false;
+      });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto opened_h = std::make_shared<fstest::core::UniqueHandle>();
+  auto open_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto open_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(open_done->valid());
+  {
+    ScopedWorker rename_worker(wait_ms);
+    ScopedWorker open_worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(rename_worker.Start([src_h, nt_dst, rename_status] {
+      const auto res = fstest::core::SetRenameInfoEx(
+          src_h->get(), nt_dst, nullptr, kPosixReplaceFlags);
+      rename_status->store(res.status, std::memory_order_release);
+    }));
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+
+    ASSERT_TRUE(open_worker.Start([dst_path, opened_h, open_err, open_done] {
+      ::SetLastError(ERROR_SUCCESS);
+      opened_h->reset(::CreateFileW(
+          dst_path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, kShareAll,
+          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (!opened_h->valid()) {
+        open_err->store(::GetLastError(), std::memory_order_release);
+      }
+      ::SetEvent(open_done->get());
+    }));
+    EXPECT_EQ(::WaitForSingleObject(open_done->get(), 150u), WAIT_TIMEOUT);
+
+    gate->ReleaseAll();
+    ASSERT_TRUE(rename_worker.Join(wait_ms));
+    ASSERT_TRUE(open_worker.Join(wait_ms));
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  ASSERT_TRUE(opened_h->valid()) << fstest::core::FormatWin32Error(
+      open_err->load(std::memory_order_acquire));
+
+  const auto std_info = fstest::core::QueryStandardInfo(opened_h->get());
+  ASSERT_TRUE(std_info.ok()) << fstest::core::FormatNtStatus(std_info.status);
+  EXPECT_EQ(std_info.value->delete_pending, FALSE);
+  EXPECT_EQ(std_info.value->number_of_links, 1u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHandlesShareDataSection(
+      src_h->get(), opened_h->get(), 0x22u, 0x33u));
+  EXPECT_EQ(fstest::core::SetRenameInfoEx(opened_h->get(), L"dst_moved.bin",
+                                          nullptr, 0u)
+                .status,
+            STATUS_SUCCESS);
+
+  opened_h->reset();
+  src_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies a POSIX node-replacing rename drains an already-admitted
+// IRP_MJ_CREATE on the destination before dispatching MoveFile so the pending
+// create opens the old node on the displaced FCB rather than aliasing the
+// replacement.
+TEST(RenameFlagsSuite, PosixReplaceWaitsForInFlightTargetCreate) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"RenPosixDrainVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring dst_path = mount.Path(L"dst.bin");
+  const std::wstring nt_dst = fstest::core::VerbatimToNtPath(dst_path);
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      mount.Path(L"src.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(src_h->valid());
+
+  auto create_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(create_gate->valid());
+  fs->TrackGate(create_gate);
+  auto gated_once = std::make_shared<std::atomic<bool>>(false);
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kCreate, [create_gate, gated_once, self_pid](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\DST.BIN" &&
+        !gated_once->exchange(true, std::memory_order_acq_rel)) {
+      create_gate->Enter();
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  auto created_h = std::make_shared<fstest::core::UniqueHandle>();
+  auto create_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(rename_done->valid());
+  {
+    ScopedWorker create_worker(wait_ms);
+    ScopedWorker rename_worker(wait_ms);
+    GateReleaseGuard gate_guard(create_gate);
+    ASSERT_TRUE(create_worker.Start([dst_path, created_h, create_err] {
+      ::SetLastError(ERROR_SUCCESS);
+      created_h->reset(::CreateFileW(
+          dst_path.c_str(), GENERIC_READ | SYNCHRONIZE, kShareAll, nullptr,
+          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (!created_h->valid()) {
+        create_err->store(::GetLastError(), std::memory_order_release);
+      }
+    }));
+    ASSERT_TRUE(create_gate->WaitForEntries(1, wait_ms));
+
+    ASSERT_TRUE(
+        rename_worker.Start([src_h, nt_dst, rename_status, rename_done] {
+          const auto res = fstest::core::SetRenameInfoEx(
+              src_h->get(), nt_dst, nullptr, kPosixReplaceFlags);
+          rename_status->store(res.status, std::memory_order_release);
+          ::SetEvent(rename_done->get());
+        }));
+    EXPECT_EQ(::WaitForSingleObject(rename_done->get(), 150u), WAIT_TIMEOUT);
+    EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
+
+    create_gate->ReleaseAll();
+    ASSERT_TRUE(create_worker.Join(wait_ms));
+    ASSERT_TRUE(rename_worker.Join(wait_ms));
+    ASSERT_TRUE(create_gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(create_gate->SafetyTimeoutCount(), 0);
+  }
+  fs->ClearHooks();
+
+  ASSERT_TRUE(created_h->valid()) << fstest::core::FormatWin32Error(
+      create_err->load(std::memory_order_acquire));
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
+
+  const auto old_bytes = fstest::core::ReadAllBytes(created_h->get());
+  ASSERT_TRUE(old_bytes.ok());
+  ASSERT_EQ(old_bytes.value->size(), kSectionPageSize);
+  EXPECT_TRUE(
+      AllViewBytesEqual(old_bytes.value->data(), kSectionPageSize, 0x11u));
+  const auto old_std = fstest::core::QueryStandardInfo(created_h->get());
+  ASSERT_TRUE(old_std.ok()) << fstest::core::FormatNtStatus(old_std.status);
+  EXPECT_EQ(old_std.value->delete_pending, TRUE);
+  EXPECT_EQ(old_std.value->number_of_links, 0u);
+
+  fstest::core::UniqueHandle fresh_h(
+      ::CreateFileW(dst_path.c_str(), GENERIC_READ | SYNCHRONIZE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(fresh_h.valid());
+  const auto new_bytes = fstest::core::ReadAllBytes(fresh_h.get());
+  ASSERT_TRUE(new_bytes.ok());
+  ASSERT_EQ(new_bytes.value->size(), kSectionPageSize);
+  EXPECT_TRUE(
+      AllViewBytesEqual(new_bytes.value->data(), kSectionPageSize, 0x22u));
+  const auto new_std = fstest::core::QueryStandardInfo(fresh_h.get());
+  ASSERT_TRUE(new_std.ok()) << fstest::core::FormatNtStatus(new_std.status);
+  EXPECT_EQ(new_std.value->delete_pending, FALSE);
+  EXPECT_EQ(new_std.value->number_of_links, 1u);
+
+  fresh_h.reset();
+  created_h->reset();
+  src_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies that when a source FCB is POSIX-displaced while its own rename
+// (\s.bin -> \x.bin) is in flight, completing the in-flight rename keeps the
+// displaced source detached and marks the destination unknown so reopening
+// \x.bin never aliases either the displaced source or old destination FCB.
+TEST(RenameFlagsSuite, PosixReplaceOfSourceDuringInFlightRenameSkipsReinsert) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"RenPosixOooVol");
+  fs->SeedFile(L"\\s.bin", std::vector<uint8_t>(kSectionPageSize, 0x11u));
+  fs->SeedFile(L"\\x.bin", std::vector<uint8_t>(kSectionPageSize, 0x22u));
+  fs->SeedFile(L"\\y.bin", std::vector<uint8_t>(kSectionPageSize, 0x33u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring s_path = mount.Path(L"s.bin");
+  const std::wstring x_path = mount.Path(L"x.bin");
+  const std::wstring nt_s = fstest::core::VerbatimToNtPath(s_path);
+  const std::wstring nt_x = fstest::core::VerbatimToNtPath(x_path);
+
+  auto s_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      s_path.c_str(), GENERIC_READ | DELETE | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle x_h(
+      ::CreateFileW(x_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(s_h->valid() && x_h.valid());
+  fstest::core::UniqueHandle s_sec(::CreateFileMappingW(
+      s_h->get(), nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  fstest::core::UniqueHandle x_sec(::CreateFileMappingW(
+      x_h.get(), nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(s_sec.valid() && x_sec.valid());
+  fstest::core::UniqueViewOfFile s_view(
+      ::MapViewOfFile(s_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  fstest::core::UniqueViewOfFile x_view(
+      ::MapViewOfFile(x_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(s_view.valid() && x_view.valid());
+  ASSERT_TRUE(AllViewBytesEqual(s_view.get(), kSectionPageSize, 0x11u));
+  ASSERT_TRUE(AllViewBytesEqual(x_view.get(), kSectionPageSize, 0x22u));
+
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  fs->SetHook(
+      FsOp::kMoveFile, [gate, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\S.BIN") {
+          gate->Enter();
+        }
+        return false;
+      });
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    ScopedWorker worker(wait_ms);
+    GateReleaseGuard gate_guard(gate);
+    ASSERT_TRUE(worker.Start([s_h, nt_x, rename_status] {
+      const auto res = fstest::core::SetRenameInfoEx(s_h->get(), nt_x, nullptr,
+                                                     kPosixReplaceFlags);
+      rename_status->store(res.status, std::memory_order_release);
+    }));
+    ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+
+    fstest::core::UniqueHandle y_h(::CreateFileW(
+        mount.Path(L"y.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(y_h.valid());
+    const auto displace = fstest::core::SetRenameInfoEx(
+        y_h.get(), nt_s, nullptr, kPosixReplaceFlags);
+    ASSERT_EQ(displace.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(displace.status);
+
+    gate->ReleaseAll();
+    ASSERT_TRUE(worker.Join(wait_ms));
+    ASSERT_TRUE(gate->WaitForDrain(wait_ms));
+    EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+  }
+  ASSERT_TRUE(WaitForMoveCallbackIdle(fs, wait_ms));
+  fs->ClearHooks();
+  ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+
+  const auto s_std = fstest::core::QueryStandardInfo(s_h->get());
+  ASSERT_TRUE(s_std.ok()) << fstest::core::FormatNtStatus(s_std.status);
+  EXPECT_EQ(s_std.value->delete_pending, TRUE);
+
+  fstest::core::UniqueHandle new_s(
+      ::CreateFileW(s_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(new_s.valid());
+  fstest::core::UniqueHandle new_s_sec(::CreateFileMappingW(
+      new_s.get(), nullptr, PAGE_READONLY, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(new_s_sec.valid());
+  fstest::core::UniqueViewOfFile new_s_view(
+      ::MapViewOfFile(new_s_sec.get(), FILE_MAP_READ, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(new_s_view.valid());
+  EXPECT_TRUE(AllViewBytesEqual(new_s_view.get(), kSectionPageSize, 0x33u));
+
+  fstest::core::UniqueHandle new_x(
+      ::CreateFileW(x_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(new_x.valid());
+  const auto new_x_std = fstest::core::QueryStandardInfo(new_x.get());
+  ASSERT_TRUE(new_x_std.ok()) << fstest::core::FormatNtStatus(new_x_std.status);
+  EXPECT_EQ(new_x_std.value->delete_pending, FALSE);
+  fstest::core::UniqueHandle new_x_sec(::CreateFileMappingW(
+      new_x.get(), nullptr, PAGE_READWRITE, 0, kSectionPageSize, nullptr));
+  ASSERT_TRUE(new_x_sec.valid());
+  fstest::core::UniqueViewOfFile new_x_view(::MapViewOfFile(
+      new_x_sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kSectionPageSize));
+  ASSERT_TRUE(new_x_view.valid());
+  EXPECT_TRUE(AllViewBytesEqual(new_x_view.get(), kSectionPageSize, 0x11u));
+  std::memset(new_x_view.get(), 0x44u, kSectionPageSize);
+  EXPECT_TRUE(AllViewBytesEqual(s_view.get(), kSectionPageSize, 0x11u));
+  EXPECT_TRUE(AllViewBytesEqual(x_view.get(), kSectionPageSize, 0x22u));
+
+  new_x_view.reset();
+  new_x_sec.reset();
+  new_x.reset();
+  new_s_view.reset();
+  new_s_sec.reset();
+  new_s.reset();
+  x_view.reset();
+  x_sec.reset();
+  x_h.reset();
+  s_view.reset();
+  s_sec.reset();
+  s_h->reset();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies POSIX-replacing an open empty directory clears armed
+// directory-change waiters on both the directory and its ::$INDEX_ALLOCATION
+// alias with STATUS_NOTIFY_CLEANUP, and rejects subsequent watches and relative
+// opens.
+TEST(RenameFlagsSuite, PosixReplaceDirectoryCleansUpArmedNotifyWaiter) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"RenPosixDirVol");
+  fs->SeedDirectory(L"\\sd");
+  fs->SeedDirectory(L"\\ed");
+  fs->SeedDirectory(L"\\ed::$INDEX_ALLOCATION");
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring ed_path = mount.Path(L"ed");
+  const std::wstring idx_path = mount.Path(L"ed::$INDEX_ALLOCATION");
+  constexpr DWORD kWatchFlags =
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED;
+  fstest::core::UniqueHandle ed_h(
+      ::CreateFileW(ed_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                    kShareAll, nullptr, OPEN_EXISTING, kWatchFlags, nullptr));
+  fstest::core::UniqueHandle idx_h(::CreateFileW(
+      idx_path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, kShareAll,
+      nullptr, OPEN_EXISTING, kWatchFlags, nullptr));
+  ASSERT_TRUE(ed_h.valid() && idx_h.valid());
+  AsyncRequestGuard watch_guard{
+      ed_h.get(), std::make_unique<AsyncRequest>(kRenameNotifyBufSize)};
+  AsyncRequestGuard idx_watch_guard{
+      idx_h.get(), std::make_unique<AsyncRequest>(kRenameNotifyBufSize)};
+  ASSERT_TRUE(watch_guard.req->valid() && idx_watch_guard.req->valid());
+  ASSERT_TRUE(ArmDirWatch(ed_h.get(), watch_guard.req.get(),
+                          FILE_NOTIFY_CHANGE_FILE_NAME));
+  ASSERT_TRUE(ArmDirWatch(idx_h.get(), idx_watch_guard.req.get(),
+                          FILE_NOTIFY_CHANGE_FILE_NAME));
+
+  {
+    fstest::core::UniqueHandle sd_h(::CreateFileW(
+        mount.Path(L"sd").c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    ASSERT_TRUE(sd_h.valid());
+    const auto ren = fstest::core::SetRenameInfoEx(
+        sd_h.get(), fstest::core::VerbatimToNtPath(ed_path), nullptr,
+        kPosixReplaceFlags);
+    ASSERT_EQ(ren.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ren.status);
+  }
+
+  auto expect_notify_cleanup = [&](HANDLE h, AsyncRequest *req,
+                                   const char *label) {
+    SCOPED_TRACE(label);
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0xFFFFu;
+    ASSERT_TRUE(WaitOverlappedError(h, req, timeout_ms, &err, &bytes));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(bytes, 0u);
+    const auto internal_st = static_cast<NTSTATUS>(req->ov.Internal);
+    EXPECT_EQ(internal_st, STATUS_NOTIFY_CLEANUP)
+        << fstest::core::FormatNtStatus(internal_st);
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      expect_notify_cleanup(ed_h.get(), watch_guard.req.get(), "base_dir"));
+  ASSERT_NO_FATAL_FAILURE(expect_notify_cleanup(
+      idx_h.get(), idx_watch_guard.req.get(), "index_allocation"));
+
+  ASSERT_TRUE(
+      fstest::core::WriteFileContents(mount.Path(L"ed\\newchild.txt"), "x")
+          .ok());
+  EXPECT_EQ(fstest::core::OpenRelative(ed_h.get(), L"newchild.txt",
+                                       FILE_READ_ATTRIBUTES, kShareAll,
+                                       fstest::nt::kFileOpen, 0)
+                .status,
+            STATUS_DELETE_PENDING);
+
+  // Re-arming a watch on the displaced directory or its index alias fails with
+  // STATUS_DELETE_PENDING (mapped to ERROR_ACCESS_DENIED).
+  auto expect_rearm_denied = [&](HANDLE h, AsyncRequest *req,
+                                 const char *label) {
+    SCOPED_TRACE(label);
+    ::SetLastError(ERROR_SUCCESS);
+    if (!ArmDirWatch(h, req, FILE_NOTIFY_CHANGE_FILE_NAME)) {
+      EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+      return;
+    }
+    DWORD rearm_err = ERROR_SUCCESS;
+    ASSERT_TRUE(WaitOverlappedError(h, req, timeout_ms, &rearm_err));
+    EXPECT_EQ(rearm_err, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      expect_rearm_denied(ed_h.get(), watch_guard.req.get(), "base_dir"));
+  ASSERT_NO_FATAL_FAILURE(expect_rearm_denied(
+      idx_h.get(), idx_watch_guard.req.get(), "index_allocation"));
+
+  idx_watch_guard.CancelAndDrain();
+  watch_guard.CancelAndDrain();
+  idx_h.reset();
+  ed_h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 

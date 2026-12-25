@@ -1387,10 +1387,11 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     ASSERT_TRUE(hb.valid() && hc.valid());
 
-    // Also seed a cached FCB at path_d on the first iteration (subsequent
-    // iterations replace the live retained path_d via POSIX rename).
+    // Seed path_d once to confirm rejected re-renames of a POSIX-displaced
+    // handle leave an existing target untouched.
+    constexpr uint8_t kSeedTagD = 0x04u;
     if (i == 0) {
-      ASSERT_TRUE(write_seed(path_d, static_cast<uint8_t>(tag + 3)));
+      ASSERT_TRUE(write_seed(path_d, kSeedTagD));
     }
 
     fstest::core::UniqueHandle ha(
@@ -1407,11 +1408,12 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
         << fstest::core::FormatNtStatus(r2.status);
     ha.reset();
 
-    // Re-rename a displaced handle back into the namespace to test clearing
-    // ReplacedByRename on re-insertion (DokanRenameFcb in sys/util/fcb.c).
+    // Re-renaming a POSIX-displaced handle must fail with STATUS_ACCESS_DENIED
+    // (matching NTFS); legacy class-10 re-insertion via MarkFcbAttachedLocked
+    // remains covered by RenameBaseFileEvictsGcQueuedAndLiveAdsFcbs.
     const auto r3 =
         fstest::core::SetRenameInfoEx(hb.get(), nt_d, nullptr, kPosixReplace);
-    ASSERT_EQ(r3.status, STATUS_SUCCESS)
+    ASSERT_EQ(r3.status, STATUS_ACCESS_DENIED)
         << fstest::core::FormatNtStatus(r3.status);
 
     // Exercise query and write on every surviving displaced/re-inserted handle.
@@ -1433,7 +1435,7 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
       EXPECT_EQ(info_b.nFileSizeLow, 64u);
       EXPECT_EQ(info_c.nFileSizeHigh, 0u);
       EXPECT_EQ(info_c.nFileSizeLow, 64u);
-      EXPECT_EQ(info_b.nNumberOfLinks, 1u);
+      EXPECT_EQ(info_b.nNumberOfLinks, 0u);
       EXPECT_EQ(info_c.nNumberOfLinks, 0u);
     }
     for (HANDLE h : {hb.get(), hc.get()}) {
@@ -1454,13 +1456,24 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
     ASSERT_TRUE(fs->ReadNodeBytes(L"\\rn_c.bin", &stored_c));
     EXPECT_EQ(stored_c.size(), 64u);
     EXPECT_TRUE(AllBytesEqual(stored_c, tag));
+    std::array<uint8_t, 64> read_b{};
+    LARGE_INTEGER zero_b{};
+    DWORD read_b_len = 0;
+    EXPECT_NE(::SetFilePointerEx(hb.get(), zero_b, nullptr, FILE_BEGIN), FALSE);
+    EXPECT_NE(
+        ::ReadFile(hb.get(), read_b.data(), static_cast<DWORD>(read_b.size()),
+                   &read_b_len, nullptr),
+        FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(read_b_len, read_b.size());
+    EXPECT_EQ(read_b[0], static_cast<uint8_t>(0xEEu));
+    const auto b_tag = static_cast<uint8_t>(tag + 1);
+    EXPECT_TRUE(std::all_of(read_b.begin() + 1, read_b.end(),
+                            [b_tag](uint8_t b) { return b == b_tag; }));
     std::vector<uint8_t> stored_d;
     ASSERT_TRUE(fs->ReadNodeBytes(L"\\rn_d.bin", &stored_d));
-    ASSERT_EQ(stored_d.size(), 64u);
-    EXPECT_EQ(stored_d[0], static_cast<uint8_t>(0xEEu));
-    const auto b_tag = static_cast<uint8_t>(tag + 1);
-    EXPECT_TRUE(std::all_of(stored_d.begin() + 1, stored_d.end(),
-                            [b_tag](uint8_t b) { return b == b_tag; }));
+    EXPECT_EQ(stored_d.size(), 64u);
+    EXPECT_TRUE(AllBytesEqual(stored_d, kSeedTagD));
 
     retained.push_back(std::move(hb));
     retained.push_back(std::move(hc));
@@ -1525,8 +1538,7 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
     if (ok != FALSE) {
       EXPECT_EQ(info.nFileSizeHigh, 0u) << "idx=" << idx;
       EXPECT_EQ(info.nFileSizeLow, 64u) << "idx=" << idx;
-      const DWORD expected_links = (idx + 2u == retained.size()) ? 1u : 0u;
-      EXPECT_EQ(info.nNumberOfLinks, expected_links) << "idx=" << idx;
+      EXPECT_EQ(info.nNumberOfLinks, 0u) << "idx=" << idx;
     }
   }
   retained.clear();
@@ -7635,10 +7647,19 @@ void OpenLockedLiveAdsHandles(const RawFcbMountHarness &env,
                               const std::wstring &src_leaf,
                               const std::wstring &ads_rel,
                               DebugLockHandles *handles,
-                              ULONG64 *old_ads_id_out) {
+                              ULONG64 *old_ads_id_out,
+                              ULONG64 *src_id_out = nullptr) {
   *old_ads_id_out = 0;
+  if (src_id_out != nullptr) {
+    *src_id_out = 0;
+  }
   auto h_src = OpenTrackedRawRenameSrc(env, src_leaf, /*is_dir=*/false);
   ASSERT_TRUE(h_src.valid());
+  if (src_id_out != nullptr) {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    *src_id_out = env.st->last_src_fcb_id;
+    ASSERT_NE(*src_id_out, 0u);
+  }
   handles->rename_h =
       std::make_shared<fstest::core::UniqueHandle>(std::move(h_src));
 
@@ -7876,6 +7897,446 @@ TEST(PagingAndFcbLockSuite, RenameBaseFileDoesNotBlockOnLockedLiveAds) {
       env, L"lock_a.txt", L"lock_b.txt", /*batched_reply=*/false));
   ASSERT_NO_FATAL_FAILURE(RunLockedLiveAdsRenameCase(
       env, L"batch_a.txt", L"batch_b.txt", /*batched_reply=*/true));
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+void RunLockedLivePosixTargetRenameCase(const RawFcbMountHarness &env,
+                                        const std::wstring &src_leaf,
+                                        const std::wstring &dst_leaf,
+                                        bool batched_reply,
+                                        bool lock_source = false) {
+  constexpr ULONG kPosixReplace = fstest::nt::kFileRenameReplaceIfExists |
+                                  fstest::nt::kFileRenamePosixSemantics;
+  const DWORD wait_ms = env.timeout_ms;
+  auto rename_disk =
+      OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  auto reply_disk =
+      OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(rename_disk.ok() && reply_disk.ok());
+
+  DebugLockHandles handles;
+  handles.rename_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*rename_disk.value));
+  handles.reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*reply_disk.value));
+  const std::wstring &lock_leaf = lock_source ? src_leaf : dst_leaf;
+  const bool same_key = ControllableFs::NormalizeKey(L"\\" + src_leaf) ==
+                        ControllableFs::NormalizeKey(L"\\" + dst_leaf);
+  ULONG64 locked_id = 0;
+  ULONG64 src_id = 0;
+  ASSERT_NO_FATAL_FAILURE(OpenLockedLiveAdsHandles(
+      env, src_leaf, lock_leaf, &handles, &locked_id, &src_id));
+  if (lock_source || same_key) {
+    ASSERT_EQ(src_id, locked_id);
+  } else {
+    ASSERT_NE(src_id, locked_id);
+  }
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_ack_status =
+      std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_ack_timeout = std::make_shared<std::atomic<bool>>(false);
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto rename_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto rename_ack_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(rename_done->valid() && rename_ack_done->valid() &&
+              map_done->valid());
+
+  ScopedWorker rename_worker(wait_ms);
+  ScopedWorker map_worker(wait_ms);
+  ScopedWorker query1_worker(wait_ms);
+  ScopedWorker rename_complete_worker(wait_ms);
+  HeldRepliesGuard guard(env.st, handles.reply_disk->get(), wait_ms);
+
+  // 1. Dispatch and hold the POSIX replacing rename first so its SerialNumber
+  //    strictly precedes the target's FileStandardInformation query.
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->rename_held.get());
+    env.st->hold_rename = true;
+  }
+  ASSERT_TRUE(rename_worker.Start(
+      [h = handles.rename_h, dst_leaf, rename_status, rename_done] {
+        const auto res = fstest::core::SetRenameInfoEx(h->get(), dst_leaf,
+                                                       nullptr, kPosixReplace);
+        rename_status->store(res.status, std::memory_order_release);
+        ::SetEvent(rename_done->get());
+      }));
+  HANDLE rename_waits[2] = {env.st->rename_held.get(), rename_done->get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2, rename_waits, FALSE, wait_ms),
+            WAIT_OBJECT_0);
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard.rename_ev = std::move(env.st->held_rename_ev);
+    env.st->held_rename_ev = HeldRawEvent{};
+  }
+  ASSERT_TRUE(guard.rename_ev.valid);
+  guard.rename_pending = true;
+
+  // 2. Hold the live target FCB's MainResource RW inside NtCreateSection across
+  //    its pending FileStandardInformation query.
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->std_info_held.get());
+    env.st->map_std_info_eof = kBlockSize;
+    env.st->hold_std_info = true;
+  }
+  ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle sec(
+        ::CreateFileMappingW(h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    if (!sec.valid()) {
+      map_err->store(::GetLastError(), std::memory_order_release);
+    }
+    ::SetEvent(map_done->get());
+  }));
+  std::shared_ptr<QueryWaitResult> q1;
+  ASSERT_TRUE(WaitForLockedStdInfoHold(env.st, handles, map_done->get(),
+                                       wait_ms, &guard, &query1_worker, &q1))
+      << "CreateFileMappingW did not hold target MainResource across "
+         "FileStandardInformation; map_err="
+      << fstest::core::FormatWin32Error(
+             map_err->load(std::memory_order_acquire));
+
+  if (!batched_reply) {
+    // 3a. Reply to the rename BEFORE releasing FileStandardInformation. The
+    //     IPC reply must return without blocking by deferring completion onto
+    //     CancelWorkItem; ~HeldRepliesGuard unblocks std_info on failure.
+    const HeldRawEvent rename_ev = guard.rename_ev;
+    const bool started = rename_complete_worker.Start(
+        [disk = handles.rename_disk, rename_ev, wait_ms, rename_ack_status,
+         rename_ack_timeout, rename_ack_done] {
+          const FsctlOutcome ack =
+              SendHeldRenameReply(disk->get(), rename_ev, wait_ms);
+          rename_ack_timeout->store(ack.timed_out, std::memory_order_release);
+          rename_ack_status->store(ack.status, std::memory_order_release);
+          ::SetEvent(rename_ack_done->get());
+        });
+    if (started) {
+      guard.rename_pending = false;
+    }
+    ASSERT_TRUE(started);
+    const DWORD probe_ms = (std::min)(wait_ms, DWORD{5000});
+    ASSERT_EQ(::WaitForSingleObject(rename_ack_done->get(), probe_ms),
+              WAIT_OBJECT_0)
+        << "POSIX rename reply blocked on locked live target FCB";
+    EXPECT_FALSE(rename_ack_timeout->load(std::memory_order_acquire));
+    EXPECT_EQ(rename_ack_status->load(std::memory_order_acquire),
+              STATUS_SUCCESS);
+    EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0), WAIT_TIMEOUT);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      env.st->map_std_info_eof = 0;
+    }
+    const FsctlOutcome rel =
+        SendHeldStdInfoReply(handles.reply_disk->get(), guard.std_info_ev,
+                             /*end_of_file=*/0, wait_ms);
+    if (rel.succeeded_strict()) {
+      guard.std_info_pending = false;
+    }
+    ASSERT_TRUE(rel.succeeded_strict())
+        << fstest::core::FormatNtStatus(rel.status);
+    ASSERT_TRUE(rename_complete_worker.Join(wait_ms));
+  } else {
+    // 3b. Deliver [rename, FileStandardInformation] in one serial-ordered IPC
+    //     reply batch so both are detached before either completes.
+    ASSERT_LT(guard.rename_ev.serial, guard.std_info_ev.serial);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      env.st->map_std_info_eof = 0;
+    }
+    const FsctlOutcome ack = SendBatchedRenameAndStdInfoReply(
+        handles.reply_disk->get(), guard.rename_ev, guard.std_info_ev,
+        /*end_of_file=*/0, wait_ms);
+    if (ack.succeeded_strict()) {
+      guard.rename_pending = false;
+      guard.std_info_pending = false;
+    }
+    ASSERT_TRUE(ack.succeeded_strict())
+        << fstest::core::FormatNtStatus(ack.status);
+  }
+
+  ASSERT_TRUE(map_worker.Join(wait_ms));
+  ASSERT_TRUE(rename_worker.Join(wait_ms));
+  ASSERT_TRUE(query1_worker.Join(wait_ms));
+  EXPECT_EQ(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_FILE_INVALID));
+  EXPECT_EQ(rename_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             rename_status->load(std::memory_order_acquire));
+  EXPECT_EQ(q1->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             q1->status.load(std::memory_order_acquire));
+
+  const auto old_std = fstest::core::QueryStandardInfo(handles.map_h->get());
+  ASSERT_TRUE(old_std.ok()) << fstest::core::FormatNtStatus(old_std.status);
+  const auto expected_dp = static_cast<BOOLEAN>(!lock_source && !same_key);
+  EXPECT_EQ(old_std.value->delete_pending, expected_dp);
+
+  if (same_key) {
+    // Clear tracked_src_key so HandleRawFcbCreate records last_target_fcb_id
+    // instead of matching the is_src branch first.
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->tracked_src_key.clear();
+  }
+  ULONG64 new_dst_id = 0;
+  auto h_new = OpenTrackedRawFile(
+      env, dst_leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &new_dst_id);
+  ASSERT_TRUE(h_new.valid());
+  EXPECT_EQ(new_dst_id, src_id);
+  if (!lock_source && !same_key) {
+    EXPECT_NE(new_dst_id, locked_id);
+  }
+  const auto new_std = fstest::core::QueryStandardInfo(h_new.get());
+  ASSERT_TRUE(new_std.ok()) << fstest::core::FormatNtStatus(new_std.status);
+  EXPECT_EQ(new_std.value->delete_pending, FALSE);
+}
+
+// Verifies completing a POSIX node-replacing rename defers off the IPC pull
+// thread when NtCreateSection holds the live target FCB's MainResource RW
+// across a pending FileStandardInformation query, both for separate replies and
+// inside a single serial-ordered IPC batch.
+TEST(PagingAndFcbLockSuite, PosixRenameDoesNotBlockOnLockedLiveTarget) {
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                                    /*gc_interval_ms=*/0,
+                                    L"lock_posix_tgt_probe.bin", timeout_ms));
+
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"plock_a.txt", L"plock_b.txt", /*batched_reply=*/false));
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"pbatch_a.txt", L"pbatch_b.txt", /*batched_reply=*/true));
+  // Same-key (case-only) and distinct-target POSIX replaces with the source
+  // FCB's MainResource held across FileStandardInformation.
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"plock_same.txt", L"PLOCK_SAME.TXT", /*batched_reply=*/false,
+      /*lock_source=*/true));
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"pbatch_same.txt", L"PBATCH_SAME.TXT", /*batched_reply=*/true,
+      /*lock_source=*/true));
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"plock_sa.txt", L"plock_sb.txt", /*batched_reply=*/false,
+      /*lock_source=*/true));
+  ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
+      env, L"pbatch_sa.txt", L"pbatch_sb.txt", /*batched_reply=*/true,
+      /*lock_source=*/true));
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+void OpenAndCloseTrackedRawTarget(const RawFcbMountHarness &env,
+                                  const std::wstring &rel_path,
+                                  ULONG64 *fcb_id_out) {
+  *fcb_id_out = 0;
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->tracked_target_key = ControllableFs::NormalizeKey(L"\\" + rel_path);
+    env.st->last_target_fcb_id = 0;
+    env.st->active_target_ctx = env.st->next_target_ctx++;
+    env.st->target_open_count = 0;
+    env.st->track_target_closes = true;
+    ::ResetEvent(env.st->target_closed.get());
+  }
+  auto h = OpenNtObject(env.nt_prefix + rel_path,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h.ok()) << fstest::core::FormatNtStatus(h.status);
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    *fcb_id_out = env.st->last_target_fcb_id;
+  }
+  ASSERT_NE(*fcb_id_out, 0u);
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*h.value, "gc target"));
+  ASSERT_EQ(::WaitForSingleObject(env.st->target_closed.get(), env.timeout_ms),
+            WAIT_OBJECT_0);
+  std::lock_guard<std::mutex> lock(env.st->mu);
+  env.st->track_target_closes = false;
+}
+
+bool CancelRawRenameUntilDone(HANDLE file_handle, HANDLE worker_thread,
+                              HANDLE done_event, DWORD wait_ms,
+                              std::string *error_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+  while (::GetTickCount64() < deadline) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelIoEx(file_handle, nullptr) == FALSE &&
+        ::GetLastError() != ERROR_NOT_FOUND) {
+      *error_out = "CancelIoEx failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelSynchronousIo(worker_thread) == FALSE &&
+        ::GetLastError() != ERROR_NOT_FOUND) {
+      *error_out = "CancelSynchronousIo failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    const DWORD rc = ::WaitForSingleObject(done_event, 10u);
+    if (rc == WAIT_OBJECT_0) {
+      return true;
+    }
+    if (rc != WAIT_TIMEOUT) {
+      *error_out = "WaitForSingleObject failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+  }
+  *error_out = "Timed out canceling held POSIX rename";
+  return false;
+}
+
+void RunCanceledPosixGcTargetAttempt(const RawFcbMountHarness &env,
+                                     HANDLE reply_disk, const std::wstring &tag,
+                                     bool *observed_clean_window) {
+  constexpr ULONG kPosixReplace = fstest::nt::kFileRenameReplaceIfExists |
+                                  fstest::nt::kFileRenamePosixSemantics;
+  *observed_clean_window = false;
+  const DWORD wait_ms = env.timeout_ms;
+  const std::wstring_view dev = env.session.info().device_name;
+  const std::wstring src_leaf = L"pgc_src_" + tag + L".txt";
+  const std::wstring dst_leaf = L"pgc_dst_" + tag + L".txt";
+  const std::wstring ads_rel = dst_leaf + L":ads";
+  std::string error;
+
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->tracked_src_key = ControllableFs::NormalizeKey(L"\\" + src_leaf);
+    env.st->src_is_directory = false;
+    env.st->last_src_fcb_id = 0;
+  }
+  auto src_res =
+      OpenNtObject(env.nt_prefix + src_leaf, DELETE | FILE_READ_ATTRIBUTES,
+                   kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(src_res.ok()) << fstest::core::FormatNtStatus(src_res.status);
+  auto h_src =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*src_res.value));
+
+  VolumeMetricsSnapshot before_target{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev, &before_target, wait_ms, &error))
+      << error;
+  ULONG64 old_dst_id = 0;
+  ULONG64 old_ads_id = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndCloseTrackedRawTarget(env, dst_leaf, &old_dst_id));
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndCloseTrackedRawTarget(env, ads_rel, &old_ads_id));
+  WaitBoundedMs(25);
+
+  VolumeMetricsSnapshot before_rename{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev, &before_rename, wait_ms, &error))
+      << error;
+  if (before_rename.fcb_deletions != before_target.fcb_deletions ||
+      before_rename.fcb_gc_cancellations !=
+          before_target.fcb_gc_cancellations) {
+    return;
+  }
+
+  auto rename_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto rename_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(rename_done->valid());
+  {
+    ScopedWorker rename_worker(wait_ms);
+    HeldRepliesGuard guard(env.st, reply_disk, wait_ms);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->rename_held.get());
+      env.st->hold_rename = true;
+    }
+    ASSERT_TRUE(
+        rename_worker.Start([h_src, dst_leaf, rename_status, rename_done] {
+          const auto res = fstest::core::SetRenameInfoEx(
+              h_src->get(), dst_leaf, nullptr, kPosixReplace);
+          rename_status->store(res.status, std::memory_order_release);
+          ::SetEvent(rename_done->get());
+        }));
+    HANDLE waits[2] = {env.st->rename_held.get(), rename_done->get()};
+    ASSERT_EQ(::WaitForMultipleObjects(2, waits, FALSE, wait_ms),
+              WAIT_OBJECT_0);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.rename_ev = std::move(env.st->held_rename_ev);
+      env.st->held_rename_ev = HeldRawEvent{};
+    }
+    ASSERT_TRUE(guard.rename_ev.valid);
+    guard.rename_pending = true;
+
+    ASSERT_TRUE(CancelRawRenameUntilDone(h_src->get(),
+                                         rename_worker.native_handle(),
+                                         rename_done->get(), wait_ms, &error))
+        << error;
+    ASSERT_TRUE(rename_worker.Join(wait_ms));
+    ASSERT_EQ(rename_status->load(std::memory_order_acquire), STATUS_CANCELLED)
+        << fstest::core::FormatNtStatus(
+               rename_status->load(std::memory_order_acquire));
+
+    const FsctlOutcome ack = SendHeldRenameReply(reply_disk, guard.rename_ev,
+                                                 wait_ms, STATUS_SUCCESS);
+    if (ack.succeeded_strict()) {
+      guard.rename_pending = false;
+    }
+    ASSERT_TRUE(ack.succeeded_strict())
+        << fstest::core::FormatNtStatus(ack.status);
+  }
+
+  VolumeMetricsSnapshot after_reply{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev, &after_reply, wait_ms, &error))
+      << error;
+  ULONG64 new_dst_id = 0;
+  ULONG64 new_ads_id = 0;
+  auto h_dst = OpenTrackedRawFile(
+      env, dst_leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &new_dst_id);
+  auto h_ads = OpenTrackedRawFile(
+      env, ads_rel, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &new_ads_id);
+  ASSERT_TRUE(h_dst.valid() && h_ads.valid());
+
+  VolumeMetricsSnapshot after_reopen{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev, &after_reopen, wait_ms, &error))
+      << error;
+  if (after_reopen.normal_gc_passes != before_rename.normal_gc_passes ||
+      after_reopen.forced_gc_passes != before_rename.forced_gc_passes ||
+      after_reply.fcb_deletions != before_rename.fcb_deletions) {
+    return;
+  }
+
+  EXPECT_GT(new_dst_id, old_dst_id);
+  EXPECT_GT(new_ads_id, old_ads_id);
+  EXPECT_GE(after_reopen.fcb_deletions, before_rename.fcb_deletions + 2u);
+  *observed_clean_window = true;
+}
+
+// Verifies a late STATUS_SUCCESS reply for a canceled POSIX node-replacing
+// rename latches RenameOutcomeUnknown on GC-queued destination and
+// alternate-stream FCBs so reopening replaces them instead of resurrecting
+// stale cached FCBs via DokanCancelFcbGarbageCollection.
+TEST(PagingAndFcbLockSuite,
+     CanceledPosixRenameLateCommitReplacesGcQueuedTargetFcb) {
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_ALTERNATIVE_STREAM_ON,
+                                    /*gc_interval_ms=*/5000, L"pgc_probe.bin",
+                                    timeout_ms));
+  auto reply_disk =
+      OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(reply_disk.ok())
+      << fstest::core::FormatNtStatus(reply_disk.status);
+
+  bool observed = false;
+  for (int attempt = 0; attempt < 5 && !observed; ++attempt) {
+    ASSERT_NO_FATAL_FAILURE(RunCanceledPosixGcTargetAttempt(
+        env, reply_disk.value->get(), std::to_wstring(attempt), &observed));
+  }
+  EXPECT_TRUE(observed) << "Did not observe a GC-pass-free window";
+  reply_disk.value->reset();
   ASSERT_NO_FATAL_FAILURE(env.Stop());
 }
 

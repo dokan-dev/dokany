@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "core/wire_validate.h"
 #include "dokan.h"
 #include "network.h"
+#include "util/fcb.h"
 #include "util/irp_buffer_helper.h"
 #include "util/mountmgr.h"
 #include "util/str.h"
@@ -40,6 +41,15 @@ DokanGetRequestGlobal(__in const REQUEST_CONTEXT *RequestContext) {
   return RequestContext->DokanGlobal;
 #else
   UNREFERENCED_PARAMETER(RequestContext);
+  return NULL;
+#endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+}
+
+static _Ret_maybenull_ PDOKAN_GLOBAL DokanGetDcbGlobal(__in_opt PDokanDCB Dcb) {
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+  return Dcb != NULL ? Dcb->Global : NULL;
+#else
+  UNREFERENCED_PARAMETER(Dcb);
   return NULL;
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 }
@@ -79,19 +89,23 @@ static VOID DokanCancelCreateIrpWorkItem(_In_ PVOID IoObject,
   DokanReleaseWorkItemRef(dokanGlobal);
 }
 
-// Executes DokanExecuteCleanup and completes a canceled IRP_MJ_CLEANUP on a
-// PASSIVE_LEVEL system worker thread rather than on an arbitrary IoCancelIrp
-// caller context. Owns both IoWorkItem and irpEntry.
-static IO_WORKITEM_ROUTINE_EX DokanCancelCleanupIrpWorkItem;
-static VOID DokanCancelCleanupIrpWorkItem(_In_ PVOID IoObject,
+// Runs DokanCancelPendingIrp for a canceled or timed-out IRP_MJ_CLEANUP or
+// POSIX node-replacing IRP_MJ_SET_INFORMATION rename on a PASSIVE_LEVEL system
+// worker thread rather than on an arbitrary IoCancelIrp caller context or drain
+// loop. Owns both IoWorkItem and irpEntry.
+static IO_WORKITEM_ROUTINE_EX DokanCancelPendingIrpWorkItem;
+static VOID DokanCancelPendingIrpWorkItem(_In_ PVOID IoObject,
                                           _In_opt_ PVOID Context,
                                           _In_ PIO_WORKITEM IoWorkItem) {
   UNREFERENCED_PARAMETER(IoObject);
-  PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
-  ASSERT(irpEntry != NULL);
-  PDOKAN_GLOBAL dokanGlobal = DokanGetRequestGlobal(&irpEntry->RequestContext);
   IoFreeWorkItem(IoWorkItem);
-  DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_CANCELLED);
+  PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
+  if (irpEntry == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  PDOKAN_GLOBAL dokanGlobal = DokanGetRequestGlobal(&irpEntry->RequestContext);
+  DokanCancelPendingIrp(&irpEntry->RequestContext, irpEntry->AsyncStatus);
   DokanFreeIrpEntry(irpEntry);
   DokanReleaseWorkItemRef(dokanGlobal);
 }
@@ -125,12 +139,12 @@ VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
                                 IrpEntry);
       return;
     }
-    if (major == IRP_MJ_CLEANUP) {
+    if (major == IRP_MJ_CLEANUP || major == IRP_MJ_SET_INFORMATION) {
       PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
       IrpEntry->CancelWorkItem = NULL;
       IrpEntry->AsyncStatus = Status;
       DokanQueueTrackedWorkItem(DokanGetRequestGlobal(requestContext), workItem,
-                                DokanCancelCleanupIrpWorkItem, DelayedWorkQueue,
+                                DokanCancelPendingIrpWorkItem, DelayedWorkQueue,
                                 IrpEntry);
       return;
     }
@@ -171,45 +185,277 @@ VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
   }
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL) VOID
-    DokanFreePendingRenameContext(__inout PIRP Irp,
-                                  __in BOOLEAN MarkOutcomeUnknown) {
+static _IRQL_requires_max_(DISPATCH_LEVEL) _Ret_maybenull_ PDOKAN_PENDING_RENAME
+    DokanPopPendingRenameContext(
+        __inout_opt PIRP Irp,
+        _Outptr_result_maybenull_ PIO_STACK_LOCATION *OutIrpSp) {
+  *OutIrpSp = NULL;
   if (Irp == NULL) {
-    return;
+    return NULL;
   }
   PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
   if (irpSp == NULL || irpSp->MajorFunction != IRP_MJ_SET_INFORMATION) {
-    return;
+    return NULL;
   }
   PVOID volatile *slot =
       (PVOID volatile *)&Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
   if (ReadPointerAcquire((PVOID const volatile *)slot) == NULL) {
-    return;
+    return NULL;
   }
   PDOKAN_PENDING_RENAME pendingRename =
       (PDOKAN_PENDING_RENAME)InterlockedExchangePointer(slot, NULL);
+  if (pendingRename != NULL) {
+    *OutIrpSp = irpSp;
+  }
+  return pendingRename;
+}
+
+static _IRQL_requires_max_(DISPATCH_LEVEL) _Ret_maybenull_ PDokanFCB
+    DokanLatchSourceRenameOutcomeUnknown(__in const IO_STACK_LOCATION *IrpSp) {
+  // FILE_OBJECT, DokanCCB, and DokanFCB all reside in non-paged pool and stay
+  // pinned until this IRP completes; publish without acquiring any ERESOURCE.
+  PFILE_OBJECT fileObject = IrpSp->FileObject;
+  if (fileObject == NULL || fileObject->FsContext2 == NULL ||
+      GetIdentifierType(fileObject->FsContext2) != CCB) {
+    return NULL;
+  }
+  PDokanFCB fcb = ((PDokanCCB)fileObject->FsContext2)->Fcb;
+  if (fcb != NULL && fcb->Identifier.Type == FCB) {
+    WriteRelease8((CHAR volatile *)&fcb->RenameOutcomeUnknown, (CHAR)TRUE);
+    return fcb;
+  }
+  return NULL;
+}
+
+static BOOLEAN DokanHasPendingPosixReplaceRename(
+    __in const REQUEST_CONTEXT *RequestContext) {
+  if (RequestContext->Irp == NULL ||
+      RequestContext->IrpSp->MajorFunction != IRP_MJ_SET_INFORMATION) {
+    return FALSE;
+  }
+  const DOKAN_PENDING_RENAME *pendingRename =
+      (const DOKAN_PENDING_RENAME *)ReadPointerAcquire(
+          (PVOID const volatile *)&RequestContext->Irp->Tail.Overlay
+              .DriverContext[DRIVER_CONTEXT_EVENT]);
+  return (BOOLEAN)(pendingRename != NULL && pendingRename->IsPosixNodeReplace);
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanDestroyPendingRename(__in_opt PDOKAN_PENDING_RENAME PendingRename) {
+  if (PendingRename == NULL) {
+    return;
+  }
+  NT_ASSERT(PendingRename->ContendedFcb == NULL);
+  // Release the fence before freeing Buffer because Fence->DestName borrows
+  // Buffer while active.
+  if (PendingRename->Fence != NULL) {
+    PDOKAN_POSIX_RENAME_FENCE fence = PendingRename->Fence;
+    PendingRename->Fence = NULL;
+    DokanReleasePosixRenameFence(fence);
+  }
+  if (PendingRename->Buffer != NULL) {
+    DokanFree(PendingRename->Buffer);
+    PendingRename->Buffer = NULL;
+  }
+  if (PendingRename->WorkItem != NULL) {
+    IoFreeWorkItem(PendingRename->WorkItem);
+    PendingRename->WorkItem = NULL;
+  }
+  PEX_RUNDOWN_REF cancelWorkRundown = NULL;
+  if (PendingRename->CancelRundownAcquired && PendingRename->Dcb != NULL) {
+    PendingRename->CancelRundownAcquired = FALSE;
+    cancelWorkRundown = &PendingRename->Dcb->CancelWorkRundown;
+  }
+  DokanFree(PendingRename);
+  if (cancelWorkRundown != NULL) {
+    ExReleaseRundownProtection(cancelWorkRundown);
+  }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreePendingRenameContext(__inout PIRP Irp,
+                                  __in BOOLEAN MarkOutcomeUnknown) {
+  PIO_STACK_LOCATION irpSp = NULL;
+  PDOKAN_PENDING_RENAME pendingRename =
+      DokanPopPendingRenameContext(Irp, &irpSp);
   if (pendingRename == NULL) {
     return;
   }
+  NT_ASSERT(pendingRename->Fence == NULL);
+  NT_ASSERT(pendingRename->WorkItem == NULL);
+  NT_ASSERT(!pendingRename->CancelRundownAcquired);
+  NT_ASSERT(pendingRename->ContendedFcb == NULL);
   if (pendingRename->Buffer != NULL) {
     DokanFree(pendingRename->Buffer);
   }
   DokanFree(pendingRename);
 
-  if (!MarkOutcomeUnknown) {
+  if (MarkOutcomeUnknown && irpSp != NULL) {
+    (VOID) DokanLatchSourceRenameOutcomeUnknown(irpSp);
+  }
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleasePendingRenameContext(__inout PIRP Irp,
+                                     __in BOOLEAN MarkOutcomeUnknown) {
+  PIO_STACK_LOCATION irpSp = NULL;
+  PDOKAN_PENDING_RENAME pendingRename =
+      DokanPopPendingRenameContext(Irp, &irpSp);
+  if (pendingRename == NULL) {
     return;
   }
-  // FILE_OBJECT, DokanCCB, and DokanFCB all reside in non-paged pool and stay
-  // pinned until this IRP completes; publish without acquiring any ERESOURCE.
-  PFILE_OBJECT fileObject = irpSp->FileObject;
-  if (fileObject == NULL || fileObject->FsContext2 == NULL ||
-      GetIdentifierType(fileObject->FsContext2) != CCB) {
+  if (MarkOutcomeUnknown && irpSp != NULL) {
+    (VOID) DokanLatchSourceRenameOutcomeUnknown(irpSp);
+  }
+  DokanDestroyPendingRename(pendingRename);
+}
+
+static VOID DokanMarkOrphanRenameTargetIfMounted(
+    __in_opt PDokanDCB Dcb, __in_opt PDokanVCB Vcb,
+    __in const DOKAN_PENDING_RENAME *Orphan) {
+  if (Dcb == NULL || Vcb == NULL || Orphan->Buffer == NULL ||
+      Orphan->Length == 0 || ReadAcquire(&Dcb->Condition) >= DcbDeletePending ||
+      IsUnmountPendingVcb(Vcb)) {
     return;
   }
-  PDokanFCB fcb = ((PDokanCCB)fileObject->FsContext2)->Fcb;
-  if (fcb != NULL && fcb->Identifier.Type == FCB) {
-    WriteRelease8((CHAR volatile *)&fcb->RenameOutcomeUnknown, (CHAR)TRUE);
+  NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  UNICODE_STRING destName =
+      DokanWrapUnicodeString(Orphan->Buffer, Orphan->Length);
+  DokanMarkRenameTargetOutcomeUnknown(Vcb, /*SourceFcb=*/NULL, &destName);
+}
+
+static _IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanTransferCancelWorkToPendingRenameLocked(__inout PIRP_ENTRY IrpEntry,
+                                                 __inout PDOKAN_PENDING_RENAME
+                                                     PendingRename) {
+  PendingRename->SerialNumber = IrpEntry->SerialNumber;
+  PendingRename->Dcb = IrpEntry->RequestContext.Dcb;
+  PendingRename->Vcb = IrpEntry->RequestContext.Vcb;
+  PendingRename->WorkItem = IrpEntry->CancelWorkItem;
+  IrpEntry->CancelWorkItem = NULL;
+  PendingRename->CancelRundownAcquired = IrpEntry->CancelRundownAcquired;
+  IrpEntry->CancelRundownAcquired = FALSE;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanTryOrphanPosixRenameLocked(__inout PIRP_ENTRY IrpEntry,
+                                    __in BOOLEAN TimedOut) {
+  PREQUEST_CONTEXT ctx = &IrpEntry->RequestContext;
+  if (ctx->Irp == NULL || ctx->IrpSp == NULL ||
+      ctx->IrpSp->MajorFunction != IRP_MJ_SET_INFORMATION) {
+    return FALSE;
   }
+  PDokanDCB dcb = ctx->Dcb;
+  PDokanVCB vcb = ctx->Vcb;
+  if (dcb == NULL || vcb == NULL || IrpEntry->IrpList != &dcb->PendingIrp ||
+      IrpEntry->SerialNumber == 0 ||
+      ReadAcquire(&dcb->Condition) >= DcbDeletePending ||
+      IsUnmountPendingVcb(vcb) || !DokanHasPendingPosixReplaceRename(ctx)) {
+    return FALSE;
+  }
+
+  PIO_STACK_LOCATION irpSp = NULL;
+  PDOKAN_PENDING_RENAME pendingRename =
+      DokanPopPendingRenameContext(ctx->Irp, &irpSp);
+  if (pendingRename == NULL) {
+    return FALSE;
+  }
+  if (irpSp != NULL) {
+    (VOID) DokanLatchSourceRenameOutcomeUnknown(irpSp);
+  }
+  DokanTransferCancelWorkToPendingRenameLocked(IrpEntry, pendingRename);
+  if (TimedOut && pendingRename->Fence != NULL) {
+    WriteRelease8((CHAR volatile *)&pendingRename->Fence->TimedOut, (CHAR)TRUE);
+  }
+  const ULONG orphanTimeout =
+      dcb->IrpTimeout > 0 ? dcb->IrpTimeout : DOKAN_IRP_PENDING_TIMEOUT;
+  DokanUpdateTimeout(&pendingRename->ExpireTickCount, orphanTimeout);
+  InsertTailList(&dcb->OrphanedPosixRenames, &pendingRename->ListEntry);
+  return TRUE;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanCollectExpiredOrphanPosixRenamesLocked(
+        __inout PDokanDCB Dcb, __in LARGE_INTEGER NowTicks,
+        __inout PLIST_ENTRY ExpiredList) {
+  PLIST_ENTRY entry = Dcb->OrphanedPosixRenames.Flink;
+  while (entry != &Dcb->OrphanedPosixRenames) {
+    PLIST_ENTRY next = entry->Flink;
+    PDOKAN_PENDING_RENAME orphan =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_RENAME, ListEntry);
+    if ((uint64_t)NowTicks.QuadPart >=
+        (uint64_t)orphan->ExpireTickCount.QuadPart) {
+      RemoveEntryList(entry);
+      InsertTailList(ExpiredList, entry);
+    }
+    entry = next;
+  }
+}
+
+static IO_WORKITEM_ROUTINE_EX DokanExpireOrphanPosixRenameWorkItem;
+static VOID DokanExpireOrphanPosixRenameWorkItem(_In_ PVOID IoObject,
+                                                 _In_opt_ PVOID Context,
+                                                 _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  IoFreeWorkItem(IoWorkItem);
+  PDOKAN_PENDING_RENAME orphan = (PDOKAN_PENDING_RENAME)Context;
+  if (orphan == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  PDOKAN_GLOBAL dokanGlobal = DokanGetDcbGlobal(orphan->Dcb);
+  FsRtlEnterFileSystem();
+  DokanMarkOrphanRenameTargetIfMounted(orphan->Dcb, orphan->Vcb, orphan);
+  DokanDestroyPendingRename(orphan);
+  FsRtlExitFileSystem();
+  DokanReleaseWorkItemRef(dokanGlobal);
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanQueueExpiredOrphanPosixRenames(__inout PLIST_ENTRY ExpiredList) {
+  while (!IsListEmpty(ExpiredList)) {
+    PLIST_ENTRY entry = RemoveHeadList(ExpiredList);
+    PDOKAN_PENDING_RENAME orphan =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_RENAME, ListEntry);
+    InitializeListHead(&orphan->ListEntry);
+    PIO_WORKITEM workItem = orphan->WorkItem;
+    orphan->WorkItem = NULL;
+    if (workItem != NULL) {
+      DokanQueueTrackedWorkItem(DokanGetDcbGlobal(orphan->Dcb), workItem,
+                                DokanExpireOrphanPosixRenameWorkItem,
+                                DelayedWorkQueue, orphan);
+    } else {
+      FsRtlEnterFileSystem();
+      DokanMarkOrphanRenameTargetIfMounted(orphan->Dcb, orphan->Vcb, orphan);
+      DokanDestroyPendingRename(orphan);
+      FsRtlExitFileSystem();
+    }
+  }
+}
+
+static _IRQL_requires_max_(APC_LEVEL) VOID
+    DokanDiscardOrphanPosixRenameList(__inout PLIST_ENTRY List) {
+  while (!IsListEmpty(List)) {
+    PLIST_ENTRY entry = RemoveHeadList(List);
+    PDOKAN_PENDING_RENAME orphan =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_RENAME, ListEntry);
+    InitializeListHead(&orphan->ListEntry);
+    DokanDestroyPendingRename(orphan);
+  }
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanReleaseOrphanedPosixRenames(__inout PDokanDCB Dcb) {
+  LIST_ENTRY drainList;
+  InitializeListHead(&drainList);
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Dcb->PendingIrp.ListLock, &oldIrql);
+  while (!IsListEmpty(&Dcb->OrphanedPosixRenames)) {
+    PLIST_ENTRY entry = RemoveHeadList(&Dcb->OrphanedPosixRenames);
+    InsertTailList(&drainList, entry);
+  }
+  KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
+  DokanDiscardOrphanPosixRenameList(&drainList);
 }
 
 static VOID DokanFreeStagedIrpContext(__inout PIRP Irp,
@@ -217,7 +463,11 @@ static VOID DokanFreeStagedIrpContext(__inout PIRP Irp,
   if (MajorFunction == IRP_MJ_WRITE) {
     DokanFreePendingWriteEventContext(Irp);
   } else if (MajorFunction == IRP_MJ_SET_INFORMATION) {
-    DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/FALSE);
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+      DokanReleasePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/FALSE);
+    } else {
+      DokanFreePendingRenameContext(Irp, /*MarkOutcomeUnknown=*/FALSE);
+    }
   }
 }
 
@@ -317,7 +567,8 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
                            _Inout_ _IRQL_uses_cancel_ PIRP Irp) {
   KIRQL oldIrql;
   PIRP_ENTRY irpEntry;
-  PIRP_ENTRY cleanupIrpEntry = NULL;
+  PIRP_ENTRY deferredIrpEntry = NULL;
+  PIO_WORKITEM deferredWorkItem = NULL;
   BOOLEAN freeMdl = FALSE;
   BOOLEAN releaseTruncate = FALSE;
   PDOKAN_PENDING_TRUNCATE pendingTruncate = NULL;
@@ -360,31 +611,43 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     }
 
     Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
-    freeMdl =
-        BooleanFlagOn(irpEntry->RequestContext.Flags, DOKAN_MDL_ALLOCATED);
-    releaseTruncate = BooleanFlagOn(irpEntry->RequestContext.Flags,
-                                    DOKAN_PENDING_TRUNCATE_COUNTED);
-    if (releaseTruncate) {
-      pendingTruncate = irpEntry->RequestContext.PendingTruncate;
-      irpEntry->RequestContext.PendingTruncate = NULL;
-      irpEntry->RequestContext.Flags &= ~DOKAN_PENDING_TRUNCATE_COUNTED;
+    const UCHAR major = requestContext.IrpSp->MajorFunction;
+    if (major == IRP_MJ_SET_INFORMATION) {
+      // Retain a live POSIX node-replacing rename for late-reply reconciliation
+      // so caller-initiated cancellation cannot split an unauthorized target
+      // FCB and a late STATUS_SUCCESS still invalidates the destination.
+      (VOID) DokanTryOrphanPosixRenameLocked(irpEntry, /*TimedOut=*/FALSE);
     }
-
-    // If Write is canceled before completion and buffer that saves writing
-    // content is not freed, free it here
-    if (requestContext.IrpSp->MajorFunction == IRP_MJ_WRITE) {
-      DokanFreePendingWriteEventContext(Irp);
-      DokanFreeIrpEntry(irpEntry);
-      irpEntry = NULL;
-    } else if (requestContext.IrpSp->MajorFunction == IRP_MJ_CLEANUP) {
-      // Cannot call DokanExecuteCleanup under spinlock or on an arbitrary
-      // IoCancelIrp caller context (which may be > PASSIVE_LEVEL or hold
-      // filter locks / a guarded region). Keep irpEntry alive for the
-      // pre-allocated CancelWorkItem.
-      cleanupIrpEntry = irpEntry;
+    const BOOLEAN deferSetInfo =
+        (BOOLEAN)(major == IRP_MJ_SET_INFORMATION &&
+                  DokanHasPendingPosixReplaceRename(&irpEntry->RequestContext));
+    if (irpEntry->CancelWorkItem != NULL &&
+        (major == IRP_MJ_CLEANUP || deferSetInfo)) {
+      // Cannot call DokanExecuteCleanup or release a POSIX rename fence
+      // (ERESOURCE) under a spinlock or on an arbitrary IoCancelIrp caller
+      // context (which may be > PASSIVE_LEVEL or hold filter locks / a guarded
+      // region). Keep irpEntry alive for the pre-allocated CancelWorkItem.
+      irpEntry->AsyncStatus = STATUS_CANCELLED;
+      deferredWorkItem = irpEntry->CancelWorkItem;
+      irpEntry->CancelWorkItem = NULL;
+      deferredIrpEntry = irpEntry;
       DokanAcquireWorkItemRef(
-          DokanGetRequestGlobal(&cleanupIrpEntry->RequestContext));
+          DokanGetRequestGlobal(&deferredIrpEntry->RequestContext));
     } else {
+      freeMdl =
+          BooleanFlagOn(irpEntry->RequestContext.Flags, DOKAN_MDL_ALLOCATED);
+      releaseTruncate = BooleanFlagOn(irpEntry->RequestContext.Flags,
+                                      DOKAN_PENDING_TRUNCATE_COUNTED);
+      if (releaseTruncate) {
+        pendingTruncate = irpEntry->RequestContext.PendingTruncate;
+        irpEntry->RequestContext.PendingTruncate = NULL;
+        irpEntry->RequestContext.Flags &= ~DOKAN_PENDING_TRUNCATE_COUNTED;
+      }
+      // If Write is canceled before completion and buffer that saves writing
+      // content is not freed, free it here.
+      if (major == IRP_MJ_WRITE) {
+        DokanFreePendingWriteEventContext(Irp);
+      }
       DokanFreeIrpEntry(irpEntry);
       irpEntry = NULL;
     }
@@ -392,12 +655,9 @@ VOID DokanIrpCancelRoutine(_Inout_ PDEVICE_OBJECT DeviceObject,
     KeReleaseSpinLock(lock, oldIrql);
     DOKAN_LOG_FINE_IRP((&requestContext), "Canceled");
 
-    if (cleanupIrpEntry != NULL) {
-      PIO_WORKITEM workItem = cleanupIrpEntry->CancelWorkItem;
-      cleanupIrpEntry->CancelWorkItem = NULL;
-      ASSERT(workItem != NULL);
-      IoQueueWorkItemEx(workItem, DokanCancelCleanupIrpWorkItem,
-                        DelayedWorkQueue, cleanupIrpEntry);
+    if (deferredWorkItem != NULL) {
+      IoQueueWorkItemEx(deferredWorkItem, DokanCancelPendingIrpWorkItem,
+                        DelayedWorkQueue, deferredIrpEntry);
       return;
     }
   }
@@ -594,7 +854,8 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
 
   if (RequestContext->Dcb != NULL &&
       (RequestContext->IrpSp->MajorFunction == IRP_MJ_CREATE ||
-       RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP)) {
+       RequestContext->IrpSp->MajorFunction == IRP_MJ_CLEANUP ||
+       DokanHasPendingPosixReplaceRename(RequestContext))) {
     irpEntry->CancelWorkItem = IoAllocateWorkItem(RequestContext->DeviceObject);
     if (irpEntry->CancelWorkItem == NULL) {
       DokanFreeIrpEntry(irpEntry);
@@ -835,9 +1096,127 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
   DokanQueueAsyncCancelCreateIrp(RequestContext, CancelEntry, Status);
 }
 
-void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
-                             __in PIRP_ENTRY irpEntry,
-                             __inout PEVENT_INFORMATION eventInfo) {
+#define DOKAN_DEFERRED_RENAME_LOCK_ATTEMPTS 8u
+
+// Completes a POSIX node-replacing rename whose live target (or watched
+// directory-index alias) MainResource was contended on the IPC pull thread.
+// Waits on the pinned contended FCB with NO Vcb->Resource held so batched or
+// single-threaded FileStandardInformation (and failed-create) completions can
+// make progress without deadlock.
+static IO_WORKITEM_ROUTINE_EX DokanCompletePosixRenameWorkItem;
+static VOID DokanCompletePosixRenameWorkItem(_In_ PVOID IoObject,
+                                             _In_opt_ PVOID Context,
+                                             _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  IoFreeWorkItem(IoWorkItem);
+  PIRP_ENTRY irpEntry = (PIRP_ENTRY)Context;
+  if (irpEntry == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  PREQUEST_CONTEXT reqCtx = &irpEntry->RequestContext;
+  PDOKAN_GLOBAL dokanGlobal = DokanGetRequestGlobal(reqCtx);
+  PDokanDCB dcb = reqCtx->Dcb;
+  PDokanVCB vcb = reqCtx->Vcb;
+  PDOKAN_PENDING_RENAME pending = (PDOKAN_PENDING_RENAME)ReadPointerAcquire(
+      (PVOID const volatile *)&reqCtx->Irp->Tail.Overlay
+          .DriverContext[DRIVER_CONTEXT_EVENT]);
+  ULONG64 userContext = 0;
+  PDokanFCB contendedFcb = NULL;
+  if (pending != NULL) {
+    userContext = pending->DeferredUserContext;
+    contendedFcb = pending->ContendedFcb;
+    pending->ContendedFcb = NULL;
+  }
+
+  FsRtlEnterFileSystem();
+  for (ULONG attempt = 0;;) {
+    if (dcb == NULL || ReadAcquire(&dcb->Condition) >= DcbDeletePending) {
+      if (contendedFcb != NULL) {
+        DokanUnpinFcb(vcb, contendedFcb);
+        contendedFcb = NULL;
+      }
+      DokanCancelPendingIrp(reqCtx, STATUS_NO_SUCH_DEVICE);
+      break;
+    }
+    if (contendedFcb != NULL) {
+      DokanFCBLockRW(contendedFcb);
+      DokanFCBUnlock(contendedFcb);
+      DokanUnpinFcb(vcb, contendedFcb);
+      contendedFcb = NULL;
+      continue;
+    }
+    EVENT_INFORMATION synth = {0};
+    synth.Status = STATUS_SUCCESS;
+    synth.Context = userContext;
+    const BOOLEAN forceNonDir =
+        (BOOLEAN)(attempt >= DOKAN_DEFERRED_RENAME_LOCK_ATTEMPTS);
+    ++attempt;
+    BOOLEAN done = DokanTryCompleteSetInformation(reqCtx, &synth, forceNonDir,
+                                                  &contendedFcb);
+    if (!done && contendedFcb == NULL) {
+      ASSERT(FALSE);
+      DokanCompleteSetInformation(reqCtx, &synth);
+      done = TRUE;
+    }
+    if (done) {
+      NTSTATUS finalStatus = reqCtx->Irp->IoStatus.Status;
+      if (finalStatus == STATUS_PENDING) {
+        finalStatus = STATUS_DRIVER_INTERNAL_ERROR;
+        reqCtx->Irp->IoStatus.Status = finalStatus;
+        reqCtx->Irp->IoStatus.Information = 0;
+      }
+      DOKAN_LOG_END_MJ(reqCtx, finalStatus);
+      break;
+    }
+  }
+  FsRtlExitFileSystem();
+  DokanFreeIrpEntry(irpEntry);
+  DokanReleaseWorkItemRef(dokanGlobal);
+}
+
+// Returns TRUE if completion finished synchronously (caller frees IrpEntry), or
+// FALSE if a contended POSIX node-replacing rename was deferred onto
+// IrpEntry->CancelWorkItem (which now owns IrpEntry).
+static BOOLEAN DokanDispatchSetInfoCompletion(
+    __inout PIRP_ENTRY IrpEntry, __in PEVENT_INFORMATION EventInfo) {
+  PREQUEST_CONTEXT reqCtx = &IrpEntry->RequestContext;
+  if (IrpEntry->CancelWorkItem == NULL || EventInfo->Status != STATUS_SUCCESS ||
+      !DokanHasPendingPosixReplaceRename(reqCtx)) {
+    DokanCompleteSetInformation(reqCtx, EventInfo);
+    return TRUE;
+  }
+  PDokanFCB contendedFcb = NULL;
+  if (DokanTryCompleteSetInformation(reqCtx, EventInfo,
+                                     /*ForceDetachNonDir=*/FALSE,
+                                     &contendedFcb)) {
+    return TRUE;
+  }
+  PDOKAN_PENDING_RENAME pending = (PDOKAN_PENDING_RENAME)ReadPointerAcquire(
+      (PVOID const volatile *)&reqCtx->Irp->Tail.Overlay
+          .DriverContext[DRIVER_CONTEXT_EVENT]);
+  if (pending == NULL) {
+    ASSERT(FALSE);
+    if (contendedFcb != NULL) {
+      DokanUnpinFcb(reqCtx->Vcb, contendedFcb);
+    }
+    DokanCompleteSetInformation(reqCtx, EventInfo);
+    return TRUE;
+  }
+  pending->DeferredUserContext = EventInfo->Context;
+  pending->ContendedFcb = contendedFcb;
+  IrpEntry->EventInfo = NULL;
+  PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
+  IrpEntry->CancelWorkItem = NULL;
+  DokanQueueTrackedWorkItem(DokanGetRequestGlobal(reqCtx), workItem,
+                            DokanCompletePosixRenameWorkItem, DelayedWorkQueue,
+                            IrpEntry);
+  return FALSE;
+}
+
+static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
+                                       __in PIRP_ENTRY irpEntry,
+                                       __inout PEVENT_INFORMATION eventInfo) {
   DOKAN_INIT_LOGGER(logger, DeviceObject->DriverObject, 0);
   DOKAN_LOG_BEGIN_MJ((&irpEntry->RequestContext));
 
@@ -888,7 +1267,9 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
     DokanCompleteLock(&irpEntry->RequestContext, eventInfo);
     break;
   case IRP_MJ_SET_INFORMATION:
-    DokanCompleteSetInformation(&irpEntry->RequestContext, eventInfo);
+    if (!DokanDispatchSetInfoCompletion(irpEntry, eventInfo)) {
+      return FALSE;
+    }
     break;
   case IRP_MJ_FLUSH_BUFFERS:
     DokanCompleteFlush(&irpEntry->RequestContext, eventInfo);
@@ -924,6 +1305,7 @@ void DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
       !NT_SUCCESS(finalStatus)) {
     DokanReleaseVcbOpenRef(vcb);
   }
+  return TRUE;
 }
 
 static BOOLEAN ValidateMatchedReplyPayloadLocked(
@@ -1027,11 +1409,69 @@ static PIRP_ENTRY FindPendingIrpBySerialLocked(__in PLIST_ENTRY ListHead,
   return NULL;
 }
 
+typedef struct _DOKAN_REPLY_BATCH_LISTS {
+  LIST_ENTRY PagingList;
+  LIST_ENTRY CompleteList;
+  LIST_ENTRY ForceCancelList;
+  LIST_ENTRY OrphanCommitList;
+  LIST_ENTRY OrphanDiscardList;
+} DOKAN_REPLY_BATCH_LISTS, *PDOKAN_REPLY_BATCH_LISTS;
+
+// Matches DokanConsumePendingRenameContext and dokan/setfile.c: only exact
+// STATUS_SUCCESS commits a rename (non-zero NT_SUCCESS is rejected without
+// mutating Vcb->FcbTable or FileNameTable).
+static VOID DokanRouteOrphanPosixRenameLocked(
+    __inout PDOKAN_PENDING_RENAME PendingRename, __in NTSTATUS ReplyStatus,
+    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
+  if (ReplyStatus == STATUS_SUCCESS) {
+    InsertTailList(&Lists->OrphanCommitList, &PendingRename->ListEntry);
+  } else {
+    InsertTailList(&Lists->OrphanDiscardList, &PendingRename->ListEntry);
+  }
+}
+
+static VOID DokanMatchOrphanPosixRenameLocked(
+    __inout PDokanDCB Dcb, __in const EVENT_INFORMATION *EventInfo,
+    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
+  for (PLIST_ENTRY entry = Dcb->OrphanedPosixRenames.Flink;
+       entry != &Dcb->OrphanedPosixRenames; entry = entry->Flink) {
+    PDOKAN_PENDING_RENAME orphan =
+        CONTAINING_RECORD(entry, DOKAN_PENDING_RENAME, ListEntry);
+    if (orphan->SerialNumber == EventInfo->SerialNumber) {
+      RemoveEntryList(entry);
+      DokanRouteOrphanPosixRenameLocked(orphan, EventInfo->Status, Lists);
+      return;
+    }
+  }
+}
+
+static VOID DokanReconcileCancelingPosixRenameLocked(
+    __in PIRP_ENTRY IrpEntry, __in const EVENT_INFORMATION *EventInfo,
+    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
+  if (!DokanHasPendingPosixReplaceRename(&IrpEntry->RequestContext)) {
+    return;
+  }
+  PIO_STACK_LOCATION irpSp = NULL;
+  PDOKAN_PENDING_RENAME pending =
+      DokanPopPendingRenameContext(IrpEntry->RequestContext.Irp, &irpSp);
+  if (pending == NULL) {
+    return;
+  }
+  if (EventInfo->Status == STATUS_SUCCESS) {
+    if (irpSp != NULL) {
+      (VOID) DokanLatchSourceRenameOutcomeUnknown(irpSp);
+    }
+    // Transfer CancelWorkItem and CancelRundownAcquired so DokanCompleteIrp can
+    // dispatch the Vcb->Resource-acquiring target latch off the pull thread.
+    // DokanIrpCancelRoutine completes inline once pending is popped.
+    DokanTransferCancelWorkToPendingRenameLocked(IrpEntry, pending);
+  }
+  DokanRouteOrphanPosixRenameLocked(pending, EventInfo->Status, Lists);
+}
+
 static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
                                    __in PEVENT_INFORMATION EventInfo,
-                                   __inout PLIST_ENTRY PagingList,
-                                   __inout PLIST_ENTRY CompleteList,
-                                   __inout PLIST_ENTRY ForceCancelList) {
+                                   __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
   RemoveEntryList(&IrpEntry->ListEntry);
   if (IrpEntry->RequestContext.Irp == NULL) {
     // This IRP is already canceled; just discard it.
@@ -1043,10 +1483,12 @@ static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
     // PendingIrp.ListHead, defer cancellation off the pull thread here.
     IrpEntry->RequestContext.Irp->Tail.Overlay
         .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
-    InsertTailList(ForceCancelList, &IrpEntry->ListEntry);
+    InsertTailList(&Lists->ForceCancelList, &IrpEntry->ListEntry);
   } else if (IoSetCancelRoutine(IrpEntry->RequestContext.Irp, NULL) == NULL) {
-    // Cancellation is already in progress, and the cancel routine will run as
-    // soon as we release the lock.
+    // Cancellation is already in progress and will acquire ListLock next. For a
+    // POSIX node-replacing rename, reconcile the real reply now because this
+    // SerialNumber will not arrive again after the cancel routine runs.
+    DokanReconcileCancelingPosixRenameLocked(IrpEntry, EventInfo, Lists);
     InitializeListHead(&IrpEntry->ListEntry);
     IrpEntry->CancelRoutineFreeMemory = TRUE;
   } else {
@@ -1055,9 +1497,9 @@ static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
         .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
     IrpEntry->EventInfo = EventInfo;
     if (DokanIsPagingIoIrp(IrpEntry)) {
-      InsertTailList(PagingList, &IrpEntry->ListEntry);
+      InsertTailList(&Lists->PagingList, &IrpEntry->ListEntry);
     } else {
-      InsertTailList(CompleteList, &IrpEntry->ListEntry);
+      InsertTailList(&Lists->CompleteList, &IrpEntry->ListEntry);
     }
   }
 }
@@ -1084,11 +1526,12 @@ static NTSTATUS LogReplyStepError(
   }
 }
 
-static NTSTATUS CollectReplyBatchLocked(
-    __in PDOKAN_LOGGER Logger, __in PDokanDCB Dcb, __in PCHAR Buffer,
-    __in ULONG BufferLength, __in ULONG MinHeaderSize,
-    __inout PLIST_ENTRY PagingList, __inout PLIST_ENTRY CompleteList,
-    __inout PLIST_ENTRY ForceCancelList, __out PBOOLEAN BadUsageByCaller) {
+static NTSTATUS CollectReplyBatchLocked(__in PDOKAN_LOGGER Logger,
+                                        __in PDokanDCB Dcb, __in PCHAR Buffer,
+                                        __in ULONG BufferLength,
+                                        __in ULONG MinHeaderSize,
+                                        __inout PDOKAN_REPLY_BATCH_LISTS Lists,
+                                        __out PBOOLEAN BadUsageByCaller) {
   PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
   PENDING_IRP_SCAN scan;
   InitPendingIrpScanLocked(listHead, &scan);
@@ -1132,8 +1575,9 @@ static NTSTATUS CollectReplyBatchLocked(
       if (scan.Cursor == &irpEntry->ListEntry) {
         AdvancePendingIrpScanLocked(listHead, &scan, next);
       }
-      DetachMatchedIrpLocked(irpEntry, eventInfo, PagingList, CompleteList,
-                             ForceCancelList);
+      DetachMatchedIrpLocked(irpEntry, eventInfo, Lists);
+    } else if (!IsListEmpty(&Dcb->OrphanedPosixRenames)) {
+      DokanMatchOrphanPosixRenameLocked(Dcb, eventInfo, Lists);
     }
     offset = nextOffset;
   }
@@ -1149,9 +1593,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS result = STATUS_SUCCESS;
   PLIST_ENTRY listHead;
   PIRP_ENTRY irpEntry;
-  LIST_ENTRY pagingList;
-  LIST_ENTRY completeList;
-  LIST_ENTRY forceCancelList;
+  DOKAN_REPLY_BATCH_LISTS lists;
   BOOLEAN badUsageByCaller = FALSE;
   ULONG bufferLength = 0;
   PCHAR buffer = NULL;
@@ -1174,35 +1616,39 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  InitializeListHead(&pagingList);
-  InitializeListHead(&completeList);
-  InitializeListHead(&forceCancelList);
+  InitializeListHead(&lists.PagingList);
+  InitializeListHead(&lists.CompleteList);
+  InitializeListHead(&lists.ForceCancelList);
+  InitializeListHead(&lists.OrphanCommitList);
+  InitializeListHead(&lists.OrphanDiscardList);
 
-  ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);
-  result = CollectReplyBatchLocked(
-      &logger, RequestContext->Dcb, buffer, bufferLength, minHeaderSize,
-      &pagingList, &completeList, &forceCancelList, &badUsageByCaller);
+  result = CollectReplyBatchLocked(&logger, RequestContext->Dcb, buffer,
+                                   bufferLength, minHeaderSize, &lists,
+                                   &badUsageByCaller);
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
 
-  const BOOLEAN hadMatched = !IsListEmpty(&pagingList) ||
-                             !IsListEmpty(&completeList) ||
-                             !IsListEmpty(&forceCancelList);
+  const BOOLEAN hadMatched = !IsListEmpty(&lists.PagingList) ||
+                             !IsListEmpty(&lists.CompleteList) ||
+                             !IsListEmpty(&lists.ForceCancelList) ||
+                             !IsListEmpty(&lists.OrphanCommitList) ||
+                             !IsListEmpty(&lists.OrphanDiscardList);
   // Drain lock-free paging I/O completions before forceCancelList and
   // completeList so a batched paging write cannot stall behind an earlier
   // MainResource-acquiring completion or cancellation on the same FCB.
-  while (!IsListEmpty(&pagingList)) {
-    listHead = RemoveHeadList(&pagingList);
+  while (!IsListEmpty(&lists.PagingList)) {
+    listHead = RemoveHeadList(&lists.PagingList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
       DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
+      DokanFreeIrpEntry(irpEntry);
       result = STATUS_NO_SUCH_DEVICE;
-    } else {
-      DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
-                              irpEntry->EventInfo);
+    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                                       irpEntry->EventInfo)) {
+      DokanFreeIrpEntry(irpEntry);
     }
-    DokanFreeIrpEntry(irpEntry);
     irpEntry = NULL;
   }
 
@@ -1211,29 +1657,41 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   // call DokanCancelCreateIrp, but we removed these entries from the list so
   // the timeout thread cannot find them. Discard the user-mode reply and defer
   // cancellation off the pull thread with STATUS_CANCELLED.
-  while (!IsListEmpty(&forceCancelList)) {
-    listHead = RemoveHeadList(&forceCancelList);
+  while (!IsListEmpty(&lists.ForceCancelList)) {
+    listHead = RemoveHeadList(&lists.ForceCancelList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_CANCELLED);
   }
 
+  // Reconcile late replies for canceled or timed-out POSIX node-replacing
+  // renames without acquiring Vcb->Resource on the pull thread (so a batched
+  // FileStandardInformation reply in CompleteList cannot stall behind a
+  // concurrent rename holding Vcb->Resource RW). Each committed orphan retains
+  // its destination fence until DokanExpireOrphanPosixRenameWorkItem finishes
+  // latching RenameOutcomeUnknown; discards only take leaf PosixRenameResource.
+  if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
+    DokanDiscardOrphanPosixRenameList(&lists.OrphanCommitList);
+  } else {
+    DokanQueueExpiredOrphanPosixRenames(&lists.OrphanCommitList);
+  }
+  DokanDiscardOrphanPosixRenameList(&lists.OrphanDiscardList);
+
   if (!hadMatched) {
     DokanLogInfo(&logger, L"Warning: no matching IRPs found for reply.");
   }
-  while (!IsListEmpty(&completeList)) {
-    listHead = RemoveHeadList(&completeList);
+  while (!IsListEmpty(&lists.CompleteList)) {
+    listHead = RemoveHeadList(&lists.CompleteList);
     irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
     if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
       // These IRPs were already removed from PendingIrp with their cancel
       // routines cleared; ReleasePendingIrp cannot see them, so unwind and
-      // cancel every entry (deferring CREATE/CLEANUP off-thread) before
-      // returning.
+      // cancel every entry (deferring CREATE/CLEANUP/POSIX-rename off-thread)
+      // before returning.
       DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_NO_SUCH_DEVICE);
       result = STATUS_NO_SUCH_DEVICE;
-    } else {
-      DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
-                              irpEntry->EventInfo);
+    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                                       irpEntry->EventInfo)) {
       DokanFreeIrpEntry(irpEntry);
     }
     irpEntry = NULL;

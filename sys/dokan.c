@@ -793,6 +793,15 @@ NTSTATUS DokanNotifyReportChange(__in PREQUEST_CONTEXT RequestContext,
                                  __in ULONG FilterMatch,
                                  __in ULONG Action) {
   ASSERT(Fcb != NULL);
+  if (Fcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  // A POSIX-displaced FCB retains its old FileName after another object took
+  // the path; suppress notifications so writes, metadata updates, and cleanup
+  // on the unlinked handle are never reported against the replacement.
+  if (DokanFCBIsPosixUnlinked(Fcb)) {
+    return STATUS_SUCCESS;
+  }
   return DokanNotifyReportChange0(RequestContext, Fcb, &Fcb->FileName,
                                   FilterMatch,
                                   Action);
@@ -953,6 +962,32 @@ VOID DokanLockNotifyResolved(__in const ERESOURCE *Resource,
       KeGetCurrentThread());
 }
 
+static VOID DokanRecordExclusiveLockDebugInfo(
+    __in PERESOURCE Resource, __in PDokanResourceDebugInfo DebugInfo,
+    __in const char *Site) {
+  // ExIsResourceAcquiredSharedLite returns the current thread's exclusive
+  // acquisition count (LockDebugEnabled is snapshotted per mount).
+  // Set Site before OwnerThread so a concurrent DokanLockWarn does not
+  // observe a non-NULL owner with a NULL site.
+  ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);
+  if (acquiredCount <= 1 || DebugInfo->ExclusiveLockCount == 0 ||
+      DebugInfo->ExclusiveOwnerThread != KeGetCurrentThread()) {
+    DebugInfo->ExclusiveLockSite = Site;
+    DebugInfo->ExclusiveOwnerThread = KeGetCurrentThread();
+  }
+  DebugInfo->ExclusiveLockCount = acquiredCount;
+}
+
+BOOLEAN DokanResourceTryLockRWWithDebugInfo(
+    __in PERESOURCE Resource, __in PDokanResourceDebugInfo DebugInfo,
+    __in const char *Site) {
+  if (!DokanResourceTryLockRW(Resource)) {
+    return FALSE;
+  }
+  DokanRecordExclusiveLockDebugInfo(Resource, DebugInfo, Site);
+  return TRUE;
+}
+
 VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in PERESOURCE Resource,
                                     __in PDokanResourceDebugInfo DebugInfo,
@@ -995,17 +1030,7 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
   }
 
   if (ExIsResourceAcquiredExclusiveLite(Resource)) {
-    // ExIsResourceAcquiredSharedLite returns the current thread's exclusive
-    // acquisition count (LockDebugEnabled is snapshotted per mount).
-    // Set Site before OwnerThread so a concurrent DokanLockWarn does not
-    // observe a non-NULL owner with a NULL site.
-    ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);
-    if (acquiredCount <= 1 || DebugInfo->ExclusiveLockCount == 0 ||
-        DebugInfo->ExclusiveOwnerThread != KeGetCurrentThread()) {
-      DebugInfo->ExclusiveLockSite = Site;
-      DebugInfo->ExclusiveOwnerThread = KeGetCurrentThread();
-    }
-    DebugInfo->ExclusiveLockCount = acquiredCount;
+    DokanRecordExclusiveLockDebugInfo(Resource, DebugInfo, Site);
   }
   if (warned) {
     DokanLockNotifyResolved(Resource, Logger);

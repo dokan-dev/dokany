@@ -170,6 +170,28 @@ bool ReportsCollisionOnExistingOpen(ULONG create_disposition) noexcept {
          create_disposition == FILE_SUPERSEDE;
 }
 
+NTSTATUS CheckMoveReplaceTarget(ULONG rename_flags, bool src_is_dir,
+                                bool dst_is_dir, int dst_open_handles,
+                                bool dst_has_children) {
+  const bool replace = (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
+  const bool posix = (rename_flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
+  if (!replace) {
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  if (dst_is_dir || src_is_dir) {
+    if (!(posix && dst_is_dir && src_is_dir)) {
+      return STATUS_ACCESS_DENIED;
+    }
+    if (dst_has_children) {
+      return STATUS_DIRECTORY_NOT_EMPTY;
+    }
+  }
+  if (dst_open_handles > 0 && !posix) {
+    return STATUS_ACCESS_DENIED;
+  }
+  return STATUS_SUCCESS;
+}
+
 }  // namespace
 
 std::shared_ptr<ControllableFs> ControllableFs::Create(
@@ -1032,7 +1054,6 @@ NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
   }
   const std::wstring new_display = NormalizeDisplayPath(new_file_name);
   const std::wstring new_key = NormalizeKey(new_display);
-  const bool replace = (rename_flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
   const bool posix = (rename_flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
 
   ScopedSrwExclusive guard(&data_lock_);
@@ -1056,14 +1077,14 @@ NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
   const auto dst_it = path_index_.find(new_key);
   if (dst_it != path_index_.end() && dst_it->second != src->id) {
     Node &dst = nodes_.at(dst_it->second);
-    if (!replace) {
-      return STATUS_OBJECT_NAME_COLLISION;
-    }
-    if (dst.is_directory || src->is_directory) {
-      return STATUS_ACCESS_DENIED;
-    }
-    if (dst.open_handles > 0 && !posix) {
-      return STATUS_ACCESS_DENIED;
+    const bool dst_has_children = posix && src->is_directory &&
+                                  dst.is_directory &&
+                                  DirectoryHasChildrenLocked(new_key);
+    const NTSTATUS replace_status = CheckMoveReplaceTarget(
+        rename_flags, src->is_directory, dst.is_directory, dst.open_handles,
+        dst_has_children);
+    if (replace_status != STATUS_SUCCESS) {
+      return replace_status;
     }
     const uint64_t displaced_id = dst.id;
     dst.unlinked = true;

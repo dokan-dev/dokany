@@ -727,8 +727,12 @@ static NTSTATUS MirrorQueryFileInfoOnHandle(
 // FILE_READ_ATTRIBUTES before reaching Dokan.
 static NTSTATUS MirrorQueryZeroAccessInfoForContext(
     _In_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ NTSTATUS ClosedStatus,
-    _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
+    _Out_ PDOKAN_FILE_INFORMATION OutInfo,
+    _Out_opt_ PBOOL OutUnlinkedOrDeletePending) {
   ZeroMemory(OutInfo, sizeof(*OutInfo));
+  if (OutUnlinkedOrDeletePending != NULL) {
+    *OutUnlinkedOrDeletePending = FALSE;
+  }
   NTSTATUS status = ClosedStatus;
   AcquireSRWLockShared(&Ctx->HandleLock);
   if (MirrorIsValidHandle(Ctx->Handle)) {
@@ -739,6 +743,10 @@ static NTSTATUS MirrorQueryZeroAccessInfoForContext(
                                           sizeof(stdInfo),
                                           MIRROR_FILE_STANDARD_INFORMATION);
     if (NT_SUCCESS(status)) {
+      if (OutUnlinkedOrDeletePending != NULL) {
+        *OutUnlinkedOrDeletePending =
+            (stdInfo.NumberOfLinks == 0 || stdInfo.DeletePending != 0);
+      }
       if (stdInfo.Directory != 0) {
         OutInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
       }
@@ -761,15 +769,75 @@ static NTSTATUS MirrorQueryZeroAccessInfoForContext(
   return status;
 }
 
+// Queries metadata via a caller-impersonated transient attribute reopen when
+// the live handle is closed or lacks FILE_READ_ATTRIBUTES. For a live handle,
+// requires positive FileIdInformation verification before trusting transient
+// metadata, and falls back to zero-access queries on Ctx->Handle if identity is
+// missing or mismatched (after POSIX rename replacement), if the path is
+// delete-pending, vacated, or blocked by a non-directory ancestor, or if the
+// reopen gets STATUS_ACCESS_DENIED while Ctx->Handle is already unlinked or
+// delete-pending (keeping STATUS_ACCESS_DENIED for live unreplaced files).
+static _Success_(NT_SUCCESS(return)) NTSTATUS
+    MirrorQueryFileInfoFallback(_In_ LPCWSTR FileName,
+                                _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                                _In_ BOOL TriedLive,
+                                _In_ const MIRROR_IMPERSONATION *Imp,
+                                _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  NTSTATUS openStatus = MirrorOpenAttrHandleInScope(FileName, Imp, &transient);
+  if (NT_SUCCESS(openStatus)) {
+    const BOOL sameObject =
+        !TriedLive || Ctx == NULL ||
+        (Ctx->HasFileIdentity &&
+         MirrorVerifyFileIdentity(transient, &Ctx->FileIdentity));
+    NTSTATUS status;
+    if (sameObject) {
+      status = MirrorQueryFileInfoOnHandle(transient, OutInfo);
+    } else {
+      status = MirrorQueryZeroAccessInfoForContext(
+          Ctx, STATUS_FILE_DELETED, OutInfo,
+          /*OutUnlinkedOrDeletePending=*/NULL);
+    }
+    if (MirrorIsValidHandle(transient)) {
+      NtClose(transient);
+    }
+    return status;
+  }
+  if (Ctx == NULL || !TriedLive) {
+    return openStatus;
+  }
+  if (openStatus == STATUS_DELETE_PENDING ||
+      openStatus == STATUS_OBJECT_NAME_NOT_FOUND ||
+      openStatus == STATUS_OBJECT_PATH_NOT_FOUND ||
+      openStatus == STATUS_NOT_A_DIRECTORY) {
+    return MirrorQueryZeroAccessInfoForContext(
+        Ctx, openStatus, OutInfo, /*OutUnlinkedOrDeletePending=*/NULL);
+  }
+  if (openStatus == STATUS_ACCESS_DENIED) {
+    BOOL unlinkedOrDeletePending = FALSE;
+    NTSTATUS zeroStatus = MirrorQueryZeroAccessInfoForContext(
+        Ctx, openStatus, OutInfo, &unlinkedOrDeletePending);
+    if (NT_SUCCESS(zeroStatus) && unlinkedOrDeletePending) {
+      return zeroStatus;
+    }
+    ZeroMemory(OutInfo, sizeof(*OutInfo));
+  }
+  return openStatus;
+}
+
 // Dokan contract (GetFileInformation):
 // Populate DOKAN_FILE_INFORMATION including independent ChangeTime, FileIndex,
 // ReparseTag, and AllocationSize (encoding true zero allocation on non-empty
 // files via DOKAN_ALLOCATION_SIZE_ZERO). Falls back to a caller-impersonated
 // transient attribute handle when the caller's handle was opened without
-// FILE_READ_ATTRIBUTES; if that path-based open fails with
-// STATUS_DELETE_PENDING while the live handle is still open, falls back to
-// zero-access queries (FileStandardInformation + FileInternalInformation) on
-// the live handle so zero-access info classes succeed without relaxing DACLs.
+// FILE_READ_ATTRIBUTES; for a live handle, if that path-based open cannot be
+// positively matched by FileIdInformation (missing or mismatched after POSIX
+// rename displacement), fails with STATUS_DELETE_PENDING,
+// STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, or
+// STATUS_NOT_A_DIRECTORY, or fails with STATUS_ACCESS_DENIED when the live
+// handle is already unlinked or delete-pending, falls back to zero-access
+// queries (FileStandardInformation + FileInternalInformation) on the live
+// handle so zero-access info classes succeed without relaxing DACLs.
 static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     LPCWSTR FileName, PDOKAN_FILE_INFORMATION HandleFileInformation,
     PDOKAN_FILE_INFO DokanFileInfo) {
@@ -800,31 +868,12 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     ReleaseSRWLockShared(&ctx->HandleLock);
   }
 
-  HANDLE transient = INVALID_HANDLE_VALUE;
   if (!triedLive || status == STATUS_ACCESS_DENIED) {
-    // Try a caller-impersonated attribute reopen first so full metadata
-    // (timestamps, FileAttributes, ReparseTag, EffectiveAccess) is preserved
-    // whenever the file can still be opened and /p DACL denials stay enforced.
-    NTSTATUS openStatus =
-        MirrorOpenAttrHandleInScope(FileName, &imp, &transient);
-    if (NT_SUCCESS(openStatus)) {
-      status = MirrorQueryFileInfoOnHandle(transient, HandleFileInformation);
-    } else if (ctx != NULL && triedLive &&
-               openStatus == STATUS_DELETE_PENDING) {
-      // Backing NTFS rejects all path-based opens on a delete-pending object
-      // ([MS-FSA] 2.1.5.1.2), but existing handles remain valid for
-      // zero-access queries such as FileStandardInformation.
-      status = MirrorQueryZeroAccessInfoForContext(ctx, openStatus,
-                                                   HandleFileInformation);
-    } else {
-      status = openStatus;
-    }
+    status = MirrorQueryFileInfoFallback(FileName, ctx, triedLive, &imp,
+                                         HandleFileInformation);
   }
 
   MirrorEndImpersonation(&imp);
-  if (MirrorIsValidHandle(transient)) {
-    NtClose(transient);
-  }
 
   if (NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tFILE ATTRIBUTE = 0x%lx, EOF = %I64d\n",
@@ -1194,12 +1243,14 @@ static NTSTATUS MirrorResolveRenameTarget(_In_ LPCWSTR FileName,
 }
 
 // FileRenameInformationEx flags forwarded unconditionally to the backing
-// volume. FILE_RENAME_POSIX_SEMANTICS is excluded because this volume does not
-// advertise FILE_SUPPORTS_POSIX_UNLINK_RENAME.
-#define MIRROR_RENAME_BASE_FLAGS                      \
-  (FILE_RENAME_REPLACE_IF_EXISTS |                    \
-   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |       \
-   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE | \
+// volume (without falling back to class 10 when any extended flag is set, so
+// backing volumes without POSIX rename such as FAT32/exFAT reject 0x02).
+// FILE_SUPPORTS_POSIX_UNLINK_RENAME stays off in MirrorGetVolumeInformation
+// until FILE_DISPOSITION_POSIX_SEMANTICS is also supported.
+#define MIRROR_RENAME_BASE_FLAGS                                 \
+  (FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | \
+   FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE |                  \
+   FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE |            \
    FILE_RENAME_IGNORE_READONLY_ATTRIBUTE)
 
 // Storage-reserve resize flags (0x1B0) require manage-volume access per the

@@ -600,22 +600,6 @@
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens with a trailing '\\'",
           "gap": "GAP-14"
         },
-        "RenameMoveTest.FileRenameInfoExPosixReplaceOpenTarget": {
-          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS replacing an open target",
-          "gap": "GAP-21"
-        },
-        "RenameMoveTest.PosixRenameOntoDeletePendingTargetFailsDeletePending": {
-          "reason": "dokan3.sys does not yet implement full POSIX rename semantics, and MirrorMoveFile rejects FILE_RENAME_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED",
-          "gap": "GAP-21"
-        },
-        "RenameMoveTest.PosixRenameReplaceChainOverOpenHandlesAndCreates": {
-          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open target (MirrorMoveFile returns STATUS_NOT_SUPPORTED)",
-          "gap": "GAP-21"
-        },
-        "RenameMoveTest.PosixRenameReplacesDataMappedTarget": {
-          "reason": "Dokan does not support FILE_RENAME_POSIX_SEMANTICS in FileRenameInformationEx when replacing an open data-mapped target",
-          "gap": "GAP-21"
-        },
         "RenameMoveTest.RenameHardLinkOntoSiblingHardLink": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"

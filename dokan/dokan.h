@@ -1133,10 +1133,55 @@ typedef struct _DOKAN_OPERATIONS {
   *   passthrough filesystems that enable \c SeManageVolumePrivilege on their own
   *   process must not forward them without impersonating the caller (including
   *   when opening the backing handle) or verifying caller privilege.
-  * - \c FILE_RENAME_POSIX_SEMANTICS is not yet fully supported by \c dokan3.sys
-  *   (full POSIX unlink-on-replace semantics and
-  *   \c FILE_SUPPORTS_POSIX_UNLINK_RENAME remain unimplemented). Filesystems that
-  *   do not implement POSIX rename should return \c STATUS_NOT_SUPPORTED.
+  * - \c FILE_RENAME_POSIX_SEMANTICS enables POSIX-style rename semantics. Without
+  *   \c FILE_RENAME_REPLACE_IF_EXISTS, an existing distinct target still fails
+  *   with \c STATUS_OBJECT_NAME_COLLISION. With \c FILE_RENAME_REPLACE_IF_EXISTS
+  *   on a non-stream rename, an open file (or empty directory when renaming a
+  *   directory) may be unlinked and replaced while existing handles remain valid
+  *   until closed; before invoking this callback, \c dokan3.sys rejects legacy
+  *   delete-pending sources (\c STATUS_ACCESS_DENIED), fences new
+  *   \c IRP_MJ_CREATE requests on the destination path (and its alternate
+  *   streams; bounded retry waits return \c STATUS_SHARING_VIOLATION under
+  *   sustained contention), drains already-admitted creates on them, and checks
+  *   live target FCBs (and live target alternate-stream FCBs) for
+  *   file/directory type
+  *   mismatch (\c STATUS_FILE_IS_A_DIRECTORY / \c STATUS_NOT_A_DIRECTORY),
+  *   breaks handle-level oplocks, requires \c FILE_SHARE_DELETE on non-metadata
+  *   opens (\c STATUS_SHARING_VIOLATION), rejects legacy delete-pending base
+  *   targets (\c STATUS_DELETE_PENDING; delete-pending named streams do not
+  *   block replacing the base file), and rejects active image sections
+  *   (\c STATUS_ACCESS_DENIED). Once \c dokan3.sys processes a \c STATUS_SUCCESS
+  *   reply from this callback, it detaches the displaced target FCB (and its
+  *   live alternate streams), clears armed directory-change waiters on displaced
+  *   directories (including directory-index stream aliases), reports
+  *   \c DeletePending as \c TRUE on \c FileStandardInformation and
+  *   \c FileAllInformation, rejects later renames (\c STATUS_ACCESS_DENIED) and
+  *   disposition changes (\c STATUS_FILE_DELETED) on the displaced handles,
+  *   suppresses directory-change notifications for them, and delivers
+  *   subsequently dispatched \ref Cleanup calls with
+  *   \ref DOKAN_FILE_INFO.DeletePending set to \c FALSE (even for
+  *   \c FILE_DELETE_ON_CLOSE handles). Because a \ref Cleanup dispatched before
+  *   that reply is processed (or after a canceled or timed-out rename) can
+  *   still carry \c DeletePending as \c TRUE, filesystems implementing POSIX
+  *   rename must resolve both handle I/O and deletion against the object bound
+  *   to \ref DOKAN_FILE_INFO.Context rather than by path. If a POSIX
+  *   node-replacing rename is canceled or times out, \c dokan3.sys keeps the
+  *   destination fence until the late reply arrives (or \c IrpTimeout expires)
+  *   and invalidates the destination FCB only on a late \c STATUS_SUCCESS reply
+  *   or orphan expiry, so a canceled rename that fails in user mode does not
+  *   split the target FCB (overlapping POSIX node-replacing renames onto a
+  *   timed-out orphan fail immediately with \c STATUS_INSUFFICIENT_RESOURCES).
+  *   Filesystems implementing POSIX rename must also
+  *   report \c NumberOfLinks as \c 0 for unlinked single-link objects and
+  *   enforce non-empty directory, \c FILE_ATTRIBUTE_READONLY, and ACL checks
+  *   (including \c FILE_WRITE_ATTRIBUTES for
+  *   \c FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) on all targets (open and
+  *   closed), as well as file/directory type mismatch on closed targets and
+  *   target-stream checks on stream renames. Filesystems that do not implement
+  *   POSIX rename should return \c STATUS_NOT_SUPPORTED (leaving kernel FCBs
+  *   unchanged). Do not advertise \c FILE_SUPPORTS_POSIX_UNLINK_RENAME from
+  *   \ref GetVolumeInformation until \c FILE_DISPOSITION_POSIX_SEMANTICS is
+  *   also supported.
   *
   * \param FileName Path for the file or directory to be moved.
   * \param NewFileName Path for the new location of the file or directory.

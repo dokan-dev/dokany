@@ -94,7 +94,7 @@ static NTSTATUS DokanGetSweepCompletionStatus(__in PIRP_ENTRY IrpEntry) {
 
 static BOOLEAN DokanCollectExpiredPendingIrps(
     __in PDokanDCB Dcb, __in BOOLEAN SkipTickExpiry,
-    __inout PLIST_ENTRY CompleteList) {
+    __inout PLIST_ENTRY CompleteList, __inout PLIST_ENTRY ExpiredOrphanList) {
   KIRQL oldIrql;
   PLIST_ENTRY thisEntry, nextEntry, listHead;
   PIRP_ENTRY irpEntry;
@@ -105,8 +105,9 @@ static BOOLEAN DokanCollectExpiredPendingIrps(
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   KeAcquireSpinLock(&Dcb->PendingIrp.ListLock, &oldIrql);
 
-  // when IRP queue is empty, there is nothing to do
-  if (IsListEmpty(&Dcb->PendingIrp.ListHead)) {
+  // when IRP queue and orphan POSIX rename list are empty, nothing to do
+  if (IsListEmpty(&Dcb->PendingIrp.ListHead) &&
+      IsListEmpty(&Dcb->OrphanedPosixRenames)) {
     KeReleaseSpinLock(&Dcb->PendingIrp.ListLock, oldIrql);
     DOKAN_LOG("IrpQueue is Empty");
     return FALSE;
@@ -151,7 +152,11 @@ static BOOLEAN DokanCollectExpiredPendingIrps(
         continue;
       }
       if (IoSetCancelRoutine(irp, NULL) == NULL) {
-        // Cancel routine is already destined to run.
+        // Cancel routine is already destined to run. Orphan a POSIX
+        // node-replacing rename while still holding PendingIrp.ListLock so a
+        // reply arriving before DokanIrpCancelRoutine acquires ListLock still
+        // reconciles by SerialNumber instead of being dropped.
+        (VOID) DokanTryOrphanPosixRenameLocked(irpEntry, /*TimedOut=*/FALSE);
         InitializeListHead(&irpEntry->ListEntry);
         irpEntry->CancelRoutineFreeMemory = TRUE;
         continue;
@@ -168,7 +173,14 @@ static BOOLEAN DokanCollectExpiredPendingIrps(
     if (action == DokanCoreSweepExpireTimeout) {
       hasTimedOutIrp = TRUE;
     }
+    (VOID) DokanTryOrphanPosixRenameLocked(
+        irpEntry, (BOOLEAN)(action == DokanCoreSweepExpireTimeout));
     InsertTailList(CompleteList, &irpEntry->ListEntry);
+  }
+
+  if (!SkipTickExpiry) {
+    DokanCollectExpiredOrphanPosixRenamesLocked(Dcb, tickCount,
+                                                ExpiredOrphanList);
   }
 
   if (IsListEmpty(&Dcb->PendingIrp.ListHead)) {
@@ -184,15 +196,17 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb, __in BOOLEAN SkipTickExpiry) {
   PIRP_ENTRY irpEntry;
   LIST_ENTRY completeList;
   LIST_ENTRY deferredList;
+  LIST_ENTRY expiredOrphanList;
   BOOLEAN hasTimedOutIrp = FALSE;
   BOOLEAN shouldUnmount = FALSE;
   DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
 
   DOKAN_LOG("Start");
   InitializeListHead(&completeList);
+  InitializeListHead(&expiredOrphanList);
 
-  hasTimedOutIrp =
-      DokanCollectExpiredPendingIrps(Dcb, SkipTickExpiry, &completeList);
+  hasTimedOutIrp = DokanCollectExpiredPendingIrps(
+      Dcb, SkipTickExpiry, &completeList, &expiredOrphanList);
 
   BOOLEAN isKeepaliveActive =
       ReadPointerAcquire((PVOID const volatile *)&Dcb->KeepAliveFileObject) !=
@@ -231,6 +245,7 @@ ReleaseTimeoutPendingIrp(__in PDokanDCB Dcb, __in BOOLEAN SkipTickExpiry) {
     DokanQueueAsyncCancelPendingIrp(irpEntry,
                                     DokanGetSweepCompletionStatus(irpEntry));
   }
+  DokanQueueExpiredOrphanPosixRenames(&expiredOrphanList);
 
   if (shouldUnmount) {
     // This avoids a race condition where the app terminates before activating

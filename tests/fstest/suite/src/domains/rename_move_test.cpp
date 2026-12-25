@@ -6,6 +6,7 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
 #include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/security.h"
@@ -13,8 +14,11 @@
 #include "fstest/suite/register_suites.h"
 #include "fstest/suite/test_fixture.h"
 
+#include <winioctl.h>
+
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -127,8 +131,13 @@ bool WaitForWorkersParked(const RenameEnumStressShared &shared, int expected,
   return true;
 }
 
-::testing::AssertionResult PosixDeleteFile(const std::wstring &path,
-                                           bool ignore_missing) {
+// Vacates `path` immediately without relying on
+// FILE_DISPOSITION_POSIX_SEMANTICS by renaming it to a unique path in a sibling
+// directory (outside any racing opener's path list) and deleting the moved
+// entry with DeleteFileW.
+::testing::AssertionResult RenameAsideAndDeleteFile(
+    const std::wstring &path, const std::wstring &aside_path,
+    const std::wstring &aside_nt_path, bool ignore_missing) {
   auto h = core::CreateWin32File(path, DELETE | SYNCHRONIZE, core::kShareAll,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   if (!h) {
@@ -137,19 +146,144 @@ bool WaitForWorkersParked(const RenameEnumStressShared &shared, int expected,
       return ::testing::AssertionSuccess();
     }
     return ::testing::AssertionFailure()
-           << "open for POSIX delete failed on '" << core::WideToUtf8(path)
+           << "open for rename-aside failed on '" << core::WideToUtf8(path)
            << "': " << core::FormatWin32Error(h.error);
   }
-  const auto res = core::SetDispositionEx(
-      h.value->get(),
-      nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics);
-  if (res.status != STATUS_SUCCESS) {
+  const auto ren =
+      core::SetRenameInfoEx(h.value->get(), aside_nt_path, nullptr, 0);
+  h.value->reset();
+  if (ren.status != STATUS_SUCCESS) {
     return ::testing::AssertionFailure()
-           << "SetDispositionEx(POSIX delete) failed on '"
-           << core::WideToUtf8(path)
-           << "': " << core::FormatNtStatus(res.status);
+           << "rename-aside failed on '" << core::WideToUtf8(path)
+           << "': " << core::FormatNtStatus(ren.status);
+  }
+  ::SetLastError(ERROR_SUCCESS);
+  if (::DeleteFileW(aside_path.c_str()) == FALSE) {
+    const DWORD err = ::GetLastError();
+    return ::testing::AssertionFailure()
+           << "DeleteFileW failed on '" << core::WideToUtf8(aside_path)
+           << "': " << core::FormatWin32Error(err);
   }
   return ::testing::AssertionSuccess();
+}
+
+NTSTATUS QueryNotifyChangeStatus(HANDLE dir_handle, DWORD timeout_ms) {
+  using FnNtNotifyChangeDirectoryFile =
+      NTSTATUS(NTAPI *)(HANDLE, HANDLE, PVOID, PVOID, nt::IoStatusBlock *,
+                        PVOID, ULONG, ULONG, BOOLEAN);
+  HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    return STATUS_DLL_NOT_FOUND;
+  }
+  const auto fn = reinterpret_cast<FnNtNotifyChangeDirectoryFile>(
+      ::GetProcAddress(ntdll, "NtNotifyChangeDirectoryFile"));
+  if (fn == nullptr) {
+    return STATUS_ENTRYPOINT_NOT_FOUND;
+  }
+  core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!ev.valid()) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  struct NotifyState {
+    nt::IoStatusBlock iosb{};
+    std::array<uint64_t, 128> buf{};
+  };
+  auto state = std::make_unique<NotifyState>();
+  const NTSTATUS st = fn(
+      dir_handle, ev.get(), nullptr, nullptr, &state->iosb, state->buf.data(),
+      static_cast<ULONG>(state->buf.size() * sizeof(uint64_t)),
+      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, FALSE);
+  if (st == STATUS_PENDING) {
+    (void)::CancelIoEx(dir_handle, nullptr);
+    const DWORD wait_res = ::WaitForSingleObject(ev.get(), timeout_ms);
+    if (wait_res != WAIT_OBJECT_0) {
+      const DWORD err = ::GetLastError();
+      ADD_FAILURE() << "NtNotifyChangeDirectoryFile cancel drain returned "
+                    << wait_res << " (" << core::FormatWin32Error(err) << ")";
+      // Leak rather than free buffers still referenced by an in-flight IRP.
+      (void)state.release();
+    }
+  }
+  return st;
+}
+
+NTSTATUS RequestOplockLevel(HANDLE handle, DWORD level, DWORD timeout_ms) {
+  const auto &ntdll = core::Ntdll();
+  if (ntdll.NtFsControlFile == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!ev.valid()) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  struct OplockState {
+    nt::IoStatusBlock iosb{};
+    REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+    REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+  };
+  auto state = std::make_unique<OplockState>();
+  state->in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  state->in_buf.StructureLength = sizeof(state->in_buf);
+  state->in_buf.RequestedOplockLevel = level;
+  state->in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  const NTSTATUS st = ntdll.NtFsControlFile(
+      handle, ev.get(), nullptr, nullptr, &state->iosb, FSCTL_REQUEST_OPLOCK,
+      &state->in_buf, static_cast<ULONG>(sizeof(state->in_buf)),
+      &state->out_buf, static_cast<ULONG>(sizeof(state->out_buf)));
+  if (st == STATUS_PENDING) {
+    (void)::CancelIoEx(handle, nullptr);
+    const DWORD wait_res = ::WaitForSingleObject(ev.get(), timeout_ms);
+    if (wait_res != WAIT_OBJECT_0) {
+      const DWORD err = ::GetLastError();
+      ADD_FAILURE() << "FSCTL_REQUEST_OPLOCK cancel drain returned " << wait_res
+                    << " (" << core::FormatWin32Error(err) << ")";
+      // Leak rather than free buffers still referenced by an in-flight IRP.
+      (void)state.release();
+    }
+  }
+  return st;
+}
+
+struct PendingOverlappedGuard {
+  HANDLE handle = nullptr;
+  OVERLAPPED *ov = nullptr;
+  bool pending = false;
+
+  ~PendingOverlappedGuard() {
+    if (pending && handle != nullptr && ov != nullptr) {
+      (void)::CancelIoEx(handle, ov);
+      DWORD bytes = 0;
+      (void)::GetOverlappedResult(handle, ov, &bytes, TRUE);
+    }
+  }
+};
+
+bool ScanNotifyBufferForSentinel(const uint8_t *base, DWORD bytes,
+                                 std::wstring_view forbidden_name,
+                                 std::wstring_view sentinel_name) {
+  constexpr size_t kHeaderBytes = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+  bool saw_sentinel = false;
+  size_t off = 0;
+  while (off + kHeaderBytes <= bytes) {
+    const auto *fni =
+        reinterpret_cast<const FILE_NOTIFY_INFORMATION *>(base + off);
+    const size_t avail_name = bytes - off - kHeaderBytes;
+    if (fni->FileNameLength > avail_name) {
+      ADD_FAILURE() << "truncated FILE_NOTIFY_INFORMATION entry";
+      break;
+    }
+    const std::wstring_view name(fni->FileName,
+                                 fni->FileNameLength / sizeof(wchar_t));
+    EXPECT_NE(name, forbidden_name) << "unexpected action=" << fni->Action;
+    if (name == sentinel_name) {
+      saw_sentinel = true;
+    }
+    if (fni->NextEntryOffset == 0 || fni->NextEntryOffset > bytes - off) {
+      break;
+    }
+    off += fni->NextEntryOffset;
+  }
+  return saw_sentinel;
 }
 
 struct RenameWorkerContext {
@@ -275,13 +409,13 @@ struct ConcurrentOpenWorkerContext {
   std::atomic<bool> done{false};
 };
 
-core::Win32Result<NTSTATUS> OpenAndRenameEx(std::wstring_view src_path,
-                                            std::wstring_view nt_target,
-                                            ULONG flags) {
+core::Win32Result<NTSTATUS> OpenAndRenameEx(
+    std::wstring_view src_path, std::wstring_view nt_target, ULONG flags,
+    DWORD open_flags = FILE_ATTRIBUTE_NORMAL) {
   core::Win32Result<NTSTATUS> res{};
   auto h_src =
       core::CreateWin32File(src_path, DELETE | SYNCHRONIZE, core::kShareAll,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+                            OPEN_EXISTING, open_flags);
   if (!h_src) {
     res.error = h_src.error;
     return res;
@@ -2888,7 +3022,9 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
 
   constexpr int kIterations = 15;
   const std::wstring dir = TestPath(L"replace_chain_dir");
+  const std::wstring trash_dir = TestPath(L"replace_chain_trash");
   ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(trash_dir.c_str(), nullptr));
   const std::wstring path_a = dir + L"\\a.dat";
   const std::wstring path_b = dir + L"\\b.dat";
   const std::wstring path_c = dir + L"\\c.dat";
@@ -2992,9 +3128,16 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
       WaitForOpenerParticipation(*shared, {opener_ctx},
                                  Config().timing.async_timeout_ms * 4);
     }
-    ASSERT_TRUE(PosixDeleteFile(path_a, /*ignore_missing=*/false));
-    ASSERT_TRUE(PosixDeleteFile(path_c, /*ignore_missing=*/false));
-    ASSERT_TRUE(PosixDeleteFile(path_d, /*ignore_missing=*/true));
+    const std::wstring prefix = L"iter_" + std::to_wstring(i) + L"_";
+    const auto aside_delete = [&](const std::wstring &p, const wchar_t *leaf,
+                                  bool ignore_missing) {
+      const std::wstring rel = L"replace_chain_trash\\" + prefix + leaf;
+      return RenameAsideAndDeleteFile(p, TestPath(rel), TestNtPath(rel),
+                                      ignore_missing);
+    };
+    ASSERT_TRUE(aside_delete(path_a, L"a.dat", /*ignore_missing=*/false));
+    ASSERT_TRUE(aside_delete(path_c, L"c.dat", /*ignore_missing=*/false));
+    ASSERT_TRUE(aside_delete(path_d, L"d.dat", /*ignore_missing=*/true));
     EXPECT_TRUE(helpers::CheckFileNotFound(path_a));
     EXPECT_TRUE(helpers::CheckFileNotFound(path_c));
   }
@@ -3005,6 +3148,912 @@ TEST_F(RenameMoveTest, PosixRenameReplaceChainOverOpenHandlesAndCreates) {
       << shared->FormatErrors("; ");
   EXPECT_GT(opener_ctx->success_count.load(std::memory_order_acquire), 0)
       << "opener completed zero successful opens";
+}
+
+// Spec: [MS-FSCC] 2.4.43 / [MS-FSA] 2.1.5.15.12 -- FILE_RENAME_POSIX_SEMANTICS
+// without FILE_RENAME_REPLACE_IF_EXISTS renames onto missing names and allows
+// same-file exact or case-only renames (even with share=0), while rejecting
+// any existing distinct target with STATUS_OBJECT_NAME_COLLISION.
+TEST_F(RenameMoveTest, PosixRenameWithoutReplaceFlagDoesNotOverwrite) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+
+  constexpr ULONG kPosixOnly = nt::kFileRenamePosixSemantics;
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+
+  const std::wstring s1 = TestPath(L"p02_s1.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(s1, "one"));
+  auto r_simple = OpenAndRenameEx(s1, L"p02_m1.dat", kPosixOnly);
+  ASSERT_WIN32_OK(r_simple);
+  EXPECT_NT_STATUS(*r_simple.value, STATUS_SUCCESS);
+  EXPECT_TRUE(helpers::CheckFileContents(TestPath(L"p02_m1.dat"), "one"));
+
+  const std::wstring s2 = TestPath(L"p02_s2.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(s2, "two"));
+  auto r_qual = OpenAndRenameEx(s2, TestNtPath(L"p02_m2.dat"), kPosixOnly);
+  ASSERT_WIN32_OK(r_qual);
+  EXPECT_NT_STATUS(*r_qual.value, STATUS_SUCCESS);
+  EXPECT_TRUE(helpers::CheckFileContents(TestPath(L"p02_m2.dat"), "two"));
+
+  const std::wstring src = TestPath(L"p02_src.dat");
+  const std::wstring dst = TestPath(L"p02_dst.dat");
+  const std::wstring nt_dst = TestNtPath(L"p02_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "src"));
+  ASSERT_WIN32_OK(core::WriteFileContents(dst, "dst"));
+
+  auto r_closed = OpenAndRenameEx(src, nt_dst, kPosixOnly);
+  ASSERT_WIN32_OK(r_closed);
+  EXPECT_NT_STATUS(*r_closed.value, STATUS_OBJECT_NAME_COLLISION);
+
+  {
+    auto h = core::CreateWin32File(dst, FILE_READ_DATA | SYNCHRONIZE,
+                                   core::kShareAll, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    auto r = OpenAndRenameEx(src, nt_dst, kPosixOnly);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_OBJECT_NAME_COLLISION);
+  }
+  {
+    auto h = core::CreateWin32File(dst, FILE_READ_DATA | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    auto r = OpenAndRenameEx(src, nt_dst, kPosixOnly);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_OBJECT_NAME_COLLISION);
+  }
+  {
+    auto h = core::CreateWin32File(dst, DELETE | SYNCHRONIZE, core::kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h);
+    ASSERT_NT_STATUS(core::SetDisposition(h.value->get(), true).status,
+                     STATUS_SUCCESS);
+    auto rq = OpenAndRenameEx(src, nt_dst, kPosixOnly);
+    ASSERT_WIN32_OK(rq);
+    EXPECT_NT_STATUS(*rq.value, STATUS_OBJECT_NAME_COLLISION);
+    auto rs = OpenAndRenameEx(src, L"p02_dst.dat", kPosixOnly);
+    ASSERT_WIN32_OK(rs);
+    EXPECT_NT_STATUS(*rs.value, STATUS_OBJECT_NAME_COLLISION);
+  }
+
+  // Same-file exact and case-only renames succeed even with share_access == 0.
+  const std::wstring same = TestPath(L"p02_same.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(same, "same"));
+  auto hs = core::CreateWin32File(same, DELETE | SYNCHRONIZE, 0, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(hs);
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(hs.value->get(), TestNtPath(L"p02_same.dat"),
+                            nullptr, kPosixOnly)
+          .status,
+      STATUS_SUCCESS);
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(hs.value->get(), TestNtPath(L"P02_SAME.DAT"),
+                            nullptr, kPosixOnly)
+          .status,
+      STATUS_SUCCESS);
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(hs.value->get(), TestNtPath(L"P02_SaMe.DaT"),
+                            nullptr, kPosixReplace)
+          .status,
+      STATUS_SUCCESS);
+  EXPECT_NT_STATUS(core::SetRenameInfoEx(hs.value->get(), L"P02_SaMe.DaT",
+                                         nullptr, kPosixReplace)
+                       .status,
+                   STATUS_SUCCESS);
+}
+
+// Spec: [MS-FSCC] 2.4.43 / [MS-FSA] 2.1.5.15.12 -- POSIX replace requires
+// FILE_SHARE_DELETE on every data/execute/delete open (checked before legacy
+// delete-pending), ignores pure metadata-only opens with share=0, allows
+// replacing an open FILE_DELETE_ON_CLOSE handle without deleting the
+// replacement on close, and rejects once delete-on-close transfers on close.
+TEST_F(RenameMoveTest, PosixRenameShareDeleteAndMetadataOnlyOpens) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  constexpr ULONG kSync = nt::kFileSynchronousIoNonalert;
+  constexpr ULONG kShareRw = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
+  struct ShareCase {
+    const wchar_t *tag;
+    ACCESS_MASK access;
+    ULONG share;
+    ULONG opts;
+    bool simple;
+    bool set_delete_pending;
+    NTSTATUS expected;
+  };
+  const std::array<ShareCase, 12> cases = {{
+      {L"rd_nod", FILE_READ_DATA | SYNCHRONIZE, kShareRw, kSync, false, false,
+       STATUS_SHARING_VIOLATION},
+      {L"rd_0", FILE_READ_DATA | SYNCHRONIZE, 0, kSync, false, false,
+       STATUS_SHARING_VIOLATION},
+      {L"rd_nod_simple", FILE_READ_DATA | SYNCHRONIZE, kShareRw, kSync, true,
+       false, STATUS_SHARING_VIOLATION},
+      {L"wr_nod", FILE_WRITE_DATA | SYNCHRONIZE, kShareRw, kSync, false, false,
+       STATUS_SHARING_VIOLATION},
+      {L"del_nod", DELETE | SYNCHRONIZE, kShareRw, kSync, false, false,
+       STATUS_SHARING_VIOLATION},
+      {L"exec_nod", FILE_EXECUTE | SYNCHRONIZE, kShareRw, kSync, false, false,
+       STATUS_SHARING_VIOLATION},
+      {L"dp_nod", DELETE | FILE_READ_DATA | SYNCHRONIZE, kShareRw, kSync, false,
+       true, STATUS_SHARING_VIOLATION},
+      {L"dp_simple", DELETE | SYNCHRONIZE, core::kShareAll, kSync, true, true,
+       STATUS_DELETE_PENDING},
+      {L"rd_d_only", FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_DELETE, kSync,
+       false, false, STATUS_SUCCESS},
+      {L"rattr_0", FILE_READ_ATTRIBUTES, 0, 0, false, false, STATUS_SUCCESS},
+      {L"wattr_0", FILE_WRITE_ATTRIBUTES, 0, 0, false, false, STATUS_SUCCESS},
+      {L"sync_0", SYNCHRONIZE, 0, 0, false, false, STATUS_SUCCESS},
+  }};
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(core::WideToUtf8(tc.tag));
+    const std::wstring s_leaf = std::wstring(L"psh_s_") + tc.tag;
+    const std::wstring t_leaf = std::wstring(L"psh_t_") + tc.tag;
+    const std::wstring s = TestPath(s_leaf);
+    const std::wstring t = TestPath(t_leaf);
+    ASSERT_WIN32_OK(core::WriteFileContents(s, "src"));
+    ASSERT_WIN32_OK(core::WriteFileContents(t, "tgt"));
+    auto ht =
+        core::NtOpenFilePath(TestNtPath(t_leaf), tc.access, tc.share, tc.opts);
+    ASSERT_NT_STATUS(ht.status, STATUS_SUCCESS);
+    if (tc.set_delete_pending) {
+      ASSERT_NT_STATUS(core::SetDisposition(ht.value->get(), true).status,
+                       STATUS_SUCCESS);
+    }
+    const std::wstring target_arg = tc.simple ? t_leaf : TestNtPath(t_leaf);
+    auto ren = OpenAndRenameEx(s, target_arg, kPosixReplace);
+    ASSERT_WIN32_OK(ren);
+    EXPECT_NT_STATUS(*ren.value, tc.expected);
+    ht.value->reset();
+    if (tc.expected == STATUS_SUCCESS) {
+      EXPECT_TRUE(helpers::CheckFileContents(t, "src"));
+    }
+  }
+
+  // Open FILE_DELETE_ON_CLOSE handle: noD fails, RWD succeeds and closing the
+  // displaced handle must not delete the replacement.
+  const std::wstring doc_s = TestPath(L"psh_doc_s.dat");
+  const std::wstring doc_t = TestPath(L"psh_doc_t.dat");
+  const std::wstring doc_nt = TestNtPath(L"psh_doc_t.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(doc_s, "replacement"));
+  ASSERT_WIN32_OK(core::WriteFileContents(doc_t, "original"));
+  {
+    auto h_nod =
+        core::NtOpenFilePath(doc_nt, FILE_READ_DATA | DELETE | SYNCHRONIZE,
+                             kShareRw, kSync | nt::kFileDeleteOnClose);
+    ASSERT_NT_STATUS(h_nod.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(doc_s, doc_nt, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+  ASSERT_WIN32_OK(core::WriteFileContents(doc_t, "original2"));
+  {
+    auto h_rwd =
+        core::NtOpenFilePath(doc_nt, FILE_READ_DATA | DELETE | SYNCHRONIZE,
+                             core::kShareAll, kSync | nt::kFileDeleteOnClose);
+    ASSERT_NT_STATUS(h_rwd.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(doc_s, doc_nt, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    ASSERT_NT_STATUS(*r.value, STATUS_SUCCESS);
+  }
+  EXPECT_TRUE(helpers::CheckFileContents(doc_t, "replacement"));
+
+  // Once a FILE_DELETE_ON_CLOSE handle closes while a second handle stays open,
+  // the target is legacy delete-pending and blocks POSIX replace.
+  const std::wstring xf_s = TestPath(L"psh_xf_s.dat");
+  const std::wstring xf_t = TestPath(L"psh_xf_t.dat");
+  const std::wstring xf_nt = TestNtPath(L"psh_xf_t.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(xf_s, "src"));
+  ASSERT_WIN32_OK(core::WriteFileContents(xf_t, "tgt"));
+  auto h1 = core::NtOpenFilePath(xf_nt, DELETE | SYNCHRONIZE, core::kShareAll,
+                                 kSync | nt::kFileDeleteOnClose);
+  ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+  auto h2 = core::NtOpenFilePath(xf_nt, FILE_READ_DATA | SYNCHRONIZE,
+                                 core::kShareAll, kSync);
+  ASSERT_NT_STATUS(h2.status, STATUS_SUCCESS);
+  h1.value->reset();
+  auto r_xf = OpenAndRenameEx(xf_s, xf_nt, kPosixReplace);
+  ASSERT_WIN32_OK(r_xf);
+  EXPECT_NT_STATUS(*r_xf.value, STATUS_DELETE_PENDING);
+}
+
+// Spec: WDK FILE_RENAME_INFORMATION / [MS-FSCC] 2.4.43 (Win10 1809+) --
+// POSIX-replacing an open READONLY target requires
+// FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_SHARE_DELETE (checked first),
+// and FILE_WRITE_ATTRIBUTES on the target, and preserves READONLY on the
+// displaced handle.
+TEST_F(RenameMoveTest, PosixRenameIgnoreReadOnlyOpenTarget) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPersistentAcls);
+
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  constexpr ULONG kPosixReplaceIgnoreRo =
+      kPosixReplace | nt::kFileRenameIgnoreReadonlyAttribute;
+  constexpr wchar_t kDenyWriteAttrsSddl[] =
+      L"D:P(D;;0x00000100;;;WD)(A;;0x001F00FF;;;WD)";
+
+  const std::wstring src = TestPath(L"pro_src.dat");
+  const std::wstring dst = TestPath(L"pro_dst.dat");
+  const std::wstring nt_dst = TestNtPath(L"pro_dst.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "new_bytes"));
+  ASSERT_WIN32_OK(
+      core::WriteFileContents(dst, "old_ro", FILE_ATTRIBUTE_READONLY));
+  PathCleanupGuard guard(dst, /*restore_dacl=*/true);
+
+  {
+    auto h_nod = core::CreateWin32File(
+        dst, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_nod);
+    auto r = OpenAndRenameEx(src, nt_dst, kPosixReplaceIgnoreRo);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+
+  auto h_dst = core::CreateWin32File(
+      dst, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_dst);
+
+  auto r_no_flag = OpenAndRenameEx(src, nt_dst, kPosixReplace);
+  ASSERT_WIN32_OK(r_no_flag);
+  EXPECT_NT_STATUS(*r_no_flag.value, STATUS_ACCESS_DENIED);
+
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(dst, DACL_SECURITY_INFORMATION, kDenyWriteAttrsSddl));
+  auto r_deny = OpenAndRenameEx(src, nt_dst, kPosixReplaceIgnoreRo);
+  ASSERT_WIN32_OK(r_deny);
+  EXPECT_NT_STATUS(*r_deny.value, STATUS_ACCESS_DENIED);
+
+  ASSERT_WIN32_OK(
+      core::SetFileSddl(dst, DACL_SECURITY_INFORMATION, L"D:P(A;;FA;;;WD)"));
+  auto r_ok = OpenAndRenameEx(src, nt_dst, kPosixReplaceIgnoreRo);
+  ASSERT_WIN32_OK(r_ok);
+  ASSERT_NT_STATUS(*r_ok.value, STATUS_SUCCESS);
+  guard.armed = false;
+
+  auto basic = core::QueryBasicInfo(h_dst.value->get());
+  ASSERT_NT_STATUS(basic.status, STATUS_SUCCESS);
+  EXPECT_NE(basic.value->file_attributes & FILE_ATTRIBUTE_READONLY, 0UL);
+  auto std_info = core::QueryStandardInfo(h_dst.value->get());
+  ASSERT_NT_STATUS(std_info.status, STATUS_SUCCESS);
+  EXPECT_EQ(std_info.value->number_of_links, 0UL);
+  EXPECT_EQ(std_info.value->delete_pending, TRUE);
+
+  auto new_attrs = core::QueryWin32Attributes(dst);
+  ASSERT_WIN32_OK(new_attrs);
+  EXPECT_EQ(*new_attrs.value & FILE_ATTRIBUTE_READONLY, 0UL);
+  EXPECT_TRUE(helpers::CheckFileContents(dst, "new_bytes"));
+}
+
+// Spec: [MS-FSCC] 2.4.43 / NTFS POSIX rename (Win10 1809+) -- file/directory
+// type mismatches fail with STATUS_FILE_IS_A_DIRECTORY or
+// STATUS_NOT_A_DIRECTORY ahead of share checks, a directory can POSIX-replace
+// a closed or open empty directory (not a non-empty one), and the displaced
+// directory handle blocks re-rename, disposition, relative opens, and new
+// directory watches without aliasing the replacement.
+TEST_F(RenameMoveTest, PosixRenameDirectoryTargetsAndDisplacedDir) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  constexpr ULONG kPosixReplaceIgnoreRo =
+      kPosixReplace | nt::kFileRenameIgnoreReadonlyAttribute;
+  constexpr ULONG kSync = nt::kFileSynchronousIoNonalert;
+  constexpr ULONG kDirOpts =
+      nt::kFileDirectoryFile | nt::kFileOpenForBackupIntent | kSync;
+  constexpr ULONG kShareRw = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
+  // File -> directory (closed, open noD, delete-pending, non-empty).
+  const std::wstring f = TestPath(L"pd_file.dat");
+  const std::wstring ed = TestPath(L"pd_ed");
+  const std::wstring nt_ed = TestNtPath(L"pd_ed");
+  ASSERT_WIN32_OK(core::WriteFileContents(f, "x"));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(ed.c_str(), nullptr));
+  auto r_f_ed = OpenAndRenameEx(f, nt_ed, kPosixReplace);
+  ASSERT_WIN32_OK(r_f_ed);
+  EXPECT_NT_STATUS(*r_f_ed.value, STATUS_FILE_IS_A_DIRECTORY);
+  {
+    auto hd = core::NtOpenFilePath(nt_ed, FILE_READ_DATA | SYNCHRONIZE,
+                                   kShareRw, kDirOpts);
+    ASSERT_NT_STATUS(hd.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f, nt_ed, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_FILE_IS_A_DIRECTORY);
+  }
+  {
+    auto hd = core::NtOpenFilePath(nt_ed, DELETE | SYNCHRONIZE, core::kShareAll,
+                                   kDirOpts);
+    ASSERT_NT_STATUS(hd.status, STATUS_SUCCESS);
+    ASSERT_NT_STATUS(core::SetDisposition(hd.value->get(), true).status,
+                     STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f, nt_ed, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_FILE_IS_A_DIRECTORY);
+  }
+
+  // Directory -> file (closed, open noD).
+  const std::wstring sd = TestPath(L"pd_sd");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sd.c_str(), nullptr));
+  auto r_d_f = OpenAndRenameEx(sd, TestNtPath(L"pd_file.dat"), kPosixReplace,
+                               FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(r_d_f);
+  EXPECT_NT_STATUS(*r_d_f.value, STATUS_NOT_A_DIRECTORY);
+  {
+    auto hf =
+        core::NtOpenFilePath(TestNtPath(L"pd_file.dat"),
+                             FILE_READ_DATA | SYNCHRONIZE, kShareRw, kSync);
+    ASSERT_NT_STATUS(hf.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(sd, TestNtPath(L"pd_file.dat"), kPosixReplace,
+                             FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_NOT_A_DIRECTORY);
+  }
+
+  // File and directory -> non-empty directory (closed and open noD).
+  const std::wstring ned = TestPath(L"pd_ned");
+  const std::wstring nt_ned = TestNtPath(L"pd_ned");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(ned.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(ned + L"\\c.dat", "c"));
+  auto r_f_ned = OpenAndRenameEx(f, nt_ned, kPosixReplace);
+  ASSERT_WIN32_OK(r_f_ned);
+  EXPECT_NT_STATUS(*r_f_ned.value, STATUS_FILE_IS_A_DIRECTORY);
+  auto r_d_ned =
+      OpenAndRenameEx(sd, nt_ned, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(r_d_ned);
+  EXPECT_NT_STATUS(*r_d_ned.value, STATUS_DIRECTORY_NOT_EMPTY);
+  {
+    auto hd = core::NtOpenFilePath(nt_ned, FILE_READ_DATA | SYNCHRONIZE,
+                                   kShareRw, kDirOpts);
+    ASSERT_NT_STATUS(hd.status, STATUS_SUCCESS);
+    auto r =
+        OpenAndRenameEx(sd, nt_ned, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+
+  // Directory -> closed read-only empty directory (0x03 denied, 0x43 ok).
+  const std::wstring ed_ro = TestPath(L"pd_ed_ro");
+  const std::wstring nt_ed_ro = TestNtPath(L"pd_ed_ro");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(ed_ro.c_str(), nullptr));
+  ASSERT_WIN32_TRUE(::SetFileAttributesW(
+      ed_ro.c_str(), FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
+  PathCleanupGuard ro_guard(ed_ro, /*restore_dacl=*/false);
+  auto r_ro =
+      OpenAndRenameEx(sd, nt_ed_ro, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(r_ro);
+  EXPECT_NT_STATUS(*r_ro.value, STATUS_ACCESS_DENIED);
+  auto r_ro_ok = OpenAndRenameEx(sd, nt_ed_ro, kPosixReplaceIgnoreRo,
+                                 FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(r_ro_ok);
+  ASSERT_NT_STATUS(*r_ro_ok.value, STATUS_SUCCESS);
+  ro_guard.armed = false;
+
+  // Directory -> open empty directory (noD denied, RWD + DOC succeeds).
+  const std::wstring sd2 = TestPath(L"pd_sd2");
+  const std::wstring ed2 = TestPath(L"pd_ed2");
+  const std::wstring nt_ed2 = TestNtPath(L"pd_ed2");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(sd2.c_str(), nullptr));
+  ASSERT_WIN32_OK(core::WriteFileContents(sd2 + L"\\inside.dat", "hi"));
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(ed2.c_str(), nullptr));
+  {
+    auto hd_nod = core::NtOpenFilePath(nt_ed2, FILE_READ_DATA | SYNCHRONIZE,
+                                       kShareRw, kDirOpts);
+    ASSERT_NT_STATUS(hd_nod.status, STATUS_SUCCESS);
+    auto r =
+        OpenAndRenameEx(sd2, nt_ed2, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+
+  auto hd = core::NtOpenFilePath(
+      nt_ed2, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+      core::kShareAll, kDirOpts | nt::kFileDeleteOnClose);
+  ASSERT_NT_STATUS(hd.status, STATUS_SUCCESS);
+  core::UniqueHandle hd_ov(::CreateFileW(
+      ed2.c_str(), FILE_LIST_DIRECTORY, core::kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(hd_ov.valid()) << core::FormatWin32Error(::GetLastError());
+  auto r_open =
+      OpenAndRenameEx(sd2, nt_ed2, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
+  ASSERT_WIN32_OK(r_open);
+  ASSERT_NT_STATUS(*r_open.value, STATUS_SUCCESS);
+
+  auto std_d = core::QueryStandardInfo(hd.value->get());
+  ASSERT_NT_STATUS(std_d.status, STATUS_SUCCESS);
+  EXPECT_EQ(std_d.value->number_of_links, 0UL);
+  EXPECT_EQ(std_d.value->delete_pending, TRUE);
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(hd.value->get(), TestNtPath(L"pd_moved"), nullptr,
+                            kPosixReplace)
+          .status,
+      STATUS_ACCESS_DENIED);
+  EXPECT_NT_STATUS(core::SetDisposition(hd.value->get(), false).status,
+                   STATUS_FILE_DELETED);
+  EXPECT_NT_STATUS(core::SetDisposition(hd.value->get(), true).status,
+                   STATUS_FILE_DELETED);
+  EXPECT_NT_STATUS(core::OpenRelative(hd.value->get(), L"new.dat",
+                                      FILE_WRITE_DATA | SYNCHRONIZE,
+                                      core::kShareAll, nt::kFileCreate, kSync)
+                       .status,
+                   STATUS_DELETE_PENDING);
+  EXPECT_NT_STATUS(core::OpenRelative(hd.value->get(), L"inside.dat",
+                                      FILE_READ_DATA | SYNCHRONIZE,
+                                      core::kShareAll, nt::kFileOpen, kSync)
+                       .status,
+                   STATUS_DELETE_PENDING);
+  {
+    auto hf = core::CreateWin32File(f, DELETE | SYNCHRONIZE, core::kShareAll,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(hf);
+    EXPECT_NT_STATUS(core::SetRenameInfoEx(hf.value->get(), L"into_old.dat",
+                                           hd.value->get(), kPosixReplace)
+                         .status,
+                     STATUS_DELETE_PENDING);
+  }
+  EXPECT_NT_STATUS(
+      QueryNotifyChangeStatus(hd_ov.get(), Config().timing.async_timeout_ms),
+      STATUS_DELETE_PENDING);
+
+  hd_ov.reset();
+  hd.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(ed2 + L"\\inside.dat", "hi"));
+}
+
+// Spec: [MS-FSCC] 2.4.43 / NTFS POSIX rename (Win10 1809+) -- POSIX replace of
+// a single-link target with an active SEC_IMAGE mapping fails with
+// STATUS_SHARING_VIOLATION when FILE_SHARE_DELETE is missing and
+// STATUS_ACCESS_DENIED while mapped (handle open or closed), then succeeds once
+// the image section is unmapped (standby).
+TEST_F(RenameMoveTest, PosixRenameImageMappedTargetFailsAccessDenied) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  const std::wstring src = TestPath(L"pimg_src.dat");
+  const std::wstring img = TestPath(L"pimg_tgt.exe");
+  const std::wstring nt_img = TestNtPath(L"pimg_tgt.exe");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "plain_replacement"));
+  ASSERT_WIN32_OK(CopyCurrentExecutableTo(img));
+
+  {
+    auto h_nod =
+        core::CreateWin32File(img, FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_nod);
+    core::UniqueHandle sec(::CreateFileMappingW(
+        h_nod.value->get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+    ASSERT_TRUE(sec.valid()) << core::FormatWin32Error(::GetLastError());
+    core::UniqueViewOfFile view(
+        ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 0));
+    ASSERT_TRUE(view) << core::FormatWin32Error(::GetLastError());
+    auto r = OpenAndRenameEx(src, nt_img, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+
+  auto h_img = core::CreateWin32File(
+      img, FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE, core::kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_img);
+  core::UniqueHandle sec(::CreateFileMappingW(
+      h_img.value->get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+  ASSERT_TRUE(sec.valid()) << core::FormatWin32Error(::GetLastError());
+  core::UniqueViewOfFile view(
+      ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 0));
+  ASSERT_TRUE(view) << core::FormatWin32Error(::GetLastError());
+
+  auto r_open = OpenAndRenameEx(src, nt_img, kPosixReplace);
+  ASSERT_WIN32_OK(r_open);
+  EXPECT_NT_STATUS(*r_open.value, STATUS_ACCESS_DENIED);
+
+  // Close the file handle so only the active SEC_IMAGE mapping pins the target.
+  h_img.value->reset();
+  auto r_closed = OpenAndRenameEx(src, nt_img, kPosixReplace);
+  ASSERT_WIN32_OK(r_closed);
+  EXPECT_NT_STATUS(*r_closed.value, STATUS_ACCESS_DENIED);
+
+  // Reopen with FILE_SHARE_DELETE and drop the mapping so only a standby image
+  // section can remain; MmFlushImageSection(MmFlushForDelete) allows replace.
+  auto h_standby =
+      core::CreateWin32File(img, FILE_READ_DATA | SYNCHRONIZE, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_standby);
+  view.reset();
+  sec.reset();
+
+  auto r_standby = OpenAndRenameEx(src, nt_img, kPosixReplace);
+  ASSERT_WIN32_OK(r_standby);
+  ASSERT_NT_STATUS(*r_standby.value, STATUS_SUCCESS);
+  h_standby.value->reset();
+  EXPECT_TRUE(helpers::CheckFileContents(img, "plain_replacement"));
+}
+
+// Spec: [MS-FSA] 2.1.5.15.12 / 2.1.5.15.12.1 -- POSIX node replace checks
+// FILE_SHARE_DELETE on open target alternate streams (allowing metadata-only
+// and delete-pending named streams) and detaches displaced stream handles,
+// while stream-to-stream rename still rejects open or non-empty target streams
+// with STATUS_INVALID_PARAMETER.
+TEST_F(RenameMoveTest, PosixRenameAlternateStreamsAndStreamRename) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+  REQUIRE_FS_CAPABILITY(FsCapability::kNamedStreams);
+
+  constexpr ULONG kPosixOnly = nt::kFileRenamePosixSemantics;
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  constexpr ULONG kSync = nt::kFileSynchronousIoNonalert;
+
+  // Target with open ADS: noD blocks, RWD replaces and preserves old ADS read
+  // and zero-access FileStandardInformation (even without
+  // FILE_READ_ATTRIBUTES).
+  const std::wstring s = TestPath(L"pads_s.dat");
+  const std::wstring t = TestPath(L"pads_t.dat");
+  const std::wstring nt_t = TestNtPath(L"pads_t.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(s, "src"));
+  ASSERT_WIN32_OK(core::WriteFileContents(s + L":a", "src_ads_longer"));
+  ASSERT_WIN32_OK(core::WriteFileContents(t, "tgt"));
+  ASSERT_WIN32_OK(core::WriteFileContents(t + L":a", "tgt_ads"));
+
+  {
+    auto ha = core::NtOpenFilePath(TestNtPath(L"pads_t.dat:a"),
+                                   FILE_READ_DATA | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, kSync);
+    ASSERT_NT_STATUS(ha.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(s, nt_t, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+  }
+  {
+    auto ha = core::NtOpenFilePath(TestNtPath(L"pads_t.dat:a"),
+                                   FILE_READ_DATA | DELETE | SYNCHRONIZE,
+                                   core::kShareAll, kSync);
+    ASSERT_NT_STATUS(ha.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(s, nt_t, kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    ASSERT_NT_STATUS(*r.value, STATUS_SUCCESS);
+
+    auto std_a = core::QueryStandardInfo(ha.value->get());
+    ASSERT_NT_STATUS(std_a.status, STATUS_SUCCESS);
+    EXPECT_EQ(std_a.value->number_of_links, 0UL);
+    EXPECT_EQ(std_a.value->delete_pending, TRUE);
+    EXPECT_EQ(std_a.value->end_of_file.QuadPart, 7LL);
+    auto rd = core::ReadAllBytes(ha.value->get());
+    ASSERT_WIN32_OK(rd);
+    EXPECT_EQ(*rd.value, "tgt_ads");
+    EXPECT_NT_STATUS(core::SetDisposition(ha.value->get(), false).status,
+                     STATUS_FILE_DELETED);
+    EXPECT_NT_STATUS(core::SetDisposition(ha.value->get(), true).status,
+                     STATUS_FILE_DELETED);
+    EXPECT_TRUE(helpers::CheckFileContents(t + L":a", "src_ads_longer"));
+  }
+
+  // Metadata-only share=0 and delete-pending named streams do not block.
+  for (const bool del_pend : {false, true}) {
+    const std::wstring tag = del_pend ? L"dp" : L"meta";
+    const std::wstring sp = TestPath(L"pads_s_" + tag);
+    const std::wstring tp = TestPath(L"pads_t_" + tag);
+    ASSERT_WIN32_OK(core::WriteFileContents(sp, "s"));
+    ASSERT_WIN32_OK(core::WriteFileContents(tp, "t"));
+    ASSERT_WIN32_OK(core::WriteFileContents(tp + L":a", "a"));
+    ACCESS_MASK ads_access = FILE_READ_ATTRIBUTES;
+    if (del_pend) {
+      ads_access = DELETE | FILE_READ_DATA | SYNCHRONIZE;
+    }
+    auto ha = core::NtOpenFilePath(TestNtPath(L"pads_t_" + tag + L":a"),
+                                   ads_access, del_pend ? core::kShareAll : 0,
+                                   del_pend ? kSync : 0);
+    ASSERT_NT_STATUS(ha.status, STATUS_SUCCESS);
+    if (del_pend) {
+      ASSERT_NT_STATUS(core::SetDisposition(ha.value->get(), true).status,
+                       STATUS_SUCCESS);
+    }
+    auto r = OpenAndRenameEx(sp, TestNtPath(L"pads_t_" + tag), kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_SUCCESS) << core::WideToUtf8(tag);
+  }
+
+  // Stream-to-stream renames with 0x02 / 0x03.
+  const std::wstring f = TestPath(L"psren.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(f, "base"));
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":s1", "one"));
+  auto r_miss = OpenAndRenameEx(f + L":s1", L":s1m", kPosixOnly);
+  ASSERT_WIN32_OK(r_miss);
+  EXPECT_NT_STATUS(*r_miss.value, STATUS_SUCCESS);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":s2", "two"));
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":e0", ""));
+  auto r_col = OpenAndRenameEx(f + L":s2", L":e0", kPosixOnly);
+  ASSERT_WIN32_OK(r_col);
+  EXPECT_NT_STATUS(*r_col.value, STATUS_OBJECT_NAME_COLLISION);
+  auto r_ce = OpenAndRenameEx(f + L":s2", L":e0", kPosixReplace);
+  ASSERT_WIN32_OK(r_ce);
+  EXPECT_NT_STATUS(*r_ce.value, STATUS_SUCCESS);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":s3", "three"));
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":ne", "data"));
+  auto r_ne = OpenAndRenameEx(f + L":s3", L":ne", kPosixReplace);
+  ASSERT_WIN32_OK(r_ne);
+  EXPECT_NT_STATUS(*r_ne.value, STATUS_INVALID_PARAMETER);
+
+  ASSERT_WIN32_OK(core::WriteFileContents(f + L":oe", ""));
+  const std::wstring nt_oe = TestNtPath(L"psren.dat:oe");
+  for (const ULONG share :
+       {core::kShareAll,
+        static_cast<ULONG>(FILE_SHARE_READ | FILE_SHARE_WRITE)}) {
+    auto hoe =
+        core::NtOpenFilePath(nt_oe, FILE_READ_DATA | SYNCHRONIZE, share, kSync);
+    ASSERT_NT_STATUS(hoe.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f + L":s3", L":oe", kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_INVALID_PARAMETER);
+  }
+  {
+    auto hoe = core::NtOpenFilePath(nt_oe, FILE_READ_ATTRIBUTES, 0, 0);
+    ASSERT_NT_STATUS(hoe.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f + L":s3", L":oe", kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_INVALID_PARAMETER);
+  }
+  {
+    auto hoe = core::NtOpenFilePath(nt_oe, DELETE | SYNCHRONIZE,
+                                    core::kShareAll, kSync);
+    ASSERT_NT_STATUS(hoe.status, STATUS_SUCCESS);
+    ASSERT_NT_STATUS(core::SetDisposition(hoe.value->get(), true).status,
+                     STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f + L":s3", L":oe", kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_INVALID_PARAMETER);
+  }
+
+  const std::wstring f2 = TestPath(L"psren_def.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(f2, ""));
+  ASSERT_WIN32_OK(core::WriteFileContents(f2 + L":s", "promoted"));
+  {
+    auto hd = core::NtOpenFilePath(TestNtPath(L"psren_def.dat"),
+                                   FILE_READ_DATA | SYNCHRONIZE,
+                                   core::kShareAll, kSync);
+    ASSERT_NT_STATUS(hd.status, STATUS_SUCCESS);
+    auto r = OpenAndRenameEx(f2 + L":s", L"::$DATA", kPosixReplace);
+    ASSERT_WIN32_OK(r);
+    EXPECT_NT_STATUS(*r.value, STATUS_INVALID_PARAMETER);
+  }
+  auto r_def = OpenAndRenameEx(f2 + L":s", L"::$DATA", kPosixReplace);
+  ASSERT_WIN32_OK(r_def);
+  EXPECT_NT_STATUS(*r_def.value, STATUS_SUCCESS);
+  EXPECT_TRUE(helpers::CheckFileContents(f2, "promoted"));
+}
+
+// Spec: [MS-FSCC] 2.4.43 / [MS-FSA] 2.1.5.15.4 (Win10 1809+) -- a
+// POSIX-displaced handle preserves zero-access queries without
+// FILE_READ_ATTRIBUTES (both while the replacement occupies the path and after
+// it is moved away), reports DeletePending=TRUE in FileAllInformation, rejects
+// valid disposition updates with STATUS_FILE_DELETED (undefined flags with
+// STATUS_NOT_SUPPORTED), rejects RH oplocks with STATUS_DELETE_PENDING while
+// granting R, rejects relative ADS creation with STATUS_DELETE_PENDING, and
+// emits no directory-change notifications on extending write or close.
+TEST_F(RenameMoveTest, PosixRenameDisplacedHandleLifecycleAndZeroAccessQuery) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+  REQUIRE_FS_CAPABILITY(FsCapability::kChangeNotifications);
+
+  constexpr ULONG kPosixReplace =
+      nt::kFileRenameReplaceIfExists | nt::kFileRenamePosixSemantics;
+  constexpr ULONG kSync = nt::kFileSynchronousIoNonalert;
+
+  const std::wstring dir = TestPath(L"pdisp_dir");
+  ASSERT_WIN32_TRUE(::CreateDirectoryW(dir.c_str(), nullptr));
+  const std::wstring src = dir + L"\\src.dat";
+  const std::wstring tgt = dir + L"\\tgt.dat";
+  const std::wstring nt_tgt = TestNtPath(L"pdisp_dir\\tgt.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(src, "replacement_payload_longer"));
+  ASSERT_WIN32_OK(core::WriteFileContents(tgt, "old"));
+
+  auto h_full = core::NtOpenFilePath(
+      nt_tgt,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+          FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+      core::kShareAll, kSync);
+  ASSERT_NT_STATUS(h_full.status, STATUS_SUCCESS);
+  auto h_no_rattr = core::NtOpenFilePath(nt_tgt, FILE_READ_DATA | SYNCHRONIZE,
+                                         core::kShareAll, kSync);
+  ASSERT_NT_STATUS(h_no_rattr.status, STATUS_SUCCESS);
+  core::UniqueHandle h_ov(::CreateFileW(
+      tgt.c_str(), FILE_READ_DATA | FILE_READ_ATTRIBUTES, core::kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h_ov.valid()) << core::FormatWin32Error(::GetLastError());
+
+  auto orig_id = core::QueryInternalInfo(h_full.value->get());
+  ASSERT_NT_STATUS(orig_id.status, STATUS_SUCCESS);
+
+  // Also exercise Win32 SetFileInformationByHandle(FileRenameInfoEx).
+  {
+    auto h_src =
+        core::CreateWin32File(src, DELETE | SYNCHRONIZE, core::kShareAll,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_src);
+    const size_t name_bytes = tgt.size() * sizeof(wchar_t);
+    const size_t buf_bytes =
+        offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+    std::vector<uint64_t> raw((buf_bytes + 7u) / 8u, 0u);
+    auto *info = reinterpret_cast<FILE_RENAME_INFO *>(raw.data());
+    const ULONG flags = kPosixReplace;
+    std::memcpy(info, &flags, sizeof(flags));
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->FileName, tgt.data(), name_bytes);
+    ASSERT_WIN32_TRUE(::SetFileInformationByHandle(
+        h_src.value->get(), static_cast<FILE_INFO_BY_HANDLE_CLASS>(22), info,
+        static_cast<DWORD>(buf_bytes)));
+  }
+
+  auto check_zero_access = [&](const char *phase) {
+    SCOPED_TRACE(phase);
+    auto st = core::QueryStandardInfo(h_no_rattr.value->get());
+    ASSERT_NT_STATUS(st.status, STATUS_SUCCESS);
+    EXPECT_EQ(st.value->number_of_links, 0UL);
+    EXPECT_EQ(st.value->delete_pending, TRUE);
+    EXPECT_EQ(st.value->end_of_file.QuadPart, 3LL);
+    auto id = core::QueryInternalInfo(h_no_rattr.value->get());
+    ASSERT_NT_STATUS(id.status, STATUS_SUCCESS);
+    EXPECT_EQ(id.value->index_number.QuadPart,
+              orig_id.value->index_number.QuadPart);
+  };
+  ASSERT_NO_FATAL_FAILURE(check_zero_access("occupied_by_replacement"));
+
+  // FileAllInformation reflects DeletePending=TRUE and NumberOfLinks=0.
+  {
+    std::vector<uint64_t> all_buf(256, 0u);
+    nt::IoStatusBlock iosb{};
+    const NTSTATUS st = core::Ntdll().NtQueryInformationFile(
+        h_full.value->get(), &iosb, all_buf.data(),
+        static_cast<ULONG>(all_buf.size() * sizeof(uint64_t)),
+        nt::FileInfoClass::FileAllInformation);
+    ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+    const auto *all = reinterpret_cast<const nt::FileAllInfo *>(all_buf.data());
+    EXPECT_EQ(all->standard_information.delete_pending, TRUE);
+    EXPECT_EQ(all->standard_information.number_of_links, 0UL);
+  }
+
+  // Disposition updates fail with STATUS_FILE_DELETED; undefined Ex bits fail
+  // with STATUS_NOT_SUPPORTED.
+  EXPECT_NT_STATUS(core::SetDisposition(h_full.value->get(), false).status,
+                   STATUS_FILE_DELETED);
+  EXPECT_NT_STATUS(core::SetDisposition(h_full.value->get(), true).status,
+                   STATUS_FILE_DELETED);
+  for (const ULONG disp_flags :
+       {nt::kFileDispositionDoNotDelete, nt::kFileDispositionDelete,
+        nt::kFileDispositionDelete | nt::kFileDispositionPosixSemantics,
+        nt::kFileDispositionOnClose,
+        nt::kFileDispositionDelete | nt::kFileDispositionOnClose}) {
+    EXPECT_NT_STATUS(
+        core::SetDispositionEx(h_full.value->get(), disp_flags).status,
+        STATUS_FILE_DELETED)
+        << "flags=" << disp_flags;
+  }
+  EXPECT_NT_STATUS(core::SetDispositionEx(h_full.value->get(), 0x100UL).status,
+                   STATUS_NOT_SUPPORTED);
+
+  // Re-renaming (including back to its own old path) fails ACCESS_DENIED.
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(h_full.value->get(), nt_tgt, nullptr, kPosixReplace)
+          .status,
+      STATUS_ACCESS_DENIED);
+  EXPECT_NT_STATUS(
+      core::SetRenameInfoEx(h_full.value->get(), L"other.dat", nullptr, 0)
+          .status,
+      STATUS_ACCESS_DENIED);
+
+  if (Caps().named_streams) {
+    EXPECT_NT_STATUS(core::OpenRelative(h_full.value->get(), L":new",
+                                        FILE_WRITE_DATA | SYNCHRONIZE,
+                                        core::kShareAll, nt::kFileCreate, kSync)
+                         .status,
+                     STATUS_DELETE_PENDING);
+  }
+
+  // Handle-level oplock is rejected with STATUS_DELETE_PENDING; R is granted.
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  EXPECT_NT_STATUS(
+      RequestOplockLevel(h_ov.get(),
+                         OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
+                         timeout_ms),
+      STATUS_DELETE_PENDING);
+  EXPECT_NT_STATUS(
+      RequestOplockLevel(h_ov.get(), OPLOCK_LEVEL_CACHE_READ, timeout_ms),
+      STATUS_PENDING);
+  h_ov.reset();
+
+  // Move the replacement away so tgt.dat is vacated, then re-verify zero-access
+  // queries on h_no_rattr.
+  const std::wstring moved = dir + L"\\moved.dat";
+  auto r_mv = OpenAndRenameEx(tgt, TestNtPath(L"pdisp_dir\\moved.dat"), 0);
+  ASSERT_WIN32_OK(r_mv);
+  ASSERT_NT_STATUS(*r_mv.value, STATUS_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(check_zero_access("path_vacated"));
+  h_no_rattr.value->reset();
+
+  // Extending write and close on the displaced handle must emit no
+  // directory-change notifications for tgt.dat (fenced by sentinel.dat).
+  // Declare buffers before h_watch and watch_guard so any early ASSERT cancels
+  // and drains the pending ReadDirectoryChangesW before unwinding stack memory.
+  std::array<uint64_t, 512> nbuf{};
+  core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(ev.valid());
+  OVERLAPPED ov{};
+  ov.hEvent = ev.get();
+  core::UniqueHandle h_watch(::CreateFileW(
+      dir.c_str(), FILE_LIST_DIRECTORY, core::kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(h_watch.valid()) << core::FormatWin32Error(::GetLastError());
+  PendingOverlappedGuard watch_guard{h_watch.get(), &ov, false};
+  constexpr DWORD kFilter =
+      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES |
+      FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+  DWORD unused = 0;
+  ASSERT_WIN32_TRUE(::ReadDirectoryChangesW(
+      h_watch.get(), nbuf.data(),
+      static_cast<DWORD>(nbuf.size() * sizeof(uint64_t)), FALSE, kFilter,
+      &unused, &ov, nullptr));
+  watch_guard.pending = true;
+
+  const std::string big(8192, 'Z');
+  ASSERT_TRUE(fstest::SeekBegin(h_full.value->get(), 0));
+  ASSERT_WIN32_OK(
+      core::WriteAllBytes(h_full.value->get(), big.data(), big.size()));
+  h_full.value->reset();
+  ASSERT_WIN32_OK(core::WriteFileContents(dir + L"\\sentinel.dat", "ok"));
+
+  bool saw_sentinel = false;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!saw_sentinel) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      break;
+    }
+    const DWORD rem = static_cast<DWORD>(deadline - now);
+    if (::WaitForSingleObject(ev.get(), rem) != WAIT_OBJECT_0) {
+      break;
+    }
+    DWORD bytes = 0;
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL got = ::GetOverlappedResult(h_watch.get(), &ov, &bytes, FALSE);
+    const DWORD got_err = got != FALSE ? ERROR_SUCCESS : ::GetLastError();
+    if (got != FALSE || got_err != ERROR_IO_INCOMPLETE) {
+      watch_guard.pending = false;
+    }
+    ASSERT_NE(got, FALSE) << core::FormatWin32Error(got_err);
+    const auto *base = reinterpret_cast<const uint8_t *>(nbuf.data());
+    if (ScanNotifyBufferForSentinel(base, bytes, L"tgt.dat", L"sentinel.dat")) {
+      saw_sentinel = true;
+      break;
+    }
+    ASSERT_WIN32_TRUE(::ResetEvent(ev.get()));
+    ov = OVERLAPPED{};
+    ov.hEvent = ev.get();
+    ASSERT_WIN32_TRUE(::ReadDirectoryChangesW(
+        h_watch.get(), nbuf.data(),
+        static_cast<DWORD>(nbuf.size() * sizeof(uint64_t)), FALSE, kFilter,
+        &unused, &ov, nullptr));
+    watch_guard.pending = true;
+  }
+  EXPECT_TRUE(saw_sentinel);
+  EXPECT_TRUE(helpers::CheckFileContents(moved, "replacement_payload_longer"));
 }
 
 }  // namespace fstest

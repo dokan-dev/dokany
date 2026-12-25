@@ -266,16 +266,6 @@ static BOOLEAN DokanDoesFcbMatchKey(__in PDokanDCB Dcb, __in PDokanFCB Fcb,
       !(Dcb->MountOptions & DOKAN_EVENT_CASE_SENSITIVE));
 }
 
-static BOOLEAN DokanIsFcbDetachedOrUnlinked(__in PDokanFCB Fcb) {
-  return (
-      BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
-               ReadAcquire8(
-                   (CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
-                   FALSE ||
-               ReadAcquire8((CHAR const volatile *)&Fcb->ReplacedByRename) !=
-                   FALSE);
-}
-
 // Must be called with DokanFCBLockRW(Fcb) held exclusively. Releases the FCB
 // lock before calling DokanFreeFCB so Vcb->Resource -> Fcb->MainResource order
 // is strictly preserved.
@@ -300,16 +290,52 @@ static VOID DokanUnwindRetryCreateState(__in PREQUEST_CONTEXT RequestContext,
 // delete cleanup invalidates the lookup between DokanGetFCB and DokanFCBLockRW.
 #define DOKAN_CREATE_FCB_LOOKUP_ATTEMPTS 8
 
+static BOOLEAN DokanIsRelatedCreateFcbPosixUnlinked(
+    __in_opt PFILE_OBJECT RelatedFileObject) {
+  if (RelatedFileObject == NULL || RelatedFileObject->FsContext2 == NULL ||
+      GetIdentifierType(RelatedFileObject->FsContext2) != CCB) {
+    return FALSE;
+  }
+  const DokanCCB *relatedCcb = (const DokanCCB *)RelatedFileObject->FsContext2;
+  return (BOOLEAN)(relatedCcb->Fcb != NULL &&
+                   DokanFCBIsPosixUnlinked(relatedCcb->Fcb));
+}
+
+static NTSTATUS DokanWaitAndDerefCreateFence(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in PDOKAN_POSIX_RENAME_FENCE Fence, __inout PULONG FenceWaits) {
+  if (DokanIsRelatedCreateFcbPosixUnlinked(FileObject->RelatedFileObject)) {
+    DokanDereferencePosixRenameFence(Fence);
+    return STATUS_DELETE_PENDING;
+  }
+  if (*FenceWaits >= DOKAN_POSIX_RENAME_FENCE_WAIT_LIMIT) {
+    DokanDereferencePosixRenameFence(Fence);
+    return STATUS_SHARING_VIOLATION;
+  }
+  ++(*FenceWaits);
+  NTSTATUS status =
+      DokanWaitForPosixRenameEvent(RequestContext, &Fence->DoneEvent);
+  DokanDereferencePosixRenameFence(Fence);
+  if (NT_SUCCESS(status) &&
+      DokanIsRelatedCreateFcbPosixUnlinked(FileObject->RelatedFileObject)) {
+    return STATUS_DELETE_PENDING;
+  }
+  return status;
+}
+
 // Validates a parked retry CCB/FCB under Fcb->MainResource. Returns TRUE with
-// *OutFcb exclusively locked and *OutCcb set when the parked FCB is still live
-// and matches ExpectedKey; returns FALSE when not a retry or after unwinding a
-// stale retry CCB/FCB.
+// *OutFcb exclusively locked and *OutCcb set when the parked FCB is still live,
+// matches ExpectedKey, and is not fenced by an active POSIX node-replacing
+// rename; returns FALSE when not a retry or after unwinding a stale/fenced
+// retry CCB/FCB (setting *OutFence if fenced so the caller waits unlocked).
 static BOOLEAN DokanTryReuseRetryCreateFcb(
     __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
     __in const UNICODE_STRING *ExpectedKey, __out PDokanFCB *OutFcb,
-    __out PDokanCCB *OutCcb) {
+    __out PDokanCCB *OutCcb,
+    _Outptr_result_maybenull_ PDOKAN_POSIX_RENAME_FENCE *OutFence) {
   *OutFcb = NULL;
   *OutCcb = NULL;
+  *OutFence = NULL;
 
   if (FileObject->FsContext2 == NULL) {
     return FALSE;
@@ -325,8 +351,11 @@ static BOOLEAN DokanTryReuseRetryCreateFcb(
   OplockDebugRecordFlag(retryFcb, DOKAN_OPLOCK_DEBUG_CREATE_RETRIED);
 
   DokanFCBLockRW(retryFcb);
+  PDOKAN_POSIX_RENAME_FENCE fence = DokanFindAndRefPosixRenameFence(
+      RequestContext->Vcb, ExpectedKey, /*MatchStreams=*/TRUE);
   BOOLEAN stale =
-      DokanIsFcbDetachedOrUnlinked(retryFcb) ||
+      fence != NULL || DokanFCBIsDetachedOrUnlinked(retryFcb) ||
+      DokanIsRelatedCreateFcbPosixUnlinked(FileObject->RelatedFileObject) ||
       !DokanDoesFcbMatchKey(RequestContext->Dcb, retryFcb, ExpectedKey);
   if (!stale) {
     *OutFcb = retryFcb;
@@ -337,7 +366,7 @@ static BOOLEAN DokanTryReuseRetryCreateFcb(
   DOKAN_LOG_FINE_IRP(
       RequestContext,
       "Retried create FCB=%p is stale (Unlinked=%u RenameUnknown=%u "
-      "Detached=%u FcbName=\"%wZ\"); unwinding to fresh lookup",
+      "Detached=%u Fenced=%u FcbName=\"%wZ\"); unwinding to fresh lookup",
       retryFcb,
       (ULONG)(ReadAcquire8((CHAR const volatile *)&retryFcb->Unlinked) !=
               FALSE),
@@ -346,14 +375,76 @@ static BOOLEAN DokanTryReuseRetryCreateFcb(
               FALSE),
       (ULONG)(ReadAcquire8(
                   (CHAR const volatile *)&retryFcb->ReplacedByRename) != FALSE),
-      &retryFcb->FileName);
+      (ULONG)(fence != NULL), &retryFcb->FileName);
   DokanUnwindRetryCreateState(RequestContext, FileObject, retryCcb, retryFcb);
+  *OutFence = fence;
   return FALSE;
 }
 
-// Resolves and exclusively locks a live, key-matching FCB for IRP_MJ_CREATE.
-// On STATUS_SUCCESS, *OutFcb is locked exclusively; *OutCcb is non-NULL if the
-// retry CCB was reused, or NULL if the caller must allocate a new CCB.
+// Performs one fenced FCB lookup-and-lock step for IRP_MJ_CREATE. On
+// STATUS_SUCCESS, either *OutFcb is non-NULL (locked RW, live, key-matching,
+// unfenced, and with RelatedFileObject still linked) or *OutFcb is NULL to
+// request another iteration (*OutStale is TRUE when a stale FCB consumed a
+// lookup attempt, FALSE after a POSIX rename fence wait).
+static NTSTATUS DokanLookupAndLockCreateFcbOnce(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in const UNICODE_STRING *LookupKey, __inout PULONG FenceWaits,
+    _Outptr_result_maybenull_ PDokanFCB *OutFcb, __out PBOOLEAN OutStale) {
+  *OutFcb = NULL;
+  *OutStale = FALSE;
+  // Re-check RelatedFileObject before lookup and again under MainResource RW so
+  // an empty-name reopen or relative open that waited on a POSIX rename fence
+  // (or raced displacement after copying the related name) never binds to the
+  // replacement object.
+  if (DokanIsRelatedCreateFcbPosixUnlinked(FileObject->RelatedFileObject)) {
+    return STATUS_DELETE_PENDING;
+  }
+  // Wait before DokanGetFCB so a create on an absent POSIX-rename target does
+  // not allocate a transient FCB, and re-check under Fcb->MainResource RW (held
+  // continuously through PendingCreateCount increment) so a create can never
+  // slip past a concurrently inserted fence.
+  PDOKAN_POSIX_RENAME_FENCE fence = DokanFindAndRefPosixRenameFence(
+      RequestContext->Vcb, LookupKey, /*MatchStreams=*/TRUE);
+  if (fence != NULL) {
+    return DokanWaitAndDerefCreateFence(RequestContext, FileObject, fence,
+                                        FenceWaits);
+  }
+
+  PDokanFCB fcb = DokanGetFCB(RequestContext, LookupKey);
+  if (fcb == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
+
+  DokanFCBLockRW(fcb);
+  fence = DokanFindAndRefPosixRenameFence(RequestContext->Vcb, LookupKey,
+                                          /*MatchStreams=*/TRUE);
+  if (fence != NULL) {
+    DokanFCBUnlock(fcb);
+    DokanFreeFCB(RequestContext->Vcb, fcb);
+    return DokanWaitAndDerefCreateFence(RequestContext, FileObject, fence,
+                                        FenceWaits);
+  }
+  if (DokanIsRelatedCreateFcbPosixUnlinked(FileObject->RelatedFileObject)) {
+    DokanFCBUnlock(fcb);
+    DokanFreeFCB(RequestContext->Vcb, fcb);
+    return STATUS_DELETE_PENDING;
+  }
+  if (DokanFCBIsDetachedOrUnlinked(fcb) ||
+      !DokanDoesFcbMatchKey(RequestContext->Dcb, fcb, LookupKey)) {
+    DokanFCBUnlock(fcb);
+    DokanFreeFCB(RequestContext->Vcb, fcb);
+    *OutStale = TRUE;
+    return STATUS_SUCCESS;
+  }
+  *OutFcb = fcb;
+  return STATUS_SUCCESS;
+}
+
+// Resolves and exclusively locks a live, key-matching, unfenced FCB for
+// IRP_MJ_CREATE. On STATUS_SUCCESS, *OutFcb is locked exclusively; *OutCcb is
+// non-NULL if the retry CCB was reused, or NULL if the caller must allocate a
+// new CCB.
 static NTSTATUS DokanResolveAndLockCreateFcb(
     __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
     __in BOOLEAN OpenTargetDirectory,
@@ -373,31 +464,37 @@ static NTSTATUS DokanResolveAndLockCreateFcb(
     return keyStatus;
   }
 
+  ULONG fenceWaits = 0;
+  PDOKAN_POSIX_RENAME_FENCE fence = NULL;
   if (DokanTryReuseRetryCreateFcb(RequestContext, FileObject, &lookupKey,
-                                  OutFcb, OutCcb)) {
+                                  OutFcb, OutCcb, &fence)) {
     *OutUseOriginalFileNameForEvent = useOrigName;
     return STATUS_SUCCESS;
   }
-
-  for (ULONG attempt = 0; attempt < DOKAN_CREATE_FCB_LOOKUP_ATTEMPTS;
-       ++attempt) {
-    PDokanFCB fcb = DokanGetFCB(RequestContext, &lookupKey);
-    if (fcb == NULL) {
-      return STATUS_INSUFFICIENT_RESOURCES;
+  if (fence != NULL) {
+    NTSTATUS waitStatus = DokanWaitAndDerefCreateFence(
+        RequestContext, FileObject, fence, &fenceWaits);
+    if (!NT_SUCCESS(waitStatus)) {
+      return waitStatus;
     }
-    DOKAN_LOG_FINE_IRP(RequestContext, "Use FCB=%p", fcb);
+  }
 
-    DokanFCBLockRW(fcb);
-    BOOLEAN stale = DokanIsFcbDetachedOrUnlinked(fcb) ||
-                    !DokanDoesFcbMatchKey(RequestContext->Dcb, fcb, &lookupKey);
-    if (!stale) {
+  for (ULONG attempt = 0; attempt < DOKAN_CREATE_FCB_LOOKUP_ATTEMPTS;) {
+    PDokanFCB fcb = NULL;
+    BOOLEAN stale = FALSE;
+    NTSTATUS stepStatus = DokanLookupAndLockCreateFcbOnce(
+        RequestContext, FileObject, &lookupKey, &fenceWaits, &fcb, &stale);
+    if (!NT_SUCCESS(stepStatus)) {
+      return stepStatus;
+    }
+    if (fcb != NULL) {
       *OutFcb = fcb;
       *OutUseOriginalFileNameForEvent = useOrigName;
       return STATUS_SUCCESS;
     }
-
-    DokanFCBUnlock(fcb);
-    DokanFreeFCB(RequestContext->Vcb, fcb);
+    if (stale) {
+      ++attempt;
+    }
   }
 
   // Strictly bounded failure under extreme rename/unlink churn: parent-dir
@@ -727,6 +824,9 @@ static NTSTATUS DokanPrepareAndAdmitCreate(
   // exclusive oplock requests and creates observe it before
   // DokanCompleteCreate increments UncleanCount.
   if (!Ccb->PendingCreateCounted) {
+    if (Fcb->PendingCreateCount == 0) {
+      KeClearEvent(&Fcb->PendingCreateDoneEvent);
+    }
     ++Fcb->PendingCreateCount;
     Ccb->PendingCreateCounted = TRUE;
     DokanUpdateFcbOpenOrPendingCreateLocked(Fcb);
@@ -872,6 +972,13 @@ static NTSTATUS DokanResolveRelatedCreateFileName(
   }
 
   DokanFCBLockRO(relatedFcb);
+  if (DokanFCBIsPosixUnlinked(relatedFcb)) {
+    // Reject relative opens (including empty-name reopens, which Dokan's
+    // path-based create contract cannot bind back to the detached object) so
+    // they never resolve against the replacement at relatedFcb->FileName.
+    DokanFCBUnlock(relatedFcb);
+    return STATUS_DELETE_PENDING;
+  }
   if (relatedFcb->FileName.Length == 0 || relatedFcb->FileName.Buffer == NULL) {
     DokanFCBUnlock(relatedFcb);
     return STATUS_INVALID_PARAMETER;
