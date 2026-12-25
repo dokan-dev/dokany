@@ -70,9 +70,10 @@ class memfs {
  private:
   memfs_config config_;
   DOKAN_HANDLE instance_ = nullptr;
-  // DokanCreateFileSystem retains a raw pointer to dokan_options_ until
-  // DokanCloseHandle(instance_) completes.
+  // DokanCreateFileSystem retains raw pointers to dokan_options_ and
+  // dokan_operations_ until DokanCloseHandle(instance_) completes.
   std::unique_ptr<DOKAN_OPTIONS> dokan_options_;
+  DOKAN_OPERATIONS dokan_operations_{};
   std::unique_ptr<fs_filenodes> tree_;
   mutable std::mutex mount_point_mutex_;
   std::wstring active_mount_point_;

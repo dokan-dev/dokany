@@ -221,8 +221,7 @@ void release_and_update_delete_state_locked(open_handle *handle,
   if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(
         node.get(), stream, delete_on_close, kernel_delete_pending,
-        handle->frozen_times_mask.load(std::memory_order_acquire),
-        update_last_access);
+        handle->frozen_times_mask.load(), update_last_access);
     return;
   }
   if (delete_on_close || kernel_delete_pending) {
@@ -494,38 +493,40 @@ NTSTATUS fs_filenodes::traverse_locked(
   return STATUS_SUCCESS;
 }
 
-// Unlinks node (or clears stale delete-pending on a non-empty directory / root)
-// under exclusive tree_mutex_ + node_lock, releases node_lock, and then updates
-// the tunnel cache (regular files only) and parent directory timestamps so two
-// node_mutexes are never held simultaneously.
-void fs_filenodes::finish_delete_unlink_locked(
-    const std::shared_ptr<filenode> &node, bool can_unlink,
-    std::unique_lock<std::shared_mutex> *node_lock) {
-  std::shared_ptr<filenode> unlinked_parent;
-  std::wstring unlinked_key;
-  LONGLONG unlinked_creation = 0;
-
-  if (node->delete_pending && node->total_open_handles == 0) {
-    if (can_unlink) {
-      unlinked_creation = node->times.creation;
-      unlinked_parent = unlink_node_from_parent_locked(node, &unlinked_key);
-    } else {
-      // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
-      // NtDeleteFile intact and must not remain poisoned as delete-pending.
-      node->delete_pending = false;
-      node->delete_confirmed = false;
-    }
+// Unlinks node (or clears stale delete-pending on a non-empty directory /
+// root). Caller holds exclusive tree_mutex_ and node->node_mutex.
+fs_filenodes::unlinked_node_info fs_filenodes::unlink_if_deleted_locked(
+    const std::shared_ptr<filenode> &node, bool can_unlink) const {
+  unlinked_node_info result;
+  if (!node->delete_pending || node->total_open_handles != 0) {
+    return result;
   }
-
-  node_lock->unlock();
-
-  if (unlinked_parent != nullptr) {
-    if (!node->is_directory) {
-      record_tunnel_entry_locked(unlinked_parent->file_index, unlinked_key,
-                                 unlinked_creation);
-    }
-    unlinked_parent->touch_directory_modified();
+  if (can_unlink) {
+    result.creation_time = node->times.creation;
+    result.parent = unlink_node_from_parent_locked(node, &result.key);
+  } else {
+    // Non-empty directory (or root) survives FILE_DELETE_ON_CLOSE /
+    // NtDeleteFile intact and must not remain poisoned as delete-pending.
+    node->delete_pending = false;
+    node->delete_confirmed = false;
   }
+  return result;
+}
+
+// Updates the tunnel cache (regular files only) and parent directory timestamps
+// after unlink_if_deleted_locked. Caller holds exclusive tree_mutex_ and must
+// have released the unlinked node's node_mutex first (this locks
+// unlinked.parent->node_mutex).
+void fs_filenodes::finalize_unlinked_node_locked(
+    const unlinked_node_info &unlinked, bool is_directory) {
+  if (unlinked.parent == nullptr) {
+    return;
+  }
+  if (!is_directory) {
+    record_tunnel_entry_locked(unlinked.parent->file_index, unlinked.key,
+                               unlinked.creation_time);
+  }
+  unlinked.parent->touch_directory_modified();
 }
 
 void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
@@ -537,15 +538,19 @@ void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
   // tree_mutex_ ensures non-empty directories are never transiently marked
   // delete-pending on FILE_DELETE_ON_CLOSE or NtDeleteFile.
   std::unique_lock<std::shared_mutex> tree_lock(tree_mutex_);
-  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
-  const bool can_delete_dir = node != root_ && node->children.empty();
+  unlinked_node_info unlinked;
   {
-    std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
-    release_and_update_delete_state_locked(handle, kernel_delete_pending,
-                                           can_delete_dir,
-                                           last_access_updates_enabled_);
+    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+    const bool can_delete_dir = node != root_ && node->children.empty();
+    {
+      std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
+      release_and_update_delete_state_locked(handle, kernel_delete_pending,
+                                             can_delete_dir,
+                                             last_access_updates_enabled_);
+    }
+    unlinked = unlink_if_deleted_locked(node, can_delete_dir);
   }
-  finish_delete_unlink_locked(node, can_delete_dir, &node_lock);
+  finalize_unlinked_node_locked(unlinked, node->is_directory);
 }
 
 void fs_filenodes::cleanup_handle(open_handle *handle,
@@ -587,10 +592,14 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
 
   // Acquire tree_mutex_ -> node_mutex in strict hierarchy order to unlink.
   std::unique_lock<std::shared_mutex> tree_lock(tree_mutex_);
-  std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
-  const bool can_unlink =
-      !node->is_directory || (node != root_ && node->children.empty());
-  finish_delete_unlink_locked(node, can_unlink, &node_lock);
+  unlinked_node_info unlinked;
+  {
+    std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
+    const bool can_unlink =
+        !node->is_directory || (node != root_ && node->children.empty());
+    unlinked = unlink_if_deleted_locked(node, can_unlink);
+  }
+  finalize_unlinked_node_locked(unlinked, node->is_directory);
 }
 
 NTSTATUS fs_filenodes::set_disposition(open_handle* handle,

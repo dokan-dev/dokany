@@ -18,11 +18,15 @@ Dokan integration plumbing from the in-memory storage engine:
 
 ### 1. Dokan Entry Point & Callback Contracts (Study & Adapt)
 
+<!-- markdownlint-disable MD013 -->
+
 | File | Responsibility |
 | :--- | :--- |
 | `main.cpp` | `wmain`, CLI option parsing into `memfs_config` (`/l`, `/b`, `/m`, `/n`, `/c`, `/t`, `/d`, `/i`, `/x`, `/e`), synchronized `Ctrl+C` unmount hook, and deterministic stack RAII `DokanInit` / `DokanShutdown` lifetime. |
-| `memfs.h` / `memfs.cpp` | `memfs_config` value options and `memfs` mount owner: retains immutable `DOKAN_OPTIONS` for the mount lifetime until `DokanCloseHandle`, synchronizes active mount-point tracking, and invokes `DokanCreateFileSystem` / `DokanWaitForFileSystemClosed` / `DokanRemoveMountPoint`. |
+| `memfs.h` / `memfs.cpp` | `memfs_config` value options and `memfs` mount owner: retains `DOKAN_OPTIONS` and `DOKAN_OPERATIONS` for the mount lifetime until `DokanCloseHandle`, synchronizes active mount-point tracking, and invokes `DokanCreateFileSystem` / `DokanWaitForFileSystemClosed` / `DokanRemoveMountPoint`. |
 | `memfs_operations.h` / `memfs_operations.cpp` | Thin `DOKAN_OPERATIONS` adapter dispatching every callback via `DOKAN_FILE_INFO::Context` (`open_handle*`) with zero direct storage locking. |
+
+<!-- markdownlint-enable MD013 -->
 
 ### 2. In-Memory Store & NTFS Semantics (Replace for Custom Backends)
 

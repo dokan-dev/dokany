@@ -41,8 +41,11 @@ memfs::memfs(memfs_config config) : config_(std::move(config)) {}
 
 memfs::~memfs() {
   if (instance_ != nullptr) {
-    stop();
-    wait();
+    // DokanCloseHandle unmounts via the instance's stored mount point, waits
+    // for teardown, and frees the handle without throwing C++ exceptions
+    // (unlike stop(), which locks a std::mutex and copies a std::wstring).
+    DokanCloseHandle(instance_);
+    instance_ = nullptr;
   }
 }
 
@@ -57,10 +60,12 @@ void memfs::start() {
 
   tree_ = std::make_unique<fs_filenodes>(config_.case_sensitive);
 
-  // Retain dokan_options_ on the memfs instance: DokanCreateFileSystem stores
-  // the raw pointer for the lifetime of the mount until DokanCloseHandle.
-  // config_.mount_point and config_.unc_name stay immutable for the mount.
+  // Retain dokan_options_ and dokan_operations_ on the memfs instance:
+  // DokanCreateFileSystem stores both raw pointers for the lifetime of the
+  // mount until DokanCloseHandle. config_.mount_point and config_.unc_name
+  // stay immutable for the mount.
   dokan_options_ = std::make_unique<DOKAN_OPTIONS>();
+  dokan_operations_ = make_memfs_operations();
   dokan_options_->Version = DOKAN_VERSION;
   dokan_options_->Options = DOKAN_OPTION_ALT_STREAM;
   if (config_.case_sensitive) {
@@ -98,7 +103,7 @@ void memfs::start() {
       static_cast<ULONG64>(reinterpret_cast<uintptr_t>(this));
 
   const NTSTATUS status = DokanCreateFileSystem(dokan_options_.get(),
-                                                &memfs_operations, &instance_);
+                                                &dokan_operations_, &instance_);
   switch (status) {
     case DOKAN_SUCCESS:
       break;
@@ -125,7 +130,8 @@ void memfs::start() {
 void memfs::wait() {
   if (instance_ != nullptr) {
     DokanWaitForFileSystemClosed(instance_, INFINITE);
-    // Release instance resources while dokan_options_ and tree_ remain alive.
+    // Release instance resources while dokan_options_, dokan_operations_, and
+    // tree_ remain alive.
     DokanCloseHandle(instance_);
     instance_ = nullptr;
   }

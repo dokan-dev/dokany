@@ -135,9 +135,9 @@ struct file_stream {
   static LONGLONG encode_dokan_allocation_size(LONGLONG alloc_size,
                                                LONGLONG eof);
 
-  NTSTATUS read(LPVOID buffer, DWORD buffer_length, LONGLONG offset,
+  NTSTATUS read(uint8_t *buffer, DWORD buffer_length, LONGLONG offset,
                 LPDWORD read_length) const;
-  NTSTATUS write(LPCVOID buffer, DWORD bytes_to_write, LONGLONG offset,
+  NTSTATUS write(const uint8_t *buffer, DWORD bytes_to_write, LONGLONG offset,
                  bool write_to_eof, bool paging_io, ULONG allocation_unit,
                  LPDWORD bytes_written);
   NTSTATUS set_end_of_file(LONGLONG new_eof, ULONG allocation_unit,

@@ -142,16 +142,15 @@ bool get_token_integrity_rid(HANDLE imp_token, DWORD *rid_out) {
   return get_sid_integrity_rid(label->Label.Sid, rid_out);
 }
 
-NTSTATUS validate_mandatory_label_ace(HANDLE imp_token,
-                                      const ACE_HEADER *header) {
+// Takes non-const ACE_HEADER* because Win32 SID inspection APIs require PSID
+// (PVOID); the caller's ACE buffer comes from GetAce on a mutable descriptor.
+NTSTATUS validate_mandatory_label_ace(HANDLE imp_token, ACE_HEADER *header) {
   constexpr size_t kSidOffset = offsetof(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
   if (header->AceSize < kSidOffset + sizeof(SID)) {
     return STATUS_INVALID_SECURITY_DESCR;
   }
-  const auto *label_ace =
-      reinterpret_cast<const SYSTEM_MANDATORY_LABEL_ACE *>(header);
-  PSID label_sid =
-      const_cast<LPVOID>(static_cast<const void *>(&label_ace->SidStart));
+  auto *label_ace = reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE *>(header);
+  PSID label_sid = &label_ace->SidStart;
   if (!IsValidSid(label_sid) ||
       kSidOffset + GetLengthSid(label_sid) > header->AceSize) {
     return STATUS_INVALID_LABEL;
@@ -175,8 +174,7 @@ NTSTATUS validate_mandatory_label_ace(HANDLE imp_token,
 // SEF_AVOID_PRIVILEGE_CHECK so parent SACL inheritance and non-audit labels
 // do not require SeSecurityPrivilege.
 NTSTATUS validate_sacl_privileges(HANDLE imp_token, PSECURITY_DESCRIPTOR sd,
-                                  bool check_audit_aces,
-                                  bool check_mandatory_labels) {
+                                  bool check_audit_aces) {
   if (sd == nullptr) {
     return STATUS_SUCCESS;
   }
@@ -199,14 +197,12 @@ NTSTATUS validate_sacl_privileges(HANDLE imp_token, PSECURITY_DESCRIPTOR sd,
     if (!GetAce(sacl, i, &raw_ace) || raw_ace == nullptr) {
       return STATUS_INVALID_SECURITY_DESCR;
     }
-    const auto *header = static_cast<const ACE_HEADER *>(raw_ace);
+    auto *header = static_cast<ACE_HEADER *>(raw_ace);
     if (header->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
-      if (check_mandatory_labels) {
-        const NTSTATUS label_status =
-            validate_mandatory_label_ace(imp_token, header);
-        if (label_status != STATUS_SUCCESS) {
-          return label_status;
-        }
+      const NTSTATUS label_status =
+          validate_mandatory_label_ace(imp_token, header);
+      if (label_status != STATUS_SUCCESS) {
+        return label_status;
       }
       continue;
     }
@@ -548,8 +544,7 @@ NTSTATUS validate_label_assignable(HANDLE imp_token,
     return STATUS_INVALID_SECURITY_DESCR;
   }
   return validate_sacl_privileges(imp_token, modification,
-                                  /*check_audit_aces=*/false,
-                                  /*check_mandatory_labels=*/true);
+                                  /*check_audit_aces=*/false);
 }
 
 security_descriptor::~security_descriptor() { reset(); }
@@ -570,8 +565,7 @@ NTSTATUS security_descriptor::init_for_child(PSECURITY_DESCRIPTOR parent_sd,
   }
   if (creator_sd != nullptr) {
     const NTSTATUS sacl_status = validate_sacl_privileges(
-        imp_token, creator_sd, /*check_audit_aces=*/true,
-        /*check_mandatory_labels=*/true);
+        imp_token, creator_sd, /*check_audit_aces=*/true);
     if (sacl_status != STATUS_SUCCESS) {
       return sacl_status;
     }

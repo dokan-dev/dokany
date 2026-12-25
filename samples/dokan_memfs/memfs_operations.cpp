@@ -171,18 +171,18 @@ static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR file_name,
 static void DOKAN_CALLBACK memfs_closefile(LPCWSTR file_name,
                                            PDOKAN_FILE_INFO dokan_file_info) {
   spdlog::info(L"CloseFile: {}", file_name);
-  open_handle* handle = get_open_handle(dokan_file_info);
+  // Re-adopt the open_handle released into Context by memfs_createfile.
+  std::unique_ptr<open_handle> handle(get_open_handle(dokan_file_info));
   if (handle == nullptr) {
     return;
   }
+  dokan_file_info->Context = 0;
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs != nullptr) {
     // Idempotent fallback in case CloseFile runs after abnormal teardown
     // without a prior Cleanup.
-    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0);
+    fs->cleanup_handle(handle.get(), dokan_file_info->DeletePending != 0);
   }
-  delete handle;
-  dokan_file_info->Context = 0;
 }
 
 // ReadFile contract: reads from the pinned stream; on non-PagingIo reads that
@@ -196,8 +196,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_readfile(
     return STATUS_INVALID_HANDLE;
   }
   const bool paging_io = dokan_file_info->PagingIo != 0;
-  const NTSTATUS status =
-      handle->stream->read(buffer, buffer_length, offset, read_length);
+  const NTSTATUS status = handle->stream->read(
+      static_cast<uint8_t *>(buffer), buffer_length, offset, read_length);
   const DWORD bytes_read = read_length != nullptr ? *read_length : 0;
   if (status == STATUS_SUCCESS && !paging_io && bytes_read > 0) {
     fs_filenodes *fs = get_fs(dokan_file_info);
@@ -225,7 +225,7 @@ memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
   }
   const bool paging_io = dokan_file_info->PagingIo != 0;
   const NTSTATUS status = handle->stream->write(
-      buffer, number_of_bytes_to_write, offset,
+      static_cast<const uint8_t *>(buffer), number_of_bytes_to_write, offset,
       dokan_file_info->WriteToEndOfFile != 0, paging_io,
       get_allocation_unit_size(dokan_file_info), number_of_bytes_written);
   const DWORD bytes_written =
@@ -614,7 +614,7 @@ memfs_findstreams(LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
   return STATUS_SUCCESS;
 }
 
-static DOKAN_OPERATIONS make_memfs_operations() {
+DOKAN_OPERATIONS make_memfs_operations() {
   DOKAN_OPERATIONS ops{};
   ops.ZwCreateFile = memfs_createfile;
   ops.Cleanup = memfs_cleanup;
@@ -642,7 +642,5 @@ static DOKAN_OPERATIONS make_memfs_operations() {
   ops.FindStreams = memfs_findstreams;
   return ops;
 }
-
-DOKAN_OPERATIONS memfs_operations = make_memfs_operations();
 
 }  // namespace memfs
