@@ -134,10 +134,13 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   required buffer size to the caller.
 - **Fail-Closed Caller Impersonation (`/p`):**
   Because `DokanOpenRequestorToken` is valid only during `IRP_MJ_CREATE`,
-  `MirrorCreateFile` captures the live requestor token in `ctx->OpenerToken`
-  (kept immutable until `MirrorCloseFile`), the backing `VolumeSerialNumber` +
-  128-bit `FileId` (`FileIdInformation`, class 59), and real NTFS-granted
-  rights (`FileAccessInformation`, class 8, used to classify `ctx->ExecuteOnly`).
+  `MirrorCreateFile` captures the effective-only requestor token snapshot in
+  `ctx->OpenerToken` (kept immutable until `MirrorCloseFile`), the backing
+  `VolumeSerialNumber` + 128-bit `FileId` (`FileIdInformation`, class 59), and
+  real NTFS-granted rights (`FileAccessInformation`, class 8, used to classify
+  `ctx->ExecuteOnly`). Without `SeImpersonatePrivilege`, opens from other users,
+  other logon or terminal sessions, or higher-privilege callers receive
+  `SecurityIdentification` tokens and fail closed with `STATUS_ACCESS_DENIED`.
   `MirrorCreateFile`, `MirrorSetFileSecurity`, `MirrorMoveFile`,
   `MirrorGetFileInformation` (`FileStatInformation.EffectiveAccess`), and all
   transient opens wrap backing operations in scoped `MirrorBeginImpersonation` /

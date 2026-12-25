@@ -36,12 +36,13 @@ namespace memfs {
 struct open_context {
   const create_request &req;
   const parsed_path &parsed;
-  // Borrowed SecurityImpersonation duplicate owned by open_or_create's stack
-  // frame; valid for the duration of this call only.
+  // Borrowed TokenImpersonation handle (at least SecurityIdentification) owned
+  // by open_or_create's stack frame; valid for the duration of this call only.
   HANDLE imp_token = nullptr;
   bool bypass_traverse = false;
-  // Live requestor token from DokanOpenRequestorToken; moved into open_handle
-  // by acquire_open_handle_locked on success, otherwise closed when ctx ends.
+  // Requestor token snapshot from DokanOpenRequestorToken; moved into
+  // open_handle by acquire_open_handle_locked on success, otherwise closed when
+  // ctx ends.
   scoped_handle opener_token;
   bool *is_directory_out = nullptr;
   std::unique_ptr<open_handle> *handle_out = nullptr;

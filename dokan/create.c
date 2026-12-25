@@ -159,10 +159,10 @@ static BOOL DokanGetManageVolumePrivilegeLuid(PLUID Luid) {
 
 // Capture whether the caller's token holds enabled SeManageVolumePrivilege at
 // create time (required by FileValidDataLengthInformation per [MS-FSA]).
-// Rejects impersonation tokens below SecurityImpersonation and inspects
-// TokenPrivileges via GetTokenInformation rather than PrivilegeCheck, because
-// FSCTL_GET_ACCESS_TOKEN returns a TokenPrimary handle for non-impersonating
-// callers.
+// FSCTL_GET_ACCESS_TOKEN rejects requestors whose own thread token is below
+// SecurityImpersonation and returns an effective-only TokenImpersonation
+// duplicate. The identification tier still supports querying TokenPrivileges,
+// so accept SecurityIdentification and above.
 static BOOLEAN DokanCaptureManageVolumePrivilege(PDOKAN_IO_EVENT IoEvent) {
   LUID manageVolLuid;
   if (!DokanGetManageVolumePrivilegeLuid(&manageVolLuid)) {
@@ -190,7 +190,7 @@ static BOOLEAN DokanCaptureManageVolumePrivilege(PDOKAN_IO_EVENT IoEvent) {
     DWORD impLen = 0;
     if (!GetTokenInformation(token, TokenImpersonationLevel, &impLevel,
                              sizeof(impLevel), &impLen) ||
-        impLevel < SecurityImpersonation) {
+        impLevel < SecurityIdentification) {
       goto cleanup;
     }
   }

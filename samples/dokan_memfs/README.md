@@ -30,14 +30,18 @@ Dokan integration plumbing from the in-memory storage engine:
 
 ### 2. In-Memory Store & NTFS Semantics (Replace for Custom Backends)
 
+<!-- markdownlint-disable MD013 -->
+
 | File | Responsibility |
 | :--- | :--- |
 | `memfs_helper.h` / `memfs_helper.cpp` | Strict NT path and stream parser (`::$DATA`, `:name:$DATA`, `::$INDEX_ALLOCATION`, `:$I30:$INDEX_ALLOCATION`, internal NTFS attribute rejection), component validation (`<= 255` UTF-16 code units), and 1:1 `$UpCase` folding via dynamically resolved `ntdll!RtlUpcaseUnicodeChar` (no `ntdll.lib` dependency). |
-| `memfs_security.h` / `memfs_security.cpp` | Move-only `scoped_handle`, on-demand `DuplicateTokenEx` impersonation helper, privilege checks, `security_descriptor` backed by `CreatePrivateObjectSecurityEx` / `GetPrivateObjectSecurity` / `SetPrivateObjectSecurityEx` / `DestroyPrivateObjectSecurity`, `AccessCheck` evaluation, owner-assignability validation, and root descriptor initialization. |
-| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, four independent timestamps including `ChangeTime`, persistent security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context (retaining live `opener_token`, `granted_access`, backup-intent flag, and per-handle timestamp freeze mask). |
+| `memfs_security.h` / `memfs_security.cpp` | Move-only `scoped_handle`, impersonation-token handle helper (`DuplicateHandle` for `TokenImpersonation`, `DuplicateTokenEx` for `TokenPrimary`), privilege checks, `security_descriptor` backed by `CreatePrivateObjectSecurityEx` / `GetPrivateObjectSecurity` / `SetPrivateObjectSecurityEx` / `DestroyPrivateObjectSecurity`, `AccessCheck` evaluation, owner-assignability validation, and root descriptor initialization. |
+| `filenode.h` / `filenode.cpp` | Unified `filenode` (MFT-level metadata, four independent timestamps including `ChangeTime`, persistent security descriptor, flat `children` map, streams map), `file_stream` (per-stream byte vector, independent `AllocationSize`, monotonic `ValidDataLength`, `share_access_table`), shared attribute normalization helpers, and `open_handle` handle context (retaining `opener_token` snapshot, `granted_access`, backup-intent flag, and per-handle timestamp freeze mask). |
 | `filenodes.h` / `filenodes.cpp` | `fs_filenodes` directory tree topology: flat `children` map keyed by `$UpCase(name)` on default case-insensitive mounts or exact `name` on `/b` case-sensitive mounts, `FILE_TRAVERSE` ancestor checking, startup registry policy readers, bounded metadata tunneling cache under `tree_mutex_`, tree-lock-free fast-path cleanup, disposition flags, and directory/stream enumeration snapshots. |
 | `filenodes_create.cpp` | `fs_filenodes::open_or_create` path resolution, `AccessCheck` and privilege enforcement, child security descriptor inheritance, create/open disposition and read-only enforcement, share-access acquisition, and new file/directory/ADS creation. |
 | `filenodes_move.cpp` | `fs_filenodes::move`: `DELETE` / `FILE_ADD_*` / `FILE_DELETE_CHILD` access enforcement plus node rename and stream rename state machines (see [Rename Semantics](#rename-semantics-movefile)). |
+
+<!-- markdownlint-enable MD013 -->
 
 Include hierarchy (strictly acyclic):
 
@@ -272,18 +276,22 @@ owning `filenode`'s descriptor.
 
 - **Requestor Token Discipline:** `memfs_createfile` calls
   `DokanOpenRequestorToken` before acquiring any store lock and fails closed
-  with `STATUS_ACCESS_DENIED` if the token cannot be opened. The live token
-  handle is owned by `open_handle::opener_token` (RAII `scoped_handle`, closed
-  in `~open_handle` / `CloseFile` and on every error path). Before calling
-  Win32 security APIs (`AccessCheck`, `CreatePrivateObjectSecurityEx`,
-  `SetPrivateObjectSecurityEx`, `PrivilegeCheck`), `memfs` duplicates the live
-  token on demand via `DuplicateTokenEx(..., SecurityImpersonation,
-  TokenImpersonation, ...)` outside store locks so both primary caller tokens
-  and post-open privilege adjustments (such as disabling `SeRestorePrivilege`
-  after opening a handle) are reflected accurately. Because Dokan exposes
-  `DokanOpenRequestorToken` only during `ZwCreateFile`, later-operation checks
-  (`MoveFile`, `SetFileSecurity`, `GetFileInformation`) evaluate that opener
-  token rather than a separate later-caller subject context.
+  with `STATUS_ACCESS_DENIED` if the token cannot be opened. The returned
+  effective-only `TokenImpersonation` snapshot handle is owned by
+  `open_handle::opener_token` (RAII `scoped_handle`, closed in `~open_handle` /
+  `CloseFile` and on every error path). Before calling Win32 security APIs
+  (`AccessCheck`, `CreatePrivateObjectSecurityEx`, `SetPrivateObjectSecurityEx`,
+  `PrivilegeCheck`), `duplicate_to_impersonation_token` copies
+  `TokenImpersonation` handles (at `SecurityIdentification` or higher) via
+  `DuplicateHandle(..., DUPLICATE_SAME_ACCESS)` outside store locks, so
+  identification-tier tokens without `TOKEN_DUPLICATE` work on unprivileged
+  mounts; `TokenPrimary` handles (such as the process token used for root
+  initialization) are duplicated to `SecurityIdentification` with `TOKEN_QUERY`
+  via `DuplicateTokenEx`. Because
+  `DokanOpenRequestorToken` returns an open-time snapshot and is available only
+  during `ZwCreateFile`, later-operation checks (`MoveFile`, `SetFileSecurity`,
+  `GetFileInformation`) evaluate that open-time snapshot rather than a later
+  caller's subject context or post-open `AdjustTokenPrivileges` changes.
 - **Root Descriptor & Child Inheritance:** The volume root `\` is initialized
   at startup from a duplicated process impersonation token with the protected
   NTFS data-volume-root DACL (`BA: FA`, `SY: FA`, `AU: 0x1301bf`,
@@ -311,7 +319,7 @@ Access enforcement rules (`[MS-FSA]` 2.1.5.1, 2.1.5.14, 2.1.5.15.12, 2.1.5.17):
 | Delete Disposition (`SetFileDisposition`) | Handle must hold `DELETE` in `granted_access`. | `STATUS_ACCESS_DENIED` |
 | Node / Stream Rename (`MoveFile`) | Source handle must hold `DELETE`. Non-in-place node moves require `FILE_ADD_FILE` / `FILE_ADD_SUBDIRECTORY` on destination parent, and replacing an existing file requires `DELETE` on the target or `FILE_DELETE_CHILD` on the destination parent; replacing a read-only target with `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` also requires `FILE_WRITE_ATTRIBUTES` on the target (each bypassed by `SeRestorePrivilege` + backup intent). Stream renames do not re-traverse ancestor directories (`[MS-FSA]` 2.1.5.15.12.1). | `STATUS_ACCESS_DENIED` |
 | `GetFileSecurity` / `SetFileSecurity` | Enforces handle `granted_access` (`READ_CONTROL` for owner/group/DACL/label/attribute/scope queries; `WRITE_DAC` for DACL/attribute/scope updates; `WRITE_OWNER` for owner/group/label updates; `ACCESS_SYSTEM_SECURITY` for SACL). `OWNER_SECURITY_INFORMATION` additionally requires the new owner SID to match `TokenUser`, an enabled `SE_GROUP_OWNER` group in `TokenGroups`, or enabled `SeRestorePrivilege`; `LABEL_SECURITY_INFORMATION` enforces `SeRelabelPrivilege` for labels above the caller's integrity level. | `STATUS_ACCESS_DENIED` / `STATUS_INVALID_OWNER` / `STATUS_INVALID_LABEL` |
-| `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...) \| handle->granted_access` against a fresh impersonation duplicate of `open_handle::opener_token` (ORing `granted_access` avoids reporting `0`, which `dokan3.dll` maps to `FILE_ALL_ACCESS`). | *(reported in `FileStat*`)* |
+| `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...) \| handle->granted_access` against a duplicated handle to `open_handle::opener_token` (ORing `granted_access` avoids reporting `0`, which `dokan3.dll` maps to `FILE_ALL_ACCESS`). | *(reported in `FileStat*`)* |
 
 <!-- markdownlint-enable MD013 -->
 

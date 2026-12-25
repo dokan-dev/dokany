@@ -386,21 +386,46 @@ void sync_acl_control_bits(PSECURITY_DESCRIPTOR target_sd,
 
 }  // namespace
 
-NTSTATUS duplicate_to_impersonation_token(HANDLE live_token,
+NTSTATUS duplicate_to_impersonation_token(HANDLE source_token,
                                           scoped_handle *imp_token_out) {
   if (imp_token_out == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
   imp_token_out->reset();
-  if (live_token == nullptr || live_token == INVALID_HANDLE_VALUE) {
+  if (source_token == nullptr || source_token == INVALID_HANDLE_VALUE) {
     return STATUS_ACCESS_DENIED;
   }
-  HANDLE dup = nullptr;
-  if (!DuplicateTokenEx(
-          live_token, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
-          nullptr, SecurityImpersonation, TokenImpersonation, &dup)) {
+
+  TOKEN_TYPE token_type = TokenPrimary;
+  DWORD returned = 0;
+  if (!GetTokenInformation(source_token, TokenType, &token_type,
+                           sizeof(token_type), &returned)) {
     return win32_error_to_failure_status(GetLastError());
   }
+
+  HANDLE dup = nullptr;
+  if (token_type == TokenImpersonation) {
+    SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+    if (!GetTokenInformation(source_token, TokenImpersonationLevel, &level,
+                             sizeof(level), &returned)) {
+      return win32_error_to_failure_status(GetLastError());
+    }
+    if (level < SecurityIdentification) {
+      return STATUS_BAD_IMPERSONATION_LEVEL;
+    }
+    // Identification-tier tokens from DokanOpenRequestorToken omit
+    // TOKEN_DUPLICATE, so duplicate the handle with DUPLICATE_SAME_ACCESS.
+    const HANDLE self = GetCurrentProcess();
+    if (!DuplicateHandle(self, source_token, self, &dup, 0,
+                         /*bInheritHandle=*/FALSE, DUPLICATE_SAME_ACCESS)) {
+      return win32_error_to_failure_status(GetLastError());
+    }
+  } else if (!DuplicateTokenEx(source_token, TOKEN_QUERY, nullptr,
+                               SecurityIdentification, TokenImpersonation,
+                               &dup)) {
+    return win32_error_to_failure_status(GetLastError());
+  }
+
   imp_token_out->reset(dup);
   return STATUS_SUCCESS;
 }
