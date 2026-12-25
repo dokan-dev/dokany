@@ -1098,8 +1098,8 @@ VOID DokanRegisterAsyncCreateFailure(__in PREQUEST_CONTEXT RequestContext,
 
 #define DOKAN_DEFERRED_RENAME_LOCK_ATTEMPTS 8u
 
-// Completes a POSIX node-replacing rename whose live target (or watched
-// directory-index alias) MainResource was contended on the IPC pull thread.
+// Completes a POSIX node-replacing rename whose source, live target, or watched
+// directory-index alias MainResource was contended on the IPC pull thread.
 // Waits on the pinned contended FCB with NO Vcb->Resource held so batched or
 // single-threaded FileStandardInformation (and failed-create) completions can
 // make progress without deadlock.

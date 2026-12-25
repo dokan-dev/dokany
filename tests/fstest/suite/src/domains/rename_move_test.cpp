@@ -175,11 +175,13 @@ NTSTATUS QueryNotifyChangeStatus(HANDLE dir_handle, DWORD timeout_ms) {
   if (ntdll == nullptr) {
     return STATUS_DLL_NOT_FOUND;
   }
-  const auto fn = reinterpret_cast<FnNtNotifyChangeDirectoryFile>(
-      ::GetProcAddress(ntdll, "NtNotifyChangeDirectoryFile"));
-  if (fn == nullptr) {
+  FARPROC proc = ::GetProcAddress(ntdll, "NtNotifyChangeDirectoryFile");
+  if (proc == nullptr) {
     return STATUS_ENTRYPOINT_NOT_FOUND;
   }
+  FnNtNotifyChangeDirectoryFile fn = nullptr;
+  static_assert(sizeof(fn) == sizeof(proc));
+  std::memcpy(&fn, &proc, sizeof(fn));
   core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   if (!ev.valid()) {
     return STATUS_INSUFFICIENT_RESOURCES;

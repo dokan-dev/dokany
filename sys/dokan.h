@@ -1765,9 +1765,10 @@ _IRQL_requires_max_(DISPATCH_LEVEL) VOID
         __inout PDokanDCB Dcb, __in LARGE_INTEGER NowTicks,
         __inout PLIST_ENTRY ExpiredList);
 
-// Dispatches expired orphan POSIX renames onto their pre-allocated work items
-// so destination RenameOutcomeUnknown latching and fence release run off
-// DokanTimeoutThread at PASSIVE_LEVEL.
+// Dispatches expired or committed late-reply orphan POSIX renames onto their
+// pre-allocated work items so destination RenameOutcomeUnknown latching and
+// fence release run off DokanTimeoutThread and DokanCompleteIrp at
+// PASSIVE_LEVEL.
 _IRQL_requires_max_(APC_LEVEL) VOID
     DokanQueueExpiredOrphanPosixRenames(__inout PLIST_ENTRY ExpiredList);
 
@@ -1885,7 +1886,7 @@ VOID DokanCompleteSetInformation(__in PREQUEST_CONTEXT RequestContext,
                                  __in PEVENT_INFORMATION EventInfo);
 
 // Attempts to complete an IRP_MJ_SET_INFORMATION without blocking on a
-// contended live POSIX-replace target (or watched directory-index alias)
+// contended POSIX-replace source, live target, or watched directory-index alias
 // MainResource while holding Vcb->Resource RW. Returns FALSE with a pinned
 // *OutContendedFcb (and DOKAN_PENDING_RENAME still staged on the IRP) when the
 // caller must wait on *OutContendedFcb outside Vcb->Resource and retry. When

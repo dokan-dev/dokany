@@ -213,8 +213,9 @@ VOID DokanMarkRenameTargetOutcomeUnknown(__in PDokanVCB Vcb,
 //   2. Evicts any GC-queued conflicting FCB (removing it from
 //      Vcb->FcbGarbageList and Vcb->FcbTable) or detaches any live conflicting
 //      FCB currently occupying NewFileName in Vcb->FcbTable under that
-//      conflicting FCB's exclusive MainResource (leaving its AVL slot for
-//      in-place replacement by DokanRenameFcb).
+//      conflicting FCB's exclusive MainResource (removing it from
+//      Vcb->FcbTable when MarkTargetPosixUnlinked is TRUE, or leaving its AVL
+//      slot for in-place replacement by DokanRenameFcb otherwise).
 // Must be called at PASSIVE_LEVEL with Vcb->Resource held exclusively and NO
 // FCB locks held so single-FCB lock ordering (Vcb->Resource -> single
 // Fcb->MainResource) is strictly preserved, keeping
