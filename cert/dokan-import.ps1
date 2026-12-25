@@ -12,7 +12,10 @@ Try
 {
 	$securebootUEFI = confirm-securebootUEFI
 }
-Catch { }
+Catch
+{
+	Write-Warning "Unable to query UEFI Secure Boot status (continuing): $($_.Exception.Message)"
+}
 
 if ($securebootUEFI) 
 {

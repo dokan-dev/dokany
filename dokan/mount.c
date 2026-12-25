@@ -693,7 +693,7 @@ VOID CALLBACK DokanBroadcastCallback(PTP_CALLBACK_INSTANCE Instance,
   HMODULE self = NULL;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         (LPCWSTR)DokanBroadcastCallback, &self)) {
+                         (LPCWSTR)&DokanBroadcastCallback, &self)) {
     FreeLibraryWhenCallbackReturns(Instance, self);
   }
 
@@ -769,7 +769,7 @@ VOID DokanBroadcastLink(PDOKAN_INSTANCE DokanInstance, BOOL bRemoved) {
 
     HMODULE self = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                            (LPCWSTR)DokanBroadcastCallback, &self)) {
+                            (LPCWSTR)&DokanBroadcastCallback, &self)) {
       DWORD lastError = GetLastError();
       DbgPrintW(L"Dokan Error: GetModuleHandleEx() has returned error code "
                 L"%u.\n",
