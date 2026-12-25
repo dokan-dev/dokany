@@ -158,8 +158,15 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
   `run_vm_tests.sh` collects the newest non-empty `C:\Windows\Minidump\*.dmp`
   as `MINIDUMP.DMP.7z` (analyzed by `analyze_crash_dumps.ps1` as a fallback,
   though `crash-selftest` still requires `MEMORY.DMP`) and logs `C:` free space,
-  pagefile usage, `CrashControl` values, and recent dump-related `System`
-  events.
+  pagefile usage, `CrashControl` (including `LastCrashdump`) and
+  `Memory Management` values, minidump and `DumpStack.log*` state, and recent
+  dump-related `System` (with `Kernel-Power` 41 `EventData`) and
+  `Microsoft-Windows-Crashdump/Operational` events. `run_guest_tests.ps1` also
+  logs loaded kernel module base addresses (plus on-disk PE `SizeOfImage` and
+  `TimeDateStamp`) after installing Dokan, and a delta after
+  `dokan_driver_test.exe`, so a dumpless `HV crash parameters:` RIP can still be
+  mapped to a driver (a crash inside `UnloadSuite` after it reloads
+  `dokan3.sys` predates the delta, so its logged base may be stale).
 - **Hang:** if a shard exceeds its wall-clock timeout (`GUEST_TEST_TIMEOUT`, default 1800s) or
   produces no SSH output for `GUEST_IDLE_TIMEOUT` (default 300s), or SSH stops answering while the VM
   still runs, the host captures pre-NMI QEMU monitor diagnostics and injects an NMI through the QEMU

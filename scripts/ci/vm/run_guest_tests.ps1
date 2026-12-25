@@ -674,12 +674,82 @@ function Import-GuestNativeHelpers {
     param(
         [string]$Path = (Join-Path -Path $PSScriptRoot -ChildPath 'GuestNativeHelpers.cs')
     )
-    if (-not ('TokenPrivileges' -as [type]) -or -not ('CrashTrigger' -as [type])) {
+    if (-not ('TokenPrivileges' -as [type]) -or
+        -not ('CrashTrigger' -as [type]) -or
+        -not ('KernelModules' -as [type]) -or
+        -not ('PrivilegeRestoreException' -as [type])) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             throw "Guest native helper source not found at $Path."
         }
         Add-Type -LiteralPath $Path
     }
+}
+
+function Test-IsPrivilegeRestoreException {
+    param(
+        [AllowNull()][System.Exception]$Exception
+    )
+    $restoreType = 'PrivilegeRestoreException' -as [type]
+    if ($null -eq $restoreType) {
+        return $false
+    }
+    $cur = $Exception
+    while ($null -ne $cur) {
+        if ($cur -is $restoreType) {
+            return $true
+        }
+        $cur = $cur.InnerException
+    }
+    return $false
+}
+
+function Write-KernelModuleSnapshot {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [AllowEmptyCollection()][string[]]$Previous = @(),
+        [scriptblock]$GetModules = { [KernelModules]::GetLoadedModules() },
+        [scriptblock]$WriteLine = { param([string]$Line) Write-Host $Line }
+    )
+    $current = @()
+    try {
+        $current = @(& $GetModules | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } catch {
+        # Never swallow a failed privilege restore: subsequent sample tests
+        # inherit this process token and require the normalized privilege set.
+        if (Test-IsPrivilegeRestoreException -Exception $_.Exception) {
+            throw
+        }
+        Write-Warning "Failed to capture kernel module snapshot ($Label): $($_.Exception.Message)"
+        return $Previous
+    }
+    if ($current.Count -eq 0) {
+        Write-Warning "Kernel module snapshot ($Label) returned zero entries."
+        return $Previous
+    }
+    if ($Previous.Count -eq 0) {
+        & $WriteLine "=== Loaded kernel modules ($Label, count=$($current.Count)) ==="
+        & $WriteLine 'Base               Size       Timestamp  Name Path'
+        foreach ($line in $current) {
+            & $WriteLine $line
+        }
+        return $current
+    }
+    $prevSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($line in $Previous) { [void]$prevSet.Add($line) }
+    $currSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($line in $current) { [void]$currSet.Add($line) }
+    $removed = @($Previous | Where-Object { -not $currSet.Contains($_) })
+    $added = @($current | Where-Object { -not $prevSet.Contains($_) })
+    if ($removed.Count -eq 0 -and $added.Count -eq 0) {
+        & $WriteLine "=== Loaded kernel modules ($Label): unchanged (count=$($current.Count)) ==="
+        return $current
+    }
+    & $WriteLine "=== Loaded kernel modules delta ($Label, -$($removed.Count)/+$($added.Count), count=$($current.Count)) ==="
+    foreach ($line in $removed) { & $WriteLine "- $line" }
+    foreach ($line in $added) { & $WriteLine "+ $line" }
+    return $current
 }
 
 function Assert-NoBugCheck {
@@ -740,6 +810,11 @@ try {
         Assert-DriverVerifierSettings -QuerySettingsOutput $verifierSettings -RequiredMask $verifierCfg.RequiredMask -RequiredRuleClasses $verifierCfg.RequiredRuleClasses
     }
 
+    # Record loaded kernel module bases before tests or self-test crashes so a
+    # Hyper-V crash MSR RIP can be mapped to a driver even when no dump is saved.
+    Import-GuestNativeHelpers
+    $kernelModules = @(Write-KernelModuleSnapshot -Label 'post-install')
+
     if ($SimulateHang) {
         Write-Host '=== Self-test: blocking so the host detects a hang and injects an NMI ===' -ForegroundColor Yellow
         Start-Sleep -Seconds 3600
@@ -747,7 +822,9 @@ try {
     }
     if ($SimulateBugCheck) {
         Write-Host '=== Self-test: raising BugCheck 0xDEADDEAD ===' -ForegroundColor Yellow
-        Import-GuestNativeHelpers
+        # Let the Session 0 trampoline (400 ms poll) stream the module map before crashing.
+        [Console]::Out.Flush()
+        Start-Sleep -Seconds 1
         [CrashTrigger]::BugCheck()
         throw 'NtRaiseHardError returned without crashing the system.'
     }
@@ -756,7 +833,6 @@ try {
     # SeImpersonate and SeCreateGlobal enabled; all others remain present-but-disabled so tools that
     # need them can re-enable them on demand, while Kernel32 FILE_OPEN_FOR_BACKUP_INTENT never silently
     # bypasses deny DACLs in security tests).
-    Import-GuestNativeHelpers
     $disabledPrivileges = [TokenPrivileges]::DisableAllExcept(@('SeChangeNotifyPrivilege', 'SeImpersonatePrivilege', 'SeCreateGlobalPrivilege'))
     Write-Host "Disabled privileges for the tests: $($disabledPrivileges -join ', ')"
     & whoami.exe /user /priv
@@ -852,6 +928,8 @@ try {
                 }
             }
         }
+        # UnloadSuite reloads dokan3.sys, which can assign a new load base.
+        $kernelModules = @(Write-KernelModuleSnapshot -Label 'post-driver_test' -Previous $kernelModules)
     }
 
     Push-Location 'C:\ci\repo\samples'
