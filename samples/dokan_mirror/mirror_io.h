@@ -58,9 +58,10 @@ THE SOFTWARE.
 typedef struct _MIRROR_HANDLE_CONTEXT {
   SRWLOCK HandleLock;  // Shared by I/O callbacks, exclusive in MirrorCleanup.
   HANDLE Handle;  // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
-  // Live requestor token captured in MirrorCreateFile when /p is enabled
-  // (INVALID_HANDLE_VALUE otherwise). Immutable after creation and closed in
-  // MirrorCloseFile so post-cleanup callbacks can still impersonate safely.
+  // Effective-only requestor token snapshot captured in MirrorCreateFile when
+  // /p is enabled (INVALID_HANDLE_VALUE otherwise). Immutable after creation
+  // and closed in MirrorCloseFile so post-cleanup callbacks can still
+  // impersonate safely.
   HANDLE OpenerToken;
   // Backing NTFS object identity captured on the opened handle in
   // MirrorCreateFile via FileIdInformation. Immutable after creation and used

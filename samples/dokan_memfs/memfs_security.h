@@ -82,10 +82,12 @@ enum class privilege_kind {
   kRelabel,
 };
 
-// Duplicates a live caller token (primary or impersonation) into a fresh
-// SecurityImpersonation token so Win32 security APIs avoid
-// ERROR_NO_IMPERSONATION_TOKEN and reflect post-open privilege adjustments.
-NTSTATUS duplicate_to_impersonation_token(HANDLE live_token,
+// Produces an owned TokenImpersonation handle (at least SecurityIdentification)
+// suitable for AccessCheck, PrivilegeCheck, and Private Object Security APIs.
+// Copies existing TokenImpersonation handles via DuplicateHandle without
+// requiring TOKEN_DUPLICATE (supporting identification-tier requestor tokens),
+// and converts TokenPrimary handles to SecurityIdentification with TOKEN_QUERY.
+NTSTATUS duplicate_to_impersonation_token(HANDLE source_token,
                                           scoped_handle *imp_token_out);
 
 // Returns true if imp_token currently holds privilege enabled.

@@ -84,7 +84,7 @@ ULONG get_allocation_unit_size(PDOKAN_FILE_INFO dokan_file_info) {
 
 }  // namespace
 
-// ZwCreateFile contract: acquires the caller's live requestor token before
+// ZwCreateFile contract: acquires the caller's requestor token snapshot before
 // taking any store lock (failing closed with STATUS_ACCESS_DENIED on failure),
 // delegates access checking, inheritance, and share validation to fs_filenodes,
 // and stores an owned open_handle* in dokan_file_info->Context on every
@@ -562,7 +562,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
 
 // SetFileSecurity contract: enforces handle WRITE_DAC / WRITE_OWNER /
 // ACCESS_SYSTEM_SECURITY, validates OWNER_SECURITY_INFORMATION assignability
-// against a fresh impersonation duplicate of opener_token, updates the node's
+// against a duplicated handle to opener_token, updates the node's
 // persistent descriptor via SetPrivateObjectSecurityEx, and advances unfrozen
 // ChangeTime without modifying LastWriteTime on success.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(

@@ -225,7 +225,7 @@ static void ShowUsage(void) {
           "  /o (use mount manager)\t\t\t Register device to Windows mount manager.\n\t\t\t\t\t\t This enables advanced Windows features like recycle bin and more...\n"
           "  /c (mount for current session only)\t\t Device only visible for current user session.\n"
           "  /n (Network drive with UNC name ex. \\myfs\\fs1) Show device as network device with a UNC name.\n"
-          "  /p (Impersonate Caller User)\t\t\t Impersonate Caller User (fail-closed) for CreateFile, MoveFile, SetFileSecurity, GetFileInformation, and transient opens.\n\t\t\t\t\t\t This option requires administrator rights to work properly.\n"
+          "  /p (Impersonate Caller User)\t\t\t Impersonate Caller User (fail-closed) for CreateFile, MoveFile, SetFileSecurity, GetFileInformation, and transient opens.\n\t\t\t\t\t\t Impersonating other users, other logon/terminal sessions, or higher-privilege callers requires SeImpersonatePrivilege (for example, administrator rights).\n"
           "  /a Allocation unit size (ex. /a 4096)\t\t Allocation Unit Size of the volume (defaults to backing volume cluster size).\n"
           "  /k Sector size (ex. /k 512)\t\t\t Sector Size of the volume (defaults to backing volume sector size).\n"
           "  /f User mode Lock\t\t\t\t Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it.\n"
@@ -573,18 +573,18 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
         L"it\n");
   }
   (void)AddProcessPrivilege(SE_MANAGE_VOLUME_NAME);
+  BOOL hasSeImpersonatePrivilege = FALSE;
   if (g_ImpersonateCallerUser) {
-    (void)AddProcessPrivilege(SE_IMPERSONATE_NAME);
+    hasSeImpersonatePrivilege = AddProcessPrivilege(SE_IMPERSONATE_NAME);
   }
 
-  if (g_ImpersonateCallerUser && !g_HasSeSecurityPrivilege) {
-    fwprintf(
-        stderr,
-        L"[Mirror] Impersonate Caller User requires administrator right to "
-        L"work properly\n"
-        L"\t=> Other users may not use the drive properly\n"
-        L"\t=> Please restart mirror sample with administrator rights to fix "
-        L"it\n");
+  if (g_ImpersonateCallerUser && !hasSeImpersonatePrivilege) {
+    fwprintf(stderr,
+             L"[Mirror] Failed to enable SeImpersonatePrivilege for /p\n"
+             L"\t=> Opens from other users, other logon/terminal sessions, or "
+             L"higher-privilege callers will be denied\n"
+             L"\t=> Restart mirror with SeImpersonatePrivilege (for example, "
+             L"administrator rights) to allow cross-user impersonation\n");
   }
 
   MirrorInitOperations(&dokanOperations);

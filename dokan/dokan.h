@@ -1624,20 +1624,92 @@ ULONG DOKANAPI DokanDriverVersion();
 BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO DokanFileInfo);
 
 /**
- * \brief Get the handle to Access Token.
+ * \brief Open a duplicated impersonation token for the \c ZwCreateFile caller.
  *
- * This method needs be called in \ref DOKAN_OPERATIONS.ZwCreateFile callback.
- * The returned handle grants only read, source-query, impersonation,
- * duplication, and standard read rights (\c TOKEN_QUERY,
- * \c TOKEN_QUERY_SOURCE, \c TOKEN_IMPERSONATE, \c TOKEN_DUPLICATE, and
- * \c READ_CONTROL) and excludes token mutation rights.
- * The caller must call <a
- * href="https://msdn.microsoft.com/en-us/library/windows/desktop/ms724211(v=vs.85).aspx">CloseHandle</a>
- * for the returned handle.
+ * This function must be called inside the \ref DOKAN_OPERATIONS.ZwCreateFile
+ * callback while the create request is still pending. It returns a
+ * non-inheritable handle to a fresh, effective-only (\c EffectiveOnly =
+ * \c TRUE) \c TokenImpersonation duplicate captured at the time of the call.
+ * Disabled privileges are stripped, and later in-place changes to the opener's
+ * live token are not reflected. The driver never returns the opener's live
+ * token or a \c TokenPrimary handle.
  *
- * \param DokanFileInfo \ref DOKAN_FILE_INFO of the operation to extend.
- * \return A handle to the account token for the user on whose behalf the code
- * is running.
+ * Both the filesystem host process's primary token and, when impersonating, the
+ * calling host thread's effective token must satisfy the policy for the
+ * impersonation tier:
+ * - **Impersonation tier** (\c SecurityImpersonation): Returned when each host
+ *   token is either the same token object as the opener's, holds enabled
+ *   \c SeImpersonatePrivilege, or passes a strict same-user check against the
+ *   effective-only snapshot (matching user SID, logon session authentication
+ *   ID, and session ID; host integrity level at least the opener's; no relaxed
+ *   mandatory policy; no newly gained administrator, elevated, UIAccess, or
+ *   sandbox-inert status; opener is not an AppContainer and has no
+ *   \c TokenProcessTrustLevel SID; every privilege present in the
+ *   effective-only opener snapshot and every non-integrity, non-deny-only
+ *   opener group enabled in the host token, with matching \c SE_GROUP_OWNER;
+ *   and host deny-only and mandatory groups preserved, with mandatory groups
+ *   remaining mandatory-and-enabled or deny-only). Grants \c TOKEN_QUERY,
+ *   \c TOKEN_QUERY_SOURCE, \c TOKEN_IMPERSONATE, \c TOKEN_DUPLICATE, and
+ *   \c READ_CONTROL.
+ * - **Identification tier** (\c SecurityIdentification): Returned for all other
+ *   authorized hosts (such as an unprivileged host handling an open from
+ *   another user, another logon or terminal session, or a higher-integrity or
+ *   more-privileged opener). Grants \c TOKEN_QUERY and \c TOKEN_QUERY_SOURCE
+ *   only. Pass this handle directly to \c GetTokenInformation, \c AccessCheck,
+ *   \c PrivilegeCheck, \c CheckTokenMembership,
+ *   \c CreatePrivateObjectSecurityEx, or \c SetPrivateObjectSecurityEx without
+ *   calling \c DuplicateTokenEx.
+ *
+ * Token mutation, primary-assignment, and descriptor-write rights
+ * (\c TOKEN_ADJUST_*, \c TOKEN_ASSIGN_PRIMARY, \c WRITE_DAC, \c WRITE_OWNER,
+ * \c DELETE, \c ACCESS_SYSTEM_SECURITY, and \c SYNCHRONIZE) are withheld. Each
+ * duplicate carries a security descriptor owned by \c SYSTEM with an explicit
+ * DACL (empty on the identification tier; capped to the granted rights on the
+ * impersonation tier) to block widening via \c DuplicateHandle or
+ * \c OpenThreadToken.
+ *
+ * Openers impersonating at \c SecurityDelegation are capped to
+ * \c SecurityImpersonation, and openers impersonating below
+ * \c SecurityImpersonation fail with \c ERROR_BAD_IMPERSONATION_LEVEL. Like
+ * NTFS, the driver does not restrict on the create request's
+ * \c SECURITY_QUALITY_OF_SERVICE (\c SECURITY_SQOS_PRESENT), because
+ * \c FILE_FLAG_OPEN_NO_RECALL and \c FILE_ATTRIBUTE_UNPINNED share bit
+ * \c 0x00100000 with \c SECURITY_SQOS_PRESENT (with \c SECURITY_ANONYMOUS equal
+ * to \c 0) in \c CreateFileW. Sandboxed hosts (restricted, write-restricted,
+ * AppContainer, or below-Medium integrity on either the primary or effective
+ * token), hosts impersonating below \c SecurityImpersonation, and requests
+ * dispatched outside the originating user-mode process fail with
+ * \c ERROR_ACCESS_DENIED.
+ *
+ * **Trust model and kernel-mode handle creation:** The driver duplicates the
+ * opener token using kernel handles and inserts the returned handle into the
+ * verified requesting host process using \c KernelMode access because user-mode
+ * hosts lack \c TOKEN_QUERY on other users' live tokens and the identification
+ * tier's empty DACL blocks new opens. Hosts holding enabled
+ * \c SeImpersonatePrivilege (including elevated Administrators and privileged
+ * services) can receive \c SecurityImpersonation tokens for any principal that
+ * opens the volume, including `NT AUTHORITY\SYSTEM`. On Windows, elevation from
+ * Administrator (or a holder of \c SeImpersonatePrivilege) to \c SYSTEM is
+ * not a security boundary. Custom builds that do not need token export can
+ * compile out \c FSCTL_GET_ACCESS_TOKEN with
+ * \c DOKAN_ENABLE_OPTIONAL_FSCTLS=0; note that the Dokan library also invokes
+ * this FSCTL internally on qualifying write opens when
+ * \ref DOKAN_OPERATIONS.SetValidDataLength is registered, so disabling it
+ * causes \c FileValidDataLengthInformation to fail with
+ * \c STATUS_PRIVILEGE_NOT_HELD before calling that callback.
+ *
+ * **Handle lifetime and errors:** The returned handle remains valid after
+ * \ref DOKAN_OPERATIONS.ZwCreateFile returns until the caller closes it with
+ * <a
+ * href="https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle">CloseHandle</a>.
+ * On failure, this function returns \c INVALID_HANDLE_VALUE and sets
+ * \c GetLastError(). Filesystems that enforce access control or impersonation
+ * must fail closed when \c INVALID_HANDLE_VALUE is returned.
+ *
+ * \param DokanFileInfo \ref DOKAN_FILE_INFO of the active
+ *        \ref DOKAN_OPERATIONS.ZwCreateFile operation.
+ * \return A handle to the duplicated \c TokenImpersonation snapshot for the
+ *         requesting caller, or \c INVALID_HANDLE_VALUE on failure.
  */
 HANDLE DOKANAPI DokanOpenRequestorToken(PDOKAN_FILE_INFO DokanFileInfo);
 

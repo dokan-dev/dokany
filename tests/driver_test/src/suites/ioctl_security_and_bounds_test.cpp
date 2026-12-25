@@ -2310,25 +2310,39 @@ bool QueryTokenIntegrityRid(HANDLE token, DWORD *rid_out) {
   return true;
 }
 
-bool QueryTokenUserSidBytes(HANDLE token, std::vector<uint8_t> *sid_out) {
+bool QueryTokenInfoBuffer(HANDLE token, TOKEN_INFORMATION_CLASS info_class,
+                          DWORD min_needed, DWORD min_alloc,
+                          std::vector<uint8_t> *buf_out) {
   DWORD needed = 0;
-  ::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
-  if (needed < sizeof(TOKEN_USER)) {
+  ::GetTokenInformation(token, info_class, nullptr, 0, &needed);
+  if (needed < min_needed) {
     return false;
   }
-  std::vector<uint8_t> buf(needed, 0u);
-  if (::GetTokenInformation(token, TokenUser, buf.data(), needed, &needed) ==
-      FALSE) {
+  const DWORD alloc = (std::max)(needed, min_alloc);
+  buf_out->assign(alloc, 0u);
+  return ::GetTokenInformation(token, info_class, buf_out->data(), alloc,
+                               &needed) != FALSE;
+}
+
+bool CopyValidSidBytes(PSID sid, std::vector<uint8_t> *sid_out) {
+  if (sid == nullptr || ::IsValidSid(sid) == FALSE) {
+    return false;
+  }
+  const DWORD sid_len = ::GetLengthSid(sid);
+  sid_out->resize(sid_len);
+  std::memcpy(sid_out->data(), sid, sid_len);
+  return true;
+}
+
+bool QueryTokenUserSidBytes(HANDLE token, std::vector<uint8_t> *sid_out) {
+  std::vector<uint8_t> buf;
+  if (!QueryTokenInfoBuffer(token, TokenUser,
+                            static_cast<DWORD>(sizeof(TOKEN_USER)),
+                            static_cast<DWORD>(sizeof(TOKEN_USER)), &buf)) {
     return false;
   }
   const auto *tu = reinterpret_cast<const TOKEN_USER *>(buf.data());
-  if (tu->User.Sid == nullptr || ::IsValidSid(tu->User.Sid) == FALSE) {
-    return false;
-  }
-  const DWORD sid_len = ::GetLengthSid(tu->User.Sid);
-  sid_out->resize(sid_len);
-  std::memcpy(sid_out->data(), tu->User.Sid, sid_len);
-  return true;
+  return CopyValidSidBytes(tu->User.Sid, sid_out);
 }
 
 bool SidBytesEqual(const std::vector<uint8_t> &lhs,
@@ -2340,12 +2354,30 @@ bool SidBytesEqual(const std::vector<uint8_t> &lhs,
                     const_cast<uint8_t *>(rhs.data())) != FALSE;
 }
 
+constexpr ACCESS_MASK kAllowedRequestorTokenRights =
+    TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
+    READ_CONTROL;
+constexpr ACCESS_MASK kRestrictedRequestorTokenRights =
+    TOKEN_QUERY | TOKEN_QUERY_SOURCE;
+
+// Forward declaration for a helper defined later in this file.
+bool CreateNonAdminImpersonateToken(fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out,
+                                    const DWORD *target_session_id,
+                                    bool keep_change_notify);
+
 struct TokenProbeResult {
   std::atomic<bool> invoked{false};
   std::atomic<bool> token_valid{false};
   std::atomic<DWORD> open_err{ERROR_SUCCESS};
   std::atomic<NTSTATUS> query_status{STATUS_UNSUCCESSFUL};
   std::atomic<ACCESS_MASK> granted_access{0};
+  std::atomic<bool> type_ok{false};
+  std::atomic<TOKEN_TYPE> token_type{TokenPrimary};
+  std::atomic<bool> imp_level_ok{false};
+  std::atomic<SECURITY_IMPERSONATION_LEVEL> imp_level{SecurityAnonymous};
+  std::atomic<bool> handle_info_ok{false};
+  std::atomic<DWORD> handle_flags{0};
   std::atomic<bool> impersonate_ok{false};
   std::atomic<DWORD> impersonate_err{ERROR_SUCCESS};
   std::atomic<bool> revert_ok{false};
@@ -2357,52 +2389,86 @@ struct TokenProbeResult {
   std::atomic<bool> user_sid_ok{false};
 };
 
+void PopulateTokenProbe(HANDLE token, TokenProbeResult *probe) {
+  probe->token_valid.store(true, std::memory_order_release);
+
+  const auto access_res = QueryObjectGrantedAccess(token);
+  probe->query_status.store(access_res.status, std::memory_order_release);
+  if (access_res.ok()) {
+    probe->granted_access.store(*access_res.value, std::memory_order_release);
+  }
+
+  DWORD flags = 0;
+  if (::GetHandleInformation(token, &flags) != FALSE) {
+    probe->handle_flags.store(flags, std::memory_order_release);
+    probe->handle_info_ok.store(true, std::memory_order_release);
+  }
+
+  TOKEN_TYPE tok_type = TokenPrimary;
+  DWORD returned = 0;
+  if (::GetTokenInformation(token, TokenType, &tok_type, sizeof(tok_type),
+                            &returned) != FALSE) {
+    probe->token_type.store(tok_type, std::memory_order_release);
+    probe->type_ok.store(true, std::memory_order_release);
+  }
+  if (tok_type == TokenImpersonation) {
+    SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+    if (::GetTokenInformation(token, TokenImpersonationLevel, &level,
+                              sizeof(level), &returned) != FALSE) {
+      probe->imp_level.store(level, std::memory_order_release);
+      probe->imp_level_ok.store(true, std::memory_order_release);
+    }
+  }
+
+  DWORD rid = 0;
+  if (QueryTokenIntegrityRid(token, &rid)) {
+    probe->integrity_rid.store(rid, std::memory_order_release);
+    probe->integrity_ok.store(true, std::memory_order_release);
+  }
+  if (QueryTokenUserSidBytes(token, &probe->user_sid)) {
+    probe->user_sid_ok.store(true, std::memory_order_release);
+  }
+
+  ::SetLastError(ERROR_SUCCESS);
+  if (::ImpersonateLoggedOnUser(token) != FALSE) {
+    probe->impersonate_ok.store(true, std::memory_order_release);
+    probe->revert_ok.store(::RevertToSelf() != FALSE,
+                           std::memory_order_release);
+  } else {
+    probe->impersonate_err.store(::GetLastError(), std::memory_order_release);
+  }
+}
+
 void CaptureRequestorTokenOnCreate(
     const std::shared_ptr<ControllableFs> &fs, const std::wstring &expected_key,
     const std::function<void()> &trigger_open,
     const std::shared_ptr<TokenProbeResult> &probe,
-    const std::function<void(HANDLE)> &extra_probe = {}) {
+    const std::function<void(HANDLE)> &extra_probe = {},
+    const std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)> &open_fn = {}) {
   const DWORD self_pid = ::GetCurrentProcessId();
   ScopedClearHooks clear_hooks{fs};
-  fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key, extra_probe](
-                                 const OpContext &ctx, NTSTATUS *) {
+  fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key, extra_probe,
+                              open_fn](const OpContext &ctx, NTSTATUS *) {
     if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
         ctx.normalized_path != expected_key ||
         probe->invoked.exchange(true, std::memory_order_acq_rel)) {
       return false;
     }
-    ::SetLastError(ERROR_SUCCESS);
-    HANDLE raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
+    DWORD open_err = ERROR_SUCCESS;
+    HANDLE raw_tok = INVALID_HANDLE_VALUE;
+    if (open_fn) {
+      raw_tok = open_fn(ctx.file_info, &open_err);
+    } else {
+      ::SetLastError(ERROR_SUCCESS);
+      raw_tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
+      open_err = ::GetLastError();
+    }
     if (raw_tok == nullptr || raw_tok == INVALID_HANDLE_VALUE) {
-      probe->open_err.store(::GetLastError(), std::memory_order_release);
+      probe->open_err.store(open_err, std::memory_order_release);
       return false;
     }
     fstest::core::UniqueHandle token(raw_tok);
-    probe->token_valid.store(true, std::memory_order_release);
-
-    const auto access_res = QueryObjectGrantedAccess(token.get());
-    probe->query_status.store(access_res.status, std::memory_order_release);
-    if (access_res.ok()) {
-      probe->granted_access.store(*access_res.value, std::memory_order_release);
-    }
-
-    DWORD rid = 0;
-    if (QueryTokenIntegrityRid(token.get(), &rid)) {
-      probe->integrity_rid.store(rid, std::memory_order_release);
-      probe->integrity_ok.store(true, std::memory_order_release);
-    }
-    if (QueryTokenUserSidBytes(token.get(), &probe->user_sid)) {
-      probe->user_sid_ok.store(true, std::memory_order_release);
-    }
-
-    ::SetLastError(ERROR_SUCCESS);
-    if (::ImpersonateLoggedOnUser(token.get()) != FALSE) {
-      probe->impersonate_ok.store(true, std::memory_order_release);
-      probe->revert_ok.store(::RevertToSelf() != FALSE,
-                             std::memory_order_release);
-    } else {
-      probe->impersonate_err.store(::GetLastError(), std::memory_order_release);
-    }
+    PopulateTokenProbe(token.get(), probe.get());
     if (extra_probe) {
       extra_probe(token.get());
     }
@@ -2420,11 +2486,49 @@ void AssertRequestorTokenBasicValid(const TokenProbeResult &probe) {
              probe.open_err.load(std::memory_order_acquire));
   const NTSTATUS q_st = probe.query_status.load(std::memory_order_acquire);
   ASSERT_EQ(q_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(q_st);
+  EXPECT_EQ(probe.granted_access.load(std::memory_order_acquire),
+            kAllowedRequestorTokenRights);
+  ASSERT_TRUE(probe.type_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.token_type.load(std::memory_order_acquire),
+            TokenImpersonation);
+  ASSERT_TRUE(probe.imp_level_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.imp_level.load(std::memory_order_acquire),
+            SecurityImpersonation);
+  ASSERT_TRUE(probe.handle_info_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.handle_flags.load(std::memory_order_acquire) &
+                static_cast<DWORD>(HANDLE_FLAG_INHERIT),
+            0u);
   EXPECT_TRUE(probe.impersonate_ok.load(std::memory_order_acquire))
       << "ImpersonateLoggedOnUser failed: "
       << fstest::core::FormatWin32Error(
              probe.impersonate_err.load(std::memory_order_acquire));
   EXPECT_TRUE(probe.revert_ok.load(std::memory_order_acquire));
+}
+
+void AssertRequestorTokenRestrictedValid(const TokenProbeResult &probe) {
+  ASSERT_TRUE(probe.invoked.load(std::memory_order_acquire))
+      << "kCreate hook never observed probe file";
+  ASSERT_TRUE(probe.token_valid.load(std::memory_order_acquire))
+      << "DokanOpenRequestorToken failed: "
+      << fstest::core::FormatWin32Error(
+             probe.open_err.load(std::memory_order_acquire));
+  const NTSTATUS q_st = probe.query_status.load(std::memory_order_acquire);
+  ASSERT_EQ(q_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(q_st);
+  EXPECT_EQ(probe.granted_access.load(std::memory_order_acquire),
+            kRestrictedRequestorTokenRights);
+  ASSERT_TRUE(probe.type_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.token_type.load(std::memory_order_acquire),
+            TokenImpersonation);
+  ASSERT_TRUE(probe.imp_level_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.imp_level.load(std::memory_order_acquire),
+            SecurityIdentification);
+  ASSERT_TRUE(probe.handle_info_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.handle_flags.load(std::memory_order_acquire) &
+                static_cast<DWORD>(HANDLE_FLAG_INHERIT),
+            0u);
+  EXPECT_FALSE(probe.impersonate_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.impersonate_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_ACCESS_DENIED));
 }
 
 bool OpenProbeReadOnly(const std::wstring &target, std::string *detail_out) {
@@ -2616,13 +2720,12 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
       });
   ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
 
-  // Allowlist only read/impersonation rights (TOKEN_DUPLICATE is permitted
-  // because ImpersonateLoggedOnUser requires TOKEN_QUERY | TOKEN_DUPLICATE on a
-  // primary token), rejecting mutation, ACCESS_SYSTEM_SECURITY, and generic
-  // bits.
+  // Allowlist only the impersonation-tier read/impersonation/duplication mask
+  // (TOKEN_DUPLICATE is kept for existing DuplicateTokenEx callers; token
+  // objects are not waitable so SYNCHRONIZE is excluded alongside mutation,
+  // ACCESS_SYSTEM_SECURITY, and generic bits).
   constexpr ACCESS_MASK kMaxAllowedRequestorTokenRights =
-      TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
-      READ_CONTROL | SYNCHRONIZE;
+      kAllowedRequestorTokenRights;
   const ACCESS_MASK granted =
       probe->granted_access.load(std::memory_order_acquire);
   const ACCESS_MASK leaked = granted & ~kMaxAllowedRequestorTokenRights;
@@ -2642,6 +2745,2333 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenDoesNotGrantMutationRights) {
             static_cast<DWORD>(ERROR_ACCESS_DENIED));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+bool QueryTokenOwnerSidBytes(HANDLE token, std::vector<uint8_t> *sid_out) {
+  std::vector<uint8_t> buf;
+  if (!QueryTokenInfoBuffer(token, TokenOwner,
+                            static_cast<DWORD>(sizeof(TOKEN_OWNER)),
+                            static_cast<DWORD>(sizeof(TOKEN_OWNER)), &buf)) {
+    return false;
+  }
+  const auto *to = reinterpret_cast<const TOKEN_OWNER *>(buf.data());
+  return CopyValidSidBytes(to->Owner, sid_out);
+}
+
+bool MakeWellKnownSidBytes(WELL_KNOWN_SID_TYPE kind,
+                           std::vector<uint8_t> *sid_out) {
+  std::array<BYTE, SECURITY_MAX_SID_SIZE> buf{};
+  DWORD size = static_cast<DWORD>(buf.size());
+  if (::CreateWellKnownSid(kind, nullptr, buf.data(), &size) == FALSE) {
+    return false;
+  }
+  sid_out->assign(buf.begin(), buf.begin() + size);
+  return true;
+}
+
+bool IsCurrentProcessSystem() {
+  fstest::core::UniqueHandle self_tok;
+  std::vector<uint8_t> self_sid;
+  std::vector<uint8_t> sys_sid;
+  return ::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY,
+                            self_tok.put()) != FALSE &&
+         QueryTokenUserSidBytes(self_tok.get(), &self_sid) &&
+         MakeWellKnownSidBytes(WinLocalSystemSid, &sys_sid) &&
+         SidBytesEqual(self_sid, sys_sid);
+}
+
+bool QueryTokenPrivilegesList(HANDLE token,
+                              std::vector<LUID_AND_ATTRIBUTES> *out) {
+  out->clear();
+  std::vector<uint8_t> buf;
+  if (!QueryTokenInfoBuffer(
+          token, TokenPrivileges, static_cast<DWORD>(sizeof(DWORD)),
+          static_cast<DWORD>(sizeof(TOKEN_PRIVILEGES)), &buf)) {
+    return false;
+  }
+  const auto *privs = reinterpret_cast<const TOKEN_PRIVILEGES *>(buf.data());
+  out->assign(privs->Privileges, privs->Privileges + privs->PrivilegeCount);
+  return true;
+}
+
+bool QueryTokenId(HANDLE token, LUID *token_id_out, LUID *auth_id_out) {
+  TOKEN_STATISTICS stats{};
+  DWORD returned = 0;
+  if (::GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats),
+                            &returned) == FALSE) {
+    return false;
+  }
+  if (token_id_out != nullptr) {
+    *token_id_out = stats.TokenId;
+  }
+  if (auth_id_out != nullptr) {
+    *auth_id_out = stats.AuthenticationId;
+  }
+  return true;
+}
+
+bool LuidEqual(const LUID &a, const LUID &b) noexcept {
+  return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+bool SetTokenPrivilegeState(HANDLE token, const wchar_t *name, bool enable,
+                            std::string *error_out) {
+  LUID luid{};
+  if (::LookupPrivilegeValueW(nullptr, name, &luid) == FALSE) {
+    *error_out = "LookupPrivilegeValueW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  TOKEN_PRIVILEGES tp{};
+  tp.PrivilegeCount = 1;
+  tp.Privileges[0].Luid = luid;
+  tp.Privileges[0].Attributes = enable ? SE_PRIVILEGE_ENABLED : 0u;
+  ::SetLastError(ERROR_SUCCESS);
+  if (::AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr,
+                              nullptr) == FALSE ||
+      ::GetLastError() != ERROR_SUCCESS) {
+    *error_out = "AdjustTokenPrivileges failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+bool SetTokenIntegritySid(HANDLE token, const wchar_t *sid_str,
+                          std::string *error_out) {
+  PSID raw_sid = nullptr;
+  if (::ConvertStringSidToSidW(sid_str, &raw_sid) == FALSE) {
+    *error_out = "ConvertStringSidToSidW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const DWORD sid_len = ::GetLengthSid(raw_sid);
+  const DWORD total_len =
+      static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL)) + sid_len;
+  std::vector<uint8_t> buf(total_len, 0u);
+  auto *tml = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(buf.data());
+  uint8_t *dst = buf.data() + sizeof(TOKEN_MANDATORY_LABEL);
+  std::memcpy(dst, raw_sid, sid_len);
+  ::LocalFree(raw_sid);
+  tml->Label.Sid = dst;
+  tml->Label.Attributes = SE_GROUP_INTEGRITY;
+  if (::SetTokenInformation(token, TokenIntegrityLevel, buf.data(),
+                            total_len) == FALSE) {
+    *error_out = "SetTokenInformation(TokenIntegrityLevel) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+// Creates a filtered admin primary token directly from the current process
+// token (preserving ParentTokenId for CreateProcessAsUserW without
+// SeAssignPrimaryTokenPrivilege) and optionally lowers its integrity level.
+bool CreateFilteredAdminTokenWithIl(const wchar_t *il_sid_str,
+                                    fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY |
+                             TOKEN_ADJUST_DEFAULT,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> admin_sid;
+  if (!MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid)) {
+    *error_out = "CreateWellKnownSid(Administrators) failed";
+    return false;
+  }
+  SID_AND_ATTRIBUTES deny_sids[1] = {{admin_sid.data(), 0}};
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(base.get(), DISABLE_MAX_PRIVILEGE,
+                              /*DisableSidCount=*/1, deny_sids,
+                              /*DeletePrivilegeCount=*/0, nullptr,
+                              /*RestrictedSidCount=*/0, nullptr,
+                              &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(filtered) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle filtered(raw);
+  if (il_sid_str != nullptr &&
+      !SetTokenIntegritySid(filtered.get(), il_sid_str, error_out)) {
+    return false;
+  }
+  *token_out = std::move(filtered);
+  return true;
+}
+
+// Creates a launchable primary token (with TOKEN_ASSIGN_PRIMARY) carrying
+// restricting SIDs {BA, WD, BU, RC, self} while retaining
+// BUILTIN\Administrators and SeImpersonatePrivilege. Pass flags=0 for a
+// standard restricted token or WRITE_RESTRICTED for a write-restricted token;
+// both carry restricting SIDs and are rejected as sandboxed callers.
+bool CreateRestrictedPrimaryToken(DWORD flags,
+                                  fstest::core::UniqueHandle *token_out,
+                                  std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  constexpr std::array<WELL_KNOWN_SID_TYPE, 4> kKinds = {
+      WinBuiltinAdministratorsSid,
+      WinWorldSid,
+      WinBuiltinUsersSid,
+      WinRestrictedCodeSid,
+  };
+  std::vector<std::vector<uint8_t>> sids;
+  for (const WELL_KNOWN_SID_TYPE kind : kKinds) {
+    std::vector<uint8_t> sid;
+    if (!MakeWellKnownSidBytes(kind, &sid)) {
+      *error_out = "CreateWellKnownSid failed";
+      return false;
+    }
+    sids.push_back(std::move(sid));
+  }
+  std::vector<uint8_t> self_sid;
+  if (!QueryTokenUserSidBytes(base.get(), &self_sid)) {
+    *error_out = "QueryTokenUserSidBytes failed";
+    return false;
+  }
+  sids.push_back(std::move(self_sid));
+  std::vector<SID_AND_ATTRIBUTES> restrict_sids;
+  restrict_sids.reserve(sids.size());
+  for (auto &sid : sids) {
+    restrict_sids.push_back({sid.data(), 0});
+  }
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(base.get(), flags,
+                              /*DisableSidCount=*/0, nullptr,
+                              /*DeletePrivilegeCount=*/0, nullptr,
+                              static_cast<DWORD>(restrict_sids.size()),
+                              restrict_sids.data(), &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  token_out->reset(raw);
+  return true;
+}
+
+bool DuplicateCurrentProcessToken(TOKEN_TYPE type,
+                                  SECURITY_IMPERSONATION_LEVEL level,
+                                  ACCESS_MASK access,
+                                  fstest::core::UniqueHandle *token_out,
+                                  std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  HANDLE raw = nullptr;
+  if (::DuplicateTokenEx(base.get(), access, nullptr, level, type, &raw) ==
+      FALSE) {
+    *error_out = "DuplicateTokenEx failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  token_out->reset(raw);
+  return true;
+}
+
+bool HasDenyOnlyGroup(HANDLE token, const std::vector<uint8_t> &target_sid) {
+  std::vector<uint8_t> buf;
+  if (!QueryTokenInfoBuffer(token, TokenGroups,
+                            static_cast<DWORD>(sizeof(DWORD)),
+                            static_cast<DWORD>(sizeof(TOKEN_GROUPS)), &buf)) {
+    return false;
+  }
+  const auto *groups = reinterpret_cast<const TOKEN_GROUPS *>(buf.data());
+  for (DWORD i = 0; i < groups->GroupCount; ++i) {
+    const SID_AND_ATTRIBUTES &entry = groups->Groups[i];
+    if (entry.Sid != nullptr &&
+        ::EqualSid(entry.Sid, const_cast<uint8_t *>(target_sid.data())) !=
+            FALSE) {
+      return (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) != 0 &&
+             (entry.Attributes & SE_GROUP_ENABLED) == 0;
+    }
+  }
+  return false;
+}
+
+bool CheckDuplicateHandleWideningDenied(HANDLE token,
+                                        const std::vector<ACCESS_MASK> &masks,
+                                        std::string *detail_out) {
+  const HANDLE self = ::GetCurrentProcess();
+  for (const ACCESS_MASK mask : masks) {
+    HANDLE wide = nullptr;
+    ::SetLastError(ERROR_SUCCESS);
+    if (::DuplicateHandle(self, token, self, &wide, mask,
+                          /*bInheritHandle=*/FALSE, 0) != FALSE) {
+      ::CloseHandle(wide);
+      char buf[64] = {};
+      std::snprintf(buf, sizeof(buf), "DuplicateHandle widened to 0x%08lX",
+                    mask);
+      *detail_out = buf;
+      return false;
+    }
+    const DWORD err = ::GetLastError();
+    if (err != ERROR_ACCESS_DENIED) {
+      char buf[96] = {};
+      std::snprintf(buf, sizeof(buf),
+                    "DuplicateHandle(0x%08lX) unexpected err=%lu", mask, err);
+      *detail_out = buf;
+      return false;
+    }
+  }
+  HANDLE same = nullptr;
+  if (::DuplicateHandle(self, token, self, &same, 0, /*bInheritHandle=*/FALSE,
+                        DUPLICATE_SAME_ACCESS) == FALSE) {
+    *detail_out = "DuplicateHandle(DUPLICATE_SAME_ACCESS) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  ::CloseHandle(same);
+  return true;
+}
+
+// Verifies a restricted-tier SecurityIdentification token (TOKEN_QUERY |
+// TOKEN_QUERY_SOURCE) supports read-only identity and ACL APIs directly while
+// rejecting DuplicateTokenEx and DuplicateHandle widening.
+bool VerifyIdentificationTokenUsable(HANDLE token, std::string *detail_out) {
+  TOKEN_SOURCE source{};
+  DWORD returned = 0;
+  if (::GetTokenInformation(token, TokenSource, &source, sizeof(source),
+                            &returned) == FALSE) {
+    *detail_out = "GetTokenInformation(TokenSource) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> user_sid;
+  if (!QueryTokenUserSidBytes(token, &user_sid)) {
+    *detail_out = "QueryTokenUserSidBytes failed";
+    return false;
+  }
+
+  HANDLE dup = nullptr;
+  ::SetLastError(ERROR_SUCCESS);
+  if (::DuplicateTokenEx(token, TOKEN_QUERY, nullptr, SecurityIdentification,
+                         TokenImpersonation, &dup) != FALSE) {
+    ::CloseHandle(dup);
+    *detail_out = "DuplicateTokenEx unexpectedly succeeded";
+    return false;
+  }
+  if (::GetLastError() != ERROR_ACCESS_DENIED) {
+    *detail_out = "DuplicateTokenEx err=" + std::to_string(::GetLastError());
+    return false;
+  }
+  std::vector<ACCESS_MASK> denied_masks = {TOKEN_IMPERSONATE, TOKEN_DUPLICATE,
+                                           TOKEN_ADJUST_PRIVILEGES,
+                                           TOKEN_ALL_ACCESS};
+  if (!IsCurrentProcessSystem()) {
+    denied_masks.push_back(READ_CONTROL);
+    denied_masks.push_back(WRITE_DAC);
+  }
+  if (!CheckDuplicateHandleWideningDenied(token, denied_masks, detail_out)) {
+    return false;
+  }
+
+  GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                             FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+  auto allow_sd =
+      fstest::core::SddlToSecurityDescriptor(L"O:SYG:SYD:P(A;;FA;;;WD)");
+  auto deny_sd =
+      fstest::core::SddlToSecurityDescriptor(L"O:SYG:SYD:P(D;;FA;;;WD)");
+  if (!allow_sd.ok() || !deny_sd.ok()) {
+    *detail_out = "SddlToSecurityDescriptor failed";
+    return false;
+  }
+  PRIVILEGE_SET ps{};
+  DWORD ps_len = sizeof(ps);
+  ACCESS_MASK granted = 0;
+  BOOL allowed = FALSE;
+  if (::AccessCheck(allow_sd.value->get(), token, FILE_READ_DATA, &mapping, &ps,
+                    &ps_len, &granted, &allowed) == FALSE ||
+      allowed == FALSE) {
+    *detail_out = "AccessCheck(allow) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  ps_len = sizeof(ps);
+  if (::AccessCheck(deny_sd.value->get(), token, FILE_READ_DATA, &mapping, &ps,
+                    &ps_len, &granted, &allowed) == FALSE ||
+      allowed != FALSE) {
+    *detail_out = "AccessCheck(deny) did not deny";
+    return false;
+  }
+
+  LUID change_notify{};
+  if (::LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &change_notify) ==
+      FALSE) {
+    *detail_out = "LookupPrivilegeValueW(SeChangeNotify) failed";
+    return false;
+  }
+  PRIVILEGE_SET check_ps{};
+  check_ps.PrivilegeCount = 1;
+  check_ps.Control = PRIVILEGE_SET_ALL_NECESSARY;
+  check_ps.Privilege[0].Luid = change_notify;
+  BOOL held = FALSE;
+  if (::PrivilegeCheck(token, &check_ps, &held) == FALSE) {
+    *detail_out = "PrivilegeCheck failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (held == FALSE) {
+    *detail_out = "PrivilegeCheck(SeChangeNotifyPrivilege) returned FALSE";
+    return false;
+  }
+
+  std::vector<uint8_t> world_sid;
+  BOOL is_member = FALSE;
+  if (!MakeWellKnownSidBytes(WinWorldSid, &world_sid) ||
+      ::CheckTokenMembership(token, world_sid.data(), &is_member) == FALSE ||
+      is_member == FALSE) {
+    *detail_out = "CheckTokenMembership(Everyone) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+
+  auto parent_sd = fstest::core::SddlToSecurityDescriptor(
+      L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)");
+  if (!parent_sd.ok()) {
+    *detail_out = "SddlToSecurityDescriptor(parent) failed";
+    return false;
+  }
+  PSECURITY_DESCRIPTOR child_sd = nullptr;
+  if (::CreatePrivateObjectSecurityEx(
+          parent_sd.value->get(), nullptr, &child_sd, nullptr,
+          /*IsContainerObject=*/FALSE,
+          SEF_AVOID_PRIVILEGE_CHECK | SEF_DACL_AUTO_INHERIT, token,
+          &mapping) == FALSE) {
+    *detail_out = "CreatePrivateObjectSecurityEx failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const BOOL set_ok = ::SetPrivateObjectSecurityEx(
+      DACL_SECURITY_INFORMATION, allow_sd.value->get(), &child_sd,
+      SEF_AVOID_PRIVILEGE_CHECK | SEF_AVOID_OWNER_CHECK, &mapping, token);
+  const DWORD set_err = ::GetLastError();
+  ::DestroyPrivateObjectSecurity(&child_sd);
+  if (set_ok == FALSE) {
+    *detail_out = "SetPrivateObjectSecurityEx failed: " +
+                  fstest::core::FormatWin32Error(set_err);
+    return false;
+  }
+  return true;
+}
+
+bool VerifyOpenThreadTokenDenied(ACCESS_MASK mask, BOOL open_as_self,
+                                 std::string *detail_out) {
+  HANDLE h = nullptr;
+  ::SetLastError(ERROR_SUCCESS);
+  if (::OpenThreadToken(::GetCurrentThread(), mask, open_as_self, &h) !=
+      FALSE) {
+    ::CloseHandle(h);
+    char buf[96] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "OpenThreadToken(0x%08lX, self=%d) unexpectedly succeeded",
+                  mask, open_as_self);
+    *detail_out = buf;
+    return false;
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_ACCESS_DENIED) {
+    char buf[96] = {};
+    std::snprintf(buf, sizeof(buf), "OpenThreadToken(0x%08lX, self=%d) err=%lu",
+                  mask, open_as_self, err);
+    *detail_out = buf;
+    return false;
+  }
+  return true;
+}
+
+bool VerifyOpenThreadTokenForMode(bool as_self, bool caller_is_system,
+                                  std::string *detail_out) {
+  const BOOL open_as_self = static_cast<BOOL>(as_self);
+  HANDLE q_raw = nullptr;
+  if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY | TOKEN_QUERY_SOURCE,
+                        open_as_self, &q_raw) == FALSE) {
+    *detail_out = "OpenThreadToken(QUERY) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle q(q_raw);
+  if (as_self) {
+    // Guard against SetThreadToken silently degrading an unprivileged host
+    // thread to SecurityIdentification while still returning TRUE.
+    SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+    DWORD returned = 0;
+    if (::GetTokenInformation(q.get(), TokenImpersonationLevel, &level,
+                              sizeof(level), &returned) == FALSE) {
+      *detail_out = "GetTokenInformation(TokenImpersonationLevel) failed: " +
+                    fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    if (level != SecurityImpersonation) {
+      *detail_out = "Thread impersonation silently degraded to level " +
+                    std::to_string(static_cast<int>(level));
+      return false;
+    }
+  }
+  q.reset();
+  if (!VerifyOpenThreadTokenDenied(TOKEN_ADJUST_PRIVILEGES, open_as_self,
+                                   detail_out) ||
+      !VerifyOpenThreadTokenDenied(TOKEN_ASSIGN_PRIMARY, open_as_self,
+                                   detail_out)) {
+    return false;
+  }
+  return caller_is_system ||
+         VerifyOpenThreadTokenDenied(WRITE_DAC, open_as_self, detail_out);
+}
+
+// Verifies OpenThreadToken on an allowed-tier token while impersonating it,
+// including the MAXIMUM_ALLOWED + OpenAsSelf=TRUE save/restore sequence used by
+// nested .NET WindowsIdentity.RunImpersonated calls.
+bool VerifyAllowedTokenThreadDacl(HANDLE token, bool caller_is_system,
+                                  bool expect_imp_denied_as_client,
+                                  std::string *detail_out) {
+  ScopedThreadImpersonation imp;
+  if (!imp.Impersonate(token, detail_out)) {
+    return false;
+  }
+  for (const bool as_self : {true, false}) {
+    if (!VerifyOpenThreadTokenForMode(as_self, caller_is_system, detail_out)) {
+      return false;
+    }
+  }
+  if (expect_imp_denied_as_client &&
+      !VerifyOpenThreadTokenDenied(TOKEN_IMPERSONATE, /*open_as_self=*/FALSE,
+                                   detail_out)) {
+    return false;
+  }
+
+  HANDLE max_raw = nullptr;
+  if (::OpenThreadToken(::GetCurrentThread(), MAXIMUM_ALLOWED,
+                        /*OpenAsSelf=*/TRUE, &max_raw) == FALSE) {
+    *detail_out = "OpenThreadToken(MAXIMUM_ALLOWED, TRUE) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle max_tok(max_raw);
+  const auto ga = QueryObjectGrantedAccess(max_tok.get());
+  if (!ga.ok()) {
+    *detail_out = "QueryObjectGrantedAccess(max_tok) failed";
+    return false;
+  }
+  if (!caller_is_system && *ga.value != kAllowedRequestorTokenRights) {
+    char buf[96] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "OpenThreadToken(MAXIMUM_ALLOWED) granted 0x%08lX",
+                  *ga.value);
+    *detail_out = buf;
+    return false;
+  }
+  imp.Revert();
+  if (::ImpersonateLoggedOnUser(max_tok.get()) == FALSE) {
+    *detail_out = "Re-impersonate from MAXIMUM_ALLOWED handle failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (::RevertToSelf() == FALSE) {
+    *detail_out = "RevertToSelf after re-impersonate failed";
+    return false;
+  }
+  return true;
+}
+
+bool VerifyTokenOwnedBySystem(HANDLE token, std::string *detail_out) {
+  constexpr SECURITY_INFORMATION kInfo =
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+  DWORD needed = 0;
+  ::GetKernelObjectSecurity(token, kInfo, nullptr, 0, &needed);
+  if (needed == 0) {
+    *detail_out = "GetKernelObjectSecurity(size) failed";
+    return false;
+  }
+  std::vector<uint8_t> buf(needed, 0u);
+  if (::GetKernelObjectSecurity(token, kInfo, buf.data(), needed, &needed) ==
+      FALSE) {
+    *detail_out = "GetKernelObjectSecurity failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  PSID owner = nullptr;
+  PSID group = nullptr;
+  BOOL defaulted = FALSE;
+  std::vector<uint8_t> sys_sid;
+  if (!MakeWellKnownSidBytes(WinLocalSystemSid, &sys_sid) ||
+      ::GetSecurityDescriptorOwner(buf.data(), &owner, &defaulted) == FALSE ||
+      ::GetSecurityDescriptorGroup(buf.data(), &group, &defaulted) == FALSE ||
+      owner == nullptr || group == nullptr) {
+    *detail_out = "GetSecurityDescriptorOwner/Group failed";
+    return false;
+  }
+  if (::EqualSid(owner, sys_sid.data()) == FALSE ||
+      ::EqualSid(group, sys_sid.data()) == FALSE) {
+    *detail_out = "Duplicate token owner/group is not LocalSystem";
+    return false;
+  }
+  return true;
+}
+
+bool VerifyEffectiveOnlyStripped(HANDLE token, const LUID &disabled_luid,
+                                 std::string *detail_out) {
+  std::vector<LUID_AND_ATTRIBUTES> privs;
+  if (!QueryTokenPrivilegesList(token, &privs)) {
+    *detail_out = "QueryTokenPrivilegesList failed";
+    return false;
+  }
+  for (const auto &p : privs) {
+    if ((p.Attributes & SE_PRIVILEGE_ENABLED) == 0) {
+      *detail_out = "Returned token retained a disabled privilege";
+      return false;
+    }
+    if (LuidEqual(p.Luid, disabled_luid)) {
+      *detail_out = "Returned token retained explicitly disabled privilege";
+      return false;
+    }
+  }
+  HANDLE dup_raw = nullptr;
+  if (::DuplicateTokenEx(token, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, nullptr,
+                         SecurityImpersonation, TokenImpersonation,
+                         &dup_raw) == FALSE) {
+    *detail_out = "DuplicateTokenEx(TOKEN_ADJUST_PRIVILEGES) failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle dup(dup_raw);
+  TOKEN_PRIVILEGES tp{};
+  tp.PrivilegeCount = 1;
+  tp.Privileges[0].Luid = disabled_luid;
+  tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL ok = ::AdjustTokenPrivileges(dup.get(), FALSE, &tp, sizeof(tp),
+                                          nullptr, nullptr);
+  const DWORD err = ::GetLastError();
+  if (ok != FALSE && err == ERROR_SUCCESS) {
+    *detail_out = "Stripped privilege could be re-enabled on duplicate";
+    return false;
+  }
+  if (err != ERROR_NOT_ALL_ASSIGNED) {
+    *detail_out =
+        "AdjustTokenPrivileges expected ERROR_NOT_ALL_ASSIGNED, got " +
+        std::to_string(err);
+    return false;
+  }
+  return true;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, RequestorTokenSnapshotAndSdHardening) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"TokenSnapVol");
+  fs->SeedFile(L"\\snap_priv.bin", {'p'});
+  fs->SeedFile(L"\\snap_deny.bin", {'d'});
+
+  fstest::core::UniqueHandle self_tok;
+  ASSERT_NE(
+      ::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, self_tok.put()),
+      FALSE);
+  std::vector<uint8_t> self_sid;
+  std::vector<uint8_t> self_owner_sid;
+  std::vector<uint8_t> sys_sid;
+  std::vector<uint8_t> admin_sid;
+  ASSERT_TRUE(QueryTokenUserSidBytes(self_tok.get(), &self_sid));
+  ASSERT_TRUE(QueryTokenOwnerSidBytes(self_tok.get(), &self_owner_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinLocalSystemSid, &sys_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid));
+  const bool self_is_system = SidBytesEqual(self_sid, sys_sid);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // 1. EffectiveOnly strips disabled SeBackupPrivilege, snapshot isolates from
+  //    post-open AdjustTokenPrivileges, SD is SYSTEM-owned, and widening fails.
+  fstest::core::UniqueHandle opener_imp;
+  ASSERT_TRUE(DuplicateCurrentProcessToken(
+      TokenImpersonation, SecurityImpersonation,
+      TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES |
+          TOKEN_DUPLICATE,
+      &opener_imp, &error))
+      << error;
+  ASSERT_TRUE(SetTokenPrivilegeState(opener_imp.get(), SE_BACKUP_NAME,
+                                     /*enable=*/false, &error))
+      << error;
+  LUID backup_luid{};
+  ASSERT_NE(::LookupPrivilegeValueW(nullptr, SE_BACKUP_NAME, &backup_luid),
+            FALSE);
+  LUID opener_token_id{};
+  ASSERT_TRUE(QueryTokenId(opener_imp.get(), &opener_token_id, nullptr));
+
+  auto probe = std::make_shared<TokenProbeResult>();
+  auto saved_dup = std::make_shared<fstest::core::UniqueHandle>();
+  auto check_err = std::make_shared<std::string>();
+  auto check_ok = std::make_shared<std::atomic<bool>>(false);
+  const std::wstring priv_target = mount.Path(L"snap_priv.bin");
+  CaptureRequestorTokenOnCreate(
+      fs, L"\\SNAP_PRIV.BIN",
+      [&] {
+        RunImpersonatedCheck("snap_priv_opener", opener_imp.get(),
+                             /*is_primary=*/false, timeout_ms,
+                             [priv_target](std::string *detail_out) {
+                               return OpenProbeReadOnly(priv_target,
+                                                        detail_out);
+                             });
+      },
+      probe,
+      [opener_token_id, backup_luid, self_is_system, saved_dup, check_err,
+       check_ok](HANDLE token) {
+        std::string detail;
+        LUID dup_id{};
+        if (!QueryTokenId(token, &dup_id, nullptr) ||
+            LuidEqual(dup_id, opener_token_id)) {
+          *check_err = "Returned token matches live opener TokenId";
+          return;
+        }
+        std::vector<ACCESS_MASK> denied_masks = {TOKEN_ADJUST_PRIVILEGES,
+                                                 TOKEN_ASSIGN_PRIMARY,
+                                                 WRITE_OWNER, TOKEN_ALL_ACCESS};
+        if (!self_is_system) {
+          denied_masks.push_back(WRITE_DAC);
+        }
+        if (!VerifyEffectiveOnlyStripped(token, backup_luid, &detail) ||
+            !VerifyTokenOwnedBySystem(token, &detail) ||
+            !CheckDuplicateHandleWideningDenied(token, denied_masks, &detail) ||
+            !VerifyAllowedTokenThreadDacl(token, self_is_system,
+                                          /*expect_imp_denied_as_client=*/false,
+                                          &detail)) {
+          *check_err = detail;
+          return;
+        }
+        HANDLE deleg = nullptr;
+        ::SetLastError(ERROR_SUCCESS);
+        if (::DuplicateTokenEx(token, TOKEN_QUERY, nullptr, SecurityDelegation,
+                               TokenImpersonation, &deleg) != FALSE) {
+          ::CloseHandle(deleg);
+          *check_err = "DuplicateTokenEx upgraded to SecurityDelegation";
+          return;
+        }
+        if (::GetLastError() != ERROR_BAD_IMPERSONATION_LEVEL) {
+          *check_err =
+              "SecurityDelegation err=" + std::to_string(::GetLastError());
+          return;
+        }
+        HANDLE kept = nullptr;
+        if (::DuplicateHandle(::GetCurrentProcess(), token,
+                              ::GetCurrentProcess(), &kept, 0, FALSE,
+                              DUPLICATE_SAME_ACCESS) == FALSE) {
+          *check_err = "DuplicateHandle(keep) failed";
+          return;
+        }
+        saved_dup->reset(kept);
+        check_ok->store(true, std::memory_order_release);
+      });
+  ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  ASSERT_TRUE(check_ok->load(std::memory_order_acquire)) << *check_err;
+
+  // Enabling SeBackupPrivilege on the opener's token after capture must not
+  // appear in the retained snapshot.
+  ASSERT_TRUE(SetTokenPrivilegeState(opener_imp.get(), SE_BACKUP_NAME,
+                                     /*enable=*/true, &error))
+      << error;
+  std::vector<LUID_AND_ATTRIBUTES> after_privs;
+  ASSERT_TRUE(QueryTokenPrivilegesList(saved_dup->get(), &after_privs));
+  for (const auto &p : after_privs) {
+    EXPECT_FALSE(LuidEqual(p.Luid, backup_luid));
+  }
+
+  // 2. Deny-only groups (BUILTIN\Administrators on filtered admin) survive
+  //    EffectiveOnly = TRUE, and OpenThreadToken(TOKEN_IMPERSONATE, FALSE) is
+  //    denied when requestor TokenUser differs from caller TokenOwner.
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered, &error)) << error;
+  std::vector<uint8_t> filtered_sid;
+  ASSERT_TRUE(QueryTokenUserSidBytes(filtered.get(), &filtered_sid));
+  const bool expect_client_imp_denied =
+      !SidBytesEqual(filtered_sid, self_owner_sid);
+  auto deny_probe = std::make_shared<TokenProbeResult>();
+  auto deny_ok = std::make_shared<std::atomic<bool>>(false);
+  auto deny_err = std::make_shared<std::string>();
+  const std::wstring deny_target = mount.Path(L"snap_deny.bin");
+  CaptureRequestorTokenOnCreate(
+      fs, L"\\SNAP_DENY.BIN",
+      [&] {
+        RunImpersonatedCheck("snap_deny_opener", filtered.get(),
+                             /*is_primary=*/true, timeout_ms,
+                             [deny_target](std::string *detail_out) {
+                               return OpenProbeReadOnly(deny_target,
+                                                        detail_out);
+                             });
+      },
+      deny_probe,
+      [admin_sid, self_is_system, expect_client_imp_denied, deny_ok,
+       deny_err](HANDLE token) {
+        if (!HasDenyOnlyGroup(token, admin_sid)) {
+          *deny_err = "Deny-only BUILTIN\\Administrators was not preserved";
+          return;
+        }
+        std::string detail;
+        if (!VerifyAllowedTokenThreadDacl(token, self_is_system,
+                                          expect_client_imp_denied, &detail)) {
+          *deny_err = detail;
+          return;
+        }
+        deny_ok->store(true, std::memory_order_release);
+      });
+  ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*deny_probe));
+  EXPECT_TRUE(deny_ok->load(std::memory_order_acquire)) << *deny_err;
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+NTSTATUS OpenNtPathWithQos(std::wstring_view nt_path, ACCESS_MASK access,
+                           SECURITY_QUALITY_OF_SERVICE *qos,
+                           fstest::core::UniqueHandle *handle_out) {
+  const auto &ntdll = fstest::core::Ntdll();
+  std::wstring storage(nt_path);
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(storage.data(), storage.size());
+  fstest::nt::ObjectAttributes oa =
+      fstest::nt::MakeObjectAttributes(&us, fstest::nt::kObjCaseInsensitive);
+  oa.security_quality_of_service = qos;
+  fstest::nt::IoStatusBlock iosb{};
+  HANDLE raw = nullptr;
+  const NTSTATUS st = ntdll.NtCreateFile(
+      &raw, access, &oa, &iosb, nullptr, FILE_ATTRIBUTE_NORMAL, kShareAll,
+      fstest::nt::kFileOpen, FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+  if (fstest::nt::NtSuccess(st) && handle_out != nullptr) {
+    handle_out->reset(raw);
+  } else if (fstest::nt::NtSuccess(st)) {
+    ::CloseHandle(raw);
+  }
+  return st;
+}
+
+void RunOpenNoRecallAndThreadLevelMatrix(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    DWORD timeout_ms) {
+  static_assert(FILE_FLAG_OPEN_NO_RECALL ==
+                (SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS));
+  auto open_win32 = [&](const wchar_t *name, DWORD flags) {
+    const std::wstring path = mount.Path(name);
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | flags, nullptr));
+    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  };
+
+  // Like NTFS, DokanGetAccessToken ignores IO_SECURITY_CONTEXT.SecurityQos so
+  // FILE_FLAG_OPEN_NO_RECALL (bit-identical to SECURITY_SQOS_PRESENT |
+  // SECURITY_ANONYMOUS) continues to yield a usable token for eligible hosts.
+  struct OpenFlagCase {
+    const wchar_t *name;
+    const wchar_t *key;
+    DWORD flags;
+  };
+  constexpr std::array<OpenFlagCase, 5> kOpenFlagCases = {{
+      {L"qos_default.bin", L"\\QOS_DEFAULT.BIN", 0u},
+      {L"qos_no_recall.bin", L"\\QOS_NO_RECALL.BIN", FILE_FLAG_OPEN_NO_RECALL},
+      {L"qos_id.bin", L"\\QOS_ID.BIN",
+       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION},
+      {L"qos_imp.bin", L"\\QOS_IMP.BIN",
+       SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION},
+      {L"qos_deleg.bin", L"\\QOS_DELEG.BIN",
+       SECURITY_SQOS_PRESENT | SECURITY_DELEGATION},
+  }};
+  for (const OpenFlagCase &tc : kOpenFlagCases) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(tc.name));
+    auto probe = std::make_shared<TokenProbeResult>();
+    CaptureRequestorTokenOnCreate(
+        fs, tc.key, [&] { open_win32(tc.name, tc.flags); }, probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+
+  // Native NtCreateFile with SecurityQos (including Length == 0) is likewise
+  // not restricted on SecurityQos and stays capped at SecurityImpersonation.
+  {
+    const std::wstring nt_anon =
+        fstest::core::VerbatimToNtPath(mount.Path(L"qos_len0_anon.bin"));
+    auto probe = std::make_shared<TokenProbeResult>();
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\QOS_LEN0_ANON.BIN",
+        [&] {
+          SECURITY_QUALITY_OF_SERVICE qos{};
+          qos.Length = 0;
+          qos.ImpersonationLevel = SecurityAnonymous;
+          const NTSTATUS st = OpenNtPathWithQos(
+              nt_anon, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &qos, nullptr);
+          ASSERT_TRUE(fstest::nt::NtSuccess(st))
+              << fstest::core::FormatNtStatus(st);
+        },
+        probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+
+  // Opener impersonating at SecurityDelegation is capped to
+  // SecurityImpersonation.
+  {
+    fstest::core::UniqueHandle deleg_tok;
+    std::string err;
+    ASSERT_TRUE(DuplicateCurrentProcessToken(
+        TokenImpersonation, SecurityDelegation, TOKEN_IMPERSONATE | TOKEN_QUERY,
+        &deleg_tok, &err))
+        << err;
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"qos_thread_deleg.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\QOS_THREAD_DELEG.BIN",
+        [&] {
+          RunImpersonatedCheck("delegation_opener", deleg_tok.get(),
+                               /*is_primary=*/false, timeout_ms,
+                               [target](std::string *detail_out) {
+                                 return OpenProbeReadOnly(target, detail_out);
+                               });
+        },
+        probe);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+
+  // Opener impersonating at SecurityIdentification is rejected by the Object /
+  // I/O Manager before dispatch (STATUS_ACCESS_DENIED or
+  // STATUS_BAD_IMPERSONATION_LEVEL), or fails DokanOpenRequestorToken with
+  // ERROR_BAD_IMPERSONATION_LEVEL if dispatched.
+  {
+    fstest::core::UniqueHandle id_tok;
+    std::string err;
+    ASSERT_TRUE(CreateIdentificationImpersonationToken(&id_tok, &err)) << err;
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring nt_path =
+        fstest::core::VerbatimToNtPath(mount.Path(L"qos_thread_id.bin"));
+    auto open_status =
+        std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\QOS_THREAD_ID.BIN",
+        [&] {
+          RunImpersonatedCheck(
+              "identification_opener", id_tok.get(), /*is_primary=*/false,
+              timeout_ms, [nt_path, open_status](std::string *) {
+                const NTSTATUS st = OpenNtPathWithQos(
+                    nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, nullptr,
+                    nullptr);
+                open_status->store(st, std::memory_order_release);
+                return true;
+              });
+        },
+        probe);
+    if (probe->invoked.load(std::memory_order_acquire)) {
+      EXPECT_FALSE(probe->token_valid.load(std::memory_order_acquire));
+      EXPECT_EQ(probe->open_err.load(std::memory_order_acquire),
+                static_cast<DWORD>(ERROR_BAD_IMPERSONATION_LEVEL));
+    } else {
+      const NTSTATUS st = open_status->load(std::memory_order_acquire);
+      EXPECT_TRUE(st == STATUS_ACCESS_DENIED ||
+                  st == STATUS_BAD_IMPERSONATION_LEVEL)
+          << fstest::core::FormatNtStatus(st);
+    }
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite, RequestorTokenOpenNoRecallAndThreadLevels) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto make_fs = [](const wchar_t *label) {
+    auto fs = ControllableFs::Create(label);
+    for (const wchar_t *name :
+         {L"\\qos_default.bin", L"\\qos_no_recall.bin", L"\\qos_id.bin",
+          L"\\qos_imp.bin", L"\\qos_deleg.bin", L"\\qos_len0_anon.bin",
+          L"\\qos_thread_deleg.bin", L"\\qos_thread_id.bin"}) {
+      fs->SeedFile(name, {'q'});
+    }
+    return fs;
+  };
+
+  for (const bool is_network : {false, true}) {
+    SCOPED_TRACE(is_network ? "network_mount" : "disk_mount");
+    auto fs = make_fs(is_network ? L"TokenQosNet" : L"TokenQosDisk");
+    MountConfig cfg;
+    if (is_network) {
+      cfg.extra_options = DOKAN_OPTION_NETWORK;
+      cfg.unc_name = MakeUniqueUncName(L"tokqos");
+    }
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+    ASSERT_NO_FATAL_FAILURE(
+        RunOpenNoRecallAndThreadLevelMatrix(fs, mount, timeout_ms));
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+HANDLE OpenRequestorTokenWhileImpersonating(PDOKAN_FILE_INFO file_info,
+                                            HANDLE imp_token,
+                                            DWORD *error_out) {
+  ScopedThreadImpersonation imp;
+  std::string err;
+  if (!imp.Impersonate(imp_token, &err)) {
+    *error_out = ERROR_INTERNAL_ERROR;
+    return INVALID_HANDLE_VALUE;
+  }
+  ::SetLastError(ERROR_SUCCESS);
+  const HANDLE h = GetDokanApi().OpenRequestorToken(file_info);
+  *error_out = ::GetLastError();
+  return h;
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     RequestorTokenCallerPrivilegeAndWorkerImpersonation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"TokenPrivVol");
+  for (const wchar_t *name :
+       {L"\\wrk_noimp_self.bin", L"\\wrk_noimp_same.bin",
+        L"\\wrk_deny_group.bin", L"\\wrk_noimp_user.bin", L"\\wrk_wr.bin",
+        L"\\proc_noimp_hi.bin", L"\\proc_noimp_self.bin",
+        L"\\proc_noimp_filt.bin", L"\\proc_noimp_user.bin",
+        L"\\wrk_sandbox.bin"}) {
+    fs->SeedFile(name, {'x'});
+  }
+
+  std::string error;
+  auto admin_no_imp = std::make_shared<fstest::core::UniqueHandle>();
+  ASSERT_TRUE(DuplicateCurrentProcessToken(
+      TokenImpersonation, SecurityImpersonation,
+      TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES |
+          TOKEN_DUPLICATE,
+      admin_no_imp.get(), &error))
+      << error;
+  ASSERT_TRUE(SetTokenPrivilegeState(admin_no_imp->get(), SE_IMPERSONATE_NAME,
+                                     /*enable=*/false, &error))
+      << error;
+  // Distinct kernel token object so wrk_noimp_same.bin exercises
+  // IsSameUserNoMorePrivileged rather than the CallerToken == ReqToken path.
+  fstest::core::UniqueHandle admin_no_imp_dup;
+  ASSERT_NE(
+      ::DuplicateTokenEx(admin_no_imp->get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                         nullptr, SecurityImpersonation, TokenImpersonation,
+                         admin_no_imp_dup.put()),
+      FALSE);
+  LUID no_imp_id{};
+  LUID no_imp_dup_id{};
+  ASSERT_TRUE(QueryTokenId(admin_no_imp->get(), &no_imp_id, nullptr));
+  ASSERT_TRUE(QueryTokenId(admin_no_imp_dup.get(), &no_imp_dup_id, nullptr));
+  ASSERT_FALSE(LuidEqual(no_imp_id, no_imp_dup_id));
+
+  fstest::core::UniqueHandle admin_with_imp;
+  ASSERT_TRUE(DuplicateCurrentProcessToken(
+      TokenImpersonation, SecurityImpersonation,
+      TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+      &admin_with_imp, &error))
+      << error;
+  ASSERT_TRUE(SetTokenPrivilegeState(admin_with_imp.get(), SE_IMPERSONATE_NAME,
+                                     /*enable=*/true, &error))
+      << error;
+
+  fstest::core::UniqueHandle wr_primary;
+  ASSERT_TRUE(
+      CreateRestrictedPrimaryToken(WRITE_RESTRICTED, &wr_primary, &error))
+      << error;
+  auto wr_imp = std::make_shared<fstest::core::UniqueHandle>();
+  ASSERT_NE(::DuplicateTokenEx(
+                wr_primary.get(), TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr,
+                SecurityImpersonation, TokenImpersonation, wr_imp->put()),
+            FALSE);
+
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered, &error)) << error;
+
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto open_as_no_imp_worker = [admin_no_imp](PDOKAN_FILE_INFO fi,
+                                              DWORD *err_out) {
+    return OpenRequestorTokenWhileImpersonating(fi, admin_no_imp->get(),
+                                                err_out);
+  };
+  auto open_with_proc_imp_disabled = [](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+    fstest::core::ScopedPrivilege guard(SE_IMPERSONATE_NAME, /*enable=*/false);
+    if (!guard.active()) {
+      *err_out =
+          guard.error() != ERROR_SUCCESS ? guard.error() : ERROR_INTERNAL_ERROR;
+      return INVALID_HANDLE_VALUE;
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    const HANDLE h = GetDokanApi().OpenRequestorToken(fi);
+    *err_out = ::GetLastError();
+    return h;
+  };
+
+  // Worker impersonating admin with SeImpersonatePrivilege disabled gets
+  // SecurityIdentification for an opener that still has SeImpersonatePrivilege.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    auto id_ok = std::make_shared<std::atomic<bool>>(false);
+    auto id_err = std::make_shared<std::string>();
+    const std::wstring target = mount.Path(L"wrk_noimp_self.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\WRK_NOIMP_SELF.BIN",
+        [&] {
+          RunImpersonatedCheck("opener_with_imp", admin_with_imp.get(),
+                               /*is_primary=*/false, timeout_ms,
+                               [target](std::string *d) {
+                                 return OpenProbeReadOnly(target, d);
+                               });
+        },
+        probe,
+        [id_ok, id_err](HANDLE token) {
+          std::string detail;
+          if (VerifyIdentificationTokenUsable(token, &detail)) {
+            id_ok->store(true, std::memory_order_release);
+          } else {
+            *id_err = detail;
+          }
+        },
+        open_as_no_imp_worker);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
+    EXPECT_TRUE(id_ok->load(std::memory_order_acquire)) << *id_err;
+  }
+
+  // Same worker calling for a distinct opener token with matching (disabled)
+  // privileges gets SecurityImpersonation via the same-user branch.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"wrk_noimp_same.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\WRK_NOIMP_SAME.BIN",
+        [&] {
+          RunImpersonatedCheck("opener_no_imp", admin_no_imp_dup.get(),
+                               /*is_primary=*/false, timeout_ms,
+                               [target](std::string *d) {
+                                 return OpenProbeReadOnly(target, d);
+                               });
+        },
+        probe, {}, open_as_no_imp_worker);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+
+  // Worker with a non-admin group (BUILTIN\Users) disabled as deny-only is
+  // downgraded when the opener still has that group enabled, isolating the
+  // group-compatibility check from SeTokenIsAdmin and privilege checks.
+  {
+    std::vector<uint8_t> users_sid;
+    BOOL is_users_member = FALSE;
+    ASSERT_TRUE(MakeWellKnownSidBytes(WinBuiltinUsersSid, &users_sid));
+    ASSERT_NE(::CheckTokenMembership(admin_no_imp->get(), users_sid.data(),
+                                     &is_users_member),
+              FALSE);
+    if (is_users_member != FALSE) {
+      SID_AND_ATTRIBUTES deny_users[1] = {{users_sid.data(), 0}};
+      HANDLE raw_no_users = nullptr;
+      ASSERT_NE(::CreateRestrictedToken(admin_no_imp->get(), /*Flags=*/0,
+                                        /*DisableSidCount=*/1, deny_users,
+                                        /*DeletePrivilegeCount=*/0, nullptr,
+                                        /*RestrictedSidCount=*/0, nullptr,
+                                        &raw_no_users),
+                FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+      auto wrk_no_users =
+          std::make_shared<fstest::core::UniqueHandle>(raw_no_users);
+      auto probe = std::make_shared<TokenProbeResult>();
+      const std::wstring target = mount.Path(L"wrk_deny_group.bin");
+      CaptureRequestorTokenOnCreate(
+          fs, L"\\WRK_DENY_GROUP.BIN",
+          [&] {
+            RunImpersonatedCheck("opener_with_users", admin_no_imp_dup.get(),
+                                 /*is_primary=*/false, timeout_ms,
+                                 [target](std::string *d) {
+                                   return OpenProbeReadOnly(target, d);
+                                 });
+          },
+          probe, {},
+          [wrk_no_users](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+            return OpenRequestorTokenWhileImpersonating(fi, wrk_no_users->get(),
+                                                        err_out);
+          });
+      ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
+    }
+  }
+
+  // Write-restricted worker token is rejected as sandboxed
+  // (ERROR_ACCESS_DENIED) even though it retains SeImpersonatePrivilege and
+  // BUILTIN\Administrators.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"wrk_wr.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\WRK_WR.BIN",
+        [&] {
+          std::string d;
+          ASSERT_TRUE(OpenProbeReadOnly(target, &d)) << d;
+        },
+        probe, {},
+        [wr_imp](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+          return OpenRequestorTokenWhileImpersonating(fi, wr_imp->get(),
+                                                      err_out);
+        });
+    ASSERT_TRUE(probe->invoked.load(std::memory_order_acquire));
+    EXPECT_FALSE(probe->token_valid.load(std::memory_order_acquire));
+    EXPECT_EQ(probe->open_err.load(std::memory_order_acquire),
+              static_cast<DWORD>(ERROR_ACCESS_DENIED));
+  }
+
+  // Process primary token with SeImpersonatePrivilege disabled:
+  // (a) distinct opener with SeImpersonatePrivilege enabled -> restricted.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"proc_noimp_hi.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\PROC_NOIMP_HI.BIN",
+        [&] {
+          RunImpersonatedCheck("proc_noimp_hi", admin_with_imp.get(),
+                               /*is_primary=*/false, timeout_ms,
+                               [target](std::string *d) {
+                                 return OpenProbeReadOnly(target, d);
+                               });
+        },
+        probe, {}, open_with_proc_imp_disabled);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
+  }
+  // (b) self primary token -> allowed.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"proc_noimp_self.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\PROC_NOIMP_SELF.BIN",
+        [&] {
+          std::string d;
+          ASSERT_TRUE(OpenProbeReadOnly(target, &d)) << d;
+        },
+        probe, {}, open_with_proc_imp_disabled);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+  // (c) same-user filtered-admin opener (fewer privileges) -> allowed.
+  {
+    auto probe = std::make_shared<TokenProbeResult>();
+    const std::wstring target = mount.Path(L"proc_noimp_filt.bin");
+    CaptureRequestorTokenOnCreate(
+        fs, L"\\PROC_NOIMP_FILT.BIN",
+        [&] {
+          RunImpersonatedCheck("proc_noimp_filt", filtered.get(),
+                               /*is_primary=*/true, timeout_ms,
+                               [target](std::string *d) {
+                                 return OpenProbeReadOnly(target, d);
+                               });
+        },
+        probe, {}, open_with_proc_imp_disabled);
+    ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+  }
+
+  // (d) cross-user opener with SeImpersonatePrivilege disabled on worker or
+  //     process -> restricted.
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+    fstest::core::UniqueHandle user_tok;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_tok, &error))
+        << error;
+    for (const bool on_worker : {true, false}) {
+      auto probe = std::make_shared<TokenProbeResult>();
+      const wchar_t *name =
+          on_worker ? L"wrk_noimp_user.bin" : L"proc_noimp_user.bin";
+      const wchar_t *key =
+          on_worker ? L"\\WRK_NOIMP_USER.BIN" : L"\\PROC_NOIMP_USER.BIN";
+      const std::wstring target = mount.Path(name);
+      CaptureRequestorTokenOnCreate(
+          fs, key,
+          [&] {
+            RunImpersonatedCheck("noimp_cross_user", user_tok.get(),
+                                 /*is_primary=*/true, timeout_ms,
+                                 [target](std::string *d) {
+                                   return OpenProbeReadOnly(target, d);
+                                 });
+          },
+          probe, {},
+          on_worker ? std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)>(
+                          open_as_no_imp_worker)
+                    : std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)>(
+                          open_with_proc_imp_disabled));
+      ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
+    }
+  }
+
+  // Sandboxed and sub-SecurityImpersonation workers are denied on a live
+  // pending IRP_MJ_CREATE.
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix(
+      [&](const char *label, HANDLE tok, bool is_primary, bool) {
+        SCOPED_TRACE(label);
+        auto imp_tok = std::make_shared<fstest::core::UniqueHandle>();
+        if (is_primary) {
+          ASSERT_NE(::DuplicateTokenEx(tok, TOKEN_IMPERSONATE | TOKEN_QUERY,
+                                       nullptr, SecurityImpersonation,
+                                       TokenImpersonation, imp_tok->put()),
+                    FALSE);
+        } else {
+          ASSERT_NE(::DuplicateHandle(::GetCurrentProcess(), tok,
+                                      ::GetCurrentProcess(), imp_tok->put(), 0,
+                                      FALSE, DUPLICATE_SAME_ACCESS),
+                    FALSE);
+        }
+        auto probe = std::make_shared<TokenProbeResult>();
+        const std::wstring target = mount.Path(L"wrk_sandbox.bin");
+        CaptureRequestorTokenOnCreate(
+            fs, L"\\WRK_SANDBOX.BIN",
+            [&] {
+              std::string d;
+              ASSERT_TRUE(OpenProbeReadOnly(target, &d)) << d;
+            },
+            probe, {},
+            [imp_tok](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+              return OpenRequestorTokenWhileImpersonating(fi, imp_tok->get(),
+                                                          err_out);
+            });
+        ASSERT_TRUE(probe->invoked.load(std::memory_order_acquire));
+        EXPECT_FALSE(probe->token_valid.load(std::memory_order_acquire));
+        EXPECT_EQ(probe->open_err.load(std::memory_order_acquire),
+                  static_cast<DWORD>(ERROR_ACCESS_DENIED));
+      }));
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+std::atomic<std::atomic<LONG> *> g_vdl_call_counter{nullptr};
+
+NTSTATUS DOKAN_CALLBACK StubSetValidDataLength(LPCWSTR, LONGLONG,
+                                               PDOKAN_FILE_INFO) {
+  std::atomic<LONG> *counter =
+      g_vdl_call_counter.load(std::memory_order_acquire);
+  if (counter != nullptr) {
+    counter->fetch_add(1, std::memory_order_acq_rel);
+  }
+  return STATUS_SUCCESS;
+}
+
+// Minimal RAII mount wrapper enabling DOKAN_OPERATIONS::SetValidDataLength on
+// ControllableFs so tests exercise DokanCaptureManageVolumePrivilege in
+// dokan/create.c without modifying the shared harness.
+class ScopedVdlMount {
+ public:
+  ScopedVdlMount() = default;
+  ~ScopedVdlMount() {
+    std::string ignored;
+    static_cast<void>(Unmount(10000, &ignored));
+  }
+  ScopedVdlMount(const ScopedVdlMount &) = delete;
+  ScopedVdlMount &operator=(const ScopedVdlMount &) = delete;
+
+  bool Mount(std::shared_ptr<ControllableFs> fs, const std::wstring &mp,
+             ULONG64 options, std::string *error_out) {
+    auto state = std::make_unique<State>();
+    state->fs = std::move(fs);
+    state->mount_point = mp;
+    state->ops = state->fs->BuildOperations();
+    state->ops.SetValidDataLength = &StubSetValidDataLength;
+    state->opts.Version = DOKAN_VERSION;
+    state->opts.Options = options;
+    state->opts.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+    state->opts.MountPoint = state->mount_point.c_str();
+    state->opts.AllocationUnitSize = 4096;
+    state->opts.SectorSize = 512;
+    g_vdl_call_counter.store(&state->vdl_calls, std::memory_order_release);
+
+    DOKAN_HANDLE h = nullptr;
+    const int rc =
+        GetDokanApi().CreateFileSystem(&state->opts, &state->ops, &h);
+    if (rc != DOKAN_SUCCESS || h == nullptr) {
+      g_vdl_call_counter.store(nullptr, std::memory_order_release);
+      *error_out = "DokanCreateFileSystem failed rc=" + std::to_string(rc);
+      return false;
+    }
+    state_ = state.release();
+    handle_ = h;
+    return true;
+  }
+
+  LONG vdl_calls() const noexcept {
+    return state_ != nullptr ? state_->vdl_calls.load(std::memory_order_acquire)
+                             : 0;
+  }
+
+  bool Unmount(DWORD timeout_ms, std::string *error_out) {
+    if (handle_ == nullptr) {
+      return true;
+    }
+    state_->fs->DisarmAndReleaseAllHooks();
+    static_cast<void>(
+        GetDokanApi().RemoveMountPoint(state_->mount_point.c_str()));
+    const DWORD wait_rc =
+        GetDokanApi().WaitForFileSystemClosed(handle_, timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+      *error_out =
+          "WaitForFileSystemClosed returned " + std::to_string(wait_rc);
+      // Clear the global pointer while intentionally leaking state_ so any
+      // in-flight callback that already loaded &state_->vdl_calls stays valid.
+      g_vdl_call_counter.store(nullptr, std::memory_order_release);
+      MarkMountAbandoned();
+      handle_ = nullptr;
+      state_ = nullptr;
+      return false;
+    }
+    GetDokanApi().CloseHandle(handle_);
+    handle_ = nullptr;
+    g_vdl_call_counter.store(nullptr, std::memory_order_release);
+    delete state_;
+    state_ = nullptr;
+    return true;
+  }
+
+ private:
+  struct State {
+    std::shared_ptr<ControllableFs> fs;
+    std::wstring mount_point;
+    DOKAN_OPTIONS opts{};
+    DOKAN_OPERATIONS ops{};
+    std::atomic<LONG> vdl_calls{0};
+  };
+  State *state_ = nullptr;
+  DOKAN_HANDLE handle_ = nullptr;
+};
+
+enum HostProbeSlot : size_t {
+  kHostSlotSelf = 0,
+  kHostSlotAdmin,
+  kHostSlotFilteredHigh,
+  kHostSlotFilteredMed,
+  kHostSlotFilteredLow,
+  kHostSlotStdUser,
+  kHostSlotCount,
+};
+
+struct HostProbeRecord {
+  LONG invoked;
+  LONG token_valid;
+  DWORD open_err;
+  NTSTATUS query_status;
+  ACCESS_MASK granted_access;
+  DWORD token_type;
+  DWORD imp_level;
+  LONG impersonate_ok;
+  DWORD impersonate_err;
+  LONG id_apis_ok;
+  LONG thread_dacl_ok;
+  char detail[160];
+};
+
+struct RequestorTokenHostShared {
+  wchar_t device_nt_path[256];
+  LONG vdl_calls;
+  char error[256];
+  HostProbeRecord slots[kHostSlotCount];
+};
+
+constexpr std::array<const wchar_t *, kHostSlotCount> kHostSlotNames = {
+    L"probe_self.bin",          L"probe_admin.bin",
+    L"probe_filtered_high.bin", L"probe_filtered_med.bin",
+    L"probe_filtered_low.bin",  L"probe_std_user.bin",
+};
+
+constexpr std::array<const wchar_t *, kHostSlotCount> kHostSlotKeys = {
+    L"\\PROBE_SELF.BIN",          L"\\PROBE_ADMIN.BIN",
+    L"\\PROBE_FILTERED_HIGH.BIN", L"\\PROBE_FILTERED_MED.BIN",
+    L"\\PROBE_FILTERED_LOW.BIN",  L"\\PROBE_STD_USER.BIN",
+};
+
+struct MappedViewDeleter {
+  void operator()(void *p) const noexcept {
+    if (p != nullptr) {
+      ::UnmapViewOfFile(p);
+    }
+  }
+};
+using UniqueMappedView = std::unique_ptr<void, MappedViewDeleter>;
+
+bool BuildSharedIpcSecurityAttributes(
+    const wchar_t *sddl,
+    fstest::core::Win32Result<fstest::core::UniqueLocalMem<void>> *sd_out,
+    SECURITY_ATTRIBUTES *sa_out, std::string *error_out) {
+  *sd_out = fstest::core::SddlToSecurityDescriptor(sddl);
+  if (!sd_out->ok()) {
+    *error_out = "SddlToSecurityDescriptor(IPC) failed: " +
+                 fstest::core::FormatWin32Error(sd_out->error);
+    return false;
+  }
+  sa_out->nLength = sizeof(*sa_out);
+  sa_out->lpSecurityDescriptor = sd_out->value->get();
+  sa_out->bInheritHandle = FALSE;
+  return true;
+}
+
+void RecordHostProbe(PDOKAN_FILE_INFO file_info, bool self_is_system,
+                     HostProbeRecord *rec) {
+  ::SetLastError(ERROR_SUCCESS);
+  HANDLE raw = GetDokanApi().OpenRequestorToken(file_info);
+  if (raw == nullptr || raw == INVALID_HANDLE_VALUE) {
+    rec->open_err = ::GetLastError();
+    return;
+  }
+  fstest::core::UniqueHandle tok(raw);
+  rec->token_valid = 1;
+  const auto ga = QueryObjectGrantedAccess(tok.get());
+  rec->query_status = ga.status;
+  if (ga.ok()) {
+    rec->granted_access = *ga.value;
+  }
+  TOKEN_TYPE tt = TokenPrimary;
+  DWORD returned = 0;
+  if (::GetTokenInformation(tok.get(), TokenType, &tt, sizeof(tt), &returned) !=
+      FALSE) {
+    rec->token_type = static_cast<DWORD>(tt);
+  }
+  SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+  if (tt == TokenImpersonation &&
+      ::GetTokenInformation(tok.get(), TokenImpersonationLevel, &level,
+                            sizeof(level), &returned) != FALSE) {
+    rec->imp_level = static_cast<DWORD>(level);
+  }
+  ::SetLastError(ERROR_SUCCESS);
+  if (::ImpersonateLoggedOnUser(tok.get()) != FALSE) {
+    rec->impersonate_ok = 1;
+    static_cast<void>(::RevertToSelf());
+  } else {
+    rec->impersonate_err = ::GetLastError();
+  }
+  std::string detail;
+  if (level == SecurityIdentification) {
+    rec->id_apis_ok =
+        VerifyIdentificationTokenUsable(tok.get(), &detail) ? 1 : 0;
+  } else if (level == SecurityImpersonation && rec->impersonate_ok != 0) {
+    rec->thread_dacl_ok = VerifyAllowedTokenThreadDacl(
+                              tok.get(), self_is_system,
+                              /*expect_imp_denied_as_client=*/false, &detail)
+                              ? 1
+                              : 0;
+  }
+  if (!detail.empty()) {
+    std::snprintf(rec->detail, sizeof(rec->detail), "%s", detail.c_str());
+  }
+}
+
+struct HostHelperIpc {
+  fstest::core::UniqueHandle ready_ev;
+  fstest::core::UniqueHandle stop_ev;
+  fstest::core::UniqueHandle shm;
+  UniqueMappedView view;
+  RequestorTokenHostShared *shared = nullptr;
+};
+
+int OpenHostHelperIpc(const std::wstring &ready_name,
+                      const std::wstring &stop_name,
+                      const std::wstring &shm_name, HostHelperIpc *ipc_out) {
+  ipc_out->ready_ev.reset(
+      ::OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str()));
+  ipc_out->stop_ev.reset(::OpenEventW(SYNCHRONIZE, FALSE, stop_name.c_str()));
+  ipc_out->shm.reset(::OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                        shm_name.c_str()));
+  if (!ipc_out->ready_ev.valid() || !ipc_out->stop_ev.valid() ||
+      !ipc_out->shm.valid()) {
+    return 11;
+  }
+  ipc_out->view.reset(::MapViewOfFile(ipc_out->shm.get(),
+                                      FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                      sizeof(RequestorTokenHostShared)));
+  if (ipc_out->view == nullptr) {
+    return 12;
+  }
+  ipc_out->shared =
+      static_cast<RequestorTokenHostShared *>(ipc_out->view.get());
+  return 0;
+}
+
+std::shared_ptr<ControllableFs> CreateHostProbeFs() {
+  auto fs = ControllableFs::Create(L"TokHostVol");
+  for (const wchar_t *name : kHostSlotNames) {
+    fs->SeedFile(std::wstring(L"\\") + name, {'h'});
+  }
+  fs->SeedFile(L"\\probe_vdl_priv.bin", std::vector<uint8_t>(4096, 'v'));
+  fs->SeedFile(L"\\probe_vdl_nopriv.bin", std::vector<uint8_t>(4096, 'n'));
+  return fs;
+}
+
+// Must be called after WaitForDispatchReady, which temporarily replaces and
+// clears the single FsOp::kCreate hook slot.
+void InstallHostProbeHook(const std::shared_ptr<ControllableFs> &fs,
+                          RequestorTokenHostShared *shared, DWORD parent_pid,
+                          bool self_is_system) {
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fs->SetHook(FsOp::kCreate, [shared, self_pid, parent_pid, self_is_system](
+                                 const OpContext &ctx, NTSTATUS *) {
+    if (ctx.file_info == nullptr) {
+      return false;
+    }
+    for (size_t i = 0; i < kHostSlotCount; ++i) {
+      const DWORD want_pid = (i == kHostSlotSelf) ? self_pid : parent_pid;
+      if (ctx.file_info->ProcessId == want_pid &&
+          ctx.normalized_path == kHostSlotKeys[i] &&
+          ::InterlockedCompareExchange(&shared->slots[i].invoked, 1, 0) == 0) {
+        RecordHostProbe(ctx.file_info, self_is_system, &shared->slots[i]);
+        break;
+      }
+    }
+    return false;
+  });
+}
+
+int RunRequestorTokenHostHelper(const std::vector<std::wstring> &args) {
+  std::wstring dokan_dll;
+  std::wstring mount_point;
+  std::wstring ready_name;
+  std::wstring stop_name;
+  std::wstring shm_name;
+  std::wstring parent_pid_str;
+  if (!GetHelperArgValue(args, L"dokan-dll", &dokan_dll) ||
+      !GetHelperArgValue(args, L"mount-point", &mount_point) ||
+      !GetHelperArgValue(args, L"ready-event", &ready_name) ||
+      !GetHelperArgValue(args, L"stop-event", &stop_name) ||
+      !GetHelperArgValue(args, L"shm-name", &shm_name) ||
+      !GetHelperArgValue(args, L"parent-pid", &parent_pid_str)) {
+    return 10;
+  }
+  const DWORD parent_pid =
+      static_cast<DWORD>(std::wcstoul(parent_pid_str.c_str(), nullptr, 10));
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+
+  HostHelperIpc ipc;
+  const int ipc_rc = OpenHostHelperIpc(ready_name, stop_name, shm_name, &ipc);
+  if (ipc_rc != 0) {
+    return ipc_rc;
+  }
+  RequestorTokenHostShared *shared = ipc.shared;
+  auto fail = [shared](int code, const std::string &msg) {
+    std::snprintf(shared->error, sizeof(shared->error), "%s", msg.c_str());
+    return code;
+  };
+
+  DokanRuntime runtime;
+  std::string err;
+  if (!runtime.Initialize(dokan_dll, &err)) {
+    return fail(13, "DokanRuntime::Initialize: " + err);
+  }
+  SetDokanApi(&runtime.api());
+
+  auto fs = CreateHostProbeFs();
+  ScopedVdlMount mount;
+  auto teardown_and_fail = [&](int code, const std::string &msg) {
+    std::string unmount_err;
+    if (!mount.Unmount(timeout_ms, &unmount_err)) {
+      static_cast<void>(ipc.view.release());
+    }
+    SetDokanApi(nullptr);
+    return fail(code, msg);
+  };
+
+  if (!mount.Mount(fs, mount_point, DOKAN_OPTION_CURRENT_SESSION, &err)) {
+    SetDokanApi(nullptr);
+    return fail(14, "Mount: " + err);
+  }
+  if (!WaitForDispatchReady(fs, mount_point, timeout_ms, &err)) {
+    return teardown_and_fail(15, "WaitForDispatchReady: " + err);
+  }
+  InstallHostProbeHook(fs, shared, parent_pid, IsCurrentProcessSystem());
+
+  std::wstring dev_name;
+  if (!FindActiveMountPoint(mount_point, &dev_name, &err)) {
+    return teardown_and_fail(16, "FindActiveMountPoint: " + err);
+  }
+  const std::wstring dev_nt = KernelDeviceToNtPath(dev_name);
+  if (dev_nt.size() >= std::size(shared->device_nt_path)) {
+    return teardown_and_fail(17, "device_nt_path too long");
+  }
+  std::memcpy(shared->device_nt_path, dev_nt.c_str(),
+              (dev_nt.size() + 1) * sizeof(wchar_t));
+
+  // Trigger self-open inside the child host process.
+  std::string self_err;
+  if (!OpenProbeReadOnly(mount_point + kHostSlotNames[kHostSlotSelf],
+                         &self_err)) {
+    return teardown_and_fail(18, "self open: " + self_err);
+  }
+
+  ::SetEvent(ipc.ready_ev.get());
+  static_cast<void>(::WaitForSingleObject(ipc.stop_ev.get(), timeout_ms));
+  ::InterlockedExchange(&shared->vdl_calls, mount.vdl_calls());
+
+  const bool unmounted = mount.Unmount(timeout_ms, &err);
+  SetDokanApi(nullptr);
+  if (!unmounted) {
+    static_cast<void>(ipc.view.release());
+    return fail(19, "Unmount: " + err);
+  }
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterRequestorTokenHost(
+    L"requestor-token-host", &RunRequestorTokenHostHelper);
+
+void ExpectHostSlotTier(const char *slot_label, const HostProbeRecord &rec,
+                        bool expect_allowed) {
+  SCOPED_TRACE(slot_label);
+  ASSERT_EQ(rec.invoked, 1) << "probe not observed";
+  ASSERT_EQ(rec.token_valid, 1)
+      << "open_err=" << fstest::core::FormatWin32Error(rec.open_err);
+  ASSERT_EQ(rec.query_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(rec.query_status);
+  EXPECT_EQ(rec.token_type, static_cast<DWORD>(TokenImpersonation));
+  if (expect_allowed) {
+    EXPECT_EQ(rec.imp_level, static_cast<DWORD>(SecurityImpersonation));
+    EXPECT_EQ(rec.granted_access, kAllowedRequestorTokenRights);
+    EXPECT_EQ(rec.impersonate_ok, 1)
+        << fstest::core::FormatWin32Error(rec.impersonate_err);
+    EXPECT_EQ(rec.thread_dacl_ok, 1) << rec.detail;
+  } else {
+    EXPECT_EQ(rec.imp_level, static_cast<DWORD>(SecurityIdentification));
+    EXPECT_EQ(rec.granted_access, kRestrictedRequestorTokenRights);
+    EXPECT_EQ(rec.impersonate_ok, 0);
+    EXPECT_EQ(rec.impersonate_err, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    EXPECT_EQ(rec.id_apis_ok, 1) << rec.detail;
+  }
+}
+
+struct HostCaseExpectations {
+  const char *label = "";
+  bool allow_self = false;
+  bool allow_admin = false;
+  bool allow_filtered_high = false;
+  bool allow_filtered_med = false;
+  bool allow_filtered_low = false;
+  bool allow_std_user = false;
+  bool test_vdl = false;
+};
+
+void RunVdlChecksAgainstDevice(const std::wstring &dev_nt) {
+  // With SeManageVolumePrivilege enabled at open time, SetFileValidData must
+  // succeed even when the unprivileged host receives a SecurityIdentification
+  // duplicate from DokanCaptureManageVolumePrivilege.
+  {
+    fstest::core::ScopedPrivilege priv(SE_MANAGE_VOLUME_NAME, /*enable=*/true);
+    ASSERT_TRUE(priv.active()) << fstest::core::FormatWin32Error(priv.error());
+    fstest::core::UniqueHandle h;
+    const NTSTATUS st = OpenNtPathWithQos(
+        dev_nt + L"\\probe_vdl_priv.bin",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, nullptr, &h);
+    ASSERT_TRUE(fstest::nt::NtSuccess(st)) << fstest::core::FormatNtStatus(st);
+    EXPECT_NE(::SetFileValidData(h.get(), 2048), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+  {
+    fstest::core::ScopedPrivilege priv(SE_MANAGE_VOLUME_NAME, /*enable=*/false);
+    ASSERT_TRUE(priv.active()) << fstest::core::FormatWin32Error(priv.error());
+    fstest::core::UniqueHandle h;
+    const NTSTATUS st = OpenNtPathWithQos(
+        dev_nt + L"\\probe_vdl_nopriv.bin",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, nullptr, &h);
+    ASSERT_TRUE(fstest::nt::NtSuccess(st)) << fstest::core::FormatNtStatus(st);
+    ::SetLastError(ERROR_SUCCESS);
+    EXPECT_EQ(::SetFileValidData(h.get(), 2048), FALSE);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_PRIVILEGE_NOT_HELD));
+  }
+}
+
+void ReleaseMountIfPresent(const std::wstring &mount_point, DWORD timeout_ms,
+                           SlotAbandonGuard *slot_guard) {
+  if (!WaitUntilMountAbsent(mount_point, timeout_ms)) {
+    auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+    if (global.ok()) {
+      static_cast<void>(
+          ReleaseMountByNameRaw(global.value->get(), mount_point, timeout_ms));
+    }
+  }
+  if (WaitUntilMountAbsent(mount_point, timeout_ms)) {
+    slot_guard->Disarm();
+  }
+}
+
+void RunChildHostTokenCase(HANDLE host_token, HANDLE filtered_high,
+                           HANDLE filtered_med, HANDLE filtered_low,
+                           HANDLE std_user_or_null,
+                           const HostCaseExpectations &exp, DWORD timeout_ms) {
+  SCOPED_TRACE(exp.label);
+  std::string error;
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  const auto self_sid_str = fstest::core::GetCurrentUserSidString();
+  ASSERT_TRUE(self_sid_str.ok())
+      << fstest::core::FormatWin32Error(self_sid_str.error);
+  const std::wstring ipc_sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" +
+                                *self_sid_str.value +
+                                L")(A;;GA;;;RC)S:(ML;;NW;;;ME)";
+  fstest::core::Win32Result<fstest::core::UniqueLocalMem<void>> sd;
+  SECURITY_ATTRIBUTES sa{};
+  ASSERT_TRUE(
+      BuildSharedIpcSecurityAttributes(ipc_sddl.c_str(), &sd, &sa, &error))
+      << error;
+
+  const std::wstring ready_name = MakeUniqueKernelObjectName(L"tok_ready");
+  const std::wstring stop_name = MakeUniqueKernelObjectName(L"tok_stop");
+  const std::wstring shm_name = MakeUniqueKernelObjectName(L"tok_shm");
+  fstest::core::UniqueHandle ready_ev(
+      ::CreateEventW(&sa, TRUE, FALSE, ready_name.c_str()));
+  fstest::core::UniqueHandle stop_ev(
+      ::CreateEventW(&sa, TRUE, FALSE, stop_name.c_str()));
+  fstest::core::UniqueHandle shm(::CreateFileMappingW(
+      INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
+      static_cast<DWORD>(sizeof(RequestorTokenHostShared)), shm_name.c_str()));
+  ASSERT_TRUE(ready_ev.valid() && stop_ev.valid() && shm.valid());
+  UniqueMappedView view(::MapViewOfFile(shm.get(),
+                                        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                        sizeof(RequestorTokenHostShared)));
+  ASSERT_NE(view, nullptr);
+  auto *shared = static_cast<RequestorTokenHostShared *>(view.get());
+  std::memset(shared, 0, sizeof(*shared));
+
+  ChildHelperProcess child;
+  const std::vector<std::wstring> args = {
+      L"--dokan-dll=" + GetDokanApi().loaded_path,
+      L"--mount-point=" + slot.mount_point(),
+      L"--ready-event=" + ready_name,
+      L"--stop-event=" + stop_name,
+      L"--shm-name=" + shm_name,
+      L"--parent-pid=" + std::to_wstring(::GetCurrentProcessId()),
+      L"--timeout-ms=" + std::to_wstring(timeout_ms),
+  };
+  ASSERT_TRUE(child.Launch(L"requestor-token-host", args, &error, host_token))
+      << error;
+
+  HANDLE wait_handles[2] = {ready_ev.get(), child.process_handle()};
+  const DWORD wait_rc =
+      ::WaitForMultipleObjects(2, wait_handles, FALSE, timeout_ms);
+  if (wait_rc != WAIT_OBJECT_0) {
+    ::SetEvent(stop_ev.get());
+    DWORD ec = 0;
+    const bool stopped = child.Wait(1000, &ec) || child.Terminate(1u, 5000);
+    ReleaseMountIfPresent(slot.mount_point(), timeout_ms, &slot_guard);
+    FAIL() << "Child host failed before ready: wait_rc=" << wait_rc
+           << " exit=" << ec
+           << " err=" << (stopped ? shared->error : "<still running>");
+  }
+
+  const std::wstring dev_nt(shared->device_nt_path);
+  auto open_nt = [&](const wchar_t *name, SECURITY_QUALITY_OF_SERVICE *qos) {
+    const NTSTATUS st =
+        OpenNtPathWithQos(dev_nt + L"\\" + name,
+                          FILE_READ_ATTRIBUTES | SYNCHRONIZE, qos, nullptr);
+    EXPECT_TRUE(fstest::nt::NtSuccess(st))
+        << fstest::core::WideToUtf8(name) << ": "
+        << fstest::core::FormatNtStatus(st);
+  };
+  auto open_nt_as = [&](const char *lbl, HANDLE tok, const wchar_t *name) {
+    const std::wstring full = dev_nt + L"\\" + name;
+    RunImpersonatedCheck(
+        lbl, tok, /*is_primary=*/true, timeout_ms, [full](std::string *d) {
+          const NTSTATUS st = OpenNtPathWithQos(
+              full, FILE_READ_ATTRIBUTES | SYNCHRONIZE, nullptr, nullptr);
+          if (!fstest::nt::NtSuccess(st)) {
+            *d = fstest::core::FormatNtStatus(st);
+            return false;
+          }
+          return true;
+        });
+  };
+
+  open_nt(kHostSlotNames[kHostSlotAdmin], nullptr);
+  open_nt_as("filtered_high", filtered_high,
+             kHostSlotNames[kHostSlotFilteredHigh]);
+  open_nt_as("filtered_med", filtered_med,
+             kHostSlotNames[kHostSlotFilteredMed]);
+  open_nt_as("filtered_low", filtered_low,
+             kHostSlotNames[kHostSlotFilteredLow]);
+  if (std_user_or_null != nullptr) {
+    open_nt_as("std_user", std_user_or_null, kHostSlotNames[kHostSlotStdUser]);
+  }
+  if (exp.test_vdl) {
+    RunVdlChecksAgainstDevice(dev_nt);
+  }
+
+  ::SetEvent(stop_ev.get());
+  DWORD exit_code = 1;
+  // Pad past the child's own mount.Unmount(timeout_ms) deadline so it can
+  // record shared->error before exiting; never read shared while still alive.
+  const bool exited = child.Wait(timeout_ms + 5000u, &exit_code);
+  if (!exited) {
+    static_cast<void>(child.Terminate(1u, 5000));
+    ReleaseMountIfPresent(slot.mount_point(), timeout_ms, &slot_guard);
+    FAIL() << "Child host timed out waiting to exit";
+  }
+  ReleaseMountIfPresent(slot.mount_point(), timeout_ms, &slot_guard);
+  EXPECT_EQ(exit_code, 0u) << shared->error;
+
+  ExpectHostSlotTier("self", shared->slots[kHostSlotSelf], exp.allow_self);
+  ExpectHostSlotTier("admin", shared->slots[kHostSlotAdmin], exp.allow_admin);
+  ExpectHostSlotTier("filtered_high", shared->slots[kHostSlotFilteredHigh],
+                     exp.allow_filtered_high);
+  ExpectHostSlotTier("filtered_med", shared->slots[kHostSlotFilteredMed],
+                     exp.allow_filtered_med);
+  ExpectHostSlotTier("filtered_low", shared->slots[kHostSlotFilteredLow],
+                     exp.allow_filtered_low);
+  if (std_user_or_null != nullptr) {
+    ExpectHostSlotTier("std_user", shared->slots[kHostSlotStdUser],
+                       exp.allow_std_user);
+  }
+  if (exp.test_vdl) {
+    EXPECT_EQ(shared->vdl_calls, 1);
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     RequestorTokenUnprivilegedAndNonAdminMountOwners) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  fstest::core::UniqueHandle host_filtered_high;
+  fstest::core::UniqueHandle host_filtered_med;
+  fstest::core::UniqueHandle host_non_admin_imp;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-12288",
+                                             &host_filtered_high, &error))
+      << error;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &host_filtered_med,
+                                             &error))
+      << error;
+  // Keep SeChangeNotifyPrivilege (matching DISABLE_MAX_PRIVILEGE and normal
+  // service accounts) so the child host can open the Dokan control device.
+  ASSERT_TRUE(CreateNonAdminImpersonateToken(&host_non_admin_imp, &error,
+                                             /*target_session_id=*/nullptr,
+                                             /*keep_change_notify=*/true))
+      << error;
+
+  // Distinct opener tokens with the same user SID and AuthenticationId.
+  fstest::core::UniqueHandle opener_filtered_high;
+  fstest::core::UniqueHandle opener_filtered_med;
+  fstest::core::UniqueHandle opener_filtered_low;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-12288",
+                                             &opener_filtered_high, &error))
+      << error;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192",
+                                             &opener_filtered_med, &error))
+      << error;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-4096",
+                                             &opener_filtered_low, &error))
+      << error;
+
+  fstest::core::UniqueHandle std_user;
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &std_user, &error))
+        << error;
+  }
+  const HANDLE std_ptr = std_user.valid() ? std_user.get() : nullptr;
+
+  RunChildHostTokenCase(host_filtered_high.get(), opener_filtered_high.get(),
+                        opener_filtered_med.get(), opener_filtered_low.get(),
+                        std_ptr,
+                        {.label = "filtered_admin_high_il",
+                         .allow_self = true,
+                         .allow_admin = false,
+                         .allow_filtered_high = true,
+                         .allow_filtered_med = true,
+                         .allow_filtered_low = true,
+                         .allow_std_user = false,
+                         .test_vdl = true},
+                        timeout_ms);
+
+  RunChildHostTokenCase(host_filtered_med.get(), opener_filtered_high.get(),
+                        opener_filtered_med.get(), opener_filtered_low.get(),
+                        std_ptr,
+                        {.label = "filtered_admin_medium_il",
+                         .allow_self = true,
+                         .allow_admin = false,
+                         .allow_filtered_high = false,
+                         .allow_filtered_med = true,
+                         .allow_filtered_low = true,
+                         .allow_std_user = false,
+                         .test_vdl = true},
+                        timeout_ms);
+
+  RunChildHostTokenCase(host_non_admin_imp.get(), opener_filtered_high.get(),
+                        opener_filtered_med.get(), opener_filtered_low.get(),
+                        std_ptr,
+                        {.label = "non_admin_seimpersonate",
+                         .allow_self = true,
+                         .allow_admin = true,
+                         .allow_filtered_high = true,
+                         .allow_filtered_med = true,
+                         .allow_filtered_low = true,
+                         .allow_std_user = true,
+                         .test_vdl = false},
+                        timeout_ms);
+}
+
+struct SandboxedPrimaryProbeShared {
+  ULONG64 disk_handle;
+  ULONG64 admin_imp_handle;
+  DWORD observed_imp_level;
+  NTSTATUS fsctl_status;
+  char error[160];
+};
+
+int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
+  std::wstring go_name;
+  std::wstring shm_name;
+  if (!GetHelperArgValue(args, L"go-event", &go_name) ||
+      !GetHelperArgValue(args, L"shm-name", &shm_name)) {
+    return 10;
+  }
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  fstest::core::UniqueHandle go_ev(
+      ::OpenEventW(SYNCHRONIZE, FALSE, go_name.c_str()));
+  fstest::core::UniqueHandle shm(::OpenFileMappingW(
+      FILE_MAP_READ | FILE_MAP_WRITE, FALSE, shm_name.c_str()));
+  if (!go_ev.valid() || !shm.valid()) {
+    return 11;
+  }
+  UniqueMappedView view(::MapViewOfFile(shm.get(),
+                                        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                        sizeof(SandboxedPrimaryProbeShared)));
+  if (view == nullptr) {
+    return 12;
+  }
+  auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
+  if (::WaitForSingleObject(go_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+    return 13;
+  }
+  fstest::core::UniqueHandle disk(
+      reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(shared->disk_handle)));
+  fstest::core::UniqueHandle admin_imp(reinterpret_cast<HANDLE>(
+      static_cast<ULONG_PTR>(shared->admin_imp_handle)));
+
+  ScopedThreadImpersonation imp;
+  std::string err;
+  if (!imp.Impersonate(admin_imp.get(), &err)) {
+    std::snprintf(shared->error, sizeof(shared->error), "%s", err.c_str());
+    return 14;
+  }
+  HANDLE thread_raw = nullptr;
+  if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY,
+                        /*OpenAsSelf=*/TRUE, &thread_raw) == FALSE) {
+    std::snprintf(shared->error, sizeof(shared->error),
+                  "OpenThreadToken err=%lu", ::GetLastError());
+    return 15;
+  }
+  fstest::core::UniqueHandle thread_tok(thread_raw);
+  SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+  DWORD returned = 0;
+  if (::GetTokenInformation(thread_tok.get(), TokenImpersonationLevel, &level,
+                            sizeof(level), &returned) == FALSE) {
+    return 16;
+  }
+  shared->observed_imp_level = static_cast<DWORD>(level);
+
+  EVENT_INFORMATION req{};
+  req.StructSize = sizeof(req);
+  req.SerialNumber = 0xFFFFFFFFu;
+  EVENT_INFORMATION out{};
+  const FsctlOutcome res = SendFsctlBounded(
+      disk.get(), FSCTL_GET_ACCESS_TOKEN, &req, static_cast<ULONG>(sizeof(req)),
+      &out, static_cast<ULONG>(sizeof(out)), timeout_ms);
+  if (res.timed_out) {
+    return 17;
+  }
+  shared->fsctl_status = res.status;
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterSandboxedPrimaryTokenProbe(
+    L"sandboxed-primary-token-probe", &RunSandboxedPrimaryTokenProbeHelper);
+
+// Verifies DokanGetAccessToken rejects a process with a restricted primary
+// token even when its calling thread impersonates an unsandboxed admin token
+// (which passes DokanAuthorizeDiskControlCaller).
+TEST(IoctlSecurityAndBoundsSuite,
+     RequestorTokenRejectsSandboxedPrimaryEvenWhenImpersonatingAdmin) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"TokSbxPrimVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring dev_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &dev_name, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  // Positive control: unsandboxed caller reaches pending-IRP lookup and gets
+  // STATUS_INVALID_PARAMETER for serial 0xFFFFFFFF.
+  EVENT_INFORMATION ctrl_req{};
+  ctrl_req.StructSize = sizeof(ctrl_req);
+  ctrl_req.SerialNumber = 0xFFFFFFFFu;
+  EVENT_INFORMATION ctrl_out{};
+  const FsctlOutcome ctrl =
+      SendFsctlBounded(disk.value->get(), FSCTL_GET_ACCESS_TOKEN, &ctrl_req,
+                       static_cast<ULONG>(sizeof(ctrl_req)), &ctrl_out,
+                       static_cast<ULONG>(sizeof(ctrl_out)), timeout_ms);
+  ASSERT_EQ(ctrl.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(ctrl.status);
+
+  constexpr const wchar_t *kIpcSddl =
+      L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;RC)";
+  fstest::core::Win32Result<fstest::core::UniqueLocalMem<void>> sd;
+  SECURITY_ATTRIBUTES sa{};
+  ASSERT_TRUE(BuildSharedIpcSecurityAttributes(kIpcSddl, &sd, &sa, &error))
+      << error;
+
+  fstest::core::UniqueHandle self_tok;
+  ASSERT_NE(::OpenProcessToken(::GetCurrentProcess(),
+                               TOKEN_DUPLICATE | TOKEN_QUERY, self_tok.put()),
+            FALSE);
+  // Attach kIpcSddl so the restricted child can call OpenThreadToken with
+  // OpenAsSelf=TRUE to inspect the effective impersonation level.
+  fstest::core::UniqueHandle admin_imp;
+  ASSERT_NE(::DuplicateTokenEx(self_tok.get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                               &sa, SecurityImpersonation, TokenImpersonation,
+                               admin_imp.put()),
+            FALSE);
+
+  const std::array<DWORD, 2> kRestrictFlags = {
+      0u, static_cast<DWORD>(WRITE_RESTRICTED)};
+  for (const DWORD flags : kRestrictFlags) {
+    SCOPED_TRACE(flags == 0u ? "restricted_primary"
+                             : "write_restricted_primary");
+    fstest::core::UniqueHandle restricted_primary;
+    ASSERT_TRUE(
+        CreateRestrictedPrimaryToken(flags, &restricted_primary, &error))
+        << error;
+    ASSERT_NE(::IsTokenRestricted(restricted_primary.get()), FALSE);
+    const std::wstring go_name = MakeUniqueKernelObjectName(L"sbx_go");
+    const std::wstring shm_name = MakeUniqueKernelObjectName(L"sbx_shm");
+    fstest::core::UniqueHandle go_ev(
+        ::CreateEventW(&sa, TRUE, FALSE, go_name.c_str()));
+    fstest::core::UniqueHandle shm(::CreateFileMappingW(
+        INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
+        static_cast<DWORD>(sizeof(SandboxedPrimaryProbeShared)),
+        shm_name.c_str()));
+    ASSERT_TRUE(go_ev.valid() && shm.valid());
+    UniqueMappedView view(::MapViewOfFile(shm.get(),
+                                          FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                          sizeof(SandboxedPrimaryProbeShared)));
+    ASSERT_NE(view, nullptr);
+    auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
+    std::memset(shared, 0, sizeof(*shared));
+
+    ChildHelperProcess child;
+    ASSERT_TRUE(
+        child.Launch(L"sandboxed-primary-token-probe",
+                     {L"--go-event=" + go_name, L"--shm-name=" + shm_name,
+                      L"--timeout-ms=" + std::to_wstring(timeout_ms)},
+                     &error, restricted_primary.get()))
+        << error;
+
+    HANDLE remote_disk = nullptr;
+    HANDLE remote_imp = nullptr;
+    const HANDLE self = ::GetCurrentProcess();
+    ASSERT_NE(::DuplicateHandle(self, disk.value->get(), child.process_handle(),
+                                &remote_disk, 0, FALSE, DUPLICATE_SAME_ACCESS),
+              FALSE);
+    ASSERT_NE(::DuplicateHandle(self, admin_imp.get(), child.process_handle(),
+                                &remote_imp, 0, FALSE, DUPLICATE_SAME_ACCESS),
+              FALSE);
+    shared->disk_handle =
+        static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_disk));
+    shared->admin_imp_handle =
+        static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_imp));
+    ::SetEvent(go_ev.get());
+
+    DWORD exit_code = 1;
+    ASSERT_TRUE(child.Wait(timeout_ms + 5000u, &exit_code));
+    ASSERT_EQ(exit_code, 0u) << shared->error;
+    EXPECT_EQ(shared->observed_imp_level,
+              static_cast<DWORD>(SecurityImpersonation));
+    EXPECT_EQ(shared->fsctl_status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(shared->fsctl_status);
+  }
+
+  disk.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+struct ScopedImpersonatedUnmount {
+  ScopedMount *mount = nullptr;
+  HANDLE user_imp = nullptr;
+  DWORD timeout_ms = 0;
+  bool armed = true;
+
+  ~ScopedImpersonatedUnmount() {
+    if (!armed || mount == nullptr || !mount->is_mounted()) {
+      return;
+    }
+    std::string ignored;
+    ScopedThreadImpersonation imp;
+    if (imp.Impersonate(user_imp, &ignored) &&
+        mount->Unmount(timeout_ms, &ignored)) {
+      return;
+    }
+    imp.Revert();
+    static_cast<void>(mount->Unmount(timeout_ms, &ignored));
+  }
+};
+
+TEST(IoctlSecurityAndBoundsSuite, RequestorTokenStandardLocalUserMountOwner) {
+  const TestConfig &cfg = GetTestConfig();
+  if (cfg.unprivileged_user.empty()) {
+    GTEST_SKIP() << "--unprivileged-user not configured";
+  }
+  const DWORD timeout_ms = cfg.timeout_ms;
+  std::wstring password;
+  ScopedWstringScrub wipe{&password};
+  ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+
+  std::string error;
+  fstest::core::UniqueHandle user_tok;
+  fstest::core::UniqueHandle user_other_logon;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &user_tok, &error))
+      << error;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &user_other_logon, &error))
+      << error;
+  LUID auth1{};
+  LUID auth2{};
+  ASSERT_TRUE(QueryTokenId(user_tok.get(), nullptr, &auth1));
+  ASSERT_TRUE(QueryTokenId(user_other_logon.get(), nullptr, &auth2));
+  ASSERT_FALSE(LuidEqual(auth1, auth2));
+
+  auto user_imp = std::make_shared<fstest::core::UniqueHandle>();
+  fstest::core::UniqueHandle user_dup_imp;
+  fstest::core::UniqueHandle user_low;
+  ASSERT_NE(::DuplicateTokenEx(user_tok.get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                               nullptr, SecurityImpersonation,
+                               TokenImpersonation, user_imp->put()),
+            FALSE);
+  ASSERT_NE(::DuplicateTokenEx(user_tok.get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                               nullptr, SecurityImpersonation,
+                               TokenImpersonation, user_dup_imp.put()),
+            FALSE);
+  ASSERT_NE(::DuplicateTokenEx(user_tok.get(),
+                               TOKEN_IMPERSONATE | TOKEN_QUERY |
+                                   TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT,
+                               nullptr, SecurityImpersonation, TokenPrimary,
+                               user_low.put()),
+            FALSE);
+  ASSERT_TRUE(SetTokenIntegritySid(user_low.get(), L"S-1-16-4096", &error))
+      << error;
+
+  auto fs = ControllableFs::Create(L"TokStdOwnerVol");
+  for (const wchar_t *name :
+       {L"\\std_same.bin", L"\\std_dup.bin", L"\\std_low.bin",
+        L"\\std_other_logon.bin", L"\\std_admin.bin"}) {
+    fs->SeedFile(name, {'u'});
+  }
+
+  ScopedMount mount;
+  ScopedImpersonatedUnmount unmount_guard{&mount, user_imp->get(), timeout_ms};
+  MountConfig mcfg;
+  mcfg.extra_options = DOKAN_OPTION_CURRENT_SESSION;
+  {
+    ScopedThreadImpersonation imp;
+    ASSERT_TRUE(imp.Impersonate(user_imp->get(), &error)) << error;
+    ASSERT_TRUE(mount.Mount(fs, mcfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  }
+
+  std::wstring dev_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &dev_name, &error))
+      << error;
+  const std::wstring dev_nt = KernelDeviceToNtPath(dev_name);
+
+  auto open_as_user_worker = [user_imp](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+    return OpenRequestorTokenWhileImpersonating(fi, user_imp->get(), err_out);
+  };
+  auto run_case = [&](const char *label, const wchar_t *name,
+                      const wchar_t *key, HANDLE opener_tok, bool is_primary,
+                      bool expect_allowed) {
+    SCOPED_TRACE(label);
+    auto probe = std::make_shared<TokenProbeResult>();
+    auto id_ok = std::make_shared<std::atomic<bool>>(false);
+    auto id_err = std::make_shared<std::string>();
+    const std::wstring full = dev_nt + L"\\" + name;
+    CaptureRequestorTokenOnCreate(
+        fs, key,
+        [&] {
+          if (opener_tok == nullptr) {
+            const NTSTATUS st = OpenNtPathWithQos(
+                full, FILE_READ_ATTRIBUTES | SYNCHRONIZE, nullptr, nullptr);
+            ASSERT_TRUE(fstest::nt::NtSuccess(st))
+                << fstest::core::FormatNtStatus(st);
+            return;
+          }
+          RunImpersonatedCheck(label, opener_tok, is_primary, timeout_ms,
+                               [full](std::string *d) {
+                                 const NTSTATUS st = OpenNtPathWithQos(
+                                     full, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                     nullptr, nullptr);
+                                 if (!fstest::nt::NtSuccess(st)) {
+                                   *d = fstest::core::FormatNtStatus(st);
+                                   return false;
+                                 }
+                                 return true;
+                               });
+        },
+        probe,
+        [expect_allowed, id_ok, id_err](HANDLE tok) {
+          if (expect_allowed) {
+            return;
+          }
+          std::string detail;
+          if (VerifyIdentificationTokenUsable(tok, &detail)) {
+            id_ok->store(true, std::memory_order_release);
+          } else {
+            *id_err = detail;
+          }
+        },
+        open_as_user_worker);
+    if (expect_allowed) {
+      ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenBasicValid(*probe));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
+      EXPECT_TRUE(id_ok->load(std::memory_order_acquire)) << *id_err;
+    }
+  };
+
+  run_case("same_token", L"std_same.bin", L"\\STD_SAME.BIN", user_imp->get(),
+           /*is_primary=*/false, /*expect_allowed=*/true);
+  run_case("same_logon_dup", L"std_dup.bin", L"\\STD_DUP.BIN",
+           user_dup_imp.get(), /*is_primary=*/false, /*expect_allowed=*/true);
+  run_case("same_logon_low_il", L"std_low.bin", L"\\STD_LOW.BIN",
+           user_low.get(), /*is_primary=*/true, /*expect_allowed=*/true);
+  run_case("different_logon_session", L"std_other_logon.bin",
+           L"\\STD_OTHER_LOGON.BIN", user_other_logon.get(),
+           /*is_primary=*/true, /*expect_allowed=*/false);
+  run_case("cross_user_admin", L"std_admin.bin", L"\\STD_ADMIN.BIN", nullptr,
+           /*is_primary=*/false, /*expect_allowed=*/false);
+
+  {
+    ScopedThreadImpersonation imp;
+    ASSERT_TRUE(imp.Impersonate(user_imp->get(), &error)) << error;
+    const bool ok = mount.Unmount(timeout_ms, &error);
+    if (ok) {
+      unmount_guard.armed = false;
+    }
+    ASSERT_TRUE(ok) << error;
+  }
 }
 
 enum class EventWriteProbeMode {
@@ -8783,7 +11213,8 @@ struct ScopedGlobalDosLink {
 
 bool CreateNonAdminImpersonateToken(fstest::core::UniqueHandle *token_out,
                                     std::string *error_out,
-                                    const DWORD *target_session_id = nullptr) {
+                                    const DWORD *target_session_id = nullptr,
+                                    bool keep_change_notify = false) {
   fstest::core::UniqueHandle base;
   if (!::OpenProcessToken(::GetCurrentProcess(),
                           TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
@@ -8821,6 +11252,14 @@ bool CreateNonAdminImpersonateToken(fstest::core::UniqueHandle *token_out,
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
+  LUID change_notify_luid{};
+  if (keep_change_notify &&
+      !::LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME,
+                               &change_notify_luid)) {
+    *error_out = "LookupPrivilegeValueW(SeChangeNotifyPrivilege) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
   DWORD priv_size = 0;
   ::GetTokenInformation(source_token, TokenPrivileges, nullptr, 0, &priv_size);
   if (priv_size == 0) {
@@ -8840,7 +11279,10 @@ bool CreateNonAdminImpersonateToken(fstest::core::UniqueHandle *token_out,
   std::vector<LUID_AND_ATTRIBUTES> to_delete;
   for (DWORD i = 0; i < privs->PrivilegeCount; ++i) {
     const LUID &cur = privs->Privileges[i].Luid;
-    if (cur.LowPart != imp_luid.LowPart || cur.HighPart != imp_luid.HighPart) {
+    const bool keep =
+        LuidEqual(cur, imp_luid) ||
+        (keep_change_notify && LuidEqual(cur, change_notify_luid));
+    if (!keep) {
       to_delete.push_back({cur, 0});
     }
   }

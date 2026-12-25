@@ -129,6 +129,36 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   populate `Extents[0]` in `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, and reflect
   `IS_DEVICE_READ_ONLY` (`MEDIA_READ_ONLY | MEDIA_WRITE_PROTECTED`) in
   `IOCTL_STORAGE_GET_MEDIA_TYPES_EX`.
+- Kernel / Library / Samples / Security - Return least-privilege,
+  effective-only `TokenImpersonation` duplicates from `FSCTL_GET_ACCESS_TOKEN`
+  (`DokanGetAccessToken` in `sys/access.c`, exposed as
+  `DokanOpenRequestorToken`) instead of handles to the opener's live token
+  (#1401): require `PASSIVE_LEVEL` and `PsGetCurrentProcess() ==
+  IoGetRequestorProcess(Irp)` (excluding `PsInitialSystemProcess`), read output
+  length via `GetProvidedOutputSize`, reject cancelled IRPs
+  (`STATUS_CANCELLED`) and sandboxed (restricted, write-restricted,
+  AppContainer, or below-Medium integrity) or sub-`SecurityImpersonation` caller
+  primary/effective tokens (`STATUS_ACCESS_DENIED`), reject openers
+  impersonating below `SecurityImpersonation`
+  (`STATUS_BAD_IMPERSONATION_LEVEL`), and cap `SecurityDelegation` opener tokens
+  to `SecurityImpersonation` (leaving `IO_SECURITY_CONTEXT.SecurityQos` unused
+  so `CreateFileW` opens with `FILE_FLAG_OPEN_NO_RECALL`, which shares
+  `0x00100000` with `SECURITY_SQOS_PRESENT`, continue to succeed). Grant
+  `SecurityImpersonation` (`TOKEN_QUERY | TOKEN_QUERY_SOURCE |
+  TOKEN_IMPERSONATE | TOKEN_DUPLICATE | READ_CONTROL`) only when both caller
+  primary and effective tokens match the opener token, hold enabled
+  `SeImpersonatePrivilege`, or pass a strict same-user, same-logon-session,
+  same-session, no-more-privileged check evaluated against a private
+  `OBJ_KERNEL_HANDLE` `ZwDuplicateToken` snapshot; otherwise return
+  `SecurityIdentification` (`TOKEN_QUERY | TOKEN_QUERY_SOURCE`). Protect each
+  duplicate with a `SYSTEM`-owned security descriptor and explicit DACL (empty
+  on the identification tier) to block handle-right widening. Accept
+  `SecurityIdentification` in `DokanCaptureManageVolumePrivilege`
+  (`dokan/create.c`), update `DokanOpenRequestorToken` Doxygen (`dokan/dokan.h`)
+  with the trust model and fixed `\param` text, update `dokan_memfs` to copy
+  `TokenImpersonation` handles via `DuplicateHandle(..., DUPLICATE_SAME_ACCESS)`
+  and convert `TokenPrimary` to `SecurityIdentification`, and check the
+  `SE_IMPERSONATE_NAME` enable result in `dokan_mirror` (`mirror.c`).
 - Kernel / Security - Restrict `FSCTL_GET_ACCESS_TOKEN` (`DokanGetAccessToken`
   in `sys/access.c`) to open the requestor's access token with
   `TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_IMPERSONATE | TOKEN_DUPLICATE |
