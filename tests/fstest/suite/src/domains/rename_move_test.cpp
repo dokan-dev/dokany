@@ -260,6 +260,37 @@ struct PendingOverlappedGuard {
   }
 };
 
+// OS-build threshold provenance: On Windows Server 2019 (build 17763.3650),
+// NTFS rejects POSIX replace of a target open without FILE_SHARE_DELETE with
+// STATUS_ACCESS_DENIED (or STATUS_DIRECTORY_NOT_EMPTY for an open non-empty
+// directory), and allows replacing a base file when only a named alternate
+// stream lacks FILE_SHARE_DELETE. On Windows 10 22H2 (build 19045.6456), Server
+// 2022 (build 20348), and Windows 11 / Server 2025 (build 26100+), NTFS checks
+// FILE_SHARE_DELETE first across the base file and open named streams and
+// returns STATUS_SHARING_VIOLATION. Intermediate builds 18362-19044 have not
+// been measured; kBuildWin10_22H2 is the lowest confirmed build. Below it,
+// accept either STATUS_SHARING_VIOLATION (for filesystems enforcing the newer
+// contract across OS builds) or the observed 17763 NTFS rejection status.
+::testing::AssertionResult CheckPosixReplaceShareDeleteRejected(
+    NTSTATUS actual, uint32_t os_build,
+    NTSTATUS legacy_status = STATUS_ACCESS_DENIED) {
+  if (actual == STATUS_SHARING_VIOLATION) {
+    return ::testing::AssertionSuccess();
+  }
+  if (os_build < core::kBuildWin10_22H2 && actual == legacy_status) {
+    return ::testing::AssertionSuccess();
+  }
+  if (os_build < core::kBuildWin10_22H2) {
+    return ::testing::AssertionFailure()
+           << "Expected " << core::FormatNtStatus(STATUS_SHARING_VIOLATION)
+           << " or " << core::FormatNtStatus(legacy_status) << ", got "
+           << core::FormatNtStatus(actual);
+  }
+  return ::testing::AssertionFailure()
+         << "Expected " << core::FormatNtStatus(STATUS_SHARING_VIOLATION)
+         << ", got " << core::FormatNtStatus(actual);
+}
+
 bool ScanNotifyBufferForSentinel(const uint8_t *base, DWORD bytes,
                                  std::wstring_view forbidden_name,
                                  std::wstring_view sentinel_name) {
@@ -3312,7 +3343,11 @@ TEST_F(RenameMoveTest, PosixRenameShareDeleteAndMetadataOnlyOpens) {
     const std::wstring target_arg = tc.simple ? t_leaf : TestNtPath(t_leaf);
     auto ren = OpenAndRenameEx(s, target_arg, kPosixReplace);
     ASSERT_WIN32_OK(ren);
-    EXPECT_NT_STATUS(*ren.value, tc.expected);
+    if (tc.expected == STATUS_SHARING_VIOLATION) {
+      EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(*ren.value, Os().build));
+    } else {
+      EXPECT_NT_STATUS(*ren.value, tc.expected);
+    }
     ht.value->reset();
     if (tc.expected == STATUS_SUCCESS) {
       EXPECT_TRUE(helpers::CheckFileContents(t, "src"));
@@ -3333,7 +3368,7 @@ TEST_F(RenameMoveTest, PosixRenameShareDeleteAndMetadataOnlyOpens) {
     ASSERT_NT_STATUS(h_nod.status, STATUS_SUCCESS);
     auto r = OpenAndRenameEx(doc_s, doc_nt, kPosixReplace);
     ASSERT_WIN32_OK(r);
-    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+    EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(*r.value, Os().build));
   }
   ASSERT_WIN32_OK(core::WriteFileContents(doc_t, "original2"));
   {
@@ -3399,7 +3434,7 @@ TEST_F(RenameMoveTest, PosixRenameIgnoreReadOnlyOpenTarget) {
     ASSERT_WIN32_OK(h_nod);
     auto r = OpenAndRenameEx(src, nt_dst, kPosixReplaceIgnoreRo);
     ASSERT_WIN32_OK(r);
-    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+    EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(*r.value, Os().build));
   }
 
   auto h_dst = core::CreateWin32File(
@@ -3523,7 +3558,8 @@ TEST_F(RenameMoveTest, PosixRenameDirectoryTargetsAndDisplacedDir) {
     auto r =
         OpenAndRenameEx(sd, nt_ned, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
     ASSERT_WIN32_OK(r);
-    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+    EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(
+        *r.value, Os().build, STATUS_DIRECTORY_NOT_EMPTY));
   }
 
   // Directory -> closed read-only empty directory (0x03 denied, 0x43 ok).
@@ -3557,7 +3593,7 @@ TEST_F(RenameMoveTest, PosixRenameDirectoryTargetsAndDisplacedDir) {
     auto r =
         OpenAndRenameEx(sd2, nt_ed2, kPosixReplace, FILE_FLAG_BACKUP_SEMANTICS);
     ASSERT_WIN32_OK(r);
-    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+    EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(*r.value, Os().build));
   }
 
   auto hd = core::NtOpenFilePath(
@@ -3615,10 +3651,11 @@ TEST_F(RenameMoveTest, PosixRenameDirectoryTargetsAndDisplacedDir) {
 }
 
 // Spec: [MS-FSCC] 2.4.43 / NTFS POSIX rename (Win10 1809+) -- POSIX replace of
-// a single-link target with an active SEC_IMAGE mapping fails with
-// STATUS_SHARING_VIOLATION when FILE_SHARE_DELETE is missing and
-// STATUS_ACCESS_DENIED while mapped (handle open or closed), then succeeds once
-// the image section is unmapped (standby).
+// a single-link target with an active SEC_IMAGE mapping is rejected when
+// FILE_SHARE_DELETE is missing (STATUS_SHARING_VIOLATION on 19045+; see
+// CheckPosixReplaceShareDeleteRejected) and fails with STATUS_ACCESS_DENIED
+// while mapped (handle open or closed), then succeeds once the image section is
+// unmapped (standby).
 TEST_F(RenameMoveTest, PosixRenameImageMappedTargetFailsAccessDenied) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
   REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
@@ -3645,7 +3682,7 @@ TEST_F(RenameMoveTest, PosixRenameImageMappedTargetFailsAccessDenied) {
     ASSERT_TRUE(view) << core::FormatWin32Error(::GetLastError());
     auto r = OpenAndRenameEx(src, nt_img, kPosixReplace);
     ASSERT_WIN32_OK(r);
-    EXPECT_NT_STATUS(*r.value, STATUS_SHARING_VIOLATION);
+    EXPECT_TRUE(CheckPosixReplaceShareDeleteRejected(*r.value, Os().build));
   }
 
   auto h_img = core::CreateWin32File(
@@ -3686,10 +3723,10 @@ TEST_F(RenameMoveTest, PosixRenameImageMappedTargetFailsAccessDenied) {
 }
 
 // Spec: [MS-FSA] 2.1.5.15.12 / 2.1.5.15.12.1 -- POSIX node replace checks
-// FILE_SHARE_DELETE on open target alternate streams (allowing metadata-only
-// and delete-pending named streams) and detaches displaced stream handles,
-// while stream-to-stream rename still rejects open or non-empty target streams
-// with STATUS_INVALID_PARAMETER.
+// FILE_SHARE_DELETE on open target alternate streams (19045+; allowing
+// metadata-only and delete-pending named streams) and detaches displaced stream
+// handles, while stream-to-stream rename still rejects open or non-empty target
+// streams with STATUS_INVALID_PARAMETER.
 TEST_F(RenameMoveTest, PosixRenameAlternateStreamsAndStreamRename) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
   REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
@@ -3711,7 +3748,10 @@ TEST_F(RenameMoveTest, PosixRenameAlternateStreamsAndStreamRename) {
   ASSERT_WIN32_OK(core::WriteFileContents(t, "tgt"));
   ASSERT_WIN32_OK(core::WriteFileContents(t + L":a", "tgt_ads"));
 
-  {
+  // Server 2019 (17763.3650) NTFS allows replacing a base file when only a
+  // named stream lacks FILE_SHARE_DELETE; enforce from kBuildWin10_22H2 (see
+  // CheckPosixReplaceShareDeleteRejected).
+  if (Os().build >= core::kBuildWin10_22H2) {
     auto ha = core::NtOpenFilePath(TestNtPath(L"pads_t.dat:a"),
                                    FILE_READ_DATA | SYNCHRONIZE,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE, kSync);

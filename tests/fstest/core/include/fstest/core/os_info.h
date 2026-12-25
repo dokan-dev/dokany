@@ -25,6 +25,7 @@ inline constexpr uint32_t kBuildWin10_1809 = 17763;     ///< Server 2019 / RS5.
 inline constexpr uint32_t kBuildWin10_1903Prev = 18361; ///< Pre-19H1 threshold.
 inline constexpr uint32_t kBuildWin10_1903 =
     18362; ///< 19H1 (POSIX `DeleteFileW`).
+inline constexpr uint32_t kBuildWin10_22H2 = 19045;  ///< Win10 22H2.
 inline constexpr uint32_t kBuildServer2022 = 20348; ///< Server 2022.
 inline constexpr uint32_t kBuildWin11_21H2 =
     22000; ///< Win11 21H2 (DOS-device path overhaul).
