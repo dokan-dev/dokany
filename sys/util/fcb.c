@@ -489,8 +489,9 @@ DokanFreeFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
   LONG64 validFcbMask = Vcb->ValidFcbMask;
   if ((validFcbMask & (LONG64)Fcb) != validFcbMask) {
     DokanCaptureBackTrace(&trace);
-    return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-        L"Freeing invalid FCB at %I64x:%I64x: %I64x, which does not match mask:"
+    return DokanLogError(
+        &logger, STATUS_INVALID_PARAMETER,
+        L"Freeing invalid FCB at %I64x:%I64x: %p, which does not match mask:"
         L" %I64x",
         trace.Address, trace.ReturnAddresses, Fcb, validFcbMask);
   }
