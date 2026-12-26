@@ -80,6 +80,54 @@ DOKAN_CORE_FS_VAR_STRING_STATUS DokanCorePlanFsVarStringOutput(
     uint32_t name_bytes, bool report_full_length_on_overflow,
     bool allow_odd_partial_copy, DOKAN_CORE_FS_VAR_STRING_PLAN *out_plan);
 
+typedef enum _DOKAN_CORE_VOL_REPLY_STATUS {
+  DokanCoreVolReplyOk = 0,
+  DokanCoreVolReplyNoOutput = 1,
+  DokanCoreVolReplyInvalid = 2,
+} DOKAN_CORE_VOL_REPLY_STATUS;
+
+typedef enum _DOKAN_CORE_VOL_REPLY_KIND {
+  DokanCoreVolReplyFixed = 0,
+  DokanCoreVolReplyVolumeInfo = 1,
+  DokanCoreVolReplyAttributeInfo = 2,
+} DOKAN_CORE_VOL_REPLY_KIND;
+
+// Validates a user-mode IRP_MJ_QUERY_VOLUME_INFORMATION reply before copying
+// `written_len` bytes into a `caller_buffer_len`-byte output buffer.
+//
+// `is_success` corresponds to NT_SUCCESS(status) (including informational
+// statuses) and `is_buffer_overflow` corresponds to STATUS_BUFFER_OVERFLOW.
+// `min_struct_size` is sizeof(FILE_FS_*_INFORMATION) and `min_header_bytes` is
+// FIELD_OFFSET of the trailing UTF-16 name field for variable-length classes
+// (or <= `min_struct_size` for fixed classes).
+//
+// - Returns `DokanCoreVolReplyInvalid` for contradictory flags (`is_success &&
+//   is_buffer_overflow`), unknown `kind`, or `min_header_bytes >
+//   min_struct_size`.
+// - Returns `DokanCoreVolReplyNoOutput` when `!is_success &&
+//   !is_buffer_overflow` (NT_ERROR and non-overflow NT_WARNING), so callers
+//   skip copying and complete with IoStatus.Information = 0.
+// - Returns `DokanCoreVolReplyInvalid` when `written_len > caller_buffer_len`.
+// - Returns `DokanCoreVolReplyNoOutput` when `is_buffer_overflow &&
+//   written_len == 0 && caller_buffer_len < min_struct_size` (short-buffer
+//   replies to direct kernel-mode callers).
+// - For `DokanCoreVolReplyFixed`, rejects `is_buffer_overflow` and
+//   `written_len < min_struct_size`.
+// - For variable-length classes, requires `written_len >= min_header_bytes` and
+//   `has_name_len`. On `is_success`, requires even `name_len <= written_len -
+//   min_header_bytes`. On `is_buffer_overflow`, `DokanCoreVolReplyVolumeInfo`
+//   requires even `name_len <= UINT16_MAX - 1` (65534, the maximum even
+//   `UNICODE_STRING.Length`) and `name_len <= UINT32_MAX - min_struct_size`
+//   (full untruncated label length without 32-bit retry-size wrap), while
+//   `DokanCoreVolReplyAttributeInfo` requires `name_len <= written_len -
+//   min_header_bytes` (copied prefix length) and an even `name_len` unless
+//   `allow_odd_attr_overflow` is true.
+DOKAN_CORE_VOL_REPLY_STATUS DokanCoreValidateQueryVolumeReply(
+    DOKAN_CORE_VOL_REPLY_KIND kind, bool is_success, bool is_buffer_overflow,
+    uint32_t caller_buffer_len, uint32_t written_len, uint32_t min_struct_size,
+    uint32_t min_header_bytes, bool has_name_len, uint32_t name_len,
+    bool allow_odd_attr_overflow);
+
 #ifdef __cplusplus
 }
 #endif

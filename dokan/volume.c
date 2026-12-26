@@ -146,15 +146,18 @@ DokanFsVolumeInformation(PEVENT_INFORMATION EventInfo,
   DWORD fsFlags = 0;
   WCHAR fsName[MAX_PATH];
   ULONG remainingLength;
+  ULONG labelBytes;
   ULONG bytesToCopy;
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+  NTSTATUS replyStatus = STATUS_SUCCESS;
 
-  PFILE_FS_VOLUME_INFORMATION volumeInfo =
-      (PFILE_FS_VOLUME_INFORMATION)EventInfo->Buffer;
+  PUCHAR payload = (PUCHAR)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  PFILE_FS_VOLUME_INFORMATION volumeInfo = (PFILE_FS_VOLUME_INFORMATION)payload;
 
   remainingLength = EventContext->Operation.Volume.BufferLength;
 
   if (remainingLength < sizeof(FILE_FS_VOLUME_INFORMATION)) {
+    EventInfo->BufferLength = 0;
     return STATUS_BUFFER_OVERFLOW;
   }
 
@@ -173,21 +176,29 @@ DokanFsVolumeInformation(PEVENT_INFORMATION EventInfo,
   volumeInfo->VolumeSerialNumber = volumeSerial;
   volumeInfo->SupportsObjects = FALSE;
 
-  remainingLength -= FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
+  const ULONG headerSize =
+      (ULONG)FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
+  remainingLength -= headerSize;
 
-  bytesToCopy = (ULONG)wcslen(volumeName) * sizeof(WCHAR);
+  // NTFS reports the full untruncated VolumeLabelLength on
+  // STATUS_BUFFER_OVERFLOW and copies all remaining bytes, including an odd
+  // trailing byte of a split UTF-16LE code unit.
+  labelBytes =
+      (ULONG)(wcsnlen(volumeName, ARRAYSIZE(volumeName)) * sizeof(WCHAR));
+  bytesToCopy = labelBytes;
   if (remainingLength < bytesToCopy) {
     bytesToCopy = remainingLength;
+    replyStatus = STATUS_BUFFER_OVERFLOW;
   }
 
-  volumeInfo->VolumeLabelLength = bytesToCopy;
-  RtlCopyMemory(volumeInfo->VolumeLabel, volumeName, bytesToCopy);
-  remainingLength -= bytesToCopy;
+  volumeInfo->VolumeLabelLength = labelBytes;
+  if (bytesToCopy > 0) {
+    RtlCopyMemory(payload + headerSize, volumeName, bytesToCopy);
+  }
 
-  EventInfo->BufferLength =
-      EventContext->Operation.Volume.BufferLength - remainingLength;
+  EventInfo->BufferLength = headerSize + bytesToCopy;
 
-  return STATUS_SUCCESS;
+  return replyStatus;
 }
 
 NTSTATUS
@@ -207,6 +218,7 @@ DokanFsSizeInformation(PEVENT_INFORMATION EventInfo,
 
   if (EventContext->Operation.Volume.BufferLength <
       sizeof(FILE_FS_SIZE_INFORMATION)) {
+    EventInfo->BufferLength = 0;
     return STATUS_BUFFER_OVERFLOW;
   }
 
@@ -256,12 +268,14 @@ DokanFsAttributeInformation(PEVENT_INFORMATION EventInfo,
   ULONG bytesToCopy;
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
 
+  PUCHAR payload = (PUCHAR)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
   PFILE_FS_ATTRIBUTE_INFORMATION attrInfo =
-      (PFILE_FS_ATTRIBUTE_INFORMATION)EventInfo->Buffer;
+      (PFILE_FS_ATTRIBUTE_INFORMATION)payload;
 
   remainingLength = EventContext->Operation.Volume.BufferLength;
 
   if (remainingLength < sizeof(FILE_FS_ATTRIBUTE_INFORMATION)) {
+    EventInfo->BufferLength = 0;
     return STATUS_BUFFER_OVERFLOW;
   }
 
@@ -283,21 +297,25 @@ DokanFsAttributeInformation(PEVENT_INFORMATION EventInfo,
   attrInfo->FileSystemAttributes = fsFlags;
   attrInfo->MaximumComponentNameLength = maxComLength;
 
-  remainingLength -=
-      FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName[0]);
+  const ULONG headerSize =
+      (ULONG)FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName[0]);
+  remainingLength -= headerSize;
 
-  bytesToCopy = (ULONG)wcslen(fsName) * sizeof(WCHAR);
+  // NTFS copies all remaining bytes (including an odd trailing byte of a split
+  // UTF-16LE code unit) and reports the copied byte count in
+  // FileSystemNameLength on STATUS_BUFFER_OVERFLOW.
+  bytesToCopy = (ULONG)(wcsnlen(fsName, ARRAYSIZE(fsName)) * sizeof(WCHAR));
   if (remainingLength < bytesToCopy) {
     bytesToCopy = remainingLength;
     status = STATUS_BUFFER_OVERFLOW;
   }
 
   attrInfo->FileSystemNameLength = bytesToCopy;
-  RtlCopyMemory(attrInfo->FileSystemName, fsName, bytesToCopy);
-  remainingLength -= bytesToCopy;
+  if (bytesToCopy > 0) {
+    RtlCopyMemory(payload + headerSize, fsName, bytesToCopy);
+  }
 
-  EventInfo->BufferLength =
-      EventContext->Operation.Volume.BufferLength - remainingLength;
+  EventInfo->BufferLength = headerSize + bytesToCopy;
 
   return status;
 }
@@ -320,6 +338,7 @@ DokanFsFullSizeInformation(PEVENT_INFORMATION EventInfo,
 
   if (EventContext->Operation.Volume.BufferLength <
       sizeof(FILE_FS_FULL_SIZE_INFORMATION)) {
+    EventInfo->BufferLength = 0;
     return STATUS_BUFFER_OVERFLOW;
   }
 
