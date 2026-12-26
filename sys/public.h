@@ -427,6 +427,8 @@ typedef struct _EVENT_INFORMATION {
 #define DOKAN_EVENT_ALTERNATIVE_STREAM_ON 1ULL
 #define DOKAN_EVENT_WRITE_PROTECT (1ULL << 1)
 #define DOKAN_EVENT_REMOVABLE (1ULL << 2)
+// Use Windows Mount Manager; rejected with STATUS_INVALID_PARAMETER when
+// combined with DOKAN_NETWORK_FILE_SYSTEM.
 #define DOKAN_EVENT_MOUNT_MANAGER (1ULL << 3)
 #define DOKAN_EVENT_CURRENT_SESSION (1ULL << 4)
 #define DOKAN_EVENT_FILELOCK_USER_MODE (1ULL << 5)
@@ -443,6 +445,9 @@ typedef struct _EVENT_INFORMATION {
 #define DOKAN_EVENT_CASE_SENSITIVE (1ULL << 6)
 // Enables unmounting of network drives via file explorer
 #define DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT (1ULL << 7)
+// Forwards global and per-volume driver logs to user mode; requires a
+// privileged caller (DokanIsCallerPrivileged), returning STATUS_ACCESS_DENIED
+// otherwise.
 #define DOKAN_EVENT_DISPATCH_DRIVER_LOGS (1ULL << 8)
 #define DOKAN_EVENT_ALLOW_IPC_BATCHING (1ULL << 9)
 #define DOKAN_EVENT_DRIVE_LETTER_IN_USE (1ULL << 10)
