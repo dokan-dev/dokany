@@ -39,6 +39,47 @@ bool DokanCoreCopyVolumeLabel(const uint16_t *label, size_t label_bytes,
                               uint16_t *out, size_t out_bytes,
                               size_t *bytes_written);
 
+typedef enum _DOKAN_CORE_FS_VAR_STRING_STATUS {
+  DokanCoreFsVarStringOk = 0,
+  DokanCoreFsVarStringOverflow = 1,
+  DokanCoreFsVarStringTooSmall = 2,
+  DokanCoreFsVarStringInvalid = 3,
+} DOKAN_CORE_FS_VAR_STRING_STATUS;
+
+typedef struct _DOKAN_CORE_FS_VAR_STRING_PLAN {
+  uint32_t copy_bytes;
+  uint32_t declared_length;
+  uint32_t information;
+} DOKAN_CORE_FS_VAR_STRING_PLAN;
+
+// Plans copying a trailing UTF-16 string (`name_bytes` bytes, excluding any
+// NUL terminator) at `name_offset` inside a `buffer_len`-byte volume-info
+// output buffer whose minimum valid structure size is `min_struct_size`.
+//
+// Unlike `DokanCorePlanUtf16Append`, this helper supports class-specific NTFS
+// overflow semantics where a partial copy may include a trailing odd byte
+// (`allow_odd_partial_copy`) and where the embedded length field reports either
+// the full untruncated `name_bytes` or the copied prefix length
+// (`report_full_length_on_overflow`).
+//
+// - Returns `DokanCoreFsVarStringInvalid` (zeroing `*out_plan` when non-NULL)
+//   if `out_plan == NULL`, `name_offset > min_struct_size`, `name_bytes` is
+//   odd, or `name_offset + name_bytes` would overflow `uint32_t`.
+// - Returns `DokanCoreFsVarStringTooSmall` (zeroing `*out_plan`) when
+//   `buffer_len < min_struct_size`.
+// - Returns `DokanCoreFsVarStringOk` when the full string fits, setting
+//   `copy_bytes = declared_length = name_bytes` and
+//   `information = name_offset + name_bytes`.
+// - Returns `DokanCoreFsVarStringOverflow` otherwise, setting `copy_bytes` to
+//   `buffer_len - name_offset` (masked to an even byte count when
+//   `!allow_odd_partial_copy`), `declared_length` to `name_bytes` when
+//   `report_full_length_on_overflow` is true or `copy_bytes` otherwise, and
+//   `information = name_offset + copy_bytes`.
+DOKAN_CORE_FS_VAR_STRING_STATUS DokanCorePlanFsVarStringOutput(
+    uint32_t buffer_len, uint32_t min_struct_size, uint32_t name_offset,
+    uint32_t name_bytes, bool report_full_length_on_overflow,
+    bool allow_odd_partial_copy, DOKAN_CORE_FS_VAR_STRING_PLAN *out_plan);
+
 #ifdef __cplusplus
 }
 #endif
