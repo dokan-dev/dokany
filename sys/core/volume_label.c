@@ -41,3 +41,39 @@ bool DokanCoreCopyVolumeLabel(const uint16_t *label, size_t label_bytes,
   *bytes_written = label_bytes;
   return true;
 }
+
+DOKAN_CORE_FS_VAR_STRING_STATUS DokanCorePlanFsVarStringOutput(
+    uint32_t buffer_len, uint32_t min_struct_size, uint32_t name_offset,
+    uint32_t name_bytes, bool report_full_length_on_overflow,
+    bool allow_odd_partial_copy, DOKAN_CORE_FS_VAR_STRING_PLAN *out_plan) {
+  if (out_plan == NULL) {
+    return DokanCoreFsVarStringInvalid;
+  }
+  out_plan->copy_bytes = 0u;
+  out_plan->declared_length = 0u;
+  out_plan->information = 0u;
+
+  if (name_offset > min_struct_size || (name_bytes & 1u) != 0u ||
+      name_bytes > UINT32_MAX - name_offset) {
+    return DokanCoreFsVarStringInvalid;
+  }
+  if (buffer_len < min_struct_size) {
+    return DokanCoreFsVarStringTooSmall;
+  }
+
+  const uint32_t avail = buffer_len - name_offset;
+  if (name_bytes <= avail) {
+    out_plan->copy_bytes = name_bytes;
+    out_plan->declared_length = name_bytes;
+    out_plan->information = name_offset + name_bytes;
+    return DokanCoreFsVarStringOk;
+  }
+
+  const uint32_t copy_bytes =
+      allow_odd_partial_copy ? avail : (avail & ~(uint32_t)1u);
+  out_plan->copy_bytes = copy_bytes;
+  out_plan->declared_length =
+      report_full_length_on_overflow ? name_bytes : copy_bytes;
+  out_plan->information = name_offset + copy_bytes;
+  return DokanCoreFsVarStringOverflow;
+}

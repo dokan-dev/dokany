@@ -1694,35 +1694,53 @@ TEST_F(InfoQueriesTest, FileFsAttributeInfoSmallBufferOverflow) {
   const std::wstring full_name(
       full_attr->file_system_name,
       full_attr->file_system_name_length / sizeof(wchar_t));
-  ASSERT_GT(full_name.size(), size_t{1})
-      << "FileSystemName must contain at least 2 characters to test truncation";
+  constexpr size_t kHeaderSize =
+      offsetof(nt::FileFsAttributeInfo, file_system_name);
+  static_assert(kHeaderSize == 12);
+  static_assert(sizeof(nt::FileFsAttributeInfo) == 16);
+  const size_t full_name_bytes = full_name.size() * sizeof(wchar_t);
+  const size_t exact_size = kHeaderSize + full_name_bytes;
+  ASSERT_GT(exact_size, sizeof(nt::FileFsAttributeInfo))
+      << "FileSystemName must contain at least 3 characters to test truncation";
 
-  const size_t trunc_chars = (full_name.size() > 2) ? size_t{2} : size_t{1};
-  const size_t small_size =
-      offsetof(nt::FileFsAttributeInfo, file_system_name) +
-      trunc_chars * sizeof(wchar_t);
-  std::vector<uint8_t> small_buf(small_size, 0);
-  nt::IoStatusBlock small_iosb{};
-  const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
-      dir_h.value->get(), &small_iosb, small_buf.data(),
-      static_cast<ULONG>(small_buf.size()),
-      nt::FsInfoClass::FileFsAttributeInformation);
-  ASSERT_NT_STATUS(st, STATUS_BUFFER_OVERFLOW);
+  // Check every even and odd truncated length from sizeof(struct) (16) up to
+  // the exact-fit length (20 for "NTFS"). On STATUS_BUFFER_OVERFLOW, NTFS
+  // copies all remaining bytes (including the low byte of a split UTF-16LE
+  // code unit), writes the copied byte count into FileSystemNameLength, and
+  // sets IoStatus.Information to the total bytes written.
+  const size_t word_count =
+      (exact_size + sizeof(uint64_t) - 1) / sizeof(uint64_t) + 1;
+  const size_t total_bytes = word_count * sizeof(uint64_t);
+  for (size_t req_size = sizeof(nt::FileFsAttributeInfo);
+       req_size <= exact_size; ++req_size) {
+    SCOPED_TRACE(req_size);
+    std::vector<uint64_t> words(word_count, 0xCCCCCCCCCCCCCCCCULL);
+    nt::IoStatusBlock small_iosb{};
+    const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
+        dir_h.value->get(), &small_iosb, words.data(),
+        static_cast<ULONG>(req_size),
+        nt::FsInfoClass::FileFsAttributeInformation);
+    const NTSTATUS expected_status =
+        (req_size == exact_size) ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+    ASSERT_NT_STATUS(st, expected_status);
 
-  const auto *small_attr =
-      reinterpret_cast<const nt::FileFsAttributeInfo *>(small_buf.data());
-  EXPECT_EQ(small_attr->file_system_attributes,
-            full_attr->file_system_attributes);
-  EXPECT_EQ(small_attr->maximum_component_name_length,
-            full_attr->maximum_component_name_length);
-  // On STATUS_BUFFER_OVERFLOW, NTFS writes the number of FileSystemName bytes
-  // actually copied into the truncated buffer (not the untruncated full length)
-  // and sets IoStatus.Information to the total bytes written.
-  EXPECT_EQ(small_attr->file_system_name_length,
-            static_cast<ULONG>(trunc_chars * sizeof(wchar_t)));
-  EXPECT_EQ(small_iosb.information, small_size);
-  const std::wstring prefix(small_attr->file_system_name, trunc_chars);
-  EXPECT_EQ(prefix, full_name.substr(0, trunc_chars));
+    const size_t expected_copy = req_size - kHeaderSize;
+    const auto *small_attr =
+        reinterpret_cast<const nt::FileFsAttributeInfo *>(words.data());
+    EXPECT_EQ(small_attr->file_system_attributes,
+              full_attr->file_system_attributes);
+    EXPECT_EQ(small_attr->maximum_component_name_length,
+              full_attr->maximum_component_name_length);
+    EXPECT_EQ(small_attr->file_system_name_length,
+              static_cast<ULONG>(expected_copy));
+    EXPECT_EQ(small_iosb.information, req_size);
+    const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+    EXPECT_EQ(std::memcmp(raw + kHeaderSize, full_name.data(), expected_copy),
+              0);
+    for (size_t i = req_size; i < total_bytes; ++i) {
+      EXPECT_EQ(raw[i], 0xCCu) << "offset=" << i;
+    }
+  }
 }
 
 // Spec: [MS-FSCC] 2.4.5 FileAlternateNameInformation — NtQueryInformationFile
@@ -2321,35 +2339,53 @@ TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
   }
 
   constexpr size_t kHeaderSize = offsetof(nt::FileFsVolumeInfo, volume_label);
-  constexpr size_t kTruncChars = 3;
-  static_assert(kHeaderSize + kTruncChars * sizeof(wchar_t) >=
-                sizeof(nt::FileFsVolumeInfo));
-  const std::wstring expected_prefix = full_label.substr(0, kTruncChars);
+  static_assert(offsetof(nt::FileFsVolumeInfo, supports_objects) == 16);
+  static_assert(kHeaderSize == 18);
+  static_assert(sizeof(nt::FileFsVolumeInfo) == 24);
+  const size_t full_label_bytes = full_label.size() * sizeof(wchar_t);
+  const size_t exact_size = kHeaderSize + full_label_bytes;
 
-  for (const size_t odd_pad : {size_t{0}, size_t{1}}) {
-    const size_t small_size =
-        kHeaderSize + kTruncChars * sizeof(wchar_t) + odd_pad;
-    std::vector<uint64_t> words(
-        (small_size + sizeof(uint64_t) - 1) / sizeof(uint64_t),
-        0xCCCCCCCCCCCCCCCCULL);
+  std::vector<size_t> req_sizes = {size_t{24}, size_t{25}};
+  if (size_t{27} < exact_size) {
+    req_sizes.push_back(size_t{27});
+  }
+  req_sizes.push_back(exact_size);
+
+  const size_t word_count =
+      (exact_size + sizeof(uint64_t) - 1) / sizeof(uint64_t) + 1;
+  const size_t total_bytes = word_count * sizeof(uint64_t);
+  for (const size_t req_size : req_sizes) {
+    SCOPED_TRACE(req_size);
+    std::vector<uint64_t> words(word_count, 0xCCCCCCCCCCCCCCCCULL);
     nt::IoStatusBlock iosb{};
     const NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
-        dir_h.value->get(), &iosb, words.data(), static_cast<ULONG>(small_size),
+        dir_h.value->get(), &iosb, words.data(), static_cast<ULONG>(req_size),
         nt::FsInfoClass::FileFsVolumeInformation);
-    ASSERT_NT_STATUS(st, STATUS_BUFFER_OVERFLOW) << "odd_pad=" << odd_pad;
-    EXPECT_EQ(iosb.information, small_size) << "odd_pad=" << odd_pad;
+    const NTSTATUS expected_status =
+        (req_size == exact_size) ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+    ASSERT_NT_STATUS(st, expected_status);
+    EXPECT_EQ(iosb.information, req_size);
     const auto *small_info =
         reinterpret_cast<const nt::FileFsVolumeInfo *>(words.data());
     EXPECT_EQ(small_info->volume_label_length,
-              full_label.size() * sizeof(wchar_t))
-        << "odd_pad=" << odd_pad;
-    EXPECT_EQ(std::wstring(small_info->volume_label, kTruncChars),
-              expected_prefix)
-        << "odd_pad=" << odd_pad;
-    if (odd_pad == 1) {
-      const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
-      EXPECT_EQ(raw[kHeaderSize + kTruncChars * sizeof(wchar_t)],
-                static_cast<uint8_t>(full_label[kTruncChars] & 0xFF));
+              static_cast<ULONG>(full_label_bytes));
+    const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+    // OS-build threshold provenance: byte 17 is the reserved alignment byte
+    // between SupportsObjects (16) and VolumeLabel (18) ([MS-FSCC] 2.5.9). On
+    // Windows Server 2016 (build 14393.693), NtQueryVolumeInformationFile on
+    // real NTFS returned a non-zero value (0x2F) at lengths 24, 25, 27, and 32,
+    // whereas Server 2019 (build 17763.3650), Windows 10 22H2 (build
+    // 19045.6456), Server 2022 (build 20348), Server 2025 (build 26100), and
+    // Windows 11 26H2 (build 26300.10253) all returned 0. Intermediate builds
+    // 15063-17134 are untested, so enforce zero starting at kBuildWin10_1809.
+    if (Os().build >= core::kBuildWin10_1809) {
+      EXPECT_EQ(raw[17], 0u);
+    }
+    const size_t expected_copy = req_size - kHeaderSize;
+    EXPECT_EQ(std::memcmp(raw + kHeaderSize, full_label.data(), expected_copy),
+              0);
+    for (size_t i = req_size; i < total_bytes; ++i) {
+      EXPECT_EQ(raw[i], 0xCCu) << "offset=" << i;
     }
   }
 }

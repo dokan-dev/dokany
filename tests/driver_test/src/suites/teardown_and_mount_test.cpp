@@ -1258,14 +1258,14 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
   EXPECT_EQ(qres->dev.device_type, static_cast<ULONG>(FILE_DEVICE_DISK));
   EXPECT_EQ(qres->dev.characteristics, kFileDeviceIsMounted);
 
-  // Pre-mount FileFsVolumeInformation computes requiredLength with sizeof()
-  // rather than FIELD_OFFSET(), so trailing struct alignment padding is counted
-  // in IoStatus.Information (32 instead of 28 for "DOKAN").
+  // Pre-mount FileFsVolumeInformation sizes IoStatus.Information from
+  // FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel) (28 for "DOKAN").
   constexpr ULONG kExpectedVolLabelBytes = 5u * sizeof(wchar_t);
   EXPECT_EQ(qres->vol_status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(qres->vol_status);
-  EXPECT_EQ(qres->vol_info, sizeof(fstest::nt::FileFsVolumeInfo) +
-                                kExpectedVolLabelBytes - sizeof(wchar_t));
+  EXPECT_EQ(qres->vol_info,
+            offsetof(fstest::nt::FileFsVolumeInfo, volume_label) +
+                kExpectedVolLabelBytes);
   EXPECT_EQ(qres->vol_serial, 0x19831116u);
   EXPECT_EQ(qres->vol_supports_objects, FALSE);
   EXPECT_EQ(qres->vol_label_len, kExpectedVolLabelBytes);
@@ -1286,18 +1286,20 @@ TEST(TeardownAndMountSuite, PreMountWindowRejectsSpecialFilesWithoutDeadlock) {
   EXPECT_EQ(qres->size.bytes_per_sector,
             static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
 
-  // Pre-mount FileFsAttributeInformation likewise uses sizeof() rather than
-  // FIELD_OFFSET() in requiredLength (22 instead of 20 for "NTFS").
+  // Pre-mount FileFsAttributeInformation sizes IoStatus.Information from
+  // FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) (20 for
+  // "NTFS") and reports NTFS's 255-character MaximumComponentNameLength.
   constexpr ULONG kExpectedFsNameBytes = 4u * sizeof(wchar_t);
   constexpr ULONG kExpectedAttrs = FILE_SUPPORTS_HARD_LINKS |
                                    FILE_CASE_SENSITIVE_SEARCH |
                                    FILE_CASE_PRESERVED_NAMES;
   EXPECT_EQ(qres->attr_status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(qres->attr_status);
-  EXPECT_EQ(qres->attr_info, sizeof(fstest::nt::FileFsAttributeInfo) +
-                                 kExpectedFsNameBytes - sizeof(wchar_t));
+  EXPECT_EQ(qres->attr_info,
+            offsetof(fstest::nt::FileFsAttributeInfo, file_system_name) +
+                kExpectedFsNameBytes);
   EXPECT_EQ(qres->attr_flags, kExpectedAttrs);
-  EXPECT_EQ(qres->attr_max_comp, 256);
+  EXPECT_EQ(qres->attr_max_comp, 255);
   EXPECT_EQ(qres->attr_name_len, kExpectedFsNameBytes);
   EXPECT_EQ(qres->attr_name, L"NTFS");
 
@@ -1358,6 +1360,510 @@ TEST(TeardownAndMountSuite,
   EXPECT_TRUE(absent);
   if (released && absent) {
     slot_guard.Disarm();
+  }
+}
+
+constexpr uint8_t kPreStartPoisonByte = 0xCCu;
+constexpr uint64_t kPreStartPoisonWord = 0xCCCCCCCCCCCCCCCCULL;
+constexpr size_t kPreStartQueryBufWords = 8u;
+constexpr size_t kPreStartQueryBufBytes =
+    kPreStartQueryBufWords * sizeof(uint64_t);
+constexpr ULONG kPreStartBaseFsAttrs = FILE_SUPPORTS_HARD_LINKS |
+                                       FILE_CASE_SENSITIVE_SEARCH |
+                                       FILE_CASE_PRESERVED_NAMES;
+constexpr ULONG kPostPullBaseFsAttrs =
+    kPreStartBaseFsAttrs | FILE_UNICODE_ON_DISK;
+
+constexpr UCHAR kRawIrpMjCreate = 0x00;
+constexpr UCHAR kRawIrpMjClose = 0x02;
+constexpr UCHAR kRawIrpMjQueryVolumeInformation = 0x0A;
+constexpr UCHAR kRawIrpMjCleanup = 0x12;
+
+struct PreStartVarQuerySample {
+  ULONG request_len = 0;
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR information = 0;
+  std::vector<uint8_t> bytes;
+};
+
+struct PreStartVarQueryExpectation {
+  ULONG request_len;
+  NTSTATUS status;
+  size_t copy_bytes;
+};
+
+PreStartVarQuerySample QueryVolumeInfoPoisoned(
+    HANDLE handle, fstest::nt::FsInfoClass info_class, ULONG request_len) {
+  // Heap-allocate uint64_t words so the buffer stays 8-byte aligned on both
+  // x64 and Win32 (MSVC x86 only guarantees 4-byte stack alignment).
+  const size_t needed_words =
+      (static_cast<size_t>(request_len) + sizeof(uint64_t) - 1u) /
+      sizeof(uint64_t);
+  const size_t word_count = (std::max)(kPreStartQueryBufWords, needed_words);
+  const size_t total_bytes = word_count * sizeof(uint64_t);
+  std::vector<uint64_t> words(word_count, kPreStartPoisonWord);
+  fstest::nt::IoStatusBlock iosb{};
+  PreStartVarQuerySample sample;
+  sample.request_len = request_len;
+  sample.status = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+      handle, &iosb, words.data(), request_len, info_class);
+  sample.information = iosb.information;
+  sample.bytes.resize(total_bytes);
+  std::memcpy(sample.bytes.data(), words.data(), total_bytes);
+  return sample;
+}
+
+void ExpectPoisonTail(const std::vector<uint8_t> &bytes, size_t start_offset) {
+  for (size_t i = start_offset; i < bytes.size(); ++i) {
+    if (bytes[i] != kPreStartPoisonByte) {
+      ADD_FAILURE() << "Unexpected write at byte offset " << i << ": got 0x"
+                    << std::hex << static_cast<unsigned>(bytes[i])
+                    << ", expected 0xcc";
+      return;
+    }
+  }
+}
+
+void ExpectPreStartVolumeInfoSample(const PreStartVarQuerySample &sample,
+                                    const PreStartVarQueryExpectation &exp) {
+  constexpr size_t kVolHdr =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  static_assert(offsetof(fstest::nt::FileFsVolumeInfo, supports_objects) ==
+                16u);
+  static_assert(kVolHdr == 18u);
+  static_assert(sizeof(fstest::nt::FileFsVolumeInfo) == 24u);
+  constexpr wchar_t kLabel[] = L"DOKAN";
+  constexpr ULONG kLabelBytes =
+      static_cast<ULONG>((std::size(kLabel) - 1u) * sizeof(wchar_t));
+
+  SCOPED_TRACE("FileFsVolumeInformation len=" +
+               std::to_string(exp.request_len));
+  ASSERT_EQ(sample.bytes.size(), kPreStartQueryBufBytes);
+  EXPECT_EQ(sample.status, exp.status)
+      << fstest::core::FormatNtStatus(sample.status);
+  if (exp.status == STATUS_INFO_LENGTH_MISMATCH) {
+    ExpectPoisonTail(sample.bytes, 0u);
+    return;
+  }
+
+  const size_t expected_info = kVolHdr + exp.copy_bytes;
+  EXPECT_EQ(sample.information, expected_info);
+  fstest::nt::FileFsVolumeInfo hdr{};
+  std::memcpy(&hdr, sample.bytes.data(), kVolHdr);
+  EXPECT_EQ(hdr.volume_creation_time.QuadPart, 0);
+  EXPECT_EQ(hdr.volume_serial_number, 0x19831116u);
+  EXPECT_EQ(hdr.volume_label_length, kLabelBytes);
+  EXPECT_EQ(hdr.supports_objects, FALSE);
+  // Alignment padding byte between SupportsObjects (16) and VolumeLabel (18).
+  EXPECT_EQ(sample.bytes[17], 0u);
+  EXPECT_EQ(std::memcmp(sample.bytes.data() + kVolHdr, kLabel, exp.copy_bytes),
+            0);
+  ExpectPoisonTail(sample.bytes, expected_info);
+}
+
+void ExpectAttrInfoSample(const PreStartVarQuerySample &sample,
+                          const PreStartVarQueryExpectation &exp,
+                          ULONG expected_attrs) {
+  constexpr size_t kAttrHdr =
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
+  static_assert(kAttrHdr == 12u);
+  static_assert(sizeof(fstest::nt::FileFsAttributeInfo) == 16u);
+  constexpr wchar_t kFsName[] = L"NTFS";
+
+  SCOPED_TRACE("FileFsAttributeInformation len=" +
+               std::to_string(exp.request_len));
+  ASSERT_EQ(sample.bytes.size(), kPreStartQueryBufBytes);
+  EXPECT_EQ(sample.status, exp.status)
+      << fstest::core::FormatNtStatus(sample.status);
+  if (exp.status == STATUS_INFO_LENGTH_MISMATCH) {
+    ExpectPoisonTail(sample.bytes, 0u);
+    return;
+  }
+
+  const size_t expected_info = kAttrHdr + exp.copy_bytes;
+  EXPECT_EQ(sample.information, expected_info);
+  fstest::nt::FileFsAttributeInfo hdr{};
+  std::memcpy(&hdr, sample.bytes.data(), kAttrHdr);
+  EXPECT_EQ(hdr.file_system_attributes, expected_attrs);
+  EXPECT_EQ(hdr.maximum_component_name_length, 255);
+  EXPECT_EQ(hdr.file_system_name_length, static_cast<ULONG>(exp.copy_bytes));
+  EXPECT_EQ(
+      std::memcmp(sample.bytes.data() + kAttrHdr, kFsName, exp.copy_bytes), 0);
+  ExpectPoisonTail(sample.bytes, expected_info);
+}
+
+struct PreStartSizingBatch {
+  NTSTATUS open_status = STATUS_UNSUCCESSFUL;
+  std::vector<PreStartVarQuerySample> vol_samples;
+  std::vector<PreStartVarQuerySample> attr_samples;
+};
+
+TEST(TeardownAndMountSuite, PreStartVolumeAndAttributeInfoSizingAndZeroing) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+
+  static constexpr PreStartVarQueryExpectation kVolCases[] = {
+      {23u, STATUS_INFO_LENGTH_MISMATCH, 0u},
+      {24u, STATUS_BUFFER_OVERFLOW, 6u},
+      {25u, STATUS_BUFFER_OVERFLOW, 7u},
+      {26u, STATUS_BUFFER_OVERFLOW, 8u},
+      {27u, STATUS_BUFFER_OVERFLOW, 9u},
+      {28u, STATUS_SUCCESS, 10u},
+      {31u, STATUS_SUCCESS, 10u},
+      {32u, STATUS_SUCCESS, 10u},
+  };
+  static constexpr PreStartVarQueryExpectation kAttrCases[] = {
+      {15u, STATUS_INFO_LENGTH_MISMATCH, 0u},
+      {16u, STATUS_BUFFER_OVERFLOW, 4u},
+      {17u, STATUS_BUFFER_OVERFLOW, 5u},
+      {18u, STATUS_BUFFER_OVERFLOW, 6u},
+      {19u, STATUS_BUFFER_OVERFLOW, 7u},
+      {20u, STATUS_SUCCESS, 8u},
+      {21u, STATUS_SUCCESS, 8u},
+      {22u, STATUS_SUCCESS, 8u},
+  };
+
+  const std::wstring root_nt =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  auto batch = std::make_shared<PreStartSizingBatch>();
+  ScopedWorker worker(timeout_ms);
+  ASSERT_TRUE(worker.Start([root_nt, batch] {
+    auto root = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    batch->open_status = root.status;
+    if (!root.ok()) {
+      return;
+    }
+    for (const auto &tc : kVolCases) {
+      batch->vol_samples.push_back(QueryVolumeInfoPoisoned(
+          root.value->get(), fstest::nt::FsInfoClass::FileFsVolumeInformation,
+          tc.request_len));
+    }
+    for (const auto &tc : kAttrCases) {
+      batch->attr_samples.push_back(QueryVolumeInfoPoisoned(
+          root.value->get(),
+          fstest::nt::FsInfoClass::FileFsAttributeInformation, tc.request_len));
+    }
+  }));
+  ASSERT_TRUE(worker.Join(timeout_ms))
+      << "Pre-start FileFs* sizing queries deadlocked";
+  ASSERT_EQ(batch->open_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(batch->open_status);
+  ASSERT_EQ(batch->vol_samples.size(), std::size(kVolCases));
+  ASSERT_EQ(batch->attr_samples.size(), std::size(kAttrCases));
+
+  for (size_t i = 0; i < std::size(kVolCases); ++i) {
+    ExpectPreStartVolumeInfoSample(batch->vol_samples[i], kVolCases[i]);
+  }
+  for (size_t i = 0; i < std::size(kAttrCases); ++i) {
+    ExpectAttrInfoSample(batch->attr_samples[i], kAttrCases[i],
+                         kPreStartBaseFsAttrs);
+  }
+
+  bool primary_release = false;
+  const bool released = session.Release(timeout_ms, &primary_release);
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(primary_release);
+  EXPECT_TRUE(absent);
+  if (released && absent) {
+    slot_guard.Disarm();
+  }
+}
+
+struct AlignedEventInfoBuffer {
+  std::vector<uint64_t> words;
+  ULONG byte_size = 0;
+
+  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+                           ULONG payload_bytes = 0) {
+    constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
+    const size_t total =
+        (std::max)(sizeof(EVENT_INFORMATION),
+                   kBufOffset + static_cast<size_t>(payload_bytes));
+    const size_t word_count =
+        (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+    words.assign(word_count, 0u);
+    byte_size = static_cast<ULONG>(total);
+    auto *info = reinterpret_cast<EVENT_INFORMATION *>(words.data());
+    info->StructSize = byte_size;
+    info->SerialNumber = serial_number;
+    info->Context = context;
+    info->BufferLength = payload_bytes;
+    return info;
+  }
+
+  uint8_t *payload() noexcept {
+    return reinterpret_cast<uint8_t *>(words.data()) +
+           offsetof(EVENT_INFORMATION, Buffer);
+  }
+
+  const void *data() const noexcept { return words.data(); }
+};
+
+struct RawAttrPumpState {
+  fstest::core::UniqueHandle disk;
+  std::shared_ptr<std::atomic<bool>> stop;
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 0;
+  std::atomic<size_t> self_attr_queries{0};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+  std::atomic<bool> last_timed_out{false};
+};
+
+void FillRawAttrPumpReply(RawAttrPumpState *state, const EVENT_CONTEXT *ev,
+                          AlignedEventInfoBuffer *reply_buf) {
+  if (ev->MajorFunction == kRawIrpMjCreate) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_OBJECT_NAME_NOT_FOUND;
+    return;
+  }
+  if (ev->MajorFunction == kRawIrpMjCleanup) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    return;
+  }
+  constexpr ULONG kAttrClass =
+      static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
+  if (ev->MajorFunction != kRawIrpMjQueryVolumeInformation ||
+      ev->Operation.Volume.FsInformationClass != kAttrClass) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_NOT_IMPLEMENTED;
+    return;
+  }
+
+  if (ev->ProcessId == state->self_pid) {
+    state->self_attr_queries.fetch_add(1u, std::memory_order_acq_rel);
+  }
+  const ULONG caller_len = ev->Operation.Volume.BufferLength;
+  if (caller_len < sizeof(fstest::nt::FileFsAttributeInfo)) {
+    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+        STATUS_BUFFER_OVERFLOW;
+    return;
+  }
+
+  constexpr wchar_t kFsName[] = L"NTFS";
+  constexpr ULONG kFsNameBytes =
+      static_cast<ULONG>((std::size(kFsName) - 1u) * sizeof(wchar_t));
+  constexpr ULONG kAttrHdr = static_cast<ULONG>(
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name));
+  const ULONG avail = caller_len - kAttrHdr;
+  const bool overflow = avail < kFsNameBytes;
+  const ULONG copy_bytes = overflow ? avail : kFsNameBytes;
+  const ULONG payload_bytes = kAttrHdr + copy_bytes;
+
+  // Intentionally omit FILE_READ_ONLY_VOLUME so
+  // DokanCompleteQueryVolumeInformation is responsible for adding it on
+  // write-protected mounts.
+  fstest::nt::FileFsAttributeInfo hdr{};
+  hdr.file_system_attributes = kPostPullBaseFsAttrs;
+  hdr.maximum_component_name_length = 255;
+  hdr.file_system_name_length = copy_bytes;
+
+  EVENT_INFORMATION *reply =
+      reply_buf->Reset(ev->SerialNumber, ev->Context, payload_bytes);
+  uint8_t *out = reply_buf->payload();
+  std::memcpy(out, &hdr, kAttrHdr);
+  std::memcpy(out + kAttrHdr, kFsName, copy_bytes);
+  reply->Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+void RunRawAttrQueryPump(const std::shared_ptr<RawAttrPumpState> &state) {
+  constexpr size_t kOutWords =
+      (EVENT_CONTEXT_MAX_SIZE + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  std::vector<uint64_t> out_words(kOutWords, 0u);
+  AlignedEventInfoBuffer reply_buf;
+  const void *in_ptr = nullptr;
+  ULONG in_size = 0;
+
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        state->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        out_words.data(), static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE),
+        state->timeout_ms);
+    in_ptr = nullptr;
+    in_size = 0;
+    if (!res.ok()) {
+      if (!state->stop->load(std::memory_order_acquire)) {
+        state->last_status.store(res.status, std::memory_order_release);
+      }
+      if (res.timed_out) {
+        state->last_timed_out.store(true, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information < sizeof(EVENT_CONTEXT)) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_words.data());
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kRawIrpMjClose) {
+      continue;
+    }
+    FillRawAttrPumpReply(state.get(), ev, &reply_buf);
+    in_ptr = reply_buf.data();
+    in_size = reply_buf.byte_size;
+  }
+
+  if (in_ptr != nullptr) {
+    static_cast<void>(SendFsctlBounded(state->disk.get(),
+                                       FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
+                                       in_size, nullptr, 0, state->timeout_ms));
+  }
+}
+
+void RunPreStartReadOnlyAttrCase(bool write_protect, DWORD timeout_ms) {
+  SCOPED_TRACE(write_protect ? "write_protect=true" : "write_protect=false");
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  const ULONG64 event_flags = write_protect ? DOKAN_EVENT_WRITE_PROTECT : 0ULL;
+  ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+
+  static constexpr PreStartVarQueryExpectation kCases[] = {
+      {16u, STATUS_BUFFER_OVERFLOW, 4u}, {17u, STATUS_BUFFER_OVERFLOW, 5u},
+      {18u, STATUS_BUFFER_OVERFLOW, 6u}, {20u, STATUS_SUCCESS, 8u},
+      {64u, STATUS_SUCCESS, 8u},
+  };
+  const std::wstring root_nt =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  auto root_handle = std::make_shared<fstest::core::UniqueHandle>();
+  auto open_status = std::make_shared<NTSTATUS>(STATUS_UNSUCCESSFUL);
+  auto pre_samples = std::make_shared<std::vector<PreStartVarQuerySample>>();
+
+  {
+    ScopedWorker pre_worker(timeout_ms);
+    ASSERT_TRUE(
+        pre_worker.Start([root_nt, root_handle, open_status, pre_samples] {
+          auto root = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+          *open_status = root.status;
+          if (!root.ok()) {
+            return;
+          }
+          *root_handle = std::move(*root.value);
+          for (const auto &tc : kCases) {
+            pre_samples->push_back(QueryVolumeInfoPoisoned(
+                root_handle->get(),
+                fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                tc.request_len));
+          }
+        }));
+    ASSERT_TRUE(pre_worker.Join(timeout_ms))
+        << "Pre-start FileFsAttributeInformation query deadlocked";
+  }
+  ASSERT_EQ(*open_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(*open_status);
+  ASSERT_EQ(pre_samples->size(), std::size(kCases));
+
+  const ULONG ro_bit = write_protect ? FILE_READ_ONLY_VOLUME : 0u;
+  const ULONG expected_pre_attrs = kPreStartBaseFsAttrs | ro_bit;
+  for (size_t i = 0; i < std::size(kCases); ++i) {
+    ExpectAttrInfoSample((*pre_samples)[i], kCases[i], expected_pre_attrs);
+  }
+
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  auto pump_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+
+  // Arm Vcb->HasEventWait deterministically without dequeuing any queued event
+  // so subsequent queries take the post-start user-mode completion path.
+  AlignedEventInfoBuffer arm_in;
+  arm_in.Reset(/*serial_number=*/0u, /*context=*/0u)->Flags =
+      DOKAN_EVENT_INFO_NONBLOCKING;
+  const FsctlOutcome arm_res =
+      SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
+                       arm_in.data(), arm_in.byte_size, nullptr, 0, timeout_ms);
+  ASSERT_TRUE(arm_res.succeeded_strict())
+      << fstest::core::FormatNtStatus(arm_res.status);
+
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto pump_state = std::make_shared<RawAttrPumpState>();
+  pump_state->disk = std::move(*pump_disk.value);
+  pump_state->stop = stop;
+  pump_state->self_pid = ::GetCurrentProcessId();
+  pump_state->timeout_ms = timeout_ms;
+
+  auto post_samples = std::make_shared<std::vector<PreStartVarQuerySample>>();
+  bool released = false;
+  bool primary_release = false;
+  bool pump_joined = false;
+  {
+    ScopedWorker pump_worker(timeout_ms);
+    ScopedWorker post_worker(timeout_ms);
+    RawSessionStopGuard stop_guard(&session, stop, timeout_ms);
+
+    ASSERT_TRUE(
+        pump_worker.Start([pump_state] { RunRawAttrQueryPump(pump_state); }));
+    ASSERT_TRUE(post_worker.Start([root_handle, post_samples] {
+      for (const auto &tc : kCases) {
+        post_samples->push_back(QueryVolumeInfoPoisoned(
+            root_handle->get(),
+            fstest::nt::FsInfoClass::FileFsAttributeInformation,
+            tc.request_len));
+      }
+    }));
+    ASSERT_TRUE(post_worker.Join(timeout_ms))
+        << "Post-pull FileFsAttributeInformation query deadlocked";
+    root_handle->reset();
+
+    stop->store(true, std::memory_order_release);
+    released = session.Release(timeout_ms, &primary_release);
+    stop_guard.released = true;
+    pump_joined = pump_worker.Join(timeout_ms);
+    EXPECT_TRUE(pump_joined);
+  }
+  if (pump_joined) {
+    pump_state->disk.reset();
+  }
+
+  const bool absent = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(primary_release);
+  EXPECT_TRUE(absent);
+  if (released && absent) {
+    slot_guard.Disarm();
+  }
+
+  EXPECT_FALSE(pump_state->last_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(pump_state->last_status.load(std::memory_order_acquire),
+            STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             pump_state->last_status.load(std::memory_order_acquire));
+  EXPECT_GE(pump_state->self_attr_queries.load(std::memory_order_acquire),
+            std::size(kCases));
+  ASSERT_EQ(post_samples->size(), std::size(kCases));
+
+  const ULONG expected_post_attrs = kPostPullBaseFsAttrs | ro_bit;
+  for (size_t i = 0; i < std::size(kCases); ++i) {
+    ExpectAttrInfoSample((*post_samples)[i], kCases[i], expected_post_attrs);
+    ULONG pre_flags = 0;
+    ULONG post_flags = 0;
+    std::memcpy(&pre_flags, (*pre_samples)[i].bytes.data(), sizeof(pre_flags));
+    std::memcpy(&post_flags, (*post_samples)[i].bytes.data(),
+                sizeof(post_flags));
+    EXPECT_EQ(pre_flags & FILE_READ_ONLY_VOLUME,
+              post_flags & FILE_READ_ONLY_VOLUME);
+  }
+}
+
+TEST(TeardownAndMountSuite, PreStartFileFsAttributeReportsReadOnlyVolume) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  for (const bool write_protect : {false, true}) {
+    RunPreStartReadOnlyAttrCase(write_protect, timeout_ms);
   }
 }
 

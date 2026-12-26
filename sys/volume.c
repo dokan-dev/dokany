@@ -21,21 +21,141 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "core/volume_label.h"
 #include "util/irp_buffer_helper.h"
+
+// Maps a DokanCorePlanFsVarStringOutput result to an NTSTATUS and, on fit or
+// overflow, zeroes [0, Plan->information) via PrepareOutputWithSize so every
+// returned byte (including struct alignment padding) is initialized.
+// Sets *OutBuffer to non-NULL and IoStatus.Information to Plan->information
+// only on STATUS_SUCCESS or STATUS_BUFFER_OVERFLOW; otherwise sets *OutBuffer
+// to NULL and IoStatus.Information to 0.
+static NTSTATUS DokanPreparePlannedFsOutput(
+    _Inout_ PIRP Irp, _In_ DOKAN_CORE_FS_VAR_STRING_STATUS PlanStatus,
+    _In_ const DOKAN_CORE_FS_VAR_STRING_PLAN *Plan,
+    _Outptr_result_maybenull_ PVOID *OutBuffer) {
+  *OutBuffer = NULL;
+  if (PlanStatus == DokanCoreFsVarStringTooSmall) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  if (PlanStatus != DokanCoreFsVarStringOk &&
+      PlanStatus != DokanCoreFsVarStringOverflow) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID buffer = PrepareOutputWithSize(Irp, (ULONG)Plan->information,
+                                       /*SetInformationOnFailure=*/FALSE);
+  if (buffer == NULL) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *OutBuffer = buffer;
+  if (PlanStatus == DokanCoreFsVarStringOverflow) {
+    return STATUS_BUFFER_OVERFLOW;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanQueryPreStartVolumeInformation(
+    _Inout_ PREQUEST_CONTEXT RequestContext) {
+  _Static_assert(sizeof(WCHAR) == sizeof(uint16_t),
+                 "VOLUME_LABEL requires 16-bit WCHAR");
+  _Static_assert(
+      sizeof(VOLUME_LABEL) >= sizeof(WCHAR) && sizeof(VOLUME_LABEL) <= MAXULONG,
+      "VOLUME_LABEL size out of range");
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Still no threads for processing available");
+  const ULONG nameOffset =
+      (ULONG)FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
+  const ULONG labelBytes = (ULONG)(sizeof(VOLUME_LABEL) - sizeof(WCHAR));
+  DOKAN_CORE_FS_VAR_STRING_PLAN plan = {0};
+  // NTFS reports the full untruncated VolumeLabelLength on
+  // STATUS_BUFFER_OVERFLOW and copies all remaining bytes, including an odd
+  // trailing byte of a split UTF-16LE code unit.
+  const DOKAN_CORE_FS_VAR_STRING_STATUS planStatus =
+      DokanCorePlanFsVarStringOutput(
+          (uint32_t)RequestContext->IrpSp->Parameters.QueryVolume.Length,
+          (uint32_t)sizeof(FILE_FS_VOLUME_INFORMATION), (uint32_t)nameOffset,
+          (uint32_t)labelBytes, /*report_full_length_on_overflow=*/true,
+          /*allow_odd_partial_copy=*/true, &plan);
+
+  PVOID buffer = NULL;
+  const NTSTATUS status = DokanPreparePlannedFsOutput(
+      RequestContext->Irp, planStatus, &plan, &buffer);
+  if (buffer == NULL) {
+    return status;
+  }
+
+  PFILE_FS_VOLUME_INFORMATION fsVolInfo = (PFILE_FS_VOLUME_INFORMATION)buffer;
+  fsVolInfo->VolumeCreationTime.QuadPart = 0;
+  fsVolInfo->VolumeSerialNumber = 0x19831116;
+  fsVolInfo->VolumeLabelLength = (ULONG)plan.declared_length;
+  /* We don't support ObjectId */
+  fsVolInfo->SupportsObjects = FALSE;
+  if (plan.copy_bytes > 0u) {
+    RtlCopyMemory((PUCHAR)buffer + nameOffset, VOLUME_LABEL, plan.copy_bytes);
+  }
+  return status;
+}
+
+static NTSTATUS DokanQueryPreStartAttributeInformation(
+    _Inout_ PREQUEST_CONTEXT RequestContext) {
+  static const WCHAR kDefaultFsName[] = L"NTFS";
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Still no threads for processing available");
+  const ULONG nameOffset =
+      (ULONG)FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
+  const ULONG fsNameBytes = (ULONG)(sizeof(kDefaultFsName) - sizeof(WCHAR));
+  DOKAN_CORE_FS_VAR_STRING_PLAN plan = {0};
+  // NTFS copies all remaining bytes (including an odd trailing byte of a split
+  // UTF-16LE code unit) and reports the copied byte count in
+  // FileSystemNameLength on STATUS_BUFFER_OVERFLOW.
+  const DOKAN_CORE_FS_VAR_STRING_STATUS planStatus =
+      DokanCorePlanFsVarStringOutput(
+          (uint32_t)RequestContext->IrpSp->Parameters.QueryVolume.Length,
+          (uint32_t)sizeof(FILE_FS_ATTRIBUTE_INFORMATION), (uint32_t)nameOffset,
+          (uint32_t)fsNameBytes, /*report_full_length_on_overflow=*/false,
+          /*allow_odd_partial_copy=*/true, &plan);
+
+  PVOID buffer = NULL;
+  const NTSTATUS status = DokanPreparePlannedFsOutput(
+      RequestContext->Irp, planStatus, &plan, &buffer);
+  if (buffer == NULL) {
+    return status;
+  }
+
+  PFILE_FS_ATTRIBUTE_INFORMATION fsAttrInfo =
+      (PFILE_FS_ATTRIBUTE_INFORMATION)buffer;
+  fsAttrInfo->FileSystemAttributes = FILE_SUPPORTS_HARD_LINKS |
+                                     FILE_CASE_SENSITIVE_SEARCH |
+                                     FILE_CASE_PRESERVED_NAMES;
+  if (IS_DEVICE_READ_ONLY(RequestContext->DeviceObject)) {
+    fsAttrInfo->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
+  }
+  // Match NTFS [MS-FSCC] 2.5.1 maximum component length (255 UTF-16 units).
+  fsAttrInfo->MaximumComponentNameLength = 255;
+  fsAttrInfo->FileSystemNameLength = (ULONG)plan.declared_length;
+  if (plan.copy_bytes > 0u) {
+    RtlCopyMemory((PUCHAR)buffer + nameOffset, kDefaultFsName, plan.copy_bytes);
+  }
+  return status;
+}
 
 NTSTATUS
 DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
-  PVOID buffer;
   PFILE_OBJECT fileObject;
   PDokanCCB ccb;
-  ULONG requiredLength;
 
   if (!RequestContext->Vcb) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(
       RequestContext, "FileObject=%p FsInfoClass=%s", fileObject,
@@ -57,38 +177,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Still no threads for processing available");
-      PFILE_FS_VOLUME_INFORMATION FsVolInfo;
-
-      if (RequestContext->IrpSp->Parameters.QueryVolume.Length <
-          sizeof(FILE_FS_VOLUME_INFORMATION)) {
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      FsVolInfo = (PFILE_FS_VOLUME_INFORMATION)buffer;
-      FsVolInfo->VolumeCreationTime.QuadPart = 0;
-      FsVolInfo->VolumeSerialNumber = 0x19831116;
-
-      FsVolInfo->VolumeLabelLength =
-          (USHORT)wcslen(VOLUME_LABEL) * sizeof(WCHAR);
-      /* We don't support ObjectId */
-      FsVolInfo->SupportsObjects = FALSE;
-
-      requiredLength = sizeof(FILE_FS_VOLUME_INFORMATION) +
-                       FsVolInfo->VolumeLabelLength - sizeof(WCHAR);
-
-      if (RequestContext->IrpSp->Parameters.QueryVolume.Length < requiredLength) {
-        RequestContext->Irp->IoStatus.Information =
-            sizeof(FILE_FS_VOLUME_INFORMATION);
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      RtlCopyMemory(FsVolInfo->VolumeLabel, VOLUME_LABEL,
-                    FsVolInfo->VolumeLabelLength);
-
-      RequestContext->Irp->IoStatus.Information = requiredLength;
-      return STATUS_SUCCESS;
+      return DokanQueryPreStartVolumeInformation(RequestContext);
     }
 
     case FileFsSizeInformation: {
@@ -124,6 +213,10 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
             sizeof(FILE_FS_DEVICE_INFORMATION);
         return STATUS_BUFFER_TOO_SMALL;
       }
+      if (device == NULL) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_PARAMETER;
+      }
       device->DeviceType = RequestContext->Dcb->DeviceType;
       device->Characteristics = RequestContext->Dcb->DeviceCharacteristics;
       RequestContext->Irp->IoStatus.Information =
@@ -135,37 +228,7 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Still no threads for processing available");
-      PFILE_FS_ATTRIBUTE_INFORMATION FsAttrInfo;
-
-      if (RequestContext->IrpSp->Parameters.QueryVolume.Length <
-          sizeof(FILE_FS_ATTRIBUTE_INFORMATION)) {
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      FsAttrInfo = (PFILE_FS_ATTRIBUTE_INFORMATION)
-                       RequestContext->Irp->AssociatedIrp.SystemBuffer;
-      FsAttrInfo->FileSystemAttributes = FILE_SUPPORTS_HARD_LINKS |
-                                         FILE_CASE_SENSITIVE_SEARCH |
-                                         FILE_CASE_PRESERVED_NAMES;
-
-      FsAttrInfo->MaximumComponentNameLength = 256;
-      FsAttrInfo->FileSystemNameLength = 8;
-
-      requiredLength = sizeof(FILE_FS_ATTRIBUTE_INFORMATION) +
-                       FsAttrInfo->FileSystemNameLength - sizeof(WCHAR);
-
-      if (RequestContext->IrpSp->Parameters.QueryVolume.Length < requiredLength) {
-        RequestContext->Irp->IoStatus.Information =
-            sizeof(FILE_FS_ATTRIBUTE_INFORMATION);
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      RtlCopyMemory(FsAttrInfo->FileSystemName, L"NTFS",
-                    FsAttrInfo->FileSystemNameLength);
-      RequestContext->Irp->IoStatus.Information = requiredLength;
-      return STATUS_SUCCESS;
+      return DokanQueryPreStartAttributeInformation(RequestContext);
     }
 
     case FileFsFullSizeInformation: {
