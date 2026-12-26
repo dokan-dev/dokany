@@ -42,6 +42,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -1924,6 +1925,110 @@ TEST(UnloadSuite, CloseAndFailedCreateImmediatelyAllowUnload) {
   slot_guard.Disarm();
   slot.Release();
 
+  ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
+}
+
+// Verifies rejected trailing-name and relative IRP_MJ_CREATE requests against
+// the three VPB-less global control devices roll back ActiveControlHandles, and
+// that a direct per-mount disk device bare open/close (ActiveDiskDevices) plus
+// VPB-routed empty/unrooted relative opens rejected by
+// DokanResolveRelatedCreateFileName (Vcb->OpenFileCount) leave no leaked
+// references blocking FSCTL_UNLOAD. (On a mounted FILE_DEVICE_DISK,
+// IopParseDevice routes relative opens through the VPB to volDeviceObject, so
+// the Vcb == NULL OwnsDiskHandleRef failure rollback in DokanDispatchRequest is
+// reachable only from direct kernel/filter-built IRPs.)
+TEST(UnloadSuite, RejectedNonVolumeOpensDoNotLeakUnloadRefs) {
+  if (HasAbandonedMounts() || HasHarnessLeaks()) {
+    GTEST_SKIP()
+        << "Skipping driver unload after a prior abandoned mount or leak.";
+  }
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr std::array<const wchar_t *, 3> kGlobalDevices = {
+      L"\\Device\\Dokan_" DOKAN_MAJOR_API_VERSION,
+      L"\\Device\\DokanFs" DOKAN_MAJOR_API_VERSION,
+      L"\\Device\\DokanCdFs" DOKAN_MAJOR_API_VERSION,
+  };
+
+  ScopedDriverReloadGuard reload_guard(timeout_ms);
+
+  for (const wchar_t *target : kGlobalDevices) {
+    const std::wstring dev_path(target);
+    SCOPED_TRACE(fstest::core::WideToUtf8(dev_path));
+    auto bare = fstest::core::NtCreateFilePath(dev_path, kReadAttrs, 0u,
+                                               fstest::core::kShareAll,
+                                               fstest::nt::kFileOpen, 0u);
+    ASSERT_EQ(bare.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(bare.status);
+    ASSERT_TRUE(bare.value.has_value());
+    EXPECT_EQ(bare.information, fstest::nt::kFileOpened);
+
+    for (const wchar_t *suffix : {L"\\", L"\\sub"}) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(suffix));
+      auto trailing = fstest::core::NtCreateFilePath(
+          dev_path + suffix, kReadAttrs, 0u, fstest::core::kShareAll,
+          fstest::nt::kFileOpen, 0u);
+      EXPECT_EQ(trailing.status, STATUS_OBJECT_NAME_INVALID)
+          << fstest::core::FormatNtStatus(trailing.status);
+    }
+    auto rel_empty = fstest::core::NtCreateFilePath(
+        L"", kReadAttrs, 0u, fstest::core::kShareAll, fstest::nt::kFileOpen, 0u,
+        bare.value->get());
+    EXPECT_EQ(rel_empty.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(rel_empty.status);
+    auto rel_sub = fstest::core::NtCreateFilePath(
+        L"sub", kReadAttrs, 0u, fstest::core::kShareAll, fstest::nt::kFileOpen,
+        0u, bare.value->get());
+    EXPECT_EQ(rel_sub.status, STATUS_OBJECT_NAME_INVALID)
+        << fstest::core::FormatNtStatus(rel_sub.status);
+  }
+
+  {
+    auto fs = ControllableFs::Create(L"UnloadNonVolOpen");
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    std::wstring kernel_device;
+    ASSERT_TRUE(
+        FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+        << error;
+    auto disk = fstest::core::NtCreateFilePath(
+        KernelDeviceToNtPath(kernel_device), kReadAttrs, 0u,
+        fstest::core::kShareAll, fstest::nt::kFileOpen, 0u);
+    ASSERT_EQ(disk.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(disk.status);
+    ASSERT_TRUE(disk.value.has_value());
+    EXPECT_EQ(disk.information, fstest::nt::kFileOpened);
+
+    // Both relative opens route via the mounted VPB to volDeviceObject
+    // (DokanResolveRelatedCreateFileName), returning STATUS_INVALID_PARAMETER
+    // and exercising Vcb->OpenFileCount rollback rather than OwnsDiskHandleRef.
+    for (const wchar_t *rel : {L"", L"sub"}) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(rel));
+      auto rel_res = fstest::core::NtCreateFilePath(
+          rel, kReadAttrs, 0u, fstest::core::kShareAll, fstest::nt::kFileOpen,
+          0u, disk.value->get());
+      EXPECT_EQ(rel_res.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(rel_res.status);
+    }
+    disk.value.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+    ASSERT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+  }
+
+  auto global = OpenGlobalControlDevice(kReadAttrs);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  const FsctlOutcome unload =
+      SendUnloadWithBusyRetry(global.value->get(), timeout_ms);
+  ASSERT_TRUE(unload.succeeded_strict())
+      << "timed_out=" << unload.timed_out
+      << " status=" << fstest::core::FormatNtStatus(unload.status);
+  global.value->reset();
+
+  ASSERT_NO_FATAL_FAILURE(
+      WaitStoppedAndReload(reload_guard, timeout_ms, /*check_objects=*/true));
   ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
 }
 
