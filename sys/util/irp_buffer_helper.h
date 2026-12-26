@@ -31,6 +31,23 @@ ULONG GetProvidedOutputSize(_In_ PIRP Irp);
 PVOID GetInputBuffer(_In_ PIRP Irp);
 PVOID GetOutputBuffer(_In_ PIRP Irp);
 
+// Returns TRUE when Mdl is a single (unchained) MDL spanning at least
+// RequiredLength bytes (with RequiredLength > 0).
+static inline BOOLEAN DokanHasSingleMdlSpan(_In_ const MDL *Mdl,
+                                            _In_ ULONG RequiredLength) {
+  return (BOOLEAN)(RequiredLength > 0 && Mdl->Next == NULL &&
+                   MmGetMdlByteCount(Mdl) >= RequiredLength);
+}
+
+// Validates that Mdl is a single (unchained) MDL spanning at least
+// RequiredLength bytes (RequiredLength > 0) and maps it into non-executable
+// system address space. Returns STATUS_INSUFFICIENT_RESOURCES when Mdl is NULL
+// or mapping fails, and STATUS_INVALID_PARAMETER when RequiredLength is 0 or
+// Mdl is chained or shorter than RequiredLength.
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanMapSingleMdl(_In_opt_ PMDL Mdl, _In_ ULONG RequiredLength,
+                      _Outptr_result_nullonfailure_ PVOID *OutAddress);
+
 // Returns the input EVENT_INFORMATION header when the IRP provides at least the
 // fixed header (up to Buffer) and StructSize lies within
 // [FIELD_OFFSET(EVENT_INFORMATION, Buffer), inputSize]; otherwise returns NULL.
