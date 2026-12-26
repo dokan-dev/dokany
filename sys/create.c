@@ -868,6 +868,31 @@ static BOOLEAN DokanIsPreStartSystemVolumeInfoPath(
   return (BOOLEAN)(nextChar == L'\\' || nextChar == L':');
 }
 
+// Handles IRP_MJ_CREATE on device objects without a VCB (the three global
+// control devices and direct opens of a per-mount disk device object). None of
+// these devices expose a file namespace, so reject trailing-name and relative
+// opens and report FILE_OPENED for bare opens.
+static NTSTATUS DokanHandleNonVolumeCreate(__in PREQUEST_CONTEXT RequestContext,
+                                           __in const FILE_OBJECT *FileObject) {
+  RequestContext->Irp->IoStatus.Information = 0;
+  if (FileObject->FileName.Length != 0) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting non-empty FileName (Length=%lu) on non-volume device",
+        (ULONG)FileObject->FileName.Length);
+    return STATUS_OBJECT_NAME_INVALID;
+  }
+  if (FileObject->RelatedFileObject != NULL) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting relative open (RelatedFileObject=%p) on non-volume device",
+        FileObject->RelatedFileObject);
+    return STATUS_INVALID_PARAMETER;
+  }
+  RequestContext->Irp->IoStatus.Information = FILE_OPENED;
+  return STATUS_SUCCESS;
+}
+
 // Handles early IRP_MJ_CREATE requests arriving before user mode starts
 // pulling events (internal mount trigger, pre-mount root FileFs* probes, and
 // early minifilter opens). Rejects System Volume Information (case-insensitive)
@@ -1254,7 +1279,7 @@ Return Value:
         (RequestContext->IrpSp->Parameters.Create.Options >> 24) & 0x000000ff;
 
     if (RequestContext->Vcb == NULL) {
-      status = STATUS_SUCCESS;
+      status = DokanHandleNonVolumeCreate(RequestContext, fileObject);
       __leave;
     }
 

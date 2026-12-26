@@ -1278,15 +1278,20 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   RtlInitUnicodeString(&fsDiskDeviceName, DOKAN_GLOBAL_FS_DISK_DEVICE_NAME);
   RtlInitUnicodeString(&fsCdDeviceName, DOKAN_GLOBAL_FS_CD_DEVICE_NAME);
 
-  status = IoCreateDeviceSecure(DriverObject,         // DriverObject
-                                sizeof(DOKAN_GLOBAL), // DeviceExtensionSize
-                                &deviceName,          // DeviceName
-                                FILE_DEVICE_UNKNOWN,  // DeviceType
-                                0,                    // DeviceCharacteristics
-                                FALSE,                // Not Exclusive
-                                &sddl,                // Default SDDL String
-                                NULL,                 // Device Class GUID
-                                &deviceObject);       // DeviceObject
+  // Set FILE_DEVICE_SECURE_OPEN on the three global control devices so the I/O
+  // Manager applies sddl to trailing-name and relative opens as well as bare
+  // opens. Per-mount disk and network volume devices keep this flag gated on an
+  // explicit VolumeSecurityDescriptor.
+  status =
+      IoCreateDeviceSecure(DriverObject,             // DriverObject
+                           sizeof(DOKAN_GLOBAL),     // DeviceExtensionSize
+                           &deviceName,              // DeviceName
+                           FILE_DEVICE_UNKNOWN,      // DeviceType
+                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                           FALSE,                    // Not Exclusive
+                           &sddl,                    // Default SDDL String
+                           NULL,                     // Device Class GUID
+                           &deviceObject);           // DeviceObject
 
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("IoCreateDevice returned 0x%x %s", status,
@@ -1298,15 +1303,16 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   // Create supported file system device types; registered after DriverEntry
   // completes all fallible initialization.
 
-  status = IoCreateDeviceSecure(DriverObject,      // DriverObject
-                                0,                 // DeviceExtensionSize
-                                &fsDiskDeviceName, // DeviceName
-                                FILE_DEVICE_DISK_FILE_SYSTEM, // DeviceType
-                                0,                    // DeviceCharacteristics
-                                FALSE,                // Not Exclusive
-                                &sddl,                // Default SDDL String
-                                NULL,                 // Device Class GUID
-                                &fsDiskDeviceObject); // DeviceObject
+  status =
+      IoCreateDeviceSecure(DriverObject,                  // DriverObject
+                           0,                             // DeviceExtensionSize
+                           &fsDiskDeviceName,             // DeviceName
+                           FILE_DEVICE_DISK_FILE_SYSTEM,  // DeviceType
+                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                           FALSE,                    // Not Exclusive
+                           &sddl,                    // Default SDDL String
+                           NULL,                     // Device Class GUID
+                           &fsDiskDeviceObject);     // DeviceObject
 
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("IoCreateDevice Disk FileSystem failed: 0x%x %s", status,
@@ -1316,15 +1322,16 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   }
   DOKAN_LOG_("DokanDiskFileSystemDevice: \"%wZ\" created", &fsDiskDeviceName);
 
-  status = IoCreateDeviceSecure(DriverObject,    // DriverObject
-                                0,               // DeviceExtensionSize
-                                &fsCdDeviceName, // DeviceName
-                                FILE_DEVICE_CD_ROM_FILE_SYSTEM, // DeviceType
-                                0,                  // DeviceCharacteristics
-                                FALSE,              // Not Exclusive
-                                &sddl,              // Default SDDL String
-                                NULL,               // Device Class GUID
-                                &fsCdDeviceObject); // DeviceObject
+  status =
+      IoCreateDeviceSecure(DriverObject,     // DriverObject
+                           0,                // DeviceExtensionSize
+                           &fsCdDeviceName,  // DeviceName
+                           FILE_DEVICE_CD_ROM_FILE_SYSTEM,  // DeviceType
+                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                           FALSE,                    // Not Exclusive
+                           &sddl,                    // Default SDDL String
+                           NULL,                     // Device Class GUID
+                           &fsCdDeviceObject);       // DeviceObject
 
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("IoCreateDevice Cd FileSystem failed: 0x%x %s", status,
