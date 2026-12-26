@@ -334,4 +334,14 @@ int ComputePullThreadCount() noexcept {
   return std::clamp(bits, kMinPullThreads, kMaxPullThreads);
 }
 
+std::wstring MakeUniqueTestUncName(std::wstring_view tag, int round) {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t id = seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  std::wstring name(L"\\dokan_dt_");
+  name.append(tag);
+  name += L"_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
+          std::to_wstring(round) + L"_" + std::to_wstring(id) + L"\\share";
+  return name;
+}
+
 }  // namespace dokan_driver_test

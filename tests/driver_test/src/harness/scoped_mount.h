@@ -112,4 +112,8 @@ bool WaitForDispatchReady(const std::shared_ptr<ControllableFs> &fs,
 // simultaneously parked callbacks never starve on low-vCPU hosts.
 int ComputePullThreadCount() noexcept;
 
+// Builds a process- and sequence-unique UNC share name ("\dokan_dt_<tag>_...")
+// for DOKAN_OPTION_NETWORK tests.
+std::wstring MakeUniqueTestUncName(std::wstring_view tag, int round);
+
 }  // namespace dokan_driver_test

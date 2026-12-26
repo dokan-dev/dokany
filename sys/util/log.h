@@ -202,19 +202,29 @@ VOID DokanShutdownLogCache(VOID);
   DOKAN_LOG_MJ_IRP(RequestContext, "Begin ProcessId=%lu",                      \
                    RequestContext->ProcessId)
 
-// Log the Irp on exit of the dispatch.
+// Log the Irp on exit of the dispatch. When DoNotComplete is set or Status is
+// STATUS_PENDING, IRP ownership has already transferred and a racing
+// completion, close, and unmount may have freed Vcb, so emit DDbgPrint only
+// using the stack-copied Irp pointer value (avoiding PushDokanLogEntry's Vcb
+// dereference and avoiding flooding the global Vcb == NULL log cache).
 #define DOKAN_LOG_END_MJ(RequestContext, Status)                               \
   do {                                                                         \
-    if (RequestContext->DoNotComplete) {                                       \
-      DOKAN_LOG_FINE_IRP(RequestContext, "End - Irp not completed %s",         \
-                         DokanGetNTSTATUSStr(Status));                         \
-    } else if (Status == STATUS_PENDING) {                                     \
-      DOKAN_LOG_FINE_IRP(RequestContext, "End - Irp is marked pending");       \
+    if ((RequestContext)->DoNotComplete) {                                     \
+      if (g_Debug && !(RequestContext)->DoNotLogActivity) {                    \
+        DDbgPrint("[%d]" DOKAN_LOG_HEADER "[%p]: End - Irp not completed %s",  \
+                  KeGetCurrentIrql(), (RequestContext)->Irp,                   \
+                  DokanGetNTSTATUSStr(Status))                                 \
+      }                                                                        \
+    } else if ((Status) == STATUS_PENDING) {                                   \
+      if (g_Debug && !(RequestContext)->DoNotLogActivity) {                    \
+        DDbgPrint("[%d]" DOKAN_LOG_HEADER "[%p]: End - Irp is marked pending", \
+                  KeGetCurrentIrql(), (RequestContext)->Irp)                   \
+      }                                                                        \
     } else {                                                                   \
-      DOKAN_LOG_FINE_IRP(RequestContext, "End - %s Information=%llx",          \
+      DOKAN_LOG_FINE_IRP((RequestContext), "End - %s Information=%llx",        \
                          DokanGetNTSTATUSStr(Status),                          \
-                         RequestContext->Irp->IoStatus.Information);           \
-      DokanCompleteIrpRequest(RequestContext->Irp, Status);                    \
+                         (RequestContext)->Irp->IoStatus.Information);         \
+      DokanCompleteIrpRequest((RequestContext)->Irp, (Status));                \
     }                                                                          \
   } while (0)
 

@@ -355,9 +355,9 @@ NTSTATUS DokanBuildRequestContext(_In_ PDEVICE_OBJECT DeviceObject,
 
 // Resolves the completion status for an expected exception caught inside
 // DokanDispatchRequest so the outer __finally tail remains the single IRP
-// completion point (completing before DokanReleaseVcbOpenRef and avoiding
-// BugCheck 0x44 from DokanBuildRequestInternal's outer __except). Leaves
-// Irp->IoStatus.Information untouched when DoNotComplete is TRUE or
+// completion point (releasing the VCB open reference before completing the IRP
+// and avoiding BugCheck 0x44 from DokanBuildRequestInternal's outer __except).
+// Leaves Irp->IoStatus.Information untouched when DoNotComplete is TRUE or
 // status == STATUS_PENDING because the IRP may already be owned elsewhere.
 static NTSTATUS DokanResolveDispatchExceptionStatus(_In_opt_ PDokanVCB Vcb,
                                                     BOOLEAN DoNotComplete,
@@ -624,10 +624,18 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
     // DokanCompleteIrpRequest rather than delegating completion to FsRtl.
     NT_ASSERT(!requestContext.DoNotComplete ||
               !DokanIsSyncWaitMajorFunction(majorFunction));
-    DOKAN_LOG_END_MJ((&requestContext), status);
-
     if (releaseOpenRef) {
+      // Log while vcb is still pinned by OpenFileCount, then release the open
+      // reference strictly before completing the IRP so the in-flight IRP keeps
+      // the volume device object referenced and callers cannot observe a stale
+      // OpenFileCount after completion.
+      DOKAN_LOG_FINE_IRP((&requestContext), "End - %s Information=%llx",
+                         DokanGetNTSTATUSStr(status),
+                         requestContext.Irp->IoStatus.Information);
       DokanReleaseVcbOpenRef(vcb);
+      DokanCompleteIrpRequest(requestContext.Irp, status);
+    } else {
+      DOKAN_LOG_END_MJ((&requestContext), status);
     }
   }
   return status;

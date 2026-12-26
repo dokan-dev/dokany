@@ -961,6 +961,10 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_INVALID_PARAMETER;
   }
 
+  PDokanDCB dcb = RequestContext->Dcb;
+  UCHAR removeLockTag = 0;
+  BOOLEAN removeLockHeld = FALSE;
+
   // We check if we will have the space to sent the event before registering it
   // to the pending IRPs. Write is an exception as it has a special workflow for
   // large buffer that will request userland to allocate a specific buffer size
@@ -974,14 +978,25 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
                            L"IRP %xh, canceling it.",
                            RequestContext->IrpSp->MajorFunction);
   } else {
-    status = RegisterPendingIrpMain(RequestContext, EventContext,
-                                    &RequestContext->Dcb->PendingIrp,
-                                    /*CheckMount=*/TRUE,
-                                    /*CurrentStatus=*/STATUS_SUCCESS);
+    // Pin Dcb->RemoveLock before RegisterPendingIrpMain drops
+    // PendingIrp.ListLock: once queued, a racing cancel or unmount can complete
+    // the IRP and close the last handle, so hold RemoveLock to keep
+    // DokanEventRelease from advancing to VcbDismounted and deleting VCB/DCB
+    // until DokanEventNotification and the trailing log return.
+    NTSTATUS lockStatus = IoAcquireRemoveLock(&dcb->RemoveLock, &removeLockTag);
+    if (!NT_SUCCESS(lockStatus)) {
+      status = STATUS_NO_SUCH_DEVICE;
+    } else {
+      removeLockHeld = TRUE;
+      status =
+          RegisterPendingIrpMain(RequestContext, EventContext, &dcb->PendingIrp,
+                                 /*CheckMount=*/TRUE,
+                                 /*CurrentStatus=*/STATUS_SUCCESS);
+    }
   }
 
   if (status == STATUS_PENDING) {
-    DokanEventNotification(RequestContext->Dcb, EventContext);
+    DokanEventNotification(dcb, EventContext);
   } else {
     DokanFreeEventContext(EventContext);
     DokanFreeStagedIrpContext(RequestContext->Irp,
@@ -991,6 +1006,9 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Pending Registration: %s", DokanGetNTSTATUSStr(status));
+  if (removeLockHeld) {
+    IoReleaseRemoveLock(&dcb->RemoveLock, &removeLockTag);
+  }
   return status;
 }
 

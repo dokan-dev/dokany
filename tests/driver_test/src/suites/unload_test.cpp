@@ -19,6 +19,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
@@ -279,21 +280,6 @@ bool QueryMountManagerPoints(MountMgrPointsSnapshot *snapshot_out,
   }
   return true;
 }
-
-struct StopFlagGuard {
-  std::shared_ptr<std::atomic<bool>> stop;
-
-  explicit StopFlagGuard(std::shared_ptr<std::atomic<bool>> flag) noexcept
-      : stop(std::move(flag)) {}
-  ~StopFlagGuard() {
-    if (stop != nullptr) {
-      stop->store(true, std::memory_order_release);
-    }
-  }
-
-  StopFlagGuard(const StopFlagGuard &) = delete;
-  StopFlagGuard &operator=(const StopFlagGuard &) = delete;
-};
 
 bool IsExpectedUnloadingControlOpenError(DWORD err) {
   return err == static_cast<DWORD>(ERROR_FILE_NOT_FOUND) ||
@@ -1158,6 +1144,786 @@ TEST(UnloadSuite, ConcurrentUnloadRacesControlOpensAndEventStart) {
 
   slot_guard.Disarm();
   slot.Release();
+  ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
+}
+
+constexpr DWORD kRacePageSize = 4096u;
+constexpr size_t kRaceMappedPages = 16u;
+
+// Isolated POD-only SEH wrapper (no C++ destructors, avoiding MSVC C2712) so
+// paging faults aborted by a concurrent FSCTL_EVENT_RELEASE return false.
+bool TryTouchMappedPage(volatile uint8_t *page, bool write,
+                        uint8_t value) noexcept {
+  __try {
+    if (write) {
+      *page = value;
+    } else {
+      const uint8_t observed = *page;
+      static_cast<void>(observed);
+    }
+    return true;
+  } __except (GetExceptionCode() == static_cast<DWORD>(STATUS_IN_PAGE_ERROR)
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
+struct UnmountIoRaceTotals {
+  uint64_t lock_ops = 0;
+  uint64_t unlock_ops = 0;
+  uint64_t read_ops = 0;
+  uint64_t write_ops = 0;
+  uint64_t dir_ops = 0;
+  uint64_t vol_ops = 0;
+  uint64_t sec_ops = 0;
+  uint64_t paging_ops = 0;
+};
+
+struct UnmountIoRaceState {
+  explicit UnmountIoRaceState(int parties) : barrier(parties) {}
+  SyncBarrier barrier;
+  std::shared_ptr<std::atomic<bool>> stop =
+      std::make_shared<std::atomic<bool>>(false);
+  std::atomic<bool> unmount_started{false};
+  std::atomic<uint64_t> lock_ops{0};
+  std::atomic<uint64_t> unlock_ops{0};
+  std::atomic<uint64_t> read_ops{0};
+  std::atomic<uint64_t> write_ops{0};
+  std::atomic<uint64_t> dir_ops{0};
+  std::atomic<uint64_t> vol_ops{0};
+  std::atomic<uint64_t> sec_ops{0};
+  std::atomic<uint64_t> paging_ops{0};
+  BoundedErrorLog errors{12u};
+
+  bool AllWorkersStarted() const noexcept {
+    return unlock_ops.load(std::memory_order_relaxed) > 0u &&
+           read_ops.load(std::memory_order_relaxed) > 0u &&
+           write_ops.load(std::memory_order_relaxed) > 0u &&
+           sec_ops.load(std::memory_order_relaxed) > 0u &&
+           paging_ops.load(std::memory_order_relaxed) > 0u;
+  }
+};
+
+void RunUserModeLockRaceWorker(const std::shared_ptr<UnmountIoRaceState> &state,
+                               const std::wstring &path, DWORD timeout_ms) {
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, fstest::core::kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  const DWORD open_err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  AsyncRequestGuard guard{h.get(), std::make_unique<AsyncRequest>(64u)};
+  const DWORD req_err = guard.req->valid() ? ERROR_SUCCESS : ::GetLastError();
+  const bool ready = h.valid() && guard.req->valid();
+  if (!ready) {
+    state->errors.Add(
+        "lock worker setup failed: " +
+        fstest::core::FormatWin32Error(h.valid() ? req_err : open_err));
+  }
+  if (!state->barrier.ArriveAndWait() || !ready) {
+    return;
+  }
+  constexpr DWORD kLockLen = 64u;
+  uint32_t iter = 0;
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const DWORD offset = (iter & 7u) * kLockLen;
+    guard.req->Reset(offset);
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::LockFileEx(
+        h.get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+        kLockLen, 0, &guard.req->ov);
+    if (!FinishOverlappedForUnmountRace(
+            h.get(), ok, guard.req.get(), timeout_ms,
+            UnmountRaceOp::kWriteLockOrQuery, state->unmount_started,
+            "LockFileEx", &state->errors)) {
+      break;
+    }
+    state->lock_ops.fetch_add(1u, std::memory_order_relaxed);
+    if (!UnlockFileRangeForUnmountRace(h.get(), offset, kLockLen,
+                                       state->unmount_started,
+                                       &state->errors)) {
+      break;
+    }
+    state->unlock_ops.fetch_add(1u, std::memory_order_relaxed);
+    ++iter;
+  }
+  guard.CancelAndDrain();
+  h.reset();
+}
+
+void RunAsyncDataIoRaceWorker(const std::shared_ptr<UnmountIoRaceState> &state,
+                              const std::wstring &path, bool is_write,
+                              DWORD timeout_ms) {
+  const DWORD access = is_write ? GENERIC_WRITE : GENERIC_READ;
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), access, fstest::core::kShareAll, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+  const DWORD open_err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  AsyncRequestGuard guard{h.get(),
+                          std::make_unique<AsyncRequest>(kRacePageSize)};
+  const DWORD req_err = guard.req->valid() ? ERROR_SUCCESS : ::GetLastError();
+  const bool ready = h.valid() && guard.req->valid();
+  if (!ready) {
+    state->errors.Add(
+        std::string(is_write ? "write" : "read") + " worker setup failed: " +
+        fstest::core::FormatWin32Error(h.valid() ? req_err : open_err));
+  }
+  if (!state->barrier.ArriveAndWait() || !ready) {
+    return;
+  }
+  if (is_write) {
+    std::memset(guard.req->bytes(), 0x6Bu, kRacePageSize);
+  }
+  uint64_t iter = 0;
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const uint64_t offset = (iter & 15u) * kRacePageSize;
+    guard.req->Reset(offset);
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = is_write
+                        ? ::WriteFile(h.get(), guard.req->bytes(),
+                                      kRacePageSize, nullptr, &guard.req->ov)
+                        : ::ReadFile(h.get(), guard.req->bytes(), kRacePageSize,
+                                     nullptr, &guard.req->ov);
+    const UnmountRaceOp op =
+        is_write ? UnmountRaceOp::kWriteLockOrQuery : UnmountRaceOp::kRead;
+    if (!FinishOverlappedForUnmountRace(h.get(), ok, guard.req.get(),
+                                        timeout_ms, op, state->unmount_started,
+                                        is_write ? "WriteFile" : "ReadFile",
+                                        &state->errors)) {
+      break;
+    }
+    if (is_write) {
+      state->write_ops.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+      state->read_ops.fetch_add(1u, std::memory_order_relaxed);
+    }
+    ++iter;
+  }
+  guard.CancelAndDrain();
+  h.reset();
+}
+
+bool RunOneQueryIteration(HANDLE dir_h, HANDLE sec_h,
+                          std::vector<uint64_t> *dir_buf,
+                          std::vector<uint8_t> *sd_buf,
+                          UnmountIoRaceState *state) {
+  if (::GetFileInformationByHandleEx(
+          dir_h, FileIdBothDirectoryRestartInfo, dir_buf->data(),
+          static_cast<DWORD>(dir_buf->size() * sizeof(uint64_t))) == FALSE) {
+    const DWORD err = ::GetLastError();
+    if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                  state->unmount_started)) {
+      state->errors.Add("GetFileInformationByHandleEx failed: " +
+                        fstest::core::FormatWin32Error(err));
+    }
+    return false;
+  }
+  state->dir_ops.fetch_add(1u, std::memory_order_relaxed);
+
+  wchar_t vol_name[64] = {};
+  if (::GetVolumeInformationByHandleW(
+          sec_h, vol_name, static_cast<DWORD>(std::size(vol_name)), nullptr,
+          nullptr, nullptr, nullptr, 0) == FALSE) {
+    const DWORD err = ::GetLastError();
+    if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                  state->unmount_started)) {
+      state->errors.Add("GetVolumeInformationByHandleW failed: " +
+                        fstest::core::FormatWin32Error(err));
+    }
+    return false;
+  }
+  state->vol_ops.fetch_add(1u, std::memory_order_relaxed);
+
+  DWORD needed = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL sec_ok = ::GetKernelObjectSecurity(
+      sec_h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      sd_buf->data(), static_cast<DWORD>(sd_buf->size()), &needed);
+  if (sec_ok == FALSE) {
+    const DWORD err = ::GetLastError();
+    // ControllableFs::HandleGetFileSecurity returns STATUS_NOT_IMPLEMENTED, and
+    // DispatchQuerySecurity falls back to DefaultGetFileSecurity (returning a
+    // default descriptor or STATUS_BUFFER_OVERFLOW ->
+    // ERROR_INSUFFICIENT_BUFFER) after traversing DokanDispatchQuerySecurity's
+    // MDL + pending-IRP path.
+    if (err != ERROR_INSUFFICIENT_BUFFER) {
+      if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                    state->unmount_started)) {
+        state->errors.Add("GetKernelObjectSecurity failed: " +
+                          fstest::core::FormatWin32Error(err));
+      }
+      return false;
+    }
+  }
+  state->sec_ops.fetch_add(1u, std::memory_order_relaxed);
+  return true;
+}
+
+void RunQueryRaceWorker(const std::shared_ptr<UnmountIoRaceState> &state,
+                        const std::wstring &dir_path,
+                        const std::wstring &sec_path) {
+  fstest::core::UniqueHandle dir_h(
+      ::CreateFileW(dir_path.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                    fstest::core::kShareAll, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  const DWORD dir_err = dir_h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  fstest::core::UniqueHandle sec_h(::CreateFileW(
+      sec_path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+      fstest::core::kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+      nullptr));
+  const DWORD sec_err = sec_h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  const bool ready = dir_h.valid() && sec_h.valid();
+  if (!ready) {
+    state->errors.Add(
+        "query worker setup failed: " +
+        fstest::core::FormatWin32Error(dir_h.valid() ? sec_err : dir_err));
+  }
+  if (!state->barrier.ArriveAndWait() || !ready) {
+    return;
+  }
+  std::vector<uint64_t> dir_buf(512u, 0u);
+  std::vector<uint8_t> sd_buf(512u, 0u);
+  while (!state->stop->load(std::memory_order_acquire)) {
+    if (!RunOneQueryIteration(dir_h.get(), sec_h.get(), &dir_buf, &sd_buf,
+                              state.get())) {
+      break;
+    }
+  }
+  sec_h.reset();
+  dir_h.reset();
+}
+
+void RunPagingIoRaceWorker(const std::shared_ptr<UnmountIoRaceState> &state,
+                           const std::wstring &path) {
+  constexpr size_t kViewBytes = kRaceMappedPages * kRacePageSize;
+  fstest::core::UniqueHandle file_h(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, fstest::core::kShareAll,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle mapping;
+  if (file_h.valid()) {
+    mapping.reset(::CreateFileMappingW(file_h.get(), nullptr, PAGE_READWRITE, 0,
+                                       0, nullptr));
+  }
+  void *view = nullptr;
+  if (mapping.valid()) {
+    view = ::MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                           kViewBytes);
+  }
+  if (view == nullptr) {
+    state->errors.Add("paging worker mapping failed: " +
+                      fstest::core::FormatWin32Error(::GetLastError()));
+  }
+  if (!state->barrier.ArriveAndWait() || view == nullptr) {
+    if (view != nullptr) {
+      static_cast<void>(::UnmapViewOfFile(view));
+    }
+    return;
+  }
+  auto *base = static_cast<uint8_t *>(view);
+  size_t iter = 0;
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const size_t page_idx = iter % kRaceMappedPages;
+    uint8_t *page = base + page_idx * kRacePageSize;
+    const bool write = (page_idx & 1u) != 0u;
+    if (!TryTouchMappedPage(page, write, static_cast<uint8_t>(iter & 0xFFu))) {
+      if (!state->unmount_started.load(std::memory_order_acquire)) {
+        state->errors.Add("STATUS_IN_PAGE_ERROR before unmount started");
+      }
+      break;
+    }
+    if (write && ::FlushViewOfFile(page, kRacePageSize) == FALSE) {
+      const DWORD err = ::GetLastError();
+      if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                    state->unmount_started)) {
+        state->errors.Add("FlushViewOfFile failed: " +
+                          fstest::core::FormatWin32Error(err));
+      }
+      break;
+    }
+    state->paging_ops.fetch_add(1u, std::memory_order_relaxed);
+    ++iter;
+  }
+  static_cast<void>(::UnmapViewOfFile(view));
+  mapping.reset();
+  file_h.reset();
+}
+
+void RunAsyncLockAndIoUnmountRound(bool is_network, int round, DWORD timeout_ms,
+                                   UnmountIoRaceTotals *totals) {
+  SCOPED_TRACE("network=" + std::to_string(is_network) +
+               " round=" + std::to_string(round));
+  auto fs = ControllableFs::Create(L"AsyncIoUnmount");
+  const size_t kDataBytes = kRaceMappedPages * kRacePageSize;
+  fs->SeedFile(L"\\lock.bin", std::vector<uint8_t>(kRacePageSize * 2u, 0x11u));
+  fs->SeedFile(L"\\read.bin", std::vector<uint8_t>(kDataBytes, 0x22u));
+  fs->SeedFile(L"\\write.bin", std::vector<uint8_t>(kDataBytes, 0x33u));
+  fs->SeedFile(L"\\mapped.bin", std::vector<uint8_t>(kDataBytes, 0x44u));
+  fs->SeedFile(L"\\sec.bin", std::vector<uint8_t>(64u, 0x55u));
+  fs->SeedDirectory(L"\\dir");
+  fs->SeedFile(L"\\dir\\entry.txt", {'e'});
+
+  // ControllableFs defaults lock/unlock to STATUS_NOT_IMPLEMENTED; install
+  // single-owner hooks for the isolated lock.bin before mounting.
+  ScopedClearHooks clear_hooks(fs);
+  auto allow_lock = [](const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path != L"\\LOCK.BIN") {
+      return false;
+    }
+    *st = STATUS_SUCCESS;
+    return true;
+  };
+  fs->SetHook(FsOp::kLockFile, allow_lock);
+  fs->SetHook(FsOp::kUnlockFile, allow_lock);
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_FILELOCK_USER_MODE;
+  if (is_network) {
+    cfg.extra_options |= DOKAN_OPTION_NETWORK;
+    cfg.unc_name = MakeUniqueTestUncName(L"iorace", round);
+  }
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring mount_point = mount.mount_point();
+  auto rel_global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(rel_global.ok())
+      << fstest::core::FormatWin32Error(rel_global.error);
+
+  auto state = std::make_shared<UnmountIoRaceState>(6);
+  std::vector<ScopedWorker> workers;
+  workers.reserve(5u);
+  BarrierAbortGuard barrier_guard{
+      std::shared_ptr<SyncBarrier>(state, &state->barrier)};
+  StopFlagGuard stop_guard(state->stop);
+
+  const std::wstring lock_path = mount.Path(L"lock.bin");
+  const std::wstring read_path = mount.Path(L"read.bin");
+  const std::wstring write_path = mount.Path(L"write.bin");
+  const std::wstring dir_path = mount.Path(L"dir");
+  const std::wstring sec_path = mount.Path(L"sec.bin");
+  const std::wstring mapped_path = mount.Path(L"mapped.bin");
+
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, lock_path, timeout_ms] {
+    RunUserModeLockRaceWorker(state, lock_path, timeout_ms);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, read_path, timeout_ms] {
+    RunAsyncDataIoRaceWorker(state, read_path, /*is_write=*/false, timeout_ms);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, write_path, timeout_ms] {
+    RunAsyncDataIoRaceWorker(state, write_path, /*is_write=*/true, timeout_ms);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, dir_path, sec_path] {
+    RunQueryRaceWorker(state, dir_path, sec_path);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start(
+      [state, mapped_path] { RunPagingIoRaceWorker(state, mapped_path); }));
+
+  ASSERT_TRUE(state->barrier.ArriveAndWait());
+  const DWORD warm_ms = (timeout_ms < 2000u) ? timeout_ms : 2000u;
+  const ULONGLONG warm_deadline = ::GetTickCount64() + warm_ms;
+  while (!state->AllWorkersStarted() && ::GetTickCount64() < warm_deadline) {
+    WaitBoundedMs(2u);
+  }
+
+  state->unmount_started.store(true, std::memory_order_release);
+  const FsctlOutcome rel =
+      ReleaseMountByNameRaw(rel_global.value->get(), mount_point, timeout_ms);
+  rel_global.value->reset();
+  EXPECT_TRUE(rel.succeeded_strict())
+      << "FSCTL_EVENT_RELEASE failed: timed_out=" << rel.timed_out
+      << " status=" << fstest::core::FormatNtStatus(rel.status);
+  state->stop->store(true, std::memory_order_release);
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    EXPECT_TRUE(workers[i].Join(timeout_ms))
+        << "race worker " << i << " stayed blocked after FSCTL_EVENT_RELEASE";
+  }
+  for (const std::string &e : state->errors.Take()) {
+    ADD_FAILURE() << e;
+  }
+  totals->lock_ops += state->lock_ops.load(std::memory_order_relaxed);
+  totals->unlock_ops += state->unlock_ops.load(std::memory_order_relaxed);
+  totals->read_ops += state->read_ops.load(std::memory_order_relaxed);
+  totals->write_ops += state->write_ops.load(std::memory_order_relaxed);
+  totals->dir_ops += state->dir_ops.load(std::memory_order_relaxed);
+  totals->vol_ops += state->vol_ops.load(std::memory_order_relaxed);
+  totals->sec_ops += state->sec_ops.load(std::memory_order_relaxed);
+  totals->paging_ops += state->paging_ops.load(std::memory_order_relaxed);
+
+  ASSERT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+}
+
+void WaitStoppedAndReload(const ScopedDriverReloadGuard &reload_guard,
+                          DWORD timeout_ms, bool check_objects) {
+  DWORD last_state = 0;
+  std::string error;
+  ASSERT_TRUE(WaitForDriverServiceState(SERVICE_STOPPED, kServiceStopTimeoutMs,
+                                        &last_state, &error))
+      << error;
+  if (check_objects) {
+    ASSERT_NO_FATAL_FAILURE(ExpectFltmcCleanAfterUnload(timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoLingeringDokanObjectsAfterUnload());
+  }
+  ASSERT_TRUE(reload_guard.ReloadNow(timeout_ms, &error)) << error;
+}
+
+// Stresses concurrent user-mode lock, async read/write, query, and paging I/O
+// against FSCTL_EVENT_RELEASE followed by FSCTL_UNLOAD. This test does not
+// enable or query Driver Verifier itself; run with Driver Verifier Special Pool
+// enabled (for example, `verifier /standard /driver dokan3.sys`) to trap
+// use-after-free accesses during teardown.
+TEST(UnloadSuite, AsyncLockAndIoRaceUnmountUnderSpecialPool) {
+  if (HasAbandonedMounts() || HasHarnessLeaks()) {
+    GTEST_SKIP()
+        << "Skipping driver unload after a prior abandoned mount or leak.";
+  }
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ScopedDriverReloadGuard reload_guard(timeout_ms);
+
+  UnmountIoRaceTotals totals;
+  constexpr int kRoundsPerKind = 3;
+  for (const bool is_network : {false, true}) {
+    for (int round = 0; round < kRoundsPerKind; ++round) {
+      ASSERT_NO_FATAL_FAILURE(RunAsyncLockAndIoUnmountRound(
+          is_network, round, timeout_ms, &totals));
+    }
+  }
+
+  EXPECT_GT(totals.lock_ops, 0u);
+  EXPECT_GT(totals.unlock_ops, 0u);
+  EXPECT_GT(totals.read_ops, 0u);
+  EXPECT_GT(totals.write_ops, 0u);
+  EXPECT_GT(totals.dir_ops, 0u);
+  EXPECT_GT(totals.vol_ops, 0u);
+  EXPECT_GT(totals.sec_ops, 0u);
+  EXPECT_GT(totals.paging_ops, 0u);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  const FsctlOutcome unload =
+      SendUnloadWithBusyRetry(global.value->get(), timeout_ms);
+  ASSERT_TRUE(unload.succeeded_strict())
+      << "timed_out=" << unload.timed_out
+      << " status=" << fstest::core::FormatNtStatus(unload.status);
+  global.value->reset();
+
+  ASSERT_NO_FATAL_FAILURE(
+      WaitStoppedAndReload(reload_guard, timeout_ms, /*check_objects=*/true));
+  ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
+}
+
+struct RawMountReleaseGuard {
+  EVENT_DRIVER_INFO info{};
+  std::wstring mount_point;
+  DWORD timeout_ms = 15000;
+  bool armed = false;
+
+  ~RawMountReleaseGuard() {
+    if (armed && !ReleaseStartedRawMount(info, mount_point, timeout_ms)) {
+      MarkMountAbandoned();
+    }
+  }
+};
+
+void RunFailedCreateProbeWorker(const std::shared_ptr<SyncBarrier> &barrier,
+                                const std::shared_ptr<std::atomic<bool>> &stop,
+                                const std::shared_ptr<std::string> &error_out,
+                                const std::wstring &target_nt) {
+  if (!barrier->ArriveAndWait()) {
+    return;
+  }
+  while (!stop->load(std::memory_order_acquire)) {
+    const auto res =
+        OpenNtObject(target_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     fstest::core::kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (res.ok()) {
+      *error_out = "Post-dismount open unexpectedly succeeded";
+      return;
+    }
+    if (res.status == STATUS_OBJECT_NAME_NOT_FOUND ||
+        res.status == STATUS_OBJECT_PATH_NOT_FOUND) {
+      return;
+    }
+    ::SwitchToThread();
+  }
+}
+
+void RunScopedCloseAndUnloadRound(const ScopedDriverReloadGuard &reload_guard,
+                                  bool is_network, int round, bool concurrent,
+                                  DWORD timeout_ms, int *first_try_busy_count) {
+  SCOPED_TRACE("scoped network=" + std::to_string(is_network) +
+               " round=" + std::to_string(round) +
+               " concurrent=" + std::to_string(concurrent));
+  auto fs = ControllableFs::Create(L"CloseUnload");
+  fs->SeedFile(L"\\probe.txt", {'o', 'k'});
+
+  MountConfig cfg;
+  if (is_network) {
+    cfg.extra_options = DOKAN_OPTION_NETWORK;
+    cfg.unc_name = MakeUniqueTestUncName(L"unlcls", round);
+  }
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+  const std::wstring mount_point = mount.mount_point();
+  const std::wstring probe_path = mount.Path(L"probe.txt");
+
+  auto held_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(probe_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    fstest::core::kShareAll, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(held_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  // Synchronous failed IRP_MJ_CREATE (UncleanCount != 0 with FILE_CREATE hits
+  // STATUS_OBJECT_NAME_COLLISION in DokanDispatchCreate before pending).
+  ::SetLastError(ERROR_SUCCESS);
+  fstest::core::UniqueHandle dup_h(::CreateFileW(
+      probe_path.c_str(), FILE_READ_ATTRIBUTES, fstest::core::kShareAll,
+      nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  EXPECT_FALSE(dup_h.valid());
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_EXISTS));
+
+  // Async failed IRP_MJ_CREATE routed through user mode.
+  ::SetLastError(ERROR_SUCCESS);
+  fstest::core::UniqueHandle missing_h(
+      ::CreateFileW(mount.Path(L"missing.txt").c_str(), FILE_READ_ATTRIBUTES,
+                    fstest::core::kShareAll, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  EXPECT_FALSE(missing_h.valid());
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  ASSERT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+
+  const std::wstring fail_target =
+      is_network ? (device_nt + L"\\missing.txt") : device_nt;
+  const auto post_open =
+      OpenNtObject(fail_target, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   fstest::core::kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(post_open.ok());
+  if (is_network) {
+    EXPECT_EQ(post_open.status, STATUS_NO_SUCH_DEVICE)
+        << fstest::core::FormatNtStatus(post_open.status);
+  } else {
+    EXPECT_NE(post_open.status, STATUS_OBJECT_NAME_NOT_FOUND);
+    EXPECT_NE(post_open.status, STATUS_OBJECT_PATH_NOT_FOUND);
+  }
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  const FsctlOutcome while_held = SendFsctlBounded(
+      global.value->get(), FSCTL_UNLOAD, nullptr, 0, nullptr, 0, timeout_ms);
+  ASSERT_FALSE(while_held.timed_out);
+  EXPECT_EQ(while_held.status, STATUS_DEVICE_BUSY)
+      << fstest::core::FormatNtStatus(while_held.status);
+
+  bool unloaded = false;
+  if (concurrent) {
+    auto barrier = std::make_shared<SyncBarrier>(3);
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto probe_err = std::make_shared<std::string>();
+    ScopedWorker close_worker(timeout_ms);
+    ScopedWorker probe_worker(timeout_ms);
+    BarrierAbortGuard barrier_guard(barrier);
+    StopFlagGuard stop_guard(stop);
+    ASSERT_TRUE(close_worker.Start([barrier, held_h] {
+      if (barrier->ArriveAndWait()) {
+        held_h->reset();
+      }
+    }));
+    ASSERT_TRUE(probe_worker.Start([barrier, stop, probe_err, fail_target] {
+      RunFailedCreateProbeWorker(barrier, stop, probe_err, fail_target);
+    }));
+    ASSERT_TRUE(barrier->ArriveAndWait());
+    std::string race_err;
+    ASSERT_TRUE(TryUnloadDuringWindow(global.value->get(), 250u, timeout_ms,
+                                      &unloaded, &race_err))
+        << race_err;
+    stop->store(true, std::memory_order_release);
+    ASSERT_TRUE(close_worker.Join(timeout_ms));
+    ASSERT_TRUE(probe_worker.Join(timeout_ms));
+    EXPECT_TRUE(probe_err->empty()) << *probe_err;
+  } else {
+    held_h->reset();
+    // Local volumes keep Vpb->ReferenceCount >= 1 until IopDeleteFile returns
+    // from IRP_MJ_CLOSE, so DokanReleaseVcbOpenRef defers deletion to
+    // DokanDismountRetryWorkItem (briefly holding ActiveWorkItems == 1);
+    // ScopedMount network mounts may also observe transient MUP/shell probes.
+    const FsctlOutcome first = SendFsctlBounded(
+        global.value->get(), FSCTL_UNLOAD, nullptr, 0, nullptr, 0, timeout_ms);
+    ASSERT_FALSE(first.timed_out);
+    if (first.status == STATUS_SUCCESS) {
+      unloaded = true;
+    } else {
+      ASSERT_EQ(first.status, STATUS_DEVICE_BUSY)
+          << fstest::core::FormatNtStatus(first.status);
+      ++(*first_try_busy_count);
+    }
+  }
+
+  if (!unloaded) {
+    const FsctlOutcome retry =
+        SendUnloadWithBusyRetry(global.value->get(), timeout_ms);
+    ASSERT_TRUE(retry.succeeded_strict())
+        << "timed_out=" << retry.timed_out
+        << " status=" << fstest::core::FormatNtStatus(retry.status);
+  }
+  global.value->reset();
+  ASSERT_NO_FATAL_FAILURE(
+      WaitStoppedAndReload(reload_guard, timeout_ms, /*check_objects=*/false));
+}
+
+// Isolated raw DOKAN_NETWORK_FILE_SYSTEM mount (empty UNCName, no MUP
+// registration, no WM_DEVICECHANGE broadcast, Vpb->ReferenceCount == 0):
+// closing the final handle deletes the VCB/DCB synchronously inside
+// DokanReleaseVcbOpenRef before IRP_MJ_CLOSE completes, so an immediate
+// FSCTL_UNLOAD must succeed on the very first call with no busy retry.
+void RunRawNetworkImmediateUnloadRound(
+    const ScopedDriverReloadGuard &reload_guard, const MountSlot &slot,
+    int round, DWORD timeout_ms, bool check_objects) {
+  SCOPED_TRACE("raw_network round=" + std::to_string(round));
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  RawEventStartParams params;
+  params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+  params.mount_point = slot.mount_point();
+  const std::vector<uint8_t> start_in = PackEventStart(params);
+  EVENT_DRIVER_INFO reply{};
+  const FsctlOutcome start_out = SendFsctlBounded(
+      global.value->get(), FSCTL_EVENT_START, start_in.data(),
+      static_cast<ULONG>(start_in.size()), &reply, sizeof(reply), timeout_ms);
+  // Arm before asserting on status/size (matching RawDriverSession::Start) so
+  // a mounted volume reporting an unexpected byte count is still released.
+  RawMountReleaseGuard release_guard{
+      reply, slot.mount_point(), timeout_ms,
+      /*armed=*/start_out.ok() &&
+          reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)};
+  ASSERT_TRUE(start_out.succeeded_strict())
+      << fstest::core::FormatNtStatus(start_out.status);
+  ASSERT_EQ(start_out.information, sizeof(reply));
+  ASSERT_EQ(reply.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+  const std::wstring raw_name = ExtractDeviceNameFromDriverInfo(reply);
+  ASSERT_FALSE(raw_name.empty());
+  const std::wstring device_nt = KernelDeviceToNtPath(raw_name);
+
+  // Synchronous pre-start failed IRP_MJ_CREATE releases its VCB open ref
+  // before completing with STATUS_NO_SUCH_FILE.
+  const auto svi_open =
+      OpenNtObject(device_nt + L"\\System Volume Information",
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE, fstest::core::kShareAll,
+                   FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(svi_open.ok());
+  EXPECT_EQ(svi_open.status, STATUS_NO_SUCH_FILE)
+      << fstest::core::FormatNtStatus(svi_open.status);
+
+  auto held_h = OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(held_h.ok()) << fstest::core::FormatNtStatus(held_h.status);
+
+  const FsctlOutcome rel =
+      SendFsctlBounded(held_h.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  ASSERT_TRUE(rel.succeeded_strict())
+      << fstest::core::FormatNtStatus(rel.status);
+  release_guard.armed = false;
+
+  const auto post_fail = OpenNtObject(
+      device_nt + L"\\missing.txt", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      fstest::core::kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(post_fail.ok());
+  EXPECT_EQ(post_fail.status, STATUS_NO_SUCH_DEVICE)
+      << fstest::core::FormatNtStatus(post_fail.status);
+
+  const FsctlOutcome while_held = SendFsctlBounded(
+      global.value->get(), FSCTL_UNLOAD, nullptr, 0, nullptr, 0, timeout_ms);
+  ASSERT_FALSE(while_held.timed_out);
+  EXPECT_EQ(while_held.status, STATUS_DEVICE_BUSY)
+      << fstest::core::FormatNtStatus(while_held.status);
+
+  held_h.value->reset();
+  const FsctlOutcome immediate = SendFsctlBounded(
+      global.value->get(), FSCTL_UNLOAD, nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_TRUE(immediate.succeeded_strict())
+      << "Expected immediate FSCTL_UNLOAD after final network close; timed_out="
+      << immediate.timed_out
+      << " status=" << fstest::core::FormatNtStatus(immediate.status);
+  if (!immediate.succeeded_strict()) {
+    const FsctlOutcome fallback =
+        SendUnloadWithBusyRetry(global.value->get(), timeout_ms);
+    ASSERT_TRUE(fallback.succeeded_strict())
+        << fstest::core::FormatNtStatus(fallback.status);
+  }
+
+  const auto after_close =
+      OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   fstest::core::kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  EXPECT_FALSE(after_close.ok());
+  EXPECT_EQ(after_close.status, STATUS_OBJECT_NAME_NOT_FOUND)
+      << fstest::core::FormatNtStatus(after_close.status);
+
+  global.value->reset();
+  ASSERT_NO_FATAL_FAILURE(
+      WaitStoppedAndReload(reload_guard, timeout_ms, check_objects));
+}
+
+TEST(UnloadSuite, CloseAndFailedCreateImmediatelyAllowUnload) {
+  if (HasAbandonedMounts() || HasHarnessLeaks()) {
+    GTEST_SKIP()
+        << "Skipping driver unload after a prior abandoned mount or leak.";
+  }
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  // Declare slot_guard before reload_guard so the driver is reloaded before
+  // SlotAbandonGuard queries active mount points on an early ASSERT return.
+  SlotAbandonGuard slot_guard(&slot, /*armed=*/false);
+  ScopedDriverReloadGuard reload_guard(timeout_ms);
+
+  int local_first_busy = 0;
+  int net_first_busy = 0;
+  for (const bool is_network : {false, true}) {
+    int *busy_counter = is_network ? &net_first_busy : &local_first_busy;
+    ASSERT_NO_FATAL_FAILURE(RunScopedCloseAndUnloadRound(
+        reload_guard, is_network, /*round=*/0, /*concurrent=*/false, timeout_ms,
+        busy_counter));
+    ASSERT_NO_FATAL_FAILURE(RunScopedCloseAndUnloadRound(
+        reload_guard, is_network, /*round=*/1, /*concurrent=*/true, timeout_ms,
+        busy_counter));
+  }
+  ::testing::Test::RecordProperty("local_first_try_busy",
+                                  std::to_string(local_first_busy));
+  ::testing::Test::RecordProperty("scoped_network_first_try_busy",
+                                  std::to_string(net_first_busy));
+
+  // Driver is freshly reloaded here with no prior dismount work items.
+  slot_guard.Arm();
+  constexpr int kRawRounds = 3;
+  for (int round = 0; round < kRawRounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(RunRawNetworkImmediateUnloadRound(
+        reload_guard, slot, round, timeout_ms,
+        /*check_objects=*/(round + 1 == kRawRounds)));
+  }
+  slot_guard.Disarm();
+  slot.Release();
+
   ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
 }
 
