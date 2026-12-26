@@ -77,3 +77,71 @@ DOKAN_CORE_FS_VAR_STRING_STATUS DokanCorePlanFsVarStringOutput(
   out_plan->information = name_offset + copy_bytes;
   return DokanCoreFsVarStringOverflow;
 }
+
+// Maximum even UTF-16LE byte count representable in a 16-bit UNICODE_STRING
+// length (32767 code units = 65534 bytes), matching wire_validate.c and
+// path_rules.c while leaving room above dokan/volume.c's MAX_PATH buffer.
+static const uint32_t kMaxVolumeLabelBytes = (uint32_t)UINT16_MAX - 1u;
+
+static bool IsValidVolReplyKind(DOKAN_CORE_VOL_REPLY_KIND kind) {
+  return kind == DokanCoreVolReplyFixed ||
+         kind == DokanCoreVolReplyVolumeInfo ||
+         kind == DokanCoreVolReplyAttributeInfo;
+}
+
+static DOKAN_CORE_VOL_REPLY_STATUS ValidateVarVolReplyNameLen(
+    DOKAN_CORE_VOL_REPLY_KIND kind, bool is_success, uint32_t min_struct_size,
+    uint32_t avail_name_bytes, uint32_t name_len,
+    bool allow_odd_attr_overflow) {
+  const bool is_odd = (name_len & 1u) != 0u;
+  if (is_success) {
+    if (is_odd || name_len > avail_name_bytes) {
+      return DokanCoreVolReplyInvalid;
+    }
+    return DokanCoreVolReplyOk;
+  }
+  if (kind == DokanCoreVolReplyVolumeInfo) {
+    if (is_odd || name_len > kMaxVolumeLabelBytes ||
+        name_len > UINT32_MAX - min_struct_size) {
+      return DokanCoreVolReplyInvalid;
+    }
+    return DokanCoreVolReplyOk;
+  }
+  if (name_len > avail_name_bytes || (is_odd && !allow_odd_attr_overflow)) {
+    return DokanCoreVolReplyInvalid;
+  }
+  return DokanCoreVolReplyOk;
+}
+
+DOKAN_CORE_VOL_REPLY_STATUS DokanCoreValidateQueryVolumeReply(
+    DOKAN_CORE_VOL_REPLY_KIND kind, bool is_success, bool is_buffer_overflow,
+    uint32_t caller_buffer_len, uint32_t written_len, uint32_t min_struct_size,
+    uint32_t min_header_bytes, bool has_name_len, uint32_t name_len,
+    bool allow_odd_attr_overflow) {
+  if ((is_success && is_buffer_overflow) || !IsValidVolReplyKind(kind) ||
+      min_header_bytes > min_struct_size) {
+    return DokanCoreVolReplyInvalid;
+  }
+  if (!is_success && !is_buffer_overflow) {
+    return DokanCoreVolReplyNoOutput;
+  }
+  if (written_len > caller_buffer_len) {
+    return DokanCoreVolReplyInvalid;
+  }
+  if (is_buffer_overflow && written_len == 0u &&
+      caller_buffer_len < min_struct_size) {
+    return DokanCoreVolReplyNoOutput;
+  }
+  if (kind == DokanCoreVolReplyFixed) {
+    if (is_buffer_overflow || written_len < min_struct_size) {
+      return DokanCoreVolReplyInvalid;
+    }
+    return DokanCoreVolReplyOk;
+  }
+  if (written_len < min_header_bytes || !has_name_len) {
+    return DokanCoreVolReplyInvalid;
+  }
+  return ValidateVarVolReplyNameLen(kind, is_success, min_struct_size,
+                                    written_len - min_header_bytes, name_len,
+                                    allow_odd_attr_overflow);
+}

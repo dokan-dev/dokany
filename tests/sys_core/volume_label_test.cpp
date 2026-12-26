@@ -294,4 +294,206 @@ TEST(VolumeLabelTest, PlanFsVarStringInvalidInputs) {
              {UINT32_MAX, DokanCoreFsVarStringOk, 0u, 0u, UINT32_MAX});
 }
 
+struct VolReplyCase {
+  bool is_success;
+  bool is_buffer_overflow;
+  uint32_t caller_buffer_len;
+  uint32_t written_len;
+  bool has_name_len;
+  uint32_t name_len;
+  DOKAN_CORE_VOL_REPLY_STATUS expected;
+};
+
+void ExpectVolReply(DOKAN_CORE_VOL_REPLY_KIND kind, uint32_t min_struct_size,
+                    uint32_t min_header_bytes, bool allow_odd_attr_overflow,
+                    const VolReplyCase &tc) {
+  EXPECT_EQ(
+      DokanCoreValidateQueryVolumeReply(
+          kind, tc.is_success, tc.is_buffer_overflow, tc.caller_buffer_len,
+          tc.written_len, min_struct_size, min_header_bytes, tc.has_name_len,
+          tc.name_len, allow_odd_attr_overflow),
+      tc.expected);
+}
+
+TEST(VolumeLabelTest, ValidateQueryVolumeReplyFixedClasses) {
+  constexpr std::array<uint32_t, 2> kFixedSizes = {24u, 32u};
+  for (const uint32_t min_size : kFixedSizes) {
+    SCOPED_TRACE(min_size);
+    const std::array<VolReplyCase, 11> cases = {{
+        // Exact and larger-than-minimum success replies within caller buffer.
+        {true, false, min_size, min_size, false, 0u, DokanCoreVolReplyOk},
+        {true, false, min_size + 16u, min_size, false, 0u, DokanCoreVolReplyOk},
+        {true, false, min_size + 16u, min_size + 4u, false, 0u,
+         DokanCoreVolReplyOk},
+        // Short or oversized success replies are rejected.
+        {true, false, min_size, 0u, false, 0u, DokanCoreVolReplyInvalid},
+        {true, false, min_size, min_size - 1u, false, 0u,
+         DokanCoreVolReplyInvalid},
+        {true, false, min_size - 1u, min_size - 1u, false, 0u,
+         DokanCoreVolReplyInvalid},
+        {true, false, min_size, min_size + 1u, false, 0u,
+         DokanCoreVolReplyInvalid},
+        // Short-buffer kernel-caller overflow with zero bytes written.
+        {false, true, 0u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+        {false, true, min_size - 1u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+        // Overflow rejected when caller fits min_size or writes any payload.
+        {false, true, min_size, 0u, false, 0u, DokanCoreVolReplyInvalid},
+        {false, true, min_size - 1u, 1u, false, 0u, DokanCoreVolReplyInvalid},
+    }};
+    for (size_t i = 0; i < cases.size(); ++i) {
+      SCOPED_TRACE(i);
+      ExpectVolReply(DokanCoreVolReplyFixed, min_size, min_size, false,
+                     cases[i]);
+    }
+    // Overflow with a full fixed-size payload is also rejected.
+    ExpectVolReply(
+        DokanCoreVolReplyFixed, min_size, min_size, false,
+        {false, true, min_size, min_size, false, 0u, DokanCoreVolReplyInvalid});
+    // Callers may also pass min_header_bytes == 0 for fixed classes.
+    ExpectVolReply(
+        DokanCoreVolReplyFixed, min_size, 0u, false,
+        {true, false, min_size, min_size, false, 0u, DokanCoreVolReplyOk});
+  }
+}
+
+TEST(VolumeLabelTest, ValidateQueryVolumeReplyVolumeInfo) {
+  constexpr uint32_t kMinSize = 24u;
+  constexpr uint32_t kMinHeader = 18u;
+  // Overflow VolumeLabelLength is capped at UINT16_MAX - 1 (65534, maximum
+  // even UNICODE_STRING.Length) and UINT32_MAX - min_struct_size.
+  constexpr uint32_t kMaxLabelBytes = static_cast<uint32_t>(UINT16_MAX) - 1u;
+  constexpr uint32_t kOddAboveMax = static_cast<uint32_t>(UINT16_MAX);
+  constexpr uint32_t kEvenAboveMax = static_cast<uint32_t>(UINT16_MAX) + 1u;
+  constexpr uint32_t kStructWrapEven = UINT32_MAX - 19u;
+  constexpr uint32_t kHeaderWrapOdd = UINT32_MAX - 18u;
+  constexpr uint32_t kHeaderWrapEven = UINT32_MAX - 17u;
+
+  constexpr std::array<VolReplyCase, 24> kCases = {{
+      // Short replies (< 18) and missing name_len rejected on success/overflow.
+      {true, false, 64u, 0u, false, 0u, DokanCoreVolReplyInvalid},
+      {true, false, 64u, 17u, false, 0u, DokanCoreVolReplyInvalid},
+      {true, false, 64u, 17u, true, 0u, DokanCoreVolReplyInvalid},
+      {false, true, 64u, 17u, false, 0u, DokanCoreVolReplyInvalid},
+      {true, false, 64u, 18u, false, 0u, DokanCoreVolReplyInvalid},
+      {false, true, 64u, 18u, false, 0u, DokanCoreVolReplyInvalid},
+      // written_len > caller_buffer_len rejected.
+      {true, false, 24u, 25u, true, 6u, DokanCoreVolReplyInvalid},
+      {false, true, 24u, 25u, true, 10u, DokanCoreVolReplyInvalid},
+      // Short-buffer kernel-caller overflow with zero bytes written.
+      {false, true, 0u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+      {false, true, 23u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+      {false, true, 24u, 0u, false, 0u, DokanCoreVolReplyInvalid},
+      // Valid success replies (including empty label at 18 B and 18..23 B
+      // direct kernel-mode caller buffer).
+      {true, false, 24u, 18u, true, 0u, DokanCoreVolReplyOk},
+      {true, false, 20u, 18u, true, 0u, DokanCoreVolReplyOk},
+      {true, false, 28u, 28u, true, 10u, DokanCoreVolReplyOk},
+      // Success rejects name_len > written_len - 18 and odd name_len.
+      {true, false, 64u, 24u, true, 8u, DokanCoreVolReplyInvalid},
+      {true, false, 25u, 25u, true, 7u, DokanCoreVolReplyInvalid},
+      // Overflow permits full even label length (and odd written_len) up to
+      // UINT16_MAX - 1 (65534), including MAX_PATH * 2 (520), rejecting odd
+      // lengths, values above 65534, and 32-bit wrap values.
+      {false, true, 25u, 25u, true, 10u, DokanCoreVolReplyOk},
+      {false, true, 24u, 24u, true, 520u, DokanCoreVolReplyOk},
+      {false, true, 24u, 24u, true, kMaxLabelBytes, DokanCoreVolReplyOk},
+      {false, true, 24u, 24u, true, kOddAboveMax, DokanCoreVolReplyInvalid},
+      {false, true, 24u, 24u, true, kEvenAboveMax, DokanCoreVolReplyInvalid},
+      {false, true, 24u, 24u, true, kStructWrapEven, DokanCoreVolReplyInvalid},
+      {false, true, 24u, 24u, true, kHeaderWrapOdd, DokanCoreVolReplyInvalid},
+      {false, true, 24u, 24u, true, kHeaderWrapEven, DokanCoreVolReplyInvalid},
+  }};
+  for (size_t i = 0; i < kCases.size(); ++i) {
+    SCOPED_TRACE(i);
+    ExpectVolReply(DokanCoreVolReplyVolumeInfo, kMinSize, kMinHeader, true,
+                   kCases[i]);
+  }
+
+  // Small odd name_len on overflow is rejected even when
+  // allow_odd_attr_overflow is true.
+  ExpectVolReply(DokanCoreVolReplyVolumeInfo, kMinSize, kMinHeader, true,
+                 {false, true, 25u, 25u, true, 9u, DokanCoreVolReplyInvalid});
+  // Exact UINT32_MAX - min_struct_size boundary when tighter than UINT16_MAX.
+  ExpectVolReply(DokanCoreVolReplyVolumeInfo, UINT32_MAX - 10u, kMinHeader,
+                 true, {false, true, 24u, 24u, true, 10u, DokanCoreVolReplyOk});
+  ExpectVolReply(DokanCoreVolReplyVolumeInfo, UINT32_MAX - 10u, kMinHeader,
+                 true,
+                 {false, true, 24u, 24u, true, 12u, DokanCoreVolReplyInvalid});
+}
+
+TEST(VolumeLabelTest, ValidateQueryVolumeReplyAttributeInfo) {
+  constexpr uint32_t kMinSize = 16u;
+  constexpr uint32_t kMinHeader = 12u;
+
+  constexpr std::array<VolReplyCase, 13> kCommonCases = {{
+      // Short (< 12), missing name_len, and written > caller rejected.
+      {true, false, 64u, 11u, false, 0u, DokanCoreVolReplyInvalid},
+      {false, true, 64u, 11u, false, 0u, DokanCoreVolReplyInvalid},
+      {true, false, 64u, 12u, false, 0u, DokanCoreVolReplyInvalid},
+      {false, true, 16u, 17u, true, 4u, DokanCoreVolReplyInvalid},
+      // Short-buffer kernel-caller overflow with zero bytes written.
+      {false, true, 0u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+      {false, true, 15u, 0u, false, 0u, DokanCoreVolReplyNoOutput},
+      {false, true, 16u, 0u, false, 0u, DokanCoreVolReplyInvalid},
+      // Valid success and even overflow replies.
+      {true, false, 16u, 12u, true, 0u, DokanCoreVolReplyOk},
+      {true, false, 20u, 20u, true, 8u, DokanCoreVolReplyOk},
+      {false, true, 16u, 16u, true, 4u, DokanCoreVolReplyOk},
+      // name_len > written_len - 12 rejected on both success and overflow.
+      {true, false, 64u, 16u, true, 6u, DokanCoreVolReplyInvalid},
+      {false, true, 17u, 17u, true, 8u, DokanCoreVolReplyInvalid},
+      // Odd name_len on success is always rejected.
+      {true, false, 17u, 17u, true, 5u, DokanCoreVolReplyInvalid},
+  }};
+  for (const bool allow_odd : {false, true}) {
+    SCOPED_TRACE(allow_odd);
+    for (size_t i = 0; i < kCommonCases.size(); ++i) {
+      SCOPED_TRACE(i);
+      ExpectVolReply(DokanCoreVolReplyAttributeInfo, kMinSize, kMinHeader,
+                     allow_odd, kCommonCases[i]);
+    }
+  }
+
+  // Odd name_len on overflow is gated by allow_odd_attr_overflow.
+  ExpectVolReply(DokanCoreVolReplyAttributeInfo, kMinSize, kMinHeader,
+                 /*allow_odd_attr_overflow=*/true,
+                 {false, true, 17u, 17u, true, 5u, DokanCoreVolReplyOk});
+  ExpectVolReply(DokanCoreVolReplyAttributeInfo, kMinSize, kMinHeader,
+                 /*allow_odd_attr_overflow=*/false,
+                 {false, true, 17u, 17u, true, 5u, DokanCoreVolReplyInvalid});
+  ExpectVolReply(DokanCoreVolReplyAttributeInfo, kMinSize, kMinHeader,
+                 /*allow_odd_attr_overflow=*/true,
+                 {false, true, 19u, 19u, true, 7u, DokanCoreVolReplyOk});
+  ExpectVolReply(DokanCoreVolReplyAttributeInfo, kMinSize, kMinHeader,
+                 /*allow_odd_attr_overflow=*/false,
+                 {false, true, 19u, 19u, true, 7u, DokanCoreVolReplyInvalid});
+}
+
+TEST(VolumeLabelTest, ValidateQueryVolumeReplyNonOutputStatuses) {
+  // Both NT_ERROR and non-overflow NT_WARNING map to is_success=false and
+  // is_buffer_overflow=false, yielding NoOutput even when written_len is
+  // non-zero or exceeds caller_buffer_len.
+  ExpectVolReply(DokanCoreVolReplyFixed, 24u, 24u, false,
+                 {false, false, 64u, 0u, false, 0u, DokanCoreVolReplyNoOutput});
+  ExpectVolReply(
+      DokanCoreVolReplyFixed, 32u, 32u, false,
+      {false, false, 32u, 32u, false, 0u, DokanCoreVolReplyNoOutput});
+  ExpectVolReply(
+      DokanCoreVolReplyVolumeInfo, 24u, 18u, true,
+      {false, false, 24u, 100u, true, 999u, DokanCoreVolReplyNoOutput});
+  ExpectVolReply(DokanCoreVolReplyAttributeInfo, 16u, 12u, true,
+                 {false, false, 0u, 0u, false, 0u, DokanCoreVolReplyNoOutput});
+
+  // Invalid helper arguments: contradictory status flags, inverted header/min
+  // sizes, and unknown reply kind.
+  ExpectVolReply(DokanCoreVolReplyFixed, 24u, 24u, false,
+                 {true, true, 24u, 24u, false, 0u, DokanCoreVolReplyInvalid});
+  ExpectVolReply(DokanCoreVolReplyVolumeInfo, 18u, 19u, true,
+                 {false, false, 64u, 0u, false, 0u, DokanCoreVolReplyInvalid});
+  // Use 3 (inside the 2-bit representable range [0, 3] of this unscoped enum
+  // without a fixed underlying type) to stay UB-free under -fsanitize=enum.
+  ExpectVolReply(static_cast<DOKAN_CORE_VOL_REPLY_KIND>(3), 24u, 18u, true,
+                 {false, false, 64u, 0u, false, 0u, DokanCoreVolReplyInvalid});
+}
+
 }  // namespace

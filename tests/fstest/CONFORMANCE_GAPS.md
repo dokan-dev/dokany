@@ -72,7 +72,7 @@ manifests under `baselines/`.
 | [GAP-26](#gap-26-extended-attributes-query-and-set) | Extended Attributes (`IRP_MJ_QUERY_EA` / `SET_EA`) | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-27](#gap-27-open-by-file-id-and-ntfs-object-ids) | Open-by-File-ID and NTFS Object IDs | `memfs`, `mirror` | Unimplemented NTFS Feature |
 | [GAP-28](#gap-28-modern-info-classes-and-volume-feature-flags) | Modern Info Classes and Volume Feature Flags | `memfs`, `mirror` | Unimplemented NTFS Feature |
-| [GAP-31](#gap-31-volume-label-validation-and-filefsvolumeinformation-truncation) | Volume Label Validation and `FileFsVolumeInformation` Truncation | `memfs`, `mirror` | Semantic Bug |
+| [GAP-31](#gap-31-volume-label-validation) | Volume Label Validation | `memfs`, `mirror` | Semantic Bug |
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
@@ -1080,8 +1080,8 @@ and managing per-file GUID Object IDs via Object ID FSCTLs (reporting
 as a Unicode path string and never checks `FILE_OPEN_BY_FILE_ID`, while
 `DokanVolumeUserFsRequest` (`sys/fscontrol.c`) returns
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) for all Object ID
-FSCTLs, and both `DokanFsVolumeInformation` (`dokan/volume.c:174`) and
-`DokanDispatchQueryVolumeInformation` (`sys/volume.c:76`) hardcode
+FSCTLs, and both `DokanFsVolumeInformation` (`dokan/volume.c:177`) and
+`DokanQueryPreStartVolumeInformation` (`sys/volume.c:98`) hardcode
 `FileFsVolumeInformation.SupportsObjects` to `FALSE`.
 
 **Covered Tests:**
@@ -1112,7 +1112,7 @@ advertising accurate NTFS capability flags.
 `sys/util/fcb.c:507-509` compares FCBs globally by
 `DOKAN_EVENT_CASE_SENSITIVE`), falling through to
 `STATUS_INVALID_PARAMETER`. Likewise,
-`DokanDispatchQueryVolumeInformation` (`sys/volume.c:55-234`) handles only
+`DokanDispatchQueryVolumeInformation` (`sys/volume.c:150-298`) handles only
 `FileFsVolumeInformation`, `FileFsSizeInformation`, `FileFsDeviceInformation`,
 `FileFsAttributeInformation`, and `FileFsFullSizeInformation`, returning
 `STATUS_INVALID_PARAMETER` for `FileFsSectorSizeInformation` and
@@ -1141,7 +1141,7 @@ is passed); both omit sparse, reparse, hard-link, and EA flags.
 - `NamingPathsTest.PerDirectoryCaseSensitivityRejectedOnNonEmptyDirectory`
   (`memfs`, `mirror`)
 
-### GAP-31: Volume Label Validation and `FileFsVolumeInformation` Truncation
+### GAP-31: Volume Label Validation
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
@@ -1150,45 +1150,27 @@ is passed); both omit sparse, reparse, hard-link, and EA flags.
   (see also `GAP-18` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSCC 2.5.5 (`FileFsLabelInformation`)][ms-fscc-fsinfo] and
-[MS-FSCC 2.5.9 (`FileFsVolumeInformation`)][ms-fscc-fsinfo] (verified against
-NTFS on Windows 11 build 26200):
-
-- `NtSetVolumeInformationFile(FileFsLabelInformation)` rejects non-volume
-  (regular-file and directory) handles with `STATUS_ACCESS_DENIED`
-  (`0xC0000022`), returns `STATUS_INVALID_VOLUME_LABEL` (`0xC0000086`) for odd
-  (non-`WCHAR`-aligned) `VolumeLabelLength` values, and accepts embedded NUL
-  code units within the counted UTF-16LE label.
-- When `NtQueryVolumeInformationFile(FileFsVolumeInformation)` receives a
-  buffer of at least `sizeof(FILE_FS_VOLUME_INFORMATION)` (24 bytes) that is
-  smaller than the full label, it returns `STATUS_BUFFER_OVERFLOW`, reports the
-  full untruncated `VolumeLabelLength`, fills all remaining bytes of the output
-  buffer (preserving the complete leading UTF-16 code units), and sets
-  `IoStatus.Information` to the supplied buffer length.
+Per [MS-FSCC 2.5.5 (`FileFsLabelInformation`)][ms-fscc-fsinfo] (verified
+against NTFS on Windows 11 build 26200),
+`NtSetVolumeInformationFile(FileFsLabelInformation)` rejects non-volume
+(regular-file and directory) handles with `STATUS_ACCESS_DENIED`
+(`0xC0000022`), returns `STATUS_INVALID_VOLUME_LABEL` (`0xC0000086`) for odd
+(non-`WCHAR`-aligned) `VolumeLabelLength` values, and accepts embedded NUL code
+units within the counted UTF-16LE label.
 
 **Observed Dokan Behavior:**
-- `DokanDispatchSetVolumeInformation` (`sys/volume.c:325-391`) never checks
-  that the target `FILE_OBJECT` represents an open volume handle (accepting
-  regular-file and directory handles), returns `STATUS_INVALID_PARAMETER`
-  instead of `STATUS_INVALID_VOLUME_LABEL` for odd `VolumeLabelLength`
-  (`sys/volume.c:352-355`), and rejects embedded NUL code units with
-  `STATUS_INVALID_VOLUME_LABEL` (`sys/volume.c:360-365`, storing
-  `Dcb->VolumeLabel` as a NUL-terminated string).
-- On truncated `FileFsVolumeInformation` queries, before `Dcb->VolumeLabel` is
-  set, `DokanFsVolumeInformation` (`dokan/volume.c:178-190`) silently truncates
-  the volume label, sets `VolumeLabelLength` to the truncated byte count, and
-  returns `STATUS_SUCCESS` instead of `STATUS_BUFFER_OVERFLOW`. Once
-  `Dcb->VolumeLabel` is populated, `DokanCompleteQueryVolumeInformation`
-  (`sys/volume.c:299-313`) returns `STATUS_BUFFER_OVERFLOW` but writes the
-  truncated `VolumeLabelLength` and masks `bytesToCopy` down to an even
-  `sizeof(WCHAR)` multiple, setting `IoStatus.Information` to
-  `OutputBufferLength - 1` when the remaining space is odd.
+`DokanDispatchSetVolumeInformation` (`sys/volume.c:521-595`) never checks that
+the target `FILE_OBJECT` represents an open volume handle (accepting
+regular-file and directory handles), returns `STATUS_INVALID_PARAMETER` instead
+of `STATUS_INVALID_VOLUME_LABEL` for odd `VolumeLabelLength`
+(`sys/volume.c:548-551`), and rejects embedded NUL code units with
+`STATUS_INVALID_VOLUME_LABEL` (`sys/volume.c:556-561`, storing
+`Dcb->VolumeLabel` as a NUL-terminated string).
 
 **Covered Tests:**
 
 - `InfoQueriesTest.FileFsLabelInfoOddLengthAndEmbeddedNul` (`memfs`, `mirror`)
 - `InfoQueriesTest.FileFsLabelInfoRejectsNonVolumeHandles` (`memfs`, `mirror`)
-- `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` (`memfs`, `mirror`)
 
 ### GAP-36: `memfs` Reports Directory Flag on Directory Named `$DATA` Streams
 
@@ -1390,8 +1372,8 @@ against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
 timestamp for the mounted volume.
 
 **Observed Dokan Behavior:**
-Both `DokanFsVolumeInformation` (`dokan/volume.c:172`) and
-`DokanDispatchQueryVolumeInformation` (`sys/volume.c:70`) unconditionally
+Both `DokanFsVolumeInformation` (`dokan/volume.c:175`) and
+`DokanQueryPreStartVolumeInformation` (`sys/volume.c:94`) unconditionally
 assign `VolumeCreationTime.QuadPart = 0`, and `DOKAN_OPERATIONS` provides no
 field to report a volume creation time.
 
