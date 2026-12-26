@@ -2370,8 +2370,17 @@ TEST_F(InfoQueriesTest, FileFsVolumeInfoSmallBufferOverflow) {
     EXPECT_EQ(small_info->volume_label_length,
               static_cast<ULONG>(full_label_bytes));
     const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
-    // Alignment padding byte between SupportsObjects (16) and VolumeLabel (18).
-    EXPECT_EQ(raw[17], 0u);
+    // OS-build threshold provenance: byte 17 is the reserved alignment byte
+    // between SupportsObjects (16) and VolumeLabel (18) ([MS-FSCC] 2.5.9). On
+    // Windows Server 2016 (build 14393.693), NtQueryVolumeInformationFile on
+    // real NTFS returned a non-zero value (0x2F) at lengths 24, 25, 27, and 32,
+    // whereas Server 2019 (build 17763.3650), Windows 10 22H2 (build
+    // 19045.6456), Server 2022 (build 20348), Server 2025 (build 26100), and
+    // Windows 11 26H2 (build 26300.10253) all returned 0. Intermediate builds
+    // 15063-17134 are untested, so enforce zero starting at kBuildWin10_1809.
+    if (Os().build >= core::kBuildWin10_1809) {
+      EXPECT_EQ(raw[17], 0u);
+    }
     const size_t expected_copy = req_size - kHeaderSize;
     EXPECT_EQ(std::memcmp(raw + kHeaderSize, full_label.data(), expected_copy),
               0);
