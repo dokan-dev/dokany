@@ -49,6 +49,8 @@ NTSTATUS DokanSendVolumeArrivalNotification(PUNICODE_STRING DeviceName);
 NTSTATUS DokanSendVolumeRemovalNotification(PUNICODE_STRING DeviceName);
 
 // Sends a control code directly to the MountManager.
+// Callers must run at PASSIVE_LEVEL with special kernel APCs enabled (critical
+// regions are permitted); this also applies to all wrappers in this header.
 NTSTATUS
 DokanSendIoContlToMountManager(__in ULONG IoControlCode,
                                __in_opt PVOID InputBuffer, __in ULONG Length,

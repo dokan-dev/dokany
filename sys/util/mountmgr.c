@@ -31,7 +31,12 @@ DokanSendIoContlToMountManager(__in ULONG IoControlCode,
   PDEVICE_OBJECT mountDeviceObject;
   PIRP irp;
   KEVENT driverEvent;
-  IO_STATUS_BLOCK iosb;
+  IO_STATUS_BLOCK iosb = {0};
+
+  // IoGetDeviceObjectPointer and IoBuildDeviceIoControlRequest completion
+  // require PASSIVE_LEVEL with special kernel APCs enabled (critical regions
+  // from KeEnterCriticalRegion / FsRtlEnterFileSystem remain allowed).
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
 
   RtlInitUnicodeString(&mountManagerName, MOUNTMGR_DEVICE_NAME);
 
@@ -63,8 +68,11 @@ DokanSendIoContlToMountManager(__in ULONG IoControlCode,
     DOKAN_LOG_("IoCallDriver IoControlCode=%s pending",
                DokanGetIoctlStr(IoControlCode));
     KeWaitForSingleObject(&driverEvent, Executive, KernelMode, FALSE, NULL);
+    // Only read iosb.Status after STATUS_PENDING: on a synchronous (non-pended)
+    // NT_ERROR completion the I/O Manager does not write UserIosb or signal
+    // UserEvent, so IoCallDriver's return value is the final status.
+    status = iosb.Status;
   }
-  status = iosb.Status;
 
   ObDereferenceObject(mountFileObject);
   // Don't dereference mountDeviceObject, mountFileObject is enough
@@ -90,6 +98,11 @@ NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
       Dcb->PersistentSymbolicLinkName == NULL ||
       Dcb->PersistentSymbolicLinkName->Buffer == NULL) {
     status = STATUS_INVALID_PARAMETER;
+  } else if (sourceMountPoint->Length >
+             MAXUSHORT - sizeof(MOUNTMGR_VOLUME_MOUNT_POINT)) {
+    DOKAN_LOG(
+        "SourceVolumeName exceeds MOUNTMGR_VOLUME_MOUNT_POINT offset limit");
+    status = STATUS_INTEGER_OVERFLOW;
   } else {
     length = sizeof(MOUNTMGR_VOLUME_MOUNT_POINT) + sourceMountPoint->Length +
              Dcb->PersistentSymbolicLinkName->Length;
@@ -109,8 +122,8 @@ NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
           (PCHAR)volumMountPoint + volumMountPoint->SourceVolumeNameOffset,
           sourceMountPoint->Buffer, volumMountPoint->SourceVolumeNameLength);
       volumMountPoint->TargetVolumeNameOffset =
-          volumMountPoint->SourceVolumeNameOffset +
-          volumMountPoint->SourceVolumeNameLength;
+          (USHORT)(volumMountPoint->SourceVolumeNameOffset +
+                   volumMountPoint->SourceVolumeNameLength);
       volumMountPoint->TargetVolumeNameLength =
           Dcb->PersistentSymbolicLinkName->Length;
       RtlCopyMemory(
@@ -270,6 +283,12 @@ DokanSendVolumeCreatePoint(__in PDRIVER_OBJECT DriverObject,
   DokanLogInfo(&logger, L"Creating mount point: \"%wZ\" for device name: \"%wZ\".",
                MountPoint, DeviceName);
 
+  if (DeviceName->Length > MAXUSHORT - sizeof(MOUNTMGR_CREATE_POINT_INPUT)) {
+    return DokanLogError(
+        &logger, STATUS_INTEGER_OVERFLOW,
+        L"Device name exceeds MOUNTMGR_CREATE_POINT_INPUT offset limit.");
+  }
+
   length = sizeof(MOUNTMGR_CREATE_POINT_INPUT) + MountPoint->Length +
            DeviceName->Length;
   point = DokanAllocZero(length);
@@ -284,7 +303,7 @@ DokanSendVolumeCreatePoint(__in PDRIVER_OBJECT DriverObject,
                 DeviceName->Length);
 
   point->SymbolicLinkNameOffset =
-      point->DeviceNameOffset + point->DeviceNameLength;
+      (USHORT)(point->DeviceNameOffset + point->DeviceNameLength);
   point->SymbolicLinkNameLength = MountPoint->Length;
   RtlCopyMemory((PCHAR)point + point->SymbolicLinkNameOffset,
                 MountPoint->Buffer, MountPoint->Length);
@@ -305,7 +324,7 @@ DokanSendVolumeCreatePoint(__in PDRIVER_OBJECT DriverObject,
 
 NTSTATUS DokanQueryAutoMount(PBOOLEAN State) {
   NTSTATUS status;
-  MOUNTMGR_QUERY_AUTO_MOUNT queryAutoMount;
+  MOUNTMGR_QUERY_AUTO_MOUNT queryAutoMount = {0};
 
   status =
       DokanSendIoContlToMountManager(IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT, NULL, 0,
