@@ -266,15 +266,11 @@
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
-          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.VolumeCreationTime to 0",
+          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.VolumeCreationTime to 0",
           "gap": "GAP-47"
         },
-        "InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow": {
-          "reason": "Before Dcb->VolumeLabel is overridden, DokanFsVolumeInformation (dokan/volume.c) writes truncated VolumeLabelLength and returns STATUS_SUCCESS instead of STATUS_BUFFER_OVERFLOW on truncated buffers; afterward, DokanCompleteQueryVolumeInformation (sys/volume.c) writes truncated VolumeLabelLength and rounds odd output lengths down to a WCHAR boundary instead of filling all remaining bytes like NTFS (#1495)",
-          "gap": "GAP-31"
-        },
         "InfoQueriesTest.FileFsVolumeInfoSupportsObjects": {
-          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.SupportsObjects to FALSE because Dokan does not support Object IDs",
+          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.SupportsObjects to FALSE because Dokan does not support Object IDs",
           "gap": "GAP-27"
         },
         "InfoQueriesTest.GetVolumeInformationNtfsFeatureFlags": {

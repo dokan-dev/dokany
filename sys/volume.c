@@ -297,89 +297,222 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
-VOID DokanCompleteQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext,
-                                         __in PEVENT_INFORMATION EventInfo) {
-  ULONG bufferLen = 0;
-  PVOID buffer = NULL;
+typedef struct _DOKAN_QUERY_VOLUME_REPLY_SPEC {
+  DOKAN_CORE_VOL_REPLY_KIND Kind;
+  ULONG MinStructSize;
+  ULONG MinHeaderBytes;
+  ULONG NameLengthOffset;
+} DOKAN_QUERY_VOLUME_REPLY_SPEC;
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
-                     RequestContext->IrpSp->FileObject);
+static BOOLEAN DokanGetQueryVolumeReplySpec(
+    _In_ FS_INFORMATION_CLASS FsInfoClass,
+    _Out_ DOKAN_QUERY_VOLUME_REPLY_SPEC *Spec) {
+  _Static_assert(sizeof(ULONG) == sizeof(uint32_t),
+                 "QueryVolume reply validation requires 32-bit ULONG");
+  _Static_assert(
+      offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabelLength) + sizeof(ULONG) <=
+          offsetof(FILE_FS_VOLUME_INFORMATION, VolumeLabel),
+      "VolumeLabelLength must precede VolumeLabel");
+  _Static_assert(offsetof(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemNameLength) +
+                         sizeof(ULONG) <=
+                     offsetof(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName),
+                 "FileSystemNameLength must precede FileSystemName");
 
-  // buffer which is used to copy VolumeInfo
-  buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  RtlZeroMemory(Spec, sizeof(*Spec));
+  switch (FsInfoClass) {
+    case FileFsSizeInformation:
+      Spec->Kind = DokanCoreVolReplyFixed;
+      Spec->MinStructSize = (ULONG)sizeof(FILE_FS_SIZE_INFORMATION);
+      Spec->MinHeaderBytes = (ULONG)sizeof(FILE_FS_SIZE_INFORMATION);
+      return TRUE;
+    case FileFsFullSizeInformation:
+      Spec->Kind = DokanCoreVolReplyFixed;
+      Spec->MinStructSize = (ULONG)sizeof(FILE_FS_FULL_SIZE_INFORMATION);
+      Spec->MinHeaderBytes = (ULONG)sizeof(FILE_FS_FULL_SIZE_INFORMATION);
+      return TRUE;
+    case FileFsVolumeInformation:
+      Spec->Kind = DokanCoreVolReplyVolumeInfo;
+      Spec->MinStructSize = (ULONG)sizeof(FILE_FS_VOLUME_INFORMATION);
+      Spec->MinHeaderBytes =
+          (ULONG)FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
+      Spec->NameLengthOffset =
+          (ULONG)FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabelLength);
+      return TRUE;
+    case FileFsAttributeInformation:
+      Spec->Kind = DokanCoreVolReplyAttributeInfo;
+      Spec->MinStructSize = (ULONG)sizeof(FILE_FS_ATTRIBUTE_INFORMATION);
+      Spec->MinHeaderBytes =
+          (ULONG)FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName[0]);
+      Spec->NameLengthOffset = (ULONG)FIELD_OFFSET(
+          FILE_FS_ATTRIBUTE_INFORMATION, FileSystemNameLength);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
 
-  // available buffer size to inform
-  bufferLen = RequestContext->IrpSp->Parameters.QueryVolume.Length;
+static DOKAN_CORE_VOL_REPLY_STATUS DokanValidateQueryVolumeReply(
+    _In_ const DOKAN_QUERY_VOLUME_REPLY_SPEC *Spec, _In_ NTSTATUS ReplyStatus,
+    _In_ ULONG CallerBufferLen,
+    _In_reads_bytes_(WrittenLen) const UCHAR *Payload, _In_ ULONG WrittenLen) {
+  const BOOLEAN isSuccess = (BOOLEAN)NT_SUCCESS(ReplyStatus);
+  const BOOLEAN isBufferOverflow =
+      (BOOLEAN)(ReplyStatus == STATUS_BUFFER_OVERFLOW);
+  BOOLEAN hasNameLen = FALSE;
+  ULONG nameLen = 0;
 
-  // if buffer is invalid or short of length
-  if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
-    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+  // Read the embedded length field only for output-bearing variable-class
+  // replies whose inline payload covers the full fixed header.
+  if ((isSuccess || isBufferOverflow) && Spec->Kind != DokanCoreVolReplyFixed &&
+      WrittenLen >= Spec->MinHeaderBytes) {
+    RtlCopyMemory(&nameLen, Payload + Spec->NameLengthOffset, sizeof(nameLen));
+    hasNameLen = TRUE;
+  }
+
+  // NTFS copies all remaining bytes (including an odd trailing byte of a split
+  // UTF-16LE code unit) and reports the copied byte count in
+  // FileSystemNameLength on STATUS_BUFFER_OVERFLOW.
+  return DokanCoreValidateQueryVolumeReply(
+      Spec->Kind, isSuccess != FALSE, isBufferOverflow != FALSE,
+      (uint32_t)CallerBufferLen, (uint32_t)WrittenLen,
+      (uint32_t)Spec->MinStructSize, (uint32_t)Spec->MinHeaderBytes,
+      hasNameLen != FALSE, (uint32_t)nameLen,
+      /*allow_odd_attr_overflow=*/true);
+}
+
+static VOID DokanCopyVolumeLabelOverrideLocked(
+    _In_z_ PCWSTR VolumeLabel, _Inout_updates_bytes_(BufferLen) PVOID Buffer,
+    _In_ ULONG BufferLen, _In_ ULONG VolumeHeaderSize,
+    _Inout_ PULONG WrittenLength, _Inout_ PNTSTATUS Status) {
+  const size_t labelChars = wcslen(VolumeLabel);
+  const size_t maxLabelChars =
+      (size_t)(UINT32_MAX - VolumeHeaderSize) / sizeof(WCHAR);
+  if (labelChars > maxLabelChars) {
+    *WrittenLength = 0;
+    *Status = STATUS_INVALID_PARAMETER;
     return;
   }
 
-  // copy the information from user-mode to specified buffer
-  ASSERT(buffer != NULL);
-
-  RtlZeroMemory(buffer, bufferLen);
-  if (EventInfo->BufferLength > 0) {
-    RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
+  // Pass VolumeHeaderSize as min_struct_size because the caller already
+  // validated BufferLen >= WrittenLength >= VolumeHeaderSize (including direct
+  // KernelMode buffers between 18 and 23 bytes). Match NTFS overflow semantics
+  // (full VolumeLabelLength and byte-granular prefix copy, including an odd
+  // trailing byte).
+  DOKAN_CORE_FS_VAR_STRING_PLAN plan = {0};
+  const DOKAN_CORE_FS_VAR_STRING_STATUS planStatus =
+      DokanCorePlanFsVarStringOutput(
+          (uint32_t)BufferLen, (uint32_t)VolumeHeaderSize,
+          (uint32_t)VolumeHeaderSize, (uint32_t)(labelChars * sizeof(WCHAR)),
+          /*report_full_length_on_overflow=*/true,
+          /*allow_odd_partial_copy=*/true, &plan);
+  if (planStatus != DokanCoreFsVarStringOk &&
+      planStatus != DokanCoreFsVarStringOverflow) {
+    *WrittenLength = 0;
+    *Status = STATUS_INVALID_PARAMETER;
+    return;
   }
 
-  ULONG writtenLength = EventInfo->BufferLength;
-  NTSTATUS status = EventInfo->Status;
-  const BOOLEAN hasValidOutput = NT_SUCCESS(EventInfo->Status) ||
-                                 EventInfo->Status == STATUS_BUFFER_OVERFLOW;
+  // Caller zeroes [*WrittenLength, BufferLen) after releasing Dcb->Resource.
+  PFILE_FS_VOLUME_INFORMATION volumeInfo = (PFILE_FS_VOLUME_INFORMATION)Buffer;
+  volumeInfo->VolumeLabelLength = (ULONG)plan.declared_length;
+  if (plan.copy_bytes > 0u) {
+    RtlCopyMemory((PUCHAR)Buffer + VolumeHeaderSize, VolumeLabel,
+                  plan.copy_bytes);
+  }
+  *WrittenLength = (ULONG)plan.information;
+  if (planStatus == DokanCoreFsVarStringOverflow) {
+    *Status = STATUS_BUFFER_OVERFLOW;
+  } else {
+    *Status = STATUS_SUCCESS;
+  }
+}
 
-  // If this is an attribute request and the volume
-  // is write protected, ensure read-only flag is present
-  const ULONG attrHeaderSize =
-      FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName[0]);
-  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
-          FileFsAttributeInformation &&
-      IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject) &&
-      hasValidOutput && writtenLength >= attrHeaderSize) {
+static VOID DokanApplyVolumeLabelOverride(
+    _In_ PDokanDCB Dcb, _Inout_updates_bytes_(BufferLen) PVOID Buffer,
+    _In_ ULONG BufferLen, _In_ ULONG VolumeHeaderSize,
+    _Inout_ PULONG WrittenLength, _Inout_ PNTSTATUS Status) {
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->VolumeLabel != NULL) {
+    DokanCopyVolumeLabelOverrideLocked(Dcb->VolumeLabel, Buffer, BufferLen,
+                                       VolumeHeaderSize, WrittenLength, Status);
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+}
+
+VOID DokanCompleteQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext,
+                                         __in PEVENT_INFORMATION EventInfo) {
+  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
+                     RequestContext->IrpSp->FileObject);
+
+  RequestContext->Irp->IoStatus.Information = 0;
+
+  PVOID buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  const ULONG bufferLen = RequestContext->IrpSp->Parameters.QueryVolume.Length;
+  const FS_INFORMATION_CLASS fsInfoClass =
+      RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass;
+  ULONG writtenLength = EventInfo->BufferLength;
+
+  DOKAN_QUERY_VOLUME_REPLY_SPEC spec;
+  if (!DokanGetQueryVolumeReplySpec(fsInfoClass, &spec)) {
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  // Address the variable-length tail via FIELD_OFFSET rather than the fixed
+  // 8-byte EventInfo->Buffer array member. ValidateMatchedReplyPayloadLocked
+  // already verified EventInfo->BufferLength fits within EventInfo->StructSize.
+  const UCHAR *replyPayload =
+      (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  const DOKAN_CORE_VOL_REPLY_STATUS replyStatus = DokanValidateQueryVolumeReply(
+      &spec, EventInfo->Status, bufferLen, replyPayload, writtenLength);
+  if (replyStatus == DokanCoreVolReplyNoOutput) {
+    RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+    return;
+  }
+  // Check after NoOutput so NT_ERROR, non-overflow NT_WARNING, and zero-byte
+  // short-buffer STATUS_BUFFER_OVERFLOW replies preserve EventInfo->Status
+  // with Information = 0; map missing or undersized caller buffers on
+  // output-bearing replies to STATUS_INSUFFICIENT_RESOURCES like
+  // DokanCompleteQueryInformation and DokanCompleteDirectoryControl.
+  if (buffer == NULL || bufferLen == 0 || bufferLen < writtenLength) {
+    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+    return;
+  }
+  if (replyStatus != DokanCoreVolReplyOk) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Invalid QueryVolumeInformation reply FsInfoClass=%s Status=0x%08lx "
+        "BufferLen=%lu ReplyLen=%lu",
+        DokanGetFsInformationClassStr(fsInfoClass), (ULONG)EventInfo->Status,
+        bufferLen, writtenLength);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  RtlCopyMemory(buffer, replyPayload, writtenLength);
+
+  NTSTATUS status = EventInfo->Status;
+
+  // If this is an attribute request and the volume is write protected, ensure
+  // the read-only flag is present.
+  if (fsInfoClass == FileFsAttributeInformation &&
+      IS_DEVICE_READ_ONLY(RequestContext->IrpSp->DeviceObject)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Adding FILE_READ_ONLY_VOLUME flag to attributes");
     PFILE_FS_ATTRIBUTE_INFORMATION attrInfo =
         (PFILE_FS_ATTRIBUTE_INFORMATION)buffer;
     attrInfo->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
+  } else if (fsInfoClass == FileFsVolumeInformation) {
+    DokanApplyVolumeLabelOverride(RequestContext->Dcb, buffer, bufferLen,
+                                  spec.MinHeaderBytes, &writtenLength, &status);
   }
 
-  const ULONG volumeHeaderSize =
-      FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel[0]);
-  if (RequestContext->IrpSp->Parameters.QueryVolume.FsInformationClass ==
-          FileFsVolumeInformation &&
-      hasValidOutput && bufferLen >= volumeHeaderSize &&
-      writtenLength >= volumeHeaderSize) {
-    KeEnterCriticalRegion();
-    ExAcquireResourceSharedLite(&RequestContext->Dcb->Resource, TRUE);
-    if (RequestContext->Dcb->VolumeLabel != NULL) {
-      PFILE_FS_VOLUME_INFORMATION volumeInfo =
-          (PFILE_FS_VOLUME_INFORMATION)buffer;
-      ULONG remainingLength = bufferLen - volumeHeaderSize;
-      size_t labelBytes =
-          wcslen(RequestContext->Dcb->VolumeLabel) * sizeof(WCHAR);
-      ULONG bytesToCopy = (labelBytes > remainingLength)
-                              ? (remainingLength & ~(ULONG)(sizeof(WCHAR) - 1))
-                              : (ULONG)labelBytes;
-
-      if (remainingLength > 0) {
-        RtlZeroMemory(volumeInfo->VolumeLabel, remainingLength);
-      }
-      volumeInfo->VolumeLabelLength = bytesToCopy;
-      if (bytesToCopy > 0) {
-        RtlCopyMemory(volumeInfo->VolumeLabel, RequestContext->Dcb->VolumeLabel,
-                      bytesToCopy);
-      }
-      writtenLength = volumeHeaderSize + bytesToCopy;
-      status = (labelBytes > remainingLength) ? STATUS_BUFFER_OVERFLOW
-                                              : STATUS_SUCCESS;
-    }
-    ExReleaseResourceLite(&RequestContext->Dcb->Resource);
-    KeLeaveCriticalRegion();
+  if (writtenLength < bufferLen) {
+    RtlZeroMemory((PUCHAR)buffer + writtenLength, bufferLen - writtenLength);
   }
 
-  // the written length
   RequestContext->Irp->IoStatus.Information = writtenLength;
   RequestContext->Irp->IoStatus.Status = status;
 }
