@@ -3154,5 +3154,650 @@ TEST(TeardownAndMountSuite, RelativeRenameWithDeviceRootDoesNotPinVolume) {
       << fstest::core::FormatNtStatus(last_status);
 }
 
+constexpr UCHAR kLogPumpIrpMjCreate = 0x00u;
+constexpr UCHAR kLogPumpIrpMjClose = 0x02u;
+constexpr UCHAR kLogPumpIrpMjCleanup = 0x12u;
+constexpr std::wstring_view kLogLockProbeName = L"\\__log_lock_probe__";
+
+struct RawLogPumpState {
+  fstest::core::UniqueHandle disk;
+  std::shared_ptr<std::atomic<bool>> stop =
+      std::make_shared<std::atomic<bool>>(false);
+  DWORD timeout_ms = 15000;
+  std::atomic<bool> first_pull_done{false};
+  std::atomic<bool> exited{false};
+  std::atomic<uint64_t> idle_pulls{0};
+  std::atomic<uint64_t> log_messages_seen{0};
+  std::atomic<uint64_t> pending_reg_logs{0};
+  std::atomic<uint64_t> common_lock_logs{0};
+  std::atomic<uint64_t> global_logs_seen{0};
+  std::atomic<uint64_t> leaked_end_count{0};
+  std::atomic<uint64_t> malformed_logs{0};
+  BoundedErrorLog leaked_samples{8u};
+  BoundedErrorLog errors{8u};
+
+  void RecordLeakedLine(std::string_view line) {
+    leaked_end_count.fetch_add(1u, std::memory_order_acq_rel);
+    leaked_samples.Add(line);
+  }
+};
+
+void InspectRawDriverLogFrame(const uint8_t *frame, size_t frame_len,
+                              RawLogPumpState *state) {
+  constexpr size_t kMsgHeader =
+      sizeof(EVENT_CONTEXT) + offsetof(DOKAN_LOG_MESSAGE, Message);
+  if (frame_len < kMsgHeader) {
+    state->malformed_logs.fetch_add(1u, std::memory_order_relaxed);
+    return;
+  }
+  ULONG msg_len = 0;
+  std::memcpy(&msg_len,
+              frame + sizeof(EVENT_CONTEXT) +
+                  offsetof(DOKAN_LOG_MESSAGE, MessageLength),
+              sizeof(msg_len));
+  if (static_cast<size_t>(msg_len) > frame_len - kMsgHeader) {
+    state->malformed_logs.fetch_add(1u, std::memory_order_relaxed);
+    return;
+  }
+  const std::string_view msg(reinterpret_cast<const char *>(frame + kMsgHeader),
+                             static_cast<size_t>(msg_len));
+  state->log_messages_seen.fetch_add(1u, std::memory_order_relaxed);
+  if (msg.find("Pending Registration: STATUS_PENDING") !=
+      std::string_view::npos) {
+    state->pending_reg_logs.fetch_add(1u, std::memory_order_relaxed);
+  }
+  if (msg.find("[DokanCommonLockControl]") != std::string_view::npos) {
+    state->common_lock_logs.fetch_add(1u, std::memory_order_relaxed);
+  }
+  if (msg.find("Deleting VCB") != std::string_view::npos ||
+      msg.find("[NotificationThread]") != std::string_view::npos) {
+    state->global_logs_seen.fetch_add(1u, std::memory_order_relaxed);
+  }
+  if (msg.find("End - Irp is marked pending") != std::string_view::npos ||
+      msg.find("End - Irp not completed") != std::string_view::npos) {
+    state->RecordLeakedLine(msg);
+  }
+}
+
+bool IsLogLockProbeCreate(const uint8_t *frame, size_t frame_len,
+                          const EVENT_CONTEXT &ev) {
+  constexpr size_t kCreateOffset = offsetof(EVENT_CONTEXT, Operation.Create);
+  constexpr size_t kExpectedBytes = kLogLockProbeName.size() * sizeof(WCHAR);
+  const size_t name_len = ev.Operation.Create.FileNameLength;
+  const size_t rel_offset = ev.Operation.Create.FileNameOffset;
+  if (name_len != kExpectedBytes || frame_len < kCreateOffset ||
+      rel_offset > frame_len - kCreateOffset ||
+      name_len > frame_len - kCreateOffset - rel_offset) {
+    return false;
+  }
+  std::wstring name(kLogLockProbeName.size(), L'\0');
+  std::memcpy(name.data(), frame + kCreateOffset + rel_offset, kExpectedBytes);
+  for (size_t i = 0; i < kLogLockProbeName.size(); ++i) {
+    WCHAR ch = name[i];
+    if (ch >= L'A' && ch <= L'Z') {
+      ch = static_cast<WCHAR>(ch - L'A' + L'a');
+    }
+    if (ch != kLogLockProbeName[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void ReplyToRawLogPumpEvent(const uint8_t *frame, size_t frame_len,
+                            const EVENT_CONTEXT &ev, RawLogPumpState *state) {
+  if (ev.MajorFunction == kLogPumpIrpMjClose) {
+    return;
+  }
+  alignas(8) EVENT_INFORMATION reply{};
+  reply.StructSize = static_cast<ULONG>(sizeof(reply));
+  reply.SerialNumber = ev.SerialNumber;
+  reply.Context = ev.Context;
+  if (ev.MajorFunction == kLogPumpIrpMjCreate) {
+    if (IsLogLockProbeCreate(frame, frame_len, ev)) {
+      reply.Status = STATUS_SUCCESS;
+      reply.Context = 1u;
+      reply.Operation.Create.Information =
+          static_cast<ULONG>(fstest::nt::kFileOpened);
+    } else {
+      reply.Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+  } else if (ev.MajorFunction == kLogPumpIrpMjCleanup) {
+    reply.Status = STATUS_SUCCESS;
+  } else {
+    reply.Status = STATUS_NOT_IMPLEMENTED;
+  }
+  const FsctlOutcome ack = SendFsctlBounded(
+      state->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
+      static_cast<ULONG>(sizeof(reply)), nullptr, 0, state->timeout_ms);
+  if (!ack.succeeded_strict() &&
+      !state->stop->load(std::memory_order_acquire) &&
+      ack.status != STATUS_NO_SUCH_DEVICE) {
+    state->errors.Add("log pump reply failed: " +
+                      fstest::core::FormatNtStatus(ack.status));
+  }
+}
+
+void ProcessRawLogPullBuffer(const uint8_t *raw, size_t total_bytes,
+                             RawLogPumpState *state) {
+  size_t offset = 0;
+  while (offset < total_bytes) {
+    if (total_bytes - offset < sizeof(EVENT_CONTEXT)) {
+      state->errors.Add("truncated EVENT_CONTEXT frame in log pump");
+      return;
+    }
+    EVENT_CONTEXT ev{};
+    std::memcpy(&ev, raw + offset, sizeof(ev));
+    if (ev.Length < sizeof(EVENT_CONTEXT) ||
+        static_cast<size_t>(ev.Length) > total_bytes - offset) {
+      state->errors.Add("invalid EVENT_CONTEXT.Length in log pump: " +
+                        std::to_string(ev.Length));
+      return;
+    }
+    if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+      InspectRawDriverLogFrame(raw + offset, static_cast<size_t>(ev.Length),
+                               state);
+    } else {
+      ReplyToRawLogPumpEvent(raw + offset, static_cast<size_t>(ev.Length), ev,
+                             state);
+    }
+    offset += static_cast<size_t>(ev.Length);
+  }
+}
+
+void RunRawLogPump(const std::shared_ptr<RawLogPumpState> &state) {
+  static_assert(EVENT_CONTEXT_MAX_SIZE % sizeof(uint64_t) == 0);
+  std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
+  const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
+  alignas(8) EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.PullEventTimeoutMs = 50u;
+
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const FsctlOutcome pull = SendFsctlBounded(
+        state->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+        static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+        static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE), state->timeout_ms);
+    if (!pull.succeeded_strict()) {
+      if (!state->stop->load(std::memory_order_acquire) &&
+          pull.status != STATUS_NO_SUCH_DEVICE) {
+        state->errors.Add("log pump pull failed: timed_out=" +
+                          std::to_string(pull.timed_out) + " status=" +
+                          fstest::core::FormatNtStatus(pull.status));
+      }
+      break;
+    }
+    state->first_pull_done.store(true, std::memory_order_release);
+    if (pull.information == 0u) {
+      state->idle_pulls.fetch_add(1u, std::memory_order_release);
+      continue;
+    }
+    if (pull.information > EVENT_CONTEXT_MAX_SIZE) {
+      state->errors.Add("log pump pull exceeded buffer size");
+      break;
+    }
+    ProcessRawLogPullBuffer(raw, static_cast<size_t>(pull.information),
+                            state.get());
+  }
+  state->exited.store(true, std::memory_order_release);
+  state->first_pull_done.store(true, std::memory_order_release);
+}
+
+// Triggers a logged PASSIVE_LEVEL IRP on the logging sibling mount so
+// PushDokanLogEntry invokes PopDokanLogEntry and drains both mount-1 and
+// global (Vcb == NULL) cached entries, then waits for two idle pulls.
+::testing::AssertionResult FlushSiblingLogCache(
+    const std::wstring &probe_nt, const std::shared_ptr<RawLogPumpState> &state,
+    DWORD timeout_ms) {
+  if (state->exited.load(std::memory_order_acquire)) {
+    return ::testing::AssertionFailure() << "log pump already exited";
+  }
+  const auto probe = OpenNtObject(probe_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  if (probe.ok() || probe.status != STATUS_OBJECT_NAME_NOT_FOUND) {
+    return ::testing::AssertionFailure()
+           << "log flush probe returned "
+           << fstest::core::FormatNtStatus(probe.status)
+           << " (expected STATUS_OBJECT_NAME_NOT_FOUND)";
+  }
+  const uint64_t target_idle =
+      state->idle_pulls.load(std::memory_order_acquire) + 2u;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (state->idle_pulls.load(std::memory_order_acquire) < target_idle) {
+    if (state->exited.load(std::memory_order_acquire)) {
+      return ::testing::AssertionFailure()
+             << "log pump exited while draining cached logs";
+    }
+    if (::GetTickCount64() >= deadline) {
+      return ::testing::AssertionFailure()
+             << "timed out waiting for idle log pump pulls";
+    }
+    WaitBoundedMs(10u);
+  }
+  return ::testing::AssertionSuccess();
+}
+
+// Exercises a DoNotComplete = TRUE exit (DokanCommonLockControl ->
+// FsRtlProcessFileLock) directly on the logging mount so reverting
+// DOKAN_LOG_END_MJ's DoNotComplete branch to DOKAN_LOG_FINE_IRP is caught
+// rather than dropped by PushDokanLogEntry's !Vcb->DispatchDriverLogs check.
+void ExerciseLoggingMountDoNotComplete(const std::wstring &lock_probe_nt) {
+  auto lock_probe = OpenNtObject(
+      lock_probe_nt, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(lock_probe.ok())
+      << fstest::core::FormatNtStatus(lock_probe.status);
+  OVERLAPPED lock_ov{};
+  ASSERT_NE(::LockFileEx(lock_probe.value->get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                         64u, 0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  OVERLAPPED unlock_ov{};
+  ASSERT_NE(::UnlockFileEx(lock_probe.value->get(), 0, 64u, 0, &unlock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+}
+
+struct SiblingIoRaceTotals {
+  uint64_t io_ops = 0;
+  uint64_t user_lock_ops = 0;
+  uint64_t user_unlock_ops = 0;
+  uint64_t kernel_lock_ops = 0;
+  uint64_t kernel_unlock_ops = 0;
+  uint64_t query_ops = 0;
+};
+
+struct SiblingIoRaceState {
+  explicit SiblingIoRaceState(int parties) : barrier(parties) {}
+  SyncBarrier barrier;
+  std::shared_ptr<std::atomic<bool>> stop =
+      std::make_shared<std::atomic<bool>>(false);
+  std::atomic<bool> unmount_started{false};
+  std::atomic<uint64_t> io_ops{0};
+  std::atomic<uint64_t> lock_ops{0};
+  std::atomic<uint64_t> unlock_ops{0};
+  std::atomic<uint64_t> query_ops{0};
+  BoundedErrorLog errors{8u};
+};
+
+void RunSiblingAsyncIoWorker(const std::shared_ptr<SiblingIoRaceState> &state,
+                             const std::wstring &path, DWORD timeout_ms) {
+  fstest::core::UniqueHandle h(::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+  const DWORD open_err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  AsyncRequestGuard guard{h.get(), std::make_unique<AsyncRequest>(kBlockSize)};
+  const DWORD req_err = guard.req->valid() ? ERROR_SUCCESS : ::GetLastError();
+  const bool ready = h.valid() && guard.req->valid();
+  if (!ready) {
+    state->errors.Add(
+        "sibling async I/O setup failed: " +
+        fstest::core::FormatWin32Error(h.valid() ? req_err : open_err));
+  }
+  if (!state->barrier.ArriveAndWait() || !ready) {
+    return;
+  }
+  std::memset(guard.req->bytes(), 0x5Au, kBlockSize);
+  uint64_t iter = 0;
+  while (!state->stop->load(std::memory_order_acquire)) {
+    const uint64_t offset = (iter & 3u) * kBlockSize;
+    guard.req->Reset(offset);
+    ::SetLastError(ERROR_SUCCESS);
+    const bool is_write = (iter & 1u) != 0u;
+    const BOOL ok = is_write ? ::WriteFile(h.get(), guard.req->bytes(),
+                                           kBlockSize, nullptr, &guard.req->ov)
+                             : ::ReadFile(h.get(), guard.req->bytes(),
+                                          kBlockSize, nullptr, &guard.req->ov);
+    const UnmountRaceOp op =
+        is_write ? UnmountRaceOp::kWriteLockOrQuery : UnmountRaceOp::kRead;
+    if (!FinishOverlappedForUnmountRace(h.get(), ok, guard.req.get(),
+                                        timeout_ms, op, state->unmount_started,
+                                        is_write ? "WriteFile" : "ReadFile",
+                                        &state->errors)) {
+      break;
+    }
+    state->io_ops.fetch_add(1u, std::memory_order_relaxed);
+    ++iter;
+  }
+  guard.CancelAndDrain();
+  h.reset();
+}
+
+void RunSiblingLockWorker(const std::shared_ptr<SiblingIoRaceState> &state,
+                          const std::wstring &path, DWORD timeout_ms) {
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  const DWORD open_err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+  AsyncRequestGuard guard{h.get(), std::make_unique<AsyncRequest>(64u)};
+  const DWORD req_err = guard.req->valid() ? ERROR_SUCCESS : ::GetLastError();
+  const bool ready = h.valid() && guard.req->valid();
+  if (!ready) {
+    state->errors.Add(
+        "sibling lock setup failed: " +
+        fstest::core::FormatWin32Error(h.valid() ? req_err : open_err));
+  }
+  if (!state->barrier.ArriveAndWait() || !ready) {
+    return;
+  }
+  constexpr DWORD kLockLen = 64u;
+  while (!state->stop->load(std::memory_order_acquire)) {
+    guard.req->Reset(0u);
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::LockFileEx(
+        h.get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+        kLockLen, 0, &guard.req->ov);
+    if (!FinishOverlappedForUnmountRace(
+            h.get(), ok, guard.req.get(), timeout_ms,
+            UnmountRaceOp::kWriteLockOrQuery, state->unmount_started,
+            "LockFileEx", &state->errors)) {
+      break;
+    }
+    state->lock_ops.fetch_add(1u, std::memory_order_relaxed);
+    if (!UnlockFileRangeForUnmountRace(
+            h.get(), 0u, kLockLen, state->unmount_started, &state->errors)) {
+      break;
+    }
+    state->unlock_ops.fetch_add(1u, std::memory_order_relaxed);
+  }
+  guard.CancelAndDrain();
+  h.reset();
+}
+
+void RunSiblingQueryWorker(const std::shared_ptr<SiblingIoRaceState> &state,
+                           const std::wstring &dir_path) {
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      dir_path.c_str(),
+      FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  if (!dir_h.valid()) {
+    state->errors.Add("sibling dir open failed: " +
+                      fstest::core::FormatWin32Error(::GetLastError()));
+  }
+  if (!state->barrier.ArriveAndWait() || !dir_h.valid()) {
+    return;
+  }
+  std::vector<uint64_t> dir_buf(512u, 0u);
+  wchar_t vol_name[64] = {};
+  while (!state->stop->load(std::memory_order_acquire)) {
+    if (::GetFileInformationByHandleEx(
+            dir_h.get(), FileIdBothDirectoryRestartInfo, dir_buf.data(),
+            static_cast<DWORD>(dir_buf.size() * sizeof(uint64_t))) == FALSE) {
+      const DWORD err = ::GetLastError();
+      if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                    state->unmount_started)) {
+        state->errors.Add("GetFileInformationByHandleEx failed: " +
+                          fstest::core::FormatWin32Error(err));
+      }
+      break;
+    }
+    if (::GetVolumeInformationByHandleW(
+            dir_h.get(), vol_name, static_cast<DWORD>(std::size(vol_name)),
+            nullptr, nullptr, nullptr, nullptr, 0) == FALSE) {
+      const DWORD err = ::GetLastError();
+      if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                    state->unmount_started)) {
+        state->errors.Add("GetVolumeInformationByHandleW failed: " +
+                          fstest::core::FormatWin32Error(err));
+      }
+      break;
+    }
+    state->query_ops.fetch_add(1u, std::memory_order_relaxed);
+  }
+  dir_h.reset();
+}
+
+void RunSiblingMountUnmountRound(int round, HANDLE global_handle,
+                                 DWORD timeout_ms,
+                                 SiblingIoRaceTotals *totals) {
+  const bool is_network = (round % 2) == 1;
+  // Alternate user-mode and kernel-mode byte-range locks to exercise both
+  // STATUS_PENDING and DoNotComplete (FsRtlProcessFileLock) dispatch exits.
+  const bool user_mode_locks = (round / 2) % 2 == 0;
+  SCOPED_TRACE("round=" + std::to_string(round) +
+               " network=" + std::to_string(is_network) +
+               " user_locks=" + std::to_string(user_mode_locks));
+
+  auto fs = ControllableFs::Create(L"SiblingLogVictim");
+  fs->SeedFile(L"\\io.bin", std::vector<uint8_t>(kBlockSize * 4u, 0x33u));
+  fs->SeedFile(L"\\lock.bin", std::vector<uint8_t>(kBlockSize, 0x44u));
+  fs->SeedDirectory(L"\\dir");
+  fs->SeedFile(L"\\dir\\a.txt", {'a'});
+
+  ScopedClearHooks clear_hooks(fs);
+  MountConfig cfg;
+  if (user_mode_locks) {
+    // ControllableFs defaults lock/unlock to STATUS_NOT_IMPLEMENTED; install
+    // single-owner hooks for the isolated lock.bin before mounting.
+    auto allow_lock = [](const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path != L"\\LOCK.BIN") {
+        return false;
+      }
+      *st = STATUS_SUCCESS;
+      return true;
+    };
+    fs->SetHook(FsOp::kLockFile, allow_lock);
+    fs->SetHook(FsOp::kUnlockFile, allow_lock);
+    cfg.extra_options |= DOKAN_OPTION_FILELOCK_USER_MODE;
+  }
+  if (is_network) {
+    cfg.extra_options |= DOKAN_OPTION_NETWORK;
+    cfg.unc_name = MakeUniqueTestUncName(L"siblog", round);
+  }
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+  const std::wstring mount_point = mount.mount_point();
+
+  // Keep one pending ReadDirectoryChangesW armed to exercise the
+  // DoNotComplete + STATUS_PENDING exit path in DokanNotifyChangeDirectory.
+  fstest::core::UniqueHandle watch_h(::CreateFileW(
+      mount.Path(L"dir").c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+      nullptr));
+  ASSERT_TRUE(watch_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  AsyncRequestGuard watch_guard{watch_h.get(),
+                                std::make_unique<AsyncRequest>(kBlockSize)};
+  ASSERT_TRUE(watch_guard.req->valid());
+  DWORD watch_bytes = 0;
+  ASSERT_NE(::ReadDirectoryChangesW(watch_h.get(), watch_guard.req->buf.ptr,
+                                    watch_guard.req->size(), FALSE,
+                                    FILE_NOTIFY_CHANGE_FILE_NAME, &watch_bytes,
+                                    &watch_guard.req->ov, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  watch_guard.req->pending = true;
+
+  auto state = std::make_shared<SiblingIoRaceState>(4);
+  std::vector<ScopedWorker> workers;
+  workers.reserve(3u);
+  BarrierAbortGuard barrier_guard{
+      std::shared_ptr<SyncBarrier>(state, &state->barrier)};
+  StopFlagGuard stop_guard(state->stop);
+
+  const std::wstring io_path = mount.Path(L"io.bin");
+  const std::wstring lock_path = mount.Path(L"lock.bin");
+  const std::wstring dir_path = mount.Path(L"dir");
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, io_path, timeout_ms] {
+    RunSiblingAsyncIoWorker(state, io_path, timeout_ms);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start([state, lock_path, timeout_ms] {
+    RunSiblingLockWorker(state, lock_path, timeout_ms);
+  }));
+  workers.emplace_back(timeout_ms);
+  ASSERT_TRUE(workers.back().Start(
+      [state, dir_path] { RunSiblingQueryWorker(state, dir_path); }));
+
+  ASSERT_TRUE(state->barrier.ArriveAndWait());
+  const DWORD warm_ms = (std::min<DWORD>)(timeout_ms, 2000u);
+  const ULONGLONG warm_deadline = ::GetTickCount64() + warm_ms;
+  while (::GetTickCount64() < warm_deadline &&
+         (state->io_ops.load(std::memory_order_relaxed) == 0u ||
+          state->unlock_ops.load(std::memory_order_relaxed) == 0u ||
+          state->query_ops.load(std::memory_order_relaxed) == 0u)) {
+    WaitBoundedMs(2u);
+  }
+
+  state->unmount_started.store(true, std::memory_order_release);
+  const FsctlOutcome rel =
+      ReleaseMountByNameRaw(global_handle, mount_point, timeout_ms);
+  EXPECT_TRUE(rel.succeeded_strict())
+      << "FSCTL_EVENT_RELEASE failed: timed_out=" << rel.timed_out
+      << " status=" << fstest::core::FormatNtStatus(rel.status);
+  state->stop->store(true, std::memory_order_release);
+  watch_guard.CancelAndDrain();
+  watch_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  for (size_t i = 0; i < workers.size(); ++i) {
+    EXPECT_TRUE(workers[i].Join(timeout_ms))
+        << "sibling worker " << i << " did not exit after unmount";
+  }
+  const std::vector<std::string> errs = state->errors.Take();
+  for (const std::string &e : errs) {
+    ADD_FAILURE() << e;
+  }
+  totals->io_ops += state->io_ops.load(std::memory_order_relaxed);
+  if (user_mode_locks) {
+    totals->user_lock_ops += state->lock_ops.load(std::memory_order_relaxed);
+    totals->user_unlock_ops +=
+        state->unlock_ops.load(std::memory_order_relaxed);
+  } else {
+    totals->kernel_lock_ops += state->lock_ops.load(std::memory_order_relaxed);
+    totals->kernel_unlock_ops +=
+        state->unlock_ops.load(std::memory_order_relaxed);
+  }
+  totals->query_ops += state->query_ops.load(std::memory_order_relaxed);
+
+  ASSERT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(device_nt, global_handle, 5000u,
+                                          &last_status))
+      << "Sibling mount device still present after unmount; status="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+// Verifies DOKAN_LOG_END_MJ does not invoke PushDokanLogEntry (which reads
+// RequestContext->Vcb whenever any mounted volume enables driver log dispatch)
+// or push global Vcb == NULL entries for STATUS_PENDING / DoNotComplete exits.
+TEST(TeardownAndMountSuite,
+     PendingIrpUnmountWhileSiblingMountDispatchesDriverLogs) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot log_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&log_slot, &error)) << error;
+  SlotAbandonGuard log_slot_guard(&log_slot);
+
+  RawDriverSession log_session;
+  ASSERT_TRUE(log_session.Start(log_slot.mount_point(),
+                                DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+                                /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(log_session.OpenDiskDevice(&error)) << error;
+  const std::wstring log_device_nt =
+      KernelDeviceToNtPath(log_session.info().device_name);
+
+  auto pump_disk =
+      OpenNtObject(log_device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(pump_disk.ok()) << fstest::core::FormatNtStatus(pump_disk.status);
+
+  auto pump_state = std::make_shared<RawLogPumpState>();
+  pump_state->disk = std::move(*pump_disk.value);
+  pump_state->timeout_ms = timeout_ms;
+
+  ScopedWorker pump_worker(timeout_ms);
+  RawSessionStopGuard session_guard(&log_session, pump_state->stop, timeout_ms);
+  ASSERT_TRUE(pump_worker.Start([pump_state] { RunRawLogPump(pump_state); }));
+
+  const ULONGLONG ready_deadline = ::GetTickCount64() + timeout_ms;
+  while (!pump_state->first_pull_done.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < ready_deadline) {
+    WaitBoundedMs(5u);
+  }
+  ASSERT_TRUE(pump_state->first_pull_done.load(std::memory_order_acquire));
+  ASSERT_FALSE(pump_state->exited.load(std::memory_order_acquire));
+
+  const std::wstring log_base_nt =
+      L"\\??\\" + std::wstring(1, log_slot.drive_letter()) + L":";
+  const std::wstring log_probe_nt = log_base_nt + L"\\__log_flush_probe__";
+  ASSERT_TRUE(FlushSiblingLogCache(log_probe_nt, pump_state, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ExerciseLoggingMountDoNotComplete(
+      log_base_nt + std::wstring(kLogLockProbeName)));
+  ASSERT_TRUE(FlushSiblingLogCache(log_probe_nt, pump_state, timeout_ms));
+  const uint64_t global_before =
+      pump_state->global_logs_seen.load(std::memory_order_acquire);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  SiblingIoRaceTotals totals;
+  constexpr int kRounds = 4;
+  for (int round = 0; round < kRounds; ++round) {
+    ASSERT_NO_FATAL_FAILURE(RunSiblingMountUnmountRound(
+        round, global.value->get(), timeout_ms, &totals));
+    ASSERT_TRUE(FlushSiblingLogCache(log_probe_nt, pump_state, timeout_ms))
+        << "Failed to flush sibling log cache on round " << round;
+  }
+
+  EXPECT_GT(totals.io_ops, 0u);
+  EXPECT_GT(totals.user_lock_ops, 0u);
+  EXPECT_GT(totals.user_unlock_ops, 0u);
+  EXPECT_GT(totals.kernel_lock_ops, 0u);
+  EXPECT_GT(totals.kernel_unlock_ops, 0u);
+  EXPECT_GT(totals.query_ops, 0u);
+  EXPECT_GT(pump_state->log_messages_seen.load(std::memory_order_acquire), 0u);
+  EXPECT_GT(pump_state->pending_reg_logs.load(std::memory_order_acquire), 0u)
+      << "Expected cached 'Pending Registration: STATUS_PENDING' from mount 1";
+  EXPECT_GT(pump_state->common_lock_logs.load(std::memory_order_acquire), 0u)
+      << "Expected cached '[DokanCommonLockControl]' from mount 1 "
+         "DoNotComplete control";
+  EXPECT_GT(pump_state->global_logs_seen.load(std::memory_order_acquire),
+            global_before)
+      << "Expected mount 1 to drain global Vcb == NULL logs from mount 2";
+  EXPECT_EQ(pump_state->malformed_logs.load(std::memory_order_acquire), 0u);
+
+  const uint64_t leaked =
+      pump_state->leaked_end_count.load(std::memory_order_acquire);
+  if (leaked != 0u) {
+    std::string samples;
+    for (const std::string &line : pump_state->leaked_samples.Snapshot()) {
+      samples += "\n  " + line;
+    }
+    ADD_FAILURE() << "Observed " << leaked
+                  << " cached post-pending/DoNotComplete END_MJ log line(s):"
+                  << samples;
+  }
+
+  session_guard.ReleaseNow();
+  const bool pump_joined = pump_worker.Join(timeout_ms);
+  EXPECT_TRUE(pump_joined) << "log pump worker did not exit";
+  if (pump_joined) {
+    pump_state->disk.reset();
+  }
+  for (const std::string &e : pump_state->errors.Take()) {
+    ADD_FAILURE() << e;
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(log_slot.mount_point(), timeout_ms));
+  NTSTATUS last_status = STATUS_SUCCESS;
+  EXPECT_TRUE(WaitUntilDeviceObjectAbsent(log_device_nt, global.value->get(),
+                                          5000u, &last_status))
+      << "Logging sibling device still present after release; status="
+      << fstest::core::FormatNtStatus(last_status);
+  log_slot_guard.Disarm();
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

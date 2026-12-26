@@ -27,12 +27,20 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <winioctl.h>
 
 #include <cstdio>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace dokan_driver_test {
 namespace {
 
 constexpr DWORD kCancelDrainTimeoutMs = 5000;
+
+void RecordErrorIfPresent(BoundedErrorLog *errors, std::string_view msg) {
+  if (errors != nullptr) {
+    errors->Add(msg);
+  }
+}
 
 }  // namespace
 
@@ -228,6 +236,98 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
            << fstest::core::FormatWin32Error(wait_err);
   }
   return ::testing::AssertionSuccess();
+}
+
+bool IsExpectedUnmountIoError(
+    DWORD err, UnmountRaceOp op,
+    const std::atomic<bool> &unmount_started) noexcept {
+  if (!unmount_started.load(std::memory_order_acquire)) {
+    return false;
+  }
+  switch (err) {
+    case ERROR_INVALID_FUNCTION:
+      return op == UnmountRaceOp::kRead;
+    case ERROR_INVALID_PARAMETER:
+      return op == UnmountRaceOp::kWriteLockOrQuery;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_ACCESS_DENIED:
+    case ERROR_INVALID_HANDLE:
+    case ERROR_NOT_READY:
+    case ERROR_GEN_FAILURE:
+    case ERROR_BAD_NETPATH:
+    case ERROR_DEV_NOT_EXIST:
+    case ERROR_UNEXP_NET_ERR:
+    case ERROR_NETNAME_DELETED:
+    case ERROR_NO_SUCH_DEVICE:
+    case ERROR_OPERATION_ABORTED:
+    case ERROR_IO_DEVICE:
+    case ERROR_DEVICE_REMOVED:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool FinishOverlappedForUnmountRace(HANDLE handle, BOOL started_ok,
+                                    AsyncRequest *req, DWORD timeout_ms,
+                                    UnmountRaceOp op,
+                                    const std::atomic<bool> &unmount_started,
+                                    const char *label,
+                                    BoundedErrorLog *errors) {
+  const DWORD start_err = (started_ok == FALSE) ? ::GetLastError() : 0u;
+  const char *safe_label = (label != nullptr) ? label : "overlapped";
+  if (req == nullptr) {
+    RecordErrorIfPresent(errors,
+                         std::string(safe_label) + " called with null request");
+    return false;
+  }
+  if (started_ok != FALSE) {
+    return true;
+  }
+  if (start_err != ERROR_IO_PENDING) {
+    if (!IsExpectedUnmountIoError(start_err, op, unmount_started)) {
+      RecordErrorIfPresent(errors,
+                           std::string(safe_label) + " start failed: " +
+                               fstest::core::FormatWin32Error(start_err));
+    }
+    return false;
+  }
+  req->pending = true;
+  DWORD done_err = ERROR_SUCCESS;
+  const auto res = WaitOverlappedError(handle, req, timeout_ms, &done_err);
+  if (!res) {
+    RecordErrorIfPresent(
+        errors, std::string(safe_label) + " wait failed: " + res.message());
+    return false;
+  }
+  if (done_err != ERROR_SUCCESS) {
+    if (!IsExpectedUnmountIoError(done_err, op, unmount_started)) {
+      RecordErrorIfPresent(errors,
+                           std::string(safe_label) + " completion failed: " +
+                               fstest::core::FormatWin32Error(done_err));
+    }
+    return false;
+  }
+  return true;
+}
+
+bool UnlockFileRangeForUnmountRace(HANDLE handle, DWORD offset, DWORD length,
+                                   const std::atomic<bool> &unmount_started,
+                                   BoundedErrorLog *errors) {
+  OVERLAPPED ov{};
+  ov.Offset = offset;
+  ::SetLastError(ERROR_SUCCESS);
+  if (::UnlockFileEx(handle, 0, length, 0, &ov) != FALSE) {
+    return true;
+  }
+  const DWORD err = ::GetLastError();
+  if (!IsExpectedUnmountIoError(err, UnmountRaceOp::kWriteLockOrQuery,
+                                unmount_started)) {
+    RecordErrorIfPresent(
+        errors, "UnlockFileEx failed: " + fstest::core::FormatWin32Error(err));
+  }
+  return false;
 }
 
 }  // namespace dokan_driver_test
