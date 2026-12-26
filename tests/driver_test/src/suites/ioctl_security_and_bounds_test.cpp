@@ -59,6 +59,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13285,6 +13286,679 @@ TEST(IoctlSecurityAndBoundsSuite,
   }
 
   ASSERT_NO_FATAL_FAILURE(RunConcurrentOddSearchPatternQueries(timeout_ms));
+}
+
+constexpr std::array<const wchar_t *, 4> kGlobalControlOpenTargets = {
+    L"\\Device\\Dokan_" DOKAN_MAJOR_API_VERSION,
+    L"\\Device\\DokanFs" DOKAN_MAJOR_API_VERSION,
+    L"\\Device\\DokanCdFs" DOKAN_MAJOR_API_VERSION,
+    L"\\??\\Dokan_" DOKAN_MAJOR_API_VERSION,
+};
+
+constexpr std::array<const wchar_t *, 2> kGlobalFsControlOpenTargets = {
+    L"\\Device\\DokanFs" DOKAN_MAJOR_API_VERSION,
+    L"\\Device\\DokanCdFs" DOKAN_MAJOR_API_VERSION,
+};
+
+struct AccessRightCase {
+  ACCESS_MASK mask;
+  const char *name;
+};
+
+constexpr std::array<AccessRightCase, 4> kDefaultSddlDisallowedRights = {{
+    {DELETE, "DELETE"},
+    {WRITE_DAC, "WRITE_DAC"},
+    {WRITE_OWNER, "WRITE_OWNER"},
+    {GENERIC_ALL, "GENERIC_ALL"},
+}};
+
+struct NamedPrimaryToken {
+  const char *label = nullptr;
+  fstest::core::UniqueHandle token;
+};
+
+// Creates a Medium-IL primary token restricted solely to Everyone (S-1-1-0)
+// with DISABLE_MAX_PRIVILEGE (retaining only SeChangeNotifyPrivilege), so
+// default-SDDL (WD = GRGWGX) checks remain non-vacuous even if the test runner
+// executes as NT AUTHORITY\SYSTEM.
+bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY |
+                             TOKEN_ADJUST_DEFAULT,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> world_sid;
+  if (!MakeWellKnownSidBytes(WinWorldSid, &world_sid)) {
+    *error_out = "CreateWellKnownSid(World) failed";
+    return false;
+  }
+  SID_AND_ATTRIBUTES restrict_sids[1] = {{world_sid.data(), 0}};
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(base.get(), DISABLE_MAX_PRIVILEGE,
+                              /*DisableSidCount=*/0, nullptr,
+                              /*DeletePrivilegeCount=*/0, nullptr,
+                              /*RestrictedSidCount=*/1, restrict_sids,
+                              &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(world-only) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle restricted(raw);
+  if (!SetTokenIntegritySid(restricted.get(), L"S-1-16-8192", error_out)) {
+    return false;
+  }
+  *token_out = std::move(restricted);
+  return true;
+}
+
+void BuildNonPrivilegedCallerTokens(
+    std::vector<NamedPrimaryToken> *tokens_out) {
+  tokens_out->clear();
+  std::string error;
+
+  if (!IsCurrentProcessLocalSystem()) {
+    fstest::core::UniqueHandle filtered;
+    ASSERT_TRUE(
+        CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
+        << error;
+    tokens_out->push_back({"filtered_admin_medium_il", std::move(filtered)});
+  }
+
+  fstest::core::UniqueHandle world_only;
+  ASSERT_TRUE(CreateWorldOnlyRestrictedToken(&world_only, &error)) << error;
+  tokens_out->push_back({"world_only_restricted", std::move(world_only)});
+
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+        << "--unprivileged-user was set without a populated "
+           "--unprivileged-password-env variable";
+    fstest::core::UniqueHandle user_token;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &user_token, &error))
+        << error;
+    tokens_out->push_back({"standard_local_user", std::move(user_token)});
+  }
+}
+
+bool CheckNtCreateStatus(std::wstring_view path, HANDLE root_dir,
+                         ACCESS_MASK desired_access, ULONG disposition,
+                         NTSTATUS expected_status, const std::string &what,
+                         std::string *detail_out) {
+  auto res = fstest::core::NtCreateFilePath(
+      path, desired_access, /*file_attributes=*/0u, kShareAll, disposition,
+      /*create_options=*/0u, root_dir);
+  if (res.status != expected_status) {
+    *detail_out = what + " returned " +
+                  fstest::core::FormatNtStatus(res.status) + ", expected " +
+                  fstest::core::FormatNtStatus(expected_status);
+    return false;
+  }
+  return true;
+}
+
+bool CheckGlobalCdoDisallowedRight(const std::wstring &dev_path,
+                                   const std::string &dev_utf8,
+                                   HANDLE bare_handle,
+                                   const AccessRightCase &right,
+                                   std::string *detail_out) {
+  const std::string prefix = dev_utf8 + " [" + right.name + "]";
+  return CheckNtCreateStatus(dev_path, nullptr, right.mask,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " bare", detail_out) &&
+         CheckNtCreateStatus(dev_path + L"\\sub", nullptr, right.mask,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " trailing \\sub", detail_out) &&
+         CheckNtCreateStatus(L"", bare_handle, right.mask,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " relative empty", detail_out) &&
+         CheckNtCreateStatus(L"sub", bare_handle, right.mask,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " relative sub", detail_out);
+}
+
+bool CheckGlobalCdoTargetForNonPrivilegedCaller(const wchar_t *target,
+                                                std::string *detail_out) {
+  const std::wstring dev_path(target);
+  const std::string dev_utf8 = fstest::core::WideToUtf8(dev_path);
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+  auto bare = fstest::core::NtCreateFilePath(
+      dev_path, kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+  if (!bare.ok() || bare.information != fstest::nt::kFileOpened) {
+    *detail_out = dev_utf8 + " bare open failed: status=" +
+                  fstest::core::FormatNtStatus(bare.status) +
+                  " info=" + std::to_string(bare.information);
+    return false;
+  }
+
+  // Allowed rights pass the device SD check and reach DokanDispatchCreate.
+  if (!CheckNtCreateStatus(dev_path + L"\\sub", nullptr, kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_OBJECT_NAME_INVALID,
+                           dev_utf8 + " allowed trailing \\sub", detail_out) ||
+      !CheckNtCreateStatus(L"", bare.value->get(), kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_INVALID_PARAMETER,
+                           dev_utf8 + " allowed relative empty", detail_out) ||
+      !CheckNtCreateStatus(L"sub", bare.value->get(), kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_OBJECT_NAME_INVALID,
+                           dev_utf8 + " allowed relative sub", detail_out)) {
+    return false;
+  }
+
+  // Disallowed rights must be rejected with STATUS_ACCESS_DENIED by the I/O
+  // Manager via FILE_DEVICE_SECURE_OPEN before IRP_MJ_CREATE runs.
+  for (const AccessRightCase &right : kDefaultSddlDisallowedRights) {
+    if (!CheckGlobalCdoDisallowedRight(dev_path, dev_utf8, bare.value->get(),
+                                       right, detail_out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CheckWin32GlobalSymlinkSubpathDenied(std::string *detail_out) {
+  const std::wstring win32_sub =
+      std::wstring(kDokanGlobalDevicePath) + L"\\sub";
+  for (const AccessRightCase &right : kDefaultSddlDisallowedRights) {
+    ::SetLastError(ERROR_SUCCESS);
+    fstest::core::UniqueHandle h(::CreateFileW(
+        win32_sub.c_str(), right.mask, kShareAll, nullptr, OPEN_EXISTING,
+        /*dwFlagsAndAttributes=*/0u, nullptr));
+    const DWORD err = ::GetLastError();
+    if (h.valid() || err != ERROR_ACCESS_DENIED) {
+      *detail_out = "CreateFileW(" + fstest::core::WideToUtf8(win32_sub) +
+                    ", " + right.name +
+                    ") got valid=" + (h.valid() ? "true" : "false") +
+                    " err=" + fstest::core::FormatWin32Error(err);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CheckGlobalCdoReadAttrsOnly(const wchar_t *target, const char *il_label,
+                                 fstest::core::UniqueHandle *bare_out,
+                                 std::string *detail_out) {
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  const std::wstring dev_path(target);
+  const std::string dev_utf8 = fstest::core::WideToUtf8(dev_path);
+  auto bare = fstest::core::NtCreateFilePath(
+      dev_path, kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+  if (!bare.ok() || bare.information != fstest::nt::kFileOpened) {
+    *detail_out = dev_utf8 + " " + il_label + " bare read failed: status=" +
+                  fstest::core::FormatNtStatus(bare.status) +
+                  " info=" + std::to_string(bare.information);
+    return false;
+  }
+  if (!CheckNtCreateStatus(dev_path + L"\\sub", nullptr, kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_OBJECT_NAME_INVALID,
+                           dev_utf8 + " " + il_label + " trailing read",
+                           detail_out)) {
+    return false;
+  }
+  if (bare_out != nullptr) {
+    *bare_out = std::move(*bare.value);
+  }
+  return true;
+}
+
+bool CheckGlobalCdoWriteUpDenied(std::span<const wchar_t *const> targets,
+                                 const char *il_label,
+                                 std::string *detail_out) {
+  const AccessRightCase write_right{GENERIC_WRITE, "GENERIC_WRITE"};
+  for (const wchar_t *target : targets) {
+    fstest::core::UniqueHandle bare;
+    if (!CheckGlobalCdoReadAttrsOnly(target, il_label, &bare, detail_out)) {
+      return false;
+    }
+    const std::wstring dev_path(target);
+    if (!CheckGlobalCdoDisallowedRight(dev_path,
+                                       fstest::core::WideToUtf8(dev_path),
+                                       bare.get(), write_right, detail_out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verifies FILE_DEVICE_SECURE_OPEN and bare-open-only IRP_MJ_CREATE handling on
+// all three global control device objects (\Device\Dokan_3, \Device\DokanFs3,
+// \Device\DokanCdFs3) and the \??\Dokan_3 symbolic link.
+TEST(IoctlSecurityAndBoundsSuite,
+     GlobalControlDevicesRejectTrailingNameAndRelativeOpens) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+  std::array<SharedHandle, kGlobalControlOpenTargets.size()> preopened;
+  for (size_t i = 0; i < kGlobalControlOpenTargets.size(); ++i) {
+    const std::wstring dev_path(kGlobalControlOpenTargets[i]);
+    const std::string dev_utf8 = fstest::core::WideToUtf8(dev_path);
+    SCOPED_TRACE(dev_utf8);
+
+    auto bare = fstest::core::NtCreateFilePath(
+        dev_path, kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+    ASSERT_EQ(bare.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(bare.status);
+    ASSERT_TRUE(bare.value.has_value());
+    EXPECT_EQ(bare.information, fstest::nt::kFileOpened);
+
+    auto bare_rw = fstest::core::NtCreateFilePath(
+        dev_path, GENERIC_READ | GENERIC_WRITE, 0u, kShareAll,
+        fstest::nt::kFileOpen, 0u);
+    EXPECT_EQ(bare_rw.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(bare_rw.status);
+    EXPECT_EQ(bare_rw.information, fstest::nt::kFileOpened);
+
+    std::string detail;
+    for (const wchar_t *suffix : {L"\\", L"\\sub", L"\\sub\\nested"}) {
+      EXPECT_TRUE(CheckNtCreateStatus(
+          dev_path + suffix, nullptr, kReadAttrs, fstest::nt::kFileOpen,
+          STATUS_OBJECT_NAME_INVALID,
+          dev_utf8 + fstest::core::WideToUtf8(suffix), &detail))
+          << detail;
+    }
+    EXPECT_TRUE(CheckNtCreateStatus(
+        dev_path + L"\\sub", nullptr, kReadAttrs, fstest::nt::kFileOpenIf,
+        STATUS_OBJECT_NAME_INVALID, dev_utf8 + "\\sub OPEN_IF", &detail))
+        << detail;
+    EXPECT_TRUE(CheckNtCreateStatus(
+        L"", bare.value->get(), kReadAttrs, fstest::nt::kFileOpen,
+        STATUS_INVALID_PARAMETER, dev_utf8 + " relative empty", &detail))
+        << detail;
+    for (const wchar_t *rel : {L"sub", L"\\sub"}) {
+      EXPECT_TRUE(CheckNtCreateStatus(
+          rel, bare.value->get(), kReadAttrs, fstest::nt::kFileOpen,
+          STATUS_OBJECT_NAME_INVALID,
+          dev_utf8 + " relative " + fstest::core::WideToUtf8(rel), &detail))
+          << detail;
+    }
+
+    preopened[i] =
+        std::make_shared<fstest::core::UniqueHandle>(std::move(*bare.value));
+  }
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+  for (const NamedPrimaryToken &caller : callers) {
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        caller.label, caller.token.get(), /*is_primary=*/true, timeout_ms,
+        [](std::string *detail_out) {
+          for (const wchar_t *target : kGlobalControlOpenTargets) {
+            if (!CheckGlobalCdoTargetForNonPrivilegedCaller(target,
+                                                            detail_out)) {
+              return false;
+            }
+          }
+          return CheckWin32GlobalSymlinkSubpathDenied(detail_out);
+        }));
+  }
+
+  // Because sys/dokan.h's sddl specifies no S: mandatory label, Windows assigns
+  // S:AI(ML;;NW;;;LW) to FILE_DEVICE_UNKNOWN (\Device\Dokan_3 and \??\Dokan_3)
+  // while leaving FILE_DEVICE_*_FILE_SYSTEM (\Device\DokanFs3 and
+  // \Device\DokanCdFs3) with no explicit label (implicit Medium-IL
+  // no-write-up). Verify Low-IL GENERIC_WRITE is denied on both FS CDOs and
+  // Untrusted-IL GENERIC_WRITE is denied on all four global targets across
+  // bare, trailing-name, and relative opens via FILE_DEVICE_SECURE_OPEN.
+  std::string error;
+  fstest::core::UniqueHandle low_il;
+  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "low_il_global_cdo", low_il.get(), /*is_primary=*/true, timeout_ms,
+      [](std::string *detail_out) {
+        for (const wchar_t *target : kGlobalControlOpenTargets) {
+          if (!CheckGlobalCdoReadAttrsOnly(target, "low-IL", nullptr,
+                                           detail_out)) {
+            return false;
+          }
+        }
+        return CheckGlobalCdoWriteUpDenied(kGlobalFsControlOpenTargets,
+                                           "low-IL", detail_out);
+      }));
+
+  fstest::core::UniqueHandle untrusted_il;
+  ASSERT_TRUE(CreateUntrustedIntegrityToken(&untrusted_il, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "untrusted_il_global_cdo", untrusted_il.get(), /*is_primary=*/true,
+      timeout_ms, [](std::string *detail_out) {
+        return CheckGlobalCdoWriteUpDenied(kGlobalControlOpenTargets,
+                                           "untrusted-IL", detail_out);
+      }));
+
+  // The default SDDL omits ALL APPLICATION PACKAGES (AC), so AppContainer
+  // callers must be denied on bare, trailing-name, and relative opens alike.
+  fstest::core::UniqueHandle appcontainer;
+  ASSERT_TRUE(CreateAppContainerToken(&appcontainer, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "appcontainer_global_cdo", appcontainer.get(), /*is_primary=*/true,
+      timeout_ms, [preopened](std::string *detail_out) {
+        const AccessRightCase read_right{FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                         "FILE_READ_ATTRIBUTES|SYNCHRONIZE"};
+        for (size_t i = 0; i < kGlobalControlOpenTargets.size(); ++i) {
+          const std::wstring dev_path(kGlobalControlOpenTargets[i]);
+          if (!CheckGlobalCdoDisallowedRight(
+                  dev_path, fstest::core::WideToUtf8(dev_path),
+                  preopened[i]->get(), read_right, detail_out)) {
+            return false;
+          }
+        }
+        return true;
+      }));
+}
+
+bool CheckDiskDeviceOpensForNonPrivilegedCaller(const std::wstring &device_nt,
+                                                std::string *detail_out) {
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  auto bare = fstest::core::NtCreateFilePath(
+      device_nt, kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+  if (!bare.ok() || bare.information != fstest::nt::kFileOpened) {
+    *detail_out = "disk bare open failed: status=" +
+                  fstest::core::FormatNtStatus(bare.status) +
+                  " info=" + std::to_string(bare.information);
+    return false;
+  }
+  // IopParseDevice routes both empty and unrooted relative opens against an
+  // FO_DIRECT_DEVICE_OPEN handle through the mounted VPB to volDeviceObject
+  // (Vcb != NULL), where DokanResolveRelatedCreateFileName rejects both with
+  // STATUS_INVALID_PARAMETER (including rights outside the default SDDL, since
+  // FILE_DEVICE_SECURE_OPEN stays clear on default-SD disk devices).
+  if (!CheckNtCreateStatus(L"", bare.value->get(), kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_INVALID_PARAMETER,
+                           "disk relative empty", detail_out) ||
+      !CheckNtCreateStatus(L"sub", bare.value->get(), kReadAttrs,
+                           fstest::nt::kFileOpen, STATUS_INVALID_PARAMETER,
+                           "disk relative sub", detail_out)) {
+    return false;
+  }
+  for (const AccessRightCase &right : kDefaultSddlDisallowedRights) {
+    const std::string label = std::string("disk [") + right.name + "]";
+    if (!CheckNtCreateStatus(device_nt, nullptr, right.mask,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             label + " bare", detail_out) ||
+        !CheckNtCreateStatus(L"", bare.value->get(), right.mask,
+                             fstest::nt::kFileOpen, STATUS_INVALID_PARAMETER,
+                             label + " relative empty", detail_out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verifies direct (FO_DIRECT_DEVICE_OPEN) bare opens of a per-mount
+// diskDeviceObject report FILE_OPENED, and that relative and trailing-name
+// opens against it never yield a direct diskDeviceObject handle. On a mounted
+// FILE_DEVICE_DISK, IopParseDevice sets FO_DIRECT_DEVICE_OPEN only when
+// RemainingName is empty and RelatedFileObject is NULL, routing empty/unrooted
+// relative opens (rejected with STATUS_INVALID_PARAMETER by
+// DokanResolveRelatedCreateFileName) as well as trailing-name and
+// rooted-relative opens through the VPB to volDeviceObject (Vcb != NULL).
+TEST(IoctlSecurityAndBoundsSuite,
+     DiskDeviceRejectsTrailingNameAndRelativeOpens) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr ACCESS_MASK kReadAttrs = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+  auto fs = ControllableFs::Create(L"DiskOpenVol");
+  fs->SeedFile(L"\\existing.txt", {'o', 'k'});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto sub_creates = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kCreate, [sub_creates](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\SUB") {
+      sub_creates->fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+  });
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(kernel_device);
+
+  auto disk = fstest::core::NtCreateFilePath(
+      device_nt, kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+  ASSERT_EQ(disk.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disk.status);
+  ASSERT_TRUE(disk.value.has_value());
+  EXPECT_EQ(disk.information, fstest::nt::kFileOpened);
+
+  // Confirm the handle targets diskDeviceObject (Vcb == NULL) rather than
+  // volDeviceObject, which rejects FSCTL_EVENT_PROCESS_N_PULL.
+  const FsctlOutcome disk_pull =
+      SendFsctlBounded(disk.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(disk_pull.timed_out);
+  EXPECT_EQ(disk_pull.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disk_pull.status);
+
+  auto disk_attr_only =
+      fstest::core::NtCreateFilePath(device_nt, FILE_READ_ATTRIBUTES, 0u,
+                                     kShareAll, fstest::nt::kFileOpen, 0u);
+  EXPECT_EQ(disk_attr_only.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disk_attr_only.status);
+  EXPECT_EQ(disk_attr_only.information, fstest::nt::kFileOpened);
+  disk_attr_only.value.reset();
+
+  // Both empty and unrooted relative opens route via the mounted VPB to
+  // volDeviceObject (DokanResolveRelatedCreateFileName), so L"sub" returns
+  // STATUS_INVALID_PARAMETER rather than DokanHandleNonVolumeCreate's
+  // STATUS_OBJECT_NAME_INVALID. The Vcb == NULL rejection branches on
+  // diskDeviceObject guard direct kernel/filter-built IRPs and are exercised
+  // from user mode on the VPB-less global CDOs above.
+  std::string detail;
+  EXPECT_TRUE(CheckNtCreateStatus(
+      L"", disk.value->get(), kReadAttrs, fstest::nt::kFileOpen,
+      STATUS_INVALID_PARAMETER, "disk relative empty", &detail))
+      << detail;
+  EXPECT_TRUE(CheckNtCreateStatus(
+      L"sub", disk.value->get(), kReadAttrs, fstest::nt::kFileOpen,
+      STATUS_INVALID_PARAMETER, "disk relative sub", &detail))
+      << detail;
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+  for (const NamedPrimaryToken &caller : callers) {
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        caller.label, caller.token.get(), /*is_primary=*/true, timeout_ms,
+        [device_nt](std::string *detail_out) {
+          return CheckDiskDeviceOpensForNonPrivilegedCaller(device_nt,
+                                                            detail_out);
+        }));
+  }
+  EXPECT_EQ(sub_creates->load(std::memory_order_relaxed), 0);
+
+  // Trailing-name and rooted-relative opens likewise route through the mounted
+  // VPB to volDeviceObject (Vcb != NULL); verify they never return a direct
+  // diskDeviceObject handle.
+  EXPECT_TRUE(CheckNtCreateStatus(
+      device_nt + L"\\sub", nullptr, kReadAttrs, fstest::nt::kFileOpen,
+      STATUS_OBJECT_NAME_NOT_FOUND, "disk trailing missing \\sub", &detail))
+      << detail;
+  EXPECT_GE(sub_creates->load(std::memory_order_relaxed), 1);
+
+  for (const bool is_relative : {false, true}) {
+    SCOPED_TRACE(is_relative ? "rooted_relative" : "trailing_existing");
+    auto vol_file = fstest::core::NtCreateFilePath(
+        is_relative ? std::wstring(L"\\existing.txt")
+                    : (device_nt + L"\\existing.txt"),
+        kReadAttrs, 0u, kShareAll, fstest::nt::kFileOpen, 0u,
+        is_relative ? disk.value->get() : nullptr);
+    ASSERT_EQ(vol_file.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(vol_file.status);
+    ASSERT_TRUE(vol_file.value.has_value());
+    const FsctlOutcome vol_pull =
+        SendFsctlBounded(vol_file.value->get(), FSCTL_EVENT_PROCESS_N_PULL,
+                         nullptr, 0, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(vol_pull.timed_out);
+    EXPECT_EQ(vol_pull.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(vol_pull.status);
+  }
+
+  disk.value.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+}
+
+bool CheckFileOpenGrantsAccess(const std::wstring &nt_path,
+                               ACCESS_MASK desired_access,
+                               ACCESS_MASK required_granted, const char *what,
+                               std::string *detail_out) {
+  auto opened = fstest::core::NtCreateFilePath(
+      nt_path, desired_access, 0u, kShareAll, fstest::nt::kFileOpen, 0u);
+  if (!opened.ok()) {
+    *detail_out = std::string(what) + " open failed: " +
+                  fstest::core::FormatNtStatus(opened.status);
+    return false;
+  }
+  const auto granted = QueryObjectGrantedAccess(opened.value->get());
+  if (!granted.ok()) {
+    *detail_out = std::string(what) + " QueryObjectGrantedAccess failed: " +
+                  fstest::core::FormatNtStatus(granted.status);
+    return false;
+  }
+  if ((*granted.value & required_granted) != required_granted) {
+    *detail_out = std::string(what) + " missing expected granted bits (got " +
+                  std::to_string(*granted.value) + ")";
+    return false;
+  }
+  return true;
+}
+
+bool CheckDefaultSdFileDeleteAndWriteDac(const std::wstring &dac_nt_path,
+                                         const std::wstring &del_nt_path,
+                                         std::string *detail_out) {
+  if (!CheckFileOpenGrantsAccess(dac_nt_path,
+                                 WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
+                                 WRITE_DAC, "WRITE_DAC", detail_out) ||
+      !CheckFileOpenGrantsAccess(dac_nt_path, WRITE_OWNER | SYNCHRONIZE,
+                                 WRITE_OWNER, "WRITE_OWNER", detail_out) ||
+      !CheckFileOpenGrantsAccess(dac_nt_path, GENERIC_ALL,
+                                 DELETE | WRITE_DAC | WRITE_OWNER,
+                                 "GENERIC_ALL", detail_out)) {
+    return false;
+  }
+
+  auto del_h = fstest::core::NtCreateFilePath(
+      del_nt_path, DELETE | SYNCHRONIZE, 0u, kShareAll, fstest::nt::kFileOpen,
+      FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!del_h.ok()) {
+    *detail_out =
+        "DELETE open failed: " + fstest::core::FormatNtStatus(del_h.status);
+    return false;
+  }
+  const auto granted = QueryObjectGrantedAccess(del_h.value->get());
+  if (!granted.ok()) {
+    *detail_out = "DELETE QueryObjectGrantedAccess failed: " +
+                  fstest::core::FormatNtStatus(granted.status);
+    return false;
+  }
+  if ((*granted.value & DELETE) != DELETE) {
+    *detail_out = "DELETE handle did not retain DELETE access (got " +
+                  std::to_string(*granted.value) + ")";
+    return false;
+  }
+  const auto disp = fstest::core::SetDisposition(del_h.value->get(),
+                                                 /*delete_file=*/true);
+  if (!disp.ok()) {
+    *detail_out = "SetDisposition(true) failed: " +
+                  fstest::core::FormatNtStatus(disp.status);
+    return false;
+  }
+  del_h.value.reset();
+
+  return CheckNtCreateStatus(
+      del_nt_path, nullptr, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      fstest::nt::kFileOpen, STATUS_OBJECT_NAME_NOT_FOUND, "post-delete reopen",
+      detail_out);
+}
+
+// Confirms default-SD disk and network mounts (VolumeSecurityDescriptorLength
+// == 0) keep FILE_DEVICE_SECURE_OPEN clear so non-elevated callers can still
+// open files with DELETE, WRITE_DAC, WRITE_OWNER, and GENERIC_ALL. Post-open
+// FSCTL_UNLOAD verification (ActiveControlHandles rollback on rejected global
+// CDO opens, bare disk open/close releasing ActiveDiskDevices, and VPB-routed
+// relative-open Vcb->OpenFileCount rollback) lives in
+// UnloadSuite.RejectedNonVolumeOpensDoNotLeakUnloadRefs (and runs after this
+// suite in full runs) so driver reloads stay confined to UnloadSuite.
+TEST(IoctlSecurityAndBoundsSuite,
+     DefaultSdMountedVolumeStillAllowsDeleteAndWriteDac) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  for (const bool is_network : {false, true}) {
+    SCOPED_TRACE(is_network ? "network" : "disk");
+    auto fs =
+        ControllableFs::Create(is_network ? L"DefSdNetVol" : L"DefSdDiskVol");
+    fs->SeedFile(L"\\dac_probe.txt", {'d', 'a', 'c'});
+    for (size_t i = 0; i < callers.size(); ++i) {
+      fs->SeedFile(L"\\del_drv_" + std::to_wstring(i) + L".txt", {'x'});
+      if (is_network) {
+        fs->SeedFile(L"\\del_unc_" + std::to_wstring(i) + L".txt", {'y'});
+      }
+    }
+
+    MountConfig cfg;
+    cfg.kind = MountKind::kDriveLetter;
+    if (is_network) {
+      cfg.extra_options = DOKAN_OPTION_NETWORK;
+      cfg.unc_name = MakeUniqueUncName(L"defsd");
+    }
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring drv_dac =
+        fstest::core::VerbatimToNtPath(mount.Path(L"dac_probe.txt"));
+    const std::wstring unc_prefix = L"\\??\\UNC" + cfg.unc_name + L"\\";
+    for (size_t i = 0; i < callers.size(); ++i) {
+      const std::wstring drv_del = fstest::core::VerbatimToNtPath(
+          mount.Path(L"del_drv_" + std::to_wstring(i) + L".txt"));
+      const std::wstring unc_dac = unc_prefix + L"dac_probe.txt";
+      const std::wstring unc_del =
+          unc_prefix + L"del_unc_" + std::to_wstring(i) + L".txt";
+      ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+          callers[i].label, callers[i].token.get(), /*is_primary=*/true,
+          timeout_ms,
+          [is_network, drv_dac, drv_del, unc_dac,
+           unc_del](std::string *detail_out) {
+            if (!CheckDefaultSdFileDeleteAndWriteDac(drv_dac, drv_del,
+                                                     detail_out)) {
+              *detail_out = "drive: " + *detail_out;
+              return false;
+            }
+            if (is_network && !CheckDefaultSdFileDeleteAndWriteDac(
+                                  unc_dac, unc_del, detail_out)) {
+              *detail_out = "unc: " + *detail_out;
+              return false;
+            }
+            return true;
+          }));
+    }
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+    EXPECT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+  }
 }
 
 }  // namespace
