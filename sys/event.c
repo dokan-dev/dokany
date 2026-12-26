@@ -2613,14 +2613,28 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
   }
 
-  if (!useMountManager && mountGlobally &&
+  BOOLEAN requiresGlobalMountPrivilege =
+      (BOOLEAN)(!useMountManager && mountGlobally);
+  // FsRtlRegisterUncProvider registers a machine-global MUP provider in the
+  // system process, so a network mount with a non-empty UNCName requires a
+  // privileged caller even when DOKAN_EVENT_CURRENT_SESSION is set.
+  BOOLEAN registersUncProvider =
+      (BOOLEAN)(DokanIsNetworkFileSystem(deviceType) &&
+                parsed.UNCName != NULL && parsed.UNCName[0] != L'\0');
+  if ((requiresGlobalMountPrivilege || registersUncProvider) &&
       !DokanIsCallerPrivileged(RequestContext)) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    if (requiresGlobalMountPrivilege) {
+      return DokanLogError(
+          &logger, STATUS_ACCESS_DENIED,
+          L"Caller is not authorized to create a global non-MountManager "
+          L"mount.");
+    }
     return DokanLogError(
         &logger, STATUS_ACCESS_DENIED,
-        L"Caller is not authorized to create a global non-MountManager mount.");
+        L"Caller is not authorized to register a global UNC provider.");
   }
 
   if (parsed.Header.Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
