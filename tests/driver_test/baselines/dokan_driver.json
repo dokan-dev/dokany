@@ -22,7 +22,7 @@
           "gap": "GAP-21"
         },
         "IoctlSecurityAndBoundsSuite.VolumeLabelAndQueryOverflowMatchNtfsContract": {
-          "reason": "FileFsVolumeInformation overflow reports truncated VolumeLabelLength (and STATUS_SUCCESS when Dcb->VolumeLabel is NULL), while FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs (#1495).",
+          "reason": "FileFsLabelInformation returns STATUS_INVALID_PARAMETER for odd lengths and rejects embedded NULs (#1495).",
           "gap": "GAP-18"
         },
         "IssueTrackingSuite.CloseWhileOverlappedSetDispositionPendingStillDeletes": {

@@ -53,7 +53,7 @@ removed.
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
-| [GAP-18](#gap-18-volume-label-and-filefsvolumeinformation-overflow-diverge-from-ntfs) | Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
+| [GAP-18](#gap-18-filefslabelinformation-validation-diverges-from-ntfs) | FileFsLabelInformation Validation Diverges From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
@@ -190,22 +190,17 @@ fails with exit `3` (`XPASS`) if behavior changes. See also `GAP-13` in
 
 ---
 
-### GAP-18: Volume Label and FileFsVolumeInformation Overflow Diverge From NTFS
+### GAP-18: FileFsLabelInformation Validation Diverges From NTFS
 
 **Tracking Issue:** [#1495](https://github.com/dokan-dev/dokany/issues/1495)
 
-Per `[MS-FSCC]` 2.5.5 and 2.5.9 (see also `GAP-31` in
-`tests/fstest/CONFORMANCE_GAPS.md`), overflowing
-`FileFsVolumeInformation` queries return `STATUS_BUFFER_OVERFLOW` with the full
-untruncated `VolumeLabelLength` and `IoStatus.Information` equal to the buffer
-length, odd `VolumeLabelLength` in `FileFsLabelInformation` returns
-`STATUS_INVALID_VOLUME_LABEL`, and embedded NUL code units are accepted.
-`dokan/volume.c` (`DokanFsVolumeInformation`, when `Dcb->VolumeLabel` is `NULL`)
-returns `STATUS_SUCCESS` with truncated `VolumeLabelLength`; `sys/volume.c`
-(`DokanCompleteQueryVolumeInformation`) rounds `bytesToCopy` down to an even
-`WCHAR` count and reports truncated `VolumeLabelLength`; and `sys/volume.c`
+Per `[MS-FSCC]` 2.5.5 (see also `GAP-31` in
+`tests/fstest/CONFORMANCE_GAPS.md`), odd `VolumeLabelLength` in
+`FileFsLabelInformation` returns `STATUS_INVALID_VOLUME_LABEL`, and embedded NUL
+code units are accepted as counted UTF-16LE labels. `sys/volume.c`
 (`DokanDispatchSetVolumeInformation`) returns `STATUS_INVALID_PARAMETER` for odd
-lengths and rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`.
+lengths and rejects embedded NULs with `STATUS_INVALID_VOLUME_LABEL`. The
+covered test remains baselined for its `FileFsLabelInformation` assertions.
 
 <!-- markdownlint-disable MD013 -->
 
