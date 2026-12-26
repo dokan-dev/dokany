@@ -1884,8 +1884,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
 
     dcb->MountGlobally = MountGlobally;
     BOOLEAN effectiveUseMountManager =
-        (BOOLEAN)(UseMountManager &&
-                  !(mountPointBuf[0] != L'\0' && isNetworkFileSystem));
+        (BOOLEAN)(UseMountManager && !isNetworkFileSystem);
     WriteRelease8((CHAR volatile *)&dcb->UseMountManager,
                   (CHAR)effectiveUseMountManager);
 

@@ -858,6 +858,17 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     return DOKAN_MOUNT_POINT_ERROR;
   }
 
+  // Reject before the non-drive-letter branch below strips DOKAN_OPTION_NETWORK
+  // so empty and directory mount points cannot silently downgrade to a disk
+  // Mount Manager mount or mutate caller options on error.
+  if ((DokanOptions->Options & DOKAN_OPTION_NETWORK) &&
+      (DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER)) {
+    DokanDbgPrintW(
+        L"Dokan Error: DOKAN_OPTION_MOUNT_MANAGER cannot be used with "
+        L"DOKAN_OPTION_NETWORK.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+
   if ((DokanOptions->Options & DOKAN_OPTION_NETWORK) &&
       !IsMountPointDriveLetter(DokanOptions->MountPoint)) {
     DokanOptions->Options &= ~DOKAN_OPTION_NETWORK;

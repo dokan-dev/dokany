@@ -231,7 +231,7 @@ static void ShowUsage(void) {
           "  /f User mode Lock\t\t\t\t Enable Lockfile/Unlockfile operations. Otherwise Dokan will take care of it.\n"
           "  /i Timeout in Milliseconds (ex. /i 30000)\t Timeout until a running operation is aborted and the device is unmounted.\n"
           "  /x Network unmount\t\t\t\t Allows unmounting network drive from file explorer.\n"
-          "  /e Enable Driver Logs\t\t\t\t Forward Driver logs to userland.\n"
+          "  /e Enable Driver Logs\t\t\t\t Forward Driver logs to userland (requires an elevated administrator or SeLoadDriverPrivilege).\n"
           "  /v Volume name\t\t\t\t Personalize the volume name.\n\n"
           "Examples:\n"
           "\tmirror.exe /r C:\\Users /l M:\t\t\t# Mirror C:\\Users as RootDirectory into a drive of letter M:\\.\n"

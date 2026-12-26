@@ -325,6 +325,11 @@ extern "C" {
  * \ref DOKAN_OPTION_CURRENT_SESSION (for per-session drive letters), as global
  * non-MountManager mounts require a privileged caller.
  *
+ * Cannot be combined with \ref DOKAN_OPTION_NETWORK. \ref DokanMain and
+ * \ref DokanCreateFileSystem reject the combination with
+ * \ref DOKAN_MOUNT_POINT_ERROR (and the kernel driver rejects it with
+ * \c STATUS_INVALID_PARAMETER).
+ *
  * If a drive letter is used but is busy, Mount manager will assign one for us
  * and \ref DOKAN_OPERATIONS.Mounted parameters will contain the new mount
  * point.
@@ -337,8 +342,8 @@ extern "C" {
  * Note: As Windows process only have on sessionID which is here used to define
  * what is the current session, impersonation will not work if someone attend to
  * mount for a user from another one (like system service). Has no effect on
- * non-network \ref DOKAN_OPTION_MOUNT_MANAGER mounts, which are always globally
- * visible. See issue #1196
+ * drive-letter \ref DOKAN_OPTION_MOUNT_MANAGER mounts, which are always
+ * globally visible. See issue #1196
  */
 #define DOKAN_OPTION_CURRENT_SESSION (1ULL << 7)
 /**
@@ -366,6 +371,10 @@ extern "C" {
 #define DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE (1ULL << 10)
 /**
  * Forward the kernel driver global and volume logs to the userland.
+ * Requires an unsandboxed caller that is an elevated administrator or has
+ * \c SeLoadDriverPrivilege enabled; otherwise the kernel driver rejects the
+ * mount with \c STATUS_ACCESS_DENIED (reported as \ref DOKAN_START_ERROR by
+ * \ref DokanMain and \ref DokanCreateFileSystem).
  * Can be very slow if single thread is enabled.
  */
 #define DOKAN_OPTION_DISPATCH_DRIVER_LOGS (1ULL << 11)

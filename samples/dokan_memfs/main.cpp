@@ -64,7 +64,7 @@ void show_usage() {
       "  /d (enable debug output)\t\t\t Enable debug output to an attached debugger.\n"
       "  /i (Timeout in Milliseconds ex. /i 30000)\t Timeout until a running operation is aborted and the device is unmounted.\n"
       "  /x (network unmount)\t\t\t\t Allows unmounting network drive from file explorer.\n"
-      "  /e Enable Driver Logs\t\t\t\t Forward kernel logs to userland.\n\n"
+      "  /e Enable Driver Logs\t\t\t\t Forward kernel logs to userland (requires an elevated administrator or SeLoadDriverPrivilege).\n\n"
       "Examples:\n"
       "\tmemfs.exe \t\t\t# Mount as a local filesystem into a drive of letter M:\\.\n"
       "\tmemfs.exe /l P:\t\t\t# Mount as a local filesystem into a drive of letter P:\\.\n"

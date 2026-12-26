@@ -13356,6 +13356,25 @@ bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
   return true;
 }
 
+void AppendConfiguredUnprivilegedUserToken(
+    std::vector<NamedPrimaryToken> *tokens_out) {
+  const TestConfig &cfg = GetTestConfig();
+  if (cfg.unprivileged_user.empty()) {
+    return;
+  }
+  std::wstring password;
+  ScopedWstringScrub wipe{&password};
+  ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+      << "--unprivileged-user was set without a populated "
+         "--unprivileged-password-env variable";
+  fstest::core::UniqueHandle user_token;
+  std::string error;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &user_token, &error))
+      << error;
+  tokens_out->push_back({"standard_local_user", std::move(user_token)});
+}
+
 void BuildNonPrivilegedCallerTokens(
     std::vector<NamedPrimaryToken> *tokens_out) {
   tokens_out->clear();
@@ -13373,19 +13392,7 @@ void BuildNonPrivilegedCallerTokens(
   ASSERT_TRUE(CreateWorldOnlyRestrictedToken(&world_only, &error)) << error;
   tokens_out->push_back({"world_only_restricted", std::move(world_only)});
 
-  const TestConfig &cfg = GetTestConfig();
-  if (!cfg.unprivileged_user.empty()) {
-    std::wstring password;
-    ScopedWstringScrub wipe{&password};
-    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
-        << "--unprivileged-user was set without a populated "
-           "--unprivileged-password-env variable";
-    fstest::core::UniqueHandle user_token;
-    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
-                                           &user_token, &error))
-        << error;
-    tokens_out->push_back({"standard_local_user", std::move(user_token)});
-  }
+  ASSERT_NO_FATAL_FAILURE(AppendConfiguredUnprivilegedUserToken(tokens_out));
 }
 
 bool CheckNtCreateStatus(std::wstring_view path, HANDLE root_dir,
@@ -13959,6 +13966,703 @@ TEST(IoctlSecurityAndBoundsSuite,
     ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
     EXPECT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
   }
+}
+
+struct MountEntrySnapshot {
+  std::wstring device_name;
+  std::wstring unc_name;
+  ULONG session_id = 0;
+  ULONG64 mount_options = 0;
+};
+
+// Queries all active Dokan mount entries (including empty-MountPoint mounts)
+// using the current caller context, sorted by kernel DeviceName.
+bool SnapshotActiveMountEntries(std::vector<MountEntrySnapshot> *entries_out,
+                                std::string *error_out) {
+  entries_out->clear();
+  const auto &api = GetDokanApi();
+  ULONG count = 0;
+  PDOKAN_MOUNT_POINT_INFO list =
+      api.GetMountPointList(/*uncOnly=*/FALSE, &count);
+  if (list == nullptr) {
+    *error_out = "DokanGetMountPointList failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  entries_out->reserve(count);
+  for (ULONG i = 0; i < count; ++i) {
+    entries_out->push_back({list[i].DeviceName, list[i].UNCName,
+                            list[i].SessionId, list[i].MountOptions});
+  }
+  api.ReleaseMountPointList(list);
+  std::sort(entries_out->begin(), entries_out->end(),
+            [](const MountEntrySnapshot &a, const MountEntrySnapshot &b) {
+              return a.device_name < b.device_name;
+            });
+  return true;
+}
+
+std::vector<std::wstring> ExtractDeviceNames(
+    const std::vector<MountEntrySnapshot> &entries) {
+  std::vector<std::wstring> names;
+  names.reserve(entries.size());
+  for (const auto &entry : entries) {
+    names.push_back(entry.device_name);
+  }
+  return names;
+}
+
+bool ContainsDeviceName(const std::vector<std::wstring> &device_names,
+                        const std::wstring &target) {
+  return std::any_of(device_names.begin(), device_names.end(),
+                     [&target](const std::wstring &name) {
+                       return ::_wcsicmp(name.c_str(), target.c_str()) == 0;
+                     });
+}
+
+// Gives RunImpersonatedCheck enough join headroom for up to two sequential
+// timeout_ms-bounded FSCTLs (plus cancel drain) or an unexpected-mount
+// WaitForFileSystemClosed so the outer join does not preempt *detail_out or
+// skip the caller's elevated fallback release.
+DWORD ImpersonatedStartJoinTimeoutMs(DWORD timeout_ms) noexcept {
+  const uint64_t total =
+      static_cast<uint64_t>(ClampGateSafetyTimeoutMs(timeout_ms)) +
+      static_cast<uint64_t>(kCancelDrainTimeoutMs) * 2u;
+  return (total < static_cast<uint64_t>(INFINITE)) ? static_cast<DWORD>(total)
+                                                   : (INFINITE - 1u);
+}
+
+const MountEntrySnapshot *FindMountEntryByDevice(
+    const std::vector<MountEntrySnapshot> &entries,
+    const std::wstring &device_nt_path) {
+  for (const auto &entry : entries) {
+    if (::_wcsicmp(entry.device_name.c_str(), device_nt_path.c_str()) == 0) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+bool WaitUntilMountDeviceAbsent(const std::wstring &device_nt_path,
+                                DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    std::vector<MountEntrySnapshot> entries;
+    std::string error;
+    if (SnapshotActiveMountEntries(&entries, &error) &&
+        FindMountEntryByDevice(entries, device_nt_path) == nullptr) {
+      return true;
+    }
+    if (::GetTickCount64() >= deadline) {
+      return false;
+    }
+    ::Sleep(25);
+  }
+}
+
+void ReleaseDeviceByNtPath(const std::wstring &device_nt_path,
+                           DWORD timeout_ms) {
+  auto disk = OpenNtObject(device_nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (disk.ok()) {
+    static_cast<void>(SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
+                                       nullptr, 0, nullptr, 0, timeout_ms));
+  }
+}
+
+// Builds unsandboxed non-privileged primary tokens that pass
+// DokanCaptureStartAuthContext (no restricting SIDs, not AppContainer, Medium
+// IL) while failing DokanIsCallerPrivileged, so FSCTL_EVENT_START tests reach
+// the flag-specific checks rather than being masked by the sandbox gate.
+// Unlike BuildNonPrivilegedCallerTokens (which tests SDDL SY ACEs),
+// filtered_admin_medium_il is kept even under LocalSystem because
+// DokanIsCallerPrivileged checks SeTokenIsAdmin and SeLoadDriverPrivilege,
+// both disabled by CreateFilteredAdminTokenWithIl.
+void BuildUnsandboxedNonPrivilegedCallerTokens(
+    std::vector<NamedPrimaryToken> *tokens_out) {
+  tokens_out->clear();
+  std::string error;
+
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
+      << error;
+  tokens_out->push_back({"filtered_admin_medium_il", std::move(filtered)});
+
+  ASSERT_NO_FATAL_FAILURE(AppendConfiguredUnprivilegedUserToken(tokens_out));
+}
+
+bool CheckRawEventStartRejected(HANDLE global_handle,
+                                const RawEventStartParams &params,
+                                NTSTATUS expected_status, DWORD timeout_ms,
+                                std::wstring *unexpected_device_out,
+                                std::string *detail_out) {
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(
+      global_handle, PackEventStart(params), &info, timeout_ms);
+  if (out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    const std::wstring dev = ExtractDriverDeviceName(info);
+    if (!dev.empty()) {
+      *unexpected_device_out = KernelDeviceToNtPath(dev);
+    }
+    // Issue the release in the caller's context (so per-session symlink
+    // removal uses the same device map); callers wait for absence and run the
+    // elevated fallback outside RunImpersonatedCheck.
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+  }
+  if (out.timed_out || out.status != expected_status || out.information != 0u) {
+    *detail_out =
+        "FSCTL_EVENT_START expected " +
+        fstest::core::FormatNtStatus(expected_status) +
+        " (info=0), got timed_out=" + std::to_string(out.timed_out ? 1 : 0) +
+        " status=" + fstest::core::FormatNtStatus(out.status) +
+        " info=" + std::to_string(out.information) +
+        " driver_status=" + std::to_string(info.Status);
+    return false;
+  }
+  return true;
+}
+
+void ExpectNoNewMountEntries(const std::vector<std::wstring> &before_devices) {
+  std::vector<MountEntrySnapshot> after;
+  std::string error;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&after, &error)) << error;
+  for (const auto &entry : after) {
+    EXPECT_TRUE(ContainsDeviceName(before_devices, entry.device_name))
+        << "unexpected new mount device: "
+        << fstest::core::WideToUtf8(entry.device_name);
+  }
+}
+
+void ExpectMountMgrAutoMountUnchanged(HANDLE mgr_handle,
+                                      bool initial_auto_mount) {
+  bool observed_auto_mount = !initial_auto_mount;
+  std::string error;
+  ASSERT_TRUE(QueryMountMgrAutoMount(mgr_handle, &observed_auto_mount, &error))
+      << error;
+  EXPECT_EQ(observed_auto_mount, initial_auto_mount);
+}
+
+void EnsureMountDeviceReleased(const std::wstring &device_nt_path,
+                               DWORD timeout_ms) {
+  if (device_nt_path.empty()) {
+    return;
+  }
+  std::vector<MountEntrySnapshot> entries;
+  std::string error;
+  if (!SnapshotActiveMountEntries(&entries, &error) ||
+      FindMountEntryByDevice(entries, device_nt_path) != nullptr) {
+    ReleaseDeviceByNtPath(device_nt_path, timeout_ms);
+  }
+  EXPECT_TRUE(WaitUntilMountDeviceAbsent(device_nt_path, timeout_ms));
+}
+
+// Releases a single newly created mount whose UNCName uniquely matches
+// expected_unc (preserved by dokan3.dll and DokanCreateDiskDevice even on disk
+// mounts). Never sweeps unrelated mounts when the match is missing or
+// ambiguous, leaving the caller to abandon the handle instead.
+bool ReleaseSingleNewDeviceByUnc(
+    const std::vector<std::wstring> &before_devices,
+    const std::wstring &expected_unc, DWORD timeout_ms, std::string *note_out) {
+  std::vector<MountEntrySnapshot> after;
+  std::string error;
+  if (!SnapshotActiveMountEntries(&after, &error)) {
+    *note_out = "snapshot failed: " + error;
+    return false;
+  }
+  std::vector<std::wstring> matches;
+  for (const auto &entry : after) {
+    if (!ContainsDeviceName(before_devices, entry.device_name) &&
+        ::_wcsicmp(entry.unc_name.c_str(), expected_unc.c_str()) == 0) {
+      matches.push_back(entry.device_name);
+    }
+  }
+  if (matches.size() != 1u) {
+    *note_out = "refusing to sweep mounts; expected 1 new UNC match, found " +
+                std::to_string(matches.size());
+    return false;
+  }
+  ReleaseDeviceByNtPath(matches[0], timeout_ms);
+  return true;
+}
+
+bool ReleaseUnexpectedDllMount(
+    const DokanApi &api, DOKAN_HANDLE handle, const std::wstring &mount_point,
+    const std::wstring &unc_name, ULONG64 options,
+    const std::vector<std::wstring> &before_call_devices, DWORD timeout_ms,
+    std::string *note_out) {
+  bool release_issued = false;
+  if (!unc_name.empty()) {
+    release_issued = ReleaseSingleNewDeviceByUnc(before_call_devices, unc_name,
+                                                 timeout_ms, note_out);
+  } else if (!mount_point.empty() &&
+             (options & DOKAN_OPTION_MOUNT_MANAGER) == 0ULL) {
+    release_issued = api.RemoveMountPoint(mount_point.c_str()) != FALSE;
+    if (!release_issued) {
+      *note_out = "DokanRemoveMountPoint returned FALSE";
+    }
+  } else {
+    *note_out = "no unique UNC or fixed mount point for safe release";
+  }
+  const DWORD wait_ms = release_issued ? timeout_ms : 0u;
+  if (api.WaitForFileSystemClosed(handle, wait_ms) == WAIT_OBJECT_0) {
+    api.CloseHandle(handle);
+    return true;
+  }
+  MarkMountAbandoned();
+  return false;
+}
+
+bool CheckCreateFileSystemRejected(const wchar_t *mount_point,
+                                   const wchar_t *unc_name, ULONG64 options,
+                                   int expected_rc, DWORD timeout_ms,
+                                   std::string *detail_out) {
+  struct PinnedState {
+    std::shared_ptr<ControllableFs> fs;
+    DOKAN_OPERATIONS ops{};
+    DOKAN_OPTIONS opts{};
+    std::wstring mp_storage;
+    std::wstring unc_storage;
+  };
+  auto state = std::make_unique<PinnedState>();
+  state->fs = ControllableFs::Create(L"RejectStartVol");
+  state->ops = state->fs->BuildOperations();
+  state->opts.Version = DOKAN_VERSION;
+  state->opts.Options = options;
+  state->opts.GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+  if (mount_point != nullptr) {
+    state->mp_storage = mount_point;
+    state->opts.MountPoint = state->mp_storage.c_str();
+  }
+  if (unc_name != nullptr) {
+    state->unc_storage = unc_name;
+    state->opts.UNCName = state->unc_storage.c_str();
+  }
+  state->opts.AllocationUnitSize = 4096;
+  state->opts.SectorSize = 512;
+
+  std::vector<std::wstring> before_call_devices;
+  if (!state->unc_storage.empty()) {
+    std::vector<MountEntrySnapshot> before_call;
+    if (!SnapshotActiveMountEntries(&before_call, detail_out)) {
+      return false;
+    }
+    before_call_devices = ExtractDeviceNames(before_call);
+  }
+
+  const auto &api = GetDokanApi();
+  DOKAN_HANDLE handle = nullptr;
+  const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+  if (rc == DOKAN_SUCCESS && handle != nullptr) {
+    std::string cleanup_note;
+    if (!ReleaseUnexpectedDllMount(
+            api, handle, state->mp_storage, state->unc_storage, options,
+            before_call_devices, timeout_ms, &cleanup_note)) {
+      static_cast<void>(state.release());
+    }
+    *detail_out = "DokanCreateFileSystem unexpectedly succeeded";
+    if (!cleanup_note.empty()) {
+      *detail_out += " (" + cleanup_note + ")";
+    }
+    return false;
+  }
+  if (rc != expected_rc || handle != nullptr ||
+      state->opts.Options != options) {
+    *detail_out =
+        "DokanCreateFileSystem expected rc=" + std::to_string(expected_rc) +
+        " got rc=" + std::to_string(rc) +
+        " handle_null=" + std::to_string(handle == nullptr ? 1 : 0) +
+        " options=" + std::to_string(state->opts.Options);
+    return false;
+  }
+  return true;
+}
+
+void RunImpersonatedStartRejection(
+    const std::string &label, HANDLE token,
+    const std::shared_ptr<fstest::core::UniqueHandle> &preopen,
+    const RawEventStartParams &params, NTSTATUS expected_status,
+    DWORD timeout_ms) {
+  auto unexpected_dev = std::make_shared<std::wstring>();
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      label.c_str(), token, /*is_primary=*/true,
+      ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [preopen, params, expected_status, timeout_ms,
+       unexpected_dev](std::string *detail_out) {
+        return CheckRawEventStartRejected(preopen->get(), params,
+                                          expected_status, timeout_ms,
+                                          unexpected_dev.get(), detail_out);
+      }));
+  EnsureMountDeviceReleased(*unexpected_dev, timeout_ms);
+}
+
+// Verifies DOKAN_NETWORK_FILE_SYSTEM combined with DOKAN_EVENT_MOUNT_MANAGER is
+// rejected with STATUS_INVALID_PARAMETER for empty, drive-letter, and directory
+// mount points (both elevated and unsandboxed non-privileged callers) without
+// creating a mount entry or changing Mount Manager AutoMount, and that
+// DokanCreateFileSystem rejects DOKAN_OPTION_NETWORK |
+// DOKAN_OPTION_MOUNT_MANAGER with DOKAN_MOUNT_POINT_ERROR without mutating
+// caller options.
+TEST(IoctlSecurityAndBoundsSuite,
+     NetworkMountWithMountManagerRejectedEmptyAndNonEmpty) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  MountSlot drive_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  fstest::core::UniqueHandle mgr_handle(
+      ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(mgr_handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  bool initial_auto_mount = true;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &initial_auto_mount, &error))
+      << error;
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildUnsandboxedNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  const std::wstring unc = MakeUniqueUncName(L"netmm");
+  struct RawCase {
+    const char *label;
+    std::wstring mount_point;
+    std::wstring unc_name;
+    ULONG64 flags;
+  };
+  const std::array<RawCase, 6> raw_cases = {{
+      {"empty_mp_empty_unc", L"", L"", DOKAN_EVENT_MOUNT_MANAGER},
+      {"empty_mp_with_unc", L"", unc, DOKAN_EVENT_MOUNT_MANAGER},
+      {"empty_mp_current_session", L"", L"",
+       DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION},
+      {"drive_letter_with_unc", drive_slot.mount_point(), unc,
+       DOKAN_EVENT_MOUNT_MANAGER},
+      {"drive_letter_current_session", drive_slot.mount_point(), L"",
+       DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION},
+      {"directory_mp_with_unc", dir_slot.mount_point(), unc,
+       DOKAN_EVENT_MOUNT_MANAGER},
+  }};
+
+  for (const auto &tc : raw_cases) {
+    SCOPED_TRACE(tc.label);
+    RawEventStartParams params;
+    params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+    params.mount_point = tc.mount_point;
+    params.unc_name = tc.unc_name;
+    params.flags = tc.flags;
+
+    std::wstring unexpected_dev;
+    std::string detail;
+    EXPECT_TRUE(CheckRawEventStartRejected(preopen->get(), params,
+                                           STATUS_INVALID_PARAMETER, timeout_ms,
+                                           &unexpected_dev, &detail))
+        << "elevated: " << detail;
+    EnsureMountDeviceReleased(unexpected_dev, timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+
+    for (const auto &caller : callers) {
+      const std::string label = std::string(caller.label) + "/" + tc.label;
+      ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartRejection(
+          label, caller.token.get(), preopen, params, STATUS_INVALID_PARAMETER,
+          timeout_ms));
+      ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+      ASSERT_NO_FATAL_FAILURE(ExpectMountMgrAutoMountUnchanged(
+          mgr_handle.get(), initial_auto_mount));
+    }
+  }
+
+  struct DllCase {
+    const char *label;
+    const wchar_t *mount_point;
+  };
+  const std::array<DllCase, 4> dll_cases = {{
+      {"dll_drive_letter", drive_slot.mount_point().c_str()},
+      {"dll_empty_mp", L""},
+      {"dll_null_mp", nullptr},
+      {"dll_directory_mp", dir_slot.mount_point().c_str()},
+  }};
+  constexpr ULONG64 kNetMountMgr =
+      DOKAN_OPTION_NETWORK | DOKAN_OPTION_MOUNT_MANAGER;
+  for (const auto &tc : dll_cases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring dll_unc = MakeUniqueUncName(L"netmm");
+    std::string detail;
+    EXPECT_TRUE(CheckCreateFileSystemRejected(
+        tc.mount_point, dll_unc.c_str(), kNetMountMgr, DOKAN_MOUNT_POINT_ERROR,
+        timeout_ms, &detail))
+        << detail;
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+  }
+
+  const std::wstring dos_name =
+      std::wstring(1, drive_slot.drive_letter()) + L":";
+  EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+  const DWORD dir_attrs = ::GetFileAttributesW(dir_slot.mount_point().c_str());
+  ASSERT_NE(dir_attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+
+  if (WaitUntilMountAbsent(drive_slot.mount_point(), timeout_ms)) {
+    drive_guard.Disarm();
+  }
+  if (WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms)) {
+    dir_guard.Disarm();
+  }
+}
+
+// Positive control: pathless DOKAN_DISK_FILE_SYSTEM mounts with
+// DOKAN_EVENT_MOUNT_MANAGER still succeed (including when combined with
+// DOKAN_EVENT_CURRENT_SESSION, which remains globally scoped) and release
+// cleanly without leaving a mount entry or changing AutoMount.
+TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr ULONG kGlobalSessionId = static_cast<ULONG>(-1);
+  std::string error;
+
+  fstest::core::UniqueHandle mgr_handle(
+      ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(mgr_handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  bool initial_auto_mount = true;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &initial_auto_mount, &error))
+      << error;
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  const std::array<ULONG64, 2> flag_sets = {{
+      DOKAN_EVENT_MOUNT_MANAGER,
+      DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION,
+  }};
+  for (const ULONG64 flags : flag_sets) {
+    SCOPED_TRACE(flags);
+    RawDriverSession session;
+    ASSERT_TRUE(
+        session.Start(L"", flags, /*gc_interval_ms=*/0, timeout_ms, &error))
+        << error;
+    const std::wstring dev_nt =
+        KernelDeviceToNtPath(session.info().device_name);
+    std::vector<MountEntrySnapshot> active;
+    ASSERT_TRUE(SnapshotActiveMountEntries(&active, &error)) << error;
+    const MountEntrySnapshot *entry = FindMountEntryByDevice(active, dev_nt);
+    ASSERT_NE(entry, nullptr) << fstest::core::WideToUtf8(dev_nt);
+    EXPECT_EQ(entry->session_id, kGlobalSessionId);
+
+    EXPECT_TRUE(session.Release(timeout_ms));
+    EXPECT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+  }
+
+  // Unsandboxed non-privileged callers can still start a pathless disk Mount
+  // Manager mount.
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
+      << error;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  auto mounted_dev = std::make_shared<std::wstring>();
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "filtered_admin_medium_il_pathless_disk_mm", filtered.get(),
+      /*is_primary=*/true, ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [preopen, timeout_ms, mounted_dev](std::string *detail_out) {
+        RawEventStartParams params;
+        params.device_type = DOKAN_DISK_FILE_SYSTEM;
+        params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome out = SendPackedEventStart(
+            preopen->get(), PackEventStart(params), &info, timeout_ms);
+        if (out.timed_out || !out.ok() ||
+            info.Status != static_cast<ULONG>(DOKAN_MOUNTED)) {
+          *detail_out = "Expected DOKAN_MOUNTED, got timed_out=" +
+                        std::to_string(out.timed_out ? 1 : 0) +
+                        " nt=" + fstest::core::FormatNtStatus(out.status) +
+                        " status=" + std::to_string(info.Status);
+          return false;
+        }
+        const std::wstring dev = ExtractDriverDeviceName(info);
+        if (!dev.empty()) {
+          *mounted_dev = KernelDeviceToNtPath(dev);
+        }
+        ReleaseDeviceByDriverInfo(info, timeout_ms);
+        return true;
+      }));
+  if (!mounted_dev->empty()) {
+    EXPECT_TRUE(WaitUntilMountDeviceAbsent(*mounted_dev, timeout_ms));
+    EnsureMountDeviceReleased(*mounted_dev, timeout_ms);
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+}
+
+bool CheckCurrentSessionMountAllowedWithoutDriverLogs(
+    HANDLE global_handle, const std::wstring &mount_point, DWORD timeout_ms,
+    std::wstring *mounted_device_out, std::string *detail_out) {
+  RawEventStartParams params;
+  params.mount_point = mount_point;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(
+      global_handle, PackEventStart(params), &info, timeout_ms);
+  if (out.timed_out || !out.ok() ||
+      info.Status != static_cast<ULONG>(DOKAN_MOUNTED)) {
+    *detail_out =
+        "Expected DOKAN_MOUNTED for CURRENT_SESSION control, got "
+        "timed_out=" +
+        std::to_string(out.timed_out ? 1 : 0) +
+        " nt=" + fstest::core::FormatNtStatus(out.status) +
+        " status=" + std::to_string(info.Status);
+    return false;
+  }
+  const std::wstring dev = ExtractDriverDeviceName(info);
+  if (!dev.empty()) {
+    *mounted_device_out = KernelDeviceToNtPath(dev);
+  }
+  // Release in the impersonated context so per-session symlink deletion uses
+  // the caller's device map; the caller checks WaitUntilMountAbsent and runs
+  // the elevated fallback outside RunImpersonatedCheck.
+  ReleaseDeviceByDriverInfo(info, timeout_ms);
+  return true;
+}
+
+// Verifies DOKAN_EVENT_DISPATCH_DRIVER_LOGS requires a privileged caller
+// (matching DOKAN_EVENT_DEBUG_LOCK and DOKAN_EVENT_DEBUG_OPLOCKS): unsandboxed
+// non-privileged callers receive STATUS_ACCESS_DENIED on both CURRENT_SESSION
+// and MOUNT_MANAGER mounts (and DOKAN_START_ERROR via DokanCreateFileSystem),
+// while the same caller can still mount CURRENT_SESSION without the flag and an
+// elevated caller can still enable DOKAN_EVENT_DISPATCH_DRIVER_LOGS.
+TEST(IoctlSecurityAndBoundsSuite, DispatchDriverLogsRequiresPrivilegedCaller) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildUnsandboxedNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  struct DeniedCase {
+    const char *label;
+    ULONG64 flags;
+  };
+  const std::array<DeniedCase, 2> denied_cases = {{
+      {"current_session_driver_logs",
+       DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
+      {"mount_manager_driver_logs",
+       DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
+  }};
+
+  for (const auto &caller : callers) {
+    for (const auto &tc : denied_cases) {
+      RawEventStartParams params;
+      params.mount_point = mp;
+      params.flags = tc.flags;
+      const std::string label = std::string(caller.label) + "/" + tc.label;
+      ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartRejection(
+          label, caller.token.get(), preopen, params, STATUS_ACCESS_DENIED,
+          timeout_ms));
+      ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    }
+
+    const std::string dll_label =
+        std::string(caller.label) + "/dll_current_session_driver_logs";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        dll_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [mp, timeout_ms](std::string *detail_out) {
+          return CheckCreateFileSystemRejected(
+              mp.c_str(), /*unc_name=*/nullptr,
+              DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_DISPATCH_DRIVER_LOGS,
+              DOKAN_START_ERROR, timeout_ms, detail_out);
+        }));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+
+    // Non-vacuity control: the same unsandboxed caller passes
+    // DokanCaptureStartAuthContext and mounts when the flag is omitted.
+    auto control_dev = std::make_shared<std::wstring>();
+    const std::string ctrl_label =
+        std::string(caller.label) + "/current_session_without_driver_logs";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        ctrl_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [preopen, mp, timeout_ms, control_dev](std::string *detail_out) {
+          return CheckCurrentSessionMountAllowedWithoutDriverLogs(
+              preopen->get(), mp, timeout_ms, control_dev.get(), detail_out);
+        }));
+    if (!control_dev->empty()) {
+      EXPECT_TRUE(WaitUntilMountAbsent(mp, timeout_ms)) << ctrl_label;
+      EnsureMountDeviceReleased(*control_dev, timeout_ms);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  }
+
+  // Elevated positive control: DOKAN_EVENT_DISPATCH_DRIVER_LOGS succeeds and
+  // stays set in the active mount entry's MountOptions.
+  for (const ULONG64 flags :
+       {DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+        DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_DISPATCH_DRIVER_LOGS}) {
+    SCOPED_TRACE(flags);
+    RawDriverSession session;
+    ASSERT_TRUE(
+        session.Start(mp, flags, /*gc_interval_ms=*/0, timeout_ms, &error))
+        << error;
+    const std::wstring dev_nt =
+        KernelDeviceToNtPath(session.info().device_name);
+    std::vector<MountEntrySnapshot> active;
+    ASSERT_TRUE(SnapshotActiveMountEntries(&active, &error)) << error;
+    const MountEntrySnapshot *entry = FindMountEntryByDevice(active, dev_nt);
+    ASSERT_NE(entry, nullptr) << fstest::core::WideToUtf8(dev_nt);
+    EXPECT_NE(entry->mount_options & DOKAN_EVENT_DISPATCH_DRIVER_LOGS, 0ULL);
+    EXPECT_TRUE(session.Release(timeout_ms));
+    ASSERT_TRUE(WaitUntilMountAbsent(mp, timeout_ms));
+    EXPECT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  slot_guard.Disarm();
 }
 
 }  // namespace
