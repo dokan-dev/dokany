@@ -178,6 +178,7 @@ Write-Output 'verifier_helpers.ps1 Assert-DriverVerifierActive unit tests passed
 #     shard partition contract, build helpers, & .ps1 syntax checks
 foreach ($psFile in @(
     'scripts/ci/vm/provisioning/provision_guest.ps1',
+    'scripts/ci/vm/os/server2016.provision.ps1',
     'scripts/ci/vm/os/win11-26h2.provision.ps1',
     'scripts/ci/vm/run_guest_tests.ps1',
     'scripts/ci/vm/run_guest_bench.ps1',
@@ -1360,13 +1361,31 @@ $hasMissingDumpSwitch = $null -ne $diagAst.ParamBlock -and ($diagAst.ParamBlock.
 if (-not $hasMissingDumpSwitch) {
     throw 'collect_guest_diagnostics.ps1 must declare the -MissingDumpOnly switch parameter.'
 }
-$hasMissingDumpFn = $null -ne $diagAst.Find({
+$missingDumpFn = $diagAst.Find({
     param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
     $n.Name -eq 'Write-MissingDumpDiagnostics'
 }, $true)
-if (-not $hasMissingDumpFn) {
+if ($null -eq $missingDumpFn) {
     throw 'collect_guest_diagnostics.ps1 must define Write-MissingDumpDiagnostics.'
+}
+$ccNamesAssign = $missingDumpFn.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq 'ccNames'
+}, $true)
+$ccNameValues = @()
+if ($null -ne $ccNamesAssign) {
+    $ccNameValues = @($ccNamesAssign.Right.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.StringConstantExpressionAst]
+    }, $true) | ForEach-Object { $_.Value })
+}
+foreach ($requiredCcName in @('DisplayDisabled', 'EnableLogFile', 'DumpLogLevel')) {
+    if ($requiredCcName -notin $ccNameValues) {
+        throw "Write-MissingDumpDiagnostics ccNames must include '$requiredCcName'."
+    }
 }
 if ($diagText -match "['""]SaveDump['""]") {
     throw "collect_guest_diagnostics.ps1 must not query unregistered 'SaveDump' (use 'Save Dump')."
@@ -1398,6 +1417,7 @@ foreach ($diagFn in @(
     'Write-MinidumpDirListing',
     'Write-DumpStackLogs',
     'Write-CrashDumpSystemEvents',
+    'Get-CrashdumpChannelEvents',
     'Write-CrashdumpOperationalEvents'
 )) {
     Invoke-Expression (Import-AstFunction -FilePath $diagPath -FunctionName $diagFn)
@@ -1522,6 +1542,110 @@ $opErr = @(Write-CrashdumpOperationalEvents -GetLogInfo { [pscustomobject]@{ IsE
 if ($opErr[0] -ne 'Microsoft-Windows-Crashdump/Operational: (query error: denied)') {
     throw "Write-CrashdumpOperationalEvents error mismatch: $($opErr -join ' | ')"
 }
+foreach ($ltCase in @(
+    @{ Name = 'analytical'; HasProp = $true; LogType = 'Analytical'; ExpectOldest = $true },
+    @{ Name = 'debug'; HasProp = $true; LogType = 'Debug'; ExpectOldest = $true },
+    @{ Name = 'operational'; HasProp = $true; LogType = 'Operational'; ExpectOldest = $false },
+    @{ Name = 'administrative'; HasProp = $true; LogType = 'Administrative'; ExpectOldest = $false },
+    @{ Name = 'null'; HasProp = $true; LogType = $null; ExpectOldest = $false },
+    @{ Name = 'missing'; HasProp = $false; LogType = $null; ExpectOldest = $false }
+)) {
+    $seenOpArgs = New-Object 'System.Collections.Generic.List[object]'
+    $ltInfo = if ($ltCase.HasProp) {
+        [pscustomobject]@{ IsEnabled = $true; LogType = $ltCase.LogType }
+    } else {
+        [pscustomobject]@{ IsEnabled = $true }
+    }
+    $ltOut = @(Write-CrashdumpOperationalEvents -MaxEvents 7 -GetLogInfo { $ltInfo } -QueryEvents {
+        param([string]$N, [int]$L, [bool]$O)
+        $seenOpArgs.Add([pscustomobject]@{ Name = $N; Limit = $L; Oldest = $O })
+        @()
+    })
+    if ($seenOpArgs.Count -ne 1 -or
+        $seenOpArgs[0].Name -ne 'Microsoft-Windows-Crashdump/Operational' -or
+        $seenOpArgs[0].Limit -ne 7 -or
+        $seenOpArgs[0].Oldest -ne $ltCase.ExpectOldest -or
+        $ltOut[0] -ne 'Microsoft-Windows-Crashdump/Operational: (none)') {
+        throw "Write-CrashdumpOperationalEvents LogType ($($ltCase.Name)) mismatch: args=$($seenOpArgs | ConvertTo-Json -Compress) out=$($ltOut -join ' | ')"
+    }
+}
+& {
+    $calls = New-Object 'System.Collections.Generic.List[object]'
+    $mode = 'many'
+    $mkEv = {
+        param([int]$Id)
+        [pscustomobject]@{
+            TimeCreated      = [DateTime]::SpecifyKind(([DateTime]'2026-12-25T02:40:00Z').AddSeconds($Id), [DateTimeKind]::Utc)
+            Id               = $Id
+            LevelDisplayName = 'Information'
+            ProviderName     = 'Microsoft-Windows-Crashdump'
+            Message          = "ev $Id"
+        }
+    }
+    function Get-WinEvent {
+        [CmdletBinding()]
+        [OutputType([object[]])]
+        param(
+            [string]$LogName,
+            [int]$MaxEvents,
+            [switch]$Oldest
+        )
+        $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+        $calls.Add([pscustomobject]@{
+            LogName      = $LogName
+            HasMaxEvents = $PSBoundParameters.ContainsKey('MaxEvents')
+            MaxEvents    = $MaxEvents
+            Oldest       = $Oldest.IsPresent
+            ErrorAction  = $ea
+        })
+        if ($mode -eq 'empty') {
+            $rec = New-Object System.Management.Automation.ErrorRecord (
+                (New-Object System.Exception 'No events'),
+                'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                $null
+            )
+            throw $rec
+        }
+        if ($mode -eq 'one') {
+            return @((& $mkEv 7))
+        }
+        if ($mode -eq 'op') {
+            return @((& $mkEv 9), (& $mkEv 8))
+        }
+        return @((& $mkEv 1), (& $mkEv 2), (& $mkEv 3), (& $mkEv 4))
+    }
+
+    $anMany = @(Write-CrashdumpOperationalEvents -MaxEvents 2 -GetLogInfo { [pscustomobject]@{ IsEnabled = $true; LogType = 'Analytical' } })
+    if ($calls.Count -ne 1 -or -not $calls[0].Oldest -or $calls[0].HasMaxEvents -or $calls[0].ErrorAction -ne 'Stop' -or
+        $anMany.Count -ne 3 -or $anMany[0] -notmatch '\(2 event\(s\)\)' -or $anMany[1] -notmatch 'Id=4\b' -or $anMany[2] -notmatch 'Id=3\b') {
+        throw "Default QueryEvents Analytical tail/order mismatch: calls=$($calls | ConvertTo-Json -Compress) out=$($anMany -join ' | ')"
+    }
+
+    $calls.Clear()
+    $mode = 'one'
+    $anOne = @(Write-CrashdumpOperationalEvents -MaxEvents 2 -GetLogInfo { [pscustomobject]@{ IsEnabled = $true; LogType = 'Debug' } })
+    if ($calls.Count -ne 1 -or -not $calls[0].Oldest -or $calls[0].HasMaxEvents -or
+        $anOne.Count -ne 2 -or $anOne[0] -notmatch '\(1 event\(s\)\)' -or $anOne[1] -notmatch 'Id=7\b') {
+        throw "Default QueryEvents Debug single-event mismatch: out=$($anOne -join ' | ')"
+    }
+
+    $calls.Clear()
+    $mode = 'empty'
+    $anEmpty = @(Write-CrashdumpOperationalEvents -MaxEvents 2 -GetLogInfo { [pscustomobject]@{ IsEnabled = $true; LogType = 'Analytical' } })
+    if ($calls.Count -ne 1 -or -not $calls[0].Oldest -or $anEmpty.Count -ne 1 -or
+        $anEmpty[0] -ne 'Microsoft-Windows-Crashdump/Operational: (none)') {
+        throw "Default QueryEvents Analytical empty mismatch: out=$($anEmpty -join ' | ')"
+    }
+
+    $calls.Clear()
+    $mode = 'op'
+    $opDefault = @(Write-CrashdumpOperationalEvents -MaxEvents 2 -GetLogInfo { [pscustomobject]@{ IsEnabled = $true; LogType = 'Operational' } })
+    if ($calls.Count -ne 1 -or $calls[0].Oldest -or -not $calls[0].HasMaxEvents -or $calls[0].MaxEvents -ne 2 -or $calls[0].ErrorAction -ne 'Stop' -or
+        $opDefault.Count -ne 3 -or $opDefault[1] -notmatch 'Id=9\b' -or $opDefault[2] -notmatch 'Id=8\b') {
+        throw "Default QueryEvents Operational mismatch: calls=$($calls | ConvertTo-Json -Compress) out=$($opDefault -join ' | ')"
+    }
+}
 
 $longBytes = New-Object byte[] 40
 $longBytes[0] = 0xAB
@@ -1593,6 +1717,112 @@ if ($artEmpty.Count -ne 1 -or $artEmpty[0] -ne 'DumpStack: (none)') {
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
+
+# server2016.provision.ps1 unit tests
+$s2016ProvPath = 'scripts/ci/vm/os/server2016.provision.ps1'
+$s2016EnvLines = @(Get-Content -LiteralPath (Resolve-Path 'scripts/ci/vm/os/server2016.env').Path)
+if ('EXTRA_PROVISION_SCRIPT="os/server2016.provision.ps1"' -notin $s2016EnvLines) {
+    throw 'server2016.env must set EXTRA_PROVISION_SCRIPT="os/server2016.provision.ps1".'
+}
+$s2016Ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s2016ProvPath).Path, [ref]$null, [ref]$null)
+$s2016ForbiddenStrings = @($s2016Ast.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+    ($n.Value -match 'ClearPageFileAtShutdown|Memory Management')
+}, $true))
+if ($s2016ForbiddenStrings.Count -gt 0) {
+    throw "server2016.provision.ps1 must not touch ClearPageFileAtShutdown or Memory Management: $(($s2016ForbiddenStrings | ForEach-Object { $_.Value }) -join ', ')"
+}
+& {
+    $logFile = Join-Path -Path $workDir -ChildPath 's2016-provisioning.log'
+    $writes = New-Object 'System.Collections.Generic.List[object]'
+    $reads = New-Object 'System.Collections.Generic.List[object]'
+    $store = @{}
+    $failWrite = $false
+    $overrideRead = $null
+    $returnNullRead = $false
+
+    function Set-ItemProperty {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param(
+            [string]$LiteralPath,
+            [string]$Name,
+            [string]$Type,
+            $Value
+        )
+        if ($PSCmdlet.ShouldProcess($LiteralPath, "Set $Name")) {
+            if ($failWrite) { throw 'access denied' }
+            $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+            $writes.Add([pscustomobject]@{
+                Path        = $LiteralPath
+                Name        = $Name
+                Type        = $Type
+                Value       = $Value
+                ErrorAction = $ea
+            })
+            $store[$Name] = $Value
+        }
+    }
+    function Get-ItemProperty {
+        [CmdletBinding()]
+        [OutputType([pscustomobject])]
+        param([string]$LiteralPath)
+        $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+        $reads.Add([pscustomobject]@{ Path = $LiteralPath; ErrorAction = $ea })
+        if ($returnNullRead) { return $null }
+        if ($null -ne $overrideRead) { return $overrideRead }
+        return [pscustomobject]$store
+    }
+
+    Invoke-Expression (Import-AstFunction -FilePath $s2016ProvPath -FunctionName 'Write-ExtraLog')
+    Invoke-Expression (Import-AstFunction -FilePath $s2016ProvPath -FunctionName 'Invoke-CrashControlConfiguration')
+
+    $expectedCc = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+    $out = @(Invoke-CrashControlConfiguration)
+    $expectedNames = @('DisplayDisabled', 'EnableLogFile', 'DumpLogLevel')
+    if ($writes.Count -ne 3 -or (($writes | ForEach-Object { $_.Name }) -join ',') -ne ($expectedNames -join ',')) {
+        throw "server2016.provision.ps1 unexpected writes: $($writes | ConvertTo-Json -Compress)"
+    }
+    foreach ($w in $writes) {
+        if ($w.Path -ne $expectedCc -or $w.Type -ne 'DWord' -or $w.Value -isnot [int] -or $w.Value -ne 1 -or $w.ErrorAction -ne 'Stop') {
+            throw "server2016.provision.ps1 write mismatch: $($w | ConvertTo-Json -Compress)"
+        }
+    }
+    if ($reads.Count -ne 1 -or $reads[0].Path -ne $expectedCc -or $reads[0].ErrorAction -ne 'Stop') {
+        throw "server2016.provision.ps1 read mismatch: $($reads | ConvertTo-Json -Compress)"
+    }
+    $expectedSummary = '[server2016] Configured CrashControl: DisplayDisabled=1 EnableLogFile=1 DumpLogLevel=1'
+    $logText = Get-Content -LiteralPath $logFile -Raw
+    if ($out.Count -ne 1 -or -not $out[0].EndsWith($expectedSummary, [System.StringComparison]::Ordinal) -or -not $logText.Contains($expectedSummary)) {
+        throw "server2016.provision.ps1 log mismatch: out=$($out -join ' | ') file=$logText"
+    }
+
+    foreach ($badRead in @(
+        @{ Name = 'wrong-value'; Obj = [pscustomobject]@{ DisplayDisabled = 0; EnableLogFile = 1; DumpLogLevel = 1 }; Null = $false; Match = 'readback mismatch' },
+        @{ Name = 'wrong-type'; Obj = [pscustomobject]@{ DisplayDisabled = '1'; EnableLogFile = 1; DumpLogLevel = 1 }; Null = $false; Match = 'readback mismatch.*\(String\)' },
+        @{ Name = 'null-value'; Obj = [pscustomobject]@{ DisplayDisabled = $null; EnableLogFile = 1; DumpLogLevel = 1 }; Null = $false; Match = 'readback mismatch.*<null>' },
+        @{ Name = 'missing-prop'; Obj = [pscustomobject]@{ DisplayDisabled = 1; EnableLogFile = 1 }; Null = $false; Match = 'readback mismatch' },
+        @{ Name = 'null-props'; Obj = $null; Null = $true; Match = 'returned no properties' }
+    )) {
+        $overrideRead = $badRead.Obj
+        $returnNullRead = $badRead.Null
+        $err = $null
+        try { [void](Invoke-CrashControlConfiguration) } catch { $err = $_.Exception.Message }
+        if ($null -eq $err -or $err -notmatch $badRead.Match) {
+            throw "server2016.provision.ps1 ($($badRead.Name)) expected /$($badRead.Match)/, got '$err'"
+        }
+    }
+
+    $overrideRead = $null
+    $returnNullRead = $false
+    $failWrite = $true
+    $writeErr = $null
+    try { [void](Invoke-CrashControlConfiguration) } catch { $writeErr = $_.Exception.Message }
+    if ($writeErr -ne 'access denied') {
+        throw "server2016.provision.ps1 must propagate write errors, got '$writeErr'"
+    }
+}
+Write-Output 'server2016.provision.ps1 unit tests passed.'
 
 # win11-26h2.provision.ps1 pure helper unit tests
 $win11ProvPath = 'scripts/ci/vm/os/win11-26h2.provision.ps1'

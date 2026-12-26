@@ -1301,6 +1301,21 @@ for pair in "server2016:$key_2016_after" "server2019:$key_2019_after" "server202
     exit 1
   fi
 done
+# Editing server2016's extra provisioning script invalidates only server2016.
+echo "# server2016 extra tweak" >> "$KEY_COPY/scripts/ci/vm/os/server2016.provision.ps1"
+key_2016_extra="$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2016)"
+if [[ "$key_2016_extra" == "$key_2016_after" ]]; then
+  echo "FAIL (4): editing server2016.provision.ps1 did not invalidate server2016 cache key" >&2
+  exit 1
+fi
+for pair in "server2019:$key_2019_after" "server2022:$key_2022_after" "server2025:$key_2025_after" "win11-26h2:$key_win11_extra"; do
+  os_name="${pair%%:*}"
+  os_prev="${pair#*:}"
+  if [[ "$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" "$os_name")" != "$os_prev" ]]; then
+    echo "FAIL (4): editing server2016.provision.ps1 unexpectedly invalidated $os_name cache key" >&2
+    exit 1
+  fi
+done
 # Editing the default Server autounattend.xml invalidates Server images, not win11-26h2.
 echo "<!-- server tweak -->" >> "$KEY_COPY/scripts/ci/vm/provisioning/autounattend.xml"
 if [[ "$("$KEY_COPY/scripts/ci/vm/image_cache_key.sh" server2025)" == "$key_2025_after" ]]; then

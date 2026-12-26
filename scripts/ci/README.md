@@ -162,6 +162,14 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
   Test VMs set `CrashControl\AlwaysKeepMemoryDump=1` at runtime (alongside
   `ClearPageFileAtShutdown=0`) so Windows keeps `MEMORY.DMP` even on the 20 GiB
   Server Core disks.
+  On `server2016`,
+  [`vm/os/server2016.provision.ps1`](vm/os/server2016.provision.ps1) bakes
+  `CrashControl\DisplayDisabled=1` (read by `winload.exe` at boot),
+  `EnableLogFile=1`, and `DumpLogLevel=1` (12 KiB `C:\DumpStack.log`) into the
+  image. `DisplayDisabled=1` clears the bugcheck screen to black to avoid a
+  build `14393.693` in-place 24-to-32-bpp QR-code buffer overrun under SeaBIOS
+  that faults before `IoWriteCrashDump` runs (`#1658`); `hv_crash` still logs
+  the stop code and parameters.
   If `MEMORY.DMP` is missing or cannot be collected after a crash,
   `run_vm_tests.sh` collects the newest non-empty `C:\Windows\Minidump\*.dmp`
   as `MINIDUMP.DMP.7z` (analyzed by `analyze_crash_dumps.ps1` as a fallback,
@@ -169,7 +177,8 @@ events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>
   pagefile usage, `CrashControl` (including `LastCrashdump`) and
   `Memory Management` values, minidump and `DumpStack.log*` state, and recent
   dump-related `System` (with `Kernel-Power` 41 `EventData`) and
-  `Microsoft-Windows-Crashdump/Operational` events. `run_guest_tests.ps1` also
+  `Microsoft-Windows-Crashdump/Operational` events (using `-Oldest` on
+  `Analytical` and `Debug` channels). `run_guest_tests.ps1` also
   logs loaded kernel module base addresses (plus on-disk PE `SizeOfImage` and
   `TimeDateStamp`) after installing Dokan, and a delta after
   `dokan_driver_test.exe`, so a dumpless `HV crash parameters:` RIP can still be
@@ -239,7 +248,9 @@ expiration disabled (`net accounts /maxpwage:unlimited` so cached images
 outlive Windows' 42-day password limit), HLK IFSTest
 ([`scripts/install_wlk_ifstest.ps1`](../install_wlk_ifstest.ps1)), and any
 per-OS `EXTRA_PROVISION_SCRIPT`
-([`vm/os/win11-26h2.provision.ps1`](vm/os/win11-26h2.provision.ps1) asserts the
+([`vm/os/server2016.provision.ps1`](vm/os/server2016.provision.ps1) sets the
+Server 2016 `CrashControl` dump values described under Crashes and hangs;
+[`vm/os/win11-26h2.provision.ps1`](vm/os/win11-26h2.provision.ps1) asserts the
 `DOKAN-CI` hostname, no assigned Autopilot profile in `AutopilotPolicyCache` or
 `AutopilotDDSZTDFile.json` (allowing only `ProfileAvailable=0`, unassigned
 metadata with an empty `ZeroTouchConfig`, and the unregistered DDS response
