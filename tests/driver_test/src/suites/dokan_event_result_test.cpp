@@ -20,6 +20,18 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "harness/dokan_headers.h"
+#include "harness/async_io.h"
+#include "harness/event_log_helpers.h"
+#include "harness/gate.h"
+#include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
+#include "harness/raw_ioctl.h"
+#include "harness/test_config.h"
+#include "fstest/core/file_ops.h"
+#include "fstest/core/handle.h"
+#include "fstest/core/nt_types.h"
+#include "fstest/core/ntdll.h"
+#include "fstest/core/status.h"
 #include "dokan/dokani.h"
 #include "sys/core/wire_validate.h"
 extern "C" {
@@ -28,11 +40,19 @@ extern "C" {
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <malloc.h>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1241,6 +1261,2584 @@ TEST(DokanEventResultSuite, SendAndPullNormalReplySizingAndOrdering) {
     EXPECT_EQ(g_stub.last_freed_size, expected_size);
     EXPECT_TRUE(g_stub.last_freed_pool_allocated);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live-driver FSCTL_EVENT_PROCESS_N_PULL reply-batch ordering and logging tests
+// ---------------------------------------------------------------------------
+
+constexpr size_t kBatchReplyHeaderBytes = offsetof(EVENT_INFORMATION, Buffer);
+constexpr size_t kBatchFileAllHeaderBytes =
+    offsetof(fstest::nt::FileAllInfo, name_information) +
+    offsetof(fstest::nt::FileNameInfo, file_name);
+static_assert(kBatchFileAllHeaderBytes == 100u);
+static_assert(sizeof(fstest::nt::FileStandardInfo) == 24u);
+static_assert(sizeof(fstest::nt::FileNetworkOpenInfo) == 56u);
+static_assert((sizeof(EVENT_INFORMATION) & 7u) == 0u);
+
+constexpr LONGLONG kBatchInitialFileSize = 4096;
+constexpr ULONG kBatchCoveredWriteLength = 2048u;
+constexpr ULONG kBatchWriteLength = 4096u;
+constexpr LONGLONG kBatchWriteOffset = 4096;
+constexpr LONGLONG kBatchExtendedFileSize =
+    kBatchWriteOffset + static_cast<LONGLONG>(kBatchWriteLength);
+constexpr LONGLONG kBatchLargeFileSize = 16384;
+constexpr ULONG kBatchAllInfoQueryBytes = 512u;
+constexpr wchar_t kBatchReadyProbeName[] = L"batch_ready_probe.bin";
+constexpr wchar_t kBatchReadyProbePath[] = L"\\batch_ready_probe.bin";
+constexpr wchar_t kBatchPeerName[] = L"batch_peer.bin";
+constexpr wchar_t kBatchPeerPath[] = L"\\batch_peer.bin";
+constexpr wchar_t kBatchUnmountLogMsg[] =
+    L"Unmounting to avoid hanging requests due to incorrect usage.";
+
+constexpr ULONG64 kBatchRootCtx = 1u;
+constexpr ULONG64 kBatchOtherCtx = 2u;
+constexpr ULONG64 kBatchTargetCtx = 3u;
+constexpr ULONG64 kBatchQueryCtx = 4u;
+constexpr ULONG64 kBatchMapCtx = 5u;
+constexpr ULONG64 kBatchPeerCtx = 6u;
+
+constexpr ULONG kBatchFileBasicClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileBasicInformation);
+constexpr ULONG kBatchFileStandardClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileStandardInformation);
+constexpr ULONG kBatchFileAllClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileAllInformation);
+constexpr ULONG kBatchFileEndOfFileClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileEndOfFileInformation);
+constexpr ULONG kBatchFileNetworkOpenClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileNetworkOpenInformation);
+constexpr ULONG kBatchFileAttrTagClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileAttributeTagInformation);
+constexpr ULONG kBatchFsAttrClass =
+    static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
+
+// Appends a single EVENT_INFORMATION frame to `out`, writing any inline payload
+// through a byte offset from the backing vector (never via
+// EVENT_INFORMATION::Buffer[8]) so payloads > 8 bytes stay within bounds.
+void AppendReplyBatchFrame(std::vector<uint8_t> *out,
+                           const EVENT_INFORMATION &header, const void *payload,
+                           ULONG payload_bytes, bool pad_to_8) {
+  const size_t raw_size =
+      (std::max)(kBatchReplyHeaderBytes + static_cast<size_t>(payload_bytes),
+                 sizeof(EVENT_INFORMATION));
+  const size_t stored_size =
+      pad_to_8 ? ((raw_size + 7u) & ~size_t{7u}) : raw_size;
+  const size_t start = out->size();
+  out->resize(start + stored_size, 0u);
+
+  EVENT_INFORMATION copy = header;
+  copy.StructSize = static_cast<ULONG>(raw_size);
+  std::memcpy(out->data() + start, &copy, kBatchReplyHeaderBytes);
+  if (payload != nullptr && payload_bytes > 0u) {
+    std::memcpy(out->data() + start + kBatchReplyHeaderBytes, payload,
+                payload_bytes);
+  }
+}
+
+std::vector<uint8_t> MakeStatusReplyFrame(ULONG serial, ULONG64 context,
+                                          NTSTATUS status) {
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = serial;
+  hdr.Context = context;
+  hdr.Status = status;
+  std::vector<uint8_t> frame;
+  AppendReplyBatchFrame(&frame, hdr, nullptr, 0u, /*pad_to_8=*/false);
+  return frame;
+}
+
+std::vector<uint8_t> MakeFixedQueryReplyFrame(const EVENT_CONTEXT &ev,
+                                              const void *payload,
+                                              ULONG payload_bytes) {
+  if (ev.Operation.File.BufferLength < payload_bytes) {
+    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                STATUS_INFO_LENGTH_MISMATCH);
+  }
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = ev.SerialNumber;
+  hdr.Context = ev.Context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = payload_bytes;
+  std::vector<uint8_t> frame;
+  AppendReplyBatchFrame(&frame, hdr, payload, payload_bytes,
+                        /*pad_to_8=*/false);
+  return frame;
+}
+
+void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+                             ULONG64 context, LONGLONG end_of_file,
+                             bool pad_to_8) {
+  fstest::nt::FileStandardInfo info{};
+  info.allocation_size.QuadPart = end_of_file;
+  info.end_of_file.QuadPart = end_of_file;
+  info.number_of_links = 1u;
+  info.delete_pending = FALSE;
+  info.directory = FALSE;
+
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = serial;
+  hdr.Context = context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = static_cast<ULONG>(sizeof(info));
+  AppendReplyBatchFrame(out, hdr, &info, static_cast<ULONG>(sizeof(info)),
+                        pad_to_8);
+}
+
+void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+                                     ULONG64 context, LONGLONG end_of_file,
+                                     bool pad_to_8) {
+  fstest::nt::FileNetworkOpenInfo info{};
+  info.allocation_size.QuadPart = end_of_file;
+  info.end_of_file.QuadPart = end_of_file;
+  info.file_attributes = FILE_ATTRIBUTE_NORMAL;
+
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = serial;
+  hdr.Context = context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = static_cast<ULONG>(sizeof(info));
+  AppendReplyBatchFrame(out, hdr, &info, static_cast<ULONG>(sizeof(info)),
+                        pad_to_8);
+}
+
+void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+                                 ULONG64 context, LONGLONG end_of_file,
+                                 bool pad_to_8) {
+  fstest::nt::FileAllInfo info{};
+  info.basic_information.file_attributes = FILE_ATTRIBUTE_NORMAL;
+  info.standard_information.allocation_size.QuadPart = end_of_file;
+  info.standard_information.end_of_file.QuadPart = end_of_file;
+  info.standard_information.number_of_links = 1u;
+
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = serial;
+  hdr.Context = context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = static_cast<ULONG>(kBatchFileAllHeaderBytes);
+  AppendReplyBatchFrame(out, hdr, &info,
+                        static_cast<ULONG>(kBatchFileAllHeaderBytes), pad_to_8);
+}
+
+void AppendSizeQueryReplyFrame(std::vector<uint8_t> *out,
+                               fstest::nt::FileInfoClass info_class,
+                               ULONG serial, ULONG64 context,
+                               LONGLONG end_of_file, bool pad_to_8) {
+  if (info_class == fstest::nt::FileInfoClass::FileNetworkOpenInformation) {
+    AppendNetworkOpenInfoReplyFrame(out, serial, context, end_of_file,
+                                    pad_to_8);
+    return;
+  }
+  if (info_class == fstest::nt::FileInfoClass::FileAllInformation) {
+    AppendFileAllSizeReplyFrame(out, serial, context, end_of_file, pad_to_8);
+    return;
+  }
+  AppendStdInfoReplyFrame(out, serial, context, end_of_file, pad_to_8);
+}
+
+FsctlOutcome SendReplyBatchBuffer(HANDLE disk,
+                                  const std::vector<uint8_t> &bytes,
+                                  DWORD timeout_ms) {
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, bytes.data(),
+                          static_cast<ULONG>(bytes.size()), nullptr, 0u,
+                          timeout_ms);
+}
+
+FsctlOutcome ArmReplyBatchSession(HANDLE disk, DWORD timeout_ms) {
+  EVENT_INFORMATION probe{};
+  probe.StructSize = static_cast<ULONG>(sizeof(probe));
+  probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                          static_cast<ULONG>(sizeof(probe)), nullptr, 0u,
+                          timeout_ms);
+}
+
+fstest::core::NtResult<fstest::core::UniqueHandle> OpenRawDiskControlHandle(
+    std::wstring_view kernel_device_name) {
+  return OpenNtObject(KernelDeviceToNtPath(kernel_device_name),
+                      FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      /*create_options=*/0u);
+}
+
+bool ExtractBatchCreatePath(const uint8_t *frame, size_t frame_len,
+                            const EVENT_CONTEXT &ev, std::wstring *name_out) {
+  constexpr size_t kCreateOffset = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG rel_offset = ev.Operation.Create.FileNameOffset;
+  const ULONG name_len = ev.Operation.Create.FileNameLength;
+  if ((name_len % sizeof(wchar_t)) != 0u || frame_len < kCreateOffset ||
+      rel_offset > frame_len - kCreateOffset ||
+      name_len > frame_len - kCreateOffset - rel_offset) {
+    return false;
+  }
+  name_out->assign(name_len / sizeof(wchar_t), L'\0');
+  if (name_len > 0u) {
+    std::memcpy(name_out->data(), frame + kCreateOffset + rel_offset, name_len);
+  }
+  return true;
+}
+
+struct HeldBatchEvent {
+  ULONG serial = 0u;
+  ULONG64 context = 0u;
+};
+
+enum class HoldFirstKind {
+  kNone,
+  kTargetCreate,
+  kWrite,
+  kAllInfo,
+};
+
+struct ReplyBatchPumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle dispatch_ready;
+  fstest::core::UniqueHandle first_held;
+  fstest::core::UniqueHandle std_info_held;
+  fstest::core::UniqueHandle query2_held;
+  fstest::core::UniqueHandle query3_held;
+  fstest::core::UniqueHandle set_eof_held;
+  fstest::core::UniqueHandle covered_write_held;
+  DWORD self_pid = 0u;
+  DWORD timeout_ms = 0u;
+  std::wstring target_path;
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> expect_unmount{false};
+  std::atomic<bool> auto_ack_target_writes{false};
+  std::atomic<bool> last_timed_out{false};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+
+  std::mutex mu;
+  ULONG64 next_target_ctx = kBatchTargetCtx;
+  LONGLONG target_std_info_eof = kBatchInitialFileSize;
+  LONGLONG map_std_info_eof = kBatchInitialFileSize;
+  HoldFirstKind hold_first = HoldFirstKind::kNone;
+  bool hold_std_info = false;
+  ULONG hold_query2_class = 0u;
+  ULONG64 hold_query3_ctx = 0u;
+  bool hold_set_eof = false;
+  bool hold_covered_write = false;
+  std::optional<HeldBatchEvent> held_first_ev;
+  std::optional<HeldBatchEvent> held_std_info_ev;
+  std::optional<HeldBatchEvent> held_query2_ev;
+  std::optional<HeldBatchEvent> held_query3_ev;
+  std::optional<HeldBatchEvent> held_set_eof_ev;
+  std::optional<HeldBatchEvent> held_covered_write_ev;
+
+  bool Init(fstest::core::UniqueHandle pump_disk, std::wstring target,
+            DWORD timeout) {
+    disk = std::move(pump_disk);
+    target_path = std::move(target);
+    self_pid = ::GetCurrentProcessId();
+    timeout_ms = timeout;
+    pump_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    dispatch_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    first_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    std_info_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    query2_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    query3_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    set_eof_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    covered_write_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return disk.valid() && pump_ready.valid() && dispatch_ready.valid() &&
+           first_held.valid() && std_info_held.valid() && query2_held.valid() &&
+           query3_held.valid() && set_eof_held.valid() &&
+           covered_write_held.valid();
+  }
+};
+
+void RecordReplyBatchPumpFailure(ReplyBatchPumpState *st,
+                                 const FsctlOutcome &res) {
+  if (res.timed_out) {
+    st->last_timed_out.store(true, std::memory_order_release);
+    return;
+  }
+  if (st->stop.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (st->expect_unmount.load(std::memory_order_acquire) &&
+      (res.status == STATUS_NO_SUCH_DEVICE || res.status == STATUS_CANCELLED)) {
+    return;
+  }
+  st->last_status.store(res.status, std::memory_order_release);
+}
+
+bool TryHoldFirstEvent(ReplyBatchPumpState *st, HoldFirstKind expected,
+                       ULONG serial, ULONG64 context) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->hold_first != expected) {
+      return false;
+    }
+    st->hold_first = HoldFirstKind::kNone;
+    st->held_first_ev = HeldBatchEvent{serial, context};
+  }
+  ::SetEvent(st->first_held.get());
+  return true;
+}
+
+bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
+                            size_t frame_len, const EVENT_CONTEXT &ev,
+                            std::vector<uint8_t> *reply_out) {
+  ::SetEvent(st->dispatch_ready.get());
+  std::wstring name;
+  if (!ExtractBatchCreatePath(frame, frame_len, ev, &name)) {
+    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
+                                      STATUS_INVALID_PARAMETER);
+    return true;
+  }
+  const bool is_root = name.empty() || name == L"\\";
+  const bool is_probe =
+      fstest::core::EqualsIgnoreCase(name, kBatchReadyProbePath);
+  const bool is_target = fstest::core::EqualsIgnoreCase(name, st->target_path);
+  const bool is_peer = fstest::core::EqualsIgnoreCase(name, kBatchPeerPath);
+  if (!is_root && !is_probe && !is_target && !is_peer) {
+    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
+                                      STATUS_OBJECT_NAME_NOT_FOUND);
+    return true;
+  }
+  if ((is_target || is_peer) && ev.ProcessId != st->self_pid) {
+    // Reject external-PID opens of tracked files so a background
+    // IRP_MJ_CLEANUP cannot block the single-threaded pump on
+    // Fcb->MainResource RW or leave a cached DataSectionObject behind.
+    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
+                                      STATUS_ACCESS_DENIED);
+    return true;
+  }
+  if (is_target && TryHoldFirstEvent(st, HoldFirstKind::kTargetCreate,
+                                     ev.SerialNumber, kBatchTargetCtx)) {
+    return false;
+  }
+
+  ULONG64 ctx = kBatchOtherCtx;
+  if (is_root) {
+    ctx = kBatchRootCtx;
+  } else if (is_peer) {
+    ctx = kBatchPeerCtx;
+  } else if (is_target) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    ctx = st->next_target_ctx;
+  }
+
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = ev.SerialNumber;
+  hdr.Context = ctx;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.Operation.Create.Information =
+      static_cast<ULONG>(fstest::nt::kFileOpened);
+  if (is_root) {
+    hdr.Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+  }
+  reply_out->clear();
+  AppendReplyBatchFrame(reply_out, hdr, nullptr, 0u, /*pad_to_8=*/false);
+  return true;
+}
+
+bool TryHoldStdInfoEvent(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
+                         LONGLONG *eof_out) {
+  if (ev.Context != kBatchMapCtx ||
+      ev.Operation.File.BufferLength <
+          static_cast<ULONG>(sizeof(fstest::nt::FileStandardInfo))) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    *eof_out = st->map_std_info_eof;
+    if (!st->hold_std_info) {
+      return false;
+    }
+    st->hold_std_info = false;
+    st->held_std_info_ev = HeldBatchEvent{ev.SerialNumber, ev.Context};
+  }
+  ::SetEvent(st->std_info_held.get());
+  return true;
+}
+
+bool TryHoldQuery2Event(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
+                        ULONG info_class, ULONG min_bytes) {
+  if (ev.Context != kBatchQueryCtx || ev.ProcessId != st->self_pid ||
+      ev.Operation.File.BufferLength < min_bytes) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->hold_query2_class != info_class) {
+      return false;
+    }
+    st->hold_query2_class = 0u;
+    st->held_query2_ev = HeldBatchEvent{ev.SerialNumber, ev.Context};
+  }
+  ::SetEvent(st->query2_held.get());
+  return true;
+}
+
+bool TryHoldQuery3Event(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev) {
+  if (ev.ProcessId != st->self_pid ||
+      ev.Operation.File.BufferLength <
+          static_cast<ULONG>(sizeof(fstest::nt::FileStandardInfo))) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->hold_query3_ctx == 0u || ev.Context != st->hold_query3_ctx) {
+      return false;
+    }
+    st->hold_query3_ctx = 0u;
+    st->held_query3_ev = HeldBatchEvent{ev.SerialNumber, ev.Context};
+  }
+  ::SetEvent(st->query3_held.get());
+  return true;
+}
+
+bool HandleReplyBatchQueryInfo(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
+                               std::vector<uint8_t> *reply_out) {
+  const ULONG info_class = ev.Operation.File.FileInformationClass;
+  const bool is_dir = (ev.Context == kBatchRootCtx);
+  const ULONG attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+  if (info_class == kBatchFileBasicClass) {
+    fstest::nt::FileBasicInfo info{};
+    info.file_attributes = attrs;
+    *reply_out =
+        MakeFixedQueryReplyFrame(ev, &info, static_cast<ULONG>(sizeof(info)));
+    return true;
+  }
+  if (info_class == kBatchFileStandardClass) {
+    LONGLONG eof = is_dir ? 0 : kBatchInitialFileSize;
+    if (TryHoldStdInfoEvent(st, ev, &eof) ||
+        TryHoldQuery2Event(
+            st, ev, kBatchFileStandardClass,
+            static_cast<ULONG>(sizeof(fstest::nt::FileStandardInfo))) ||
+        TryHoldQuery3Event(st, ev)) {
+      return false;
+    }
+    if (ev.Context == kBatchTargetCtx || ev.Context == kBatchQueryCtx) {
+      std::lock_guard<std::mutex> lock(st->mu);
+      eof = st->target_std_info_eof;
+    }
+    fstest::nt::FileStandardInfo info{};
+    info.allocation_size.QuadPart = eof;
+    info.end_of_file.QuadPart = eof;
+    info.number_of_links = 1u;
+    info.directory = static_cast<BOOLEAN>(is_dir);
+    *reply_out =
+        MakeFixedQueryReplyFrame(ev, &info, static_cast<ULONG>(sizeof(info)));
+    return true;
+  }
+  if (info_class == kBatchFileNetworkOpenClass &&
+      TryHoldQuery2Event(
+          st, ev, kBatchFileNetworkOpenClass,
+          static_cast<ULONG>(sizeof(fstest::nt::FileNetworkOpenInfo)))) {
+    return false;
+  }
+  if (info_class == kBatchFileAllClass &&
+      ev.Operation.File.BufferLength == kBatchAllInfoQueryBytes) {
+    if (TryHoldQuery2Event(st, ev, kBatchFileAllClass,
+                           kBatchAllInfoQueryBytes)) {
+      return false;
+    }
+    if (ev.Context == kBatchTargetCtx && ev.ProcessId == st->self_pid &&
+        TryHoldFirstEvent(st, HoldFirstKind::kAllInfo, ev.SerialNumber,
+                          ev.Context)) {
+      return false;
+    }
+  }
+  if (info_class == kBatchFileAttrTagClass) {
+    fstest::nt::FileAttributeTagInfo info{};
+    info.file_attributes = attrs;
+    *reply_out =
+        MakeFixedQueryReplyFrame(ev, &info, static_cast<ULONG>(sizeof(info)));
+    return true;
+  }
+  *reply_out =
+      MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_NOT_IMPLEMENTED);
+  return true;
+}
+
+std::vector<uint8_t> MakeReplyBatchVolumeInfo(const EVENT_CONTEXT &ev) {
+  if (ev.Operation.Volume.FsInformationClass != kBatchFsAttrClass) {
+    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                STATUS_NOT_IMPLEMENTED);
+  }
+  constexpr wchar_t kFsName[] = L"NTFS";
+  constexpr ULONG kFsNameBytes =
+      static_cast<ULONG>((std::size(kFsName) - 1u) * sizeof(wchar_t));
+  constexpr size_t kNameOffset =
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
+  constexpr ULONG kRequired = static_cast<ULONG>(kNameOffset + kFsNameBytes);
+  if (ev.Operation.Volume.BufferLength < kRequired) {
+    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                STATUS_BUFFER_TOO_SMALL);
+  }
+  fstest::nt::FileFsAttributeInfo attr{};
+  attr.file_system_attributes =
+      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES;
+  attr.maximum_component_name_length = 255u;
+  attr.file_system_name_length = kFsNameBytes;
+  std::vector<uint8_t> payload(kRequired, 0u);
+  std::memcpy(payload.data(), &attr, kNameOffset);
+  std::memcpy(payload.data() + kNameOffset, kFsName, kFsNameBytes);
+
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = ev.SerialNumber;
+  hdr.Context = ev.Context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = kRequired;
+  std::vector<uint8_t> frame;
+  AppendReplyBatchFrame(&frame, hdr, payload.data(), kRequired,
+                        /*pad_to_8=*/false);
+  return frame;
+}
+
+std::vector<uint8_t> MakeReplyBatchRead(const EVENT_CONTEXT &ev) {
+  const LONGLONG offset = ev.Operation.Read.ByteOffset.QuadPart;
+  if (offset < 0 || offset >= kBatchInitialFileSize) {
+    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                STATUS_END_OF_FILE);
+  }
+  const ULONG avail = static_cast<ULONG>(kBatchInitialFileSize - offset);
+  const ULONG to_read = (std::min)(ev.Operation.Read.BufferLength, avail);
+  std::vector<uint8_t> zeros(to_read, 0u);
+  EVENT_INFORMATION hdr{};
+  hdr.SerialNumber = ev.SerialNumber;
+  hdr.Context = ev.Context;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.BufferLength = to_read;
+  hdr.Operation.Read.CurrentByteOffset.QuadPart =
+      offset + static_cast<LONGLONG>(to_read);
+  std::vector<uint8_t> frame;
+  AppendReplyBatchFrame(&frame, hdr, zeros.data(), to_read, /*pad_to_8=*/false);
+  return frame;
+}
+
+bool TryHoldBoolSlot(ReplyBatchPumpState *st, bool *flag,
+                     std::optional<HeldBatchEvent> *slot, HANDLE event_h,
+                     const EVENT_CONTEXT &ev) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (!(*flag)) {
+      return false;
+    }
+    *flag = false;
+    *slot = HeldBatchEvent{ev.SerialNumber, ev.Context};
+  }
+  ::SetEvent(event_h);
+  return true;
+}
+
+bool HandleReplyBatchWrite(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
+                           std::vector<uint8_t> *reply_out) {
+  const bool is_self_nonpaging =
+      ev.ProcessId == st->self_pid && (ev.FileFlags & DOKAN_PAGING_IO) == 0u;
+  const LONGLONG offset = ev.Operation.Write.ByteOffset.QuadPart;
+  const ULONG length = ev.Operation.Write.BufferLength;
+  if (is_self_nonpaging && ev.Context == kBatchTargetCtx &&
+      offset == kBatchWriteOffset && length == kBatchWriteLength &&
+      TryHoldFirstEvent(st, HoldFirstKind::kWrite, ev.SerialNumber,
+                        ev.Context)) {
+    return false;
+  }
+  if (is_self_nonpaging && ev.Context == kBatchTargetCtx && offset == 0 &&
+      length == kBatchCoveredWriteLength &&
+      TryHoldBoolSlot(st, &st->hold_covered_write, &st->held_covered_write_ev,
+                      st->covered_write_held.get(), ev)) {
+    return false;
+  }
+  const bool auto_ack =
+      ev.Context == kBatchPeerCtx ||
+      (ev.Context == kBatchTargetCtx &&
+       st->auto_ack_target_writes.load(std::memory_order_acquire));
+  if (is_self_nonpaging && auto_ack && offset >= 0) {
+    EVENT_INFORMATION hdr{};
+    hdr.SerialNumber = ev.SerialNumber;
+    hdr.Context = ev.Context;
+    hdr.Status = STATUS_SUCCESS;
+    hdr.BufferLength = length;
+    hdr.Operation.Write.CurrentByteOffset.QuadPart =
+        offset + static_cast<LONGLONG>(length);
+    reply_out->clear();
+    AppendReplyBatchFrame(reply_out, hdr, nullptr, 0u, /*pad_to_8=*/false);
+    return true;
+  }
+  *reply_out =
+      MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_NOT_IMPLEMENTED);
+  return true;
+}
+
+bool DispatchReplyBatchEvent(ReplyBatchPumpState *st, const uint8_t *frame,
+                             size_t frame_len, const EVENT_CONTEXT &ev,
+                             std::vector<uint8_t> *reply_out) {
+  switch (ev.MajorFunction) {
+    case IRP_MJ_CLOSE:
+    case DOKAN_IRP_LOG_MESSAGE:
+      return false;
+    case IRP_MJ_CREATE:
+      return HandleReplyBatchCreate(st, frame, frame_len, ev, reply_out);
+    case IRP_MJ_CLEANUP:
+      *reply_out =
+          MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_SUCCESS);
+      return true;
+    case IRP_MJ_QUERY_INFORMATION:
+      return HandleReplyBatchQueryInfo(st, ev, reply_out);
+    case IRP_MJ_QUERY_VOLUME_INFORMATION:
+      *reply_out = MakeReplyBatchVolumeInfo(ev);
+      return true;
+    case IRP_MJ_READ:
+      *reply_out = MakeReplyBatchRead(ev);
+      return true;
+    case IRP_MJ_WRITE:
+      return HandleReplyBatchWrite(st, ev, reply_out);
+    case IRP_MJ_SET_INFORMATION:
+      if (ev.ProcessId == st->self_pid &&
+          (ev.FileFlags & DOKAN_PAGING_IO) == 0u &&
+          ev.Context == kBatchTargetCtx &&
+          ev.Operation.SetFile.FileInformationClass ==
+              kBatchFileEndOfFileClass &&
+          TryHoldBoolSlot(st, &st->hold_set_eof, &st->held_set_eof_ev,
+                          st->set_eof_held.get(), ev)) {
+        return false;
+      }
+      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                        STATUS_NOT_IMPLEMENTED);
+      return true;
+    default:
+      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+                                        STATUS_NOT_IMPLEMENTED);
+      return true;
+  }
+}
+
+bool ProcessReplyBatchPullBuffer(ReplyBatchPumpState *st, const uint8_t *buf,
+                                 size_t total_bytes) {
+  size_t offset = 0u;
+  std::vector<uint8_t> reply;
+  while (offset < total_bytes) {
+    const size_t remaining = total_bytes - offset;
+    if (remaining < sizeof(EVENT_CONTEXT)) {
+      FsctlOutcome bad;
+      bad.status = STATUS_INVALID_BUFFER_SIZE;
+      RecordReplyBatchPumpFailure(st, bad);
+      return false;
+    }
+    EVENT_CONTEXT ev{};
+    std::memcpy(&ev, buf + offset, sizeof(ev));
+    size_t advance = 0u;
+    if (!DokanCoreStepEventContextBatch(
+            remaining, ev.Length, static_cast<uint32_t>(sizeof(EVENT_CONTEXT)),
+            &advance)) {
+      FsctlOutcome bad;
+      bad.status = STATUS_INVALID_BUFFER_SIZE;
+      RecordReplyBatchPumpFailure(st, bad);
+      return false;
+    }
+    if (DispatchReplyBatchEvent(st, buf + offset, advance, ev, &reply)) {
+      const FsctlOutcome ack =
+          SendReplyBatchBuffer(st->disk.get(), reply, st->timeout_ms);
+      if (!ack.ok()) {
+        RecordReplyBatchPumpFailure(st, ack);
+        return false;
+      }
+    }
+    offset += advance;
+  }
+  return true;
+}
+
+void RunReplyBatchPump(const std::shared_ptr<ReplyBatchPumpState> &st) {
+  // Use a finite zero-serial pull timeout so idle periods (such as polling the
+  // System Event Log fence) return STATUS_SUCCESS with Information == 0 instead
+  // of hitting SendFsctlBounded's hang timeout and exiting the pump.
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.PullEventTimeoutMs = 200u;
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0u);
+  ::SetEvent(st->pump_ready.get());
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                         static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+                         static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      RecordReplyBatchPumpFailure(st.get(), res);
+      return;
+    }
+    if (res.information == 0u) {
+      continue;
+    }
+    if (!ProcessReplyBatchPullBuffer(st.get(), out_buf.data(),
+                                     static_cast<size_t>(res.information))) {
+      return;
+    }
+  }
+}
+
+void WaitForReplyBatchDispatch(const std::shared_ptr<ReplyBatchPumpState> &st,
+                               const std::wstring &nt_prefix,
+                               DWORD timeout_ms) {
+  ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  const std::wstring probe_path = nt_prefix + kBatchReadyProbeName;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  NTSTATUS last_status = STATUS_UNSUCCESSFUL;
+  while (::WaitForSingleObject(st->dispatch_ready.get(), 0u) != WAIT_OBJECT_0 &&
+         ::GetTickCount64() < deadline) {
+    auto probe = OpenNtObject(probe_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              fstest::core::kShareAll,
+                              fstest::nt::kFileSynchronousIoNonalert);
+    last_status = probe.status;
+    if (probe.ok()) {
+      probe.value->reset();
+    }
+    if (::WaitForSingleObject(st->dispatch_ready.get(), 0u) != WAIT_OBJECT_0) {
+      WaitBoundedMs(10u);
+    }
+  }
+  ASSERT_EQ(::WaitForSingleObject(st->dispatch_ready.get(), 0u), WAIT_OBJECT_0)
+      << "Raw pump did not observe IRP_MJ_CREATE; last probe="
+      << fstest::core::FormatNtStatus(last_status);
+}
+
+struct ReplyBatchMountHarness {
+  MountSlot slot;
+  std::unique_ptr<SlotAbandonGuard> slot_guard;
+  RawDriverSession session;
+  std::shared_ptr<ReplyBatchPumpState> st;
+  std::shared_ptr<fstest::core::UniqueHandle> reply_disk;
+  std::shared_ptr<fstest::core::UniqueHandle> batch_disk;
+  std::unique_ptr<ScopedWorker> pump;
+  std::unique_ptr<RawSessionStopGuard> release_guard;
+  std::wstring nt_prefix;
+
+  void Start(ULONG64 event_flags, std::wstring_view target_leaf,
+             DWORD timeout_ms) {
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    slot_guard = std::make_unique<SlotAbandonGuard>(&slot);
+    ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
+                              /*gc_interval_ms=*/0u, timeout_ms, &error))
+        << error;
+    ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+    auto pump_disk = OpenRawDiskControlHandle(session.info().device_name);
+    auto rep_disk = OpenRawDiskControlHandle(session.info().device_name);
+    auto bat_disk = OpenRawDiskControlHandle(session.info().device_name);
+    ASSERT_TRUE(pump_disk.ok())
+        << fstest::core::FormatNtStatus(pump_disk.status);
+    ASSERT_TRUE(rep_disk.ok()) << fstest::core::FormatNtStatus(rep_disk.status);
+    ASSERT_TRUE(bat_disk.ok()) << fstest::core::FormatNtStatus(bat_disk.status);
+    const FsctlOutcome armed =
+        ArmReplyBatchSession(rep_disk.value->get(), timeout_ms);
+    ASSERT_TRUE(armed.succeeded_strict())
+        << fstest::core::FormatNtStatus(armed.status);
+
+    reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+        std::move(*rep_disk.value));
+    batch_disk = std::make_shared<fstest::core::UniqueHandle>(
+        std::move(*bat_disk.value));
+    st = std::make_shared<ReplyBatchPumpState>();
+    ASSERT_TRUE(st->Init(std::move(*pump_disk.value),
+                         L"\\" + std::wstring(target_leaf), timeout_ms));
+    pump = std::make_unique<ScopedWorker>(timeout_ms);
+    release_guard = std::make_unique<RawSessionStopGuard>(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump->Start([state = st] { RunReplyBatchPump(state); }));
+    nt_prefix = L"\\??\\" + std::wstring(1u, slot.drive_letter()) + L":\\";
+    ASSERT_NO_FATAL_FAILURE(
+        WaitForReplyBatchDispatch(st, nt_prefix, timeout_ms));
+  }
+
+  void ReleaseAndExpectClean(DWORD timeout_ms, bool require_primary_release) {
+    batch_disk.reset();
+    reply_disk.reset();
+    st->stop.store(true, std::memory_order_release);
+    bool primary_ok = false;
+    const bool released = session.Release(timeout_ms, &primary_ok);
+    release_guard->released = true;
+    ASSERT_TRUE(pump->Join(timeout_ms));
+    EXPECT_FALSE(st->last_timed_out.load(std::memory_order_acquire));
+    const NTSTATUS pump_status =
+        st->last_status.load(std::memory_order_acquire);
+    EXPECT_EQ(pump_status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(pump_status);
+    if (require_primary_release) {
+      EXPECT_TRUE(released);
+      EXPECT_TRUE(primary_ok);
+    }
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard->Disarm();
+  }
+};
+
+struct BatchNameProbeResult {
+  fstest::core::UniqueHandle started;
+  fstest::core::UniqueHandle done;
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+
+  bool Init() {
+    started.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return started.valid() && done.valid();
+  }
+};
+
+void SendZeroStdInfoIfHeld(HANDLE disk, const std::optional<HeldBatchEvent> &ev,
+                           DWORD timeout_ms) {
+  if (!ev.has_value()) {
+    return;
+  }
+  std::vector<uint8_t> frame;
+  AppendStdInfoReplyFrame(&frame, ev->serial, ev->context, /*end_of_file=*/0,
+                          /*pad_to_8=*/false);
+  static_cast<void>(SendReplyBatchBuffer(disk, frame, timeout_ms));
+}
+
+void SendCancelReplyIfHeld(HANDLE disk, const std::optional<HeldBatchEvent> &ev,
+                           DWORD timeout_ms) {
+  if (!ev.has_value()) {
+    return;
+  }
+  const std::vector<uint8_t> frame =
+      MakeStatusReplyFrame(ev->serial, ev->context, STATUS_CANCELLED);
+  static_cast<void>(SendReplyBatchBuffer(disk, frame, timeout_ms));
+}
+
+struct HeldBatchRepliesGuard {
+  std::shared_ptr<ReplyBatchPumpState> st;
+  std::shared_ptr<fstest::core::UniqueHandle> reply_disk;
+  DWORD timeout_ms = 0u;
+  std::optional<HeldBatchEvent> first_ev;
+  std::optional<HeldBatchEvent> std_info_ev;
+  std::optional<HeldBatchEvent> query2_ev;
+  std::optional<HeldBatchEvent> query3_ev;
+  std::optional<HeldBatchEvent> set_eof_ev;
+  std::optional<HeldBatchEvent> covered_write_ev;
+
+  HeldBatchRepliesGuard(std::shared_ptr<ReplyBatchPumpState> state,
+                        std::shared_ptr<fstest::core::UniqueHandle> disk,
+                        DWORD timeout) noexcept
+      : st(std::move(state)),
+        reply_disk(std::move(disk)),
+        timeout_ms(timeout) {}
+  HeldBatchRepliesGuard(const HeldBatchRepliesGuard &) = delete;
+  HeldBatchRepliesGuard &operator=(const HeldBatchRepliesGuard &) = delete;
+
+  static void TakeHeldIfEmpty(std::optional<HeldBatchEvent> *dst,
+                              std::optional<HeldBatchEvent> *src) noexcept {
+    if (!dst->has_value() && src->has_value()) {
+      *dst = *src;
+      src->reset();
+    }
+  }
+
+  void ClearPending() noexcept {
+    first_ev.reset();
+    std_info_ev.reset();
+    query2_ev.reset();
+    query3_ev.reset();
+    set_eof_ev.reset();
+    covered_write_ev.reset();
+  }
+
+  ~HeldBatchRepliesGuard() {
+    std::optional<HeldBatchEvent> extra_std;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->hold_first = HoldFirstKind::kNone;
+      st->hold_std_info = false;
+      st->hold_query2_class = 0u;
+      st->hold_query3_ctx = 0u;
+      st->hold_set_eof = false;
+      st->hold_covered_write = false;
+      st->map_std_info_eof = 0;
+      if (st->held_std_info_ev.has_value()) {
+        if (!std_info_ev.has_value()) {
+          std_info_ev = st->held_std_info_ev;
+        } else {
+          extra_std = st->held_std_info_ev;
+        }
+        st->held_std_info_ev.reset();
+      }
+      TakeHeldIfEmpty(&query2_ev, &st->held_query2_ev);
+      TakeHeldIfEmpty(&query3_ev, &st->held_query3_ev);
+      TakeHeldIfEmpty(&set_eof_ev, &st->held_set_eof_ev);
+      TakeHeldIfEmpty(&covered_write_ev, &st->held_covered_write_ev);
+      TakeHeldIfEmpty(&first_ev, &st->held_first_ev);
+    }
+    if (reply_disk == nullptr || !reply_disk->valid()) {
+      return;
+    }
+    // Always unblock the section's FileStandardInformation first (with EOF = 0)
+    // so NtCreateSection drops Fcb->MainResource RW before unwinding any
+    // remaining held query or first_ev (and unblocks a stalled preflight
+    // batch_worker running on batch_disk).
+    SendZeroStdInfoIfHeld(reply_disk->get(), std_info_ev, timeout_ms);
+    SendZeroStdInfoIfHeld(reply_disk->get(), extra_std, timeout_ms);
+    SendCancelReplyIfHeld(reply_disk->get(), query2_ev, timeout_ms);
+    SendCancelReplyIfHeld(reply_disk->get(), query3_ev, timeout_ms);
+    SendCancelReplyIfHeld(reply_disk->get(), set_eof_ev, timeout_ms);
+    SendCancelReplyIfHeld(reply_disk->get(), covered_write_ev, timeout_ms);
+    SendCancelReplyIfHeld(reply_disk->get(), first_ev, timeout_ms);
+  }
+};
+
+struct BatchTargetHandles {
+  std::shared_ptr<fstest::core::UniqueHandle> op_h;
+  std::shared_ptr<fstest::core::UniqueHandle> map_h;
+  std::shared_ptr<fstest::core::UniqueHandle> probe_h;
+  std::shared_ptr<fstest::core::UniqueHandle> query_h;
+
+  void Reset() noexcept {
+    query_h.reset();
+    probe_h.reset();
+    map_h.reset();
+    op_h.reset();
+  }
+};
+
+fstest::core::NtResult<fstest::core::UniqueHandle> OpenBatchTargetWithContext(
+    const ReplyBatchMountHarness &env, const std::wstring &nt_file,
+    ACCESS_MASK access, ULONG64 ctx) {
+  constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->next_target_ctx = ctx;
+  }
+  auto res = OpenNtObject(nt_file, access, fstest::core::kShareAll, kFileOpts);
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->next_target_ctx = kBatchTargetCtx;
+  }
+  return res;
+}
+
+void OpenBatchTargetHandles(const ReplyBatchMountHarness &env,
+                            std::wstring_view target_leaf,
+                            ACCESS_MASK op_access, BatchTargetHandles *out) {
+  const std::wstring nt_file = env.nt_prefix + std::wstring(target_leaf);
+  constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  auto op =
+      OpenNtObject(nt_file, op_access, fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(op.ok()) << fstest::core::FormatNtStatus(op.status);
+  auto probe = OpenNtObject(nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(probe.ok()) << fstest::core::FormatNtStatus(probe.status);
+  auto map = OpenBatchTargetWithContext(
+      env, nt_file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kBatchMapCtx);
+  ASSERT_TRUE(map.ok()) << fstest::core::FormatNtStatus(map.status);
+  auto query = OpenBatchTargetWithContext(
+      env, nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kBatchQueryCtx);
+  ASSERT_TRUE(query.ok()) << fstest::core::FormatNtStatus(query.status);
+
+  out->op_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*op.value));
+  out->map_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*map.value));
+  out->probe_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*probe.value));
+  out->query_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*query.value));
+}
+
+bool WaitForLockedBatchStdInfo(
+    const std::shared_ptr<ReplyBatchPumpState> &st,
+    const std::shared_ptr<fstest::core::UniqueHandle> &reply_disk,
+    const std::shared_ptr<fstest::core::UniqueHandle> &probe_h, HANDLE map_done,
+    DWORD wait_ms, HeldBatchRepliesGuard *guard, ScopedWorker *probe_worker,
+    std::shared_ptr<BatchNameProbeResult> *probe_out) {
+  constexpr DWORD kProbeBlockMs = 150u;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    HANDLE waits[2] = {st->std_info_held.get(), map_done};
+    if (::WaitForMultipleObjects(2u, waits, FALSE, wait_ms) != WAIT_OBJECT_0) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      guard->std_info_ev = st->held_std_info_ev;
+      st->held_std_info_ev.reset();
+    }
+    if (!guard->std_info_ev.has_value()) {
+      return false;
+    }
+    auto probe = std::make_shared<BatchNameProbeResult>();
+    if (!probe->Init()) {
+      return false;
+    }
+    const bool started = probe_worker->Start([probe_h, probe] {
+      ::SetEvent(probe->started.get());
+      const auto res = fstest::core::QueryFileNameInfo(probe_h->get());
+      probe->status.store(res.status, std::memory_order_release);
+      ::SetEvent(probe->done.get());
+    });
+    if (!started ||
+        ::WaitForSingleObject(probe->started.get(), wait_ms) != WAIT_OBJECT_0) {
+      return false;
+    }
+    if (::WaitForSingleObject(probe->done.get(), kProbeBlockMs) ==
+        WAIT_TIMEOUT) {
+      *probe_out = std::move(probe);
+      return true;
+    }
+    // A minifilter queried FileStandardInformation before section creation
+    // acquired Fcb->MainResource RW; reply and wait for the locked query.
+    if (!probe_worker->Join(wait_ms)) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      ::ResetEvent(st->std_info_held.get());
+      st->hold_std_info = true;
+    }
+    std::vector<uint8_t> frame;
+    AppendStdInfoReplyFrame(&frame, guard->std_info_ev->serial,
+                            guard->std_info_ev->context, kBatchInitialFileSize,
+                            /*pad_to_8=*/false);
+    if (!SendReplyBatchBuffer(reply_disk->get(), frame, wait_ms)
+             .succeeded_strict()) {
+      return false;
+    }
+    guard->std_info_ev.reset();
+  }
+  return false;
+}
+
+struct BatchSubmitResult {
+  fstest::core::UniqueHandle done;
+  std::atomic<bool> timed_out{false};
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void StartReplyBatchWorker(
+    const std::shared_ptr<fstest::core::UniqueHandle> &batch_disk,
+    std::vector<uint8_t> batch, DWORD wait_ms, ScopedWorker *batch_worker,
+    std::shared_ptr<BatchSubmitResult> *result_out) {
+  auto result = std::make_shared<BatchSubmitResult>();
+  ASSERT_TRUE(result->Init());
+  ASSERT_TRUE(batch_worker->Start(
+      [batch_disk, bytes = std::move(batch), wait_ms, result] {
+        const FsctlOutcome ack =
+            SendReplyBatchBuffer(batch_disk->get(), bytes, wait_ms);
+        result->timed_out.store(ack.timed_out, std::memory_order_release);
+        result->status.store(ack.status, std::memory_order_release);
+        ::SetEvent(result->done.get());
+      }));
+  *result_out = std::move(result);
+}
+
+void WaitReplyBatchWorker(const BatchSubmitResult &result, DWORD wait_ms,
+                          ScopedWorker *batch_worker,
+                          HeldBatchRepliesGuard *guard) {
+  ASSERT_EQ(::WaitForSingleObject(result.done.get(), wait_ms), WAIT_OBJECT_0)
+      << "Batched FSCTL_EVENT_PROCESS_N_PULL stalled behind MainResource";
+  const bool timed_out = result.timed_out.load(std::memory_order_acquire);
+  const NTSTATUS status = result.status.load(std::memory_order_acquire);
+  if (!timed_out && status == STATUS_SUCCESS) {
+    guard->ClearPending();
+  }
+  EXPECT_FALSE(timed_out);
+  ASSERT_EQ(status, STATUS_SUCCESS) << fstest::core::FormatNtStatus(status);
+  ASSERT_TRUE(batch_worker->Join(wait_ms));
+}
+
+void SubmitReplyBatchOnWorker(
+    const std::shared_ptr<fstest::core::UniqueHandle> &batch_disk,
+    std::vector<uint8_t> batch, DWORD wait_ms, ScopedWorker *batch_worker,
+    HeldBatchRepliesGuard *guard) {
+  std::shared_ptr<BatchSubmitResult> result;
+  ASSERT_NO_FATAL_FAILURE(StartReplyBatchWorker(
+      batch_disk, std::move(batch), wait_ms, batch_worker, &result));
+  ASSERT_NO_FATAL_FAILURE(
+      WaitReplyBatchWorker(*result, wait_ms, batch_worker, guard));
+}
+
+struct BatchWriteResult {
+  fstest::core::UniqueHandle done;
+  std::atomic<bool> ok{false};
+  std::atomic<DWORD> err{ERROR_SUCCESS};
+  std::atomic<DWORD> bytes{0u};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void AppendExtendingWriteReplyFrame(std::vector<uint8_t> *out,
+                                    const HeldBatchEvent &ev, bool pad_to_8) {
+  EVENT_INFORMATION write_hdr{};
+  write_hdr.SerialNumber = ev.serial;
+  write_hdr.Context = ev.context;
+  write_hdr.Status = STATUS_SUCCESS;
+  write_hdr.BufferLength = kBatchWriteLength;
+  write_hdr.Operation.Write.CurrentByteOffset.QuadPart = kBatchExtendedFileSize;
+  AppendReplyBatchFrame(out, write_hdr, nullptr, 0u, pad_to_8);
+}
+
+void StartAndHoldExtendingWrite(
+    const ReplyBatchMountHarness &env,
+    const std::shared_ptr<fstest::core::UniqueHandle> &op_h, DWORD wait_ms,
+    ScopedWorker *write_worker, HeldBatchRepliesGuard *guard,
+    std::shared_ptr<BatchWriteResult> *res_out) {
+  auto res = std::make_shared<BatchWriteResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->first_held.get());
+    env.st->hold_first = HoldFirstKind::kWrite;
+  }
+  ASSERT_TRUE(write_worker->Start([op_h, res] {
+    std::vector<uint8_t> data(kBatchWriteLength, 0x5Au);
+    DWORD written = 0u;
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::WriteFile(op_h->get(), data.data(), kBatchWriteLength,
+                                &written, nullptr);
+    res->ok.store(ok != FALSE, std::memory_order_release);
+    if (ok == FALSE) {
+      res->err.store(::GetLastError(), std::memory_order_release);
+    }
+    res->bytes.store(written, std::memory_order_release);
+    ::SetEvent(res->done.get());
+  }));
+  HANDLE waits[2] = {env.st->first_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "Write completed before pump held it; err="
+      << fstest::core::FormatWin32Error(
+             res->err.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard->first_ev = env.st->held_first_ev;
+    env.st->held_first_ev.reset();
+  }
+  ASSERT_TRUE(guard->first_ev.has_value());
+  *res_out = std::move(res);
+}
+
+struct SizeQueryResult {
+  fstest::core::UniqueHandle done;
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  std::atomic<LONGLONG> end_of_file{-1};
+  std::atomic<LONGLONG> allocation_size{-1};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void ExecuteSizeQuery(HANDLE h, fstest::nt::FileInfoClass info_class,
+                      SizeQueryResult *res) {
+  const auto query_fn = fstest::core::Ntdll().NtQueryInformationFile;
+  if (info_class == fstest::nt::FileInfoClass::FileNetworkOpenInformation) {
+    alignas(8) fstest::nt::FileNetworkOpenInfo info{};
+    fstest::nt::IoStatusBlock iosb{};
+    const NTSTATUS st =
+        query_fn(h, &iosb, &info, static_cast<ULONG>(sizeof(info)), info_class);
+    if (st == STATUS_SUCCESS) {
+      res->end_of_file.store(info.end_of_file.QuadPart,
+                             std::memory_order_release);
+      res->allocation_size.store(info.allocation_size.QuadPart,
+                                 std::memory_order_release);
+    }
+    res->status.store(st, std::memory_order_release);
+  } else if (info_class == fstest::nt::FileInfoClass::FileAllInformation) {
+    // uint64_t backing guarantees 8-byte alignment on both x64 and Win32.
+    std::vector<uint64_t> words(kBatchAllInfoQueryBytes / sizeof(uint64_t), 0u);
+    fstest::nt::IoStatusBlock iosb{};
+    const NTSTATUS st =
+        query_fn(h, &iosb, words.data(), kBatchAllInfoQueryBytes, info_class);
+    if (st == STATUS_SUCCESS && iosb.information >= kBatchFileAllHeaderBytes) {
+      fstest::nt::FileAllInfo info{};
+      std::memcpy(&info, words.data(), kBatchFileAllHeaderBytes);
+      res->end_of_file.store(info.standard_information.end_of_file.QuadPart,
+                             std::memory_order_release);
+      res->allocation_size.store(
+          info.standard_information.allocation_size.QuadPart,
+          std::memory_order_release);
+    }
+    res->status.store(st, std::memory_order_release);
+  } else {
+    const auto q = fstest::core::QueryStandardInfo(h);
+    if (q.ok()) {
+      res->end_of_file.store(q.value->end_of_file.QuadPart,
+                             std::memory_order_release);
+      res->allocation_size.store(q.value->allocation_size.QuadPart,
+                                 std::memory_order_release);
+    }
+    res->status.store(q.status, std::memory_order_release);
+  }
+  ::SetEvent(res->done.get());
+}
+
+void StartAndHoldSizeQuery(
+    const ReplyBatchMountHarness &env,
+    const std::shared_ptr<fstest::core::UniqueHandle> &query_h,
+    fstest::nt::FileInfoClass info_class, DWORD wait_ms,
+    ScopedWorker *query_worker, HeldBatchRepliesGuard *guard,
+    std::shared_ptr<SizeQueryResult> *res_out) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  auto res = std::make_shared<SizeQueryResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->query2_held.get());
+    env.st->hold_query2_class = static_cast<ULONG>(info_class);
+  }
+  ASSERT_TRUE(query_worker->Start([query_h, info_class, res] {
+    ExecuteSizeQuery(query_h->get(), info_class, res.get());
+  }));
+  HANDLE waits[2] = {env.st->query2_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "Size query completed before pump held it; status="
+      << fstest::core::FormatNtStatus(
+             res->status.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard->query2_ev = env.st->held_query2_ev;
+    env.st->held_query2_ev.reset();
+  }
+  ASSERT_TRUE(guard->query2_ev.has_value());
+  *res_out = std::move(res);
+}
+
+void StartAndHoldThirdStdInfo(
+    const ReplyBatchMountHarness &env,
+    const std::shared_ptr<fstest::core::UniqueHandle> &query_h,
+    ULONG64 expected_ctx, DWORD wait_ms, ScopedWorker *query_worker,
+    HeldBatchRepliesGuard *guard, std::shared_ptr<SizeQueryResult> *res_out) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  auto res = std::make_shared<SizeQueryResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->query3_held.get());
+    env.st->hold_query3_ctx = expected_ctx;
+  }
+  ASSERT_TRUE(query_worker->Start([query_h, res] {
+    ExecuteSizeQuery(query_h->get(),
+                     fstest::nt::FileInfoClass::FileStandardInformation,
+                     res.get());
+  }));
+  HANDLE waits[2] = {env.st->query3_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "Third FileStandardInformation completed before pump held it; status="
+      << fstest::core::FormatNtStatus(
+             res->status.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard->query3_ev = env.st->held_query3_ev;
+    env.st->held_query3_ev.reset();
+  }
+  ASSERT_TRUE(guard->query3_ev.has_value());
+  *res_out = std::move(res);
+}
+
+struct PreflightBatchWait {
+  HANDLE first_done = nullptr;
+  HANDLE map_done = nullptr;
+  const SizeQueryResult *q2_res = nullptr;
+  ScopedWorker *q2_worker = nullptr;
+  ScopedWorker *batch_worker = nullptr;
+};
+
+// Submits [first, Q2] on env.batch_disk while the section's locked
+// FileStandardInformation (guard->std_info_ev) stays separately queued in
+// PendingIrp. If a regression drains `first` before Q2, Q2's bounded wait fails
+// and ~HeldBatchRepliesGuard still answers the section query on env.reply_disk
+// so Fcb->MainResource RW, batch_worker (holding Dcb->RemoveLock), and
+// session.Release() all unwind without hanging the test process.
+void RunPreflightBatchWhileSectionLocked(const ReplyBatchMountHarness &env,
+                                         std::vector<uint8_t> batch,
+                                         DWORD wait_ms,
+                                         const PreflightBatchWait &ctx,
+                                         HeldBatchRepliesGuard *guard) {
+  AppendStdInfoReplyFrame(&batch, guard->query2_ev->serial,
+                          guard->query2_ev->context, kBatchInitialFileSize,
+                          /*pad_to_8=*/false);
+  std::shared_ptr<BatchSubmitResult> batch_res;
+  ASSERT_NO_FATAL_FAILURE(StartReplyBatchWorker(
+      env.batch_disk, std::move(batch), wait_ms, ctx.batch_worker, &batch_res));
+
+  const DWORD preflight_wait_ms = (std::min)(wait_ms, DWORD{5000});
+  ASSERT_EQ(::WaitForSingleObject(ctx.q2_res->done.get(), preflight_wait_ms),
+            WAIT_OBJECT_0)
+      << "Preflight FileStandardInformation did not drain ahead of blocked "
+         "reply; releasing separately held section query";
+  const NTSTATUS q2_status = ctx.q2_res->status.load(std::memory_order_acquire);
+  ASSERT_EQ(q2_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(q2_status);
+  EXPECT_EQ(ctx.q2_res->end_of_file.load(std::memory_order_acquire),
+            kBatchInitialFileSize);
+  // Confirm `first` is genuinely still blocked on Fcb->MainResource RW while
+  // the section query remains held. Do not assert batch_res->done is
+  // WAIT_TIMEOUT so deferring a contended write off the reply thread remains
+  // valid.
+  ASSERT_EQ(::WaitForSingleObject(ctx.first_done, 0u), WAIT_TIMEOUT);
+  ASSERT_EQ(::WaitForSingleObject(ctx.map_done, 0u), WAIT_TIMEOUT);
+
+  // Latch EOF = 0 on kBatchMapCtx before replying so if a post-acquire
+  // minifilter consumed the held query ahead of Mm's FsRtlGetFileSize, the
+  // follow-on query also receives 0 and CreateFileMappingW returns
+  // ERROR_FILE_INVALID.
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->map_std_info_eof = 0;
+  }
+  std::vector<uint8_t> unlock_frame;
+  AppendStdInfoReplyFrame(&unlock_frame, guard->std_info_ev->serial,
+                          guard->std_info_ev->context, /*end_of_file=*/0,
+                          /*pad_to_8=*/false);
+  const FsctlOutcome unlock_ack =
+      SendReplyBatchBuffer(env.reply_disk->get(), unlock_frame, wait_ms);
+  if (unlock_ack.succeeded_strict()) {
+    guard->std_info_ev.reset();
+  }
+  ASSERT_TRUE(unlock_ack.succeeded_strict())
+      << fstest::core::FormatNtStatus(unlock_ack.status);
+
+  ASSERT_NO_FATAL_FAILURE(
+      WaitReplyBatchWorker(*batch_res, wait_ms, ctx.batch_worker, guard));
+  ASSERT_TRUE(ctx.q2_worker->Join(wait_ms));
+}
+
+bool StartSectionMapAndHoldStdInfo(
+    const ReplyBatchMountHarness &env, const BatchTargetHandles &handles,
+    DWORD wait_ms, ScopedWorker *map_worker, ScopedWorker *probe_worker,
+    HeldBatchRepliesGuard *guard,
+    const std::shared_ptr<std::atomic<DWORD>> &map_err,
+    const std::shared_ptr<fstest::core::UniqueHandle> &map_done,
+    std::shared_ptr<BatchNameProbeResult> *probe_out) {
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->std_info_held.get());
+    env.st->map_std_info_eof = kBatchInitialFileSize;
+    env.st->hold_std_info = true;
+  }
+  if (!map_worker->Start([h = handles.map_h, map_err, map_done] {
+        ::SetLastError(ERROR_SUCCESS);
+        fstest::core::UniqueHandle sec(::CreateFileMappingW(
+            h->get(), nullptr, PAGE_READONLY, 0u, 0u, nullptr));
+        if (!sec.valid()) {
+          map_err->store(::GetLastError(), std::memory_order_release);
+        }
+        ::SetEvent(map_done->get());
+      })) {
+    return false;
+  }
+  return WaitForLockedBatchStdInfo(env.st, env.reply_disk, handles.probe_h,
+                                   map_done->get(), wait_ms, guard,
+                                   probe_worker, probe_out);
+}
+
+void SeedAndSeekBatchWriteTarget(const BatchTargetHandles &handles) {
+  // Seed cached Fcb->FileSize to 4096 so the extending write to 8192 takes
+  // DokanFCBLockRO(fcb) in DokanUpdateFileSizeOnWriteComplete.
+  const auto seeded = fstest::core::QueryStandardInfo(handles.probe_h->get());
+  ASSERT_TRUE(seeded.ok()) << fstest::core::FormatNtStatus(seeded.status);
+  ASSERT_EQ(seeded.value->end_of_file.QuadPart, kBatchInitialFileSize);
+
+  LARGE_INTEGER seek_pos{};
+  seek_pos.QuadPart = kBatchWriteOffset;
+  ASSERT_NE(
+      ::SetFilePointerEx(handles.op_h->get(), seek_pos, nullptr, FILE_BEGIN),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+}
+
+void ExpectBatchWriteFinalPosition(HANDLE op_h) {
+  LARGE_INTEGER zero{};
+  LARGE_INTEGER final_pos{};
+  ASSERT_NE(::SetFilePointerEx(op_h, zero, &final_pos, FILE_CURRENT), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(final_pos.QuadPart, kBatchExtendedFileSize);
+}
+
+void RunBatchedWriteAndStdInfoCase(bool preflight) {
+  SCOPED_TRACE(preflight ? "preflight_separate_section_query"
+                         : "exact_locked_section_query_batch");
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_write.bin";
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  {
+    auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+    auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+        ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ASSERT_TRUE(map_done->valid());
+
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker q2_worker(wait_ms);
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker probe_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<BatchWriteResult> write_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &write_worker, &guard, &write_res));
+
+    std::shared_ptr<SizeQueryResult> q2_res;
+    if (preflight) {
+      ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+          env, handles.query_h,
+          fstest::nt::FileInfoClass::FileStandardInformation, wait_ms,
+          &q2_worker, &guard, &q2_res));
+      ASSERT_LT(guard.first_ev->serial, guard.query2_ev->serial);
+    }
+
+    std::shared_ptr<BatchNameProbeResult> probe;
+    ASSERT_TRUE(StartSectionMapAndHoldStdInfo(
+        env, handles, wait_ms, &map_worker, &probe_worker, &guard, map_err,
+        map_done, &probe))
+        << "CreateFileMappingW did not hold Fcb->MainResource across "
+           "FileStandardInformation; map_err="
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+    ASSERT_LT(guard.first_ev->serial, guard.std_info_ev->serial);
+    EXPECT_EQ(::WaitForSingleObject(write_res->done.get(), 0u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(map_done->get(), 0u), WAIT_TIMEOUT);
+
+    // Pack [W, Q] in ascending serial order. Q must drain in LockFreeQueryList
+    // before W enters DokanFCBLockRO(fcb) in CompleteList.
+    std::vector<uint8_t> batch;
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
+    if (preflight) {
+      const PreflightBatchWait ctx{write_res->done.get(), map_done->get(),
+                                   q2_res.get(), &q2_worker, &batch_worker};
+      ASSERT_NO_FATAL_FAILURE(RunPreflightBatchWhileSectionLocked(
+          env, std::move(batch), wait_ms, ctx, &guard));
+    } else {
+      AppendStdInfoReplyFrame(&batch, guard.std_info_ev->serial,
+                              guard.std_info_ev->context, kBatchInitialFileSize,
+                              /*pad_to_8=*/false);
+      ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+          env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+    }
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+    ASSERT_TRUE(probe_worker.Join(wait_ms));
+
+    const DWORD expected_map_err = preflight
+                                       ? static_cast<DWORD>(ERROR_FILE_INVALID)
+                                       : static_cast<DWORD>(ERROR_SUCCESS);
+    EXPECT_EQ(map_err->load(std::memory_order_acquire), expected_map_err)
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+    EXPECT_TRUE(write_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               write_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(write_res->bytes.load(std::memory_order_acquire),
+              kBatchWriteLength);
+    EXPECT_EQ(probe->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               probe->status.load(std::memory_order_acquire));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+TEST(DokanEventResultSuite,
+     BatchedReplyCompletesFileStandardInfoBeforeBlockedWrite) {
+  // Run the bounded-failure preflight first so a regression unwinds cleanly
+  // before attempting the exact locked-section-query batch.
+  ASSERT_NO_FATAL_FAILURE(RunBatchedWriteAndStdInfoCase(/*preflight=*/true));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedWriteAndStdInfoCase(/*preflight=*/false));
+}
+
+void ArmBatchSizeNotify(HANDLE root_dir, AsyncRequestGuard *guard) {
+  guard->req->Reset();
+  DWORD ignored = 0u;
+  const BOOL ok =
+      ::ReadDirectoryChangesW(root_dir, guard->req->bytes(), guard->req->size(),
+                              /*bWatchSubtree=*/FALSE, FILE_NOTIFY_CHANGE_SIZE,
+                              &ignored, &guard->req->ov, nullptr);
+  ASSERT_NE(ok, FALSE) << fstest::core::FormatWin32Error(::GetLastError());
+  guard->req->pending = true;
+}
+
+void OpenAndArmRootSizeNotify(const ReplyBatchMountHarness &env,
+                              fstest::core::UniqueHandle *root_out,
+                              AsyncRequestGuard *notify_guard) {
+  const std::wstring root_dos =
+      std::wstring(1u, env.slot.drive_letter()) + L":\\";
+  auto root_dir = fstest::core::CreateWin32File(
+      root_dos, FILE_LIST_DIRECTORY, fstest::core::kShareAll, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+  ASSERT_TRUE(root_dir.ok()) << fstest::core::FormatWin32Error(root_dir.error);
+  *root_out = std::move(*root_dir.value);
+  notify_guard->handle = root_out->get();
+  notify_guard->req = std::make_unique<AsyncRequest>(4096u);
+  ASSERT_TRUE(notify_guard->req->valid());
+  ASSERT_NO_FATAL_FAILURE(ArmBatchSizeNotify(root_out->get(), notify_guard));
+}
+
+void CollectBatchSizeNotifyUntil(HANDLE root_dir, AsyncRequestGuard *guard,
+                                 std::wstring_view stop_leaf, DWORD timeout_ms,
+                                 std::vector<NotifyRecord> *seen_out) {
+  if (seen_out != nullptr) {
+    seen_out->clear();
+  }
+  const DWORD notify_wait_ms = (std::min)(timeout_ms, DWORD{5000});
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0u;
+    ASSERT_TRUE(WaitOverlappedError(root_dir, guard->req.get(), notify_wait_ms,
+                                    &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(guard->req->bytes(), bytes, &records,
+                                      &parse_err, EmptyNotifyBehavior::kReject))
+        << parse_err;
+    bool found = false;
+    for (const NotifyRecord &rec : records) {
+      if (seen_out != nullptr) {
+        seen_out->push_back(rec);
+      }
+      if (rec.action == FILE_ACTION_MODIFIED &&
+          fstest::core::EqualsIgnoreCase(rec.name, stop_leaf)) {
+        found = true;
+      }
+    }
+    if (found) {
+      return;
+    }
+    ASSERT_NO_FATAL_FAILURE(ArmBatchSizeNotify(root_dir, guard));
+  }
+  FAIL() << "Did not observe FILE_NOTIFY_CHANGE_SIZE for "
+         << fstest::core::WideToUtf8(stop_leaf);
+}
+
+void WriteSyncBytesAtOffset(HANDLE h, LONGLONG offset, DWORD length) {
+  LARGE_INTEGER pos{};
+  pos.QuadPart = offset;
+  ASSERT_NE(::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  std::vector<uint8_t> data(length, 0x3Cu);
+  DWORD written = 0u;
+  ASSERT_NE(::WriteFile(h, data.data(), length, &written, nullptr), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, length);
+}
+
+void ExpectSizeQueryResult(const SizeQueryResult &res, LONGLONG expected_eof) {
+  const NTSTATUS status = res.status.load(std::memory_order_acquire);
+  EXPECT_EQ(status, STATUS_SUCCESS) << fstest::core::FormatNtStatus(status);
+  EXPECT_EQ(res.end_of_file.load(std::memory_order_acquire), expected_eof);
+  EXPECT_EQ(res.allocation_size.load(std::memory_order_acquire), expected_eof);
+}
+
+void RunBatchedWriteSizeNotifyCase(const char *label,
+                                   fstest::nt::FileInfoClass info_class) {
+  SCOPED_TRACE(label);
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_notify.bin";
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+
+  {
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker q2_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<BatchWriteResult> write_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &write_worker, &guard, &write_res));
+    std::shared_ptr<SizeQueryResult> q2_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(env, handles.query_h,
+                                                  info_class, wait_ms,
+                                                  &q2_worker, &guard, &q2_res));
+    ASSERT_LT(guard.first_ev->serial, guard.query2_ev->serial);
+
+    // Pack uncontended [W, Q] where W extends 4096 -> 8192 and Q already
+    // reports 8192. Promoting Q must still return 8192 to Q's caller without
+    // publishing 8192 over Fcb->FileSize ahead of W and suppressing W's
+    // FILE_NOTIFY_CHANGE_SIZE notification.
+    std::vector<uint8_t> batch;
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
+    AppendSizeQueryReplyFrame(&batch, info_class, guard.query2_ev->serial,
+                              guard.query2_ev->context, kBatchExtendedFileSize,
+                              /*pad_to_8=*/false);
+    ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+        env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+    ASSERT_TRUE(q2_worker.Join(wait_ms));
+
+    EXPECT_TRUE(write_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               write_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(write_res->bytes.load(std::memory_order_acquire),
+              kBatchWriteLength);
+    ExpectSizeQueryResult(*q2_res, kBatchExtendedFileSize);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir.get(), &notify_guard, kLeaf, wait_ms, /*seen_out=*/nullptr));
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+void RunBatchedFileAllShrinkBeforeWriteCase() {
+  SCOPED_TRACE("FileAllShrinkThenWriteThenStdInfo");
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_shrink.bin";
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->target_std_info_eof = kBatchLargeFileSize;
+    env.st->map_std_info_eof = kBatchLargeFileSize;
+  }
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  // Seed cached Fcb->FileSize to 16384 so W_A (4096 -> 8192) is below the
+  // initial cached size and only becomes extending after FileAll_A(4096) runs.
+  const auto seeded = fstest::core::QueryStandardInfo(handles.probe_h->get());
+  ASSERT_TRUE(seeded.ok()) << fstest::core::FormatNtStatus(seeded.status);
+  ASSERT_EQ(seeded.value->end_of_file.QuadPart, kBatchLargeFileSize);
+  LARGE_INTEGER seek_pos{};
+  seek_pos.QuadPart = kBatchWriteOffset;
+  ASSERT_NE(
+      ::SetFilePointerEx(handles.op_h->get(), seek_pos, nullptr, FILE_BEGIN),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+
+  {
+    ScopedWorker qa_worker(wait_ms);
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker q2_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<SizeQueryResult> qa_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+        env, handles.query_h, fstest::nt::FileInfoClass::FileAllInformation,
+        wait_ms, &qa_worker, &guard, &qa_res));
+    std::shared_ptr<BatchWriteResult> write_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &write_worker, &guard, &write_res));
+    std::shared_ptr<SizeQueryResult> q2_res;
+    ASSERT_NO_FATAL_FAILURE(
+        StartAndHoldThirdStdInfo(env, handles.map_h, kBatchMapCtx, wait_ms,
+                                 &q2_worker, &guard, &q2_res));
+    ASSERT_LT(guard.query2_ev->serial, guard.first_ev->serial);
+    ASSERT_LT(guard.first_ev->serial, guard.query3_ev->serial);
+
+    // [FileAll_A(4096), W_A(end=8192), FileStandard_A(8192)]: the promoted
+    // FileStandard_A must still return 8192 without preempting FileAll_A(4096),
+    // so FileAll_A lowers cached FileSize to 4096 and W_A emits
+    // FILE_NOTIFY_CHANGE_SIZE.
+    std::vector<uint8_t> batch;
+    AppendSizeQueryReplyFrame(&batch,
+                              fstest::nt::FileInfoClass::FileAllInformation,
+                              guard.query2_ev->serial, guard.query2_ev->context,
+                              kBatchInitialFileSize, /*pad_to_8=*/true);
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
+    AppendStdInfoReplyFrame(&batch, guard.query3_ev->serial,
+                            guard.query3_ev->context, kBatchExtendedFileSize,
+                            /*pad_to_8=*/false);
+    ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+        env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+
+    ASSERT_TRUE(qa_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+    ASSERT_TRUE(q2_worker.Join(wait_ms));
+
+    ExpectSizeQueryResult(*qa_res, kBatchInitialFileSize);
+    EXPECT_TRUE(write_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               write_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(write_res->bytes.load(std::memory_order_acquire),
+              kBatchWriteLength);
+    ExpectSizeQueryResult(*q2_res, kBatchExtendedFileSize);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir.get(), &notify_guard, kLeaf, wait_ms, /*seen_out=*/nullptr));
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+TEST(DokanEventResultSuite,
+     BatchedReplyPreservesSizeNotificationForExtendingWrite) {
+  ASSERT_NO_FATAL_FAILURE(RunBatchedWriteSizeNotifyCase(
+      "FileStandardInformation",
+      fstest::nt::FileInfoClass::FileStandardInformation));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedWriteSizeNotifyCase(
+      "FileNetworkOpenInformation",
+      fstest::nt::FileInfoClass::FileNetworkOpenInformation));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedFileAllShrinkBeforeWriteCase());
+}
+
+void RunBatchedEarlierQueryBeforeInPlaceWriteCase(
+    const char *label, fstest::nt::FileInfoClass first_query_class) {
+  SCOPED_TRACE(label);
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_inplace.bin";
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  auto peer_open =
+      OpenNtObject(env.nt_prefix + kBatchPeerName,
+                   FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(peer_open.ok()) << fstest::core::FormatNtStatus(peer_open.status);
+  auto peer_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*peer_open.value));
+  const auto peer_seed = fstest::core::QueryStandardInfo(peer_h->get());
+  ASSERT_TRUE(peer_seed.ok()) << fstest::core::FormatNtStatus(peer_seed.status);
+  ASSERT_EQ(peer_seed.value->end_of_file.QuadPart, kBatchInitialFileSize);
+
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+
+  {
+    ScopedWorker qa_worker(wait_ms);
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker qb_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<SizeQueryResult> qa_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(env, handles.query_h,
+                                                  first_query_class, wait_ms,
+                                                  &qa_worker, &guard, &qa_res));
+    std::shared_ptr<BatchWriteResult> write_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &write_worker, &guard, &write_res));
+    std::shared_ptr<SizeQueryResult> qb_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldThirdStdInfo(
+        env, peer_h, kBatchPeerCtx, wait_ms, &qb_worker, &guard, &qb_res));
+    ASSERT_LT(guard.query2_ev->serial, guard.first_ev->serial);
+    ASSERT_LT(guard.first_ev->serial, guard.query3_ev->serial);
+
+    // [Q_A(16384), W_A(end=8192), Q_B(4096)] with A's cached FileSize still at
+    // 4096: the trailing unrelated Q_B must not invalidate the earlier Q_A, so
+    // Q_A publishes 16384 before W_A completes and W_A stays a covered in-place
+    // write without emitting a spurious FILE_NOTIFY_CHANGE_SIZE.
+    std::vector<uint8_t> batch;
+    AppendSizeQueryReplyFrame(&batch, first_query_class,
+                              guard.query2_ev->serial, guard.query2_ev->context,
+                              kBatchLargeFileSize,
+                              /*pad_to_8=*/true);
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
+    AppendStdInfoReplyFrame(&batch, guard.query3_ev->serial,
+                            guard.query3_ev->context, kBatchInitialFileSize,
+                            /*pad_to_8=*/false);
+    ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+        env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+
+    ASSERT_TRUE(qa_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+    ASSERT_TRUE(qb_worker.Join(wait_ms));
+
+    ExpectSizeQueryResult(*qa_res, kBatchLargeFileSize);
+    EXPECT_TRUE(write_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               write_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(write_res->bytes.load(std::memory_order_acquire),
+              kBatchWriteLength);
+    ExpectSizeQueryResult(*qb_res, kBatchInitialFileSize);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+
+  // Emit a synchronous sentinel FILE_NOTIFY_CHANGE_SIZE on batch_peer.bin
+  // (4096 + 16 = 4112 > 4096) and verify batch_inplace.bin did not notify.
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncBytesAtOffset(peer_h->get(), kBatchInitialFileSize, 16u));
+  std::vector<NotifyRecord> seen;
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir.get(), &notify_guard, kBatchPeerName, wait_ms, &seen));
+  for (const NotifyRecord &rec : seen) {
+    EXPECT_FALSE(fstest::core::EqualsIgnoreCase(rec.name, kLeaf))
+        << "In-place write after earlier 16384-byte query spuriously emitted "
+           "FILE_NOTIFY_CHANGE_SIZE";
+  }
+
+  // Confirm extending batch_inplace.bin past 16384 still notifies.
+  env.st->auto_ack_target_writes.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(ArmBatchSizeNotify(root_dir.get(), &notify_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncBytesAtOffset(handles.op_h->get(), kBatchLargeFileSize, 16u));
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir.get(), &notify_guard, kLeaf, wait_ms, /*seen_out=*/nullptr));
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  peer_h.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+void OpenAndSeedPeerFile(const ReplyBatchMountHarness &env,
+                         std::shared_ptr<fstest::core::UniqueHandle> *out) {
+  constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  auto peer_open =
+      OpenNtObject(env.nt_prefix + kBatchPeerName,
+                   FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(peer_open.ok()) << fstest::core::FormatNtStatus(peer_open.status);
+  auto peer_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*peer_open.value));
+  const auto peer_seed = fstest::core::QueryStandardInfo(peer_h->get());
+  ASSERT_TRUE(peer_seed.ok()) << fstest::core::FormatNtStatus(peer_seed.status);
+  ASSERT_EQ(peer_seed.value->end_of_file.QuadPart, kBatchInitialFileSize);
+  *out = std::move(peer_h);
+}
+
+void ExpectNoSizeNotifyThenPositiveGrowth(const ReplyBatchMountHarness &env,
+                                          HANDLE root_dir,
+                                          AsyncRequestGuard *notify_guard,
+                                          HANDLE peer_h, HANDLE target_h,
+                                          std::wstring_view target_leaf,
+                                          DWORD wait_ms) {
+  // Emit a synchronous sentinel FILE_NOTIFY_CHANGE_SIZE on batch_peer.bin
+  // (4096 + 16 = 4112 > 4096) and verify target_leaf did not notify.
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncBytesAtOffset(peer_h, kBatchInitialFileSize, 16u));
+  std::vector<NotifyRecord> seen;
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir, notify_guard, kBatchPeerName, wait_ms, &seen));
+  for (const NotifyRecord &rec : seen) {
+    EXPECT_FALSE(fstest::core::EqualsIgnoreCase(rec.name, target_leaf))
+        << "In-place write after earlier 16384-byte query spuriously emitted "
+           "FILE_NOTIFY_CHANGE_SIZE";
+  }
+
+  // Confirm extending target_leaf past 16384 still notifies.
+  env.st->auto_ack_target_writes.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(ArmBatchSizeNotify(root_dir, notify_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncBytesAtOffset(target_h, kBatchLargeFileSize, 16u));
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir, notify_guard, target_leaf, wait_ms, /*seen_out=*/nullptr));
+}
+
+void StartAndHoldSetEndOfFile(
+    const ReplyBatchMountHarness &env,
+    const std::shared_ptr<fstest::core::UniqueHandle> &seteof_h, DWORD wait_ms,
+    ScopedWorker *worker, HeldBatchRepliesGuard *guard,
+    std::shared_ptr<BatchSubmitResult> *res_out) {
+  auto res = std::make_shared<BatchSubmitResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->set_eof_held.get());
+    env.st->hold_set_eof = true;
+  }
+  ASSERT_TRUE(worker->Start([seteof_h, res] {
+    const auto r = fstest::core::SetEndOfFileNt(seteof_h->get(), 1024);
+    res->status.store(r.status, std::memory_order_release);
+    ::SetEvent(res->done.get());
+  }));
+  HANDLE waits[2] = {env.st->set_eof_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "SetEndOfFile completed before pump held it; status="
+      << fstest::core::FormatNtStatus(
+             res->status.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard->set_eof_ev = env.st->held_set_eof_ev;
+    env.st->held_set_eof_ev.reset();
+  }
+  ASSERT_TRUE(guard->set_eof_ev.has_value());
+  *res_out = std::move(res);
+}
+
+void StartAndHoldCoveredWrite(
+    const ReplyBatchMountHarness &env,
+    const std::shared_ptr<fstest::core::UniqueHandle> &w1_h, DWORD wait_ms,
+    ScopedWorker *worker, HeldBatchRepliesGuard *guard,
+    std::shared_ptr<BatchWriteResult> *res_out) {
+  auto res = std::make_shared<BatchWriteResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->covered_write_held.get());
+    env.st->hold_covered_write = true;
+  }
+  ASSERT_TRUE(worker->Start([w1_h, res] {
+    std::vector<uint8_t> data(kBatchCoveredWriteLength, 0x2Bu);
+    DWORD written = 0u;
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::WriteFile(w1_h->get(), data.data(),
+                                kBatchCoveredWriteLength, &written, nullptr);
+    res->ok.store(ok != FALSE, std::memory_order_release);
+    if (ok == FALSE) {
+      res->err.store(::GetLastError(), std::memory_order_release);
+    }
+    res->bytes.store(written, std::memory_order_release);
+    ::SetEvent(res->done.get());
+  }));
+  HANDLE waits[2] = {env.st->covered_write_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "Covered write completed before pump held it; err="
+      << fstest::core::FormatWin32Error(
+             res->err.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    guard->covered_write_ev = env.st->held_covered_write_ev;
+    env.st->held_covered_write_ev.reset();
+  }
+  ASSERT_TRUE(guard->covered_write_ev.has_value());
+  *res_out = std::move(res);
+}
+
+void RunBatchedFailedResizeBeforeCoveredWriteCase() {
+  SCOPED_TRACE("FailedSetEofThenCoveredWriteThenQueryThenWrite");
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_failed_resize.bin";
+  constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  constexpr ACCESS_MASK kWriteAccess =
+      FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenBatchTargetHandles(env, kLeaf, kWriteAccess, &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  const std::wstring nt_file = env.nt_prefix + kLeaf;
+  auto seteof_open =
+      OpenNtObject(nt_file, kWriteAccess, fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(seteof_open.ok())
+      << fstest::core::FormatNtStatus(seteof_open.status);
+  auto seteof_h = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*seteof_open.value));
+  auto w1_open =
+      OpenNtObject(nt_file, kWriteAccess, fstest::core::kShareAll, kFileOpts);
+  ASSERT_TRUE(w1_open.ok()) << fstest::core::FormatNtStatus(w1_open.status);
+  auto w1_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*w1_open.value));
+
+  std::shared_ptr<fstest::core::UniqueHandle> peer_h;
+  ASSERT_NO_FATAL_FAILURE(OpenAndSeedPeerFile(env, &peer_h));
+
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+
+  {
+    ScopedWorker seteof_worker(wait_ms);
+    ScopedWorker w1_worker(wait_ms);
+    ScopedWorker q_worker(wait_ms);
+    ScopedWorker w2_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<BatchSubmitResult> seteof_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSetEndOfFile(
+        env, seteof_h, wait_ms, &seteof_worker, &guard, &seteof_res));
+    std::shared_ptr<BatchWriteResult> w1_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldCoveredWrite(
+        env, w1_h, wait_ms, &w1_worker, &guard, &w1_res));
+    std::shared_ptr<SizeQueryResult> q_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+        env, handles.query_h,
+        fstest::nt::FileInfoClass::FileStandardInformation, wait_ms, &q_worker,
+        &guard, &q_res));
+    std::shared_ptr<BatchWriteResult> w2_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &w2_worker, &guard, &w2_res));
+
+    ASSERT_LT(guard.set_eof_ev->serial, guard.covered_write_ev->serial);
+    ASSERT_LT(guard.covered_write_ev->serial, guard.query2_ev->serial);
+    ASSERT_LT(guard.query2_ev->serial, guard.first_ev->serial);
+
+    // [failed SetEOF, W1(0..2048), FileStandard(16384), W2(4096..8192)] on A
+    // (cached 4096): SetEOF's failure releases the sole PendingOverwriteCount
+    // reservation without bumping SizeEpoch, so covered W1 does not bump
+    // SizeEpoch either, Q must still publish 16384, and W2 must not emit a
+    // spurious FILE_NOTIFY_CHANGE_SIZE.
+    std::vector<uint8_t> batch;
+    EVENT_INFORMATION seteof_hdr{};
+    seteof_hdr.SerialNumber = guard.set_eof_ev->serial;
+    seteof_hdr.Context = guard.set_eof_ev->context;
+    seteof_hdr.Status = STATUS_ACCESS_DENIED;
+    AppendReplyBatchFrame(&batch, seteof_hdr, nullptr, 0u, /*pad_to_8=*/true);
+
+    EVENT_INFORMATION w1_hdr{};
+    w1_hdr.SerialNumber = guard.covered_write_ev->serial;
+    w1_hdr.Context = guard.covered_write_ev->context;
+    w1_hdr.Status = STATUS_SUCCESS;
+    w1_hdr.BufferLength = kBatchCoveredWriteLength;
+    w1_hdr.Operation.Write.CurrentByteOffset.QuadPart =
+        static_cast<LONGLONG>(kBatchCoveredWriteLength);
+    AppendReplyBatchFrame(&batch, w1_hdr, nullptr, 0u, /*pad_to_8=*/true);
+
+    AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
+                            guard.query2_ev->context, kBatchLargeFileSize,
+                            /*pad_to_8=*/true);
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/false);
+    ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+        env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+
+    ASSERT_TRUE(seteof_worker.Join(wait_ms));
+    ASSERT_TRUE(w1_worker.Join(wait_ms));
+    ASSERT_TRUE(q_worker.Join(wait_ms));
+    ASSERT_TRUE(w2_worker.Join(wait_ms));
+
+    const NTSTATUS seteof_status =
+        seteof_res->status.load(std::memory_order_acquire);
+    EXPECT_EQ(seteof_status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(seteof_status);
+    EXPECT_TRUE(w1_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               w1_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(w1_res->bytes.load(std::memory_order_acquire),
+              kBatchCoveredWriteLength);
+    ExpectSizeQueryResult(*q_res, kBatchLargeFileSize);
+    EXPECT_TRUE(w2_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               w2_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(w2_res->bytes.load(std::memory_order_acquire), kBatchWriteLength);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+  ASSERT_NO_FATAL_FAILURE(ExpectNoSizeNotifyThenPositiveGrowth(
+      env, root_dir.get(), &notify_guard, peer_h->get(), handles.op_h->get(),
+      kLeaf, wait_ms));
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  peer_h.reset();
+  w1_h.reset();
+  seteof_h.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+TEST(DokanEventResultSuite,
+     BatchedReplyPreservesEarlierQueryBeforeInPlaceWrite) {
+  ASSERT_NO_FATAL_FAILURE(RunBatchedEarlierQueryBeforeInPlaceWriteCase(
+      "FileStandardInformation",
+      fstest::nt::FileInfoClass::FileStandardInformation));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedEarlierQueryBeforeInPlaceWriteCase(
+      "FileAllInformation", fstest::nt::FileInfoClass::FileAllInformation));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedFailedResizeBeforeCoveredWriteCase());
+}
+
+struct AllInfoQueryResult {
+  fstest::core::UniqueHandle done;
+  // uint64_t backing guarantees 8-byte alignment on both x64 and Win32.
+  std::vector<uint64_t> words =
+      std::vector<uint64_t>(kBatchAllInfoQueryBytes / sizeof(uint64_t), 0u);
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  std::atomic<ULONG_PTR> information{0u};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void RunBatchedAllInfoAndStdInfoCase(bool preflight) {
+  SCOPED_TRACE(preflight ? "preflight_separate_section_query"
+                         : "exact_locked_section_query_batch");
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_allinfo.bin";
+  const std::wstring expected_name = L"\\" + std::wstring(kLeaf);
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+
+  auto all_res = std::make_shared<AllInfoQueryResult>();
+  ASSERT_TRUE(all_res->Init());
+  {
+    auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+    auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+        ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ASSERT_TRUE(map_done->valid());
+
+    ScopedWorker all_worker(wait_ms);
+    ScopedWorker q2_worker(wait_ms);
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker probe_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->first_held.get());
+      env.st->hold_first = HoldFirstKind::kAllInfo;
+    }
+    const auto query_fn = ntdll.NtQueryInformationFile;
+    ASSERT_TRUE(all_worker.Start([h = handles.op_h, query_fn, all_res] {
+      fstest::nt::IoStatusBlock iosb{};
+      const NTSTATUS st = query_fn(
+          h->get(), &iosb, all_res->words.data(), kBatchAllInfoQueryBytes,
+          fstest::nt::FileInfoClass::FileAllInformation);
+      all_res->information.store(iosb.information, std::memory_order_release);
+      all_res->status.store(st, std::memory_order_release);
+      ::SetEvent(all_res->done.get());
+    }));
+    HANDLE all_waits[2] = {env.st->first_held.get(), all_res->done.get()};
+    ASSERT_EQ(::WaitForMultipleObjects(2u, all_waits, FALSE, wait_ms),
+              WAIT_OBJECT_0)
+        << "FileAllInformation completed before pump held it; status="
+        << fstest::core::FormatNtStatus(
+               all_res->status.load(std::memory_order_acquire));
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.first_ev = env.st->held_first_ev;
+      env.st->held_first_ev.reset();
+    }
+    ASSERT_TRUE(guard.first_ev.has_value());
+
+    std::shared_ptr<SizeQueryResult> q2_res;
+    if (preflight) {
+      ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+          env, handles.query_h,
+          fstest::nt::FileInfoClass::FileStandardInformation, wait_ms,
+          &q2_worker, &guard, &q2_res));
+      ASSERT_LT(guard.first_ev->serial, guard.query2_ev->serial);
+    }
+
+    // Hold Fcb->MainResource RW across FileStandardInformation Q. Because
+    // serial(FileAllInformation) < serial(Q) and
+    // DokanCompleteFileAllInformation acquires DokanFCBLockRO(fcb), completing
+    // [FileAllInformation, Q] without deadlock proves Q drains in
+    // LockFreeQueryList while FileAllInformation stays in CompleteList.
+    std::shared_ptr<BatchNameProbeResult> probe;
+    ASSERT_TRUE(StartSectionMapAndHoldStdInfo(
+        env, handles, wait_ms, &map_worker, &probe_worker, &guard, map_err,
+        map_done, &probe))
+        << "CreateFileMappingW did not hold Fcb->MainResource across "
+           "FileStandardInformation; map_err="
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+    ASSERT_LT(guard.first_ev->serial, guard.std_info_ev->serial);
+
+    fstest::nt::FileAllInfo payload{};
+    payload.basic_information.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+    payload.standard_information.allocation_size.QuadPart =
+        kBatchInitialFileSize;
+    payload.standard_information.end_of_file.QuadPart = kBatchInitialFileSize;
+    payload.standard_information.number_of_links = 1u;
+    payload.standard_information.delete_pending = TRUE;
+    payload.standard_information.directory = FALSE;
+    payload.internal_information.index_number.QuadPart = 0x1122334455667788LL;
+    payload.ea_information.ea_size = 42u;
+    payload.access_information.access_flags = 0xDEADBEEFUL;
+    payload.position_information.current_byte_offset.QuadPart = 999999LL;
+    payload.name_information.file_name_length = 0x7777UL;
+
+    std::vector<uint8_t> batch;
+    EVENT_INFORMATION all_hdr{};
+    all_hdr.SerialNumber = guard.first_ev->serial;
+    all_hdr.Context = guard.first_ev->context;
+    all_hdr.Status = STATUS_SUCCESS;
+    all_hdr.BufferLength = static_cast<ULONG>(kBatchFileAllHeaderBytes);
+    // 128 + 100 = 228 bytes; pad_to_8 advances the second frame to offset 232.
+    AppendReplyBatchFrame(&batch, all_hdr, &payload,
+                          static_cast<ULONG>(kBatchFileAllHeaderBytes),
+                          /*pad_to_8=*/true);
+    if (preflight) {
+      const PreflightBatchWait ctx{all_res->done.get(), map_done->get(),
+                                   q2_res.get(), &q2_worker, &batch_worker};
+      ASSERT_NO_FATAL_FAILURE(RunPreflightBatchWhileSectionLocked(
+          env, std::move(batch), wait_ms, ctx, &guard));
+    } else {
+      AppendStdInfoReplyFrame(&batch, guard.std_info_ev->serial,
+                              guard.std_info_ev->context, kBatchInitialFileSize,
+                              /*pad_to_8=*/false);
+      ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+          env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+    }
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(all_worker.Join(wait_ms));
+    ASSERT_TRUE(probe_worker.Join(wait_ms));
+
+    const DWORD expected_map_err = preflight
+                                       ? static_cast<DWORD>(ERROR_FILE_INVALID)
+                                       : static_cast<DWORD>(ERROR_SUCCESS);
+    EXPECT_EQ(map_err->load(std::memory_order_acquire), expected_map_err)
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+    EXPECT_EQ(probe->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               probe->status.load(std::memory_order_acquire));
+  }
+
+  const NTSTATUS all_status = all_res->status.load(std::memory_order_acquire);
+  ASSERT_EQ(all_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(all_status);
+  const size_t expected_name_bytes = expected_name.size() * sizeof(wchar_t);
+  ASSERT_EQ(all_res->information.load(std::memory_order_acquire),
+            kBatchFileAllHeaderBytes + expected_name_bytes);
+
+  const auto *raw = reinterpret_cast<const uint8_t *>(all_res->words.data());
+  fstest::nt::FileAllInfo got{};
+  std::memcpy(&got, raw, kBatchFileAllHeaderBytes);
+  EXPECT_EQ(got.basic_information.file_attributes,
+            static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE));
+  EXPECT_EQ(got.standard_information.allocation_size.QuadPart,
+            kBatchInitialFileSize);
+  EXPECT_EQ(got.standard_information.end_of_file.QuadPart,
+            kBatchInitialFileSize);
+  EXPECT_EQ(got.standard_information.number_of_links, 1u);
+  EXPECT_EQ(got.standard_information.delete_pending, FALSE);
+  EXPECT_EQ(got.standard_information.directory, FALSE);
+  EXPECT_EQ(got.internal_information.index_number.QuadPart,
+            0x1122334455667788LL);
+  EXPECT_EQ(got.ea_information.ea_size, 42u);
+  EXPECT_NE(got.access_information.access_flags, 0xDEADBEEFUL);
+  EXPECT_NE(got.access_information.access_flags & FILE_READ_ATTRIBUTES, 0u);
+  EXPECT_EQ(got.position_information.current_byte_offset.QuadPart, 0);
+  EXPECT_EQ(got.name_information.file_name_length,
+            static_cast<ULONG>(expected_name_bytes));
+  std::wstring got_name(expected_name.size(), L'\0');
+  std::memcpy(got_name.data(), raw + kBatchFileAllHeaderBytes,
+              expected_name_bytes);
+  EXPECT_EQ(got_name, expected_name);
+
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
+TEST(DokanEventResultSuite, BatchedReplyKeepsFileAllInfoSafe) {
+  // Run the bounded-failure preflight first so a regression unwinds cleanly
+  // before attempting the exact locked-section-query batch.
+  ASSERT_NO_FATAL_FAILURE(RunBatchedAllInfoAndStdInfoCase(/*preflight=*/true));
+  ASSERT_NO_FATAL_FAILURE(RunBatchedAllInfoAndStdInfoCase(/*preflight=*/false));
+}
+
+// Waits for this mount's DokanEventStart System event-log entry to drain as a
+// FIFO fence before snapshotting baseline_out, preventing delayed error-log
+// packets from earlier tests or subcases from matching the next assertion.
+bool WaitForMountStartEventLogFence(DWORD pre_start_record, ULONG mount_id,
+                                    DWORD timeout_ms, DWORD *baseline_out,
+                                    DWORD *error_out) {
+  *baseline_out = 0u;
+  *error_out = ERROR_SUCCESS;
+  const std::wstring marker = L"Event start using mount ID: " +
+                              std::to_wstring(static_cast<int>(mount_id)) +
+                              L";";
+  const ULONGLONG deadline =
+      ::GetTickCount64() + (std::min)(timeout_ms, DWORD{10000});
+  bool saw_marker = false;
+  for (;;) {
+    const bool ok = ScanSystemEventLogStringsAfter(
+        pre_start_record,
+        [&](const EVENTLOGRECORD &rec, std::wstring_view text) {
+          if (rec.EventType == EVENTLOG_INFORMATION_TYPE &&
+              text.find(marker) != std::wstring_view::npos) {
+            saw_marker = true;
+          }
+        },
+        error_out);
+    if (ok && saw_marker) {
+      return QueryLatestSystemEventRecord(baseline_out, error_out);
+    }
+    if (::GetTickCount64() >= deadline) {
+      if (ok) {
+        *error_out = ERROR_TIMEOUT;
+      }
+      return false;
+    }
+    WaitBoundedMs(50u);
+  }
+}
+
+void ExpectSystemEventLogBatchError(DWORD baseline_record,
+                                    std::wstring_view expected_reason,
+                                    DWORD timeout_ms) {
+  bool saw_reason = false;
+  bool saw_unmount = false;
+  bool last_ok = false;
+  DWORD last_err = ERROR_SUCCESS;
+  const ULONGLONG deadline =
+      ::GetTickCount64() + (std::min)(timeout_ms, DWORD{10000});
+  for (;;) {
+    last_ok = ScanSystemEventLogStringsAfter(
+        baseline_record,
+        [&](const EVENTLOGRECORD &rec, std::wstring_view text) {
+          if (rec.EventType == EVENTLOG_ERROR_TYPE && text == expected_reason) {
+            saw_reason = true;
+          }
+          if (rec.EventType == EVENTLOG_INFORMATION_TYPE &&
+              text == kBatchUnmountLogMsg) {
+            saw_unmount = true;
+          }
+        },
+        &last_err);
+    if ((last_ok && saw_reason && saw_unmount) ||
+        ::GetTickCount64() >= deadline) {
+      break;
+    }
+    WaitBoundedMs(50u);
+  }
+  ASSERT_TRUE(last_ok) << fstest::core::FormatWin32Error(last_err);
+  EXPECT_TRUE(saw_reason) << "Missing System Event Log error: "
+                          << fstest::core::WideToUtf8(expected_reason);
+  EXPECT_TRUE(saw_unmount) << "Missing System Event Log unmount notice";
+}
+
+std::vector<uint8_t> PackTwoRawReplyHeaders(const EVENT_INFORMATION &first,
+                                            const EVENT_INFORMATION &second) {
+  std::vector<uint8_t> buf(sizeof(EVENT_INFORMATION) * 2u, 0u);
+  std::memcpy(buf.data(), &first, sizeof(first));
+  std::memcpy(buf.data() + sizeof(first), &second, sizeof(second));
+  return buf;
+}
+
+void RunUnmatchedMalformedBatchLogCase(const char *label, ULONG64 event_flags,
+                                       const std::vector<uint8_t> &payload,
+                                       std::wstring_view expected_reason,
+                                       DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  DWORD pre_start = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  DWORD baseline = 0u;
+  ASSERT_TRUE(WaitForMountStartEventLogFence(pre_start, session.info().mount_id,
+                                             timeout_ms, &baseline, &ev_err))
+      << "mount_id=" << session.info().mount_id
+      << " err=" << fstest::core::FormatWin32Error(ev_err);
+
+  const FsctlOutcome res =
+      SendReplyBatchBuffer(session.disk_handle(), payload, timeout_ms);
+  EXPECT_FALSE(res.timed_out);
+  EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+
+  // DokanCompleteIrp queues a deferred unmount on badUsageByCaller, so Release
+  // may lose the race and return false once the mount point is already gone.
+  static_cast<void>(session.Release(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectSystemEventLogBatchError(baseline, expected_reason, timeout_ms));
+}
+
+void RunOversizedMatchedPayloadLogCase(DWORD timeout_ms) {
+  SCOPED_TRACE("oversized_matched_payload");
+  DWORD pre_start = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  constexpr wchar_t kLeaf[] = L"oversized_probe.bin";
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, timeout_ms));
+
+  DWORD baseline = 0u;
+  ASSERT_TRUE(WaitForMountStartEventLogFence(
+      pre_start, env.session.info().mount_id, timeout_ms, &baseline, &ev_err))
+      << "mount_id=" << env.session.info().mount_id
+      << " err=" << fstest::core::FormatWin32Error(ev_err);
+
+  auto client_ok = std::make_shared<std::atomic<bool>>(false);
+  auto client_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(client_done->valid());
+
+  ScopedWorker client(timeout_ms);
+  {
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, timeout_ms);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->first_held.get());
+      env.st->hold_first = HoldFirstKind::kTargetCreate;
+    }
+    const std::wstring target = env.nt_prefix + kLeaf;
+    ASSERT_TRUE(client.Start([target, client_ok, client_done] {
+      auto opened = OpenNtObject(target, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 fstest::core::kShareAll,
+                                 fstest::nt::kFileSynchronousIoNonalert);
+      client_ok->store(opened.ok(), std::memory_order_release);
+      ::SetEvent(client_done->get());
+    }));
+    HANDLE waits[2] = {env.st->first_held.get(), client_done->get()};
+    ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, timeout_ms),
+              WAIT_OBJECT_0);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.first_ev = env.st->held_first_ev;
+      env.st->held_first_ev.reset();
+    }
+    ASSERT_TRUE(guard.first_ev.has_value());
+
+    // BufferLength (64) exceeds sizeof(EVENT_INFORMATION) - offsetof(Buffer)
+    // (8) on a matched IRP_MJ_CREATE, which ValidateMatchedReplyPayloadLocked
+    // validates as carrying inline Buffer bytes.
+    EVENT_INFORMATION bad{};
+    bad.StructSize = static_cast<ULONG>(sizeof(bad));
+    bad.SerialNumber = guard.first_ev->serial;
+    bad.Context = guard.first_ev->context;
+    bad.Status = STATUS_SUCCESS;
+    bad.BufferLength = 64u;
+    std::vector<uint8_t> payload(sizeof(bad), 0u);
+    std::memcpy(payload.data(), &bad, sizeof(bad));
+
+    env.st->expect_unmount.store(true, std::memory_order_release);
+    const FsctlOutcome res =
+        SendReplyBatchBuffer(env.reply_disk->get(), payload, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+    // Deferred unmount (or ReleaseAndExpectClean below) cancels the
+    // still-queued IRP_MJ_CREATE without sending a second reply.
+    guard.first_ev.reset();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(timeout_ms, /*require_primary_release=*/false));
+  ASSERT_TRUE(client.Join(timeout_ms));
+  EXPECT_FALSE(client_ok->load(std::memory_order_acquire));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectSystemEventLogBatchError(
+      baseline, L"Full EVENT_INFORMATION size too large for passed-in buffer.",
+      timeout_ms));
+}
+
+TEST(DokanEventResultSuite,
+     MalformedReplyBatchLogsSpecificReasonAtPassiveLevel) {
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr ULONG kUnmatchedSerial1 = 0x7FFFFF01u;
+  constexpr ULONG kUnmatchedSerial2 = 0x7FFFFF02u;
+  constexpr ULONG kFrameSize = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
+
+  EVENT_INFORMATION valid1{};
+  valid1.StructSize = kFrameSize;
+  valid1.SerialNumber = kUnmatchedSerial1;
+
+  EVENT_INFORMATION valid2{};
+  valid2.StructSize = kFrameSize;
+  valid2.SerialNumber = kUnmatchedSerial2;
+
+  // Frame 0 has a valid StructSize and non-zero SerialNumber, so
+  // DokanParsePullInput either accepts it (for frame-1 violations) or forwards
+  // its Truncated/BatchDisabled step status (sys/fscontrol.c) to
+  // CollectReplyBatchLocked. Note that truncated_trailing_entry hits
+  // DokanCoreReplyStepTruncated on frame 0 rather than the defensive
+  // remaining < MinHeaderSize guard in CollectReplyBatchLocked.
+  std::vector<uint8_t> truncated(sizeof(valid1) + 4u, 0u);
+  std::memcpy(truncated.data(), &valid1, sizeof(valid1));
+
+  EVENT_INFORMATION bad_size = valid2;
+  bad_size.StructSize = static_cast<ULONG>(kBatchReplyHeaderBytes - 1u);
+
+  EVENT_INFORMATION zero_serial = valid2;
+  zero_serial.SerialNumber = 0u;
+
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "truncated_trailing_entry", DOKAN_EVENT_ALLOW_IPC_BATCHING, truncated,
+      L"Truncated EVENT_INFORMATION entry in batch.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "invalid_struct_size", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, bad_size),
+      L"Invalid EVENT_INFORMATION StructSize in batch.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "zero_serial", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, zero_serial),
+      L"Reply batch has zero or unsorted serial number.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "unsorted_serial", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid2, valid1),
+      L"Reply batch has zero or unsorted serial number.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "batch_disabled", /*event_flags=*/0u,
+      PackTwoRawReplyHeaders(valid1, valid2),
+      L"Unexpected batch reply with batching flagged off.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunOversizedMatchedPayloadLogCase(timeout_ms));
 }
 
 }  // namespace

@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
+#include "harness/event_log_helpers.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/notify_helpers.h"
@@ -6053,136 +6054,24 @@ TEST(PagingAndFcbLockSuite, RenameOverGcQueuedTargetEvictsImmediately) {
   slot_guard.Disarm();
 }
 
-struct ScopedEventLog {
-  HANDLE handle = nullptr;
-  explicit ScopedEventLog(HANDLE h) noexcept : handle(h) {}
-  ~ScopedEventLog() {
-    if (handle != nullptr) {
-      ::CloseEventLog(handle);
-    }
-  }
-  ScopedEventLog(const ScopedEventLog &) = delete;
-  ScopedEventLog &operator=(const ScopedEventLog &) = delete;
-};
-
-bool ReadEventLogChunk(HANDLE log, std::vector<uint8_t> *buf,
-                       DWORD *bytes_read_out, bool *eof_out) {
-  *bytes_read_out = 0;
-  *eof_out = false;
-  constexpr DWORD kFlags = EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ;
-  DWORD min_needed = 0;
-  if (::ReadEventLogW(log, kFlags, 0, buf->data(),
-                      static_cast<DWORD>(buf->size()), bytes_read_out,
-                      &min_needed) != FALSE) {
-    return true;
-  }
-  const DWORD err = ::GetLastError();
-  if (err == ERROR_HANDLE_EOF) {
-    *eof_out = true;
-    return true;
-  }
-  if (err != ERROR_INSUFFICIENT_BUFFER || min_needed == 0u) {
-    return false;
-  }
-  buf->resize(min_needed);
-  return ::ReadEventLogW(log, kFlags, 0, buf->data(),
-                         static_cast<DWORD>(buf->size()), bytes_read_out,
-                         &min_needed) != FALSE;
-}
-
-bool QueryLatestSystemEventRecord(DWORD *record_out, DWORD *error_out) {
-  *record_out = 0;
-  ScopedEventLog log(::OpenEventLogW(nullptr, L"System"));
-  if (log.handle == nullptr) {
-    *error_out = ::GetLastError();
-    return false;
-  }
-  std::vector<uint8_t> buf(64u * 1024u, 0u);
-  DWORD bytes_read = 0;
-  bool eof = false;
-  if (!ReadEventLogChunk(log.handle, &buf, &bytes_read, &eof)) {
-    *error_out = ::GetLastError();
-    return false;
-  }
-  if (!eof && bytes_read >= sizeof(EVENTLOGRECORD)) {
-    EVENTLOGRECORD rec{};
-    std::memcpy(&rec, buf.data(), sizeof(rec));
-    *record_out = rec.RecordNumber;
-  }
-  return true;
-}
-
-void InspectEventLogRecordStrings(const uint8_t *rec_bytes,
-                                  const EVENTLOGRECORD &rec, bool *saw_no_name,
-                                  bool *saw_leaked_name) {
-  if (rec.NumStrings == 0 || rec.StringOffset < sizeof(EVENTLOGRECORD) ||
-      rec.StringOffset >= rec.Length) {
-    return;
-  }
+bool ScanSystemEventLogForLockWarn(DWORD after_record, bool *saw_no_name,
+                                   bool *saw_leaked_name, DWORD *error_out) {
   constexpr std::wstring_view kNoNamePrefix =
       L"Stuck trying to lock \"<no name>\"";
   constexpr std::wstring_view kWarnPrefix = L"Stuck trying to lock \"";
   constexpr std::wstring_view kTestNameMarker = L"lock_warn_";
-  const size_t avail_bytes = rec.Length - rec.StringOffset;
-  const size_t avail_chars = avail_bytes / sizeof(wchar_t);
-  if (avail_chars == 0u) {
-    return;
-  }
-  std::wstring slab(avail_chars, L'\0');
-  std::memcpy(slab.data(), rec_bytes + rec.StringOffset,
-              avail_chars * sizeof(wchar_t));
-  size_t pos = 0;
-  for (WORD i = 0; i < rec.NumStrings && pos < slab.size(); ++i) {
-    const size_t nul = slab.find(L'\0', pos);
-    const size_t end = (nul == std::wstring::npos) ? slab.size() : nul;
-    const std::wstring_view str(slab.data() + pos, end - pos);
-    if (str.find(kNoNamePrefix) != std::wstring_view::npos) {
-      *saw_no_name = true;
-    }
-    if (str.find(kWarnPrefix) != std::wstring_view::npos &&
-        str.find(kTestNameMarker) != std::wstring_view::npos) {
-      *saw_leaked_name = true;
-    }
-    pos = (nul == std::wstring::npos) ? slab.size() : (nul + 1u);
-  }
-}
-
-bool ScanSystemEventLogForLockWarn(DWORD after_record, bool *saw_no_name,
-                                   bool *saw_leaked_name, DWORD *error_out) {
-  *error_out = ERROR_SUCCESS;
-  ScopedEventLog log(::OpenEventLogW(nullptr, L"System"));
-  if (log.handle == nullptr) {
-    *error_out = ::GetLastError();
-    return false;
-  }
-  std::vector<uint8_t> buf(64u * 1024u, 0u);
-  for (;;) {
-    DWORD bytes_read = 0;
-    bool eof = false;
-    if (!ReadEventLogChunk(log.handle, &buf, &bytes_read, &eof)) {
-      *error_out = ::GetLastError();
-      return false;
-    }
-    if (eof || bytes_read == 0u) {
-      return true;
-    }
-    size_t offset = 0;
-    while (offset + sizeof(EVENTLOGRECORD) <= bytes_read) {
-      EVENTLOGRECORD rec{};
-      std::memcpy(&rec, buf.data() + offset, sizeof(rec));
-      if (rec.Length < sizeof(EVENTLOGRECORD) ||
-          rec.Length > bytes_read - offset) {
-        *error_out = ERROR_INVALID_DATA;
-        return false;
-      }
-      if (rec.RecordNumber <= after_record) {
-        return true;
-      }
-      InspectEventLogRecordStrings(buf.data() + offset, rec, saw_no_name,
-                                   saw_leaked_name);
-      offset += rec.Length;
-    }
-  }
+  return ScanSystemEventLogStringsAfter(
+      after_record,
+      [&](const EVENTLOGRECORD &, std::wstring_view str) {
+        if (str.find(kNoNamePrefix) != std::wstring_view::npos) {
+          *saw_no_name = true;
+        }
+        if (str.find(kWarnPrefix) != std::wstring_view::npos &&
+            str.find(kTestNameMarker) != std::wstring_view::npos) {
+          *saw_leaked_name = true;
+        }
+      },
+      error_out);
 }
 
 FsctlOutcome SendHeldStdInfoReply(HANDLE disk, const HeldRawEvent &held,

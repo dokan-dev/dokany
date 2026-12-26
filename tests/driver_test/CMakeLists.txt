@@ -51,6 +51,7 @@ set(DRIVER_TEST_HARNESS_SOURCES
     src/harness/baseline_runner.cpp
     src/harness/controllable_fs.cpp
     src/harness/dokan_loader.cpp
+    src/harness/event_log_helpers.cpp
     src/harness/gate.cpp
     src/harness/mount_allocator.cpp
     src/harness/notify_helpers.cpp

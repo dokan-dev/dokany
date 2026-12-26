@@ -1429,10 +1429,13 @@ static PIRP_ENTRY FindPendingIrpBySerialLocked(__in PLIST_ENTRY ListHead,
 
 typedef struct _DOKAN_REPLY_BATCH_LISTS {
   LIST_ENTRY PagingList;
+  LIST_ENTRY LockFreeQueryList;
   LIST_ENTRY CompleteList;
   LIST_ENTRY ForceCancelList;
   LIST_ENTRY OrphanCommitList;
   LIST_ENTRY OrphanDiscardList;
+  BOOLEAN HasSizePublishingQuery;
+  ULONG LastSizeQuerySerial;
 } DOKAN_REPLY_BATCH_LISTS, *PDOKAN_REPLY_BATCH_LISTS;
 
 // Matches DokanConsumePendingRenameContext and dokan/setfile.c: only exact
@@ -1487,6 +1490,71 @@ static VOID DokanReconcileCancelingPosixRenameLocked(
   DokanRouteOrphanPosixRenameLocked(pending, EventInfo->Status, Lists);
 }
 
+// Returns TRUE for matched IRP_MJ_QUERY_INFORMATION replies whose completion
+// and DokanCancelPendingIrp paths acquire no FCB/VCB ERESOURCE, so
+// DokanCompleteIrp can drain them in LockFreeQueryList (strictly after
+// PagingList, and before ForceCancelList and CompleteList) -- for example,
+// FileStandardInformation issued by NtCreateSection -> FsRtlGetFileSize while
+// holding Fcb->MainResource exclusively. Keeping PagingList separate ensures a
+// synchronous non-paging post-operation callback from an upper filter cannot
+// stall a later paging I/O reply in the same batch. FileStandardInformation and
+// FileNetworkOpenInformation acquire only leaf Fcb->SizeLock (plus leaf
+// g_DokanLogEntryList.Resource when driver log caching is enabled, matching
+// paging I/O).
+//
+// Keep this an explicit allowlist of the user-mode-served query classes
+// verified in DokanCompleteQueryInformation (sys/fileinfo.c). Never add
+// FileAllInformation (which acquires Fcb->MainResource via DokanFCBLockRO) or
+// any class whose completion or cancellation acquires an FCB/VCB ERESOURCE.
+static BOOLEAN DokanIsLockFreeQueryInfoIrp(
+    __in const IO_STACK_LOCATION *IrpSp) {
+  if (IrpSp->MajorFunction != IRP_MJ_QUERY_INFORMATION) {
+    return FALSE;
+  }
+  switch (IrpSp->Parameters.QueryFile.FileInformationClass) {
+    case FileBasicInformation:
+    case FileStandardInformation:
+    case FileInternalInformation:
+    case FileEaInformation:
+    case FileStreamInformation:
+    case FileNetworkOpenInformation:
+    case FileAttributeTagInformation:
+    case FileStandardLinkInformation:
+    case FileIdInformation:
+    case FileStatInformation:
+    case FileStatLxInformation:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+static BOOLEAN DokanIsSizePublishingQueryReply(
+    __in FILE_INFORMATION_CLASS InfoClass,
+    __in const EVENT_INFORMATION *EventInfo) {
+  if (!NT_SUCCESS(EventInfo->Status) || EventInfo->Status == STATUS_PENDING) {
+    return FALSE;
+  }
+  return (BOOLEAN)(InfoClass == FileStandardInformation ||
+                   InfoClass == FileNetworkOpenInformation);
+}
+
+// Tracks the highest serial number of a promoted, successful query reply whose
+// completion invokes DokanPublishQueryFileSizes (sys/fileinfo.c). Because
+// CollectReplyBatchLocked walks frames in non-decreasing unsigned SerialNumber
+// order, overwriting LastSizeQuerySerial records the batch maximum.
+static VOID RecordSizePublishingQueryLocked(
+    __in FILE_INFORMATION_CLASS InfoClass, __in ULONG SerialNumber,
+    __in const EVENT_INFORMATION *EventInfo,
+    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
+  if (DokanIsSizePublishingQueryReply(InfoClass, EventInfo)) {
+    ASSERT(!Lists->HasSizePublishingQuery ||
+           SerialNumber >= Lists->LastSizeQuerySerial);
+    Lists->HasSizePublishingQuery = TRUE;
+    Lists->LastSizeQuerySerial = SerialNumber;
+  }
+}
+
 static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
                                    __in PEVENT_INFORMATION EventInfo,
                                    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
@@ -1514,55 +1582,102 @@ static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
     IrpEntry->RequestContext.Irp->Tail.Overlay
         .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
     IrpEntry->EventInfo = EventInfo;
-    if (DokanIsPagingIoIrp(IrpEntry)) {
+    const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
+    if (irpSp != NULL && DokanIsPagingIoIrp(IrpEntry)) {
       InsertTailList(&Lists->PagingList, &IrpEntry->ListEntry);
+    } else if (irpSp != NULL && DokanIsLockFreeQueryInfoIrp(irpSp)) {
+      InsertTailList(&Lists->LockFreeQueryList, &IrpEntry->ListEntry);
+      RecordSizePublishingQueryLocked(
+          irpSp->Parameters.QueryFile.FileInformationClass,
+          IrpEntry->SerialNumber, EventInfo, Lists);
     } else {
       InsertTailList(&Lists->CompleteList, &IrpEntry->ListEntry);
     }
   }
 }
 
-static NTSTATUS LogReplyStepError(
-    __in PDOKAN_LOGGER Logger, __in DOKAN_CORE_REPLY_STEP_STATUS StepStatus) {
+typedef enum _DOKAN_REPLY_BATCH_ERROR {
+  DokanReplyBatchErrorNone = 0,
+  DokanReplyBatchErrorTruncated,
+  DokanReplyBatchErrorInvalidSize,
+  DokanReplyBatchErrorBatchDisabled,
+  DokanReplyBatchErrorInvalidSerial,
+  DokanReplyBatchErrorInvalidEntry,
+  DokanReplyBatchErrorPayloadTooLarge,
+} DOKAN_REPLY_BATCH_ERROR,
+    *PDOKAN_REPLY_BATCH_ERROR;
+
+static DOKAN_REPLY_BATCH_ERROR MapReplyStepError(
+    __in DOKAN_CORE_REPLY_STEP_STATUS StepStatus) {
   switch (StepStatus) {
     case DokanCoreReplyStepTruncated:
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Truncated EVENT_INFORMATION entry in batch.");
+      return DokanReplyBatchErrorTruncated;
     case DokanCoreReplyStepInvalidSize:
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Invalid EVENT_INFORMATION StructSize in batch.");
+      return DokanReplyBatchErrorInvalidSize;
     case DokanCoreReplyStepBatchDisabled:
-      return DokanLogError(
-          Logger, STATUS_INVALID_PARAMETER,
-          L"Unexpected batch reply with batching flagged off.");
+      return DokanReplyBatchErrorBatchDisabled;
     case DokanCoreReplyStepInvalidSerial:
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Reply batch has zero or unsorted serial number.");
+      return DokanReplyBatchErrorInvalidSerial;
     default:
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Invalid EVENT_INFORMATION entry in batch.");
+      return DokanReplyBatchErrorInvalidEntry;
   }
 }
 
-static NTSTATUS CollectReplyBatchLocked(__in PDOKAN_LOGGER Logger,
-                                        __in PDokanDCB Dcb, __in PCHAR Buffer,
-                                        __in ULONG BufferLength,
-                                        __in ULONG MinHeaderSize,
-                                        __inout PDOKAN_REPLY_BATCH_LISTS Lists,
-                                        __out PBOOLEAN BadUsageByCaller) {
+static VOID LogReplyBatchError(__in PDOKAN_LOGGER Logger,
+                               __in DOKAN_REPLY_BATCH_ERROR BatchError) {
+  switch (BatchError) {
+    case DokanReplyBatchErrorNone:
+      return;
+    case DokanReplyBatchErrorTruncated:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Truncated EVENT_INFORMATION entry in batch.");
+      return;
+    case DokanReplyBatchErrorInvalidSize:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Invalid EVENT_INFORMATION StructSize in batch.");
+      return;
+    case DokanReplyBatchErrorBatchDisabled:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Unexpected batch reply with batching flagged off.");
+      return;
+    case DokanReplyBatchErrorInvalidSerial:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Reply batch has zero or unsorted serial number.");
+      return;
+    case DokanReplyBatchErrorInvalidEntry:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Invalid EVENT_INFORMATION entry in batch.");
+      return;
+    case DokanReplyBatchErrorPayloadTooLarge:
+      DokanLogError(
+          Logger, STATUS_INVALID_PARAMETER,
+          L"Full EVENT_INFORMATION size too large for passed-in buffer.");
+      return;
+    default:
+      ASSERT(FALSE);
+      return;
+  }
+}
+
+static NTSTATUS CollectReplyBatchLocked(
+    __in PDokanDCB Dcb, __in PCHAR Buffer, __in ULONG BufferLength,
+    __in ULONG MinHeaderSize, __inout PDOKAN_REPLY_BATCH_LISTS Lists,
+    __out PBOOLEAN BadUsageByCaller,
+    __out PDOKAN_REPLY_BATCH_ERROR BatchError) {
   PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
   PENDING_IRP_SCAN scan;
   InitPendingIrpScanLocked(listHead, &scan);
   ULONG offset = 0;
   ULONG lastSerialNumber = 0;
   *BadUsageByCaller = FALSE;
+  *BatchError = DokanReplyBatchErrorNone;
 
   while (offset < BufferLength) {
     ULONG remaining = BufferLength - offset;
     if (remaining < MinHeaderSize) {
       *BadUsageByCaller = TRUE;
-      return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                           L"Truncated EVENT_INFORMATION entry in batch.");
+      *BatchError = DokanReplyBatchErrorTruncated;
+      return STATUS_INVALID_PARAMETER;
     }
     PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)(Buffer + offset);
     uint32_t nextOffset = offset;
@@ -1572,7 +1687,8 @@ static NTSTATUS CollectReplyBatchLocked(__in PDOKAN_LOGGER Logger,
         /*allow_zero_sentinel=*/false, &nextOffset);
     if (stepStatus != DokanCoreReplyStepOk) {
       *BadUsageByCaller = TRUE;
-      return LogReplyStepError(Logger, stepStatus);
+      *BatchError = MapReplyStepError(stepStatus);
+      return STATUS_INVALID_PARAMETER;
     }
     lastSerialNumber = eventInfo->SerialNumber;
 
@@ -1582,9 +1698,8 @@ static NTSTATUS CollectReplyBatchLocked(__in PDOKAN_LOGGER Logger,
       if (!ValidateMatchedReplyPayloadLocked(irpEntry, eventInfo,
                                              MinHeaderSize)) {
         *BadUsageByCaller = TRUE;
-        return DokanLogError(
-            Logger, STATUS_INVALID_PARAMETER,
-            L"Full EVENT_INFORMATION size too large for passed-in buffer.");
+        *BatchError = DokanReplyBatchErrorPayloadTooLarge;
+        return STATUS_INVALID_PARAMETER;
       }
       PLIST_ENTRY next = irpEntry->ListEntry.Flink;
       if (scan.Stop == &irpEntry->ListEntry) {
@@ -1602,6 +1717,497 @@ static NTSTATUS CollectReplyBatchLocked(__in PDOKAN_LOGGER Logger,
   return STATUS_SUCCESS;
 }
 
+static VOID DrainLockFreeReplyList(__in PREQUEST_CONTEXT RequestContext,
+                                   __inout PLIST_ENTRY ListHead,
+                                   __inout PNTSTATUS Result) {
+  while (!IsListEmpty(ListHead)) {
+    PLIST_ENTRY entry = RemoveHeadList(ListHead);
+    PIRP_ENTRY irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
+      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
+      DokanFreeIrpEntry(irpEntry);
+      *Result = STATUS_NO_SUCH_DEVICE;
+    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                                       irpEntry->EventInfo)) {
+      DokanFreeIrpEntry(irpEntry);
+    }
+  }
+}
+
+#define DOKAN_SIZE_BARRIER_STACK_SLOTS 32u
+#define DOKAN_SIZE_BARRIER_STACK_MAX (DOKAN_SIZE_BARRIER_STACK_SLOTS / 2u)
+#define DOKAN_SIZE_BARRIER_MAX_CAPACITY (1u << 20)
+// PendingOverwriteCount is a signed LONG (at most MAXLONG == 0x7FFFFFFF), so
+// bit 31 of OverwriteState records an earlier successful IRP_MJ_CREATE in the
+// same batch that sets DOKAN_FILE_DIRECTORY (sys/create.c) while keeping
+// DOKAN_SIZE_BARRIER_SLOT 16 bytes on 64-bit targets.
+#define DOKAN_SIZE_BARRIER_RELEASE_MASK 0x7FFFFFFFu
+#define DOKAN_SIZE_BARRIER_DIR_FLAG 0x80000000u
+
+#define DOKAN_SIZE_EFFECT_NONE 0u
+#define DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE 1u
+#define DOKAN_SIZE_EFFECT_MARK_DIR 2u
+#define DOKAN_SIZE_EFFECT_BARRIER 4u
+
+typedef struct _DOKAN_SIZE_BARRIER_SLOT {
+  const DokanFCB *Fcb;
+  // 0 means no SizeEpoch-bumping barrier seen yet (valid batch serials are
+  // strictly non-zero per DokanCoreStepReplyBatch).
+  ULONG MinSerial;
+  ULONG OverwriteState;
+} DOKAN_SIZE_BARRIER_SLOT, *PDOKAN_SIZE_BARRIER_SLOT;
+
+_Static_assert(sizeof(DOKAN_SIZE_BARRIER_SLOT) == 16u,
+               "DOKAN_SIZE_BARRIER_SLOT must stay 16 bytes on 64-bit targets");
+
+static const DokanCCB *DokanGetIrpEntryCcb(__in const IRP_ENTRY *IrpEntry) {
+  const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
+  const FILE_OBJECT *fileObject = irpSp != NULL ? irpSp->FileObject : NULL;
+  return fileObject != NULL ? (const DokanCCB *)fileObject->FsContext2 : NULL;
+}
+
+// Mirrors DokanCompleteQueryInformation / DokanCompleteFileAllInformation /
+// DokanPublishQueryFileSizes (sys/fileinfo.c) to detect an earlier
+// FileAllInformation reply that will change cached sizes and bump SizeEpoch
+// (for example, [FileAll_A(4096), W_A(8192), Q_A(8192)] when cached FileSize is
+// 16384, or [FileAll_A(1024), W_A(2048), Q_A(2048)] on the initial 4096
+// placeholder). Caller has already verified non-NULL Irp, IrpSp, EventInfo, and
+// NT_SUCCESS(Status) && Status != STATUS_PENDING.
+static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
+                                                 __in const DokanFCB *Fcb) {
+  const IRP *irp = IrpEntry->RequestContext.Irp;
+  const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
+  const EVENT_INFORMATION *eventInfo = IrpEntry->EventInfo;
+  const ULONG headerBytes =
+      (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
+  if (irpSp->Parameters.QueryFile.FileInformationClass != FileAllInformation ||
+      irp->AssociatedIrp.SystemBuffer == NULL ||
+      irpSp->Parameters.QueryFile.Length < eventInfo->BufferLength ||
+      eventInfo->BufferLength < headerBytes) {
+    return FALSE;
+  }
+  if (IrpEntry->RequestContext.QuerySizeEpoch != DokanReadFcbSizeEpoch(Fcb)) {
+    return FALSE;
+  }
+  // ValidateMatchedReplyPayloadLocked already verified BufferLength fits within
+  // StructSize - FIELD_OFFSET(EVENT_INFORMATION, Buffer).
+  FILE_STANDARD_INFORMATION stdInfo;
+  const UCHAR *replyPayload =
+      (const UCHAR *)eventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  RtlCopyMemory(
+      &stdInfo,
+      replyPayload + FIELD_OFFSET(FILE_ALL_INFORMATION, StandardInformation),
+      sizeof(stdInfo));
+  if (stdInfo.AllocationSize.QuadPart < 0 || stdInfo.EndOfFile.QuadPart < 0) {
+    return FALSE;
+  }
+  const LONG64 cachedAlloc =
+      ReadAcquire64(&Fcb->AdvancedFCBHeader.AllocationSize.QuadPart);
+  return (BOOLEAN)(cachedAlloc != stdInfo.AllocationSize.QuadPart ||
+                   DokanReadFcbFileSize(Fcb) != stdInfo.EndOfFile.QuadPart);
+}
+
+// Mirrors DokanCompleteCreate, DokanCoreNormalizeCreateReply,
+// DokanFinalizeSuccessfulCreate, and
+// DokanHandleCreateCompletionMetadataAndNotify (sys/create.c,
+// sys/core/create_rules.c). Only exact STATUS_SUCCESS survives
+// DokanCoreNormalizeCreateReply as NT_SUCCESS (all non-zero NT_SUCCESS codes
+// are rewritten to STATUS_INVALID_PARAMETER). Reading
+// Ccb->PendingOverwriteCounted is race-free here because the IRP is detached
+// from PendingIrp with its cancel routine cleared and !ForcedCanceled, so only
+// our subsequent DokanCompleteCreate call can clear it.
+static ULONG DokanClassifyCreateSizeEffect(
+    __in const IO_STACK_LOCATION *IrpSp,
+    __in const EVENT_INFORMATION *EventInfo, __in const DokanCCB *Ccb,
+    __in const DokanFCB *Fcb, __in BOOLEAN AlreadyMarkedDir) {
+  const ULONG releaseFlag = Ccb->PendingOverwriteCounted
+                                ? DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE
+                                : DOKAN_SIZE_EFFECT_NONE;
+  if (EventInfo->Status != STATUS_SUCCESS) {
+    return releaseFlag;
+  }
+  const ULONG options = IrpSp->Parameters.Create.Options;
+  const BOOLEAN setsDir = (BOOLEAN)((options & FILE_DIRECTORY_FILE) != 0 ||
+                                    (EventInfo->Operation.Create.Flags &
+                                     DOKAN_FILE_DIRECTORY) != 0);
+  const BOOLEAN wasDir =
+      (BOOLEAN)(AlreadyMarkedDir ||
+                DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);
+  // DokanFinalizeSuccessfulCreate sets DOKAN_FILE_DIRECTORY before checking
+  // SL_OPEN_TARGET_DIRECTORY. Only record a 0 -> 1 transition so opens of
+  // already-known directories do not occupy a barrier-table slot.
+  if (setsDir || wasDir) {
+    return releaseFlag |
+           ((setsDir && !wasDir) ? DOKAN_SIZE_EFFECT_MARK_DIR : 0u);
+  }
+  if (BooleanFlagOn(IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
+    return releaseFlag;
+  }
+  const ULONG origDisposition = (options >> 24) & 0xFFu;
+  const ULONG createInfo = EventInfo->Operation.Create.Information;
+  const BOOLEAN isOverwritten =
+      (BOOLEAN)((origDisposition == FILE_OVERWRITE ||
+                 origDisposition == FILE_OVERWRITE_IF) &&
+                createInfo == FILE_OVERWRITTEN);
+  const BOOLEAN isSuperseded = (BOOLEAN)(origDisposition == FILE_SUPERSEDE &&
+                                         createInfo == FILE_SUPERSEDED);
+  if (isOverwritten || isSuperseded) {
+    return DOKAN_SIZE_EFFECT_BARRIER;
+  }
+  return releaseFlag;
+}
+
+// Classifies a matched CompleteList entry (with non-NULL Irp, IrpSp, EventInfo,
+// Ccb, and Fcb) across all five DokanBumpFcbSizeEpochLocked call sites in sys/
+// and both PendingOverwriteCount holders (DOKAN_PENDING_TRUNCATE_COUNTED and
+// Ccb->PendingOverwriteCounted). OverwriteState carries earlier non-bumping
+// reservation releases and 0 -> 1 DOKAN_FILE_DIRECTORY transitions on Fcb from
+// earlier entries in the same batch, so a covered write after a failed
+// resize/overwrite is not misclassified as bumping SizeEpoch.
+static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
+                                          __in const DokanCCB *Ccb,
+                                          __in const DokanFCB *Fcb,
+                                          __in ULONG OverwriteState) {
+  const IRP *irp = IrpEntry->RequestContext.Irp;
+  const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
+  const EVENT_INFORMATION *eventInfo = IrpEntry->EventInfo;
+  const NTSTATUS status = eventInfo->Status;
+  const BOOLEAN succeeded =
+      (BOOLEAN)(NT_SUCCESS(status) && status != STATUS_PENDING);
+  switch (irpSp->MajorFunction) {
+    case IRP_MJ_CREATE:
+      return DokanClassifyCreateSizeEffect(
+          irpSp, eventInfo, Ccb, Fcb,
+          (BOOLEAN)((OverwriteState & DOKAN_SIZE_BARRIER_DIR_FLAG) != 0));
+    case IRP_MJ_SET_INFORMATION: {
+      const FILE_INFORMATION_CLASS infoClass =
+          irpSp->Parameters.SetFile.FileInformationClass;
+      if (succeeded && (irp->Flags & IRP_PAGING_IO) == 0 &&
+          (infoClass == FileEndOfFileInformation ||
+           infoClass == FileAllocationInformation)) {
+        return DOKAN_SIZE_EFFECT_BARRIER;
+      }
+      return BooleanFlagOn(IrpEntry->RequestContext.Flags,
+                           DOKAN_PENDING_TRUNCATE_COUNTED)
+                 ? DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE
+                 : DOKAN_SIZE_EFFECT_NONE;
+    }
+    case IRP_MJ_WRITE: {
+      if (!succeeded || (irp->Flags & IRP_PAGING_IO) != 0) {
+        return DOKAN_SIZE_EFFECT_NONE;
+      }
+      const LONG pending = ReadAcquire(&Fcb->PendingOverwriteCount);
+      const ULONG released = OverwriteState & DOKAN_SIZE_BARRIER_RELEASE_MASK;
+      const BOOLEAN hasRemainingOverwrite =
+          (BOOLEAN)(pending > 0 && (ULONG)pending > released);
+      const LONG64 writeEnd =
+          eventInfo->Operation.Write.CurrentByteOffset.QuadPart;
+      if ((eventInfo->BufferLength > 0 && hasRemainingOverwrite) ||
+          DokanReadFcbFileSize(Fcb) < writeEnd) {
+        return DOKAN_SIZE_EFFECT_BARRIER;
+      }
+      return DOKAN_SIZE_EFFECT_NONE;
+    }
+    case IRP_MJ_QUERY_INFORMATION:
+      if (succeeded && DokanFileAllReplyMayBumpSizeEpoch(IrpEntry, Fcb)) {
+        return DOKAN_SIZE_EFFECT_BARRIER;
+      }
+      return DOKAN_SIZE_EFFECT_NONE;
+    default:
+      return DOKAN_SIZE_EFFECT_NONE;
+  }
+}
+
+static ULONG DokanAdvanceOverwriteState(__in ULONG State, __in ULONG Effect) {
+  ULONG released = State & DOKAN_SIZE_BARRIER_RELEASE_MASK;
+  if ((Effect & DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE) != 0 &&
+      released < DOKAN_SIZE_BARRIER_RELEASE_MASK) {
+    ++released;
+  }
+  ULONG dirFlag = State & DOKAN_SIZE_BARRIER_DIR_FLAG;
+  if ((Effect & DOKAN_SIZE_EFFECT_MARK_DIR) != 0) {
+    dirFlag = DOKAN_SIZE_BARRIER_DIR_FLAG;
+  }
+  return dirFlag | released;
+}
+
+static ULONG DokanHashFcbSlot(__in const DokanFCB *Fcb, __in ULONG Mask) {
+  ULONG64 v = (ULONG64)(ULONG_PTR)Fcb >> 4;
+  v *= 0x9E3779B97F4A7C15ULL;
+  return (ULONG)(v >> 32) & Mask;
+}
+
+static PDOKAN_SIZE_BARRIER_SLOT DokanFindSizeBarrierSlot(
+    _In_reads_(Capacity) PDOKAN_SIZE_BARRIER_SLOT Slots, __in ULONG Capacity,
+    __in const DokanFCB *Fcb) {
+  const ULONG mask = Capacity - 1u;
+  const ULONG start = DokanHashFcbSlot(Fcb, mask);
+  for (ULONG i = 0; i < Capacity; ++i) {
+    const ULONG idx = (start + i) & mask;
+    if (Slots[idx].Fcb == NULL) {
+      return NULL;
+    }
+    if (Slots[idx].Fcb == Fcb) {
+      return &Slots[idx];
+    }
+  }
+  return NULL;
+}
+
+// Caller passes a power-of-two Capacity, guarantees Entry->Fcb is absent, and
+// keeps load factor <= 50% so linear probing always finds an empty slot in
+// expected O(1).
+static PDOKAN_SIZE_BARRIER_SLOT DokanInsertNewSizeBarrierSlot(
+    _Inout_updates_(Capacity) PDOKAN_SIZE_BARRIER_SLOT Slots,
+    __in ULONG Capacity, __in const DOKAN_SIZE_BARRIER_SLOT *Entry,
+    __inout PULONG UsedCount) {
+  const ULONG mask = Capacity - 1u;
+  const ULONG start = DokanHashFcbSlot(Entry->Fcb, mask);
+  for (ULONG i = 0; i < Capacity; ++i) {
+    const ULONG idx = (start + i) & mask;
+    if (Slots[idx].Fcb == NULL) {
+      Slots[idx] = *Entry;
+      ++(*UsedCount);
+      return &Slots[idx];
+    }
+  }
+  ASSERT(FALSE);
+  return NULL;
+}
+
+// Applies one CompleteList entry (walked in non-decreasing unsigned
+// SerialNumber order) to Slots. Returns FALSE without mutating Slots when a new
+// distinct FCB would exceed MaxUsed.
+static BOOLEAN DokanApplySizeBarrierEntry(__in const IRP_ENTRY *IrpEntry,
+                                          _Inout_updates_(Capacity)
+                                              PDOKAN_SIZE_BARRIER_SLOT Slots,
+                                          __in ULONG Capacity,
+                                          __in ULONG MaxUsed,
+                                          __inout PULONG UsedCount) {
+  if (IrpEntry->RequestContext.Irp == NULL ||
+      IrpEntry->RequestContext.IrpSp == NULL || IrpEntry->EventInfo == NULL) {
+    return TRUE;
+  }
+  const DokanCCB *ccb = DokanGetIrpEntryCcb(IrpEntry);
+  if (ccb == NULL || ccb->Fcb == NULL) {
+    return TRUE;
+  }
+  const DokanFCB *fcb = ccb->Fcb;
+  PDOKAN_SIZE_BARRIER_SLOT slot =
+      DokanFindSizeBarrierSlot(Slots, Capacity, fcb);
+  if (slot != NULL && slot->MinSerial != 0) {
+    // CompleteList is ordered by non-decreasing unsigned SerialNumber, so the
+    // first recorded barrier on this FCB already holds its minimum serial.
+    return TRUE;
+  }
+  const ULONG prevState = slot != NULL ? slot->OverwriteState : 0u;
+  const ULONG effect =
+      DokanClassifySizeEpochEffect(IrpEntry, ccb, fcb, prevState);
+  if (effect == DOKAN_SIZE_EFFECT_NONE) {
+    return TRUE;
+  }
+  if (slot == NULL) {
+    if (*UsedCount >= MaxUsed) {
+      return FALSE;
+    }
+    const DOKAN_SIZE_BARRIER_SLOT fresh = {fcb, 0u, 0u};
+    slot = DokanInsertNewSizeBarrierSlot(Slots, Capacity, &fresh, UsedCount);
+    if (slot == NULL) {
+      return FALSE;
+    }
+  }
+  if ((effect & DOKAN_SIZE_EFFECT_BARRIER) != 0) {
+    ASSERT(IrpEntry->SerialNumber != 0);
+    slot->MinSerial = IrpEntry->SerialNumber;
+  } else {
+    slot->OverwriteState =
+        DokanAdvanceOverwriteState(slot->OverwriteState, effect);
+  }
+  return TRUE;
+}
+
+static PLIST_ENTRY DokanCollectStackSizeBarriers(
+    __in const LIST_ENTRY *CompleteList, __in ULONG LastSizeQuerySerial,
+    _Inout_updates_(DOKAN_SIZE_BARRIER_STACK_SLOTS)
+        PDOKAN_SIZE_BARRIER_SLOT StackSlots,
+    __out PULONG UsedCount) {
+  *UsedCount = 0;
+  for (PLIST_ENTRY entry = CompleteList->Flink; entry != CompleteList;
+       entry = entry->Flink) {
+    const IRP_ENTRY *irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (irpEntry->SerialNumber >= LastSizeQuerySerial) {
+      break;
+    }
+    if (!DokanApplySizeBarrierEntry(irpEntry, StackSlots,
+                                    DOKAN_SIZE_BARRIER_STACK_SLOTS,
+                                    DOKAN_SIZE_BARRIER_STACK_MAX, UsedCount)) {
+      return entry;
+    }
+  }
+  return NULL;
+}
+
+// Promotes a full stack barrier table into a pool-backed power-of-two table
+// sized from the immutable count of remaining CompleteList entries before
+// LastSizeQuerySerial, guaranteeing load factor <= 50% even if concurrent
+// threads change cached FCB sizes. Copies MinSerial == 0 slots along with their
+// OverwriteState so earlier non-bumping releases remain accounted for. Returns
+// NULL on cap or allocation failure (caller falls back to a lock-free
+// PASSIVE_LEVEL scan).
+static PDOKAN_SIZE_BARRIER_SLOT DokanGrowSizeBarrierTable(
+    __in const LIST_ENTRY *CompleteList, __in PLIST_ENTRY OverflowEntry,
+    __in ULONG LastSizeQuerySerial,
+    _In_reads_(DOKAN_SIZE_BARRIER_STACK_SLOTS)
+        const DOKAN_SIZE_BARRIER_SLOT *StackSlots,
+    __out PULONG CapacityOut) {
+  *CapacityOut = 0;
+  const ULONG maxRemaining =
+      (DOKAN_SIZE_BARRIER_MAX_CAPACITY / 2u) - DOKAN_SIZE_BARRIER_STACK_MAX;
+  ULONG remaining = 0;
+  for (PLIST_ENTRY entry = OverflowEntry; entry != CompleteList;
+       entry = entry->Flink) {
+    const IRP_ENTRY *irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (irpEntry->SerialNumber >= LastSizeQuerySerial) {
+      break;
+    }
+    if (remaining >= maxRemaining) {
+      return NULL;
+    }
+    ++remaining;
+  }
+  const ULONG maxDistinct = DOKAN_SIZE_BARRIER_STACK_MAX + remaining;
+  ULONG capacity = DOKAN_SIZE_BARRIER_STACK_SLOTS * 2u;
+  while ((capacity / 2u) < maxDistinct) {
+    capacity <<= 1;
+  }
+  PDOKAN_SIZE_BARRIER_SLOT heapSlots = (PDOKAN_SIZE_BARRIER_SLOT)DokanAllocZero(
+      (SIZE_T)capacity * sizeof(DOKAN_SIZE_BARRIER_SLOT));
+  if (heapSlots == NULL) {
+    return NULL;
+  }
+  ULONG used = 0;
+  for (ULONG i = 0; i < DOKAN_SIZE_BARRIER_STACK_SLOTS; ++i) {
+    if (StackSlots[i].Fcb != NULL) {
+      (VOID) DokanInsertNewSizeBarrierSlot(heapSlots, capacity, &StackSlots[i],
+                                           &used);
+    }
+  }
+  for (PLIST_ENTRY entry = OverflowEntry; entry != CompleteList;
+       entry = entry->Flink) {
+    const IRP_ENTRY *irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (irpEntry->SerialNumber >= LastSizeQuerySerial) {
+      break;
+    }
+    if (!DokanApplySizeBarrierEntry(irpEntry, heapSlots, capacity,
+                                    capacity / 2u, &used)) {
+      ASSERT(FALSE);
+      DokanFree(heapSlots);
+      return NULL;
+    }
+  }
+  ASSERT(used <= capacity / 2u);
+  *CapacityOut = capacity;
+  return heapSlots;
+}
+
+static BOOLEAN DokanHasEarlierSizeBarrierScan(
+    __in const LIST_ENTRY *CompleteList, __in const DokanFCB *TargetFcb,
+    __in ULONG QuerySerial) {
+  ULONG overwriteState = 0u;
+  for (PLIST_ENTRY entry = CompleteList->Flink; entry != CompleteList;
+       entry = entry->Flink) {
+    const IRP_ENTRY *irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (irpEntry->SerialNumber >= QuerySerial) {
+      break;
+    }
+    if (irpEntry->RequestContext.Irp == NULL ||
+        irpEntry->RequestContext.IrpSp == NULL || irpEntry->EventInfo == NULL) {
+      continue;
+    }
+    const DokanCCB *ccb = DokanGetIrpEntryCcb(irpEntry);
+    if (ccb == NULL || ccb->Fcb != TargetFcb) {
+      continue;
+    }
+    const ULONG effect =
+        DokanClassifySizeEpochEffect(irpEntry, ccb, TargetFcb, overwriteState);
+    if ((effect & DOKAN_SIZE_EFFECT_BARRIER) != 0) {
+      return TRUE;
+    }
+    overwriteState = DokanAdvanceOverwriteState(overwriteState, effect);
+  }
+  return FALSE;
+}
+
+// Suppresses cache publication (never the returned SystemBuffer payload) only
+// for each promoted size-publishing query Q in LockFreeQueryList that overtakes
+// an earlier SizeEpoch-bumping entry E in CompleteList on the same FCB
+// (serial(E) < serial(Q)). Decrementing Q's own QuerySizeEpoch via unsigned
+// subtraction (matching DokanBumpFcbSizeEpochLocked; Fcb->SizeEpoch starts at 0
+// and only increments by 1) makes DokanPublishQueryFileSizes skip caching Q
+// without mutating Fcb->SizeEpoch or acquiring Fcb->SizeLock. Earlier queries
+// (such as Q1_A or FileAll_A in [Q1_A(16384), W_A(8192), Q2_B]) and unrelated
+// FCBs still publish normally, while [W_A(8192), Q_A(8192)] still advances
+// FileSize and emits FILE_NOTIFY_CHANGE_SIZE. Separate cross-IOCTL races remain
+// outside single-batch ordering.
+static DECLSPEC_NOINLINE VOID DokanSuppressOvertakingSizeQueries(
+    __in const LIST_ENTRY *CompleteList,
+    __in const LIST_ENTRY *LockFreeQueryList, __in ULONG LastSizeQuerySerial) {
+  DOKAN_SIZE_BARRIER_SLOT stackSlots[DOKAN_SIZE_BARRIER_STACK_SLOTS];
+  RtlZeroMemory(stackSlots, sizeof(stackSlots));
+  ULONG stackUsed = 0;
+  PLIST_ENTRY overflowEntry = DokanCollectStackSizeBarriers(
+      CompleteList, LastSizeQuerySerial, stackSlots, &stackUsed);
+  if (stackUsed == 0) {
+    return;
+  }
+
+  PDOKAN_SIZE_BARRIER_SLOT slots = stackSlots;
+  ULONG capacity = DOKAN_SIZE_BARRIER_STACK_SLOTS;
+  PDOKAN_SIZE_BARRIER_SLOT heapSlots = NULL;
+  if (overflowEntry != NULL) {
+    heapSlots =
+        DokanGrowSizeBarrierTable(CompleteList, overflowEntry,
+                                  LastSizeQuerySerial, stackSlots, &capacity);
+    slots = heapSlots;
+  }
+
+  for (PLIST_ENTRY entry = LockFreeQueryList->Flink; entry != LockFreeQueryList;
+       entry = entry->Flink) {
+    PIRP_ENTRY qEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    const IO_STACK_LOCATION *irpSp = qEntry->RequestContext.IrpSp;
+    if (irpSp == NULL || qEntry->EventInfo == NULL ||
+        !DokanIsSizePublishingQueryReply(
+            irpSp->Parameters.QueryFile.FileInformationClass,
+            qEntry->EventInfo)) {
+      continue;
+    }
+    const DokanCCB *ccb = DokanGetIrpEntryCcb(qEntry);
+    if (ccb == NULL || ccb->Fcb == NULL) {
+      continue;
+    }
+    const DokanFCB *fcb = ccb->Fcb;
+    BOOLEAN suppress = FALSE;
+    if (slots != NULL) {
+      const DOKAN_SIZE_BARRIER_SLOT *slot =
+          DokanFindSizeBarrierSlot(slots, capacity, fcb);
+      suppress = (BOOLEAN)(slot != NULL && slot->MinSerial != 0 &&
+                           slot->MinSerial < qEntry->SerialNumber);
+    } else {
+      suppress = DokanHasEarlierSizeBarrierScan(CompleteList, fcb,
+                                                qEntry->SerialNumber);
+    }
+    if (suppress) {
+      qEntry->RequestContext.QuerySizeEpoch =
+          (LONG64)((ULONG64)qEntry->RequestContext.QuerySizeEpoch - 1u);
+    }
+  }
+
+  if (heapSlots != NULL) {
+    DokanFree(heapSlots);
+  }
+}
+
 // When user-mode file system application returns EventInformation,
 // search corresponding pending IRP and complete it
 NTSTATUS
@@ -1612,6 +2218,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   PLIST_ENTRY listHead;
   PIRP_ENTRY irpEntry;
   DOKAN_REPLY_BATCH_LISTS lists;
+  DOKAN_REPLY_BATCH_ERROR batchError = DokanReplyBatchErrorNone;
   BOOLEAN badUsageByCaller = FALSE;
   ULONG bufferLength = 0;
   PCHAR buffer = NULL;
@@ -1635,40 +2242,49 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   InitializeListHead(&lists.PagingList);
+  InitializeListHead(&lists.LockFreeQueryList);
   InitializeListHead(&lists.CompleteList);
   InitializeListHead(&lists.ForceCancelList);
   InitializeListHead(&lists.OrphanCommitList);
   InitializeListHead(&lists.OrphanDiscardList);
+  lists.HasSizePublishingQuery = FALSE;
+  lists.LastSizeQuerySerial = 0;
 
   ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);
-  result = CollectReplyBatchLocked(&logger, RequestContext->Dcb, buffer,
-                                   bufferLength, minHeaderSize, &lists,
-                                   &badUsageByCaller);
+  result = CollectReplyBatchLocked(RequestContext->Dcb, buffer, bufferLength,
+                                   minHeaderSize, &lists, &badUsageByCaller,
+                                   &batchError);
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
+  // Emit any batch-validation error after releasing ListLock so
+  // DokanPrintToSysLog runs at PASSIVE_LEVEL instead of dropping it at
+  // DISPATCH_LEVEL.
+  LogReplyBatchError(&logger, batchError);
 
   const BOOLEAN hadMatched = !IsListEmpty(&lists.PagingList) ||
+                             !IsListEmpty(&lists.LockFreeQueryList) ||
                              !IsListEmpty(&lists.CompleteList) ||
                              !IsListEmpty(&lists.ForceCancelList) ||
                              !IsListEmpty(&lists.OrphanCommitList) ||
                              !IsListEmpty(&lists.OrphanDiscardList);
-  // Drain lock-free paging I/O completions before forceCancelList and
-  // completeList so a batched paging write cannot stall behind an earlier
-  // MainResource-acquiring completion or cancellation on the same FCB.
-  while (!IsListEmpty(&lists.PagingList)) {
-    listHead = RemoveHeadList(&lists.PagingList);
-    irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
-      DokanCancelPendingIrp(&irpEntry->RequestContext, STATUS_NO_SUCH_DEVICE);
-      DokanFreeIrpEntry(irpEntry);
-      result = STATUS_NO_SUCH_DEVICE;
-    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
-                                       irpEntry->EventInfo)) {
-      DokanFreeIrpEntry(irpEntry);
-    }
-    irpEntry = NULL;
+  // Drain paging I/O strictly first so neither a MainResource-acquiring reply
+  // nor a synchronous upper-filter post-op on a non-paging query can trap a
+  // batched paging write (e.g., during CcFlushCache).
+  DrainLockFreeReplyList(RequestContext, &lists.PagingList, &result);
+
+  // Suppress cache publication only for promoted size-publishing queries that
+  // overtake an earlier SizeEpoch-bumping entry on the same FCB in
+  // CompleteList, then drain allowlisted FCB/VCB-ERESOURCE-free
+  // IRP_MJ_QUERY_INFORMATION replies ahead of ForceCancelList and CompleteList
+  // so a section-creation size query cannot stall behind an earlier
+  // MainResource-acquiring reply or cancellation.
+  if (lists.HasSizePublishingQuery && !IsListEmpty(&lists.CompleteList) &&
+      ReadAcquire(&RequestContext->Dcb->Condition) < DcbDeletePending) {
+    DokanSuppressOvertakingSizeQueries(&lists.CompleteList,
+                                       &lists.LockFreeQueryList,
+                                       lists.LastSizeQuerySerial);
   }
+  DrainLockFreeReplyList(RequestContext, &lists.LockFreeQueryList, &result);
 
   // Complete any Create IRPs that were ForcedCanceled before user-mode replied.
   // The cancel routine set ForcedCanceled and expected the timeout thread to
@@ -1682,8 +2298,8 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   // Reconcile late replies for canceled or timed-out POSIX node-replacing
-  // renames without acquiring Vcb->Resource on the pull thread (so a batched
-  // FileStandardInformation reply in CompleteList cannot stall behind a
+  // renames without acquiring Vcb->Resource on the pull thread (so remaining
+  // replies in CompleteList and subsequent pulls cannot stall behind a
   // concurrent rename holding Vcb->Resource RW). Each committed orphan retains
   // its destination fence until DokanExpireOrphanPosixRenameWorkItem finishes
   // latching RenameOutcomeUnknown; discards only take leaf PosixRenameResource.
