@@ -369,6 +369,9 @@ NTSTATUS SetValidDataLengthNt(HANDLE h, LONGLONG vdl) noexcept {
 // STATUS_PENDING, which no caller accepts as an expected status.
 NTSTATUS NtTransferAt(HANDLE h, LONGLONG byte_offset, void *buf, ULONG len,
                       bool is_write, ULONG_PTR *info_out = nullptr) {
+  if (info_out != nullptr) {
+    *info_out = 0;
+  }
   const auto &ntdll = core::Ntdll();
   if (ntdll.NtWriteFile == nullptr || ntdll.NtReadFile == nullptr) {
     return STATUS_NOT_IMPLEMENTED;
@@ -393,6 +396,79 @@ NTSTATUS NtTransferAt(HANDLE h, LONGLONG byte_offset, void *buf, ULONG len,
     *info_out = iosb.information;
   }
   return st;
+}
+
+// NtReadFile / NtWriteFile at `byte_offset` on an asynchronous handle (no
+// FILE_SYNCHRONOUS_IO_*), waiting on a dedicated manual-reset event when the
+// call returns STATUS_PENDING. On timeout, cancels and drains the request
+// before returning so the kernel cannot complete into the stack `iosb`.
+NTSTATUS NtAsyncTransferAt(HANDLE h, LONGLONG byte_offset, void *buf, ULONG len,
+                           bool is_write, DWORD timeout_ms,
+                           ULONG_PTR *info_out = nullptr) {
+  if (info_out != nullptr) {
+    *info_out = 0;
+  }
+  const auto &ntdll = core::Ntdll();
+  if (ntdll.NtWriteFile == nullptr || ntdll.NtReadFile == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!ev.valid()) {
+    ADD_FAILURE() << "CreateEventW failed: "
+                  << core::FormatWin32Error(::GetLastError());
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  nt::IoStatusBlock iosb{};
+  LARGE_INTEGER offset{};
+  offset.QuadPart = byte_offset;
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  if (is_write) {
+    st = ntdll.NtWriteFile(h, ev.get(), nullptr, nullptr, &iosb, buf, len,
+                           &offset, nullptr);
+  } else {
+    st = ntdll.NtReadFile(h, ev.get(), nullptr, nullptr, &iosb, buf, len,
+                          &offset, nullptr);
+  }
+  if (st == STATUS_PENDING) {
+    const DWORD wait = ::WaitForSingleObject(ev.get(), timeout_ms);
+    if (wait != static_cast<DWORD>(WAIT_OBJECT_0)) {
+      ::CancelIoEx(h, nullptr);
+      ::WaitForSingleObject(ev.get(), INFINITE);
+      ADD_FAILURE() << "Async " << (is_write ? "NtWriteFile" : "NtReadFile")
+                    << " did not complete within " << timeout_ms
+                    << " ms (wait result " << wait << "); request cancelled";
+      return STATUS_IO_TIMEOUT;
+    }
+    st = iosb.status;
+  }
+  if (info_out != nullptr) {
+    *info_out = iosb.information;
+  }
+  return st;
+}
+
+NTSTATUS SetFilePositionNt(HANDLE h, LONGLONG offset) noexcept {
+  nt::FilePositionInfo pos{};
+  pos.current_byte_offset.QuadPart = offset;
+  return core::SetFixedFileInfo(h, nt::FileInfoClass::FilePositionInformation,
+                                pos)
+      .status;
+}
+
+::testing::AssertionResult CheckFilePositionNt(HANDLE h, LONGLONG expected) {
+  const auto res = core::QueryFixedFileInfo<nt::FilePositionInfo>(
+      h, nt::FileInfoClass::FilePositionInformation);
+  if (!res) {
+    return ::testing::AssertionFailure()
+           << "QueryFixedFileInfo(FilePositionInformation) failed: "
+           << core::FormatNtStatus(res.status);
+  }
+  if (res.value->current_byte_offset.QuadPart != expected) {
+    return ::testing::AssertionFailure()
+           << "Expected CurrentByteOffset=" << expected << ", got "
+           << res.value->current_byte_offset.QuadPart;
+  }
+  return ::testing::AssertionSuccess();
 }
 
 struct CopyProgressState {
@@ -2114,6 +2190,349 @@ TEST_F(DataIoTest, NtReadWriteFileUseFilePointerPosition) {
                                 static_cast<ULONG>(sizeof(buf)),
                                 /*is_write=*/false),
                    STATUS_END_OF_FILE);
+}
+
+// Spec: WDK NtReadFile / NtWriteFile / [MS-FSA] 2.1.5.3-4 -- on an
+// asynchronous handle (without FILE_SYNCHRONOUS_IO_*),
+// FILE_USE_FILE_POINTER_POSITION (-2), negative non-sentinel offsets, and
+// FILE_WRITE_TO_END_OF_FILE (-1) on reads fail STATUS_INVALID_PARAMETER without
+// modifying file data or FilePositionInformation, whereas -1 writes append to
+// EOF and -2 succeeds on a synchronous handle.
+TEST_F(DataIoTest, NtReadWriteFileAsyncSentinelAndNegativeOffsets) {
+  constexpr LONGLONG kWriteToEof = -1;
+  constexpr LONGLONG kUseFilePointerPosition = -2;
+  constexpr LONGLONG kInitialPos = 4;
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  const std::wstring nt_path = TestNtPath(L"nt_rw_async_sentinels.dat");
+  auto sync_h = core::NtCreateFilePath(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_NT_STATUS(sync_h.status, STATUS_SUCCESS);
+  ASSERT_TRUE(sync_h.value.has_value());
+
+  const std::string original = "ASYNC_SENTINEL_GUARD";
+  ULONG_PTR info = 0;
+  ASSERT_NT_STATUS(
+      NtTransferAt(sync_h.value->get(), 0, const_cast<char *>(original.data()),
+                   static_cast<ULONG>(original.size()), /*is_write=*/true,
+                   &info),
+      STATUS_SUCCESS);
+  ASSERT_EQ(info, static_cast<ULONG_PTR>(original.size()));
+
+  auto async_h = core::NtOpenFilePath(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, nt::kFileNonDirectoryFile);
+  ASSERT_NT_STATUS(async_h.status, STATUS_SUCCESS);
+  ASSERT_TRUE(async_h.value.has_value());
+
+  ASSERT_NT_STATUS(SetFilePositionNt(async_h.value->get(), kInitialPos),
+                   STATUS_SUCCESS);
+
+  std::string intruder = "XXXXXXXX";
+  std::array<char, 8> read_buf{};
+  constexpr char kSentinel = static_cast<char>(0xA5);
+
+  // -2 is rejected on async handles for both non-zero and zero lengths.
+  for (const ULONG len : {ULONG{8}, ULONG{0}}) {
+    SCOPED_TRACE("async -2 len=" + std::to_string(len));
+    read_buf.fill(kSentinel);
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), kUseFilePointerPosition,
+                          read_buf.data(), len, /*is_write=*/false, timeout_ms,
+                          &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), kUseFilePointerPosition,
+                          intruder.data(), len, /*is_write=*/true, timeout_ms,
+                          &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(CheckFilePositionNt(async_h.value->get(), kInitialPos));
+  }
+
+  // Synchronous control on the same file: -2 reads at CurrentByteOffset and
+  // advances it.
+  ASSERT_NT_STATUS(SetFilePositionNt(sync_h.value->get(), kInitialPos),
+                   STATUS_SUCCESS);
+  read_buf.fill(kSentinel);
+  ASSERT_NT_STATUS(
+      NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                   read_buf.data(), static_cast<ULONG>(read_buf.size()),
+                   /*is_write=*/false, &info),
+      STATUS_SUCCESS);
+  ASSERT_EQ(info, ULONG_PTR{8});
+  EXPECT_EQ(std::string(read_buf.data(), 8), original.substr(4, 8));
+  EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kInitialPos + 8));
+
+  // Negative non-sentinel offsets fail on async reads and writes.
+  for (const LONGLONG bad_offset : {LONGLONG{-3}, LONGLONG{-4096},
+                                    (std::numeric_limits<LONGLONG>::min)()}) {
+    SCOPED_TRACE("async bad_offset=" + std::to_string(bad_offset));
+    read_buf.fill(kSentinel);
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), bad_offset, read_buf.data(),
+                          static_cast<ULONG>(read_buf.size()),
+                          /*is_write=*/false, timeout_ms, &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), bad_offset, intruder.data(),
+                          static_cast<ULONG>(intruder.size()),
+                          /*is_write=*/true, timeout_ms, &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+  EXPECT_NT_STATUS(
+      NtAsyncTransferAt(async_h.value->get(), -3, read_buf.data(), 0,
+                        /*is_write=*/false, timeout_ms, &info),
+      STATUS_INVALID_PARAMETER);
+  EXPECT_NT_STATUS(
+      NtAsyncTransferAt(async_h.value->get(), -3, intruder.data(), 0,
+                        /*is_write=*/true, timeout_ms, &info),
+      STATUS_INVALID_PARAMETER);
+
+  // -1 is invalid for async reads (both non-zero and zero length).
+  for (const ULONG len : {ULONG{8}, ULONG{0}}) {
+    SCOPED_TRACE("async read -1 len=" + std::to_string(len));
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), kWriteToEof, read_buf.data(),
+                          len, /*is_write=*/false, timeout_ms, &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+  EXPECT_TRUE(CheckStandardInfoEof(sync_h.value->get(),
+                                   static_cast<int64_t>(original.size())));
+  EXPECT_TRUE(CheckFilePositionNt(async_h.value->get(), kInitialPos));
+
+  // -1 remains valid for async writes without changing the async handle's
+  // FilePositionInformation. Pick a length so -1 + len, len, and
+  // original.size() + len are all distinct from kInitialPos.
+  std::string tail = "_TAIL_END";
+  EXPECT_NT_STATUS(
+      NtAsyncTransferAt(async_h.value->get(), kWriteToEof, tail.data(), 0,
+                        /*is_write=*/true, timeout_ms, &info),
+      STATUS_SUCCESS);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_TRUE(CheckStandardInfoEof(sync_h.value->get(),
+                                   static_cast<int64_t>(original.size())));
+
+  ASSERT_NT_STATUS(
+      NtAsyncTransferAt(async_h.value->get(), kWriteToEof, tail.data(),
+                        static_cast<ULONG>(tail.size()), /*is_write=*/true,
+                        timeout_ms, &info),
+      STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(tail.size()));
+  EXPECT_TRUE(CheckFilePositionNt(async_h.value->get(), kInitialPos));
+
+  const std::string expected = original + tail;
+  EXPECT_TRUE(CheckStandardInfoEof(sync_h.value->get(),
+                                   static_cast<int64_t>(expected.size())));
+  std::string readback(expected.size(), '\0');
+  ASSERT_NT_STATUS(NtTransferAt(sync_h.value->get(), 0, readback.data(),
+                                static_cast<ULONG>(readback.size()),
+                                /*is_write=*/false, &info),
+                   STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(expected.size()));
+  EXPECT_EQ(readback, expected);
+}
+
+// Spec: WDK NtReadFile / NtWriteFile / [MS-FSA] 2.1.5.3-4 -- byte ranges whose
+// end exceeds MAXLONGLONG (INT64_MAX) fail STATUS_INVALID_PARAMETER on both
+// reads and writes (sync, async, and sync FILE_USE_FILE_POINTER_POSITION) while
+// leaving file contents, EOF, caller read buffer, and CurrentByteOffset intact.
+// Zero-length transfers at MAXLONGLONG succeed, and reads ending at exactly
+// MAXLONGLONG return STATUS_END_OF_FILE.
+TEST_F(DataIoTest, NtReadWriteFileByteRangeOverflowFailsInvalidParameter) {
+  constexpr LONGLONG kMaxOffset = (std::numeric_limits<LONGLONG>::max)();
+  constexpr LONGLONG kNearMax = LONGLONG{0x7FFFFFFFFFFFFFF0};
+  constexpr LONGLONG kUseFilePointerPosition = -2;
+  constexpr LONGLONG kSavedPos = 4;
+  constexpr char kSentinel = static_cast<char>(0xA5);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  const std::wstring nt_path = TestNtPath(L"nt_rw_range_overflow.dat");
+  auto sync_h = core::NtCreateFilePath(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, core::kShareAll, nt::kFileOverwriteIf,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_NT_STATUS(sync_h.status, STATUS_SUCCESS);
+  ASSERT_TRUE(sync_h.value.has_value());
+
+  const std::string original = "OVERFLOW_RANGE_GUARD";
+  ULONG_PTR info = 0;
+  ASSERT_NT_STATUS(
+      NtTransferAt(sync_h.value->get(), 0, const_cast<char *>(original.data()),
+                   static_cast<ULONG>(original.size()), /*is_write=*/true,
+                   &info),
+      STATUS_SUCCESS);
+  ASSERT_EQ(info, static_cast<ULONG_PTR>(original.size()));
+
+  auto async_h = core::NtOpenFilePath(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      core::kShareAll, nt::kFileNonDirectoryFile);
+  ASSERT_NT_STATUS(async_h.status, STATUS_SUCCESS);
+  ASSERT_TRUE(async_h.value.has_value());
+
+  struct RangeCase {
+    const char *name;
+    LONGLONG offset;
+    ULONG length;
+  };
+  constexpr RangeCase kOverflowCases[] = {
+      {"near_max_plus_64", kNearMax, 64u},
+      {"near_max_plus_16", kNearMax, 16u},
+      {"max_plus_1", kMaxOffset, 1u},
+      {"max_minus_63_plus_64", kMaxOffset - 63, 64u},
+  };
+
+  std::array<char, 64> read_buf{};
+  std::array<char, 64> write_buf{};
+  write_buf.fill('Z');
+
+  ASSERT_NT_STATUS(SetFilePositionNt(sync_h.value->get(), kSavedPos),
+                   STATUS_SUCCESS);
+  for (const auto &tc : kOverflowCases) {
+    SCOPED_TRACE(tc.name);
+    read_buf.fill(kSentinel);
+    EXPECT_NT_STATUS(
+        NtTransferAt(sync_h.value->get(), tc.offset, read_buf.data(), tc.length,
+                     /*is_write=*/false, &info),
+        STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+    EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), tc.offset,
+                                  write_buf.data(), tc.length,
+                                  /*is_write=*/true, &info),
+                     STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kSavedPos));
+
+    read_buf.fill(kSentinel);
+    EXPECT_NT_STATUS(NtAsyncTransferAt(async_h.value->get(), tc.offset,
+                                       read_buf.data(), tc.length,
+                                       /*is_write=*/false, timeout_ms, &info),
+                     STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(helpers::AllBytesEqual(
+        std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+    EXPECT_NT_STATUS(NtAsyncTransferAt(async_h.value->get(), tc.offset,
+                                       write_buf.data(), tc.length,
+                                       /*is_write=*/true, timeout_ms, &info),
+                     STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+
+  // Zero-length transfers at or near MAXLONGLONG do not overflow.
+  for (const LONGLONG offset : {kNearMax, kMaxOffset}) {
+    SCOPED_TRACE("zero_len offset=" + std::to_string(offset));
+    EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), offset, read_buf.data(),
+                                  0, /*is_write=*/false, &info),
+                     STATUS_SUCCESS);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), offset, write_buf.data(),
+                                  0, /*is_write=*/true, &info),
+                     STATUS_SUCCESS);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kSavedPos));
+
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), offset, read_buf.data(), 0,
+                          /*is_write=*/false, timeout_ms, &info),
+        STATUS_SUCCESS);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_NT_STATUS(
+        NtAsyncTransferAt(async_h.value->get(), offset, write_buf.data(), 0,
+                          /*is_write=*/true, timeout_ms, &info),
+        STATUS_SUCCESS);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+
+  // Synchronous FILE_USE_FILE_POINTER_POSITION (-2) near MAXLONGLONG.
+  ASSERT_NT_STATUS(SetFilePositionNt(sync_h.value->get(), kMaxOffset - 4),
+                   STATUS_SUCCESS);
+  read_buf.fill(kSentinel);
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                read_buf.data(), 8u, /*is_write=*/false, &info),
+                   STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_TRUE(helpers::AllBytesEqual(
+      std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                write_buf.data(), 8u, /*is_write=*/true, &info),
+                   STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kMaxOffset - 4));
+  // Exact MAXLONGLONG end offset (MAXLONGLONG - 4 + 4) is non-wrapping.
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                read_buf.data(), 4u, /*is_write=*/false, &info),
+                   STATUS_END_OF_FILE);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kMaxOffset - 4));
+
+  ASSERT_NT_STATUS(SetFilePositionNt(sync_h.value->get(), kMaxOffset),
+                   STATUS_SUCCESS);
+  read_buf.fill(kSentinel);
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                read_buf.data(), 1u, /*is_write=*/false, &info),
+                   STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_TRUE(helpers::AllBytesEqual(
+      std::string_view(read_buf.data(), read_buf.size()), kSentinel));
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                write_buf.data(), 1u, /*is_write=*/true, &info),
+                   STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                read_buf.data(), 0u, /*is_write=*/false, &info),
+                   STATUS_SUCCESS);
+  EXPECT_NT_STATUS(NtTransferAt(sync_h.value->get(), kUseFilePointerPosition,
+                                write_buf.data(), 0u, /*is_write=*/true, &info),
+                   STATUS_SUCCESS);
+  EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), kMaxOffset));
+
+  // Explicit reads ending at exactly MAXLONGLONG do not overflow and reach EOF.
+  // (CurrentByteOffset is not asserted here: NTFS updates it to ByteOffset on
+  // uncached/fresh sync handles while leaving it unchanged on FastIo-warmed
+  // handles.)
+  constexpr RangeCase kExactMaxReads[] = {
+      {"near_max_plus_15", kNearMax, 15u},
+      {"max_minus_63_plus_63", kMaxOffset - 63, 63u},
+  };
+  for (const auto &tc : kExactMaxReads) {
+    SCOPED_TRACE(tc.name);
+    EXPECT_NT_STATUS(
+        NtTransferAt(sync_h.value->get(), tc.offset, read_buf.data(), tc.length,
+                     /*is_write=*/false, &info),
+        STATUS_END_OF_FILE);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_NT_STATUS(NtAsyncTransferAt(async_h.value->get(), tc.offset,
+                                       read_buf.data(), tc.length,
+                                       /*is_write=*/false, timeout_ms, &info),
+                     STATUS_END_OF_FILE);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+
+  EXPECT_TRUE(CheckStandardInfoEof(sync_h.value->get(),
+                                   static_cast<int64_t>(original.size())));
+  std::string readback(original.size(), '\0');
+  ASSERT_NT_STATUS(NtTransferAt(sync_h.value->get(), 0, readback.data(),
+                                static_cast<ULONG>(readback.size()),
+                                /*is_write=*/false, &info),
+                   STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(original.size()));
+  EXPECT_EQ(readback, original);
 }
 
 // Spec: [MS-FSA] 2.1.5.15.7 / 2.1.5.15.15 FileValidDataLengthInformation --

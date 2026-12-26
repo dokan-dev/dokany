@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 #include "util/irp_buffer_helper.h"
+#include "core/irp_math.h"
 
 static _Must_inspect_result_ NTSTATUS
 DokanResolveWriteBuffer(_In_ const IRP *Irp, _In_ ULONG WriteLength,
@@ -83,6 +84,7 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   PEVENT_CONTEXT eventWriteContext = NULL;
   ULONG eventLength;
   ULONG writeLength;
+  LARGE_INTEGER byteOffset = {0};
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
   PVOID buffer = NULL;
@@ -108,12 +110,15 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
         RequestContext->Irp->UserBuffer,
         RequestContext->IrpSp->Parameters.Write.Length,
         RequestContext->IrpSp->Parameters.Write.ByteOffset.QuadPart);
+    isPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
     //
-    //  If this is a zero length write then return SUCCESS immediately.
+    //  Validate the offset on zero-length writes and complete immediately
+    //  without forwarding to user mode.
     //
-
-    if (RequestContext->IrpSp->Parameters.Write.Length == 0) {
-      status = STATUS_SUCCESS;
+    if (writeLength == 0) {
+      status = DokanValidateZeroLengthIoOffset(
+          fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
+          /*IsWrite=*/TRUE, isPagingIo);
       __leave;
     }
 
@@ -138,6 +143,31 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
+    isNonCached = BooleanFlagOn(RequestContext->Irp->Flags, IRP_NOCACHE);
+    isSynchronousIo = BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO);
+
+    // Resolve and validate the byte range before mapping the buffer or
+    // flushing the section; on NTFS, invalid/overflowing write ranges fail with
+    // STATUS_INVALID_PARAMETER ahead of buffer checks, and paging writes to EOF
+    // complete as a zero-byte no-op without touching the caller buffer.
+    const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanResolveIrpIoRange(
+        fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
+        writeLength, /*IsWrite=*/TRUE, isPagingIo, &byteOffset);
+    if (rangeStatus == DokanCoreIoRangePagingWriteToEof) {
+      // Cannot write at end of the file when using paging IO.
+      DOKAN_LOG_FINE_IRP(RequestContext, "WriteToEoF & isPagingIo");
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_SUCCESS;
+      __leave;
+    }
+    if (rangeStatus == DokanCoreIoRangeWriteToEof) {
+      writeToEoF = TRUE;
+    } else if (rangeStatus != DokanCoreIoRangeOk) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
+
     status = DokanResolveWriteBuffer(RequestContext->Irp, writeLength, &buffer,
                                      &fromUserBuffer);
     if (!NT_SUCCESS(status)) {
@@ -145,36 +175,11 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    if (RequestContext->IrpSp->Parameters.Write.ByteOffset.LowPart ==
-            FILE_WRITE_TO_END_OF_FILE &&
-        RequestContext->IrpSp->Parameters.Write.ByteOffset.HighPart == -1) {
-      writeToEoF = TRUE;
-    }
-
-    isPagingIo = (RequestContext->Irp->Flags & IRP_PAGING_IO);
-
-    if (RequestContext->Irp->Flags & IRP_NOCACHE) {
-      isNonCached = TRUE;
-    }
-
-    if (fileObject->Flags & FO_SYNCHRONOUS_IO) {
-      isSynchronousIo = TRUE;
-    }
-
     if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
-      DokanFlushAndPurgeFcb(
-          RequestContext, fcb, /*FileObject=*/NULL,
-          writeToEoF ? NULL
-                     : &RequestContext->IrpSp->Parameters.Write.ByteOffset,
-          writeToEoF ? 0 : RequestContext->IrpSp->Parameters.Write.Length,
-          /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
-    }
-
-    // Cannot write at end of the file when using paging IO
-    if (writeToEoF && isPagingIo) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "WriteToEoF & isPagingIo");
-      status = STATUS_SUCCESS;
-      __leave;
+      DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
+                            writeToEoF ? NULL : &byteOffset,
+                            writeToEoF ? 0 : writeLength, /*Purge=*/TRUE,
+                            /*FlushImageSection=*/FALSE);
     }
 
     // the length of EventContext is the header plus the bytes to write
@@ -215,25 +220,13 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       eventContext->FileFlags |= DOKAN_NOCACHE;
     }
 
-    // offset of file to write
-    eventContext->Operation.Write.ByteOffset =
-        RequestContext->IrpSp->Parameters.Write.ByteOffset;
+    // offset of file to write (stays -1 / FILE_WRITE_TO_END_OF_FILE when
+    // writeToEoF is TRUE; IrpSp->Parameters.Write.ByteOffset is left intact).
+    eventContext->Operation.Write.ByteOffset = byteOffset;
 
     if (writeToEoF) {
       eventContext->FileFlags |= DOKAN_WRITE_TO_END_OF_FILE;
       DOKAN_LOG_FINE_IRP(RequestContext, "WriteOffset = end of file");
-    }
-
-    if (isSynchronousIo &&
-        ((RequestContext->IrpSp->Parameters.Write.ByteOffset.LowPart ==
-          FILE_USE_FILE_POINTER_POSITION) &&
-         (RequestContext->IrpSp->Parameters.Write.ByteOffset.HighPart == -1))) {
-      // NOTE:
-      // http://msdn.microsoft.com/en-us/library/ms795960.aspx
-      // Do not check IrpSp->Parameters.Write.ByteOffset.QuadPart == 0
-      // Probably the document is wrong.
-      eventContext->Operation.Write.ByteOffset.QuadPart =
-          fileObject->CurrentByteOffset.QuadPart;
     }
 
     // the size of buffer to write

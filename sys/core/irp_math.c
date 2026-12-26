@@ -169,3 +169,40 @@ int64_t DokanCoreCalcRelativeDueTime100ns(uint64_t now_100ns,
   }
   return -((int64_t)remaining);
 }
+
+DOKAN_CORE_IO_RANGE_STATUS DokanCoreResolveIoRange(
+    int64_t raw_offset, int64_t current_byte_offset, uint32_t length,
+    bool is_write, bool is_synchronous_io, bool is_paging_io,
+    int64_t *out_offset) {
+  if (out_offset == NULL) {
+    return DokanCoreIoRangeInvalidOffset;
+  }
+  *out_offset = 0;
+
+  if (is_write && raw_offset == DOKAN_CORE_FILE_WRITE_TO_END_OF_FILE) {
+    *out_offset = DOKAN_CORE_FILE_WRITE_TO_END_OF_FILE;
+    if (is_paging_io) {
+      return DokanCoreIoRangePagingWriteToEof;
+    }
+    return DokanCoreIoRangeWriteToEof;
+  }
+
+  int64_t resolved = 0;
+  if (raw_offset == DOKAN_CORE_FILE_USE_FILE_POINTER_POSITION) {
+    if (!is_synchronous_io || is_paging_io || current_byte_offset < 0) {
+      return DokanCoreIoRangeInvalidOffset;
+    }
+    resolved = current_byte_offset;
+  } else if (raw_offset < 0) {
+    return DokanCoreIoRangeInvalidOffset;
+  } else {
+    resolved = raw_offset;
+  }
+
+  if (length > 0u && (uint64_t)length > (uint64_t)(INT64_MAX - resolved)) {
+    return DokanCoreIoRangeOverflow;
+  }
+
+  *out_offset = resolved;
+  return DokanCoreIoRangeOk;
+}
