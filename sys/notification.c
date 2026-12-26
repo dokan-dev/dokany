@@ -735,7 +735,9 @@ VOID DokanCleanupAllChangeNotificationWaiters(__in PDokanVCB Vcb) {
   DokanVCBLockRW(Vcb);
   DOKAN_INIT_LOGGER(logger, Vcb->Dcb->DeviceObject->DriverObject, 0);
   DokanLogInfo(&logger, L"Cleaning up all change notification waiters.");
+  DokanResourceLockRO(&Vcb->DirNotifyNameLock);
   FsRtlNotifyCleanupAll(Vcb->NotifySync, &Vcb->DirNotifyList);
+  DokanResourceUnlock(&Vcb->DirNotifyNameLock);
   DokanVCBUnlock(Vcb);
 }
 

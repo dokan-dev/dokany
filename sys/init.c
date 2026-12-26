@@ -685,6 +685,7 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
   FsRtlTeardownPerStreamContexts(&Vcb->PreStartFileHeader);
   FsRtlTeardownPerStreamContexts(&Vcb->VolumeFileHeader);
   FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
+  ExDeleteResourceLite(&Vcb->DirNotifyNameLock);
   ExDeleteResourceLite(&Vcb->PosixRenameResource);
   ExDeleteResourceLite(&Vcb->Resource);
 

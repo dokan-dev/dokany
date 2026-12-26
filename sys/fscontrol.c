@@ -1361,6 +1361,7 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN vcbListLocked = FALSE;
   BOOLEAN vcbResourceInitialized = FALSE;
   BOOLEAN posixRenameResourceInitialized = FALSE;
+  BOOLEAN dirNotifyNameLockInitialized = FALSE;
   BOOLEAN notifySyncInitialized = FALSE;
   BOOLEAN volumeHeaderInitialized = FALSE;
   BOOLEAN timeoutThreadStarted = FALSE;
@@ -1470,6 +1471,14 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
 
     RtlInitializeGenericTableAvl(&vcb->FcbTable, DokanCompareFcb,
                                  DokanAllocateFcbAvl, DokanFreeFcbAvl, vcb);
+
+    status = ExInitializeResourceLite(&vcb->DirNotifyNameLock);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"Failed to initialize VCB dir notify name lock.");
+      __leave;
+    }
+    dirNotifyNameLockInitialized = TRUE;
 
     InitializeListHead(&vcb->DirNotifyList);
     __try {
@@ -1617,6 +1626,9 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       }
       if (notifySyncInitialized) {
         FsRtlNotifyUninitializeSync(&vcb->NotifySync);
+      }
+      if (dirNotifyNameLockInitialized) {
+        ExDeleteResourceLite(&vcb->DirNotifyNameLock);
       }
       if (posixRenameResourceInitialized) {
         ExDeleteResourceLite(&vcb->PosixRenameResource);

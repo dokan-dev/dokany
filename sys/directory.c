@@ -309,9 +309,10 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   // Acquire Vcb->Resource RO before Fcb->MainResource RO to preserve canonical
-  // lock ordering (Vcb->Resource -> Fcb->MainResource -> Vcb->NotifySync) while
-  // serializing against both DokanCleanupAllChangeNotificationWaiters
-  // (Vcb->Resource RW) and DokanDispatchCleanup (Fcb->MainResource RW).
+  // lock ordering (Vcb->Resource -> Fcb->MainResource ->
+  // Vcb->DirNotifyNameLock -> Vcb->NotifySync) while serializing against both
+  // DokanCleanupAllChangeNotificationWaiters (Vcb->Resource RW) and
+  // DokanDispatchCleanup (Fcb->MainResource RW).
   DokanVCBLockRO(RequestContext->Vcb);
   DokanFCBLockRO(fcb);
   __try {
@@ -337,13 +338,20 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
     DokanFCBFlagsSetBit(fcb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
     DokanCCBFlagsSetBit(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST);
     // Note that this stores a pointer to the FileName embedded in the FCB in
-    // the opaque DirNotifyList (the string is not copied).
-    FsRtlNotifyFullChangeDirectory(
-        RequestContext->Vcb->NotifySync, &RequestContext->Vcb->DirNotifyList,
-        ccb, (PSTRING)&fcb->FileName,
-        BooleanFlagOn(RequestContext->IrpSp->Flags, SL_WATCH_TREE), FALSE,
-        RequestContext->IrpSp->Parameters.NotifyDirectory.CompletionFilter,
-        RequestContext->Irp, NULL, NULL);
+    // the opaque DirNotifyList (the string is not copied). Hold
+    // DirNotifyNameLock shared and release it in __finally in case
+    // FsRtlNotifyFullChangeDirectory raises (for example on low pool).
+    DokanResourceLockRO(&RequestContext->Vcb->DirNotifyNameLock);
+    __try {
+      FsRtlNotifyFullChangeDirectory(
+          RequestContext->Vcb->NotifySync, &RequestContext->Vcb->DirNotifyList,
+          ccb, (PSTRING)&fcb->FileName,
+          BooleanFlagOn(RequestContext->IrpSp->Flags, SL_WATCH_TREE), FALSE,
+          RequestContext->IrpSp->Parameters.NotifyDirectory.CompletionFilter,
+          RequestContext->Irp, NULL, NULL);
+    } __finally {
+      DokanResourceUnlock(&RequestContext->Vcb->DirNotifyNameLock);
+    }
 
     // FsRtlNotifyFullChangeDirectory has now completed or pended the IRP and it
     // is unsafe to access or complete the IRP.

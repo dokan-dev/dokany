@@ -247,7 +247,9 @@ BOOLEAN DokanDetachConflictingRenameTargetLocked(
 // On AVL node allocation failure, updates Fcb->FileName and leaves Fcb
 // detached (ReplacedByRename = TRUE). Callers must hold Vcb->Resource RW,
 // call DokanDetachConflictingRenameTargetLocked before acquiring Fcb RW, and
-// hold both Vcb->Resource RW and Fcb->MainResource RW for this call.
+// hold both Vcb->Resource RW and Fcb->MainResource RW for this call. Briefly
+// acquires Vcb->DirNotifyNameLock RW around the Fcb->FileName store to fence
+// in-flight FsRtlNotify* readers before the caller frees the old buffer.
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT Request, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength);
 

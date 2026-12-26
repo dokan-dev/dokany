@@ -744,12 +744,22 @@ NTSTATUS DokanNotifyReportChangeForVcb(__in PREQUEST_CONTEXT RequestContext,
   nameOffset *= sizeof(WCHAR);  // Offset is in bytes
 
   __try {
-    FsRtlNotifyFullReportChange(Vcb->NotifySync, &Vcb->DirNotifyList,
-                                (PSTRING)FileName, nameOffset,
-                                NULL,  // StreamName
-                                NULL,  // NormalizedParentName
-                                FilterMatch, Action,
-                                NULL);  // TargetContext
+    // Hold DirNotifyNameLock shared while FsRtlNotifyFullReportChange walks
+    // uncopied &Fcb->FileName entries in DirNotifyList. Release in an inner
+    // __finally before __except logs or returns STATUS_OBJECT_NAME_INVALID so
+    // callers such as DokanHandleNotifyPath can acquire Vcb->Resource RW
+    // without inverting lock order.
+    DokanResourceLockRO(&Vcb->DirNotifyNameLock);
+    __try {
+      FsRtlNotifyFullReportChange(Vcb->NotifySync, &Vcb->DirNotifyList,
+                                  (PSTRING)FileName, nameOffset,
+                                  NULL,  // StreamName
+                                  NULL,  // NormalizedParentName
+                                  FilterMatch, Action,
+                                  NULL);  // TargetContext
+    } __finally {
+      DokanResourceUnlock(&Vcb->DirNotifyNameLock);
+    }
   } __except (GetExceptionCode() == STATUS_ACCESS_VIOLATION
                   ? EXCEPTION_EXECUTE_HANDLER
                   : EXCEPTION_CONTINUE_SEARCH) {

@@ -36,9 +36,10 @@ timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
 (the `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in
 commit `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding
 instead of returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
-`\System Volume Information` prefix matching, `#1488`), and `GAP-32`
-(case-sensitive `IsCachedDescendantFcb` prefix matching) have been fixed and
-removed.
+`\System Volume Information` prefix matching, `#1488`), `GAP-32`
+(case-sensitive `IsCachedDescendantFcb` prefix matching), and `GAP-33`
+(unsynchronized `Fcb->FileName` rename updates racing `FsRtlNotify*`, `#1544`)
+have been fixed and removed.
 
 ---
 
@@ -57,7 +58,6 @@ removed.
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
-| [GAP-33](#gap-33-unsynchronized-directory-rename-tears-notify-relative-names) | Unsynchronized Directory Rename Tears Notify Relative Names | [#1544](https://github.com/dokan-dev/dokany/issues/1544) | High |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
 | [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races) | Cleanup Dispatch-vs-Completion Races | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
@@ -278,42 +278,6 @@ with `ERROR_LOCK_VIOLATION` (`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
 **Covered Tests:**
 
 - `PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-33: Unsynchronized Directory Rename Tears Notify Relative Names
-
-**Tracking Issue:** [#1544](https://github.com/dokan-dev/dokany/issues/1544)
-
-`sys/directory.c` (`DokanNotifyChangeDirectory`) registers the uncopied
-`&fcb->FileName` `UNICODE_STRING` pointer in `FsRtlNotifyFullChangeDirectory`,
-while `sys/fileinfo.c` (`DokanCompleteSetInformation`) calls `sys/util/fcb.c`
-(`DokanRenameFcb`) to overwrite `Fcb->FileName` without holding
-`Vcb->NotifySync`. When `Fcb->FileName.Length` shrinks from the long name
-(`name_a` + `"_"` + 180 `'b'`s) back to `name_a` while
-`FsRtlNotifyFullReportChange` in `sys/dokan.c` (`DokanNotifyReportChangeForVcb`)
-is formatting a matching notification under `name_b`, the kernel slices past
-`name_a` + `"_"` and emits the 180-`'b'` tail prepended to the relative
-filename (originally observed on Windows Server 2016 build `14393` for watcher
-0 in the now-retired `AncestorDirectoryRenameRacesConcurrentNotify`, emitting
-`FILE_ACTION_ADDED` with the 180-`'b'` prefix followed by `\sub\n_...txt`; the
-ancestor-directory pair was retired once the `GAP-17` fix
-(`DokanHasOpenDescendantFcb`) began rejecting directory renames with open
-descendant handles). Marked `allow_xpass: true` across all builds because the
-race is timing-sensitive and lives in `dokan3.sys` on every Windows version. The
-primary `WatchedDirectoryRenameRacesConcurrentNotify` test stays unbaselined and
-admits only that exact shrink-torn suffix so access-violation counters, buffer
-framing, action masks, sibling isolation, and post-race sentinel delivery remain
-unmasked; remove the allowance and fold the companion test back in once `GAP-33`
-is fixed.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames` (`dokan_driver`) (`allow_xpass`)
 
 <!-- markdownlint-enable MD013 -->
 
