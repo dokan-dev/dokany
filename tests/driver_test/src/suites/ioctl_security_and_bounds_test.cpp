@@ -13971,19 +13971,22 @@ TEST(IoctlSecurityAndBoundsSuite,
 struct MountEntrySnapshot {
   std::wstring device_name;
   std::wstring unc_name;
+  ULONG type = 0;
   ULONG session_id = 0;
   ULONG64 mount_options = 0;
 };
 
-// Queries all active Dokan mount entries (including empty-MountPoint mounts)
-// using the current caller context, sorted by kernel DeviceName.
-bool SnapshotActiveMountEntries(std::vector<MountEntrySnapshot> *entries_out,
-                                std::string *error_out) {
+// Queries active Dokan mount entries (including empty-MountPoint mounts, or
+// only entries with a non-empty UNCName when unc_only is true) using the
+// current caller context, sorted by kernel DeviceName.
+bool SnapshotMountEntries(bool unc_only,
+                          std::vector<MountEntrySnapshot> *entries_out,
+                          std::string *error_out) {
   entries_out->clear();
   const auto &api = GetDokanApi();
   ULONG count = 0;
   PDOKAN_MOUNT_POINT_INFO list =
-      api.GetMountPointList(/*uncOnly=*/FALSE, &count);
+      api.GetMountPointList(static_cast<BOOL>(unc_only), &count);
   if (list == nullptr) {
     *error_out = "DokanGetMountPointList failed: " +
                  fstest::core::FormatWin32Error(::GetLastError());
@@ -13991,7 +13994,7 @@ bool SnapshotActiveMountEntries(std::vector<MountEntrySnapshot> *entries_out,
   }
   entries_out->reserve(count);
   for (ULONG i = 0; i < count; ++i) {
-    entries_out->push_back({list[i].DeviceName, list[i].UNCName,
+    entries_out->push_back({list[i].DeviceName, list[i].UNCName, list[i].Type,
                             list[i].SessionId, list[i].MountOptions});
   }
   api.ReleaseMountPointList(list);
@@ -14000,6 +14003,16 @@ bool SnapshotActiveMountEntries(std::vector<MountEntrySnapshot> *entries_out,
               return a.device_name < b.device_name;
             });
   return true;
+}
+
+bool SnapshotActiveMountEntries(std::vector<MountEntrySnapshot> *entries_out,
+                                std::string *error_out) {
+  return SnapshotMountEntries(/*unc_only=*/false, entries_out, error_out);
+}
+
+bool SnapshotActiveUncMountEntries(std::vector<MountEntrySnapshot> *entries_out,
+                                   std::string *error_out) {
+  return SnapshotMountEntries(/*unc_only=*/true, entries_out, error_out);
 }
 
 std::vector<std::wstring> ExtractDeviceNames(
@@ -14663,6 +14676,706 @@ TEST(IoctlSecurityAndBoundsSuite, DispatchDriverLogsRequiresPrivilegedCaller) {
 
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
   slot_guard.Disarm();
+}
+
+bool SnapshotRedirectorDevices(std::vector<std::wstring> *names_out,
+                               std::string *error_out) {
+  names_out->clear();
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(L"\\Device", &entries, error_out)) {
+    return false;
+  }
+  constexpr std::wstring_view kPrefix = L"DokanRedirector";
+  for (const auto &entry : entries) {
+    if (entry.size() >= kPrefix.size() &&
+        ::_wcsnicmp(entry.c_str(), kPrefix.data(), kPrefix.size()) == 0) {
+      names_out->push_back(entry);
+    }
+  }
+  std::sort(names_out->begin(), names_out->end());
+  return true;
+}
+
+void ExpectNoNewRedirectorDevices(
+    const std::vector<std::wstring> &before_redirectors) {
+  std::vector<std::wstring> after;
+  std::string error;
+  ASSERT_TRUE(SnapshotRedirectorDevices(&after, &error)) << error;
+  for (const auto &name : after) {
+    EXPECT_TRUE(ContainsDeviceName(before_redirectors, name))
+        << "unexpected new redirector device: \\Device\\"
+        << fstest::core::WideToUtf8(name);
+  }
+}
+
+enum class DosSymlinkQueryResult { kFound, kAbsent, kError };
+
+// Queries \??\<dos_name> directly via NtOpenSymbolicLinkObject instead of
+// QueryDosDeviceW. QueryDosDeviceW opens \?? with DIRECTORY_QUERY, which fails
+// with ERROR_ACCESS_DENIED under a CreateRestrictedToken filtered-admin token
+// because the token keeps the elevated admin's AuthenticationId while marking
+// BUILTIN\Administrators deny-only, and \Sessions\0\DosDevices\<LUID> grants
+// DIRECTORY_QUERY only to SYSTEM and Administrators. Opening the symlink
+// directly traverses \?? via SeChangeNotifyPrivilege (retained by
+// DISABLE_MAX_PRIVILEGE) and stays in the caller's effective DOS device map.
+DosSymlinkQueryResult QueryDosSymbolicLinkTarget(const std::wstring &dos_name,
+                                                 std::wstring *target_out,
+                                                 std::string *error_out) {
+  using NtOpenSymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(PHANDLE, ACCESS_MASK, fstest::nt::ObjectAttributes *);
+  using NtQuerySymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(HANDLE, fstest::nt::UnicodeString *, PULONG);
+  constexpr ACCESS_MASK kSymbolicLinkQuery = 0x0001u;
+
+  target_out->clear();
+  error_out->clear();
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    *error_out = "GetModuleHandleW(ntdll.dll) failed";
+    return DosSymlinkQueryResult::kError;
+  }
+  const FARPROC open_raw = ::GetProcAddress(ntdll, "NtOpenSymbolicLinkObject");
+  const FARPROC query_raw =
+      ::GetProcAddress(ntdll, "NtQuerySymbolicLinkObject");
+  if (open_raw == nullptr || query_raw == nullptr) {
+    *error_out = "Failed to resolve Nt*SymbolicLinkObject APIs";
+    return DosSymlinkQueryResult::kError;
+  }
+  NtOpenSymbolicLinkObjectFn open_fn = nullptr;
+  NtQuerySymbolicLinkObjectFn query_fn = nullptr;
+  static_assert(sizeof(open_fn) == sizeof(FARPROC));
+  static_assert(sizeof(query_fn) == sizeof(FARPROC));
+  std::memcpy(&open_fn, &open_raw, sizeof(open_fn));
+  std::memcpy(&query_fn, &query_raw, sizeof(query_fn));
+
+  std::wstring nt_name = L"\\??\\" + dos_name;
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(nt_name.data(), nt_name.size());
+  fstest::nt::ObjectAttributes oa =
+      fstest::nt::MakeObjectAttributes(&us, fstest::nt::kObjCaseInsensitive);
+  HANDLE raw_handle = nullptr;
+  const NTSTATUS open_st = open_fn(&raw_handle, kSymbolicLinkQuery, &oa);
+  if (open_st == STATUS_OBJECT_NAME_NOT_FOUND) {
+    return DosSymlinkQueryResult::kAbsent;
+  }
+  if (!fstest::nt::NtSuccess(open_st) || raw_handle == nullptr) {
+    *error_out = "NtOpenSymbolicLinkObject(" +
+                 fstest::core::WideToUtf8(nt_name) +
+                 ") failed: " + fstest::core::FormatNtStatus(open_st);
+    return DosSymlinkQueryResult::kError;
+  }
+  fstest::core::UniqueHandle handle(raw_handle);
+
+  std::vector<wchar_t> target_buf(512, L'\0');
+  fstest::nt::UnicodeString link_target{};
+  link_target.length = 0;
+  link_target.maximum_length =
+      static_cast<USHORT>(target_buf.size() * sizeof(wchar_t));
+  link_target.buffer = target_buf.data();
+  const NTSTATUS query_st = query_fn(handle.get(), &link_target, nullptr);
+  if (!fstest::nt::NtSuccess(query_st) ||
+      (link_target.length % sizeof(wchar_t)) != 0 ||
+      link_target.length > link_target.maximum_length) {
+    *error_out = "NtQuerySymbolicLinkObject(" +
+                 fstest::core::WideToUtf8(nt_name) +
+                 ") failed: " + fstest::core::FormatNtStatus(query_st);
+    return DosSymlinkQueryResult::kError;
+  }
+  target_out->assign(link_target.buffer, link_target.length / sizeof(wchar_t));
+  return DosSymlinkQueryResult::kFound;
+}
+
+bool CheckDosDeviceAbsent(const std::wstring &dos_name,
+                          std::string *detail_out) {
+  std::wstring target;
+  std::string query_err;
+  const DosSymlinkQueryResult res =
+      QueryDosSymbolicLinkTarget(dos_name, &target, &query_err);
+  if (res == DosSymlinkQueryResult::kFound) {
+    *detail_out = "unexpected DOS device link " +
+                  fstest::core::WideToUtf8(dos_name) + " -> " +
+                  fstest::core::WideToUtf8(target);
+    return false;
+  }
+  if (res != DosSymlinkQueryResult::kAbsent) {
+    *detail_out = query_err;
+    return false;
+  }
+  return true;
+}
+
+// LocalSystem's logon session (SYSTEM_LUID) maps \DosDevices directly to
+// \GLOBAL??, so a CURRENT_SESSION symlink created under SYSTEM_LUID (including
+// a filtered token derived from LocalSystem) legitimately resides in \GLOBAL??.
+bool TokenUsesGlobalDosDevices(HANDLE token, bool *is_global_out,
+                               std::string *error_out) {
+  LUID auth_id{};
+  if (!QueryTokenId(token, /*token_id_out=*/nullptr, &auth_id)) {
+    *error_out = "GetTokenInformation(TokenStatistics) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const LUID system_luid = SYSTEM_LUID;
+  *is_global_out = LuidEqual(auth_id, system_luid);
+  return true;
+}
+
+bool VerifyActiveEmptyUncNetworkMount(const std::wstring &dev_nt,
+                                      const std::wstring &dos_name,
+                                      ULONG expected_session_id,
+                                      bool uses_global_dos_devices,
+                                      std::string *detail_out) {
+  if (dev_nt.find(L"DokanRedirector") == std::wstring::npos) {
+    *detail_out = "expected DokanRedirector device, got " +
+                  fstest::core::WideToUtf8(dev_nt);
+    return false;
+  }
+  std::vector<MountEntrySnapshot> active;
+  if (!SnapshotActiveMountEntries(&active, detail_out)) {
+    return false;
+  }
+  const MountEntrySnapshot *entry = FindMountEntryByDevice(active, dev_nt);
+  if (entry == nullptr) {
+    *detail_out = "mount entry missing for " + fstest::core::WideToUtf8(dev_nt);
+    return false;
+  }
+  if (entry->type != FILE_DEVICE_NETWORK_FILE_SYSTEM ||
+      !entry->unc_name.empty() || entry->session_id != expected_session_id ||
+      (entry->mount_options & DOKAN_EVENT_CURRENT_SESSION) == 0ULL) {
+    *detail_out =
+        "unexpected mount entry: type=" + std::to_string(entry->type) +
+        " unc=" + fstest::core::WideToUtf8(entry->unc_name) +
+        " session=" + std::to_string(entry->session_id) +
+        " expected_session=" + std::to_string(expected_session_id) +
+        " options=" + std::to_string(entry->mount_options);
+    return false;
+  }
+  std::vector<MountEntrySnapshot> unc_entries;
+  if (!SnapshotActiveUncMountEntries(&unc_entries, detail_out)) {
+    return false;
+  }
+  if (FindMountEntryByDevice(unc_entries, dev_nt) != nullptr) {
+    *detail_out = "empty-UNC network mount appeared in uncOnly list: " +
+                  fstest::core::WideToUtf8(dev_nt);
+    return false;
+  }
+  std::wstring target;
+  std::string query_err;
+  const DosSymlinkQueryResult link_res =
+      QueryDosSymbolicLinkTarget(dos_name, &target, &query_err);
+  if (link_res != DosSymlinkQueryResult::kFound ||
+      ::_wcsicmp(target.c_str(), dev_nt.c_str()) != 0) {
+    *detail_out =
+        "DOS link mismatch for " + fstest::core::WideToUtf8(dos_name) +
+        " expected=" + fstest::core::WideToUtf8(dev_nt) +
+        " got=" + fstest::core::WideToUtf8(target) + " detail=" +
+        (link_res == DosSymlinkQueryResult::kAbsent ? "absent" : query_err);
+    return false;
+  }
+  if (!uses_global_dos_devices &&
+      !CheckGlobalSymbolicLinkAbsent(dos_name, detail_out)) {
+    *detail_out = "global symlink check failed: " + *detail_out;
+    return false;
+  }
+  return true;
+}
+
+bool CheckRawEmptyUncNetworkMountAllowed(
+    HANDLE global_handle, const std::wstring &mount_point,
+    const std::wstring &dos_name, ULONG expected_session_id,
+    bool uses_global_dos_devices, DWORD timeout_ms,
+    std::wstring *mounted_device_out, std::string *detail_out) {
+  RawEventStartParams params;
+  params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+  params.mount_point = mount_point;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out = SendPackedEventStart(
+      global_handle, PackEventStart(params), &info, timeout_ms);
+  const bool mounted =
+      out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED);
+  if (mounted) {
+    const std::wstring dev = ExtractDriverDeviceName(info);
+    if (!dev.empty()) {
+      *mounted_device_out = KernelDeviceToNtPath(dev);
+    }
+  }
+  if (out.timed_out || !mounted || out.information != sizeof(info)) {
+    if (mounted) {
+      ReleaseDeviceByDriverInfo(info, timeout_ms);
+    }
+    *detail_out =
+        "expected DOKAN_MOUNTED for empty-UNC network mount, got "
+        "timed_out=" +
+        std::to_string(out.timed_out ? 1 : 0) +
+        " nt=" + fstest::core::FormatNtStatus(out.status) +
+        " info=" + std::to_string(out.information) +
+        " status=" + std::to_string(info.Status);
+    return false;
+  }
+
+  bool ok = VerifyActiveEmptyUncNetworkMount(
+      *mounted_device_out, dos_name, expected_session_id,
+      uses_global_dos_devices, detail_out);
+  // Release in the impersonated context so per-session symlink deletion targets
+  // the caller's DOS device map; the caller waits for absence and performs the
+  // elevated fallback outside RunImpersonatedCheck.
+  ReleaseDeviceByDriverInfo(info, timeout_ms);
+  if (ok) {
+    ok = CheckDosDeviceAbsent(dos_name, detail_out);
+  }
+  return ok;
+}
+
+bool VerifyEmptyUncDllMountAndRead(const std::wstring &mount_point,
+                                   const std::wstring &dos_name,
+                                   ULONG expected_session_id,
+                                   bool uses_global_dos_devices,
+                                   const std::string &expected_payload,
+                                   std::wstring *mounted_device_out,
+                                   std::string *detail_out) {
+  std::wstring kernel_device;
+  if (!FindActiveMountPoint(mount_point, &kernel_device, detail_out)) {
+    if (detail_out->empty()) {
+      *detail_out = "FindActiveMountPoint did not find " +
+                    fstest::core::WideToUtf8(mount_point);
+    }
+    return false;
+  }
+  *mounted_device_out = KernelDeviceToNtPath(kernel_device);
+  if (!VerifyActiveEmptyUncNetworkMount(*mounted_device_out, dos_name,
+                                        expected_session_id,
+                                        uses_global_dos_devices, detail_out)) {
+    return false;
+  }
+  const auto read_res =
+      fstest::core::ReadFileContents(dos_name + L"\\probe.txt");
+  if (!read_res.ok() || *read_res.value != expected_payload) {
+    *detail_out = "ReadFileContents failed on empty-UNC network drive: err=" +
+                  fstest::core::FormatWin32Error(read_res.error) +
+                  " data=" + (read_res.value ? *read_res.value : "");
+    return false;
+  }
+  return true;
+}
+
+bool CheckDllEmptyUncNetworkMountAllowed(
+    const std::wstring &mount_point, const std::wstring &dos_name,
+    ULONG expected_session_id, bool uses_global_dos_devices, DWORD timeout_ms,
+    std::wstring *mounted_device_out, std::string *detail_out) {
+  struct PinnedState {
+    std::shared_ptr<ControllableFs> fs;
+    DOKAN_OPERATIONS ops{};
+    DOKAN_OPTIONS opts{};
+    std::wstring mp_storage;
+    std::wstring unc_storage;
+  };
+  constexpr ULONG64 kOptions =
+      DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION;
+  const std::string kPayload = "empty-unc-network-ok";
+  auto state = std::make_unique<PinnedState>();
+  state->fs = ControllableFs::Create(L"EmptyUncNetVol");
+  state->fs->SeedFile(L"\\probe.txt",
+                      std::vector<uint8_t>(kPayload.begin(), kPayload.end()));
+  state->ops = state->fs->BuildOperations();
+  state->mp_storage = mount_point;
+  state->opts.Version = DOKAN_VERSION;
+  state->opts.Options = kOptions;
+  state->opts.GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+  state->opts.MountPoint = state->mp_storage.c_str();
+  // Pass non-NULL L"" explicitly (ScopedMount leaves UNCName as nullptr when
+  // empty, which DokanCreateFileSystem rejects with DOKAN_MOUNT_POINT_ERROR).
+  state->opts.UNCName = state->unc_storage.c_str();
+  state->opts.AllocationUnitSize = 4096;
+  state->opts.SectorSize = 512;
+
+  const auto &api = GetDokanApi();
+  DOKAN_HANDLE handle = nullptr;
+  const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+  if (rc != DOKAN_SUCCESS || handle == nullptr) {
+    *detail_out = "DokanCreateFileSystem(UNCName=L\"\") failed: rc=" +
+                  std::to_string(rc) +
+                  " handle_null=" + std::to_string(handle == nullptr ? 1 : 0);
+    return false;
+  }
+
+  bool ok =
+      state->opts.Options == kOptions && state->fs->WaitForMounted(timeout_ms);
+  if (!ok) {
+    *detail_out = "unexpected options or missing Mounted callback: options=" +
+                  std::to_string(state->opts.Options);
+  } else {
+    ok = VerifyEmptyUncDllMountAndRead(
+        mount_point, dos_name, expected_session_id, uses_global_dos_devices,
+        kPayload, mounted_device_out, detail_out);
+  }
+
+  if (mounted_device_out->empty()) {
+    std::wstring kernel_device;
+    std::string lookup_err;
+    if (FindActiveMountPoint(mount_point, &kernel_device, &lookup_err)) {
+      *mounted_device_out = KernelDeviceToNtPath(kernel_device);
+    }
+  }
+  // Unmount in the impersonated context so per-session symlink deletion uses
+  // the caller's DOS device map.
+  const bool removed = api.RemoveMountPoint(mount_point.c_str()) != FALSE;
+  if (!removed && !mounted_device_out->empty()) {
+    ReleaseDeviceByNtPath(*mounted_device_out, timeout_ms);
+  }
+  if (api.WaitForFileSystemClosed(handle, timeout_ms) == WAIT_OBJECT_0) {
+    api.CloseHandle(handle);
+  } else {
+    MarkMountAbandoned();
+    static_cast<void>(state.release());
+    if (ok) {
+      *detail_out = "WaitForFileSystemClosed timed out (removed=" +
+                    std::to_string(removed ? 1 : 0) + ")";
+    }
+    return false;
+  }
+  if (ok) {
+    ok = CheckDosDeviceAbsent(dos_name, detail_out);
+  }
+  return ok;
+}
+
+// Verifies DOKAN_NETWORK_FILE_SYSTEM mounts with a non-empty UNCName require a
+// privileged caller even when DOKAN_EVENT_CURRENT_SESSION is set, because
+// FsRtlRegisterUncProvider registers a machine-global MUP provider. Unsandboxed
+// non-privileged callers receive STATUS_ACCESS_DENIED on raw FSCTL_EVENT_START
+// (and DOKAN_START_ERROR via DokanCreateFileSystem) with no mount entry,
+// redirector device (required for MUP registration), or DOS symlink created.
+// (The sibling test UnprivilegedCurrentSessionNetworkMountWithoutUncAllowed
+// confirms the same caller tokens pass DokanCaptureStartAuthContext and mount
+// when UNCName is empty.)
+TEST(IoctlSecurityAndBoundsSuite,
+     UnprivilegedCurrentSessionNetworkMountWithUncRejected) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  MountSlot drive_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+  const std::wstring mp = drive_slot.mount_point();
+  const std::wstring dos_name =
+      std::wstring(1, drive_slot.drive_letter()) + L":";
+
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildUnsandboxedNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+  std::vector<std::wstring> before_redirectors;
+  ASSERT_TRUE(SnapshotRedirectorDevices(&before_redirectors, &error)) << error;
+
+  struct RawCase {
+    const char *label;
+    std::wstring mount_point;
+    std::wstring unc_name;
+    ULONG64 flags;
+  };
+  const std::array<RawCase, 5> raw_cases = {{
+      {"drive_letter_current_session_unc", mp, MakeUniqueUncName(L"uncpriv"),
+       DOKAN_EVENT_CURRENT_SESSION},
+      {"empty_mp_current_session_unc", L"", MakeUniqueUncName(L"uncpriv"),
+       DOKAN_EVENT_CURRENT_SESSION},
+      {"directory_mp_current_session_unc", dir_slot.mount_point(),
+       MakeUniqueUncName(L"uncpriv"), DOKAN_EVENT_CURRENT_SESSION},
+      // Any non-empty UNCName (even a single backslash) satisfies
+      // Dcb->UNCName->Length > 0 in DokanRegisterUncProvider.
+      {"drive_letter_current_session_backslash_unc", mp, L"\\",
+       DOKAN_EVENT_CURRENT_SESSION},
+      {"drive_letter_global_unc", mp, MakeUniqueUncName(L"uncpriv"), 0ULL},
+  }};
+
+  for (const auto &caller : callers) {
+    for (const auto &tc : raw_cases) {
+      RawEventStartParams params;
+      params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+      params.mount_point = tc.mount_point;
+      params.unc_name = tc.unc_name;
+      params.flags = tc.flags;
+      const std::string label = std::string(caller.label) + "/" + tc.label;
+      ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartRejection(
+          label, caller.token.get(), preopen, params, STATUS_ACCESS_DENIED,
+          timeout_ms));
+      ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+      ASSERT_NO_FATAL_FAILURE(ExpectNoNewRedirectorDevices(before_redirectors));
+    }
+
+    const std::wstring dll_unc = MakeUniqueUncName(L"uncpriv");
+    const std::string dll_label =
+        std::string(caller.label) + "/dll_current_session_unc";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        dll_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [mp, dll_unc, dos_name, timeout_ms](std::string *detail_out) {
+          if (!CheckCreateFileSystemRejected(
+                  mp.c_str(), dll_unc.c_str(),
+                  DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION,
+                  DOKAN_START_ERROR, timeout_ms, detail_out)) {
+            return false;
+          }
+          return CheckDosDeviceAbsent(dos_name, detail_out);
+        }));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewRedirectorDevices(before_redirectors));
+  }
+
+  EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+  const DWORD dir_attrs = ::GetFileAttributesW(dir_slot.mount_point().c_str());
+  ASSERT_NE(dir_attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+
+  if (WaitUntilMountAbsent(mp, timeout_ms)) {
+    drive_guard.Disarm();
+  }
+  if (WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms)) {
+    dir_guard.Disarm();
+  }
+}
+
+// Verifies unsandboxed non-privileged callers can still create a per-session
+// DOKAN_NETWORK_FILE_SYSTEM drive-letter mount when UNCName is empty (no
+// FsRtlRegisterUncProvider call), both via raw FSCTL_EVENT_START
+// (UNCNameLength == 0) and via DokanCreateFileSystem with UNCName = L"" (while
+// UNCName = nullptr remains rejected with DOKAN_MOUNT_POINT_ERROR).
+TEST(IoctlSecurityAndBoundsSuite,
+     UnprivilegedCurrentSessionNetworkMountWithoutUncAllowed) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  DWORD cur_session_id = 0;
+  ASSERT_NE(::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session_id),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+  const std::wstring dos_name = std::wstring(1, slot.drive_letter()) + L":";
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  std::vector<NamedPrimaryToken> callers;
+  ASSERT_NO_FATAL_FAILURE(BuildUnsandboxedNonPrivilegedCallerTokens(&callers));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  for (const auto &caller : callers) {
+    bool uses_global_dos_devices = false;
+    ASSERT_TRUE(TokenUsesGlobalDosDevices(caller.token.get(),
+                                          &uses_global_dos_devices, &error))
+        << error;
+
+    auto raw_dev = std::make_shared<std::wstring>();
+    const std::string raw_label =
+        std::string(caller.label) + "/raw_current_session_empty_unc";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        raw_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [preopen, mp, dos_name, cur_session_id, uses_global_dos_devices,
+         timeout_ms, raw_dev](std::string *detail_out) {
+          return CheckRawEmptyUncNetworkMountAllowed(
+              preopen->get(), mp, dos_name, cur_session_id,
+              uses_global_dos_devices, timeout_ms, raw_dev.get(), detail_out);
+        }));
+    if (!raw_dev->empty()) {
+      EXPECT_TRUE(WaitUntilMountAbsent(mp, timeout_ms)) << raw_label;
+      EnsureMountDeviceReleased(*raw_dev, timeout_ms);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+
+    const std::string null_label =
+        std::string(caller.label) + "/dll_current_session_null_unc";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        null_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [mp, timeout_ms](std::string *detail_out) {
+          return CheckCreateFileSystemRejected(
+              mp.c_str(), /*unc_name=*/nullptr,
+              DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION,
+              DOKAN_MOUNT_POINT_ERROR, timeout_ms, detail_out);
+        }));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+
+    auto dll_dev = std::make_shared<std::wstring>();
+    const std::string dll_label =
+        std::string(caller.label) + "/dll_current_session_empty_unc";
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        dll_label.c_str(), caller.token.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [mp, dos_name, cur_session_id, uses_global_dos_devices, timeout_ms,
+         dll_dev](std::string *detail_out) {
+          return CheckDllEmptyUncNetworkMountAllowed(
+              mp, dos_name, cur_session_id, uses_global_dos_devices, timeout_ms,
+              dll_dev.get(), detail_out);
+        }));
+    if (!dll_dev->empty()) {
+      EXPECT_TRUE(WaitUntilMountAbsent(mp, timeout_ms)) << dll_label;
+      EnsureMountDeviceReleased(*dll_dev, timeout_ms);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+  }
+
+  if (WaitUntilMountAbsent(mp, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
+// Verifies a privileged caller can still mount DOKAN_OPTION_NETWORK |
+// DOKAN_OPTION_CURRENT_SESSION with a non-empty UNCName: the drive letter stays
+// scoped to the caller's DOS device map, the UNC path resolves through MUP
+// (including from a separate configured local user logon session), and unmount
+// cleans up both the mount entry and the drive-letter symlink.
+TEST(IoctlSecurityAndBoundsSuite,
+     PrivilegedCurrentSessionNetworkMountWithUncSucceeds) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  DWORD cur_session_id = 0;
+  ASSERT_NE(::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session_id),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle proc_token;
+  ASSERT_NE(
+      ::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, proc_token.put()),
+      FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  LUID proc_auth_id{};
+  ASSERT_TRUE(QueryTokenId(proc_token.get(), nullptr, &proc_auth_id))
+      << fstest::core::FormatWin32Error(::GetLastError());
+  bool proc_uses_global_dos_devices = false;
+  ASSERT_TRUE(TokenUsesGlobalDosDevices(proc_token.get(),
+                                        &proc_uses_global_dos_devices, &error))
+      << error;
+
+  std::vector<NamedPrimaryToken> other_users;
+  ASSERT_NO_FATAL_FAILURE(AppendConfiguredUnprivilegedUserToken(&other_users));
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  const std::string kPayload = "priv-current-session-unc-ok";
+  auto fs = ControllableFs::Create(L"PrivCurSessUncVol");
+  fs->SeedFile(L"\\probe.txt",
+               std::vector<uint8_t>(kPayload.begin(), kPayload.end()));
+
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  cfg.extra_options = DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION;
+  cfg.unc_name = MakeUniqueUncName(L"uncok");
+
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  const std::wstring mp = mount.mount_point();
+  const std::wstring dos_name = std::wstring(1, mp[0]) + L":";
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mp, &kernel_device, &error)) << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(kernel_device);
+  EXPECT_NE(device_nt.find(L"DokanRedirector"), std::wstring::npos);
+
+  std::vector<MountEntrySnapshot> active;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&active, &error)) << error;
+  const MountEntrySnapshot *entry = FindMountEntryByDevice(active, device_nt);
+  ASSERT_NE(entry, nullptr) << fstest::core::WideToUtf8(device_nt);
+  EXPECT_EQ(entry->type, static_cast<ULONG>(FILE_DEVICE_NETWORK_FILE_SYSTEM));
+  EXPECT_EQ(entry->unc_name, cfg.unc_name);
+  EXPECT_EQ(entry->session_id, cur_session_id);
+  EXPECT_NE(entry->mount_options & DOKAN_EVENT_CURRENT_SESSION, 0ULL);
+
+  std::vector<MountEntrySnapshot> active_unc;
+  ASSERT_TRUE(SnapshotActiveUncMountEntries(&active_unc, &error)) << error;
+  EXPECT_NE(FindMountEntryByDevice(active_unc, device_nt), nullptr);
+
+  std::wstring dos_target;
+  DWORD dos_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryDosDeviceFirstTarget(dos_name, &dos_target, &dos_err))
+      << fstest::core::FormatWin32Error(dos_err);
+  EXPECT_EQ(::_wcsicmp(dos_target.c_str(), device_nt.c_str()), 0);
+  if (!proc_uses_global_dos_devices) {
+    EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+  }
+
+  const auto drive_read =
+      fstest::core::ReadFileContents(mount.Path(L"probe.txt"));
+  ASSERT_TRUE(drive_read.ok())
+      << fstest::core::FormatWin32Error(drive_read.error);
+  EXPECT_EQ(*drive_read.value, kPayload);
+
+  const std::wstring unc_file = L"\\" + cfg.unc_name + L"\\probe.txt";
+  const auto unc_read = fstest::core::ReadFileContents(unc_file);
+  ASSERT_TRUE(unc_read.ok()) << fstest::core::FormatWin32Error(unc_read.error);
+  EXPECT_EQ(*unc_read.value, kPayload);
+
+  for (const auto &other : other_users) {
+    LUID other_auth_id{};
+    ASSERT_TRUE(QueryTokenId(other.token.get(), nullptr, &other_auth_id))
+        << fstest::core::FormatWin32Error(::GetLastError());
+    const bool expect_drive_absent = !proc_uses_global_dos_devices &&
+                                     !LuidEqual(other_auth_id, proc_auth_id);
+    const std::string label = std::string(other.label) + "/unc_visible";
+    // Allow extra join headroom in case MUP re-queries higher-order providers
+    // for the second logon session on a slow-DNS VM.
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+        label.c_str(), other.token.get(), /*is_primary=*/true,
+        ClampGateSafetyTimeoutMs(timeout_ms),
+        [unc_file, dos_name, kPayload,
+         expect_drive_absent](std::string *detail_out) {
+          const auto res = fstest::core::ReadFileContents(unc_file);
+          if (!res.ok() || *res.value != kPayload) {
+            *detail_out = "cross-logon UNC read failed: err=" +
+                          fstest::core::FormatWin32Error(res.error) +
+                          " data=" + (res.value ? *res.value : "");
+            return false;
+          }
+          if (expect_drive_absent &&
+              !CheckDosDeviceAbsent(dos_name, detail_out)) {
+            return false;
+          }
+          return true;
+        }));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(WaitUntilMountAbsent(mp, timeout_ms));
+  EXPECT_TRUE(WaitUntilMountDeviceAbsent(device_nt, timeout_ms));
+  EXPECT_TRUE(CheckGlobalSymbolicLinkAbsent(dos_name, &error)) << error;
+  EXPECT_TRUE(CheckDosDeviceAbsent(dos_name, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
 }
 
 }  // namespace

@@ -309,7 +309,20 @@ extern "C" {
 #define DOKAN_OPTION_ALT_STREAM (1ULL << 2)
 /** Enable mount drive as write-protected */
 #define DOKAN_OPTION_WRITE_PROTECT (1ULL << 3)
-/** Use network drive - Dokan network provider needs to be installed and a \ref DOKAN_OPTIONS.UNCName provided */
+/**
+ * Use network drive - Dokan network provider needs to be installed and a
+ * non-\c NULL \ref DOKAN_OPTIONS.UNCName provided (pass `L""` to omit MUP UNC
+ * registration).
+ *
+ * When \ref DOKAN_OPTIONS.UNCName is non-empty on a network mount, the kernel
+ * driver registers a machine-global Multiple UNC Provider (MUP) redirector via
+ * \c FsRtlRegisterUncProvider, so the UNC path is visible across all sessions.
+ * Mounting therefore requires an unsandboxed caller that is an elevated
+ * administrator or has \c SeLoadDriverPrivilege enabled, even when
+ * \ref DOKAN_OPTION_CURRENT_SESSION is set; otherwise the kernel driver rejects
+ * the mount with \c STATUS_ACCESS_DENIED (reported as \ref DOKAN_START_ERROR by
+ * \ref DokanMain and \ref DokanCreateFileSystem).
+ */
 #define DOKAN_OPTION_NETWORK (1ULL << 4)
 /**
  * Use removable drive
@@ -338,7 +351,12 @@ extern "C" {
 /**
  * Mount the drive on current session only.
  * Required for non-elevated drive-letter mounts that do not use
- * \ref DOKAN_OPTION_MOUNT_MANAGER.
+ * \ref DOKAN_OPTION_MOUNT_MANAGER. When combined with \ref DOKAN_OPTION_NETWORK
+ * and a non-empty \ref DOKAN_OPTIONS.UNCName, the drive-letter symbolic link is
+ * still created in the caller's DOS device map (which is global for
+ * \c LocalSystem), while the MUP UNC registration is machine-global and still
+ * requires an unsandboxed caller that is an elevated administrator or has
+ * \c SeLoadDriverPrivilege enabled (see \ref DOKAN_OPTION_NETWORK).
  * Note: As Windows process only have on sessionID which is here used to define
  * what is the current session, impersonation will not work if someone attend to
  * mount for a user from another one (like system service). Has no effect on
@@ -511,8 +529,15 @@ typedef struct _DOKAN_OPTIONS {
    */
   LPCWSTR MountPoint;
   /**
-   * UNC Name for the Network Redirector
-   * \see <a href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff556761(v=vs.85).aspx">Support for UNC Naming</a>
+   * UNC Name for the Network Redirector.
+   * Must be non-\c NULL for \ref DOKAN_OPTION_NETWORK drive-letter mounts (pass
+   * `L""` to omit MUP UNC registration). A non-empty value on a network mount
+   * registers a machine-global MUP provider and requires a privileged caller
+   * even when \ref DOKAN_OPTION_CURRENT_SESSION is set; see
+   * \ref DOKAN_OPTION_NETWORK.
+   * \see <a
+   * href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff556761(v=vs.85).aspx">Support
+   * for UNC Naming</a>
    */
   LPCWSTR UNCName;
   /**
