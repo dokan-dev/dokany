@@ -270,12 +270,31 @@ function Write-CrashDumpSystemEvents {
     }
 }
 
+function Get-CrashdumpChannelEvents {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][int]$Limit,
+        [bool]$Oldest = $false
+    )
+    if ($Oldest) {
+        # Analytical and Debug channels are forward-only; Get-WinEvent requires
+        # -Oldest. Keep the last $Limit entries and reverse for newest-first.
+        $tail = @(Get-WinEvent -LogName $Name -Oldest -ErrorAction Stop | Select-Object -Last $Limit)
+        [array]::Reverse($tail)
+        return $tail
+    }
+    return @(Get-WinEvent -LogName $Name -MaxEvents $Limit -ErrorAction Stop)
+}
+
 function Write-CrashdumpOperationalEvents {
     param(
         [string]$LogName = 'Microsoft-Windows-Crashdump/Operational',
         [int]$MaxEvents = 15,
         [scriptblock]$GetLogInfo = { param([string]$Name) Get-WinEvent -ListLog $Name -ErrorAction Stop },
-        [scriptblock]$QueryEvents = { param([string]$Name, [int]$Limit) Get-WinEvent -LogName $Name -MaxEvents $Limit -ErrorAction Stop }
+        [scriptblock]$QueryEvents = {
+            param([string]$Name, [int]$Limit, [bool]$Oldest = $false)
+            Get-CrashdumpChannelEvents -Name $Name -Limit $Limit -Oldest $Oldest
+        }
     )
     $info = $null
     try {
@@ -296,9 +315,11 @@ function Write-CrashdumpOperationalEvents {
         Write-Output ('{0}: (disabled)' -f $LogName)
         return
     }
+    $logTypeProp = $info.PSObject.Properties['LogType']
+    $oldest = ($null -ne $logTypeProp) -and ([string]$logTypeProp.Value -in @('Analytical', 'Debug'))
     $events = @()
     try {
-        $events = @(& $QueryEvents $LogName $MaxEvents | Where-Object { $null -ne $_ })
+        $events = @(& $QueryEvents $LogName $MaxEvents $oldest | Where-Object { $null -ne $_ })
     } catch {
         if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
             Write-Output ('{0}: (none)' -f $LogName)
@@ -336,7 +357,7 @@ function Write-MissingDumpDiagnostics {
         'CrashDumpEnabled', 'AutoReboot', 'AlwaysKeepMemoryDump', 'DumpFile',
         'LogEvent', 'Overwrite', 'MinidumpDir', 'DedicatedDumpFile',
         'DumpFilters', 'IgnorePagefileSize', 'EnableLogFile', 'DumpLogLevel',
-        'NMICrashDump', 'LastCrashTime'
+        'DisplayDisabled', 'NMICrashDump', 'LastCrashTime'
     )
     Write-RegistryValuesSummary -Label 'CrashControl' -Path $ccPath -Names $ccNames -GetProps { $cc }
     Write-RegistryValuesSummary -Label 'CrashControl\LastCrashdump' -Path "$ccPath\LastCrashdump"
