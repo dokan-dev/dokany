@@ -22,10 +22,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #pragma once
 
 #include "harness/dokan_headers.h"
+#include "harness/gate.h"
 #include "fstest/core/handle.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -93,5 +95,46 @@ struct AsyncRequestGuard {
 // `lock` is false) on `handle` and waits up to `timeout_ms` for completion.
 ::testing::AssertionResult RunByteRangeLockOverlappedSync(
     HANDLE handle, bool lock, DWORD offset, DWORD length, DWORD timeout_ms);
+
+// Operation class used to scope the DokanCheckCCB unmount-race error codes in
+// IsExpectedUnmountIoError (when Vcb->Condition transitions to
+// VcbDismountInProgress between DokanDispatchMajorFunction's IsUnmountPending
+// check and DokanCheckCCB): DokanDispatchRead returns
+// STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION), while write
+// (including FlushViewOfFile paging writes), lock/unlock, directory, volume,
+// and security dispatchers return STATUS_INVALID_PARAMETER
+// (ERROR_INVALID_PARAMETER).
+enum class UnmountRaceOp {
+  kRead,
+  kWriteLockOrQuery,
+};
+
+// Returns true iff `unmount_started` is true (acquire load) and `err` is a
+// Win32 error code expected when an in-flight operation of class `op` is
+// aborted by a concurrent volume unmount. Gating on `unmount_started` keeps
+// pre-unmount failures observable.
+bool IsExpectedUnmountIoError(
+    DWORD err, UnmountRaceOp op,
+    const std::atomic<bool> &unmount_started) noexcept;
+
+// Completes a just-issued overlapped operation during an unmount-race test.
+// Returns true on success, or false on failure (recording only errors not
+// matched by IsExpectedUnmountIoError, plus wait timeouts, into `errors`).
+bool FinishOverlappedForUnmountRace(HANDLE handle, BOOL started_ok,
+                                    AsyncRequest *req, DWORD timeout_ms,
+                                    UnmountRaceOp op,
+                                    const std::atomic<bool> &unmount_started,
+                                    const char *label, BoundedErrorLog *errors);
+
+// Calls UnlockFileEx on `handle` during an unmount-race test. NtUnlockFile has
+// no Event parameter in the NT ABI and completes synchronously in the kernel
+// (even on FILE_FLAG_OVERLAPPED handles) without signaling OVERLAPPED.hEvent
+// or returning ERROR_IO_PENDING, so callers must invoke this on a worker thread
+// when an unlock may block until the reply or unmount completes the IRP.
+// Returns true on success; records unexpected errors (or any failure before
+// `unmount_started` becomes true) in `errors`.
+bool UnlockFileRangeForUnmountRace(HANDLE handle, DWORD offset, DWORD length,
+                                   const std::atomic<bool> &unmount_started,
+                                   BoundedErrorLog *errors);
 
 }  // namespace dokan_driver_test

@@ -24,10 +24,15 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_headers.h"
 #include "fstest/core/handle.h"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace dokan_driver_test {
 
@@ -141,6 +146,69 @@ struct BarrierAbortGuard {
 
   BarrierAbortGuard(const BarrierAbortGuard &) = delete;
   BarrierAbortGuard &operator=(const BarrierAbortGuard &) = delete;
+};
+
+// RAII guard that sets a shared atomic stop flag on scope exit. Declare after
+// ScopedWorker instances so early ASSERT returns stop worker loops before join.
+struct StopFlagGuard {
+  std::shared_ptr<std::atomic<bool>> stop;
+
+  explicit StopFlagGuard(std::shared_ptr<std::atomic<bool>> flag) noexcept
+      : stop(std::move(flag)) {}
+  ~StopFlagGuard() {
+    if (stop != nullptr) {
+      stop->store(true, std::memory_order_release);
+    }
+  }
+
+  StopFlagGuard(const StopFlagGuard &) = delete;
+  StopFlagGuard &operator=(const StopFlagGuard &) = delete;
+};
+
+// Thread-safe bounded string collector backed by SRWLOCK with RAII locking so
+// multi-threaded stress workers can record errors or samples without throwing
+// while leaving the lock held.
+class BoundedErrorLog {
+ public:
+  explicit BoundedErrorLog(size_t max_entries = 12u) noexcept
+      : max_entries_(max_entries) {}
+
+  BoundedErrorLog(const BoundedErrorLog &) = delete;
+  BoundedErrorLog &operator=(const BoundedErrorLog &) = delete;
+
+  void Add(std::string_view msg) {
+    LockGuard guard(&lock_);
+    if (entries_.size() < max_entries_) {
+      entries_.emplace_back(msg);
+    }
+  }
+
+  std::vector<std::string> Take() {
+    LockGuard guard(&lock_);
+    std::vector<std::string> out = std::move(entries_);
+    entries_.clear();
+    return out;
+  }
+
+  std::vector<std::string> Snapshot() const {
+    LockGuard guard(&lock_);
+    return entries_;
+  }
+
+ private:
+  struct LockGuard {
+    SRWLOCK *lock;
+    explicit LockGuard(SRWLOCK *target) noexcept : lock(target) {
+      ::AcquireSRWLockExclusive(lock);
+    }
+    ~LockGuard() { ::ReleaseSRWLockExclusive(lock); }
+    LockGuard(const LockGuard &) = delete;
+    LockGuard &operator=(const LockGuard &) = delete;
+  };
+
+  size_t max_entries_ = 12u;
+  mutable SRWLOCK lock_ = SRWLOCK_INIT;
+  std::vector<std::string> entries_;
 };
 
 // Scales a wait timeout by 3x (clamped below INFINITE) for CallbackGate safety
